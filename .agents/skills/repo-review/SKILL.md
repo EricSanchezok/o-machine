@@ -33,6 +33,7 @@ Read the diff, the owning docs, the decision log, and enough surrounding code to
 3. **Total-order resource locking and disconnect cleanup:** `WorkerPool` must sort `(scope, key)` `Resource` leases in deterministic lexicographical order before atomic acquisition, and `CapabilityRegistry` must release all held leases and fail in-flight calls (except `InterruptPolicy::Detach`) immediately upon capability-plane disconnect.
 4. **Deterministic failover and cancellation accounting:** `Oracle::infer` may fail over across models only before emitting the first `InferDelta`, and must still return `InferOutcome { interrupted: true, usage, .. }` when cancelled via `CancelToken` so partial `Usage` is recorded.
 5. **Single-track pre-1.0 evolution:** Reject backward-compatibility shims, deprecated aliases, dual-track code paths, or dead legacy fallback branches; contract changes must update all in-repository callers directly in the same diff.
+6. **Ubiquitous language, minimal public surface, and upstream-downstream sync:** Public module paths, types, traits, struct fields, and method signatures must align 1:1 with [docs/architecture.md](../../../docs/architecture.md), `docs/specs/`, and [docs/development.md](../../../docs/development.md#naming-and-contract-alignment). Reject new synonyms, ambiguous abbreviations, leaked internal scaffolding (`*Deps`, internal guards/loops marked `pub` instead of `pub(crate)`), or upstream renames/signature changes that leave downstream callers, tests, or docs out of sync.
 
 ## Manual checks
 

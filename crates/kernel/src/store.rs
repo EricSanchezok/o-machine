@@ -152,7 +152,7 @@ pub trait BlobStore: Send + Sync {
 }
 
 /// Collects unique [`BlobId`]s referenced anywhere inside `kind` in deterministic sorted order.
-pub fn extract_blob_ids(kind: &EventKind) -> Vec<BlobId> {
+pub(crate) fn extract_blob_ids(kind: &EventKind) -> Vec<BlobId> {
     let parts = match kind {
         EventKind::User { parts } | EventKind::CapabilityResult { parts, .. } => parts.as_slice(),
         EventKind::Assistant(turn) => turn.parts.as_slice(),
@@ -167,7 +167,7 @@ pub fn extract_blob_ids(kind: &EventKind) -> Vec<BlobId> {
 }
 
 /// Enforces the pin-before-append invariant for `Timeline::Main` events, skipping I/O when no blobs exist.
-pub async fn pin_event_blobs(blobs: &dyn BlobStore, kind: &EventKind) -> Result<()> {
+pub(crate) async fn pin_event_blobs(blobs: &dyn BlobStore, kind: &EventKind) -> Result<()> {
     let ids = extract_blob_ids(kind);
     if ids.is_empty() {
         return Ok(());

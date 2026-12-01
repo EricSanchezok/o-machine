@@ -21,13 +21,10 @@ use crate::error::{KernelError, Result};
 use crate::oracle::{Context, InferDelta, Oracle};
 use crate::store::{BlobStore, EventStore, NewEvent, StateStore};
 use crate::telemetry::{Telemetry, TelemetryEntry};
-use crate::worker::registry::{Capability, CapabilityRegistry, InvokeContext};
-use crate::worker::runner::{
-    ReadBlobCapability, TurnLoopParams, TurnOutcome, offload_oversized_parts, run_turn_loop,
+use crate::worker::agent_loop::{
+    AgentLoopParams, AgentTurnOutcome, ReadBlobCapability, offload_oversized_parts, run_agent_loop,
 };
-
-/// `StateStore` key prefix used to track in-flight jobs across unexpected restarts.
-pub const RUNNING_JOB_PREFIX: &str = "kernel:job:running:";
+use crate::worker::registry::{Capability, CapabilityRegistry, InvokeContext};
 
 /// Execution shape of a background unit in [`WorkerPool`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,9 +110,9 @@ enum InlineHandoff {
 }
 
 /// Handle returned when a job is dispatched, supporting race-free adaptive inline waiting.
-pub struct SpawnedJob {
+pub(crate) struct SpawnedJob {
     /// Assigned job descriptor.
-    pub job: Job,
+    pub(crate) job: Job,
     handoff: Arc<Mutex<InlineHandoff>>,
     inline_rx: oneshot::Receiver<JobOutcome>,
 }
@@ -125,7 +122,7 @@ impl SpawnedJob {
     ///
     /// Returns `Some(outcome)` if the job completed and was claimed inline (suppressing background
     /// `JobFinished` wakeup), or `None` if it was promoted cleanly to asynchronous background execution.
-    pub async fn wait_inline_or_detach(
+    pub(crate) async fn wait_inline_or_detach(
         mut self,
         timeout: Duration,
         cancel: &CancelToken,
@@ -202,7 +199,7 @@ impl ActiveJobsState {
 }
 
 /// Callback invoked when a background-promoted job reaches its terminal [`JobOutcome`].
-pub type JobFinishCallback = Arc<dyn Fn(Job, JobOutcome) + Send + Sync>;
+pub(crate) type JobFinishCallback = Arc<dyn Fn(Job, JobOutcome) + Send + Sync>;
 
 /// Concurrent execution pool for background `Capability` calls and flat single-layer `SubTask` loops.
 pub struct WorkerPool {
@@ -230,38 +227,39 @@ impl std::fmt::Debug for WorkerPool {
     }
 }
 
-/// Construction dependencies for [`WorkerPool`].
-pub struct WorkerPoolDeps {
-    pub config: WorkerConfig,
-    pub events: Arc<dyn EventStore>,
-    pub state: Arc<dyn StateStore>,
-    pub blobs: Arc<dyn BlobStore>,
-    pub oracle: Arc<dyn Oracle>,
-    pub telemetry: Arc<dyn Telemetry>,
-    pub registry: Arc<CapabilityRegistry>,
-    pub on_finish: JobFinishCallback,
-    pub root_cancel: CancelToken,
+pub(crate) struct WorkerPoolInit {
+    pub(crate) config: WorkerConfig,
+    pub(crate) events: Arc<dyn EventStore>,
+    pub(crate) state: Arc<dyn StateStore>,
+    pub(crate) blobs: Arc<dyn BlobStore>,
+    pub(crate) oracle: Arc<dyn Oracle>,
+    pub(crate) telemetry: Arc<dyn Telemetry>,
+    pub(crate) registry: Arc<CapabilityRegistry>,
+    pub(crate) on_finish: JobFinishCallback,
+    pub(crate) root_cancel: CancelToken,
 }
 
 impl WorkerPool {
-    /// Creates a new [`WorkerPool`].
-    pub fn new(deps: WorkerPoolDeps) -> Self {
-        let permits = deps.config.max_concurrent_jobs.max(1);
+    /// `StateStore` key prefix used to track in-flight jobs across unexpected restarts.
+    pub const RUNNING_JOB_PREFIX: &'static str = "kernel:job:running:";
+
+    pub(crate) fn new(init: WorkerPoolInit) -> Self {
+        let permits = init.config.max_concurrent_jobs.max(1);
         let read_blob: Arc<dyn Capability> =
-            Arc::new(ReadBlobCapability::new(deps.config.max_inline_result_bytes));
+            Arc::new(ReadBlobCapability::new(init.config.max_inline_result_bytes));
         Self {
-            config: deps.config,
-            events: deps.events,
-            state: deps.state,
-            blobs: deps.blobs,
-            oracle: deps.oracle,
-            telemetry: deps.telemetry,
-            registry: deps.registry,
+            config: init.config,
+            events: init.events,
+            state: init.state,
+            blobs: init.blobs,
+            oracle: init.oracle,
+            telemetry: init.telemetry,
+            registry: init.registry,
             read_blob,
             semaphore: Arc::new(Semaphore::new(permits)),
             active: Arc::new(RwLock::new(ActiveJobsState::default())),
-            on_finish: deps.on_finish,
-            root_cancel: deps.root_cancel,
+            on_finish: init.on_finish,
+            root_cancel: init.root_cancel,
             next_id: AtomicU64::new(1),
         }
     }
@@ -311,8 +309,8 @@ impl WorkerPool {
 
     /// Scans `StateStore` for leftover `kernel:job:running:*` entries from an unexpected crash or
     /// restart, deletes the stale markers, and emits explicit `Failed` completion notifications.
-    pub async fn recover_interrupted_jobs(&self) -> Result<Vec<Job>> {
-        let stale = self.state.scan(RUNNING_JOB_PREFIX, 1024).await?;
+    pub(crate) async fn recover_interrupted_jobs(&self) -> Result<Vec<Job>> {
+        let stale = self.state.scan(Self::RUNNING_JOB_PREFIX, 1024).await?;
         let mut recovered = Vec::with_capacity(stale.len());
 
         for (key, value) in stale {
@@ -330,9 +328,25 @@ impl WorkerPool {
         Ok(recovered)
     }
 
-    /// Registers and spawns a new background job, returning a [`SpawnedJob`] handle that can
-    /// either await short inline completion or detach immediately to background execution.
+    /// Spawns a background job that runs asynchronously and delivers `InterruptKind::JobFinished`
+    /// upon completion.
     pub async fn dispatch(
+        self: &Arc<Self>,
+        kind: JobKind,
+        source: Option<Source>,
+        target: Option<SourceId>,
+    ) -> Result<Job> {
+        let spawned = self.spawn_job(kind, source, target).await?;
+        let job = spawned.job.clone();
+        let noop_cancel = CancelToken::new();
+        let _ = spawned
+            .wait_inline_or_detach(Duration::ZERO, &noop_cancel)
+            .await;
+        Ok(job)
+    }
+
+    /// Internal job spawn returning a [`SpawnedJob`] handle for adaptive inline short-waiting.
+    pub(crate) async fn spawn_job(
         self: &Arc<Self>,
         kind: JobKind,
         source: Option<Source>,
@@ -358,7 +372,7 @@ impl WorkerPool {
             summary,
         };
 
-        let state_key = format!("{RUNNING_JOB_PREFIX}{job_id}");
+        let state_key = format!("{}{job_id}", Self::RUNNING_JOB_PREFIX);
         let job_json = serde_json::to_value(&job)
             .map_err(|e| KernelError::Store(format!("serialize job state: {e}")))?;
         self.state.set(&state_key, job_json).await?;
@@ -641,13 +655,12 @@ impl WorkerPool {
 
         let noop_delta = |_: InferDelta<'_>| {};
         let noop_event = |_: &proto::event::Event| {};
-        let loop_future = run_turn_loop(
-            TurnLoopParams {
+        let loop_future = run_agent_loop(
+            AgentLoopParams {
                 caller: &caller,
                 model: model_name,
                 job_id: Some(job.id.clone()),
                 source: None,
-                affinity_target: job.target.clone(),
                 max_steps: self.config.subtask_max_steps,
                 max_inline_bytes: self.config.max_inline_result_bytes,
                 capability_specs: &specs,
@@ -666,7 +679,7 @@ impl WorkerPool {
         );
 
         match tokio::time::timeout(self.config.subtask_timeout, loop_future).await {
-            Ok(Ok(TurnOutcome::Completed { final_event })) => {
+            Ok(Ok(AgentTurnOutcome::Completed { final_event })) => {
                 let artifacts = match final_event.kind {
                     EventKind::Assistant(turn) => turn.parts,
                     _ => Vec::new(),
@@ -675,7 +688,7 @@ impl WorkerPool {
                     .unwrap_or_else(|| "subtask completed".to_owned());
                 JobOutcome::Completed { summary, artifacts }
             }
-            Ok(Ok(TurnOutcome::Interrupted { .. }) | Err(KernelError::Cancelled)) => {
+            Ok(Ok(AgentTurnOutcome::Interrupted { .. }) | Err(KernelError::Cancelled)) => {
                 JobOutcome::Cancelled
             }
             Ok(Err(err)) => JobOutcome::Failed {

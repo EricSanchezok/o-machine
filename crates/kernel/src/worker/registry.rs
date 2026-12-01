@@ -203,20 +203,20 @@ impl RegistryState {
     }
 }
 
-/// Active session handle returned when a remote capability node connects.
+/// Active Capability Plane session handle returned when a remote capability node connects.
 ///
-/// Dropping or calling [`RemoteNodeSession::disconnect`] cleans up only that connection epoch's
+/// Dropping or calling [`CapabilitySession::disconnect`] cleans up only that connection epoch's
 /// capabilities, leases, and in-flight calls without clobbering a newer reconnected session.
-pub struct RemoteNodeSession {
+pub struct CapabilitySession {
     registry: Arc<CapabilityRegistry>,
     source_id: SourceId,
     epoch: u64,
     closed: bool,
 }
 
-impl std::fmt::Debug for RemoteNodeSession {
+impl std::fmt::Debug for CapabilitySession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RemoteNodeSession")
+        f.debug_struct("CapabilitySession")
             .field("source_id", &self.source_id)
             .field("epoch", &self.epoch)
             .field("closed", &self.closed)
@@ -224,7 +224,7 @@ impl std::fmt::Debug for RemoteNodeSession {
     }
 }
 
-impl RemoteNodeSession {
+impl CapabilitySession {
     /// Returns the authenticated [`SourceId`] bound to this remote capability session.
     #[inline]
     pub fn source_id(&self) -> &SourceId {
@@ -237,7 +237,7 @@ impl RemoteNodeSession {
         self.epoch
     }
 
-    /// Explicitly disconnects this remote node session and cleans up its epoch state.
+    /// Explicitly disconnects this remote capability session and cleans up its epoch state.
     pub fn disconnect(mut self) {
         self.closed = true;
         self.registry
@@ -245,7 +245,7 @@ impl RemoteNodeSession {
     }
 }
 
-impl Drop for RemoteNodeSession {
+impl Drop for CapabilitySession {
     fn drop(&mut self) {
         if !self.closed {
             self.registry
@@ -289,10 +289,10 @@ impl CapabilityRegistry {
         }
     }
 
-    /// Accesses the underlying [`LeaseManager`].
+    /// Returns the number of currently held [`crate::worker::Resource`] leases.
     #[inline]
-    pub fn leases(&self) -> &LeaseManager {
-        &self.leases
+    pub fn active_lease_count(&self) -> usize {
+        self.leases.active_lease_count()
     }
 
     /// Returns an `O(1)` reference-counted snapshot of all currently online external capabilities.
@@ -345,7 +345,7 @@ impl CapabilityRegistry {
         authenticated_source: &Source,
         specs: Vec<CapabilitySpec>,
         inbound_tx: &mpsc::Sender<CapabilityInbound>,
-    ) -> RemoteNodeSession {
+    ) -> CapabilitySession {
         let source_id = authenticated_source.id.clone();
         let (epoch, superseded_epoch) = {
             let mut state = self
@@ -386,7 +386,7 @@ impl CapabilityRegistry {
             self.leases.release_scope(&source_id);
         }
 
-        RemoteNodeSession {
+        CapabilitySession {
             registry: Arc::clone(self),
             source_id,
             epoch,
@@ -441,7 +441,7 @@ impl CapabilityRegistry {
     }
 
     /// Disconnects a remote node session only if `epoch` matches the currently active epoch.
-    pub fn disconnect_remote_epoch(&self, source_id: &SourceId, epoch: u64) {
+    pub(crate) fn disconnect_remote_epoch(&self, source_id: &SourceId, epoch: u64) {
         let is_current = {
             let mut state = self
                 .state

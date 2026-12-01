@@ -19,7 +19,7 @@ use crate::store::{EventStore, NewEvent, pin_event_blobs};
 use crate::worker::{Capability, InvokeContext, JobKind, JobOutcome, WorkerPool};
 
 /// Built-in `dispatch` capability supporting adaptive inline short-waiting before background promotion.
-pub struct DispatchCapability {
+pub(crate) struct DispatchCapability {
     spec: CapabilitySpec,
     workers: Arc<WorkerPool>,
     inline_wait: Duration,
@@ -27,10 +27,10 @@ pub struct DispatchCapability {
 
 impl DispatchCapability {
     /// Canonical capability name.
-    pub const NAME: &'static str = "dispatch";
+    pub(crate) const NAME: &'static str = "dispatch";
 
     /// Creates the `dispatch` capability.
-    pub fn new(workers: Arc<WorkerPool>, inline_wait: Duration) -> Self {
+    pub(crate) fn new(workers: Arc<WorkerPool>, inline_wait: Duration) -> Self {
         Self {
             spec: CapabilitySpec {
                 name: Self::NAME.to_owned(),
@@ -85,7 +85,7 @@ impl Capability for DispatchCapability {
             }
         };
 
-        let spawned = self.workers.dispatch(kind, ctx.source, target).await?;
+        let spawned = self.workers.spawn_job(kind, ctx.source, target).await?;
         let job_id = spawned.job.id.clone();
 
         match spawned
@@ -113,17 +113,17 @@ impl Capability for DispatchCapability {
 }
 
 /// Built-in `steer` capability injecting mid-flight instructions into an active `SubTask`.
-pub struct SteerCapability {
+pub(crate) struct SteerCapability {
     spec: CapabilitySpec,
     workers: Arc<WorkerPool>,
 }
 
 impl SteerCapability {
     /// Canonical capability name.
-    pub const NAME: &'static str = "steer";
+    pub(crate) const NAME: &'static str = "steer";
 
     /// Creates the `steer` capability.
-    pub fn new(workers: Arc<WorkerPool>) -> Self {
+    pub(crate) fn new(workers: Arc<WorkerPool>) -> Self {
         Self {
             spec: CapabilitySpec {
                 name: Self::NAME.to_owned(),
@@ -173,17 +173,17 @@ impl Capability for SteerCapability {
 }
 
 /// Built-in `cancel` capability terminating a running background job.
-pub struct CancelCapability {
+pub(crate) struct CancelCapability {
     spec: CapabilitySpec,
     workers: Arc<WorkerPool>,
 }
 
 impl CancelCapability {
     /// Canonical capability name.
-    pub const NAME: &'static str = "cancel";
+    pub(crate) const NAME: &'static str = "cancel";
 
     /// Creates the `cancel` capability.
-    pub fn new(workers: Arc<WorkerPool>) -> Self {
+    pub(crate) fn new(workers: Arc<WorkerPool>) -> Self {
         Self {
             spec: CapabilitySpec {
                 name: Self::NAME.to_owned(),
@@ -225,7 +225,7 @@ impl Capability for CancelCapability {
 }
 
 /// Built-in `send` capability delivering proactive messages to a target external `Source`.
-pub struct SendCapability {
+pub(crate) struct SendCapability {
     spec: CapabilitySpec,
     events: Arc<dyn EventStore>,
     gateway: Arc<Gateway>,
@@ -233,10 +233,10 @@ pub struct SendCapability {
 
 impl SendCapability {
     /// Canonical capability name.
-    pub const NAME: &'static str = "send";
+    pub(crate) const NAME: &'static str = "send";
 
     /// Creates the `send` capability.
-    pub fn new(events: Arc<dyn EventStore>, gateway: Arc<Gateway>) -> Self {
+    pub(crate) fn new(events: Arc<dyn EventStore>, gateway: Arc<Gateway>) -> Self {
         Self {
             spec: CapabilitySpec {
                 name: Self::NAME.to_owned(),

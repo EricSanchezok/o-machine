@@ -121,7 +121,7 @@ impl QueueBuckets {
 }
 
 /// RAII guard unregistering the active Foreground turn when the turn completes.
-pub struct ActiveTurnGuard {
+pub(crate) struct ActiveTurnGuard {
     queue: Arc<InterruptQueueInner>,
     turn_seq: u64,
 }
@@ -196,7 +196,8 @@ impl InterruptQueue {
 
     /// Registers the active Foreground turn so `Urgent` arrivals or matching `Cancel` signals
     /// can preempt its `CancelToken` immediately.
-    pub fn register_active_turn(
+    #[cfg(test)]
+    pub(crate) fn register_active_turn(
         &self,
         source_id: Option<SourceId>,
         cancel: CancelToken,
@@ -267,7 +268,7 @@ impl InterruptQueue {
     /// Atomically pops the highest-priority coalesced interrupt batch and activates its
     /// Foreground preemption token under the same lock, eliminating any race window between
     /// dequeueing a batch and registering active-turn cancellation.
-    pub async fn begin_turn(
+    pub(crate) async fn begin_turn(
         &self,
         shutdown: &CancelToken,
     ) -> Result<(Vec<Interrupt>, CancelToken, ActiveTurnGuard)> {

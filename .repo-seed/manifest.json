@@ -47,9 +47,10 @@
   "files": [
     {
       "path": "AGENTS.md",
-      "sha256": "ecbd1000f0088fd63bade5e5422224d4ec8ffcb1dab751a2b3f505d0fe362870",
+      "sha256": "f2db1e5b7d1e4350f7db062899423a0e34a885abc2f5a08523a975b3ea4f9d86",
       "category": "instruction",
-      "capability": "baseline"
+      "capability": "baseline",
+      "userModified": true
     },
     {
       "path": "CLAUDE.md",
@@ -65,13 +66,13 @@
     },
     {
       "path": "docs/architecture.md",
-      "sha256": "9258d4c95170dc6098cf1462c6cecc9e51ce7911ffb7b2cb7c5c6f96af3ea49b",
+      "sha256": "d461cf9ceb9711d76f18f3f2abdd531a21cd18890b0943ae435db623348b8706",
       "category": "docs",
       "capability": "baseline"
     },
     {
       "path": "docs/development.md",
-      "sha256": "6f1aaeac052851f200445ae1d6446cf53d51ad73e2a9e2695b0b0a2ddc9407a3",
+      "sha256": "777ff9aba7e19254d139b9d3b8875567f4b9971b3101510468a10f426975d1d5",
       "category": "docs",
       "capability": "baseline"
     },
@@ -83,7 +84,7 @@
     },
     {
       "path": ".agents/skills/repo-review/SKILL.md",
-      "sha256": "8f506aecef191b15c9a7089b49c6b766faa30b8b301bdc5bbe0bb490268727b2",
+      "sha256": "629d95cddda3bca7dcab2c468aa8d81b02d457fcf0753d8c754506be14d14280",
       "category": "skill",
       "capability": "baseline",
       "userModified": true

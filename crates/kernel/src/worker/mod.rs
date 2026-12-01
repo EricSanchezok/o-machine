@@ -4,17 +4,11 @@
 
 //! Capability execution, lexicographical `Resource` leases, and isolated background `WorkerPool`.
 
-pub mod lease;
-pub mod pool;
-pub mod registry;
-pub mod runner;
+pub(crate) mod agent_loop;
+mod lease;
+pub(crate) mod pool;
+mod registry;
 
-pub use lease::{LeaseGuard, LeaseManager, Resource, interpolate_locks};
-pub use pool::{
-    Job, JobFinishCallback, JobKind, JobOutcome, RUNNING_JOB_PREFIX, SpawnedJob, WorkerConfig,
-    WorkerPool, WorkerPoolDeps,
-};
-pub use registry::{Capability, CapabilityRegistry, InvokeContext, RemoteNodeSession};
-pub use runner::{
-    ReadBlobCapability, TurnLoopParams, TurnOutcome, offload_oversized_parts, run_turn_loop,
-};
+pub use lease::Resource;
+pub use pool::{Job, JobKind, JobOutcome, WorkerConfig, WorkerPool};
+pub use registry::{Capability, CapabilityRegistry, CapabilitySession, InvokeContext};

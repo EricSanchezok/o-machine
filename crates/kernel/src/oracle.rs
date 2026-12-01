@@ -67,10 +67,6 @@ pub enum InferDelta<'a> {
     Reasoning(&'a str),
 }
 
-/// Higher-ranked streaming callback type allowing `Oracle::infer` to emit short-lived stack slices
-/// while allowing the callback closure itself to borrow caller stack state for `'a`.
-pub type DeltaHandler<'a> = dyn for<'d> Fn(InferDelta<'d>) + Send + Sync + 'a;
-
 /// Converged outcome of a single `Oracle::infer` call (including preempted partial turns).
 #[derive(Debug, Clone, PartialEq)]
 pub struct InferOutcome {
@@ -98,6 +94,6 @@ pub trait Oracle: Send + Sync {
         req: InferRequest<'_>,
         blobs: &dyn BlobStore,
         cancel: &CancelToken,
-        on_delta: &DeltaHandler<'_>,
+        on_delta: &(dyn for<'d> Fn(InferDelta<'d>) + Send + Sync),
     ) -> Result<InferOutcome>;
 }

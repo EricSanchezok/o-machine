@@ -46,12 +46,3 @@ pub trait Telemetry: Send + Sync {
     /// Enqueues a telemetry record without blocking the caller on disk or network I/O.
     fn record(&self, entry: TelemetryEntry);
 }
-
-/// Zero-overhead telemetry sink that discards all entries.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct NoopTelemetry;
-
-impl Telemetry for NoopTelemetry {
-    #[inline]
-    fn record(&self, _entry: TelemetryEntry) {}
-}

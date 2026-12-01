@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Shared isomorphic turn loop, UTF-8-safe oversized output offloading, and `read_blob` capability.
+//! Shared isomorphic `run_agent_loop`, UTF-8-safe oversized output offloading, and `read_blob`.
 
 use std::sync::Arc;
 
@@ -10,29 +10,29 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use proto::capability::{CapabilityCall, CapabilitySpec, InterruptPolicy};
 use proto::event::{AssistantTurn, BlobData, Event, EventKind, Part, Source};
-use proto::{JobId, SourceId, Value};
+use proto::{JobId, Value};
 use serde_json::json;
 use tokio::sync::mpsc;
 
 use crate::cancel::CancelToken;
 use crate::error::{KernelError, Result};
-use crate::oracle::{Context, DeltaHandler, InferRequest, Oracle};
+use crate::oracle::{Context, InferDelta, InferRequest, Oracle};
 use crate::store::{BlobStore, EventStore, NewEvent, pin_event_blobs};
 use crate::telemetry::{Telemetry, TelemetryEntry};
 use crate::worker::registry::{Capability, CapabilityRegistry, InvokeContext};
 
 /// Built-in slice-reading capability over [`BlobStore`] mounted on both Foreground and `SubTask`.
-pub struct ReadBlobCapability {
+pub(crate) struct ReadBlobCapability {
     spec: CapabilitySpec,
     max_slice_bytes: usize,
 }
 
 impl ReadBlobCapability {
     /// Canonical capability name.
-    pub const NAME: &'static str = "read_blob";
+    pub(crate) const NAME: &'static str = "read_blob";
 
     /// Constructs a [`ReadBlobCapability`] capping single-read slices at `max_slice_bytes`.
-    pub fn new(max_slice_bytes: usize) -> Self {
+    pub(crate) fn new(max_slice_bytes: usize) -> Self {
         Self {
             spec: CapabilitySpec {
                 name: Self::NAME.to_owned(),
@@ -99,7 +99,7 @@ impl Capability for ReadBlobCapability {
 
 /// Offloads any `Part::Text` exceeding `max_inline_bytes` into ephemeral [`BlobStore`] storage,
 /// replacing it with UTF-8-safe head/tail previews and the resulting `BlobId`.
-pub async fn offload_oversized_parts(
+pub(crate) async fn offload_oversized_parts(
     parts: Vec<Part>,
     blobs: &dyn BlobStore,
     max_inline_bytes: usize,
@@ -139,62 +139,45 @@ pub async fn offload_oversized_parts(
     Ok(out)
 }
 
-/// Converged result of executing [`run_turn_loop`].
+/// Internal converged result of [`run_agent_loop`].
 #[derive(Debug, Clone)]
-pub enum TurnOutcome {
+pub(crate) enum AgentTurnOutcome {
     /// Model finished without pending tool calls and committed `final_event`.
     Completed { final_event: Event },
     /// Loop was preempted via `CancelToken` (`partial_event` is `Some` iff visible/reasoning content was emitted).
     Interrupted { partial_event: Option<Event> },
 }
 
-/// Wiring parameters for an execution of [`run_turn_loop`].
-pub struct TurnLoopParams<'a> {
-    /// Attribution label recorded in `TelemetryEntry::Usage` (e.g. `"foreground"` or `"job:..."`).
-    pub caller: &'a str,
-    /// Model route alias or explicit model ID.
-    pub model: &'a str,
-    /// `None` for `Timeline::Main`; `Some(job_id)` for `Timeline::Job`.
-    pub job_id: Option<JobId>,
-    /// External channel attribution for `Timeline::Main` events (`None` for `SubTask` sub-tapes).
-    pub source: Option<Source>,
-    /// Default target node scope when resolving unqualified capability calls.
-    pub affinity_target: Option<SourceId>,
-    /// Maximum model inference steps allowed before failing with `KernelError::BudgetExceeded`.
-    pub max_steps: usize,
-    /// Maximum inline `Part::Text` bytes allowed in `CapabilityResult` before offloading to `BlobStore`.
-    pub max_inline_bytes: usize,
-    /// Tool declarations exposed to `Oracle::infer`.
-    pub capability_specs: &'a [CapabilitySpec],
-    /// Capability resolver function mapping a `CapabilityCall` to its executable `Capability`.
-    pub resolve_capability:
+/// Internal wiring parameters for [`run_agent_loop`].
+pub(crate) struct AgentLoopParams<'a> {
+    pub(crate) caller: &'a str,
+    pub(crate) model: &'a str,
+    pub(crate) job_id: Option<JobId>,
+    pub(crate) source: Option<Source>,
+    pub(crate) max_steps: usize,
+    pub(crate) max_inline_bytes: usize,
+    pub(crate) capability_specs: &'a [CapabilitySpec],
+    pub(crate) resolve_capability:
         &'a (dyn Fn(&CapabilityCall) -> Result<Arc<dyn Capability>> + Send + Sync),
-    /// Shared `CapabilityRegistry` providing `LeaseManager` coordination.
-    pub registry: &'a CapabilityRegistry,
-    /// Authoritative event store.
-    pub events: &'a dyn EventStore,
-    /// Shared multimodal/offload blob store.
-    pub blobs: &'a Arc<dyn BlobStore>,
-    /// Non-blocking telemetry sink.
-    pub telemetry: &'a dyn Telemetry,
-    /// Streaming `Oracle` implementation.
-    pub oracle: &'a dyn Oracle,
-    /// Streaming delta callback.
-    pub on_delta: &'a DeltaHandler<'a>,
-    /// Hook notified immediately whenever an `Event` is committed to `EventStore`.
-    pub on_event: &'a (dyn Fn(&Event) + Send + Sync),
+    pub(crate) registry: &'a CapabilityRegistry,
+    pub(crate) events: &'a dyn EventStore,
+    pub(crate) blobs: &'a Arc<dyn BlobStore>,
+    pub(crate) telemetry: &'a dyn Telemetry,
+    pub(crate) oracle: &'a dyn Oracle,
+    pub(crate) on_delta: &'a (dyn for<'d> Fn(InferDelta<'d>) + Send + Sync),
+    pub(crate) on_event: &'a (dyn Fn(&Event) + Send + Sync),
 }
 
-/// Shared multi-step inference-and-capability loop powering both Foreground and `SubTask` execution.
-pub async fn run_turn_loop(
-    params: TurnLoopParams<'_>,
+/// Shared multi-step inference-and-capability Agent Loop powering both Foreground and `SubTask`.
+pub(crate) async fn run_agent_loop(
+    params: AgentLoopParams<'_>,
     ctx: &mut Context,
     mut steer_rx: Option<&mut mpsc::UnboundedReceiver<String>>,
     cancel: &CancelToken,
-) -> Result<TurnOutcome> {
+) -> Result<AgentTurnOutcome> {
     for _step in 0..params.max_steps {
         if cancel.is_cancelled() {
-            return Ok(TurnOutcome::Interrupted {
+            return Ok(AgentTurnOutcome::Interrupted {
                 partial_event: None,
             });
         }
@@ -216,7 +199,7 @@ pub async fn run_turn_loop(
         {
             Ok(out) => out,
             Err(KernelError::Cancelled) => {
-                return Ok(TurnOutcome::Interrupted {
+                return Ok(AgentTurnOutcome::Interrupted {
                     partial_event: None,
                 });
             }
@@ -230,7 +213,7 @@ pub async fn run_turn_loop(
 
         if outcome.interrupted || cancel.is_cancelled() {
             if outcome.turn.parts.is_empty() && outcome.turn.reasoning.is_empty() {
-                return Ok(TurnOutcome::Interrupted {
+                return Ok(AgentTurnOutcome::Interrupted {
                     partial_event: None,
                 });
             }
@@ -240,7 +223,7 @@ pub async fn run_turn_loop(
                 calls: Vec::new(),
             });
             let partial_ev = commit_loop_event(&params, ctx, partial_kind, true).await?;
-            return Ok(TurnOutcome::Interrupted {
+            return Ok(AgentTurnOutcome::Interrupted {
                 partial_event: Some(partial_ev),
             });
         }
@@ -250,13 +233,13 @@ pub async fn run_turn_loop(
             commit_loop_event(&params, ctx, EventKind::Assistant(outcome.turn), false).await?;
 
         if calls.is_empty() {
-            return Ok(TurnOutcome::Completed {
+            return Ok(AgentTurnOutcome::Completed {
                 final_event: assistant_ev,
             });
         }
 
         if let Some(cancelled_ev) = execute_step_calls(&params, ctx, calls, cancel).await? {
-            return Ok(TurnOutcome::Interrupted {
+            return Ok(AgentTurnOutcome::Interrupted {
                 partial_event: Some(cancelled_ev),
             });
         }
@@ -277,7 +260,7 @@ pub async fn run_turn_loop(
 }
 
 async fn commit_loop_event(
-    params: &TurnLoopParams<'_>,
+    params: &AgentLoopParams<'_>,
     ctx: &mut Context,
     kind: EventKind,
     interrupted: bool,
@@ -302,7 +285,7 @@ async fn commit_loop_event(
 }
 
 async fn execute_step_calls(
-    params: &TurnLoopParams<'_>,
+    params: &AgentLoopParams<'_>,
     ctx: &mut Context,
     calls: Vec<CapabilityCall>,
     cancel: &CancelToken,
@@ -355,7 +338,7 @@ async fn execute_step_calls(
 }
 
 async fn drain_steer_messages(
-    params: &TurnLoopParams<'_>,
+    params: &AgentLoopParams<'_>,
     ctx: &mut Context,
     rx: &mut mpsc::UnboundedReceiver<String>,
 ) -> Result<()> {

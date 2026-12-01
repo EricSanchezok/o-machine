@@ -4,9 +4,9 @@
 
 //! Foreground `Engine`, `ContextHook` pipeline, `Gateway`, and top-level `Kernel` runtime.
 
-pub mod builtins;
-pub mod gateway;
-pub mod queue;
+mod builtins;
+mod gateway;
+mod queue;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,19 +18,22 @@ use proto::event::{Event, EventKind, Part, Source};
 use proto::wire::StreamFrame;
 use serde_json::json;
 
-pub use builtins::{CancelCapability, DispatchCapability, SendCapability, SteerCapability};
-pub use gateway::{DataSession, Gateway, GatewayDeps, TokenPolicy};
-pub use queue::{ActiveTurnGuard, Interrupt, InterruptKind, InterruptQueue, Priority};
+pub use gateway::{DataSession, Gateway, TokenPolicy};
+pub use queue::{Interrupt, InterruptKind, InterruptQueue, Priority};
+
+use builtins::{CancelCapability, DispatchCapability, SendCapability, SteerCapability};
+use gateway::GatewayInit;
 
 use crate::cancel::CancelToken;
 use crate::error::{KernelError, Result};
 use crate::oracle::{Context, InferDelta, ModelSpec, Oracle};
 use crate::store::{BlobStore, EventStore, StateStore, Timeline};
 use crate::telemetry::Telemetry;
-use crate::worker::{
-    Capability, CapabilityRegistry, Job, JobFinishCallback, JobOutcome, ReadBlobCapability,
-    TurnLoopParams, TurnOutcome, WorkerConfig, WorkerPool, WorkerPoolDeps, run_turn_loop,
+use crate::worker::agent_loop::{
+    AgentLoopParams, AgentTurnOutcome, ReadBlobCapability, run_agent_loop,
 };
+use crate::worker::pool::{JobFinishCallback, WorkerPoolInit};
+use crate::worker::{Capability, CapabilityRegistry, Job, JobOutcome, WorkerConfig, WorkerPool};
 
 /// Read-only runtime situational snapshot passed to every [`ContextHook`] at turn start.
 #[derive(Debug, Clone)]
@@ -55,10 +58,10 @@ pub trait ContextHook: Send + Sync {
     /// Populates or enriches `ctx` from authoritative `events`, `state`, and live `view`.
     async fn build(
         &self,
+        ctx: &mut Context,
         events: &dyn EventStore,
         state: &dyn StateStore,
         view: &RuntimeView,
-        ctx: &mut Context,
     ) -> Result<()>;
 }
 
@@ -85,10 +88,10 @@ impl Default for DefaultContextHook {
 impl ContextHook for DefaultContextHook {
     async fn build(
         &self,
+        ctx: &mut Context,
         events: &dyn EventStore,
         _state: &dyn StateStore,
         view: &RuntimeView,
-        ctx: &mut Context,
     ) -> Result<()> {
         if let Some(prompt) = &self.system_prompt {
             ctx.system.push(Part::text(prompt.clone()));
@@ -172,33 +175,32 @@ impl Default for KernelConfig {
     }
 }
 
-/// Dependency bundle passed to [`Kernel::new`].
-pub struct KernelDeps {
-    pub config: KernelConfig,
-    pub events: Arc<dyn EventStore>,
-    pub state: Arc<dyn StateStore>,
-    pub blobs: Arc<dyn BlobStore>,
-    pub oracle: Arc<dyn Oracle>,
-    pub telemetry: Arc<dyn Telemetry>,
-    /// Ordered `ContextHook` pipeline (defaults to [`DefaultContextHook`] when empty).
-    pub hooks: Vec<Arc<dyn ContextHook>>,
-}
-
 /// Complete cloud-authoritative microkernel assembling `Gateway`, `InterruptQueue`, `WorkerPool`,
-/// `CapabilityRegistry`, and the full-duplex Foreground turn loop.
+/// `CapabilityRegistry`, and the full-duplex Foreground Agent Loop.
 pub struct Kernel {
+    /// Authoritative append-only event tape.
+    pub events: Arc<dyn EventStore>,
+    /// Derived key-value state and hot-reloadable configuration store.
+    pub state: Arc<dyn StateStore>,
+    /// Content-addressed multimodal asset and offloaded output store.
+    pub blobs: Arc<dyn BlobStore>,
+    /// Unified multi-model streaming router.
+    pub oracle: Arc<dyn Oracle>,
+    /// Non-blocking usage and diagnostic telemetry sink.
+    pub telemetry: Arc<dyn Telemetry>,
+    /// Ordered `ContextHook` pipeline projecting `Context` before each Foreground turn.
+    pub hooks: Vec<Arc<dyn ContextHook>>,
+    /// Online external capability directory and ordered `Resource` lease coordinator.
+    pub capabilities: Arc<CapabilityRegistry>,
+    /// Concurrent background execution pool.
+    pub workers: Arc<WorkerPool>,
+    /// Three-plane authentication and session gateway.
+    pub gateway: Arc<Gateway>,
+    /// Four-level priority interrupt queue driving Foreground wakeups.
+    pub inbox: Arc<InterruptQueue>,
+
     config: KernelConfig,
-    events: Arc<dyn EventStore>,
-    state: Arc<dyn StateStore>,
-    blobs: Arc<dyn BlobStore>,
-    oracle: Arc<dyn Oracle>,
-    telemetry: Arc<dyn Telemetry>,
-    hooks: Vec<Arc<dyn ContextHook>>,
-    capabilities: Arc<CapabilityRegistry>,
-    workers: Arc<WorkerPool>,
-    gateway: Arc<Gateway>,
-    inbox: InterruptQueue,
-    foreground_builtins: Vec<Arc<dyn Capability>>,
+    foreground_capabilities: Vec<Arc<dyn Capability>>,
     foreground_specs: Vec<CapabilitySpec>,
     shutdown: CancelToken,
     turn_seq: AtomicU64,
@@ -215,13 +217,21 @@ impl std::fmt::Debug for Kernel {
 }
 
 impl Kernel {
-    /// Wires and initializes a new [`Kernel`] instance.
-    pub fn new(deps: KernelDeps) -> Self {
+    /// Wires and initializes a new [`Kernel`] instance (`hooks` defaults to [`DefaultContextHook`] when empty).
+    pub fn new(
+        config: KernelConfig,
+        events: Arc<dyn EventStore>,
+        state: Arc<dyn StateStore>,
+        blobs: Arc<dyn BlobStore>,
+        oracle: Arc<dyn Oracle>,
+        telemetry: Arc<dyn Telemetry>,
+        hooks: Vec<Arc<dyn ContextHook>>,
+    ) -> Self {
         let shutdown = CancelToken::new();
-        let inbox = InterruptQueue::new();
+        let inbox = Arc::new(InterruptQueue::new());
         let capabilities = Arc::new(CapabilityRegistry::new());
 
-        let inbox_for_workers = inbox.clone();
+        let inbox_for_workers = Arc::clone(&inbox);
         let on_finish: JobFinishCallback = Arc::new(move |job, outcome| {
             let priority = match &outcome {
                 JobOutcome::Failed { .. } => Priority::High,
@@ -233,97 +243,73 @@ impl Kernel {
             });
         });
 
-        let workers = Arc::new(WorkerPool::new(WorkerPoolDeps {
-            config: deps.config.worker.clone(),
-            events: Arc::clone(&deps.events),
-            state: Arc::clone(&deps.state),
-            blobs: Arc::clone(&deps.blobs),
-            oracle: Arc::clone(&deps.oracle),
-            telemetry: Arc::clone(&deps.telemetry),
+        let workers = Arc::new(WorkerPool::new(WorkerPoolInit {
+            config: config.worker.clone(),
+            events: Arc::clone(&events),
+            state: Arc::clone(&state),
+            blobs: Arc::clone(&blobs),
+            oracle: Arc::clone(&oracle),
+            telemetry: Arc::clone(&telemetry),
             registry: Arc::clone(&capabilities),
             on_finish,
             root_cancel: shutdown.clone(),
         }));
 
-        let gateway = Arc::new(Gateway::new(GatewayDeps {
-            events: Arc::clone(&deps.events),
-            state: Arc::clone(&deps.state),
-            blobs: Arc::clone(&deps.blobs),
-            oracle: Arc::clone(&deps.oracle),
+        let gateway = Arc::new(Gateway::new(GatewayInit {
+            events: Arc::clone(&events),
+            state: Arc::clone(&state),
+            blobs: Arc::clone(&blobs),
+            oracle: Arc::clone(&oracle),
             capabilities: Arc::clone(&capabilities),
             workers: Arc::clone(&workers),
-            inbox: inbox.clone(),
-            session_buffer_capacity: deps.config.session_buffer_capacity,
-            max_sync_batch: deps.config.max_sync_batch,
+            inbox: Arc::clone(&inbox),
+            session_buffer_capacity: config.session_buffer_capacity,
+            max_sync_batch: config.max_sync_batch,
         }));
 
-        let foreground_builtins: Vec<Arc<dyn Capability>> = vec![
+        let foreground_capabilities: Vec<Arc<dyn Capability>> = vec![
             Arc::new(DispatchCapability::new(
                 Arc::clone(&workers),
-                deps.config.inline_dispatch_wait,
+                config.inline_dispatch_wait,
             )),
             Arc::new(SteerCapability::new(Arc::clone(&workers))),
             Arc::new(CancelCapability::new(Arc::clone(&workers))),
             Arc::new(SendCapability::new(
-                Arc::clone(&deps.events),
+                Arc::clone(&events),
                 Arc::clone(&gateway),
             )),
             Arc::new(ReadBlobCapability::new(
-                deps.config.worker.max_inline_result_bytes,
+                config.worker.max_inline_result_bytes,
             )),
         ];
-        let foreground_specs = foreground_builtins
+        let foreground_specs = foreground_capabilities
             .iter()
             .map(|cap| cap.spec().clone())
             .collect();
 
-        let hooks: Vec<Arc<dyn ContextHook>> = if deps.hooks.is_empty() {
+        let hooks: Vec<Arc<dyn ContextHook>> = if hooks.is_empty() {
             vec![Arc::new(DefaultContextHook::default())]
         } else {
-            deps.hooks
+            hooks
         };
 
         Self {
-            config: deps.config,
-            events: deps.events,
-            state: deps.state,
-            blobs: deps.blobs,
-            oracle: deps.oracle,
-            telemetry: deps.telemetry,
+            events,
+            state,
+            blobs,
+            oracle,
+            telemetry,
             hooks,
             capabilities,
             workers,
             gateway,
             inbox,
-            foreground_builtins,
+            config,
+            foreground_capabilities,
             foreground_specs,
             shutdown,
             turn_seq: AtomicU64::new(1),
         }
-    }
-
-    /// Accesses the shared [`Gateway`].
-    #[inline]
-    pub fn gateway(&self) -> &Arc<Gateway> {
-        &self.gateway
-    }
-
-    /// Accesses the shared [`CapabilityRegistry`].
-    #[inline]
-    pub fn capabilities(&self) -> &Arc<CapabilityRegistry> {
-        &self.capabilities
-    }
-
-    /// Accesses the shared [`WorkerPool`].
-    #[inline]
-    pub fn workers(&self) -> &Arc<WorkerPool> {
-        &self.workers
-    }
-
-    /// Accesses the Foreground [`InterruptQueue`].
-    #[inline]
-    pub fn inbox(&self) -> &InterruptQueue {
-        &self.inbox
     }
 
     /// Initiates cooperative shutdown of both the Foreground loop and all active jobs.
@@ -354,14 +340,15 @@ impl Kernel {
 
         let mut ctx = Context::default();
         for hook in &self.hooks {
-            hook.build(self.events.as_ref(), self.state.as_ref(), &view, &mut ctx)
+            hook.build(&mut ctx, self.events.as_ref(), self.state.as_ref(), &view)
                 .await?;
         }
         Ok(ctx)
     }
 
-    /// Dequeues and executes a single Foreground turn batch from `inbox`.
-    pub async fn step(&self) -> Result<TurnOutcome> {
+    /// Dequeues and executes a single Foreground turn batch from `inbox`, returning the terminal
+    /// or partial interrupted [`Event`] committed to `Timeline::Main` (`None` if cancelled before output).
+    pub async fn step(&self) -> Result<Option<Event>> {
         let (triggers, turn_cancel, _active_guard) = self.inbox.begin_turn(&self.shutdown).await?;
 
         let target_source = select_reply_source(&triggers);
@@ -369,7 +356,7 @@ impl Kernel {
         let turn_id = self.turn_seq.fetch_add(1, Ordering::Relaxed);
         let mut ctx = self.build_turn_context(triggers).await?;
 
-        let builtins = &self.foreground_builtins;
+        let builtins = &self.foreground_capabilities;
         let resolve_builtin = |call: &CapabilityCall| -> Result<Arc<dyn Capability>> {
             builtins
                 .iter()
@@ -408,13 +395,12 @@ impl Kernel {
             gateway.push_event(ev);
         };
 
-        let loop_res = run_turn_loop(
-            TurnLoopParams {
+        let loop_res = run_agent_loop(
+            AgentLoopParams {
                 caller: "foreground",
                 model: &self.config.foreground_model,
                 job_id: None,
                 source: target_source,
-                affinity_target: target_source_id.clone(),
                 max_steps: self.config.foreground_max_steps.max(1),
                 max_inline_bytes: self.config.worker.max_inline_result_bytes,
                 capability_specs: &self.foreground_specs,
@@ -433,24 +419,29 @@ impl Kernel {
         )
         .await;
 
-        if let Some(dst) = target_source_id.as_ref() {
-            let end_event_id = match &loop_res {
-                Ok(TurnOutcome::Completed { final_event }) => Some(final_event.id),
-                Ok(TurnOutcome::Interrupted { partial_event }) => {
-                    partial_event.as_ref().map(|ev| ev.id)
+        let committed_event = match loop_res {
+            Ok(AgentTurnOutcome::Completed { final_event }) => Some(final_event),
+            Ok(AgentTurnOutcome::Interrupted { partial_event }) => partial_event,
+            Err(err) => {
+                if let Some(dst) = target_source_id.as_ref() {
+                    self.gateway
+                        .push_stream(dst, turn_id, &StreamFrame::End { event_id: None });
                 }
-                Err(_) => None,
-            };
+                return Err(err);
+            }
+        };
+
+        if let Some(dst) = target_source_id.as_ref() {
             self.gateway.push_stream(
                 dst,
                 turn_id,
                 &StreamFrame::End {
-                    event_id: end_event_id,
+                    event_id: committed_event.as_ref().map(|ev| ev.id),
                 },
             );
         }
 
-        loop_res
+        Ok(committed_event)
     }
 
     /// Runs the Foreground turn loop continuously until [`Kernel::shutdown`] is triggered.

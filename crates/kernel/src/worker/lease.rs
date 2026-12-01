@@ -23,7 +23,7 @@ pub struct Resource {
 }
 
 /// Interpolates `{field}` placeholders in lock templates using top-level JSON object fields in `args`.
-pub fn interpolate_locks(templates: &[String], args: &Value) -> Vec<String> {
+pub(crate) fn interpolate_locks(templates: &[String], args: &Value) -> Vec<String> {
     let obj = args.as_object();
     templates
         .iter()
@@ -84,7 +84,7 @@ struct LeaseTable {
 
 /// Deadlock-free atomic batch lease coordinator.
 #[derive(Debug, Default)]
-pub struct LeaseManager {
+pub(crate) struct LeaseManager {
     inner: Arc<LeaseManagerInner>,
 }
 
@@ -96,7 +96,7 @@ struct LeaseManagerInner {
 
 /// RAII guard that automatically releases acquired [`Resource`] leases when dropped.
 #[derive(Debug)]
-pub struct LeaseGuard {
+pub(crate) struct LeaseGuard {
     inner: Option<Arc<LeaseManagerInner>>,
     resources: Vec<Resource>,
     holder: LeaseHolder,
@@ -128,13 +128,13 @@ impl Drop for LeaseGuard {
 impl LeaseManager {
     /// Creates an empty [`LeaseManager`].
     #[inline]
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
     /// Sorts and deduplicates `(scope, keys)`, then waits until all [`Resource`]s can be leased
     /// atomically or `cancel` triggers.
-    pub async fn acquire(
+    pub(crate) async fn acquire(
         &self,
         scope: Option<&SourceId>,
         keys: &[String],
@@ -217,7 +217,7 @@ impl LeaseManager {
     }
 
     /// Immediately releases all active leases belonging to a disconnected remote `scope`.
-    pub fn release_scope(&self, scope: &SourceId) -> usize {
+    pub(crate) fn release_scope(&self, scope: &SourceId) -> usize {
         let removed = {
             let mut table = self
                 .inner
@@ -237,7 +237,7 @@ impl LeaseManager {
     }
 
     /// Returns the current number of held resource leases.
-    pub fn active_lease_count(&self) -> usize {
+    pub(crate) fn active_lease_count(&self) -> usize {
         self.inner
             .table
             .lock()

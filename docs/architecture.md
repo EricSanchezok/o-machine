@@ -98,6 +98,7 @@ flowchart LR
 - Explicit > implicit at boundaries: defaulting is an explicit step in the owning implementation, never a hidden fallback.
 - Registrations are effects: every contribution goes through the owning registry and cleans up leases and registrations deterministically on teardown.
 - Cross-boundary identifiers (`SourceId`, `BlobId`, `JobId`) and timeline selectors (`Timeline<'_>`) carry explicit domain types at module seams.
+- Public crate surfaces expose only canonical domain contracts (`pub(crate)` by default for internal mechanisms) and follow the workspace naming and upstream-downstream sync rules in [docs/development.md](development.md#naming-and-contract-alignment).
 
 ## Change procedure
 

@@ -4,26 +4,21 @@
 
 //! End-to-end concurrency, preemption, lease safety, offloading, and recovery tests for `kernel`.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use kernel::engine::{InterruptKind, Priority, TokenPolicy};
-use kernel::oracle::{
-    Context, DeltaHandler, InferDelta, InferOutcome, InferRequest, ModelSpec, Oracle,
-};
-use kernel::store::{
-    AppendOutcome, BlobStore, EventStore, NewEvent, StateStore, Timeline, extract_blob_ids,
-};
+use kernel::engine::{DataSession, InterruptKind, Priority, TokenPolicy};
+use kernel::oracle::{Context, InferDelta, InferOutcome, InferRequest, ModelSpec, Oracle};
+use kernel::store::{AppendOutcome, BlobStore, EventStore, NewEvent, StateStore, Timeline};
 use kernel::telemetry::{Telemetry, TelemetryEntry, Usage};
 use kernel::worker::{
-    Capability, InvokeContext, Job, JobKind, JobOutcome, RUNNING_JOB_PREFIX, TurnOutcome,
-    WorkerConfig,
+    Capability, InvokeContext, Job, JobKind, JobOutcome, WorkerConfig, WorkerPool,
 };
-use kernel::{CancelToken, Kernel, KernelConfig, KernelDeps, KernelError};
+use kernel::{CancelToken, Kernel, KernelConfig, KernelError};
 use proto::capability::{CapabilityCall, CapabilitySpec, InterruptPolicy};
 use proto::event::{AssistantTurn, BlobData, Event, EventKind, Part, ReasoningBlock, Source};
 use proto::wire::{
@@ -124,6 +119,20 @@ impl BlobStore for TestBlobStore {
     }
 }
 
+fn referenced_blob_ids(kind: &EventKind) -> BTreeSet<BlobId> {
+    let parts = match kind {
+        EventKind::User { parts } | EventKind::CapabilityResult { parts, .. } => parts.as_slice(),
+        EventKind::Assistant(turn) => turn.parts.as_slice(),
+    };
+    parts
+        .iter()
+        .filter_map(|p| match p {
+            Part::Blob { id, .. } => Some(id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 #[derive(Default)]
 struct EventTapeState {
     events: Vec<Event>,
@@ -160,7 +169,7 @@ impl TestEventStore {
 impl EventStore for TestEventStore {
     async fn append(&self, draft: NewEvent) -> kernel::Result<AppendOutcome> {
         if draft.job_id.is_none() {
-            for blob_id in extract_blob_ids(&draft.kind) {
+            for blob_id in referenced_blob_ids(&draft.kind) {
                 if !self.blobs.is_pinned(&blob_id) {
                     return Err(KernelError::Store(format!(
                         "pin-before-append violated for '{blob_id}'"
@@ -362,7 +371,7 @@ impl ScriptedStep {
         model: &str,
         context: &Context,
         cancel: &CancelToken,
-        on_delta: &DeltaHandler<'_>,
+        on_delta: &(dyn for<'d> Fn(InferDelta<'d>) + Send + Sync),
     ) -> kernel::Result<InferOutcome> {
         match self {
             Self::Immediate {
@@ -495,7 +504,7 @@ impl Oracle for ScriptedOracle {
         req: InferRequest<'_>,
         _blobs: &dyn BlobStore,
         cancel: &CancelToken,
-        on_delta: &DeltaHandler<'_>,
+        on_delta: &(dyn for<'d> Fn(InferDelta<'d>) + Send + Sync),
     ) -> kernel::Result<InferOutcome> {
         let next = self
             .queues
@@ -527,15 +536,15 @@ impl TestHarness {
         let telemetry = Arc::new(TestTelemetry::default());
         let oracle = Arc::new(ScriptedOracle::default());
 
-        let kernel = Arc::new(Kernel::new(KernelDeps {
+        let kernel = Arc::new(Kernel::new(
             config,
-            events: Arc::clone(&events) as Arc<dyn EventStore>,
-            state: Arc::clone(&state) as Arc<dyn StateStore>,
-            blobs: Arc::clone(&blobs) as Arc<dyn BlobStore>,
-            oracle: Arc::clone(&oracle) as Arc<dyn Oracle>,
-            telemetry: Arc::clone(&telemetry) as Arc<dyn Telemetry>,
-            hooks: Vec::new(),
-        }));
+            Arc::clone(&events) as Arc<dyn EventStore>,
+            Arc::clone(&state) as Arc<dyn StateStore>,
+            Arc::clone(&blobs) as Arc<dyn BlobStore>,
+            Arc::clone(&oracle) as Arc<dyn Oracle>,
+            Arc::clone(&telemetry) as Arc<dyn Telemetry>,
+            Vec::new(),
+        ));
 
         Self {
             kernel,
@@ -595,12 +604,12 @@ fn call_turn(call_id: &str, name: &str, args: Value) -> AssistantTurn {
 
 async fn send_text_frame(
     h: &TestHarness,
-    session: &kernel::engine::DataSession,
+    session: &DataSession,
     idem: &str,
     text: &str,
 ) -> kernel::Result<()> {
     h.kernel
-        .gateway()
+        .gateway
         .handle_client_frame(
             session,
             ClientFrame::Send {
@@ -659,7 +668,7 @@ fn seed_utf8_subtask_oracle(h: &TestHarness, subtask_release: &Arc<Notify>) {
 async fn dispatch_fast_capability_returns_inline_without_background_wakeup() -> TestResult {
     let h = TestHarness::with_config(KernelConfig::default());
     h.kernel
-        .capabilities()
+        .capabilities
         .register_local(Arc::new(StaticCapability {
             spec: CapabilitySpec {
                 name: "fast_ping".to_owned(),
@@ -675,12 +684,9 @@ async fn dispatch_fast_capability_returns_inline_without_background_wakeup() -> 
     let cli_id = SourceId::new("cli:mac")?;
     let cli_src = Source::new(cli_id.clone(), "cli");
     h.kernel
-        .gateway()
+        .gateway
         .set_token("tok-cli", TokenPolicy::full(cli_id));
-    let (cli_session, _cli_rx) = h
-        .kernel
-        .gateway()
-        .connect_data("tok-cli", cli_src.clone())?;
+    let (cli_session, _cli_rx) = h.kernel.gateway.connect_data("tok-cli", cli_src)?;
 
     h.oracle.push_step(
         "foreground",
@@ -705,25 +711,14 @@ async fn dispatch_fast_capability_returns_inline_without_background_wakeup() -> 
         })),
     );
 
-    h.kernel
-        .gateway()
-        .handle_client_frame(
-            &cli_session,
-            ClientFrame::Send {
-                idempotency_key: "idem-fast".to_owned(),
-                parts: vec![Part::text("run fast check")],
-                source: cli_src,
-            },
-        )
-        .await?;
+    send_text_frame(&h, &cli_session, "idem-fast", "run fast check").await?;
 
-    let outcome = h.kernel.step().await?;
+    let committed = h.kernel.step().await?;
     assert!(matches!(
-        outcome,
-        TurnOutcome::Completed { ref final_event }
-            if final_event.kind == EventKind::Assistant(text_turn("inline_verified=true"))
+        committed,
+        Some(ref ev) if !ev.interrupted && ev.kind == EventKind::Assistant(text_turn("inline_verified=true"))
     ));
-    assert_eq!(h.kernel.inbox().len(), 0);
+    assert_eq!(h.kernel.inbox.len(), 0);
     assert_eq!(
         h.events
             .range(Timeline::Main { source_id: None }, 1, 10, 10)
@@ -748,7 +743,7 @@ async fn background_subtask_absorbs_steer_and_offloads_multibyte_utf8() -> TestR
     let h = TestHarness::with_config(cfg);
 
     h.kernel
-        .capabilities()
+        .capabilities
         .register_local(Arc::new(StaticCapability {
             spec: CapabilitySpec {
                 name: "huge_utf8_dump".to_owned(),
@@ -764,12 +759,9 @@ async fn background_subtask_absorbs_steer_and_offloads_multibyte_utf8() -> TestR
     let cli_id = SourceId::new("cli:mac")?;
     let cli_src = Source::new(cli_id.clone(), "cli");
     h.kernel
-        .gateway()
+        .gateway
         .set_token("tok-cli", TokenPolicy::full(cli_id));
-    let (cli_session, _cli_rx) = h
-        .kernel
-        .gateway()
-        .connect_data("tok-cli", cli_src.clone())?;
+    let (cli_session, _cli_rx) = h.kernel.gateway.connect_data("tok-cli", cli_src)?;
 
     let subtask_release = Arc::new(Notify::new());
     seed_utf8_subtask_oracle(&h, &subtask_release);
@@ -798,9 +790,8 @@ async fn background_subtask_absorbs_steer_and_offloads_multibyte_utf8() -> TestR
     }
 
     send_text_frame(&h, &cli_session, "idem-bg", "analyze logs").await?;
-
     h.kernel.step().await?;
-    assert_eq!(h.kernel.workers().active_jobs().len(), 1);
+    assert_eq!(h.kernel.workers.active_jobs().len(), 1);
     subtask_release.notify_waiters();
 
     h.oracle.push_step(
@@ -817,8 +808,7 @@ async fn background_subtask_absorbs_steer_and_offloads_multibyte_utf8() -> TestR
     let followup = h.kernel.step().await?;
     assert!(matches!(
         followup,
-        TurnOutcome::Completed { ref final_event }
-            if final_event.kind == EventKind::Assistant(text_turn("final_report=true"))
+        Some(ref ev) if ev.kind == EventKind::Assistant(text_turn("final_report=true"))
     ));
 
     let stored_blobs = h.blobs.all_ids();
@@ -827,7 +817,7 @@ async fn background_subtask_absorbs_steer_and_offloads_multibyte_utf8() -> TestR
 
     let job_events_resp = h
         .kernel
-        .gateway()
+        .gateway
         .handle_control(
             "tok-cli",
             ControlRequest {
@@ -858,20 +848,15 @@ async fn urgent_preemption_records_partial_usage_and_isolates_cross_source_strea
     let feishu_src = Source::new(feishu_id.clone(), "im");
 
     h.kernel
-        .gateway()
+        .gateway
         .set_token("tok-cli", TokenPolicy::data_only(cli_id));
     h.kernel
-        .gateway()
+        .gateway
         .set_token("tok-feishu", TokenPolicy::data_only(feishu_id.clone()));
 
-    let (cli_session, _cli_rx) = h
-        .kernel
-        .gateway()
-        .connect_data("tok-cli", cli_src.clone())?;
-    let (feishu_session, mut feishu_rx) = h
-        .kernel
-        .gateway()
-        .connect_data("tok-feishu", feishu_src.clone())?;
+    let (cli_session, _cli_rx) = h.kernel.gateway.connect_data("tok-cli", cli_src)?;
+    let (feishu_session, mut feishu_rx) =
+        h.kernel.gateway.connect_data("tok-feishu", feishu_src)?;
 
     let stream_started = Arc::new(Notify::new());
     h.oracle.push_step(
@@ -901,10 +886,7 @@ async fn urgent_preemption_records_partial_usage_and_isolates_cross_source_strea
     }
     send_text_frame(&h, &feishu_session, "f1", "hello from feishu").await?;
 
-    let TurnOutcome::Interrupted {
-        partial_event: Some(partial_ev),
-    } = step_task.await??
-    else {
+    let Some(partial_ev) = step_task.await?? else {
         return Err("expected partial_event".into());
     };
     assert!(partial_ev.interrupted);
@@ -931,7 +913,7 @@ async fn urgent_preemption_records_partial_usage_and_isolates_cross_source_strea
     }
     h.kernel.step().await?;
     h.kernel.step().await?;
-    assert_eq!(h.kernel.inbox().len(), 0);
+    assert_eq!(h.kernel.inbox.len(), 0);
 
     let leaked = drain_channel(&mut feishu_rx).iter().any(|f| match f {
         ServerFrame::Event { event } => event.source.as_ref().map(|s| &s.id) != Some(&feishu_id),
@@ -955,12 +937,9 @@ async fn empty_prefix_cancel_skips_noise_event_and_sync_paginates_by_source() ->
     let cli_id = SourceId::new("cli:mac")?;
     let cli_src = Source::new(cli_id.clone(), "cli");
     h.kernel
-        .gateway()
+        .gateway
         .set_token("tok-cli", TokenPolicy::data_only(cli_id.clone()));
-    let (cli_session, mut cli_rx) = h
-        .kernel
-        .gateway()
-        .connect_data("tok-cli", cli_src.clone())?;
+    let (cli_session, mut cli_rx) = h.kernel.gateway.connect_data("tok-cli", cli_src)?;
 
     let started = Arc::new(Notify::new());
     h.oracle.push_step(
@@ -973,32 +952,17 @@ async fn empty_prefix_cancel_skips_noise_event_and_sync_paginates_by_source() ->
             output_tokens: 3,
         },
     );
-    h.kernel
-        .gateway()
-        .handle_client_frame(
-            &cli_session,
-            ClientFrame::Send {
-                idempotency_key: "m_cancel".to_owned(),
-                parts: vec![Part::text("abort before first token")],
-                source: cli_src,
-            },
-        )
-        .await?;
+    send_text_frame(&h, &cli_session, "m_cancel", "abort before first token").await?;
 
     let kernel_bg = Arc::clone(&h.kernel);
     let cancel_step = tokio::spawn(async move { kernel_bg.step().await });
     started.notified().await;
     h.kernel
-        .gateway()
+        .gateway
         .handle_client_frame(&cli_session, ClientFrame::Cancel)
         .await?;
 
-    assert!(matches!(
-        cancel_step.await??,
-        TurnOutcome::Interrupted {
-            partial_event: None
-        }
-    ));
+    assert_eq!(cancel_step.await??, None);
     let frames = drain_channel(&mut cli_rx);
     assert!(frames.iter().any(|f| matches!(
         f,
@@ -1010,7 +974,7 @@ async fn empty_prefix_cancel_skips_noise_event_and_sync_paginates_by_source() ->
 
     // Only the 1 User event was persisted on `Timeline::Main` (zero empty Assistant noise!).
     h.kernel
-        .gateway()
+        .gateway
         .handle_client_frame(
             &cli_session,
             ClientFrame::Sync {
@@ -1039,7 +1003,7 @@ async fn remote_capability_detach_and_atomic_policies_behave_deterministically()
     let spoof_id = SourceId::new("node:spoofed")?;
     let node_src = Source::new(node_id.clone(), "node");
     h.kernel
-        .gateway()
+        .gateway
         .set_token("tok-node", TokenPolicy::capability_only(node_id.clone()));
 
     let specs = vec![
@@ -1062,11 +1026,11 @@ async fn remote_capability_detach_and_atomic_policies_behave_deterministically()
     ];
     let (session, mut rx) = h
         .kernel
-        .gateway()
+        .gateway
         .connect_capability("tok-node", &node_src, specs)?;
     assert!(
         h.kernel
-            .capabilities()
+            .capabilities
             .snapshot()
             .iter()
             .all(|s| s.scope.as_ref() == Some(&node_id))
@@ -1074,7 +1038,7 @@ async fn remote_capability_detach_and_atomic_policies_behave_deterministically()
 
     let launch_cap = h
         .kernel
-        .capabilities()
+        .capabilities
         .resolve("launch_app", Some(&node_id), None)?;
     let ctx = InvokeContext {
         job_id: None,
@@ -1084,7 +1048,7 @@ async fn remote_capability_detach_and_atomic_policies_behave_deterministically()
     };
     let detach_out = h
         .kernel
-        .capabilities()
+        .capabilities
         .invoke_with_leases(launch_cap.as_ref(), json!({}), ctx)
         .await?;
     assert!(matches!(detach_out.as_slice(), [Part::Text { text }] if text.contains("detached")));
@@ -1092,11 +1056,11 @@ async fn remote_capability_detach_and_atomic_policies_behave_deterministically()
 
     let atomic_cap = h
         .kernel
-        .capabilities()
+        .capabilities
         .resolve("commit_tx", Some(&node_id), None)?;
     let cancel = CancelToken::new();
     let cancel_trigger = cancel.clone();
-    let reg = Arc::clone(h.kernel.capabilities());
+    let reg = Arc::clone(&h.kernel.capabilities);
     let blobs = Arc::clone(&h.blobs) as Arc<dyn BlobStore>;
     let atomic_task = tokio::spawn(async move {
         reg.invoke_with_leases(
@@ -1119,7 +1083,7 @@ async fn remote_capability_detach_and_atomic_policies_behave_deterministically()
     tokio::task::yield_now().await;
     assert!(!atomic_task.is_finished());
 
-    let first = h.kernel.gateway().handle_capability_outbound(
+    let first = h.kernel.gateway.handle_capability_outbound(
         &session,
         CapabilityOutbound::InvokeResult {
             call_id: call_id.clone(),
@@ -1127,7 +1091,7 @@ async fn remote_capability_detach_and_atomic_policies_behave_deterministically()
             is_error: false,
         },
     )?;
-    let dup = h.kernel.gateway().handle_capability_outbound(
+    let dup = h.kernel.gateway.handle_capability_outbound(
         &session,
         CapabilityOutbound::InvokeResult {
             call_id,
@@ -1151,10 +1115,10 @@ async fn remote_node_epoch_reconnect_releases_leases_without_stale_teardown_race
     let node_id = SourceId::new("node:macbook")?;
     let node_src = Source::new(node_id.clone(), "node");
     h.kernel
-        .gateway()
+        .gateway
         .set_token("tok-node", TokenPolicy::capability_only(node_id.clone()));
 
-    let (session_v1, mut rx_v1) = h.kernel.gateway().connect_capability(
+    let (session_v1, mut rx_v1) = h.kernel.gateway.connect_capability(
         "tok-node",
         &node_src,
         vec![CapabilitySpec {
@@ -1169,9 +1133,9 @@ async fn remote_node_epoch_reconnect_releases_leases_without_stale_teardown_race
 
     let cap_v1 = h
         .kernel
-        .capabilities()
+        .capabilities
         .resolve("screen_capture", Some(&node_id), None)?;
-    let reg = Arc::clone(h.kernel.capabilities());
+    let reg = Arc::clone(&h.kernel.capabilities);
     let blobs = Arc::clone(&h.blobs) as Arc<dyn BlobStore>;
     let inflight = tokio::spawn(async move {
         reg.invoke_with_leases(
@@ -1188,9 +1152,9 @@ async fn remote_node_epoch_reconnect_releases_leases_without_stale_teardown_race
     });
 
     let _ = rx_v1.recv().await;
-    assert_eq!(h.kernel.capabilities().leases().active_lease_count(), 1);
+    assert_eq!(h.kernel.capabilities.active_lease_count(), 1);
 
-    let (_session_v2, _rx_v2) = h.kernel.gateway().connect_capability(
+    let (_session_v2, _rx_v2) = h.kernel.gateway.connect_capability(
         "tok-node",
         &node_src,
         vec![CapabilitySpec {
@@ -1207,11 +1171,11 @@ async fn remote_node_epoch_reconnect_releases_leases_without_stale_teardown_race
         inflight.await?,
         Err(KernelError::CapabilityDisconnected { .. })
     ));
-    assert_eq!(h.kernel.capabilities().leases().active_lease_count(), 0);
+    assert_eq!(h.kernel.capabilities.active_lease_count(), 0);
 
     // Dropping stale `session_v1` AFTER `session_v2` registered must NOT clobber `session_v2`.
     drop(session_v1);
-    let snap = h.kernel.capabilities().snapshot();
+    let snap = h.kernel.capabilities.snapshot();
     assert_eq!(snap.len(), 1);
     assert_eq!(snap[0].name, "screen_capture_v2");
     Ok(())
@@ -1223,19 +1187,19 @@ async fn remote_node_epoch_reconnect_releases_leases_without_stale_teardown_race
 
 async fn assert_gateway_auth_guards(
     h: &TestHarness,
-    cli_session: &kernel::engine::DataSession,
+    cli_session: &DataSession,
     cli_src: &Source,
     feishu_src: &Source,
 ) {
     assert!(matches!(
         h.kernel
-            .gateway()
+            .gateway
             .connect_data("tok-feishu-data", cli_src.clone()),
         Err(KernelError::Unauthorized(_))
     ));
     assert!(matches!(
         h.kernel
-            .gateway()
+            .gateway
             .handle_control(
                 "tok-feishu-data",
                 ControlRequest {
@@ -1248,7 +1212,7 @@ async fn assert_gateway_auth_guards(
     ));
     let spoof = h
         .kernel
-        .gateway()
+        .gateway
         .handle_client_frame(
             cli_session,
             ClientFrame::Send {
@@ -1270,26 +1234,26 @@ async fn gateway_auth_idempotency_pin_before_append_and_proactive_send() -> Test
     let feishu_src = Source::new(feishu_id.clone(), "im");
 
     h.kernel
-        .gateway()
+        .gateway
         .set_token("tok-cli-full", TokenPolicy::full(cli_id));
     h.kernel
-        .gateway()
+        .gateway
         .set_token("tok-feishu-data", TokenPolicy::data_only(feishu_id.clone()));
 
     let (cli_session, mut cli_rx) = h
         .kernel
-        .gateway()
+        .gateway
         .connect_data("tok-cli-full", cli_src.clone())?;
     let (_feishu_session, mut feishu_rx) = h
         .kernel
-        .gateway()
+        .gateway
         .connect_data("tok-feishu-data", feishu_src.clone())?;
 
     assert_gateway_auth_guards(&h, &cli_session, &cli_src, &feishu_src).await;
 
     let user_img = h
         .kernel
-        .gateway()
+        .gateway
         .upload_blob(
             "tok-cli-full",
             BlobData::new("image/png", None, Bytes::from_static(b"img-bytes")),
@@ -1297,7 +1261,7 @@ async fn gateway_auth_idempotency_pin_before_append_and_proactive_send() -> Test
         .await?;
     let report_pdf = h
         .kernel
-        .gateway()
+        .gateway
         .upload_blob(
             "tok-cli-full",
             BlobData::new("application/pdf", None, Bytes::from_static(b"pdf-bytes")),
@@ -1306,7 +1270,7 @@ async fn gateway_auth_idempotency_pin_before_append_and_proactive_send() -> Test
 
     for _ in 0..2 {
         h.kernel
-            .gateway()
+            .gateway
             .handle_client_frame(
                 &cli_session,
                 ClientFrame::Send {
@@ -1318,7 +1282,7 @@ async fn gateway_auth_idempotency_pin_before_append_and_proactive_send() -> Test
             .await?;
     }
     assert!(h.blobs.is_pinned(&user_img));
-    assert_eq!(h.kernel.inbox().len(), 1);
+    assert_eq!(h.kernel.inbox.len(), 1);
     let acks: Vec<u64> = drain_channel(&mut cli_rx)
         .into_iter()
         .filter_map(|f| match f {
@@ -1386,7 +1350,7 @@ async fn crash_recovery_converges_stale_jobs_and_budget_guardrails_trip() -> Tes
     };
     h.state
         .set(
-            &format!("{RUNNING_JOB_PREFIX}job_crashed_99"),
+            &format!("{}job_crashed_99", WorkerPool::RUNNING_JOB_PREFIX),
             serde_json::to_value(&stale_job)?,
         )
         .await?;
@@ -1394,12 +1358,12 @@ async fn crash_recovery_converges_stale_jobs_and_budget_guardrails_trip() -> Tes
     let recovered = h.kernel.recover().await?;
     assert_eq!(recovered, vec![stale_job]);
     assert_eq!(
-        h.state.scan(RUNNING_JOB_PREFIX, 10).await?,
+        h.state.scan(WorkerPool::RUNNING_JOB_PREFIX, 10).await?,
         Vec::<(String, Value)>::new()
     );
 
     let shutdown = CancelToken::new();
-    let recovery_batch = h.kernel.inbox().pop_batch(&shutdown).await?;
+    let recovery_batch = h.kernel.inbox.pop_batch(&shutdown).await?;
     assert_eq!(recovery_batch[0].priority, Priority::High);
     assert!(matches!(
         &recovery_batch[0].kind,
@@ -1410,7 +1374,7 @@ async fn crash_recovery_converges_stale_jobs_and_budget_guardrails_trip() -> Tes
     ));
 
     h.kernel
-        .capabilities()
+        .capabilities
         .register_local(Arc::new(StaticCapability {
             spec: CapabilitySpec {
                 name: "noop_tool".to_owned(),
@@ -1433,9 +1397,9 @@ async fn crash_recovery_converges_stale_jobs_and_budget_guardrails_trip() -> Tes
         );
     }
 
-    let spawned = h
+    let dispatched = h
         .kernel
-        .workers()
+        .workers
         .dispatch(
             JobKind::SubTask {
                 goal: "infinite loop".to_owned(),
@@ -1445,12 +1409,15 @@ async fn crash_recovery_converges_stale_jobs_and_budget_guardrails_trip() -> Tes
             None,
         )
         .await?;
-    let outcome = spawned
-        .wait_inline_or_detach(Duration::from_secs(2), &shutdown)
-        .await;
+
+    let guardrail_batch = h.kernel.inbox.pop_batch(&shutdown).await?;
+    assert_eq!(guardrail_batch[0].priority, Priority::High);
     assert!(matches!(
-        outcome,
-        Some(JobOutcome::Failed { ref error }) if error.contains("exceeded max_steps (2)")
+        &guardrail_batch[0].kind,
+        InterruptKind::JobFinished {
+            job,
+            outcome: JobOutcome::Failed { error }
+        } if job.id == dispatched.id && error.contains("exceeded max_steps (2)")
     ));
 
     let kernel_run = Arc::clone(&h.kernel);

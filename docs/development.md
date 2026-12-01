@@ -25,6 +25,18 @@ English is the working language of this repository. This document covers contrib
    ```
 5. Commit verified progress promptly in small, atomic commits with a message that states the *why* (including a decision record reference when applicable) so work is never lost in uncommitted local state.
 
+## Naming and contract alignment
+
+Every crate, test, specification, and architecture document in this repository shares a single, unambiguous vocabulary:
+
+1. **One canonical term per domain concept**: Use the exact domain nouns established in [docs/architecture.md](architecture.md) (`Event`, `Part`, `BlobData`, `Source`, `Capability`, `Resource`, `Job`, `SubTask`, `Context`, `ContextHook`, `RuntimeView`, `Oracle`, `Interrupt`, `InterruptQueue`, `Gateway`, `Kernel`, `CancelToken`). Never introduce competing synonyms or ad-hoc aliases for an existing concept.
+2. **Semantic, symmetrical identifiers**:
+   - Name modules, functions, and variables by their concrete domain responsibility and effect (for example, `agent_loop` / `run_agent_loop` rather than generic `runner`; `pin_event_blobs` rather than `prepare`).
+   - Keep parallel concepts symmetrical across planes and subsystems (`DataSession` and `CapabilitySession` for active plane handles; `KernelConfig` and `WorkerConfig` for runtime guardrails; `EventStore`, `StateStore`, and `BlobStore` for persistence boundaries).
+   - Keep trait and method parameter orders consistent: place the mutated target or primary request first (`ContextHook::build(&self, ctx: &mut Context, events, state, view)`), followed by read-only boundary dependencies, `&CancelToken`, and streaming callbacks.
+3. **Minimal public API surface (`pub(crate)` by default)**: Export `pub` only for canonical domain contracts, configuration structs, and active session handles. Keep internal mechanisms — loop parameter structs, lock managers, RAII guards, handoff state machines, init bundles, and built-in capability implementations — private or `pub(crate)`.
+4. **Atomic upstream-downstream co-evolution**: Whenever an upstream type, field, method signature, wire tag, or module name changes, update every downstream crate, test, `docs/specs/` record, `docs/` reference, and external architecture baseline in the **same atomic commit**. Partial renames and drift between design baselines and code are treated as blocking defects.
+
 ## Source attribution
 
 When an implementation is materially derived from a paper, article, community post, benchmark, research report, or copied/adapted code, preserve that provenance at the closest stable repository location:

@@ -8,7 +8,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
 
 use proto::capability::CapabilitySpec;
 use proto::event::{BlobData, Event, EventKind, Part, Source};
@@ -21,14 +20,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::mpsc;
 
-use crate::cancel::CancelToken;
 use crate::engine::queue::{Interrupt, InterruptKind, InterruptQueue, Priority};
 use crate::error::{KernelError, Result};
 use crate::oracle::Oracle;
 use crate::store::{
     AppendOutcome, BlobStore, EventStore, NewEvent, StateStore, Timeline, pin_event_blobs,
 };
-use crate::worker::{CapabilityRegistry, JobKind, RemoteNodeSession, WorkerPool};
+use crate::worker::{CapabilityRegistry, CapabilitySession, JobKind, WorkerPool};
 
 /// Per-token authorization policy binding a bearer secret to a specific `SourceId` and plane set.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,17 +158,16 @@ impl Drop for DataSession {
     }
 }
 
-/// Construction dependencies for [`Gateway`].
-pub struct GatewayDeps {
-    pub events: Arc<dyn EventStore>,
-    pub state: Arc<dyn StateStore>,
-    pub blobs: Arc<dyn BlobStore>,
-    pub oracle: Arc<dyn Oracle>,
-    pub capabilities: Arc<CapabilityRegistry>,
-    pub workers: Arc<WorkerPool>,
-    pub inbox: InterruptQueue,
-    pub session_buffer_capacity: usize,
-    pub max_sync_batch: usize,
+pub(crate) struct GatewayInit {
+    pub(crate) events: Arc<dyn EventStore>,
+    pub(crate) state: Arc<dyn StateStore>,
+    pub(crate) blobs: Arc<dyn BlobStore>,
+    pub(crate) oracle: Arc<dyn Oracle>,
+    pub(crate) capabilities: Arc<CapabilityRegistry>,
+    pub(crate) workers: Arc<WorkerPool>,
+    pub(crate) inbox: Arc<InterruptQueue>,
+    pub(crate) session_buffer_capacity: usize,
+    pub(crate) max_sync_batch: usize,
 }
 
 /// Pure-Rust transport-agnostic gateway routing Data, Control, and Capability planes.
@@ -181,7 +178,7 @@ pub struct Gateway {
     oracle: Arc<dyn Oracle>,
     capabilities: Arc<CapabilityRegistry>,
     workers: Arc<WorkerPool>,
-    inbox: InterruptQueue,
+    inbox: Arc<InterruptQueue>,
     tokens: RwLock<HashMap<String, TokenPolicy>>,
     data_plane: RwLock<DataPlaneState>,
     session_buffer_capacity: usize,
@@ -200,20 +197,19 @@ impl std::fmt::Debug for Gateway {
 }
 
 impl Gateway {
-    /// Constructs a new [`Gateway`].
-    pub fn new(deps: GatewayDeps) -> Self {
+    pub(crate) fn new(init: GatewayInit) -> Self {
         Self {
-            events: deps.events,
-            state: deps.state,
-            blobs: deps.blobs,
-            oracle: deps.oracle,
-            capabilities: deps.capabilities,
-            workers: deps.workers,
-            inbox: deps.inbox,
+            events: init.events,
+            state: init.state,
+            blobs: init.blobs,
+            oracle: init.oracle,
+            capabilities: init.capabilities,
+            workers: init.workers,
+            inbox: init.inbox,
             tokens: RwLock::new(HashMap::new()),
             data_plane: RwLock::new(DataPlaneState::default()),
-            session_buffer_capacity: deps.session_buffer_capacity.max(1),
-            max_sync_batch: deps.max_sync_batch.max(1),
+            session_buffer_capacity: init.session_buffer_capacity.max(1),
+            max_sync_batch: init.max_sync_batch.max(1),
             next_session_id: AtomicU64::new(1),
         }
     }
@@ -481,7 +477,7 @@ impl Gateway {
         token: &str,
         source: &Source,
         capabilities: Vec<CapabilitySpec>,
-    ) -> Result<(RemoteNodeSession, mpsc::Receiver<CapabilityInbound>)> {
+    ) -> Result<(CapabilitySession, mpsc::Receiver<CapabilityInbound>)> {
         let policy = self.authenticate(token)?;
         if !policy.allow_capability {
             return Err(KernelError::Unauthorized(format!(
@@ -503,10 +499,10 @@ impl Gateway {
         Ok((session, inbound_rx))
     }
 
-    /// Routes an incoming [`CapabilityOutbound`] result frame for an active [`RemoteNodeSession`].
+    /// Routes an incoming [`CapabilityOutbound`] result frame for an active [`CapabilitySession`].
     pub fn handle_capability_outbound(
         &self,
-        session: &RemoteNodeSession,
+        session: &CapabilitySession,
         frame: CapabilityOutbound,
     ) -> Result<bool> {
         match &frame {
@@ -668,12 +664,7 @@ impl Gateway {
             }
         };
 
-        let spawned = self.workers.dispatch(kind, source, target).await?;
-        let job = spawned.job.clone();
-        let noop_cancel = CancelToken::new();
-        let _ = spawned
-            .wait_inline_or_detach(Duration::ZERO, &noop_cancel)
-            .await;
+        let job = self.workers.dispatch(kind, source, target).await?;
         Ok(json!({ "job": job }))
     }
 }

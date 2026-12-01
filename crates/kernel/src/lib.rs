@@ -7,14 +7,15 @@
 //! Subdomains form a strict one-way acyclic dependency graph:
 //! `store` & `telemetry` <- `oracle` <- `worker` <- `engine`.
 
-pub mod cancel;
+mod cancel;
+mod error;
+
 pub mod engine;
-pub mod error;
 pub mod oracle;
 pub mod store;
 pub mod telemetry;
 pub mod worker;
 
 pub use cancel::CancelToken;
-pub use engine::{Kernel, KernelConfig, KernelDeps};
+pub use engine::{Kernel, KernelConfig};
 pub use error::{KernelError, Result};
