@@ -240,7 +240,7 @@ fn control_and_capability_plane_frames_apply_clean_defaults() -> TestResult {
     assert_eq!(capabilities.len(), 1);
     let spec: &mut CapabilitySpec = &mut capabilities[0];
     assert_eq!(spec.scope, None);
-    assert!(spec.locks.is_empty());
+    assert_eq!(spec.locks, Vec::<String>::new());
     assert_eq!(spec.interrupt_policy, InterruptPolicy::Cancel);
 
     // Gateway overwrites scope upon authenticated registration.
