@@ -1,0 +1,90 @@
+# Architecture
+
+This document is the ordered map of the repository: composition, modules, seams, and extension points. Read it before changing structure. Per-module detail lives in the owning module's documentation; durable decision rationale lives in [docs/decisions/](../docs/decisions/).
+
+## Overview
+
+**O-Machine** takes its name from Alan Turing's 1939 *Oracle Machine* (`o-machine`): a deterministic state machine operating over an unbounded tape that consults an external oracle for reasoning or action, records every outcome back onto the tape, and continues running indefinitely.
+
+O-Machine is designed as a cloud-authoritative, headless Rust microkernel for a continuous personal AI agent governed by four architectural principles:
+
+1. **Single authoritative tape with point-to-point channel routing**: Cloud `EventStore` persists both the **main timeline** (`Timeline::Main`, `job_id = None`) and isolated **background job timelines** (`Timeline::Job(job_id)`, `job_id = Some(id)`) in one immutable table for 100% auditability and replay. External surfaces follow point-to-point channel routing: replies and streams target the originating `Source`, and reconnecting clients incrementally sync only their own `SourceId` slice without cross-device broadcast noise.
+2. **Orthogonal separation of facts, context, state, blobs, and telemetry**: `EventStore` records immutable cognitive and action facts (`EventKind`: `User`, `Assistant`, `CapabilityResult`); `Context` is a transient per-step model input projected by `ContextHook` against the target `ModelSpec`; derived KV state and hot-reloadable configuration live in `StateStore`; content-addressed multimodal payloads and offloaded large tool outputs live in `BlobStore`; non-blocking `Usage` accounting and operational traces flow into `Telemetry`.
+3. **Single-core foreground + parallel isomorphic workers**: User attention forms a single foreground timeline sharing the exact same multi-step inference-and-capability loop as background `SubTask` workers. Foreground mounts only five lightweight built-in capabilities (`dispatch`, `steer`, `cancel`, `send`, `read_blob`) so it remains instantaneously streamable and preemptible, while `WorkerPool` executes external capabilities and flat single-layer `SubTask` jobs concurrently.
+4. **Unified three-plane gateway and universal capability boundary**: `Gateway` enforces handshake token authentication and `SourceId` binding across three orthogonal planes (**Data**, **Control**, and **Capability**). Every MCP tool, skill, plugin, remote device node, and peripheral scheduler/webhook integrates through these planes and `Capability` without bloating the microkernel.
+
+## Target workspace layout and acyclic dependency DAG
+
+Product crates are built bottom-up in strict topological order without cyclic dependencies or throwaway scaffolding:
+
+```text
+o-machine/
+├── crates/
+│   ├── proto/          # Zero-dependency serializable contracts (event, capability, wire)
+│   └── kernel/         # Cloud microkernel subdomains:
+│       ├── store       # EventStore, StateStore, BlobStore traits & PostgreSQL/storage backends
+│       ├── telemetry   # Non-blocking Usage accounting & operational TelemetryEntry sink
+│       ├── oracle      # Context, ModelSpec, multi-model routing, zero-copy streaming & failover
+│       ├── worker      # Capability, total-order Resource leases, CapabilityRegistry, WorkerPool
+│       └── engine      # Priority InterruptQueue, ContextHook, Gateway, and Kernel assembly
+├── docs/               # Architecture map, testing policy, specs, MADR decisions, postmortems
+└── scripts/            # Deterministic repository governance gates
+```
+
+```mermaid
+flowchart LR
+    EXT["Surfaces / Peripherals / Remote Nodes"] --> PROTO["proto · Pure Data Contracts"]
+    STORE["kernel::store · Persistence"] --> PROTO
+    TEL["kernel::telemetry · Usage & Diagnostics"] --> PROTO
+
+    ORC["kernel::oracle · Context & Streaming Inference"] --> STORE
+    ORC --> TEL
+
+    WRK["kernel::worker · Capabilities / Ordered Leases / Pool"] --> ORC
+    WRK --> STORE
+    WRK --> TEL
+
+    ENG["kernel::engine · Interrupts / Hooks / Gateway / Kernel"] --> WRK
+    ENG --> ORC
+    ENG --> STORE
+    ENG --> TEL
+```
+
+## Communication planes and runtime seams
+
+| Plane | Transport | Responsibility | Target boundary |
+|---|---|---|---|
+| **Data Plane** | Full-duplex persistent stream | Idempotent input (`Send` + `Ack`), scoped `Cancel`, per-`SourceId` paginated `Sync`; non-blocking per-connection delivery of transient `Stream` previews and committed main-timeline `Event` facts | `EventStore`, `Engine` |
+| **Control Plane** | Stateless RPC + raw binary stream | Hot configuration updates, direct background job dispatch, `Timeline::Job` audit queries, `Usage` analytics, and zero-base64 `BlobData` binary upload/download | `StateStore`, `BlobStore`, `EventStore`, `CapabilityRegistry`, `WorkerPool`, `Telemetry` |
+| **Capability Plane** | Outbound reverse persistent stream | Heartbeat-monitored remote nodes and plugins dynamically registering `CapabilitySpec` (with `scope` overwritten by `Gateway`), receiving `Invoke` / `Cancel`, and releasing leases on disconnect | `CapabilityRegistry` |
+
+## Reliability and performance invariants
+
+1. **Zero-copy streaming and loss-free cancellation accounting**: Tool-call JSON fragment assembly and reasoning signatures stay encapsulated inside `Oracle::infer`, emitting borrowed `InferDelta<'_>` slices with zero per-token heap allocation and borrowing `InferRequest<'_>` across multi-step loops without `O(N²)` `Context` cloning. Mid-stream `CancelToken` preemption returns `InferOutcome { interrupted: true, usage, .. }` so partial token consumption is always recorded.
+2. **Deterministic pre-output failover**: `Oracle` automatically fails over across configured fallback models on pre-first-delta connection timeouts, HTTP 429, or 5xx errors (re-adapting `ModelSpec` MIME capabilities), and strictly aborts without cross-model text splicing once any delta has been emitted.
+3. **Partial-index timeline isolation and atomic idempotency**: `EventStore::append` deduplicates external inputs in one database round-trip via a partial unique index on `(source_id, idempotency_key) WHERE idempotency_key IS NOT NULL`, while partial indexes on `WHERE job_id IS NULL` and `WHERE job_id IS NOT NULL` keep main-timeline projection and `Sync` `O(limit)` regardless of background `SubTask` step volume.
+4. **Oversized output offloading and pin-before-append `BlobStore` lifecycle**: Tool outputs exceeding the inline byte threshold are automatically stored in content-addressed (SHA-256) `BlobStore` as ephemeral blobs and replaced in `CapabilityResult` with a preview plus `BlobId` for `read_blob` inspection. Only `Timeline::Main` events call `blobs.pin` strictly **before** `events.append`; `Timeline::Job` intermediate screenshots and logs retain TTL expiration.
+5. **Deadlock-free total-order `Resource` leases and crash convergence**: `WorkerPool` resolves `(scope, lock)` into `Resource` keys, sorts them in deterministic lexicographical order, and acquires leases atomically; node disconnect immediately frees held leases and fails in-flight calls (except `InterruptPolicy::Detach`). Active jobs register lightweight entries in `StateStore` so unexpected kernel restarts surface explicit interruption notices rather than silent loss.
+6. **Hot-path isolation**: `Telemetry::record` enqueues synchronously in memory for asynchronous batch persistence, and `ContextHook::build` performs only fast `StateStore` / `EventStore` reads on the foreground hot path while rolling summaries and memory extraction run asynchronously in the background.
+
+## Extension points
+
+- **`Capability` (`kernel::worker`)**: Universal execution seam for local tools, MCP servers, and remote device nodes; supports optional policy wrappers (such as human approval gates over `Part::Data`) without wire or kernel changes.
+- **`ContextHook` (`kernel::engine`)**: Pluggable context assembly seam projecting `Timeline::Main`, `StateStore`, and `RuntimeView` into `Context`.
+- **`Oracle` (`kernel::oracle`)**: Pluggable multi-vendor LLM routing, streaming protocol adaptation, and multimodal fallback seam.
+- **`EventStore` / `StateStore` / `BlobStore` / `Telemetry` (`kernel::store`, `kernel::telemetry`)**: Pluggable persistence and observability backends.
+
+## Conventions
+
+- New behavior goes on documented extension points; a decision record is required when a core-flow change chooses among meaningful alternatives.
+- Explicit > implicit at boundaries: defaulting is an explicit step in the owning implementation, never a hidden fallback.
+- Registrations are effects: every contribution goes through the owning registry and cleans up leases and registrations deterministically on teardown.
+- Cross-boundary identifiers (`SourceId`, `BlobId`, `JobId`) and timeline selectors (`Timeline<'_>`) carry explicit domain types at module seams.
+
+## Change procedure
+
+1. Trace the current owners of the flow you change.
+2. For a risk-boundary change, obtain an Approved spec in [docs/specs/](../docs/specs/).
+3. Record durable design choices in [docs/decisions/](../docs/decisions/) when genuine alternatives exist.
+4. Update this document and the owning module docs in the same change.
+5. Run `node scripts/run-gates.mjs` and relevant crate tests; commit verified progress promptly in atomic commits.

@@ -1,0 +1,52 @@
+---
+name: repo-review
+description: Use when reviewing a pull request or a change in this repository — orients the reviewer to this repository's standards (AGENTS.md conventions, decision log, gates) and the review-specific checks that code alone cannot show
+---
+
+# Reviewing a change in this repository
+
+Read the diff, the owning docs, the decision log, and enough surrounding code to understand the design before judging it. **Blocking requirements** are hard: a violation blocks the change. **Manual checks** rank remaining risk by this project's real failure modes — apply the ones the change touches, not every one, to every change.
+
+## Sources of truth
+
+- [AGENTS.md](../../../AGENTS.md): standing repository rules.
+- [docs/AGENTS.md](../../../docs/AGENTS.md): documentation placement and prose discipline.
+- [docs/decisions/](../../../docs/decisions/): durable design rationale. Disagreement with a decision record is a design discussion, not an automatic veto.
+- [docs/specs/](../../../docs/specs/): risk-triggered change contracts.
+- [docs/testing.md](../../../docs/testing.md): risk-to-layer selection, test topology, evidence rules, and maintenance budget.
+- [docs/architecture.md](../../../docs/architecture.md): the module map and seams.
+
+## Blocking requirements
+
+### Universal (applies to any repository)
+
+1. **New prose receives semantic review.** Critically review every added or changed Markdown passage, JSDoc, comment, prompt, description, diagnostic, and visible string. Verify required coverage, accuracy, placement, and editorial quality against the owning code or behavior; automated checks do not establish those properties.
+2. **Docs match the code.** Config, defaults, errors, wire fields, events, and public behavior update the owning docs and JSDoc in the same diff.
+3. **Contracts and decisions use the right artifact.** A risk-boundary change has an Approved spec; a durable choice with real alternatives has a decision record. Do not demand an ADR as a change log.
+4. **Tests provide minimum sufficient behavior evidence.** Name the meaningful regression each changed test prevents and place its primary evidence at the lowest sufficiently real boundary. A fix links an existing deterministic reproduction or adds a regression test that fails before the fix and passes afterward; redundant coverage or implementation-only assertions do not satisfy this requirement.
+5. **External-source provenance is retained.** If implementation is materially derived from a paper, article, community post, benchmark, research report, or copied/adapted code, cite it at the closest stable code location or link that location to a decision record whose `## Links` cites the source. A pull request, issue, prompt, or chat-only citation does not count; copied or adapted material also preserves applicable license and NOTICE requirements.
+
+### Project-specific (instantiated at seed time from this project's own rules)
+
+1. **Strict module DAG acyclicity:** Preserve the one-way dependency graph in [docs/architecture.md](../../../docs/architecture.md) (`proto` ← `store` & `telemetry` ← `oracle` ← `worker` ← `engine`); `proto` must never depend on `kernel` or async runtime traits.
+2. **Pin-before-append blob safety:** Any `Timeline::Main` event referencing `Part::Blob` must call `BlobStore::pin` before `EventStore::append` so committed main-timeline events never reference collectable ephemeral blobs, while `Timeline::Job` intermediate blobs remain unpinned for TTL cleanup.
+3. **Total-order resource locking and disconnect cleanup:** `WorkerPool` must sort `(scope, key)` `Resource` leases in deterministic lexicographical order before atomic acquisition, and `CapabilityRegistry` must release all held leases and fail in-flight calls (except `InterruptPolicy::Detach`) immediately upon capability-plane disconnect.
+4. **Deterministic failover and cancellation accounting:** `Oracle::infer` may fail over across models only before emitting the first `InferDelta`, and must still return `InferOutcome { interrupted: true, usage, .. }` when cancelled via `CancelToken` so partial `Usage` is recorded.
+
+## Manual checks
+
+### Project-specific (instantiated at seed time from this project's stack and known failure modes)
+
+- **Non-blocking gateway delivery and routing:** Trace `Gateway` outbound paths to confirm `Stream` and `Event` frames route strictly point-to-point to the target `Source` through bounded non-blocking per-connection queues so slow clients never backpressure `Engine`, and verify `InterruptQueue` coalesces only same-`Source` inputs.
+- **Zero-copy multi-step inference hot path:** Verify `InferRequest<'_>` and `InferDelta<'_>` borrow `Context` and SSE buffers rather than cloning growing `Context` histories across `SubTask` loops, and check that oversized `CapabilityResult` outputs offload to `BlobStore` before persistence.
+- **Database partial-index and idempotency alignment:** Inspect `EventStore` SQL migrations and queries against `Timeline::Main` (`WHERE job_id IS NULL`), `Timeline::Job` (`WHERE job_id IS NOT NULL`), and `(source_id, idempotency_key) WHERE idempotency_key IS NOT NULL` to ensure real PostgreSQL integration tests cover duplicate retries and timeline isolation per [docs/testing.md](../../../docs/testing.md).
+- **Isomorphic loop topology:** Confirm Foreground mounts only the lightweight built-in capabilities (`dispatch`, `steer`, `cancel`, `send`, `read_blob`) and `SubTask` workers never mount `dispatch` or `send`, preserving flat single-layer worker topology and single-persona output.
+
+### Universal fallbacks (apply where the project has no specific rule)
+
+- **Intent and interface contracts:** trace both sides of every changed interface. Confirm the implementation matches the change and any decision record, including errors, cancellation, ownership, and disposal.
+- **Lifecycle and concurrency:** for async setup, callbacks, processes, or teardown, check races before publication, cancellation during awaits, independent error reporting, and complete cleanup.
+- **Human readability:** read changed code from its entry point downward. The primary path stays understandable without opening every helper. Challenge abstractions that only forward or rename, mixed abstraction levels, misleading or generic names, new synonyms for existing concepts, and logic outside its owning boundary. Block when these make behavior unreliable to infer, hide effects or cost, or violate established vocabulary or boundaries; otherwise report subjective polish as advisory. Line counts, parameter counts, duplication, and complexity scores are signals, not verdicts.
+- **Scope and necessity:** map each abstraction, option, defensive copy, and compatibility path to its current contract and consumer. Challenge unrelated features and speculative generality.
+- **Bounds cover the final operation:** probe tiny and exact limits, oversized chunks, and multibyte text for byte limits.
+- **Test value and boundary:** identify the contract each changed test owns, challenge duplicate evidence, and use the real shipped entry path whenever packaging, configuration, process setup, or wiring is part of the risk.

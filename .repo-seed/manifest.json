@@ -1,0 +1,293 @@
+{
+  "version": 1,
+  "repoSeedVersion": "0.6.5",
+  "lastSyncCommit": null,
+  "config": {
+    "license": "MPL-2.0",
+    "branchConvention": "main",
+    "monorepo": false
+  },
+  "governance": {
+    "paths": {
+      "architecture": "docs/architecture.md",
+      "testing": "docs/testing.md",
+      "decisions": "docs/decisions",
+      "specs": "docs/specs",
+      "postmortems": "docs/postmortems"
+    },
+    "externalSources": {}
+  },
+  "capabilities": {
+    "version": 1,
+    "items": {
+      "baseline": {
+        "state": "enabled"
+      },
+      "spec": {
+        "state": "enabled",
+        "mode": "repo"
+      },
+      "decisions": {
+        "state": "enabled"
+      },
+      "postmortems": {
+        "state": "enabled"
+      },
+      "ci": {
+        "state": "enabled"
+      },
+      "community": {
+        "state": "enabled"
+      },
+      "codeowners": {
+        "state": "enabled"
+      }
+    }
+  },
+  "files": [
+    {
+      "path": "AGENTS.md",
+      "sha256": "bc60d8f87b70cda7e0fcacddc9aca474a3ceb076b0025d76d03051eacb126480",
+      "category": "instruction",
+      "capability": "baseline"
+    },
+    {
+      "path": "CLAUDE.md",
+      "sha256": "573138e19d3359c451b7898112a03167e4e7bf356ecd698dc87d933d37de0b96",
+      "category": "instruction",
+      "capability": "baseline"
+    },
+    {
+      "path": "docs/AGENTS.md",
+      "sha256": "134e5a28d1507fac4bca101df9b4b096fbb020431d5b40af8fb63eaccf5785ff",
+      "category": "docs",
+      "capability": "baseline"
+    },
+    {
+      "path": "docs/architecture.md",
+      "sha256": "576b7c6e34ef32f0b964b5ba05e3c65f7cf717e7009bcf7b0ddf2e5ef6e8bd6d",
+      "category": "docs",
+      "capability": "baseline"
+    },
+    {
+      "path": "docs/development.md",
+      "sha256": "5b56f68e90716491b2a47c5ad36bfad745d4d1a3d21b0a4783c21ec1318dfe39",
+      "category": "docs",
+      "capability": "baseline"
+    },
+    {
+      "path": "docs/testing.md",
+      "sha256": "8a0c6b48913e670c855d7baa82a162e39a35ffdd45920e3e1a84dfdadebef60c",
+      "category": "docs",
+      "capability": "baseline"
+    },
+    {
+      "path": ".agents/skills/repo-review/SKILL.md",
+      "sha256": "cb6719fa7c209022d5f07ef911841d0f49a83266c7615066bbe2d144a6796450",
+      "category": "skill",
+      "capability": "baseline",
+      "userModified": true
+    },
+    {
+      "path": ".agents/skills/repo-governance/SKILL.md",
+      "sha256": "b3fabb95d7b93c6258b59297ad7245b5b16f9ed16c614be7bb394c97215a846c",
+      "category": "skill",
+      "capability": "baseline"
+    },
+    {
+      "path": "scripts/capabilities.mjs",
+      "sha256": "5a10706df3211b62365a58e8d2a61f2b6b2b799f31f5b78188f45405fb86dd38",
+      "category": "gate",
+      "capability": "baseline"
+    },
+    {
+      "path": "scripts/governance-config.mjs",
+      "sha256": "37f39619b0aa082d0107d1c8d91144489c89b01f1b31602d40dc0b3f2500138e",
+      "category": "gate",
+      "capability": "baseline"
+    },
+    {
+      "path": "scripts/audit-governance.mjs",
+      "sha256": "8e3bb2c6aa8b66a2d95a5170c9a8c7ea13eec79fc5de71613441ef17212a6e6c",
+      "category": "gate",
+      "capability": "baseline"
+    },
+    {
+      "path": "scripts/run-gates.mjs",
+      "sha256": "7442033b0a7239fa5bdb5afe91cf1018c9549e2b21be8ee6f595f524be84ed4c",
+      "category": "gate",
+      "capability": "baseline"
+    },
+    {
+      "path": "scripts/verify-doc-links.mjs",
+      "sha256": "5502500d5f09a60b2aebcc23a5ffdffd876434b4927863035e612baefc44b653",
+      "category": "gate",
+      "capability": "baseline"
+    },
+    {
+      "path": "scripts/verify-placeholders.mjs",
+      "sha256": "c8cb05ce91cd15864e1c803327be4c1ddb9c7a4c836f73aa311f02a881c3f961",
+      "category": "gate",
+      "capability": "baseline"
+    },
+    {
+      "path": "scripts/verify-manifest.mjs",
+      "sha256": "0be76f51cc1c873296ef49fe04d79b6370fab6f0c9d723fcfb22cb6966aeca68",
+      "category": "gate",
+      "capability": "baseline"
+    },
+    {
+      "path": "scripts/install-hooks.mjs",
+      "sha256": "fbb14a4889e322ddc4ce326a953c286b70ab881cfbbb8beab9a7bc237dc3b7e8",
+      "category": "gate",
+      "capability": "baseline"
+    },
+    {
+      "path": "CONTRIBUTING.md",
+      "sha256": "80ce6de99190bf2542da656bb3e07256c86184508538fa7bbfdfd55c7d7c9fc6",
+      "category": "meta",
+      "capability": "baseline"
+    },
+    {
+      "path": "LICENSE",
+      "sha256": "3f3d9e0024b1921b067d6f7f88deb4a60cbe7a78e76c64e3f1d7fc3b779b9d04",
+      "category": "meta",
+      "capability": "baseline",
+      "userModified": true
+    },
+    {
+      "path": ".editorconfig",
+      "sha256": "e3146b348c6eda13df225e5ebcfe1a2b861af1025d2e59016895b33a81fc7a3f",
+      "category": "meta",
+      "capability": "baseline"
+    },
+    {
+      "path": ".gitattributes",
+      "sha256": "5c3b2ff1cf34c6e0a482bdccbef050bd662149fd0084341ad18180e84fcde618",
+      "category": "meta",
+      "capability": "baseline"
+    },
+    {
+      "path": ".repo-seed/update-strategy.md",
+      "sha256": "59e7398379df413e36eb508fb1637f787afff55fe5635adc262f2b914a16e686",
+      "category": "meta",
+      "capability": "baseline"
+    },
+    {
+      "path": ".github/pull_request_template.md",
+      "sha256": "5b2db85304170bc600cbb68b98a6d758dfdc5cd6dc51a85677df111cf2720ff0",
+      "category": "github",
+      "capability": "baseline"
+    },
+    {
+      "path": ".github/ISSUE_TEMPLATE/bug.md",
+      "sha256": "011aaa5301e6fe2db8c2ef70911da79b122c2ca4235105fc917ee3ea8574c43f",
+      "category": "github",
+      "capability": "baseline"
+    },
+    {
+      "path": ".github/ISSUE_TEMPLATE/feature.md",
+      "sha256": "328dc950ab01003d7e41495f37407eb07f6828f9bc5ffe6053590f2a6f7d53eb",
+      "category": "github",
+      "capability": "baseline"
+    },
+    {
+      "path": "docs/specs/README.md",
+      "sha256": "8be78a47a00645d9e3ab459901eccaf46d2f6dbc06eb119741c50b4e0b2dea9d",
+      "category": "docs",
+      "capability": "spec"
+    },
+    {
+      "path": "scripts/verify-specs.mjs",
+      "sha256": "951c7e29af4b0b9b0c5e43aaa9c6b0520f25538c3ce45acdd5cb3e5ba39082c8",
+      "category": "gate",
+      "capability": "spec"
+    },
+    {
+      "path": "docs/decisions/README.md",
+      "sha256": "35990721824a7ef20977f65f348e59ecc055f8581a901f4ec97f1c7ba2e562fd",
+      "category": "docs",
+      "capability": "decisions"
+    },
+    {
+      "path": "docs/decisions/0000-use-markdown-architectural-decision-records.md",
+      "sha256": "77f5a0631fa74ff5daa9948f6ecb0a7e1441e4c7657fdb325ae1a7d627628513",
+      "category": "docs",
+      "capability": "decisions"
+    },
+    {
+      "path": "docs/decisions/0001-repo-seed-is-a-skill-not-a-template.md",
+      "sha256": "171ad64e4848e9c3620a7a656d3ed680caa64bcd4c4124adf2d6045c8b5dce46",
+      "category": "docs",
+      "capability": "decisions"
+    },
+    {
+      "path": "docs/decisions/0002-self-governing-repository-design.md",
+      "sha256": "4d9142ebc29979ec1cdc11463544e98b9108064981af4b8627d3a2f8fded20c5",
+      "category": "docs",
+      "capability": "decisions"
+    },
+    {
+      "path": "docs/decisions/0003-repo-review-instantiated-per-project.md",
+      "sha256": "51d0f26bbe73bcdca7fe5e487ecd6382b3c28a33f174cb58d7223252951223b2",
+      "category": "docs",
+      "capability": "decisions"
+    },
+    {
+      "path": ".agents/skills/repo-decisions/SKILL.md",
+      "sha256": "dbf2b80e462d3bf95b83a03824d074050ab87c190840e07ef3a4b773fb7eed7b",
+      "category": "skill",
+      "capability": "decisions"
+    },
+    {
+      "path": "scripts/verify-decisions.mjs",
+      "sha256": "576adf85c3bfaf49224b968d8e067de6d2492eacba7a6ff3acdf5ef3b59db79c",
+      "category": "gate",
+      "capability": "decisions"
+    },
+    {
+      "path": "docs/postmortems/README.md",
+      "sha256": "50e8116bc03378e2046003756f63438d2ea97d40c6f9c49c4bfe560a7be9b3ab",
+      "category": "docs",
+      "capability": "postmortems"
+    },
+    {
+      "path": "scripts/verify-postmortems.mjs",
+      "sha256": "ca7f293805914ada56a9656f1595e5a010ab3c7febdf61b5bf9673b91bbbc7cb",
+      "category": "gate",
+      "capability": "postmortems"
+    },
+    {
+      "path": ".github/workflows/ci.yml",
+      "sha256": "5dd414d907029dfc0a87605df6757a1c8ef7d48a54ad237ff05c0126398cef32",
+      "category": "github",
+      "extension": "ci",
+      "capability": "ci"
+    },
+    {
+      "path": "SECURITY.md",
+      "sha256": "92d9074bc8735b23347f0b4e55bf138d78fb2900456e975606a05b2dfaf35f8a",
+      "category": "meta",
+      "extension": "community",
+      "capability": "community"
+    },
+    {
+      "path": "CODE_OF_CONDUCT.md",
+      "sha256": "4170295ab80390e8ca53163219e9700d2dcb5a7495c4f9ed4b75c2c1f8446b93",
+      "category": "meta",
+      "extension": "community",
+      "capability": "community"
+    },
+    {
+      "path": "CODEOWNERS",
+      "sha256": "56fc3d75d6e33d7848a3aa109b3d554d8c6ee03debf0434052cfc5698fbe6946",
+      "category": "meta",
+      "extension": "codeowners",
+      "capability": "codeowners"
+    }
+  ],
+  "artifactPolicy": {
+    "version": 1,
+    "legacy": []
+  }
+}
