@@ -13,23 +13,41 @@ O-Machine is designed as a cloud-authoritative, headless Rust microkernel for a 
 3. **Single-core foreground + parallel isomorphic workers**: User attention forms a single foreground timeline sharing the exact same multi-step inference-and-capability loop as background `SubTask` workers. Foreground mounts only five lightweight built-in capabilities (`dispatch`, `steer`, `cancel`, `send`, `read_blob`) so it remains instantaneously streamable and preemptible, while `WorkerPool` executes external capabilities and flat single-layer `SubTask` jobs concurrently.
 4. **Unified three-plane gateway and universal capability boundary**: `Gateway` enforces handshake token authentication and `SourceId` binding across three orthogonal planes (**Data**, **Control**, and **Capability**). Every MCP tool, skill, plugin, remote device node, and peripheral scheduler/webhook integrates through these planes and `Capability` without bloating the microkernel.
 
-## Target workspace layout and acyclic dependency DAG
+## Target repository layout and acyclic dependency DAG
 
-Product crates are built bottom-up in strict topological order without cyclic dependencies or throwaway scaffolding:
+The repository is organized into four orthogonal top-level zones (`crates/`, `extensions/`, `apps/`, `deploy/`) so the pure Rust microkernel stays free of heavy infrastructure or multi-language frontend dependencies as the project grows (directories are created on demand as each component lands, never as empty placeholders):
 
 ```text
 o-machine/
-├── crates/
-│   ├── proto/          # Zero-dependency serializable contracts (event, capability, wire)
-│   └── kernel/         # Cloud microkernel subdomains:
-│       ├── store       # EventStore, StateStore, BlobStore traits & PostgreSQL/storage backends
-│       ├── telemetry   # Non-blocking Usage accounting & operational TelemetryEntry sink
-│       ├── oracle      # Context, ModelSpec, multi-model routing, zero-copy streaming & failover
-│       ├── worker      # Capability, total-order Resource leases, CapabilityRegistry, WorkerPool
-│       └── engine      # Priority InterruptQueue, ContextHook, Gateway, and Kernel assembly
-├── docs/               # Architecture map, testing policy, specs, MADR decisions, postmortems
-└── scripts/            # Deterministic repository governance gates
+├── crates/                 # Pure Rust core libraries and production infrastructure drivers
+│   ├── proto/              # Zero-dependency serializable contracts (event, capability, wire)
+│   ├── kernel/             # Pure microkernel (traits, scheduler, leases, 5 built-in primitives; zero DB/HTTP deps)
+│   ├── store-pg/           # PostgreSQL + object-storage backends (EventStore, StateStore, BlobStore, Telemetry)
+│   ├── oracle/             # Multi-vendor LLM routing, SSE streaming assembly, and deterministic failover
+│   └── gateway/            # Three-plane network server (WebSocket, raw BlobData HTTP streams, token auth)
+├── extensions/             # First-party pluggable extensions and standard capability packs
+│   ├── memory/             # Default ContextHook (sliding window, async rolling compaction, memory extraction)
+│   ├── scheduler/          # Persistent cron & reminder component (schedule capabilities + StateStore)
+│   ├── mcp/                # Standard MCP server host adapter
+│   ├── channels/           # Messaging channel bridges (Feishu, webhooks, etc.)
+│   └── device/             # Standard device node capabilities (shell, fs, screen, CUA)
+├── apps/                   # Shippable multi-platform executables and client surfaces (multi-language)
+│   ├── server/             # Cloud authoritative daemon assembling kernel + drivers + cloud extensions
+│   ├── cli/                # Cross-platform terminal client
+│   ├── node/               # Cross-platform lightweight device node daemon (outbound Capability Plane)
+│   ├── voice/              # Full-duplex realtime voice bridge (e.g. LiveKit / Pipecat)
+│   ├── web/                # Web console and Timeline::Job audit inspector (TypeScript)
+│   ├── desktop/            # Native desktop shell / companion overlay (macOS / Windows / Linux)
+│   └── mobile/             # Mobile client and pocket node (iOS / Android)
+├── deploy/                 # Multi-platform packaging, installers, and deployment manifests
+│   ├── docker/             # Cloud container images and Compose stacks
+│   ├── installers/         # Cross-platform install scripts, Homebrew formulae, .deb/.rpm/.pkg configs
+│   └── services/           # System service templates (Linux systemd / macOS launchd)
+├── docs/                   # Architecture map, testing policy, specs, MADR decisions, postmortems
+└── scripts/                # Deterministic repository governance gates
 ```
+
+Within the core domain (`proto` and the five logical subdomains of `kernel`), dependencies form a strict one-way DAG built bottom-up without cyclic references:
 
 ```mermaid
 flowchart LR

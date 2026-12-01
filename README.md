@@ -87,20 +87,33 @@ flowchart TB
     RG <==> EC
 ```
 
-### Target Workspace Layout
+### Target Repository Layout
+
+The monorepo is partitioned into four orthogonal zones (`crates/`, `extensions/`, `apps/`, `deploy/`) to keep the Rust microkernel pure while supporting multi-language surfaces, pluggable capability packs, and cross-platform distribution:
 
 ```text
 o-machine/
-├── crates/
-│   ├── proto/          # Zero-dependency serializable contracts (event, capability, wire)
-│   └── kernel/         # Cloud microkernel subdomains:
-│       ├── store       # EventStore, StateStore, BlobStore & PostgreSQL/object-storage backends
-│       ├── telemetry   # Non-blocking Usage accounting & operational TelemetryEntry sink
-│       ├── oracle      # Context, ModelSpec, multi-model routing, zero-copy streaming & failover
-│       ├── worker      # Capability, total-order Resource leases, CapabilityRegistry, WorkerPool
-│       └── engine      # Priority InterruptQueue, ContextHook, Gateway, and Kernel assembly
-├── docs/               # Architecture map, testing policy, specs, MADR decision log, postmortems
-└── scripts/            # Deterministic repository governance gates
+├── crates/                 # Pure Rust core libraries & infrastructure drivers
+│   ├── proto/              # Zero-dependency serializable contracts (event, capability, wire)
+│   ├── kernel/             # Pure microkernel (traits, scheduler, leases, 5 built-in primitives)
+│   ├── store-pg/           # PostgreSQL & object-storage persistence (Event, State, Blob, Telemetry)
+│   ├── oracle/             # Multi-vendor LLM routing, SSE streaming & deterministic failover
+│   └── gateway/            # Three-plane network transport (WS, raw BlobData streams, token auth)
+├── extensions/             # First-party pluggable hooks, capability packs & channel bridges
+│   ├── memory/             # Default ContextHook & asynchronous rolling compaction
+│   ├── scheduler/          # Persistent cron & reminder component
+│   ├── mcp/                # Standard MCP server host adapter
+│   ├── channels/           # Messaging bridges (Feishu, webhooks, etc.)
+│   └── device/             # Device node capabilities (shell, fs, screen, CUA)
+├── apps/                   # Shippable executables & multi-platform client surfaces
+│   ├── server/             # Cloud authoritative daemon
+│   ├── cli/                # Cross-platform terminal client
+│   ├── node/               # Cross-platform remote device node daemon
+│   ├── voice/              # Full-duplex realtime voice adapter
+│   └── web · desktop · mobile  # Multi-platform visual & companion surfaces
+├── deploy/                 # Docker stacks, system service units & cross-platform installers
+├── docs/                   # Architecture map, testing policy, specs, MADR decision log, postmortems
+└── scripts/                # Deterministic repository governance gates
 ```
 
 ---

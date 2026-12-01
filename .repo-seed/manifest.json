@@ -65,7 +65,7 @@
     },
     {
       "path": "docs/architecture.md",
-      "sha256": "576b7c6e34ef32f0b964b5ba05e3c65f7cf717e7009bcf7b0ddf2e5ef6e8bd6d",
+      "sha256": "23e35ed3f1951cc66ccdeeb8da34af15c760421f06ec7e06be95687be37eaccc",
       "category": "docs",
       "capability": "baseline"
     },
@@ -77,7 +77,7 @@
     },
     {
       "path": "docs/testing.md",
-      "sha256": "8a0c6b48913e670c855d7baa82a162e39a35ffdd45920e3e1a84dfdadebef60c",
+      "sha256": "0000a779b89938188c9dccfa7a0b1eaf15b104b7af4dcf23f4e613f8edef35d4",
       "category": "docs",
       "capability": "baseline"
     },

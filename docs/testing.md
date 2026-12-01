@@ -16,9 +16,10 @@ Name the behavior or invariant at risk before writing a test. Choose the lowest 
 ## Test topology
 
 - **Current repository state**: Product crates have not been created yet; deterministic governance gates in `scripts/` (`node scripts/run-gates.mjs`) are the active executable checks. Do not create empty test directories speculatively before their owning crate lands.
-- **Target Rust workspace conventions** (adopted bottom-up as each layer in [docs/architecture.md](architecture.md) lands):
-  - Colocated unit tests (`#[cfg(test)] mod tests`) inside `crates/proto/src/` and `crates/kernel/src/` own pure domain invariants, serde wire stability, and deterministic lock-ordering logic.
-  - Crate-level `tests/` directories under `crates/proto/tests/` and `crates/kernel/tests/` own public contract golden suites, real PostgreSQL persistence/idempotency/partial-index verification, SSE stream cancellation accounting, and concurrent `Resource` lease stress tests.
+- **Target repository conventions** (adopted bottom-up as each zone in [docs/architecture.md](architecture.md) lands):
+  - `crates/*`: Colocated unit tests (`#[cfg(test)] mod tests`) inside `src/` own pure domain invariants, serde wire stability, and deterministic lock-ordering logic; crate-level `tests/` directories own public contract golden suites (`crates/proto/tests/`), real PostgreSQL persistence/idempotency/partial-index suites (`crates/store-pg/tests/`), SSE cancellation accounting (`crates/oracle/tests/`), and concurrent `Resource` lease stress tests (`crates/kernel/tests/`).
+  - `extensions/*`: Focused integration tests per extension against `kernel` traits and deterministic harnesses.
+  - `apps/*`: End-to-end tests exercising real shipped entry points (`apps/server`, `apps/cli`, `apps/node`, and client surfaces) in each target ecosystem's native test runner.
   - Fixtures stay beside the test suite that owns them and move to shared test helpers only when multiple suites depend on the exact same fixture.
 
 Follow the ecosystem's discoverable convention rather than forcing a universal tree. Colocated unit tests are valid where idiomatic; cross-module and system tests belong in clearly named repository-level roots. Keep a fixture beside the test that owns it and promote it to shared infrastructure only when multiple contracts genuinely share it.
