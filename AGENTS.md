@@ -24,21 +24,26 @@ See [docs/architecture.md](docs/architecture.md) for the module map and seams. D
 
 Write code for human readers. Keep the primary logic path visible; introduce an abstraction only when it hides more complexity than its indirection adds; choose names that reveal domain meaning, effects, and cost; use one repository term per concept; and keep behavior within its owning boundary.
 
+During pre-1.0 agile development, keep a single canonical code path: never introduce backward-compatibility shims, deprecated aliases, dual-track flags, or dead legacy fallback branches. When a contract evolves, rewrite all in-repository callers directly in the same change.
+
 ## Commands
 
+- Test: `cargo test --workspace --all-features`
+- Lint: `cargo fmt --all -- --check && cargo clippy --workspace --all-targets --all-features -- -D warnings`
 - Gates: `node scripts/run-gates.mjs`
 
-Run the shared gate runner before every commit. Add repository test and lint commands here once the Rust workspace (`Cargo.toml`) lands. CI or an installed pre-commit hook may repeat the exhaustive matrix.
+Run relevant tests while working and both the Rust lint/test commands and the shared gate runner before every commit. CI or an installed pre-commit hook may repeat the exhaustive matrix.
 
 ## Governance loop (hard rules)
 
-1. Run `node scripts/run-gates.mjs` before every commit; install the optional pre-commit capability only with user authorization.
+1. Run `node scripts/run-gates.mjs` and the Rust lint/test suite before every commit; install the optional pre-commit capability only with user authorization.
 2. Commit verified changes promptly in small, atomic commits (and push verified milestones to `origin` when requested or appropriate) so in-progress work is never lost; never commit broken states or force-push.
-3. Record a decision in [docs/decisions/](docs/decisions/) when a change chooses among meaningful alternatives whose rationale may be revisited; decisions are not a change log.
-4. Risk-boundary changes start from an Approved spec in [docs/specs/](docs/specs/); routine changes are exempt.
-5. A subtle, systemic, or costly escaped failure earns a postmortem in [docs/postmortems/](docs/postmortems/) linked to a permanent guardrail.
-6. Implementation materially derived from an external source retains provenance at the closest stable repository location; follow [docs/development.md](docs/development.md#source-attribution).
-7. The only upgrade channel for the seeded governance layer is re-running the repo-seed skill. Never hand-edit seeded files to "match upstream"; re-run the skill instead.
+3. Evolve along a single clean mainline without backward-compatibility shims or dual-track paths during pre-1.0 iteration.
+4. Record a decision in [docs/decisions/](docs/decisions/) when a change chooses among meaningful alternatives whose rationale may be revisited; decisions are not a change log.
+5. Risk-boundary changes start from an Approved spec in [docs/specs/](docs/specs/); routine changes are exempt.
+6. A subtle, systemic, or costly escaped failure earns a postmortem in [docs/postmortems/](docs/postmortems/) linked to a permanent guardrail.
+7. Implementation materially derived from an external source retains provenance at the closest stable repository location; follow [docs/development.md](docs/development.md#source-attribution).
+8. The only upgrade channel for the seeded governance layer is re-running the repo-seed skill. Never hand-edit seeded files to "match upstream"; re-run the skill instead.
 
 ## Security rules
 

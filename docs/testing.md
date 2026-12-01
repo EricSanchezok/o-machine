@@ -15,7 +15,7 @@ Name the behavior or invariant at risk before writing a test. Choose the lowest 
 
 ## Test topology
 
-- **Current repository state**: Product crates have not been created yet; deterministic governance gates in `scripts/` (`node scripts/run-gates.mjs`) are the active executable checks. Do not create empty test directories speculatively before their owning crate lands.
+- **Current repository state**: `crates/proto` owns colocated ID invariant unit tests (`crates/proto/src/id.rs`) and golden three-plane wire contract suites (`crates/proto/tests/wire_contract.rs`), alongside deterministic governance gates in `scripts/` (`node scripts/run-gates.mjs`). Do not create empty test directories for unimplemented crates before their owning crate lands.
 - **Target repository conventions** (adopted bottom-up as each zone in [docs/architecture.md](architecture.md) lands):
   - `crates/*`: Colocated unit tests (`#[cfg(test)] mod tests`) inside `src/` own pure domain invariants, serde wire stability, and deterministic lock-ordering logic; crate-level `tests/` directories own public contract golden suites (`crates/proto/tests/`), real PostgreSQL persistence/idempotency/partial-index suites (`crates/store-pg/tests/`), SSE cancellation accounting (`crates/oracle/tests/`), and concurrent `Resource` lease stress tests (`crates/kernel/tests/`).
   - `extensions/*`: Focused integration tests per extension against `kernel` traits and deterministic harnesses.

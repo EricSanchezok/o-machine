@@ -6,17 +6,23 @@ English is the working language of this repository. This document covers contrib
 
 - Git
 - Node.js >= 18 (deterministic governance gates in `scripts/`)
-- Rust stable toolchain and PostgreSQL 16+ (required once crate implementation begins)
+- Rust >= 1.98 (`edition = "2024"`, `cargo fmt`, `cargo clippy`)
+- PostgreSQL 16+ (required once `crates/store-pg` integration suites run)
 
 ## Daily workflow
 
-1. Pull or branch from `main` per [CONTRIBUTING.md](../CONTRIBUTING.md).
+1. Work directly on a clean mainline or short-lived branch per [CONTRIBUTING.md](../CONTRIBUTING.md), keeping a single canonical implementation path with zero legacy compatibility shims.
 2. Make a focused change; update any affected spec, durable decision, documentation, and behavior evidence in the same change.
 3. Run the repository governance gates:
    ```sh
    node scripts/run-gates.mjs
    ```
-4. Once the Rust workspace lands, run the relevant crate test and lint suites before committing.
+4. Run the Rust formatting, lint, and test suites:
+   ```sh
+   cargo fmt --all -- --check
+   cargo clippy --workspace --all-targets --all-features -- -D warnings
+   cargo test --workspace --all-features
+   ```
 5. Commit verified progress promptly in small, atomic commits with a message that states the *why* (including a decision record reference when applicable) so work is never lost in uncommitted local state.
 
 ## Source attribution

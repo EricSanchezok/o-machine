@@ -1,0 +1,45 @@
+# Foundational protocol and domain data contracts (`crates/proto`)
+
+Artifact-Version: 1
+Status: Implemented
+
+## Intent
+
+Define O-Machine's zero-dependency Rust protocol and domain data contracts in `crates/proto` so the cloud microkernel, infrastructure drivers, CLI, remote capability nodes, and cross-language clients share one unambiguous, type-safe, zero-copy wire and persistence vocabulary without runtime or transport coupling.
+
+Non-goals: async storage/inference traits, network I/O, or database drivers (owned by `crates/kernel`, `crates/store-pg`, `crates/oracle`, and `crates/gateway`).
+
+## Contract
+
+1. **Zero-allocation validated identifiers (`proto::id`)**:
+   - `SourceId`, `BlobId`, and `JobId` wrap `Arc<str>` (`#[repr(transparent)]`) so cloning across snapshots, events, and resource lock tables is `O(1)` atomic reference counting and `HashMap<Id, _>` supports zero-allocation `&str` lookup via `Borrow<str>`.
+   - Construction (`new` / `TryFrom`) and JSON deserialization reject empty or whitespace-only strings with `IdError::Empty`; JSON serialization emits plain strings (`#[serde(transparent)]`).
+2. **Binary safety boundary (`BlobData`)**:
+   - `BlobData { mime, name, bytes: Bytes }` provides `O(1)` reference-counted binary slicing and intentionally omits `serde::Serialize` and `serde::Deserialize` so binary assets cannot be accidentally JSON-encoded as byte integer arrays.
+3. **Deterministic cross-language JSON wire tagging (`proto::capability`, `proto::event`, `proto::wire`)**:
+   - `InterruptPolicy` serializes in `snake_case` (`"cancel"` default, `"detach"`, `"atomic"`).
+   - Tagged enums (`Part`, `EventKind`, `ClientFrame`, `StreamFrame`, `ServerFrame`, `CapabilityOutbound`, `CapabilityInbound`) use flat internal tagging `#[serde(tag = "type", rename_all = "snake_case")]` over struct/map payloads so non-Rust clients parse uniform `{"type": "..."}` JSON objects.
+   - Optional fields (`Option<T>`) and empty collections (`reasoning`, `calls`, `locks`, `meta`) default cleanly on deserialization and omit empty noise on serialization where specified.
+4. **Strict intra-crate DAG and workspace lints**:
+   - Module dependency order inside `crates/proto` is strictly acyclic (`id` ← `capability` ← `event` ← `wire`).
+   - Workspace enforces `unsafe_code = "forbid"` and denies `unwrap_used`, `expect_used`, `todo`, `unimplemented`, and `dbg_macro`.
+
+## Plan
+
+1. Initialize root `Cargo.toml` workspace (`edition = "2024"`, `rust-version = "1.98"`) with workspace lints and `crates/proto`.
+2. Implement `id.rs`, `capability.rs`, `event.rs`, `wire.rs`, and `lib.rs` in `crates/proto/src/`.
+3. Lock wire schemas and memory-sharing invariants with golden contract tests in `crates/proto/tests/wire_contract.rs` and enable Rust CI checks.
+
+## Verification
+
+- `cargo fmt --all -- --check`
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings`
+- `cargo test --workspace --all-features`
+- `node scripts/run-gates.mjs`
+
+## Evidence
+
+- Workspace manifest and lint gates: [Cargo.toml](../../Cargo.toml)
+- Domain ID, event, capability, and three-plane wire contracts: [crates/proto/src/lib.rs](../../crates/proto/src/lib.rs), [crates/proto/src/id.rs](../../crates/proto/src/id.rs), [crates/proto/src/capability.rs](../../crates/proto/src/capability.rs), [crates/proto/src/event.rs](../../crates/proto/src/event.rs), [crates/proto/src/wire.rs](../../crates/proto/src/wire.rs)
+- Golden JSON wire contract and zero-copy invariant suite: [crates/proto/tests/wire_contract.rs](../../crates/proto/tests/wire_contract.rs)
+- Automated Rust + governance CI workflow: [.github/workflows/ci.yml](../../.github/workflows/ci.yml)

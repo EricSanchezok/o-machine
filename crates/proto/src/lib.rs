@@ -1,0 +1,22 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Pure serializable domain and three-plane wire contracts for O-Machine.
+//!
+//! Module dependency order inside `proto` is strictly acyclic:
+//! `id` <- `capability` <- `event` <- `wire`.
+
+pub mod capability;
+pub mod event;
+pub mod id;
+pub mod wire;
+
+pub use bytes::Bytes;
+pub use id::{BlobId, IdError, JobId, SourceId};
+
+/// Dynamic JSON value shared across structured payloads and arguments.
+pub type Value = serde_json::Value;
+
+/// Key-value object map used for extensible metadata and model parameters.
+pub type Map<K, V> = serde_json::Map<K, V>;

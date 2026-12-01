@@ -47,7 +47,7 @@
   "files": [
     {
       "path": "AGENTS.md",
-      "sha256": "bc60d8f87b70cda7e0fcacddc9aca474a3ceb076b0025d76d03051eacb126480",
+      "sha256": "ecbd1000f0088fd63bade5e5422224d4ec8ffcb1dab751a2b3f505d0fe362870",
       "category": "instruction",
       "capability": "baseline"
     },
@@ -71,19 +71,19 @@
     },
     {
       "path": "docs/development.md",
-      "sha256": "5b56f68e90716491b2a47c5ad36bfad745d4d1a3d21b0a4783c21ec1318dfe39",
+      "sha256": "7dc75b5112d2911f87eff2738dca41fcbd31e298d65b5f05a589a57ac1a8c149",
       "category": "docs",
       "capability": "baseline"
     },
     {
       "path": "docs/testing.md",
-      "sha256": "0000a779b89938188c9dccfa7a0b1eaf15b104b7af4dcf23f4e613f8edef35d4",
+      "sha256": "ea5153c6d20989c1af0f9d8884807223443af2c2d42300b67142eb7ca132ed88",
       "category": "docs",
       "capability": "baseline"
     },
     {
       "path": ".agents/skills/repo-review/SKILL.md",
-      "sha256": "cb6719fa7c209022d5f07ef911841d0f49a83266c7615066bbe2d144a6796450",
+      "sha256": "8f506aecef191b15c9a7089b49c6b766faa30b8b301bdc5bbe0bb490268727b2",
       "category": "skill",
       "capability": "baseline",
       "userModified": true
@@ -259,7 +259,7 @@
     },
     {
       "path": ".github/workflows/ci.yml",
-      "sha256": "5dd414d907029dfc0a87605df6757a1c8ef7d48a54ad237ff05c0126398cef32",
+      "sha256": "9cc3beb5745c497313b9b8e4137665387d6ad2003c81100e8b445e96e253d335",
       "category": "github",
       "extension": "ci",
       "capability": "ci"

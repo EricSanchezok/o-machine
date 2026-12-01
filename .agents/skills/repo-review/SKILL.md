@@ -32,6 +32,7 @@ Read the diff, the owning docs, the decision log, and enough surrounding code to
 2. **Pin-before-append blob safety:** Any `Timeline::Main` event referencing `Part::Blob` must call `BlobStore::pin` before `EventStore::append` so committed main-timeline events never reference collectable ephemeral blobs, while `Timeline::Job` intermediate blobs remain unpinned for TTL cleanup.
 3. **Total-order resource locking and disconnect cleanup:** `WorkerPool` must sort `(scope, key)` `Resource` leases in deterministic lexicographical order before atomic acquisition, and `CapabilityRegistry` must release all held leases and fail in-flight calls (except `InterruptPolicy::Detach`) immediately upon capability-plane disconnect.
 4. **Deterministic failover and cancellation accounting:** `Oracle::infer` may fail over across models only before emitting the first `InferDelta`, and must still return `InferOutcome { interrupted: true, usage, .. }` when cancelled via `CancelToken` so partial `Usage` is recorded.
+5. **Single-track pre-1.0 evolution:** Reject backward-compatibility shims, deprecated aliases, dual-track code paths, or dead legacy fallback branches; contract changes must update all in-repository callers directly in the same diff.
 
 ## Manual checks
 
