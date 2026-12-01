@@ -65,19 +65,19 @@
     },
     {
       "path": "docs/architecture.md",
-      "sha256": "23e35ed3f1951cc66ccdeeb8da34af15c760421f06ec7e06be95687be37eaccc",
+      "sha256": "9258d4c95170dc6098cf1462c6cecc9e51ce7911ffb7b2cb7c5c6f96af3ea49b",
       "category": "docs",
       "capability": "baseline"
     },
     {
       "path": "docs/development.md",
-      "sha256": "7dc75b5112d2911f87eff2738dca41fcbd31e298d65b5f05a589a57ac1a8c149",
+      "sha256": "6f1aaeac052851f200445ae1d6446cf53d51ad73e2a9e2695b0b0a2ddc9407a3",
       "category": "docs",
       "capability": "baseline"
     },
     {
       "path": "docs/testing.md",
-      "sha256": "ea5153c6d20989c1af0f9d8884807223443af2c2d42300b67142eb7ca132ed88",
+      "sha256": "8daa7d3073014f6ea9058e95507093ac7d9116068f09da0b79f56cc42d480970",
       "category": "docs",
       "capability": "baseline"
     },

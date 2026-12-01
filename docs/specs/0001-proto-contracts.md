@@ -7,7 +7,7 @@ Status: Implemented
 
 Define O-Machine's zero-dependency Rust protocol and domain data contracts in `crates/proto` so the cloud microkernel, infrastructure drivers, CLI, remote capability nodes, and cross-language clients share one unambiguous, type-safe, zero-copy wire and persistence vocabulary without runtime or transport coupling.
 
-Non-goals: async storage/inference traits, network I/O, or database drivers (owned by `crates/kernel`, `crates/store-pg`, `crates/oracle`, and `crates/gateway`).
+Non-goals: async storage/inference traits, network I/O, or database drivers (owned by `crates/kernel`, `crates/storage`, `crates/oracle`, and `crates/gateway`).
 
 ## Contract
 

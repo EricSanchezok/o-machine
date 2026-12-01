@@ -19,12 +19,12 @@ The repository is organized into four orthogonal top-level zones (`crates/`, `ex
 
 ```text
 o-machine/
-├── crates/                 # Pure Rust core libraries and production infrastructure drivers
+├── crates/                 # Pure Rust core libraries and feature-gated backend adapters
 │   ├── proto/              # Zero-dependency serializable contracts (event, capability, wire)
-│   ├── kernel/             # Pure microkernel (traits, scheduler, leases, 5 built-in primitives; zero DB/HTTP deps)
-│   ├── store-pg/           # PostgreSQL + object-storage backends (EventStore, StateStore, BlobStore, Telemetry)
+│   ├── kernel/             # Pure microkernel (5 subdomains: store, telemetry, oracle, worker, engine; zero DB/HTTP deps)
+│   ├── storage/            # Persistence backends gated by Cargo features (memory/, postgres/, sqlite/, fs/, s3/)
 │   ├── oracle/             # Multi-vendor LLM routing, SSE streaming assembly, and deterministic failover
-│   └── gateway/            # Three-plane network server (WebSocket, raw BlobData HTTP streams, token auth)
+│   └── gateway/            # Three-plane network transport adapter (WebSocket, raw BlobData HTTP streams)
 ├── extensions/             # First-party pluggable extensions and standard capability packs
 │   ├── memory/             # Default ContextHook (sliding window, async rolling compaction, memory extraction)
 │   ├── scheduler/          # Persistent cron & reminder component (schedule capabilities + StateStore)

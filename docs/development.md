@@ -7,7 +7,7 @@ English is the working language of this repository. This document covers contrib
 - Git
 - Node.js >= 18 (deterministic governance gates in `scripts/`)
 - Rust >= 1.98 (`edition = "2024"`, `cargo fmt`, `cargo clippy`)
-- PostgreSQL 16+ (required once `crates/store-pg` integration suites run)
+- PostgreSQL 16+ (optional; required only when running `crates/storage` `postgres` backend integration suites)
 
 ## Daily workflow
 

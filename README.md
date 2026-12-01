@@ -93,12 +93,12 @@ The monorepo is partitioned into four orthogonal zones (`crates/`, `extensions/`
 
 ```text
 o-machine/
-├── crates/                 # Pure Rust core libraries & infrastructure drivers
+├── crates/                 # Pure Rust core libraries & feature-gated backend adapters
 │   ├── proto/              # Zero-dependency serializable contracts (event, capability, wire)
-│   ├── kernel/             # Pure microkernel (traits, scheduler, leases, 5 built-in primitives)
-│   ├── store-pg/           # PostgreSQL & object-storage persistence (Event, State, Blob, Telemetry)
+│   ├── kernel/             # Pure microkernel (store, telemetry, oracle, worker, engine)
+│   ├── storage/            # Persistence backends via Cargo features (memory, postgres, sqlite, fs, s3)
 │   ├── oracle/             # Multi-vendor LLM routing, SSE streaming & deterministic failover
-│   └── gateway/            # Three-plane network transport (WS, raw BlobData streams, token auth)
+│   └── gateway/            # Three-plane network transport adapter (WS, raw BlobData streams)
 ├── extensions/             # First-party pluggable hooks, capability packs & channel bridges
 │   ├── memory/             # Default ContextHook & asynchronous rolling compaction
 │   ├── scheduler/          # Persistent cron & reminder component
