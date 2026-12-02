@@ -30,7 +30,7 @@ Non-goals: concrete database/object-storage backends (`crates/storage`), LLM ven
 
 1. Add `crates/kernel` to root `Cargo.toml` with minimal dependencies (`proto`, `tokio`, `tokio-util`, `async-trait`, `thiserror`).
 2. Implement foundational primitives (`cancel`, `clock`, `error`) and the five public subdomains (`store`, `telemetry`, `oracle`, `worker`, `engine`) keeping internal execution mechanisms strictly `pub(crate)`.
-3. Verify all concurrency, preemption, lock-ordering, offloading, single-shot metering, backpressure, and historical curve query invariants in `crates/kernel/tests/kernel_flow.rs`.
+3. Verify all concurrency, preemption, lock-ordering, offloading, single-shot metering, backpressure, and historical curve query invariants in `crates/kernel/tests/integration/`.
 
 ## Verification
 
@@ -45,4 +45,4 @@ Non-goals: concrete database/object-storage backends (`crates/storage`), LLM ven
 - Subdomain boundaries and dual-tier observability: [crates/kernel/src/store.rs](../../crates/kernel/src/store.rs), [crates/kernel/src/telemetry.rs](../../crates/kernel/src/telemetry.rs), [crates/kernel/src/oracle.rs](../../crates/kernel/src/oracle.rs)
 - Worker leases, capability registry, unified turn/capability execution, and pool: [crates/kernel/src/worker/mod.rs](../../crates/kernel/src/worker/mod.rs), [crates/kernel/src/worker/lease.rs](../../crates/kernel/src/worker/lease.rs), [crates/kernel/src/worker/registry.rs](../../crates/kernel/src/worker/registry.rs), [crates/kernel/src/worker/turn.rs](../../crates/kernel/src/worker/turn.rs), [crates/kernel/src/worker/pool.rs](../../crates/kernel/src/worker/pool.rs)
 - Engine queue, built-ins, gateway, and `Kernel` runtime: [crates/kernel/src/engine/mod.rs](../../crates/kernel/src/engine/mod.rs), [crates/kernel/src/engine/queue.rs](../../crates/kernel/src/engine/queue.rs), [crates/kernel/src/engine/builtins.rs](../../crates/kernel/src/engine/builtins.rs), [crates/kernel/src/engine/gateway.rs](../../crates/kernel/src/engine/gateway.rs)
-- End-to-end concurrency, observability, and failure-mode verification suite: [crates/kernel/tests/kernel_flow.rs](../../crates/kernel/tests/kernel_flow.rs)
+- Modular end-to-end concurrency, observability, and failure-mode verification suite: [crates/kernel/tests/integration/main.rs](../../crates/kernel/tests/integration/main.rs), [crates/kernel/tests/integration/dispatch.rs](../../crates/kernel/tests/integration/dispatch.rs), [crates/kernel/tests/integration/preemption.rs](../../crates/kernel/tests/integration/preemption.rs), [crates/kernel/tests/integration/capability.rs](../../crates/kernel/tests/integration/capability.rs), [crates/kernel/tests/integration/gateway.rs](../../crates/kernel/tests/integration/gateway.rs), [crates/kernel/tests/integration/observability.rs](../../crates/kernel/tests/integration/observability.rs)

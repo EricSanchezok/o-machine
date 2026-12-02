@@ -78,13 +78,13 @@
     },
     {
       "path": "docs/testing.md",
-      "sha256": "8daa7d3073014f6ea9058e95507093ac7d9116068f09da0b79f56cc42d480970",
+      "sha256": "3f005457905770c74756fc2ba27d98ab0b8b01c59444aa4a7d03347111336c3c",
       "category": "docs",
       "capability": "baseline"
     },
     {
       "path": ".agents/skills/repo-review/SKILL.md",
-      "sha256": "629d95cddda3bca7dcab2c468aa8d81b02d457fcf0753d8c754506be14d14280",
+      "sha256": "bfdbeda0759a9d440f7c132b764895f3ad9ba9b4547bd8dc353909ff9de3c316",
       "category": "skill",
       "capability": "baseline",
       "userModified": true
