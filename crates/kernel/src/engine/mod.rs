@@ -25,7 +25,7 @@ use builtins::{CancelCapability, DispatchCapability, SendCapability, SteerCapabi
 use gateway::GatewayInit;
 
 use crate::cancel::CancelToken;
-use crate::clock::now_unix_ms;
+use crate::clock::{Clock, SystemClock};
 use crate::error::{KernelError, Result};
 use crate::oracle::{
     Context, GenerateRequest, InferCaller, InferDelta, InferOutcome, ModelSpec, Oracle,
@@ -198,6 +198,8 @@ impl Drop for ForegroundBusyGuard<'_> {
 /// Complete cloud-authoritative microkernel assembling `Gateway`, `InterruptQueue`, `WorkerPool`,
 /// `CapabilityRegistry`, `RuntimeMetrics`, and the full-duplex Foreground turn engine.
 pub struct Kernel {
+    /// Monotonic non-decreasing wall-clock source (`SystemClock` by default).
+    pub clock: Arc<dyn Clock>,
     /// Authoritative append-only event tape.
     pub events: Arc<dyn EventStore>,
     /// Derived key-value state and hot-reloadable configuration store.
@@ -240,9 +242,35 @@ impl std::fmt::Debug for Kernel {
 }
 
 impl Kernel {
-    /// Wires and initializes a new [`Kernel`] instance (`hooks` defaults to [`DefaultContextHook`] when empty).
+    /// Wires and initializes a new [`Kernel`] instance backed by [`SystemClock`]
+    /// (`hooks` defaults to [`DefaultContextHook`] when empty).
     pub fn new(
         config: KernelConfig,
+        events: Arc<dyn EventStore>,
+        state: Arc<dyn StateStore>,
+        blobs: Arc<dyn BlobStore>,
+        oracle: Arc<dyn Oracle>,
+        telemetry: Arc<dyn Telemetry>,
+        hooks: Vec<Arc<dyn ContextHook>>,
+    ) -> Self {
+        Self::with_clock(
+            config,
+            SystemClock::shared(),
+            events,
+            state,
+            blobs,
+            oracle,
+            telemetry,
+            hooks,
+        )
+    }
+
+    /// Wires and initializes a new [`Kernel`] instance with an explicit [`Clock`] implementation
+    /// (for deterministic virtual-time testing or replay).
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_clock(
+        config: KernelConfig,
+        clock: Arc<dyn Clock>,
         events: Arc<dyn EventStore>,
         state: Arc<dyn StateStore>,
         blobs: Arc<dyn BlobStore>,
@@ -255,6 +283,7 @@ impl Kernel {
         let inbox = Arc::new(InterruptQueue::with_metrics(Arc::clone(&metrics)));
         let capabilities = Arc::new(CapabilityRegistry::with_metrics(Arc::clone(&metrics)));
         let infer = InferCaller::new(
+            Arc::clone(&clock),
             Arc::clone(&oracle),
             Arc::clone(&blobs),
             Arc::clone(&telemetry),
@@ -275,6 +304,7 @@ impl Kernel {
 
         let workers = Arc::new(WorkerPool::new(WorkerPoolInit {
             config: config.worker.clone(),
+            clock: Arc::clone(&clock),
             events: Arc::clone(&events),
             state: Arc::clone(&state),
             blobs: Arc::clone(&blobs),
@@ -327,6 +357,7 @@ impl Kernel {
         };
 
         Self {
+            clock,
             events,
             state,
             blobs,
@@ -369,7 +400,7 @@ impl Kernel {
     pub fn sample_metrics(&self) {
         self.telemetry.record(TelemetryEntry::Metrics {
             snapshot: self.metrics.snapshot(),
-            created_at: now_unix_ms(),
+            created_at: self.clock.now_ms(),
         });
     }
 
@@ -397,7 +428,7 @@ impl Kernel {
             active_jobs: self.workers.active_jobs(),
             capabilities: self.capabilities.snapshot(),
             active_sources: self.gateway.active_sources(),
-            now: now_unix_ms(),
+            now: self.clock.now_ms(),
         };
 
         let mut ctx = Context::default();
@@ -412,6 +443,7 @@ impl Kernel {
     /// or partial interrupted [`Event`] committed to `Timeline::Main` (`None` if cancelled before output).
     pub async fn step(&self) -> Result<Option<Event>> {
         let (triggers, turn_cancel, _active_guard) = self.inbox.begin_turn(&self.shutdown).await?;
+        let _turn_cancel_guard = turn_cancel.drop_guard();
         let _busy_guard = ForegroundBusyGuard::acquire(&self.metrics);
 
         let target_source = select_reply_source(&triggers);
@@ -521,19 +553,19 @@ impl Kernel {
 
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                biased;
-                () = self.shutdown.cancelled() => break,
-                _ = ticker.tick() => {
-                    self.sample_metrics();
-                }
-            }
+        while self
+            .shutdown
+            .run_until_cancelled(ticker.tick())
+            .await
+            .is_some()
+        {
+            self.sample_metrics();
         }
     }
 
     /// Runs the Foreground turn loop and periodic [`RuntimeMetrics`] sampler until [`Kernel::shutdown`] is triggered.
     pub async fn run(&self) -> Result<()> {
+        let _shutdown_guard = self.shutdown.drop_guard();
         let foreground_loop = async {
             loop {
                 match self.step().await {

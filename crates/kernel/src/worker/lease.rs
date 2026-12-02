@@ -229,10 +229,8 @@ impl LeaseManager {
                 }
             }
 
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => return Err(KernelError::Cancelled),
-                () = &mut notified => {}
+            if cancel.run_until_cancelled(&mut notified).await.is_none() {
+                return Err(KernelError::Cancelled);
             }
         }
     }

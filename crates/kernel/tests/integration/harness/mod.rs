@@ -15,7 +15,7 @@ use kernel::oracle::Oracle;
 use kernel::store::{BlobStore, EventStore, StateStore};
 use kernel::telemetry::Telemetry;
 use kernel::worker::{Capability, InvokeContext};
-use kernel::{Kernel, KernelConfig};
+use kernel::{Clock, Kernel, KernelConfig, ManualClock};
 use proto::Value;
 use proto::capability::{CapabilityCall, CapabilitySpec};
 use proto::event::{AssistantTurn, Part};
@@ -27,6 +27,7 @@ pub(crate) use stores::{TestBlobStore, TestEventStore, TestStateStore, TestTelem
 
 pub(crate) struct TestHarness {
     pub(crate) kernel: Arc<Kernel>,
+    pub(crate) clock: Arc<ManualClock>,
     pub(crate) blobs: Arc<TestBlobStore>,
     pub(crate) events: Arc<TestEventStore>,
     pub(crate) state: Arc<TestStateStore>,
@@ -36,14 +37,19 @@ pub(crate) struct TestHarness {
 
 impl TestHarness {
     pub(crate) fn with_config(config: KernelConfig) -> Self {
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000));
         let blobs = Arc::new(TestBlobStore::default());
-        let events = Arc::new(TestEventStore::new(Arc::clone(&blobs)));
+        let events = Arc::new(TestEventStore::new(
+            Arc::clone(&blobs),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        ));
         let state = Arc::new(TestStateStore::default());
         let telemetry = Arc::new(TestTelemetry::default());
         let oracle = Arc::new(ScriptedOracle::default());
 
-        let kernel = Arc::new(Kernel::new(
+        let kernel = Arc::new(Kernel::with_clock(
             config,
+            Arc::clone(&clock) as Arc<dyn Clock>,
             Arc::clone(&events) as Arc<dyn EventStore>,
             Arc::clone(&state) as Arc<dyn StateStore>,
             Arc::clone(&blobs) as Arc<dyn BlobStore>,
@@ -54,6 +60,7 @@ impl TestHarness {
 
         Self {
             kernel,
+            clock,
             blobs,
             events,
             state,

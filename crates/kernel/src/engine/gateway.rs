@@ -558,7 +558,11 @@ impl Gateway {
             Ok(payload) => Ok(ControlResponse { ok: true, payload }),
             Err(err) => Ok(ControlResponse {
                 ok: false,
-                payload: json!({ "error": err.to_string() }),
+                payload: json!({
+                    "code": err.code(),
+                    "message": err.to_string(),
+                    "retryable": err.is_retryable(),
+                }),
             }),
         }
     }

@@ -13,7 +13,7 @@ use proto::{Map, Value};
 use serde::{Deserialize, Serialize};
 
 use crate::cancel::CancelToken;
-use crate::clock::now_unix_ms;
+use crate::clock::Clock;
 use crate::error::{KernelError, Result};
 use crate::store::BlobStore;
 use crate::telemetry::{RuntimeMetrics, Telemetry, TelemetryEntry, Usage};
@@ -152,6 +152,7 @@ pub trait Oracle: Send + Sync {
 /// `TelemetryEntry::Usage` and updates `RuntimeMetrics`.
 #[derive(Clone)]
 pub(crate) struct InferCaller {
+    clock: Arc<dyn Clock>,
     oracle: Arc<dyn Oracle>,
     blobs: Arc<dyn BlobStore>,
     telemetry: Arc<dyn Telemetry>,
@@ -160,12 +161,14 @@ pub(crate) struct InferCaller {
 
 impl InferCaller {
     pub(crate) fn new(
+        clock: Arc<dyn Clock>,
         oracle: Arc<dyn Oracle>,
         blobs: Arc<dyn BlobStore>,
         telemetry: Arc<dyn Telemetry>,
         metrics: Arc<RuntimeMetrics>,
     ) -> Self {
         Self {
+            clock,
             oracle,
             blobs,
             telemetry,
@@ -191,7 +194,7 @@ impl InferCaller {
                 self.telemetry.record(TelemetryEntry::Usage {
                     caller: caller.to_owned(),
                     usage: outcome.usage.clone(),
-                    created_at: now_unix_ms(),
+                    created_at: self.clock.now_ms(),
                 });
                 Ok(outcome)
             }

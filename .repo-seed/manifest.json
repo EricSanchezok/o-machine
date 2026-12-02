@@ -66,9 +66,10 @@
     },
     {
       "path": "docs/architecture.md",
-      "sha256": "d461cf9ceb9711d76f18f3f2abdd531a21cd18890b0943ae435db623348b8706",
+      "sha256": "bd89e884572a2e9580f3339fdd4e87df885406c3bca8f66fd4c2c3df20e13c3a",
       "category": "docs",
-      "capability": "baseline"
+      "capability": "baseline",
+      "userModified": true
     },
     {
       "path": "docs/development.md",

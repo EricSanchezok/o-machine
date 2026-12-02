@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use kernel::oracle::{Context, InferDelta, InferOutcome, InferRequest, ModelSpec, Oracle};
 use kernel::store::BlobStore;
 use kernel::telemetry::Usage;
-use kernel::{CancelToken, KernelError};
+use kernel::{CancelToken, KernelError, OracleErrorKind};
 use proto::capability::CapabilityCall;
 use proto::event::{AssistantTurn, Part, ReasoningBlock};
 use tokio::sync::Notify;
@@ -34,6 +34,7 @@ pub(crate) enum ScriptedStep {
         release: Arc<Notify>,
         turn: AssistantTurn,
     },
+    Fail(KernelError),
 }
 
 impl ScriptedStep {
@@ -105,10 +106,12 @@ impl ScriptedStep {
                 })
             }
             Self::Gated { release, turn } => {
-                tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => return Err(KernelError::Cancelled),
-                    () = release.notified() => {}
+                if cancel
+                    .run_until_cancelled(release.notified())
+                    .await
+                    .is_none()
+                {
+                    return Err(KernelError::Cancelled);
                 }
                 Ok(InferOutcome {
                     turn,
@@ -116,6 +119,7 @@ impl ScriptedStep {
                     interrupted: false,
                 })
             }
+            Self::Fail(err) => Err(err),
         }
     }
 }
@@ -184,7 +188,10 @@ impl Oracle for ScriptedOracle {
             .get_mut(req.model)
             .and_then(VecDeque::pop_front)
             .ok_or_else(|| {
-                KernelError::Oracle(format!("no scripted step left for '{}'", req.model))
+                KernelError::oracle(
+                    OracleErrorKind::InvalidRequest,
+                    format!("no scripted step left for '{}'", req.model),
+                )
             })?;
         next.execute(req.model, req.context, cancel, on_delta).await
     }

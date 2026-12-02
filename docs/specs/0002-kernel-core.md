@@ -11,7 +11,10 @@ Non-goals: concrete database/object-storage backends (`crates/storage`), LLM ven
 
 ## Contract
 
-1. **Acyclic subdomain & substrate boundaries (`clock`, `store`, `telemetry`, `oracle`)**:
+1. **Foundational primitives & acyclic substrate boundaries (`cancel`, `clock`, `error`, `store`, `telemetry`, `oracle`)**:
+   - `CancelToken` encapsulates `tokio-util` behind opaque `Send + Sync` futures, adds RAII `CancelGuard` (`drop_guard` / `into_drop_guard` / `disarm`) for scope-safe cancellation, and provides deterministic cancellation-first `run_until_cancelled`.
+   - `Clock` (`SystemClock` with lock-free monotonic `AtomicI64` floor against NTP backward skew + `ManualClock` for zero-sleep virtual-time testing) stamps all microkernel timestamps while elapsed durations strictly use monotonic `Instant`.
+   - `KernelError` pairs pure value semantics (`Clone + PartialEq + Eq`) with classified `StoreErrorKind` (`Unavailable`, `Conflict`, `Serialization`, `Internal`), `OracleErrorKind` (`RateLimited`, `Timeout`, `Unavailable`, `ContextOverflow`, `AuthFailed`, `InvalidRequest`, `StreamInterrupted`), `CapabilityTimeout`, and machine-actionable `code()`, `is_retryable()`, and `is_context_overflow()` predicates.
    - `EventStore`, `StateStore` (with typed JSON helpers `dyn StateStore::{get_typed, set_typed}`), `BlobStore`, `Telemetry`, and `Oracle` match the v1.0 architecture contracts 1:1.
    - Dual-tier observability pairs 1ns lock-free in-memory `RuntimeMetrics` (`MetricsSnapshot`) with timestamped historical `TelemetryEntry::{Usage, Metrics, Trace}` and cold-path async queries `Telemetry::{query_metrics, summarize_usage}`.
    - `Oracle::infer` serves as the streaming provider boundary while `GenerateRequest<'a>` and internal `InferCaller` (`Kernel::{generate, generate_text}`) guarantee every single-shot and multi-step LLM invocation records `TelemetryEntry::Usage` and updates `RuntimeMetrics` (including cancelled partial turns and error counters).
@@ -22,9 +25,9 @@ Non-goals: concrete database/object-storage backends (`crates/storage`), LLM ven
    - `WorkerPool` bounds concurrency via semaphore, persists `SubTask` trajectories to `Timeline::Job(job_id)` without pinning intermediate blobs, drains `steer` mailboxes between steps, enforces step/timeout limits, and registers active jobs in `StateStore` (`kernel:job:running:<id>`) for restart convergence.
 3. **Priority preemption, built-ins, `Gateway`, periodic sampler, and `Kernel` (`engine`)**:
    - `InterruptQueue` enforces `Urgent > High > Normal > Low`, atomically activates foreground `CancelToken` preemption on `begin_turn`, immediately preempts active foreground turns on `Urgent` input or matching-source `Cancel`, coalesces consecutive same-`SourceId` inputs, and isolates distinct `SourceId`s across turns.
-   - `ContextHook::build(&self, ctx, events, state, view)` projects `Context` before each Foreground turn; `Kernel` exposes its canonical `Arc` subsystem fields (`events`, `state`, `blobs`, `oracle`, `telemetry`, `metrics`, `hooks`, `capabilities`, `workers`, `gateway`, `inbox`) plus `generate`, `generate_text`, `sample_metrics`, and background periodic metrics sampling in `Kernel::run`.
+   - `ContextHook::build(&self, ctx, events, state, view)` projects `Context` before each Foreground turn; `Kernel` exposes its canonical `Arc` subsystem fields (`clock`, `events`, `state`, `blobs`, `oracle`, `telemetry`, `metrics`, `hooks`, `capabilities`, `workers`, `gateway`, `inbox`) plus `with_clock`, `generate`, `generate_text`, `sample_metrics`, and background periodic metrics sampling in `Kernel::run`.
    - Foreground mounts only built-in `dispatch` (with adaptive inline wait before background promotion), `steer`, `cancel`, `send`, and `read_blob`; `SubTask` mounts external capabilities plus `read_blob`.
-   - `Gateway` enforces `TokenPolicy` plane permissions across `DataSession` and `CapabilitySession`, deduplicates `ClientFrame::Send` idempotently with `ServerFrame::Ack`, scopes `Sync` by `SourceId`, tracks non-blocking `Stream` backpressure drops, and exposes Control Plane `"status"`, `"metrics.series"`, and `"usage.summary"`.
+   - `Gateway` enforces `TokenPolicy` plane permissions across `DataSession` and `CapabilitySession`, deduplicates `ClientFrame::Send` idempotently with `ServerFrame::Ack`, scopes `Sync` by `SourceId`, tracks non-blocking `Stream` backpressure drops, and exposes Control Plane `"status"`, `"metrics.series"`, and `"usage.summary"` with structured `{ "code", "message", "retryable" }` error payloads.
 
 ## Plan
 

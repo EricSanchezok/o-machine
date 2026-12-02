@@ -17,7 +17,7 @@ use serde_json::json;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
 use crate::cancel::CancelToken;
-use crate::clock::now_unix_ms;
+use crate::clock::Clock;
 use crate::error::{KernelError, Result};
 use crate::oracle::{Context, InferCaller, InferDelta};
 use crate::store::{BlobStore, EventStore, NewEvent, StateStore};
@@ -208,6 +208,7 @@ pub struct WorkerPool {
     state: Arc<dyn StateStore>,
     blobs: Arc<dyn BlobStore>,
     infer: InferCaller,
+    clock: Arc<dyn Clock>,
     telemetry: Arc<dyn Telemetry>,
     metrics: Arc<RuntimeMetrics>,
     registry: Arc<CapabilityRegistry>,
@@ -230,6 +231,7 @@ impl std::fmt::Debug for WorkerPool {
 
 pub(crate) struct WorkerPoolInit {
     pub(crate) config: WorkerConfig,
+    pub(crate) clock: Arc<dyn Clock>,
     pub(crate) events: Arc<dyn EventStore>,
     pub(crate) state: Arc<dyn StateStore>,
     pub(crate) blobs: Arc<dyn BlobStore>,
@@ -255,6 +257,7 @@ impl WorkerPool {
             state: init.state,
             blobs: init.blobs,
             infer: init.infer,
+            clock: init.clock,
             telemetry: init.telemetry,
             metrics: init.metrics,
             registry: init.registry,
@@ -412,6 +415,7 @@ impl WorkerPool {
         let job_for_task = job.clone();
 
         tokio::spawn(async move {
+            let _job_cancel_guard = job_cancel.drop_guard();
             let outcome = pool.execute_job(&job_for_task, steer_rx, &job_cancel).await;
             pool.finalize_spawned_job(job_for_task, &state_key, &handoff_worker, outcome)
                 .await;
@@ -449,8 +453,13 @@ impl WorkerPool {
         if let Err(err) = self.state.delete(state_key).await {
             self.telemetry.record(TelemetryEntry::Trace {
                 kind: "worker.state_cleanup_error".to_owned(),
-                payload: json!({ "job_id": job.id, "error": err.to_string() }),
-                created_at: now_unix_ms(),
+                payload: json!({
+                    "job_id": job.id,
+                    "code": err.code(),
+                    "retryable": err.is_retryable(),
+                    "message": err.to_string(),
+                }),
+                created_at: self.clock.now_ms(),
             });
         }
 
@@ -486,15 +495,11 @@ impl WorkerPool {
         steer_rx: Option<mpsc::UnboundedReceiver<String>>,
         cancel: &CancelToken,
     ) -> JobOutcome {
-        let permit = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return JobOutcome::Cancelled,
-            res = Arc::clone(&self.semaphore).acquire_owned() => {
-                match res {
-                    Ok(p) => p,
-                    Err(_) => return JobOutcome::Cancelled,
-                }
-            }
+        let Some(Ok(permit)) = cancel
+            .run_until_cancelled(Arc::clone(&self.semaphore).acquire_owned())
+            .await
+        else {
+            return JobOutcome::Cancelled;
         };
 
         let outcome = match &job.kind {
@@ -703,7 +708,7 @@ impl WorkerPool {
                         "job_id": job.id,
                         "timeout_ms": u64::try_from(self.config.subtask_timeout.as_millis()).unwrap_or(u64::MAX),
                     }),
-                    created_at: now_unix_ms(),
+                    created_at: self.clock.now_ms(),
                 });
                 JobOutcome::Failed {
                     error: format!(

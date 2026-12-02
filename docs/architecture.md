@@ -90,7 +90,7 @@ flowchart LR
 - **`Capability` (`kernel::worker`)**: Universal execution seam for local tools, MCP servers, and remote device nodes; supports optional policy wrappers (such as human approval gates over `Part::Data`) without wire or kernel changes.
 - **`ContextHook` (`kernel::engine`)**: Pluggable context assembly seam projecting `Timeline::Main`, `StateStore`, and `RuntimeView` into `Context`.
 - **`Oracle` (`kernel::oracle`)**: Pluggable multi-vendor LLM routing, streaming protocol adaptation, and multimodal fallback seam.
-- **`EventStore` / `StateStore` / `BlobStore` / `Telemetry` (`kernel::store`, `kernel::telemetry`)**: Pluggable persistence and observability backends.
+- **`EventStore` / `StateStore` / `BlobStore` / `Telemetry` / `Clock` (`kernel::store`, `kernel::telemetry`, `kernel::Clock`)**: Pluggable persistence, dual-tier observability, and monotonic wall-clock (`SystemClock` / `ManualClock`) boundaries.
 
 ## Conventions
 

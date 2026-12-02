@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use kernel::engine::TokenPolicy;
 use kernel::oracle::GenerateRequest;
-use kernel::{CancelToken, KernelConfig, KernelError};
+use kernel::{CancelToken, KernelConfig, KernelError, OracleErrorKind, StoreErrorKind};
 use proto::SourceId;
 use proto::event::{AssistantTurn, Part, Source};
 use proto::wire::ControlRequest;
@@ -65,6 +65,13 @@ async fn single_shot_generate_and_typed_state_store_meter_and_round_trip() -> Te
     assert_eq!(snap.infer_calls_total, 1);
     assert_eq!(snap.output_tokens_total, 19);
 
+    h.oracle.push_step(
+        "fast",
+        ScriptedStep::Fail(KernelError::oracle(
+            OracleErrorKind::ContextOverflow,
+            "prompt exceeded 200k window",
+        )),
+    );
     let err_res = h
         .kernel
         .generate(
@@ -72,8 +79,28 @@ async fn single_shot_generate_and_typed_state_store_meter_and_round_trip() -> Te
             &cancel,
         )
         .await;
-    assert!(matches!(err_res, Err(KernelError::Oracle(_))));
+    assert!(matches!(
+        err_res,
+        Err(ref e) if e.is_context_overflow() && !e.is_retryable() && e.code() == "oracle_context_overflow"
+    ));
     assert_eq!(h.kernel.metrics.snapshot().infer_errors_total, 1);
+
+    h.kernel
+        .state
+        .set("kernel:auth:corrupt", json!("not-an-object"))
+        .await?;
+    let bad_state = h
+        .kernel
+        .state
+        .get_typed::<TokenPolicy>("kernel:auth:corrupt")
+        .await;
+    assert!(matches!(
+        bad_state,
+        Err(KernelError::Store {
+            kind: StoreErrorKind::Serialization,
+            ..
+        })
+    ));
 
     let usage_sum = h
         .kernel
@@ -82,6 +109,70 @@ async fn single_shot_generate_and_typed_state_store_meter_and_round_trip() -> Te
         .await?;
     assert_eq!(usage_sum.calls, 1);
     assert_eq!(usage_sum.output_tokens, 19);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manual_clock_time_travel_slices_multi_day_metrics_and_usage_windows() -> TestResult {
+    let h = TestHarness::with_config(KernelConfig::default());
+    let day1 = h.clock.now_ms();
+    h.kernel.sample_metrics();
+
+    let cancel = CancelToken::new();
+    h.oracle.push_step(
+        "fast",
+        ScriptedStep::Immediate {
+            text_chunks: vec!["day1".to_owned()],
+            turn: text_turn("day1"),
+            output_tokens: 10,
+        },
+    );
+    h.kernel
+        .generate_text(
+            GenerateRequest::prompt("kernel:compactor", "fast", "", "d1"),
+            &cancel,
+        )
+        .await?;
+
+    // Advance virtual clock by 48 hours instantly without sleeping.
+    let day3 = h.clock.advance_ms(48 * 3_600_000);
+    h.kernel.sample_metrics();
+    h.oracle.push_step(
+        "fast",
+        ScriptedStep::Immediate {
+            text_chunks: vec!["day3".to_owned()],
+            turn: text_turn("day3"),
+            output_tokens: 33,
+        },
+    );
+    h.kernel
+        .generate_text(
+            GenerateRequest::prompt("kernel:compactor", "fast", "", "d3"),
+            &cancel,
+        )
+        .await?;
+
+    let recent_points = h
+        .kernel
+        .telemetry
+        .query_metrics(day3 - 1_000, day3 + 1_000, 10)
+        .await?;
+    assert_eq!(recent_points.len(), 1);
+    assert_eq!(recent_points[0].created_at, day3);
+
+    let day1_usage = h
+        .kernel
+        .telemetry
+        .summarize_usage(day1, day1 + 1_000, Some("kernel:compactor"))
+        .await?;
+    assert_eq!(day1_usage.output_tokens, 10);
+
+    let day3_usage = h
+        .kernel
+        .telemetry
+        .summarize_usage(day3, day3 + 1_000, Some("kernel:compactor"))
+        .await?;
+    assert_eq!(day3_usage.output_tokens, 33);
     Ok(())
 }
 

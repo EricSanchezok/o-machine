@@ -12,7 +12,7 @@ use proto::{BlobId, JobId, Value};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::error::{KernelError, Result};
+use crate::error::{KernelError, Result, StoreErrorKind};
 
 /// Draft event submitted to [`EventStore::append`] (`id` and `created_at` are assigned atomically).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,15 +146,22 @@ impl dyn StateStore + '_ {
         let Some(raw) = self.get(key).await? else {
             return Ok(None);
         };
-        serde_json::from_value(raw)
-            .map(Some)
-            .map_err(|e| KernelError::Store(format!("deserialize state key '{key}': {e}")))
+        serde_json::from_value(raw).map(Some).map_err(|e| {
+            KernelError::store(
+                StoreErrorKind::Serialization,
+                format!("deserialize state key '{key}': {e}"),
+            )
+        })
     }
 
     /// Serializes `value` as JSON and writes it to `key`.
     pub async fn set_typed<T: Serialize + Sync>(&self, key: &str, value: &T) -> Result<()> {
-        let raw = serde_json::to_value(value)
-            .map_err(|e| KernelError::Store(format!("serialize state key '{key}': {e}")))?;
+        let raw = serde_json::to_value(value).map_err(|e| {
+            KernelError::store(
+                StoreErrorKind::Serialization,
+                format!("serialize state key '{key}': {e}"),
+            )
+        })?;
         self.set(key, raw).await
     }
 }

@@ -324,10 +324,8 @@ impl InterruptQueue {
                 }
             }
 
-            tokio::select! {
-                biased;
-                () = shutdown.cancelled() => return Err(KernelError::ShuttingDown),
-                () = &mut notified => {}
+            if shutdown.run_until_cancelled(&mut notified).await.is_none() {
+                return Err(KernelError::ShuttingDown);
             }
         }
     }
@@ -357,10 +355,8 @@ impl InterruptQueue {
                 }
             }
 
-            tokio::select! {
-                biased;
-                () = shutdown.cancelled() => return Err(KernelError::ShuttingDown),
-                () = &mut notified => {}
+            if shutdown.run_until_cancelled(&mut notified).await.is_none() {
+                return Err(KernelError::ShuttingDown);
             }
         }
     }

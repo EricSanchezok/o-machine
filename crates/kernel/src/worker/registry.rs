@@ -149,25 +149,25 @@ impl Capability for RemoteCapability {
                 })
             }
             InterruptPolicy::Cancel | InterruptPolicy::Detach => {
-                tokio::select! {
-                    biased;
-                    () = ctx.cancel.cancelled() => {
-                        let removed = self
-                            .pending
-                            .write()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .remove(&call_id);
-                        if removed.is_some() {
-                            let _ = self.inbound_tx.try_send(CapabilityInbound::Cancel { call_id });
-                        }
-                        Err(KernelError::Cancelled)
-                    }
-                    res = rx => {
-                        res.unwrap_or_else(|_| Err(KernelError::CapabilityDisconnected {
+                if let Some(res) = ctx.cancel.run_until_cancelled(rx).await {
+                    res.unwrap_or_else(|_| {
+                        Err(KernelError::CapabilityDisconnected {
                             source_id: self.source_id.clone(),
                             call_id,
-                        }))
+                        })
+                    })
+                } else {
+                    let removed = self
+                        .pending
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&call_id);
+                    if removed.is_some() {
+                        let _ = self
+                            .inbound_tx
+                            .try_send(CapabilityInbound::Cancel { call_id });
                     }
+                    Err(KernelError::Cancelled)
                 }
             }
         }

@@ -9,9 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use kernel::KernelError;
 use kernel::store::{AppendOutcome, BlobStore, EventStore, NewEvent, StateStore, Timeline};
 use kernel::telemetry::{MetricsPoint, Telemetry, TelemetryEntry, UsageSummary};
+use kernel::{Clock, KernelError, StoreErrorKind};
 use proto::event::{BlobData, Event, EventKind, Part};
 use proto::{BlobId, JobId, Value};
 
@@ -122,14 +122,16 @@ struct EventTapeState {
 
 pub(crate) struct TestEventStore {
     blobs: Arc<TestBlobStore>,
+    clock: Arc<dyn Clock>,
     state: Mutex<EventTapeState>,
     next_id: AtomicU64,
 }
 
 impl TestEventStore {
-    pub(crate) fn new(blobs: Arc<TestBlobStore>) -> Self {
+    pub(crate) fn new(blobs: Arc<TestBlobStore>, clock: Arc<dyn Clock>) -> Self {
         Self {
             blobs,
+            clock,
             state: Mutex::new(EventTapeState::default()),
             next_id: AtomicU64::new(1),
         }
@@ -152,9 +154,10 @@ impl EventStore for TestEventStore {
         if draft.job_id.is_none() {
             for blob_id in referenced_blob_ids(&draft.kind) {
                 if !self.blobs.is_pinned(&blob_id) {
-                    return Err(KernelError::Store(format!(
-                        "pin-before-append violated for '{blob_id}'"
-                    )));
+                    return Err(KernelError::store(
+                        StoreErrorKind::Internal,
+                        format!("pin-before-append violated for '{blob_id}'"),
+                    ));
                 }
             }
         }
@@ -176,7 +179,7 @@ impl EventStore for TestEventStore {
                 source: draft.source,
                 kind: draft.kind,
                 interrupted: draft.interrupted,
-                created_at: i64::try_from(id).unwrap_or(0) * 1000,
+                created_at: self.clock.now_ms(),
             };
             state.idempotency.insert(dedup_key, created.clone());
             state.events.push(created.clone());
@@ -190,7 +193,7 @@ impl EventStore for TestEventStore {
             source: draft.source,
             kind: draft.kind,
             interrupted: draft.interrupted,
-            created_at: i64::try_from(id).unwrap_or(0) * 1000,
+            created_at: self.clock.now_ms(),
         };
         state.events.push(created.clone());
         Ok(AppendOutcome::Created(created))

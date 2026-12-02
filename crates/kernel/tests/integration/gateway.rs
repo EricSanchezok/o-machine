@@ -152,3 +152,48 @@ async fn auth_idempotency_pin_before_append_and_proactive_send() -> TestResult {
     )));
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn control_plane_returns_structured_error_codes_and_retryability() -> TestResult {
+    let h = TestHarness::with_config(KernelConfig::default());
+    let admin_id = SourceId::new("cli:admin")?;
+    h.kernel
+        .gateway
+        .set_token("tok-admin", TokenPolicy::full(admin_id));
+
+    let missing_job_resp = h
+        .kernel
+        .gateway
+        .handle_control(
+            "tok-admin",
+            ControlRequest {
+                op: "job.cancel".to_owned(),
+                payload: json!({ "job_id": "job_999999" }),
+            },
+        )
+        .await?;
+    assert!(!missing_job_resp.ok);
+    assert_eq!(missing_job_resp.payload["code"], json!("job_not_found"));
+    assert_eq!(missing_job_resp.payload["retryable"], json!(false));
+    assert!(
+        missing_job_resp.payload["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("job_999999"))
+    );
+
+    let bad_op_resp = h
+        .kernel
+        .gateway
+        .handle_control(
+            "tok-admin",
+            ControlRequest {
+                op: "unknown.op".to_owned(),
+                payload: json!({}),
+            },
+        )
+        .await?;
+    assert!(!bad_op_resp.ok);
+    assert_eq!(bad_op_resp.payload["code"], json!("invalid_argument"));
+    assert_eq!(bad_op_resp.payload["retryable"], json!(false));
+    Ok(())
+}

@@ -8,7 +8,7 @@
 //! `store` & `telemetry` <- `oracle` <- `worker` <- `engine`.
 
 mod cancel;
-pub(crate) mod clock;
+mod clock;
 mod error;
 
 pub mod engine;
@@ -17,6 +17,7 @@ pub mod store;
 pub mod telemetry;
 pub mod worker;
 
-pub use cancel::CancelToken;
+pub use cancel::{CancelGuard, CancelToken};
+pub use clock::{Clock, ManualClock, SystemClock};
 pub use engine::{Kernel, KernelConfig};
-pub use error::{KernelError, Result};
+pub use error::{KernelError, OracleErrorKind, Result, StoreErrorKind};
