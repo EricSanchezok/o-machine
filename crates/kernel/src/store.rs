@@ -9,8 +9,10 @@ use std::collections::BTreeSet;
 use async_trait::async_trait;
 use proto::event::{BlobData, Event, EventKind, Part, Source};
 use proto::{BlobId, JobId, Value};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 
-use crate::error::Result;
+use crate::error::{KernelError, Result};
 
 /// Draft event submitted to [`EventStore::append`] (`id` and `created_at` are assigned atomically).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,6 +138,25 @@ pub trait StateStore: Send + Sync {
 
     /// Scans up to `limit` `(key, value)` pairs matching `prefix` in lexicographical key order.
     async fn scan(&self, prefix: &str, limit: usize) -> Result<Vec<(String, Value)>>;
+}
+
+impl dyn StateStore + '_ {
+    /// Reads and deserializes a JSON value stored at `key`, returning `Ok(None)` if absent.
+    pub async fn get_typed<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
+        let Some(raw) = self.get(key).await? else {
+            return Ok(None);
+        };
+        serde_json::from_value(raw)
+            .map(Some)
+            .map_err(|e| KernelError::Store(format!("deserialize state key '{key}': {e}")))
+    }
+
+    /// Serializes `value` as JSON and writes it to `key`.
+    pub async fn set_typed<T: Serialize + Sync>(&self, key: &str, value: &T) -> Result<()> {
+        let raw = serde_json::to_value(value)
+            .map_err(|e| KernelError::Store(format!("serialize state key '{key}': {e}")))?;
+        self.set(key, raw).await
+    }
 }
 
 /// Content-addressed multimodal asset and offloaded tool-output store boundary.

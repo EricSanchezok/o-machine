@@ -14,6 +14,7 @@ use tokio::sync::Notify;
 
 use crate::cancel::CancelToken;
 use crate::error::{KernelError, Result};
+use crate::telemetry::RuntimeMetrics;
 use crate::worker::{Job, JobOutcome};
 
 /// Four-tier scheduling priority (`Urgent` triggers active-turn preemption).
@@ -142,6 +143,7 @@ impl Drop for ActiveTurnGuard {
 struct InterruptQueueInner {
     buckets: Mutex<QueueBuckets>,
     notify: Notify,
+    metrics: Arc<RuntimeMetrics>,
     next_turn_seq: std::sync::atomic::AtomicU64,
 }
 
@@ -169,12 +171,18 @@ impl Default for InterruptQueue {
 }
 
 impl InterruptQueue {
-    /// Creates an empty [`InterruptQueue`].
+    /// Creates an empty [`InterruptQueue`] with standalone metrics.
     pub fn new() -> Self {
+        Self::with_metrics(Arc::new(RuntimeMetrics::new()))
+    }
+
+    /// Creates an empty [`InterruptQueue`] reporting queue depth and preemptions into `metrics`.
+    pub fn with_metrics(metrics: Arc<RuntimeMetrics>) -> Self {
         Self {
             inner: Arc::new(InterruptQueueInner {
                 buckets: Mutex::new(QueueBuckets::default()),
                 notify: Notify::new(),
+                metrics,
                 next_turn_seq: std::sync::atomic::AtomicU64::new(1),
             }),
         }
@@ -240,6 +248,7 @@ impl InterruptQueue {
                 InterruptKind::Cancel { source_id } => {
                     if let Some(active) = &state.active_turn
                         && active.source_id.as_ref() == Some(source_id)
+                        && !active.cancel.is_cancelled()
                     {
                         cancel_to_fire = Some(active.cancel.clone());
                     }
@@ -248,6 +257,7 @@ impl InterruptQueue {
                 InterruptKind::Input(_) | InterruptKind::JobFinished { .. } => {
                     if interrupt.priority == Priority::Urgent
                         && let Some(active) = &state.active_turn
+                        && !active.cancel.is_cancelled()
                     {
                         cancel_to_fire = Some(active.cancel.clone());
                     }
@@ -255,9 +265,11 @@ impl InterruptQueue {
                     should_notify = true;
                 }
             }
+            self.inner.metrics.set_queued_interrupts(state.total_len());
         }
 
         if let Some(token) = cancel_to_fire {
+            self.inner.metrics.inc_preempted_turns();
             token.cancel();
         }
         if should_notify {
@@ -303,6 +315,7 @@ impl InterruptQueue {
                         source_id: turn_source_id,
                         cancel: turn_cancel.clone(),
                     });
+                    self.inner.metrics.set_queued_interrupts(state.total_len());
                     let guard = ActiveTurnGuard {
                         queue: Arc::clone(&self.inner),
                         turn_seq: seq,
@@ -339,6 +352,7 @@ impl InterruptQueue {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
 
                 if let Some(batch) = Self::pop_coalesced_locked(&mut state) {
+                    self.inner.metrics.set_queued_interrupts(state.total_len());
                     return Ok(batch);
                 }
             }

@@ -12,6 +12,7 @@ use tokio::sync::Notify;
 
 use crate::cancel::CancelToken;
 use crate::error::{KernelError, Result};
+use crate::telemetry::RuntimeMetrics;
 
 /// Scoped mutual-exclusion resource identifier ordered deterministically to prevent AB-BA deadlocks.
 #[derive(Debug, Hash, Eq, PartialEq, Ord, PartialOrd, Clone)]
@@ -92,6 +93,7 @@ pub(crate) struct LeaseManager {
 struct LeaseManagerInner {
     table: Mutex<LeaseTable>,
     notify: Notify,
+    metrics: Arc<RuntimeMetrics>,
 }
 
 /// RAII guard that automatically releases acquired [`Resource`] leases when dropped.
@@ -118,6 +120,9 @@ impl Drop for LeaseGuard {
                     released_any = true;
                 }
             }
+            if released_any {
+                inner.metrics.set_active_leases(table.held.len());
+            }
         }
         if released_any {
             inner.notify.notify_waiters();
@@ -126,10 +131,23 @@ impl Drop for LeaseGuard {
 }
 
 impl LeaseManager {
-    /// Creates an empty [`LeaseManager`].
+    /// Creates an empty [`LeaseManager`] with standalone metrics.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates an empty [`LeaseManager`] reporting live lease counts into `metrics`.
+    #[inline]
+    pub(crate) fn with_metrics(metrics: Arc<RuntimeMetrics>) -> Self {
+        Self {
+            inner: Arc::new(LeaseManagerInner {
+                table: Mutex::new(LeaseTable::default()),
+                notify: Notify::new(),
+                metrics,
+            }),
+        }
     }
 
     /// Sorts and deduplicates `(scope, keys)`, then waits until all [`Resource`]s can be leased
@@ -200,6 +218,9 @@ impl LeaseManager {
                             newly_acquired.push(res.clone());
                         }
                     }
+                    if !newly_acquired.is_empty() {
+                        self.inner.metrics.set_active_leases(table.held.len());
+                    }
                     return Ok(LeaseGuard {
                         inner: Some(Arc::clone(&self.inner)),
                         resources: newly_acquired,
@@ -228,7 +249,11 @@ impl LeaseManager {
             table
                 .held
                 .retain(|res, _| res.scope.as_ref() != Some(scope));
-            before - table.held.len()
+            let removed = before - table.held.len();
+            if removed > 0 {
+                self.inner.metrics.set_active_leases(table.held.len());
+            }
+            removed
         };
         if removed > 0 {
             self.inner.notify.notify_waiters();

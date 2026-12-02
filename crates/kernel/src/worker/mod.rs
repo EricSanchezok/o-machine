@@ -4,10 +4,10 @@
 
 //! Capability execution, lexicographical `Resource` leases, and isolated background `WorkerPool`.
 
-pub(crate) mod agent_loop;
 mod lease;
 pub(crate) mod pool;
 mod registry;
+pub(crate) mod turn;
 
 pub use lease::Resource;
 pub use pool::{Job, JobKind, JobOutcome, WorkerConfig, WorkerPool};

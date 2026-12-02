@@ -12,9 +12,11 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use kernel::engine::{DataSession, InterruptKind, Priority, TokenPolicy};
-use kernel::oracle::{Context, InferDelta, InferOutcome, InferRequest, ModelSpec, Oracle};
+use kernel::oracle::{
+    Context, GenerateRequest, InferDelta, InferOutcome, InferRequest, ModelSpec, Oracle,
+};
 use kernel::store::{AppendOutcome, BlobStore, EventStore, NewEvent, StateStore, Timeline};
-use kernel::telemetry::{Telemetry, TelemetryEntry, Usage};
+use kernel::telemetry::{MetricsPoint, Telemetry, TelemetryEntry, Usage, UsageSummary};
 use kernel::worker::{
     Capability, InvokeContext, Job, JobKind, JobOutcome, WorkerConfig, WorkerPool,
 };
@@ -332,12 +334,72 @@ impl TestTelemetry {
     }
 }
 
+#[async_trait]
 impl Telemetry for TestTelemetry {
     fn record(&self, entry: TelemetryEntry) {
         self.entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(entry);
+    }
+
+    async fn query_metrics(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+        limit: usize,
+    ) -> kernel::Result<Vec<MetricsPoint>> {
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(entries
+            .iter()
+            .filter_map(|e| match e {
+                TelemetryEntry::Metrics {
+                    snapshot,
+                    created_at,
+                } if *created_at >= start_ms && *created_at <= end_ms => Some(MetricsPoint {
+                    created_at: *created_at,
+                    snapshot: snapshot.clone(),
+                }),
+                _ => None,
+            })
+            .take(limit)
+            .collect())
+    }
+
+    async fn summarize_usage(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+        caller_prefix: Option<&str>,
+    ) -> kernel::Result<UsageSummary> {
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut summary = UsageSummary::default();
+        for entry in entries.iter() {
+            if let TelemetryEntry::Usage {
+                caller,
+                usage,
+                created_at,
+            } = entry
+                && *created_at >= start_ms
+                && *created_at <= end_ms
+                && caller_prefix.is_none_or(|pfx| caller.starts_with(pfx))
+            {
+                summary.calls += 1;
+                summary.input_tokens += usage.input_tokens;
+                summary.cached_read_tokens += usage.cached_read_tokens;
+                summary.cached_write_tokens += usage.cached_write_tokens;
+                summary.output_tokens += usage.output_tokens;
+                summary.reasoning_tokens += usage.reasoning_tokens;
+                summary.cost_usd += usage.cost_usd.unwrap_or(0.0);
+            }
+        }
+        Ok(summary)
     }
 }
 
@@ -896,9 +958,10 @@ async fn urgent_preemption_records_partial_usage_and_isolates_cross_source_strea
 
     assert!(matches!(
         h.telemetry.snapshot().as_slice(),
-        [TelemetryEntry::Usage { caller, usage }]
+        [TelemetryEntry::Usage { caller, usage, .. }]
             if caller == "foreground" && usage.output_tokens == 47
     ));
+    assert_eq!(h.kernel.metrics.snapshot().preempted_turns_total, 1);
 
     // Coalesced CLI batch runs in Turn 2; Feishu runs in Turn 3.
     for text in ["CLI summary.", "Feishu reply."] {
@@ -1425,5 +1488,162 @@ async fn crash_recovery_converges_stale_jobs_and_budget_guardrails_trip() -> Tes
     tokio::task::yield_now().await;
     h.kernel.shutdown();
     assert_eq!(run_handle.await?, Ok(()));
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 9. Single-Shot `Kernel::generate` Metering & Typed `StateStore` Round-Trip
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_shot_generate_and_typed_state_store_meter_and_round_trip() -> TestResult {
+    let h = TestHarness::with_config(KernelConfig::default());
+
+    let policy = TokenPolicy::full(SourceId::new("admin:console")?);
+    h.kernel
+        .state
+        .set_typed("kernel:auth:admin", &policy)
+        .await?;
+    let loaded: Option<TokenPolicy> = h.kernel.state.get_typed("kernel:auth:admin").await?;
+    assert_eq!(loaded, Some(policy));
+    assert_eq!(
+        h.kernel
+            .state
+            .get_typed::<TokenPolicy>("kernel:missing")
+            .await?,
+        None
+    );
+
+    h.oracle.push_step(
+        "fast",
+        ScriptedStep::Immediate {
+            text_chunks: vec!["dense ".to_owned(), "summary".to_owned()],
+            turn: AssistantTurn {
+                parts: vec![Part::text("dense "), Part::text("summary")],
+                reasoning: Vec::new(),
+                calls: Vec::new(),
+            },
+            output_tokens: 19,
+        },
+    );
+
+    let cancel = CancelToken::new();
+    let text = h
+        .kernel
+        .generate_text(
+            GenerateRequest::prompt("kernel:compactor", "fast", "Summarize.", "raw events"),
+            &cancel,
+        )
+        .await?;
+    assert_eq!(text, "dense summary");
+
+    let snap = h.kernel.metrics.snapshot();
+    assert_eq!(snap.infer_calls_total, 1);
+    assert_eq!(snap.output_tokens_total, 19);
+
+    // Calling again without a scripted step triggers provider error and increments `infer_errors_total`.
+    let err_res = h
+        .kernel
+        .generate(
+            GenerateRequest::prompt("kernel:compactor", "fast", "", "again"),
+            &cancel,
+        )
+        .await;
+    assert!(matches!(err_res, Err(KernelError::Oracle(_))));
+    assert_eq!(h.kernel.metrics.snapshot().infer_errors_total, 1);
+
+    let usage_sum = h
+        .kernel
+        .telemetry
+        .summarize_usage(0, i64::MAX, Some("kernel:compactor"))
+        .await?;
+    assert_eq!(usage_sum.calls, 1);
+    assert_eq!(usage_sum.output_tokens, 19);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 10. RuntimeMetrics Sampler, Stream Backpressure & Control Series Queries
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_metrics_sampler_backpressure_and_control_series_queries() -> TestResult {
+    let cfg = KernelConfig {
+        session_buffer_capacity: 2,
+        metrics_sample_interval: Duration::from_millis(15),
+        ..KernelConfig::default()
+    };
+    let h = TestHarness::with_config(cfg);
+
+    let cli_id = SourceId::new("cli:slow")?;
+    let cli_src = Source::new(cli_id.clone(), "cli");
+    h.kernel
+        .gateway
+        .set_token("tok-cli", TokenPolicy::full(cli_id));
+    let (cli_session, _stalled_rx) = h.kernel.gateway.connect_data("tok-cli", cli_src)?;
+    assert_eq!(h.kernel.metrics.snapshot().active_data_sessions, 1);
+
+    // Emit 6 stream chunks into a buffer of capacity 2 without reading -> backpressure drops recorded!
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::Immediate {
+            text_chunks: vec![
+                "c1".to_owned(),
+                "c2".to_owned(),
+                "c3".to_owned(),
+                "c4".to_owned(),
+                "c5".to_owned(),
+                "c6".to_owned(),
+            ],
+            turn: text_turn("done"),
+            output_tokens: 25,
+        },
+    );
+
+    let kernel_bg = Arc::clone(&h.kernel);
+    let run_task = tokio::spawn(async move { kernel_bg.run().await });
+
+    send_text_frame(&h, &cli_session, "m_slow", "stream fast").await?;
+    tokio::time::sleep(Duration::from_millis(55)).await;
+    h.kernel.shutdown();
+    assert_eq!(run_task.await?, Ok(()));
+
+    let live = h.kernel.metrics.snapshot();
+    assert!(live.dropped_stream_frames_total >= 4);
+    assert_eq!(live.foreground_context_tokens, 205);
+    assert_eq!(live.foreground_context_limit, 200_000);
+    assert!(!live.foreground_busy);
+
+    let series_resp = h
+        .kernel
+        .gateway
+        .handle_control(
+            "tok-cli",
+            ControlRequest {
+                op: "metrics.series".to_owned(),
+                payload: json!({ "limit": 50 }),
+            },
+        )
+        .await?;
+    assert!(series_resp.ok);
+    let sampled_count = series_resp.payload["points"].as_array().map_or(0, Vec::len);
+    assert!(sampled_count >= 2);
+
+    let usage_resp = h
+        .kernel
+        .gateway
+        .handle_control(
+            "tok-cli",
+            ControlRequest {
+                op: "usage.summary".to_owned(),
+                payload: json!({ "caller_prefix": "foreground" }),
+            },
+        )
+        .await?;
+    assert_eq!(usage_resp.payload["summary"]["calls"], json!(1));
+    assert_eq!(usage_resp.payload["summary"]["output_tokens"], json!(25));
+
+    drop(cli_session);
+    assert_eq!(h.kernel.metrics.snapshot().active_data_sessions, 0);
     Ok(())
 }

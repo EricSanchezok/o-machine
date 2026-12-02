@@ -8,6 +8,7 @@
 //! `store` & `telemetry` <- `oracle` <- `worker` <- `engine`.
 
 mod cancel;
+pub(crate) mod clock;
 mod error;
 
 pub mod engine;

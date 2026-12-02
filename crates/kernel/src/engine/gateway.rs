@@ -19,6 +19,7 @@ use proto::{BlobId, JobId, SourceId, Value};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
 
 use crate::engine::queue::{Interrupt, InterruptKind, InterruptQueue, Priority};
 use crate::error::{KernelError, Result};
@@ -26,6 +27,7 @@ use crate::oracle::Oracle;
 use crate::store::{
     AppendOutcome, BlobStore, EventStore, NewEvent, StateStore, Timeline, pin_event_blobs,
 };
+use crate::telemetry::{RuntimeMetrics, Telemetry};
 use crate::worker::{CapabilityRegistry, CapabilitySession, JobKind, WorkerPool};
 
 /// Per-token authorization policy binding a bearer secret to a specific `SourceId` and plane set.
@@ -163,6 +165,8 @@ pub(crate) struct GatewayInit {
     pub(crate) state: Arc<dyn StateStore>,
     pub(crate) blobs: Arc<dyn BlobStore>,
     pub(crate) oracle: Arc<dyn Oracle>,
+    pub(crate) telemetry: Arc<dyn Telemetry>,
+    pub(crate) metrics: Arc<RuntimeMetrics>,
     pub(crate) capabilities: Arc<CapabilityRegistry>,
     pub(crate) workers: Arc<WorkerPool>,
     pub(crate) inbox: Arc<InterruptQueue>,
@@ -176,6 +180,8 @@ pub struct Gateway {
     state: Arc<dyn StateStore>,
     blobs: Arc<dyn BlobStore>,
     oracle: Arc<dyn Oracle>,
+    telemetry: Arc<dyn Telemetry>,
+    metrics: Arc<RuntimeMetrics>,
     capabilities: Arc<CapabilityRegistry>,
     workers: Arc<WorkerPool>,
     inbox: Arc<InterruptQueue>,
@@ -203,6 +209,8 @@ impl Gateway {
             state: init.state,
             blobs: init.blobs,
             oracle: init.oracle,
+            telemetry: init.telemetry,
+            metrics: init.metrics,
             capabilities: init.capabilities,
             workers: init.workers,
             inbox: init.inbox,
@@ -291,6 +299,7 @@ impl Gateway {
                 },
             );
             state.rebuild_active_sources();
+            self.metrics.set_active_data_sessions(state.sessions.len());
         }
 
         Ok((
@@ -312,23 +321,27 @@ impl Gateway {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.sessions.remove(&session_id).is_some() {
             state.rebuild_active_sources();
+            self.metrics.set_active_data_sessions(state.sessions.len());
         }
     }
 
     /// Pushes a live incremental [`StreamFrame`] point-to-point to all sessions matching `target`.
     ///
-    /// Uses non-blocking `try_send` so a stalled client socket can never backpressure `Engine`.
+    /// Uses non-blocking `try_send` so a stalled client socket never backpressures `Engine`,
+    /// incrementing `dropped_stream_frames_total` when a slow client's bounded buffer overflows.
     pub fn push_stream(&self, target: &SourceId, turn_id: u64, frame: &StreamFrame) {
         let state = self
             .data_plane
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for entry in state.sessions.values() {
-            if &entry.source.id == target {
-                let _ = entry.tx.try_send(ServerFrame::Stream {
+            if &entry.source.id == target
+                && let Err(TrySendError::Full(_)) = entry.tx.try_send(ServerFrame::Stream {
                     turn_id,
                     frame: frame.clone(),
-                });
+                })
+            {
+                self.metrics.inc_dropped_stream_frames();
             }
         }
     }
@@ -564,11 +577,14 @@ impl Gateway {
     async fn dispatch_control_op(&self, op: &str, payload: Value) -> Result<Value> {
         match op {
             "status" => Ok(json!({
+                "metrics": self.metrics.snapshot(),
                 "active_sources": self.active_sources().as_ref(),
                 "active_jobs": self.workers.active_jobs().as_ref(),
                 "capabilities": self.capabilities.snapshot().as_ref(),
                 "models": self.oracle.models(),
             })),
+            "metrics.series" => self.control_metrics_series(&payload).await,
+            "usage.summary" => self.control_usage_summary(&payload).await,
             "state.get" => {
                 let key = required_str(&payload, "key")?;
                 let value = self.state.get(key).await?;
@@ -618,25 +634,60 @@ impl Gateway {
                 self.workers.cancel(&job_id)?;
                 Ok(json!({ "job_id": job_id, "status": "cancelling" }))
             }
-            "job.events" => {
-                let job_id = required_str(&payload, "job_id")?;
-                let since_id = payload.get("since_id").and_then(Value::as_u64).unwrap_or(0);
-                let limit = payload
-                    .get("limit")
-                    .and_then(Value::as_u64)
-                    .and_then(|n| usize::try_from(n).ok())
-                    .unwrap_or(self.max_sync_batch)
-                    .clamp(1, self.max_sync_batch);
-                let events = self
-                    .events
-                    .list_since(Timeline::Job(job_id), since_id, limit)
-                    .await?;
-                Ok(json!({ "job_id": job_id, "events": events }))
-            }
+            "job.events" => self.control_job_events(&payload).await,
             other => Err(KernelError::InvalidArgument(format!(
                 "unknown control operation '{other}'"
             ))),
         }
+    }
+
+    async fn control_metrics_series(&self, payload: &Value) -> Result<Value> {
+        let start_ms = payload.get("start_ms").and_then(Value::as_i64).unwrap_or(0);
+        let end_ms = payload
+            .get("end_ms")
+            .and_then(Value::as_i64)
+            .unwrap_or(i64::MAX);
+        let limit = payload
+            .get("limit")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(288)
+            .clamp(1, 10_000);
+        let points = self
+            .telemetry
+            .query_metrics(start_ms, end_ms, limit)
+            .await?;
+        Ok(json!({ "points": points, "latest": self.metrics.snapshot() }))
+    }
+
+    async fn control_usage_summary(&self, payload: &Value) -> Result<Value> {
+        let start_ms = payload.get("start_ms").and_then(Value::as_i64).unwrap_or(0);
+        let end_ms = payload
+            .get("end_ms")
+            .and_then(Value::as_i64)
+            .unwrap_or(i64::MAX);
+        let caller_prefix = payload.get("caller_prefix").and_then(Value::as_str);
+        let summary = self
+            .telemetry
+            .summarize_usage(start_ms, end_ms, caller_prefix)
+            .await?;
+        Ok(json!({ "summary": summary }))
+    }
+
+    async fn control_job_events(&self, payload: &Value) -> Result<Value> {
+        let job_id = required_str(payload, "job_id")?;
+        let since_id = payload.get("since_id").and_then(Value::as_u64).unwrap_or(0);
+        let limit = payload
+            .get("limit")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(self.max_sync_batch)
+            .clamp(1, self.max_sync_batch);
+        let events = self
+            .events
+            .list_since(Timeline::Job(job_id), since_id, limit)
+            .await?;
+        Ok(json!({ "job_id": job_id, "events": events }))
     }
 
     async fn control_job_dispatch(&self, payload: Value) -> Result<Value> {

@@ -10,7 +10,7 @@ mod queue;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use proto::capability::{CapabilityCall, CapabilitySpec};
@@ -25,14 +25,15 @@ use builtins::{CancelCapability, DispatchCapability, SendCapability, SteerCapabi
 use gateway::GatewayInit;
 
 use crate::cancel::CancelToken;
+use crate::clock::now_unix_ms;
 use crate::error::{KernelError, Result};
-use crate::oracle::{Context, InferDelta, ModelSpec, Oracle};
-use crate::store::{BlobStore, EventStore, StateStore, Timeline};
-use crate::telemetry::Telemetry;
-use crate::worker::agent_loop::{
-    AgentLoopParams, AgentTurnOutcome, ReadBlobCapability, run_agent_loop,
+use crate::oracle::{
+    Context, GenerateRequest, InferCaller, InferDelta, InferOutcome, ModelSpec, Oracle,
 };
+use crate::store::{BlobStore, EventStore, StateStore, Timeline};
+use crate::telemetry::{RuntimeMetrics, Telemetry, TelemetryEntry, Usage};
 use crate::worker::pool::{JobFinishCallback, WorkerPoolInit};
+use crate::worker::turn::{ReadBlobCapability, TurnOutcome, TurnParams, execute_turn};
 use crate::worker::{Capability, CapabilityRegistry, Job, JobOutcome, WorkerConfig, WorkerPool};
 
 /// Read-only runtime situational snapshot passed to every [`ContextHook`] at turn start.
@@ -158,6 +159,9 @@ pub struct KernelConfig {
     pub session_buffer_capacity: usize,
     /// Maximum events returned per `ClientFrame::Sync` page.
     pub max_sync_batch: usize,
+    /// Interval between automatic `TelemetryEntry::Metrics` time-series samples in [`Kernel::run`]
+    /// (`Duration::from_secs(30)` default; `Duration::ZERO` disables automatic background sampling).
+    pub metrics_sample_interval: Duration,
     /// Background `WorkerPool` configuration and guardrails.
     pub worker: WorkerConfig,
 }
@@ -170,13 +174,29 @@ impl Default for KernelConfig {
             inline_dispatch_wait: Duration::from_millis(250),
             session_buffer_capacity: 128,
             max_sync_batch: 256,
+            metrics_sample_interval: Duration::from_secs(30),
             worker: WorkerConfig::default(),
         }
     }
 }
 
+struct ForegroundBusyGuard<'a>(&'a RuntimeMetrics);
+
+impl<'a> ForegroundBusyGuard<'a> {
+    fn acquire(metrics: &'a RuntimeMetrics) -> Self {
+        metrics.set_foreground_busy(true);
+        Self(metrics)
+    }
+}
+
+impl Drop for ForegroundBusyGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set_foreground_busy(false);
+    }
+}
+
 /// Complete cloud-authoritative microkernel assembling `Gateway`, `InterruptQueue`, `WorkerPool`,
-/// `CapabilityRegistry`, and the full-duplex Foreground Agent Loop.
+/// `CapabilityRegistry`, `RuntimeMetrics`, and the full-duplex Foreground turn engine.
 pub struct Kernel {
     /// Authoritative append-only event tape.
     pub events: Arc<dyn EventStore>,
@@ -186,8 +206,10 @@ pub struct Kernel {
     pub blobs: Arc<dyn BlobStore>,
     /// Unified multi-model streaming router.
     pub oracle: Arc<dyn Oracle>,
-    /// Non-blocking usage and diagnostic telemetry sink.
+    /// Non-blocking usage, time-series, and diagnostic telemetry sink.
     pub telemetry: Arc<dyn Telemetry>,
+    /// Lock-free live in-memory atomic registers for instantaneous system monitoring.
+    pub metrics: Arc<RuntimeMetrics>,
     /// Ordered `ContextHook` pipeline projecting `Context` before each Foreground turn.
     pub hooks: Vec<Arc<dyn ContextHook>>,
     /// Online external capability directory and ordered `Resource` lease coordinator.
@@ -200,6 +222,7 @@ pub struct Kernel {
     pub inbox: Arc<InterruptQueue>,
 
     config: KernelConfig,
+    infer: InferCaller,
     foreground_capabilities: Vec<Arc<dyn Capability>>,
     foreground_specs: Vec<CapabilitySpec>,
     shutdown: CancelToken,
@@ -228,8 +251,15 @@ impl Kernel {
         hooks: Vec<Arc<dyn ContextHook>>,
     ) -> Self {
         let shutdown = CancelToken::new();
-        let inbox = Arc::new(InterruptQueue::new());
-        let capabilities = Arc::new(CapabilityRegistry::new());
+        let metrics = Arc::new(RuntimeMetrics::new());
+        let inbox = Arc::new(InterruptQueue::with_metrics(Arc::clone(&metrics)));
+        let capabilities = Arc::new(CapabilityRegistry::with_metrics(Arc::clone(&metrics)));
+        let infer = InferCaller::new(
+            Arc::clone(&oracle),
+            Arc::clone(&blobs),
+            Arc::clone(&telemetry),
+            Arc::clone(&metrics),
+        );
 
         let inbox_for_workers = Arc::clone(&inbox);
         let on_finish: JobFinishCallback = Arc::new(move |job, outcome| {
@@ -248,8 +278,9 @@ impl Kernel {
             events: Arc::clone(&events),
             state: Arc::clone(&state),
             blobs: Arc::clone(&blobs),
-            oracle: Arc::clone(&oracle),
+            infer: infer.clone(),
             telemetry: Arc::clone(&telemetry),
+            metrics: Arc::clone(&metrics),
             registry: Arc::clone(&capabilities),
             on_finish,
             root_cancel: shutdown.clone(),
@@ -260,6 +291,8 @@ impl Kernel {
             state: Arc::clone(&state),
             blobs: Arc::clone(&blobs),
             oracle: Arc::clone(&oracle),
+            telemetry: Arc::clone(&telemetry),
+            metrics: Arc::clone(&metrics),
             capabilities: Arc::clone(&capabilities),
             workers: Arc::clone(&workers),
             inbox: Arc::clone(&inbox),
@@ -299,12 +332,14 @@ impl Kernel {
             blobs,
             oracle,
             telemetry,
+            metrics,
             hooks,
             capabilities,
             workers,
             gateway,
             inbox,
             config,
+            infer,
             foreground_capabilities,
             foreground_specs,
             shutdown,
@@ -312,7 +347,33 @@ impl Kernel {
         }
     }
 
-    /// Initiates cooperative shutdown of both the Foreground loop and all active jobs.
+    /// Executes a metered single-shot non-tool LLM generation request.
+    pub async fn generate(
+        &self,
+        req: GenerateRequest<'_>,
+        cancel: &CancelToken,
+    ) -> Result<InferOutcome> {
+        self.infer.generate(req, cancel).await
+    }
+
+    /// Executes [`Kernel::generate`] and returns concatenated UTF-8 text (`Err(Cancelled)` if interrupted).
+    pub async fn generate_text(
+        &self,
+        req: GenerateRequest<'_>,
+        cancel: &CancelToken,
+    ) -> Result<String> {
+        self.infer.generate_text(req, cancel).await
+    }
+
+    /// Captures an immediate [`RuntimeMetrics`] snapshot and appends it to [`Telemetry`] for curve plotting.
+    pub fn sample_metrics(&self) {
+        self.telemetry.record(TelemetryEntry::Metrics {
+            snapshot: self.metrics.snapshot(),
+            created_at: now_unix_ms(),
+        });
+    }
+
+    /// Initiates cooperative shutdown of the Foreground loop, background sampler, and all active jobs.
     pub fn shutdown(&self) {
         self.shutdown.cancel();
     }
@@ -323,11 +384,12 @@ impl Kernel {
         self.workers.recover_interrupted_jobs().await
     }
 
-    async fn build_turn_context(&self, triggers: Vec<Interrupt>) -> Result<Context> {
+    async fn build_turn_context(&self, triggers: Vec<Interrupt>) -> Result<(Context, u64)> {
         let model_spec = self
             .oracle
             .model(&self.config.foreground_model)
             .ok_or_else(|| KernelError::ModelNotFound(self.config.foreground_model.clone()))?;
+        let context_limit = u64::try_from(model_spec.max_context_tokens).unwrap_or(u64::MAX);
 
         let view = RuntimeView {
             triggers,
@@ -335,7 +397,7 @@ impl Kernel {
             active_jobs: self.workers.active_jobs(),
             capabilities: self.capabilities.snapshot(),
             active_sources: self.gateway.active_sources(),
-            now: current_unix_millis(),
+            now: now_unix_ms(),
         };
 
         let mut ctx = Context::default();
@@ -343,18 +405,19 @@ impl Kernel {
             hook.build(&mut ctx, self.events.as_ref(), self.state.as_ref(), &view)
                 .await?;
         }
-        Ok(ctx)
+        Ok((ctx, context_limit))
     }
 
     /// Dequeues and executes a single Foreground turn batch from `inbox`, returning the terminal
     /// or partial interrupted [`Event`] committed to `Timeline::Main` (`None` if cancelled before output).
     pub async fn step(&self) -> Result<Option<Event>> {
         let (triggers, turn_cancel, _active_guard) = self.inbox.begin_turn(&self.shutdown).await?;
+        let _busy_guard = ForegroundBusyGuard::acquire(&self.metrics);
 
         let target_source = select_reply_source(&triggers);
         let target_source_id = target_source.as_ref().map(|s| s.id.clone());
         let turn_id = self.turn_seq.fetch_add(1, Ordering::Relaxed);
-        let mut ctx = self.build_turn_context(triggers).await?;
+        let (mut ctx, context_limit) = self.build_turn_context(triggers).await?;
 
         let builtins = &self.foreground_capabilities;
         let resolve_builtin = |call: &CapabilityCall| -> Result<Arc<dyn Capability>> {
@@ -394,9 +457,13 @@ impl Kernel {
         let on_event = |ev: &Event| {
             gateway.push_event(ev);
         };
+        let metrics = &self.metrics;
+        let on_usage = |usage: &Usage| {
+            metrics.set_foreground_context(usage.total_context_tokens(), context_limit);
+        };
 
-        let loop_res = run_agent_loop(
-            AgentLoopParams {
+        let loop_res = execute_turn(
+            TurnParams {
                 caller: "foreground",
                 model: &self.config.foreground_model,
                 job_id: None,
@@ -405,13 +472,14 @@ impl Kernel {
                 max_inline_bytes: self.config.worker.max_inline_result_bytes,
                 capability_specs: &self.foreground_specs,
                 resolve_capability: &resolve_builtin,
+                infer: &self.infer,
                 registry: &self.capabilities,
                 events: self.events.as_ref(),
                 blobs: &self.blobs,
-                telemetry: self.telemetry.as_ref(),
-                oracle: self.oracle.as_ref(),
+                metrics: &self.metrics,
                 on_delta: &on_delta,
                 on_event: &on_event,
+                on_usage: &on_usage,
             },
             &mut ctx,
             None,
@@ -420,8 +488,8 @@ impl Kernel {
         .await;
 
         let committed_event = match loop_res {
-            Ok(AgentTurnOutcome::Completed { final_event }) => Some(final_event),
-            Ok(AgentTurnOutcome::Interrupted { partial_event }) => partial_event,
+            Ok(TurnOutcome::Completed { final_event }) => Some(final_event),
+            Ok(TurnOutcome::Interrupted { partial_event }) => partial_event,
             Err(err) => {
                 if let Some(dst) = target_source_id.as_ref() {
                     self.gateway
@@ -444,15 +512,43 @@ impl Kernel {
         Ok(committed_event)
     }
 
-    /// Runs the Foreground turn loop continuously until [`Kernel::shutdown`] is triggered.
-    pub async fn run(&self) -> Result<()> {
+    async fn run_metrics_sampler(&self) {
+        let interval = self.config.metrics_sample_interval;
+        if interval.is_zero() {
+            self.shutdown.cancelled().await;
+            return;
+        }
+
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            match self.step().await {
-                Ok(_) => {}
-                Err(KernelError::ShuttingDown) => return Ok(()),
-                Err(err) => return Err(err),
+            tokio::select! {
+                biased;
+                () = self.shutdown.cancelled() => break,
+                _ = ticker.tick() => {
+                    self.sample_metrics();
+                }
             }
         }
+    }
+
+    /// Runs the Foreground turn loop and periodic [`RuntimeMetrics`] sampler until [`Kernel::shutdown`] is triggered.
+    pub async fn run(&self) -> Result<()> {
+        let foreground_loop = async {
+            loop {
+                match self.step().await {
+                    Ok(_) => {}
+                    Err(KernelError::ShuttingDown) => return Ok(()),
+                    Err(err) => {
+                        self.shutdown.cancel();
+                        return Err(err);
+                    }
+                }
+            }
+        };
+
+        let (res, ()) = tokio::join!(foreground_loop, self.run_metrics_sampler());
+        res
     }
 }
 
@@ -470,10 +566,4 @@ fn select_reply_source(triggers: &[Interrupt]) -> Option<Source> {
                 InterruptKind::Input(_) | InterruptKind::Cancel { .. } => None,
             })
         })
-}
-
-fn current_unix_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }

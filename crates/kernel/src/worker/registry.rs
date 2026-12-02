@@ -17,6 +17,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::cancel::CancelToken;
 use crate::error::{KernelError, Result};
 use crate::store::BlobStore;
+use crate::telemetry::RuntimeMetrics;
 use crate::worker::lease::{LeaseManager, interpolate_locks};
 
 /// Execution context passed to [`Capability::invoke`].
@@ -258,6 +259,7 @@ impl Drop for CapabilitySession {
 pub struct CapabilityRegistry {
     state: RwLock<RegistryState>,
     leases: LeaseManager,
+    metrics: Arc<RuntimeMetrics>,
     pending_remote: Arc<RwLock<HashMap<String, PendingRemoteCall>>>,
     remote_seq: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -279,11 +281,17 @@ impl Default for CapabilityRegistry {
 }
 
 impl CapabilityRegistry {
-    /// Creates an empty [`CapabilityRegistry`].
+    /// Creates an empty [`CapabilityRegistry`] with a standalone metrics bank.
     pub fn new() -> Self {
+        Self::with_metrics(Arc::new(RuntimeMetrics::new()))
+    }
+
+    /// Creates an empty [`CapabilityRegistry`] reporting live gauges into `metrics`.
+    pub fn with_metrics(metrics: Arc<RuntimeMetrics>) -> Self {
         Self {
             state: RwLock::new(RegistryState::default()),
-            leases: LeaseManager::new(),
+            leases: LeaseManager::with_metrics(Arc::clone(&metrics)),
+            metrics,
             pending_remote: Arc::new(RwLock::new(HashMap::new())),
             remote_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
         }
@@ -378,6 +386,8 @@ impl CapabilityRegistry {
                 state.entries.insert(key, (Some(epoch), remote_cap));
             }
             state.rebuild_snapshot();
+            self.metrics
+                .set_active_capability_sessions(state.node_epochs.len());
             (epoch, prev)
         };
 
@@ -453,6 +463,8 @@ impl CapabilityRegistry {
                     !(k.scope.as_ref() == Some(source_id) && *ep == Some(epoch))
                 });
                 state.rebuild_snapshot();
+                self.metrics
+                    .set_active_capability_sessions(state.node_epochs.len());
                 true
             } else {
                 false

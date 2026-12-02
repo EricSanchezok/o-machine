@@ -17,14 +17,15 @@ use serde_json::json;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
 use crate::cancel::CancelToken;
+use crate::clock::now_unix_ms;
 use crate::error::{KernelError, Result};
-use crate::oracle::{Context, InferDelta, Oracle};
+use crate::oracle::{Context, InferCaller, InferDelta};
 use crate::store::{BlobStore, EventStore, NewEvent, StateStore};
-use crate::telemetry::{Telemetry, TelemetryEntry};
-use crate::worker::agent_loop::{
-    AgentLoopParams, AgentTurnOutcome, ReadBlobCapability, offload_oversized_parts, run_agent_loop,
-};
+use crate::telemetry::{RuntimeMetrics, Telemetry, TelemetryEntry, Usage};
 use crate::worker::registry::{Capability, CapabilityRegistry, InvokeContext};
+use crate::worker::turn::{
+    ReadBlobCapability, TurnOutcome, TurnParams, execute_capability, execute_turn,
+};
 
 /// Execution shape of a background unit in [`WorkerPool`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,7 +166,6 @@ impl SpawnedJob {
                 return None;
             }
         }
-        // Job already transitioned to `ClaimedInline` right before the timer fired.
         self.inline_rx.try_recv().ok()
     }
 }
@@ -207,8 +207,9 @@ pub struct WorkerPool {
     events: Arc<dyn EventStore>,
     state: Arc<dyn StateStore>,
     blobs: Arc<dyn BlobStore>,
-    oracle: Arc<dyn Oracle>,
+    infer: InferCaller,
     telemetry: Arc<dyn Telemetry>,
+    metrics: Arc<RuntimeMetrics>,
     registry: Arc<CapabilityRegistry>,
     read_blob: Arc<dyn Capability>,
     semaphore: Arc<Semaphore>,
@@ -232,8 +233,9 @@ pub(crate) struct WorkerPoolInit {
     pub(crate) events: Arc<dyn EventStore>,
     pub(crate) state: Arc<dyn StateStore>,
     pub(crate) blobs: Arc<dyn BlobStore>,
-    pub(crate) oracle: Arc<dyn Oracle>,
+    pub(crate) infer: InferCaller,
     pub(crate) telemetry: Arc<dyn Telemetry>,
+    pub(crate) metrics: Arc<RuntimeMetrics>,
     pub(crate) registry: Arc<CapabilityRegistry>,
     pub(crate) on_finish: JobFinishCallback,
     pub(crate) root_cancel: CancelToken,
@@ -252,8 +254,9 @@ impl WorkerPool {
             events: init.events,
             state: init.state,
             blobs: init.blobs,
-            oracle: init.oracle,
+            infer: init.infer,
             telemetry: init.telemetry,
+            metrics: init.metrics,
             registry: init.registry,
             read_blob,
             semaphore: Arc::new(Semaphore::new(permits)),
@@ -316,6 +319,7 @@ impl WorkerPool {
         for (key, value) in stale {
             self.state.delete(&key).await?;
             if let Ok(job) = serde_json::from_value::<Job>(value) {
+                self.metrics.record_job_terminal(false, false);
                 (self.on_finish)(
                     job.clone(),
                     JobOutcome::Failed {
@@ -373,9 +377,7 @@ impl WorkerPool {
         };
 
         let state_key = format!("{}{job_id}", Self::RUNNING_JOB_PREFIX);
-        let job_json = serde_json::to_value(&job)
-            .map_err(|e| KernelError::Store(format!("serialize job state: {e}")))?;
-        self.state.set(&state_key, job_json).await?;
+        self.state.set_typed(&state_key, &job).await?;
 
         let job_cancel = self.root_cancel.child();
         let (steer_tx, steer_rx) = match &job.kind {
@@ -392,7 +394,7 @@ impl WorkerPool {
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             active.entries.insert(
-                job_id.clone(),
+                job_id,
                 ActiveJobEntry {
                     job: job.clone(),
                     cancel: job_cancel.clone(),
@@ -400,6 +402,7 @@ impl WorkerPool {
                 },
             );
             active.rebuild_snapshot();
+            self.metrics.set_active_jobs(active.entries.len());
         }
 
         let (inline_tx, inline_rx) = oneshot::channel();
@@ -428,6 +431,11 @@ impl WorkerPool {
         handoff: &Mutex<InlineHandoff>,
         outcome: JobOutcome,
     ) {
+        self.metrics.record_job_terminal(
+            matches!(outcome, JobOutcome::Completed { .. }),
+            matches!(outcome, JobOutcome::Cancelled),
+        );
+
         {
             let mut active = self
                 .active
@@ -435,12 +443,14 @@ impl WorkerPool {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             active.entries.remove(&job.id);
             active.rebuild_snapshot();
+            self.metrics.set_active_jobs(active.entries.len());
         }
 
         if let Err(err) = self.state.delete(state_key).await {
             self.telemetry.record(TelemetryEntry::Trace {
                 kind: "worker.state_cleanup_error".to_owned(),
                 payload: json!({ "job_id": job.id, "error": err.to_string() }),
+                created_at: now_unix_ms(),
             });
         }
 
@@ -522,6 +532,7 @@ impl WorkerPool {
         let cap = match cap {
             Ok(c) => c,
             Err(err) => {
+                self.metrics.record_capability_outcome(true);
                 return JobOutcome::Failed {
                     error: err.to_string(),
                 };
@@ -535,61 +546,49 @@ impl WorkerPool {
             cancel: cancel.child(),
         };
 
-        match self
-            .registry
-            .invoke_with_leases(cap.as_ref(), args, invoke_ctx)
-            .await
+        let exec = match execute_capability(
+            &self.registry,
+            &self.metrics,
+            cap.as_ref(),
+            args,
+            invoke_ctx,
+            self.config.max_inline_result_bytes,
+        )
+        .await
         {
-            Ok(raw_parts) => {
-                let bounded = match offload_oversized_parts(
-                    raw_parts,
-                    self.blobs.as_ref(),
-                    self.config.max_inline_result_bytes,
-                )
-                .await
-                {
-                    Ok(p) => p,
-                    Err(err) => {
-                        return JobOutcome::Failed {
-                            error: err.to_string(),
-                        };
-                    }
-                };
-                let _ = self
-                    .events
-                    .append(NewEvent::job(
-                        job.id.clone(),
-                        EventKind::CapabilityResult {
-                            call_id,
-                            parts: bounded.clone(),
-                            is_error: false,
-                        },
-                        false,
-                    ))
-                    .await;
-                let summary = extract_summary_text(&bounded)
-                    .unwrap_or_else(|| format!("capability '{name}' completed"));
-                JobOutcome::Completed {
-                    summary,
-                    artifacts: bounded,
-                }
-            }
-            Err(KernelError::Cancelled) => JobOutcome::Cancelled,
+            Ok(res) => res,
             Err(err) => {
-                let msg = err.to_string();
-                let _ = self
-                    .events
-                    .append(NewEvent::job(
-                        job.id.clone(),
-                        EventKind::CapabilityResult {
-                            call_id,
-                            parts: vec![Part::text(msg.clone())],
-                            is_error: true,
-                        },
-                        cancel.is_cancelled(),
-                    ))
-                    .await;
-                JobOutcome::Failed { error: msg }
+                return JobOutcome::Failed {
+                    error: err.to_string(),
+                };
+            }
+        };
+
+        if exec.was_cancelled {
+            return JobOutcome::Cancelled;
+        }
+
+        let _ = self
+            .events
+            .append(NewEvent::job(
+                job.id.clone(),
+                EventKind::CapabilityResult {
+                    call_id,
+                    parts: exec.parts.clone(),
+                    is_error: exec.is_error,
+                },
+                exec.is_error && cancel.is_cancelled(),
+            ))
+            .await;
+
+        if let Some(error) = exec.error_message {
+            JobOutcome::Failed { error }
+        } else {
+            let summary = extract_summary_text(&exec.parts)
+                .unwrap_or_else(|| format!("capability '{name}' completed"));
+            JobOutcome::Completed {
+                summary,
+                artifacts: exec.parts,
             }
         }
     }
@@ -655,8 +654,9 @@ impl WorkerPool {
 
         let noop_delta = |_: InferDelta<'_>| {};
         let noop_event = |_: &proto::event::Event| {};
-        let loop_future = run_agent_loop(
-            AgentLoopParams {
+        let noop_usage = |_: &Usage| {};
+        let loop_future = execute_turn(
+            TurnParams {
                 caller: &caller,
                 model: model_name,
                 job_id: Some(job.id.clone()),
@@ -665,13 +665,14 @@ impl WorkerPool {
                 max_inline_bytes: self.config.max_inline_result_bytes,
                 capability_specs: &specs,
                 resolve_capability: &resolver,
+                infer: &self.infer,
                 registry: &self.registry,
                 events: self.events.as_ref(),
                 blobs: &self.blobs,
-                telemetry: self.telemetry.as_ref(),
-                oracle: self.oracle.as_ref(),
+                metrics: &self.metrics,
                 on_delta: &noop_delta,
                 on_event: &noop_event,
+                on_usage: &noop_usage,
             },
             &mut ctx,
             steer_rx.as_mut(),
@@ -679,7 +680,7 @@ impl WorkerPool {
         );
 
         match tokio::time::timeout(self.config.subtask_timeout, loop_future).await {
-            Ok(Ok(AgentTurnOutcome::Completed { final_event })) => {
+            Ok(Ok(TurnOutcome::Completed { final_event })) => {
                 let artifacts = match final_event.kind {
                     EventKind::Assistant(turn) => turn.parts,
                     _ => Vec::new(),
@@ -688,7 +689,7 @@ impl WorkerPool {
                     .unwrap_or_else(|| "subtask completed".to_owned());
                 JobOutcome::Completed { summary, artifacts }
             }
-            Ok(Ok(AgentTurnOutcome::Interrupted { .. }) | Err(KernelError::Cancelled)) => {
+            Ok(Ok(TurnOutcome::Interrupted { .. }) | Err(KernelError::Cancelled)) => {
                 JobOutcome::Cancelled
             }
             Ok(Err(err)) => JobOutcome::Failed {
@@ -702,6 +703,7 @@ impl WorkerPool {
                         "job_id": job.id,
                         "timeout_ms": u64::try_from(self.config.subtask_timeout.as_millis()).unwrap_or(u64::MAX),
                     }),
+                    created_at: now_unix_ms(),
                 });
                 JobOutcome::Failed {
                     error: format!(

@@ -47,7 +47,7 @@
   "files": [
     {
       "path": "AGENTS.md",
-      "sha256": "f2db1e5b7d1e4350f7db062899423a0e34a885abc2f5a08523a975b3ea4f9d86",
+      "sha256": "688031ab327519c63b3972db482d96bd3a1233f161908dbeddcab8615c90be58",
       "category": "instruction",
       "capability": "baseline",
       "userModified": true
@@ -72,7 +72,7 @@
     },
     {
       "path": "docs/development.md",
-      "sha256": "777ff9aba7e19254d139b9d3b8875567f4b9971b3101510468a10f426975d1d5",
+      "sha256": "ccefcdb30fcd66f0b9bdbb75b5ca1f20518e54dabbe22a32e298119e00c17794",
       "category": "docs",
       "capability": "baseline"
     },
