@@ -8,9 +8,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use kernel::engine::{InterruptKind, Priority, TokenPolicy};
 use kernel::store::{EventStore, StateStore, Timeline};
-use kernel::worker::{Job, JobKind, JobOutcome, WorkerConfig, WorkerPool};
+use kernel::worker::{
+    Capability, InvokeContext, Job, JobBudget, JobKind, JobOutcome, WorkerConfig, WorkerPool,
+};
 use kernel::{CancelToken, KernelConfig};
 use proto::capability::{CapabilitySpec, InterruptPolicy};
 use proto::event::{EventKind, Part, Source};
@@ -232,20 +235,14 @@ async fn background_subtask_absorbs_steer_and_offloads_multibyte_utf8() -> TestR
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn crash_recovery_converges_stale_jobs_and_budget_guardrails_trip() -> TestResult {
-    let cfg = KernelConfig {
-        worker: WorkerConfig {
-            subtask_max_steps: 2,
-            ..WorkerConfig::default()
-        },
-        ..KernelConfig::default()
-    };
-    let h = TestHarness::with_config(cfg);
+    let h = TestHarness::with_config(KernelConfig::default());
 
     let stale_job = Job {
         id: JobId::new("job_crashed_99")?,
         kind: JobKind::SubTask {
             goal: "nightly backup".to_owned(),
             model: None,
+            budget: None,
         },
         source: Some(Source::new(SourceId::new("cli:mac")?, "cli")),
         target: None,
@@ -294,7 +291,7 @@ async fn crash_recovery_converges_stale_jobs_and_budget_guardrails_trip() -> Tes
             "worker",
             ScriptedStep::Immediate {
                 text_chunks: Vec::new(),
-                turn: call_turn(&format!("loop_{idx}"), "noop_tool", json!({})),
+                turn: call_turn(&format!("loop_{idx}"), "noop_tool", json!({"i": idx})),
                 output_tokens: 10,
             },
         );
@@ -305,8 +302,12 @@ async fn crash_recovery_converges_stale_jobs_and_budget_guardrails_trip() -> Tes
         .workers
         .dispatch(
             JobKind::SubTask {
-                goal: "infinite loop".to_owned(),
+                goal: "bounded step run".to_owned(),
                 model: None,
+                budget: Some(JobBudget {
+                    max_steps: Some(2),
+                    ..JobBudget::default()
+                }),
             },
             None,
             None,
@@ -328,5 +329,184 @@ async fn crash_recovery_converges_stale_jobs_and_budget_guardrails_trip() -> Tes
     tokio::task::yield_now().await;
     h.kernel.shutdown();
     assert_eq!(run_handle.await?, Ok(()));
+    Ok(())
+}
+
+struct PanickingCapability {
+    spec: CapabilitySpec,
+}
+
+#[async_trait]
+impl Capability for PanickingCapability {
+    fn spec(&self) -> &CapabilitySpec {
+        &self.spec
+    }
+
+    async fn invoke(&self, _args: Value, _ctx: InvokeContext) -> kernel::Result<Vec<Part>> {
+        panic!("simulated third-party plugin crash");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn panicking_capability_and_stuck_detector_self_correct_without_zombie_leaks() -> TestResult {
+    let cfg = KernelConfig {
+        worker: WorkerConfig {
+            stuck_warn_threshold: 2,
+            stuck_abort_threshold: 4,
+            ..WorkerConfig::default()
+        },
+        ..KernelConfig::default()
+    };
+    let h = TestHarness::with_config(cfg);
+
+    h.kernel
+        .capabilities
+        .register_local(Arc::new(PanickingCapability {
+            spec: CapabilitySpec {
+                name: "crash_plugin".to_owned(),
+                description: "Panics on invoke".to_owned(),
+                params_schema: json!({"type": "object"}),
+                scope: None,
+                locks: vec!["crash_lock".to_owned()],
+                interrupt_policy: InterruptPolicy::Cancel,
+            },
+        }));
+
+    let crashed_job = h
+        .kernel
+        .workers
+        .dispatch(
+            JobKind::Capability {
+                name: "crash_plugin".to_owned(),
+                args: json!({}),
+            },
+            None,
+            None,
+        )
+        .await?;
+
+    let shutdown = CancelToken::new();
+    let crash_batch = h.kernel.inbox.pop_batch(&shutdown).await?;
+    assert!(matches!(
+        &crash_batch[0].kind,
+        InterruptKind::JobFinished {
+            job,
+            outcome: JobOutcome::Failed { error }
+        } if job.id == crashed_job.id && error.contains("panicked")
+    ));
+    assert_eq!(h.kernel.workers.active_jobs().len(), 0);
+    assert_eq!(h.kernel.capabilities.active_lease_count(), 0);
+    assert_eq!(
+        h.state.scan(WorkerPool::RUNNING_JOB_PREFIX, 10).await?,
+        Vec::<(String, Value)>::new()
+    );
+
+    let crash_sub_tape = h.events.tail(Timeline::Job(&crashed_job.id), 10).await?;
+    assert_eq!(crash_sub_tape.len(), 2);
+    assert!(matches!(crash_sub_tape[0].kind, EventKind::Assistant(_)));
+    assert!(matches!(
+        crash_sub_tape[1].kind,
+        EventKind::CapabilityResult { is_error: true, .. }
+    ));
+
+    // StuckDetector: 2 identical calls inject a soft warning; SubTask reads warning and recovers!
+    for cid in ["s1", "s2"] {
+        h.oracle.push_step(
+            "worker",
+            ScriptedStep::Immediate {
+                text_chunks: Vec::new(),
+                turn: call_turn(cid, "missing_tool", json!({"same": 1})),
+                output_tokens: 8,
+            },
+        );
+    }
+    h.oracle.push_step(
+        "worker",
+        ScriptedStep::Dynamic(Box::new(|ctx| {
+            let warned = ctx.items.iter().any(|item| {
+                matches!(item, EventKind::User { parts }
+                    if parts.iter().any(|p| matches!(p, Part::Text { text } if text.contains("[kernel guardrail]"))))
+            });
+            text_turn(&format!("recovered_after_warn={warned}"))
+        })),
+    );
+
+    let _sub = h
+        .kernel
+        .workers
+        .dispatch(
+            JobKind::SubTask {
+                goal: "test stuck warning".to_owned(),
+                model: None,
+                budget: None,
+            },
+            None,
+            None,
+        )
+        .await?;
+    let sub_batch = h.kernel.inbox.pop_batch(&shutdown).await?;
+    assert!(matches!(
+        &sub_batch[0].kind,
+        InterruptKind::JobFinished {
+            outcome: JobOutcome::Completed { summary, .. },
+            ..
+        } if summary == "recovered_after_warn=true"
+    ));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ping_pong_doom_loop_aborts_after_threshold() -> TestResult {
+    let cfg = KernelConfig {
+        worker: WorkerConfig {
+            stuck_warn_threshold: 2,
+            stuck_abort_threshold: 3,
+            ..WorkerConfig::default()
+        },
+        ..KernelConfig::default()
+    };
+    let h = TestHarness::with_config(cfg);
+
+    for (cid, tool) in [
+        ("p1", "tool_a"),
+        ("p2", "tool_b"),
+        ("p3", "tool_a"),
+        ("p4", "tool_b"),
+        ("p5", "tool_a"),
+        ("p6", "tool_b"),
+    ] {
+        h.oracle.push_step(
+            "worker",
+            ScriptedStep::Immediate {
+                text_chunks: Vec::new(),
+                turn: call_turn(cid, tool, json!({"ping": true})),
+                output_tokens: 6,
+            },
+        );
+    }
+
+    let job = h
+        .kernel
+        .workers
+        .dispatch(
+            JobKind::SubTask {
+                goal: "alternating ping-pong loop".to_owned(),
+                model: None,
+                budget: None,
+            },
+            None,
+            None,
+        )
+        .await?;
+
+    let shutdown = CancelToken::new();
+    let batch = h.kernel.inbox.pop_batch(&shutdown).await?;
+    assert!(matches!(
+        &batch[0].kind,
+        InterruptKind::JobFinished {
+            job: finished_job,
+            outcome: JobOutcome::Failed { error },
+        } if finished_job.id == job.id && error.contains("stuck in repetitive capability loop")
+    ));
     Ok(())
 }

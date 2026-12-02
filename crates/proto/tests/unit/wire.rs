@@ -120,6 +120,29 @@ fn control_and_capability_plane_frames_apply_clean_defaults() -> TestResult {
         invoke
     );
 
+    let progress = CapabilityOutbound::InvokeProgress {
+        call_id: "c_99".to_owned(),
+        message: Some("epoch 3/20".to_owned()),
+    };
+    assert_eq!(
+        serde_json::to_value(&progress)?,
+        json!({
+            "type": "invoke_progress",
+            "call_id": "c_99",
+            "message": "epoch 3/20"
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<CapabilityOutbound>(json!({
+            "type": "invoke_progress",
+            "call_id": "c_99"
+        }))?,
+        CapabilityOutbound::InvokeProgress {
+            call_id: "c_99".to_owned(),
+            message: None,
+        }
+    );
+
     let ctrl_req = ControlRequest {
         op: "usage.summary".to_owned(),
         payload: json!({ "caller_prefix": "foreground" }),

@@ -12,7 +12,7 @@ use kernel::worker::{Capability, CapabilityRegistry, InvokeContext};
 use kernel::{CancelToken, KernelError};
 use proto::capability::{CapabilitySpec, InterruptPolicy};
 use proto::event::{BlobData, Part};
-use proto::{BlobId, SourceId, Value};
+use proto::{BlobId, JobId, SourceId, Value};
 use serde_json::json;
 use tokio::sync::Notify;
 
@@ -132,12 +132,7 @@ async fn registry_prevents_abba_deadlock_under_concurrent_load() -> TestResult {
             reg.invoke_with_leases(
                 cap.as_ref(),
                 json!({}),
-                InvokeContext {
-                    job_id: None,
-                    source: None,
-                    blobs: bl,
-                    cancel: CancelToken::new(),
-                },
+                InvokeContext::new(None, None, bl, CancelToken::new()),
             )
             .await
         }));
@@ -178,12 +173,7 @@ async fn registry_cancels_waiting_lease_without_leaking_held_lock() -> TestResul
             .invoke_with_leases(
                 cap_holder.as_ref(),
                 json!({}),
-                InvokeContext {
-                    job_id: None,
-                    source: None,
-                    blobs: bl_holder,
-                    cancel: CancelToken::new(),
-                },
+                InvokeContext::new(None, None, bl_holder, CancelToken::new()),
             )
             .await
     });
@@ -200,12 +190,7 @@ async fn registry_cancels_waiting_lease_without_leaking_held_lock() -> TestResul
             .invoke_with_leases(
                 cap_waiter.as_ref(),
                 json!({}),
-                InvokeContext {
-                    job_id: None,
-                    source: None,
-                    blobs: bl_waiter,
-                    cancel: waiter_cancel,
-                },
+                InvokeContext::new(None, None, bl_waiter, waiter_cancel),
             )
             .await
     });
@@ -216,6 +201,79 @@ async fn registry_cancels_waiting_lease_without_leaking_held_lock() -> TestResul
 
     release_holder.notify_waiters();
     assert!(holder_task.await?.is_ok());
+    assert_eq!(registry.active_lease_count(), 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn same_job_concurrent_invocations_do_not_bypass_or_prematurely_unlock() -> TestResult {
+    let registry = Arc::new(CapabilityRegistry::new());
+    let blobs: Arc<dyn BlobStore> = Arc::new(DummyBlobStore);
+    let shared_job = JobId::new("job_000001")?;
+
+    let release_first = Arc::new(Notify::new());
+    let first_acquired = Arc::new(Notify::new());
+    let cap_first = Arc::new(LockCap {
+        spec: CapabilitySpec {
+            name: "git_commit".to_owned(),
+            description: "Commit".to_owned(),
+            params_schema: json!({"type": "object"}),
+            scope: None,
+            locks: vec!["repo:/srv/app".to_owned()],
+            interrupt_policy: InterruptPolicy::Cancel,
+        },
+        hold_until: Some(Arc::clone(&release_first)),
+        acquired: Some(Arc::clone(&first_acquired)),
+    });
+
+    let reg_1 = Arc::clone(&registry);
+    let bl_1 = Arc::clone(&blobs);
+    let jid_1 = shared_job.clone();
+    let cap_1 = Arc::clone(&cap_first);
+    let t1 = tokio::spawn(async move {
+        reg_1
+            .invoke_with_leases(
+                cap_1.as_ref(),
+                json!({}),
+                InvokeContext::new(Some(jid_1), None, bl_1, CancelToken::new()),
+            )
+            .await
+    });
+    first_acquired.notified().await;
+
+    let second_entered = Arc::new(Notify::new());
+    let cap_second = Arc::new(LockCap {
+        spec: CapabilitySpec {
+            name: "git_push".to_owned(),
+            description: "Push".to_owned(),
+            params_schema: json!({"type": "object"}),
+            scope: None,
+            locks: vec!["repo:/srv/app".to_owned()],
+            interrupt_policy: InterruptPolicy::Cancel,
+        },
+        hold_until: None,
+        acquired: Some(Arc::clone(&second_entered)),
+    });
+
+    let reg_2 = Arc::clone(&registry);
+    let bl_2 = Arc::clone(&blobs);
+    let t2 = tokio::spawn(async move {
+        reg_2
+            .invoke_with_leases(
+                cap_second.as_ref(),
+                json!({}),
+                InvokeContext::new(Some(shared_job), None, bl_2, CancelToken::new()),
+            )
+            .await
+    });
+
+    tokio::task::yield_now().await;
+    // Second call from the SAME JobId MUST wait while the first call holds `repo:/srv/app`.
+    assert!(!t2.is_finished());
+
+    release_first.notify_waiters();
+    assert!(t1.await?.is_ok());
+    assert!(t2.await?.is_ok());
     assert_eq!(registry.active_lease_count(), 0);
     Ok(())
 }

@@ -28,7 +28,7 @@ pub enum Priority {
 }
 
 /// Wakeup signal delivered to the Foreground main loop.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Interrupt {
     /// Scheduling priority.
     pub priority: Priority,
@@ -37,7 +37,7 @@ pub struct Interrupt {
 }
 
 /// Discriminated wakeup cause.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum InterruptKind {
     /// Newly persisted external or peripheral input event on `Timeline::Main`.
     Input(Event),

@@ -18,7 +18,8 @@ use crate::cancel::CancelToken;
 use crate::error::{KernelError, Result};
 use crate::store::BlobStore;
 use crate::telemetry::RuntimeMetrics;
-use crate::worker::lease::{LeaseManager, interpolate_locks};
+use crate::worker::guard::Heartbeat;
+use crate::worker::lease::{LeaseGuard, LeaseManager, interpolate_locks};
 
 /// Execution context passed to [`Capability::invoke`].
 #[derive(Clone)]
@@ -31,6 +32,33 @@ pub struct InvokeContext {
     pub blobs: Arc<dyn BlobStore>,
     /// Cooperative cancellation token for this invocation.
     pub cancel: CancelToken,
+    /// Liveness handle resetting the sliding `capability_idle_timeout` watchdog on progress.
+    pub heartbeat: Heartbeat,
+}
+
+impl InvokeContext {
+    /// Creates an [`InvokeContext`] with a fresh [`Heartbeat`] handle.
+    #[must_use]
+    pub fn new(
+        job_id: Option<JobId>,
+        source: Option<Source>,
+        blobs: Arc<dyn BlobStore>,
+        cancel: CancelToken,
+    ) -> Self {
+        Self {
+            job_id,
+            source,
+            blobs,
+            cancel,
+            heartbeat: Heartbeat::new(),
+        }
+    }
+
+    /// Signals live progress on this invocation, extending `capability_idle_timeout`.
+    #[inline]
+    pub fn heartbeat(&self) {
+        self.heartbeat.touch();
+    }
 }
 
 impl std::fmt::Debug for InvokeContext {
@@ -68,7 +96,29 @@ struct PendingRemoteCall {
     source_id: SourceId,
     epoch: u64,
     policy: InterruptPolicy,
+    heartbeat: Heartbeat,
     tx: oneshot::Sender<Result<Vec<Part>>>,
+}
+
+struct PendingCallGuard {
+    pending: Option<Arc<RwLock<HashMap<String, PendingRemoteCall>>>>,
+    call_id: String,
+}
+
+impl PendingCallGuard {
+    fn disarm(&mut self) {
+        self.pending = None;
+    }
+}
+
+impl Drop for PendingCallGuard {
+    fn drop(&mut self) {
+        if let Some(map_lock) = self.pending.take()
+            && let Ok(mut map) = map_lock.write()
+        {
+            map.remove(&self.call_id);
+        }
+    }
 }
 
 struct RemoteCapability {
@@ -94,6 +144,10 @@ impl Capability for RemoteCapability {
         let policy = self.spec.interrupt_policy;
         let (tx, rx) = oneshot::channel();
 
+        let mut call_guard = PendingCallGuard {
+            pending: None,
+            call_id: call_id.clone(),
+        };
         if policy != InterruptPolicy::Detach {
             let mut map = self
                 .pending
@@ -105,33 +159,37 @@ impl Capability for RemoteCapability {
                     source_id: self.source_id.clone(),
                     epoch: self.epoch,
                     policy,
+                    heartbeat: ctx.heartbeat.clone(),
                     tx,
                 },
             );
+            call_guard.pending = Some(Arc::clone(&self.pending));
         }
 
-        let send_res = self
-            .inbound_tx
-            .send(CapabilityInbound::Invoke {
-                call_id: call_id.clone(),
-                name: self.spec.name.clone(),
-                args,
-            })
-            .await;
-
-        if send_res.is_err() {
-            let mut map = self
-                .pending
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            map.remove(&call_id);
-            return Err(KernelError::CapabilityDisconnected {
-                source_id: self.source_id.clone(),
-                call_id,
-            });
+        let outbound_msg = CapabilityInbound::Invoke {
+            call_id: call_id.clone(),
+            name: self.spec.name.clone(),
+            args,
+        };
+        match ctx
+            .cancel
+            .run_until_cancelled(self.inbound_tx.send(outbound_msg))
+            .await
+        {
+            Some(Ok(())) => {}
+            Some(Err(_)) => {
+                return Err(KernelError::CapabilityDisconnected {
+                    source_id: self.source_id.clone(),
+                    call_id,
+                });
+            }
+            None => {
+                return Err(KernelError::Cancelled);
+            }
         }
 
         if policy == InterruptPolicy::Detach {
+            call_guard.disarm();
             return Ok(vec![Part::text(format!(
                 "detached remote call '{call_id}' on '{}'",
                 self.source_id
@@ -140,16 +198,19 @@ impl Capability for RemoteCapability {
 
         match policy {
             InterruptPolicy::Atomic => {
-                // Atomic policy runs to completion unless the remote node disconnects.
-                rx.await.unwrap_or_else(|_| {
+                // Atomic policy runs to completion unless the remote node disconnects or stalls idle.
+                let res = rx.await.unwrap_or_else(|_| {
                     Err(KernelError::CapabilityDisconnected {
                         source_id: self.source_id.clone(),
                         call_id,
                     })
-                })
+                });
+                call_guard.disarm();
+                res
             }
             InterruptPolicy::Cancel | InterruptPolicy::Detach => {
                 if let Some(res) = ctx.cancel.run_until_cancelled(rx).await {
+                    call_guard.disarm();
                     res.unwrap_or_else(|_| {
                         Err(KernelError::CapabilityDisconnected {
                             source_id: self.source_id.clone(),
@@ -162,6 +223,7 @@ impl Capability for RemoteCapability {
                         .write()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .remove(&call_id);
+                    call_guard.disarm();
                     if removed.is_some() {
                         let _ = self
                             .inbound_tx
@@ -404,6 +466,29 @@ impl CapabilityRegistry {
         }
     }
 
+    /// Refreshes the liveness [`Heartbeat`] for an in-flight `call_id` owned by `source_id`.
+    ///
+    /// Unknown or already-finished `call_id`s are ignored cleanly, returning `false`.
+    pub fn record_remote_progress(
+        &self,
+        source_id: &SourceId,
+        call_id: &str,
+        _message: Option<&str>,
+    ) -> bool {
+        let map = self
+            .pending_remote
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(entry) = map.get(call_id) else {
+            return false;
+        };
+        if &entry.source_id != source_id {
+            return false;
+        }
+        entry.heartbeat.touch();
+        true
+    }
+
     /// Resolves an incoming [`CapabilityOutbound::InvokeResult`] idempotently by `call_id`.
     /// Duplicate or already-cancelled `call_id`s are ignored cleanly as no-ops.
     pub fn complete_remote_call(&self, source_id: &SourceId, frame: CapabilityOutbound) -> bool {
@@ -432,13 +517,18 @@ impl CapabilityRegistry {
 
         if let Some(entry) = pending {
             let outcome = if is_error {
-                let msg = parts
+                let text_segments: Vec<&str> = parts
                     .iter()
-                    .find_map(|p| match p {
-                        Part::Text { text } => Some(text.clone()),
+                    .filter_map(|p| match p {
+                        Part::Text { text } if !text.is_empty() => Some(text.as_str()),
                         _ => None,
                     })
-                    .unwrap_or_else(|| format!("remote capability error on '{call_id}'"));
+                    .collect();
+                let msg = if text_segments.is_empty() {
+                    format!("remote capability error on '{call_id}'")
+                } else {
+                    text_segments.join("\n")
+                };
                 Err(KernelError::CapabilityFailed(msg))
             } else {
                 Ok(parts)
@@ -571,18 +661,27 @@ impl CapabilityRegistry {
         })
     }
 
-    /// Acquires all sorted [`Resource`] leases required by `capability` for `args` and executes `invoke`.
+    /// Acquires all sorted [`crate::worker::Resource`] leases required by `capability` for `args`.
+    pub(crate) async fn acquire_capability_leases(
+        &self,
+        capability: &dyn Capability,
+        args: &Value,
+        cancel: &CancelToken,
+    ) -> Result<LeaseGuard> {
+        let lock_keys = capability.locks(args);
+        let scope = capability.spec().scope.as_ref();
+        self.leases.acquire(scope, &lock_keys, cancel).await
+    }
+
+    /// Acquires all sorted [`crate::worker::Resource`] leases required by `capability` for `args` and executes `invoke`.
     pub async fn invoke_with_leases(
         &self,
         capability: &dyn Capability,
         args: Value,
         ctx: InvokeContext,
     ) -> Result<Vec<Part>> {
-        let lock_keys = capability.locks(&args);
-        let scope = capability.spec().scope.as_ref();
         let _guard = self
-            .leases
-            .acquire(scope, &lock_keys, ctx.job_id.as_ref(), &ctx.cancel)
+            .acquire_capability_leases(capability, &args, &ctx.cancel)
             .await?;
         capability.invoke(args, ctx).await
     }

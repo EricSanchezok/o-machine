@@ -529,6 +529,9 @@ impl Gateway {
             CapabilityOutbound::Register { .. } => Err(KernelError::InvalidArgument(
                 "initial registration must use connect_capability".to_owned(),
             )),
+            CapabilityOutbound::InvokeProgress { call_id, message } => Ok(self
+                .capabilities
+                .record_remote_progress(session.source_id(), call_id, message.as_deref())),
             CapabilityOutbound::InvokeResult { .. } => Ok(self
                 .capabilities
                 .complete_remote_call(session.source_id(), frame)),

@@ -6,10 +6,11 @@
 //! epoch reconnect safety, and automatic scoped lease release on disconnect.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use kernel::engine::TokenPolicy;
 use kernel::store::BlobStore;
-use kernel::worker::InvokeContext;
+use kernel::worker::{InvokeContext, JobKind, JobOutcome, WorkerConfig};
 use kernel::{CancelToken, KernelConfig, KernelError};
 use proto::SourceId;
 use proto::capability::{CapabilitySpec, InterruptPolicy};
@@ -64,12 +65,12 @@ async fn remote_detach_and_atomic_policies_behave_deterministically() -> TestRes
         .kernel
         .capabilities
         .resolve("launch_app", Some(&node_id), None)?;
-    let ctx = InvokeContext {
-        job_id: None,
-        source: None,
-        blobs: Arc::clone(&h.blobs) as Arc<dyn BlobStore>,
-        cancel: CancelToken::new(),
-    };
+    let ctx = InvokeContext::new(
+        None,
+        None,
+        Arc::clone(&h.blobs) as Arc<dyn BlobStore>,
+        CancelToken::new(),
+    );
     let detach_out = h
         .kernel
         .capabilities
@@ -90,12 +91,7 @@ async fn remote_detach_and_atomic_policies_behave_deterministically() -> TestRes
         reg.invoke_with_leases(
             atomic_cap.as_ref(),
             json!({"id": "42"}),
-            InvokeContext {
-                job_id: None,
-                source: None,
-                blobs,
-                cancel,
-            },
+            InvokeContext::new(None, None, blobs, cancel),
         )
         .await
     });
@@ -161,12 +157,7 @@ async fn epoch_reconnect_releases_leases_without_stale_teardown_race() -> TestRe
         reg.invoke_with_leases(
             cap_v1.as_ref(),
             json!({}),
-            InvokeContext {
-                job_id: None,
-                source: None,
-                blobs,
-                cancel: CancelToken::new(),
-            },
+            InvokeContext::new(None, None, blobs, CancelToken::new()),
         )
         .await
     });
@@ -200,4 +191,121 @@ async fn epoch_reconnect_releases_leases_without_stale_teardown_race() -> TestRe
     assert_eq!(snap.len(), 1);
     assert_eq!(snap[0].name, "screen_capture_v2");
     Ok(())
+}
+
+async fn assert_stalled_remote_call_times_out_and_releases_lease(
+    h: &TestHarness,
+    rx: &mut tokio::sync::mpsc::Receiver<CapabilityInbound>,
+    node_id: SourceId,
+    shutdown: &CancelToken,
+) -> TestResult {
+    let _job2 = h
+        .kernel
+        .workers
+        .dispatch(
+            JobKind::Capability {
+                name: "long_compile".to_owned(),
+                args: json!({"target": "stalled"}),
+            },
+            None,
+            Some(node_id),
+        )
+        .await?;
+    let _ = rx.recv().await;
+
+    let batch2 = h.kernel.inbox.pop_batch(shutdown).await?;
+    assert!(matches!(
+        &batch2[0].kind,
+        kernel::engine::InterruptKind::JobFinished {
+            outcome: JobOutcome::Failed { error },
+            ..
+        } if error.contains("timed out")
+    ));
+    assert_eq!(h.kernel.capabilities.active_lease_count(), 0);
+    assert_eq!(
+        h.kernel
+            .telemetry
+            .query_traces(0, i64::MAX, Some("worker.capability_timeout"), 10)
+            .await?
+            .len(),
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_progress_heartbeats_extend_idle_timeout_while_silent_stall_trips() -> TestResult {
+    let cfg = KernelConfig {
+        worker: WorkerConfig {
+            capability_idle_timeout: Duration::from_millis(70),
+            ..WorkerConfig::default()
+        },
+        ..KernelConfig::default()
+    };
+    let h = TestHarness::with_config(cfg);
+    let node_id = SourceId::new("node:gpu")?;
+    let node_src = Source::new(node_id.clone(), "node");
+    h.kernel
+        .gateway
+        .set_token("tok-gpu", TokenPolicy::capability_only(node_id.clone()));
+
+    let (session, mut rx) = h.kernel.gateway.connect_capability(
+        "tok-gpu",
+        &node_src,
+        vec![CapabilitySpec {
+            name: "long_compile".to_owned(),
+            description: "Streaming build".to_owned(),
+            params_schema: json!({"type": "object"}),
+            scope: None,
+            locks: vec!["gpu:0".to_owned()],
+            interrupt_policy: InterruptPolicy::Cancel,
+        }],
+    )?;
+
+    let _job1 = h
+        .kernel
+        .workers
+        .dispatch(
+            JobKind::Capability {
+                name: "long_compile".to_owned(),
+                args: json!({"target": "release"}),
+            },
+            None,
+            Some(node_id.clone()),
+        )
+        .await?;
+
+    let Some(CapabilityInbound::Invoke { call_id, .. }) = rx.recv().await else {
+        return Err("expected first Invoke".into());
+    };
+    for step in 1..=3 {
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        assert!(h.kernel.gateway.handle_capability_outbound(
+            &session,
+            CapabilityOutbound::InvokeProgress {
+                call_id: call_id.clone(),
+                message: Some(format!("crate {step}/3")),
+            },
+        )?);
+    }
+    h.kernel.gateway.handle_capability_outbound(
+        &session,
+        CapabilityOutbound::InvokeResult {
+            call_id,
+            parts: vec![Part::text("build_ok")],
+            is_error: false,
+        },
+    )?;
+
+    let shutdown = CancelToken::new();
+    let batch1 = h.kernel.inbox.pop_batch(&shutdown).await?;
+    assert!(matches!(
+        &batch1[0].kind,
+        kernel::engine::InterruptKind::JobFinished {
+            outcome: JobOutcome::Completed { summary, .. },
+            ..
+        } if summary == "build_ok"
+    ));
+
+    assert_stalled_remote_call_times_out_and_releases_lease(&h, &mut rx, node_id, &shutdown).await
 }

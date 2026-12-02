@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use proto::SourceId;
 use proto::capability::{CapabilityCall, CapabilitySpec};
 use proto::event::{Event, EventKind, Part, Source};
 use proto::wire::StreamFrame;
@@ -32,9 +33,12 @@ use crate::oracle::{
 };
 use crate::store::{BlobStore, EventStore, StateStore, Timeline};
 use crate::telemetry::{RuntimeMetrics, Telemetry, TelemetryEntry, Usage};
+use crate::worker::offload::ReadBlobCapability;
 use crate::worker::pool::{JobFinishCallback, WorkerPoolInit};
-use crate::worker::turn::{ReadBlobCapability, TurnOutcome, TurnParams, execute_turn};
-use crate::worker::{Capability, CapabilityRegistry, Job, JobOutcome, WorkerConfig, WorkerPool};
+use crate::worker::turn::{TurnOutcome, TurnParams, execute_turn};
+use crate::worker::{
+    Capability, CapabilityRegistry, Job, JobBudget, JobOutcome, WorkerConfig, WorkerPool,
+};
 
 /// Read-only runtime situational snapshot passed to every [`ContextHook`] at turn start.
 #[derive(Debug, Clone)]
@@ -477,25 +481,7 @@ impl Kernel {
         let gateway = &self.gateway;
         let stream_target = target_source_id.as_ref();
         let on_delta = |delta: InferDelta<'_>| {
-            if let Some(dst) = stream_target {
-                match delta {
-                    InferDelta::Text(t) if !t.is_empty() => {
-                        gateway.push_stream(
-                            dst,
-                            turn_id,
-                            &StreamFrame::Text { text: t.to_owned() },
-                        );
-                    }
-                    InferDelta::Reasoning(r) if !r.is_empty() => {
-                        gateway.push_stream(
-                            dst,
-                            turn_id,
-                            &StreamFrame::Reasoning { text: r.to_owned() },
-                        );
-                    }
-                    InferDelta::Text(_) | InferDelta::Reasoning(_) => {}
-                }
-            }
+            push_turn_delta(gateway, stream_target, turn_id, delta);
         };
         let on_event = |ev: &Event| {
             gateway.push_event(ev);
@@ -505,13 +491,20 @@ impl Kernel {
             metrics.set_foreground_context(usage.total_context_tokens(), context_limit);
         };
 
+        let foreground_budget = JobBudget {
+            max_steps: Some(self.config.foreground_max_steps.max(1)),
+            ..JobBudget::default()
+        };
         let loop_res = execute_turn(
             TurnParams {
                 caller: "foreground",
                 model: &self.config.foreground_model,
                 job_id: None,
                 source: target_source,
-                max_steps: self.config.foreground_max_steps.max(1),
+                budget: foreground_budget,
+                capability_idle_timeout: self.config.worker.capability_idle_timeout,
+                stuck_warn_threshold: self.config.worker.stuck_warn_threshold,
+                stuck_abort_threshold: self.config.worker.stuck_abort_threshold,
                 max_inline_bytes: self.config.worker.max_inline_result_bytes,
                 capability_specs: &self.foreground_specs,
                 resolve_capability: &resolve_builtin,
@@ -519,6 +512,8 @@ impl Kernel {
                 registry: &self.capabilities,
                 events: self.events.as_ref(),
                 blobs: &self.blobs,
+                telemetry: &self.telemetry,
+                clock: &self.clock,
                 metrics: &self.metrics,
                 on_delta: &on_delta,
                 on_event: &on_event,
@@ -591,8 +586,30 @@ impl Kernel {
         };
 
         let (res, ()) = tokio::join!(foreground_loop, self.run_metrics_sampler());
+        self.shutdown.cancel();
+        self.workers.drain().await;
         let flush_res = self.telemetry.flush().await;
         res.and(flush_res)
+    }
+}
+
+fn push_turn_delta(
+    gateway: &Gateway,
+    stream_target: Option<&SourceId>,
+    turn_id: u64,
+    delta: InferDelta<'_>,
+) {
+    let Some(dst) = stream_target else {
+        return;
+    };
+    match delta {
+        InferDelta::Text(t) if !t.is_empty() => {
+            gateway.push_stream(dst, turn_id, &StreamFrame::Text { text: t.to_owned() });
+        }
+        InferDelta::Reasoning(r) if !r.is_empty() => {
+            gateway.push_stream(dst, turn_id, &StreamFrame::Reasoning { text: r.to_owned() });
+        }
+        InferDelta::Text(_) | InferDelta::Reasoning(_) => {}
     }
 }
 

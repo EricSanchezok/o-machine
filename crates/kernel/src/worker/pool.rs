@@ -2,19 +2,20 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Isolated concurrent `WorkerPool` executing direct `Capability` jobs and flat `SubTask` loops.
+//! Isolated concurrent `WorkerPool` executing direct `Capability` jobs and flat `SubTask` loops
+//! with panic-supervised tasks, adaptive inline handoff, and graceful shutdown draining.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use proto::capability::CapabilitySpec;
-use proto::event::{EventKind, Part, Source};
+use proto::capability::{CapabilityCall, CapabilitySpec};
+use proto::event::{AssistantTurn, EventKind, Part, Source};
 use proto::{JobId, SourceId, Value};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
 
 use crate::cancel::CancelToken;
 use crate::clock::Clock;
@@ -22,13 +23,15 @@ use crate::error::{KernelError, Result};
 use crate::oracle::{Context, InferCaller, InferDelta};
 use crate::store::{BlobStore, EventStore, NewEvent, StateStore};
 use crate::telemetry::{RuntimeMetrics, Telemetry, TelemetryEntry, Usage};
+use crate::worker::guard::JobBudget;
+use crate::worker::offload::ReadBlobCapability;
 use crate::worker::registry::{Capability, CapabilityRegistry, InvokeContext};
 use crate::worker::turn::{
-    ReadBlobCapability, TurnOutcome, TurnParams, execute_capability, execute_turn,
+    ExecuteCapabilityParams, TurnOutcome, TurnParams, execute_capability, execute_turn,
 };
 
 /// Execution shape of a background unit in [`WorkerPool`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum JobKind {
     /// Direct invocation of a single capability without an inner LLM loop.
@@ -38,11 +41,13 @@ pub enum JobKind {
         goal: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        budget: Option<JobBudget>,
     },
 }
 
 /// Public descriptor and routing metadata of a background job.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Job {
     /// Unique job identifier.
     pub id: JobId,
@@ -68,7 +73,7 @@ pub enum JobOutcome {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         artifacts: Vec<Part>,
     },
-    /// Job failed due to an execution, disconnect, or guardrail error.
+    /// Job failed due to an execution, panic, disconnect, or guardrail error.
     Failed { error: String },
     /// Job was explicitly cancelled via `CancelToken`.
     Cancelled,
@@ -83,10 +88,16 @@ pub struct WorkerConfig {
     pub subtask_system_prompt: Option<String>,
     /// Maximum simultaneously executing background jobs.
     pub max_concurrent_jobs: usize,
-    /// Maximum inference steps allowed in a single `SubTask` before budget abort.
-    pub subtask_max_steps: usize,
-    /// Maximum wall-clock duration allowed for a single `SubTask`.
-    pub subtask_timeout: Duration,
+    /// Sliding liveness timeout for a capability call with zero `Heartbeat` activity
+    /// (`Duration::from_mins(3)` default; `Duration::ZERO` disables idle timeout).
+    pub capability_idle_timeout: Duration,
+    /// Default optional resource ceilings applied when `JobKind::SubTask.budget` is `None`.
+    pub default_budget: JobBudget,
+    /// Consecutive identical/oscillating tool-call steps before injecting a corrective warning
+    /// (`3` default; `0` disables stuck detection).
+    pub stuck_warn_threshold: usize,
+    /// Consecutive identical/oscillating tool-call steps before aborting (`5` default).
+    pub stuck_abort_threshold: usize,
     /// Maximum inline `Part::Text` bytes before offloading to `BlobStore`.
     pub max_inline_result_bytes: usize,
 }
@@ -97,8 +108,10 @@ impl Default for WorkerConfig {
             default_subtask_model: "worker".to_owned(),
             subtask_system_prompt: None,
             max_concurrent_jobs: 32,
-            subtask_max_steps: 32,
-            subtask_timeout: Duration::from_mins(15),
+            capability_idle_timeout: Duration::from_mins(3),
+            default_budget: JobBudget::default(),
+            stuck_warn_threshold: 3,
+            stuck_abort_threshold: 5,
             max_inline_result_bytes: 32 * 1024,
         }
     }
@@ -201,6 +214,23 @@ impl ActiveJobsState {
 /// Callback invoked when a background-promoted job reaches its terminal [`JobOutcome`].
 pub(crate) type JobFinishCallback = Arc<dyn Fn(Job, JobOutcome) + Send + Sync>;
 
+struct InFlightTaskGuard<'a>(&'a WorkerPool);
+
+impl<'a> InFlightTaskGuard<'a> {
+    fn enter(pool: &'a WorkerPool) -> Self {
+        pool.in_flight_tasks.fetch_add(1, Ordering::AcqRel);
+        Self(pool)
+    }
+}
+
+impl Drop for InFlightTaskGuard<'_> {
+    fn drop(&mut self) {
+        if self.0.in_flight_tasks.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.drained.notify_waiters();
+        }
+    }
+}
+
 /// Concurrent execution pool for background `Capability` calls and flat single-layer `SubTask` loops.
 pub struct WorkerPool {
     config: WorkerConfig,
@@ -217,6 +247,8 @@ pub struct WorkerPool {
     active: Arc<RwLock<ActiveJobsState>>,
     on_finish: JobFinishCallback,
     root_cancel: CancelToken,
+    in_flight_tasks: AtomicUsize,
+    drained: Notify,
     next_id: AtomicU64,
 }
 
@@ -266,6 +298,8 @@ impl WorkerPool {
             active: Arc::new(RwLock::new(ActiveJobsState::default())),
             on_finish: init.on_finish,
             root_cancel: init.root_cancel,
+            in_flight_tasks: AtomicUsize::new(0),
+            drained: Notify::new(),
             next_id: AtomicU64::new(1),
         }
     }
@@ -279,6 +313,22 @@ impl WorkerPool {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .snapshot,
         )
+    }
+
+    /// Waits until all spawned background job supervisors (and their `StateStore` cleanup steps) finish.
+    pub async fn drain(&self) {
+        loop {
+            if self.in_flight_tasks.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            let notified = self.drained.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.in_flight_tasks.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            notified.await;
+        }
     }
 
     /// Sends a mid-flight `steer` instruction to a running `SubTask`.
@@ -410,22 +460,61 @@ impl WorkerPool {
 
         let (inline_tx, inline_rx) = oneshot::channel();
         let handoff = Arc::new(Mutex::new(InlineHandoff::WaitingInline(inline_tx)));
-        let handoff_worker = Arc::clone(&handoff);
-        let pool = Arc::clone(self);
-        let job_for_task = job.clone();
-
-        tokio::spawn(async move {
-            let _job_cancel_guard = job_cancel.drop_guard();
-            let outcome = pool.execute_job(&job_for_task, steer_rx, &job_cancel).await;
-            pool.finalize_spawned_job(job_for_task, &state_key, &handoff_worker, outcome)
-                .await;
-        });
+        self.spawn_supervised_worker(
+            job.clone(),
+            state_key,
+            job_cancel,
+            steer_rx,
+            Arc::clone(&handoff),
+        );
 
         Ok(SpawnedJob {
             job,
             handoff,
             inline_rx,
         })
+    }
+
+    fn spawn_supervised_worker(
+        self: &Arc<Self>,
+        job: Job,
+        state_key: String,
+        job_cancel: CancelToken,
+        steer_rx: Option<mpsc::UnboundedReceiver<String>>,
+        handoff: Arc<Mutex<InlineHandoff>>,
+    ) {
+        let pool = Arc::clone(self);
+        tokio::spawn(async move {
+            let _in_flight = InFlightTaskGuard::enter(&pool);
+            let _job_cancel_guard = job_cancel.drop_guard();
+
+            let pool_inner = Arc::clone(&pool);
+            let job_inner = job.clone();
+            let cancel_inner = job_cancel.clone();
+            let exec_handle = tokio::spawn(async move {
+                pool_inner
+                    .execute_job(&job_inner, steer_rx, &cancel_inner)
+                    .await
+            });
+
+            let outcome = match exec_handle.await {
+                Ok(out) => out,
+                Err(join_err) if join_err.is_panic() => {
+                    pool.telemetry.record(TelemetryEntry::Trace {
+                        kind: "worker.job_panicked".to_owned(),
+                        payload: json!({ "job_id": job.id }),
+                        created_at: pool.clock.now_ms(),
+                    });
+                    JobOutcome::Failed {
+                        error: format!("background job '{}' panicked", job.id),
+                    }
+                }
+                Err(_) => JobOutcome::Cancelled,
+            };
+
+            pool.finalize_spawned_job(job, &state_key, &handoff, outcome)
+                .await;
+        });
     }
 
     async fn finalize_spawned_job(
@@ -507,17 +596,43 @@ impl WorkerPool {
                 self.run_direct_capability(job, name, args.clone(), cancel)
                     .await
             }
-            JobKind::SubTask { goal, model } => {
+            JobKind::SubTask {
+                goal,
+                model,
+                budget,
+            } => {
                 let model_name = model
                     .as_deref()
                     .unwrap_or(&self.config.default_subtask_model);
-                self.run_subtask(job, goal, model_name, steer_rx, cancel)
+                let resolved_budget = budget.as_ref().map_or_else(
+                    || self.config.default_budget.clone(),
+                    |b| b.merged_with(&self.config.default_budget),
+                );
+                self.run_subtask(job, goal, model_name, resolved_budget, steer_rx, cancel)
                     .await
             }
         };
 
         drop(permit);
         outcome
+    }
+
+    async fn append_job_event(&self, job_id: &JobId, kind: EventKind, interrupted: bool) {
+        if let Err(err) = self
+            .events
+            .append(NewEvent::job(job_id.clone(), kind, interrupted))
+            .await
+        {
+            self.telemetry.record(TelemetryEntry::Trace {
+                kind: "worker.tape_append_error".to_owned(),
+                payload: json!({
+                    "job_id": job_id,
+                    "code": err.code(),
+                    "message": err.to_string(),
+                }),
+                created_at: self.clock.now_ms(),
+            });
+        }
     }
 
     async fn run_direct_capability(
@@ -528,6 +643,18 @@ impl WorkerPool {
         cancel: &CancelToken,
     ) -> JobOutcome {
         let call_id = format!("direct_{}", job.id);
+        let call_kind = EventKind::Assistant(AssistantTurn {
+            parts: Vec::new(),
+            reasoning: Vec::new(),
+            calls: vec![CapabilityCall {
+                call_id: call_id.clone(),
+                name: name.to_owned(),
+                target: job.target.clone(),
+                args: args.clone(),
+            }],
+        });
+        self.append_job_event(&job.id, call_kind, false).await;
+
         let cap = if name == ReadBlobCapability::NAME {
             Ok(Arc::clone(&self.read_blob))
         } else {
@@ -538,53 +665,57 @@ impl WorkerPool {
             Ok(c) => c,
             Err(err) => {
                 self.metrics.record_capability_outcome(true);
-                return JobOutcome::Failed {
-                    error: err.to_string(),
-                };
+                let msg = err.to_string();
+                self.append_job_event(
+                    &job.id,
+                    EventKind::CapabilityResult {
+                        call_id,
+                        parts: vec![Part::text(msg.clone())],
+                        is_error: true,
+                    },
+                    false,
+                )
+                .await;
+                return JobOutcome::Failed { error: msg };
             }
         };
 
-        let invoke_ctx = InvokeContext {
-            job_id: Some(job.id.clone()),
-            source: job.source.clone(),
-            blobs: Arc::clone(&self.blobs),
-            cancel: cancel.child(),
-        };
+        let invoke_ctx = InvokeContext::new(
+            Some(job.id.clone()),
+            job.source.clone(),
+            Arc::clone(&self.blobs),
+            cancel.child(),
+        );
 
-        let exec = match execute_capability(
-            &self.registry,
-            &self.metrics,
-            cap.as_ref(),
+        let exec = execute_capability(
+            ExecuteCapabilityParams {
+                registry: &self.registry,
+                telemetry: &self.telemetry,
+                clock: &self.clock,
+                metrics: &self.metrics,
+                idle_timeout: self.config.capability_idle_timeout,
+                max_inline_bytes: self.config.max_inline_result_bytes,
+            },
+            cap,
             args,
             invoke_ctx,
-            self.config.max_inline_result_bytes,
         )
-        .await
-        {
-            Ok(res) => res,
-            Err(err) => {
-                return JobOutcome::Failed {
-                    error: err.to_string(),
-                };
-            }
-        };
+        .await;
+
+        self.append_job_event(
+            &job.id,
+            EventKind::CapabilityResult {
+                call_id,
+                parts: exec.parts.clone(),
+                is_error: exec.is_error,
+            },
+            exec.was_cancelled,
+        )
+        .await;
 
         if exec.was_cancelled {
             return JobOutcome::Cancelled;
         }
-
-        let _ = self
-            .events
-            .append(NewEvent::job(
-                job.id.clone(),
-                EventKind::CapabilityResult {
-                    call_id,
-                    parts: exec.parts.clone(),
-                    is_error: exec.is_error,
-                },
-                exec.is_error && cancel.is_cancelled(),
-            ))
-            .await;
 
         if let Some(error) = exec.error_message {
             JobOutcome::Failed { error }
@@ -616,6 +747,7 @@ impl WorkerPool {
         job: &Job,
         goal: &str,
         model_name: &str,
+        budget: JobBudget,
         mut steer_rx: Option<mpsc::UnboundedReceiver<String>>,
         cancel: &CancelToken,
     ) -> JobOutcome {
@@ -644,7 +776,7 @@ impl WorkerPool {
         let affinity = job.target.clone();
         let registry = &self.registry;
         let read_blob = &self.read_blob;
-        let resolver = |call: &proto::capability::CapabilityCall| -> Result<Arc<dyn Capability>> {
+        let resolver = |call: &CapabilityCall| -> Result<Arc<dyn Capability>> {
             if call.name == ReadBlobCapability::NAME {
                 return Ok(Arc::clone(read_blob));
             }
@@ -660,13 +792,16 @@ impl WorkerPool {
         let noop_delta = |_: InferDelta<'_>| {};
         let noop_event = |_: &proto::event::Event| {};
         let noop_usage = |_: &Usage| {};
-        let loop_future = execute_turn(
+        let res = execute_turn(
             TurnParams {
                 caller: &caller,
                 model: model_name,
                 job_id: Some(job.id.clone()),
                 source: None,
-                max_steps: self.config.subtask_max_steps,
+                budget,
+                capability_idle_timeout: self.config.capability_idle_timeout,
+                stuck_warn_threshold: self.config.stuck_warn_threshold,
+                stuck_abort_threshold: self.config.stuck_abort_threshold,
                 max_inline_bytes: self.config.max_inline_result_bytes,
                 capability_specs: &specs,
                 resolve_capability: &resolver,
@@ -674,6 +809,8 @@ impl WorkerPool {
                 registry: &self.registry,
                 events: self.events.as_ref(),
                 blobs: &self.blobs,
+                telemetry: &self.telemetry,
+                clock: &self.clock,
                 metrics: &self.metrics,
                 on_delta: &noop_delta,
                 on_event: &noop_event,
@@ -682,10 +819,11 @@ impl WorkerPool {
             &mut ctx,
             steer_rx.as_mut(),
             cancel,
-        );
+        )
+        .await;
 
-        match tokio::time::timeout(self.config.subtask_timeout, loop_future).await {
-            Ok(Ok(TurnOutcome::Completed { final_event })) => {
+        match res {
+            Ok(TurnOutcome::Completed { final_event }) => {
                 let artifacts = match final_event.kind {
                     EventKind::Assistant(turn) => turn.parts,
                     _ => Vec::new(),
@@ -694,29 +832,12 @@ impl WorkerPool {
                     .unwrap_or_else(|| "subtask completed".to_owned());
                 JobOutcome::Completed { summary, artifacts }
             }
-            Ok(Ok(TurnOutcome::Interrupted { .. }) | Err(KernelError::Cancelled)) => {
+            Ok(TurnOutcome::Interrupted { .. }) | Err(KernelError::Cancelled) => {
                 JobOutcome::Cancelled
             }
-            Ok(Err(err)) => JobOutcome::Failed {
+            Err(err) => JobOutcome::Failed {
                 error: err.to_string(),
             },
-            Err(_elapsed) => {
-                cancel.cancel();
-                self.telemetry.record(TelemetryEntry::Trace {
-                    kind: "worker.subtask_timeout".to_owned(),
-                    payload: json!({
-                        "job_id": job.id,
-                        "timeout_ms": u64::try_from(self.config.subtask_timeout.as_millis()).unwrap_or(u64::MAX),
-                    }),
-                    created_at: self.clock.now_ms(),
-                });
-                JobOutcome::Failed {
-                    error: format!(
-                        "job '{}' timed out after {:?}",
-                        job.id, self.config.subtask_timeout
-                    ),
-                }
-            }
         }
     }
 }

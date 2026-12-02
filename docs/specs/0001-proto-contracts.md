@@ -18,7 +18,7 @@ Non-goals: async storage/inference traits, network I/O, or database drivers (own
    - `BlobData { mime, name, bytes: Bytes }` provides `O(1)` reference-counted binary slicing and intentionally omits `serde::Serialize` and `serde::Deserialize` so binary assets cannot be accidentally JSON-encoded as byte integer arrays.
 3. **Deterministic cross-language JSON wire tagging (`proto::capability`, `proto::event`, `proto::wire`)**:
    - `InterruptPolicy` serializes in `snake_case` (`"cancel"` default, `"detach"`, `"atomic"`).
-   - Tagged enums (`Part`, `EventKind`, `ClientFrame`, `StreamFrame`, `ServerFrame`, `CapabilityOutbound`, `CapabilityInbound`) use flat internal tagging `#[serde(tag = "type", rename_all = "snake_case")]` over struct/map payloads so non-Rust clients parse uniform `{"type": "..."}` JSON objects.
+   - Tagged enums (`Part`, `EventKind`, `ClientFrame`, `StreamFrame`, `ServerFrame`, `CapabilityOutbound`, `CapabilityInbound`) use flat internal tagging `#[serde(tag = "type", rename_all = "snake_case")]` over struct/map payloads so non-Rust clients parse uniform `{"type": "..."}` JSON objects (including `CapabilityOutbound::InvokeProgress` liveness heartbeats for long-running remote capabilities).
    - Optional fields (`Option<T>`) and empty collections (`reasoning`, `calls`, `locks`, `meta`) default cleanly on deserialization and omit empty noise on serialization where specified.
 4. **Strict intra-crate DAG and workspace lints**:
    - Module dependency order inside `crates/proto` is strictly acyclic (`id` ← `capability` ← `event` ← `wire`).

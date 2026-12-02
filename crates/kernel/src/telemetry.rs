@@ -306,7 +306,7 @@ pub struct MetricsPoint {
 pub struct TraceRecord {
     /// Creation timestamp in Unix epoch milliseconds.
     pub created_at: i64,
-    /// Dot-namespaced diagnostic event kind (e.g. `"oracle.infer_error"`, `"worker.subtask_timeout"`).
+    /// Dot-namespaced diagnostic event kind (e.g. `"oracle.infer_error"`, `"worker.capability_timeout"`).
     pub kind: String,
     /// Structured diagnostic JSON payload.
     pub payload: Value,

@@ -87,6 +87,13 @@ pub enum CapabilityOutbound {
         source: Source,
         capabilities: Vec<CapabilitySpec>,
     },
+    /// Liveness heartbeat and optional status note for an in-flight `call_id`,
+    /// resetting the kernel's sliding `capability_idle_timeout` watchdog.
+    InvokeProgress {
+        call_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
     /// Execution result for a previously dispatched `CapabilityInbound::Invoke`.
     InvokeResult {
         call_id: String,

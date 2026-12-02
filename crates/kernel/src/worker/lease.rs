@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
-use proto::{JobId, SourceId, Value};
+use proto::{SourceId, Value};
 use tokio::sync::Notify;
 
 use crate::cancel::CancelToken;
@@ -68,22 +68,13 @@ pub(crate) fn interpolate_locks(templates: &[String], args: &Value) -> Vec<Strin
         .collect()
 }
 
-/// Owner identity of an active [`Resource`] lease.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum LeaseHolder {
-    /// Held by a specific background job (reentrant across steps within the same job if needed).
-    Job(JobId),
-    /// Held by a foreground or anonymous invocation with a unique token ID.
-    Invocation(u64),
-}
-
 #[derive(Debug, Default)]
 struct LeaseTable {
-    held: BTreeMap<Resource, LeaseHolder>,
+    held: BTreeMap<Resource, u64>,
     next_invocation_id: u64,
 }
 
-/// Deadlock-free atomic batch lease coordinator.
+/// Deadlock-free atomic batch lease coordinator where every acquisition owns a unique `invocation_id`.
 #[derive(Debug, Default)]
 pub(crate) struct LeaseManager {
     inner: Arc<LeaseManagerInner>,
@@ -101,7 +92,7 @@ struct LeaseManagerInner {
 pub(crate) struct LeaseGuard {
     inner: Option<Arc<LeaseManagerInner>>,
     resources: Vec<Resource>,
-    holder: LeaseHolder,
+    invocation_id: u64,
 }
 
 impl Drop for LeaseGuard {
@@ -115,7 +106,7 @@ impl Drop for LeaseGuard {
         let mut released_any = false;
         if let Ok(mut table) = inner.table.lock() {
             for res in &self.resources {
-                if table.held.get(res) == Some(&self.holder) {
+                if table.held.get(res).copied() == Some(self.invocation_id) {
                     table.held.remove(res);
                     released_any = true;
                 }
@@ -144,12 +135,11 @@ impl LeaseManager {
     }
 
     /// Sorts and deduplicates `(scope, keys)`, then waits until all [`Resource`]s can be leased
-    /// atomically or `cancel` triggers.
+    /// atomically under a unique `invocation_id` or `cancel` triggers.
     pub(crate) async fn acquire(
         &self,
         scope: Option<&SourceId>,
         keys: &[String],
-        job_id: Option<&JobId>,
         cancel: &CancelToken,
     ) -> Result<LeaseGuard> {
         let ordered: BTreeSet<Resource> = keys
@@ -165,20 +155,18 @@ impl LeaseManager {
             return Ok(LeaseGuard {
                 inner: None,
                 resources: Vec::new(),
-                holder: LeaseHolder::Invocation(0),
+                invocation_id: 0,
             });
         }
 
-        let holder = if let Some(id) = job_id {
-            LeaseHolder::Job(id.clone())
-        } else {
+        let invocation_id = {
             let mut table = self
                 .inner
                 .table
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            table.next_invocation_id += 1;
-            LeaseHolder::Invocation(table.next_invocation_id)
+            table.next_invocation_id = table.next_invocation_id.saturating_add(1);
+            table.next_invocation_id
         };
 
         loop {
@@ -198,26 +186,17 @@ impl LeaseManager {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-                let can_acquire = ordered.iter().all(|res| match table.held.get(res) {
-                    None => true,
-                    Some(existing) => existing == &holder,
-                });
-
-                if can_acquire {
-                    let mut newly_acquired = Vec::with_capacity(ordered.len());
+                if ordered.iter().all(|res| !table.held.contains_key(res)) {
+                    let mut acquired = Vec::with_capacity(ordered.len());
                     for res in &ordered {
-                        if !table.held.contains_key(res) {
-                            table.held.insert(res.clone(), holder.clone());
-                            newly_acquired.push(res.clone());
-                        }
+                        table.held.insert(res.clone(), invocation_id);
+                        acquired.push(res.clone());
                     }
-                    if !newly_acquired.is_empty() {
-                        self.inner.metrics.set_active_leases(table.held.len());
-                    }
+                    self.inner.metrics.set_active_leases(table.held.len());
                     return Ok(LeaseGuard {
                         inner: Some(Arc::clone(&self.inner)),
-                        resources: newly_acquired,
-                        holder,
+                        resources: acquired,
+                        invocation_id,
                     });
                 }
             }

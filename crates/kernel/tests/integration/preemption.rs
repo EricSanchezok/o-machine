@@ -6,13 +6,15 @@
 //! same-source coalescing, and cross-source stream/sync isolation.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use kernel::KernelConfig;
 use kernel::engine::TokenPolicy;
+use kernel::store::{EventStore, Timeline};
 use kernel::telemetry::TelemetryEntry;
 use proto::SourceId;
 use proto::capability::CapabilityCall;
-use proto::event::{EventKind, Source};
+use proto::event::{AssistantTurn, EventKind, Source};
 use proto::wire::{ClientFrame, ServerFrame, StreamFrame};
 use serde_json::json;
 use tokio::sync::Notify;
@@ -181,5 +183,87 @@ async fn empty_prefix_cancel_skips_noise_event_and_sync_paginates_by_source() ->
         [ServerFrame::Sync { events, has_more: false }]
             if events.len() == 1 && events[0].source.as_ref().map(|s| &s.id) == Some(&cli_id)
     ));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_multi_tool_batch_pairs_every_call_id_without_orphans() -> TestResult {
+    let cfg = KernelConfig {
+        inline_dispatch_wait: Duration::from_secs(5),
+        ..KernelConfig::default()
+    };
+    let h = TestHarness::with_config(cfg);
+    let cli_id = SourceId::new("cli:mac")?;
+    let cli_src = Source::new(cli_id.clone(), "cli");
+    h.kernel
+        .gateway
+        .set_token("tok-cli", TokenPolicy::data_only(cli_id));
+    let (cli_session, _cli_rx) = h.kernel.gateway.connect_data("tok-cli", cli_src)?;
+
+    // SubTasks block on `subtask_gate` so Foreground's 3 parallel `dispatch` calls wait inline.
+    let subtask_gate = Arc::new(Notify::new());
+    for _ in 0..3 {
+        h.oracle.push_step(
+            "worker",
+            ScriptedStep::Gated {
+                release: Arc::clone(&subtask_gate),
+                turn: text_turn("bg_done"),
+            },
+        );
+    }
+
+    let calls: Vec<CapabilityCall> = ["c_batch_1", "c_batch_2", "c_batch_3"]
+        .into_iter()
+        .map(|cid| CapabilityCall {
+            call_id: cid.to_owned(),
+            name: "dispatch".to_owned(),
+            target: None,
+            args: json!({ "kind": { "type": "sub_task", "goal": cid } }),
+        })
+        .collect();
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::Immediate {
+            text_chunks: Vec::new(),
+            turn: AssistantTurn {
+                parts: Vec::new(),
+                reasoning: Vec::new(),
+                calls,
+            },
+            output_tokens: 30,
+        },
+    );
+
+    send_text_frame(&h, &cli_session, "m_multi", "launch 3 jobs").await?;
+    let kernel_bg = Arc::clone(&h.kernel);
+    let step_task = tokio::spawn(async move { kernel_bg.step().await });
+
+    // Wait until all 3 parallel `dispatch` calls have spawned their background jobs.
+    while h.kernel.workers.active_jobs().len() < 3 {
+        tokio::task::yield_now().await;
+    }
+
+    h.kernel
+        .gateway
+        .handle_client_frame(&cli_session, ClientFrame::Cancel)
+        .await?;
+    assert!(step_task.await??.is_some());
+
+    // Verify `Timeline::Main` has User -> Assistant(3 calls) -> 3 ordered CapabilityResult events!
+    let main_events = h
+        .events
+        .range(Timeline::Main { source_id: None }, 1, 100, 100)
+        .await?;
+    let result_ids: Vec<&str> = main_events
+        .iter()
+        .filter_map(|ev| match &ev.kind {
+            EventKind::CapabilityResult { call_id, .. } => Some(call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(result_ids, vec!["c_batch_1", "c_batch_2", "c_batch_3"]);
+
+    h.kernel.shutdown();
+    h.kernel.workers.drain().await;
     Ok(())
 }

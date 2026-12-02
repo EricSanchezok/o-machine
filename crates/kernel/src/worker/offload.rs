@@ -1,0 +1,225 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Oversized UTF-8 output offloading to `BlobStore` and `O(limit)` range-streaming `read_blob`.
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use proto::capability::{CapabilitySpec, InterruptPolicy};
+use proto::event::{BlobData, Part};
+use proto::{BlobId, Value};
+use serde_json::json;
+
+use crate::clock::Clock;
+use crate::error::{KernelError, Result};
+use crate::store::BlobStore;
+use crate::telemetry::{Telemetry, TelemetryEntry};
+use crate::worker::registry::{Capability, InvokeContext};
+
+/// Built-in slice-reading capability over [`BlobStore`] mounted on both Foreground and `SubTask`.
+pub(crate) struct ReadBlobCapability {
+    spec: CapabilitySpec,
+    max_slice_bytes: usize,
+}
+
+impl ReadBlobCapability {
+    /// Canonical capability name.
+    pub(crate) const NAME: &'static str = "read_blob";
+
+    /// Constructs a [`ReadBlobCapability`] capping single-read slices at `max_slice_bytes`.
+    pub(crate) fn new(max_slice_bytes: usize) -> Self {
+        Self {
+            spec: CapabilitySpec {
+                name: Self::NAME.to_owned(),
+                description: "Read a byte-bounded UTF-8 slice or metadata summary from BlobStore"
+                    .to_owned(),
+                params_schema: json!({
+                    "type": "object",
+                    "required": ["id"],
+                    "properties": {
+                        "id": { "type": "string", "description": "Target BlobId" },
+                        "offset": { "type": "integer", "minimum": 0 },
+                        "limit": { "type": "integer", "minimum": 1 }
+                    }
+                }),
+                scope: None,
+                locks: Vec::new(),
+                interrupt_policy: InterruptPolicy::Cancel,
+            },
+            max_slice_bytes: max_slice_bytes.max(256),
+        }
+    }
+}
+
+#[async_trait]
+impl Capability for ReadBlobCapability {
+    fn spec(&self) -> &CapabilitySpec {
+        &self.spec
+    }
+
+    async fn invoke(&self, args: Value, ctx: InvokeContext) -> Result<Vec<Part>> {
+        let raw_id = args
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| KernelError::InvalidArgument("missing string field 'id'".to_owned()))?;
+        let id = BlobId::new(raw_id)?;
+
+        let raw_offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0);
+        let requested_limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(self.max_slice_bytes);
+        let limit = requested_limit.clamp(1, self.max_slice_bytes);
+
+        let meta = ctx.blobs.head(&id).await?;
+        if is_known_binary_mime(&meta.mime) {
+            return Ok(vec![Part::text(format!(
+                "[binary blob id={id} mime={} total_bytes={}]",
+                meta.mime, meta.size_bytes
+            ))]);
+        }
+
+        read_utf8_blob_slice(
+            ctx.blobs.as_ref(),
+            &id,
+            meta.size_bytes,
+            &meta.mime,
+            raw_offset,
+            limit,
+        )
+        .await
+    }
+}
+
+fn is_known_binary_mime(mime: &str) -> bool {
+    let essence = mime.split(';').next().unwrap_or("").trim();
+    let lower = essence.to_ascii_lowercase();
+    lower.starts_with("image/")
+        || lower.starts_with("audio/")
+        || lower.starts_with("video/")
+        || matches!(
+            lower.as_str(),
+            "application/pdf"
+                | "application/octet-stream"
+                | "application/zip"
+                | "application/gzip"
+                | "application/wasm"
+        )
+}
+
+async fn read_utf8_blob_slice(
+    blobs: &dyn BlobStore,
+    id: &BlobId,
+    total_bytes: u64,
+    mime: &str,
+    raw_offset: u64,
+    limit: usize,
+) -> Result<Vec<Part>> {
+    let clamped_offset = raw_offset.min(total_bytes);
+    let fetch_start = clamped_offset.saturating_sub(3);
+    let backtrack = usize::try_from(clamped_offset - fetch_start).unwrap_or(0);
+    let fetch_len = backtrack.saturating_add(limit).saturating_add(4);
+
+    let window = blobs.get_range(id, fetch_start, fetch_len).await?;
+    let mut rel_start = backtrack.min(window.len());
+    while rel_start > 0 && (window[rel_start] & 0b1100_0000) == 0b1000_0000 {
+        rel_start -= 1;
+    }
+
+    let candidate = &window[rel_start..];
+    let valid_str = match std::str::from_utf8(candidate) {
+        Ok(s) => s,
+        Err(err) if err.error_len().is_none() => {
+            match std::str::from_utf8(&candidate[..err.valid_up_to()]) {
+                Ok(prefix) => prefix,
+                Err(_) => {
+                    return Ok(vec![Part::text(format!(
+                        "[binary blob id={id} mime={mime} total_bytes={total_bytes}]"
+                    ))]);
+                }
+            }
+        }
+        Err(_) => {
+            return Ok(vec![Part::text(format!(
+                "[binary blob id={id} mime={mime} total_bytes={total_bytes}]"
+            ))]);
+        }
+    };
+
+    let slice_len = valid_str.floor_char_boundary(limit.min(valid_str.len()));
+    let slice = &valid_str[..slice_len];
+    let abs_start = fetch_start.saturating_add(u64::try_from(rel_start).unwrap_or(0));
+    let abs_end = abs_start.saturating_add(u64::try_from(slice_len).unwrap_or(0));
+
+    Ok(vec![Part::text(format!(
+        "[blob {id} utf8 bytes {abs_start}..{abs_end} of {total_bytes}]\n{slice}"
+    ))])
+}
+
+/// Offloads any `Part::Text` exceeding `max_inline_bytes` into ephemeral [`BlobStore`] storage,
+/// replacing it with UTF-8-safe head/tail previews and the resulting `BlobId`.
+///
+/// If `BlobStore::put` fails transiently, degrades gracefully to an inline truncated preview and
+/// emits `"worker.offload_error"` to [`Telemetry`] so sibling tool calls in a batch are never orphaned.
+pub(crate) async fn offload_oversized_parts(
+    parts: Vec<Part>,
+    blobs: &dyn BlobStore,
+    telemetry: &dyn Telemetry,
+    clock: &dyn Clock,
+    max_inline_bytes: usize,
+) -> Vec<Part> {
+    if max_inline_bytes == 0 {
+        return parts;
+    }
+
+    let mut out = Vec::with_capacity(parts.len());
+    for part in parts {
+        match part {
+            Part::Text { text } if text.len() > max_inline_bytes => {
+                let total_bytes = text.len();
+                let preview_budget = (max_inline_bytes / 4).clamp(32, 4096);
+                let head_end = text.floor_char_boundary(preview_budget.min(total_bytes));
+                let tail_start = text
+                    .ceil_char_boundary(total_bytes.saturating_sub(preview_budget))
+                    .max(head_end);
+
+                let head = text[..head_end].to_owned();
+                let tail = text[tail_start..].to_owned();
+
+                match blobs
+                    .put(BlobData::new(
+                        "text/plain; charset=utf-8",
+                        None,
+                        Bytes::from(text.into_bytes()),
+                    ))
+                    .await
+                {
+                    Ok(blob_id) => {
+                        out.push(Part::text(format!(
+                            "[oversized output offloaded to ephemeral blob id={blob_id} total_bytes={total_bytes}; call read_blob to inspect slices]\n--- head (0..{head_end}) ---\n{head}\n--- tail ({tail_start}..{total_bytes}) ---\n{tail}"
+                        )));
+                    }
+                    Err(err) => {
+                        telemetry.record(TelemetryEntry::Trace {
+                            kind: "worker.offload_error".to_owned(),
+                            payload: json!({
+                                "total_bytes": total_bytes,
+                                "code": err.code(),
+                                "message": err.to_string(),
+                            }),
+                            created_at: clock.now_ms(),
+                        });
+                        out.push(Part::text(format!(
+                            "[oversized output truncated inline (blob offload unavailable: {}); total_bytes={total_bytes}]\n--- head (0..{head_end}) ---\n{head}\n--- tail ({tail_start}..{total_bytes}) ---\n{tail}",
+                            err.code()
+                        )));
+                    }
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}

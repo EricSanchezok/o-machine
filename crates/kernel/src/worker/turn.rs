@@ -2,209 +2,32 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Unified `execute_capability`, `execute_turn`, UTF-8-safe blob offloading, and `read_blob`.
+//! Unified `execute_capability` and isomorphic `execute_turn` with concurrent tool batching,
+//! strict 1:1 `call_id` pairing, sliding idle watchdogs, `JobBudget`, and `StuckDetector`.
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use async_trait::async_trait;
-use bytes::Bytes;
-use proto::capability::{CapabilityCall, CapabilitySpec, InterruptPolicy};
-use proto::event::{AssistantTurn, BlobData, Event, EventKind, Part, Source};
-use proto::{BlobId, JobId, Value};
+use proto::capability::{CapabilityCall, CapabilitySpec};
+use proto::event::{AssistantTurn, Event, EventKind, Part, Source};
+use proto::{JobId, Value};
 use serde_json::json;
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 
 use crate::cancel::CancelToken;
+use crate::clock::Clock;
 use crate::error::{KernelError, Result};
-use crate::oracle::{Context, InferCaller, InferDelta, InferRequest};
+use crate::oracle::{Context, InferCaller, InferDelta, InferOutcome, InferRequest};
 use crate::store::{BlobStore, EventStore, NewEvent, pin_event_blobs};
-use crate::telemetry::{RuntimeMetrics, Usage};
+use crate::telemetry::{RuntimeMetrics, Telemetry, TelemetryEntry, Usage};
+use crate::worker::guard::{
+    BudgetTracker, JobBudget, StuckDetector, StuckVerdict, run_with_idle_timeout,
+};
+use crate::worker::offload::offload_oversized_parts;
 use crate::worker::registry::{Capability, CapabilityRegistry, InvokeContext};
 
-/// Built-in slice-reading capability over [`BlobStore`] mounted on both Foreground and `SubTask`.
-pub(crate) struct ReadBlobCapability {
-    spec: CapabilitySpec,
-    max_slice_bytes: usize,
-}
-
-impl ReadBlobCapability {
-    /// Canonical capability name.
-    pub(crate) const NAME: &'static str = "read_blob";
-
-    /// Constructs a [`ReadBlobCapability`] capping single-read slices at `max_slice_bytes`.
-    pub(crate) fn new(max_slice_bytes: usize) -> Self {
-        Self {
-            spec: CapabilitySpec {
-                name: Self::NAME.to_owned(),
-                description: "Read a byte-bounded UTF-8 slice or metadata summary from BlobStore"
-                    .to_owned(),
-                params_schema: json!({
-                    "type": "object",
-                    "required": ["id"],
-                    "properties": {
-                        "id": { "type": "string", "description": "Target BlobId" },
-                        "offset": { "type": "integer", "minimum": 0 },
-                        "limit": { "type": "integer", "minimum": 1 }
-                    }
-                }),
-                scope: None,
-                locks: Vec::new(),
-                interrupt_policy: InterruptPolicy::Cancel,
-            },
-            max_slice_bytes: max_slice_bytes.max(256),
-        }
-    }
-}
-
-#[async_trait]
-impl Capability for ReadBlobCapability {
-    fn spec(&self) -> &CapabilitySpec {
-        &self.spec
-    }
-
-    async fn invoke(&self, args: Value, ctx: InvokeContext) -> Result<Vec<Part>> {
-        let raw_id = args
-            .get("id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| KernelError::InvalidArgument("missing string field 'id'".to_owned()))?;
-        let id = BlobId::new(raw_id)?;
-
-        let raw_offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0);
-        let requested_limit = args
-            .get("limit")
-            .and_then(Value::as_u64)
-            .and_then(|v| usize::try_from(v).ok())
-            .unwrap_or(self.max_slice_bytes);
-        let limit = requested_limit.clamp(1, self.max_slice_bytes);
-
-        let meta = ctx.blobs.head(&id).await?;
-        if is_known_binary_mime(&meta.mime) {
-            return Ok(vec![Part::text(format!(
-                "[binary blob id={id} mime={} total_bytes={}]",
-                meta.mime, meta.size_bytes
-            ))]);
-        }
-
-        read_utf8_blob_slice(
-            ctx.blobs.as_ref(),
-            &id,
-            meta.size_bytes,
-            &meta.mime,
-            raw_offset,
-            limit,
-        )
-        .await
-    }
-}
-
-fn is_known_binary_mime(mime: &str) -> bool {
-    let essence = mime.split(';').next().unwrap_or("").trim();
-    let lower = essence.to_ascii_lowercase();
-    lower.starts_with("image/")
-        || lower.starts_with("audio/")
-        || lower.starts_with("video/")
-        || matches!(
-            lower.as_str(),
-            "application/pdf"
-                | "application/octet-stream"
-                | "application/zip"
-                | "application/gzip"
-                | "application/wasm"
-        )
-}
-
-async fn read_utf8_blob_slice(
-    blobs: &dyn BlobStore,
-    id: &BlobId,
-    total_bytes: u64,
-    mime: &str,
-    raw_offset: u64,
-    limit: usize,
-) -> Result<Vec<Part>> {
-    let clamped_offset = raw_offset.min(total_bytes);
-    let fetch_start = clamped_offset.saturating_sub(3);
-    let backtrack = usize::try_from(clamped_offset - fetch_start).unwrap_or(0);
-    let fetch_len = backtrack.saturating_add(limit).saturating_add(4);
-
-    let window = blobs.get_range(id, fetch_start, fetch_len).await?;
-    let mut rel_start = backtrack.min(window.len());
-    while rel_start > 0 && (window[rel_start] & 0b1100_0000) == 0b1000_0000 {
-        rel_start -= 1;
-    }
-
-    let candidate = &window[rel_start..];
-    let valid_str = match std::str::from_utf8(candidate) {
-        Ok(s) => s,
-        Err(err) if err.error_len().is_none() => {
-            match std::str::from_utf8(&candidate[..err.valid_up_to()]) {
-                Ok(prefix) => prefix,
-                Err(_) => {
-                    return Ok(vec![Part::text(format!(
-                        "[binary blob id={id} mime={mime} total_bytes={total_bytes}]"
-                    ))]);
-                }
-            }
-        }
-        Err(_) => {
-            return Ok(vec![Part::text(format!(
-                "[binary blob id={id} mime={mime} total_bytes={total_bytes}]"
-            ))]);
-        }
-    };
-
-    let slice_len = valid_str.floor_char_boundary(limit.min(valid_str.len()));
-    let slice = &valid_str[..slice_len];
-    let abs_start = fetch_start.saturating_add(u64::try_from(rel_start).unwrap_or(0));
-    let abs_end = abs_start.saturating_add(u64::try_from(slice_len).unwrap_or(0));
-
-    Ok(vec![Part::text(format!(
-        "[blob {id} utf8 bytes {abs_start}..{abs_end} of {total_bytes}]\n{slice}"
-    ))])
-}
-
-/// Offloads any `Part::Text` exceeding `max_inline_bytes` into ephemeral [`BlobStore`] storage,
-/// replacing it with UTF-8-safe head/tail previews and the resulting `BlobId`.
-pub(crate) async fn offload_oversized_parts(
-    parts: Vec<Part>,
-    blobs: &dyn BlobStore,
-    max_inline_bytes: usize,
-) -> Result<Vec<Part>> {
-    if max_inline_bytes == 0 {
-        return Ok(parts);
-    }
-
-    let mut out = Vec::with_capacity(parts.len());
-    for part in parts {
-        match part {
-            Part::Text { text } if text.len() > max_inline_bytes => {
-                let total_bytes = text.len();
-                let preview_budget = (max_inline_bytes / 4).clamp(32, 4096);
-                let head_end = text.floor_char_boundary(preview_budget.min(total_bytes));
-                let tail_start = text
-                    .ceil_char_boundary(total_bytes.saturating_sub(preview_budget))
-                    .max(head_end);
-
-                let head = text[..head_end].to_owned();
-                let tail = text[tail_start..].to_owned();
-                let blob_id = blobs
-                    .put(BlobData::new(
-                        "text/plain; charset=utf-8",
-                        None,
-                        Bytes::from(text.into_bytes()),
-                    ))
-                    .await?;
-
-                out.push(Part::text(format!(
-                    "[oversized output offloaded to ephemeral blob id={blob_id} total_bytes={total_bytes}; call read_blob to inspect slices]\n--- head (0..{head_end}) ---\n{head}\n--- tail ({tail_start}..{total_bytes}) ---\n{tail}"
-                )));
-            }
-            other => out.push(other),
-        }
-    }
-    Ok(out)
-}
-
-/// Converged result of a single metered, lease-protected, size-bounded capability invocation.
+/// Converged result of a single metered, lease-protected, panic- and timeout-guarded capability call.
 #[derive(Debug, Clone)]
 pub(crate) struct CapabilityExecOutcome {
     pub(crate) parts: Vec<Part>,
@@ -213,45 +36,120 @@ pub(crate) struct CapabilityExecOutcome {
     pub(crate) error_message: Option<String>,
 }
 
-/// Acquires ordered `Resource` leases, invokes `capability`, offloads oversized UTF-8 text to
-/// `BlobStore`, and updates `RuntimeMetrics` (`capability_calls_total` / `capability_errors_total`).
+/// Shared execution dependencies for [`execute_capability`].
+#[derive(Clone, Copy)]
+pub(crate) struct ExecuteCapabilityParams<'a> {
+    pub(crate) registry: &'a Arc<CapabilityRegistry>,
+    pub(crate) telemetry: &'a Arc<dyn Telemetry>,
+    pub(crate) clock: &'a Arc<dyn Clock>,
+    pub(crate) metrics: &'a Arc<RuntimeMetrics>,
+    pub(crate) idle_timeout: Duration,
+    pub(crate) max_inline_bytes: usize,
+}
+
+/// Acquires ordered `Resource` leases, executes `capability` inside a supervised panic-safe task
+/// guarded by a sliding `idle_timeout` watchdog, offloads oversized UTF-8 outputs, and updates metrics.
 pub(crate) async fn execute_capability(
-    registry: &CapabilityRegistry,
-    metrics: &RuntimeMetrics,
-    capability: &dyn Capability,
+    params: ExecuteCapabilityParams<'_>,
+    capability: Arc<dyn Capability>,
     args: Value,
     ctx: InvokeContext,
-    max_inline_bytes: usize,
-) -> Result<CapabilityExecOutcome> {
+) -> CapabilityExecOutcome {
+    let cap_name = capability.spec().name.clone();
+    let _lease_guard = match params
+        .registry
+        .acquire_capability_leases(capability.as_ref(), &args, &ctx.cancel)
+        .await
+    {
+        Ok(guard) => guard,
+        Err(KernelError::Cancelled) => return cancelled_exec_outcome(),
+        Err(err) => return failed_exec_outcome(params.metrics, err.to_string()),
+    };
+
     let blobs = Arc::clone(&ctx.blobs);
-    match registry.invoke_with_leases(capability, args, ctx).await {
-        Ok(raw_parts) => {
-            metrics.record_capability_outcome(false);
-            let bounded =
-                offload_oversized_parts(raw_parts, blobs.as_ref(), max_inline_bytes).await?;
-            Ok(CapabilityExecOutcome {
+    let heartbeat = ctx.heartbeat.clone();
+    let child_cancel = ctx.cancel.child();
+    let invoke_ctx = InvokeContext {
+        cancel: child_cancel.clone(),
+        ..ctx
+    };
+
+    let mut join_handle = tokio::spawn(async move { capability.invoke(args, invoke_ctx).await });
+    let watched = run_with_idle_timeout(params.idle_timeout, &heartbeat, &mut join_handle).await;
+
+    match watched {
+        Ok(Ok(Ok(raw_parts))) => {
+            params.metrics.record_capability_outcome(false);
+            let bounded = offload_oversized_parts(
+                raw_parts,
+                blobs.as_ref(),
+                params.telemetry.as_ref(),
+                params.clock.as_ref(),
+                params.max_inline_bytes,
+            )
+            .await;
+            CapabilityExecOutcome {
                 parts: bounded,
                 is_error: false,
                 was_cancelled: false,
                 error_message: None,
-            })
+            }
         }
-        Err(KernelError::Cancelled) => Ok(CapabilityExecOutcome {
-            parts: vec![Part::text("cancelled")],
-            is_error: true,
-            was_cancelled: true,
-            error_message: None,
-        }),
-        Err(err) => {
-            metrics.record_capability_outcome(true);
-            let msg = err.to_string();
-            Ok(CapabilityExecOutcome {
-                parts: vec![Part::text(msg.clone())],
-                is_error: true,
-                was_cancelled: false,
-                error_message: Some(msg),
-            })
+        Ok(Ok(Err(KernelError::Cancelled))) => cancelled_exec_outcome(),
+        Ok(Ok(Err(err))) => failed_exec_outcome(params.metrics, err.to_string()),
+        Ok(Err(join_err)) => {
+            child_cancel.cancel();
+            if join_err.is_panic() {
+                params.telemetry.record(TelemetryEntry::Trace {
+                    kind: "worker.capability_panicked".to_owned(),
+                    payload: json!({ "capability": cap_name }),
+                    created_at: params.clock.now_ms(),
+                });
+                failed_exec_outcome(
+                    params.metrics,
+                    format!("capability '{cap_name}' panicked during execution"),
+                )
+            } else {
+                cancelled_exec_outcome()
+            }
         }
+        Err(_idle_timed_out) => {
+            child_cancel.cancel();
+            join_handle.abort();
+            let timeout_ms = u64::try_from(params.idle_timeout.as_millis()).unwrap_or(u64::MAX);
+            let err = KernelError::CapabilityTimeout {
+                name: cap_name.clone(),
+                timeout_ms,
+            };
+            params.telemetry.record(TelemetryEntry::Trace {
+                kind: "worker.capability_timeout".to_owned(),
+                payload: json!({
+                    "capability": cap_name,
+                    "idle_timeout_ms": timeout_ms,
+                }),
+                created_at: params.clock.now_ms(),
+            });
+            failed_exec_outcome(params.metrics, err.to_string())
+        }
+    }
+}
+
+fn cancelled_exec_outcome() -> CapabilityExecOutcome {
+    CapabilityExecOutcome {
+        parts: vec![Part::text("cancelled")],
+        is_error: true,
+        was_cancelled: true,
+        error_message: None,
+    }
+}
+
+fn failed_exec_outcome(metrics: &RuntimeMetrics, msg: String) -> CapabilityExecOutcome {
+    metrics.record_capability_outcome(true);
+    CapabilityExecOutcome {
+        parts: vec![Part::text(msg.clone())],
+        is_error: true,
+        was_cancelled: false,
+        error_message: Some(msg),
     }
 }
 
@@ -270,50 +168,49 @@ pub(crate) struct TurnParams<'a> {
     pub(crate) model: &'a str,
     pub(crate) job_id: Option<JobId>,
     pub(crate) source: Option<Source>,
-    pub(crate) max_steps: usize,
+    pub(crate) budget: JobBudget,
+    pub(crate) capability_idle_timeout: Duration,
+    pub(crate) stuck_warn_threshold: usize,
+    pub(crate) stuck_abort_threshold: usize,
     pub(crate) max_inline_bytes: usize,
     pub(crate) capability_specs: &'a [CapabilitySpec],
     pub(crate) resolve_capability:
         &'a (dyn Fn(&CapabilityCall) -> Result<Arc<dyn Capability>> + Send + Sync),
     pub(crate) infer: &'a InferCaller,
-    pub(crate) registry: &'a CapabilityRegistry,
+    pub(crate) registry: &'a Arc<CapabilityRegistry>,
     pub(crate) events: &'a dyn EventStore,
     pub(crate) blobs: &'a Arc<dyn BlobStore>,
-    pub(crate) metrics: &'a RuntimeMetrics,
+    pub(crate) telemetry: &'a Arc<dyn Telemetry>,
+    pub(crate) clock: &'a Arc<dyn Clock>,
+    pub(crate) metrics: &'a Arc<RuntimeMetrics>,
     pub(crate) on_delta: &'a (dyn for<'d> Fn(InferDelta<'d>) + Send + Sync),
     pub(crate) on_event: &'a (dyn Fn(&Event) + Send + Sync),
     pub(crate) on_usage: &'a (dyn Fn(&Usage) + Send + Sync),
 }
 
-/// Executes a bounded `1..=max_steps` cycle (`infer_step` -> `execute_capability` -> tape append -> `steer` drain).
+/// Executes an autonomous multi-step cycle (`infer_step` -> concurrent `execute_capability` ->
+/// 1:1 `CapabilityResult` pairing -> `StuckDetector` -> `steer` drain) governed by `JobBudget`.
 pub(crate) async fn execute_turn(
     params: TurnParams<'_>,
     ctx: &mut Context,
     mut steer_rx: Option<&mut mpsc::UnboundedReceiver<String>>,
     cancel: &CancelToken,
 ) -> Result<TurnOutcome> {
-    for _step in 0..params.max_steps {
+    let mut budget_tracker = BudgetTracker::new(params.budget.clone());
+    let mut stuck_detector =
+        StuckDetector::new(params.stuck_warn_threshold, params.stuck_abort_threshold);
+
+    for step_idx in 0..usize::MAX {
         if cancel.is_cancelled() {
             return Ok(TurnOutcome::Interrupted {
                 partial_event: None,
             });
         }
+        if let Some(reason) = budget_tracker.check_before_step(step_idx) {
+            return Err(budget_exceeded(&params, reason)?);
+        }
 
-        let req = InferRequest {
-            model: params.model,
-            context: ctx,
-            capabilities: params.capability_specs,
-            temperature: None,
-            max_tokens: None,
-            reasoning_effort: None,
-            extra: None,
-        };
-
-        let outcome = match params
-            .infer
-            .infer_step(params.caller, req, cancel, params.on_delta)
-            .await
-        {
+        let outcome = match run_bounded_infer(&params, ctx, &budget_tracker, cancel).await {
             Ok(out) => out,
             Err(KernelError::Cancelled) => {
                 return Ok(TurnOutcome::Interrupted {
@@ -324,22 +221,10 @@ pub(crate) async fn execute_turn(
         };
 
         (params.on_usage)(&outcome.usage);
+        let usage_breach = budget_tracker.record_and_check_usage(&outcome.usage);
 
         if outcome.is_cancelled() || cancel.is_cancelled() {
-            if outcome.turn.parts.is_empty() && outcome.turn.reasoning.is_empty() {
-                return Ok(TurnOutcome::Interrupted {
-                    partial_event: None,
-                });
-            }
-            let partial_kind = EventKind::Assistant(AssistantTurn {
-                parts: outcome.turn.parts,
-                reasoning: outcome.turn.reasoning,
-                calls: Vec::new(),
-            });
-            let partial_ev = commit_turn_event(&params, ctx, partial_kind, true).await?;
-            return Ok(TurnOutcome::Interrupted {
-                partial_event: Some(partial_ev),
-            });
+            return commit_interrupted_prefix(&params, ctx, outcome.turn).await;
         }
 
         let calls = outcome.turn.calls.clone();
@@ -352,10 +237,36 @@ pub(crate) async fn execute_turn(
             });
         }
 
-        if let Some(cancelled_ev) = execute_step_calls(&params, ctx, calls, cancel).await? {
+        if let Some(reason) = usage_breach {
+            // Pair every committed `call_id` before aborting so history never contains orphan tool_use blocks.
+            commit_skipped_calls(&params, ctx, &calls, "skipped: job budget exceeded", false)
+                .await?;
+            return Err(budget_exceeded(&params, reason)?);
+        }
+
+        let (cancelled_ev, all_errored) = execute_step_calls(&params, ctx, &calls, cancel).await?;
+        if let Some(ev) = cancelled_ev {
             return Ok(TurnOutcome::Interrupted {
-                partial_event: Some(cancelled_ev),
+                partial_event: Some(ev),
             });
+        }
+
+        match stuck_detector.observe(&calls, all_errored) {
+            StuckVerdict::Healthy => {}
+            StuckVerdict::Warn(warning) => {
+                let warn_kind = EventKind::User {
+                    parts: vec![Part::text(warning)],
+                };
+                commit_turn_event(&params, ctx, warn_kind, false).await?;
+            }
+            StuckVerdict::Abort(reason) => {
+                params.telemetry.record(TelemetryEntry::Trace {
+                    kind: "worker.stuck_loop_aborted".to_owned(),
+                    payload: json!({ "caller": params.caller, "reason": reason }),
+                    created_at: params.clock.now_ms(),
+                });
+                return Err(budget_exceeded(&params, reason)?);
+            }
         }
 
         if let Some(rx) = steer_rx.as_deref_mut() {
@@ -363,14 +274,74 @@ pub(crate) async fn execute_turn(
         }
     }
 
-    let job_id = match params.job_id {
-        Some(id) => id,
+    Err(budget_exceeded(
+        &params,
+        "step counter exhausted".to_owned(),
+    )?)
+}
+
+async fn run_bounded_infer(
+    params: &TurnParams<'_>,
+    ctx: &Context,
+    budget_tracker: &BudgetTracker,
+    cancel: &CancelToken,
+) -> Result<InferOutcome> {
+    let req = InferRequest {
+        model: params.model,
+        context: ctx,
+        capabilities: params.capability_specs,
+        temperature: None,
+        max_tokens: None,
+        reasoning_effort: None,
+        extra: None,
+    };
+    let infer_fut = params
+        .infer
+        .infer_step(params.caller, req, cancel, params.on_delta);
+
+    if let Some(remaining) = budget_tracker.remaining_duration() {
+        if let Ok(res) = tokio::time::timeout(remaining, infer_fut).await {
+            res
+        } else {
+            cancel.cancel();
+            let max_ms = params.budget.max_duration_ms.unwrap_or(0);
+            Err(budget_exceeded(
+                params,
+                format!("exceeded max_duration_ms ({max_ms}ms)"),
+            )?)
+        }
+    } else {
+        infer_fut.await
+    }
+}
+
+async fn commit_interrupted_prefix(
+    params: &TurnParams<'_>,
+    ctx: &mut Context,
+    turn: AssistantTurn,
+) -> Result<TurnOutcome> {
+    if turn.parts.is_empty() && turn.reasoning.is_empty() {
+        return Ok(TurnOutcome::Interrupted {
+            partial_event: None,
+        });
+    }
+    let partial_kind = EventKind::Assistant(AssistantTurn {
+        parts: turn.parts,
+        reasoning: turn.reasoning,
+        calls: Vec::new(),
+    });
+    let partial_ev = commit_turn_event(params, ctx, partial_kind, true).await?;
+    Ok(TurnOutcome::Interrupted {
+        partial_event: Some(partial_ev),
+    })
+}
+
+fn budget_exceeded(params: &TurnParams<'_>, reason: String) -> Result<KernelError> {
+    let job_id = match &params.job_id {
+        Some(id) => id.clone(),
         None => JobId::new("foreground")?,
     };
-    Err(KernelError::BudgetExceeded {
-        job_id,
-        reason: format!("exceeded max_steps ({})", params.max_steps),
-    })
+    Ok(KernelError::BudgetExceeded { job_id, reason })
 }
 
 async fn commit_turn_event(
@@ -398,55 +369,126 @@ async fn commit_turn_event(
     Ok(event)
 }
 
+async fn commit_skipped_calls(
+    params: &TurnParams<'_>,
+    ctx: &mut Context,
+    calls: &[CapabilityCall],
+    message: &str,
+    interrupted: bool,
+) -> Result<Option<Event>> {
+    let mut last_ev = None;
+    for call in calls {
+        let kind = EventKind::CapabilityResult {
+            call_id: call.call_id.clone(),
+            parts: vec![Part::text(message)],
+            is_error: true,
+        };
+        last_ev = Some(commit_turn_event(params, ctx, kind, interrupted).await?);
+    }
+    Ok(last_ev)
+}
+
+/// Executes all `calls` concurrently while guaranteeing every committed `call_id` receives an
+/// `EventKind::CapabilityResult` in deterministic `0..calls.len()` order (zero orphan `tool_use` blocks).
+// Source: Anthropic Messages Tool-Use Pairing Invariant — https://docs.anthropic.com/en/docs/build-with-claude/tool-use
+// Derived: every persisted `tool_use` (`CapabilityCall`) must be followed by a matching `tool_result`
+// (`CapabilityResult`), even when cancelled or errored mid-batch, to prevent permanent HTTP 400 rejection.
 async fn execute_step_calls(
     params: &TurnParams<'_>,
     ctx: &mut Context,
-    calls: Vec<CapabilityCall>,
+    calls: &[CapabilityCall],
     cancel: &CancelToken,
-) -> Result<Option<Event>> {
-    for call in calls {
-        let invoke_ctx = InvokeContext {
-            job_id: params.job_id.clone(),
-            source: params.source.clone(),
-            blobs: Arc::clone(params.blobs),
-            cancel: cancel.child(),
-        };
+) -> Result<(Option<Event>, bool)> {
+    if cancel.is_cancelled() {
+        let last = commit_skipped_calls(params, ctx, calls, "cancelled", true).await?;
+        return Ok((last, true));
+    }
 
-        let exec = match (params.resolve_capability)(&call) {
+    let mut outcomes: Vec<Option<CapabilityExecOutcome>> = vec![None; calls.len()];
+    let mut set = JoinSet::new();
+
+    for (idx, call) in calls.iter().enumerate() {
+        match (params.resolve_capability)(call) {
             Ok(cap) => {
-                execute_capability(
-                    params.registry,
-                    params.metrics,
-                    cap.as_ref(),
-                    call.args.clone(),
-                    invoke_ctx,
-                    params.max_inline_bytes,
-                )
-                .await?
+                let reg = Arc::clone(params.registry);
+                let tel = Arc::clone(params.telemetry);
+                let clk = Arc::clone(params.clock);
+                let met = Arc::clone(params.metrics);
+                let idle_timeout = params.capability_idle_timeout;
+                let max_inline_bytes = params.max_inline_bytes;
+                let args = call.args.clone();
+                let invoke_ctx = InvokeContext::new(
+                    params.job_id.clone(),
+                    params.source.clone(),
+                    Arc::clone(params.blobs),
+                    cancel.child(),
+                );
+                set.spawn(async move {
+                    let out = execute_capability(
+                        ExecuteCapabilityParams {
+                            registry: &reg,
+                            telemetry: &tel,
+                            clock: &clk,
+                            metrics: &met,
+                            idle_timeout,
+                            max_inline_bytes,
+                        },
+                        cap,
+                        args,
+                        invoke_ctx,
+                    )
+                    .await;
+                    (idx, out)
+                });
             }
             Err(err) => {
-                params.metrics.record_capability_outcome(true);
-                CapabilityExecOutcome {
-                    parts: vec![Part::text(err.to_string())],
-                    is_error: true,
-                    was_cancelled: false,
-                    error_message: Some(err.to_string()),
+                outcomes[idx] = Some(failed_exec_outcome(params.metrics, err.to_string()));
+            }
+        }
+    }
+
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok((idx, out)) => outcomes[idx] = Some(out),
+            Err(join_err) => {
+                let fallback = if join_err.is_panic() {
+                    failed_exec_outcome(
+                        params.metrics,
+                        "capability task panicked unexpectedly".to_owned(),
+                    )
+                } else {
+                    cancelled_exec_outcome()
+                };
+                if let Some(slot) = outcomes.iter_mut().find(|s| s.is_none()) {
+                    *slot = Some(fallback);
                 }
             }
-        };
+        }
+    }
 
-        let was_cancelled = exec.was_cancelled && cancel.is_cancelled();
+    let turn_cancelled = cancel.is_cancelled();
+    let mut all_errored = true;
+    let mut last_ev = None;
+
+    for (idx, call) in calls.iter().enumerate() {
+        let exec = outcomes[idx].take().unwrap_or_else(cancelled_exec_outcome);
+        if !exec.is_error {
+            all_errored = false;
+        }
+        let was_cancelled = exec.was_cancelled && turn_cancelled;
         let result_kind = EventKind::CapabilityResult {
-            call_id: call.call_id,
+            call_id: call.call_id.clone(),
             parts: exec.parts,
             is_error: exec.is_error,
         };
-        let result_ev = commit_turn_event(params, ctx, result_kind, was_cancelled).await?;
-        if was_cancelled {
-            return Ok(Some(result_ev));
-        }
+        last_ev = Some(commit_turn_event(params, ctx, result_kind, was_cancelled).await?);
     }
-    Ok(None)
+
+    if turn_cancelled {
+        Ok((last_ev, all_errored))
+    } else {
+        Ok((None, all_errored))
+    }
 }
 
 async fn drain_steer_messages(
