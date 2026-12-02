@@ -8,6 +8,9 @@ repository.workspace = true
 publish = false
 description = "Zero-dependency domain and three-plane wire contracts for O-Machine"
 
+[lib]
+test = false
+
 [dependencies]
 bytes.workspace = true
 serde.workspace = true

@@ -8,24 +8,27 @@ Name the behavior or invariant at risk before writing a test. Choose the lowest 
 
 | Risk shape | Primary evidence |
 |---|---|
-| Pure wire/event serialization, lock sorting, and state transitions | Focused unit and golden round-trip tests colocated with the owning Rust module |
-| Persistence (`EventStore`, `StateStore`, `BlobStore`, `Telemetry`), SSE streaming, and `WorkerPool` leases | Integration tests against real PostgreSQL instances and deterministic SSE/capability harnesses |
+| Pure wire/event serialization, domain IDs, clocks, error codes, lock sorting, and queue ordering | Focused unit and golden round-trip tests under `crates/<crate>/tests/unit/` |
+| Persistence (`EventStore`, `StateStore`, `BlobStore`, `Telemetry`), SSE streaming, and `WorkerPool` leases | Integration tests under `crates/<crate>/tests/integration/` against real backends and deterministic harnesses |
 | `Gateway` three-plane protocol, cancellation, and full-duplex execution flows | End-to-end tests exercising the real gateway and kernel composition |
 | Security boundaries, schema migrations, and escaped incidents | The lowest sufficient primary test plus narrowly justified defense in depth |
 
 ## Test topology
 
-- **Current repository state**: `crates/proto` owns ID invariant unit tests (`crates/proto/src/id.rs`) and modular golden contract suites (`crates/proto/tests/integration/{id,event,wire}.rs`); `crates/kernel` owns colocated subdomain unit tests and modular concurrency/preemption/lease/observability integration suites (`crates/kernel/tests/integration/`), alongside deterministic governance gates in `scripts/` (`node scripts/run-gates.mjs`). Do not create empty test directories for unimplemented crates before their owning crate lands.
-- **Modular `tests/integration/` layout rule (no monolithic test files)**:
-  - Every Rust crate with integration tests uses a single binary root `crates/<crate>/tests/integration/main.rs` split into domain-focused submodules (`100–300` lines each, mirroring the crate's subdomains) with shared doubles/fixtures isolated under `crates/<crate>/tests/integration/harness/`.
-  - Never pile unrelated domain scenarios or shared mock stores into one monolithic `tests/*.rs` file, and avoid scattering multiple top-level `tests/*.rs` binaries unless process-level isolation requires separate executables (keeping link time minimal and domain filtering clean via `cargo test -p <crate> <domain>::`).
+- **Strict separation of `src/` and `tests/` (zero inline `#[cfg(test)]` in `src/`)**:
+  - Production source files under `crates/*/src/` must never contain inline `#[cfg(test)]` modules or `#[cfg(test)]` backdoor methods; every crate sets `[lib] test = false` in its `Cargo.toml` so `src/` stays 100% pure production code and tests exercise real public boundaries.
+  - All tests for a crate live under `crates/<crate>/tests/`, organized into modular multi-file targets:
+    - `crates/<crate>/tests/unit/main.rs` — fast, isolated unit and golden contract submodules (`100–300` lines each, mirroring `src/` modules).
+    - `crates/<crate>/tests/integration/main.rs` — multi-component, concurrent, or I/O-backed integration submodules (`100–300` lines each) with shared doubles/fixtures isolated under `crates/<crate>/tests/integration/harness/`.
+  - Never pile unrelated domain scenarios or shared mock stores into one monolithic `tests/*.rs` file, and avoid scattering dozens of separate top-level `tests/*.rs` binaries unless process-level isolation requires separate executables (keeping link time minimal and domain filtering clean via `cargo test -p <crate> --test unit <domain>::` or `--test integration <domain>::`).
+- **Current repository state**: `crates/proto` owns modular unit and golden contract suites (`crates/proto/tests/unit/{id,event,wire}.rs`); `crates/kernel` owns modular primitive/lease/queue unit suites (`crates/kernel/tests/unit/{cancel,clock,error,lease,queue}.rs`) and concurrent runtime integration suites (`crates/kernel/tests/integration/{capability,dispatch,gateway,observability,preemption}.rs`), alongside deterministic governance gates in `scripts/` (`node scripts/run-gates.mjs`). Do not create empty test directories for unimplemented crates before their owning crate lands.
 - **Target repository conventions** (adopted bottom-up as each zone in [docs/architecture.md](architecture.md) lands):
-  - `crates/*`: Colocated unit tests (`#[cfg(test)] mod tests`) inside `src/` own pure domain invariants, serde wire stability, and deterministic lock-ordering logic; crate-level `tests/integration/` suites own public contract golden suites (`crates/proto/tests/integration/`), concurrent microkernel flow & observability suites (`crates/kernel/tests/integration/`), real database/storage persistence suites (`crates/storage/tests/integration/`), and SSE cancellation accounting (`crates/oracle/tests/integration/`).
-  - `extensions/*`: Focused integration tests per extension against `kernel` traits and deterministic harnesses.
+  - `crates/*`: Modular unit suites in `crates/<crate>/tests/unit/` and stateful/backend integration suites in `crates/<crate>/tests/integration/` (with `[lib] test = false` enforced in `Cargo.toml`).
+  - `extensions/*`: Focused unit and integration suites under `extensions/<ext>/tests/` against `kernel` traits and deterministic harnesses.
   - `apps/*`: End-to-end tests exercising real shipped entry points (`apps/server`, `apps/cli`, `apps/node`, and client surfaces) in each target ecosystem's native test runner.
-  - Fixtures stay beside the test suite that owns them and move to shared test helpers only when multiple suites depend on the exact same fixture.
+  - Fixtures stay beside the test suite that owns them and move to shared `harness/` helpers only when multiple suites depend on the exact same fixture.
 
-Follow the ecosystem's discoverable convention rather than forcing a universal tree. Colocated unit tests are valid where idiomatic; cross-module and system tests belong in clearly named repository-level roots. Keep a fixture beside the test that owns it and promote it to shared infrastructure only when multiple contracts genuinely share it.
+Keep every crate's `src/` tree free of test scaffolding and organize all crate tests cleanly under `tests/unit/` and `tests/integration/`. Keep a fixture beside the test that owns it and promote it to shared infrastructure only when multiple contracts genuinely share it.
 
 ## Evidence rules
 

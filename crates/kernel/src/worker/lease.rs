@@ -131,13 +131,6 @@ impl Drop for LeaseGuard {
 }
 
 impl LeaseManager {
-    /// Creates an empty [`LeaseManager`] with standalone metrics.
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
     /// Creates an empty [`LeaseManager`] reporting live lease counts into `metrics`.
     #[inline]
     pub(crate) fn with_metrics(metrics: Arc<RuntimeMetrics>) -> Self {
@@ -267,89 +260,5 @@ impl LeaseManager {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .held
             .len()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use proto::SourceId;
-    use serde_json::json;
-
-    use super::{LeaseManager, interpolate_locks};
-    use crate::cancel::CancelToken;
-    use crate::error::KernelError;
-
-    #[test]
-    fn interpolates_lock_templates_from_json_args() {
-        let templates = vec![
-            "desktop".to_owned(),
-            "repo:{path}".to_owned(),
-            "port:{port}".to_owned(),
-        ];
-        let args = json!({ "path": "/srv/omachine", "port": 8080 });
-        assert_eq!(
-            interpolate_locks(&templates, &args),
-            vec!["desktop", "repo:/srv/omachine", "port:8080"]
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn prevents_abba_deadlock_and_respects_cancellation() {
-        let manager = Arc::new(LeaseManager::new());
-        let Ok(scope) = SourceId::new("node:mac") else {
-            panic!("valid scope");
-        };
-
-        let mut handles = Vec::new();
-        for i in 0..20_u32 {
-            let mgr = Arc::clone(&manager);
-            let sc = scope.clone();
-            handles.push(tokio::spawn(async move {
-                let keys = if i % 2 == 0 {
-                    vec!["lock_a".to_owned(), "lock_b".to_owned()]
-                } else {
-                    vec!["lock_b".to_owned(), "lock_a".to_owned()]
-                };
-                let cancel = CancelToken::new();
-                let _guard = mgr.acquire(Some(&sc), &keys, None, &cancel).await;
-                tokio::task::yield_now().await;
-            }));
-        }
-
-        for handle in handles {
-            assert!(handle.await.is_ok());
-        }
-        assert_eq!(manager.active_lease_count(), 0);
-
-        // Verify mid-wait cancellation leaves zero leaked leases.
-        let root_cancel = CancelToken::new();
-        let Ok(_held) = manager
-            .acquire(Some(&scope), &["exclusive".to_owned()], None, &root_cancel)
-            .await
-        else {
-            panic!("must acquire");
-        };
-
-        let waiter_cancel = CancelToken::new();
-        let waiter_cancel_trigger = waiter_cancel.clone();
-        let mgr_clone = Arc::clone(&manager);
-        let sc_clone = scope.clone();
-        let waiter = tokio::spawn(async move {
-            mgr_clone
-                .acquire(
-                    Some(&sc_clone),
-                    &["exclusive".to_owned()],
-                    None,
-                    &waiter_cancel,
-                )
-                .await
-        });
-
-        tokio::task::yield_now().await;
-        waiter_cancel_trigger.cancel();
-        let res = waiter.await;
-        assert!(matches!(res, Ok(Err(KernelError::Cancelled))));
     }
 }

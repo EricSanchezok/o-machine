@@ -81,23 +81,25 @@ async fn auth_idempotency_pin_before_append_and_proactive_send() -> TestResult {
 
     assert_gateway_auth_guards(&h, &cli_session, &cli_src, &feishu_src).await;
 
-    let user_img = h
-        .kernel
-        .gateway
-        .upload_blob(
-            "tok-cli-full",
-            BlobData::new("image/png", None, Bytes::from_static(b"img-bytes")),
-        )
-        .await?;
-    let report_pdf = h
-        .kernel
-        .gateway
-        .upload_blob(
-            "tok-cli-full",
-            BlobData::new("application/pdf", None, Bytes::from_static(b"pdf-bytes")),
-        )
-        .await?;
+    let upload = |mime: &'static str, bytes: &'static [u8]| {
+        let gw = &h.kernel.gateway;
+        async move {
+            gw.upload_blob(
+                "tok-cli-full",
+                BlobData::new(mime, None, Bytes::from_static(bytes)),
+            )
+            .await
+        }
+    };
+    let user_img = upload("image/png", b"img-bytes-1").await?;
+    let extra_img = upload("image/jpeg", b"img-bytes-2").await?;
+    let report_pdf = upload("application/pdf", b"pdf-bytes").await?;
 
+    let send_parts = vec![
+        Part::blob(extra_img.clone(), "image/jpeg", None),
+        Part::blob(user_img.clone(), "image/png", None),
+        Part::blob(extra_img.clone(), "image/jpeg", None),
+    ];
     for _ in 0..2 {
         h.kernel
             .gateway
@@ -105,13 +107,16 @@ async fn auth_idempotency_pin_before_append_and_proactive_send() -> TestResult {
                 &cli_session,
                 ClientFrame::Send {
                     idempotency_key: "idem-attach-1".to_owned(),
-                    parts: vec![Part::blob(user_img.clone(), "image/png", None)],
+                    parts: send_parts.clone(),
                     source: cli_src.clone(),
                 },
             )
             .await?;
     }
-    assert!(h.blobs.is_pinned(&user_img));
+    let mut expected_sorted = vec![user_img, extra_img];
+    expected_sorted.sort();
+    assert_eq!(h.blobs.pin_calls().first(), Some(&expected_sorted));
+    assert!(!h.blobs.is_pinned(&report_pdf));
     assert_eq!(h.kernel.inbox.len(), 1);
     let acks: Vec<u64> = drain_channel(&mut cli_rx)
         .into_iter()

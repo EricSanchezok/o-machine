@@ -6,13 +6,18 @@
 
 use std::collections::HashMap;
 
-use proto::{BlobId, JobId, SourceId};
+use proto::{BlobId, IdError, JobId, SourceId};
 use serde_json::json;
 
 use crate::TestResult;
 
 #[test]
-fn domain_ids_reject_invalid_json_and_share_allocations() -> TestResult {
+fn domain_ids_reject_empty_whitespace_and_share_allocations() -> TestResult {
+    for raw in ["", "   ", "\t\n "] {
+        assert_eq!(SourceId::new(raw), Err(IdError::Empty));
+        assert_eq!(BlobId::new(raw), Err(IdError::Empty));
+        assert_eq!(JobId::new(raw), Err(IdError::Empty));
+    }
     for invalid in ["\"\"", "\"   \"", "\"\\n\\t\""] {
         assert!(serde_json::from_str::<SourceId>(invalid).is_err());
         assert!(serde_json::from_str::<BlobId>(invalid).is_err());

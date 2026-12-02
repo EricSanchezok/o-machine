@@ -28,7 +28,7 @@ Non-goals: async storage/inference traits, network I/O, or database drivers (own
 
 1. Initialize root `Cargo.toml` workspace (`edition = "2024"`, `rust-version = "1.98"`) with workspace lints and `crates/proto`.
 2. Implement `id.rs`, `capability.rs`, `event.rs`, `wire.rs`, and `lib.rs` in `crates/proto/src/`.
-3. Lock wire schemas and memory-sharing invariants with modular golden contract tests under `crates/proto/tests/integration/` and enable Rust CI checks.
+3. Lock wire schemas and memory-sharing invariants with modular golden contract tests under `crates/proto/tests/unit/` and enable Rust CI checks.
 
 ## Verification
 
@@ -41,5 +41,5 @@ Non-goals: async storage/inference traits, network I/O, or database drivers (own
 
 - Workspace manifest and lint gates: [Cargo.toml](../../Cargo.toml)
 - Domain ID, event, capability, and three-plane wire contracts: [crates/proto/src/lib.rs](../../crates/proto/src/lib.rs), [crates/proto/src/id.rs](../../crates/proto/src/id.rs), [crates/proto/src/capability.rs](../../crates/proto/src/capability.rs), [crates/proto/src/event.rs](../../crates/proto/src/event.rs), [crates/proto/src/wire.rs](../../crates/proto/src/wire.rs)
-- Modular golden JSON wire contract and zero-copy invariant suite: [crates/proto/tests/integration/main.rs](../../crates/proto/tests/integration/main.rs), [crates/proto/tests/integration/id.rs](../../crates/proto/tests/integration/id.rs), [crates/proto/tests/integration/event.rs](../../crates/proto/tests/integration/event.rs), [crates/proto/tests/integration/wire.rs](../../crates/proto/tests/integration/wire.rs)
+- Modular golden JSON wire contract and zero-copy invariant suite: [crates/proto/tests/unit/main.rs](../../crates/proto/tests/unit/main.rs), [crates/proto/tests/unit/id.rs](../../crates/proto/tests/unit/id.rs), [crates/proto/tests/unit/event.rs](../../crates/proto/tests/unit/event.rs), [crates/proto/tests/unit/wire.rs](../../crates/proto/tests/unit/wire.rs)
 - Automated Rust + governance CI workflow: [.github/workflows/ci.yml](../../.github/workflows/ci.yml)

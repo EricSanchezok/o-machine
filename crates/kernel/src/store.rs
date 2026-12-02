@@ -202,30 +202,3 @@ pub(crate) async fn pin_event_blobs(blobs: &dyn BlobStore, kind: &EventKind) -> 
     }
     blobs.pin(&ids).await
 }
-
-#[cfg(test)]
-mod tests {
-    use proto::BlobId;
-    use proto::event::{EventKind, Part};
-
-    use super::extract_blob_ids;
-
-    #[test]
-    fn extract_blob_ids_deduplicates_and_sorts() {
-        let Ok(b2) = BlobId::new("sha256:bbb") else {
-            panic!("valid id");
-        };
-        let Ok(b1) = BlobId::new("sha256:aaa") else {
-            panic!("valid id");
-        };
-        let kind = EventKind::User {
-            parts: vec![
-                Part::text("check these"),
-                Part::blob(b2.clone(), "image/png", None),
-                Part::blob(b1.clone(), "image/png", None),
-                Part::blob(b2.clone(), "image/png", None),
-            ],
-        };
-        assert_eq!(extract_blob_ids(&kind), vec![b1, b2]);
-    }
-}

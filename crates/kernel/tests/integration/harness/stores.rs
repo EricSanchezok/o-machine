@@ -19,6 +19,7 @@ use proto::{BlobId, JobId, Value};
 struct BlobState {
     blobs: HashMap<String, BlobData>,
     pinned: HashSet<String>,
+    pin_calls: Vec<Vec<BlobId>>,
 }
 
 #[derive(Default)]
@@ -33,6 +34,14 @@ impl TestBlobStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .pinned
             .contains(id.as_str())
+    }
+
+    pub(crate) fn pin_calls(&self) -> Vec<Vec<BlobId>> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pin_calls
+            .clone()
     }
 
     pub(crate) fn all_ids(&self) -> Vec<BlobId> {
@@ -96,6 +105,7 @@ impl BlobStore for TestBlobStore {
         for id in ids {
             state.pinned.insert(id.as_str().to_owned());
         }
+        state.pin_calls.push(ids.to_vec());
         Ok(())
     }
 }

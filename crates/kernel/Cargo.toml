@@ -8,6 +8,9 @@ repository.workspace = true
 publish = false
 description = "Cloud-authoritative headless microkernel for O-Machine"
 
+[lib]
+test = false
+
 [dependencies]
 proto.workspace = true
 

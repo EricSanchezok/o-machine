@@ -68,7 +68,7 @@ Use the `repo-governance` skill when complexity, delivery, ownership, security, 
 
 ## Testing
 
-Follow [docs/testing.md](docs/testing.md). Name the regression risk, then choose the smallest test set at the lowest sufficiently real boundary; verify observable outcomes rather than implementation details.
+Follow [docs/testing.md](docs/testing.md). Keep `src/` 100% pure production code (never place inline `#[cfg(test)]` modules inside `src/`; every crate sets `[lib] test = false` and houses modular suites under `tests/unit/` and `tests/integration/`). Name the regression risk, then choose the smallest test set at the lowest sufficiently real boundary; verify observable outcomes rather than implementation details.
 
 ## Skills
 

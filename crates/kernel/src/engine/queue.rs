@@ -202,36 +202,6 @@ impl InterruptQueue {
         self.len() == 0
     }
 
-    /// Registers the active Foreground turn so `Urgent` arrivals or matching `Cancel` signals
-    /// can preempt its `CancelToken` immediately.
-    #[cfg(test)]
-    pub(crate) fn register_active_turn(
-        &self,
-        source_id: Option<SourceId>,
-        cancel: CancelToken,
-    ) -> ActiveTurnGuard {
-        let seq = self
-            .inner
-            .next_turn_seq
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        {
-            let mut state = self
-                .inner
-                .buckets
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.active_turn = Some(ActiveTurn {
-                turn_seq: seq,
-                source_id,
-                cancel,
-            });
-        }
-        ActiveTurnGuard {
-            queue: Arc::clone(&self.inner),
-            turn_seq: seq,
-        }
-    }
-
     /// Enqueues an [`Interrupt`], triggering immediate active-turn preemption when required.
     pub fn push(&self, interrupt: Interrupt) {
         let mut cancel_to_fire: Option<CancelToken> = None;
@@ -386,91 +356,5 @@ impl InterruptQueue {
             }
         }
         Some(batch)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use proto::SourceId;
-    use proto::event::{Event, EventKind, Part, Source};
-
-    use super::{Interrupt, InterruptKind, InterruptQueue, Priority};
-    use crate::cancel::CancelToken;
-
-    fn sample_input(id: u64, src_id: &str, text: &str) -> Event {
-        let Ok(sid) = SourceId::new(src_id) else {
-            panic!("valid id");
-        };
-        Event {
-            id,
-            job_id: None,
-            source: Some(Source::new(sid, "cli")),
-            kind: EventKind::User {
-                parts: vec![Part::text(text)],
-            },
-            interrupted: false,
-            created_at: 0,
-        }
-    }
-
-    #[tokio::test]
-    async fn coalesces_same_source_and_isolates_distinct_sources() {
-        let q = InterruptQueue::new();
-        let shutdown = CancelToken::new();
-
-        q.push(Interrupt {
-            priority: Priority::Urgent,
-            kind: InterruptKind::Input(sample_input(1, "cli:a", "hello")),
-        });
-        q.push(Interrupt {
-            priority: Priority::Urgent,
-            kind: InterruptKind::Input(sample_input(2, "cli:a", "world")),
-        });
-        q.push(Interrupt {
-            priority: Priority::Urgent,
-            kind: InterruptKind::Input(sample_input(3, "feishu:b", "other")),
-        });
-
-        let Ok(batch_1) = q.pop_batch(&shutdown).await else {
-            panic!("batch 1");
-        };
-        assert_eq!(batch_1.len(), 2);
-
-        let Ok(batch_2) = q.pop_batch(&shutdown).await else {
-            panic!("batch 2");
-        };
-        assert_eq!(batch_2.len(), 1);
-        assert_eq!(
-            batch_2[0].source_id().map(SourceId::as_str),
-            Some("feishu:b")
-        );
-    }
-
-    #[tokio::test]
-    async fn scoped_cancel_only_cancels_matching_source() {
-        let q = InterruptQueue::new();
-        let Ok(feishu) = SourceId::new("feishu:work") else {
-            panic!("valid id");
-        };
-        let Ok(cli) = SourceId::new("cli:mac") else {
-            panic!("valid id");
-        };
-
-        let active_cancel = CancelToken::new();
-        let _guard = q.register_active_turn(Some(feishu.clone()), active_cancel.clone());
-
-        // Cancel from unrelated `cli:mac` must NOT cancel `feishu:work`'s active turn.
-        q.push(Interrupt {
-            priority: Priority::Urgent,
-            kind: InterruptKind::Cancel { source_id: cli },
-        });
-        assert!(!active_cancel.is_cancelled());
-
-        // Cancel from `feishu:work` preempts immediately.
-        q.push(Interrupt {
-            priority: Priority::Urgent,
-            kind: InterruptKind::Cancel { source_id: feishu },
-        });
-        assert!(active_cancel.is_cancelled());
     }
 }

@@ -2,12 +2,14 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Modular integration and golden wire contract test suite for `proto`.
+//! Modular unit test suite for `kernel` foundational primitives, ordered leases, and queues.
 
 use std::error::Error;
 
 pub(crate) type TestResult = Result<(), Box<dyn Error>>;
 
-mod event;
-mod id;
-mod wire;
+mod cancel;
+mod clock;
+mod error;
+mod lease;
+mod queue;

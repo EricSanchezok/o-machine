@@ -47,7 +47,7 @@
   "files": [
     {
       "path": "AGENTS.md",
-      "sha256": "688031ab327519c63b3972db482d96bd3a1233f161908dbeddcab8615c90be58",
+      "sha256": "5e2aeb8995a77dbb3ef6a65650e81c481be1ce93e93e4763a3926add8ab714e9",
       "category": "instruction",
       "capability": "baseline",
       "userModified": true
@@ -79,13 +79,14 @@
     },
     {
       "path": "docs/testing.md",
-      "sha256": "3f005457905770c74756fc2ba27d98ab0b8b01c59444aa4a7d03347111336c3c",
+      "sha256": "94131f455036d26d2a0e6b5f8daf965e0eff46d72fb3f11a1f4e9968f9660a19",
       "category": "docs",
-      "capability": "baseline"
+      "capability": "baseline",
+      "userModified": true
     },
     {
       "path": ".agents/skills/repo-review/SKILL.md",
-      "sha256": "bfdbeda0759a9d440f7c132b764895f3ad9ba9b4547bd8dc353909ff9de3c316",
+      "sha256": "8c18e0ddc28604d60ada445a7f96494dd26475d99a6327629e2174cbc90035e9",
       "category": "skill",
       "capability": "baseline",
       "userModified": true

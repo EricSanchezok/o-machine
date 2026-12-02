@@ -38,6 +38,16 @@ impl SystemClock {
         }
     }
 
+    /// Creates a [`SystemClock`] seeded with a minimum Unix millisecond floor (e.g. the latest
+    /// persisted `Event.created_at` on process startup so timestamps never regress across restarts).
+    #[inline]
+    #[must_use]
+    pub const fn with_floor(min_unix_ms: i64) -> Self {
+        Self {
+            last_ms: AtomicI64::new(if min_unix_ms < 0 { 0 } else { min_unix_ms }),
+        }
+    }
+
     /// Convenience constructor returning a shared [`Clock`] trait object.
     #[must_use]
     pub fn shared() -> Arc<dyn Clock> {
@@ -132,35 +142,5 @@ impl Clock for ManualClock {
     #[inline]
     fn now_ms(&self) -> i64 {
         Self::now_ms(self)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{Clock, ManualClock, SystemClock};
-
-    #[test]
-    fn system_clock_clamps_backward_ntp_skews_and_negative_epochs() {
-        let clock = SystemClock::new();
-        assert_eq!(clock.clamp_monotonic(-500), 0);
-        assert_eq!(clock.clamp_monotonic(1_700_000_000_100), 1_700_000_000_100);
-        assert_eq!(clock.clamp_monotonic(1_700_000_000_250), 1_700_000_000_250);
-        // Simulated NTP step backward by 80ms must hold the high-water mark.
-        assert_eq!(clock.clamp_monotonic(1_700_000_000_170), 1_700_000_000_250);
-        assert_eq!(clock.clamp_monotonic(1_700_000_000_251), 1_700_000_000_251);
-        assert!(SystemClock::new().now_ms() > 0);
-    }
-
-    #[test]
-    fn manual_clock_advances_saturatingly_and_never_regresses() {
-        let clock = ManualClock::new(-10);
-        assert_eq!(clock.now_ms(), 0);
-        assert_eq!(clock.advance_ms(1_500), 1_500);
-        assert_eq!(clock.advance_ms(-200), 1_500);
-        assert_eq!(clock.set_ms(900), 1_500);
-        assert_eq!(clock.set_ms(5_000), 5_000);
-        assert_eq!(clock.advance_ms(i64::MAX), i64::MAX);
-        let as_trait: &dyn Clock = &clock;
-        assert_eq!(as_trait.now_ms(), i64::MAX);
     }
 }

@@ -162,31 +162,3 @@ define_id!(
     /// Identifier of a background execution unit (`Capability` or `SubTask`) in `WorkerPool`.
     JobId
 );
-
-#[cfg(test)]
-mod tests {
-    use std::collections::HashMap;
-
-    use super::{IdError, SourceId};
-
-    #[test]
-    fn rejects_empty_and_whitespace_ids() {
-        assert_eq!(SourceId::new(""), Err(IdError::Empty));
-        assert_eq!(SourceId::new("   \t\n "), Err(IdError::Empty));
-        assert!(serde_json::from_str::<SourceId>("\"\"").is_err());
-        assert!(serde_json::from_str::<SourceId>("\"   \"").is_err());
-    }
-
-    #[test]
-    fn clone_shares_allocation_and_borrows_as_str() {
-        let Ok(id) = SourceId::new("cli:macbook") else {
-            panic!("valid SourceId must succeed");
-        };
-        let cloned = id.clone();
-        assert!(id.ptr_eq(&cloned));
-
-        let mut table = HashMap::new();
-        table.insert(id, 42_u32);
-        assert_eq!(table.get("cli:macbook"), Some(&42));
-    }
-}

@@ -118,6 +118,13 @@ async fn empty_prefix_cancel_skips_noise_event_and_sync_paginates_by_source() ->
         .set_token("tok-cli", TokenPolicy::data_only(cli_id.clone()));
     let (cli_session, mut cli_rx) = h.kernel.gateway.connect_data("tok-cli", cli_src)?;
 
+    let feishu_id = SourceId::new("feishu:work")?;
+    let feishu_src = Source::new(feishu_id.clone(), "im");
+    h.kernel
+        .gateway
+        .set_token("tok-feishu", TokenPolicy::data_only(feishu_id));
+    let (feishu_session, _feishu_rx) = h.kernel.gateway.connect_data("tok-feishu", feishu_src)?;
+
     let started = Arc::new(Notify::new());
     h.oracle.push_step(
         "foreground",
@@ -134,6 +141,15 @@ async fn empty_prefix_cancel_skips_noise_event_and_sync_paginates_by_source() ->
     let kernel_bg = Arc::clone(&h.kernel);
     let cancel_step = tokio::spawn(async move { kernel_bg.step().await });
     started.notified().await;
+
+    // Unrelated source's Cancel must NOT preempt `cli:mac`'s active turn.
+    h.kernel
+        .gateway
+        .handle_client_frame(&feishu_session, ClientFrame::Cancel)
+        .await?;
+    tokio::task::yield_now().await;
+    assert!(!cancel_step.is_finished());
+
     h.kernel
         .gateway
         .handle_client_frame(&cli_session, ClientFrame::Cancel)
