@@ -9,12 +9,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use kernel::KernelConfig;
 use kernel::engine::{InterruptKind, Priority, TokenPolicy};
 use kernel::store::{EventStore, StateStore, Timeline};
 use kernel::worker::{
     Capability, InvokeContext, Job, JobBudget, JobKind, JobOutcome, WorkerConfig, WorkerPool,
 };
-use kernel::{CancelToken, KernelConfig};
 use proto::capability::{CapabilitySpec, InterruptPolicy};
 use proto::event::{EventKind, Part, Source};
 use proto::wire::ControlRequest;
@@ -87,7 +87,7 @@ async fn fast_capability_returns_inline_without_background_wakeup() -> TestResul
     let cli_src = Source::new(cli_id.clone(), "cli");
     h.kernel
         .gateway
-        .set_token("tok-cli", TokenPolicy::full(cli_id));
+        .set_bootstrap_token("tok-cli", TokenPolicy::full(cli_id));
     let (cli_session, _cli_rx) = h.kernel.gateway.connect_data("tok-cli", cli_src)?;
 
     h.oracle.push_step(
@@ -158,7 +158,7 @@ async fn background_subtask_absorbs_steer_and_offloads_multibyte_utf8() -> TestR
     let cli_src = Source::new(cli_id.clone(), "cli");
     h.kernel
         .gateway
-        .set_token("tok-cli", TokenPolicy::full(cli_id));
+        .set_bootstrap_token("tok-cli", TokenPolicy::full(cli_id));
     let (cli_session, _cli_rx) = h.kernel.gateway.connect_data("tok-cli", cli_src)?;
 
     let subtask_release = Arc::new(Notify::new());
@@ -262,8 +262,7 @@ async fn crash_recovery_converges_stale_jobs_and_budget_guardrails_trip() -> Tes
         Vec::<(String, Value)>::new()
     );
 
-    let shutdown = CancelToken::new();
-    let recovery_batch = h.kernel.inbox.pop_batch(&shutdown).await?;
+    let recovery_batch = h.step_and_take_triggers().await?;
     assert_eq!(recovery_batch[0].priority, Priority::High);
     assert!(matches!(
         &recovery_batch[0].kind,
@@ -314,7 +313,7 @@ async fn crash_recovery_converges_stale_jobs_and_budget_guardrails_trip() -> Tes
         )
         .await?;
 
-    let guardrail_batch = h.kernel.inbox.pop_batch(&shutdown).await?;
+    let guardrail_batch = h.step_and_take_triggers().await?;
     assert_eq!(guardrail_batch[0].priority, Priority::High);
     assert!(matches!(
         &guardrail_batch[0].kind,
@@ -385,8 +384,7 @@ async fn panicking_capability_and_stuck_detector_self_correct_without_zombie_lea
         )
         .await?;
 
-    let shutdown = CancelToken::new();
-    let crash_batch = h.kernel.inbox.pop_batch(&shutdown).await?;
+    let crash_batch = h.step_and_take_triggers().await?;
     assert!(matches!(
         &crash_batch[0].kind,
         InterruptKind::JobFinished {
@@ -444,7 +442,7 @@ async fn panicking_capability_and_stuck_detector_self_correct_without_zombie_lea
             None,
         )
         .await?;
-    let sub_batch = h.kernel.inbox.pop_batch(&shutdown).await?;
+    let sub_batch = h.step_and_take_triggers().await?;
     assert!(matches!(
         &sub_batch[0].kind,
         InterruptKind::JobFinished {
@@ -499,8 +497,7 @@ async fn ping_pong_doom_loop_aborts_after_threshold() -> TestResult {
         )
         .await?;
 
-    let shutdown = CancelToken::new();
-    let batch = h.kernel.inbox.pop_batch(&shutdown).await?;
+    let batch = h.step_and_take_triggers().await?;
     assert!(matches!(
         &batch[0].kind,
         InterruptKind::JobFinished {

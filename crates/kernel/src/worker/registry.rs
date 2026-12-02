@@ -19,7 +19,7 @@ use crate::error::{KernelError, Result};
 use crate::store::BlobStore;
 use crate::telemetry::RuntimeMetrics;
 use crate::worker::guard::Heartbeat;
-use crate::worker::lease::{LeaseGuard, LeaseManager, interpolate_locks};
+use crate::worker::lease::{LeaseManager, ResourceLease, interpolate_locks};
 
 /// Execution context passed to [`Capability::invoke`].
 #[derive(Clone)]
@@ -32,7 +32,7 @@ pub struct InvokeContext {
     pub blobs: Arc<dyn BlobStore>,
     /// Cooperative cancellation token for this invocation.
     pub cancel: CancelToken,
-    /// Liveness handle resetting the sliding `capability_idle_timeout` watchdog on progress.
+    /// Liveness handle resetting the sliding `capability_idle_timeout` watchdog via [`Heartbeat::touch`].
     pub heartbeat: Heartbeat,
 }
 
@@ -52,12 +52,6 @@ impl InvokeContext {
             cancel,
             heartbeat: Heartbeat::new(),
         }
-    }
-
-    /// Signals live progress on this invocation, extending `capability_idle_timeout`.
-    #[inline]
-    pub fn heartbeat(&self) {
-        self.heartbeat.touch();
     }
 }
 
@@ -328,7 +322,7 @@ pub struct CapabilityRegistry {
 
 impl std::fmt::Debug for CapabilityRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let snap = self.snapshot();
+        let snap = self.online_capabilities();
         f.debug_struct("CapabilityRegistry")
             .field("capability_count", &snap.len())
             .field("active_leases", &self.leases.active_lease_count())
@@ -366,7 +360,7 @@ impl CapabilityRegistry {
     }
 
     /// Returns an `O(1)` reference-counted snapshot of all currently online external capabilities.
-    pub fn snapshot(&self) -> Arc<[CapabilitySpec]> {
+    pub fn online_capabilities(&self) -> Arc<[CapabilitySpec]> {
         Arc::clone(
             &self
                 .state
@@ -410,7 +404,7 @@ impl CapabilityRegistry {
 
     /// Registers a remote node's capabilities for `authenticated_source`, forcibly stamping
     /// `spec.scope = Some(authenticated_source.id)` and superseding any stale epoch for that node.
-    pub fn register_remote(
+    pub(crate) fn register_remote(
         self: &Arc<Self>,
         authenticated_source: &Source,
         specs: Vec<CapabilitySpec>,
@@ -469,7 +463,7 @@ impl CapabilityRegistry {
     /// Refreshes the liveness [`Heartbeat`] for an in-flight `call_id` owned by `source_id`.
     ///
     /// Unknown or already-finished `call_id`s are ignored cleanly, returning `false`.
-    pub fn record_remote_progress(
+    pub(crate) fn record_remote_progress(
         &self,
         source_id: &SourceId,
         call_id: &str,
@@ -491,7 +485,11 @@ impl CapabilityRegistry {
 
     /// Resolves an incoming [`CapabilityOutbound::InvokeResult`] idempotently by `call_id`.
     /// Duplicate or already-cancelled `call_id`s are ignored cleanly as no-ops.
-    pub fn complete_remote_call(&self, source_id: &SourceId, frame: CapabilityOutbound) -> bool {
+    pub(crate) fn complete_remote_call(
+        &self,
+        source_id: &SourceId,
+        frame: CapabilityOutbound,
+    ) -> bool {
         let CapabilityOutbound::InvokeResult {
             call_id,
             parts,
@@ -541,7 +539,7 @@ impl CapabilityRegistry {
     }
 
     /// Disconnects a remote node session only if `epoch` matches the currently active epoch.
-    pub(crate) fn disconnect_remote_epoch(&self, source_id: &SourceId, epoch: u64) {
+    pub(super) fn disconnect_remote_epoch(&self, source_id: &SourceId, epoch: u64) {
         let is_current = {
             let mut state = self
                 .state
@@ -599,7 +597,7 @@ impl CapabilityRegistry {
     }
 
     /// Resolves a capability by `name`, explicit `call_target`, and optional `affinity_target`.
-    pub fn resolve(
+    pub(super) fn resolve(
         &self,
         name: &str,
         call_target: Option<&SourceId>,
@@ -661,28 +659,25 @@ impl CapabilityRegistry {
         })
     }
 
+    /// Acquires all sorted [`crate::worker::Resource`] leases required by `(scope, locks)` atomically.
+    pub async fn acquire_leases(
+        &self,
+        scope: Option<&SourceId>,
+        locks: &[String],
+        cancel: &CancelToken,
+    ) -> Result<ResourceLease> {
+        self.leases.acquire(scope, locks, cancel).await
+    }
+
     /// Acquires all sorted [`crate::worker::Resource`] leases required by `capability` for `args`.
-    pub(crate) async fn acquire_capability_leases(
+    pub(super) async fn acquire_capability_leases(
         &self,
         capability: &dyn Capability,
         args: &Value,
         cancel: &CancelToken,
-    ) -> Result<LeaseGuard> {
+    ) -> Result<ResourceLease> {
         let lock_keys = capability.locks(args);
         let scope = capability.spec().scope.as_ref();
         self.leases.acquire(scope, &lock_keys, cancel).await
-    }
-
-    /// Acquires all sorted [`crate::worker::Resource`] leases required by `capability` for `args` and executes `invoke`.
-    pub async fn invoke_with_leases(
-        &self,
-        capability: &dyn Capability,
-        args: Value,
-        ctx: InvokeContext,
-    ) -> Result<Vec<Part>> {
-        let _guard = self
-            .acquire_capability_leases(capability, &args, &ctx.cancel)
-            .await?;
-        capability.invoke(args, ctx).await
     }
 }

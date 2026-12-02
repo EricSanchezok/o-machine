@@ -163,7 +163,7 @@ async fn read_utf8_blob_slice(
 ///
 /// If `BlobStore::put` fails transiently, degrades gracefully to an inline truncated preview and
 /// emits `"worker.offload_error"` to [`Telemetry`] so sibling tool calls in a batch are never orphaned.
-pub(crate) async fn offload_oversized_parts(
+pub(super) async fn offload_oversized_parts(
     parts: Vec<Part>,
     blobs: &dyn BlobStore,
     telemetry: &dyn Telemetry,

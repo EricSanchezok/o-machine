@@ -4,7 +4,7 @@
 
 //! Structural `tool_use`/`tool_result` window alignment and emergency `ContextOverflow` compaction.
 
-use kernel::engine::{align_context_items, compact_context_for_overflow};
+use kernel::engine::{align_context_items, trim_context_for_overflow};
 use kernel::oracle::Context;
 use proto::capability::CapabilityCall;
 use proto::event::{AssistantTurn, EventKind, Part};
@@ -77,7 +77,7 @@ fn align_context_items_strips_sliced_prefixes_and_pairs_tool_batches() {
 }
 
 #[test]
-fn compact_context_for_overflow_sheds_oldest_groups_without_splitting_tools_or_tail() {
+fn trim_context_for_overflow_sheds_oldest_groups_without_splitting_tools_or_tail() {
     let mut ctx = Context {
         system: vec![Part::text("sys")],
         items: vec![
@@ -94,7 +94,7 @@ fn compact_context_for_overflow_sheds_oldest_groups_without_splitting_tools_or_t
     };
 
     // 4 groups -> drops oldest 2 groups (g0, g1), keeping g2 and coalesced g3.
-    assert!(compact_context_for_overflow(&mut ctx));
+    assert!(trim_context_for_overflow(&mut ctx));
     assert_eq!(
         ctx.items,
         vec![
@@ -106,14 +106,14 @@ fn compact_context_for_overflow_sheds_oldest_groups_without_splitting_tools_or_t
     );
 
     // 2 groups -> drops g2, keeping coalesced trailing prompt g3 intact.
-    assert!(compact_context_for_overflow(&mut ctx));
+    assert!(trim_context_for_overflow(&mut ctx));
     assert_eq!(
         ctx.items,
         vec![user_item("g3_part1"), user_item("g3_part2")]
     );
 
     // Only active prompt group remains -> cannot shed further.
-    assert!(!compact_context_for_overflow(&mut ctx));
+    assert!(!trim_context_for_overflow(&mut ctx));
     assert_eq!(
         ctx.items,
         vec![user_item("g3_part1"), user_item("g3_part2")]

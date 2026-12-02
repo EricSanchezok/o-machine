@@ -33,10 +33,10 @@ async fn urgent_preemption_records_partial_usage_and_isolates_cross_source_strea
 
     h.kernel
         .gateway
-        .set_token("tok-cli", TokenPolicy::data_only(cli_id));
+        .set_bootstrap_token("tok-cli", TokenPolicy::data_only(cli_id));
     h.kernel
         .gateway
-        .set_token("tok-feishu", TokenPolicy::data_only(feishu_id.clone()));
+        .set_bootstrap_token("tok-feishu", TokenPolicy::data_only(feishu_id.clone()));
 
     let (cli_session, _cli_rx) = h.kernel.gateway.connect_data("tok-cli", cli_src)?;
     let (feishu_session, mut feishu_rx) =
@@ -118,14 +118,14 @@ async fn empty_prefix_cancel_skips_noise_event_and_sync_paginates_by_source() ->
     let cli_src = Source::new(cli_id.clone(), "cli");
     h.kernel
         .gateway
-        .set_token("tok-cli", TokenPolicy::data_only(cli_id.clone()));
+        .set_bootstrap_token("tok-cli", TokenPolicy::data_only(cli_id.clone()));
     let (cli_session, mut cli_rx) = h.kernel.gateway.connect_data("tok-cli", cli_src)?;
 
     let feishu_id = SourceId::new("feishu:work")?;
     let feishu_src = Source::new(feishu_id.clone(), "im");
     h.kernel
         .gateway
-        .set_token("tok-feishu", TokenPolicy::data_only(feishu_id));
+        .set_bootstrap_token("tok-feishu", TokenPolicy::data_only(feishu_id));
     let (feishu_session, _feishu_rx) = h.kernel.gateway.connect_data("tok-feishu", feishu_src)?;
 
     let started = Arc::new(Notify::new());
@@ -198,7 +198,7 @@ async fn cancelling_multi_tool_batch_pairs_every_call_id_without_orphans() -> Te
     let cli_src = Source::new(cli_id.clone(), "cli");
     h.kernel
         .gateway
-        .set_token("tok-cli", TokenPolicy::data_only(cli_id));
+        .set_bootstrap_token("tok-cli", TokenPolicy::data_only(cli_id));
     let (cli_session, _cli_rx) = h.kernel.gateway.connect_data("tok-cli", cli_src)?;
 
     // SubTasks block on `subtask_gate` so Foreground's 3 parallel `dispatch` calls wait inline.
@@ -277,7 +277,7 @@ async fn turn_fault_isolation_keeps_daemon_and_workers_alive_and_emits_stream_er
     let cli_src = Source::new(cli_id.clone(), "cli");
     h.kernel
         .gateway
-        .set_token("tok-cli", TokenPolicy::data_only(cli_id));
+        .set_bootstrap_token("tok-cli", TokenPolicy::data_only(cli_id));
     let (cli_session, mut cli_rx) = h.kernel.gateway.connect_data("tok-cli", cli_src.clone())?;
 
     let worker_gate = Arc::new(Notify::new());
@@ -372,7 +372,7 @@ async fn overflow_self_healing_and_cancelled_ghost_prompt_suppression() -> TestR
     let cli_src = Source::new(cli_id.clone(), "cli");
     h.kernel
         .gateway
-        .set_token("tok-cli", TokenPolicy::data_only(cli_id));
+        .set_bootstrap_token("tok-cli", TokenPolicy::data_only(cli_id));
     let (cli_session, _cli_rx) = h.kernel.gateway.connect_data("tok-cli", cli_src)?;
 
     // 1. Send a prompt and cancel it before any output -> must NOT reappear as a ghost prompt later.

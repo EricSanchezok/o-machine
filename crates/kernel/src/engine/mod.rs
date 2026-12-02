@@ -14,7 +14,7 @@ mod queue;
 
 pub use auth::TokenPolicy;
 pub use context::{
-    ContextHook, DefaultContextHook, RuntimeView, align_context_items, compact_context_for_overflow,
+    ContextHook, DefaultContextHook, RuntimeView, align_context_items, trim_context_for_overflow,
 };
 pub use gateway::{DataSession, Gateway};
 pub use kernel::{Kernel, KernelConfig};

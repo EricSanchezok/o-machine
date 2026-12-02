@@ -56,7 +56,7 @@ impl Heartbeat {
 
     /// Returns the monotonic duration elapsed since the most recent [`Heartbeat::touch`].
     #[inline]
-    pub(crate) fn idle_duration(&self) -> Duration {
+    pub(super) fn idle_duration(&self) -> Duration {
         let now_ns = u64::try_from(self.0.origin.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let last_ns = self.0.last_beat_ns.load(Ordering::Acquire);
         Duration::from_nanos(now_ns.saturating_sub(last_ns))
@@ -65,12 +65,12 @@ impl Heartbeat {
 
 /// Marker returned when [`run_with_idle_timeout`] observes no [`Heartbeat::touch`] for an entire window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct IdleTimedOut;
+pub(super) struct IdleTimedOut;
 
 /// Polls `fut` under a sliding `idle_timeout` window (`Duration::ZERO` disables the watchdog).
 ///
 /// Whenever `heartbeat.touch()` is called, the deadline slides forward lazily without interrupting `fut`.
-pub(crate) async fn run_with_idle_timeout<F>(
+pub(super) async fn run_with_idle_timeout<F>(
     idle_timeout: Duration,
     heartbeat: &Heartbeat,
     fut: F,
@@ -137,7 +137,7 @@ impl JobBudget {
 
 /// Live step, duration, token, and USD spend tracker enforcing [`JobBudget`].
 #[derive(Debug)]
-pub(crate) struct BudgetTracker {
+pub(super) struct BudgetTracker {
     budget: JobBudget,
     started_at: Instant,
     tokens_used: u64,
@@ -145,7 +145,7 @@ pub(crate) struct BudgetTracker {
 }
 
 impl BudgetTracker {
-    pub(crate) fn new(budget: JobBudget) -> Self {
+    pub(super) fn new(budget: JobBudget) -> Self {
         Self {
             budget,
             started_at: Instant::now(),
@@ -155,14 +155,14 @@ impl BudgetTracker {
     }
 
     /// Remaining wall-clock allowance if `max_duration_ms` is configured.
-    pub(crate) fn remaining_duration(&self) -> Option<Duration> {
+    pub(super) fn remaining_duration(&self) -> Option<Duration> {
         let max_ms = self.budget.max_duration_ms?;
         let limit = Duration::from_millis(max_ms);
         Some(limit.saturating_sub(self.started_at.elapsed()))
     }
 
     /// Checks step and wall-clock ceilings prior to launching `step_index` (`0`-based).
-    pub(crate) fn check_before_step(&self, step_index: usize) -> Option<String> {
+    pub(super) fn check_before_step(&self, step_index: usize) -> Option<String> {
         if let Some(max_steps) = self.budget.max_steps
             && step_index >= max_steps
         {
@@ -177,7 +177,7 @@ impl BudgetTracker {
     }
 
     /// Records `usage` from a completed inference attempt and returns a breach message if exceeded.
-    pub(crate) fn record_and_check_usage(&mut self, usage: &Usage) -> Option<String> {
+    pub(super) fn record_and_check_usage(&mut self, usage: &Usage) -> Option<String> {
         self.tokens_used = self
             .tokens_used
             .saturating_add(usage.total_context_tokens());
@@ -206,7 +206,7 @@ impl BudgetTracker {
 
 /// Behavioral decision emitted by [`StuckDetector`] after inspecting a tool-call step.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum StuckVerdict {
+pub(super) enum StuckVerdict {
     /// Agent trajectory is making varied progress.
     Healthy,
     /// Repetitive pattern detected; inject a soft corrective warning into `Context`.
@@ -221,7 +221,7 @@ pub(crate) enum StuckVerdict {
 // Derived: pattern-matching trailing action fingerprints to distinguish productive long-horizon runs
 // from repetitive loops, paired with warn-before-abort intervention.
 #[derive(Debug)]
-pub(crate) struct StuckDetector {
+pub(super) struct StuckDetector {
     warn_threshold: usize,
     abort_threshold: usize,
     history: Vec<u64>,
@@ -229,7 +229,7 @@ pub(crate) struct StuckDetector {
 }
 
 impl StuckDetector {
-    pub(crate) fn new(warn_threshold: usize, abort_threshold: usize) -> Self {
+    pub(super) fn new(warn_threshold: usize, abort_threshold: usize) -> Self {
         let abort = if warn_threshold == 0 {
             0
         } else {
@@ -243,7 +243,7 @@ impl StuckDetector {
         }
     }
 
-    pub(crate) fn observe(&mut self, calls: &[CapabilityCall], all_errored: bool) -> StuckVerdict {
+    pub(super) fn observe(&mut self, calls: &[CapabilityCall], all_errored: bool) -> StuckVerdict {
         if self.warn_threshold == 0 || calls.is_empty() {
             return StuckVerdict::Healthy;
         }

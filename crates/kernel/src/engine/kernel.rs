@@ -21,7 +21,7 @@ use crate::engine::builtins::{
     CancelCapability, DispatchCapability, SendCapability, SteerCapability,
 };
 use crate::engine::context::{
-    ContextHook, DefaultContextHook, RuntimeView, compact_context_for_overflow,
+    ContextHook, DefaultContextHook, RuntimeView, trim_context_for_overflow,
 };
 use crate::engine::gateway::{Gateway, GatewayInit};
 use crate::engine::queue::{Interrupt, InterruptKind, InterruptQueue, Priority};
@@ -47,7 +47,7 @@ pub struct KernelConfig {
     /// Maximum duration `dispatch` waits inline before detaching a job to background execution.
     pub inline_dispatch_wait: Duration,
     /// Bounded per-session transient stream buffer capacity in `Gateway`.
-    pub session_buffer_capacity: usize,
+    pub session_stream_capacity: usize,
     /// Maximum queued external interrupts in `InterruptQueue` before applying backpressure.
     pub max_interrupt_queue_depth: usize,
     /// Maximum events returned per `ClientFrame::Sync` page.
@@ -67,7 +67,7 @@ impl Default for KernelConfig {
             foreground_model: "foreground".to_owned(),
             foreground_max_steps: 16,
             inline_dispatch_wait: Duration::from_millis(250),
-            session_buffer_capacity: 128,
+            session_stream_capacity: 128,
             max_interrupt_queue_depth: 1024,
             max_sync_batch: 256,
             metrics_sample_interval: Duration::from_secs(30),
@@ -110,7 +110,7 @@ pub struct Kernel {
     /// Lock-free live in-memory atomic registers for instantaneous system monitoring.
     pub metrics: Arc<RuntimeMetrics>,
     /// Ordered `ContextHook` pipeline projecting `Context` before each Foreground turn.
-    pub hooks: Vec<Arc<dyn ContextHook>>,
+    pub hooks: Arc<[Arc<dyn ContextHook>]>,
     /// Online external capability directory and ordered `Resource` lease coordinator.
     pub capabilities: Arc<CapabilityRegistry>,
     /// Concurrent background execution pool.
@@ -226,7 +226,7 @@ impl Kernel {
             capabilities: Arc::clone(&capabilities),
             workers: Arc::clone(&workers),
             inbox: Arc::clone(&inbox),
-            session_buffer_capacity: config.session_buffer_capacity,
+            session_stream_capacity: config.session_stream_capacity,
             max_sync_batch: config.max_sync_batch,
             ephemeral_blob_ttl: config.ephemeral_blob_ttl,
         }));
@@ -238,10 +238,10 @@ impl Kernel {
             .map(|cap| cap.spec().clone())
             .collect();
 
-        let hooks: Vec<Arc<dyn ContextHook>> = if hooks.is_empty() {
-            vec![Arc::new(DefaultContextHook::default())]
+        let hooks: Arc<[Arc<dyn ContextHook>]> = if hooks.is_empty() {
+            Arc::from([Arc::new(DefaultContextHook::default()) as Arc<dyn ContextHook>])
         } else {
-            hooks
+            Arc::from(hooks)
         };
 
         Self {
@@ -322,14 +322,14 @@ impl Kernel {
             triggers,
             model: model_spec,
             active_jobs: self.workers.active_jobs(),
-            capabilities: self.capabilities.snapshot(),
+            capabilities: self.capabilities.online_capabilities(),
             active_sources: self.gateway.active_sources(),
             cancelled_input_ids: self.inbox.cancelled_input_ids(),
             now: self.clock.now_ms(),
         };
 
         let mut ctx = Context::default();
-        for hook in &self.hooks {
+        for hook in self.hooks.iter() {
             hook.build(&mut ctx, self.events.as_ref(), self.state.as_ref(), &view)
                 .await?;
         }
@@ -479,7 +479,7 @@ impl Kernel {
                     if err.is_context_overflow()
                         && !emitted_delta.load(Ordering::Relaxed)
                         && attempt < MAX_OVERFLOW_RETRIES
-                        && compact_context_for_overflow(ctx) =>
+                        && trim_context_for_overflow(ctx) =>
                 {
                     attempt += 1;
                     self.telemetry.record(TelemetryEntry::Trace {

@@ -140,6 +140,12 @@
       "capability": "baseline"
     },
     {
+      "path": "scripts/verify-rust-hygiene.mjs",
+      "sha256": "e40001d2c565c5161f55b466db68542edcccbf1107e8c83db708143719907a1b",
+      "category": "gate",
+      "capability": "baseline"
+    },
+    {
       "path": "scripts/install-hooks.mjs",
       "sha256": "fbb14a4889e322ddc4ce326a953c286b70ab881cfbbb8beab9a7bc237dc3b7e8",
       "category": "gate",

@@ -545,7 +545,7 @@ impl WorkerPool {
     }
 
     fn subtask_capability_specs(&self) -> Vec<CapabilitySpec> {
-        let external = self.registry.snapshot();
+        let external = self.registry.online_capabilities();
         let mut specs: Vec<CapabilitySpec> = external
             .iter()
             .filter(|s| s.name != "dispatch" && s.name != "send")

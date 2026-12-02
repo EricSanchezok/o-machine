@@ -22,7 +22,7 @@ use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 
 use crate::clock::Clock;
-use crate::engine::auth::{TOKEN_STATE_PREFIX, TokenPolicy, TokenStore};
+use crate::engine::auth::{TOKEN_STATE_PREFIX, TokenPolicy, TokenStore, sha256_digest};
 use crate::engine::control::dispatch_control_op;
 use crate::engine::queue::{Interrupt, InterruptKind, InterruptQueue, Priority};
 use crate::error::{KernelError, Result, StoreErrorKind};
@@ -37,6 +37,9 @@ use crate::worker::{CapabilityRegistry, CapabilitySession, WorkerPool};
 /// (`Ack`, `Event`, `Sync`, `StreamFrame::Error`, `StreamFrame::End`), preventing transient
 /// `StreamFrame::{Text, Reasoning}` token bursts from dropping committed events or blocking `Cancel`.
 const RESERVED_RELIABLE_SLOTS: usize = 32;
+
+/// Bounded command channel depth per connected remote capability node.
+const CAPABILITY_CHANNEL_CAPACITY: usize = 128;
 
 struct DataSessionEntry {
     source: Source,
@@ -127,20 +130,20 @@ impl Drop for DataSession {
     }
 }
 
-pub(crate) struct GatewayInit {
-    pub(crate) clock: Arc<dyn Clock>,
-    pub(crate) events: Arc<dyn EventStore>,
-    pub(crate) state: Arc<dyn StateStore>,
-    pub(crate) blobs: Arc<dyn BlobStore>,
-    pub(crate) oracle: Arc<dyn Oracle>,
-    pub(crate) telemetry: Arc<dyn Telemetry>,
-    pub(crate) metrics: Arc<RuntimeMetrics>,
-    pub(crate) capabilities: Arc<CapabilityRegistry>,
-    pub(crate) workers: Arc<WorkerPool>,
-    pub(crate) inbox: Arc<InterruptQueue>,
-    pub(crate) session_buffer_capacity: usize,
-    pub(crate) max_sync_batch: usize,
-    pub(crate) ephemeral_blob_ttl: Duration,
+pub(super) struct GatewayInit {
+    pub(super) clock: Arc<dyn Clock>,
+    pub(super) events: Arc<dyn EventStore>,
+    pub(super) state: Arc<dyn StateStore>,
+    pub(super) blobs: Arc<dyn BlobStore>,
+    pub(super) oracle: Arc<dyn Oracle>,
+    pub(super) telemetry: Arc<dyn Telemetry>,
+    pub(super) metrics: Arc<RuntimeMetrics>,
+    pub(super) capabilities: Arc<CapabilityRegistry>,
+    pub(super) workers: Arc<WorkerPool>,
+    pub(super) inbox: Arc<InterruptQueue>,
+    pub(super) session_stream_capacity: usize,
+    pub(super) max_sync_batch: usize,
+    pub(super) ephemeral_blob_ttl: Duration,
 }
 
 /// Pure-Rust transport-agnostic gateway routing Data, Control, and Capability planes.
@@ -157,7 +160,7 @@ pub struct Gateway {
     inbox: Arc<InterruptQueue>,
     pub(super) tokens: TokenStore,
     data_plane: RwLock<DataPlaneState>,
-    session_buffer_capacity: usize,
+    session_stream_capacity: usize,
     pub(super) max_sync_batch: usize,
     pub(super) ephemeral_blob_ttl: Duration,
     next_session_id: AtomicU64,
@@ -167,7 +170,7 @@ impl std::fmt::Debug for Gateway {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Gateway")
             .field("active_sources", &self.active_sources().len())
-            .field("session_buffer_capacity", &self.session_buffer_capacity)
+            .field("session_stream_capacity", &self.session_stream_capacity)
             .field("max_sync_batch", &self.max_sync_batch)
             .finish_non_exhaustive()
     }
@@ -177,7 +180,7 @@ impl Gateway {
     /// `StateStore` key prefix storing persisted bearer token digests (`kernel:auth:token:<id>`).
     pub const TOKEN_STATE_PREFIX: &'static str = TOKEN_STATE_PREFIX;
 
-    pub(crate) fn new(init: GatewayInit) -> Self {
+    pub(super) fn new(init: GatewayInit) -> Self {
         Self {
             clock: init.clock,
             events: init.events,
@@ -191,21 +194,39 @@ impl Gateway {
             inbox: init.inbox,
             tokens: TokenStore::new(),
             data_plane: RwLock::new(DataPlaneState::default()),
-            session_buffer_capacity: init.session_buffer_capacity.max(1),
+            session_stream_capacity: init.session_stream_capacity.max(1),
             max_sync_batch: init.max_sync_batch.max(1),
             ephemeral_blob_ttl: init.ephemeral_blob_ttl,
             next_session_id: AtomicU64::new(1),
         }
     }
 
-    /// Installs or updates an in-memory SHA-256-hashed bearer token's [`TokenPolicy`].
-    pub fn set_token(&self, token: impl AsRef<str>, policy: TokenPolicy) {
+    /// Installs or updates an in-memory bootstrap bearer token hashed via SHA-256.
+    pub fn set_bootstrap_token(&self, token: impl AsRef<str>, policy: TokenPolicy) {
         self.tokens.set_memory_token(token.as_ref(), policy);
     }
 
-    /// Revokes a bearer token from memory if present.
-    pub fn revoke_token(&self, token: &str) -> bool {
+    /// Revokes an in-memory bootstrap bearer token if present.
+    pub fn revoke_bootstrap_token(&self, token: &str) -> bool {
         self.tokens.revoke_raw_token(token)
+    }
+
+    /// Persists a SHA-256-hashed bearer token under `id` in [`StateStore`] and activates it immediately.
+    pub async fn put_token(&self, id: &str, token: &str, policy: TokenPolicy) -> Result<()> {
+        if token.is_empty() {
+            return Err(KernelError::InvalidArgument(
+                "bearer 'token' must not be empty".to_owned(),
+            ));
+        }
+        let digest = sha256_digest(token.as_bytes());
+        self.tokens
+            .put_persisted(self.state.as_ref(), id, digest, policy)
+            .await
+    }
+
+    /// Revokes a persisted bearer token by `id` from [`StateStore`] and live memory.
+    pub async fn revoke_token(&self, id: &str) -> Result<bool> {
+        self.tokens.revoke_by_id(self.state.as_ref(), id).await
     }
 
     /// Reloads all persisted `kernel:auth:token:*` digests from [`StateStore`] into memory.
@@ -251,7 +272,7 @@ impl Gateway {
 
         let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
         let total_cap = self
-            .session_buffer_capacity
+            .session_stream_capacity
             .saturating_add(RESERVED_RELIABLE_SLOTS);
         let (tx, rx) = mpsc::channel(total_cap);
 
@@ -298,7 +319,7 @@ impl Gateway {
     ///
     /// Transient `Text`/`Reasoning` slices never encroach on `RESERVED_RELIABLE_SLOTS`, whereas
     /// terminal `Error`/`End` frames use the reserved headroom so clients never hang in a streaming state.
-    pub fn push_stream(&self, target: &SourceId, turn_id: u64, frame: &StreamFrame) {
+    pub(super) fn push_stream(&self, target: &SourceId, turn_id: u64, frame: &StreamFrame) {
         let is_transient = matches!(
             frame,
             StreamFrame::Text { .. } | StreamFrame::Reasoning { .. }
@@ -328,7 +349,7 @@ impl Gateway {
 
     /// Pushes an authoritative persisted main-timeline [`Event`] point-to-point to sessions
     /// matching `event.source`, returning the count of live sessions reached.
-    pub fn push_event(&self, event: &Event) -> usize {
+    pub(super) fn push_event(&self, event: &Event) -> usize {
         if event.job_id.is_some() {
             return 0;
         }
@@ -496,7 +517,7 @@ impl Gateway {
             )));
         }
 
-        let (inbound_tx, inbound_rx) = mpsc::channel(self.session_buffer_capacity);
+        let (inbound_tx, inbound_rx) = mpsc::channel(CAPABILITY_CHANNEL_CAPACITY);
         let session = self
             .capabilities
             .register_remote(source, capabilities, &inbound_tx);

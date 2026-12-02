@@ -3,15 +3,13 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Remote `CapabilitySession` policies (`Detach`, `Atomic`), idempotent `InvokeResult`,
-//! epoch reconnect safety, and automatic scoped lease release on disconnect.
+//! epoch reconnect safety, `InvokeProgress` heartbeats, and scoped lease release on disconnect.
 
-use std::sync::Arc;
 use std::time::Duration;
 
-use kernel::engine::TokenPolicy;
-use kernel::store::BlobStore;
-use kernel::worker::{InvokeContext, JobKind, JobOutcome, WorkerConfig};
-use kernel::{CancelToken, KernelConfig, KernelError};
+use kernel::KernelConfig;
+use kernel::engine::{InterruptKind, TokenPolicy};
+use kernel::worker::{JobKind, JobOutcome, WorkerConfig};
 use proto::SourceId;
 use proto::capability::{CapabilitySpec, InterruptPolicy};
 use proto::event::{Part, Source};
@@ -21,17 +19,8 @@ use serde_json::json;
 use crate::TestResult;
 use crate::harness::TestHarness;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn remote_detach_and_atomic_policies_behave_deterministically() -> TestResult {
-    let h = TestHarness::with_config(KernelConfig::default());
-    let node_id = SourceId::new("node:macbook")?;
-    let spoof_id = SourceId::new("node:spoofed")?;
-    let node_src = Source::new(node_id.clone(), "node");
-    h.kernel
-        .gateway
-        .set_token("tok-node", TokenPolicy::capability_only(node_id.clone()));
-
-    let specs = vec![
+fn remote_policy_specs(spoof_id: SourceId) -> Vec<CapabilitySpec> {
+    vec![
         CapabilitySpec {
             name: "launch_app".to_owned(),
             description: "Fire and forget".to_owned(),
@@ -48,7 +37,18 @@ async fn remote_detach_and_atomic_policies_behave_deterministically() -> TestRes
             locks: vec!["tx:{id}".to_owned()],
             interrupt_policy: InterruptPolicy::Atomic,
         },
-    ];
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_detach_and_atomic_policies_behave_deterministically() -> TestResult {
+    let h = TestHarness::with_config(KernelConfig::default());
+    let node_id = SourceId::new("node:macbook")?;
+    let node_src = Source::new(node_id.clone(), "node");
+    h.kernel
+        .gateway
+        .set_bootstrap_token("tok-node", TokenPolicy::capability_only(node_id.clone()));
+    let specs = remote_policy_specs(SourceId::new("node:spoofed")?);
     let (session, mut rx) = h
         .kernel
         .gateway
@@ -56,52 +56,53 @@ async fn remote_detach_and_atomic_policies_behave_deterministically() -> TestRes
     assert!(
         h.kernel
             .capabilities
-            .snapshot()
+            .online_capabilities()
             .iter()
             .all(|s| s.scope.as_ref() == Some(&node_id))
     );
 
-    let launch_cap = h
+    let detach_job = h
         .kernel
-        .capabilities
-        .resolve("launch_app", Some(&node_id), None)?;
-    let ctx = InvokeContext::new(
-        None,
-        None,
-        Arc::clone(&h.blobs) as Arc<dyn BlobStore>,
-        CancelToken::new(),
-    );
-    let detach_out = h
-        .kernel
-        .capabilities
-        .invoke_with_leases(launch_cap.as_ref(), json!({}), ctx)
-        .await?;
-    assert!(matches!(detach_out.as_slice(), [Part::Text { text }] if text.contains("detached")));
-    let _ = rx.recv().await;
-
-    let atomic_cap = h
-        .kernel
-        .capabilities
-        .resolve("commit_tx", Some(&node_id), None)?;
-    let cancel = CancelToken::new();
-    let cancel_trigger = cancel.clone();
-    let reg = Arc::clone(&h.kernel.capabilities);
-    let blobs = Arc::clone(&h.blobs) as Arc<dyn BlobStore>;
-    let atomic_task = tokio::spawn(async move {
-        reg.invoke_with_leases(
-            atomic_cap.as_ref(),
-            json!({"id": "42"}),
-            InvokeContext::new(None, None, blobs, cancel),
+        .workers
+        .dispatch(
+            JobKind::Capability {
+                name: "launch_app".to_owned(),
+                args: json!({}),
+            },
+            None,
+            Some(node_id.clone()),
         )
-        .await
-    });
+        .await?;
+    let _ = rx.recv().await;
+    let detach_batch = h.step_and_take_triggers().await?;
+    assert!(matches!(
+        &detach_batch[0].kind,
+        InterruptKind::JobFinished {
+            job,
+            outcome: JobOutcome::Completed { summary, .. }
+        } if job.id == detach_job.id && summary.contains("detached")
+    ));
+
+    let atomic_job = h
+        .kernel
+        .workers
+        .dispatch(
+            JobKind::Capability {
+                name: "commit_tx".to_owned(),
+                args: json!({"id": "42"}),
+            },
+            None,
+            Some(node_id),
+        )
+        .await?;
 
     let Some(CapabilityInbound::Invoke { call_id, .. }) = rx.recv().await else {
         return Err("expected Invoke".into());
     };
-    cancel_trigger.cancel();
+    // Cancelling an `InterruptPolicy::Atomic` job MUST wait until the remote node finishes committing.
+    h.kernel.workers.cancel(&atomic_job.id)?;
     tokio::task::yield_now().await;
-    assert!(!atomic_task.is_finished());
+    assert_eq!(h.kernel.workers.active_jobs().len(), 1);
 
     let first = h.kernel.gateway.handle_capability_outbound(
         &session,
@@ -121,7 +122,15 @@ async fn remote_detach_and_atomic_policies_behave_deterministically() -> TestRes
     )?;
     assert!(first);
     assert!(!dup);
-    assert_eq!(atomic_task.await??, vec![Part::text("committed_42")]);
+
+    let atomic_batch = h.step_and_take_triggers().await?;
+    assert!(matches!(
+        &atomic_batch[0].kind,
+        InterruptKind::JobFinished {
+            job,
+            outcome: JobOutcome::Completed { summary, .. }
+        } if job.id == atomic_job.id && summary == "committed_42"
+    ));
     Ok(())
 }
 
@@ -132,7 +141,7 @@ async fn epoch_reconnect_releases_leases_without_stale_teardown_race() -> TestRe
     let node_src = Source::new(node_id.clone(), "node");
     h.kernel
         .gateway
-        .set_token("tok-node", TokenPolicy::capability_only(node_id.clone()));
+        .set_bootstrap_token("tok-node", TokenPolicy::capability_only(node_id.clone()));
 
     let (session_v1, mut rx_v1) = h.kernel.gateway.connect_capability(
         "tok-node",
@@ -147,20 +156,18 @@ async fn epoch_reconnect_releases_leases_without_stale_teardown_race() -> TestRe
         }],
     )?;
 
-    let cap_v1 = h
+    let inflight_job = h
         .kernel
-        .capabilities
-        .resolve("screen_capture", Some(&node_id), None)?;
-    let reg = Arc::clone(&h.kernel.capabilities);
-    let blobs = Arc::clone(&h.blobs) as Arc<dyn BlobStore>;
-    let inflight = tokio::spawn(async move {
-        reg.invoke_with_leases(
-            cap_v1.as_ref(),
-            json!({}),
-            InvokeContext::new(None, None, blobs, CancelToken::new()),
+        .workers
+        .dispatch(
+            JobKind::Capability {
+                name: "screen_capture".to_owned(),
+                args: json!({}),
+            },
+            None,
+            Some(node_id),
         )
-        .await
-    });
+        .await?;
 
     let _ = rx_v1.recv().await;
     assert_eq!(h.kernel.capabilities.active_lease_count(), 1);
@@ -179,15 +186,19 @@ async fn epoch_reconnect_releases_leases_without_stale_teardown_race() -> TestRe
         }],
     )?;
 
+    let disc_batch = h.step_and_take_triggers().await?;
     assert!(matches!(
-        inflight.await?,
-        Err(KernelError::CapabilityDisconnected { .. })
+        &disc_batch[0].kind,
+        InterruptKind::JobFinished {
+            job,
+            outcome: JobOutcome::Failed { error }
+        } if job.id == inflight_job.id && error.contains("disconnected")
     ));
     assert_eq!(h.kernel.capabilities.active_lease_count(), 0);
     assert_eq!(h.kernel.metrics.snapshot().active_leases, 0);
 
     drop(session_v1);
-    let snap = h.kernel.capabilities.snapshot();
+    let snap = h.kernel.capabilities.online_capabilities();
     assert_eq!(snap.len(), 1);
     assert_eq!(snap[0].name, "screen_capture_v2");
     Ok(())
@@ -197,7 +208,6 @@ async fn assert_stalled_remote_call_times_out_and_releases_lease(
     h: &TestHarness,
     rx: &mut tokio::sync::mpsc::Receiver<CapabilityInbound>,
     node_id: SourceId,
-    shutdown: &CancelToken,
 ) -> TestResult {
     let _job2 = h
         .kernel
@@ -213,10 +223,10 @@ async fn assert_stalled_remote_call_times_out_and_releases_lease(
         .await?;
     let _ = rx.recv().await;
 
-    let batch2 = h.kernel.inbox.pop_batch(shutdown).await?;
+    let batch2 = h.step_and_take_triggers().await?;
     assert!(matches!(
         &batch2[0].kind,
-        kernel::engine::InterruptKind::JobFinished {
+        InterruptKind::JobFinished {
             outcome: JobOutcome::Failed { error },
             ..
         } if error.contains("timed out")
@@ -247,7 +257,7 @@ async fn remote_progress_heartbeats_extend_idle_timeout_while_silent_stall_trips
     let node_src = Source::new(node_id.clone(), "node");
     h.kernel
         .gateway
-        .set_token("tok-gpu", TokenPolicy::capability_only(node_id.clone()));
+        .set_bootstrap_token("tok-gpu", TokenPolicy::capability_only(node_id.clone()));
 
     let (session, mut rx) = h.kernel.gateway.connect_capability(
         "tok-gpu",
@@ -297,15 +307,14 @@ async fn remote_progress_heartbeats_extend_idle_timeout_while_silent_stall_trips
         },
     )?;
 
-    let shutdown = CancelToken::new();
-    let batch1 = h.kernel.inbox.pop_batch(&shutdown).await?;
+    let batch1 = h.step_and_take_triggers().await?;
     assert!(matches!(
         &batch1[0].kind,
-        kernel::engine::InterruptKind::JobFinished {
+        InterruptKind::JobFinished {
             outcome: JobOutcome::Completed { summary, .. },
             ..
         } if summary == "build_ok"
     ));
 
-    assert_stalled_remote_call_times_out_and_releases_lease(&h, &mut rx, node_id, &shutdown).await
+    assert_stalled_remote_call_times_out_and_releases_lease(&h, &mut rx, node_id).await
 }

@@ -18,7 +18,6 @@ use crate::error::{KernelError, Result};
 use crate::telemetry::RuntimeMetrics;
 use crate::worker::{Job, JobOutcome};
 
-const DEFAULT_MAX_QUEUE_DEPTH: usize = 1024;
 const MAX_CANCELLED_INPUT_RING: usize = 512;
 
 /// Four-tier scheduling priority (`Urgent` triggers active-turn preemption).
@@ -237,25 +236,12 @@ impl std::fmt::Debug for InterruptQueue {
     }
 }
 
-impl Default for InterruptQueue {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl InterruptQueue {
-    /// Creates an empty [`InterruptQueue`] with default capacity (`1024`) and standalone metrics.
-    pub fn new() -> Self {
-        Self::with_capacity_and_metrics(DEFAULT_MAX_QUEUE_DEPTH, Arc::new(RuntimeMetrics::new()))
-    }
-
-    /// Creates an empty [`InterruptQueue`] reporting queue depth and preemptions into `metrics`.
-    pub fn with_metrics(metrics: Arc<RuntimeMetrics>) -> Self {
-        Self::with_capacity_and_metrics(DEFAULT_MAX_QUEUE_DEPTH, metrics)
-    }
-
     /// Creates an empty [`InterruptQueue`] bounded at `max_depth` for external input backpressure.
-    pub fn with_capacity_and_metrics(max_depth: usize, metrics: Arc<RuntimeMetrics>) -> Self {
+    pub(super) fn with_capacity_and_metrics(
+        max_depth: usize,
+        metrics: Arc<RuntimeMetrics>,
+    ) -> Self {
         Self {
             inner: Arc::new(InterruptQueueInner {
                 buckets: Mutex::new(QueueBuckets::default()),
@@ -305,7 +291,7 @@ impl InterruptQueue {
     }
 
     /// Marks `ids` as cancelled-before-output so future context projections skip ghost prompts.
-    pub(crate) fn mark_inputs_cancelled(&self, ids: &[u64]) {
+    pub(super) fn mark_inputs_cancelled(&self, ids: &[u64]) {
         if ids.is_empty() {
             return;
         }
@@ -317,7 +303,7 @@ impl InterruptQueue {
     }
 
     /// Enqueues an [`Interrupt`], triggering immediate active-turn preemption when required.
-    pub fn push(&self, interrupt: Interrupt) {
+    pub(super) fn push(&self, interrupt: Interrupt) {
         let mut cancel_to_fire: Option<CancelToken> = None;
         let mut should_notify = false;
 
@@ -363,7 +349,7 @@ impl InterruptQueue {
 
     /// Atomically pops the highest-priority coalesced interrupt batch and activates its
     /// Foreground preemption token under the same lock.
-    pub(crate) async fn begin_turn(
+    pub(super) async fn begin_turn(
         &self,
         shutdown: &CancelToken,
     ) -> Result<(Vec<Interrupt>, CancelToken, ActiveTurnGuard)> {
@@ -404,37 +390,6 @@ impl InterruptQueue {
                         turn_seq: seq,
                     };
                     return Ok((batch, turn_cancel, guard));
-                }
-            }
-
-            if shutdown.run_until_cancelled(&mut notified).await.is_none() {
-                return Err(KernelError::ShuttingDown);
-            }
-        }
-    }
-
-    /// Waits for and pops the highest-priority interrupt batch, coalescing immediately adjacent
-    /// `Input` events from the exact same `SourceId` while keeping other `SourceId`s separate.
-    pub async fn pop_batch(&self, shutdown: &CancelToken) -> Result<Vec<Interrupt>> {
-        loop {
-            if shutdown.is_cancelled() {
-                return Err(KernelError::ShuttingDown);
-            }
-
-            let notified = self.inner.notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-
-            {
-                let mut state = self
-                    .inner
-                    .buckets
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-                if let Some(batch) = Self::pop_coalesced_locked(&mut state) {
-                    self.inner.metrics.set_queued_interrupts(state.total_len());
-                    return Ok(batch);
                 }
             }
 

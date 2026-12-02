@@ -29,27 +29,27 @@ use crate::worker::registry::{Capability, CapabilityRegistry, InvokeContext};
 
 /// Converged result of a single metered, lease-protected, panic- and timeout-guarded capability call.
 #[derive(Debug, Clone)]
-pub(crate) struct CapabilityExecOutcome {
-    pub(crate) parts: Vec<Part>,
-    pub(crate) is_error: bool,
-    pub(crate) was_cancelled: bool,
-    pub(crate) error_message: Option<String>,
+pub(super) struct CapabilityExecOutcome {
+    pub(super) parts: Vec<Part>,
+    pub(super) is_error: bool,
+    pub(super) was_cancelled: bool,
+    pub(super) error_message: Option<String>,
 }
 
 /// Shared execution dependencies for [`execute_capability`].
 #[derive(Clone, Copy)]
-pub(crate) struct ExecuteCapabilityParams<'a> {
-    pub(crate) registry: &'a Arc<CapabilityRegistry>,
-    pub(crate) telemetry: &'a Arc<dyn Telemetry>,
-    pub(crate) clock: &'a Arc<dyn Clock>,
-    pub(crate) metrics: &'a Arc<RuntimeMetrics>,
-    pub(crate) idle_timeout: Duration,
-    pub(crate) max_inline_bytes: usize,
+pub(super) struct ExecuteCapabilityParams<'a> {
+    pub(super) registry: &'a Arc<CapabilityRegistry>,
+    pub(super) telemetry: &'a Arc<dyn Telemetry>,
+    pub(super) clock: &'a Arc<dyn Clock>,
+    pub(super) metrics: &'a Arc<RuntimeMetrics>,
+    pub(super) idle_timeout: Duration,
+    pub(super) max_inline_bytes: usize,
 }
 
 /// Acquires ordered `Resource` leases, executes `capability` inside a supervised panic-safe task
 /// guarded by a sliding `idle_timeout` watchdog, offloads oversized UTF-8 outputs, and updates metrics.
-pub(crate) async fn execute_capability(
+pub(super) async fn execute_capability(
     params: ExecuteCapabilityParams<'_>,
     capability: Arc<dyn Capability>,
     args: Value,

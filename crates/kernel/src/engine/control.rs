@@ -21,11 +21,11 @@ pub(super) async fn dispatch_control_op(gw: &Gateway, op: &str, payload: Value) 
             "metrics": gw.metrics.snapshot(),
             "active_sources": gw.active_sources().as_ref(),
             "active_jobs": gw.workers.active_jobs().as_ref(),
-            "capabilities": gw.capabilities.snapshot().as_ref(),
+            "capabilities": gw.capabilities.online_capabilities().as_ref(),
             "models": gw.oracle.models(),
         })),
         "capability.list" => Ok(json!({
-            "capabilities": gw.capabilities.snapshot().as_ref(),
+            "capabilities": gw.capabilities.online_capabilities().as_ref(),
         })),
         "metrics.series" => control_metrics_series(gw, &payload).await,
         "usage.summary" => control_usage_summary(gw, &payload).await,

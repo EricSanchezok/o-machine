@@ -146,7 +146,7 @@ async fn truncated_tool_calls_are_rejected_and_ephemeral_blob_gc_honors_dedup_gr
     let admin = SourceId::new("cli:admin")?;
     h.kernel
         .gateway
-        .set_token("tok-admin", TokenPolicy::full(admin.clone()));
+        .set_bootstrap_token("tok-admin", TokenPolicy::full(admin.clone()));
 
     // Simulate Anthropic/OpenAI hitting `max_tokens` mid-way through a tool call.
     h.oracle.push_step(
@@ -232,7 +232,7 @@ async fn truncated_tool_calls_are_rejected_and_ephemeral_blob_gc_honors_dedup_gr
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sampler_backpressure_shutdown_flush_and_control_series_queries() -> TestResult {
     let cfg = KernelConfig {
-        session_buffer_capacity: 2,
+        session_stream_capacity: 2,
         metrics_sample_interval: Duration::from_millis(15),
         ..KernelConfig::default()
     };
@@ -242,7 +242,7 @@ async fn sampler_backpressure_shutdown_flush_and_control_series_queries() -> Tes
     let cli_src = Source::new(cli_id.clone(), "cli");
     h.kernel
         .gateway
-        .set_token("tok-cli", TokenPolicy::full(cli_id));
+        .set_bootstrap_token("tok-cli", TokenPolicy::full(cli_id));
     let (cli_session, _stalled_rx) = h.kernel.gateway.connect_data("tok-cli", cli_src)?;
 
     h.oracle.push_step(

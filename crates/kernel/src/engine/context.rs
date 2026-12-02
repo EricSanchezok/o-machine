@@ -239,11 +239,11 @@ pub fn align_context_items(items: &mut Vec<EventKind>) {
     *items = out;
 }
 
-/// Emergency context compaction invoked when `Oracle::infer` returns `is_context_overflow()`.
+/// Emergency context trimming invoked when `Oracle::infer` returns `is_context_overflow()`.
 ///
 /// Drops the oldest half of complete atomic `User` turn groups while keeping at least the active
 /// trailing turn group intact. Returns `true` if at least one historical group was shed.
-pub fn compact_context_for_overflow(ctx: &mut Context) -> bool {
+pub fn trim_context_for_overflow(ctx: &mut Context) -> bool {
     let mut groups: Vec<Vec<EventKind>> = Vec::new();
     let mut current: Vec<EventKind> = Vec::new();
     let mut current_has_response = false;

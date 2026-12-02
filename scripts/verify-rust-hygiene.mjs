@@ -1,0 +1,80 @@
+#!/usr/bin/env node
+// verify-rust-hygiene.mjs — Rust source & test hygiene gate.
+// Enforces two deterministic workspace invariants across `crates/`:
+// 1. Every `.rs` file must begin with the standard MPL-2.0 file header.
+// 2. Production `crates/*/src/**/*.rs` files must never contain inline `#[cfg(test)]`,
+//    `#[test]`, or `#[tokio::test]` blocks (because `[lib] test = false` would silently
+//    leave dead uncompiled test code inside `src/`).
+import { readdir, readFile } from 'node:fs/promises';
+import path from 'node:path';
+import process from 'node:process';
+import { pathToFileURL } from 'node:url';
+
+const MPL_HEADER_PREFIX =
+  '// This Source Code Form is subject to the terms of the Mozilla Public\n' +
+  '// License, v. 2.0. If a copy of the MPL was not distributed with this\n' +
+  '// file, You can obtain one at https://mozilla.org/MPL/2.0/.';
+
+const INLINE_TEST_ATTR_RE = /#\s*\[\s*(?:cfg\s*\(\s*test\s*\)|(?:tokio::)?test\b)/;
+
+async function collectRustFiles(dir, out = []) {
+  let entries;
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  entries.sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    if (entry.name === 'target' || entry.name.startsWith('.')) continue;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      await collectRustFiles(full, out);
+    } else if (entry.isFile() && entry.name.endsWith('.rs')) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+export async function verifyRustHygiene(repoRoot) {
+  const cratesDir = path.join(repoRoot, 'crates');
+  const rustFiles = await collectRustFiles(cratesDir);
+  const errors = [];
+
+  for (const absPath of rustFiles) {
+    const rel = path.relative(repoRoot, absPath).split(path.sep).join('/');
+    const raw = await readFile(absPath, 'utf8');
+    const normalized = raw.replace(/\r\n/g, '\n');
+
+    if (!normalized.startsWith(MPL_HEADER_PREFIX)) {
+      errors.push(`${rel}: missing canonical MPL-2.0 license header`);
+    }
+
+    if (/^crates\/[^/]+\/src\//.test(rel) && INLINE_TEST_ATTR_RE.test(normalized)) {
+      errors.push(`${rel}: inline #[cfg(test)] / #[test] forbidden in src/; place tests under crates/<pkg>/tests/`);
+    }
+  }
+
+  return { errors, count: rustFiles.length };
+}
+
+async function main() {
+  const repoRoot = path.resolve(process.argv[2] ?? '.');
+  const { errors, count } = await verifyRustHygiene(repoRoot);
+  if (errors.length > 0) {
+    for (const err of errors) console.error(`verify-rust-hygiene: ${err}`);
+    process.exit(1);
+  }
+  console.log(`verify-rust-hygiene: OK (${count} files)`);
+}
+
+const isMain =
+  process.argv[1] &&
+  pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+if (isMain) {
+  main().catch((err) => {
+    console.error(`verify-rust-hygiene: fatal ${err.message}`);
+    process.exit(2);
+  });
+}

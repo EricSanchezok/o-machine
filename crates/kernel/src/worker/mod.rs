@@ -14,7 +14,7 @@ mod turn;
 
 pub use guard::{Heartbeat, JobBudget};
 pub use job::{Job, JobKind, JobOutcome, WorkerConfig};
-pub use lease::Resource;
+pub use lease::{Resource, ResourceLease};
 pub use pool::WorkerPool;
 pub use registry::{Capability, CapabilityRegistry, CapabilitySession, InvokeContext};
 

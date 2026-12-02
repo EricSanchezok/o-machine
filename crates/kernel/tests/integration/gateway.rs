@@ -70,10 +70,10 @@ async fn auth_idempotency_pin_before_append_and_proactive_send() -> TestResult {
 
     h.kernel
         .gateway
-        .set_token("tok-cli-full", TokenPolicy::full(cli_id));
+        .set_bootstrap_token("tok-cli-full", TokenPolicy::full(cli_id));
     h.kernel
         .gateway
-        .set_token("tok-feishu-data", TokenPolicy::data_only(feishu_id.clone()));
+        .set_bootstrap_token("tok-feishu-data", TokenPolicy::data_only(feishu_id.clone()));
 
     let (cli_session, mut cli_rx) = h
         .kernel
@@ -169,7 +169,7 @@ async fn control_plane_returns_structured_error_codes_and_retryability() -> Test
     let admin_id = SourceId::new("cli:admin")?;
     h.kernel
         .gateway
-        .set_token("tok-admin", TokenPolicy::full(admin_id));
+        .set_bootstrap_token("tok-admin", TokenPolicy::full(admin_id));
 
     let missing_job_resp = h
         .kernel
@@ -214,7 +214,7 @@ async fn sha256_tokens_persist_without_plaintext_and_recover_across_restart() ->
     let admin_id = SourceId::new("cli:admin")?;
     h.kernel
         .gateway
-        .set_token("tok-admin", TokenPolicy::full(admin_id));
+        .set_bootstrap_token("tok-admin", TokenPolicy::full(admin_id));
 
     // Official NIST FIPS 180-4 SHA-256 test vectors ("abc" and 448-bit multi-block message).
     for (id, raw, hex) in [
@@ -252,22 +252,14 @@ async fn sha256_tokens_persist_without_plaintext_and_recover_across_restart() ->
     }
 
     let secret = "super-secret-bearer-777";
-    let put_resp = h
-        .kernel
+    h.kernel
         .gateway
-        .handle_control(
-            "tok-admin",
-            ControlRequest {
-                op: "token.put".to_owned(),
-                payload: json!({
-                    "id": "bot-feishu",
-                    "token": secret,
-                    "policy": TokenPolicy::data_only(SourceId::new("feishu:bot")?),
-                }),
-            },
+        .put_token(
+            "bot-feishu",
+            secret,
+            TokenPolicy::data_only(SourceId::new("feishu:bot")?),
         )
         .await?;
-    assert!(put_resp.ok);
 
     let stored = h
         .state
@@ -293,18 +285,7 @@ async fn sha256_tokens_persist_without_plaintext_and_recover_across_restart() ->
         "feishu:bot"
     );
 
-    let rev = h
-        .kernel
-        .gateway
-        .handle_control(
-            "tok-admin",
-            ControlRequest {
-                op: "token.revoke".to_owned(),
-                payload: json!({ "id": "bot-feishu" }),
-            },
-        )
-        .await?;
-    assert_eq!(rev.payload["revoked"], json!(true));
+    assert!(h.kernel.gateway.revoke_token("bot-feishu").await?);
     assert!(matches!(
         h.kernel.gateway.authenticate(secret),
         Err(KernelError::Unauthorized(_))
@@ -315,7 +296,7 @@ async fn sha256_tokens_persist_without_plaintext_and_recover_across_restart() ->
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reserved_headroom_preserves_ack_event_and_end_under_stream_flood() -> TestResult {
     let cfg = KernelConfig {
-        session_buffer_capacity: 2,
+        session_stream_capacity: 2,
         max_interrupt_queue_depth: 2,
         ..KernelConfig::default()
     };
@@ -324,7 +305,7 @@ async fn reserved_headroom_preserves_ack_event_and_end_under_stream_flood() -> T
     let cli_src = Source::new(cli_id.clone(), "cli");
     h.kernel
         .gateway
-        .set_token("tok-cli", TokenPolicy::full(cli_id));
+        .set_bootstrap_token("tok-cli", TokenPolicy::full(cli_id));
     let (cli_session, mut cli_rx) = h.kernel.gateway.connect_data("tok-cli", cli_src.clone())?;
 
     let chunks: Vec<String> = (0..12).map(|i| format!("chunk_{i}")).collect();

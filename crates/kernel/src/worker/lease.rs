@@ -24,7 +24,7 @@ pub struct Resource {
 }
 
 /// Interpolates `{field}` placeholders in lock templates using top-level JSON object fields in `args`.
-pub(crate) fn interpolate_locks(templates: &[String], args: &Value) -> Vec<String> {
+pub(super) fn interpolate_locks(templates: &[String], args: &Value) -> Vec<String> {
     let obj = args.as_object();
     templates
         .iter()
@@ -76,7 +76,7 @@ struct LeaseTable {
 
 /// Deadlock-free atomic batch lease coordinator where every acquisition owns a unique `invocation_id`.
 #[derive(Debug, Default)]
-pub(crate) struct LeaseManager {
+pub(super) struct LeaseManager {
     inner: Arc<LeaseManagerInner>,
 }
 
@@ -89,13 +89,13 @@ struct LeaseManagerInner {
 
 /// RAII guard that automatically releases acquired [`Resource`] leases when dropped.
 #[derive(Debug)]
-pub(crate) struct LeaseGuard {
+pub struct ResourceLease {
     inner: Option<Arc<LeaseManagerInner>>,
     resources: Vec<Resource>,
     invocation_id: u64,
 }
 
-impl Drop for LeaseGuard {
+impl Drop for ResourceLease {
     fn drop(&mut self) {
         let Some(inner) = self.inner.take() else {
             return;
@@ -124,7 +124,7 @@ impl Drop for LeaseGuard {
 impl LeaseManager {
     /// Creates an empty [`LeaseManager`] reporting live lease counts into `metrics`.
     #[inline]
-    pub(crate) fn with_metrics(metrics: Arc<RuntimeMetrics>) -> Self {
+    pub(super) fn with_metrics(metrics: Arc<RuntimeMetrics>) -> Self {
         Self {
             inner: Arc::new(LeaseManagerInner {
                 table: Mutex::new(LeaseTable::default()),
@@ -136,12 +136,12 @@ impl LeaseManager {
 
     /// Sorts and deduplicates `(scope, keys)`, then waits until all [`Resource`]s can be leased
     /// atomically under a unique `invocation_id` or `cancel` triggers.
-    pub(crate) async fn acquire(
+    pub(super) async fn acquire(
         &self,
         scope: Option<&SourceId>,
         keys: &[String],
         cancel: &CancelToken,
-    ) -> Result<LeaseGuard> {
+    ) -> Result<ResourceLease> {
         let ordered: BTreeSet<Resource> = keys
             .iter()
             .filter(|k| !k.trim().is_empty())
@@ -152,7 +152,7 @@ impl LeaseManager {
             .collect();
 
         if ordered.is_empty() {
-            return Ok(LeaseGuard {
+            return Ok(ResourceLease {
                 inner: None,
                 resources: Vec::new(),
                 invocation_id: 0,
@@ -193,7 +193,7 @@ impl LeaseManager {
                         acquired.push(res.clone());
                     }
                     self.inner.metrics.set_active_leases(table.held.len());
-                    return Ok(LeaseGuard {
+                    return Ok(ResourceLease {
                         inner: Some(Arc::clone(&self.inner)),
                         resources: acquired,
                         invocation_id,
@@ -208,7 +208,7 @@ impl LeaseManager {
     }
 
     /// Immediately releases all active leases belonging to a disconnected remote `scope`.
-    pub(crate) fn release_scope(&self, scope: &SourceId) -> usize {
+    pub(super) fn release_scope(&self, scope: &SourceId) -> usize {
         let removed = {
             let mut table = self
                 .inner
@@ -232,7 +232,7 @@ impl LeaseManager {
     }
 
     /// Returns the current number of held resource leases.
-    pub(crate) fn active_lease_count(&self) -> usize {
+    pub(super) fn active_lease_count(&self) -> usize {
         self.inner
             .table
             .lock()
