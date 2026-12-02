@@ -2,38 +2,52 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Deterministic in-memory reference stores with strict pin-before-append runtime auditing.
+//! Deterministic in-memory reference stores with strict pin-before-append, CAS, and TTL GC auditing.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use kernel::store::{AppendOutcome, BlobStore, EventStore, NewEvent, StateStore, Timeline};
-use kernel::telemetry::{MetricsPoint, Telemetry, TelemetryEntry, UsageSummary};
+use kernel::store::{
+    AppendOutcome, BlobMeta, BlobStore, EventStore, NewEvent, StateStore, Timeline,
+};
+use kernel::telemetry::{MetricsPoint, Telemetry, TelemetryEntry, TraceRecord, UsageSummary};
 use kernel::{Clock, KernelError, StoreErrorKind};
 use proto::event::{BlobData, Event, EventKind, Part};
 use proto::{BlobId, JobId, Value};
 
-#[derive(Default)]
-struct BlobState {
-    blobs: HashMap<String, BlobData>,
-    pinned: HashSet<String>,
-    pin_calls: Vec<Vec<BlobId>>,
+struct StoredBlob {
+    data: BlobData,
+    last_touched_at: i64,
 }
 
 #[derive(Default)]
+struct BlobState {
+    blobs: HashMap<BlobId, StoredBlob>,
+    pinned: HashSet<BlobId>,
+    pin_calls: Vec<Vec<BlobId>>,
+}
+
 pub(crate) struct TestBlobStore {
+    clock: Arc<dyn Clock>,
     state: Mutex<BlobState>,
 }
 
 impl TestBlobStore {
+    pub(crate) fn new(clock: Arc<dyn Clock>) -> Self {
+        Self {
+            clock,
+            state: Mutex::new(BlobState::default()),
+        }
+    }
+
     pub(crate) fn is_pinned(&self, id: &BlobId) -> bool {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .pinned
-            .contains(id.as_str())
+            .contains(id)
     }
 
     pub(crate) fn pin_calls(&self) -> Vec<Vec<BlobId>> {
@@ -49,11 +63,7 @@ impl TestBlobStore {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut ids: Vec<BlobId> = state
-            .blobs
-            .keys()
-            .filter_map(|k| BlobId::new(k.clone()).ok())
-            .collect();
+        let mut ids: Vec<BlobId> = state.blobs.keys().cloned().collect();
         ids.sort();
         ids
     }
@@ -67,17 +77,26 @@ impl BlobStore for TestBlobStore {
             hash ^= u64::from(*byte);
             hash = hash.wrapping_mul(0x0100_0000_01b3);
         }
-        let id_str = format!("fnv64:{hash:016x}:{}", data.bytes.len());
-        let id = BlobId::new(id_str.clone())?;
-        self.state
+        let id = BlobId::new(format!("fnv64:{hash:016x}:{}", data.bytes.len()))?;
+        let now_ms = self.clock.now_ms();
+
+        let mut state = self
+            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Refresh `last_touched_at` even on deduplication hit to prevent put-vs-sweep TOCTOU race.
+        state
             .blobs
-            .insert(id_str, data);
+            .entry(id.clone())
+            .and_modify(|existing| existing.last_touched_at = now_ms)
+            .or_insert(StoredBlob {
+                data,
+                last_touched_at: now_ms,
+            });
         Ok(id)
     }
 
-    async fn get(&self, id: &str) -> kernel::Result<BlobData> {
+    async fn get(&self, id: &BlobId) -> kernel::Result<BlobData> {
         let state = self
             .state
             .lock()
@@ -85,11 +104,26 @@ impl BlobStore for TestBlobStore {
         state
             .blobs
             .get(id)
-            .cloned()
-            .ok_or_else(|| match BlobId::new(id) {
-                Ok(bid) => KernelError::BlobNotFound(bid),
-                Err(err) => KernelError::InvalidId(err),
-            })
+            .map(|entry| entry.data.clone())
+            .ok_or_else(|| KernelError::BlobNotFound(id.clone()))
+    }
+
+    async fn head(&self, id: &BlobId) -> kernel::Result<BlobMeta> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = state
+            .blobs
+            .get(id)
+            .ok_or_else(|| KernelError::BlobNotFound(id.clone()))?;
+        Ok(BlobMeta {
+            id: id.clone(),
+            mime: entry.data.mime.clone(),
+            name: entry.data.name.clone(),
+            size_bytes: u64::try_from(entry.data.bytes.len()).unwrap_or(u64::MAX),
+            pinned: state.pinned.contains(id),
+        })
     }
 
     async fn pin(&self, ids: &[BlobId]) -> kernel::Result<()> {
@@ -98,15 +132,29 @@ impl BlobStore for TestBlobStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for id in ids {
-            if !state.blobs.contains_key(id.as_str()) {
+            if !state.blobs.contains_key(id) {
                 return Err(KernelError::BlobNotFound(id.clone()));
             }
         }
         for id in ids {
-            state.pinned.insert(id.as_str().to_owned());
+            state.pinned.insert(id.clone());
         }
         state.pin_calls.push(ids.to_vec());
         Ok(())
+    }
+
+    async fn sweep_expired(&self, cutoff_ms: i64) -> kernel::Result<u64> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pinned = state.pinned.clone();
+        let before = state.blobs.len();
+        state
+            .blobs
+            .retain(|id, entry| pinned.contains(id) || entry.last_touched_at >= cutoff_ms);
+        let removed = before.saturating_sub(state.blobs.len());
+        Ok(u64::try_from(removed).unwrap_or(u64::MAX))
     }
 }
 
@@ -290,6 +338,23 @@ impl StateStore for TestStateStore {
         Ok(())
     }
 
+    async fn compare_and_set(
+        &self,
+        key: &str,
+        expected: Option<&Value>,
+        next: Value,
+    ) -> kernel::Result<bool> {
+        let mut map = self
+            .kv
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.get(key) != expected {
+            return Ok(false);
+        }
+        map.insert(key.to_owned(), next);
+        Ok(true)
+    }
+
     async fn delete(&self, key: &str) -> kernel::Result<()> {
         self.kv
             .lock()
@@ -315,6 +380,7 @@ impl StateStore for TestStateStore {
 #[derive(Default)]
 pub(crate) struct TestTelemetry {
     entries: Mutex<Vec<TelemetryEntry>>,
+    flushes: AtomicU64,
 }
 
 impl TestTelemetry {
@@ -323,6 +389,10 @@ impl TestTelemetry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    pub(crate) fn flush_count(&self) -> u64 {
+        self.flushes.load(Ordering::Acquire)
     }
 }
 
@@ -382,15 +452,48 @@ impl Telemetry for TestTelemetry {
                 && *created_at <= end_ms
                 && caller_prefix.is_none_or(|pfx| caller.starts_with(pfx))
             {
-                summary.calls += 1;
-                summary.input_tokens += usage.input_tokens;
-                summary.cached_read_tokens += usage.cached_read_tokens;
-                summary.cached_write_tokens += usage.cached_write_tokens;
-                summary.output_tokens += usage.output_tokens;
-                summary.reasoning_tokens += usage.reasoning_tokens;
-                summary.cost_usd += usage.cost_usd.unwrap_or(0.0);
+                summary.accumulate(usage);
             }
         }
         Ok(summary)
+    }
+
+    async fn query_traces(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+        kind_prefix: Option<&str>,
+        limit: usize,
+    ) -> kernel::Result<Vec<TraceRecord>> {
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(entries
+            .iter()
+            .filter_map(|e| match e {
+                TelemetryEntry::Trace {
+                    kind,
+                    payload,
+                    created_at,
+                } if *created_at >= start_ms
+                    && *created_at <= end_ms
+                    && kind_prefix.is_none_or(|pfx| kind.starts_with(pfx)) =>
+                {
+                    Some(TraceRecord {
+                        created_at: *created_at,
+                        kind: kind.clone(),
+                        payload: payload.clone(),
+                    })
+                }
+                _ => None,
+            })
+            .take(limit)
+            .collect())
+    }
+
+    async fn flush(&self) -> kernel::Result<()> {
+        self.flushes.fetch_add(1, Ordering::AcqRel);
+        Ok(())
     }
 }

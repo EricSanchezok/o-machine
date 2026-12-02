@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use kernel::store::BlobStore;
+use kernel::store::{BlobMeta, BlobStore};
 use kernel::worker::{Capability, CapabilityRegistry, InvokeContext};
 use kernel::{CancelToken, KernelError};
 use proto::capability::{CapabilitySpec, InterruptPolicy};
@@ -26,12 +26,20 @@ impl BlobStore for DummyBlobStore {
         Ok(BlobId::new("sha256:dummy")?)
     }
 
-    async fn get(&self, id: &str) -> kernel::Result<BlobData> {
-        Err(KernelError::BlobNotFound(BlobId::new(id)?))
+    async fn get(&self, id: &BlobId) -> kernel::Result<BlobData> {
+        Err(KernelError::BlobNotFound(id.clone()))
+    }
+
+    async fn head(&self, id: &BlobId) -> kernel::Result<BlobMeta> {
+        Err(KernelError::BlobNotFound(id.clone()))
     }
 
     async fn pin(&self, _ids: &[BlobId]) -> kernel::Result<()> {
         Ok(())
+    }
+
+    async fn sweep_expired(&self, _cutoff_ms: i64) -> kernel::Result<u64> {
+        Ok(0)
     }
 }
 

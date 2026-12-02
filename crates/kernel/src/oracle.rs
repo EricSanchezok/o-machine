@@ -11,10 +11,11 @@ use proto::capability::CapabilitySpec;
 use proto::event::{AssistantTurn, EventKind, Part};
 use proto::{Map, Value};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use crate::cancel::CancelToken;
 use crate::clock::Clock;
-use crate::error::{KernelError, Result};
+use crate::error::{KernelError, OracleErrorKind, Result};
 use crate::store::BlobStore;
 use crate::telemetry::{RuntimeMetrics, Telemetry, TelemetryEntry, Usage};
 
@@ -29,7 +30,7 @@ pub struct Context {
     pub items: Vec<EventKind>,
 }
 
-/// Capabilities and window budget of a concrete model endpoint.
+/// Capabilities and window budgets of a concrete model endpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelSpec {
     /// Concrete model identifier (e.g. `"claude-sonnet-4-5"`, `"gemini-2.5-pro"`).
@@ -38,8 +39,38 @@ pub struct ModelSpec {
     pub vendor: String,
     /// Supported multimodal MIME patterns (e.g. `"image/png"`, `"audio/*"`).
     pub supported_mimes: Vec<String>,
-    /// Maximum combined context window in tokens.
+    /// Maximum combined input + output context window in tokens.
     pub max_context_tokens: usize,
+    /// Maximum output tokens the model can emit in a single turn.
+    pub max_output_tokens: usize,
+}
+
+impl ModelSpec {
+    /// Checks whether `mime` (stripping optional `; charset=...` parameters) matches any pattern
+    /// in [`ModelSpec::supported_mimes`] (`"*/*"`, `"type/*"`, or exact `"type/subtype"`).
+    pub fn supports_mime(&self, mime: &str) -> bool {
+        let essence = mime.split(';').next().unwrap_or("").trim();
+        let Some((media_type, subtype)) = essence.split_once('/') else {
+            return false;
+        };
+        let media_type = media_type.trim();
+        let subtype = subtype.trim();
+        if media_type.is_empty() || subtype.is_empty() {
+            return false;
+        }
+
+        self.supported_mimes.iter().any(|pattern| {
+            let pat = pattern.split(';').next().unwrap_or("").trim();
+            if pat == "*/*" {
+                return true;
+            }
+            let Some((pat_type, pat_sub)) = pat.split_once('/') else {
+                return false;
+            };
+            pat_type.trim().eq_ignore_ascii_case(media_type)
+                && (pat_sub.trim() == "*" || pat_sub.trim().eq_ignore_ascii_case(subtype))
+        })
+    }
 }
 
 /// Fully borrowed single-step inference request avoiding `O(N²)` `Context` clones across multi-step loops.
@@ -57,7 +88,7 @@ pub struct InferRequest<'a> {
     pub max_tokens: Option<u32>,
     /// Optional reasoning effort hint (e.g. `"low"`, `"medium"`, `"high"`).
     pub reasoning_effort: Option<&'a str>,
-    /// Optional vendor-specific extension parameters.
+    /// Optional vendor-specific extension parameters (e.g. structured JSON output schema).
     pub extra: Option<&'a Map<String, Value>>,
 }
 
@@ -78,10 +109,13 @@ pub struct GenerateRequest<'a> {
     pub max_tokens: Option<u32>,
     /// Optional reasoning effort hint.
     pub reasoning_effort: Option<&'a str>,
+    /// Optional vendor-specific extension parameters (e.g. JSON schema `response_format`).
+    pub extra: Option<&'a Map<String, Value>>,
 }
 
 impl<'a> GenerateRequest<'a> {
     /// Convenience constructor for a plain `system` + single `user` text prompt.
+    #[must_use]
     pub fn prompt(
         caller: &'a str,
         model: &'a str,
@@ -104,7 +138,40 @@ impl<'a> GenerateRequest<'a> {
             temperature: None,
             max_tokens: None,
             reasoning_effort: None,
+            extra: None,
         }
+    }
+
+    /// Sets the sampling temperature override.
+    #[inline]
+    #[must_use]
+    pub const fn with_temperature(mut self, temperature: f32) -> Self {
+        self.temperature = Some(temperature);
+        self
+    }
+
+    /// Sets the maximum output token limit override.
+    #[inline]
+    #[must_use]
+    pub const fn with_max_tokens(mut self, max_tokens: u32) -> Self {
+        self.max_tokens = Some(max_tokens);
+        self
+    }
+
+    /// Sets the reasoning effort hint.
+    #[inline]
+    #[must_use]
+    pub const fn with_reasoning_effort(mut self, effort: &'a str) -> Self {
+        self.reasoning_effort = Some(effort);
+        self
+    }
+
+    /// Sets vendor-specific extension parameters (e.g. structured output JSON schema).
+    #[inline]
+    #[must_use]
+    pub const fn with_extra(mut self, extra: &'a Map<String, Value>) -> Self {
+        self.extra = Some(extra);
+        self
     }
 }
 
@@ -117,15 +184,49 @@ pub enum InferDelta<'a> {
     Reasoning(&'a str),
 }
 
+/// Normalized termination reason of a single [`Oracle::infer`] generation step.
+// Source: Anthropic Messages `stop_reason` & OpenTelemetry GenAI `finish_reasons` —
+// https://docs.anthropic.com/en/api/handling-stop-reasons
+// Derived: explicit `MaxTokens` vs `ToolCalls` distinction prevents executing truncated tool-call JSON.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FinishReason {
+    /// Natural completion (`"end_turn"` / `"stop"` / `STOP`).
+    #[default]
+    Stop,
+    /// Model paused generation to invoke one or more capabilities (`"tool_use"` / `"tool_calls"`).
+    ToolCalls,
+    /// Generation hit `max_tokens` / `max_output_tokens` ceiling (`"max_tokens"` / `"length"`).
+    MaxTokens,
+    /// Generation halted by safety or policy filters (`"refusal"` / `"content_filter"` / `SAFETY`).
+    ContentFilter,
+    /// Generation preempted cooperatively via [`CancelToken`].
+    Cancelled,
+}
+
 /// Converged outcome of a single `Oracle::infer` call (including preempted partial turns).
 #[derive(Debug, Clone, PartialEq)]
 pub struct InferOutcome {
-    /// Assembled assistant output (containing the emitted prefix when `interrupted == true`).
+    /// Assembled assistant output (containing the emitted prefix when `finish_reason == Cancelled`).
     pub turn: AssistantTurn,
-    /// Token, cost, and latency accounting for the actual model that served the call.
+    /// Token, cost, TTFT, and latency accounting for the actual model that served the call.
     pub usage: Usage,
-    /// `true` if `CancelToken` preempted generation before stream completion.
-    pub interrupted: bool,
+    /// Normalized reason generation stopped.
+    pub finish_reason: FinishReason,
+}
+
+impl InferOutcome {
+    /// Returns `true` when generation was cooperatively preempted via [`CancelToken`].
+    #[inline]
+    pub const fn is_cancelled(&self) -> bool {
+        matches!(self.finish_reason, FinishReason::Cancelled)
+    }
+
+    /// Returns `true` when generation hit the `max_tokens` ceiling before natural completion.
+    #[inline]
+    pub const fn is_truncated(&self) -> bool {
+        matches!(self.finish_reason, FinishReason::MaxTokens)
+    }
 }
 
 /// Unified multi-model routing, zero-copy streaming, and deterministic failover boundary.
@@ -149,7 +250,7 @@ pub trait Oracle: Send + Sync {
 }
 
 /// Internal metered invocation layer guaranteeing every LLM call across `kernel` records
-/// `TelemetryEntry::Usage` and updates `RuntimeMetrics`.
+/// `TelemetryEntry::Usage`, traces provider failures, and guards against truncated tool calls.
 #[derive(Clone)]
 pub(crate) struct InferCaller {
     clock: Arc<dyn Clock>,
@@ -176,7 +277,7 @@ impl InferCaller {
         }
     }
 
-    /// Executes one streaming inference step with guaranteed telemetry and metrics accounting.
+    /// Executes one streaming inference step with guaranteed telemetry, error tracing, and truncation safety.
     pub(crate) async fn infer_step(
         &self,
         caller: &str,
@@ -184,23 +285,65 @@ impl InferCaller {
         cancel: &CancelToken,
         on_delta: &(dyn for<'d> Fn(InferDelta<'d>) + Send + Sync),
     ) -> Result<InferOutcome> {
+        if req.context.items.is_empty() {
+            return Err(KernelError::InvalidArgument(
+                "inference context 'items' must not be empty".to_owned(),
+            ));
+        }
+
+        let requested_model = req.model;
         match self
             .oracle
             .infer(req, self.blobs.as_ref(), cancel, on_delta)
             .await
         {
             Ok(outcome) => {
+                let now_ms = self.clock.now_ms();
                 self.metrics.record_infer_usage(&outcome.usage);
                 self.telemetry.record(TelemetryEntry::Usage {
                     caller: caller.to_owned(),
                     usage: outcome.usage.clone(),
-                    created_at: self.clock.now_ms(),
+                    created_at: now_ms,
                 });
+
+                if outcome.is_truncated() && !outcome.turn.calls.is_empty() {
+                    self.metrics.inc_infer_errors();
+                    let err = KernelError::oracle(
+                        OracleErrorKind::InvalidRequest,
+                        format!(
+                            "model '{}' hit max_tokens while emitting {} capability call(s); refusing truncated arguments",
+                            outcome.usage.model,
+                            outcome.turn.calls.len()
+                        ),
+                    );
+                    self.telemetry.record(TelemetryEntry::Trace {
+                        kind: "oracle.truncated_tool_call".to_owned(),
+                        payload: json!({
+                            "caller": caller,
+                            "model": outcome.usage.model,
+                            "call_count": outcome.turn.calls.len(),
+                        }),
+                        created_at: now_ms,
+                    });
+                    return Err(err);
+                }
+
                 Ok(outcome)
             }
             Err(KernelError::Cancelled) => Err(KernelError::Cancelled),
             Err(err) => {
                 self.metrics.inc_infer_errors();
+                self.telemetry.record(TelemetryEntry::Trace {
+                    kind: "oracle.infer_error".to_owned(),
+                    payload: json!({
+                        "caller": caller,
+                        "model": requested_model,
+                        "code": err.code(),
+                        "retryable": err.is_retryable(),
+                        "message": err.to_string(),
+                    }),
+                    created_at: self.clock.now_ms(),
+                });
                 Err(err)
             }
         }
@@ -223,7 +366,7 @@ impl InferCaller {
             temperature: req.temperature,
             max_tokens: req.max_tokens,
             reasoning_effort: req.reasoning_effort,
-            extra: None,
+            extra: req.extra,
         };
         let noop_delta = |_: InferDelta<'_>| {};
         self.infer_step(req.caller, infer_req, cancel, &noop_delta)
@@ -237,8 +380,14 @@ impl InferCaller {
         cancel: &CancelToken,
     ) -> Result<String> {
         let outcome = self.generate(req, cancel).await?;
-        if outcome.interrupted || cancel.is_cancelled() {
+        if outcome.is_cancelled() || cancel.is_cancelled() {
             return Err(KernelError::Cancelled);
+        }
+        if outcome.finish_reason == FinishReason::ContentFilter {
+            return Err(KernelError::oracle(
+                OracleErrorKind::InvalidRequest,
+                "generation blocked by upstream content filter",
+            ));
         }
         let mut out = String::new();
         for part in outcome.turn.parts {

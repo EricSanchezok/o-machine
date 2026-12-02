@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use proto::capability::{CapabilityCall, CapabilitySpec, InterruptPolicy};
 use proto::event::{AssistantTurn, BlobData, Event, EventKind, Part, Source};
-use proto::{JobId, Value};
+use proto::{BlobId, JobId, Value};
 use serde_json::json;
 use tokio::sync::mpsc;
 
@@ -63,14 +63,13 @@ impl Capability for ReadBlobCapability {
     }
 
     async fn invoke(&self, args: Value, ctx: InvokeContext) -> Result<Vec<Part>> {
-        let id = args
+        let raw_id = args
             .get("id")
             .and_then(Value::as_str)
             .ok_or_else(|| KernelError::InvalidArgument("missing string field 'id'".to_owned()))?;
+        let id = BlobId::new(raw_id)?;
 
         let raw_offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0);
-        let offset = usize::try_from(raw_offset).unwrap_or(usize::MAX);
-
         let requested_limit = args
             .get("limit")
             .and_then(Value::as_u64)
@@ -78,23 +77,89 @@ impl Capability for ReadBlobCapability {
             .unwrap_or(self.max_slice_bytes);
         let limit = requested_limit.clamp(1, self.max_slice_bytes);
 
-        let blob = ctx.blobs.get(id).await?;
-        let total = blob.bytes.len();
-
-        if let Ok(text) = std::str::from_utf8(&blob.bytes) {
-            let start = text.floor_char_boundary(offset.min(total));
-            let end = text.floor_char_boundary(start.saturating_add(limit).min(total));
-            let slice = &text[start..end];
-            Ok(vec![Part::text(format!(
-                "[blob {id} utf8 bytes {start}..{end} of {total}]\n{slice}"
-            ))])
-        } else {
-            Ok(vec![Part::text(format!(
-                "[binary blob id={id} mime={} total_bytes={total}]",
-                blob.mime
-            ))])
+        let meta = ctx.blobs.head(&id).await?;
+        if is_known_binary_mime(&meta.mime) {
+            return Ok(vec![Part::text(format!(
+                "[binary blob id={id} mime={} total_bytes={}]",
+                meta.mime, meta.size_bytes
+            ))]);
         }
+
+        read_utf8_blob_slice(
+            ctx.blobs.as_ref(),
+            &id,
+            meta.size_bytes,
+            &meta.mime,
+            raw_offset,
+            limit,
+        )
+        .await
     }
+}
+
+fn is_known_binary_mime(mime: &str) -> bool {
+    let essence = mime.split(';').next().unwrap_or("").trim();
+    let lower = essence.to_ascii_lowercase();
+    lower.starts_with("image/")
+        || lower.starts_with("audio/")
+        || lower.starts_with("video/")
+        || matches!(
+            lower.as_str(),
+            "application/pdf"
+                | "application/octet-stream"
+                | "application/zip"
+                | "application/gzip"
+                | "application/wasm"
+        )
+}
+
+async fn read_utf8_blob_slice(
+    blobs: &dyn BlobStore,
+    id: &BlobId,
+    total_bytes: u64,
+    mime: &str,
+    raw_offset: u64,
+    limit: usize,
+) -> Result<Vec<Part>> {
+    let clamped_offset = raw_offset.min(total_bytes);
+    let fetch_start = clamped_offset.saturating_sub(3);
+    let backtrack = usize::try_from(clamped_offset - fetch_start).unwrap_or(0);
+    let fetch_len = backtrack.saturating_add(limit).saturating_add(4);
+
+    let window = blobs.get_range(id, fetch_start, fetch_len).await?;
+    let mut rel_start = backtrack.min(window.len());
+    while rel_start > 0 && (window[rel_start] & 0b1100_0000) == 0b1000_0000 {
+        rel_start -= 1;
+    }
+
+    let candidate = &window[rel_start..];
+    let valid_str = match std::str::from_utf8(candidate) {
+        Ok(s) => s,
+        Err(err) if err.error_len().is_none() => {
+            match std::str::from_utf8(&candidate[..err.valid_up_to()]) {
+                Ok(prefix) => prefix,
+                Err(_) => {
+                    return Ok(vec![Part::text(format!(
+                        "[binary blob id={id} mime={mime} total_bytes={total_bytes}]"
+                    ))]);
+                }
+            }
+        }
+        Err(_) => {
+            return Ok(vec![Part::text(format!(
+                "[binary blob id={id} mime={mime} total_bytes={total_bytes}]"
+            ))]);
+        }
+    };
+
+    let slice_len = valid_str.floor_char_boundary(limit.min(valid_str.len()));
+    let slice = &valid_str[..slice_len];
+    let abs_start = fetch_start.saturating_add(u64::try_from(rel_start).unwrap_or(0));
+    let abs_end = abs_start.saturating_add(u64::try_from(slice_len).unwrap_or(0));
+
+    Ok(vec![Part::text(format!(
+        "[blob {id} utf8 bytes {abs_start}..{abs_end} of {total_bytes}]\n{slice}"
+    ))])
 }
 
 /// Offloads any `Part::Text` exceeding `max_inline_bytes` into ephemeral [`BlobStore`] storage,
@@ -260,7 +325,7 @@ pub(crate) async fn execute_turn(
 
         (params.on_usage)(&outcome.usage);
 
-        if outcome.interrupted || cancel.is_cancelled() {
+        if outcome.is_cancelled() || cancel.is_cancelled() {
             if outcome.turn.parts.is_empty() && outcome.turn.reasoning.is_empty() {
                 return Ok(TurnOutcome::Interrupted {
                     partial_event: None,

@@ -8,7 +8,9 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use kernel::oracle::{Context, InferDelta, InferOutcome, InferRequest, ModelSpec, Oracle};
+use kernel::oracle::{
+    Context, FinishReason, InferDelta, InferOutcome, InferRequest, ModelSpec, Oracle,
+};
 use kernel::store::BlobStore;
 use kernel::telemetry::Usage;
 use kernel::{CancelToken, KernelError, OracleErrorKind};
@@ -34,7 +36,20 @@ pub(crate) enum ScriptedStep {
         release: Arc<Notify>,
         turn: AssistantTurn,
     },
+    Outcome {
+        turn: AssistantTurn,
+        output_tokens: u64,
+        finish_reason: FinishReason,
+    },
     Fail(KernelError),
+}
+
+fn natural_finish_reason(turn: &AssistantTurn) -> FinishReason {
+    if turn.calls.is_empty() {
+        FinishReason::Stop
+    } else {
+        FinishReason::ToolCalls
+    }
 }
 
 impl ScriptedStep {
@@ -54,10 +69,11 @@ impl ScriptedStep {
                 for chunk in &text_chunks {
                     on_delta(InferDelta::Text(chunk));
                 }
+                let finish_reason = natural_finish_reason(&turn);
                 Ok(InferOutcome {
                     turn,
                     usage: sample_usage(model, output_tokens),
-                    interrupted: false,
+                    finish_reason,
                 })
             }
             Self::Dynamic(builder) => {
@@ -67,10 +83,11 @@ impl ScriptedStep {
                         on_delta(InferDelta::Text(text));
                     }
                 }
+                let finish_reason = natural_finish_reason(&turn);
                 Ok(InferOutcome {
                     turn,
                     usage: sample_usage(model, 32),
-                    interrupted: false,
+                    finish_reason,
                 })
             }
             Self::WaitUntilPreempted {
@@ -102,7 +119,7 @@ impl ScriptedStep {
                         calls: uncommitted_calls,
                     },
                     usage: sample_usage(model, output_tokens),
-                    interrupted: true,
+                    finish_reason: FinishReason::Cancelled,
                 })
             }
             Self::Gated { release, turn } => {
@@ -113,12 +130,22 @@ impl ScriptedStep {
                 {
                     return Err(KernelError::Cancelled);
                 }
+                let finish_reason = natural_finish_reason(&turn);
                 Ok(InferOutcome {
                     turn,
                     usage: sample_usage(model, 24),
-                    interrupted: false,
+                    finish_reason,
                 })
             }
+            Self::Outcome {
+                turn,
+                output_tokens,
+                finish_reason,
+            } => Ok(InferOutcome {
+                turn,
+                usage: sample_usage(model, output_tokens),
+                finish_reason,
+            }),
             Self::Fail(err) => Err(err),
         }
     }
@@ -134,6 +161,7 @@ fn sample_usage(model: &str, output_tokens: u64) -> Usage {
         output_tokens,
         reasoning_tokens: 10,
         cost_usd: Some(0.002),
+        ttft_ms: Some(4),
         latency_ms: 12,
     }
 }
@@ -162,6 +190,7 @@ impl Oracle for ScriptedOracle {
             vendor: "test-vendor".to_owned(),
             supported_mimes: vec!["image/*".to_owned(), "text/*".to_owned()],
             max_context_tokens: 200_000,
+            max_output_tokens: 16_384,
         })
     }
 
@@ -171,6 +200,7 @@ impl Oracle for ScriptedOracle {
             vendor: "test-vendor".to_owned(),
             supported_mimes: vec!["image/*".to_owned()],
             max_context_tokens: 200_000,
+            max_output_tokens: 16_384,
         }]
     }
 

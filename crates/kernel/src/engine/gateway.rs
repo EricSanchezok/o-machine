@@ -542,7 +542,7 @@ impl Gateway {
     }
 
     /// Downloads a raw binary [`BlobData`] asset over the Control Plane.
-    pub async fn download_blob(&self, token: &str, id: &str) -> Result<BlobData> {
+    pub async fn download_blob(&self, token: &str, id: &BlobId) -> Result<BlobData> {
         self.require_control(token)?;
         self.blobs.get(id).await
     }
@@ -589,6 +589,12 @@ impl Gateway {
             })),
             "metrics.series" => self.control_metrics_series(&payload).await,
             "usage.summary" => self.control_usage_summary(&payload).await,
+            "trace.list" => self.control_trace_list(&payload).await,
+            "blob.head" => {
+                let id = BlobId::new(required_str(&payload, "id")?)?;
+                let meta = self.blobs.head(&id).await?;
+                Ok(json!({ "blob": meta }))
+            }
             "state.get" => {
                 let key = required_str(&payload, "key")?;
                 let value = self.state.get(key).await?;
@@ -602,6 +608,16 @@ impl Gateway {
                     .ok_or_else(|| KernelError::InvalidArgument("missing 'value'".to_owned()))?;
                 self.state.set(key, value).await?;
                 Ok(json!({ "updated": key }))
+            }
+            "state.cas" => {
+                let key = required_str(&payload, "key")?;
+                let expected = payload.get("expected");
+                let next = payload
+                    .get("next")
+                    .cloned()
+                    .ok_or_else(|| KernelError::InvalidArgument("missing 'next'".to_owned()))?;
+                let applied = self.state.compare_and_set(key, expected, next).await?;
+                Ok(json!({ "key": key, "applied": applied }))
             }
             "state.delete" => {
                 let key = required_str(&payload, "key")?;
@@ -676,6 +692,26 @@ impl Gateway {
             .summarize_usage(start_ms, end_ms, caller_prefix)
             .await?;
         Ok(json!({ "summary": summary }))
+    }
+
+    async fn control_trace_list(&self, payload: &Value) -> Result<Value> {
+        let start_ms = payload.get("start_ms").and_then(Value::as_i64).unwrap_or(0);
+        let end_ms = payload
+            .get("end_ms")
+            .and_then(Value::as_i64)
+            .unwrap_or(i64::MAX);
+        let kind_prefix = payload.get("kind_prefix").and_then(Value::as_str);
+        let limit = payload
+            .get("limit")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(100)
+            .clamp(1, 1_000);
+        let traces = self
+            .telemetry
+            .query_traces(start_ms, end_ms, kind_prefix, limit)
+            .await?;
+        Ok(json!({ "traces": traces }))
     }
 
     async fn control_job_events(&self, payload: &Value) -> Result<Value> {

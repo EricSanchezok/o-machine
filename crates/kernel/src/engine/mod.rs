@@ -162,6 +162,8 @@ pub struct KernelConfig {
     /// Interval between automatic `TelemetryEntry::Metrics` time-series samples in [`Kernel::run`]
     /// (`Duration::from_secs(30)` default; `Duration::ZERO` disables automatic background sampling).
     pub metrics_sample_interval: Duration,
+    /// Retention horizon for unpinned ephemeral blobs (`72 hours` default) before [`Kernel::sweep_expired_blobs`].
+    pub ephemeral_blob_ttl: Duration,
     /// Background `WorkerPool` configuration and guardrails.
     pub worker: WorkerConfig,
 }
@@ -175,6 +177,7 @@ impl Default for KernelConfig {
             session_buffer_capacity: 128,
             max_sync_batch: 256,
             metrics_sample_interval: Duration::from_secs(30),
+            ephemeral_blob_ttl: Duration::from_hours(72),
             worker: WorkerConfig::default(),
         }
     }
@@ -404,6 +407,14 @@ impl Kernel {
         });
     }
 
+    /// Garbage-collects unpinned ephemeral blobs older than `config.ephemeral_blob_ttl`
+    /// relative to `self.clock.now_ms()`, returning the count of removed blobs.
+    pub async fn sweep_expired_blobs(&self) -> Result<u64> {
+        let ttl_ms = i64::try_from(self.config.ephemeral_blob_ttl.as_millis()).unwrap_or(i64::MAX);
+        let cutoff_ms = self.clock.now_ms().saturating_sub(ttl_ms);
+        self.blobs.sweep_expired(cutoff_ms).await
+    }
+
     /// Initiates cooperative shutdown of the Foreground loop, background sampler, and all active jobs.
     pub fn shutdown(&self) {
         self.shutdown.cancel();
@@ -580,7 +591,8 @@ impl Kernel {
         };
 
         let (res, ()) = tokio::join!(foreground_loop, self.run_metrics_sampler());
-        res
+        let flush_res = self.telemetry.flush().await;
+        res.and(flush_res)
     }
 }
 

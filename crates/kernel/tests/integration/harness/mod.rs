@@ -38,7 +38,7 @@ pub(crate) struct TestHarness {
 impl TestHarness {
     pub(crate) fn with_config(config: KernelConfig) -> Self {
         let clock = Arc::new(ManualClock::new(1_700_000_000_000));
-        let blobs = Arc::new(TestBlobStore::default());
+        let blobs = Arc::new(TestBlobStore::new(Arc::clone(&clock) as Arc<dyn Clock>));
         let events = Arc::new(TestEventStore::new(
             Arc::clone(&blobs),
             Arc::clone(&clock) as Arc<dyn Clock>,

@@ -8,9 +8,9 @@ use std::collections::BTreeSet;
 
 use async_trait::async_trait;
 use proto::event::{BlobData, Event, EventKind, Part, Source};
-use proto::{BlobId, JobId, Value};
-use serde::Serialize;
+use proto::{BlobId, Bytes, JobId, Value};
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 use crate::error::{KernelError, Result, StoreErrorKind};
 
@@ -133,6 +133,19 @@ pub trait StateStore: Send + Sync {
     /// Inserts or overwrites `key` with `value`.
     async fn set(&self, key: &str, value: Value) -> Result<()>;
 
+    /// Atomically writes `next` iff the stored value at `key` structurally equals `expected`
+    /// (`expected = None` inserts only when `key` is absent; `Some(prev)` updates only when unchanged).
+    ///
+    /// Implementations compare JSON values structurally (ignoring formatting whitespace and key order,
+    /// matching `serde_json::Value` and PostgreSQL `JSONB` equality). Returns `Ok(true)` if `next` was
+    /// written, or `Ok(false)` if the current value did not match `expected`.
+    async fn compare_and_set(
+        &self,
+        key: &str,
+        expected: Option<&Value>,
+        next: Value,
+    ) -> Result<bool>;
+
     /// Deletes `key` (idempotent no-op if absent).
     async fn delete(&self, key: &str) -> Result<()>;
 
@@ -164,19 +177,85 @@ impl dyn StateStore + '_ {
         })?;
         self.set(key, raw).await
     }
+
+    /// Atomically serializes and writes `next` iff the current JSON value at `key` equals `expected`.
+    pub async fn compare_and_set_typed<T: Serialize + Sync>(
+        &self,
+        key: &str,
+        expected: Option<&T>,
+        next: &T,
+    ) -> Result<bool> {
+        let expected_raw = match expected {
+            Some(val) => Some(serde_json::to_value(val).map_err(|e| {
+                KernelError::store(
+                    StoreErrorKind::Serialization,
+                    format!("serialize expected state key '{key}': {e}"),
+                )
+            })?),
+            None => None,
+        };
+        let next_raw = serde_json::to_value(next).map_err(|e| {
+            KernelError::store(
+                StoreErrorKind::Serialization,
+                format!("serialize next state key '{key}': {e}"),
+            )
+        })?;
+        self.compare_and_set(key, expected_raw.as_ref(), next_raw)
+            .await
+    }
+}
+
+/// Lightweight binary asset descriptor returned by [`BlobStore::head`] without loading payload bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobMeta {
+    /// Content-addressed blob identifier.
+    pub id: BlobId,
+    /// Media type (e.g. `"image/png"`, `"text/plain; charset=utf-8"`).
+    pub mime: String,
+    /// Optional original filename or label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Total byte length of the stored binary payload.
+    pub size_bytes: u64,
+    /// `true` once permanently anchored via [`BlobStore::pin`]; `false` while governed by ephemeral TTL.
+    pub pinned: bool,
 }
 
 /// Content-addressed multimodal asset and offloaded tool-output store boundary.
+// Source: containerd Content Store GC & Lease Grace Periods — https://github.com/containerd/containerd/blob/main/docs/garbage-collection.md
+// Derived: refreshing ephemeral touch timestamps on deduplicated `put` + cutoff-based `sweep_expired`
+// prevents TOCTOU races between concurrent blob upload/dedup and `pin`-before-`append`.
 #[async_trait]
 pub trait BlobStore: Send + Sync {
-    /// Stores binary data (deduplicating by SHA-256 and defaulting to ephemeral TTL state).
+    /// Stores binary data deduplicated by content digest, defaulting to ephemeral TTL state.
+    ///
+    /// Even when deduplicating an already-stored unpinned digest, implementations MUST refresh its
+    /// last-touched timestamp so a concurrent [`BlobStore::sweep_expired`] cannot collect a freshly
+    /// uploaded blob in the window before [`BlobStore::pin`].
     async fn put(&self, data: BlobData) -> Result<BlobId>;
 
-    /// Retrieves binary data by [`BlobId`] string slice.
-    async fn get(&self, id: &str) -> Result<BlobData>;
+    /// Retrieves full binary payload and metadata by [`BlobId`].
+    async fn get(&self, id: &BlobId) -> Result<BlobData>;
+
+    /// Inspects blob metadata and byte length without loading payload bytes into memory.
+    async fn head(&self, id: &BlobId) -> Result<BlobMeta>;
+
+    /// Reads up to `limit` bytes starting at `offset` without loading the full blob into RAM
+    /// (disk/object backends override with positional `pread` or HTTP `Range` requests).
+    async fn get_range(&self, id: &BlobId, offset: u64, limit: usize) -> Result<Bytes> {
+        let blob = self.get(id).await?;
+        let total = blob.bytes.len();
+        let start = usize::try_from(offset).unwrap_or(usize::MAX).min(total);
+        let end = start.saturating_add(limit).min(total);
+        Ok(blob.bytes.slice(start..end))
+    }
 
     /// Promotes the given [`BlobId`]s from ephemeral TTL state to permanent retention.
     async fn pin(&self, ids: &[BlobId]) -> Result<()>;
+
+    /// Garbage-collects unpinned ephemeral blobs whose last-touched timestamp is strictly older
+    /// than `cutoff_ms`, returning the count of removed blobs.
+    async fn sweep_expired(&self, cutoff_ms: i64) -> Result<u64>;
 }
 
 /// Collects unique [`BlobId`]s referenced anywhere inside `kind` in deterministic sorted order.

@@ -12,4 +12,6 @@ mod cancel;
 mod clock;
 mod error;
 mod lease;
+mod oracle;
 mod queue;
+mod telemetry;
