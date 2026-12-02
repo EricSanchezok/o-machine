@@ -10,6 +10,7 @@ pub(crate) type TestResult = Result<(), Box<dyn Error>>;
 
 mod cancel;
 mod clock;
+mod context;
 mod error;
 mod guard;
 mod lease;

@@ -2,9 +2,10 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Thread-safe 4-level priority `InterruptQueue` with active-turn preemption and same-source coalescing.
+//! Bounded 4-level priority `InterruptQueue` with active-turn preemption, same-source coalescing,
+//! same-source `JobFinished` piggybacking, and cancelled-input tracking.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use proto::SourceId;
@@ -16,6 +17,9 @@ use crate::cancel::CancelToken;
 use crate::error::{KernelError, Result};
 use crate::telemetry::RuntimeMetrics;
 use crate::worker::{Job, JobOutcome};
+
+const DEFAULT_MAX_QUEUE_DEPTH: usize = 1024;
+const MAX_CANCELLED_INPUT_RING: usize = 512;
 
 /// Four-tier scheduling priority (`Urgent` triggers active-turn preemption).
 #[derive(Debug, Ord, PartialOrd, Eq, PartialEq, Clone, Copy, Hash, Serialize, Deserialize)]
@@ -58,13 +62,30 @@ impl Interrupt {
     }
 }
 
-#[derive(Default)]
 struct QueueBuckets {
     urgent: VecDeque<Interrupt>,
     high: VecDeque<Interrupt>,
     normal: VecDeque<Interrupt>,
     low: VecDeque<Interrupt>,
     active_turn: Option<ActiveTurn>,
+    cancelled_ring: VecDeque<u64>,
+    cancelled_set: BTreeSet<u64>,
+    cancelled_snapshot: Arc<[u64]>,
+}
+
+impl Default for QueueBuckets {
+    fn default() -> Self {
+        Self {
+            urgent: VecDeque::new(),
+            high: VecDeque::new(),
+            normal: VecDeque::new(),
+            low: VecDeque::new(),
+            active_turn: None,
+            cancelled_ring: VecDeque::new(),
+            cancelled_set: BTreeSet::new(),
+            cancelled_snapshot: Arc::from([]),
+        }
+    }
 }
 
 struct ActiveTurn {
@@ -99,21 +120,70 @@ impl QueueBuckets {
             .or_else(|| self.low.front())
     }
 
+    fn record_cancelled_ids(&mut self, ids: &[u64]) {
+        let mut changed = false;
+        for &id in ids {
+            if self.cancelled_set.insert(id) {
+                self.cancelled_ring.push_back(id);
+                changed = true;
+                while self.cancelled_ring.len() > MAX_CANCELLED_INPUT_RING {
+                    if let Some(evicted) = self.cancelled_ring.pop_front() {
+                        self.cancelled_set.remove(&evicted);
+                    }
+                }
+            }
+        }
+        if changed {
+            let sorted: Vec<u64> = self.cancelled_set.iter().copied().collect();
+            self.cancelled_snapshot = Arc::from(sorted);
+        }
+    }
+
     fn purge_source_inputs(&mut self, target: &SourceId) -> usize {
-        let mut removed = 0;
+        let mut purged_ids = Vec::new();
         for bucket in [
             &mut self.urgent,
             &mut self.high,
             &mut self.normal,
             &mut self.low,
         ] {
-            let before = bucket.len();
-            bucket.retain(|item| {
-                !matches!(&item.kind, InterruptKind::Input(ev) if ev.source.as_ref().map(|s| &s.id) == Some(target))
+            bucket.retain(|item| match &item.kind {
+                InterruptKind::Input(ev) if ev.source.as_ref().map(|s| &s.id) == Some(target) => {
+                    purged_ids.push(ev.id);
+                    false
+                }
+                _ => true,
             });
-            removed += before - bucket.len();
         }
-        removed
+        if !purged_ids.is_empty() {
+            self.record_cancelled_ids(&purged_ids);
+        }
+        purged_ids.len()
+    }
+
+    fn drain_matching_job_completions(&mut self, src_id: &SourceId, out: &mut Vec<Interrupt>) {
+        for bucket in [
+            &mut self.urgent,
+            &mut self.high,
+            &mut self.normal,
+            &mut self.low,
+        ] {
+            let mut idx = 0;
+            while idx < bucket.len() {
+                let matches_source = matches!(
+                    &bucket[idx].kind,
+                    InterruptKind::JobFinished { job, .. }
+                        if job.source.as_ref().is_none_or(|s| &s.id == src_id)
+                );
+                if matches_source {
+                    if let Some(item) = bucket.remove(idx) {
+                        out.push(item);
+                    }
+                } else {
+                    idx += 1;
+                }
+            }
+        }
     }
 
     fn total_len(&self) -> usize {
@@ -144,13 +214,15 @@ struct InterruptQueueInner {
     buckets: Mutex<QueueBuckets>,
     notify: Notify,
     metrics: Arc<RuntimeMetrics>,
+    max_depth: usize,
     next_turn_seq: std::sync::atomic::AtomicU64,
 }
 
 /// Concurrent four-level priority queue driving the Foreground main loop.
 ///
-/// Coalesces consecutive queued `Input`s from the same `SourceId` while isolating distinct
-/// `SourceId`s into separate turns so `ServerFrame::Stream` always has a single target.
+/// Coalesces consecutive queued `Input`s from the same `SourceId` (and piggybacks ready
+/// `JobFinished` notifications for that `SourceId`) while isolating distinct `SourceId`s into
+/// separate turns so `ServerFrame::Stream` always has a single target.
 #[derive(Clone)]
 pub struct InterruptQueue {
     inner: Arc<InterruptQueueInner>,
@@ -160,6 +232,7 @@ impl std::fmt::Debug for InterruptQueue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("InterruptQueue")
             .field("queued", &self.len())
+            .field("max_depth", &self.inner.max_depth)
             .finish_non_exhaustive()
     }
 }
@@ -171,18 +244,24 @@ impl Default for InterruptQueue {
 }
 
 impl InterruptQueue {
-    /// Creates an empty [`InterruptQueue`] with standalone metrics.
+    /// Creates an empty [`InterruptQueue`] with default capacity (`1024`) and standalone metrics.
     pub fn new() -> Self {
-        Self::with_metrics(Arc::new(RuntimeMetrics::new()))
+        Self::with_capacity_and_metrics(DEFAULT_MAX_QUEUE_DEPTH, Arc::new(RuntimeMetrics::new()))
     }
 
     /// Creates an empty [`InterruptQueue`] reporting queue depth and preemptions into `metrics`.
     pub fn with_metrics(metrics: Arc<RuntimeMetrics>) -> Self {
+        Self::with_capacity_and_metrics(DEFAULT_MAX_QUEUE_DEPTH, metrics)
+    }
+
+    /// Creates an empty [`InterruptQueue`] bounded at `max_depth` for external input backpressure.
+    pub fn with_capacity_and_metrics(max_depth: usize, metrics: Arc<RuntimeMetrics>) -> Self {
         Self {
             inner: Arc::new(InterruptQueueInner {
                 buckets: Mutex::new(QueueBuckets::default()),
                 notify: Notify::new(),
                 metrics,
+                max_depth: max_depth.max(1),
                 next_turn_seq: std::sync::atomic::AtomicU64::new(1),
             }),
         }
@@ -200,6 +279,41 @@ impl InterruptQueue {
     /// Returns `true` when all priority buckets are empty.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Maximum queued external interrupts before [`Gateway::submit_trigger`](super::Gateway::submit_trigger) applies backpressure.
+    pub fn max_depth(&self) -> usize {
+        self.inner.max_depth
+    }
+
+    /// Returns `true` when queued interrupts have reached or exceeded [`InterruptQueue::max_depth`].
+    pub fn is_saturated(&self) -> bool {
+        self.len() >= self.inner.max_depth
+    }
+
+    /// Returns a sorted `O(1)` snapshot of recent main-timeline `User` event IDs that were
+    /// explicitly cancelled before producing any assistant reply.
+    pub fn cancelled_input_ids(&self) -> Arc<[u64]> {
+        Arc::clone(
+            &self
+                .inner
+                .buckets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .cancelled_snapshot,
+        )
+    }
+
+    /// Marks `ids` as cancelled-before-output so future context projections skip ghost prompts.
+    pub(crate) fn mark_inputs_cancelled(&self, ids: &[u64]) {
+        if ids.is_empty() {
+            return;
+        }
+        self.inner
+            .buckets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record_cancelled_ids(ids);
     }
 
     /// Enqueues an [`Interrupt`], triggering immediate active-turn preemption when required.
@@ -248,8 +362,7 @@ impl InterruptQueue {
     }
 
     /// Atomically pops the highest-priority coalesced interrupt batch and activates its
-    /// Foreground preemption token under the same lock, eliminating any race window between
-    /// dequeueing a batch and registering active-turn cancellation.
+    /// Foreground preemption token under the same lock.
     pub(crate) async fn begin_turn(
         &self,
         shutdown: &CancelToken,
@@ -354,6 +467,7 @@ impl InterruptQueue {
                     break;
                 }
             }
+            state.drain_matching_job_completions(&src_id, &mut batch);
         }
         Some(batch)
     }

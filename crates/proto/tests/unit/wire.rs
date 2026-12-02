@@ -48,6 +48,32 @@ fn data_plane_frames_round_trip_deterministically() -> TestResult {
         })
     );
 
+    let stream_err = ServerFrame::Stream {
+        turn_id: 7,
+        frame: StreamFrame::Error {
+            code: "oracle_rate_limited".to_owned(),
+            message: "429 Too Many Requests".to_owned(),
+            retryable: true,
+        },
+    };
+    assert_eq!(
+        serde_json::to_value(&stream_err)?,
+        json!({
+            "type": "stream",
+            "turn_id": 7,
+            "frame": {
+                "type": "error",
+                "code": "oracle_rate_limited",
+                "message": "429 Too Many Requests",
+                "retryable": true
+            }
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<ServerFrame>(serde_json::to_value(&stream_err)?)?,
+        stream_err
+    );
+
     let stream_end_uncommitted = ServerFrame::Stream {
         turn_id: 7,
         frame: StreamFrame::End { event_id: None },

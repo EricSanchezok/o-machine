@@ -4,14 +4,20 @@
 
 //! Capability execution, lexicographical `Resource` leases, long-horizon guardrails, and `WorkerPool`.
 
-pub(crate) mod guard;
+mod guard;
+mod job;
 mod lease;
-pub(crate) mod offload;
-pub(crate) mod pool;
+mod offload;
+mod pool;
 mod registry;
-pub(crate) mod turn;
+mod turn;
 
 pub use guard::{Heartbeat, JobBudget};
+pub use job::{Job, JobKind, JobOutcome, WorkerConfig};
 pub use lease::Resource;
-pub use pool::{Job, JobKind, JobOutcome, WorkerConfig, WorkerPool};
+pub use pool::WorkerPool;
 pub use registry::{Capability, CapabilityRegistry, CapabilitySession, InvokeContext};
+
+pub(crate) use offload::ReadBlobCapability;
+pub(crate) use pool::{JobFinishCallback, WorkerPoolInit};
+pub(crate) use turn::{TurnOutcome, TurnParams, execute_turn};

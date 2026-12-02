@@ -4,10 +4,14 @@
 
 //! `InterruptQueue` priority ordering, same-`SourceId` coalescing, cross-`SourceId` isolation, and shutdown wakeup.
 
+use std::sync::Arc;
+
 use kernel::engine::{Interrupt, InterruptKind, InterruptQueue, Priority};
+use kernel::telemetry::RuntimeMetrics;
+use kernel::worker::{Job, JobKind, JobOutcome};
 use kernel::{CancelToken, KernelError};
-use proto::SourceId;
 use proto::event::{Event, EventKind, Part, Source};
+use proto::{JobId, SourceId};
 
 use crate::TestResult;
 
@@ -69,5 +73,89 @@ async fn coalesces_same_source_orders_priorities_and_wakes_on_shutdown() -> Test
 
     shutdown.cancel();
     assert_eq!(q.pop_batch(&shutdown).await, Err(KernelError::ShuttingDown));
+    Ok(())
+}
+
+#[tokio::test]
+async fn purged_inputs_record_cancelled_ids_and_same_source_completions_piggyback() -> TestResult {
+    let q = InterruptQueue::with_capacity_and_metrics(2, Arc::new(RuntimeMetrics::new()));
+    assert_eq!(q.max_depth(), 2);
+
+    q.push(Interrupt {
+        priority: Priority::Urgent,
+        kind: InterruptKind::Input(sample_input(10, "cli:a", "discard me")?),
+    });
+    q.push(Interrupt {
+        priority: Priority::Urgent,
+        kind: InterruptKind::Cancel {
+            source_id: SourceId::new("cli:a")?,
+        },
+    });
+    assert!(q.is_empty());
+    assert_eq!(q.cancelled_input_ids().as_ref(), &[10]);
+
+    let job_a = Job {
+        id: JobId::new("job_a")?,
+        kind: JobKind::SubTask {
+            goal: "compile".to_owned(),
+            model: None,
+            budget: None,
+        },
+        source: Some(Source::new(SourceId::new("cli:a")?, "cli")),
+        target: None,
+        summary: "compile".to_owned(),
+    };
+    let job_b = Job {
+        id: JobId::new("job_b")?,
+        kind: JobKind::SubTask {
+            goal: "other".to_owned(),
+            model: None,
+            budget: None,
+        },
+        source: Some(Source::new(SourceId::new("feishu:b")?, "im")),
+        target: None,
+        summary: "other".to_owned(),
+    };
+
+    q.push(Interrupt {
+        priority: Priority::Normal,
+        kind: InterruptKind::JobFinished {
+            job: job_a,
+            outcome: JobOutcome::Completed {
+                summary: "ok".to_owned(),
+                artifacts: Vec::new(),
+            },
+        },
+    });
+    q.push(Interrupt {
+        priority: Priority::Normal,
+        kind: InterruptKind::JobFinished {
+            job: job_b,
+            outcome: JobOutcome::Completed {
+                summary: "ok_b".to_owned(),
+                artifacts: Vec::new(),
+            },
+        },
+    });
+    assert!(q.is_saturated());
+
+    q.push(Interrupt {
+        priority: Priority::Urgent,
+        kind: InterruptKind::Input(sample_input(11, "cli:a", "is it done?")?),
+    });
+
+    let shutdown = CancelToken::new();
+    let batch_a = q.pop_batch(&shutdown).await?;
+    assert_eq!(batch_a.len(), 2);
+    assert!(matches!(&batch_a[0].kind, InterruptKind::Input(ev) if ev.id == 11));
+    assert!(
+        matches!(&batch_a[1].kind, InterruptKind::JobFinished { job, .. } if job.id.as_str() == "job_a")
+    );
+
+    let batch_b = q.pop_batch(&shutdown).await?;
+    assert_eq!(batch_b.len(), 1);
+    assert!(
+        matches!(&batch_b[0].kind, InterruptKind::JobFinished { job, .. } if job.id.as_str() == "job_b")
+    );
     Ok(())
 }

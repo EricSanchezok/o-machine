@@ -5,10 +5,15 @@
 //! `Gateway` token plane authorization, anti-spoofing, idempotent `ClientFrame::Send`,
 //! strict pin-before-append ordering, and proactive cross-channel `send`.
 
-use kernel::engine::{DataSession, TokenPolicy};
-use kernel::{KernelConfig, KernelError};
+use std::sync::Arc;
+
+use kernel::engine::{DataSession, Gateway, Priority, TokenPolicy};
+use kernel::oracle::Oracle;
+use kernel::store::{BlobStore, EventStore, StateStore};
+use kernel::telemetry::Telemetry;
+use kernel::{Clock, Kernel, KernelConfig, KernelError, StoreErrorKind};
 use proto::event::{BlobData, Part, Source};
-use proto::wire::{ClientFrame, ControlRequest, ServerFrame};
+use proto::wire::{ClientFrame, ControlRequest, ServerFrame, StreamFrame};
 use proto::{Bytes, SourceId};
 use serde_json::json;
 
@@ -200,5 +205,189 @@ async fn control_plane_returns_structured_error_codes_and_retryability() -> Test
     assert!(!bad_op_resp.ok);
     assert_eq!(bad_op_resp.payload["code"], json!("invalid_argument"));
     assert_eq!(bad_op_resp.payload["retryable"], json!(false));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sha256_tokens_persist_without_plaintext_and_recover_across_restart() -> TestResult {
+    let h = TestHarness::with_config(KernelConfig::default());
+    let admin_id = SourceId::new("cli:admin")?;
+    h.kernel
+        .gateway
+        .set_token("tok-admin", TokenPolicy::full(admin_id));
+
+    // Official NIST FIPS 180-4 SHA-256 test vectors ("abc" and 448-bit multi-block message).
+    for (id, raw, hex) in [
+        (
+            "nist-abc",
+            "abc",
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        ),
+        (
+            "nist-multiblock",
+            "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+        ),
+    ] {
+        let resp = h
+            .kernel
+            .gateway
+            .handle_control(
+                "tok-admin",
+                ControlRequest {
+                    op: "token.put".to_owned(),
+                    payload: json!({
+                        "id": id,
+                        "sha256_hex": hex,
+                        "policy": TokenPolicy::data_only(SourceId::new(format!("src:{id}"))?),
+                    }),
+                },
+            )
+            .await?;
+        assert!(resp.ok);
+        assert_eq!(
+            h.kernel.gateway.authenticate(raw)?.source_id.as_str(),
+            format!("src:{id}")
+        );
+    }
+
+    let secret = "super-secret-bearer-777";
+    let put_resp = h
+        .kernel
+        .gateway
+        .handle_control(
+            "tok-admin",
+            ControlRequest {
+                op: "token.put".to_owned(),
+                payload: json!({
+                    "id": "bot-feishu",
+                    "token": secret,
+                    "policy": TokenPolicy::data_only(SourceId::new("feishu:bot")?),
+                }),
+            },
+        )
+        .await?;
+    assert!(put_resp.ok);
+
+    let stored = h
+        .state
+        .get(&format!("{}bot-feishu", Gateway::TOKEN_STATE_PREFIX))
+        .await?;
+    let stored_dump = serde_json::to_string(&stored)?;
+    assert!(!stored_dump.contains(secret));
+    assert!(!format!("{:?}", h.kernel.gateway).contains(secret));
+
+    let restarted = Kernel::with_clock(
+        KernelConfig::default(),
+        Arc::clone(&h.clock) as Arc<dyn Clock>,
+        Arc::clone(&h.events) as Arc<dyn EventStore>,
+        Arc::clone(&h.state) as Arc<dyn StateStore>,
+        Arc::clone(&h.blobs) as Arc<dyn BlobStore>,
+        Arc::clone(&h.oracle) as Arc<dyn Oracle>,
+        Arc::clone(&h.telemetry) as Arc<dyn Telemetry>,
+        Vec::new(),
+    );
+    restarted.recover().await?;
+    assert_eq!(
+        restarted.gateway.authenticate(secret)?.source_id.as_str(),
+        "feishu:bot"
+    );
+
+    let rev = h
+        .kernel
+        .gateway
+        .handle_control(
+            "tok-admin",
+            ControlRequest {
+                op: "token.revoke".to_owned(),
+                payload: json!({ "id": "bot-feishu" }),
+            },
+        )
+        .await?;
+    assert_eq!(rev.payload["revoked"], json!(true));
+    assert!(matches!(
+        h.kernel.gateway.authenticate(secret),
+        Err(KernelError::Unauthorized(_))
+    ));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reserved_headroom_preserves_ack_event_and_end_under_stream_flood() -> TestResult {
+    let cfg = KernelConfig {
+        session_buffer_capacity: 2,
+        max_interrupt_queue_depth: 2,
+        ..KernelConfig::default()
+    };
+    let h = TestHarness::with_config(cfg);
+    let cli_id = SourceId::new("cli:flood")?;
+    let cli_src = Source::new(cli_id.clone(), "cli");
+    h.kernel
+        .gateway
+        .set_token("tok-cli", TokenPolicy::full(cli_id));
+    let (cli_session, mut cli_rx) = h.kernel.gateway.connect_data("tok-cli", cli_src.clone())?;
+
+    let chunks: Vec<String> = (0..12).map(|i| format!("chunk_{i}")).collect();
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::Immediate {
+            text_chunks: chunks,
+            turn: text_turn("final_authoritative_reply"),
+            output_tokens: 20,
+        },
+    );
+
+    h.kernel
+        .gateway
+        .handle_client_frame(
+            &cli_session,
+            ClientFrame::Send {
+                idempotency_key: "flood-1".to_owned(),
+                parts: vec![Part::text("go")],
+                source: cli_src.clone(),
+            },
+        )
+        .await?;
+    let committed = h.kernel.step().await?.ok_or("expected committed event")?;
+    assert!(h.kernel.metrics.snapshot().dropped_stream_frames_total >= 10);
+
+    let frames = drain_channel(&mut cli_rx);
+    assert!(frames.iter().any(|f| matches!(f, ServerFrame::Ack { .. })));
+    assert!(frames.iter().any(|f| matches!(
+        f,
+        ServerFrame::Event { event } if event.id == committed.id
+    )));
+    assert!(frames.iter().any(|f| matches!(
+        f,
+        ServerFrame::Stream {
+            frame: StreamFrame::End { event_id: Some(id) },
+            ..
+        } if *id == committed.id
+    )));
+
+    // Queue saturation check (`max_interrupt_queue_depth == 2`).
+    for idx in 0..2 {
+        h.kernel
+            .gateway
+            .submit_trigger(
+                Priority::Low,
+                cli_src.clone(),
+                vec![Part::text(format!("q{idx}"))],
+                None,
+            )
+            .await?;
+    }
+    let overflow_res = h
+        .kernel
+        .gateway
+        .submit_trigger(Priority::Low, cli_src, vec![Part::text("q_over")], None)
+        .await;
+    assert!(matches!(
+        overflow_res,
+        Err(KernelError::Store {
+            kind: StoreErrorKind::Unavailable,
+            ..
+        })
+    ));
     Ok(())
 }

@@ -2,7 +2,10 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Foreground built-in scheduling and cross-channel capabilities (`dispatch`, `steer`, `cancel`, `send`).
+//! Foreground-exclusive orchestration capabilities (`dispatch`, `steer`, `cancel`, `send`).
+//!
+//! Note: the 5th built-in capability (`read_blob`) is shared between Foreground and background
+//! `SubTask` workers and therefore lives in `crate::worker`.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -303,12 +306,13 @@ impl Capability for SendCapability {
             .await?
             .into_event();
 
-        self.gateway.push_event(&event);
+        let delivered_sessions = self.gateway.push_event(&event);
 
         Ok(vec![Part::text(
             json!({
                 "event_id": event.id,
                 "delivered_to": target.id,
+                "delivered_sessions": delivered_sessions,
             })
             .to_string(),
         )])

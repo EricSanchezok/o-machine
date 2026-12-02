@@ -7,15 +7,14 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use proto::capability::{CapabilityCall, CapabilitySpec};
 use proto::event::{AssistantTurn, EventKind, Part, Source};
 use proto::{JobId, SourceId, Value};
-use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
+use tokio::sync::{Notify, Semaphore, mpsc};
 
 use crate::cancel::CancelToken;
 use crate::clock::Clock;
@@ -24,164 +23,12 @@ use crate::oracle::{Context, InferCaller, InferDelta};
 use crate::store::{BlobStore, EventStore, NewEvent, StateStore};
 use crate::telemetry::{RuntimeMetrics, Telemetry, TelemetryEntry, Usage};
 use crate::worker::guard::JobBudget;
+use crate::worker::job::{Job, JobHandoff, JobKind, JobOutcome, SpawnedJob, WorkerConfig};
 use crate::worker::offload::ReadBlobCapability;
 use crate::worker::registry::{Capability, CapabilityRegistry, InvokeContext};
 use crate::worker::turn::{
     ExecuteCapabilityParams, TurnOutcome, TurnParams, execute_capability, execute_turn,
 };
-
-/// Execution shape of a background unit in [`WorkerPool`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum JobKind {
-    /// Direct invocation of a single capability without an inner LLM loop.
-    Capability { name: String, args: Value },
-    /// Autonomous single-layer multi-step reasoning loop targeting `goal`.
-    SubTask {
-        goal: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        model: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        budget: Option<JobBudget>,
-    },
-}
-
-/// Public descriptor and routing metadata of a background job.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Job {
-    /// Unique job identifier.
-    pub id: JobId,
-    /// Execution shape.
-    pub kind: JobKind,
-    /// Originating conversation channel (`None` for purely internal maintenance jobs).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<Source>,
-    /// Default target capability scope for unqualified tool calls inside this job.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target: Option<SourceId>,
-    /// Human- and model-readable status summary.
-    pub summary: String,
-}
-
-/// Terminal outcome of a background [`Job`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum JobOutcome {
-    /// Job completed successfully with a concise summary and optional output artifacts.
-    Completed {
-        summary: String,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        artifacts: Vec<Part>,
-    },
-    /// Job failed due to an execution, panic, disconnect, or guardrail error.
-    Failed { error: String },
-    /// Job was explicitly cancelled via `CancelToken`.
-    Cancelled,
-}
-
-/// Operational guardrails for [`WorkerPool`].
-#[derive(Debug, Clone)]
-pub struct WorkerConfig {
-    /// Default model route/ID used when `JobKind::SubTask.model` is `None`.
-    pub default_subtask_model: String,
-    /// Optional system prompt prepended to every `SubTask` context.
-    pub subtask_system_prompt: Option<String>,
-    /// Maximum simultaneously executing background jobs.
-    pub max_concurrent_jobs: usize,
-    /// Sliding liveness timeout for a capability call with zero `Heartbeat` activity
-    /// (`Duration::from_mins(3)` default; `Duration::ZERO` disables idle timeout).
-    pub capability_idle_timeout: Duration,
-    /// Default optional resource ceilings applied when `JobKind::SubTask.budget` is `None`.
-    pub default_budget: JobBudget,
-    /// Consecutive identical/oscillating tool-call steps before injecting a corrective warning
-    /// (`3` default; `0` disables stuck detection).
-    pub stuck_warn_threshold: usize,
-    /// Consecutive identical/oscillating tool-call steps before aborting (`5` default).
-    pub stuck_abort_threshold: usize,
-    /// Maximum inline `Part::Text` bytes before offloading to `BlobStore`.
-    pub max_inline_result_bytes: usize,
-}
-
-impl Default for WorkerConfig {
-    fn default() -> Self {
-        Self {
-            default_subtask_model: "worker".to_owned(),
-            subtask_system_prompt: None,
-            max_concurrent_jobs: 32,
-            capability_idle_timeout: Duration::from_mins(3),
-            default_budget: JobBudget::default(),
-            stuck_warn_threshold: 3,
-            stuck_abort_threshold: 5,
-            max_inline_result_bytes: 32 * 1024,
-        }
-    }
-}
-
-enum InlineHandoff {
-    WaitingInline(oneshot::Sender<JobOutcome>),
-    DetachedToBackground,
-    ClaimedInline,
-}
-
-/// Handle returned when a job is dispatched, supporting race-free adaptive inline waiting.
-pub(crate) struct SpawnedJob {
-    /// Assigned job descriptor.
-    pub(crate) job: Job,
-    handoff: Arc<Mutex<InlineHandoff>>,
-    inline_rx: oneshot::Receiver<JobOutcome>,
-}
-
-impl SpawnedJob {
-    /// Waits up to `timeout` (racing `cancel`) for the job to complete inline.
-    ///
-    /// Returns `Some(outcome)` if the job completed and was claimed inline (suppressing background
-    /// `JobFinished` wakeup), or `None` if it was promoted cleanly to asynchronous background execution.
-    pub(crate) async fn wait_inline_or_detach(
-        mut self,
-        timeout: Duration,
-        cancel: &CancelToken,
-    ) -> Option<JobOutcome> {
-        if timeout.is_zero() {
-            self.promote_to_background();
-            return None;
-        }
-
-        tokio::select! {
-            biased;
-            res = &mut self.inline_rx => res.ok(),
-            () = cancel.cancelled() => {
-                self.promote_to_background_or_claim()
-            }
-            () = tokio::time::sleep(timeout) => {
-                self.promote_to_background_or_claim()
-            }
-        }
-    }
-
-    fn promote_to_background(&self) {
-        let mut state = self
-            .handoff
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if matches!(*state, InlineHandoff::WaitingInline(_)) {
-            *state = InlineHandoff::DetachedToBackground;
-        }
-    }
-
-    fn promote_to_background_or_claim(&mut self) -> Option<JobOutcome> {
-        {
-            let mut state = self
-                .handoff
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if matches!(*state, InlineHandoff::WaitingInline(_)) {
-                *state = InlineHandoff::DetachedToBackground;
-                return None;
-            }
-        }
-        self.inline_rx.try_recv().ok()
-    }
-}
 
 struct ActiveJobEntry {
     job: Job,
@@ -458,21 +305,10 @@ impl WorkerPool {
             self.metrics.set_active_jobs(active.entries.len());
         }
 
-        let (inline_tx, inline_rx) = oneshot::channel();
-        let handoff = Arc::new(Mutex::new(InlineHandoff::WaitingInline(inline_tx)));
-        self.spawn_supervised_worker(
-            job.clone(),
-            state_key,
-            job_cancel,
-            steer_rx,
-            Arc::clone(&handoff),
-        );
+        let (spawned, handoff) = SpawnedJob::pair(job.clone());
+        self.spawn_supervised_worker(job, state_key, job_cancel, steer_rx, handoff);
 
-        Ok(SpawnedJob {
-            job,
-            handoff,
-            inline_rx,
-        })
+        Ok(spawned)
     }
 
     fn spawn_supervised_worker(
@@ -481,7 +317,7 @@ impl WorkerPool {
         state_key: String,
         job_cancel: CancelToken,
         steer_rx: Option<mpsc::UnboundedReceiver<String>>,
-        handoff: Arc<Mutex<InlineHandoff>>,
+        handoff: JobHandoff,
     ) {
         let pool = Arc::clone(self);
         tokio::spawn(async move {
@@ -521,7 +357,7 @@ impl WorkerPool {
         &self,
         job: Job,
         state_key: &str,
-        handoff: &Mutex<InlineHandoff>,
+        handoff: &JobHandoff,
         outcome: JobOutcome,
     ) {
         self.metrics.record_job_terminal(
@@ -552,28 +388,7 @@ impl WorkerPool {
             });
         }
 
-        let notify_background = {
-            let mut guard = handoff
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let prev = std::mem::replace(&mut *guard, InlineHandoff::ClaimedInline);
-            match prev {
-                InlineHandoff::WaitingInline(tx) => match tx.send(outcome) {
-                    Ok(()) => None,
-                    Err(returned) => {
-                        *guard = InlineHandoff::DetachedToBackground;
-                        Some(returned)
-                    }
-                },
-                InlineHandoff::DetachedToBackground => {
-                    *guard = InlineHandoff::DetachedToBackground;
-                    Some(outcome)
-                }
-                InlineHandoff::ClaimedInline => None,
-            }
-        };
-
-        if let Some(bg_outcome) = notify_background {
+        if let Some(bg_outcome) = handoff.deliver(outcome) {
             (self.on_finish)(job, bg_outcome);
         }
     }

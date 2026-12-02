@@ -34,6 +34,13 @@ pub enum StreamFrame {
     Text { text: String },
     /// Incremental model reasoning slice.
     Reasoning { text: String },
+    /// Turn-scoped failure notification emitted prior to `StreamFrame::End { event_id: None }`
+    /// when a foreground turn terminates with an error rather than user cancellation.
+    Error {
+        code: String,
+        message: String,
+        retryable: bool,
+    },
     /// Stream termination marker (`Some(id)` anchors a persisted `Event`; `None` closes uncommitted).
     End {
         #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -2,12 +2,13 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Transport-agnostic `Gateway` core enforcing token policies, `SourceId` anti-spoofing,
-//! non-blocking point-to-point `ServerFrame` routing, and three-plane separation.
+//! Transport-agnostic `Gateway` core enforcing SHA-256 constant-time token policies, `SourceId`
+//! anti-spoofing, reserved-headroom point-to-point `ServerFrame` routing, and three-plane isolation.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use proto::capability::CapabilitySpec;
 use proto::event::{BlobData, Event, EventKind, Part, Source};
@@ -15,65 +16,27 @@ use proto::wire::{
     CapabilityInbound, CapabilityOutbound, ClientFrame, ControlRequest, ControlResponse,
     ServerFrame, StreamFrame,
 };
-use proto::{BlobId, JobId, SourceId, Value};
-use serde::{Deserialize, Serialize};
+use proto::{BlobId, SourceId};
 use serde_json::json;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 
+use crate::clock::Clock;
+use crate::engine::auth::{TOKEN_STATE_PREFIX, TokenPolicy, TokenStore};
+use crate::engine::control::dispatch_control_op;
 use crate::engine::queue::{Interrupt, InterruptKind, InterruptQueue, Priority};
-use crate::error::{KernelError, Result};
+use crate::error::{KernelError, Result, StoreErrorKind};
 use crate::oracle::Oracle;
 use crate::store::{
     AppendOutcome, BlobStore, EventStore, NewEvent, StateStore, Timeline, pin_event_blobs,
 };
 use crate::telemetry::{RuntimeMetrics, Telemetry};
-use crate::worker::{CapabilityRegistry, CapabilitySession, JobKind, WorkerPool};
+use crate::worker::{CapabilityRegistry, CapabilitySession, WorkerPool};
 
-/// Per-token authorization policy binding a bearer secret to a specific `SourceId` and plane set.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TokenPolicy {
-    /// Authenticated `SourceId` bound to this token.
-    pub source_id: SourceId,
-    /// Grants access to the conversational Data Plane (`Send`, `Sync`, `Cancel`, `Stream`).
-    pub allow_data: bool,
-    /// Grants access to the administrative and binary Control Plane (`ControlRequest`, blobs).
-    pub allow_control: bool,
-    /// Grants access to the remote Capability Plane (`Register`, `InvokeResult`).
-    pub allow_capability: bool,
-}
-
-impl TokenPolicy {
-    /// Grants Data Plane access only for `source_id`.
-    pub fn data_only(source_id: SourceId) -> Self {
-        Self {
-            source_id,
-            allow_data: true,
-            allow_control: false,
-            allow_capability: false,
-        }
-    }
-
-    /// Grants Capability Plane access only for `source_id`.
-    pub fn capability_only(source_id: SourceId) -> Self {
-        Self {
-            source_id,
-            allow_data: false,
-            allow_control: false,
-            allow_capability: true,
-        }
-    }
-
-    /// Grants Data, Control, and Capability Plane access for `source_id`.
-    pub fn full(source_id: SourceId) -> Self {
-        Self {
-            source_id,
-            allow_data: true,
-            allow_control: true,
-            allow_capability: true,
-        }
-    }
-}
+/// Guaranteed outbound queue slots reserved strictly for authoritative control/fact frames
+/// (`Ack`, `Event`, `Sync`, `StreamFrame::Error`, `StreamFrame::End`), preventing transient
+/// `StreamFrame::{Text, Reasoning}` token bursts from dropping committed events or blocking `Cancel`.
+const RESERVED_RELIABLE_SLOTS: usize = 32;
 
 struct DataSessionEntry {
     source: Source,
@@ -150,6 +113,10 @@ impl DataSession {
         self.closed = true;
         self.gateway.remove_data_session(self.session_id);
     }
+
+    fn send_reliable(&self, frame: ServerFrame) {
+        let _ = self.tx.try_send(frame);
+    }
 }
 
 impl Drop for DataSession {
@@ -161,6 +128,7 @@ impl Drop for DataSession {
 }
 
 pub(crate) struct GatewayInit {
+    pub(crate) clock: Arc<dyn Clock>,
     pub(crate) events: Arc<dyn EventStore>,
     pub(crate) state: Arc<dyn StateStore>,
     pub(crate) blobs: Arc<dyn BlobStore>,
@@ -172,23 +140,26 @@ pub(crate) struct GatewayInit {
     pub(crate) inbox: Arc<InterruptQueue>,
     pub(crate) session_buffer_capacity: usize,
     pub(crate) max_sync_batch: usize,
+    pub(crate) ephemeral_blob_ttl: Duration,
 }
 
 /// Pure-Rust transport-agnostic gateway routing Data, Control, and Capability planes.
 pub struct Gateway {
-    events: Arc<dyn EventStore>,
-    state: Arc<dyn StateStore>,
-    blobs: Arc<dyn BlobStore>,
-    oracle: Arc<dyn Oracle>,
-    telemetry: Arc<dyn Telemetry>,
-    metrics: Arc<RuntimeMetrics>,
-    capabilities: Arc<CapabilityRegistry>,
-    workers: Arc<WorkerPool>,
+    pub(super) clock: Arc<dyn Clock>,
+    pub(super) events: Arc<dyn EventStore>,
+    pub(super) state: Arc<dyn StateStore>,
+    pub(super) blobs: Arc<dyn BlobStore>,
+    pub(super) oracle: Arc<dyn Oracle>,
+    pub(super) telemetry: Arc<dyn Telemetry>,
+    pub(super) metrics: Arc<RuntimeMetrics>,
+    pub(super) capabilities: Arc<CapabilityRegistry>,
+    pub(super) workers: Arc<WorkerPool>,
     inbox: Arc<InterruptQueue>,
-    tokens: RwLock<HashMap<String, TokenPolicy>>,
+    pub(super) tokens: TokenStore,
     data_plane: RwLock<DataPlaneState>,
     session_buffer_capacity: usize,
-    max_sync_batch: usize,
+    pub(super) max_sync_batch: usize,
+    pub(super) ephemeral_blob_ttl: Duration,
     next_session_id: AtomicU64,
 }
 
@@ -203,8 +174,12 @@ impl std::fmt::Debug for Gateway {
 }
 
 impl Gateway {
+    /// `StateStore` key prefix storing persisted bearer token digests (`kernel:auth:token:<id>`).
+    pub const TOKEN_STATE_PREFIX: &'static str = TOKEN_STATE_PREFIX;
+
     pub(crate) fn new(init: GatewayInit) -> Self {
         Self {
+            clock: init.clock,
             events: init.events,
             state: init.state,
             blobs: init.blobs,
@@ -214,42 +189,33 @@ impl Gateway {
             capabilities: init.capabilities,
             workers: init.workers,
             inbox: init.inbox,
-            tokens: RwLock::new(HashMap::new()),
+            tokens: TokenStore::new(),
             data_plane: RwLock::new(DataPlaneState::default()),
             session_buffer_capacity: init.session_buffer_capacity.max(1),
             max_sync_batch: init.max_sync_batch.max(1),
+            ephemeral_blob_ttl: init.ephemeral_blob_ttl,
             next_session_id: AtomicU64::new(1),
         }
     }
 
-    /// Installs or updates a bearer token's [`TokenPolicy`].
-    pub fn set_token(&self, token: impl Into<String>, policy: TokenPolicy) {
-        self.tokens
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(token.into(), policy);
+    /// Installs or updates an in-memory SHA-256-hashed bearer token's [`TokenPolicy`].
+    pub fn set_token(&self, token: impl AsRef<str>, policy: TokenPolicy) {
+        self.tokens.set_memory_token(token.as_ref(), policy);
     }
 
-    /// Revokes a bearer token if present.
+    /// Revokes a bearer token from memory if present.
     pub fn revoke_token(&self, token: &str) -> bool {
-        self.tokens
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(token)
-            .is_some()
+        self.tokens.revoke_raw_token(token)
     }
 
-    /// Validates `token` and returns its [`TokenPolicy`].
+    /// Reloads all persisted `kernel:auth:token:*` digests from [`StateStore`] into memory.
+    pub async fn reload_tokens(&self) -> Result<usize> {
+        self.tokens.reload_from_state(self.state.as_ref()).await
+    }
+
+    /// Validates `token` in constant time per stored digest and returns its [`TokenPolicy`].
     pub fn authenticate(&self, token: &str) -> Result<TokenPolicy> {
-        if token.is_empty() {
-            return Err(KernelError::Unauthorized("missing bearer token".to_owned()));
-        }
-        self.tokens
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(token)
-            .cloned()
-            .ok_or_else(|| KernelError::Unauthorized("invalid bearer token".to_owned()))
+        self.tokens.authenticate(token)
     }
 
     /// Returns an `O(1)` reference-counted snapshot of currently connected Data Plane sources.
@@ -284,7 +250,10 @@ impl Gateway {
         }
 
         let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = mpsc::channel(self.session_buffer_capacity);
+        let total_cap = self
+            .session_buffer_capacity
+            .saturating_add(RESERVED_RELIABLE_SLOTS);
+        let (tx, rx) = mpsc::channel(total_cap);
 
         {
             let mut state = self
@@ -325,21 +294,32 @@ impl Gateway {
         }
     }
 
-    /// Pushes a live incremental [`StreamFrame`] point-to-point to all sessions matching `target`.
+    /// Pushes a [`StreamFrame`] point-to-point to all sessions matching `target`.
     ///
-    /// Uses non-blocking `try_send` so a stalled client socket never backpressures `Engine`,
-    /// incrementing `dropped_stream_frames_total` when a slow client's bounded buffer overflows.
+    /// Transient `Text`/`Reasoning` slices never encroach on `RESERVED_RELIABLE_SLOTS`, whereas
+    /// terminal `Error`/`End` frames use the reserved headroom so clients never hang in a streaming state.
     pub fn push_stream(&self, target: &SourceId, turn_id: u64, frame: &StreamFrame) {
+        let is_transient = matches!(
+            frame,
+            StreamFrame::Text { .. } | StreamFrame::Reasoning { .. }
+        );
         let state = self
             .data_plane
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+
         for entry in state.sessions.values() {
-            if &entry.source.id == target
-                && let Err(TrySendError::Full(_)) = entry.tx.try_send(ServerFrame::Stream {
-                    turn_id,
-                    frame: frame.clone(),
-                })
+            if &entry.source.id != target {
+                continue;
+            }
+            if is_transient && entry.tx.capacity() <= RESERVED_RELIABLE_SLOTS {
+                self.metrics.inc_dropped_stream_frames();
+                continue;
+            }
+            if let Err(TrySendError::Full(_)) = entry.tx.try_send(ServerFrame::Stream {
+                turn_id,
+                frame: frame.clone(),
+            }) && is_transient
             {
                 self.metrics.inc_dropped_stream_frames();
             }
@@ -347,29 +327,36 @@ impl Gateway {
     }
 
     /// Pushes an authoritative persisted main-timeline [`Event`] point-to-point to sessions
-    /// matching `event.source`, ignoring background job sub-tape events.
-    pub fn push_event(&self, event: &Event) {
+    /// matching `event.source`, returning the count of live sessions reached.
+    pub fn push_event(&self, event: &Event) -> usize {
         if event.job_id.is_some() {
-            return;
+            return 0;
         }
         let Some(source) = &event.source else {
-            return;
+            return 0;
         };
         let state = self
             .data_plane
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut delivered = 0;
         for entry in state.sessions.values() {
-            if entry.source.id == source.id {
-                let _ = entry.tx.try_send(ServerFrame::Event {
-                    event: event.clone(),
-                });
+            if entry.source.id == source.id
+                && entry
+                    .tx
+                    .try_send(ServerFrame::Event {
+                        event: event.clone(),
+                    })
+                    .is_ok()
+            {
+                delivered += 1;
             }
         }
+        delivered
     }
 
-    /// Submits an internal or peripheral input trigger (`cron`, `webhook`, `sensor`) through the
-    /// authoritative pin-before-append + idempotency + `InterruptQueue` pipeline.
+    /// Submits an external or peripheral input trigger (`cron`, `webhook`, `sensor`) through the
+    /// bounded queue check + pin-before-append + idempotency + `InterruptQueue` pipeline.
     pub async fn submit_trigger(
         &self,
         priority: Priority,
@@ -381,6 +368,15 @@ impl Gateway {
             return Err(KernelError::InvalidArgument(
                 "trigger 'parts' must not be empty".to_owned(),
             ));
+        }
+        if self.inbox.is_saturated() {
+            return Err(KernelError::Store {
+                kind: StoreErrorKind::Unavailable,
+                message: format!(
+                    "interrupt queue saturated at max depth ({}); retry shortly",
+                    self.inbox.max_depth()
+                ),
+            });
         }
 
         let kind = EventKind::User { parts };
@@ -407,7 +403,8 @@ impl Gateway {
         Ok(outcome)
     }
 
-    /// Processes a [`ClientFrame`] received over an authenticated [`DataSession`].
+    /// Processes a [`ClientFrame`] received over an authenticated [`DataSession`] without blocking
+    /// on slow outbound stream consumers.
     pub async fn handle_client_frame(
         &self,
         session: &DataSession,
@@ -432,10 +429,7 @@ impl Gateway {
                 if has_more {
                     events.truncate(clamped);
                 }
-                let _ = session
-                    .tx
-                    .send(ServerFrame::Sync { events, has_more })
-                    .await;
+                session.send_reliable(ServerFrame::Sync { events, has_more });
                 Ok(())
             }
             ClientFrame::Send {
@@ -463,13 +457,10 @@ impl Gateway {
                         Some(idempotency_key.clone()),
                     )
                     .await?;
-                let _ = session
-                    .tx
-                    .send(ServerFrame::Ack {
-                        idempotency_key,
-                        event_id: outcome.event().id,
-                    })
-                    .await;
+                session.send_reliable(ServerFrame::Ack {
+                    idempotency_key,
+                    event_id: outcome.event().id,
+                });
                 Ok(())
             }
             ClientFrame::Cancel => {
@@ -512,7 +503,7 @@ impl Gateway {
         Ok((session, inbound_rx))
     }
 
-    /// Routes an incoming [`CapabilityOutbound`] result frame for an active [`CapabilitySession`].
+    /// Routes an incoming [`CapabilityOutbound`] frame for an active [`CapabilitySession`].
     pub fn handle_capability_outbound(
         &self,
         session: &CapabilitySession,
@@ -557,7 +548,7 @@ impl Gateway {
         req: ControlRequest,
     ) -> Result<ControlResponse> {
         self.require_control(token)?;
-        match self.dispatch_control_op(&req.op, req.payload).await {
+        match dispatch_control_op(self, &req.op, req.payload).await {
             Ok(payload) => Ok(ControlResponse { ok: true, payload }),
             Err(err) => Ok(ControlResponse {
                 ok: false,
@@ -580,193 +571,4 @@ impl Gateway {
         }
         Ok(policy)
     }
-
-    async fn dispatch_control_op(&self, op: &str, payload: Value) -> Result<Value> {
-        match op {
-            "status" => Ok(json!({
-                "metrics": self.metrics.snapshot(),
-                "active_sources": self.active_sources().as_ref(),
-                "active_jobs": self.workers.active_jobs().as_ref(),
-                "capabilities": self.capabilities.snapshot().as_ref(),
-                "models": self.oracle.models(),
-            })),
-            "metrics.series" => self.control_metrics_series(&payload).await,
-            "usage.summary" => self.control_usage_summary(&payload).await,
-            "trace.list" => self.control_trace_list(&payload).await,
-            "blob.head" => {
-                let id = BlobId::new(required_str(&payload, "id")?)?;
-                let meta = self.blobs.head(&id).await?;
-                Ok(json!({ "blob": meta }))
-            }
-            "state.get" => {
-                let key = required_str(&payload, "key")?;
-                let value = self.state.get(key).await?;
-                Ok(json!({ "key": key, "value": value }))
-            }
-            "state.set" => {
-                let key = required_str(&payload, "key")?;
-                let value = payload
-                    .get("value")
-                    .cloned()
-                    .ok_or_else(|| KernelError::InvalidArgument("missing 'value'".to_owned()))?;
-                self.state.set(key, value).await?;
-                Ok(json!({ "updated": key }))
-            }
-            "state.cas" => {
-                let key = required_str(&payload, "key")?;
-                let expected = payload.get("expected");
-                let next = payload
-                    .get("next")
-                    .cloned()
-                    .ok_or_else(|| KernelError::InvalidArgument("missing 'next'".to_owned()))?;
-                let applied = self.state.compare_and_set(key, expected, next).await?;
-                Ok(json!({ "key": key, "applied": applied }))
-            }
-            "state.delete" => {
-                let key = required_str(&payload, "key")?;
-                self.state.delete(key).await?;
-                Ok(json!({ "deleted": key }))
-            }
-            "state.scan" => {
-                let prefix = payload.get("prefix").and_then(Value::as_str).unwrap_or("");
-                let limit = payload
-                    .get("limit")
-                    .and_then(Value::as_u64)
-                    .and_then(|n| usize::try_from(n).ok())
-                    .unwrap_or(100)
-                    .clamp(1, 1000);
-                let entries: Vec<Value> = self
-                    .state
-                    .scan(prefix, limit)
-                    .await?
-                    .into_iter()
-                    .map(|(k, v)| json!({ "key": k, "value": v }))
-                    .collect();
-                Ok(json!({ "entries": entries }))
-            }
-            "job.list" => Ok(json!({ "jobs": self.workers.active_jobs().as_ref() })),
-            "job.dispatch" => self.control_job_dispatch(payload).await,
-            "job.steer" => {
-                let job_id = JobId::new(required_str(&payload, "job_id")?)?;
-                let instruction = required_str(&payload, "instruction")?.to_owned();
-                self.workers.steer(&job_id, instruction)?;
-                Ok(json!({ "job_id": job_id, "status": "steered" }))
-            }
-            "job.cancel" => {
-                let job_id = JobId::new(required_str(&payload, "job_id")?)?;
-                self.workers.cancel(&job_id)?;
-                Ok(json!({ "job_id": job_id, "status": "cancelling" }))
-            }
-            "job.events" => self.control_job_events(&payload).await,
-            other => Err(KernelError::InvalidArgument(format!(
-                "unknown control operation '{other}'"
-            ))),
-        }
-    }
-
-    async fn control_metrics_series(&self, payload: &Value) -> Result<Value> {
-        let start_ms = payload.get("start_ms").and_then(Value::as_i64).unwrap_or(0);
-        let end_ms = payload
-            .get("end_ms")
-            .and_then(Value::as_i64)
-            .unwrap_or(i64::MAX);
-        let limit = payload
-            .get("limit")
-            .and_then(Value::as_u64)
-            .and_then(|n| usize::try_from(n).ok())
-            .unwrap_or(288)
-            .clamp(1, 10_000);
-        let points = self
-            .telemetry
-            .query_metrics(start_ms, end_ms, limit)
-            .await?;
-        Ok(json!({ "points": points, "latest": self.metrics.snapshot() }))
-    }
-
-    async fn control_usage_summary(&self, payload: &Value) -> Result<Value> {
-        let start_ms = payload.get("start_ms").and_then(Value::as_i64).unwrap_or(0);
-        let end_ms = payload
-            .get("end_ms")
-            .and_then(Value::as_i64)
-            .unwrap_or(i64::MAX);
-        let caller_prefix = payload.get("caller_prefix").and_then(Value::as_str);
-        let summary = self
-            .telemetry
-            .summarize_usage(start_ms, end_ms, caller_prefix)
-            .await?;
-        Ok(json!({ "summary": summary }))
-    }
-
-    async fn control_trace_list(&self, payload: &Value) -> Result<Value> {
-        let start_ms = payload.get("start_ms").and_then(Value::as_i64).unwrap_or(0);
-        let end_ms = payload
-            .get("end_ms")
-            .and_then(Value::as_i64)
-            .unwrap_or(i64::MAX);
-        let kind_prefix = payload.get("kind_prefix").and_then(Value::as_str);
-        let limit = payload
-            .get("limit")
-            .and_then(Value::as_u64)
-            .and_then(|n| usize::try_from(n).ok())
-            .unwrap_or(100)
-            .clamp(1, 1_000);
-        let traces = self
-            .telemetry
-            .query_traces(start_ms, end_ms, kind_prefix, limit)
-            .await?;
-        Ok(json!({ "traces": traces }))
-    }
-
-    async fn control_job_events(&self, payload: &Value) -> Result<Value> {
-        let job_id = required_str(payload, "job_id")?;
-        let since_id = payload.get("since_id").and_then(Value::as_u64).unwrap_or(0);
-        let limit = payload
-            .get("limit")
-            .and_then(Value::as_u64)
-            .and_then(|n| usize::try_from(n).ok())
-            .unwrap_or(self.max_sync_batch)
-            .clamp(1, self.max_sync_batch);
-        let events = self
-            .events
-            .list_since(Timeline::Job(job_id), since_id, limit)
-            .await?;
-        Ok(json!({ "job_id": job_id, "events": events }))
-    }
-
-    async fn control_job_dispatch(&self, payload: Value) -> Result<Value> {
-        let kind_val = payload
-            .get("kind")
-            .cloned()
-            .ok_or_else(|| KernelError::InvalidArgument("missing 'kind'".to_owned()))?;
-        let kind: JobKind = serde_json::from_value(kind_val)
-            .map_err(|e| KernelError::InvalidArgument(format!("invalid 'kind': {e}")))?;
-
-        let source = match payload.get("source") {
-            Some(Value::Null) | None => None,
-            Some(v) => Some(
-                serde_json::from_value::<Source>(v.clone())
-                    .map_err(|e| KernelError::InvalidArgument(format!("invalid 'source': {e}")))?,
-            ),
-        };
-        let target = match payload.get("target") {
-            Some(Value::Null) | None => None,
-            Some(Value::String(s)) => Some(SourceId::new(s)?),
-            _ => {
-                return Err(KernelError::InvalidArgument(
-                    "'target' must be a string".to_owned(),
-                ));
-            }
-        };
-
-        let job = self.workers.dispatch(kind, source, target).await?;
-        Ok(json!({ "job": job }))
-    }
-}
-
-fn required_str<'a>(payload: &'a Value, field: &str) -> Result<&'a str> {
-    payload
-        .get(field)
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| KernelError::InvalidArgument(format!("missing non-empty string '{field}'")))
 }
