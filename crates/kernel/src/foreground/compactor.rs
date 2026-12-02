@@ -5,11 +5,9 @@
 //! Post-turn single-flight asynchronous Foreground compactor persisting cursor & summary
 //! atomically at `StateStore["kernel:foreground:compaction"]` via `compare_and_set_typed`.
 
-use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use proto::event::{Event, EventKind, Part};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::Mutex;
@@ -19,7 +17,7 @@ use crate::cancel::CancelToken;
 use crate::clock::Clock;
 use crate::error::Result;
 use crate::oracle::{GenerateRequest, InferCaller};
-use crate::runtime::select_foreground_cut;
+use crate::runtime::{format_archive_transcript, select_foreground_cut};
 use crate::store::{EventStore, StateStore, Timeline};
 use crate::telemetry::{Telemetry, TelemetryEntry};
 
@@ -161,7 +159,7 @@ impl ForegroundCompactor {
             return Ok(false);
         };
 
-        let prompt = format_fg_archive_prompt(prev_summary, &events[..cut_len]);
+        let prompt = format_archive_transcript(prev_summary, &events[..cut_len]);
         let raw_summary = self
             .infer
             .generate_text(
@@ -202,69 +200,4 @@ impl ForegroundCompactor {
         }
         Ok(applied)
     }
-}
-
-fn format_fg_archive_prompt(prev_summary: Option<&str>, events: &[Event]) -> String {
-    let mut buf = String::new();
-    if let Some(prev) = prev_summary.filter(|s| !s.is_empty()) {
-        let _ = writeln!(buf, "<previous_summary>\n{prev}\n</previous_summary>\n");
-    }
-    buf.push_str("<events_to_archive>\n");
-    for ev in events {
-        match &ev.kind {
-            EventKind::User { parts } => {
-                let _ = writeln!(buf, "[User #{}] {}", ev.id, join_text_preview(parts));
-            }
-            EventKind::Assistant(turn) => {
-                let calls: Vec<&str> = turn.calls.iter().map(|c| c.name.as_str()).collect();
-                let _ = writeln!(
-                    buf,
-                    "[Assistant #{} calls={:?}] {}",
-                    ev.id,
-                    calls,
-                    join_text_preview(&turn.parts)
-                );
-            }
-            EventKind::CapabilityResult {
-                call_id,
-                parts,
-                is_error,
-            } => {
-                let _ = writeln!(
-                    buf,
-                    "[Result #{} call={call_id} err={is_error}] {}",
-                    ev.id,
-                    join_text_preview(parts)
-                );
-            }
-        }
-    }
-    buf.push_str("</events_to_archive>");
-    buf
-}
-
-fn join_text_preview(parts: &[Part]) -> String {
-    let mut out = String::new();
-    for part in parts {
-        match part {
-            Part::Text { text } => {
-                if !out.is_empty() {
-                    out.push(' ');
-                }
-                out.push_str(text);
-            }
-            Part::Blob { id, mime, .. } => {
-                let _ = write!(out, "[blob {id} {mime}]");
-            }
-            Part::Data { kind, .. } => {
-                let _ = write!(out, "[data {kind}]");
-            }
-        }
-    }
-    if out.len() > 2048 {
-        let end = out.floor_char_boundary(2048);
-        out.truncate(end);
-        out.push_str("...[truncated]");
-    }
-    out
 }

@@ -210,7 +210,12 @@ async fn mid_flight_talk_uses_user_role_peer_talk_avoids_echo_and_enforces_hops(
         }
         _ => false,
     }));
-    // Neither Bot re-woke in an echo loop, and Foreground inbox stayed clean.
+    // Verify Bot B woke up on Bot A's `"bot:<id>"` peer talk and returned silently to `Idle` without auto-echoing!
+    let b_events = h
+        .events
+        .list_since(Timeline::Bot(bot_b.id.as_str()), 0, 32)
+        .await?;
+    assert_eq!(b_events.len(), 2);
     assert_eq!(
         h.kernel.bots().get(&bot_a.id).await?.map(|r| r.status),
         Some(BotStatus::Idle)

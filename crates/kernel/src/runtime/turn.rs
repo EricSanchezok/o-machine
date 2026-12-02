@@ -5,7 +5,7 @@
 //! Unified `run_turn` execution loop shared 100% identically by Foreground and every `Bot`.
 //!
 //! Coordinates `PriorityInbox` step-level `Urgent` preemption (`PreemptStep`), non-preemptive
-//! `High > Normal > Low` step-boundary message draining,whole-turn `AbortTurn`, `ContextOverflow`
+//! `High > Normal > Low` step-boundary message draining, whole-turn `AbortTurn`, `ContextOverflow`
 //! self-healing, `StuckDetector` doom-loop guardrails, and `final_response && inbox.is_empty()` exit.
 
 use std::sync::Arc;
@@ -19,8 +19,8 @@ use serde_json::json;
 
 use crate::cancel::CancelToken;
 use crate::capability::{
-    BatchExecParams, BudgetTracker, Caller, CapabilityRegistry, RunBudget, StuckDetector,
-    StuckVerdict, execute_batch,
+    BatchDeps, BudgetTracker, Caller, CapabilityRegistry, RunBudget, StuckDetector, StuckVerdict,
+    execute_batch,
 };
 use crate::clock::Clock;
 use crate::error::{KernelError, Result};
@@ -32,12 +32,12 @@ use crate::telemetry::{RuntimeMetrics, Telemetry, TelemetryEntry, Usage};
 
 const MAX_OVERFLOW_RETRIES: usize = 2;
 
-/// Thin adapter trait isolating the 3 peripheral policy hooks between Foreground and `Bot`
+/// Thin adapter trait isolating peripheral policy hooks between Foreground and `Bot`
 /// without polluting the unified [`run_turn`] state machine.
 #[async_trait]
 pub(crate) trait TurnHost: Send + Sync {
-    /// Diagnostic label (`"foreground"` or `"bot:<id>"`).
-    fn actor_label(&self) -> &str;
+    /// Diagnostic actor identifier (`"foreground"` or `"bot:<id>"`).
+    fn actor_id(&self) -> &str;
 
     /// Unforgeable [`Caller`] identity passed to capabilities invoked in the current step.
     fn caller(&self) -> Caller;
@@ -105,7 +105,7 @@ pub(crate) async fn run_turn<H: TurnHost>(
         }
         if let Some(reason) = budget_tracker.check_before_step() {
             return Err(KernelError::GuardrailExceeded {
-                actor: host.actor_label().to_owned(),
+                actor: host.actor_id().to_owned(),
                 reason,
             });
         }
@@ -145,8 +145,8 @@ pub(crate) async fn run_turn<H: TurnHost>(
         }
 
         let calls = outcome.turn.calls.clone();
-        let assistant_ev =
-            commit_and_push(host, ctx, EventKind::Assistant(outcome.turn), false).await?;
+        let assistant_event =
+            commit_and_append_item(host, ctx, EventKind::Assistant(outcome.turn), false).await?;
 
         if calls.is_empty() {
             drop(step_guard);
@@ -157,7 +157,7 @@ pub(crate) async fn run_turn<H: TurnHost>(
             }
             host.after_step(&outcome.usage, ctx).await?;
             return Ok(TurnOutcome::Completed {
-                final_event: assistant_ev,
+                final_event: assistant_event,
             });
         }
 
@@ -166,19 +166,19 @@ pub(crate) async fn run_turn<H: TurnHost>(
             commit_skipped_results(host, ctx, &calls, "skipped: run budget exceeded", false)
                 .await?;
             return Err(KernelError::GuardrailExceeded {
-                actor: host.actor_label().to_owned(),
+                actor: host.actor_id().to_owned(),
                 reason,
             });
         }
 
-        let (last_result_ev, all_errored) =
+        let (last_result_event, all_errored) =
             run_and_commit_calls(deps, host, ctx, &calls, &step_cancel).await?;
         let step_was_preempted = step_cancel.is_cancelled();
         drop(step_guard);
 
         if turn_abort.is_cancelled() {
             return Ok(TurnOutcome::Aborted {
-                partial_event: last_result_ev,
+                partial_event: last_result_event,
             });
         }
 
@@ -220,7 +220,7 @@ async fn infer_with_overflow_healing<H: TurnHost>(
 
         let fut = deps
             .infer
-            .infer_step(host.actor_label(), req, step_cancel, &on_delta);
+            .infer_step(host.actor_id(), req, step_cancel, &on_delta);
         let res = if let Some(remaining) = budget_tracker.remaining_duration() {
             if let Ok(inner) = tokio::time::timeout(remaining, fut).await {
                 inner
@@ -228,7 +228,7 @@ async fn infer_with_overflow_healing<H: TurnHost>(
                 step_cancel.cancel();
                 let max_ms = deps.budget.max_duration_ms.unwrap_or(0);
                 Err(KernelError::GuardrailExceeded {
-                    actor: host.actor_label().to_owned(),
+                    actor: host.actor_id().to_owned(),
                     reason: format!("exceeded max_duration_ms ({max_ms}ms)"),
                 })
             }
@@ -247,7 +247,7 @@ async fn infer_with_overflow_healing<H: TurnHost>(
                 deps.telemetry.record(TelemetryEntry::Trace {
                     kind: "runtime.context_overflow_retry".to_owned(),
                     payload: json!({
-                        "actor": host.actor_label(),
+                        "actor": host.actor_id(),
                         "attempt": attempt,
                         "remaining_items": ctx.items.len(),
                     }),
@@ -268,7 +268,7 @@ async fn run_and_commit_calls<H: TurnHost>(
 ) -> Result<(Option<Event>, bool)> {
     let caller = host.caller();
     let batch = execute_batch(
-        BatchExecParams {
+        BatchDeps {
             registry: deps.registry,
             blobs: deps.blobs,
             telemetry: deps.telemetry,
@@ -283,11 +283,11 @@ async fn run_and_commit_calls<H: TurnHost>(
     )
     .await;
 
-    let mut last_ev = None;
+    let mut last_event = None;
     for (result_kind, interrupted) in batch.results {
-        last_ev = Some(commit_and_push(host, ctx, result_kind, interrupted).await?);
+        last_event = Some(commit_and_append_item(host, ctx, result_kind, interrupted).await?);
     }
-    Ok((last_ev, batch.all_errored))
+    Ok((last_event, batch.all_errored))
 }
 
 async fn check_stuck_detector<H: TurnHost>(
@@ -304,17 +304,17 @@ async fn check_stuck_detector<H: TurnHost>(
             let warn_kind = EventKind::User {
                 parts: vec![Part::text(warning)],
             };
-            commit_and_push(host, ctx, warn_kind, false).await?;
+            commit_and_append_item(host, ctx, warn_kind, false).await?;
             Ok(())
         }
         StuckVerdict::Abort(reason) => {
             deps.telemetry.record(TelemetryEntry::Trace {
                 kind: "runtime.stuck_loop_aborted".to_owned(),
-                payload: json!({ "actor": host.actor_label(), "reason": reason }),
+                payload: json!({ "actor": host.actor_id(), "reason": reason }),
                 created_at: deps.clock.now_ms(),
             });
             Err(KernelError::GuardrailExceeded {
-                actor: host.actor_label().to_owned(),
+                actor: host.actor_id().to_owned(),
                 reason,
             })
         }
@@ -334,8 +334,8 @@ async fn commit_interrupted_turn<H: TurnHost>(
         reasoning: turn.reasoning,
         calls: Vec::new(),
     });
-    let ev = commit_and_push(host, ctx, partial_kind, true).await?;
-    Ok(Some(ev))
+    let event = commit_and_append_item(host, ctx, partial_kind, true).await?;
+    Ok(Some(event))
 }
 
 async fn commit_skipped_results<H: TurnHost>(
@@ -351,36 +351,37 @@ async fn commit_skipped_results<H: TurnHost>(
             parts: vec![Part::text(message)],
             is_error: true,
         };
-        commit_and_push(host, ctx, kind, interrupted).await?;
+        commit_and_append_item(host, ctx, kind, interrupted).await?;
     }
     Ok(())
 }
 
-async fn commit_and_push<H: TurnHost>(
+async fn commit_and_append_item<H: TurnHost>(
     host: &mut H,
     ctx: &mut Context,
     kind: EventKind,
     interrupted: bool,
 ) -> Result<Event> {
-    let ev = host.commit_step_event(kind.clone(), interrupted).await?;
+    let event = host.commit_step_event(kind.clone(), interrupted).await?;
     ctx.items.push(kind);
-    Ok(ev)
+    Ok(event)
 }
 
-/// Formats an incoming [`Source`] attribution prefix for `EventKind::User` envelopes.
-pub(crate) fn format_attributed_parts(prefix: &str, mut parts: Vec<Part>) -> Vec<Part> {
+/// Prepends an attribution header (`[from: ...]` or `[source: ...]`) on its own line so
+/// multiline Markdown blocks in `parts` retain valid line-leading syntax.
+pub(crate) fn prepend_attribution(header: &str, mut parts: Vec<Part>) -> Vec<Part> {
     if let Some(Part::Text { text }) = parts.first_mut() {
-        *text = format!("{prefix} {text}");
+        *text = format!("{header}\n{text}");
         parts
     } else {
         let mut out = Vec::with_capacity(parts.len() + 1);
-        out.push(Part::text(prefix));
+        out.push(Part::text(header));
         out.extend(parts);
         out
     }
 }
 
-/// Builds a `[source: <id> (<kind>)]` attribution prefix for an external [`Source`].
-pub(crate) fn format_external_source_tag(source: &Source) -> String {
+/// Builds a `[source: <id> (<kind>)]` attribution header for an external [`Source`].
+pub(crate) fn format_source_header(source: &Source) -> String {
     format!("[source: {} ({})]", source.id, source.kind)
 }

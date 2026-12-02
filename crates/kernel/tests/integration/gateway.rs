@@ -148,7 +148,7 @@ async fn control_plane_rpcs_manage_bots_timelines_state_and_reject_unauthorized(
     let data_sid = SourceId::new("cli:user")?;
     h.kernel
         .gateway()
-        .set_bootstrap_token("tok-admin", TokenPolicy::full(admin_sid));
+        .set_bootstrap_token("tok-admin", TokenPolicy::control_only(admin_sid));
     h.kernel
         .gateway()
         .set_bootstrap_token("tok-data", TokenPolicy::data_only(data_sid));

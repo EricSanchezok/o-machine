@@ -11,20 +11,20 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use proto::capability::{CapabilityExposure, CapabilitySpec, InterruptPolicy};
 use proto::event::{AssistantTurn, EventKind, Part, Priority, Source};
-use proto::{BotId, SourceId, Value};
+use proto::{SourceId, Value};
 use serde_json::json;
 
 use crate::bot::BotPool;
 use crate::capability::{Caller, Capability, InvokeContext, ReadBlobCapability};
 use crate::error::{KernelError, Result};
 use crate::gateway::Gateway;
-use crate::runtime::{Envelope, PriorityInbox, format_attributed_parts};
+use crate::runtime::{Envelope, PriorityInbox, prepend_attribution};
 use crate::store::{BotCursor, BotQuery, BotStatus, EventStore, NewEvent, pin_event_blobs};
 
 /// Assembles all 7 `"kernel"` built-in `(CapabilityExposure, Arc<dyn Capability>)` pairs.
 pub(crate) fn build_kernel_builtins(
     bots: &Arc<BotPool>,
-    fg_inbox: &Arc<PriorityInbox>,
+    foreground_inbox: &Arc<PriorityInbox>,
     events: &Arc<dyn EventStore>,
     gateway: &Arc<Gateway>,
     max_inline_bytes: usize,
@@ -48,7 +48,10 @@ pub(crate) fn build_kernel_builtins(
         ),
         (
             CapabilityExposure::Both,
-            Arc::new(TalkCapability::new(Arc::clone(bots), Arc::clone(fg_inbox))),
+            Arc::new(TalkCapability::new(
+                Arc::clone(bots),
+                Arc::clone(foreground_inbox),
+            )),
         ),
         (
             CapabilityExposure::Both,
@@ -157,7 +160,7 @@ impl Capability for StopCapability {
     }
 
     async fn invoke(&self, args: Value, _ctx: InvokeContext) -> Result<Vec<Part>> {
-        let bot_id = BotId::new(required_str(&args, "bot_id")?)?;
+        let bot_id = BotPool::parse_bot_id(required_str(&args, "bot_id")?)?;
         let stopped = self.bots.stop(&bot_id).await?;
         Ok(vec![Part::text(
             json!({ "bot_id": bot_id, "stopped": stopped }).to_string(),
@@ -200,7 +203,7 @@ impl Capability for CloseCapability {
     }
 
     async fn invoke(&self, args: Value, _ctx: InvokeContext) -> Result<Vec<Part>> {
-        let bot_id = BotId::new(required_str(&args, "bot_id")?)?;
+        let bot_id = BotPool::parse_bot_id(required_str(&args, "bot_id")?)?;
         let closed = self.bots.close(&bot_id).await?;
         Ok(vec![Part::text(
             json!({ "bot_id": closed.id, "status": closed.status }).to_string(),
@@ -324,18 +327,18 @@ impl Capability for SendCapability {
 struct TalkCapability {
     spec: CapabilitySpec,
     bots: Arc<BotPool>,
-    fg_inbox: Arc<PriorityInbox>,
+    foreground_inbox: Arc<PriorityInbox>,
 }
 
 impl TalkCapability {
     const NAME: &'static str = "talk";
 
-    fn new(bots: Arc<BotPool>, fg_inbox: Arc<PriorityInbox>) -> Self {
+    fn new(bots: Arc<BotPool>, foreground_inbox: Arc<PriorityInbox>) -> Self {
         Self {
             spec: CapabilitySpec {
                 name: Self::NAME.to_owned(),
                 description:
-                    "Send an asynchronous message to a Bot ('<bot_id>') or to 'foreground'"
+                    "Send an asynchronous message to a Bot ('<bot_id>' or 'bot:<bot_id>') or to 'foreground'"
                         .to_owned(),
                 params_schema: json!({
                     "type": "object",
@@ -350,7 +353,7 @@ impl TalkCapability {
                 interrupt_policy: InterruptPolicy::Cancel,
             },
             bots,
-            fg_inbox,
+            foreground_inbox,
         }
     }
 }
@@ -370,7 +373,7 @@ impl Capability for TalkCapability {
                 .map_err(|e| KernelError::InvalidArgument(format!("invalid 'priority': {e}")))?,
         };
 
-        if to == "foreground" {
+        if to.trim() == "foreground" {
             let Caller::Bot { id, name, .. } = &ctx.caller else {
                 return Err(KernelError::InvalidArgument(
                     "foreground cannot talk to 'foreground'".to_owned(),
@@ -382,12 +385,12 @@ impl Capability for TalkCapability {
                     "talk 'message' must not be empty".to_owned(),
                 ));
             }
-            let mut src = Source::new(SourceId::new(format!("bot:{id}"))?, "bot");
-            src.meta.insert("bot_name".to_owned(), json!(name));
-            let prefix = format!("[from: bot:{id} ({name})]");
-            self.fg_inbox.deliver(Envelope {
-                source: Some(src),
-                parts: format_attributed_parts(&prefix, vec![Part::text(trimmed)]),
+            let mut source = Source::new(SourceId::new(format!("bot:{id}"))?, "bot");
+            source.meta.insert("bot_name".to_owned(), json!(name));
+            let header = format!("[from: bot:{id} ({name})]");
+            self.foreground_inbox.deliver(Envelope {
+                source: Some(source),
+                parts: prepend_attribution(&header, vec![Part::text(trimmed)]),
                 priority,
                 channel_event_id: None,
                 hop: 0,
@@ -398,7 +401,7 @@ impl Capability for TalkCapability {
             )]);
         }
 
-        let bot_id = BotId::new(to)?;
+        let bot_id = BotPool::parse_bot_id(to)?;
         self.bots
             .deliver(&ctx.caller, &bot_id, message, priority)
             .await?;
@@ -457,7 +460,7 @@ impl Capability for QueryBotsCapability {
         if let Some(raw_id) = args.get("bot_id").and_then(Value::as_str)
             && !raw_id.trim().is_empty()
         {
-            let id = BotId::new(raw_id)?;
+            let id = BotPool::parse_bot_id(raw_id)?;
             let record = self
                 .bots
                 .get(&id)

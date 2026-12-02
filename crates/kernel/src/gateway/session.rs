@@ -30,9 +30,7 @@ use crate::error::{KernelError, Result};
 use crate::gateway::auth::{TOKEN_STATE_PREFIX, TokenPolicy, TokenStore, sha256_digest};
 use crate::gateway::control::dispatch_control_op;
 use crate::oracle::Oracle;
-use crate::runtime::{
-    Envelope, PriorityInbox, format_attributed_parts, format_external_source_tag,
-};
+use crate::runtime::{Envelope, PriorityInbox, format_source_header, prepend_attribution};
 use crate::store::{
     AppendOutcome, BlobStore, EventStore, NewEvent, StateStore, Timeline, pin_event_blobs,
 };
@@ -164,7 +162,7 @@ pub(crate) struct GatewayInit {
     pub(crate) metrics: Arc<RuntimeMetrics>,
     pub(crate) capabilities: Arc<CapabilityRegistry>,
     pub(crate) bots: Arc<BotPool>,
-    pub(crate) fg_inbox: Arc<PriorityInbox>,
+    pub(crate) foreground_inbox: Arc<PriorityInbox>,
     pub(crate) session_stream_capacity: usize,
     pub(crate) max_sync_batch: usize,
     pub(crate) ephemeral_blob_ttl: Duration,
@@ -181,15 +179,15 @@ pub struct Gateway {
     pub(super) metrics: Arc<RuntimeMetrics>,
     pub(super) capabilities: Arc<CapabilityRegistry>,
     pub(super) bots: Arc<BotPool>,
-    pub(super) fg_inbox: Arc<PriorityInbox>,
+    pub(super) foreground_inbox: Arc<PriorityInbox>,
     pub(super) tokens: TokenStore,
     data_plane: RwLock<DataPlaneState>,
-    active_fg_abort: Arc<Mutex<Option<(u64, CancelToken)>>>,
+    active_foreground_abort: Arc<Mutex<Option<(u64, CancelToken)>>>,
     session_stream_capacity: usize,
     pub(super) max_sync_batch: usize,
     pub(super) ephemeral_blob_ttl: Duration,
     next_session_id: AtomicU64,
-    next_fg_seq: AtomicU64,
+    next_foreground_seq: AtomicU64,
 }
 
 impl std::fmt::Debug for Gateway {
@@ -217,15 +215,15 @@ impl Gateway {
             metrics: init.metrics,
             capabilities: init.capabilities,
             bots: init.bots,
-            fg_inbox: init.fg_inbox,
+            foreground_inbox: init.foreground_inbox,
             tokens: TokenStore::new(),
             data_plane: RwLock::new(DataPlaneState::default()),
-            active_fg_abort: Arc::new(Mutex::new(None)),
+            active_foreground_abort: Arc::new(Mutex::new(None)),
             session_stream_capacity: init.session_stream_capacity.max(1),
             max_sync_batch: init.max_sync_batch.max(1),
             ephemeral_blob_ttl: init.ephemeral_blob_ttl,
             next_session_id: AtomicU64::new(1),
-            next_fg_seq: AtomicU64::new(1),
+            next_foreground_seq: AtomicU64::new(1),
         }
     }
 
@@ -257,16 +255,16 @@ impl Gateway {
         self.tokens.revoke_by_id(self.state.as_ref(), id).await
     }
 
-    /// Reloads persisted bearer tokens and re-enqueues any crash-interrupted `Channel` inputs into `fg_inbox`.
+    /// Reloads persisted bearer tokens and re-enqueues any crash-interrupted `Channel` inputs into `foreground_inbox`.
     pub(crate) async fn reload_and_recover(&self) -> Result<usize> {
         let token_count = self.tokens.reload_from_state(self.state.as_ref()).await?;
         let pending_rows = self.state.scan(PENDING_CHANNEL_PREFIX, 1024).await?;
         for (key, raw) in pending_rows {
             if let Ok(item) = serde_json::from_value::<PendingChannelInput>(raw) {
-                let tag = format_external_source_tag(&item.source);
-                let _ = self.fg_inbox.deliver(Envelope {
+                let header = format_source_header(&item.source);
+                let _ = self.foreground_inbox.deliver(Envelope {
                     source: Some(item.source),
-                    parts: format_attributed_parts(&tag, item.parts),
+                    parts: prepend_attribution(&header, item.parts),
                     priority: item.priority,
                     channel_event_id: Some(item.event_id),
                     hop: 0,
@@ -299,16 +297,16 @@ impl Gateway {
         &self,
         turn_abort: CancelToken,
     ) -> ActiveForegroundGuard {
-        let seq = self.next_fg_seq.fetch_add(1, Ordering::Relaxed);
+        let seq = self.next_foreground_seq.fetch_add(1, Ordering::Relaxed);
         {
             let mut slot = self
-                .active_fg_abort
+                .active_foreground_abort
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             *slot = Some((seq, turn_abort));
         }
         ActiveForegroundGuard {
-            slot: Arc::clone(&self.active_fg_abort),
+            slot: Arc::clone(&self.active_foreground_abort),
             seq,
         }
     }
@@ -443,12 +441,12 @@ impl Gateway {
                 "trigger 'parts' must not be empty".to_owned(),
             ));
         }
-        if priority != Priority::Urgent && self.fg_inbox.is_saturated() {
+        if priority != Priority::Urgent && self.foreground_inbox.is_saturated() {
             return Err(KernelError::store(
                 crate::error::StoreErrorKind::Unavailable,
                 format!(
                     "foreground priority inbox saturated at max depth ({}); retry shortly",
-                    self.fg_inbox.max_depth()
+                    self.foreground_inbox.max_depth()
                 ),
             ));
         }
@@ -480,10 +478,10 @@ impl Gateway {
                 .await?;
 
             self.push_channel_event(event);
-            let tag = format_external_source_tag(&source);
-            self.fg_inbox.deliver(Envelope {
+            let header = format_source_header(&source);
+            self.foreground_inbox.deliver(Envelope {
                 source: Some(source),
-                parts: format_attributed_parts(&tag, parts),
+                parts: prepend_attribution(&header, parts),
                 priority,
                 channel_event_id: Some(event.id),
                 hop: 0,
@@ -554,7 +552,7 @@ impl Gateway {
     }
 
     async fn cancel_source_and_abort_foreground(&self, source_id: &SourceId) {
-        self.fg_inbox.purge_source(source_id);
+        self.foreground_inbox.purge_source(source_id);
 
         if let Ok(rows) = self.state.scan(PENDING_CHANNEL_PREFIX, 1024).await {
             for (key, raw) in rows {
@@ -568,7 +566,7 @@ impl Gateway {
 
         let token = {
             let slot = self
-                .active_fg_abort
+                .active_foreground_abort
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             slot.as_ref().map(|(_, t)| t.clone())

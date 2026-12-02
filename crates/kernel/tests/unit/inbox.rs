@@ -22,13 +22,6 @@ fn make_envelope(priority: Priority, sid: &str, text: &str) -> Result<Envelope, 
     })
 }
 
-fn part_text(part: &Part) -> Option<&str> {
-    match part {
-        Part::Text { text } => Some(text.as_str()),
-        Part::Blob { .. } | Part::Data { .. } => None,
-    }
-}
-
 #[tokio::test]
 async fn drains_strictly_by_priority_and_allows_urgent_when_saturated() -> TestResult {
     let inbox = PriorityInbox::new(3);
@@ -54,7 +47,7 @@ async fn drains_strictly_by_priority_and_allows_urgent_when_saturated() -> TestR
     let drained = inbox.drain_ready();
     let texts: Vec<&str> = drained
         .iter()
-        .filter_map(|e| part_text(e.parts.first()?))
+        .filter_map(|e| e.parts.first()?.as_text())
         .collect();
     assert_eq!(texts, vec!["urgent-1", "high-1", "norm-1", "low-1"]);
     assert!(inbox.is_empty());
@@ -75,7 +68,7 @@ async fn purge_source_removes_matching_items_and_wait_and_drain_honors_shutdown(
     let shutdown = CancelToken::new();
     let batch = inbox.wait_and_drain(&shutdown).await?;
     assert_eq!(batch.len(), 1);
-    assert_eq!(part_text(&batch[0].parts[0]), Some("b1"));
+    assert_eq!(batch[0].parts[0].as_text(), Some("b1"));
 
     shutdown.cancel();
     assert_eq!(

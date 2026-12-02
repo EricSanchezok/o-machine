@@ -150,7 +150,7 @@ impl ForegroundDriver {
 
         let mut host = ForegroundTurnHost {
             driver: self,
-            label: "foreground".to_owned(),
+            actor_id: "foreground".to_owned(),
             turn_id,
             context_limit_u64,
             last_used_tokens: 0,
@@ -248,7 +248,7 @@ impl ForegroundDriver {
 
 struct ForegroundTurnHost<'a> {
     driver: &'a ForegroundDriver,
-    label: String,
+    actor_id: String,
     turn_id: u64,
     context_limit_u64: u64,
     last_used_tokens: u64,
@@ -277,8 +277,8 @@ impl ForegroundTurnHost<'_> {
 
 #[async_trait]
 impl TurnHost for ForegroundTurnHost<'_> {
-    fn actor_label(&self) -> &str {
-        &self.label
+    fn actor_id(&self) -> &str {
+        &self.actor_id
     }
 
     fn caller(&self) -> Caller {

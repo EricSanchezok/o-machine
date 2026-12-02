@@ -11,7 +11,7 @@ use std::sync::{Arc, RwLock};
 use async_trait::async_trait;
 use proto::capability::{
     CapabilityExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy, KERNEL_GROUP_NAME,
-    MAX_GROUP_NAME_LEN, encode_capability_name, is_valid_group_name, is_valid_tool_name,
+    MAX_GROUP_NAME_LEN, encode_capability_name, is_valid_capability_name, is_valid_group_name,
     sanitize_group_segment,
 };
 use proto::event::{Part, Source};
@@ -304,7 +304,7 @@ pub(super) struct ResolvedCapability {
     pub(super) capability: Arc<dyn Capability>,
 }
 
-struct RegisteredTool {
+struct RegisteredCapability {
     encoded_spec: CapabilitySpec,
     exposure: CapabilityExposure,
     scope: Option<SourceId>,
@@ -316,7 +316,7 @@ struct RegisteredGroupRecord {
     claim: Option<String>,
     instructions: Option<String>,
     owner_node: Option<(SourceId, u64)>,
-    tools: Vec<RegisteredTool>,
+    entries: Vec<RegisteredCapability>,
 }
 
 struct RegistryState {
@@ -350,9 +350,9 @@ impl Default for RegistryState {
 impl RegistryState {
     fn rebuild_snapshots(&mut self) {
         self.by_encoded_name.clear();
-        let mut fg_specs = Vec::new();
-        let mut b_specs = Vec::new();
-        let mut all = Vec::new();
+        let mut foreground_specs = Vec::new();
+        let mut bot_specs = Vec::new();
+        let mut all_specs = Vec::new();
         let mut claims = Vec::new();
         let mut instructions = Vec::new();
 
@@ -382,34 +382,34 @@ impl RegistryState {
                 }
             }
 
-            for tool in &group.tools {
+            for entry in &group.entries {
                 self.by_encoded_name.insert(
-                    tool.encoded_spec.name.clone(),
+                    entry.encoded_spec.name.clone(),
                     (
-                        tool.exposure,
+                        entry.exposure,
                         ResolvedCapability {
-                            scope: tool.scope.clone(),
-                            capability: Arc::clone(&tool.capability),
+                            scope: entry.scope.clone(),
+                            capability: Arc::clone(&entry.capability),
                         },
                     ),
                 );
-                all.push(tool.encoded_spec.clone());
-                if tool.exposure.allows_foreground() {
-                    fg_specs.push(tool.encoded_spec.clone());
+                all_specs.push(entry.encoded_spec.clone());
+                if entry.exposure.allows_foreground() {
+                    foreground_specs.push(entry.encoded_spec.clone());
                 }
-                if tool.exposure.allows_bot() {
-                    b_specs.push(tool.encoded_spec.clone());
+                if entry.exposure.allows_bot() {
+                    bot_specs.push(entry.encoded_spec.clone());
                 }
             }
         }
 
-        fg_specs.sort_by(|a, b| a.name.cmp(&b.name));
-        b_specs.sort_by(|a, b| a.name.cmp(&b.name));
-        all.sort_by(|a, b| a.name.cmp(&b.name));
+        foreground_specs.sort_by(|a, b| a.name.cmp(&b.name));
+        bot_specs.sort_by(|a, b| a.name.cmp(&b.name));
+        all_specs.sort_by(|a, b| a.name.cmp(&b.name));
 
-        self.foreground_specs = Arc::from(fg_specs);
-        self.bot_specs = Arc::from(b_specs);
-        self.all_specs = Arc::from(all);
+        self.foreground_specs = Arc::from(foreground_specs);
+        self.bot_specs = Arc::from(bot_specs);
+        self.all_specs = Arc::from(all_specs);
         self.bot_claims = Arc::from(claims);
         self.bot_instructions = Arc::from(instructions);
     }
@@ -571,13 +571,13 @@ impl CapabilityRegistry {
         &self,
         builtins: Vec<(CapabilityExposure, Arc<dyn Capability>)>,
     ) {
-        let tools = builtins
+        let entries = builtins
             .into_iter()
-            .map(|(exposure, cap)| RegisteredTool {
-                encoded_spec: cap.spec().clone(),
+            .map(|(exposure, capability)| RegisteredCapability {
+                encoded_spec: capability.spec().clone(),
                 exposure,
                 scope: None,
-                capability: cap,
+                capability,
             })
             .collect();
 
@@ -592,7 +592,7 @@ impl CapabilityRegistry {
                 claim: None,
                 instructions: None,
                 owner_node: None,
-                tools,
+                entries,
             },
         );
         state.rebuild_snapshots();
@@ -602,7 +602,7 @@ impl CapabilityRegistry {
     pub fn register_group(
         &self,
         meta: CapabilityGroupMeta,
-        capabilities: Vec<Arc<dyn Capability>>,
+        entries: Vec<Arc<dyn Capability>>,
     ) -> Result<()> {
         if meta.name == KERNEL_GROUP_NAME || !is_valid_group_name(&meta.name) {
             return Err(KernelError::InvalidArgument(format!(
@@ -611,22 +611,22 @@ impl CapabilityRegistry {
             )));
         }
 
-        let mut tools = Vec::with_capacity(capabilities.len());
-        for cap in capabilities {
-            let raw_spec = cap.spec();
-            if !is_valid_tool_name(&raw_spec.name) {
+        let mut registered = Vec::with_capacity(entries.len());
+        for capability in entries {
+            let raw_spec = capability.spec();
+            if !is_valid_capability_name(&raw_spec.name) {
                 return Err(KernelError::InvalidArgument(format!(
-                    "invalid capability tool name '{}' in group '{}'",
+                    "invalid capability name '{}' in group '{}'",
                     raw_spec.name, meta.name
                 )));
             }
             let mut encoded_spec = raw_spec.clone();
             encoded_spec.name = encode_capability_name(&meta.name, &raw_spec.name);
-            tools.push(RegisteredTool {
+            registered.push(RegisteredCapability {
                 encoded_spec,
                 exposure: meta.exposure,
                 scope: None,
-                capability: cap,
+                capability,
             });
         }
 
@@ -641,7 +641,7 @@ impl CapabilityRegistry {
                 claim: meta.claim,
                 instructions: meta.instructions,
                 owner_node: None,
-                tools,
+                entries: registered,
             },
         );
         state.rebuild_snapshots();
@@ -689,9 +689,9 @@ impl CapabilityRegistry {
                 )));
             }
             for entry in &group.entries {
-                if !is_valid_tool_name(&entry.name) {
+                if !is_valid_capability_name(&entry.name) {
                     return Err(KernelError::InvalidArgument(format!(
-                        "invalid remote tool name '{}' in group '{}'",
+                        "invalid remote capability name '{}' in group '{}'",
                         entry.name, group.name
                     )));
                 }
@@ -713,11 +713,11 @@ impl CapabilityRegistry {
                 .groups
                 .retain(|_, g| !matches!(&g.owner_node, Some((owner, _)) if owner == &source_id));
 
-            for (ns_group, raw_group) in prepared {
-                let mut tools = Vec::with_capacity(raw_group.entries.len());
+            for (namespaced_group, raw_group) in prepared {
+                let mut entries = Vec::with_capacity(raw_group.entries.len());
                 for raw_spec in raw_group.entries {
                     let mut encoded_spec = raw_spec.clone();
-                    encoded_spec.name = encode_capability_name(&ns_group, &raw_spec.name);
+                    encoded_spec.name = encode_capability_name(&namespaced_group, &raw_spec.name);
                     let remote_cap = Arc::new(RemoteCapability {
                         spec: raw_spec,
                         raw_group: raw_group.name.clone(),
@@ -727,7 +727,7 @@ impl CapabilityRegistry {
                         pending: Arc::clone(&self.pending_remote),
                         next_seq: Arc::clone(&self.remote_seq),
                     });
-                    tools.push(RegisteredTool {
+                    entries.push(RegisteredCapability {
                         encoded_spec,
                         exposure: raw_group.exposure,
                         scope: Some(source_id.clone()),
@@ -735,13 +735,13 @@ impl CapabilityRegistry {
                     });
                 }
                 state.groups.insert(
-                    ns_group,
+                    namespaced_group,
                     RegisteredGroupRecord {
                         exposure: raw_group.exposure,
                         claim: raw_group.claim,
                         instructions: raw_group.instructions,
                         owner_node: Some((source_id.clone(), epoch)),
-                        tools,
+                        entries,
                     },
                 );
             }

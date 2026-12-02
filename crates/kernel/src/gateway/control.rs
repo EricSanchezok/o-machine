@@ -6,9 +6,10 @@
 //! `blob.*`, `state.*`, `bot.*`, `event.*`, `capability.*`, `model.*`, and `token.*`).
 
 use proto::event::Priority;
-use proto::{BlobId, BotId, Value};
+use proto::{BlobId, Value};
 use serde_json::json;
 
+use crate::bot::BotPool;
 use crate::capability::Caller;
 use crate::error::{KernelError, Result};
 use crate::gateway::auth::{TokenPolicy, parse_sha256_hex, sha256_digest};
@@ -71,7 +72,7 @@ pub(super) async fn dispatch_control_op(gw: &Gateway, op: &str, payload: Value) 
         "state.scan" => control_state_scan(gw, &payload).await,
         "bot.roster" => Ok(json!({ "bots": gw.bots.roster_snapshot().as_ref() })),
         "bot.get" => {
-            let id = BotId::new(required_str(&payload, "bot_id")?)?;
+            let id = BotPool::parse_bot_id(required_str(&payload, "bot_id")?)?;
             let bot = gw.bots.get(&id).await?;
             Ok(json!({ "bot": bot }))
         }
@@ -79,12 +80,12 @@ pub(super) async fn dispatch_control_op(gw: &Gateway, op: &str, payload: Value) 
         "bot.spawn" => control_bot_spawn(gw, &payload).await,
         "bot.talk" => control_bot_talk(gw, &payload).await,
         "bot.stop" => {
-            let id = BotId::new(required_str(&payload, "bot_id")?)?;
+            let id = BotPool::parse_bot_id(required_str(&payload, "bot_id")?)?;
             let stopped = gw.bots.stop(&id).await?;
             Ok(json!({ "bot_id": id, "stopped": stopped }))
         }
         "bot.close" => {
-            let id = BotId::new(required_str(&payload, "bot_id")?)?;
+            let id = BotPool::parse_bot_id(required_str(&payload, "bot_id")?)?;
             let bot = gw.bots.close(&id).await?;
             Ok(json!({ "bot": bot }))
         }
@@ -132,7 +133,7 @@ async fn control_bot_spawn(gw: &Gateway, payload: &Value) -> Result<Value> {
 }
 
 async fn control_bot_talk(gw: &Gateway, payload: &Value) -> Result<Value> {
-    let bot_id = BotId::new(required_str(payload, "bot_id")?)?;
+    let bot_id = BotPool::parse_bot_id(required_str(payload, "bot_id")?)?;
     let message = required_str(payload, "message")?.to_owned();
     let priority = match payload.get("priority") {
         Some(Value::Null) | None => Priority::Normal,
@@ -146,7 +147,7 @@ async fn control_bot_talk(gw: &Gateway, payload: &Value) -> Result<Value> {
 }
 
 async fn control_bot_events(gw: &Gateway, payload: &Value) -> Result<Value> {
-    let bot_id = required_str(payload, "bot_id")?;
+    let bot_id = BotPool::parse_bot_id(required_str(payload, "bot_id")?)?;
     let since_id = payload.get("since_id").and_then(Value::as_u64).unwrap_or(0);
     let limit = payload
         .get("limit")
@@ -156,7 +157,7 @@ async fn control_bot_events(gw: &Gateway, payload: &Value) -> Result<Value> {
         .clamp(1, gw.max_sync_batch);
     let events = gw
         .events
-        .list_since(Timeline::Bot(bot_id), since_id, limit)
+        .list_since(Timeline::Bot(bot_id.as_str()), since_id, limit)
         .await?;
     Ok(json!({ "bot_id": bot_id, "events": events }))
 }

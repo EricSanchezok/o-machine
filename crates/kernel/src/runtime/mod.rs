@@ -15,6 +15,7 @@ pub use align::{
 pub use hook::{ContextHook, DynamicInjector, HookTarget, HookView, StaticSlot};
 pub use inbox::{Envelope, PriorityInbox};
 
+pub(crate) use align::format_archive_transcript;
 pub(crate) use turn::{
-    TurnDeps, TurnHost, TurnOutcome, format_attributed_parts, format_external_source_tag, run_turn,
+    TurnDeps, TurnHost, TurnOutcome, format_source_header, prepend_attribution, run_turn,
 };

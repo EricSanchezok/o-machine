@@ -88,7 +88,7 @@ pub struct Kernel {
     telemetry: Arc<dyn Telemetry>,
     metrics: Arc<RuntimeMetrics>,
     capabilities: Arc<CapabilityRegistry>,
-    fg_inbox: Arc<PriorityInbox>,
+    foreground_inbox: Arc<PriorityInbox>,
     bots: Arc<BotPool>,
     gateway: Arc<Gateway>,
     foreground: ForegroundDriver,
@@ -152,7 +152,7 @@ impl Kernel {
         let metrics = Arc::new(RuntimeMetrics::new());
         let capabilities = capabilities
             .unwrap_or_else(|| Arc::new(CapabilityRegistry::with_metrics(Arc::clone(&metrics))));
-        let fg_inbox = Arc::new(PriorityInbox::with_metrics(
+        let foreground_inbox = Arc::new(PriorityInbox::with_metrics(
             config.foreground_inbox_capacity,
             Arc::clone(&metrics),
         ));
@@ -192,7 +192,7 @@ impl Kernel {
             telemetry: Arc::clone(&telemetry),
             metrics: Arc::clone(&metrics),
             capabilities: Arc::clone(&capabilities),
-            fg_inbox: Arc::clone(&fg_inbox),
+            foreground_inbox: Arc::clone(&foreground_inbox),
             shutdown: shutdown.clone(),
         }));
 
@@ -206,7 +206,7 @@ impl Kernel {
             metrics: Arc::clone(&metrics),
             capabilities: Arc::clone(&capabilities),
             bots: Arc::clone(&bots),
-            fg_inbox: Arc::clone(&fg_inbox),
+            foreground_inbox: Arc::clone(&foreground_inbox),
             session_stream_capacity: config.session_stream_capacity,
             max_sync_batch: config.max_sync_batch,
             ephemeral_blob_ttl: config.ephemeral_blob_ttl,
@@ -214,7 +214,7 @@ impl Kernel {
 
         let builtins = build_kernel_builtins(
             &bots,
-            &fg_inbox,
+            &foreground_inbox,
             &events,
             &gateway,
             config.bot.max_inline_result_bytes,
@@ -225,7 +225,7 @@ impl Kernel {
             config: &config,
             static_slots,
             hooks,
-            fg_inbox: Arc::clone(&fg_inbox),
+            foreground_inbox: Arc::clone(&foreground_inbox),
             gateway: Arc::clone(&gateway),
             bots: Arc::clone(&bots),
             capabilities: Arc::clone(&capabilities),
@@ -246,7 +246,7 @@ impl Kernel {
             telemetry,
             metrics,
             capabilities,
-            fg_inbox,
+            foreground_inbox,
             bots,
             gateway,
             foreground,
@@ -277,7 +277,7 @@ impl Kernel {
     /// Returns Foreground's [`PriorityInbox`].
     #[inline]
     pub fn foreground_inbox(&self) -> &Arc<PriorityInbox> {
-        &self.fg_inbox
+        &self.foreground_inbox
     }
 
     /// Returns the lock-free [`RuntimeMetrics`] register bank.
@@ -395,7 +395,7 @@ struct AssembleForegroundParams<'a> {
     config: &'a KernelConfig,
     static_slots: Arc<[StaticSlot]>,
     hooks: Arc<[Arc<dyn ContextHook>]>,
-    fg_inbox: Arc<PriorityInbox>,
+    foreground_inbox: Arc<PriorityInbox>,
     gateway: Arc<Gateway>,
     bots: Arc<BotPool>,
     capabilities: Arc<CapabilityRegistry>,
@@ -410,44 +410,48 @@ struct AssembleForegroundParams<'a> {
     shutdown: CancelToken,
 }
 
-fn assemble_foreground_driver(p: AssembleForegroundParams<'_>) -> ForegroundDriver {
+fn assemble_foreground_driver(params: AssembleForegroundParams<'_>) -> ForegroundDriver {
     let compactor = Arc::new(ForegroundCompactor::new(ForegroundCompactorInit {
-        model: p.config.default_model.clone(),
-        watermark_pct: p.config.foreground_compaction_watermark_pct,
-        min_recent_groups: p.config.foreground_min_recent_groups,
-        history_scan_limit: p.config.foreground_history_limit.saturating_mul(2).max(64),
-        infer: p.infer.clone(),
-        events: Arc::clone(&p.events),
-        state: Arc::clone(&p.state),
-        telemetry: Arc::clone(&p.telemetry),
-        clock: Arc::clone(&p.clock),
-        shutdown: p.shutdown.clone(),
+        model: params.config.default_model.clone(),
+        watermark_pct: params.config.foreground_compaction_watermark_pct,
+        min_recent_groups: params.config.foreground_min_recent_groups,
+        history_scan_limit: params
+            .config
+            .foreground_history_limit
+            .saturating_mul(2)
+            .max(64),
+        infer: params.infer.clone(),
+        events: Arc::clone(&params.events),
+        state: Arc::clone(&params.state),
+        telemetry: Arc::clone(&params.telemetry),
+        clock: Arc::clone(&params.clock),
+        shutdown: params.shutdown.clone(),
     }));
 
     ForegroundDriver::new(ForegroundDriverInit {
-        model: p.config.default_model.clone(),
-        history_limit: p.config.foreground_history_limit,
-        max_static_bytes: p.config.max_static_slot_bytes,
-        max_dynamic_bytes: p.config.max_dynamic_hook_bytes,
-        capability_idle_timeout: p.config.bot.capability_idle_timeout,
-        stuck_warn_threshold: p.config.bot.stuck_warn_threshold,
-        stuck_abort_threshold: p.config.bot.stuck_abort_threshold,
-        max_inline_bytes: p.config.bot.max_inline_result_bytes,
-        static_slots: p.static_slots,
-        hooks: p.hooks,
-        inbox: p.fg_inbox,
+        model: params.config.default_model.clone(),
+        history_limit: params.config.foreground_history_limit,
+        max_static_bytes: params.config.max_static_slot_bytes,
+        max_dynamic_bytes: params.config.max_dynamic_hook_bytes,
+        capability_idle_timeout: params.config.bot.capability_idle_timeout,
+        stuck_warn_threshold: params.config.bot.stuck_warn_threshold,
+        stuck_abort_threshold: params.config.bot.stuck_abort_threshold,
+        max_inline_bytes: params.config.bot.max_inline_result_bytes,
+        static_slots: params.static_slots,
+        hooks: params.hooks,
+        inbox: params.foreground_inbox,
         compactor,
-        gateway: p.gateway,
-        bots: p.bots,
-        capabilities: p.capabilities,
-        events: p.events,
-        state: p.state,
-        blobs: p.blobs,
-        oracle: p.oracle,
-        infer: p.infer,
-        telemetry: p.telemetry,
-        metrics: p.metrics,
-        clock: p.clock,
-        shutdown: p.shutdown,
+        gateway: params.gateway,
+        bots: params.bots,
+        capabilities: params.capabilities,
+        events: params.events,
+        state: params.state,
+        blobs: params.blobs,
+        oracle: params.oracle,
+        infer: params.infer,
+        telemetry: params.telemetry,
+        metrics: params.metrics,
+        clock: params.clock,
+        shutdown: params.shutdown,
     })
 }

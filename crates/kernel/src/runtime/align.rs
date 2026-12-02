@@ -5,6 +5,7 @@
 //! Pure deterministic context alignment, compaction cut-point selection, and emergency overflow trimming.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
 use proto::event::{Event, EventKind, Part};
 
@@ -202,4 +203,79 @@ pub fn trim_context_for_overflow(ctx: &mut Context) -> bool {
     ctx.items = groups.into_iter().skip(drop_count).flatten().collect();
     align_context_items(&mut ctx.items);
     true
+}
+
+/// Renders an archived slice of [`Event`]s (plus an optional `previous_summary`) into a bounded
+/// Markdown transcript shared by both Foreground and `Bot` compactors.
+pub(crate) fn format_archive_transcript(
+    previous_summary: Option<&str>,
+    events: &[Event],
+) -> String {
+    let mut buf = String::new();
+    if let Some(prev) = previous_summary.filter(|s| !s.is_empty()) {
+        let _ = writeln!(buf, "<previous_summary>\n{prev}\n</previous_summary>\n");
+    }
+    buf.push_str("<events_to_archive>\n");
+    for event in events {
+        match &event.kind {
+            EventKind::User { parts } => {
+                let _ = writeln!(
+                    buf,
+                    "[User #{}] {}",
+                    event.id,
+                    summarize_parts_preview(parts)
+                );
+            }
+            EventKind::Assistant(turn) => {
+                let calls: Vec<&str> = turn.calls.iter().map(|c| c.name.as_str()).collect();
+                let _ = writeln!(
+                    buf,
+                    "[Assistant #{} calls={:?}] {}",
+                    event.id,
+                    calls,
+                    summarize_parts_preview(&turn.parts)
+                );
+            }
+            EventKind::CapabilityResult {
+                call_id,
+                parts,
+                is_error,
+            } => {
+                let _ = writeln!(
+                    buf,
+                    "[Result #{} call={call_id} err={is_error}] {}",
+                    event.id,
+                    summarize_parts_preview(parts)
+                );
+            }
+        }
+    }
+    buf.push_str("</events_to_archive>");
+    buf
+}
+
+fn summarize_parts_preview(parts: &[Part]) -> String {
+    let mut out = String::new();
+    for part in parts {
+        match part {
+            Part::Text { text } => {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(text);
+            }
+            Part::Blob { id, mime, .. } => {
+                let _ = write!(out, "[blob {id} {mime}]");
+            }
+            Part::Data { kind, .. } => {
+                let _ = write!(out, "[data {kind}]");
+            }
+        }
+    }
+    if out.len() > 2048 {
+        let end = out.floor_char_boundary(2048);
+        out.truncate(end);
+        out.push_str("...[truncated]");
+    }
+    out
 }

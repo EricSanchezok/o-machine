@@ -42,6 +42,16 @@ impl TokenPolicy {
         }
     }
 
+    /// Grants Control Plane access only for `source_id`.
+    pub fn control_only(source_id: SourceId) -> Self {
+        Self {
+            source_id,
+            allow_data: false,
+            allow_control: true,
+            allow_capability: false,
+        }
+    }
+
     /// Grants Capability Plane access only for `source_id`.
     pub fn capability_only(source_id: SourceId) -> Self {
         Self {

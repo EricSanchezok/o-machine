@@ -26,7 +26,7 @@ use crate::store::BlobStore;
 use crate::telemetry::{RuntimeMetrics, Telemetry, TelemetryEntry};
 
 #[derive(Debug, Clone)]
-struct SingleCallOutcome {
+struct CallOutcome {
     parts: Vec<Part>,
     is_error: bool,
     was_cancelled: bool,
@@ -34,7 +34,7 @@ struct SingleCallOutcome {
 
 /// Shared execution dependencies passed to [`execute_batch`].
 #[derive(Clone, Copy)]
-pub(crate) struct BatchExecParams<'a> {
+pub(crate) struct BatchDeps<'a> {
     pub(crate) registry: &'a Arc<CapabilityRegistry>,
     pub(crate) blobs: &'a Arc<dyn BlobStore>,
     pub(crate) telemetry: &'a Arc<dyn Telemetry>,
@@ -46,7 +46,7 @@ pub(crate) struct BatchExecParams<'a> {
 
 /// Converged result of executing a batch of [`CapabilityCall`]s in deterministic `0..calls.len()` order.
 #[derive(Debug)]
-pub(crate) struct BatchExecOutcome {
+pub(crate) struct BatchOutcome {
     /// `(EventKind::CapabilityResult, interrupted)` pairs aligned 1:1 with input `calls`.
     pub(crate) results: Vec<(EventKind, bool)>,
     /// `true` when every call in the batch returned an error or cancellation.
@@ -59,18 +59,18 @@ pub(crate) struct BatchExecOutcome {
 // Derived: every persisted `tool_use` (`CapabilityCall`) must be followed by a matching `tool_result`
 // (`CapabilityResult`), even when cancelled or errored mid-batch, to prevent permanent HTTP 400 rejection.
 pub(crate) async fn execute_batch(
-    params: BatchExecParams<'_>,
+    deps: BatchDeps<'_>,
     calls: &[CapabilityCall],
     caller: &Caller,
     cancel: &CancelToken,
-) -> BatchExecOutcome {
+) -> BatchOutcome {
     if cancel.is_cancelled() {
         let results = calls
             .iter()
-            .map(|c| {
+            .map(|call| {
                 (
                     EventKind::CapabilityResult {
-                        call_id: c.call_id.clone(),
+                        call_id: call.call_id.clone(),
                         parts: vec![Part::text("[cancelled]")],
                         is_error: true,
                     },
@@ -78,36 +78,36 @@ pub(crate) async fn execute_batch(
                 )
             })
             .collect();
-        return BatchExecOutcome {
+        return BatchOutcome {
             results,
             all_errored: true,
         };
     }
 
-    let mut outcomes: Vec<Option<SingleCallOutcome>> = vec![None; calls.len()];
+    let mut outcomes: Vec<Option<CallOutcome>> = vec![None; calls.len()];
     let mut set = JoinSet::new();
 
     for (idx, call) in calls.iter().enumerate() {
-        match params.registry.resolve_for_caller(&call.name, caller) {
+        match deps.registry.resolve_for_caller(&call.name, caller) {
             Ok(resolved) => {
-                let reg = Arc::clone(params.registry);
-                let tel = Arc::clone(params.telemetry);
-                let clk = Arc::clone(params.clock);
-                let met = Arc::clone(params.metrics);
-                let idle_timeout = params.idle_timeout;
-                let max_inline_bytes = params.max_inline_bytes;
+                let registry = Arc::clone(deps.registry);
+                let telemetry = Arc::clone(deps.telemetry);
+                let clock = Arc::clone(deps.clock);
+                let metrics = Arc::clone(deps.metrics);
+                let idle_timeout = deps.idle_timeout;
+                let max_inline_bytes = deps.max_inline_bytes;
                 let call_name = call.name.clone();
                 let args = call.args.clone();
                 let invoke_ctx =
-                    InvokeContext::new(caller.clone(), Arc::clone(params.blobs), cancel.child());
+                    InvokeContext::new(caller.clone(), Arc::clone(deps.blobs), cancel.child());
 
                 set.spawn(async move {
-                    let out = execute_one(
-                        ExecuteOneDeps {
-                            registry: &reg,
-                            telemetry: &tel,
-                            clock: &clk,
-                            metrics: &met,
+                    let outcome = execute_call(
+                        CallDeps {
+                            registry: &registry,
+                            telemetry: &telemetry,
+                            clock: &clock,
+                            metrics: &metrics,
                             idle_timeout,
                             max_inline_bytes,
                         },
@@ -117,22 +117,22 @@ pub(crate) async fn execute_batch(
                         invoke_ctx,
                     )
                     .await;
-                    (idx, out)
+                    (idx, outcome)
                 });
             }
             Err(err) => {
-                outcomes[idx] = Some(failed_outcome(params.metrics, err.to_string()));
+                outcomes[idx] = Some(failed_outcome(deps.metrics, err.to_string()));
             }
         }
     }
 
     while let Some(joined) = set.join_next().await {
         match joined {
-            Ok((idx, out)) => outcomes[idx] = Some(out),
+            Ok((idx, outcome)) => outcomes[idx] = Some(outcome),
             Err(join_err) => {
                 let fallback = if join_err.is_panic() {
                     failed_outcome(
-                        params.metrics,
+                        deps.metrics,
                         "capability task panicked unexpectedly".to_owned(),
                     )
                 } else {
@@ -165,13 +165,13 @@ pub(crate) async fn execute_batch(
         ));
     }
 
-    BatchExecOutcome {
+    BatchOutcome {
         results,
         all_errored,
     }
 }
 
-struct ExecuteOneDeps<'a> {
+struct CallDeps<'a> {
     registry: &'a Arc<CapabilityRegistry>,
     telemetry: &'a Arc<dyn Telemetry>,
     clock: &'a Arc<dyn Clock>,
@@ -180,13 +180,13 @@ struct ExecuteOneDeps<'a> {
     max_inline_bytes: usize,
 }
 
-async fn execute_one(
-    deps: ExecuteOneDeps<'_>,
+async fn execute_call(
+    deps: CallDeps<'_>,
     encoded_name: &str,
     resolved: ResolvedCapability,
     args: Value,
     ctx: InvokeContext,
-) -> SingleCallOutcome {
+) -> CallOutcome {
     let lock_keys = resolved.capability.locks(&args);
     let _lease_guard = match deps
         .registry
@@ -205,9 +205,9 @@ async fn execute_one(
         cancel: child_cancel.clone(),
         ..ctx
     };
-    let cap: Arc<dyn Capability> = resolved.capability;
+    let capability: Arc<dyn Capability> = resolved.capability;
 
-    let mut join_handle = tokio::spawn(async move { cap.invoke(args, invoke_ctx).await });
+    let mut join_handle = tokio::spawn(async move { capability.invoke(args, invoke_ctx).await });
     let watched = run_with_idle_timeout(deps.idle_timeout, &heartbeat, &mut join_handle).await;
 
     match watched {
@@ -221,7 +221,7 @@ async fn execute_one(
                 deps.max_inline_bytes,
             )
             .await;
-            SingleCallOutcome {
+            CallOutcome {
                 parts: bounded,
                 is_error: false,
                 was_cancelled: false,
@@ -266,18 +266,18 @@ async fn execute_one(
     }
 }
 
-fn cancelled_outcome() -> SingleCallOutcome {
-    SingleCallOutcome {
+fn cancelled_outcome() -> CallOutcome {
+    CallOutcome {
         parts: vec![Part::text("[cancelled]")],
         is_error: true,
         was_cancelled: true,
     }
 }
 
-fn failed_outcome(metrics: &RuntimeMetrics, msg: String) -> SingleCallOutcome {
+fn failed_outcome(metrics: &RuntimeMetrics, message: String) -> CallOutcome {
     metrics.record_capability_outcome(true);
-    SingleCallOutcome {
-        parts: vec![Part::text(msg)],
+    CallOutcome {
+        parts: vec![Part::text(message)],
         is_error: true,
         was_cancelled: false,
     }

@@ -19,7 +19,7 @@ use crate::error::{KernelError, OracleErrorKind, Result};
 use crate::store::BlobStore;
 use crate::telemetry::{RuntimeMetrics, Telemetry, TelemetryEntry, Usage};
 
-/// Transient single-step model input projected from `EventStore`, `StateStore`, and `RuntimeView`.
+/// Transient single-step model input projected from `EventStore`, `BotStore`, `StateStore`, and `ContextHook`.
 ///
 /// Aligns 1:1 with provider APIs (top-level `system` instructions plus `EventKind` turn items).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

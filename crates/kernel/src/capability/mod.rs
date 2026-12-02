@@ -18,6 +18,6 @@ pub use registry::{
     GroupInstructions, InvokeContext,
 };
 
-pub(crate) use executor::{BatchExecParams, execute_batch};
+pub(crate) use executor::{BatchDeps, execute_batch};
 pub(crate) use guard::BudgetTracker;
 pub(crate) use offload::ReadBlobCapability;

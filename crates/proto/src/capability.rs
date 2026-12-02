@@ -15,8 +15,8 @@ pub const KERNEL_GROUP_NAME: &str = "kernel";
 /// Maximum length of a `CapabilityGroup::name` (`<= 30` so `<group>__<tool>` never exceeds `64` chars).
 pub const MAX_GROUP_NAME_LEN: usize = 30;
 
-/// Maximum length of a `CapabilitySpec::name` (`<= 32` so `<group>__<tool>` never exceeds `64` chars).
-pub const MAX_TOOL_NAME_LEN: usize = 32;
+/// Maximum length of a `CapabilitySpec::name` (`<= 32` so `<group>__<name>` never exceeds `64` chars).
+pub const MAX_CAPABILITY_NAME_LEN: usize = 32;
 
 /// Stage-1 kernel exposure gate declaring which agent tier may mount a [`CapabilityGroup`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -115,27 +115,27 @@ pub fn is_valid_group_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-/// Validates that `name` is `1..=MAX_TOOL_NAME_LEN` ASCII `[a-zA-Z0-9_-]` characters.
+/// Validates that `name` is `1..=MAX_CAPABILITY_NAME_LEN` ASCII `[a-zA-Z0-9_-]` characters.
 #[inline]
-pub fn is_valid_tool_name(name: &str) -> bool {
+pub fn is_valid_capability_name(name: &str) -> bool {
     !name.is_empty()
-        && name.len() <= MAX_TOOL_NAME_LEN
+        && name.len() <= MAX_CAPABILITY_NAME_LEN
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-/// Encodes `(group, tool)` into the provider-safe callable tool name (`<= 64` chars).
+/// Encodes `(group, name)` into the provider-safe callable capability name (`<= 64` chars).
 #[inline]
-pub fn encode_capability_name(group: &str, tool: &str) -> String {
+pub fn encode_capability_name(group: &str, name: &str) -> String {
     if group == KERNEL_GROUP_NAME {
-        tool.to_owned()
+        name.to_owned()
     } else {
-        format!("{group}__{tool}")
+        format!("{group}__{name}")
     }
 }
 
-/// Decodes an encoded callable tool name back into `(group, raw_tool_name)`.
+/// Decodes an encoded callable capability name back into `(group, raw_capability_name)`.
 #[inline]
 pub fn decode_capability_name(encoded: &str) -> (&str, &str) {
     encoded

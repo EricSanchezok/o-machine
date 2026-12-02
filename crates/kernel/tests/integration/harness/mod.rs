@@ -166,10 +166,7 @@ pub(crate) fn call_turn(call_id: &str, name: &str, args: Value) -> AssistantTurn
 pub(crate) fn concat_parts_text(parts: &[Part]) -> String {
     parts
         .iter()
-        .filter_map(|p| match p {
-            Part::Text { text } => Some(text.as_str()),
-            Part::Blob { .. } | Part::Data { .. } => None,
-        })
+        .filter_map(Part::as_text)
         .collect::<Vec<_>>()
         .join("\n")
 }

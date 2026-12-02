@@ -92,6 +92,15 @@ impl Part {
             payload,
         }
     }
+
+    /// Borrows the UTF-8 slice when `self` is [`Part::Text`], or `None` for binary/data parts.
+    #[inline]
+    pub fn as_text(&self) -> Option<&str> {
+        match self {
+            Self::Text { text } => Some(text.as_str()),
+            Self::Blob { .. } | Self::Data { .. } => None,
+        }
+    }
 }
 
 /// Raw binary payload transferred over the Control Plane and stored in `BlobStore`.

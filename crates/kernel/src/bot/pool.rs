@@ -17,7 +17,7 @@ use serde_json::json;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-use crate::bot::compactor::{BotCompactionParams, maybe_compact_bot};
+use crate::bot::compactor::{BotCompactionDeps, maybe_compact_bot};
 use crate::bot::context::{BotContextBuild, build_bot_context};
 use crate::cancel::CancelToken;
 use crate::capability::{Caller, CapabilityRegistry, RunBudget};
@@ -26,7 +26,7 @@ use crate::error::{KernelError, Result};
 use crate::oracle::{Context, InferCaller, InferDelta, ModelSpec, Oracle};
 use crate::runtime::{
     ContextHook, Envelope, PriorityInbox, StaticSlot, TurnDeps, TurnHost, TurnOutcome,
-    format_attributed_parts, run_turn,
+    prepend_attribution, run_turn,
 };
 use crate::store::{
     BlobStore, BotAnchor, BotPage, BotQuery, BotRecord, BotStatus, BotStore, BotSummary,
@@ -98,7 +98,7 @@ pub(crate) struct BotPoolInit {
     pub(crate) telemetry: Arc<dyn Telemetry>,
     pub(crate) metrics: Arc<RuntimeMetrics>,
     pub(crate) capabilities: Arc<CapabilityRegistry>,
-    pub(crate) fg_inbox: Arc<PriorityInbox>,
+    pub(crate) foreground_inbox: Arc<PriorityInbox>,
     pub(crate) shutdown: CancelToken,
 }
 
@@ -125,7 +125,7 @@ pub struct BotPool {
     telemetry: Arc<dyn Telemetry>,
     metrics: Arc<RuntimeMetrics>,
     capabilities: Arc<CapabilityRegistry>,
-    fg_inbox: Arc<PriorityInbox>,
+    foreground_inbox: Arc<PriorityInbox>,
     shutdown: CancelToken,
     semaphore: Arc<Semaphore>,
     active: Mutex<HashMap<BotId, ActiveBotHandle>>,
@@ -162,7 +162,7 @@ impl BotPool {
             telemetry: init.telemetry,
             metrics: init.metrics,
             capabilities: init.capabilities,
-            fg_inbox: init.fg_inbox,
+            foreground_inbox: init.foreground_inbox,
             shutdown: init.shutdown,
             semaphore: Arc::new(Semaphore::new(permits)),
             active: Mutex::new(HashMap::new()),
@@ -170,6 +170,13 @@ impl BotPool {
             tasks: Mutex::new(JoinSet::new()),
             next_id_seq: AtomicU64::new(1),
         }
+    }
+
+    /// Parses a [`BotId`] argument, tolerating an optional `"bot:"` prefix copied from `[from: bot:<id>]` headers.
+    pub(crate) fn parse_bot_id(raw: &str) -> Result<BotId> {
+        let trimmed = raw.trim();
+        let canonical = trimmed.strip_prefix("bot:").unwrap_or(trimmed);
+        Ok(BotId::new(canonical)?)
     }
 
     /// Number of currently active (`Running`) Bots.
@@ -283,10 +290,10 @@ impl BotPool {
             ));
         }
 
-        let (sender_prefix, sender_source, next_hop) = self.validate_sender(caller, bot_id)?;
+        let (sender_header, sender_source, next_hop) = self.validate_sender(caller, bot_id)?;
         let envelope = Envelope {
             source: Some(sender_source),
-            parts: format_attributed_parts(&sender_prefix, vec![Part::text(trimmed)]),
+            parts: prepend_attribution(&sender_header, vec![Part::text(trimmed)]),
             priority,
             channel_event_id: None,
             hop: next_hop,
@@ -517,13 +524,13 @@ impl BotPool {
     }
 
     fn notify_foreground_failure(&self, bot_id: &BotId, name: &str, error_msg: &str) {
-        let Ok(src_id) = SourceId::new("kernel") else {
+        let Ok(source_id) = SourceId::new("kernel") else {
             return;
         };
-        let src = Source::new(src_id, "kernel");
-        let text = format!("[from: kernel] Bot {bot_id} ({name}) failed: {error_msg}");
-        let _ = self.fg_inbox.deliver(Envelope {
-            source: Some(src),
+        let source = Source::new(source_id, "kernel");
+        let text = format!("[from: kernel]\nBot {bot_id} ({name}) failed: {error_msg}");
+        let _ = self.foreground_inbox.deliver(Envelope {
+            source: Some(source),
             parts: vec![Part::text(text)],
             priority: Priority::High,
             channel_event_id: None,
@@ -615,7 +622,7 @@ impl BotPool {
             .unwrap_or_else(|| fallback_model_spec(&self.model));
         let mut host = BotTurnHost {
             pool: self,
-            label: format!("bot:{bot_id}"),
+            actor_id: format!("bot:{bot_id}"),
             record,
             current_hop: 0,
             context_limit: model_spec.max_context_tokens,
@@ -697,7 +704,7 @@ impl BotPool {
             record.status = BotStatus::Closed;
             record.updated_at = self.clock.now_ms();
             let _ = self.bots.put(&record).await;
-            self.metrics.record_bot_run_terminal(false, true);
+            self.metrics.inc_cancelled_bot_runs();
             return;
         }
 
@@ -709,7 +716,7 @@ impl BotPool {
                 }
                 record.updated_at = self.clock.now_ms();
                 let _ = self.bots.put(&record).await;
-                self.metrics.record_bot_run_terminal(true, false);
+                self.metrics.inc_completed_bot_runs();
             }
             Ok(TurnOutcome::Aborted { partial_event }) => {
                 record.status = BotStatus::Cancelled;
@@ -720,7 +727,7 @@ impl BotPool {
                 }
                 record.updated_at = self.clock.now_ms();
                 let _ = self.bots.put(&record).await;
-                self.metrics.record_bot_run_terminal(false, true);
+                self.metrics.inc_cancelled_bot_runs();
             }
             Err(err) => {
                 let msg = err.to_string();
@@ -728,7 +735,7 @@ impl BotPool {
                 record.last_summary = Some(msg.clone());
                 record.updated_at = self.clock.now_ms();
                 let _ = self.bots.put(&record).await;
-                self.metrics.record_bot_run_terminal(false, false);
+                self.metrics.inc_failed_bot_runs();
                 self.notify_foreground_failure(bot_id, &record.name, &msg);
             }
         }
@@ -737,7 +744,7 @@ impl BotPool {
 
 struct BotTurnHost<'a> {
     pool: &'a BotPool,
-    label: String,
+    actor_id: String,
     record: BotRecord,
     current_hop: u8,
     context_limit: usize,
@@ -776,8 +783,8 @@ impl BotTurnHost<'_> {
 
 #[async_trait]
 impl TurnHost for BotTurnHost<'_> {
-    fn actor_label(&self) -> &str {
-        &self.label
+    fn actor_id(&self) -> &str {
+        &self.actor_id
     }
 
     fn caller(&self) -> Caller {
@@ -822,7 +829,7 @@ impl TurnHost for BotTurnHost<'_> {
         self.pool.bots.put(&self.record).await?;
 
         let _ = maybe_compact_bot(
-            BotCompactionParams {
+            BotCompactionDeps {
                 model: &self.pool.model,
                 context_limit: self.context_limit,
                 watermark_pct: self.pool.config.compaction_watermark_pct,

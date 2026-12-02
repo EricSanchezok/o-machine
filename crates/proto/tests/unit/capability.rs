@@ -6,8 +6,8 @@
 
 use proto::capability::{
     CapabilityCall, CapabilityExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy,
-    KERNEL_GROUP_NAME, decode_capability_name, encode_capability_name, is_valid_group_name,
-    is_valid_tool_name, sanitize_group_segment,
+    KERNEL_GROUP_NAME, decode_capability_name, encode_capability_name, is_valid_capability_name,
+    is_valid_group_name, sanitize_group_segment,
 };
 use serde_json::json;
 
@@ -72,9 +72,9 @@ fn group_and_tool_name_encoding_is_bijective_and_provider_safe() {
     assert!(!is_valid_group_name("bad:colon"));
     assert!(!is_valid_group_name("bad/slash"));
 
-    assert!(is_valid_tool_name("join_world"));
-    assert!(!is_valid_tool_name(""));
-    assert!(!is_valid_tool_name("bad:tool"));
+    assert!(is_valid_capability_name("join_world"));
+    assert!(!is_valid_capability_name(""));
+    assert!(!is_valid_capability_name("bad:tool"));
 
     assert_eq!(encode_capability_name(KERNEL_GROUP_NAME, "talk"), "talk");
     assert_eq!(decode_capability_name("talk"), (KERNEL_GROUP_NAME, "talk"));

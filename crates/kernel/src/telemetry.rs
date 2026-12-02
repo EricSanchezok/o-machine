@@ -89,7 +89,7 @@ pub struct MetricsSnapshot {
     /// `true` while the Foreground single-core turn is actively executing.
     pub foreground_busy: bool,
     /// Current number of messages waiting across all priority tiers in Foreground's `PriorityInbox`.
-    pub queued_inbox_messages: u64,
+    pub foreground_inbox_depth: u64,
     /// Cumulative steps preempted via `Priority::Urgent` or `AbortTurn` across the kernel.
     pub preempted_steps_total: u64,
     /// Currently running specialist Bots in `BotPool`.
@@ -134,7 +134,7 @@ pub struct RuntimeMetrics {
     foreground_context_tokens: AtomicU64,
     foreground_context_limit: AtomicU64,
     foreground_busy: AtomicBool,
-    queued_inbox_messages: AtomicU64,
+    foreground_inbox_depth: AtomicU64,
     preempted_steps_total: AtomicU64,
     active_bots: AtomicU64,
     active_leases: AtomicU64,
@@ -168,7 +168,7 @@ impl RuntimeMetrics {
             foreground_context_tokens: self.foreground_context_tokens.load(Ordering::Relaxed),
             foreground_context_limit: self.foreground_context_limit.load(Ordering::Relaxed),
             foreground_busy: self.foreground_busy.load(Ordering::Relaxed),
-            queued_inbox_messages: self.queued_inbox_messages.load(Ordering::Relaxed),
+            foreground_inbox_depth: self.foreground_inbox_depth.load(Ordering::Relaxed),
             preempted_steps_total: self.preempted_steps_total.load(Ordering::Relaxed),
             active_bots: self.active_bots.load(Ordering::Relaxed),
             active_leases: self.active_leases.load(Ordering::Relaxed),
@@ -204,8 +204,8 @@ impl RuntimeMetrics {
     }
 
     #[inline]
-    pub(crate) fn set_queued_inbox_messages(&self, count: usize) {
-        self.queued_inbox_messages
+    pub(crate) fn set_foreground_inbox_depth(&self, count: usize) {
+        self.foreground_inbox_depth
             .store(usize_to_u64(count), Ordering::Relaxed);
     }
 
@@ -227,16 +227,20 @@ impl RuntimeMetrics {
     }
 
     #[inline]
-    pub(crate) fn record_bot_run_terminal(&self, completed: bool, cancelled: bool) {
-        if completed {
-            self.completed_bot_runs_total
-                .fetch_add(1, Ordering::Relaxed);
-        } else if cancelled {
-            self.cancelled_bot_runs_total
-                .fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.failed_bot_runs_total.fetch_add(1, Ordering::Relaxed);
-        }
+    pub(crate) fn inc_completed_bot_runs(&self) {
+        self.completed_bot_runs_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn inc_failed_bot_runs(&self) {
+        self.failed_bot_runs_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn inc_cancelled_bot_runs(&self) {
+        self.cancelled_bot_runs_total
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]

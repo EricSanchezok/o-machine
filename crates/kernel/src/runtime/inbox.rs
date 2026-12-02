@@ -212,7 +212,7 @@ impl PriorityInbox {
 
             state.bucket_mut(envelope.priority).push_back(envelope);
             if let Some(metrics) = &self.inner.metrics {
-                metrics.set_queued_inbox_messages(state.total_len());
+                metrics.set_foreground_inbox_depth(state.total_len());
             }
         }
 
@@ -237,7 +237,7 @@ impl PriorityInbox {
         if removed > 0
             && let Some(metrics) = &self.inner.metrics
         {
-            metrics.set_queued_inbox_messages(state.total_len());
+            metrics.set_foreground_inbox_depth(state.total_len());
         }
         removed
     }
@@ -253,7 +253,7 @@ impl PriorityInbox {
         if !batch.is_empty()
             && let Some(metrics) = &self.inner.metrics
         {
-            metrics.set_queued_inbox_messages(0);
+            metrics.set_foreground_inbox_depth(0);
         }
         batch
     }
