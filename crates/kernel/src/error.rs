@@ -4,14 +4,14 @@
 
 //! Structured, machine-actionable error boundary shared across `kernel` subdomains.
 
-use proto::{BlobId, IdError, JobId, SourceId};
+use proto::{BlobId, BotId, IdError, SourceId};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Standard result alias across all microkernel operations.
 pub type Result<T> = std::result::Result<T, KernelError>;
 
-/// Machine-actionable classification for persistence failures (`EventStore`, `StateStore`, `BlobStore`).
+/// Machine-actionable classification for persistence failures (`EventStore`, `BotStore`, `StateStore`, `BlobStore`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StoreErrorKind {
@@ -107,7 +107,7 @@ pub enum KernelError {
     #[error("unauthorized: {0}")]
     Unauthorized(String),
 
-    /// Persistence operation failed in `EventStore`, `StateStore`, or `BlobStore`.
+    /// Persistence operation failed in `EventStore`, `BotStore`, `StateStore`, or `BlobStore`.
     #[error("storage error ({}): {message}", kind.code())]
     Store {
         /// Machine-actionable storage failure classification.
@@ -134,12 +134,10 @@ pub enum KernelError {
     },
 
     /// Target capability could not be resolved in `CapabilityRegistry`.
-    #[error("capability '{name}' not found (target: {target:?})")]
+    #[error("capability '{name}' not found")]
     CapabilityNotFound {
         /// Requested capability name.
         name: String,
-        /// Optional target scope filter.
-        target: Option<SourceId>,
     },
 
     /// Remote capability node disconnected before completing an in-flight call.
@@ -151,12 +149,12 @@ pub enum KernelError {
         call_id: String,
     },
 
-    /// Capability invocation exceeded its execution timeout.
-    #[error("capability '{name}' timed out after {timeout_ms}ms")]
+    /// Capability invocation exceeded its sliding idle timeout.
+    #[error("capability '{name}' timed out after {timeout_ms}ms without progress")]
     CapabilityTimeout {
         /// Timed-out capability name.
         name: String,
-        /// Configured timeout threshold in milliseconds.
+        /// Configured idle timeout threshold in milliseconds.
         timeout_ms: u64,
     },
 
@@ -164,20 +162,29 @@ pub enum KernelError {
     #[error("capability failed: {0}")]
     CapabilityFailed(String),
 
-    /// Referenced background job does not exist or has already finished.
-    #[error("job not found: {0}")]
-    JobNotFound(JobId),
+    /// Referenced specialist `Bot` does not exist in `BotStore`.
+    #[error("bot not found: {0}")]
+    BotNotFound(BotId),
 
-    /// Attempted to `steer` a direct `Capability` job rather than a `SubTask`.
-    #[error("job '{0}' does not accept mid-flight steer instructions")]
-    JobNotSteerable(JobId),
+    /// Referenced specialist `Bot` has already been retired via `close`.
+    #[error("bot '{0}' is closed and no longer accepts messages")]
+    BotClosed(BotId),
 
-    /// Foreground or background `SubTask` exceeded its step or wall-clock budget guardrail.
-    #[error("job '{job_id}' exceeded guardrail: {reason}")]
-    BudgetExceeded {
-        /// Guardrailed job identifier.
-        job_id: JobId,
-        /// Human-readable budget breach reason.
+    /// Peer-to-peer Bot `talk` relay exceeded `max_bot_hops`.
+    #[error(
+        "bot-to-bot talk relay exceeded max_bot_hops ({max_hops}); coordinate via 'foreground'"
+    )]
+    BotHopLimitExceeded {
+        /// Configured peer relay hop limit.
+        max_hops: u8,
+    },
+
+    /// Agent turn tripped a behavioral stuck-loop detector or optional resource guardrail.
+    #[error("actor '{actor}' exceeded guardrail: {reason}")]
+    GuardrailExceeded {
+        /// Guardrailed actor identifier (`"foreground"` or `"bot:<id>"`).
+        actor: String,
+        /// Human-readable breach reason.
         reason: String,
     },
 
@@ -225,9 +232,10 @@ impl KernelError {
             Self::CapabilityDisconnected { .. } => "capability_disconnected",
             Self::CapabilityTimeout { .. } => "capability_timeout",
             Self::CapabilityFailed(_) => "capability_failed",
-            Self::JobNotFound(_) => "job_not_found",
-            Self::JobNotSteerable(_) => "job_not_steerable",
-            Self::BudgetExceeded { .. } => "budget_exceeded",
+            Self::BotNotFound(_) => "bot_not_found",
+            Self::BotClosed(_) => "bot_closed",
+            Self::BotHopLimitExceeded { .. } => "bot_hop_limit_exceeded",
+            Self::GuardrailExceeded { .. } => "guardrail_exceeded",
             Self::Cancelled => "cancelled",
             Self::ShuttingDown => "shutting_down",
         }
@@ -247,9 +255,10 @@ impl KernelError {
             | Self::ModelNotFound(_)
             | Self::CapabilityNotFound { .. }
             | Self::CapabilityFailed(_)
-            | Self::JobNotFound(_)
-            | Self::JobNotSteerable(_)
-            | Self::BudgetExceeded { .. }
+            | Self::BotNotFound(_)
+            | Self::BotClosed(_)
+            | Self::BotHopLimitExceeded { .. }
+            | Self::GuardrailExceeded { .. }
             | Self::Cancelled
             | Self::ShuttingDown => false,
         }

@@ -17,9 +17,9 @@ use crate::telemetry::RuntimeMetrics;
 /// Scoped mutual-exclusion resource identifier ordered deterministically to prevent AB-BA deadlocks.
 #[derive(Debug, Hash, Eq, PartialEq, Ord, PartialOrd, Clone)]
 pub struct Resource {
-    /// Owning capability scope (`None` for cloud-global resources).
+    /// Owning capability node scope (`None` for cloud-local resources).
     pub scope: Option<SourceId>,
-    /// Resolved local lock key (e.g. `"desktop"`, `"repo:/srv/app"`).
+    /// Resolved lock key (e.g. `"desktop"`, `"repo:/srv/app"`).
     pub key: String,
 }
 
@@ -174,7 +174,6 @@ impl LeaseManager {
                 return Err(KernelError::Cancelled);
             }
 
-            // Enable notification before inspecting the lock table to prevent lost wakeups.
             let notified = self.inner.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();

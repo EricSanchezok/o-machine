@@ -1,0 +1,325 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! End-to-end `Bot` lifecycle verification: `spawn` -> `talk` -> explicit `send`, three-timeline
+//! isolation, multi-turn `Idle -> Running -> Idle` resumption, mid-flight `Normal` vs `Urgent`
+//! `talk` (`EventKind::User`), peer `Bot <-> Bot` collaboration without auto-echo loops,
+//! `Running`-first 64-slot roster, `close` archiving, and `Kernel::recover()` crash convergence.
+
+use std::sync::Arc;
+
+use kernel::capability::{Caller, CapabilityGroupMeta};
+use kernel::store::{BotQuery, BotRecord, BotStatus, BotStore, EventStore, Timeline};
+use kernel::telemetry::UsageSummary;
+use proto::BotId;
+use proto::capability::{CapabilityExposure, CapabilitySpec, InterruptPolicy};
+use proto::event::{EventKind, Priority};
+use serde_json::json;
+use tokio::sync::Notify;
+
+use crate::TestResult;
+use crate::harness::{
+    ScriptedStep, StaticCapability, TestHarness, call_turn, concat_parts_text, send_text_frame,
+    text_turn,
+};
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spawn_talk_explicit_report_and_send_keep_three_timelines_disjoint() -> TestResult {
+    let h = TestHarness::new();
+    h.kernel.capabilities().register_group(
+        CapabilityGroupMeta {
+            name: "db".to_owned(),
+            exposure: CapabilityExposure::Bot,
+            claim: Some("SQLite query engine".to_owned()),
+            instructions: Some("Run read-only SQL.".to_owned()),
+        },
+        vec![Arc::new(StaticCapability {
+            spec: CapabilitySpec {
+                name: "query".to_owned(),
+                description: "run sql".to_owned(),
+                params_schema: json!({"type": "object"}),
+                locks: Vec::new(),
+                interrupt_policy: InterruptPolicy::Cancel,
+            },
+            output: "rows=42".to_owned(),
+        })],
+    )?;
+
+    let (session, _rx) = h.connect_channel("tg:chat1", "telegram", "tok-tg")?;
+    send_text_frame(&h, &session, "msg-1", "how many users?").await?;
+
+    // Turn 1 (Foreground): spawns `sql-bot` with initial message and finishes turn silently.
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(call_turn(
+            "sp1",
+            "spawn",
+            json!({
+                "name": "sql-bot",
+                "role": "Database analyst",
+                "instructions": "Count rows accurately.",
+                "message": "Count active users and report back."
+            }),
+        )),
+    );
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(text_turn("delegated to sql-bot")),
+    );
+
+    // Bot turn: calls `db__query`, explicitly `talk`s back to `foreground`, and emits final summary.
+    h.oracle.push_step(
+        "bot",
+        ScriptedStep::turn(call_turn(
+            "q1",
+            "db__query",
+            json!({"sql": "SELECT COUNT(*)"}),
+        )),
+    );
+    h.oracle.push_step(
+        "bot",
+        ScriptedStep::turn(call_turn(
+            "t1",
+            "talk",
+            json!({ "to": "foreground", "message": "Active users = 42" }),
+        )),
+    );
+    h.oracle
+        .push_step("bot", ScriptedStep::turn(text_turn("Counted 42 users.")));
+
+    // Turn 2 (Foreground, woken by Bot's `talk`): explicitly calls `send` to `tg:chat1`!
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(call_turn(
+            "s1",
+            "send",
+            json!({
+                "target": "tg:chat1",
+                "parts": [{ "type": "text", "text": "There are 42 active users." }]
+            }),
+        )),
+    );
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("replied")));
+
+    h.kernel.step().await?;
+    h.wait_until_bots_idle().await;
+    h.kernel.step().await?;
+
+    // 1. Timeline::Channel("tg:chat1") contains ONLY User("how many users?") + Assistant("There are 42 active users.").
+    let ch_events = h
+        .events
+        .list_since(Timeline::Channel("tg:chat1"), 0, 32)
+        .await?;
+    assert_eq!(ch_events.len(), 2);
+    assert!(matches!(&ch_events[0].kind, EventKind::User { .. }));
+    assert!(matches!(
+        &ch_events[1].kind,
+        EventKind::Assistant(t) if concat_parts_text(&t.parts) == "There are 42 active users."
+    ));
+
+    // 2. BotRecord transitioned Running -> Idle with `last_summary` saved, and no duplicate echo queued!
+    let roster = h.kernel.bots().roster_snapshot();
+    assert_eq!(roster.len(), 1);
+    assert_eq!(roster[0].status, BotStatus::Idle);
+    assert_eq!(roster[0].last_summary.as_deref(), Some("Counted 42 users."));
+    assert!(h.kernel.foreground_inbox().is_empty());
+
+    // 3. Timeline::Bot(bot_id) holds the isolated Bot trajectory.
+    let bot_events = h
+        .events
+        .list_since(Timeline::Bot(roster[0].id.as_str()), 0, 32)
+        .await?;
+    assert_eq!(bot_events.len(), 6);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mid_flight_talk_uses_user_role_peer_talk_avoids_echo_and_enforces_hops() -> TestResult {
+    let mut cfg = TestHarness::default_config();
+    cfg.bot.max_bot_hops = 2;
+    let h = TestHarness::with_config(cfg);
+
+    let bot_a = h
+        .kernel
+        .bots()
+        .spawn("bot-a".to_owned(), "Planner".to_owned(), None, None)
+        .await?;
+    let bot_b = h
+        .kernel
+        .bots()
+        .spawn("bot-b".to_owned(), "Reviewer".to_owned(), None, None)
+        .await?;
+
+    // Gate Bot A's first step so we can inject a mid-flight Normal `talk` from Foreground.
+    let step1_started = Arc::new(Notify::new());
+    let step1_release = Arc::new(Notify::new());
+    let target_b = format!("bot:{}", bot_b.id);
+    h.oracle.push_step(
+        "bot",
+        ScriptedStep::Gated {
+            started: Some(Arc::clone(&step1_started)),
+            release: Arc::clone(&step1_release),
+            turn: call_turn(
+                "peer_1",
+                "talk",
+                json!({ "to": target_b, "message": "please review draft v1" }),
+            ),
+        },
+    );
+    // Step 2 of Bot A receives the mid-flight `talk` as `EventKind::User` before finishing!
+    h.oracle
+        .push_step("bot", ScriptedStep::turn(text_turn("bot-a done")));
+    // Bot B wakes from Bot A's `talk` and emits final_response WITHOUT calling `talk`:
+    // must return silently to `Idle` without auto-echoing back to Bot A!
+    h.oracle
+        .push_step("bot", ScriptedStep::turn(text_turn("draft v1 looks good")));
+
+    h.kernel
+        .bots()
+        .deliver(
+            &Caller::Foreground,
+            &bot_a.id,
+            "start planning".to_owned(),
+            Priority::Normal,
+        )
+        .await?;
+    step1_started.notified().await;
+    h.kernel
+        .bots()
+        .deliver(
+            &Caller::Foreground,
+            &bot_a.id,
+            "include security section".to_owned(),
+            Priority::Normal,
+        )
+        .await?;
+    step1_release.notify_waiters();
+    h.wait_until_bots_idle().await;
+
+    let a_events = h
+        .events
+        .list_since(Timeline::Bot(bot_a.id.as_str()), 0, 32)
+        .await?;
+    // Verify mid-flight message landed strictly as EventKind::User with `[from: foreground]`.
+    assert!(a_events.iter().any(|ev| match &ev.kind {
+        EventKind::User { parts } => {
+            let txt = concat_parts_text(parts);
+            txt.contains("[from: foreground]") && txt.contains("include security section")
+        }
+        _ => false,
+    }));
+    // Neither Bot re-woke in an echo loop, and Foreground inbox stayed clean.
+    assert_eq!(
+        h.kernel.bots().get(&bot_a.id).await?.map(|r| r.status),
+        Some(BotStatus::Idle)
+    );
+    assert_eq!(
+        h.kernel.bots().get(&bot_b.id).await?.map(|r| r.status),
+        Some(BotStatus::Idle)
+    );
+    assert!(h.kernel.foreground_inbox().is_empty());
+
+    // Enforcing `max_bot_hops = 2`: hop=2 trying to relay a 3rd hop fails with `BotHopLimitExceeded`.
+    let hop_err = h
+        .kernel
+        .bots()
+        .deliver(
+            &Caller::Bot {
+                id: bot_a.id.clone(),
+                name: "bot-a".to_owned(),
+                hop: 2,
+            },
+            &bot_b.id,
+            "loop".to_owned(),
+            Priority::Normal,
+        )
+        .await
+        .err()
+        .ok_or("expected hop limit error")?;
+    assert_eq!(hop_err.code(), "bot_hop_limit_exceeded");
+    Ok(())
+}
+
+#[tokio::test]
+async fn roster_prioritizes_running_soft_closes_archived_bots_and_recovers_crash_state()
+-> TestResult {
+    let h = TestHarness::new();
+    let idle_bot = h
+        .kernel
+        .bots()
+        .spawn(
+            "older-idle".to_owned(),
+            "Archive helper".to_owned(),
+            None,
+            None,
+        )
+        .await?;
+    h.clock.advance_ms(1_000);
+
+    // Seed a simulated pre-crash `Running` Bot directly in `BotStore` with older `updated_at`
+    // than a newer `Idle` Bot to prove `Running`-first roster ordering + `recover()` convergence.
+    let stale_id = BotId::new("bot_stale_1")?;
+    h.bots
+        .put(&BotRecord {
+            id: stale_id.clone(),
+            name: "crashed-worker".to_owned(),
+            role: "Long indexer".to_owned(),
+            instructions: None,
+            status: BotStatus::Running,
+            last_summary: None,
+            compacted_through_id: 0,
+            compacted_summary: None,
+            anchor: None,
+            total_usage: UsageSummary::default(),
+            created_at: 100,
+            updated_at: 100,
+        })
+        .await?;
+
+    let raw_roster = h.bots.list_roster(64).await?;
+    assert_eq!(raw_roster[0].id, stale_id);
+    assert_eq!(raw_roster[1].id, idle_bot.id);
+
+    // Soft-closing `idle_bot` evicts it from live roster and rejects new `talk`, while keeping it queryable!
+    let closed = h.kernel.bots().close(&idle_bot.id).await?;
+    assert_eq!(closed.status, BotStatus::Closed);
+    let closed_talk = h
+        .kernel
+        .bots()
+        .deliver(
+            &Caller::Foreground,
+            &idle_bot.id,
+            "wake".to_owned(),
+            Priority::Normal,
+        )
+        .await
+        .err()
+        .ok_or("expected BotClosed")?;
+    assert_eq!(closed_talk.code(), "bot_closed");
+
+    let archived_page = h
+        .kernel
+        .bots()
+        .query(&BotQuery {
+            status: Some(BotStatus::Closed),
+            keyword: Some("archive".to_owned()),
+            cursor: None,
+            limit: 10,
+        })
+        .await?;
+    assert_eq!(archived_page.items.len(), 1);
+    assert_eq!(archived_page.items[0].id, idle_bot.id);
+
+    // `Kernel::recover()` converges stale `Running` Bot -> `Failed` and delivers `[from: kernel]` alert!
+    let recovered = h.kernel.recover().await?;
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].id, stale_id);
+    assert_eq!(recovered[0].status, BotStatus::Failed);
+    assert_eq!(h.kernel.foreground_inbox().len(), 1);
+    let alert_batch = h.kernel.foreground_inbox().drain_ready();
+    assert_eq!(alert_batch[0].priority, Priority::High);
+    assert!(concat_parts_text(&alert_batch[0].parts).contains("[from: kernel]"));
+    Ok(())
+}

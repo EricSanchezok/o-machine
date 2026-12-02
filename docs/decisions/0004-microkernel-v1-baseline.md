@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed
+Superseded by [0005](0005-unified-runtime-and-bot-architecture.md)
 Class: architecture
 
 ## Context and Problem Statement

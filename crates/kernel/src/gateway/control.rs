@@ -3,29 +3,32 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Administrative Control Plane RPC router (`status`, `metrics.*`, `usage.*`, `trace.*`,
-//! `blob.*`, `state.*`, `job.*`, `capability.*`, and hot-reloadable `token.*`).
+//! `blob.*`, `state.*`, `bot.*`, `event.*`, `capability.*`, `model.*`, and `token.*`).
 
-use proto::event::Source;
-use proto::{BlobId, JobId, SourceId, Value};
+use proto::event::Priority;
+use proto::{BlobId, BotId, Value};
 use serde_json::json;
 
-use crate::engine::auth::{TokenPolicy, parse_sha256_hex, sha256_digest};
-use crate::engine::gateway::Gateway;
+use crate::capability::Caller;
 use crate::error::{KernelError, Result};
-use crate::store::Timeline;
-use crate::worker::JobKind;
+use crate::gateway::auth::{TokenPolicy, parse_sha256_hex, sha256_digest};
+use crate::gateway::session::Gateway;
+use crate::store::{BotQuery, Timeline};
 
 pub(super) async fn dispatch_control_op(gw: &Gateway, op: &str, payload: Value) -> Result<Value> {
     match op {
         "status" => Ok(json!({
             "metrics": gw.metrics.snapshot(),
             "active_sources": gw.active_sources().as_ref(),
-            "active_jobs": gw.workers.active_jobs().as_ref(),
+            "bots": gw.bots.roster_snapshot().as_ref(),
             "capabilities": gw.capabilities.online_capabilities().as_ref(),
+            "bot_claims": gw.capabilities.bot_group_claims().as_ref(),
             "models": gw.oracle.models(),
         })),
+        "model.list" => Ok(json!({ "models": gw.oracle.models() })),
         "capability.list" => Ok(json!({
             "capabilities": gw.capabilities.online_capabilities().as_ref(),
+            "bot_claims": gw.capabilities.bot_group_claims().as_ref(),
         })),
         "metrics.series" => control_metrics_series(gw, &payload).await,
         "usage.summary" => control_usage_summary(gw, &payload).await,
@@ -66,20 +69,27 @@ pub(super) async fn dispatch_control_op(gw: &Gateway, op: &str, payload: Value) 
             Ok(json!({ "deleted": key }))
         }
         "state.scan" => control_state_scan(gw, &payload).await,
-        "job.list" => Ok(json!({ "jobs": gw.workers.active_jobs().as_ref() })),
-        "job.dispatch" => control_job_dispatch(gw, payload).await,
-        "job.steer" => {
-            let job_id = JobId::new(required_str(&payload, "job_id")?)?;
-            let instruction = required_str(&payload, "instruction")?.to_owned();
-            gw.workers.steer(&job_id, instruction)?;
-            Ok(json!({ "job_id": job_id, "status": "steered" }))
+        "bot.roster" => Ok(json!({ "bots": gw.bots.roster_snapshot().as_ref() })),
+        "bot.get" => {
+            let id = BotId::new(required_str(&payload, "bot_id")?)?;
+            let bot = gw.bots.get(&id).await?;
+            Ok(json!({ "bot": bot }))
         }
-        "job.cancel" => {
-            let job_id = JobId::new(required_str(&payload, "job_id")?)?;
-            gw.workers.cancel(&job_id)?;
-            Ok(json!({ "job_id": job_id, "status": "cancelling" }))
+        "bot.query" => control_bot_query(gw, payload).await,
+        "bot.spawn" => control_bot_spawn(gw, &payload).await,
+        "bot.talk" => control_bot_talk(gw, &payload).await,
+        "bot.stop" => {
+            let id = BotId::new(required_str(&payload, "bot_id")?)?;
+            let stopped = gw.bots.stop(&id).await?;
+            Ok(json!({ "bot_id": id, "stopped": stopped }))
         }
-        "job.events" => control_job_events(gw, &payload).await,
+        "bot.close" => {
+            let id = BotId::new(required_str(&payload, "bot_id")?)?;
+            let bot = gw.bots.close(&id).await?;
+            Ok(json!({ "bot": bot }))
+        }
+        "bot.events" => control_bot_events(gw, &payload).await,
+        "event.list" => control_event_list(gw, &payload).await,
         "token.list" => Ok(json!({ "tokens": gw.tokens.list_metadata() })),
         "token.put" => control_token_put(gw, &payload).await,
         "token.revoke" => {
@@ -91,6 +101,102 @@ pub(super) async fn dispatch_control_op(gw: &Gateway, op: &str, payload: Value) 
             "unknown control operation '{other}'"
         ))),
     }
+}
+
+async fn control_bot_query(gw: &Gateway, mut payload: Value) -> Result<Value> {
+    if payload.get("limit").is_none()
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("limit".to_owned(), json!(50));
+    }
+    let mut query: BotQuery = serde_json::from_value(payload)
+        .map_err(|e| KernelError::InvalidArgument(format!("invalid bot.query payload: {e}")))?;
+    query.limit = query.limit.clamp(1, 200);
+    let page = gw.bots.query(&query).await?;
+    Ok(serde_json::to_value(page).unwrap_or_else(|_| json!({})))
+}
+
+async fn control_bot_spawn(gw: &Gateway, payload: &Value) -> Result<Value> {
+    let name = required_str(payload, "name")?.to_owned();
+    let role = required_str(payload, "role")?.to_owned();
+    let instructions = payload
+        .get("instructions")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let message = payload
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let bot = gw.bots.spawn(name, role, instructions, message).await?;
+    Ok(json!({ "bot": bot }))
+}
+
+async fn control_bot_talk(gw: &Gateway, payload: &Value) -> Result<Value> {
+    let bot_id = BotId::new(required_str(payload, "bot_id")?)?;
+    let message = required_str(payload, "message")?.to_owned();
+    let priority = match payload.get("priority") {
+        Some(Value::Null) | None => Priority::Normal,
+        Some(v) => serde_json::from_value(v.clone())
+            .map_err(|e| KernelError::InvalidArgument(format!("invalid 'priority': {e}")))?,
+    };
+    gw.bots
+        .deliver(&Caller::Foreground, &bot_id, message, priority)
+        .await?;
+    Ok(json!({ "bot_id": bot_id, "delivered": true }))
+}
+
+async fn control_bot_events(gw: &Gateway, payload: &Value) -> Result<Value> {
+    let bot_id = required_str(payload, "bot_id")?;
+    let since_id = payload.get("since_id").and_then(Value::as_u64).unwrap_or(0);
+    let limit = payload
+        .get("limit")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(gw.max_sync_batch)
+        .clamp(1, gw.max_sync_batch);
+    let events = gw
+        .events
+        .list_since(Timeline::Bot(bot_id), since_id, limit)
+        .await?;
+    Ok(json!({ "bot_id": bot_id, "events": events }))
+}
+
+async fn control_event_list(gw: &Gateway, payload: &Value) -> Result<Value> {
+    let kind = payload
+        .get("timeline")
+        .and_then(Value::as_str)
+        .unwrap_or("foreground");
+    let since_id = payload.get("since_id").and_then(Value::as_u64).unwrap_or(0);
+    let limit = payload
+        .get("limit")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(gw.max_sync_batch)
+        .clamp(1, gw.max_sync_batch);
+
+    let events = match kind {
+        "foreground" => {
+            gw.events
+                .list_since(Timeline::Foreground, since_id, limit)
+                .await?
+        }
+        other if other.starts_with("bot:") => {
+            gw.events
+                .list_since(Timeline::Bot(&other[4..]), since_id, limit)
+                .await?
+        }
+        other if other.starts_with("channel:") => {
+            gw.events
+                .list_since(Timeline::Channel(&other[8..]), since_id, limit)
+                .await?
+        }
+        other => {
+            return Err(KernelError::InvalidArgument(format!(
+                "invalid timeline '{other}' (expected 'foreground', 'bot:<id>', or 'channel:<id>')"
+            )));
+        }
+    };
+    Ok(json!({ "events": events }))
 }
 
 async fn control_blob_sweep(gw: &Gateway, payload: &Value) -> Result<Value> {
@@ -171,51 +277,6 @@ async fn control_trace_list(gw: &Gateway, payload: &Value) -> Result<Value> {
         .query_traces(start_ms, end_ms, kind_prefix, limit)
         .await?;
     Ok(json!({ "traces": traces }))
-}
-
-async fn control_job_events(gw: &Gateway, payload: &Value) -> Result<Value> {
-    let job_id = required_str(payload, "job_id")?;
-    let since_id = payload.get("since_id").and_then(Value::as_u64).unwrap_or(0);
-    let limit = payload
-        .get("limit")
-        .and_then(Value::as_u64)
-        .and_then(|n| usize::try_from(n).ok())
-        .unwrap_or(gw.max_sync_batch)
-        .clamp(1, gw.max_sync_batch);
-    let events = gw
-        .events
-        .list_since(Timeline::Job(job_id), since_id, limit)
-        .await?;
-    Ok(json!({ "job_id": job_id, "events": events }))
-}
-
-async fn control_job_dispatch(gw: &Gateway, payload: Value) -> Result<Value> {
-    let kind_val = payload
-        .get("kind")
-        .cloned()
-        .ok_or_else(|| KernelError::InvalidArgument("missing 'kind'".to_owned()))?;
-    let kind: JobKind = serde_json::from_value(kind_val)
-        .map_err(|e| KernelError::InvalidArgument(format!("invalid 'kind': {e}")))?;
-
-    let source = match payload.get("source") {
-        Some(Value::Null) | None => None,
-        Some(v) => Some(
-            serde_json::from_value::<Source>(v.clone())
-                .map_err(|e| KernelError::InvalidArgument(format!("invalid 'source': {e}")))?,
-        ),
-    };
-    let target = match payload.get("target") {
-        Some(Value::Null) | None => None,
-        Some(Value::String(s)) => Some(SourceId::new(s)?),
-        _ => {
-            return Err(KernelError::InvalidArgument(
-                "'target' must be a string".to_owned(),
-            ));
-        }
-    };
-
-    let job = gw.workers.dispatch(kind, source, target).await?;
-    Ok(json!({ "job": job }))
 }
 
 async fn control_token_put(gw: &Gateway, payload: &Value) -> Result<Value> {

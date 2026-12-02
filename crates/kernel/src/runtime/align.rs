@@ -1,0 +1,205 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Pure deterministic context alignment, compaction cut-point selection, and emergency overflow trimming.
+
+use std::collections::HashMap;
+
+use proto::event::{Event, EventKind, Part};
+
+use crate::oracle::Context;
+
+/// Enforces LLM structural message invariants across `items`:
+/// 1. Leading non-`User` items are dropped so `items[0]` is always `EventKind::User`.
+/// 2. Every `Assistant(calls)` turn is paired 1:1 with matching `CapabilityResult` items in call order,
+///    and stray orphaned `CapabilityResult` items are stripped.
+// Source: Anthropic & OpenAI Tool-Use Conversation History Invariants —
+// https://docs.anthropic.com/en/docs/build-with-claude/tool-use
+// Derived: context projections must preserve atomic `tool_use` <-> `tool_result` groups and start
+// with a `User` turn to prevent permanent HTTP 400 rejection.
+pub fn align_context_items(items: &mut Vec<EventKind>) {
+    let Some(first_user) = items
+        .iter()
+        .position(|item| matches!(item, EventKind::User { .. }))
+    else {
+        items.clear();
+        return;
+    };
+    if first_user > 0 {
+        items.drain(0..first_user);
+    }
+
+    let raw = std::mem::take(items);
+    let mut out = Vec::with_capacity(raw.len());
+    let mut iter = raw.into_iter().peekable();
+
+    while let Some(item) = iter.next() {
+        match item {
+            EventKind::User { parts } => out.push(EventKind::User { parts }),
+            EventKind::CapabilityResult { .. } => {}
+            EventKind::Assistant(turn) if turn.calls.is_empty() => {
+                out.push(EventKind::Assistant(turn));
+            }
+            EventKind::Assistant(turn) => {
+                let expected_ids: Vec<String> =
+                    turn.calls.iter().map(|c| c.call_id.clone()).collect();
+                out.push(EventKind::Assistant(turn));
+
+                let mut matched: HashMap<String, EventKind> = HashMap::new();
+                while let Some(EventKind::CapabilityResult { .. }) = iter.peek() {
+                    if let Some(EventKind::CapabilityResult {
+                        call_id,
+                        parts,
+                        is_error,
+                    }) = iter.next()
+                    {
+                        matched
+                            .entry(call_id.clone())
+                            .or_insert(EventKind::CapabilityResult {
+                                call_id,
+                                parts,
+                                is_error,
+                            });
+                    }
+                }
+
+                for cid in expected_ids {
+                    let result =
+                        matched
+                            .remove(&cid)
+                            .unwrap_or_else(|| EventKind::CapabilityResult {
+                                call_id: cid,
+                                parts: vec![Part::text("[historical tool result unavailable]")],
+                                is_error: true,
+                            });
+                    out.push(result);
+                }
+            }
+        }
+    }
+
+    *items = out;
+}
+
+/// Selects a Foreground compaction cut-point strictly before a `User` turn boundary while keeping
+/// at least `min_recent_groups` complete `User` groups uncompressed in `Zone 2A`.
+///
+/// Returns `Some((cut_event_id, slice_end_exclusive))` when a valid prefix can be archived.
+pub fn select_foreground_cut(events: &[Event], min_recent_groups: usize) -> Option<(u64, usize)> {
+    let keep = min_recent_groups.max(1);
+    let mut user_group_starts: Vec<usize> = Vec::new();
+    let mut prev_was_user_only = false;
+
+    for (idx, ev) in events.iter().enumerate() {
+        match &ev.kind {
+            EventKind::User { .. } => {
+                if !prev_was_user_only {
+                    user_group_starts.push(idx);
+                    prev_was_user_only = true;
+                }
+            }
+            EventKind::Assistant(_) | EventKind::CapabilityResult { .. } => {
+                prev_was_user_only = false;
+            }
+        }
+    }
+
+    if user_group_starts.len() <= keep {
+        return None;
+    }
+
+    let cut_before_idx = user_group_starts[user_group_starts.len() - keep];
+    if cut_before_idx == 0 {
+        return None;
+    }
+
+    let cut_event_id = events[cut_before_idx - 1].id;
+    Some((cut_event_id, cut_before_idx))
+}
+
+/// Selects a `Bot` compaction cut-point aligned to atomic step boundaries (never splitting an
+/// `Assistant(calls)` event from its trailing `CapabilityResult`s) while retaining at least
+/// `min_recent_units` trailing step units uncompressed.
+///
+/// Even when cutting before an `Assistant(calls)` step inside a long single-task tool run, `Bot`
+/// deterministically re-inserts `BotRecord.anchor` (`User` role) right after `compacted_summary`
+/// so `User -> Assistant(calls)` validity is always preserved.
+pub fn select_bot_cut(events: &[Event], min_recent_units: usize) -> Option<(u64, usize)> {
+    let keep = min_recent_units.max(1);
+    let mut unit_starts: Vec<usize> = Vec::new();
+    let mut idx = 0;
+
+    while idx < events.len() {
+        unit_starts.push(idx);
+        match &events[idx].kind {
+            EventKind::Assistant(turn) if !turn.calls.is_empty() => {
+                idx += 1;
+                while idx < events.len()
+                    && matches!(events[idx].kind, EventKind::CapabilityResult { .. })
+                {
+                    idx += 1;
+                }
+            }
+            EventKind::User { .. }
+            | EventKind::Assistant(_)
+            | EventKind::CapabilityResult { .. } => {
+                idx += 1;
+            }
+        }
+    }
+
+    if unit_starts.len() <= keep {
+        return None;
+    }
+
+    let cut_before_idx = unit_starts[unit_starts.len() - keep];
+    if cut_before_idx == 0 {
+        return None;
+    }
+
+    let cut_event_id = events[cut_before_idx - 1].id;
+    Some((cut_event_id, cut_before_idx))
+}
+
+/// Emergency context trimming invoked when `Oracle::infer` returns `is_context_overflow()`.
+///
+/// Drops the oldest half of complete atomic `User` turn groups while keeping at least the active
+/// trailing turn group intact. Returns `true` if at least one historical group was shed.
+pub fn trim_context_for_overflow(ctx: &mut Context) -> bool {
+    let mut groups: Vec<Vec<EventKind>> = Vec::new();
+    let mut current: Vec<EventKind> = Vec::new();
+    let mut current_has_response = false;
+
+    for item in ctx.items.drain(..) {
+        match &item {
+            EventKind::User { .. } if current_has_response => {
+                groups.push(std::mem::take(&mut current));
+                current_has_response = false;
+                current.push(item);
+            }
+            EventKind::User { .. } => {
+                current.push(item);
+            }
+            EventKind::Assistant(_) | EventKind::CapabilityResult { .. } => {
+                if !current.is_empty() {
+                    current_has_response = true;
+                    current.push(item);
+                }
+            }
+        }
+    }
+    if !current.is_empty() {
+        groups.push(current);
+    }
+
+    if groups.len() <= 1 {
+        ctx.items = groups.into_iter().flatten().collect();
+        return false;
+    }
+
+    let drop_count = (groups.len() / 2).max(1).min(groups.len() - 1);
+    ctx.items = groups.into_iter().skip(drop_count).flatten().collect();
+    align_context_items(&mut ctx.items);
+    true
+}

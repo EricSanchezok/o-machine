@@ -5,7 +5,7 @@
 //! `KernelError`, `StoreErrorKind`, and `OracleErrorKind` classification, codes, and retryability.
 
 use kernel::{KernelError, OracleErrorKind, StoreErrorKind};
-use proto::{BlobId, JobId, SourceId};
+use proto::{BlobId, BotId, SourceId};
 
 use crate::TestResult;
 
@@ -51,7 +51,7 @@ fn error_codes_and_retryability_match_failure_semantics() -> TestResult {
     assert!(disconnected.is_retryable());
 
     let timed_out = KernelError::CapabilityTimeout {
-        name: "browser_render".to_owned(),
+        name: "browser__render".to_owned(),
         timeout_ms: 5_000,
     };
     assert_eq!(timed_out.code(), "capability_timeout");
@@ -61,8 +61,23 @@ fn error_codes_and_retryability_match_failure_semantics() -> TestResult {
     assert_eq!(missing_blob.code(), "blob_not_found");
     assert!(!missing_blob.is_retryable());
 
-    let missing_job = KernelError::JobNotFound(JobId::new("job_1")?);
-    assert_eq!(missing_job.code(), "job_not_found");
-    assert!(!missing_job.is_retryable());
+    let bot_id = BotId::new("bot_1")?;
+    assert_eq!(
+        KernelError::BotNotFound(bot_id.clone()).code(),
+        "bot_not_found"
+    );
+    assert_eq!(KernelError::BotClosed(bot_id).code(), "bot_closed");
+    assert_eq!(
+        KernelError::BotHopLimitExceeded { max_hops: 8 }.code(),
+        "bot_hop_limit_exceeded"
+    );
+    assert_eq!(
+        KernelError::GuardrailExceeded {
+            actor: "bot_1".to_owned(),
+            reason: "stuck".to_owned(),
+        }
+        .code(),
+        "guardrail_exceeded"
+    );
     Ok(())
 }

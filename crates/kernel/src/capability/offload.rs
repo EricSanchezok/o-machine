@@ -11,13 +11,13 @@ use proto::event::{BlobData, Part};
 use proto::{BlobId, Value};
 use serde_json::json;
 
+use crate::capability::registry::{Capability, InvokeContext};
 use crate::clock::Clock;
 use crate::error::{KernelError, Result};
 use crate::store::BlobStore;
 use crate::telemetry::{Telemetry, TelemetryEntry};
-use crate::worker::registry::{Capability, InvokeContext};
 
-/// Built-in slice-reading capability over [`BlobStore`] mounted on both Foreground and `SubTask`.
+/// Built-in slice-reading capability over [`BlobStore`] mounted on both Foreground and `Bot`s.
 pub(crate) struct ReadBlobCapability {
     spec: CapabilitySpec,
     max_slice_bytes: usize,
@@ -43,7 +43,6 @@ impl ReadBlobCapability {
                         "limit": { "type": "integer", "minimum": 1 }
                     }
                 }),
-                scope: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
             },
@@ -160,9 +159,6 @@ async fn read_utf8_blob_slice(
 
 /// Offloads any `Part::Text` exceeding `max_inline_bytes` into ephemeral [`BlobStore`] storage,
 /// replacing it with UTF-8-safe head/tail previews and the resulting `BlobId`.
-///
-/// If `BlobStore::put` fails transiently, degrades gracefully to an inline truncated preview and
-/// emits `"worker.offload_error"` to [`Telemetry`] so sibling tool calls in a batch are never orphaned.
 pub(super) async fn offload_oversized_parts(
     parts: Vec<Part>,
     blobs: &dyn BlobStore,
@@ -203,7 +199,7 @@ pub(super) async fn offload_oversized_parts(
                     }
                     Err(err) => {
                         telemetry.record(TelemetryEntry::Trace {
-                            kind: "worker.offload_error".to_owned(),
+                            kind: "capability.offload_error".to_owned(),
                             payload: json!({
                                 "total_bytes": total_bytes,
                                 "code": err.code(),

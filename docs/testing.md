@@ -8,9 +8,9 @@ Name the behavior or invariant at risk before writing a test. Choose the lowest 
 
 | Risk shape | Primary evidence |
 |---|---|
-| Pure wire/event serialization, domain IDs, clocks, error codes, lock sorting, and queue ordering | Focused unit and golden round-trip tests under `crates/<crate>/tests/unit/` |
-| Persistence (`EventStore`, `StateStore`, `BlobStore`, `Telemetry`), SSE streaming, and `WorkerPool` leases | Integration tests under `crates/<crate>/tests/integration/` against real backends and deterministic harnesses |
-| `Gateway` three-plane protocol, cancellation, and full-duplex execution flows | End-to-end tests exercising the real gateway and kernel composition |
+| Pure wire/event serialization, `<group>__<tool>` encoding, domain IDs, clocks, error codes, lock sorting, cut-point alignment, and `PriorityInbox` ordering | Focused unit and golden round-trip tests under `crates/<crate>/tests/unit/` |
+| Persistence (`EventStore`, `BotStore`, `StateStore`, `BlobStore`, `Telemetry`), `run_turn` preemption, `BotPool` lifecycles, and 4-zone compaction | Integration tests under `crates/<crate>/tests/integration/` against real backends and deterministic harnesses |
+| `Gateway` three-plane protocol, `Timeline::Channel` `Sync` isolation, cancellation, and full-duplex execution flows | Integration and end-to-end tests exercising the real gateway and kernel composition |
 | Security boundaries, schema migrations, and escaped incidents | The lowest sufficient primary test plus narrowly justified defense in depth |
 
 ## Test topology
@@ -21,7 +21,7 @@ Name the behavior or invariant at risk before writing a test. Choose the lowest 
     - `crates/<crate>/tests/unit/main.rs` — fast, isolated unit and golden contract submodules (`100–300` lines each, mirroring `src/` modules).
     - `crates/<crate>/tests/integration/main.rs` — multi-component, concurrent, or I/O-backed integration submodules (`100–300` lines each) with shared doubles/fixtures isolated under `crates/<crate>/tests/integration/harness/`.
   - Never pile unrelated domain scenarios or shared mock stores into one monolithic `tests/*.rs` file, and avoid scattering dozens of separate top-level `tests/*.rs` binaries unless process-level isolation requires separate executables (keeping link time minimal and domain filtering clean via `cargo test -p <crate> --test unit <domain>::` or `--test integration <domain>::`).
-- **Current repository state**: `crates/proto` owns 1:1 mirrored unit and golden contract suites (`crates/proto/tests/unit/{id,capability,event,wire}.rs`); `crates/kernel` owns modular unit suites (`crates/kernel/tests/unit/{cancel,clock,context,error,guard,lease,oracle,queue,telemetry}.rs`) and concurrent runtime integration suites (`crates/kernel/tests/integration/{capability,dispatch,gateway,observability,preemption}.rs`), alongside deterministic governance gates in `scripts/` (`node scripts/run-gates.mjs`). Do not create empty test directories for unimplemented crates before their owning crate lands.
+- **Current repository state**: `crates/proto` owns 1:1 mirrored unit and golden contract suites (`crates/proto/tests/unit/{id,capability,event,wire}.rs`); `crates/kernel` owns modular unit suites (`crates/kernel/tests/unit/{align,cancel,clock,error,guard,hook,inbox,lease,oracle,telemetry}.rs`) and concurrent runtime integration suites (`crates/kernel/tests/integration/{bot_lifecycle,capability,compaction,gateway,observability,turn_loop}.rs`), alongside deterministic governance gates in `scripts/` (`node scripts/run-gates.mjs`). Do not create empty test directories for unimplemented crates before their owning crate lands.
 - **Target repository conventions** (adopted bottom-up as each zone in [docs/architecture.md](architecture.md) lands):
   - `crates/*`: Modular unit suites in `crates/<crate>/tests/unit/` and stateful/backend integration suites in `crates/<crate>/tests/integration/` (with `[lib] test = false` enforced in `Cargo.toml`).
   - `extensions/*`: Focused unit and integration suites under `extensions/<ext>/tests/` against `kernel` traits and deterministic harnesses.

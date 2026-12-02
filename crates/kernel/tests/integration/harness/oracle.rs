@@ -2,9 +2,10 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Programmable scripted and streaming `Oracle` double for deterministic multi-step tests.
+//! Programmable scripted `Oracle` double recording every `InferRequest` (`Zone 0..3` + tools).
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -15,13 +16,23 @@ use kernel::store::BlobStore;
 use kernel::telemetry::Usage;
 use kernel::{CancelToken, KernelError, OracleErrorKind};
 use proto::capability::CapabilityCall;
-use proto::event::{AssistantTurn, Part, ReasoningBlock};
+use proto::event::{AssistantTurn, EventKind, Part, ReasoningBlock};
 use tokio::sync::Notify;
+
+#[derive(Debug, Clone)]
+pub(crate) struct RecordedInfer {
+    pub(crate) model: String,
+    pub(crate) is_compactor: bool,
+    pub(crate) system: Vec<Part>,
+    pub(crate) items: Vec<EventKind>,
+    pub(crate) capability_names: Vec<String>,
+}
 
 pub(crate) enum ScriptedStep {
     Immediate {
         text_chunks: Vec<String>,
         turn: AssistantTurn,
+        input_tokens: u64,
         output_tokens: u64,
     },
     Dynamic(Box<dyn Fn(&Context) -> AssistantTurn + Send + Sync>),
@@ -33,26 +44,32 @@ pub(crate) enum ScriptedStep {
         output_tokens: u64,
     },
     Gated {
+        started: Option<Arc<Notify>>,
         release: Arc<Notify>,
         turn: AssistantTurn,
-    },
-    Outcome {
-        turn: AssistantTurn,
-        output_tokens: u64,
-        finish_reason: FinishReason,
     },
     Fail(KernelError),
 }
 
-fn natural_finish_reason(turn: &AssistantTurn) -> FinishReason {
-    if turn.calls.is_empty() {
-        FinishReason::Stop
-    } else {
-        FinishReason::ToolCalls
-    }
-}
-
 impl ScriptedStep {
+    pub(crate) fn turn(turn: AssistantTurn) -> Self {
+        Self::Immediate {
+            text_chunks: Vec::new(),
+            turn,
+            input_tokens: 120,
+            output_tokens: 24,
+        }
+    }
+
+    pub(crate) fn with_input_tokens(turn: AssistantTurn, input_tokens: u64) -> Self {
+        Self::Immediate {
+            text_chunks: Vec::new(),
+            turn,
+            input_tokens,
+            output_tokens: 24,
+        }
+    }
+
     async fn execute(
         self,
         model: &str,
@@ -64,6 +81,7 @@ impl ScriptedStep {
             Self::Immediate {
                 text_chunks,
                 turn,
+                input_tokens,
                 output_tokens,
             } => {
                 for chunk in &text_chunks {
@@ -72,7 +90,7 @@ impl ScriptedStep {
                 let finish_reason = natural_finish_reason(&turn);
                 Ok(InferOutcome {
                     turn,
-                    usage: sample_usage(model, output_tokens),
+                    usage: sample_usage(model, input_tokens, output_tokens),
                     finish_reason,
                 })
             }
@@ -86,7 +104,7 @@ impl ScriptedStep {
                 let finish_reason = natural_finish_reason(&turn);
                 Ok(InferOutcome {
                     turn,
-                    usage: sample_usage(model, 32),
+                    usage: sample_usage(model, 120, 32),
                     finish_reason,
                 })
             }
@@ -118,11 +136,18 @@ impl ScriptedStep {
                         reasoning,
                         calls: uncommitted_calls,
                     },
-                    usage: sample_usage(model, output_tokens),
+                    usage: sample_usage(model, 100, output_tokens),
                     finish_reason: FinishReason::Cancelled,
                 })
             }
-            Self::Gated { release, turn } => {
+            Self::Gated {
+                started,
+                release,
+                turn,
+            } => {
+                if let Some(s) = started {
+                    s.notify_waiters();
+                }
                 if cancel
                     .run_until_cancelled(release.notified())
                     .await
@@ -133,52 +158,75 @@ impl ScriptedStep {
                 let finish_reason = natural_finish_reason(&turn);
                 Ok(InferOutcome {
                     turn,
-                    usage: sample_usage(model, 24),
+                    usage: sample_usage(model, 120, 24),
                     finish_reason,
                 })
             }
-            Self::Outcome {
-                turn,
-                output_tokens,
-                finish_reason,
-            } => Ok(InferOutcome {
-                turn,
-                usage: sample_usage(model, output_tokens),
-                finish_reason,
-            }),
             Self::Fail(err) => Err(err),
         }
     }
 }
 
-fn sample_usage(model: &str, output_tokens: u64) -> Usage {
+fn natural_finish_reason(turn: &AssistantTurn) -> FinishReason {
+    if turn.calls.is_empty() {
+        FinishReason::Stop
+    } else {
+        FinishReason::ToolCalls
+    }
+}
+
+fn sample_usage(model: &str, input_tokens: u64, output_tokens: u64) -> Usage {
     Usage {
         model: model.to_owned(),
         vendor: "test-vendor".to_owned(),
-        input_tokens: 120,
-        cached_read_tokens: 60,
+        input_tokens,
+        cached_read_tokens: 0,
         cached_write_tokens: 0,
         output_tokens,
-        reasoning_tokens: 10,
+        reasoning_tokens: 0,
         cost_usd: Some(0.002),
         ttft_ms: Some(4),
         latency_ms: 12,
     }
 }
 
-#[derive(Default)]
 pub(crate) struct ScriptedOracle {
     queues: Mutex<HashMap<String, VecDeque<ScriptedStep>>>,
+    recorded: Mutex<Vec<RecordedInfer>>,
+    max_context_tokens: AtomicUsize,
+}
+
+impl Default for ScriptedOracle {
+    fn default() -> Self {
+        Self {
+            queues: Mutex::new(HashMap::new()),
+            recorded: Mutex::new(Vec::new()),
+            max_context_tokens: AtomicUsize::new(200_000),
+        }
+    }
 }
 
 impl ScriptedOracle {
-    pub(crate) fn push_step(&self, model: &str, step: ScriptedStep) {
+    /// Enqueues a scripted step keyed by either `caller` (e.g. `"kernel:foreground:compactor"`)
+    /// or `model` (e.g. `"foreground"`, `"bot"`).
+    pub(crate) fn push_step(&self, key: &str, step: ScriptedStep) {
         self.queues
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(model.to_owned())
+            .entry(key.to_owned())
             .or_default()
             .push_back(step);
+    }
+
+    pub(crate) fn set_max_context_tokens(&self, limit: usize) {
+        self.max_context_tokens.store(limit, Ordering::Release);
+    }
+
+    pub(crate) fn recorded_requests(&self) -> Vec<RecordedInfer> {
+        self.recorded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -189,7 +237,7 @@ impl Oracle for ScriptedOracle {
             id: name.to_owned(),
             vendor: "test-vendor".to_owned(),
             supported_mimes: vec!["image/*".to_owned(), "text/*".to_owned()],
-            max_context_tokens: 200_000,
+            max_context_tokens: self.max_context_tokens.load(Ordering::Acquire),
             max_output_tokens: 16_384,
         })
     }
@@ -199,7 +247,7 @@ impl Oracle for ScriptedOracle {
             id: "foreground".to_owned(),
             vendor: "test-vendor".to_owned(),
             supported_mimes: vec!["image/*".to_owned()],
-            max_context_tokens: 200_000,
+            max_context_tokens: self.max_context_tokens.load(Ordering::Acquire),
             max_output_tokens: 16_384,
         }]
     }
@@ -211,18 +259,39 @@ impl Oracle for ScriptedOracle {
         cancel: &CancelToken,
         on_delta: &(dyn for<'d> Fn(InferDelta<'d>) + Send + Sync),
     ) -> kernel::Result<InferOutcome> {
-        let next = self
-            .queues
+        let is_compactor = req.capabilities.is_empty();
+        self.recorded
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get_mut(req.model)
-            .and_then(VecDeque::pop_front)
-            .ok_or_else(|| {
-                KernelError::oracle(
-                    OracleErrorKind::InvalidRequest,
-                    format!("no scripted step left for '{}'", req.model),
-                )
-            })?;
+            .push(RecordedInfer {
+                model: req.model.to_owned(),
+                is_compactor,
+                system: req.context.system.clone(),
+                items: req.context.items.clone(),
+                capability_names: req.capabilities.iter().map(|c| c.name.clone()).collect(),
+            });
+
+        let compactor_key = format!("compactor:{}", req.model);
+        let next = {
+            let mut queues = self
+                .queues
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if is_compactor {
+                queues
+                    .get_mut(&compactor_key)
+                    .and_then(VecDeque::pop_front)
+                    .or_else(|| queues.get_mut(req.model).and_then(VecDeque::pop_front))
+            } else {
+                queues.get_mut(req.model).and_then(VecDeque::pop_front)
+            }
+        }
+        .ok_or_else(|| {
+            KernelError::oracle(
+                OracleErrorKind::InvalidRequest,
+                format!("no scripted step left for model='{}'", req.model),
+            )
+        })?;
         next.execute(req.model, req.context, cancel, on_delta).await
     }
 }

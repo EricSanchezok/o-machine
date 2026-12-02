@@ -1,0 +1,886 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Stateful `BotPool` orchestrating `spawn`, `deliver`, `stop`, `close`, `query`, `recover`,
+//! 64-slot `Running`-first roster caching, semaphore queuing, and `BotTurnHost`.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use proto::event::{Event, EventKind, Part, Priority, Source};
+use proto::{BotId, SourceId};
+use serde_json::json;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+
+use crate::bot::compactor::{BotCompactionParams, maybe_compact_bot};
+use crate::bot::context::{BotContextBuild, build_bot_context};
+use crate::cancel::CancelToken;
+use crate::capability::{Caller, CapabilityRegistry, RunBudget};
+use crate::clock::Clock;
+use crate::error::{KernelError, Result};
+use crate::oracle::{Context, InferCaller, InferDelta, ModelSpec, Oracle};
+use crate::runtime::{
+    ContextHook, Envelope, PriorityInbox, StaticSlot, TurnDeps, TurnHost, TurnOutcome,
+    format_attributed_parts, run_turn,
+};
+use crate::store::{
+    BlobStore, BotAnchor, BotPage, BotQuery, BotRecord, BotStatus, BotStore, BotSummary,
+    EventStore, NewEvent,
+};
+use crate::telemetry::{RuntimeMetrics, Telemetry, Usage, UsageSummary};
+
+/// Operational parameters for [`BotPool`].
+#[derive(Debug, Clone)]
+pub struct BotConfig {
+    /// Maximum simultaneously executing `Bot` turns (`32` default).
+    pub max_concurrent_bots: usize,
+    /// Maximum non-`Closed` `BotSummary` entries cached for Foreground's `Zone 3B` (`64` default).
+    pub roster_size: usize,
+    /// Bounded `PriorityInbox` depth per running `Bot` (`256` default).
+    pub inbox_capacity: usize,
+    /// Maximum peer-to-peer `Bot -> Bot` `talk` hops before requiring Foreground coordination (`8` default).
+    pub max_bot_hops: u8,
+    /// Sliding liveness timeout for a capability call without `Heartbeat` progress (`3 mins` default).
+    pub capability_idle_timeout: Duration,
+    /// Optional per-run duration/token/cost guardrails (`RunBudget::default()` = all `None`).
+    pub default_budget: RunBudget,
+    /// Repetitive capability calls before injecting a corrective warning (`3` default).
+    pub stuck_warn_threshold: usize,
+    /// Repetitive capability calls before aborting the run (`5` default).
+    pub stuck_abort_threshold: usize,
+    /// Maximum inline `Part::Text` bytes before offloading to `BlobStore` (`32 KiB` default).
+    pub max_inline_result_bytes: usize,
+    /// Context window percentage triggering step-synchronous Bot compaction (`75` default; `0` disables).
+    pub compaction_watermark_pct: u8,
+    /// Minimum trailing atomic step units retained uncompressed when compacting (`6` default).
+    pub min_recent_steps: usize,
+    /// Maximum historical events scanned on Bot hydration/compaction (`512` default).
+    pub history_limit: usize,
+}
+
+impl Default for BotConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent_bots: 32,
+            roster_size: 64,
+            inbox_capacity: 256,
+            max_bot_hops: 8,
+            capability_idle_timeout: Duration::from_mins(3),
+            default_budget: RunBudget::default(),
+            stuck_warn_threshold: 3,
+            stuck_abort_threshold: 5,
+            max_inline_result_bytes: 32 * 1024,
+            compaction_watermark_pct: 75,
+            min_recent_steps: 6,
+            history_limit: 512,
+        }
+    }
+}
+
+pub(crate) struct BotPoolInit {
+    pub(crate) config: BotConfig,
+    pub(crate) model: String,
+    pub(crate) max_static_bytes: usize,
+    pub(crate) max_dynamic_bytes: usize,
+    pub(crate) static_slots: Arc<[StaticSlot]>,
+    pub(crate) hooks: Arc<[Arc<dyn ContextHook>]>,
+    pub(crate) clock: Arc<dyn Clock>,
+    pub(crate) events: Arc<dyn EventStore>,
+    pub(crate) bots: Arc<dyn BotStore>,
+    pub(crate) blobs: Arc<dyn BlobStore>,
+    pub(crate) oracle: Arc<dyn Oracle>,
+    pub(crate) infer: InferCaller,
+    pub(crate) telemetry: Arc<dyn Telemetry>,
+    pub(crate) metrics: Arc<RuntimeMetrics>,
+    pub(crate) capabilities: Arc<CapabilityRegistry>,
+    pub(crate) fg_inbox: Arc<PriorityInbox>,
+    pub(crate) shutdown: CancelToken,
+}
+
+struct ActiveBotHandle {
+    inbox: Arc<PriorityInbox>,
+    turn_abort: CancelToken,
+    closing: Arc<AtomicBool>,
+}
+
+/// Persistent specialist `Bot` lifecycle manager and concurrent execution pool.
+pub struct BotPool {
+    config: BotConfig,
+    model: String,
+    max_static_bytes: usize,
+    max_dynamic_bytes: usize,
+    static_slots: Arc<[StaticSlot]>,
+    hooks: Arc<[Arc<dyn ContextHook>]>,
+    clock: Arc<dyn Clock>,
+    events: Arc<dyn EventStore>,
+    bots: Arc<dyn BotStore>,
+    blobs: Arc<dyn BlobStore>,
+    oracle: Arc<dyn Oracle>,
+    infer: InferCaller,
+    telemetry: Arc<dyn Telemetry>,
+    metrics: Arc<RuntimeMetrics>,
+    capabilities: Arc<CapabilityRegistry>,
+    fg_inbox: Arc<PriorityInbox>,
+    shutdown: CancelToken,
+    semaphore: Arc<Semaphore>,
+    active: Mutex<HashMap<BotId, ActiveBotHandle>>,
+    roster_cache: RwLock<Arc<[BotSummary]>>,
+    tasks: Mutex<JoinSet<()>>,
+    next_id_seq: AtomicU64,
+}
+
+impl std::fmt::Debug for BotPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BotPool")
+            .field("active_bots", &self.active_count())
+            .field("roster_len", &self.roster_snapshot().len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl BotPool {
+    pub(crate) fn new(init: BotPoolInit) -> Self {
+        let permits = init.config.max_concurrent_bots.max(1);
+        Self {
+            config: init.config,
+            model: init.model,
+            max_static_bytes: init.max_static_bytes,
+            max_dynamic_bytes: init.max_dynamic_bytes,
+            static_slots: init.static_slots,
+            hooks: init.hooks,
+            clock: init.clock,
+            events: init.events,
+            bots: init.bots,
+            blobs: init.blobs,
+            oracle: init.oracle,
+            infer: init.infer,
+            telemetry: init.telemetry,
+            metrics: init.metrics,
+            capabilities: init.capabilities,
+            fg_inbox: init.fg_inbox,
+            shutdown: init.shutdown,
+            semaphore: Arc::new(Semaphore::new(permits)),
+            active: Mutex::new(HashMap::new()),
+            roster_cache: RwLock::new(Arc::from([])),
+            tasks: Mutex::new(JoinSet::new()),
+            next_id_seq: AtomicU64::new(1),
+        }
+    }
+
+    /// Number of currently active (`Running`) Bots.
+    pub fn active_count(&self) -> usize {
+        self.active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    /// Configured peer-to-peer `Bot -> Bot` hop ceiling.
+    #[inline]
+    pub fn max_bot_hops(&self) -> u8 {
+        self.config.max_bot_hops
+    }
+
+    /// Returns an `O(1)` snapshot of the top 64 non-`Closed` Bots (`Running` first, `updated_at DESC`).
+    pub fn roster_snapshot(&self) -> Arc<[BotSummary]> {
+        Arc::clone(
+            &self
+                .roster_cache
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    /// Fetches a single [`BotRecord`] by `id`.
+    pub async fn get(&self, id: &BotId) -> Result<Option<BotRecord>> {
+        self.bots.get(id).await
+    }
+
+    /// Queries Bots with optional status filter, keyword search, and keyset pagination.
+    pub async fn query(&self, query: &BotQuery) -> Result<BotPage> {
+        self.bots.query(query).await
+    }
+
+    /// Creates a new specialist `Bot` in `BotStore` and optionally delivers `initial_message`.
+    pub async fn spawn(
+        self: &Arc<Self>,
+        name: String,
+        role: String,
+        instructions: Option<String>,
+        initial_message: Option<String>,
+    ) -> Result<BotRecord> {
+        if self.shutdown.is_cancelled() {
+            return Err(KernelError::ShuttingDown);
+        }
+        let name = name.trim().to_owned();
+        let role = role.trim().to_owned();
+        if name.is_empty() || role.is_empty() {
+            return Err(KernelError::InvalidArgument(
+                "bot 'name' and 'role' must not be empty".to_owned(),
+            ));
+        }
+
+        let now = self.clock.now_ms();
+        let seq = self.next_id_seq.fetch_add(1, Ordering::Relaxed);
+        let id = BotId::new(format!("bot_{now}_{seq}"))?;
+        let clean_inst = instructions
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
+        let record = BotRecord {
+            id: id.clone(),
+            name,
+            role,
+            instructions: clean_inst,
+            status: BotStatus::Idle,
+            last_summary: None,
+            compacted_through_id: 0,
+            compacted_summary: None,
+            anchor: None,
+            total_usage: UsageSummary::default(),
+            created_at: now,
+            updated_at: now,
+        };
+        self.bots.put(&record).await?;
+        self.refresh_roster().await?;
+
+        if let Some(msg) = initial_message
+            .map(|m| m.trim().to_owned())
+            .filter(|m| !m.is_empty())
+        {
+            self.deliver(&Caller::Foreground, &id, msg, Priority::Normal)
+                .await?;
+            return self
+                .bots
+                .get(&id)
+                .await?
+                .ok_or(KernelError::BotNotFound(id));
+        }
+        Ok(record)
+    }
+
+    /// Delivers a `talk` message (`0ms` non-blocking) to `bot_id`, waking it if `Idle` or queueing
+    /// into its live `PriorityInbox` if `Running`.
+    pub async fn deliver(
+        self: &Arc<Self>,
+        caller: &Caller,
+        bot_id: &BotId,
+        message: String,
+        priority: Priority,
+    ) -> Result<()> {
+        if self.shutdown.is_cancelled() {
+            return Err(KernelError::ShuttingDown);
+        }
+        let trimmed = message.trim();
+        if trimmed.is_empty() {
+            return Err(KernelError::InvalidArgument(
+                "talk 'message' must not be empty".to_owned(),
+            ));
+        }
+
+        let (sender_prefix, sender_source, next_hop) = self.validate_sender(caller, bot_id)?;
+        let envelope = Envelope {
+            source: Some(sender_source),
+            parts: format_attributed_parts(&sender_prefix, vec![Part::text(trimmed)]),
+            priority,
+            channel_event_id: None,
+            hop: next_hop,
+        };
+
+        let existing_inbox = {
+            let active = self
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            active.get(bot_id).and_then(|h| {
+                if h.closing.load(Ordering::Acquire) {
+                    None
+                } else {
+                    Some(Arc::clone(&h.inbox))
+                }
+            })
+        };
+
+        if let Some(inbox) = existing_inbox {
+            return inbox.deliver(envelope);
+        }
+
+        let mut record = self
+            .bots
+            .get(bot_id)
+            .await?
+            .ok_or_else(|| KernelError::BotNotFound(bot_id.clone()))?;
+        if record.status.is_closed() {
+            return Err(KernelError::BotClosed(bot_id.clone()));
+        }
+
+        self.activate_or_enqueue(&mut record, envelope).await
+    }
+
+    fn validate_sender(&self, caller: &Caller, target_bot: &BotId) -> Result<(String, Source, u8)> {
+        match caller {
+            Caller::Foreground => {
+                let src = Source::new(SourceId::new("foreground")?, "foreground");
+                Ok(("[from: foreground]".to_owned(), src, 0))
+            }
+            Caller::Bot { id, name, hop } => {
+                if id == target_bot {
+                    return Err(KernelError::InvalidArgument(format!(
+                        "bot '{id}' cannot talk to itself"
+                    )));
+                }
+                let next_hop = hop.saturating_add(1);
+                if next_hop > self.config.max_bot_hops {
+                    return Err(KernelError::BotHopLimitExceeded {
+                        max_hops: self.config.max_bot_hops,
+                    });
+                }
+                let mut src = Source::new(SourceId::new(format!("bot:{id}"))?, "bot");
+                src.meta.insert("bot_name".to_owned(), json!(name));
+                Ok((format!("[from: bot:{id} ({name})]"), src, next_hop))
+            }
+        }
+    }
+
+    async fn activate_or_enqueue(
+        self: &Arc<Self>,
+        record: &mut BotRecord,
+        envelope: Envelope,
+    ) -> Result<()> {
+        let inbox = Arc::new(PriorityInbox::new(self.config.inbox_capacity));
+        inbox.deliver(envelope)?;
+        let turn_abort = self.shutdown.child();
+        let closing = Arc::new(AtomicBool::new(false));
+
+        {
+            let mut active = self
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(handle) = active.get(&record.id) {
+                if handle.closing.load(Ordering::Acquire) {
+                    return Err(KernelError::BotClosed(record.id.clone()));
+                }
+                for env in inbox.drain_ready() {
+                    handle.inbox.deliver(env)?;
+                }
+                return Ok(());
+            }
+            active.insert(
+                record.id.clone(),
+                ActiveBotHandle {
+                    inbox: Arc::clone(&inbox),
+                    turn_abort: turn_abort.clone(),
+                    closing: Arc::clone(&closing),
+                },
+            );
+            self.metrics.set_active_bots(active.len());
+        }
+
+        record.status = BotStatus::Running;
+        record.updated_at = self.clock.now_ms();
+        self.bots.put(record).await?;
+        self.refresh_roster().await?;
+
+        let pool = Arc::clone(self);
+        let bot_id = record.id.clone();
+        let mut tasks = self
+            .tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reap_finished_tasks(&mut tasks);
+        tasks.spawn(async move {
+            pool.run_bot_worker(bot_id, inbox, turn_abort, closing)
+                .await;
+        });
+        Ok(())
+    }
+
+    /// Cancels the active turn of `bot_id` (`AbortTurn`), leaving the Bot in `Cancelled` state.
+    pub async fn stop(&self, bot_id: &BotId) -> Result<bool> {
+        let record = self
+            .bots
+            .get(bot_id)
+            .await?
+            .ok_or_else(|| KernelError::BotNotFound(bot_id.clone()))?;
+        if record.status.is_closed() {
+            return Err(KernelError::BotClosed(bot_id.clone()));
+        }
+
+        let token = {
+            let active = self
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            active.get(bot_id).map(|h| h.turn_abort.clone())
+        };
+        if let Some(cancel) = token {
+            cancel.cancel();
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Soft-archives `bot_id` as `Closed`, aborting any active run and evicting it from the 64-slot roster.
+    pub async fn close(&self, bot_id: &BotId) -> Result<BotRecord> {
+        let mut record = self
+            .bots
+            .get(bot_id)
+            .await?
+            .ok_or_else(|| KernelError::BotNotFound(bot_id.clone()))?;
+
+        let token = {
+            let active = self
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            active.get(bot_id).map(|h| {
+                h.closing.store(true, Ordering::Release);
+                h.turn_abort.clone()
+            })
+        };
+        if let Some(cancel) = token {
+            cancel.cancel();
+        }
+
+        record.status = BotStatus::Closed;
+        record.updated_at = self.clock.now_ms();
+        self.bots.put(&record).await?;
+        self.refresh_roster().await?;
+        Ok(record)
+    }
+
+    /// Converges stale `Running` records left behind by a prior unclean shutdown and warms the roster cache.
+    pub async fn recover(&self) -> Result<Vec<BotRecord>> {
+        let stale_page = self
+            .bots
+            .query(&BotQuery {
+                status: Some(BotStatus::Running),
+                keyword: None,
+                cursor: None,
+                limit: 1024,
+            })
+            .await?;
+
+        let mut recovered = Vec::with_capacity(stale_page.items.len());
+        for summary in stale_page.items {
+            if let Some(mut rec) = self.bots.get(&summary.id).await?
+                && rec.status == BotStatus::Running
+            {
+                rec.status = BotStatus::Failed;
+                rec.last_summary = Some("interrupted by kernel restart".to_owned());
+                rec.updated_at = self.clock.now_ms();
+                self.bots.put(&rec).await?;
+                self.notify_foreground_failure(&rec.id, &rec.name, "interrupted by kernel restart");
+                recovered.push(rec);
+            }
+        }
+        self.refresh_roster().await?;
+        Ok(recovered)
+    }
+
+    /// Cancels and awaits all running Bot tasks during graceful shutdown.
+    pub async fn drain(&self) {
+        {
+            let active = self
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for handle in active.values() {
+                handle.turn_abort.cancel();
+            }
+        }
+        let mut set = {
+            let mut guard = self
+                .tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *guard)
+        };
+        while set.join_next().await.is_some() {}
+    }
+
+    async fn refresh_roster(&self) -> Result<()> {
+        let list = self.bots.list_roster(self.config.roster_size).await?;
+        let mut guard = self
+            .roster_cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Arc::from(list);
+        Ok(())
+    }
+
+    fn notify_foreground_failure(&self, bot_id: &BotId, name: &str, error_msg: &str) {
+        let Ok(src_id) = SourceId::new("kernel") else {
+            return;
+        };
+        let src = Source::new(src_id, "kernel");
+        let text = format!("[from: kernel] Bot {bot_id} ({name}) failed: {error_msg}");
+        let _ = self.fg_inbox.deliver(Envelope {
+            source: Some(src),
+            parts: vec![Part::text(text)],
+            priority: Priority::High,
+            channel_event_id: None,
+            hop: 0,
+        });
+    }
+
+    async fn run_bot_worker(
+        self: Arc<Self>,
+        bot_id: BotId,
+        inbox: Arc<PriorityInbox>,
+        turn_abort: CancelToken,
+        closing: Arc<AtomicBool>,
+    ) {
+        loop {
+            let exec_res = self
+                .execute_single_bot_run(&bot_id, &inbox, &turn_abort, &closing)
+                .await;
+
+            self.finalize_bot_run(&bot_id, &inbox, &closing, exec_res)
+                .await;
+
+            // Remove from active table unless new mail arrived before lock release!
+            let should_restart = {
+                let mut active = self
+                    .active
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !closing.load(Ordering::Acquire)
+                    && !self.shutdown.is_cancelled()
+                    && !inbox.is_empty()
+                {
+                    true
+                } else {
+                    active.remove(&bot_id);
+                    self.metrics.set_active_bots(active.len());
+                    false
+                }
+            };
+
+            let _ = self.refresh_roster().await;
+            if !should_restart {
+                break;
+            }
+        }
+    }
+
+    async fn execute_single_bot_run(
+        &self,
+        bot_id: &BotId,
+        inbox: &PriorityInbox,
+        turn_abort: &CancelToken,
+        closing: &AtomicBool,
+    ) -> Result<TurnOutcome> {
+        let Some(_permit) = turn_abort
+            .run_until_cancelled(self.semaphore.acquire())
+            .await
+        else {
+            return Ok(TurnOutcome::Aborted {
+                partial_event: None,
+            });
+        };
+
+        if closing.load(Ordering::Acquire) {
+            return Ok(TurnOutcome::Aborted {
+                partial_event: None,
+            });
+        }
+
+        let mut record = self
+            .bots
+            .get(bot_id)
+            .await?
+            .ok_or_else(|| KernelError::BotNotFound(bot_id.clone()))?;
+        record.status = BotStatus::Running;
+        record.updated_at = self.clock.now_ms();
+        self.bots.put(&record).await?;
+
+        let initial_envelopes = inbox.drain_ready();
+        if initial_envelopes.is_empty() {
+            return Ok(TurnOutcome::Aborted {
+                partial_event: None,
+            });
+        }
+
+        let model_spec = self
+            .oracle
+            .model(&self.model)
+            .unwrap_or_else(|| fallback_model_spec(&self.model));
+        let mut host = BotTurnHost {
+            pool: self,
+            label: format!("bot:{bot_id}"),
+            record,
+            current_hop: 0,
+            context_limit: model_spec.max_context_tokens,
+        };
+
+        let initial_events = host.persist_envelopes(initial_envelopes).await?;
+        let turn_start_id = initial_events.first().map_or(u64::MAX, |e| e.id);
+        let group_instructions = self.capabilities.bot_group_instructions();
+
+        let mut ctx = build_bot_context(BotContextBuild {
+            record: &host.record,
+            model: &model_spec,
+            group_instructions: &group_instructions,
+            static_slots: &self.static_slots,
+            max_static_bytes: self.max_static_bytes,
+            hooks: &self.hooks,
+            max_dynamic_bytes: self.max_dynamic_bytes,
+            history_limit: self.config.history_limit,
+            turn_start_id,
+            initial_events: &initial_events,
+            now_ms: self.clock.now_ms(),
+            events: self.events.as_ref(),
+            blobs: self.blobs.as_ref(),
+        })
+        .await?;
+
+        let bot_specs = self.capabilities.bot_capabilities();
+        let deps = TurnDeps {
+            model: &self.model,
+            capability_specs: &bot_specs,
+            budget: self.config.default_budget.clone(),
+            capability_idle_timeout: self.config.capability_idle_timeout,
+            stuck_warn_threshold: self.config.stuck_warn_threshold,
+            stuck_abort_threshold: self.config.stuck_abort_threshold,
+            max_inline_bytes: self.config.max_inline_result_bytes,
+            infer: &self.infer,
+            registry: &self.capabilities,
+            blobs: &self.blobs,
+            telemetry: &self.telemetry,
+            clock: &self.clock,
+            metrics: &self.metrics,
+        };
+
+        run_turn(&deps, &mut host, inbox, &mut ctx, turn_abort).await
+    }
+
+    async fn finalize_bot_run(
+        &self,
+        bot_id: &BotId,
+        inbox: &PriorityInbox,
+        closing: &AtomicBool,
+        outcome: Result<TurnOutcome>,
+    ) {
+        let Ok(Some(mut record)) = self.bots.get(bot_id).await else {
+            return;
+        };
+
+        // Flush any undrained envelopes if aborted so zero delivered messages vanish.
+        let leftover = inbox.drain_ready();
+        if !leftover.is_empty() && !closing.load(Ordering::Acquire) {
+            for env in leftover {
+                let kind = EventKind::User {
+                    parts: env.parts.clone(),
+                };
+                if let Ok(appended) = self
+                    .events
+                    .append(NewEvent::bot(bot_id.clone(), env.source, kind, false))
+                    .await
+                {
+                    record.anchor = Some(BotAnchor {
+                        event_id: appended.event().id,
+                        parts: env.parts,
+                    });
+                }
+            }
+        }
+
+        if closing.load(Ordering::Acquire) || record.status.is_closed() {
+            record.status = BotStatus::Closed;
+            record.updated_at = self.clock.now_ms();
+            let _ = self.bots.put(&record).await;
+            self.metrics.record_bot_run_terminal(false, true);
+            return;
+        }
+
+        match outcome {
+            Ok(TurnOutcome::Completed { final_event }) => {
+                record.status = BotStatus::Idle;
+                if let Some(summary) = extract_event_summary(&final_event) {
+                    record.last_summary = Some(summary);
+                }
+                record.updated_at = self.clock.now_ms();
+                let _ = self.bots.put(&record).await;
+                self.metrics.record_bot_run_terminal(true, false);
+            }
+            Ok(TurnOutcome::Aborted { partial_event }) => {
+                record.status = BotStatus::Cancelled;
+                if let Some(ev) = partial_event
+                    && let Some(summary) = extract_event_summary(&ev)
+                {
+                    record.last_summary = Some(summary);
+                }
+                record.updated_at = self.clock.now_ms();
+                let _ = self.bots.put(&record).await;
+                self.metrics.record_bot_run_terminal(false, true);
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                record.status = BotStatus::Failed;
+                record.last_summary = Some(msg.clone());
+                record.updated_at = self.clock.now_ms();
+                let _ = self.bots.put(&record).await;
+                self.metrics.record_bot_run_terminal(false, false);
+                self.notify_foreground_failure(bot_id, &record.name, &msg);
+            }
+        }
+    }
+}
+
+struct BotTurnHost<'a> {
+    pool: &'a BotPool,
+    label: String,
+    record: BotRecord,
+    current_hop: u8,
+    context_limit: usize,
+}
+
+impl BotTurnHost<'_> {
+    async fn persist_envelopes(&mut self, envelopes: Vec<Envelope>) -> Result<Vec<Event>> {
+        let mut committed = Vec::with_capacity(envelopes.len());
+        for env in envelopes {
+            self.current_hop = self.current_hop.max(env.hop);
+            let kind = EventKind::User {
+                parts: env.parts.clone(),
+            };
+            let ev = self
+                .pool
+                .events
+                .append(NewEvent::bot(
+                    self.record.id.clone(),
+                    env.source,
+                    kind,
+                    false,
+                ))
+                .await?
+                .into_event();
+            self.record.anchor = Some(BotAnchor {
+                event_id: ev.id,
+                parts: env.parts,
+            });
+            committed.push(ev);
+        }
+        self.record.updated_at = self.pool.clock.now_ms();
+        self.pool.bots.put(&self.record).await?;
+        Ok(committed)
+    }
+}
+
+#[async_trait]
+impl TurnHost for BotTurnHost<'_> {
+    fn actor_label(&self) -> &str {
+        &self.label
+    }
+
+    fn caller(&self) -> Caller {
+        Caller::Bot {
+            id: self.record.id.clone(),
+            name: self.record.name.clone(),
+            hop: self.current_hop,
+        }
+    }
+
+    fn on_delta(&self, _delta: InferDelta<'_>) {}
+
+    async fn commit_step_event(&mut self, kind: EventKind, interrupted: bool) -> Result<Event> {
+        Ok(self
+            .pool
+            .events
+            .append(NewEvent::bot(
+                self.record.id.clone(),
+                None,
+                kind,
+                interrupted,
+            ))
+            .await?
+            .into_event())
+    }
+
+    async fn commit_envelopes(
+        &mut self,
+        ctx: &mut Context,
+        envelopes: Vec<Envelope>,
+    ) -> Result<()> {
+        let events = self.persist_envelopes(envelopes).await?;
+        for ev in events {
+            ctx.items.push(ev.kind);
+        }
+        Ok(())
+    }
+
+    async fn after_step(&mut self, usage: &Usage, ctx: &mut Context) -> Result<()> {
+        self.record.total_usage.accumulate(usage);
+        self.record.updated_at = self.pool.clock.now_ms();
+        self.pool.bots.put(&self.record).await?;
+
+        let _ = maybe_compact_bot(
+            BotCompactionParams {
+                model: &self.pool.model,
+                context_limit: self.context_limit,
+                watermark_pct: self.pool.config.compaction_watermark_pct,
+                min_recent_steps: self.pool.config.min_recent_steps,
+                history_scan_limit: self.pool.config.history_limit,
+                infer: &self.pool.infer,
+                events: self.pool.events.as_ref(),
+                bots: self.pool.bots.as_ref(),
+                blobs: self.pool.blobs.as_ref(),
+                telemetry: self.pool.telemetry.as_ref(),
+                clock: self.pool.clock.as_ref(),
+            },
+            &mut self.record,
+            usage,
+            ctx,
+            &self.pool.shutdown,
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+fn extract_event_summary(event: &Event) -> Option<String> {
+    let EventKind::Assistant(turn) = &event.kind else {
+        return None;
+    };
+    let mut text = String::new();
+    for part in &turn.parts {
+        if let Part::Text { text: chunk } = part
+            && !chunk.trim().is_empty()
+        {
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(chunk.trim());
+        }
+    }
+    if text.is_empty() {
+        return None;
+    }
+    if text.len() > 240 {
+        let end = text.floor_char_boundary(240);
+        text.truncate(end);
+        text.push_str("...");
+    }
+    Some(text)
+}
+
+fn fallback_model_spec(model_id: &str) -> ModelSpec {
+    ModelSpec {
+        id: model_id.to_owned(),
+        vendor: "unknown".to_owned(),
+        supported_mimes: vec!["text/*".to_owned()],
+        max_context_tokens: 128_000,
+        max_output_tokens: 8_192,
+    }
+}
+
+fn reap_finished_tasks(set: &mut JoinSet<()>) {
+    while set.try_join_next().is_some() {}
+}

@@ -26,7 +26,7 @@ Write code for human readers. Keep the primary logic path visible; introduce an 
 
 Follow [docs/development.md](docs/development.md#naming-and-contract-alignment) for workspace-wide naming and contract alignment:
 
-- **Canonical ubiquitous language & minimal public surface**: Public modules, types, traits, struct fields, and method parameter orders must match the architecture baseline 1:1 without inventing synonyms, vague names, or public `*Deps` wrapper structs. Keep internal mechanisms (`execute_turn`, `execute_capability`, lock tables, guards, handoff state, built-in capability structs) private or `pub(crate)`.
+- **Canonical ubiquitous language & minimal public surface**: Public modules, types, traits, struct fields, and method parameter orders must match the architecture baseline 1:1 without inventing synonyms, vague names, or public `*Deps` wrapper structs. Keep internal mechanisms (`run_turn`, `execute_batch`, lock tables, guards, compactor workers, built-in capability structs) private or `pub(crate)`.
 - **Single-track pre-1.0 evolution & atomic upstream-downstream sync**: Never introduce backward-compatibility shims, deprecated aliases, dual-track flags, or dead fallback branches. Whenever an upstream contract, signature, field, or identifier changes, update every downstream caller, test, spec (`docs/specs/`), repository doc (`docs/`), and architecture baseline in the same atomic change so zero drift accumulates.
 
 ## Commands

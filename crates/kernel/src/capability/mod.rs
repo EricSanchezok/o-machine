@@ -1,0 +1,23 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Capability group registry, Stage-1 exposure gates, lexicographical `Resource` leases,
+//! sliding `Heartbeat` watchdogs, `StuckDetector`, and single-step concurrent `execute_batch`.
+
+mod executor;
+mod guard;
+mod lease;
+mod offload;
+mod registry;
+
+pub use guard::{Heartbeat, RunBudget, StuckDetector, StuckVerdict};
+pub use lease::{Resource, ResourceLease};
+pub use registry::{
+    Caller, Capability, CapabilityGroupMeta, CapabilityRegistry, CapabilitySession, GroupClaim,
+    GroupInstructions, InvokeContext,
+};
+
+pub(crate) use executor::{BatchExecParams, execute_batch};
+pub(crate) use guard::BudgetTracker;
+pub(crate) use offload::ReadBlobCapability;

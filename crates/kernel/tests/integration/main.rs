@@ -8,9 +8,10 @@ use std::error::Error;
 
 pub(crate) type TestResult = Result<(), Box<dyn Error>>;
 
+mod bot_lifecycle;
 mod capability;
-mod dispatch;
+mod compaction;
 mod gateway;
 pub(crate) mod harness;
 mod observability;
-mod preemption;
+mod turn_loop;

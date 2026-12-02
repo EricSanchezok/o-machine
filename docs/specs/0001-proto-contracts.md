@@ -12,23 +12,25 @@ Non-goals: async storage/inference traits, network I/O, or database drivers (own
 ## Contract
 
 1. **Zero-allocation validated identifiers (`proto::id`)**:
-   - `SourceId`, `BlobId`, and `JobId` wrap `Arc<str>` (`#[repr(transparent)]`) so cloning across snapshots, events, and resource lock tables is `O(1)` atomic reference counting and `HashMap<Id, _>` supports zero-allocation `&str` lookup via `Borrow<str>`.
+   - `SourceId`, `BlobId`, and `BotId` wrap `Arc<str>` (`#[repr(transparent)]`) so cloning across snapshots, events, and resource lock tables is `O(1)` atomic reference counting and `HashMap<Id, _>` supports zero-allocation `&str` lookup via `Borrow<str>`.
    - Construction (`new` / `TryFrom`) and JSON deserialization reject empty or whitespace-only strings with `IdError::Empty`; JSON serialization emits plain strings (`#[serde(transparent)]`).
-2. **Binary safety boundary (`BlobData`)**:
+2. **MCP-aligned `CapabilityGroup` and collision-free `<group>__<tool>` encoding (`proto::capability`)**:
+   - `CapabilityGroup { name, exposure, claim, instructions, entries }` aligns 1:1 with MCP `2025-11-25` (`serverInfo.name`, `serverInfo.description`, `InitializeResult.instructions`, and `tools/list`), with `CapabilityExposure { Foreground, Bot (default), Both }` enforcing Stage-1 kernel mounting isolation.
+   - `encode_capability_name` and `decode_capability_name` bijectively map external `(group, tool)` pairs (`group <= 30`, `tool <= 32`) into provider-safe `<= 64`-char `<group>__<tool>` names while keeping reserved `"kernel"` built-ins bare.
+3. **Three-timeline `EventStream` & binary safety boundary (`proto::event`)**:
+   - `EventStream` partitions `Event` rows across three strictly disjoint timelines (`Foreground`, `Bot(BotId)`, and `Channel(SourceId)`).
    - `BlobData { mime, name, bytes: Bytes }` provides `O(1)` reference-counted binary slicing and intentionally omits `serde::Serialize` and `serde::Deserialize` so binary assets cannot be accidentally JSON-encoded as byte integer arrays.
-3. **Deterministic cross-language JSON wire tagging (`proto::capability`, `proto::event`, `proto::wire`)**:
-   - `InterruptPolicy` serializes in `snake_case` (`"cancel"` default, `"detach"`, `"atomic"`).
-   - Tagged enums (`Part`, `EventKind`, `ClientFrame`, `StreamFrame`, `ServerFrame`, `CapabilityOutbound`, `CapabilityInbound`) use flat internal tagging `#[serde(tag = "type", rename_all = "snake_case")]` over struct/map payloads so non-Rust clients parse uniform `{"type": "..."}` JSON objects (including `StreamFrame::Error` for turn-scoped failure notifications and `CapabilityOutbound::InvokeProgress` liveness heartbeats for long-running remote capabilities).
-   - Optional fields (`Option<T>`) and empty collections (`reasoning`, `calls`, `locks`, `meta`) default cleanly on deserialization and omit empty noise on serialization where specified.
-4. **Strict intra-crate DAG and workspace lints**:
-   - Module dependency order inside `crates/proto` is strictly acyclic (`id` ← `capability` ← `event` ← `wire`).
+4. **Deterministic cross-language JSON wire tagging (`proto::wire`)**:
+   - Tagged enums (`EventStream`, `Part`, `EventKind`, `ClientFrame`, `StreamFrame`, `ServerFrame`, `CapabilityOutbound`, `CapabilityInbound`) use flat internal tagging `#[serde(tag = "type", rename_all = "snake_case")]` over struct/map payloads (`ClientFrame::Send` defaults `priority` to `Priority::High`; `CapabilityOutbound::Register` carries `groups: Vec<CapabilityGroup>`).
+5. **Strict intra-crate DAG and workspace lints**:
+   - Module dependency order inside `crates/proto` is strictly acyclic (`id` <- `capability` <- `event` <- `wire`).
    - Workspace enforces `unsafe_code = "forbid"` and denies `unwrap_used`, `expect_used`, `todo`, `unimplemented`, and `dbg_macro`.
 
 ## Plan
 
 1. Initialize root `Cargo.toml` workspace (`edition = "2024"`, `rust-version = "1.98"`) with workspace lints and `crates/proto`.
 2. Implement `id.rs`, `capability.rs`, `event.rs`, `wire.rs`, and `lib.rs` in `crates/proto/src/`.
-3. Lock wire schemas and memory-sharing invariants with modular golden contract tests under `crates/proto/tests/unit/` and enable Rust CI checks.
+3. Lock wire schemas, `<group>__<tool>` bijective encoding, three-timeline schemas, and memory-sharing invariants with modular golden contract tests under `crates/proto/tests/unit/`.
 
 ## Verification
 
@@ -40,6 +42,6 @@ Non-goals: async storage/inference traits, network I/O, or database drivers (own
 ## Evidence
 
 - Workspace manifest and lint gates: [Cargo.toml](../../Cargo.toml)
-- Domain ID, event, capability, and three-plane wire contracts: [crates/proto/src/lib.rs](../../crates/proto/src/lib.rs), [crates/proto/src/id.rs](../../crates/proto/src/id.rs), [crates/proto/src/capability.rs](../../crates/proto/src/capability.rs), [crates/proto/src/event.rs](../../crates/proto/src/event.rs), [crates/proto/src/wire.rs](../../crates/proto/src/wire.rs)
+- Domain ID, capability group, three-timeline event, and three-plane wire contracts: [crates/proto/src/lib.rs](../../crates/proto/src/lib.rs), [crates/proto/src/id.rs](../../crates/proto/src/id.rs), [crates/proto/src/capability.rs](../../crates/proto/src/capability.rs), [crates/proto/src/event.rs](../../crates/proto/src/event.rs), [crates/proto/src/wire.rs](../../crates/proto/src/wire.rs)
 - Modular golden JSON wire contract and zero-copy invariant suite: [crates/proto/tests/unit/main.rs](../../crates/proto/tests/unit/main.rs), [crates/proto/tests/unit/id.rs](../../crates/proto/tests/unit/id.rs), [crates/proto/tests/unit/capability.rs](../../crates/proto/tests/unit/capability.rs), [crates/proto/tests/unit/event.rs](../../crates/proto/tests/unit/event.rs), [crates/proto/tests/unit/wire.rs](../../crates/proto/tests/unit/wire.rs)
 - Automated Rust + governance CI workflow: [.github/workflows/ci.yml](../../.github/workflows/ci.yml)

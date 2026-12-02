@@ -103,7 +103,6 @@ impl TokenStore {
         Self::default()
     }
 
-    /// Installs or updates an in-memory bootstrap token hashed via SHA-256.
     pub(super) fn set_memory_token(&self, raw_token: &str, policy: TokenPolicy) {
         let digest = sha256_digest(raw_token.as_bytes());
         let id = format!("mem:{}", hex_encode(&digest[..8]));
@@ -127,7 +126,6 @@ impl TokenStore {
         }
     }
 
-    /// Revokes a token matching `raw_token` from live memory.
     pub(super) fn revoke_raw_token(&self, raw_token: &str) -> bool {
         let digest = sha256_digest(raw_token.as_bytes());
         let mut records = self
@@ -139,7 +137,6 @@ impl TokenStore {
         records.len() < before
     }
 
-    /// Validates `raw_token` without short-circuiting across stored digests.
     pub(super) fn authenticate(&self, raw_token: &str) -> Result<TokenPolicy> {
         let candidate = sha256_digest(raw_token.as_bytes());
         let records = self
@@ -160,7 +157,6 @@ impl TokenStore {
         matched.ok_or_else(|| KernelError::Unauthorized("invalid bearer token".to_owned()))
     }
 
-    /// Persists a hashed token entry in `state` and atomically activates it in memory.
     pub(super) async fn put_persisted(
         &self,
         state: &dyn StateStore,
@@ -191,7 +187,6 @@ impl TokenStore {
         Ok(())
     }
 
-    /// Deletes a persisted token entry by `id` from `state` and evicts it from memory.
     pub(super) async fn revoke_by_id(&self, state: &dyn StateStore, id: &str) -> Result<bool> {
         validate_token_id(id)?;
         let key = format!("{TOKEN_STATE_PREFIX}{id}");
@@ -206,7 +201,6 @@ impl TokenStore {
         Ok(records.len() < before)
     }
 
-    /// Reloads all `kernel:auth:token:*` entries from `state`, preserving in-memory bootstrap tokens.
     pub(super) async fn reload_from_state(&self, state: &dyn StateStore) -> Result<usize> {
         let rows = state.scan(TOKEN_STATE_PREFIX, 1024).await?;
         let mut loaded = Vec::with_capacity(rows.len());
@@ -238,7 +232,6 @@ impl TokenStore {
         Ok(count)
     }
 
-    /// Returns secret-free metadata summaries of all active tokens sorted by `id`.
     pub(super) fn list_metadata(&self) -> Vec<Value> {
         let mut list: Vec<TokenRecord> = self
             .records
@@ -269,7 +262,6 @@ fn validate_token_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Constant-time 32-byte digest comparison immune to byte-by-byte short-circuit timing leaks.
 #[inline]
 pub(super) fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut diff: u8 = 0;
@@ -279,7 +271,6 @@ pub(super) fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     std::hint::black_box(diff) == 0
 }
 
-/// Encodes `bytes` as lowercase hexadecimal.
 pub(super) fn hex_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
@@ -288,7 +279,6 @@ pub(super) fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-/// Parses a 64-character hexadecimal string into a 32-byte SHA-256 digest.
 pub(super) fn parse_sha256_hex(hex: &str) -> Result<[u8; 32]> {
     if hex.len() != 64 || !hex.is_ascii() {
         return Err(KernelError::InvalidArgument(
@@ -385,7 +375,6 @@ const SHA256_K: [u32; 64] = [
     0xc671_78f2,
 ];
 
-/// Computes the standard NIST FIPS 180-4 SHA-256 digest of `data`.
 // Source: NIST FIPS PUB 180-4 (Secure Hash Standard, Section 6.2 SHA-256)
 // Derived: pure safe-Rust compression implementation avoiding transitive crypto crate bloat.
 pub(super) fn sha256_digest(data: &[u8]) -> [u8; 32] {

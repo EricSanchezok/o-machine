@@ -75,7 +75,8 @@
       "path": "docs/development.md",
       "sha256": "ccefcdb30fcd66f0b9bdbb75b5ca1f20518e54dabbe22a32e298119e00c17794",
       "category": "docs",
-      "capability": "baseline"
+      "capability": "baseline",
+      "userModified": true
     },
     {
       "path": "docs/testing.md",
@@ -216,7 +217,8 @@
       "path": "docs/decisions/README.md",
       "sha256": "35990721824a7ef20977f65f348e59ecc055f8581a901f4ec97f1c7ba2e562fd",
       "category": "docs",
-      "capability": "decisions"
+      "capability": "decisions",
+      "userModified": true
     },
     {
       "path": "docs/decisions/0000-use-markdown-architectural-decision-records.md",

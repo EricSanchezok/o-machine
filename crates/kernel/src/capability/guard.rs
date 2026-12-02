@@ -2,8 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Long-horizon execution guardrails: lazy sliding `Heartbeat` idle watchdogs, optional per-job
-//! `JobBudget` ceilings, and two-stage behavioral `StuckDetector` doom-loop protection.
+//! Long-horizon execution guardrails: lazy sliding `Heartbeat` idle watchdogs, optional per-run
+//! `RunBudget` spend ceilings, and two-stage behavioral `StuckDetector` doom-loop protection.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -56,7 +56,7 @@ impl Heartbeat {
 
     /// Returns the monotonic duration elapsed since the most recent [`Heartbeat::touch`].
     #[inline]
-    pub(super) fn idle_duration(&self) -> Duration {
+    pub(crate) fn idle_duration(&self) -> Duration {
         let now_ns = u64::try_from(self.0.origin.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let last_ns = self.0.last_beat_ns.load(Ordering::Acquire);
         Duration::from_nanos(now_ns.saturating_sub(last_ns))
@@ -65,12 +65,10 @@ impl Heartbeat {
 
 /// Marker returned when [`run_with_idle_timeout`] observes no [`Heartbeat::touch`] for an entire window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct IdleTimedOut;
+pub(crate) struct IdleTimedOut;
 
 /// Polls `fut` under a sliding `idle_timeout` window (`Duration::ZERO` disables the watchdog).
-///
-/// Whenever `heartbeat.touch()` is called, the deadline slides forward lazily without interrupting `fut`.
-pub(super) async fn run_with_idle_timeout<F>(
+pub(crate) async fn run_with_idle_timeout<F>(
     idle_timeout: Duration,
     heartbeat: &Heartbeat,
     fut: F,
@@ -102,50 +100,34 @@ where
     }
 }
 
-/// Optional resource ceilings for an autonomous `SubTask`.
+/// Optional host-configured resource ceilings per turn run (zero arbitrary `max_steps` cliffs).
 ///
-/// All fields default to `None` so multi-hour coding or autonomous research jobs are governed by
-/// [`Heartbeat`] liveness and [`StuckDetector`] rather than arbitrary low step/time cliffs.
+/// All fields default to `None` so healthy long-horizon turns are governed by [`Heartbeat`] liveness
+/// and [`StuckDetector`] rather than static step counters.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct JobBudget {
-    /// Optional upper bound on inference-and-capability steps (`None` = no step ceiling).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_steps: Option<usize>,
+pub struct RunBudget {
     /// Optional wall-clock execution limit in milliseconds (`None` = no wall-clock ceiling).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_duration_ms: Option<u64>,
-    /// Optional cumulative token budget (`total_input_tokens + total_output_tokens`) across steps.
+    /// Optional cumulative token budget (`total_input_tokens + total_output_tokens`) per turn run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u64>,
-    /// Optional cumulative USD cost ceiling across steps.
+    /// Optional cumulative USD cost ceiling per turn run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_cost_usd: Option<f64>,
 }
 
-impl JobBudget {
-    /// Overlays explicit `Some(...)` fields from `self` onto `fallback` defaults.
-    #[must_use]
-    pub fn merged_with(&self, fallback: &Self) -> Self {
-        Self {
-            max_steps: self.max_steps.or(fallback.max_steps),
-            max_duration_ms: self.max_duration_ms.or(fallback.max_duration_ms),
-            max_tokens: self.max_tokens.or(fallback.max_tokens),
-            max_cost_usd: self.max_cost_usd.or(fallback.max_cost_usd),
-        }
-    }
-}
-
-/// Live step, duration, token, and USD spend tracker enforcing [`JobBudget`].
+/// Live duration, token, and USD spend tracker enforcing [`RunBudget`].
 #[derive(Debug)]
-pub(super) struct BudgetTracker {
-    budget: JobBudget,
+pub(crate) struct BudgetTracker {
+    budget: RunBudget,
     started_at: Instant,
     tokens_used: u64,
     cost_usd_used: f64,
 }
 
 impl BudgetTracker {
-    pub(super) fn new(budget: JobBudget) -> Self {
+    pub(crate) fn new(budget: RunBudget) -> Self {
         Self {
             budget,
             started_at: Instant::now(),
@@ -155,19 +137,14 @@ impl BudgetTracker {
     }
 
     /// Remaining wall-clock allowance if `max_duration_ms` is configured.
-    pub(super) fn remaining_duration(&self) -> Option<Duration> {
+    pub(crate) fn remaining_duration(&self) -> Option<Duration> {
         let max_ms = self.budget.max_duration_ms?;
         let limit = Duration::from_millis(max_ms);
         Some(limit.saturating_sub(self.started_at.elapsed()))
     }
 
-    /// Checks step and wall-clock ceilings prior to launching `step_index` (`0`-based).
-    pub(super) fn check_before_step(&self, step_index: usize) -> Option<String> {
-        if let Some(max_steps) = self.budget.max_steps
-            && step_index >= max_steps
-        {
-            return Some(format!("exceeded max_steps ({max_steps})"));
-        }
+    /// Checks wall-clock ceiling prior to launching the next step.
+    pub(crate) fn check_before_step(&self) -> Option<String> {
         if let Some(max_ms) = self.budget.max_duration_ms
             && self.started_at.elapsed() >= Duration::from_millis(max_ms)
         {
@@ -177,7 +154,7 @@ impl BudgetTracker {
     }
 
     /// Records `usage` from a completed inference attempt and returns a breach message if exceeded.
-    pub(super) fn record_and_check_usage(&mut self, usage: &Usage) -> Option<String> {
+    pub(crate) fn record_and_check_usage(&mut self, usage: &Usage) -> Option<String> {
         self.tokens_used = self
             .tokens_used
             .saturating_add(usage.total_context_tokens());
@@ -206,7 +183,7 @@ impl BudgetTracker {
 
 /// Behavioral decision emitted by [`StuckDetector`] after inspecting a tool-call step.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum StuckVerdict {
+pub enum StuckVerdict {
     /// Agent trajectory is making varied progress.
     Healthy,
     /// Repetitive pattern detected; inject a soft corrective warning into `Context`.
@@ -221,7 +198,7 @@ pub(super) enum StuckVerdict {
 // Derived: pattern-matching trailing action fingerprints to distinguish productive long-horizon runs
 // from repetitive loops, paired with warn-before-abort intervention.
 #[derive(Debug)]
-pub(super) struct StuckDetector {
+pub struct StuckDetector {
     warn_threshold: usize,
     abort_threshold: usize,
     history: Vec<u64>,
@@ -229,7 +206,9 @@ pub(super) struct StuckDetector {
 }
 
 impl StuckDetector {
-    pub(super) fn new(warn_threshold: usize, abort_threshold: usize) -> Self {
+    /// Creates a [`StuckDetector`] (`warn_threshold == 0` disables loop detection).
+    #[must_use]
+    pub fn new(warn_threshold: usize, abort_threshold: usize) -> Self {
         let abort = if warn_threshold == 0 {
             0
         } else {
@@ -243,7 +222,8 @@ impl StuckDetector {
         }
     }
 
-    pub(super) fn observe(&mut self, calls: &[CapabilityCall], all_errored: bool) -> StuckVerdict {
+    /// Observes a completed step's `calls` and returns the behavioral verdict.
+    pub fn observe(&mut self, calls: &[CapabilityCall], all_errored: bool) -> StuckVerdict {
         if self.warn_threshold == 0 || calls.is_empty() {
             return StuckVerdict::Healthy;
         }
@@ -319,9 +299,8 @@ fn fingerprint_calls(calls: &[CapabilityCall], all_errored: bool) -> u64 {
     let mut signatures: Vec<String> = calls
         .iter()
         .map(|c| {
-            let scope = c.target.as_ref().map_or("", proto::SourceId::as_str);
             let args_json = serde_json::to_string(&c.args).unwrap_or_default();
-            format!("{scope}:{}:{args_json}", c.name)
+            format!("{}:{args_json}", c.name)
         })
         .collect();
     signatures.sort();

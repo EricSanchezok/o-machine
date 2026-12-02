@@ -5,19 +5,23 @@
 //! Pure cloud-authoritative microkernel for O-Machine.
 //!
 //! Subdomains form a strict one-way acyclic dependency graph:
-//! `store` & `telemetry` <- `oracle` <- `worker` <- `engine`.
+//! `store` & `telemetry` & `oracle` <- `capability` <- `runtime` <- `bot` <- `gateway` <- `foreground` <- `kernel`.
 
 mod cancel;
 mod clock;
 mod error;
+mod kernel;
 
-pub mod engine;
+pub mod bot;
+pub mod capability;
+pub mod foreground;
+pub mod gateway;
 pub mod oracle;
+pub mod runtime;
 pub mod store;
 pub mod telemetry;
-pub mod worker;
 
 pub use cancel::{CancelGuard, CancelToken};
 pub use clock::{Clock, ManualClock, SystemClock};
-pub use engine::{Kernel, KernelConfig};
 pub use error::{KernelError, OracleErrorKind, Result, StoreErrorKind};
+pub use kernel::{Kernel, KernelConfig};

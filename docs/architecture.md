@@ -8,96 +8,83 @@ This document is the ordered map of the repository: composition, modules, seams,
 
 O-Machine is designed as a cloud-authoritative, headless Rust microkernel for a continuous personal AI agent governed by four architectural principles:
 
-1. **Single authoritative tape with point-to-point channel routing**: Cloud `EventStore` persists both the **main timeline** (`Timeline::Main`, `job_id = None`) and isolated **background job timelines** (`Timeline::Job(job_id)`, `job_id = Some(id)`) in one immutable table for 100% auditability and replay. External surfaces follow point-to-point channel routing: replies and streams target the originating `Source`, and reconnecting clients incrementally sync only their own `SourceId` slice without cross-device broadcast noise.
-2. **Orthogonal separation of facts, context, state, blobs, and telemetry**: `EventStore` records immutable cognitive and action facts (`EventKind`: `User`, `Assistant`, `CapabilityResult`); `Context` is a transient per-step model input projected by `ContextHook` against the target `ModelSpec`; derived KV state and hot-reloadable configuration live in `StateStore`; content-addressed multimodal payloads and offloaded large tool outputs live in `BlobStore`; non-blocking `Usage` accounting and operational traces flow into `Telemetry`.
-3. **Single-core foreground + parallel isomorphic workers**: User attention forms a single foreground timeline sharing the exact same multi-step inference-and-capability loop as background `SubTask` workers. Foreground mounts only five lightweight built-in capabilities (`dispatch`, `steer`, `cancel`, `send`, `read_blob`) so it remains instantaneously streamable and preemptible, while `WorkerPool` executes external capabilities and flat single-layer `SubTask` jobs concurrently.
-4. **Unified three-plane gateway and universal capability boundary**: `Gateway` enforces handshake token authentication and `SourceId` binding across three orthogonal planes (**Data**, **Control**, and **Capability**). Every MCP tool, skill, plugin, remote device node, and peripheral scheduler/webhook integrates through these planes and `Capability` without bloating the microkernel.
+1. **Three-timeline event isolation & 100% explicit speaking**: `EventStore` partitions immutable facts into three strictly disjoint streams (`Timeline::Foreground` for Foreground's internal consciousness and tool steps, `Timeline::Bot(bot_id)` for each specialist `Bot`'s isolated trajectory, and `Timeline::Channel(source_id)` for external user-visible channel conversations). Foreground speaks to humans **100% explicitly via `send(target, parts)`** (never leaking internal thoughts or guessing reply channels), while `ServerFrame::Stream` (`StreamFrame`) broadcasts orthogonal live-mind telemetry.
+2. **Unified `PriorityInbox` + unified `run_turn` runtime**: Foreground and every specialist `Bot` run on the exact same four-tier `PriorityInbox` (`Urgent > High > Normal > Low`) and `run_turn` state machine. `Priority::Urgent` triggers `PreemptStep` (cancelling only the active step, pairing any cancelled tool calls, draining `Urgent` messages, and continuing the turn), `High / Normal / Low` queue cleanly until the current step finishes, and `Cancel / stop / close / shutdown` trigger `AbortTurn`. Neither tier imposes arbitrary `max_steps` cliffs; long-horizon execution is guarded uniformly by sliding `Heartbeat` idle watchdogs and two-stage `StuckDetector`.
+3. **Stateful specialist `Bot`s & non-blocking `talk` mesh**: Heavy, domain-specific, or multi-step work runs in persistent `Bot` clones (`BotStore`, `BotRecord`, `BotStatus { Idle, Running, Failed, Cancelled, Closed }`) sleeping at zero RAM cost while `Idle`. Foreground and `Bot`s communicate asynchronously in `0ms` via `talk(to, message, priority?)` (always delivered as `EventKind::User` with `[from: ...]` attribution, never auto-echoing `final_response`).
+4. **MCP-aligned `CapabilityGroup` Stage-1 isolation & KV-cache-aligned 4-zone contexts**: Capabilities register in `CapabilityGroup` bundles (`Foreground | Bot | Both`, `<group>__<tool>` bijective encoding). Foreground sees lightweight group `claim`s in static `Zone 0B` without tool-schema bloat, while `Bot`s mount external tools and group `instructions` in static `Zone B0C`. Rolling compaction keeps `ctx.system` (`Zone 0`) strictly static and places summaries (`Zone 1`, plus `BotRecord.anchor` on `Bot`s) at `ctx.items` head to preserve prefix KV-caching across Anthropic, OpenAI, and Gemini.
 
 ## Target repository layout and acyclic dependency DAG
 
-The repository is organized into four orthogonal top-level zones (`crates/`, `extensions/`, `apps/`, `deploy/`) so the pure Rust microkernel stays free of heavy infrastructure or multi-language frontend dependencies as the project grows (directories are created on demand as each component lands, never as empty placeholders):
+The repository is organized into four orthogonal top-level zones (`crates/`, `extensions/`, `apps/`, `deploy/`) so the pure Rust microkernel stays free of heavy infrastructure or multi-language frontend dependencies (directories are created on demand as each component lands, never as empty placeholders):
 
 ```text
 o-machine/
 ├── crates/                 # Pure Rust core libraries and feature-gated backend adapters
-│   ├── proto/              # Zero-dependency serializable contracts (event, capability, wire)
-│   ├── kernel/             # Pure microkernel (5 subdomains: store, telemetry, oracle, worker, engine; zero DB/HTTP deps)
+│   ├── proto/              # Zero-dependency serializable contracts (id, capability, event, wire)
+│   ├── kernel/             # Pure microkernel (store/telemetry/oracle <- capability <- runtime <- bot <- gateway <- foreground)
 │   ├── storage/            # Persistence backends gated by Cargo features (memory/, postgres/, sqlite/, fs/, s3/)
 │   ├── oracle/             # Multi-vendor LLM routing, SSE streaming assembly, and deterministic failover
 │   └── gateway/            # Three-plane network transport adapter (WebSocket, raw BlobData HTTP streams)
 ├── extensions/             # First-party pluggable extensions and standard capability packs
-│   ├── memory/             # Default ContextHook (sliding window, async rolling compaction, memory extraction)
+│   ├── memory/             # ContextHook extensions (long-term recall, knowledge extraction)
 │   ├── scheduler/          # Persistent cron & reminder component (schedule capabilities + StateStore)
-│   ├── mcp/                # Standard MCP server host adapter
-│   ├── channels/           # Messaging channel bridges (Feishu, webhooks, etc.)
+│   ├── mcp/                # Standard MCP 2025-11-25 CapabilityGroup host adapter
+│   ├── channels/           # Messaging channel bridges (Feishu, Telegram, webhooks, etc.)
 │   └── device/             # Standard device node capabilities (shell, fs, screen, CUA)
 ├── apps/                   # Shippable multi-platform executables and client surfaces (multi-language)
 │   ├── server/             # Cloud authoritative daemon assembling kernel + drivers + cloud extensions
 │   ├── cli/                # Cross-platform terminal client
 │   ├── node/               # Cross-platform lightweight device node daemon (outbound Capability Plane)
 │   ├── voice/              # Full-duplex realtime voice bridge (e.g. LiveKit / Pipecat)
-│   ├── web/                # Web console and Timeline::Job audit inspector (TypeScript)
-│   ├── desktop/            # Native desktop shell / companion overlay (macOS / Windows / Linux)
-│   └── mobile/             # Mobile client and pocket node (iOS / Android)
+│   └── web · desktop · mobile  # Multi-platform visual & companion surfaces
 ├── deploy/                 # Multi-platform packaging, installers, and deployment manifests
-│   ├── docker/             # Cloud container images and Compose stacks
-│   ├── installers/         # Cross-platform install scripts, Homebrew formulae, .deb/.rpm/.pkg configs
-│   └── services/           # System service templates (Linux systemd / macOS launchd)
 ├── docs/                   # Architecture map, testing policy, specs, MADR decisions, postmortems
 └── scripts/                # Deterministic repository governance gates
 ```
 
-Within the core domain (`proto` and the five logical subdomains of `kernel`), dependencies form a strict one-way DAG built bottom-up without cyclic references:
+Within `crates/proto` and `crates/kernel`, dependencies form a strict one-way DAG built bottom-up without cyclic references:
 
 ```mermaid
 flowchart LR
     EXT["Surfaces / Peripherals / Remote Nodes"] --> PROTO["proto · Pure Data Contracts"]
-    STORE["kernel::store · Persistence"] --> PROTO
-    TEL["kernel::telemetry · Usage & Diagnostics"] --> PROTO
-
-    ORC["kernel::oracle · Context & Streaming Inference"] --> STORE
-    ORC --> TEL
-
-    WRK["kernel::worker · Capabilities / Ordered Leases / Pool"] --> ORC
-    WRK --> STORE
-    WRK --> TEL
-
-    ENG["kernel::engine · Interrupts / Hooks / Gateway / Kernel"] --> WRK
-    ENG --> ORC
-    ENG --> STORE
-    ENG --> TEL
+    SUB["kernel::{store, telemetry, oracle}"] --> PROTO
+    CAP["kernel::capability · Groups / Leases / Guards"] --> SUB
+    RT["kernel::runtime · PriorityInbox / run_turn / Hook"] --> CAP
+    BOT["kernel::bot · BotPool / 4-Zone Context / Anchor Compaction"] --> RT
+    GW["kernel::gateway · SHA-256 Auth / Data + Control + Capability Planes"] --> BOT
+    FG["kernel::foreground · Builtins / Async Compactor / Driver"] --> GW
+    KRN["kernel::Kernel · Top-Level Assembly"] --> FG
 ```
 
 ## Communication planes and runtime seams
 
 | Plane | Transport | Responsibility | Target boundary |
 |---|---|---|---|
-| **Data Plane** | Full-duplex persistent stream | Idempotent input (`Send` + `Ack`), scoped `Cancel`, per-`SourceId` paginated `Sync`; non-blocking per-connection delivery of transient `Stream` previews and committed main-timeline `Event` facts | `EventStore`, `Engine` |
-| **Control Plane** | Stateless RPC + raw binary stream | Hot configuration updates, direct background job dispatch, `Timeline::Job` audit queries, `Usage` analytics, and zero-base64 `BlobData` binary upload/download | `StateStore`, `BlobStore`, `EventStore`, `CapabilityRegistry`, `WorkerPool`, `Telemetry` |
-| **Capability Plane** | Outbound reverse persistent stream | Heartbeat-monitored remote nodes and plugins dynamically registering `CapabilitySpec` (with `scope` overwritten by `Gateway`), receiving `Invoke` / `Cancel`, emitting `InvokeProgress` liveness signals, and releasing leases on disconnect | `CapabilityRegistry` |
+| **Data Plane** | Full-duplex persistent stream | Idempotent input (`Send` + `Ack`, default `Priority::High`, optional `Urgent` barge-in), scoped `Cancel` (`AbortTurn`), per-channel `Timeline::Channel` paginated `Sync`, point-to-point `Event` delivery from `send`, and orthogonal `StreamFrame` live-mind telemetry | `EventStore`, `StateStore`, `PriorityInbox`, `Gateway` |
+| **Control Plane** | Stateless RPC + raw binary stream | Token management (`token.*`), `Bot` inspection/control (`bot.*`), multi-timeline `event.list`, `StateStore` CAS (`state.*`), `Usage`/`Metrics`/`Trace` analytics, and zero-base64 `BlobData` upload/download | `StateStore`, `BlobStore`, `EventStore`, `BotPool`, `CapabilityRegistry`, `Telemetry` |
+| **Capability Plane** | Outbound reverse persistent stream | Authenticated remote nodes dynamically registering `CapabilityGroup`s (namespaced by `SourceId` and guarded by monotonic `epoch`s), receiving `Invoke` / `Cancel`, emitting `InvokeProgress` `Heartbeat` signals, and releasing leases on disconnect | `CapabilityRegistry` |
 
 ## Reliability and performance invariants
 
-1. **Zero-copy streaming, anti-HoL session headroom, and loss-free cancellation accounting**: Tool-call JSON fragment assembly and reasoning signatures stay encapsulated inside `Oracle::infer`, emitting borrowed `InferDelta<'_>` slices with zero per-token heap allocation and borrowing `InferRequest<'_>` across multi-step loops without `O(N²)` `Context` cloning. `DataSession` reserves dedicated channel headroom for authoritative frames (`Ack`, `Event`, `Sync`, `StreamFrame::Error`, `StreamFrame::End`) so transient `Text`/`Reasoning` token bursts never starve committed events or block upstream `Cancel` reads. Mid-stream `CancelToken` preemption returns `InferOutcome { finish_reason: FinishReason::Cancelled, usage, .. }` so partial token consumption is always recorded, while `FinishReason::MaxTokens` tool-call truncations are intercepted before any mutilated capability arguments can execute.
-2. **Deterministic pre-output failover**: `Oracle` automatically fails over across configured fallback models on pre-first-delta connection timeouts, HTTP 429, or 5xx errors (re-adapting `ModelSpec` MIME capabilities), and strictly aborts without cross-model text splicing once any delta has been emitted.
-3. **Partial-index timeline isolation and atomic idempotency**: `EventStore::append` deduplicates external inputs in one database round-trip via a partial unique index on `(source_id, idempotency_key) WHERE idempotency_key IS NOT NULL`, while partial indexes on `WHERE job_id IS NULL` and `WHERE job_id IS NOT NULL` keep main-timeline projection and `Sync` `O(limit)` regardless of background `SubTask` step volume.
-4. **Oversized output offloading, range reads, and TOCTOU-safe `BlobStore` lifecycle**: Tool outputs exceeding the inline byte threshold are automatically stored in content-addressed (SHA-256) `BlobStore` as ephemeral blobs and replaced in `CapabilityResult` with a preview plus `BlobId` for `O(limit)` `read_blob` inspection via `head` + `get_range`. Deduplicated `put` refreshes ephemeral touch timestamps so concurrent `sweep_expired` GC never races `Timeline::Main` `pin`-before-`append`, while `Timeline::Job` intermediate screenshots and logs expire cleanly via TTL.
-5. **Deadlock-free total-order `Resource` leases, 1:1 `call_id` pairing, and long-horizon guardrails**: `WorkerPool` resolves `(scope, lock)` into `Resource` keys, sorts them in deterministic lexicographical order, and acquires leases atomically per invocation; node disconnect immediately frees held leases and fails in-flight calls (except `InterruptPolicy::Detach`). Concurrent capability batches guarantee strict 1:1 `call_id` -> `CapabilityResult` pairing (zero orphaned `tool_use` blocks on cancel, panic, or budget abort). Long-horizon tasks run without arbitrary low step cliffs via lazy `Heartbeat` sliding `capability_idle_timeout` (`InvokeContext::heartbeat` / `CapabilityOutbound::InvokeProgress`), two-stage warn-before-abort `StuckDetector`, and optional per-job `JobBudget` (`max_steps`, `max_duration_ms`, `max_tokens`, `max_cost_usd`). Active jobs register lightweight entries in `StateStore` so unexpected kernel restarts surface explicit interruption notices rather than silent loss.
-6. **Hot-path isolation, turn-aligned context self-healing, and turn-level fault isolation**: `Telemetry::record` enqueues synchronously in memory for asynchronous batch persistence; `Gateway` verifies SHA-256-hashed bearer tokens in constant time with `StateStore` hot-reload; `DefaultContextHook` enforces `User`-aligned turn boundaries, 1:1 `tool_use`/`tool_result` pairing, and cancelled-input suppression while `Kernel::step` automatically sheds oldest turn groups on `ContextOverflow`; and `Kernel::run` isolates single-turn inference errors from daemon and `WorkerPool` lifecycles.
+1. **Zero-copy streaming, anti-HoL session headroom, and loss-free cancellation accounting**: `Oracle::infer` emits borrowed `InferDelta<'_>` slices and borrows `InferRequest<'_>` across multi-step loops. `DataSession` reserves `RESERVED_RELIABLE_SLOTS` strictly for reliable frames (`Ack`, `Event`, `Sync`, `StreamFrame::Error`, `StreamFrame::End`) so transient `Text`/`Reasoning` bursts never starve committed events. Mid-stream preemption records partial `Usage`, strips uncommitted tool calls, and rejects `FinishReason::MaxTokens`-truncated tool calls before execution.
+2. **Three-timeline causal integrity and crash-durable channel ingestion**: `ClientFrame::Send` writes user receipts to `Timeline::Channel(source_id)` and persists `PendingChannelInput` in `StateStore` (`kernel:channel:pending:*`) until Foreground drains them onto `Timeline::Foreground`, preventing `send` or mid-step arrivals from splitting `(Assistant(calls), CapabilityResult)` pairs while guaranteeing zero lost user messages across restarts.
+3. **KV-cache-preserving 4-zone contexts & dual compaction**: `ctx.system` (`Zone 0`) contains only static protocol, `claim`s / `Bot` identity + `instructions`, and sorted `StaticSlot`s so both `tools` and `Zone 0` stay prefix-cached across turns on Claude, OpenAI, and Gemini. Foreground compacts post-turn asynchronously via single-flight `compare_and_set_typed` at `StateStore["kernel:foreground:compaction"]`; `Bot`s compact synchronously between steps into `BotRecord.{compacted_through_id, compacted_summary}` and deterministically re-insert `BotRecord.anchor` (latest `User` message) whenever `anchor.event_id <= compacted_through_id`.
+4. **Oversized output offloading, range reads, and TOCTOU-safe `BlobStore` lifecycle**: Tool outputs exceeding `max_inline_result_bytes` offload to ephemeral `BlobStore` entries with head/tail previews and `BlobId` for `O(limit)` `read_blob` inspection. Permanent `Foreground` and `Channel` streams enforce `pin`-before-`append`, while `Timeline::Bot` ephemeral assets expire cleanly via `sweep_expired` and degrade gracefully to text placeholders on replay.
+5. **Deadlock-free total-order `Resource` leases, 1:1 `call_id` pairing, and behavioral guardrails**: `CapabilityRegistry` acquires sorted `(scope, key)` `Resource` leases atomically per invocation and releases node-scoped leases on disconnect. `execute_batch` guarantees 1:1 `call_id` -> `CapabilityResult` pairing under cancellation or panic, while lazy `Heartbeat` watchdogs, two-stage `StuckDetector`, `max_bot_hops`, and `Kernel::recover()` protect long-horizon runs without arbitrary step cliffs.
 
 ## Extension points
 
-- **`Capability` (`kernel::worker`)**: Universal execution seam for local tools, MCP servers, and remote device nodes; supports optional policy wrappers (such as human approval gates over `Part::Data`) without wire or kernel changes.
-- **`ContextHook` (`kernel::engine`)**: Pluggable context assembly seam projecting `Timeline::Main`, `StateStore`, and `RuntimeView` into `Context`.
-- **`Oracle` (`kernel::oracle`)**: Pluggable multi-vendor LLM routing, streaming protocol adaptation, and multimodal fallback seam.
-- **`EventStore` / `StateStore` / `BlobStore` / `Telemetry` / `Clock` (`kernel::store`, `kernel::telemetry`, `kernel::Clock`)**: Pluggable persistence, dual-tier observability, and monotonic wall-clock (`SystemClock` / `ManualClock`) boundaries.
+- **`Capability` & `CapabilityGroupMeta` (`kernel::capability`)**: Universal execution seam for local plugins, MCP `2025-11-25` servers, and remote device nodes under Stage-1 `CapabilityExposure` (`Foreground | Bot | Both`).
+- **`StaticSlot` & `ContextHook` (`kernel::runtime`)**: Quota-bounded static (`Zone 0`) and per-turn dynamic (`Zone 3A` via `DynamicInjector`) context extension seams that physically cannot mutate `Zone 0..2` history or capabilities.
+- **`Oracle` (`kernel::oracle`)**: Pluggable multi-vendor LLM routing, streaming protocol adaptation, and multimodal fallback seam (`default_model` + optional `bot_model`).
+- **`EventStore` / `BotStore` / `StateStore` / `BlobStore` / `Telemetry` / `Clock` (`kernel::store`, `kernel::telemetry`, `kernel::Clock`)**: Pluggable persistence, dual-tier observability, and monotonic wall-clock boundaries.
 
 ## Conventions
 
 - New behavior goes on documented extension points; a decision record is required when a core-flow change chooses among meaningful alternatives.
 - Explicit > implicit at boundaries: defaulting is an explicit step in the owning implementation, never a hidden fallback.
 - Registrations are effects: every contribution goes through the owning registry and cleans up leases and registrations deterministically on teardown.
-- Cross-boundary identifiers (`SourceId`, `BlobId`, `JobId`) and timeline selectors (`Timeline<'_>`) carry explicit domain types at module seams.
+- Cross-boundary identifiers (`SourceId`, `BlobId`, `BotId`) and timeline selectors (`Timeline<'_>`) carry explicit domain types at module seams.
 - Public crate surfaces expose only canonical domain contracts (`pub(crate)` by default for internal mechanisms) and follow the workspace naming and upstream-downstream sync rules in [docs/development.md](development.md#naming-and-contract-alignment).
 
 ## Change procedure

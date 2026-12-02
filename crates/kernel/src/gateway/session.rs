@@ -2,62 +2,72 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Transport-agnostic `Gateway` core enforcing SHA-256 constant-time token policies, `SourceId`
-//! anti-spoofing, reserved-headroom point-to-point `ServerFrame` routing, and three-plane isolation.
+//! Transport-agnostic three-plane `Gateway` (`Data`, `Control`, `Capability`), `Timeline::Channel`
+//! idempotent ingestion, crash-durable pending receipt recovery, and orthogonal `StreamFrame` broadcast.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use proto::capability::CapabilitySpec;
-use proto::event::{BlobData, Event, EventKind, Part, Source};
+use proto::capability::CapabilityGroup;
+use proto::event::{BlobData, Event, EventKind, Part, Priority, Source};
 use proto::wire::{
     CapabilityInbound, CapabilityOutbound, ClientFrame, ControlRequest, ControlResponse,
     ServerFrame, StreamFrame,
 };
 use proto::{BlobId, SourceId};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 
+use crate::bot::BotPool;
+use crate::cancel::CancelToken;
+use crate::capability::{CapabilityRegistry, CapabilitySession};
 use crate::clock::Clock;
-use crate::engine::auth::{TOKEN_STATE_PREFIX, TokenPolicy, TokenStore, sha256_digest};
-use crate::engine::control::dispatch_control_op;
-use crate::engine::queue::{Interrupt, InterruptKind, InterruptQueue, Priority};
-use crate::error::{KernelError, Result, StoreErrorKind};
+use crate::error::{KernelError, Result};
+use crate::gateway::auth::{TOKEN_STATE_PREFIX, TokenPolicy, TokenStore, sha256_digest};
+use crate::gateway::control::dispatch_control_op;
 use crate::oracle::Oracle;
+use crate::runtime::{
+    Envelope, PriorityInbox, format_attributed_parts, format_external_source_tag,
+};
 use crate::store::{
     AppendOutcome, BlobStore, EventStore, NewEvent, StateStore, Timeline, pin_event_blobs,
 };
 use crate::telemetry::{RuntimeMetrics, Telemetry};
-use crate::worker::{CapabilityRegistry, CapabilitySession, WorkerPool};
 
-/// Guaranteed outbound queue slots reserved strictly for authoritative control/fact frames
-/// (`Ack`, `Event`, `Sync`, `StreamFrame::Error`, `StreamFrame::End`), preventing transient
-/// `StreamFrame::{Text, Reasoning}` token bursts from dropping committed events or blocking `Cancel`.
+/// Outbound queue slots reserved strictly for reliable frames (`Ack`, `Event`, `Sync`, `Error`, `End`).
 const RESERVED_RELIABLE_SLOTS: usize = 32;
 
 /// Bounded command channel depth per connected remote capability node.
 const CAPABILITY_CHANNEL_CAPACITY: usize = 128;
+
+/// `StateStore` key prefix persisting unconsumed `Timeline::Channel` receipts until Foreground drains them.
+pub(crate) const PENDING_CHANNEL_PREFIX: &str = "kernel:channel:pending:";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PendingChannelInput {
+    event_id: u64,
+    source: Source,
+    parts: Vec<Part>,
+    priority: Priority,
+}
+
+pub(crate) fn pending_channel_key(event_id: u64) -> String {
+    format!("{PENDING_CHANNEL_PREFIX}{event_id:020}")
+}
 
 struct DataSessionEntry {
     source: Source,
     tx: mpsc::Sender<ServerFrame>,
 }
 
+#[derive(Default)]
 struct DataPlaneState {
     sessions: BTreeMap<u64, DataSessionEntry>,
     active_sources: Arc<[Source]>,
-}
-
-impl Default for DataPlaneState {
-    fn default() -> Self {
-        Self {
-            sessions: BTreeMap::new(),
-            active_sources: Arc::from([]),
-        }
-    }
 }
 
 impl DataPlaneState {
@@ -72,8 +82,6 @@ impl DataPlaneState {
 }
 
 /// Active Data Plane client session handle.
-///
-/// Automatically unregisters itself from [`Gateway`] when dropped or explicitly disconnected.
 pub struct DataSession {
     gateway: Arc<Gateway>,
     session_id: u64,
@@ -130,20 +138,36 @@ impl Drop for DataSession {
     }
 }
 
-pub(super) struct GatewayInit {
-    pub(super) clock: Arc<dyn Clock>,
-    pub(super) events: Arc<dyn EventStore>,
-    pub(super) state: Arc<dyn StateStore>,
-    pub(super) blobs: Arc<dyn BlobStore>,
-    pub(super) oracle: Arc<dyn Oracle>,
-    pub(super) telemetry: Arc<dyn Telemetry>,
-    pub(super) metrics: Arc<RuntimeMetrics>,
-    pub(super) capabilities: Arc<CapabilityRegistry>,
-    pub(super) workers: Arc<WorkerPool>,
-    pub(super) inbox: Arc<InterruptQueue>,
-    pub(super) session_stream_capacity: usize,
-    pub(super) max_sync_batch: usize,
-    pub(super) ephemeral_blob_ttl: Duration,
+/// RAII guard unregistering Foreground's active `turn_abort` token from [`Gateway`] on drop.
+pub(crate) struct ActiveForegroundGuard {
+    slot: Arc<Mutex<Option<(u64, CancelToken)>>>,
+    seq: u64,
+}
+
+impl Drop for ActiveForegroundGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.slot.lock()
+            && guard.as_ref().is_some_and(|(s, _)| *s == self.seq)
+        {
+            *guard = None;
+        }
+    }
+}
+
+pub(crate) struct GatewayInit {
+    pub(crate) clock: Arc<dyn Clock>,
+    pub(crate) events: Arc<dyn EventStore>,
+    pub(crate) state: Arc<dyn StateStore>,
+    pub(crate) blobs: Arc<dyn BlobStore>,
+    pub(crate) oracle: Arc<dyn Oracle>,
+    pub(crate) telemetry: Arc<dyn Telemetry>,
+    pub(crate) metrics: Arc<RuntimeMetrics>,
+    pub(crate) capabilities: Arc<CapabilityRegistry>,
+    pub(crate) bots: Arc<BotPool>,
+    pub(crate) fg_inbox: Arc<PriorityInbox>,
+    pub(crate) session_stream_capacity: usize,
+    pub(crate) max_sync_batch: usize,
+    pub(crate) ephemeral_blob_ttl: Duration,
 }
 
 /// Pure-Rust transport-agnostic gateway routing Data, Control, and Capability planes.
@@ -156,14 +180,16 @@ pub struct Gateway {
     pub(super) telemetry: Arc<dyn Telemetry>,
     pub(super) metrics: Arc<RuntimeMetrics>,
     pub(super) capabilities: Arc<CapabilityRegistry>,
-    pub(super) workers: Arc<WorkerPool>,
-    inbox: Arc<InterruptQueue>,
+    pub(super) bots: Arc<BotPool>,
+    pub(super) fg_inbox: Arc<PriorityInbox>,
     pub(super) tokens: TokenStore,
     data_plane: RwLock<DataPlaneState>,
+    active_fg_abort: Arc<Mutex<Option<(u64, CancelToken)>>>,
     session_stream_capacity: usize,
     pub(super) max_sync_batch: usize,
     pub(super) ephemeral_blob_ttl: Duration,
     next_session_id: AtomicU64,
+    next_fg_seq: AtomicU64,
 }
 
 impl std::fmt::Debug for Gateway {
@@ -180,7 +206,7 @@ impl Gateway {
     /// `StateStore` key prefix storing persisted bearer token digests (`kernel:auth:token:<id>`).
     pub const TOKEN_STATE_PREFIX: &'static str = TOKEN_STATE_PREFIX;
 
-    pub(super) fn new(init: GatewayInit) -> Self {
+    pub(crate) fn new(init: GatewayInit) -> Self {
         Self {
             clock: init.clock,
             events: init.events,
@@ -190,14 +216,16 @@ impl Gateway {
             telemetry: init.telemetry,
             metrics: init.metrics,
             capabilities: init.capabilities,
-            workers: init.workers,
-            inbox: init.inbox,
+            bots: init.bots,
+            fg_inbox: init.fg_inbox,
             tokens: TokenStore::new(),
             data_plane: RwLock::new(DataPlaneState::default()),
+            active_fg_abort: Arc::new(Mutex::new(None)),
             session_stream_capacity: init.session_stream_capacity.max(1),
             max_sync_batch: init.max_sync_batch.max(1),
             ephemeral_blob_ttl: init.ephemeral_blob_ttl,
             next_session_id: AtomicU64::new(1),
+            next_fg_seq: AtomicU64::new(1),
         }
     }
 
@@ -229,9 +257,25 @@ impl Gateway {
         self.tokens.revoke_by_id(self.state.as_ref(), id).await
     }
 
-    /// Reloads all persisted `kernel:auth:token:*` digests from [`StateStore`] into memory.
-    pub async fn reload_tokens(&self) -> Result<usize> {
-        self.tokens.reload_from_state(self.state.as_ref()).await
+    /// Reloads persisted bearer tokens and re-enqueues any crash-interrupted `Channel` inputs into `fg_inbox`.
+    pub(crate) async fn reload_and_recover(&self) -> Result<usize> {
+        let token_count = self.tokens.reload_from_state(self.state.as_ref()).await?;
+        let pending_rows = self.state.scan(PENDING_CHANNEL_PREFIX, 1024).await?;
+        for (key, raw) in pending_rows {
+            if let Ok(item) = serde_json::from_value::<PendingChannelInput>(raw) {
+                let tag = format_external_source_tag(&item.source);
+                let _ = self.fg_inbox.deliver(Envelope {
+                    source: Some(item.source),
+                    parts: format_attributed_parts(&tag, item.parts),
+                    priority: item.priority,
+                    channel_event_id: Some(item.event_id),
+                    hop: 0,
+                });
+            } else {
+                let _ = self.state.delete(&key).await;
+            }
+        }
+        Ok(token_count)
     }
 
     /// Validates `token` in constant time per stored digest and returns its [`TokenPolicy`].
@@ -239,7 +283,7 @@ impl Gateway {
         self.tokens.authenticate(token)
     }
 
-    /// Returns an `O(1)` reference-counted snapshot of currently connected Data Plane sources.
+    /// Returns an `O(1)` snapshot of currently connected Data Plane sources.
     pub fn active_sources(&self) -> Arc<[Source]> {
         Arc::clone(
             &self
@@ -248,6 +292,25 @@ impl Gateway {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .active_sources,
         )
+    }
+
+    /// Registers an active Foreground `turn_abort` token so `ClientFrame::Cancel` can trigger `AbortTurn`.
+    pub(crate) fn register_foreground_turn(
+        &self,
+        turn_abort: CancelToken,
+    ) -> ActiveForegroundGuard {
+        let seq = self.next_fg_seq.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut slot = self
+                .active_fg_abort
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *slot = Some((seq, turn_abort));
+        }
+        ActiveForegroundGuard {
+            slot: Arc::clone(&self.active_fg_abort),
+            seq,
+        }
     }
 
     /// Authenticates and opens a bounded Data Plane session for `source`.
@@ -315,11 +378,8 @@ impl Gateway {
         }
     }
 
-    /// Pushes a [`StreamFrame`] point-to-point to all sessions matching `target`.
-    ///
-    /// Transient `Text`/`Reasoning` slices never encroach on `RESERVED_RELIABLE_SLOTS`, whereas
-    /// terminal `Error`/`End` frames use the reserved headroom so clients never hang in a streaming state.
-    pub(super) fn push_stream(&self, target: &SourceId, turn_id: u64, frame: &StreamFrame) {
+    /// Broadcasts an ephemeral [`StreamFrame`] live-mind telemetry slice to connected UI observers.
+    pub(crate) fn broadcast_stream(&self, turn_id: u64, frame: &StreamFrame) {
         let is_transient = matches!(
             frame,
             StreamFrame::Text { .. } | StreamFrame::Reasoning { .. }
@@ -330,9 +390,6 @@ impl Gateway {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         for entry in state.sessions.values() {
-            if &entry.source.id != target {
-                continue;
-            }
             if is_transient && entry.tx.capacity() <= RESERVED_RELIABLE_SLOTS {
                 self.metrics.inc_dropped_stream_frames();
                 continue;
@@ -347,12 +404,8 @@ impl Gateway {
         }
     }
 
-    /// Pushes an authoritative persisted main-timeline [`Event`] point-to-point to sessions
-    /// matching `event.source`, returning the count of live sessions reached.
-    pub(super) fn push_event(&self, event: &Event) -> usize {
-        if event.job_id.is_some() {
-            return 0;
-        }
+    /// Pushes an authoritative `Timeline::Channel` [`Event`] point-to-point to sessions matching `event.source`.
+    pub(crate) fn push_channel_event(&self, event: &Event) -> usize {
         let Some(source) = &event.source else {
             return 0;
         };
@@ -376,8 +429,8 @@ impl Gateway {
         delivered
     }
 
-    /// Submits an external or peripheral input trigger (`cron`, `webhook`, `sensor`) through the
-    /// bounded queue check + pin-before-append + idempotency + `InterruptQueue` pipeline.
+    /// Submits an external or peripheral input trigger (`ClientFrame::Send`, `cron`, `webhook`, `sensor`)
+    /// onto `Timeline::Channel(source.id)` and enqueues it into Foreground's `PriorityInbox`.
     pub async fn submit_trigger(
         &self,
         priority: Priority,
@@ -390,42 +443,56 @@ impl Gateway {
                 "trigger 'parts' must not be empty".to_owned(),
             ));
         }
-        if self.inbox.is_saturated() {
-            return Err(KernelError::Store {
-                kind: StoreErrorKind::Unavailable,
-                message: format!(
-                    "interrupt queue saturated at max depth ({}); retry shortly",
-                    self.inbox.max_depth()
+        if priority != Priority::Urgent && self.fg_inbox.is_saturated() {
+            return Err(KernelError::store(
+                crate::error::StoreErrorKind::Unavailable,
+                format!(
+                    "foreground priority inbox saturated at max depth ({}); retry shortly",
+                    self.fg_inbox.max_depth()
                 ),
-            });
+            ));
         }
 
-        let kind = EventKind::User { parts };
+        let kind = EventKind::User {
+            parts: parts.clone(),
+        };
         pin_event_blobs(self.blobs.as_ref(), &kind).await?;
 
         let outcome = self
             .events
-            .append(NewEvent {
-                job_id: None,
-                source: Some(source),
+            .append(NewEvent::channel(
+                source.id.clone(),
+                Some(source.clone()),
                 kind,
-                interrupted: false,
                 idempotency_key,
-            })
+            ))
             .await?;
 
         if let AppendOutcome::Created(ref event) = outcome {
-            self.push_event(event);
-            self.inbox.push(Interrupt {
+            let pending = PendingChannelInput {
+                event_id: event.id,
+                source: source.clone(),
+                parts: parts.clone(),
                 priority,
-                kind: InterruptKind::Input(event.clone()),
-            });
+            };
+            self.state
+                .set_typed(&pending_channel_key(event.id), &pending)
+                .await?;
+
+            self.push_channel_event(event);
+            let tag = format_external_source_tag(&source);
+            self.fg_inbox.deliver(Envelope {
+                source: Some(source),
+                parts: format_attributed_parts(&tag, parts),
+                priority,
+                channel_event_id: Some(event.id),
+                hop: 0,
+            })?;
         }
         Ok(outcome)
     }
 
-    /// Processes a [`ClientFrame`] received over an authenticated [`DataSession`] without blocking
-    /// on slow outbound stream consumers.
+    /// Processes a [`ClientFrame`] received over an authenticated [`DataSession`].
     pub async fn handle_client_frame(
         &self,
         session: &DataSession,
@@ -439,9 +506,7 @@ impl Gateway {
                 let mut events = self
                     .events
                     .list_since(
-                        Timeline::Main {
-                            source_id: Some(session.source_id().as_str()),
-                        },
+                        Timeline::Channel(session.source_id().as_str()),
                         since_id,
                         clamped.saturating_add(1),
                     )
@@ -457,6 +522,7 @@ impl Gateway {
                 idempotency_key,
                 parts,
                 source,
+                priority,
             } => {
                 if source.id != *session.source_id() {
                     return Err(KernelError::Unauthorized(format!(
@@ -471,12 +537,7 @@ impl Gateway {
                     ));
                 }
                 let outcome = self
-                    .submit_trigger(
-                        Priority::Urgent,
-                        source,
-                        parts,
-                        Some(idempotency_key.clone()),
-                    )
+                    .submit_trigger(priority, source, parts, Some(idempotency_key.clone()))
                     .await?;
                 session.send_reliable(ServerFrame::Ack {
                     idempotency_key,
@@ -485,23 +546,45 @@ impl Gateway {
                 Ok(())
             }
             ClientFrame::Cancel => {
-                self.inbox.push(Interrupt {
-                    priority: Priority::Urgent,
-                    kind: InterruptKind::Cancel {
-                        source_id: session.source_id().clone(),
-                    },
-                });
+                self.cancel_source_and_abort_foreground(session.source_id())
+                    .await;
                 Ok(())
             }
         }
     }
 
-    /// Authenticates a remote capability provider and registers its [`CapabilitySpec`] set.
+    async fn cancel_source_and_abort_foreground(&self, source_id: &SourceId) {
+        self.fg_inbox.purge_source(source_id);
+
+        if let Ok(rows) = self.state.scan(PENDING_CHANNEL_PREFIX, 1024).await {
+            for (key, raw) in rows {
+                if let Ok(item) = serde_json::from_value::<PendingChannelInput>(raw)
+                    && &item.source.id == source_id
+                {
+                    let _ = self.state.delete(&key).await;
+                }
+            }
+        }
+
+        let token = {
+            let slot = self
+                .active_fg_abort
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slot.as_ref().map(|(_, t)| t.clone())
+        };
+        if let Some(cancel) = token {
+            self.metrics.inc_preempted_steps();
+            cancel.cancel();
+        }
+    }
+
+    /// Authenticates a remote capability provider and registers its [`CapabilityGroup`]s.
     pub fn connect_capability(
         &self,
         token: &str,
         source: &Source,
-        capabilities: Vec<CapabilitySpec>,
+        groups: Vec<CapabilityGroup>,
     ) -> Result<(CapabilitySession, mpsc::Receiver<CapabilityInbound>)> {
         let policy = self.authenticate(token)?;
         if !policy.allow_capability {
@@ -520,69 +603,79 @@ impl Gateway {
         let (inbound_tx, inbound_rx) = mpsc::channel(CAPABILITY_CHANNEL_CAPACITY);
         let session = self
             .capabilities
-            .register_remote(source, capabilities, &inbound_tx);
+            .register_remote(source, groups, &inbound_tx)?;
         Ok((session, inbound_rx))
     }
 
-    /// Routes an incoming [`CapabilityOutbound`] frame for an active [`CapabilitySession`].
-    pub fn handle_capability_outbound(
+    /// Processes an outbound frame from an authenticated remote [`CapabilitySession`].
+    pub fn handle_capability_frame(
         &self,
         session: &CapabilitySession,
         frame: CapabilityOutbound,
     ) -> Result<bool> {
-        match &frame {
-            CapabilityOutbound::Register { source, .. } if source.id != *session.source_id() => {
-                Err(KernelError::Unauthorized(format!(
-                    "capability session '{}' cannot re-register as '{}'",
-                    session.source_id(),
-                    source.id
-                )))
-            }
+        match frame {
             CapabilityOutbound::Register { .. } => Err(KernelError::InvalidArgument(
-                "initial registration must use connect_capability".to_owned(),
+                "initial registration must use connect_capability; reconnect to refresh groups"
+                    .to_owned(),
             )),
             CapabilityOutbound::InvokeProgress { call_id, message } => Ok(self
                 .capabilities
-                .record_remote_progress(session.source_id(), call_id, message.as_deref())),
-            CapabilityOutbound::InvokeResult { .. } => Ok(self
+                .record_remote_progress(session.source_id(), &call_id, message.as_deref())),
+            result @ CapabilityOutbound::InvokeResult { .. } => Ok(self
                 .capabilities
-                .complete_remote_call(session.source_id(), frame)),
+                .complete_remote_call(session.source_id(), result)),
         }
     }
 
-    /// Uploads a raw binary [`BlobData`] asset over the Control Plane.
+    /// Uploads a raw binary asset over the Control Plane into [`BlobStore`] (ephemeral until pinned).
     pub async fn upload_blob(&self, token: &str, data: BlobData) -> Result<BlobId> {
-        self.require_control(token)?;
+        let policy = self.authenticate(token)?;
+        if !policy.allow_control && !policy.allow_data && !policy.allow_capability {
+            return Err(KernelError::Unauthorized(
+                "token has no plane permissions for blob upload".to_owned(),
+            ));
+        }
         self.blobs.put(data).await
     }
 
-    /// Downloads a raw binary [`BlobData`] asset over the Control Plane.
+    /// Downloads a binary asset over the Control Plane by [`BlobId`].
     pub async fn download_blob(&self, token: &str, id: &BlobId) -> Result<BlobData> {
-        self.require_control(token)?;
+        let policy = self.authenticate(token)?;
+        if !policy.allow_control && !policy.allow_data && !policy.allow_capability {
+            return Err(KernelError::Unauthorized(
+                "token has no plane permissions for blob download".to_owned(),
+            ));
+        }
         self.blobs.get(id).await
     }
 
-    /// Executes a structured administrative [`ControlRequest`] over the Control Plane.
-    pub async fn handle_control(
-        &self,
-        token: &str,
-        req: ControlRequest,
-    ) -> Result<ControlResponse> {
-        self.require_control(token)?;
-        match dispatch_control_op(self, &req.op, req.payload).await {
-            Ok(payload) => Ok(ControlResponse { ok: true, payload }),
-            Err(err) => Ok(ControlResponse {
+    /// Executes an authenticated Control Plane structured RPC request.
+    pub async fn handle_control(&self, token: &str, req: ControlRequest) -> ControlResponse {
+        if let Err(err) = self.require_control_permission(token) {
+            return ControlResponse {
                 ok: false,
                 payload: json!({
                     "code": err.code(),
-                    "message": err.to_string(),
                     "retryable": err.is_retryable(),
+                    "error": err.to_string(),
                 }),
-            }),
+            };
+        }
+
+        match dispatch_control_op(self, &req.op, req.payload).await {
+            Ok(payload) => ControlResponse { ok: true, payload },
+            Err(err) => ControlResponse {
+                ok: false,
+                payload: json!({
+                    "code": err.code(),
+                    "retryable": err.is_retryable(),
+                    "error": err.to_string(),
+                }),
+            },
         }
     }
 
-    fn require_control(&self, token: &str) -> Result<TokenPolicy> {
+    fn require_control_permission(&self, token: &str) -> Result<TokenPolicy> {
         let policy = self.authenticate(token)?;
         if !policy.allow_control {
             return Err(KernelError::Unauthorized(format!(

@@ -2,20 +2,23 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Deterministic in-memory reference stores with strict pin-before-append, CAS, and TTL GC auditing.
+//! Deterministic in-memory reference stores (`EventStore`, `BotStore`, `StateStore`, `BlobStore`,
+//! `Telemetry`) enforcing three-timeline isolation, pin-before-append, CAS, and roster indexing.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use kernel::store::{
-    AppendOutcome, BlobMeta, BlobStore, EventStore, NewEvent, StateStore, Timeline,
+    AppendOutcome, BlobMeta, BlobStore, BotCursor, BotPage, BotQuery, BotRecord, BotStore,
+    BotSummary, EventStore, NewEvent, StateStore, Timeline,
 };
 use kernel::telemetry::{MetricsPoint, Telemetry, TelemetryEntry, TraceRecord, UsageSummary};
 use kernel::{Clock, KernelError, StoreErrorKind};
-use proto::event::{BlobData, Event, EventKind, Part};
-use proto::{BlobId, JobId, Value};
+use proto::event::{BlobData, Event, EventKind, EventStream, Part};
+use proto::{BlobId, BotId, Value};
 
 struct StoredBlob {
     data: BlobData,
@@ -26,7 +29,6 @@ struct StoredBlob {
 struct BlobState {
     blobs: HashMap<BlobId, StoredBlob>,
     pinned: HashSet<BlobId>,
-    pin_calls: Vec<Vec<BlobId>>,
 }
 
 pub(crate) struct TestBlobStore {
@@ -49,24 +51,6 @@ impl TestBlobStore {
             .pinned
             .contains(id)
     }
-
-    pub(crate) fn pin_calls(&self) -> Vec<Vec<BlobId>> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pin_calls
-            .clone()
-    }
-
-    pub(crate) fn all_ids(&self) -> Vec<BlobId> {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut ids: Vec<BlobId> = state.blobs.keys().cloned().collect();
-        ids.sort();
-        ids
-    }
 }
 
 #[async_trait]
@@ -84,7 +68,6 @@ impl BlobStore for TestBlobStore {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Refresh `last_touched_at` even on deduplication hit to prevent put-vs-sweep TOCTOU race.
         state
             .blobs
             .entry(id.clone())
@@ -139,7 +122,6 @@ impl BlobStore for TestBlobStore {
         for id in ids {
             state.pinned.insert(id.clone());
         }
-        state.pin_calls.push(ids.to_vec());
         Ok(())
     }
 
@@ -167,9 +149,17 @@ fn referenced_blob_ids(kind: &EventKind) -> BTreeSet<BlobId> {
         .iter()
         .filter_map(|p| match p {
             Part::Blob { id, .. } => Some(id.clone()),
-            _ => None,
+            Part::Text { .. } | Part::Data { .. } => None,
         })
         .collect()
+}
+
+fn stream_dedup_scope(stream: &EventStream) -> String {
+    match stream {
+        EventStream::Foreground => "fg".to_owned(),
+        EventStream::Bot(id) => format!("bot:{id}"),
+        EventStream::Channel(id) => format!("ch:{id}"),
+    }
 }
 
 #[derive(Default)]
@@ -194,22 +184,17 @@ impl TestEventStore {
             next_id: AtomicU64::new(1),
         }
     }
-
-    fn matches_timeline(ev: &Event, timeline: Timeline<'_>) -> bool {
-        match timeline {
-            Timeline::Main { source_id: None } => ev.job_id.is_none(),
-            Timeline::Main {
-                source_id: Some(sid),
-            } => ev.job_id.is_none() && ev.source.as_ref().map(|s| s.id.as_str()) == Some(sid),
-            Timeline::Job(jid) => ev.job_id.as_ref().map(JobId::as_str) == Some(jid),
-        }
-    }
 }
 
 #[async_trait]
 impl EventStore for TestEventStore {
     async fn append(&self, draft: NewEvent) -> kernel::Result<AppendOutcome> {
-        if draft.job_id.is_none() {
+        // Permanent Foreground and Channel streams enforce strict pin-before-append;
+        // Bot streams keep blobs ephemeral so TTL sweep + fallback can be exercised.
+        if matches!(
+            draft.stream,
+            EventStream::Foreground | EventStream::Channel(_)
+        ) {
             for blob_id in referenced_blob_ids(&draft.kind) {
                 if !self.blobs.is_pinned(&blob_id) {
                     return Err(KernelError::store(
@@ -225,15 +210,15 @@ impl EventStore for TestEventStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        if let (Some(src), Some(idem_key)) = (&draft.source, &draft.idempotency_key) {
-            let dedup_key = (src.id.as_str().to_owned(), idem_key.clone());
+        if let Some(idem_key) = &draft.idempotency_key {
+            let dedup_key = (stream_dedup_scope(&draft.stream), idem_key.clone());
             if let Some(existing) = state.idempotency.get(&dedup_key) {
                 return Ok(AppendOutcome::Duplicate(existing.clone()));
             }
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
             let created = Event {
                 id,
-                job_id: draft.job_id,
+                stream: draft.stream,
                 source: draft.source,
                 kind: draft.kind,
                 interrupted: draft.interrupted,
@@ -247,7 +232,7 @@ impl EventStore for TestEventStore {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let created = Event {
             id,
-            job_id: draft.job_id,
+            stream: draft.stream,
             source: draft.source,
             kind: draft.kind,
             interrupted: draft.interrupted,
@@ -270,7 +255,7 @@ impl EventStore for TestEventStore {
         Ok(state
             .events
             .iter()
-            .filter(|ev| ev.id > since_id && Self::matches_timeline(ev, timeline))
+            .filter(|ev| ev.id > since_id && timeline.matches(&ev.stream))
             .take(limit)
             .cloned()
             .collect())
@@ -284,7 +269,7 @@ impl EventStore for TestEventStore {
         let matched: Vec<Event> = state
             .events
             .iter()
-            .filter(|ev| Self::matches_timeline(ev, timeline))
+            .filter(|ev| timeline.matches(&ev.stream))
             .cloned()
             .collect();
         let start = matched.len().saturating_sub(limit);
@@ -305,12 +290,109 @@ impl EventStore for TestEventStore {
         Ok(state
             .events
             .iter()
-            .filter(|ev| {
-                ev.id >= start_id && ev.id <= end_id && Self::matches_timeline(ev, timeline)
-            })
+            .filter(|ev| ev.id >= start_id && ev.id <= end_id && timeline.matches(&ev.stream))
             .take(limit)
             .cloned()
             .collect())
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct TestBotStore {
+    records: Mutex<HashMap<BotId, BotRecord>>,
+}
+
+impl TestBotStore {
+    fn matches_keyword(rec: &BotRecord, needle_lower: &str) -> bool {
+        rec.name.to_ascii_lowercase().contains(needle_lower)
+            || rec.role.to_ascii_lowercase().contains(needle_lower)
+            || rec
+                .last_summary
+                .as_deref()
+                .is_some_and(|s| s.to_ascii_lowercase().contains(needle_lower))
+    }
+}
+
+#[async_trait]
+impl BotStore for TestBotStore {
+    async fn get(&self, id: &BotId) -> kernel::Result<Option<BotRecord>> {
+        Ok(self
+            .records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(id)
+            .cloned())
+    }
+
+    async fn put(&self, record: &BotRecord) -> kernel::Result<()> {
+        self.records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(record.id.clone(), record.clone());
+        Ok(())
+    }
+
+    async fn list_roster(&self, limit: usize) -> kernel::Result<Vec<BotSummary>> {
+        let map = self
+            .records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut items: Vec<BotSummary> = map
+            .values()
+            .filter(|r| !r.status.is_closed())
+            .map(BotSummary::from)
+            .collect();
+        items.sort_by_key(|s| {
+            (
+                !s.status.is_running(),
+                Reverse(s.updated_at),
+                Reverse(s.id.clone()),
+            )
+        });
+        items.truncate(limit);
+        Ok(items)
+    }
+
+    async fn query(&self, query: &BotQuery) -> kernel::Result<BotPage> {
+        let map = self
+            .records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let needle = query.keyword.as_deref().map(str::to_ascii_lowercase);
+        let mut matched: Vec<BotSummary> = map
+            .values()
+            .filter(|r| query.status.is_none_or(|st| r.status == st))
+            .filter(|r| {
+                needle
+                    .as_deref()
+                    .is_none_or(|kw| Self::matches_keyword(r, kw))
+            })
+            .filter(|r| {
+                query.cursor.as_ref().is_none_or(|cur| {
+                    (r.updated_at, r.id.as_str()) < (cur.updated_at, cur.id.as_str())
+                })
+            })
+            .map(BotSummary::from)
+            .collect();
+
+        matched.sort_by_key(|s| (Reverse(s.updated_at), Reverse(s.id.clone())));
+        let page_limit = query.limit.max(1);
+        let has_more = matched.len() > page_limit;
+        if has_more {
+            matched.truncate(page_limit);
+        }
+        let next_cursor = if has_more {
+            matched.last().map(|last| BotCursor {
+                updated_at: last.updated_at,
+                id: last.id.clone(),
+            })
+        } else {
+            None
+        };
+        Ok(BotPage {
+            items: matched,
+            next_cursor,
+        })
     }
 }
 
@@ -384,13 +466,6 @@ pub(crate) struct TestTelemetry {
 }
 
 impl TestTelemetry {
-    pub(crate) fn snapshot(&self) -> Vec<TelemetryEntry> {
-        self.entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
     pub(crate) fn flush_count(&self) -> u64 {
         self.flushes.load(Ordering::Acquire)
     }

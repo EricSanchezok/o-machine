@@ -16,9 +16,6 @@ use crate::error::Result;
 /// Fine-grained token, cost, and latency accounting for a single `Oracle` inference attempt.
 ///
 /// # Disjoint Token Partition Invariant (No Double-Counting)
-/// Provider APIs differ on whether primary counters include cache or reasoning breakdowns
-/// (for example, `OpenAI`/Anthropic `output_tokens` include reasoning tokens, and `OpenAI`
-/// `input_tokens` include `cached_tokens`, whereas Anthropic excludes cache reads/writes).
 /// Every `Oracle` adapter MUST normalize into strictly disjoint buckets:
 /// - Prompt partition: `input_tokens` (uncached only) + `cached_read_tokens` + `cached_write_tokens`
 /// - Output partition: `output_tokens` (visible completion/tool tokens only) + `reasoning_tokens`
@@ -91,20 +88,20 @@ pub struct MetricsSnapshot {
     pub foreground_context_limit: u64,
     /// `true` while the Foreground single-core turn is actively executing.
     pub foreground_busy: bool,
-    /// Current number of interrupts waiting across all priority tiers in `InterruptQueue`.
-    pub queued_interrupts: u64,
-    /// Cumulative foreground turns preempted via `CancelToken`.
-    pub preempted_turns_total: u64,
-    /// Currently running background jobs in `WorkerPool`.
-    pub active_jobs: u64,
+    /// Current number of messages waiting across all priority tiers in Foreground's `PriorityInbox`.
+    pub queued_inbox_messages: u64,
+    /// Cumulative steps preempted via `Priority::Urgent` or `AbortTurn` across the kernel.
+    pub preempted_steps_total: u64,
+    /// Currently running specialist Bots in `BotPool`.
+    pub active_bots: u64,
     /// Currently held `Resource` mutual-exclusion leases in `CapabilityRegistry`.
     pub active_leases: u64,
-    /// Cumulative background jobs completed successfully since boot.
-    pub completed_jobs_total: u64,
-    /// Cumulative background jobs failed since boot.
-    pub failed_jobs_total: u64,
-    /// Cumulative background jobs cancelled since boot.
-    pub cancelled_jobs_total: u64,
+    /// Cumulative Bot runs completed cleanly (`Running -> Idle`) since boot.
+    pub completed_bot_runs_total: u64,
+    /// Cumulative Bot runs terminated with `Failed` since boot.
+    pub failed_bot_runs_total: u64,
+    /// Cumulative Bot runs aborted/stopped (`Cancelled` / `Closed` while running) since boot.
+    pub cancelled_bot_runs_total: u64,
     /// Currently connected Data Plane client sessions.
     pub active_data_sessions: u64,
     /// Currently connected Capability Plane remote node sessions.
@@ -137,13 +134,13 @@ pub struct RuntimeMetrics {
     foreground_context_tokens: AtomicU64,
     foreground_context_limit: AtomicU64,
     foreground_busy: AtomicBool,
-    queued_interrupts: AtomicU64,
-    preempted_turns_total: AtomicU64,
-    active_jobs: AtomicU64,
+    queued_inbox_messages: AtomicU64,
+    preempted_steps_total: AtomicU64,
+    active_bots: AtomicU64,
     active_leases: AtomicU64,
-    completed_jobs_total: AtomicU64,
-    failed_jobs_total: AtomicU64,
-    cancelled_jobs_total: AtomicU64,
+    completed_bot_runs_total: AtomicU64,
+    failed_bot_runs_total: AtomicU64,
+    cancelled_bot_runs_total: AtomicU64,
     active_data_sessions: AtomicU64,
     active_capability_sessions: AtomicU64,
     dropped_stream_frames_total: AtomicU64,
@@ -171,13 +168,13 @@ impl RuntimeMetrics {
             foreground_context_tokens: self.foreground_context_tokens.load(Ordering::Relaxed),
             foreground_context_limit: self.foreground_context_limit.load(Ordering::Relaxed),
             foreground_busy: self.foreground_busy.load(Ordering::Relaxed),
-            queued_interrupts: self.queued_interrupts.load(Ordering::Relaxed),
-            preempted_turns_total: self.preempted_turns_total.load(Ordering::Relaxed),
-            active_jobs: self.active_jobs.load(Ordering::Relaxed),
+            queued_inbox_messages: self.queued_inbox_messages.load(Ordering::Relaxed),
+            preempted_steps_total: self.preempted_steps_total.load(Ordering::Relaxed),
+            active_bots: self.active_bots.load(Ordering::Relaxed),
             active_leases: self.active_leases.load(Ordering::Relaxed),
-            completed_jobs_total: self.completed_jobs_total.load(Ordering::Relaxed),
-            failed_jobs_total: self.failed_jobs_total.load(Ordering::Relaxed),
-            cancelled_jobs_total: self.cancelled_jobs_total.load(Ordering::Relaxed),
+            completed_bot_runs_total: self.completed_bot_runs_total.load(Ordering::Relaxed),
+            failed_bot_runs_total: self.failed_bot_runs_total.load(Ordering::Relaxed),
+            cancelled_bot_runs_total: self.cancelled_bot_runs_total.load(Ordering::Relaxed),
             active_data_sessions: self.active_data_sessions.load(Ordering::Relaxed),
             active_capability_sessions: self.active_capability_sessions.load(Ordering::Relaxed),
             dropped_stream_frames_total: self.dropped_stream_frames_total.load(Ordering::Relaxed),
@@ -207,19 +204,19 @@ impl RuntimeMetrics {
     }
 
     #[inline]
-    pub(crate) fn set_queued_interrupts(&self, count: usize) {
-        self.queued_interrupts
+    pub(crate) fn set_queued_inbox_messages(&self, count: usize) {
+        self.queued_inbox_messages
             .store(usize_to_u64(count), Ordering::Relaxed);
     }
 
     #[inline]
-    pub(crate) fn inc_preempted_turns(&self) {
-        self.preempted_turns_total.fetch_add(1, Ordering::Relaxed);
+    pub(crate) fn inc_preempted_steps(&self) {
+        self.preempted_steps_total.fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
-    pub(crate) fn set_active_jobs(&self, count: usize) {
-        self.active_jobs
+    pub(crate) fn set_active_bots(&self, count: usize) {
+        self.active_bots
             .store(usize_to_u64(count), Ordering::Relaxed);
     }
 
@@ -230,13 +227,15 @@ impl RuntimeMetrics {
     }
 
     #[inline]
-    pub(crate) fn record_job_terminal(&self, completed: bool, cancelled: bool) {
+    pub(crate) fn record_bot_run_terminal(&self, completed: bool, cancelled: bool) {
         if completed {
-            self.completed_jobs_total.fetch_add(1, Ordering::Relaxed);
+            self.completed_bot_runs_total
+                .fetch_add(1, Ordering::Relaxed);
         } else if cancelled {
-            self.cancelled_jobs_total.fetch_add(1, Ordering::Relaxed);
+            self.cancelled_bot_runs_total
+                .fetch_add(1, Ordering::Relaxed);
         } else {
-            self.failed_jobs_total.fetch_add(1, Ordering::Relaxed);
+            self.failed_bot_runs_total.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -306,16 +305,16 @@ pub struct MetricsPoint {
 pub struct TraceRecord {
     /// Creation timestamp in Unix epoch milliseconds.
     pub created_at: i64,
-    /// Dot-namespaced diagnostic event kind (e.g. `"oracle.infer_error"`, `"worker.capability_timeout"`).
+    /// Dot-namespaced diagnostic event kind (e.g. `"oracle.infer_error"`, `"capability.timeout"`).
     pub kind: String,
     /// Structured diagnostic JSON payload.
     pub payload: Value,
 }
 
-/// Aggregated billing and token consumption summary over a time window.
+/// Aggregated billing and token consumption summary over a time window or `Bot` lifetime.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UsageSummary {
-    /// Total inference calls matching the query window.
+    /// Total inference calls matching the summary scope.
     pub calls: u64,
     /// Sum of uncached input tokens.
     pub input_tokens: u64,
@@ -364,7 +363,7 @@ pub enum TelemetryEntry {
         snapshot: MetricsSnapshot,
         created_at: i64,
     },
-    /// Discrete operational diagnostic event (failovers, disconnects, compactions, budget trips).
+    /// Discrete operational diagnostic event (failovers, disconnects, compactions, guardrail trips).
     Trace {
         kind: String,
         payload: Value,

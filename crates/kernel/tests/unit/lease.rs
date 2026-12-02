@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use kernel::worker::{Capability, CapabilityRegistry, InvokeContext};
+use kernel::capability::{Capability, CapabilityRegistry, InvokeContext};
 use kernel::{CancelToken, KernelError};
 use proto::capability::{CapabilitySpec, InterruptPolicy};
 use proto::event::Part;
@@ -40,7 +40,6 @@ fn capability_interpolates_lock_templates_from_json_args() {
             name: "deploy".to_owned(),
             description: "deploy".to_owned(),
             params_schema: json!({"type": "object"}),
-            scope: None,
             locks: vec![
                 "desktop".to_owned(),
                 "repo:{path}".to_owned(),
@@ -132,7 +131,7 @@ async fn registry_cancels_waiting_lease_without_leaking_held_lock() -> TestResul
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn concurrent_invocations_do_not_bypass_or_prematurely_unlock() -> TestResult {
+async fn concurrent_invocations_do_not_bypass_or_premature_unlock() -> TestResult {
     let registry = Arc::new(CapabilityRegistry::new());
     let release_first = Arc::new(Notify::new());
     let first_acquired = Arc::new(Notify::new());

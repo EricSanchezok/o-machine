@@ -24,20 +24,20 @@ Unlike session-scoped local coding harnesses or frontend-heavy avatar frameworks
 
 ## Core Design Pillars
 
-1. **Single Authoritative Tape & Point-to-Point Routing**
-   Cloud `EventStore` persists both the **main timeline** (`Timeline::Main`) and isolated **background job timelines** (`Timeline::Job`) in a single immutable table for 100% deterministic auditability and replay. External surfaces follow an SMS-like point-to-point channel model: replies and live streams route strictly to the originating `Source`, and reconnecting clients sync only their own `SourceId` slice while sharing one unified cognitive memory.
-2. **Mechanism in Kernel, Policy Outside**
-   `EventStore` records immutable cognitive and action facts; `ContextHook` projects transient per-step `Context` inputs against the target `ModelSpec`; `StateStore` holds derived KV state and hot-reloadable configuration; content-addressed `BlobStore` manages multimodal assets and offloaded oversized tool outputs; `Telemetry` records non-blocking `Usage` billing and operational diagnostics. Memory extraction, rolling summaries, approval gates, and schedulers live cleanly outside the kernel.
-3. **Single-Core Foreground + Parallel Isomorphic Workers**
-   Foreground and background `SubTask` workers execute the exact same multi-step inference-and-capability loop. Foreground mounts only five lightweight built-in capabilities (`dispatch`, `steer`, `cancel`, `send`, `read_blob`) so user attention stays instantaneously streamable and preemptible, while `WorkerPool` runs external capabilities and flat single-layer `SubTask` jobs concurrently under deadlock-free lexicographical `Resource` leases.
-4. **Orthogonal Three-Plane Gateway & Universal Capabilities**
-   `Gateway` enforces handshake token authentication and `SourceId` binding across three orthogonal planes (**Data**, **Control**, and **Capability**). Local tools, MCP servers, skills, peripheral schedulers, and outbound remote device nodes (desktop CUA, screen capture, shell, low-latency adapters) integrate uniformly as `Capability` providers.
+1. **Three-Timeline Isolation & 100% Explicit Speaking**
+   Cloud `EventStore` partitions immutable facts into three strictly disjoint streams: `Timeline::Foreground` (singleton internal consciousness and tool steps), `Timeline::Bot(bot_id)` (each specialist `Bot`'s isolated trajectory), and `Timeline::Channel(source_id)` (external user-visible channel conversations). Foreground speaks to humans **100% explicitly via `send(target, parts)`**, while `ServerFrame::Stream` broadcasts orthogonal live-mind telemetry.
+2. **Unified `PriorityInbox` & Isomorphic `run_turn` Engine**
+   Foreground and every specialist `Bot` run on the exact same four-tier `PriorityInbox` (`Urgent > High > Normal > Low`) and `run_turn` loop. `Urgent` barge-ins preempt only the active step (`PreemptStep`) and continue seamlessly; `High / Normal / Low` messages queue cleanly until the current step completes; long-horizon runs are guarded by sliding `Heartbeat` watchdogs and two-stage `StuckDetector` with zero arbitrary `max_steps` cliffs.
+3. **Stateful Specialist `Bot`s & Non-Blocking `talk` Mesh**
+   Domain-specific and multi-step execution lives in persistent `Bot`s (`BotStore`, `BotPool`) that sleep at zero RAM cost while `Idle`, wake in `0ms` on incoming `talk(to, message, priority?)` (`EventKind::User` role, zero auto-echo loops), and maintain KV-cache-aligned 4-zone contexts with deterministic `BotRecord.anchor` compaction.
+4. **Three-Plane Gateway & MCP-Aligned `CapabilityGroup` Isolation**
+   `Gateway` enforces constant-time SHA-256 token authentication across **Data**, **Control**, and **Capability** planes. Local plugins, MCP `2025-11-25` servers, and remote device nodes register `CapabilityGroup`s (`Foreground | Bot | Both`, `<group>__<tool>` encoding) under deadlock-free lexicographical `Resource` leases.
 
 ---
 
 ## Architecture & Module DAG
 
-O-Machine separates pure wire/domain data contracts (`proto`) from five strictly acyclic `kernel` subdomains, built bottom-up in topological order without throwaway scaffolding:
+O-Machine separates pure wire/domain data contracts (`proto`) from strictly acyclic `kernel` subdomains, built bottom-up without cyclic coupling:
 
 ```mermaid
 flowchart TB
@@ -45,72 +45,58 @@ flowchart TB
         direction LR
         S1["CLI / IM Channels / Schedulers & Webhooks"]
         S2["Pluggable Surfaces · Mobile / Desktop / Web"]
-        S3["Realtime Voice & Reflex Adapters"]
-        S4["Remote Device Nodes & Plugins"]
+        S3["Realtime Voice & Barge-In Adapters"]
+        S4["Remote Device Nodes & MCP Servers"]
     end
 
     subgraph L2["Cloud Microkernel (Single Authoritative Instance)"]
         direction TB
-        GW["Gateway · Token Auth ｜ Data Plane ｜ Control Plane ｜ Capability Plane"]
-        subgraph CORE["Isomorphic Execution Core"]
+        GW["Gateway · SHA-256 Auth ｜ Data Plane ｜ Control Plane ｜ Capability Plane"]
+        subgraph CORE["Unified PriorityInbox + run_turn Core"]
             direction LR
-            FG["Engine / Foreground · Priority InterruptQueue · dispatch / steer / cancel / send / read_blob"]
-            WP["WorkerPool · Concurrent Capability & Flat SubTask Execution"]
-            FG -- "dispatch / steer / cancel" --> WP
-            WP -- "JobFinished Interrupt" --> FG
+            FG["Foreground · Singleton Mind · spawn / talk / stop / close / query_bots / send / read_blob"]
+            BP["BotPool · Stateful Specialist Bots · External CapabilityGroups + talk / query_bots / read_blob"]
+            FG <== "0ms talk (PriorityInbox)" ==> BP
         end
-        subgraph INFRA["Persistence, Leases & Observability"]
+        subgraph INFRA["Orthogonal Persistence, Leases & Observability"]
             direction LR
-            ST[("EventStore (Main + Job Tapes) · StateStore · BlobStore")]
-            RG["CapabilityRegistry & Total-Order Resource Leases"]
-            TL["Telemetry · Non-Blocking Usage & Diagnostics"]
+            ST[("EventStore (Foreground / Bot / Channel) · BotStore · StateStore · BlobStore")]
+            RG["CapabilityRegistry · Exposure Gates & Ordered Resource Leases"]
+            TL["Telemetry · Lock-Free RuntimeMetrics & Disjoint Usage"]
         end
 
-        GW <== "Stream & Event" ==> FG
-        GW -. "RPC & Raw BlobData" .-> INFRA
-        GW <== "Register / Invoke / Cancel" ==> RG
+        GW <== "Channel Send / Sync / Stream" ==> FG
+        GW -. "Control RPC & Raw BlobData" .-> INFRA
+        GW <== "RegisterCapabilityGroups / Invoke" ==> RG
         FG <--> ST
-        WP <--> ST
-        WP <--> RG
-        CORE -. "Enqueue" .-> TL
+        BP <--> ST
+        BP <--> RG
+        CORE -. "Record" .-> TL
     end
 
     subgraph L3["External Oracles & Cloud Ecosystem"]
         direction LR
-        OR["Oracle · Multi-Model Routing, Zero-Copy Streaming & Failover"]
-        EC["Cloud Capabilities · MCP / Skills / Plugins"]
+        OR["Oracle · default_model & bot_model · Zero-Copy Streaming"]
+        EC["CapabilityGroups · MCP 2025-11-25 / Plugins"]
     end
 
     L1 <==> GW
     CORE <==> OR
-    OR -. "Failover Traces" .-> TL
     RG <==> EC
 ```
 
 ### Target Repository Layout
 
-The monorepo is partitioned into four orthogonal zones (`crates/`, `extensions/`, `apps/`, `deploy/`) to keep the Rust microkernel pure while supporting multi-language surfaces, pluggable capability packs, and cross-platform distribution:
-
 ```text
 o-machine/
 ├── crates/                 # Pure Rust core libraries & feature-gated backend adapters
-│   ├── proto/              # Zero-dependency serializable contracts (event, capability, wire)
-│   ├── kernel/             # Pure microkernel (store, telemetry, oracle, worker, engine)
+│   ├── proto/              # Zero-dependency serializable contracts (id, capability, event, wire)
+│   ├── kernel/             # Pure microkernel (store/telemetry/oracle <- capability <- runtime <- bot <- gateway <- foreground)
 │   ├── storage/            # Persistence backends via Cargo features (memory, postgres, sqlite, fs, s3)
 │   ├── oracle/             # Multi-vendor LLM routing, SSE streaming & deterministic failover
 │   └── gateway/            # Three-plane network transport adapter (WS, raw BlobData streams)
 ├── extensions/             # First-party pluggable hooks, capability packs & channel bridges
-│   ├── memory/             # Default ContextHook & asynchronous rolling compaction
-│   ├── scheduler/          # Persistent cron & reminder component
-│   ├── mcp/                # Standard MCP server host adapter
-│   ├── channels/           # Messaging bridges (Feishu, webhooks, etc.)
-│   └── device/             # Device node capabilities (shell, fs, screen, CUA)
 ├── apps/                   # Shippable executables & multi-platform client surfaces
-│   ├── server/             # Cloud authoritative daemon
-│   ├── cli/                # Cross-platform terminal client
-│   ├── node/               # Cross-platform remote device node daemon
-│   ├── voice/              # Full-duplex realtime voice adapter
-│   └── web · desktop · mobile  # Multi-platform visual & companion surfaces
 ├── deploy/                 # Docker stacks, system service units & cross-platform installers
 ├── docs/                   # Architecture map, testing policy, specs, MADR decision log, postmortems
 └── scripts/                # Deterministic repository governance gates
@@ -120,11 +106,11 @@ o-machine/
 
 ## Documentation & Governance
 
-This repository uses an agent-native progressive governance baseline. Every architectural contract, risk-boundary specification, and durable decision has a single canonical home:
+Every architectural contract, risk-boundary specification, and durable decision has a single canonical home:
 
 - **[docs/architecture.md](docs/architecture.md)** — Authoritative module map, communication planes, engineering invariants, and extension seams.
-- **[docs/decisions/](docs/decisions/README.md)** — MADR architectural and process decision log (starting with [0004 — O-Machine v1.0 microkernel baseline](docs/decisions/0004-microkernel-v1-baseline.md)).
-- **[docs/testing.md](docs/testing.md)** — Risk-driven testing policy, evidence rules, and target Rust/PostgreSQL test topology.
+- **[docs/decisions/](docs/decisions/README.md)** — MADR architectural and process decision log (see [0005 — Unified `run_turn` runtime, three-timeline isolation, and stateful `Bot` architecture](docs/decisions/0005-unified-runtime-and-bot-architecture.md)).
+- **[docs/testing.md](docs/testing.md)** — Risk-driven testing policy, evidence rules, and Rust test topology.
 - **[docs/development.md](docs/development.md)** — Contributor prerequisites, daily workflow, and source-attribution rules.
 - **[AGENTS.md](AGENTS.md)** — Standing repository instructions and resident governance skill router.
 

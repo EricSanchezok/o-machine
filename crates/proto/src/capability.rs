@@ -2,12 +2,48 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Universal capability declaration and invocation contracts.
+//! Capability group declarations (`CapabilityGroup`), exposure gates, collision-free `<group>__<tool>`
+//! encoding, and structured `CapabilityCall` contracts aligned 1:1 with MCP `2025-11-25`.
 
 use serde::{Deserialize, Serialize};
 
 use crate::Value;
-use crate::id::SourceId;
+
+/// Reserved group name for kernel built-in capabilities (`spawn`, `talk`, `stop`, `close`, `query_bots`, `send`, `read_blob`).
+pub const KERNEL_GROUP_NAME: &str = "kernel";
+
+/// Maximum length of a `CapabilityGroup::name` (`<= 30` so `<group>__<tool>` never exceeds `64` chars).
+pub const MAX_GROUP_NAME_LEN: usize = 30;
+
+/// Maximum length of a `CapabilitySpec::name` (`<= 32` so `<group>__<tool>` never exceeds `64` chars).
+pub const MAX_TOOL_NAME_LEN: usize = 32;
+
+/// Stage-1 kernel exposure gate declaring which agent tier may mount a [`CapabilityGroup`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityExposure {
+    /// Mounted exclusively on the singleton Foreground mind.
+    Foreground,
+    /// Mounted exclusively on specialist Bots (default for external MCP servers, plugins, and nodes).
+    #[default]
+    Bot,
+    /// Mounted on both Foreground and Bots.
+    Both,
+}
+
+impl CapabilityExposure {
+    /// Returns `true` when this exposure permits mounting on Foreground.
+    #[inline]
+    pub const fn allows_foreground(self) -> bool {
+        matches!(self, Self::Foreground | Self::Both)
+    }
+
+    /// Returns `true` when this exposure permits mounting on a `Bot`.
+    #[inline]
+    pub const fn allows_bot(self) -> bool {
+        matches!(self, Self::Bot | Self::Both)
+    }
+}
 
 /// Disposition policy when an in-flight capability execution is interrupted or cancelled.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -22,19 +58,16 @@ pub enum InterruptPolicy {
     Atomic,
 }
 
-/// Declarative specification of a local or remote capability.
+/// Declarative specification of a single callable tool inside a [`CapabilityGroup`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilitySpec {
-    /// Canonical capability name (e.g. `"shell"`, `"dispatch"`, `"read_blob"`).
+    /// Raw capability name within its group (`^[a-zA-Z0-9_-]{1,32}$`).
     pub name: String,
-    /// Human- and model-readable capability description.
+    /// Operational usage manual exposed to the model mounting this capability.
     pub description: String,
     /// JSON Schema describing expected `args`.
     pub params_schema: Value,
-    /// Owning scope (`None` for cloud-global capabilities; injected by `Gateway` for remote nodes).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scope: Option<SourceId>,
-    /// Local mutual-exclusion lock keys or argument templates (`empty` means lock-free concurrency).
+    /// Local mutual-exclusion lock keys or `{field}` argument templates (`empty` means lock-free).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub locks: Vec<String>,
     /// Cancellation handling policy during active execution.
@@ -42,16 +75,94 @@ pub struct CapabilitySpec {
     pub interrupt_policy: InterruptPolicy,
 }
 
+/// Cohesive bundle of capabilities registered by an MCP server, plugin, or remote node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityGroup {
+    /// Group identifier (`^[a-zA-Z0-9_-]{1,30}$`, without consecutive `"__"`).
+    pub name: String,
+    /// Stage-1 mounting domain (`Foreground`, `Bot`, or `Both`).
+    #[serde(default)]
+    pub exposure: CapabilityExposure,
+    /// Concise high-level capability declaration exposed to Foreground's `Zone 0B` (maps to MCP `serverInfo.description`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim: Option<String>,
+    /// Optional operational instructions injected into a Bot's `Zone 0C` (maps to MCP `InitializeResult.instructions`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    /// Individual callable tools belonging to this group.
+    pub entries: Vec<CapabilitySpec>,
+}
+
 /// Structured capability invocation emitted by a model turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilityCall {
     /// Correlation identifier pairing this call with its `CapabilityResult`.
     pub call_id: String,
-    /// Target capability name matching `CapabilitySpec::name`.
+    /// Encoded capability name (`<tool>` for `"kernel"`, `<group>__<tool>` for external groups).
     pub name: String,
-    /// Optional target execution scope for cross-device addressing.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target: Option<SourceId>,
     /// Structured JSON arguments validated against `CapabilitySpec::params_schema`.
     pub args: Value,
+}
+
+/// Validates that `name` is `1..=MAX_GROUP_NAME_LEN` ASCII `[a-zA-Z0-9_-]` characters and contains no `"__"`.
+#[inline]
+pub fn is_valid_group_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_GROUP_NAME_LEN
+        && !name.contains("__")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Validates that `name` is `1..=MAX_TOOL_NAME_LEN` ASCII `[a-zA-Z0-9_-]` characters.
+#[inline]
+pub fn is_valid_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_TOOL_NAME_LEN
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Encodes `(group, tool)` into the provider-safe callable tool name (`<= 64` chars).
+#[inline]
+pub fn encode_capability_name(group: &str, tool: &str) -> String {
+    if group == KERNEL_GROUP_NAME {
+        tool.to_owned()
+    } else {
+        format!("{group}__{tool}")
+    }
+}
+
+/// Decodes an encoded callable tool name back into `(group, raw_tool_name)`.
+#[inline]
+pub fn decode_capability_name(encoded: &str) -> (&str, &str) {
+    encoded
+        .split_once("__")
+        .unwrap_or((KERNEL_GROUP_NAME, encoded))
+}
+
+/// Sanitizes an arbitrary identifier (such as `SourceId("node:macbook")`) into a valid group-name segment
+/// without consecutive underscores.
+pub fn sanitize_group_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut last_underscore = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' {
+            out.push(ch);
+            last_underscore = false;
+        } else if !last_underscore && !out.is_empty() {
+            out.push('_');
+            last_underscore = true;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "remote".to_owned()
+    } else {
+        out
+    }
 }

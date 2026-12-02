@@ -159,6 +159,6 @@ define_id!(
 );
 
 define_id!(
-    /// Identifier of a background execution unit (`Capability` or `SubTask`) in `WorkerPool`.
-    JobId
+    /// Persistent identifier of a stateful specialist `Bot`.
+    BotId
 );
