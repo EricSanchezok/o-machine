@@ -3,12 +3,14 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use o_machine_server::ServerError;
 use o_machine_server::assembly::run_preflight_with_env;
 use o_machine_server::config::{
     CliConfigOverrides, DaemonConfig, ENV_ADVERTISED_ENDPOINTS, ENV_BIND, ENV_BOT_MODEL,
-    ENV_DEFAULT_MODEL, ENV_DISCOVER_FROM_ENV, ENV_STORAGE_BACKEND, ENV_UTILITY_MODEL,
+    ENV_DEFAULT_MODEL, ENV_DISCOVER_FROM_ENV, ENV_LOG, ENV_LOG_FILE_ENABLED, ENV_LOG_FORMAT,
+    ENV_STORAGE_BACKEND, ENV_UTILITY_MODEL, ENV_WORKSPACE_DIR, LogFormat, LogRotation,
     ProviderEntry, StorageSection, expand_env_placeholder_with,
 };
 use oracle::{ModelCatalog, WireProtocol};
@@ -30,6 +32,19 @@ shutdown_timeout_secs = 10
 
 [storage]
 backend = "in_memory"
+
+[workspace]
+dir = "cloud-work"
+
+[logging]
+level = "info,gateway=debug"
+format = "json"
+
+[logging.file]
+enabled = true
+file_prefix = "o-machine-server"
+rotation = "hourly"
+max_files = 24
 
 [kernel]
 default_model = "smart"
@@ -57,6 +72,11 @@ model = "qwen3:32b"
     let cfg = DaemonConfig::parse_toml(raw)?;
     cfg.validate()?;
     assert_eq!(cfg.storage, StorageSection::InMemory {});
+    assert_eq!(cfg.workspace.dir, PathBuf::from("cloud-work"));
+    assert_eq!(cfg.logging.format, LogFormat::Json);
+    assert!(cfg.logging.file.enabled);
+    assert_eq!(cfg.logging.file.rotation, LogRotation::Hourly);
+    assert_eq!(cfg.logging.file.max_files, 24);
     assert_eq!(cfg.kernel.default_model, "smart");
     assert_eq!(cfg.kernel.bot_model.as_deref(), Some("fast"));
     assert_eq!(cfg.kernel.utility_model.as_deref(), Some("mini"));
@@ -90,7 +110,6 @@ model = "qwen3:32b"
 
 #[test]
 fn deny_unknown_fields_rejects_typos_and_removed_identity_section() {
-    // Typo `max_blob_bytes` instead of `max_blob_upload_mb` must fail fast!
     let typo_toml = "
 [server]
 max_blob_bytes = 1048576
@@ -100,7 +119,6 @@ max_blob_bytes = 1048576
         "unknown field must be rejected by deny_unknown_fields"
     );
 
-    // Removed `[identity]` section must be rejected (single source of truth is identity_profile.json).
     let legacy_identity = r#"
 [identity]
 display_name = "Split Brain"
@@ -110,7 +128,6 @@ display_name = "Split Brain"
         "removed [identity] section must be rejected"
     );
 
-    // Unknown storage backend must fail cleanly.
     let bad_storage = r#"
 [storage]
 backend = "unknown_db"
@@ -119,7 +136,7 @@ backend = "unknown_db"
 }
 
 #[test]
-fn validation_catches_schema_version_bounds_urls_and_dangling_routes() {
+fn validation_catches_schema_bounds_workspace_logging_urls_and_routes() {
     let bad_schema = DaemonConfig {
         schema_version: 99,
         ..DaemonConfig::default()
@@ -130,7 +147,7 @@ fn validation_catches_schema_version_bounds_urls_and_dangling_routes() {
     ));
 
     let mut bad_bind = DaemonConfig::default();
-    bad_bind.server.bind = "not-a-socket-addr".to_owned();
+    "not-a-socket-addr".clone_into(&mut bad_bind.server.bind);
     assert!(matches!(
         bad_bind.validate(),
         Err(ServerError::Validation(_))
@@ -141,6 +158,27 @@ fn validation_catches_schema_version_bounds_urls_and_dangling_routes() {
     bad_timeouts.server.pong_timeout_secs = 30;
     assert!(matches!(
         bad_timeouts.validate(),
+        Err(ServerError::Validation(_))
+    ));
+
+    let mut bad_workspace = DaemonConfig::default();
+    bad_workspace.workspace.dir = PathBuf::from("../escape");
+    assert!(matches!(
+        bad_workspace.validate(),
+        Err(ServerError::Validation(_))
+    ));
+
+    let mut bad_log_prefix = DaemonConfig::default();
+    "sub/dir".clone_into(&mut bad_log_prefix.logging.file.file_prefix);
+    assert!(matches!(
+        bad_log_prefix.validate(),
+        Err(ServerError::Validation(_))
+    ));
+
+    let mut zero_log_files = DaemonConfig::default();
+    zero_log_files.logging.file.max_files = 0;
+    assert!(matches!(
+        zero_log_files.validate(),
         Err(ServerError::Validation(_))
     ));
 
@@ -202,8 +240,12 @@ api_key = "${ANTHROPIC_API_KEY}"
             "https://om.eric.dev, http://100.64.0.2:8111",
         ),
         (ENV_STORAGE_BACKEND, "in_memory"),
+        (ENV_WORKSPACE_DIR, "env-workspace"),
+        (ENV_LOG, "debug"),
+        (ENV_LOG_FORMAT, "json"),
+        (ENV_LOG_FILE_ENABLED, "true"),
         (ENV_DEFAULT_MODEL, "from-env"),
-        (ENV_BOT_MODEL, ""), // empty clears bot_model override!
+        (ENV_BOT_MODEL, ""),
         (ENV_UTILITY_MODEL, "util-env"),
         (ENV_DISCOVER_FROM_ENV, "false"),
     ]);
@@ -211,12 +253,19 @@ api_key = "${ANTHROPIC_API_KEY}"
         base,
         |k| env_map.get(k).map(|v| (*v).to_owned()),
         &CliConfigOverrides {
-            bind: Some("127.0.0.1:9999".to_owned()), // CLI beats env!
+            bind: Some("127.0.0.1:9999".to_owned()),
             storage: None,
+            workspace_dir: Some(PathBuf::from("cli-workspace")),
+            log_format: Some(LogFormat::Compact),
+            log_file_enabled: None,
         },
     )?;
 
     assert_eq!(resolved.server.bind, "127.0.0.1:9999");
+    assert_eq!(resolved.workspace.dir, PathBuf::from("cli-workspace"));
+    assert_eq!(resolved.logging.level, "debug");
+    assert_eq!(resolved.logging.format, LogFormat::Compact);
+    assert!(resolved.logging.file.enabled);
     assert_eq!(
         resolved.server.advertised_endpoints,
         vec![
@@ -229,8 +278,6 @@ api_key = "${ANTHROPIC_API_KEY}"
     assert_eq!(resolved.kernel.utility_model.as_deref(), Some("util-env"));
     assert!(!resolved.oracle.discover_from_env);
 
-    // Literal api_key must be redacted in Debug AND in rendered config show output,
-    // while `${ENV_VAR}` placeholders stay readable for operators.
     let provider: &ProviderEntry = resolved
         .oracle
         .providers
@@ -245,7 +292,6 @@ api_key = "${ANTHROPIC_API_KEY}"
     assert!(redacted_toml.contains("[REDACTED]"));
     assert!(redacted_toml.contains("${ANTHROPIC_API_KEY}"));
 
-    // Placeholder expansion rejects empty or missing variables cleanly.
     assert!(expand_env_placeholder_with("${}", |_| None).is_err());
     assert!(expand_env_placeholder_with("${MISSING_KEY}", |_| None).is_err());
     assert_eq!(

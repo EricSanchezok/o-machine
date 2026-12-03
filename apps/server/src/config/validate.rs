@@ -7,6 +7,7 @@
 
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
+use std::path::Component;
 use std::time::Duration;
 
 use gateway::ServerConfig;
@@ -16,6 +17,7 @@ use oracle::{
     ModelCatalog, OracleConfig, ProviderConfig, RouteConfig, RouteTarget,
     discover_providers_from_env,
 };
+use tracing_subscriber::EnvFilter;
 
 use crate::config::env::expand_env_placeholder_with;
 use crate::config::schema::{CONFIG_SCHEMA_VERSION, DaemonConfig};
@@ -31,6 +33,8 @@ impl DaemonConfig {
             )));
         }
         self.validate_server()?;
+        self.validate_workspace()?;
+        self.validate_logging()?;
         self.validate_kernel()?;
         self.validate_oracle()?;
         Ok(())
@@ -84,6 +88,59 @@ impl DaemonConfig {
         if self.server.shutdown_timeout_secs == 0 {
             return Err(ServerError::Validation(
                 "server.shutdown_timeout_secs must be >= 1".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_workspace(&self) -> Result<()> {
+        if self.workspace.dir.as_os_str().is_empty() {
+            return Err(ServerError::Validation(
+                "workspace.dir must not be empty".to_owned(),
+            ));
+        }
+        if self
+            .workspace
+            .dir
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(ServerError::Validation(format!(
+                "workspace.dir '{}' must not contain '..' traversal segments",
+                self.workspace.dir.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_logging(&self) -> Result<()> {
+        let level = self.logging.level.trim();
+        if level.is_empty() {
+            return Err(ServerError::Validation(
+                "logging.level must not be empty".to_owned(),
+            ));
+        }
+        level.parse::<EnvFilter>().map_err(|err| {
+            ServerError::Validation(format!("invalid logging.level '{level}': {err}"))
+        })?;
+
+        let prefix = self.logging.file.file_prefix.trim();
+        if prefix.is_empty() || prefix.contains('/') || prefix.contains('\\') {
+            return Err(ServerError::Validation(format!(
+                "invalid logging.file.file_prefix '{}' (must be non-empty filename prefix without path separators)",
+                self.logging.file.file_prefix
+            )));
+        }
+        if self.logging.file.max_files == 0 {
+            return Err(ServerError::Validation(
+                "logging.file.max_files must be >= 1".to_owned(),
+            ));
+        }
+        if let Some(dir) = &self.logging.file.dir
+            && dir.as_os_str().is_empty()
+        {
+            return Err(ServerError::Validation(
+                "logging.file.dir must not be empty when set".to_owned(),
             ));
         }
         Ok(())

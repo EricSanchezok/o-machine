@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! `o-machine-server identity { show | update | rotate-key }` cryptographic identity management
-//! subcommands operating directly on the host [`Keystore`].
+//! subcommands operating directly on the isolated `<data-dir>/identity/` [`Keystore`].
 
 use std::path::PathBuf;
 
@@ -14,16 +14,18 @@ use kernel::identity::RecoveryKey;
 use proto::identity::{FieldPatch, IdentityProfilePatch};
 
 use crate::cli::default_data_dir;
-use crate::cli::ui::print_recovery_key_banner;
+use crate::cli::theme::{ColorMode, success_badge};
+use crate::cli::ui::{print_identity_card, print_recovery_key_banner};
 use crate::error::{Result, ServerError};
 use crate::keystore::Keystore;
+use crate::layout::ServerLayout;
 
 /// Subcommands under `o-machine-server identity`.
 #[derive(Debug, Subcommand)]
 pub enum IdentityCommand {
     /// Verify and print this server's `MachineId`, rotation sequence, and signed profile offline.
     Show(IdentityShowArgs),
-    /// Update `display_name`, `handle`, or `endpoints` offline and re-sign `identity_profile.json`.
+    /// Update `display_name`, `handle`, or `endpoints` offline and re-sign `identity/identity_profile.json`.
     Update(IdentityUpdateArgs),
     /// Rotate the `0600` Ed25519 hot signing key offline using your cold Recovery Key without changing `MachineId`.
     RotateKey(IdentityRotateKeyArgs),
@@ -32,7 +34,7 @@ pub enum IdentityCommand {
 /// CLI arguments for `o-machine-server identity show`.
 #[derive(Debug, Args)]
 pub struct IdentityShowArgs {
-    /// Host data directory containing `identity_log.json` and `identity_profile.json`.
+    /// Host data directory containing `identity/identity_log.json` and `identity/identity_profile.json`.
     #[arg(long, env = "OMACHINE_DATA_DIR", default_value_os_t = default_data_dir())]
     pub data_dir: PathBuf,
 }
@@ -40,7 +42,7 @@ pub struct IdentityShowArgs {
 /// CLI arguments for `o-machine-server identity update`.
 #[derive(Debug, Args)]
 pub struct IdentityUpdateArgs {
-    /// Host data directory containing `0600 signing.key`, `identity_log.json`, and `identity_profile.json`.
+    /// Host data directory containing `identity/signing.key` (`0600`).
     #[arg(long, env = "OMACHINE_DATA_DIR", default_value_os_t = default_data_dir())]
     pub data_dir: PathBuf,
     /// Set a new human-readable display name.
@@ -63,7 +65,7 @@ pub struct IdentityUpdateArgs {
 /// CLI arguments for `o-machine-server identity rotate-key`.
 #[derive(Debug, Args)]
 pub struct IdentityRotateKeyArgs {
-    /// Host data directory containing `identity_log.json` and `signing.key`.
+    /// Host data directory containing `identity/identity_log.json` and `identity/signing.key`.
     #[arg(long, env = "OMACHINE_DATA_DIR", default_value_os_t = default_data_dir())]
     pub data_dir: PathBuf,
     /// Environment variable holding your offline `om-rec-...` Recovery Key.
@@ -80,21 +82,9 @@ pub(super) fn run_identity(cmd: IdentityCommand) -> Result<()> {
 }
 
 fn run_show(args: &IdentityShowArgs) -> Result<()> {
-    let keystore = Keystore::new(&args.data_dir);
+    let keystore = Keystore::from_layout(&ServerLayout::new(&args.data_dir));
     let (log, signed) = keystore.load_public()?;
-    let seq = log.events.last().map_or(0, |e| e.seq);
-    println!("MachineId: {}", log.machine_id);
-    println!("Key Rotation Seq: {seq}");
-    println!("Profile Version: {}", signed.profile.version);
-    println!(
-        "Display Name: {}",
-        signed.profile.display_name.as_deref().unwrap_or("<unset>")
-    );
-    println!(
-        "Handle: {}",
-        signed.profile.handle.as_deref().unwrap_or("<unset>")
-    );
-    println!("Endpoints: {:?}", signed.profile.endpoints);
+    print_identity_card(&log, &signed);
     Ok(())
 }
 
@@ -137,26 +127,25 @@ fn run_update(args: &IdentityUpdateArgs) -> Result<()> {
         ));
     }
 
-    let keystore = Keystore::new(&args.data_dir);
+    let keystore = Keystore::from_layout(&ServerLayout::new(&args.data_dir));
     let patch = IdentityProfilePatch {
         display_name,
         handle,
         endpoints,
     };
     let updated = keystore.update_profile_offline(&patch, SystemClock::new().now_ms())?;
+    let (log, _) = keystore.load_public()?;
     println!(
-        "Updated signed identity_profile.json (version={}).",
-        updated.profile.version
+        "{}",
+        success_badge(
+            &format!(
+                "Updated signed identity_profile.json (version={}).",
+                updated.profile.version
+            ),
+            ColorMode::detect()
+        )
     );
-    println!(
-        "Display Name: {}",
-        updated.profile.display_name.as_deref().unwrap_or("<unset>")
-    );
-    println!(
-        "Handle: {}",
-        updated.profile.handle.as_deref().unwrap_or("<unset>")
-    );
-    println!("Endpoints: {:?}", updated.profile.endpoints);
+    print_identity_card(&log, &updated);
     Ok(())
 }
 
@@ -168,12 +157,20 @@ fn run_rotate_key(args: &IdentityRotateKeyArgs) -> Result<()> {
         ))
     })?;
     let recovery = RecoveryKey::from_recovery_string(&raw)?;
-    let keystore = Keystore::new(&args.data_dir);
+    let keystore = Keystore::from_layout(&ServerLayout::new(&args.data_dir));
     let rotated = keystore.rotate_offline(&recovery, SystemClock::new().now_ms())?;
 
-    println!("Rotated signing.key cleanly while preserving MachineId.");
-    println!("MachineId: {}", rotated.log.machine_id);
-    println!("Active Key Seq: {}", rotated.log.events.len() - 1);
+    println!(
+        "{}",
+        success_badge(
+            &format!(
+                "Rotated signing.key cleanly while preserving MachineId (active seq={}).",
+                rotated.log.events.len() - 1
+            ),
+            ColorMode::detect()
+        )
+    );
+    print_identity_card(&rotated.log, &rotated.profile);
     print_recovery_key_banner(&rotated.recovery_key);
     Ok(())
 }

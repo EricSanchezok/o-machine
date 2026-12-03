@@ -2,9 +2,10 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Headless daemon lifecycle (`ServerDaemon`): binds TCP, mounts the `0600` [`Keystore`], runs
-//! [`crate::assembly`] wiring, applies [`BootstrapPairingPolicy`], flushes updated profiles on
-//! shutdown, and handles `SIGINT`/`SIGTERM` graceful draining.
+//! Headless daemon lifecycle (`ServerDaemon`): validates config & [`ServerLayout`], binds TCP,
+//! mounts the `0600` [`Keystore`] inside `identity/`, runs [`crate::assembly`] wiring, applies
+//! [`BootstrapPairingPolicy`], flushes updated profiles on shutdown, and handles `SIGINT`/`SIGTERM`
+//! graceful draining.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -28,6 +29,7 @@ use crate::assembly::{
 use crate::config::DaemonConfig;
 use crate::error::{Result, ServerError};
 use crate::keystore::Keystore;
+use crate::layout::ServerLayout;
 
 /// Controls whether [`ServerDaemon::start`] mints a single-use bootstrap admin pairing ticket.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -54,7 +56,7 @@ pub struct BootstrapPairing {
 
 /// Launch parameters for [`ServerDaemon::start`].
 pub struct DaemonStartOptions {
-    /// Host data directory holding `0600` `signing.key`, `identity_log.json`, and `identity_profile.json`.
+    /// Host root directory (`~/.o-machine` or `--data-dir`) hosting `identity/`, `data/`, `logs/`, and `workspace/`.
     pub data_dir: PathBuf,
     /// Resolved and validated [`DaemonConfig`].
     pub config: DaemonConfig,
@@ -66,6 +68,7 @@ pub struct DaemonStartOptions {
 
 /// Active running headless O-Machine daemon handle.
 pub struct ServerDaemon {
+    layout: ServerLayout,
     keystore: Keystore,
     addr: SocketAddr,
     machine_id: MachineId,
@@ -80,10 +83,13 @@ pub struct ServerDaemon {
 }
 
 impl ServerDaemon {
-    /// Validates `opts.config`, binds TCP, loads/initializes the `0600` [`Keystore`], assembles
-    /// storage + oracle + kernel + gateway, runs recovery, and spawns background service loops.
+    /// Validates `opts.config` and [`ServerLayout`], binds TCP, loads/initializes `identity/`
+    /// [`Keystore`], assembles storage + oracle + kernel + gateway, runs recovery, and spawns
+    /// background service loops.
     pub async fn start(opts: DaemonStartOptions) -> Result<Self> {
         opts.config.validate()?;
+        let layout = ServerLayout::from_config(&opts.data_dir, &opts.config)?;
+        layout.ensure_directories(opts.config.logging.file.enabled)?;
 
         let bind_str = opts.config.server.bind.as_str();
         let listener = TcpListener::bind(bind_str).await.map_err(|err| {
@@ -93,7 +99,7 @@ impl ServerDaemon {
 
         let advertised = resolve_advertised_endpoints(&opts.config, addr);
         let clock = SystemClock::shared();
-        let keystore = Keystore::new(&opts.data_dir);
+        let keystore = Keystore::from_layout(&layout);
         let outcome = keystore.load_or_init(clock.now_ms(), advertised.clone())?;
 
         let (oracle_impl, preflight) = resolve_oracle(&opts.config, opts.oracle_override)?;
@@ -130,10 +136,12 @@ impl ServerDaemon {
             %addr,
             %machine_id,
             storage = preflight.storage_backend,
+            workspace = %layout.workspace_dir().display(),
             "o-machine-server listening"
         );
 
         Ok(Self {
+            layout,
             keystore,
             addr,
             machine_id,
@@ -146,6 +154,13 @@ impl ServerDaemon {
             kernel_task: Some(kernel_task),
             server_task: Some(server_task),
         })
+    }
+
+    /// Returns the partitioned host [`ServerLayout`] (including isolated `workspace_dir()`).
+    #[inline]
+    #[must_use]
+    pub const fn layout(&self) -> &ServerLayout {
+        &self.layout
     }
 
     /// Returns the bound local TCP socket address.
@@ -194,7 +209,7 @@ impl ServerDaemon {
         self.generated_recovery_key.take()
     }
 
-    /// Flushes the latest signed `IdentityProfile` from memory back to `identity_profile.json`.
+    /// Flushes the latest signed `IdentityProfile` from memory back to `identity/identity_profile.json`.
     pub fn sync_profile_to_disk(&self) -> Result<()> {
         let snap = self.kernel.gateway().identity_snapshot(None)?;
         self.keystore.persist_profile(&snap.profile)
@@ -211,7 +226,7 @@ impl ServerDaemon {
     /// profile to disk, and shuts down the microkernel cleanly.
     pub async fn shutdown(mut self) -> Result<()> {
         if let Err(err) = self.sync_profile_to_disk() {
-            warn!(%err, "failed to sync identity_profile.json during shutdown");
+            warn!(error = %err, "failed to sync identity_profile.json during shutdown");
         }
         self.gateway_server.shutdown();
         if let Some(task) = self.server_task.take()
@@ -227,6 +242,7 @@ impl ServerDaemon {
         {
             return Err(ServerError::Kernel(err));
         }
+        info!(machine_id = %self.machine_id, "o-machine-server shutdown complete");
         Ok(())
     }
 }

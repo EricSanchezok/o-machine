@@ -7,7 +7,9 @@
 //! All lookups are injectable via pure closures so unit tests remain 100% parallel and free of
 //! `unsafe` process-global environment mutation.
 
-use crate::config::schema::{DaemonConfig, StorageSection};
+use std::path::PathBuf;
+
+use crate::config::schema::{DaemonConfig, LogFormat, StorageSection};
 use crate::error::{Result, ServerError};
 
 /// Env var overriding `[server].bind`.
@@ -16,6 +18,14 @@ pub const ENV_BIND: &str = "OMACHINE_BIND";
 pub const ENV_ADVERTISED_ENDPOINTS: &str = "OMACHINE_ADVERTISED_ENDPOINTS";
 /// Env var overriding `[storage].backend`.
 pub const ENV_STORAGE_BACKEND: &str = "OMACHINE_STORAGE_BACKEND";
+/// Env var overriding `[workspace].dir`.
+pub const ENV_WORKSPACE_DIR: &str = "OMACHINE_WORKSPACE_DIR";
+/// Env var overriding `[logging].level` (Rust-standard `RUST_LOG` also takes precedence in `logging.rs`).
+pub const ENV_LOG: &str = "OMACHINE_LOG";
+/// Env var overriding `[logging].format` (`pretty`/`compact`/`json`).
+pub const ENV_LOG_FORMAT: &str = "OMACHINE_LOG_FORMAT";
+/// Env var overriding `[logging.file].enabled` (`true`/`false`/`1`/`0`).
+pub const ENV_LOG_FILE_ENABLED: &str = "OMACHINE_LOG_FILE_ENABLED";
 /// Env var overriding `[kernel].default_model`.
 pub const ENV_DEFAULT_MODEL: &str = "OMACHINE_DEFAULT_MODEL";
 /// Env var overriding `[kernel].bot_model` (empty string clears override).
@@ -49,6 +59,19 @@ pub fn apply_env_overrides_from(
     if let Some(backend) = lookup(ENV_STORAGE_BACKEND) {
         cfg.storage = StorageSection::from_backend_name(&backend)
             .map_err(|msg| ServerError::Config(format!("{ENV_STORAGE_BACKEND}: {msg}")))?;
+    }
+    if let Some(ws_dir) = lookup(ENV_WORKSPACE_DIR) {
+        cfg.workspace.dir = PathBuf::from(ws_dir.trim());
+    }
+    if let Some(level) = lookup(ENV_LOG) {
+        level.trim().clone_into(&mut cfg.logging.level);
+    }
+    if let Some(fmt) = lookup(ENV_LOG_FORMAT) {
+        cfg.logging.format = LogFormat::parse(&fmt)
+            .map_err(|msg| ServerError::Config(format!("{ENV_LOG_FORMAT}: {msg}")))?;
+    }
+    if let Some(enabled) = lookup(ENV_LOG_FILE_ENABLED) {
+        cfg.logging.file.enabled = parse_env_bool(ENV_LOG_FILE_ENABLED, &enabled)?;
     }
     if let Some(model) = lookup(ENV_DEFAULT_MODEL) {
         model.trim().clone_into(&mut cfg.kernel.default_model);

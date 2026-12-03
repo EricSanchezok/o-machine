@@ -8,7 +8,9 @@ pub mod config;
 pub mod identity;
 pub mod init;
 pub mod serve;
+pub mod theme;
 pub mod ui;
+mod wizard;
 
 use std::path::PathBuf;
 
@@ -19,6 +21,7 @@ use crate::cli::identity::{IdentityCommand, run_identity};
 use crate::cli::init::{InitArgs, run_init};
 use crate::cli::serve::{ServeArgs, run_serve};
 use crate::error::Result;
+use crate::logging::init_cli_logging;
 
 /// Top-level `o-machine-server` command-line parser.
 #[derive(Debug, Parser)]
@@ -36,7 +39,7 @@ pub struct Cli {
 /// Top-level subcommands grouped symmetrically by operational domain.
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Initialize a new cryptographic `MachineId`, `0600 signing.key`, starter `config.toml`, and offline Recovery Key.
+    /// Initialize partitioned layout, `0600 identity/signing.key`, starter `config.toml`, and Recovery Key.
     Init(InitArgs),
     /// Run the headless O-Machine HTTP/WebSocket daemon until `SIGINT` or `SIGTERM`.
     Serve(ServeArgs),
@@ -63,10 +66,19 @@ pub async fn run() -> Result<()> {
 /// Dispatches a parsed [`Command`] (shared by [`run`] and CLI tests).
 pub async fn dispatch(cmd: Command) -> Result<()> {
     match cmd {
-        Command::Init(args) => run_init(args),
         Command::Serve(args) => run_serve(args).await,
-        Command::Config { command } => run_config(command),
-        Command::Identity { command } => run_identity(command),
+        Command::Init(args) => {
+            init_cli_logging();
+            run_init(args)
+        }
+        Command::Config { command } => {
+            init_cli_logging();
+            run_config(command)
+        }
+        Command::Identity { command } => {
+            init_cli_logging();
+            run_identity(command)
+        }
     }
 }
 

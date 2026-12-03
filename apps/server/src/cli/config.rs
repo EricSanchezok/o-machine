@@ -10,14 +10,15 @@ use clap::{Args, Subcommand, ValueEnum};
 
 use crate::assembly::run_preflight;
 use crate::cli::default_data_dir;
-use crate::cli::ui::print_preflight_warnings;
+use crate::cli::ui::{print_preflight_warnings, print_validation_card};
 use crate::config::{CONFIG_FILE_NAME, CliConfigOverrides, DaemonConfig};
 use crate::error::Result;
+use crate::layout::ServerLayout;
 
 /// Subcommands under `o-machine-server config`.
 #[derive(Debug, Subcommand)]
 pub enum ConfigCommand {
-    /// Load, merge (`OMACHINE_*` env), and validate `config.toml` plus startup preflight checks.
+    /// Load, merge (`OMACHINE_*` env), and validate `config.toml`, layout isolation, and preflight checks.
     Validate(ConfigPathArgs),
     /// Print the effective resolved configuration with all literal secrets redacted.
     Show(ConfigShowArgs),
@@ -67,15 +68,9 @@ pub(super) fn run_config(cmd: ConfigCommand) -> Result<()> {
                 &default_path,
                 &CliConfigOverrides::default(),
             )?;
+            let layout = ServerLayout::from_config(&args.data_dir, &cfg)?;
             let report = run_preflight(&cfg)?;
-            println!(
-                "Configuration is valid (schema_version={}, bind={}, storage={}, providers={}, routes={}).",
-                cfg.schema_version,
-                cfg.server.bind,
-                report.storage_backend,
-                report.configured_providers,
-                report.route_aliases
-            );
+            print_validation_card(&cfg, &layout, &report);
             print_preflight_warnings(&report);
             Ok(())
         }

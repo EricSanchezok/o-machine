@@ -20,6 +20,7 @@ use zeroize::Zeroize;
 
 use crate::error::{Result, ServerError};
 use crate::fs_atomic::{ensure_secure_dir, write_json_atomic, write_secret_0600_atomic};
+use crate::layout::ServerLayout;
 
 /// Filename of the `0600`-protected Ed25519 online signing private key.
 pub const SIGNING_KEY_FILE: &str = "signing.key";
@@ -62,29 +63,35 @@ pub struct RotatedKeystore {
     pub recovery_key: RecoveryKey,
 }
 
-/// Domain handle encapsulating all cryptographic identity files inside a server `data_dir`.
+/// Domain handle encapsulating all cryptographic identity files inside an isolated `identity/` directory.
 #[derive(Debug, Clone)]
 pub struct Keystore {
-    data_dir: PathBuf,
+    identity_dir: PathBuf,
 }
 
 impl Keystore {
-    /// Creates a [`Keystore`] handle rooted at `data_dir`.
+    /// Creates a [`Keystore`] handle rooted directly at `identity_dir`.
     #[must_use]
-    pub fn new(data_dir: impl Into<PathBuf>) -> Self {
+    pub fn new(identity_dir: impl Into<PathBuf>) -> Self {
         Self {
-            data_dir: data_dir.into(),
+            identity_dir: identity_dir.into(),
         }
     }
 
-    /// Returns the root directory backing this keystore.
-    #[inline]
+    /// Creates a [`Keystore`] handle pointing at [`ServerLayout::identity_dir`] (`<root>/identity`).
     #[must_use]
-    pub fn data_dir(&self) -> &Path {
-        &self.data_dir
+    pub fn from_layout(layout: &ServerLayout) -> Self {
+        Self::new(layout.identity_dir().to_path_buf())
     }
 
-    /// Returns `true` when all three identity keystore files exist under `data_dir`.
+    /// Returns the isolated `identity/` directory backing this keystore.
+    #[inline]
+    #[must_use]
+    pub fn identity_dir(&self) -> &Path {
+        &self.identity_dir
+    }
+
+    /// Returns `true` when all three identity keystore files exist under `identity_dir`.
     #[must_use]
     pub fn is_initialized(&self) -> bool {
         self.signing_key_path().exists()
@@ -105,10 +112,10 @@ impl Keystore {
         if !force && self.is_initialized() {
             return Err(ServerError::Keystore(format!(
                 "identity keystore already exists at '{}' (pass --force to re-initialize)",
-                self.data_dir.display()
+                self.identity_dir.display()
             )));
         }
-        ensure_secure_dir(&self.data_dir)?;
+        ensure_secure_dir(&self.identity_dir)?;
 
         let generated = generate_identity(
             now_ms,
@@ -234,15 +241,15 @@ impl Keystore {
     }
 
     fn signing_key_path(&self) -> PathBuf {
-        self.data_dir.join(SIGNING_KEY_FILE)
+        self.identity_dir.join(SIGNING_KEY_FILE)
     }
 
     fn identity_log_path(&self) -> PathBuf {
-        self.data_dir.join(IDENTITY_LOG_FILE)
+        self.identity_dir.join(IDENTITY_LOG_FILE)
     }
 
     fn identity_profile_path(&self) -> PathBuf {
-        self.data_dir.join(IDENTITY_PROFILE_FILE)
+        self.identity_dir.join(IDENTITY_PROFILE_FILE)
     }
 }
 

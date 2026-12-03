@@ -6,14 +6,17 @@
 //!
 //! Every configuration structure enforces `#[serde(deny_unknown_fields)]` so typos or obsolete
 //! keys fail fast instead of being silently ignored. Identity metadata (`display_name`, `handle`,
-//! `endpoints`) is intentionally excluded from `config.toml` because `identity_profile.json` is
-//! its single cryptographic source of truth.
+//! `endpoints`) is intentionally excluded from `config.toml` because `identity/identity_profile.json`
+//! is its single cryptographic source of truth.
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::PathBuf;
 
 use oracle::WireProtocol;
 use serde::{Deserialize, Serialize};
+
+use crate::layout::WORKSPACE_DIR_NAME;
 
 /// Supported `config.toml` schema version.
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
@@ -31,6 +34,12 @@ pub struct DaemonConfig {
     /// Persistence backend selection (`[storage]`).
     #[serde(default)]
     pub storage: StorageSection,
+    /// Cloud agent sandbox workspace location (`[workspace]`).
+    #[serde(default)]
+    pub workspace: WorkspaceSection,
+    /// Unified diagnostic logging & rolling file rotation (`[logging]`).
+    #[serde(default)]
+    pub logging: LoggingSection,
     /// Microkernel model routing defaults and execution guardrails (`[kernel]`).
     #[serde(default)]
     pub kernel: KernelSection,
@@ -45,6 +54,8 @@ impl Default for DaemonConfig {
             schema_version: CONFIG_SCHEMA_VERSION,
             server: ServerSection::default(),
             storage: StorageSection::default(),
+            workspace: WorkspaceSection::default(),
+            logging: LoggingSection::default(),
             kernel: KernelSection::default(),
             oracle: OracleSection::default(),
         }
@@ -97,7 +108,7 @@ impl Default for ServerSection {
 #[serde(tag = "backend", rename_all = "snake_case", deny_unknown_fields)]
 pub enum StorageSection {
     /// Volatile in-memory backend: events, bots, tokens, pairings, and blobs live in RAM and reset
-    /// on restart while identity files and `config.toml` remain persisted on disk.
+    /// on restart while `identity/` and `config.toml` remain persisted on disk.
     InMemory {},
 }
 
@@ -133,6 +144,132 @@ impl StorageSection {
             other => Err(format!(
                 "unsupported storage backend '{other}' (currently available: in_memory)"
             )),
+        }
+    }
+}
+
+/// `[workspace]` section configuring the sandboxed cloud agent working directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceSection {
+    /// Relative (under `<data-dir>`) or absolute workspace directory path (`"workspace"` default).
+    #[serde(default = "default_workspace_dir")]
+    pub dir: PathBuf,
+}
+
+impl Default for WorkspaceSection {
+    fn default() -> Self {
+        Self {
+            dir: default_workspace_dir(),
+        }
+    }
+}
+
+/// Diagnostic log rendering style for `stderr` and optional rolling files.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogFormat {
+    /// Human-readable formatted logs (default; auto-colorized on interactive TTYs).
+    #[default]
+    Pretty,
+    /// Concise single-line key-value logs.
+    Compact,
+    /// Structured NDJSON logs ideal for Docker, Loki, Datadog, or ELK pipelines.
+    Json,
+}
+
+impl LogFormat {
+    /// Canonical `snake_case` format name.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pretty => "pretty",
+            Self::Compact => "compact",
+            Self::Json => "json",
+        }
+    }
+
+    /// Parses a canonical format string (`pretty`, `compact`, or `json`).
+    pub fn parse(raw: &str) -> std::result::Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "pretty" => Ok(Self::Pretty),
+            "compact" => Ok(Self::Compact),
+            "json" => Ok(Self::Json),
+            other => Err(format!(
+                "invalid log format '{other}' (expected pretty, compact, or json)"
+            )),
+        }
+    }
+}
+
+/// Time-based rotation cadence for optional rolling file logs.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogRotation {
+    /// Rotate once per UTC calendar day (`o-machine-server.YYYY-MM-DD.log`).
+    #[default]
+    Daily,
+    /// Rotate once per UTC hour (`o-machine-server.YYYY-MM-DD-HH.log`).
+    Hourly,
+    /// Single file without time-based rotation (use external `logrotate`).
+    Never,
+}
+
+/// `[logging.file]` sub-section configuring optional non-blocking rolling file output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileLoggingSection {
+    /// Enable non-blocking rolling log files under `<data-dir>/logs` (`false` default for 12-factor containers).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Optional custom directory override (defaults to `<data-dir>/logs` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<PathBuf>,
+    /// Filename prefix before date/extension (`"o-machine-server"` default).
+    #[serde(default = "default_log_file_prefix")]
+    pub file_prefix: String,
+    /// Rotation interval (`"daily"` default).
+    #[serde(default)]
+    pub rotation: LogRotation,
+    /// Maximum number of rotated log files retained on disk (`14` default; older files auto-pruned).
+    #[serde(default = "default_log_max_files")]
+    pub max_files: usize,
+}
+
+impl Default for FileLoggingSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            dir: None,
+            file_prefix: default_log_file_prefix(),
+            rotation: LogRotation::Daily,
+            max_files: default_log_max_files(),
+        }
+    }
+}
+
+/// `[logging]` section controlling the unified daemon `tracing` subscriber in `logging.rs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoggingSection {
+    /// `EnvFilter` directive (e.g. `"info"`, `"debug"`, `"o_machine_server=debug,gateway=info"`).
+    #[serde(default = "default_log_level")]
+    pub level: String,
+    /// Output format (`"pretty"`, `"compact"`, or `"json"`).
+    #[serde(default)]
+    pub format: LogFormat,
+    /// Optional non-blocking rolling file output configuration.
+    #[serde(default)]
+    pub file: FileLoggingSection,
+}
+
+impl Default for LoggingSection {
+    fn default() -> Self {
+        Self {
+            level: default_log_level(),
+            format: LogFormat::Pretty,
+            file: FileLoggingSection::default(),
         }
     }
 }
@@ -249,6 +386,22 @@ const fn default_schema_version() -> u32 {
 
 fn default_bind() -> String {
     "127.0.0.1:8080".to_owned()
+}
+
+fn default_workspace_dir() -> PathBuf {
+    PathBuf::from(WORKSPACE_DIR_NAME)
+}
+
+fn default_log_level() -> String {
+    "info".to_owned()
+}
+
+fn default_log_file_prefix() -> String {
+    "o-machine-server".to_owned()
+}
+
+const fn default_log_max_files() -> usize {
+    14
 }
 
 fn default_model_name() -> String {

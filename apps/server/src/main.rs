@@ -6,19 +6,13 @@
 
 use std::process::ExitCode;
 
-use tracing_subscriber::EnvFilter;
+use o_machine_server::cli::theme::{ColorMode, error_badge};
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    init_tracing();
     if let Err(err) = o_machine_server::cli::run().await {
-        eprintln!("error: {err}");
+        eprintln!("{}", error_badge(&err.to_string(), ColorMode::detect()));
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
-}
-
-fn init_tracing() {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 }

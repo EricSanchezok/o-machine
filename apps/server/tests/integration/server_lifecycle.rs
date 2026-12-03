@@ -19,7 +19,7 @@ use kernel::{CancelToken, SystemClock};
 use o_machine_server::cli::ui::render_terminal_qr;
 use o_machine_server::{
     BootstrapPairingPolicy, DaemonConfig, DaemonStartOptions, Keystore, SIGNING_KEY_FILE,
-    ServerDaemon,
+    ServerDaemon, ServerLayout,
 };
 use proto::SourceId;
 use proto::event::{AssistantTurn, Part};
@@ -103,7 +103,8 @@ fn keystore_enforces_0600_permissions_on_signing_key() -> TestResult {
     use std::os::unix::fs::PermissionsExt as _;
 
     let tmp = TempDir::new("perms")?;
-    let keystore = Keystore::new(&tmp.0);
+    let layout = ServerLayout::new(&tmp.0);
+    let keystore = Keystore::from_layout(&layout);
     let now = SystemClock::new().now_ms();
     let _ = keystore.init(
         now,
@@ -113,9 +114,12 @@ fn keystore_enforces_0600_permissions_on_signing_key() -> TestResult {
         false,
     )?;
 
-    let key_path = tmp.0.join(SIGNING_KEY_FILE);
+    let key_path = layout.identity_dir().join(SIGNING_KEY_FILE);
     let mode = fs::metadata(&key_path)?.permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600, "signing.key must be created with 0600");
+    assert_eq!(
+        mode, 0o600,
+        "identity/signing.key must be created with 0600"
+    );
 
     // Widening permissions to 0644 causes `Keystore::load` to refuse booting!
     fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644))?;
@@ -147,6 +151,9 @@ async fn server_closed_loop_bootstrap_device_a_to_b_profile_update_and_offline_r
 
     assert_eq!(daemon.preflight().storage_backend, "in_memory");
     assert!(daemon.preflight().storage_volatile);
+    assert!(daemon.layout().identity_dir().is_dir());
+    assert!(daemon.layout().storage_dir().is_dir());
+    assert!(daemon.layout().workspace_dir().is_dir());
 
     let original_id = daemon.machine_id().clone();
     let recovery_key = daemon
@@ -199,8 +206,8 @@ async fn server_closed_loop_bootstrap_device_a_to_b_profile_update_and_offline_r
     daemon.shutdown().await?;
 
     // 5. Offline Recovery Key rotation preserves exact MachineId while superseding hot key (`seq = 1`)!
-    let rotated =
-        Keystore::new(&tmp.0).rotate_offline(&recovery_key, SystemClock::new().now_ms())?;
+    let rotated = Keystore::from_layout(&ServerLayout::new(&tmp.0))
+        .rotate_offline(&recovery_key, SystemClock::new().now_ms())?;
     assert_eq!(rotated.log.machine_id, original_id);
     assert_eq!(rotated.log.events.len(), 2);
 

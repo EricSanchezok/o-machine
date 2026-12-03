@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use o_machine_server::cli::init::{InitParams, execute_init};
 use o_machine_server::cli::ui::render_terminal_qr;
 use o_machine_server::{
-    CONFIG_FILE_NAME, DaemonConfig, IDENTITY_PROFILE_FILE, Keystore, StorageSection,
+    CONFIG_FILE_NAME, DaemonConfig, IDENTITY_PROFILE_FILE, Keystore, LogFormat, ServerLayout,
+    StorageSection, WORKSPACE_DIR_NAME,
 };
 use proto::identity::{FieldPatch, IdentityProfilePatch};
 
@@ -48,7 +49,8 @@ fn terminal_qr_renders_non_empty_unicode_matrix() -> TestResult {
 #[test]
 fn keystore_load_public_rejects_tampered_profile_and_offline_update_resigns() -> TestResult {
     let tmp = TempDir::new("keystore");
-    let keystore = Keystore::new(&tmp.0);
+    let layout = ServerLayout::new(&tmp.0);
+    let keystore = Keystore::from_layout(&layout);
     let (_loaded, _recovery) = keystore.init(
         1_700_000_000_000,
         Some("Original".into()),
@@ -57,7 +59,6 @@ fn keystore_load_public_rejects_tampered_profile_and_offline_update_resigns() ->
         false,
     )?;
 
-    // Offline signed profile update increments version and re-verifies cleanly.
     let updated = keystore.update_profile_offline(
         &IdentityProfilePatch {
             display_name: FieldPatch::Set("Updated Studio".into()),
@@ -76,8 +77,7 @@ fn keystore_load_public_rejects_tampered_profile_and_offline_update_resigns() ->
     let (_log, verified) = keystore.load_public()?;
     assert_eq!(verified.profile.version, 2);
 
-    // Tampering with identity_profile.json without signing must fail strict verification.
-    let profile_path = tmp.0.join(IDENTITY_PROFILE_FILE);
+    let profile_path = layout.identity_dir().join(IDENTITY_PROFILE_FILE);
     let raw = fs::read_to_string(&profile_path)?;
     let tampered = raw.replace("Updated Studio", "Impostor");
     assert_ne!(raw, tampered);
@@ -94,7 +94,7 @@ fn keystore_load_public_rejects_tampered_profile_and_offline_update_resigns() ->
 }
 
 #[test]
-fn execute_init_writes_clean_starter_config_without_identity_section() -> TestResult {
+fn execute_init_creates_partitioned_layout_and_starter_config() -> TestResult {
     let tmp = TempDir::new("init");
     let config_path = tmp.0.join(CONFIG_FILE_NAME);
     let init = execute_init(
@@ -103,6 +103,9 @@ fn execute_init_writes_clean_starter_config_without_identity_section() -> TestRe
             config_path: config_path.clone(),
             bind: "127.0.0.1:8088".to_owned(),
             storage: StorageSection::InMemory {},
+            workspace_dir: PathBuf::from(WORKSPACE_DIR_NAME),
+            log_format: LogFormat::Json,
+            log_file_enabled: true,
             default_model: "smart".to_owned(),
             display_name: Some("Eric's Core".to_owned()),
             handle: Some("eric.dev".to_owned()),
@@ -112,6 +115,10 @@ fn execute_init_writes_clean_starter_config_without_identity_section() -> TestRe
         1_700_000_000_000,
     )?;
     assert!(init.config_written);
+    assert!(init.layout.identity_dir().is_dir());
+    assert!(init.layout.storage_dir().is_dir());
+    assert!(init.layout.logs_dir().is_dir());
+    assert!(init.layout.workspace_dir().is_dir());
 
     let raw_cfg = fs::read_to_string(&config_path)?;
     assert!(
@@ -120,13 +127,17 @@ fn execute_init_writes_clean_starter_config_without_identity_section() -> TestRe
     );
     assert!(raw_cfg.contains("schema_version = 1"));
     assert!(raw_cfg.contains("backend = \"in_memory\""));
+    assert!(raw_cfg.contains("[workspace]"));
+    assert!(raw_cfg.contains("[logging]"));
 
     let reloaded = DaemonConfig::load_from_file(&config_path)?;
     reloaded.validate()?;
     assert_eq!(reloaded.server.bind, "127.0.0.1:8088");
+    assert_eq!(reloaded.logging.format, LogFormat::Json);
+    assert!(reloaded.logging.file.enabled);
     assert_eq!(reloaded.kernel.default_model, "smart");
 
-    let (log, profile) = Keystore::new(&tmp.0).load_public()?;
+    let (log, profile) = Keystore::from_layout(&init.layout).load_public()?;
     assert_eq!(log.machine_id, init.machine_id);
     assert_eq!(profile.profile.display_name.as_deref(), Some("Eric's Core"));
     assert_eq!(profile.profile.handle.as_deref(), Some("eric.dev"));

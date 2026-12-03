@@ -8,7 +8,7 @@
 //! - **`config.toml` is strictly operator-owned**: `o-machine-server` writes a starter file only
 //!   during `init` and never silently rewrites an existing operator `config.toml` at runtime.
 //! - **Identity metadata (`display_name`, `handle`, `endpoints`) lives exclusively in
-//!   `identity_profile.json`** (signed by `0600 signing.key`), never in `config.toml`.
+//!   `identity/identity_profile.json`** (signed by `0600 identity/signing.key`), never in `config.toml`.
 //! - **Live runtime overrides** applied through Control Plane (`config.patch`, `slot.put`) take
 //!   effect immediately in `Kernel::LiveConfig` without mutating `config.toml`.
 
@@ -17,7 +17,7 @@ pub mod schema;
 pub mod validate;
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::config::env::{apply_env_overrides_from, apply_process_env_overrides};
 use crate::config::schema::redacted_secret_label;
@@ -26,11 +26,13 @@ use crate::fs_atomic::write_bytes_atomic;
 
 pub use env::{
     ENV_ADVERTISED_ENDPOINTS, ENV_BIND, ENV_BOT_MODEL, ENV_DEFAULT_MODEL, ENV_DISCOVER_FROM_ENV,
-    ENV_STORAGE_BACKEND, ENV_UTILITY_MODEL, expand_env_placeholder, expand_env_placeholder_with,
+    ENV_LOG, ENV_LOG_FILE_ENABLED, ENV_LOG_FORMAT, ENV_STORAGE_BACKEND, ENV_UTILITY_MODEL,
+    ENV_WORKSPACE_DIR, expand_env_placeholder, expand_env_placeholder_with,
 };
 pub use schema::{
-    CONFIG_SCHEMA_VERSION, DaemonConfig, KernelSection, OracleSection, ProviderEntry, RouteEntry,
-    ServerSection, StorageSection,
+    CONFIG_SCHEMA_VERSION, DaemonConfig, FileLoggingSection, KernelSection, LogFormat, LogRotation,
+    LoggingSection, OracleSection, ProviderEntry, RouteEntry, ServerSection, StorageSection,
+    WorkspaceSection,
 };
 
 /// Default configuration filename inside `<data-dir>`.
@@ -38,7 +40,7 @@ pub const CONFIG_FILE_NAME: &str = "config.toml";
 
 const STARTER_HEADER: &str = "\
 # O-Machine Server configuration (operator-owned; never mutated by the running daemon).\n\
-# Identity profile fields (display_name, handle, endpoints) live exclusively in identity_profile.json.\n\
+# Identity profile fields (display_name, handle, endpoints) live exclusively in identity/identity_profile.json.\n\
 # Prefer \"${ENV_VAR}\" placeholders for provider API keys instead of plaintext secrets.\n\n";
 
 /// Highest-precedence CLI flag overrides merged after `config.toml` and `OMACHINE_*` env vars.
@@ -48,6 +50,12 @@ pub struct CliConfigOverrides {
     pub bind: Option<String>,
     /// Override `[storage]` backend selection.
     pub storage: Option<StorageSection>,
+    /// Override `[workspace].dir`.
+    pub workspace_dir: Option<PathBuf>,
+    /// Override `[logging].format`.
+    pub log_format: Option<LogFormat>,
+    /// Override `[logging.file].enabled`.
+    pub log_file_enabled: Option<bool>,
 }
 
 impl DaemonConfig {
@@ -112,6 +120,15 @@ impl DaemonConfig {
         }
         if let Some(storage) = &cli.storage {
             self.storage = storage.clone();
+        }
+        if let Some(ws) = &cli.workspace_dir {
+            self.workspace.dir.clone_from(ws);
+        }
+        if let Some(fmt) = cli.log_format {
+            self.logging.format = fmt;
+        }
+        if let Some(enabled) = cli.log_file_enabled {
+            self.logging.file.enabled = enabled;
         }
     }
 
