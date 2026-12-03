@@ -10,12 +10,14 @@
 use std::sync::Arc;
 
 use kernel::capability::{Caller, CapabilityGroupMeta};
-use kernel::store::{BotAnchor, BotQuery, BotRecord, BotStatus, BotStore, EventStore, Timeline};
+use kernel::store::{
+    BlobStore, BotAnchor, BotQuery, BotRecord, BotStatus, BotStore, EventStore, Timeline,
+};
 use kernel::telemetry::{Telemetry, Usage, UsageSummary};
 use kernel::{KernelError, OracleErrorKind};
-use proto::BotId;
 use proto::capability::{CapabilityExposure, CapabilitySpec, InterruptPolicy};
-use proto::event::{EventKind, Part, Priority};
+use proto::event::{BlobData, EventKind, Part, Priority};
+use proto::{BlobId, BotId};
 use serde_json::json;
 use tokio::sync::Notify;
 
@@ -60,7 +62,7 @@ async fn spawn_talk_explicit_report_and_send_keep_three_timelines_disjoint() -> 
                 "name": "sql-bot",
                 "role": "Database analyst",
                 "instructions": "Count rows accurately.",
-                "message": "Count active users and report back."
+                "parts": [{ "type": "text", "text": "Count active users and report back." }]
             }),
         )),
     );
@@ -85,7 +87,10 @@ async fn spawn_talk_explicit_report_and_send_keep_three_timelines_disjoint() -> 
         ScriptedStep::turn(call_turn(
             "t1",
             "talk",
-            json!({ "to": "foreground", "message": "Active users = 42" }),
+            json!({
+                "to": "foreground",
+                "parts": [{ "type": "text", "text": "Active users = 42" }]
+            }),
         )),
     );
     h.oracle
@@ -168,7 +173,10 @@ async fn mid_flight_talk_uses_user_role_peer_talk_avoids_echo_and_enforces_hops(
             turn: call_turn(
                 "peer_1",
                 "talk",
-                json!({ "to": target_b, "message": "please review draft v1" }),
+                json!({
+                    "to": target_b,
+                    "parts": [{ "type": "text", "text": "please review draft v1" }]
+                }),
             ),
         },
     );
@@ -185,7 +193,7 @@ async fn mid_flight_talk_uses_user_role_peer_talk_avoids_echo_and_enforces_hops(
         .talk(
             &Caller::Foreground,
             &bot_a.id,
-            "start planning".to_owned(),
+            vec![Part::text("start planning")],
             Priority::Normal,
         )
         .await?;
@@ -195,7 +203,7 @@ async fn mid_flight_talk_uses_user_role_peer_talk_avoids_echo_and_enforces_hops(
         .talk(
             &Caller::Foreground,
             &bot_a.id,
-            "include security section".to_owned(),
+            vec![Part::text("include security section")],
             Priority::Normal,
         )
         .await?;
@@ -241,7 +249,7 @@ async fn mid_flight_talk_uses_user_role_peer_talk_avoids_echo_and_enforces_hops(
                 hop: 2,
             },
             &bot_b.id,
-            "loop".to_owned(),
+            vec![Part::text("loop")],
             Priority::Normal,
         )
         .await
@@ -300,7 +308,7 @@ async fn roster_prioritizes_running_soft_closes_archived_bots_and_recovers_crash
         .talk(
             &Caller::Foreground,
             &idle_bot.id,
-            "wake".to_owned(),
+            vec![Part::text("wake")],
             Priority::Normal,
         )
         .await
@@ -343,7 +351,7 @@ async fn talk_and_read_bot(
         .talk(
             &Caller::Foreground,
             bot_id,
-            message.to_owned(),
+            vec![Part::text(message)],
             Priority::Normal,
         )
         .await?;
@@ -378,7 +386,7 @@ async fn long_bot_response_distills_status_note_via_utility_model_and_falls_back
             "auditor".to_owned(),
             "Code auditor".to_owned(),
             None,
-            Some("Audit all modules".to_owned()),
+            Some(vec![Part::text("Audit all modules")]),
         )
         .await?;
     h.wait_until_bots_idle().await;
@@ -560,7 +568,7 @@ async fn utility_model_defaults_to_default_model_when_unconfigured() -> TestResu
             "fallback-bot".to_owned(),
             "Fallback test".to_owned(),
             None,
-            Some("Generate long report".to_owned()),
+            Some(vec![Part::text("Generate long report")]),
         )
         .await?;
     h.wait_until_bots_idle().await;
@@ -614,7 +622,7 @@ async fn talk_arriving_during_finalize_status_note_restarts_and_executes_instead
             "restart-bot".to_owned(),
             "Finalize race verifier".to_owned(),
             None,
-            Some("Run 1 task".to_owned()),
+            Some(vec![Part::text("Run 1 task")]),
         )
         .await?;
 
@@ -625,7 +633,7 @@ async fn talk_arriving_during_finalize_status_note_restarts_and_executes_instead
         .talk(
             &Caller::Foreground,
             &worker.id,
-            "Run 2 follow-up task".to_owned(),
+            vec![Part::text("Run 2 follow-up task")],
             Priority::Normal,
         )
         .await?;
@@ -684,7 +692,7 @@ async fn talk_arriving_after_stop_mints_fresh_turn_abort_and_executes() -> TestR
             "stop-restart-bot".to_owned(),
             "Stop race verifier".to_owned(),
             None,
-            Some("Long run 1".to_owned()),
+            Some(vec![Part::text("Long run 1")]),
         )
         .await?;
 
@@ -698,7 +706,7 @@ async fn talk_arriving_after_stop_mints_fresh_turn_abort_and_executes() -> TestR
         .talk(
             &Caller::Foreground,
             &worker.id,
-            "Fresh task after stop".to_owned(),
+            vec![Part::text("Fresh task after stop")],
             Priority::Normal,
         )
         .await?;
@@ -744,7 +752,7 @@ async fn stop_while_queued_on_semaphore_persists_envelope_and_stays_cancelled() 
             "occupier".to_owned(),
             "Holds sole semaphore permit".to_owned(),
             None,
-            Some("Occupy permit".to_owned()),
+            Some(vec![Part::text("Occupy permit")]),
         )
         .await?;
     b1_started.notified().await;
@@ -756,7 +764,7 @@ async fn stop_while_queued_on_semaphore_persists_envelope_and_stays_cancelled() 
             "queued-bot".to_owned(),
             "Queued behind permit".to_owned(),
             None,
-            Some("Queued work to cancel".to_owned()),
+            Some(vec![Part::text("Queued work to cancel")]),
         )
         .await?;
     assert!(h.kernel.bots().stop(&bot2.id).await?);
@@ -783,5 +791,160 @@ async fn stop_while_queued_on_semaphore_persists_envelope_and_stays_cancelled() 
         &bot2_events[0].kind,
         EventKind::User { parts } if concat_parts_text(parts).contains("Queued work to cancel")
     ));
+    Ok(())
+}
+
+fn has_user_blob(items: &[EventKind], target: &BlobId) -> bool {
+    items.iter().any(|item| {
+        matches!(
+            item,
+            EventKind::User { parts }
+                if parts.iter().any(|p| matches!(p, Part::Blob { id, .. } if id == target))
+        )
+    })
+}
+
+fn script_multimodal_pdf_and_chart_flow(
+    h: &TestHarness,
+    pdf_id: &BlobId,
+    chart_id: &BlobId,
+) -> Arc<Notify> {
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(call_turn(
+            "sp_mm",
+            "spawn",
+            json!({
+                "name": "pdf-analyst",
+                "role": "PDF & chart analyst",
+                "parts": [
+                    { "type": "text", "text": "Summarize this PDF and render chart" },
+                    { "type": "blob", "id": pdf_id, "mime": "application/pdf", "name": "q4.pdf" }
+                ]
+            }),
+        )),
+    );
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("delegated")));
+
+    let bot_release = Arc::new(Notify::new());
+    h.oracle.push_step(
+        "bot",
+        ScriptedStep::Gated {
+            started: None,
+            release: Arc::clone(&bot_release),
+            turn: call_turn(
+                "tk_mm",
+                "talk",
+                json!({
+                    "to": "foreground",
+                    "parts": [
+                        { "type": "text", "text": "Chart attached for review" },
+                        { "type": "blob", "id": chart_id, "mime": "image/png", "name": "chart.png" }
+                    ]
+                }),
+            ),
+        },
+    );
+    h.oracle
+        .push_step("bot", ScriptedStep::turn(text_turn("reported chart")));
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(call_turn(
+            "bad_send",
+            "send",
+            json!({ "target": "cli:mm", "parts": [{ "type": "text", "text": "   " }] }),
+        )),
+    );
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(text_turn("reviewed chart")),
+    );
+    bot_release
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multimodal_talk_and_spawn_propagate_blobs_and_pin_on_foreground_report() -> TestResult {
+    let mut cfg = TestHarness::default_config();
+    cfg.ephemeral_blob_ttl = std::time::Duration::from_secs(60);
+    let h = TestHarness::with_config(cfg);
+
+    let pdf_id = h
+        .blobs
+        .put(BlobData::new(
+            "application/pdf",
+            Some("q4.pdf".to_owned()),
+            b"%PDF-1.7 mock".as_slice(),
+        ))
+        .await?;
+    let chart_id = h
+        .blobs
+        .put(BlobData::new(
+            "image/png",
+            Some("chart.png".to_owned()),
+            b"\x89PNG mock".as_slice(),
+        ))
+        .await?;
+
+    // Blank-only parts are rejected uniformly on `spawn`, `talk`, and `send`.
+    let blank_spawn = h
+        .kernel
+        .bots()
+        .spawn(
+            "blank".to_owned(),
+            "Validator".to_owned(),
+            None,
+            Some(vec![Part::text("   ")]),
+        )
+        .await
+        .err()
+        .ok_or("expected blank spawn parts rejection")?;
+    assert_eq!(blank_spawn.code(), "invalid_argument");
+
+    let (session, _rx) = h.connect_channel("cli:mm", "cli", "tok-mm")?;
+    send_text_frame(&h, &session, "mm-1", "analyze q4.pdf").await?;
+    let bot_release = script_multimodal_pdf_and_chart_flow(&h, &pdf_id, &chart_id);
+
+    h.kernel.step().await?;
+    let spawned_id = h.bots.list_roster(4).await?[0].id.clone();
+    let blank_talk = h
+        .kernel
+        .bots()
+        .talk(
+            &Caller::Foreground,
+            &spawned_id,
+            vec![Part::text("  ")],
+            Priority::Normal,
+        )
+        .await
+        .err()
+        .ok_or("expected blank talk parts rejection")?;
+    assert_eq!(blank_talk.code(), "invalid_argument");
+
+    bot_release.notify_one();
+    h.wait_until_bots_idle().await;
+    h.kernel.step().await?;
+
+    let reqs = h.oracle.recorded_requests();
+    let bot_req = reqs
+        .iter()
+        .find(|r| r.model == "bot")
+        .ok_or("missing bot req")?;
+    assert!(has_user_blob(&bot_req.items, &pdf_id));
+    let fg_turn2 = reqs
+        .iter()
+        .rev()
+        .find(|r| r.model == "foreground")
+        .ok_or("missing fg turn 2")?;
+    assert!(has_user_blob(&fg_turn2.items, &chart_id));
+    assert!(fg_turn2.items.iter().any(|item| matches!(
+        item,
+        EventKind::CapabilityResult { call_id, is_error: true, .. } if call_id == "bad_send"
+    )));
+
+    // `chart_id` reported to `Timeline::Foreground` was automatically pinned and survives TTL sweep!
+    h.clock.advance_ms(120_000);
+    let _ = h.kernel.sweep_expired_blobs().await?;
+    assert!(h.blobs.head(&chart_id).await.is_ok());
     Ok(())
 }

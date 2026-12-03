@@ -19,7 +19,7 @@ use crate::bot::BotPool;
 use crate::capability::{Caller, Capability, InvokeContext, ReadBlobCapability};
 use crate::error::{KernelError, Result};
 use crate::gateway::Gateway;
-use crate::runtime::{Envelope, PriorityInbox, prepend_attribution};
+use crate::runtime::{Envelope, PriorityInbox, prepend_attribution, validate_non_empty_parts};
 use crate::store::{BotCursor, BotQuery, BotStatus, EventStore, NewEvent, pin_event_blobs};
 
 /// Assembles all 7 `"kernel"` built-in `(CapabilityExposure, Arc<dyn Capability>)` pairs.
@@ -77,7 +77,7 @@ impl SpawnCapability {
         Self {
             spec: CapabilitySpec {
                 name: Self::NAME.to_owned(),
-                description: "Create a persistent specialist Bot with role and optional instructions/initial message".to_owned(),
+                description: "Create a persistent specialist Bot with role and optional instructions/initial multimodal parts".to_owned(),
                 params_schema: json!({
                     "type": "object",
                     "required": ["name", "role"],
@@ -85,7 +85,7 @@ impl SpawnCapability {
                         "name": { "type": "string", "description": "Short handle (e.g. 'mc-companion')" },
                         "role": { "type": "string", "description": "One-sentence responsibility summary" },
                         "instructions": { "type": "string", "description": "Detailed behavioral/domain system prompt" },
-                        "message": { "type": "string", "description": "Optional initial task message delivered immediately" }
+                        "parts": multimodal_parts_schema("Optional initial multimodal task parts delivered immediately")
                     }
                 }),
                 locks: Vec::new(),
@@ -109,12 +109,12 @@ impl Capability for SpawnCapability {
             .get("instructions")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let message = args
-            .get("message")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        let initial_parts = parse_optional_parts(&args)?;
 
-        let record = self.bots.spawn(name, role, instructions, message).await?;
+        let record = self
+            .bots
+            .spawn(name, role, instructions, initial_parts)
+            .await?;
         Ok(vec![Part::text(
             json!({
                 "bot_id": record.id,
@@ -239,42 +239,7 @@ impl SendCapability {
                                 { "type": "object" }
                             ]
                         },
-                        "parts": {
-                            "type": "array",
-                            "minItems": 1,
-                            "description": "Non-empty array of multimodal message Part objects",
-                            "items": {
-                                "oneOf": [
-                                    {
-                                        "type": "object",
-                                        "required": ["type", "text"],
-                                        "properties": {
-                                            "type": { "const": "text" },
-                                            "text": { "type": "string" }
-                                        }
-                                    },
-                                    {
-                                        "type": "object",
-                                        "required": ["type", "id", "mime"],
-                                        "properties": {
-                                            "type": { "const": "blob" },
-                                            "id": { "type": "string" },
-                                            "mime": { "type": "string" },
-                                            "name": { "type": "string" }
-                                        }
-                                    },
-                                    {
-                                        "type": "object",
-                                        "required": ["type", "kind", "payload"],
-                                        "properties": {
-                                            "type": { "const": "data" },
-                                            "kind": { "type": "string" },
-                                            "payload": {}
-                                        }
-                                    }
-                                ]
-                            }
-                        }
+                        "parts": multimodal_parts_schema("Non-empty array of multimodal message Part objects")
                     }
                 }),
                 locks: Vec::new(),
@@ -318,17 +283,7 @@ impl Capability for SendCapability {
             .ok_or_else(|| KernelError::InvalidArgument("missing field 'target'".to_owned()))?;
         let target = self.resolve_target(target_val)?;
 
-        let parts_val = args
-            .get("parts")
-            .cloned()
-            .ok_or_else(|| KernelError::InvalidArgument("missing field 'parts'".to_owned()))?;
-        let parts: Vec<Part> = serde_json::from_value(parts_val)
-            .map_err(|e| KernelError::InvalidArgument(format!("invalid 'parts': {e}")))?;
-        if parts.is_empty() {
-            return Err(KernelError::InvalidArgument(
-                "'parts' must not be empty".to_owned(),
-            ));
-        }
+        let parts = parse_required_parts(&args)?;
 
         let kind = EventKind::Assistant(AssistantTurn {
             parts,
@@ -374,14 +329,14 @@ impl TalkCapability {
             spec: CapabilitySpec {
                 name: Self::NAME.to_owned(),
                 description:
-                    "Send an asynchronous message to a Bot ('<bot_id>' or 'bot:<bot_id>') or to 'foreground'"
+                    "Send an asynchronous multimodal message to a Bot ('<bot_id>' or 'bot:<bot_id>') or to 'foreground'"
                         .to_owned(),
                 params_schema: json!({
                     "type": "object",
-                    "required": ["to", "message"],
+                    "required": ["to", "parts"],
                     "properties": {
                         "to": { "type": "string", "description": "'foreground' or target '<bot_id>'" },
-                        "message": { "type": "string" },
+                        "parts": multimodal_parts_schema("Non-empty array of multimodal message Part objects"),
                         "priority": { "type": "string", "enum": ["low", "normal", "high", "urgent"] }
                     }
                 }),
@@ -402,7 +357,7 @@ impl Capability for TalkCapability {
 
     async fn invoke(&self, args: Value, ctx: InvokeContext) -> Result<Vec<Part>> {
         let to = required_str(&args, "to")?;
-        let message = required_str(&args, "message")?.to_owned();
+        let parts = parse_required_parts(&args)?;
         let priority = match args.get("priority") {
             Some(Value::Null) | None => Priority::Normal,
             Some(v) => serde_json::from_value(v.clone())
@@ -415,18 +370,12 @@ impl Capability for TalkCapability {
                     "foreground cannot talk to 'foreground'".to_owned(),
                 ));
             };
-            let trimmed = message.trim();
-            if trimmed.is_empty() {
-                return Err(KernelError::InvalidArgument(
-                    "talk 'message' must not be empty".to_owned(),
-                ));
-            }
             let mut source = Source::new(SourceId::new(format!("bot:{id}"))?, "bot");
             source.meta.insert("bot_name".to_owned(), json!(name));
             let header = format!("[from: bot:{id} ({name})]");
             self.foreground_inbox.deliver(Envelope {
                 source: Some(source),
-                parts: prepend_attribution(&header, vec![Part::text(trimmed)]),
+                parts: prepend_attribution(&header, parts),
                 priority,
                 channel_event_id: None,
                 hop: 0,
@@ -439,7 +388,7 @@ impl Capability for TalkCapability {
 
         let bot_id = BotPool::parse_bot_id(to)?;
         self.bots
-            .talk(&ctx.caller, &bot_id, message, priority)
+            .talk(&ctx.caller, &bot_id, parts, priority)
             .await?;
         Ok(vec![Part::text(
             json!({ "to": bot_id, "status": "delivered", "priority": priority }).to_string(),
@@ -544,6 +493,68 @@ impl Capability for QueryBotsCapability {
         Ok(vec![Part::text(
             serde_json::to_string(&page).unwrap_or_else(|_| "{}".to_owned()),
         )])
+    }
+}
+
+fn multimodal_parts_schema(description: &str) -> Value {
+    json!({
+        "type": "array",
+        "minItems": 1,
+        "description": description,
+        "items": {
+            "oneOf": [
+                {
+                    "type": "object",
+                    "required": ["type", "text"],
+                    "properties": {
+                        "type": { "const": "text" },
+                        "text": { "type": "string" }
+                    }
+                },
+                {
+                    "type": "object",
+                    "required": ["type", "id", "mime"],
+                    "properties": {
+                        "type": { "const": "blob" },
+                        "id": { "type": "string" },
+                        "mime": { "type": "string" },
+                        "name": { "type": "string" }
+                    }
+                },
+                {
+                    "type": "object",
+                    "required": ["type", "kind", "payload"],
+                    "properties": {
+                        "type": { "const": "data" },
+                        "kind": { "type": "string" },
+                        "payload": {}
+                    }
+                }
+            ]
+        }
+    })
+}
+
+fn parse_required_parts(args: &Value) -> Result<Vec<Part>> {
+    let parts_val = args
+        .get("parts")
+        .cloned()
+        .ok_or_else(|| KernelError::InvalidArgument("missing field 'parts'".to_owned()))?;
+    let parts: Vec<Part> = serde_json::from_value(parts_val)
+        .map_err(|e| KernelError::InvalidArgument(format!("invalid 'parts': {e}")))?;
+    validate_non_empty_parts(&parts)?;
+    Ok(parts)
+}
+
+fn parse_optional_parts(args: &Value) -> Result<Option<Vec<Part>>> {
+    match args.get("parts") {
+        Some(Value::Null) | None => Ok(None),
+        Some(v) => {
+            let parts: Vec<Part> = serde_json::from_value(v.clone())
+                .map_err(|e| KernelError::InvalidArgument(format!("invalid 'parts': {e}")))?;
+            validate_non_empty_parts(&parts)?;
+            Ok(Some(parts))
+        }
     }
 }
 

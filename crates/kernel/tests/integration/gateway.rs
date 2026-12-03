@@ -211,6 +211,26 @@ async fn control_plane_rpcs_manage_bots_timelines_state_and_reject_unauthorized(
         Some(1)
     );
 
+    let bad_talk_legacy = ctl(
+        &h,
+        "tok-admin",
+        "bot.talk",
+        json!({ "bot_id": bot_id, "message": "legacy field rejected" }),
+    )
+    .await;
+    assert!(!bad_talk_legacy.ok);
+    assert_eq!(bad_talk_legacy.payload["code"], "invalid_argument");
+
+    let bad_talk_blank = ctl(
+        &h,
+        "tok-admin",
+        "bot.talk",
+        json!({ "bot_id": bot_id, "parts": [{ "type": "text", "text": "   " }] }),
+    )
+    .await;
+    assert!(!bad_talk_blank.ok);
+    assert_eq!(bad_talk_blank.payload["code"], "invalid_argument");
+
     let closed = ctl(&h, "tok-admin", "bot.close", json!({ "bot_id": bot_id })).await;
     assert!(closed.ok);
     assert_eq!(closed.payload["bot"]["status"], "closed");

@@ -15,7 +15,7 @@ use kernel::runtime::{ContextHook, DynamicInjector, HookTarget, HookView, Static
 use kernel::store::BlobStore;
 use kernel::telemetry::Telemetry;
 use proto::SourceId;
-use proto::event::{BlobData, EventKind};
+use proto::event::{BlobData, EventKind, Part};
 use proto::wire::ControlRequest;
 use serde_json::json;
 
@@ -229,7 +229,7 @@ async fn hot_reload_static_slots_and_runtime_config_apply_on_next_turn_without_r
             "hot-bot".to_owned(),
             "Hot reload checker".to_owned(),
             None,
-            Some("check live config".to_owned()),
+            Some(vec![Part::text("check live config")]),
         )
         .await?;
     h.wait_until_bots_idle().await;

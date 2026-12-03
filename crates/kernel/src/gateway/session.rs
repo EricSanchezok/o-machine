@@ -31,6 +31,7 @@ use crate::gateway::control::dispatch_control_op;
 use crate::oracle::Oracle;
 use crate::runtime::{
     Envelope, LiveConfig, PriorityInbox, format_source_header, prepend_attribution,
+    validate_non_empty_parts,
 };
 use crate::store::{
     AppendOutcome, BlobStore, EventStore, NewEvent, StateStore, Timeline, pin_event_blobs,
@@ -444,11 +445,7 @@ impl Gateway {
         parts: Vec<Part>,
         idempotency_key: Option<String>,
     ) -> Result<AppendOutcome> {
-        if parts.is_empty() {
-            return Err(KernelError::InvalidArgument(
-                "trigger 'parts' must not be empty".to_owned(),
-            ));
-        }
+        validate_non_empty_parts(&parts)?;
         if priority != Priority::Urgent && self.foreground_inbox.is_saturated() {
             return Err(KernelError::InboxSaturated {
                 max_depth: self.foreground_inbox.max_depth(),

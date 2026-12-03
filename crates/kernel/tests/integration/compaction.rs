@@ -215,7 +215,7 @@ async fn bot_step_compaction_reinserts_latest_user_anchor_and_handles_expired_bl
             "migrator".to_owned(),
             "Schema migrator".to_owned(),
             None,
-            Some("Execute migration v2 end-to-end".to_owned()),
+            Some(vec![Part::text("Execute migration v2 end-to-end")]),
         )
         .await?;
     h.wait_until_bots_idle().await;
@@ -253,7 +253,7 @@ async fn bot_step_compaction_reinserts_latest_user_anchor_and_handles_expired_bl
         .talk(
             &kernel::capability::Caller::Foreground,
             &spawned.id,
-            "Now vacuum database".to_owned(),
+            vec![Part::text("Now vacuum database")],
             Priority::Normal,
         )
         .await?;
@@ -352,7 +352,7 @@ async fn context_overflow_heals_via_same_model_emergency_compact_then_falls_back
             "emerg-compact".to_owned(),
             "Recovery worker".to_owned(),
             None,
-            Some("Run emergency compact task".to_owned()),
+            Some(vec![Part::text("Run emergency compact task")]),
         )
         .await?;
     h.wait_until_bots_idle().await;
@@ -396,7 +396,7 @@ async fn context_overflow_heals_via_same_model_emergency_compact_then_falls_back
             "emerg-trim".to_owned(),
             "Fallback trim worker".to_owned(),
             None,
-            Some("Run single-group trim task".to_owned()),
+            Some(vec![Part::text("Run single-group trim task")]),
         )
         .await?;
     h.wait_until_bots_idle().await;

@@ -517,6 +517,21 @@ async fn commit_and_append_item<H: TurnHost>(
     Ok(event)
 }
 
+/// Rejects empty `parts` slices or slices containing only blank whitespace text parts.
+pub(crate) fn validate_non_empty_parts(parts: &[Part]) -> Result<()> {
+    let has_content = parts.iter().any(|part| match part {
+        Part::Text { text } => !text.trim().is_empty(),
+        Part::Blob { .. } | Part::Data { .. } => true,
+    });
+    if has_content {
+        Ok(())
+    } else {
+        Err(KernelError::InvalidArgument(
+            "'parts' must contain at least one non-empty text, blob, or data part".to_owned(),
+        ))
+    }
+}
+
 /// Prepends an attribution header (`[from: ...]` or `[source: ...]`) on its own line so
 /// multiline Markdown blocks in `parts` retain valid line-leading syntax.
 pub(crate) fn prepend_attribution(header: &str, mut parts: Vec<Part>) -> Vec<Part> {

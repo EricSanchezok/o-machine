@@ -25,7 +25,7 @@ use crate::error::{KernelError, Result};
 use crate::oracle::{Context, GenerateRequest, InferCaller, InferDelta, ModelSpec, Oracle};
 use crate::runtime::{
     ContextHook, Envelope, LiveConfig, LiveConfigSnapshot, PriorityInbox, TurnDeps, TurnHost,
-    TurnOutcome, prepend_attribution, run_turn,
+    TurnOutcome, prepend_attribution, run_turn, validate_non_empty_parts,
 };
 use crate::store::{
     BlobStore, BotAnchor, BotPage, BotQuery, BotRecord, BotStatus, BotStore, BotSummary,
@@ -198,13 +198,13 @@ impl BotPool {
         self.bots.query(query).await
     }
 
-    /// Creates a new specialist `Bot` in `BotStore` and optionally delivers `initial_message`.
+    /// Creates a new specialist `Bot` in `BotStore` and optionally delivers `initial_parts`.
     pub async fn spawn(
         self: &Arc<Self>,
         name: String,
         role: String,
         instructions: Option<String>,
-        initial_message: Option<String>,
+        initial_parts: Option<Vec<Part>>,
     ) -> Result<BotRecord> {
         if self.shutdown.is_cancelled() {
             return Err(KernelError::ShuttingDown);
@@ -215,6 +215,9 @@ impl BotPool {
             return Err(KernelError::InvalidArgument(
                 "bot 'name' and 'role' must not be empty".to_owned(),
             ));
+        }
+        if let Some(parts) = initial_parts.as_deref() {
+            validate_non_empty_parts(parts)?;
         }
 
         let now = self.clock.now_ms();
@@ -241,11 +244,8 @@ impl BotPool {
         self.bots.create(&record).await?;
         self.refresh_roster().await?;
 
-        if let Some(msg) = initial_message
-            .map(|m| m.trim().to_owned())
-            .filter(|m| !m.is_empty())
-        {
-            self.talk(&Caller::Foreground, &id, msg, Priority::Normal)
+        if let Some(parts) = initial_parts {
+            self.talk(&Caller::Foreground, &id, parts, Priority::Normal)
                 .await?;
             return self
                 .bots
@@ -256,29 +256,24 @@ impl BotPool {
         Ok(record)
     }
 
-    /// Delivers a `talk` message (`0ms` non-blocking) to `bot_id`, waking it if `Idle` or queueing
-    /// into its live `PriorityInbox` if `Running`.
+    /// Delivers multimodal `talk` `parts` (`0ms` non-blocking) to `bot_id`, waking it if `Idle` or
+    /// queueing into its live `PriorityInbox` if `Running`.
     pub async fn talk(
         self: &Arc<Self>,
         caller: &Caller,
         bot_id: &BotId,
-        message: String,
+        parts: Vec<Part>,
         priority: Priority,
     ) -> Result<()> {
         if self.shutdown.is_cancelled() {
             return Err(KernelError::ShuttingDown);
         }
-        let trimmed = message.trim();
-        if trimmed.is_empty() {
-            return Err(KernelError::InvalidArgument(
-                "talk 'message' must not be empty".to_owned(),
-            ));
-        }
+        validate_non_empty_parts(&parts)?;
 
         let (sender_header, sender_source, next_hop) = self.validate_sender(caller, bot_id)?;
         let envelope = Envelope {
             source: Some(sender_source),
-            parts: prepend_attribution(&sender_header, vec![Part::text(trimmed)]),
+            parts: prepend_attribution(&sender_header, parts),
             priority,
             channel_event_id: None,
             hop: next_hop,

@@ -120,7 +120,7 @@ async fn stage1_exposure_isolates_tools_injects_claims_and_rejects_unauthorized_
             json!({
                 "name": "mc-bot",
                 "role": "Minecraft builder",
-                "message": "mine 1 block"
+                "parts": [{ "type": "text", "text": "mine 1 block" }]
             }),
         )),
     );
@@ -835,20 +835,22 @@ async fn oversized_part_data_offloads_to_json_blob_and_reads_via_read_blob() -> 
 }
 
 #[tokio::test]
-async fn send_builtin_schema_describes_multimodal_part_variants() -> TestResult {
+async fn send_talk_and_spawn_schemas_share_multimodal_part_variants() -> TestResult {
     let h = TestHarness::new();
     let specs = h.kernel.capabilities().foreground_capabilities();
-    let send_spec = specs
-        .iter()
-        .find(|s| s.name == "send")
-        .ok_or("missing send builtin spec")?;
-    let variants = send_spec.params_schema["properties"]["parts"]["items"]["oneOf"]
-        .as_array()
-        .ok_or("send params_schema missing parts.items.oneOf")?;
-    let consts: Vec<&str> = variants
-        .iter()
-        .filter_map(|v| v["properties"]["type"]["const"].as_str())
-        .collect();
-    assert_eq!(consts, vec!["text", "blob", "data"]);
+    for name in ["send", "talk", "spawn"] {
+        let spec = specs
+            .iter()
+            .find(|s| s.name == name)
+            .ok_or_else(|| format!("missing '{name}' builtin spec"))?;
+        let variants = spec.params_schema["properties"]["parts"]["items"]["oneOf"]
+            .as_array()
+            .ok_or_else(|| format!("'{name}' params_schema missing parts.items.oneOf"))?;
+        let consts: Vec<&str> = variants
+            .iter()
+            .filter_map(|v| v["properties"]["type"]["const"].as_str())
+            .collect();
+        assert_eq!(consts, vec!["text", "blob", "data"]);
+    }
     Ok(())
 }

@@ -6,7 +6,7 @@
 //! `usage.*`, `trace.*`, `blob.*`, `state.*`, `bot.*`, `event.*`, `capability.*`, `model.*`,
 //! and `token.*`).
 
-use proto::event::Priority;
+use proto::event::{Part, Priority};
 use proto::{BlobId, BotId, SourceId, Value};
 use serde_json::json;
 
@@ -134,24 +134,35 @@ async fn control_bot_spawn(gw: &Gateway, payload: &Value) -> Result<Value> {
         .get("instructions")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let message = payload
-        .get("message")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let bot = gw.bots.spawn(name, role, instructions, message).await?;
+    let initial_parts = match payload.get("parts") {
+        Some(Value::Null) | None => None,
+        Some(v) => Some(
+            serde_json::from_value::<Vec<Part>>(v.clone())
+                .map_err(|e| KernelError::InvalidArgument(format!("invalid 'parts': {e}")))?,
+        ),
+    };
+    let bot = gw
+        .bots
+        .spawn(name, role, instructions, initial_parts)
+        .await?;
     Ok(json!({ "bot": bot }))
 }
 
 async fn control_bot_talk(gw: &Gateway, payload: &Value) -> Result<Value> {
     let bot_id = BotPool::parse_bot_id(required_str(payload, "bot_id")?)?;
-    let message = required_str(payload, "message")?.to_owned();
+    let parts_val = payload
+        .get("parts")
+        .cloned()
+        .ok_or_else(|| KernelError::InvalidArgument("missing field 'parts'".to_owned()))?;
+    let parts: Vec<Part> = serde_json::from_value(parts_val)
+        .map_err(|e| KernelError::InvalidArgument(format!("invalid 'parts': {e}")))?;
     let priority = match payload.get("priority") {
         Some(Value::Null) | None => Priority::Normal,
         Some(v) => serde_json::from_value(v.clone())
             .map_err(|e| KernelError::InvalidArgument(format!("invalid 'priority': {e}")))?,
     };
     gw.bots
-        .talk(&Caller::Foreground, &bot_id, message, priority)
+        .talk(&Caller::Foreground, &bot_id, parts, priority)
         .await?;
     Ok(json!({ "bot_id": bot_id, "delivered": true }))
 }
