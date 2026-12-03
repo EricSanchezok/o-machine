@@ -15,17 +15,14 @@ use crate::error::Result;
 use crate::foreground::compactor::ForegroundCompaction;
 use crate::oracle::{Context, ModelSpec};
 use crate::runtime::{
-    ContextHook, DynamicInjector, HookTarget, HookView, StaticSlot, align_context_items,
+    ContextHook, HookTarget, StaticSlot, align_context_items, append_static_slots,
+    archived_summary_event, collect_dynamic_hook_parts,
 };
 use crate::store::{BotSummary, EventStore, Timeline, load_uncompacted_events};
 
 /// Compile-time neutral core protocol anchored in `Foreground Zone 0A`.
-pub(crate) const FOREGROUND_KERNEL_PROTOCOL: &str = "\
-# O-Machine Foreground Protocol
-1. You are the singleton Foreground stream of consciousness orchestrating multi-channel interactions and specialist Bots.
-2. Outward messages to external human channels MUST explicitly invoke `send` (`target`, `parts`). Plain assistant text without `send` remains private internal thought on `Timeline::Foreground`.
-3. Delegate specialized or multi-step work to persistent Bots: `spawn` when no suitable Bot exists in the live `bots` roster, `talk` to assign tasks or follow up, `stop` to interrupt an active run, `close` to retire a finished Bot, and `query_bots` to search beyond the 64-slot live roster.
-4. Incoming user inputs carry `[source: <id> (<kind>)]`; Bot reports carry `[from: bot:<id> (<name>)]`.";
+pub(crate) const FOREGROUND_KERNEL_PROTOCOL: &str =
+    include_str!("../../prompts/foreground_kernel_protocol.md").trim_ascii();
 
 /// Input bundle for [`build_foreground_context`].
 pub(crate) struct ForegroundContextBuild<'a> {
@@ -48,7 +45,7 @@ pub(crate) struct ForegroundContextBuild<'a> {
 pub(crate) async fn build_foreground_context(
     params: ForegroundContextBuild<'_>,
 ) -> Result<Context> {
-    let system = build_fg_system_zone(
+    let system = build_foreground_system_zone(
         params.bot_claims,
         params.static_slots,
         params.max_static_bytes,
@@ -58,14 +55,9 @@ pub(crate) async fn build_foreground_context(
 
     if let Some(comp) = params.compaction
         && comp.compacted_through_id > 0
-        && !comp.summary.trim().is_empty()
+        && let Some(summary_item) = archived_summary_event(&comp.summary)
     {
-        items.push(EventKind::User {
-            parts: vec![Part::text(format!(
-                "<archived_history_summary>\n{}\n</archived_history_summary>",
-                comp.summary.trim()
-            ))],
-        });
+        items.push(summary_item);
     }
 
     let since_id = params.compaction.map_or(0, |c| c.compacted_through_id);
@@ -75,29 +67,18 @@ pub(crate) async fn build_foreground_context(
         if ev.id >= params.turn_start_id {
             break;
         }
-        items.push(project_fg_event(ev));
+        items.push(project_foreground_event(ev));
     }
 
-    let trigger_parts: Vec<Part> = params
-        .initial_events
-        .iter()
-        .flat_map(|ev| match &ev.kind {
-            EventKind::User { parts } => parts.clone(),
-            EventKind::Assistant(_) | EventKind::CapabilityResult { .. } => Vec::new(),
-        })
-        .collect();
-
-    let mut injector = DynamicInjector::new(params.max_dynamic_bytes);
-    let view = HookView {
-        target: HookTarget::Foreground,
-        model: params.model,
-        trigger_parts: &trigger_parts,
-        now_ms: params.now_ms,
-    };
-    for hook in params.hooks {
-        hook.inject(&view, &mut injector).await?;
-    }
-    let dynamic_parts = injector.into_parts();
+    let dynamic_parts = collect_dynamic_hook_parts(
+        HookTarget::Foreground,
+        params.model,
+        params.initial_events,
+        params.hooks,
+        params.max_dynamic_bytes,
+        params.now_ms,
+    )
+    .await?;
     if !dynamic_parts.is_empty() {
         items.push(EventKind::User {
             parts: dynamic_parts,
@@ -116,7 +97,7 @@ pub(crate) async fn build_foreground_context(
     });
 
     for ev in params.initial_events {
-        items.push(project_fg_event(ev.clone()));
+        items.push(project_foreground_event(ev.clone()));
     }
 
     align_context_items(&mut items);
@@ -136,22 +117,19 @@ pub(crate) async fn rebuild_foreground_items_after_compaction(
     )
     .await?;
     items.clear();
-    if compaction.compacted_through_id > 0 && !compaction.summary.trim().is_empty() {
-        items.push(EventKind::User {
-            parts: vec![Part::text(format!(
-                "<archived_history_summary>\n{}\n</archived_history_summary>",
-                compaction.summary.trim()
-            ))],
-        });
+    if compaction.compacted_through_id > 0
+        && let Some(summary_item) = archived_summary_event(&compaction.summary)
+    {
+        items.push(summary_item);
     }
     for ev in remaining {
-        items.push(project_fg_event(ev));
+        items.push(project_foreground_event(ev));
     }
     align_context_items(items);
     Ok(())
 }
 
-fn build_fg_system_zone(
+fn build_foreground_system_zone(
     bot_claims: &[GroupClaim],
     static_slots: &[StaticSlot],
     max_static_bytes: usize,
@@ -169,20 +147,12 @@ fn build_fg_system_zone(
         system.push(Part::text(claims_block));
     }
 
-    let mut used = 0_usize;
-    for slot in static_slots {
-        let text = slot.content.trim();
-        if text.is_empty() || used.saturating_add(text.len()) > max_static_bytes {
-            continue;
-        }
-        used += text.len();
-        system.push(Part::text(text));
-    }
+    append_static_slots(&mut system, static_slots, max_static_bytes);
 
     system
 }
 
-fn project_fg_event(ev: Event) -> EventKind {
+fn project_foreground_event(ev: Event) -> EventKind {
     match ev.kind {
         EventKind::Assistant(mut turn) if ev.interrupted => {
             turn.parts.push(Part::text("[interrupted]"));

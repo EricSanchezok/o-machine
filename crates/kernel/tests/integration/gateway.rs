@@ -5,16 +5,27 @@
 //! Three-plane `Gateway` verification: SHA-256 token persistence, `Timeline::Channel` `Sync`
 //! isolation & idempotency, `StreamFrame` `RESERVED_RELIABLE_SLOTS` backpressure, and Control Plane RPCs.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+
+use async_trait::async_trait;
 use kernel::gateway::{Gateway, TokenPolicy};
-use kernel::store::StateStore;
+use kernel::oracle::Oracle;
+use kernel::runtime::{Envelope, PriorityInbox};
+use kernel::store::{
+    AppendOutcome, BlobStore, BotStore, EventStore, NewEvent, StateStore, Timeline,
+};
+use kernel::telemetry::Telemetry;
+use kernel::{Clock, Kernel, KernelError, ManualClock};
 use proto::SourceId;
-use proto::event::{Part, Source};
+use proto::event::{Event, EventStream, Part, Priority, Source};
 use proto::wire::{ClientFrame, ControlRequest, ServerFrame, StreamFrame};
 use serde_json::json;
 
 use crate::TestResult;
 use crate::harness::{
-    ScriptedStep, TestHarness, call_turn, drain_channel, send_text_frame, text_turn,
+    ScriptedOracle, ScriptedStep, TestBlobStore, TestBotStore, TestEventStore, TestHarness,
+    TestStateStore, TestTelemetry, call_turn, drain_channel, send_text_frame, text_turn,
 };
 
 fn assert_stream_frames_preserved(frames: &[ServerFrame]) {
@@ -171,10 +182,10 @@ async fn control_plane_rpcs_manage_bots_timelines_state_and_reject_unauthorized(
     let data_sid = SourceId::new("cli:user")?;
     h.kernel
         .gateway()
-        .set_bootstrap_token("tok-admin", TokenPolicy::control_only(admin_sid));
+        .set_bootstrap_token("tok-admin", TokenPolicy::control_only(admin_sid))?;
     h.kernel
         .gateway()
-        .set_bootstrap_token("tok-data", TokenPolicy::data_only(data_sid));
+        .set_bootstrap_token("tok-data", TokenPolicy::data_only(data_sid))?;
 
     let denied = ctl(&h, "tok-data", "status", json!({})).await;
     assert!(!denied.ok);
@@ -246,7 +257,7 @@ async fn control_plane_usage_list_and_summary_expose_time_series_billing() -> Te
     let admin_sid = SourceId::new("ctl:billing")?;
     h.kernel
         .gateway()
-        .set_bootstrap_token("tok-admin", TokenPolicy::control_only(admin_sid));
+        .set_bootstrap_token("tok-admin", TokenPolicy::control_only(admin_sid))?;
 
     let (session, _rx) = h.connect_channel("cli:u1", "cli", "tok-u1")?;
     send_text_frame(&h, &session, "u-1", "first turn").await?;
@@ -299,5 +310,240 @@ async fn control_plane_usage_list_and_summary_expose_time_series_billing() -> Te
     .await;
     assert!(summary.ok);
     assert_eq!(summary.payload["summary"]["calls"], 2);
+    Ok(())
+}
+
+struct SaturateOnceEventStore {
+    inner: Arc<TestEventStore>,
+    inbox: OnceLock<Arc<PriorityInbox>>,
+    armed: AtomicBool,
+}
+
+#[async_trait]
+impl EventStore for SaturateOnceEventStore {
+    async fn append(&self, event: NewEvent) -> kernel::Result<AppendOutcome> {
+        let is_channel = matches!(event.stream, EventStream::Channel(_));
+        let outcome = self.inner.append(event).await?;
+        if is_channel
+            && matches!(outcome, AppendOutcome::Created(_))
+            && self.armed.swap(false, Ordering::AcqRel)
+            && let Some(inbox) = self.inbox.get()
+        {
+            for label in ["concurrent filler 1", "concurrent filler 2"] {
+                let _ = inbox.deliver(Envelope {
+                    source: None,
+                    parts: vec![Part::text(label)],
+                    priority: Priority::High,
+                    channel_event_id: None,
+                    hop: 0,
+                });
+            }
+        }
+        Ok(outcome)
+    }
+
+    async fn list_since(
+        &self,
+        timeline: Timeline<'_>,
+        since_id: u64,
+        limit: usize,
+    ) -> kernel::Result<Vec<Event>> {
+        self.inner.list_since(timeline, since_id, limit).await
+    }
+
+    async fn tail(&self, timeline: Timeline<'_>, limit: usize) -> kernel::Result<Vec<Event>> {
+        self.inner.tail(timeline, limit).await
+    }
+
+    async fn range(
+        &self,
+        timeline: Timeline<'_>,
+        start_id: u64,
+        end_id: u64,
+        limit: usize,
+    ) -> kernel::Result<Vec<Event>> {
+        self.inner.range(timeline, start_id, end_id, limit).await
+    }
+}
+
+#[tokio::test]
+async fn submit_trigger_saturation_withholds_ui_event_and_idempotent_retry_delivers_once()
+-> TestResult {
+    let mut cfg = TestHarness::default_config();
+    cfg.foreground_inbox_capacity = 2;
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let blobs = Arc::new(TestBlobStore::new(Arc::clone(&clock) as Arc<dyn Clock>));
+    let inner_events = Arc::new(TestEventStore::new(
+        Arc::clone(&blobs),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+    ));
+    let events = Arc::new(SaturateOnceEventStore {
+        inner: inner_events,
+        inbox: OnceLock::new(),
+        armed: AtomicBool::new(true),
+    });
+    let kernel = Arc::new(Kernel::with_clock(
+        cfg,
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        Arc::clone(&events) as Arc<dyn EventStore>,
+        Arc::new(TestBotStore::default()) as Arc<dyn BotStore>,
+        Arc::new(TestStateStore::default()) as Arc<dyn StateStore>,
+        Arc::clone(&blobs) as Arc<dyn BlobStore>,
+        Arc::new(ScriptedOracle::default()) as Arc<dyn Oracle>,
+        Arc::new(TestTelemetry::default()) as Arc<dyn Telemetry>,
+        None,
+        Vec::new(),
+    ));
+    let _ = events.inbox.set(Arc::clone(kernel.foreground_inbox()));
+
+    let sid = SourceId::new("cli:sat")?;
+    let src = Source::new(sid.clone(), "cli");
+    kernel
+        .gateway()
+        .set_bootstrap_token("tok-sat", TokenPolicy::data_only(sid))?;
+    let (_session, mut rx) = kernel.gateway().connect_data("tok-sat", src.clone())?;
+
+    // 1. Concurrent burst fills inbox between `append` and `deliver`: fails `InboxSaturated` with zero UI leak.
+    let err = kernel
+        .gateway()
+        .submit_trigger(
+            Priority::High,
+            src.clone(),
+            vec![Part::text("retryable hello")],
+            Some("idem-sat-1".to_owned()),
+        )
+        .await
+        .err()
+        .ok_or("expected InboxSaturated")?;
+    assert!(matches!(err, KernelError::InboxSaturated { max_depth: 2 }));
+    assert!(drain_channel(&mut rx).is_empty());
+
+    // 2. Drain the fillers and retry with the same idempotency key: delivers once & emits 1 UI Event.
+    assert_eq!(kernel.foreground_inbox().drain_ready().len(), 2);
+    let retried = kernel
+        .gateway()
+        .submit_trigger(
+            Priority::High,
+            src.clone(),
+            vec![Part::text("retryable hello")],
+            Some("idem-sat-1".to_owned()),
+        )
+        .await?;
+    assert!(retried.is_duplicate());
+    assert_eq!(kernel.foreground_inbox().len(), 1);
+    assert_eq!(
+        drain_channel(&mut rx)
+            .into_iter()
+            .filter(|f| matches!(f, ServerFrame::Event { .. }))
+            .count(),
+        1
+    );
+
+    // 3. A second duplicate retry does NOT enqueue or emit a duplicate frame.
+    let duplicate = kernel
+        .gateway()
+        .submit_trigger(
+            Priority::High,
+            src,
+            vec![Part::text("retryable hello")],
+            Some("idem-sat-1".to_owned()),
+        )
+        .await?;
+    assert!(duplicate.is_duplicate());
+    assert_eq!(kernel.foreground_inbox().len(), 1);
+    assert!(drain_channel(&mut rx).is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn event_list_rejects_empty_and_invalid_timeline_ids_and_bot_events_removed() -> TestResult {
+    let h = TestHarness::new();
+    let admin_sid = SourceId::new("ctl:validate")?;
+    h.kernel
+        .gateway()
+        .set_bootstrap_token("tok-admin", TokenPolicy::control_only(admin_sid))?;
+
+    for (bad_timeline, expected_code) in [
+        ("bot:", "invalid_id"),
+        ("bot:   ", "invalid_id"),
+        ("channel:", "invalid_id"),
+        ("channel:   ", "invalid_id"),
+        ("other", "invalid_argument"),
+    ] {
+        let resp = ctl(
+            &h,
+            "tok-admin",
+            "event.list",
+            json!({ "timeline": bad_timeline }),
+        )
+        .await;
+        assert!(!resp.ok, "expected failure for timeline '{bad_timeline}'");
+        assert_eq!(resp.payload["code"], expected_code);
+    }
+
+    let removed = ctl(&h, "tok-admin", "bot.events", json!({ "bot_id": "bot_1" })).await;
+    assert!(!removed.ok);
+    assert_eq!(removed.payload["code"], "invalid_argument");
+
+    let valid = ctl(
+        &h,
+        "tok-admin",
+        "event.list",
+        json!({ "timeline": "bot:bot_valid_1" }),
+    )
+    .await;
+    assert!(valid.ok);
+    Ok(())
+}
+
+#[tokio::test]
+async fn auth_bootstrap_and_persisted_token_invariants() -> TestResult {
+    let h = TestHarness::new();
+    let sid = SourceId::new("ctl:auth-check")?;
+    let policy = TokenPolicy::control_only(sid.clone());
+
+    let empty_err = h
+        .kernel
+        .gateway()
+        .set_bootstrap_token("", policy.clone())
+        .err()
+        .ok_or("expected empty bootstrap token error")?;
+    assert_eq!(empty_err.code(), "invalid_argument");
+
+    h.kernel
+        .gateway()
+        .put_token("tok-1", "secret-shared", policy.clone())
+        .await?;
+
+    // Revoking bootstrap token with a persisted secret must never evict the persisted record.
+    assert!(!h.kernel.gateway().revoke_bootstrap_token("secret-shared"));
+    assert_eq!(h.kernel.gateway().authenticate("secret-shared")?, policy);
+
+    // Bootstrap token cannot shadow an existing persisted secret.
+    let shadow_err = h
+        .kernel
+        .gateway()
+        .set_bootstrap_token("secret-shared", policy.clone())
+        .err()
+        .ok_or("expected bootstrap shadow rejection")?;
+    assert_eq!(shadow_err.code(), "invalid_argument");
+
+    // Distinct persisted IDs cannot claim the same secret digest.
+    let dup_err = h
+        .kernel
+        .gateway()
+        .put_token("tok-2", "secret-shared", policy.clone())
+        .await
+        .err()
+        .ok_or("expected duplicate persisted digest rejection")?;
+    assert_eq!(dup_err.code(), "invalid_argument");
+
+    // Updating the same persisted ID with the same secret succeeds cleanly.
+    let full = TokenPolicy::full(sid);
+    h.kernel
+        .gateway()
+        .put_token("tok-1", "secret-shared", full.clone())
+        .await?;
+    assert_eq!(h.kernel.gateway().authenticate("secret-shared")?, full);
     Ok(())
 }

@@ -473,7 +473,7 @@ async fn late_arrivals_preserve_messages_and_enforce_token_budget() -> TestResul
     started.notified().await;
     h.kernel
         .bots()
-        .deliver(
+        .talk(
             &kernel::capability::Caller::Foreground,
             &bot.id,
             "Follow-up task".to_owned(),
@@ -522,7 +522,7 @@ async fn late_arrivals_over_token_budget_preserve_mail_before_guardrail_halt() -
     started2.notified().await;
     h2.kernel
         .bots()
-        .deliver(
+        .talk(
             &kernel::capability::Caller::Foreground,
             &bot2.id,
             "Late follow-up preserved".to_owned(),

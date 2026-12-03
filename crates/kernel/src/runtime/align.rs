@@ -121,13 +121,13 @@ pub fn select_foreground_cut(events: &[Event], min_recent_groups: usize) -> Opti
 
 /// Selects a `Bot` compaction cut-point aligned to atomic step boundaries (never splitting an
 /// `Assistant(calls)` event from its trailing `CapabilityResult`s) while retaining at least
-/// `min_recent_units` trailing step units uncompressed.
+/// `min_recent_steps` trailing step units uncompressed.
 ///
 /// Even when cutting before an `Assistant(calls)` step inside a long single-task tool run, `Bot`
 /// deterministically re-inserts `BotRecord.anchor` (`User` role) right after `compacted_summary`
 /// so `User -> Assistant(calls)` validity is always preserved.
-pub fn select_bot_cut(events: &[Event], min_recent_units: usize) -> Option<(u64, usize)> {
-    let keep = min_recent_units.max(1);
+pub fn select_bot_cut(events: &[Event], min_recent_steps: usize) -> Option<(u64, usize)> {
+    let keep = min_recent_steps.max(1);
     let mut unit_starts: Vec<usize> = Vec::new();
     let mut idx = 0;
 
@@ -252,11 +252,39 @@ fn trim_single_group_steps(ctx: &mut Context, single_group: Vec<EventKind>) -> b
     true
 }
 
+/// Returns `true` when `used_tokens` has reached or exceeded the soft compaction watermark
+/// percentage of `max_context_tokens` (`watermark_pct == 0` disables proactive compaction).
+#[inline]
+pub(crate) fn exceeds_compaction_watermark(
+    used_tokens: u64,
+    max_context_tokens: usize,
+    watermark_pct: u8,
+) -> bool {
+    if watermark_pct == 0 || max_context_tokens == 0 {
+        return false;
+    }
+    let threshold = (max_context_tokens as u64).saturating_mul(u64::from(watermark_pct)) / 100;
+    threshold > 0 && used_tokens >= threshold
+}
+
+/// Wraps a non-empty rolling compaction summary into its canonical `Zone 1` / `Zone B1` user item.
+pub(crate) fn archived_summary_event(summary: &str) -> Option<EventKind> {
+    let trimmed = summary.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(EventKind::User {
+        parts: vec![Part::text(format!(
+            "<archived_history_summary>\n{trimmed}\n</archived_history_summary>"
+        ))],
+    })
+}
+
 /// Computes a generous archive transcript byte ceiling derived from the session model's
 /// `max_context_tokens` window so compaction stays comfortably inside the same model's window.
 #[inline]
-pub(crate) fn archive_transcript_budget(context_limit: usize) -> usize {
-    context_limit.saturating_mul(2).max(16 * 1024)
+pub(crate) fn archive_transcript_budget(max_context_tokens: usize) -> usize {
+    max_context_tokens.saturating_mul(2).max(16 * 1024)
 }
 
 /// Renders an archived slice of [`Event`]s (plus an optional `previous_summary`) into a bounded
@@ -318,13 +346,7 @@ pub(crate) fn format_archive_transcript(
 
 fn bound_transcript_body(body: &str, max_bytes: usize) -> String {
     const MARKER: &str = "\n[...omitted to fit compaction budget...]\n";
-    if body.len() <= max_bytes {
-        return body.to_owned();
-    }
-    let half = max_bytes.saturating_sub(MARKER.len()) / 2;
-    let head_end = body.floor_char_boundary(half);
-    let tail_start = body.ceil_char_boundary(body.len().saturating_sub(half));
-    format!("{}{MARKER}{}", &body[..head_end], &body[tail_start..])
+    crate::text::excerpt_head_tail(body, max_bytes, MARKER)
 }
 
 fn summarize_parts_preview(parts: &[Part]) -> String {
@@ -350,12 +372,7 @@ fn summarize_parts_preview(parts: &[Part]) -> String {
             }
         }
     }
-    if out.len() > 2048 {
-        let end = out.floor_char_boundary(2048);
-        out.truncate(end);
-        out.push_str("...[truncated]");
-    }
-    out
+    crate::text::truncate_utf8(&out, 2048, "...[truncated]")
 }
 
 fn push_spaced(out: &mut String, segment: &str) {

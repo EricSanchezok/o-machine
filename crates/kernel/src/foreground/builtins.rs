@@ -403,7 +403,7 @@ impl Capability for TalkCapability {
 
         let bot_id = BotPool::parse_bot_id(to)?;
         self.bots
-            .deliver(&ctx.caller, &bot_id, message, priority)
+            .talk(&ctx.caller, &bot_id, message, priority)
             .await?;
         Ok(vec![Part::text(
             json!({ "to": bot_id, "status": "delivered", "priority": priority }).to_string(),

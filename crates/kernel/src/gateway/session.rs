@@ -51,6 +51,7 @@ struct PendingChannelInput {
     source: Source,
     parts: Vec<Part>,
     priority: Priority,
+    enqueued: bool,
 }
 
 pub(crate) fn pending_channel_key(event_id: u64) -> String {
@@ -228,13 +229,13 @@ impl Gateway {
     }
 
     /// Installs or updates an in-memory bootstrap bearer token hashed via SHA-256.
-    pub fn set_bootstrap_token(&self, token: impl AsRef<str>, policy: TokenPolicy) {
-        self.tokens.set_memory_token(token.as_ref(), policy);
+    pub fn set_bootstrap_token(&self, token: impl AsRef<str>, policy: TokenPolicy) -> Result<()> {
+        self.tokens.set_bootstrap_token(token.as_ref(), policy)
     }
 
-    /// Revokes an in-memory bootstrap bearer token if present.
+    /// Revokes an in-memory bootstrap bearer token if present (never removes persisted tokens).
     pub fn revoke_bootstrap_token(&self, token: &str) -> bool {
-        self.tokens.revoke_raw_token(token)
+        self.tokens.revoke_bootstrap_token(token)
     }
 
     /// Persists a SHA-256-hashed bearer token under `id` in [`StateStore`] and activates it immediately.
@@ -246,13 +247,15 @@ impl Gateway {
         }
         let digest = sha256_digest(token.as_bytes());
         self.tokens
-            .put_persisted(self.state.as_ref(), id, digest, policy)
+            .put_persisted_token(self.state.as_ref(), id, digest, policy)
             .await
     }
 
     /// Revokes a persisted bearer token by `id` from [`StateStore`] and live memory.
     pub async fn revoke_token(&self, id: &str) -> Result<bool> {
-        self.tokens.revoke_by_id(self.state.as_ref(), id).await
+        self.tokens
+            .revoke_persisted_token(self.state.as_ref(), id)
+            .await
     }
 
     /// Reloads persisted bearer tokens and re-enqueues any crash-interrupted `Channel` inputs into `foreground_inbox`.
@@ -260,15 +263,19 @@ impl Gateway {
         let token_count = self.tokens.reload_from_state(self.state.as_ref()).await?;
         let pending_rows = self.state.scan(PENDING_CHANNEL_PREFIX, 1024).await?;
         for (key, raw) in pending_rows {
-            if let Ok(item) = serde_json::from_value::<PendingChannelInput>(raw) {
+            if let Ok(mut item) = serde_json::from_value::<PendingChannelInput>(raw) {
                 let header = format_source_header(&item.source);
-                let _ = self.foreground_inbox.deliver(Envelope {
-                    source: Some(item.source),
-                    parts: prepend_attribution(&header, item.parts),
+                let delivered = self.foreground_inbox.deliver(Envelope {
+                    source: Some(item.source.clone()),
+                    parts: prepend_attribution(&header, item.parts.clone()),
                     priority: item.priority,
                     channel_event_id: Some(item.event_id),
                     hop: 0,
                 });
+                if delivered.is_ok() && !item.enqueued {
+                    item.enqueued = true;
+                    let _ = self.state.set_typed(&key, &item).await;
+                }
             } else {
                 let _ = self.state.delete(&key).await;
             }
@@ -462,28 +469,64 @@ impl Gateway {
             ))
             .await?;
 
-        if let AppendOutcome::Created(ref event) = outcome {
-            let pending = PendingChannelInput {
-                event_id: event.id,
-                source: source.clone(),
-                parts: parts.clone(),
-                priority,
-            };
-            self.state
-                .set_typed(&pending_channel_key(event.id), &pending)
-                .await?;
-
-            self.push_channel_event(event);
-            let header = format_source_header(&source);
-            self.foreground_inbox.deliver(Envelope {
-                source: Some(source),
-                parts: prepend_attribution(&header, parts),
-                priority,
-                channel_event_id: Some(event.id),
-                hop: 0,
-            })?;
+        match &outcome {
+            AppendOutcome::Created(event) => {
+                let pending = PendingChannelInput {
+                    event_id: event.id,
+                    source,
+                    parts,
+                    priority,
+                    enqueued: true,
+                };
+                self.state
+                    .set_typed(&pending_channel_key(event.id), &pending)
+                    .await?;
+                self.deliver_pending_channel_event(event, pending).await?;
+            }
+            AppendOutcome::Duplicate(event) => {
+                let pending_key = pending_channel_key(event.id);
+                if let Some(pending) = self
+                    .state
+                    .get_typed::<PendingChannelInput>(&pending_key)
+                    .await?
+                    && !pending.enqueued
+                {
+                    let mut claimed = pending.clone();
+                    claimed.enqueued = true;
+                    if self
+                        .state
+                        .compare_and_set_typed(&pending_key, Some(&pending), &claimed)
+                        .await?
+                    {
+                        self.deliver_pending_channel_event(event, claimed).await?;
+                    }
+                }
+            }
         }
         Ok(outcome)
+    }
+
+    async fn deliver_pending_channel_event(
+        &self,
+        event: &Event,
+        mut pending: PendingChannelInput,
+    ) -> Result<()> {
+        let pending_key = pending_channel_key(event.id);
+        let header = format_source_header(&pending.source);
+        let envelope = Envelope {
+            source: Some(pending.source.clone()),
+            parts: prepend_attribution(&header, pending.parts.clone()),
+            priority: pending.priority,
+            channel_event_id: Some(event.id),
+            hop: 0,
+        };
+        if let Err(err) = self.foreground_inbox.deliver(envelope) {
+            pending.enqueued = false;
+            let _ = self.state.set_typed(&pending_key, &pending).await;
+            return Err(err);
+        }
+        self.push_channel_event(event);
+        Ok(())
     }
 
     /// Processes a [`ClientFrame`] received over an authenticated [`DataSession`].

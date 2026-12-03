@@ -11,6 +11,7 @@ mod cancel;
 mod clock;
 mod error;
 mod kernel;
+mod text;
 
 pub mod bot;
 pub mod capability;

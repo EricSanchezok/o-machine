@@ -5,9 +5,11 @@
 //! Controlled context extension boundaries: static `Zone 0` text slots (`StaticSlot`) and
 //! quota-bounded per-turn `ContextHook` / `DynamicInjector` targeting `Zone 3A` exclusively.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use proto::BotId;
-use proto::event::Part;
+use proto::event::{Event, EventKind, Part};
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
@@ -117,4 +119,52 @@ impl DynamicInjector {
 pub trait ContextHook: Send + Sync {
     /// Inspects read-only `view` and optionally pushes transient reference text into `injector`.
     async fn inject(&self, view: &HookView<'_>, injector: &mut DynamicInjector) -> Result<()>;
+}
+
+/// Appends non-empty [`StaticSlot`] blocks into `system` within the `max_static_bytes` UTF-8 budget.
+pub(crate) fn append_static_slots(
+    system: &mut Vec<Part>,
+    static_slots: &[StaticSlot],
+    max_static_bytes: usize,
+) {
+    let mut used = 0_usize;
+    for slot in static_slots {
+        let text = slot.content.trim();
+        if text.is_empty() || used.saturating_add(text.len()) > max_static_bytes {
+            continue;
+        }
+        used += text.len();
+        system.push(Part::text(text));
+    }
+}
+
+/// Extracts triggering user [`Part`]s and runs every [`ContextHook`] against a quota-bounded
+/// [`DynamicInjector`], returning all accepted `Zone 3A` parts.
+pub(crate) async fn collect_dynamic_hook_parts(
+    target: HookTarget<'_>,
+    model: &ModelSpec,
+    initial_events: &[Event],
+    hooks: &[Arc<dyn ContextHook>],
+    max_dynamic_bytes: usize,
+    now_ms: i64,
+) -> Result<Vec<Part>> {
+    let trigger_parts: Vec<Part> = initial_events
+        .iter()
+        .flat_map(|ev| match &ev.kind {
+            EventKind::User { parts } => parts.clone(),
+            EventKind::Assistant(_) | EventKind::CapabilityResult { .. } => Vec::new(),
+        })
+        .collect();
+
+    let mut injector = DynamicInjector::new(max_dynamic_bytes);
+    let view = HookView {
+        target,
+        model,
+        trigger_parts: &trigger_parts,
+        now_ms,
+    };
+    for hook in hooks {
+        hook.inject(&view, &mut injector).await?;
+    }
+    Ok(injector.into_parts())
 }

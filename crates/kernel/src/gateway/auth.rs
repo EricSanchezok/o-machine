@@ -113,16 +113,30 @@ impl TokenStore {
         Self::default()
     }
 
-    pub(super) fn set_memory_token(&self, raw_token: &str, policy: TokenPolicy) {
+    pub(super) fn set_bootstrap_token(&self, raw_token: &str, policy: TokenPolicy) -> Result<()> {
+        if raw_token.is_empty() {
+            return Err(KernelError::InvalidArgument(
+                "bearer 'token' must not be empty".to_owned(),
+            ));
+        }
         let digest = sha256_digest(raw_token.as_bytes());
         let id = format!("mem:{}", hex_encode(&digest[..8]));
         let mut records = self
             .records
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(conflict) = records
+            .iter()
+            .find(|rec| rec.persisted && ct_eq_32(&rec.digest, &digest))
+        {
+            return Err(KernelError::InvalidArgument(format!(
+                "bootstrap token secret is already assigned to persisted token '{}'",
+                conflict.id
+            )));
+        }
         if let Some(existing) = records
             .iter_mut()
-            .find(|rec| ct_eq_32(&rec.digest, &digest) || rec.id == id)
+            .find(|rec| !rec.persisted && (ct_eq_32(&rec.digest, &digest) || rec.id == id))
         {
             existing.digest = digest;
             existing.policy = policy;
@@ -134,16 +148,20 @@ impl TokenStore {
                 persisted: false,
             });
         }
+        Ok(())
     }
 
-    pub(super) fn revoke_raw_token(&self, raw_token: &str) -> bool {
+    pub(super) fn revoke_bootstrap_token(&self, raw_token: &str) -> bool {
+        if raw_token.is_empty() {
+            return false;
+        }
         let digest = sha256_digest(raw_token.as_bytes());
         let mut records = self
             .records
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let before = records.len();
-        records.retain(|rec| !ct_eq_32(&rec.digest, &digest));
+        records.retain(|rec| rec.persisted || !ct_eq_32(&rec.digest, &digest));
         records.len() < before
     }
 
@@ -167,7 +185,7 @@ impl TokenStore {
         matched.ok_or_else(|| KernelError::Unauthorized("invalid bearer token".to_owned()))
     }
 
-    pub(super) async fn put_persisted(
+    pub(super) async fn put_persisted_token(
         &self,
         state: &dyn StateStore,
         id: &str,
@@ -175,6 +193,22 @@ impl TokenStore {
         policy: TokenPolicy,
     ) -> Result<()> {
         validate_token_id(id)?;
+        {
+            let records = self
+                .records
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(conflict) = records
+                .iter()
+                .find(|rec| rec.persisted && rec.id != id && ct_eq_32(&rec.digest, &digest))
+            {
+                return Err(KernelError::InvalidArgument(format!(
+                    "bearer token secret is already assigned to persisted token '{}'",
+                    conflict.id
+                )));
+            }
+        }
+
         let record = PersistedTokenRecord {
             id: id.to_owned(),
             sha256_hex: hex_encode(&digest),
@@ -187,7 +221,8 @@ impl TokenStore {
             .records
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        records.retain(|rec| rec.id != id && !ct_eq_32(&rec.digest, &digest));
+        // Replace any previous record for `id` and drop any bootstrap shadow sharing `digest`.
+        records.retain(|rec| rec.id != id && (rec.persisted || !ct_eq_32(&rec.digest, &digest)));
         records.push(TokenRecord {
             id: id.to_owned(),
             digest,
@@ -197,7 +232,11 @@ impl TokenStore {
         Ok(())
     }
 
-    pub(super) async fn revoke_by_id(&self, state: &dyn StateStore, id: &str) -> Result<bool> {
+    pub(super) async fn revoke_persisted_token(
+        &self,
+        state: &dyn StateStore,
+        id: &str,
+    ) -> Result<bool> {
         validate_token_id(id)?;
         let key = format!("{TOKEN_STATE_PREFIX}{id}");
         state.delete(&key).await?;

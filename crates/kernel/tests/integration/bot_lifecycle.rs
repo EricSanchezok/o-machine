@@ -182,7 +182,7 @@ async fn mid_flight_talk_uses_user_role_peer_talk_avoids_echo_and_enforces_hops(
 
     h.kernel
         .bots()
-        .deliver(
+        .talk(
             &Caller::Foreground,
             &bot_a.id,
             "start planning".to_owned(),
@@ -192,7 +192,7 @@ async fn mid_flight_talk_uses_user_role_peer_talk_avoids_echo_and_enforces_hops(
     step1_started.notified().await;
     h.kernel
         .bots()
-        .deliver(
+        .talk(
             &Caller::Foreground,
             &bot_a.id,
             "include security section".to_owned(),
@@ -234,7 +234,7 @@ async fn mid_flight_talk_uses_user_role_peer_talk_avoids_echo_and_enforces_hops(
     let hop_err = h
         .kernel
         .bots()
-        .deliver(
+        .talk(
             &Caller::Bot {
                 id: bot_a.id.clone(),
                 name: "bot-a".to_owned(),
@@ -297,7 +297,7 @@ async fn roster_prioritizes_running_soft_closes_archived_bots_and_recovers_crash
     let closed_talk = h
         .kernel
         .bots()
-        .deliver(
+        .talk(
             &Caller::Foreground,
             &idle_bot.id,
             "wake".to_owned(),
@@ -333,14 +333,14 @@ async fn roster_prioritizes_running_soft_closes_archived_bots_and_recovers_crash
     Ok(())
 }
 
-async fn deliver_and_read_bot(
+async fn talk_and_read_bot(
     h: &TestHarness,
     bot_id: &BotId,
     message: &str,
 ) -> kernel::Result<BotRecord> {
     h.kernel
         .bots()
-        .deliver(
+        .talk(
             &Caller::Foreground,
             bot_id,
             message.to_owned(),
@@ -413,7 +413,7 @@ async fn long_bot_response_distills_status_note_via_utility_model_and_falls_back
             "utility endpoint overloaded",
         )),
     );
-    let degraded = deliver_and_read_bot(&h, &auditor.id, "Run Chinese audit").await?;
+    let degraded = talk_and_read_bot(&h, &auditor.id, "Run Chinese audit").await?;
     assert_eq!(degraded.status, BotStatus::Idle);
     let fallback_note = degraded.status_note.as_deref().ok_or("missing fallback")?;
     assert!(fallback_note.len() <= 240);
@@ -427,7 +427,7 @@ async fn long_bot_response_distills_status_note_via_utility_model_and_falls_back
     // 3. Short response (<=240B) stores directly with zero additional utility calls.
     h.oracle
         .push_step("bot", ScriptedStep::turn(text_turn("Short OK.")));
-    let short = deliver_and_read_bot(&h, &auditor.id, "Ping").await?;
+    let short = talk_and_read_bot(&h, &auditor.id, "Ping").await?;
     assert_eq!(short.status_note.as_deref(), Some("Short OK."));
     let utility_calls = h
         .oracle
@@ -581,5 +581,207 @@ async fn utility_model_defaults_to_default_model_when_unconfigured() -> TestResu
         .await?;
     assert_eq!(note_usage.len(), 1);
     assert_eq!(note_usage[0].usage.model, "foreground");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn talk_arriving_during_finalize_status_note_restarts_and_executes_instead_of_vanishing()
+-> TestResult {
+    let h = TestHarness::new();
+    let long_run1 =
+        "Long completion report triggering utility status_note distillation. ".repeat(6);
+    assert!(long_run1.len() > 240);
+
+    let note_started = Arc::new(Notify::new());
+    let note_release = Arc::new(Notify::new());
+    h.oracle
+        .push_step("bot", ScriptedStep::turn(text_turn(&long_run1)));
+    h.oracle.push_step(
+        "utility",
+        ScriptedStep::Gated {
+            started: Some(Arc::clone(&note_started)),
+            release: Arc::clone(&note_release),
+            turn: text_turn("run 1 summary"),
+        },
+    );
+    h.oracle
+        .push_step("bot", ScriptedStep::turn(text_turn("Run 2 executed!")));
+
+    let worker = h
+        .kernel
+        .bots()
+        .spawn(
+            "restart-bot".to_owned(),
+            "Finalize race verifier".to_owned(),
+            None,
+            Some("Run 1 task".to_owned()),
+        )
+        .await?;
+
+    // Wait until `finalize_bot_run` is actively inside `build_status_note`, then deliver Run 2.
+    note_started.notified().await;
+    h.kernel
+        .bots()
+        .talk(
+            &Caller::Foreground,
+            &worker.id,
+            "Run 2 follow-up task".to_owned(),
+            Priority::Normal,
+        )
+        .await?;
+    note_release.notify_one();
+    h.wait_until_bots_idle().await;
+
+    let saved = h
+        .kernel
+        .bots()
+        .get(&worker.id)
+        .await?
+        .ok_or("missing worker record")?;
+    assert_eq!(saved.status, BotStatus::Idle);
+    assert_eq!(saved.status_note.as_deref(), Some("Run 2 executed!"));
+    assert_eq!(saved.total_usage.calls, 2);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn talk_arriving_after_stop_mints_fresh_turn_abort_and_executes() -> TestResult {
+    let h = TestHarness::new();
+    let long_partial = "Partial long work emitted right before stop cancellation. ".repeat(6);
+    assert!(long_partial.len() > 240);
+
+    let run1_started = Arc::new(Notify::new());
+    let note_started = Arc::new(Notify::new());
+    let note_release = Arc::new(Notify::new());
+
+    h.oracle.push_step(
+        "bot",
+        ScriptedStep::WaitUntilPreempted {
+            started: Arc::clone(&run1_started),
+            reasoning_prefix: None,
+            text_prefix: Some(long_partial),
+            uncommitted_calls: Vec::new(),
+            output_tokens: 40,
+        },
+    );
+    h.oracle.push_step(
+        "utility",
+        ScriptedStep::Gated {
+            started: Some(Arc::clone(&note_started)),
+            release: Arc::clone(&note_release),
+            turn: text_turn("aborted run 1"),
+        },
+    );
+    h.oracle.push_step(
+        "bot",
+        ScriptedStep::turn(text_turn("Completed fresh task after stop")),
+    );
+
+    let worker = h
+        .kernel
+        .bots()
+        .spawn(
+            "stop-restart-bot".to_owned(),
+            "Stop race verifier".to_owned(),
+            None,
+            Some("Long run 1".to_owned()),
+        )
+        .await?;
+
+    run1_started.notified().await;
+    assert!(h.kernel.bots().stop(&worker.id).await?);
+
+    // Wait inside `finalize_bot_run` (worker still active with cancelled `turn_abort`), then `talk`.
+    note_started.notified().await;
+    h.kernel
+        .bots()
+        .talk(
+            &Caller::Foreground,
+            &worker.id,
+            "Fresh task after stop".to_owned(),
+            Priority::Normal,
+        )
+        .await?;
+    note_release.notify_one();
+    h.wait_until_bots_idle().await;
+
+    let saved = h
+        .kernel
+        .bots()
+        .get(&worker.id)
+        .await?
+        .ok_or("missing worker record")?;
+    assert_eq!(saved.status, BotStatus::Idle);
+    assert_eq!(
+        saved.status_note.as_deref(),
+        Some("Completed fresh task after stop")
+    );
+    assert_eq!(saved.total_usage.calls, 2);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_while_queued_on_semaphore_persists_envelope_and_stays_cancelled() -> TestResult {
+    let mut cfg = TestHarness::default_config();
+    cfg.bot.max_concurrent_bots = 1;
+    let h = TestHarness::with_config(cfg);
+
+    let b1_started = Arc::new(Notify::new());
+    let b1_release = Arc::new(Notify::new());
+    h.oracle.push_step(
+        "bot",
+        ScriptedStep::Gated {
+            started: Some(Arc::clone(&b1_started)),
+            release: Arc::clone(&b1_release),
+            turn: text_turn("bot-1 finished"),
+        },
+    );
+
+    let _bot1 = h
+        .kernel
+        .bots()
+        .spawn(
+            "occupier".to_owned(),
+            "Holds sole semaphore permit".to_owned(),
+            None,
+            Some("Occupy permit".to_owned()),
+        )
+        .await?;
+    b1_started.notified().await;
+
+    let bot2 = h
+        .kernel
+        .bots()
+        .spawn(
+            "queued-bot".to_owned(),
+            "Queued behind permit".to_owned(),
+            None,
+            Some("Queued work to cancel".to_owned()),
+        )
+        .await?;
+    assert!(h.kernel.bots().stop(&bot2.id).await?);
+
+    b1_release.notify_one();
+    h.wait_until_bots_idle().await;
+
+    let saved2 = h
+        .kernel
+        .bots()
+        .get(&bot2.id)
+        .await?
+        .ok_or("missing bot2 record")?;
+    assert_eq!(saved2.status, BotStatus::Cancelled);
+    assert_eq!(saved2.total_usage.calls, 0);
+    assert!(saved2.anchor.is_some());
+
+    let bot2_events = h
+        .events
+        .list_since(Timeline::Bot(bot2.id.as_str()), 0, 16)
+        .await?;
+    assert_eq!(bot2_events.len(), 1);
+    assert!(matches!(
+        &bot2_events[0].kind,
+        EventKind::User { parts } if concat_parts_text(parts).contains("Queued work to cancel")
+    ));
     Ok(())
 }

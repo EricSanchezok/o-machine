@@ -1,0 +1,1 @@
+Summarize this Bot's final output into 1-2 ultra-concise factual sentences (under 200 characters) for a status roster card. Preserve key outcomes, numbers, or blockers. Plain text only, no Markdown headings or bullets.

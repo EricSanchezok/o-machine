@@ -86,7 +86,7 @@ pub struct CapabilityGroup {
     /// Concise high-level capability declaration exposed to Foreground's `Zone 0B` (maps to MCP `serverInfo.description`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim: Option<String>,
-    /// Optional operational instructions injected into a Bot's `Zone 0C` (maps to MCP `InitializeResult.instructions`).
+    /// Optional operational instructions injected into a Bot's `Zone B0C` (maps to MCP `InitializeResult.instructions`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
     /// Individual callable tools belonging to this group.

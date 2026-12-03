@@ -224,13 +224,11 @@ async fn offload_utf8_payload(
 ) -> Part {
     let total_bytes = payload.len();
     let preview_budget = (max_inline_bytes / 4).clamp(32, 4096);
-    let head_end = payload.floor_char_boundary(preview_budget.min(total_bytes));
-    let tail_start = payload
-        .ceil_char_boundary(total_bytes.saturating_sub(preview_budget))
-        .max(head_end);
+    let (head_slice, tail_slice, head_end, tail_start) =
+        crate::text::split_head_tail(&payload, preview_budget);
 
-    let head = payload[..head_end].to_owned();
-    let tail = payload[tail_start..].to_owned();
+    let head = head_slice.to_owned();
+    let tail = tail_slice.to_owned();
 
     match blobs
         .put(BlobData::new(mime, name, Bytes::from(payload.into_bytes())))

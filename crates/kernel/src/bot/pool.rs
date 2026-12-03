@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Stateful `BotPool` orchestrating `spawn`, `deliver`, `stop`, `close`, `query`, `recover`,
+//! Stateful `BotPool` orchestrating `spawn`, `talk`, `stop`, `close`, `query`, `recover`,
 //! 64-slot `Running`-first roster caching, semaphore queuing, and `BotTurnHost`.
 
 use std::collections::HashMap;
@@ -37,10 +37,10 @@ use crate::telemetry::{RuntimeMetrics, Telemetry, TelemetryEntry, Usage, UsageSu
 const DEFAULT_MAX_STATUS_NOTE_BYTES: usize = 240;
 const MAX_STATUS_NOTE_INPUT_BYTES: usize = 8 * 1024;
 const STATUS_NOTE_MAX_TOKENS: u32 = 128;
+const STATUS_NOTE_EXCERPT_MARKER: &str = "\n[...omitted...]\n";
 const RESTART_INTERRUPTED_NOTE: &str = "interrupted by kernel restart";
-const BOT_STATUS_NOTE_SYSTEM_PROMPT: &str = "\
-Summarize this Bot's final output into 1-2 ultra-concise factual sentences (under 200 characters) for a status roster card. \
-Preserve key outcomes, numbers, or blockers. Plain text only, no Markdown headings or bullets.";
+const BOT_STATUS_NOTE_SYSTEM_PROMPT: &str =
+    include_str!("../../prompts/bot_status_note_system.md").trim_ascii();
 
 /// Operational parameters for [`BotPool`].
 #[derive(Debug, Clone)]
@@ -272,7 +272,7 @@ impl BotPool {
             .map(|m| m.trim().to_owned())
             .filter(|m| !m.is_empty())
         {
-            self.deliver(&Caller::Foreground, &id, msg, Priority::Normal)
+            self.talk(&Caller::Foreground, &id, msg, Priority::Normal)
                 .await?;
             return self
                 .bots
@@ -285,7 +285,7 @@ impl BotPool {
 
     /// Delivers a `talk` message (`0ms` non-blocking) to `bot_id`, waking it if `Idle` or queueing
     /// into its live `PriorityInbox` if `Running`.
-    pub async fn deliver(
+    pub async fn talk(
         self: &Arc<Self>,
         caller: &Caller,
         bot_id: &BotId,
@@ -311,22 +311,22 @@ impl BotPool {
             hop: next_hop,
         };
 
-        let existing_inbox = {
+        // Hold `active` lock across `inbox.deliver` (strict `active -> inbox` lock order) so
+        // `run_bot_worker` cannot remove `bot_id` between handle lookup and enqueue.
+        let mut pending_envelope = Some(envelope);
+        {
             let active = self
                 .active
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            active.get(bot_id).and_then(|h| {
-                if h.closing.load(Ordering::Acquire) {
-                    None
-                } else {
-                    Some(Arc::clone(&h.inbox))
+            if let Some(handle) = active.get(bot_id) {
+                if handle.closing.load(Ordering::Acquire) {
+                    return Err(KernelError::BotClosed(bot_id.clone()));
                 }
-            })
-        };
-
-        if let Some(inbox) = existing_inbox {
-            return inbox.deliver(envelope);
+                if let Some(env) = pending_envelope.take() {
+                    return handle.inbox.deliver(env);
+                }
+            }
         }
 
         let record = self
@@ -338,7 +338,10 @@ impl BotPool {
             return Err(KernelError::BotClosed(bot_id.clone()));
         }
 
-        self.activate_or_enqueue(&record.id, envelope).await
+        if let Some(env) = pending_envelope {
+            self.activate_or_enqueue(&record.id, env).await?;
+        }
+        Ok(())
     }
 
     fn validate_sender(&self, caller: &Caller, target_bot: &BotId) -> Result<(String, Source, u8)> {
@@ -442,15 +445,22 @@ impl BotPool {
             return Err(KernelError::BotClosed(bot_id.clone()));
         }
 
-        let token = {
+        // Cancel `turn_abort` and drain pre-stop envelopes atomically under `active` lock so
+        // work queued before `stop` never restarts the worker, while any `talk` arriving after
+        // `stop` unlocks still wakes the worker on a freshly minted `turn_abort`.
+        let stopped = {
             let active = self
                 .active
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            active.get(bot_id).map(|h| h.turn_abort.clone())
+            active.get(bot_id).map(|h| {
+                h.turn_abort.cancel();
+                h.inbox.drain_ready()
+            })
         };
-        if let Some(cancel) = token {
-            cancel.cancel();
+        if let Some(aborted_envelopes) = stopped {
+            self.persist_unexecuted_envelopes(bot_id, aborted_envelopes)
+                .await;
             Ok(true)
         } else {
             Ok(false)
@@ -577,7 +587,7 @@ impl BotPool {
         self: Arc<Self>,
         bot_id: BotId,
         inbox: Arc<PriorityInbox>,
-        turn_abort: CancelToken,
+        mut turn_abort: CancelToken,
         closing: Arc<AtomicBool>,
     ) {
         loop {
@@ -585,11 +595,11 @@ impl BotPool {
                 .execute_single_bot_run(&bot_id, &inbox, &turn_abort, &closing)
                 .await;
 
-            self.finalize_bot_run(&bot_id, &inbox, &closing, exec_res)
-                .await;
+            self.finalize_bot_run(&bot_id, &closing, exec_res).await;
 
-            // Remove from active table unless new mail arrived before lock release!
-            let should_restart = {
+            // Atomically either restart on a freshly minted `turn_abort` when new `talk` mail
+            // arrived, or retire the worker and persist any shutdown-interrupted envelopes.
+            let (should_restart, shutdown_leftover) = {
                 let mut active = self
                     .active
                     .lock()
@@ -598,14 +608,28 @@ impl BotPool {
                     && !self.shutdown.is_cancelled()
                     && !inbox.is_empty()
                 {
-                    true
+                    let next_abort = self.shutdown.child();
+                    if let Some(handle) = active.get_mut(&bot_id) {
+                        handle.turn_abort = next_abort.clone();
+                    }
+                    turn_abort = next_abort;
+                    (true, Vec::new())
                 } else {
                     active.remove(&bot_id);
                     self.metrics.set_active_bots(active.len());
-                    false
+                    let leftover = if closing.load(Ordering::Acquire) {
+                        Vec::new()
+                    } else {
+                        inbox.drain_ready()
+                    };
+                    (false, leftover)
                 }
             };
 
+            if !shutdown_leftover.is_empty() {
+                self.persist_unexecuted_envelopes(&bot_id, shutdown_leftover)
+                    .await;
+            }
             let _ = self.refresh_roster().await;
             if !should_restart {
                 break;
@@ -673,13 +697,13 @@ impl BotPool {
         let model_spec = self
             .oracle
             .model(&self.model)
-            .unwrap_or_else(|| fallback_model_spec(&self.model));
+            .unwrap_or_else(|| ModelSpec::fallback(&self.model));
         let mut host = BotTurnHost {
             pool: self,
             actor_id: format!("bot:{bot_id}"),
             record,
             current_hop: 0,
-            context_limit: model_spec.max_context_tokens,
+            max_context_tokens: model_spec.max_context_tokens,
         };
 
         let initial_events = host.persist_envelopes(initial_envelopes).await?;
@@ -722,13 +746,12 @@ impl BotPool {
         run_turn(&deps, &mut host, inbox, &mut ctx, turn_abort).await
     }
 
-    async fn flush_leftover_envelopes(&self, bot_id: &BotId, inbox: &PriorityInbox) {
-        let leftover = inbox.drain_ready();
-        if leftover.is_empty() {
+    async fn persist_unexecuted_envelopes(&self, bot_id: &BotId, envelopes: Vec<Envelope>) {
+        if envelopes.is_empty() {
             return;
         }
         let mut latest_anchor = None;
-        for env in leftover {
+        for env in envelopes {
             let kind = EventKind::User {
                 parts: env.parts.clone(),
             };
@@ -766,11 +789,15 @@ impl BotPool {
             return Some(text);
         }
         if self.shutdown.is_cancelled() || closing.load(Ordering::Acquire) {
-            return Some(truncate_utf8(&text, max_bytes));
+            return Some(crate::text::truncate_utf8(&text, max_bytes, "..."));
         }
 
         let caller = format!("kernel:bot_status_note:{bot_id}");
-        let excerpt = excerpt_for_utility_summary(&text, MAX_STATUS_NOTE_INPUT_BYTES);
+        let excerpt = crate::text::excerpt_head_tail(
+            &text,
+            MAX_STATUS_NOTE_INPUT_BYTES,
+            STATUS_NOTE_EXCERPT_MARKER,
+        );
         let req = GenerateRequest::prompt(
             &caller,
             &self.utility_model,
@@ -782,9 +809,9 @@ impl BotPool {
 
         match self.infer.generate_text(req, &self.shutdown).await {
             Ok(summary) => {
-                let compact = collapse_whitespace(&summary);
+                let compact = crate::text::collapse_whitespace(&summary);
                 if !compact.is_empty() {
-                    return Some(truncate_utf8(&compact, max_bytes));
+                    return Some(crate::text::truncate_utf8(&compact, max_bytes, "..."));
                 }
                 self.record_status_note_fallback(bot_id, "empty_summary", None);
             }
@@ -792,7 +819,7 @@ impl BotPool {
                 self.record_status_note_fallback(bot_id, err.code(), Some(&err.to_string()));
             }
         }
-        Some(truncate_utf8(&text, max_bytes))
+        Some(crate::text::truncate_utf8(&text, max_bytes, "..."))
     }
 
     fn record_status_note_fallback(&self, bot_id: &BotId, reason: &str, message: Option<&str>) {
@@ -811,18 +838,12 @@ impl BotPool {
     async fn finalize_bot_run(
         &self,
         bot_id: &BotId,
-        inbox: &PriorityInbox,
         closing: &AtomicBool,
         outcome: Result<TurnOutcome>,
     ) {
         let Ok(Some(record)) = self.bots.get(bot_id).await else {
             return;
         };
-
-        // Flush any undrained envelopes if aborted so zero delivered messages vanish.
-        if !closing.load(Ordering::Acquire) {
-            self.flush_leftover_envelopes(bot_id, inbox).await;
-        }
 
         if closing.load(Ordering::Acquire) || record.status.is_closed() {
             let _ = self
@@ -869,8 +890,9 @@ impl BotPool {
             }
             Err(err) => {
                 let msg = err.to_string();
-                let note = (self.config.max_status_note_bytes > 0)
-                    .then(|| truncate_utf8(&msg, self.config.max_status_note_bytes));
+                let note = (self.config.max_status_note_bytes > 0).then(|| {
+                    crate::text::truncate_utf8(&msg, self.config.max_status_note_bytes, "...")
+                });
                 let res = self
                     .bots
                     .update_status(
@@ -896,7 +918,7 @@ struct BotTurnHost<'a> {
     actor_id: String,
     record: BotRecord,
     current_hop: u8,
-    context_limit: usize,
+    max_context_tokens: usize,
 }
 
 impl BotTurnHost<'_> {
@@ -993,7 +1015,7 @@ impl TurnHost for BotTurnHost<'_> {
         let _ = maybe_compact_bot(
             BotCompactionDeps {
                 model: &self.pool.model,
-                context_limit: self.context_limit,
+                max_context_tokens: self.max_context_tokens,
                 watermark_pct: self.pool.config.compaction_watermark_pct,
                 min_recent_steps: self.pool.config.min_recent_steps,
                 infer: &self.pool.infer,
@@ -1016,7 +1038,7 @@ impl TurnHost for BotTurnHost<'_> {
         match compact_bot_now(
             BotCompactionDeps {
                 model: &self.pool.model,
-                context_limit: self.context_limit,
+                max_context_tokens: self.max_context_tokens,
                 watermark_pct: 100,
                 min_recent_steps: 1,
                 infer: &self.pool.infer,
@@ -1066,46 +1088,6 @@ fn extract_event_text(event: &Event) -> Option<String> {
         }
     }
     (!text.is_empty()).then_some(text)
-}
-
-fn collapse_whitespace(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn truncate_utf8(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_owned();
-    }
-    if max_bytes <= 3 {
-        let end = text.floor_char_boundary(max_bytes);
-        return text[..end].to_owned();
-    }
-    let end = text.floor_char_boundary(max_bytes - 3);
-    let mut out = String::with_capacity(end + 3);
-    out.push_str(&text[..end]);
-    out.push_str("...");
-    out
-}
-
-fn excerpt_for_utility_summary(text: &str, max_input_bytes: usize) -> String {
-    const MARKER: &str = "\n[...omitted...]\n";
-    if text.len() <= max_input_bytes {
-        return text.to_owned();
-    }
-    let half = max_input_bytes.saturating_sub(MARKER.len()) / 2;
-    let head_end = text.floor_char_boundary(half);
-    let tail_start = text.ceil_char_boundary(text.len().saturating_sub(half));
-    format!("{}{MARKER}{}", &text[..head_end], &text[tail_start..])
-}
-
-fn fallback_model_spec(model_id: &str) -> ModelSpec {
-    ModelSpec {
-        id: model_id.to_owned(),
-        vendor: "unknown".to_owned(),
-        supported_mimes: vec!["text/*".to_owned()],
-        max_context_tokens: 128_000,
-        max_output_tokens: 8_192,
-    }
 }
 
 fn reap_finished_tasks(set: &mut JoinSet<()>) {

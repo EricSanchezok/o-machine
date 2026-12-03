@@ -250,7 +250,7 @@ async fn bot_step_compaction_reinserts_latest_user_anchor_and_handles_expired_bl
         .push_step("bot", ScriptedStep::turn(text_turn("Vacuumed.")));
     h.kernel
         .bots()
-        .deliver(
+        .talk(
             &kernel::capability::Caller::Foreground,
             &spawned.id,
             "Now vacuum database".to_owned(),

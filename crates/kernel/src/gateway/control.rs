@@ -6,7 +6,7 @@
 //! `blob.*`, `state.*`, `bot.*`, `event.*`, `capability.*`, `model.*`, and `token.*`).
 
 use proto::event::Priority;
-use proto::{BlobId, Value};
+use proto::{BlobId, BotId, SourceId, Value};
 use serde_json::json;
 
 use crate::bot::BotPool;
@@ -90,13 +90,15 @@ pub(super) async fn dispatch_control_op(gw: &Gateway, op: &str, payload: Value) 
             let bot = gw.bots.close(&id).await?;
             Ok(json!({ "bot": bot }))
         }
-        "bot.events" => control_bot_events(gw, &payload).await,
         "event.list" => control_event_list(gw, &payload).await,
         "token.list" => Ok(json!({ "tokens": gw.tokens.list_metadata() })),
         "token.put" => control_token_put(gw, &payload).await,
         "token.revoke" => {
             let id = required_str(&payload, "id")?;
-            let revoked = gw.tokens.revoke_by_id(gw.state.as_ref(), id).await?;
+            let revoked = gw
+                .tokens
+                .revoke_persisted_token(gw.state.as_ref(), id)
+                .await?;
             Ok(json!({ "id": id, "revoked": revoked }))
         }
         other => Err(KernelError::InvalidArgument(format!(
@@ -142,25 +144,9 @@ async fn control_bot_talk(gw: &Gateway, payload: &Value) -> Result<Value> {
             .map_err(|e| KernelError::InvalidArgument(format!("invalid 'priority': {e}")))?,
     };
     gw.bots
-        .deliver(&Caller::Foreground, &bot_id, message, priority)
+        .talk(&Caller::Foreground, &bot_id, message, priority)
         .await?;
     Ok(json!({ "bot_id": bot_id, "delivered": true }))
-}
-
-async fn control_bot_events(gw: &Gateway, payload: &Value) -> Result<Value> {
-    let bot_id = BotPool::parse_bot_id(required_str(payload, "bot_id")?)?;
-    let since_id = payload.get("since_id").and_then(Value::as_u64).unwrap_or(0);
-    let limit = payload
-        .get("limit")
-        .and_then(Value::as_u64)
-        .and_then(|n| usize::try_from(n).ok())
-        .unwrap_or(gw.max_sync_batch)
-        .clamp(1, gw.max_sync_batch);
-    let events = gw
-        .events
-        .list_since(Timeline::Bot(bot_id.as_str()), since_id, limit)
-        .await?;
-    Ok(json!({ "bot_id": bot_id, "events": events }))
 }
 
 async fn control_event_list(gw: &Gateway, payload: &Value) -> Result<Value> {
@@ -169,12 +155,7 @@ async fn control_event_list(gw: &Gateway, payload: &Value) -> Result<Value> {
         .and_then(Value::as_str)
         .unwrap_or("foreground");
     let since_id = payload.get("since_id").and_then(Value::as_u64).unwrap_or(0);
-    let limit = payload
-        .get("limit")
-        .and_then(Value::as_u64)
-        .and_then(|n| usize::try_from(n).ok())
-        .unwrap_or(gw.max_sync_batch)
-        .clamp(1, gw.max_sync_batch);
+    let limit = parse_limit(payload, gw.max_sync_batch, gw.max_sync_batch);
 
     let events = match kind {
         "foreground" => {
@@ -182,14 +163,16 @@ async fn control_event_list(gw: &Gateway, payload: &Value) -> Result<Value> {
                 .list_since(Timeline::Foreground, since_id, limit)
                 .await?
         }
-        other if other.starts_with("bot:") => {
+        other if let Some(raw_id) = other.strip_prefix("bot:") => {
+            let bot_id = BotId::new(raw_id)?;
             gw.events
-                .list_since(Timeline::Bot(&other[4..]), since_id, limit)
+                .list_since(Timeline::Bot(bot_id.as_str()), since_id, limit)
                 .await?
         }
-        other if other.starts_with("channel:") => {
+        other if let Some(raw_id) = other.strip_prefix("channel:") => {
+            let source_id = SourceId::new(raw_id)?;
             gw.events
-                .list_since(Timeline::Channel(&other[8..]), since_id, limit)
+                .list_since(Timeline::Channel(source_id.as_str()), since_id, limit)
                 .await?
         }
         other => {
@@ -215,12 +198,7 @@ async fn control_blob_sweep(gw: &Gateway, payload: &Value) -> Result<Value> {
 
 async fn control_state_scan(gw: &Gateway, payload: &Value) -> Result<Value> {
     let prefix = payload.get("prefix").and_then(Value::as_str).unwrap_or("");
-    let limit = payload
-        .get("limit")
-        .and_then(Value::as_u64)
-        .and_then(|n| usize::try_from(n).ok())
-        .unwrap_or(100)
-        .clamp(1, 1000);
+    let limit = parse_limit(payload, 100, 1_000);
     let entries: Vec<Value> = gw
         .state
         .scan(prefix, limit)
@@ -232,34 +210,16 @@ async fn control_state_scan(gw: &Gateway, payload: &Value) -> Result<Value> {
 }
 
 async fn control_metrics_series(gw: &Gateway, payload: &Value) -> Result<Value> {
-    let start_ms = payload.get("start_ms").and_then(Value::as_i64).unwrap_or(0);
-    let end_ms = payload
-        .get("end_ms")
-        .and_then(Value::as_i64)
-        .unwrap_or(i64::MAX);
-    let limit = payload
-        .get("limit")
-        .and_then(Value::as_u64)
-        .and_then(|n| usize::try_from(n).ok())
-        .unwrap_or(288)
-        .clamp(1, 10_000);
+    let (start_ms, end_ms) = parse_time_window(payload);
+    let limit = parse_limit(payload, 288, 10_000);
     let points = gw.telemetry.query_metrics(start_ms, end_ms, limit).await?;
     Ok(json!({ "points": points, "latest": gw.metrics.snapshot() }))
 }
 
 async fn control_usage_list(gw: &Gateway, payload: &Value) -> Result<Value> {
-    let start_ms = payload.get("start_ms").and_then(Value::as_i64).unwrap_or(0);
-    let end_ms = payload
-        .get("end_ms")
-        .and_then(Value::as_i64)
-        .unwrap_or(i64::MAX);
+    let (start_ms, end_ms) = parse_time_window(payload);
     let caller_prefix = payload.get("caller_prefix").and_then(Value::as_str);
-    let limit = payload
-        .get("limit")
-        .and_then(Value::as_u64)
-        .and_then(|n| usize::try_from(n).ok())
-        .unwrap_or(100)
-        .clamp(1, 1_000);
+    let limit = parse_limit(payload, 100, 1_000);
     let records = gw
         .telemetry
         .query_usage(start_ms, end_ms, caller_prefix, limit)
@@ -268,11 +228,7 @@ async fn control_usage_list(gw: &Gateway, payload: &Value) -> Result<Value> {
 }
 
 async fn control_usage_summary(gw: &Gateway, payload: &Value) -> Result<Value> {
-    let start_ms = payload.get("start_ms").and_then(Value::as_i64).unwrap_or(0);
-    let end_ms = payload
-        .get("end_ms")
-        .and_then(Value::as_i64)
-        .unwrap_or(i64::MAX);
+    let (start_ms, end_ms) = parse_time_window(payload);
     let caller_prefix = payload.get("caller_prefix").and_then(Value::as_str);
     let summary = gw
         .telemetry
@@ -282,18 +238,9 @@ async fn control_usage_summary(gw: &Gateway, payload: &Value) -> Result<Value> {
 }
 
 async fn control_trace_list(gw: &Gateway, payload: &Value) -> Result<Value> {
-    let start_ms = payload.get("start_ms").and_then(Value::as_i64).unwrap_or(0);
-    let end_ms = payload
-        .get("end_ms")
-        .and_then(Value::as_i64)
-        .unwrap_or(i64::MAX);
+    let (start_ms, end_ms) = parse_time_window(payload);
     let kind_prefix = payload.get("kind_prefix").and_then(Value::as_str);
-    let limit = payload
-        .get("limit")
-        .and_then(Value::as_u64)
-        .and_then(|n| usize::try_from(n).ok())
-        .unwrap_or(100)
-        .clamp(1, 1_000);
+    let limit = parse_limit(payload, 100, 1_000);
     let traces = gw
         .telemetry
         .query_traces(start_ms, end_ms, kind_prefix, limit)
@@ -326,15 +273,33 @@ async fn control_token_put(gw: &Gateway, payload: &Value) -> Result<Value> {
     };
 
     gw.tokens
-        .put_persisted(gw.state.as_ref(), id, digest, policy.clone())
+        .put_persisted_token(gw.state.as_ref(), id, digest, policy.clone())
         .await?;
     Ok(json!({ "id": id, "policy": policy, "persisted": true }))
+}
+
+fn parse_time_window(payload: &Value) -> (i64, i64) {
+    let start_ms = payload.get("start_ms").and_then(Value::as_i64).unwrap_or(0);
+    let end_ms = payload
+        .get("end_ms")
+        .and_then(Value::as_i64)
+        .unwrap_or(i64::MAX);
+    (start_ms, end_ms)
+}
+
+fn parse_limit(payload: &Value, default: usize, max: usize) -> usize {
+    payload
+        .get("limit")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(default)
+        .clamp(1, max)
 }
 
 fn required_str<'a>(payload: &'a Value, field: &str) -> Result<&'a str> {
     payload
         .get(field)
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| KernelError::InvalidArgument(format!("missing non-empty string '{field}'")))
 }

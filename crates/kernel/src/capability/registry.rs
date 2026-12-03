@@ -117,7 +117,7 @@ pub struct CapabilityGroupMeta {
     pub exposure: CapabilityExposure,
     /// Concise capability claim surfaced in Foreground's `Zone 0B` when `exposure.allows_bot()`.
     pub claim: Option<String>,
-    /// Operational instructions injected into Bot's `Zone 0C` when `exposure.allows_bot()`.
+    /// Operational instructions injected into Bot's `Zone B0C` when `exposure.allows_bot()`.
     pub instructions: Option<String>,
 }
 
@@ -130,7 +130,7 @@ pub struct GroupClaim {
     pub claim: String,
 }
 
-/// Sorted `(group, instructions)` pair rendered into a Bot's `Zone 0C` system prompt.
+/// Sorted `(group, instructions)` pair rendered into a Bot's `Zone B0C` system prompt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupInstructions {
     /// Registered group name.
@@ -550,7 +550,7 @@ impl CapabilityRegistry {
         )
     }
 
-    /// Returns sorted `(group, instructions)` manuals of online `Bot | Both` groups for Bot's `Zone 0C`.
+    /// Returns sorted `(group, instructions)` manuals of online `Bot | Both` groups for Bot's `Zone B0C`.
     pub fn bot_group_instructions(&self) -> Arc<[GroupInstructions]> {
         Arc::clone(
             &self

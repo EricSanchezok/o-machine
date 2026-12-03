@@ -17,17 +17,18 @@ use crate::cancel::CancelToken;
 use crate::clock::Clock;
 use crate::error::Result;
 use crate::oracle::{GenerateRequest, InferCaller};
-use crate::runtime::{archive_transcript_budget, format_archive_transcript, select_foreground_cut};
+use crate::runtime::{
+    archive_transcript_budget, exceeds_compaction_watermark, format_archive_transcript,
+    select_foreground_cut,
+};
 use crate::store::{EventStore, StateStore, Timeline, load_uncompacted_events};
 use crate::telemetry::{Telemetry, TelemetryEntry};
 
 /// Reserved `StateStore` key storing [`ForegroundCompaction`].
 pub const FOREGROUND_COMPACTION_KEY: &str = "kernel:foreground:compaction";
 
-const FG_COMPACTOR_SYSTEM_PROMPT: &str = "\
-Summarize the archived Foreground timeline conversation concisely and factually.
-Preserve user preferences, active multi-thread contexts, key Bot IDs/outcomes, channel identifiers, and unresolved topics.
-Output plain Markdown summary text only.";
+const FOREGROUND_COMPACTOR_SYSTEM_PROMPT: &str =
+    include_str!("../../prompts/foreground_compactor_system.md").trim_ascii();
 
 /// Durable compaction cursor and rolling summary for `Timeline::Foreground`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,12 +97,10 @@ impl ForegroundCompactor {
     }
 
     /// Spawns a single-flight background compaction run if `used_tokens` crossed the soft watermark.
-    pub(crate) fn maybe_spawn(self: &Arc<Self>, used_tokens: u64, context_limit: usize) {
-        if self.watermark_pct == 0 || context_limit == 0 || self.shutdown.is_cancelled() {
-            return;
-        }
-        let threshold = (context_limit as u64).saturating_mul(u64::from(self.watermark_pct)) / 100;
-        if threshold == 0 || used_tokens < threshold {
+    pub(crate) fn maybe_spawn(self: &Arc<Self>, used_tokens: u64, max_context_tokens: usize) {
+        if self.shutdown.is_cancelled()
+            || !exceeds_compaction_watermark(used_tokens, max_context_tokens, self.watermark_pct)
+        {
             return;
         }
         if self.in_flight.swap(true, Ordering::AcqRel) {
@@ -117,7 +116,7 @@ impl ForegroundCompactor {
                 if let Err(err) = compactor
                     .run_once(
                         compactor.min_recent_groups,
-                        context_limit,
+                        max_context_tokens,
                         &compactor.shutdown,
                     )
                     .await
@@ -139,11 +138,11 @@ impl ForegroundCompactor {
     /// Stage-1 `ContextOverflow` self-healing after draining any in-flight background compaction.
     pub(crate) async fn compact_now(
         &self,
-        context_limit: usize,
+        max_context_tokens: usize,
         cancel: &CancelToken,
     ) -> Result<Option<ForegroundCompaction>> {
         self.drain().await;
-        self.run_once(1, context_limit, cancel).await
+        self.run_once(1, max_context_tokens, cancel).await
     }
 
     /// Awaits any in-flight background compaction task before shutdown.
@@ -158,7 +157,7 @@ impl ForegroundCompactor {
     async fn run_once(
         &self,
         min_recent_groups: usize,
-        context_limit: usize,
+        max_context_tokens: usize,
         cancel: &CancelToken,
     ) -> Result<Option<ForegroundCompaction>> {
         let current = self.load().await?;
@@ -177,7 +176,7 @@ impl ForegroundCompactor {
         let prompt = format_archive_transcript(
             prev_summary,
             &events[..cut_len],
-            archive_transcript_budget(context_limit),
+            archive_transcript_budget(max_context_tokens),
         );
         let raw_summary = self
             .infer
@@ -185,7 +184,7 @@ impl ForegroundCompactor {
                 GenerateRequest::prompt(
                     "kernel:foreground_compactor",
                     &self.model,
-                    FG_COMPACTOR_SYSTEM_PROMPT,
+                    FOREGROUND_COMPACTOR_SYSTEM_PROMPT,
                     prompt,
                 ),
                 cancel,

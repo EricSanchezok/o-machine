@@ -12,17 +12,14 @@ use crate::capability::GroupInstructions;
 use crate::error::Result;
 use crate::oracle::{Context, ModelSpec};
 use crate::runtime::{
-    ContextHook, DynamicInjector, HookTarget, HookView, StaticSlot, align_context_items,
+    ContextHook, HookTarget, StaticSlot, align_context_items, append_static_slots,
+    archived_summary_event, collect_dynamic_hook_parts,
 };
 use crate::store::{BlobStore, BotRecord, EventStore, Timeline, load_uncompacted_events};
 
-/// Compile-time neutral execution protocol anchored in `Bot Zone 0A`.
-pub(crate) const BOT_KERNEL_PROTOCOL: &str = "\
-# O-Machine Bot Execution Protocol
-1. You are a persistent specialist Bot operating on an isolated timeline.
-2. You have no direct output channel to human users. Ending a step without capability calls puts you back to `Idle` sleep without sending messages to anyone.
-3. Whenever you finish an assigned task, reach a milestone, encounter a blocker, or need to reply to `foreground` or a peer Bot, you MUST explicitly invoke `talk` (`to: \"foreground\"` or `to: \"<bot_id>\"`).
-4. Use `query_bots` to inspect active or historical peer Bots when cross-bot collaboration is needed.";
+/// Compile-time neutral execution protocol anchored in `Bot Zone B0A`.
+pub(crate) const BOT_KERNEL_PROTOCOL: &str =
+    include_str!("../../prompts/bot_kernel_protocol.md").trim_ascii();
 
 /// Dependencies used when projecting or refreshing a `Bot`'s [`Context`].
 pub(crate) struct BotContextBuild<'a> {
@@ -66,30 +63,19 @@ pub(crate) async fn build_bot_context(params: BotContextBuild<'_>) -> Result<Con
         items.push(project_bot_event(ev, params.blobs).await);
     }
 
-    let trigger_parts: Vec<Part> = params
-        .initial_events
-        .iter()
-        .flat_map(|ev| match &ev.kind {
-            EventKind::User { parts } => parts.clone(),
-            EventKind::Assistant(_) | EventKind::CapabilityResult { .. } => Vec::new(),
-        })
-        .collect();
-
-    let mut injector = DynamicInjector::new(params.max_dynamic_bytes);
-    let hook_view = HookView {
-        target: HookTarget::Bot {
+    let dynamic_parts = collect_dynamic_hook_parts(
+        HookTarget::Bot {
             id: &params.record.id,
             name: &params.record.name,
             role: &params.record.role,
         },
-        model: params.model,
-        trigger_parts: &trigger_parts,
-        now_ms: params.now_ms,
-    };
-    for hook in params.hooks {
-        hook.inject(&hook_view, &mut injector).await?;
-    }
-    let dynamic_parts = injector.into_parts();
+        params.model,
+        params.initial_events,
+        params.hooks,
+        params.max_dynamic_bytes,
+        params.now_ms,
+    )
+    .await?;
     if !dynamic_parts.is_empty() {
         items.push(EventKind::User {
             parts: dynamic_parts,
@@ -121,16 +107,10 @@ pub(crate) async fn rebuild_bot_items_after_compaction(
 
 fn push_bot_zone_b1(items: &mut Vec<EventKind>, record: &BotRecord) {
     if record.compacted_through_id > 0
-        && let Some(summary) = record
-            .compacted_summary
-            .as_deref()
-            .filter(|s| !s.is_empty())
+        && let Some(summary) = record.compacted_summary.as_deref()
+        && let Some(summary_item) = archived_summary_event(summary)
     {
-        items.push(EventKind::User {
-            parts: vec![Part::text(format!(
-                "<archived_history_summary>\n{summary}\n</archived_history_summary>"
-            ))],
-        });
+        items.push(summary_item);
     }
 
     if let Some(anchor) = &record.anchor
@@ -177,15 +157,7 @@ fn build_bot_system_zone(
         system.push(Part::text(manual));
     }
 
-    let mut used = 0_usize;
-    for slot in static_slots {
-        let text = slot.content.trim();
-        if text.is_empty() || used.saturating_add(text.len()) > max_static_bytes {
-            continue;
-        }
-        used += text.len();
-        system.push(Part::text(text));
-    }
+    append_static_slots(&mut system, static_slots, max_static_bytes);
 
     system
 }

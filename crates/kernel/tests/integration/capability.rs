@@ -207,7 +207,7 @@ async fn remote_epoch_superseding_heartbeat_progress_and_blob_offload_work() -> 
     h.kernel.gateway().set_bootstrap_token(
         "tok-node",
         kernel::gateway::TokenPolicy::capability_only(node_id),
-    );
+    )?;
 
     let group = CapabilityGroup {
         name: "shell".to_owned(),
@@ -369,7 +369,7 @@ async fn remote_detach_waits_normally_and_skips_cancel_on_preempt() -> TestResul
     h.kernel.gateway().set_bootstrap_token(
         "tok-ci",
         kernel::gateway::TokenPolicy::capability_only(node_id),
-    );
+    )?;
     let mut detach_spec = simple_spec("deploy");
     detach_spec.interrupt_policy = InterruptPolicy::Detach;
     let group = CapabilityGroup {
@@ -677,11 +677,11 @@ async fn registry_prevents_namespace_truncation_collision_and_cross_owner_overwr
     h.kernel.gateway().set_bootstrap_token(
         "tok-a",
         kernel::gateway::TokenPolicy::capability_only(long_a.clone()),
-    );
+    )?;
     h.kernel.gateway().set_bootstrap_token(
         "tok-b",
         kernel::gateway::TokenPolicy::capability_only(long_b.clone()),
-    );
+    )?;
 
     let shell_group = CapabilityGroup {
         name: "shell".to_owned(),
@@ -722,7 +722,7 @@ async fn registry_prevents_namespace_truncation_collision_and_cross_owner_overwr
     h.kernel.gateway().set_bootstrap_token(
         "tok-lab",
         kernel::gateway::TokenPolicy::capability_only(lab_id.clone()),
-    );
+    )?;
     let remote_collision = h.kernel.gateway().connect_capability(
         "tok-lab",
         &Source::new(lab_id, "node"),

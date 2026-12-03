@@ -12,19 +12,20 @@ use crate::cancel::CancelToken;
 use crate::clock::Clock;
 use crate::error::Result;
 use crate::oracle::{Context, GenerateRequest, InferCaller};
-use crate::runtime::{archive_transcript_budget, format_archive_transcript, select_bot_cut};
+use crate::runtime::{
+    archive_transcript_budget, exceeds_compaction_watermark, format_archive_transcript,
+    select_bot_cut,
+};
 use crate::store::{BlobStore, BotRecord, BotStore, EventStore, Timeline, load_uncompacted_events};
 use crate::telemetry::{Telemetry, TelemetryEntry, Usage};
 
-const BOT_COMPACTOR_SYSTEM_PROMPT: &str = "\
-Summarize the archived Bot execution log concisely and factually.
-Preserve concrete state, file paths, coordinates, identifiers, completed milestones, errors resolved, and key findings.
-Output plain Markdown summary text only.";
+const BOT_COMPACTOR_SYSTEM_PROMPT: &str =
+    include_str!("../../prompts/bot_compactor_system.md").trim_ascii();
 
 /// Dependencies for [`maybe_compact_bot`] and [`compact_bot_now`].
 pub(crate) struct BotCompactionDeps<'a> {
     pub(crate) model: &'a str,
-    pub(crate) context_limit: usize,
+    pub(crate) max_context_tokens: usize,
     pub(crate) watermark_pct: u8,
     pub(crate) min_recent_steps: usize,
     pub(crate) infer: &'a InferCaller,
@@ -44,11 +45,11 @@ pub(crate) async fn maybe_compact_bot(
     ctx: &mut Context,
     cancel: &CancelToken,
 ) -> Result<bool> {
-    if deps.watermark_pct == 0 || deps.context_limit == 0 {
-        return Ok(false);
-    }
-    let threshold = (deps.context_limit as u64).saturating_mul(u64::from(deps.watermark_pct)) / 100;
-    if threshold == 0 || usage.total_context_tokens() < threshold {
+    if !exceeds_compaction_watermark(
+        usage.total_context_tokens(),
+        deps.max_context_tokens,
+        deps.watermark_pct,
+    ) {
         return Ok(false);
     }
     compact_bot_now(deps, record, ctx, cancel).await
@@ -76,7 +77,7 @@ pub(crate) async fn compact_bot_now(
     let prompt = format_archive_transcript(
         record.compacted_summary.as_deref(),
         &history[..cut_len],
-        archive_transcript_budget(deps.context_limit),
+        archive_transcript_budget(deps.max_context_tokens),
     );
     let caller = format!("kernel:bot_compactor:{}", record.id);
     let summary = deps

@@ -105,7 +105,7 @@ impl TestHarness {
         let source_id = SourceId::new(sid)?;
         self.kernel
             .gateway()
-            .set_bootstrap_token(token, TokenPolicy::data_only(source_id.clone()));
+            .set_bootstrap_token(token, TokenPolicy::data_only(source_id.clone()))?;
         let (session, rx) = self
             .kernel
             .gateway()

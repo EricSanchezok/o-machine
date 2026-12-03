@@ -138,23 +138,18 @@ impl ForegroundDriver {
 
         let turn_id = self.turn_seq.fetch_add(1, Ordering::Relaxed);
         let turn_abort = self.shutdown.child();
-        let _fg_abort_guard = self.gateway.register_foreground_turn(turn_abort.clone());
+        let _foreground_abort_guard = self.gateway.register_foreground_turn(turn_abort.clone());
 
-        let model_spec = self.oracle.model(&self.model).unwrap_or_else(|| ModelSpec {
-            id: self.model.clone(),
-            vendor: "unknown".to_owned(),
-            supported_mimes: vec!["*/*".to_owned()],
-            max_context_tokens: 128_000,
-            max_output_tokens: 8_192,
-        });
-        let context_limit_u64 = u64::try_from(model_spec.max_context_tokens).unwrap_or(u64::MAX);
+        let model_spec = self
+            .oracle
+            .model(&self.model)
+            .unwrap_or_else(|| ModelSpec::fallback(&self.model));
 
         let mut host = ForegroundTurnHost {
             driver: self,
             actor_id: "foreground".to_owned(),
             turn_id,
-            context_limit: model_spec.max_context_tokens,
-            context_limit_u64,
+            max_context_tokens: model_spec.max_context_tokens,
             last_used_tokens: 0,
         };
 
@@ -182,10 +177,10 @@ impl ForegroundDriver {
         })
         .await?;
 
-        let fg_specs = self.capabilities.foreground_capabilities();
+        let foreground_specs = self.capabilities.foreground_capabilities();
         let deps = TurnDeps {
             model: &self.model,
-            capability_specs: &fg_specs,
+            capability_specs: &foreground_specs,
             budget: RunBudget::default(),
             capability_idle_timeout: self.capability_idle_timeout,
             stuck_warn_threshold: self.stuck_warn_threshold,
@@ -251,8 +246,7 @@ struct ForegroundTurnHost<'a> {
     driver: &'a ForegroundDriver,
     actor_id: String,
     turn_id: u64,
-    context_limit: usize,
-    context_limit_u64: u64,
+    max_context_tokens: usize,
     last_used_tokens: u64,
 }
 
@@ -352,9 +346,10 @@ impl TurnHost for ForegroundTurnHost<'_> {
 
     async fn record_step_usage(&mut self, usage: &Usage) -> Result<()> {
         self.last_used_tokens = usage.total_context_tokens();
+        let max_context_u64 = u64::try_from(self.max_context_tokens).unwrap_or(u64::MAX);
         self.driver
             .metrics
-            .set_foreground_context(self.last_used_tokens, self.context_limit_u64);
+            .set_foreground_context(self.last_used_tokens, max_context_u64);
         Ok(())
     }
 
@@ -362,7 +357,7 @@ impl TurnHost for ForegroundTurnHost<'_> {
         match self
             .driver
             .compactor
-            .compact_now(self.context_limit, cancel)
+            .compact_now(self.max_context_tokens, cancel)
             .await
         {
             Ok(Some(compaction)) => {

@@ -46,6 +46,19 @@ pub struct ModelSpec {
 }
 
 impl ModelSpec {
+    /// Conservative fallback specification used when an [`Oracle`] does not publish metadata
+    /// for a configured model route/ID.
+    #[must_use]
+    pub fn fallback(model_id: impl Into<String>) -> Self {
+        Self {
+            id: model_id.into(),
+            vendor: "unknown".to_owned(),
+            supported_mimes: vec!["text/*".to_owned()],
+            max_context_tokens: 128_000,
+            max_output_tokens: 8_192,
+        }
+    }
+
     /// Checks whether `mime` (stripping optional `; charset=...` parameters) matches any pattern
     /// in [`ModelSpec::supported_mimes`] (`"*/*"`, `"type/*"`, or exact `"type/subtype"`).
     pub fn supports_mime(&self, mime: &str) -> bool {
