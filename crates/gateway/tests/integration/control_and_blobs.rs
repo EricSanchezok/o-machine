@@ -6,7 +6,7 @@
 //! raw binary Blob upload / `HEAD` / `GET` / `ETag` `304` / RFC 9110 `Range` `206` & `416` / `413`.
 
 use bytes::Bytes;
-use gateway::{GatewayError, GatewayServerConfig};
+use gateway::{GatewayError, ServerConfig};
 use proto::event::BlobData;
 use serde_json::json;
 
@@ -57,9 +57,9 @@ async fn healthz_and_control_rpcs_enforce_auth_and_plane_permissions() -> TestRe
 
 #[tokio::test]
 async fn blobs_support_raw_upload_head_get_etag_304_range_206_416_and_413() -> TestResult {
-    let cfg = GatewayServerConfig {
+    let cfg = ServerConfig {
         max_blob_upload_bytes: 32 * 1024,
-        ..GatewayServerConfig::default()
+        ..ServerConfig::default()
     };
     let rig = GatewayTestRig::start_with_config(cfg).await?;
     let admin = rig.client(TOKEN_CONTROL)?;

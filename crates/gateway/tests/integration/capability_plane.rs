@@ -11,7 +11,7 @@ use gateway::GatewayError;
 use proto::SourceId;
 use proto::capability::{CapabilityExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy};
 use proto::event::{EventKind, Part, Priority, Source};
-use proto::wire::{CapabilityInbound, ServerFrame, StreamFrame};
+use proto::wire::{CapabilityServerFrame, DataServerFrame, StreamFrame};
 use serde_json::json;
 
 use crate::TestResult;
@@ -89,14 +89,14 @@ async fn capability_plane_remote_invoke_and_heartbeat() -> TestResult {
     let Some(inbound) = timeout_op("capability invoke", node_conn.recv()).await? else {
         return Err("node_conn closed before invoke".into());
     };
-    let CapabilityInbound::Invoke {
+    let CapabilityServerFrame::Invoke {
         call_id,
         group,
         name,
         args,
     } = inbound?
     else {
-        return Err("expected CapabilityInbound::Invoke".into());
+        return Err("expected CapabilityServerFrame::Invoke".into());
     };
     assert_eq!(group, "mac_tools");
     assert_eq!(name, "run_local");
@@ -166,7 +166,7 @@ async fn capability_plane_wrong_plane_rejected_and_epoch_takeover_succeeds() -> 
     let Some(inbound2) = timeout_op("takeover invoke", node_conn2.recv()).await? else {
         return Err("node_conn2 closed before invoke".into());
     };
-    let CapabilityInbound::Invoke { call_id: cid2, .. } = inbound2? else {
+    let CapabilityServerFrame::Invoke { call_id: cid2, .. } = inbound2? else {
         return Err("expected Invoke on node_conn2".into());
     };
     node_conn2
@@ -193,7 +193,7 @@ async fn drain_until_turn_end(
             return Err("data_conn closed before StreamFrame::End".into());
         };
         match frame? {
-            ServerFrame::Stream {
+            DataServerFrame::Stream {
                 frame:
                     StreamFrame::CapabilityResult {
                         parts, is_error, ..
@@ -207,7 +207,7 @@ async fn drain_until_turn_end(
                     saw_tool = true;
                 }
             }
-            ServerFrame::Event { event } => {
+            DataServerFrame::Event { event } => {
                 if let EventKind::Assistant(turn) = event.kind
                     && expected_outbound_text.is_some()
                     && turn.parts.first().and_then(Part::as_text) == expected_outbound_text
@@ -215,7 +215,7 @@ async fn drain_until_turn_end(
                     saw_outbound = true;
                 }
             }
-            ServerFrame::Stream {
+            DataServerFrame::Stream {
                 frame: StreamFrame::End { .. },
                 ..
             } => break,

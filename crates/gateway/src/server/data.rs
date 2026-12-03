@@ -11,7 +11,7 @@ use axum::response::Response;
 use kernel::KernelError;
 use kernel::gateway::DataSession;
 use proto::event::Source;
-use proto::wire::{ClientFrame, ServerFrame, StreamFrame};
+use proto::wire::{DataClientFrame, DataServerFrame, StreamFrame};
 use serde::Deserialize;
 use tokio::sync::mpsc;
 
@@ -76,14 +76,14 @@ pub(super) async fn handle_ws_upgrade(
 async fn run_data_socket(
     state: ServerState,
     session: DataSession,
-    mut server_rx: mpsc::Receiver<ServerFrame>,
+    mut server_rx: mpsc::Receiver<DataServerFrame>,
     codec: CodecKind,
     socket: WebSocket,
 ) {
     let max_frame = state.config.max_ws_frame_bytes;
     let (out_tx, out_rx) = mpsc::channel::<OutboundWs>(256);
 
-    // Forward kernel-originated `ServerFrame`s into the encoded WebSocket writer queue.
+    // Forward kernel-originated `DataServerFrame`s into the encoded WebSocket writer queue.
     let forward_tx = out_tx.clone();
     let forward_shutdown = state.shutdown.clone();
     let forward_task = tokio::spawn(async move {
@@ -134,7 +134,7 @@ async fn handle_inbound_payload(
     max_frame: usize,
     payload: WirePayload,
 ) -> bool {
-    let frame: ClientFrame = match codec.decode_frame(&payload, max_frame) {
+    let frame: DataClientFrame = match codec.decode_frame(&payload, max_frame) {
         Ok(frame) => frame,
         Err(err) => {
             let close_code = match err {
@@ -152,7 +152,7 @@ async fn handle_inbound_payload(
     if let Err(err) = state
         .kernel
         .gateway()
-        .handle_client_frame(session, frame)
+        .handle_data_frame(session, frame)
         .await
     {
         send_stream_error(
@@ -180,7 +180,7 @@ async fn send_stream_error(
     message: String,
     retryable: bool,
 ) {
-    let err_frame = ServerFrame::Stream {
+    let err_frame = DataServerFrame::Stream {
         turn_id: 0,
         frame: StreamFrame::Error {
             code: code.to_owned(),

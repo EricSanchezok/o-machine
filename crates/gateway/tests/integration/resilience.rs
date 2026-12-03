@@ -2,17 +2,17 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! End-to-end resilience tests: `ResilientDataClient` reconnect + automatic `Sync` catch-up,
-//! `ResilientCapabilityClient` automatic re-registration, Ping/Pong dead-peer eviction, and
+//! End-to-end resilience tests: `ResilientDataConnection` reconnect + automatic `Sync` catch-up,
+//! `ResilientCapabilityConnection` automatic re-registration, Ping/Pong dead-peer eviction, and
 //! graceful `GatewayServer::shutdown` draining.
 
 use std::time::Duration;
 
-use gateway::{CapabilityClientEvent, DataClientEvent, GatewayServerConfig, ReconnectPolicy};
+use gateway::{CapabilityEvent, DataEvent, ReconnectPolicy, ServerConfig};
 use proto::SourceId;
 use proto::capability::{CapabilityExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy};
 use proto::event::{EventKind, Part, Priority, Source};
-use proto::wire::{CapabilityInbound, ServerFrame, StreamFrame};
+use proto::wire::{CapabilityServerFrame, DataServerFrame, StreamFrame};
 use serde_json::json;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -51,10 +51,7 @@ async fn resilient_data_client_reconnects_and_auto_syncs_missed_events() -> Test
 
     // 1. Initial connection succeeds.
     let first = timeout_op("initial Connected", resilient.recv()).await?;
-    assert_eq!(
-        first,
-        Some(DataClientEvent::Connected { reconnected: false })
-    );
+    assert_eq!(first, Some(DataEvent::Connected { reconnected: false }));
 
     resilient
         .send(
@@ -68,11 +65,11 @@ async fn resilient_data_client_reconnects_and_auto_syncs_missed_events() -> Test
     // Drain until turn 1 finishes and cursor has advanced.
     loop {
         let Some(evt) = timeout_op("turn 1 event", resilient.recv()).await? else {
-            return Err("ResilientDataClient closed unexpectedly".into());
+            return Err("ResilientDataConnection closed unexpectedly".into());
         };
         if matches!(
             evt,
-            DataClientEvent::Frame(ServerFrame::Stream {
+            DataEvent::Frame(DataServerFrame::Stream {
                 frame: StreamFrame::End { .. },
                 ..
             })
@@ -87,11 +84,11 @@ async fn resilient_data_client_reconnects_and_auto_syncs_missed_events() -> Test
     rig.stop_server().await?;
     loop {
         let Some(evt) = timeout_op("disconnect notification", resilient.recv()).await? else {
-            return Err("ResilientDataClient ended instead of retrying".into());
+            return Err("ResilientDataConnection ended instead of retrying".into());
         };
         if matches!(
             evt,
-            DataClientEvent::Disconnected {
+            DataEvent::Disconnected {
                 will_retry: true,
                 ..
             }
@@ -110,11 +107,11 @@ async fn resilient_data_client_reconnects_and_auto_syncs_missed_events() -> Test
     let mut saw_missed_event = false;
     while !saw_missed_event {
         let Some(evt) = timeout_op("reconnect & auto-sync", resilient.recv()).await? else {
-            return Err("ResilientDataClient closed before recovering missed event".into());
+            return Err("ResilientDataConnection closed before recovering missed event".into());
         };
         match evt {
-            DataClientEvent::Connected { reconnected: true } => saw_reconnected = true,
-            DataClientEvent::Frame(ServerFrame::Sync { events, .. }) => {
+            DataEvent::Connected { reconnected: true } => saw_reconnected = true,
+            DataEvent::Frame(DataServerFrame::Sync { events, .. }) => {
                 for ev in events {
                     if let EventKind::Assistant(turn) = ev.kind
                         && turn.parts.first().and_then(Part::as_text)
@@ -150,9 +147,9 @@ async fn inject_offline_outbound_reply(rig: &GatewayTestRig, reply_text: &str) -
     )?;
     rig.kernel
         .gateway()
-        .handle_client_frame(
+        .handle_data_frame(
             &offline_session,
-            proto::wire::ClientFrame::Send {
+            proto::wire::DataClientFrame::Send {
                 idempotency_key: "idem-offline-2".to_owned(),
                 parts: vec![Part::text("trigger offline reply")],
                 source: offline_session.source().clone(),
@@ -191,7 +188,7 @@ async fn resilient_capability_client_re_registers_after_server_restart() -> Test
     let first = timeout_op("initial Registered", node.recv()).await?;
     assert_eq!(
         first,
-        Some(CapabilityClientEvent::Registered { reconnected: false })
+        Some(CapabilityEvent::Registered { reconnected: false })
     );
 
     // Restart GatewayServer on same port -> node automatically reconnects and re-registers!
@@ -199,9 +196,9 @@ async fn resilient_capability_client_re_registers_after_server_restart() -> Test
 
     loop {
         let Some(evt) = timeout_op("re-registered event", node.recv()).await? else {
-            return Err("ResilientCapabilityClient stopped instead of re-registering".into());
+            return Err("ResilientCapabilityConnection stopped instead of re-registering".into());
         };
-        if matches!(evt, CapabilityClientEvent::Registered { reconnected: true }) {
+        if matches!(evt, CapabilityEvent::Registered { reconnected: true }) {
             break;
         }
     }
@@ -230,8 +227,7 @@ async fn resilient_capability_client_re_registers_after_server_restart() -> Test
         let Some(evt) = timeout_op("edge invoke", node.recv()).await? else {
             return Err("node closed before invoke".into());
         };
-        if let CapabilityClientEvent::Inbound(CapabilityInbound::Invoke { call_id, name, .. }) = evt
-        {
+        if let CapabilityEvent::Inbound(CapabilityServerFrame::Invoke { call_id, name, .. }) = evt {
             assert_eq!(name, "ping_edge");
             break call_id;
         }
@@ -245,7 +241,7 @@ async fn resilient_capability_client_re_registers_after_server_restart() -> Test
         };
         if matches!(
             frame?,
-            ServerFrame::Stream {
+            DataServerFrame::Stream {
                 frame: StreamFrame::End { .. },
                 ..
             }
@@ -261,11 +257,11 @@ async fn resilient_capability_client_re_registers_after_server_restart() -> Test
 
 #[tokio::test]
 async fn server_evicts_unresponsive_peer_on_pong_timeout_and_drains_on_shutdown() -> TestResult {
-    let server_cfg = GatewayServerConfig {
+    let server_cfg = ServerConfig {
         ping_interval: Duration::from_millis(40),
         pong_timeout: Duration::from_millis(120),
         write_timeout: Duration::from_millis(200),
-        ..GatewayServerConfig::default()
+        ..ServerConfig::default()
     };
     let mut rig = GatewayTestRig::start_with_config(server_cfg).await?;
     let probe = rig.client(TOKEN_DATA)?;

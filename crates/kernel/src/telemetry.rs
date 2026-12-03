@@ -106,7 +106,7 @@ pub struct MetricsSnapshot {
     pub active_data_sessions: u64,
     /// Currently connected Capability Plane remote node sessions.
     pub active_capability_sessions: u64,
-    /// Cumulative transient `ServerFrame::Stream` frames dropped due to slow client buffers.
+    /// Cumulative transient `DataServerFrame::Stream` frames dropped due to slow client buffers.
     pub dropped_stream_frames_total: u64,
     /// Cumulative `Oracle` inference calls completed since boot.
     pub infer_calls_total: u64,

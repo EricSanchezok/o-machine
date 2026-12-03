@@ -57,6 +57,7 @@ impl OracleRouter {
     pub fn with_catalog(config: OracleConfig, catalog: ModelCatalog) -> kernel::Result<Self> {
         let client = reqwest::Client::builder()
             .connect_timeout(config.connect_timeout)
+            .tcp_nodelay(true)
             .build()
             .map_err(|err| {
                 KernelError::oracle(
@@ -127,7 +128,7 @@ impl OracleRouter {
     }
 
     /// Lists all currently registered route aliases in deterministic lexicographical order.
-    pub fn route_names(&self) -> Vec<String> {
+    pub fn route_aliases(&self) -> Vec<String> {
         read_lock(&self.state).routes.keys().cloned().collect()
     }
 

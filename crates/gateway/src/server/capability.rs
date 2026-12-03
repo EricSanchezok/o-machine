@@ -10,7 +10,7 @@ use axum::http::HeaderMap;
 use axum::response::Response;
 use futures_util::{SinkExt, StreamExt};
 use kernel::capability::CapabilitySession;
-use proto::wire::{CapabilityInbound, CapabilityOutbound};
+use proto::wire::{CapabilityNodeFrame, CapabilityServerFrame};
 use tokio::sync::mpsc;
 
 use super::ServerState;
@@ -109,7 +109,7 @@ async fn serve_capability_socket(
             let session = &session;
             let out_tx = &out_tx;
             async move {
-                let frame: CapabilityOutbound = match codec.decode_frame(&payload, max_frame) {
+                let frame: CapabilityNodeFrame = match codec.decode_frame(&payload, max_frame) {
                     Ok(frame) => frame,
                     Err(err) => {
                         let code = match err {
@@ -140,7 +140,7 @@ async fn await_initial_register(
     token: &str,
     codec: CodecKind,
     max_frame: usize,
-) -> Option<(CapabilitySession, mpsc::Receiver<CapabilityInbound>)> {
+) -> Option<(CapabilitySession, mpsc::Receiver<CapabilityServerFrame>)> {
     let deadline = tokio::time::Instant::now() + state.config.register_timeout;
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -169,7 +169,7 @@ async fn await_initial_register(
             continue;
         };
 
-        let frame: CapabilityOutbound = match codec.decode_frame(&payload, max_frame) {
+        let frame: CapabilityNodeFrame = match codec.decode_frame(&payload, max_frame) {
             Ok(frame) => frame,
             Err(err) => {
                 let code = match err {
@@ -181,7 +181,7 @@ async fn await_initial_register(
             }
         };
 
-        if let CapabilityOutbound::Register { source, groups } = frame {
+        if let CapabilityNodeFrame::Register { source, groups } = frame {
             match state
                 .kernel
                 .gateway()

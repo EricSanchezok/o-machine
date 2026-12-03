@@ -210,7 +210,7 @@ pub fn sanitize_header_filename(raw: &str) -> Option<String> {
 }
 
 /// Normalizes an HTTP/HTTPS/WS/WSS base URL into an HTTP(S) base URL without trailing slash.
-pub fn normalize_http_base_url(raw: &str) -> Result<String> {
+pub fn normalize_endpoint_url(raw: &str) -> Result<String> {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         return Ok(trimmed.to_owned());
@@ -228,7 +228,7 @@ pub fn normalize_http_base_url(raw: &str) -> Result<String> {
 
 /// Returns `true` when `http_base_url` targets the local loopback interface (`localhost`,
 /// `127.0.0.0/8`, or `[::1]`), allowing clients to bypass OS HTTP/SOCKS proxies cleanly.
-pub fn is_loopback_base_url(http_base_url: &str) -> bool {
+pub fn is_loopback_endpoint(http_base_url: &str) -> bool {
     let rest = http_base_url
         .strip_prefix("http://")
         .or_else(|| http_base_url.strip_prefix("https://"))
@@ -246,7 +246,7 @@ pub fn is_loopback_base_url(http_base_url: &str) -> bool {
 
 /// Converts an HTTP(S) or WS(S) base URL plus path suffix into a WebSocket URL (`ws://` or `wss://`).
 pub fn build_ws_url(base_url: &str, path_and_query: &str) -> Result<String> {
-    let http_base = normalize_http_base_url(base_url)?;
+    let http_base = normalize_endpoint_url(base_url)?;
     let ws_base = if let Some(rest) = http_base.strip_prefix("https://") {
         format!("wss://{rest}")
     } else if let Some(rest) = http_base.strip_prefix("http://") {

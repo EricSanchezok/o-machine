@@ -30,7 +30,7 @@ pub enum Priority {
 }
 
 impl Priority {
-    /// Serde default helper returning [`Priority::High`] for external human `ClientFrame::Send`.
+    /// Serde default helper returning [`Priority::High`] for external human `DataClientFrame::Send`.
     #[inline]
     pub const fn high() -> Self {
         Self::High
@@ -46,7 +46,7 @@ pub enum EventStream {
     Foreground,
     /// Isolated consciousness and tool-execution tape of a specialist `Bot`.
     Bot(BotId),
-    /// User-visible conversation ledger of an external endpoint channel (`ClientFrame::Sync`).
+    /// User-visible conversation ledger of an external endpoint channel (`DataClientFrame::Sync`).
     Channel(SourceId),
 }
 

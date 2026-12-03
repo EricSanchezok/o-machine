@@ -26,18 +26,26 @@ async-trait = "0.1.92"
 axum = { version = "0.8", features = ["ws", "http2"] }
 base64 = "0.23"
 bytes = "1.12.2"
+clap = { version = "4.6", features = ["derive", "env"] }
+ed25519-dalek = "3.0"
 flate2 = "1"
 futures-util = "0.3"
 httpdate = "1"
+qrcode = { version = "0.15", default-features = false, features = ["std"] }
 rand = "0.10"
 reqwest = { version = "0.13", features = ["gzip", "brotli"] }
 serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json = "1.0.154"
+sha2 = "0.11"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "sync", "time", "macros"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 tokio-util = { version = "0.7.20", default-features = false }
+toml = "1.2"
 tower-http = { version = "0.6", features = ["cors", "limit"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+zeroize = "1.9"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

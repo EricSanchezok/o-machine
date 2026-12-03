@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use gateway::{GatewayClient, GatewayClientConfig, GatewayServer, GatewayServerConfig};
+use gateway::{ClientConfig, GatewayServer, OMachineClient, ServerConfig};
 use kernel::gateway::TokenPolicy;
 use kernel::oracle::{FinishReason, InferDelta, InferOutcome, InferRequest, ModelSpec, Oracle};
 use kernel::store::BlobStore;
@@ -171,7 +171,7 @@ pub(crate) struct GatewayTestRig {
     pub(crate) oracle: Arc<ScriptedOracle>,
     pub(crate) addr: SocketAddr,
     pub(crate) base_url: String,
-    server_config: GatewayServerConfig,
+    server_config: ServerConfig,
     server: Option<GatewayServer>,
     task: Option<JoinHandle<gateway::Result<()>>>,
     kernel_task: Option<JoinHandle<()>>,
@@ -179,11 +179,11 @@ pub(crate) struct GatewayTestRig {
 
 impl GatewayTestRig {
     pub(crate) async fn start() -> Result<Self, Box<dyn std::error::Error>> {
-        Self::start_with_config(GatewayServerConfig::default()).await
+        Self::start_with_config(ServerConfig::default()).await
     }
 
     pub(crate) async fn start_with_config(
-        server_config: GatewayServerConfig,
+        server_config: ServerConfig,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let oracle = Arc::new(ScriptedOracle::default());
         let deps = StorageBundle::in_memory()
@@ -238,19 +238,19 @@ impl GatewayTestRig {
         })
     }
 
-    pub(crate) fn client(&self, token: &str) -> Result<GatewayClient, Box<dyn std::error::Error>> {
-        let cfg = GatewayClientConfig::new(&self.base_url, token);
-        Ok(GatewayClient::new(cfg)?)
+    pub(crate) fn client(&self, token: &str) -> Result<OMachineClient, Box<dyn std::error::Error>> {
+        let cfg = ClientConfig::new(&self.base_url, token);
+        Ok(OMachineClient::new(cfg)?)
     }
 
     pub(crate) fn client_with(
         &self,
         token: &str,
-        configure: impl FnOnce(&mut GatewayClientConfig),
-    ) -> Result<GatewayClient, Box<dyn std::error::Error>> {
-        let mut cfg = GatewayClientConfig::new(&self.base_url, token);
+        configure: impl FnOnce(&mut ClientConfig),
+    ) -> Result<OMachineClient, Box<dyn std::error::Error>> {
+        let mut cfg = ClientConfig::new(&self.base_url, token);
         configure(&mut cfg);
-        Ok(GatewayClient::new(cfg)?)
+        Ok(OMachineClient::new(cfg)?)
     }
 
     /// Gracefully stops the running HTTP/WS server without stopping the underlying `Kernel`.

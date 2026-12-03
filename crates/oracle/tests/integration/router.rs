@@ -18,7 +18,7 @@ use oracle::{
 };
 use proto::SourceId;
 use proto::event::{EventKind, Part, Priority, Source};
-use proto::wire::ClientFrame;
+use proto::wire::DataClientFrame;
 use storage::InMemoryStorage;
 use storage::in_memory::InMemoryBlobStore;
 use tokio::sync::Notify;
@@ -256,9 +256,9 @@ async fn hot_reload_day0_passthrough_etag_refresh_and_live_kernel_smoke() -> Tes
     let (session, _rx) = kernel.gateway().connect_data("tok-live", source.clone())?;
     kernel
         .gateway()
-        .handle_client_frame(
+        .handle_data_frame(
             &session,
-            ClientFrame::Send {
+            DataClientFrame::Send {
                 idempotency_key: "live-1".to_owned(),
                 parts: vec![Part::text("say hi")],
                 source,

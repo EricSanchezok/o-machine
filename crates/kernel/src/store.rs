@@ -114,7 +114,7 @@ pub enum Timeline<'a> {
     Foreground,
     /// Isolated trajectory sub-tape of a specialist `Bot`.
     Bot(&'a str),
-    /// User-visible external channel conversation ledger (`ClientFrame::Sync`).
+    /// User-visible external channel conversation ledger (`DataClientFrame::Sync`).
     Channel(&'a str),
 }
 

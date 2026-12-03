@@ -13,7 +13,7 @@ use crate::event::{Event, Part, Priority, Source};
 /// Data Plane client-to-cloud frame.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum ClientFrame {
+pub enum DataClientFrame {
     /// Paginated catch-up request for channel-ledger events scoped to this connection's `SourceId`.
     Sync { since_id: u64, limit: u32 },
     /// Idempotent submission of new input parts (defaults to `Priority::High`; pass `Urgent` for barge-in).
@@ -28,7 +28,7 @@ pub enum ClientFrame {
     Cancel,
 }
 
-/// Transient incremental mind-telemetry frame within a `ServerFrame::Stream`.
+/// Transient incremental mind-telemetry frame within a `DataServerFrame::Stream`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StreamFrame {
@@ -66,13 +66,13 @@ pub enum StreamFrame {
 /// Data Plane cloud-to-client frame.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum ServerFrame {
-    /// Receipt confirming idempotent persistence of a `ClientFrame::Send`.
+pub enum DataServerFrame {
+    /// Receipt confirming idempotent persistence of a `DataClientFrame::Send`.
     Ack {
         idempotency_key: String,
         event_id: u64,
     },
-    /// Paginated response to `ClientFrame::Sync`.
+    /// Paginated response to `DataClientFrame::Sync`.
     Sync { events: Vec<Event>, has_more: bool },
     /// Ephemeral live Foreground mind telemetry frame (orthogonal to outbound `send` events).
     Stream { turn_id: u64, frame: StreamFrame },
@@ -103,7 +103,7 @@ pub struct ControlResponse {
 /// Capability Plane remote-node-to-cloud frame.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum CapabilityOutbound {
+pub enum CapabilityNodeFrame {
     /// Dynamic registration of capability groups exposed by this remote node or MCP bridge.
     Register {
         source: Source,
@@ -116,7 +116,7 @@ pub enum CapabilityOutbound {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<String>,
     },
-    /// Execution result for a previously dispatched `CapabilityInbound::Invoke`.
+    /// Execution result for a previously dispatched `CapabilityServerFrame::Invoke`.
     InvokeResult {
         call_id: String,
         parts: Vec<Part>,
@@ -128,7 +128,7 @@ pub enum CapabilityOutbound {
 /// Capability Plane cloud-to-remote-node frame.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum CapabilityInbound {
+pub enum CapabilityServerFrame {
     /// Dispatches a capability execution to the remote node.
     Invoke {
         call_id: String,

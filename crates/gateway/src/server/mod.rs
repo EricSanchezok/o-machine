@@ -46,7 +46,7 @@ pub const DEFAULT_MAX_BLOB_UPLOAD_BYTES: usize = 50 * 1024 * 1024;
 
 /// Operational limits, timeouts, and CORS policy for [`GatewayServer`].
 #[derive(Debug, Clone)]
-pub struct GatewayServerConfig {
+pub struct ServerConfig {
     /// Interval between outbound WebSocket Ping liveness probes.
     pub ping_interval: Duration,
     /// Maximum elapsed silence before evicting an unresponsive WebSocket peer.
@@ -65,7 +65,7 @@ pub struct GatewayServerConfig {
     pub cors_allowed_origins: Option<Vec<String>>,
 }
 
-impl Default for GatewayServerConfig {
+impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             ping_interval: DEFAULT_PING_INTERVAL,
@@ -83,7 +83,7 @@ impl Default for GatewayServerConfig {
 #[derive(Clone)]
 pub(super) struct ServerState {
     pub(super) kernel: Arc<Kernel>,
-    pub(super) config: Arc<GatewayServerConfig>,
+    pub(super) config: Arc<ServerConfig>,
     pub(super) shutdown: CancelToken,
 }
 
@@ -95,16 +95,12 @@ pub struct GatewayServer {
 
 impl GatewayServer {
     /// Constructs a [`GatewayServer`] wrapping `kernel` with `config` and an independent shutdown token.
-    pub fn new(kernel: Arc<Kernel>, config: GatewayServerConfig) -> Self {
+    pub fn new(kernel: Arc<Kernel>, config: ServerConfig) -> Self {
         Self::with_shutdown(kernel, config, CancelToken::new())
     }
 
     /// Constructs a [`GatewayServer`] wired to an external [`CancelToken`] for coordinated shutdown.
-    pub fn with_shutdown(
-        kernel: Arc<Kernel>,
-        config: GatewayServerConfig,
-        shutdown: CancelToken,
-    ) -> Self {
+    pub fn with_shutdown(kernel: Arc<Kernel>, config: ServerConfig, shutdown: CancelToken) -> Self {
         Self {
             state: ServerState {
                 kernel,

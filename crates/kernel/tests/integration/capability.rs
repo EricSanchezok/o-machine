@@ -18,7 +18,7 @@ use proto::capability::{
     decode_capability_name, is_valid_group_name,
 };
 use proto::event::{AssistantTurn, EventKind, Part, Priority, Source};
-use proto::wire::{CapabilityInbound, CapabilityOutbound};
+use proto::wire::{CapabilityNodeFrame, CapabilityServerFrame};
 use proto::{SourceId, Value};
 use serde_json::json;
 use tokio::sync::Notify;
@@ -70,15 +70,15 @@ fn register_test_exposure_groups(h: &TestHarness) -> TestResult {
 fn spawn_remote_shell_worker(
     gw: Arc<kernel::gateway::Gateway>,
     live_sess: kernel::capability::CapabilitySession,
-    mut live_rx: tokio::sync::mpsc::Receiver<CapabilityInbound>,
+    mut live_rx: tokio::sync::mpsc::Receiver<CapabilityServerFrame>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        if let Some(CapabilityInbound::Invoke { call_id, .. }) = live_rx.recv().await {
+        if let Some(CapabilityServerFrame::Invoke { call_id, .. }) = live_rx.recv().await {
             for _ in 0..3 {
                 tokio::time::sleep(Duration::from_millis(30)).await;
                 let _ = gw.handle_capability_frame(
                     &live_sess,
-                    CapabilityOutbound::InvokeProgress {
+                    CapabilityNodeFrame::InvokeProgress {
                         call_id: call_id.clone(),
                         message: Some("compiling...".to_owned()),
                     },
@@ -87,7 +87,7 @@ fn spawn_remote_shell_worker(
             let big = "LINE_DATA_0123456789\n".repeat(10);
             let _ = gw.handle_capability_frame(
                 &live_sess,
-                CapabilityOutbound::InvokeResult {
+                CapabilityNodeFrame::InvokeResult {
                     call_id,
                     parts: vec![Part::text(big)],
                     is_error: false,
@@ -394,12 +394,12 @@ async fn remote_detach_waits_normally_and_skips_cancel_on_preempt() -> TestResul
     let gw = Arc::clone(h.kernel.gateway());
     let h_step = Arc::clone(&h);
     let step1 = tokio::spawn(async move { h_step.kernel.step().await });
-    let Some(CapabilityInbound::Invoke { call_id, .. }) = cap_rx.recv().await else {
+    let Some(CapabilityServerFrame::Invoke { call_id, .. }) = cap_rx.recv().await else {
         return Err("expected first remote Invoke".into());
     };
     gw.handle_capability_frame(
         &cap_sess,
-        CapabilityOutbound::InvokeResult {
+        CapabilityNodeFrame::InvokeResult {
             call_id,
             parts: vec![Part::text("deploy-v1-ok")],
             is_error: false,
@@ -432,7 +432,7 @@ async fn remote_detach_waits_normally_and_skips_cancel_on_preempt() -> TestResul
 
     let h_step2 = Arc::clone(&h);
     let step2 = tokio::spawn(async move { h_step2.kernel.step().await });
-    let Some(CapabilityInbound::Invoke { .. }) = cap_rx.recv().await else {
+    let Some(CapabilityServerFrame::Invoke { .. }) = cap_rx.recv().await else {
         return Err("expected second remote Invoke".into());
     };
     send_priority_frame(&h, &session, "d2-urg", "pivot now", Priority::Urgent).await?;

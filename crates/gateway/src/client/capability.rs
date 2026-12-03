@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Capability Plane direct connection ([`CapabilityConnection`]) and self-healing remote-node
-//! client ([`ResilientCapabilityClient`]) with automatic re-registration and monotonic `epoch`
+//! client ([`ResilientCapabilityConnection`]) with automatic re-registration and monotonic `epoch`
 //! takeover.
 
 use std::sync::Arc;
@@ -11,10 +11,10 @@ use std::sync::Arc;
 use kernel::CancelToken;
 use proto::capability::CapabilityGroup;
 use proto::event::{Part, Source};
-use proto::wire::{CapabilityInbound, CapabilityOutbound};
+use proto::wire::{CapabilityNodeFrame, CapabilityServerFrame};
 use tokio::sync::mpsc;
 
-use super::GatewayClientConfig;
+use super::ClientConfig;
 use super::ws::ClientWsSession;
 use crate::codec::CodecKind;
 use crate::error::{GatewayError, Result};
@@ -22,17 +22,17 @@ use crate::protocol::PATH_CAPABILITY;
 
 /// Direct single-session Capability Plane remote-node WebSocket connection.
 pub struct CapabilityConnection {
-    ws: ClientWsSession<CapabilityOutbound, CapabilityInbound>,
+    ws: ClientWsSession<CapabilityNodeFrame, CapabilityServerFrame>,
 }
 
 impl CapabilityConnection {
     pub(super) async fn connect(
-        config: Arc<GatewayClientConfig>,
+        config: Arc<ClientConfig>,
         source: Source,
         groups: Vec<CapabilityGroup>,
     ) -> Result<Self> {
         let ws = ClientWsSession::connect(&config, PATH_CAPABILITY).await?;
-        ws.send(&CapabilityOutbound::Register { source, groups })
+        ws.send(&CapabilityNodeFrame::Register { source, groups })
             .await?;
         Ok(Self { ws })
     }
@@ -50,7 +50,7 @@ impl CapabilityConnection {
         message: Option<String>,
     ) -> Result<()> {
         self.ws
-            .send(&CapabilityOutbound::InvokeProgress {
+            .send(&CapabilityNodeFrame::InvokeProgress {
                 call_id: call_id.into(),
                 message,
             })
@@ -65,7 +65,7 @@ impl CapabilityConnection {
         is_error: bool,
     ) -> Result<()> {
         self.ws
-            .send(&CapabilityOutbound::InvokeResult {
+            .send(&CapabilityNodeFrame::InvokeResult {
                 call_id: call_id.into(),
                 parts,
                 is_error,
@@ -73,8 +73,8 @@ impl CapabilityConnection {
             .await
     }
 
-    /// Receives the next cloud-dispatched [`CapabilityInbound`] (`Invoke` or `Cancel`).
-    pub async fn recv(&mut self) -> Option<Result<CapabilityInbound>> {
+    /// Receives the next cloud-dispatched [`CapabilityServerFrame`] (`Invoke` or `Cancel`).
+    pub async fn recv(&mut self) -> Option<Result<CapabilityServerFrame>> {
         self.ws.recv().await
     }
 
@@ -84,13 +84,13 @@ impl CapabilityConnection {
     }
 }
 
-/// Lifecycle and dispatch events emitted by [`ResilientCapabilityClient`].
+/// Lifecycle and dispatch events emitted by [`ResilientCapabilityConnection`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CapabilityClientEvent {
-    /// Connected and sent initial `CapabilityOutbound::Register`.
+pub enum CapabilityEvent {
+    /// Connected and sent initial `CapabilityNodeFrame::Register`.
     Registered { reconnected: bool },
     /// Cloud dispatched an `Invoke` or `Cancel` frame.
-    Inbound(CapabilityInbound),
+    Inbound(CapabilityServerFrame),
     /// Connection dropped (with diagnostic reason and whether automatic reconnect will proceed).
     Disconnected { error: String, will_retry: bool },
     /// Client permanently closed.
@@ -99,20 +99,20 @@ pub enum CapabilityClientEvent {
 
 /// Self-healing remote-node Capability Plane client that automatically reconnects with
 /// Exponential Backoff + Full Jitter and re-registers its capability groups.
-pub struct ResilientCapabilityClient {
-    outbound_tx: mpsc::Sender<CapabilityOutbound>,
-    events_rx: mpsc::Receiver<CapabilityClientEvent>,
+pub struct ResilientCapabilityConnection {
+    outbound_tx: mpsc::Sender<CapabilityNodeFrame>,
+    events_rx: mpsc::Receiver<CapabilityEvent>,
     shutdown: CancelToken,
 }
 
-impl ResilientCapabilityClient {
+impl ResilientCapabilityConnection {
     pub(super) fn spawn(
-        config: Arc<GatewayClientConfig>,
+        config: Arc<ClientConfig>,
         source: Source,
         groups: Vec<CapabilityGroup>,
     ) -> Self {
-        let (outbound_tx, outbound_rx) = mpsc::channel::<CapabilityOutbound>(128);
-        let (events_tx, events_rx) = mpsc::channel::<CapabilityClientEvent>(256);
+        let (outbound_tx, outbound_rx) = mpsc::channel::<CapabilityNodeFrame>(128);
+        let (events_tx, events_rx) = mpsc::channel::<CapabilityEvent>(256);
         let shutdown = CancelToken::new();
 
         tokio::spawn(run_capability_reconnect_loop(
@@ -138,12 +138,12 @@ impl ResilientCapabilityClient {
         message: Option<String>,
     ) -> Result<()> {
         self.outbound_tx
-            .send(CapabilityOutbound::InvokeProgress {
+            .send(CapabilityNodeFrame::InvokeProgress {
                 call_id: call_id.into(),
                 message,
             })
             .await
-            .map_err(|_| GatewayError::Closed("ResilientCapabilityClient is closed".to_owned()))
+            .map_err(|_| GatewayError::Closed("ResilientCapabilityConnection is closed".to_owned()))
     }
 
     /// Sends an execution result for an active `call_id`.
@@ -154,17 +154,17 @@ impl ResilientCapabilityClient {
         is_error: bool,
     ) -> Result<()> {
         self.outbound_tx
-            .send(CapabilityOutbound::InvokeResult {
+            .send(CapabilityNodeFrame::InvokeResult {
                 call_id: call_id.into(),
                 parts,
                 is_error,
             })
             .await
-            .map_err(|_| GatewayError::Closed("ResilientCapabilityClient is closed".to_owned()))
+            .map_err(|_| GatewayError::Closed("ResilientCapabilityConnection is closed".to_owned()))
     }
 
     /// Receives the next lifecycle or cloud-dispatch event.
-    pub async fn recv(&mut self) -> Option<CapabilityClientEvent> {
+    pub async fn recv(&mut self) -> Option<CapabilityEvent> {
         self.events_rx.recv().await
     }
 
@@ -174,18 +174,18 @@ impl ResilientCapabilityClient {
     }
 }
 
-impl Drop for ResilientCapabilityClient {
+impl Drop for ResilientCapabilityConnection {
     fn drop(&mut self) {
         self.shutdown.cancel();
     }
 }
 
 async fn run_capability_reconnect_loop(
-    config: Arc<GatewayClientConfig>,
+    config: Arc<ClientConfig>,
     source: Source,
     groups: Vec<CapabilityGroup>,
-    mut outbound_rx: mpsc::Receiver<CapabilityOutbound>,
-    events_tx: mpsc::Sender<CapabilityClientEvent>,
+    mut outbound_rx: mpsc::Receiver<CapabilityNodeFrame>,
+    events_tx: mpsc::Sender<CapabilityEvent>,
     shutdown: CancelToken,
 ) {
     let mut attempt: u32 = 0;
@@ -222,7 +222,7 @@ async fn run_capability_reconnect_loop(
         ever_connected = true;
         attempt = 0;
         if events_tx
-            .send(CapabilityClientEvent::Registered { reconnected })
+            .send(CapabilityEvent::Registered { reconnected })
             .await
             .is_err()
         {
@@ -244,18 +244,18 @@ async fn run_capability_reconnect_loop(
         attempt = attempt.saturating_add(1);
     }
 
-    let _ = events_tx.send(CapabilityClientEvent::Closed).await;
+    let _ = events_tx.send(CapabilityEvent::Closed).await;
 }
 
 async fn notify_disconnect_and_wait(
-    events_tx: &mpsc::Sender<CapabilityClientEvent>,
+    events_tx: &mpsc::Sender<CapabilityEvent>,
     error: String,
     delay: Option<std::time::Duration>,
     shutdown: &CancelToken,
 ) -> bool {
     let will_retry = delay.is_some();
     if events_tx
-        .send(CapabilityClientEvent::Disconnected { error, will_retry })
+        .send(CapabilityEvent::Disconnected { error, will_retry })
         .await
         .is_err()
     {
@@ -272,8 +272,8 @@ async fn notify_disconnect_and_wait(
 
 async fn drive_capability_session(
     conn: &mut CapabilityConnection,
-    outbound_rx: &mut mpsc::Receiver<CapabilityOutbound>,
-    events_tx: &mpsc::Sender<CapabilityClientEvent>,
+    outbound_rx: &mut mpsc::Receiver<CapabilityNodeFrame>,
+    events_tx: &mpsc::Sender<CapabilityEvent>,
     shutdown: &CancelToken,
 ) -> String {
     loop {
@@ -292,7 +292,7 @@ async fn drive_capability_session(
             maybe_in = conn.recv() => {
                 match maybe_in {
                     Some(Ok(cmd)) => {
-                        if events_tx.send(CapabilityClientEvent::Inbound(cmd)).await.is_err() {
+                        if events_tx.send(CapabilityEvent::Inbound(cmd)).await.is_err() {
                             shutdown.cancel();
                             return "event receiver dropped".to_owned();
                         }

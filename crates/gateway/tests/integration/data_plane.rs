@@ -11,7 +11,7 @@ use gateway::codec::CodecKind;
 use gateway::protocol::{BEARER_SUBPROTOCOL_PREFIX, SUBPROTOCOL_GZIP};
 use proto::SourceId;
 use proto::event::{EventKind, Part, Priority, Source};
-use proto::wire::{ServerFrame, StreamFrame};
+use proto::wire::{DataServerFrame, StreamFrame};
 use serde_json::json;
 use tokio::sync::Notify;
 use tokio_tungstenite::connect_async;
@@ -60,18 +60,18 @@ async fn data_plane_send_ack_stream_event_idempotency_and_sync() -> TestResult {
             return Err("WS closed before StreamFrame::End".into());
         };
         match frame_res? {
-            ServerFrame::Ack {
+            DataServerFrame::Ack {
                 idempotency_key,
                 event_id,
             } => {
                 assert_eq!(idempotency_key, "idem-1");
                 ack_event_id = Some(event_id);
             }
-            ServerFrame::Stream {
+            DataServerFrame::Stream {
                 frame: StreamFrame::Text { text },
                 ..
             } => saw_stream_text.push_str(&text),
-            ServerFrame::Event { event } => {
+            DataServerFrame::Event { event } => {
                 if let EventKind::Assistant(turn) = &event.kind {
                     saw_reply_event = turn
                         .parts
@@ -80,7 +80,7 @@ async fn data_plane_send_ack_stream_event_idempotency_and_sync() -> TestResult {
                         .map(str::to_owned);
                 }
             }
-            ServerFrame::Stream {
+            DataServerFrame::Stream {
                 frame: StreamFrame::End { .. },
                 ..
             } => saw_end = true,
@@ -100,7 +100,7 @@ async fn data_plane_send_ack_stream_event_idempotency_and_sync() -> TestResult {
     };
     assert_eq!(
         dup_ack?,
-        ServerFrame::Ack {
+        DataServerFrame::Ack {
             idempotency_key: "idem-1".to_owned(),
             event_id: first_id,
         }
@@ -111,8 +111,8 @@ async fn data_plane_send_ack_stream_event_idempotency_and_sync() -> TestResult {
     let Some(sync_frame) = timeout_op("sync reply", conn.recv()).await? else {
         return Err("WS closed before Sync reply".into());
     };
-    let ServerFrame::Sync { events, has_more } = sync_frame? else {
-        return Err("expected ServerFrame::Sync".into());
+    let DataServerFrame::Sync { events, has_more } = sync_frame? else {
+        return Err("expected DataServerFrame::Sync".into());
     };
     assert!(!has_more);
     assert_eq!(events.len(), 2);
@@ -145,7 +145,7 @@ async fn data_plane_gzip_codec_and_browser_subprotocol_never_echoes_bearer() -> 
     }
     let _ = raw_ws.close(None).await;
 
-    // 2. Full GatewayClient round-trip using GzipJson + browser subprotocol auth carrier.
+    // 2. Full OMachineClient round-trip using GzipJson + browser subprotocol auth carrier.
     rig.oracle.push(ScriptedStep::turn(call_turn(
         "s-gz",
         "send",
@@ -179,14 +179,14 @@ async fn data_plane_gzip_codec_and_browser_subprotocol_never_echoes_bearer() -> 
             return Err("gzip WS closed unexpectedly".into());
         };
         match frame? {
-            ServerFrame::Event { event } => {
+            DataServerFrame::Event { event } => {
                 if let EventKind::Assistant(turn) = event.kind
                     && turn.parts.first().and_then(Part::as_text) == Some("gzip-reply-ok")
                 {
                     saw_outbound = true;
                 }
             }
-            ServerFrame::Stream {
+            DataServerFrame::Stream {
                 frame: StreamFrame::End { .. },
                 ..
             } => saw_end = true,
@@ -227,7 +227,7 @@ async fn data_plane_cancel_aborts_turn_and_source_spoof_is_rejected() -> TestRes
         };
         if matches!(
             frame?,
-            ServerFrame::Stream {
+            DataServerFrame::Stream {
                 frame: StreamFrame::End { .. },
                 ..
             }
@@ -249,7 +249,7 @@ async fn data_plane_cancel_aborts_turn_and_source_spoof_is_rejected() -> TestRes
     let mut saw_close = false;
     for _ in 0..4 {
         match timeout_op("spoof reaction", conn.recv()).await? {
-            Some(Ok(ServerFrame::Stream {
+            Some(Ok(DataServerFrame::Stream {
                 frame: StreamFrame::Error { code, .. },
                 ..
             })) if code == "unauthorized" => saw_unauth_error = true,

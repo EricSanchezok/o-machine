@@ -2,8 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Full-platform reusable async Rust client SDK (`GatewayClient`, `ResilientDataClient`,
-//! `ResilientCapabilityClient`) with `TCP_NODELAY`, `rustls` TLS, negotiated `WireCodec`,
+//! Full-platform reusable async Rust client SDK (`OMachineClient`, `ResilientDataConnection`,
+//! `ResilientCapabilityConnection`) with `TCP_NODELAY`, `rustls` TLS, negotiated `WireCodec`,
 //! Ping/Pong liveness detection, and Exponential Backoff + Full Jitter self-healing reconnect.
 
 mod capability;
@@ -27,11 +27,11 @@ use crate::codec::CodecKind;
 use crate::error::{GatewayError, Result};
 use crate::protocol::{
     HEADER_BLOB_NAME, HEADER_BLOB_PINNED, PATH_BLOBS, PATH_CONTROL, PATH_HEALTHZ,
-    is_loopback_base_url, normalize_http_base_url, sanitize_header_filename,
+    is_loopback_endpoint, normalize_endpoint_url, sanitize_header_filename,
 };
 
-pub use capability::{CapabilityClientEvent, CapabilityConnection, ResilientCapabilityClient};
-pub use data::{DataClientEvent, DataConnection, ResilientDataClient};
+pub use capability::{CapabilityConnection, CapabilityEvent, ResilientCapabilityConnection};
+pub use data::{DataConnection, DataEvent, ResilientDataConnection};
 
 /// Exponential Backoff + Full Jitter reconnection policy preventing thundering herds on reconnect.
 // Source: "Exponential Backoff and Jitter" (AWS Architecture Blog) —
@@ -86,9 +86,9 @@ impl ReconnectPolicy {
     }
 }
 
-/// Configuration for [`GatewayClient`] (with secret-redacted `Debug` formatting).
+/// Configuration for [`OMachineClient`] (with secret-redacted `Debug` formatting).
 #[derive(Clone)]
-pub struct GatewayClientConfig {
+pub struct ClientConfig {
     /// Server base URL (`http://...`, `https://...`, `ws://...`, or `wss://...`).
     pub base_url: String,
     /// Bearer token authenticating against the gateway's `TokenStore`.
@@ -110,14 +110,14 @@ pub struct GatewayClientConfig {
     pub write_timeout: Duration,
     /// Maximum encoded or decoded WebSocket frame size in bytes (`4 MiB` default).
     pub max_ws_frame_bytes: usize,
-    /// Page size used by [`ResilientDataClient`] during automatic post-reconnect `Sync` catch-up (`128` default).
+    /// Page size used by [`ResilientDataConnection`] during automatic post-reconnect `Sync` catch-up (`128` default).
     pub sync_batch_limit: u32,
     /// Self-healing reconnect backoff policy.
     pub reconnect: ReconnectPolicy,
 }
 
-impl GatewayClientConfig {
-    /// Creates a [`GatewayClientConfig`] with production-ready defaults for `base_url` and `token`.
+impl ClientConfig {
+    /// Creates a [`ClientConfig`] with production-ready defaults for `base_url` and `token`.
     pub fn new(base_url: impl Into<String>, token: impl Into<String>) -> Self {
         Self {
             base_url: base_url.into(),
@@ -136,9 +136,9 @@ impl GatewayClientConfig {
     }
 }
 
-impl fmt::Debug for GatewayClientConfig {
+impl fmt::Debug for ClientConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("GatewayClientConfig")
+        f.debug_struct("ClientConfig")
             .field("base_url", &self.base_url)
             .field("token", &"[REDACTED]")
             .field("codec", &self.codec)
@@ -181,29 +181,29 @@ pub struct BlobUploadReceipt {
 
 /// Reusable async Rust client for O-Machine's Data, Control (RPC + Blobs), and Capability planes.
 #[derive(Clone)]
-pub struct GatewayClient {
+pub struct OMachineClient {
     http: reqwest::Client,
     http_base_url: String,
-    config: Arc<GatewayClientConfig>,
+    config: Arc<ClientConfig>,
 }
 
-impl fmt::Debug for GatewayClient {
+impl fmt::Debug for OMachineClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("GatewayClient")
+        f.debug_struct("OMachineClient")
             .field("http_base_url", &self.http_base_url)
             .field("config", &self.config)
             .finish_non_exhaustive()
     }
 }
 
-impl GatewayClient {
-    /// Constructs a [`GatewayClient`] with a dedicated pooled `reqwest::Client`.
-    pub fn new(config: GatewayClientConfig) -> Result<Self> {
+impl OMachineClient {
+    /// Constructs a [`OMachineClient`] with a dedicated pooled `reqwest::Client`.
+    pub fn new(config: ClientConfig) -> Result<Self> {
         let mut builder = reqwest::Client::builder()
             .connect_timeout(config.connect_timeout)
             .timeout(config.request_timeout)
             .tcp_nodelay(true);
-        if is_loopback_base_url(&config.base_url) {
+        if is_loopback_endpoint(&config.base_url) {
             builder = builder.no_proxy();
         }
         let http = builder.build().map_err(|err| GatewayError::Http {
@@ -213,14 +213,14 @@ impl GatewayClient {
         Self::with_http_client(config, http)
     }
 
-    /// Constructs a [`GatewayClient`] using a caller-supplied `reqwest::Client`.
-    pub fn with_http_client(config: GatewayClientConfig, http: reqwest::Client) -> Result<Self> {
+    /// Constructs a [`OMachineClient`] using a caller-supplied `reqwest::Client`.
+    pub fn with_http_client(config: ClientConfig, http: reqwest::Client) -> Result<Self> {
         if config.token.trim().is_empty() {
             return Err(GatewayError::InvalidArgument(
-                "GatewayClientConfig.token must not be empty".to_owned(),
+                "ClientConfig.token must not be empty".to_owned(),
             ));
         }
-        let http_base_url = normalize_http_base_url(&config.base_url)?;
+        let http_base_url = normalize_endpoint_url(&config.base_url)?;
         Ok(Self {
             http,
             http_base_url,
@@ -390,14 +390,14 @@ impl GatewayClient {
         DataConnection::connect(Arc::clone(&self.config), source_kind).await
     }
 
-    /// Spawns a self-healing [`ResilientDataClient`] with Exponential Backoff + Full Jitter
+    /// Spawns a self-healing [`ResilientDataConnection`] with Exponential Backoff + Full Jitter
     /// reconnection and automatic `Sync { since_id }` catch-up on every reconnect.
     pub fn connect_data_resilient(
         &self,
         source_kind: impl Into<String>,
         initial_since_id: u64,
-    ) -> ResilientDataClient {
-        ResilientDataClient::spawn(
+    ) -> ResilientDataConnection {
+        ResilientDataConnection::spawn(
             Arc::clone(&self.config),
             source_kind.into(),
             initial_since_id,
@@ -414,14 +414,14 @@ impl GatewayClient {
         CapabilityConnection::connect(Arc::clone(&self.config), source, groups).await
     }
 
-    /// Spawns a self-healing [`ResilientCapabilityClient`] that automatically reconnects and
+    /// Spawns a self-healing [`ResilientCapabilityConnection`] that automatically reconnects and
     /// re-registers `groups` (triggering seamless monotonic `epoch` takeover on the kernel).
     pub fn connect_capability_resilient(
         &self,
         source: Source,
         groups: Vec<CapabilityGroup>,
-    ) -> ResilientCapabilityClient {
-        ResilientCapabilityClient::spawn(Arc::clone(&self.config), source, groups)
+    ) -> ResilientCapabilityConnection {
+        ResilientCapabilityConnection::spawn(Arc::clone(&self.config), source, groups)
     }
 }
 

@@ -16,7 +16,7 @@ use proto::capability::{
     sanitize_group_segment,
 };
 use proto::event::{Part, Source};
-use proto::wire::{CapabilityInbound, CapabilityOutbound};
+use proto::wire::{CapabilityNodeFrame, CapabilityServerFrame};
 use proto::{BotId, SourceId, Value};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
@@ -150,7 +150,7 @@ struct PendingRemoteCall {
 
 struct PendingCallGuard {
     pending: Option<Arc<RwLock<HashMap<String, PendingRemoteCall>>>>,
-    cancel_tx: Option<mpsc::Sender<CapabilityInbound>>,
+    cancel_tx: Option<mpsc::Sender<CapabilityServerFrame>>,
     call_id: String,
 }
 
@@ -168,7 +168,7 @@ impl Drop for PendingCallGuard {
             && map.remove(&self.call_id).is_some()
             && let Some(tx) = self.cancel_tx.take()
         {
-            let _ = tx.try_send(CapabilityInbound::Cancel {
+            let _ = tx.try_send(CapabilityServerFrame::Cancel {
                 call_id: self.call_id.clone(),
             });
         }
@@ -180,7 +180,7 @@ struct RemoteCapability {
     raw_group: String,
     source_id: SourceId,
     epoch: u64,
-    inbound_tx: mpsc::Sender<CapabilityInbound>,
+    inbound_tx: mpsc::Sender<CapabilityServerFrame>,
     pending: Arc<RwLock<HashMap<String, PendingRemoteCall>>>,
     next_seq: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -217,7 +217,7 @@ impl Capability for RemoteCapability {
             call_id: call_id.clone(),
         };
 
-        let outbound_msg = CapabilityInbound::Invoke {
+        let outbound_msg = CapabilityServerFrame::Invoke {
             call_id: call_id.clone(),
             group: self.raw_group.clone(),
             name: self.spec.name.clone(),
@@ -285,7 +285,8 @@ async fn await_remote_response(
         if removed.is_some() && policy == InterruptPolicy::Cancel {
             let _ = tokio::time::timeout(
                 REMOTE_CANCEL_SEND_TIMEOUT,
-                cap.inbound_tx.send(CapabilityInbound::Cancel { call_id }),
+                cap.inbound_tx
+                    .send(CapabilityServerFrame::Cancel { call_id }),
             )
             .await;
         }
@@ -686,7 +687,7 @@ impl CapabilityRegistry {
         self: &Arc<Self>,
         authenticated_source: &Source,
         groups: Vec<CapabilityGroup>,
-        inbound_tx: &mpsc::Sender<CapabilityInbound>,
+        inbound_tx: &mpsc::Sender<CapabilityServerFrame>,
     ) -> Result<CapabilitySession> {
         let source_id = authenticated_source.id.clone();
         let prepared = prepare_remote_groups(&source_id, groups)?;
@@ -779,13 +780,13 @@ impl CapabilityRegistry {
         true
     }
 
-    /// Resolves an incoming [`CapabilityOutbound::InvokeResult`] idempotently by `call_id`.
+    /// Resolves an incoming [`CapabilityNodeFrame::InvokeResult`] idempotently by `call_id`.
     pub(crate) fn complete_remote_call(
         &self,
         source_id: &SourceId,
-        frame: CapabilityOutbound,
+        frame: CapabilityNodeFrame,
     ) -> bool {
-        let CapabilityOutbound::InvokeResult {
+        let CapabilityNodeFrame::InvokeResult {
             call_id,
             parts,
             is_error,

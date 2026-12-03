@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use proto::capability::CapabilityGroup;
 use proto::event::{BlobData, Event, EventKind, Part, Priority, Source};
 use proto::wire::{
-    CapabilityInbound, CapabilityOutbound, ClientFrame, ControlRequest, ControlResponse,
-    ServerFrame, StreamFrame,
+    CapabilityNodeFrame, CapabilityServerFrame, ControlRequest, ControlResponse, DataClientFrame,
+    DataServerFrame, StreamFrame,
 };
 use proto::{BlobId, Bytes, SourceId};
 use serde::{Deserialize, Serialize};
@@ -62,7 +62,7 @@ pub(crate) fn pending_channel_key(event_id: u64) -> String {
 
 struct DataSessionEntry {
     source: Source,
-    tx: mpsc::Sender<ServerFrame>,
+    tx: mpsc::Sender<DataServerFrame>,
 }
 
 #[derive(Default)]
@@ -87,7 +87,7 @@ pub struct DataSession {
     gateway: Arc<Gateway>,
     session_id: u64,
     source: Source,
-    tx: mpsc::Sender<ServerFrame>,
+    tx: mpsc::Sender<DataServerFrame>,
     closed: bool,
 }
 
@@ -126,7 +126,7 @@ impl DataSession {
         self.gateway.remove_data_session(self.session_id);
     }
 
-    fn send_reliable(&self, frame: ServerFrame) {
+    fn send_reliable(&self, frame: DataServerFrame) {
         let _ = self.tx.try_send(frame);
     }
 }
@@ -301,7 +301,7 @@ impl Gateway {
         )
     }
 
-    /// Registers an active Foreground `turn_abort` token so `ClientFrame::Cancel` can trigger `AbortTurn`.
+    /// Registers an active Foreground `turn_abort` token so `DataClientFrame::Cancel` can trigger `AbortTurn`.
     pub(crate) fn register_foreground_turn(
         &self,
         turn_abort: CancelToken,
@@ -325,7 +325,7 @@ impl Gateway {
         self: &Arc<Self>,
         token: &str,
         source: Source,
-    ) -> Result<(DataSession, mpsc::Receiver<ServerFrame>)> {
+    ) -> Result<(DataSession, mpsc::Receiver<DataServerFrame>)> {
         let policy = self.authenticate(token)?;
         if !policy.allow_data {
             return Err(KernelError::Unauthorized(format!(
@@ -401,7 +401,7 @@ impl Gateway {
                 self.metrics.inc_dropped_stream_frames();
                 continue;
             }
-            if let Err(TrySendError::Full(_)) = entry.tx.try_send(ServerFrame::Stream {
+            if let Err(TrySendError::Full(_)) = entry.tx.try_send(DataServerFrame::Stream {
                 turn_id,
                 frame: frame.clone(),
             }) && is_transient
@@ -425,7 +425,7 @@ impl Gateway {
             if entry.source.id == source.id
                 && entry
                     .tx
-                    .try_send(ServerFrame::Event {
+                    .try_send(DataServerFrame::Event {
                         event: event.clone(),
                     })
                     .is_ok()
@@ -436,7 +436,7 @@ impl Gateway {
         delivered
     }
 
-    /// Submits an external or peripheral input trigger (`ClientFrame::Send`, `cron`, `webhook`, `sensor`)
+    /// Submits an external or peripheral input trigger (`DataClientFrame::Send`, `cron`, `webhook`, `sensor`)
     /// onto `Timeline::Channel(source.id)` and enqueues it into Foreground's `PriorityInbox`.
     pub async fn submit_trigger(
         &self,
@@ -527,14 +527,14 @@ impl Gateway {
         Ok(())
     }
 
-    /// Processes a [`ClientFrame`] received over an authenticated [`DataSession`].
-    pub async fn handle_client_frame(
+    /// Processes a [`DataClientFrame`] received over an authenticated [`DataSession`].
+    pub async fn handle_data_frame(
         &self,
         session: &DataSession,
-        frame: ClientFrame,
+        frame: DataClientFrame,
     ) -> Result<()> {
         match frame {
-            ClientFrame::Sync { since_id, limit } => {
+            DataClientFrame::Sync { since_id, limit } => {
                 let clamped = usize::try_from(limit)
                     .unwrap_or(self.max_sync_batch)
                     .clamp(1, self.max_sync_batch);
@@ -550,10 +550,10 @@ impl Gateway {
                 if has_more {
                     events.truncate(clamped);
                 }
-                session.send_reliable(ServerFrame::Sync { events, has_more });
+                session.send_reliable(DataServerFrame::Sync { events, has_more });
                 Ok(())
             }
-            ClientFrame::Send {
+            DataClientFrame::Send {
                 idempotency_key,
                 parts,
                 source,
@@ -574,13 +574,13 @@ impl Gateway {
                 let outcome = self
                     .submit_trigger(priority, source, parts, Some(idempotency_key.clone()))
                     .await?;
-                session.send_reliable(ServerFrame::Ack {
+                session.send_reliable(DataServerFrame::Ack {
                     idempotency_key,
                     event_id: outcome.event().id,
                 });
                 Ok(())
             }
-            ClientFrame::Cancel => {
+            DataClientFrame::Cancel => {
                 self.cancel_source_and_abort_foreground(session.source_id())
                     .await;
                 Ok(())
@@ -620,7 +620,7 @@ impl Gateway {
         token: &str,
         source: &Source,
         groups: Vec<CapabilityGroup>,
-    ) -> Result<(CapabilitySession, mpsc::Receiver<CapabilityInbound>)> {
+    ) -> Result<(CapabilitySession, mpsc::Receiver<CapabilityServerFrame>)> {
         let policy = self.authenticate(token)?;
         if !policy.allow_capability {
             return Err(KernelError::Unauthorized(format!(
@@ -646,17 +646,17 @@ impl Gateway {
     pub fn handle_capability_frame(
         &self,
         session: &CapabilitySession,
-        frame: CapabilityOutbound,
+        frame: CapabilityNodeFrame,
     ) -> Result<bool> {
         match frame {
-            CapabilityOutbound::Register { .. } => Err(KernelError::InvalidArgument(
+            CapabilityNodeFrame::Register { .. } => Err(KernelError::InvalidArgument(
                 "initial registration must use connect_capability; reconnect to refresh groups"
                     .to_owned(),
             )),
-            CapabilityOutbound::InvokeProgress { call_id, message } => Ok(self
+            CapabilityNodeFrame::InvokeProgress { call_id, message } => Ok(self
                 .capabilities
                 .record_remote_progress(session.source_id(), &call_id, message.as_deref())),
-            result @ CapabilityOutbound::InvokeResult { .. } => Ok(self
+            result @ CapabilityNodeFrame::InvokeResult { .. } => Ok(self
                 .capabilities
                 .complete_remote_call(session.source_id(), result)),
         }

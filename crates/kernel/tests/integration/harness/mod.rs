@@ -19,7 +19,7 @@ use kernel::telemetry::Telemetry;
 use kernel::{Clock, Kernel, KernelConfig, KernelDeps, ManualClock};
 use proto::capability::{CapabilityCall, CapabilitySpec};
 use proto::event::{AssistantTurn, Part, Priority, Source};
-use proto::wire::{ClientFrame, ServerFrame};
+use proto::wire::{DataClientFrame, DataServerFrame};
 use proto::{SourceId, Value};
 use tokio::sync::mpsc;
 
@@ -100,7 +100,7 @@ impl TestHarness {
         sid: &str,
         kind: &str,
         token: &str,
-    ) -> Result<(DataSession, mpsc::Receiver<ServerFrame>), Box<dyn std::error::Error>> {
+    ) -> Result<(DataSession, mpsc::Receiver<DataServerFrame>), Box<dyn std::error::Error>> {
         let source_id = SourceId::new(sid)?;
         self.kernel
             .gateway()
@@ -135,7 +135,7 @@ impl Capability for StaticCapability {
     }
 }
 
-pub(crate) fn drain_channel(rx: &mut mpsc::Receiver<ServerFrame>) -> Vec<ServerFrame> {
+pub(crate) fn drain_channel(rx: &mut mpsc::Receiver<DataServerFrame>) -> Vec<DataServerFrame> {
     let mut out = Vec::new();
     while let Ok(frame) = rx.try_recv() {
         out.push(frame);
@@ -189,9 +189,9 @@ pub(crate) async fn send_priority_frame(
 ) -> kernel::Result<()> {
     h.kernel
         .gateway()
-        .handle_client_frame(
+        .handle_data_frame(
             session,
-            ClientFrame::Send {
+            DataClientFrame::Send {
                 idempotency_key: idem.to_owned(),
                 parts: vec![Part::text(text)],
                 source: session.source().clone(),

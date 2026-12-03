@@ -17,7 +17,7 @@ use kernel::{CancelToken, Kernel, KernelConfig, ManualClock};
 use proto::SourceId;
 use proto::capability::CapabilityCall;
 use proto::event::{AssistantTurn, BlobData, Part, Priority, Source};
-use proto::wire::{ClientFrame, ServerFrame};
+use proto::wire::{DataClientFrame, DataServerFrame};
 use serde_json::json;
 use storage::InMemoryStorage;
 
@@ -192,9 +192,9 @@ async fn kernel_with_in_memory_storage_end_to_end_smoke() -> TestResult {
     let (session, mut rx) = kernel.gateway().connect_data("tok-smoke", source.clone())?;
     kernel
         .gateway()
-        .handle_client_frame(
+        .handle_data_frame(
             &session,
-            ClientFrame::Send {
+            DataClientFrame::Send {
                 idempotency_key: "smoke-1".to_owned(),
                 parts: vec![Part::text("send me the report")],
                 source,
@@ -213,7 +213,7 @@ async fn kernel_with_in_memory_storage_end_to_end_smoke() -> TestResult {
 
     let mut saw_assistant_event = false;
     while let Ok(frame) = rx.try_recv() {
-        if matches!(frame, ServerFrame::Event { event } if event.id == ch_events[1].id) {
+        if matches!(frame, DataServerFrame::Event { event } if event.id == ch_events[1].id) {
             saw_assistant_event = true;
         }
     }

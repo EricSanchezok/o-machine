@@ -142,7 +142,7 @@
     },
     {
       "path": "scripts/verify-rust-hygiene.mjs",
-      "sha256": "e40001d2c565c5161f55b466db68542edcccbf1107e8c83db708143719907a1b",
+      "sha256": "321fa1add03402ce2dc9922f76531f29e8a99f4644d46ea3d6948a206ba8ccba",
       "category": "gate",
       "capability": "baseline"
     },

@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use gateway::{GatewayClientConfig, ReconnectPolicy};
+use gateway::{ClientConfig, ReconnectPolicy};
 
 use crate::TestResult;
 
@@ -38,7 +38,7 @@ fn reconnect_policy_respects_exponential_ceiling_and_max_attempts() -> TestResul
 
 #[test]
 fn client_config_debug_redacts_bearer_secret() {
-    let cfg = GatewayClientConfig::new("http://127.0.0.1:8080", "om-super-secret-token-xyz");
+    let cfg = ClientConfig::new("http://127.0.0.1:8080", "om-super-secret-token-xyz");
     let rendered = format!("{cfg:?}");
     assert!(!rendered.contains("om-super-secret-token-xyz"));
     assert!(rendered.contains("[REDACTED]"));

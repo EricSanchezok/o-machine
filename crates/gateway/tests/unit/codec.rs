@@ -11,13 +11,13 @@ use gateway::codec::{
 use gateway::error::{GatewayError, Result};
 use proto::SourceId;
 use proto::event::{Part, Priority, Source};
-use proto::wire::ClientFrame;
+use proto::wire::DataClientFrame;
 
 use crate::TestResult;
 
 #[test]
 fn json_codec_round_trip_and_frame_size_cap() -> TestResult {
-    let frame = ClientFrame::Send {
+    let frame = DataClientFrame::Send {
         idempotency_key: "idem-json-1".to_owned(),
         parts: vec![Part::text("hello world")],
         source: Source::new(SourceId::new("cli:dev")?, "cli"),
@@ -26,7 +26,7 @@ fn json_codec_round_trip_and_frame_size_cap() -> TestResult {
 
     let wire = CodecKind::Json.encode_frame(&frame, 4096)?;
     assert!(matches!(wire, WirePayload::Text(_)));
-    let decoded: ClientFrame = CodecKind::Json.decode_frame(&wire, 4096)?;
+    let decoded: DataClientFrame = CodecKind::Json.decode_frame(&wire, 4096)?;
     assert_eq!(decoded, frame);
 
     let Err(err) = CodecKind::Json.encode_frame(&frame, 16) else {
@@ -34,7 +34,7 @@ fn json_codec_round_trip_and_frame_size_cap() -> TestResult {
     };
     assert!(matches!(err, GatewayError::FrameTooLarge { max_bytes: 16 }));
 
-    let Err(dec_err) = CodecKind::Json.decode_frame::<ClientFrame>(&wire, 16) else {
+    let Err(dec_err) = CodecKind::Json.decode_frame::<DataClientFrame>(&wire, 16) else {
         return Err("oversize decode must fail".into());
     };
     assert!(matches!(
@@ -49,7 +49,7 @@ fn gzip_codec_compresses_100kib_payload_and_round_trips() -> TestResult {
     let repeated = "O-Machine gateway wire compression benchmark payload! ".repeat(2048);
     assert!(repeated.len() > 100 * 1024);
 
-    let frame = ClientFrame::Send {
+    let frame = DataClientFrame::Send {
         idempotency_key: "idem-gzip-100k".to_owned(),
         parts: vec![Part::text(repeated)],
         source: Source::new(SourceId::new("mobile:ios")?, "mobile"),
@@ -66,7 +66,7 @@ fn gzip_codec_compresses_100kib_payload_and_round_trips() -> TestResult {
         gzip_wire.len()
     );
 
-    let decoded: ClientFrame = CodecKind::GzipJson.decode_frame(&gzip_wire, 512 * 1024)?;
+    let decoded: DataClientFrame = CodecKind::GzipJson.decode_frame(&gzip_wire, 512 * 1024)?;
     assert_eq!(decoded, frame);
     Ok(())
 }
@@ -129,13 +129,13 @@ fn custom_wire_codec_plugs_into_shared_framing_helpers() -> TestResult {
     assert_eq!(codec.subprotocol(), "o-machine.v1.xor-demo");
     assert_eq!(JsonCodec.subprotocol(), "o-machine.v1");
 
-    let frame = ClientFrame::Sync {
+    let frame = DataClientFrame::Sync {
         since_id: 42,
         limit: 100,
     };
     let wire = encode_with(&codec, &frame, 1024)?;
     assert!(matches!(wire, WirePayload::Binary(_)));
-    let decoded: ClientFrame = decode_with(&codec, &wire, 1024)?;
+    let decoded: DataClientFrame = decode_with(&codec, &wire, 1024)?;
     assert_eq!(decoded, frame);
     Ok(())
 }

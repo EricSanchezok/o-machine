@@ -9,8 +9,8 @@
 //! - Always available: [`codec`], [`protocol`], [`error`]
 //! - `server` feature: [`server`] (`axum 0.8` three-plane server with `TCP_NODELAY`, Ping/Pong
 //!   dead-peer eviction, RFC 9110 `Range` blob streaming, and graceful shutdown)
-//! - `client` feature: [`client`] (`GatewayClient`, `ResilientDataClient`, and
-//!   `ResilientCapabilityClient` reusable across CLI, desktop, device nodes, and mobile FFI)
+//! - `client` feature: [`client`] (`OMachineClient`, `ResilientDataConnection`, and
+//!   `ResilientCapabilityConnection` reusable across CLI, desktop, device nodes, and mobile FFI)
 
 pub mod codec;
 pub mod error;
@@ -26,11 +26,11 @@ pub use codec::{CodecKind, GzipJsonCodec, JsonCodec, WireCodec, WirePayload};
 pub use error::{GatewayError, Result};
 
 #[cfg(feature = "server")]
-pub use server::{GatewayServer, GatewayServerConfig};
+pub use server::{GatewayServer, ServerConfig};
 
 #[cfg(feature = "client")]
 pub use client::{
-    BlobUploadReceipt, CapabilityClientEvent, CapabilityConnection, DataClientEvent,
-    DataConnection, GatewayClient, GatewayClientConfig, HealthStatus, ReconnectPolicy,
-    ResilientCapabilityClient, ResilientDataClient,
+    BlobUploadReceipt, CapabilityConnection, CapabilityEvent, ClientConfig, DataConnection,
+    DataEvent, HealthStatus, OMachineClient, ReconnectPolicy, ResilientCapabilityConnection,
+    ResilientDataConnection,
 };

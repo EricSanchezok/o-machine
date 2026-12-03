@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Unified `run_turn` verification: `Priority::High` step-boundary queueing, `Priority::Urgent`
-//! mid-tool and mid-stream `PreemptStep`, `ClientFrame::Cancel` whole-turn `AbortTurn`,
+//! mid-tool and mid-stream `PreemptStep`, `DataClientFrame::Cancel` whole-turn `AbortTurn`,
 //! `StuckDetector` warn-then-abort, and `ContextOverflow` self-healing.
 
 use std::sync::Arc;
@@ -16,7 +16,7 @@ use kernel::{KernelError, OracleErrorKind};
 use proto::Value;
 use proto::capability::{CapabilityCall, CapabilityExposure, CapabilitySpec, InterruptPolicy};
 use proto::event::{EventKind, Part, Priority};
-use proto::wire::ClientFrame;
+use proto::wire::DataClientFrame;
 use serde_json::json;
 use tokio::sync::Notify;
 
@@ -239,7 +239,7 @@ async fn client_cancel_aborts_turn_and_stuck_detector_plus_overflow_heal_work() 
 
     let (session, _rx) = h.connect_channel("cli:c", "cli", "tok-c")?;
 
-    // 1. ClientFrame::Cancel purges queued input and aborts active turn immediately.
+    // 1. DataClientFrame::Cancel purges queued input and aborts active turn immediately.
     let started = Arc::new(Notify::new());
     send_text_frame(&h, &session, "c1", "long thought").await?;
     h.oracle.push_step(
@@ -257,7 +257,7 @@ async fn client_cancel_aborts_turn_and_stuck_detector_plus_overflow_heal_work() 
     started.notified().await;
     h.kernel
         .gateway()
-        .handle_client_frame(&session, ClientFrame::Cancel)
+        .handle_data_frame(&session, DataClientFrame::Cancel)
         .await?;
     let aborted = cancel_turn
         .await??

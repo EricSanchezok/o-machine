@@ -20,7 +20,7 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message, WebSocketConfig};
 use tokio_tungstenite::{connect_async_with_config, tungstenite};
 
-use super::GatewayClientConfig;
+use super::ClientConfig;
 use crate::codec::{CodecKind, WirePayload};
 use crate::error::{GatewayError, Result};
 use crate::protocol::{BEARER_SUBPROTOCOL_PREFIX, build_ws_url};
@@ -45,10 +45,7 @@ where
     Out: Serialize,
     In: DeserializeOwned + Send + 'static,
 {
-    pub(super) async fn connect(
-        config: &GatewayClientConfig,
-        path_and_query: &str,
-    ) -> Result<Self> {
+    pub(super) async fn connect(config: &ClientConfig, path_and_query: &str) -> Result<Self> {
         let req = build_ws_request(config, path_and_query)?;
         let mut ws_cfg = WebSocketConfig::default();
         ws_cfg.max_message_size = Some(config.max_ws_frame_bytes);
@@ -157,7 +154,7 @@ struct ClientWriterConfig {
 }
 
 fn build_ws_request(
-    config: &GatewayClientConfig,
+    config: &ClientConfig,
     path_and_query: &str,
 ) -> Result<tungstenite::http::Request<()>> {
     let ws_url = build_ws_url(&config.base_url, path_and_query)?;

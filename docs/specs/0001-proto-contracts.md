@@ -21,7 +21,7 @@ Non-goals: async storage/inference traits, network I/O, or database drivers (own
    - `EventStream` partitions `Event` rows across three strictly disjoint timelines (`Foreground`, `Bot(BotId)`, and `Channel(SourceId)`).
    - `BlobData { mime, name, bytes: Bytes }` provides `O(1)` reference-counted binary slicing and intentionally omits `serde::Serialize` and `serde::Deserialize` so binary assets cannot be accidentally JSON-encoded as byte integer arrays.
 4. **Deterministic cross-language JSON wire tagging (`proto::wire`)**:
-   - Tagged enums (`EventStream`, `Part`, `EventKind`, `ClientFrame`, `StreamFrame`, `ServerFrame`, `CapabilityOutbound`, `CapabilityInbound`) use flat internal tagging `#[serde(tag = "type", rename_all = "snake_case")]` over struct/map payloads (`ClientFrame::Send` defaults `priority` to `Priority::High`; `CapabilityOutbound::Register` carries `groups: Vec<CapabilityGroup>`).
+   - Tagged enums (`EventStream`, `Part`, `EventKind`, `DataClientFrame`, `StreamFrame`, `DataServerFrame`, `CapabilityNodeFrame`, `CapabilityServerFrame`) use flat internal tagging `#[serde(tag = "type", rename_all = "snake_case")]` over struct/map payloads (`DataClientFrame::Send` defaults `priority` to `Priority::High`; `CapabilityNodeFrame::Register` carries `groups: Vec<CapabilityGroup>`).
 5. **Strict intra-crate DAG and workspace lints**:
    - Module dependency order inside `crates/proto` is strictly acyclic (`id` <- `capability` <- `event` <- `wire`).
    - Workspace enforces `unsafe_code = "forbid"` and denies `unwrap_used`, `expect_used`, `todo`, `unimplemented`, and `dbg_macro`.

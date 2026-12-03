@@ -7,7 +7,7 @@
 //! Enforces two distinct cancellation scopes:
 //! - `PreemptStep` (`Priority::Urgent`): cancels only the active step's `step_cancel` so the agent
 //!   commits any partial/cancelled work and immediately starts the next step with the `Urgent` message.
-//! - `AbortTurn` (`ClientFrame::Cancel`, `stop`, `close`, `shutdown`): cancels `turn_abort` to exit `run_turn`.
+//! - `AbortTurn` (`DataClientFrame::Cancel`, `stop`, `close`, `shutdown`): cancels `turn_abort` to exit `run_turn`.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};

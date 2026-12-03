@@ -2,13 +2,13 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Three-plane JSON wire framing contracts (`ClientFrame`, `ServerFrame`, `Control*`, `Capability*`).
+//! Three-plane JSON wire framing contracts (`DataClientFrame`, `DataServerFrame`, `Control*`, `Capability*`).
 
 use proto::capability::{CapabilityExposure, InterruptPolicy};
 use proto::event::{Part, Priority, Source};
 use proto::wire::{
-    CapabilityInbound, CapabilityOutbound, ClientFrame, ControlRequest, ControlResponse,
-    ServerFrame, StreamFrame,
+    CapabilityNodeFrame, CapabilityServerFrame, ControlRequest, ControlResponse, DataClientFrame,
+    DataServerFrame, StreamFrame,
 };
 use proto::{SourceId, Value};
 use serde_json::json;
@@ -17,14 +17,14 @@ use crate::TestResult;
 
 #[test]
 fn data_plane_frames_apply_high_default_priority_and_round_trip() -> TestResult {
-    let cancel_json = serde_json::to_value(ClientFrame::Cancel)?;
+    let cancel_json = serde_json::to_value(DataClientFrame::Cancel)?;
     assert_eq!(cancel_json, json!({ "type": "cancel" }));
     assert_eq!(
-        serde_json::from_value::<ClientFrame>(cancel_json)?,
-        ClientFrame::Cancel
+        serde_json::from_value::<DataClientFrame>(cancel_json)?,
+        DataClientFrame::Cancel
     );
 
-    let send_without_priority: ClientFrame = serde_json::from_value(json!({
+    let send_without_priority: DataClientFrame = serde_json::from_value(json!({
         "type": "send",
         "idempotency_key": "019384a0-1122-7000-8000-000000000001",
         "parts": [{ "type": "text", "text": "ping" }],
@@ -32,7 +32,7 @@ fn data_plane_frames_apply_high_default_priority_and_round_trip() -> TestResult 
     }))?;
     assert_eq!(
         send_without_priority,
-        ClientFrame::Send {
+        DataClientFrame::Send {
             idempotency_key: "019384a0-1122-7000-8000-000000000001".to_owned(),
             parts: vec![Part::text("ping")],
             source: Source::new(SourceId::new("cli:mac")?, "cli"),
@@ -40,7 +40,7 @@ fn data_plane_frames_apply_high_default_priority_and_round_trip() -> TestResult 
         }
     );
 
-    let stream_call = ServerFrame::Stream {
+    let stream_call = DataServerFrame::Stream {
         turn_id: 7,
         frame: StreamFrame::CapabilityCall {
             call_id: "c_1".to_owned(),
@@ -49,11 +49,11 @@ fn data_plane_frames_apply_high_default_priority_and_round_trip() -> TestResult 
         },
     };
     assert_eq!(
-        serde_json::from_value::<ServerFrame>(serde_json::to_value(&stream_call)?)?,
+        serde_json::from_value::<DataServerFrame>(serde_json::to_value(&stream_call)?)?,
         stream_call
     );
 
-    let stream_result = ServerFrame::Stream {
+    let stream_result = DataServerFrame::Stream {
         turn_id: 7,
         frame: StreamFrame::CapabilityResult {
             call_id: "c_1".to_owned(),
@@ -63,11 +63,11 @@ fn data_plane_frames_apply_high_default_priority_and_round_trip() -> TestResult 
         },
     };
     assert_eq!(
-        serde_json::from_value::<ServerFrame>(serde_json::to_value(&stream_result)?)?,
+        serde_json::from_value::<DataServerFrame>(serde_json::to_value(&stream_result)?)?,
         stream_result
     );
 
-    let stream_err = ServerFrame::Stream {
+    let stream_err = DataServerFrame::Stream {
         turn_id: 7,
         frame: StreamFrame::Error {
             code: "oracle_rate_limited".to_owned(),
@@ -76,16 +76,16 @@ fn data_plane_frames_apply_high_default_priority_and_round_trip() -> TestResult 
         },
     };
     assert_eq!(
-        serde_json::from_value::<ServerFrame>(serde_json::to_value(&stream_err)?)?,
+        serde_json::from_value::<DataServerFrame>(serde_json::to_value(&stream_err)?)?,
         stream_err
     );
 
-    let ack = ServerFrame::Ack {
+    let ack = DataServerFrame::Ack {
         idempotency_key: "k1".to_owned(),
         event_id: 100,
     };
     assert_eq!(
-        serde_json::from_value::<ServerFrame>(serde_json::to_value(&ack)?)?,
+        serde_json::from_value::<DataServerFrame>(serde_json::to_value(&ack)?)?,
         ack
     );
     Ok(())
@@ -107,8 +107,8 @@ fn control_and_capability_plane_group_frames_round_trip() -> TestResult {
         }]
     });
 
-    let decoded: CapabilityOutbound = serde_json::from_value(raw_register)?;
-    let CapabilityOutbound::Register { source, groups } = decoded else {
+    let decoded: CapabilityNodeFrame = serde_json::from_value(raw_register)?;
+    let CapabilityNodeFrame::Register { source, groups } = decoded else {
         return Err("expected Register variant".into());
     };
 
@@ -124,14 +124,14 @@ fn control_and_capability_plane_group_frames_round_trip() -> TestResult {
         InterruptPolicy::Cancel
     );
 
-    let invoke = CapabilityInbound::Invoke {
+    let invoke = CapabilityServerFrame::Invoke {
         call_id: "c_99".to_owned(),
         group: "desktop".to_owned(),
         name: "capture".to_owned(),
         args: Value::Object(serde_json::Map::new()),
     };
     assert_eq!(
-        serde_json::from_value::<CapabilityInbound>(serde_json::to_value(&invoke)?)?,
+        serde_json::from_value::<CapabilityServerFrame>(serde_json::to_value(&invoke)?)?,
         invoke
     );
 

@@ -66,7 +66,7 @@ pub struct KernelConfig {
     pub foreground_inbox_capacity: usize,
     /// Bounded per-session transient `StreamFrame` buffer capacity in `Gateway` (`128` default; startup-fixed).
     pub session_stream_capacity: usize,
-    /// Maximum events returned per `ClientFrame::Sync` page (`256` default; startup-fixed).
+    /// Maximum events returned per `DataClientFrame::Sync` page (`256` default; startup-fixed).
     pub max_sync_batch: usize,
     /// Interval between automatic `TelemetryEntry::Metrics` samples in [`Kernel::run`] (`30s` default; `Duration::ZERO` disables).
     pub metrics_sample_interval: Duration,

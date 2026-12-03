@@ -19,7 +19,7 @@ use kernel::telemetry::Telemetry;
 use kernel::{Clock, Kernel, KernelDeps, KernelError, ManualClock, StoreErrorKind};
 use proto::SourceId;
 use proto::event::{Event, EventStream, Part, Priority, Source};
-use proto::wire::{ClientFrame, ControlRequest, ServerFrame, StreamFrame};
+use proto::wire::{ControlRequest, DataClientFrame, DataServerFrame, StreamFrame};
 use serde_json::json;
 
 use crate::TestResult;
@@ -28,17 +28,17 @@ use crate::harness::{
     TestStateStore, TestTelemetry, call_turn, drain_channel, send_text_frame, text_turn,
 };
 
-fn assert_stream_frames_preserved(frames: &[ServerFrame]) {
+fn assert_stream_frames_preserved(frames: &[DataServerFrame]) {
     assert!(frames.iter().any(|f| matches!(
         f,
-        ServerFrame::Stream {
+        DataServerFrame::Stream {
             frame: StreamFrame::CapabilityCall { call_id, name, .. },
             ..
         } if call_id == "qb1" && name == "query_bots"
     )));
     assert!(frames.iter().any(|f| matches!(
         f,
-        ServerFrame::Stream {
+        DataServerFrame::Stream {
             frame: StreamFrame::CapabilityResult {
                 call_id,
                 name,
@@ -51,11 +51,11 @@ fn assert_stream_frames_preserved(frames: &[ServerFrame]) {
     assert!(
         frames
             .iter()
-            .any(|f| matches!(f, ServerFrame::Event { .. }))
+            .any(|f| matches!(f, DataServerFrame::Event { .. }))
     );
     assert!(frames.iter().any(|f| matches!(
         f,
-        ServerFrame::Stream {
+        DataServerFrame::Stream {
             frame: StreamFrame::End { .. },
             ..
         }
@@ -88,7 +88,7 @@ async fn token_sha256_persistence_sync_isolation_and_stream_slot_reservation_hol
         .gateway()
         .connect_data("super-secret-raw-token", Source::new(sid, "web"))?;
 
-    // 2. Idempotent `ClientFrame::Send` deduplicates retries without creating duplicate events.
+    // 2. Idempotent `DataClientFrame::Send` deduplicates retries without creating duplicate events.
     send_text_frame(&h, &session, "idem-1", "hello emily").await?;
     send_text_frame(&h, &session, "idem-1", "hello emily").await?;
     let _ = drain_channel(&mut rx);
@@ -124,20 +124,20 @@ async fn token_sha256_persistence_sync_isolation_and_stream_slot_reservation_hol
     assert_stream_frames_preserved(&frames);
     assert!(h.kernel.metrics().snapshot().dropped_stream_frames_total > 0);
 
-    // 3. `ClientFrame::Sync` returns ONLY `Timeline::Channel("web:tab1")` events (never `query_bots`!).
+    // 3. `DataClientFrame::Sync` returns ONLY `Timeline::Channel("web:tab1")` events (never `query_bots`!).
     h.kernel
         .gateway()
-        .handle_client_frame(
+        .handle_data_frame(
             &session,
-            ClientFrame::Sync {
+            DataClientFrame::Sync {
                 since_id: 0,
                 limit: 10,
             },
         )
         .await?;
     let sync_frames = drain_channel(&mut rx);
-    let ServerFrame::Sync { events, has_more } = &sync_frames[0] else {
-        return Err("expected ServerFrame::Sync".into());
+    let DataServerFrame::Sync { events, has_more } = &sync_frames[0] else {
+        return Err("expected DataServerFrame::Sync".into());
     };
     assert!(!has_more);
     assert_eq!(events.len(), 2);
@@ -455,7 +455,7 @@ async fn submit_trigger_saturation_withholds_ui_event_and_idempotent_retry_deliv
     assert_eq!(
         drain_channel(&mut rx)
             .into_iter()
-            .filter(|f| matches!(f, ServerFrame::Event { .. }))
+            .filter(|f| matches!(f, DataServerFrame::Event { .. }))
             .count(),
         1
     );
@@ -659,14 +659,14 @@ async fn foreground_pre_turn_storage_failure_broadcasts_error_and_end_frames() -
     let frames = drain_channel(&mut rx);
     assert!(frames.iter().any(|f| matches!(
         f,
-        ServerFrame::Stream {
+        DataServerFrame::Stream {
             frame: StreamFrame::Error { code, retryable: true, .. },
             ..
         } if code == "store_unavailable"
     )));
     assert!(frames.iter().any(|f| matches!(
         f,
-        ServerFrame::Stream {
+        DataServerFrame::Stream {
             frame: StreamFrame::End { event_id: None },
             ..
         }

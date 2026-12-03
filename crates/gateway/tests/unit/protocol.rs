@@ -7,8 +7,8 @@
 use gateway::codec::CodecKind;
 use gateway::error::GatewayError;
 use gateway::protocol::{
-    ByteRange, SUBPROTOCOL_GZIP, SUBPROTOCOL_JSON, build_ws_url, is_loopback_base_url,
-    normalize_http_base_url, parse_bearer_authorization, parse_ws_subprotocols,
+    ByteRange, SUBPROTOCOL_GZIP, SUBPROTOCOL_JSON, build_ws_url, is_loopback_endpoint,
+    normalize_endpoint_url, parse_bearer_authorization, parse_ws_subprotocols,
     sanitize_header_filename,
 };
 
@@ -118,11 +118,11 @@ fn byte_range_parsing_covers_rfc9110_cases() -> TestResult {
 #[test]
 fn url_normalization_and_header_filename_sanitization() -> TestResult {
     assert_eq!(
-        normalize_http_base_url("http://127.0.0.1:8080/")?,
+        normalize_endpoint_url("http://127.0.0.1:8080/")?,
         "http://127.0.0.1:8080"
     );
     assert_eq!(
-        normalize_http_base_url("wss://example.com/api/")?,
+        normalize_endpoint_url("wss://example.com/api/")?,
         "https://example.com/api"
     );
     assert_eq!(
@@ -133,13 +133,13 @@ fn url_normalization_and_header_filename_sanitization() -> TestResult {
         build_ws_url("https://gateway.example.com/", "/v1/capability")?,
         "wss://gateway.example.com/v1/capability"
     );
-    assert!(normalize_http_base_url("ftp://example.com").is_err());
+    assert!(normalize_endpoint_url("ftp://example.com").is_err());
 
-    assert!(is_loopback_base_url("http://127.0.0.1:8080"));
-    assert!(is_loopback_base_url("http://localhost:3000/api"));
-    assert!(is_loopback_base_url("ws://[::1]:9000"));
-    assert!(!is_loopback_base_url("https://gateway.example.com"));
-    assert!(!is_loopback_base_url("https://10.0.0.5:8080"));
+    assert!(is_loopback_endpoint("http://127.0.0.1:8080"));
+    assert!(is_loopback_endpoint("http://localhost:3000/api"));
+    assert!(is_loopback_endpoint("ws://[::1]:9000"));
+    assert!(!is_loopback_endpoint("https://gateway.example.com"));
+    assert!(!is_loopback_endpoint("https://10.0.0.5:8080"));
 
     assert_eq!(
         sanitize_header_filename("report\r\nX-Injected: 1.pdf").as_deref(),

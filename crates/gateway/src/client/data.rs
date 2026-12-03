@@ -3,17 +3,17 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Data Plane direct connection ([`DataConnection`]) and self-healing reconnecting client
-//! ([`ResilientDataClient`]) with automatic `Sync { since_id }` catch-up.
+//! ([`ResilientDataConnection`]) with automatic `Sync { since_id }` catch-up.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use kernel::CancelToken;
 use proto::event::{Part, Priority, Source};
-use proto::wire::{ClientFrame, ServerFrame};
+use proto::wire::{DataClientFrame, DataServerFrame};
 use tokio::sync::mpsc;
 
-use super::GatewayClientConfig;
+use super::ClientConfig;
 use super::ws::ClientWsSession;
 use crate::codec::CodecKind;
 use crate::error::{GatewayError, Result};
@@ -21,14 +21,11 @@ use crate::protocol::PATH_DATA;
 
 /// Direct single-session Data Plane WebSocket connection.
 pub struct DataConnection {
-    ws: ClientWsSession<ClientFrame, ServerFrame>,
+    ws: ClientWsSession<DataClientFrame, DataServerFrame>,
 }
 
 impl DataConnection {
-    pub(super) async fn connect(
-        config: Arc<GatewayClientConfig>,
-        source_kind: &str,
-    ) -> Result<Self> {
+    pub(super) async fn connect(config: Arc<ClientConfig>, source_kind: &str) -> Result<Self> {
         let trimmed = source_kind.trim();
         let path = if trimmed.is_empty() {
             PATH_DATA.to_owned()
@@ -45,12 +42,12 @@ impl DataConnection {
         self.ws.codec()
     }
 
-    /// Sends a raw [`ClientFrame`].
-    pub async fn send_frame(&self, frame: &ClientFrame) -> Result<()> {
+    /// Sends a raw [`DataClientFrame`].
+    pub async fn send_frame(&self, frame: &DataClientFrame) -> Result<()> {
         self.ws.send(frame).await
     }
 
-    /// Sends an idempotent user input frame (`ClientFrame::Send`).
+    /// Sends an idempotent user input frame (`DataClientFrame::Send`).
     pub async fn send(
         &self,
         idempotency_key: impl Into<String>,
@@ -58,7 +55,7 @@ impl DataConnection {
         parts: Vec<Part>,
         priority: Priority,
     ) -> Result<()> {
-        self.send_frame(&ClientFrame::Send {
+        self.send_frame(&DataClientFrame::Send {
             idempotency_key: idempotency_key.into(),
             parts,
             source,
@@ -69,17 +66,17 @@ impl DataConnection {
 
     /// Requests paginated catch-up of `Timeline::Channel` events strictly after `since_id`.
     pub async fn sync(&self, since_id: u64, limit: u32) -> Result<()> {
-        self.send_frame(&ClientFrame::Sync { since_id, limit })
+        self.send_frame(&DataClientFrame::Sync { since_id, limit })
             .await
     }
 
     /// Requests immediate `AbortTurn` cancellation for this connection's `SourceId`.
     pub async fn cancel(&self) -> Result<()> {
-        self.send_frame(&ClientFrame::Cancel).await
+        self.send_frame(&DataClientFrame::Cancel).await
     }
 
-    /// Receives the next [`ServerFrame`] (or transport error / `None` on close).
-    pub async fn recv(&mut self) -> Option<Result<ServerFrame>> {
+    /// Receives the next [`DataServerFrame`] (or transport error / `None` on close).
+    pub async fn recv(&mut self) -> Option<Result<DataServerFrame>> {
         self.ws.recv().await
     }
 
@@ -89,36 +86,36 @@ impl DataConnection {
     }
 }
 
-/// Lifecycle and frame events emitted by [`ResilientDataClient`].
+/// Lifecycle and frame events emitted by [`ResilientDataConnection`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DataClientEvent {
+pub enum DataEvent {
     /// WebSocket connected (`reconnected == true` after a network drop and recovery).
     Connected { reconnected: bool },
     /// Authoritative frame received from the gateway server.
-    Frame(ServerFrame),
+    Frame(DataServerFrame),
     /// Connection dropped (with diagnostic reason and whether automatic reconnect will proceed).
     Disconnected { error: String, will_retry: bool },
-    /// Client shut down permanently (either via [`ResilientDataClient::close`] or non-retryable error).
+    /// Client shut down permanently (either via [`ResilientDataConnection::close`] or non-retryable error).
     Closed,
 }
 
 /// Self-healing Data Plane client with Exponential Backoff + Full Jitter reconnection and
-/// automatic post-reconnect `ClientFrame::Sync` catch-up.
-pub struct ResilientDataClient {
-    outbound_tx: mpsc::Sender<ClientFrame>,
-    events_rx: mpsc::Receiver<DataClientEvent>,
+/// automatic post-reconnect `DataClientFrame::Sync` catch-up.
+pub struct ResilientDataConnection {
+    outbound_tx: mpsc::Sender<DataClientFrame>,
+    events_rx: mpsc::Receiver<DataEvent>,
     last_seen_id: Arc<AtomicU64>,
     shutdown: CancelToken,
 }
 
-impl ResilientDataClient {
+impl ResilientDataConnection {
     pub(super) fn spawn(
-        config: Arc<GatewayClientConfig>,
+        config: Arc<ClientConfig>,
         source_kind: String,
         initial_since_id: u64,
     ) -> Self {
-        let (outbound_tx, outbound_rx) = mpsc::channel::<ClientFrame>(128);
-        let (events_tx, events_rx) = mpsc::channel::<DataClientEvent>(256);
+        let (outbound_tx, outbound_rx) = mpsc::channel::<DataClientFrame>(128);
+        let (events_tx, events_rx) = mpsc::channel::<DataEvent>(256);
         let last_seen_id = Arc::new(AtomicU64::new(initial_since_id));
         let shutdown = CancelToken::new();
 
@@ -145,15 +142,15 @@ impl ResilientDataClient {
         self.last_seen_id.load(Ordering::Acquire)
     }
 
-    /// Queues a [`ClientFrame`] for delivery over the active session.
-    pub async fn send_frame(&self, frame: ClientFrame) -> Result<()> {
+    /// Queues a [`DataClientFrame`] for delivery over the active session.
+    pub async fn send_frame(&self, frame: DataClientFrame) -> Result<()> {
         self.outbound_tx
             .send(frame)
             .await
-            .map_err(|_| GatewayError::Closed("ResilientDataClient is closed".to_owned()))
+            .map_err(|_| GatewayError::Closed("ResilientDataConnection is closed".to_owned()))
     }
 
-    /// Queues an idempotent `ClientFrame::Send`.
+    /// Queues an idempotent `DataClientFrame::Send`.
     pub async fn send(
         &self,
         idempotency_key: impl Into<String>,
@@ -161,7 +158,7 @@ impl ResilientDataClient {
         parts: Vec<Part>,
         priority: Priority,
     ) -> Result<()> {
-        self.send_frame(ClientFrame::Send {
+        self.send_frame(DataClientFrame::Send {
             idempotency_key: idempotency_key.into(),
             parts,
             source,
@@ -170,18 +167,19 @@ impl ResilientDataClient {
         .await
     }
 
-    /// Queues an explicit `ClientFrame::Sync`.
+    /// Queues an explicit `DataClientFrame::Sync`.
     pub async fn sync(&self, since_id: u64, limit: u32) -> Result<()> {
-        self.send_frame(ClientFrame::Sync { since_id, limit }).await
+        self.send_frame(DataClientFrame::Sync { since_id, limit })
+            .await
     }
 
-    /// Queues an immediate `ClientFrame::Cancel`.
+    /// Queues an immediate `DataClientFrame::Cancel`.
     pub async fn cancel(&self) -> Result<()> {
-        self.send_frame(ClientFrame::Cancel).await
+        self.send_frame(DataClientFrame::Cancel).await
     }
 
     /// Receives the next lifecycle or server frame event.
-    pub async fn recv(&mut self) -> Option<DataClientEvent> {
+    pub async fn recv(&mut self) -> Option<DataEvent> {
         self.events_rx.recv().await
     }
 
@@ -191,17 +189,17 @@ impl ResilientDataClient {
     }
 }
 
-impl Drop for ResilientDataClient {
+impl Drop for ResilientDataConnection {
     fn drop(&mut self) {
         self.shutdown.cancel();
     }
 }
 
 async fn run_data_reconnect_loop(
-    config: Arc<GatewayClientConfig>,
+    config: Arc<ClientConfig>,
     source_kind: String,
-    mut outbound_rx: mpsc::Receiver<ClientFrame>,
-    events_tx: mpsc::Sender<DataClientEvent>,
+    mut outbound_rx: mpsc::Receiver<DataClientFrame>,
+    events_tx: mpsc::Sender<DataEvent>,
     cursor: Arc<AtomicU64>,
     shutdown: CancelToken,
 ) {
@@ -238,7 +236,7 @@ async fn run_data_reconnect_loop(
         ever_connected = true;
         attempt = 0;
         if events_tx
-            .send(DataClientEvent::Connected { reconnected })
+            .send(DataEvent::Connected { reconnected })
             .await
             .is_err()
         {
@@ -273,18 +271,18 @@ async fn run_data_reconnect_loop(
         attempt = attempt.saturating_add(1);
     }
 
-    let _ = events_tx.send(DataClientEvent::Closed).await;
+    let _ = events_tx.send(DataEvent::Closed).await;
 }
 
 async fn notify_disconnect_and_wait(
-    events_tx: &mpsc::Sender<DataClientEvent>,
+    events_tx: &mpsc::Sender<DataEvent>,
     error: String,
     delay: Option<std::time::Duration>,
     shutdown: &CancelToken,
 ) -> bool {
     let will_retry = delay.is_some();
     if events_tx
-        .send(DataClientEvent::Disconnected { error, will_retry })
+        .send(DataEvent::Disconnected { error, will_retry })
         .await
         .is_err()
     {
@@ -301,8 +299,8 @@ async fn notify_disconnect_and_wait(
 
 async fn drive_data_session(
     conn: &mut DataConnection,
-    outbound_rx: &mut mpsc::Receiver<ClientFrame>,
-    events_tx: &mpsc::Sender<DataClientEvent>,
+    outbound_rx: &mut mpsc::Receiver<DataClientFrame>,
+    events_tx: &mpsc::Sender<DataEvent>,
     cursor: &Arc<AtomicU64>,
     sync_limit: u32,
     shutdown: &CancelToken,
@@ -324,7 +322,7 @@ async fn drive_data_session(
                 match maybe_in {
                     Some(Ok(frame)) => {
                         let follow_up_sync = update_cursor_and_check_more(&frame, cursor);
-                        if events_tx.send(DataClientEvent::Frame(frame)).await.is_err() {
+                        if events_tx.send(DataEvent::Frame(frame)).await.is_err() {
                             shutdown.cancel();
                             return "event receiver dropped".to_owned();
                         }
@@ -343,23 +341,23 @@ async fn drive_data_session(
     }
 }
 
-fn update_cursor_and_check_more(frame: &ServerFrame, cursor: &AtomicU64) -> bool {
+fn update_cursor_and_check_more(frame: &DataServerFrame, cursor: &AtomicU64) -> bool {
     match frame {
-        ServerFrame::Ack { event_id, .. } => {
+        DataServerFrame::Ack { event_id, .. } => {
             advance_max(cursor, *event_id);
             false
         }
-        ServerFrame::Event { event } => {
+        DataServerFrame::Event { event } => {
             advance_max(cursor, event.id);
             false
         }
-        ServerFrame::Sync { events, has_more } => {
+        DataServerFrame::Sync { events, has_more } => {
             if let Some(last) = events.last() {
                 advance_max(cursor, last.id);
             }
             *has_more
         }
-        ServerFrame::Stream { .. } => false,
+        DataServerFrame::Stream { .. } => false,
     }
 }
 
