@@ -12,10 +12,12 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use kernel::store::{
-    AppendOutcome, BlobMeta, BlobStore, BotCursor, BotPage, BotQuery, BotRecord, BotStore,
-    BotSummary, EventStore, NewEvent, StateStore, Timeline,
+    AppendOutcome, BlobMeta, BlobStore, BotAnchor, BotCursor, BotPage, BotQuery, BotRecord,
+    BotStatus, BotStore, BotSummary, EventStore, NewEvent, StateStore, Timeline,
 };
-use kernel::telemetry::{MetricsPoint, Telemetry, TelemetryEntry, TraceRecord, UsageSummary};
+use kernel::telemetry::{
+    MetricsPoint, Telemetry, TelemetryEntry, TraceRecord, Usage, UsageRecord, UsageSummary,
+};
 use kernel::{Clock, KernelError, StoreErrorKind};
 use proto::event::{BlobData, Event, EventKind, EventStream, Part};
 use proto::{BlobId, BotId, Value};
@@ -307,7 +309,7 @@ impl TestBotStore {
         rec.name.to_ascii_lowercase().contains(needle_lower)
             || rec.role.to_ascii_lowercase().contains(needle_lower)
             || rec
-                .last_summary
+                .status_note
                 .as_deref()
                 .is_some_and(|s| s.to_ascii_lowercase().contains(needle_lower))
     }
@@ -324,11 +326,107 @@ impl BotStore for TestBotStore {
             .cloned())
     }
 
-    async fn put(&self, record: &BotRecord) -> kernel::Result<()> {
-        self.records
+    async fn create(&self, record: &BotRecord) -> kernel::Result<()> {
+        let mut map = self
+            .records
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(record.id.clone(), record.clone());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.contains_key(&record.id) {
+            return Err(KernelError::store(
+                StoreErrorKind::Conflict,
+                format!("bot '{}' already exists", record.id),
+            ));
+        }
+        map.insert(record.id.clone(), record.clone());
+        Ok(())
+    }
+
+    async fn update_status(
+        &self,
+        id: &BotId,
+        status: BotStatus,
+        status_note: Option<&str>,
+        updated_at: i64,
+    ) -> kernel::Result<()> {
+        let mut map = self
+            .records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rec = map
+            .get_mut(id)
+            .ok_or_else(|| KernelError::BotNotFound(id.clone()))?;
+        if rec.status.is_closed() {
+            if status.is_closed() {
+                rec.updated_at = rec.updated_at.max(updated_at);
+                return Ok(());
+            }
+            return Err(KernelError::BotClosed(id.clone()));
+        }
+        rec.status = status;
+        if let Some(note) = status_note {
+            rec.status_note = Some(note.to_owned());
+        }
+        rec.updated_at = rec.updated_at.max(updated_at);
+        Ok(())
+    }
+
+    async fn update_anchor(
+        &self,
+        id: &BotId,
+        anchor: &BotAnchor,
+        updated_at: i64,
+    ) -> kernel::Result<()> {
+        let mut map = self
+            .records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rec = map
+            .get_mut(id)
+            .ok_or_else(|| KernelError::BotNotFound(id.clone()))?;
+        if rec
+            .anchor
+            .as_ref()
+            .is_none_or(|cur| anchor.event_id >= cur.event_id)
+        {
+            rec.anchor = Some(anchor.clone());
+        }
+        rec.updated_at = rec.updated_at.max(updated_at);
+        Ok(())
+    }
+
+    async fn update_compaction(
+        &self,
+        id: &BotId,
+        compacted_through_id: u64,
+        compacted_summary: &str,
+        updated_at: i64,
+    ) -> kernel::Result<bool> {
+        let mut map = self
+            .records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rec = map
+            .get_mut(id)
+            .ok_or_else(|| KernelError::BotNotFound(id.clone()))?;
+        if compacted_through_id <= rec.compacted_through_id {
+            return Ok(false);
+        }
+        rec.compacted_through_id = compacted_through_id;
+        rec.compacted_summary = Some(compacted_summary.to_owned());
+        rec.updated_at = rec.updated_at.max(updated_at);
+        Ok(true)
+    }
+
+    async fn record_usage(&self, id: &BotId, usage: &Usage, updated_at: i64) -> kernel::Result<()> {
+        let mut map = self
+            .records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rec = map
+            .get_mut(id)
+            .ok_or_else(|| KernelError::BotNotFound(id.clone()))?;
+        rec.total_usage.accumulate(usage);
+        rec.updated_at = rec.updated_at.max(updated_at);
         Ok(())
     }
 
@@ -500,6 +598,40 @@ impl Telemetry for TestTelemetry {
                     created_at: *created_at,
                     snapshot: snapshot.clone(),
                 }),
+                _ => None,
+            })
+            .take(limit)
+            .collect())
+    }
+
+    async fn query_usage(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+        caller_prefix: Option<&str>,
+        limit: usize,
+    ) -> kernel::Result<Vec<UsageRecord>> {
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(entries
+            .iter()
+            .filter_map(|e| match e {
+                TelemetryEntry::Usage {
+                    caller,
+                    usage,
+                    created_at,
+                } if *created_at >= start_ms
+                    && *created_at <= end_ms
+                    && caller_prefix.is_none_or(|pfx| caller.starts_with(pfx)) =>
+                {
+                    Some(UsageRecord {
+                        created_at: *created_at,
+                        caller: caller.clone(),
+                        usage: usage.clone(),
+                    })
+                }
                 _ => None,
             })
             .take(limit)

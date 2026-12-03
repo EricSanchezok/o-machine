@@ -304,6 +304,17 @@ pub struct MetricsPoint {
     pub snapshot: MetricsSnapshot,
 }
 
+/// Persisted per-call billing and token consumption record returned by [`Telemetry::query_usage`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageRecord {
+    /// Inference completion timestamp in Unix epoch milliseconds.
+    pub created_at: i64,
+    /// Attribution tag of the caller (e.g. `"foreground"`, `"bot:bot_1"`, `"kernel:foreground_compactor"`).
+    pub caller: String,
+    /// Fine-grained token, cost, and latency metrics for this single inference attempt.
+    pub usage: Usage,
+}
+
 /// Persisted diagnostic trace event returned by [`Telemetry::query_traces`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TraceRecord {
@@ -388,6 +399,16 @@ pub trait Telemetry: Send + Sync {
         end_ms: i64,
         limit: usize,
     ) -> Result<Vec<MetricsPoint>>;
+
+    /// Queries up to `limit` per-call [`UsageRecord`]s within `[start_ms, end_ms]`
+    /// (optionally filtered by `caller_prefix`) in ascending time order.
+    async fn query_usage(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+        caller_prefix: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<UsageRecord>>;
 
     /// Aggregates [`Usage`] totals within `[start_ms, end_ms]` (optionally filtered by `caller_prefix`).
     async fn summarize_usage(

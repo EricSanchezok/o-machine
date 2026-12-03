@@ -83,10 +83,18 @@ pub(crate) async fn maybe_compact_bot(
     }
 
     let previous_cursor = record.compacted_through_id;
+    let now = deps.clock.now_ms();
+    let applied = deps
+        .bots
+        .update_compaction(&record.id, cut_event_id, trimmed, now)
+        .await?;
+    if !applied {
+        return Ok(false);
+    }
+
     record.compacted_through_id = cut_event_id;
     record.compacted_summary = Some(trimmed.to_owned());
-    record.updated_at = deps.clock.now_ms();
-    deps.bots.put(record).await?;
+    record.updated_at = record.updated_at.max(now);
 
     rebuild_bot_items_after_compaction(&mut ctx.items, record, &history[cut_len..], deps.blobs)
         .await;
@@ -99,7 +107,7 @@ pub(crate) async fn maybe_compact_bot(
             "compacted_through_id": cut_event_id,
             "archived_events": cut_len,
         }),
-        created_at: record.updated_at,
+        created_at: now,
     });
     Ok(true)
 }

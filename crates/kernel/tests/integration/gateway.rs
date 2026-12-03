@@ -239,3 +239,65 @@ async fn control_plane_rpcs_manage_bots_timelines_state_and_reject_unauthorized(
     assert_eq!(h.kernel.foreground_inbox().len(), 1);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn control_plane_usage_list_and_summary_expose_time_series_billing() -> TestResult {
+    let h = TestHarness::new();
+    let admin_sid = SourceId::new("ctl:billing")?;
+    h.kernel
+        .gateway()
+        .set_bootstrap_token("tok-admin", TokenPolicy::control_only(admin_sid));
+
+    let (session, _rx) = h.connect_channel("cli:u1", "cli", "tok-u1")?;
+    send_text_frame(&h, &session, "u-1", "first turn").await?;
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("ack 1")));
+    h.kernel.step().await?;
+
+    h.clock.advance_ms(5_000);
+    let mid_ts = h.clock.now_ms();
+    send_text_frame(&h, &session, "u-2", "second turn").await?;
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("ack 2")));
+    h.kernel.step().await?;
+
+    let all_list = ctl(
+        &h,
+        "tok-admin",
+        "usage.list",
+        json!({ "caller_prefix": "foreground", "limit": 10 }),
+    )
+    .await;
+    assert!(all_list.ok);
+    let records = all_list.payload["records"]
+        .as_array()
+        .ok_or("missing usage records array")?;
+    assert_eq!(records.len(), 2);
+    let t0 = records[0]["created_at"].as_i64().ok_or("missing t0")?;
+    let t1 = records[1]["created_at"].as_i64().ok_or("missing t1")?;
+    assert!(t0 < t1);
+
+    let window_list = ctl(
+        &h,
+        "tok-admin",
+        "usage.list",
+        json!({ "start_ms": mid_ts, "caller_prefix": "foreground", "limit": 10 }),
+    )
+    .await;
+    assert!(window_list.ok);
+    assert_eq!(
+        window_list.payload["records"].as_array().map(Vec::len),
+        Some(1)
+    );
+
+    let summary = ctl(
+        &h,
+        "tok-admin",
+        "usage.summary",
+        json!({ "caller_prefix": "foreground" }),
+    )
+    .await;
+    assert!(summary.ok);
+    assert_eq!(summary.payload["summary"]["calls"], 2);
+    Ok(())
+}

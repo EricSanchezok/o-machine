@@ -10,11 +10,12 @@
 use std::sync::Arc;
 
 use kernel::capability::{Caller, CapabilityGroupMeta};
-use kernel::store::{BotQuery, BotRecord, BotStatus, BotStore, EventStore, Timeline};
-use kernel::telemetry::UsageSummary;
+use kernel::store::{BotAnchor, BotQuery, BotRecord, BotStatus, BotStore, EventStore, Timeline};
+use kernel::telemetry::{Telemetry, Usage, UsageSummary};
+use kernel::{KernelError, OracleErrorKind};
 use proto::BotId;
 use proto::capability::{CapabilityExposure, CapabilitySpec, InterruptPolicy};
-use proto::event::{EventKind, Priority};
+use proto::event::{EventKind, Part, Priority};
 use serde_json::json;
 use tokio::sync::Notify;
 
@@ -119,11 +120,11 @@ async fn spawn_talk_explicit_report_and_send_keep_three_timelines_disjoint() -> 
         EventKind::Assistant(t) if concat_parts_text(&t.parts) == "There are 42 active users."
     ));
 
-    // 2. BotRecord transitioned Running -> Idle with `last_summary` saved, and no duplicate echo queued!
+    // 2. BotRecord transitioned Running -> Idle with `status_note` saved, and no duplicate echo queued!
     let roster = h.kernel.bots().roster_snapshot();
     assert_eq!(roster.len(), 1);
     assert_eq!(roster[0].status, BotStatus::Idle);
-    assert_eq!(roster[0].last_summary.as_deref(), Some("Counted 42 users."));
+    assert_eq!(roster[0].status_note.as_deref(), Some("Counted 42 users."));
     assert!(h.kernel.foreground_inbox().is_empty());
 
     // 3. Timeline::Bot(bot_id) holds the isolated Bot trajectory.
@@ -267,13 +268,13 @@ async fn roster_prioritizes_running_soft_closes_archived_bots_and_recovers_crash
     // than a newer `Idle` Bot to prove `Running`-first roster ordering + `recover()` convergence.
     let stale_id = BotId::new("bot_stale_1")?;
     h.bots
-        .put(&BotRecord {
+        .create(&BotRecord {
             id: stale_id.clone(),
             name: "crashed-worker".to_owned(),
             role: "Long indexer".to_owned(),
             instructions: None,
             status: BotStatus::Running,
-            last_summary: None,
+            status_note: None,
             compacted_through_id: 0,
             compacted_summary: None,
             anchor: None,
@@ -326,5 +327,256 @@ async fn roster_prioritizes_running_soft_closes_archived_bots_and_recovers_crash
     let alert_batch = h.kernel.foreground_inbox().drain_ready();
     assert_eq!(alert_batch[0].priority, Priority::High);
     assert!(concat_parts_text(&alert_batch[0].parts).contains("[from: kernel]"));
+    Ok(())
+}
+
+async fn deliver_and_read_bot(
+    h: &TestHarness,
+    bot_id: &BotId,
+    message: &str,
+) -> kernel::Result<BotRecord> {
+    h.kernel
+        .bots()
+        .deliver(
+            &Caller::Foreground,
+            bot_id,
+            message.to_owned(),
+            Priority::Normal,
+        )
+        .await?;
+    h.wait_until_bots_idle().await;
+    h.kernel
+        .bots()
+        .get(bot_id)
+        .await?
+        .ok_or_else(|| KernelError::BotNotFound(bot_id.clone()))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn long_bot_response_distills_status_note_via_utility_model_and_falls_back_on_error()
+-> TestResult {
+    let h = TestHarness::new();
+    let long_report = "Detailed audit finding across 12 modules: ".repeat(12);
+    assert!(long_report.len() > 240);
+
+    // 1. Long report (>240B) triggers `utility_model` distillation for `status_note`.
+    h.oracle
+        .push_step("bot", ScriptedStep::turn(text_turn(&long_report)));
+    h.oracle.push_step(
+        "utility",
+        ScriptedStep::turn(text_turn(
+            "Audited 12 modules; all invariants passed with zero regressions.",
+        )),
+    );
+    let auditor = h
+        .kernel
+        .bots()
+        .spawn(
+            "auditor".to_owned(),
+            "Code auditor".to_owned(),
+            None,
+            Some("Audit all modules".to_owned()),
+        )
+        .await?;
+    h.wait_until_bots_idle().await;
+
+    let saved = h
+        .kernel
+        .bots()
+        .get(&auditor.id)
+        .await?
+        .ok_or("missing auditor record")?;
+    assert_eq!(saved.status, BotStatus::Idle);
+    assert_eq!(
+        saved.status_note.as_deref(),
+        Some("Audited 12 modules; all invariants passed with zero regressions.")
+    );
+    let note_usage = h
+        .telemetry
+        .query_usage(0, i64::MAX, Some("kernel:bot_status_note:"), 16)
+        .await?;
+    assert_eq!(note_usage.len(), 1);
+    assert_eq!(note_usage[0].usage.model, "utility");
+
+    // 2. Utility model failure gracefully falls back to UTF-8-safe truncation without failing the Bot.
+    let long_cjk = "深度审计报告结论：已完成核心存储层并发竞态修复并通过回归验证。".repeat(6);
+    assert!(long_cjk.len() > 240);
+    h.oracle
+        .push_step("bot", ScriptedStep::turn(text_turn(&long_cjk)));
+    h.oracle.push_step(
+        "utility",
+        ScriptedStep::Fail(KernelError::oracle(
+            OracleErrorKind::Unavailable,
+            "utility endpoint overloaded",
+        )),
+    );
+    let degraded = deliver_and_read_bot(&h, &auditor.id, "Run Chinese audit").await?;
+    assert_eq!(degraded.status, BotStatus::Idle);
+    let fallback_note = degraded.status_note.as_deref().ok_or("missing fallback")?;
+    assert!(fallback_note.len() <= 240);
+    assert!(fallback_note.ends_with("..."));
+    let traces = h
+        .telemetry
+        .query_traces(0, i64::MAX, Some("bot.status_note_fallback"), 16)
+        .await?;
+    assert_eq!(traces.len(), 1);
+
+    // 3. Short response (<=240B) stores directly with zero additional utility calls.
+    h.oracle
+        .push_step("bot", ScriptedStep::turn(text_turn("Short OK.")));
+    let short = deliver_and_read_bot(&h, &auditor.id, "Ping").await?;
+    assert_eq!(short.status_note.as_deref(), Some("Short OK."));
+    let utility_calls = h
+        .oracle
+        .recorded_requests()
+        .into_iter()
+        .filter(|r| r.model == "utility")
+        .count();
+    assert_eq!(utility_calls, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn bot_store_partial_updates_guard_closed_resurrection_and_monotonic_compaction() -> TestResult
+{
+    let h = TestHarness::new();
+    let bot_id = BotId::new("bot_guard_1")?;
+    let initial = BotRecord {
+        id: bot_id.clone(),
+        name: "guard-bot".to_owned(),
+        role: "Invariant verifier".to_owned(),
+        instructions: Some("Never resurrect closed state".to_owned()),
+        status: BotStatus::Idle,
+        status_note: Some("initial note".to_owned()),
+        compacted_through_id: 0,
+        compacted_summary: None,
+        anchor: None,
+        total_usage: UsageSummary::default(),
+        created_at: 100,
+        updated_at: 100,
+    };
+    h.bots.create(&initial).await?;
+
+    // Duplicate `create` returns `store_conflict`.
+    let dup = h
+        .bots
+        .create(&initial)
+        .await
+        .err()
+        .ok_or("expected duplicate create conflict")?;
+    assert_eq!(dup.code(), "store_conflict");
+
+    // Monotonic `update_compaction` applies strictly newer cursors and ignores stale ones.
+    assert!(h.bots.update_compaction(&bot_id, 10, "sum-10", 120).await?);
+    assert!(
+        !h.bots
+            .update_compaction(&bot_id, 10, "stale-10", 125)
+            .await?
+    );
+    assert!(!h.bots.update_compaction(&bot_id, 5, "stale-5", 130).await?);
+
+    // `update_anchor` advances monotonically without touching `status` or `status_note`.
+    let anchor = BotAnchor {
+        event_id: 12,
+        parts: vec![Part::text("[from: foreground]\ncheck invariants")],
+    };
+    h.bots.update_anchor(&bot_id, &anchor, 135).await?;
+
+    // Closing is idempotent, preserves `status_note` on `None`, and blocks resurrection!
+    h.bots
+        .update_status(&bot_id, BotStatus::Closed, None, 140)
+        .await?;
+    h.bots
+        .update_status(&bot_id, BotStatus::Closed, None, 141)
+        .await?;
+    let resurrect = h
+        .bots
+        .update_status(&bot_id, BotStatus::Running, None, 145)
+        .await
+        .err()
+        .ok_or("expected BotClosed error")?;
+    assert_eq!(resurrect.code(), "bot_closed");
+
+    // `record_usage` still accounts tokens atomically without overwriting `Closed` status!
+    h.bots
+        .record_usage(
+            &bot_id,
+            &Usage {
+                model: "bot".to_owned(),
+                vendor: "test-vendor".to_owned(),
+                input_tokens: 50,
+                cached_read_tokens: 0,
+                cached_write_tokens: 0,
+                output_tokens: 20,
+                reasoning_tokens: 0,
+                cost_usd: Some(0.01),
+                ttft_ms: Some(3),
+                latency_ms: 10,
+            },
+            150,
+        )
+        .await?;
+
+    let final_rec = h
+        .bots
+        .get(&bot_id)
+        .await?
+        .ok_or("missing final bot record")?;
+    assert_eq!(final_rec.status, BotStatus::Closed);
+    assert_eq!(final_rec.status_note.as_deref(), Some("initial note"));
+    assert_eq!(final_rec.compacted_through_id, 10);
+    assert_eq!(final_rec.compacted_summary.as_deref(), Some("sum-10"));
+    assert_eq!(final_rec.anchor, Some(anchor));
+    assert_eq!(final_rec.total_usage.calls, 1);
+    assert_eq!(final_rec.total_usage.input_tokens, 50);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn utility_model_defaults_to_default_model_when_unconfigured() -> TestResult {
+    let mut cfg = TestHarness::default_config();
+    cfg.utility_model = None;
+    let h = TestHarness::with_config(cfg);
+
+    assert_eq!(h.kernel.default_model(), "foreground");
+    assert_eq!(h.kernel.bot_model(), "bot");
+    assert_eq!(h.kernel.utility_model(), "foreground");
+
+    let long_report = "Long status line fallback verification. ".repeat(10);
+    h.oracle
+        .push_step("bot", ScriptedStep::turn(text_turn(&long_report)));
+    h.oracle.push_step(
+        "generate:foreground",
+        ScriptedStep::turn(text_turn("Distilled by default_model fallback.")),
+    );
+
+    let bot = h
+        .kernel
+        .bots()
+        .spawn(
+            "fallback-bot".to_owned(),
+            "Fallback test".to_owned(),
+            None,
+            Some("Generate long report".to_owned()),
+        )
+        .await?;
+    h.wait_until_bots_idle().await;
+
+    let saved = h
+        .kernel
+        .bots()
+        .get(&bot.id)
+        .await?
+        .ok_or("missing fallback bot")?;
+    assert_eq!(
+        saved.status_note.as_deref(),
+        Some("Distilled by default_model fallback.")
+    );
+    let note_usage = h
+        .telemetry
+        .query_usage(0, i64::MAX, Some("kernel:bot_status_note:"), 8)
+        .await?;
+    assert_eq!(note_usage.len(), 1);
+    assert_eq!(note_usage[0].usage.model, "foreground");
     Ok(())
 }

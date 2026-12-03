@@ -29,10 +29,14 @@ use crate::telemetry::{RuntimeMetrics, Telemetry, TelemetryEntry};
 /// Top-level runtime configuration and operational guardrails for [`Kernel`].
 #[derive(Debug, Clone)]
 pub struct KernelConfig {
-    /// Primary model route/ID used by Foreground (and fallback for Bots when `bot_model` is `None`).
+    /// Primary model route/ID used by Foreground (and fallback when `bot_model` or `utility_model` is `None`).
     pub default_model: String,
     /// Optional dedicated model route/ID for specialist Bots (`None` falls back to `default_model`).
     pub bot_model: Option<String>,
+    /// Optional low-cost, low-latency auxiliary model route/ID for lightweight kernel and extension
+    /// chores (timeline compaction, Bot `status_note` distillation, title/tag extraction; `None`
+    /// falls back to `default_model`).
+    pub utility_model: Option<String>,
     /// Host-configured static `Zone 0` system-prompt slots (ordered deterministically by `slot_id`).
     pub static_slots: Vec<StaticSlot>,
     /// Maximum total UTF-8 bytes rendered from `static_slots` (`32 KiB` default).
@@ -64,6 +68,7 @@ impl Default for KernelConfig {
         Self {
             default_model: "default".to_owned(),
             bot_model: None,
+            utility_model: None,
             static_slots: Vec::new(),
             max_static_slot_bytes: 32 * 1024,
             max_dynamic_hook_bytes: 16 * 1024,
@@ -77,6 +82,20 @@ impl Default for KernelConfig {
             ephemeral_blob_ttl: Duration::from_hours(72),
             bot: BotConfig::default(),
         }
+    }
+}
+
+impl KernelConfig {
+    /// Returns the resolved specialist `Bot` model route/ID (falling back to `default_model`).
+    #[inline]
+    pub fn resolved_bot_model(&self) -> &str {
+        self.bot_model.as_deref().unwrap_or(&self.default_model)
+    }
+
+    /// Returns the resolved auxiliary utility model route/ID (falling back to `default_model`).
+    #[inline]
+    pub fn resolved_utility_model(&self) -> &str {
+        self.utility_model.as_deref().unwrap_or(&self.default_model)
     }
 }
 
@@ -102,6 +121,7 @@ impl std::fmt::Debug for Kernel {
         f.debug_struct("Kernel")
             .field("default_model", &self.config.default_model)
             .field("bot_model", &self.config.bot_model)
+            .field("utility_model", &self.config.utility_model)
             .field("active_bots", &self.bots.active_count())
             .finish_non_exhaustive()
     }
@@ -171,14 +191,12 @@ impl Kernel {
         let static_slots: Arc<[StaticSlot]> = Arc::from(sorted_slots);
         let hooks: Arc<[Arc<dyn ContextHook>]> = Arc::from(hooks);
 
-        let resolved_bot_model = config
-            .bot_model
-            .clone()
-            .unwrap_or_else(|| config.default_model.clone());
+        let resolved_utility_model = config.resolved_utility_model().to_owned();
 
         let bots = Arc::new(BotPool::new(BotPoolInit {
             config: config.bot.clone(),
-            model: resolved_bot_model,
+            model: config.resolved_bot_model().to_owned(),
+            utility_model: resolved_utility_model.clone(),
             max_static_bytes: config.max_static_slot_bytes,
             max_dynamic_bytes: config.max_dynamic_hook_bytes,
             static_slots: Arc::clone(&static_slots),
@@ -223,6 +241,7 @@ impl Kernel {
 
         let foreground = assemble_foreground_driver(AssembleForegroundParams {
             config: &config,
+            utility_model: resolved_utility_model,
             static_slots,
             hooks,
             foreground_inbox: Arc::clone(&foreground_inbox),
@@ -284,6 +303,24 @@ impl Kernel {
     #[inline]
     pub fn metrics(&self) -> &Arc<RuntimeMetrics> {
         &self.metrics
+    }
+
+    /// Returns the resolved primary Foreground model route/ID.
+    #[inline]
+    pub fn default_model(&self) -> &str {
+        &self.config.default_model
+    }
+
+    /// Returns the resolved specialist `Bot` model route/ID (falling back to `default_model`).
+    #[inline]
+    pub fn bot_model(&self) -> &str {
+        self.config.resolved_bot_model()
+    }
+
+    /// Returns the resolved auxiliary utility model route/ID (falling back to `default_model`).
+    #[inline]
+    pub fn utility_model(&self) -> &str {
+        self.config.resolved_utility_model()
     }
 
     /// Executes a metered single-shot non-tool LLM generation request.
@@ -393,6 +430,7 @@ impl Kernel {
 
 struct AssembleForegroundParams<'a> {
     config: &'a KernelConfig,
+    utility_model: String,
     static_slots: Arc<[StaticSlot]>,
     hooks: Arc<[Arc<dyn ContextHook>]>,
     foreground_inbox: Arc<PriorityInbox>,
@@ -412,7 +450,7 @@ struct AssembleForegroundParams<'a> {
 
 fn assemble_foreground_driver(params: AssembleForegroundParams<'_>) -> ForegroundDriver {
     let compactor = Arc::new(ForegroundCompactor::new(ForegroundCompactorInit {
-        model: params.config.default_model.clone(),
+        model: params.utility_model,
         watermark_pct: params.config.foreground_compaction_watermark_pct,
         min_recent_groups: params.config.foreground_min_recent_groups,
         history_scan_limit: params

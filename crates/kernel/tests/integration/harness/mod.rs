@@ -43,6 +43,7 @@ impl TestHarness {
         KernelConfig {
             default_model: "foreground".to_owned(),
             bot_model: Some("bot".to_owned()),
+            utility_model: Some("utility".to_owned()),
             ..KernelConfig::default()
         }
     }

@@ -23,7 +23,7 @@ use crate::cancel::CancelToken;
 use crate::capability::{Caller, CapabilityRegistry, RunBudget};
 use crate::clock::Clock;
 use crate::error::{KernelError, Result};
-use crate::oracle::{Context, InferCaller, InferDelta, ModelSpec, Oracle};
+use crate::oracle::{Context, GenerateRequest, InferCaller, InferDelta, ModelSpec, Oracle};
 use crate::runtime::{
     ContextHook, Envelope, PriorityInbox, StaticSlot, TurnDeps, TurnHost, TurnOutcome,
     prepend_attribution, run_turn,
@@ -32,7 +32,15 @@ use crate::store::{
     BlobStore, BotAnchor, BotPage, BotQuery, BotRecord, BotStatus, BotStore, BotSummary,
     EventStore, NewEvent,
 };
-use crate::telemetry::{RuntimeMetrics, Telemetry, Usage, UsageSummary};
+use crate::telemetry::{RuntimeMetrics, Telemetry, TelemetryEntry, Usage, UsageSummary};
+
+const DEFAULT_MAX_STATUS_NOTE_BYTES: usize = 240;
+const MAX_STATUS_NOTE_INPUT_BYTES: usize = 8 * 1024;
+const STATUS_NOTE_MAX_TOKENS: u32 = 128;
+const RESTART_INTERRUPTED_NOTE: &str = "interrupted by kernel restart";
+const BOT_STATUS_NOTE_SYSTEM_PROMPT: &str = "\
+Summarize this Bot's final output into 1-2 ultra-concise factual sentences (under 200 characters) for a status roster card. \
+Preserve key outcomes, numbers, or blockers. Plain text only, no Markdown headings or bullets.";
 
 /// Operational parameters for [`BotPool`].
 #[derive(Debug, Clone)]
@@ -61,6 +69,9 @@ pub struct BotConfig {
     pub min_recent_steps: usize,
     /// Maximum historical events scanned on Bot hydration/compaction (`512` default).
     pub history_limit: usize,
+    /// Maximum UTF-8 bytes stored in `BotRecord::status_note` (`240` default; outputs exceeding
+    /// this threshold are distilled via `utility_model`; `0` disables `status_note` updates).
+    pub max_status_note_bytes: usize,
 }
 
 impl Default for BotConfig {
@@ -78,6 +89,7 @@ impl Default for BotConfig {
             compaction_watermark_pct: 75,
             min_recent_steps: 6,
             history_limit: 512,
+            max_status_note_bytes: DEFAULT_MAX_STATUS_NOTE_BYTES,
         }
     }
 }
@@ -85,6 +97,7 @@ impl Default for BotConfig {
 pub(crate) struct BotPoolInit {
     pub(crate) config: BotConfig,
     pub(crate) model: String,
+    pub(crate) utility_model: String,
     pub(crate) max_static_bytes: usize,
     pub(crate) max_dynamic_bytes: usize,
     pub(crate) static_slots: Arc<[StaticSlot]>,
@@ -112,6 +125,7 @@ struct ActiveBotHandle {
 pub struct BotPool {
     config: BotConfig,
     model: String,
+    utility_model: String,
     max_static_bytes: usize,
     max_dynamic_bytes: usize,
     static_slots: Arc<[StaticSlot]>,
@@ -149,6 +163,7 @@ impl BotPool {
         Self {
             config: init.config,
             model: init.model,
+            utility_model: init.utility_model,
             max_static_bytes: init.max_static_bytes,
             max_dynamic_bytes: init.max_dynamic_bytes,
             static_slots: init.static_slots,
@@ -245,7 +260,7 @@ impl BotPool {
             role,
             instructions: clean_inst,
             status: BotStatus::Idle,
-            last_summary: None,
+            status_note: None,
             compacted_through_id: 0,
             compacted_summary: None,
             anchor: None,
@@ -253,7 +268,7 @@ impl BotPool {
             created_at: now,
             updated_at: now,
         };
-        self.bots.put(&record).await?;
+        self.bots.create(&record).await?;
         self.refresh_roster().await?;
 
         if let Some(msg) = initial_message
@@ -317,7 +332,7 @@ impl BotPool {
             return inbox.deliver(envelope);
         }
 
-        let mut record = self
+        let record = self
             .bots
             .get(bot_id)
             .await?
@@ -326,7 +341,7 @@ impl BotPool {
             return Err(KernelError::BotClosed(bot_id.clone()));
         }
 
-        self.activate_or_enqueue(&mut record, envelope).await
+        self.activate_or_enqueue(&record.id, envelope).await
     }
 
     fn validate_sender(&self, caller: &Caller, target_bot: &BotId) -> Result<(String, Source, u8)> {
@@ -356,7 +371,7 @@ impl BotPool {
 
     async fn activate_or_enqueue(
         self: &Arc<Self>,
-        record: &mut BotRecord,
+        bot_id: &BotId,
         envelope: Envelope,
     ) -> Result<()> {
         let inbox = Arc::new(PriorityInbox::new(self.config.inbox_capacity));
@@ -369,9 +384,9 @@ impl BotPool {
                 .active
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(handle) = active.get(&record.id) {
+            if let Some(handle) = active.get(bot_id) {
                 if handle.closing.load(Ordering::Acquire) {
-                    return Err(KernelError::BotClosed(record.id.clone()));
+                    return Err(KernelError::BotClosed(bot_id.clone()));
                 }
                 for env in inbox.drain_ready() {
                     handle.inbox.deliver(env)?;
@@ -379,7 +394,7 @@ impl BotPool {
                 return Ok(());
             }
             active.insert(
-                record.id.clone(),
+                bot_id.clone(),
                 ActiveBotHandle {
                     inbox: Arc::clone(&inbox),
                     turn_abort: turn_abort.clone(),
@@ -389,20 +404,31 @@ impl BotPool {
             self.metrics.set_active_bots(active.len());
         }
 
-        record.status = BotStatus::Running;
-        record.updated_at = self.clock.now_ms();
-        self.bots.put(record).await?;
+        let now = self.clock.now_ms();
+        if let Err(err) = self
+            .bots
+            .update_status(bot_id, BotStatus::Running, None, now)
+            .await
+        {
+            let mut active = self
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            active.remove(bot_id);
+            self.metrics.set_active_bots(active.len());
+            return Err(err);
+        }
         self.refresh_roster().await?;
 
         let pool = Arc::clone(self);
-        let bot_id = record.id.clone();
+        let worker_bot_id = bot_id.clone();
         let mut tasks = self
             .tasks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         reap_finished_tasks(&mut tasks);
         tasks.spawn(async move {
-            pool.run_bot_worker(bot_id, inbox, turn_abort, closing)
+            pool.run_bot_worker(worker_bot_id, inbox, turn_abort, closing)
                 .await;
         });
         Ok(())
@@ -436,7 +462,7 @@ impl BotPool {
 
     /// Soft-archives `bot_id` as `Closed`, aborting any active run and evicting it from the 64-slot roster.
     pub async fn close(&self, bot_id: &BotId) -> Result<BotRecord> {
-        let mut record = self
+        let _existing = self
             .bots
             .get(bot_id)
             .await?
@@ -456,11 +482,15 @@ impl BotPool {
             cancel.cancel();
         }
 
-        record.status = BotStatus::Closed;
-        record.updated_at = self.clock.now_ms();
-        self.bots.put(&record).await?;
+        let now = self.clock.now_ms();
+        self.bots
+            .update_status(bot_id, BotStatus::Closed, None, now)
+            .await?;
         self.refresh_roster().await?;
-        Ok(record)
+        self.bots
+            .get(bot_id)
+            .await?
+            .ok_or_else(|| KernelError::BotNotFound(bot_id.clone()))
     }
 
     /// Converges stale `Running` records left behind by a prior unclean shutdown and warms the roster cache.
@@ -480,11 +510,19 @@ impl BotPool {
             if let Some(mut rec) = self.bots.get(&summary.id).await?
                 && rec.status == BotStatus::Running
             {
+                let now = self.clock.now_ms();
+                self.bots
+                    .update_status(
+                        &rec.id,
+                        BotStatus::Failed,
+                        Some(RESTART_INTERRUPTED_NOTE),
+                        now,
+                    )
+                    .await?;
                 rec.status = BotStatus::Failed;
-                rec.last_summary = Some("interrupted by kernel restart".to_owned());
-                rec.updated_at = self.clock.now_ms();
-                self.bots.put(&rec).await?;
-                self.notify_foreground_failure(&rec.id, &rec.name, "interrupted by kernel restart");
+                rec.status_note = Some(RESTART_INTERRUPTED_NOTE.to_owned());
+                rec.updated_at = rec.updated_at.max(now);
+                self.notify_foreground_failure(&rec.id, &rec.name, RESTART_INTERRUPTED_NOTE);
                 recovered.push(rec);
             }
         }
@@ -605,9 +643,28 @@ impl BotPool {
             .get(bot_id)
             .await?
             .ok_or_else(|| KernelError::BotNotFound(bot_id.clone()))?;
-        record.status = BotStatus::Running;
-        record.updated_at = self.clock.now_ms();
-        self.bots.put(&record).await?;
+        if record.status.is_closed() {
+            return Ok(TurnOutcome::Aborted {
+                partial_event: None,
+            });
+        }
+        let now = self.clock.now_ms();
+        match self
+            .bots
+            .update_status(bot_id, BotStatus::Running, None, now)
+            .await
+        {
+            Ok(()) => {
+                record.status = BotStatus::Running;
+                record.updated_at = record.updated_at.max(now);
+            }
+            Err(KernelError::BotClosed(_)) => {
+                return Ok(TurnOutcome::Aborted {
+                    partial_event: None,
+                });
+            }
+            Err(err) => return Err(err),
+        }
 
         let initial_envelopes = inbox.drain_ready();
         if initial_envelopes.is_empty() {
@@ -669,6 +726,92 @@ impl BotPool {
         run_turn(&deps, &mut host, inbox, &mut ctx, turn_abort).await
     }
 
+    async fn flush_leftover_envelopes(&self, bot_id: &BotId, inbox: &PriorityInbox) {
+        let leftover = inbox.drain_ready();
+        if leftover.is_empty() {
+            return;
+        }
+        let mut latest_anchor = None;
+        for env in leftover {
+            let kind = EventKind::User {
+                parts: env.parts.clone(),
+            };
+            if let Ok(appended) = self
+                .events
+                .append(NewEvent::bot(bot_id.clone(), env.source, kind, false))
+                .await
+            {
+                latest_anchor = Some(BotAnchor {
+                    event_id: appended.event().id,
+                    parts: env.parts,
+                });
+            }
+        }
+        if let Some(anchor) = latest_anchor {
+            let _ = self
+                .bots
+                .update_anchor(bot_id, &anchor, self.clock.now_ms())
+                .await;
+        }
+    }
+
+    async fn build_status_note(
+        &self,
+        bot_id: &BotId,
+        event: &Event,
+        closing: &AtomicBool,
+    ) -> Option<String> {
+        let max_bytes = self.config.max_status_note_bytes;
+        if max_bytes == 0 {
+            return None;
+        }
+        let text = extract_event_text(event)?;
+        if text.len() <= max_bytes {
+            return Some(text);
+        }
+        if self.shutdown.is_cancelled() || closing.load(Ordering::Acquire) {
+            return Some(truncate_utf8(&text, max_bytes));
+        }
+
+        let caller = format!("kernel:bot_status_note:{bot_id}");
+        let excerpt = excerpt_for_utility_summary(&text, MAX_STATUS_NOTE_INPUT_BYTES);
+        let req = GenerateRequest::prompt(
+            &caller,
+            &self.utility_model,
+            BOT_STATUS_NOTE_SYSTEM_PROMPT,
+            excerpt,
+        )
+        .with_max_tokens(STATUS_NOTE_MAX_TOKENS)
+        .with_temperature(0.0);
+
+        match self.infer.generate_text(req, &self.shutdown).await {
+            Ok(summary) => {
+                let compact = collapse_whitespace(&summary);
+                if !compact.is_empty() {
+                    return Some(truncate_utf8(&compact, max_bytes));
+                }
+                self.record_status_note_fallback(bot_id, "empty_summary", None);
+            }
+            Err(err) => {
+                self.record_status_note_fallback(bot_id, err.code(), Some(&err.to_string()));
+            }
+        }
+        Some(truncate_utf8(&text, max_bytes))
+    }
+
+    fn record_status_note_fallback(&self, bot_id: &BotId, reason: &str, message: Option<&str>) {
+        self.telemetry.record(TelemetryEntry::Trace {
+            kind: "bot.status_note_fallback".to_owned(),
+            payload: json!({
+                "bot_id": bot_id,
+                "model": self.utility_model,
+                "reason": reason,
+                "message": message,
+            }),
+            created_at: self.clock.now_ms(),
+        });
+    }
+
     async fn finalize_bot_run(
         &self,
         bot_id: &BotId,
@@ -676,67 +819,77 @@ impl BotPool {
         closing: &AtomicBool,
         outcome: Result<TurnOutcome>,
     ) {
-        let Ok(Some(mut record)) = self.bots.get(bot_id).await else {
+        let Ok(Some(record)) = self.bots.get(bot_id).await else {
             return;
         };
 
         // Flush any undrained envelopes if aborted so zero delivered messages vanish.
-        let leftover = inbox.drain_ready();
-        if !leftover.is_empty() && !closing.load(Ordering::Acquire) {
-            for env in leftover {
-                let kind = EventKind::User {
-                    parts: env.parts.clone(),
-                };
-                if let Ok(appended) = self
-                    .events
-                    .append(NewEvent::bot(bot_id.clone(), env.source, kind, false))
-                    .await
-                {
-                    record.anchor = Some(BotAnchor {
-                        event_id: appended.event().id,
-                        parts: env.parts,
-                    });
-                }
-            }
+        if !closing.load(Ordering::Acquire) {
+            self.flush_leftover_envelopes(bot_id, inbox).await;
         }
 
         if closing.load(Ordering::Acquire) || record.status.is_closed() {
-            record.status = BotStatus::Closed;
-            record.updated_at = self.clock.now_ms();
-            let _ = self.bots.put(&record).await;
+            let _ = self
+                .bots
+                .update_status(bot_id, BotStatus::Closed, None, self.clock.now_ms())
+                .await;
             self.metrics.inc_cancelled_bot_runs();
             return;
         }
 
         match outcome {
             Ok(TurnOutcome::Completed { final_event }) => {
-                record.status = BotStatus::Idle;
-                if let Some(summary) = extract_event_summary(&final_event) {
-                    record.last_summary = Some(summary);
+                let note = self.build_status_note(bot_id, &final_event, closing).await;
+                let res = self
+                    .bots
+                    .update_status(
+                        bot_id,
+                        BotStatus::Idle,
+                        note.as_deref(),
+                        self.clock.now_ms(),
+                    )
+                    .await;
+                if matches!(res, Err(KernelError::BotClosed(_))) {
+                    self.metrics.inc_cancelled_bot_runs();
+                } else {
+                    self.metrics.inc_completed_bot_runs();
                 }
-                record.updated_at = self.clock.now_ms();
-                let _ = self.bots.put(&record).await;
-                self.metrics.inc_completed_bot_runs();
             }
             Ok(TurnOutcome::Aborted { partial_event }) => {
-                record.status = BotStatus::Cancelled;
-                if let Some(ev) = partial_event
-                    && let Some(summary) = extract_event_summary(&ev)
-                {
-                    record.last_summary = Some(summary);
-                }
-                record.updated_at = self.clock.now_ms();
-                let _ = self.bots.put(&record).await;
+                let note = match partial_event {
+                    Some(ev) => self.build_status_note(bot_id, &ev, closing).await,
+                    None => None,
+                };
+                let _ = self
+                    .bots
+                    .update_status(
+                        bot_id,
+                        BotStatus::Cancelled,
+                        note.as_deref(),
+                        self.clock.now_ms(),
+                    )
+                    .await;
                 self.metrics.inc_cancelled_bot_runs();
             }
             Err(err) => {
                 let msg = err.to_string();
-                record.status = BotStatus::Failed;
-                record.last_summary = Some(msg.clone());
-                record.updated_at = self.clock.now_ms();
-                let _ = self.bots.put(&record).await;
-                self.metrics.inc_failed_bot_runs();
-                self.notify_foreground_failure(bot_id, &record.name, &msg);
+                let note = (self.config.max_status_note_bytes > 0)
+                    .then(|| truncate_utf8(&msg, self.config.max_status_note_bytes));
+                let res = self
+                    .bots
+                    .update_status(
+                        bot_id,
+                        BotStatus::Failed,
+                        note.as_deref(),
+                        self.clock.now_ms(),
+                    )
+                    .await;
+                if matches!(res, Err(KernelError::BotClosed(_))) {
+                    self.metrics.inc_cancelled_bot_runs();
+                } else {
+                    self.metrics.inc_failed_bot_runs();
+                    self.notify_foreground_failure(bot_id, &record.name, &msg);
+                }
             }
         }
     }
@@ -775,8 +928,14 @@ impl BotTurnHost<'_> {
             });
             committed.push(ev);
         }
-        self.record.updated_at = self.pool.clock.now_ms();
-        self.pool.bots.put(&self.record).await?;
+        if let Some(anchor) = &self.record.anchor {
+            let now = self.pool.clock.now_ms();
+            self.pool
+                .bots
+                .update_anchor(&self.record.id, anchor, now)
+                .await?;
+            self.record.updated_at = self.record.updated_at.max(now);
+        }
         Ok(committed)
     }
 }
@@ -824,13 +983,17 @@ impl TurnHost for BotTurnHost<'_> {
     }
 
     async fn after_step(&mut self, usage: &Usage, ctx: &mut Context) -> Result<()> {
+        let now = self.pool.clock.now_ms();
+        self.pool
+            .bots
+            .record_usage(&self.record.id, usage, now)
+            .await?;
         self.record.total_usage.accumulate(usage);
-        self.record.updated_at = self.pool.clock.now_ms();
-        self.pool.bots.put(&self.record).await?;
+        self.record.updated_at = self.record.updated_at.max(now);
 
         let _ = maybe_compact_bot(
             BotCompactionDeps {
-                model: &self.pool.model,
+                model: &self.pool.utility_model,
                 context_limit: self.context_limit,
                 watermark_pct: self.pool.config.compaction_watermark_pct,
                 min_recent_steps: self.pool.config.min_recent_steps,
@@ -852,7 +1015,7 @@ impl TurnHost for BotTurnHost<'_> {
     }
 }
 
-fn extract_event_summary(event: &Event) -> Option<String> {
+fn extract_event_text(event: &Event) -> Option<String> {
     let EventKind::Assistant(turn) = &event.kind else {
         return None;
     };
@@ -867,15 +1030,37 @@ fn extract_event_summary(event: &Event) -> Option<String> {
             text.push_str(chunk.trim());
         }
     }
-    if text.is_empty() {
-        return None;
+    (!text.is_empty()).then_some(text)
+}
+
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn truncate_utf8(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
     }
-    if text.len() > 240 {
-        let end = text.floor_char_boundary(240);
-        text.truncate(end);
-        text.push_str("...");
+    if max_bytes <= 3 {
+        let end = text.floor_char_boundary(max_bytes);
+        return text[..end].to_owned();
     }
-    Some(text)
+    let end = text.floor_char_boundary(max_bytes - 3);
+    let mut out = String::with_capacity(end + 3);
+    out.push_str(&text[..end]);
+    out.push_str("...");
+    out
+}
+
+fn excerpt_for_utility_summary(text: &str, max_input_bytes: usize) -> String {
+    const MARKER: &str = "\n[...omitted...]\n";
+    if text.len() <= max_input_bytes {
+        return text.to_owned();
+    }
+    let half = max_input_bytes.saturating_sub(MARKER.len()) / 2;
+    let head_end = text.floor_char_boundary(half);
+    let tail_start = text.ceil_char_boundary(text.len().saturating_sub(half));
+    format!("{}{MARKER}{}", &text[..head_end], &text[tail_start..])
 }
 
 fn fallback_model_spec(model_id: &str) -> ModelSpec {

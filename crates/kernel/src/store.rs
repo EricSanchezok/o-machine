@@ -14,7 +14,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{KernelError, Result, StoreErrorKind};
-use crate::telemetry::UsageSummary;
+use crate::telemetry::{Usage, UsageSummary};
 
 /// Draft event submitted to [`EventStore::append`] (`id` and `created_at` are assigned atomically).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -212,9 +212,9 @@ pub struct BotRecord {
     pub instructions: Option<String>,
     /// Current lifecycle state.
     pub status: BotStatus,
-    /// Summary captured from the Bot's most recent turn conclusion or failure reason.
+    /// Concise 1-2 sentence status note from the Bot's latest run or error (rendered in the 64-slot roster).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_summary: Option<String>,
+    pub status_note: Option<String>,
     /// Highest `Event::id` on `Timeline::Bot(id)` folded into `compacted_summary` (`0` = uncompacted).
     #[serde(default)]
     pub compacted_through_id: u64,
@@ -244,9 +244,9 @@ pub struct BotSummary {
     pub role: String,
     /// Current lifecycle state.
     pub status: BotStatus,
-    /// Most recent turn conclusion or error note.
+    /// Concise 1-2 sentence status note from the Bot's latest run or error.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_summary: Option<String>,
+    pub status_note: Option<String>,
     /// Last update timestamp in Unix epoch milliseconds.
     pub updated_at: i64,
 }
@@ -258,7 +258,7 @@ impl From<&BotRecord> for BotSummary {
             name: rec.name.clone(),
             role: rec.role.clone(),
             status: rec.status,
-            last_summary: rec.last_summary.clone(),
+            status_note: rec.status_note.clone(),
             updated_at: rec.updated_at,
         }
     }
@@ -279,7 +279,7 @@ pub struct BotQuery {
     /// Optional status filter (`None` searches all statuses including `Closed`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<BotStatus>,
-    /// Optional case-insensitive substring matched against `name`, `role`, and `last_summary`.
+    /// Optional case-insensitive substring matched against `name`, `role`, and `status_note`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keyword: Option<String>,
     /// Optional keyset cursor returned by a prior [`BotPage`].
@@ -305,8 +305,49 @@ pub trait BotStore: Send + Sync {
     /// Fetches a full [`BotRecord`] by `id`, if it exists.
     async fn get(&self, id: &BotId) -> Result<Option<BotRecord>>;
 
-    /// Inserts or updates `record` atomically by `record.id`.
-    async fn put(&self, record: &BotRecord) -> Result<()>;
+    /// Inserts a brand-new [`BotRecord`] once on `spawn`.
+    ///
+    /// Returns `Err(KernelError::Store { kind: StoreErrorKind::Conflict, .. })` if `record.id` already exists.
+    async fn create(&self, record: &BotRecord) -> Result<()>;
+
+    /// Transitions `BotRecord::status` and optionally updates `status_note` without touching
+    /// static profile fields, compaction state, anchor, or `total_usage`.
+    ///
+    /// - `status_note == Some(note)` replaces `BotRecord::status_note`; `None` preserves the existing note.
+    /// - Returns `Err(KernelError::BotNotFound)` if `id` does not exist.
+    /// - Refuses to transition an already-`Closed` Bot back to any non-`Closed` status
+    ///   with `Err(KernelError::BotClosed)` (closing an already-`Closed` Bot is idempotent).
+    async fn update_status(
+        &self,
+        id: &BotId,
+        status: BotStatus,
+        status_note: Option<&str>,
+        updated_at: i64,
+    ) -> Result<()>;
+
+    /// Monotonically advances `BotRecord::anchor` when `anchor.event_id` is newer than or equal to
+    /// the stored anchor, without touching `status` or static profile fields.
+    ///
+    /// Returns `Err(KernelError::BotNotFound)` if `id` does not exist.
+    async fn update_anchor(&self, id: &BotId, anchor: &BotAnchor, updated_at: i64) -> Result<()>;
+
+    /// Atomically advances `(compacted_through_id, compacted_summary)` iff `compacted_through_id`
+    /// strictly exceeds the currently persisted cursor.
+    ///
+    /// Returns `Ok(true)` when applied, `Ok(false)` when ignored as stale, or `Err(KernelError::BotNotFound)`.
+    async fn update_compaction(
+        &self,
+        id: &BotId,
+        compacted_through_id: u64,
+        compacted_summary: &str,
+        updated_at: i64,
+    ) -> Result<bool>;
+
+    /// Atomically accumulates a single inference step's [`Usage`] into `BotRecord::total_usage`
+    /// without touching `status`, `status_note`, `anchor`, or compaction fields.
+    ///
+    /// Returns `Err(KernelError::BotNotFound)` if `id` does not exist.
+    async fn record_usage(&self, id: &BotId, usage: &Usage, updated_at: i64) -> Result<()>;
 
     /// Lists up to `limit` non-`Closed` Bots ordered strictly with `Running` first, then
     /// `(updated_at DESC, id DESC)` to populate Foreground's 64-slot live roster.

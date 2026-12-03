@@ -88,7 +88,14 @@ async fn static_slots_sort_deterministically_hooks_target_zone_3a_and_kernel_shu
     assert!(all_items_txt.contains("fg-memory: user likes Rust"));
     assert!(all_items_txt.contains("<runtime_snapshot>"));
 
-    // 2. Telemetry captured Usage, periodic Metrics samples, and flushed on shutdown.
+    // 2. Telemetry captured Usage (time-series + summary), periodic Metrics samples, and flushed on shutdown.
+    let usage_records = h
+        .telemetry
+        .query_usage(0, i64::MAX, Some("foreground"), 16)
+        .await?;
+    assert_eq!(usage_records.len(), 1);
+    assert_eq!(usage_records[0].caller, "foreground");
+    assert_eq!(usage_records[0].usage.model, "foreground");
     let usage = h
         .telemetry
         .summarize_usage(0, i64::MAX, Some("foreground"))

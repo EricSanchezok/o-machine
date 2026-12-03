@@ -14,6 +14,7 @@ use async_trait::async_trait;
 use kernel::capability::{Capability, CapabilityGroupMeta, InvokeContext};
 use kernel::foreground::{FOREGROUND_COMPACTION_KEY, ForegroundCompaction};
 use kernel::store::StateStore;
+use kernel::telemetry::Telemetry;
 use proto::Bytes;
 use proto::Value;
 use proto::capability::{CapabilityExposure, CapabilitySpec, InterruptPolicy};
@@ -76,7 +77,7 @@ async fn foreground_post_turn_compaction_persists_cursor_and_keeps_zone_0_static
         ScriptedStep::with_input_tokens(text_turn("sprint planned"), 800),
     );
     h.oracle.push_step(
-        "compactor:foreground",
+        "utility",
         ScriptedStep::turn(text_turn("User prefers Zed editor.")),
     );
     h.kernel.step().await?;
@@ -90,6 +91,13 @@ async fn foreground_post_turn_compaction_persists_cursor_and_keeps_zone_0_static
     assert!(saved.compacted_through_id > 0);
     assert_eq!(saved.summary, "User prefers Zed editor.");
 
+    let comp_usage = h
+        .telemetry
+        .query_usage(0, i64::MAX, Some("kernel:foreground_compactor"), 16)
+        .await?;
+    assert_eq!(comp_usage.len(), 1);
+    assert_eq!(comp_usage[0].usage.model, "utility");
+
     // Turn 3: `Zone 0` (`ctx.system`) stays byte-identical while `Zone 1` (`ctx.items[0]`) carries summary!
     send_text_frame(&h, &session, "t3", "what next?").await?;
     h.oracle
@@ -100,7 +108,7 @@ async fn foreground_post_turn_compaction_persists_cursor_and_keeps_zone_0_static
         .oracle
         .recorded_requests()
         .into_iter()
-        .filter(|r| r.model == "foreground" && !r.is_compactor)
+        .filter(|r| r.model == "foreground" && !r.is_generate)
         .collect();
     assert_eq!(fg_reqs[0].system, fg_reqs[2].system);
     let turn3_head = match &fg_reqs[2].items[0] {
@@ -150,6 +158,26 @@ fn register_bot_compaction_tools(h: &TestHarness) -> TestResult {
     Ok(())
 }
 
+fn assert_post_compaction_anchor_preserved(h: &TestHarness) {
+    let bot_reqs: Vec<_> = h
+        .oracle
+        .recorded_requests()
+        .into_iter()
+        .filter(|r| r.model == "bot" && !r.is_generate)
+        .collect();
+    assert_eq!(bot_reqs[0].system, bot_reqs[2].system);
+    let item0 = match &bot_reqs[2].items[0] {
+        EventKind::User { parts } => concat_parts_text(parts),
+        _ => String::new(),
+    };
+    let item1 = match &bot_reqs[2].items[1] {
+        EventKind::User { parts } => concat_parts_text(parts),
+        _ => String::new(),
+    };
+    assert!(item0.contains("Captured initial UI snapshot s1."));
+    assert!(item1.contains("Execute migration v2 end-to-end"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bot_step_compaction_reinserts_latest_user_anchor_and_handles_expired_blobs() -> TestResult
 {
@@ -171,7 +199,7 @@ async fn bot_step_compaction_reinserts_latest_user_anchor_and_handles_expired_bl
         ScriptedStep::with_input_tokens(call_turn("s2", "work__step", json!({})), 820),
     );
     h.oracle.push_step(
-        "compactor:bot",
+        "utility",
         ScriptedStep::turn(text_turn("Captured initial UI snapshot s1.")),
     );
     h.oracle.push_step(
@@ -204,25 +232,13 @@ async fn bot_step_compaction_reinserts_latest_user_anchor_and_handles_expired_bl
     );
     assert!(rec.anchor.is_some());
 
-    // Step 3 (post-compaction) kept `Zone B0` identical, injected `<compacted_history>` at items[0],
-    // AND deterministically re-inserted the anchored `User` goal at items[1] before `s2`!
-    let bot_reqs: Vec<_> = h
-        .oracle
-        .recorded_requests()
-        .into_iter()
-        .filter(|r| r.model == "bot" && !r.is_compactor)
-        .collect();
-    assert_eq!(bot_reqs[0].system, bot_reqs[2].system);
-    let item0 = match &bot_reqs[2].items[0] {
-        EventKind::User { parts } => concat_parts_text(parts),
-        _ => String::new(),
-    };
-    let item1 = match &bot_reqs[2].items[1] {
-        EventKind::User { parts } => concat_parts_text(parts),
-        _ => String::new(),
-    };
-    assert!(item0.contains("Captured initial UI snapshot s1."));
-    assert!(item1.contains("Execute migration v2 end-to-end"));
+    let bot_comp_usage = h
+        .telemetry
+        .query_usage(0, i64::MAX, Some("kernel:bot_compactor:"), 16)
+        .await?;
+    assert_eq!(bot_comp_usage.len(), 1);
+    assert_eq!(bot_comp_usage[0].usage.model, "utility");
+    assert_post_compaction_anchor_preserved(&h);
 
     // Advance clock past ephemeral TTL, sweep unpinned Bot blob, and wake Bot with a new `talk`:
     // new `talk` becomes the sole anchor (`anchor.event_id > compacted_through_id`, zero duplication).
@@ -246,7 +262,7 @@ async fn bot_step_compaction_reinserts_latest_user_anchor_and_handles_expired_bl
     let resumed = resume_reqs
         .iter()
         .rev()
-        .find(|r| r.model == "bot" && !r.is_compactor)
+        .find(|r| r.model == "bot" && !r.is_generate)
         .ok_or("missing resumed bot req")?;
     let old_anchor_count = resumed
         .items

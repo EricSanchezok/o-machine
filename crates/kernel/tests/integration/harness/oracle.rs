@@ -22,7 +22,7 @@ use tokio::sync::Notify;
 #[derive(Debug, Clone)]
 pub(crate) struct RecordedInfer {
     pub(crate) model: String,
-    pub(crate) is_compactor: bool,
+    pub(crate) is_generate: bool,
     pub(crate) system: Vec<Part>,
     pub(crate) items: Vec<EventKind>,
     pub(crate) capability_names: Vec<String>,
@@ -207,8 +207,8 @@ impl Default for ScriptedOracle {
 }
 
 impl ScriptedOracle {
-    /// Enqueues a scripted step keyed by either `caller` (e.g. `"kernel:foreground:compactor"`)
-    /// or `model` (e.g. `"foreground"`, `"bot"`).
+    /// Enqueues a scripted step keyed by `model` (e.g. `"foreground"`, `"bot"`, `"utility"`)
+    /// or `"generate:<model>"` to target non-tool single-shot calls when sharing a model ID.
     pub(crate) fn push_step(&self, key: &str, step: ScriptedStep) {
         self.queues
             .lock()
@@ -243,13 +243,17 @@ impl Oracle for ScriptedOracle {
     }
 
     fn models(&self) -> Vec<ModelSpec> {
-        vec![ModelSpec {
-            id: "foreground".to_owned(),
-            vendor: "test-vendor".to_owned(),
-            supported_mimes: vec!["image/*".to_owned()],
-            max_context_tokens: self.max_context_tokens.load(Ordering::Acquire),
-            max_output_tokens: 16_384,
-        }]
+        let limit = self.max_context_tokens.load(Ordering::Acquire);
+        ["foreground", "bot", "utility"]
+            .into_iter()
+            .map(|id| ModelSpec {
+                id: id.to_owned(),
+                vendor: "test-vendor".to_owned(),
+                supported_mimes: vec!["image/*".to_owned(), "text/*".to_owned()],
+                max_context_tokens: limit,
+                max_output_tokens: 16_384,
+            })
+            .collect()
     }
 
     async fn infer(
@@ -259,27 +263,27 @@ impl Oracle for ScriptedOracle {
         cancel: &CancelToken,
         on_delta: &(dyn for<'d> Fn(InferDelta<'d>) + Send + Sync),
     ) -> kernel::Result<InferOutcome> {
-        let is_compactor = req.capabilities.is_empty();
+        let is_generate = req.capabilities.is_empty();
         self.recorded
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(RecordedInfer {
                 model: req.model.to_owned(),
-                is_compactor,
+                is_generate,
                 system: req.context.system.clone(),
                 items: req.context.items.clone(),
                 capability_names: req.capabilities.iter().map(|c| c.name.clone()).collect(),
             });
 
-        let compactor_key = format!("compactor:{}", req.model);
+        let generate_key = format!("generate:{}", req.model);
         let next = {
             let mut queues = self
                 .queues
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if is_compactor {
+            if is_generate {
                 queues
-                    .get_mut(&compactor_key)
+                    .get_mut(&generate_key)
                     .and_then(VecDeque::pop_front)
                     .or_else(|| queues.get_mut(req.model).and_then(VecDeque::pop_front))
             } else {

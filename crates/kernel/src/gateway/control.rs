@@ -32,6 +32,7 @@ pub(super) async fn dispatch_control_op(gw: &Gateway, op: &str, payload: Value) 
             "bot_claims": gw.capabilities.bot_group_claims().as_ref(),
         })),
         "metrics.series" => control_metrics_series(gw, &payload).await,
+        "usage.list" => control_usage_list(gw, &payload).await,
         "usage.summary" => control_usage_summary(gw, &payload).await,
         "trace.list" => control_trace_list(gw, &payload).await,
         "blob.head" => {
@@ -244,6 +245,26 @@ async fn control_metrics_series(gw: &Gateway, payload: &Value) -> Result<Value> 
         .clamp(1, 10_000);
     let points = gw.telemetry.query_metrics(start_ms, end_ms, limit).await?;
     Ok(json!({ "points": points, "latest": gw.metrics.snapshot() }))
+}
+
+async fn control_usage_list(gw: &Gateway, payload: &Value) -> Result<Value> {
+    let start_ms = payload.get("start_ms").and_then(Value::as_i64).unwrap_or(0);
+    let end_ms = payload
+        .get("end_ms")
+        .and_then(Value::as_i64)
+        .unwrap_or(i64::MAX);
+    let caller_prefix = payload.get("caller_prefix").and_then(Value::as_str);
+    let limit = payload
+        .get("limit")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(100)
+        .clamp(1, 1_000);
+    let records = gw
+        .telemetry
+        .query_usage(start_ms, end_ms, caller_prefix, limit)
+        .await?;
+    Ok(json!({ "records": records }))
 }
 
 async fn control_usage_summary(gw: &Gateway, payload: &Value) -> Result<Value> {
