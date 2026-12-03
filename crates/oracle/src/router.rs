@@ -1,0 +1,374 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Hot-reloadable multi-vendor [`OracleRouter`] implementing [`kernel::oracle::Oracle`] with
+//! Day-0 passthrough, pre-first-delta route failover, and runtime provider/catalog mutations.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use kernel::oracle::{InferDelta, InferOutcome, InferRequest, ModelSpec, Oracle};
+use kernel::store::BlobStore;
+use kernel::{CancelToken, KernelError, OracleErrorKind};
+
+use crate::catalog::{CatalogModel, ModelCatalog};
+use crate::config::{ModelOverride, ModelPricing, OracleConfig, ProviderConfig, RouteConfig};
+use crate::protocol::{DispatchTarget, execute_protocol_stream};
+
+struct RouterState {
+    providers: BTreeMap<String, ProviderConfig>,
+    routes: BTreeMap<String, RouteConfig>,
+    catalog: ModelCatalog,
+    request_timeout: Duration,
+    max_inline_blob_bytes: usize,
+}
+
+#[derive(Clone)]
+struct ResolvedCandidate {
+    provider_id: String,
+    provider: ProviderConfig,
+    model_id: String,
+    model_spec: ModelSpec,
+    pricing: Option<ModelPricing>,
+    interleaved_reasoning_field: Option<String>,
+}
+
+/// Multi-vendor streaming LLM router implementing [`kernel::oracle::Oracle`].
+///
+/// Supports live, zero-restart updates to providers, API keys, failover routes, and the
+/// `models.dev`-compatible [`ModelCatalog`] while preserving HTTP/2 connection pooling.
+pub struct OracleRouter {
+    client: reqwest::Client,
+    state: RwLock<RouterState>,
+}
+
+impl OracleRouter {
+    /// Constructs an [`OracleRouter`] seeded with [`ModelCatalog::builtin`].
+    pub fn new(config: OracleConfig) -> kernel::Result<Self> {
+        Self::with_catalog(config, ModelCatalog::builtin())
+    }
+
+    /// Constructs an [`OracleRouter`] with an explicit [`ModelCatalog`].
+    pub fn with_catalog(config: OracleConfig, catalog: ModelCatalog) -> kernel::Result<Self> {
+        let client = reqwest::Client::builder()
+            .connect_timeout(config.connect_timeout)
+            .build()
+            .map_err(|err| {
+                KernelError::oracle(
+                    OracleErrorKind::Unavailable,
+                    format!("build oracle HTTP client failed: {err}"),
+                )
+            })?;
+        Ok(Self::with_client(config, catalog, client))
+    }
+
+    /// Constructs an [`OracleRouter`] using a caller-supplied [`reqwest::Client`].
+    pub fn with_client(
+        config: OracleConfig,
+        catalog: ModelCatalog,
+        client: reqwest::Client,
+    ) -> Self {
+        Self {
+            client,
+            state: RwLock::new(RouterState {
+                providers: config.providers,
+                routes: config.routes,
+                catalog,
+                request_timeout: config.request_timeout,
+                max_inline_blob_bytes: config.max_inline_blob_bytes,
+            }),
+        }
+    }
+
+    /// Borrows the underlying pooled HTTP client (e.g. for background [`ModelCatalog::fetch_models_dev`]).
+    #[inline]
+    pub fn http_client(&self) -> &reqwest::Client {
+        &self.client
+    }
+
+    /// Inserts or replaces a provider configuration live without restarting the router.
+    pub fn upsert_provider(&self, id: impl Into<String>, config: ProviderConfig) {
+        write_lock(&self.state).providers.insert(id.into(), config);
+    }
+
+    /// Removes a provider configuration live, returning `true` if it existed.
+    pub fn remove_provider(&self, id: &str) -> bool {
+        write_lock(&self.state).providers.remove(id).is_some()
+    }
+
+    /// Inserts or replaces a logical failover route live without restarting the router.
+    pub fn upsert_route(&self, alias: impl Into<String>, route: RouteConfig) {
+        write_lock(&self.state).routes.insert(alias.into(), route);
+    }
+
+    /// Removes a logical failover route live, returning `true` if it existed.
+    pub fn remove_route(&self, alias: &str) -> bool {
+        write_lock(&self.state).routes.remove(alias).is_some()
+    }
+
+    /// Atomically hot-swaps the active [`ModelCatalog`] (e.g. after a background `models.dev` refresh).
+    pub fn replace_catalog(&self, catalog: ModelCatalog) {
+        write_lock(&self.state).catalog = catalog;
+    }
+
+    /// Returns a cloned snapshot of the active [`ModelCatalog`].
+    pub fn catalog(&self) -> ModelCatalog {
+        read_lock(&self.state).catalog.clone()
+    }
+
+    /// Lists all currently registered provider IDs in deterministic lexicographical order.
+    pub fn provider_ids(&self) -> Vec<String> {
+        read_lock(&self.state).providers.keys().cloned().collect()
+    }
+
+    /// Lists all currently registered route aliases in deterministic lexicographical order.
+    pub fn route_names(&self) -> Vec<String> {
+        read_lock(&self.state).routes.keys().cloned().collect()
+    }
+
+    fn resolve_for_infer(
+        &self,
+        requested: &str,
+    ) -> kernel::Result<(Vec<ResolvedCandidate>, usize, Duration)> {
+        let state = read_lock(&self.state);
+        let candidates = resolve_candidates(&state, requested);
+        if candidates.is_empty() {
+            return Err(KernelError::ModelNotFound(requested.to_owned()));
+        }
+        Ok((
+            candidates,
+            state.max_inline_blob_bytes,
+            state.request_timeout,
+        ))
+    }
+}
+
+impl fmt::Debug for OracleRouter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let state = read_lock(&self.state);
+        f.debug_struct("OracleRouter")
+            .field("providers", &state.providers.len())
+            .field("routes", &state.routes.len())
+            .field("catalog_providers", &state.catalog.provider_count())
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait]
+impl Oracle for OracleRouter {
+    fn model(&self, name: &str) -> Option<ModelSpec> {
+        let state = read_lock(&self.state);
+        resolve_candidates(&state, name)
+            .into_iter()
+            .next()
+            .map(|candidate| candidate.model_spec)
+    }
+
+    fn models(&self) -> Vec<ModelSpec> {
+        let state = read_lock(&self.state);
+        let mut specs = Vec::new();
+        for (provider_id, provider_cfg) in &state.providers {
+            let mut model_ids = BTreeSet::new();
+            if let Some(cat_provider) = state.catalog.provider(provider_id) {
+                model_ids.extend(cat_provider.models.keys().cloned());
+            }
+            model_ids.extend(provider_cfg.models.keys().cloned());
+
+            for model_id in model_ids {
+                let candidate = build_candidate(
+                    provider_id,
+                    provider_cfg,
+                    &model_id,
+                    state.catalog.model(provider_id, &model_id),
+                );
+                specs.push(candidate.model_spec);
+            }
+        }
+        specs
+    }
+
+    async fn infer(
+        &self,
+        req: InferRequest<'_>,
+        blobs: &dyn BlobStore,
+        cancel: &CancelToken,
+        on_delta: &(dyn for<'d> Fn(InferDelta<'d>) + Send + Sync),
+    ) -> kernel::Result<InferOutcome> {
+        let (candidates, max_inline_blob_bytes, request_timeout) =
+            self.resolve_for_infer(req.model)?;
+
+        let last_idx = candidates.len().saturating_sub(1);
+        for (idx, candidate) in candidates.iter().enumerate() {
+            let emitted_any_delta = AtomicBool::new(false);
+            let dispatch = DispatchTarget {
+                provider_id: &candidate.provider_id,
+                provider: &candidate.provider,
+                model_id: &candidate.model_id,
+                model_spec: &candidate.model_spec,
+                pricing: candidate.pricing,
+                interleaved_reasoning_field: candidate.interleaved_reasoning_field.as_deref(),
+                max_inline_blob_bytes,
+                request_timeout,
+            };
+
+            match execute_protocol_stream(
+                &self.client,
+                &dispatch,
+                req,
+                blobs,
+                cancel,
+                on_delta,
+                &emitted_any_delta,
+            )
+            .await
+            {
+                Ok(outcome) => return Ok(outcome),
+                Err(KernelError::Cancelled) => return Err(KernelError::Cancelled),
+                Err(err) => {
+                    let can_failover = idx < last_idx
+                        && !emitted_any_delta.load(Ordering::Acquire)
+                        && err.is_retryable()
+                        && !cancel.is_cancelled();
+                    if can_failover {
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        Err(KernelError::ModelNotFound(req.model.to_owned()))
+    }
+}
+
+fn resolve_candidates(state: &RouterState, requested: &str) -> Vec<ResolvedCandidate> {
+    let trimmed = requested.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+
+    // 1. Explicit logical route alias (ordered failover chain).
+    if let Some(route) = state.routes.get(trimmed) {
+        let mut out = Vec::with_capacity(route.targets.len());
+        for target in &route.targets {
+            if let Some(provider_cfg) = state.providers.get(&target.provider) {
+                out.push(build_candidate(
+                    &target.provider,
+                    provider_cfg,
+                    &target.model,
+                    state.catalog.model(&target.provider, &target.model),
+                ));
+            }
+        }
+        return out;
+    }
+
+    // 2. Qualified "<provider>/<model_id>" via `split_once('/')` (preserves OpenRouter sub-slashes)
+    //    with Day-0 passthrough via `ModelSpec::fallback` for brand-new uncataloged models.
+    if let Some((provider_id, raw_model)) = trimmed.split_once('/') {
+        let model_id = raw_model.trim();
+        if !model_id.is_empty()
+            && let Some(provider_cfg) = state.providers.get(provider_id)
+        {
+            return vec![build_candidate(
+                provider_id,
+                provider_cfg,
+                model_id,
+                state.catalog.model(provider_id, model_id),
+            )];
+        }
+        return Vec::new();
+    }
+
+    // 3. Unqualified bare model ID: prefer explicit user override, then catalog match on active providers.
+    for (provider_id, provider_cfg) in &state.providers {
+        if provider_cfg.models.contains_key(trimmed) {
+            return vec![build_candidate(
+                provider_id,
+                provider_cfg,
+                trimmed,
+                state.catalog.model(provider_id, trimmed),
+            )];
+        }
+    }
+    for (provider_id, provider_cfg) in &state.providers {
+        if let Some(cat_model) = state.catalog.model(provider_id, trimmed) {
+            return vec![build_candidate(
+                provider_id,
+                provider_cfg,
+                trimmed,
+                Some(cat_model),
+            )];
+        }
+    }
+    Vec::new()
+}
+
+fn build_candidate(
+    provider_id: &str,
+    provider_cfg: &ProviderConfig,
+    model_id: &str,
+    catalog_model: Option<&CatalogModel>,
+) -> ResolvedCandidate {
+    let mut spec = catalog_model.map_or_else(
+        || {
+            let mut fallback = ModelSpec::fallback(model_id);
+            provider_id.clone_into(&mut fallback.vendor);
+            fallback
+        },
+        |entry| entry.spec.clone(),
+    );
+    let mut pricing = catalog_model.and_then(|entry| entry.pricing);
+    let mut interleaved = catalog_model.and_then(|entry| entry.interleaved_reasoning_field.clone());
+
+    if let Some(ov) = provider_cfg.models.get(model_id) {
+        apply_model_override(&mut spec, &mut pricing, &mut interleaved, ov);
+    }
+
+    ResolvedCandidate {
+        provider_id: provider_id.to_owned(),
+        provider: provider_cfg.clone(),
+        model_id: model_id.to_owned(),
+        model_spec: spec,
+        pricing,
+        interleaved_reasoning_field: interleaved,
+    }
+}
+
+fn apply_model_override(
+    spec: &mut ModelSpec,
+    pricing: &mut Option<ModelPricing>,
+    interleaved: &mut Option<String>,
+    ov: &ModelOverride,
+) {
+    if let Some(mimes) = ov.supported_mimes.as_ref() {
+        spec.supported_mimes.clone_from(mimes);
+    }
+    if let Some(ctx) = ov.max_context_tokens {
+        spec.max_context_tokens = ctx;
+    }
+    if let Some(out) = ov.max_output_tokens {
+        spec.max_output_tokens = out;
+    }
+    if let Some(cost) = ov.pricing {
+        *pricing = Some(cost);
+    }
+    if let Some(field) = ov.interleaved_reasoning_field.as_ref() {
+        *interleaved = Some(field.clone());
+    }
+}
+
+#[inline]
+fn read_lock<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[inline]
+fn write_lock<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(PoisonError::into_inner)
+}

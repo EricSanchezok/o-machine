@@ -1,0 +1,148 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! End-to-end mock-SSE tests for Anthropic Messages (`/messages`): `Zone 0` KV-cache breakpoints,
+//! thinking+signature round-trip, multimodal image/PDF materialization, and cache token separation.
+
+use kernel::CancelToken;
+use kernel::oracle::{Context, FinishReason, InferRequest, Oracle};
+use kernel::store::BlobStore;
+use oracle::{OracleConfig, OracleRouter, ProviderConfig, WireProtocol};
+use proto::capability::{CapabilitySpec, InterruptPolicy};
+use proto::event::{AssistantTurn, BlobData, EventKind, Part, ReasoningBlock};
+use serde_json::json;
+use storage::in_memory::InMemoryBlobStore;
+
+use crate::TestResult;
+use crate::mock_server::{MockResponse, MockServer};
+
+fn sample_anthropic_context(pdf_id: proto::BlobId) -> Context {
+    Context {
+        system: vec![Part::text("Static Zone 0 System")],
+        items: vec![
+            EventKind::User {
+                parts: vec![
+                    Part::text("Read this"),
+                    Part::blob(pdf_id, "application/pdf", Some("q4.pdf".to_owned())),
+                ],
+            },
+            EventKind::Assistant(AssistantTurn {
+                parts: vec![Part::text("prev")],
+                reasoning: vec![ReasoningBlock {
+                    text: Some("old thought".to_owned()),
+                    signature: Some("old_sig".to_owned()),
+                }],
+                calls: Vec::new(),
+            }),
+            EventKind::CapabilityResult {
+                call_id: "t1".to_owned(),
+                parts: vec![Part::text("res1")],
+                is_error: false,
+            },
+            EventKind::CapabilityResult {
+                call_id: "t2".to_owned(),
+                parts: vec![Part::text("res2")],
+                is_error: true,
+            },
+        ],
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn anthropic_injects_cache_breakpoints_materializes_pdf_and_preserves_thinking_signature()
+-> TestResult {
+    let server = MockServer::start(vec![MockResponse::sse(&[
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":50,\"cache_read_input_tokens\":400,\"cache_creation_input_tokens\":100,\"output_tokens\":0}}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"reading pdf\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_anth_1\"}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Summary done\"}}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":35}}\n\n",
+    ])])
+    .await?;
+
+    let mut cfg = OracleConfig::default();
+    cfg.providers.insert(
+        "anthropic".to_owned(),
+        ProviderConfig::new(
+            WireProtocol::Anthropic,
+            server.url(),
+            Some("sk-ant-test".to_owned()),
+        ),
+    );
+    let router = OracleRouter::new(cfg)?;
+
+    let blobs = InMemoryBlobStore::new();
+    let pdf_id = blobs
+        .put(BlobData::new(
+            "application/pdf",
+            Some("q4.pdf".to_owned()),
+            b"%PDF-mock".as_slice(),
+        ))
+        .await?;
+
+    let ctx = sample_anthropic_context(pdf_id);
+    let caps = vec![CapabilitySpec {
+        name: "send".to_owned(),
+        description: "Send reply".to_owned(),
+        params_schema: json!({"type":"object"}),
+        locks: Vec::new(),
+        interrupt_policy: InterruptPolicy::Cancel,
+    }];
+    let cancel = CancelToken::new();
+
+    let outcome = router
+        .infer(
+            InferRequest {
+                model: "anthropic/claude-sonnet-4-6",
+                context: &ctx,
+                capabilities: &caps,
+                temperature: Some(0.5),
+                max_tokens: Some(4096),
+                reasoning_effort: Some("low"),
+                extra: None,
+            },
+            &blobs,
+            &cancel,
+            &|_| {},
+        )
+        .await?;
+
+    // Verify headers, Zone 0 cache_control breakpoints, Base64 PDF document block, coalesced tool_results.
+    let recorded = server.recorded();
+    assert_eq!(recorded[0].path, "/messages");
+    assert_eq!(recorded[0].header("x-api-key"), Some("sk-ant-test"));
+    assert_eq!(recorded[0].header("anthropic-version"), Some("2023-06-01"));
+    let req_json = recorded[0].json_body()?;
+    assert_eq!(req_json["system"][0]["cache_control"]["type"], "ephemeral");
+    assert_eq!(req_json["tools"][0]["cache_control"]["type"], "ephemeral");
+    assert_eq!(req_json["messages"][0]["content"][1]["type"], "document");
+    assert_eq!(
+        req_json["messages"][0]["content"][1]["source"]["media_type"],
+        "application/pdf"
+    );
+    assert_eq!(
+        req_json["messages"][1]["content"][0]["signature"],
+        "old_sig"
+    );
+    // Adjacent CapabilityResults coalesced into one `user` message with 2 `tool_result` blocks.
+    assert_eq!(req_json["messages"][2]["role"], "user");
+    assert_eq!(
+        req_json["messages"][2]["content"].as_array().map(Vec::len),
+        Some(2)
+    );
+    assert_eq!(req_json["messages"][2]["content"][1]["is_error"], true);
+
+    assert_eq!(outcome.finish_reason, FinishReason::Stop);
+    assert_eq!(
+        outcome.turn.reasoning[0].signature.as_deref(),
+        Some("sig_anth_1")
+    );
+    assert_eq!(outcome.usage.input_tokens, 50);
+    assert_eq!(outcome.usage.cached_read_tokens, 400);
+    assert_eq!(outcome.usage.cached_write_tokens, 100);
+    assert_eq!(outcome.usage.output_tokens, 35);
+    Ok(())
+}

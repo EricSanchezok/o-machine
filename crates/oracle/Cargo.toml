@@ -1,0 +1,32 @@
+[package]
+name = "oracle"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Multi-vendor LLM routing, SSE streaming assembly, multimodal materialization, and failover for O-Machine"
+
+[lib]
+test = false
+
+[dependencies]
+proto.workspace = true
+kernel.workspace = true
+
+async-trait.workspace = true
+base64.workspace = true
+bytes.workspace = true
+httpdate.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+storage.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util"] }
+
+[lints]
+workspace = true

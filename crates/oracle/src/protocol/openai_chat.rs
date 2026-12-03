@@ -1,0 +1,493 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! `OpenAI` Chat Completions (`/chat/completions`) streaming protocol driver covering `OpenAI`,
+//! `DeepSeek`, Qwen/DashScope, Moonshot/Kimi, Zhipu/GLM, `OpenRouter`, Groq, xAI, Ollama, and vLLM.
+
+use std::collections::BTreeMap;
+
+use kernel::oracle::{FinishReason, InferDelta, InferOutcome, InferRequest};
+use kernel::store::BlobStore;
+use kernel::{KernelError, OracleErrorKind};
+use proto::Value;
+use proto::capability::CapabilityCall;
+use proto::event::{AssistantTurn, EventKind, Part, ReasoningBlock};
+use reqwest::header::HeaderMap;
+use serde::Deserialize;
+use serde_json::json;
+
+use super::{
+    DispatchTarget, PreparedHttpRequest, SseAccumulator, TokenCounts, build_endpoint_url,
+    concat_system_text, insert_header, merge_extra, parse_tool_args,
+};
+use crate::config::WireProtocol;
+use crate::error::is_context_overflow;
+use crate::media::{ResolvedPart, encode_base64, materialize_parts};
+use crate::sse::SseEvent;
+
+pub(crate) async fn build_request(
+    target: &DispatchTarget<'_>,
+    req: InferRequest<'_>,
+    blobs: &dyn BlobStore,
+) -> kernel::Result<PreparedHttpRequest> {
+    let url = build_endpoint_url(&target.provider.base_url, "/chat/completions")?;
+    let mut headers = HeaderMap::new();
+    if let Some(key) = target.provider.api_key.as_deref() {
+        insert_header(&mut headers, "authorization", &format!("Bearer {key}"))?;
+    }
+
+    let mut messages = Vec::new();
+    let system_text = concat_system_text(&req.context.system);
+    if !system_text.is_empty() {
+        messages.push(json!({ "role": "system", "content": system_text }));
+    }
+
+    for item in &req.context.items {
+        match item {
+            EventKind::User { parts } => {
+                let resolved = materialize_parts(
+                    parts,
+                    blobs,
+                    target.model_spec,
+                    WireProtocol::OpenAiChat,
+                    target.max_inline_blob_bytes,
+                )
+                .await?;
+                messages.push(json!({ "role": "user", "content": encode_user_content(&resolved) }));
+            }
+            EventKind::Assistant(turn) => {
+                messages.push(encode_assistant_turn(
+                    turn,
+                    target.interleaved_reasoning_field,
+                ));
+            }
+            EventKind::CapabilityResult { call_id, parts, .. } => {
+                let resolved = materialize_parts(
+                    parts,
+                    blobs,
+                    target.model_spec,
+                    WireProtocol::OpenAiChat,
+                    target.max_inline_blob_bytes,
+                )
+                .await?;
+                let content = join_resolved_text(&resolved);
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": content,
+                }));
+            }
+        }
+    }
+
+    let mut body = json!({
+        "model": target.model_id,
+        "messages": messages,
+        "stream": true,
+        "stream_options": { "include_usage": true },
+    });
+
+    if let Some(obj) = body.as_object_mut() {
+        if !req.capabilities.is_empty() {
+            let tools: Vec<Value> = req
+                .capabilities
+                .iter()
+                .map(|cap| {
+                    json!({
+                        "type": "function",
+                        "function": {
+                            "name": cap.name,
+                            "description": cap.description,
+                            "parameters": cap.params_schema,
+                        }
+                    })
+                })
+                .collect();
+            obj.insert("tools".to_owned(), Value::Array(tools));
+        }
+        if let Some(temp) = req.temperature {
+            obj.insert("temperature".to_owned(), json!(temp));
+        }
+        if let Some(max_tokens) = req.max_tokens {
+            obj.insert("max_tokens".to_owned(), json!(max_tokens));
+        }
+        if let Some(effort) = req.reasoning_effort {
+            obj.insert("reasoning_effort".to_owned(), json!(effort));
+        }
+    }
+    merge_extra(&mut body, req.extra);
+
+    Ok(PreparedHttpRequest { url, headers, body })
+}
+
+fn encode_user_content(parts: &[ResolvedPart]) -> Value {
+    let has_binary = parts
+        .iter()
+        .any(|part| matches!(part, ResolvedPart::Binary { .. }));
+    if !has_binary {
+        return Value::String(join_resolved_text(parts));
+    }
+
+    let blocks: Vec<Value> = parts
+        .iter()
+        .map(|part| match part {
+            ResolvedPart::Text(text) => json!({ "type": "text", "text": text }),
+            ResolvedPart::Binary { mime, name, bytes } => {
+                encode_binary_block(mime, name.as_deref(), bytes)
+            }
+        })
+        .collect();
+    Value::Array(blocks)
+}
+
+fn encode_binary_block(mime: &str, name: Option<&str>, bytes: &[u8]) -> Value {
+    let b64 = encode_base64(bytes);
+    if mime.starts_with("image/") {
+        json!({
+            "type": "image_url",
+            "image_url": { "url": format!("data:{mime};base64,{b64}") }
+        })
+    } else if mime == "application/pdf" {
+        json!({
+            "type": "file",
+            "file": {
+                "filename": name.unwrap_or("document.pdf"),
+                "file_data": format!("data:application/pdf;base64,{b64}")
+            }
+        })
+    } else {
+        let fmt = if mime == "audio/wav" { "wav" } else { "mp3" };
+        json!({
+            "type": "input_audio",
+            "input_audio": { "data": b64, "format": fmt }
+        })
+    }
+}
+
+fn encode_assistant_turn(turn: &AssistantTurn, interleaved_reasoning_field: Option<&str>) -> Value {
+    let mut text_segments = Vec::new();
+    for part in &turn.parts {
+        if let Part::Text { text } = part {
+            text_segments.push(text.as_str());
+        }
+    }
+    let content = if text_segments.is_empty() {
+        Value::Null
+    } else {
+        Value::String(text_segments.join(""))
+    };
+
+    let mut msg = serde_json::Map::new();
+    msg.insert("role".to_owned(), json!("assistant"));
+    msg.insert("content".to_owned(), content);
+
+    if let Some(field) = interleaved_reasoning_field {
+        let reasoning_text: String = turn
+            .reasoning
+            .iter()
+            .filter_map(|block| block.text.as_deref())
+            .collect();
+        if !reasoning_text.is_empty() {
+            msg.insert(field.to_owned(), Value::String(reasoning_text));
+        }
+    }
+
+    if !turn.calls.is_empty() {
+        let tool_calls: Vec<Value> = turn
+            .calls
+            .iter()
+            .map(|call| {
+                json!({
+                    "id": call.call_id,
+                    "type": "function",
+                    "function": {
+                        "name": call.name,
+                        "arguments": serde_json::to_string(&call.args).unwrap_or_else(|_| "{}".to_owned()),
+                    }
+                })
+            })
+            .collect();
+        msg.insert("tool_calls".to_owned(), Value::Array(tool_calls));
+    }
+    Value::Object(msg)
+}
+
+fn join_resolved_text(parts: &[ResolvedPart]) -> String {
+    let mut out = Vec::new();
+    for part in parts {
+        match part {
+            ResolvedPart::Text(text) => out.push(text.clone()),
+            ResolvedPart::Binary { mime, name, .. } => {
+                out.push(format!(
+                    "[binary attachment {} ({mime})]",
+                    name.as_deref().unwrap_or("unnamed")
+                ));
+            }
+        }
+    }
+    out.join("\n")
+}
+
+#[derive(Default)]
+struct PendingToolCall {
+    id: String,
+    name: String,
+    args_buf: String,
+}
+
+pub(crate) struct OpenAiChatAccumulator {
+    model: String,
+    vendor: String,
+    text_buf: String,
+    reasoning_buf: String,
+    tool_calls: BTreeMap<usize, PendingToolCall>,
+    finish_reason: Option<FinishReason>,
+    tokens: TokenCounts,
+}
+
+impl OpenAiChatAccumulator {
+    pub(crate) fn new(model: &str, vendor: &str) -> Self {
+        Self {
+            model: model.to_owned(),
+            vendor: vendor.to_owned(),
+            text_buf: String::new(),
+            reasoning_buf: String::new(),
+            tool_calls: BTreeMap::new(),
+            finish_reason: None,
+            tokens: TokenCounts::default(),
+        }
+    }
+}
+
+impl SseAccumulator for OpenAiChatAccumulator {
+    fn on_event(
+        &mut self,
+        event: SseEvent,
+        emit: &mut dyn FnMut(InferDelta<'_>),
+    ) -> kernel::Result<()> {
+        let trimmed = event.data.trim();
+        if trimmed.is_empty() || trimmed == "[DONE]" {
+            return Ok(());
+        }
+
+        let chunk: ChatChunk = serde_json::from_str(trimmed).map_err(|err| {
+            KernelError::oracle(
+                OracleErrorKind::Unavailable,
+                format!("decode openai_chat SSE chunk failed: {err}"),
+            )
+        })?;
+
+        if let Some(err_obj) = chunk.error {
+            let msg = err_obj.message.unwrap_or_else(|| trimmed.to_owned());
+            let kind = if is_context_overflow(&msg) {
+                OracleErrorKind::ContextOverflow
+            } else {
+                OracleErrorKind::Unavailable
+            };
+            return Err(KernelError::oracle(kind, msg));
+        }
+
+        if let Some(usage) = chunk.usage {
+            let cached_read = usage
+                .prompt_tokens_details
+                .as_ref()
+                .and_then(|d| d.cached_tokens)
+                .or(usage.prompt_cache_hit_tokens)
+                .unwrap_or(0);
+            let reasoning = usage
+                .completion_tokens_details
+                .as_ref()
+                .and_then(|d| d.reasoning_tokens)
+                .unwrap_or(0);
+            self.tokens = TokenCounts {
+                input: usage.prompt_tokens.saturating_sub(cached_read),
+                cached_read,
+                cached_write: 0,
+                output: usage.completion_tokens.saturating_sub(reasoning),
+                reasoning,
+            };
+        }
+
+        for choice in chunk.choices {
+            if let Some(delta) = choice.delta {
+                if let Some(reasoning) = delta.reasoning_content.or(delta.reasoning)
+                    && !reasoning.is_empty()
+                {
+                    emit(InferDelta::Reasoning(&reasoning));
+                    self.reasoning_buf.push_str(&reasoning);
+                }
+                if let Some(content) = delta.content
+                    && !content.is_empty()
+                {
+                    emit(InferDelta::Text(&content));
+                    self.text_buf.push_str(&content);
+                }
+                for tc in delta.tool_calls {
+                    let entry = self.tool_calls.entry(tc.index).or_default();
+                    if let Some(id) = tc.id
+                        && !id.is_empty()
+                    {
+                        entry.id = id;
+                    }
+                    if let Some(func) = tc.function {
+                        if let Some(name) = func.name {
+                            entry.name.push_str(&name);
+                        }
+                        if let Some(args) = func.arguments {
+                            entry.args_buf.push_str(&args);
+                        }
+                    }
+                }
+            }
+            if let Some(reason) = choice.finish_reason.as_deref() {
+                self.finish_reason = Some(map_chat_finish_reason(reason));
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self, cancelled: bool, ttft_ms: Option<u64>, latency_ms: u64) -> InferOutcome {
+        let parts = if self.text_buf.is_empty() {
+            Vec::new()
+        } else {
+            vec![Part::text(self.text_buf)]
+        };
+        let reasoning = if self.reasoning_buf.is_empty() {
+            Vec::new()
+        } else {
+            vec![ReasoningBlock {
+                text: Some(self.reasoning_buf),
+                signature: None,
+            }]
+        };
+        let calls = if cancelled {
+            Vec::new()
+        } else {
+            self.tool_calls
+                .into_iter()
+                .filter(|(_, tc)| !tc.name.is_empty())
+                .map(|(idx, tc)| CapabilityCall {
+                    call_id: if tc.id.is_empty() {
+                        format!("chat_call_{idx}")
+                    } else {
+                        tc.id
+                    },
+                    name: tc.name,
+                    args: parse_tool_args(&tc.args_buf),
+                })
+                .collect()
+        };
+
+        let finish_reason = if cancelled {
+            FinishReason::Cancelled
+        } else if let Some(reason) = self.finish_reason {
+            reason
+        } else if !calls.is_empty() {
+            FinishReason::ToolCalls
+        } else {
+            FinishReason::Stop
+        };
+
+        InferOutcome {
+            turn: AssistantTurn {
+                parts,
+                reasoning,
+                calls,
+            },
+            usage: self
+                .tokens
+                .into_usage(self.model, self.vendor, ttft_ms, latency_ms),
+            finish_reason,
+        }
+    }
+}
+
+fn map_chat_finish_reason(raw: &str) -> FinishReason {
+    match raw {
+        "tool_calls" | "function_call" => FinishReason::ToolCalls,
+        "length" => FinishReason::MaxTokens,
+        "content_filter" => FinishReason::ContentFilter,
+        _ => FinishReason::Stop,
+    }
+}
+
+#[derive(Deserialize)]
+struct ChatChunk {
+    #[serde(default)]
+    choices: Vec<ChatChoice>,
+    #[serde(default)]
+    usage: Option<ChatUsage>,
+    #[serde(default)]
+    error: Option<ChatError>,
+}
+
+#[derive(Deserialize)]
+struct ChatError {
+    #[serde(default)]
+    message: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ChatChoice {
+    #[serde(default)]
+    delta: Option<ChatDelta>,
+    #[serde(default)]
+    finish_reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ChatDelta {
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    reasoning: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<ChatToolCallDelta>,
+}
+
+#[derive(Deserialize)]
+struct ChatToolCallDelta {
+    #[serde(default)]
+    index: usize,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    function: Option<ChatFunctionDelta>,
+}
+
+#[derive(Deserialize)]
+struct ChatFunctionDelta {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    arguments: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ChatUsage {
+    #[serde(default)]
+    prompt_tokens: u64,
+    #[serde(default)]
+    completion_tokens: u64,
+    #[serde(default)]
+    prompt_cache_hit_tokens: Option<u64>,
+    #[serde(default)]
+    prompt_tokens_details: Option<PromptTokensDetails>,
+    #[serde(default)]
+    completion_tokens_details: Option<CompletionTokensDetails>,
+}
+
+#[derive(Deserialize)]
+struct PromptTokensDetails {
+    #[serde(default)]
+    cached_tokens: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct CompletionTokensDetails {
+    #[serde(default)]
+    reasoning_tokens: Option<u64>,
+}

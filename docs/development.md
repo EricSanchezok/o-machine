@@ -37,6 +37,14 @@ Every crate, test, specification, and architecture document in this repository s
 3. **Minimal public API surface (`pub(crate)` by default)**: Export `pub` only for canonical domain contracts, configuration structs, and active session handles. Keep internal mechanisms — loop parameter structs, lock managers, RAII guards, handoff state machines, init bundles, and built-in capability implementations — private or `pub(crate)`.
 4. **Atomic upstream-downstream co-evolution**: Whenever an upstream type, field, method signature, wire tag, or module name changes, update every downstream crate, test, `docs/specs/` record, `docs/` reference, and external architecture baseline in the **same atomic commit**. Partial renames and drift between design baselines and code are treated as blocking defects.
 
+## Dependency selection
+
+Adopt a pragmatic, engineering-driven dependency policy across all workspace crates:
+
+1. **Prefer modern, actively maintained crates when they materially improve robustness, correctness, or performance**: Do not hand-roll complex protocols, cryptography, TLS/HTTP stacks, parsers, or codecs merely for ideological minimalism. When adding a dependency, pick the latest stable, well-maintained generation (e.g. `reqwest` 0.13 with `rustls` + `system-proxy`, `base64` 0.23, `httpdate` 1) and pin shared versions in `[workspace.dependencies]`.
+2. **Avoid gratuitous wrappers and dead weight**: Conversely, keep tight, hot-path, or domain-specific state machines in-house when an external crate would add heavy transitive bloat, rigid abstractions, or weaker control over cancellation and determinism (such as `crates/kernel`'s pure core or `crates/oracle`'s `CancelToken`-aware SSE decoder).
+3. **Keep `crates/proto` and `crates/kernel` infrastructure-free**: Heavy transport, database, and vendor HTTP dependencies belong in adapter crates (`crates/storage`, `crates/oracle`, `crates/gateway`, `extensions/*`, `apps/*`), never inside `crates/proto` or `crates/kernel`.
+
 ## Source attribution
 
 When an implementation is materially derived from a paper, article, community post, benchmark, research report, or copied/adapted code, preserve that provenance at the closest stable repository location:

@@ -4,6 +4,7 @@ members = [
     "crates/proto",
     "crates/kernel",
     "crates/storage",
+    "crates/oracle",
 ]
 
 [workspace.package]
@@ -17,9 +18,13 @@ repository = "https://github.com/EricSanchezok/o-machine"
 proto = { path = "crates/proto" }
 kernel = { path = "crates/kernel" }
 storage = { path = "crates/storage" }
+oracle = { path = "crates/oracle" }
 
 async-trait = "0.1.92"
+base64 = "0.23"
 bytes = "1.12.2"
+httpdate = "1"
+reqwest = { version = "0.13", features = ["gzip", "brotli"] }
 serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json = "1.0.154"
 thiserror = "2.0.21"
