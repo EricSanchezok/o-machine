@@ -20,11 +20,11 @@ The repository is organized into four orthogonal top-level zones (`crates/`, `ex
 ```text
 o-machine/
 ├── crates/                 # Pure Rust core libraries and feature-gated backend adapters
-│   ├── proto/              # Zero-dependency serializable contracts (id, capability, event, wire)
-│   ├── kernel/             # Pure microkernel (store/telemetry/oracle <- capability <- runtime <- bot <- gateway <- foreground)
+│   ├── proto/              # Zero-dependency serializable contracts (id, identity, capability, event, wire)
+│   ├── kernel/             # Pure microkernel (store/telemetry/oracle <- identity/capability <- runtime <- bot <- gateway <- foreground)
 │   ├── storage/            # Persistence backends gated by Cargo features (in_memory/, sqlite/, fs/, postgres/, s3/)
 │   ├── oracle/             # Multi-vendor LLM routing, SSE streaming assembly, and deterministic failover
-│   └── gateway/            # Three-plane HTTP/WS server, reusable client SDK, and extensible WireCodec
+│   └── gateway/            # Three-plane HTTP/WS server, multi-endpoint OMachineClient SDK, and extensible WireCodec
 ├── extensions/             # First-party pluggable extensions and standard capability packs
 │   ├── memory/             # ContextHook extensions (long-term recall, knowledge extraction)
 │   ├── scheduler/          # Persistent cron & reminder component (schedule capabilities + StateStore)
@@ -32,7 +32,7 @@ o-machine/
 │   ├── channels/           # Messaging channel bridges (Feishu, Telegram, webhooks, etc.)
 │   └── device/             # Standard device node capabilities (shell, fs, screen, CUA)
 ├── apps/                   # Shippable multi-platform executables and client surfaces (multi-language)
-│   ├── server/             # Cloud authoritative daemon assembling kernel + drivers + cloud extensions
+│   ├── server/             # Cloud authoritative headless daemon (o-machine-server, 0600 keystore, QR bootstrap)
 │   ├── cli/                # Cross-platform terminal client
 │   ├── node/               # Cross-platform lightweight device node daemon (outbound Capability Plane)
 │   ├── voice/              # Full-duplex realtime voice bridge (e.g. LiveKit / Pipecat)
@@ -61,7 +61,7 @@ flowchart LR
 | Plane | Transport | Responsibility | Target boundary |
 |---|---|---|---|
 | **Data Plane** | Full-duplex persistent stream | Idempotent input (`Send` + `Ack`, default `Priority::High`, optional `Urgent` barge-in), scoped `Cancel` (`AbortTurn`), per-channel `Timeline::Channel` paginated `Sync`, point-to-point `Event` delivery from `send`, and orthogonal `StreamFrame` live-mind telemetry | `EventStore`, `StateStore`, `PriorityInbox`, `Gateway` |
-| **Control Plane** | Stateless RPC + raw binary stream | Token management (`token.*`), live runtime config & persona slots (`config.*`, `slot.*`), `Bot` inspection/control (`bot.*`), multi-timeline `event.list`, `StateStore` CAS (`state.*`), time-series & aggregated `Usage`/`Metrics`/`Trace` analytics (`usage.list`, `usage.summary`, `metrics.series`, `trace.list`), and zero-base64 `BlobData` upload/download | `StateStore`, `BlobStore`, `EventStore`, `BotPool`, `CapabilityRegistry`, `Telemetry`, `LiveConfig` |
+| **Control Plane** | Stateless RPC + raw binary stream | Token management (`token.*`), cryptographic identity & signed profile updates (`identity.*`), single-use device pairing (`pair.*`), live runtime config & persona slots (`config.*`, `slot.*`), `Bot` inspection/control (`bot.*`), multi-timeline `event.list`, `StateStore` CAS (`state.*`), time-series & aggregated `Usage`/`Metrics`/`Trace` analytics (`usage.list`, `usage.summary`, `metrics.series`, `trace.list`), and zero-base64 `BlobData` upload/download | `StateStore`, `BlobStore`, `EventStore`, `BotPool`, `CapabilityRegistry`, `LocalIdentity`, `PairingStore`, `Telemetry`, `LiveConfig` |
 | **Capability Plane** | Outbound reverse persistent stream | Authenticated remote nodes dynamically registering `CapabilityGroup`s (namespaced by `SourceId` and guarded by monotonic `epoch`s), receiving `Invoke` / `Cancel`, emitting `InvokeProgress` `Heartbeat` signals, and releasing leases on disconnect | `CapabilityRegistry` |
 
 ## Reliability and performance invariants
@@ -85,7 +85,7 @@ flowchart LR
 - New behavior goes on documented extension points; a decision record is required when a core-flow change chooses among meaningful alternatives.
 - Explicit > implicit at boundaries: defaulting is an explicit step in the owning implementation, never a hidden fallback.
 - Registrations are effects: every contribution goes through the owning registry and cleans up leases and registrations deterministically on teardown.
-- Cross-boundary identifiers (`SourceId`, `BlobId`, `BotId`) and timeline selectors (`Timeline<'_>`) carry explicit domain types at module seams.
+- Cross-boundary identifiers (`SourceId`, `BlobId`, `BotId`, `MachineId`) and timeline selectors (`Timeline<'_>`) carry explicit domain types at module seams.
 - Public crate surfaces expose only canonical domain contracts (`pub(crate)` by default for internal mechanisms) and follow the workspace naming and upstream-downstream sync rules in [docs/development.md](development.md#naming-and-contract-alignment).
 
 ## Change procedure

@@ -1,0 +1,38 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Error types for the `o-machine-server` headless daemon.
+
+use thiserror::Error;
+
+/// Standard result alias across `o-machine-server`.
+pub type Result<T> = std::result::Result<T, ServerError>;
+
+/// Top-level startup, keystore, configuration, and runtime errors for `o-machine-server`.
+#[derive(Debug, Error)]
+pub enum ServerError {
+    /// Filesystem or network I/O failure.
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+
+    /// Configuration file syntax or validation error.
+    #[error("config error: {0}")]
+    Config(String),
+
+    /// Keystore initialization, `0600` permission check, or key integrity failure.
+    #[error("keystore error: {0}")]
+    Keystore(String),
+
+    /// Underlying microkernel failure.
+    #[error("kernel error: {0}")]
+    Kernel(#[from] kernel::KernelError),
+
+    /// Underlying transport gateway failure.
+    #[error("gateway error: {0}")]
+    Gateway(#[from] gateway::GatewayError),
+
+    /// Invalid CLI argument or runtime invocation.
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+}
