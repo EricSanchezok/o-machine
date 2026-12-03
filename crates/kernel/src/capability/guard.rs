@@ -230,8 +230,9 @@ impl StuckDetector {
 
         let fp = fingerprint_calls(calls, all_errored);
         self.history.push(fp);
-        if self.history.len() > 32 {
-            self.history.drain(0..self.history.len() - 32);
+        let max_history = self.abort_threshold.saturating_mul(2).max(32);
+        if self.history.len() > max_history {
+            self.history.drain(0..self.history.len() - max_history);
         }
 
         let identical_streak = self.trailing_identical_count();

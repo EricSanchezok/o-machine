@@ -69,14 +69,16 @@ async fn spawn_talk_explicit_report_and_send_keep_three_timelines_disjoint() -> 
         ScriptedStep::turn(text_turn("delegated to sql-bot")),
     );
 
-    // Bot turn: calls `db__query`, explicitly `talk`s back to `foreground`, and emits final summary.
+    // Gate `sql-bot`'s first step until Foreground's Turn 1 finishes cleanly so Turn 2 always
+    // receives the Bot's explicit `talk` report deterministically under parallel test load.
+    let bot_release = Arc::new(Notify::new());
     h.oracle.push_step(
         "bot",
-        ScriptedStep::turn(call_turn(
-            "q1",
-            "db__query",
-            json!({"sql": "SELECT COUNT(*)"}),
-        )),
+        ScriptedStep::Gated {
+            started: None,
+            release: Arc::clone(&bot_release),
+            turn: call_turn("q1", "db__query", json!({"sql": "SELECT COUNT(*)"})),
+        },
     );
     h.oracle.push_step(
         "bot",
@@ -105,6 +107,7 @@ async fn spawn_talk_explicit_report_and_send_keep_three_timelines_disjoint() -> 
         .push_step("foreground", ScriptedStep::turn(text_turn("replied")));
 
     h.kernel.step().await?;
+    bot_release.notify_one();
     h.wait_until_bots_idle().await;
     h.kernel.step().await?;
 
@@ -196,7 +199,7 @@ async fn mid_flight_talk_uses_user_role_peer_talk_avoids_echo_and_enforces_hops(
             Priority::Normal,
         )
         .await?;
-    step1_release.notify_waiters();
+    step1_release.notify_one();
     h.wait_until_bots_idle().await;
 
     let a_events = h

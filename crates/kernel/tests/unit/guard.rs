@@ -72,3 +72,20 @@ fn stuck_detector_catches_identical_streaks_and_ping_pong_cycles() {
         StuckVerdict::Abort(_)
     ));
 }
+
+#[test]
+fn stuck_detector_scales_history_window_for_high_ping_pong_thresholds() {
+    let mut detector = StuckDetector::new(18, 20);
+    let call_a = vec![make_call("net__poll", "a")];
+    let call_b = vec![make_call("net__poll", "b")];
+
+    for cycle in 1..=20 {
+        assert_eq!(detector.observe(&call_a, false), StuckVerdict::Healthy);
+        let verdict = detector.observe(&call_b, false);
+        match cycle {
+            18 => assert!(matches!(verdict, StuckVerdict::Warn(_))),
+            20 => assert!(matches!(verdict, StuckVerdict::Abort(_))),
+            _ => assert_eq!(verdict, StuckVerdict::Healthy),
+        }
+    }
+}

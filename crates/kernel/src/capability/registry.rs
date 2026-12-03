@@ -5,8 +5,9 @@
 //! `CapabilityGroup`-based copy-on-write `CapabilityRegistry`, `<group>__<tool>` collision-free
 //! encoding, Stage-1 exposure gates, unforgeable `Caller` identity, and epoch-safe remote routing.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use proto::capability::{
@@ -138,22 +139,25 @@ pub struct GroupInstructions {
     pub instructions: String,
 }
 
+const REMOTE_CANCEL_SEND_TIMEOUT: Duration = Duration::from_millis(50);
+
 struct PendingRemoteCall {
     source_id: SourceId,
     epoch: u64,
-    policy: InterruptPolicy,
     heartbeat: Heartbeat,
     tx: oneshot::Sender<Result<Vec<Part>>>,
 }
 
 struct PendingCallGuard {
     pending: Option<Arc<RwLock<HashMap<String, PendingRemoteCall>>>>,
+    cancel_tx: Option<mpsc::Sender<CapabilityInbound>>,
     call_id: String,
 }
 
 impl PendingCallGuard {
     fn disarm(&mut self) {
         self.pending = None;
+        self.cancel_tx = None;
     }
 }
 
@@ -161,8 +165,12 @@ impl Drop for PendingCallGuard {
     fn drop(&mut self) {
         if let Some(map_lock) = self.pending.take()
             && let Ok(mut map) = map_lock.write()
+            && map.remove(&self.call_id).is_some()
+            && let Some(tx) = self.cancel_tx.take()
         {
-            map.remove(&self.call_id);
+            let _ = tx.try_send(CapabilityInbound::Cancel {
+                call_id: self.call_id.clone(),
+            });
         }
     }
 }
@@ -191,26 +199,23 @@ impl Capability for RemoteCapability {
         let policy = self.spec.interrupt_policy;
         let (tx, rx) = oneshot::channel();
 
+        self.pending
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                call_id.clone(),
+                PendingRemoteCall {
+                    source_id: self.source_id.clone(),
+                    epoch: self.epoch,
+                    heartbeat: ctx.heartbeat.clone(),
+                    tx,
+                },
+            );
         let mut call_guard = PendingCallGuard {
-            pending: None,
+            pending: Some(Arc::clone(&self.pending)),
+            cancel_tx: (policy == InterruptPolicy::Cancel).then(|| self.inbound_tx.clone()),
             call_id: call_id.clone(),
         };
-        if policy != InterruptPolicy::Detach {
-            self.pending
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(
-                    call_id.clone(),
-                    PendingRemoteCall {
-                        source_id: self.source_id.clone(),
-                        epoch: self.epoch,
-                        policy,
-                        heartbeat: ctx.heartbeat.clone(),
-                        tx,
-                    },
-                );
-            call_guard.pending = Some(Arc::clone(&self.pending));
-        }
 
         let outbound_msg = CapabilityInbound::Invoke {
             call_id: call_id.clone(),
@@ -225,32 +230,20 @@ impl Capability for RemoteCapability {
         {
             Some(Ok(())) => {}
             Some(Err(_)) => {
+                // Invoke frame never reached remote node; suppress spurious Cancel on drop.
+                call_guard.cancel_tx = None;
                 return Err(KernelError::CapabilityDisconnected {
                     source_id: self.source_id.clone(),
                     call_id,
                 });
             }
-            None => return Err(KernelError::Cancelled),
+            None => {
+                call_guard.cancel_tx = None;
+                return Err(KernelError::Cancelled);
+            }
         }
 
-        if policy == InterruptPolicy::Detach {
-            call_guard.disarm();
-            return Ok(vec![Part::text(format!(
-                "detached remote call '{call_id}' on '{}'",
-                self.source_id
-            ))]);
-        }
-
-        await_remote_response(
-            &self.source_id,
-            call_id,
-            policy,
-            rx,
-            &self,
-            &ctx,
-            call_guard,
-        )
-        .await
+        await_remote_response(&self.source_id, call_id, policy, rx, self, &ctx, call_guard).await
     }
 }
 
@@ -289,10 +282,12 @@ async fn await_remote_response(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&call_id);
         call_guard.disarm();
-        if removed.is_some() {
-            let _ = cap
-                .inbound_tx
-                .try_send(CapabilityInbound::Cancel { call_id });
+        if removed.is_some() && policy == InterruptPolicy::Cancel {
+            let _ = tokio::time::timeout(
+                REMOTE_CANCEL_SEND_TIMEOUT,
+                cap.inbound_tx.send(CapabilityInbound::Cancel { call_id }),
+            )
+            .await;
         }
         Err(KernelError::Cancelled)
     }
@@ -611,12 +606,19 @@ impl CapabilityRegistry {
             )));
         }
 
+        let mut seen_names = HashSet::with_capacity(entries.len());
         let mut registered = Vec::with_capacity(entries.len());
         for capability in entries {
             let raw_spec = capability.spec();
             if !is_valid_capability_name(&raw_spec.name) {
                 return Err(KernelError::InvalidArgument(format!(
                     "invalid capability name '{}' in group '{}'",
+                    raw_spec.name, meta.name
+                )));
+            }
+            if !seen_names.insert(raw_spec.name.clone()) {
+                return Err(KernelError::InvalidArgument(format!(
+                    "duplicate capability name '{}' in group '{}'",
                     raw_spec.name, meta.name
                 )));
             }
@@ -634,6 +636,14 @@ impl CapabilityRegistry {
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = state.groups.get(&meta.name)
+            && let Some((owner, _)) = &existing.owner_node
+        {
+            return Err(KernelError::InvalidArgument(format!(
+                "local capability group '{}' conflicts with remote node '{}'",
+                meta.name, owner
+            )));
+        }
         state.groups.insert(
             meta.name,
             RegisteredGroupRecord {
@@ -678,33 +688,16 @@ impl CapabilityRegistry {
         groups: Vec<CapabilityGroup>,
         inbound_tx: &mpsc::Sender<CapabilityInbound>,
     ) -> Result<CapabilitySession> {
-        let mut prepared = Vec::with_capacity(groups.len());
         let source_id = authenticated_source.id.clone();
-
-        for group in groups {
-            if !is_valid_group_name(&group.name) || group.name == KERNEL_GROUP_NAME {
-                return Err(KernelError::InvalidArgument(format!(
-                    "invalid remote capability group name '{}'",
-                    group.name
-                )));
-            }
-            for entry in &group.entries {
-                if !is_valid_capability_name(&entry.name) {
-                    return Err(KernelError::InvalidArgument(format!(
-                        "invalid remote capability name '{}' in group '{}'",
-                        entry.name, group.name
-                    )));
-                }
-            }
-            let namespaced = namespace_remote_group(&source_id, &group.name);
-            prepared.push((namespaced, group));
-        }
+        let prepared = prepare_remote_groups(&source_id, groups)?;
 
         let (epoch, superseded_epoch) = {
             let mut state = self
                 .state
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            check_remote_group_conflicts(&state.groups, &source_id, &prepared)?;
+
             state.next_epoch += 1;
             let epoch = state.next_epoch;
             let prev = state.node_epochs.insert(source_id.clone(), epoch);
@@ -884,16 +877,10 @@ impl CapabilityRegistry {
         };
 
         for (call_id, pending) in drained {
-            if pending.policy == InterruptPolicy::Detach {
-                let _ = pending
-                    .tx
-                    .send(Ok(vec![Part::text("remote node detached")]));
-            } else {
-                let _ = pending.tx.send(Err(KernelError::CapabilityDisconnected {
-                    source_id: source_id.clone(),
-                    call_id,
-                }));
-            }
+            let _ = pending.tx.send(Err(KernelError::CapabilityDisconnected {
+                source_id: source_id.clone(),
+                call_id,
+            }));
         }
     }
 
@@ -937,6 +924,79 @@ impl CapabilityRegistry {
     }
 }
 
+fn prepare_remote_groups(
+    source_id: &SourceId,
+    groups: Vec<CapabilityGroup>,
+) -> Result<Vec<(String, CapabilityGroup)>> {
+    let mut prepared = Vec::with_capacity(groups.len());
+    let mut seen_groups = HashSet::with_capacity(groups.len());
+
+    for group in groups {
+        if !is_valid_group_name(&group.name) || group.name == KERNEL_GROUP_NAME {
+            return Err(KernelError::InvalidArgument(format!(
+                "invalid remote capability group name '{}'",
+                group.name
+            )));
+        }
+        let mut seen_entries = HashSet::with_capacity(group.entries.len());
+        for entry in &group.entries {
+            if !is_valid_capability_name(&entry.name) {
+                return Err(KernelError::InvalidArgument(format!(
+                    "invalid remote capability name '{}' in group '{}'",
+                    entry.name, group.name
+                )));
+            }
+            if !seen_entries.insert(entry.name.as_str()) {
+                return Err(KernelError::InvalidArgument(format!(
+                    "duplicate remote capability name '{}' in group '{}'",
+                    entry.name, group.name
+                )));
+            }
+        }
+        let namespaced = namespace_remote_group(source_id, &group.name);
+        if !seen_groups.insert(namespaced.clone()) {
+            return Err(KernelError::InvalidArgument(format!(
+                "duplicate remote capability group '{}' after namespacing",
+                group.name
+            )));
+        }
+        prepared.push((namespaced, group));
+    }
+    Ok(prepared)
+}
+
+fn check_remote_group_conflicts(
+    existing_groups: &BTreeMap<String, RegisteredGroupRecord>,
+    source_id: &SourceId,
+    prepared: &[(String, CapabilityGroup)],
+) -> Result<()> {
+    for (namespaced_group, _) in prepared {
+        if let Some(existing) = existing_groups.get(namespaced_group) {
+            let owned_by_same_node =
+                matches!(&existing.owner_node, Some((owner, _)) if owner == source_id);
+            if !owned_by_same_node {
+                return Err(KernelError::InvalidArgument(format!(
+                    "remote capability group '{namespaced_group}' conflicts with an existing group owned by another provider"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn fnv1a_32(parts: &[&str]) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for part in parts {
+        for byte in part.as_bytes() {
+            hash ^= u32::from(*byte);
+            hash = hash.wrapping_mul(0x0100_0193);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
 fn namespace_remote_group(source_id: &SourceId, group_name: &str) -> String {
     let prefix = sanitize_group_segment(source_id.as_str());
     let suffix = sanitize_group_segment(group_name);
@@ -944,16 +1004,28 @@ fn namespace_remote_group(source_id: &SourceId, group_name: &str) -> String {
     if combined.len() <= MAX_GROUP_NAME_LEN {
         return combined;
     }
-    let max_prefix = MAX_GROUP_NAME_LEN.saturating_sub(suffix.len().saturating_add(1));
-    if max_prefix >= 3 {
-        let mut trimmed = prefix[..max_prefix.min(prefix.len())].to_owned();
-        while trimmed.ends_with('_') {
-            trimmed.pop();
+
+    // Fold 32-bit FNV-1a into a deterministic 4-hex-char tag so long-prefix nodes never collide.
+    let hash = fnv1a_32(&[source_id.as_str(), group_name]);
+    let tag = format!("{:04x}", (hash >> 16) ^ (hash & 0xffff));
+
+    if suffix.len().saturating_add(6) <= MAX_GROUP_NAME_LEN {
+        let max_prefix = MAX_GROUP_NAME_LEN - suffix.len() - 6;
+        let trimmed = prefix[..max_prefix.min(prefix.len())].trim_end_matches('_');
+        if trimmed.is_empty() {
+            format!("{tag}_{suffix}")
+        } else {
+            format!("{trimmed}_{tag}_{suffix}")
         }
-        format!("{trimmed}_{suffix}")
     } else {
-        combined[..MAX_GROUP_NAME_LEN]
-            .trim_end_matches('_')
-            .to_owned()
+        let max_suffix = MAX_GROUP_NAME_LEN - 5;
+        let trimmed = suffix[..max_suffix.min(suffix.len())]
+            .trim_start_matches('_')
+            .trim_end_matches('_');
+        if trimmed.is_empty() {
+            tag
+        } else {
+            format!("{tag}_{trimmed}")
+        }
     }
 }

@@ -157,8 +157,8 @@ async fn read_utf8_blob_slice(
     ))])
 }
 
-/// Offloads any `Part::Text` exceeding `max_inline_bytes` into ephemeral [`BlobStore`] storage,
-/// replacing it with UTF-8-safe head/tail previews and the resulting `BlobId`.
+/// Offloads any `Part::Text` or serialized `Part::Data` exceeding `max_inline_bytes` into ephemeral
+/// [`BlobStore`] storage, replacing it with UTF-8-safe head/tail previews and the resulting `BlobId`.
 pub(super) async fn offload_oversized_parts(
     parts: Vec<Part>,
     blobs: &dyn BlobStore,
@@ -174,48 +174,86 @@ pub(super) async fn offload_oversized_parts(
     for part in parts {
         match part {
             Part::Text { text } if text.len() > max_inline_bytes => {
-                let total_bytes = text.len();
-                let preview_budget = (max_inline_bytes / 4).clamp(32, 4096);
-                let head_end = text.floor_char_boundary(preview_budget.min(total_bytes));
-                let tail_start = text
-                    .ceil_char_boundary(total_bytes.saturating_sub(preview_budget))
-                    .max(head_end);
-
-                let head = text[..head_end].to_owned();
-                let tail = text[tail_start..].to_owned();
-
-                match blobs
-                    .put(BlobData::new(
+                out.push(
+                    offload_utf8_payload(
+                        text,
                         "text/plain; charset=utf-8",
                         None,
-                        Bytes::from(text.into_bytes()),
-                    ))
-                    .await
+                        blobs,
+                        telemetry,
+                        clock,
+                        max_inline_bytes,
+                    )
+                    .await,
+                );
+            }
+            Part::Data { kind, payload } => {
+                if let Ok(serialized) = serde_json::to_string(&payload)
+                    && serialized.len() > max_inline_bytes
                 {
-                    Ok(blob_id) => {
-                        out.push(Part::text(format!(
-                            "[oversized output offloaded to ephemeral blob id={blob_id} total_bytes={total_bytes}; call read_blob to inspect slices]\n--- head (0..{head_end}) ---\n{head}\n--- tail ({tail_start}..{total_bytes}) ---\n{tail}"
-                        )));
-                    }
-                    Err(err) => {
-                        telemetry.record(TelemetryEntry::Trace {
-                            kind: "capability.offload_error".to_owned(),
-                            payload: json!({
-                                "total_bytes": total_bytes,
-                                "code": err.code(),
-                                "message": err.to_string(),
-                            }),
-                            created_at: clock.now_ms(),
-                        });
-                        out.push(Part::text(format!(
-                            "[oversized output truncated inline (blob offload unavailable: {}); total_bytes={total_bytes}]\n--- head (0..{head_end}) ---\n{head}\n--- tail ({tail_start}..{total_bytes}) ---\n{tail}",
-                            err.code()
-                        )));
-                    }
+                    out.push(
+                        offload_utf8_payload(
+                            serialized,
+                            "application/json",
+                            Some(kind),
+                            blobs,
+                            telemetry,
+                            clock,
+                            max_inline_bytes,
+                        )
+                        .await,
+                    );
+                } else {
+                    out.push(Part::Data { kind, payload });
                 }
             }
             other => out.push(other),
         }
     }
     out
+}
+
+async fn offload_utf8_payload(
+    payload: String,
+    mime: &str,
+    name: Option<String>,
+    blobs: &dyn BlobStore,
+    telemetry: &dyn Telemetry,
+    clock: &dyn Clock,
+    max_inline_bytes: usize,
+) -> Part {
+    let total_bytes = payload.len();
+    let preview_budget = (max_inline_bytes / 4).clamp(32, 4096);
+    let head_end = payload.floor_char_boundary(preview_budget.min(total_bytes));
+    let tail_start = payload
+        .ceil_char_boundary(total_bytes.saturating_sub(preview_budget))
+        .max(head_end);
+
+    let head = payload[..head_end].to_owned();
+    let tail = payload[tail_start..].to_owned();
+
+    match blobs
+        .put(BlobData::new(mime, name, Bytes::from(payload.into_bytes())))
+        .await
+    {
+        Ok(blob_id) => Part::text(format!(
+            "[oversized output offloaded to ephemeral blob id={blob_id} mime={mime} total_bytes={total_bytes}; call read_blob to inspect slices]\n--- head (0..{head_end}) ---\n{head}\n--- tail ({tail_start}..{total_bytes}) ---\n{tail}"
+        )),
+        Err(err) => {
+            telemetry.record(TelemetryEntry::Trace {
+                kind: "capability.offload_error".to_owned(),
+                payload: json!({
+                    "mime": mime,
+                    "total_bytes": total_bytes,
+                    "code": err.code(),
+                    "message": err.to_string(),
+                }),
+                created_at: clock.now_ms(),
+            });
+            Part::text(format!(
+                "[oversized output truncated inline (blob offload unavailable: {}); mime={mime} total_bytes={total_bytes}]\n--- head (0..{head_end}) ---\n{head}\n--- tail ({tail_start}..{total_bytes}) ---\n{tail}",
+                err.code()
+            ))
+        }
+    }
 }

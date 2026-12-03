@@ -38,7 +38,7 @@ impl Capability for GatedCapability {
     }
 
     async fn invoke(&self, _args: Value, ctx: InvokeContext) -> kernel::Result<Vec<Part>> {
-        self.started.notify_waiters();
+        self.started.notify_one();
         if ctx
             .cancel
             .run_until_cancelled(self.release.notified())
@@ -108,7 +108,7 @@ async fn high_priority_bursts_queue_until_step_boundary_without_interrupting_too
     // Two human High-priority follow-ups arrive while `diag__probe` is running; tool MUST NOT abort!
     send_text_frame(&h, &session, "m2", "also check disk").await?;
     send_text_frame(&h, &session, "m3", "and memory").await?;
-    release.notify_waiters();
+    release.notify_one();
 
     let final_ev = step_task.await??.ok_or("expected completed turn")?;
     assert!(!final_ev.interrupted);

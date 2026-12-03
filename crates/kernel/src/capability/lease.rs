@@ -144,10 +144,11 @@ impl LeaseManager {
     ) -> Result<ResourceLease> {
         let ordered: BTreeSet<Resource> = keys
             .iter()
-            .filter(|k| !k.trim().is_empty())
+            .map(|k| k.trim())
+            .filter(|k| !k.is_empty())
             .map(|k| Resource {
                 scope: scope.cloned(),
-                key: k.clone(),
+                key: k.to_owned(),
             })
             .collect();
 

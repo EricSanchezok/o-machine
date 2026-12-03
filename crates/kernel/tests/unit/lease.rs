@@ -103,7 +103,7 @@ async fn registry_cancels_waiting_lease_without_leaking_held_lock() -> TestResul
                 &CancelToken::new(),
             )
             .await?;
-        acquired_inner.notify_waiters();
+        acquired_inner.notify_one();
         release_inner.notified().await;
         Ok::<(), KernelError>(())
     });
@@ -124,7 +124,7 @@ async fn registry_cancels_waiting_lease_without_leaking_held_lock() -> TestResul
     waiter_trigger.cancel();
     assert!(matches!(waiter_task.await?, Err(KernelError::Cancelled)));
 
-    release_holder.notify_waiters();
+    release_holder.notify_one();
     assert_eq!(holder_task.await?, Ok(()));
     assert_eq!(registry.active_lease_count(), 0);
     Ok(())
@@ -143,7 +143,7 @@ async fn concurrent_invocations_do_not_bypass_or_premature_unlock() -> TestResul
         let _lease = registry_first
             .acquire_leases(None, &["repo:/srv/app".to_owned()], &CancelToken::new())
             .await?;
-        first_entered.notify_waiters();
+        first_entered.notify_one();
         first_release.notified().await;
         Ok::<(), KernelError>(())
     });
@@ -160,9 +160,36 @@ async fn concurrent_invocations_do_not_bypass_or_premature_unlock() -> TestResul
     tokio::task::yield_now().await;
     assert!(!t2.is_finished());
 
-    release_first.notify_waiters();
+    release_first.notify_one();
     assert_eq!(t1.await?, Ok(()));
     assert_eq!(t2.await?, Ok(()));
+    assert_eq!(registry.active_lease_count(), 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lease_manager_trims_whitespace_in_lock_keys_before_dedup_and_contention() -> TestResult {
+    let registry = Arc::new(CapabilityRegistry::new());
+    let first = registry
+        .acquire_leases(None, &["  desktop  ".to_owned()], &CancelToken::new())
+        .await?;
+    assert_eq!(registry.active_lease_count(), 1);
+
+    let cancel = CancelToken::new();
+    let trigger = cancel.clone();
+    let reg_waiter = Arc::clone(&registry);
+    let waiter = tokio::spawn(async move {
+        reg_waiter
+            .acquire_leases(None, &["desktop".to_owned()], &cancel)
+            .await
+    });
+
+    tokio::task::yield_now().await;
+    assert!(!waiter.is_finished());
+    trigger.cancel();
+    assert!(matches!(waiter.await?, Err(KernelError::Cancelled)));
+
+    drop(first);
     assert_eq!(registry.active_lease_count(), 0);
     Ok(())
 }

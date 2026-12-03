@@ -7,20 +7,27 @@
 //! and oversized output offloading via `read_blob`.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use async_trait::async_trait;
+use kernel::KernelError;
 use kernel::bot::BotConfig;
-use kernel::capability::CapabilityGroupMeta;
-use proto::SourceId;
-use proto::capability::{CapabilityExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy};
-use proto::event::{EventKind, Part, Source};
+use kernel::capability::{Capability, CapabilityGroupMeta, InvokeContext};
+use proto::capability::{
+    CapabilityCall, CapabilityExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy,
+    decode_capability_name, is_valid_group_name,
+};
+use proto::event::{AssistantTurn, EventKind, Part, Priority, Source};
 use proto::wire::{CapabilityInbound, CapabilityOutbound};
+use proto::{SourceId, Value};
 use serde_json::json;
+use tokio::sync::Notify;
 
 use crate::TestResult;
 use crate::harness::{
-    ScriptedStep, StaticCapability, TestHarness, call_turn, concat_parts_text, send_text_frame,
-    text_turn,
+    ScriptedStep, StaticCapability, TestHarness, call_turn, concat_parts_text, send_priority_frame,
+    send_text_frame, text_turn,
 };
 
 fn simple_spec(name: &str) -> CapabilitySpec {
@@ -284,5 +291,549 @@ async fn remote_epoch_superseding_heartbeat_progress_and_blob_offload_work() -> 
         })
         .ok_or("missing read_blob output")?;
     assert!(read_out.contains("LINE_DATA_0123456789"));
+    Ok(())
+}
+
+struct GatedLocalCap {
+    spec: CapabilitySpec,
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+    finished: Arc<AtomicBool>,
+    output: String,
+}
+
+#[async_trait]
+impl Capability for GatedLocalCap {
+    fn spec(&self) -> &CapabilitySpec {
+        &self.spec
+    }
+
+    async fn invoke(&self, _args: Value, ctx: InvokeContext) -> kernel::Result<Vec<Part>> {
+        self.started.notify_one();
+        if ctx
+            .cancel
+            .run_until_cancelled(self.release.notified())
+            .await
+            .is_none()
+        {
+            return Err(KernelError::Cancelled);
+        }
+        self.finished.store(true, Ordering::Release);
+        Ok(vec![Part::text(self.output.clone())])
+    }
+}
+
+struct PanicInLocksCap {
+    spec: CapabilitySpec,
+}
+
+#[async_trait]
+impl Capability for PanicInLocksCap {
+    fn spec(&self) -> &CapabilitySpec {
+        &self.spec
+    }
+
+    fn locks(&self, _args: &Value) -> Vec<String> {
+        panic!("simulated lock interpolation panic");
+    }
+
+    async fn invoke(&self, _args: Value, _ctx: InvokeContext) -> kernel::Result<Vec<Part>> {
+        Ok(vec![Part::text("unreachable")])
+    }
+}
+
+struct DataPayloadCap {
+    spec: CapabilitySpec,
+    value: Value,
+}
+
+#[async_trait]
+impl Capability for DataPayloadCap {
+    fn spec(&self) -> &CapabilitySpec {
+        &self.spec
+    }
+
+    async fn invoke(&self, _args: Value, _ctx: InvokeContext) -> kernel::Result<Vec<Part>> {
+        Ok(vec![Part::Data {
+            kind: "json_rows".to_owned(),
+            payload: self.value.clone(),
+        }])
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_detach_waits_normally_and_skips_cancel_on_preempt() -> TestResult {
+    let h = Arc::new(TestHarness::new());
+    let node_id = SourceId::new("node:ci")?;
+    let node_src = Source::new(node_id.clone(), "node");
+    h.kernel.gateway().set_bootstrap_token(
+        "tok-ci",
+        kernel::gateway::TokenPolicy::capability_only(node_id),
+    );
+    let mut detach_spec = simple_spec("deploy");
+    detach_spec.interrupt_policy = InterruptPolicy::Detach;
+    let group = CapabilityGroup {
+        name: "build".to_owned(),
+        exposure: CapabilityExposure::Foreground,
+        claim: None,
+        instructions: None,
+        entries: vec![detach_spec],
+    };
+    let (cap_sess, mut cap_rx) =
+        h.kernel
+            .gateway()
+            .connect_capability("tok-ci", &node_src, vec![group])?;
+
+    let (session, _rx) = h.connect_channel("cli:det", "cli", "tok-det")?;
+
+    // 1. Normal run (no cancel): remote Detach MUST wait and deliver real output (not fire-and-forget).
+    send_text_frame(&h, &session, "d1", "deploy v1").await?;
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(call_turn("r1", "node_ci_build__deploy", json!({}))),
+    );
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("v1 deployed")));
+
+    let gw = Arc::clone(h.kernel.gateway());
+    let h_step = Arc::clone(&h);
+    let step1 = tokio::spawn(async move { h_step.kernel.step().await });
+    let Some(CapabilityInbound::Invoke { call_id, .. }) = cap_rx.recv().await else {
+        return Err("expected first remote Invoke".into());
+    };
+    gw.handle_capability_frame(
+        &cap_sess,
+        CapabilityOutbound::InvokeResult {
+            call_id,
+            parts: vec![Part::text("deploy-v1-ok")],
+            is_error: false,
+        },
+    )?;
+    step1.await??;
+
+    let step2_req = h
+        .oracle
+        .recorded_requests()
+        .into_iter()
+        .nth(1)
+        .ok_or("missing second fg request")?;
+    assert!(step2_req.items.iter().any(|item| matches!(
+        item,
+        EventKind::CapabilityResult { call_id, parts, is_error: false }
+            if call_id == "r1" && concat_parts_text(parts) == "deploy-v1-ok"
+    )));
+
+    // 2. Interrupted via Urgent: detaches immediately with `[detached]` and sends NO Cancel frame!
+    send_text_frame(&h, &session, "d2", "deploy v2").await?;
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(call_turn("r2", "node_ci_build__deploy", json!({}))),
+    );
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(text_turn("switched focus")),
+    );
+
+    let h_step2 = Arc::clone(&h);
+    let step2 = tokio::spawn(async move { h_step2.kernel.step().await });
+    let Some(CapabilityInbound::Invoke { .. }) = cap_rx.recv().await else {
+        return Err("expected second remote Invoke".into());
+    };
+    send_priority_frame(&h, &session, "d2-urg", "pivot now", Priority::Urgent).await?;
+    step2.await??;
+
+    assert!(cap_rx.try_recv().is_err());
+    let final_req = h
+        .oracle
+        .recorded_requests()
+        .into_iter()
+        .last()
+        .ok_or("missing final fg request")?;
+    assert!(final_req.items.iter().any(|item| matches!(
+        item,
+        EventKind::CapabilityResult { call_id, parts, is_error: true }
+            if call_id == "r2" && concat_parts_text(parts) == "[detached]"
+    )));
+    drop(cap_sess);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_atomic_completes_and_detach_preserves_lease_on_preempt() -> TestResult {
+    let h = Arc::new(TestHarness::new());
+    let atomic_started = Arc::new(Notify::new());
+    let atomic_release = Arc::new(Notify::new());
+    let atomic_done = Arc::new(AtomicBool::new(false));
+    let detach_started = Arc::new(Notify::new());
+    let detach_release = Arc::new(Notify::new());
+    let detach_done = Arc::new(AtomicBool::new(false));
+
+    let mut atomic_spec = simple_spec("commit");
+    atomic_spec.interrupt_policy = InterruptPolicy::Atomic;
+    let mut detach_spec = simple_spec("bg_job");
+    detach_spec.interrupt_policy = InterruptPolicy::Detach;
+    detach_spec.locks = vec!["job_slot".to_owned()];
+
+    h.kernel.capabilities().register_group(
+        CapabilityGroupMeta {
+            name: "ops".to_owned(),
+            exposure: CapabilityExposure::Foreground,
+            claim: None,
+            instructions: None,
+        },
+        vec![
+            Arc::new(GatedLocalCap {
+                spec: atomic_spec,
+                started: Arc::clone(&atomic_started),
+                release: Arc::clone(&atomic_release),
+                finished: Arc::clone(&atomic_done),
+                output: "atomic-committed".to_owned(),
+            }),
+            Arc::new(GatedLocalCap {
+                spec: detach_spec,
+                started: Arc::clone(&detach_started),
+                release: Arc::clone(&detach_release),
+                finished: Arc::clone(&detach_done),
+                output: "bg-finished".to_owned(),
+            }),
+        ],
+    )?;
+
+    let (session, _rx) = h.connect_channel("cli:pol", "cli", "tok-pol")?;
+    send_text_frame(&h, &session, "p1", "run ops").await?;
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(AssistantTurn {
+            parts: Vec::new(),
+            reasoning: Vec::new(),
+            calls: vec![
+                CapabilityCall {
+                    call_id: "c_atomic".to_owned(),
+                    name: "ops__commit".to_owned(),
+                    args: json!({}),
+                },
+                CapabilityCall {
+                    call_id: "c_detach".to_owned(),
+                    name: "ops__bg_job".to_owned(),
+                    args: json!({}),
+                },
+            ],
+        }),
+    );
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(text_turn("handled urgent")),
+    );
+
+    let h_step = Arc::clone(&h);
+    let step_task = tokio::spawn(async move { h_step.kernel.step().await });
+    tokio::join!(atomic_started.notified(), detach_started.notified());
+    assert_eq!(h.kernel.capabilities().active_lease_count(), 1);
+
+    // Urgent preempts the step: `ops__bg_job` detaches while keeping its lease; `ops__commit` finishes!
+    send_priority_frame(&h, &session, "p-urg", "urgent notice", Priority::Urgent).await?;
+    tokio::task::yield_now().await;
+    atomic_release.notify_one();
+    step_task.await??;
+
+    assert!(atomic_done.load(Ordering::Acquire));
+    assert!(!detach_done.load(Ordering::Acquire));
+    assert_eq!(h.kernel.capabilities().active_lease_count(), 1);
+
+    let last_req = h
+        .oracle
+        .recorded_requests()
+        .into_iter()
+        .last()
+        .ok_or("missing post-preempt request")?;
+    assert!(last_req.items.iter().any(|item| matches!(
+        item,
+        EventKind::CapabilityResult { call_id, parts, is_error: false }
+            if call_id == "c_atomic" && concat_parts_text(parts) == "atomic-committed"
+    )));
+    assert!(last_req.items.iter().any(|item| matches!(
+        item,
+        EventKind::CapabilityResult { call_id, parts, is_error: true }
+            if call_id == "c_detach" && concat_parts_text(parts) == "[detached]"
+    )));
+
+    // Once the detached background task completes, it releases its exclusive lease cleanly.
+    detach_release.notify_one();
+    while !detach_done.load(Ordering::Acquire) || h.kernel.capabilities().active_lease_count() > 0 {
+        tokio::task::yield_now().await;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn execute_batch_maps_panicking_task_to_exact_call_id_slot() -> TestResult {
+    let h = Arc::new(TestHarness::new());
+    let slow_started = Arc::new(Notify::new());
+    let slow_release = Arc::new(Notify::new());
+    let slow_done = Arc::new(AtomicBool::new(false));
+
+    h.kernel.capabilities().register_group(
+        CapabilityGroupMeta {
+            name: "batch".to_owned(),
+            exposure: CapabilityExposure::Foreground,
+            claim: None,
+            instructions: None,
+        },
+        vec![
+            Arc::new(GatedLocalCap {
+                spec: simple_spec("slow_ok"),
+                started: Arc::clone(&slow_started),
+                release: Arc::clone(&slow_release),
+                finished: Arc::clone(&slow_done),
+                output: "slow-succeeded".to_owned(),
+            }),
+            Arc::new(PanicInLocksCap {
+                spec: simple_spec("panic_locks"),
+            }),
+        ],
+    )?;
+
+    let (session, _rx) = h.connect_channel("cli:pan", "cli", "tok-pan")?;
+    send_text_frame(&h, &session, "pan-1", "run batch").await?;
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(AssistantTurn {
+            parts: Vec::new(),
+            reasoning: Vec::new(),
+            calls: vec![
+                CapabilityCall {
+                    call_id: "c_slow".to_owned(),
+                    name: "batch__slow_ok".to_owned(),
+                    args: json!({}),
+                },
+                CapabilityCall {
+                    call_id: "c_panic".to_owned(),
+                    name: "batch__panic_locks".to_owned(),
+                    args: json!({}),
+                },
+            ],
+        }),
+    );
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("recovered")));
+
+    let h_step = Arc::clone(&h);
+    let step_task = tokio::spawn(async move { h_step.kernel.step().await });
+    slow_started.notified().await;
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    slow_release.notify_one();
+    step_task.await??;
+
+    let last_req = h
+        .oracle
+        .recorded_requests()
+        .into_iter()
+        .last()
+        .ok_or("missing follow-up req")?;
+    assert!(last_req.items.iter().any(|item| matches!(
+        item,
+        EventKind::CapabilityResult { call_id, parts, is_error: false }
+            if call_id == "c_slow" && concat_parts_text(parts) == "slow-succeeded"
+    )));
+    assert!(last_req.items.iter().any(|item| matches!(
+        item,
+        EventKind::CapabilityResult { call_id, parts, is_error: true }
+            if call_id == "c_panic" && concat_parts_text(parts).contains("panicked")
+    )));
+    Ok(())
+}
+
+fn register_local_static_group(
+    h: &TestHarness,
+    group_name: &str,
+    tool_names: &[&str],
+) -> kernel::Result<()> {
+    let entries: Vec<Arc<dyn Capability>> = tool_names
+        .iter()
+        .map(|name| {
+            Arc::new(StaticCapability {
+                spec: simple_spec(name),
+                output: (*name).to_owned(),
+            }) as Arc<dyn Capability>
+        })
+        .collect();
+    h.kernel.capabilities().register_group(
+        CapabilityGroupMeta {
+            name: group_name.to_owned(),
+            exposure: CapabilityExposure::Bot,
+            claim: None,
+            instructions: None,
+        },
+        entries,
+    )
+}
+
+#[tokio::test]
+async fn registry_prevents_namespace_truncation_collision_and_cross_owner_overwrite() -> TestResult
+{
+    let h = TestHarness::new();
+    let long_a = SourceId::new("macbook-pro-m4-max-studio-1")?;
+    let long_b = SourceId::new("macbook-pro-m4-max-studio-2")?;
+    h.kernel.gateway().set_bootstrap_token(
+        "tok-a",
+        kernel::gateway::TokenPolicy::capability_only(long_a.clone()),
+    );
+    h.kernel.gateway().set_bootstrap_token(
+        "tok-b",
+        kernel::gateway::TokenPolicy::capability_only(long_b.clone()),
+    );
+
+    let shell_group = CapabilityGroup {
+        name: "shell".to_owned(),
+        exposure: CapabilityExposure::Bot,
+        claim: Some("Shell".to_owned()),
+        instructions: None,
+        entries: vec![simple_spec("exec")],
+    };
+    let (_sa, _rxa) = h.kernel.gateway().connect_capability(
+        "tok-a",
+        &Source::new(long_a, "node"),
+        vec![shell_group.clone()],
+    )?;
+    let (_sb, _rxb) = h.kernel.gateway().connect_capability(
+        "tok-b",
+        &Source::new(long_b, "node"),
+        vec![shell_group.clone()],
+    )?;
+
+    let exec_names: Vec<String> = h
+        .kernel
+        .capabilities()
+        .online_capabilities()
+        .iter()
+        .filter(|s| s.name.ends_with("__exec"))
+        .map(|s| s.name.clone())
+        .collect();
+    assert_eq!(exec_names.len(), 2);
+    assert_ne!(exec_names[0], exec_names[1]);
+    for name in &exec_names {
+        let (group_part, _) = decode_capability_name(name);
+        assert!(is_valid_group_name(group_part));
+    }
+
+    // Remote registration colliding with an existing local group name is rejected transactionally.
+    register_local_static_group(&h, "node_lab_shell", &["local_cmd"])?;
+    let lab_id = SourceId::new("node:lab")?;
+    h.kernel.gateway().set_bootstrap_token(
+        "tok-lab",
+        kernel::gateway::TokenPolicy::capability_only(lab_id.clone()),
+    );
+    let remote_collision = h.kernel.gateway().connect_capability(
+        "tok-lab",
+        &Source::new(lab_id, "node"),
+        vec![shell_group],
+    );
+    assert!(matches!(
+        remote_collision,
+        Err(KernelError::InvalidArgument(_))
+    ));
+    assert!(
+        h.kernel
+            .capabilities()
+            .online_capabilities()
+            .iter()
+            .any(|s| s.name == "node_lab_shell__local_cmd")
+    );
+
+    // Local registration colliding with an existing remote group name is rejected.
+    let (remote_group_name, _) = decode_capability_name(&exec_names[0]);
+    assert!(matches!(
+        register_local_static_group(&h, remote_group_name, &["hijack"]),
+        Err(KernelError::InvalidArgument(_))
+    ));
+
+    // Duplicate capability name within a local group is rejected.
+    assert!(matches!(
+        register_local_static_group(&h, "dup-test", &["same", "same"]),
+        Err(KernelError::InvalidArgument(_))
+    ));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_part_data_offloads_to_json_blob_and_reads_via_read_blob() -> TestResult {
+    let mut cfg = TestHarness::default_config();
+    cfg.bot.max_inline_result_bytes = 64;
+    let h = TestHarness::with_config(cfg);
+
+    let big_json = json!({
+        "rows": (0..25).map(|i| format!("record_item_{i:02}")).collect::<Vec<_>>()
+    });
+    h.kernel.capabilities().register_group(
+        CapabilityGroupMeta {
+            name: "jsonapi".to_owned(),
+            exposure: CapabilityExposure::Foreground,
+            claim: None,
+            instructions: None,
+        },
+        vec![Arc::new(DataPayloadCap {
+            spec: simple_spec("fetch"),
+            value: big_json,
+        })],
+    )?;
+
+    let (session, _rx) = h.connect_channel("cli:json", "cli", "tok-json")?;
+    send_text_frame(&h, &session, "j1", "fetch rows").await?;
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(call_turn("j_call", "jsonapi__fetch", json!({}))),
+    );
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::Dynamic(Box::new(|ctx| {
+            let notice = ctx
+                .items
+                .iter()
+                .rev()
+                .find_map(|i| match i {
+                    EventKind::CapabilityResult { parts, .. } => Some(concat_parts_text(parts)),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            assert!(notice.contains("mime=application/json"));
+            let blob_id = notice
+                .split("ephemeral blob id=")
+                .nth(1)
+                .and_then(|rest| rest.split_whitespace().next())
+                .unwrap_or("missing")
+                .to_owned();
+            call_turn(
+                "j_read",
+                "read_blob",
+                json!({ "id": blob_id, "offset": 0, "limit": 64 }),
+            )
+        })),
+    );
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("done")));
+
+    h.kernel.step().await?;
+    let final_req = h
+        .oracle
+        .recorded_requests()
+        .into_iter()
+        .last()
+        .ok_or("missing final json req")?;
+    let read_out = final_req
+        .items
+        .iter()
+        .rev()
+        .find_map(|i| match i {
+            EventKind::CapabilityResult {
+                call_id,
+                parts,
+                is_error: false,
+            } if call_id == "j_read" => Some(concat_parts_text(parts)),
+            _ => None,
+        })
+        .ok_or("missing read_blob output for json data")?;
+    assert!(read_out.starts_with("[blob "));
+    assert!(!read_out.contains("offloaded to ephemeral blob"));
+    assert!(read_out.contains("record_item_00"));
     Ok(())
 }

@@ -128,7 +128,7 @@ impl ScriptedStep {
                     on_delta(InferDelta::Text(&t));
                     parts.push(Part::text(t));
                 }
-                started.notify_waiters();
+                started.notify_one();
                 cancel.cancelled().await;
                 Ok(InferOutcome {
                     turn: AssistantTurn {
@@ -146,7 +146,7 @@ impl ScriptedStep {
                 turn,
             } => {
                 if let Some(s) = started {
-                    s.notify_waiters();
+                    s.notify_one();
                 }
                 if cancel
                     .run_until_cancelled(release.notified())
