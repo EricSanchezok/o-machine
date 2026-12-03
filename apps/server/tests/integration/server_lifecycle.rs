@@ -2,7 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Full closed-loop lifecycle test against the real `o-machine-server` runtime and `0600` keystore.
+//! Full closed-loop lifecycle tests against the real `o-machine-server` runtime (`ServerDaemon`),
+//! `0600` `Keystore`, automatic bootstrap pairing policy, and offline KERI pre-rotation.
 
 use std::fs;
 use std::path::PathBuf;
@@ -15,9 +16,10 @@ use kernel::oracle::{FinishReason, InferDelta, InferOutcome, InferRequest, Model
 use kernel::store::BlobStore;
 use kernel::telemetry::Usage;
 use kernel::{CancelToken, SystemClock};
+use o_machine_server::cli::ui::render_terminal_qr;
 use o_machine_server::{
-    RunningServer, SIGNING_KEY_FILE, ServerFileConfig, StartOptions, init_identity, load_identity,
-    render_terminal_qr, rotate_offline,
+    BootstrapPairingPolicy, DaemonConfig, DaemonStartOptions, Keystore, SIGNING_KEY_FILE,
+    ServerDaemon,
 };
 use proto::SourceId;
 use proto::event::{AssistantTurn, Part};
@@ -89,15 +91,21 @@ impl Oracle for DummyOracle {
     }
 }
 
+fn ephemeral_config() -> DaemonConfig {
+    let mut cfg = DaemonConfig::default();
+    "127.0.0.1:0".clone_into(&mut cfg.server.bind);
+    cfg
+}
+
 #[cfg(unix)]
 #[test]
 fn keystore_enforces_0600_permissions_on_signing_key() -> TestResult {
     use std::os::unix::fs::PermissionsExt as _;
 
     let tmp = TempDir::new("perms")?;
+    let keystore = Keystore::new(&tmp.0);
     let now = SystemClock::new().now_ms();
-    let _ = init_identity(
-        &tmp.0,
+    let _ = keystore.init(
         now,
         Some("Perm Test".to_owned()),
         None,
@@ -109,16 +117,16 @@ fn keystore_enforces_0600_permissions_on_signing_key() -> TestResult {
     let mode = fs::metadata(&key_path)?.permissions().mode() & 0o777;
     assert_eq!(mode, 0o600, "signing.key must be created with 0600");
 
-    // Widening permissions to 0644 causes `load_identity` to refuse booting!
+    // Widening permissions to 0644 causes `Keystore::load` to refuse booting!
     fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644))?;
     assert!(
-        load_identity(&tmp.0).is_err(),
+        keystore.load().is_err(),
         "keystore must reject insecurely readable signing.key"
     );
 
     // Restoring 0600 allows loading cleanly.
     fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600))?;
-    let loaded = load_identity(&tmp.0)?;
+    let loaded = keystore.load()?;
     assert_eq!(loaded.log.events.len(), 1);
     Ok(())
 }
@@ -128,27 +136,28 @@ async fn server_closed_loop_bootstrap_device_a_to_b_profile_update_and_offline_r
 -> TestResult {
     let tmp = TempDir::new("lifecycle")?;
 
-    // 1. Start headless server on ephemeral port with bootstrap QR ticket.
-    let mut running = RunningServer::start(StartOptions {
+    // 1. Default AutoIfNoTokens mints a bootstrap admin QR automatically on first boot.
+    let mut daemon = ServerDaemon::start(DaemonStartOptions {
         data_dir: tmp.0.clone(),
-        config: ServerFileConfig::default(),
-        bind_override: Some("127.0.0.1:0".to_owned()),
-        bootstrap_pair: true,
+        config: ephemeral_config(),
+        bootstrap_pairing: BootstrapPairingPolicy::AutoIfNoTokens,
         oracle_override: Some(Arc::new(DummyOracle)),
     })
     .await?;
 
-    let original_id = running.machine_id().clone();
-    let recovery_key = running
+    assert_eq!(daemon.preflight().storage_backend, "in_memory");
+    assert!(daemon.preflight().storage_volatile);
+
+    let original_id = daemon.machine_id().clone();
+    let recovery_key = daemon
         .take_generated_recovery_key()
         .ok_or("first boot must emit one-time RecoveryKey")?;
-    let bootstrap_uri = running
+    let bootstrap_uri = daemon
         .bootstrap_pairing()
-        .ok_or("bootstrap_pair must produce ticket")?
+        .ok_or("AutoIfNoTokens must mint ticket when token_count == 0")?
         .uri
         .clone();
 
-    // Terminal QR renders cleanly with Unicode half-blocks.
     let qr_art = render_terminal_qr(&bootstrap_uri)?;
     assert!(qr_art.lines().count() > 10);
 
@@ -156,6 +165,7 @@ async fn server_closed_loop_bootstrap_device_a_to_b_profile_update_and_offline_r
     let device_a = OMachineClient::pair_from_uri(&bootstrap_uri, Some("Mac".to_owned())).await?;
     assert_eq!(device_a.machine_id, original_id);
     assert!(device_a.allow_control);
+    assert_eq!(daemon.kernel().gateway().token_count(), 1);
 
     // 3. Device A issues QR ticket for Device B (Phone) -> Device B pairs directly & enforces Data-only.
     let b_ticket = device_a
@@ -186,19 +196,30 @@ async fn server_closed_loop_bootstrap_device_a_to_b_profile_update_and_offline_r
         })
         .await?;
     assert_eq!(updated.profile.version, 2);
-    running.shutdown().await?;
+    daemon.shutdown().await?;
 
     // 5. Offline Recovery Key rotation preserves exact MachineId while superseding hot key (`seq = 1`)!
-    let rotated = rotate_offline(&tmp.0, &recovery_key, SystemClock::new().now_ms())?;
+    let rotated =
+        Keystore::new(&tmp.0).rotate_offline(&recovery_key, SystemClock::new().now_ms())?;
     assert_eq!(rotated.log.machine_id, original_id);
     assert_eq!(rotated.log.events.len(), 2);
 
-    // 6. Restart server on the same data_dir -> verifies rotated identity & preserved profile live!
-    let restarted = RunningServer::start(StartOptions {
+    // 6. Verify BootstrapPairingPolicy::Never suppresses ticket minting cleanly.
+    let silent = ServerDaemon::start(DaemonStartOptions {
         data_dir: tmp.0.clone(),
-        config: ServerFileConfig::default(),
-        bind_override: Some("127.0.0.1:0".to_owned()),
-        bootstrap_pair: true,
+        config: ephemeral_config(),
+        bootstrap_pairing: BootstrapPairingPolicy::Never,
+        oracle_override: Some(Arc::new(DummyOracle)),
+    })
+    .await?;
+    assert!(silent.bootstrap_pairing().is_none());
+    silent.shutdown().await?;
+
+    // 7. Restart with AutoIfNoTokens -> verifies rotated identity & preserved profile live!
+    let restarted = ServerDaemon::start(DaemonStartOptions {
+        data_dir: tmp.0.clone(),
+        config: ephemeral_config(),
+        bootstrap_pairing: BootstrapPairingPolicy::AutoIfNoTokens,
         oracle_override: Some(Arc::new(DummyOracle)),
     })
     .await?;

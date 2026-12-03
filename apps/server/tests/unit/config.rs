@@ -1,0 +1,256 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+use std::collections::BTreeMap;
+
+use o_machine_server::ServerError;
+use o_machine_server::assembly::run_preflight_with_env;
+use o_machine_server::config::{
+    CliConfigOverrides, DaemonConfig, ENV_ADVERTISED_ENDPOINTS, ENV_BIND, ENV_BOT_MODEL,
+    ENV_DEFAULT_MODEL, ENV_DISCOVER_FROM_ENV, ENV_STORAGE_BACKEND, ENV_UTILITY_MODEL,
+    ProviderEntry, StorageSection, expand_env_placeholder_with,
+};
+use oracle::{ModelCatalog, WireProtocol};
+
+use crate::TestResult;
+
+#[test]
+fn valid_config_parses_validates_and_builds_oracle_with_headers() -> TestResult {
+    let raw = r#"
+schema_version = 1
+
+[server]
+bind = "127.0.0.1:9090"
+advertised_endpoints = ["https://om.example.com", "http://100.64.0.1:9090"]
+ping_interval_secs = 15
+pong_timeout_secs = 40
+max_blob_upload_mb = 25
+shutdown_timeout_secs = 10
+
+[storage]
+backend = "in_memory"
+
+[kernel]
+default_model = "smart"
+bot_model = "fast"
+utility_model = "mini"
+capability_idle_timeout_secs = 90
+
+[oracle]
+discover_from_env = false
+
+[oracle.providers.local]
+protocol = "open_ai_chat"
+base_url = "http://127.0.0.1:11434/v1"
+api_key = "${LOCAL_TOKEN}"
+
+[oracle.providers.local.headers]
+X-Tenant = "personal"
+X-Secret-Header = "${HEADER_SECRET}"
+
+[[oracle.routes.smart]]
+provider = "local"
+model = "qwen3:32b"
+"#;
+
+    let cfg = DaemonConfig::parse_toml(raw)?;
+    cfg.validate()?;
+    assert_eq!(cfg.storage, StorageSection::InMemory {});
+    assert_eq!(cfg.kernel.default_model, "smart");
+    assert_eq!(cfg.kernel.bot_model.as_deref(), Some("fast"));
+    assert_eq!(cfg.kernel.utility_model.as_deref(), Some("mini"));
+
+    let env_map = BTreeMap::from([
+        ("LOCAL_TOKEN", "tok-live-123"),
+        ("HEADER_SECRET", "hdr-secret"),
+    ]);
+    let lookup = |k: &str| env_map.get(k).map(|v| (*v).to_owned());
+
+    let oracle_cfg = cfg.to_oracle_config_with_env(&ModelCatalog::builtin(), lookup)?;
+    let local = oracle_cfg
+        .providers
+        .get("local")
+        .ok_or("missing local provider")?;
+    assert_eq!(local.protocol, WireProtocol::OpenAiChat);
+    assert_eq!(local.api_key.as_deref(), Some("tok-live-123"));
+    assert_eq!(
+        local.headers.get("X-Secret-Header").map(String::as_str),
+        Some("hdr-secret")
+    );
+    assert!(oracle_cfg.routes.contains_key("smart"));
+
+    let preflight = run_preflight_with_env(&cfg, lookup)?;
+    assert_eq!(preflight.storage_backend, "in_memory");
+    assert!(preflight.storage_volatile);
+    assert_eq!(preflight.configured_providers, 1);
+    assert_eq!(preflight.route_aliases, 1);
+    Ok(())
+}
+
+#[test]
+fn deny_unknown_fields_rejects_typos_and_removed_identity_section() {
+    // Typo `max_blob_bytes` instead of `max_blob_upload_mb` must fail fast!
+    let typo_toml = "
+[server]
+max_blob_bytes = 1048576
+";
+    assert!(
+        DaemonConfig::parse_toml(typo_toml).is_err(),
+        "unknown field must be rejected by deny_unknown_fields"
+    );
+
+    // Removed `[identity]` section must be rejected (single source of truth is identity_profile.json).
+    let legacy_identity = r#"
+[identity]
+display_name = "Split Brain"
+"#;
+    assert!(
+        DaemonConfig::parse_toml(legacy_identity).is_err(),
+        "removed [identity] section must be rejected"
+    );
+
+    // Unknown storage backend must fail cleanly.
+    let bad_storage = r#"
+[storage]
+backend = "unknown_db"
+"#;
+    assert!(DaemonConfig::parse_toml(bad_storage).is_err());
+}
+
+#[test]
+fn validation_catches_schema_version_bounds_urls_and_dangling_routes() {
+    let bad_schema = DaemonConfig {
+        schema_version: 99,
+        ..DaemonConfig::default()
+    };
+    assert!(matches!(
+        bad_schema.validate(),
+        Err(ServerError::Validation(_))
+    ));
+
+    let mut bad_bind = DaemonConfig::default();
+    bad_bind.server.bind = "not-a-socket-addr".to_owned();
+    assert!(matches!(
+        bad_bind.validate(),
+        Err(ServerError::Validation(_))
+    ));
+
+    let mut bad_timeouts = DaemonConfig::default();
+    bad_timeouts.server.ping_interval_secs = 30;
+    bad_timeouts.server.pong_timeout_secs = 30;
+    assert!(matches!(
+        bad_timeouts.validate(),
+        Err(ServerError::Validation(_))
+    ));
+
+    let mut dup_endpoints = DaemonConfig::default();
+    dup_endpoints.server.advertised_endpoints = vec![
+        "https://om.example.com/".to_owned(),
+        "https://om.example.com".to_owned(),
+    ];
+    assert!(matches!(
+        dup_endpoints.validate(),
+        Err(ServerError::Validation(_))
+    ));
+
+    let mut bad_route = DaemonConfig::default();
+    bad_route.oracle.discover_from_env = false;
+    bad_route.oracle.routes.insert(
+        "default".to_owned(),
+        vec![o_machine_server::RouteEntry {
+            provider: "missing".to_owned(),
+            model: "gpt-5".to_owned(),
+        }],
+    );
+    assert!(matches!(
+        bad_route.validate(),
+        Err(ServerError::Validation(_))
+    ));
+}
+
+#[test]
+fn four_tier_precedence_and_secret_redaction_hold() -> TestResult {
+    let base = DaemonConfig::parse_toml(
+        r#"
+[server]
+bind = "127.0.0.1:7000"
+
+[kernel]
+default_model = "from-toml"
+bot_model = "bot-from-toml"
+
+[oracle]
+discover_from_env = true
+
+[oracle.providers.openai]
+protocol = "open_ai_responses"
+base_url = "https://api.openai.com/v1"
+api_key = "sk-literal-secret-999"
+
+[oracle.providers.anthropic]
+protocol = "anthropic"
+base_url = "https://api.anthropic.com/v1"
+api_key = "${ANTHROPIC_API_KEY}"
+"#,
+    )?;
+
+    let env_map = BTreeMap::from([
+        (ENV_BIND, "0.0.0.0:8111"),
+        (
+            ENV_ADVERTISED_ENDPOINTS,
+            "https://om.eric.dev, http://100.64.0.2:8111",
+        ),
+        (ENV_STORAGE_BACKEND, "in_memory"),
+        (ENV_DEFAULT_MODEL, "from-env"),
+        (ENV_BOT_MODEL, ""), // empty clears bot_model override!
+        (ENV_UTILITY_MODEL, "util-env"),
+        (ENV_DISCOVER_FROM_ENV, "false"),
+    ]);
+    let resolved = DaemonConfig::resolve_with_env(
+        base,
+        |k| env_map.get(k).map(|v| (*v).to_owned()),
+        &CliConfigOverrides {
+            bind: Some("127.0.0.1:9999".to_owned()), // CLI beats env!
+            storage: None,
+        },
+    )?;
+
+    assert_eq!(resolved.server.bind, "127.0.0.1:9999");
+    assert_eq!(
+        resolved.server.advertised_endpoints,
+        vec![
+            "https://om.eric.dev".to_owned(),
+            "http://100.64.0.2:8111".to_owned()
+        ]
+    );
+    assert_eq!(resolved.kernel.default_model, "from-env");
+    assert_eq!(resolved.kernel.bot_model, None);
+    assert_eq!(resolved.kernel.utility_model.as_deref(), Some("util-env"));
+    assert!(!resolved.oracle.discover_from_env);
+
+    // Literal api_key must be redacted in Debug AND in rendered config show output,
+    // while `${ENV_VAR}` placeholders stay readable for operators.
+    let provider: &ProviderEntry = resolved
+        .oracle
+        .providers
+        .get("openai")
+        .ok_or("missing openai provider")?;
+    let debug_str = format!("{provider:?}");
+    assert!(!debug_str.contains("sk-literal-secret-999"));
+    assert!(debug_str.contains("[REDACTED]"));
+
+    let redacted_toml = resolved.render_redacted_toml()?;
+    assert!(!redacted_toml.contains("sk-literal-secret-999"));
+    assert!(redacted_toml.contains("[REDACTED]"));
+    assert!(redacted_toml.contains("${ANTHROPIC_API_KEY}"));
+
+    // Placeholder expansion rejects empty or missing variables cleanly.
+    assert!(expand_env_placeholder_with("${}", |_| None).is_err());
+    assert!(expand_env_placeholder_with("${MISSING_KEY}", |_| None).is_err());
+    assert_eq!(
+        expand_env_placeholder_with("${PRESENT}", |k| (k == "PRESENT").then(|| "ok".to_owned()))?,
+        "ok"
+    );
+    Ok(())
+}

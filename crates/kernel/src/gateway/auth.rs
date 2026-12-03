@@ -282,6 +282,13 @@ impl TokenStore {
         Ok(count)
     }
 
+    pub(super) fn len(&self) -> usize {
+        self.records
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
     pub(super) fn list_metadata(&self) -> Vec<Value> {
         let mut list: Vec<TokenRecord> = self
             .records

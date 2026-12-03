@@ -608,6 +608,12 @@ impl Gateway {
         Ok(token_count)
     }
 
+    /// Returns the total count of currently active bearer tokens (both persisted and bootstrap).
+    #[inline]
+    pub fn token_count(&self) -> usize {
+        self.tokens.len()
+    }
+
     /// Validates `token` in constant time per stored digest and returns its [`TokenPolicy`].
     pub fn authenticate(&self, token: &str) -> Result<TokenPolicy> {
         self.tokens.authenticate(token)

@@ -1,0 +1,126 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Pure dependency wiring (`StorageBundle`, `OracleRouter`) and startup preflight diagnostics
+//! separated cleanly from process lifecycle management in [`crate::runtime`].
+
+use std::sync::Arc;
+
+use kernel::Clock;
+use oracle::{ModelCatalog, OracleConfig, OracleRouter};
+use storage::StorageBundle;
+
+use crate::config::{DaemonConfig, StorageSection};
+use crate::error::Result;
+
+/// Startup diagnostic report produced during component assembly or `o-machine-server config validate`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreflightReport {
+    /// Active persistence backend identifier (e.g. `"in_memory"`).
+    pub storage_backend: &'static str,
+    /// Whether runtime state (events, bots, tokens, pairings, blobs) resets on restart.
+    pub storage_volatile: bool,
+    /// Number of resolved LLM providers currently available.
+    pub configured_providers: usize,
+    /// Number of named route aliases declared in `[oracle.routes]`.
+    pub route_aliases: usize,
+    /// Non-fatal operator advisories surfaced at startup or validation time.
+    pub warnings: Vec<String>,
+}
+
+/// Assembled `OracleRouter` paired with its resolved [`PreflightReport`].
+pub struct AssembledOracle {
+    /// Ready-to-run multi-vendor LLM router.
+    pub router: Arc<OracleRouter>,
+    /// Startup diagnostic report reflecting resolved providers, routes, and storage durability.
+    pub preflight: PreflightReport,
+}
+
+/// Assembles the concrete [`StorageBundle`] selected by `[storage]` in `config.toml`.
+#[must_use]
+pub fn assemble_storage(section: &StorageSection, clock: Arc<dyn Clock>) -> StorageBundle {
+    match section {
+        StorageSection::InMemory {} => StorageBundle::in_memory_with_clock(clock),
+    }
+}
+
+/// Builds the live [`OracleRouter`] from `config` and computes its [`PreflightReport`].
+pub fn assemble_oracle(config: &DaemonConfig) -> Result<AssembledOracle> {
+    let catalog = ModelCatalog::builtin();
+    let oracle_cfg = config.to_oracle_config(&catalog)?;
+    let preflight = build_preflight_report(config, &oracle_cfg);
+    let router = Arc::new(OracleRouter::with_catalog(oracle_cfg, catalog)?);
+    Ok(AssembledOracle { router, preflight })
+}
+
+/// Runs startup preflight diagnostics against `config` and the current process environment without
+/// opening sockets or touching disk.
+pub fn run_preflight(config: &DaemonConfig) -> Result<PreflightReport> {
+    run_preflight_with_env(config, |key| std::env::var(key).ok())
+}
+
+/// Pure testable preflight helper accepting an injectable environment lookup closure.
+pub fn run_preflight_with_env(
+    config: &DaemonConfig,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<PreflightReport> {
+    let catalog = ModelCatalog::builtin();
+    let oracle_cfg = config.to_oracle_config_with_env(&catalog, lookup)?;
+    Ok(build_preflight_report(config, &oracle_cfg))
+}
+
+/// Builds a [`PreflightReport`] when an explicit custom `Oracle` override is injected (e.g. tests).
+#[must_use]
+pub fn preflight_for_custom_oracle(config: &DaemonConfig) -> PreflightReport {
+    let mut warnings = Vec::new();
+    if config.storage.is_volatile() {
+        warnings.push(volatile_storage_warning(config.storage.backend_name()));
+    }
+    PreflightReport {
+        storage_backend: config.storage.backend_name(),
+        storage_volatile: config.storage.is_volatile(),
+        configured_providers: 1,
+        route_aliases: config.oracle.routes.len(),
+        warnings,
+    }
+}
+
+fn build_preflight_report(config: &DaemonConfig, oracle_cfg: &OracleConfig) -> PreflightReport {
+    let mut warnings = Vec::new();
+    if config.storage.is_volatile() {
+        warnings.push(volatile_storage_warning(config.storage.backend_name()));
+    }
+    if oracle_cfg.providers.is_empty() {
+        warnings.push(
+            "no LLM providers are currently configured; set provider API key env vars \
+             (e.g. OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY) or declare \
+             [oracle.providers] in config.toml"
+                .to_owned(),
+        );
+    }
+    for (alias, targets) in &config.oracle.routes {
+        for target in targets {
+            if !oracle_cfg.providers.contains_key(&target.provider) {
+                warnings.push(format!(
+                    "oracle route '{alias}' references provider '{}' which is not currently configured",
+                    target.provider
+                ));
+            }
+        }
+    }
+    PreflightReport {
+        storage_backend: config.storage.backend_name(),
+        storage_volatile: config.storage.is_volatile(),
+        configured_providers: oracle_cfg.providers.len(),
+        route_aliases: oracle_cfg.routes.len(),
+        warnings,
+    }
+}
+
+fn volatile_storage_warning(backend: &str) -> String {
+    format!(
+        "storage backend '{backend}' is volatile: events, bots, tokens, pairings, and blobs \
+         reset on restart (identity keystore and config.toml persist on disk)"
+    )
+}

@@ -1,0 +1,230 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Fail-fast semantic validation and downstream crate configuration conversions for
+//! [`DaemonConfig`].
+
+use std::collections::BTreeSet;
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use gateway::ServerConfig;
+use gateway::protocol::normalize_endpoint_url;
+use kernel::KernelConfig;
+use oracle::{
+    ModelCatalog, OracleConfig, ProviderConfig, RouteConfig, RouteTarget,
+    discover_providers_from_env,
+};
+
+use crate::config::env::expand_env_placeholder_with;
+use crate::config::schema::{CONFIG_SCHEMA_VERSION, DaemonConfig};
+use crate::error::{Result, ServerError};
+
+impl DaemonConfig {
+    /// Performs strict fail-fast semantic validation across every configuration section.
+    pub fn validate(&self) -> Result<()> {
+        if self.schema_version != CONFIG_SCHEMA_VERSION {
+            return Err(ServerError::Validation(format!(
+                "unsupported config schema_version {} (expected {CONFIG_SCHEMA_VERSION})",
+                self.schema_version
+            )));
+        }
+        self.validate_server()?;
+        self.validate_kernel()?;
+        self.validate_oracle()?;
+        Ok(())
+    }
+
+    fn validate_server(&self) -> Result<()> {
+        self.server.bind.parse::<SocketAddr>().map_err(|err| {
+            ServerError::Validation(format!("invalid server.bind '{}': {err}", self.server.bind))
+        })?;
+
+        let mut seen = BTreeSet::new();
+        for raw in &self.server.advertised_endpoints {
+            let normalized = normalize_endpoint_url(raw).map_err(|err| {
+                ServerError::Validation(format!(
+                    "invalid server.advertised_endpoints '{raw}': {err}"
+                ))
+            })?;
+            if !seen.insert(normalized.clone()) {
+                return Err(ServerError::Validation(format!(
+                    "duplicate endpoint '{normalized}' in server.advertised_endpoints"
+                )));
+            }
+        }
+
+        if let Some(origins) = &self.server.cors_allowed_origins {
+            for origin in origins {
+                if origin.trim().is_empty() {
+                    return Err(ServerError::Validation(
+                        "server.cors_allowed_origins must not contain empty origins".to_owned(),
+                    ));
+                }
+            }
+        }
+
+        if self.server.ping_interval_secs == 0 {
+            return Err(ServerError::Validation(
+                "server.ping_interval_secs must be >= 1".to_owned(),
+            ));
+        }
+        if self.server.pong_timeout_secs <= self.server.ping_interval_secs {
+            return Err(ServerError::Validation(format!(
+                "server.pong_timeout_secs ({}) must be strictly greater than server.ping_interval_secs ({})",
+                self.server.pong_timeout_secs, self.server.ping_interval_secs
+            )));
+        }
+        if self.server.max_blob_upload_mb == 0 {
+            return Err(ServerError::Validation(
+                "server.max_blob_upload_mb must be >= 1".to_owned(),
+            ));
+        }
+        if self.server.shutdown_timeout_secs == 0 {
+            return Err(ServerError::Validation(
+                "server.shutdown_timeout_secs must be >= 1".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_kernel(&self) -> Result<()> {
+        if self.kernel.default_model.trim().is_empty() {
+            return Err(ServerError::Validation(
+                "kernel.default_model must not be empty".to_owned(),
+            ));
+        }
+        if let Some(bot) = &self.kernel.bot_model
+            && bot.trim().is_empty()
+        {
+            return Err(ServerError::Validation(
+                "kernel.bot_model must not be empty when set".to_owned(),
+            ));
+        }
+        if let Some(util) = &self.kernel.utility_model
+            && util.trim().is_empty()
+        {
+            return Err(ServerError::Validation(
+                "kernel.utility_model must not be empty when set".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_oracle(&self) -> Result<()> {
+        for (id, entry) in &self.oracle.providers {
+            if id.trim().is_empty() {
+                return Err(ServerError::Validation(
+                    "oracle.providers keys must not be empty".to_owned(),
+                ));
+            }
+            let _ = normalize_endpoint_url(&entry.base_url).map_err(|err| {
+                ServerError::Validation(format!(
+                    "invalid oracle.providers.{id}.base_url '{}': {err}",
+                    entry.base_url
+                ))
+            })?;
+            for header_name in entry.headers.keys() {
+                if header_name.trim().is_empty() {
+                    return Err(ServerError::Validation(format!(
+                        "oracle.providers.{id}.headers contains an empty header name"
+                    )));
+                }
+            }
+        }
+
+        for (alias, targets) in &self.oracle.routes {
+            if alias.trim().is_empty() {
+                return Err(ServerError::Validation(
+                    "oracle.routes keys must not be empty".to_owned(),
+                ));
+            }
+            if targets.is_empty() {
+                return Err(ServerError::Validation(format!(
+                    "oracle.routes.{alias} must contain at least one target"
+                )));
+            }
+            for target in targets {
+                if target.provider.trim().is_empty() || target.model.trim().is_empty() {
+                    return Err(ServerError::Validation(format!(
+                        "oracle.routes.{alias} target must specify non-empty provider and model"
+                    )));
+                }
+                if !self.oracle.discover_from_env
+                    && !self.oracle.providers.contains_key(&target.provider)
+                {
+                    return Err(ServerError::Validation(format!(
+                        "oracle.routes.{alias} references undefined provider '{}' (enable discover_from_env or declare [oracle.providers.{}])",
+                        target.provider, target.provider
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Converts `[server]` into [`gateway::ServerConfig`] after validation.
+    #[must_use]
+    pub fn to_gateway_server_config(&self) -> ServerConfig {
+        ServerConfig {
+            ping_interval: Duration::from_secs(self.server.ping_interval_secs),
+            pong_timeout: Duration::from_secs(self.server.pong_timeout_secs),
+            max_blob_upload_bytes: self.server.max_blob_upload_mb.saturating_mul(1024 * 1024),
+            cors_allowed_origins: self.server.cors_allowed_origins.clone(),
+            ..ServerConfig::default()
+        }
+    }
+
+    /// Converts `[kernel]` into [`kernel::KernelConfig`] baseline defaults.
+    #[must_use]
+    pub fn to_kernel_config(&self) -> KernelConfig {
+        KernelConfig {
+            default_model: self.kernel.default_model.clone(),
+            bot_model: self.kernel.bot_model.clone(),
+            utility_model: self.kernel.utility_model.clone(),
+            capability_idle_timeout: Duration::from_secs(self.kernel.capability_idle_timeout_secs),
+            ..KernelConfig::default()
+        }
+    }
+
+    /// Builds [`OracleConfig`] against the live process environment.
+    pub fn to_oracle_config(&self, catalog: &ModelCatalog) -> Result<OracleConfig> {
+        self.to_oracle_config_with_env(catalog, |key| std::env::var(key).ok())
+    }
+
+    /// Builds [`OracleConfig`] using an injectable environment lookup closure (pure and testable).
+    pub fn to_oracle_config_with_env(
+        &self,
+        catalog: &ModelCatalog,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<OracleConfig> {
+        let mut cfg = OracleConfig::default();
+        if self.oracle.discover_from_env {
+            for (id, provider) in discover_providers_from_env(catalog, &lookup) {
+                cfg.providers.insert(id, provider);
+            }
+        }
+        for (id, entry) in &self.oracle.providers {
+            let api_key = match entry.api_key.as_deref() {
+                Some(raw) => Some(expand_env_placeholder_with(raw, &lookup)?),
+                None => None,
+            };
+            let mut provider = ProviderConfig::new(entry.protocol, &entry.base_url, api_key);
+            for (k, v) in &entry.headers {
+                provider
+                    .headers
+                    .insert(k.clone(), expand_env_placeholder_with(v, &lookup)?);
+            }
+            cfg.providers.insert(id.clone(), provider);
+        }
+        for (alias, targets) in &self.oracle.routes {
+            let list = targets
+                .iter()
+                .map(|t| RouteTarget::new(&t.provider, &t.model))
+                .collect();
+            cfg.routes.insert(alias.clone(), RouteConfig::new(list));
+        }
+        Ok(cfg)
+    }
+}

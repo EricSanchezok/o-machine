@@ -16,9 +16,13 @@ pub enum ServerError {
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 
-    /// Configuration file syntax or validation error.
+    /// Configuration file read, TOML syntax, or environment expansion error.
     #[error("config error: {0}")]
     Config(String),
+
+    /// Semantic configuration validation error (invalid bind address, timeout bounds, dangling routes, etc.).
+    #[error("validation error: {0}")]
+    Validation(String),
 
     /// Keystore initialization, `0600` permission check, or key integrity failure.
     #[error("keystore error: {0}")]

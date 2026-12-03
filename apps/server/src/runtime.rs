@@ -2,9 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Headless daemon assembly (`RunningServer`): wires `0600` keystore, `StorageBundle`,
-//! `OracleRouter`, `Kernel`, `GatewayServer`, bootstrap QR ticket minting, and `SIGINT`/`SIGTERM`
-//! graceful draining.
+//! Headless daemon lifecycle (`ServerDaemon`): binds TCP, mounts the `0600` [`Keystore`], runs
+//! [`crate::assembly`] wiring, applies [`BootstrapPairingPolicy`], flushes updated profiles on
+//! shutdown, and handles `SIGINT`/`SIGTERM` graceful draining.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -16,19 +16,32 @@ use kernel::gateway::TokenPolicy;
 use kernel::identity::RecoveryKey;
 use kernel::oracle::Oracle;
 use kernel::{Kernel, SystemClock};
-use oracle::{ModelCatalog, OracleRouter};
 use proto::identity::{PairingTicket, PairingTicketSummary};
 use proto::{MachineId, SourceId};
-use storage::StorageBundle;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
-use crate::config::ServerFileConfig;
+use crate::assembly::{
+    PreflightReport, assemble_oracle, assemble_storage, preflight_for_custom_oracle,
+};
+use crate::config::DaemonConfig;
 use crate::error::{Result, ServerError};
-use crate::keystore::{init_or_load_identity, persist_profile};
+use crate::keystore::Keystore;
 
-/// Bootstrap pairing ticket emitted on first start or when `--bootstrap-pair` is enabled.
+/// Controls whether [`ServerDaemon::start`] mints a single-use bootstrap admin pairing ticket.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum BootstrapPairingPolicy {
+    /// Mint a bootstrap admin ticket automatically when zero paired tokens exist after recovery.
+    #[default]
+    AutoIfNoTokens,
+    /// Always mint a fresh single-use bootstrap admin ticket on startup.
+    Always,
+    /// Never mint a bootstrap ticket automatically (for pre-provisioned automation or tests).
+    Never,
+}
+
+/// Bootstrap pairing ticket emitted during startup for onboarding the initial admin device.
 #[derive(Debug, Clone)]
 pub struct BootstrapPairing {
     /// Non-secret summary metadata (`ticket_id`, granted planes, expiration).
@@ -39,25 +52,25 @@ pub struct BootstrapPairing {
     pub uri: String,
 }
 
-/// Startup parameters for [`RunningServer::start`].
-pub struct StartOptions {
+/// Launch parameters for [`ServerDaemon::start`].
+pub struct DaemonStartOptions {
     /// Host data directory holding `0600` `signing.key`, `identity_log.json`, and `identity_profile.json`.
     pub data_dir: PathBuf,
-    /// Parsed `config.toml` (or defaults).
-    pub config: ServerFileConfig,
-    /// Optional explicit socket bind override (e.g. `"127.0.0.1:0"` in tests or CLI `--bind`).
-    pub bind_override: Option<String>,
-    /// Mint an initial full-admin single-use pairing ticket on startup.
-    pub bootstrap_pair: bool,
-    /// Optional explicit `Oracle` implementation override (used by deterministic tests).
+    /// Resolved and validated [`DaemonConfig`].
+    pub config: DaemonConfig,
+    /// Controls automatic or explicit bootstrap admin QR ticket minting on startup.
+    pub bootstrap_pairing: BootstrapPairingPolicy,
+    /// Optional explicit `Oracle` implementation override (used by deterministic integration tests).
     pub oracle_override: Option<Arc<dyn Oracle>>,
 }
 
-/// Active running headless O-Machine server handle.
-pub struct RunningServer {
-    data_dir: PathBuf,
+/// Active running headless O-Machine daemon handle.
+pub struct ServerDaemon {
+    keystore: Keystore,
     addr: SocketAddr,
     machine_id: MachineId,
+    shutdown_timeout: Duration,
+    preflight: PreflightReport,
     kernel: Arc<Kernel>,
     gateway_server: GatewayServer,
     bootstrap_pairing: Option<BootstrapPairing>,
@@ -66,44 +79,26 @@ pub struct RunningServer {
     server_task: Option<JoinHandle<gateway::Result<()>>>,
 }
 
-impl RunningServer {
-    /// Initializes/loads the `0600` identity keystore, assembles the microkernel + transport server,
-    /// binds TCP with `TCP_NODELAY`, and spawns the background runtime loops.
-    pub async fn start(opts: StartOptions) -> Result<Self> {
-        let bind_str = opts
-            .bind_override
-            .as_deref()
-            .unwrap_or(&opts.config.server.bind);
+impl ServerDaemon {
+    /// Validates `opts.config`, binds TCP, loads/initializes the `0600` [`Keystore`], assembles
+    /// storage + oracle + kernel + gateway, runs recovery, and spawns background service loops.
+    pub async fn start(opts: DaemonStartOptions) -> Result<Self> {
+        opts.config.validate()?;
+
+        let bind_str = opts.config.server.bind.as_str();
         let listener = TcpListener::bind(bind_str).await.map_err(|err| {
             ServerError::Config(format!("failed to bind TCP listener '{bind_str}': {err}"))
         })?;
         let addr = listener.local_addr()?;
 
-        let advertised = if opts.config.server.advertised_endpoints.is_empty() {
-            vec![format!("http://{addr}")]
-        } else {
-            opts.config.server.advertised_endpoints.clone()
-        };
-
+        let advertised = resolve_advertised_endpoints(&opts.config, addr);
         let clock = SystemClock::shared();
-        let outcome = init_or_load_identity(
-            &opts.data_dir,
-            clock.now_ms(),
-            opts.config.identity.display_name.clone(),
-            opts.config.identity.handle.clone(),
-            advertised.clone(),
-        )?;
+        let keystore = Keystore::new(&opts.data_dir);
+        let outcome = keystore.load_or_init(clock.now_ms(), advertised.clone())?;
 
-        let oracle_impl: Arc<dyn Oracle> = if let Some(custom) = opts.oracle_override {
-            custom
-        } else {
-            let catalog = ModelCatalog::builtin();
-            let oracle_cfg = opts.config.to_oracle_config(&catalog)?;
-            Arc::new(OracleRouter::with_catalog(oracle_cfg, catalog)?)
-        };
-
-        let deps = StorageBundle::in_memory_with_clock(Arc::clone(&clock))
-            .into_kernel_deps(oracle_impl, Vec::new());
+        let (oracle_impl, preflight) = resolve_oracle(&opts.config, opts.oracle_override)?;
+        let storage = assemble_storage(&opts.config.storage, Arc::clone(&clock));
+        let deps = storage.into_kernel_deps(oracle_impl, Vec::new());
         let kernel = Arc::new(Kernel::with_clock(
             opts.config.to_kernel_config(),
             clock,
@@ -120,29 +115,8 @@ impl RunningServer {
             .await?;
         let _ = kernel.recover().await?;
 
-        let bootstrap_pairing = if opts.bootstrap_pair {
-            let source_id = SourceId::new("admin:bootstrap")
-                .map_err(|err| ServerError::InvalidArgument(err.to_string()))?;
-            let (summary, ticket) = kernel
-                .gateway()
-                .create_pairing_ticket(
-                    TokenPolicy::full(source_id),
-                    None,
-                    Some("Bootstrap Admin".to_owned()),
-                    Some(advertised),
-                )
-                .await?;
-            let uri = ticket
-                .to_uri()
-                .map_err(|err| ServerError::InvalidArgument(err.to_string()))?;
-            Some(BootstrapPairing {
-                summary,
-                ticket,
-                uri,
-            })
-        } else {
-            None
-        };
+        let bootstrap_pairing =
+            maybe_mint_bootstrap_pairing(&kernel, opts.bootstrap_pairing, advertised).await?;
 
         let gateway_server =
             GatewayServer::new(Arc::clone(&kernel), opts.config.to_gateway_server_config());
@@ -151,12 +125,20 @@ impl RunningServer {
         let server_handle = gateway_server.clone();
         let server_task = tokio::spawn(async move { server_handle.serve_listener(listener).await });
 
-        info!(%addr, %machine_id, "o-machine-server listening");
+        let shutdown_timeout = Duration::from_secs(opts.config.server.shutdown_timeout_secs);
+        info!(
+            %addr,
+            %machine_id,
+            storage = preflight.storage_backend,
+            "o-machine-server listening"
+        );
 
         Ok(Self {
-            data_dir: opts.data_dir,
+            keystore,
             addr,
             machine_id,
+            shutdown_timeout,
+            preflight,
             kernel,
             gateway_server,
             bootstrap_pairing,
@@ -168,6 +150,7 @@ impl RunningServer {
 
     /// Returns the bound local TCP socket address.
     #[inline]
+    #[must_use]
     pub const fn local_addr(&self) -> SocketAddr {
         self.addr
     }
@@ -180,18 +163,28 @@ impl RunningServer {
 
     /// Returns the server's immutable cryptographic [`MachineId`].
     #[inline]
+    #[must_use]
     pub const fn machine_id(&self) -> &MachineId {
         &self.machine_id
     }
 
+    /// Returns the startup [`PreflightReport`] diagnostics.
+    #[inline]
+    #[must_use]
+    pub const fn preflight(&self) -> &PreflightReport {
+        &self.preflight
+    }
+
     /// Returns the running [`Kernel`] handle.
     #[inline]
+    #[must_use]
     pub fn kernel(&self) -> &Arc<Kernel> {
         &self.kernel
     }
 
-    /// Returns the bootstrap admin pairing ticket if `--bootstrap-pair` was enabled.
+    /// Returns the bootstrap admin pairing ticket if one was minted during startup.
     #[inline]
+    #[must_use]
     pub const fn bootstrap_pairing(&self) -> Option<&BootstrapPairing> {
         self.bootstrap_pairing.as_ref()
     }
@@ -201,10 +194,10 @@ impl RunningServer {
         self.generated_recovery_key.take()
     }
 
-    /// Flushes the latest signed `IdentityProfile` from memory back to `<data-dir>/identity_profile.json`.
+    /// Flushes the latest signed `IdentityProfile` from memory back to `identity_profile.json`.
     pub fn sync_profile_to_disk(&self) -> Result<()> {
         let snap = self.kernel.gateway().identity_snapshot(None)?;
-        persist_profile(&self.data_dir, &snap.profile)
+        self.keystore.persist_profile(&snap.profile)
     }
 
     /// Blocks until `SIGINT` or `SIGTERM` arrives, then performs coordinated graceful draining.
@@ -222,14 +215,14 @@ impl RunningServer {
         }
         self.gateway_server.shutdown();
         if let Some(task) = self.server_task.take()
-            && let Ok(res) = tokio::time::timeout(Duration::from_secs(5), task).await
+            && let Ok(res) = tokio::time::timeout(self.shutdown_timeout, task).await
             && let Ok(Err(err)) = res
         {
             return Err(ServerError::Gateway(err));
         }
         self.kernel.shutdown();
         if let Some(task) = self.kernel_task.take()
-            && let Ok(res) = tokio::time::timeout(Duration::from_secs(5), task).await
+            && let Ok(res) = tokio::time::timeout(self.shutdown_timeout, task).await
             && let Ok(Err(err)) = res
         {
             return Err(ServerError::Kernel(err));
@@ -238,7 +231,7 @@ impl RunningServer {
     }
 }
 
-impl Drop for RunningServer {
+impl Drop for ServerDaemon {
     fn drop(&mut self) {
         self.gateway_server.shutdown();
         self.kernel.shutdown();
@@ -249,6 +242,60 @@ impl Drop for RunningServer {
             task.abort();
         }
     }
+}
+
+fn resolve_advertised_endpoints(config: &DaemonConfig, addr: SocketAddr) -> Vec<String> {
+    if config.server.advertised_endpoints.is_empty() {
+        vec![format!("http://{addr}")]
+    } else {
+        config.server.advertised_endpoints.clone()
+    }
+}
+
+fn resolve_oracle(
+    config: &DaemonConfig,
+    override_impl: Option<Arc<dyn Oracle>>,
+) -> Result<(Arc<dyn Oracle>, PreflightReport)> {
+    if let Some(custom) = override_impl {
+        Ok((custom, preflight_for_custom_oracle(config)))
+    } else {
+        let assembled = assemble_oracle(config)?;
+        Ok((assembled.router, assembled.preflight))
+    }
+}
+
+async fn maybe_mint_bootstrap_pairing(
+    kernel: &Kernel,
+    policy: BootstrapPairingPolicy,
+    advertised: Vec<String>,
+) -> Result<Option<BootstrapPairing>> {
+    let should_mint = match policy {
+        BootstrapPairingPolicy::Always => true,
+        BootstrapPairingPolicy::Never => false,
+        BootstrapPairingPolicy::AutoIfNoTokens => kernel.gateway().token_count() == 0,
+    };
+    if !should_mint {
+        return Ok(None);
+    }
+    let source_id = SourceId::new("admin:bootstrap")
+        .map_err(|err| ServerError::InvalidArgument(err.to_string()))?;
+    let (summary, ticket) = kernel
+        .gateway()
+        .create_pairing_ticket(
+            TokenPolicy::full(source_id),
+            None,
+            Some("Bootstrap Admin".to_owned()),
+            Some(advertised),
+        )
+        .await?;
+    let uri = ticket
+        .to_uri()
+        .map_err(|err| ServerError::InvalidArgument(err.to_string()))?;
+    Ok(Some(BootstrapPairing {
+        summary,
+        ticket,
+        uri,
+    }))
 }
 
 async fn wait_os_shutdown_signal() {
