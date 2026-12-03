@@ -70,7 +70,7 @@ impl ServerLayout {
         };
         let workspace = resolve_under_root(&root, &config.workspace.dir);
 
-        validate_workspace_isolation(&root, &identity, &workspace)?;
+        validate_workspace_isolation(&root, &identity, &storage, &logs, &workspace)?;
 
         Ok(Self {
             root,
@@ -195,10 +195,11 @@ fn resolve_under_root(root: &Path, candidate: &Path) -> PathBuf {
 fn validate_workspace_isolation(
     root_dir: &Path,
     identity_dir: &Path,
+    storage_dir: &Path,
+    logs_dir: &Path,
     workspace_dir: &Path,
 ) -> Result<()> {
     let norm_root = normalize_lexical(root_dir);
-    let norm_identity = normalize_lexical(identity_dir);
     let norm_workspace = normalize_lexical(workspace_dir);
 
     if norm_workspace == norm_root {
@@ -207,15 +208,22 @@ fn validate_workspace_isolation(
                 .to_owned(),
         ));
     }
-    if norm_workspace == norm_identity
-        || norm_workspace.starts_with(&norm_identity)
-        || norm_identity.starts_with(&norm_workspace)
-    {
-        return Err(ServerError::Validation(format!(
-            "workspace.dir '{}' must never overlap identity directory '{}'",
-            workspace_dir.display(),
-            identity_dir.display()
-        )));
+    for (label, protected) in [
+        ("identity", identity_dir),
+        ("storage data", storage_dir),
+        ("logs", logs_dir),
+    ] {
+        let norm_protected = normalize_lexical(protected);
+        if norm_workspace == norm_protected
+            || norm_workspace.starts_with(&norm_protected)
+            || norm_protected.starts_with(&norm_workspace)
+        {
+            return Err(ServerError::Validation(format!(
+                "workspace.dir '{}' must never overlap {label} directory '{}'",
+                workspace_dir.display(),
+                protected.display()
+            )));
+        }
     }
     Ok(())
 }

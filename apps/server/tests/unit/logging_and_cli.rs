@@ -8,8 +8,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use o_machine_server::cli::init::{OnboardingMode, resolve_onboarding_mode};
-use o_machine_server::cli::theme::{ColorMode, render_header, render_kv_table, warning_badge};
+use o_machine_server::cli::theme::{
+    ColorMode, render_env_table, render_header, render_kv_table, warning_badge,
+};
 use o_machine_server::config::{FileLoggingSection, LogRotation};
+use o_machine_server::env::{OMACHINE_RECOVERY_KEY, env_status_snapshot_from};
 use o_machine_server::logging::{build_rolling_appender, resolve_env_filter};
 
 use crate::TestResult;
@@ -115,4 +118,12 @@ fn theme_helpers_render_cleanly_in_plain_and_color_modes() {
 
     assert!(!render_header("Setup", ColorMode::Plain).contains('\x1b'));
     assert!(warning_badge("volatile", ColorMode::Plain).starts_with("warning:"));
+
+    let env_snap = env_status_snapshot_from(|k| {
+        (k == OMACHINE_RECOVERY_KEY).then(|| "om-rec-top-secret".to_owned())
+    });
+    let env_table = render_env_table(&env_snap, ColorMode::Plain);
+    assert!(env_table.contains(OMACHINE_RECOVERY_KEY));
+    assert!(env_table.contains("[SET]"));
+    assert!(!env_table.contains("om-rec-top-secret"));
 }

@@ -142,9 +142,10 @@
     },
     {
       "path": "scripts/verify-rust-hygiene.mjs",
-      "sha256": "321fa1add03402ce2dc9922f76531f29e8a99f4644d46ea3d6948a206ba8ccba",
+      "sha256": "ecd9345c5f566b72192e744fcd1f8078d2ed24d56a6bf88d042c79df2139d94a",
       "category": "gate",
-      "capability": "baseline"
+      "capability": "baseline",
+      "userModified": true
     },
     {
       "path": "scripts/install-hooks.mjs",

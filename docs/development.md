@@ -45,6 +45,14 @@ Adopt a pragmatic, engineering-driven dependency policy across all workspace cra
 2. **Avoid gratuitous wrappers and dead weight**: Conversely, keep tight, hot-path, or domain-specific state machines in-house when an external crate would add heavy transitive bloat, rigid abstractions, or weaker control over cancellation and determinism (such as `crates/kernel`'s pure core or `crates/oracle`'s `CancelToken`-aware SSE decoder).
 3. **Keep `crates/proto` and `crates/kernel` infrastructure-free**: Heavy transport, database, and vendor HTTP dependencies belong in adapter crates (`crates/storage`, `crates/oracle`, `crates/gateway`, `extensions/*`, `apps/*`), never inside `crates/proto` or `crates/kernel`.
 
+## Process environment, defaults & host path boundaries
+
+Prevent "change A, B silently misses it" drift across binaries and crates:
+
+1. **Zero implicit `std::env` in library crates (`crates/*`)**: Library crates accept typed config structs or pure lookup closures (`lookup: impl Fn(&str) -> Option<String>`), never hidden `std::env::var` reads (with `crates/oracle`'s explicit opt-in `discover_providers_from_process_env` as the sole documented exception).
+2. **One authoritative `src/env.rs` registry per executable (`apps/*`)**: Every executable binary declares all supported environment variable constants, `ENV_SPECS` metadata, and `std::env` lookups strictly in `apps/<app>/src/env.rs` (deterministically enforced by [scripts/verify-rust-hygiene.mjs](../scripts/verify-rust-hygiene.mjs)). Never repeat raw `"OMACHINE_*"`, `"RUST_LOG"`, `"NO_COLOR"`, or `"HOME"` literals elsewhere in `src/`.
+3. **Single source of truth for defaults & paths**: Define config defaults once in `config/schema.rs` (`DEFAULT_BIND`, `DEFAULT_MODEL`, `DEFAULT_LOG_LEVEL`, etc.), keep optional CLI flags as `Option<T>` layered over `Default < config.toml < env < CLI`, and derive every host directory/file path through `ServerLayout` rather than repeating ad-hoc `.join(...)` calls.
+
 ## Diagnostic logging convention
 
 Diagnostic logging (`tracing`) is strictly separated from business telemetry (`kernel::telemetry::Telemetry`) and owned centrally by executable binaries:

@@ -20,6 +20,7 @@ use tracing_subscriber::util::SubscriberInitExt as _;
 use tracing_subscriber::{EnvFilter, Layer as _, fmt};
 
 use crate::config::{FileLoggingSection, LogFormat, LogRotation, LoggingSection};
+use crate::env::{RUST_LOG, has_rust_log, is_no_color_set, process_var};
 use crate::error::{Result, ServerError};
 use crate::fs_atomic::ensure_secure_dir;
 use crate::layout::ServerLayout;
@@ -37,8 +38,8 @@ pub struct LogGuard {
 ///
 /// - Diagnostic logs stream to `stderr` so `stdout` stays clean for QR codes and structured output
 ///   (container runtimes and `systemd` capture both `stdout` and `stderr`).
-/// - Respects `RUST_LOG` first (standard Rust override), falling back to `section.level` (which
-///   already includes `OMACHINE_LOG` from 4-tier config resolution).
+/// - Respects `RUST_LOG` first (also merged into `section.level` by `env::apply_process_env_overrides`),
+///   falling back to `section.level`.
 /// - When `[logging.file].enabled` is `true`, attaches a non-blocking, ANSI-free rolling file
 ///   appender under `layout.logs_dir()` with bounded `max_files` retention.
 pub fn init_daemon_logging(section: &LoggingSection, layout: &ServerLayout) -> Result<LogGuard> {
@@ -71,7 +72,10 @@ pub fn init_daemon_logging(section: &LoggingSection, layout: &ServerLayout) -> R
 /// Emits diagnostics to `stderr` only when `RUST_LOG` is explicitly set so interactive wizards and
 /// structured output commands (`config show`) stay spotless.
 pub fn init_cli_logging() {
-    if let Ok(filter) = EnvFilter::try_from_default_env() {
+    if has_rust_log()
+        && let Some(raw) = process_var(RUST_LOG)
+        && let Ok(filter) = raw.trim().parse::<EnvFilter>()
+    {
         let ansi = stderr_supports_ansi();
         let _ = tracing_subscriber::registry()
             .with(filter)
@@ -107,8 +111,12 @@ pub fn build_rolling_appender(
 
 /// Resolves the effective [`EnvFilter`]: `RUST_LOG` takes priority over `config_level`.
 pub fn resolve_env_filter(config_level: &str) -> Result<EnvFilter> {
-    if let Ok(from_rust_log) = EnvFilter::try_from_default_env() {
-        return Ok(from_rust_log);
+    if let Some(from_rust_log) = process_var(RUST_LOG)
+        && !from_rust_log.trim().is_empty()
+    {
+        return from_rust_log.trim().parse::<EnvFilter>().map_err(|err| {
+            ServerError::Validation(format!("invalid {RUST_LOG} '{from_rust_log}': {err}"))
+        });
     }
     config_level.trim().parse::<EnvFilter>().map_err(|err| {
         ServerError::Validation(format!("invalid logging.level '{config_level}': {err}"))
@@ -165,5 +173,5 @@ where
 }
 
 fn stderr_supports_ansi() -> bool {
-    std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none()
+    std::io::stderr().is_terminal() && !is_no_color_set()
 }

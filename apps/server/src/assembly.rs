@@ -12,6 +12,7 @@ use oracle::{ModelCatalog, OracleConfig, OracleRouter};
 use storage::StorageBundle;
 
 use crate::config::{DaemonConfig, StorageSection};
+use crate::env::process_var;
 use crate::error::Result;
 
 /// Startup diagnostic report produced during component assembly or `o-machine-server config validate`.
@@ -57,7 +58,7 @@ pub fn assemble_oracle(config: &DaemonConfig) -> Result<AssembledOracle> {
 /// Runs startup preflight diagnostics against `config` and the current process environment without
 /// opening sockets or touching disk.
 pub fn run_preflight(config: &DaemonConfig) -> Result<PreflightReport> {
-    run_preflight_with_env(config, |key| std::env::var(key).ok())
+    run_preflight_with_env(config, process_var)
 }
 
 /// Pure testable preflight helper accepting an injectable environment lookup closure.

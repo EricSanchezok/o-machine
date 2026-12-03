@@ -19,8 +19,8 @@ use oracle::{
 };
 use tracing_subscriber::EnvFilter;
 
-use crate::config::env::expand_env_placeholder_with;
 use crate::config::schema::{CONFIG_SCHEMA_VERSION, DaemonConfig};
+use crate::env::{expand_env_placeholder_with, process_var};
 use crate::error::{Result, ServerError};
 
 impl DaemonConfig {
@@ -247,7 +247,7 @@ impl DaemonConfig {
 
     /// Builds [`OracleConfig`] against the live process environment.
     pub fn to_oracle_config(&self, catalog: &ModelCatalog) -> Result<OracleConfig> {
-        self.to_oracle_config_with_env(catalog, |key| std::env::var(key).ok())
+        self.to_oracle_config_with_env(catalog, process_var)
     }
 
     /// Builds [`OracleConfig`] using an injectable environment lookup closure (pure and testable).

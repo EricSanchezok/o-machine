@@ -8,8 +8,10 @@
 use std::io::{IsTerminal as _, stdout};
 
 use comfy_table::presets::{NOTHING, UTF8_FULL_CONDENSED};
-use comfy_table::{Cell, Color, ContentArrangement, Table};
+use comfy_table::{Cell, Color, ColumnConstraint, ContentArrangement, Table};
 use owo_colors::{OwoColorize as _, Rgb};
+
+use crate::env::{EnvVarSpec, EnvVarStatus, is_no_color_set};
 
 const ACCENT_CYAN: Rgb = Rgb(56, 189, 248);
 const ACCENT_TEAL: Rgb = Rgb(45, 212, 191);
@@ -31,7 +33,7 @@ impl ColorMode {
     /// Auto-detects color capability from `stdout` TTY state and the `NO_COLOR` convention.
     #[must_use]
     pub fn detect() -> Self {
-        if stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none() {
+        if stdout().is_terminal() && !is_no_color_set() {
             Self::Enabled
         } else {
             Self::Plain
@@ -125,6 +127,72 @@ pub fn render_kv_table(rows: &[(&str, String)], mode: ColorMode) -> String {
                 table.add_row(vec![Cell::new(format!("{key}:")), Cell::new(value)]);
             }
         }
+    }
+    if let Some(col) = table.column_mut(0) {
+        col.set_constraint(ColumnConstraint::ContentWidth);
+    }
+    table.to_string()
+}
+
+/// Renders the self-documenting environment registry table for `o-machine-server config env`.
+#[must_use]
+pub fn render_env_table(
+    entries: &[(&'static EnvVarSpec, EnvVarStatus)],
+    mode: ColorMode,
+) -> String {
+    let mut table = Table::new();
+    match mode {
+        ColorMode::Enabled => {
+            table
+                .set_content_arrangement(ContentArrangement::DynamicFullWidth)
+                .load_style(UTF8_FULL_CONDENSED.with_rounded_corners());
+            table.set_header(vec![
+                Cell::new("Variable").fg(Color::Rgb {
+                    r: 56,
+                    g: 189,
+                    b: 248,
+                }),
+                Cell::new("Current").fg(Color::Rgb {
+                    r: 52,
+                    g: 211,
+                    b: 153,
+                }),
+                Cell::new("Description").fg(Color::Rgb {
+                    r: 148,
+                    g: 163,
+                    b: 184,
+                }),
+            ]);
+        }
+        ColorMode::Plain => {
+            table
+                .set_content_arrangement(ContentArrangement::Disabled)
+                .load_style(NOTHING);
+            table.set_header(vec!["Variable", "Current", "Description"]);
+        }
+    }
+
+    for (spec, status) in entries {
+        let current = match status {
+            EnvVarStatus::Unset => "<unset>".to_owned(),
+            EnvVarStatus::Set(val) => val.clone(),
+            EnvVarStatus::SetRedacted => "[SET]".to_owned(),
+        };
+        let detail = format!(
+            "{} · {} (default: {})",
+            spec.scope, spec.description, spec.default_hint
+        );
+        table.add_row(vec![
+            Cell::new(spec.name),
+            Cell::new(current),
+            Cell::new(detail),
+        ]);
+    }
+    if let Some(col) = table.column_mut(0) {
+        col.set_constraint(ColumnConstraint::ContentWidth);
+    }
+    if let Some(col) = table.column_mut(1) {
+        col.set_constraint(ColumnConstraint::ContentWidth);
     }
     table.to_string()
 }

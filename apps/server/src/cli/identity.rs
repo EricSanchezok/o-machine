@@ -13,9 +13,9 @@ use kernel::SystemClock;
 use kernel::identity::RecoveryKey;
 use proto::identity::{FieldPatch, IdentityProfilePatch};
 
-use crate::cli::default_data_dir;
 use crate::cli::theme::{ColorMode, success_badge};
 use crate::cli::ui::{print_identity_card, print_recovery_key_banner};
+use crate::env::{OMACHINE_DATA_DIR, OMACHINE_RECOVERY_KEY, default_data_dir, process_var};
 use crate::error::{Result, ServerError};
 use crate::keystore::Keystore;
 use crate::layout::ServerLayout;
@@ -35,7 +35,7 @@ pub enum IdentityCommand {
 #[derive(Debug, Args)]
 pub struct IdentityShowArgs {
     /// Host data directory containing `identity/identity_log.json` and `identity/identity_profile.json`.
-    #[arg(long, env = "OMACHINE_DATA_DIR", default_value_os_t = default_data_dir())]
+    #[arg(long, env = OMACHINE_DATA_DIR, default_value_os_t = default_data_dir())]
     pub data_dir: PathBuf,
 }
 
@@ -43,7 +43,7 @@ pub struct IdentityShowArgs {
 #[derive(Debug, Args)]
 pub struct IdentityUpdateArgs {
     /// Host data directory containing `identity/signing.key` (`0600`).
-    #[arg(long, env = "OMACHINE_DATA_DIR", default_value_os_t = default_data_dir())]
+    #[arg(long, env = OMACHINE_DATA_DIR, default_value_os_t = default_data_dir())]
     pub data_dir: PathBuf,
     /// Set a new human-readable display name.
     #[arg(long, conflicts_with = "clear_name")]
@@ -66,10 +66,10 @@ pub struct IdentityUpdateArgs {
 #[derive(Debug, Args)]
 pub struct IdentityRotateKeyArgs {
     /// Host data directory containing `identity/identity_log.json` and `identity/signing.key`.
-    #[arg(long, env = "OMACHINE_DATA_DIR", default_value_os_t = default_data_dir())]
+    #[arg(long, env = OMACHINE_DATA_DIR, default_value_os_t = default_data_dir())]
     pub data_dir: PathBuf,
     /// Environment variable holding your offline `om-rec-...` Recovery Key.
-    #[arg(long, default_value = "OMACHINE_RECOVERY_KEY")]
+    #[arg(long, default_value = OMACHINE_RECOVERY_KEY)]
     pub recovery_key_env: String,
 }
 
@@ -150,7 +150,7 @@ fn run_update(args: &IdentityUpdateArgs) -> Result<()> {
 }
 
 fn run_rotate_key(args: &IdentityRotateKeyArgs) -> Result<()> {
-    let raw = std::env::var(&args.recovery_key_env).map_err(|_| {
+    let raw = process_var(&args.recovery_key_env).ok_or_else(|| {
         ServerError::InvalidArgument(format!(
             "environment variable '{}' must hold your offline om-rec-... Recovery Key",
             args.recovery_key_env

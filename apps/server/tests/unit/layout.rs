@@ -66,10 +66,17 @@ fn server_layout_partitions_directories_and_enforces_0700_permissions() -> TestR
 }
 
 #[test]
-fn workspace_isolation_rejects_root_or_identity_overlap() {
+fn workspace_isolation_rejects_root_identity_data_or_logs_overlap() {
     let tmp = TempDir::new("overlap");
 
-    for bad_ws in [".", "identity", "identity/nested"] {
+    for bad_ws in [
+        ".",
+        "identity",
+        "identity/nested",
+        "data",
+        "data/sub",
+        "logs",
+    ] {
         let mut cfg = DaemonConfig::default();
         cfg.workspace.dir = PathBuf::from(bad_ws);
         assert!(

@@ -1,10 +1,13 @@
 #!/usr/bin/env node
 // verify-rust-hygiene.mjs — Rust source & test hygiene gate.
-// Enforces two deterministic workspace invariants across `crates/` and `apps/`:
+// Enforces three deterministic workspace invariants across `crates/` and `apps/`:
 // 1. Every `.rs` file must begin with the standard MPL-2.0 file header.
 // 2. Production `{crates,apps}/*/src/**/*.rs` files must never contain inline `#[cfg(test)]`,
 //    `#[test]`, or `#[tokio::test]` blocks (because `[lib] test = false` would silently
 //    leave dead uncompiled test code inside `src/`).
+// 3. Direct `std::env::var*` reads in production `src/` files are restricted strictly to each
+//    executable's single authoritative `apps/*/src/env.rs` registry (plus `crates/oracle`'s
+//    explicit opt-in `discover_providers_from_process_env` helper in `crates/oracle/src/catalog.rs`).
 import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import process from 'node:process';
@@ -16,6 +19,8 @@ const MPL_HEADER_PREFIX =
   '// file, You can obtain one at https://mozilla.org/MPL/2.0/.';
 
 const INLINE_TEST_ATTR_RE = /#\s*\[\s*(?:cfg\s*\(\s*test\s*\)|(?:tokio::)?test\b)/;
+const DIRECT_STD_ENV_RE = /\bstd::env::var(?:_os|s|s_os)?\b/;
+const ALLOWED_STD_ENV_SRC_RE = /^(?:apps\/[^/]+\/src\/env\.rs|crates\/oracle\/src\/catalog\.rs)$/;
 
 async function collectRustFiles(dir, out = []) {
   let entries;
@@ -53,8 +58,15 @@ export async function verifyRustHygiene(repoRoot) {
       errors.push(`${rel}: missing canonical MPL-2.0 license header`);
     }
 
-    if (/^(?:crates|apps)\/[^/]+\/src\//.test(rel) && INLINE_TEST_ATTR_RE.test(normalized)) {
-      errors.push(`${rel}: inline #[cfg(test)] / #[test] forbidden in src/; place tests under <pkg>/tests/`);
+    if (/^(?:crates|apps)\/[^/]+\/src\//.test(rel)) {
+      if (INLINE_TEST_ATTR_RE.test(normalized)) {
+        errors.push(`${rel}: inline #[cfg(test)] / #[test] forbidden in src/; place tests under <pkg>/tests/`);
+      }
+      if (!ALLOWED_STD_ENV_SRC_RE.test(rel) && DIRECT_STD_ENV_RE.test(normalized)) {
+        errors.push(
+          `${rel}: direct std::env::var* forbidden outside apps/*/src/env.rs (route through the app's env registry or pass an injectable lookup closure)`
+        );
+      }
     }
   }
 

@@ -2,14 +2,15 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Library facade for `o-machine-server`, exposing its partitioned [`ServerLayout`], layered
-//! configuration (`config`), unified rolling [`logging`], `0600` cryptographic [`Keystore`],
-//! pure component [`assembly`], embeddable [`ServerDaemon`] lifecycle runtime, and modular
-//! operator [`cli`].
+//! Library facade for `o-machine-server`, exposing its single authoritative environment registry
+//! ([`env`]), partitioned [`ServerLayout`], layered configuration (`config`), unified rolling
+//! [`logging`], `0600` cryptographic [`Keystore`], pure component [`assembly`], embeddable
+//! [`ServerDaemon`] lifecycle runtime, and modular operator [`cli`].
 
 pub mod assembly;
 pub mod cli;
 pub mod config;
+pub mod env;
 pub mod error;
 mod fs_atomic;
 pub mod keystore;
@@ -21,10 +22,12 @@ pub use assembly::{
     AssembledOracle, PreflightReport, assemble_oracle, assemble_storage, run_preflight,
 };
 pub use config::{
-    CONFIG_FILE_NAME, CONFIG_SCHEMA_VERSION, CliConfigOverrides, DaemonConfig, FileLoggingSection,
+    CONFIG_FILE_NAME, CONFIG_SCHEMA_VERSION, CliConfigOverrides, DEFAULT_BIND,
+    DEFAULT_LOG_FILE_PREFIX, DEFAULT_LOG_LEVEL, DEFAULT_MODEL, DaemonConfig, FileLoggingSection,
     KernelSection, LogFormat, LogRotation, LoggingSection, OracleSection, ProviderEntry,
     RouteEntry, ServerSection, StorageSection, WorkspaceSection,
 };
+pub use env::{ENV_SPECS, EnvVarSpec, EnvVarStatus};
 pub use error::{Result, ServerError};
 pub use keystore::{
     IDENTITY_LOG_FILE, IDENTITY_PROFILE_FILE, Keystore, KeystoreLoadOutcome, LoadedIdentity,

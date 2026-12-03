@@ -10,14 +10,12 @@ use std::path::PathBuf;
 
 use clap::Args;
 
-use crate::cli::default_data_dir;
 use crate::cli::ui::{
     print_bootstrap_pairing_banner, print_preflight_warnings, print_recovery_key_banner,
     print_serve_dashboard,
 };
-use crate::config::{
-    CONFIG_FILE_NAME, CliConfigOverrides, DaemonConfig, LogFormat, StorageSection,
-};
+use crate::config::{CliConfigOverrides, DaemonConfig, LogFormat, StorageSection};
+use crate::env::{OMACHINE_CONFIG, OMACHINE_DATA_DIR, default_data_dir};
 use crate::error::{Result, ServerError};
 use crate::layout::ServerLayout;
 use crate::logging::init_daemon_logging;
@@ -25,12 +23,13 @@ use crate::runtime::{BootstrapPairingPolicy, DaemonStartOptions, ServerDaemon};
 
 /// CLI arguments for `o-machine-server serve`.
 #[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ServeArgs {
     /// Host data directory for `identity/`, `data/`, `logs/`, `workspace/`, and default `config.toml`.
-    #[arg(long, env = "OMACHINE_DATA_DIR", default_value_os_t = default_data_dir())]
+    #[arg(long, env = OMACHINE_DATA_DIR, default_value_os_t = default_data_dir())]
     pub data_dir: PathBuf,
     /// Explicit path to `config.toml` (defaults to `<data-dir>/config.toml`).
-    #[arg(long, env = "OMACHINE_CONFIG")]
+    #[arg(long, env = OMACHINE_CONFIG)]
     pub config: Option<PathBuf>,
     /// Override TCP socket bind address (e.g. `"0.0.0.0:8080"`).
     #[arg(long)]
@@ -45,8 +44,11 @@ pub struct ServeArgs {
     #[arg(long)]
     pub log_format: Option<String>,
     /// Enable rolling file logs under `<data-dir>/logs/` for this run.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "no_log_file")]
     pub log_file: bool,
+    /// Disable rolling file logs for this run (overrides `config.toml` and env).
+    #[arg(long, conflicts_with = "log_file")]
+    pub no_log_file: bool,
     /// Always mint and print an initial admin single-use pairing QR code on startup.
     #[arg(long, conflicts_with = "no_bootstrap_pair")]
     pub bootstrap_pair: bool,
@@ -68,7 +70,15 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         .map(LogFormat::parse)
         .transpose()
         .map_err(ServerError::InvalidArgument)?;
-    let default_cfg_path = args.data_dir.join(CONFIG_FILE_NAME);
+    let log_file_enabled = if args.log_file {
+        Some(true)
+    } else if args.no_log_file {
+        Some(false)
+    } else {
+        None
+    };
+
+    let default_cfg_path = ServerLayout::new(&args.data_dir).default_config_path();
     let config = DaemonConfig::load_resolved(
         args.config.as_deref(),
         &default_cfg_path,
@@ -77,7 +87,7 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
             storage,
             workspace_dir: args.workspace,
             log_format,
-            log_file_enabled: args.log_file.then_some(true),
+            log_file_enabled,
         },
     )?;
 

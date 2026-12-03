@@ -12,8 +12,6 @@ pub mod theme;
 pub mod ui;
 mod wizard;
 
-use std::path::PathBuf;
-
 use clap::{Parser, Subcommand};
 
 use crate::cli::config::{ConfigCommand, run_config};
@@ -43,7 +41,7 @@ pub enum Command {
     Init(InitArgs),
     /// Run the headless O-Machine HTTP/WebSocket daemon until `SIGINT` or `SIGTERM`.
     Serve(ServeArgs),
-    /// Validate or inspect the effective layered `config.toml` (`validate`, `show`).
+    /// Validate, inspect effective layered `config.toml`, or list environment variables (`validate`, `show`, `env`).
     Config {
         /// Configuration action to execute.
         #[command(subcommand)]
@@ -80,13 +78,4 @@ pub async fn dispatch(cmd: Command) -> Result<()> {
             run_identity(command)
         }
     }
-}
-
-/// Default host data directory (`$HOME/.o-machine`, or `.o-machine` when `$HOME` is unset).
-#[must_use]
-pub fn default_data_dir() -> PathBuf {
-    std::env::var_os("HOME").map_or_else(
-        || PathBuf::from(".o-machine"),
-        |home| PathBuf::from(home).join(".o-machine"),
-    )
 }

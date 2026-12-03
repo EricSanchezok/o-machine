@@ -20,6 +20,14 @@ use crate::layout::WORKSPACE_DIR_NAME;
 
 /// Supported `config.toml` schema version.
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
+/// Canonical default TCP bind address (`[server].bind`).
+pub const DEFAULT_BIND: &str = "127.0.0.1:8080";
+/// Canonical default primary model route/ID (`[kernel].default_model`).
+pub const DEFAULT_MODEL: &str = "default";
+/// Canonical default diagnostic log filter (`[logging].level`).
+pub const DEFAULT_LOG_LEVEL: &str = "info";
+/// Canonical default rolling log filename prefix (`[logging.file].file_prefix`).
+pub const DEFAULT_LOG_FILE_PREFIX: &str = "o-machine-server";
 
 /// Top-level `o-machine-server` configuration resolved from `Default < config.toml < OMACHINE_* env < CLI flags`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -385,7 +393,7 @@ const fn default_schema_version() -> u32 {
 }
 
 fn default_bind() -> String {
-    "127.0.0.1:8080".to_owned()
+    DEFAULT_BIND.to_owned()
 }
 
 fn default_workspace_dir() -> PathBuf {
@@ -393,11 +401,11 @@ fn default_workspace_dir() -> PathBuf {
 }
 
 fn default_log_level() -> String {
-    "info".to_owned()
+    DEFAULT_LOG_LEVEL.to_owned()
 }
 
 fn default_log_file_prefix() -> String {
-    "o-machine-server".to_owned()
+    DEFAULT_LOG_FILE_PREFIX.to_owned()
 }
 
 const fn default_log_max_files() -> usize {
@@ -405,7 +413,7 @@ const fn default_log_max_files() -> usize {
 }
 
 fn default_model_name() -> String {
-    "default".to_owned()
+    DEFAULT_MODEL.to_owned()
 }
 
 const fn default_ping_secs() -> u64 {

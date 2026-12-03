@@ -3,62 +3,72 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! `o-machine-server init` subcommand unifying deterministic non-interactive automation
-//! (`flags` / `config.toml`) and the interactive streaming setup wizard (`cli::wizard`).
+//! (`flags` / `OMACHINE_*` env / `config.toml`) and the interactive streaming setup wizard
+//! (`cli::wizard`).
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use clap::Args;
 use kernel::SystemClock;
 use kernel::identity::RecoveryKey;
 use proto::MachineId;
 
-use crate::cli::default_data_dir;
 use crate::cli::theme::{ColorMode, render_kv_table, success_badge};
 use crate::cli::ui::{is_interactive_tty, print_recovery_key_banner};
 use crate::cli::wizard::run_interactive_init;
-use crate::config::{CONFIG_FILE_NAME, DaemonConfig, LogFormat, StorageSection};
+use crate::config::{DaemonConfig, LogFormat, StorageSection};
+use crate::env::{
+    OMACHINE_CONFIG, OMACHINE_DATA_DIR, apply_env_overrides_from, apply_process_env_overrides,
+    default_data_dir,
+};
 use crate::error::{Result, ServerError};
 use crate::keystore::Keystore;
-use crate::layout::{ServerLayout, WORKSPACE_DIR_NAME};
+use crate::layout::ServerLayout;
 
 /// Execution mode for `o-machine-server init`, preserving clean coexistence between headless
 /// automation (Docker / systemd / CI) and interactive SSH onboarding wizards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnboardingMode {
-    /// Deterministic flag/default execution with zero terminal prompts.
+    /// Deterministic flag/env/default execution with zero terminal prompts.
     NonInteractive,
     /// Interactive `cliclack` streaming wizard populating [`InitParams`] before calling [`execute_init`].
     Interactive,
 }
 
 /// CLI arguments for `o-machine-server init`.
+///
+/// Config-level flags use `Option<T>` so `DaemonConfig::default()` + `OMACHINE_*` environment
+/// overrides remain the single source of truth for defaults and explicit flag detection is exact.
 #[derive(Debug, Args)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct InitArgs {
     /// Host data directory for `identity/`, `data/`, `logs/`, `workspace/`, and starter `config.toml`.
-    #[arg(long, env = "OMACHINE_DATA_DIR", default_value_os_t = default_data_dir())]
+    #[arg(long, env = OMACHINE_DATA_DIR, default_value_os_t = default_data_dir())]
     pub data_dir: PathBuf,
     /// Optional explicit output path for starter `config.toml` (defaults to `<data-dir>/config.toml`).
-    #[arg(long, env = "OMACHINE_CONFIG")]
+    #[arg(long, env = OMACHINE_CONFIG)]
     pub config: Option<PathBuf>,
-    /// TCP bind address written into starter `config.toml`.
-    #[arg(long, default_value = "127.0.0.1:8080")]
-    pub bind: String,
-    /// Persistence backend written into `[storage]` (currently available: `in_memory`).
-    #[arg(long, default_value = "in_memory")]
-    pub storage: String,
-    /// Isolated cloud agent workspace path (relative to `<data-dir>` or absolute).
-    #[arg(long, default_value = WORKSPACE_DIR_NAME)]
-    pub workspace: PathBuf,
-    /// Diagnostic log format (`pretty`, `compact`, or `json`).
-    #[arg(long, default_value = "pretty")]
-    pub log_format: String,
-    /// Enable non-blocking daily rolling file logs under `<data-dir>/logs/`.
+    /// Override TCP bind address written into starter `config.toml`.
     #[arg(long)]
+    pub bind: Option<String>,
+    /// Override persistence backend written into `[storage]` (currently available: `in_memory`).
+    #[arg(long)]
+    pub storage: Option<String>,
+    /// Override isolated cloud agent workspace path (relative to `<data-dir>` or absolute).
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+    /// Override diagnostic log format (`pretty`, `compact`, or `json`).
+    #[arg(long)]
+    pub log_format: Option<String>,
+    /// Enable non-blocking daily rolling file logs under `<data-dir>/logs/`.
+    #[arg(long, conflicts_with = "no_log_file")]
     pub log_file: bool,
-    /// Initial primary model alias/ID written into `[kernel].default_model`.
-    #[arg(long, default_value = "default")]
-    pub default_model: String,
+    /// Explicitly disable rolling file logs (overrides `OMACHINE_LOG_FILE_ENABLED=true`).
+    #[arg(long, conflicts_with = "log_file")]
+    pub no_log_file: bool,
+    /// Override initial primary model alias/ID written into `[kernel].default_model`.
+    #[arg(long)]
+    pub default_model: Option<String>,
     /// Optional human-readable display name stored in `identity/identity_profile.json`.
     #[arg(long)]
     pub name: Option<String>,
@@ -68,7 +78,7 @@ pub struct InitArgs {
     /// Advertised HTTP(S) endpoints stored in `identity/identity_profile.json` and starter `config.toml`.
     #[arg(long = "endpoint")]
     pub endpoints: Vec<String>,
-    /// Run strictly non-interactively using flags and defaults (suitable for Docker/systemd/CI).
+    /// Run strictly non-interactively using flags, env vars, and defaults (suitable for Docker/systemd/CI).
     #[arg(long, conflicts_with = "interactive")]
     pub non_interactive: bool,
     /// Launch the interactive streaming SSH onboarding wizard.
@@ -80,7 +90,7 @@ pub struct InitArgs {
 }
 
 impl InitArgs {
-    /// Returns `true` when explicit non-default automation flags were passed by the caller.
+    /// Returns `true` when any explicit automation override flag was supplied on the command line.
     #[must_use]
     pub fn has_explicit_automation_flags(&self) -> bool {
         self.name.is_some()
@@ -88,11 +98,12 @@ impl InitArgs {
             || !self.endpoints.is_empty()
             || self.force
             || self.log_file
-            || self.bind != "127.0.0.1:8080"
-            || self.storage != "in_memory"
-            || self.workspace != Path::new(WORKSPACE_DIR_NAME)
-            || self.log_format != "pretty"
-            || self.default_model != "default"
+            || self.no_log_file
+            || self.bind.is_some()
+            || self.storage.is_some()
+            || self.workspace.is_some()
+            || self.log_format.is_some()
+            || self.default_model.is_some()
     }
 }
 
@@ -104,24 +115,12 @@ pub struct InitParams {
     pub data_dir: PathBuf,
     /// Output path for starter `config.toml`.
     pub config_path: PathBuf,
-    /// TCP bind address.
-    pub bind: String,
-    /// Persistence backend selection.
-    pub storage: StorageSection,
-    /// Sandboxed cloud agent workspace directory.
-    pub workspace_dir: PathBuf,
-    /// Diagnostic log output format.
-    pub log_format: LogFormat,
-    /// Whether daily rolling file logs are enabled.
-    pub log_file_enabled: bool,
-    /// Initial `[kernel].default_model`.
-    pub default_model: String,
+    /// Fully assembled starter [`DaemonConfig`] (defaults + `OMACHINE_*` env + CLI/wizard choices).
+    pub config: DaemonConfig,
     /// Initial display name in `identity/identity_profile.json`.
     pub display_name: Option<String>,
     /// Initial handle/alias in `identity/identity_profile.json`.
     pub handle: Option<String>,
-    /// Initial advertised HTTP(S) endpoints.
-    pub endpoints: Vec<String>,
     /// Overwrite existing keystore and `config.toml` when `true`.
     pub force: bool,
 }
@@ -168,35 +167,37 @@ pub fn resolve_onboarding_mode(
     }
 }
 
-/// Validates parameters & layout isolation, creates partitioned `0700` directories, initializes
+/// Builds the starter [`DaemonConfig`] for `init` by layering `Default < OMACHINE_* env < InitArgs`.
+pub fn build_init_config_with_env(
+    args: &InitArgs,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<DaemonConfig> {
+    let mut cfg = DaemonConfig::default();
+    apply_env_overrides_from(&mut cfg, lookup)?;
+    apply_init_args_overrides(&mut cfg, args)?;
+    Ok(cfg)
+}
+
+/// Validates starter config & layout isolation, creates partitioned `0700` directories, initializes
 /// the `0600` `identity/` [`Keystore`], and atomically writes starter `config.toml`.
 pub fn execute_init(params: InitParams, now_ms: i64) -> Result<InitResult> {
-    let mut starter = DaemonConfig::default();
-    starter.server.bind = params.bind;
-    starter
-        .server
-        .advertised_endpoints
-        .clone_from(&params.endpoints);
-    starter.storage = params.storage;
-    starter.workspace.dir = params.workspace_dir;
-    starter.logging.format = params.log_format;
-    starter.logging.file.enabled = params.log_file_enabled;
-    starter.kernel.default_model = params.default_model;
-    starter.validate()?;
+    params.config.validate()?;
 
-    let layout = ServerLayout::from_config(&params.data_dir, &starter)?;
-    layout.ensure_directories(starter.logging.file.enabled)?;
+    let layout = ServerLayout::from_config(&params.data_dir, &params.config)?;
+    layout.ensure_directories(params.config.logging.file.enabled)?;
 
     let keystore = Keystore::from_layout(&layout);
     let (loaded, recovery_key) = keystore.init(
         now_ms,
         params.display_name,
         params.handle,
-        params.endpoints,
+        params.config.server.advertised_endpoints.clone(),
         params.force,
     )?;
 
-    let config_written = starter.write_starter_atomic(&params.config_path, params.force)?;
+    let config_written = params
+        .config
+        .write_starter_atomic(&params.config_path, params.force)?;
     Ok(InitResult {
         machine_id: loaded.log.machine_id,
         layout,
@@ -207,6 +208,10 @@ pub fn execute_init(params: InitParams, now_ms: i64) -> Result<InitResult> {
 }
 
 pub(super) fn run_init(args: InitArgs) -> Result<()> {
+    let mut base_config = DaemonConfig::default();
+    apply_process_env_overrides(&mut base_config)?;
+    apply_init_args_overrides(&mut base_config, &args)?;
+
     let explicit = if args.non_interactive {
         Some(OnboardingMode::NonInteractive)
     } else if args.interactive {
@@ -220,28 +225,19 @@ pub(super) fn run_init(args: InitArgs) -> Result<()> {
         is_interactive_tty(),
     )?;
     if mode == OnboardingMode::Interactive {
-        return run_interactive_init(&args);
+        return run_interactive_init(&args, base_config);
     }
 
-    let storage =
-        StorageSection::from_backend_name(&args.storage).map_err(ServerError::InvalidArgument)?;
-    let log_format = LogFormat::parse(&args.log_format).map_err(ServerError::InvalidArgument)?;
     let config_path = args
         .config
-        .unwrap_or_else(|| args.data_dir.join(CONFIG_FILE_NAME));
+        .unwrap_or_else(|| ServerLayout::new(&args.data_dir).default_config_path());
 
     let params = InitParams {
         data_dir: args.data_dir,
         config_path,
-        bind: args.bind,
-        storage,
-        workspace_dir: args.workspace,
-        log_format,
-        log_file_enabled: args.log_file,
-        default_model: args.default_model,
+        config: base_config,
         display_name: args.name,
         handle: args.handle,
-        endpoints: args.endpoints,
         force: args.force,
     };
 
@@ -273,5 +269,33 @@ pub(super) fn run_init(args: InitArgs) -> Result<()> {
     println!("{}", success_badge("Initialized O-Machine server.", color));
     println!("{}", render_kv_table(&rows, color));
     print_recovery_key_banner(&result.recovery_key);
+    Ok(())
+}
+
+fn apply_init_args_overrides(cfg: &mut DaemonConfig, args: &InitArgs) -> Result<()> {
+    if let Some(bind) = &args.bind {
+        cfg.server.bind.clone_from(bind);
+    }
+    if let Some(storage) = &args.storage {
+        cfg.storage =
+            StorageSection::from_backend_name(storage).map_err(ServerError::InvalidArgument)?;
+    }
+    if let Some(workspace) = &args.workspace {
+        cfg.workspace.dir.clone_from(workspace);
+    }
+    if let Some(log_format) = &args.log_format {
+        cfg.logging.format = LogFormat::parse(log_format).map_err(ServerError::InvalidArgument)?;
+    }
+    if args.log_file {
+        cfg.logging.file.enabled = true;
+    } else if args.no_log_file {
+        cfg.logging.file.enabled = false;
+    }
+    if let Some(model) = &args.default_model {
+        cfg.kernel.default_model.clone_from(model);
+    }
+    if !args.endpoints.is_empty() {
+        cfg.server.advertised_endpoints.clone_from(&args.endpoints);
+    }
     Ok(())
 }

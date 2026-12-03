@@ -7,11 +7,15 @@ use std::path::PathBuf;
 
 use o_machine_server::ServerError;
 use o_machine_server::assembly::run_preflight_with_env;
+use o_machine_server::cli::init::{InitArgs, build_init_config_with_env};
 use o_machine_server::config::{
-    CliConfigOverrides, DaemonConfig, ENV_ADVERTISED_ENDPOINTS, ENV_BIND, ENV_BOT_MODEL,
-    ENV_DEFAULT_MODEL, ENV_DISCOVER_FROM_ENV, ENV_LOG, ENV_LOG_FILE_ENABLED, ENV_LOG_FORMAT,
-    ENV_STORAGE_BACKEND, ENV_UTILITY_MODEL, ENV_WORKSPACE_DIR, LogFormat, LogRotation,
-    ProviderEntry, StorageSection, expand_env_placeholder_with,
+    CliConfigOverrides, DaemonConfig, LogFormat, LogRotation, ProviderEntry, StorageSection,
+};
+use o_machine_server::env::{
+    ENV_SPECS, EnvVarStatus, OMACHINE_ADVERTISED_ENDPOINTS, OMACHINE_BIND, OMACHINE_BOT_MODEL,
+    OMACHINE_DEFAULT_MODEL, OMACHINE_DISCOVER_FROM_ENV, OMACHINE_LOG, OMACHINE_LOG_FILE_ENABLED,
+    OMACHINE_LOG_FORMAT, OMACHINE_RECOVERY_KEY, OMACHINE_STORAGE_BACKEND, OMACHINE_UTILITY_MODEL,
+    OMACHINE_WORKSPACE_DIR, RUST_LOG, env_status_snapshot_from, expand_env_placeholder_with,
 };
 use oracle::{ModelCatalog, WireProtocol};
 
@@ -234,20 +238,21 @@ api_key = "${ANTHROPIC_API_KEY}"
     )?;
 
     let env_map = BTreeMap::from([
-        (ENV_BIND, "0.0.0.0:8111"),
+        (OMACHINE_BIND, "0.0.0.0:8111"),
         (
-            ENV_ADVERTISED_ENDPOINTS,
+            OMACHINE_ADVERTISED_ENDPOINTS,
             "https://om.eric.dev, http://100.64.0.2:8111",
         ),
-        (ENV_STORAGE_BACKEND, "in_memory"),
-        (ENV_WORKSPACE_DIR, "env-workspace"),
-        (ENV_LOG, "debug"),
-        (ENV_LOG_FORMAT, "json"),
-        (ENV_LOG_FILE_ENABLED, "true"),
-        (ENV_DEFAULT_MODEL, "from-env"),
-        (ENV_BOT_MODEL, ""),
-        (ENV_UTILITY_MODEL, "util-env"),
-        (ENV_DISCOVER_FROM_ENV, "false"),
+        (OMACHINE_STORAGE_BACKEND, "in_memory"),
+        (OMACHINE_WORKSPACE_DIR, "env-workspace"),
+        (OMACHINE_LOG, "warn"),
+        (RUST_LOG, "debug"), // RUST_LOG overrides OMACHINE_LOG cleanly!
+        (OMACHINE_LOG_FORMAT, "json"),
+        (OMACHINE_LOG_FILE_ENABLED, "true"),
+        (OMACHINE_DEFAULT_MODEL, "from-env"),
+        (OMACHINE_BOT_MODEL, ""),
+        (OMACHINE_UTILITY_MODEL, "util-env"),
+        (OMACHINE_DISCOVER_FROM_ENV, "false"),
     ]);
     let resolved = DaemonConfig::resolve_with_env(
         base,
@@ -298,5 +303,55 @@ api_key = "${ANTHROPIC_API_KEY}"
         expand_env_placeholder_with("${PRESENT}", |k| (k == "PRESENT").then(|| "ok".to_owned()))?,
         "ok"
     );
+    Ok(())
+}
+
+#[test]
+fn init_inherits_omachine_env_and_registry_redacts_sensitive_vars() -> TestResult {
+    let args = InitArgs {
+        data_dir: PathBuf::from("/tmp/example"),
+        config: None,
+        bind: None,
+        storage: None,
+        workspace: None,
+        log_format: None,
+        log_file: false,
+        no_log_file: false,
+        default_model: None,
+        name: None,
+        handle: None,
+        endpoints: Vec::new(),
+        non_interactive: true,
+        interactive: false,
+        force: false,
+    };
+    assert!(!args.has_explicit_automation_flags());
+
+    let env_map = BTreeMap::from([
+        (OMACHINE_BIND, "0.0.0.0:9095"),
+        (OMACHINE_LOG_FORMAT, "json"),
+        (OMACHINE_LOG_FILE_ENABLED, "true"),
+        (OMACHINE_DEFAULT_MODEL, "smart"),
+        (OMACHINE_RECOVERY_KEY, "om-rec-secret-should-never-appear"),
+    ]);
+    let cfg = build_init_config_with_env(&args, |k| env_map.get(k).map(|v| (*v).to_owned()))?;
+    assert_eq!(cfg.server.bind, "0.0.0.0:9095");
+    assert_eq!(cfg.logging.format, LogFormat::Json);
+    assert!(cfg.logging.file.enabled);
+    assert_eq!(cfg.kernel.default_model, "smart");
+
+    // Registry snapshot must mask sensitive env vars while displaying normal ones cleanly.
+    let snap = env_status_snapshot_from(|k| env_map.get(k).map(|v| (*v).to_owned()));
+    assert_eq!(snap.len(), ENV_SPECS.len());
+    let rec_entry = snap
+        .iter()
+        .find(|(spec, _)| spec.name == OMACHINE_RECOVERY_KEY)
+        .ok_or("missing recovery key spec")?;
+    assert_eq!(rec_entry.1, EnvVarStatus::SetRedacted);
+    let bind_entry = snap
+        .iter()
+        .find(|(spec, _)| spec.name == OMACHINE_BIND)
+        .ok_or("missing bind spec")?;
+    assert_eq!(bind_entry.1, EnvVarStatus::Set("0.0.0.0:9095".to_owned()));
     Ok(())
 }

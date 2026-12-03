@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use o_machine_server::cli::init::{InitParams, execute_init};
 use o_machine_server::cli::ui::render_terminal_qr;
 use o_machine_server::{
-    CONFIG_FILE_NAME, DaemonConfig, IDENTITY_PROFILE_FILE, Keystore, LogFormat, ServerLayout,
-    StorageSection, WORKSPACE_DIR_NAME,
+    DaemonConfig, IDENTITY_PROFILE_FILE, Keystore, LogFormat, ServerLayout, StorageSection,
+    WORKSPACE_DIR_NAME,
 };
 use proto::identity::{FieldPatch, IdentityProfilePatch};
 
@@ -96,20 +96,23 @@ fn keystore_load_public_rejects_tampered_profile_and_offline_update_resigns() ->
 #[test]
 fn execute_init_creates_partitioned_layout_and_starter_config() -> TestResult {
     let tmp = TempDir::new("init");
-    let config_path = tmp.0.join(CONFIG_FILE_NAME);
+    let config_path = ServerLayout::new(&tmp.0).default_config_path();
+    let mut cfg = DaemonConfig::default();
+    "127.0.0.1:8088".clone_into(&mut cfg.server.bind);
+    cfg.server.advertised_endpoints = vec!["http://127.0.0.1:8088".to_owned()];
+    cfg.storage = StorageSection::InMemory {};
+    cfg.workspace.dir = PathBuf::from(WORKSPACE_DIR_NAME);
+    cfg.logging.format = LogFormat::Json;
+    cfg.logging.file.enabled = true;
+    "smart".clone_into(&mut cfg.kernel.default_model);
+
     let init = execute_init(
         InitParams {
             data_dir: tmp.0.clone(),
             config_path: config_path.clone(),
-            bind: "127.0.0.1:8088".to_owned(),
-            storage: StorageSection::InMemory {},
-            workspace_dir: PathBuf::from(WORKSPACE_DIR_NAME),
-            log_format: LogFormat::Json,
-            log_file_enabled: true,
-            default_model: "smart".to_owned(),
+            config: cfg,
             display_name: Some("Eric's Core".to_owned()),
             handle: Some("eric.dev".to_owned()),
-            endpoints: vec!["http://127.0.0.1:8088".to_owned()],
             force: false,
         },
         1_700_000_000_000,

@@ -12,27 +12,21 @@
 //! - **Live runtime overrides** applied through Control Plane (`config.patch`, `slot.put`) take
 //!   effect immediately in `Kernel::LiveConfig` without mutating `config.toml`.
 
-pub mod env;
 pub mod schema;
 pub mod validate;
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::config::env::{apply_env_overrides_from, apply_process_env_overrides};
 use crate::config::schema::redacted_secret_label;
+use crate::env::{apply_env_overrides_from, apply_process_env_overrides};
 use crate::error::{Result, ServerError};
 use crate::fs_atomic::write_bytes_atomic;
 
-pub use env::{
-    ENV_ADVERTISED_ENDPOINTS, ENV_BIND, ENV_BOT_MODEL, ENV_DEFAULT_MODEL, ENV_DISCOVER_FROM_ENV,
-    ENV_LOG, ENV_LOG_FILE_ENABLED, ENV_LOG_FORMAT, ENV_STORAGE_BACKEND, ENV_UTILITY_MODEL,
-    ENV_WORKSPACE_DIR, expand_env_placeholder, expand_env_placeholder_with,
-};
 pub use schema::{
-    CONFIG_SCHEMA_VERSION, DaemonConfig, FileLoggingSection, KernelSection, LogFormat, LogRotation,
-    LoggingSection, OracleSection, ProviderEntry, RouteEntry, ServerSection, StorageSection,
-    WorkspaceSection,
+    CONFIG_SCHEMA_VERSION, DEFAULT_BIND, DEFAULT_LOG_FILE_PREFIX, DEFAULT_LOG_LEVEL, DEFAULT_MODEL,
+    DaemonConfig, FileLoggingSection, KernelSection, LogFormat, LogRotation, LoggingSection,
+    OracleSection, ProviderEntry, RouteEntry, ServerSection, StorageSection, WorkspaceSection,
 };
 
 /// Default configuration filename inside `<data-dir>`.
