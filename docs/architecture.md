@@ -24,7 +24,7 @@ o-machine/
 │   ├── kernel/             # Pure microkernel (store/telemetry/oracle <- capability <- runtime <- bot <- gateway <- foreground)
 │   ├── storage/            # Persistence backends gated by Cargo features (in_memory/, sqlite/, fs/, postgres/, s3/)
 │   ├── oracle/             # Multi-vendor LLM routing, SSE streaming assembly, and deterministic failover
-│   └── gateway/            # Three-plane network transport adapter (WebSocket, raw BlobData HTTP streams)
+│   └── gateway/            # Three-plane HTTP/WS server, reusable client SDK, and extensible WireCodec
 ├── extensions/             # First-party pluggable extensions and standard capability packs
 │   ├── memory/             # ContextHook extensions (long-term recall, knowledge extraction)
 │   ├── scheduler/          # Persistent cron & reminder component (schedule capabilities + StateStore)
@@ -78,6 +78,7 @@ flowchart LR
 - **`StaticSlot` & `ContextHook` (`kernel::runtime`)**: Quota-bounded hot-reloadable static (`Zone 0C` / `Zone B0D`) and fault-isolated per-turn dynamic (`Zone 3A` via `DynamicInjector`) context extension seams that physically cannot mutate `Zone 0..2` history or capabilities.
 - **`Oracle` (`kernel::oracle`)**: Pluggable multi-vendor LLM routing, streaming protocol adaptation, and multimodal fallback seam (`default_model` for Foreground inference & compaction + optional `bot_model` for Bot execution & compaction + optional `utility_model` for Bot `status_note` distillation and lightweight extension chores).
 - **`EventStore` / `BotStore` / `StateStore` / `BlobStore` / `Telemetry` / `Clock` (`kernel::store`, `kernel::telemetry`, `kernel::Clock`)**: Pluggable persistence, dual-tier observability, and monotonic wall-clock boundaries.
+- **`WireCodec` (`gateway::codec`)**: Symmetric transport framing seam (`JsonCodec`, `GzipJsonCodec`, and future custom compression or AEAD encryption) shared by `GatewayServer` and `GatewayClient` without altering `proto` or `kernel`.
 
 ## Conventions
 

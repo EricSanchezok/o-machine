@@ -15,7 +15,7 @@ use proto::wire::{
     CapabilityInbound, CapabilityOutbound, ClientFrame, ControlRequest, ControlResponse,
     ServerFrame, StreamFrame,
 };
-use proto::{BlobId, SourceId};
+use proto::{BlobId, Bytes, SourceId};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -34,7 +34,7 @@ use crate::runtime::{
     validate_non_empty_parts,
 };
 use crate::store::{
-    AppendOutcome, BlobStore, EventStore, NewEvent, StateStore, Timeline, pin_event_blobs,
+    AppendOutcome, BlobMeta, BlobStore, EventStore, NewEvent, StateStore, Timeline, pin_event_blobs,
 };
 use crate::telemetry::{RuntimeMetrics, Telemetry};
 
@@ -662,26 +662,44 @@ impl Gateway {
         }
     }
 
-    /// Uploads a raw binary asset over the Control Plane into [`BlobStore`] (ephemeral until pinned).
-    pub async fn upload_blob(&self, token: &str, data: BlobData) -> Result<BlobId> {
+    fn require_blob_permission(&self, token: &str) -> Result<TokenPolicy> {
         let policy = self.authenticate(token)?;
         if !policy.allow_control && !policy.allow_data && !policy.allow_capability {
             return Err(KernelError::Unauthorized(
-                "token has no plane permissions for blob upload".to_owned(),
+                "token has no plane permissions for blob access".to_owned(),
             ));
         }
+        Ok(policy)
+    }
+
+    /// Uploads a raw binary asset over the Control Plane into [`BlobStore`] (ephemeral until pinned).
+    pub async fn upload_blob(&self, token: &str, data: BlobData) -> Result<BlobId> {
+        let _ = self.require_blob_permission(token)?;
         self.blobs.put(data).await
+    }
+
+    /// Inspects binary asset metadata over the Control Plane without loading payload bytes into RAM.
+    pub async fn head_blob(&self, token: &str, id: &BlobId) -> Result<BlobMeta> {
+        let _ = self.require_blob_permission(token)?;
+        self.blobs.head(id).await
     }
 
     /// Downloads a binary asset over the Control Plane by [`BlobId`].
     pub async fn download_blob(&self, token: &str, id: &BlobId) -> Result<BlobData> {
-        let policy = self.authenticate(token)?;
-        if !policy.allow_control && !policy.allow_data && !policy.allow_capability {
-            return Err(KernelError::Unauthorized(
-                "token has no plane permissions for blob download".to_owned(),
-            ));
-        }
+        let _ = self.require_blob_permission(token)?;
         self.blobs.get(id).await
+    }
+
+    /// Reads up to `limit` bytes starting at `offset` over the Control Plane without loading the full blob into RAM.
+    pub async fn download_blob_range(
+        &self,
+        token: &str,
+        id: &BlobId,
+        offset: u64,
+        limit: usize,
+    ) -> Result<Bytes> {
+        let _ = self.require_blob_permission(token)?;
+        self.blobs.get_range(id, offset, limit).await
     }
 
     /// Executes an authenticated Control Plane structured RPC request.

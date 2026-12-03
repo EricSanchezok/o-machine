@@ -1,0 +1,121 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Machine-actionable transport, authentication, codec, and framing errors shared by
+//! `gateway::server` and `gateway::client`.
+
+use thiserror::Error;
+
+/// Standard result alias across `crates/gateway`.
+pub type Result<T> = std::result::Result<T, GatewayError>;
+
+/// Structured transport and protocol failure modes for O-Machine's three-plane gateway.
+#[derive(Debug, Error)]
+pub enum GatewayError {
+    /// Missing or invalid bearer token (`HTTP 401`).
+    #[error("unauthorized: {0}")]
+    Unauthorized(String),
+
+    /// Authenticated token lacks permission for the requested plane or operation (`HTTP 403`).
+    #[error("forbidden: {0}")]
+    Forbidden(String),
+
+    /// Malformed URL, header, query parameter, or protocol argument (`HTTP 400`).
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+
+    /// Requested blob or endpoint resource was not found (`HTTP 404`).
+    #[error("not found: {0}")]
+    NotFound(String),
+
+    /// Byte range header cannot be satisfied for the target blob (`HTTP 416`).
+    #[error("range not satisfiable (total size {total_bytes} bytes)")]
+    RangeNotSatisfiable {
+        /// Authoritative byte length of the target blob.
+        total_bytes: u64,
+    },
+
+    /// Encoded or decoded WebSocket frame exceeded configured safety ceiling (`WS 1009`).
+    #[error("frame exceeds maximum allowed size ({max_bytes} bytes)")]
+    FrameTooLarge {
+        /// Configured byte ceiling.
+        max_bytes: usize,
+    },
+
+    /// Binary upload exceeded configured body limit (`HTTP 413`).
+    #[error("payload exceeds maximum allowed size ({max_bytes} bytes)")]
+    PayloadTooLarge {
+        /// Configured byte ceiling.
+        max_bytes: usize,
+    },
+
+    /// Wire codec serialization, compression, or decompression failure (`WS 1007`).
+    #[error("wire codec error: {0}")]
+    Codec(String),
+
+    /// Upstream HTTP endpoint returned an unexpected status code or transport error.
+    #[error("http error ({status}): {message}")]
+    Http {
+        /// HTTP status code (`0` when transport failed before receiving a status).
+        status: u16,
+        /// Diagnostic detail.
+        message: String,
+    },
+
+    /// WebSocket handshake, framing, or underlying socket transport failure.
+    #[error("websocket error: {0}")]
+    WebSocket(String),
+
+    /// Operation, heartbeat pong, registration handshake, or frame write timed out.
+    #[error("timeout: {0}")]
+    Timeout(String),
+
+    /// Connection or resilient client was cleanly closed.
+    #[error("connection closed: {0}")]
+    Closed(String),
+
+    /// Underlying OS socket I/O error.
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+impl GatewayError {
+    /// Stable `snake_case` error code suitable for telemetry and client branching.
+    #[inline]
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::Unauthorized(_) => "unauthorized",
+            Self::Forbidden(_) => "forbidden",
+            Self::InvalidArgument(_) => "invalid_argument",
+            Self::NotFound(_) => "not_found",
+            Self::RangeNotSatisfiable { .. } => "range_not_satisfiable",
+            Self::FrameTooLarge { .. } => "frame_too_large",
+            Self::PayloadTooLarge { .. } => "payload_too_large",
+            Self::Codec(_) => "codec_error",
+            Self::Http { .. } => "http_error",
+            Self::WebSocket(_) => "websocket_error",
+            Self::Timeout(_) => "timeout",
+            Self::Closed(_) => "closed",
+            Self::Io(_) => "io_error",
+        }
+    }
+
+    /// Returns `true` when reconnecting or retrying with backoff may succeed.
+    #[inline]
+    pub const fn is_retryable(&self) -> bool {
+        match self {
+            Self::WebSocket(_) | Self::Timeout(_) | Self::Io(_) => true,
+            Self::Http { status, .. } => *status == 0 || *status == 429 || *status >= 500,
+            Self::Unauthorized(_)
+            | Self::Forbidden(_)
+            | Self::InvalidArgument(_)
+            | Self::NotFound(_)
+            | Self::RangeNotSatisfiable { .. }
+            | Self::FrameTooLarge { .. }
+            | Self::PayloadTooLarge { .. }
+            | Self::Codec(_)
+            | Self::Closed(_) => false,
+        }
+    }
+}

@@ -1,0 +1,303 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Real loopback TCP/HTTP/WS harness wiring [`GatewayServer`], [`Kernel`], [`InMemoryStorage`],
+//! and a deterministic scripted [`Oracle`].
+
+use std::collections::VecDeque;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use gateway::{GatewayClient, GatewayClientConfig, GatewayServer, GatewayServerConfig};
+use kernel::gateway::TokenPolicy;
+use kernel::oracle::{FinishReason, InferDelta, InferOutcome, InferRequest, ModelSpec, Oracle};
+use kernel::store::BlobStore;
+use kernel::telemetry::Usage;
+use kernel::{CancelToken, Kernel, KernelConfig};
+use proto::capability::CapabilityCall;
+use proto::event::{AssistantTurn, Part};
+use proto::{SourceId, Value};
+use storage::StorageBundle;
+use tokio::net::TcpListener;
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
+
+use crate::TestResult;
+
+pub(crate) const TOKEN_DATA: &str = "tok-data-alice";
+pub(crate) const TOKEN_CONTROL: &str = "tok-control-admin";
+pub(crate) const TOKEN_CAPABILITY: &str = "tok-cap-macbook";
+pub(crate) const TOKEN_FULL: &str = "tok-full-ops";
+
+pub(crate) enum ScriptedStep {
+    Immediate {
+        chunks: Vec<String>,
+        turn: AssistantTurn,
+    },
+    WaitUntilCancelled {
+        started: Arc<Notify>,
+    },
+}
+
+impl ScriptedStep {
+    pub(crate) fn turn(turn: AssistantTurn) -> Self {
+        Self::Immediate {
+            chunks: Vec::new(),
+            turn,
+        }
+    }
+
+    pub(crate) fn streaming(chunks: Vec<&str>, turn: AssistantTurn) -> Self {
+        Self::Immediate {
+            chunks: chunks.into_iter().map(str::to_owned).collect(),
+            turn,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ScriptedOracle {
+    steps: Mutex<VecDeque<ScriptedStep>>,
+}
+
+impl ScriptedOracle {
+    pub(crate) fn push(&self, step: ScriptedStep) {
+        if let Ok(mut guard) = self.steps.lock() {
+            guard.push_back(step);
+        }
+    }
+}
+
+#[async_trait]
+impl Oracle for ScriptedOracle {
+    fn model(&self, id: &str) -> Option<ModelSpec> {
+        self.models().into_iter().find(|m| m.id == id)
+    }
+
+    fn models(&self) -> Vec<ModelSpec> {
+        vec![ModelSpec {
+            id: "foreground".to_owned(),
+            vendor: "test-vendor".to_owned(),
+            supported_mimes: vec!["text/*".to_owned()],
+            max_context_tokens: 128_000,
+            max_output_tokens: 4_096,
+        }]
+    }
+
+    async fn infer(
+        &self,
+        req: InferRequest<'_>,
+        _blobs: &dyn BlobStore,
+        cancel: &CancelToken,
+        on_delta: &(dyn for<'d> Fn(InferDelta<'d>) + Send + Sync),
+    ) -> kernel::Result<InferOutcome> {
+        let next = self
+            .steps
+            .lock()
+            .ok()
+            .and_then(|mut q| q.pop_front())
+            .unwrap_or_else(|| ScriptedStep::turn(text_turn("default-ok")));
+
+        match next {
+            ScriptedStep::Immediate { chunks, turn } => {
+                for chunk in &chunks {
+                    on_delta(InferDelta::Text(chunk));
+                }
+                let finish_reason = if turn.calls.is_empty() {
+                    FinishReason::Stop
+                } else {
+                    FinishReason::ToolCalls
+                };
+                Ok(InferOutcome {
+                    turn,
+                    usage: sample_usage(req.model),
+                    finish_reason,
+                })
+            }
+            ScriptedStep::WaitUntilCancelled { started } => {
+                on_delta(InferDelta::Text("thinking..."));
+                started.notify_waiters();
+                cancel.cancelled().await;
+                Ok(InferOutcome {
+                    turn: text_turn("thinking..."),
+                    usage: sample_usage(req.model),
+                    finish_reason: FinishReason::Cancelled,
+                })
+            }
+        }
+    }
+}
+
+fn sample_usage(model: &str) -> Usage {
+    Usage {
+        model: model.to_owned(),
+        vendor: "test-vendor".to_owned(),
+        input_tokens: 64,
+        cached_read_tokens: 0,
+        cached_write_tokens: 0,
+        output_tokens: 16,
+        reasoning_tokens: 0,
+        cost_usd: Some(0.001),
+        ttft_ms: Some(2),
+        latency_ms: 8,
+    }
+}
+
+pub(crate) fn text_turn(text: &str) -> AssistantTurn {
+    AssistantTurn {
+        parts: vec![Part::text(text)],
+        reasoning: Vec::new(),
+        calls: Vec::new(),
+    }
+}
+
+pub(crate) fn call_turn(call_id: &str, name: &str, args: Value) -> AssistantTurn {
+    AssistantTurn {
+        parts: Vec::new(),
+        reasoning: Vec::new(),
+        calls: vec![CapabilityCall {
+            call_id: call_id.to_owned(),
+            name: name.to_owned(),
+            args,
+        }],
+    }
+}
+
+pub(crate) struct GatewayTestRig {
+    pub(crate) kernel: Arc<Kernel>,
+    pub(crate) oracle: Arc<ScriptedOracle>,
+    pub(crate) addr: SocketAddr,
+    pub(crate) base_url: String,
+    server_config: GatewayServerConfig,
+    server: Option<GatewayServer>,
+    task: Option<JoinHandle<gateway::Result<()>>>,
+    kernel_task: Option<JoinHandle<()>>,
+}
+
+impl GatewayTestRig {
+    pub(crate) async fn start() -> Result<Self, Box<dyn std::error::Error>> {
+        Self::start_with_config(GatewayServerConfig::default()).await
+    }
+
+    pub(crate) async fn start_with_config(
+        server_config: GatewayServerConfig,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let oracle = Arc::new(ScriptedOracle::default());
+        let deps = StorageBundle::in_memory()
+            .into_kernel_deps(Arc::clone(&oracle) as Arc<dyn Oracle>, Vec::new());
+        let kcfg = KernelConfig {
+            default_model: "foreground".to_owned(),
+            bot_model: Some("foreground".to_owned()),
+            utility_model: Some("foreground".to_owned()),
+            metrics_sample_interval: Duration::ZERO,
+            blob_sweep_interval: Duration::ZERO,
+            ..KernelConfig::default()
+        };
+        let kernel = Arc::new(Kernel::new(kcfg, deps));
+
+        let gw = kernel.gateway();
+        gw.set_bootstrap_token(
+            TOKEN_DATA,
+            TokenPolicy::data_only(SourceId::new("cli:alice")?),
+        )?;
+        gw.set_bootstrap_token(
+            TOKEN_CONTROL,
+            TokenPolicy::control_only(SourceId::new("admin:ctrl")?),
+        )?;
+        gw.set_bootstrap_token(
+            TOKEN_CAPABILITY,
+            TokenPolicy::capability_only(SourceId::new("node:macbook")?),
+        )?;
+        gw.set_bootstrap_token(TOKEN_FULL, TokenPolicy::full(SourceId::new("ops:root")?))?;
+
+        let kernel_runner = Arc::clone(&kernel);
+        let kernel_task = tokio::spawn(async move {
+            let _ = kernel_runner.run().await;
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let base_url = format!("http://{addr}");
+
+        let server = GatewayServer::new(Arc::clone(&kernel), server_config.clone());
+        let serve_handle = server.clone();
+        let task = tokio::spawn(async move { serve_handle.serve_listener(listener).await });
+
+        Ok(Self {
+            kernel,
+            oracle,
+            addr,
+            base_url,
+            server_config,
+            server: Some(server),
+            task: Some(task),
+            kernel_task: Some(kernel_task),
+        })
+    }
+
+    pub(crate) fn client(&self, token: &str) -> Result<GatewayClient, Box<dyn std::error::Error>> {
+        let cfg = GatewayClientConfig::new(&self.base_url, token);
+        Ok(GatewayClient::new(cfg)?)
+    }
+
+    pub(crate) fn client_with(
+        &self,
+        token: &str,
+        configure: impl FnOnce(&mut GatewayClientConfig),
+    ) -> Result<GatewayClient, Box<dyn std::error::Error>> {
+        let mut cfg = GatewayClientConfig::new(&self.base_url, token);
+        configure(&mut cfg);
+        Ok(GatewayClient::new(cfg)?)
+    }
+
+    /// Gracefully stops the running HTTP/WS server without stopping the underlying `Kernel`.
+    pub(crate) async fn stop_server(&mut self) -> TestResult {
+        if let Some(server) = self.server.take() {
+            server.shutdown();
+        }
+        if let Some(task) = self.task.take() {
+            let join = tokio::time::timeout(Duration::from_secs(5), task).await?;
+            join??;
+        }
+        Ok(())
+    }
+
+    /// Rebinds `GatewayServer` on the exact same `SocketAddr` sharing the same `Kernel`.
+    pub(crate) async fn restart_server(&mut self) -> TestResult {
+        self.stop_server().await?;
+        let listener = TcpListener::bind(self.addr).await?;
+        let server = GatewayServer::new(Arc::clone(&self.kernel), self.server_config.clone());
+        let serve_handle = server.clone();
+        let task = tokio::spawn(async move { serve_handle.serve_listener(listener).await });
+        self.server = Some(server);
+        self.task = Some(task);
+        Ok(())
+    }
+}
+
+impl Drop for GatewayTestRig {
+    fn drop(&mut self) {
+        if let Some(server) = self.server.take() {
+            server.shutdown();
+        }
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+        self.kernel.shutdown();
+        if let Some(kernel_task) = self.kernel_task.take() {
+            kernel_task.abort();
+        }
+    }
+}
+
+pub(crate) async fn timeout_op<T>(
+    label: &str,
+    fut: impl std::future::Future<Output = T>,
+) -> Result<T, Box<dyn std::error::Error>> {
+    tokio::time::timeout(Duration::from_secs(5), fut)
+        .await
+        .map_err(|_| format!("timed out waiting for {label}").into())
+}

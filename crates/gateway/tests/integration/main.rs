@@ -1,0 +1,17 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! End-to-end integration tests for `gateway` across real loopback TCP/HTTP/WebSocket connections.
+
+#![cfg(all(feature = "server", feature = "client"))]
+
+use std::error::Error;
+
+pub(crate) type TestResult = Result<(), Box<dyn Error>>;
+
+mod capability_plane;
+mod control_and_blobs;
+mod data_plane;
+pub(crate) mod harness;
+mod resilience;

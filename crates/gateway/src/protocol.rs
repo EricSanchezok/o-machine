@@ -1,0 +1,260 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Shared HTTP/WebSocket route paths, subprotocol negotiation, bearer-token extraction, and
+//! RFC 9110 `Range` byte-range parsing used identically by server and client.
+
+use crate::codec::CodecKind;
+use crate::error::{GatewayError, Result};
+
+/// Data Plane full-duplex WebSocket endpoint.
+pub const PATH_DATA: &str = "/v1/data";
+/// Control Plane structured JSON RPC endpoint (`POST`).
+pub const PATH_CONTROL: &str = "/v1/control";
+/// Control Plane raw binary blob upload/download endpoint (`POST` / `HEAD` / `GET /v1/blobs/{id}`).
+pub const PATH_BLOBS: &str = "/v1/blobs";
+/// Capability Plane remote-node outbound WebSocket endpoint.
+pub const PATH_CAPABILITY: &str = "/v1/capability";
+/// Unauthenticated health & lock-free metrics probe endpoint (`GET`).
+pub const PATH_HEALTHZ: &str = "/healthz";
+
+/// Default human-readable JSON WebSocket subprotocol identifier.
+pub const SUBPROTOCOL_JSON: &str = "o-machine.v1";
+/// Gzip-compressed binary JSON WebSocket subprotocol identifier.
+pub const SUBPROTOCOL_GZIP: &str = "o-machine.v1.gzip";
+/// Browser-compatible `Sec-WebSocket-Protocol` carrier prefix for bearer tokens.
+///
+/// Servers MUST extract the secret before upgrade and MUST NEVER echo any `bearer.*` token back
+/// in the `101 Switching Protocols` response header.
+pub const BEARER_SUBPROTOCOL_PREFIX: &str = "bearer.";
+
+/// Optional filename header for raw binary blob upload/download.
+pub const HEADER_BLOB_NAME: &str = "x-blob-name";
+/// Response header indicating whether a blob is permanently pinned.
+pub const HEADER_BLOB_PINNED: &str = "x-blob-pinned";
+
+/// Parsed result of inspecting client `Sec-WebSocket-Protocol` offer headers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WsProtocolOffer {
+    /// Negotiated wire codec (defaults to [`CodecKind::Json`] when omitted).
+    pub codec: CodecKind,
+    /// Subprotocol token to echo in the `101` response (`None` if client offered no codec token;
+    /// NEVER contains a `bearer.*` secret).
+    pub echo_subprotocol: Option<&'static str>,
+    /// Optional bearer token extracted from a `bearer.<token>` subprotocol entry.
+    pub bearer_token: Option<String>,
+}
+
+/// Extracts a bearer token from an HTTP `Authorization: Bearer <token>` header value.
+pub fn parse_bearer_authorization(header_val: &str) -> Option<String> {
+    let trimmed = header_val.trim();
+    let (scheme, secret) = trimmed.split_once(char::is_whitespace)?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = secret.trim();
+    (!token.is_empty()).then(|| token.to_owned())
+}
+
+/// Parses one or more `Sec-WebSocket-Protocol` header values into a safe [`WsProtocolOffer`].
+///
+/// Honors client preference order across supported codec subprotocols while stripping any
+/// `bearer.<token>` entry from `echo_subprotocol`. Rejects explicitly offered unknown non-bearer
+/// subprotocols so version mismatches fail fast at handshake.
+pub fn parse_ws_subprotocols<'a, I>(headers: I) -> Result<WsProtocolOffer>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut negotiated: Option<(CodecKind, &'static str)> = None;
+    let mut bearer_token: Option<String> = None;
+    let mut saw_unknown_codec = false;
+
+    for raw in headers {
+        for part in raw.split(',') {
+            let item = part.trim();
+            if item.is_empty() {
+                continue;
+            }
+            if let Some(secret) = item.strip_prefix(BEARER_SUBPROTOCOL_PREFIX) {
+                let cleaned = secret.trim();
+                if !cleaned.is_empty() && bearer_token.is_none() {
+                    bearer_token = Some(cleaned.to_owned());
+                }
+                continue;
+            }
+            if let Some(kind) = CodecKind::from_subprotocol(item) {
+                if negotiated.is_none() {
+                    negotiated = Some((kind, kind.subprotocol()));
+                }
+            } else {
+                saw_unknown_codec = true;
+            }
+        }
+    }
+
+    if negotiated.is_none() && saw_unknown_codec {
+        return Err(GatewayError::InvalidArgument(format!(
+            "unsupported Sec-WebSocket-Protocol; expected '{SUBPROTOCOL_JSON}' or '{SUBPROTOCOL_GZIP}'"
+        )));
+    }
+
+    let (codec, echo_subprotocol) = match negotiated {
+        Some((kind, proto)) => (kind, Some(proto)),
+        None => (CodecKind::Json, None),
+    };
+    Ok(WsProtocolOffer {
+        codec,
+        echo_subprotocol,
+        bearer_token,
+    })
+}
+
+/// Inclusive byte range `[start, end]` resolved against a blob's total byte length (RFC 9110 §14.1.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ByteRange {
+    /// Zero-based inclusive start byte offset.
+    pub start: u64,
+    /// Zero-based inclusive end byte offset (`start <= end < total`).
+    pub end: u64,
+}
+
+impl ByteRange {
+    /// Parses a single-range `Range: bytes=<spec>` header against `total_bytes`.
+    ///
+    /// Supports `bytes=start-end`, open-ended `bytes=start-`, and suffix `bytes=-suffix`.
+    /// Multi-range specs (`bytes=0-1, 4-5`) return `Err(InvalidArgument)`.
+    pub fn parse(header: &str, total_bytes: u64) -> Result<Self> {
+        let trimmed = header.trim();
+        let spec = trimmed
+            .strip_prefix("bytes=")
+            .or_else(|| trimmed.strip_prefix("BYTES="))
+            .ok_or_else(|| {
+                GatewayError::InvalidArgument(format!("unsupported Range unit '{trimmed}'"))
+            })?
+            .trim();
+
+        if spec.contains(',') {
+            return Err(GatewayError::InvalidArgument(
+                "multiple byte ranges are not supported".to_owned(),
+            ));
+        }
+        let (start_str, end_str) = spec.split_once('-').ok_or_else(|| {
+            GatewayError::InvalidArgument(format!("malformed byte range '{trimmed}'"))
+        })?;
+        let start_str = start_str.trim();
+        let end_str = end_str.trim();
+
+        if total_bytes == 0 {
+            return Err(GatewayError::RangeNotSatisfiable { total_bytes });
+        }
+
+        if start_str.is_empty() {
+            // Suffix range: `bytes=-N` (last N bytes).
+            let suffix: u64 = end_str.parse().map_err(|_| {
+                GatewayError::InvalidArgument(format!("invalid suffix byte range '{trimmed}'"))
+            })?;
+            if suffix == 0 {
+                return Err(GatewayError::RangeNotSatisfiable { total_bytes });
+            }
+            let start = total_bytes.saturating_sub(suffix);
+            return Ok(Self {
+                start,
+                end: total_bytes - 1,
+            });
+        }
+
+        let start: u64 = start_str.parse().map_err(|_| {
+            GatewayError::InvalidArgument(format!("invalid range start '{trimmed}'"))
+        })?;
+        if start >= total_bytes {
+            return Err(GatewayError::RangeNotSatisfiable { total_bytes });
+        }
+
+        let end = if end_str.is_empty() {
+            total_bytes - 1
+        } else {
+            let parsed_end: u64 = end_str.parse().map_err(|_| {
+                GatewayError::InvalidArgument(format!("invalid range end '{trimmed}'"))
+            })?;
+            if parsed_end < start {
+                return Err(GatewayError::RangeNotSatisfiable { total_bytes });
+            }
+            parsed_end.min(total_bytes - 1)
+        };
+
+        Ok(Self { start, end })
+    }
+
+    /// Exact number of bytes covered by `[start, end]` inclusive.
+    #[inline]
+    pub const fn len(self) -> u64 {
+        (self.end - self.start) + 1
+    }
+
+    /// Returns `true` when this range contains zero bytes (always `false` for validated ranges).
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Strips CR/LF/control characters from optional filename headers to prevent HTTP header injection.
+pub fn sanitize_header_filename(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|ch| !ch.is_control() && *ch != '\r' && *ch != '\n')
+        .collect();
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Normalizes an HTTP/HTTPS/WS/WSS base URL into an HTTP(S) base URL without trailing slash.
+pub fn normalize_http_base_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return Ok(trimmed.to_owned());
+    }
+    if let Some(rest) = trimmed.strip_prefix("ws://") {
+        return Ok(format!("http://{rest}"));
+    }
+    if let Some(rest) = trimmed.strip_prefix("wss://") {
+        return Ok(format!("https://{rest}"));
+    }
+    Err(GatewayError::InvalidArgument(format!(
+        "base_url must begin with http://, https://, ws://, or wss:// (got '{raw}')"
+    )))
+}
+
+/// Returns `true` when `http_base_url` targets the local loopback interface (`localhost`,
+/// `127.0.0.0/8`, or `[::1]`), allowing clients to bypass OS HTTP/SOCKS proxies cleanly.
+pub fn is_loopback_base_url(http_base_url: &str) -> bool {
+    let rest = http_base_url
+        .strip_prefix("http://")
+        .or_else(|| http_base_url.strip_prefix("https://"))
+        .or_else(|| http_base_url.strip_prefix("ws://"))
+        .or_else(|| http_base_url.strip_prefix("wss://"))
+        .unwrap_or(http_base_url);
+    let authority = rest.split('/').next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if let Some(bracketed) = host_port.strip_prefix('[') {
+        return bracketed.starts_with("::1]");
+    }
+    let host = host_port.split(':').next().unwrap_or("");
+    host.eq_ignore_ascii_case("localhost") || host.starts_with("127.")
+}
+
+/// Converts an HTTP(S) or WS(S) base URL plus path suffix into a WebSocket URL (`ws://` or `wss://`).
+pub fn build_ws_url(base_url: &str, path_and_query: &str) -> Result<String> {
+    let http_base = normalize_http_base_url(base_url)?;
+    let ws_base = if let Some(rest) = http_base.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = http_base.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        return Err(GatewayError::InvalidArgument(format!(
+            "cannot convert base_url '{base_url}' to ws/wss"
+        )));
+    };
+    Ok(format!("{ws_base}{path_and_query}"))
+}
