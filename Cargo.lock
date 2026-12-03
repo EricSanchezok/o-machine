@@ -807,6 +807,7 @@ dependencies = [
  "async-trait",
  "base64",
  "bytes",
+ "flate2",
  "httpdate",
  "kernel",
  "proto",

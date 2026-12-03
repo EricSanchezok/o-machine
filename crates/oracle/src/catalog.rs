@@ -6,7 +6,9 @@
 //! `ETag`-aware remote refresh, and explicit opt-in environment-variable provider discovery.
 
 use std::collections::BTreeMap;
+use std::io::Read as _;
 
+use flate2::read::GzDecoder;
 use kernel::oracle::ModelSpec;
 use kernel::{KernelError, OracleErrorKind};
 use reqwest::header::{ETAG, IF_NONE_MATCH};
@@ -17,7 +19,7 @@ use crate::config::{ModelPricing, ProviderConfig, WireProtocol};
 /// Canonical public endpoint serving the community-maintained `models.dev` provider/model catalog.
 pub const MODELS_DEV_API_URL: &str = "https://models.dev/api.json";
 
-const BUILTIN_CATALOG_JSON: &str = include_str!("../data/builtin_catalog.json");
+const BUILTIN_CATALOG_GZ: &[u8] = include_bytes!("../data/builtin_catalog.json.gz");
 
 /// Normalized catalog metadata for a single upstream model under a provider.
 #[derive(Debug, Clone, PartialEq)]
@@ -30,6 +32,8 @@ pub struct CatalogModel {
     pub supports_reasoning: bool,
     /// Whether this model supports structured tool/function calling.
     pub supports_tool_call: bool,
+    /// `true` when marked `status: "deprecated"` upstream in `models.dev`.
+    pub deprecated: bool,
     /// Optional interleaved reasoning replay field on OpenAI-compatible endpoints (e.g. `"reasoning_content"`).
     pub interleaved_reasoning_field: Option<String>,
 }
@@ -74,9 +78,21 @@ pub struct ModelCatalog {
 }
 
 impl ModelCatalog {
-    /// Loads the compiled-in offline baseline catalog (`data/builtin_catalog.json`).
+    /// Loads the compiled-in compressed `models.dev` checkpoint (`data/builtin_catalog.json.gz`).
     pub fn builtin() -> Self {
-        Self::from_models_dev_json(BUILTIN_CATALOG_JSON).unwrap_or_default()
+        Self::from_models_dev_gzip(BUILTIN_CATALOG_GZ).unwrap_or_default()
+    }
+
+    /// Decompresses a gzip-compressed `models.dev` v2 catalog payload and parses it.
+    pub fn from_models_dev_gzip(compressed: &[u8]) -> kernel::Result<Self> {
+        let mut decoder = GzDecoder::new(compressed);
+        let mut json = String::new();
+        decoder.read_to_string(&mut json).map_err(|err| {
+            KernelError::InvalidArgument(format!(
+                "decompress models.dev gzip catalog failed: {err}"
+            ))
+        })?;
+        Self::from_models_dev_json(&json)
     }
 
     /// Parses a `models.dev/api.json` v2 document into a normalized [`ModelCatalog`].
@@ -329,6 +345,10 @@ fn normalize_model(provider_id: &str, model_id: &str, raw: RawModel) -> CatalogM
         pricing,
         supports_reasoning: raw.reasoning.unwrap_or(false),
         supports_tool_call: raw.tool_call.unwrap_or(true),
+        deprecated: raw
+            .status
+            .as_deref()
+            .is_some_and(|st| st.eq_ignore_ascii_case("deprecated")),
         interleaved_reasoning_field,
     }
 }
@@ -378,6 +398,8 @@ struct RawProvider {
 struct RawModel {
     #[serde(default)]
     id: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
     #[serde(default)]
     reasoning: Option<bool>,
     #[serde(default)]

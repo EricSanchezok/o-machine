@@ -64,7 +64,7 @@ async fn openai_chat_streams_reasoning_tool_calls_and_normalizes_five_bucket_usa
         Some("sk-ds-test".to_owned()),
     );
     provider.models.insert(
-        "deepseek-reasoner".to_owned(),
+        "deepseek-v4-pro".to_owned(),
         ModelOverride {
             interleaved_reasoning_field: Some("reasoning_content".to_owned()),
             ..ModelOverride::default()
@@ -89,7 +89,7 @@ async fn openai_chat_streams_reasoning_tool_calls_and_normalizes_five_bucket_usa
     let outcome = router
         .infer(
             InferRequest {
-                model: "deepseek/deepseek-reasoner",
+                model: "deepseek/deepseek-v4-pro",
                 context: &ctx,
                 capabilities: &caps,
                 temperature: Some(0.2),

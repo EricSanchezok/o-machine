@@ -79,7 +79,7 @@ async fn gemini_uses_header_auth_resolves_function_names_and_separates_cached_an
     let outcome = router
         .infer(
             InferRequest {
-                model: "google/gemini-2.5-pro",
+                model: "google/gemini-4-argon",
                 context: &ctx,
                 capabilities: &[],
                 temperature: Some(0.1),
@@ -97,7 +97,7 @@ async fn gemini_uses_header_auth_resolves_function_names_and_separates_cached_an
     let recorded = server.recorded();
     assert_eq!(
         recorded[0].path,
-        "/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+        "/models/gemini-4-argon:streamGenerateContent?alt=sse"
     );
     assert!(!recorded[0].path.contains("gm-header-key"));
     assert_eq!(recorded[0].header("x-goog-api-key"), Some("gm-header-key"));
