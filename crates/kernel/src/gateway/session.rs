@@ -36,7 +36,7 @@ use crate::store::{
 };
 use crate::telemetry::{RuntimeMetrics, Telemetry};
 
-/// Outbound queue slots reserved strictly for reliable frames (`Ack`, `Event`, `Sync`, `Error`, `End`).
+/// Outbound queue slots reserved strictly for reliable frames (`Ack`, `Event`, `Sync`, `CapabilityCall`, `CapabilityResult`, `Error`, `End`).
 const RESERVED_RELIABLE_SLOTS: usize = 32;
 
 /// Bounded command channel depth per connected remote capability node.

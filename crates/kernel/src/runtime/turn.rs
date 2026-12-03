@@ -45,6 +45,12 @@ pub(crate) trait TurnHost: Send + Sync {
     /// Receives borrowed incremental `Text` / `Reasoning` slices during `Oracle::infer`.
     fn on_delta(&self, delta: InferDelta<'_>);
 
+    /// Optional live-telemetry hook fired right before executing a step's capability batch.
+    fn on_capability_calls(&self, _calls: &[CapabilityCall]) {}
+
+    /// Optional live-telemetry hook fired as each capability call result commits.
+    fn on_capability_result(&self, _call_id: &str, _name: &str, _parts: &[Part], _is_error: bool) {}
+
     /// Persists an `Assistant` or `CapabilityResult` event onto this agent's authoritative `Timeline`.
     async fn commit_step_event(&mut self, kind: EventKind, interrupted: bool) -> Result<Event>;
 
@@ -266,6 +272,7 @@ async fn run_and_commit_calls<H: TurnHost>(
     calls: &[CapabilityCall],
     step_cancel: &CancelToken,
 ) -> Result<(Option<Event>, bool)> {
+    host.on_capability_calls(calls);
     let caller = host.caller();
     let batch = execute_batch(
         BatchDeps {
@@ -284,8 +291,17 @@ async fn run_and_commit_calls<H: TurnHost>(
     .await;
 
     let mut last_event = None;
-    for (result_kind, interrupted) in batch.results {
-        last_event = Some(commit_and_append_item(host, ctx, result_kind, interrupted).await?);
+    for (call, (result_kind, interrupted)) in calls.iter().zip(batch.results) {
+        let event = commit_and_append_item(host, ctx, result_kind, interrupted).await?;
+        if let EventKind::CapabilityResult {
+            call_id,
+            parts,
+            is_error,
+        } = &event.kind
+        {
+            host.on_capability_result(call_id, &call.name, parts, *is_error);
+        }
+        last_event = Some(event);
     }
     Ok((last_event, batch.all_errored))
 }

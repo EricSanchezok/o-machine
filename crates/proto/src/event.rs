@@ -39,7 +39,7 @@ impl Priority {
 
 /// Orthogonal `EventStore` timeline partition owning an [`Event`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "id", rename_all = "snake_case")]
+#[serde(tag = "type", content = "id", rename_all = "snake_case")]
 pub enum EventStream {
     /// Singleton Foreground mind consciousness and tool-orchestration tape.
     #[default]

@@ -40,6 +40,33 @@ fn data_plane_frames_apply_high_default_priority_and_round_trip() -> TestResult 
         }
     );
 
+    let stream_call = ServerFrame::Stream {
+        turn_id: 7,
+        frame: StreamFrame::CapabilityCall {
+            call_id: "c_1".to_owned(),
+            name: "spawn".to_owned(),
+            args: json!({ "name": "mc-bot", "role": "Minecraft" }),
+        },
+    };
+    assert_eq!(
+        serde_json::from_value::<ServerFrame>(serde_json::to_value(&stream_call)?)?,
+        stream_call
+    );
+
+    let stream_result = ServerFrame::Stream {
+        turn_id: 7,
+        frame: StreamFrame::CapabilityResult {
+            call_id: "c_1".to_owned(),
+            name: "spawn".to_owned(),
+            parts: vec![Part::text("{\"bot_id\":\"bot_1\"}")],
+            is_error: false,
+        },
+    };
+    assert_eq!(
+        serde_json::from_value::<ServerFrame>(serde_json::to_value(&stream_result)?)?,
+        stream_result
+    );
+
     let stream_err = ServerFrame::Stream {
         turn_id: 7,
         frame: StreamFrame::Error {

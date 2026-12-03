@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use proto::event::{Event, EventKind};
+use proto::capability::CapabilityCall;
+use proto::event::{Event, EventKind, Part};
 use proto::wire::StreamFrame;
 
 use crate::bot::BotPool;
@@ -299,6 +300,31 @@ impl TurnHost for ForegroundTurnHost<'_> {
             }
             InferDelta::Text(_) | InferDelta::Reasoning(_) => {}
         }
+    }
+
+    fn on_capability_calls(&self, calls: &[CapabilityCall]) {
+        for call in calls {
+            self.driver.gateway.broadcast_stream(
+                self.turn_id,
+                &StreamFrame::CapabilityCall {
+                    call_id: call.call_id.clone(),
+                    name: call.name.clone(),
+                    args: call.args.clone(),
+                },
+            );
+        }
+    }
+
+    fn on_capability_result(&self, call_id: &str, name: &str, parts: &[Part], is_error: bool) {
+        self.driver.gateway.broadcast_stream(
+            self.turn_id,
+            &StreamFrame::CapabilityResult {
+                call_id: call_id.to_owned(),
+                name: name.to_owned(),
+                parts: parts.to_vec(),
+                is_error,
+            },
+        );
     }
 
     async fn commit_step_event(&mut self, kind: EventKind, interrupted: bool) -> Result<Event> {

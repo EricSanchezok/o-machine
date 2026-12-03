@@ -36,6 +36,20 @@ pub enum StreamFrame {
     Text { text: String },
     /// Incremental Foreground reasoning slice.
     Reasoning { text: String },
+    /// Live notification that Foreground initiated a capability call.
+    CapabilityCall {
+        call_id: String,
+        name: String,
+        args: Value,
+    },
+    /// Live notification carrying the completed output of a Foreground capability call.
+    CapabilityResult {
+        call_id: String,
+        name: String,
+        parts: Vec<Part>,
+        #[serde(default)]
+        is_error: bool,
+    },
     /// Turn-scoped failure notification emitted prior to `StreamFrame::End { event_id: None }`.
     Error {
         code: String,

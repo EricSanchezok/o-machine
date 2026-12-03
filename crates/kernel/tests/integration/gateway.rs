@@ -17,6 +17,40 @@ use crate::harness::{
     ScriptedStep, TestHarness, call_turn, drain_channel, send_text_frame, text_turn,
 };
 
+fn assert_stream_frames_preserved(frames: &[ServerFrame]) {
+    assert!(frames.iter().any(|f| matches!(
+        f,
+        ServerFrame::Stream {
+            frame: StreamFrame::CapabilityCall { call_id, name, .. },
+            ..
+        } if call_id == "qb1" && name == "query_bots"
+    )));
+    assert!(frames.iter().any(|f| matches!(
+        f,
+        ServerFrame::Stream {
+            frame: StreamFrame::CapabilityResult {
+                call_id,
+                name,
+                parts,
+                is_error: false,
+            },
+            ..
+        } if call_id == "qb1" && name == "query_bots" && !parts.is_empty()
+    )));
+    assert!(
+        frames
+            .iter()
+            .any(|f| matches!(f, ServerFrame::Event { .. }))
+    );
+    assert!(frames.iter().any(|f| matches!(
+        f,
+        ServerFrame::Stream {
+            frame: StreamFrame::End { .. },
+            ..
+        }
+    )));
+}
+
 #[tokio::test]
 async fn token_sha256_persistence_sync_isolation_and_stream_slot_reservation_hold() -> TestResult {
     let mut cfg = TestHarness::default_config();
@@ -76,18 +110,7 @@ async fn token_sha256_persistence_sync_isolation_and_stream_slot_reservation_hol
     h.kernel.step().await?;
 
     let frames = drain_channel(&mut rx);
-    assert!(
-        frames
-            .iter()
-            .any(|f| matches!(f, ServerFrame::Event { .. }))
-    );
-    assert!(frames.iter().any(|f| matches!(
-        f,
-        ServerFrame::Stream {
-            frame: StreamFrame::End { .. },
-            ..
-        }
-    )));
+    assert_stream_frames_preserved(&frames);
     assert!(h.kernel.metrics().snapshot().dropped_stream_frames_total > 0);
 
     // 3. `ClientFrame::Sync` returns ONLY `Timeline::Channel("web:tab1")` events (never `query_bots`!).

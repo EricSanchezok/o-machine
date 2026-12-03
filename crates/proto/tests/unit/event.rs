@@ -78,7 +78,7 @@ fn three_timeline_events_match_golden_schema() -> TestResult {
         created_at: 1_764_590_000_000,
     };
     let fg_json = serde_json::to_value(&fg_event)?;
-    assert_eq!(fg_json["stream"], json!({ "kind": "foreground" }));
+    assert_eq!(fg_json["stream"], json!({ "type": "foreground" }));
     assert_eq!(serde_json::from_value::<Event>(fg_json)?, fg_event);
 
     let bot_event = Event {
@@ -94,7 +94,7 @@ fn three_timeline_events_match_golden_schema() -> TestResult {
         created_at: 1_764_590_001_200,
     };
     let bot_json = serde_json::to_value(&bot_event)?;
-    assert_eq!(bot_json["stream"], json!({ "kind": "bot", "id": "bot_01" }));
+    assert_eq!(bot_json["stream"], json!({ "type": "bot", "id": "bot_01" }));
     assert_eq!(bot_json["interrupted"], json!(true));
     assert_eq!(serde_json::from_value::<Event>(bot_json)?, bot_event);
 
@@ -114,7 +114,7 @@ fn three_timeline_events_match_golden_schema() -> TestResult {
     let ch_json = serde_json::to_value(&ch_event)?;
     assert_eq!(
         ch_json["stream"],
-        json!({ "kind": "channel", "id": "feishu:work" })
+        json!({ "type": "channel", "id": "feishu:work" })
     );
     assert_eq!(serde_json::from_value::<Event>(ch_json)?, ch_event);
     Ok(())
