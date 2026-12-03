@@ -7,6 +7,7 @@
 //! Subdomains form a strict one-way acyclic dependency graph:
 //! `store` & `telemetry` & `oracle` <- `capability` <- `runtime` <- `bot` <- `gateway` <- `foreground` <- `kernel`.
 
+mod builtins;
 mod cancel;
 mod clock;
 mod error;
@@ -25,4 +26,4 @@ pub mod telemetry;
 pub use cancel::{CancelGuard, CancelToken};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use error::{KernelError, OracleErrorKind, Result, StoreErrorKind};
-pub use kernel::{Kernel, KernelConfig};
+pub use kernel::{Kernel, KernelConfig, KernelDeps};

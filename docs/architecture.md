@@ -61,7 +61,7 @@ flowchart LR
 | Plane | Transport | Responsibility | Target boundary |
 |---|---|---|---|
 | **Data Plane** | Full-duplex persistent stream | Idempotent input (`Send` + `Ack`, default `Priority::High`, optional `Urgent` barge-in), scoped `Cancel` (`AbortTurn`), per-channel `Timeline::Channel` paginated `Sync`, point-to-point `Event` delivery from `send`, and orthogonal `StreamFrame` live-mind telemetry | `EventStore`, `StateStore`, `PriorityInbox`, `Gateway` |
-| **Control Plane** | Stateless RPC + raw binary stream | Token management (`token.*`), `Bot` inspection/control (`bot.*`), multi-timeline `event.list`, `StateStore` CAS (`state.*`), time-series & aggregated `Usage`/`Metrics`/`Trace` analytics (`usage.list`, `usage.summary`, `metrics.series`, `trace.list`), and zero-base64 `BlobData` upload/download | `StateStore`, `BlobStore`, `EventStore`, `BotPool`, `CapabilityRegistry`, `Telemetry` |
+| **Control Plane** | Stateless RPC + raw binary stream | Token management (`token.*`), live runtime config & persona slots (`config.*`, `slot.*`), `Bot` inspection/control (`bot.*`), multi-timeline `event.list`, `StateStore` CAS (`state.*`), time-series & aggregated `Usage`/`Metrics`/`Trace` analytics (`usage.list`, `usage.summary`, `metrics.series`, `trace.list`), and zero-base64 `BlobData` upload/download | `StateStore`, `BlobStore`, `EventStore`, `BotPool`, `CapabilityRegistry`, `Telemetry`, `LiveConfig` |
 | **Capability Plane** | Outbound reverse persistent stream | Authenticated remote nodes dynamically registering `CapabilityGroup`s (namespaced by `SourceId` and guarded by monotonic `epoch`s), receiving `Invoke` / `Cancel`, emitting `InvokeProgress` `Heartbeat` signals, and releasing leases on disconnect | `CapabilityRegistry` |
 
 ## Reliability and performance invariants
@@ -75,7 +75,7 @@ flowchart LR
 ## Extension points
 
 - **`Capability` & `CapabilityGroupMeta` (`kernel::capability`)**: Universal execution seam for local plugins, MCP `2025-11-25` servers, and remote device nodes under Stage-1 `CapabilityExposure` (`Foreground | Bot | Both`).
-- **`StaticSlot` & `ContextHook` (`kernel::runtime`)**: Quota-bounded static (`Zone 0`) and per-turn dynamic (`Zone 3A` via `DynamicInjector`) context extension seams that physically cannot mutate `Zone 0..2` history or capabilities.
+- **`StaticSlot` & `ContextHook` (`kernel::runtime`)**: Quota-bounded hot-reloadable static (`Zone 0C` / `Zone B0D`) and fault-isolated per-turn dynamic (`Zone 3A` via `DynamicInjector`) context extension seams that physically cannot mutate `Zone 0..2` history or capabilities.
 - **`Oracle` (`kernel::oracle`)**: Pluggable multi-vendor LLM routing, streaming protocol adaptation, and multimodal fallback seam (`default_model` for Foreground inference & compaction + optional `bot_model` for Bot execution & compaction + optional `utility_model` for Bot `status_note` distillation and lightweight extension chores).
 - **`EventStore` / `BotStore` / `StateStore` / `BlobStore` / `Telemetry` / `Clock` (`kernel::store`, `kernel::telemetry`, `kernel::Clock`)**: Pluggable persistence, dual-tier observability, and monotonic wall-clock boundaries.
 

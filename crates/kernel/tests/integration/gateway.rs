@@ -16,7 +16,7 @@ use kernel::store::{
     AppendOutcome, BlobStore, BotStore, EventStore, NewEvent, StateStore, Timeline,
 };
 use kernel::telemetry::Telemetry;
-use kernel::{Clock, Kernel, KernelError, ManualClock};
+use kernel::{Clock, Kernel, KernelDeps, KernelError, ManualClock, StoreErrorKind};
 use proto::SourceId;
 use proto::event::{Event, EventStream, Part, Priority, Source};
 use proto::wire::{ClientFrame, ControlRequest, ServerFrame, StreamFrame};
@@ -385,14 +385,15 @@ async fn submit_trigger_saturation_withholds_ui_event_and_idempotent_retry_deliv
     let kernel = Arc::new(Kernel::with_clock(
         cfg,
         Arc::clone(&clock) as Arc<dyn Clock>,
-        Arc::clone(&events) as Arc<dyn EventStore>,
-        Arc::new(TestBotStore::default()) as Arc<dyn BotStore>,
-        Arc::new(TestStateStore::default()) as Arc<dyn StateStore>,
-        Arc::clone(&blobs) as Arc<dyn BlobStore>,
-        Arc::new(ScriptedOracle::default()) as Arc<dyn Oracle>,
-        Arc::new(TestTelemetry::default()) as Arc<dyn Telemetry>,
-        None,
-        Vec::new(),
+        KernelDeps {
+            events: Arc::clone(&events) as Arc<dyn EventStore>,
+            bots: Arc::new(TestBotStore::default()) as Arc<dyn BotStore>,
+            state: Arc::new(TestStateStore::default()) as Arc<dyn StateStore>,
+            blobs: Arc::clone(&blobs) as Arc<dyn BlobStore>,
+            oracle: Arc::new(ScriptedOracle::default()) as Arc<dyn Oracle>,
+            telemetry: Arc::new(TestTelemetry::default()) as Arc<dyn Telemetry>,
+            hooks: Vec::new(),
+        },
     ));
     let _ = events.inbox.set(Arc::clone(kernel.foreground_inbox()));
 
@@ -545,5 +546,110 @@ async fn auth_bootstrap_and_persisted_token_invariants() -> TestResult {
         .put_token("tok-1", "secret-shared", full.clone())
         .await?;
     assert_eq!(h.kernel.gateway().authenticate("secret-shared")?, full);
+    Ok(())
+}
+
+struct FailForegroundAppendStore {
+    inner: Arc<TestEventStore>,
+}
+
+#[async_trait]
+impl EventStore for FailForegroundAppendStore {
+    async fn append(&self, event: NewEvent) -> kernel::Result<AppendOutcome> {
+        if matches!(event.stream, EventStream::Foreground) {
+            return Err(KernelError::store(
+                StoreErrorKind::Unavailable,
+                "foreground tape offline",
+            ));
+        }
+        self.inner.append(event).await
+    }
+
+    async fn list_since(
+        &self,
+        timeline: Timeline<'_>,
+        since_id: u64,
+        limit: usize,
+    ) -> kernel::Result<Vec<Event>> {
+        self.inner.list_since(timeline, since_id, limit).await
+    }
+
+    async fn tail(&self, timeline: Timeline<'_>, limit: usize) -> kernel::Result<Vec<Event>> {
+        self.inner.tail(timeline, limit).await
+    }
+
+    async fn range(
+        &self,
+        timeline: Timeline<'_>,
+        start_id: u64,
+        end_id: u64,
+        limit: usize,
+    ) -> kernel::Result<Vec<Event>> {
+        self.inner.range(timeline, start_id, end_id, limit).await
+    }
+}
+
+#[tokio::test]
+async fn foreground_pre_turn_storage_failure_broadcasts_error_and_end_frames() -> TestResult {
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let blobs = Arc::new(TestBlobStore::new(Arc::clone(&clock) as Arc<dyn Clock>));
+    let inner = Arc::new(TestEventStore::new(
+        Arc::clone(&blobs),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+    ));
+    let events = Arc::new(FailForegroundAppendStore { inner });
+    let kernel = Arc::new(Kernel::with_clock(
+        TestHarness::default_config(),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        KernelDeps {
+            events: Arc::clone(&events) as Arc<dyn EventStore>,
+            bots: Arc::new(TestBotStore::default()) as Arc<dyn BotStore>,
+            state: Arc::new(TestStateStore::default()) as Arc<dyn StateStore>,
+            blobs: Arc::clone(&blobs) as Arc<dyn BlobStore>,
+            oracle: Arc::new(ScriptedOracle::default()) as Arc<dyn Oracle>,
+            telemetry: Arc::new(TestTelemetry::default()) as Arc<dyn Telemetry>,
+            hooks: Vec::new(),
+        },
+    ));
+
+    let sid = SourceId::new("cli:err-frame")?;
+    let src = Source::new(sid.clone(), "cli");
+    kernel
+        .gateway()
+        .set_bootstrap_token("tok-err", TokenPolicy::data_only(sid))?;
+    let (_session, mut rx) = kernel.gateway().connect_data("tok-err", src.clone())?;
+    kernel
+        .gateway()
+        .submit_trigger(
+            Priority::High,
+            src,
+            vec![Part::text("trigger storage err")],
+            Some("err-1".to_owned()),
+        )
+        .await?;
+    let _ = drain_channel(&mut rx);
+
+    let err = kernel
+        .step()
+        .await
+        .err()
+        .ok_or("expected store failure from step")?;
+    assert_eq!(err.code(), "store_unavailable");
+
+    let frames = drain_channel(&mut rx);
+    assert!(frames.iter().any(|f| matches!(
+        f,
+        ServerFrame::Stream {
+            frame: StreamFrame::Error { code, retryable: true, .. },
+            ..
+        } if code == "store_unavailable"
+    )));
+    assert!(frames.iter().any(|f| matches!(
+        f,
+        ServerFrame::Stream {
+            frame: StreamFrame::End { event_id: None },
+            ..
+        }
+    )));
     Ok(())
 }

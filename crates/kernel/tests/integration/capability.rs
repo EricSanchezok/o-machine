@@ -12,7 +12,6 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use kernel::KernelError;
-use kernel::bot::BotConfig;
 use kernel::capability::{Capability, CapabilityGroupMeta, InvokeContext};
 use proto::capability::{
     CapabilityCall, CapabilityExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy,
@@ -195,11 +194,8 @@ async fn stage1_exposure_isolates_tools_injects_claims_and_rejects_unauthorized_
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_epoch_superseding_heartbeat_progress_and_blob_offload_work() -> TestResult {
     let mut cfg = TestHarness::default_config();
-    cfg.bot = BotConfig {
-        capability_idle_timeout: Duration::from_millis(60),
-        max_inline_result_bytes: 64,
-        ..BotConfig::default()
-    };
+    cfg.capability_idle_timeout = Duration::from_millis(60);
+    cfg.max_inline_result_bytes = 64;
     let h = Arc::new(TestHarness::with_config(cfg));
 
     let node_id = SourceId::new("node:lab")?;
@@ -758,7 +754,7 @@ async fn registry_prevents_namespace_truncation_collision_and_cross_owner_overwr
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn oversized_part_data_offloads_to_json_blob_and_reads_via_read_blob() -> TestResult {
     let mut cfg = TestHarness::default_config();
-    cfg.bot.max_inline_result_bytes = 64;
+    cfg.max_inline_result_bytes = 64;
     let h = TestHarness::with_config(cfg);
 
     let big_json = json!({
@@ -835,5 +831,24 @@ async fn oversized_part_data_offloads_to_json_blob_and_reads_via_read_blob() -> 
     assert!(read_out.starts_with("[blob "));
     assert!(!read_out.contains("offloaded to ephemeral blob"));
     assert!(read_out.contains("record_item_00"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn send_builtin_schema_describes_multimodal_part_variants() -> TestResult {
+    let h = TestHarness::new();
+    let specs = h.kernel.capabilities().foreground_capabilities();
+    let send_spec = specs
+        .iter()
+        .find(|s| s.name == "send")
+        .ok_or("missing send builtin spec")?;
+    let variants = send_spec.params_schema["properties"]["parts"]["items"]["oneOf"]
+        .as_array()
+        .ok_or("send params_schema missing parts.items.oneOf")?;
+    let consts: Vec<&str> = variants
+        .iter()
+        .filter_map(|v| v["properties"]["type"]["const"].as_str())
+        .collect();
+    assert_eq!(consts, vec!["text", "blob", "data"]);
     Ok(())
 }

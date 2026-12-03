@@ -7,6 +7,7 @@
 //! - `Both` (Foreground + Bots): `talk`, `query_bots` (paired with `read_blob` from `capability/`).
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 use async_trait::async_trait;
 use proto::capability::{CapabilityExposure, CapabilitySpec, InterruptPolicy};
@@ -27,7 +28,7 @@ pub(crate) fn build_kernel_builtins(
     foreground_inbox: &Arc<PriorityInbox>,
     events: &Arc<dyn EventStore>,
     gateway: &Arc<Gateway>,
-    max_inline_bytes: usize,
+    max_inline_bytes: Arc<AtomicUsize>,
 ) -> Vec<(CapabilityExposure, Arc<dyn Capability>)> {
     vec![
         (
@@ -238,7 +239,42 @@ impl SendCapability {
                                 { "type": "object" }
                             ]
                         },
-                        "parts": { "type": "array", "description": "Message Part array" }
+                        "parts": {
+                            "type": "array",
+                            "minItems": 1,
+                            "description": "Non-empty array of multimodal message Part objects",
+                            "items": {
+                                "oneOf": [
+                                    {
+                                        "type": "object",
+                                        "required": ["type", "text"],
+                                        "properties": {
+                                            "type": { "const": "text" },
+                                            "text": { "type": "string" }
+                                        }
+                                    },
+                                    {
+                                        "type": "object",
+                                        "required": ["type", "id", "mime"],
+                                        "properties": {
+                                            "type": { "const": "blob" },
+                                            "id": { "type": "string" },
+                                            "mime": { "type": "string" },
+                                            "name": { "type": "string" }
+                                        }
+                                    },
+                                    {
+                                        "type": "object",
+                                        "required": ["type", "kind", "payload"],
+                                        "properties": {
+                                            "type": { "const": "data" },
+                                            "kind": { "type": "string" },
+                                            "payload": {}
+                                        }
+                                    }
+                                ]
+                            }
+                        }
                     }
                 }),
                 locks: Vec::new(),

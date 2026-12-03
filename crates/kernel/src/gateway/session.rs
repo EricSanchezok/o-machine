@@ -8,7 +8,6 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
 
 use proto::capability::CapabilityGroup;
 use proto::event::{BlobData, Event, EventKind, Part, Priority, Source};
@@ -30,7 +29,9 @@ use crate::error::{KernelError, Result};
 use crate::gateway::auth::{TOKEN_STATE_PREFIX, TokenPolicy, TokenStore, sha256_digest};
 use crate::gateway::control::dispatch_control_op;
 use crate::oracle::Oracle;
-use crate::runtime::{Envelope, PriorityInbox, format_source_header, prepend_attribution};
+use crate::runtime::{
+    Envelope, LiveConfig, PriorityInbox, format_source_header, prepend_attribution,
+};
 use crate::store::{
     AppendOutcome, BlobStore, EventStore, NewEvent, StateStore, Timeline, pin_event_blobs,
 };
@@ -166,7 +167,7 @@ pub(crate) struct GatewayInit {
     pub(crate) foreground_inbox: Arc<PriorityInbox>,
     pub(crate) session_stream_capacity: usize,
     pub(crate) max_sync_batch: usize,
-    pub(crate) ephemeral_blob_ttl: Duration,
+    pub(crate) live_config: Arc<LiveConfig>,
 }
 
 /// Pure-Rust transport-agnostic gateway routing Data, Control, and Capability planes.
@@ -186,7 +187,7 @@ pub struct Gateway {
     active_foreground_abort: Arc<Mutex<Option<(u64, CancelToken)>>>,
     session_stream_capacity: usize,
     pub(super) max_sync_batch: usize,
-    pub(super) ephemeral_blob_ttl: Duration,
+    pub(super) live_config: Arc<LiveConfig>,
     next_session_id: AtomicU64,
     next_foreground_seq: AtomicU64,
 }
@@ -222,7 +223,7 @@ impl Gateway {
             active_foreground_abort: Arc::new(Mutex::new(None)),
             session_stream_capacity: init.session_stream_capacity.max(1),
             max_sync_batch: init.max_sync_batch.max(1),
-            ephemeral_blob_ttl: init.ephemeral_blob_ttl,
+            live_config: init.live_config,
             next_session_id: AtomicU64::new(1),
             next_foreground_seq: AtomicU64::new(1),
         }

@@ -2,8 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Administrative Control Plane RPC router (`status`, `metrics.*`, `usage.*`, `trace.*`,
-//! `blob.*`, `state.*`, `bot.*`, `event.*`, `capability.*`, `model.*`, and `token.*`).
+//! Administrative Control Plane RPC router (`status`, `config.*`, `slot.*`, `metrics.*`,
+//! `usage.*`, `trace.*`, `blob.*`, `state.*`, `bot.*`, `event.*`, `capability.*`, `model.*`,
+//! and `token.*`).
 
 use proto::event::Priority;
 use proto::{BlobId, BotId, SourceId, Value};
@@ -14,6 +15,7 @@ use crate::capability::Caller;
 use crate::error::{KernelError, Result};
 use crate::gateway::auth::{TokenPolicy, parse_sha256_hex, sha256_digest};
 use crate::gateway::session::Gateway;
+use crate::runtime::{RuntimeConfigPatch, StaticSlot};
 use crate::store::{BotQuery, Timeline};
 
 pub(super) async fn dispatch_control_op(gw: &Gateway, op: &str, payload: Value) -> Result<Value> {
@@ -26,6 +28,11 @@ pub(super) async fn dispatch_control_op(gw: &Gateway, op: &str, payload: Value) 
             "bot_claims": gw.capabilities.bot_group_claims().as_ref(),
             "models": gw.oracle.models(),
         })),
+        "config.get" => Ok(json!({ "config": gw.live_config.view() })),
+        "config.patch" => control_config_patch(gw, payload),
+        "slot.list" => Ok(json!({ "slots": gw.live_config.snapshot().static_slots.as_ref() })),
+        "slot.put" => control_slot_put(gw, &payload),
+        "slot.delete" => control_slot_delete(gw, &payload),
         "model.list" => Ok(json!({ "models": gw.oracle.models() })),
         "capability.list" => Ok(json!({
             "capabilities": gw.capabilities.online_capabilities().as_ref(),
@@ -185,7 +192,8 @@ async fn control_event_list(gw: &Gateway, payload: &Value) -> Result<Value> {
 }
 
 async fn control_blob_sweep(gw: &Gateway, payload: &Value) -> Result<Value> {
-    let default_ttl_ms = i64::try_from(gw.ephemeral_blob_ttl.as_millis()).unwrap_or(i64::MAX);
+    let ttl = gw.live_config.snapshot().ephemeral_blob_ttl;
+    let default_ttl_ms = i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX);
     let ttl_ms = payload
         .get("ttl_ms")
         .and_then(Value::as_i64)
@@ -194,6 +202,32 @@ async fn control_blob_sweep(gw: &Gateway, payload: &Value) -> Result<Value> {
     let cutoff_ms = gw.clock.now_ms().saturating_sub(ttl_ms);
     let removed = gw.blobs.sweep_expired(cutoff_ms).await?;
     Ok(json!({ "removed": removed, "cutoff_ms": cutoff_ms }))
+}
+
+fn control_config_patch(gw: &Gateway, payload: Value) -> Result<Value> {
+    let patch: RuntimeConfigPatch = serde_json::from_value(payload)
+        .map_err(|e| KernelError::InvalidArgument(format!("invalid config.patch payload: {e}")))?;
+    let updated = gw.live_config.apply_patch(&patch)?;
+    Ok(json!({ "config": updated }))
+}
+
+fn control_slot_put(gw: &Gateway, payload: &Value) -> Result<Value> {
+    let slot_id = required_str(payload, "slot_id")?.trim().to_owned();
+    let content = payload
+        .get("content")
+        .and_then(Value::as_str)
+        .ok_or_else(|| KernelError::InvalidArgument("missing string field 'content'".to_owned()))?
+        .to_owned();
+    let slots_count = gw
+        .live_config
+        .upsert_static_slot(StaticSlot::new(slot_id.clone(), content))?;
+    Ok(json!({ "slot_id": slot_id, "slots_count": slots_count }))
+}
+
+fn control_slot_delete(gw: &Gateway, payload: &Value) -> Result<Value> {
+    let slot_id = required_str(payload, "slot_id")?.trim();
+    let removed = gw.live_config.remove_static_slot(slot_id);
+    Ok(json!({ "slot_id": slot_id, "removed": removed }))
 }
 
 async fn control_state_scan(gw: &Gateway, payload: &Value) -> Result<Value> {

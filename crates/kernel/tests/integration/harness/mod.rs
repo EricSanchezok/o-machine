@@ -10,13 +10,13 @@ pub(crate) mod stores;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use kernel::capability::{Capability, CapabilityRegistry, InvokeContext};
+use kernel::capability::{Capability, InvokeContext};
 use kernel::gateway::{DataSession, TokenPolicy};
 use kernel::oracle::Oracle;
 use kernel::runtime::ContextHook;
 use kernel::store::{BlobStore, BotStore, EventStore, StateStore};
 use kernel::telemetry::Telemetry;
-use kernel::{Clock, Kernel, KernelConfig, ManualClock};
+use kernel::{Clock, Kernel, KernelConfig, KernelDeps, ManualClock};
 use proto::capability::{CapabilityCall, CapabilitySpec};
 use proto::event::{AssistantTurn, Part, Priority, Source};
 use proto::wire::{ClientFrame, ServerFrame};
@@ -34,6 +34,7 @@ pub(crate) struct TestHarness {
     pub(crate) events: Arc<TestEventStore>,
     pub(crate) bots: Arc<TestBotStore>,
     pub(crate) state: Arc<TestStateStore>,
+    pub(crate) blobs: Arc<TestBlobStore>,
     pub(crate) telemetry: Arc<TestTelemetry>,
     pub(crate) oracle: Arc<ScriptedOracle>,
 }
@@ -53,14 +54,10 @@ impl TestHarness {
     }
 
     pub(crate) fn with_config(config: KernelConfig) -> Self {
-        Self::with_hooks(config, None, Vec::new())
+        Self::with_hooks(config, Vec::new())
     }
 
-    pub(crate) fn with_hooks(
-        config: KernelConfig,
-        capabilities: Option<Arc<CapabilityRegistry>>,
-        hooks: Vec<Arc<dyn ContextHook>>,
-    ) -> Self {
+    pub(crate) fn with_hooks(config: KernelConfig, hooks: Vec<Arc<dyn ContextHook>>) -> Self {
         let clock = Arc::new(ManualClock::new(1_700_000_000_000));
         let blobs = Arc::new(TestBlobStore::new(Arc::clone(&clock) as Arc<dyn Clock>));
         let events = Arc::new(TestEventStore::new(
@@ -75,14 +72,15 @@ impl TestHarness {
         let kernel = Arc::new(Kernel::with_clock(
             config,
             Arc::clone(&clock) as Arc<dyn Clock>,
-            Arc::clone(&events) as Arc<dyn EventStore>,
-            Arc::clone(&bots) as Arc<dyn BotStore>,
-            Arc::clone(&state) as Arc<dyn StateStore>,
-            Arc::clone(&blobs) as Arc<dyn BlobStore>,
-            Arc::clone(&oracle) as Arc<dyn Oracle>,
-            Arc::clone(&telemetry) as Arc<dyn Telemetry>,
-            capabilities,
-            hooks,
+            KernelDeps {
+                events: Arc::clone(&events) as Arc<dyn EventStore>,
+                bots: Arc::clone(&bots) as Arc<dyn BotStore>,
+                state: Arc::clone(&state) as Arc<dyn StateStore>,
+                blobs: Arc::clone(&blobs) as Arc<dyn BlobStore>,
+                oracle: Arc::clone(&oracle) as Arc<dyn Oracle>,
+                telemetry: Arc::clone(&telemetry) as Arc<dyn Telemetry>,
+                hooks,
+            },
         ));
 
         Self {
@@ -91,6 +89,7 @@ impl TestHarness {
             events,
             bots,
             state,
+            blobs,
             telemetry,
             oracle,
         }

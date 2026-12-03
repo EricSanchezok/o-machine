@@ -9,13 +9,15 @@ use std::sync::Arc;
 use proto::event::{Event, EventKind, Part};
 
 use crate::capability::GroupInstructions;
+use crate::clock::Clock;
 use crate::error::Result;
 use crate::oracle::{Context, ModelSpec};
 use crate::runtime::{
-    ContextHook, HookTarget, StaticSlot, align_context_items, append_static_slots,
-    archived_summary_event, collect_dynamic_hook_parts,
+    ContextHook, DynamicHookInput, HookTarget, StaticSlot, align_context_items,
+    append_static_slots, archived_summary_event, collect_dynamic_hook_parts,
 };
 use crate::store::{BlobStore, BotRecord, EventStore, Timeline, load_uncompacted_events};
+use crate::telemetry::Telemetry;
 
 /// Compile-time neutral execution protocol anchored in `Bot Zone B0A`.
 pub(crate) const BOT_KERNEL_PROTOCOL: &str =
@@ -35,6 +37,8 @@ pub(crate) struct BotContextBuild<'a> {
     pub(crate) now_ms: i64,
     pub(crate) events: &'a dyn EventStore,
     pub(crate) blobs: &'a dyn BlobStore,
+    pub(crate) telemetry: &'a dyn Telemetry,
+    pub(crate) clock: &'a dyn Clock,
 }
 
 /// Assembles a `Bot`'s 4-zone [`Context`] (`Zone B0` in `ctx.system`, `Zone B1..B3` in `ctx.items`).
@@ -63,19 +67,21 @@ pub(crate) async fn build_bot_context(params: BotContextBuild<'_>) -> Result<Con
         items.push(project_bot_event(ev, params.blobs).await);
     }
 
-    let dynamic_parts = collect_dynamic_hook_parts(
-        HookTarget::Bot {
+    let dynamic_parts = collect_dynamic_hook_parts(DynamicHookInput {
+        target: HookTarget::Bot {
             id: &params.record.id,
             name: &params.record.name,
             role: &params.record.role,
         },
-        params.model,
-        params.initial_events,
-        params.hooks,
-        params.max_dynamic_bytes,
-        params.now_ms,
-    )
-    .await?;
+        model: params.model,
+        initial_events: params.initial_events,
+        hooks: params.hooks,
+        max_dynamic_bytes: params.max_dynamic_bytes,
+        now_ms: params.now_ms,
+        telemetry: params.telemetry,
+        clock: params.clock,
+    })
+    .await;
     if !dynamic_parts.is_empty() {
         items.push(EventKind::User {
             parts: dynamic_parts,

@@ -11,14 +11,16 @@ use proto::event::{Event, EventKind, Part, Source};
 use serde_json::json;
 
 use crate::capability::GroupClaim;
+use crate::clock::Clock;
 use crate::error::Result;
 use crate::foreground::compactor::ForegroundCompaction;
 use crate::oracle::{Context, ModelSpec};
 use crate::runtime::{
-    ContextHook, HookTarget, StaticSlot, align_context_items, append_static_slots,
-    archived_summary_event, collect_dynamic_hook_parts,
+    ContextHook, DynamicHookInput, HookTarget, StaticSlot, align_context_items,
+    append_static_slots, archived_summary_event, collect_dynamic_hook_parts,
 };
 use crate::store::{BotSummary, EventStore, Timeline, load_uncompacted_events};
+use crate::telemetry::Telemetry;
 
 /// Compile-time neutral core protocol anchored in `Foreground Zone 0A`.
 pub(crate) const FOREGROUND_KERNEL_PROTOCOL: &str =
@@ -39,6 +41,8 @@ pub(crate) struct ForegroundContextBuild<'a> {
     pub(crate) bots_roster: &'a [BotSummary],
     pub(crate) now_ms: i64,
     pub(crate) events: &'a dyn EventStore,
+    pub(crate) telemetry: &'a dyn Telemetry,
+    pub(crate) clock: &'a dyn Clock,
 }
 
 /// Projects Foreground's 4-zone, 7-slot [`Context`].
@@ -70,15 +74,17 @@ pub(crate) async fn build_foreground_context(
         items.push(project_foreground_event(ev));
     }
 
-    let dynamic_parts = collect_dynamic_hook_parts(
-        HookTarget::Foreground,
-        params.model,
-        params.initial_events,
-        params.hooks,
-        params.max_dynamic_bytes,
-        params.now_ms,
-    )
-    .await?;
+    let dynamic_parts = collect_dynamic_hook_parts(DynamicHookInput {
+        target: HookTarget::Foreground,
+        model: params.model,
+        initial_events: params.initial_events,
+        hooks: params.hooks,
+        max_dynamic_bytes: params.max_dynamic_bytes,
+        now_ms: params.now_ms,
+        telemetry: params.telemetry,
+        clock: params.clock,
+    })
+    .await;
     if !dynamic_parts.is_empty() {
         items.push(EventKind::User {
             parts: dynamic_parts,

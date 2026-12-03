@@ -11,9 +11,12 @@ use async_trait::async_trait;
 use proto::BotId;
 use proto::event::{Event, EventKind, Part};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
+use crate::clock::Clock;
 use crate::error::Result;
 use crate::oracle::ModelSpec;
+use crate::telemetry::{Telemetry, TelemetryEntry};
 
 /// Host-configured static system-prompt extension block rendered in `Zone 0C` / `Zone B0D`
 /// in deterministic `slot_id` lexicographical order.
@@ -138,17 +141,24 @@ pub(crate) fn append_static_slots(
     }
 }
 
+/// Input bundle for [`collect_dynamic_hook_parts`].
+pub(crate) struct DynamicHookInput<'a> {
+    pub(crate) target: HookTarget<'a>,
+    pub(crate) model: &'a ModelSpec,
+    pub(crate) initial_events: &'a [Event],
+    pub(crate) hooks: &'a [Arc<dyn ContextHook>],
+    pub(crate) max_dynamic_bytes: usize,
+    pub(crate) now_ms: i64,
+    pub(crate) telemetry: &'a dyn Telemetry,
+    pub(crate) clock: &'a dyn Clock,
+}
+
 /// Extracts triggering user [`Part`]s and runs every [`ContextHook`] against a quota-bounded
-/// [`DynamicInjector`], returning all accepted `Zone 3A` parts.
-pub(crate) async fn collect_dynamic_hook_parts(
-    target: HookTarget<'_>,
-    model: &ModelSpec,
-    initial_events: &[Event],
-    hooks: &[Arc<dyn ContextHook>],
-    max_dynamic_bytes: usize,
-    now_ms: i64,
-) -> Result<Vec<Part>> {
-    let trigger_parts: Vec<Part> = initial_events
+/// [`DynamicInjector`], isolating individual hook failures into telemetry traces so third-party
+/// extensions cannot abort Foreground or `Bot` turns.
+pub(crate) async fn collect_dynamic_hook_parts(input: DynamicHookInput<'_>) -> Vec<Part> {
+    let trigger_parts: Vec<Part> = input
+        .initial_events
         .iter()
         .flat_map(|ev| match &ev.kind {
             EventKind::User { parts } => parts.clone(),
@@ -156,15 +166,30 @@ pub(crate) async fn collect_dynamic_hook_parts(
         })
         .collect();
 
-    let mut injector = DynamicInjector::new(max_dynamic_bytes);
+    let mut injector = DynamicInjector::new(input.max_dynamic_bytes);
     let view = HookView {
-        target,
-        model,
+        target: input.target,
+        model: input.model,
         trigger_parts: &trigger_parts,
-        now_ms,
+        now_ms: input.now_ms,
     };
-    for hook in hooks {
-        hook.inject(&view, &mut injector).await?;
+    let target_label = match input.target {
+        HookTarget::Foreground => "foreground".to_owned(),
+        HookTarget::Bot { id, .. } => format!("bot:{id}"),
+    };
+    for (hook_index, hook) in input.hooks.iter().enumerate() {
+        if let Err(err) = hook.inject(&view, &mut injector).await {
+            input.telemetry.record(TelemetryEntry::Trace {
+                kind: "runtime.context_hook_error".to_owned(),
+                payload: json!({
+                    "target": target_label,
+                    "hook_index": hook_index,
+                    "code": err.code(),
+                    "message": err.to_string(),
+                }),
+                created_at: input.clock.now_ms(),
+            });
+        }
     }
-    Ok(injector.into_parts())
+    injector.into_parts()
 }

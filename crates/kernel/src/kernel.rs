@@ -2,8 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Top-level `KernelConfig` and `Kernel` assembly wiring `store`, `oracle`, `capability`,
-//! `runtime`, `bot`, `gateway`, and `foreground`.
+//! Top-level `KernelConfig`, `KernelDeps`, and `Kernel` assembly wiring `store`, `oracle`,
+//! `capability`, `runtime`, `bot`, `gateway`, `foreground`, and `builtins`.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,17 +12,20 @@ use proto::event::Event;
 use serde_json::json;
 
 use crate::bot::{BotConfig, BotPool, BotPoolInit};
+use crate::builtins::build_kernel_builtins;
 use crate::cancel::CancelToken;
 use crate::capability::CapabilityRegistry;
 use crate::clock::{Clock, SystemClock};
 use crate::error::{KernelError, Result};
 use crate::foreground::{
     ForegroundCompactor, ForegroundCompactorInit, ForegroundDriver, ForegroundDriverInit,
-    build_kernel_builtins,
 };
 use crate::gateway::{Gateway, GatewayInit};
 use crate::oracle::{GenerateRequest, InferCaller, InferOutcome, Oracle};
-use crate::runtime::{ContextHook, PriorityInbox, StaticSlot};
+use crate::runtime::{
+    ContextHook, LiveConfig, LiveConfigSnapshot, PriorityInbox, RuntimeConfigPatch,
+    RuntimeConfigView, StaticSlot,
+};
 use crate::store::{BlobStore, BotRecord, BotStore, EventStore, StateStore};
 use crate::telemetry::{RuntimeMetrics, Telemetry, TelemetryEntry};
 
@@ -39,27 +42,39 @@ pub struct KernelConfig {
     /// (Bot `status_note` distillation and extension chores such as title/tag generation; `None`
     /// falls back to `default_model`).
     pub utility_model: Option<String>,
-    /// Host-configured static `Zone 0` system-prompt slots (ordered deterministically by `slot_id`).
+    /// Host-configured static `Zone 0C` / `Zone B0D` system-prompt slots (ordered by `slot_id`;
+    /// hot-updatable live via [`Kernel::upsert_static_slot`] or Control Plane `"slot.*"`).
     pub static_slots: Vec<StaticSlot>,
     /// Maximum total UTF-8 bytes rendered from `static_slots` (`32 KiB` default).
     pub max_static_slot_bytes: usize,
     /// Maximum per-turn UTF-8 bytes accepted from dynamic `ContextHook`s (`16 KiB` default).
     pub max_dynamic_hook_bytes: usize,
+    /// Sliding liveness timeout shared by Foreground and `Bot` capability calls without `Heartbeat`
+    /// progress (`3 mins` default; `Duration::ZERO` disables).
+    pub capability_idle_timeout: Duration,
+    /// Repetitive capability calls before injecting a corrective warning across Foreground and `Bot`s (`3` default).
+    pub stuck_warn_threshold: usize,
+    /// Repetitive capability calls before aborting the active run across Foreground and `Bot`s (`5` default).
+    pub stuck_abort_threshold: usize,
+    /// Maximum inline output bytes before offloading to `BlobStore`, also capping `read_blob` slices (`32 KiB` default).
+    pub max_inline_result_bytes: usize,
     /// Context window percentage triggering post-turn async Foreground compaction (`75` default; `0` disables).
     pub foreground_compaction_watermark_pct: u8,
     /// Minimum complete `User` turn groups retained uncompressed on `Timeline::Foreground` (`6` default).
     pub foreground_min_recent_groups: usize,
-    /// Bounded depth of Foreground's `PriorityInbox` (`1024` default).
+    /// Bounded depth of Foreground's `PriorityInbox` (`1024` default; startup-fixed).
     pub foreground_inbox_capacity: usize,
-    /// Bounded per-session transient `StreamFrame` buffer capacity in `Gateway` (`128` default).
+    /// Bounded per-session transient `StreamFrame` buffer capacity in `Gateway` (`128` default; startup-fixed).
     pub session_stream_capacity: usize,
-    /// Maximum events returned per `ClientFrame::Sync` page (`256` default).
+    /// Maximum events returned per `ClientFrame::Sync` page (`256` default; startup-fixed).
     pub max_sync_batch: usize,
-    /// Interval between automatic `TelemetryEntry::Metrics` samples in [`Kernel::run`] (`30s` default).
+    /// Interval between automatic `TelemetryEntry::Metrics` samples in [`Kernel::run`] (`30s` default; `Duration::ZERO` disables).
     pub metrics_sample_interval: Duration,
+    /// Interval between automatic [`Kernel::sweep_expired_blobs`] runs in [`Kernel::run`] (`1 hour` default; `Duration::ZERO` disables).
+    pub blob_sweep_interval: Duration,
     /// Retention horizon for unpinned ephemeral blobs (`72 hours` default).
     pub ephemeral_blob_ttl: Duration,
-    /// Specialist `BotPool` configuration and guardrails.
+    /// Specialist `BotPool` parameters.
     pub bot: BotConfig,
 }
 
@@ -72,12 +87,17 @@ impl Default for KernelConfig {
             static_slots: Vec::new(),
             max_static_slot_bytes: 32 * 1024,
             max_dynamic_hook_bytes: 16 * 1024,
+            capability_idle_timeout: Duration::from_mins(3),
+            stuck_warn_threshold: 3,
+            stuck_abort_threshold: 5,
+            max_inline_result_bytes: 32 * 1024,
             foreground_compaction_watermark_pct: 75,
             foreground_min_recent_groups: 6,
             foreground_inbox_capacity: 1024,
             session_stream_capacity: 128,
             max_sync_batch: 256,
             metrics_sample_interval: Duration::from_secs(30),
+            blob_sweep_interval: Duration::from_hours(1),
             ephemeral_blob_ttl: Duration::from_hours(72),
             bot: BotConfig::default(),
         }
@@ -96,6 +116,49 @@ impl KernelConfig {
     pub fn resolved_utility_model(&self) -> &str {
         self.utility_model.as_deref().unwrap_or(&self.default_model)
     }
+
+    fn into_live_snapshot(self) -> LiveConfigSnapshot {
+        LiveConfigSnapshot {
+            default_model: self.default_model,
+            bot_model: self.bot_model,
+            utility_model: self.utility_model,
+            static_slots: Arc::from(self.static_slots),
+            max_static_slot_bytes: self.max_static_slot_bytes,
+            max_dynamic_hook_bytes: self.max_dynamic_hook_bytes,
+            capability_idle_timeout: self.capability_idle_timeout,
+            stuck_warn_threshold: self.stuck_warn_threshold,
+            stuck_abort_threshold: self.stuck_abort_threshold,
+            max_inline_result_bytes: self.max_inline_result_bytes,
+            foreground_compaction_watermark_pct: self.foreground_compaction_watermark_pct,
+            foreground_min_recent_groups: self.foreground_min_recent_groups,
+            ephemeral_blob_ttl: self.ephemeral_blob_ttl,
+            bot_roster_size: self.bot.roster_size,
+            bot_inbox_capacity: self.bot.inbox_capacity,
+            bot_max_hops: self.bot.max_bot_hops,
+            bot_default_budget: self.bot.default_budget,
+            bot_compaction_watermark_pct: self.bot.compaction_watermark_pct,
+            bot_min_recent_steps: self.bot.min_recent_steps,
+            bot_max_status_note_bytes: self.bot.max_status_note_bytes,
+        }
+    }
+}
+
+/// Pluggable persistence, oracle, telemetry, and hook boundaries injected into [`Kernel`].
+pub struct KernelDeps {
+    /// Authoritative three-timeline append-only event tape.
+    pub events: Arc<dyn EventStore>,
+    /// Persistent specialist `Bot` registry.
+    pub bots: Arc<dyn BotStore>,
+    /// Atomic key-value store for tokens, compaction cursors, and pending channel markers.
+    pub state: Arc<dyn StateStore>,
+    /// Content-addressed binary asset store.
+    pub blobs: Arc<dyn BlobStore>,
+    /// Multi-vendor streaming LLM inference boundary.
+    pub oracle: Arc<dyn Oracle>,
+    /// Asynchronous usage, metrics, and trace sink.
+    pub telemetry: Arc<dyn Telemetry>,
+    /// Optional per-turn dynamic `Zone 3A` context extension hooks.
+    pub hooks: Vec<Arc<dyn ContextHook>>,
 }
 
 /// Complete cloud-authoritative microkernel assembling `Gateway`, `PriorityInbox`, `BotPool`,
@@ -111,16 +174,19 @@ pub struct Kernel {
     gateway: Arc<Gateway>,
     foreground: ForegroundDriver,
     infer: InferCaller,
-    config: KernelConfig,
+    live_config: Arc<LiveConfig>,
+    metrics_sample_interval: Duration,
+    blob_sweep_interval: Duration,
     shutdown: CancelToken,
 }
 
 impl std::fmt::Debug for Kernel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let cfg = self.live_config.snapshot();
         f.debug_struct("Kernel")
-            .field("default_model", &self.config.default_model)
-            .field("bot_model", &self.config.bot_model)
-            .field("utility_model", &self.config.utility_model)
+            .field("default_model", &cfg.default_model)
+            .field("bot_model", &cfg.bot_model)
+            .field("utility_model", &cfg.utility_model)
             .field("active_bots", &self.bots.active_count())
             .finish_non_exhaustive()
     }
@@ -128,54 +194,34 @@ impl std::fmt::Debug for Kernel {
 
 impl Kernel {
     /// Constructs a [`Kernel`] backed by [`SystemClock`].
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        config: KernelConfig,
-        events: Arc<dyn EventStore>,
-        bot_store: Arc<dyn BotStore>,
-        state: Arc<dyn StateStore>,
-        blobs: Arc<dyn BlobStore>,
-        oracle: Arc<dyn Oracle>,
-        telemetry: Arc<dyn Telemetry>,
-        capabilities: Option<Arc<CapabilityRegistry>>,
-        hooks: Vec<Arc<dyn ContextHook>>,
-    ) -> Self {
-        Self::with_clock(
-            config,
-            Arc::new(SystemClock::new()),
-            events,
-            bot_store,
-            state,
-            blobs,
-            oracle,
-            telemetry,
-            capabilities,
-            hooks,
-        )
+    pub fn new(config: KernelConfig, deps: KernelDeps) -> Self {
+        Self::with_clock(config, Arc::new(SystemClock::new()), deps)
     }
 
     /// Constructs a [`Kernel`] with an explicit [`Clock`] (enabling deterministic `ManualClock` tests).
-    #[allow(clippy::too_many_arguments)]
-    pub fn with_clock(
-        config: KernelConfig,
-        clock: Arc<dyn Clock>,
-        events: Arc<dyn EventStore>,
-        bot_store: Arc<dyn BotStore>,
-        state: Arc<dyn StateStore>,
-        blobs: Arc<dyn BlobStore>,
-        oracle: Arc<dyn Oracle>,
-        telemetry: Arc<dyn Telemetry>,
-        capabilities: Option<Arc<CapabilityRegistry>>,
-        hooks: Vec<Arc<dyn ContextHook>>,
-    ) -> Self {
+    pub fn with_clock(config: KernelConfig, clock: Arc<dyn Clock>, deps: KernelDeps) -> Self {
+        let foreground_inbox_capacity = config.foreground_inbox_capacity;
+        let max_concurrent_bots = config.bot.max_concurrent_bots;
+        let session_stream_capacity = config.session_stream_capacity;
+        let max_sync_batch = config.max_sync_batch;
+        let metrics_sample_interval = config.metrics_sample_interval;
+        let blob_sweep_interval = config.blob_sweep_interval;
+
         let metrics = Arc::new(RuntimeMetrics::new());
-        let capabilities = capabilities
-            .unwrap_or_else(|| Arc::new(CapabilityRegistry::with_metrics(Arc::clone(&metrics))));
+        let capabilities = Arc::new(CapabilityRegistry::with_metrics(Arc::clone(&metrics)));
         let foreground_inbox = Arc::new(PriorityInbox::with_metrics(
-            config.foreground_inbox_capacity,
+            foreground_inbox_capacity,
             Arc::clone(&metrics),
         ));
+        let live_config = Arc::new(LiveConfig::new(config.into_live_snapshot()));
         let shutdown = CancelToken::new();
+
+        let hooks: Arc<[Arc<dyn ContextHook>]> = Arc::from(deps.hooks);
+        let events = deps.events;
+        let state = deps.state;
+        let blobs = deps.blobs;
+        let oracle = deps.oracle;
+        let telemetry = deps.telemetry;
 
         let infer = InferCaller::new(
             Arc::clone(&clock),
@@ -185,22 +231,13 @@ impl Kernel {
             Arc::clone(&metrics),
         );
 
-        let mut sorted_slots = config.static_slots.clone();
-        sorted_slots.sort_by(|a, b| a.slot_id.cmp(&b.slot_id));
-        let static_slots: Arc<[StaticSlot]> = Arc::from(sorted_slots);
-        let hooks: Arc<[Arc<dyn ContextHook>]> = Arc::from(hooks);
-
         let bots = Arc::new(BotPool::new(BotPoolInit {
-            config: config.bot.clone(),
-            model: config.resolved_bot_model().to_owned(),
-            utility_model: config.resolved_utility_model().to_owned(),
-            max_static_bytes: config.max_static_slot_bytes,
-            max_dynamic_bytes: config.max_dynamic_hook_bytes,
-            static_slots: Arc::clone(&static_slots),
+            max_concurrent_bots,
+            live_config: Arc::clone(&live_config),
             hooks: Arc::clone(&hooks),
             clock: Arc::clone(&clock),
             events: Arc::clone(&events),
-            bots: bot_store,
+            bots: deps.bots,
             blobs: Arc::clone(&blobs),
             oracle: Arc::clone(&oracle),
             infer: infer.clone(),
@@ -222,9 +259,9 @@ impl Kernel {
             capabilities: Arc::clone(&capabilities),
             bots: Arc::clone(&bots),
             foreground_inbox: Arc::clone(&foreground_inbox),
-            session_stream_capacity: config.session_stream_capacity,
-            max_sync_batch: config.max_sync_batch,
-            ephemeral_blob_ttl: config.ephemeral_blob_ttl,
+            session_stream_capacity,
+            max_sync_batch,
+            live_config: Arc::clone(&live_config),
         }));
 
         let builtins = build_kernel_builtins(
@@ -232,27 +269,26 @@ impl Kernel {
             &foreground_inbox,
             &events,
             &gateway,
-            config.bot.max_inline_result_bytes,
+            live_config.max_inline_atomic(),
         );
         capabilities.register_kernel_builtins(builtins);
 
-        let foreground = assemble_foreground_driver(AssembleForegroundParams {
-            config: &config,
-            static_slots,
+        let foreground = assemble_foreground_driver(ForegroundAssembly {
+            live_config: &live_config,
             hooks,
-            foreground_inbox: Arc::clone(&foreground_inbox),
-            gateway: Arc::clone(&gateway),
-            bots: Arc::clone(&bots),
-            capabilities: Arc::clone(&capabilities),
+            inbox: &foreground_inbox,
+            gateway: &gateway,
+            bots: &bots,
+            capabilities: &capabilities,
             events,
             state,
             blobs: Arc::clone(&blobs),
             oracle,
-            infer: infer.clone(),
-            telemetry: Arc::clone(&telemetry),
-            metrics: Arc::clone(&metrics),
-            clock: Arc::clone(&clock),
-            shutdown: shutdown.clone(),
+            infer: &infer,
+            telemetry: &telemetry,
+            metrics: &metrics,
+            clock: &clock,
+            shutdown: &shutdown,
         });
 
         Self {
@@ -266,7 +302,9 @@ impl Kernel {
             gateway,
             foreground,
             infer,
-            config,
+            live_config,
+            metrics_sample_interval,
+            blob_sweep_interval,
             shutdown,
         }
     }
@@ -301,22 +339,57 @@ impl Kernel {
         &self.metrics
     }
 
-    /// Returns the resolved primary Foreground model route/ID.
+    /// Returns the currently active primary Foreground model route/ID.
     #[inline]
-    pub fn default_model(&self) -> &str {
-        &self.config.default_model
+    pub fn default_model(&self) -> String {
+        self.live_config.snapshot().default_model.clone()
     }
 
-    /// Returns the resolved specialist `Bot` model route/ID (falling back to `default_model`).
+    /// Returns the currently active specialist `Bot` model route/ID (falling back to `default_model`).
     #[inline]
-    pub fn bot_model(&self) -> &str {
-        self.config.resolved_bot_model()
+    pub fn bot_model(&self) -> String {
+        self.live_config.snapshot().resolved_bot_model().to_owned()
     }
 
-    /// Returns the resolved auxiliary utility model route/ID (falling back to `default_model`).
+    /// Returns the currently active auxiliary utility model route/ID (falling back to `default_model`).
     #[inline]
-    pub fn utility_model(&self) -> &str {
-        self.config.resolved_utility_model()
+    pub fn utility_model(&self) -> String {
+        self.live_config
+            .snapshot()
+            .resolved_utility_model()
+            .to_owned()
+    }
+
+    /// Returns an `O(1)` snapshot of the sorted static `Zone 0C` / `Zone B0D` prompt slots.
+    #[inline]
+    pub fn static_slots(&self) -> Arc<[StaticSlot]> {
+        Arc::clone(&self.live_config.snapshot().static_slots)
+    }
+
+    /// Hot-upserts a static prompt slot (e.g. persona/rules) by `slot_id`, taking effect on the next turn.
+    pub fn upsert_static_slot(&self, slot: StaticSlot) -> Result<()> {
+        self.live_config.upsert_static_slot(slot)?;
+        Ok(())
+    }
+
+    /// Hot-removes a static prompt slot by `slot_id`, returning `true` if one existed.
+    pub fn remove_static_slot(&self, slot_id: &str) -> bool {
+        self.live_config.remove_static_slot(slot_id)
+    }
+
+    /// Atomically replaces all static prompt slots (validated and sorted by `slot_id`).
+    pub fn replace_static_slots(&self, slots: Vec<StaticSlot>) -> Result<()> {
+        self.live_config.replace_static_slots(slots)
+    }
+
+    /// Returns a serializable snapshot of all hot-reloadable runtime configuration fields.
+    pub fn runtime_config(&self) -> RuntimeConfigView {
+        self.live_config.view()
+    }
+
+    /// Atomically validates and applies a partial hot-reload configuration patch without restart.
+    pub fn update_runtime_config(&self, patch: &RuntimeConfigPatch) -> Result<RuntimeConfigView> {
+        self.live_config.apply_patch(patch)
     }
 
     /// Executes a metered single-shot non-tool LLM generation request.
@@ -345,9 +418,10 @@ impl Kernel {
         });
     }
 
-    /// Garbage-collects unpinned ephemeral blobs older than `config.ephemeral_blob_ttl`.
+    /// Garbage-collects unpinned ephemeral blobs older than the active `ephemeral_blob_ttl`.
     pub async fn sweep_expired_blobs(&self) -> Result<u64> {
-        let ttl_ms = i64::try_from(self.config.ephemeral_blob_ttl.as_millis()).unwrap_or(i64::MAX);
+        let ttl = self.live_config.snapshot().ephemeral_blob_ttl;
+        let ttl_ms = i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX);
         let cutoff_ms = self.clock.now_ms().saturating_sub(ttl_ms);
         self.blobs.sweep_expired(cutoff_ms).await
     }
@@ -373,10 +447,10 @@ impl Kernel {
         self.foreground.step().await
     }
 
-    /// Runs the Foreground loop and periodic metrics sampler until [`Kernel::shutdown`] triggers.
+    /// Runs the Foreground loop, periodic metrics sampler, and optional blob sweeper until [`Kernel::shutdown`].
     pub async fn run(&self) -> Result<()> {
         let _shutdown_guard = self.shutdown.drop_guard();
-        let fg_loop = async {
+        let foreground_loop = async {
             loop {
                 match self.step().await {
                     Ok(_) => {}
@@ -396,7 +470,11 @@ impl Kernel {
             }
         };
 
-        let (res, ()) = tokio::join!(fg_loop, self.run_metrics_sampler());
+        let (res, (), ()) = tokio::join!(
+            foreground_loop,
+            self.run_metrics_sampler(),
+            self.run_blob_sweeper(),
+        );
         self.shutdown.cancel();
         self.bots.drain().await;
         self.foreground.drain_compactor().await;
@@ -405,7 +483,7 @@ impl Kernel {
     }
 
     async fn run_metrics_sampler(&self) {
-        let interval = self.config.metrics_sample_interval;
+        let interval = self.metrics_sample_interval;
         if interval.is_zero() {
             self.shutdown.cancelled().await;
             return;
@@ -422,63 +500,85 @@ impl Kernel {
             self.sample_metrics();
         }
     }
+
+    async fn run_blob_sweeper(&self) {
+        let interval = self.blob_sweep_interval;
+        if interval.is_zero() {
+            self.shutdown.cancelled().await;
+            return;
+        }
+        let Some(first_tick) = tokio::time::Instant::now().checked_add(interval) else {
+            self.shutdown.cancelled().await;
+            return;
+        };
+
+        let mut ticker = tokio::time::interval_at(first_tick, interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        while self
+            .shutdown
+            .run_until_cancelled(ticker.tick())
+            .await
+            .is_some()
+        {
+            if let Err(err) = self.sweep_expired_blobs().await {
+                self.telemetry.record(TelemetryEntry::Trace {
+                    kind: "kernel.blob_sweep_error".to_owned(),
+                    payload: json!({
+                        "code": err.code(),
+                        "message": err.to_string(),
+                    }),
+                    created_at: self.clock.now_ms(),
+                });
+            }
+        }
+    }
 }
 
-struct AssembleForegroundParams<'a> {
-    config: &'a KernelConfig,
-    static_slots: Arc<[StaticSlot]>,
+struct ForegroundAssembly<'a> {
+    live_config: &'a Arc<LiveConfig>,
     hooks: Arc<[Arc<dyn ContextHook>]>,
-    foreground_inbox: Arc<PriorityInbox>,
-    gateway: Arc<Gateway>,
-    bots: Arc<BotPool>,
-    capabilities: Arc<CapabilityRegistry>,
+    inbox: &'a Arc<PriorityInbox>,
+    gateway: &'a Arc<Gateway>,
+    bots: &'a Arc<BotPool>,
+    capabilities: &'a Arc<CapabilityRegistry>,
     events: Arc<dyn EventStore>,
     state: Arc<dyn StateStore>,
     blobs: Arc<dyn BlobStore>,
     oracle: Arc<dyn Oracle>,
-    infer: InferCaller,
-    telemetry: Arc<dyn Telemetry>,
-    metrics: Arc<RuntimeMetrics>,
-    clock: Arc<dyn Clock>,
-    shutdown: CancelToken,
+    infer: &'a InferCaller,
+    telemetry: &'a Arc<dyn Telemetry>,
+    metrics: &'a Arc<RuntimeMetrics>,
+    clock: &'a Arc<dyn Clock>,
+    shutdown: &'a CancelToken,
 }
 
-fn assemble_foreground_driver(params: AssembleForegroundParams<'_>) -> ForegroundDriver {
+fn assemble_foreground_driver(params: ForegroundAssembly<'_>) -> ForegroundDriver {
     let compactor = Arc::new(ForegroundCompactor::new(ForegroundCompactorInit {
-        model: params.config.default_model.clone(),
-        watermark_pct: params.config.foreground_compaction_watermark_pct,
-        min_recent_groups: params.config.foreground_min_recent_groups,
+        live_config: Arc::clone(params.live_config),
         infer: params.infer.clone(),
         events: Arc::clone(&params.events),
         state: Arc::clone(&params.state),
-        telemetry: Arc::clone(&params.telemetry),
-        clock: Arc::clone(&params.clock),
+        telemetry: Arc::clone(params.telemetry),
+        clock: Arc::clone(params.clock),
         shutdown: params.shutdown.clone(),
     }));
 
     ForegroundDriver::new(ForegroundDriverInit {
-        model: params.config.default_model.clone(),
-        max_static_bytes: params.config.max_static_slot_bytes,
-        max_dynamic_bytes: params.config.max_dynamic_hook_bytes,
-        capability_idle_timeout: params.config.bot.capability_idle_timeout,
-        stuck_warn_threshold: params.config.bot.stuck_warn_threshold,
-        stuck_abort_threshold: params.config.bot.stuck_abort_threshold,
-        max_inline_bytes: params.config.bot.max_inline_result_bytes,
-        static_slots: params.static_slots,
+        live_config: Arc::clone(params.live_config),
         hooks: params.hooks,
-        inbox: params.foreground_inbox,
+        inbox: Arc::clone(params.inbox),
         compactor,
-        gateway: params.gateway,
-        bots: params.bots,
-        capabilities: params.capabilities,
+        gateway: Arc::clone(params.gateway),
+        bots: Arc::clone(params.bots),
+        capabilities: Arc::clone(params.capabilities),
         events: params.events,
         state: params.state,
         blobs: params.blobs,
         oracle: params.oracle,
-        infer: params.infer,
-        telemetry: params.telemetry,
-        metrics: params.metrics,
-        clock: params.clock,
-        shutdown: params.shutdown,
+        infer: params.infer.clone(),
+        telemetry: Arc::clone(params.telemetry),
+        metrics: Arc::clone(params.metrics),
+        clock: Arc::clone(params.clock),
+        shutdown: params.shutdown.clone(),
     })
 }

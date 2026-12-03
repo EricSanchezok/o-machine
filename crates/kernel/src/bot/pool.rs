@@ -8,7 +8,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
 
 use async_trait::async_trait;
 use proto::event::{Event, EventKind, Part, Priority, Source};
@@ -25,8 +24,8 @@ use crate::clock::Clock;
 use crate::error::{KernelError, Result};
 use crate::oracle::{Context, GenerateRequest, InferCaller, InferDelta, ModelSpec, Oracle};
 use crate::runtime::{
-    ContextHook, Envelope, PriorityInbox, StaticSlot, TurnDeps, TurnHost, TurnOutcome,
-    prepend_attribution, run_turn,
+    ContextHook, Envelope, LiveConfig, LiveConfigSnapshot, PriorityInbox, TurnDeps, TurnHost,
+    TurnOutcome, prepend_attribution, run_turn,
 };
 use crate::store::{
     BlobStore, BotAnchor, BotPage, BotQuery, BotRecord, BotStatus, BotStore, BotSummary,
@@ -42,27 +41,19 @@ const RESTART_INTERRUPTED_NOTE: &str = "interrupted by kernel restart";
 const BOT_STATUS_NOTE_SYSTEM_PROMPT: &str =
     include_str!("../../prompts/bot_status_note_system.md").trim_ascii();
 
-/// Operational parameters for [`BotPool`].
+/// Operational parameters dedicated to [`BotPool`].
 #[derive(Debug, Clone)]
 pub struct BotConfig {
-    /// Maximum simultaneously executing `Bot` turns (`32` default).
+    /// Maximum simultaneously executing `Bot` turns (`32` default; startup-fixed semaphore permits).
     pub max_concurrent_bots: usize,
     /// Maximum non-`Closed` `BotSummary` entries cached for Foreground's `Zone 3B` (`64` default).
     pub roster_size: usize,
-    /// Bounded `PriorityInbox` depth per running `Bot` (`256` default).
+    /// Bounded `PriorityInbox` depth per newly awakened `Bot` (`256` default).
     pub inbox_capacity: usize,
     /// Maximum peer-to-peer `Bot -> Bot` `talk` hops before requiring Foreground coordination (`8` default).
     pub max_bot_hops: u8,
-    /// Sliding liveness timeout for a capability call without `Heartbeat` progress (`3 mins` default).
-    pub capability_idle_timeout: Duration,
     /// Optional per-run duration/token/cost guardrails (`RunBudget::default()` = all `None`).
     pub default_budget: RunBudget,
-    /// Repetitive capability calls before injecting a corrective warning (`3` default).
-    pub stuck_warn_threshold: usize,
-    /// Repetitive capability calls before aborting the run (`5` default).
-    pub stuck_abort_threshold: usize,
-    /// Maximum inline `Part::Text` bytes before offloading to `BlobStore` (`32 KiB` default).
-    pub max_inline_result_bytes: usize,
     /// Context window percentage triggering step-synchronous Bot compaction (`75` default; `0` disables).
     pub compaction_watermark_pct: u8,
     /// Minimum trailing atomic step units retained uncompressed when compacting (`6` default).
@@ -79,11 +70,7 @@ impl Default for BotConfig {
             roster_size: 64,
             inbox_capacity: 256,
             max_bot_hops: 8,
-            capability_idle_timeout: Duration::from_mins(3),
             default_budget: RunBudget::default(),
-            stuck_warn_threshold: 3,
-            stuck_abort_threshold: 5,
-            max_inline_result_bytes: 32 * 1024,
             compaction_watermark_pct: 75,
             min_recent_steps: 6,
             max_status_note_bytes: DEFAULT_MAX_STATUS_NOTE_BYTES,
@@ -92,12 +79,8 @@ impl Default for BotConfig {
 }
 
 pub(crate) struct BotPoolInit {
-    pub(crate) config: BotConfig,
-    pub(crate) model: String,
-    pub(crate) utility_model: String,
-    pub(crate) max_static_bytes: usize,
-    pub(crate) max_dynamic_bytes: usize,
-    pub(crate) static_slots: Arc<[StaticSlot]>,
+    pub(crate) max_concurrent_bots: usize,
+    pub(crate) live_config: Arc<LiveConfig>,
     pub(crate) hooks: Arc<[Arc<dyn ContextHook>]>,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) events: Arc<dyn EventStore>,
@@ -120,12 +103,7 @@ struct ActiveBotHandle {
 
 /// Persistent specialist `Bot` lifecycle manager and concurrent execution pool.
 pub struct BotPool {
-    config: BotConfig,
-    model: String,
-    utility_model: String,
-    max_static_bytes: usize,
-    max_dynamic_bytes: usize,
-    static_slots: Arc<[StaticSlot]>,
+    live_config: Arc<LiveConfig>,
     hooks: Arc<[Arc<dyn ContextHook>]>,
     clock: Arc<dyn Clock>,
     events: Arc<dyn EventStore>,
@@ -156,14 +134,9 @@ impl std::fmt::Debug for BotPool {
 
 impl BotPool {
     pub(crate) fn new(init: BotPoolInit) -> Self {
-        let permits = init.config.max_concurrent_bots.max(1);
+        let permits = init.max_concurrent_bots.max(1);
         Self {
-            config: init.config,
-            model: init.model,
-            utility_model: init.utility_model,
-            max_static_bytes: init.max_static_bytes,
-            max_dynamic_bytes: init.max_dynamic_bytes,
-            static_slots: init.static_slots,
+            live_config: init.live_config,
             hooks: init.hooks,
             clock: init.clock,
             events: init.events,
@@ -199,10 +172,10 @@ impl BotPool {
             .len()
     }
 
-    /// Configured peer-to-peer `Bot -> Bot` hop ceiling.
+    /// Current peer-to-peer `Bot -> Bot` hop ceiling.
     #[inline]
     pub fn max_bot_hops(&self) -> u8 {
-        self.config.max_bot_hops
+        self.live_config.snapshot().bot_max_hops
     }
 
     /// Returns an `O(1)` snapshot of the top 64 non-`Closed` Bots (`Running` first, `updated_at DESC`).
@@ -357,10 +330,9 @@ impl BotPool {
                     )));
                 }
                 let next_hop = hop.saturating_add(1);
-                if next_hop > self.config.max_bot_hops {
-                    return Err(KernelError::BotHopLimitExceeded {
-                        max_hops: self.config.max_bot_hops,
-                    });
+                let max_hops = self.live_config.snapshot().bot_max_hops;
+                if next_hop > max_hops {
+                    return Err(KernelError::BotHopLimitExceeded { max_hops });
                 }
                 let mut src = Source::new(SourceId::new(format!("bot:{id}"))?, "bot");
                 src.meta.insert("bot_name".to_owned(), json!(name));
@@ -374,7 +346,8 @@ impl BotPool {
         bot_id: &BotId,
         envelope: Envelope,
     ) -> Result<()> {
-        let inbox = Arc::new(PriorityInbox::new(self.config.inbox_capacity));
+        let inbox_capacity = self.live_config.snapshot().bot_inbox_capacity;
+        let inbox = Arc::new(PriorityInbox::new(inbox_capacity));
         inbox.deliver(envelope)?;
         let turn_abort = self.shutdown.child();
         let closing = Arc::new(AtomicBool::new(false));
@@ -559,7 +532,8 @@ impl BotPool {
     }
 
     async fn refresh_roster(&self) -> Result<()> {
-        let list = self.bots.list_roster(self.config.roster_size).await?;
+        let roster_size = self.live_config.snapshot().bot_roster_size;
+        let list = self.bots.list_roster(roster_size).await?;
         let mut guard = self
             .roster_cache
             .write()
@@ -694,12 +668,15 @@ impl BotPool {
             });
         }
 
+        let cfg = self.live_config.snapshot();
+        let bot_model = cfg.resolved_bot_model();
         let model_spec = self
             .oracle
-            .model(&self.model)
-            .unwrap_or_else(|| ModelSpec::fallback(&self.model));
+            .model(bot_model)
+            .unwrap_or_else(|| ModelSpec::fallback(bot_model));
         let mut host = BotTurnHost {
             pool: self,
+            cfg: Arc::clone(&cfg),
             actor_id: format!("bot:{bot_id}"),
             record,
             current_hop: 0,
@@ -714,27 +691,29 @@ impl BotPool {
             record: &host.record,
             model: &model_spec,
             group_instructions: &group_instructions,
-            static_slots: &self.static_slots,
-            max_static_bytes: self.max_static_bytes,
+            static_slots: &cfg.static_slots,
+            max_static_bytes: cfg.max_static_slot_bytes,
             hooks: &self.hooks,
-            max_dynamic_bytes: self.max_dynamic_bytes,
+            max_dynamic_bytes: cfg.max_dynamic_hook_bytes,
             turn_start_id,
             initial_events: &initial_events,
             now_ms: self.clock.now_ms(),
             events: self.events.as_ref(),
             blobs: self.blobs.as_ref(),
+            telemetry: self.telemetry.as_ref(),
+            clock: self.clock.as_ref(),
         })
         .await?;
 
         let bot_specs = self.capabilities.bot_capabilities();
         let deps = TurnDeps {
-            model: &self.model,
+            model: bot_model,
             capability_specs: &bot_specs,
-            budget: self.config.default_budget.clone(),
-            capability_idle_timeout: self.config.capability_idle_timeout,
-            stuck_warn_threshold: self.config.stuck_warn_threshold,
-            stuck_abort_threshold: self.config.stuck_abort_threshold,
-            max_inline_bytes: self.config.max_inline_result_bytes,
+            budget: cfg.bot_default_budget.clone(),
+            capability_idle_timeout: cfg.capability_idle_timeout,
+            stuck_warn_threshold: cfg.stuck_warn_threshold,
+            stuck_abort_threshold: cfg.stuck_abort_threshold,
+            max_inline_bytes: cfg.max_inline_result_bytes,
             infer: &self.infer,
             registry: &self.capabilities,
             blobs: &self.blobs,
@@ -780,7 +759,8 @@ impl BotPool {
         event: &Event,
         closing: &AtomicBool,
     ) -> Option<String> {
-        let max_bytes = self.config.max_status_note_bytes;
+        let cfg = self.live_config.snapshot();
+        let max_bytes = cfg.bot_max_status_note_bytes;
         if max_bytes == 0 {
             return None;
         }
@@ -792,6 +772,7 @@ impl BotPool {
             return Some(crate::text::truncate_utf8(&text, max_bytes, "..."));
         }
 
+        let utility_model = cfg.resolved_utility_model();
         let caller = format!("kernel:bot_status_note:{bot_id}");
         let excerpt = crate::text::excerpt_head_tail(
             &text,
@@ -800,7 +781,7 @@ impl BotPool {
         );
         let req = GenerateRequest::prompt(
             &caller,
-            &self.utility_model,
+            utility_model,
             BOT_STATUS_NOTE_SYSTEM_PROMPT,
             excerpt,
         )
@@ -813,21 +794,32 @@ impl BotPool {
                 if !compact.is_empty() {
                     return Some(crate::text::truncate_utf8(&compact, max_bytes, "..."));
                 }
-                self.record_status_note_fallback(bot_id, "empty_summary", None);
+                self.record_status_note_fallback(bot_id, utility_model, "empty_summary", None);
             }
             Err(err) => {
-                self.record_status_note_fallback(bot_id, err.code(), Some(&err.to_string()));
+                self.record_status_note_fallback(
+                    bot_id,
+                    utility_model,
+                    err.code(),
+                    Some(&err.to_string()),
+                );
             }
         }
         Some(crate::text::truncate_utf8(&text, max_bytes, "..."))
     }
 
-    fn record_status_note_fallback(&self, bot_id: &BotId, reason: &str, message: Option<&str>) {
+    fn record_status_note_fallback(
+        &self,
+        bot_id: &BotId,
+        model: &str,
+        reason: &str,
+        message: Option<&str>,
+    ) {
         self.telemetry.record(TelemetryEntry::Trace {
             kind: "bot.status_note_fallback".to_owned(),
             payload: json!({
                 "bot_id": bot_id,
-                "model": self.utility_model,
+                "model": model,
                 "reason": reason,
                 "message": message,
             }),
@@ -890,9 +882,9 @@ impl BotPool {
             }
             Err(err) => {
                 let msg = err.to_string();
-                let note = (self.config.max_status_note_bytes > 0).then(|| {
-                    crate::text::truncate_utf8(&msg, self.config.max_status_note_bytes, "...")
-                });
+                let max_bytes = self.live_config.snapshot().bot_max_status_note_bytes;
+                let note =
+                    (max_bytes > 0).then(|| crate::text::truncate_utf8(&msg, max_bytes, "..."));
                 let res = self
                     .bots
                     .update_status(
@@ -915,6 +907,7 @@ impl BotPool {
 
 struct BotTurnHost<'a> {
     pool: &'a BotPool,
+    cfg: Arc<LiveConfigSnapshot>,
     actor_id: String,
     record: BotRecord,
     current_hop: u8,
@@ -1014,10 +1007,10 @@ impl TurnHost for BotTurnHost<'_> {
     async fn maybe_compact_after_step(&mut self, usage: &Usage, ctx: &mut Context) -> Result<()> {
         let _ = maybe_compact_bot(
             BotCompactionDeps {
-                model: &self.pool.model,
+                model: self.cfg.resolved_bot_model(),
                 max_context_tokens: self.max_context_tokens,
-                watermark_pct: self.pool.config.compaction_watermark_pct,
-                min_recent_steps: self.pool.config.min_recent_steps,
+                watermark_pct: self.cfg.bot_compaction_watermark_pct,
+                min_recent_steps: self.cfg.bot_min_recent_steps,
                 infer: &self.pool.infer,
                 events: self.pool.events.as_ref(),
                 bots: self.pool.bots.as_ref(),
@@ -1037,7 +1030,7 @@ impl TurnHost for BotTurnHost<'_> {
     async fn emergency_compact(&mut self, ctx: &mut Context, cancel: &CancelToken) -> Result<bool> {
         match compact_bot_now(
             BotCompactionDeps {
-                model: &self.pool.model,
+                model: self.cfg.resolved_bot_model(),
                 max_context_tokens: self.max_context_tokens,
                 watermark_pct: 100,
                 min_recent_steps: 1,

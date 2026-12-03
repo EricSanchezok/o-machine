@@ -5,12 +5,11 @@
 //! Post-turn single-flight asynchronous Foreground compactor persisting cursor & summary
 //! atomically at `StateStore["kernel:foreground:compaction"]` via `compare_and_set_typed`.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 
 use crate::cancel::CancelToken;
@@ -18,7 +17,7 @@ use crate::clock::Clock;
 use crate::error::Result;
 use crate::oracle::{GenerateRequest, InferCaller};
 use crate::runtime::{
-    archive_transcript_budget, exceeds_compaction_watermark, format_archive_transcript,
+    LiveConfig, archive_transcript_budget, exceeds_compaction_watermark, format_archive_transcript,
     select_foreground_cut,
 };
 use crate::store::{EventStore, StateStore, Timeline, load_uncompacted_events};
@@ -48,9 +47,7 @@ impl Drop for InFlightGuard {
 }
 
 pub(crate) struct ForegroundCompactorInit {
-    pub(crate) model: String,
-    pub(crate) watermark_pct: u8,
-    pub(crate) min_recent_groups: usize,
+    pub(crate) live_config: Arc<LiveConfig>,
     pub(crate) infer: InferCaller,
     pub(crate) events: Arc<dyn EventStore>,
     pub(crate) state: Arc<dyn StateStore>,
@@ -61,9 +58,7 @@ pub(crate) struct ForegroundCompactorInit {
 
 /// Non-blocking single-flight background compactor for `Timeline::Foreground`.
 pub(crate) struct ForegroundCompactor {
-    model: String,
-    watermark_pct: u8,
-    min_recent_groups: usize,
+    live_config: Arc<LiveConfig>,
     infer: InferCaller,
     events: Arc<dyn EventStore>,
     state: Arc<dyn StateStore>,
@@ -77,9 +72,7 @@ pub(crate) struct ForegroundCompactor {
 impl ForegroundCompactor {
     pub(crate) fn new(init: ForegroundCompactorInit) -> Self {
         Self {
-            model: init.model,
-            watermark_pct: init.watermark_pct,
-            min_recent_groups: init.min_recent_groups,
+            live_config: init.live_config,
             infer: init.infer,
             events: init.events,
             state: init.state,
@@ -98,8 +91,13 @@ impl ForegroundCompactor {
 
     /// Spawns a single-flight background compaction run if `used_tokens` crossed the soft watermark.
     pub(crate) fn maybe_spawn(self: &Arc<Self>, used_tokens: u64, max_context_tokens: usize) {
+        let cfg = self.live_config.snapshot();
         if self.shutdown.is_cancelled()
-            || !exceeds_compaction_watermark(used_tokens, max_context_tokens, self.watermark_pct)
+            || !exceeds_compaction_watermark(
+                used_tokens,
+                max_context_tokens,
+                cfg.foreground_compaction_watermark_pct,
+            )
         {
             return;
         }
@@ -109,46 +107,55 @@ impl ForegroundCompactor {
 
         let compactor = Arc::clone(self);
         let guard = InFlightGuard(Arc::clone(&self.in_flight));
-        if let Ok(mut set) = self.tasks.try_lock() {
-            while set.try_join_next().is_some() {}
-            set.spawn(async move {
-                let _guard = guard;
-                if let Err(err) = compactor
-                    .run_once(
-                        compactor.min_recent_groups,
-                        max_context_tokens,
-                        &compactor.shutdown,
-                    )
-                    .await
-                {
-                    compactor.telemetry.record(TelemetryEntry::Trace {
-                        kind: "foreground.compaction_error".to_owned(),
-                        payload: json!({
-                            "code": err.code(),
-                            "message": err.to_string(),
-                        }),
-                        created_at: compactor.clock.now_ms(),
-                    });
-                }
-            });
-        }
+        let min_recent_groups = cfg.foreground_min_recent_groups;
+        let model = cfg.default_model.clone();
+        let mut set = self
+            .tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while set.try_join_next().is_some() {}
+        set.spawn(async move {
+            let _guard = guard;
+            if let Err(err) = compactor
+                .run_once(
+                    &model,
+                    min_recent_groups,
+                    max_context_tokens,
+                    &compactor.shutdown,
+                )
+                .await
+            {
+                compactor.telemetry.record(TelemetryEntry::Trace {
+                    kind: "foreground.compaction_error".to_owned(),
+                    payload: json!({
+                        "code": err.code(),
+                        "message": err.to_string(),
+                    }),
+                    created_at: compactor.clock.now_ms(),
+                });
+            }
+        });
     }
 
     /// Runs a synchronous emergency compaction (retaining at least 1 recent `User` group) for
     /// Stage-1 `ContextOverflow` self-healing after draining any in-flight background compaction.
     pub(crate) async fn compact_now(
         &self,
+        model: &str,
         max_context_tokens: usize,
         cancel: &CancelToken,
     ) -> Result<Option<ForegroundCompaction>> {
         self.drain().await;
-        self.run_once(1, max_context_tokens, cancel).await
+        self.run_once(model, 1, max_context_tokens, cancel).await
     }
 
     /// Awaits any in-flight background compaction task before shutdown.
     pub(crate) async fn drain(&self) {
         let mut set = {
-            let mut guard = self.tasks.lock().await;
+            let mut guard = self
+                .tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             std::mem::take(&mut *guard)
         };
         while set.join_next().await.is_some() {}
@@ -156,6 +163,7 @@ impl ForegroundCompactor {
 
     async fn run_once(
         &self,
+        model: &str,
         min_recent_groups: usize,
         max_context_tokens: usize,
         cancel: &CancelToken,
@@ -183,7 +191,7 @@ impl ForegroundCompactor {
             .generate_text(
                 GenerateRequest::prompt(
                     "kernel:foreground_compactor",
-                    &self.model,
+                    model,
                     FOREGROUND_COMPACTOR_SYSTEM_PROMPT,
                     prompt,
                 ),

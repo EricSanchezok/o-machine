@@ -216,8 +216,8 @@ async fn urgent_barge_in_preempts_mid_tool_and_mid_stream_with_clean_pairing() -
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn client_cancel_aborts_turn_and_stuck_detector_plus_overflow_heal_work() -> TestResult {
     let mut cfg = TestHarness::default_config();
-    cfg.bot.stuck_warn_threshold = 2;
-    cfg.bot.stuck_abort_threshold = 3;
+    cfg.stuck_warn_threshold = 2;
+    cfg.stuck_abort_threshold = 3;
     let h = Arc::new(TestHarness::with_config(cfg));
     h.kernel.capabilities().register_group(
         CapabilityGroupMeta {
@@ -340,7 +340,7 @@ async fn max_duration_enforces_during_heartbeating_tool_and_aborted_step_records
         max_tokens: None,
         max_cost_usd: None,
     };
-    cfg.bot.capability_idle_timeout = Duration::from_secs(30);
+    cfg.capability_idle_timeout = Duration::from_secs(30);
     let h = TestHarness::with_config(cfg);
 
     h.kernel.capabilities().register_group(

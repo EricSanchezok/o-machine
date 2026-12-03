@@ -4,6 +4,9 @@
 
 //! Oversized UTF-8 output offloading to `BlobStore` and `O(limit)` range-streaming `read_blob`.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use async_trait::async_trait;
 use bytes::Bytes;
 use proto::capability::{CapabilitySpec, InterruptPolicy};
@@ -20,15 +23,15 @@ use crate::telemetry::{Telemetry, TelemetryEntry};
 /// Built-in slice-reading capability over [`BlobStore`] mounted on both Foreground and `Bot`s.
 pub(crate) struct ReadBlobCapability {
     spec: CapabilitySpec,
-    max_slice_bytes: usize,
+    max_slice_bytes: Arc<AtomicUsize>,
 }
 
 impl ReadBlobCapability {
     /// Canonical capability name.
     pub(crate) const NAME: &'static str = "read_blob";
 
-    /// Constructs a [`ReadBlobCapability`] capping single-read slices at `max_slice_bytes`.
-    pub(crate) fn new(max_slice_bytes: usize) -> Self {
+    /// Constructs a [`ReadBlobCapability`] capping single-read slices via a hot-reloadable atomic ceiling.
+    pub(crate) fn new(max_slice_bytes: Arc<AtomicUsize>) -> Self {
         Self {
             spec: CapabilitySpec {
                 name: Self::NAME.to_owned(),
@@ -46,7 +49,7 @@ impl ReadBlobCapability {
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
             },
-            max_slice_bytes: max_slice_bytes.max(256),
+            max_slice_bytes,
         }
     }
 }
@@ -64,13 +67,14 @@ impl Capability for ReadBlobCapability {
             .ok_or_else(|| KernelError::InvalidArgument("missing string field 'id'".to_owned()))?;
         let id = BlobId::new(raw_id)?;
 
+        let max_slice = self.max_slice_bytes.load(Ordering::Acquire).max(256);
         let raw_offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0);
         let requested_limit = args
             .get("limit")
             .and_then(Value::as_u64)
             .and_then(|v| usize::try_from(v).ok())
-            .unwrap_or(self.max_slice_bytes);
-        let limit = requested_limit.clamp(1, self.max_slice_bytes);
+            .unwrap_or(max_slice);
+        let limit = requested_limit.clamp(1, max_slice);
 
         let meta = ctx.blobs.head(&id).await?;
         if is_known_binary_mime(&meta.mime) {

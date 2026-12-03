@@ -7,7 +7,6 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
 use async_trait::async_trait;
 use proto::capability::CapabilityCall;
@@ -26,7 +25,8 @@ use crate::foreground::context::{
 use crate::gateway::{Gateway, pending_channel_key};
 use crate::oracle::{Context, InferCaller, InferDelta, ModelSpec, Oracle};
 use crate::runtime::{
-    ContextHook, Envelope, PriorityInbox, StaticSlot, TurnDeps, TurnHost, TurnOutcome, run_turn,
+    ContextHook, Envelope, LiveConfig, LiveConfigSnapshot, PriorityInbox, TurnDeps, TurnHost,
+    TurnOutcome, run_turn,
 };
 use crate::store::{BlobStore, EventStore, NewEvent, StateStore, pin_event_blobs};
 use crate::telemetry::{RuntimeMetrics, Telemetry, TelemetryEntry, Usage};
@@ -48,14 +48,7 @@ impl Drop for ForegroundBusyGuard<'_> {
 }
 
 pub(crate) struct ForegroundDriverInit {
-    pub(crate) model: String,
-    pub(crate) max_static_bytes: usize,
-    pub(crate) max_dynamic_bytes: usize,
-    pub(crate) capability_idle_timeout: Duration,
-    pub(crate) stuck_warn_threshold: usize,
-    pub(crate) stuck_abort_threshold: usize,
-    pub(crate) max_inline_bytes: usize,
-    pub(crate) static_slots: Arc<[StaticSlot]>,
+    pub(crate) live_config: Arc<LiveConfig>,
     pub(crate) hooks: Arc<[Arc<dyn ContextHook>]>,
     pub(crate) inbox: Arc<PriorityInbox>,
     pub(crate) compactor: Arc<ForegroundCompactor>,
@@ -75,14 +68,7 @@ pub(crate) struct ForegroundDriverInit {
 
 /// Singleton Foreground mind runner.
 pub(crate) struct ForegroundDriver {
-    model: String,
-    max_static_bytes: usize,
-    max_dynamic_bytes: usize,
-    capability_idle_timeout: Duration,
-    stuck_warn_threshold: usize,
-    stuck_abort_threshold: usize,
-    max_inline_bytes: usize,
-    static_slots: Arc<[StaticSlot]>,
+    live_config: Arc<LiveConfig>,
     hooks: Arc<[Arc<dyn ContextHook>]>,
     inbox: Arc<PriorityInbox>,
     compactor: Arc<ForegroundCompactor>,
@@ -104,14 +90,7 @@ pub(crate) struct ForegroundDriver {
 impl ForegroundDriver {
     pub(crate) fn new(init: ForegroundDriverInit) -> Self {
         Self {
-            model: init.model,
-            max_static_bytes: init.max_static_bytes,
-            max_dynamic_bytes: init.max_dynamic_bytes,
-            capability_idle_timeout: init.capability_idle_timeout,
-            stuck_warn_threshold: init.stuck_warn_threshold,
-            stuck_abort_threshold: init.stuck_abort_threshold,
-            max_inline_bytes: init.max_inline_bytes,
-            static_slots: init.static_slots,
+            live_config: init.live_config,
             hooks: init.hooks,
             inbox: init.inbox,
             compactor: init.compactor,
@@ -131,7 +110,7 @@ impl ForegroundDriver {
         }
     }
 
-    /// Awaits the next non-empty batch in `fg_inbox` and executes one complete Foreground turn.
+    /// Awaits the next non-empty batch in `foreground_inbox` and executes one complete Foreground turn.
     pub(crate) async fn step(&self) -> Result<Option<Event>> {
         let initial_envelopes = self.inbox.wait_and_drain(&self.shutdown).await?;
         let _busy = ForegroundBusyGuard::acquire(&self.metrics);
@@ -140,63 +119,12 @@ impl ForegroundDriver {
         let turn_abort = self.shutdown.child();
         let _foreground_abort_guard = self.gateway.register_foreground_turn(turn_abort.clone());
 
-        let model_spec = self
-            .oracle
-            .model(&self.model)
-            .unwrap_or_else(|| ModelSpec::fallback(&self.model));
-
-        let mut host = ForegroundTurnHost {
-            driver: self,
-            actor_id: "foreground".to_owned(),
-            turn_id,
-            max_context_tokens: model_spec.max_context_tokens,
-            last_used_tokens: 0,
-        };
-
-        let initial_events = host.persist_envelopes(initial_envelopes).await?;
-        let turn_start_id = initial_events.first().map_or(u64::MAX, |e| e.id);
-        let compaction = self.compactor.load().await?;
-        let bot_claims = self.capabilities.bot_group_claims();
-        let active_sources = self.gateway.active_sources();
-        let bots_roster = self.bots.roster_snapshot();
-
-        let mut ctx = build_foreground_context(ForegroundContextBuild {
-            model: &model_spec,
-            bot_claims: &bot_claims,
-            static_slots: &self.static_slots,
-            max_static_bytes: self.max_static_bytes,
-            compaction: compaction.as_ref(),
-            turn_start_id,
-            initial_events: &initial_events,
-            hooks: &self.hooks,
-            max_dynamic_bytes: self.max_dynamic_bytes,
-            active_sources: &active_sources,
-            bots_roster: &bots_roster,
-            now_ms: self.clock.now_ms(),
-            events: self.events.as_ref(),
-        })
-        .await?;
-
-        let foreground_specs = self.capabilities.foreground_capabilities();
-        let deps = TurnDeps {
-            model: &self.model,
-            capability_specs: &foreground_specs,
-            budget: RunBudget::default(),
-            capability_idle_timeout: self.capability_idle_timeout,
-            stuck_warn_threshold: self.stuck_warn_threshold,
-            stuck_abort_threshold: self.stuck_abort_threshold,
-            max_inline_bytes: self.max_inline_bytes,
-            infer: &self.infer,
-            registry: &self.capabilities,
-            blobs: &self.blobs,
-            telemetry: &self.telemetry,
-            clock: &self.clock,
-            metrics: &self.metrics,
-        };
-
-        let res = run_turn(&deps, &mut host, &self.inbox, &mut ctx, &turn_abort).await;
-        match res {
-            Ok(TurnOutcome::Completed { final_event }) => {
+        let cfg = self.live_config.snapshot();
+        match self
+            .execute_turn(turn_id, initial_envelopes, &cfg, &turn_abort)
+            .await
+        {
+            Ok((TurnOutcome::Completed { final_event }, last_used_tokens, max_context_tokens)) => {
                 self.gateway.broadcast_stream(
                     turn_id,
                     &StreamFrame::End {
@@ -204,10 +132,10 @@ impl ForegroundDriver {
                     },
                 );
                 self.compactor
-                    .maybe_spawn(host.last_used_tokens, model_spec.max_context_tokens);
+                    .maybe_spawn(last_used_tokens, max_context_tokens);
                 Ok(Some(final_event))
             }
-            Ok(TurnOutcome::Aborted { partial_event }) => {
+            Ok((TurnOutcome::Aborted { partial_event }, _, _)) => {
                 self.gateway.broadcast_stream(
                     turn_id,
                     &StreamFrame::End {
@@ -237,6 +165,78 @@ impl ForegroundDriver {
         }
     }
 
+    async fn execute_turn(
+        &self,
+        turn_id: u64,
+        initial_envelopes: Vec<Envelope>,
+        cfg: &Arc<LiveConfigSnapshot>,
+        turn_abort: &CancelToken,
+    ) -> Result<(TurnOutcome, u64, usize)> {
+        let model_spec = self
+            .oracle
+            .model(&cfg.default_model)
+            .unwrap_or_else(|| ModelSpec::fallback(&cfg.default_model));
+
+        let mut host = ForegroundTurnHost {
+            driver: self,
+            cfg: Arc::clone(cfg),
+            actor_id: "foreground".to_owned(),
+            turn_id,
+            max_context_tokens: model_spec.max_context_tokens,
+            last_used_tokens: 0,
+        };
+
+        let initial_events = host.persist_envelopes(initial_envelopes).await?;
+        let turn_start_id = initial_events.first().map_or(u64::MAX, |e| e.id);
+        let compaction = self.compactor.load().await?;
+        let bot_claims = self.capabilities.bot_group_claims();
+        let active_sources = self.gateway.active_sources();
+        let bots_roster = self.bots.roster_snapshot();
+
+        let mut ctx = build_foreground_context(ForegroundContextBuild {
+            model: &model_spec,
+            bot_claims: &bot_claims,
+            static_slots: &cfg.static_slots,
+            max_static_bytes: cfg.max_static_slot_bytes,
+            compaction: compaction.as_ref(),
+            turn_start_id,
+            initial_events: &initial_events,
+            hooks: &self.hooks,
+            max_dynamic_bytes: cfg.max_dynamic_hook_bytes,
+            active_sources: &active_sources,
+            bots_roster: &bots_roster,
+            now_ms: self.clock.now_ms(),
+            events: self.events.as_ref(),
+            telemetry: self.telemetry.as_ref(),
+            clock: self.clock.as_ref(),
+        })
+        .await?;
+
+        let foreground_specs = self.capabilities.foreground_capabilities();
+        let deps = TurnDeps {
+            model: &cfg.default_model,
+            capability_specs: &foreground_specs,
+            budget: RunBudget::default(),
+            capability_idle_timeout: cfg.capability_idle_timeout,
+            stuck_warn_threshold: cfg.stuck_warn_threshold,
+            stuck_abort_threshold: cfg.stuck_abort_threshold,
+            max_inline_bytes: cfg.max_inline_result_bytes,
+            infer: &self.infer,
+            registry: &self.capabilities,
+            blobs: &self.blobs,
+            telemetry: &self.telemetry,
+            clock: &self.clock,
+            metrics: &self.metrics,
+        };
+
+        let outcome = run_turn(&deps, &mut host, &self.inbox, &mut ctx, turn_abort).await?;
+        Ok((
+            outcome,
+            host.last_used_tokens,
+            model_spec.max_context_tokens,
+        ))
+    }
+
     pub(crate) async fn drain_compactor(&self) {
         self.compactor.drain().await;
     }
@@ -244,6 +244,7 @@ impl ForegroundDriver {
 
 struct ForegroundTurnHost<'a> {
     driver: &'a ForegroundDriver,
+    cfg: Arc<LiveConfigSnapshot>,
     actor_id: String,
     turn_id: u64,
     max_context_tokens: usize,
@@ -357,7 +358,7 @@ impl TurnHost for ForegroundTurnHost<'_> {
         match self
             .driver
             .compactor
-            .compact_now(self.max_context_tokens, cancel)
+            .compact_now(&self.cfg.default_model, self.max_context_tokens, cancel)
             .await
         {
             Ok(Some(compaction)) => {
