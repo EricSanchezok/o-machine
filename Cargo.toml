@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/proto",
     "crates/kernel",
+    "crates/storage",
 ]
 
 [workspace.package]
@@ -14,6 +15,8 @@ repository = "https://github.com/EricSanchezok/o-machine"
 
 [workspace.dependencies]
 proto = { path = "crates/proto" }
+kernel = { path = "crates/kernel" }
+storage = { path = "crates/storage" }
 
 async-trait = "0.1.92"
 bytes = "1.12.2"

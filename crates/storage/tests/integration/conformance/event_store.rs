@@ -1,0 +1,228 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Backend-agnostic conformance suite for [`EventStore`].
+
+use std::sync::Arc;
+
+use kernel::ManualClock;
+use kernel::store::{AppendOutcome, EventStore, NewEvent, Timeline};
+use proto::event::{EventKind, Part};
+use proto::{BotId, SourceId};
+use tokio::task::JoinSet;
+
+use crate::TestResult;
+
+pub(crate) async fn run(store: Arc<dyn EventStore>, clock: Arc<ManualClock>) -> TestResult {
+    verify_isolation_and_queries(&store, &clock).await?;
+    verify_idempotency_and_concurrency(&store).await?;
+    Ok(())
+}
+
+fn user_text(text: &str) -> EventKind {
+    EventKind::User {
+        parts: vec![Part::text(text)],
+    }
+}
+
+async fn seed_timelines(
+    store: &Arc<dyn EventStore>,
+    clock: &Arc<ManualClock>,
+    bot_a: &BotId,
+    ch_1: &SourceId,
+) -> TestResult {
+    let e1 = store
+        .append(NewEvent::foreground(None, user_text("fg-1"), false))
+        .await?;
+    clock.advance_ms(50);
+    let e2 = store
+        .append(NewEvent::bot(
+            bot_a.clone(),
+            None,
+            user_text("bot-a-1"),
+            false,
+        ))
+        .await?;
+    clock.advance_ms(50);
+    let e3 = store
+        .append(NewEvent::channel(
+            ch_1.clone(),
+            None,
+            user_text("ch-1-1"),
+            None,
+        ))
+        .await?;
+    let e4 = store
+        .append(NewEvent::foreground(None, user_text("fg-2"), true))
+        .await?;
+    let e5 = store
+        .append(NewEvent::foreground(None, user_text("fg-3"), false))
+        .await?;
+
+    // Strict global monotonic IDs starting at 1 and clock stamping.
+    assert!(!e1.is_duplicate());
+    assert_eq!(
+        [
+            e1.event().id,
+            e2.event().id,
+            e3.event().id,
+            e4.event().id,
+            e5.event().id
+        ],
+        [1, 2, 3, 4, 5]
+    );
+    assert_eq!(e2.event().created_at - e1.event().created_at, 50);
+    assert!(e4.event().interrupted);
+    Ok(())
+}
+
+async fn verify_isolation_and_queries(
+    store: &Arc<dyn EventStore>,
+    clock: &Arc<ManualClock>,
+) -> TestResult {
+    let bot_a = BotId::new("bot_alpha")?;
+    let bot_b = BotId::new("bot_beta")?;
+    let ch_1 = SourceId::new("cli:main")?;
+    let ch_2 = SourceId::new("web:tab1")?;
+    seed_timelines(store, clock, &bot_a, &ch_1).await?;
+
+    // Three-timeline physical isolation.
+    let fg_all = store.list_since(Timeline::Foreground, 0, 10).await?;
+    assert_eq!(
+        fg_all.iter().map(|ev| ev.id).collect::<Vec<_>>(),
+        vec![1, 4, 5]
+    );
+    assert_eq!(
+        store
+            .list_since(Timeline::Bot(bot_a.as_str()), 0, 10)
+            .await?
+            .len(),
+        1
+    );
+    assert!(
+        store
+            .list_since(Timeline::Bot(bot_b.as_str()), 0, 10)
+            .await?
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .list_since(Timeline::Channel(ch_1.as_str()), 0, 10)
+            .await?
+            .len(),
+        1
+    );
+    assert!(
+        store
+            .list_since(Timeline::Channel(ch_2.as_str()), 0, 10)
+            .await?
+            .is_empty()
+    );
+
+    // Cursor pagination (`list_since`), `tail`, inclusive `range`, and zero-limit / inverted bounds.
+    let after_1 = store.list_since(Timeline::Foreground, 1, 1).await?;
+    assert_eq!(after_1.iter().map(|ev| ev.id).collect::<Vec<_>>(), vec![4]);
+    let fg_tail = store.tail(Timeline::Foreground, 2).await?;
+    assert_eq!(
+        fg_tail.iter().map(|ev| ev.id).collect::<Vec<_>>(),
+        vec![4, 5]
+    );
+    let fg_range = store.range(Timeline::Foreground, 1, 4, 10).await?;
+    assert_eq!(
+        fg_range.iter().map(|ev| ev.id).collect::<Vec<_>>(),
+        vec![1, 4]
+    );
+    assert!(
+        store
+            .list_since(Timeline::Foreground, 0, 0)
+            .await?
+            .is_empty()
+    );
+    assert!(store.tail(Timeline::Foreground, 0).await?.is_empty());
+    assert!(
+        store
+            .range(Timeline::Foreground, 5, 1, 10)
+            .await?
+            .is_empty()
+    );
+    assert!(store.range(Timeline::Foreground, 1, 5, 0).await?.is_empty());
+    Ok(())
+}
+
+async fn verify_idempotency_and_concurrency(store: &Arc<dyn EventStore>) -> TestResult {
+    let ch_a = SourceId::new("cli:idem-a")?;
+    let ch_b = SourceId::new("cli:idem-b")?;
+
+    // Same idempotency key on the SAME stream deduplicates; on a DIFFERENT stream creates anew.
+    let first = store
+        .append(NewEvent::channel(
+            ch_a.clone(),
+            None,
+            EventKind::User {
+                parts: vec![Part::text("hello")],
+            },
+            Some("k-1".to_owned()),
+        ))
+        .await?;
+    let dup = store
+        .append(NewEvent::channel(
+            ch_a.clone(),
+            None,
+            EventKind::User {
+                parts: vec![Part::text("hello-retry")],
+            },
+            Some("k-1".to_owned()),
+        ))
+        .await?;
+    let other_stream = store
+        .append(NewEvent::channel(
+            ch_b,
+            None,
+            EventKind::User {
+                parts: vec![Part::text("hello-other")],
+            },
+            Some("k-1".to_owned()),
+        ))
+        .await?;
+
+    assert!(matches!(first, AppendOutcome::Created(_)));
+    assert!(matches!(dup, AppendOutcome::Duplicate(_)));
+    assert_eq!(first.event().id, dup.event().id);
+    assert!(matches!(other_stream, AppendOutcome::Created(_)));
+    assert_ne!(first.event().id, other_stream.event().id);
+
+    // Concurrent idempotency race: 16 tasks racing on one key yield exactly 1 Created + 15 Duplicate.
+    let mut set = JoinSet::new();
+    for idx in 0..16_u32 {
+        let store = Arc::clone(store);
+        let ch = ch_a.clone();
+        set.spawn(async move {
+            store
+                .append(NewEvent::channel(
+                    ch,
+                    None,
+                    EventKind::User {
+                        parts: vec![Part::text(format!("race-{idx}"))],
+                    },
+                    Some("k-race".to_owned()),
+                ))
+                .await
+        });
+    }
+
+    let mut created_count = 0_usize;
+    let mut seen_id = None;
+    while let Some(joined) = set.join_next().await {
+        let outcome = joined??;
+        if !outcome.is_duplicate() {
+            created_count += 1;
+        }
+        match seen_id {
+            None => seen_id = Some(outcome.event().id),
+            Some(expected) => assert_eq!(outcome.event().id, expected),
+        }
+    }
+    assert_eq!(created_count, 1);
+    Ok(())
+}

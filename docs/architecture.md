@@ -22,7 +22,7 @@ o-machine/
 ├── crates/                 # Pure Rust core libraries and feature-gated backend adapters
 │   ├── proto/              # Zero-dependency serializable contracts (id, capability, event, wire)
 │   ├── kernel/             # Pure microkernel (store/telemetry/oracle <- capability <- runtime <- bot <- gateway <- foreground)
-│   ├── storage/            # Persistence backends gated by Cargo features (memory/, postgres/, sqlite/, fs/, s3/)
+│   ├── storage/            # Persistence backends gated by Cargo features (in_memory/, sqlite/, fs/, postgres/, s3/)
 │   ├── oracle/             # Multi-vendor LLM routing, SSE streaming assembly, and deterministic failover
 │   └── gateway/            # Three-plane network transport adapter (WebSocket, raw BlobData HTTP streams)
 ├── extensions/             # First-party pluggable extensions and standard capability packs

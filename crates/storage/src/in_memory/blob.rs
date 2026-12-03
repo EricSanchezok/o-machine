@@ -1,0 +1,142 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Pure-RAM [`BlobStore`] with canonical SHA-256 content addressing, zero-copy range slices,
+//! atomic all-or-nothing `pin`, and TOCTOU-safe ephemeral TTL sweeping.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::{Arc, RwLock};
+
+use async_trait::async_trait;
+use kernel::store::{BlobMeta, BlobStore};
+use kernel::{Clock, KernelError, SystemClock};
+use proto::event::BlobData;
+use proto::{BlobId, Bytes};
+
+use super::{read_lock, write_lock};
+use crate::digest::content_blob_id;
+
+struct StoredBlob {
+    data: BlobData,
+    last_touched_at: i64,
+    pinned: bool,
+}
+
+/// Pure-RAM, concurrency-safe implementation of [`BlobStore`].
+pub struct InMemoryBlobStore {
+    clock: Arc<dyn Clock>,
+    blobs: RwLock<HashMap<BlobId, StoredBlob>>,
+}
+
+impl InMemoryBlobStore {
+    /// Creates an empty [`InMemoryBlobStore`] stamped by [`SystemClock`].
+    pub fn new() -> Self {
+        Self::with_clock(Arc::new(SystemClock::new()))
+    }
+
+    /// Creates an empty [`InMemoryBlobStore`] stamped by `clock`.
+    pub fn with_clock(clock: Arc<dyn Clock>) -> Self {
+        Self {
+            clock,
+            blobs: RwLock::new(HashMap::new()),
+        }
+    }
+}
+
+impl Default for InMemoryBlobStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for InMemoryBlobStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let map = read_lock(&self.blobs);
+        f.debug_struct("InMemoryBlobStore")
+            .field("blobs", &map.len())
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait]
+impl BlobStore for InMemoryBlobStore {
+    async fn put(&self, data: BlobData) -> kernel::Result<BlobId> {
+        let id = content_blob_id(&data.bytes);
+        let now_ms = self.clock.now_ms();
+
+        let mut map = write_lock(&self.blobs);
+        map.entry(id.clone())
+            .and_modify(|existing| {
+                existing.last_touched_at = existing.last_touched_at.max(now_ms);
+            })
+            .or_insert(StoredBlob {
+                data,
+                last_touched_at: now_ms,
+                pinned: false,
+            });
+        Ok(id)
+    }
+
+    async fn get(&self, id: &BlobId) -> kernel::Result<BlobData> {
+        let map = read_lock(&self.blobs);
+        map.get(id)
+            .map(|entry| entry.data.clone())
+            .ok_or_else(|| KernelError::BlobNotFound(id.clone()))
+    }
+
+    async fn head(&self, id: &BlobId) -> kernel::Result<BlobMeta> {
+        let map = read_lock(&self.blobs);
+        let entry = map
+            .get(id)
+            .ok_or_else(|| KernelError::BlobNotFound(id.clone()))?;
+        Ok(BlobMeta {
+            id: id.clone(),
+            mime: entry.data.mime.clone(),
+            name: entry.data.name.clone(),
+            size_bytes: u64::try_from(entry.data.bytes.len()).unwrap_or(u64::MAX),
+            pinned: entry.pinned,
+        })
+    }
+
+    async fn get_range(&self, id: &BlobId, offset: u64, limit: usize) -> kernel::Result<Bytes> {
+        let map = read_lock(&self.blobs);
+        let entry = map
+            .get(id)
+            .ok_or_else(|| KernelError::BlobNotFound(id.clone()))?;
+        if limit == 0 {
+            return Ok(Bytes::new());
+        }
+        let total = entry.data.bytes.len();
+        let start = usize::try_from(offset).unwrap_or(usize::MAX).min(total);
+        let end = start.saturating_add(limit).min(total);
+        Ok(entry.data.bytes.slice(start..end))
+    }
+
+    async fn pin(&self, ids: &[BlobId]) -> kernel::Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut map = write_lock(&self.blobs);
+        for id in ids {
+            if !map.contains_key(id) {
+                return Err(KernelError::BlobNotFound(id.clone()));
+            }
+        }
+        for id in ids {
+            if let Some(entry) = map.get_mut(id) {
+                entry.pinned = true;
+            }
+        }
+        Ok(())
+    }
+
+    async fn sweep_expired(&self, cutoff_ms: i64) -> kernel::Result<u64> {
+        let mut map = write_lock(&self.blobs);
+        let before = map.len();
+        map.retain(|_, entry| entry.pinned || entry.last_touched_at >= cutoff_ms);
+        let removed = before.saturating_sub(map.len());
+        Ok(u64::try_from(removed).unwrap_or(u64::MAX))
+    }
+}
