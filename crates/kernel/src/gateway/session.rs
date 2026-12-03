@@ -8,14 +8,20 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use proto::capability::CapabilityGroup;
 use proto::event::{BlobData, Event, EventKind, Part, Priority, Source};
+use proto::identity::{
+    FieldPatch, IdentityLog, IdentityProfilePatch, IdentitySnapshot, PAIRING_TICKET_VERSION,
+    PairingRedeemRequest, PairingRedeemResponse, PairingTicket, PairingTicketSummary,
+    SignedIdentityProfile,
+};
 use proto::wire::{
     CapabilityNodeFrame, CapabilityServerFrame, ControlRequest, ControlResponse, DataClientFrame,
     DataServerFrame, StreamFrame,
 };
-use proto::{BlobId, Bytes, SourceId};
+use proto::{BlobId, Bytes, MachineId, SourceId};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -28,6 +34,11 @@ use crate::clock::Clock;
 use crate::error::{KernelError, Result};
 use crate::gateway::auth::{TOKEN_STATE_PREFIX, TokenPolicy, TokenStore, sha256_digest};
 use crate::gateway::control::dispatch_control_op;
+use crate::gateway::pairing::{DEFAULT_PAIRING_TTL, PAIRING_STATE_PREFIX, PairingStore};
+use crate::identity::{
+    SigningKeySecret, generate_identity, generate_random_secret, sign_challenge, sign_profile,
+    verify_identity_log, verify_signed_profile,
+};
 use crate::oracle::Oracle;
 use crate::runtime::{
     Envelope, LiveConfig, PriorityInbox, format_source_header, prepend_attribution,
@@ -171,6 +182,15 @@ pub(crate) struct GatewayInit {
     pub(crate) live_config: Arc<LiveConfig>,
 }
 
+const IDENTITY_LOG_STATE_KEY: &str = "kernel:identity:log";
+const IDENTITY_PROFILE_STATE_KEY: &str = "kernel:identity:profile";
+
+struct LiveIdentity {
+    log: IdentityLog,
+    profile: SignedIdentityProfile,
+    signing_key: SigningKeySecret,
+}
+
 /// Pure-Rust transport-agnostic gateway routing Data, Control, and Capability planes.
 pub struct Gateway {
     pub(super) clock: Arc<dyn Clock>,
@@ -184,6 +204,8 @@ pub struct Gateway {
     pub(super) bots: Arc<BotPool>,
     pub(super) foreground_inbox: Arc<PriorityInbox>,
     pub(super) tokens: TokenStore,
+    pairings: PairingStore,
+    identity: RwLock<Option<LiveIdentity>>,
     data_plane: RwLock<DataPlaneState>,
     active_foreground_abort: Arc<Mutex<Option<(u64, CancelToken)>>>,
     session_stream_capacity: usize,
@@ -196,6 +218,7 @@ pub struct Gateway {
 impl std::fmt::Debug for Gateway {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Gateway")
+            .field("machine_id", &self.machine_id())
             .field("active_sources", &self.active_sources().len())
             .field("session_stream_capacity", &self.session_stream_capacity)
             .field("max_sync_batch", &self.max_sync_batch)
@@ -206,6 +229,12 @@ impl std::fmt::Debug for Gateway {
 impl Gateway {
     /// `StateStore` key prefix storing persisted bearer token digests (`kernel:auth:token:<id>`).
     pub const TOKEN_STATE_PREFIX: &'static str = TOKEN_STATE_PREFIX;
+    /// `StateStore` key prefix storing hashed pending pairing tickets (`kernel:auth:pair:<id>`).
+    pub const PAIRING_STATE_PREFIX: &'static str = PAIRING_STATE_PREFIX;
+    /// `StateStore` key storing the machine's verifiable [`IdentityLog`].
+    pub const IDENTITY_LOG_STATE_KEY: &'static str = IDENTITY_LOG_STATE_KEY;
+    /// `StateStore` key storing the machine's [`SignedIdentityProfile`].
+    pub const IDENTITY_PROFILE_STATE_KEY: &'static str = IDENTITY_PROFILE_STATE_KEY;
 
     pub(crate) fn new(init: GatewayInit) -> Self {
         Self {
@@ -220,6 +249,8 @@ impl Gateway {
             bots: init.bots,
             foreground_inbox: init.foreground_inbox,
             tokens: TokenStore::new(),
+            pairings: PairingStore::new(),
+            identity: RwLock::new(None),
             data_plane: RwLock::new(DataPlaneState::default()),
             active_foreground_abort: Arc::new(Mutex::new(None)),
             session_stream_capacity: init.session_stream_capacity.max(1),
@@ -228,6 +259,294 @@ impl Gateway {
             next_session_id: AtomicU64::new(1),
             next_foreground_seq: AtomicU64::new(1),
         }
+    }
+
+    /// Validates and installs the machine's cryptographic identity, persisting public `log` and
+    /// `profile` into [`StateStore`] while keeping `signing_key` strictly in memory.
+    pub async fn install_identity(
+        &self,
+        log: IdentityLog,
+        profile: SignedIdentityProfile,
+        signing_key: SigningKeySecret,
+    ) -> Result<MachineId> {
+        let verified = verify_identity_log(&log)?;
+        if signing_key.public_key_bytes() != verified.active_signing_key {
+            return Err(KernelError::Unauthorized(
+                "signing_key does not match the active Ed25519 public key in identity_log"
+                    .to_owned(),
+            ));
+        }
+        verify_signed_profile(&verified, &profile)?;
+        self.state.set_typed(IDENTITY_LOG_STATE_KEY, &log).await?;
+        self.state
+            .set_typed(IDENTITY_PROFILE_STATE_KEY, &profile)
+            .await?;
+        let machine_id = verified.machine_id;
+        let mut slot = self
+            .identity
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot = Some(LiveIdentity {
+            log,
+            profile,
+            signing_key,
+        });
+        Ok(machine_id)
+    }
+
+    /// Generates and installs an ephemeral in-memory identity (handy for tests and transient runs).
+    pub async fn init_ephemeral_identity(
+        &self,
+        display_name: Option<String>,
+        handle: Option<String>,
+        endpoints: Vec<String>,
+    ) -> Result<MachineId> {
+        let generated = generate_identity(self.clock.now_ms(), display_name, handle, endpoints);
+        self.install_identity(generated.log, generated.profile, generated.signing_key)
+            .await
+    }
+
+    /// Returns the installed immutable [`MachineId`], or `None` if no identity has been installed.
+    pub fn machine_id(&self) -> Option<MachineId> {
+        self.identity
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|id| id.log.machine_id.clone())
+    }
+
+    /// Builds a public verifiable [`IdentitySnapshot`], optionally signing `nonce` with the active
+    /// Ed25519 hot key to prove real-time private-key possession.
+    pub fn identity_snapshot(&self, nonce: Option<&str>) -> Result<IdentitySnapshot> {
+        if let Some(raw_nonce) = nonce {
+            validate_challenge_nonce(raw_nonce)?;
+        }
+        let guard = self
+            .identity
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(live) = guard.as_ref() else {
+            return Err(KernelError::InvalidArgument(
+                "machine identity is not initialized".to_owned(),
+            ));
+        };
+        let proof = nonce.map(|n| {
+            sign_challenge(
+                &live.signing_key,
+                live.log.machine_id.clone(),
+                n.trim(),
+                self.clock.now_ms(),
+            )
+        });
+        Ok(IdentitySnapshot {
+            machine_id: live.log.machine_id.clone(),
+            log: live.log.clone(),
+            profile: live.profile.clone(),
+            proof,
+        })
+    }
+
+    /// Updates mutable identity metadata (`display_name`, `handle`, `endpoints`), increments
+    /// `version`, re-signs with the active hot key, and persists to [`StateStore`].
+    pub async fn update_identity_profile(
+        &self,
+        patch: IdentityProfilePatch,
+    ) -> Result<SignedIdentityProfile> {
+        let updated = {
+            let guard = self
+                .identity
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(live) = guard.as_ref() else {
+                return Err(KernelError::InvalidArgument(
+                    "machine identity is not initialized".to_owned(),
+                ));
+            };
+            let mut next = live.profile.profile.clone();
+            apply_string_patch(&mut next.display_name, patch.display_name);
+            apply_string_patch(&mut next.handle, patch.handle);
+            if let Some(endpoints) = patch.endpoints {
+                next.endpoints = clean_endpoints(endpoints);
+            }
+            next.version = next.version.saturating_add(1);
+            next.updated_at = self.clock.now_ms();
+            sign_profile(&live.signing_key, next)
+        };
+
+        self.state
+            .set_typed(IDENTITY_PROFILE_STATE_KEY, &updated)
+            .await?;
+        let mut guard = self
+            .identity
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(live) = guard.as_mut() {
+            live.profile = updated.clone();
+        }
+        Ok(updated)
+    }
+
+    /// Atomically applies a verified key-rotation [`IdentityLog`] + replacement [`SigningKeySecret`],
+    /// re-signing the current profile at `version + 1` while preserving [`MachineId`].
+    pub async fn apply_identity_rotation(
+        &self,
+        new_log: IdentityLog,
+        new_signing_key: SigningKeySecret,
+    ) -> Result<IdentitySnapshot> {
+        let verified = verify_identity_log(&new_log)?;
+        if new_signing_key.public_key_bytes() != verified.active_signing_key {
+            return Err(KernelError::Unauthorized(
+                "new signing_key does not match rotated identity_log".to_owned(),
+            ));
+        }
+
+        let new_profile = {
+            let guard = self
+                .identity
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(live) = guard.as_ref() else {
+                return Err(KernelError::InvalidArgument(
+                    "machine identity is not initialized".to_owned(),
+                ));
+            };
+            if live.log.machine_id != verified.machine_id {
+                return Err(KernelError::Unauthorized(
+                    "rotated log machine_id does not match current identity".to_owned(),
+                ));
+            }
+            let current_seq = live.log.events.last().map_or(0, |e| e.seq);
+            if verified.active_seq <= current_seq {
+                return Err(KernelError::InvalidArgument(format!(
+                    "rotated log seq ({}) must exceed current seq ({current_seq})",
+                    verified.active_seq
+                )));
+            }
+            let mut next = live.profile.profile.clone();
+            next.version = next.version.saturating_add(1);
+            next.updated_at = self.clock.now_ms();
+            sign_profile(&new_signing_key, next)
+        };
+
+        self.state
+            .set_typed(IDENTITY_LOG_STATE_KEY, &new_log)
+            .await?;
+        self.state
+            .set_typed(IDENTITY_PROFILE_STATE_KEY, &new_profile)
+            .await?;
+        let mut guard = self
+            .identity
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(LiveIdentity {
+            log: new_log.clone(),
+            profile: new_profile.clone(),
+            signing_key: new_signing_key,
+        });
+
+        Ok(IdentitySnapshot {
+            machine_id: verified.machine_id,
+            log: new_log,
+            profile: new_profile,
+            proof: None,
+        })
+    }
+
+    /// Creates a short-lived single-use [`PairingTicket`] (storing only its SHA-256 hash) for
+    /// Device A to render as a QR code or copyable URI.
+    pub async fn create_pairing_ticket(
+        &self,
+        policy: TokenPolicy,
+        ttl: Option<Duration>,
+        label: Option<String>,
+        endpoints_override: Option<Vec<String>>,
+    ) -> Result<(PairingTicketSummary, PairingTicket)> {
+        let (machine_id, default_endpoints) = {
+            let guard = self
+                .identity
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(live) = guard.as_ref() else {
+                return Err(KernelError::InvalidArgument(
+                    "machine identity must be initialized before creating pairing tickets"
+                        .to_owned(),
+                ));
+            };
+            (
+                live.log.machine_id.clone(),
+                live.profile.profile.endpoints.clone(),
+            )
+        };
+
+        let endpoints = clean_endpoints(endpoints_override.unwrap_or(default_endpoints));
+        if endpoints.is_empty() {
+            return Err(KernelError::InvalidArgument(
+                "pairing ticket requires at least one advertised or explicit endpoint".to_owned(),
+            ));
+        }
+
+        let (summary, code) = self
+            .pairings
+            .create(
+                self.state.as_ref(),
+                policy,
+                ttl.unwrap_or(DEFAULT_PAIRING_TTL),
+                label,
+                self.clock.now_ms(),
+            )
+            .await?;
+        let ticket = PairingTicket {
+            version: PAIRING_TICKET_VERSION,
+            machine_id,
+            endpoints,
+            code,
+            expires_at: summary.expires_at,
+        };
+        Ok((summary, ticket))
+    }
+
+    /// Lists currently active, unredeemed, unexpired pairing tickets (never exposes secret codes).
+    pub fn list_pairing_tickets(&self) -> Vec<PairingTicketSummary> {
+        self.pairings.list_active(self.clock.now_ms())
+    }
+
+    /// Revokes an unredeemed pairing ticket by `ticket_id`.
+    pub async fn revoke_pairing_ticket(&self, ticket_id: &str) -> Result<bool> {
+        self.pairings.revoke(self.state.as_ref(), ticket_id).await
+    }
+
+    /// Atomically consumes a single-use pairing code, mints an independent device-scoped bearer
+    /// token, persists its SHA-256 digest in [`TokenStore`], and signs the caller's `client_nonce`.
+    pub async fn redeem_pairing_ticket(
+        &self,
+        req: &PairingRedeemRequest,
+    ) -> Result<PairingRedeemResponse> {
+        validate_challenge_nonce(&req.client_nonce)?;
+        if self.machine_id().is_none() {
+            return Err(KernelError::InvalidArgument(
+                "machine identity is not initialized".to_owned(),
+            ));
+        }
+
+        let consumed = self
+            .pairings
+            .consume_by_code(self.state.as_ref(), &req.code, self.clock.now_ms())
+            .await?;
+        let token = generate_random_secret("om_tok_", 32);
+        let token_id = format!("dev_{}", consumed.ticket_id);
+        self.put_token(&token_id, &token, consumed.policy.clone())
+            .await?;
+        let identity = self.identity_snapshot(Some(&req.client_nonce))?;
+
+        Ok(PairingRedeemResponse {
+            token,
+            token_id,
+            source_id: consumed.policy.source_id,
+            allow_data: consumed.policy.allow_data,
+            allow_control: consumed.policy.allow_control,
+            allow_capability: consumed.policy.allow_capability,
+            identity,
+        })
     }
 
     /// Installs or updates an in-memory bootstrap bearer token hashed via SHA-256.
@@ -260,9 +579,13 @@ impl Gateway {
             .await
     }
 
-    /// Reloads persisted bearer tokens and re-enqueues any crash-interrupted `Channel` inputs into `foreground_inbox`.
+    /// Reloads persisted bearer tokens, active pairing tickets, and crash-interrupted `Channel` inputs.
     pub(crate) async fn reload_and_recover(&self) -> Result<usize> {
         let token_count = self.tokens.reload_from_state(self.state.as_ref()).await?;
+        let _ = self
+            .pairings
+            .reload_from_state(self.state.as_ref(), self.clock.now_ms())
+            .await?;
         let pending_rows = self.state.scan(PENDING_CHANNEL_PREFIX, 1024).await?;
         for (key, raw) in pending_rows {
             if let Ok(mut item) = serde_json::from_value::<PendingChannelInput>(raw) {
@@ -738,4 +1061,41 @@ impl Gateway {
         }
         Ok(policy)
     }
+}
+
+fn validate_challenge_nonce(nonce: &str) -> Result<()> {
+    let trimmed = nonce.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(KernelError::InvalidArgument(
+            "challenge nonce must be between 1 and 128 characters".to_owned(),
+        ));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(KernelError::InvalidArgument(
+            "challenge nonce must not contain control characters".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn apply_string_patch(slot: &mut Option<String>, patch: FieldPatch<String>) {
+    match patch {
+        FieldPatch::Unchanged => {}
+        FieldPatch::Clear => *slot = None,
+        FieldPatch::Set(val) => {
+            let trimmed = val.trim();
+            *slot = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        }
+    }
+}
+
+fn clean_endpoints(raw: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw {
+        let trimmed = item.trim().trim_end_matches('/');
+        if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
 }

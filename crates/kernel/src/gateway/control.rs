@@ -6,7 +6,10 @@
 //! `usage.*`, `trace.*`, `blob.*`, `state.*`, `bot.*`, `event.*`, `capability.*`, `model.*`,
 //! and `token.*`).
 
+use std::time::Duration;
+
 use proto::event::{Part, Priority};
+use proto::identity::IdentityProfilePatch;
 use proto::{BlobId, BotId, SourceId, Value};
 use serde_json::json;
 
@@ -48,36 +51,9 @@ pub(super) async fn dispatch_control_op(gw: &Gateway, op: &str, payload: Value) 
             Ok(json!({ "blob": meta }))
         }
         "blob.sweep" => control_blob_sweep(gw, &payload).await,
-        "state.get" => {
-            let key = required_str(&payload, "key")?;
-            let value = gw.state.get(key).await?;
-            Ok(json!({ "key": key, "value": value }))
+        "state.get" | "state.set" | "state.cas" | "state.delete" | "state.scan" => {
+            dispatch_state_op(gw, op, &payload).await
         }
-        "state.set" => {
-            let key = required_str(&payload, "key")?;
-            let value = payload
-                .get("value")
-                .cloned()
-                .ok_or_else(|| KernelError::InvalidArgument("missing 'value'".to_owned()))?;
-            gw.state.set(key, value).await?;
-            Ok(json!({ "updated": key }))
-        }
-        "state.cas" => {
-            let key = required_str(&payload, "key")?;
-            let expected = payload.get("expected");
-            let next = payload
-                .get("next")
-                .cloned()
-                .ok_or_else(|| KernelError::InvalidArgument("missing 'next'".to_owned()))?;
-            let applied = gw.state.compare_and_set(key, expected, next).await?;
-            Ok(json!({ "key": key, "applied": applied }))
-        }
-        "state.delete" => {
-            let key = required_str(&payload, "key")?;
-            gw.state.delete(key).await?;
-            Ok(json!({ "deleted": key }))
-        }
-        "state.scan" => control_state_scan(gw, &payload).await,
         "bot.roster" => Ok(json!({ "bots": gw.bots.roster_snapshot().as_ref() })),
         "bot.get" => {
             let id = BotPool::parse_bot_id(required_str(&payload, "bot_id")?)?;
@@ -108,6 +84,11 @@ pub(super) async fn dispatch_control_op(gw: &Gateway, op: &str, payload: Value) 
                 .await?;
             Ok(json!({ "id": id, "revoked": revoked }))
         }
+        "identity.get"
+        | "identity.update_profile"
+        | "pair.create"
+        | "pair.list"
+        | "pair.revoke" => dispatch_identity_or_pair_op(gw, op, payload).await,
         other => Err(KernelError::InvalidArgument(format!(
             "unknown control operation '{other}'"
         ))),
@@ -321,6 +302,125 @@ async fn control_token_put(gw: &Gateway, payload: &Value) -> Result<Value> {
         .put_persisted_token(gw.state.as_ref(), id, digest, policy.clone())
         .await?;
     Ok(json!({ "id": id, "policy": policy, "persisted": true }))
+}
+
+async fn dispatch_state_op(gw: &Gateway, op: &str, payload: &Value) -> Result<Value> {
+    match op {
+        "state.get" => {
+            let key = required_str(payload, "key")?;
+            let value = gw.state.get(key).await?;
+            Ok(json!({ "key": key, "value": value }))
+        }
+        "state.set" => {
+            let key = required_str(payload, "key")?;
+            let value = payload
+                .get("value")
+                .cloned()
+                .ok_or_else(|| KernelError::InvalidArgument("missing 'value'".to_owned()))?;
+            gw.state.set(key, value).await?;
+            Ok(json!({ "updated": key }))
+        }
+        "state.cas" => {
+            let key = required_str(payload, "key")?;
+            let expected = payload.get("expected");
+            let next = payload
+                .get("next")
+                .cloned()
+                .ok_or_else(|| KernelError::InvalidArgument("missing 'next'".to_owned()))?;
+            let applied = gw.state.compare_and_set(key, expected, next).await?;
+            Ok(json!({ "key": key, "applied": applied }))
+        }
+        "state.delete" => {
+            let key = required_str(payload, "key")?;
+            gw.state.delete(key).await?;
+            Ok(json!({ "deleted": key }))
+        }
+        "state.scan" => control_state_scan(gw, payload).await,
+        _ => Err(KernelError::InvalidArgument(format!(
+            "unknown state op '{op}'"
+        ))),
+    }
+}
+
+async fn dispatch_identity_or_pair_op(gw: &Gateway, op: &str, payload: Value) -> Result<Value> {
+    match op {
+        "identity.get" => {
+            let snap = gw.identity_snapshot(None)?;
+            Ok(serde_json::to_value(snap).unwrap_or_else(|_| json!({})))
+        }
+        "identity.update_profile" => {
+            let patch: IdentityProfilePatch = serde_json::from_value(payload).map_err(|e| {
+                KernelError::InvalidArgument(format!(
+                    "invalid identity.update_profile payload: {e}"
+                ))
+            })?;
+            let profile = gw.update_identity_profile(patch).await?;
+            Ok(json!({ "profile": profile }))
+        }
+        "pair.create" => control_pair_create(gw, &payload).await,
+        "pair.list" => Ok(json!({ "tickets": gw.list_pairing_tickets() })),
+        "pair.revoke" => {
+            let ticket_id = required_str(&payload, "ticket_id")?;
+            let revoked = gw.revoke_pairing_ticket(ticket_id).await?;
+            Ok(json!({ "ticket_id": ticket_id, "revoked": revoked }))
+        }
+        _ => Err(KernelError::InvalidArgument(format!(
+            "unknown identity/pair op '{op}'"
+        ))),
+    }
+}
+
+async fn control_pair_create(gw: &Gateway, payload: &Value) -> Result<Value> {
+    let source_id = SourceId::new(required_str(payload, "source_id")?)?;
+    let allow_data = payload
+        .get("allow_data")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let allow_control = payload
+        .get("allow_control")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let allow_capability = payload
+        .get("allow_capability")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let policy = TokenPolicy {
+        source_id,
+        allow_data,
+        allow_control,
+        allow_capability,
+    };
+    let ttl = payload
+        .get("ttl_secs")
+        .and_then(Value::as_u64)
+        .map(Duration::from_secs);
+    let label = payload
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let endpoints_override = match payload.get("endpoints") {
+        Some(val) => {
+            let eps: Vec<String> = serde_json::from_value(val.clone()).map_err(|e| {
+                KernelError::InvalidArgument(format!("invalid 'endpoints' array: {e}"))
+            })?;
+            Some(eps)
+        }
+        None => None,
+    };
+
+    let (summary, ticket) = gw
+        .create_pairing_ticket(policy, ttl, label, endpoints_override)
+        .await?;
+    let uri = ticket
+        .to_uri()
+        .map_err(|e| KernelError::InvalidArgument(format!("encode pairing URI failed: {e}")))?;
+    Ok(json!({
+        "summary": summary,
+        "ticket": ticket,
+        "uri": uri,
+    }))
 }
 
 fn parse_time_window(payload: &Value) -> (i64, i64) {

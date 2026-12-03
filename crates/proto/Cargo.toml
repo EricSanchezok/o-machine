@@ -12,6 +12,7 @@ description = "Zero-dependency domain and three-plane wire contracts for O-Machi
 test = false
 
 [dependencies]
+base64.workspace = true
 bytes.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -5,16 +5,17 @@
 //! Pure serializable domain and three-plane wire contracts for O-Machine.
 //!
 //! Module dependency order inside `proto` is strictly acyclic:
-//! `id` <- `capability` <- `event` <- `wire`.
+//! `id` <- `capability` <- `event` <- `identity` <- `wire`.
 
 pub mod capability;
 pub mod event;
 pub mod id;
+pub mod identity;
 pub mod wire;
 
 pub use bytes::Bytes;
 pub use event::Priority;
-pub use id::{BlobId, BotId, IdError, SourceId};
+pub use id::{BlobId, BotId, IdError, MACHINE_ID_PREFIX, MachineId, SourceId};
 
 /// Dynamic JSON value shared across structured payloads and arguments.
 pub type Value = serde_json::Value;

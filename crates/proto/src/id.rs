@@ -16,12 +16,15 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 pub enum IdError {
     /// Identifier is empty or contains only whitespace characters.
     Empty,
+    /// Identifier does not satisfy its canonical structural format.
+    InvalidFormat(&'static str),
 }
 
 impl fmt::Display for IdError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Empty => f.write_str("identifier must not be empty or whitespace-only"),
+            Self::InvalidFormat(msg) => f.write_str(msg),
         }
     }
 }
@@ -162,3 +165,165 @@ define_id!(
     /// Persistent identifier of a stateful specialist `Bot`.
     BotId
 );
+
+/// Canonical prefix of a self-certifying [`MachineId`] (`"om1_"` + 52 lowercase base32 chars).
+pub const MACHINE_ID_PREFIX: &str = "om1_";
+/// Exact character length of the unpadded RFC 4648 base32 body for a 256-bit digest.
+pub const MACHINE_ID_BODY_LEN: usize = 52;
+
+const BASE32_LOWER: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+
+fn validate_machine_id(raw: &str) -> Result<(), IdError> {
+    if raw.trim().is_empty() {
+        return Err(IdError::Empty);
+    }
+    let Some(body) = raw.strip_prefix(MACHINE_ID_PREFIX) else {
+        return Err(IdError::InvalidFormat(
+            "machine_id must start with 'om1_' followed by 52 lowercase base32 characters",
+        ));
+    };
+    if body.len() != MACHINE_ID_BODY_LEN
+        || !body
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || matches!(b, b'2'..=b'7'))
+    {
+        return Err(IdError::InvalidFormat(
+            "machine_id body must be exactly 52 lowercase RFC 4648 base32 characters [a-z2-7]",
+        ));
+    }
+    Ok(())
+}
+
+/// Cryptographic, immutable self-certifying identifier of an O-Machine instance (`om1_<52-base32>`).
+///
+/// Derived deterministically from the SHA-256 digest of the machine's canonical Ed25519
+/// `Inception` event; survives hot-key rotations, server migrations, and domain/endpoint changes.
+#[repr(transparent)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct MachineId(Arc<str>);
+
+impl MachineId {
+    /// Validates and constructs a [`MachineId`].
+    pub fn new(raw: impl AsRef<str>) -> Result<Self, IdError> {
+        let s = raw.as_ref();
+        validate_machine_id(s)?;
+        Ok(Self(Arc::from(s)))
+    }
+
+    /// Deterministically encodes a 32-byte SHA-256 inception digest as `om1_<52-lowercase-base32>`.
+    #[must_use]
+    pub fn from_sha256_bytes(digest: &[u8; 32]) -> Self {
+        let mut out = String::with_capacity(MACHINE_ID_PREFIX.len() + MACHINE_ID_BODY_LEN);
+        out.push_str(MACHINE_ID_PREFIX);
+        let mut buffer: u32 = 0;
+        let mut bits: u8 = 0;
+        for &byte in digest {
+            buffer = (buffer << 8) | u32::from(byte);
+            bits += 8;
+            while bits >= 5 {
+                bits -= 5;
+                let idx = usize::try_from((buffer >> bits) & 0x1f).unwrap_or(0);
+                out.push(char::from(BASE32_LOWER[idx]));
+            }
+        }
+        if bits > 0 {
+            let idx = usize::try_from((buffer << (5 - bits)) & 0x1f).unwrap_or(0);
+            out.push(char::from(BASE32_LOWER[idx]));
+        }
+        Self(Arc::from(out))
+    }
+
+    /// Returns the underlying string slice.
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Returns `true` when two identifiers share the exact same heap allocation.
+    #[inline]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl fmt::Debug for MachineId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "MachineId({:?})", self.as_str())
+    }
+}
+
+impl fmt::Display for MachineId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for MachineId {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Deref for MachineId {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Borrow<str> for MachineId {
+    #[inline]
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<&str> for MachineId {
+    type Error = IdError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl TryFrom<String> for MachineId {
+    type Error = IdError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        validate_machine_id(&value)?;
+        Ok(Self(Arc::from(value)))
+    }
+}
+
+impl TryFrom<Arc<str>> for MachineId {
+    type Error = IdError;
+
+    fn try_from(value: Arc<str>) -> Result<Self, Self::Error> {
+        validate_machine_id(&value)?;
+        Ok(Self(value))
+    }
+}
+
+impl From<MachineId> for Arc<str> {
+    fn from(id: MachineId) -> Self {
+        id.0
+    }
+}
+
+impl<'de> Deserialize<'de> for MachineId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let cow = Cow::<'de, str>::deserialize(deserializer)?;
+        validate_machine_id(&cow).map_err(de::Error::custom)?;
+        Ok(Self(match cow {
+            Cow::Borrowed(s) => Arc::from(s),
+            Cow::Owned(s) => Arc::from(s),
+        }))
+    }
+}

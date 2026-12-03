@@ -14,6 +14,7 @@ mod clock;
 mod error;
 mod guard;
 mod hook;
+mod identity;
 mod inbox;
 mod lease;
 mod oracle;

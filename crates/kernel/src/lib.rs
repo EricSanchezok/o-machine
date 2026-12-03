@@ -18,6 +18,7 @@ pub mod bot;
 pub mod capability;
 pub mod foreground;
 pub mod gateway;
+pub mod identity;
 pub mod oracle;
 pub mod runtime;
 pub mod store;

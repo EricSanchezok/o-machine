@@ -11,4 +11,5 @@ pub(crate) type TestResult = Result<(), Box<dyn Error>>;
 mod capability;
 mod event;
 mod id;
+mod identity;
 mod wire;
