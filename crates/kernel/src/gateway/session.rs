@@ -380,9 +380,16 @@ impl Gateway {
             .identity
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let machine_id = guard.as_ref().map(|live| live.log.machine_id.clone());
         if let Some(live) = guard.as_mut() {
             live.profile = updated.clone();
         }
+        drop(guard);
+        tracing::info!(
+            machine_id = machine_id.as_deref().unwrap_or("uninitialized"),
+            profile_version = updated.profile.version,
+            "identity profile updated"
+        );
         Ok(updated)
     }
 
@@ -443,6 +450,13 @@ impl Gateway {
             profile: new_profile.clone(),
             signing_key: new_signing_key,
         });
+        drop(guard);
+        tracing::info!(
+            machine_id = %verified.machine_id,
+            active_seq = verified.active_seq,
+            profile_version = new_profile.profile.version,
+            "identity key rotation applied"
+        );
 
         Ok(IdentitySnapshot {
             machine_id: verified.machine_id,
@@ -528,15 +542,30 @@ impl Gateway {
             ));
         }
 
-        let consumed = self
+        let consumed = match self
             .pairings
             .consume_by_code(self.state.as_ref(), &req.code, self.clock.now_ms())
-            .await?;
+            .await
+        {
+            Ok(consumed) => consumed,
+            Err(err) => {
+                tracing::warn!(error = %err, "pairing ticket redemption rejected");
+                return Err(err);
+            }
+        };
         let token = generate_random_secret("om_tok_", 32);
         let token_id = format!("dev_{}", consumed.ticket_id);
         self.put_token(&token_id, &token, consumed.policy.clone())
             .await?;
         let identity = self.identity_snapshot(Some(&req.client_nonce))?;
+        tracing::info!(
+            ticket_id = %consumed.ticket_id,
+            source_id = %consumed.policy.source_id,
+            allow_data = consumed.policy.allow_data,
+            allow_control = consumed.policy.allow_control,
+            allow_capability = consumed.policy.allow_capability,
+            "pairing ticket redeemed"
+        );
 
         Ok(PairingRedeemResponse {
             token,

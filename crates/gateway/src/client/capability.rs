@@ -225,6 +225,13 @@ async fn run_capability_reconnect_loop(
                     .is_retryable()
                     .then(|| config.reconnect.next_delay(attempt))
                     .flatten();
+                tracing::warn!(
+                    plane = "capability",
+                    attempt,
+                    delay_ms = delay.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+                    error = %err,
+                    "client connection failed; scheduling reconnect"
+                );
                 if !notify_disconnect_and_wait(&events_tx, err.to_string(), delay, &shutdown).await
                 {
                     break;

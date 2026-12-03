@@ -84,8 +84,14 @@ pub(super) fn error_response(err: &GatewayError) -> Response {
     let status = match err {
         GatewayError::Unauthorized(_)
         | GatewayError::IdentityMismatch { .. }
-        | GatewayError::IdentityVerification(_) => StatusCode::UNAUTHORIZED,
-        GatewayError::Forbidden(_) => StatusCode::FORBIDDEN,
+        | GatewayError::IdentityVerification(_) => {
+            tracing::warn!(code = err.code(), error = %err, "gateway request unauthorized");
+            StatusCode::UNAUTHORIZED
+        }
+        GatewayError::Forbidden(_) => {
+            tracing::warn!(code = err.code(), error = %err, "gateway request forbidden");
+            StatusCode::FORBIDDEN
+        }
         GatewayError::InvalidArgument(_) | GatewayError::Codec(_) => StatusCode::BAD_REQUEST,
         GatewayError::NotFound(_) => StatusCode::NOT_FOUND,
         GatewayError::PayloadTooLarge { .. } | GatewayError::FrameTooLarge { .. } => {

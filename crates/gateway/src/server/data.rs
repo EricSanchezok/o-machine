@@ -80,6 +80,16 @@ async fn run_data_socket(
     codec: CodecKind,
     socket: WebSocket,
 ) {
+    let session_id = session.session_id();
+    let source_id = session.source_id().clone();
+    tracing::info!(
+        plane = "data",
+        session_id,
+        source_id = %source_id,
+        codec = codec.subprotocol(),
+        "gateway session connected"
+    );
+
     let max_frame = state.config.max_ws_frame_bytes;
     let (out_tx, out_rx) = mpsc::channel::<OutboundWs>(256);
 
@@ -124,6 +134,12 @@ async fn run_data_socket(
 
     forward_task.abort();
     session.disconnect();
+    tracing::info!(
+        plane = "data",
+        session_id,
+        source_id = %source_id,
+        "gateway session disconnected"
+    );
 }
 
 async fn handle_inbound_payload(

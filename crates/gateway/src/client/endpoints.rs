@@ -159,7 +159,10 @@ impl EndpointPool {
         while let Some(joined) = set.join_next().await {
             match joined {
                 Ok(Ok((idx, ep_url))) => {
-                    self.active_idx.store(idx, Ordering::Release);
+                    let prev = self.active_idx.swap(idx, Ordering::AcqRel);
+                    if prev != idx {
+                        tracing::warn!(endpoint = %ep_url, "client failed over to healthy endpoint");
+                    }
                     set.abort_all();
                     return Ok(ep_url);
                 }

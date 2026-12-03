@@ -438,8 +438,14 @@ impl Kernel {
 
     /// Reloads persisted tokens, re-enqueues pending channel receipts, and converges stale `Running` Bots.
     pub async fn recover(&self) -> Result<Vec<BotRecord>> {
-        self.gateway.reload_and_recover().await?;
-        self.bots.recover().await
+        let active_tokens = self.gateway.reload_and_recover().await?;
+        let recovered = self.bots.recover().await?;
+        tracing::info!(
+            active_tokens,
+            recovered_bots = recovered.len(),
+            "kernel recovery completed"
+        );
+        Ok(recovered)
     }
 
     /// Waits for the next batch in Foreground's `PriorityInbox` and runs one Foreground turn.

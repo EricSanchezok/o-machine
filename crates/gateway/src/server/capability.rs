@@ -48,8 +48,9 @@ pub(super) async fn handle_ws_upgrade(
 
     let codec = auth.codec;
     let token = auth.token;
+    let source_id = policy.source_id;
     upgrade.on_upgrade(move |socket| async move {
-        serve_capability_socket(state, socket, token, codec).await;
+        serve_capability_socket(state, socket, token, source_id, codec).await;
     })
 }
 
@@ -57,6 +58,7 @@ async fn serve_capability_socket(
     state: ServerState,
     mut socket: WebSocket,
     token: String,
+    source_id: proto::SourceId,
     codec: CodecKind,
 ) {
     let max_frame = state.config.max_ws_frame_bytes;
@@ -65,6 +67,12 @@ async fn serve_capability_socket(
     else {
         return;
     };
+    tracing::info!(
+        plane = "capability",
+        source_id = %source_id,
+        codec = codec.subprotocol(),
+        "gateway session connected"
+    );
 
     let (out_tx, out_rx) = mpsc::channel::<OutboundWs>(256);
     let forward_tx = out_tx.clone();
@@ -132,6 +140,11 @@ async fn serve_capability_socket(
 
     forward_task.abort();
     session.disconnect();
+    tracing::info!(
+        plane = "capability",
+        source_id = %source_id,
+        "gateway session disconnected"
+    );
 }
 
 async fn await_initial_register(

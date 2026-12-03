@@ -81,11 +81,7 @@ pub(super) async fn run_full_duplex_ws<F, Fut>(
             tokio::select! {
                 biased;
                 () = writer_shutdown.cancelled() => {
-                    let close = Message::Close(Some(CloseFrame {
-                        code: 1001,
-                        reason: "server shutting down".into(),
-                    }));
-                    let _ = tokio::time::timeout(cfg.write_timeout, ws_tx.send(close)).await;
+                    send_close_frame(&mut ws_tx, 1001, "server shutting down", cfg.write_timeout).await;
                     let _ = tokio::time::timeout(cfg.write_timeout, ws_tx.close()).await;
                     break;
                 }
@@ -99,16 +95,13 @@ pub(super) async fn run_full_duplex_ws<F, Fut>(
                         Some(OutboundWs::Payload(payload)) => {
                             let msg = payload_to_ws_message(payload);
                             if send_with_timeout(&mut ws_tx, msg, cfg.write_timeout).await.is_err() {
+                                tracing::warn!("websocket outbound write timed out or failed; closing session");
                                 writer_cancel.cancel();
                                 break;
                             }
                         }
                         Some(OutboundWs::Close(code, reason)) => {
-                            let close = Message::Close(Some(CloseFrame {
-                                code,
-                                reason: reason.into(),
-                            }));
-                            let _ = tokio::time::timeout(cfg.write_timeout, ws_tx.send(close)).await;
+                            send_close_frame(&mut ws_tx, code, reason, cfg.write_timeout).await;
                             let _ = tokio::time::timeout(cfg.write_timeout, ws_tx.close()).await;
                             writer_cancel.cancel();
                             break;
@@ -123,11 +116,11 @@ pub(super) async fn run_full_duplex_ws<F, Fut>(
                     let now_ms = elapsed_ms(origin);
                     let last = writer_activity.load(Ordering::Acquire);
                     if now_ms.saturating_sub(last) > pong_limit_ms {
-                        let close = Message::Close(Some(CloseFrame {
-                            code: 1001,
-                            reason: "heartbeat pong timeout".into(),
-                        }));
-                        let _ = tokio::time::timeout(cfg.write_timeout, ws_tx.send(close)).await;
+                        tracing::warn!(
+                            idle_ms = now_ms.saturating_sub(last),
+                            "websocket peer missed heartbeat pong deadline; evicting"
+                        );
+                        send_close_frame(&mut ws_tx, 1001, "heartbeat pong timeout", cfg.write_timeout).await;
                         writer_cancel.cancel();
                         break;
                     }
@@ -188,6 +181,21 @@ async fn drain_pending_outbound<S>(
             }
         }
     }
+}
+
+async fn send_close_frame<S>(
+    sink: &mut S,
+    code: u16,
+    reason: impl Into<axum::extract::ws::Utf8Bytes>,
+    timeout: Duration,
+) where
+    S: SinkExt<Message> + Unpin,
+{
+    let close = Message::Close(Some(CloseFrame {
+        code,
+        reason: reason.into(),
+    }));
+    let _ = tokio::time::timeout(timeout, sink.send(close)).await;
 }
 
 async fn send_with_timeout<S>(

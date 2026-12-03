@@ -236,8 +236,25 @@ impl Oracle for OracleRouter {
                         && err.is_retryable()
                         && !cancel.is_cancelled();
                     if can_failover {
+                        let next = &candidates[idx + 1];
+                        tracing::warn!(
+                            route = %req.model,
+                            provider = %candidate.provider_id,
+                            model = %candidate.model_id,
+                            next_provider = %next.provider_id,
+                            next_model = %next.model_id,
+                            error = %err,
+                            "oracle inference failed before first delta; failing over"
+                        );
                         continue;
                     }
+                    tracing::warn!(
+                        route = %req.model,
+                        provider = %candidate.provider_id,
+                        model = %candidate.model_id,
+                        error = %err,
+                        "oracle inference failed"
+                    );
                     return Err(err);
                 }
             }

@@ -243,6 +243,7 @@ impl BotPool {
         };
         self.bots.create(&record).await?;
         self.refresh_roster().await?;
+        tracing::info!(bot_id = %id, name = %record.name, "bot spawned");
 
         if let Some(parts) = initial_parts {
             self.talk(&Caller::Foreground, &id, parts, Priority::Normal)
@@ -462,6 +463,7 @@ impl BotPool {
             .update_status(bot_id, BotStatus::Closed, None, now)
             .await?;
         self.refresh_roster().await?;
+        tracing::info!(bot_id = %bot_id, "bot closed");
         self.bots
             .get(bot_id)
             .await?
@@ -538,6 +540,7 @@ impl BotPool {
     }
 
     fn notify_foreground_failure(&self, bot_id: &BotId, name: &str, error_msg: &str) {
+        tracing::warn!(bot_id = %bot_id, name = %name, error = %error_msg, "bot run failed");
         let Ok(source_id) = SourceId::new("kernel") else {
             return;
         };
