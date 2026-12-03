@@ -14,6 +14,7 @@ use proto::wire::{DataClientFrame, DataServerFrame};
 use tokio::sync::mpsc;
 
 use super::ClientConfig;
+use super::endpoints::EndpointPool;
 use super::ws::ClientWsSession;
 use crate::codec::CodecKind;
 use crate::error::{GatewayError, Result};
@@ -25,15 +26,29 @@ pub struct DataConnection {
 }
 
 impl DataConnection {
-    pub(super) async fn connect(config: Arc<ClientConfig>, source_kind: &str) -> Result<Self> {
+    pub(super) async fn connect(
+        config: Arc<ClientConfig>,
+        endpoints: Arc<EndpointPool>,
+        source_kind: &str,
+    ) -> Result<Self> {
         let trimmed = source_kind.trim();
         let path = if trimmed.is_empty() {
             PATH_DATA.to_owned()
         } else {
             format!("{PATH_DATA}?kind={trimmed}")
         };
-        let ws = ClientWsSession::connect(&config, &path).await?;
-        Ok(Self { ws })
+        let active = endpoints.active_endpoint();
+        match ClientWsSession::connect(&config, &active, &path).await {
+            Ok(ws) => Ok(Self { ws }),
+            Err(err) if err.is_retryable() && endpoints.len() > 1 => {
+                let best = endpoints
+                    .probe_and_select(config.expected_machine_id.as_ref(), config.connect_timeout)
+                    .await?;
+                let ws = ClientWsSession::connect(&config, &best, &path).await?;
+                Ok(Self { ws })
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Returns the negotiated [`CodecKind`] active on this WebSocket connection.
@@ -111,6 +126,7 @@ pub struct ResilientDataConnection {
 impl ResilientDataConnection {
     pub(super) fn spawn(
         config: Arc<ClientConfig>,
+        endpoints: Arc<EndpointPool>,
         source_kind: String,
         initial_since_id: u64,
     ) -> Self {
@@ -121,6 +137,7 @@ impl ResilientDataConnection {
 
         tokio::spawn(run_data_reconnect_loop(
             config,
+            endpoints,
             source_kind,
             outbound_rx,
             events_tx,
@@ -197,6 +214,7 @@ impl Drop for ResilientDataConnection {
 
 async fn run_data_reconnect_loop(
     config: Arc<ClientConfig>,
+    endpoints: Arc<EndpointPool>,
     source_kind: String,
     mut outbound_rx: mpsc::Receiver<DataClientFrame>,
     events_tx: mpsc::Sender<DataEvent>,
@@ -207,10 +225,11 @@ async fn run_data_reconnect_loop(
     let mut ever_connected = false;
 
     while !shutdown.is_cancelled() {
-        let conn_res = Box::pin(
-            shutdown
-                .run_until_cancelled(DataConnection::connect(Arc::clone(&config), &source_kind)),
-        )
+        let conn_res = Box::pin(shutdown.run_until_cancelled(DataConnection::connect(
+            Arc::clone(&config),
+            Arc::clone(&endpoints),
+            &source_kind,
+        )))
         .await;
         let Some(conn_res) = conn_res else {
             break;

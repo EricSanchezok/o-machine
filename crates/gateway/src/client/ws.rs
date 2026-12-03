@@ -45,8 +45,12 @@ where
     Out: Serialize,
     In: DeserializeOwned + Send + 'static,
 {
-    pub(super) async fn connect(config: &ClientConfig, path_and_query: &str) -> Result<Self> {
-        let req = build_ws_request(config, path_and_query)?;
+    pub(super) async fn connect(
+        config: &ClientConfig,
+        endpoint: &str,
+        path_and_query: &str,
+    ) -> Result<Self> {
+        let req = build_ws_request(config, endpoint, path_and_query)?;
         let mut ws_cfg = WebSocketConfig::default();
         ws_cfg.max_message_size = Some(config.max_ws_frame_bytes);
         ws_cfg.max_frame_size = Some(config.max_ws_frame_bytes);
@@ -155,9 +159,10 @@ struct ClientWriterConfig {
 
 fn build_ws_request(
     config: &ClientConfig,
+    endpoint: &str,
     path_and_query: &str,
 ) -> Result<tungstenite::http::Request<()>> {
-    let ws_url = build_ws_url(&config.base_url, path_and_query)?;
+    let ws_url = build_ws_url(endpoint, path_and_query)?;
     let mut req = ws_url
         .into_client_request()
         .map_err(|err| GatewayError::InvalidArgument(format!("invalid WS URL: {err}")))?;

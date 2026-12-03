@@ -222,6 +222,13 @@ impl GatewayTestRig {
         let addr = listener.local_addr()?;
         let base_url = format!("http://{addr}");
 
+        gw.init_ephemeral_identity(
+            Some("Test O-Machine".to_owned()),
+            Some("test.local".to_owned()),
+            vec![base_url.clone()],
+        )
+        .await?;
+
         let server = GatewayServer::new(Arc::clone(&kernel), server_config.clone());
         let serve_handle = server.clone();
         let task = tokio::spawn(async move { serve_handle.serve_listener(listener).await });

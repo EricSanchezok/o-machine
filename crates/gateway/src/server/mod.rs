@@ -11,6 +11,7 @@ mod blobs;
 mod capability;
 mod control;
 mod data;
+mod identity;
 mod ws;
 
 use std::io;
@@ -27,7 +28,10 @@ use tokio::net::{TcpListener, TcpStream};
 use tower_http::cors::{Any, CorsLayer};
 
 use crate::error::Result;
-use crate::protocol::{PATH_BLOBS, PATH_CAPABILITY, PATH_CONTROL, PATH_DATA, PATH_HEALTHZ};
+use crate::protocol::{
+    PATH_BLOBS, PATH_CAPABILITY, PATH_CONTROL, PATH_DATA, PATH_HEALTHZ, PATH_IDENTITY,
+    PATH_PAIR_REDEEM,
+};
 
 /// Default WebSocket Ping heartbeat interval (`20s`).
 pub const DEFAULT_PING_INTERVAL: Duration = Duration::from_secs(20);
@@ -131,8 +135,14 @@ impl GatewayServer {
             .max_control_body_bytes
             .saturating_add(1024);
         let blob_limit = self.state.config.max_blob_upload_bytes.saturating_add(1024);
+        let pair_limit = identity::MAX_PAIR_REDEEM_BODY_BYTES.saturating_add(1024);
         let mut router = Router::new()
             .route(PATH_HEALTHZ, get(control::handle_healthz))
+            .route(PATH_IDENTITY, get(identity::handle_identity))
+            .route(
+                PATH_PAIR_REDEEM,
+                post(identity::handle_pair_redeem).layer(DefaultBodyLimit::max(pair_limit)),
+            )
             .route(
                 PATH_CONTROL,
                 post(control::handle_control).layer(DefaultBodyLimit::max(control_limit)),

@@ -82,7 +82,9 @@ pub(super) fn map_kernel_error(err: &KernelError) -> GatewayError {
 /// Renders a [`GatewayError`] into a consistent JSON HTTP error response.
 pub(super) fn error_response(err: &GatewayError) -> Response {
     let status = match err {
-        GatewayError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+        GatewayError::Unauthorized(_)
+        | GatewayError::IdentityMismatch { .. }
+        | GatewayError::IdentityVerification(_) => StatusCode::UNAUTHORIZED,
         GatewayError::Forbidden(_) => StatusCode::FORBIDDEN,
         GatewayError::InvalidArgument(_) | GatewayError::Codec(_) => StatusCode::BAD_REQUEST,
         GatewayError::NotFound(_) => StatusCode::NOT_FOUND,

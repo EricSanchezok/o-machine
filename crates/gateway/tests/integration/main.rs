@@ -14,4 +14,5 @@ mod capability_plane;
 mod control_and_blobs;
 mod data_plane;
 pub(crate) mod harness;
+mod identity_and_pairing;
 mod resilience;

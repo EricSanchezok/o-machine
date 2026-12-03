@@ -18,8 +18,10 @@ use crate::error::GatewayError;
 
 pub(super) async fn handle_healthz(State(state): State<ServerState>) -> impl IntoResponse {
     let snap = state.kernel.metrics().snapshot();
+    let machine_id = state.kernel.gateway().machine_id();
     Json(json!({
         "status": "ok",
+        "machine_id": machine_id,
         "active_data_sessions": snap.active_data_sessions,
         "active_capability_sessions": snap.active_capability_sessions,
         "active_bots": snap.active_bots,

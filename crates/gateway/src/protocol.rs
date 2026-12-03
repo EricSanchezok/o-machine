@@ -18,6 +18,10 @@ pub const PATH_BLOBS: &str = "/v1/blobs";
 pub const PATH_CAPABILITY: &str = "/v1/capability";
 /// Unauthenticated health & lock-free metrics probe endpoint (`GET`).
 pub const PATH_HEALTHZ: &str = "/healthz";
+/// Unauthenticated cryptographic identity & live challenge endpoint (`GET`).
+pub const PATH_IDENTITY: &str = "/v1/identity";
+/// Single-use pairing ticket redemption endpoint (`POST`).
+pub const PATH_PAIR_REDEEM: &str = "/v1/pair/redeem";
 
 /// Default human-readable JSON WebSocket subprotocol identifier.
 pub const SUBPROTOCOL_JSON: &str = "o-machine.v1";

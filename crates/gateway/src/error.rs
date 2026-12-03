@@ -71,6 +71,19 @@ pub enum GatewayError {
     #[error("timeout: {0}")]
     Timeout(String),
 
+    /// Target server's verified [`proto::MachineId`] did not match the pinned expected identity.
+    #[error("machine identity mismatch: expected '{expected}', got '{actual}'")]
+    IdentityMismatch {
+        /// Pinned expected `MachineId`.
+        expected: String,
+        /// Actual `MachineId` presented by the peer.
+        actual: String,
+    },
+
+    /// Cryptographic identity log, profile signature, or challenge verification failed.
+    #[error("identity verification failed: {0}")]
+    IdentityVerification(String),
+
     /// Connection or resilient client was cleanly closed.
     #[error("connection closed: {0}")]
     Closed(String),
@@ -96,6 +109,8 @@ impl GatewayError {
             Self::Http { .. } => "http_error",
             Self::WebSocket(_) => "websocket_error",
             Self::Timeout(_) => "timeout",
+            Self::IdentityMismatch { .. } => "identity_mismatch",
+            Self::IdentityVerification(_) => "identity_verification_failed",
             Self::Closed(_) => "closed",
             Self::Io(_) => "io_error",
         }
@@ -115,6 +130,8 @@ impl GatewayError {
             | Self::FrameTooLarge { .. }
             | Self::PayloadTooLarge { .. }
             | Self::Codec(_)
+            | Self::IdentityMismatch { .. }
+            | Self::IdentityVerification(_)
             | Self::Closed(_) => false,
         }
     }

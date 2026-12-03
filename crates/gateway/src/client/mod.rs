@@ -2,12 +2,14 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Full-platform reusable async Rust client SDK (`OMachineClient`, `ResilientDataConnection`,
-//! `ResilientCapabilityConnection`) with `TCP_NODELAY`, `rustls` TLS, negotiated `WireCodec`,
-//! Ping/Pong liveness detection, and Exponential Backoff + Full Jitter self-healing reconnect.
+//! Full-platform reusable async Rust client SDK (`OMachineClient`, `DataConnection`,
+//! `ResilientDataConnection`, `CapabilityConnection`, `ResilientCapabilityConnection`) with
+//! multi-endpoint automatic failover, cryptographic identity verification, and QR pairing.
 
 mod capability;
 mod data;
+mod endpoints;
+mod identity;
 mod ws;
 
 use std::fmt;
@@ -19,7 +21,7 @@ use kernel::store::BlobMeta;
 use proto::capability::CapabilityGroup;
 use proto::event::{BlobData, Source};
 use proto::wire::{ControlRequest, ControlResponse};
-use proto::{BlobId, Value};
+use proto::{BlobId, MachineId, Value};
 use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE};
 use serde::{Deserialize, Serialize};
 
@@ -27,31 +29,31 @@ use crate::codec::CodecKind;
 use crate::error::{GatewayError, Result};
 use crate::protocol::{
     HEADER_BLOB_NAME, HEADER_BLOB_PINNED, PATH_BLOBS, PATH_CONTROL, PATH_HEALTHZ,
-    is_loopback_endpoint, normalize_endpoint_url, sanitize_header_filename,
+    sanitize_header_filename,
 };
+use endpoints::EndpointPool;
 
 pub use capability::{CapabilityConnection, CapabilityEvent, ResilientCapabilityConnection};
 pub use data::{DataConnection, DataEvent, ResilientDataConnection};
+pub use identity::{CreatePairingRequest, CreatedPairingTicket, PairedClient};
 
-/// Exponential Backoff + Full Jitter reconnection policy preventing thundering herds on reconnect.
-// Source: "Exponential Backoff and Jitter" (AWS Architecture Blog) —
-// https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/
-// Derived: full jitter `random_between(0, min(max_delay, initial_delay * 2^attempt))` decorrelates
-// reconnecting devices after cloud restarts or network transitions.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Exponential Backoff with Full Jitter reconnection policy for resilient WebSocket clients.
+// Source: "Exponential Backoff and Jitter" — https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/
+// Derived: Full Jitter `random_between(0, min(max_delay, initial_delay * 2^attempt))` prevents retry storms.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReconnectPolicy {
-    /// Base backoff delay for the first retry attempt (`250ms` default).
+    /// Base backoff delay for attempt 0 (`500ms` default).
     pub initial_delay: Duration,
-    /// Upper ceiling for backoff intervals (`30s` default).
+    /// Upper backoff ceiling (`30s` default).
     pub max_delay: Duration,
-    /// Optional maximum consecutive failed reconnect attempts (`None` = retry indefinitely).
+    /// Optional cap on consecutive failed reconnect attempts (`None` retries indefinitely).
     pub max_attempts: Option<u32>,
 }
 
 impl Default for ReconnectPolicy {
     fn default() -> Self {
         Self {
-            initial_delay: Duration::from_millis(250),
+            initial_delay: Duration::from_millis(500),
             max_delay: Duration::from_secs(30),
             max_attempts: None,
         }
@@ -59,24 +61,25 @@ impl Default for ReconnectPolicy {
 }
 
 impl ReconnectPolicy {
-    /// Computes deterministic backoff delay for 0-based `attempt` given `jitter_unit` in `[0.0, 1.0)`.
-    ///
-    /// Returns `None` once `max_attempts` has been exhausted.
+    /// Computes the Full-Jitter delay for 0-based `attempt` given `jitter_unit` in `[0.0, 1.0]`.
     pub fn compute_delay(&self, attempt: u32, jitter_unit: f64) -> Option<Duration> {
         if let Some(max) = self.max_attempts
             && attempt >= max
         {
             return None;
         }
-        let exp = 1_u32.checked_shl(attempt.min(30)).unwrap_or(u32::MAX);
-        let uncapped = self.initial_delay.saturating_mul(exp);
-        let cap = uncapped.min(self.max_delay);
-        let unit = if jitter_unit.is_finite() {
-            jitter_unit.clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-        Some(cap.mul_f64(unit))
+        let exp = 1_u64.checked_shl(attempt.min(30)).unwrap_or(u64::MAX);
+        let init_ms = u64::try_from(self.initial_delay.as_millis()).unwrap_or(u64::MAX);
+        let max_ms = u64::try_from(self.max_delay.as_millis()).unwrap_or(u64::MAX);
+        let ceiling = init_ms.saturating_mul(exp).min(max_ms);
+        let factor = jitter_unit.clamp(0.0, 1.0);
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            clippy::cast_precision_loss
+        )]
+        let jittered_ms = ((ceiling as f64) * factor).round() as u64;
+        Some(Duration::from_millis(jittered_ms.min(ceiling)))
     }
 
     /// Computes a randomized Full-Jitter backoff delay for 0-based `attempt`.
@@ -89,14 +92,15 @@ impl ReconnectPolicy {
 /// Configuration for [`OMachineClient`] (with secret-redacted `Debug` formatting).
 #[derive(Clone)]
 pub struct ClientConfig {
-    /// Server base URL (`http://...`, `https://...`, `ws://...`, or `wss://...`).
-    pub base_url: String,
+    /// Ordered candidate server endpoints (`http://...`, `https://...`, `ws://...`, or `wss://...`).
+    pub endpoints: Vec<String>,
+    /// Optional pinned [`MachineId`] verified during endpoint probing and identity checks.
+    pub expected_machine_id: Option<MachineId>,
     /// Bearer token authenticating against the gateway's `TokenStore`.
     pub token: String,
     /// Preferred WebSocket wire codec negotiated via `Sec-WebSocket-Protocol` (`Json` default).
     pub codec: CodecKind,
-    /// When `true`, sends the bearer token via browser-style `Sec-WebSocket-Protocol: <codec>, bearer.<token>`
-    /// instead of the `Authorization` header (useful for browser-equivalent flows and testing).
+    /// When `true`, sends the bearer token via browser-style `Sec-WebSocket-Protocol: <codec>, bearer.<token>`.
     pub auth_via_subprotocol: bool,
     /// TCP/TLS connect timeout (`15s` default).
     pub connect_timeout: Duration,
@@ -110,17 +114,23 @@ pub struct ClientConfig {
     pub write_timeout: Duration,
     /// Maximum encoded or decoded WebSocket frame size in bytes (`4 MiB` default).
     pub max_ws_frame_bytes: usize,
-    /// Page size used by [`ResilientDataConnection`] during automatic post-reconnect `Sync` catch-up (`128` default).
+    /// Page size used by [`ResilientDataConnection`] during automatic post-reconnect `Sync` (`128` default).
     pub sync_batch_limit: u32,
     /// Self-healing reconnect backoff policy.
     pub reconnect: ReconnectPolicy,
 }
 
 impl ClientConfig {
-    /// Creates a [`ClientConfig`] with production-ready defaults for `base_url` and `token`.
-    pub fn new(base_url: impl Into<String>, token: impl Into<String>) -> Self {
+    /// Creates a [`ClientConfig`] targeting a single endpoint URL with production defaults.
+    pub fn new(endpoint: impl Into<String>, token: impl Into<String>) -> Self {
+        Self::with_endpoints(vec![endpoint.into()], token)
+    }
+
+    /// Creates a [`ClientConfig`] with multiple ordered failover/racing endpoints.
+    pub fn with_endpoints(endpoints: Vec<String>, token: impl Into<String>) -> Self {
         Self {
-            base_url: base_url.into(),
+            endpoints,
+            expected_machine_id: None,
             token: token.into(),
             codec: CodecKind::Json,
             auth_via_subprotocol: false,
@@ -139,7 +149,8 @@ impl ClientConfig {
 impl fmt::Debug for ClientConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClientConfig")
-            .field("base_url", &self.base_url)
+            .field("endpoints", &self.endpoints)
+            .field("expected_machine_id", &self.expected_machine_id)
             .field("token", &"[REDACTED]")
             .field("codec", &self.codec)
             .field("auth_via_subprotocol", &self.auth_via_subprotocol)
@@ -155,6 +166,9 @@ impl fmt::Debug for ClientConfig {
 pub struct HealthStatus {
     /// Always `"ok"` when the gateway is alive.
     pub status: String,
+    /// Optional immutable [`MachineId`] advertised by the server when identity is initialized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_id: Option<MachineId>,
     /// Currently active Data Plane WebSocket sessions.
     pub active_data_sessions: u64,
     /// Currently active Capability Plane remote node sessions.
@@ -179,181 +193,198 @@ pub struct BlobUploadReceipt {
     pub size_bytes: u64,
 }
 
-/// Reusable async Rust client for O-Machine's Data, Control (RPC + Blobs), and Capability planes.
+/// Reusable async Rust client for O-Machine's Data, Control (RPC + Blobs), Capability, and
+/// Identity/Pairing planes across CLI, desktop, device nodes, and mobile FFI.
 #[derive(Clone)]
 pub struct OMachineClient {
-    http: reqwest::Client,
-    http_base_url: String,
+    endpoints: Arc<EndpointPool>,
     config: Arc<ClientConfig>,
 }
 
 impl fmt::Debug for OMachineClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OMachineClient")
-            .field("http_base_url", &self.http_base_url)
+            .field("active_endpoint", &self.endpoints.active_endpoint())
             .field("config", &self.config)
             .finish_non_exhaustive()
     }
 }
 
 impl OMachineClient {
-    /// Constructs a [`OMachineClient`] with a dedicated pooled `reqwest::Client`.
+    /// Constructs an [`OMachineClient`] with dual loopback/remote pooled `reqwest` clients.
     pub fn new(config: ClientConfig) -> Result<Self> {
-        let mut builder = reqwest::Client::builder()
-            .connect_timeout(config.connect_timeout)
-            .timeout(config.request_timeout)
-            .tcp_nodelay(true);
-        if is_loopback_endpoint(&config.base_url) {
-            builder = builder.no_proxy();
+        if config.token.trim().is_empty() {
+            return Err(GatewayError::InvalidArgument(
+                "ClientConfig.token must not be empty".to_owned(),
+            ));
         }
-        let http = builder.build().map_err(|err| GatewayError::Http {
-            status: 0,
-            message: format!("build gateway HTTP client failed: {err}"),
-        })?;
-        Self::with_http_client(config, http)
+        let pool = EndpointPool::new(
+            &config.endpoints,
+            config.connect_timeout,
+            config.request_timeout,
+        )?;
+        Ok(Self {
+            endpoints: Arc::new(pool),
+            config: Arc::new(config),
+        })
     }
 
-    /// Constructs a [`OMachineClient`] using a caller-supplied `reqwest::Client`.
+    /// Constructs an [`OMachineClient`] using a caller-supplied `reqwest::Client`.
     pub fn with_http_client(config: ClientConfig, http: reqwest::Client) -> Result<Self> {
         if config.token.trim().is_empty() {
             return Err(GatewayError::InvalidArgument(
                 "ClientConfig.token must not be empty".to_owned(),
             ));
         }
-        let http_base_url = normalize_endpoint_url(&config.base_url)?;
+        let pool = EndpointPool::with_http_client(&config.endpoints, http)?;
         Ok(Self {
-            http,
-            http_base_url,
+            endpoints: Arc::new(pool),
             config: Arc::new(config),
         })
     }
 
+    /// Returns the currently sticky active HTTP(S) endpoint URL.
+    pub fn active_endpoint(&self) -> String {
+        self.endpoints.active_endpoint()
+    }
+
+    /// Returns a snapshot of all configured and discovered candidate endpoints.
+    pub fn endpoints(&self) -> Vec<String> {
+        self.endpoints.endpoints_snapshot()
+    }
+
+    /// Probes all candidate endpoints in parallel and promotes the fastest healthy match.
+    pub async fn select_best_endpoint(&self) -> Result<String> {
+        self.endpoints
+            .probe_and_select(
+                self.config.expected_machine_id.as_ref(),
+                self.config.connect_timeout,
+            )
+            .await
+    }
+
     /// Queries the unauthenticated `GET /healthz` liveness and metrics endpoint.
     pub async fn healthz(&self) -> Result<HealthStatus> {
-        let url = format!("{}{PATH_HEALTHZ}", self.http_base_url);
-        let resp = self
-            .http
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| map_reqwest_err(&e))?;
-        let resp = check_http_status(resp).await?;
-        let bytes = resp.bytes().await.map_err(|e| map_reqwest_err(&e))?;
+        let bytes = self.get_public_bytes(PATH_HEALTHZ).await?;
         serde_json::from_slice(&bytes)
             .map_err(|err| GatewayError::Codec(format!("decode /healthz response failed: {err}")))
     }
 
-    /// Invokes a Control Plane structured RPC (`POST /v1/control`).
+    /// Invokes a Control Plane structured RPC (`POST /v1/control`) with automatic endpoint failover.
     pub async fn control(&self, op: impl Into<String>, payload: Value) -> Result<ControlResponse> {
-        let url = format!("{}{PATH_CONTROL}", self.http_base_url);
         let body = serde_json::to_vec(&ControlRequest {
             op: op.into(),
             payload,
         })
         .map_err(|err| GatewayError::Codec(format!("serialize ControlRequest failed: {err}")))?;
+        let token = self.config.token.clone();
 
-        let resp = self
-            .http
-            .post(url)
-            .header(AUTHORIZATION, format!("Bearer {}", self.config.token))
-            .header(CONTENT_TYPE, "application/json")
-            .body(body)
-            .send()
-            .await
-            .map_err(|e| map_reqwest_err(&e))?;
-        let resp = check_http_status(resp).await?;
-        let bytes = resp.bytes().await.map_err(|e| map_reqwest_err(&e))?;
+        let bytes = self
+            .run_http_with_failover(move |http, base| {
+                let body = body.clone();
+                let token = token.clone();
+                async move {
+                    let url = format!("{base}{PATH_CONTROL}");
+                    let resp = http
+                        .post(url)
+                        .header(AUTHORIZATION, format!("Bearer {token}"))
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(body)
+                        .send()
+                        .await
+                        .map_err(|e| map_reqwest_err(&e))?;
+                    let resp = check_http_status(resp).await?;
+                    resp.bytes().await.map_err(|e| map_reqwest_err(&e))
+                }
+            })
+            .await?;
         serde_json::from_slice(&bytes)
             .map_err(|err| GatewayError::Codec(format!("decode ControlResponse failed: {err}")))
     }
 
     /// Uploads raw binary bytes directly (`POST /v1/blobs`, zero Base64 bloat).
     pub async fn upload_blob(&self, data: BlobData) -> Result<BlobUploadReceipt> {
-        let url = format!("{}{PATH_BLOBS}", self.http_base_url);
-        let mut req = self
-            .http
-            .post(url)
-            .header(AUTHORIZATION, format!("Bearer {}", self.config.token))
-            .header(CONTENT_TYPE, data.mime);
-        if let Some(name) = data.name.as_deref().and_then(sanitize_header_filename) {
-            req = req.header(HEADER_BLOB_NAME, name);
-        }
-        let resp = req
-            .body(data.bytes)
-            .send()
-            .await
-            .map_err(|e| map_reqwest_err(&e))?;
-        let resp = check_http_status(resp).await?;
-        let bytes = resp.bytes().await.map_err(|e| map_reqwest_err(&e))?;
+        let token = self.config.token.clone();
+        let mime = data.mime;
+        let name = data.name.as_deref().and_then(sanitize_header_filename);
+        let raw_bytes = data.bytes;
+
+        let bytes = self
+            .run_http_with_failover(move |http, base| {
+                let token = token.clone();
+                let mime = mime.clone();
+                let name = name.clone();
+                let raw_bytes = raw_bytes.clone();
+                async move {
+                    let url = format!("{base}{PATH_BLOBS}");
+                    let mut req = http
+                        .post(url)
+                        .header(AUTHORIZATION, format!("Bearer {token}"))
+                        .header(CONTENT_TYPE, mime);
+                    if let Some(name) = name {
+                        req = req.header(HEADER_BLOB_NAME, name);
+                    }
+                    let resp = req
+                        .body(raw_bytes)
+                        .send()
+                        .await
+                        .map_err(|e| map_reqwest_err(&e))?;
+                    let resp = check_http_status(resp).await?;
+                    resp.bytes().await.map_err(|e| map_reqwest_err(&e))
+                }
+            })
+            .await?;
         serde_json::from_slice(&bytes)
             .map_err(|err| GatewayError::Codec(format!("decode BlobUploadReceipt failed: {err}")))
     }
 
     /// Inspects blob metadata (`HEAD /v1/blobs/{id}`) without downloading payload bytes.
     pub async fn head_blob(&self, id: &BlobId) -> Result<BlobMeta> {
-        let url = format!("{}{PATH_BLOBS}/{id}", self.http_base_url);
-        let resp = self
-            .http
-            .head(url)
-            .header(AUTHORIZATION, format!("Bearer {}", self.config.token))
-            .send()
-            .await
-            .map_err(|e| map_reqwest_err(&e))?;
-        let resp = check_http_status(resp).await?;
-        let headers = resp.headers();
-
-        let mime = headers
-            .get(CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("application/octet-stream")
-            .to_owned();
-        let name = headers
-            .get(HEADER_BLOB_NAME)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
-        let size_bytes = headers
-            .get(CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
-        let pinned = headers
-            .get(HEADER_BLOB_PINNED)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|s| s == "true");
-
-        Ok(BlobMeta {
-            id: id.clone(),
-            mime,
-            name,
-            size_bytes,
-            pinned,
+        let id_owned = id.clone();
+        let token = self.config.token.clone();
+        self.run_http_with_failover(move |http, base| {
+            let id_owned = id_owned.clone();
+            let token = token.clone();
+            async move {
+                let url = format!("{base}{PATH_BLOBS}/{id_owned}");
+                let resp = http
+                    .head(url)
+                    .header(AUTHORIZATION, format!("Bearer {token}"))
+                    .send()
+                    .await
+                    .map_err(|e| map_reqwest_err(&e))?;
+                let resp = check_http_status(resp).await?;
+                Ok(parse_blob_meta_headers(&id_owned, resp.headers()))
+            }
         })
+        .await
     }
 
     /// Downloads an entire binary asset (`GET /v1/blobs/{id}`).
     pub async fn download_blob(&self, id: &BlobId) -> Result<BlobData> {
-        let url = format!("{}{PATH_BLOBS}/{id}", self.http_base_url);
-        let resp = self
-            .http
-            .get(url)
-            .header(AUTHORIZATION, format!("Bearer {}", self.config.token))
-            .send()
-            .await
-            .map_err(|e| map_reqwest_err(&e))?;
-        let resp = check_http_status(resp).await?;
-        let mime = resp
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("application/octet-stream")
-            .to_owned();
-        let name = resp
-            .headers()
-            .get(HEADER_BLOB_NAME)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
-        let bytes = resp.bytes().await.map_err(|e| map_reqwest_err(&e))?;
-        Ok(BlobData::new(mime, name, bytes))
+        let id_owned = id.clone();
+        let token = self.config.token.clone();
+        self.run_http_with_failover(move |http, base| {
+            let id_owned = id_owned.clone();
+            let token = token.clone();
+            async move {
+                let url = format!("{base}{PATH_BLOBS}/{id_owned}");
+                let resp = http
+                    .get(url)
+                    .header(AUTHORIZATION, format!("Bearer {token}"))
+                    .send()
+                    .await
+                    .map_err(|e| map_reqwest_err(&e))?;
+                let resp = check_http_status(resp).await?;
+                let mime = header_str(resp.headers(), CONTENT_TYPE)
+                    .unwrap_or("application/octet-stream")
+                    .to_owned();
+                let name = header_str(resp.headers(), HEADER_BLOB_NAME).map(str::to_owned);
+                let bytes = resp.bytes().await.map_err(|e| map_reqwest_err(&e))?;
+                Ok(BlobData::new(mime, name, bytes))
+            }
+        })
+        .await
     }
 
     /// Downloads an inclusive byte range `[start, end]` (`GET /v1/blobs/{id}` with `Range`),
@@ -364,34 +395,44 @@ impl OMachineClient {
         start: u64,
         end: u64,
     ) -> Result<(Bytes, u64)> {
-        let url = format!("{}{PATH_BLOBS}/{id}", self.http_base_url);
-        let resp = self
-            .http
-            .get(url)
-            .header(AUTHORIZATION, format!("Bearer {}", self.config.token))
-            .header(RANGE, format!("bytes={start}-{end}"))
-            .send()
-            .await
-            .map_err(|e| map_reqwest_err(&e))?;
-        let resp = check_http_status(resp).await?;
-        let total = resp
-            .headers()
-            .get(CONTENT_RANGE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(parse_content_range_total);
-        let bytes = resp.bytes().await.map_err(|e| map_reqwest_err(&e))?;
-        let resolved_total =
-            total.unwrap_or_else(|| u64::try_from(bytes.len()).unwrap_or(u64::MAX));
-        Ok((bytes, resolved_total))
+        let id_owned = id.clone();
+        let token = self.config.token.clone();
+        self.run_http_with_failover(move |http, base| {
+            let id_owned = id_owned.clone();
+            let token = token.clone();
+            async move {
+                let url = format!("{base}{PATH_BLOBS}/{id_owned}");
+                let resp = http
+                    .get(url)
+                    .header(AUTHORIZATION, format!("Bearer {token}"))
+                    .header(RANGE, format!("bytes={start}-{end}"))
+                    .send()
+                    .await
+                    .map_err(|e| map_reqwest_err(&e))?;
+                let resp = check_http_status(resp).await?;
+                let total =
+                    header_str(resp.headers(), CONTENT_RANGE).and_then(parse_content_range_total);
+                let bytes = resp.bytes().await.map_err(|e| map_reqwest_err(&e))?;
+                let resolved_total =
+                    total.unwrap_or_else(|| u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+                Ok((bytes, resolved_total))
+            }
+        })
+        .await
     }
 
     /// Opens a direct single-session Data Plane WebSocket connection (`WS /v1/data`).
     pub async fn connect_data(&self, source_kind: &str) -> Result<DataConnection> {
-        DataConnection::connect(Arc::clone(&self.config), source_kind).await
+        DataConnection::connect(
+            Arc::clone(&self.config),
+            Arc::clone(&self.endpoints),
+            source_kind,
+        )
+        .await
     }
 
     /// Spawns a self-healing [`ResilientDataConnection`] with Exponential Backoff + Full Jitter
-    /// reconnection and automatic `Sync { since_id }` catch-up on every reconnect.
+    /// reconnection, multi-endpoint failover, and automatic `Sync { since_id }` catch-up.
     pub fn connect_data_resilient(
         &self,
         source_kind: impl Into<String>,
@@ -399,6 +440,7 @@ impl OMachineClient {
     ) -> ResilientDataConnection {
         ResilientDataConnection::spawn(
             Arc::clone(&self.config),
+            Arc::clone(&self.endpoints),
             source_kind.into(),
             initial_since_id,
         )
@@ -411,21 +453,99 @@ impl OMachineClient {
         source: Source,
         groups: Vec<CapabilityGroup>,
     ) -> Result<CapabilityConnection> {
-        CapabilityConnection::connect(Arc::clone(&self.config), source, groups).await
+        CapabilityConnection::connect(
+            Arc::clone(&self.config),
+            Arc::clone(&self.endpoints),
+            source,
+            groups,
+        )
+        .await
     }
 
-    /// Spawns a self-healing [`ResilientCapabilityConnection`] that automatically reconnects and
-    /// re-registers `groups` (triggering seamless monotonic `epoch` takeover on the kernel).
+    /// Spawns a self-healing [`ResilientCapabilityConnection`] that automatically reconnects,
+    /// fails over across endpoints, and re-registers `groups` (triggering seamless monotonic `epoch` takeover).
     pub fn connect_capability_resilient(
         &self,
         source: Source,
         groups: Vec<CapabilityGroup>,
     ) -> ResilientCapabilityConnection {
-        ResilientCapabilityConnection::spawn(Arc::clone(&self.config), source, groups)
+        ResilientCapabilityConnection::spawn(
+            Arc::clone(&self.config),
+            Arc::clone(&self.endpoints),
+            source,
+            groups,
+        )
+    }
+
+    pub(super) async fn get_public_bytes(&self, path: &str) -> Result<Bytes> {
+        let path_owned = path.to_owned();
+        self.run_http_with_failover(move |http, base| {
+            let path_owned = path_owned.clone();
+            async move {
+                let url = format!("{base}{path_owned}");
+                let resp = http
+                    .get(url)
+                    .send()
+                    .await
+                    .map_err(|e| map_reqwest_err(&e))?;
+                let resp = check_http_status(resp).await?;
+                resp.bytes().await.map_err(|e| map_reqwest_err(&e))
+            }
+        })
+        .await
+    }
+
+    async fn run_http_with_failover<T, F, Fut>(&self, op: F) -> Result<T>
+    where
+        F: Fn(reqwest::Client, String) -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        let active = self.endpoints.active_endpoint();
+        let http = self.endpoints.http_for(&active).clone();
+        match op(http, active).await {
+            Ok(val) => Ok(val),
+            Err(err) if err.is_retryable() && self.endpoints.len() > 1 => {
+                let best = self
+                    .endpoints
+                    .probe_and_select(
+                        self.config.expected_machine_id.as_ref(),
+                        self.config.connect_timeout,
+                    )
+                    .await?;
+                let retry_http = self.endpoints.http_for(&best).clone();
+                op(retry_http, best).await
+            }
+            Err(err) => Err(err),
+        }
     }
 }
 
-fn map_reqwest_err(err: &reqwest::Error) -> GatewayError {
+fn parse_blob_meta_headers(id: &BlobId, headers: &reqwest::header::HeaderMap) -> BlobMeta {
+    let mime = header_str(headers, CONTENT_TYPE)
+        .unwrap_or("application/octet-stream")
+        .to_owned();
+    let name = header_str(headers, HEADER_BLOB_NAME).map(str::to_owned);
+    let size_bytes = header_str(headers, CONTENT_LENGTH)
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let pinned = header_str(headers, HEADER_BLOB_PINNED).is_some_and(|s| s == "true");
+    BlobMeta {
+        id: id.clone(),
+        mime,
+        name,
+        size_bytes,
+        pinned,
+    }
+}
+
+fn header_str<K: reqwest::header::AsHeaderName>(
+    headers: &reqwest::header::HeaderMap,
+    key: K,
+) -> Option<&str> {
+    headers.get(key).and_then(|v| v.to_str().ok())
+}
+
+pub(super) fn map_reqwest_err(err: &reqwest::Error) -> GatewayError {
     let mut detail = err.to_string();
     let mut cur: Option<&dyn std::error::Error> = std::error::Error::source(err);
     while let Some(src) = cur {
@@ -442,16 +562,12 @@ fn map_reqwest_err(err: &reqwest::Error) -> GatewayError {
     }
 }
 
-async fn check_http_status(resp: reqwest::Response) -> Result<reqwest::Response> {
+pub(super) async fn check_http_status(resp: reqwest::Response) -> Result<reqwest::Response> {
     if resp.status().is_success() {
         return Ok(resp);
     }
     let status = resp.status().as_u16();
-    let total_range = resp
-        .headers()
-        .get(CONTENT_RANGE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(parse_content_range_total);
+    let total_range = header_str(resp.headers(), CONTENT_RANGE).and_then(parse_content_range_total);
     let text = resp.text().await.unwrap_or_default();
     let err = match status {
         401 => GatewayError::Unauthorized(text),

@@ -15,6 +15,7 @@ use proto::wire::{CapabilityNodeFrame, CapabilityServerFrame};
 use tokio::sync::mpsc;
 
 use super::ClientConfig;
+use super::endpoints::EndpointPool;
 use super::ws::ClientWsSession;
 use crate::codec::CodecKind;
 use crate::error::{GatewayError, Result};
@@ -28,10 +29,21 @@ pub struct CapabilityConnection {
 impl CapabilityConnection {
     pub(super) async fn connect(
         config: Arc<ClientConfig>,
+        endpoints: Arc<EndpointPool>,
         source: Source,
         groups: Vec<CapabilityGroup>,
     ) -> Result<Self> {
-        let ws = ClientWsSession::connect(&config, PATH_CAPABILITY).await?;
+        let active = endpoints.active_endpoint();
+        let ws = match ClientWsSession::connect(&config, &active, PATH_CAPABILITY).await {
+            Ok(ws) => ws,
+            Err(err) if err.is_retryable() && endpoints.len() > 1 => {
+                let best = endpoints
+                    .probe_and_select(config.expected_machine_id.as_ref(), config.connect_timeout)
+                    .await?;
+                ClientWsSession::connect(&config, &best, PATH_CAPABILITY).await?
+            }
+            Err(err) => return Err(err),
+        };
         ws.send(&CapabilityNodeFrame::Register { source, groups })
             .await?;
         Ok(Self { ws })
@@ -108,6 +120,7 @@ pub struct ResilientCapabilityConnection {
 impl ResilientCapabilityConnection {
     pub(super) fn spawn(
         config: Arc<ClientConfig>,
+        endpoints: Arc<EndpointPool>,
         source: Source,
         groups: Vec<CapabilityGroup>,
     ) -> Self {
@@ -117,6 +130,7 @@ impl ResilientCapabilityConnection {
 
         tokio::spawn(run_capability_reconnect_loop(
             config,
+            endpoints,
             source,
             groups,
             outbound_rx,
@@ -182,6 +196,7 @@ impl Drop for ResilientCapabilityConnection {
 
 async fn run_capability_reconnect_loop(
     config: Arc<ClientConfig>,
+    endpoints: Arc<EndpointPool>,
     source: Source,
     groups: Vec<CapabilityGroup>,
     mut outbound_rx: mpsc::Receiver<CapabilityNodeFrame>,
@@ -194,6 +209,7 @@ async fn run_capability_reconnect_loop(
     while !shutdown.is_cancelled() {
         let conn_res = Box::pin(shutdown.run_until_cancelled(CapabilityConnection::connect(
             Arc::clone(&config),
+            Arc::clone(&endpoints),
             source.clone(),
             groups.clone(),
         )))
