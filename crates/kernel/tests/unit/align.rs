@@ -213,3 +213,48 @@ fn trim_context_for_overflow_sheds_oldest_groups_without_splitting_tools_or_tail
     );
     assert!(!trim_context_for_overflow(&mut ctx));
 }
+
+#[test]
+fn trim_context_for_overflow_sheds_atomic_tool_steps_in_single_user_bot_chain() {
+    let mut ctx = Context {
+        system: vec![Part::text("bot-sys")],
+        items: vec![
+            user_item("[from: foreground]\nmigrate 50 services"),
+            assistant_calls(&["s1"]),
+            cap_result("s1", "ok1"),
+            assistant_calls(&["s2"]),
+            cap_result("s2", "ok2"),
+            assistant_calls(&["s3"]),
+            cap_result("s3", "ok3"),
+            assistant_calls(&["s4"]),
+            cap_result("s4", "ok4"),
+        ],
+    };
+
+    // First trim keeps the leading User goal intact and drops oldest 2 of 4 atomic tool units.
+    assert!(trim_context_for_overflow(&mut ctx));
+    assert_eq!(
+        ctx.items,
+        vec![
+            user_item("[from: foreground]\nmigrate 50 services"),
+            assistant_calls(&["s3"]),
+            cap_result("s3", "ok3"),
+            assistant_calls(&["s4"]),
+            cap_result("s4", "ok4"),
+        ]
+    );
+
+    // Second trim drops s3, preserving User goal + s4 pair without splitting.
+    assert!(trim_context_for_overflow(&mut ctx));
+    assert_eq!(
+        ctx.items,
+        vec![
+            user_item("[from: foreground]\nmigrate 50 services"),
+            assistant_calls(&["s4"]),
+            cap_result("s4", "ok4"),
+        ]
+    );
+
+    // Only 1 trailing unit remains: refuses to drop the active step.
+    assert!(!trim_context_for_overflow(&mut ctx));
+}

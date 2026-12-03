@@ -17,7 +17,7 @@ use crate::oracle::{Context, ModelSpec};
 use crate::runtime::{
     ContextHook, DynamicInjector, HookTarget, HookView, StaticSlot, align_context_items,
 };
-use crate::store::{BotSummary, EventStore, Timeline};
+use crate::store::{BotSummary, EventStore, Timeline, load_uncompacted_events};
 
 /// Compile-time neutral core protocol anchored in `Foreground Zone 0A`.
 pub(crate) const FOREGROUND_KERNEL_PROTOCOL: &str = "\
@@ -34,7 +34,6 @@ pub(crate) struct ForegroundContextBuild<'a> {
     pub(crate) static_slots: &'a [StaticSlot],
     pub(crate) max_static_bytes: usize,
     pub(crate) compaction: Option<&'a ForegroundCompaction>,
-    pub(crate) history_limit: usize,
     pub(crate) turn_start_id: u64,
     pub(crate) initial_events: &'a [Event],
     pub(crate) hooks: &'a [Arc<dyn ContextHook>],
@@ -70,10 +69,7 @@ pub(crate) async fn build_foreground_context(
     }
 
     let since_id = params.compaction.map_or(0, |c| c.compacted_through_id);
-    let history = params
-        .events
-        .list_since(Timeline::Foreground, since_id, params.history_limit.max(1))
-        .await?;
+    let history = load_uncompacted_events(params.events, Timeline::Foreground, since_id).await?;
 
     for ev in history {
         if ev.id >= params.turn_start_id {
@@ -125,6 +121,34 @@ pub(crate) async fn build_foreground_context(
 
     align_context_items(&mut items);
     Ok(Context { system, items })
+}
+
+/// Rebuilds Foreground `ctx.items` in-place after synchronous emergency compaction updates `compaction`.
+pub(crate) async fn rebuild_foreground_items_after_compaction(
+    items: &mut Vec<EventKind>,
+    compaction: &ForegroundCompaction,
+    events: &dyn EventStore,
+) -> Result<()> {
+    let remaining = load_uncompacted_events(
+        events,
+        Timeline::Foreground,
+        compaction.compacted_through_id,
+    )
+    .await?;
+    items.clear();
+    if compaction.compacted_through_id > 0 && !compaction.summary.trim().is_empty() {
+        items.push(EventKind::User {
+            parts: vec![Part::text(format!(
+                "<archived_history_summary>\n{}\n</archived_history_summary>",
+                compaction.summary.trim()
+            ))],
+        });
+    }
+    for ev in remaining {
+        items.push(project_fg_event(ev));
+    }
+    align_context_items(items);
+    Ok(())
 }
 
 fn build_fg_system_zone(

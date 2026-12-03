@@ -17,7 +17,7 @@ use serde_json::json;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-use crate::bot::compactor::{BotCompactionDeps, maybe_compact_bot};
+use crate::bot::compactor::{BotCompactionDeps, compact_bot_now, maybe_compact_bot};
 use crate::bot::context::{BotContextBuild, build_bot_context};
 use crate::cancel::CancelToken;
 use crate::capability::{Caller, CapabilityRegistry, RunBudget};
@@ -67,8 +67,6 @@ pub struct BotConfig {
     pub compaction_watermark_pct: u8,
     /// Minimum trailing atomic step units retained uncompressed when compacting (`6` default).
     pub min_recent_steps: usize,
-    /// Maximum historical events scanned on Bot hydration/compaction (`512` default).
-    pub history_limit: usize,
     /// Maximum UTF-8 bytes stored in `BotRecord::status_note` (`240` default; outputs exceeding
     /// this threshold are distilled via `utility_model`; `0` disables `status_note` updates).
     pub max_status_note_bytes: usize,
@@ -88,7 +86,6 @@ impl Default for BotConfig {
             max_inline_result_bytes: 32 * 1024,
             compaction_watermark_pct: 75,
             min_recent_steps: 6,
-            history_limit: 512,
             max_status_note_bytes: DEFAULT_MAX_STATUS_NOTE_BYTES,
         }
     }
@@ -697,7 +694,6 @@ impl BotPool {
             max_static_bytes: self.max_static_bytes,
             hooks: &self.hooks,
             max_dynamic_bytes: self.max_dynamic_bytes,
-            history_limit: self.config.history_limit,
             turn_start_id,
             initial_events: &initial_events,
             now_ms: self.clock.now_ms(),
@@ -982,7 +978,7 @@ impl TurnHost for BotTurnHost<'_> {
         Ok(())
     }
 
-    async fn after_step(&mut self, usage: &Usage, ctx: &mut Context) -> Result<()> {
+    async fn record_step_usage(&mut self, usage: &Usage) -> Result<()> {
         let now = self.pool.clock.now_ms();
         self.pool
             .bots
@@ -990,14 +986,16 @@ impl TurnHost for BotTurnHost<'_> {
             .await?;
         self.record.total_usage.accumulate(usage);
         self.record.updated_at = self.record.updated_at.max(now);
+        Ok(())
+    }
 
+    async fn maybe_compact_after_step(&mut self, usage: &Usage, ctx: &mut Context) -> Result<()> {
         let _ = maybe_compact_bot(
             BotCompactionDeps {
-                model: &self.pool.utility_model,
+                model: &self.pool.model,
                 context_limit: self.context_limit,
                 watermark_pct: self.pool.config.compaction_watermark_pct,
                 min_recent_steps: self.pool.config.min_recent_steps,
-                history_scan_limit: self.pool.config.history_limit,
                 infer: &self.pool.infer,
                 events: self.pool.events.as_ref(),
                 bots: self.pool.bots.as_ref(),
@@ -1012,6 +1010,43 @@ impl TurnHost for BotTurnHost<'_> {
         )
         .await?;
         Ok(())
+    }
+
+    async fn emergency_compact(&mut self, ctx: &mut Context, cancel: &CancelToken) -> Result<bool> {
+        match compact_bot_now(
+            BotCompactionDeps {
+                model: &self.pool.model,
+                context_limit: self.context_limit,
+                watermark_pct: 100,
+                min_recent_steps: 1,
+                infer: &self.pool.infer,
+                events: self.pool.events.as_ref(),
+                bots: self.pool.bots.as_ref(),
+                blobs: self.pool.blobs.as_ref(),
+                telemetry: self.pool.telemetry.as_ref(),
+                clock: self.pool.clock.as_ref(),
+            },
+            &mut self.record,
+            ctx,
+            cancel,
+        )
+        .await
+        {
+            Ok(applied) => Ok(applied),
+            Err(KernelError::Cancelled) => Err(KernelError::Cancelled),
+            Err(err) => {
+                self.pool.telemetry.record(TelemetryEntry::Trace {
+                    kind: "bot.emergency_compaction_error".to_owned(),
+                    payload: json!({
+                        "bot_id": self.record.id,
+                        "code": err.code(),
+                        "message": err.to_string(),
+                    }),
+                    created_at: self.pool.clock.now_ms(),
+                });
+                Ok(false)
+            }
+        }
     }
 }
 

@@ -38,6 +38,7 @@ async fn drains_strictly_by_priority_and_allows_urgent_when_saturated() -> TestR
         .deliver(make_envelope(Priority::High, "cli:user", "high-overflow")?)
         .err()
         .ok_or("expected saturation error")?;
+    assert_eq!(overflow_err.code(), "inbox_saturated");
     assert!(overflow_err.is_retryable());
 
     // Urgent barge-in always bypasses saturation backpressure.

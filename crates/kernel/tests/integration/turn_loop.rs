@@ -7,10 +7,11 @@
 //! `StuckDetector` warn-then-abort, and `ContextOverflow` self-healing.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
-use kernel::capability::{Capability, CapabilityGroupMeta, InvokeContext};
-use kernel::store::{EventStore, Timeline};
+use kernel::capability::{Capability, CapabilityGroupMeta, InvokeContext, RunBudget};
+use kernel::store::{BotStatus, EventStore, Timeline};
 use kernel::{KernelError, OracleErrorKind};
 use proto::Value;
 use proto::capability::{CapabilityCall, CapabilityExposure, CapabilitySpec, InterruptPolicy};
@@ -263,7 +264,7 @@ async fn client_cancel_aborts_turn_and_stuck_detector_plus_overflow_heal_work() 
         .ok_or("expected partial aborted event")?;
     assert!(aborted.interrupted);
 
-    // 2. ContextOverflow trims oldest history group and retries seamlessly.
+    // 2. ContextOverflow triggers Stage-1 same-model emergency compaction and retries seamlessly.
     send_text_frame(&h, &session, "c2", "recover from overflow").await?;
     h.oracle.push_step(
         "foreground",
@@ -271,6 +272,10 @@ async fn client_cancel_aborts_turn_and_stuck_detector_plus_overflow_heal_work() 
             OracleErrorKind::ContextOverflow,
             "prompt exceeded limit",
         )),
+    );
+    h.oracle.push_step(
+        "generate:foreground",
+        ScriptedStep::turn(text_turn("Archived earlier aborted thought.")),
     );
     h.oracle
         .push_step("foreground", ScriptedStep::turn(text_turn("trimmed ok")));
@@ -296,6 +301,256 @@ async fn client_cancel_aborts_turn_and_stuck_detector_plus_overflow_heal_work() 
     let warned_req = reqs.last().ok_or("missing last req")?;
     assert!(warned_req.items.iter().any(|i| match i {
         EventKind::User { parts } => concat_parts_text(parts).contains("[kernel guardrail]"),
+        _ => false,
+    }));
+    Ok(())
+}
+
+struct HeartbeatingTool {
+    spec: CapabilitySpec,
+}
+
+#[async_trait]
+impl Capability for HeartbeatingTool {
+    fn spec(&self) -> &CapabilitySpec {
+        &self.spec
+    }
+
+    async fn invoke(&self, _args: Value, ctx: InvokeContext) -> kernel::Result<Vec<Part>> {
+        loop {
+            ctx.heartbeat.touch();
+            if ctx
+                .cancel
+                .run_until_cancelled(tokio::time::sleep(Duration::from_millis(10)))
+                .await
+                .is_none()
+            {
+                return Err(KernelError::Cancelled);
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn max_duration_enforces_during_heartbeating_tool_and_aborted_step_records_usage()
+-> TestResult {
+    let mut cfg = TestHarness::default_config();
+    cfg.bot.default_budget = RunBudget {
+        max_duration_ms: Some(45),
+        max_tokens: None,
+        max_cost_usd: None,
+    };
+    cfg.bot.capability_idle_timeout = Duration::from_secs(30);
+    let h = TestHarness::with_config(cfg);
+
+    h.kernel.capabilities().register_group(
+        CapabilityGroupMeta {
+            name: "hb".to_owned(),
+            exposure: CapabilityExposure::Bot,
+            claim: Some("Long heartbeating jobs".to_owned()),
+            instructions: None,
+        },
+        vec![Arc::new(HeartbeatingTool {
+            spec: CapabilitySpec {
+                name: "forever".to_owned(),
+                description: "heartbeats forever".to_owned(),
+                params_schema: json!({"type": "object"}),
+                locks: Vec::new(),
+                interrupt_policy: InterruptPolicy::Cancel,
+            },
+        })],
+    )?;
+
+    // 1. `max_duration_ms` aborts heartbeating tool, preserves 1:1 call_id pairing, and records usage!
+    h.oracle.push_step(
+        "bot",
+        ScriptedStep::turn(call_turn("hb_1", "hb__forever", json!({}))),
+    );
+    let bot = h
+        .kernel
+        .bots()
+        .spawn(
+            "budget-bot".to_owned(),
+            "Duration test".to_owned(),
+            None,
+            Some("Run until budget expires".to_owned()),
+        )
+        .await?;
+    h.wait_until_bots_idle().await;
+
+    let rec = h.kernel.bots().get(&bot.id).await?.ok_or("missing bot")?;
+    assert_eq!(rec.status, BotStatus::Failed);
+    assert!(
+        rec.status_note
+            .as_deref()
+            .is_some_and(|n| n.contains("max_duration_ms"))
+    );
+    assert_eq!(rec.total_usage.calls, 1);
+
+    let bot_events = h
+        .events
+        .list_since(Timeline::Bot(bot.id.as_str()), 0, 16)
+        .await?;
+    assert!(bot_events.iter().any(|ev| matches!(
+        &ev.kind,
+        EventKind::CapabilityResult { call_id, is_error: true, .. } if call_id == "hb_1"
+    )));
+
+    // 2. Preempted/stopped Bot step STILL records partial `Usage` into `BotRecord::total_usage`!
+    let mut cfg2 = TestHarness::default_config();
+    cfg2.bot.default_budget = RunBudget::default();
+    let h2 = TestHarness::with_config(cfg2);
+    let started = Arc::new(Notify::new());
+    h2.oracle.push_step(
+        "bot",
+        ScriptedStep::WaitUntilPreempted {
+            started: Arc::clone(&started),
+            reasoning_prefix: None,
+            text_prefix: Some("partial work".to_owned()),
+            uncommitted_calls: Vec::new(),
+            output_tokens: 17,
+        },
+    );
+    let bot2 = h2
+        .kernel
+        .bots()
+        .spawn(
+            "stop-usage".to_owned(),
+            "Stop usage test".to_owned(),
+            None,
+            Some("Start slow inference".to_owned()),
+        )
+        .await?;
+    started.notified().await;
+    assert!(h2.kernel.bots().stop(&bot2.id).await?);
+    h2.wait_until_bots_idle().await;
+
+    let rec2 = h2
+        .kernel
+        .bots()
+        .get(&bot2.id)
+        .await?
+        .ok_or("missing bot2")?;
+    assert_eq!(rec2.status, BotStatus::Cancelled);
+    assert_eq!(rec2.total_usage.calls, 1);
+    assert_eq!(rec2.total_usage.output_tokens, 17);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_arrivals_preserve_messages_and_enforce_token_budget() -> TestResult {
+    // 1. Within budget: Step 1 drains a late arrival and continues; BOTH steps record usage!
+    let mut cfg = TestHarness::default_config();
+    cfg.bot.default_budget = RunBudget {
+        max_duration_ms: None,
+        max_tokens: Some(1_000),
+        max_cost_usd: None,
+    };
+    let h = TestHarness::with_config(cfg);
+
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    h.oracle.push_step(
+        "bot",
+        ScriptedStep::Gated {
+            started: Some(Arc::clone(&started)),
+            release: Arc::clone(&release),
+            turn: text_turn("step 1 answer"),
+        },
+    );
+    h.oracle
+        .push_step("bot", ScriptedStep::turn(text_turn("step 2 answer")));
+    let bot = h
+        .kernel
+        .bots()
+        .spawn(
+            "late-ok".to_owned(),
+            "Late arrival ok".to_owned(),
+            None,
+            Some("First task".to_owned()),
+        )
+        .await?;
+    started.notified().await;
+    h.kernel
+        .bots()
+        .deliver(
+            &kernel::capability::Caller::Foreground,
+            &bot.id,
+            "Follow-up task".to_owned(),
+            Priority::Normal,
+        )
+        .await?;
+    release.notify_one();
+    h.wait_until_bots_idle().await;
+    let rec = h.kernel.bots().get(&bot.id).await?.ok_or("missing bot")?;
+    assert_eq!(rec.status, BotStatus::Idle);
+    assert_eq!(rec.total_usage.calls, 2);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_arrivals_over_token_budget_preserve_mail_before_guardrail_halt() -> TestResult {
+    // Over `max_tokens`: late arrival is STILL committed to `Timeline::Bot` (zero lost mail),
+    // then `GuardrailExceeded` halts the run before starting Step 2!
+    let mut cfg2 = TestHarness::default_config();
+    cfg2.bot.default_budget = RunBudget {
+        max_duration_ms: None,
+        max_tokens: Some(100),
+        max_cost_usd: None,
+    };
+    let h2 = TestHarness::with_config(cfg2);
+    let started2 = Arc::new(Notify::new());
+    let release2 = Arc::new(Notify::new());
+    h2.oracle.push_step(
+        "bot",
+        ScriptedStep::Gated {
+            started: Some(Arc::clone(&started2)),
+            release: Arc::clone(&release2),
+            turn: text_turn("step 1 over 100 tokens"),
+        },
+    );
+    let bot2 = h2
+        .kernel
+        .bots()
+        .spawn(
+            "late-breach".to_owned(),
+            "Late arrival breach".to_owned(),
+            None,
+            Some("Initial task".to_owned()),
+        )
+        .await?;
+    started2.notified().await;
+    h2.kernel
+        .bots()
+        .deliver(
+            &kernel::capability::Caller::Foreground,
+            &bot2.id,
+            "Late follow-up preserved".to_owned(),
+            Priority::Normal,
+        )
+        .await?;
+    release2.notify_one();
+    h2.wait_until_bots_idle().await;
+
+    let rec2 = h2
+        .kernel
+        .bots()
+        .get(&bot2.id)
+        .await?
+        .ok_or("missing bot2")?;
+    assert_eq!(rec2.status, BotStatus::Failed);
+    assert!(
+        rec2.status_note
+            .as_deref()
+            .is_some_and(|n| n.contains("max_tokens"))
+    );
+    assert_eq!(rec2.total_usage.calls, 1);
+    let events2 = h2
+        .events
+        .list_since(Timeline::Bot(bot2.id.as_str()), 0, 16)
+        .await?;
+    assert!(events2.iter().any(|ev| match &ev.kind {
+        EventKind::User { parts } => concat_parts_text(parts).contains("Late follow-up preserved"),
         _ => false,
     }));
     Ok(())

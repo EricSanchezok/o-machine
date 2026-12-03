@@ -442,13 +442,9 @@ impl Gateway {
             ));
         }
         if priority != Priority::Urgent && self.foreground_inbox.is_saturated() {
-            return Err(KernelError::store(
-                crate::error::StoreErrorKind::Unavailable,
-                format!(
-                    "foreground priority inbox saturated at max depth ({}); retry shortly",
-                    self.foreground_inbox.max_depth()
-                ),
-            ));
+            return Err(KernelError::InboxSaturated {
+                max_depth: self.foreground_inbox.max_depth(),
+            });
         }
 
         let kind = EventKind::User {

@@ -20,14 +20,17 @@ use crate::capability::{Caller, CapabilityRegistry, RunBudget};
 use crate::clock::Clock;
 use crate::error::{KernelError, Result};
 use crate::foreground::compactor::ForegroundCompactor;
-use crate::foreground::context::{ForegroundContextBuild, build_foreground_context};
+use crate::foreground::context::{
+    ForegroundContextBuild, build_foreground_context, rebuild_foreground_items_after_compaction,
+};
 use crate::gateway::{Gateway, pending_channel_key};
 use crate::oracle::{Context, InferCaller, InferDelta, ModelSpec, Oracle};
 use crate::runtime::{
     ContextHook, Envelope, PriorityInbox, StaticSlot, TurnDeps, TurnHost, TurnOutcome, run_turn,
 };
 use crate::store::{BlobStore, EventStore, NewEvent, StateStore, pin_event_blobs};
-use crate::telemetry::{RuntimeMetrics, Telemetry, Usage};
+use crate::telemetry::{RuntimeMetrics, Telemetry, TelemetryEntry, Usage};
+use serde_json::json;
 
 struct ForegroundBusyGuard<'a>(&'a RuntimeMetrics);
 
@@ -46,7 +49,6 @@ impl Drop for ForegroundBusyGuard<'_> {
 
 pub(crate) struct ForegroundDriverInit {
     pub(crate) model: String,
-    pub(crate) history_limit: usize,
     pub(crate) max_static_bytes: usize,
     pub(crate) max_dynamic_bytes: usize,
     pub(crate) capability_idle_timeout: Duration,
@@ -74,7 +76,6 @@ pub(crate) struct ForegroundDriverInit {
 /// Singleton Foreground mind runner.
 pub(crate) struct ForegroundDriver {
     model: String,
-    history_limit: usize,
     max_static_bytes: usize,
     max_dynamic_bytes: usize,
     capability_idle_timeout: Duration,
@@ -104,7 +105,6 @@ impl ForegroundDriver {
     pub(crate) fn new(init: ForegroundDriverInit) -> Self {
         Self {
             model: init.model,
-            history_limit: init.history_limit,
             max_static_bytes: init.max_static_bytes,
             max_dynamic_bytes: init.max_dynamic_bytes,
             capability_idle_timeout: init.capability_idle_timeout,
@@ -153,6 +153,7 @@ impl ForegroundDriver {
             driver: self,
             actor_id: "foreground".to_owned(),
             turn_id,
+            context_limit: model_spec.max_context_tokens,
             context_limit_u64,
             last_used_tokens: 0,
         };
@@ -170,7 +171,6 @@ impl ForegroundDriver {
             static_slots: &self.static_slots,
             max_static_bytes: self.max_static_bytes,
             compaction: compaction.as_ref(),
-            history_limit: self.history_limit,
             turn_start_id,
             initial_events: &initial_events,
             hooks: &self.hooks,
@@ -251,6 +251,7 @@ struct ForegroundTurnHost<'a> {
     driver: &'a ForegroundDriver,
     actor_id: String,
     turn_id: u64,
+    context_limit: usize,
     context_limit_u64: u64,
     last_used_tokens: u64,
 }
@@ -349,11 +350,43 @@ impl TurnHost for ForegroundTurnHost<'_> {
         Ok(())
     }
 
-    async fn after_step(&mut self, usage: &Usage, _ctx: &mut Context) -> Result<()> {
+    async fn record_step_usage(&mut self, usage: &Usage) -> Result<()> {
         self.last_used_tokens = usage.total_context_tokens();
         self.driver
             .metrics
             .set_foreground_context(self.last_used_tokens, self.context_limit_u64);
         Ok(())
+    }
+
+    async fn emergency_compact(&mut self, ctx: &mut Context, cancel: &CancelToken) -> Result<bool> {
+        match self
+            .driver
+            .compactor
+            .compact_now(self.context_limit, cancel)
+            .await
+        {
+            Ok(Some(compaction)) => {
+                rebuild_foreground_items_after_compaction(
+                    &mut ctx.items,
+                    &compaction,
+                    self.driver.events.as_ref(),
+                )
+                .await?;
+                Ok(true)
+            }
+            Ok(None) => Ok(false),
+            Err(KernelError::Cancelled) => Err(KernelError::Cancelled),
+            Err(err) => {
+                self.driver.telemetry.record(TelemetryEntry::Trace {
+                    kind: "foreground.emergency_compaction_error".to_owned(),
+                    payload: json!({
+                        "code": err.code(),
+                        "message": err.to_string(),
+                    }),
+                    created_at: self.driver.clock.now_ms(),
+                });
+                Ok(false)
+            }
+        }
     }
 }

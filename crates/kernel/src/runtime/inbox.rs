@@ -18,7 +18,7 @@ use proto::event::{Part, Priority, Source};
 use tokio::sync::Notify;
 
 use crate::cancel::CancelToken;
-use crate::error::{KernelError, Result, StoreErrorKind};
+use crate::error::{KernelError, Result};
 use crate::telemetry::RuntimeMetrics;
 
 /// Typed message envelope delivered into a [`PriorityInbox`].
@@ -194,13 +194,9 @@ impl PriorityInbox {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
 
             if envelope.priority != Priority::Urgent && state.total_len() >= self.inner.max_depth {
-                return Err(KernelError::store(
-                    StoreErrorKind::Unavailable,
-                    format!(
-                        "priority inbox saturated at max depth ({}); retry shortly",
-                        self.inner.max_depth
-                    ),
-                ));
+                return Err(KernelError::InboxSaturated {
+                    max_depth: self.inner.max_depth,
+                });
             }
 
             if envelope.priority == Priority::Urgent

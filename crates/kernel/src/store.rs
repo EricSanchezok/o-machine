@@ -481,6 +481,46 @@ pub trait BlobStore: Send + Sync {
     async fn sweep_expired(&self, cutoff_ms: i64) -> Result<u64>;
 }
 
+const UNCOMPACTED_PAGE_SIZE: usize = 256;
+const MAX_UNCOMPACTED_EVENTS: usize = 4_096;
+
+/// Loads every event on `timeline` strictly after `compacted_through_id` by paginating
+/// [`EventStore::list_since`] until `HEAD` is reached.
+///
+/// If active compaction is disabled and uncompacted history exceeds `MAX_UNCOMPACTED_EVENTS`,
+/// falls back to [`EventStore::tail`] (filtered by `id > compacted_through_id`) so the newest
+/// events are always preserved rather than truncated from the wrong end.
+pub(crate) async fn load_uncompacted_events(
+    events: &dyn EventStore,
+    timeline: Timeline<'_>,
+    compacted_through_id: u64,
+) -> Result<Vec<Event>> {
+    let mut out = Vec::new();
+    let mut cursor = compacted_through_id;
+
+    loop {
+        let page = events
+            .list_since(timeline, cursor, UNCOMPACTED_PAGE_SIZE)
+            .await?;
+        let page_len = page.len();
+        if let Some(last) = page.last() {
+            cursor = last.id;
+        }
+        out.extend(page);
+
+        if page_len < UNCOMPACTED_PAGE_SIZE {
+            return Ok(out);
+        }
+        if out.len() >= MAX_UNCOMPACTED_EVENTS {
+            let tail = events.tail(timeline, MAX_UNCOMPACTED_EVENTS).await?;
+            return Ok(tail
+                .into_iter()
+                .filter(|ev| ev.id > compacted_through_id)
+                .collect());
+        }
+    }
+}
+
 /// Collects unique [`BlobId`]s referenced anywhere inside `kind` in deterministic sorted order.
 pub(crate) fn extract_blob_ids(kind: &EventKind) -> Vec<BlobId> {
     let parts = match kind {

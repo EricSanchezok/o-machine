@@ -188,6 +188,13 @@ pub enum KernelError {
         reason: String,
     },
 
+    /// Agent `PriorityInbox` reached its configured `max_depth` backpressure limit.
+    #[error("priority inbox saturated at max depth ({max_depth}); retry shortly")]
+    InboxSaturated {
+        /// Configured non-`Urgent` queue depth ceiling.
+        max_depth: usize,
+    },
+
     /// Operation was preempted or cancelled via `CancelToken`.
     #[error("operation cancelled")]
     Cancelled,
@@ -236,6 +243,7 @@ impl KernelError {
             Self::BotClosed(_) => "bot_closed",
             Self::BotHopLimitExceeded { .. } => "bot_hop_limit_exceeded",
             Self::GuardrailExceeded { .. } => "guardrail_exceeded",
+            Self::InboxSaturated { .. } => "inbox_saturated",
             Self::Cancelled => "cancelled",
             Self::ShuttingDown => "shutting_down",
         }
@@ -247,7 +255,9 @@ impl KernelError {
         match self {
             Self::Store { kind, .. } => kind.is_retryable(),
             Self::Oracle { kind, .. } => kind.is_retryable(),
-            Self::CapabilityDisconnected { .. } | Self::CapabilityTimeout { .. } => true,
+            Self::CapabilityDisconnected { .. }
+            | Self::CapabilityTimeout { .. }
+            | Self::InboxSaturated { .. } => true,
             Self::InvalidId(_)
             | Self::InvalidArgument(_)
             | Self::Unauthorized(_)

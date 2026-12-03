@@ -12,8 +12,8 @@ use crate::cancel::CancelToken;
 use crate::clock::Clock;
 use crate::error::Result;
 use crate::oracle::{Context, GenerateRequest, InferCaller};
-use crate::runtime::{format_archive_transcript, select_bot_cut};
-use crate::store::{BlobStore, BotRecord, BotStore, EventStore, Timeline};
+use crate::runtime::{archive_transcript_budget, format_archive_transcript, select_bot_cut};
+use crate::store::{BlobStore, BotRecord, BotStore, EventStore, Timeline, load_uncompacted_events};
 use crate::telemetry::{Telemetry, TelemetryEntry, Usage};
 
 const BOT_COMPACTOR_SYSTEM_PROMPT: &str = "\
@@ -21,13 +21,12 @@ Summarize the archived Bot execution log concisely and factually.
 Preserve concrete state, file paths, coordinates, identifiers, completed milestones, errors resolved, and key findings.
 Output plain Markdown summary text only.";
 
-/// Dependencies for [`maybe_compact_bot`].
+/// Dependencies for [`maybe_compact_bot`] and [`compact_bot_now`].
 pub(crate) struct BotCompactionDeps<'a> {
     pub(crate) model: &'a str,
     pub(crate) context_limit: usize,
     pub(crate) watermark_pct: u8,
     pub(crate) min_recent_steps: usize,
-    pub(crate) history_scan_limit: usize,
     pub(crate) infer: &'a InferCaller,
     pub(crate) events: &'a dyn EventStore,
     pub(crate) bots: &'a dyn BotStore,
@@ -52,22 +51,33 @@ pub(crate) async fn maybe_compact_bot(
     if threshold == 0 || usage.total_context_tokens() < threshold {
         return Ok(false);
     }
+    compact_bot_now(deps, record, ctx, cancel).await
+}
 
-    let history = deps
-        .events
-        .list_since(
-            Timeline::Bot(record.id.as_str()),
-            record.compacted_through_id,
-            deps.history_scan_limit.max(16),
-        )
-        .await?;
+/// Synchronously compacts older steps on `Timeline::Bot(record.id)` into `record.compacted_summary`
+/// regardless of watermark (used by both proactive compaction and Stage-1 `ContextOverflow` recovery).
+pub(crate) async fn compact_bot_now(
+    deps: BotCompactionDeps<'_>,
+    record: &mut BotRecord,
+    ctx: &mut Context,
+    cancel: &CancelToken,
+) -> Result<bool> {
+    let history = load_uncompacted_events(
+        deps.events,
+        Timeline::Bot(record.id.as_str()),
+        record.compacted_through_id,
+    )
+    .await?;
 
     let Some((cut_event_id, cut_len)) = select_bot_cut(&history, deps.min_recent_steps) else {
         return Ok(false);
     };
 
-    let prompt =
-        format_archive_transcript(record.compacted_summary.as_deref(), &history[..cut_len]);
+    let prompt = format_archive_transcript(
+        record.compacted_summary.as_deref(),
+        &history[..cut_len],
+        archive_transcript_budget(deps.context_limit),
+    );
     let caller = format!("kernel:bot_compactor:{}", record.id);
     let summary = deps
         .infer

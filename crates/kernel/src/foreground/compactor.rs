@@ -17,8 +17,8 @@ use crate::cancel::CancelToken;
 use crate::clock::Clock;
 use crate::error::Result;
 use crate::oracle::{GenerateRequest, InferCaller};
-use crate::runtime::{format_archive_transcript, select_foreground_cut};
-use crate::store::{EventStore, StateStore, Timeline};
+use crate::runtime::{archive_transcript_budget, format_archive_transcript, select_foreground_cut};
+use crate::store::{EventStore, StateStore, Timeline, load_uncompacted_events};
 use crate::telemetry::{Telemetry, TelemetryEntry};
 
 /// Reserved `StateStore` key storing [`ForegroundCompaction`].
@@ -50,7 +50,6 @@ pub(crate) struct ForegroundCompactorInit {
     pub(crate) model: String,
     pub(crate) watermark_pct: u8,
     pub(crate) min_recent_groups: usize,
-    pub(crate) history_scan_limit: usize,
     pub(crate) infer: InferCaller,
     pub(crate) events: Arc<dyn EventStore>,
     pub(crate) state: Arc<dyn StateStore>,
@@ -64,7 +63,6 @@ pub(crate) struct ForegroundCompactor {
     model: String,
     watermark_pct: u8,
     min_recent_groups: usize,
-    history_scan_limit: usize,
     infer: InferCaller,
     events: Arc<dyn EventStore>,
     state: Arc<dyn StateStore>,
@@ -81,7 +79,6 @@ impl ForegroundCompactor {
             model: init.model,
             watermark_pct: init.watermark_pct,
             min_recent_groups: init.min_recent_groups,
-            history_scan_limit: init.history_scan_limit,
             infer: init.infer,
             events: init.events,
             state: init.state,
@@ -117,7 +114,14 @@ impl ForegroundCompactor {
             while set.try_join_next().is_some() {}
             set.spawn(async move {
                 let _guard = guard;
-                if let Err(err) = compactor.run_once().await {
+                if let Err(err) = compactor
+                    .run_once(
+                        compactor.min_recent_groups,
+                        context_limit,
+                        &compactor.shutdown,
+                    )
+                    .await
+                {
                     compactor.telemetry.record(TelemetryEntry::Trace {
                         kind: "foreground.compaction_error".to_owned(),
                         payload: json!({
@@ -131,6 +135,17 @@ impl ForegroundCompactor {
         }
     }
 
+    /// Runs a synchronous emergency compaction (retaining at least 1 recent `User` group) for
+    /// Stage-1 `ContextOverflow` self-healing after draining any in-flight background compaction.
+    pub(crate) async fn compact_now(
+        &self,
+        context_limit: usize,
+        cancel: &CancelToken,
+    ) -> Result<Option<ForegroundCompaction>> {
+        self.drain().await;
+        self.run_once(1, context_limit, cancel).await
+    }
+
     /// Awaits any in-flight background compaction task before shutdown.
     pub(crate) async fn drain(&self) {
         let mut set = {
@@ -140,26 +155,30 @@ impl ForegroundCompactor {
         while set.join_next().await.is_some() {}
     }
 
-    async fn run_once(&self) -> Result<bool> {
+    async fn run_once(
+        &self,
+        min_recent_groups: usize,
+        context_limit: usize,
+        cancel: &CancelToken,
+    ) -> Result<Option<ForegroundCompaction>> {
         let current = self.load().await?;
         let prev_cursor = current.as_ref().map_or(0, |c| c.compacted_through_id);
         let prev_summary = current.as_ref().map(|c| c.summary.as_str());
 
-        let events = self
-            .events
-            .list_since(
-                Timeline::Foreground,
-                prev_cursor,
-                self.history_scan_limit.max(16),
-            )
-            .await?;
+        let events =
+            load_uncompacted_events(self.events.as_ref(), Timeline::Foreground, prev_cursor)
+                .await?;
 
-        let Some((cut_event_id, cut_len)) = select_foreground_cut(&events, self.min_recent_groups)
+        let Some((cut_event_id, cut_len)) = select_foreground_cut(&events, min_recent_groups)
         else {
-            return Ok(false);
+            return Ok(None);
         };
 
-        let prompt = format_archive_transcript(prev_summary, &events[..cut_len]);
+        let prompt = format_archive_transcript(
+            prev_summary,
+            &events[..cut_len],
+            archive_transcript_budget(context_limit),
+        );
         let raw_summary = self
             .infer
             .generate_text(
@@ -169,13 +188,13 @@ impl ForegroundCompactor {
                     FG_COMPACTOR_SYSTEM_PROMPT,
                     prompt,
                 ),
-                &self.shutdown,
+                cancel,
             )
             .await?;
 
         let trimmed = raw_summary.trim();
         if trimmed.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
 
         let next = ForegroundCompaction {
@@ -197,7 +216,9 @@ impl ForegroundCompactor {
                 }),
                 created_at: self.clock.now_ms(),
             });
+            Ok(Some(next))
+        } else {
+            Ok(None)
         }
-        Ok(applied)
     }
 }

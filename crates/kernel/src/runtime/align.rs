@@ -163,10 +163,16 @@ pub fn select_bot_cut(events: &[Event], min_recent_units: usize) -> Option<(u64,
     Some((cut_event_id, cut_before_idx))
 }
 
-/// Emergency context trimming invoked when `Oracle::infer` returns `is_context_overflow()`.
+/// Emergency context trimming invoked when `Oracle::infer` returns `is_context_overflow()`
+/// and Stage-1 compaction could not shrink the prompt sufficiently.
 ///
-/// Drops the oldest half of complete atomic `User` turn groups while keeping at least the active
-/// trailing turn group intact. Returns `true` if at least one historical group was shed.
+/// - When multiple `User` turn groups exist, drops the oldest half of complete `User` groups while
+///   keeping at least the trailing active turn group intact.
+/// - When only a single `User` turn group exists (e.g. a long single-task `Bot` tool chain),
+///   preserves the leading `User` prefix (summary + goal anchor) and drops the oldest half of
+///   trailing atomic `(Assistant(calls), CapabilityResult*)` step units.
+///
+/// Returns `true` if at least one historical group or step unit was shed.
 pub fn trim_context_for_overflow(ctx: &mut Context) -> bool {
     let mut groups: Vec<Vec<EventKind>> = Vec::new();
     let mut current: Vec<EventKind> = Vec::new();
@@ -194,15 +200,63 @@ pub fn trim_context_for_overflow(ctx: &mut Context) -> bool {
         groups.push(current);
     }
 
-    if groups.len() <= 1 {
-        ctx.items = groups.into_iter().flatten().collect();
+    if groups.len() > 1 {
+        let drop_count = (groups.len() / 2).max(1).min(groups.len() - 1);
+        ctx.items = groups.into_iter().skip(drop_count).flatten().collect();
+        align_context_items(&mut ctx.items);
+        return true;
+    }
+
+    let Some(single_group) = groups.pop() else {
+        return false;
+    };
+    trim_single_group_steps(ctx, single_group)
+}
+
+fn trim_single_group_steps(ctx: &mut Context, single_group: Vec<EventKind>) -> bool {
+    let split_idx = single_group
+        .iter()
+        .position(|item| !matches!(item, EventKind::User { .. }))
+        .unwrap_or(single_group.len());
+
+    let mut user_prefix = single_group;
+    let tail = user_prefix.split_off(split_idx);
+    let mut units: Vec<Vec<EventKind>> = Vec::new();
+    let mut iter = tail.into_iter().peekable();
+
+    while let Some(item) = iter.next() {
+        match item {
+            EventKind::Assistant(turn) if !turn.calls.is_empty() => {
+                let mut unit = vec![EventKind::Assistant(turn)];
+                while let Some(EventKind::CapabilityResult { .. }) = iter.peek() {
+                    if let Some(res) = iter.next() {
+                        unit.push(res);
+                    }
+                }
+                units.push(unit);
+            }
+            other => units.push(vec![other]),
+        }
+    }
+
+    if units.len() <= 1 {
+        user_prefix.extend(units.into_iter().flatten());
+        ctx.items = user_prefix;
         return false;
     }
 
-    let drop_count = (groups.len() / 2).max(1).min(groups.len() - 1);
-    ctx.items = groups.into_iter().skip(drop_count).flatten().collect();
+    let drop_count = (units.len() / 2).max(1).min(units.len() - 1);
+    user_prefix.extend(units.into_iter().skip(drop_count).flatten());
+    ctx.items = user_prefix;
     align_context_items(&mut ctx.items);
     true
+}
+
+/// Computes a generous archive transcript byte ceiling derived from the session model's
+/// `max_context_tokens` window so compaction stays comfortably inside the same model's window.
+#[inline]
+pub(crate) fn archive_transcript_budget(context_limit: usize) -> usize {
+    context_limit.saturating_mul(2).max(16 * 1024)
 }
 
 /// Renders an archived slice of [`Event`]s (plus an optional `previous_summary`) into a bounded
@@ -210,17 +264,19 @@ pub fn trim_context_for_overflow(ctx: &mut Context) -> bool {
 pub(crate) fn format_archive_transcript(
     previous_summary: Option<&str>,
     events: &[Event],
+    max_total_bytes: usize,
 ) -> String {
-    let mut buf = String::new();
+    let mut prefix = String::new();
     if let Some(prev) = previous_summary.filter(|s| !s.is_empty()) {
-        let _ = writeln!(buf, "<previous_summary>\n{prev}\n</previous_summary>\n");
+        let _ = writeln!(prefix, "<previous_summary>\n{prev}\n</previous_summary>\n");
     }
-    buf.push_str("<events_to_archive>\n");
+
+    let mut body = String::new();
     for event in events {
         match &event.kind {
             EventKind::User { parts } => {
                 let _ = writeln!(
-                    buf,
+                    body,
                     "[User #{}] {}",
                     event.id,
                     summarize_parts_preview(parts)
@@ -229,7 +285,7 @@ pub(crate) fn format_archive_transcript(
             EventKind::Assistant(turn) => {
                 let calls: Vec<&str> = turn.calls.iter().map(|c| c.name.as_str()).collect();
                 let _ = writeln!(
-                    buf,
+                    body,
                     "[Assistant #{} calls={:?}] {}",
                     event.id,
                     calls,
@@ -242,7 +298,7 @@ pub(crate) fn format_archive_transcript(
                 is_error,
             } => {
                 let _ = writeln!(
-                    buf,
+                    body,
                     "[Result #{} call={call_id} err={is_error}] {}",
                     event.id,
                     summarize_parts_preview(parts)
@@ -250,8 +306,25 @@ pub(crate) fn format_archive_transcript(
             }
         }
     }
-    buf.push_str("</events_to_archive>");
-    buf
+
+    let budget = max_total_bytes.max(16 * 1024);
+    let body_budget = budget
+        .saturating_sub(prefix.len().saturating_add(64))
+        .max(4 * 1024);
+    let bounded_body = bound_transcript_body(&body, body_budget);
+
+    format!("{prefix}<events_to_archive>\n{bounded_body}</events_to_archive>")
+}
+
+fn bound_transcript_body(body: &str, max_bytes: usize) -> String {
+    const MARKER: &str = "\n[...omitted to fit compaction budget...]\n";
+    if body.len() <= max_bytes {
+        return body.to_owned();
+    }
+    let half = max_bytes.saturating_sub(MARKER.len()) / 2;
+    let head_end = body.floor_char_boundary(half);
+    let tail_start = body.ceil_char_boundary(body.len().saturating_sub(half));
+    format!("{}{MARKER}{}", &body[..head_end], &body[tail_start..])
 }
 
 fn summarize_parts_preview(parts: &[Part]) -> String {
@@ -259,15 +332,20 @@ fn summarize_parts_preview(parts: &[Part]) -> String {
     for part in parts {
         match part {
             Part::Text { text } => {
+                if !text.is_empty() {
+                    push_spaced(&mut out, text);
+                }
+            }
+            Part::Blob { id, mime, .. } => {
                 if !out.is_empty() {
                     out.push(' ');
                 }
-                out.push_str(text);
-            }
-            Part::Blob { id, mime, .. } => {
                 let _ = write!(out, "[blob {id} {mime}]");
             }
             Part::Data { kind, .. } => {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
                 let _ = write!(out, "[data {kind}]");
             }
         }
@@ -278,4 +356,11 @@ fn summarize_parts_preview(parts: &[Part]) -> String {
         out.push_str("...[truncated]");
     }
     out
+}
+
+fn push_spaced(out: &mut String, segment: &str) {
+    if !out.is_empty() {
+        out.push(' ');
+    }
+    out.push_str(segment);
 }

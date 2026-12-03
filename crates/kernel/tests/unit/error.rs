@@ -79,5 +79,9 @@ fn error_codes_and_retryability_match_failure_semantics() -> TestResult {
         .code(),
         "guardrail_exceeded"
     );
+
+    let saturated = KernelError::InboxSaturated { max_depth: 1024 };
+    assert_eq!(saturated.code(), "inbox_saturated");
+    assert!(saturated.is_retryable());
     Ok(())
 }

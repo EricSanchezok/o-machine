@@ -13,8 +13,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use kernel::capability::{Capability, CapabilityGroupMeta, InvokeContext};
 use kernel::foreground::{FOREGROUND_COMPACTION_KEY, ForegroundCompaction};
-use kernel::store::StateStore;
+use kernel::store::{EventStore, NewEvent, StateStore};
 use kernel::telemetry::Telemetry;
+use kernel::{KernelError, OracleErrorKind};
 use proto::Bytes;
 use proto::Value;
 use proto::capability::{CapabilityExposure, CapabilitySpec, InterruptPolicy};
@@ -77,7 +78,7 @@ async fn foreground_post_turn_compaction_persists_cursor_and_keeps_zone_0_static
         ScriptedStep::with_input_tokens(text_turn("sprint planned"), 800),
     );
     h.oracle.push_step(
-        "utility",
+        "generate:foreground",
         ScriptedStep::turn(text_turn("User prefers Zed editor.")),
     );
     h.kernel.step().await?;
@@ -96,7 +97,7 @@ async fn foreground_post_turn_compaction_persists_cursor_and_keeps_zone_0_static
         .query_usage(0, i64::MAX, Some("kernel:foreground_compactor"), 16)
         .await?;
     assert_eq!(comp_usage.len(), 1);
-    assert_eq!(comp_usage[0].usage.model, "utility");
+    assert_eq!(comp_usage[0].usage.model, "foreground");
 
     // Turn 3: `Zone 0` (`ctx.system`) stays byte-identical while `Zone 1` (`ctx.items[0]`) carries summary!
     send_text_frame(&h, &session, "t3", "what next?").await?;
@@ -199,7 +200,7 @@ async fn bot_step_compaction_reinserts_latest_user_anchor_and_handles_expired_bl
         ScriptedStep::with_input_tokens(call_turn("s2", "work__step", json!({})), 820),
     );
     h.oracle.push_step(
-        "utility",
+        "generate:bot",
         ScriptedStep::turn(text_turn("Captured initial UI snapshot s1.")),
     );
     h.oracle.push_step(
@@ -237,7 +238,7 @@ async fn bot_step_compaction_reinserts_latest_user_anchor_and_handles_expired_bl
         .query_usage(0, i64::MAX, Some("kernel:bot_compactor:"), 16)
         .await?;
     assert_eq!(bot_comp_usage.len(), 1);
-    assert_eq!(bot_comp_usage[0].usage.model, "utility");
+    assert_eq!(bot_comp_usage[0].usage.model, "bot");
     assert_post_compaction_anchor_preserved(&h);
 
     // Advance clock past ephemeral TTL, sweep unpinned Bot blob, and wake Bot with a new `talk`:
@@ -275,5 +276,145 @@ async fn bot_step_compaction_reinserts_latest_user_anchor_and_handles_expired_bl
         })
         .count();
     assert_eq!(old_anchor_count, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cursor_complete_pagination_loads_beyond_256_events_without_silent_amnesia() -> TestResult {
+    let h = TestHarness::new();
+    for i in 1..=270_u32 {
+        h.events
+            .append(NewEvent::foreground(
+                None,
+                EventKind::User {
+                    parts: vec![Part::text(format!("short_msg_{i:03}"))],
+                },
+                false,
+            ))
+            .await?;
+    }
+
+    let (session, _rx) = h.connect_channel("cli:pg", "cli", "tok-pg")?;
+    send_text_frame(&h, &session, "pg-1", "latest turn").await?;
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("seen all 270")));
+    h.kernel.step().await?;
+
+    let reqs = h.oracle.recorded_requests();
+    let texts: Vec<String> = reqs[0]
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            EventKind::User { parts } => Some(concat_parts_text(parts)),
+            _ => None,
+        })
+        .collect();
+    assert!(texts.iter().any(|t| t == "short_msg_001"));
+    assert!(texts.iter().any(|t| t == "short_msg_270"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn context_overflow_heals_via_same_model_emergency_compact_then_falls_back_to_step_trim()
+-> TestResult {
+    let mut cfg = TestHarness::default_config();
+    cfg.bot.compaction_watermark_pct = 0; // Disable proactive watermark to force sudden ContextOverflow.
+    let h = TestHarness::with_config(cfg);
+    register_bot_compaction_tools(&h)?;
+
+    // 1. Stage-1: Bot hits ContextOverflow mid-task -> runs same-model emergency compaction!
+    h.oracle.push_step(
+        "bot",
+        ScriptedStep::turn(call_turn("e1", "work__step", json!({}))),
+    );
+    h.oracle.push_step(
+        "bot",
+        ScriptedStep::turn(call_turn("e2", "work__step", json!({}))),
+    );
+    h.oracle.push_step(
+        "bot",
+        ScriptedStep::Fail(KernelError::oracle(
+            OracleErrorKind::ContextOverflow,
+            "sudden spike > 100%",
+        )),
+    );
+    h.oracle.push_step(
+        "generate:bot",
+        ScriptedStep::turn(text_turn("Emergency summary of e1.")),
+    );
+    h.oracle
+        .push_step("bot", ScriptedStep::turn(text_turn("healed via compact")));
+
+    let bot1 = h
+        .kernel
+        .bots()
+        .spawn(
+            "emerg-compact".to_owned(),
+            "Recovery worker".to_owned(),
+            None,
+            Some("Run emergency compact task".to_owned()),
+        )
+        .await?;
+    h.wait_until_bots_idle().await;
+    let rec1 = h.kernel.bots().get(&bot1.id).await?.ok_or("missing bot1")?;
+    assert_eq!(rec1.status_note.as_deref(), Some("healed via compact"));
+    assert_eq!(
+        rec1.compacted_summary.as_deref(),
+        Some("Emergency summary of e1.")
+    );
+
+    // 2. Stage-2: When emergency compaction also fails, falls back cleanly to single-group atomic step trim!
+    h.oracle.push_step(
+        "bot",
+        ScriptedStep::turn(call_turn("t1", "work__step", json!({}))),
+    );
+    h.oracle.push_step(
+        "bot",
+        ScriptedStep::turn(call_turn("t2", "work__step", json!({}))),
+    );
+    h.oracle.push_step(
+        "bot",
+        ScriptedStep::Fail(KernelError::oracle(
+            OracleErrorKind::ContextOverflow,
+            "prompt overflow",
+        )),
+    );
+    h.oracle.push_step(
+        "generate:bot",
+        ScriptedStep::Fail(KernelError::oracle(
+            OracleErrorKind::Unavailable,
+            "compactor temporarily down",
+        )),
+    );
+    h.oracle
+        .push_step("bot", ScriptedStep::turn(text_turn("healed via trim")));
+
+    let bot2 = h
+        .kernel
+        .bots()
+        .spawn(
+            "emerg-trim".to_owned(),
+            "Fallback trim worker".to_owned(),
+            None,
+            Some("Run single-group trim task".to_owned()),
+        )
+        .await?;
+    h.wait_until_bots_idle().await;
+    let rec2 = h.kernel.bots().get(&bot2.id).await?.ok_or("missing bot2")?;
+    assert_eq!(rec2.status_note.as_deref(), Some("healed via trim"));
+    let traces = h
+        .telemetry
+        .query_traces(0, i64::MAX, Some("runtime.context_overflow_"), 16)
+        .await?;
+    assert!(
+        traces
+            .iter()
+            .any(|t| t.kind == "runtime.context_overflow_compacted")
+    );
+    assert!(
+        traces
+            .iter()
+            .any(|t| t.kind == "runtime.context_overflow_trimmed")
+    );
     Ok(())
 }

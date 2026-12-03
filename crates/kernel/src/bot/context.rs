@@ -14,7 +14,7 @@ use crate::oracle::{Context, ModelSpec};
 use crate::runtime::{
     ContextHook, DynamicInjector, HookTarget, HookView, StaticSlot, align_context_items,
 };
-use crate::store::{BlobStore, BotRecord, EventStore, Timeline};
+use crate::store::{BlobStore, BotRecord, EventStore, Timeline, load_uncompacted_events};
 
 /// Compile-time neutral execution protocol anchored in `Bot Zone 0A`.
 pub(crate) const BOT_KERNEL_PROTOCOL: &str = "\
@@ -33,7 +33,6 @@ pub(crate) struct BotContextBuild<'a> {
     pub(crate) max_static_bytes: usize,
     pub(crate) hooks: &'a [Arc<dyn ContextHook>],
     pub(crate) max_dynamic_bytes: usize,
-    pub(crate) history_limit: usize,
     pub(crate) turn_start_id: u64,
     pub(crate) initial_events: &'a [Event],
     pub(crate) now_ms: i64,
@@ -53,14 +52,12 @@ pub(crate) async fn build_bot_context(params: BotContextBuild<'_>) -> Result<Con
     let mut items = Vec::new();
     push_bot_zone_b1(&mut items, params.record);
 
-    let raw_history = params
-        .events
-        .list_since(
-            Timeline::Bot(params.record.id.as_str()),
-            params.record.compacted_through_id,
-            params.history_limit.max(1),
-        )
-        .await?;
+    let raw_history = load_uncompacted_events(
+        params.events,
+        Timeline::Bot(params.record.id.as_str()),
+        params.record.compacted_through_id,
+    )
+    .await?;
 
     for ev in raw_history {
         if ev.id >= params.turn_start_id {

@@ -59,9 +59,36 @@ pub(crate) trait TurnHost: Send + Sync {
     async fn commit_envelopes(&mut self, ctx: &mut Context, envelopes: Vec<Envelope>)
     -> Result<()>;
 
-    /// Invoked after each completed step with the step's ground-truth `Usage` (e.g. `Bot` checks
-    /// watermark for synchronous compaction; Foreground updates live context metrics).
-    async fn after_step(&mut self, usage: &Usage, ctx: &mut Context) -> Result<()>;
+    /// Persists or updates ground-truth `Usage` immediately after every completed or cancelled
+    /// `Oracle::infer` attempt (never skipped on preemption, abort, late arrivals, or budget breach).
+    async fn record_step_usage(&mut self, usage: &Usage) -> Result<()>;
+
+    /// Optional proactive step-boundary compaction check (e.g. `Bot` checks 75% watermark after
+    /// healthy steps; Foreground compacts asynchronously after turn completion).
+    async fn maybe_compact_after_step(&mut self, _usage: &Usage, _ctx: &mut Context) -> Result<()> {
+        Ok(())
+    }
+
+    /// Stage-1 emergency recovery when `Oracle::infer` hits `ContextOverflow` before first delta:
+    /// runs real same-model compaction (ignoring the 75% watermark) and rebuilds `ctx.items` in-place.
+    ///
+    /// Returns `Ok(true)` if compaction succeeded and shrank `ctx.items`, or `Ok(false)` to fall
+    /// back to deterministic in-memory [`trim_context_for_overflow`].
+    async fn emergency_compact(
+        &mut self,
+        _ctx: &mut Context,
+        _cancel: &CancelToken,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// Converged terminal state of [`run_turn`].
@@ -117,6 +144,17 @@ pub(crate) async fn run_turn<H: TurnHost>(
         }
 
         let (step_cancel, step_guard) = inbox.begin_step(turn_abort);
+        if step_cancel.is_cancelled() {
+            drop(step_guard);
+            if turn_abort.is_cancelled() {
+                return Ok(TurnOutcome::Aborted {
+                    partial_event: None,
+                });
+            }
+            drain_and_commit_envelopes(host, ctx, inbox).await?;
+            continue;
+        }
+
         let outcome =
             match infer_with_overflow_healing(deps, host, ctx, &budget_tracker, &step_cancel).await
             {
@@ -128,14 +166,14 @@ pub(crate) async fn run_turn<H: TurnHost>(
                             partial_event: None,
                         });
                     }
-                    let urgent_batch = inbox.drain_ready();
-                    host.commit_envelopes(ctx, urgent_batch).await?;
+                    drain_and_commit_envelopes(host, ctx, inbox).await?;
                     continue;
                 }
                 Err(err) => return Err(err),
             };
 
         let usage_breach = budget_tracker.record_and_check_usage(&outcome.usage);
+        host.record_step_usage(&outcome.usage).await?;
 
         if outcome.is_cancelled() || step_cancel.is_cancelled() {
             drop(step_guard);
@@ -145,8 +183,7 @@ pub(crate) async fn run_turn<H: TurnHost>(
                     partial_event: partial,
                 });
             }
-            let urgent_batch = inbox.drain_ready();
-            host.commit_envelopes(ctx, urgent_batch).await?;
+            drain_and_commit_envelopes(host, ctx, inbox).await?;
             continue;
         }
 
@@ -156,15 +193,19 @@ pub(crate) async fn run_turn<H: TurnHost>(
 
         if calls.is_empty() {
             drop(step_guard);
-            let late_arrivals = inbox.drain_ready();
-            if !late_arrivals.is_empty() {
-                host.commit_envelopes(ctx, late_arrivals).await?;
-                continue;
+            if let Some(done) = finish_no_call_step(
+                host,
+                ctx,
+                inbox,
+                &outcome.usage,
+                usage_breach,
+                assistant_event,
+            )
+            .await?
+            {
+                return Ok(done);
             }
-            host.after_step(&outcome.usage, ctx).await?;
-            return Ok(TurnOutcome::Completed {
-                final_event: assistant_event,
-            });
+            continue;
         }
 
         if let Some(reason) = usage_breach {
@@ -178,7 +219,7 @@ pub(crate) async fn run_turn<H: TurnHost>(
         }
 
         let (last_result_event, all_errored) =
-            run_and_commit_calls(deps, host, ctx, &calls, &step_cancel).await?;
+            run_and_commit_calls(deps, host, ctx, &calls, &budget_tracker, &step_cancel).await?;
         let step_was_preempted = step_cancel.is_cancelled();
         drop(step_guard);
 
@@ -192,76 +233,146 @@ pub(crate) async fn run_turn<H: TurnHost>(
             check_stuck_detector(deps, host, ctx, &mut stuck_detector, &calls, all_errored).await?;
         }
 
-        let queued = inbox.drain_ready();
-        if !queued.is_empty() {
-            host.commit_envelopes(ctx, queued).await?;
-        }
-        host.after_step(&outcome.usage, ctx).await?;
+        drain_and_commit_envelopes(host, ctx, inbox).await?;
+        host.maybe_compact_after_step(&outcome.usage, ctx).await?;
     }
+}
+
+async fn finish_no_call_step<H: TurnHost>(
+    host: &mut H,
+    ctx: &mut Context,
+    inbox: &PriorityInbox,
+    usage: &Usage,
+    usage_breach: Option<String>,
+    assistant_event: Event,
+) -> Result<Option<TurnOutcome>> {
+    if drain_and_commit_envelopes(host, ctx, inbox).await? {
+        if let Some(reason) = usage_breach {
+            return Err(KernelError::GuardrailExceeded {
+                actor: host.actor_id().to_owned(),
+                reason,
+            });
+        }
+        host.maybe_compact_after_step(usage, ctx).await?;
+        return Ok(None);
+    }
+    host.maybe_compact_after_step(usage, ctx).await?;
+    Ok(Some(TurnOutcome::Completed {
+        final_event: assistant_event,
+    }))
+}
+
+async fn drain_and_commit_envelopes<H: TurnHost>(
+    host: &mut H,
+    ctx: &mut Context,
+    inbox: &PriorityInbox,
+) -> Result<bool> {
+    let batch = inbox.drain_ready();
+    if batch.is_empty() {
+        return Ok(false);
+    }
+    host.commit_envelopes(ctx, batch).await?;
+    Ok(true)
 }
 
 async fn infer_with_overflow_healing<H: TurnHost>(
     deps: &TurnDeps<'_>,
-    host: &H,
+    host: &mut H,
     ctx: &mut Context,
     budget_tracker: &BudgetTracker,
     step_cancel: &CancelToken,
 ) -> Result<InferOutcome> {
-    let mut attempt = 0_usize;
+    let mut tried_emergency_compact = false;
+    let mut trim_attempts = 0_usize;
+
     loop {
         let emitted_delta = AtomicBool::new(false);
-        let on_delta = |delta: InferDelta<'_>| {
-            emitted_delta.store(true, Ordering::Relaxed);
-            host.on_delta(delta);
-        };
-        let req = InferRequest {
-            model: deps.model,
-            context: ctx,
-            capabilities: deps.capability_specs,
-            temperature: None,
-            max_tokens: None,
-            reasoning_effort: None,
-            extra: None,
-        };
+        let res =
+            run_single_infer_attempt(deps, host, ctx, budget_tracker, step_cancel, &emitted_delta)
+                .await;
 
-        let fut = deps
-            .infer
-            .infer_step(host.actor_id(), req, step_cancel, &on_delta);
-        let res = if let Some(remaining) = budget_tracker.remaining_duration() {
-            if let Ok(inner) = tokio::time::timeout(remaining, fut).await {
-                inner
-            } else {
-                step_cancel.cancel();
-                let max_ms = deps.budget.max_duration_ms.unwrap_or(0);
-                Err(KernelError::GuardrailExceeded {
-                    actor: host.actor_id().to_owned(),
-                    reason: format!("exceeded max_duration_ms ({max_ms}ms)"),
-                })
-            }
-        } else {
-            fut.await
+        let Err(err) = res else {
+            return res;
         };
-
-        match res {
-            Err(err)
-                if err.is_context_overflow()
-                    && !emitted_delta.load(Ordering::Relaxed)
-                    && attempt < MAX_OVERFLOW_RETRIES
-                    && trim_context_for_overflow(ctx) =>
-            {
-                attempt += 1;
-                deps.telemetry.record(TelemetryEntry::Trace {
-                    kind: "runtime.context_overflow_retry".to_owned(),
-                    payload: json!({
-                        "actor": host.actor_id(),
-                        "attempt": attempt,
-                        "remaining_items": ctx.items.len(),
-                    }),
-                    created_at: deps.clock.now_ms(),
-                });
-            }
-            other => return other,
+        if !err.is_context_overflow() || emitted_delta.load(Ordering::Relaxed) {
+            return Err(err);
         }
+
+        if !tried_emergency_compact {
+            tried_emergency_compact = true;
+            match host.emergency_compact(ctx, step_cancel).await {
+                Ok(true) => {
+                    deps.telemetry.record(TelemetryEntry::Trace {
+                        kind: "runtime.context_overflow_compacted".to_owned(),
+                        payload: json!({
+                            "actor": host.actor_id(),
+                            "remaining_items": ctx.items.len(),
+                        }),
+                        created_at: deps.clock.now_ms(),
+                    });
+                    continue;
+                }
+                Err(KernelError::Cancelled) => return Err(KernelError::Cancelled),
+                Ok(false) | Err(_) => {}
+            }
+        }
+
+        if trim_attempts < MAX_OVERFLOW_RETRIES && trim_context_for_overflow(ctx) {
+            trim_attempts += 1;
+            deps.telemetry.record(TelemetryEntry::Trace {
+                kind: "runtime.context_overflow_trimmed".to_owned(),
+                payload: json!({
+                    "actor": host.actor_id(),
+                    "attempt": trim_attempts,
+                    "remaining_items": ctx.items.len(),
+                }),
+                created_at: deps.clock.now_ms(),
+            });
+            continue;
+        }
+
+        return Err(err);
+    }
+}
+
+async fn run_single_infer_attempt<H: TurnHost>(
+    deps: &TurnDeps<'_>,
+    host: &H,
+    ctx: &Context,
+    budget_tracker: &BudgetTracker,
+    step_cancel: &CancelToken,
+    emitted_delta: &AtomicBool,
+) -> Result<InferOutcome> {
+    let on_delta = |delta: InferDelta<'_>| {
+        emitted_delta.store(true, Ordering::Relaxed);
+        host.on_delta(delta);
+    };
+    let req = InferRequest {
+        model: deps.model,
+        context: ctx,
+        capabilities: deps.capability_specs,
+        temperature: None,
+        max_tokens: None,
+        reasoning_effort: None,
+        extra: None,
+    };
+
+    let fut = deps
+        .infer
+        .infer_step(host.actor_id(), req, step_cancel, &on_delta);
+    if let Some(remaining) = budget_tracker.remaining_duration() {
+        if let Ok(inner) = tokio::time::timeout(remaining, fut).await {
+            inner
+        } else {
+            step_cancel.cancel();
+            let max_ms = deps.budget.max_duration_ms.unwrap_or(0);
+            Err(KernelError::GuardrailExceeded {
+                actor: host.actor_id().to_owned(),
+                reason: format!("exceeded max_duration_ms ({max_ms}ms)"),
+            })
+        }
+    } else {
+        fut.await
     }
 }
 
@@ -270,10 +381,23 @@ async fn run_and_commit_calls<H: TurnHost>(
     host: &mut H,
     ctx: &mut Context,
     calls: &[CapabilityCall],
+    budget_tracker: &BudgetTracker,
     step_cancel: &CancelToken,
 ) -> Result<(Option<Event>, bool)> {
     host.on_capability_calls(calls);
     let caller = host.caller();
+    let call_cancel = step_cancel.child();
+    let budget_expired = Arc::new(AtomicBool::new(false));
+    let budget_timer = budget_tracker.remaining_duration().map(|remaining| {
+        let cancel_clone = call_cancel.clone();
+        let expired_flag = Arc::clone(&budget_expired);
+        AbortOnDrop(tokio::spawn(async move {
+            tokio::time::sleep(remaining).await;
+            expired_flag.store(true, Ordering::Release);
+            cancel_clone.cancel();
+        }))
+    });
+
     let batch = execute_batch(
         BatchDeps {
             registry: deps.registry,
@@ -286,9 +410,10 @@ async fn run_and_commit_calls<H: TurnHost>(
         },
         calls,
         &caller,
-        step_cancel,
+        &call_cancel,
     )
     .await;
+    drop(budget_timer);
 
     let mut last_event = None;
     for (call, (result_kind, interrupted)) in calls.iter().zip(batch.results) {
@@ -303,6 +428,15 @@ async fn run_and_commit_calls<H: TurnHost>(
         }
         last_event = Some(event);
     }
+
+    if budget_expired.load(Ordering::Acquire) {
+        let max_ms = deps.budget.max_duration_ms.unwrap_or(0);
+        return Err(KernelError::GuardrailExceeded {
+            actor: host.actor_id().to_owned(),
+            reason: format!("exceeded max_duration_ms ({max_ms}ms)"),
+        });
+    }
+
     Ok((last_event, batch.all_errored))
 }
 

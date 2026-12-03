@@ -29,12 +29,14 @@ use crate::telemetry::{RuntimeMetrics, Telemetry, TelemetryEntry};
 /// Top-level runtime configuration and operational guardrails for [`Kernel`].
 #[derive(Debug, Clone)]
 pub struct KernelConfig {
-    /// Primary model route/ID used by Foreground (and fallback when `bot_model` or `utility_model` is `None`).
+    /// Primary model route/ID used by Foreground inference and Foreground compaction
+    /// (also fallback when `bot_model` or `utility_model` is `None`).
     pub default_model: String,
-    /// Optional dedicated model route/ID for specialist Bots (`None` falls back to `default_model`).
+    /// Optional dedicated model route/ID for specialist Bot execution and Bot compaction
+    /// (`None` falls back to `default_model`).
     pub bot_model: Option<String>,
-    /// Optional low-cost, low-latency auxiliary model route/ID for lightweight kernel and extension
-    /// chores (timeline compaction, Bot `status_note` distillation, title/tag extraction; `None`
+    /// Optional low-cost, low-latency auxiliary model route/ID for lightweight non-reasoning chores
+    /// (Bot `status_note` distillation and extension chores such as title/tag generation; `None`
     /// falls back to `default_model`).
     pub utility_model: Option<String>,
     /// Host-configured static `Zone 0` system-prompt slots (ordered deterministically by `slot_id`).
@@ -43,8 +45,6 @@ pub struct KernelConfig {
     pub max_static_slot_bytes: usize,
     /// Maximum per-turn UTF-8 bytes accepted from dynamic `ContextHook`s (`16 KiB` default).
     pub max_dynamic_hook_bytes: usize,
-    /// Maximum uncompressed `Timeline::Foreground` events scanned per turn (`128` default).
-    pub foreground_history_limit: usize,
     /// Context window percentage triggering post-turn async Foreground compaction (`75` default; `0` disables).
     pub foreground_compaction_watermark_pct: u8,
     /// Minimum complete `User` turn groups retained uncompressed on `Timeline::Foreground` (`6` default).
@@ -72,7 +72,6 @@ impl Default for KernelConfig {
             static_slots: Vec::new(),
             max_static_slot_bytes: 32 * 1024,
             max_dynamic_hook_bytes: 16 * 1024,
-            foreground_history_limit: 128,
             foreground_compaction_watermark_pct: 75,
             foreground_min_recent_groups: 6,
             foreground_inbox_capacity: 1024,
@@ -191,12 +190,10 @@ impl Kernel {
         let static_slots: Arc<[StaticSlot]> = Arc::from(sorted_slots);
         let hooks: Arc<[Arc<dyn ContextHook>]> = Arc::from(hooks);
 
-        let resolved_utility_model = config.resolved_utility_model().to_owned();
-
         let bots = Arc::new(BotPool::new(BotPoolInit {
             config: config.bot.clone(),
             model: config.resolved_bot_model().to_owned(),
-            utility_model: resolved_utility_model.clone(),
+            utility_model: config.resolved_utility_model().to_owned(),
             max_static_bytes: config.max_static_slot_bytes,
             max_dynamic_bytes: config.max_dynamic_hook_bytes,
             static_slots: Arc::clone(&static_slots),
@@ -241,7 +238,6 @@ impl Kernel {
 
         let foreground = assemble_foreground_driver(AssembleForegroundParams {
             config: &config,
-            utility_model: resolved_utility_model,
             static_slots,
             hooks,
             foreground_inbox: Arc::clone(&foreground_inbox),
@@ -430,7 +426,6 @@ impl Kernel {
 
 struct AssembleForegroundParams<'a> {
     config: &'a KernelConfig,
-    utility_model: String,
     static_slots: Arc<[StaticSlot]>,
     hooks: Arc<[Arc<dyn ContextHook>]>,
     foreground_inbox: Arc<PriorityInbox>,
@@ -450,14 +445,9 @@ struct AssembleForegroundParams<'a> {
 
 fn assemble_foreground_driver(params: AssembleForegroundParams<'_>) -> ForegroundDriver {
     let compactor = Arc::new(ForegroundCompactor::new(ForegroundCompactorInit {
-        model: params.utility_model,
+        model: params.config.default_model.clone(),
         watermark_pct: params.config.foreground_compaction_watermark_pct,
         min_recent_groups: params.config.foreground_min_recent_groups,
-        history_scan_limit: params
-            .config
-            .foreground_history_limit
-            .saturating_mul(2)
-            .max(64),
         infer: params.infer.clone(),
         events: Arc::clone(&params.events),
         state: Arc::clone(&params.state),
@@ -468,7 +458,6 @@ fn assemble_foreground_driver(params: AssembleForegroundParams<'_>) -> Foregroun
 
     ForegroundDriver::new(ForegroundDriverInit {
         model: params.config.default_model.clone(),
-        history_limit: params.config.foreground_history_limit,
         max_static_bytes: params.config.max_static_slot_bytes,
         max_dynamic_bytes: params.config.max_dynamic_hook_bytes,
         capability_idle_timeout: params.config.bot.capability_idle_timeout,
