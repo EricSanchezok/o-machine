@@ -9,6 +9,8 @@
 //! - [`InitFlow::Quickstart`]: Model/credentials + optional display name (3-4 steps, smart defaults).
 //! - [`InitFlow::Custom`]: Full step-by-step control over directories, model, identity, network, and logging.
 
+mod model;
+
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -19,8 +21,8 @@ use indicatif::{ProgressBar, ProgressStyle};
 use kernel::SystemClock;
 
 use crate::cli::init::{InitArgs, InitFlow, InitParams, execute_init};
-use crate::cli::model_wizard::{ModelWizardOutcome, run_model_wizard};
 use crate::cli::theme::{ColorMode, accent, render_header, render_kv_table};
+use crate::cli::wizard::model::{ModelSetupOutcome, run_model_setup};
 use crate::config::{DaemonConfig, LogFormat};
 use crate::env::SecretEnvOverlay;
 use crate::error::{Result, ServerError};
@@ -109,10 +111,10 @@ async fn run_quickstart_prompts(
     args: &InitArgs,
     config: &mut DaemonConfig,
     mode: ColorMode,
-) -> Result<(PathBuf, Option<String>, Option<String>, ModelWizardOutcome)> {
+) -> Result<(PathBuf, Option<String>, Option<String>, ModelSetupOutcome)> {
     let data_dir = args.data_dir.clone();
     let secrets = SecretEnvOverlay::load(&ServerLayout::new(&data_dir).secrets_env_path())?;
-    let model_outcome = run_model_wizard(config, &secrets, mode).await?;
+    let model_outcome = run_model_setup(config, &secrets, mode).await?;
 
     let name_raw: String = cliclack::input("Machine display name (optional; Enter to skip)")
         .placeholder("Eric's O-Machine")
@@ -132,7 +134,7 @@ async fn run_custom_prompts(
     args: &InitArgs,
     config: &mut DaemonConfig,
     mode: ColorMode,
-) -> Result<(PathBuf, Option<String>, Option<String>, ModelWizardOutcome)> {
+) -> Result<(PathBuf, Option<String>, Option<String>, ModelSetupOutcome)> {
     cliclack::note(
         "Partitioned Host Layout",
         "Keys live in identity/ (0600), static API keys in secrets.env (0600), data in data/, logs in logs/, and agent files in workspace/.\n\
@@ -143,7 +145,7 @@ async fn run_custom_prompts(
     config.workspace.dir = workspace_dir;
 
     let secrets = SecretEnvOverlay::load(&ServerLayout::new(&data_dir).secrets_env_path())?;
-    let model_outcome = run_model_wizard(config, &secrets, mode).await?;
+    let model_outcome = run_model_setup(config, &secrets, mode).await?;
 
     cliclack::log::info(format!(
         "Storage backend: {} (identity, config.toml & secrets.env persist on disk; sqlite+fs coming next)",

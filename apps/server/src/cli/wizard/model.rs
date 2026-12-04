@@ -35,9 +35,9 @@ const POPULAR_PROVIDER_IDS: &[&str] = &[
     "mistral",
 ];
 
-/// Result produced by [`run_model_wizard`] to merge into `InitParams`.
+/// Result produced by [`run_model_setup`] to merge into `InitParams`.
 #[derive(Debug, Clone)]
-pub(super) struct ModelWizardOutcome {
+pub(super) struct ModelSetupOutcome {
     /// Selected default model (`"<provider>/<model>"` or preserved fallback `"default"`).
     pub default_model: String,
     /// Optional custom `[oracle.providers.<id>]` entry written into `config.toml` (zero plaintext secrets).
@@ -78,11 +78,11 @@ enum ProbeRecovery {
 }
 
 /// Runs the interactive Provider -> Credential -> Model -> Optional Connectivity Probe flow.
-pub(super) async fn run_model_wizard(
+pub(super) async fn run_model_setup(
     base: &DaemonConfig,
     secrets: &SecretEnvOverlay,
     mode: ColorMode,
-) -> Result<ModelWizardOutcome> {
+) -> Result<ModelSetupOutcome> {
     let catalog = ModelCatalog::builtin();
 
     loop {
@@ -92,7 +92,7 @@ pub(super) async fn run_model_wizard(
                 cliclack::log::info(
                     "Skipped model setup. You can export provider API keys or run `o-machine-server config probe` later.",
                 )?;
-                return Ok(ModelWizardOutcome {
+                return Ok(ModelSetupOutcome {
                     default_model: base.kernel.default_model.clone(),
                     custom_provider: None,
                     secret_entries: BTreeMap::new(),
@@ -110,7 +110,7 @@ pub(super) async fn run_model_wizard(
                 .initial_value(true)
                 .interact()?;
         if !should_probe {
-            return Ok(ModelWizardOutcome {
+            return Ok(ModelSetupOutcome {
                 default_model: selection.default_model,
                 custom_provider: selection.custom_provider,
                 secret_entries: selection.secret_entries,
@@ -128,7 +128,7 @@ pub(super) async fn run_model_wizard(
         )
         .await?
         {
-            return Ok(ModelWizardOutcome {
+            return Ok(ModelSetupOutcome {
                 default_model: selection.default_model,
                 custom_provider: selection.custom_provider,
                 secret_entries: selection.secret_entries,

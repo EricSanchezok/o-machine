@@ -7,7 +7,6 @@
 pub mod config;
 pub mod identity;
 pub mod init;
-mod model_wizard;
 pub mod serve;
 pub mod theme;
 pub mod ui;
