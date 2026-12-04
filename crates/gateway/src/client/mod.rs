@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::codec::CodecKind;
 use crate::error::{GatewayError, Result};
-use crate::protocol::{PATH_CONTROL, PATH_HEALTHZ};
+use crate::protocol::{HEADER_MACHINE_ID, PATH_CONTROL, PATH_HEALTHZ};
 use endpoints::EndpointPool;
 
 pub use api::{
@@ -176,6 +176,9 @@ pub struct HealthStatus {
     /// Optional immutable [`MachineId`] advertised by the server when identity is initialized.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_id: Option<MachineId>,
+    /// Optional server host platform target (`<os>-<arch>`, e.g. `"linux-x86_64"`, `"macos-aarch64"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
     /// Currently active Data Plane WebSocket sessions.
     pub active_data_sessions: u64,
     /// Currently active Extension Plane sessions (local extensions and remote device nodes).
@@ -285,11 +288,13 @@ impl OMachineClient {
         })
         .map_err(|err| GatewayError::Codec(format!("serialize ControlRequest failed: {err}")))?;
         let token = self.config.token.clone();
+        let expected_mid = self.config.expected_machine_id.clone();
 
         let bytes = self
-            .run_http_with_failover_policy(false, move |http, base| {
+            .run_authenticated_http(false, move |http, base| {
                 let body = body.clone();
                 let token = token.clone();
+                let expected_mid = expected_mid.clone();
                 async move {
                     let url = format!("{base}{PATH_CONTROL}");
                     let resp = http
@@ -300,6 +305,7 @@ impl OMachineClient {
                         .send()
                         .await
                         .map_err(|e| map_reqwest_err(&e))?;
+                    verify_response_machine_id(resp.headers(), expected_mid.as_ref())?;
                     let resp = check_http_status(resp).await?;
                     resp.bytes().await.map_err(|e| map_reqwest_err(&e))
                 }
@@ -384,10 +390,10 @@ impl OMachineClient {
         F: Fn(reqwest::Client, String) -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
     {
-        self.run_http_with_failover_policy(true, op).await
+        self.run_http_with_failover_policy(false, true, op).await
     }
 
-    async fn run_http_with_failover_policy<T, F, Fut>(
+    pub(super) async fn run_authenticated_http<T, F, Fut>(
         &self,
         retry_on_timeout: bool,
         op: F,
@@ -396,28 +402,88 @@ impl OMachineClient {
         F: Fn(reqwest::Client, String) -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
     {
-        let active = self.endpoints.active_endpoint();
+        self.run_http_with_failover_policy(true, retry_on_timeout, op)
+            .await
+    }
+
+    async fn run_http_with_failover_policy<T, F, Fut>(
+        &self,
+        verify_before_send: bool,
+        retry_on_timeout: bool,
+        op: F,
+    ) -> Result<T>
+    where
+        F: Fn(reqwest::Client, String) -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        let active = if verify_before_send {
+            self.endpoints
+                .ensure_verified_active(
+                    self.config.expected_machine_id.as_ref(),
+                    self.config.connect_timeout,
+                )
+                .await?
+        } else {
+            self.endpoints.active_endpoint()
+        };
         let http = self.endpoints.http_for(&active).clone();
         match op(http, active).await {
             Ok(val) => Ok(val),
-            Err(err)
-                if err.is_retryable()
-                    && (retry_on_timeout || !matches!(err, GatewayError::Timeout(_)))
-                    && self.endpoints.len() > 1 =>
-            {
-                let best = self
-                    .endpoints
-                    .probe_and_select(
-                        self.config.expected_machine_id.as_ref(),
-                        self.config.connect_timeout,
-                    )
-                    .await?;
-                let retry_http = self.endpoints.http_for(&best).clone();
-                op(retry_http, best).await
+            Err(err) => {
+                let is_identity_err = matches!(
+                    err,
+                    GatewayError::IdentityMismatch { .. } | GatewayError::IdentityVerification(_)
+                );
+                if is_identity_err {
+                    self.endpoints.invalidate_verified();
+                }
+                let can_failover = self.endpoints.len() > 1
+                    && (is_identity_err
+                        || (err.is_retryable()
+                            && (retry_on_timeout || !matches!(err, GatewayError::Timeout(_)))));
+                if can_failover {
+                    let best = self
+                        .endpoints
+                        .probe_and_select(
+                            self.config.expected_machine_id.as_ref(),
+                            self.config.connect_timeout,
+                        )
+                        .await?;
+                    let retry_http = self.endpoints.http_for(&best).clone();
+                    op(retry_http, best).await
+                } else {
+                    Err(err)
+                }
             }
-            Err(err) => Err(err),
         }
     }
+}
+
+/// Verifies the server's `x-o-machine-id` response header against an optional pinned [`MachineId`].
+pub(super) fn verify_response_machine_id(
+    headers: &reqwest::header::HeaderMap,
+    expected: Option<&MachineId>,
+) -> Result<()> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let Some(raw) = header_str(headers, HEADER_MACHINE_ID) else {
+        return Err(GatewayError::IdentityVerification(format!(
+            "server response missing '{HEADER_MACHINE_ID}' header (expected '{expected}')"
+        )));
+    };
+    let actual = MachineId::new(raw).map_err(|err| {
+        GatewayError::IdentityVerification(format!(
+            "server returned invalid '{HEADER_MACHINE_ID}' header '{raw}': {err}"
+        ))
+    })?;
+    if &actual != expected {
+        return Err(GatewayError::IdentityMismatch {
+            expected: expected.to_string(),
+            actual: actual.to_string(),
+        });
+    }
+    Ok(())
 }
 
 fn quantize_unit_ten_thousandths(unit: f64) -> u64 {

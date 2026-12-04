@@ -52,12 +52,14 @@ pub(super) fn authorize_control_op(policy: &TokenPolicy, op: &str) -> Result<()>
             SyscallScope::Inference,
             op,
         ),
-        "secret.get" | "secret.set" | "secret.delete" | "secret.list_keys" => require_syscall(
-            perms.allows_syscall(SyscallScope::Secrets),
-            ext_id,
-            SyscallScope::Secrets,
-            op,
-        ),
+        "secret.get" | "secret.set" | "secret.cas" | "secret.delete" | "secret.list_keys" => {
+            require_syscall(
+                perms.allows_syscall(SyscallScope::Secrets),
+                ext_id,
+                SyscallScope::Secrets,
+                op,
+            )
+        }
         other => {
             if let Some((namespace, action)) = other.split_once('.')
                 && !action.is_empty()

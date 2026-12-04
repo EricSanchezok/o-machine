@@ -370,6 +370,15 @@ pub trait BlobStore: Send + Sync {
 /// Maximum ASCII length of a [`SecretStore`] key within an extension namespace.
 pub const MAX_SECRET_KEY_LEN: usize = 128;
 
+/// Default maximum number of secrets allowed in a single extension namespace (`256`).
+pub const DEFAULT_MAX_SECRET_KEYS_PER_NAMESPACE: usize = 256;
+
+/// Default maximum UTF-8 byte length of a single secret value (`64 KiB`).
+pub const DEFAULT_MAX_SECRET_VALUE_BYTES: usize = 64 * 1024;
+
+/// Default maximum aggregate plaintext key+value bytes per namespace (`1 MiB`).
+pub const DEFAULT_MAX_SECRET_NAMESPACE_BYTES: usize = 1024 * 1024;
+
 /// Returns `true` when `key` is `1..=128` ASCII `[a-zA-Z0-9_.:-]` characters (safe across host vaults).
 #[inline]
 #[must_use]
@@ -383,8 +392,8 @@ pub fn is_valid_secret_key(key: &str) -> bool {
 
 /// Host-managed isolated credential vault boundary backing the `secrets` Syscall (`secret.*`).
 ///
-/// Secrets are strictly partitioned by extension `namespace` (`1..=30` `[a-z0-9_-]`), stored
-/// outside SQLite/WAL backups (e.g. `0700/0600` host vault files), and deterministically wiped
+/// Secrets are strictly partitioned by extension `namespace` (`1..=30` `[a-z0-9-]`), encrypted
+/// outside SQLite/WAL backups (e.g. `0700/0600` AEAD vault files), and deterministically wiped
 /// via [`SecretStore::clear_namespace`] when an extension is removed.
 #[async_trait]
 pub trait SecretStore: Send + Sync {
@@ -393,6 +402,20 @@ pub trait SecretStore: Send + Sync {
 
     /// Persists or replaces a secret value under `(namespace, key)`.
     async fn set(&self, namespace: &str, key: &str, value: String) -> Result<()>;
+
+    /// Atomically updates or deletes `(namespace, key)` iff the current stored value equals
+    /// `expected` (comparing with constant-time equality when both are `Some`).
+    ///
+    /// - `expected = None, next = Some(v)` creates only when absent.
+    /// - `expected = Some(old), next = Some(new)` atomically rotates a credential.
+    /// - `expected = Some(old), next = None` conditionally deletes the key.
+    async fn compare_and_set(
+        &self,
+        namespace: &str,
+        key: &str,
+        expected: Option<&str>,
+        next: Option<String>,
+    ) -> Result<bool>;
 
     /// Deletes a secret under `(namespace, key)`, returning `true` when one existed.
     async fn delete(&self, namespace: &str, key: &str) -> Result<bool>;

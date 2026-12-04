@@ -22,6 +22,7 @@ pub(super) async fn handle_healthz(State(state): State<ServerState>) -> impl Int
     Json(json!({
         "status": "ok",
         "machine_id": machine_id,
+        "platform": proto::current_platform_target(),
         "active_data_sessions": snap.active_data_sessions,
         "active_extension_sessions": snap.active_extension_sessions,
         "active_bots": snap.active_bots,

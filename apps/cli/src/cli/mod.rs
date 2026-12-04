@@ -13,6 +13,7 @@ pub mod chat;
 pub mod config;
 pub mod events;
 pub mod ext;
+pub mod ext_cache;
 pub mod external;
 pub mod identity;
 pub mod machine;

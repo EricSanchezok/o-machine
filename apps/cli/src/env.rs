@@ -72,7 +72,7 @@ pub const ENV_SPECS: &[EnvVarSpec] = &[
         scope: "connection",
         default_hint: "<paired profile>",
         sensitive: false,
-        description: "Stateless HTTP(S) server endpoint URL (used with OMACHINE_TOKEN)",
+        description: "Stateless HTTP(S) server endpoint URL(s), comma-separated for failover (used with OMACHINE_TOKEN)",
     },
     EnvVarSpec {
         name: OMACHINE_TOKEN,

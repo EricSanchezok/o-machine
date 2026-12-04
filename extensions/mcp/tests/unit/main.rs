@@ -36,7 +36,7 @@ type TestResult = Result<(), Box<dyn Error>>;
 fn extension_manifest_declares_minimal_permissions() -> TestResult {
     let manifest = host::extension::parse_extension_manifest(include_str!("../../extension.toml"))?;
     assert_eq!(manifest.extension.id.as_str(), "mcp");
-    assert_eq!(manifest.runtime.command, "bin/oms-ext-mcp");
+    assert_eq!(manifest.runtime.command.as_deref(), Some("bin/oms-ext-mcp"));
     assert_eq!(manifest.runtime.cli_command.as_deref(), Some("bin/om-mcp"));
     assert!(manifest.runtime.pass_env.is_empty());
     assert_eq!(MCP_STATE_PREFIX, "server:");

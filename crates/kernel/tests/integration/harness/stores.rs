@@ -749,6 +749,42 @@ impl kernel::store::SecretStore for TestSecretStore {
         Ok(())
     }
 
+    async fn compare_and_set(
+        &self,
+        namespace: &str,
+        key: &str,
+        expected: Option<&str>,
+        next: Option<String>,
+    ) -> kernel::Result<bool> {
+        let mut map = self
+            .namespaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = map
+            .get(namespace)
+            .and_then(|ns| ns.get(key))
+            .map(String::as_str);
+        if current != expected {
+            return Ok(false);
+        }
+        match next {
+            Some(val) => {
+                map.entry(namespace.to_owned())
+                    .or_default()
+                    .insert(key.to_owned(), val);
+            }
+            None => {
+                if let Some(ns) = map.get_mut(namespace) {
+                    ns.remove(key);
+                    if ns.is_empty() {
+                        map.remove(namespace);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
     async fn delete(&self, namespace: &str, key: &str) -> kernel::Result<bool> {
         let mut map = self
             .namespaces

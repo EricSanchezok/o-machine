@@ -399,7 +399,12 @@ async fn verify_ephemeral_token_scope_and_connection(
         .secrets()
         .set(Some("probe"), "api_key", "s3cr3t")
         .await?;
-    assert!(daemon.layout().secrets_dir().join("probe.json").is_file());
+    let vault_path = daemon.layout().secrets_dir().join("probe.vault");
+    assert!(vault_path.is_file());
+    assert!(
+        !String::from_utf8_lossy(&fs::read(&vault_path)?).contains("s3cr3t"),
+        "on-disk vault must be encrypted at rest"
+    );
 
     // Isolation & forbidden syscalls: host ext.*, cross-namespace state/secrets, operator ext:* slots.
     admin
@@ -459,14 +464,14 @@ async fn verify_lifecycle_and_wipe(
     let reloaded = admin.extensions().reload("probe").await?;
     assert!(reloaded.pid.is_some());
 
-    // Remove wipes bundle dir, ext:probe:* state, ext:probe:* slots, and secrets/probe.json.
+    // Remove wipes bundle dir, ext:probe:* state, ext:probe:* slots, and secrets/probe.vault.
     let removed = admin.extensions().remove("probe").await?;
     assert!(removed.removed);
     assert_eq!(removed.wiped_state_keys, 1);
     assert_eq!(removed.wiped_slots, 1);
     assert_eq!(removed.wiped_secrets, 1);
     assert!(!daemon.layout().extensions_dir().join("probe").exists());
-    assert!(!daemon.layout().secrets_dir().join("probe.json").exists());
+    assert!(!daemon.layout().secrets_dir().join("probe.vault").exists());
     assert!(admin.extensions().list().await?.is_empty());
     Ok(())
 }
@@ -719,5 +724,142 @@ fn assert_no_temp_extension_dirs(extensions_root: &Path) -> TestResult {
             }
         }
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn server_secret_vault_uses_env_master_key_without_vault_key_file() -> TestResult {
+    use storage::SecretMasterKey;
+
+    let tmp_env = TempDir::new("vault-env-key")?;
+    let dir_env = tmp_env.0.join("srv");
+    fs::create_dir_all(&dir_env)?;
+    let custom_key = SecretMasterKey::generate();
+    let secrets_env = dir_env.join(SECRETS_ENV_FILE_NAME);
+    fs::write(
+        &secrets_env,
+        format!(
+            "OMACHINE_SECRET_MASTER_KEY={}\n",
+            custom_key.to_encoded().as_str()
+        ),
+    )?;
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&secrets_env, fs::Permissions::from_mode(0o600))?;
+    }
+    let mut cfg = DaemonConfig::default();
+    "127.0.0.1:0".clone_into(&mut cfg.server.bind);
+    let daemon_env = ServerDaemon::start(DaemonStartOptions {
+        data_dir: dir_env,
+        config: cfg,
+        oracle_override: Some(Arc::new(DummyOracle)),
+        startup_pairing: StartupPairingPolicy::Always,
+    })
+    .await?;
+    assert!(!daemon_env.layout().vault_key_path().exists());
+    let paired_env = OMachineClient::pair_from_uri(
+        &daemon_env
+            .startup_pairing()
+            .ok_or("missing env pairing")?
+            .uri,
+        PairOptions::for_surface("cli", Some("vault-env".to_owned())),
+    )
+    .await?;
+    paired_env
+        .client
+        .secrets()
+        .set(Some("demo"), "k", "from-env-key")
+        .await?;
+    assert!(
+        paired_env
+            .client
+            .secrets()
+            .compare_and_set(Some("demo"), "k", Some("from-env-key"), Some("rotated-env"))
+            .await?
+    );
+    assert_eq!(
+        paired_env
+            .client
+            .secrets()
+            .get(Some("demo"), "k")
+            .await?
+            .as_deref(),
+        Some("rotated-env")
+    );
+    assert!(
+        daemon_env
+            .layout()
+            .secrets_dir()
+            .join("demo.vault")
+            .is_file()
+    );
+    daemon_env.shutdown().await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn server_secret_vault_key_survives_offline_identity_rotation() -> TestResult {
+    use o_machine_server::{Keystore, ServerLayout};
+
+    let tmp_rot = TempDir::new("vault-rot")?;
+    let dir_rot = tmp_rot.0.join("srv");
+    let layout_rot = ServerLayout::new(&dir_rot);
+    let keystore = Keystore::from_layout(&layout_rot);
+    let (_loaded, recovery_key) = keystore.init(
+        1_700_000_000_000,
+        Some("RotHost".to_owned()),
+        None,
+        vec![],
+        false,
+    )?;
+
+    let mut cfg = DaemonConfig::default();
+    "127.0.0.1:0".clone_into(&mut cfg.server.bind);
+    let daemon1 = ServerDaemon::start(DaemonStartOptions {
+        data_dir: dir_rot.clone(),
+        config: cfg.clone(),
+        oracle_override: Some(Arc::new(DummyOracle)),
+        startup_pairing: StartupPairingPolicy::Always,
+    })
+    .await?;
+    assert!(daemon1.layout().vault_key_path().is_file());
+    let paired1 = OMachineClient::pair_from_uri(
+        &daemon1.startup_pairing().ok_or("missing rot pairing")?.uri,
+        PairOptions::for_surface("cli", Some("vault-rot".to_owned())),
+    )
+    .await?;
+    paired1
+        .client
+        .secrets()
+        .set(Some("mcp"), "oauth", "survives-rotation")
+        .await?;
+    daemon1.shutdown().await?;
+
+    // Rotate signing key offline using RecoveryKey, then reboot server and read back secret!
+    let _rotated = keystore.rotate_offline(&recovery_key, 1_700_000_005_000)?;
+    let daemon2 = ServerDaemon::start(DaemonStartOptions {
+        data_dir: dir_rot,
+        config: cfg,
+        oracle_override: Some(Arc::new(DummyOracle)),
+        startup_pairing: StartupPairingPolicy::Always,
+    })
+    .await?;
+    let paired2 = OMachineClient::pair_from_uri(
+        &daemon2.startup_pairing().ok_or("missing rot2 pairing")?.uri,
+        PairOptions::for_surface("cli", Some("vault-rot2".to_owned())),
+    )
+    .await?;
+    assert_eq!(
+        paired2
+            .client
+            .secrets()
+            .get(Some("mcp"), "oauth")
+            .await?
+            .as_deref(),
+        Some("survives-rotation")
+    );
+    daemon2.shutdown().await?;
     Ok(())
 }

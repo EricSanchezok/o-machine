@@ -2,7 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Pure-RAM reference [`SecretStore`] zeroizing stored credentials on overwrite, deletion, or drop.
+//! Pure-RAM reference [`SecretStore`] zeroizing stored credentials on overwrite, deletion, or drop,
+//! enforcing identical [`SecretStoreQuota`] limits and atomic `compare_and_set` semantics as
+//! `FsSecretStore`.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -15,18 +17,34 @@ use proto::permissions::is_valid_extension_id;
 use zeroize::Zeroizing;
 
 use crate::in_memory::{read_lock, write_lock};
+use crate::secret::{SecretStoreQuota, constant_time_opt_eq};
 
 /// Pure-RAM namespace-isolated [`SecretStore`] with redacted `Debug` and zeroization on drop.
-#[derive(Default)]
 pub struct InMemorySecretStore {
     namespaces: RwLock<BTreeMap<String, BTreeMap<String, Zeroizing<String>>>>,
+    quota: SecretStoreQuota,
+}
+
+impl Default for InMemorySecretStore {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl InMemorySecretStore {
-    /// Creates an empty [`InMemorySecretStore`].
+    /// Creates an empty [`InMemorySecretStore`] with [`SecretStoreQuota::default()`].
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self::with_quota(SecretStoreQuota::default())
+    }
+
+    /// Creates an empty [`InMemorySecretStore`] enforcing an explicit [`SecretStoreQuota`].
+    #[must_use]
+    pub fn with_quota(quota: SecretStoreQuota) -> Self {
+        Self {
+            namespaces: RwLock::new(BTreeMap::new()),
+            quota,
+        }
     }
 }
 
@@ -35,6 +53,7 @@ impl fmt::Debug for InMemorySecretStore {
         let count = read_lock(&self.namespaces).len();
         f.debug_struct("InMemorySecretStore")
             .field("namespaces", &count)
+            .field("quota", &self.quota)
             .finish_non_exhaustive()
     }
 }
@@ -51,11 +70,45 @@ impl SecretStore for InMemorySecretStore {
 
     async fn set(&self, namespace: &str, key: &str, value: String) -> Result<()> {
         validate_ns_and_key(namespace, key)?;
-        write_lock(&self.namespaces)
-            .entry(namespace.to_owned())
-            .or_default()
-            .insert(key.to_owned(), Zeroizing::new(value));
+        let mut guard = write_lock(&self.namespaces);
+        let ns_map = guard.entry(namespace.to_owned()).or_default();
+        check_in_memory_quota(self.quota, namespace, key, &value, ns_map)?;
+        ns_map.insert(key.to_owned(), Zeroizing::new(value));
         Ok(())
+    }
+
+    async fn compare_and_set(
+        &self,
+        namespace: &str,
+        key: &str,
+        expected: Option<&str>,
+        next: Option<String>,
+    ) -> Result<bool> {
+        validate_ns_and_key(namespace, key)?;
+        let mut guard = write_lock(&self.namespaces);
+        let current = guard
+            .get(namespace)
+            .and_then(|ns| ns.get(key))
+            .map(|val| val.as_str());
+        if !constant_time_opt_eq(current, expected) {
+            return Ok(false);
+        }
+        match next {
+            Some(value) => {
+                let ns_map = guard.entry(namespace.to_owned()).or_default();
+                check_in_memory_quota(self.quota, namespace, key, &value, ns_map)?;
+                ns_map.insert(key.to_owned(), Zeroizing::new(value));
+            }
+            None => {
+                if let Some(ns_map) = guard.get_mut(namespace) {
+                    ns_map.remove(key);
+                    if ns_map.is_empty() {
+                        guard.remove(namespace);
+                    }
+                }
+            }
+        }
+        Ok(true)
     }
 
     async fn delete(&self, namespace: &str, key: &str) -> Result<bool> {
@@ -92,6 +145,28 @@ impl SecretStore for InMemorySecretStore {
             .remove(namespace)
             .map_or(0, |ns| ns.len()))
     }
+}
+
+fn check_in_memory_quota(
+    quota: SecretStoreQuota,
+    namespace: &str,
+    key: &str,
+    value: &str,
+    ns_map: &BTreeMap<String, Zeroizing<String>>,
+) -> Result<()> {
+    let total_bytes: usize = ns_map
+        .iter()
+        .map(|(k, v)| k.len().saturating_add(v.len()))
+        .sum();
+    let existing_len = ns_map.get(key).map(|v| v.len());
+    quota.check_upsert(
+        namespace,
+        key,
+        value,
+        ns_map.len(),
+        existing_len,
+        total_bytes,
+    )
 }
 
 fn validate_ns_and_key(namespace: &str, key: &str) -> Result<()> {

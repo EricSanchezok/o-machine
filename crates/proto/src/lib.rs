@@ -38,7 +38,8 @@ pub use event::Priority;
 pub use extension::{
     EXT_CONTROL_NAMESPACE, EXTENSION_MANIFEST_FILE, EXTENSION_MANIFEST_SCHEMA_VERSION,
     ExtensionDetail, ExtensionInstallRequest, ExtensionInstallResult, ExtensionManifest,
-    ExtensionRemoveResult, ExtensionRuntimeState, ExtensionSummary, is_forbidden_pass_env_key,
+    ExtensionRemoveResult, ExtensionRuntimeState, ExtensionRuntimeTarget, ExtensionSummary,
+    current_platform_target, is_forbidden_pass_env_key, is_valid_platform_target,
 };
 pub use id::{BlobId, BotId, ExtensionId, IdError, MACHINE_ID_PREFIX, MachineId, SourceId};
 pub use permissions::{

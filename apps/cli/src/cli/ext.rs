@@ -7,19 +7,20 @@
 
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use clap::{Args, Subcommand};
 use host::extension::{
-    extract_file_from_tar_gz, install_executable_atomic, pack_extension_bundle_tar_gz,
-    read_manifest_with_sha256_from_tar_gz,
+    extract_file_from_tar_gz, pack_extension_bundle_tar_gz, read_manifest_with_sha256_from_tar_gz,
 };
 use host::theme::{is_interactive_tty, success_badge, warning_badge};
-use proto::ExtensionManifest;
 use proto::event::BlobData;
 use proto::extension::ExtensionInstallRequest;
+use proto::{ExtensionId, ExtensionManifest, MachineId, current_platform_target};
 use serde_json::{Value, json};
 
+use crate::cli::ext_cache::{ExtensionCliCache, binding_scope_key};
 use crate::cli::ui::{
     print_extension_detail, print_extension_permissions_card, print_extensions_table, print_json,
 };
@@ -156,6 +157,17 @@ async fn run_install(
     }
 
     let target = ConnectionTarget::resolve(target_opts)?;
+    // Fail fast before uploading potentially large bundle bytes if the remote server's platform
+    // target has no matching `runtime.command` declared in `extension.toml`.
+    if let Ok(health) = target.client.healthz().await
+        && let Some(server_platform) = health.platform.as_deref()
+        && let Err(reason) = manifest.runtime.resolve_server_command(server_platform)
+    {
+        return Err(CliError::InvalidArgument(format!(
+            "extension '{}' bundle does not support target server platform '{server_platform}': {reason}",
+            manifest.extension.id
+        )));
+    }
     let archive_name = format!("{}.tar.gz", manifest.extension.id);
     let receipt = target
         .client
@@ -180,7 +192,13 @@ async fn run_install(
     let cli_installed_path = if args.no_cli {
         None
     } else {
-        maybe_install_companion_cli(target_opts, &manifest, &archive_bytes).await?
+        maybe_install_companion_cli(
+            target_opts,
+            target.machine_id.as_ref(),
+            &manifest,
+            &archive_bytes,
+        )
+        .await?
     };
 
     if json_out {
@@ -240,14 +258,11 @@ async fn run_remove(
 
     let mut cli_removed = false;
     if !keep_cli {
+        let ext_id = ExtensionId::new(id.trim())?;
         let layout = ClientLayout::new(&target_opts.cli_dir);
-        if let Ok(cli_path) = layout.extension_cli_path(id) {
-            match tokio::fs::remove_file(&cli_path).await {
-                Ok(()) => cli_removed = true,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(err) => return Err(CliError::Io(err)),
-            }
-        }
+        let cache = ExtensionCliCache::from_layout(&layout);
+        let scope = binding_scope_key(target.machine_id.as_ref());
+        cli_removed = cache.unbind_and_gc(&scope, &ext_id)?;
     }
 
     if json_out {
@@ -406,24 +421,46 @@ fn confirm_install_permissions(manifest: &ExtensionManifest, json_out: bool) -> 
 
 async fn maybe_install_companion_cli(
     target_opts: &TargetOptions,
+    machine_id: Option<&MachineId>,
     manifest: &ExtensionManifest,
     archive_bytes: &[u8],
 ) -> Result<Option<PathBuf>> {
-    let Some(cli_rel) = manifest.runtime.cli_command.clone() else {
+    let client_platform = current_platform_target();
+    let Some(cli_rel) = manifest
+        .runtime
+        .resolve_cli_command(&client_platform)
+        .map(str::to_owned)
+    else {
         return Ok(None);
     };
     let layout = ClientLayout::new(&target_opts.cli_dir);
-    layout.ensure_directories()?;
-    let dest = layout.extension_cli_path(manifest.extension.id.as_str())?;
+    let cache = ExtensionCliCache::from_layout(&layout);
+    let scope = binding_scope_key(machine_id);
+    let ext_id = manifest.extension.id.clone();
+    let version = manifest.extension.version.clone();
     let archive = archive_bytes.to_vec();
-    let dest_for_write = dest.clone();
-    tokio::task::spawn_blocking(move || -> host::Result<()> {
-        let cli_bytes = extract_file_from_tar_gz(&archive, &cli_rel, MAX_COMPANION_CLI_BYTES)?;
-        install_executable_atomic(&dest_for_write, &cli_bytes)?;
-        Ok(())
+    let now_ms = current_unix_ms();
+    let dest = tokio::task::spawn_blocking(move || -> Result<PathBuf> {
+        let cli_bytes = extract_file_from_tar_gz(&archive, &cli_rel, MAX_COMPANION_CLI_BYTES)
+            .map_err(CliError::Host)?;
+        cache.install(
+            &scope,
+            &ext_id,
+            &version,
+            &client_platform,
+            &cli_bytes,
+            now_ms,
+        )
     })
     .await
-    .map_err(|err| CliError::Config(format!("companion CLI install task failed: {err}")))?
-    .map_err(CliError::Host)?;
+    .map_err(|err| CliError::Config(format!("companion CLI install task failed: {err}")))??;
     Ok(Some(dest))
+}
+
+fn current_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
 }

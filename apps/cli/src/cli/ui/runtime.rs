@@ -469,16 +469,17 @@ pub fn print_extension_detail(detail: &ExtensionDetail) {
             s.epoch.map_or_else(|| "-".to_owned(), |e| e.to_string()),
         ),
         ("Restarts", s.restarts.to_string()),
-        (
-            "Command",
-            format_command_line(&m.runtime.command, &m.runtime.args),
-        ),
+        ("Command", format_runtime_command(&m.runtime)),
     ];
     if let Some(desc) = &m.extension.description {
         rows.push(("Description", desc.clone()));
     }
-    if let Some(cli_cmd) = &m.runtime.cli_command {
-        rows.push(("Companion CLI", format!("om-{} ({cli_cmd})", s.id)));
+    if let Some(cli_summary) = format_runtime_cli(&s.id, &m.runtime) {
+        rows.push(("Companion CLI", cli_summary));
+    }
+    if !m.runtime.targets.is_empty() {
+        let keys: Vec<&str> = m.runtime.targets.keys().map(String::as_str).collect();
+        rows.push(("Targets", keys.join(", ")));
     }
     append_permission_rows(&mut rows, &s.permissions, &m.runtime.pass_env);
     if let Some(err) = &s.last_error {
@@ -510,10 +511,7 @@ pub fn render_extension_permissions_card(manifest: &ExtensionManifest, mode: Col
         ("Extension ID", manifest.extension.id.to_string()),
         ("Version", manifest.extension.version.clone()),
         ("Protocol", manifest.extension.protocol.clone()),
-        (
-            "Command",
-            format_command_line(&manifest.runtime.command, &manifest.runtime.args),
-        ),
+        ("Command", format_runtime_command(&manifest.runtime)),
     ];
     if let Some(name) = &manifest.extension.name {
         rows.push(("Name", name.clone()));
@@ -521,12 +519,19 @@ pub fn render_extension_permissions_card(manifest: &ExtensionManifest, mode: Col
     if let Some(desc) = &manifest.extension.description {
         rows.push(("Description", desc.clone()));
     }
+    if !manifest.runtime.targets.is_empty() {
+        let keys: Vec<&str> = manifest
+            .runtime
+            .targets
+            .keys()
+            .map(String::as_str)
+            .collect();
+        rows.push(("Targets", keys.join(", ")));
+    }
     rows.push((
         "Companion CLI",
-        manifest.runtime.cli_command.as_ref().map_or_else(
-            || "none".to_owned(),
-            |rel| format!("om-{} ({rel})", manifest.extension.id),
-        ),
+        format_runtime_cli(&manifest.extension.id, &manifest.runtime)
+            .unwrap_or_else(|| "none".to_owned()),
     ));
     append_permission_rows(&mut rows, &perms, &manifest.runtime.pass_env);
 
@@ -591,6 +596,41 @@ fn format_ext_inference_guardrails(g: &proto::runtime::ExtensionInferenceGuardra
         parts.push(format!("daily_usd=${usd:.2}"));
     }
     parts.join(" · ")
+}
+
+fn format_runtime_command(runtime: &proto::extension::ExtensionRuntimeSection) -> String {
+    let current = proto::current_platform_target();
+    if let Ok((cmd, args)) = runtime.resolve_server_command(&current) {
+        return format_command_line(cmd, args);
+    }
+    if let Some(cmd) = runtime.command.as_deref() {
+        return format_command_line(cmd, &runtime.args);
+    }
+    runtime
+        .targets
+        .iter()
+        .find_map(|(platform, t)| {
+            t.command.as_deref().map(|cmd| {
+                let args = t.args.as_deref().unwrap_or(runtime.args.as_slice());
+                format!("{} [{platform}]", format_command_line(cmd, args))
+            })
+        })
+        .unwrap_or_else(|| "-".to_owned())
+}
+
+fn format_runtime_cli(
+    id: &proto::ExtensionId,
+    runtime: &proto::extension::ExtensionRuntimeSection,
+) -> Option<String> {
+    let current = proto::current_platform_target();
+    if let Some(rel) = runtime.resolve_cli_command(&current) {
+        return Some(format!("om-{id} ({rel})"));
+    }
+    runtime.targets.iter().find_map(|(platform, t)| {
+        t.cli_command
+            .as_deref()
+            .map(|rel| format!("om-{id} ({rel}) [{platform}]"))
+    })
 }
 
 fn format_command_line(command: &str, args: &[String]) -> String {

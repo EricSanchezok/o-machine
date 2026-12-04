@@ -263,6 +263,45 @@ async fn secret_store_conformance() -> TestResult {
     );
     assert!(secrets.delete("mcp", "api_key").await?);
     assert!(!secrets.delete("mcp", "api_key").await?);
+    // Atomic compare_and_set create, rotate, mismatch, and conditional delete.
+    assert!(
+        secrets
+            .compare_and_set("mcp", "cas_key", None, Some("v1".to_owned()))
+            .await?
+    );
+    assert!(
+        !secrets
+            .compare_and_set("mcp", "cas_key", None, Some("v2".to_owned()))
+            .await?
+    );
+    assert!(
+        secrets
+            .compare_and_set("mcp", "cas_key", Some("v1"), Some("v2".to_owned()))
+            .await?
+    );
+    assert_eq!(secrets.get("mcp", "cas_key").await?.as_deref(), Some("v2"));
+    assert!(
+        secrets
+            .compare_and_set("mcp", "cas_key", Some("v2"), None)
+            .await?
+    );
+    assert!(secrets.get("mcp", "cas_key").await?.is_none());
+
+    // Quota enforcement matches FsSecretStore.
+    let bounded = storage::in_memory::InMemorySecretStore::with_quota(storage::SecretStoreQuota {
+        max_keys_per_namespace: 1,
+        max_value_bytes: 8,
+        max_namespace_bytes: 16,
+    });
+    assert!(
+        bounded
+            .set("mcp", "k1", "123456789".to_owned())
+            .await
+            .is_err()
+    );
+    bounded.set("mcp", "k1", "12345678".to_owned()).await?;
+    assert!(bounded.set("mcp", "k2", "x".to_owned()).await.is_err());
+
     assert_eq!(secrets.clear_namespace("mcp").await?, 1);
     assert!(secrets.list_keys("mcp").await?.is_empty());
     // Clearing `mcp` must never touch `memory`.

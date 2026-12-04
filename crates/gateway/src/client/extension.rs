@@ -184,16 +184,31 @@ impl ExtensionConnection {
         endpoints: Arc<EndpointPool>,
         registration: ExtensionRegistration,
     ) -> Result<Self> {
-        let active = endpoints.active_endpoint();
+        let active = endpoints
+            .ensure_verified_active(config.expected_machine_id.as_ref(), config.connect_timeout)
+            .await?;
         let mut ws = match ClientWsSession::connect(&config, &active, PATH_EXTENSION).await {
             Ok(ws) => ws,
-            Err(err) if err.is_retryable() && endpoints.len() > 1 => {
-                let best = endpoints
-                    .probe_and_select(config.expected_machine_id.as_ref(), config.connect_timeout)
-                    .await?;
-                ClientWsSession::connect(&config, &best, PATH_EXTENSION).await?
+            Err(err) => {
+                let is_identity_err = matches!(
+                    err,
+                    GatewayError::IdentityMismatch { .. } | GatewayError::IdentityVerification(_)
+                );
+                if is_identity_err {
+                    endpoints.invalidate_verified();
+                }
+                if endpoints.len() > 1 && (is_identity_err || err.is_retryable()) {
+                    let best = endpoints
+                        .probe_and_select(
+                            config.expected_machine_id.as_ref(),
+                            config.connect_timeout,
+                        )
+                        .await?;
+                    ClientWsSession::connect(&config, &best, PATH_EXTENSION).await?
+                } else {
+                    return Err(err);
+                }
             }
-            Err(err) => return Err(err),
         };
         ws.send(&ExtensionClientFrame::Register(registration))
             .await?;
@@ -360,6 +375,9 @@ async fn run_extension_reconnect_loop(
     let mut ever_connected = false;
 
     while !shutdown.is_cancelled() {
+        if ever_connected {
+            endpoints.invalidate_verified();
+        }
         let Some(conn_res) = Box::pin(shutdown.run_until_cancelled(connect_and_prepare(
             &config,
             &endpoints,

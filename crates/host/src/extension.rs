@@ -23,7 +23,7 @@ mod bundle_io {
     use flate2::Compression;
     use flate2::read::GzDecoder;
     use flate2::write::GzEncoder;
-    use proto::{EXTENSION_MANIFEST_FILE, ExtensionManifest};
+    use proto::{EXTENSION_MANIFEST_FILE, ExtensionManifest, current_platform_target};
     use sha2::{Digest as _, Sha256};
 
     use crate::error::{HostError, Result};
@@ -98,25 +98,18 @@ mod bundle_io {
         Ok((manifest, sha256_hex(&raw_bytes)))
     }
 
-    /// Packages a local extension bundle directory (containing `extension.toml` and its relative
-    /// `runtime.command` / optional `runtime.cli_command`) into a compressed `.tar.gz` archive.
+    /// Packages a local extension bundle directory (containing `extension.toml` and every declared
+    /// `runtime.command` / `runtime.cli_command` across top-level and `runtime.targets`) into a
+    /// compressed `.tar.gz` archive.
     pub fn pack_extension_bundle_tar_gz(src_dir: &Path) -> Result<(ExtensionManifest, Vec<u8>)> {
         let manifest = load_extension_manifest_from_dir(src_dir)?;
-        let cmd_path = src_dir.join(&manifest.runtime.command);
-        if !cmd_path.is_file() {
-            return Err(HostError::Serialization(format!(
-                "runtime.command '{}' does not exist inside bundle '{}'",
-                manifest.runtime.command,
-                src_dir.display()
-            )));
-        }
-        if let Some(cli_cmd) = &manifest.runtime.cli_command
-            && !src_dir.join(cli_cmd).is_file()
-        {
-            return Err(HostError::Serialization(format!(
-                "runtime.cli_command '{cli_cmd}' does not exist inside bundle '{}'",
-                src_dir.display()
-            )));
+        for (field, rel_path) in manifest.runtime.declared_bundle_paths() {
+            if !src_dir.join(rel_path).is_file() {
+                return Err(HostError::Serialization(format!(
+                    "{field} '{rel_path}' does not exist inside bundle '{}'",
+                    src_dir.display()
+                )));
+            }
         }
 
         let encoder = GzEncoder::new(Vec::new(), Compression::default());
@@ -356,11 +349,15 @@ mod bundle_io {
         }
 
         let (manifest, manifest_sha256) = load_extension_manifest_with_sha256_from_dir(dest_dir)?;
-        let cmd_path = dest_dir.join(&manifest.runtime.command);
+        let platform = current_platform_target();
+        let (cmd_rel, _) = manifest
+            .runtime
+            .resolve_server_command(&platform)
+            .map_err(HostError::Serialization)?;
+        let cmd_path = dest_dir.join(cmd_rel);
         if !cmd_path.is_file() {
             return Err(HostError::Serialization(format!(
-                "extracted bundle is missing runtime.command '{}'",
-                manifest.runtime.command
+                "extracted bundle is missing server command '{cmd_rel}' for platform '{platform}'"
             )));
         }
         #[cfg(unix)]
@@ -454,7 +451,8 @@ pub const OMACHINE_EXT_WORKSPACE_DIR: &str = "OMACHINE_EXT_WORKSPACE_DIR";
 
 // ── External CLI Subcommand Environment Variables (om -> om-<name>) ──────────
 
-/// Active resolved O-Machine server HTTP(S) endpoint URL injected into `om-<name>`.
+/// Active O-Machine server HTTP(S) endpoint URL (or comma-separated ordered failover endpoint list)
+/// injected into `om-<name>`.
 pub const OMACHINE_CLI_ENV_ENDPOINT: &str = "OMACHINE_ENDPOINT";
 /// Active resolved bearer token injected into `om-<name>`.
 pub const OMACHINE_CLI_ENV_TOKEN: &str = "OMACHINE_TOKEN";

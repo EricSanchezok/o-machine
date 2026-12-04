@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! `secret.{get,set,delete,list_keys}` host `SecretStore` Syscall handlers.
+//! `secret.{get,set,cas,delete,list_keys}` host `SecretStore` Syscall handlers.
 
 use proto::Value;
 use proto::permissions::is_valid_extension_id;
@@ -40,6 +40,15 @@ pub(super) async fn dispatch(
                 })?;
             store.set(&namespace, key, value.to_owned()).await?;
             Ok(json!({ "namespace": namespace, "key": key, "stored": true }))
+        }
+        "secret.cas" => {
+            let key = require_secret_key(payload)?;
+            let expected = parse_nullable_secret_field(payload, "expected", true)?;
+            let next = parse_nullable_secret_field(payload, "value", false)?.map(str::to_owned);
+            let swapped = store
+                .compare_and_set(&namespace, key, expected, next)
+                .await?;
+            Ok(json!({ "namespace": namespace, "key": key, "swapped": swapped }))
         }
         "secret.delete" => {
             let key = require_secret_key(payload)?;
@@ -95,4 +104,21 @@ fn require_secret_key(payload: &Value) -> Result<&str> {
         )));
     }
     Ok(key)
+}
+
+fn parse_nullable_secret_field<'a>(
+    payload: &'a Value,
+    field: &str,
+    required: bool,
+) -> Result<Option<&'a str>> {
+    match payload.get(field) {
+        None if required => Err(KernelError::InvalidArgument(format!(
+            "missing field '{field}' (must be string or null)"
+        ))),
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(KernelError::InvalidArgument(format!(
+            "field '{field}' must be string or null"
+        ))),
+    }
 }

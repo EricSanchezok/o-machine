@@ -17,7 +17,7 @@ use host::extension::{
 };
 use host::fs::{ensure_secure_dir, write_bytes_atomic, write_json_atomic};
 use proto::permissions::is_valid_extension_id;
-use proto::{EXTENSION_MANIFEST_FILE, ExtensionId, ExtensionManifest};
+use proto::{EXTENSION_MANIFEST_FILE, ExtensionId, ExtensionManifest, current_platform_target};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
@@ -49,10 +49,12 @@ pub(crate) struct InstalledExtension {
 }
 
 impl InstalledExtension {
-    /// Absolute path to the bundle's server-side runtime executable.
-    #[must_use]
-    pub(crate) fn command_path(&self) -> PathBuf {
-        self.bundle_dir.join(&self.manifest.runtime.command)
+    /// Resolves the absolute server executable path and positional arguments for this host's
+    /// `<os>-<arch>` platform target.
+    pub(crate) fn resolve_launch(&self) -> std::result::Result<(PathBuf, Vec<String>), String> {
+        let platform = current_platform_target();
+        let (cmd_rel, args) = self.manifest.runtime.resolve_server_command(&platform)?;
+        Ok((self.bundle_dir.join(cmd_rel), args.to_vec()))
     }
 }
 

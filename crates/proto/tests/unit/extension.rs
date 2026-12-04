@@ -12,7 +12,8 @@ use proto::event::{Event, EventKind, EventStream, Part, Priority, Source};
 use proto::extension::{
     EXTENSION_MANIFEST_SCHEMA_VERSION, ExtensionDetail, ExtensionInstallResult, ExtensionManifest,
     ExtensionMetaSection, ExtensionPermissionsSection, ExtensionRemoveResult,
-    ExtensionRuntimeSection, ExtensionRuntimeState, ExtensionSummary, is_forbidden_pass_env_key,
+    ExtensionRuntimeSection, ExtensionRuntimeState, ExtensionRuntimeTarget, ExtensionSummary,
+    current_platform_target, is_forbidden_pass_env_key, is_valid_platform_target,
 };
 use proto::hook::{
     AfterCapabilityOutput, AfterCapabilityPayload, BeforeCapabilityPayload,
@@ -246,9 +247,10 @@ fn sample_mcp_manifest() -> ExtensionManifest {
             protocol: proto::wire::EXTENSION_PROTOCOL_VERSION.to_owned(),
         },
         runtime: ExtensionRuntimeSection {
-            command: "bin/oms-ext-mcp".to_owned(),
+            command: Some("bin/oms-ext-mcp".to_owned()),
             args: vec!["--stdio".to_owned()],
             cli_command: Some("bin/om-mcp".to_owned()),
+            targets: std::collections::BTreeMap::new(),
             pass_env: vec!["CUSTOM_CA_BUNDLE".to_owned()],
         },
         permissions: ExtensionPermissionsSection {
@@ -283,8 +285,12 @@ fn extension_manifest_validates_strict_boundaries_and_maps_permissions() -> Test
     assert!(bad.validate().is_err());
 
     let mut bad = valid.clone();
-    bad.runtime.command = "../escape".to_owned();
+    bad.runtime.command = Some("../escape".to_owned());
     assert!(bad.validate().is_err());
+
+    let mut bad_empty = valid.clone();
+    bad_empty.runtime.command = None;
+    assert!(bad_empty.validate().is_err());
 
     let mut bad = valid.clone();
     bad.runtime.cli_command = Some("/usr/bin/sh".to_owned());
@@ -494,5 +500,80 @@ fn observe_channel_routing_and_inference_policy_contracts() -> TestResult {
         ..RuntimeConfigPatch::default()
     });
     assert_eq!(patch.extension_inference, Some(guardrails));
+    Ok(())
+}
+
+#[test]
+fn multi_arch_runtime_targets_resolve_and_validate() -> TestResult {
+    use std::collections::BTreeMap;
+
+    assert!(is_valid_platform_target(&current_platform_target()));
+    assert!(is_valid_platform_target("linux-x86_64"));
+    assert!(is_valid_platform_target("macos-aarch64"));
+    assert!(is_valid_platform_target("windows-x86_64"));
+    assert!(!is_valid_platform_target("Linux-x86_64"));
+    assert!(!is_valid_platform_target("linux"));
+    assert!(!is_valid_platform_target("linux-x86_64-gnu"));
+    assert!(!is_valid_platform_target("../linux-x86_64"));
+
+    let mut manifest = sample_mcp_manifest();
+    manifest.runtime.command = None;
+    manifest.runtime.cli_command = None;
+    manifest.runtime.targets = BTreeMap::from([
+        (
+            "linux-x86_64".to_owned(),
+            ExtensionRuntimeTarget {
+                command: Some("bin/linux-x86_64/oms-ext-mcp".to_owned()),
+                args: Some(vec!["--linux".to_owned()]),
+                cli_command: Some("bin/linux-x86_64/om-mcp".to_owned()),
+            },
+        ),
+        (
+            "macos-aarch64".to_owned(),
+            ExtensionRuntimeTarget {
+                command: None,
+                args: None,
+                cli_command: Some("bin/macos-aarch64/om-mcp".to_owned()),
+            },
+        ),
+    ]);
+    manifest.validate().map_err(std::io::Error::other)?;
+
+    assert_eq!(
+        manifest.runtime.resolve_server_command("linux-x86_64"),
+        Ok(("bin/linux-x86_64/oms-ext-mcp", &["--linux".to_owned()][..]))
+    );
+    assert!(
+        manifest
+            .runtime
+            .resolve_server_command("macos-aarch64")
+            .is_err()
+    );
+    assert_eq!(
+        manifest.runtime.resolve_cli_command("macos-aarch64"),
+        Some("bin/macos-aarch64/om-mcp")
+    );
+    assert_eq!(manifest.runtime.resolve_cli_command("windows-x86_64"), None);
+    assert_eq!(manifest.runtime.declared_bundle_paths().len(), 3);
+
+    // Reject target entry with neither command nor cli_command.
+    let mut bad = manifest.clone();
+    bad.runtime.targets.insert(
+        "windows-x86_64".to_owned(),
+        ExtensionRuntimeTarget::default(),
+    );
+    assert!(bad.validate().is_err());
+
+    // Reject invalid target key.
+    let mut bad_key = manifest;
+    bad_key.runtime.targets.insert(
+        "BAD_KEY".to_owned(),
+        ExtensionRuntimeTarget {
+            command: Some("bin/x".to_owned()),
+            args: None,
+            cli_command: None,
+        },
+    );
+    assert!(bad_key.validate().is_err());
     Ok(())
 }

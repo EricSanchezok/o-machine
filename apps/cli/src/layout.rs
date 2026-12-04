@@ -10,7 +10,8 @@
 //! ├── tokens/               (0700)
 //! │   └── <name>.token      (0600) Per-machine bearer secret
 //! ├── extensions/           (0700)
-//! │   └── om-<id>           (0700) Installed companion CLI helpers for hot-pluggable extensions
+//! │   ├── cache/            (0700) Content-addressed `<id>/<version>/<sha256>/om-<id>` binaries
+//! │   └── bindings.toml     Per-machine companion CLI version/SHA-256 bindings
 //! └── history.txt           (0600) Persistent interactive chat REPL history
 //! ```
 
@@ -25,8 +26,12 @@ use crate::error::{CliError, Result};
 pub const MACHINES_CONFIG_FILE: &str = "machines.toml";
 /// Subdirectory holding strict `0600` per-machine bearer token files.
 pub const TOKENS_DIR_NAME: &str = "tokens";
-/// Subdirectory holding installed companion extension CLI binaries (`om-<id>`).
+/// Subdirectory holding installed companion extension CLI cache and bindings (`extensions/`).
 pub const EXTENSIONS_DIR_NAME: &str = "extensions";
+/// Subdirectory under `extensions/` holding immutable `<id>/<version>/<sha256>/` binaries.
+pub const EXTENSIONS_CACHE_DIR_NAME: &str = "cache";
+/// Filename of the per-machine companion CLI binding registry (`extensions/bindings.toml`).
+pub const EXTENSION_BINDINGS_FILE_NAME: &str = "bindings.toml";
 /// Filename of the persistent interactive `chat` REPL line history.
 pub const HISTORY_FILE_NAME: &str = "history.txt";
 
@@ -104,17 +109,42 @@ impl ClientLayout {
         Ok(self.tokens.join(format!("{clean}.token")))
     }
 
-    /// Directory storing installed companion extension CLI binaries (`<root_dir>/extensions`).
+    /// Directory storing installed companion extension CLI cache and bindings (`<root_dir>/extensions`).
     #[inline]
     #[must_use]
     pub fn extensions_dir(&self) -> &Path {
         &self.extensions
     }
 
-    /// Validates `extension_id` and returns `<root_dir>/extensions/om-<id>` (`.exe` on Windows).
-    pub fn extension_cli_path(&self, extension_id: &str) -> Result<PathBuf> {
+    /// Directory storing immutable content-addressed companion CLI binaries (`<root_dir>/extensions/cache`).
+    #[must_use]
+    pub fn extension_cache_dir(&self) -> PathBuf {
+        self.extensions.join(EXTENSIONS_CACHE_DIR_NAME)
+    }
+
+    /// Path to the per-machine companion CLI binding file (`<root_dir>/extensions/bindings.toml`).
+    #[must_use]
+    pub fn extension_bindings_path(&self) -> PathBuf {
+        self.extensions.join(EXTENSION_BINDINGS_FILE_NAME)
+    }
+
+    /// Validates `(extension_id, version, sha256)` and returns the immutable cached binary path
+    /// `<root_dir>/extensions/cache/<id>/<version>/<sha256>/om-<id>[.exe]`.
+    pub fn extension_cache_cli_path(
+        &self,
+        extension_id: &str,
+        version: &str,
+        sha256: &str,
+    ) -> Result<PathBuf> {
         let id = ExtensionId::new(extension_id.trim())?;
-        Ok(self.extensions.join(companion_cli_filename(id.as_str())))
+        let ver = validate_cache_version_segment(version)?;
+        let digest = validate_cache_sha256(sha256)?;
+        Ok(self
+            .extension_cache_dir()
+            .join(id.as_str())
+            .join(ver)
+            .join(digest)
+            .join(companion_cli_filename(id.as_str())))
     }
 
     /// Path to the persistent interactive `chat` REPL history file (`<root_dir>/history.txt`).
@@ -123,14 +153,46 @@ impl ClientLayout {
         self.root.join(HISTORY_FILE_NAME)
     }
 
-    /// Ensures `<root_dir>`, `<root_dir>/tokens`, and `<root_dir>/extensions` exist with strict
-    /// `0700` Unix permissions.
+    /// Ensures `<root_dir>`, `<root_dir>/tokens`, `<root_dir>/extensions`, and
+    /// `<root_dir>/extensions/cache` exist with strict `0700` Unix permissions.
     pub fn ensure_directories(&self) -> Result<()> {
         ensure_secure_dir(&self.root)?;
         ensure_secure_dir(&self.tokens)?;
         ensure_secure_dir(&self.extensions)?;
+        ensure_secure_dir(&self.extension_cache_dir())?;
         Ok(())
     }
+}
+
+fn validate_cache_version_segment(raw: &str) -> Result<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || trimmed == "."
+        || trimmed == ".."
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
+    {
+        return Err(CliError::InvalidArgument(format!(
+            "invalid extension cache version segment '{raw}'"
+        )));
+    }
+    Ok(trimmed)
+}
+
+fn validate_cache_sha256(raw: &str) -> Result<&str> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 64
+        || !trimmed
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(CliError::InvalidArgument(format!(
+            "invalid extension cache sha256 digest '{raw}' (expected 64 lowercase hex chars)"
+        )));
+    }
+    Ok(trimmed)
 }
 
 /// Returns the platform-appropriate companion CLI filename (`om-<id>` or `om-<id>.exe`).

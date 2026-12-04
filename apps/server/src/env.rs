@@ -71,6 +71,9 @@ pub const OMACHINE_UTILITY_MODEL: &str = "OMACHINE_UTILITY_MODEL";
 pub const OMACHINE_DISCOVER_FROM_ENV: &str = "OMACHINE_DISCOVER_FROM_ENV";
 /// Offline `om-rec-...` Recovery Key consumed by `identity rotate-key`.
 pub const OMACHINE_RECOVERY_KEY: &str = "OMACHINE_RECOVERY_KEY";
+/// Optional external `om-vk-...` 256-bit master key for encrypting `FsSecretStore` vaults without
+/// persisting `identity/vault.key` on disk.
+pub const OMACHINE_SECRET_MASTER_KEY: &str = "OMACHINE_SECRET_MASTER_KEY";
 
 /// Complete, self-documenting registry of every environment variable read by `o-machine-server`.
 pub const ENV_SPECS: &[EnvVarSpec] = &[
@@ -164,6 +167,13 @@ pub const ENV_SPECS: &[EnvVarSpec] = &[
         default_hint: "<default_model>",
         sensitive: false,
         description: "Lightweight utility model route/ID (empty clears override)",
+    },
+    EnvVarSpec {
+        name: OMACHINE_SECRET_MASTER_KEY,
+        scope: "host",
+        default_hint: "<data-dir>/identity/vault.key",
+        sensitive: true,
+        description: "Optional om-vk-... 256-bit master key encrypting FsSecretStore vaults at rest",
     },
     EnvVarSpec {
         name: OMACHINE_DISCOVER_FROM_ENV,

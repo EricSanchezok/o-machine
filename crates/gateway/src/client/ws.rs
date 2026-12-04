@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
+use proto::MachineId;
 use proto::cancel::CancelToken;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -23,7 +24,7 @@ use tokio_tungstenite::{connect_async_with_config, tungstenite};
 use super::ClientConfig;
 use crate::codec::{CodecKind, WirePayload};
 use crate::error::{GatewayError, Result};
-use crate::protocol::{BEARER_SUBPROTOCOL_PREFIX, build_ws_url};
+use crate::protocol::{BEARER_SUBPROTOCOL_PREFIX, HEADER_MACHINE_ID, build_ws_url};
 
 pub(super) struct ClientWsSender<Out> {
     outbound_tx: mpsc::Sender<ClientOutCmd>,
@@ -93,6 +94,29 @@ where
                     )));
                 }
             };
+
+        if let Some(expected) = config.expected_machine_id.as_ref() {
+            let Some(raw_mid) = resp
+                .headers()
+                .get(HEADER_MACHINE_ID)
+                .and_then(|v| v.to_str().ok())
+            else {
+                return Err(GatewayError::IdentityVerification(format!(
+                    "WebSocket upgrade response missing '{HEADER_MACHINE_ID}' header (expected '{expected}')"
+                )));
+            };
+            let actual = MachineId::new(raw_mid).map_err(|err| {
+                GatewayError::IdentityVerification(format!(
+                    "WebSocket upgrade returned invalid '{HEADER_MACHINE_ID}' header '{raw_mid}': {err}"
+                ))
+            })?;
+            if &actual != expected {
+                return Err(GatewayError::IdentityMismatch {
+                    expected: expected.to_string(),
+                    actual: actual.to_string(),
+                });
+            }
+        }
 
         let negotiated_codec = resp
             .headers()

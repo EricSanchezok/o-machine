@@ -22,7 +22,7 @@ use kernel::{Clock, Kernel, KernelError, StoreErrorKind, SystemClock};
 use proto::identity::{IdentityLog, SignedIdentityProfile};
 use proto::pairing::{PairingTicket, PairingTicketSummary};
 use proto::{EXT_CONTROL_NAMESPACE, MachineId};
-use storage::{FsSecretStore, StorageBundle};
+use storage::{FsSecretStore, SecretMasterKey, StorageBundle};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
@@ -31,6 +31,7 @@ use crate::assembly::{
     PreflightReport, assemble_oracle, assemble_storage, preflight_for_custom_oracle,
 };
 use crate::config::DaemonConfig;
+use crate::env::{OMACHINE_SECRET_MASTER_KEY, SecretEnvOverlay};
 use crate::error::{Result, ServerError};
 use crate::extensions::{ExtensionHost, ExtensionHostConfig};
 use crate::keystore::Keystore;
@@ -127,7 +128,8 @@ impl ServerDaemon {
         let outcome = keystore.load_or_init(clock.now_ms(), advertised.clone())?;
 
         let (oracle_impl, preflight) = resolve_oracle(&opts.config, &layout, opts.oracle_override)?;
-        let secret_store = Arc::new(FsSecretStore::open(layout.secrets_dir())?);
+        let master_key = resolve_secret_master_key(&layout)?;
+        let secret_store = Arc::new(FsSecretStore::open(layout.secrets_dir(), master_key)?);
         let storage = assemble_storage(&opts.config.storage, &layout, Arc::clone(&clock))
             .await?
             .with_secrets(secret_store);
@@ -409,6 +411,18 @@ fn resolve_loopback_endpoint(addr: SocketAddr) -> String {
         SocketAddr::V6(v6) => format!("http://[{}]:{}", v6.ip(), v6.port()),
         SocketAddr::V4(v4) => format!("http://{v4}"),
     }
+}
+
+fn resolve_secret_master_key(layout: &ServerLayout) -> Result<SecretMasterKey> {
+    let overlay = SecretEnvOverlay::load(&layout.secrets_env_path())?;
+    if let Some(raw) = overlay.get(OMACHINE_SECRET_MASTER_KEY) {
+        return SecretMasterKey::parse_encoded(&raw).map_err(|err| {
+            ServerError::Config(format!("invalid {OMACHINE_SECRET_MASTER_KEY}: {err}"))
+        });
+    }
+    Ok(SecretMasterKey::load_or_init_file(
+        &layout.vault_key_path(),
+    )?)
 }
 
 fn resolve_oracle(

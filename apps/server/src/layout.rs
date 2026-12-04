@@ -15,8 +15,10 @@ use host::fs::{ensure_secure_dir, normalize_lexical};
 use crate::config::{CONFIG_FILE_NAME, DaemonConfig};
 use crate::error::{Result, ServerError};
 
-/// Subdirectory holding the `0600 signing.key`, `identity_log.json`, and `identity_profile.json`.
+/// Subdirectory holding the `0600 signing.key`, `0600 vault.key`, `identity_log.json`, and `identity_profile.json`.
 pub const IDENTITY_DIR_NAME: &str = "identity";
+/// Independent `0600` 256-bit master encryption key file protecting `FsSecretStore` vaults.
+pub const VAULT_KEY_FILE_NAME: &str = "vault.key";
 /// Subdirectory holding persistent storage driver files (`o-machine.db`, `blobs/`, and `oms.lock`).
 pub const STORAGE_DIR_NAME: &str = "data";
 /// Canonical SQLite WAL database filename inside `<root_dir>/data/`.
@@ -152,6 +154,12 @@ impl ServerLayout {
     #[must_use]
     pub fn identity_dir(&self) -> &Path {
         &self.identity
+    }
+
+    /// Independent `0600` 256-bit master key file protecting `FsSecretStore` (`<root_dir>/identity/vault.key`).
+    #[must_use]
+    pub fn vault_key_path(&self) -> PathBuf {
+        self.identity.join(VAULT_KEY_FILE_NAME)
     }
 
     /// Persistence backend storage directory (`<root_dir>/data`).

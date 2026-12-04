@@ -5,7 +5,7 @@
 //! Declarative out-of-process extension manifest (`extension.toml`), validation, and `ext.*`
 //! Control Plane runtime contracts shared across `host`, `gateway`, `oms`, and `om`.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -79,6 +79,33 @@ pub fn is_forbidden_pass_env_key(key: &str) -> bool {
             .any(|suffix| upper.ends_with(suffix))
 }
 
+/// Canonical `<os>-<arch>` target key for the currently running binary
+/// (e.g. `"macos-aarch64"`, `"linux-x86_64"`, `"windows-x86_64"`).
+#[must_use]
+pub fn current_platform_target() -> String {
+    format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// Validates a canonical `<os>-<arch>` key used in `[runtime.targets.<platform>]`.
+#[must_use]
+pub fn is_valid_platform_target(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > 48 || raw.trim() != raw {
+        return false;
+    }
+    let Some((os, arch)) = raw.split_once('-') else {
+        return false;
+    };
+    !os.is_empty()
+        && !arch.is_empty()
+        && !arch.contains('-')
+        && os
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && arch
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
 /// Declarative manifest parsed from `extension.toml` describing an out-of-process extension's
 /// identity, executable entrypoints, and strict least-privilege Upcall/Syscall boundaries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,21 +150,100 @@ fn default_extension_protocol() -> String {
     EXTENSION_PROTOCOL_VERSION.to_owned()
 }
 
-/// `[runtime]` execution section of `extension.toml`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Platform-specific binary override declared under `[runtime.targets.<os>-<arch>]`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ExtensionRuntimeSection {
-    /// Relative path inside the installed extension bundle to the server-side executable (e.g. `"bin/oms-ext-mcp"`).
-    pub command: String,
-    /// Optional fixed positional arguments passed to `command`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub args: Vec<String>,
-    /// Optional relative path inside the bundle to a client-side `om-<id>` companion CLI binary.
+pub struct ExtensionRuntimeTarget {
+    /// Relative path inside the bundle to the server-side executable for this platform.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Optional platform-specific positional arguments overriding `runtime.args`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
+    /// Relative path inside the bundle to the client-side `om-<id>` companion CLI for this platform.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cli_command: Option<String>,
+}
+
+/// `[runtime]` execution section of `extension.toml`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtensionRuntimeSection {
+    /// Optional default platform-agnostic server-side executable (e.g. `"bin/oms-ext-mcp"`).
+    /// May be omitted when `targets` provides platform-specific server executables.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Default fixed positional arguments passed to the server-side executable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Optional default platform-agnostic client-side `om-<id>` companion CLI binary path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_command: Option<String>,
+    /// Platform-specific binary overrides keyed by canonical `<os>-<arch>` (e.g. `"linux-x86_64"`,
+    /// `"macos-aarch64"`, `"windows-x86_64"`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub targets: BTreeMap<String, ExtensionRuntimeTarget>,
     /// Optional explicit non-secret host environment variable names forwarded beyond the safe OS baseline.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pass_env: Vec<String>,
+}
+
+impl ExtensionRuntimeSection {
+    /// Resolves the server-side `(command, args)` pair for `platform` (`<os>-<arch>`), preferring
+    /// `targets[platform]` and falling back to top-level `command` / `args`.
+    pub fn resolve_server_command(&self, platform: &str) -> Result<(&str, &[String]), String> {
+        if let Some(target) = self.targets.get(platform)
+            && let Some(cmd) = target.command.as_deref()
+        {
+            let args = target.args.as_deref().unwrap_or(self.args.as_slice());
+            return Ok((cmd, args));
+        }
+        if let Some(cmd) = self.command.as_deref() {
+            return Ok((cmd, self.args.as_slice()));
+        }
+        let available: Vec<&str> = self
+            .targets
+            .iter()
+            .filter(|(_, t)| t.command.is_some())
+            .map(|(k, _)| k.as_str())
+            .collect();
+        Err(format!(
+            "no server runtime.command available for platform '{platform}' (available targets: [{}])",
+            available.join(", ")
+        ))
+    }
+
+    /// Resolves the client-side companion CLI relative path for `platform` (`<os>-<arch>`),
+    /// preferring `targets[platform].cli_command` and falling back to top-level `cli_command`.
+    #[must_use]
+    pub fn resolve_cli_command(&self, platform: &str) -> Option<&str> {
+        self.targets
+            .get(platform)
+            .and_then(|t| t.cli_command.as_deref())
+            .or(self.cli_command.as_deref())
+    }
+
+    /// Enumerates every `(field_label, bundle_relative_path)` declared across top-level fields and
+    /// all `[runtime.targets.<platform>]` entries for bundle packaging and validation.
+    #[must_use]
+    pub fn declared_bundle_paths(&self) -> Vec<(String, &str)> {
+        let mut out = Vec::new();
+        if let Some(cmd) = self.command.as_deref() {
+            out.push(("runtime.command".to_owned(), cmd));
+        }
+        if let Some(cli) = self.cli_command.as_deref() {
+            out.push(("runtime.cli_command".to_owned(), cli));
+        }
+        for (platform, target) in &self.targets {
+            if let Some(cmd) = target.command.as_deref() {
+                out.push((format!("runtime.targets.{platform}.command"), cmd));
+            }
+            if let Some(cli) = target.cli_command.as_deref() {
+                out.push((format!("runtime.targets.{platform}.cli_command"), cli));
+            }
+        }
+        out
+    }
 }
 
 /// Declarative `[permissions]` section of `extension.toml` listing granted Upcalls, Syscalls,
@@ -182,11 +288,7 @@ impl ExtensionManifest {
                 self.extension.protocol
             ));
         }
-        validate_bundle_rel_path("runtime.command", &self.runtime.command)?;
-        if let Some(cli_cmd) = &self.runtime.cli_command {
-            validate_bundle_rel_path("runtime.cli_command", cli_cmd)?;
-        }
-        validate_pass_env(&self.runtime.pass_env)?;
+        validate_runtime(&self.runtime)?;
         validate_permissions(&self.extension.id, &self.permissions)?;
         Ok(())
     }
@@ -203,6 +305,44 @@ impl ExtensionManifest {
             inference_models: self.permissions.inference_models.clone(),
         }
     }
+}
+
+fn validate_runtime(runtime: &ExtensionRuntimeSection) -> Result<(), String> {
+    let mut has_server_command = false;
+    if let Some(cmd) = &runtime.command {
+        validate_bundle_rel_path("runtime.command", cmd)?;
+        has_server_command = true;
+    }
+    if let Some(cli_cmd) = &runtime.cli_command {
+        validate_bundle_rel_path("runtime.cli_command", cli_cmd)?;
+    }
+    for (platform, target) in &runtime.targets {
+        if !is_valid_platform_target(platform) {
+            return Err(format!(
+                "invalid runtime.targets platform key '{platform}' (expected canonical '<os>-<arch>', e.g. 'linux-x86_64' or 'macos-aarch64')"
+            ));
+        }
+        if target.command.is_none() && target.cli_command.is_none() {
+            return Err(format!(
+                "runtime.targets.{platform} must declare at least 'command' or 'cli_command'"
+            ));
+        }
+        if let Some(cmd) = &target.command {
+            validate_bundle_rel_path(&format!("runtime.targets.{platform}.command"), cmd)?;
+            has_server_command = true;
+        }
+        if let Some(cli_cmd) = &target.cli_command {
+            validate_bundle_rel_path(&format!("runtime.targets.{platform}.cli_command"), cli_cmd)?;
+        }
+    }
+    if !has_server_command {
+        return Err(
+            "runtime must declare either 'runtime.command' or at least one 'runtime.targets.<platform>.command'"
+                .to_owned(),
+        );
+    }
+    validate_pass_env(&runtime.pass_env)?;
+    Ok(())
 }
 
 fn validate_bundle_rel_path(field: &str, raw: &str) -> Result<(), String> {

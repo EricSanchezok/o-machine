@@ -47,12 +47,12 @@ impl fmt::Debug for TargetOptions {
     }
 }
 
-/// Resolved raw endpoint + bearer credentials injected into external `om-<name>` companion CLIs.
+/// Resolved raw endpoints + bearer credentials injected into external `om-<name>` companion CLIs.
 ///
 /// Implements custom [`fmt::Debug`] so bearer tokens are never printed in logs or diagnostics.
 pub struct ResolvedCredentials {
-    /// Active server HTTP(S) base URL.
-    pub endpoint: String,
+    /// Ordered candidate server HTTP(S) base URLs used for multi-endpoint failover.
+    pub endpoints: Vec<String>,
     /// Active bearer token (zeroized on drop).
     pub token: Zeroizing<String>,
     /// Optional cryptographically pinned [`MachineId`] from `machines.toml`.
@@ -64,7 +64,7 @@ pub struct ResolvedCredentials {
 impl fmt::Debug for ResolvedCredentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ResolvedCredentials")
-            .field("endpoint", &self.endpoint)
+            .field("endpoints", &self.endpoints)
             .field("token", &"[REDACTED]")
             .field("machine_id", &self.machine_id)
             .field("machine_name", &self.machine_name)
@@ -94,12 +94,15 @@ impl ConnectionTarget {
         let token = normalize_opt(opts.token.as_deref());
 
         match (endpoint, token) {
-            (Some(ep), Some(tok)) => Ok(ResolvedCredentials {
-                endpoint: ep.to_owned(),
-                token: Zeroizing::new(tok.to_owned()),
-                machine_id: None,
-                machine_name: None,
-            }),
+            (Some(ep), Some(tok)) => {
+                let endpoints = split_endpoints(ep)?;
+                Ok(ResolvedCredentials {
+                    endpoints,
+                    token: Zeroizing::new(tok.to_owned()),
+                    machine_id: None,
+                    machine_name: None,
+                })
+            }
             (Some(_), None) => Err(CliError::InvalidArgument(
                 "--endpoint / OMACHINE_ENDPOINT also requires --token / OMACHINE_TOKEN".to_owned(),
             )),
@@ -109,15 +112,14 @@ impl ConnectionTarget {
             (None, None) => {
                 let store = MachineStore::from_layout(&ClientLayout::new(&opts.cli_dir));
                 let loaded = store.load_machine(normalize_opt(opts.machine.as_deref()))?;
-                let primary_endpoint =
-                    loaded.profile.endpoints.first().cloned().ok_or_else(|| {
-                        CliError::Config(format!(
-                            "paired machine profile '{}' has no endpoints",
-                            loaded.name
-                        ))
-                    })?;
+                if loaded.profile.endpoints.is_empty() {
+                    return Err(CliError::Config(format!(
+                        "paired machine profile '{}' has no endpoints",
+                        loaded.name
+                    )));
+                }
                 Ok(ResolvedCredentials {
-                    endpoint: primary_endpoint,
+                    endpoints: loaded.profile.endpoints,
                     token: Zeroizing::new(loaded.token.as_str().to_owned()),
                     machine_id: Some(loaded.profile.machine_id),
                     machine_name: Some(loaded.name),
@@ -141,7 +143,8 @@ impl ConnectionTarget {
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| DEFAULT_ADHOC_SOURCE_ID.to_owned());
                 let source_id = SourceId::new(raw_source)?;
-                let cfg = ClientConfig::new(ep, tok);
+                let endpoints = split_endpoints(ep)?;
+                let cfg = ClientConfig::with_endpoints(endpoints, tok);
                 let client = OMachineClient::new(cfg)?;
                 let machine_label = client.active_endpoint();
                 Ok(Self {
@@ -191,4 +194,19 @@ impl ConnectionTarget {
 
 fn normalize_opt(raw: Option<&str>) -> Option<&str> {
     raw.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn split_endpoints(raw: &str) -> Result<Vec<String>> {
+    let list: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if list.is_empty() {
+        return Err(CliError::InvalidArgument(
+            "--endpoint / OMACHINE_ENDPOINT must contain at least one URL".to_owned(),
+        ));
+    }
+    Ok(list)
 }

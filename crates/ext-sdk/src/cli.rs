@@ -26,7 +26,7 @@ pub const CLI_ENV_SPECS: &[EnvVarSpec] = &[
         scope: "extension.cli",
         default_hint: "<injected by om>",
         sensitive: false,
-        description: "Active O-Machine server HTTP(S) endpoint URL",
+        description: "Active O-Machine HTTP(S) endpoint URL (or comma-separated failover list)",
     },
     EnvVarSpec {
         name: OMACHINE_CLI_ENV_TOKEN,
@@ -75,9 +75,15 @@ pub const CLI_ENV_SPECS: &[EnvVarSpec] = &[
 /// Flattenable `clap::Args` target flags shared by every `om-<id>` companion CLI.
 #[derive(Clone, Args)]
 pub struct ExtensionCliTarget {
-    /// Target O-Machine HTTP(S) endpoint URL (injected automatically by `om <ext> ...`).
-    #[arg(long, global = true, env = OMACHINE_CLI_ENV_ENDPOINT)]
-    pub endpoint: Option<String>,
+    /// Target O-Machine HTTP(S) endpoint URL(s), repeatable or comma-separated for failover
+    /// (injected automatically by `om <ext> ...`).
+    #[arg(
+        long = "endpoint",
+        global = true,
+        value_delimiter = ',',
+        env = OMACHINE_CLI_ENV_ENDPOINT
+    )]
+    pub endpoints: Vec<String>,
     /// Authenticated O-Machine bearer token (injected automatically by `om <ext> ...`).
     #[arg(long, global = true, env = OMACHINE_CLI_ENV_TOKEN, hide_env_values = true)]
     pub token: Option<String>,
@@ -92,7 +98,7 @@ pub struct ExtensionCliTarget {
 impl fmt::Debug for ExtensionCliTarget {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ExtensionCliTarget")
-            .field("endpoint", &self.endpoint)
+            .field("endpoints", &self.endpoints)
             .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
             .field("machine_id", &self.machine_id)
             .field("json", &self.json)
@@ -115,18 +121,21 @@ impl ExtensionCliTarget {
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
     }
 
-    /// Validates target flags and constructs an authenticated [`OMachineClient`].
+    /// Validates target flags and constructs an authenticated, failover-capable [`OMachineClient`].
     pub fn build_client(&self) -> Result<OMachineClient, String> {
-        let endpoint = self
-            .endpoint
-            .as_deref()
+        let endpoints: Vec<String> = self
+            .endpoints
+            .iter()
+            .flat_map(|raw| raw.split(','))
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                format!(
-                    "missing O-Machine endpoint (pass --endpoint or run via 'om <extension> ...', or set {OMACHINE_CLI_ENV_ENDPOINT})"
-                )
-            })?;
+            .map(str::to_owned)
+            .collect();
+        if endpoints.is_empty() {
+            return Err(format!(
+                "missing O-Machine endpoint (pass --endpoint or run via 'om <extension> ...', or set {OMACHINE_CLI_ENV_ENDPOINT})"
+            ));
+        }
         let token = self
             .token
             .as_deref()
@@ -138,7 +147,7 @@ impl ExtensionCliTarget {
                 )
             })?;
 
-        let mut cfg = ClientConfig::new(endpoint, token);
+        let mut cfg = ClientConfig::with_endpoints(endpoints, token);
         if let Some(raw_mid) = self
             .machine_id
             .as_deref()

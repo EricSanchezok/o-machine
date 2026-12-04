@@ -63,7 +63,7 @@ pub(super) async fn dispatch_control_op(
             state::dispatch(gw, policy, op, &payload).await
         }
 
-        "secret.get" | "secret.set" | "secret.delete" | "secret.list_keys" => {
+        "secret.get" | "secret.set" | "secret.cas" | "secret.delete" | "secret.list_keys" => {
             secret::dispatch(gw, policy, op, &payload).await
         }
 

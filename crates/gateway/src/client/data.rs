@@ -38,17 +38,32 @@ impl DataConnection {
         } else {
             format!("{PATH_DATA}?kind={trimmed}")
         };
-        let active = endpoints.active_endpoint();
+        let active = endpoints
+            .ensure_verified_active(config.expected_machine_id.as_ref(), config.connect_timeout)
+            .await?;
         match ClientWsSession::connect(&config, &active, &path).await {
             Ok(ws) => Ok(Self { ws }),
-            Err(err) if err.is_retryable() && endpoints.len() > 1 => {
-                let best = endpoints
-                    .probe_and_select(config.expected_machine_id.as_ref(), config.connect_timeout)
-                    .await?;
-                let ws = ClientWsSession::connect(&config, &best, &path).await?;
-                Ok(Self { ws })
+            Err(err) => {
+                let is_identity_err = matches!(
+                    err,
+                    GatewayError::IdentityMismatch { .. } | GatewayError::IdentityVerification(_)
+                );
+                if is_identity_err {
+                    endpoints.invalidate_verified();
+                }
+                if endpoints.len() > 1 && (is_identity_err || err.is_retryable()) {
+                    let best = endpoints
+                        .probe_and_select(
+                            config.expected_machine_id.as_ref(),
+                            config.connect_timeout,
+                        )
+                        .await?;
+                    let ws = ClientWsSession::connect(&config, &best, &path).await?;
+                    Ok(Self { ws })
+                } else {
+                    Err(err)
+                }
             }
-            Err(err) => Err(err),
         }
     }
 
@@ -224,6 +239,9 @@ async fn run_data_reconnect_loop(
     let mut ever_connected = false;
 
     while !shutdown.is_cancelled() {
+        if ever_connected {
+            endpoints.invalidate_verified();
+        }
         let conn_res = Box::pin(shutdown.run_until_cancelled(DataConnection::connect(
             Arc::clone(&config),
             Arc::clone(&endpoints),

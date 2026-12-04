@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Host `SecretStore`-backed MCP secret & OAuth credential vault (stored inside `oms`'s
-//! `0600 <data-dir>/secrets/mcp.json` via `secret.*` Syscalls) with single-flight refresh token
+//! encrypted `0600 <data-dir>/secrets/mcp.vault` via `secret.*` Syscalls) with single-flight refresh token
 //! rotation locking, `invalid_grant` purge notifications, and injectable zero-`std::env` baseline
 //! environment & `${ENV_VAR}` placeholder resolution.
 
@@ -175,7 +175,7 @@ impl fmt::Debug for McpServerSecrets {
 }
 
 /// Host `SecretStore`-backed vault isolating MCP inline secrets (`"server:<name>"`) and OAuth
-/// tokens (`"oauth:<name>"`) inside `oms`'s `0600 <data-dir>/secrets/mcp.json`.
+/// tokens (`"oauth:<name>"`) inside `oms`'s encrypted `0600 <data-dir>/secrets/mcp.vault`.
 pub struct McpSecretVault {
     host: Arc<dyn McpHostPort>,
     refresh_locks: RwLock<HashMap<String, Arc<Mutex<()>>>>,

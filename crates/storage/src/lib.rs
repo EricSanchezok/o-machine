@@ -11,6 +11,7 @@
 
 mod bundle;
 pub mod digest;
+mod secret;
 
 #[cfg(feature = "fs")]
 pub mod fs;
@@ -21,9 +22,10 @@ pub mod sqlite;
 
 pub use bundle::StorageBundle;
 pub use digest::{BLOB_ID_PREFIX, content_blob_id, sha256_bytes, sha256_hex};
+pub use secret::SecretStoreQuota;
 
 #[cfg(feature = "fs")]
-pub use fs::{FsBlobCas, FsSecretStore};
+pub use fs::{FsBlobCas, FsSecretStore, MASTER_KEY_PREFIX, SecretMasterKey};
 #[cfg(feature = "in-memory")]
 pub use in_memory::InMemoryStorage;
 #[cfg(feature = "sqlite")]

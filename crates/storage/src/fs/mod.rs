@@ -6,8 +6,10 @@
 //! `0700`/`0600` per-namespace credential vault ([`FsSecretStore`]).
 
 mod secret;
+mod secret_crypto;
 
 pub use secret::FsSecretStore;
+pub use secret_crypto::{MASTER_KEY_PREFIX, SecretMasterKey};
 
 use std::fs::{self, File};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};

@@ -19,6 +19,7 @@ use crate::protocol::{PATH_HEALTHZ, is_loopback_endpoint, normalize_endpoint_url
 pub(super) struct EndpointPool {
     endpoints: RwLock<Vec<String>>,
     active_idx: AtomicUsize,
+    verified_endpoint: RwLock<Option<String>>,
     loopback_http: reqwest::Client,
     remote_http: reqwest::Client,
 }
@@ -52,6 +53,7 @@ impl EndpointPool {
         Ok(Self {
             endpoints: RwLock::new(normalized),
             active_idx: AtomicUsize::new(0),
+            verified_endpoint: RwLock::new(None),
             loopback_http,
             remote_http,
         })
@@ -65,6 +67,7 @@ impl EndpointPool {
         Ok(Self {
             endpoints: RwLock::new(normalized),
             active_idx: AtomicUsize::new(0),
+            verified_endpoint: RwLock::new(None),
             loopback_http: http.clone(),
             remote_http: http,
         })
@@ -119,6 +122,73 @@ impl EndpointPool {
         }
     }
 
+    /// Clears the sticky verified endpoint marker so the next authenticated request re-verifies
+    /// `expected_machine_id` before transmitting bearer credentials.
+    pub(super) fn invalidate_verified(&self) {
+        *self
+            .verified_endpoint
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// Ensures the active endpoint has been verified against `expected_machine_id` via an
+    /// unauthenticated `GET /healthz` probe before any bearer credential is transmitted.
+    ///
+    /// When `expected_machine_id` is `None` or the active endpoint is already verified, returns
+    /// immediately with zero network RTT. If the active endpoint fails or mismatches and multiple
+    /// candidate endpoints are configured, races all endpoints via [`Self::probe_and_select`].
+    pub(super) async fn ensure_verified_active(
+        &self,
+        expected_machine_id: Option<&MachineId>,
+        probe_timeout: Duration,
+    ) -> Result<String> {
+        let active = self.active_endpoint();
+        let Some(expected) = expected_machine_id else {
+            return Ok(active);
+        };
+        if self
+            .verified_endpoint
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_deref()
+            == Some(active.as_str())
+        {
+            return Ok(active);
+        }
+
+        let http = self.http_for(&active).clone();
+        let probe = tokio::time::timeout(
+            probe_timeout,
+            probe_single_endpoint(&http, &active, Some(expected)),
+        )
+        .await;
+        match probe {
+            Ok(Ok(())) => {
+                *self
+                    .verified_endpoint
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(active.clone());
+                Ok(active)
+            }
+            Ok(Err(err)) => {
+                if self.len() > 1 {
+                    self.probe_and_select(Some(expected), probe_timeout).await
+                } else {
+                    Err(err)
+                }
+            }
+            Err(_) => {
+                if self.len() > 1 {
+                    self.probe_and_select(Some(expected), probe_timeout).await
+                } else {
+                    Err(GatewayError::Timeout(format!(
+                        "endpoint identity verification probe timed out for '{active}'"
+                    )))
+                }
+            }
+        }
+    }
+
     /// Races lightweight `GET /healthz` probes across all candidate endpoints in parallel,
     /// electing the fastest healthy match (optionally pinned to `expected_machine_id`).
     pub(super) async fn probe_and_select(
@@ -160,6 +230,13 @@ impl EndpointPool {
             match joined {
                 Ok(Ok((idx, ep_url))) => {
                     let prev = self.active_idx.swap(idx, Ordering::AcqRel);
+                    if expected_machine_id.is_some() {
+                        *self
+                            .verified_endpoint
+                            .write()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            Some(ep_url.clone());
+                    }
                     if prev != idx {
                         tracing::warn!(endpoint = %ep_url, "client failed over to healthy endpoint");
                     }

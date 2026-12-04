@@ -15,7 +15,7 @@ use serde_json::json;
 use super::decode_value;
 use crate::client::{
     BlobUploadReceipt, OMachineClient, check_http_status, header_str, map_reqwest_err,
-    parse_content_range_total,
+    parse_content_range_total, verify_response_machine_id,
 };
 use crate::error::{GatewayError, Result};
 use crate::protocol::{HEADER_BLOB_NAME, HEADER_BLOB_PINNED, PATH_BLOBS, sanitize_header_filename};
@@ -28,14 +28,16 @@ impl BlobsApi<'_> {
     /// Uploads raw binary bytes directly (`POST /v1/blobs`, zero Base64 bloat).
     pub async fn upload(&self, data: BlobData) -> Result<BlobUploadReceipt> {
         let token = self.0.config.token.clone();
+        let expected_mid = self.0.config.expected_machine_id.clone();
         let mime = data.mime;
         let name = data.name.as_deref().and_then(sanitize_header_filename);
         let raw_bytes = data.bytes;
 
         let bytes = self
             .0
-            .run_http_with_failover(move |http, base| {
+            .run_authenticated_http(true, move |http, base| {
                 let token = token.clone();
+                let expected_mid = expected_mid.clone();
                 let mime = mime.clone();
                 let name = name.clone();
                 let raw_bytes = raw_bytes.clone();
@@ -53,6 +55,7 @@ impl BlobsApi<'_> {
                         .send()
                         .await
                         .map_err(|e| map_reqwest_err(&e))?;
+                    verify_response_machine_id(resp.headers(), expected_mid.as_ref())?;
                     let resp = check_http_status(resp).await?;
                     resp.bytes().await.map_err(|e| map_reqwest_err(&e))
                 }
@@ -66,10 +69,12 @@ impl BlobsApi<'_> {
     pub async fn head(&self, id: &BlobId) -> Result<BlobMeta> {
         let id_owned = id.clone();
         let token = self.0.config.token.clone();
+        let expected_mid = self.0.config.expected_machine_id.clone();
         self.0
-            .run_http_with_failover(move |http, base| {
+            .run_authenticated_http(true, move |http, base| {
                 let id_owned = id_owned.clone();
                 let token = token.clone();
+                let expected_mid = expected_mid.clone();
                 async move {
                     let url = format!("{base}{PATH_BLOBS}/{id_owned}");
                     let resp = http
@@ -78,6 +83,7 @@ impl BlobsApi<'_> {
                         .send()
                         .await
                         .map_err(|e| map_reqwest_err(&e))?;
+                    verify_response_machine_id(resp.headers(), expected_mid.as_ref())?;
                     let resp = check_http_status(resp).await?;
                     Ok(parse_blob_meta_headers(&id_owned, resp.headers()))
                 }
@@ -89,10 +95,12 @@ impl BlobsApi<'_> {
     pub async fn download(&self, id: &BlobId) -> Result<BlobData> {
         let id_owned = id.clone();
         let token = self.0.config.token.clone();
+        let expected_mid = self.0.config.expected_machine_id.clone();
         self.0
-            .run_http_with_failover(move |http, base| {
+            .run_authenticated_http(true, move |http, base| {
                 let id_owned = id_owned.clone();
                 let token = token.clone();
+                let expected_mid = expected_mid.clone();
                 async move {
                     let url = format!("{base}{PATH_BLOBS}/{id_owned}");
                     let resp = http
@@ -101,6 +109,7 @@ impl BlobsApi<'_> {
                         .send()
                         .await
                         .map_err(|e| map_reqwest_err(&e))?;
+                    verify_response_machine_id(resp.headers(), expected_mid.as_ref())?;
                     let resp = check_http_status(resp).await?;
                     let mime = header_str(resp.headers(), CONTENT_TYPE)
                         .unwrap_or("application/octet-stream")
@@ -118,10 +127,12 @@ impl BlobsApi<'_> {
     pub async fn download_range(&self, id: &BlobId, start: u64, end: u64) -> Result<(Bytes, u64)> {
         let id_owned = id.clone();
         let token = self.0.config.token.clone();
+        let expected_mid = self.0.config.expected_machine_id.clone();
         self.0
-            .run_http_with_failover(move |http, base| {
+            .run_authenticated_http(true, move |http, base| {
                 let id_owned = id_owned.clone();
                 let token = token.clone();
+                let expected_mid = expected_mid.clone();
                 async move {
                     let url = format!("{base}{PATH_BLOBS}/{id_owned}");
                     let resp = http
@@ -131,6 +142,7 @@ impl BlobsApi<'_> {
                         .send()
                         .await
                         .map_err(|e| map_reqwest_err(&e))?;
+                    verify_response_machine_id(resp.headers(), expected_mid.as_ref())?;
                     let resp = check_http_status(resp).await?;
                     let total = header_str(resp.headers(), CONTENT_RANGE)
                         .and_then(parse_content_range_total);

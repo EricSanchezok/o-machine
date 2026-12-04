@@ -43,7 +43,7 @@ pub use keystore::{
 };
 pub use layout::{
     BACKUPS_DIR_NAME, EXTENSIONS_DIR_NAME, IDENTITY_DIR_NAME, LOGS_DIR_NAME, SECRETS_DIR_NAME,
-    SECRETS_ENV_FILE_NAME, STORAGE_DIR_NAME, ServerLayout, WORKSPACE_DIR_NAME,
+    SECRETS_ENV_FILE_NAME, STORAGE_DIR_NAME, ServerLayout, VAULT_KEY_FILE_NAME, WORKSPACE_DIR_NAME,
 };
 pub use logging::{LogGuard, init_cli_logging, init_daemon_logging};
 pub use migrate::{ServerMigrationReport, prepare_server_data_dir};

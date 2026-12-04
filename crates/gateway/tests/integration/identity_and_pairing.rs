@@ -15,7 +15,7 @@ use serde_json::json;
 
 use crate::TestResult;
 use crate::harness::{
-    GatewayTestRig, ScriptedStep, TOKEN_CONTROL, call_turn, text_turn, timeout_op,
+    GatewayTestRig, ScriptedStep, TOKEN_CONTROL, TOKEN_DATA, call_turn, text_turn, timeout_op,
 };
 
 #[tokio::test]
@@ -249,7 +249,102 @@ async fn mutable_signed_profile_and_multi_endpoint_failover_work_end_to_end() ->
     let health = multi.healthz().await?;
     assert_eq!(health.status, "ok");
     assert_eq!(health.machine_id, Some(initial.machine_id));
+    assert_eq!(
+        health.platform.as_deref(),
+        Some(proto::current_platform_target().as_str())
+    );
     assert_eq!(multi.active_endpoint(), rig.base_url);
+    Ok(())
+}
+
+#[tokio::test]
+async fn pinned_machine_id_blocks_imposter_before_token_send_and_fails_over() -> TestResult {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    let rig = GatewayTestRig::start().await?;
+    let real_id = rig.client(TOKEN_CONTROL)?.identity().fetch(false).await?;
+    let imposter = kernel::identity::generate_identity(
+        1_700_000_000_000,
+        Some("Imposter".to_owned()),
+        None,
+        vec![],
+    );
+    let imposter_health = serde_json::json!({
+        "status": "ok",
+        "machine_id": imposter.log.machine_id,
+        "platform": proto::current_platform_target(),
+        "active_data_sessions": 0,
+        "active_extension_sessions": 0,
+        "active_bots": 0,
+        "foreground_busy": false,
+    })
+    .to_string();
+    let imposter_mid = imposter.log.machine_id.to_string();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let rogue_url = format!("http://{}", listener.local_addr()?);
+    let saw_auth_header = Arc::new(AtomicBool::new(false));
+    let saw_auth_clone = Arc::clone(&saw_auth_header);
+    let rogue_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = [0_u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req_text = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            if req_text.contains("authorization:") {
+                saw_auth_clone.store(true, Ordering::SeqCst);
+            }
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-o-machine-id: {imposter_mid}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                imposter_health.len(),
+                imposter_health
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    // 1. Single-endpoint pinned client MUST reject the imposter BEFORE sending Bearer token.
+    let mut single_cfg = ClientConfig::new(&rogue_url, TOKEN_CONTROL);
+    single_cfg.expected_machine_id = Some(real_id.machine_id.clone());
+    let single = OMachineClient::new(single_cfg)?;
+    let err = single
+        .status()
+        .await
+        .err()
+        .ok_or("expected IdentityMismatch on imposter single endpoint")?;
+    assert!(matches!(
+        err,
+        gateway::GatewayError::IdentityMismatch { .. }
+    ));
+    assert!(
+        !saw_auth_header.load(Ordering::SeqCst),
+        "client MUST NOT transmit Bearer token to an imposter endpoint"
+    );
+
+    // 2. Multi-endpoint pinned client fails over past imposter onto the authentic server across HTTP + WS.
+    let mut multi_cfg =
+        ClientConfig::with_endpoints(vec![rogue_url.clone(), rig.base_url.clone()], TOKEN_DATA);
+    multi_cfg.expected_machine_id = Some(real_id.machine_id.clone());
+    let multi_data = OMachineClient::new(multi_cfg)?;
+    let conn = multi_data.connect_data("cli").await?;
+    conn.close().await;
+    assert_eq!(multi_data.active_endpoint(), rig.base_url);
+    assert!(!saw_auth_header.load(Ordering::SeqCst));
+
+    let mut ctrl_cfg =
+        ClientConfig::with_endpoints(vec![rogue_url, rig.base_url.clone()], TOKEN_CONTROL);
+    ctrl_cfg.expected_machine_id = Some(real_id.machine_id.clone());
+    let multi_ctrl = OMachineClient::new(ctrl_cfg)?;
+    let _ = multi_ctrl.status().await?;
+    assert_eq!(multi_ctrl.active_endpoint(), rig.base_url);
+    assert!(!saw_auth_header.load(Ordering::SeqCst));
+
+    rogue_task.abort();
     Ok(())
 }
 
@@ -286,13 +381,25 @@ async fn update_identity_profile_rejects_tampered_profile_before_merging_endpoin
         proof: None,
     })?;
 
+    let health_resp = serde_json::json!({
+        "status": "ok",
+        "machine_id": generated.log.machine_id,
+        "platform": proto::current_platform_target(),
+        "active_data_sessions": 0,
+        "active_extension_sessions": 0,
+        "active_bots": 0,
+        "foreground_busy": false,
+    })
+    .to_string();
+    let expected_mid_hdr = generated.log.machine_id.to_string();
+
     let rogue_task = tokio::spawn(async move {
-        for body in [forged_ctrl_resp, valid_identity_resp] {
+        for body in [health_resp, forged_ctrl_resp, valid_identity_resp] {
             if let Ok((mut sock, _)) = listener.accept().await {
                 let mut buf = [0_u8; 4096];
                 let _ = sock.read(&mut buf).await;
                 let http_resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-o-machine-id: {expected_mid_hdr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
                     body
                 );

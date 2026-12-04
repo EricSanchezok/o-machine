@@ -47,7 +47,10 @@ fn cli_target_redacts_token_and_builds_client() {
 
     assert!(CLI_ENV_SPECS.iter().any(|s| s.name == "OMACHINE_ENDPOINT"));
     let target = ExtensionCliTarget {
-        endpoint: Some("http://127.0.0.1:8080".to_owned()),
+        endpoints: vec![
+            "http://127.0.0.1:8080".to_owned(),
+            "https://node.example.com".to_owned(),
+        ],
         token: Some("super-secret-cli-token".to_owned()),
         machine_id: None,
         json: false,
@@ -55,10 +58,31 @@ fn cli_target_redacts_token_and_builds_client() {
     let dbg = format!("{target:?}");
     assert!(dbg.contains("[REDACTED]"));
     assert!(!dbg.contains("super-secret-cli-token"));
-    assert!(target.build_client().is_ok());
+    let client = target
+        .build_client()
+        .unwrap_or_else(|e| panic!("expected valid multi-endpoint client: {e}"));
+    assert_eq!(
+        client.endpoints(),
+        vec![
+            "http://127.0.0.1:8080".to_owned(),
+            "https://node.example.com".to_owned()
+        ]
+    );
+
+    // Single comma-delimited entry also splits cleanly into failover endpoints.
+    let comma_target = ExtensionCliTarget {
+        endpoints: vec!["http://127.0.0.1:8081, https://backup.example.com".to_owned()],
+        token: Some("tok".to_owned()),
+        machine_id: None,
+        json: false,
+    };
+    let comma_client = comma_target
+        .build_client()
+        .unwrap_or_else(|e| panic!("expected comma-separated endpoints parsed: {e}"));
+    assert_eq!(comma_client.endpoints().len(), 2);
 
     let missing_tok = ExtensionCliTarget {
-        endpoint: Some("http://127.0.0.1:8080".to_owned()),
+        endpoints: vec!["http://127.0.0.1:8080".to_owned()],
         token: None,
         machine_id: None,
         json: false,

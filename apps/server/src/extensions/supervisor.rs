@@ -412,10 +412,10 @@ impl ExtensionActor {
         source_id_str: &str,
     ) -> std::result::Result<SpawnedChild, String> {
         let manifest: &ExtensionManifest = &self.installed.manifest;
-        let cmd_path = self.installed.command_path();
+        let (cmd_path, launch_args) = self.installed.resolve_launch()?;
 
         let mut cmd = Command::new(&cmd_path);
-        cmd.args(&manifest.runtime.args)
+        cmd.args(&launch_args)
             .current_dir(&self.installed.bundle_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

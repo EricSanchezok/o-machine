@@ -17,11 +17,13 @@ use kernel::CancelToken;
 use kernel::oracle::{FinishReason, InferDelta, InferOutcome, InferRequest, ModelSpec, Oracle};
 use kernel::store::BlobStore;
 use kernel::telemetry::Usage;
+use o_machine_cli::cli::ext_cache::{ExtensionCliCache, binding_scope_key};
 use o_machine_cli::cli::pair::execute_pair_join;
 use o_machine_cli::cli::{Cli, dispatch};
-use o_machine_cli::{CliError, ClientLayout, TargetOptions};
+use o_machine_cli::{CliError, ClientLayout, MachineStore, TargetOptions};
 use o_machine_server::{DaemonConfig, DaemonStartOptions, ServerDaemon, StartupPairingPolicy};
 use proto::event::{AssistantTurn, Part};
+use proto::{ExtensionId, current_platform_target};
 
 use crate::TestResult;
 
@@ -91,25 +93,38 @@ impl Oracle for DummyOracle {
 }
 
 fn write_demo_bundle(bundle_dir: &Path, dump_file: &Path) -> TestResult {
-    fs::create_dir_all(bundle_dir.join("bin"))?;
-    let manifest = r#"
+    write_versioned_target_bundle(bundle_dir, "0.1.0", "v0.1.0", dump_file)
+}
+
+fn write_versioned_target_bundle(
+    bundle_dir: &Path,
+    version: &str,
+    marker: &str,
+    dump_file: &Path,
+) -> TestResult {
+    let platform = current_platform_target();
+    let plat_bin = bundle_dir.join("bin").join(&platform);
+    fs::create_dir_all(&plat_bin)?;
+    let manifest = format!(
+        r#"
 schema_version = 1
 
 [extension]
 id = "demo"
-version = "0.1.0"
+version = "{version}"
 name = "Demo CLI Extension"
 protocol = "om-ext/0-alpha"
 
-[runtime]
-command = "bin/oms-ext-demo"
-cli_command = "bin/om-demo"
+[runtime.targets."{platform}"]
+command = "bin/{platform}/oms-ext-demo"
+cli_command = "bin/{platform}/om-demo"
 
 [permissions]
 upcalls = ["control"]
 control_namespaces = ["demo"]
 syscalls = ["storage"]
-"#;
+"#
+    );
     fs::write(bundle_dir.join("extension.toml"), manifest)?;
 
     let ext_script = "#!/bin/sh\ntrap 'exit 0' TERM INT\nwhile true; do sleep 1; done\n";
@@ -122,6 +137,7 @@ syscalls = ["storage"]
             "  exit 0\n",
             "fi\n",
             "{{\n",
+            "  printf 'MARKER={marker}\\n'\n",
             "  printf 'ARGS=%s\\n' \"$*\"\n",
             "  printf 'ENDPOINT=%s\\n' \"${{OMACHINE_ENDPOINT:-}}\"\n",
             "  printf 'TOKEN_SET=%s\\n' \"$([ -n \"${{OMACHINE_TOKEN:-}}\" ] && echo yes || echo no)\"\n",
@@ -131,10 +147,11 @@ syscalls = ["storage"]
             "}} > '{dump}'\n",
             "if [ \"${{1:-}}\" = \"fail42\" ]; then exit 42; fi\n",
         ),
-        dump = dump_file.display()
+        dump = dump_file.display(),
+        marker = marker
     );
-    let ext_bin = bundle_dir.join("bin/oms-ext-demo");
-    let cli_bin = bundle_dir.join("bin/om-demo");
+    let ext_bin = plat_bin.join("oms-ext-demo");
+    let cli_bin = plat_bin.join("om-demo");
     fs::write(&ext_bin, ext_script)?;
     fs::write(&cli_bin, cli_script)?;
     #[cfg(unix)]
@@ -204,7 +221,8 @@ async fn om_ext_install_dispatch_and_remove_end_to_end() -> TestResult {
         Err(CliError::InvalidArgument(_))
     ));
 
-    // 2. Install with --yes uploads bundle and installs companion <cli-dir>/extensions/om-demo.
+    // 2. Install with --yes uploads multi-arch bundle and caches companion under
+    //    `<cli-dir>/extensions/cache/demo/0.1.0/<sha256>/om-demo` + `bindings.toml`.
     let cli_install = Cli::try_parse_from([
         "om",
         "--cli-dir",
@@ -216,8 +234,17 @@ async fn om_ext_install_dispatch_and_remove_end_to_end() -> TestResult {
         "--yes",
     ])?;
     dispatch(cli_install).await?;
-    let companion_path = ClientLayout::new(&cli_dir).extension_cli_path("demo")?;
+    let layout = ClientLayout::new(&cli_dir);
+    let cache = ExtensionCliCache::from_layout(&layout);
+    let demo_id = ExtensionId::new("demo")?;
+    let scope = binding_scope_key(Some(daemon.machine_id()));
+    let companion_path = cache
+        .resolve(Some(&scope), &demo_id)?
+        .ok_or("expected cached companion CLI after install")?;
     assert!(companion_path.is_file());
+    assert!(companion_path.starts_with(layout.extension_cache_dir()));
+    assert!(layout.extension_bindings_path().is_file());
+    verify_incompatible_platform_fails_fast(&tmp.0, &cli_dir_str).await?;
 
     // 3. `om ext list`, `inspect`, `disable`, `enable`, `reload`, `call ext.list`.
     for argv in [
@@ -253,6 +280,32 @@ async fn om_ext_install_dispatch_and_remove_end_to_end() -> TestResult {
 }
 
 #[cfg(unix)]
+async fn verify_incompatible_platform_fails_fast(tmp_root: &Path, cli_dir_str: &str) -> TestResult {
+    let bad_arch_dir = tmp_root.join("bad-arch-bundle");
+    fs::create_dir_all(bad_arch_dir.join("bin"))?;
+    fs::write(
+        bad_arch_dir.join("extension.toml"),
+        "schema_version = 1\n[extension]\nid = \"other\"\nversion = \"0.1.0\"\nprotocol = \"om-ext/0-alpha\"\n[runtime.targets.\"plan9-mips64\"]\ncommand = \"bin/ext\"\n",
+    )?;
+    fs::write(bad_arch_dir.join("bin/ext"), "#!/bin/sh\n")?;
+    let bad_arch_str = bad_arch_dir.to_string_lossy().into_owned();
+    let cli_bad_arch = Cli::try_parse_from([
+        "om",
+        "--cli-dir",
+        cli_dir_str,
+        "ext",
+        "install",
+        &bad_arch_str,
+        "--yes",
+    ])?;
+    assert!(matches!(
+        dispatch(cli_bad_arch).await,
+        Err(CliError::InvalidArgument(_))
+    ));
+    Ok(())
+}
+
+#[cfg(unix)]
 async fn verify_external_dispatch(
     cli_dir_str: &str,
     companion_path: &Path,
@@ -284,11 +337,204 @@ async fn verify_external_dispatch(
 
     let unpaired_dir = tmp_root.join("unpaired-cli");
     let unpaired_layout = ClientLayout::new(&unpaired_dir);
-    unpaired_layout.ensure_directories()?;
-    fs::copy(companion_path, unpaired_layout.extension_cli_path("demo")?)?;
+    let unpaired_cache = ExtensionCliCache::from_layout(&unpaired_layout);
+    let cli_bytes = fs::read(companion_path)?;
+    let _ = unpaired_cache.install(
+        "_adhoc",
+        &ExtensionId::new("demo")?,
+        "0.1.0",
+        &current_platform_target(),
+        &cli_bytes,
+        1_700_000_000_000,
+    )?;
     let unpaired_str = unpaired_dir.to_string_lossy().into_owned();
     let cli_help = Cli::try_parse_from(["om", "--cli-dir", &unpaired_str, "demo", "--help"])?;
     dispatch(cli_help).await?;
     assert_eq!(fs::read_to_string(dump_file)?, "HELP_OK");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn multi_machine_cli_cache_isolation_gc_integrity_and_multi_endpoint_injection() -> TestResult
+{
+    let tmp = TempDir::new("multi-machine")?;
+    let cli_dir = tmp.0.join("cli");
+    let dump_file = tmp.0.join("dump.txt");
+    let bundle_v1 = tmp.0.join("bundle-v1");
+    let bundle_v2 = tmp.0.join("bundle-v2");
+    write_versioned_target_bundle(&bundle_v1, "0.1.0", "V1_BUILD", &dump_file)?;
+    write_versioned_target_bundle(&bundle_v2, "0.2.0", "V2_BUILD", &dump_file)?;
+
+    // Start two independent oms daemons (Machine A and Machine B).
+    let mut cfg_a = DaemonConfig::default();
+    "127.0.0.1:0".clone_into(&mut cfg_a.server.bind);
+    let daemon_a = ServerDaemon::start(DaemonStartOptions {
+        data_dir: tmp.0.join("server-a"),
+        config: cfg_a,
+        oracle_override: Some(Arc::new(DummyOracle)),
+        startup_pairing: StartupPairingPolicy::Always,
+    })
+    .await?;
+
+    let mut cfg_b = DaemonConfig::default();
+    "127.0.0.1:0".clone_into(&mut cfg_b.server.bind);
+    let daemon_b = ServerDaemon::start(DaemonStartOptions {
+        data_dir: tmp.0.join("server-b"),
+        config: cfg_b,
+        oracle_override: Some(Arc::new(DummyOracle)),
+        startup_pairing: StartupPairingPolicy::Always,
+    })
+    .await?;
+
+    let target_opts = TargetOptions {
+        cli_dir: cli_dir.clone(),
+        machine: None,
+        endpoint: None,
+        token: None,
+    };
+    let uri_a = daemon_a
+        .startup_pairing()
+        .ok_or("missing pairing A")?
+        .uri
+        .clone();
+    let uri_b = daemon_b
+        .startup_pairing()
+        .ok_or("missing pairing B")?
+        .uri
+        .clone();
+    let _ = execute_pair_join(&target_opts, &uri_a, Some("alpha"), None, None).await?;
+    let _ = execute_pair_join(&target_opts, &uri_b, Some("beta"), None, None).await?;
+
+    // Inject a dead primary endpoint ahead of beta's live endpoint in `machines.toml` so
+    // `om --machine beta demo ...` must propagate BOTH endpoints comma-separated.
+    let layout = ClientLayout::new(&cli_dir);
+    let store = MachineStore::from_layout(&layout);
+    let beta_live = store
+        .load_config()?
+        .machines
+        .get("beta")
+        .ok_or("missing beta profile")?
+        .endpoints[0]
+        .clone();
+    store.refresh_identity_metadata(
+        "beta",
+        None,
+        None,
+        &["http://127.0.0.1:1".to_owned(), beta_live.clone()],
+    )?;
+
+    let cli_dir_str = cli_dir.to_string_lossy().into_owned();
+    let v1_str = bundle_v1.to_string_lossy().into_owned();
+    let v2_str = bundle_v2.to_string_lossy().into_owned();
+    verify_multi_machine_install_dispatch_and_gc(
+        &cli_dir_str,
+        &layout,
+        &v1_str,
+        &v2_str,
+        &beta_live,
+        &dump_file,
+        daemon_a.machine_id(),
+        daemon_b.machine_id(),
+    )
+    .await?;
+
+    daemon_a.shutdown().await?;
+    daemon_b.shutdown().await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+async fn verify_multi_machine_install_dispatch_and_gc(
+    cli_dir_str: &str,
+    layout: &ClientLayout,
+    v1_str: &str,
+    v2_str: &str,
+    beta_live: &str,
+    dump_file: &Path,
+    mid_a: &proto::MachineId,
+    mid_b: &proto::MachineId,
+) -> TestResult {
+    for (machine, bundle) in [("alpha", v1_str), ("beta", v2_str)] {
+        dispatch(Cli::try_parse_from([
+            "om",
+            "--cli-dir",
+            cli_dir_str,
+            "--machine",
+            machine,
+            "ext",
+            "install",
+            bundle,
+            "--yes",
+        ])?)
+        .await?;
+    }
+
+    dispatch(Cli::try_parse_from([
+        "om",
+        "--cli-dir",
+        cli_dir_str,
+        "--machine",
+        "alpha",
+        "demo",
+        "ping",
+    ])?)
+    .await?;
+    let dump_a = fs::read_to_string(dump_file)?;
+    assert!(dump_a.contains("MARKER=V1_BUILD"));
+    assert!(dump_a.contains(&format!("MACHINE_ID={mid_a}")));
+
+    dispatch(Cli::try_parse_from([
+        "om",
+        "--cli-dir",
+        cli_dir_str,
+        "--machine",
+        "beta",
+        "demo",
+        "ping",
+    ])?)
+    .await?;
+    let dump_b = fs::read_to_string(dump_file)?;
+    assert!(dump_b.contains("MARKER=V2_BUILD"));
+    assert!(dump_b.contains(&format!("ENDPOINT=http://127.0.0.1:1,{beta_live}")));
+
+    let cache = ExtensionCliCache::from_layout(layout);
+    let demo_id = ExtensionId::new("demo")?;
+    let v1_path = cache
+        .resolve(Some(&binding_scope_key(Some(mid_a))), &demo_id)?
+        .ok_or("missing alpha v1 cache")?;
+    let v2_path = cache
+        .resolve(Some(&binding_scope_key(Some(mid_b))), &demo_id)?
+        .ok_or("missing beta v2 cache")?;
+    assert_ne!(v1_path, v2_path);
+
+    dispatch(Cli::try_parse_from([
+        "om",
+        "--cli-dir",
+        cli_dir_str,
+        "--machine",
+        "alpha",
+        "ext",
+        "remove",
+        "demo",
+    ])?)
+    .await?;
+    assert!(!v1_path.exists());
+    assert!(v2_path.is_file());
+
+    // Tampering with beta's cached binary on disk triggers SHA-256 integrity rejection.
+    fs::write(&v2_path, b"#!/bin/sh\necho tampered\n")?;
+    let tampered_err = dispatch(Cli::try_parse_from([
+        "om",
+        "--cli-dir",
+        cli_dir_str,
+        "--machine",
+        "beta",
+        "demo",
+        "ping",
+    ])?)
+    .await;
+    assert!(matches!(tampered_err, Err(CliError::Store(_))));
     Ok(())
 }

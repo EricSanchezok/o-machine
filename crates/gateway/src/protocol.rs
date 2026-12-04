@@ -39,6 +39,9 @@ pub const BEARER_SUBPROTOCOL_PREFIX: &str = "bearer.";
 pub const HEADER_BLOB_NAME: &str = "x-blob-name";
 /// Response header indicating whether a blob is permanently pinned.
 pub const HEADER_BLOB_PINNED: &str = "x-blob-pinned";
+/// Response header advertising the server's immutable [`proto::MachineId`] on every HTTP and WS
+/// `101` response once identity is initialized.
+pub const HEADER_MACHINE_ID: &str = "x-o-machine-id";
 
 /// Parsed result of inspecting client `Sec-WebSocket-Protocol` offer headers.
 #[derive(Clone, PartialEq, Eq)]

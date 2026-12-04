@@ -595,12 +595,52 @@ async fn syscalls_enforce_least_privilege_storage_prompt_secrets_and_inference()
     assert!(got_secret.ok);
     assert_eq!(got_secret.payload["value"], "s3cr3t");
     assert_eq!(h.secrets.list_keys("demo").await?, vec!["api_key"]);
+    verify_secret_cas_syscall(gw, &h).await?;
     assert!(
         !ctrl(
             gw,
             "tok-ext",
             "secret.get",
             json!({ "namespace": "other", "key": "api_key" })
+        )
+        .await
+        .ok
+    );
+    Ok(())
+}
+
+async fn verify_secret_cas_syscall(gw: &kernel::gateway::Gateway, h: &TestHarness) -> TestResult {
+    let cas_stale = ctrl(
+        gw,
+        "tok-ext",
+        "secret.cas",
+        json!({ "key": "api_key", "expected": "wrong", "value": "next" }),
+    )
+    .await;
+    assert!(cas_stale.ok && cas_stale.payload["swapped"] == false);
+    let cas_swap = ctrl(
+        gw,
+        "tok-ext",
+        "secret.cas",
+        json!({ "key": "api_key", "expected": "s3cr3t", "value": "rotated" }),
+    )
+    .await;
+    assert!(cas_swap.ok && cas_swap.payload["swapped"] == true);
+    let cas_del = ctrl(
+        gw,
+        "tok-ext",
+        "secret.cas",
+        json!({ "key": "api_key", "expected": "rotated", "value": null }),
+    )
+    .await;
+    assert!(cas_del.ok && cas_del.payload["swapped"] == true);
+    assert!(h.secrets.get("demo", "api_key").await?.is_none());
+    assert!(
+        !ctrl(
+            gw,
+            "tok-ext",
+            "secret.cas",
+            json!({ "key": "api_key", "value": "no-expected" })
         )
         .await
         .ok

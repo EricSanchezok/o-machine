@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! `secret.{get,set,delete,list_keys}` host secret vault domain sub-client.
+//! `secret.{get,set,cas,delete,list_keys}` host secret vault domain sub-client.
 
 use proto::Value;
 use serde_json::{Map, json};
@@ -37,6 +37,25 @@ impl SecretsApi<'_> {
             )
             .await?;
         Ok(())
+    }
+
+    /// Atomically updates or deletes a secret iff the stored value matches `expected` (`"secret.cas"`).
+    pub async fn compare_and_set(
+        &self,
+        namespace: Option<&str>,
+        key: &str,
+        expected: Option<&str>,
+        next: Option<&str>,
+    ) -> Result<bool> {
+        let mut map = Map::new();
+        if let Some(ns) = namespace {
+            map.insert("namespace".to_owned(), json!(ns));
+        }
+        map.insert("key".to_owned(), json!(key));
+        map.insert("expected".to_owned(), json!(expected));
+        map.insert("value".to_owned(), json!(next));
+        let payload = self.0.control_ok("secret.cas", Value::Object(map)).await?;
+        decode_field("secret.cas", payload, "swapped")
     }
 
     /// Deletes a secret from the host `SecretStore`, returning `true` when it existed (`"secret.delete"`).

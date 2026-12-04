@@ -20,8 +20,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::DefaultBodyLimit;
-use axum::http::{HeaderValue, Method};
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::http::{HeaderName, HeaderValue, Method};
+use axum::middleware::{self, Next};
+use axum::response::Response;
 use axum::routing::{get, post};
 use kernel::{CancelToken, Kernel};
 use tokio::net::{TcpListener, TcpStream};
@@ -29,8 +31,8 @@ use tower_http::cors::{Any, CorsLayer};
 
 use crate::error::Result;
 use crate::protocol::{
-    PATH_BLOBS, PATH_CONTROL, PATH_DATA, PATH_EXTENSION, PATH_HEALTHZ, PATH_IDENTITY,
-    PATH_PAIR_REDEEM,
+    HEADER_MACHINE_ID, PATH_BLOBS, PATH_CONTROL, PATH_DATA, PATH_EXTENSION, PATH_HEALTHZ,
+    PATH_IDENTITY, PATH_PAIR_REDEEM,
 };
 
 /// Default WebSocket Ping heartbeat interval (`20s`).
@@ -157,6 +159,10 @@ impl GatewayServer {
             )
             .route(PATH_DATA, get(data::handle_ws_upgrade))
             .route(PATH_EXTENSION, get(extension::handle_ws_upgrade))
+            .layer(middleware::from_fn_with_state(
+                self.state.clone(),
+                attach_machine_id_header,
+            ))
             .with_state(self.state.clone());
 
         if let Some(cors) = build_cors_layer(self.state.config.cors_allowed_origins.as_deref()) {
@@ -210,6 +216,21 @@ impl axum::serve::Listener for NoDelayListener {
     }
 }
 
+async fn attach_machine_id_header(
+    State(state): State<ServerState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let mut resp = next.run(req).await;
+    if let Some(mid) = state.kernel.gateway().machine_id()
+        && let Ok(val) = HeaderValue::from_str(mid.as_str())
+    {
+        resp.headers_mut()
+            .insert(HeaderName::from_static(HEADER_MACHINE_ID), val);
+    }
+    resp
+}
+
 fn build_cors_layer(origins: Option<&[String]>) -> Option<CorsLayer> {
     let list = origins?;
     if list.is_empty() {
@@ -217,7 +238,8 @@ fn build_cors_layer(origins: Option<&[String]>) -> Option<CorsLayer> {
     }
     let base = CorsLayer::new()
         .allow_methods([Method::GET, Method::HEAD, Method::POST, Method::OPTIONS])
-        .allow_headers(Any);
+        .allow_headers(Any)
+        .expose_headers([HeaderName::from_static(HEADER_MACHINE_ID)]);
     if list.iter().any(|o| o.trim() == "*") {
         return Some(base.allow_origin(Any));
     }
