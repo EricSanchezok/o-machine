@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use flate2::read::ZlibDecoder;
+use host::theme::{ColorMode, running_badge};
 use o_machine_server::cli::init::{InitParams, execute_init};
-use o_machine_server::cli::theme::{ColorMode, running_badge};
 use o_machine_server::cli::ui::{render_adaptive_terminal_qr, render_terminal_qr};
 use o_machine_server::{
     DaemonConfig, IDENTITY_PROFILE_FILE, Keystore, LogFormat, SecretEnvOverlay, ServerLayout,

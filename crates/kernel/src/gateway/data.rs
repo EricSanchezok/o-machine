@@ -1,0 +1,547 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Data Plane session lifecycle ([`DataSession`]), authoritative `Source` + `label` binding,
+//! crash-durable `Timeline::Channel` ingestion with strict causal `Ack`-before-`Event` ordering,
+//! and orthogonal `StreamFrame` live-mind broadcasting.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+
+use proto::event::{Event, EventKind, Part, Priority, Source};
+use proto::wire::{DataClientFrame, DataServerFrame, StreamFrame};
+use proto::{SourceId, Value};
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
+
+use crate::cancel::CancelToken;
+use crate::error::{KernelError, Result};
+use crate::gateway::Gateway;
+use crate::runtime::{
+    Envelope, format_source_header, prepend_attribution, validate_non_empty_parts,
+};
+use crate::store::{AppendOutcome, NewEvent, Timeline, pin_event_blobs};
+
+/// Outbound queue slots reserved strictly for reliable frames (`Ack`, `Event`, `Sync`, `CapabilityCall`, `CapabilityResult`, `Error`, `End`).
+const RESERVED_RELIABLE_SLOTS: usize = 32;
+
+/// `StateStore` key prefix persisting unconsumed `Timeline::Channel` receipts until Foreground drains them.
+pub(crate) const PENDING_CHANNEL_PREFIX: &str = "kernel:channel:pending:";
+
+/// Reserved `Source.meta` key owned exclusively by the server's `TokenPolicy.label`.
+const RESERVED_SOURCE_LABEL_KEY: &str = "label";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PendingChannelInput {
+    event_id: u64,
+    source: Source,
+    parts: Vec<Part>,
+    priority: Priority,
+    enqueued: bool,
+}
+
+pub(crate) fn pending_channel_key(event_id: u64) -> String {
+    format!("{PENDING_CHANNEL_PREFIX}{event_id:020}")
+}
+
+struct DataSessionEntry {
+    source: Source,
+    tx: mpsc::Sender<DataServerFrame>,
+}
+
+#[derive(Default)]
+pub(super) struct DataPlaneState {
+    sessions: BTreeMap<u64, DataSessionEntry>,
+    active_sources: Arc<[Source]>,
+}
+
+impl DataPlaneState {
+    fn rebuild_active_sources(&mut self) {
+        let mut by_id: BTreeMap<SourceId, Source> = BTreeMap::new();
+        for entry in self.sessions.values() {
+            by_id.insert(entry.source.id.clone(), entry.source.clone());
+        }
+        let deduped: Vec<Source> = by_id.into_values().collect();
+        self.active_sources = Arc::from(deduped);
+    }
+}
+
+/// Active Data Plane client session handle.
+pub struct DataSession {
+    gateway: Arc<Gateway>,
+    session_id: u64,
+    source: Source,
+    tx: mpsc::Sender<DataServerFrame>,
+    closed: bool,
+}
+
+impl std::fmt::Debug for DataSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DataSession")
+            .field("session_id", &self.session_id)
+            .field("source", &self.source)
+            .field("closed", &self.closed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DataSession {
+    /// Unique monotonic identifier of this connection session.
+    #[inline]
+    pub fn session_id(&self) -> u64 {
+        self.session_id
+    }
+
+    /// Authenticated [`Source`] bound to this session (including server-authoritative `meta["label"]`).
+    #[inline]
+    pub fn source(&self) -> &Source {
+        &self.source
+    }
+
+    /// Authenticated [`SourceId`] bound to this session.
+    #[inline]
+    pub fn source_id(&self) -> &SourceId {
+        &self.source.id
+    }
+
+    /// Explicitly closes and unregisters this Data Plane session.
+    pub fn disconnect(mut self) {
+        self.closed = true;
+        self.gateway.remove_data_session(self.session_id);
+    }
+
+    fn send_reliable(&self, frame: DataServerFrame) {
+        let _ = self.tx.try_send(frame);
+    }
+}
+
+impl Drop for DataSession {
+    fn drop(&mut self) {
+        if !self.closed {
+            self.gateway.remove_data_session(self.session_id);
+        }
+    }
+}
+
+/// RAII guard unregistering Foreground's active `turn_abort` token from [`Gateway`] on drop.
+pub(crate) struct ActiveForegroundGuard {
+    slot: Arc<Mutex<Option<(u64, CancelToken)>>>,
+    seq: u64,
+}
+
+impl Drop for ActiveForegroundGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.slot.lock()
+            && guard.as_ref().is_some_and(|(s, _)| *s == self.seq)
+        {
+            *guard = None;
+        }
+    }
+}
+
+impl Gateway {
+    /// Returns an `O(1)` snapshot of currently connected Data Plane sources.
+    pub fn active_sources(&self) -> Arc<[Source]> {
+        Arc::clone(
+            &self
+                .data_plane
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .active_sources,
+        )
+    }
+
+    /// Registers an active Foreground `turn_abort` token so `DataClientFrame::Cancel` can trigger `AbortTurn`.
+    pub(crate) fn register_foreground_turn(
+        &self,
+        turn_abort: CancelToken,
+    ) -> ActiveForegroundGuard {
+        let seq = self.next_foreground_seq.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut slot = self
+                .active_foreground_abort
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *slot = Some((seq, turn_abort));
+        }
+        ActiveForegroundGuard {
+            slot: Arc::clone(&self.active_foreground_abort),
+            seq,
+        }
+    }
+
+    /// Authenticates and opens a bounded Data Plane session for `source`, authoritatively enforcing
+    /// `TokenPolicy.label` onto `source.meta["label"]`.
+    pub fn connect_data(
+        self: &Arc<Self>,
+        token: &str,
+        mut source: Source,
+    ) -> Result<(DataSession, mpsc::Receiver<DataServerFrame>)> {
+        let policy = self.authenticate(token)?;
+        if !policy.planes.data {
+            return Err(KernelError::Unauthorized(format!(
+                "token for '{}' lacks data-plane permission",
+                policy.source_id
+            )));
+        }
+        if policy.source_id != source.id {
+            return Err(KernelError::Unauthorized(format!(
+                "token bound to '{}' cannot connect as '{}'",
+                policy.source_id, source.id
+            )));
+        }
+
+        match policy.label {
+            Some(label) => {
+                source
+                    .meta
+                    .insert(RESERVED_SOURCE_LABEL_KEY.to_owned(), Value::String(label));
+            }
+            None => {
+                source.meta.remove(RESERVED_SOURCE_LABEL_KEY);
+            }
+        }
+
+        let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
+        let total_cap = self
+            .session_stream_capacity
+            .saturating_add(RESERVED_RELIABLE_SLOTS);
+        let (tx, rx) = mpsc::channel(total_cap);
+
+        {
+            let mut state = self
+                .data_plane
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.sessions.insert(
+                session_id,
+                DataSessionEntry {
+                    source: source.clone(),
+                    tx: tx.clone(),
+                },
+            );
+            state.rebuild_active_sources();
+            self.metrics.set_active_data_sessions(state.sessions.len());
+        }
+
+        Ok((
+            DataSession {
+                gateway: Arc::clone(self),
+                session_id,
+                source,
+                tx,
+                closed: false,
+            },
+            rx,
+        ))
+    }
+
+    fn remove_data_session(&self, session_id: u64) {
+        let mut state = self
+            .data_plane
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.sessions.remove(&session_id).is_some() {
+            state.rebuild_active_sources();
+            self.metrics.set_active_data_sessions(state.sessions.len());
+        }
+    }
+
+    /// Broadcasts an ephemeral [`StreamFrame`] live-mind telemetry slice to connected UI observers.
+    pub(crate) fn broadcast_stream(&self, turn_id: u64, frame: &StreamFrame) {
+        let is_transient = matches!(
+            frame,
+            StreamFrame::Text { .. } | StreamFrame::Reasoning { .. }
+        );
+        let senders: Vec<mpsc::Sender<DataServerFrame>> = {
+            let state = self
+                .data_plane
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.sessions.values().map(|e| e.tx.clone()).collect()
+        };
+
+        for tx in senders {
+            if is_transient && tx.capacity() <= RESERVED_RELIABLE_SLOTS {
+                self.metrics.inc_dropped_stream_frames();
+                continue;
+            }
+            let msg = DataServerFrame::Stream {
+                turn_id,
+                frame: frame.clone(),
+            };
+            if matches!(tx.try_send(msg), Err(TrySendError::Full(_))) {
+                self.metrics.inc_dropped_stream_frames();
+            }
+        }
+    }
+
+    /// Delivers a persisted `Timeline::Channel` event point-to-point to all sessions matching its channel `SourceId`.
+    pub(crate) fn push_channel_event(&self, event: &Event) -> usize {
+        let proto::event::EventStream::Channel(ref target_id) = event.stream else {
+            return 0;
+        };
+        let senders: Vec<mpsc::Sender<DataServerFrame>> = {
+            let state = self
+                .data_plane
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state
+                .sessions
+                .values()
+                .filter(|entry| &entry.source.id == target_id)
+                .map(|entry| entry.tx.clone())
+                .collect()
+        };
+
+        let mut delivered = 0_usize;
+        for tx in senders {
+            if tx
+                .try_send(DataServerFrame::Event {
+                    event: event.clone(),
+                })
+                .is_ok()
+            {
+                delivered += 1;
+            }
+        }
+        delivered
+    }
+
+    /// Submits an external or in-process peripheral trigger (`cron`, `webhook`, `sensor`)
+    /// onto `Timeline::Channel(source.id)` and enqueues it into Foreground's `PriorityInbox`.
+    pub async fn submit_trigger(
+        &self,
+        priority: Priority,
+        source: Source,
+        parts: Vec<Part>,
+        idempotency_key: Option<String>,
+    ) -> Result<AppendOutcome> {
+        self.submit_channel_input(priority, source, parts, idempotency_key, None)
+            .await
+    }
+
+    async fn submit_channel_input(
+        &self,
+        priority: Priority,
+        source: Source,
+        parts: Vec<Part>,
+        idempotency_key: Option<String>,
+        ack_session: Option<(&DataSession, String)>,
+    ) -> Result<AppendOutcome> {
+        validate_non_empty_parts(&parts)?;
+        if priority != Priority::Urgent && self.foreground_inbox.is_saturated() {
+            return Err(KernelError::InboxSaturated {
+                max_depth: self.foreground_inbox.max_depth(),
+            });
+        }
+
+        let kind = EventKind::User {
+            parts: parts.clone(),
+        };
+        pin_event_blobs(self.blobs.as_ref(), &kind).await?;
+
+        let outcome = self
+            .events
+            .append(NewEvent::channel(
+                source.id.clone(),
+                Some(source.clone()),
+                kind,
+                idempotency_key,
+            ))
+            .await?;
+
+        let should_push_event = match &outcome {
+            AppendOutcome::Created(event) => {
+                let pending = PendingChannelInput {
+                    event_id: event.id,
+                    source,
+                    parts,
+                    priority,
+                    enqueued: true,
+                };
+                self.state
+                    .set_typed(&pending_channel_key(event.id), &pending)
+                    .await?;
+                self.enqueue_pending_channel_event(event, pending).await?;
+                true
+            }
+            AppendOutcome::Duplicate(event) => {
+                let pending_key = pending_channel_key(event.id);
+                if let Some(pending) = self
+                    .state
+                    .get_typed::<PendingChannelInput>(&pending_key)
+                    .await?
+                    && !pending.enqueued
+                {
+                    let mut claimed = pending.clone();
+                    claimed.enqueued = true;
+                    if self
+                        .state
+                        .compare_and_set_typed(&pending_key, Some(&pending), &claimed)
+                        .await?
+                    {
+                        self.enqueue_pending_channel_event(event, claimed).await?;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+        };
+
+        // Causally send `Ack` to the submitting session strictly BEFORE broadcasting the persisted
+        // `User` `Event` so sending clients can deterministically suppress self-echoes.
+        if let Some((session, ack_key)) = ack_session {
+            session.send_reliable(DataServerFrame::Ack {
+                idempotency_key: ack_key,
+                event_id: outcome.event().id,
+            });
+        }
+        if should_push_event {
+            self.push_channel_event(outcome.event());
+        }
+        Ok(outcome)
+    }
+
+    async fn enqueue_pending_channel_event(
+        &self,
+        event: &Event,
+        mut pending: PendingChannelInput,
+    ) -> Result<()> {
+        let pending_key = pending_channel_key(event.id);
+        let header = format_source_header(&pending.source);
+        let envelope = Envelope {
+            source: Some(pending.source.clone()),
+            parts: prepend_attribution(&header, pending.parts.clone()),
+            priority: pending.priority,
+            channel_event_id: Some(event.id),
+            hop: 0,
+        };
+        if let Err(err) = self.foreground_inbox.deliver(envelope) {
+            pending.enqueued = false;
+            let _ = self.state.set_typed(&pending_key, &pending).await;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Processes a [`DataClientFrame`] received over an authenticated [`DataSession`].
+    pub async fn handle_data_frame(
+        &self,
+        session: &DataSession,
+        frame: DataClientFrame,
+    ) -> Result<()> {
+        match frame {
+            DataClientFrame::Sync { since_id, limit } => {
+                let clamped = usize::try_from(limit)
+                    .unwrap_or(self.max_sync_batch)
+                    .clamp(1, self.max_sync_batch);
+                let mut events = self
+                    .events
+                    .list_since(
+                        Timeline::Channel(session.source_id().as_str()),
+                        since_id,
+                        clamped.saturating_add(1),
+                    )
+                    .await?;
+                let has_more = events.len() > clamped;
+                if has_more {
+                    events.truncate(clamped);
+                }
+                session.send_reliable(DataServerFrame::Sync { events, has_more });
+                Ok(())
+            }
+            DataClientFrame::Send {
+                idempotency_key,
+                parts,
+                priority,
+                meta,
+            } => {
+                if idempotency_key.trim().is_empty() {
+                    return Err(KernelError::InvalidArgument(
+                        "'idempotency_key' must not be empty".to_owned(),
+                    ));
+                }
+                // Build authoritative Source from the authenticated session, allowing non-reserved
+                // per-message routing metadata (e.g. `chat_id`, `thread_id`) while keeping
+                // server-owned `label` immutable from `TokenPolicy`.
+                let mut authoritative_source = session.source().clone();
+                for (key, value) in meta {
+                    if key != RESERVED_SOURCE_LABEL_KEY {
+                        authoritative_source.meta.insert(key, value);
+                    }
+                }
+                let _ = self
+                    .submit_channel_input(
+                        priority,
+                        authoritative_source,
+                        parts,
+                        Some(idempotency_key.clone()),
+                        Some((session, idempotency_key)),
+                    )
+                    .await?;
+                Ok(())
+            }
+            DataClientFrame::Cancel => {
+                self.cancel_source_and_abort_foreground(session.source_id())
+                    .await;
+                Ok(())
+            }
+        }
+    }
+
+    pub(super) async fn recover_pending_channel_inputs(&self) -> Result<()> {
+        let pending_rows = self.state.scan(PENDING_CHANNEL_PREFIX, 1024).await?;
+        for (key, raw) in pending_rows {
+            if let Ok(mut item) = serde_json::from_value::<PendingChannelInput>(raw) {
+                let header = format_source_header(&item.source);
+                let delivered = self.foreground_inbox.deliver(Envelope {
+                    source: Some(item.source.clone()),
+                    parts: prepend_attribution(&header, item.parts.clone()),
+                    priority: item.priority,
+                    channel_event_id: Some(item.event_id),
+                    hop: 0,
+                });
+                if delivered.is_ok() && !item.enqueued {
+                    item.enqueued = true;
+                    let _ = self.state.set_typed(&key, &item).await;
+                }
+            } else {
+                let _ = self.state.delete(&key).await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn cancel_source_and_abort_foreground(&self, source_id: &SourceId) {
+        self.foreground_inbox.purge_source(source_id);
+
+        if let Ok(rows) = self.state.scan(PENDING_CHANNEL_PREFIX, 1024).await {
+            for (key, raw) in rows {
+                if let Ok(item) = serde_json::from_value::<PendingChannelInput>(raw)
+                    && &item.source.id == source_id
+                {
+                    let _ = self.state.delete(&key).await;
+                }
+            }
+        }
+
+        let token = {
+            let slot = self
+                .active_foreground_abort
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slot.as_ref().map(|(_, t)| t.clone())
+        };
+        if let Some(cancel) = token {
+            self.metrics.inc_preempted_steps();
+            cancel.cancel();
+        }
+    }
+}

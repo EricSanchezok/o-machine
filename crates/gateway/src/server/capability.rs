@@ -33,7 +33,7 @@ pub(super) async fn handle_ws_upgrade(
         Ok(policy) => policy,
         Err(err) => return error_response(&map_kernel_error(&err)),
     };
-    if !policy.allow_capability {
+    if !policy.planes.capability {
         return error_response(&GatewayError::Forbidden(format!(
             "token for '{}' lacks capability-plane permission",
             policy.source_id

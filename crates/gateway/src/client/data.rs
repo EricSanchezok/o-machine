@@ -9,7 +9,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use kernel::CancelToken;
-use proto::event::{Part, Priority, Source};
+use proto::Map;
+use proto::event::{Part, Priority};
 use proto::wire::{DataClientFrame, DataServerFrame};
 use tokio::sync::mpsc;
 
@@ -66,15 +67,14 @@ impl DataConnection {
     pub async fn send(
         &self,
         idempotency_key: impl Into<String>,
-        source: Source,
         parts: Vec<Part>,
         priority: Priority,
     ) -> Result<()> {
         self.send_frame(&DataClientFrame::Send {
             idempotency_key: idempotency_key.into(),
             parts,
-            source,
             priority,
+            meta: Map::new(),
         })
         .await
     }
@@ -171,15 +171,14 @@ impl ResilientDataConnection {
     pub async fn send(
         &self,
         idempotency_key: impl Into<String>,
-        source: Source,
         parts: Vec<Part>,
         priority: Priority,
     ) -> Result<()> {
         self.send_frame(DataClientFrame::Send {
             idempotency_key: idempotency_key.into(),
             parts,
-            source,
             priority,
+            meta: Map::new(),
         })
         .await
     }

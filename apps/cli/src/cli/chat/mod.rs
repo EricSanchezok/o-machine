@@ -9,7 +9,7 @@
 pub mod commands;
 pub mod stream;
 
-use std::io::{Write as _, stdout};
+use std::io::stdout;
 use std::path::Path;
 
 use clap::Args;
@@ -18,7 +18,7 @@ use host::fs::write_secret_0600_atomic;
 use host::theme::{
     ColorMode, error_badge, is_interactive_tty, muted, render_header, running_badge, warning_badge,
 };
-use proto::event::{Part, Priority, Source};
+use proto::event::{Part, Priority};
 use proto::wire::{DataServerFrame, StreamFrame};
 use rand::RngExt as _;
 use rustyline::{DefaultEditor, ExternalPrinter};
@@ -27,7 +27,7 @@ use tokio::sync::mpsc;
 
 use crate::cli::attach::upload_attachment;
 use crate::cli::chat::commands::{SlashCommand, parse_slash_command, slash_help_text};
-use crate::cli::chat::stream::{StreamOutput, StreamRenderer};
+use crate::cli::chat::stream::{StreamOutput, StreamRenderer, write_stream_outputs};
 use crate::cli::ui::{
     format_bytes, render_bots_table_string, render_status_string, render_usage_summary_string,
 };
@@ -47,17 +47,21 @@ pub struct ChatArgs {
     pub hide_thinking: bool,
 }
 
-enum ReplAction {
-    Line(String),
-    Exit,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnPhase {
+    Idle,
+    Streaming { cancel_requested: bool },
 }
 
-enum LineDisposition {
-    /// Local command or empty input completed immediately; re-show `› ` prompt.
-    ReadyForPrompt,
-    /// Sent input to Foreground; stay in streaming mode until `StreamFrame::End`.
-    AwaitingTurn,
-    /// User requested clean exit (`/exit` or `/quit`).
+impl TurnPhase {
+    #[inline]
+    const fn is_streaming(self) -> bool {
+        matches!(self, Self::Streaming { .. })
+    }
+}
+
+enum ReplAction {
+    Line(String),
     Exit,
 }
 
@@ -82,6 +86,308 @@ struct ChatIo {
     reader_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
+impl ChatIo {
+    async fn request_next_prompt(&self) {
+        if let Some(tx) = &self.prompt_req_tx {
+            let _ = tx.send(()).await;
+        }
+    }
+
+    fn print_idle_line(&mut self, line: String) {
+        if let Some(printer) = self.idle_printer.as_mut() {
+            printer.print_block(line);
+        } else {
+            println!("{line}");
+        }
+    }
+
+    async fn shutdown(mut self) {
+        drop(self.prompt_req_tx.take());
+        if let Some(handle) = self.reader_handle.take() {
+            let _ = handle.await;
+        }
+    }
+}
+
+struct ChatSession {
+    target: ConnectionTarget,
+    conn: ResilientDataConnection,
+    initial_history: u32,
+    renderer: StreamRenderer,
+    phase: TurnPhase,
+    prompt_started: bool,
+    idle_token_buf: String,
+    io: ChatIo,
+    mode: ColorMode,
+}
+
+impl ChatSession {
+    async fn run(mut self, mut action_rx: mpsc::Receiver<ReplAction>) {
+        loop {
+            let streaming = self.phase.is_streaming();
+            tokio::select! {
+                maybe_event = self.conn.recv() => {
+                    if !self.handle_data_event(maybe_event).await {
+                        break;
+                    }
+                }
+                maybe_action = action_rx.recv(), if !streaming => {
+                    match maybe_action {
+                        Some(ReplAction::Exit) | None => {
+                            self.conn.close();
+                            break;
+                        }
+                        Some(ReplAction::Line(line)) => {
+                            if !self.handle_user_line(&line).await {
+                                self.conn.close();
+                                break;
+                            }
+                        }
+                    }
+                }
+                _ = tokio::signal::ctrl_c(), if streaming => {
+                    self.handle_streaming_ctrl_c().await;
+                }
+            }
+        }
+        self.io.shutdown().await;
+    }
+
+    async fn handle_data_event(&mut self, maybe_event: Option<DataEvent>) -> bool {
+        match maybe_event {
+            Some(DataEvent::Connected { reconnected }) => {
+                let status = if reconnected {
+                    "Reconnected"
+                } else {
+                    "Connected"
+                };
+                let badge = running_badge(status, &self.target.client.active_endpoint(), self.mode);
+                if self.phase.is_streaming() || !self.prompt_started {
+                    println!("{badge}");
+                } else {
+                    self.io.print_idle_line(badge);
+                }
+                if !reconnected && self.initial_history > 0 {
+                    let _ = self.conn.sync(0, self.initial_history).await;
+                }
+                if !self.prompt_started {
+                    self.prompt_started = true;
+                    self.io.request_next_prompt().await;
+                }
+                true
+            }
+            Some(DataEvent::Frame(frame)) => {
+                let ended = matches!(
+                    frame,
+                    DataServerFrame::Stream {
+                        frame: StreamFrame::End { .. },
+                        ..
+                    }
+                );
+                let outputs = self.renderer.handle_frame(frame);
+                if self.phase.is_streaming() {
+                    write_stream_outputs(&mut stdout().lock(), &outputs);
+                    if ended {
+                        self.phase = TurnPhase::Idle;
+                        self.io.request_next_prompt().await;
+                    }
+                } else {
+                    self.emit_outputs_idle(&outputs);
+                }
+                true
+            }
+            Some(DataEvent::Disconnected { error, will_retry }) => {
+                let msg = if will_retry {
+                    format!("Connection lost ({error}); reconnecting...")
+                } else {
+                    format!("Disconnected: {error}")
+                };
+                if self.phase.is_streaming() {
+                    write_stream_outputs(&mut stdout().lock(), &self.renderer.finish_turn());
+                    println!("{}", warning_badge(&msg, self.mode));
+                    self.phase = TurnPhase::Idle;
+                    self.io.request_next_prompt().await;
+                } else {
+                    self.io.print_idle_line(warning_badge(&msg, self.mode));
+                }
+                true
+            }
+            Some(DataEvent::Closed) | None => {
+                if self.phase.is_streaming() {
+                    write_stream_outputs(&mut stdout().lock(), &self.renderer.finish_turn());
+                    self.phase = TurnPhase::Idle;
+                }
+                false
+            }
+        }
+    }
+
+    async fn handle_user_line(&mut self, raw_line: &str) -> bool {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            self.io.request_next_prompt().await;
+            return true;
+        }
+        if let Some(cmd) = parse_slash_command(trimmed) {
+            return self.handle_slash_command(cmd).await;
+        }
+        self.send_parts(vec![Part::text(trimmed)], Priority::High)
+            .await;
+        true
+    }
+
+    async fn handle_slash_command(&mut self, cmd: SlashCommand) -> bool {
+        match cmd {
+            SlashCommand::Exit => return false,
+            SlashCommand::Help => println!("{}", slash_help_text()),
+            SlashCommand::Cancel => {
+                println!("{}", muted("Cancelling active turn...", self.mode));
+                if let Err(err) = self.conn.cancel().await {
+                    println!("{}", error_badge(&err.to_string(), self.mode));
+                }
+            }
+            SlashCommand::Think(explicit) => {
+                let next = explicit.unwrap_or(!self.renderer.show_thinking());
+                write_stream_outputs(&mut stdout().lock(), &self.renderer.set_show_thinking(next));
+                let state = if next { "on" } else { "off" };
+                println!(
+                    "{}",
+                    muted(&format!("Live thinking stream: {state}"), self.mode)
+                );
+            }
+            SlashCommand::Urgent(msg) => {
+                if msg.is_empty() {
+                    println!("{}", warning_badge("Usage: /urgent <message>", self.mode));
+                } else {
+                    self.send_parts(vec![Part::text(msg)], Priority::Urgent)
+                        .await;
+                    return true;
+                }
+            }
+            SlashCommand::Attach { path, caption } => {
+                if path.as_os_str().is_empty() {
+                    println!(
+                        "{}",
+                        warning_badge("Usage: /attach <path> [caption]", self.mode)
+                    );
+                } else {
+                    match upload_attachment(&self.target.client, &path).await {
+                        Ok((blob_part, receipt)) => {
+                            println!(
+                                "{}",
+                                muted(
+                                    &format!(
+                                        "Uploaded {} ({}, {})",
+                                        receipt.name.as_deref().unwrap_or("file"),
+                                        receipt.mime,
+                                        format_bytes(receipt.size_bytes)
+                                    ),
+                                    self.mode,
+                                )
+                            );
+                            let mut parts = vec![blob_part];
+                            if let Some(text) = caption {
+                                parts.push(Part::text(text));
+                            }
+                            self.send_parts(parts, Priority::High).await;
+                            return true;
+                        }
+                        Err(err) => println!("{}", error_badge(&err.to_string(), self.mode)),
+                    }
+                }
+            }
+            SlashCommand::Bots => match self.target.client.roster_bots().await {
+                Ok(bots) => println!("{}", render_bots_table_string(&bots, self.mode)),
+                Err(err) => println!("{}", error_badge(&err.to_string(), self.mode)),
+            },
+            SlashCommand::Status => match self.target.client.status().await {
+                Ok(snap) => println!(
+                    "{}",
+                    render_status_string(
+                        &self.target.machine_label,
+                        &self.target.client.active_endpoint(),
+                        &snap,
+                        self.mode,
+                    )
+                ),
+                Err(err) => println!("{}", error_badge(&err.to_string(), self.mode)),
+            },
+            SlashCommand::Usage => match self.target.client.usage_summary(None, None, None).await {
+                Ok(summary) => println!("{}", render_usage_summary_string(&summary, self.mode)),
+                Err(err) => println!("{}", error_badge(&err.to_string(), self.mode)),
+            },
+            SlashCommand::Unknown(token) => {
+                println!(
+                    "{}",
+                    warning_badge(
+                        &format!("Unknown command '{token}'. Type /help for available commands."),
+                        self.mode,
+                    )
+                );
+            }
+        }
+        self.io.request_next_prompt().await;
+        true
+    }
+
+    async fn send_parts(&mut self, parts: Vec<Part>, priority: Priority) {
+        let key = next_idempotency_key();
+        if let Err(err) = self.conn.send(key, parts, priority).await {
+            println!("{}", error_badge(&err.to_string(), self.mode));
+            self.io.request_next_prompt().await;
+        } else {
+            self.phase = TurnPhase::Streaming {
+                cancel_requested: false,
+            };
+        }
+    }
+
+    async fn handle_streaming_ctrl_c(&mut self) {
+        match self.phase {
+            TurnPhase::Streaming {
+                cancel_requested: false,
+            } => {
+                self.phase = TurnPhase::Streaming {
+                    cancel_requested: true,
+                };
+                write_stream_outputs(&mut stdout().lock(), &self.renderer.finish_turn());
+                println!("{}", muted("  (cancelling active turn...)", self.mode));
+                let _ = self.conn.cancel().await;
+            }
+            TurnPhase::Streaming {
+                cancel_requested: true,
+            } => {
+                write_stream_outputs(&mut stdout().lock(), &self.renderer.finish_turn());
+                self.phase = TurnPhase::Idle;
+                self.io.request_next_prompt().await;
+            }
+            TurnPhase::Idle => {}
+        }
+    }
+
+    fn emit_outputs_idle(&mut self, outputs: &[StreamOutput]) {
+        for item in outputs {
+            match item {
+                StreamOutput::Token(chunk) => {
+                    self.idle_token_buf.push_str(chunk);
+                    while let Some(pos) = self.idle_token_buf.find('\n') {
+                        let line: String = self.idle_token_buf.drain(..=pos).collect();
+                        let trimmed = line.trim_end_matches('\n').to_owned();
+                        self.io.print_idle_line(trimmed);
+                    }
+                }
+                StreamOutput::Block(block) => {
+                    if !self.idle_token_buf.is_empty() {
+                        let tail = std::mem::take(&mut self.idle_token_buf);
+                        self.io.print_idle_line(tail);
+                    }
+                    self.io.print_idle_line(block.clone());
+                }
+            }
+        }
+    }
+}
+
 /// Runs the interactive (or piped) token-streaming `o-machine chat` session.
 pub async fn run_chat(target_opts: &TargetOptions, args: &ChatArgs) -> Result<()> {
     let target = ConnectionTarget::resolve(target_opts)?;
@@ -90,7 +396,7 @@ pub async fn run_chat(target_opts: &TargetOptions, args: &ChatArgs) -> Result<()
 
     println!(
         "{}",
-        render_header(&format!("Chat · {}", target.label), mode)
+        render_header(&format!("Chat · {}", target.machine_label), mode)
     );
     println!(
         "{}",
@@ -100,88 +406,22 @@ pub async fn run_chat(target_opts: &TargetOptions, args: &ChatArgs) -> Result<()
         )
     );
 
-    let mut conn = target.client.connect_data_resilient("cli", 0);
-    let (action_tx, mut action_rx) = mpsc::channel::<ReplAction>(32);
-    let mut io = spawn_chat_io(&layout, mode, action_tx)?;
+    let conn = target.client.connect_data_resilient("cli", 0);
+    let (action_tx, action_rx) = mpsc::channel::<ReplAction>(32);
+    let io = spawn_chat_io(&layout, mode, action_tx)?;
 
-    let mut renderer = StreamRenderer::new(mode, !args.hide_thinking);
-    let mut awaiting_turn = false;
-    let mut cancel_requested = false;
-    let mut prompt_started = false;
-    let mut idle_token_buf = String::new();
-
-    loop {
-        tokio::select! {
-            maybe_event = conn.recv() => {
-                let keep_going = handle_data_event(
-                    maybe_event,
-                    &target,
-                    &conn,
-                    args.history,
-                    &mut renderer,
-                    &mut awaiting_turn,
-                    &mut cancel_requested,
-                    &mut prompt_started,
-                    &mut idle_token_buf,
-                    &mut io,
-                    mode,
-                )
-                .await;
-                if !keep_going {
-                    break;
-                }
-            }
-            maybe_action = action_rx.recv(), if !awaiting_turn => {
-                match maybe_action {
-                    Some(ReplAction::Exit) | None => {
-                        conn.close();
-                        break;
-                    }
-                    Some(ReplAction::Line(line)) => {
-                        match handle_user_line(
-                            &line,
-                            &target,
-                            &conn,
-                            &mut renderer,
-                            mode,
-                        )
-                        .await
-                        {
-                            LineDisposition::Exit => {
-                                conn.close();
-                                break;
-                            }
-                            LineDisposition::AwaitingTurn => {
-                                awaiting_turn = true;
-                                cancel_requested = false;
-                            }
-                            LineDisposition::ReadyForPrompt => {
-                                request_next_prompt(io.prompt_req_tx.as_ref()).await;
-                            }
-                        }
-                    }
-                }
-            }
-            _ = tokio::signal::ctrl_c(), if awaiting_turn => {
-                if cancel_requested {
-                    emit_outputs_direct(&renderer.finish_turn());
-                    awaiting_turn = false;
-                    cancel_requested = false;
-                    request_next_prompt(io.prompt_req_tx.as_ref()).await;
-                } else {
-                    cancel_requested = true;
-                    emit_outputs_direct(&renderer.finish_turn());
-                    println!("{}", muted("  (cancelling active turn...)", mode));
-                    let _ = conn.cancel().await;
-                }
-            }
-        }
-    }
-
-    drop(io.prompt_req_tx);
-    if let Some(handle) = io.reader_handle {
-        let _ = handle.await;
-    }
+    let session = ChatSession {
+        target,
+        conn,
+        initial_history: args.history,
+        renderer: StreamRenderer::new(mode, !args.hide_thinking),
+        phase: TurnPhase::Idle,
+        prompt_started: false,
+        idle_token_buf: String::new(),
+        io,
+        mode,
+    };
+    session.run(action_rx).await;
     Ok(())
 }
 
@@ -233,279 +473,6 @@ fn spawn_chat_io(
             prompt_req_tx: None,
             reader_handle: Some(handle),
         })
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn handle_data_event(
-    maybe_event: Option<DataEvent>,
-    target: &ConnectionTarget,
-    conn: &ResilientDataConnection,
-    initial_history: u32,
-    renderer: &mut StreamRenderer,
-    awaiting_turn: &mut bool,
-    cancel_requested: &mut bool,
-    prompt_started: &mut bool,
-    idle_token_buf: &mut String,
-    io: &mut ChatIo,
-    mode: ColorMode,
-) -> bool {
-    match maybe_event {
-        Some(DataEvent::Connected { reconnected }) => {
-            let status = if reconnected {
-                "Reconnected"
-            } else {
-                "Connected"
-            };
-            let badge = running_badge(status, &target.client.active_endpoint(), mode);
-            if *awaiting_turn || !*prompt_started {
-                println!("{badge}");
-            } else {
-                emit_idle_line(io, badge);
-            }
-            if !reconnected && initial_history > 0 {
-                let _ = conn.sync(0, initial_history).await;
-            }
-            if !*prompt_started {
-                *prompt_started = true;
-                request_next_prompt(io.prompt_req_tx.as_ref()).await;
-            }
-            true
-        }
-        Some(DataEvent::Frame(frame)) => {
-            let ended = matches!(
-                frame,
-                DataServerFrame::Stream {
-                    frame: StreamFrame::End { .. },
-                    ..
-                }
-            );
-            let outputs = renderer.handle_frame(frame);
-            if *awaiting_turn {
-                emit_outputs_direct(&outputs);
-                if ended {
-                    *awaiting_turn = false;
-                    *cancel_requested = false;
-                    request_next_prompt(io.prompt_req_tx.as_ref()).await;
-                }
-            } else {
-                emit_outputs_idle(io, &outputs, idle_token_buf);
-            }
-            true
-        }
-        Some(DataEvent::Disconnected { error, will_retry }) => {
-            let msg = if will_retry {
-                format!("Connection lost ({error}); reconnecting...")
-            } else {
-                format!("Disconnected: {error}")
-            };
-            if *awaiting_turn {
-                emit_outputs_direct(&renderer.finish_turn());
-                println!("{}", warning_badge(&msg, mode));
-                *awaiting_turn = false;
-                *cancel_requested = false;
-                request_next_prompt(io.prompt_req_tx.as_ref()).await;
-            } else {
-                emit_idle_line(io, warning_badge(&msg, mode));
-            }
-            true
-        }
-        Some(DataEvent::Closed) | None => {
-            if *awaiting_turn {
-                emit_outputs_direct(&renderer.finish_turn());
-                *awaiting_turn = false;
-            }
-            false
-        }
-    }
-}
-
-async fn handle_user_line(
-    raw_line: &str,
-    target: &ConnectionTarget,
-    conn: &ResilientDataConnection,
-    renderer: &mut StreamRenderer,
-    mode: ColorMode,
-) -> LineDisposition {
-    let trimmed = raw_line.trim();
-    if trimmed.is_empty() {
-        return LineDisposition::ReadyForPrompt;
-    }
-
-    if let Some(cmd) = parse_slash_command(trimmed) {
-        return handle_slash_command(cmd, target, conn, renderer, mode).await;
-    }
-
-    send_chat_parts(
-        conn,
-        target,
-        vec![Part::text(trimmed)],
-        Priority::High,
-        mode,
-    )
-    .await
-}
-
-async fn handle_slash_command(
-    cmd: SlashCommand,
-    target: &ConnectionTarget,
-    conn: &ResilientDataConnection,
-    renderer: &mut StreamRenderer,
-    mode: ColorMode,
-) -> LineDisposition {
-    match cmd {
-        SlashCommand::Exit => return LineDisposition::Exit,
-        SlashCommand::Help => println!("{}", slash_help_text()),
-        SlashCommand::Cancel => {
-            println!("{}", muted("Cancelling active turn...", mode));
-            if let Err(err) = conn.cancel().await {
-                println!("{}", error_badge(&err.to_string(), mode));
-            }
-        }
-        SlashCommand::Think(explicit) => {
-            let next = explicit.unwrap_or(!renderer.show_thinking());
-            emit_outputs_direct(&renderer.set_show_thinking(next));
-            let state = if next { "on" } else { "off" };
-            println!("{}", muted(&format!("Live thinking stream: {state}"), mode));
-        }
-        SlashCommand::Urgent(msg) => {
-            if msg.is_empty() {
-                println!("{}", warning_badge("Usage: /urgent <message>", mode));
-            } else {
-                return send_chat_parts(
-                    conn,
-                    target,
-                    vec![Part::text(msg)],
-                    Priority::Urgent,
-                    mode,
-                )
-                .await;
-            }
-        }
-        SlashCommand::Attach { path, caption } => {
-            if path.as_os_str().is_empty() {
-                println!("{}", warning_badge("Usage: /attach <path> [caption]", mode));
-                return LineDisposition::ReadyForPrompt;
-            }
-            match upload_attachment(&target.client, &path).await {
-                Ok((blob_part, receipt)) => {
-                    println!(
-                        "{}",
-                        muted(
-                            &format!(
-                                "Uploaded {} ({}, {})",
-                                receipt.name.as_deref().unwrap_or("file"),
-                                receipt.mime,
-                                format_bytes(receipt.size_bytes)
-                            ),
-                            mode,
-                        )
-                    );
-                    let mut parts = vec![blob_part];
-                    if let Some(text) = caption {
-                        parts.push(Part::text(text));
-                    }
-                    return send_chat_parts(conn, target, parts, Priority::High, mode).await;
-                }
-                Err(err) => println!("{}", error_badge(&err.to_string(), mode)),
-            }
-        }
-        SlashCommand::Bots => match target.client.roster_bots().await {
-            Ok(bots) => println!("{}", render_bots_table_string(&bots, mode)),
-            Err(err) => println!("{}", error_badge(&err.to_string(), mode)),
-        },
-        SlashCommand::Status => match target.client.status().await {
-            Ok(snap) => println!(
-                "{}",
-                render_status_string(&target.label, &target.client.active_endpoint(), &snap, mode,)
-            ),
-            Err(err) => println!("{}", error_badge(&err.to_string(), mode)),
-        },
-        SlashCommand::Usage => match target.client.usage_summary(None, None, None).await {
-            Ok(summary) => println!("{}", render_usage_summary_string(&summary, mode)),
-            Err(err) => println!("{}", error_badge(&err.to_string(), mode)),
-        },
-        SlashCommand::Unknown(token) => {
-            println!(
-                "{}",
-                warning_badge(
-                    &format!("Unknown command '{token}'. Type /help for available commands."),
-                    mode,
-                )
-            );
-        }
-    }
-    LineDisposition::ReadyForPrompt
-}
-
-async fn send_chat_parts(
-    conn: &ResilientDataConnection,
-    target: &ConnectionTarget,
-    parts: Vec<Part>,
-    priority: Priority,
-    mode: ColorMode,
-) -> LineDisposition {
-    let source = Source::new(target.source_id.clone(), "cli");
-    let key = next_idempotency_key();
-    if let Err(err) = conn.send(key, source, parts, priority).await {
-        println!("{}", error_badge(&err.to_string(), mode));
-        LineDisposition::ReadyForPrompt
-    } else {
-        LineDisposition::AwaitingTurn
-    }
-}
-
-fn emit_outputs_direct(outputs: &[StreamOutput]) {
-    if outputs.is_empty() {
-        return;
-    }
-    let mut out = stdout().lock();
-    for item in outputs {
-        match item {
-            StreamOutput::Token(chunk) => {
-                let _ = write!(out, "{chunk}");
-            }
-            StreamOutput::Block(block) => {
-                let _ = writeln!(out, "{block}");
-            }
-        }
-    }
-    let _ = out.flush();
-}
-
-fn emit_outputs_idle(io: &mut ChatIo, outputs: &[StreamOutput], token_buf: &mut String) {
-    for item in outputs {
-        match item {
-            StreamOutput::Token(chunk) => {
-                token_buf.push_str(chunk);
-                while let Some(pos) = token_buf.find('\n') {
-                    let line: String = token_buf.drain(..=pos).collect();
-                    let trimmed = line.trim_end_matches('\n').to_owned();
-                    emit_idle_line(io, trimmed);
-                }
-            }
-            StreamOutput::Block(block) => {
-                if !token_buf.is_empty() {
-                    let tail = std::mem::take(token_buf);
-                    emit_idle_line(io, tail);
-                }
-                emit_idle_line(io, block.clone());
-            }
-        }
-    }
-}
-
-fn emit_idle_line(io: &mut ChatIo, line: String) {
-    if let Some(printer) = io.idle_printer.as_mut() {
-        printer.print_block(line);
-    } else {
-        println!("{line}");
-    }
-}
-
-async fn request_next_prompt(prompt_req_tx: Option<&mpsc::Sender<()>>) {
-    if let Some(tx) = prompt_req_tx {
-        let _ = tx.send(()).await;
     }
 }
 

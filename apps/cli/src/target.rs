@@ -39,8 +39,8 @@ pub struct ConnectionTarget {
     pub client: OMachineClient,
     /// Authoritative [`SourceId`] bound to the active bearer token.
     pub source_id: SourceId,
-    /// Human-readable display label (paired profile alias or active endpoint URL).
-    pub label: String,
+    /// Human-readable server target label (paired profile alias/display name or active endpoint URL).
+    pub machine_label: String,
     /// Local profile alias when resolved from [`MachineStore`] (`None` in stateless ad-hoc mode).
     pub machine_name: Option<String>,
     /// Cryptographically pinned [`MachineId`] when loaded from [`MachineStore`].
@@ -65,11 +65,11 @@ impl ConnectionTarget {
                 let source_id = SourceId::new(raw_source)?;
                 let cfg = ClientConfig::new(ep, tok);
                 let client = OMachineClient::new(cfg)?;
-                let label = client.active_endpoint();
+                let machine_label = client.active_endpoint();
                 Ok(Self {
                     client,
                     source_id,
-                    label,
+                    machine_label,
                     machine_name: None,
                     machine_id: None,
                 })
@@ -89,14 +89,14 @@ impl ConnectionTarget {
                 );
                 cfg.expected_machine_id = Some(loaded.profile.machine_id.clone());
                 let client = OMachineClient::new(cfg)?;
-                let label = loaded.profile.display_name.as_deref().map_or_else(
+                let machine_label = loaded.profile.display_name.as_deref().map_or_else(
                     || loaded.name.clone(),
                     |dn| format!("{} ({dn})", loaded.name),
                 );
                 Ok(Self {
                     client,
                     source_id: loaded.profile.source_id,
-                    label,
+                    machine_label,
                     machine_name: Some(loaded.name),
                     machine_id: Some(loaded.profile.machine_id),
                 })

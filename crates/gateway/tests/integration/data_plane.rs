@@ -9,9 +9,9 @@ use std::sync::Arc;
 
 use gateway::codec::CodecKind;
 use gateway::protocol::{BEARER_SUBPROTOCOL_PREFIX, SUBPROTOCOL_GZIP};
-use proto::SourceId;
 use proto::event::{EventKind, Part, Priority, Source};
-use proto::wire::{DataServerFrame, StreamFrame};
+use proto::wire::{DataClientFrame, DataServerFrame, StreamFrame};
+use proto::{Map, SourceId};
 use serde_json::json;
 use tokio::sync::Notify;
 use tokio_tungstenite::connect_async;
@@ -41,14 +41,8 @@ async fn data_plane_send_ack_stream_event_idempotency_and_sync() -> TestResult {
     let mut conn = client.connect_data("cli").await?;
     assert_eq!(conn.codec(), CodecKind::Json);
 
-    let source = Source::new(SourceId::new("cli:alice")?, "cli");
-    conn.send(
-        "idem-1",
-        source.clone(),
-        vec![Part::text("ping")],
-        Priority::High,
-    )
-    .await?;
+    conn.send("idem-1", vec![Part::text("ping")], Priority::High)
+        .await?;
 
     let mut ack_event_id = None;
     let mut saw_user_echo_after_ack = false;
@@ -104,7 +98,7 @@ async fn data_plane_send_ack_stream_event_idempotency_and_sync() -> TestResult {
     assert_eq!(saw_reply_event.as_deref(), Some("Hello from O-Machine!"));
 
     // Retrying with the same idempotency_key returns the exact same event_id without duplicating!
-    conn.send("idem-1", source, vec![Part::text("ping")], Priority::High)
+    conn.send("idem-1", vec![Part::text("ping")], Priority::High)
         .await?;
     let Some(dup_ack) = timeout_op("duplicate ack", conn.recv()).await? else {
         return Err("WS closed before duplicate Ack".into());
@@ -175,13 +169,8 @@ async fn data_plane_gzip_codec_and_browser_subprotocol_never_echoes_bearer() -> 
     assert_eq!(conn.codec(), CodecKind::GzipJson);
 
     let big_text = "compressed-gateway-message ".repeat(1024);
-    conn.send(
-        "idem-gzip",
-        Source::new(SourceId::new("cli:alice")?, "web"),
-        vec![Part::text(big_text)],
-        Priority::High,
-    )
-    .await?;
+    conn.send("idem-gzip", vec![Part::text(big_text)], Priority::High)
+        .await?;
 
     let mut saw_outbound = false;
     let mut saw_end = false;
@@ -210,7 +199,8 @@ async fn data_plane_gzip_codec_and_browser_subprotocol_never_echoes_bearer() -> 
 }
 
 #[tokio::test]
-async fn data_plane_cancel_aborts_turn_and_source_spoof_is_rejected() -> TestResult {
+async fn data_plane_cancel_aborts_turn_and_enforces_server_authoritative_source_and_meta()
+-> TestResult {
     let rig = GatewayTestRig::start().await?;
     let started = Arc::new(Notify::new());
     rig.oracle.push(ScriptedStep::WaitUntilCancelled {
@@ -222,7 +212,6 @@ async fn data_plane_cancel_aborts_turn_and_source_spoof_is_rejected() -> TestRes
 
     conn.send(
         "idem-cancel",
-        Source::new(SourceId::new("cli:alice")?, "cli"),
         vec![Part::text("run slow task")],
         Priority::High,
     )
@@ -247,34 +236,54 @@ async fn data_plane_cancel_aborts_turn_and_source_spoof_is_rejected() -> TestRes
         }
     }
 
-    // Attempt to spoof another user's SourceId on `cli:alice`'s authenticated connection.
-    conn.send(
-        "idem-spoof",
-        Source::new(SourceId::new("cli:bob")?, "cli"),
-        vec![Part::text("spoofed!")],
-        Priority::High,
-    )
+    // Send per-message metadata containing a custom routing field (`chat_id`) AND a spoofed
+    // reserved `label` field: server must keep `TokenPolicy.label` immutable while preserving `chat_id`.
+    rig.oracle.push(ScriptedStep::turn(text_turn("done")));
+    let mut meta = Map::new();
+    meta.insert("chat_id".to_owned(), json!("oc_999"));
+    meta.insert("label".to_owned(), json!("Spoofed Label"));
+    conn.send_frame(&DataClientFrame::Send {
+        idempotency_key: "idem-meta-1".to_owned(),
+        parts: vec![Part::text("verify authoritative label")],
+        priority: Priority::High,
+        meta,
+    })
     .await?;
 
-    let mut saw_unauth_error = false;
-    let mut saw_close = false;
-    for _ in 0..4 {
-        match timeout_op("spoof reaction", conn.recv()).await? {
-            Some(Ok(DataServerFrame::Stream {
-                frame: StreamFrame::Error { code, .. },
-                ..
-            })) if code == "unauthorized" => saw_unauth_error = true,
-            Some(Err(_)) | None => {
-                saw_close = true;
-                break;
+    let mut observed_user_source: Option<Source> = None;
+    loop {
+        let Some(frame) = timeout_op("meta frame", conn.recv()).await? else {
+            return Err("WS closed before meta turn ended".into());
+        };
+        match frame? {
+            DataServerFrame::Event { event } if matches!(event.kind, EventKind::User { .. }) => {
+                observed_user_source = event.source;
             }
+            DataServerFrame::Stream {
+                frame: StreamFrame::End { .. },
+                ..
+            } => break,
             _ => {}
         }
     }
-    assert!(saw_unauth_error, "expected unauthorized StreamFrame::Error");
-    assert!(
-        saw_close,
-        "expected server to close connection on source spoof"
+    let src = observed_user_source.ok_or("expected User Event carrying authoritative source")?;
+    assert_eq!(src.id.as_str(), "cli:alice");
+    assert_eq!(src.kind, "cli");
+    assert_eq!(
+        src.meta.get("label").and_then(proto::Value::as_str),
+        Some("Alice's MacBook")
     );
+    assert_eq!(
+        src.meta.get("chat_id").and_then(proto::Value::as_str),
+        Some("oc_999")
+    );
+
+    // Direct session connect with mismatched SourceId is strictly rejected.
+    let mismatch = rig
+        .kernel
+        .gateway()
+        .connect_data(TOKEN_DATA, Source::new(SourceId::new("cli:bob")?, "cli"));
+    assert!(mismatch.is_err());
+    conn.close().await;
     Ok(())
 }

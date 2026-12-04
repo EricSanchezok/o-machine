@@ -176,19 +176,15 @@ async fn server_closed_loop_peer_pairing_profile_update_and_offline_rotation() -
     assert!(qr_art.lines().count() > 10);
 
     // 2. Peer A (Mac) redeems open startup QR -> derives `cli:mac` & persists label.
-    let device_a = OMachineClient::pair_from_uri_with(
+    let device_a = OMachineClient::pair_from_uri(
         &startup_uri,
-        PairOptions {
-            device_label: Some("Mac".to_owned()),
-            device_kind: Some("cli".to_owned()),
-            source_id: None,
-        },
+        PairOptions::for_surface("cli", Some("Mac".to_owned())),
     )
     .await?;
     assert_eq!(device_a.machine_id, original_id);
     assert_eq!(device_a.source_id.as_str(), "cli:mac");
     assert_eq!(device_a.label.as_deref(), Some("Mac"));
-    assert!(device_a.allow_control);
+    assert!(device_a.planes.control);
     assert_eq!(daemon.kernel().gateway().token_count(), 1);
 
     // 3. Peer A issues pinned Data-only ticket for a restricted phone bridge.
@@ -198,10 +194,11 @@ async fn server_closed_loop_peer_pairing_profile_update_and_offline_rotation() -
             "mobile:iphone",
         )?)))
         .await?;
-    let device_b = OMachineClient::pair_from_uri(&b_ticket.uri, Some("iPhone".to_owned())).await?;
+    let device_b =
+        OMachineClient::pair_from_uri(&b_ticket.uri, PairOptions::with_label("iPhone")).await?;
     assert_eq!(device_b.machine_id, original_id);
-    assert!(device_b.allow_data);
-    assert!(!device_b.allow_control);
+    assert!(device_b.planes.data);
+    assert!(!device_b.planes.control);
     assert!(matches!(
         device_b
             .client
@@ -253,7 +250,7 @@ async fn server_closed_loop_peer_pairing_profile_update_and_offline_rotation() -
         .ok_or("restarted startup ticket missing")?
         .uri
         .clone();
-    let verified_client = OMachineClient::pair_from_uri(&uri2, None).await?;
+    let verified_client = OMachineClient::pair_from_uri(&uri2, PairOptions::default()).await?;
     let live_snap = verified_client.client.fetch_identity(true).await?;
     assert_eq!(live_snap.machine_id, original_id);
     assert_eq!(live_snap.log.events.len(), 2);

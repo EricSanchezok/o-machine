@@ -9,16 +9,16 @@
 use std::time::Duration;
 
 use proto::event::{Part, Priority};
-use proto::identity::IdentityProfilePatch;
+use proto::identity::{CreatePairingRequest, IdentityProfilePatch};
 use proto::{BlobId, BotId, SourceId, Value};
 use serde_json::json;
 
 use crate::bot::BotPool;
 use crate::capability::Caller;
 use crate::error::{KernelError, Result};
+use crate::gateway::Gateway;
 use crate::gateway::auth::{TokenPolicy, parse_sha256_hex, sha256_digest};
 use crate::gateway::pairing::PairingPolicy;
-use crate::gateway::session::Gateway;
 use crate::runtime::{RuntimeConfigPatch, StaticSlot};
 use crate::store::{BotQuery, Timeline};
 
@@ -358,7 +358,7 @@ async fn dispatch_identity_or_pair_op(gw: &Gateway, op: &str, payload: Value) ->
             let profile = gw.update_identity_profile(patch).await?;
             Ok(json!({ "profile": profile }))
         }
-        "pair.create" => control_pair_create(gw, &payload).await,
+        "pair.create" => control_pair_create(gw, payload).await,
         "pair.list" => Ok(json!({ "tickets": gw.list_pairing_tickets() })),
         "pair.revoke" => {
             let ticket_id = required_str(&payload, "ticket_id")?;
@@ -371,61 +371,23 @@ async fn dispatch_identity_or_pair_op(gw: &Gateway, op: &str, payload: Value) ->
     }
 }
 
-async fn control_pair_create(gw: &Gateway, payload: &Value) -> Result<Value> {
-    let source_id = match payload.get("source_id") {
-        Some(Value::Null) | None => None,
-        Some(val) => {
-            let raw = val.as_str().ok_or_else(|| {
-                KernelError::InvalidArgument("'source_id' must be a string or null".to_owned())
-            })?;
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(SourceId::new(trimmed)?)
-            }
-        }
-    };
-    let allow_data = payload
-        .get("allow_data")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let allow_control = payload
-        .get("allow_control")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let allow_capability = payload
-        .get("allow_capability")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
+async fn control_pair_create(gw: &Gateway, payload: Value) -> Result<Value> {
+    let req: CreatePairingRequest = serde_json::from_value(payload)
+        .map_err(|e| KernelError::InvalidArgument(format!("invalid pair.create payload: {e}")))?;
     let policy = PairingPolicy {
-        source_id,
-        allow_data,
-        allow_control,
-        allow_capability,
+        source_id: req.source_id,
+        planes: req.planes,
     };
-    let ttl = payload
-        .get("ttl_secs")
-        .and_then(Value::as_u64)
-        .map(Duration::from_secs);
-    let label = payload
-        .get("label")
-        .and_then(Value::as_str)
+    let ttl = req.ttl_secs.map(Duration::from_secs);
+    let label = req
+        .label
+        .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let endpoints_override = match payload.get("endpoints") {
-        Some(val) => {
-            let eps: Vec<String> = serde_json::from_value(val.clone()).map_err(|e| {
-                KernelError::InvalidArgument(format!("invalid 'endpoints' array: {e}"))
-            })?;
-            Some(eps)
-        }
-        None => None,
-    };
 
     let (summary, ticket) = gw
-        .create_pairing_ticket(policy, ttl, label, endpoints_override)
+        .create_pairing_ticket(policy, ttl, label, req.endpoints)
         .await?;
     let uri = ticket
         .to_uri()

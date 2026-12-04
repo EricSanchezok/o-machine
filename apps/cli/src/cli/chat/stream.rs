@@ -7,6 +7,7 @@
 //! complete [`StreamOutput::Block`] lines.
 
 use std::collections::HashSet;
+use std::io::Write;
 
 use host::theme::{ColorMode, accent, error_badge, muted};
 use proto::event::{Event, EventKind};
@@ -21,6 +22,25 @@ pub enum StreamOutput {
     Token(String),
     /// Complete logical line or card block (rendered on its own line).
     Block(String),
+}
+
+/// Writes rendered [`StreamOutput`] items directly to `writer` and flushes immediately so
+/// token-by-token reasoning and monologue slices appear on screen with zero buffering delay.
+pub fn write_stream_outputs(writer: &mut impl Write, outputs: &[StreamOutput]) {
+    if outputs.is_empty() {
+        return;
+    }
+    for item in outputs {
+        match item {
+            StreamOutput::Token(chunk) => {
+                let _ = write!(writer, "{chunk}");
+            }
+            StreamOutput::Block(block) => {
+                let _ = writeln!(writer, "{block}");
+            }
+        }
+    }
+    let _ = writer.flush();
 }
 
 /// Pure state machine converting [`DataServerFrame`] events into real-time token chunks and blocks.

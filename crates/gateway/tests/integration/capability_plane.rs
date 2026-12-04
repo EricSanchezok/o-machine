@@ -80,7 +80,6 @@ async fn capability_plane_remote_invoke_and_heartbeat() -> TestResult {
     data_conn
         .send(
             "idem-cap-1",
-            Source::new(SourceId::new("cli:alice")?, "cli"),
             vec![Part::text("check macbook")],
             Priority::High,
         )
@@ -157,7 +156,6 @@ async fn capability_plane_wrong_plane_rejected_and_epoch_takeover_succeeds() -> 
     data_conn
         .send(
             "idem-cap-2",
-            Source::new(SourceId::new("cli:alice")?, "cli"),
             vec![Part::text("check uptime")],
             Priority::High,
         )

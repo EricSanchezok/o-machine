@@ -104,7 +104,7 @@ impl TestHarness {
         let source_id = SourceId::new(sid)?;
         self.kernel
             .gateway()
-            .set_bootstrap_token(token, TokenPolicy::data_only(source_id.clone()))?;
+            .set_memory_token(token, TokenPolicy::data_only(source_id.clone()))?;
         let (session, rx) = self
             .kernel
             .gateway()
@@ -194,8 +194,8 @@ pub(crate) async fn send_priority_frame(
             DataClientFrame::Send {
                 idempotency_key: idem.to_owned(),
                 parts: vec![Part::text(text)],
-                source: session.source().clone(),
                 priority,
+                meta: proto::Map::new(),
             },
         )
         .await

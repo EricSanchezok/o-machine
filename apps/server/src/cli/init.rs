@@ -10,17 +10,17 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use clap::{Args, ValueEnum};
+use host::theme::{render_kv_table, success_badge};
 use kernel::SystemClock;
 use kernel::identity::RecoveryKey;
 use proto::MachineId;
 
-use crate::cli::theme::{detect_color_mode, render_kv_table, success_badge};
 use crate::cli::ui::{is_interactive_tty, print_recovery_key_banner};
 use crate::cli::wizard::run_interactive_init;
 use crate::config::{DaemonConfig, LogFormat, StorageSection};
 use crate::env::{
     OMACHINE_CONFIG, OMACHINE_DATA_DIR, apply_env_overrides_from, apply_process_env_overrides,
-    default_data_dir, upsert_secrets_env_atomic,
+    default_data_dir, detect_color_mode, upsert_secrets_env_atomic,
 };
 use crate::error::{Result, ServerError};
 use crate::keystore::Keystore;

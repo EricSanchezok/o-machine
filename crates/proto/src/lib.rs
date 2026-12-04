@@ -16,6 +16,7 @@ pub mod wire;
 pub use bytes::Bytes;
 pub use event::Priority;
 pub use id::{BlobId, BotId, IdError, MACHINE_ID_PREFIX, MachineId, SourceId};
+pub use identity::PlaneAccess;
 
 /// Dynamic JSON value shared across structured payloads and arguments.
 pub type Value = serde_json::Value;

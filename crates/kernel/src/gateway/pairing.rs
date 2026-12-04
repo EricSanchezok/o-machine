@@ -2,19 +2,23 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Single-use hashed pairing ticket store (`kernel:auth:pair:<ticket_id>`) backing headless
-//! Device-A → Device-B QR onboarding with atomic single-use redemption and TTL enforcement.
+//! Single-use hashed pairing ticket store (`kernel:auth:pair:<ticket_id>`) and peer-symmetric
+//! ticket issuance/redemption on [`Gateway`] with collision-free `<kind>:<slug>` derivation.
 
-use std::fmt::Write as _;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use proto::SourceId;
-use proto::identity::PairingTicketSummary;
+use proto::identity::{
+    PAIRING_TICKET_VERSION, PairingRedeemRequest, PairingRedeemResponse, PairingTicket,
+    PairingTicketSummary,
+};
+use proto::{PlaneAccess, SourceId};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{KernelError, Result};
-use crate::gateway::auth::{TokenPolicy, parse_sha256_hex, sha256_digest};
+use crate::gateway::Gateway;
+use crate::gateway::auth::{TokenPolicy, ct_eq_32, hex_encode, parse_sha256_hex, sha256_digest};
+use crate::gateway::identity::{clean_endpoints, validate_challenge_nonce};
 use crate::identity::generate_random_secret;
 use crate::store::StateStore;
 
@@ -37,24 +41,15 @@ pub struct PairingPolicy {
     /// Optional pinned `SourceId` (`None` = open peer ticket).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_id: Option<SourceId>,
-    /// Grants Data Plane WebSocket access (`WS /v1/data`).
-    pub allow_data: bool,
-    /// Grants Control Plane RPC and blob access (`POST /v1/control`, `/v1/blobs`).
-    pub allow_control: bool,
-    /// Grants Capability Plane reverse node access (`WS /v1/capability`).
-    pub allow_capability: bool,
+    /// Three-plane authorization mask granted upon redemption.
+    pub planes: PlaneAccess,
 }
 
 impl PairingPolicy {
     /// Creates an open, full three-plane peer pairing policy (recommended default for personal devices).
     #[must_use]
     pub const fn full_peer() -> Self {
-        Self {
-            source_id: None,
-            allow_data: true,
-            allow_control: true,
-            allow_capability: true,
-        }
+        Self::full(None)
     }
 
     /// Creates a full three-plane pairing policy with an optional pinned `SourceId`.
@@ -62,9 +57,7 @@ impl PairingPolicy {
     pub const fn full(source_id: Option<SourceId>) -> Self {
         Self {
             source_id,
-            allow_data: true,
-            allow_control: true,
-            allow_capability: true,
+            planes: PlaneAccess::FULL,
         }
     }
 
@@ -73,9 +66,16 @@ impl PairingPolicy {
     pub const fn data_only(source_id: Option<SourceId>) -> Self {
         Self {
             source_id,
-            allow_data: true,
-            allow_control: false,
-            allow_capability: false,
+            planes: PlaneAccess::DATA_ONLY,
+        }
+    }
+
+    /// Creates a Control-Plane-only pairing policy (scripts and monitoring dashboards).
+    #[must_use]
+    pub const fn control_only(source_id: Option<SourceId>) -> Self {
+        Self {
+            source_id,
+            planes: PlaneAccess::CONTROL_ONLY,
         }
     }
 
@@ -84,9 +84,7 @@ impl PairingPolicy {
     pub const fn capability_only(source_id: Option<SourceId>) -> Self {
         Self {
             source_id,
-            allow_data: false,
-            allow_control: false,
-            allow_capability: true,
+            planes: PlaneAccess::CAPABILITY_ONLY,
         }
     }
 }
@@ -95,9 +93,7 @@ impl From<TokenPolicy> for PairingPolicy {
     fn from(policy: TokenPolicy) -> Self {
         Self {
             source_id: Some(policy.source_id),
-            allow_data: policy.allow_data,
-            allow_control: policy.allow_control,
-            allow_capability: policy.allow_capability,
+            planes: policy.planes,
         }
     }
 }
@@ -128,9 +124,7 @@ impl PairingRecord {
         PairingTicketSummary {
             ticket_id: self.ticket_id.clone(),
             source_id: self.policy.source_id.clone(),
-            allow_data: self.policy.allow_data,
-            allow_control: self.policy.allow_control,
-            allow_capability: self.policy.allow_capability,
+            planes: self.policy.planes,
             label: self.label.clone(),
             created_at: self.created_at,
             expires_at: self.expires_at,
@@ -170,7 +164,7 @@ impl PairingStore {
                 MAX_PAIRING_TTL.as_secs()
             )));
         }
-        if !policy.allow_data && !policy.allow_control && !policy.allow_capability {
+        if policy.planes.is_empty() {
             return Err(KernelError::InvalidArgument(
                 "pairing policy must grant at least one plane permission".to_owned(),
             ));
@@ -184,7 +178,7 @@ impl PairingStore {
 
         let persisted = PersistedPairingRecord {
             ticket_id: ticket_id.clone(),
-            code_sha256_hex: encode_hex(&digest),
+            code_sha256_hex: hex_encode(&digest),
             policy: policy.clone(),
             label: label.clone(),
             created_at: now_ms,
@@ -326,18 +320,209 @@ impl PairingStore {
     }
 }
 
-fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    let mut diff = 0_u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+impl Gateway {
+    /// Creates a short-lived single-use [`PairingTicket`] (storing only its SHA-256 hash) for
+    /// any peer device or startup banner to render as a QR code or copyable URI.
+    pub async fn create_pairing_ticket(
+        &self,
+        policy: PairingPolicy,
+        ttl: Option<Duration>,
+        label: Option<String>,
+        endpoints_override: Option<Vec<String>>,
+    ) -> Result<(PairingTicketSummary, PairingTicket)> {
+        let (machine_id, default_endpoints) = {
+            let guard = self
+                .identity
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(live) = guard.as_ref() else {
+                return Err(KernelError::InvalidArgument(
+                    "machine identity must be initialized before creating pairing tickets"
+                        .to_owned(),
+                ));
+            };
+            (
+                live.log.machine_id.clone(),
+                live.profile.profile.endpoints.clone(),
+            )
+        };
+
+        let endpoints = clean_endpoints(endpoints_override.unwrap_or(default_endpoints));
+        if endpoints.is_empty() {
+            return Err(KernelError::InvalidArgument(
+                "pairing ticket requires at least one advertised or explicit endpoint".to_owned(),
+            ));
+        }
+
+        let (summary, code) = self
+            .pairings
+            .create(
+                self.state.as_ref(),
+                policy,
+                ttl.unwrap_or(DEFAULT_PAIRING_TTL),
+                label,
+                self.clock.now_ms(),
+            )
+            .await?;
+        let ticket = PairingTicket {
+            version: PAIRING_TICKET_VERSION,
+            machine_id,
+            endpoints,
+            code,
+            expires_at: summary.expires_at,
+        };
+        Ok((summary, ticket))
     }
-    diff == 0
+
+    /// Lists currently active, unredeemed, unexpired pairing tickets (never exposes secret codes).
+    pub fn list_pairing_tickets(&self) -> Vec<PairingTicketSummary> {
+        self.pairings.list_active(self.clock.now_ms())
+    }
+
+    /// Revokes an unredeemed pairing ticket by `ticket_id`.
+    pub async fn revoke_pairing_ticket(&self, ticket_id: &str) -> Result<bool> {
+        self.pairings.revoke(self.state.as_ref(), ticket_id).await
+    }
+
+    /// Atomically consumes a single-use pairing code, mints an independent device-scoped bearer
+    /// token, persists its SHA-256 digest and `label` in [`crate::gateway::auth::TokenStore`],
+    /// and signs the caller's `client_nonce`.
+    pub async fn redeem_pairing_ticket(
+        &self,
+        req: &PairingRedeemRequest,
+    ) -> Result<PairingRedeemResponse> {
+        validate_challenge_nonce(&req.client_nonce)?;
+        if self.machine_id().is_none() {
+            return Err(KernelError::InvalidArgument(
+                "machine identity is not initialized".to_owned(),
+            ));
+        }
+
+        let consumed = match self
+            .pairings
+            .consume_by_code(self.state.as_ref(), &req.code, self.clock.now_ms())
+            .await
+        {
+            Ok(consumed) => consumed,
+            Err(err) => {
+                tracing::warn!(error = %err, "pairing ticket redemption rejected");
+                return Err(err);
+            }
+        };
+        let effective_label = normalize_optional_label(req.device_label.as_deref())
+            .or_else(|| normalize_optional_label(consumed.label.as_deref()));
+        let effective_source_id = self.resolve_redeemed_source_id(
+            consumed.policy.source_id,
+            req.source_id.clone(),
+            req.device_kind.as_deref(),
+            effective_label.as_deref(),
+            &consumed.ticket_id,
+        )?;
+        let token_policy = TokenPolicy {
+            source_id: effective_source_id,
+            planes: consumed.policy.planes,
+            label: effective_label,
+        };
+
+        let token = generate_random_secret("om_tok_", 32);
+        let token_id = format!("dev_{}", consumed.ticket_id);
+        self.put_token(&token_id, &token, token_policy.clone())
+            .await?;
+        let identity = self.identity_snapshot(Some(&req.client_nonce))?;
+        tracing::info!(
+            ticket_id = %consumed.ticket_id,
+            source_id = %token_policy.source_id,
+            label = ?token_policy.label,
+            planes = %token_policy.planes,
+            "pairing ticket redeemed"
+        );
+
+        Ok(PairingRedeemResponse {
+            token,
+            token_id,
+            source_id: token_policy.source_id,
+            label: token_policy.label,
+            planes: token_policy.planes,
+            identity,
+        })
+    }
+
+    fn resolve_redeemed_source_id(
+        &self,
+        pinned: Option<SourceId>,
+        requested: Option<SourceId>,
+        device_kind: Option<&str>,
+        effective_label: Option<&str>,
+        ticket_id: &str,
+    ) -> Result<SourceId> {
+        if let Some(pinned_id) = pinned {
+            return Ok(pinned_id);
+        }
+        if let Some(requested_id) = requested {
+            return Ok(requested_id);
+        }
+
+        let kind_slug = device_kind
+            .and_then(slugify_source_segment)
+            .unwrap_or_else(|| "device".to_owned());
+        let short_suffix = ticket_id
+            .strip_prefix("pair_")
+            .unwrap_or(ticket_id)
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .take(8)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        let name_slug = effective_label
+            .and_then(slugify_source_segment)
+            .unwrap_or_else(|| {
+                if short_suffix.is_empty() {
+                    "peer".to_owned()
+                } else {
+                    short_suffix.clone()
+                }
+            });
+
+        let base = format!("{kind_slug}:{name_slug}");
+        let base_id = SourceId::new(&base)?;
+        if !self.tokens.has_source_id(&base_id) {
+            return Ok(base_id);
+        }
+        for idx in 2_u32..=999 {
+            let candidate = SourceId::new(format!("{base}-{idx}"))?;
+            if !self.tokens.has_source_id(&candidate) {
+                return Ok(candidate);
+            }
+        }
+        SourceId::new(format!("{base}-{short_suffix}")).map_err(KernelError::from)
+    }
 }
 
-fn encode_hex(bytes: &[u8; 32]) -> String {
-    let mut out = String::with_capacity(64);
-    for b in bytes {
-        let _ = write!(&mut out, "{b:02x}");
+fn normalize_optional_label(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(64).collect())
+}
+
+fn slugify_source_segment(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().chars() {
+        if ch == '\'' {
+            continue;
+        }
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
     }
-    out
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.chars().take(40).collect())
+    }
 }

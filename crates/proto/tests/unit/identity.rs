@@ -5,10 +5,10 @@
 //! Unit and golden contract tests for [`MachineId`], [`IdentityProfilePatch`], and [`PairingTicket`].
 
 use proto::identity::{
-    FieldPatch, IdentityProfilePatch, PAIRING_TICKET_VERSION, PAIRING_URI_PREFIX,
-    PairingRedeemRequest, PairingTicket, PairingUriError,
+    CreatePairingRequest, FieldPatch, IdentityProfilePatch, PAIRING_TICKET_VERSION,
+    PAIRING_URI_PREFIX, PairingRedeemRequest, PairingTicket, PairingUriError,
 };
-use proto::{IdError, MACHINE_ID_PREFIX, MachineId};
+use proto::{IdError, MACHINE_ID_PREFIX, MachineId, PlaneAccess};
 use serde_json::json;
 
 use crate::TestResult;
@@ -139,5 +139,25 @@ fn identity_profile_patch_distinguishes_omitted_null_and_value() -> TestResult {
     assert_eq!(clear.display_name, FieldPatch::Clear);
     assert_eq!(clear.handle, FieldPatch::Set("eric.dev".to_owned()));
     assert_eq!(clear.endpoints, Some(vec!["https://eric.dev".to_owned()]));
+    Ok(())
+}
+
+#[test]
+fn plane_access_display_defaults_and_create_pairing_request_round_trip() -> TestResult {
+    assert!(PlaneAccess::default().is_empty());
+    assert_eq!(PlaneAccess::default().to_string(), "none");
+    assert_eq!(PlaneAccess::FULL.to_string(), "data,control,capability");
+    assert_eq!(PlaneAccess::DATA_ONLY.to_string(), "data");
+    assert_eq!(PlaneAccess::CONTROL_ONLY.to_string(), "control");
+    assert_eq!(PlaneAccess::CAPABILITY_ONLY.to_string(), "capability");
+
+    // Empty JSON object deserializes into an open full-peer pairing request.
+    let open: CreatePairingRequest = serde_json::from_value(json!({}))?;
+    assert_eq!(open, CreatePairingRequest::full_peer());
+    assert_eq!(open.planes, PlaneAccess::FULL);
+    assert!(open.source_id.is_none());
+
+    // Unknown fields are rejected strictly.
+    assert!(serde_json::from_value::<PlaneAccess>(json!({ "unknown": true })).is_err());
     Ok(())
 }

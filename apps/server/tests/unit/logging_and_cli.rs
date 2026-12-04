@@ -8,10 +8,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use clap::{CommandFactory as _, Parser as _};
+use host::theme::{ColorMode, render_env_table, render_header, render_kv_table, warning_badge};
 use o_machine_server::cli::init::{OnboardingMode, resolve_onboarding_mode};
-use o_machine_server::cli::theme::{
-    ColorMode, render_env_table, render_header, render_kv_table, warning_badge,
-};
 use o_machine_server::cli::{Cli, Command};
 use o_machine_server::config::{FileLoggingSection, LogRotation};
 use o_machine_server::env::{OMACHINE_RECOVERY_KEY, env_status_snapshot_from};

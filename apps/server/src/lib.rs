@@ -16,6 +16,7 @@ pub mod keystore;
 pub mod layout;
 pub mod logging;
 pub mod runtime;
+pub mod secrets_env;
 
 pub use assembly::{
     AssembledOracle, PreflightReport, assemble_oracle, assemble_oracle_with_overlay,
@@ -29,7 +30,7 @@ pub use config::{
 };
 pub use env::{
     ENV_SPECS, EnvSource, EnvVarSpec, EnvVarStatus, ProviderEnvStatus, SecretEnvOverlay,
-    TerminalGraphics, custom_provider_env_var, detect_terminal_graphics,
+    TerminalGraphics, custom_provider_env_var, detect_color_mode, detect_terminal_graphics,
     detect_terminal_graphics_from, upsert_secrets_env_atomic,
 };
 pub use error::{Result, ServerError};

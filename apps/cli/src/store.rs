@@ -12,7 +12,7 @@ use std::path::Path;
 
 use gateway::PairedClient;
 use host::fs::{verify_secret_file_permissions, write_bytes_atomic, write_secret_0600_atomic};
-use proto::{MachineId, SourceId};
+use proto::{MachineId, PlaneAccess, SourceId};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize as _, ZeroizeOnDrop};
 
@@ -75,12 +75,8 @@ pub struct MachineProfile {
     /// Optional human-readable handle or domain alias from the verified identity profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handle: Option<String>,
-    /// Whether Data Plane access (`WS /v1/data`) was granted.
-    pub allow_data: bool,
-    /// Whether Control Plane access (`POST /v1/control`, `/v1/blobs`) was granted.
-    pub allow_control: bool,
-    /// Whether Capability Plane access (`WS /v1/capability`) was granted.
-    pub allow_capability: bool,
+    /// Three-plane authorization mask granted to this paired device.
+    pub planes: PlaneAccess,
     /// Pairing timestamp in Unix epoch milliseconds.
     pub paired_at: i64,
 }
@@ -198,9 +194,7 @@ impl MachineStore {
             token_id: paired.token_id.clone(),
             display_name: paired.identity.profile.profile.display_name.clone(),
             handle: paired.identity.profile.profile.handle.clone(),
-            allow_data: paired.allow_data,
-            allow_control: paired.allow_control,
-            allow_capability: paired.allow_capability,
+            planes: paired.planes,
             paired_at: now_ms,
         };
 

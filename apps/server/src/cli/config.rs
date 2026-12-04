@@ -9,19 +9,19 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::{Args, Subcommand, ValueEnum};
+use host::theme::{muted, render_env_table, render_header};
 use indicatif::{ProgressBar, ProgressStyle};
 use oracle::{DEFAULT_PROBE_TIMEOUT, ModelCatalog};
 
 use crate::assembly::{assemble_oracle, run_preflight};
-use crate::cli::theme::{
-    detect_color_mode, muted, render_env_table, render_header, render_provider_env_table,
-};
 use crate::cli::ui::{
     is_interactive_tty, print_preflight_warnings, print_probe_card, print_validation_card,
+    render_provider_env_table,
 };
 use crate::config::{CliConfigOverrides, DaemonConfig};
 use crate::env::{
-    OMACHINE_CONFIG, OMACHINE_DATA_DIR, SecretEnvOverlay, default_data_dir, env_status_snapshot,
+    OMACHINE_CONFIG, OMACHINE_DATA_DIR, SecretEnvOverlay, default_data_dir, detect_color_mode,
+    env_status_snapshot,
 };
 use crate::error::{Result, ServerError};
 use crate::layout::ServerLayout;

@@ -120,7 +120,7 @@ pub async fn execute_pair_join(
         .map(SourceId::new)
         .transpose()?;
 
-    let paired = OMachineClient::pair_from_uri_with(
+    let paired = OMachineClient::pair_from_uri(
         uri.trim(),
         PairOptions {
             device_label: Some(resolved_label),
@@ -165,15 +165,7 @@ async fn run_create(
     let mut req = match args.planes {
         PlanePreset::Full => CreatePairingRequest::full(source_id),
         PlanePreset::Data => CreatePairingRequest::data_only(source_id),
-        PlanePreset::Control => CreatePairingRequest {
-            source_id,
-            allow_data: false,
-            allow_control: true,
-            allow_capability: false,
-            ttl_secs: None,
-            label: None,
-            endpoints: None,
-        },
+        PlanePreset::Control => CreatePairingRequest::control_only(source_id),
         PlanePreset::Capability => CreatePairingRequest::capability_only(source_id),
     };
     req.ttl_secs = args.ttl_secs;

@@ -188,8 +188,8 @@ async fn kernel_with_in_memory_storage_end_to_end_smoke() -> TestResult {
     let source = Source::new(sid.clone(), "cli");
     kernel
         .gateway()
-        .set_bootstrap_token("tok-smoke", TokenPolicy::data_only(sid))?;
-    let (session, mut rx) = kernel.gateway().connect_data("tok-smoke", source.clone())?;
+        .set_memory_token("tok-smoke", TokenPolicy::data_only(sid))?;
+    let (session, mut rx) = kernel.gateway().connect_data("tok-smoke", source)?;
     kernel
         .gateway()
         .handle_data_frame(
@@ -197,8 +197,8 @@ async fn kernel_with_in_memory_storage_end_to_end_smoke() -> TestResult {
             DataClientFrame::Send {
                 idempotency_key: "smoke-1".to_owned(),
                 parts: vec![Part::text("send me the report")],
-                source,
                 priority: Priority::High,
+                meta: proto::Map::new(),
             },
         )
         .await?;

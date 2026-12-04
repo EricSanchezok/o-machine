@@ -8,27 +8,24 @@
 use std::fmt::Write as _;
 use std::sync::RwLock;
 
-use proto::SourceId;
+use proto::{PlaneAccess, SourceId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::error::{KernelError, Result};
+use crate::gateway::Gateway;
 use crate::store::StateStore;
 
 /// `StateStore` key prefix storing hashed [`PersistedTokenRecord`] entries (`kernel:auth:token:<id>`).
 pub(super) const TOKEN_STATE_PREFIX: &str = "kernel:auth:token:";
 
-/// Per-token authorization policy binding a bearer secret to a specific `SourceId` and plane set.
+/// Per-token authorization policy binding a bearer secret to a specific `SourceId` and [`PlaneAccess`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenPolicy {
     /// Authenticated `SourceId` bound to this token.
     pub source_id: SourceId,
-    /// Grants access to the conversational Data Plane (`Send`, `Sync`, `Cancel`, `Stream`).
-    pub allow_data: bool,
-    /// Grants access to the administrative and binary Control Plane (`ControlRequest`, blobs).
-    pub allow_control: bool,
-    /// Grants access to the remote Capability Plane (`Register`, `InvokeProgress`, `InvokeResult`).
-    pub allow_capability: bool,
+    /// Three-plane authorization mask granted to this token.
+    pub planes: PlaneAccess,
     /// Optional human-readable device label persisted in `TokenStore` (e.g. `"Eric's MacBook"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
@@ -36,45 +33,41 @@ pub struct TokenPolicy {
 
 impl TokenPolicy {
     /// Grants Data Plane access only for `source_id`.
-    pub fn data_only(source_id: SourceId) -> Self {
+    #[must_use]
+    pub const fn data_only(source_id: SourceId) -> Self {
         Self {
             source_id,
-            allow_data: true,
-            allow_control: false,
-            allow_capability: false,
+            planes: PlaneAccess::DATA_ONLY,
             label: None,
         }
     }
 
     /// Grants Control Plane access only for `source_id`.
-    pub fn control_only(source_id: SourceId) -> Self {
+    #[must_use]
+    pub const fn control_only(source_id: SourceId) -> Self {
         Self {
             source_id,
-            allow_data: false,
-            allow_control: true,
-            allow_capability: false,
+            planes: PlaneAccess::CONTROL_ONLY,
             label: None,
         }
     }
 
     /// Grants Capability Plane access only for `source_id`.
-    pub fn capability_only(source_id: SourceId) -> Self {
+    #[must_use]
+    pub const fn capability_only(source_id: SourceId) -> Self {
         Self {
             source_id,
-            allow_data: false,
-            allow_control: false,
-            allow_capability: true,
+            planes: PlaneAccess::CAPABILITY_ONLY,
             label: None,
         }
     }
 
     /// Grants Data, Control, and Capability Plane access for `source_id`.
-    pub fn full(source_id: SourceId) -> Self {
+    #[must_use]
+    pub const fn full(source_id: SourceId) -> Self {
         Self {
             source_id,
-            allow_data: true,
-            allow_control: true,
-            allow_capability: true,
+            planes: PlaneAccess::FULL,
             label: None,
         }
     }
@@ -96,7 +89,7 @@ pub struct TokenSummary {
     pub id: String,
     /// `true` when persisted in `StateStore` (survives restart and revocable via `"token.revoke"`).
     pub persisted: bool,
-    /// Authorization policy (`source_id` and granted planes) bound to this token.
+    /// Authorization policy (`source_id`, `planes`, and `label`) bound to this token.
     pub policy: TokenPolicy,
 }
 
@@ -140,7 +133,7 @@ impl TokenStore {
         Self::default()
     }
 
-    pub(super) fn set_bootstrap_token(&self, raw_token: &str, policy: TokenPolicy) -> Result<()> {
+    pub(super) fn set_memory_token(&self, raw_token: &str, policy: TokenPolicy) -> Result<()> {
         if raw_token.is_empty() {
             return Err(KernelError::InvalidArgument(
                 "bearer 'token' must not be empty".to_owned(),
@@ -157,7 +150,7 @@ impl TokenStore {
             .find(|rec| rec.persisted && ct_eq_32(&rec.digest, &digest))
         {
             return Err(KernelError::InvalidArgument(format!(
-                "bootstrap token secret is already assigned to persisted token '{}'",
+                "in-memory token secret is already assigned to persisted token '{}'",
                 conflict.id
             )));
         }
@@ -178,7 +171,7 @@ impl TokenStore {
         Ok(())
     }
 
-    pub(super) fn revoke_bootstrap_token(&self, raw_token: &str) -> bool {
+    pub(super) fn revoke_memory_token(&self, raw_token: &str) -> bool {
         if raw_token.is_empty() {
             return false;
         }
@@ -248,7 +241,7 @@ impl TokenStore {
             .records
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Replace any previous record for `id` and drop any bootstrap shadow sharing `digest`.
+        // Replace any previous record for `id` and drop any in-memory shadow sharing `digest`.
         records.retain(|rec| rec.id != id && (rec.persisted || !ct_eq_32(&rec.digest, &digest)));
         records.push(TokenRecord {
             id: id.to_owned(),
@@ -337,6 +330,49 @@ impl TokenStore {
                 policy: rec.policy,
             })
             .collect()
+    }
+}
+
+impl Gateway {
+    /// Installs or updates an in-memory bearer token hashed via SHA-256 (handy for embedders and tests).
+    pub fn set_memory_token(&self, token: impl AsRef<str>, policy: TokenPolicy) -> Result<()> {
+        self.tokens.set_memory_token(token.as_ref(), policy)
+    }
+
+    /// Revokes an in-memory bearer token if present (never removes persisted tokens).
+    pub fn revoke_memory_token(&self, token: &str) -> bool {
+        self.tokens.revoke_memory_token(token)
+    }
+
+    /// Persists a SHA-256-hashed bearer token under `id` in [`StateStore`] and activates it immediately.
+    pub async fn put_token(&self, id: &str, token: &str, policy: TokenPolicy) -> Result<()> {
+        if token.is_empty() {
+            return Err(KernelError::InvalidArgument(
+                "bearer 'token' must not be empty".to_owned(),
+            ));
+        }
+        let digest = sha256_digest(token.as_bytes());
+        self.tokens
+            .put_persisted_token(self.state.as_ref(), id, digest, policy)
+            .await
+    }
+
+    /// Revokes a persisted bearer token by `id` from [`StateStore`] and live memory.
+    pub async fn revoke_token(&self, id: &str) -> Result<bool> {
+        self.tokens
+            .revoke_persisted_token(self.state.as_ref(), id)
+            .await
+    }
+
+    /// Returns the total count of currently active bearer tokens (both persisted and in-memory).
+    #[inline]
+    pub fn token_count(&self) -> usize {
+        self.tokens.len()
+    }
+
+    /// Validates `token` in constant time per stored digest and returns its [`TokenPolicy`].
+    pub fn authenticate(&self, token: &str) -> Result<TokenPolicy> {
+        self.tokens.authenticate(token)
     }
 }
 

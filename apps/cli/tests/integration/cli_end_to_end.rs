@@ -94,10 +94,11 @@ impl Oracle for ScriptedCliOracle {
             });
         }
 
-        let (target_source, blob_count, prompt_text) = extract_latest_user_info(&req.context.items);
+        let (target_source, source_header, blob_count, prompt_text) =
+            extract_latest_user_info(&req.context.items);
         on_delta(InferDelta::Reasoning("Preparing concise reply...\n"));
 
-        let reply = format!("Echo({blob_count} attachment): {prompt_text}");
+        let reply = format!("Echo({blob_count} attachment · {source_header}): {prompt_text}");
         Ok(InferOutcome {
             turn: AssistantTurn {
                 parts: Vec::new(),
@@ -117,10 +118,11 @@ impl Oracle for ScriptedCliOracle {
     }
 }
 
-fn extract_latest_user_info(items: &[EventKind]) -> (String, usize, String) {
+fn extract_latest_user_info(items: &[EventKind]) -> (String, String, usize, String) {
     for item in items.iter().rev() {
         if let EventKind::User { parts } = item {
             let mut target = String::new();
+            let mut full_header = String::new();
             let mut blobs = 0_usize;
             let mut texts = Vec::new();
             for part in parts {
@@ -136,6 +138,7 @@ fn extract_latest_user_info(items: &[EventKind]) -> (String, usize, String) {
                             .or_else(|| trimmed.strip_prefix("[from:"))
                         {
                             if let Some((header, body)) = rest.split_once(']') {
+                                header.trim().clone_into(&mut full_header);
                                 if let Some(id_token) = header
                                     .split_whitespace()
                                     .find(|tok| tok.contains(':'))
@@ -158,11 +161,11 @@ fn extract_latest_user_info(items: &[EventKind]) -> (String, usize, String) {
                 }
             }
             if !texts.is_empty() || blobs > 0 {
-                return (target, blobs, texts.join(" "));
+                return (target, full_header, blobs, texts.join(" "));
             }
         }
     }
-    (String::new(), 0, String::new())
+    (String::new(), String::new(), 0, String::new())
 }
 
 fn fake_usage(model: &str) -> Usage {
@@ -227,7 +230,7 @@ async fn cli_closed_loop_pairing_ask_blob_and_control_plane_against_live_server(
         profile.device_label.as_deref(),
         Some("CLI Integration Test")
     );
-    assert!(profile.allow_data && profile.allow_control && profile.allow_capability);
+    assert_eq!(profile.planes, proto::PlaneAccess::FULL);
 
     let cli_dir_str = cli_dir.0.to_string_lossy().to_string();
 
@@ -344,7 +347,7 @@ async fn cli_closed_loop_pairing_ask_blob_and_control_plane_against_live_server(
     assert!(ask_outcome.ack_event_id > 0);
     assert_eq!(
         ask_outcome.text,
-        "Echo(1 attachment): Inspect attached note"
+        "Echo(1 attachment · cli:cli-integration-test (cli, \"CLI Integration Test\")): Inspect attached note"
     );
 
     // 5. Inspect channel events, locate uploaded BlobId, verify `blob head` and `blob download` byte-for-byte.

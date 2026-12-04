@@ -10,11 +10,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kernel::identity::{generate_random_secret, verify_identity_snapshot};
+pub use proto::identity::CreatePairingRequest;
 use proto::identity::{
     IdentityProfilePatch, IdentitySnapshot, PairingRedeemRequest, PairingRedeemResponse,
     PairingTicket, PairingTicketSummary, SignedIdentityProfile,
 };
-use proto::{MachineId, SourceId};
+use proto::{MachineId, PlaneAccess, SourceId};
 use reqwest::header::CONTENT_TYPE;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -23,79 +24,6 @@ use super::endpoints::EndpointPool;
 use super::{ClientConfig, OMachineClient, check_http_status, map_reqwest_err};
 use crate::error::{GatewayError, Result};
 use crate::protocol::{PATH_IDENTITY, PATH_PAIR_REDEEM};
-
-/// Parameters sent by an authenticated peer device to mint a single-use pairing ticket.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CreatePairingRequest {
-    /// Optional pinned `SourceId` (`None` = open peer ticket where the joining device identifies itself).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_id: Option<SourceId>,
-    /// Grants Data Plane WebSocket access (`WS /v1/data`).
-    pub allow_data: bool,
-    /// Grants Control Plane RPC and raw blob access (`POST /v1/control`, `/v1/blobs`).
-    pub allow_control: bool,
-    /// Grants Capability Plane reverse remote-node access (`WS /v1/capability`).
-    pub allow_capability: bool,
-    /// Optional time-to-live in seconds (`10..=86400`; defaults to `300`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ttl_secs: Option<u64>,
-    /// Optional human-readable label (e.g. `"Eric's iPhone 16"`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-    /// Optional explicit endpoint list overriding the server profile's advertised endpoints.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub endpoints: Option<Vec<String>>,
-}
-
-impl CreatePairingRequest {
-    /// Creates an open, full three-plane peer pairing request (recommended default for personal devices).
-    #[must_use]
-    pub const fn full_peer() -> Self {
-        Self::full(None)
-    }
-
-    /// Creates a Data-Plane-only pairing request (ideal for restricted chat bridges).
-    #[must_use]
-    pub const fn data_only(source_id: Option<SourceId>) -> Self {
-        Self {
-            source_id,
-            allow_data: true,
-            allow_control: false,
-            allow_capability: false,
-            ttl_secs: None,
-            label: None,
-            endpoints: None,
-        }
-    }
-
-    /// Creates a Capability-Plane-only pairing request (ideal for remote device nodes and MCUs).
-    #[must_use]
-    pub const fn capability_only(source_id: Option<SourceId>) -> Self {
-        Self {
-            source_id,
-            allow_data: false,
-            allow_control: false,
-            allow_capability: true,
-            ttl_secs: None,
-            label: None,
-            endpoints: None,
-        }
-    }
-
-    /// Creates a full three-plane pairing request with an optional pinned `SourceId`.
-    #[must_use]
-    pub const fn full(source_id: Option<SourceId>) -> Self {
-        Self {
-            source_id,
-            allow_data: true,
-            allow_control: true,
-            allow_capability: true,
-            ttl_secs: None,
-            label: None,
-            endpoints: None,
-        }
-    }
-}
 
 /// Optional self-identification hints sent by a joining device during pairing ticket redemption.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -107,6 +35,28 @@ pub struct PairOptions {
     pub device_kind: Option<String>,
     /// Explicit `SourceId` requested by the joining device (honored strictly on open tickets).
     pub source_id: Option<SourceId>,
+}
+
+impl PairOptions {
+    /// Constructs [`PairOptions`] carrying only a human-readable device label.
+    #[must_use]
+    pub fn with_label(label: impl Into<String>) -> Self {
+        Self {
+            device_label: Some(label.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Constructs [`PairOptions`] for a specific surface category (e.g. `"cli"`, `"ios"`, `"node"`)
+    /// with an optional human-readable label.
+    #[must_use]
+    pub fn for_surface(kind: impl Into<String>, label: Option<String>) -> Self {
+        Self {
+            device_label: label,
+            device_kind: Some(kind.into()),
+            source_id: None,
+        }
+    }
 }
 
 /// Ticket bundle returned to an authenticated device for local QR code rendering or sharing.
@@ -134,12 +84,8 @@ pub struct PairedClient {
     pub source_id: SourceId,
     /// Human-readable device label persisted in the server's `TokenStore`.
     pub label: Option<String>,
-    /// Whether Data Plane access was granted.
-    pub allow_data: bool,
-    /// Whether Control Plane access was granted.
-    pub allow_control: bool,
-    /// Whether Capability Plane access was granted.
-    pub allow_capability: bool,
+    /// Three-plane authorization mask granted to this device's token.
+    pub planes: PlaneAccess,
     /// Cryptographically verified identity snapshot (log + profile + live challenge proof).
     pub identity: IdentitySnapshot,
 }
@@ -152,9 +98,7 @@ impl fmt::Debug for PairedClient {
             .field("token_id", &self.token_id)
             .field("source_id", &self.source_id)
             .field("label", &self.label)
-            .field("allow_data", &self.allow_data)
-            .field("allow_control", &self.allow_control)
-            .field("allow_capability", &self.allow_capability)
+            .field("planes", &self.planes)
             .finish_non_exhaustive()
     }
 }
@@ -163,42 +107,15 @@ impl OMachineClient {
     /// Parses a compact `om://p/<base64url>` QR URI, redeems it directly against the server, offline-verifies
     /// the KERI `IdentityLog` and live challenge proof against `ticket.machine_id`, and returns a
     /// ready-to-use [`PairedClient`].
-    pub async fn pair_from_uri(uri: &str, device_label: Option<String>) -> Result<PairedClient> {
-        Self::pair_from_uri_with(
-            uri,
-            PairOptions {
-                device_label,
-                ..PairOptions::default()
-            },
-        )
-        .await
-    }
-
-    /// Parses a compact `om://p/<base64url>` QR URI and redeems it with explicit [`PairOptions`].
-    pub async fn pair_from_uri_with(uri: &str, options: PairOptions) -> Result<PairedClient> {
+    pub async fn pair_from_uri(uri: &str, options: PairOptions) -> Result<PairedClient> {
         let ticket = PairingTicket::from_uri(uri)
             .map_err(|err| GatewayError::InvalidArgument(err.to_string()))?;
-        Self::pair_with(&ticket, options).await
+        Self::pair(&ticket, options).await
     }
 
     /// Redeems a [`PairingTicket`] directly against the server, racing candidate endpoints if needed,
     /// offline-verifying `MachineId` + Ed25519 challenge signature, and constructing a pinned [`OMachineClient`].
-    pub async fn pair(
-        ticket: &PairingTicket,
-        device_label: Option<String>,
-    ) -> Result<PairedClient> {
-        Self::pair_with(
-            ticket,
-            PairOptions {
-                device_label,
-                ..PairOptions::default()
-            },
-        )
-        .await
-    }
-
-    /// Redeems a [`PairingTicket`] directly against the server with explicit [`PairOptions`].
-    pub async fn pair_with(ticket: &PairingTicket, options: PairOptions) -> Result<PairedClient> {
+    pub async fn pair(ticket: &PairingTicket, options: PairOptions) -> Result<PairedClient> {
         let connect_timeout = Duration::from_secs(15);
         let request_timeout = Duration::from_secs(30);
         let pool = Arc::new(EndpointPool::new(
@@ -263,9 +180,7 @@ impl OMachineClient {
             token_id: redeemed.token_id,
             source_id: redeemed.source_id,
             label: redeemed.label,
-            allow_data: redeemed.allow_data,
-            allow_control: redeemed.allow_control,
-            allow_capability: redeemed.allow_capability,
+            planes: redeemed.planes,
             identity: redeemed.identity,
         })
     }

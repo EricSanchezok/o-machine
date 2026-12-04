@@ -15,7 +15,11 @@ pub async fn run_status(target_opts: &TargetOptions, json_out: bool) -> Result<(
     if json_out {
         print_json(&snapshot)?;
     } else {
-        print_status_card(&target.label, &target.client.active_endpoint(), &snapshot);
+        print_status_card(
+            &target.machine_label,
+            &target.client.active_endpoint(),
+            &snapshot,
+        );
     }
     Ok(())
 }

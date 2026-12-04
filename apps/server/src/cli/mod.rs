@@ -8,7 +8,6 @@ pub mod config;
 pub mod identity;
 pub mod init;
 pub mod serve;
-pub mod theme;
 pub mod ui;
 mod wizard;
 

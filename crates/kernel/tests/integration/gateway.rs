@@ -182,10 +182,10 @@ async fn control_plane_rpcs_manage_bots_timelines_state_and_reject_unauthorized(
     let data_sid = SourceId::new("cli:user")?;
     h.kernel
         .gateway()
-        .set_bootstrap_token("tok-admin", TokenPolicy::control_only(admin_sid))?;
+        .set_memory_token("tok-admin", TokenPolicy::control_only(admin_sid))?;
     h.kernel
         .gateway()
-        .set_bootstrap_token("tok-data", TokenPolicy::data_only(data_sid))?;
+        .set_memory_token("tok-data", TokenPolicy::data_only(data_sid))?;
 
     let denied = ctl(&h, "tok-data", "status", json!({})).await;
     assert!(!denied.ok);
@@ -277,7 +277,7 @@ async fn control_plane_usage_list_and_summary_expose_time_series_billing() -> Te
     let admin_sid = SourceId::new("ctl:billing")?;
     h.kernel
         .gateway()
-        .set_bootstrap_token("tok-admin", TokenPolicy::control_only(admin_sid))?;
+        .set_memory_token("tok-admin", TokenPolicy::control_only(admin_sid))?;
 
     let (session, _rx) = h.connect_channel("cli:u1", "cli", "tok-u1")?;
     send_text_frame(&h, &session, "u-1", "first turn").await?;
@@ -421,7 +421,7 @@ async fn submit_trigger_saturation_withholds_ui_event_and_idempotent_retry_deliv
     let src = Source::new(sid.clone(), "cli");
     kernel
         .gateway()
-        .set_bootstrap_token("tok-sat", TokenPolicy::data_only(sid))?;
+        .set_memory_token("tok-sat", TokenPolicy::data_only(sid))?;
     let (_session, mut rx) = kernel.gateway().connect_data("tok-sat", src.clone())?;
 
     // 1. Concurrent burst fills inbox between `append` and `deliver`: fails `InboxSaturated` with zero UI leak.
@@ -482,7 +482,7 @@ async fn event_list_rejects_empty_and_invalid_timeline_ids_and_bot_events_remove
     let admin_sid = SourceId::new("ctl:validate")?;
     h.kernel
         .gateway()
-        .set_bootstrap_token("tok-admin", TokenPolicy::control_only(admin_sid))?;
+        .set_memory_token("tok-admin", TokenPolicy::control_only(admin_sid))?;
 
     for (bad_timeline, expected_code) in [
         ("bot:", "invalid_id"),
@@ -518,7 +518,7 @@ async fn event_list_rejects_empty_and_invalid_timeline_ids_and_bot_events_remove
 }
 
 #[tokio::test]
-async fn auth_bootstrap_and_persisted_token_invariants() -> TestResult {
+async fn auth_memory_and_persisted_token_invariants() -> TestResult {
     let h = TestHarness::new();
     let sid = SourceId::new("ctl:auth-check")?;
     let policy = TokenPolicy::control_only(sid.clone());
@@ -526,9 +526,9 @@ async fn auth_bootstrap_and_persisted_token_invariants() -> TestResult {
     let empty_err = h
         .kernel
         .gateway()
-        .set_bootstrap_token("", policy.clone())
+        .set_memory_token("", policy.clone())
         .err()
-        .ok_or("expected empty bootstrap token error")?;
+        .ok_or("expected empty in-memory token error")?;
     assert_eq!(empty_err.code(), "invalid_argument");
 
     h.kernel
@@ -536,17 +536,17 @@ async fn auth_bootstrap_and_persisted_token_invariants() -> TestResult {
         .put_token("tok-1", "secret-shared", policy.clone())
         .await?;
 
-    // Revoking bootstrap token with a persisted secret must never evict the persisted record.
-    assert!(!h.kernel.gateway().revoke_bootstrap_token("secret-shared"));
+    // Revoking in-memory token with a persisted secret must never evict the persisted record.
+    assert!(!h.kernel.gateway().revoke_memory_token("secret-shared"));
     assert_eq!(h.kernel.gateway().authenticate("secret-shared")?, policy);
 
-    // Bootstrap token cannot shadow an existing persisted secret.
+    // In-memory token cannot shadow an existing persisted secret.
     let shadow_err = h
         .kernel
         .gateway()
-        .set_bootstrap_token("secret-shared", policy.clone())
+        .set_memory_token("secret-shared", policy.clone())
         .err()
-        .ok_or("expected bootstrap shadow rejection")?;
+        .ok_or("expected in-memory shadow rejection")?;
     assert_eq!(shadow_err.code(), "invalid_argument");
 
     // Distinct persisted IDs cannot claim the same secret digest.
@@ -636,7 +636,7 @@ async fn foreground_pre_turn_storage_failure_broadcasts_error_and_end_frames() -
     let src = Source::new(sid.clone(), "cli");
     kernel
         .gateway()
-        .set_bootstrap_token("tok-err", TokenPolicy::data_only(sid))?;
+        .set_memory_token("tok-err", TokenPolicy::data_only(sid))?;
     let (_session, mut rx) = kernel.gateway().connect_data("tok-err", src.clone())?;
     kernel
         .gateway()

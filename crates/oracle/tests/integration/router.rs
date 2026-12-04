@@ -252,8 +252,8 @@ async fn hot_reload_day0_passthrough_etag_refresh_and_live_kernel_smoke() -> Tes
     let source = Source::new(sid.clone(), "cli");
     kernel
         .gateway()
-        .set_bootstrap_token("tok-live", TokenPolicy::data_only(sid))?;
-    let (session, _rx) = kernel.gateway().connect_data("tok-live", source.clone())?;
+        .set_memory_token("tok-live", TokenPolicy::data_only(sid))?;
+    let (session, _rx) = kernel.gateway().connect_data("tok-live", source)?;
     kernel
         .gateway()
         .handle_data_frame(
@@ -261,8 +261,8 @@ async fn hot_reload_day0_passthrough_etag_refresh_and_live_kernel_smoke() -> Tes
             DataClientFrame::Send {
                 idempotency_key: "live-1".to_owned(),
                 parts: vec![Part::text("say hi")],
-                source,
                 priority: Priority::High,
+                meta: proto::Map::new(),
             },
         )
         .await?;

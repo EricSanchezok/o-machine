@@ -7,10 +7,10 @@
 //! MITM rejection, concurrent double-redeem defense, and multi-endpoint automatic failover.
 
 use gateway::{ClientConfig, CreatePairingRequest, GatewayError, OMachineClient, PairOptions};
-use proto::event::{EventKind, Part, Priority, Source};
+use proto::event::{EventKind, Part, Priority};
 use proto::identity::{FieldPatch, IdentityProfilePatch};
 use proto::wire::{DataServerFrame, StreamFrame};
-use proto::{MachineId, SourceId};
+use proto::{MachineId, PlaneAccess, SourceId};
 use serde_json::json;
 
 use crate::TestResult;
@@ -39,7 +39,7 @@ async fn device_a_issues_qr_ticket_and_device_b_pairs_verifies_and_chats() -> Te
 
     // 2. Device B redeems QR URI -> pinned source_id is enforced even if client requests another;
     //    device_label persists in TokenStore and shows up in `list_tokens()`.
-    let paired = OMachineClient::pair_from_uri_with(
+    let paired = OMachineClient::pair_from_uri(
         &created.uri,
         PairOptions {
             device_label: Some("iPhone 16".to_owned()),
@@ -50,8 +50,7 @@ async fn device_a_issues_qr_ticket_and_device_b_pairs_verifies_and_chats() -> Te
     .await?;
     assert_eq!(paired.source_id.as_str(), "mobile:iphone16");
     assert_eq!(paired.label.as_deref(), Some("iPhone 16"));
-    assert!(paired.allow_data);
-    assert!(!paired.allow_control);
+    assert_eq!(paired.planes, PlaneAccess::DATA_ONLY);
     let persisted_tokens = device_a.list_tokens().await?;
     assert!(
         persisted_tokens
@@ -84,7 +83,6 @@ async fn device_a_issues_qr_ticket_and_device_b_pairs_verifies_and_chats() -> Te
     let mut conn = paired.client.connect_data("mobile").await?;
     conn.send(
         "idem-pair-1",
-        Source::new(SourceId::new("mobile:iphone16")?, "mobile"),
         vec![Part::text("hello from phone")],
         Priority::High,
     )
@@ -135,8 +133,8 @@ async fn pairing_blocks_concurrent_double_redeem_revocation_and_mitm_id_mismatch
         )?)))
         .await?;
     let (r1, r2) = tokio::join!(
-        OMachineClient::pair(&created.ticket, None),
-        OMachineClient::pair(&created.ticket, None),
+        OMachineClient::pair(&created.ticket, PairOptions::default()),
+        OMachineClient::pair(&created.ticket, PairOptions::default()),
     );
     let ok_count = usize::from(r1.is_ok()) + usize::from(r2.is_ok());
     let unauth_count = usize::from(matches!(r1, Err(GatewayError::Unauthorized(_))))
@@ -155,7 +153,7 @@ async fn pairing_blocks_concurrent_double_redeem_revocation_and_mitm_id_mismatch
             .revoke_pairing_ticket(&to_revoke.summary.ticket_id)
             .await?
     );
-    let rev_res = OMachineClient::pair(&to_revoke.ticket, None).await;
+    let rev_res = OMachineClient::pair(&to_revoke.ticket, PairOptions::default()).await;
     assert!(matches!(rev_res, Err(GatewayError::Unauthorized(_))));
 
     // 3. Tampered `machine_id` (MITM simulation) fails with IdentityMismatch!
@@ -166,7 +164,7 @@ async fn pairing_blocks_concurrent_double_redeem_revocation_and_mitm_id_mismatch
         .await?;
     let mut tampered = mitm_created.ticket;
     tampered.machine_id = MachineId::from_sha256_bytes(&[0xFF_u8; 32]);
-    let mitm_res = OMachineClient::pair(&tampered, None).await;
+    let mitm_res = OMachineClient::pair(&tampered, PairOptions::default()).await;
     assert!(
         matches!(mitm_res, Err(GatewayError::IdentityMismatch { .. })),
         "expected IdentityMismatch, got {mitm_res:?}"
@@ -178,30 +176,22 @@ async fn pairing_blocks_concurrent_double_redeem_revocation_and_mitm_id_mismatch
         .create_pairing_ticket(&CreatePairingRequest::full_peer())
         .await?;
     assert_eq!(open_1.summary.source_id, None);
-    let peer_1 = OMachineClient::pair_from_uri_with(
+    let peer_1 = OMachineClient::pair_from_uri(
         &open_1.uri,
-        PairOptions {
-            device_label: Some("Eric's MacBook".to_owned()),
-            device_kind: Some("cli".to_owned()),
-            source_id: None,
-        },
+        PairOptions::for_surface("cli", Some("Eric's MacBook".to_owned())),
     )
     .await?;
     assert_eq!(peer_1.source_id.as_str(), "cli:erics-macbook");
     assert_eq!(peer_1.label.as_deref(), Some("Eric's MacBook"));
-    assert!(peer_1.allow_data && peer_1.allow_control && peer_1.allow_capability);
+    assert_eq!(peer_1.planes, PlaneAccess::FULL);
 
     let open_2 = peer_1
         .client
         .create_pairing_ticket(&CreatePairingRequest::full_peer())
         .await?;
-    let peer_2 = OMachineClient::pair_from_uri_with(
+    let peer_2 = OMachineClient::pair_from_uri(
         &open_2.uri,
-        PairOptions {
-            device_label: Some("Eric's MacBook".to_owned()),
-            device_kind: Some("cli".to_owned()),
-            source_id: None,
-        },
+        PairOptions::for_surface("cli", Some("Eric's MacBook".to_owned())),
     )
     .await?;
     assert_eq!(peer_2.source_id.as_str(), "cli:erics-macbook-2");

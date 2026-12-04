@@ -463,6 +463,167 @@ impl fmt::Debug for PairingTicket {
     }
 }
 
+/// Three-plane authorization mask shared across tokens, pairing policies, pairing tickets,
+/// and paired client machine profiles.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlaneAccess {
+    /// Grants Data Plane WebSocket access (`WS /v1/data`).
+    #[serde(default)]
+    pub data: bool,
+    /// Grants Control Plane RPC and raw blob access (`POST /v1/control`, `/v1/blobs`).
+    #[serde(default)]
+    pub control: bool,
+    /// Grants Capability Plane outbound remote-node access (`WS /v1/capability`).
+    #[serde(default)]
+    pub capability: bool,
+}
+
+impl PlaneAccess {
+    /// Full three-plane peer access (Data + Control + Capability).
+    pub const FULL: Self = Self {
+        data: true,
+        control: true,
+        capability: true,
+    };
+
+    /// Conversational Data Plane access only.
+    pub const DATA_ONLY: Self = Self {
+        data: true,
+        control: false,
+        capability: false,
+    };
+
+    /// Administrative Control Plane access only.
+    pub const CONTROL_ONLY: Self = Self {
+        data: false,
+        control: true,
+        capability: false,
+    };
+
+    /// Outbound remote Capability Plane access only.
+    pub const CAPABILITY_ONLY: Self = Self {
+        data: false,
+        control: false,
+        capability: true,
+    };
+
+    /// Serde default helper returning [`PlaneAccess::FULL`] for open peer pairing requests.
+    #[inline]
+    #[must_use]
+    pub const fn full() -> Self {
+        Self::FULL
+    }
+
+    /// Returns `true` when zero planes are enabled.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        !self.data && !self.control && !self.capability
+    }
+}
+
+impl fmt::Display for PlaneAccess {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut first = true;
+        for (enabled, name) in [
+            (self.data, "data"),
+            (self.control, "control"),
+            (self.capability, "capability"),
+        ] {
+            if enabled {
+                if !first {
+                    f.write_str(",")?;
+                }
+                f.write_str(name)?;
+                first = false;
+            }
+        }
+        if first {
+            f.write_str("none")?;
+        }
+        Ok(())
+    }
+}
+
+/// Request sent by an authenticated peer device to Control Plane `"pair.create"` to mint a
+/// single-use pairing ticket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreatePairingRequest {
+    /// Optional pinned `SourceId` (`None` = open peer ticket where the joining device identifies itself).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<SourceId>,
+    /// Plane permissions granted to the newly paired device (defaults to [`PlaneAccess::FULL`]).
+    #[serde(default = "PlaneAccess::full")]
+    pub planes: PlaneAccess,
+    /// Optional time-to-live in seconds (`10..=86400`; defaults to `300`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+    /// Optional fallback human-readable label recorded on the ticket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Optional explicit endpoint list overriding the server profile's advertised endpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoints: Option<Vec<String>>,
+}
+
+impl CreatePairingRequest {
+    /// Creates an open, full three-plane peer pairing request (recommended default for personal devices).
+    #[must_use]
+    pub const fn full_peer() -> Self {
+        Self::full(None)
+    }
+
+    /// Creates a full three-plane pairing request with an optional pinned `SourceId`.
+    #[must_use]
+    pub const fn full(source_id: Option<SourceId>) -> Self {
+        Self {
+            source_id,
+            planes: PlaneAccess::FULL,
+            ttl_secs: None,
+            label: None,
+            endpoints: None,
+        }
+    }
+
+    /// Creates a Data-Plane-only pairing request (ideal for restricted chat bridges).
+    #[must_use]
+    pub const fn data_only(source_id: Option<SourceId>) -> Self {
+        Self {
+            source_id,
+            planes: PlaneAccess::DATA_ONLY,
+            ttl_secs: None,
+            label: None,
+            endpoints: None,
+        }
+    }
+
+    /// Creates a Control-Plane-only pairing request (scripts and monitoring dashboards).
+    #[must_use]
+    pub const fn control_only(source_id: Option<SourceId>) -> Self {
+        Self {
+            source_id,
+            planes: PlaneAccess::CONTROL_ONLY,
+            ttl_secs: None,
+            label: None,
+            endpoints: None,
+        }
+    }
+
+    /// Creates a Capability-Plane-only pairing request (ideal for remote device nodes and MCUs).
+    #[must_use]
+    pub const fn capability_only(source_id: Option<SourceId>) -> Self {
+        Self {
+            source_id,
+            planes: PlaneAccess::CAPABILITY_ONLY,
+            ttl_secs: None,
+            label: None,
+            endpoints: None,
+        }
+    }
+}
+
 /// Non-secret metadata for an active unredeemed pairing ticket returned by `pair.list` / `pair.create`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairingTicketSummary {
@@ -472,12 +633,8 @@ pub struct PairingTicketSummary {
     /// the joining device identifies itself upon redemption).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_id: Option<SourceId>,
-    /// Whether the issued token grants Data Plane access.
-    pub allow_data: bool,
-    /// Whether the issued token grants Control Plane access.
-    pub allow_control: bool,
-    /// Whether the issued token grants Capability Plane access.
-    pub allow_capability: bool,
+    /// Three-plane authorization mask granted upon redemption.
+    pub planes: PlaneAccess,
     /// Optional human-readable device note (e.g. `"Eric's iPhone 16"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
@@ -531,12 +688,8 @@ pub struct PairingRedeemResponse {
     /// Human-readable device label persisted with this token in `TokenStore`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-    /// Whether Data Plane access is granted.
-    pub allow_data: bool,
-    /// Whether Control Plane access is granted.
-    pub allow_control: bool,
-    /// Whether Capability Plane access is granted.
-    pub allow_capability: bool,
+    /// Three-plane authorization mask granted to the issued token.
+    pub planes: PlaneAccess,
     /// Verified identity snapshot including the live `proof` signing `client_nonce`.
     pub identity: IdentitySnapshot,
 }
@@ -548,9 +701,7 @@ impl fmt::Debug for PairingRedeemResponse {
             .field("token_id", &self.token_id)
             .field("source_id", &self.source_id)
             .field("label", &self.label)
-            .field("allow_data", &self.allow_data)
-            .field("allow_control", &self.allow_control)
-            .field("allow_capability", &self.allow_capability)
+            .field("planes", &self.planes)
             .field("identity", &self.identity)
             .finish()
     }

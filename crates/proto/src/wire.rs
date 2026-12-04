@@ -6,9 +6,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::Value;
 use crate::capability::CapabilityGroup;
 use crate::event::{Event, Part, Priority, Source};
+use crate::{Map, Value};
 
 /// Data Plane client-to-cloud frame.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,12 +17,17 @@ pub enum DataClientFrame {
     /// Paginated catch-up request for channel-ledger events scoped to this connection's `SourceId`.
     Sync { since_id: u64, limit: u32 },
     /// Idempotent submission of new input parts (defaults to `Priority::High`; pass `Urgent` for barge-in).
+    ///
+    /// Identity fields (`source.id`, `source.kind`, and server-owned `meta["label"]`) are derived
+    /// authoritatively from the authenticated `DataSession`; `meta` carries optional per-message
+    /// routing context (e.g. `chat_id`, `thread_id`, `sender_name` from IM bridges).
     Send {
         idempotency_key: String,
         parts: Vec<Part>,
-        source: Source,
         #[serde(default = "Priority::high")]
         priority: Priority,
+        #[serde(default, skip_serializing_if = "Map::is_empty")]
+        meta: Map<String, Value>,
     },
     /// Explicit cancellation (`AbortTurn`) of the active foreground turn and queued inputs from this `SourceId`.
     Cancel,

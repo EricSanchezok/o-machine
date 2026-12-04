@@ -42,7 +42,7 @@ pub(super) async fn handle_control(
         Ok(policy) => policy,
         Err(err) => return error_response(&map_kernel_error(&err)),
     };
-    if !policy.allow_control {
+    if !policy.planes.control {
         return error_response(&GatewayError::Forbidden(format!(
             "token for '{}' lacks control-plane permission",
             policy.source_id

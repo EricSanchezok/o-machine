@@ -5,20 +5,20 @@
 //! Scriptable one-shot query command (`o-machine ask`) supporting piped `stdin`, zero-Base64
 //! multimodal `--attach`, `--urgent` barge-in, `--show-thinking` to `stderr`, and `--json`.
 
-use std::io::{IsTerminal as _, Write as _};
+use std::io::IsTerminal as _;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::Args;
 use host::theme::{ColorMode, error_badge};
-use proto::event::{Event, EventKind, Part, Priority, Source};
+use proto::event::{Event, EventKind, Part, Priority};
 use proto::wire::{DataServerFrame, StreamFrame};
 use serde::Serialize;
 use tokio::io::AsyncReadExt as _;
 
 use crate::cli::attach::upload_attachment;
 use crate::cli::chat::next_idempotency_key;
-use crate::cli::chat::stream::{StreamOutput, StreamRenderer};
+use crate::cli::chat::stream::{StreamRenderer, write_stream_outputs};
 use crate::cli::ui::{format_parts_text, print_json};
 use crate::env::detect_color_mode;
 use crate::error::{CliError, Result};
@@ -140,9 +140,7 @@ pub async fn execute_ask(
 
     let mut conn = target.client.connect_data("cli").await?;
     let idempotency_key = next_idempotency_key();
-    let source = Source::new(target.source_id.clone(), "cli");
-    conn.send(idempotency_key.clone(), source, parts, priority)
-        .await?;
+    conn.send(idempotency_key.clone(), parts, priority).await?;
 
     let collected = tokio::time::timeout(
         timeout,
@@ -215,7 +213,8 @@ async fn collect_ask_turn(
                 ..
             } => {
                 if show_thinking_stderr {
-                    write_stderr_outputs(renderer.handle_frame(frame));
+                    let out = renderer.handle_frame(frame);
+                    write_stream_outputs(&mut std::io::stderr().lock(), &out);
                 }
                 if ack_event_id.is_some() {
                     break;
@@ -226,25 +225,11 @@ async fn collect_ask_turn(
         }
 
         if show_thinking_stderr && matches!(frame, DataServerFrame::Stream { .. }) {
-            write_stderr_outputs(renderer.handle_frame(frame));
+            let out = renderer.handle_frame(frame);
+            write_stream_outputs(&mut std::io::stderr().lock(), &out);
         }
     }
     Ok((ack_event_id.unwrap_or(0), replies, stream_err))
-}
-
-fn write_stderr_outputs(outputs: Vec<StreamOutput>) {
-    let mut stderr = std::io::stderr();
-    for item in outputs {
-        match item {
-            StreamOutput::Token(chunk) => {
-                let _ = write!(stderr, "{chunk}");
-                let _ = stderr.flush();
-            }
-            StreamOutput::Block(block) => {
-                let _ = writeln!(stderr, "{block}");
-            }
-        }
-    }
 }
 
 fn join_reply_text(replies: &[Event]) -> String {

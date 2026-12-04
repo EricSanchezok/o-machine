@@ -56,7 +56,6 @@ async fn resilient_data_client_reconnects_and_auto_syncs_missed_events() -> Test
     resilient
         .send(
             "idem-res-1",
-            Source::new(SourceId::new("cli:alice")?, "cli"),
             vec![Part::text("hello before drop")],
             Priority::High,
         )
@@ -152,8 +151,8 @@ async fn inject_offline_outbound_reply(rig: &GatewayTestRig, reply_text: &str) -
             proto::wire::DataClientFrame::Send {
                 idempotency_key: "idem-offline-2".to_owned(),
                 parts: vec![Part::text("trigger offline reply")],
-                source: offline_session.source().clone(),
                 priority: Priority::High,
+                meta: proto::Map::new(),
             },
         )
         .await?;
@@ -215,12 +214,7 @@ async fn resilient_capability_client_re_registers_after_server_restart() -> Test
     let data_client = rig.client(TOKEN_DATA)?;
     let mut data_conn = data_client.connect_data("cli").await?;
     data_conn
-        .send(
-            "idem-edge",
-            Source::new(SourceId::new("cli:alice")?, "cli"),
-            vec![Part::text("ping edge")],
-            Priority::High,
-        )
+        .send("idem-edge", vec![Part::text("ping edge")], Priority::High)
         .await?;
 
     let invoke_call_id = loop {

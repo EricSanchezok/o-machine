@@ -17,14 +17,14 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gateway::protocol::normalize_endpoint_url;
+use host::theme::{ColorMode, accent, render_header, render_kv_table};
 use indicatif::{ProgressBar, ProgressStyle};
 use kernel::SystemClock;
 
 use crate::cli::init::{InitArgs, InitFlow, InitParams, execute_init};
-use crate::cli::theme::{ColorMode, accent, detect_color_mode, render_header, render_kv_table};
 use crate::cli::wizard::model::{ModelSetupOutcome, run_model_setup};
 use crate::config::{DaemonConfig, LogFormat};
-use crate::env::SecretEnvOverlay;
+use crate::env::{SecretEnvOverlay, detect_color_mode};
 use crate::error::{Result, ServerError};
 use crate::keystore::Keystore;
 use crate::layout::ServerLayout;
@@ -53,16 +53,16 @@ pub(super) async fn run_interactive_init(args: &InitArgs, mut config: DaemonConf
         .unwrap_or_else(|| ServerLayout::new(&data_dir).default_config_path());
     let force = prompt_overwrite_if_needed(&data_dir, args.force)?;
 
-    let preview = build_review_table(
+    let preview = render_review_table(&WizardReview {
         flow,
-        &data_dir,
-        &config,
-        display_name.as_deref(),
-        handle.as_deref(),
-        &model_outcome.secret_entries,
-        model_outcome.probe_verified,
+        data_dir: &data_dir,
+        cfg: &config,
+        display_name: display_name.as_deref(),
+        handle: handle.as_deref(),
+        secret_entries: &model_outcome.secret_entries,
+        probe_verified: model_outcome.probe_verified,
         mode,
-    );
+    });
     cliclack::note("Configuration Summary", preview)?;
 
     let confirmed = cliclack::confirm("Initialize O-Machine server with these settings?")
@@ -339,52 +339,56 @@ fn render_post_provision_summary(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_review_table(
+struct WizardReview<'a> {
     flow: InitFlow,
-    data_dir: &Path,
-    cfg: &DaemonConfig,
-    display_name: Option<&str>,
-    handle: Option<&str>,
-    secret_entries: &BTreeMap<String, String>,
+    data_dir: &'a Path,
+    cfg: &'a DaemonConfig,
+    display_name: Option<&'a str>,
+    handle: Option<&'a str>,
+    secret_entries: &'a BTreeMap<String, String>,
     probe_verified: bool,
     mode: ColorMode,
-) -> String {
-    let model_label = if probe_verified {
-        format!("{} (✓ verified)", cfg.kernel.default_model)
+}
+
+fn render_review_table(review: &WizardReview<'_>) -> String {
+    let model_label = if review.probe_verified {
+        format!("{} (✓ verified)", review.cfg.kernel.default_model)
     } else {
-        cfg.kernel.default_model.clone()
+        review.cfg.kernel.default_model.clone()
     };
-    let credentials_label = if secret_entries.is_empty() {
+    let credentials_label = if review.secret_entries.is_empty() {
         "Existing credentials".to_owned()
     } else {
-        let keys: Vec<&str> = secret_entries.keys().map(String::as_str).collect();
+        let keys: Vec<&str> = review.secret_entries.keys().map(String::as_str).collect();
         format!("Save {} to secrets.env", keys.join(", "))
     };
     let rows = vec![
-        ("Setup Mode", flow.as_str().to_owned()),
+        ("Setup Mode", review.flow.as_str().to_owned()),
         ("Default Model", model_label),
         ("Credentials", credentials_label),
-        ("Home Dir", data_dir.display().to_string()),
-        ("Workspace", cfg.workspace.dir.display().to_string()),
-        ("Storage", cfg.storage.backend_name().to_owned()),
-        ("Display Name", display_name.unwrap_or("<unset>").to_owned()),
-        ("Handle", handle.unwrap_or("<unset>").to_owned()),
-        ("Bind", cfg.server.bind.clone()),
+        ("Home Dir", review.data_dir.display().to_string()),
+        ("Workspace", review.cfg.workspace.dir.display().to_string()),
+        ("Storage", review.cfg.storage.backend_name().to_owned()),
+        (
+            "Display Name",
+            review.display_name.unwrap_or("<unset>").to_owned(),
+        ),
+        ("Handle", review.handle.unwrap_or("<unset>").to_owned()),
+        ("Bind", review.cfg.server.bind.clone()),
         (
             "Endpoints",
-            if cfg.server.advertised_endpoints.is_empty() {
+            if review.cfg.server.advertised_endpoints.is_empty() {
                 "<auto>".to_owned()
             } else {
-                cfg.server.advertised_endpoints.join(", ")
+                review.cfg.server.advertised_endpoints.join(", ")
             },
         ),
         (
             "Logging",
             format!(
                 "{} · file={}",
-                cfg.logging.format.as_str(),
-                if cfg.logging.file.enabled {
+                review.cfg.logging.format.as_str(),
+                if review.cfg.logging.file.enabled {
                     "daily (14)"
                 } else {
                     "off"
@@ -392,7 +396,7 @@ fn build_review_table(
             ),
         ),
     ];
-    render_kv_table(&rows, mode)
+    render_kv_table(&rows, review.mode)
 }
 
 fn parse_endpoints_csv(raw: &str) -> std::result::Result<Vec<String>, String> {

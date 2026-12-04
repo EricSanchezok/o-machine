@@ -199,19 +199,19 @@ impl GatewayTestRig {
         let kernel = Arc::new(Kernel::new(kcfg, deps));
 
         let gw = kernel.gateway();
-        gw.set_bootstrap_token(
+        gw.set_memory_token(
             TOKEN_DATA,
-            TokenPolicy::data_only(SourceId::new("cli:alice")?),
+            TokenPolicy::data_only(SourceId::new("cli:alice")?).with_label("Alice's MacBook"),
         )?;
-        gw.set_bootstrap_token(
+        gw.set_memory_token(
             TOKEN_CONTROL,
             TokenPolicy::control_only(SourceId::new("admin:ctrl")?),
         )?;
-        gw.set_bootstrap_token(
+        gw.set_memory_token(
             TOKEN_CAPABILITY,
             TokenPolicy::capability_only(SourceId::new("node:macbook")?),
         )?;
-        gw.set_bootstrap_token(TOKEN_FULL, TokenPolicy::full(SourceId::new("ops:root")?))?;
+        gw.set_memory_token(TOKEN_FULL, TokenPolicy::full(SourceId::new("ops:root")?))?;
 
         let kernel_runner = Arc::clone(&kernel);
         let kernel_task = tokio::spawn(async move {

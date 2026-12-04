@@ -9,8 +9,8 @@ use gateway::codec::{
     CodecKind, GzipJsonCodec, JsonCodec, WireCodec, WirePayload, decode_with, encode_with,
 };
 use gateway::error::{GatewayError, Result};
-use proto::SourceId;
-use proto::event::{Part, Priority, Source};
+use proto::Map;
+use proto::event::{Part, Priority};
 use proto::wire::DataClientFrame;
 
 use crate::TestResult;
@@ -20,8 +20,8 @@ fn json_codec_round_trip_and_frame_size_cap() -> TestResult {
     let frame = DataClientFrame::Send {
         idempotency_key: "idem-json-1".to_owned(),
         parts: vec![Part::text("hello world")],
-        source: Source::new(SourceId::new("cli:dev")?, "cli"),
         priority: Priority::High,
+        meta: Map::new(),
     };
 
     let wire = CodecKind::Json.encode_frame(&frame, 4096)?;
@@ -52,8 +52,8 @@ fn gzip_codec_compresses_100kib_payload_and_round_trips() -> TestResult {
     let frame = DataClientFrame::Send {
         idempotency_key: "idem-gzip-100k".to_owned(),
         parts: vec![Part::text(repeated)],
-        source: Source::new(SourceId::new("mobile:ios")?, "mobile"),
         priority: Priority::Normal,
+        meta: Map::new(),
     };
 
     let json_wire = CodecKind::Json.encode_frame(&frame, 512 * 1024)?;

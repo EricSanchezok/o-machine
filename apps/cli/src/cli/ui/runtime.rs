@@ -2,149 +2,35 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Presentation formatters for `o-machine` subcommands, delegating visual palette, rounded UTF-8
-//! tables, and adaptive 1:1 inline PNG QR codes to [`host::theme`] and [`host::qr`].
+//! Terminal cards and tables for live runtime telemetry, specialist bots, static slots,
+//! models, live config, usage billing, event timelines, and binary blobs.
 
 use std::fmt::Write as _;
 
-use gateway::{BlobSweepReport, CreatedPairingTicket, StatusSnapshot};
-use host::qr::render_pairing_qr_block;
-use host::theme::{
-    ColorMode, is_stdout_tty, muted, render_header, render_kv_table, render_table, success_badge,
-};
-use kernel::gateway::{TokenPolicy, TokenSummary};
+use gateway::{BlobSweepReport, StatusSnapshot};
+use host::theme::{ColorMode, muted, render_header, render_kv_table, render_table, success_badge};
 use kernel::oracle::ModelSpec;
 use kernel::runtime::{RuntimeConfigView, StaticSlot};
-use kernel::store::{BlobMeta, BotRecord, BotStatus, BotSummary};
+use kernel::store::{BlobMeta, BotRecord, BotSummary};
 use kernel::telemetry::{UsageRecord, UsageSummary};
-use proto::event::{Event, EventKind, Part};
-use proto::identity::{IdentityLog, PairingTicketSummary, SignedIdentityProfile};
+use proto::event::{Event, EventKind};
 
-use crate::env::{detect_color_mode, detect_terminal_graphics};
-use crate::error::{CliError, Result};
-use crate::store::{MachineProfile, MachinesConfig};
-
-/// Prints `val` as pretty-printed JSON to `stdout`.
-pub fn print_json<T: serde::Serialize>(val: &T) -> Result<()> {
-    let rendered = serde_json::to_string_pretty(val)
-        .map_err(|err| CliError::Config(format!("failed to render JSON output: {err}")))?;
-    println!("{rendered}");
-    Ok(())
-}
-
-/// Formats granted plane flags into a compact label (e.g. `"data,control,cap"`).
-#[must_use]
-pub fn format_planes(allow_data: bool, allow_control: bool, allow_capability: bool) -> String {
-    let mut parts = Vec::with_capacity(3);
-    if allow_data {
-        parts.push("data");
-    }
-    if allow_control {
-        parts.push("control");
-    }
-    if allow_capability {
-        parts.push("capability");
-    }
-    if parts.is_empty() {
-        "none".to_owned()
-    } else {
-        parts.join(",")
-    }
-}
-
-/// Formats a [`TokenPolicy`]'s granted planes compactly.
-#[must_use]
-pub fn format_policy_planes(policy: &TokenPolicy) -> String {
-    format_planes(
-        policy.allow_data,
-        policy.allow_control,
-        policy.allow_capability,
-    )
-}
-
-/// Formats a [`BotStatus`] into a concise lowercase label.
-#[must_use]
-pub const fn format_bot_status(status: BotStatus) -> &'static str {
-    match status {
-        BotStatus::Idle => "idle",
-        BotStatus::Running => "running",
-        BotStatus::Failed => "failed",
-        BotStatus::Cancelled => "cancelled",
-        BotStatus::Closed => "closed",
-    }
-}
-
-/// Formats a byte count into a concise human-readable unit (`512 B`, `12.4 KiB`, `3.2 MiB`).
-#[must_use]
-#[allow(clippy::cast_precision_loss)]
-pub fn format_bytes(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = 1024.0 * 1024.0;
-    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-    let val = bytes as f64;
-    if val >= GIB {
-        format!("{:.2} GiB", val / GIB)
-    } else if val >= MIB {
-        format!("{:.2} MiB", val / MIB)
-    } else if val >= KIB {
-        format!("{:.1} KiB", val / KIB)
-    } else {
-        format!("{bytes} B")
-    }
-}
-
-/// Summarizes [`Part`] entries into clean human-readable lines for terminal display.
-#[must_use]
-pub fn format_parts_text(parts: &[Part]) -> String {
-    let mut blocks = Vec::new();
-    for part in parts {
-        match part {
-            Part::Text { text } => {
-                if !text.is_empty() {
-                    blocks.push(text.clone());
-                }
-            }
-            Part::Blob { id, mime, name } => {
-                let label = name.as_deref().unwrap_or("unnamed");
-                blocks.push(format!("[attachment: {label} · {mime} · {id}]"));
-            }
-            Part::Data { kind, payload } => {
-                blocks.push(format!(
-                    "[data:{kind}] {}",
-                    truncate_single_line(&payload.to_string(), 120)
-                ));
-            }
-        }
-    }
-    blocks.join("\n")
-}
-
-/// Truncates a string to at most `max_chars` characters on a single line for compact tables.
-#[must_use]
-pub fn truncate_single_line(raw: &str, max_chars: usize) -> String {
-    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut chars = collapsed.chars();
-    let head: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{head}…")
-    } else {
-        head
-    }
-}
+use crate::cli::ui::{format_bot_status, format_bytes, format_parts_text, truncate_single_line};
+use crate::env::detect_color_mode;
 
 /// Prints the `o-machine status` summary card.
-pub fn print_status_card(target_label: &str, endpoint: &str, snapshot: &StatusSnapshot) {
+pub fn print_status_card(machine_label: &str, endpoint: &str, snapshot: &StatusSnapshot) {
     let mode = detect_color_mode();
     println!(
         "{}",
-        render_status_string(target_label, endpoint, snapshot, mode)
+        render_status_string(machine_label, endpoint, snapshot, mode)
     );
 }
 
 /// Renders a formatted status card string (shared by `o-machine status` and REPL `/status`).
 #[must_use]
 pub fn render_status_string(
-    target_label: &str,
+    machine_label: &str,
     endpoint: &str,
     snapshot: &StatusSnapshot,
     mode: ColorMode,
@@ -164,7 +50,7 @@ pub fn render_status_string(
         format!("idle (inbox: {})", m.foreground_inbox_depth)
     };
     let rows = vec![
-        ("Machine", target_label.to_owned()),
+        ("Machine", machine_label.to_owned()),
         ("Endpoint", endpoint.to_owned()),
         ("Foreground", state_str),
         ("Context", context_str),
@@ -211,166 +97,6 @@ pub fn render_status_string(
         render_header("Status", mode),
         render_kv_table(&rows, mode)
     )
-}
-
-/// Prints the saved machine profile confirmation card after `o-machine pair join`.
-pub fn print_paired_card(alias: &str, profile: &MachineProfile) {
-    let mode = detect_color_mode();
-    let rows = vec![
-        ("Alias", alias.to_owned()),
-        ("MachineId", profile.machine_id.to_string()),
-        (
-            "Server Name",
-            profile
-                .display_name
-                .clone()
-                .unwrap_or_else(|| "<unset>".to_owned()),
-        ),
-        (
-            "Device Label",
-            profile
-                .device_label
-                .clone()
-                .unwrap_or_else(|| "<unset>".to_owned()),
-        ),
-        ("SourceId", profile.source_id.to_string()),
-        ("Token ID", profile.token_id.clone()),
-        (
-            "Planes",
-            format_planes(
-                profile.allow_data,
-                profile.allow_control,
-                profile.allow_capability,
-            ),
-        ),
-        ("Endpoints", profile.endpoints.join(", ")),
-    ];
-    println!(
-        "{}",
-        success_badge(&format!("Paired and activated machine '{alias}'."), mode)
-    );
-    println!("{}", render_kv_table(&rows, mode));
-}
-
-/// Prints a newly minted single-use peer pairing ticket with adaptive 1:1 inline PNG QR.
-pub fn print_created_pairing_ticket(created: &CreatedPairingTicket) {
-    let mode = detect_color_mode();
-    let graphics = detect_terminal_graphics(is_stdout_tty());
-    let ttl_ms = created
-        .summary
-        .expires_at
-        .saturating_sub(created.summary.created_at);
-    let source_display = created
-        .summary
-        .source_id
-        .as_ref()
-        .map_or_else(|| "<auto>".to_owned(), ToString::to_string);
-    let rows = vec![
-        ("Ticket ID", created.summary.ticket_id.clone()),
-        ("SourceId", source_display),
-        (
-            "Planes",
-            format_planes(
-                created.summary.allow_data,
-                created.summary.allow_control,
-                created.summary.allow_capability,
-            ),
-        ),
-        (
-            "Label",
-            created
-                .summary
-                .label
-                .clone()
-                .unwrap_or_else(|| "<unset>".to_owned()),
-        ),
-    ];
-    println!("{}", render_header("Pairing Ticket Created", mode));
-    println!("{}", render_kv_table(&rows, mode));
-    println!(
-        "{}",
-        render_pairing_qr_block("Pair a device", ttl_ms, &created.uri, mode, graphics)
-    );
-}
-
-/// Prints active unredeemed pairing tickets.
-pub fn print_pairing_tickets_table(tickets: &[PairingTicketSummary]) {
-    let mode = detect_color_mode();
-    println!("{}", render_header("Active Pairing Tickets", mode));
-    if tickets.is_empty() {
-        println!("{}", muted("No active unredeemed pairing tickets.", mode));
-        return;
-    }
-    let rows: Vec<Vec<String>> = tickets
-        .iter()
-        .map(|t| {
-            vec![
-                t.ticket_id.clone(),
-                t.source_id
-                    .as_ref()
-                    .map_or_else(|| "<auto>".to_owned(), ToString::to_string),
-                format_planes(t.allow_data, t.allow_control, t.allow_capability),
-                t.label.clone().unwrap_or_else(|| "-".to_owned()),
-            ]
-        })
-        .collect();
-    println!(
-        "{}",
-        render_table(
-            &["Ticket ID", "Source", "Planes", "Label"],
-            &rows,
-            &[0, 1, 2],
-            mode
-        )
-    );
-}
-
-/// Prints all paired local machines from `machines.toml`.
-pub fn print_machines_table(cfg: &MachinesConfig) {
-    let mode = detect_color_mode();
-    println!("{}", render_header("Paired Machines", mode));
-    if cfg.machines.is_empty() {
-        println!(
-            "{}",
-            muted(
-                "No paired machines yet. Run `o-machine pair join <uri>` to connect.",
-                mode
-            )
-        );
-        return;
-    }
-    let rows: Vec<Vec<String>> = cfg
-        .machines
-        .iter()
-        .map(|(name, p)| {
-            let marker = if cfg.active_machine.as_deref() == Some(name.as_str()) {
-                format!("* {name}")
-            } else {
-                format!("  {name}")
-            };
-            vec![
-                marker,
-                p.display_name
-                    .clone()
-                    .or_else(|| p.handle.clone())
-                    .unwrap_or_else(|| "-".to_owned()),
-                p.endpoints
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| "-".to_owned()),
-                format_planes(p.allow_data, p.allow_control, p.allow_capability),
-            ]
-        })
-        .collect();
-    println!(
-        "{}",
-        render_table(
-            &["Alias", "Name", "Primary Endpoint", "Planes"],
-            &rows,
-            &[0, 3],
-            mode
-        )
-    );
 }
 
 /// Renders a specialist Bot roster table string (shared by `o-machine bot list` and REPL `/bots`).
@@ -529,72 +255,6 @@ pub fn print_runtime_config_card(cfg: &RuntimeConfigView) {
     ];
     println!("{}", render_header("Live Runtime Config", mode));
     println!("{}", render_kv_table(&rows, mode));
-}
-
-/// Prints verified remote identity (`o-machine identity show` / `update`).
-pub fn print_identity_card(log: &IdentityLog, signed: &SignedIdentityProfile) {
-    let mode = detect_color_mode();
-    let seq = log.events.last().map_or(0, |e| e.seq);
-    let endpoints = if signed.profile.endpoints.is_empty() {
-        "<unset>".to_owned()
-    } else {
-        signed.profile.endpoints.join(", ")
-    };
-    let rows = vec![
-        ("MachineId", log.machine_id.to_string()),
-        ("Key Rotation Seq", seq.to_string()),
-        ("Profile Version", signed.profile.version.to_string()),
-        (
-            "Display Name",
-            signed
-                .profile
-                .display_name
-                .clone()
-                .unwrap_or_else(|| "<unset>".to_owned()),
-        ),
-        (
-            "Handle",
-            signed
-                .profile
-                .handle
-                .clone()
-                .unwrap_or_else(|| "<unset>".to_owned()),
-        ),
-        ("Endpoints", endpoints),
-    ];
-    println!("{}", render_header("Verified Identity", mode));
-    println!("{}", render_kv_table(&rows, mode));
-}
-
-/// Prints active bearer token summaries.
-pub fn print_tokens_table(tokens: &[TokenSummary]) {
-    let mode = detect_color_mode();
-    println!("{}", render_header("Active Bearer Tokens", mode));
-    if tokens.is_empty() {
-        println!("{}", muted("No active bearer tokens.", mode));
-        return;
-    }
-    let rows: Vec<Vec<String>> = tokens
-        .iter()
-        .map(|t| {
-            vec![
-                t.id.clone(),
-                t.policy.source_id.to_string(),
-                t.policy.label.as_deref().unwrap_or("-").to_owned(),
-                format_policy_planes(&t.policy),
-                if t.persisted { "persisted" } else { "memory" }.to_owned(),
-            ]
-        })
-        .collect();
-    println!(
-        "{}",
-        render_table(
-            &["Token ID", "Source", "Label", "Planes", "Kind"],
-            &rows,
-            &[0, 1, 3, 4],
-            mode
-        )
-    );
 }
 
 /// Renders a usage summary string (shared by `o-machine usage` and REPL `/usage`).

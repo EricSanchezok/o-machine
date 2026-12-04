@@ -9,13 +9,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use gateway::protocol::normalize_endpoint_url;
+use host::theme::{ColorMode, accent};
 use indicatif::{ProgressBar, ProgressStyle};
 use oracle::{
     CatalogModel, CatalogProvider, DEFAULT_PROBE_TIMEOUT, ModelCatalog, ProbeReport, WireProtocol,
 };
 
 use crate::assembly::assemble_oracle_with_overlay;
-use crate::cli::theme::{ColorMode, accent};
 use crate::config::{DaemonConfig, ProviderEntry};
 use crate::env::{EnvSource, SecretEnvOverlay, custom_provider_env_var, is_valid_env_key};
 use crate::error::{Result, ServerError};

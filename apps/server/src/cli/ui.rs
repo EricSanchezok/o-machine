@@ -8,18 +8,17 @@
 use host::qr::render_pairing_qr_block;
 pub use host::qr::{render_adaptive_terminal_qr, render_terminal_qr};
 pub use host::theme::is_interactive_tty;
-use host::theme::is_stdout_tty;
+use host::theme::{
+    ColorMode, accent, is_stdout_tty, render_header, render_kv_table, render_table, running_badge,
+    success_badge, warning_badge,
+};
 use kernel::identity::RecoveryKey;
 use oracle::ProbeReport;
 use proto::identity::{IdentityLog, SignedIdentityProfile};
 
 use crate::assembly::PreflightReport;
-use crate::cli::theme::{
-    accent, detect_color_mode, render_header, render_kv_table, running_badge, success_badge,
-    warning_badge,
-};
 use crate::config::DaemonConfig;
-use crate::env::detect_terminal_graphics;
+use crate::env::{ProviderEnvStatus, detect_color_mode, detect_terminal_graphics};
 use crate::layout::ServerLayout;
 use crate::runtime::{ServerDaemon, StartupPairing};
 
@@ -218,4 +217,26 @@ pub fn print_probe_card(report: &ProbeReport) {
     ));
     println!("{}", success_badge("Model connectivity verified.", mode));
     println!("{}", render_kv_table(&rows, mode));
+}
+
+/// Renders active LLM provider credentials (values always redacted) with single-track provenance
+/// (`secrets.env > Process Env`) for `o-machine-server config env`.
+#[must_use]
+pub fn render_provider_env_table(entries: &[ProviderEnvStatus], mode: ColorMode) -> String {
+    let rows: Vec<Vec<String>> = entries
+        .iter()
+        .map(|entry| {
+            let status = if entry.shadows_process_env {
+                "[SET · secrets.env (overrides env)]".to_owned()
+            } else {
+                format!("[SET · {}]", entry.source.as_str())
+            };
+            vec![
+                format!("{} ({})", entry.provider_name, entry.provider_id),
+                entry.env_var.clone(),
+                status,
+            ]
+        })
+        .collect();
+    render_table(&["Provider", "Variable", "Status"], &rows, &[1, 2], mode)
 }

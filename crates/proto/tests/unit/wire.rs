@@ -5,12 +5,12 @@
 //! Three-plane JSON wire framing contracts (`DataClientFrame`, `DataServerFrame`, `Control*`, `Capability*`).
 
 use proto::capability::{CapabilityExposure, InterruptPolicy};
-use proto::event::{Part, Priority, Source};
+use proto::event::{Part, Priority};
 use proto::wire::{
     CapabilityNodeFrame, CapabilityServerFrame, ControlRequest, ControlResponse, DataClientFrame,
     DataServerFrame, StreamFrame,
 };
-use proto::{SourceId, Value};
+use proto::{Map, Value};
 use serde_json::json;
 
 use crate::TestResult;
@@ -27,17 +27,29 @@ fn data_plane_frames_apply_high_default_priority_and_round_trip() -> TestResult 
     let send_without_priority: DataClientFrame = serde_json::from_value(json!({
         "type": "send",
         "idempotency_key": "019384a0-1122-7000-8000-000000000001",
-        "parts": [{ "type": "text", "text": "ping" }],
-        "source": { "id": "cli:mac", "kind": "cli" }
+        "parts": [{ "type": "text", "text": "ping" }]
     }))?;
     assert_eq!(
         send_without_priority,
         DataClientFrame::Send {
             idempotency_key: "019384a0-1122-7000-8000-000000000001".to_owned(),
             parts: vec![Part::text("ping")],
-            source: Source::new(SourceId::new("cli:mac")?, "cli"),
             priority: Priority::High,
+            meta: Map::new(),
         }
+    );
+
+    let mut meta = Map::new();
+    meta.insert("chat_id".to_owned(), json!("oc_123"));
+    let send_with_meta = DataClientFrame::Send {
+        idempotency_key: "k-meta".to_owned(),
+        parts: vec![Part::text("hello")],
+        priority: Priority::Urgent,
+        meta,
+    };
+    assert_eq!(
+        serde_json::from_value::<DataClientFrame>(serde_json::to_value(&send_with_meta)?)?,
+        send_with_meta
     );
 
     let stream_call = DataServerFrame::Stream {

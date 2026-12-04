@@ -11,9 +11,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use clap::Parser as _;
+use host::theme::ColorMode;
 use o_machine_server::cli::config::ConfigCommand;
 use o_machine_server::cli::init::InitFlow;
-use o_machine_server::cli::theme::{ColorMode, render_provider_env_table};
+use o_machine_server::cli::ui::render_provider_env_table;
 use o_machine_server::cli::{Cli, Command};
 use o_machine_server::env::OMACHINE_RECOVERY_KEY;
 use o_machine_server::{

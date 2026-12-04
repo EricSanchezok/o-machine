@@ -6,7 +6,8 @@
 
 use std::process::ExitCode;
 
-use o_machine_server::cli::theme::{detect_color_mode, error_badge};
+use host::theme::error_badge;
+use o_machine_server::detect_color_mode;
 
 #[tokio::main]
 async fn main() -> ExitCode {

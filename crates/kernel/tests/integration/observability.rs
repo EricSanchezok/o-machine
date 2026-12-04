@@ -140,7 +140,7 @@ async fn hot_reload_static_slots_and_runtime_config_apply_on_next_turn_without_r
     let admin = SourceId::new("ctl:hot")?;
     h.kernel
         .gateway()
-        .set_bootstrap_token("tok-hot", TokenPolicy::control_only(admin))?;
+        .set_memory_token("tok-hot", TokenPolicy::control_only(admin))?;
     let (session, _rx) = h.connect_channel("cli:hot", "cli", "tok-cli")?;
 
     // 1. Hot-add persona via Control Plane `slot.put` and switch models + `max_inline_result_bytes` via `config.patch`.

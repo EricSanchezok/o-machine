@@ -200,7 +200,7 @@ async fn remote_epoch_superseding_heartbeat_progress_and_blob_offload_work() -> 
 
     let node_id = SourceId::new("node:lab")?;
     let node_src = Source::new(node_id.clone(), "node");
-    h.kernel.gateway().set_bootstrap_token(
+    h.kernel.gateway().set_memory_token(
         "tok-node",
         kernel::gateway::TokenPolicy::capability_only(node_id),
     )?;
@@ -362,7 +362,7 @@ async fn remote_detach_waits_normally_and_skips_cancel_on_preempt() -> TestResul
     let h = Arc::new(TestHarness::new());
     let node_id = SourceId::new("node:ci")?;
     let node_src = Source::new(node_id.clone(), "node");
-    h.kernel.gateway().set_bootstrap_token(
+    h.kernel.gateway().set_memory_token(
         "tok-ci",
         kernel::gateway::TokenPolicy::capability_only(node_id),
     )?;
@@ -670,11 +670,11 @@ async fn registry_prevents_namespace_truncation_collision_and_cross_owner_overwr
     let h = TestHarness::new();
     let long_a = SourceId::new("macbook-pro-m4-max-studio-1")?;
     let long_b = SourceId::new("macbook-pro-m4-max-studio-2")?;
-    h.kernel.gateway().set_bootstrap_token(
+    h.kernel.gateway().set_memory_token(
         "tok-a",
         kernel::gateway::TokenPolicy::capability_only(long_a.clone()),
     )?;
-    h.kernel.gateway().set_bootstrap_token(
+    h.kernel.gateway().set_memory_token(
         "tok-b",
         kernel::gateway::TokenPolicy::capability_only(long_b.clone()),
     )?;
@@ -715,7 +715,7 @@ async fn registry_prevents_namespace_truncation_collision_and_cross_owner_overwr
     // Remote registration colliding with an existing local group name is rejected transactionally.
     register_local_static_group(&h, "node_lab_shell", &["local_cmd"])?;
     let lab_id = SourceId::new("node:lab")?;
-    h.kernel.gateway().set_bootstrap_token(
+    h.kernel.gateway().set_memory_token(
         "tok-lab",
         kernel::gateway::TokenPolicy::capability_only(lab_id.clone()),
     )?;

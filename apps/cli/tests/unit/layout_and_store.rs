@@ -11,8 +11,8 @@ use kernel::identity::generate_identity;
 use o_machine_cli::{
     ClientLayout, ConnectionTarget, MachineStore, StoredToken, TargetOptions, validate_machine_name,
 };
-use proto::SourceId;
 use proto::identity::IdentitySnapshot;
+use proto::{PlaneAccess, SourceId};
 
 use crate::TestResult;
 
@@ -61,9 +61,11 @@ fn synthetic_paired_client(
         token_id: "tok_test_1".to_owned(),
         source_id: SourceId::new("cli:mac")?,
         label: Some("MacBook".to_owned()),
-        allow_data: true,
-        allow_control: true,
-        allow_capability: false,
+        planes: PlaneAccess {
+            data: true,
+            control: true,
+            capability: false,
+        },
         identity: IdentitySnapshot {
             machine_id,
             log: generated.log,
