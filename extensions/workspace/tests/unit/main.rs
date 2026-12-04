@@ -12,7 +12,8 @@ use std::time::Duration;
 use om_ext_workspace::env::build_sanitized_child_env;
 use om_ext_workspace::{
     OutputSpool, SandboxMode, SpoolConfig, WorkspaceDir, WorkspaceError, WorkspaceLimits,
-    WorkspaceMount, build_linux_sandbox_plan, parse_cgroup_oom_kill_count, sanitize_relative_path,
+    WorkspaceMount, build_linux_sandbox_plan, detect_mime, parse_cgroup_oom_kill_count,
+    sanitize_relative_path,
 };
 
 type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
@@ -292,4 +293,26 @@ fn linux_sandbox_plan_and_cgroup_oom_parser_work_cross_platform() {
     let cgroup_sample = "low 0\nhigh 12\nmax 3\noom 1\noom_kill 2\noom_group_kill 0\n";
     assert_eq!(parse_cgroup_oom_kill_count(cgroup_sample), Some(2));
     assert_eq!(parse_cgroup_oom_kill_count("low 0\nhigh 0\n"), None);
+}
+
+#[test]
+fn detect_mime_uses_magic_bytes_then_extensions_then_utf8_sniff() {
+    let png = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+    assert_eq!(detect_mime(Path::new("chart.bin"), &png), "image/png");
+    assert_eq!(
+        detect_mime(Path::new("lib.rs"), b"fn main() {}"),
+        "text/x-rust; charset=utf-8"
+    );
+    assert_eq!(
+        detect_mime(Path::new("data.json"), b"{\"ok\":true}"),
+        "application/json"
+    );
+    assert_eq!(
+        detect_mime(Path::new("README"), b"plain utf-8 text"),
+        "text/plain; charset=utf-8"
+    );
+    assert_eq!(
+        detect_mime(Path::new("blob.unknown"), &[0x00, 0xFF, 0xFE, 0x01]),
+        "application/octet-stream"
+    );
 }

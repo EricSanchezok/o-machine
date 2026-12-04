@@ -1,0 +1,360 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Standalone workspace execution extension daemon (`oms-ext-workspace`).
+//!
+//! Supports two seamless launch modes over the single-track `ExtensionPlane` (`WS /v1/extension`):
+//! 1. **Cloud Linux Sidecar / Standalone Node**: `oms-ext-workspace serve --endpoint ... --token ... --source cloud --workdir /workspace` (or `OMACHINE_WORKSPACE_*` env vars, plus multi-mount `--mount <group>=<dir>`).
+//! 2. **`oms` `ExtensionHost` Supervised Mode**: launched with no args and host-injected `OMACHINE_EXT_*` env vars (`extension.toml`).
+//!
+//! Also hosts the hidden zero-`unsafe` Linux self-reexec helper (`_exec-child`).
+
+use std::fmt;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use om_ext_workspace::env::{
+    OMACHINE_WORKSPACE_CLAIM, OMACHINE_WORKSPACE_DIR, OMACHINE_WORKSPACE_ENDPOINT,
+    OMACHINE_WORKSPACE_GROUP, OMACHINE_WORKSPACE_MOUNTS, OMACHINE_WORKSPACE_PASS_ENV,
+    OMACHINE_WORKSPACE_SANDBOX, OMACHINE_WORKSPACE_SOURCE_ID, OMACHINE_WORKSPACE_SPOOL_DIR,
+    OMACHINE_WORKSPACE_TOKEN, capture_sanitized_child_env, current_exe_path, default_spool_dir,
+    has_supervised_env, init_daemon_tracing, try_load_supervised_env,
+};
+use om_ext_workspace::{
+    DEFAULT_WORKSPACE_GROUP, Result, SandboxMode, WORKSPACE_CONTROL_NAMESPACE, WorkspaceConfig,
+    WorkspaceError, WorkspaceLimits, WorkspaceManager, WorkspaceMount,
+};
+use proto::SourceId;
+use proto::event::Source;
+use proto::wire::{EXTENSION_PROTOCOL_VERSION, ExtensionRegistration};
+use sdk::daemon::run_extension_daemon;
+use sdk::{ClientConfig, ExtensionClient, ExtensionClientConfig, OMachineClient};
+use tracing::{error, info};
+use zeroize::Zeroizing;
+
+#[derive(Parser)]
+#[command(
+    name = "oms-ext-workspace",
+    version,
+    about = "O-Machine workspace execution extension & Cloud Linux Sidecar daemon"
+)]
+struct DaemonCli {
+    #[command(subcommand)]
+    command: Option<DaemonCommand>,
+    #[command(flatten)]
+    serve: ServeArgs,
+}
+
+#[derive(Subcommand)]
+enum DaemonCommand {
+    /// Connect to an O-Machine server over Extension Plane and serve workspace tools.
+    Serve(Box<ServeArgs>),
+    /// Internal zero-unsafe Linux confinement entrypoint invoked via self-reexec.
+    #[command(name = "_exec-child", hide = true)]
+    ExecChild(ExecChildArgs),
+}
+
+#[derive(Debug, Args)]
+struct ExecChildArgs {
+    #[arg(long)]
+    plan_json: String,
+}
+
+#[derive(Debug, Default, Clone, Copy, ValueEnum)]
+enum SandboxArg {
+    #[default]
+    Auto,
+    Strict,
+    None,
+}
+
+impl From<SandboxArg> for SandboxMode {
+    fn from(value: SandboxArg) -> Self {
+        match value {
+            SandboxArg::Auto => Self::Auto,
+            SandboxArg::Strict => Self::Strict,
+            SandboxArg::None => Self::None,
+        }
+    }
+}
+
+#[derive(Args)]
+struct ServeArgs {
+    /// O-Machine HTTP(S) endpoint URL(s), repeatable or comma-separated for failover.
+    #[arg(
+        long = "endpoint",
+        value_delimiter = ',',
+        env = OMACHINE_WORKSPACE_ENDPOINT
+    )]
+    endpoints: Vec<String>,
+    /// Authenticated bearer token with Extension Plane access (`planes.extension = true`).
+    #[arg(long, env = OMACHINE_WORKSPACE_TOKEN, hide_env_values = true)]
+    token: Option<String>,
+    /// Authoritative `SourceId` bound to `--token` (canonical `<kind>:<slug>`, e.g. `node:cloud` or `node:py`).
+    #[arg(long, env = OMACHINE_WORKSPACE_SOURCE_ID)]
+    source: Option<String>,
+    /// Primary confined workspace directory (registered under `--group`).
+    #[arg(long, env = OMACHINE_WORKSPACE_DIR)]
+    workdir: Option<PathBuf>,
+    /// Additional or explicit `<group>=<dir>` workspace mounts (repeatable or comma-separated).
+    #[arg(long = "mount", value_delimiter = ',', env = OMACHINE_WORKSPACE_MOUNTS)]
+    mounts: Vec<String>,
+    /// Capability group name for `--workdir` (default `ws`).
+    #[arg(long, env = OMACHINE_WORKSPACE_GROUP, default_value = DEFAULT_WORKSPACE_GROUP)]
+    group: String,
+    /// Optional Foreground Zone 0B capability claim for `--workdir`.
+    #[arg(long, env = OMACHINE_WORKSPACE_CLAIM)]
+    claim: Option<String>,
+    /// Private temporary directory for process log spools (never inside user workdirs).
+    #[arg(long, env = OMACHINE_WORKSPACE_SPOOL_DIR)]
+    spool_dir: Option<PathBuf>,
+    /// OS sandbox mode (`auto`, `strict`, `none`).
+    #[arg(long, value_enum, env = OMACHINE_WORKSPACE_SANDBOX, default_value_t = SandboxArg::Auto)]
+    sandbox: SandboxArg,
+    /// Additional non-secret env var names forwarded to child commands (repeatable or comma-separated).
+    #[arg(long = "pass-env", value_delimiter = ',', env = OMACHINE_WORKSPACE_PASS_ENV)]
+    pass_env: Vec<String>,
+    /// Register the `workspace.*` Control Plane namespace (default `true`; disable when running
+    /// multiple sidecars against one `oms` so only one sidecar owns `workspace.*`).
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    control_namespace: bool,
+    /// Maximum concurrent in-flight Upcalls handled by `ExtensionClient` (default `128`).
+    #[arg(long, default_value_t = 128)]
+    max_upcall_concurrency: usize,
+    /// Optional cap on concurrent running processes per workspace (`0` = unlimited).
+    #[arg(long, default_value_t = 0)]
+    max_concurrent_procs: usize,
+    /// Optional maximum process lifetime in seconds (`None` = unlimited).
+    #[arg(long)]
+    max_proc_lifetime_secs: Option<u64>,
+    /// Default synchronous `exec` wait window in milliseconds (`20_000` default).
+    #[arg(long, default_value_t = om_ext_workspace::DEFAULT_YIELD_MS)]
+    default_yield_ms: u64,
+}
+
+impl fmt::Debug for ServeArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServeArgs")
+            .field("endpoints", &self.endpoints)
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("source", &self.source)
+            .field("workdir", &self.workdir)
+            .field("mounts", &self.mounts)
+            .field("group", &self.group)
+            .field("sandbox", &self.sandbox)
+            .field("control_namespace", &self.control_namespace)
+            .finish_non_exhaustive()
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = DaemonCli::parse();
+    if let Some(DaemonCommand::ExecChild(args)) = cli.command {
+        return run_exec_child_dispatch(&args.plan_json);
+    }
+
+    let serve_args = match cli.command {
+        Some(DaemonCommand::Serve(args)) => *args,
+        None => cli.serve,
+        Some(DaemonCommand::ExecChild(_)) => return ExitCode::FAILURE,
+    };
+
+    init_daemon_tracing();
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("oms-ext-workspace: failed to build tokio runtime: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if let Err(err) = rt.block_on(run_serve(serve_args)) {
+        error!(error = %err, "oms-ext-workspace exited with error");
+        eprintln!("oms-ext-workspace: {err}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_exec_child_dispatch(plan_json: &str) -> ExitCode {
+    #[cfg(target_os = "linux")]
+    {
+        om_ext_workspace::platform::unix::linux::run_exec_child(plan_json)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = plan_json;
+        eprintln!("oms-ext-workspace _exec-child is only supported on Linux");
+        ExitCode::from(126)
+    }
+}
+
+async fn run_serve(args: ServeArgs) -> Result<()> {
+    let resolved = resolve_connection_and_mounts(&args)?;
+
+    let config = WorkspaceConfig {
+        mounts: resolved.mounts,
+        spool_dir: resolved.spool_dir,
+        child_env: capture_sanitized_child_env(&args.pass_env),
+        sandbox_mode: args.sandbox.into(),
+        self_exe: current_exe_path(),
+        limits: WorkspaceLimits {
+            default_yield_ms: args.default_yield_ms,
+            max_concurrent_procs: args.max_concurrent_procs,
+            max_proc_lifetime_secs: args.max_proc_lifetime_secs,
+            ..WorkspaceLimits::default()
+        },
+    };
+
+    let manager = Arc::new(WorkspaceManager::new(config)?);
+    let sandbox = manager.sandbox_report().clone();
+    let control_namespaces = if resolved.register_control_namespace {
+        vec![WORKSPACE_CONTROL_NAMESPACE.to_owned()]
+    } else {
+        Vec::new()
+    };
+
+    let registration = ExtensionRegistration {
+        protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
+        source: resolved.source.clone(),
+        capability_groups: manager.capability_groups(),
+        hooks: Vec::new(),
+        observe: None,
+        control_namespaces,
+    };
+
+    let ext_client = ExtensionClient::connect_with_config(
+        resolved.omachine,
+        registration,
+        ExtensionClientConfig {
+            max_concurrency: args.max_upcall_concurrency.max(1),
+            ..ExtensionClientConfig::default()
+        },
+    );
+
+    info!(
+        source_id = %resolved.source.id,
+        sandbox_level = ?sandbox.effective_level,
+        landlock_active = sandbox.landlock_active,
+        oom_score_adj_active = sandbox.oom_score_adj_active,
+        sandbox_note = %sandbox.note,
+        "oms-ext-workspace initialized"
+    );
+
+    run_extension_daemon(ext_client, Arc::clone(&manager)).await;
+    manager.shutdown().await;
+    info!("oms-ext-workspace stopped cleanly");
+    Ok(())
+}
+
+struct ResolvedDaemonConfig {
+    omachine: OMachineClient,
+    source: Source,
+    mounts: Vec<WorkspaceMount>,
+    spool_dir: PathBuf,
+    register_control_namespace: bool,
+}
+
+fn resolve_connection_and_mounts(args: &ServeArgs) -> Result<ResolvedDaemonConfig> {
+    let standalone_mode = !args.endpoints.is_empty() || args.token.is_some();
+
+    if !standalone_mode && has_supervised_env() {
+        let supervised = try_load_supervised_env().map_err(WorkspaceError::InvalidArgument)?;
+        let omachine = supervised.build_client().map_err(|err| {
+            WorkspaceError::Transport(format!("build OMachineClient failed: {err}"))
+        })?;
+        let mounts = resolve_mounts(args, Some(supervised.workspace_dir.clone()))?;
+        let spool_dir = args
+            .spool_dir
+            .clone()
+            .unwrap_or_else(|| supervised.data_dir.join("spools"));
+        return Ok(ResolvedDaemonConfig {
+            omachine,
+            source: supervised.source(),
+            mounts,
+            spool_dir,
+            register_control_namespace: args.control_namespace,
+        });
+    }
+
+    if args.endpoints.is_empty() {
+        return Err(WorkspaceError::InvalidArgument(
+            "missing --endpoint (or OMACHINE_WORKSPACE_ENDPOINT / OMACHINE_EXT_ENDPOINT)"
+                .to_owned(),
+        ));
+    }
+    let raw_token = args
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            WorkspaceError::InvalidArgument(
+                "missing --token (or OMACHINE_WORKSPACE_TOKEN / OMACHINE_EXT_TOKEN)".to_owned(),
+            )
+        })?;
+    let token = Zeroizing::new(raw_token.to_owned());
+
+    let raw_source = args
+        .source
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            WorkspaceError::InvalidArgument(
+                "missing --source (or OMACHINE_WORKSPACE_SOURCE_ID) matching the bound token"
+                    .to_owned(),
+            )
+        })?;
+    let source_id = SourceId::new(raw_source)
+        .map_err(|err| WorkspaceError::InvalidArgument(format!("invalid --source: {err}")))?;
+
+    let client_cfg = ClientConfig::with_endpoints(args.endpoints.clone(), token.as_str());
+    let omachine = OMachineClient::new(client_cfg)
+        .map_err(|err| WorkspaceError::Transport(format!("build OMachineClient failed: {err}")))?;
+
+    let mounts = resolve_mounts(args, None)?;
+    let spool_dir = args.spool_dir.clone().unwrap_or_else(default_spool_dir);
+
+    Ok(ResolvedDaemonConfig {
+        omachine,
+        source: Source::new(source_id, "extension"),
+        mounts,
+        spool_dir,
+        register_control_namespace: args.control_namespace,
+    })
+}
+
+fn resolve_mounts(args: &ServeArgs, fallback_dir: Option<PathBuf>) -> Result<Vec<WorkspaceMount>> {
+    let mut mounts = Vec::new();
+    for spec in &args.mounts {
+        let trimmed = spec.trim();
+        if !trimmed.is_empty() {
+            mounts.push(WorkspaceMount::parse_spec(trimmed)?);
+        }
+    }
+
+    if let Some(workdir) = args.workdir.clone().or(fallback_dir)
+        && (mounts.is_empty() || args.workdir.is_some())
+    {
+        mounts.push(WorkspaceMount::new(
+            args.group.clone(),
+            workdir,
+            args.claim.clone(),
+        )?);
+    }
+
+    if mounts.is_empty() {
+        return Err(WorkspaceError::InvalidArgument(
+            "specify --workdir <dir> (or OMACHINE_WORKSPACE_DIR) or at least one --mount <group>=<dir>"
+                .to_owned(),
+        ));
+    }
+    Ok(mounts)
+}
