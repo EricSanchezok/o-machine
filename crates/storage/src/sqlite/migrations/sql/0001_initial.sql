@@ -1,13 +1,10 @@
-// This Source Code Form is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+-- This Source Code Form is subject to the terms of the Mozilla Public
+-- License, v. 2.0. If a copy of the MPL was not distributed with this
+-- file, You can obtain one at https://mozilla.org/MPL/2.0/.
+--
+-- Migration 0001: O-Machine initial STRICT SQLite schema across all five structured stores
+-- plus the resumable background migration ledger (`background_migrations`).
 
-//! Declarative, transactional SQLite schema migrations powered by `rusqlite_migration`
-//! (`PRAGMA user_version`), using `STRICT` tables and targeted indexes for all five stores.
-
-use rusqlite_migration::{M, Migrations};
-
-const MIGRATION_001_INITIAL: &str = r"
 CREATE TABLE events (
     id              INTEGER PRIMARY KEY,
     stream_kind     INTEGER NOT NULL,
@@ -117,12 +114,16 @@ CREATE INDEX idx_telemetry_traces_time
 
 CREATE INDEX idx_telemetry_traces_kind_time
     ON telemetry_traces (kind, created_at, seq);
-";
 
-const MIGRATION_LIST: &[M<'static>] = &[M::up(MIGRATION_001_INITIAL)];
+CREATE TABLE background_migrations (
+    job_id         TEXT    PRIMARY KEY,
+    status         TEXT    NOT NULL,
+    cursor         TEXT,
+    processed_rows INTEGER NOT NULL DEFAULT 0,
+    last_error     TEXT,
+    created_at     INTEGER NOT NULL,
+    updated_at     INTEGER NOT NULL
+) STRICT;
 
-/// Returns the authoritative ordered SQLite schema migrations (`PRAGMA user_version`).
-#[must_use]
-pub const fn migrations() -> Migrations<'static> {
-    Migrations::from_slice(MIGRATION_LIST)
-}
+CREATE INDEX idx_background_migrations_status
+    ON background_migrations (status, updated_at);

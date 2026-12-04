@@ -5,15 +5,17 @@
 //! Pure serializable domain and three-plane wire contracts for O-Machine.
 //!
 //! Module dependency order inside `proto` is strictly acyclic:
-//! `id` <- `capability` <- `event` <- `identity` <- `wire`.
+//! `id` <- `capability` <- `event` <- `identity` <- `wire` <- `compat`.
 
 pub mod capability;
+pub mod compat;
 pub mod event;
 pub mod id;
 pub mod identity;
 pub mod wire;
 
 pub use bytes::Bytes;
+pub use compat::{Upcast, WIRE_SCHEMA_VERSION};
 pub use event::Priority;
 pub use id::{BlobId, BotId, IdError, MACHINE_ID_PREFIX, MachineId, SourceId};
 pub use identity::PlaneAccess;

@@ -53,6 +53,7 @@ pub async fn assemble_storage(
             let cfg = SqliteFsConfig {
                 db_path: layout.sqlite_db_path(),
                 blobs_dir: layout.blobs_dir(),
+                backup_dir: Some(layout.backups_dir().to_path_buf()),
                 sync_mode: sync.to_storage_sync_mode(),
                 read_pool_size: *read_pool_size,
             };

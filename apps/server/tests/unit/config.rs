@@ -261,6 +261,38 @@ read_pool_size = 8
 }
 
 #[test]
+fn config_migration_guard_rejects_future_schema_before_unknown_fields_and_isolates_backups() {
+    // Newer schema_version with future unknown keys must produce an actionable upgrade error
+    // rather than a raw serde `unknown field` parse error.
+    let future_toml = r"
+schema_version = 99
+brand_new_future_flag = true
+";
+    let Err(err) = DaemonConfig::parse_toml(future_toml) else {
+        panic!("expected schema_version 99 to be rejected");
+    };
+    assert!(
+        err.to_string().contains("schema_version 99") && err.to_string().contains("upgrade oms"),
+        "expected downgrade refusal message, got: {err}"
+    );
+
+    let zero_toml = "schema_version = 0\n";
+    assert!(matches!(
+        DaemonConfig::parse_toml(zero_toml),
+        Err(ServerError::Validation(_))
+    ));
+
+    // Agent workspace must never overlap the server backups/ directory.
+    let mut bad_ws = DaemonConfig::default();
+    bad_ws.workspace.dir = PathBuf::from("backups");
+    let root = PathBuf::from("/tmp/o-machine-server-layout-check");
+    assert!(matches!(
+        o_machine_server::ServerLayout::from_config(&root, &bad_ws),
+        Err(ServerError::Validation(_))
+    ));
+}
+
+#[test]
 fn four_tier_precedence_and_secret_redaction_hold() -> TestResult {
     let base = DaemonConfig::parse_toml(
         r#"

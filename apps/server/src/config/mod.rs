@@ -54,9 +54,12 @@ pub struct CliConfigOverrides {
 }
 
 impl DaemonConfig {
-    /// Parses a TOML string into [`DaemonConfig`] (strict `deny_unknown_fields`, no validation yet).
+    /// Parses a TOML string into [`DaemonConfig`] (inspecting `schema_version` first for clean
+    /// downgrade rejection or forward migration, then enforcing strict `deny_unknown_fields`).
     pub fn parse_toml(raw: &str) -> Result<Self> {
-        toml::from_str(raw)
+        let prepared = crate::migrate::config::prepare_config_toml(raw)?;
+        let effective = prepared.upgraded_toml.as_deref().unwrap_or(raw);
+        toml::from_str(effective)
             .map_err(|err| ServerError::Config(format!("invalid TOML configuration: {err}")))
     }
 
@@ -65,7 +68,9 @@ impl DaemonConfig {
         let raw = fs::read_to_string(path).map_err(|err| {
             ServerError::Config(format!("failed to read '{}': {err}", path.display()))
         })?;
-        toml::from_str(&raw).map_err(|err| {
+        let prepared = crate::migrate::config::prepare_config_toml(&raw)?;
+        let effective = prepared.upgraded_toml.as_deref().unwrap_or(&raw);
+        toml::from_str(effective).map_err(|err| {
             ServerError::Config(format!("invalid TOML in '{}': {err}", path.display()))
         })
     }

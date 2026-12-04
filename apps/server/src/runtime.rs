@@ -94,6 +94,7 @@ impl ServerDaemon {
         let layout = ServerLayout::from_config(&opts.data_dir, &opts.config)?;
         layout.ensure_directories(opts.config.logging.file.enabled)?;
         let instance_lock = InstanceLock::acquire(&layout.instance_lock_path())?;
+        let _migration_report = crate::migrate::prepare_server_data_dir(&layout)?;
 
         let bind_str = opts.config.server.bind.as_str();
         let listener = TcpListener::bind(bind_str).await.map_err(|err| {

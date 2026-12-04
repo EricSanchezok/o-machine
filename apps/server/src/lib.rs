@@ -15,6 +15,7 @@ pub mod error;
 pub mod keystore;
 pub mod layout;
 pub mod logging;
+pub mod migrate;
 pub mod runtime;
 pub mod secrets_env;
 
@@ -39,8 +40,9 @@ pub use keystore::{
     RotatedKeystore, SIGNING_KEY_FILE,
 };
 pub use layout::{
-    IDENTITY_DIR_NAME, LOGS_DIR_NAME, SECRETS_ENV_FILE_NAME, STORAGE_DIR_NAME, ServerLayout,
-    WORKSPACE_DIR_NAME,
+    BACKUPS_DIR_NAME, IDENTITY_DIR_NAME, LOGS_DIR_NAME, SECRETS_ENV_FILE_NAME, STORAGE_DIR_NAME,
+    ServerLayout, WORKSPACE_DIR_NAME,
 };
 pub use logging::{LogGuard, init_cli_logging, init_daemon_logging};
+pub use migrate::{ServerMigrationReport, prepare_server_data_dir};
 pub use runtime::{DaemonStartOptions, ServerDaemon, StartupPairing, StartupPairingPolicy};

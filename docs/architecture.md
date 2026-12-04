@@ -1,6 +1,6 @@
 # Architecture
 
-This document is the ordered map of the repository: composition, modules, seams, and extension points. Read it before changing structure. Per-module detail lives in the owning module's documentation; durable decision rationale lives in [docs/decisions/](../docs/decisions/).
+This document is the ordered map of the repository: composition, modules, seams, and extension points. Read it before changing structure. Per-module detail lives in the owning module's documentation; durable decision rationale lives in [docs/decisions/](../docs/decisions/), and phased release milestones & migration boundaries live in [docs/roadmap.md](roadmap.md).
 
 ## Overview
 
@@ -20,7 +20,7 @@ The repository is organized into four orthogonal top-level zones (`crates/`, `ex
 ```text
 o-machine/
 ├── crates/                 # Pure Rust core libraries and feature-gated backend adapters
-│   ├── proto/              # Zero-dependency serializable contracts (id, identity, capability, event, wire)
+│   ├── proto/              # Zero-dependency serializable contracts (id, identity, capability, event, wire, compat)
 │   ├── kernel/             # Pure microkernel (store/telemetry/oracle <- identity/capability <- runtime <- bot <- gateway <- foreground)
 │   ├── storage/            # Persistence backends gated by Cargo features (in_memory/, sqlite/, fs/, postgres/, s3/)
 │   ├── oracle/             # Multi-vendor LLM routing, SSE streaming assembly, and deterministic failover

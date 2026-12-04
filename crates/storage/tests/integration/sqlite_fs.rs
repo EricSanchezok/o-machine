@@ -337,3 +337,269 @@ async fn sqlite_fs_edge_cases_wildcards_u64_max_and_concurrent_blob_sweep_toctou
     bundle.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn sqlite_downgrade_guard_rejects_newer_schema_version() -> TestResult {
+    let tmp = tempdir()?;
+    let db_path = tmp.path().join("o-machine.db");
+
+    {
+        let conn = rusqlite::Connection::open(&db_path)?;
+        conn.execute_batch("PRAGMA user_version = 99;")?;
+    }
+
+    let Err(err) = storage::SqliteDb::open(storage::SqliteConfig::new(&db_path)).await else {
+        return Err("expected SqliteDb::open to refuse schema version 99".into());
+    };
+    let msg = err.to_string();
+    assert!(
+        msg.contains("v99") && msg.contains("v1") && msg.contains("upgrade oms"),
+        "expected actionable downgrade refusal error, got: {msg}"
+    );
+    Ok(())
+}
+
+#[test]
+fn sqlite_pre_migration_auto_backup_protects_v1_to_v2_upgrade() -> TestResult {
+    use rusqlite_migration::{M, Migrations};
+    use storage::sqlite::apply_migrations_with_safety_for;
+
+    let tmp = tempdir()?;
+    let db_path = tmp.path().join("o-machine.db");
+    let backup_dir = tmp.path().join("backups");
+
+    let mut conn = rusqlite::Connection::open(&db_path)?;
+    conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+
+    // Step 1: Bootstrap a v1 database with persisted data.
+    let v1_list = [M::up(
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL) STRICT;",
+    )];
+    let v1_migrations = Migrations::from_slice(&v1_list);
+    let init_outcome =
+        apply_migrations_with_safety_for(&mut conn, &v1_migrations, 1, Some(&backup_dir), 1_000)?;
+    assert_eq!(init_outcome.from_version, 0);
+    assert_eq!(init_outcome.to_version, 1);
+    assert!(
+        init_outcome.backup_path.is_none(),
+        "fresh DB needs no backup"
+    );
+    conn.execute(
+        "INSERT INTO items (id, label) VALUES (1, 'before-upgrade')",
+        [],
+    )?;
+
+    // Step 2: Upgrade v1 -> v2 with backup_dir configured -> must write consistent v1 hot backup first.
+    let v2_list = [
+        M::up("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL) STRICT;"),
+        M::up("ALTER TABLE items ADD COLUMN tag TEXT NOT NULL DEFAULT 'general';"),
+    ];
+    let v2_migrations = Migrations::from_slice(&v2_list);
+    let upgrade =
+        apply_migrations_with_safety_for(&mut conn, &v2_migrations, 2, Some(&backup_dir), 2_500)?;
+    assert!(upgrade.upgraded_existing());
+    assert_eq!(upgrade.from_version, 1);
+    assert_eq!(upgrade.to_version, 2);
+
+    let Some(backup_path) = upgrade.backup_path else {
+        return Err("expected pre-migration hot backup path on v1 -> v2 upgrade".into());
+    };
+    assert!(backup_path.exists());
+    assert!(
+        backup_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == "pre-migrate-v1-to-v2-2500.db")
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fs::metadata(&backup_path)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Verify backup captured exact v1 schema & row prior to v2 DDL.
+    let backup_conn = rusqlite::Connection::open(&backup_path)?;
+    let backup_ver: i64 = backup_conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    assert_eq!(backup_ver, 1);
+    let backup_label: String =
+        backup_conn.query_row("SELECT label FROM items WHERE id = 1", [], |r| r.get(0))?;
+    assert_eq!(backup_label, "before-upgrade");
+
+    // Verify live DB now has v2 schema with default column value.
+    let live_tag: String =
+        conn.query_row("SELECT tag FROM items WHERE id = 1", [], |r| r.get(0))?;
+    assert_eq!(live_tag, "general");
+    Ok(())
+}
+
+struct LegacyStateBackfillJob {
+    interrupt_after_batches: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    shutdown_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl storage::BackgroundMigrationJob for LegacyStateBackfillJob {
+    fn id(&self) -> &'static str {
+        "j0001_backfill_legacy_state"
+    }
+
+    fn step(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        cursor: Option<&str>,
+        batch_size: usize,
+    ) -> kernel::Result<storage::BatchStep> {
+        let mut stmt = tx
+            .prepare(
+                "SELECT key FROM state
+                 WHERE key >= 'legacy:' AND key < 'legacy;'
+                   AND (?1 IS NULL OR key > ?1)
+                 ORDER BY key ASC
+                 LIMIT ?2",
+            )
+            .map_err(|err| {
+                kernel::KernelError::store(kernel::StoreErrorKind::Internal, err.to_string())
+            })?;
+        let keys: Vec<String> = stmt
+            .query_map(
+                rusqlite::params![cursor, i64::try_from(batch_size).unwrap_or(i64::MAX)],
+                |row| row.get(0),
+            )
+            .map_err(|err| {
+                kernel::KernelError::store(kernel::StoreErrorKind::Internal, err.to_string())
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|err| {
+                kernel::KernelError::store(kernel::StoreErrorKind::Internal, err.to_string())
+            })?;
+
+        for key in &keys {
+            tx.execute(
+                "UPDATE state SET value_json = '\"migrated\"' WHERE key = ?1",
+                rusqlite::params![key],
+            )
+            .map_err(|err| {
+                kernel::KernelError::store(kernel::StoreErrorKind::Internal, err.to_string())
+            })?;
+        }
+
+        if let (Some(counter), Some(flag)) = (&self.interrupt_after_batches, &self.shutdown_flag)
+            && counter.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1
+        {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+
+        let processed = u64::try_from(keys.len()).unwrap_or(u64::MAX);
+        let done = keys.len() < batch_size;
+        let next_cursor = keys.last().cloned().or_else(|| cursor.map(str::to_owned));
+        Ok(storage::BatchStep {
+            next_cursor,
+            rows_processed: processed,
+            done,
+        })
+    }
+}
+
+#[tokio::test]
+async fn sqlite_background_migration_batches_resumes_after_interruption_and_completes() -> TestResult
+{
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::time::Duration;
+    use storage::{
+        BackgroundMigrationConfig, BackgroundMigrationJob, BackgroundMigrationRunner,
+        BackgroundMigrationStatus,
+    };
+
+    let tmp = tempdir()?;
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let clk_dyn: Arc<dyn kernel::Clock> = clock.clone();
+    let storage =
+        SqliteFsStorage::open_with_clock(SqliteFsConfig::in_data_dir(tmp.path()), clk_dyn.clone())
+            .await?;
+    let bundle = storage.bundle();
+
+    // Seed 25 legacy rows in StateStore.
+    for idx in 0..25_u32 {
+        bundle
+            .state
+            .set(&format!("legacy:{idx:02}"), json!("v1"))
+            .await?;
+    }
+
+    assert!(
+        BackgroundMigrationRunner::enqueue_if_absent(
+            storage.db(),
+            "j0001_backfill_legacy_state",
+            clock.now_ms(),
+        )
+        .await?
+    );
+    assert!(
+        !BackgroundMigrationRunner::enqueue_if_absent(
+            storage.db(),
+            "j0001_backfill_legacy_state",
+            clock.now_ms(),
+        )
+        .await?,
+        "enqueue_if_absent must be idempotent"
+    );
+
+    // Run 1: stop cooperatively after 2 batches of 7 rows (= 14 rows processed).
+    let shutdown_1 = Arc::new(AtomicBool::new(false));
+    let job_1: Arc<dyn BackgroundMigrationJob> = Arc::new(LegacyStateBackfillJob {
+        interrupt_after_batches: Some(Arc::new(AtomicUsize::new(2))),
+        shutdown_flag: Some(Arc::clone(&shutdown_1)),
+    });
+    let cfg = BackgroundMigrationConfig {
+        batch_size: 7,
+        yield_pause: Duration::ZERO,
+    };
+    let run_1 = BackgroundMigrationRunner::run_until_idle(
+        storage.db(),
+        &[job_1],
+        &clk_dyn,
+        cfg,
+        &shutdown_1,
+    )
+    .await?;
+    assert!(run_1.interrupted);
+    assert_eq!(run_1.batches_executed, 2);
+    assert_eq!(run_1.rows_processed, 14);
+    assert_eq!(run_1.jobs_completed, 0);
+
+    let mid = BackgroundMigrationRunner::list_jobs(storage.db()).await?;
+    assert_eq!(mid.len(), 1);
+    assert_eq!(mid[0].status, BackgroundMigrationStatus::Running);
+    assert_eq!(mid[0].cursor.as_deref(), Some("legacy:13"));
+    assert_eq!(mid[0].processed_rows, 14);
+
+    // Run 2: resume after simulated restart -> processes only the remaining 11 rows and completes.
+    let shutdown_2 = AtomicBool::new(false);
+    let job_2: Arc<dyn BackgroundMigrationJob> = Arc::new(LegacyStateBackfillJob {
+        interrupt_after_batches: None,
+        shutdown_flag: None,
+    });
+    let run_2 = BackgroundMigrationRunner::run_until_idle(
+        storage.db(),
+        &[job_2],
+        &clk_dyn,
+        cfg,
+        &shutdown_2,
+    )
+    .await?;
+    assert!(!run_2.interrupted);
+    assert_eq!(run_2.batches_executed, 2); // 7 + 4 = 11
+    assert_eq!(run_2.rows_processed, 11);
+    assert_eq!(run_2.jobs_completed, 1);
+
+    let done = BackgroundMigrationRunner::list_jobs(storage.db()).await?;
+    assert_eq!(done[0].status, BackgroundMigrationStatus::Completed);
+    assert_eq!(done[0].processed_rows, 25);
+
+    let migrated = bundle.state.scan("legacy:", 100).await?;
+    assert_eq!(migrated.len(), 25);
+    assert!(migrated.iter().all(|(_, val)| val == &json!("migrated")));
+
+    bundle.shutdown().await?;
+    Ok(())
+}

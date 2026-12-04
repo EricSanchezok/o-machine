@@ -218,3 +218,28 @@ fn connection_target_validates_stateless_endpoint_token_pairing() {
     });
     assert!(ok.is_ok());
 }
+
+#[test]
+fn machines_toml_migration_guard_rejects_future_schema_version_cleanly() -> TestResult {
+    let tmp = TempDir::new("machines-downgrade");
+    let layout = ClientLayout::new(&tmp.0);
+    layout.ensure_directories()?;
+    fs::write(
+        layout.machines_config_path(),
+        "schema_version = 99\nfuture_field = true\n",
+    )?;
+
+    let store = MachineStore::from_layout(&layout);
+    let Err(err) = store.load_config() else {
+        return Err("expected schema_version 99 machines.toml to be rejected".into());
+    };
+    let msg = err.to_string();
+    assert!(
+        msg.contains("schema_version 99") && msg.contains("upgrade om"),
+        "expected actionable om upgrade message, got: {msg}"
+    );
+
+    fs::write(layout.machines_config_path(), "schema_version = 0\n")?;
+    assert!(store.load_config().is_err());
+    Ok(())
+}

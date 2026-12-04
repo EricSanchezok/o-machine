@@ -6,6 +6,7 @@
 //! storage traits (`EventStore`, `BotStore`, `StateStore`, `Telemetry`), plus `SqliteFsStorage`
 //! combining SQLite metadata with [`crate::fs::FsBlobCas`] when the `fs` feature is enabled.
 
+pub mod background;
 #[cfg(feature = "fs")]
 pub mod blob;
 pub mod bot;
@@ -27,12 +28,22 @@ use kernel::store::BlobStore;
 use kernel::telemetry::Telemetry;
 use kernel::{Clock, Result, SystemClock};
 
+pub use background::{
+    BackgroundMigrationConfig, BackgroundMigrationHandle, BackgroundMigrationJob,
+    BackgroundMigrationRecord, BackgroundMigrationRunner, BackgroundMigrationStatus,
+    BackgroundRunSummary, BatchStep, DEFAULT_BACKGROUND_BATCH_SIZE, DEFAULT_BACKGROUND_YIELD_PAUSE,
+    registered_background_jobs,
+};
 #[cfg(feature = "fs")]
 pub use blob::SqliteFsBlobStore;
 pub use bot::SqliteBotStore;
 pub use db::{DEFAULT_READ_POOL_SIZE, SqliteConfig, SqliteDb, SqliteSyncMode};
 pub use event::SqliteEventStore;
-pub use migrations::migrations;
+pub use migrations::{
+    MigrationOutcome, SchemaVersionState, TARGET_SCHEMA_VERSION, apply_migrations_with_safety,
+    apply_migrations_with_safety_for, inspect_schema_version, inspect_schema_version_against,
+    migrations,
+};
 pub use state::SqliteStateStore;
 pub use telemetry::SqliteTelemetry;
 
@@ -50,6 +61,7 @@ pub struct SqliteStorage {
     bots: Arc<SqliteBotStore>,
     state: Arc<SqliteStateStore>,
     telemetry: Arc<SqliteTelemetry>,
+    background: BackgroundMigrationHandle,
 }
 
 impl SqliteStorage {
@@ -60,17 +72,24 @@ impl SqliteStorage {
 
     /// Opens a durable [`SqliteStorage`] sharing an explicit [`Clock`].
     pub async fn open_with_clock(config: SqliteConfig, clock: Arc<dyn Clock>) -> Result<Self> {
-        let db = SqliteDb::open(config).await?;
-        let events = Arc::new(SqliteEventStore::new(db.clone(), clock));
+        let db = SqliteDb::open_with_clock(config, clock.as_ref()).await?;
+        let events = Arc::new(SqliteEventStore::new(db.clone(), Arc::clone(&clock)));
         let bots = Arc::new(SqliteBotStore::new(db.clone()));
         let state = Arc::new(SqliteStateStore::new(db.clone()));
         let telemetry = Arc::new(SqliteTelemetry::spawn(db.clone()));
+        let background = BackgroundMigrationRunner::spawn_if_needed(
+            db.clone(),
+            registered_background_jobs(),
+            clock,
+            BackgroundMigrationConfig::default(),
+        );
         Ok(Self {
             db,
             events,
             bots,
             state,
             telemetry,
+            background,
         })
     }
 
@@ -109,8 +128,10 @@ impl SqliteStorage {
         Arc::clone(&self.telemetry)
     }
 
-    /// Flushes buffered telemetry records and folds WAL frames via `PRAGMA wal_checkpoint(TRUNCATE)`.
+    /// Stops any active background migration worker, flushes buffered telemetry records, and folds
+    /// WAL frames via `PRAGMA wal_checkpoint(TRUNCATE)`.
     pub async fn shutdown(&self) -> Result<()> {
+        self.background.shutdown().await?;
         self.telemetry.flush().await?;
         self.db.checkpoint_truncate().await
     }
@@ -124,6 +145,9 @@ pub struct SqliteFsConfig {
     pub db_path: PathBuf,
     /// Directory hosting sharded content-addressed blob payload files (e.g. `<data-dir>/data/blobs`).
     pub blobs_dir: PathBuf,
+    /// Optional directory where consistent pre-migration hot backups are written before upgrading
+    /// an existing SQLite database (e.g. `<data-dir>/backups`).
+    pub backup_dir: Option<PathBuf>,
     /// SQLite WAL durability mode (`Normal` default or `Full`).
     pub sync_mode: SqliteSyncMode,
     /// Maximum concurrent SQLite WAL read connections (`1..=64`, default `4`).
@@ -140,6 +164,7 @@ impl SqliteFsConfig {
         Self {
             db_path: dir.join("o-machine.db"),
             blobs_dir: dir.join("blobs"),
+            backup_dir: None,
             sync_mode: SqliteSyncMode::Normal,
             read_pool_size: DEFAULT_READ_POOL_SIZE,
         }
@@ -169,6 +194,7 @@ impl SqliteFsStorage {
         let sqlite = SqliteStorage::open_with_clock(
             SqliteConfig {
                 db_path: config.db_path,
+                backup_dir: config.backup_dir,
                 sync_mode: config.sync_mode,
                 read_pool_size: config.read_pool_size,
             },

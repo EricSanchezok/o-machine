@@ -15,13 +15,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use deadpool_sqlite::{Config as PoolConfig, Hook, HookError, Pool, Runtime};
-use kernel::{KernelError, Result, StoreErrorKind};
+use kernel::{Clock, KernelError, Result, StoreErrorKind, SystemClock};
 use rusqlite::backup::Backup;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use tokio_rusqlite::Connection as AsyncWriterConnection;
 
-use crate::sqlite::migrations::migrations;
+use crate::sqlite::migrations::{MigrationOutcome, apply_migrations_with_safety};
 
 /// Default maximum concurrent WAL read connections in the `deadpool-sqlite` reader pool.
 pub const DEFAULT_READ_POOL_SIZE: usize = 4;
@@ -55,6 +55,9 @@ impl SqliteSyncMode {
 pub struct SqliteConfig {
     /// Target SQLite database file path (e.g. `<data-dir>/data/o-machine.db`).
     pub db_path: PathBuf,
+    /// Optional directory where consistent pre-migration hot backups are written before upgrading
+    /// an existing database (`PRAGMA user_version` `from -> to`).
+    pub backup_dir: Option<PathBuf>,
     /// WAL durability mode (`Normal` default or `Full`).
     pub sync_mode: SqliteSyncMode,
     /// Maximum concurrent read connections in the WAL reader pool (`1..=64`, default `4`).
@@ -67,6 +70,7 @@ impl SqliteConfig {
     pub fn new(db_path: impl Into<PathBuf>) -> Self {
         Self {
             db_path: db_path.into(),
+            backup_dir: None,
             sync_mode: SqliteSyncMode::Normal,
             read_pool_size: DEFAULT_READ_POOL_SIZE,
         }
@@ -80,21 +84,31 @@ pub struct SqliteDb {
     db_path: PathBuf,
     writer: AsyncWriterConnection,
     readers: Pool,
+    migration_outcome: MigrationOutcome,
 }
 
 impl std::fmt::Debug for SqliteDb {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SqliteDb")
             .field("db_path", &self.db_path)
+            .field("migration_outcome", &self.migration_outcome)
             .finish_non_exhaustive()
     }
 }
 
 impl SqliteDb {
     /// Opens or creates the SQLite database at `config.db_path`, enforces `0600` file permissions
-    /// on Unix, enables WAL mode, applies pending `rusqlite_migration` schema versions, and builds
-    /// the concurrent `query_only` reader pool.
+    /// on Unix, enables WAL mode, guards against schema downgrade, creates a consistent hot backup
+    /// into `config.backup_dir` before upgrading an existing database, applies pending schema
+    /// migrations, and builds the concurrent `query_only` reader pool.
     pub async fn open(config: SqliteConfig) -> Result<Self> {
+        let clock = SystemClock::new();
+        Self::open_with_clock(config, &clock).await
+    }
+
+    /// Deterministic variant of [`SqliteDb::open`] accepting an explicit [`Clock`] for
+    /// pre-migration backup timestamps.
+    pub async fn open_with_clock(config: SqliteConfig, clock: &dyn Clock) -> Result<Self> {
         if config.read_pool_size == 0 || config.read_pool_size > 64 {
             return Err(KernelError::InvalidArgument(format!(
                 "sqlite read_pool_size must be in 1..=64 (got {})",
@@ -118,17 +132,15 @@ impl SqliteDb {
             })?;
 
         let sync_mode = config.sync_mode;
-        writer
-            .call(move |conn| -> std::result::Result<(), KernelError> {
-                configure_writer_connection(conn, sync_mode)?;
-                migrations().to_latest(conn).map_err(|err| {
-                    KernelError::store(
-                        StoreErrorKind::Internal,
-                        format!("apply sqlite migrations: {err}"),
-                    )
-                })?;
-                Ok(())
-            })
+        let backup_dir = config.backup_dir.clone();
+        let now_ms = clock.now_ms();
+        let migration_outcome = writer
+            .call(
+                move |conn| -> std::result::Result<MigrationOutcome, KernelError> {
+                    configure_writer_connection(conn, sync_mode)?;
+                    apply_migrations_with_safety(conn, backup_dir.as_deref(), now_ms)
+                },
+            )
             .await
             .map_err(map_tokio_rusqlite_err)?;
 
@@ -163,6 +175,7 @@ impl SqliteDb {
             db_path: config.db_path,
             writer,
             readers,
+            migration_outcome,
         })
     }
 
@@ -171,6 +184,13 @@ impl SqliteDb {
     #[must_use]
     pub fn db_path(&self) -> &Path {
         &self.db_path
+    }
+
+    /// Startup migration check/execution summary recorded when this database was opened.
+    #[inline]
+    #[must_use]
+    pub const fn migration_outcome(&self) -> &MigrationOutcome {
+        &self.migration_outcome
     }
 
     /// Executes `f` inside an exclusive `BEGIN IMMEDIATE` transaction on the dedicated writer
@@ -258,37 +278,41 @@ impl SqliteDb {
     /// native Backup API (`rusqlite::backup::Backup`) without halting concurrent readers.
     pub async fn backup_to(&self, dest_path: impl Into<PathBuf>) -> Result<()> {
         let dest = dest_path.into();
-        if let Some(parent) = dest.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            ensure_dir_0700(parent)?;
-        }
-        self.read(move |src| {
-            let mut backup_conn = Connection::open(&dest).map_err(|err| {
-                KernelError::store(
-                    StoreErrorKind::Internal,
-                    format!("open backup destination '{}': {err}", dest.display()),
-                )
-            })?;
-            let backup = Backup::new(src, &mut backup_conn).map_err(|err| {
-                KernelError::store(
-                    StoreErrorKind::Internal,
-                    format!("initialize sqlite backup: {err}"),
-                )
-            })?;
-            backup
-                .run_to_completion(BACKUP_PAGES_PER_STEP, BACKUP_STEP_PAUSE, None)
-                .map_err(|err| {
-                    KernelError::store(
-                        StoreErrorKind::Internal,
-                        format!("execute sqlite online backup: {err}"),
-                    )
-                })?;
-            enforce_db_files_0600(&dest);
-            Ok(())
-        })
-        .await
+        self.read(move |src| backup_connection_sync(src, &dest))
+            .await
     }
+}
+
+/// Synchronously copies `src` into a consistent `0600` backup database at `dest` via SQLite's
+/// native Backup API (`rusqlite::backup::Backup`), creating `0700` parent directories as needed.
+pub(crate) fn backup_connection_sync(src: &Connection, dest: &Path) -> Result<()> {
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        ensure_dir_0700(parent)?;
+    }
+    let mut backup_conn = Connection::open(dest).map_err(|err| {
+        KernelError::store(
+            StoreErrorKind::Internal,
+            format!("open backup destination '{}': {err}", dest.display()),
+        )
+    })?;
+    let backup = Backup::new(src, &mut backup_conn).map_err(|err| {
+        KernelError::store(
+            StoreErrorKind::Internal,
+            format!("initialize sqlite backup: {err}"),
+        )
+    })?;
+    backup
+        .run_to_completion(BACKUP_PAGES_PER_STEP, BACKUP_STEP_PAUSE, None)
+        .map_err(|err| {
+            KernelError::store(
+                StoreErrorKind::Internal,
+                format!("execute sqlite online backup: {err}"),
+            )
+        })?;
+    enforce_db_files_0600(dest);
+    Ok(())
 }
 
 fn configure_writer_connection(conn: &Connection, sync_mode: SqliteSyncMode) -> Result<()> {

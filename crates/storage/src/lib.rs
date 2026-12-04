@@ -27,6 +27,11 @@ pub use fs::FsBlobCas;
 #[cfg(feature = "in-memory")]
 pub use in_memory::InMemoryStorage;
 #[cfg(feature = "sqlite")]
-pub use sqlite::{DEFAULT_READ_POOL_SIZE, SqliteConfig, SqliteDb, SqliteStorage, SqliteSyncMode};
+pub use sqlite::{
+    BackgroundMigrationConfig, BackgroundMigrationJob, BackgroundMigrationRecord,
+    BackgroundMigrationRunner, BackgroundMigrationStatus, BackgroundRunSummary, BatchStep,
+    DEFAULT_READ_POOL_SIZE, MigrationOutcome, SchemaVersionState, SqliteConfig, SqliteDb,
+    SqliteStorage, SqliteSyncMode, TARGET_SCHEMA_VERSION,
+};
 #[cfg(all(feature = "sqlite", feature = "fs"))]
 pub use sqlite::{SqliteFsBlobStore, SqliteFsConfig, SqliteFsStorage};

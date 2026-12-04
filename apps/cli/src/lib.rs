@@ -10,6 +10,7 @@ pub mod cli;
 pub mod env;
 pub mod error;
 pub mod layout;
+pub mod migrate;
 pub mod store;
 pub mod target;
 

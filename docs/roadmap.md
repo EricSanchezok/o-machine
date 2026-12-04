@@ -1,0 +1,40 @@
+# O-Machine Roadmap & v1.0 Evolution Contract
+
+This document defines O-Machine's phased engineering milestones from `v0.x` agile development to `v1.0+` long-term compatibility, alongside the four-layer migration ownership contract already wired into the repository.
+
+## Phased Milestones
+
+### Stage 1 — Core Loop (`v0.x`, active)
+Schema and configuration contracts may evolve freely before `v1.0` while prioritizing the end-to-end personal AI agent loop:
+
+- **Completed foundation**: Pure Rust microkernel (`proto`, `kernel`), multi-vendor LLM routing (`oracle`), three-plane HTTP/WS gateway (`gateway`), KERI cryptographic identity & QR device pairing (`oms` + `om`), durable SWMR SQLite + local FS CAS (`sqlite + fs`), exclusive `oms.lock`, and the four-layer migration architecture.
+- **Next core loop focus**:
+  - Capability & tool execution loop (cloud `workspace/` tools, remote `omn` device nodes, MCP `2025-11-25` adapter, explicit approval guardrails).
+  - Long-horizon memory & context hooks (`extensions/memory`, `extensions/scheduler`).
+  - Messaging channel bridges (`extensions/channels`) and multi-device UX polish.
+  - Operator self-diagnostics (`oms doctor`, `oms backup`, `oms db status`).
+
+### Stage 2 — Hardening & Contract Freeze (`v0.9 / v1.0-rc`)
+Before cutting `v1.0.0`, freeze all persistent contracts and verify zero-loss upgrades:
+
+1. **Freeze `0001_initial.sql` as immutable `v1.0` baseline** and commit golden database fixtures (`crates/storage/tests/fixtures/db/v0001.db`) tested continuously in CI on every subsequent schema version.
+2. **Lock host directory contracts** (`~/.o-machine-server/{config.toml,secrets.env,identity/,data/,backups/,logs/,workspace/}` and `~/.o-machine/{machines.toml,tokens/}`).
+3. **Evaluate telemetry retention & cold/hot separation** (default TTL retention and/or splitting high-volume `telemetry_*` tables into `data/telemetry.db` so long-running telemetry never bloats core event upgrades).
+4. **Ship distribution & service supervision** (GitHub Releases, Homebrew formula, container image, `systemd` / `launchd` units).
+
+### Stage 3 — Zero-Downtime Evolution (`v1.0+`)
+Every release guarantees forward-only, fast, crash-safe upgrades without multi-hour startup stalls:
+
+- **O(1) startup DDL only** (`< 1s`): `CREATE TABLE`, `ALTER TABLE ADD COLUMN ... DEFAULT <const>`, small targeted indexes.
+- **O(N) work always runs in the background**: enqueued in `background_migrations`, executed in bounded `BEGIN IMMEDIATE` batches with writer-lock yield pauses and crash-resumable cursors.
+- **Historical Event/JSON payloads never rewritten in place**: evolved via O(1) read-time upcasting (`proto::compat::Upcast`, `#[serde(default)]`, `#[serde(alias)]`).
+- **Safety nets always active**: automatic consistent SQLite hot backup into `<data-dir>/backups/` prior to `vN -> vN+1` upgrades, strict downgrade refusal (`db_version > binary_version`, `config.toml`/`machines.toml` `schema_version > supported`), and rollback via backup restore rather than destructive down-migrations.
+
+## Four-Layer Migration Ownership
+
+| Migration Responsibility | Canonical Code Location | Execution Timing |
+| --- | --- | --- |
+| **SQLite O(1) DDL & pre-migration hot backup** | `crates/storage/src/sqlite/migrations/{mod.rs, sql/*.sql}` | Synchronous & transactional inside `SqliteDb::open` |
+| **SQLite O(N) resumable data backfills** | `crates/storage/src/sqlite/background/mod.rs` | Asynchronous batched worker after startup; resumes across restarts |
+| **Event & JSON payload evolution** | `crates/proto/src/compat/mod.rs` (and owning `crates/kernel` types) | O(1) read-time memory upcasting (storage-backend agnostic) |
+| **Host config, directory layout & startup orchestration** | `apps/server/src/migrate/` and `apps/cli/src/migrate/` | Under exclusive `oms.lock` / before strict config parsing |

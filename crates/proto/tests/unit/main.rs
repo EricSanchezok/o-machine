@@ -9,6 +9,7 @@ use std::error::Error;
 pub(crate) type TestResult = Result<(), Box<dyn Error>>;
 
 mod capability;
+mod compat;
 mod event;
 mod id;
 mod identity;

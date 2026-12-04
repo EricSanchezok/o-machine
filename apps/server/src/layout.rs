@@ -25,6 +25,8 @@ pub const SQLITE_DB_FILE_NAME: &str = "o-machine.db";
 pub const BLOBS_DIR_NAME: &str = "blobs";
 /// Canonical exclusive process lock filename inside `<root_dir>/data/`.
 pub const INSTANCE_LOCK_FILE_NAME: &str = "oms.lock";
+/// Default subdirectory holding consistent pre-migration backups and operator snapshots.
+pub const BACKUPS_DIR_NAME: &str = "backups";
 /// Default subdirectory holding optional rotating daemon log files.
 pub const LOGS_DIR_NAME: &str = "logs";
 /// Default subdirectory holding the sandboxed cloud agent workspace.
@@ -40,6 +42,7 @@ pub const SECRETS_ENV_FILE_NAME: &str = "secrets.env";
 /// ├── secrets.env           (0600) Optional static provider API keys (secrets.env > Process Env)
 /// ├── identity/             (0700) Pure KERI cryptographic root (0600 signing.key, log, profile)
 /// ├── data/                 (0700) Persistence backend storage root
+/// ├── backups/              (0700) Lazy consistent pre-migration hot backups & config snapshots
 /// ├── logs/                 (0700) Optional rolling daemon logs
 /// └── workspace/            (0700) Sandboxed cloud agent working root
 /// ```
@@ -48,6 +51,7 @@ pub struct ServerLayout {
     root: PathBuf,
     identity: PathBuf,
     storage: PathBuf,
+    backups: PathBuf,
     logs: PathBuf,
     workspace: PathBuf,
 }
@@ -59,35 +63,39 @@ impl ServerLayout {
         let root = root_dir.into();
         let identity = root.join(IDENTITY_DIR_NAME);
         let storage = root.join(STORAGE_DIR_NAME);
+        let backups = root.join(BACKUPS_DIR_NAME);
         let logs = root.join(LOGS_DIR_NAME);
         let workspace = root.join(WORKSPACE_DIR_NAME);
         Self {
             root,
             identity,
             storage,
+            backups,
             logs,
             workspace,
         }
     }
 
     /// Resolves a [`ServerLayout`] from `root_dir` and `config`, enforcing that `workspace_dir`
-    /// never overlaps `root_dir` or `identity_dir`.
+    /// never overlaps `root_dir`, `identity/`, `data/`, `backups/`, or `logs/`.
     pub fn from_config(root_dir: impl Into<PathBuf>, config: &DaemonConfig) -> Result<Self> {
         let root = root_dir.into();
         let identity = root.join(IDENTITY_DIR_NAME);
         let storage = root.join(STORAGE_DIR_NAME);
+        let backups = root.join(BACKUPS_DIR_NAME);
         let logs = match &config.logging.file.dir {
             Some(custom) => resolve_under_root(&root, custom),
             None => root.join(LOGS_DIR_NAME),
         };
         let workspace = resolve_under_root(&root, &config.workspace.dir);
 
-        validate_workspace_isolation(&root, &identity, &storage, &logs, &workspace)?;
+        validate_workspace_isolation(&root, &identity, &storage, &backups, &logs, &workspace)?;
 
         Ok(Self {
             root,
             identity,
             storage,
+            backups,
             logs,
             workspace,
         })
@@ -142,6 +150,13 @@ impl ServerLayout {
     #[must_use]
     pub fn instance_lock_path(&self) -> PathBuf {
         self.storage.join(INSTANCE_LOCK_FILE_NAME)
+    }
+
+    /// Lazily created directory holding consistent pre-migration hot backups (`<root_dir>/backups`).
+    #[inline]
+    #[must_use]
+    pub fn backups_dir(&self) -> &Path {
+        &self.backups
     }
 
     /// Rolling log output directory (`<root_dir>/logs` or `[logging.file].dir`).
@@ -289,6 +304,7 @@ fn validate_workspace_isolation(
     root_dir: &Path,
     identity_dir: &Path,
     storage_dir: &Path,
+    backups_dir: &Path,
     logs_dir: &Path,
     workspace_dir: &Path,
 ) -> Result<()> {
@@ -304,6 +320,7 @@ fn validate_workspace_isolation(
     for (label, protected) in [
         ("identity", identity_dir),
         ("storage data", storage_dir),
+        ("backups", backups_dir),
         ("logs", logs_dir),
     ] {
         let norm_protected = normalize_lexical(protected);

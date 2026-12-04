@@ -5,10 +5,11 @@
 use storage::sqlite::codec::{
     i64_to_u64_sat, prefix_upper_bound, u64_to_i64_sat, usize_to_i64_sat,
 };
-use storage::sqlite::migrations;
+use storage::sqlite::{TARGET_SCHEMA_VERSION, migrations};
 
 #[test]
 fn sqlite_migrations_validate_cleanly() {
+    assert_eq!(TARGET_SCHEMA_VERSION, 1);
     assert!(
         migrations().validate().is_ok(),
         "rusqlite_migration schema DDL must validate cleanly"
