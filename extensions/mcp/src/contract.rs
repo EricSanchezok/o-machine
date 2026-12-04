@@ -16,11 +16,11 @@ use serde_json::Value;
 use thiserror::Error;
 use url::Url;
 
-/// Registered Control Plane namespace (`mcp.*`) mounted on `kernel::gateway::Gateway`.
+/// Registered Control Plane namespace (`mcp.*`) served over Extension Plane Upcall #4.
 pub const MCP_CONTROL_NAMESPACE: &str = "mcp";
 
-/// `StateStore` key prefix storing non-secret MCP server definitions (`mcp:server:<name>`).
-pub const MCP_STATE_PREFIX: &str = "mcp:server:";
+/// `StateStore` key prefix storing non-secret MCP server definitions (`ext:mcp:server:<name>`).
+pub const MCP_STATE_PREFIX: &str = "ext:mcp:server:";
 
 /// Maximum allowed length of a static `claim` override or auto-synthesized `Zone 0B` claim.
 pub const MAX_CLAIM_BYTES: usize = 512;
@@ -176,7 +176,8 @@ pub struct McpServerSpec {
     pub request_timeout_secs: Option<u64>,
 }
 
-/// Write-only secret payload accepted by `mcp.put` and stored strictly in `0600 <data-dir>/mcp/secrets/`.
+/// Write-only secret payload accepted by `mcp.put` and stored strictly in the host `0600`
+/// `SecretStore` under namespace `"mcp"`.
 ///
 /// Never persisted in `StateStore` and redacted in [`fmt::Debug`].
 #[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -255,7 +256,7 @@ pub struct McpToolSummary {
     pub raw_name: String,
     /// Sanitized O-Machine `CapabilitySpec::name` (`<= 32` chars).
     pub capability_name: String,
-    /// Encoded kernel capability name (`<group>__<capability_name>`).
+    /// Encoded remote capability name (`ext_mcp_<group>__<capability_name>`).
     pub encoded_name: String,
     /// Concise tool description.
     pub description: String,

@@ -31,8 +31,6 @@ pub const BACKUPS_DIR_NAME: &str = "backups";
 pub const LOGS_DIR_NAME: &str = "logs";
 /// Default subdirectory holding the sandboxed cloud agent workspace.
 pub const WORKSPACE_DIR_NAME: &str = "workspace";
-/// Default subdirectory holding `0600` MCP inline secrets and OAuth 2.1 credentials.
-pub const MCP_DIR_NAME: &str = "mcp";
 /// Default subdirectory holding `0600` host-managed extension secrets (`FsSecretStore`).
 pub const SECRETS_DIR_NAME: &str = "secrets";
 /// Default subdirectory holding installed out-of-process extensions (`<id>/extension.toml`, `bundle/`, `data/`).
@@ -59,7 +57,6 @@ pub struct ServerLayout {
     root: PathBuf,
     identity: PathBuf,
     storage: PathBuf,
-    mcp: PathBuf,
     secrets: PathBuf,
     extensions: PathBuf,
     backups: PathBuf,
@@ -74,7 +71,6 @@ impl ServerLayout {
         let root = root_dir.into();
         let identity = root.join(IDENTITY_DIR_NAME);
         let storage = root.join(STORAGE_DIR_NAME);
-        let mcp = root.join(MCP_DIR_NAME);
         let secrets = root.join(SECRETS_DIR_NAME);
         let extensions = root.join(EXTENSIONS_DIR_NAME);
         let backups = root.join(BACKUPS_DIR_NAME);
@@ -84,7 +80,6 @@ impl ServerLayout {
             root,
             identity,
             storage,
-            mcp,
             secrets,
             extensions,
             backups,
@@ -94,12 +89,11 @@ impl ServerLayout {
     }
 
     /// Resolves a [`ServerLayout`] from `root_dir` and `config`, enforcing that `workspace_dir`
-    /// never overlaps `root_dir`, `identity/`, `data/`, `secrets/`, `extensions/`, `mcp/`, `backups/`, or `logs/`.
+    /// never overlaps `root_dir`, `identity/`, `data/`, `secrets/`, `extensions/`, `backups/`, or `logs/`.
     pub fn from_config(root_dir: impl Into<PathBuf>, config: &DaemonConfig) -> Result<Self> {
         let root = root_dir.into();
         let identity = root.join(IDENTITY_DIR_NAME);
         let storage = root.join(STORAGE_DIR_NAME);
-        let mcp = root.join(MCP_DIR_NAME);
         let secrets = root.join(SECRETS_DIR_NAME);
         let extensions = root.join(EXTENSIONS_DIR_NAME);
         let backups = root.join(BACKUPS_DIR_NAME);
@@ -116,7 +110,6 @@ impl ServerLayout {
                 ("storage data", &storage),
                 ("secrets vault", &secrets),
                 ("extensions", &extensions),
-                ("mcp vault", &mcp),
                 ("backups", &backups),
                 ("logs", &logs),
             ],
@@ -127,7 +120,6 @@ impl ServerLayout {
             root,
             identity,
             storage,
-            mcp,
             secrets,
             extensions,
             backups,
@@ -187,13 +179,6 @@ impl ServerLayout {
         self.storage.join(INSTANCE_LOCK_FILE_NAME)
     }
 
-    /// High-sensitivity `0700` MCP secret & OAuth credential vault directory (`<root_dir>/mcp`).
-    #[inline]
-    #[must_use]
-    pub fn mcp_dir(&self) -> &Path {
-        &self.mcp
-    }
-
     /// High-sensitivity `0700` host-managed extension secret vault directory (`<root_dir>/secrets`).
     #[inline]
     #[must_use]
@@ -234,7 +219,6 @@ impl ServerLayout {
         ensure_secure_dir(&self.root)?;
         ensure_secure_dir(&self.identity)?;
         ensure_secure_dir(&self.storage)?;
-        ensure_secure_dir(&self.mcp)?;
         ensure_secure_dir(&self.secrets)?;
         ensure_secure_dir(&self.extensions)?;
         ensure_secure_dir(&self.workspace)?;

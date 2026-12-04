@@ -266,65 +266,15 @@ fn cli_parser_covers_all_symmetrical_subcommands_and_rejects_conflicts() -> Test
     assert!(cli_dbg.contains("[REDACTED]"));
     assert!(target_dbg.contains("[REDACTED]"));
 
-    // MCP subcommands parse cleanly, reject `--url` + `--command`, and redact secrets in Debug.
-    let mcp_add = Cli::try_parse_from([
-        "om",
-        "mcp",
-        "add",
-        "notion",
-        "--url",
-        "https://mcp.notion.com/mcp",
-        "--secret-header",
-        "Authorization: Bearer super_secret_hdr_val",
-        "--oauth-client-id",
-        "cid_1",
-        "--oauth-client-secret",
-        "cs_super_secret_val",
-        "--pin-policy",
-        "strict",
-    ])?;
-    let mcp_dbg = format!("{mcp_add:?}");
-    assert!(!mcp_dbg.contains("super_secret_hdr_val"));
-    assert!(!mcp_dbg.contains("cs_super_secret_val"));
-    assert!(
-        Cli::try_parse_from([
-            "om",
-            "mcp",
-            "add",
-            "both",
-            "--url",
-            "https://example.com/mcp",
-            "--command",
-            "npx",
-        ])
-        .is_err()
-    );
-    let _ = Cli::try_parse_from(["om", "mcp", "auth", "notion", "--manual", "--no-browser"])?;
-    let _ = Cli::try_parse_from(["om", "mcp", "pin-accept", "notion"])?;
-    let _ = Cli::try_parse_from(["om", "mcp", "logout", "notion"])?;
-    // Hyphenated `--arg` flags (e.g. `-y`, `--stdio`) and trailing `--` args must parse cleanly.
-    let stdio_hyphen = Cli::try_parse_from([
-        "om",
-        "mcp",
-        "add",
-        "everything",
-        "--command",
-        "npx",
-        "--arg",
-        "-y",
-        "--arg",
-        "--stdio",
-        "--",
-        "@modelcontextprotocol/server-everything",
-        "--port",
-        "0",
-    ])?;
+    // Extension management and external subcommand routing parse cleanly (`om ext ...` + `om <name>`).
+    let _ = Cli::try_parse_from(["om", "ext", "list"])?;
+    let _ = Cli::try_parse_from(["om", "ext", "inspect", "mcp"])?;
+    let _ = Cli::try_parse_from(["om", "ext", "install", "/tmp/bundle", "--yes", "--replace"])?;
+    let _ = Cli::try_parse_from(["om", "ext", "call", "mcp.list", "{}"])?;
+    let ext_dispatch = Cli::try_parse_from(["om", "--json", "mcp", "list"])?;
     assert!(matches!(
-        stdio_hyphen.command,
-        Command::Mcp {
-            command: o_machine_cli::cli::mcp::McpCommand::Add(ref a)
-        } if a.args == vec!["-y", "--stdio"]
-            && a.trailing_args == vec!["@modelcontextprotocol/server-everything", "--port", "0"]
+        ext_dispatch.command,
+        Command::External(ref argv) if argv.len() == 2 && argv[0] == "mcp" && argv[1] == "list"
     ));
     Ok(())
 }

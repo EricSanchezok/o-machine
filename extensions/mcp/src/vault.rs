@@ -2,18 +2,17 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Host `0600` MCP secret & OAuth credential vault (`<data-dir>/mcp/{secrets,oauth}/`) with
-//! single-flight refresh token rotation locking, `invalid_grant` purge notifications, and
-//! injectable zero-`std::env` baseline environment & `${ENV_VAR}` placeholder resolution.
+//! Host `SecretStore`-backed MCP secret & OAuth credential vault (stored inside `oms`'s
+//! `0600 <data-dir>/secrets/mcp.json` via `secret.*` Syscalls) with single-flight refresh token
+//! rotation locking, `invalid_grant` purge notifications, and injectable zero-`std::env` baseline
+//! environment & `${ENV_VAR}` placeholder resolution.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::fs;
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use host::fs::{ensure_secure_dir, verify_secret_file_permissions, write_secret_0600_atomic};
+pub use host::extension::SAFE_CHILD_BASELINE_ENV_KEYS as SAFE_STDIO_BASELINE_ENV_KEYS;
 use rmcp::transport::auth::{
     AuthError, CredentialRefreshGuard, CredentialStore, StoredCredentials,
 };
@@ -22,36 +21,7 @@ use tokio::sync::{Mutex, mpsc};
 use zeroize::Zeroize as _;
 
 use crate::contract::{McpError, McpSecretUpdate, Result};
-
-/// Allowlisted safe ambient OS environment variables inherited by hardened `stdio` child processes.
-///
-/// Explicitly excludes provider API keys (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`),
-/// cloud credentials (`AWS_*`), and `OMACHINE_*` operational variables.
-pub const SAFE_STDIO_BASELINE_ENV_KEYS: &[&str] = &[
-    "PATH",
-    "HOME",
-    "USER",
-    "LOGNAME",
-    "LANG",
-    "LC_ALL",
-    "LC_CTYPE",
-    "TMPDIR",
-    "TERM",
-    "TZ",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "NO_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "no_proxy",
-    "SYSTEMROOT",
-    "COMSPEC",
-    "USERPROFILE",
-    "APPDATA",
-    "LOCALAPPDATA",
-];
+use crate::host_port::McpHostPort;
 
 /// Injectable, pure host environment snapshot used by `extensions/mcp` (zero direct `std::env` reads).
 #[derive(Default, Clone)]
@@ -80,8 +50,8 @@ impl McpEnvSnapshot {
         &self.baseline
     }
 
-    /// Expands `"${VAR}"` references in `raw` against the server's `secrets.env > Process Env`
-    /// overlay, returning a clear error if any referenced variable is missing.
+    /// Expands `"${VAR}"` references in `raw` against the extension's sandboxed env snapshot,
+    /// returning a clear error if any referenced variable is missing.
     pub fn expand_placeholders(&self, raw: &str, context_label: &str) -> Result<String> {
         if !raw.contains("${") {
             return Ok(raw.to_owned());
@@ -129,7 +99,7 @@ impl fmt::Debug for McpEnvSnapshot {
     }
 }
 
-/// Per-server inline secrets persisted strictly inside `0600 <data-dir>/mcp/secrets/<name>.json`.
+/// Per-server inline secrets persisted strictly inside host `SecretStore` (`"server:<name>"`).
 #[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServerSecrets {
     /// Secret `stdio` child-process environment variables.
@@ -193,45 +163,37 @@ impl fmt::Debug for McpServerSecrets {
     }
 }
 
-/// Host filesystem vault (`0700` dirs, `0600` atomic files) isolating MCP inline secrets and OAuth
-/// tokens from `StateStore` (`o-machine.db`) and `workspace/`.
+/// Host `SecretStore`-backed vault isolating MCP inline secrets (`"server:<name>"`) and OAuth
+/// tokens (`"oauth:<name>"`) inside `oms`'s `0600 <data-dir>/secrets/mcp.json`.
 pub struct McpSecretVault {
-    secrets_dir: PathBuf,
-    oauth_dir: PathBuf,
+    host: Arc<dyn McpHostPort>,
     refresh_locks: RwLock<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl fmt::Debug for McpSecretVault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("McpSecretVault")
-            .field("secrets_dir", &self.secrets_dir)
-            .field("oauth_dir", &self.oauth_dir)
+            .field("source_id", self.host.source_id())
             .finish_non_exhaustive()
     }
 }
 
 impl McpSecretVault {
-    /// Creates a vault rooted at `mcp_dir` (`<data-dir>/mcp`), ensuring `0700` subdirectories.
-    pub fn new(mcp_dir: impl AsRef<Path>) -> Result<Self> {
-        let root = mcp_dir.as_ref();
-        let secrets_dir = root.join("secrets");
-        let oauth_dir = root.join("oauth");
-        ensure_secure_dir(root).map_err(|err| McpError::Vault(err.to_string()))?;
-        ensure_secure_dir(&secrets_dir).map_err(|err| McpError::Vault(err.to_string()))?;
-        ensure_secure_dir(&oauth_dir).map_err(|err| McpError::Vault(err.to_string()))?;
-        Ok(Self {
-            secrets_dir,
-            oauth_dir,
+    /// Creates a vault delegating all secret storage to `host`'s `secret.*` Syscall boundary.
+    #[must_use]
+    pub fn new(host: Arc<dyn McpHostPort>) -> Self {
+        Self {
+            host,
             refresh_locks: RwLock::new(HashMap::new()),
-        })
+        }
     }
 
-    fn secret_path(&self, server_name: &str) -> PathBuf {
-        self.secrets_dir.join(format!("{server_name}.json"))
+    fn server_key(server_name: &str) -> String {
+        format!("server:{server_name}")
     }
 
-    fn oauth_path(&self, server_name: &str) -> PathBuf {
-        self.oauth_dir.join(format!("{server_name}.json"))
+    fn oauth_key(server_name: &str) -> String {
+        format!("oauth:{server_name}")
     }
 
     fn refresh_lock_for(&self, server_name: &str) -> Arc<Mutex<()>> {
@@ -254,43 +216,36 @@ impl McpSecretVault {
     }
 
     /// Loads per-server inline secrets (`McpServerSecrets::default()` when absent).
-    pub fn load_secrets(&self, server_name: &str) -> Result<McpServerSecrets> {
-        let path = self.secret_path(server_name);
-        if !path.exists() {
+    pub async fn load_secrets(&self, server_name: &str) -> Result<McpServerSecrets> {
+        let key = Self::server_key(server_name);
+        let Some(mut raw) = self.host.secret_get(&key).await? else {
             return Ok(McpServerSecrets::default());
-        }
-        verify_secret_file_permissions(&path).map_err(|err| McpError::Vault(err.to_string()))?;
-        let mut raw = fs::read_to_string(&path).map_err(|err| {
-            McpError::Vault(format!("failed to read '{}': {err}", path.display()))
-        })?;
-        let parsed = serde_json::from_str::<McpServerSecrets>(&raw).map_err(|err| {
-            McpError::Vault(format!("invalid secret file '{}': {err}", path.display()))
-        });
+        };
+        let parsed = serde_json::from_str::<McpServerSecrets>(&raw)
+            .map_err(|err| McpError::Vault(format!("invalid secret payload at '{key}': {err}")));
         raw.zeroize();
         parsed
     }
 
-    /// Persists `secrets` atomically with `0600` permissions (removes the file when empty).
-    pub fn save_secrets(&self, server_name: &str, secrets: &McpServerSecrets) -> Result<()> {
-        let path = self.secret_path(server_name);
+    /// Persists `secrets` in host `SecretStore` (deletes the entry when empty).
+    pub async fn save_secrets(&self, server_name: &str, secrets: &McpServerSecrets) -> Result<()> {
+        let key = Self::server_key(server_name);
         if secrets.is_empty() {
-            remove_if_exists(&path)?;
+            let _ = self.host.secret_delete(&key).await?;
             return Ok(());
         }
-        let mut encoded = serde_json::to_vec_pretty(secrets)
+        let encoded = serde_json::to_string(secrets)
             .map_err(|err| McpError::Vault(format!("serialize secrets failed: {err}")))?;
-        let write_res = write_secret_0600_atomic(&path, &encoded);
-        encoded.zeroize();
-        write_res.map_err(|err| McpError::Vault(err.to_string()))
+        self.host.secret_set(&key, encoded).await
     }
 
-    /// Merges a partial [`McpSecretUpdate`] into the existing `0600` secret file for `server_name`.
-    pub fn apply_secret_update(
+    /// Merges a partial [`McpSecretUpdate`] into the host `SecretStore` for `server_name`.
+    pub async fn apply_secret_update(
         &self,
         server_name: &str,
         update: &McpSecretUpdate,
     ) -> Result<McpServerSecrets> {
-        let mut current = self.load_secrets(server_name)?;
+        let mut current = self.load_secrets(server_name).await?;
         if update.is_empty() {
             return Ok(current);
         }
@@ -303,37 +258,37 @@ impl McpSecretVault {
         if let Some(client_secret) = &update.oauth_client_secret {
             current.oauth_client_secret.clone_from(client_secret);
         }
-        self.save_secrets(server_name, &current)?;
+        self.save_secrets(server_name, &current).await?;
         Ok(current)
     }
 
     /// Returns `true` when stored OAuth token credentials exist for `server_name`.
-    #[must_use]
-    pub fn has_oauth_tokens(&self, server_name: &str) -> bool {
-        let path = self.oauth_path(server_name);
-        if !path.exists() {
+    pub async fn has_oauth_tokens(&self, server_name: &str) -> bool {
+        let key = Self::oauth_key(server_name);
+        let Ok(Some(mut raw)) = self.host.secret_get(&key).await else {
             return false;
-        }
-        if verify_secret_file_permissions(&path).is_err() {
-            return false;
-        }
-        fs::read_to_string(&path).is_ok_and(|mut raw| {
-            let has = serde_json::from_str::<StoredCredentials>(&raw)
-                .is_ok_and(|c| c.token_response.is_some());
-            raw.zeroize();
-            has
-        })
+        };
+        let has = serde_json::from_str::<StoredCredentials>(&raw)
+            .is_ok_and(|c| c.token_response.is_some());
+        raw.zeroize();
+        has
     }
 
-    /// Deletes stored OAuth credentials for `server_name`, returning `true` if a file was removed.
-    pub fn clear_oauth_tokens(&self, server_name: &str) -> Result<bool> {
-        remove_if_exists(&self.oauth_path(server_name))
+    /// Deletes stored OAuth credentials for `server_name`, returning `true` if a key was removed.
+    pub async fn clear_oauth_tokens(&self, server_name: &str) -> Result<bool> {
+        self.host.secret_delete(&Self::oauth_key(server_name)).await
     }
 
-    /// Removes both `secrets/<name>.json` and `oauth/<name>.json` and drops any cached lock.
-    pub fn delete_server_files(&self, server_name: &str) -> Result<()> {
-        let _ = remove_if_exists(&self.secret_path(server_name))?;
-        let _ = remove_if_exists(&self.oauth_path(server_name))?;
+    /// Removes both `"server:<name>"` and `"oauth:<name>"` secrets and drops any cached lock.
+    pub async fn delete_server_secrets(&self, server_name: &str) -> Result<()> {
+        let _ = self
+            .host
+            .secret_delete(&Self::server_key(server_name))
+            .await?;
+        let _ = self
+            .host
+            .secret_delete(&Self::oauth_key(server_name))
+            .await?;
         self.refresh_locks
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -341,100 +296,102 @@ impl McpSecretVault {
         Ok(())
     }
 
-    /// Creates an [`McpFileCredentialStore`] backed by `0600 <mcp_dir>/oauth/<name>.json` with
-    /// single-flight refresh coordination and optional `invalid_grant` supervisor notification.
+    /// Creates an [`McpHostCredentialStore`] backed by the host `SecretStore` with single-flight
+    /// refresh coordination and optional `invalid_grant` supervisor notification.
     #[must_use]
     pub fn oauth_credential_store(
         &self,
         server_name: &str,
         on_invalid_grant: Option<mpsc::UnboundedSender<String>>,
-    ) -> McpFileCredentialStore {
-        McpFileCredentialStore {
+    ) -> McpHostCredentialStore {
+        McpHostCredentialStore {
             server_name: server_name.to_owned(),
-            path: self.oauth_path(server_name),
+            secret_key: Self::oauth_key(server_name),
+            host: Arc::clone(&self.host),
             refresh_lock: self.refresh_lock_for(server_name),
             on_invalid_grant,
         }
     }
 }
 
-/// `0600` file-backed `rmcp::transport::auth::CredentialStore` with per-server single-flight
-/// refresh token rotation lock and definitive `invalid_grant` purge callback.
+/// Host `SecretStore`-backed `rmcp::transport::auth::CredentialStore` with per-server
+/// single-flight refresh token rotation lock and definitive `invalid_grant` purge callback.
 #[derive(Clone)]
-pub struct McpFileCredentialStore {
+pub struct McpHostCredentialStore {
     server_name: String,
-    path: PathBuf,
+    secret_key: String,
+    host: Arc<dyn McpHostPort>,
     refresh_lock: Arc<Mutex<()>>,
     on_invalid_grant: Option<mpsc::UnboundedSender<String>>,
 }
 
-impl fmt::Debug for McpFileCredentialStore {
+impl fmt::Debug for McpHostCredentialStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("McpFileCredentialStore")
+        f.debug_struct("McpHostCredentialStore")
             .field("server_name", &self.server_name)
-            .field("path", &self.path)
+            .field("secret_key", &self.secret_key)
             .finish_non_exhaustive()
     }
 }
 
 #[async_trait]
-impl CredentialStore for McpFileCredentialStore {
+impl CredentialStore for McpHostCredentialStore {
     async fn load(&self) -> std::result::Result<Option<StoredCredentials>, AuthError> {
-        let path = self.path.clone();
-        tokio::task::spawn_blocking(move || read_stored_credentials(&path))
+        let Some(mut raw) = self
+            .host
+            .secret_get(&self.secret_key)
             .await
-            .map_err(|err| {
-                AuthError::CredentialStoreError(format!("credential load task failed: {err}"))
-            })?
+            .map_err(|err| AuthError::CredentialStoreError(err.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let parsed = serde_json::from_str::<StoredCredentials>(&raw).map_err(|err| {
+            AuthError::CredentialStoreError(format!(
+                "invalid OAuth credentials at '{}': {err}",
+                self.secret_key
+            ))
+        });
+        raw.zeroize();
+        parsed.map(Some)
     }
 
     async fn save(&self, credentials: StoredCredentials) -> std::result::Result<(), AuthError> {
-        let path = self.path.clone();
-        tokio::task::spawn_blocking(move || write_stored_credentials(&path, &credentials))
+        let encoded = serde_json::to_string(&credentials).map_err(|err| {
+            AuthError::CredentialStoreError(format!("serialize OAuth credentials failed: {err}"))
+        })?;
+        self.host
+            .secret_set(&self.secret_key, encoded)
             .await
-            .map_err(|err| {
-                AuthError::CredentialStoreError(format!("credential save task failed: {err}"))
-            })?
+            .map_err(|err| AuthError::CredentialStoreError(err.to_string()))
     }
 
     async fn clear(&self) -> std::result::Result<(), AuthError> {
-        let path = self.path.clone();
-        tokio::task::spawn_blocking(move || {
-            remove_if_exists(&path)
-                .map(|_| ())
-                .map_err(|err| AuthError::CredentialStoreError(err.to_string()))
-        })
-        .await
-        .map_err(|err| {
-            AuthError::CredentialStoreError(format!("credential clear task failed: {err}"))
-        })?
+        let _ = self
+            .host
+            .secret_delete(&self.secret_key)
+            .await
+            .map_err(|err| AuthError::CredentialStoreError(err.to_string()))?;
+        Ok(())
     }
 
     async fn on_refresh_token_rejected(
         &self,
         rejected: &StoredCredentials,
     ) -> std::result::Result<(), AuthError> {
-        let path = self.path.clone();
-        let rejected_client_id = rejected.client_id.clone();
+        let Some(current) = self.load().await? else {
+            return Ok(());
+        };
         let rejected_refresh = extract_refresh_token(rejected);
+        let current_refresh = extract_refresh_token(&current);
         let cleared =
-            tokio::task::spawn_blocking(move || -> std::result::Result<bool, AuthError> {
-                let Some(current) = read_stored_credentials(&path)? else {
-                    return Ok(false);
-                };
-                let current_refresh = extract_refresh_token(&current);
-                if current.client_id == rejected_client_id && current_refresh == rejected_refresh {
-                    let _ = remove_if_exists(&path)
-                        .map_err(|err| AuthError::CredentialStoreError(err.to_string()))?;
-                    Ok(true)
-                } else {
-                    Ok(false)
-                }
-            })
-            .await
-            .map_err(|err| {
-                AuthError::CredentialStoreError(format!("invalid_grant cleanup task failed: {err}"))
-            })??;
+            if current.client_id == rejected.client_id && current_refresh == rejected_refresh {
+                self.host
+                    .secret_delete(&self.secret_key)
+                    .await
+                    .map_err(|err| AuthError::CredentialStoreError(err.to_string()))?
+            } else {
+                false
+            };
 
         if cleared && let Some(tx) = &self.on_invalid_grant {
             let _ = tx.send(self.server_name.clone());
@@ -457,48 +414,4 @@ fn extract_refresh_token(creds: &StoredCredentials) -> Option<String> {
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned)
     })
-}
-
-fn read_stored_credentials(
-    path: &Path,
-) -> std::result::Result<Option<StoredCredentials>, AuthError> {
-    if !path.exists() {
-        return Ok(None);
-    }
-    verify_secret_file_permissions(path)
-        .map_err(|err| AuthError::CredentialStoreError(err.to_string()))?;
-    let mut raw = fs::read_to_string(path).map_err(|err| {
-        AuthError::CredentialStoreError(format!("failed to read '{}': {err}", path.display()))
-    })?;
-    let parsed = serde_json::from_str::<StoredCredentials>(&raw).map_err(|err| {
-        AuthError::CredentialStoreError(format!(
-            "invalid OAuth credentials '{}': {err}",
-            path.display()
-        ))
-    });
-    raw.zeroize();
-    parsed.map(Some)
-}
-
-fn write_stored_credentials(
-    path: &Path,
-    credentials: &StoredCredentials,
-) -> std::result::Result<(), AuthError> {
-    let mut bytes = serde_json::to_vec_pretty(credentials).map_err(|err| {
-        AuthError::CredentialStoreError(format!("serialize OAuth credentials failed: {err}"))
-    })?;
-    let res = write_secret_0600_atomic(path, &bytes);
-    bytes.zeroize();
-    res.map_err(|err| AuthError::CredentialStoreError(err.to_string()))
-}
-
-fn remove_if_exists(path: &Path) -> Result<bool> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(true),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(McpError::Vault(format!(
-            "failed to remove '{}': {err}",
-            path.display()
-        ))),
-    }
 }

@@ -2,9 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Runtime bridge between `rmcp` client sessions and O-Machine's `kernel::capability::Capability`:
-//! default-deny `ClientHandler`, `notifications/progress` -> `Heartbeat`, `CancelToken` ->
-//! `notifications/cancelled`, and zero-Base64 multimodal `BlobStore` offloading.
+//! Runtime bridge between `rmcp` client sessions and O-Machine's Extension Plane:
+//! default-deny `ClientHandler`, `notifications/progress` -> `CapabilityProgress` heartbeat,
+//! `CancelToken` -> `notifications/cancelled`, and zero-Base64 multimodal `BlobStore` offloading.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -13,12 +13,10 @@ use std::future::Future;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
-use kernel::capability::{Capability, Heartbeat, InvokeContext};
-use kernel::{KernelError, Result as KernelResult};
+use gateway::{CancelToken, ExtensionCallContext, ExtensionHandlerError};
 use proto::Value;
 use proto::capability::CapabilitySpec;
 use proto::event::{BlobData, Part};
@@ -36,14 +34,16 @@ use rmcp::{ErrorData as McpProtocolError, ServiceError};
 use tokio::sync::mpsc;
 use tracing::debug;
 
+use crate::host_port::McpHostPort;
+
 /// Maximum decoded binary payload size accepted from a single MCP multimodal content block (`25 MiB`).
 pub(crate) const MAX_MCP_BINARY_PART_BYTES: usize = 25 * 1024 * 1024;
 const MAX_LOG_MESSAGE_CHARS: usize = 512;
 
-/// Shared map routing upstream `notifications/progress` tokens to active invocation [`Heartbeat`]s.
+/// Shared map routing upstream `notifications/progress` tokens to active invocation channels.
 #[derive(Default)]
 pub(crate) struct ProgressHeartbeats {
-    active: RwLock<HashMap<ProgressToken, Heartbeat>>,
+    active: RwLock<HashMap<ProgressToken, mpsc::UnboundedSender<Option<String>>>>,
 }
 
 impl ProgressHeartbeats {
@@ -54,26 +54,29 @@ impl ProgressHeartbeats {
     pub(crate) fn register(
         self: &Arc<Self>,
         token: ProgressToken,
-        heartbeat: Heartbeat,
-    ) -> ProgressGuard {
+    ) -> (ProgressGuard, mpsc::UnboundedReceiver<Option<String>>) {
+        let (tx, rx) = mpsc::unbounded_channel();
         self.active
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(token.clone(), heartbeat);
-        ProgressGuard {
-            map: Arc::clone(self),
-            token,
-        }
+            .insert(token.clone(), tx);
+        (
+            ProgressGuard {
+                map: Arc::clone(self),
+                token,
+            },
+            rx,
+        )
     }
 
-    pub(crate) fn touch(&self, token: &ProgressToken) {
-        if let Some(hb) = self
+    pub(crate) fn touch(&self, token: &ProgressToken, message: Option<String>) {
+        if let Some(tx) = self
             .active
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(token)
         {
-            hb.touch();
+            let _ = tx.send(message);
         }
     }
 }
@@ -95,7 +98,7 @@ impl Drop for ProgressGuard {
 
 /// Shared pointer to the currently active `rmcp` [`Peer<RoleClient>`] for one supervised server.
 ///
-/// Updated atomically on connect/disconnect without recreating registered capabilities during
+/// Updated atomically on connect/disconnect without recreating mounted tool wrappers during
 /// transient `Degraded` reconnect windows.
 #[derive(Default)]
 pub(crate) struct McpLiveSlot {
@@ -125,8 +128,8 @@ impl McpLiveSlot {
 /// Hardened default-deny `rmcp::ClientHandler` for O-Machine.
 ///
 /// Advertises zero `sampling`, `roots`, or `elicitation` client capabilities, rejects server-initiated
-/// sampling/roots requests, declines elicitation, bridges `notifications/progress` to kernel
-/// [`Heartbeat`] watchdogs, and signals `notifications/tools/list_changed` to the server supervisor.
+/// sampling/roots requests, declines elicitation, bridges `notifications/progress` to Extension Plane
+/// `CapabilityProgress` heartbeats, and signals `notifications/tools/list_changed` to the supervisor.
 #[derive(Clone)]
 pub(crate) struct McpClientHandler {
     server_name: String,
@@ -191,7 +194,7 @@ impl ClientHandler for McpClientHandler {
         params: ProgressNotificationParam,
         _context: NotificationContext<RoleClient>,
     ) -> impl Future<Output = ()> + Send + '_ {
-        self.progress.touch(&params.progress_token);
+        self.progress.touch(&params.progress_token, params.message);
         std::future::ready(())
     }
 
@@ -221,8 +224,8 @@ impl ClientHandler for McpClientHandler {
     }
 }
 
-/// Kernel [`Capability`] implementation backed by one tool on a supervised MCP server.
-pub(crate) struct McpToolCapability {
+/// Execution handle for one mounted MCP tool behind the Extension Plane `Capability` Upcall.
+pub(crate) struct McpToolRuntime {
     spec: CapabilitySpec,
     raw_tool_name: String,
     server_name: String,
@@ -231,7 +234,7 @@ pub(crate) struct McpToolCapability {
     request_timeout: Option<Duration>,
 }
 
-impl McpToolCapability {
+impl McpToolRuntime {
     pub(crate) const fn new(
         spec: CapabilitySpec,
         raw_tool_name: String,
@@ -249,17 +252,19 @@ impl McpToolCapability {
             request_timeout,
         }
     }
-}
 
-#[async_trait]
-impl Capability for McpToolCapability {
-    fn spec(&self) -> &CapabilitySpec {
+    pub(crate) const fn spec(&self) -> &CapabilitySpec {
         &self.spec
     }
 
-    async fn invoke(&self, args: Value, ctx: InvokeContext) -> KernelResult<Vec<Part>> {
+    pub(crate) async fn invoke(
+        &self,
+        args: Value,
+        ctx: &ExtensionCallContext,
+        host: &dyn McpHostPort,
+    ) -> std::result::Result<Vec<Part>, ExtensionHandlerError> {
         let Some(peer) = self.live_slot.get() else {
-            return Err(KernelError::CapabilityFailed(format!(
+            return Err(ExtensionHandlerError::internal(format!(
                 "MCP server '{}' is reconnecting; retry shortly",
                 self.server_name
             )));
@@ -269,7 +274,7 @@ impl Capability for McpToolCapability {
             Value::Null => None,
             Value::Object(map) => Some(map),
             other => {
-                return Err(KernelError::InvalidArgument(format!(
+                return Err(ExtensionHandlerError::invalid_argument(format!(
                     "MCP tool '{}' expects a JSON object for arguments, got {other}",
                     self.raw_tool_name
                 )));
@@ -289,15 +294,21 @@ impl Capability for McpToolCapability {
             .await
             .map_err(|err| map_service_error(&self.server_name, &self.raw_tool_name, &err))?;
 
-        let _progress_guard = self
-            .progress
-            .register(handle.progress_token.clone(), ctx.heartbeat.clone());
+        let (_progress_guard, mut progress_rx) =
+            self.progress.register(handle.progress_token.clone());
 
-        let outcome = await_tool_response(&mut handle, &ctx, self.request_timeout).await;
+        let outcome = await_tool_response(
+            &mut handle,
+            ctx.cancel(),
+            &mut progress_rx,
+            ctx,
+            self.request_timeout,
+        )
+        .await;
         match outcome {
             ToolWaitOutcome::Response(res) => match *res {
                 Ok(resp) => {
-                    convert_server_result(&self.server_name, &self.raw_tool_name, resp, &ctx).await
+                    convert_server_result(&self.server_name, &self.raw_tool_name, resp, host).await
                 }
                 Err(err) => Err(map_service_error(
                     &self.server_name,
@@ -309,13 +320,19 @@ impl Capability for McpToolCapability {
                 let _ = handle
                     .cancel(Some("cancelled by O-Machine kernel".to_owned()))
                     .await;
-                Err(KernelError::Cancelled)
+                Err(ExtensionHandlerError::new(
+                    "cancelled",
+                    format!(
+                        "MCP tool '{}.{}' cancelled",
+                        self.server_name, self.raw_tool_name
+                    ),
+                ))
             }
             ToolWaitOutcome::TimedOut(timeout) => {
                 let _ = handle
                     .cancel(Some("request timeout exceeded".to_owned()))
                     .await;
-                Err(KernelError::CapabilityFailed(format!(
+                Err(ExtensionHandlerError::internal(format!(
                     "MCP tool '{}.{}' timed out after {}s",
                     self.server_name,
                     self.raw_tool_name,
@@ -334,31 +351,37 @@ enum ToolWaitOutcome {
 
 async fn await_tool_response(
     handle: &mut rmcp::service::RequestHandle<RoleClient>,
-    ctx: &InvokeContext,
+    cancel: &CancelToken,
+    progress_rx: &mut mpsc::UnboundedReceiver<Option<String>>,
+    ctx: &ExtensionCallContext,
     request_timeout: Option<Duration>,
 ) -> ToolWaitOutcome {
-    match request_timeout {
-        Some(timeout) => {
-            let sleep = tokio::time::sleep(timeout);
-            tokio::pin!(sleep);
-            tokio::select! {
-                biased;
-                () = ctx.cancel.cancelled() => ToolWaitOutcome::Cancelled,
-                () = &mut sleep => ToolWaitOutcome::TimedOut(timeout),
-                res = &mut handle.rx => match res {
-                    Ok(inner) => ToolWaitOutcome::Response(Box::new(inner)),
-                    Err(_) => ToolWaitOutcome::Response(Box::new(Err(ServiceError::TransportClosed))),
-                },
+    let deadline = request_timeout.map(|d| tokio::time::Instant::now() + d);
+    loop {
+        let timeout_fut = async move {
+            match deadline {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending::<()>().await,
             }
-        }
-        None => {
-            tokio::select! {
-                biased;
-                () = ctx.cancel.cancelled() => ToolWaitOutcome::Cancelled,
-                res = &mut handle.rx => match res {
+        };
+        tokio::pin!(timeout_fut);
+
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return ToolWaitOutcome::Cancelled,
+            () = &mut timeout_fut, if deadline.is_some() => {
+                return ToolWaitOutcome::TimedOut(request_timeout.unwrap_or_default());
+            }
+            maybe_msg = progress_rx.recv() => {
+                if let Some(msg) = maybe_msg {
+                    let _ = ctx.progress(msg).await;
+                }
+            }
+            res = &mut handle.rx => {
+                return match res {
                     Ok(inner) => ToolWaitOutcome::Response(Box::new(inner)),
                     Err(_) => ToolWaitOutcome::Response(Box::new(Err(ServiceError::TransportClosed))),
-                },
+                };
             }
         }
     }
@@ -368,13 +391,13 @@ async fn convert_server_result(
     server_name: &str,
     tool_name: &str,
     result: ServerResult,
-    ctx: &InvokeContext,
-) -> KernelResult<Vec<Part>> {
+    host: &dyn McpHostPort,
+) -> std::result::Result<Vec<Part>, ExtensionHandlerError> {
     let call_result = match result {
         ServerResult::CallToolResult(res) => res,
         ServerResult::EmptyResult(_) => CallToolResult::default(),
         other => {
-            return Err(KernelError::CapabilityFailed(format!(
+            return Err(ExtensionHandlerError::internal(format!(
                 "MCP tool '{server_name}.{tool_name}' returned unexpected response variant: {other:?}"
             )));
         }
@@ -382,7 +405,7 @@ async fn convert_server_result(
 
     if call_result.is_error == Some(true) {
         let error_text = render_error_text(&call_result);
-        return Err(KernelError::CapabilityFailed(if error_text.is_empty() {
+        return Err(ExtensionHandlerError::internal(if error_text.is_empty() {
             format!("MCP tool '{server_name}.{tool_name}' returned an error")
         } else {
             error_text
@@ -391,7 +414,7 @@ async fn convert_server_result(
 
     let mut parts = Vec::with_capacity(call_result.content.len() + 1);
     for block in call_result.content {
-        parts.push(convert_content_block(block, ctx).await?);
+        parts.push(convert_content_block(block, host).await?);
     }
 
     if let Some(structured) = call_result.structured_content {
@@ -408,16 +431,19 @@ async fn convert_server_result(
     Ok(parts)
 }
 
-async fn convert_content_block(block: ContentBlock, ctx: &InvokeContext) -> KernelResult<Part> {
+async fn convert_content_block(
+    block: ContentBlock,
+    host: &dyn McpHostPort,
+) -> std::result::Result<Part, ExtensionHandlerError> {
     match block {
         ContentBlock::Text(text) => Ok(Part::text(text.text)),
         ContentBlock::Image(image) => {
             let mime = normalize_mime(&image.mime_type, "image/png");
-            store_base64_blob(&image.data, &mime, None, ctx).await
+            store_base64_blob(&image.data, &mime, None, host).await
         }
         ContentBlock::Audio(audio) => {
             let mime = normalize_mime(&audio.mime_type, "audio/wav");
-            store_base64_blob(&audio.data, &mime, None, ctx).await
+            store_base64_blob(&audio.data, &mime, None, host).await
         }
         ContentBlock::Resource(embedded) => match embedded.resource {
             ResourceContents::TextResourceContents { uri, text, .. } => {
@@ -433,7 +459,7 @@ async fn convert_content_block(block: ContentBlock, ctx: &InvokeContext) -> Kern
                     mime_type.as_deref().unwrap_or("application/octet-stream"),
                     "application/octet-stream",
                 );
-                store_base64_blob(&blob, &mime, Some(uri), ctx).await
+                store_base64_blob(&blob, &mime, Some(uri), host).await
             }
             other => Ok(Part::text(format!("{other:?}"))),
         },
@@ -457,32 +483,31 @@ async fn store_base64_blob(
     encoded: &str,
     mime: &str,
     name: Option<String>,
-    ctx: &InvokeContext,
-) -> KernelResult<Part> {
+    host: &dyn McpHostPort,
+) -> std::result::Result<Part, ExtensionHandlerError> {
     let trimmed = encoded.trim();
-    // Base64 inflates 3 bytes -> 4 chars; pre-check bound before allocating decode buffer.
     let max_b64_len = (MAX_MCP_BINARY_PART_BYTES / 3 + 2) * 4;
     if trimmed.len() > max_b64_len {
-        return Err(KernelError::CapabilityFailed(format!(
+        return Err(ExtensionHandlerError::internal(format!(
             "MCP binary payload exceeds maximum size of {MAX_MCP_BINARY_PART_BYTES} bytes"
         )));
     }
     let decoded = BASE64_STANDARD.decode(trimmed).map_err(|err| {
-        KernelError::CapabilityFailed(format!("invalid MCP base64 payload: {err}"))
+        ExtensionHandlerError::internal(format!("invalid MCP base64 payload: {err}"))
     })?;
     if decoded.len() > MAX_MCP_BINARY_PART_BYTES {
-        return Err(KernelError::CapabilityFailed(format!(
+        return Err(ExtensionHandlerError::internal(format!(
             "MCP binary payload exceeds maximum size of {MAX_MCP_BINARY_PART_BYTES} bytes"
         )));
     }
-    let id = ctx
-        .blobs
-        .put(BlobData {
+    let id = host
+        .upload_blob(BlobData {
             mime: mime.to_owned(),
             bytes: Bytes::from(decoded),
             name: name.clone(),
         })
-        .await?;
+        .await
+        .map_err(|err| ExtensionHandlerError::internal(err.to_string()))?;
     Ok(Part::Blob {
         id,
         mime: mime.to_owned(),
@@ -520,13 +545,20 @@ fn render_error_text(res: &CallToolResult) -> String {
     lines.join("\n")
 }
 
-fn map_service_error(server_name: &str, tool_name: &str, err: &ServiceError) -> KernelError {
+fn map_service_error(
+    server_name: &str,
+    tool_name: &str,
+    err: &ServiceError,
+) -> ExtensionHandlerError {
     match err {
-        ServiceError::Cancelled { .. } => KernelError::Cancelled,
-        ServiceError::McpError(data) => KernelError::CapabilityFailed(format!(
+        ServiceError::Cancelled { .. } => ExtensionHandlerError::new(
+            "cancelled",
+            format!("MCP tool '{server_name}.{tool_name}' cancelled"),
+        ),
+        ServiceError::McpError(data) => ExtensionHandlerError::internal(format!(
             "MCP error from '{server_name}.{tool_name}': {data}"
         )),
-        other => KernelError::CapabilityFailed(format!(
+        other => ExtensionHandlerError::internal(format!(
             "MCP call '{server_name}.{tool_name}' failed: {other}"
         )),
     }

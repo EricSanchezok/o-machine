@@ -2,10 +2,11 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Pure-Rust end-to-end `stdio` MCP child-process test (`harness = false`):
-//! when invoked with `--serve-mock-stdio`, acts as a real `rmcp` `stdio` server that floods
-//! `> 256 KiB` to `stderr` (proving async pipe draining) and exposes an `env_audit` tool (proving
-//! `env_clear()` blocks ambient provider keys while forwarding allowlisted + `0600` secret env).
+//! Pure-Rust end-to-end `stdio` MCP child-process test (`harness = false`) over live loopback
+//! `WS /v1/extension`: when invoked with `--serve-mock-stdio`, acts as a real `rmcp` `stdio`
+//! server that floods `> 256 KiB` to `stderr` (proving async pipe draining) and exposes an
+//! `env_audit` tool (proving `env_clear()` blocks ambient provider keys while forwarding
+//! allowlisted + host `SecretStore` secret env vars).
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -15,33 +16,41 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use gateway::{
+    CancelToken, ClientConfig, ExtensionClient, GatewayServer, OMachineClient, ServerConfig,
+};
+use kernel::gateway::TokenPolicy;
 use kernel::oracle::{FinishReason, InferDelta, InferOutcome, InferRequest, ModelSpec, Oracle};
 use kernel::store::{BlobStore, BotStatus, Timeline};
 use kernel::telemetry::Usage;
-use kernel::{CancelToken, Clock, Kernel, KernelConfig, SystemClock};
+use kernel::{Kernel, KernelConfig, SystemClock};
 use mcp::{
-    McpEnvSnapshot, McpManager, McpManagerConfig, McpPinPolicy, McpSecretUpdate, McpServerSpec,
-    McpServerState, McpTransportSpec,
+    GatewayMcpHostPort, MCP_CONTROL_NAMESPACE, McpControlClient as _, McpEnvSnapshot, McpManager,
+    McpManagerConfig, McpPinPolicy, McpSecretUpdate, McpServerSpec, McpServerState,
+    McpTransportSpec,
 };
 use proto::capability::{CapabilityCall, CapabilityExposure};
-use proto::event::{AssistantTurn, EventKind, Part};
+use proto::event::{AssistantTurn, EventKind, Part, Source};
+use proto::wire::{EXTENSION_PROTOCOL_VERSION, ExtensionRegistration};
+use proto::{ExtensionPermissions, SourceId, SyscallAccess, UpcallAccess};
 use rmcp::ServerHandler;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData,
-    Implementation, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig,
-    Tool,
+    Implementation, ListToolsResult, PaginatedRequestParams, ServerCapabilities,
+    ServerConfig as McpServerConfig, Tool,
 };
 use rmcp::service::{RequestContext, RoleServer, serve_server};
 use serde_json::{Map, Value, json};
 use storage::StorageBundle;
 use tempfile::tempdir;
+use tokio::net::TcpListener;
 
 #[derive(Clone, Default)]
 struct MockStdioServer;
 
 impl ServerHandler for MockStdioServer {
-    fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(
+    fn get_info(&self) -> McpServerConfig {
+        McpServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(
             Implementation::new("mock-stdio-mcp", "1.0.0")
                 .with_description("Mock stdio MCP server"),
         )
@@ -72,7 +81,6 @@ impl ServerHandler for MockStdioServer {
         if request.name.as_ref() != "env_audit" {
             return std::future::ready(Err(ErrorData::invalid_params("unknown tool", None)));
         }
-        // Flood > 256 KiB of stderr noise to verify parent async stderr drain never deadlocks.
         let mut stderr = std::io::stderr().lock();
         for i in 0..2048_u32 {
             let _ = writeln!(stderr, "mock-stdio-stderr-line-{i:04}: {}", "x".repeat(120));
@@ -145,7 +153,7 @@ impl Oracle for SingleCallOracle {
                     parts: Vec::new(),
                     calls: vec![CapabilityCall {
                         call_id: "c_env".to_owned(),
-                        name: "local_stdio__env_audit".to_owned(),
+                        name: "ext_mcp_local_stdio__env_audit".to_owned(),
                         args: json!({}),
                     }],
                     reasoning: Vec::new(),
@@ -164,11 +172,54 @@ async fn run_mock_stdio_server() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-async fn run_stdio_e2e_test() -> Result<(), Box<dyn Error>> {
-    let dir = tempdir()?;
-    let workspace = dir.path().join("workspace");
-    std::fs::create_dir_all(&workspace)?;
+type ConnectedExtension = (Arc<McpManager>, CancelToken, tokio::task::JoinHandle<()>);
 
+fn connect_mcp_extension(
+    endpoint: &str,
+    ext_token: &str,
+    workspace: std::path::PathBuf,
+    env: McpEnvSnapshot,
+) -> Result<ConnectedExtension, Box<dyn Error>> {
+    let source = SourceId::new("ext:mcp")?;
+    let om = OMachineClient::new(ClientConfig::new(endpoint, ext_token))?;
+    let reg = ExtensionRegistration {
+        protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
+        source: Source::new(source.clone(), "extension"),
+        capability_groups: Vec::new(),
+        hooks: Vec::new(),
+        observe: None,
+        control_namespaces: vec![MCP_CONTROL_NAMESPACE.to_owned()],
+    };
+    let client = ExtensionClient::connect(om.clone(), reg);
+    let host_port = Arc::new(GatewayMcpHostPort::new(source, om, client.sender()));
+    let mgr = Arc::new(McpManager::new(
+        host_port,
+        McpManagerConfig {
+            workspace_dir: workspace,
+            env,
+        },
+    ));
+    let shutdown = CancelToken::new();
+    let mgr_for_loop = Arc::clone(&mgr);
+    let shutdown_for_loop = shutdown.clone();
+    let task = tokio::spawn(async move {
+        client.run(mgr_for_loop, shutdown_for_loop).await;
+    });
+    Ok((mgr, shutdown, task))
+}
+
+struct StdioTestGateway {
+    kernel: Arc<Kernel>,
+    bundle: StorageBundle,
+    endpoint: String,
+    server: GatewayServer,
+    server_task: tokio::task::JoinHandle<gateway::Result<()>>,
+}
+
+async fn start_stdio_gateway(
+    admin_token: &str,
+    ext_token: &str,
+) -> Result<StdioTestGateway, Box<dyn Error>> {
     let bundle = StorageBundle::in_memory();
     let oracle = Arc::new(SingleCallOracle {
         called: std::sync::atomic::AtomicBool::new(false),
@@ -182,7 +233,57 @@ async fn run_stdio_e2e_test() -> Result<(), Box<dyn Error>> {
         bundle.clone().into_kernel_deps(oracle),
     ));
 
-    // Only safe PATH in baseline; placeholder overlay carries `REF_VAL` (not inherited unless referenced).
+    kernel
+        .gateway()
+        .set_memory_token(admin_token, TokenPolicy::full(SourceId::new("cli:stdio")?))?;
+    kernel.gateway().set_memory_token(
+        ext_token,
+        TokenPolicy::extension(
+            SourceId::new("ext:mcp")?,
+            ExtensionPermissions {
+                extension_id: "mcp".to_owned(),
+                upcalls: UpcallAccess {
+                    capability: true,
+                    control: true,
+                    ..UpcallAccess::NONE
+                },
+                syscalls: SyscallAccess {
+                    storage: true,
+                    secrets: true,
+                    ..SyscallAccess::NONE
+                },
+                hook_points: Vec::new(),
+                control_namespaces: vec![MCP_CONTROL_NAMESPACE.to_owned()],
+            },
+        ),
+    )?;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let server = GatewayServer::new(Arc::clone(&kernel), ServerConfig::default());
+    let server_handle = server.clone();
+    let server_task = tokio::spawn(async move { server_handle.serve_listener(listener).await });
+    Ok(StdioTestGateway {
+        kernel,
+        bundle,
+        endpoint,
+        server,
+        server_task,
+    })
+}
+
+async fn run_stdio_e2e_test() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace)?;
+
+    let admin_token = "tok_stdio_admin";
+    let ext_token = "tok_stdio_ext";
+    let gw = start_stdio_gateway(admin_token, ext_token).await?;
+    let (kernel, bundle, endpoint, server, server_task) =
+        (gw.kernel, gw.bundle, gw.endpoint, gw.server, gw.server_task);
+    let admin = OMachineClient::new(ClientConfig::new(&endpoint, admin_token))?;
+
     let mut baseline = BTreeMap::new();
     if let Ok(path) = std::env::var("PATH") {
         baseline.insert("PATH".to_owned(), path);
@@ -194,16 +295,15 @@ async fn run_stdio_e2e_test() -> Result<(), Box<dyn Error>> {
             ("OPENAI_API_KEY".to_owned(), "sk_must_never_leak".to_owned()),
         ]),
     );
-    let mgr = Arc::new(McpManager::new(
-        Arc::clone(kernel.capabilities()),
-        Arc::clone(&bundle.state),
-        SystemClock::shared() as Arc<dyn Clock>,
-        McpManagerConfig {
-            mcp_dir: dir.path().join("mcp"),
-            workspace_dir: workspace,
-            env: env_snap,
-        },
-    )?);
+    let (mgr, ext_shutdown, ext_task) =
+        connect_mcp_extension(&endpoint, ext_token, workspace.clone(), env_snap)?;
+
+    for _ in 0..80 {
+        if admin.mcp_list().await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 
     let exe = std::env::current_exe()?;
     let spec = McpServerSpec {
@@ -231,11 +331,23 @@ async fn run_stdio_e2e_test() -> Result<(), Box<dyn Error>> {
         ..McpSecretUpdate::default()
     };
 
-    let added = mgr.put_server(spec, &secrets).await?;
+    let added = admin.mcp_put(&spec, &secrets).await?;
     assert_eq!(added.server.state, McpServerState::Ready);
     assert_eq!(added.server.tools_count, 1);
 
-    let audit_json = execute_env_audit_bot(&kernel, &bundle).await?;
+    for _ in 0..80 {
+        if kernel
+            .capabilities()
+            .bot_capabilities()
+            .iter()
+            .any(|c| c.name == "ext_mcp_local_stdio__env_audit")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let audit_json = execute_env_audit_bot(&admin, &bundle).await?;
     assert_eq!(
         audit_json["has_openai"], false,
         "OPENAI_API_KEY must never leak"
@@ -248,45 +360,39 @@ async fn run_stdio_e2e_test() -> Result<(), Box<dyn Error>> {
     assert_eq!(audit_json["expanded_token"], "expanded_from_overlay");
     assert_eq!(audit_json["vault_secret"], "vault_0600_val");
 
-    let detail = mgr.get_server("local_stdio")?;
+    let detail = admin.mcp_get("local_stdio").await?;
     assert!(!detail.stderr_tail.is_empty());
     assert!(detail.stderr_tail.len() <= 32);
     assert_eq!(detail.secret_env_keys, vec!["VAULT_SECRET".to_owned()]);
 
-    verify_stdio_recovery(&kernel, &bundle, dir.path(), &mgr).await?;
+    // Simulate reload: shut down first extension instance, boot second instance, call recover().
+    ext_shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(3), ext_task).await;
+    mgr.shutdown().await;
+
+    verify_stdio_recovery(&endpoint, ext_token, &admin, workspace).await?;
+
+    server.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(3), server_task).await;
     kernel.shutdown();
     Ok(())
 }
 
 async fn execute_env_audit_bot(
-    kernel: &Kernel,
+    admin: &OMachineClient,
     bundle: &StorageBundle,
 ) -> Result<Value, Box<dyn Error>> {
-    let token = "tok_stdio_test";
-    kernel
-        .gateway()
-        .put_token(
-            "tok_stdio",
-            token,
-            kernel::gateway::TokenPolicy::full(proto::SourceId::new("cli:stdio")?),
+    let resp = admin
+        .control_ok(
+            "bot.spawn",
+            json!({
+                "name": "stdio_worker",
+                "role": "auditor",
+                "parts": [{ "type": "text", "text": "audit" }]
+            }),
         )
         .await?;
-    let resp = kernel
-        .gateway()
-        .handle_control(
-            token,
-            proto::wire::ControlRequest {
-                op: "bot.spawn".to_owned(),
-                payload: json!({
-                    "name": "stdio_worker",
-                    "role": "auditor",
-                    "parts": [{ "type": "text", "text": "audit" }]
-                }),
-            },
-        )
-        .await;
-    assert!(resp.ok, "bot.spawn failed: {}", resp.payload);
-    let bot_id = proto::BotId::new(resp.payload["bot"]["id"].as_str().ok_or("missing id")?)?;
+    let bot_id = proto::BotId::new(resp["bot"]["id"].as_str().ok_or("missing id")?)?;
 
     for _ in 0..200 {
         if let Some(rec) = bundle.bots.get(&bot_id).await?
@@ -322,36 +428,35 @@ async fn execute_env_audit_bot(
 }
 
 async fn verify_stdio_recovery(
-    kernel: &Kernel,
-    bundle: &StorageBundle,
-    root: &std::path::Path,
-    mgr: &McpManager,
+    endpoint: &str,
+    ext_token: &str,
+    admin: &OMachineClient,
+    workspace: std::path::PathBuf,
 ) -> Result<(), Box<dyn Error>> {
-    mgr.shutdown().await;
-    let mgr2 = Arc::new(McpManager::new(
-        Arc::clone(kernel.capabilities()),
-        Arc::clone(&bundle.state),
-        SystemClock::shared() as Arc<dyn Clock>,
-        McpManagerConfig {
-            mcp_dir: root.join("mcp"),
-            workspace_dir: root.join("workspace"),
-            env: McpEnvSnapshot::new(
-                BTreeMap::new(),
-                BTreeMap::from([("REF_VAL".to_owned(), "expanded_from_overlay".to_owned())]),
-            ),
-        },
-    )?);
+    let (mgr2, shutdown2, task2) = connect_mcp_extension(
+        endpoint,
+        ext_token,
+        workspace,
+        McpEnvSnapshot::new(
+            BTreeMap::new(),
+            BTreeMap::from([("REF_VAL".to_owned(), "expanded_from_overlay".to_owned())]),
+        ),
+    )?;
     assert_eq!(mgr2.recover().await?, 1);
     for _ in 0..100 {
-        if mgr2.get_server("local_stdio")?.summary.state == McpServerState::Ready {
+        if let Ok(detail) = admin.mcp_get("local_stdio").await
+            && detail.summary.state == McpServerState::Ready
+        {
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert_eq!(
-        mgr2.get_server("local_stdio")?.summary.state,
+        admin.mcp_get("local_stdio").await?.summary.state,
         McpServerState::Ready
     );
+    shutdown2.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(3), task2).await;
     mgr2.shutdown().await;
     Ok(())
 }

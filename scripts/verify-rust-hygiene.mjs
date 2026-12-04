@@ -6,7 +6,7 @@
 //    `#[test]`, or `#[tokio::test]` blocks (because `[lib] test = false` would silently
 //    leave dead uncompiled test code inside `src/`).
 // 3. Direct `std::env::var*` reads in production `src/` files are restricted strictly to each
-//    executable's single authoritative `apps/*/src/env.rs` registry (plus `crates/oracle`'s
+//    executable's single authoritative `{apps,extensions}/*/src/env.rs` registry (plus `crates/oracle`'s
 //    explicit opt-in `discover_providers_from_process_env` helper in `crates/oracle/src/catalog.rs`).
 import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -20,7 +20,8 @@ const MPL_HEADER_PREFIX =
 
 const INLINE_TEST_ATTR_RE = /#\s*\[\s*(?:cfg\s*\(\s*test\s*\)|(?:tokio::)?test\b)/;
 const DIRECT_STD_ENV_RE = /\bstd::env::var(?:_os|s|s_os)?\b/;
-const ALLOWED_STD_ENV_SRC_RE = /^(?:apps\/[^/]+\/src\/env\.rs|crates\/oracle\/src\/catalog\.rs)$/;
+const ALLOWED_STD_ENV_SRC_RE =
+  /^(?:(?:apps|extensions)\/[^/]+\/src\/env\.rs|crates\/oracle\/src\/catalog\.rs)$/;
 
 async function collectRustFiles(dir, out = []) {
   let entries;
@@ -64,7 +65,7 @@ export async function verifyRustHygiene(repoRoot) {
       }
       if (!ALLOWED_STD_ENV_SRC_RE.test(rel) && DIRECT_STD_ENV_RE.test(normalized)) {
         errors.push(
-          `${rel}: direct std::env::var* forbidden outside apps/*/src/env.rs (route through the app's env registry or pass an injectable lookup closure)`
+          `${rel}: direct std::env::var* forbidden outside {apps,extensions}/*/src/env.rs (route through the crate's env registry or pass an injectable lookup closure)`
         );
       }
     }

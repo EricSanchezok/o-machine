@@ -23,7 +23,6 @@ proto.workspace = true
 kernel.workspace = true
 host.workspace = true
 gateway = { workspace = true, default-features = false, features = ["client"] }
-mcp = { workspace = true, features = ["client"] }
 
 bytes.workspace = true
 clap.workspace = true

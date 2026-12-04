@@ -18,11 +18,10 @@ pub use identity::{
     print_pairing_tickets_table, print_tokens_table,
 };
 pub use runtime::{
-    format_mcp_pin_policy, format_mcp_pin_status, format_mcp_state, print_blob_meta_card,
-    print_blob_sweep_report, print_bot_inspect, print_events_list, print_extension_detail,
-    print_extension_permissions_card, print_extensions_table, print_mcp_server_detail,
-    print_mcp_servers_table, print_models_table, print_runtime_config_card, print_slots_table,
-    print_status_card, print_usage_records_table, render_bots_table_string, render_status_string,
+    print_blob_meta_card, print_blob_sweep_report, print_bot_inspect, print_events_list,
+    print_extension_detail, print_extension_permissions_card, print_extensions_table,
+    print_models_table, print_runtime_config_card, print_slots_table, print_status_card,
+    print_usage_records_table, render_bots_table_string, render_status_string,
     render_usage_summary_string,
 };
 

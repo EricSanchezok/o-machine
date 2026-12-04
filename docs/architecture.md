@@ -29,13 +29,13 @@ o-machine/
 ├── extensions/             # First-party pluggable extensions and standard capability packs
 │   ├── memory/             # Hook + Observe extensions (long-term recall, knowledge extraction)
 │   ├── scheduler/          # Persistent cron & reminder component (schedule capabilities + StateStore)
-│   ├── mcp/                # Standard MCP 2025-11-25/2026 CapabilityGroup host adapter (`stdio` + Streamable HTTP + headless OAuth 2.1, split `client`/`host` features)
+│   ├── mcp/                # First-party hot-pluggable MCP 2025-11-25/2026 adapter extension (`extension.toml` + `oms-ext-mcp` + `om-mcp`, zero compile-time coupling to `oms`/`om`)
 │   ├── channels/           # Messaging channel bridges (Feishu, Telegram, webhooks, etc.)
 │   └── device/             # Standard device node capabilities (shell, fs, screen, CUA)
 ├── apps/                   # Shippable multi-platform executables and client surfaces (multi-language)
-│   ├── server/             # Cloud authoritative headless daemon (binary `oms`, package `o-machine-server`, `~/.o-machine-server`, 0600 keystore, default `sqlite_fs` durability + `oms.lock`, startup peer QR pairing)
-│   ├── cli/                # Cross-platform terminal client & operator console (binary `om`, package `o-machine-cli`, `~/.o-machine`, streaming REPL, ask, 0600 token store)
-│   ├── node/               # Cross-platform lightweight device node daemon (binary `omn`, outbound Capability Plane)
+│   ├── server/             # Cloud authoritative minimal headless daemon (binary `oms`, package `o-machine-server`, `~/.o-machine-server`, `0600` keystore + `FsSecretStore`, `ExtensionHost`, default `sqlite_fs` durability + `oms.lock`, startup peer QR pairing)
+│   ├── cli/                # Cross-platform minimal terminal client & operator console (binary `om`, package `o-machine-cli`, `~/.o-machine`, streaming REPL, ask, `om ext` lifecycle + `om-<name>` external subcommand dispatch, `0600` token store)
+│   ├── node/               # Cross-platform lightweight device node daemon (binary `omn`, outbound Extension Plane)
 │   ├── voice/              # Full-duplex realtime voice bridge (e.g. LiveKit / Pipecat)
 │   └── web · desktop · mobile  # Multi-platform visual & companion surfaces
 ├── deploy/                 # Multi-platform packaging, installers, and deployment manifests
@@ -52,7 +52,7 @@ flowchart LR
     CAP["kernel::capability · Groups / Leases / Guards"] --> SUB
     RT["kernel::runtime · PriorityInbox / run_turn / Hook"] --> CAP
     BOT["kernel::bot · BotPool / 4-Zone Context / Anchor Compaction"] --> RT
-    GW["kernel::gateway · SHA-256 Auth / Data + Control + Capability Planes"] --> BOT
+    GW["kernel::gateway · SHA-256 Auth / Data + Control + Extension Planes"] --> BOT
     FG["kernel::foreground · Builtins / Async Compactor / Driver"] --> GW
     KRN["kernel::Kernel · Top-Level Assembly"] --> FG
 ```
@@ -62,8 +62,8 @@ flowchart LR
 | Plane | Transport | Responsibility | Target boundary |
 |---|---|---|---|
 | **Data Plane** | Full-duplex persistent stream | Idempotent input (`Send` + `Ack`, default `Priority::High`, optional `Urgent` barge-in), scoped `Cancel` (`AbortTurn`), per-channel `Timeline::Channel` paginated `Sync`, point-to-point `Event` delivery from `send`, and orthogonal `StreamFrame` live-mind telemetry | `EventStore`, `StateStore`, `PriorityInbox`, `Gateway` |
-| **Control Plane** | Stateless RPC + raw binary stream | Token management (`token.*`), cryptographic identity & signed profile updates (`identity.*`), single-use device pairing (`pair.*`), live runtime config & persona slots (`config.*`, `slot.*`), `Bot` inspection/control (`bot.*`), multi-timeline `event.list`, `StateStore` CAS (`state.*`), time-series & aggregated `Usage`/`Metrics`/`Trace` analytics (`usage.list`, `usage.summary`, `metrics.series`, `trace.list`), and zero-base64 `BlobData` upload/download | `StateStore`, `BlobStore`, `EventStore`, `BotPool`, `CapabilityRegistry`, `LocalIdentity`, `PairingStore`, `Telemetry`, `LiveConfig` |
-| **Capability Plane** | Outbound reverse persistent stream | Authenticated remote nodes dynamically registering `CapabilityGroup`s (namespaced by `SourceId` and guarded by monotonic `epoch`s), receiving `Invoke` / `Cancel`, emitting `InvokeProgress` `Heartbeat` signals, and releasing leases on disconnect | `CapabilityRegistry` |
+| **Control Plane** | Stateless RPC + raw binary stream | Token management (`token.*`), cryptographic identity & signed profile updates (`identity.*`), single-use device pairing (`pair.*`), host extension lifecycle (`ext.*`), live runtime config & persona slots (`config.*`, `slot.*`), `Bot` inspection/control (`bot.*`), multi-timeline `event.list`, `StateStore` CAS (`state.*`), host `SecretStore` (`secret.*`), `timeline.*` / `inference.generate` Syscalls, time-series & aggregated `Usage`/`Metrics`/`Trace` analytics (`usage.list`, `usage.summary`, `metrics.series`, `trace.list`), extension-owned `<namespace>.*` RPCs, and zero-base64 `BlobData` upload/download | `StateStore`, `BlobStore`, `SecretStore`, `EventStore`, `BotPool`, `CapabilityRegistry`, `HookRegistry`, `ExtensionHost`, `LocalIdentity`, `PairingStore`, `Telemetry`, `LiveConfig` |
+| **Extension Plane** | Outbound reverse persistent stream (`WS /v1/extension`) | Unified single-track plane for both `oms`-supervised local extensions (ephemeral in-memory least-privilege tokens) and remote device nodes (`omn`), serving all 4 Upcalls (`Capability`, `Hook`, `Observe`, `Control`) guarded by monotonic `epoch`s and atomically torn down across all 4 kernel registries on disconnect or token revocation | `CapabilityRegistry`, `HookRegistry`, `ObserveBus`, `ControlNamespace` |
 
 ## Reliability and performance invariants
 

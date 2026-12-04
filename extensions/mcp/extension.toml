@@ -1,0 +1,29 @@
+schema_version = 1
+
+[extension]
+id = "mcp"
+version = "0.1.0"
+name = "MCP Adapter"
+description = "Hot-pluggable Model Context Protocol adapter (stdio + Streamable HTTP + headless OAuth 2.1)"
+protocol = "om-ext/0-alpha"
+
+[runtime]
+command = "bin/oms-ext-mcp"
+args = []
+cli_command = "bin/om-mcp"
+pass_env = []
+
+[permissions.upcalls]
+capability = true
+hook = false
+observe = false
+control = true
+hook_points = []
+control_namespaces = ["mcp"]
+
+[permissions.syscalls]
+storage = true
+timeline = false
+prompt = false
+inference = false
+secrets = true

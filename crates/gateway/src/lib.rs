@@ -25,6 +25,7 @@ pub mod client;
 
 pub use codec::{CodecKind, GzipJsonCodec, JsonCodec, WireCodec, WirePayload};
 pub use error::{GatewayError, Result};
+pub use kernel::CancelToken;
 
 #[cfg(feature = "server")]
 pub use server::{GatewayServer, ServerConfig};

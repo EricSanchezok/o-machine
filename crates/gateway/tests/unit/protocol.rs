@@ -130,8 +130,8 @@ fn url_normalization_and_header_filename_sanitization() -> TestResult {
         "ws://127.0.0.1:8080/v1/data?kind=cli"
     );
     assert_eq!(
-        build_ws_url("https://gateway.example.com/", "/v1/capability")?,
-        "wss://gateway.example.com/v1/capability"
+        build_ws_url("https://gateway.example.com/", "/v1/extension")?,
+        "wss://gateway.example.com/v1/extension"
     );
     assert!(normalize_endpoint_url("ftp://example.com").is_err());
 

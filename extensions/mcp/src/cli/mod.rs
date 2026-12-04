@@ -2,8 +2,11 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Hot-reloadable MCP server management & headless OAuth 2.1 CLI relay:
+//! Standalone companion CLI (`om-mcp`) automatically dispatched by `om mcp ...` or runnable
+//! directly with `--endpoint` / `--token`:
 //! `om mcp { list | inspect | add | import | remove | enable | disable | reconnect | auth | logout | pin-accept }`.
+
+pub mod ui;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -11,13 +14,10 @@ use std::io::{self, BufRead as _, Write as _};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use clap::{Args, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use gateway::{ClientConfig, OMachineClient};
 use host::theme::{accent, muted, success_badge, warning_badge};
-use mcp::{
-    McpAuthBeginRequest, McpAuthCompleteRequest, McpControlClient as _, McpOAuthSpec, McpPinPolicy,
-    McpSecretUpdate, McpServerSpec, McpServerState, McpTransportSpec, parse_import_manifest,
-    validate_server_spec,
-};
+use proto::MachineId;
 use proto::capability::CapabilityExposure;
 use serde_json::json;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -26,14 +26,58 @@ use tokio::net::TcpListener;
 use crate::cli::ui::{
     format_mcp_state, print_json, print_mcp_server_detail, print_mcp_servers_table,
 };
-use crate::env::detect_color_mode;
-use crate::error::{CliError, Result};
-use crate::target::{ConnectionTarget, TargetOptions};
+use crate::client::McpControlClient as _;
+use crate::contract::{
+    McpAuthBeginRequest, McpAuthCompleteRequest, McpError, McpOAuthSpec, McpPinPolicy,
+    McpSecretUpdate, McpServerSpec, McpServerState, McpServerSummary, McpTransportSpec, Result,
+    parse_import_manifest, validate_server_spec,
+};
+use crate::env::{
+    OMACHINE_CLI_ENV_ENDPOINT, OMACHINE_CLI_ENV_MACHINE_ID, OMACHINE_CLI_ENV_TOKEN,
+    detect_color_mode, is_json_env_set,
+};
 
 const MAX_LOOPBACK_REQUEST_BYTES: usize = 16 * 1024;
 const DEFAULT_MANUAL_REDIRECT_URI: &str = "http://127.0.0.1:18765/callback";
 
-/// Subcommands under `om mcp`.
+/// Top-level CLI parser for `om-mcp` (invoked directly or via `om mcp ...`).
+#[derive(Parser)]
+#[command(
+    name = "om-mcp",
+    version,
+    about = "Manage hot-reloadable MCP servers & headless OAuth 2.1 on O-Machine"
+)]
+pub struct McpCli {
+    /// Target O-Machine HTTP(S) endpoint URL (injected automatically by `om mcp ...`).
+    #[arg(long, global = true, env = OMACHINE_CLI_ENV_ENDPOINT)]
+    pub endpoint: Option<String>,
+    /// Authenticated O-Machine bearer token (injected automatically by `om mcp ...`).
+    #[arg(long, global = true, env = OMACHINE_CLI_ENV_TOKEN, hide_env_values = true)]
+    pub token: Option<String>,
+    /// Optional pinned cryptographic `MachineId` (injected automatically by `om mcp ...`).
+    #[arg(long, global = true, env = OMACHINE_CLI_ENV_MACHINE_ID)]
+    pub machine_id: Option<String>,
+    /// Emit machine-readable JSON output for scripting and automation.
+    #[arg(long, global = true)]
+    pub json: bool,
+    /// MCP action to execute.
+    #[command(subcommand)]
+    pub command: McpCommand,
+}
+
+impl fmt::Debug for McpCli {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("McpCli")
+            .field("endpoint", &self.endpoint)
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("machine_id", &self.machine_id)
+            .field("json", &self.json)
+            .field("command", &self.command)
+            .finish()
+    }
+}
+
+/// Subcommands under `om mcp` / `om-mcp`.
 #[derive(Debug, Subcommand)]
 pub enum McpCommand {
     /// List configured MCP servers and live connection states.
@@ -134,13 +178,13 @@ pub struct McpAddArgs {
     /// Non-secret `stdio` env var (`KEY=VALUE`, supports `"${ENV_VAR}"` placeholders; repeatable).
     #[arg(long = "env")]
     pub env: Vec<String>,
-    /// Secret `stdio` env var stored strictly in `0600` server vault (`KEY=VALUE`; repeatable).
+    /// Secret `stdio` env var stored strictly in host `0600` `SecretStore` (`KEY=VALUE`; repeatable).
     #[arg(long = "secret-env")]
     pub secret_env: Vec<String>,
     /// Non-secret HTTP header (`Name: Value` or `Name=Value`, supports `"${ENV_VAR}"`; repeatable).
     #[arg(long = "header")]
     pub headers: Vec<String>,
-    /// Secret HTTP header stored strictly in `0600` server vault (`Name: Value`; repeatable).
+    /// Secret HTTP header stored strictly in host `0600` `SecretStore` (`Name: Value`; repeatable).
     #[arg(long = "secret-header")]
     pub secret_headers: Vec<String>,
     /// Stage-1 agent exposure tier (`bot`, `foreground`, or `both`; defaults to `bot`).
@@ -167,7 +211,7 @@ pub struct McpAddArgs {
     /// Optional pre-registered OAuth 2.1 `client_id`.
     #[arg(long)]
     pub oauth_client_id: Option<String>,
-    /// Optional pre-registered OAuth 2.1 `client_secret` (stored strictly in `0600` vault).
+    /// Optional pre-registered OAuth 2.1 `client_secret` (stored strictly in host `0600` `SecretStore`).
     #[arg(long)]
     pub oauth_client_secret: Option<String>,
     /// Optional HTTPS Client ID Metadata Document URL (CIMD / SEP-991).
@@ -232,12 +276,61 @@ pub struct McpAuthArgs {
     pub scopes: Vec<String>,
 }
 
-/// Executes an `om mcp` subcommand.
-pub async fn run_mcp(target_opts: &TargetOptions, cmd: McpCommand, json_out: bool) -> Result<()> {
-    let target = ConnectionTarget::resolve(target_opts)?;
+/// Parses process arguments and runs `om-mcp`.
+pub async fn run() -> Result<()> {
+    let cli = McpCli::parse();
+    dispatch(cli).await
+}
+
+/// Executes a parsed [`McpCli`] command tree (shared by [`run`] and tests).
+pub async fn dispatch(cli: McpCli) -> Result<()> {
+    let json_out = cli.json || is_json_env_set();
+    let client = build_client(&cli)?;
+    run_command(&client, cli.command, json_out).await
+}
+
+fn build_client(cli: &McpCli) -> Result<OMachineClient> {
+    let endpoint = cli
+        .endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            McpError::InvalidArgument(
+                "missing --endpoint / OMACHINE_ENDPOINT (invoke via `om mcp ...` or pass --endpoint and --token)"
+                    .to_owned(),
+            )
+        })?;
+    let token = cli
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            McpError::InvalidArgument(
+                "missing --token / OMACHINE_TOKEN (invoke via `om mcp ...` or pass --endpoint and --token)"
+                    .to_owned(),
+            )
+        })?;
+
+    let mut cfg = ClientConfig::new(endpoint, token);
+    if let Some(raw_mid) = cli
+        .machine_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let mid = MachineId::new(raw_mid)
+            .map_err(|err| McpError::InvalidArgument(format!("invalid machine_id: {err}")))?;
+        cfg.expected_machine_id = Some(mid);
+    }
+    OMachineClient::new(cfg).map_err(|err| McpError::Transport(err.to_string()))
+}
+
+async fn run_command(client: &OMachineClient, cmd: McpCommand, json_out: bool) -> Result<()> {
     match cmd {
         McpCommand::List => {
-            let servers = target.client.mcp_list().await?;
+            let servers = client.mcp_list().await.map_err(map_gw)?;
             if json_out {
                 print_json(&json!({ "servers": servers }))?;
             } else {
@@ -245,84 +338,96 @@ pub async fn run_mcp(target_opts: &TargetOptions, cmd: McpCommand, json_out: boo
             }
         }
         McpCommand::Inspect(args) => {
-            let detail = target.client.mcp_get(&args.name).await?;
+            let detail = client.mcp_get(&args.name).await.map_err(map_gw)?;
             if json_out {
                 print_json(&json!({ "server": detail }))?;
             } else {
                 print_mcp_server_detail(&detail);
             }
         }
-        McpCommand::Add(args) => run_mcp_add(&target, &args, json_out).await?,
-        McpCommand::Import(args) => run_mcp_import(&target, &args, json_out).await?,
-        McpCommand::Remove(args) => {
-            let res = target.client.mcp_delete(&args.name).await?;
-            if json_out {
-                print_json(&res)?;
-            } else {
-                let mode = detect_color_mode();
-                if res.removed {
-                    println!(
-                        "{}",
-                        success_badge(&format!("Removed MCP server '{}'.", res.name), mode)
-                    );
-                } else {
-                    println!(
-                        "{}",
-                        warning_badge(&format!("MCP server '{}' did not exist.", res.name), mode)
-                    );
-                }
-            }
-        }
+        McpCommand::Add(args) => run_mcp_add(client, &args, json_out).await?,
+        McpCommand::Import(args) => run_mcp_import(client, &args, json_out).await?,
+        McpCommand::Remove(args) => run_mcp_remove(client, &args.name, json_out).await?,
         McpCommand::Enable(args) => {
-            let server = target.client.mcp_set_enabled(&args.name, true).await?;
+            let server = client
+                .mcp_set_enabled(&args.name, true)
+                .await
+                .map_err(map_gw)?;
             emit_server_mutation("Enabled", &server, json_out)?;
         }
         McpCommand::Disable(args) => {
-            let server = target.client.mcp_set_enabled(&args.name, false).await?;
+            let server = client
+                .mcp_set_enabled(&args.name, false)
+                .await
+                .map_err(map_gw)?;
             emit_server_mutation("Disabled", &server, json_out)?;
         }
         McpCommand::Reconnect(args) => {
-            let server = target.client.mcp_reconnect(&args.name).await?;
+            let server = client.mcp_reconnect(&args.name).await.map_err(map_gw)?;
             emit_server_mutation("Reconnected", &server, json_out)?;
         }
         McpCommand::PinAccept(args) => {
-            let server = target.client.mcp_pin_accept(&args.name).await?;
+            let server = client.mcp_pin_accept(&args.name).await.map_err(map_gw)?;
             emit_server_mutation("Accepted manifest pin for", &server, json_out)?;
         }
-        McpCommand::Logout(args) => {
-            let res = target.client.mcp_auth_revoke(&args.name).await?;
-            if json_out {
-                print_json(&res)?;
-            } else {
-                let mode = detect_color_mode();
-                if res.cleared {
-                    println!(
-                        "{}",
-                        success_badge(
-                            &format!("Cleared stored OAuth credentials for '{}'.", res.name),
-                            mode
-                        )
-                    );
-                } else {
-                    println!(
-                        "{}",
-                        warning_badge(
-                            &format!("No stored OAuth credentials found for '{}'.", res.name),
-                            mode
-                        )
-                    );
-                }
-            }
-        }
-        McpCommand::Auth(args) => run_mcp_auth(&target, &args, json_out).await?,
+        McpCommand::Logout(args) => run_mcp_logout(client, &args.name, json_out).await?,
+        McpCommand::Auth(args) => run_mcp_auth(client, &args, json_out).await?,
     }
     Ok(())
 }
 
-async fn run_mcp_add(target: &ConnectionTarget, args: &McpAddArgs, json_out: bool) -> Result<()> {
+async fn run_mcp_remove(client: &OMachineClient, name: &str, json_out: bool) -> Result<()> {
+    let res = client.mcp_delete(name).await.map_err(map_gw)?;
+    if json_out {
+        print_json(&res)?;
+    } else {
+        let mode = detect_color_mode();
+        if res.removed {
+            println!(
+                "{}",
+                success_badge(&format!("Removed MCP server '{}'.", res.name), mode)
+            );
+        } else {
+            println!(
+                "{}",
+                warning_badge(&format!("MCP server '{}' did not exist.", res.name), mode)
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn run_mcp_logout(client: &OMachineClient, name: &str, json_out: bool) -> Result<()> {
+    let res = client.mcp_auth_revoke(name).await.map_err(map_gw)?;
+    if json_out {
+        print_json(&res)?;
+    } else {
+        let mode = detect_color_mode();
+        if res.cleared {
+            println!(
+                "{}",
+                success_badge(
+                    &format!("Cleared stored OAuth credentials for '{}'.", res.name),
+                    mode
+                )
+            );
+        } else {
+            println!(
+                "{}",
+                warning_badge(
+                    &format!("No stored OAuth credentials found for '{}'.", res.name),
+                    mode
+                )
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn run_mcp_add(client: &OMachineClient, args: &McpAddArgs, json_out: bool) -> Result<()> {
     let (spec, secrets) = build_spec_and_secrets_from_add(args)?;
     validate_server_spec(&spec)?;
-    let res = target.client.mcp_put(&spec, &secrets).await?;
+    let res = client.mcp_put(&spec, &secrets).await.map_err(map_gw)?;
     if json_out {
         print_json(&res)?;
         return Ok(());
@@ -332,12 +437,12 @@ async fn run_mcp_add(target: &ConnectionTarget, args: &McpAddArgs, json_out: boo
 }
 
 async fn run_mcp_import(
-    target: &ConnectionTarget,
+    client: &OMachineClient,
     args: &McpImportArgs,
     json_out: bool,
 ) -> Result<()> {
     let raw = tokio::fs::read_to_string(&args.file).await.map_err(|err| {
-        CliError::InvalidArgument(format!(
+        McpError::InvalidArgument(format!(
             "cannot read MCP manifest '{}': {err}",
             args.file.display()
         ))
@@ -345,7 +450,10 @@ async fn run_mcp_import(
     let entries = parse_import_manifest(&raw)?;
     let mut results = Vec::with_capacity(entries.len());
     for entry in entries {
-        let put = target.client.mcp_put(&entry.spec, &entry.secrets).await?;
+        let put = client
+            .mcp_put(&entry.spec, &entry.secrets)
+            .await
+            .map_err(map_gw)?;
         results.push(put);
     }
     if json_out {
@@ -362,7 +470,7 @@ async fn run_mcp_import(
     Ok(())
 }
 
-async fn run_mcp_auth(target: &ConnectionTarget, args: &McpAuthArgs, json_out: bool) -> Result<()> {
+async fn run_mcp_auth(client: &OMachineClient, args: &McpAuthArgs, json_out: bool) -> Result<()> {
     let mode = detect_color_mode();
     let (listener, redirect_uri) = if args.manual {
         let uri = args
@@ -375,25 +483,28 @@ async fn run_mcp_auth(target: &ConnectionTarget, args: &McpAuthArgs, json_out: b
         let listener = TcpListener::bind(("127.0.0.1", port))
             .await
             .map_err(|err| {
-                CliError::Config(format!(
+                McpError::OAuth(format!(
                     "failed to bind local OAuth callback listener on 127.0.0.1:{port}: {err}"
                 ))
             })?;
-        let bound_port = listener.local_addr()?.port();
+        let bound_port = listener
+            .local_addr()
+            .map_err(|err| McpError::OAuth(err.to_string()))?
+            .port();
         (
             Some(listener),
             format!("http://127.0.0.1:{bound_port}/callback"),
         )
     };
 
-    let begin = target
-        .client
+    let begin = client
         .mcp_auth_begin(&McpAuthBeginRequest {
             name: args.name.clone(),
             redirect_uri: redirect_uri.clone(),
             scopes: args.scopes.clone(),
         })
-        .await?;
+        .await
+        .map_err(map_gw)?;
 
     if !json_out {
         println!(
@@ -429,14 +540,14 @@ async fn run_mcp_auth(target: &ConnectionTarget, args: &McpAuthArgs, json_out: b
         prompt_manual_callback_url()?
     };
 
-    let completed = target
-        .client
+    let completed = client
         .mcp_auth_complete(&McpAuthCompleteRequest {
             name: args.name.clone(),
             auth_id: begin.auth_id,
             callback_url,
         })
-        .await?;
+        .await
+        .map_err(map_gw)?;
 
     if json_out {
         print_json(&completed)?;
@@ -446,7 +557,7 @@ async fn run_mcp_auth(target: &ConnectionTarget, args: &McpAuthArgs, json_out: b
     Ok(())
 }
 
-fn emit_server_mutation(verb: &str, server: &mcp::McpServerSummary, json_out: bool) -> Result<()> {
+fn emit_server_mutation(verb: &str, server: &McpServerSummary, json_out: bool) -> Result<()> {
     if json_out {
         print_json(&json!({ "server": server }))?;
         return Ok(());
@@ -515,7 +626,7 @@ fn build_spec_and_secrets_from_add(args: &McpAddArgs) -> Result<(McpServerSpec, 
     let transport = match (&args.url, &args.command) {
         (Some(url), None) => {
             if !args.args.is_empty() || !args.trailing_args.is_empty() {
-                return Err(CliError::InvalidArgument(
+                return Err(McpError::InvalidArgument(
                     "--arg / trailing command arguments cannot be used with --url".to_owned(),
                 ));
             }
@@ -559,7 +670,7 @@ fn build_spec_and_secrets_from_add(args: &McpAddArgs) -> Result<(McpServerSpec, 
             }
         }
         _ => {
-            return Err(CliError::InvalidArgument(
+            return Err(McpError::InvalidArgument(
                 "mcp add requires exactly one of --url <http-url> or --command <binary>".to_owned(),
             ));
         }
@@ -591,14 +702,14 @@ fn parse_kv_pairs(
             .split_once(primary_sep)
             .or_else(|| (primary_sep == ':').then(|| item.split_once('=')).flatten());
         let Some((k, v)) = split else {
-            return Err(CliError::InvalidArgument(format!(
+            return Err(McpError::InvalidArgument(format!(
                 "invalid --{flag_label} entry '{item}' (expected KEY{primary_sep}VALUE)"
             )));
         };
         let key = k.trim();
         let val = if primary_sep == ':' { v.trim() } else { v };
         if key.is_empty() {
-            return Err(CliError::InvalidArgument(format!(
+            return Err(McpError::InvalidArgument(format!(
                 "empty key in --{flag_label} entry '{item}'"
             )));
         }
@@ -613,24 +724,24 @@ async fn wait_for_loopback_callback(
     timeout: Duration,
 ) -> Result<String> {
     let base = url::Url::parse(redirect_uri)
-        .map_err(|err| CliError::InvalidArgument(format!("invalid redirect_uri: {err}")))?;
+        .map_err(|err| McpError::InvalidArgument(format!("invalid redirect_uri: {err}")))?;
     let expected_path = base.path().to_owned();
     let deadline = tokio::time::Instant::now() + timeout;
 
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            return Err(CliError::Config(
+            return Err(McpError::OAuth(
                 "timed out waiting for OAuth callback on local loopback listener".to_owned(),
             ));
         }
         let (mut stream, _) = tokio::select! {
-            _ = tokio::signal::ctrl_c() => return Err(CliError::Interrupted),
+            _ = tokio::signal::ctrl_c() => return Err(McpError::OAuth("cancelled by user".to_owned())),
             accept = tokio::time::timeout(remaining, listener.accept()) => {
                 match accept {
                     Ok(Ok(pair)) => pair,
-                    Ok(Err(err)) => return Err(CliError::Io(err)),
-                    Err(_) => return Err(CliError::Config("timed out waiting for OAuth callback".to_owned())),
+                    Ok(Err(err)) => return Err(McpError::OAuth(err.to_string())),
+                    Err(_) => return Err(McpError::OAuth("timed out waiting for OAuth callback".to_owned())),
                 }
             }
         };
@@ -678,10 +789,13 @@ fn prompt_manual_callback_url() -> Result<String> {
     print!("Paste the full redirected callback URL: ");
     let _ = io::stdout().flush();
     let mut line = String::new();
-    io::stdin().lock().read_line(&mut line)?;
+    io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .map_err(|err| McpError::OAuth(format!("failed reading callback URL: {err}")))?;
     let trimmed = line.trim().to_owned();
     if trimmed.is_empty() {
-        return Err(CliError::InvalidArgument(
+        return Err(McpError::InvalidArgument(
             "empty callback URL pasted".to_owned(),
         ));
     }
@@ -703,4 +817,9 @@ async fn try_open_browser(url: &str) {
     if let Ok(mut child) = launch {
         let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
     }
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn map_gw(err: gateway::GatewayError) -> McpError {
+    McpError::Transport(err.to_string())
 }

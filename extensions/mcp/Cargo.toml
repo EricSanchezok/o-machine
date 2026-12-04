@@ -6,10 +6,22 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
-description = "First-party MCP 2025-11-25/2026 adapter extension for O-Machine (stdio + Streamable HTTP + headless OAuth 2.1 + typed Control Plane client)"
+description = "First-party hot-pluggable MCP 2025-11-25/2026 adapter extension for O-Machine (oms-ext-mcp runtime + om-mcp companion CLI)"
 
 [lib]
 test = false
+
+[[bin]]
+name = "oms-ext-mcp"
+path = "src/bin/oms_ext_mcp.rs"
+test = false
+required-features = ["host"]
+
+[[bin]]
+name = "om-mcp"
+path = "src/bin/om_mcp.rs"
+test = false
+required-features = ["client"]
 
 [[test]]
 name = "unit"
@@ -17,23 +29,24 @@ required-features = ["host"]
 
 [[test]]
 name = "e2e"
-required-features = ["host"]
+required-features = ["host", "client"]
 
 [[test]]
 name = "stdio_e2e"
 harness = false
-required-features = ["host"]
+required-features = ["host", "client"]
 
 [features]
 default = ["host", "client"]
-client = ["gateway/client"]
+client = [
+    "dep:clap",
+    "dep:tokio",
+]
 host = [
     "dep:async-trait",
     "dep:base64",
     "dep:bytes",
-    "dep:host",
     "dep:http",
-    "dep:kernel",
     "dep:process-wrap",
     "dep:rand",
     "dep:reqwest",
@@ -42,37 +55,41 @@ host = [
     "dep:tokio",
     "dep:tokio-util",
     "dep:tracing",
+    "dep:tracing-subscriber",
     "dep:zeroize",
 ]
 
 [dependencies]
 proto.workspace = true
+host.workspace = true
+gateway = { workspace = true, default-features = false, features = ["client"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 url.workspace = true
 
-gateway = { workspace = true, optional = true }
+clap = { workspace = true, optional = true }
 
 async-trait = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
-host = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
-kernel = { workspace = true, optional = true }
 process-wrap = { workspace = true, optional = true, features = ["tokio1", "process-group", "job-object", "kill-on-drop"] }
 rand = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 rmcp = { workspace = true, optional = true, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest", "auth", "base64"] }
 sha2 = { workspace = true, optional = true }
-tokio = { workspace = true, optional = true, features = ["io-util", "process", "rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, optional = true, features = ["fs", "io-util", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
+tracing-subscriber = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
 
 [dev-dependencies]
 axum.workspace = true
+gateway = { workspace = true, features = ["server", "client"] }
+kernel.workspace = true
 rmcp = { workspace = true, features = ["server", "transport-io", "transport-streamable-http-server"] }
 storage = { workspace = true, features = ["in-memory"] }
 tempfile.workspace = true

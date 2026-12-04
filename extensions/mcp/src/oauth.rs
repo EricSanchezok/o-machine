@@ -22,7 +22,7 @@ use crate::contract::{
     McpAuthBeginRequest, McpAuthBeginResult, McpError, McpOAuthSpec, McpServerSpec,
     McpTransportSpec, Result,
 };
-use crate::vault::{McpFileCredentialStore, McpSecretVault};
+use crate::vault::{McpHostCredentialStore, McpSecretVault};
 
 /// Time-to-live of a pending server-side OAuth PKCE session (`10` minutes).
 pub(crate) const AUTH_SESSION_TTL_SECS: u64 = 600;
@@ -71,7 +71,7 @@ impl PendingAuthRegistry {
         };
 
         validate_redirect_uri(&req.redirect_uri)?;
-        let secrets = vault.load_secrets(&spec.name)?;
+        let secrets = vault.load_secrets(&spec.name).await?;
         let cred_store = vault.oauth_credential_store(&spec.name, on_invalid_grant);
 
         let mut manager = build_auth_manager(
@@ -177,12 +177,12 @@ impl PendingAuthRegistry {
 }
 
 /// Constructs an [`AuthorizationManager`] configured with the server's SSRF policy,
-/// `0600` [`McpFileCredentialStore`], and optional `allow_missing_issuer`.
+/// host `SecretStore`-backed [`McpHostCredentialStore`], and optional `allow_missing_issuer`.
 pub(crate) async fn build_auth_manager(
     server_url: &str,
     oauth: Option<&McpOAuthSpec>,
     allow_private_oauth_addresses: bool,
-    cred_store: McpFileCredentialStore,
+    cred_store: McpHostCredentialStore,
 ) -> Result<AuthorizationManager> {
     let mut manager = if allow_private_oauth_addresses {
         AuthorizationManager::new_allowing_private_addresses(server_url).await

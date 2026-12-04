@@ -2,12 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Top-level [`McpManager`] orchestrating dynamic MCP server persistence (`StateStore`),
-//! `0600` credential storage ([`McpSecretVault`]), per-server supervisors, headless OAuth 2.1,
-//! and O-Machine's `ControlNamespace` (`mcp.*`) RPC surface.
-//!
-//! Strictly preserves runtime `Arc` acyclicity: holds only lower-layer dependencies
-//! (`CapabilityRegistry`, `StateStore`, `Clock`), never `Arc<Gateway>` or `Arc<Kernel>`.
+//! Top-level [`McpManager`] orchestrating dynamic MCP server persistence (`StateStore` Syscalls),
+//! host `0600` credential storage ([`McpSecretVault`]), per-server supervisors, headless OAuth 2.1,
+//! and Extension Plane Upcall #1 (`Capability`) + Upcall #4 (`Control` `"mcp.*"`).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -15,48 +12,45 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use kernel::Clock;
-use kernel::capability::CapabilityRegistry;
-use kernel::gateway::ControlNamespace;
-use kernel::store::StateStore;
-use kernel::{KernelError, Result as KernelResult, StoreErrorKind};
+use gateway::{ExtensionCallContext, ExtensionHandler, ExtensionHandlerError};
 use proto::Value;
+use proto::event::Part;
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::{Mutex, oneshot};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::contract::{
-    MCP_STATE_PREFIX, McpAuthBeginRequest, McpAuthBeginResult, McpAuthCompleteRequest,
-    McpAuthCompleteResult, McpDeleteResult, McpError, McpPutResult, McpRevokeAuthResult,
-    McpSecretUpdate, McpServerDetail, McpServerSpec, McpServerSummary, Result,
+    MCP_CONTROL_NAMESPACE, MCP_STATE_PREFIX, McpAuthBeginRequest, McpAuthBeginResult,
+    McpAuthCompleteRequest, McpAuthCompleteResult, McpDeleteResult, McpError, McpPutResult,
+    McpRevokeAuthResult, McpSecretUpdate, McpServerDetail, McpServerSpec, McpServerSummary, Result,
     validate_secret_update, validate_server_spec,
 };
+use crate::host_port::McpHostPort;
 use crate::oauth::PendingAuthRegistry;
 use crate::supervisor::{
-    ServerHandle, StoredServerRecord, SupervisorCommand, SupervisorDeps, spawn_server_supervisor,
+    MountedGroupRegistry, ServerHandle, StoredServerRecord, SupervisorCommand, SupervisorDeps,
+    spawn_server_supervisor,
 };
 use crate::vault::{McpEnvSnapshot, McpSecretVault};
 
 const COMMAND_ACK_TIMEOUT: Duration = Duration::from_secs(25);
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(6);
 
-/// Host wiring configuration for [`McpManager`].
+/// Runtime wiring configuration for [`McpManager`].
 #[derive(Debug, Clone)]
 pub struct McpManagerConfig {
-    /// Partitioned `0700` host directory (`<data-dir>/mcp`) storing `0600` secrets & OAuth tokens.
-    pub mcp_dir: PathBuf,
-    /// Sandboxed server `workspace/` directory used as the default `cwd` for `stdio` MCP servers.
+    /// Sandboxed agent `workspace/` directory used as the default `cwd` for `stdio` MCP servers.
     pub workspace_dir: PathBuf,
-    /// Injectable environment snapshot (`safe baseline` + `secrets.env > Process Env` placeholders).
+    /// Sandboxed child-process environment snapshot (`safe baseline` + non-`OMACHINE_*` placeholders).
     pub env: McpEnvSnapshot,
 }
 
-/// Runtime manager owning all supervised MCP server connections and serving `mcp.*` Control RPCs.
+/// Standalone extension runtime owning all supervised MCP server connections and implementing
+/// [`ExtensionHandler`] for Extension Plane `Capability` + `Control` (`mcp.*`) Upcalls.
 pub struct McpManager {
-    registry: Arc<CapabilityRegistry>,
-    state: Arc<dyn StateStore>,
-    clock: Arc<dyn Clock>,
+    host: Arc<dyn McpHostPort>,
+    mounted: Arc<MountedGroupRegistry>,
     vault: Arc<McpSecretVault>,
     env: Arc<McpEnvSnapshot>,
     workspace_dir: PathBuf,
@@ -73,6 +67,7 @@ impl std::fmt::Debug for McpManager {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .len();
         f.debug_struct("McpManager")
+            .field("source_id", self.host.source_id())
             .field("workspace_dir", &self.workspace_dir)
             .field("server_count", &count)
             .finish_non_exhaustive()
@@ -80,46 +75,37 @@ impl std::fmt::Debug for McpManager {
 }
 
 impl McpManager {
-    /// Creates a new [`McpManager`] backed by `registry`, `state`, `clock`, and `config`.
-    pub fn new(
-        registry: Arc<CapabilityRegistry>,
-        state: Arc<dyn StateStore>,
-        clock: Arc<dyn Clock>,
-        config: McpManagerConfig,
-    ) -> Result<Self> {
-        let vault = Arc::new(McpSecretVault::new(&config.mcp_dir)?);
-        Ok(Self {
-            registry,
-            state,
-            clock,
+    /// Creates a new [`McpManager`] backed by `host` and `config`.
+    #[must_use]
+    pub fn new(host: Arc<dyn McpHostPort>, config: McpManagerConfig) -> Self {
+        let vault = Arc::new(McpSecretVault::new(Arc::clone(&host)));
+        Self {
+            host,
+            mounted: Arc::new(MountedGroupRegistry::new()),
             vault,
             env: Arc::new(config.env),
             workspace_dir: config.workspace_dir,
             oauth: Arc::new(PendingAuthRegistry::new()),
             op_lock: Mutex::new(()),
             servers: RwLock::new(BTreeMap::new()),
-        })
+        }
     }
 
     fn supervisor_deps(&self) -> SupervisorDeps {
         SupervisorDeps {
-            registry: Arc::clone(&self.registry),
-            state: Arc::clone(&self.state),
+            host: Arc::clone(&self.host),
+            mounted: Arc::clone(&self.mounted),
             vault: Arc::clone(&self.vault),
             env: Arc::clone(&self.env),
             workspace_dir: self.workspace_dir.clone(),
         }
     }
 
-    /// Loads persisted MCP server records from `StateStore` and spawns supervisors asynchronously
-    /// without blocking daemon startup on unreachable upstream servers.
+    /// Loads persisted MCP server records from `ext:mcp:server:*` via host `state.scan` and
+    /// spawns supervisors asynchronously without blocking extension startup.
     pub async fn recover(&self) -> Result<usize> {
         let _guard = self.op_lock.lock().await;
-        let entries = self
-            .state
-            .scan_all(MCP_STATE_PREFIX)
-            .await
-            .map_err(|err| McpError::Transport(format!("failed to scan MCP servers: {err}")))?;
+        let entries = self.host.state_scan(MCP_STATE_PREFIX).await?;
 
         let mut recovered = 0_usize;
         for (key, value) in entries {
@@ -127,7 +113,7 @@ impl McpManager {
                 McpError::Transport(format!("corrupt MCP server record at '{key}': {err}"))
             })?;
             if validate_server_spec(&record.spec).is_err() {
-                tracing::warn!(key = %key, "skipping invalid persisted MCP server record during recovery");
+                warn!(key = %key, "skipping invalid persisted MCP server record during recovery");
                 continue;
             }
             let name = record.spec.name.clone();
@@ -148,7 +134,7 @@ impl McpManager {
     }
 
     /// Gracefully stops every supervised MCP server (closing `stdio` process groups and HTTP
-    /// sessions) and unregisters all MCP capability groups.
+    /// sessions) and clears all published capability groups.
     pub async fn shutdown(&self) {
         let handles: Vec<(String, ServerHandle)> = {
             let mut map = self
@@ -158,51 +144,38 @@ impl McpManager {
             std::mem::take(&mut *map).into_iter().collect()
         };
 
-        for (name, handle) in handles {
+        for (_, handle) in handles {
             let _ = handle.cmd_tx.send(SupervisorCommand::Shutdown);
             let _ = tokio::time::timeout(SHUTDOWN_JOIN_TIMEOUT, handle.task).await;
-            let _ = self.registry.unregister_group(&name);
         }
-    }
-
-    /// Non-blocking emergency teardown for synchronous `Drop` paths: signals shutdown, aborts
-    /// supervisor tasks, and unregisters all MCP capability groups immediately.
-    pub fn abort_all(&self) {
-        let handles: Vec<(String, ServerHandle)> = {
-            let mut map = self
-                .servers
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            std::mem::take(&mut *map).into_iter().collect()
-        };
-        for (name, handle) in handles {
-            let _ = handle.cmd_tx.send(SupervisorCommand::Shutdown);
-            handle.task.abort();
-            let _ = self.registry.unregister_group(&name);
-        }
+        self.mounted.clear_all(self.host.as_ref()).await;
     }
 
     /// Lists live operational summaries for all configured MCP servers sorted by name.
-    #[must_use]
-    pub fn list_servers(&self) -> Vec<McpServerSummary> {
-        let map = self
-            .servers
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        map.iter()
-            .map(|(name, handle)| {
-                let has_oauth = self.vault.has_oauth_tokens(name);
-                handle
-                    .snapshot
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .to_summary(has_oauth)
-            })
-            .collect()
+    pub async fn list_servers(&self) -> Vec<McpServerSummary> {
+        let snapshots: Vec<(String, Arc<RwLock<crate::supervisor::ServerSnapshot>>)> = {
+            let map = self
+                .servers
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.iter()
+                .map(|(name, handle)| (name.clone(), Arc::clone(&handle.snapshot)))
+                .collect()
+        };
+        let mut out = Vec::with_capacity(snapshots.len());
+        for (name, snap) in snapshots {
+            let has_oauth = self.vault.has_oauth_tokens(&name).await;
+            let summary = snap
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .to_summary(has_oauth);
+            out.push(summary);
+        }
+        out
     }
 
     /// Returns full redacted inspection details for `name`.
-    pub fn get_server(&self, name: &str) -> Result<McpServerDetail> {
+    pub async fn get_server(&self, name: &str) -> Result<McpServerDetail> {
         let snapshot = {
             let map = self
                 .servers
@@ -213,8 +186,8 @@ impl McpManager {
                 .ok_or_else(|| McpError::NotFound(name.to_owned()))?;
             Arc::clone(&handle.snapshot)
         };
-        let secrets = self.vault.load_secrets(name)?;
-        let has_oauth = self.vault.has_oauth_tokens(name);
+        let secrets = self.vault.load_secrets(name).await?;
+        let has_oauth = self.vault.has_oauth_tokens(name).await;
         let detail = snapshot
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -227,7 +200,7 @@ impl McpManager {
         Ok(detail)
     }
 
-    /// Creates or hot-updates an MCP server definition + optional `0600` secrets, persists the
+    /// Creates or hot-updates an MCP server definition + optional host secrets, persists the
     /// non-secret spec in `StateStore`, and reconciles the live supervisor immediately.
     pub async fn put_server(
         &self,
@@ -241,22 +214,22 @@ impl McpManager {
         let name = spec.name.clone();
         let key = format!("{MCP_STATE_PREFIX}{name}");
 
-        let existing_record = self
-            .state
-            .get_typed::<StoredServerRecord>(&key)
-            .await
-            .map_err(|err| McpError::Transport(format!("failed to read MCP state: {err}")))?;
+        let existing_record: Option<StoredServerRecord> = match self.host.state_get(&key).await? {
+            Some(val) => Some(serde_json::from_value(val).map_err(|err| {
+                McpError::Transport(format!("decode existing MCP record failed: {err}"))
+            })?),
+            None => None,
+        };
         let created = existing_record.is_none();
 
-        let _ = self.vault.apply_secret_update(&name, secrets)?;
+        let _ = self.vault.apply_secret_update(&name, secrets).await?;
         let record = StoredServerRecord {
             spec: spec.clone(),
             pinned_manifest_sha256: existing_record.and_then(|r| r.pinned_manifest_sha256),
         };
-        self.state
-            .set_typed(&key, &record)
-            .await
-            .map_err(|err| McpError::Transport(format!("failed to persist MCP state: {err}")))?;
+        let encoded = serde_json::to_value(&record)
+            .map_err(|err| McpError::Transport(format!("serialize MCP record failed: {err}")))?;
+        self.host.state_set(&key, encoded).await?;
 
         let existing_tx = self
             .servers
@@ -279,15 +252,15 @@ impl McpManager {
                 .insert(name.clone(), handle);
         }
 
-        let summary = await_summary_ack(&name, ack_rx, || self.summary_for(&name)).await?;
+        let summary = self.await_summary_ack(&name, ack_rx).await?;
         Ok(McpPutResult {
             server: summary,
             created,
         })
     }
 
-    /// Permanently removes an MCP server, stops its supervisor, unregisters its capabilities,
-    /// and deletes its `StateStore` record and `0600` credential files.
+    /// Permanently removes an MCP server, stops its supervisor, unmounts its capabilities,
+    /// and deletes its `StateStore` record and host `SecretStore` credentials.
     pub async fn delete_server(&self, name: &str) -> Result<McpDeleteResult> {
         let _guard = self.op_lock.lock().await;
         self.oauth.clear_pending(name).await;
@@ -302,20 +275,12 @@ impl McpManager {
             let _ = handle.cmd_tx.send(SupervisorCommand::Shutdown);
             let _ = tokio::time::timeout(SHUTDOWN_JOIN_TIMEOUT, handle.task).await;
         }
-        let _ = self.registry.unregister_group(name);
+        let _ = self.mounted.remove(name, self.host.as_ref()).await;
 
         let key = format!("{MCP_STATE_PREFIX}{name}");
-        let existed = self
-            .state
-            .get(&key)
-            .await
-            .map_err(|err| McpError::Transport(format!("failed to read MCP state: {err}")))?
-            .is_some();
-        self.state
-            .delete(&key)
-            .await
-            .map_err(|err| McpError::Transport(format!("failed to delete MCP state: {err}")))?;
-        self.vault.delete_server_files(name)?;
+        let existed = self.host.state_get(&key).await?.is_some();
+        self.host.state_delete(&key).await?;
+        self.vault.delete_server_secrets(name).await?;
         Ok(McpDeleteResult {
             name: name.to_owned(),
             removed: existed || had_live,
@@ -331,7 +296,7 @@ impl McpManager {
             enabled,
             ack: ack_tx,
         });
-        await_summary_ack(name, ack_rx, || self.summary_for(name)).await
+        self.await_summary_ack(name, ack_rx).await
     }
 
     /// Resets circuit-breaker state and immediately reconnects an enabled MCP server.
@@ -339,7 +304,7 @@ impl McpManager {
         let tx = self.command_sender(name)?;
         let (ack_tx, ack_rx) = oneshot::channel();
         let _ = tx.send(SupervisorCommand::Reconnect { ack: ack_tx });
-        await_summary_ack(name, ack_rx, || self.summary_for(name)).await
+        self.await_summary_ack(name, ack_rx).await
     }
 
     /// Accepts a drifted upstream tool manifest hash and remounts the server's capabilities.
@@ -381,12 +346,12 @@ impl McpManager {
                 cached_challenge.as_deref(),
                 &self.vault,
                 Some(invalid_grant_tx),
-                self.clock.now_ms(),
+                self.host.now_ms(),
             )
             .await
     }
 
-    /// Completes a headless OAuth 2.1 PKCE flow, persists `0600` tokens, and immediately reconnects.
+    /// Completes a headless OAuth 2.1 PKCE flow, persists tokens in host `SecretStore`, and reconnects.
     pub async fn complete_auth(
         &self,
         req: &McpAuthCompleteRequest,
@@ -397,21 +362,21 @@ impl McpManager {
                 &req.name,
                 &req.auth_id,
                 &req.callback_url,
-                self.clock.now_ms(),
+                self.host.now_ms(),
             )
             .await?;
         let (ack_tx, ack_rx) = oneshot::channel();
         let _ = tx.send(SupervisorCommand::AuthCompleted { ack: ack_tx });
-        let server = await_summary_ack(&req.name, ack_rx, || self.summary_for(&req.name)).await?;
+        let server = self.await_summary_ack(&req.name, ack_rx).await?;
         Ok(McpAuthCompleteResult { server })
     }
 
-    /// Clears stored `0600` OAuth tokens for `name` and disconnects its live session.
+    /// Clears stored OAuth tokens for `name` and disconnects its live session.
     pub async fn revoke_auth(&self, name: &str) -> Result<McpRevokeAuthResult> {
         let _guard = self.op_lock.lock().await;
         let tx = self.command_sender(name)?;
         self.oauth.clear_pending(name).await;
-        let cleared = self.vault.clear_oauth_tokens(name)?;
+        let cleared = self.vault.clear_oauth_tokens(name).await?;
         let (ack_tx, ack_rx) = oneshot::channel();
         let _ = tx.send(SupervisorCommand::AuthRevoked { ack: ack_tx });
         let _ = tokio::time::timeout(SHUTDOWN_JOIN_TIMEOUT, ack_rx).await;
@@ -433,19 +398,36 @@ impl McpManager {
             .ok_or_else(|| McpError::NotFound(name.to_owned()))
     }
 
-    fn summary_for(&self, name: &str) -> Result<McpServerSummary> {
-        let has_oauth = self.vault.has_oauth_tokens(name);
-        self.servers
+    async fn summary_for(&self, name: &str) -> Result<McpServerSummary> {
+        let snap = {
+            let map = self
+                .servers
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(
+                &map.get(name)
+                    .ok_or_else(|| McpError::NotFound(name.to_owned()))?
+                    .snapshot,
+            )
+        };
+        let has_oauth = self.vault.has_oauth_tokens(name).await;
+        let summary = snap
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(name)
-            .map(|h| {
-                h.snapshot
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .to_summary(has_oauth)
-            })
-            .ok_or_else(|| McpError::NotFound(name.to_owned()))
+            .to_summary(has_oauth);
+        Ok(summary)
+    }
+
+    async fn await_summary_ack(
+        &self,
+        name: &str,
+        ack_rx: oneshot::Receiver<McpServerSummary>,
+    ) -> Result<McpServerSummary> {
+        match tokio::time::timeout(COMMAND_ACK_TIMEOUT, ack_rx).await {
+            Ok(Ok(summary)) => Ok(summary),
+            Ok(Err(_)) => Err(McpError::NotFound(name.to_owned())),
+            Err(_) => self.summary_for(name).await,
+        }
     }
 }
 
@@ -468,13 +450,48 @@ struct SetEnabledPayload {
 }
 
 #[async_trait]
-impl ControlNamespace for McpManager {
-    async fn handle(&self, action: &str, payload: Value) -> KernelResult<Value> {
+impl ExtensionHandler for McpManager {
+    async fn on_registered(&self, epoch: u64, reconnected: bool) {
+        let groups = self.mounted.all_capability_groups();
+        if !groups.is_empty()
+            && let Err(err) = self.host.sync_capability_groups(groups).await
+        {
+            warn!(epoch, reconnected, error = %err, "failed to re-sync MCP capability groups after registration");
+        }
+    }
+
+    async fn invoke_capability(
+        &self,
+        group: &str,
+        name: &str,
+        args: Value,
+        ctx: ExtensionCallContext,
+    ) -> std::result::Result<Vec<Part>, ExtensionHandlerError> {
+        let tool = self.mounted.lookup_tool(group, name).ok_or_else(|| {
+            ExtensionHandlerError::not_found(format!(
+                "MCP capability '{group}.{name}' is not mounted"
+            ))
+        })?;
+        tool.invoke(args, &ctx, self.host.as_ref()).await
+    }
+
+    async fn invoke_control(
+        &self,
+        namespace: &str,
+        action: &str,
+        payload: Value,
+        _ctx: ExtensionCallContext,
+    ) -> std::result::Result<Value, ExtensionHandlerError> {
+        if namespace != MCP_CONTROL_NAMESPACE {
+            return Err(ExtensionHandlerError::not_found(format!(
+                "unknown control namespace '{namespace}'"
+            )));
+        }
         match action {
-            "list" => Ok(json!({ "servers": self.list_servers() })),
+            "list" => Ok(json!({ "servers": self.list_servers().await })),
             "get" => {
                 let req: NamePayload = decode_payload(action, payload)?;
-                let server = self.get_server(&req.name).map_err(map_mcp_error)?;
+                let server = self.get_server(&req.name).await.map_err(map_mcp_error)?;
                 Ok(json!({ "server": server }))
             }
             "put" => {
@@ -523,48 +540,39 @@ impl ControlNamespace for McpManager {
                 let res = self.revoke_auth(&req.name).await.map_err(map_mcp_error)?;
                 to_json_value(res)
             }
-            other => Err(KernelError::InvalidArgument(format!(
+            other => Err(ExtensionHandlerError::invalid_argument(format!(
                 "unknown mcp control action '{other}'"
             ))),
         }
     }
 }
 
-async fn await_summary_ack(
-    name: &str,
-    ack_rx: oneshot::Receiver<McpServerSummary>,
-    fallback: impl FnOnce() -> Result<McpServerSummary>,
-) -> Result<McpServerSummary> {
-    match tokio::time::timeout(COMMAND_ACK_TIMEOUT, ack_rx).await {
-        Ok(Ok(summary)) => Ok(summary),
-        Ok(Err(_)) => Err(McpError::NotFound(name.to_owned())),
-        Err(_) => fallback(),
-    }
-}
-
-fn decode_payload<T: serde::de::DeserializeOwned>(action: &str, payload: Value) -> KernelResult<T> {
+fn decode_payload<T: serde::de::DeserializeOwned>(
+    action: &str,
+    payload: Value,
+) -> std::result::Result<T, ExtensionHandlerError> {
     serde_json::from_value(payload).map_err(|err| {
-        KernelError::InvalidArgument(format!("invalid 'mcp.{action}' payload: {err}"))
+        ExtensionHandlerError::invalid_argument(format!("invalid 'mcp.{action}' payload: {err}"))
     })
 }
 
-fn to_json_value<T: serde::Serialize>(val: T) -> KernelResult<Value> {
+fn to_json_value<T: serde::Serialize>(val: T) -> std::result::Result<Value, ExtensionHandlerError> {
     serde_json::to_value(val).map_err(|err| {
-        KernelError::store(
-            StoreErrorKind::Serialization,
-            format!("serialize MCP response failed: {err}"),
-        )
+        ExtensionHandlerError::internal(format!("serialize MCP response failed: {err}"))
     })
 }
 
-fn map_mcp_error(err: McpError) -> KernelError {
+fn map_mcp_error(err: McpError) -> ExtensionHandlerError {
     match err {
         McpError::InvalidArgument(msg) | McpError::PinMismatch(msg) => {
-            KernelError::InvalidArgument(msg)
+            ExtensionHandlerError::invalid_argument(msg)
         }
-        McpError::NotFound(name) => KernelError::CapabilityNotFound { name },
-        McpError::AuthRequired(msg) | McpError::OAuth(msg) => KernelError::Unauthorized(msg),
-        McpError::Vault(msg) => KernelError::store(StoreErrorKind::Internal, msg),
-        McpError::Transport(msg) => KernelError::CapabilityFailed(msg),
+        McpError::NotFound(name) => {
+            ExtensionHandlerError::not_found(format!("MCP server '{name}' not found"))
+        }
+        McpError::AuthRequired(msg) | McpError::OAuth(msg) => {
+            ExtensionHandlerError::unauthorized(msg)
+        }
+        McpError::Vault(msg) | McpError::Transport(msg) => ExtensionHandlerError::internal(msg),
     }
 }

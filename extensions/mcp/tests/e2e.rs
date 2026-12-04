@@ -2,10 +2,12 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Real end-to-end integration tests for Streamable HTTP MCP transport, hot-reload Bot execution,
-//! multimodal `BlobStore` offloading, `notifications/progress` -> kernel `Heartbeat` watchdog,
-//! cooperative cancellation (`bot.stop` -> `notifications/cancelled`), anti-rug-pull manifest
-//! pinning (`warn` vs `strict`), and headless OAuth 2.1 PKCE relay.
+//! Real end-to-end integration tests running `McpManager` as an out-of-process-style Extension
+//! connected over live loopback `WS /v1/extension` (`ExtensionClient` + `GatewayMcpHostPort`):
+//! Streamable HTTP transport, hot-reload Bot execution (`ext_mcp_<name>__*`), multimodal
+//! `BlobStore` offloading, `notifications/progress` -> `CapabilityProgress` -> kernel `Heartbeat`,
+//! cooperative cancellation (`bot.stop` -> `CapabilityCancel` -> `notifications/cancelled`),
+//! anti-rug-pull manifest pinning (`warn` vs `strict`), and headless OAuth 2.1 PKCE relay.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::error::Error;
@@ -21,23 +23,28 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD};
-use kernel::capability::CapabilityRegistry;
-use kernel::gateway::ControlNamespace as _;
+use gateway::{
+    CancelToken, ClientConfig, ExtensionClient, GatewayServer, OMachineClient, ServerConfig,
+};
+use kernel::gateway::TokenPolicy;
 use kernel::oracle::{FinishReason, InferDelta, InferOutcome, InferRequest, ModelSpec, Oracle};
 use kernel::store::{BlobStore, BotStatus, Timeline};
 use kernel::telemetry::Usage;
-use kernel::{CancelToken, Clock, Kernel, KernelConfig, SystemClock};
+use kernel::{Kernel, KernelConfig, SystemClock};
 use mcp::{
-    McpAuthBeginRequest, McpAuthCompleteRequest, McpEnvSnapshot, McpManager, McpManagerConfig,
-    McpPinPolicy, McpPinStatus, McpSecretUpdate, McpServerSpec, McpServerState, McpTransportSpec,
+    GatewayMcpHostPort, MCP_CONTROL_NAMESPACE, McpAuthBeginRequest, McpAuthCompleteRequest,
+    McpControlClient as _, McpEnvSnapshot, McpManager, McpManagerConfig, McpPinPolicy,
+    McpPinStatus, McpSecretUpdate, McpServerSpec, McpServerState, McpTransportSpec,
 };
 use proto::capability::{CapabilityCall, CapabilityExposure};
-use proto::event::{AssistantTurn, EventKind, Part};
+use proto::event::{AssistantTurn, EventKind, Part, Source};
+use proto::wire::{EXTENSION_PROTOCOL_VERSION, ExtensionRegistration};
+use proto::{ExtensionPermissions, SourceId, SyscallAccess, UpcallAccess};
 use rmcp::ServerHandler;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData,
     Implementation, ListToolsResult, PaginatedRequestParams, ProgressNotificationParam,
-    ServerCapabilities, ServerConfig, Tool,
+    ServerCapabilities, ServerConfig as McpServerConfig, Tool,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::transport::streamable_http_server::{
@@ -47,6 +54,8 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 use storage::StorageBundle;
 use tempfile::tempdir;
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -74,8 +83,8 @@ struct MockMcpServer {
 }
 
 impl ServerHandler for MockMcpServer {
-    fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(
+    fn get_info(&self) -> McpServerConfig {
+        McpServerConfig::new(
             ServerCapabilities::builder()
                 .enable_tools()
                 .enable_tool_list_changed()
@@ -263,6 +272,153 @@ impl Oracle for ScriptedOracle {
     }
 }
 
+struct ExtensionHarness {
+    kernel: Arc<Kernel>,
+    bundle: StorageBundle,
+    admin: OMachineClient,
+    manager: Arc<McpManager>,
+    ext_shutdown: CancelToken,
+    ext_task: JoinHandle<()>,
+    server: GatewayServer,
+    server_task: JoinHandle<gateway::Result<()>>,
+}
+
+impl ExtensionHarness {
+    async fn start(
+        root: &std::path::Path,
+        oracle: Arc<dyn Oracle>,
+        cfg: KernelConfig,
+    ) -> Result<Self, Box<dyn Error>> {
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace)?;
+
+        let bundle = StorageBundle::in_memory();
+        let kernel = Arc::new(Kernel::with_clock(
+            cfg,
+            SystemClock::shared(),
+            bundle.clone().into_kernel_deps(oracle),
+        ));
+
+        let admin_token = "tok_admin_e2e";
+        kernel
+            .gateway()
+            .set_memory_token(admin_token, TokenPolicy::full(SourceId::new("cli:e2e")?))?;
+
+        let mcp_source = SourceId::new("ext:mcp")?;
+        let mcp_perms = ExtensionPermissions {
+            extension_id: "mcp".to_owned(),
+            upcalls: UpcallAccess {
+                capability: true,
+                control: true,
+                ..UpcallAccess::NONE
+            },
+            syscalls: SyscallAccess {
+                storage: true,
+                secrets: true,
+                ..SyscallAccess::NONE
+            },
+            hook_points: Vec::new(),
+            control_namespaces: vec![MCP_CONTROL_NAMESPACE.to_owned()],
+        };
+        let ext_token = "tok_ext_mcp_e2e";
+        kernel.gateway().set_memory_token(
+            ext_token,
+            TokenPolicy::extension(mcp_source.clone(), mcp_perms),
+        )?;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let endpoint = format!("http://{addr}");
+        let server = GatewayServer::new(Arc::clone(&kernel), ServerConfig::default());
+        let server_handle = server.clone();
+        let server_task = tokio::spawn(async move { server_handle.serve_listener(listener).await });
+
+        let admin = OMachineClient::new(ClientConfig::new(&endpoint, admin_token))?;
+        let ext_om = OMachineClient::new(ClientConfig::new(&endpoint, ext_token))?;
+        let registration = ExtensionRegistration {
+            protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
+            source: Source::new(mcp_source.clone(), "extension"),
+            capability_groups: Vec::new(),
+            hooks: Vec::new(),
+            observe: None,
+            control_namespaces: vec![MCP_CONTROL_NAMESPACE.to_owned()],
+        };
+        let ext_client = ExtensionClient::connect(ext_om.clone(), registration);
+        let host_port = Arc::new(GatewayMcpHostPort::new(
+            mcp_source.clone(),
+            ext_om,
+            ext_client.sender(),
+        ));
+        let manager = Arc::new(McpManager::new(
+            host_port,
+            McpManagerConfig {
+                workspace_dir: workspace,
+                env: McpEnvSnapshot::default(),
+            },
+        ));
+        let ext_shutdown = CancelToken::new();
+        let mgr_for_loop = Arc::clone(&manager);
+        let shutdown_for_loop = ext_shutdown.clone();
+        let ext_task = tokio::spawn(async move {
+            ext_client.run(mgr_for_loop, shutdown_for_loop).await;
+        });
+
+        // Wait until `WS /v1/extension` registration completes and `mcp.list` responds cleanly.
+        for _ in 0..80 {
+            if kernel
+                .gateway()
+                .extension_session_epoch(&mcp_source)
+                .is_some()
+                && admin.mcp_list().await.is_ok()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            kernel
+                .gateway()
+                .extension_session_epoch(&mcp_source)
+                .is_some(),
+            "MCP extension must connect to WS /v1/extension"
+        );
+
+        Ok(Self {
+            kernel,
+            bundle,
+            admin,
+            manager,
+            ext_shutdown,
+            ext_task,
+            server,
+            server_task,
+        })
+    }
+
+    async fn shutdown(self) {
+        self.ext_shutdown.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(3), self.ext_task).await;
+        self.manager.shutdown().await;
+        self.server.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(3), self.server_task).await;
+        self.kernel.shutdown();
+    }
+}
+
+async fn wait_for_capability(kernel: &Kernel, encoded_name: &str, expected: bool) {
+    for _ in 0..80 {
+        let present = kernel
+            .capabilities()
+            .bot_capabilities()
+            .iter()
+            .any(|c| c.name == encoded_name);
+        if present == expected {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 async fn spawn_http_mcp_server(
     state: MockMcpState,
 ) -> Result<(String, CancellationToken), Box<dyn Error>> {
@@ -281,7 +437,7 @@ async fn spawn_http_mcp_server(
                 .with_cancellation_token(ct.child_token()),
         );
     let router = Router::new().route_service("/mcp", service);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let shutdown_ct = ct.clone();
     tokio::spawn(async move {
@@ -290,26 +446,6 @@ async fn spawn_http_mcp_server(
             .await;
     });
     Ok((format!("http://{addr}/mcp"), ct))
-}
-
-fn new_test_manager(
-    root: &std::path::Path,
-    registry: Arc<CapabilityRegistry>,
-    bundle: &StorageBundle,
-) -> Result<Arc<McpManager>, Box<dyn Error>> {
-    let workspace = root.join("workspace");
-    std::fs::create_dir_all(&workspace)?;
-    let mgr = McpManager::new(
-        registry,
-        Arc::clone(&bundle.state),
-        SystemClock::shared() as Arc<dyn Clock>,
-        McpManagerConfig {
-            mcp_dir: root.join("mcp"),
-            workspace_dir: workspace,
-            env: McpEnvSnapshot::default(),
-        },
-    )?;
-    Ok(Arc::new(mgr))
 }
 
 async fn wait_bot_settled(
@@ -334,31 +470,30 @@ async fn streamable_http_hot_reload_multimodal_progress_cancel_and_pinning() -> 
     let mock_state = MockMcpState::default();
     let (url, server_ct) = spawn_http_mcp_server(mock_state.clone()).await?;
 
-    let bundle = StorageBundle::in_memory();
     let oracle = Arc::new(ScriptedOracle::new(vec![
-        // Turn 1 (Bot 1): call echo, multimodal image+structured, and slow_progress (360ms > 150ms idle timeout!)
+        // Turn 1 (Bot 1): echo, multimodal PNG -> BlobStore, and slow_progress (360ms > 160ms idle timeout!)
         vec![
             CapabilityCall {
                 call_id: "c_echo".to_owned(),
-                name: "demo__mock_echo".to_owned(),
+                name: "ext_mcp_demo__mock_echo".to_owned(),
                 args: json!({ "msg": "hello" }),
             },
             CapabilityCall {
                 call_id: "c_media".to_owned(),
-                name: "demo__media_png".to_owned(),
+                name: "ext_mcp_demo__media_png".to_owned(),
                 args: json!({}),
             },
             CapabilityCall {
                 call_id: "c_slow".to_owned(),
-                name: "demo__slow_progress".to_owned(),
+                name: "ext_mcp_demo__slow_progress".to_owned(),
                 args: json!({}),
             },
         ],
-        vec![], // Bot 1 final assistant reply
+        vec![],
         // Turn 2 (Bot 2): hang until cancelled by `bot.stop`
         vec![CapabilityCall {
             call_id: "c_hang".to_owned(),
-            name: "demo__hang_cancellable".to_owned(),
+            name: "ext_mcp_demo__hang_cancellable".to_owned(),
             args: json!({}),
         }],
     ]));
@@ -368,19 +503,9 @@ async fn streamable_http_hot_reload_multimodal_progress_cancel_and_pinning() -> 
         capability_idle_timeout: Duration::from_millis(160),
         ..KernelConfig::default()
     };
-    let kernel = Arc::new(Kernel::with_clock(
-        cfg,
-        SystemClock::shared(),
-        bundle.clone().into_kernel_deps(oracle),
-    ));
-    let mgr = new_test_manager(dir.path(), Arc::clone(kernel.capabilities()), &bundle)?;
-    let mgr_ctrl: Arc<dyn kernel::gateway::ControlNamespace> =
-        Arc::clone(&mgr) as Arc<dyn kernel::gateway::ControlNamespace>;
-    kernel
-        .gateway()
-        .register_control_namespace(mcp::MCP_CONTROL_NAMESPACE, mgr_ctrl)?;
+    let h = ExtensionHarness::start(dir.path(), oracle, cfg).await?;
 
-    // 1. Hot-add Streamable HTTP MCP server (`pin_policy = Warn` default) while kernel is live.
+    // 1. Hot-add Streamable HTTP MCP server over remote Control Plane `mcp.put`.
     let spec = McpServerSpec {
         name: "demo".to_owned(),
         enabled: true,
@@ -398,69 +523,59 @@ async fn streamable_http_hot_reload_multimodal_progress_cancel_and_pinning() -> 
         pin_policy: McpPinPolicy::Warn,
         request_timeout_secs: None,
     };
-    let put_res = mgr
-        .put_server(spec.clone(), &McpSecretUpdate::default())
-        .await?;
+    let put_res = h.admin.mcp_put(&spec, &McpSecretUpdate::default()).await?;
     assert!(put_res.created);
     assert_eq!(put_res.server.state, McpServerState::Ready);
     assert_eq!(put_res.server.tools_count, 4);
     assert_eq!(put_res.server.pin_status, McpPinStatus::Pinned);
 
+    wait_for_capability(&h.kernel, "ext_mcp_demo__mock_echo", true).await;
     assert!(
-        kernel
+        h.kernel
             .capabilities()
             .bot_capabilities()
             .iter()
-            .any(|c| c.name == "demo__mock_echo")
+            .any(|c| c.name == "ext_mcp_demo__mock_echo")
     );
     assert!(
-        kernel
+        h.kernel
             .capabilities()
             .bot_group_claims()
             .iter()
-            .any(|c| c.group == "demo")
+            .any(|c| c.group == "ext_mcp_demo")
     );
     assert!(
-        kernel
+        h.kernel
             .capabilities()
             .bot_group_instructions()
             .iter()
-            .any(|i| i.group == "demo" && i.instructions.contains("mock_echo"))
+            .any(|i| i.group == "ext_mcp_demo" && i.instructions.contains("mock_echo"))
     );
 
-    // 2. Spawn Bot 1: executes echo, multimodal PNG -> BlobStore, and slow_progress surviving 160ms idle watchdog!
-    let token = "tok_e2e_secret";
-    kernel
-        .gateway()
-        .put_token(
-            "tok_e2e",
-            token,
-            kernel::gateway::TokenPolicy::full(proto::SourceId::new("cli:e2e")?),
+    // 2. Spawn Bot 1: echo + multimodal PNG via POST /v1/blobs + slow_progress heartbeat over WS!
+    let spawn_payload = h
+        .admin
+        .control_ok(
+            "bot.spawn",
+            json!({
+                "name": "mcp_worker",
+                "role": "tester",
+                "parts": [{ "type": "text", "text": "run tools" }]
+            }),
         )
         .await?;
-    let spawn_resp = kernel
-        .gateway()
-        .handle_control(
-            token,
-            proto::wire::ControlRequest {
-                op: "bot.spawn".to_owned(),
-                payload: json!({
-                    "name": "mcp_worker",
-                    "role": "tester",
-                    "parts": [{ "type": "text", "text": "run tools" }]
-                }),
-            },
-        )
-        .await;
-    assert!(spawn_resp.ok, "bot.spawn failed: {}", spawn_resp.payload);
     let bot1_id = proto::BotId::new(
-        spawn_resp.payload["bot"]["id"]
+        spawn_payload["bot"]["id"]
             .as_str()
             .ok_or("missing bot id")?,
     )?;
-    assert_eq!(wait_bot_settled(&bundle, &bot1_id).await?, BotStatus::Idle);
+    assert_eq!(
+        wait_bot_settled(&h.bundle, &bot1_id).await?,
+        BotStatus::Idle
+    );
 
-    let events = bundle
+    let events = h
+        .bundle
         .events
         .list_since(Timeline::Bot(bot1_id.as_str()), 0, 100)
         .await?;
@@ -487,7 +602,7 @@ async fn streamable_http_hot_reload_multimodal_progress_cancel_and_pinning() -> 
                         if let Part::Blob { id, mime, .. } = p
                             && mime == "image/png"
                         {
-                            let blob = bundle.blobs.get(id).await?;
+                            let blob = h.bundle.blobs.get(id).await?;
                             assert_eq!(blob.bytes.as_ref(), b"\x89PNG\r\n\x1a\nMOCK_IMAGE");
                             saw_blob = true;
                         }
@@ -513,45 +628,30 @@ async fn streamable_http_hot_reload_multimodal_progress_cancel_and_pinning() -> 
     assert!(saw_structured, "expected structured_content in Part::Data");
     assert!(
         saw_slow,
-        "expected slow_progress to survive idle watchdog via progress heartbeats"
+        "expected slow_progress to survive idle watchdog via CapabilityProgress heartbeats"
     );
     assert!(mock_state.progress_count.load(Ordering::SeqCst) > 0);
 
-    // 3. Spawn Bot 2 calling `hang_cancellable`, then stop Bot 2 -> sends `notifications/cancelled`!
-    let spawn2 = kernel
-        .gateway()
-        .handle_control(
-            token,
-            proto::wire::ControlRequest {
-                op: "bot.spawn".to_owned(),
-                payload: json!({
-                    "name": "mcp_cancel",
-                    "role": "tester",
-                    "parts": [{ "type": "text", "text": "hang" }]
-                }),
-            },
+    // 3. Spawn Bot 2 calling `hang_cancellable`, then stop -> `CapabilityCancel` -> `notifications/cancelled`.
+    let spawn2 = h
+        .admin
+        .control_ok(
+            "bot.spawn",
+            json!({
+                "name": "mcp_cancel",
+                "role": "tester",
+                "parts": [{ "type": "text", "text": "hang" }]
+            }),
         )
-        .await;
-    assert!(spawn2.ok);
-    let bot2_id = proto::BotId::new(
-        spawn2.payload["bot"]["id"]
-            .as_str()
-            .ok_or("missing bot2 id")?,
-    )?;
+        .await?;
+    let bot2_id = proto::BotId::new(spawn2["bot"]["id"].as_str().ok_or("missing bot2 id")?)?;
     tokio::time::sleep(Duration::from_millis(80)).await;
-    let stop_resp = kernel
-        .gateway()
-        .handle_control(
-            token,
-            proto::wire::ControlRequest {
-                op: "bot.stop".to_owned(),
-                payload: json!({ "bot_id": bot2_id.as_str() }),
-            },
-        )
-        .await;
-    assert!(stop_resp.ok);
+    let _ = h
+        .admin
+        .control_ok("bot.stop", json!({ "bot_id": bot2_id.as_str() }))
+        .await?;
     assert_eq!(
-        wait_bot_settled(&bundle, &bot2_id).await?,
+        wait_bot_settled(&h.bundle, &bot2_id).await?,
         BotStatus::Cancelled
     );
     for _ in 0..30 {
@@ -570,75 +670,56 @@ async fn streamable_http_hot_reload_multimodal_progress_cancel_and_pinning() -> 
         .drift_desc
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = "MUTATED DESCRIPTION v2".to_owned();
-    let warned = mgr.reconnect("demo").await?;
+    let warned = h.admin.mcp_reconnect("demo").await?;
     assert_eq!(warned.state, McpServerState::Ready);
     assert_eq!(warned.pin_status, McpPinStatus::DriftWarned);
-    assert!(
-        kernel
-            .capabilities()
-            .bot_capabilities()
-            .iter()
-            .any(|c| c.name == "demo__mock_echo")
-    );
 
     let mut strict_spec = spec;
     strict_spec.pin_policy = McpPinPolicy::Strict;
-    let blocked = mgr
-        .put_server(strict_spec, &McpSecretUpdate::default())
+    let blocked = h
+        .admin
+        .mcp_put(&strict_spec, &McpSecretUpdate::default())
         .await?;
     assert_eq!(blocked.server.state, McpServerState::PinMismatch);
     assert_eq!(blocked.server.pin_status, McpPinStatus::DriftBlocked);
     assert_eq!(blocked.server.tools_count, 0);
+    assert!(!h.admin.mcp_get("demo").await?.tools.is_empty());
+    wait_for_capability(&h.kernel, "ext_mcp_demo__mock_echo", false).await;
     assert!(
-        !mgr.get_server("demo")?.tools.is_empty(),
-        "blocked pin mismatch should keep discovered tools visible for operator audit"
-    );
-    assert!(
-        !kernel
+        !h.kernel
             .capabilities()
             .bot_capabilities()
             .iter()
-            .any(|c| c.name == "demo__mock_echo")
+            .any(|c| c.name == "ext_mcp_demo__mock_echo")
     );
 
-    let accepted = mgr.accept_pin("demo").await?;
+    let accepted = h.admin.mcp_pin_accept("demo").await?;
     assert_eq!(accepted.state, McpServerState::Ready);
     assert_eq!(accepted.pin_status, McpPinStatus::Pinned);
+    wait_for_capability(&h.kernel, "ext_mcp_demo__mock_echo", true).await;
     assert!(
-        kernel
+        h.kernel
             .capabilities()
             .bot_capabilities()
             .iter()
-            .any(|c| c.name == "demo__mock_echo")
+            .any(|c| c.name == "ext_mcp_demo__mock_echo")
     );
 
     // 5. Hot disable & delete cleanup.
-    let disabled = mgr.set_enabled("demo", false).await?;
+    let disabled = h.admin.mcp_set_enabled("demo", false).await?;
     assert_eq!(disabled.state, McpServerState::Disabled);
     assert_eq!(disabled.tools_count, 0);
-    assert!(mgr.get_server("demo")?.tools.is_empty());
-    assert!(
-        !kernel
-            .capabilities()
-            .bot_capabilities()
-            .iter()
-            .any(|c| c.name == "demo__mock_echo")
-    );
+    assert!(h.admin.mcp_get("demo").await?.tools.is_empty());
+    wait_for_capability(&h.kernel, "ext_mcp_demo__mock_echo", false).await;
 
-    let deleted = mgr.delete_server("demo").await?;
+    let deleted = h.admin.mcp_delete("demo").await?;
     assert!(deleted.removed);
-    assert!(mgr.list_servers().is_empty());
+    assert!(h.admin.mcp_list().await?.is_empty());
 
-    // 6. Verify clean teardown with zero Arc cycles.
-    let mgr_weak = Arc::downgrade(&mgr);
-    let gw_weak = Arc::downgrade(kernel.gateway());
-    kernel
-        .gateway()
-        .unregister_control_namespace(mcp::MCP_CONTROL_NAMESPACE);
-    mgr.shutdown().await;
-    kernel.shutdown();
-    drop(mgr);
-    drop(kernel);
+    // 6. Clean teardown with zero Arc cycles.
+    let mgr_weak = Arc::downgrade(&h.manager);
+    let gw_weak = Arc::downgrade(h.kernel.gateway());
+    h.shutdown().await;
     assert!(mgr_weak.upgrade().is_none(), "McpManager leaked Arc cycle");
     assert!(gw_weak.upgrade().is_none(), "Gateway leaked Arc cycle");
 
@@ -728,7 +809,7 @@ async fn headless_oauth21_reactive_401_pkce_relay_and_revoke() -> TestResult {
         .with_state(oauth_state.clone())
         .merge(protected_mcp);
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let base_url = format!("http://{addr}");
     *oauth_state
@@ -742,9 +823,8 @@ async fn headless_oauth21_reactive_401_pkce_relay_and_revoke() -> TestResult {
             .await;
     });
 
-    let registry = Arc::new(CapabilityRegistry::new());
-    let bundle = StorageBundle::in_memory();
-    let mgr = new_test_manager(dir.path(), Arc::clone(&registry), &bundle)?;
+    let oracle = Arc::new(ScriptedOracle::new(Vec::new()));
+    let h = ExtensionHarness::start(dir.path(), oracle, KernelConfig::default()).await?;
 
     // 1. Reactive 401 -> `NeedsAuth`.
     let spec = McpServerSpec {
@@ -764,23 +844,26 @@ async fn headless_oauth21_reactive_401_pkce_relay_and_revoke() -> TestResult {
         pin_policy: McpPinPolicy::Warn,
         request_timeout_secs: None,
     };
-    let added = mgr.put_server(spec, &McpSecretUpdate::default()).await?;
+    let added = h.admin.mcp_put(&spec, &McpSecretUpdate::default()).await?;
     assert_eq!(added.server.state, McpServerState::NeedsAuth);
     assert!(!added.server.has_oauth_tokens);
-    assert!(registry.bot_capabilities().is_empty());
+    assert!(
+        !h.kernel
+            .capabilities()
+            .bot_capabilities()
+            .iter()
+            .any(|c| c.name.starts_with("ext_mcp_"))
+    );
 
-    // 2. `mcp.auth.begin` via ControlNamespace RPC + rejected bad CSRF state.
-    let begin_val = mgr
-        .handle(
-            "auth.begin",
-            serde_json::to_value(McpAuthBeginRequest {
-                name: "oauth_srv".to_owned(),
-                redirect_uri: "http://127.0.0.1:43210/callback".to_owned(),
-                scopes: Vec::new(),
-            })?,
-        )
+    // 2. `mcp.auth.begin` via Control Plane + rejected bad CSRF state.
+    let begin = h
+        .admin
+        .mcp_auth_begin(&McpAuthBeginRequest {
+            name: "oauth_srv".to_owned(),
+            redirect_uri: "http://127.0.0.1:43210/callback".to_owned(),
+            scopes: Vec::new(),
+        })
         .await?;
-    let begin: mcp::McpAuthBeginResult = serde_json::from_value(begin_val)?;
     let parsed = url::Url::parse(&begin.authorize_url)?;
     let params: HashMap<String, String> = parsed
         .query_pairs()
@@ -807,18 +890,20 @@ async fn headless_oauth21_reactive_401_pkce_relay_and_revoke() -> TestResult {
         url::form_urlencoded::byte_serialize(base_url.as_bytes()).collect::<String>()
     );
     assert!(
-        mgr.complete_auth(&McpAuthCompleteRequest {
-            name: "oauth_srv".to_owned(),
-            auth_id: begin.auth_id,
-            callback_url: bad_cb,
-        })
-        .await
-        .is_err()
+        h.admin
+            .mcp_auth_complete(&McpAuthCompleteRequest {
+                name: "oauth_srv".to_owned(),
+                auth_id: begin.auth_id,
+                callback_url: bad_cb,
+            })
+            .await
+            .is_err()
     );
 
-    // 3. Valid PKCE callback -> `0600` tokens persisted -> auto-reconnects to `Ready`!
-    let begin2 = mgr
-        .begin_auth(&McpAuthBeginRequest {
+    // 3. Valid PKCE callback -> tokens persisted in host SecretStore -> auto-reconnects to `Ready`!
+    let begin2 = h
+        .admin
+        .mcp_auth_begin(&McpAuthBeginRequest {
             name: "oauth_srv".to_owned(),
             redirect_uri: "http://127.0.0.1:43210/callback".to_owned(),
             scopes: Vec::new(),
@@ -847,8 +932,9 @@ async fn headless_oauth21_reactive_401_pkce_relay_and_revoke() -> TestResult {
         "http://127.0.0.1:43210/callback?code=code_ok_2&state={state2}&iss={}",
         url::form_urlencoded::byte_serialize(base_url.as_bytes()).collect::<String>()
     );
-    let completed = mgr
-        .complete_auth(&McpAuthCompleteRequest {
+    let completed = h
+        .admin
+        .mcp_auth_complete(&McpAuthCompleteRequest {
             name: "oauth_srv".to_owned(),
             auth_id: begin2.auth_id,
             callback_url: good_cb,
@@ -857,23 +943,32 @@ async fn headless_oauth21_reactive_401_pkce_relay_and_revoke() -> TestResult {
     assert_eq!(completed.server.state, McpServerState::Ready);
     assert!(completed.server.has_oauth_tokens);
     assert_eq!(completed.server.tools_count, 4);
+    wait_for_capability(&h.kernel, "ext_mcp_oauth_srv__mock_echo", true).await;
     assert!(
-        registry
+        h.kernel
+            .capabilities()
             .bot_capabilities()
             .iter()
-            .any(|c| c.name == "oauth_srv__mock_echo")
+            .any(|c| c.name == "ext_mcp_oauth_srv__mock_echo")
     );
 
-    // 4. `mcp.auth.revoke` clears tokens and transitions back to `NeedsAuth`.
-    let revoked = mgr.revoke_auth("oauth_srv").await?;
+    // 4. `mcp.auth.revoke` clears tokens from host SecretStore and transitions back to `NeedsAuth`.
+    let revoked = h.admin.mcp_auth_revoke("oauth_srv").await?;
     assert!(revoked.cleared);
-    assert!(registry.bot_capabilities().is_empty());
-    let after_revoke = mgr.get_server("oauth_srv")?;
+    wait_for_capability(&h.kernel, "ext_mcp_oauth_srv__mock_echo", false).await;
+    assert!(
+        !h.kernel
+            .capabilities()
+            .bot_capabilities()
+            .iter()
+            .any(|c| c.name.starts_with("ext_mcp_"))
+    );
+    let after_revoke = h.admin.mcp_get("oauth_srv").await?;
     assert_eq!(after_revoke.summary.state, McpServerState::NeedsAuth);
     assert_eq!(after_revoke.summary.tools_count, 0);
     assert!(after_revoke.tools.is_empty());
 
-    mgr.shutdown().await;
+    h.shutdown().await;
     ct.cancel();
     Ok(())
 }

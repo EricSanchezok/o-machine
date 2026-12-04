@@ -2,8 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Unit and contract tests for `extensions/mcp`: schema normalization, tool-name sanitization,
-//! manifest hashing, import parsing, and `0600` secret/OAuth vault invariants.
+//! Unit and contract tests for `extensions/mcp`: `extension.toml` manifest validation,
+//! schema normalization, tool-name sanitization, manifest hashing, import parsing,
+//! host `SecretStore`-backed vault invariants, and `om-mcp` CLI flag parsing.
 
 use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
@@ -14,18 +15,40 @@ use std::time::Duration;
 use mcp::schema::{
     ToolManifestEntry, compute_manifest_sha256, normalize_mcp_input_schema, sanitize_mcp_tool_name,
 };
-use mcp::vault::{McpEnvSnapshot, McpSecretVault, McpServerSecrets};
+use mcp::vault::{McpEnvSnapshot, McpHostCredentialStore, McpSecretVault, McpServerSecrets};
 use mcp::{
-    McpPinPolicy, McpSecretUpdate, McpServerSpec, McpTransportSpec, parse_import_manifest,
-    validate_server_spec,
+    InMemoryMcpHostPort, McpPinPolicy, McpSecretUpdate, McpServerSpec, McpTransportSpec,
+    parse_import_manifest, validate_server_spec,
 };
+use proto::SourceId;
 use proto::capability::{CapabilityExposure, is_valid_capability_name};
 use rmcp::transport::auth::{CredentialStore as _, OAuthTokenResponse, StoredCredentials};
 use serde_json::{Map, Value, json};
-use tempfile::tempdir;
 use tokio::sync::mpsc;
 
 type TestResult = Result<(), Box<dyn Error>>;
+
+#[test]
+fn extension_manifest_declares_minimal_permissions() -> TestResult {
+    let manifest = host::extension::parse_extension_manifest(include_str!("../extension.toml"))?;
+    assert_eq!(manifest.extension.id, "mcp");
+    assert_eq!(manifest.runtime.command, "bin/oms-ext-mcp");
+    assert_eq!(manifest.runtime.cli_command.as_deref(), Some("bin/om-mcp"));
+    assert!(manifest.runtime.pass_env.is_empty());
+
+    let perms = manifest.to_permissions();
+    assert!(perms.upcalls.capability);
+    assert!(perms.upcalls.control);
+    assert!(!perms.upcalls.hook);
+    assert!(!perms.upcalls.observe);
+    assert_eq!(perms.control_namespaces, vec!["mcp".to_owned()]);
+    assert!(perms.syscalls.storage);
+    assert!(perms.syscalls.secrets);
+    assert!(!perms.syscalls.timeline);
+    assert!(!perms.syscalls.prompt);
+    assert!(!perms.syscalls.inference);
+    Ok(())
+}
 
 #[test]
 fn sanitize_tool_name_handles_punctuation_length_and_collisions() {
@@ -43,7 +66,6 @@ fn sanitize_tool_name_handles_punctuation_length_and_collisions() {
     assert!(is_valid_capability_name(&long_a));
     assert!(is_valid_capability_name(&long_b));
 
-    // Distinct raw names that normalize to the same short stem still produce unique names.
     let c1 = sanitize_mcp_tool_name("git/status", &mut used);
     let c2 = sanitize_mcp_tool_name("git:status", &mut used);
     assert_ne!(c1, c2);
@@ -96,7 +118,6 @@ fn schema_normalizer_inlines_defs_breaks_cycles_and_strips_strict_keywords() {
     assert_eq!(filter["type"], "object");
     assert_eq!(filter["properties"]["field"]["enum"], json!(["status"]));
     assert_eq!(filter["properties"]["values"]["items"]["type"], "string");
-    // Recursive `$ref` terminates safely as generic object instead of overflowing stack.
     assert_eq!(filter["properties"]["next"]["type"], "object");
 }
 
@@ -163,7 +184,7 @@ fn import_manifest_parses_standard_mcp_servers_and_splits_secrets() -> TestResul
             );
             assert!(
                 !env.contains_key("GITHUB_TOKEN"),
-                "inline secret token must be routed into 0600 vault, not StateStore spec"
+                "inline secret token must be routed into host SecretStore, not StateStore spec"
             );
         }
         McpTransportSpec::Http { .. } => return Err("expected stdio".into()),
@@ -235,12 +256,12 @@ fn spec_validation_rejects_reserved_names_and_bad_headers() {
 }
 
 #[tokio::test]
-async fn vault_enforces_0600_redaction_single_flight_refresh_and_invalid_grant_purge() -> TestResult
-{
-    let dir = tempdir()?;
-    let vault = Arc::new(McpSecretVault::new(dir.path().join("mcp"))?);
+async fn vault_enforces_host_secret_redaction_single_flight_refresh_and_invalid_grant_purge()
+-> TestResult {
+    let host = Arc::new(InMemoryMcpHostPort::new(SourceId::new("ext:mcp")?));
+    let vault = Arc::new(McpSecretVault::new(Arc::clone(&host) as _));
 
-    // 1. Secret persistence & Debug redaction.
+    // 1. Secret persistence via McpHostPort & Debug redaction.
     let update = McpSecretUpdate {
         secret_env: Some(BTreeMap::from([(
             "API_KEY".to_owned(),
@@ -252,22 +273,13 @@ async fn vault_enforces_0600_redaction_single_flight_refresh_and_invalid_grant_p
         )])),
         oauth_client_secret: Some(Some("cs_secret_value".to_owned())),
     };
-    let saved = vault.apply_secret_update("demo", &update)?;
+    let saved = vault.apply_secret_update("demo", &update).await?;
     let dbg_str = format!("{saved:?}");
     assert!(!dbg_str.contains("sk_super_secret"));
     assert!(!dbg_str.contains("top_secret"));
     assert!(!dbg_str.contains("cs_secret_value"));
     assert_eq!(saved.secret_env_keys(), vec!["API_KEY".to_owned()]);
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mode = std::fs::metadata(dir.path().join("mcp/secrets/demo.json"))?
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600);
-    }
+    assert_eq!(host.secret_count(), 1);
 
     // 2. Placeholder expansion via McpEnvSnapshot.
     let snap = McpEnvSnapshot::new(
@@ -290,7 +302,7 @@ async fn vault_enforces_0600_redaction_single_flight_refresh_and_invalid_grant_p
 
     let in_flight = Arc::new(AtomicUsize::new(0));
     let max_seen = Arc::new(AtomicUsize::new(0));
-    let run_one = |store: mcp::vault::McpFileCredentialStore,
+    let run_one = |store: McpHostCredentialStore,
                    in_flight: Arc<AtomicUsize>,
                    max_seen: Arc<AtomicUsize>| async move {
         let _guard = store.acquire_refresh_guard().await?;
@@ -333,14 +345,87 @@ async fn vault_enforces_0600_redaction_single_flight_refresh_and_invalid_grant_p
         None,
     );
     store_a.save(creds.clone()).await?;
-    assert!(vault.has_oauth_tokens("demo"));
+    assert!(vault.has_oauth_tokens("demo").await);
 
     store_a.on_refresh_token_rejected(&creds).await?;
-    assert!(!vault.has_oauth_tokens("demo"));
+    assert!(!vault.has_oauth_tokens("demo").await);
     assert_eq!(ig_rx.try_recv().ok().as_deref(), Some("demo"));
 
-    // Saving empty secrets removes the file cleanly.
-    vault.save_secrets("demo", &McpServerSecrets::default())?;
-    assert!(!dir.path().join("mcp/secrets/demo.json").exists());
+    // Saving empty secrets removes the key cleanly from host SecretStore.
+    vault
+        .save_secrets("demo", &McpServerSecrets::default())
+        .await?;
+    assert_eq!(host.secret_count(), 0);
+    Ok(())
+}
+
+#[cfg(feature = "client")]
+#[test]
+fn om_mcp_cli_parses_flags_and_redacts_secrets_in_debug() -> TestResult {
+    use clap::Parser as _;
+    use mcp::cli::{McpCli, McpCommand};
+
+    let mcp_add = McpCli::try_parse_from([
+        "om-mcp",
+        "--endpoint",
+        "http://127.0.0.1:8080",
+        "--token",
+        "tok_super_secret_cli",
+        "add",
+        "notion",
+        "--url",
+        "https://mcp.notion.com/mcp",
+        "--secret-header",
+        "Authorization: Bearer super_secret_hdr_val",
+        "--oauth-client-id",
+        "cid_1",
+        "--oauth-client-secret",
+        "cs_super_secret_val",
+        "--pin-policy",
+        "strict",
+    ])?;
+    let dbg = format!("{mcp_add:?}");
+    assert!(!dbg.contains("tok_super_secret_cli"));
+    assert!(!dbg.contains("super_secret_hdr_val"));
+    assert!(!dbg.contains("cs_super_secret_val"));
+    assert!(dbg.contains("[REDACTED]"));
+
+    assert!(
+        McpCli::try_parse_from([
+            "om-mcp",
+            "add",
+            "both",
+            "--url",
+            "https://example.com/mcp",
+            "--command",
+            "npx",
+        ])
+        .is_err()
+    );
+    let _ = McpCli::try_parse_from(["om-mcp", "auth", "notion", "--manual", "--no-browser"])?;
+    let _ = McpCli::try_parse_from(["om-mcp", "pin-accept", "notion"])?;
+    let _ = McpCli::try_parse_from(["om-mcp", "logout", "notion"])?;
+
+    let stdio_hyphen = McpCli::try_parse_from([
+        "om-mcp",
+        "add",
+        "everything",
+        "--command",
+        "npx",
+        "--arg",
+        "-y",
+        "--arg",
+        "--stdio",
+        "--",
+        "@modelcontextprotocol/server-everything",
+        "--port",
+        "0",
+    ])?;
+    assert!(matches!(
+        stdio_hyphen.command,
+        McpCommand::Add(ref a)
+            if a.args == vec!["-y", "--stdio"]
+                && a.trailing_args == vec!["@modelcontextprotocol/server-everything", "--port", "0"]
+    ));
     Ok(())
 }

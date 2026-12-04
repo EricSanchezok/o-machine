@@ -7,7 +7,7 @@ This document defines O-Machine's phased engineering milestones from `v0.x` agil
 ### Stage 1 — Core Loop (`v0.x`, active)
 Schema and configuration contracts may evolve freely before `v1.0` while prioritizing the end-to-end personal AI agent loop:
 
-- **Completed foundation**: Pure Rust microkernel (`proto`, `kernel`), multi-vendor LLM routing (`oracle`), three-plane HTTP/WS gateway (`gateway`), KERI cryptographic identity & QR device pairing (`oms` + `om`), durable SWMR SQLite + local FS CAS (`sqlite + fs`), exclusive `oms.lock`, the four-layer migration architecture, and the hot-reloadable first-party MCP `2025-11-25`/`2026` adapter (`extensions/mcp` with `stdio`, Streamable HTTP, headless OAuth 2.1, `0600` vault, and `om mcp` CLI).
+- **Completed foundation**: Pure Rust microkernel (`proto`, `kernel`), multi-vendor LLM routing (`oracle`), three-plane HTTP/WS gateway (`gateway` with unified `ExtensionPlane` `/v1/extension` and `4 Upcalls × 5 Syscalls` contract), KERI cryptographic identity & QR device pairing (`oms` + `om`), durable SWMR SQLite + local FS CAS + `0600 FsSecretStore` (`sqlite + fs`), exclusive `oms.lock`, the four-layer migration architecture, `oms` `ExtensionHost` + `om ext` / `om-<name>` external subcommand dispatch, and the first standalone hot-pluggable MCP `2025-11-25`/`2026` adapter extension (`extensions/mcp`: `extension.toml` + `oms-ext-mcp` + `om-mcp` with zero compile-time coupling to `oms`/`om`).
 - **Next core loop focus**:
   - Capability & tool execution loop (cloud `workspace/` tools, remote `omn` device nodes, explicit approval guardrails).
   - Long-horizon memory & context hooks (`extensions/memory`, `extensions/scheduler`).
@@ -18,7 +18,7 @@ Schema and configuration contracts may evolve freely before `v1.0` while priorit
 Before cutting `v1.0.0`, freeze all persistent contracts and verify zero-loss upgrades:
 
 1. **Freeze `0001_initial.sql` as immutable `v1.0` baseline** and commit golden database fixtures (`crates/storage/tests/fixtures/db/v0001.db`) tested continuously in CI on every subsequent schema version.
-2. **Lock host directory contracts** (`~/.o-machine-server/{config.toml,secrets.env,identity/,data/,mcp/,backups/,logs/,workspace/}` and `~/.o-machine/{machines.toml,tokens/}`).
+2. **Lock host directory contracts** (`~/.o-machine-server/{config.toml,secrets.env,identity/,data/,secrets/,extensions/,backups/,logs/,workspace/}` and `~/.o-machine/{machines.toml,tokens/,extensions/}`).
 3. **Evaluate telemetry retention & cold/hot separation** (default TTL retention and/or splitting high-volume `telemetry_*` tables into `data/telemetry.db` so long-running telemetry never bloats core event upgrades).
 4. **Ship distribution & service supervision** (GitHub Releases, Homebrew formula, container image, `systemd` / `launchd` units).
 

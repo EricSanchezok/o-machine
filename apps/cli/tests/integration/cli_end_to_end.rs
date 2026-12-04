@@ -404,79 +404,8 @@ async fn cli_closed_loop_pairing_ask_blob_and_control_plane_against_live_server(
     assert!(usage.calls >= 2);
     assert!(usage.input_tokens >= 84);
 
-    // 7. Verify live `om mcp` Control Plane round-trip (add, inspect, import, remove) against ServerDaemon.
-    let manifest_path = cli_dir.0.join("mcp_import.json");
-    fs::write(
-        &manifest_path,
-        r#"{
-            "mcpServers": {
-                "imported_demo": {
-                    "url": "https://example.invalid/mcp",
-                    "headers": { "Authorization": "Bearer import_secret_123" },
-                    "disabled": true
-                }
-            }
-        }"#,
-    )?;
-    let manifest_str = manifest_path.to_string_lossy().to_string();
-    for argv in [
-        vec![
-            "om",
-            "--cli-dir",
-            &cli_dir_str,
-            "mcp",
-            "add",
-            "sample_http",
-            "--url",
-            "https://example.invalid/mcp",
-            "--secret-header",
-            "X-API-Key: sk_live_hidden_999",
-            "--disabled",
-        ],
-        vec!["om", "--cli-dir", &cli_dir_str, "mcp", "list"],
-        vec![
-            "om",
-            "--cli-dir",
-            &cli_dir_str,
-            "mcp",
-            "inspect",
-            "sample_http",
-        ],
-        vec![
-            "om",
-            "--cli-dir",
-            &cli_dir_str,
-            "mcp",
-            "import",
-            &manifest_str,
-        ],
-    ] {
-        dispatch(Cli::try_parse_from(argv)?).await?;
-    }
-    let servers = mcp::McpControlClient::mcp_list(&target.client).await?;
-    assert_eq!(servers.len(), 2);
-    let detail = mcp::McpControlClient::mcp_get(&target.client, "sample_http").await?;
-    assert_eq!(detail.secret_header_keys, vec!["X-API-Key".to_owned()]);
-    assert!(
-        !serde_json::to_string(&detail)?.contains("sk_live_hidden_999"),
-        "mcp.get must never echo secret header values"
-    );
-    for name in ["sample_http", "imported_demo"] {
-        dispatch(Cli::try_parse_from([
-            "om",
-            "--cli-dir",
-            &cli_dir_str,
-            "mcp",
-            "remove",
-            name,
-        ])?)
-        .await?;
-    }
-    assert!(
-        mcp::McpControlClient::mcp_list(&target.client)
-            .await?
-            .is_empty()
-    );
+    // 7. Verify fresh minimal `oms` starts with zero built-in extensions.
+    assert!(target.client.list_extensions().await?.is_empty());
 
     daemon.shutdown().await?;
     Ok(())

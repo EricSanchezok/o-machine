@@ -40,10 +40,6 @@ pub enum ServerError {
     #[error("{0}")]
     Host(#[from] host::HostError),
 
-    /// MCP adapter runtime or secret vault failure.
-    #[error("mcp error: {0}")]
-    Mcp(#[from] mcp::McpError),
-
     /// Invalid CLI argument or runtime invocation.
     #[error("invalid argument: {0}")]
     InvalidArgument(String),

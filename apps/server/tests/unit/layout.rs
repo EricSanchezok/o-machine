@@ -41,12 +41,14 @@ fn server_layout_partitions_directories_and_enforces_0700_permissions() -> TestR
 
     assert!(layout.identity_dir().ends_with("identity"));
     assert!(layout.storage_dir().ends_with("data"));
-    assert!(layout.mcp_dir().ends_with("mcp"));
+    assert!(layout.secrets_dir().ends_with("secrets"));
+    assert!(layout.extensions_dir().ends_with("extensions"));
     assert!(layout.logs_dir().ends_with("logs"));
     assert!(layout.workspace_dir().ends_with("workspace"));
     assert!(layout.identity_dir().is_dir());
     assert!(layout.storage_dir().is_dir());
-    assert!(layout.mcp_dir().is_dir());
+    assert!(layout.secrets_dir().is_dir());
+    assert!(layout.extensions_dir().is_dir());
     assert!(layout.logs_dir().is_dir());
     assert!(layout.workspace_dir().is_dir());
 
@@ -57,7 +59,8 @@ fn server_layout_partitions_directories_and_enforces_0700_permissions() -> TestR
             layout.root_dir(),
             layout.identity_dir(),
             layout.storage_dir(),
-            layout.mcp_dir(),
+            layout.secrets_dir(),
+            layout.extensions_dir(),
             layout.logs_dir(),
             layout.workspace_dir(),
         ] {
@@ -78,8 +81,10 @@ fn workspace_isolation_rejects_root_identity_data_or_logs_overlap() {
         "identity/nested",
         "data",
         "data/sub",
-        "mcp",
-        "mcp/oauth",
+        "secrets",
+        "secrets/mcp",
+        "extensions",
+        "extensions/mcp",
         "logs",
     ] {
         let mut cfg = DaemonConfig::default();

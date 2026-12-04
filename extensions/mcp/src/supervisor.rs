@@ -4,19 +4,19 @@
 
 //! Per-server asynchronous supervisor actor managing `stdio` process-group isolation, Streamable
 //! HTTP + reactive OAuth 2.1 transport, anti-rug-pull manifest pinning, debounced
-//! `tools/list_changed` refreshes, jittered reconnect backoff, and KV-cache anti-flapping.
+//! `tools/list_changed` refreshes, jittered reconnect backoff, KV-cache anti-flapping, and
+//! atomic `CapabilitiesSync` publishing over `WS /v1/extension`.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use http::{HeaderName, HeaderValue};
-use kernel::capability::{Capability, CapabilityGroupMeta, CapabilityRegistry};
-use kernel::store::StateStore;
 use process_wrap::tokio::{CommandWrap, KillOnDrop};
-use proto::capability::{CapabilitySpec, encode_capability_name};
+use proto::SourceId;
+use proto::capability::{CapabilityGroup, CapabilitySpec, encode_remote_capability_name};
 use rand::RngExt as _;
 use rmcp::model::Tool;
 use rmcp::service::{Peer, QuitReason, RoleClient, RunningServiceCancellationToken, serve_client};
@@ -28,17 +28,18 @@ use rmcp::transport::streamable_http_client::{
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::process::{ChildStderr, Command};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::{info, warn};
 
-use crate::bridge::{McpClientHandler, McpLiveSlot, McpToolCapability, ProgressHeartbeats};
+use crate::bridge::{McpClientHandler, McpLiveSlot, McpToolRuntime, ProgressHeartbeats};
 use crate::contract::{
     MAX_CLAIM_BYTES, MAX_INSTRUCTIONS_BYTES, MCP_STATE_PREFIX, McpError, McpPinPolicy,
     McpPinStatus, McpServerDetail, McpServerSpec, McpServerState, McpServerSummary, McpToolSummary,
     McpTransportSpec, Result,
 };
+use crate::host_port::McpHostPort;
 use crate::oauth::{build_auth_manager, restore_stored_oauth_credentials};
 use crate::schema::{
     ToolManifestEntry, compute_group_snapshot_sha256, compute_manifest_sha256,
@@ -59,12 +60,98 @@ const MAX_HTTP_ERROR_BYTES: usize = 64 * 1024;
 const MAX_STDERR_LINES: usize = 32;
 const MAX_STDERR_LINE_BYTES: usize = 256;
 
-/// Persistent record written atomically into `StateStore` at `"mcp:server:<name>"`.
+/// Persistent record written atomically into host `StateStore` at `"ext:mcp:server:<name>"`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct StoredServerRecord {
     pub(crate) spec: McpServerSpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) pinned_manifest_sha256: Option<String>,
+}
+
+/// Active mounted tool set for a single MCP server, synchronized atomically via `CapabilitiesSync`.
+pub(crate) struct MountedMcpGroup {
+    pub(crate) group: CapabilityGroup,
+    pub(crate) tools: HashMap<String, Arc<McpToolRuntime>>,
+}
+
+/// Process-local registry aggregating every live MCP server's mounted [`CapabilityGroup`] and
+/// synchronizing the merged list atomically over `WS /v1/extension`.
+#[derive(Default)]
+pub(crate) struct MountedGroupRegistry {
+    groups: RwLock<BTreeMap<String, MountedMcpGroup>>,
+    sync_lock: Mutex<()>,
+}
+
+impl MountedGroupRegistry {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) async fn upsert(
+        &self,
+        server_name: String,
+        mounted: MountedMcpGroup,
+        host: &dyn McpHostPort,
+    ) -> Result<()> {
+        let _sync_guard = self.sync_lock.lock().await;
+        let snapshot = {
+            let mut map = self
+                .groups
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.insert(server_name, mounted);
+            map.values().map(|m| m.group.clone()).collect()
+        };
+        host.sync_capability_groups(snapshot).await
+    }
+
+    pub(crate) async fn remove(&self, server_name: &str, host: &dyn McpHostPort) -> Result<()> {
+        let _sync_guard = self.sync_lock.lock().await;
+        let snapshot = {
+            let mut map = self
+                .groups
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if map.remove(server_name).is_none() {
+                return Ok(());
+            }
+            map.values().map(|m| m.group.clone()).collect()
+        };
+        host.sync_capability_groups(snapshot).await
+    }
+
+    pub(crate) async fn clear_all(&self, host: &dyn McpHostPort) {
+        let _sync_guard = self.sync_lock.lock().await;
+        {
+            let mut map = self
+                .groups
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if map.is_empty() {
+                return;
+            }
+            map.clear();
+        }
+        let _ = host.sync_capability_groups(Vec::new()).await;
+    }
+
+    pub(crate) fn all_capability_groups(&self) -> Vec<CapabilityGroup> {
+        self.groups
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .map(|m| m.group.clone())
+            .collect()
+    }
+
+    pub(crate) fn lookup_tool(&self, group: &str, name: &str) -> Option<Arc<McpToolRuntime>> {
+        self.groups
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(group)
+            .and_then(|g| g.tools.get(name))
+            .cloned()
+    }
 }
 
 /// Shared point-in-time operational snapshot updated by the supervisor and read lock-free by RPCs.
@@ -189,8 +276,8 @@ pub(crate) struct ServerHandle {
 }
 
 pub(crate) struct SupervisorDeps {
-    pub(crate) registry: Arc<CapabilityRegistry>,
-    pub(crate) state: Arc<dyn StateStore>,
+    pub(crate) host: Arc<dyn McpHostPort>,
+    pub(crate) mounted: Arc<MountedGroupRegistry>,
     pub(crate) vault: Arc<McpSecretVault>,
     pub(crate) env: Arc<McpEnvSnapshot>,
     pub(crate) workspace_dir: PathBuf,
@@ -268,7 +355,7 @@ impl ServerActor {
             self.set_state(McpServerState::Disabled, None);
         }
         if let Some(ack) = initial_ack {
-            let _ = ack.send(self.current_summary());
+            let _ = ack.send(self.current_summary().await);
         }
 
         let mut debounce_deadline: Option<Instant> = None;
@@ -315,7 +402,7 @@ impl ServerActor {
                     }
                 }, if has_active => {
                     if let Some(exit_res) = res {
-                        self.handle_unexpected_exit(&exit_res, &mut retry_at, &mut debounce_deadline);
+                        self.handle_unexpected_exit(&exit_res, &mut retry_at, &mut debounce_deadline).await;
                     }
                 }
 
@@ -381,7 +468,7 @@ impl ServerActor {
                     .spec = self.spec.clone();
                 self.reset_and_reconnect(retry_at, debounce_deadline).await;
                 if let Some(tx) = ack {
-                    let _ = tx.send(self.current_summary());
+                    let _ = tx.send(self.current_summary().await);
                 }
                 false
             }
@@ -394,14 +481,14 @@ impl ServerActor {
                     .enabled = enabled;
                 let _ = self.persist_record().await;
                 self.reset_and_reconnect(retry_at, debounce_deadline).await;
-                let _ = ack.send(self.current_summary());
+                let _ = ack.send(self.current_summary().await);
                 false
             }
             SupervisorCommand::Reconnect { ack } => {
                 if self.spec.enabled {
                     self.reset_and_reconnect(retry_at, debounce_deadline).await;
                 }
-                let _ = ack.send(self.current_summary());
+                let _ = ack.send(self.current_summary().await);
                 false
             }
             SupervisorCommand::AcceptPin { ack } => {
@@ -416,7 +503,7 @@ impl ServerActor {
                 if self.spec.enabled {
                     self.reset_and_reconnect(retry_at, debounce_deadline).await;
                 }
-                let _ = ack.send(self.current_summary());
+                let _ = ack.send(self.current_summary().await);
                 false
             }
             SupervisorCommand::AuthRevoked { ack } => {
@@ -439,7 +526,7 @@ impl ServerActor {
         }
     }
 
-    fn handle_unexpected_exit(
+    async fn handle_unexpected_exit(
         &mut self,
         exit_res: &std::result::Result<
             std::result::Result<QuitReason, tokio::task::JoinError>,
@@ -463,7 +550,7 @@ impl ServerActor {
             self.consecutive_failures = 0;
         }
         let reason = format!("MCP session closed ({exit_res:?})");
-        *retry_at = Some(self.record_connect_failure(&reason));
+        *retry_at = Some(self.record_connect_failure(&reason).await);
     }
 
     async fn attempt_connect(&mut self) -> Option<Instant> {
@@ -483,7 +570,7 @@ impl ServerActor {
         let (peer, cancel_token, exit_task) = match connect_result {
             Ok(session) => session,
             Err(ConnectOutcome::NeedsAuth { challenge, message }) => {
-                self.unregister_group();
+                self.unregister_group().await;
                 {
                     let mut snap = self
                         .snapshot
@@ -498,7 +585,7 @@ impl ServerActor {
                 return None;
             }
             Err(ConnectOutcome::Transient(message)) => {
-                return Some(self.record_connect_failure(&message));
+                return Some(self.record_connect_failure(&message).await);
             }
         };
 
@@ -514,7 +601,7 @@ impl ServerActor {
         if let Err(err) = self.sync_tools_from_active().await {
             warn!(server = %self.name, error = %err, "initial tools/list failed after connect");
             self.disconnect_active(false).await;
-            return Some(self.record_connect_failure(&err.to_string()));
+            return Some(self.record_connect_failure(&err.to_string()).await);
         }
 
         self.consecutive_failures = 0;
@@ -548,6 +635,7 @@ impl ServerActor {
             .deps
             .vault
             .load_secrets(&self.name)
+            .await
             .map_err(|e| ConnectOutcome::Transient(e.to_string()))?;
 
         let mut cmd = Command::new(command);
@@ -642,6 +730,7 @@ impl ServerActor {
             .deps
             .vault
             .load_secrets(&self.name)
+            .await
             .map_err(|e| ConnectOutcome::Transient(e.to_string()))?;
 
         let custom_headers =
@@ -740,7 +829,7 @@ impl ServerActor {
             .map_err(|err| McpError::Transport(format!("tools/list failed: {err}")))?;
 
         let (server_info_label, server_desc, server_instructions) = extract_peer_metadata(&peer);
-        let prepared = build_tool_bundle(&self.spec, &raw_tools);
+        let prepared = build_tool_bundle(self.deps.host.source_id(), &self.spec, &raw_tools);
         let manifest_sha = compute_manifest_sha256(&prepared.manifest_entries);
         let pin_outcome = self.evaluate_manifest_pin(&manifest_sha).await;
 
@@ -762,37 +851,42 @@ impl ServerActor {
                     &manifest_sha,
                 );
                 if self.last_group_hash.as_deref() != Some(group_hash.as_str()) {
-                    let entries = build_capability_entries(
+                    let tools = build_tool_runtimes(
                         &self.name,
                         &prepared.specs,
                         &self.live_slot,
                         &self.progress,
                         self.spec.request_timeout_secs.map(Duration::from_secs),
                     );
-                    let meta = CapabilityGroupMeta {
+                    let entries: Vec<CapabilitySpec> =
+                        prepared.specs.iter().map(|(_, s)| s.clone()).collect();
+                    let group = CapabilityGroup {
                         name: self.name.clone(),
                         exposure: self.spec.exposure,
                         claim: effective_claim,
                         instructions: effective_instructions,
+                        entries,
                     };
                     self.deps
-                        .registry
-                        .register_group(meta, entries)
-                        .map_err(|err| {
-                            McpError::Transport(format!("register_group failed: {err}"))
-                        })?;
+                        .mounted
+                        .upsert(
+                            self.name.clone(),
+                            MountedMcpGroup { group, tools },
+                            self.deps.host.as_ref(),
+                        )
+                        .await?;
                     self.last_group_hash = Some(group_hash);
                     info!(
                         server = %self.name,
                         tools = prepared.summaries.len(),
                         manifest = %&manifest_sha[..12.min(manifest_sha.len())],
-                        "mounted MCP capability group"
+                        "mounted MCP capability group via ExtensionPlane"
                     );
                 }
                 (McpServerState::Ready, status, warn_msg)
             }
             PinEvaluation::Block(msg) => {
-                self.unregister_group();
+                self.unregister_group().await;
                 (
                     McpServerState::PinMismatch,
                     McpPinStatus::DriftBlocked,
@@ -881,7 +975,7 @@ impl ServerActor {
                 .clone_from(&self.pinned_manifest_sha256);
             snap.pin_status = McpPinStatus::Pinned;
         }
-        Ok(self.current_summary())
+        Ok(self.current_summary().await)
     }
 
     async fn persist_record(&self) -> Result<()> {
@@ -889,15 +983,13 @@ impl ServerActor {
             spec: self.spec.clone(),
             pinned_manifest_sha256: self.pinned_manifest_sha256.clone(),
         };
+        let encoded = serde_json::to_value(&record)
+            .map_err(|err| McpError::Transport(format!("serialize MCP record failed: {err}")))?;
         let key = format!("{MCP_STATE_PREFIX}{}", self.name);
-        self.deps
-            .state
-            .set_typed(&key, &record)
-            .await
-            .map_err(|err| McpError::Transport(format!("failed to persist MCP record: {err}")))
+        self.deps.host.state_set(&key, encoded).await
     }
 
-    fn record_connect_failure(&mut self, reason: &str) -> Instant {
+    async fn record_connect_failure(&mut self, reason: &str) -> Instant {
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         let delay = compute_jittered_backoff(self.consecutive_failures);
         if self.consecutive_failures >= CIRCUIT_BREAKER_THRESHOLD {
@@ -907,7 +999,7 @@ impl ServerActor {
                 error = %reason,
                 "MCP circuit breaker tripped; unregistering capability group"
             );
-            self.unregister_group();
+            self.unregister_group().await;
             self.set_state(McpServerState::CircuitOpen, Some(reason.to_owned()));
             Instant::now() + Duration::from_millis(MAX_BACKOFF_MS)
         } else {
@@ -934,12 +1026,16 @@ impl ServerActor {
             handle.abort();
         }
         if unregister {
-            self.unregister_group();
+            self.unregister_group().await;
         }
     }
 
-    fn unregister_group(&mut self) {
-        let _ = self.deps.registry.unregister_group(&self.name);
+    async fn unregister_group(&mut self) {
+        let _ = self
+            .deps
+            .mounted
+            .remove(&self.name, self.deps.host.as_ref())
+            .await;
         self.last_group_hash = None;
         self.snapshot
             .write()
@@ -957,8 +1053,8 @@ impl ServerActor {
         snap.last_error = last_error;
     }
 
-    fn current_summary(&self) -> McpServerSummary {
-        let has_oauth = self.deps.vault.has_oauth_tokens(&self.name);
+    async fn current_summary(&self) -> McpServerSummary {
+        let has_oauth = self.deps.vault.has_oauth_tokens(&self.name).await;
         self.snapshot
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1010,7 +1106,11 @@ fn extract_peer_metadata(
     (label, desc, instructions)
 }
 
-fn build_tool_bundle(spec: &McpServerSpec, raw_tools: &[Tool]) -> PreparedToolBundle {
+fn build_tool_bundle(
+    source_id: &SourceId,
+    spec: &McpServerSpec,
+    raw_tools: &[Tool],
+) -> PreparedToolBundle {
     let allow_set: HashSet<&str> = spec.allow_tools.iter().map(String::as_str).collect();
     let deny_set: HashSet<&str> = spec.deny_tools.iter().map(String::as_str).collect();
 
@@ -1046,7 +1146,7 @@ fn build_tool_bundle(spec: &McpServerSpec, raw_tools: &[Tool]) -> PreparedToolBu
             format!("[mcp: {raw_name}] {raw_desc}")
         };
         let params_schema = normalize_mcp_input_schema(&tool.input_schema);
-        let encoded_name = encode_capability_name(&spec.name, &cap_name);
+        let encoded_name = encode_remote_capability_name(source_id, &spec.name, &cap_name);
 
         let cap_spec = CapabilitySpec {
             name: cap_name.clone(),
@@ -1077,24 +1177,25 @@ fn build_tool_bundle(spec: &McpServerSpec, raw_tools: &[Tool]) -> PreparedToolBu
     }
 }
 
-fn build_capability_entries(
+fn build_tool_runtimes(
     server_name: &str,
     specs: &[(String, CapabilitySpec)],
     live_slot: &Arc<McpLiveSlot>,
     progress: &Arc<ProgressHeartbeats>,
     request_timeout: Option<Duration>,
-) -> Vec<Arc<dyn Capability>> {
+) -> HashMap<String, Arc<McpToolRuntime>> {
     specs
         .iter()
         .map(|(raw_name, cap_spec)| {
-            Arc::new(McpToolCapability::new(
+            let runtime = Arc::new(McpToolRuntime::new(
                 cap_spec.clone(),
                 raw_name.clone(),
                 server_name.to_owned(),
                 Arc::clone(live_slot),
                 Arc::clone(progress),
                 request_timeout,
-            )) as Arc<dyn Capability>
+            ));
+            (runtime.spec().name.clone(), runtime)
         })
         .collect()
 }
@@ -1150,8 +1251,8 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> String {
 
 fn build_http_headers(
     server_name: &str,
-    plain: &std::collections::BTreeMap<String, String>,
-    secret: &std::collections::BTreeMap<String, String>,
+    plain: &BTreeMap<String, String>,
+    secret: &BTreeMap<String, String>,
     env: &McpEnvSnapshot,
 ) -> Result<HashMap<HeaderName, HeaderValue>> {
     let mut out = HashMap::with_capacity(plain.len() + secret.len());
