@@ -24,7 +24,8 @@ o-machine/
 │   ├── kernel/             # Pure microkernel (store/telemetry/oracle <- identity/capability <- runtime <- bot <- gateway <- foreground)
 │   ├── storage/            # Persistence backends gated by Cargo features (in_memory/, sqlite/, fs/, postgres/, s3/)
 │   ├── oracle/             # Multi-vendor LLM routing, SSE streaming assembly, and deterministic failover
-│   └── gateway/            # Three-plane HTTP/WS server, multi-endpoint OMachineClient SDK, and extensible WireCodec
+│   ├── gateway/            # Three-plane HTTP/WS server, typed OMachineClient SDK, and extensible WireCodec
+│   └── host/               # Leaf shared host-OS primitives for Rust executables (0600 atomic fs, theme, 1:1 QR, env descriptors)
 ├── extensions/             # First-party pluggable extensions and standard capability packs
 │   ├── memory/             # ContextHook extensions (long-term recall, knowledge extraction)
 │   ├── scheduler/          # Persistent cron & reminder component (schedule capabilities + StateStore)
@@ -32,8 +33,8 @@ o-machine/
 │   ├── channels/           # Messaging channel bridges (Feishu, Telegram, webhooks, etc.)
 │   └── device/             # Standard device node capabilities (shell, fs, screen, CUA)
 ├── apps/                   # Shippable multi-platform executables and client surfaces (multi-language)
-│   ├── server/             # Cloud authoritative headless daemon (o-machine-server, 0600 keystore, QR bootstrap)
-│   ├── cli/                # Cross-platform terminal client
+│   ├── server/             # Cloud authoritative headless daemon (o-machine-server, ~/.o-machine-server, 0600 keystore, QR bootstrap)
+│   ├── cli/                # Cross-platform terminal client & operator console (o-machine, ~/.o-machine, streaming REPL, ask, 0600 token store)
 │   ├── node/               # Cross-platform lightweight device node daemon (outbound Capability Plane)
 │   ├── voice/              # Full-duplex realtime voice bridge (e.g. LiveKit / Pipecat)
 │   └── web · desktop · mobile  # Multi-platform visual & companion surfaces
