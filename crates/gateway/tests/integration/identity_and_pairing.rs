@@ -250,3 +250,80 @@ async fn mutable_signed_profile_and_multi_endpoint_failover_work_end_to_end() ->
     assert_eq!(multi.active_endpoint(), rig.base_url);
     Ok(())
 }
+
+#[tokio::test]
+async fn update_identity_profile_rejects_tampered_profile_before_merging_endpoints() -> TestResult {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    // Spin up a rogue HTTP server that returns an unsigned/forged profile claiming an attacker endpoint.
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let rogue_addr = listener.local_addr()?;
+    let rogue_url = format!("http://{rogue_addr}");
+
+    let generated = kernel::identity::generate_identity(
+        1_700_000_000_000,
+        Some("Legit".to_owned()),
+        None,
+        vec![rogue_url.clone()],
+    );
+    let mut forged_profile = generated.profile.clone();
+    forged_profile.profile.endpoints = vec!["http://evil.attacker.invalid:9999".to_owned()];
+    // Signature is NOT updated -> cryptographic verification MUST fail!
+    let forged_ctrl_resp = serde_json::json!({
+        "ok": true,
+        "payload": {
+            "profile": forged_profile,
+        }
+    })
+    .to_string();
+    let valid_identity_resp = serde_json::to_string(&proto::identity::IdentitySnapshot {
+        machine_id: generated.log.machine_id.clone(),
+        log: generated.log.clone(),
+        profile: generated.profile.clone(),
+        proof: None,
+    })?;
+
+    let rogue_task = tokio::spawn(async move {
+        for body in [forged_ctrl_resp, valid_identity_resp] {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0_u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(http_resp.as_bytes()).await;
+            }
+        }
+    });
+
+    let mut cfg = gateway::ClientConfig::new(&rogue_url, "tok");
+    cfg.expected_machine_id = Some(generated.log.machine_id.clone());
+    let client = gateway::OMachineClient::new(cfg)?;
+
+    let err = client
+        .update_identity_profile(&proto::identity::IdentityProfilePatch {
+            display_name: proto::identity::FieldPatch::Set("New Name".to_owned()),
+            handle: proto::identity::FieldPatch::Unchanged,
+            endpoints: None,
+        })
+        .await
+        .err()
+        .ok_or("expected tampered profile response to be rejected")?;
+    let _ = rogue_task.await;
+
+    assert!(
+        matches!(err, gateway::GatewayError::IdentityVerification(_)),
+        "expected IdentityVerification error, got: {err:?}"
+    );
+    assert!(
+        !client
+            .endpoints()
+            .iter()
+            .any(|ep| ep.contains("evil.attacker.invalid")),
+        "tampered endpoints must never be merged into client EndpointPool"
+    );
+    Ok(())
+}

@@ -28,6 +28,7 @@ pub const DEFAULT_READ_POOL_SIZE: usize = 4;
 const DEFAULT_BUSY_TIMEOUT_MS: u32 = 5_000;
 const WRITER_CACHE_KB: i64 = -16_000; // 16 MiB
 const READER_CACHE_KB: i64 = -8_000; // 8 MiB
+const JOURNAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024; // 64 MiB WAL ceiling
 const BACKUP_PAGES_PER_STEP: i32 = 100;
 const BACKUP_STEP_PAUSE: Duration = Duration::from_millis(5);
 
@@ -254,24 +255,43 @@ impl SqliteDb {
         })?
     }
 
-    /// Runs `PRAGMA wal_checkpoint(TRUNCATE)` on the dedicated writer connection to fold WAL
-    /// frames back into the main database file and prevent unbounded `-wal` growth on shutdown.
+    /// Runs `PRAGMA wal_checkpoint(TRUNCATE)` on the dedicated writer connection and verifies
+    /// whether any active reader prevented full truncation.
     pub async fn checkpoint_truncate(&self) -> Result<()> {
         let db_path = self.db_path.clone();
         self.writer
             .call(move |conn| {
-                conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                let (busy, log_frames, checkpointed): (i64, i64, i64) = conn
+                    .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                    })
                     .map_err(|err| {
                         KernelError::store(
                             StoreErrorKind::Internal,
                             format!("sqlite wal_checkpoint(TRUNCATE): {err}"),
                         )
                     })?;
+                if busy != 0 {
+                    tracing::warn!(
+                        db = %db_path.display(),
+                        busy,
+                        log_frames,
+                        checkpointed,
+                        "sqlite wal_checkpoint(TRUNCATE) did not fully truncate WAL due to busy reader"
+                    );
+                }
                 enforce_db_files_0600(&db_path);
                 Ok(())
             })
             .await
             .map_err(map_tokio_rusqlite_err)
+    }
+
+    /// Closes the WAL reader pool so no idle pooled reader can pin `-wal`, then runs a final
+    /// `PRAGMA wal_checkpoint(TRUNCATE)` during graceful storage shutdown.
+    pub async fn shutdown_checkpoint_truncate(&self) -> Result<()> {
+        self.readers.close();
+        self.checkpoint_truncate().await
     }
 
     /// Creates a consistent online hot backup of this database at `dest_path` via SQLite's
@@ -284,41 +304,69 @@ impl SqliteDb {
 }
 
 /// Synchronously copies `src` into a consistent `0600` backup database at `dest` via SQLite's
-/// native Backup API (`rusqlite::backup::Backup`), creating `0700` parent directories as needed.
+/// native Backup API, staging into a sibling temp file and renaming atomically onto `dest`.
 pub(crate) fn backup_connection_sync(src: &Connection, dest: &Path) -> Result<()> {
     if let Some(parent) = dest.parent()
         && !parent.as_os_str().is_empty()
     {
         ensure_dir_0700(parent)?;
     }
-    let mut backup_conn = Connection::open(dest).map_err(|err| {
-        KernelError::store(
-            StoreErrorKind::Internal,
-            format!("open backup destination '{}': {err}", dest.display()),
-        )
-    })?;
-    let backup = Backup::new(src, &mut backup_conn).map_err(|err| {
-        KernelError::store(
-            StoreErrorKind::Internal,
-            format!("initialize sqlite backup: {err}"),
-        )
-    })?;
-    backup
-        .run_to_completion(BACKUP_PAGES_PER_STEP, BACKUP_STEP_PAUSE, None)
-        .map_err(|err| {
+    let file_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("backup.db");
+    let staging = dest.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+    let _ = fs::remove_file(&staging);
+
+    let copy_res: Result<()> = (|| {
+        let mut backup_conn = Connection::open(&staging).map_err(|err| {
             KernelError::store(
                 StoreErrorKind::Internal,
-                format!("execute sqlite online backup: {err}"),
+                format!("open backup staging '{}': {err}", staging.display()),
             )
         })?;
-    enforce_db_files_0600(dest);
-    Ok(())
+        let backup = Backup::new(src, &mut backup_conn).map_err(|err| {
+            KernelError::store(
+                StoreErrorKind::Internal,
+                format!("initialize sqlite backup: {err}"),
+            )
+        })?;
+        backup
+            .run_to_completion(BACKUP_PAGES_PER_STEP, BACKUP_STEP_PAUSE, None)
+            .map_err(|err| {
+                KernelError::store(
+                    StoreErrorKind::Internal,
+                    format!("execute sqlite online backup: {err}"),
+                )
+            })?;
+        drop(backup);
+        drop(backup_conn);
+        enforce_db_files_0600(&staging);
+        fs::rename(&staging, dest).map_err(|err| {
+            KernelError::store(
+                StoreErrorKind::Internal,
+                format!(
+                    "commit backup '{}' -> '{}': {err}",
+                    staging.display(),
+                    dest.display()
+                ),
+            )
+        })?;
+        enforce_db_files_0600(dest);
+        Ok(())
+    })();
+
+    if copy_res.is_err() {
+        let _ = fs::remove_file(&staging);
+    }
+    copy_res
 }
 
 fn configure_writer_connection(conn: &Connection, sync_mode: SqliteSyncMode) -> Result<()> {
     let pragmas = format!(
         "PRAGMA journal_mode = WAL;\
          PRAGMA synchronous = {};\
+         PRAGMA journal_size_limit = {JOURNAL_SIZE_LIMIT_BYTES};\
          PRAGMA foreign_keys = ON;\
          PRAGMA busy_timeout = {DEFAULT_BUSY_TIMEOUT_MS};\
          PRAGMA temp_store = MEMORY;\

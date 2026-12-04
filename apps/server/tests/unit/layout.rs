@@ -116,13 +116,35 @@ fn resolve_workspace_path_confines_normal_paths_and_blocks_escapes() -> TestResu
         Err(ServerError::Validation(_))
     ));
 
-    // Reject symlink escaping outside workspace_dir on Unix.
+    // Reject symlink escaping outside workspace_dir on Unix (both live and dangling symlinks).
     #[cfg(unix)]
     {
         let link = layout.workspace_dir().join("escape");
         std::os::unix::fs::symlink(layout.identity_dir(), &link)?;
         assert!(matches!(
             layout.resolve_workspace_path(Path::new("escape/signing.key")),
+            Err(ServerError::Validation(_))
+        ));
+
+        let dangling_rel = layout.workspace_dir().join("dangling_rel");
+        std::os::unix::fs::symlink("../identity/new_key.pem", &dangling_rel)?;
+        assert!(matches!(
+            layout.resolve_workspace_path(Path::new("dangling_rel")),
+            Err(ServerError::Validation(_))
+        ));
+
+        let dangling_abs = layout.workspace_dir().join("dangling_abs");
+        std::os::unix::fs::symlink("/etc/omachine_nonexistent_target", &dangling_abs)?;
+        assert!(matches!(
+            layout.resolve_workspace_path(Path::new("dangling_abs")),
+            Err(ServerError::Validation(_))
+        ));
+
+        // Chained dangling symlink through an escaping intermediate symlink must also be rejected.
+        let chain_link = layout.workspace_dir().join("chain_to_escape");
+        std::os::unix::fs::symlink("escape/nonexistent_child", &chain_link)?;
+        assert!(matches!(
+            layout.resolve_workspace_path(Path::new("chain_to_escape")),
             Err(ServerError::Validation(_))
         ));
     }

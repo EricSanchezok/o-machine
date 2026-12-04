@@ -5,7 +5,7 @@
 //! Control Plane JSON RPC endpoint (`POST /v1/control`) and unauthenticated health probe (`GET /healthz`).
 
 use axum::Json;
-use axum::body::Bytes;
+use axum::body::Body;
 use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
@@ -13,7 +13,7 @@ use proto::wire::ControlRequest;
 use serde_json::json;
 
 use super::ServerState;
-use super::auth::{error_response, extract_http_bearer, map_kernel_error};
+use super::auth::{error_response, extract_http_bearer, map_kernel_error, read_bounded_body};
 use crate::error::GatewayError;
 
 pub(super) async fn handle_healthz(State(state): State<ServerState>) -> impl IntoResponse {
@@ -32,7 +32,7 @@ pub(super) async fn handle_healthz(State(state): State<ServerState>) -> impl Int
 pub(super) async fn handle_control(
     State(state): State<ServerState>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
     let token = match extract_http_bearer(&headers) {
         Ok(token) => token,
@@ -48,11 +48,10 @@ pub(super) async fn handle_control(
             policy.source_id
         )));
     }
-    if body.len() > state.config.max_control_body_bytes {
-        return error_response(&GatewayError::PayloadTooLarge {
-            max_bytes: state.config.max_control_body_bytes,
-        });
-    }
+    let body = match read_bounded_body(&headers, body, state.config.max_control_body_bytes).await {
+        Ok(bytes) => bytes,
+        Err(err) => return error_response(&err),
+    };
 
     let req: ControlRequest = match serde_json::from_slice(&body) {
         Ok(req) => req,

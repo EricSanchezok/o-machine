@@ -7,6 +7,7 @@
 //! (`cli::wizard`).
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use clap::{Args, ValueEnum};
@@ -15,6 +16,7 @@ use host::theme::{render_kv_table, success_badge};
 use kernel::SystemClock;
 use kernel::identity::RecoveryKey;
 use proto::MachineId;
+use zeroize::Zeroize as _;
 
 use crate::cli::ui::{is_interactive_tty, print_recovery_key_banner};
 use crate::cli::wizard::run_interactive_init;
@@ -136,7 +138,9 @@ impl InitArgs {
 
 /// Pure, UI-agnostic initialization parameters shared by both non-interactive flags and the
 /// interactive streaming wizard.
-#[derive(Debug, Clone)]
+///
+/// Implements custom [`fmt::Debug`] so secret values in `secret_entries` are never logged.
+#[derive(Clone)]
 pub struct InitParams {
     /// Host root directory (`~/.o-machine-server` or `--data-dir`).
     pub data_dir: PathBuf,
@@ -152,6 +156,23 @@ pub struct InitParams {
     pub secret_entries: BTreeMap<String, String>,
     /// Overwrite existing keystore and `config.toml` when `true`.
     pub force: bool,
+}
+
+impl fmt::Debug for InitParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InitParams")
+            .field("data_dir", &self.data_dir)
+            .field("config_path", &self.config_path)
+            .field("config", &self.config)
+            .field("display_name", &self.display_name)
+            .field("handle", &self.handle)
+            .field(
+                "secret_keys",
+                &self.secret_entries.keys().collect::<Vec<_>>(),
+            )
+            .field("force", &self.force)
+            .finish()
+    }
 }
 
 /// Result returned by [`execute_init`].
@@ -242,15 +263,33 @@ pub fn build_init_config_with_env(
     Ok(cfg)
 }
 
-/// Validates starter config & layout isolation, creates partitioned `0700` directories, initializes
-/// the `0600` `identity/` [`Keystore`], and atomically writes starter `config.toml`.
-pub fn execute_init(params: InitParams, now_ms: i64) -> Result<InitResult> {
+/// Validates starter config & layout isolation, creates partitioned `0700` directories,
+/// atomically writes starter `config.toml` and `0600 secrets.env`, and finally initializes the
+/// `0600` `identity/` [`Keystore`] so a config/secrets write failure never orphans an unseen
+/// one-time [`RecoveryKey`].
+pub fn execute_init(mut params: InitParams, now_ms: i64) -> Result<InitResult> {
     params.config.validate()?;
 
     let layout = ServerLayout::from_config(&params.data_dir, &params.config)?;
+    let keystore = Keystore::from_layout(&layout);
+    if !params.force && keystore.is_initialized() {
+        zeroize_secret_map(&mut params.secret_entries);
+        return Err(ServerError::Keystore(format!(
+            "identity keystore already exists at '{}' (pass --force to re-initialize)",
+            keystore.identity_dir().display()
+        )));
+    }
     layout.ensure_directories(params.config.logging.file.enabled)?;
 
-    let keystore = Keystore::from_layout(&layout);
+    let secrets_path = layout.secrets_env_path();
+    let secrets_res = upsert_secrets_env_atomic(&secrets_path, &params.secret_entries);
+    zeroize_secret_map(&mut params.secret_entries);
+    let secrets_written = secrets_res?;
+
+    let config_written = params
+        .config
+        .write_starter_atomic(&params.config_path, params.force)?;
+
     let (loaded, recovery_key) = keystore.init(
         now_ms,
         params.display_name,
@@ -259,11 +298,6 @@ pub fn execute_init(params: InitParams, now_ms: i64) -> Result<InitResult> {
         params.force,
     )?;
 
-    let config_written = params
-        .config
-        .write_starter_atomic(&params.config_path, params.force)?;
-    let secrets_path = layout.secrets_env_path();
-    let secrets_written = upsert_secrets_env_atomic(&secrets_path, &params.secret_entries)?;
     Ok(InitResult {
         machine_id: loaded.log.machine_id,
         layout,
@@ -273,6 +307,13 @@ pub fn execute_init(params: InitParams, now_ms: i64) -> Result<InitResult> {
         secrets_written,
         recovery_key,
     })
+}
+
+fn zeroize_secret_map(map: &mut BTreeMap<String, String>) {
+    for val in map.values_mut() {
+        val.zeroize();
+    }
+    map.clear();
 }
 
 pub(super) async fn run_init(args: InitArgs) -> Result<()> {

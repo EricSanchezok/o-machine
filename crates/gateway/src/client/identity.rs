@@ -117,7 +117,7 @@ impl OMachineClient {
     /// offline-verifying `MachineId` + Ed25519 challenge signature, and constructing a pinned [`OMachineClient`].
     pub async fn pair(ticket: &PairingTicket, options: PairOptions) -> Result<PairedClient> {
         let connect_timeout = Duration::from_secs(15);
-        let request_timeout = Duration::from_secs(30);
+        let request_timeout = Duration::from_secs(60);
         let pool = Arc::new(EndpointPool::new(
             &ticket.endpoints,
             connect_timeout,
@@ -223,6 +223,13 @@ impl OMachineClient {
         let signed: SignedIdentityProfile = serde_json::from_value(profile_val).map_err(|err| {
             GatewayError::Codec(format!("decode SignedIdentityProfile failed: {err}"))
         })?;
+        // Verify the returned SignedIdentityProfile offline against the verified KERI identity log
+        // before trusting or merging any updated endpoints.
+        let snapshot = self.fetch_identity(false).await?;
+        let verified_log = kernel::identity::verify_identity_log(&snapshot.log)
+            .map_err(|err| GatewayError::IdentityVerification(err.to_string()))?;
+        kernel::identity::verify_signed_profile(&verified_log, &signed)
+            .map_err(|err| GatewayError::IdentityVerification(err.to_string()))?;
         self.endpoints.merge_endpoints(&signed.profile.endpoints);
         Ok(signed)
     }

@@ -48,8 +48,10 @@ pub(crate) fn pending_channel_key(event_id: u64) -> String {
 }
 
 struct DataSessionEntry {
+    token_id: String,
     source: Source,
     tx: mpsc::Sender<DataServerFrame>,
+    revoked: CancelToken,
 }
 
 #[derive(Default)]
@@ -75,6 +77,7 @@ pub struct DataSession {
     session_id: u64,
     source: Source,
     tx: mpsc::Sender<DataServerFrame>,
+    revoked: CancelToken,
     closed: bool,
 }
 
@@ -107,6 +110,12 @@ impl DataSession {
         &self.source.id
     }
 
+    /// Cancellation token fired immediately if the bearer token authenticating this session is revoked.
+    #[inline]
+    pub fn revoked_token(&self) -> &CancelToken {
+        &self.revoked
+    }
+
     /// Explicitly closes and unregisters this Data Plane session.
     pub fn disconnect(mut self) {
         self.closed = true;
@@ -114,7 +123,14 @@ impl DataSession {
     }
 
     fn send_reliable(&self, frame: DataServerFrame) {
-        let _ = self.tx.try_send(frame);
+        if let Err(err) = self.tx.try_send(frame) {
+            tracing::warn!(
+                session_id = self.session_id,
+                source_id = %self.source.id,
+                error = %err,
+                "dropping reliable data-plane frame on saturated or closed session"
+            );
+        }
     }
 }
 
@@ -180,7 +196,7 @@ impl Gateway {
         token: &str,
         mut source: Source,
     ) -> Result<(DataSession, mpsc::Receiver<DataServerFrame>)> {
-        let policy = self.authenticate(token)?;
+        let (token_id, policy) = self.tokens.authenticate_with_id(token)?;
         if !policy.planes.data {
             return Err(KernelError::Unauthorized(format!(
                 "token for '{}' lacks data-plane permission",
@@ -210,6 +226,7 @@ impl Gateway {
             .session_stream_capacity
             .saturating_add(RESERVED_RELIABLE_SLOTS);
         let (tx, rx) = mpsc::channel(total_cap);
+        let revoked = CancelToken::new();
 
         {
             let mut state = self
@@ -219,8 +236,10 @@ impl Gateway {
             state.sessions.insert(
                 session_id,
                 DataSessionEntry {
+                    token_id,
                     source: source.clone(),
                     tx: tx.clone(),
+                    revoked: revoked.clone(),
                 },
             );
             state.rebuild_active_sources();
@@ -233,10 +252,39 @@ impl Gateway {
                 session_id,
                 source,
                 tx,
+                revoked,
                 closed: false,
             },
             rx,
         ))
+    }
+
+    pub(super) fn disconnect_data_sessions_for_token(&self, token_id: &str) -> usize {
+        let evicted: Vec<CancelToken> = {
+            let mut state = self
+                .data_plane
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut revoked_tokens = Vec::new();
+            state.sessions.retain(|_, entry| {
+                if entry.token_id == token_id {
+                    revoked_tokens.push(entry.revoked.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            if !revoked_tokens.is_empty() {
+                state.rebuild_active_sources();
+                self.metrics.set_active_data_sessions(state.sessions.len());
+            }
+            revoked_tokens
+        };
+        let count = evicted.len();
+        for token in evicted {
+            token.cancel();
+        }
+        count
     }
 
     fn remove_data_session(&self, session_id: u64) {
@@ -497,7 +545,7 @@ impl Gateway {
     }
 
     pub(super) async fn recover_pending_channel_inputs(&self) -> Result<()> {
-        let pending_rows = self.state.scan(PENDING_CHANNEL_PREFIX, 1024).await?;
+        let pending_rows = self.state.scan_all(PENDING_CHANNEL_PREFIX).await?;
         for (key, raw) in pending_rows {
             if let Ok(mut item) = serde_json::from_value::<PendingChannelInput>(raw) {
                 let header = format_source_header(&item.source);
@@ -522,7 +570,7 @@ impl Gateway {
     async fn cancel_source_and_abort_foreground(&self, source_id: &SourceId) {
         self.foreground_inbox.purge_source(source_id);
 
-        if let Ok(rows) = self.state.scan(PENDING_CHANNEL_PREFIX, 1024).await {
+        if let Ok(rows) = self.state.scan_all(PENDING_CHANNEL_PREFIX).await {
             for (key, raw) in rows {
                 if let Ok(item) = serde_json::from_value::<PendingChannelInput>(raw)
                     && &item.source.id == source_id

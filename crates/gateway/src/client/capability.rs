@@ -243,31 +243,66 @@ async fn run_capability_reconnect_loop(
 
         let reconnected = ever_connected;
         ever_connected = true;
-        attempt = 0;
-        if events_tx
-            .send(CapabilityEvent::Registered { reconnected })
-            .await
-            .is_err()
+        let connected_at = tokio::time::Instant::now();
+        if send_event_cancellable(
+            &events_tx,
+            CapabilityEvent::Registered { reconnected },
+            &shutdown,
+        )
+        .await
+        .is_err()
         {
             conn.close().await;
             break;
         }
 
-        let reason =
-            drive_capability_session(&mut conn, &mut outbound_rx, &events_tx, &shutdown).await;
+        let outcome = drive_capability_session(
+            &mut conn,
+            &mut outbound_rx,
+            &events_tx,
+            &shutdown,
+            connected_at,
+        )
+        .await;
         if shutdown.is_cancelled() {
             conn.close().await;
             break;
         }
 
-        let delay = config.reconnect.next_delay(attempt);
-        if !notify_disconnect_and_wait(&events_tx, reason, delay, &shutdown).await {
+        if outcome.healthy {
+            attempt = 0;
+        }
+        let delay = if outcome.retryable {
+            config.reconnect.next_delay(attempt)
+        } else {
+            None
+        };
+        if !notify_disconnect_and_wait(&events_tx, outcome.reason, delay, &shutdown).await {
             break;
         }
         attempt = attempt.saturating_add(1);
     }
 
-    let _ = events_tx.send(CapabilityEvent::Closed).await;
+    let _ = events_tx.try_send(CapabilityEvent::Closed);
+}
+
+const HEALTHY_SESSION_MIN_DURATION: std::time::Duration = std::time::Duration::from_secs(5);
+
+struct SessionOutcome {
+    reason: String,
+    retryable: bool,
+    healthy: bool,
+}
+
+async fn send_event_cancellable(
+    events_tx: &mpsc::Sender<CapabilityEvent>,
+    event: CapabilityEvent,
+    shutdown: &CancelToken,
+) -> std::result::Result<(), ()> {
+    match shutdown.run_until_cancelled(events_tx.send(event)).await {
+        Some(Ok(())) => Ok(()),
+        Some(Err(_)) | None => Err(()),
+    }
 }
 
 async fn notify_disconnect_and_wait(
@@ -277,10 +312,13 @@ async fn notify_disconnect_and_wait(
     shutdown: &CancelToken,
 ) -> bool {
     let will_retry = delay.is_some();
-    if events_tx
-        .send(CapabilityEvent::Disconnected { error, will_retry })
-        .await
-        .is_err()
+    if send_event_cancellable(
+        events_tx,
+        CapabilityEvent::Disconnected { error, will_retry },
+        shutdown,
+    )
+    .await
+    .is_err()
     {
         return false;
     }
@@ -298,30 +336,69 @@ async fn drive_capability_session(
     outbound_rx: &mut mpsc::Receiver<CapabilityNodeFrame>,
     events_tx: &mpsc::Sender<CapabilityEvent>,
     shutdown: &CancelToken,
-) -> String {
+    connected_at: tokio::time::Instant,
+) -> SessionOutcome {
+    let mut received_any_cmd = false;
     loop {
         tokio::select! {
             biased;
-            () = shutdown.cancelled() => return "client shutting down".to_owned(),
+            () = shutdown.cancelled() => {
+                return SessionOutcome {
+                    reason: "client shutting down".to_owned(),
+                    retryable: false,
+                    healthy: false,
+                };
+            }
             maybe_out = outbound_rx.recv() => {
                 let Some(frame) = maybe_out else {
                     shutdown.cancel();
-                    return "outbound handle dropped".to_owned();
+                    return SessionOutcome {
+                        reason: "outbound handle dropped".to_owned(),
+                        retryable: false,
+                        healthy: false,
+                    };
                 };
                 if let Err(err) = conn.ws.send(&frame).await {
-                    return err.to_string();
+                    return SessionOutcome {
+                        reason: err.to_string(),
+                        retryable: err.is_retryable(),
+                        healthy: received_any_cmd
+                            || connected_at.elapsed() >= HEALTHY_SESSION_MIN_DURATION,
+                    };
                 }
             }
             maybe_in = conn.recv() => {
                 match maybe_in {
                     Some(Ok(cmd)) => {
-                        if events_tx.send(CapabilityEvent::Inbound(cmd)).await.is_err() {
+                        received_any_cmd = true;
+                        if send_event_cancellable(events_tx, CapabilityEvent::Inbound(cmd), shutdown)
+                            .await
+                            .is_err()
+                        {
                             shutdown.cancel();
-                            return "event receiver dropped".to_owned();
+                            return SessionOutcome {
+                                reason: "event receiver dropped".to_owned(),
+                                retryable: false,
+                                healthy: true,
+                            };
                         }
                     }
-                    Some(Err(err)) => return err.to_string(),
-                    None => return "connection ended".to_owned(),
+                    Some(Err(err)) => {
+                        return SessionOutcome {
+                            reason: err.to_string(),
+                            retryable: err.is_retryable(),
+                            healthy: received_any_cmd
+                                || connected_at.elapsed() >= HEALTHY_SESSION_MIN_DURATION,
+                        };
+                    }
+                    None => {
+                        return SessionOutcome {
+                            reason: "connection ended".to_owned(),
+                            retryable: true,
+                            healthy: received_any_cmd
+                                || connected_at.elapsed() >= HEALTHY_SESSION_MIN_DURATION,
+                        };
+                    }
                 }
             }
         }

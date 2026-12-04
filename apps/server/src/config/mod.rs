@@ -147,14 +147,17 @@ impl DaemonConfig {
         Ok(true)
     }
 
-    /// Returns a cloned config with any literal `api_key` values replaced by `"[REDACTED]"`
-    /// while preserving `"${ENV_VAR}"` references for operator inspection.
+    /// Returns a cloned config with any literal `api_key` and `headers` values replaced by
+    /// `"[REDACTED]"` while preserving `"${ENV_VAR}"` references for operator inspection.
     #[must_use]
     pub fn redacted(&self) -> Self {
         let mut copy = self.clone();
         for entry in copy.oracle.providers.values_mut() {
             if let Some(raw) = entry.api_key.as_deref() {
                 entry.api_key = Some(redacted_secret_label(raw).to_owned());
+            }
+            for val in entry.headers.values_mut() {
+                *val = redacted_secret_label(val).to_owned();
             }
         }
         copy

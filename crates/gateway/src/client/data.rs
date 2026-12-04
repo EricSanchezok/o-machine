@@ -259,9 +259,8 @@ async fn run_data_reconnect_loop(
 
         let reconnected = ever_connected;
         ever_connected = true;
-        attempt = 0;
-        if events_tx
-            .send(DataEvent::Connected { reconnected })
+        let connected_at = tokio::time::Instant::now();
+        if send_event_cancellable(&events_tx, DataEvent::Connected { reconnected }, &shutdown)
             .await
             .is_err()
         {
@@ -269,34 +268,71 @@ async fn run_data_reconnect_loop(
             break;
         }
 
-        if reconnected || cursor.load(Ordering::Acquire) > 0 {
+        let sync_err = if reconnected || cursor.load(Ordering::Acquire) > 0 {
             let since = cursor.load(Ordering::Acquire);
-            let _ = conn.sync(since, config.sync_batch_limit).await;
-        }
+            conn.sync(since, config.sync_batch_limit).await.err()
+        } else {
+            None
+        };
 
-        let disconnect_reason = drive_data_session(
-            &mut conn,
-            &mut outbound_rx,
-            &events_tx,
-            &cursor,
-            config.sync_batch_limit,
-            &shutdown,
-        )
-        .await;
+        let outcome = if let Some(err) = sync_err {
+            SessionOutcome {
+                reason: err.to_string(),
+                retryable: err.is_retryable(),
+                healthy: false,
+            }
+        } else {
+            drive_data_session(
+                &mut conn,
+                &mut outbound_rx,
+                &events_tx,
+                &cursor,
+                config.sync_batch_limit,
+                &shutdown,
+                connected_at,
+            )
+            .await
+        };
 
         if shutdown.is_cancelled() {
             conn.close().await;
             break;
         }
 
-        let delay = config.reconnect.next_delay(attempt);
-        if !notify_disconnect_and_wait(&events_tx, disconnect_reason, delay, &shutdown).await {
+        if outcome.healthy {
+            attempt = 0;
+        }
+        let delay = if outcome.retryable {
+            config.reconnect.next_delay(attempt)
+        } else {
+            None
+        };
+        if !notify_disconnect_and_wait(&events_tx, outcome.reason, delay, &shutdown).await {
             break;
         }
         attempt = attempt.saturating_add(1);
     }
 
-    let _ = events_tx.send(DataEvent::Closed).await;
+    let _ = events_tx.try_send(DataEvent::Closed);
+}
+
+const HEALTHY_SESSION_MIN_DURATION: std::time::Duration = std::time::Duration::from_secs(5);
+
+struct SessionOutcome {
+    reason: String,
+    retryable: bool,
+    healthy: bool,
+}
+
+async fn send_event_cancellable(
+    events_tx: &mpsc::Sender<DataEvent>,
+    event: DataEvent,
+    shutdown: &CancelToken,
+) -> std::result::Result<(), ()> {
+    match shutdown.run_until_cancelled(events_tx.send(event)).await {
+        Some(Ok(())) => Ok(()),
+        Some(Err(_)) | None => Err(()),
+    }
 }
 
 async fn notify_disconnect_and_wait(
@@ -306,10 +342,13 @@ async fn notify_disconnect_and_wait(
     shutdown: &CancelToken,
 ) -> bool {
     let will_retry = delay.is_some();
-    if events_tx
-        .send(DataEvent::Disconnected { error, will_retry })
-        .await
-        .is_err()
+    if send_event_cancellable(
+        events_tx,
+        DataEvent::Disconnected { error, will_retry },
+        shutdown,
+    )
+    .await
+    .is_err()
     {
         return false;
     }
@@ -329,37 +368,80 @@ async fn drive_data_session(
     cursor: &Arc<AtomicU64>,
     sync_limit: u32,
     shutdown: &CancelToken,
-) -> String {
+    connected_at: tokio::time::Instant,
+) -> SessionOutcome {
+    let mut received_any_frame = false;
     loop {
         tokio::select! {
             biased;
-            () = shutdown.cancelled() => return "client shutting down".to_owned(),
+            () = shutdown.cancelled() => {
+                return SessionOutcome {
+                    reason: "client shutting down".to_owned(),
+                    retryable: false,
+                    healthy: false,
+                };
+            }
             maybe_out = outbound_rx.recv() => {
                 let Some(frame) = maybe_out else {
                     shutdown.cancel();
-                    return "outbound handle dropped".to_owned();
+                    return SessionOutcome {
+                        reason: "outbound handle dropped".to_owned(),
+                        retryable: false,
+                        healthy: false,
+                    };
                 };
                 if let Err(err) = conn.send_frame(&frame).await {
-                    return err.to_string();
+                    return SessionOutcome {
+                        reason: err.to_string(),
+                        retryable: err.is_retryable(),
+                        healthy: received_any_frame
+                            || connected_at.elapsed() >= HEALTHY_SESSION_MIN_DURATION,
+                    };
                 }
             }
             maybe_in = conn.recv() => {
                 match maybe_in {
                     Some(Ok(frame)) => {
+                        received_any_frame = true;
                         let follow_up_sync = update_cursor_and_check_more(&frame, cursor);
-                        if events_tx.send(DataEvent::Frame(frame)).await.is_err() {
+                        if send_event_cancellable(events_tx, DataEvent::Frame(frame), shutdown)
+                            .await
+                            .is_err()
+                        {
                             shutdown.cancel();
-                            return "event receiver dropped".to_owned();
+                            return SessionOutcome {
+                                reason: "event receiver dropped".to_owned(),
+                                retryable: false,
+                                healthy: true,
+                            };
                         }
                         if follow_up_sync {
                             let next_since = cursor.load(Ordering::Acquire);
                             if let Err(err) = conn.sync(next_since, sync_limit).await {
-                                return err.to_string();
+                                return SessionOutcome {
+                                    reason: err.to_string(),
+                                    retryable: err.is_retryable(),
+                                    healthy: true,
+                                };
                             }
                         }
                     }
-                    Some(Err(err)) => return err.to_string(),
-                    None => return "connection ended".to_owned(),
+                    Some(Err(err)) => {
+                        return SessionOutcome {
+                            reason: err.to_string(),
+                            retryable: err.is_retryable(),
+                            healthy: received_any_frame
+                                || connected_at.elapsed() >= HEALTHY_SESSION_MIN_DURATION,
+                        };
+                    }
+                    None => {
+                        return SessionOutcome {
+                            reason: "connection ended".to_owned(),
+                            retryable: true,
+                            healthy: received_any_frame
+                                || connected_at.elapsed() >= HEALTHY_SESSION_MIN_DURATION,
+                        };
+                    }
                 }
             }
         }

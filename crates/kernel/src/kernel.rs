@@ -366,20 +366,20 @@ impl Kernel {
         Arc::clone(&self.live_config.snapshot().static_slots)
     }
 
-    /// Hot-upserts a static prompt slot (e.g. persona/rules) by `slot_id`, taking effect on the next turn.
-    pub fn upsert_static_slot(&self, slot: StaticSlot) -> Result<()> {
-        self.live_config.upsert_static_slot(slot)?;
+    /// Hot-upserts and durably persists a static prompt slot (e.g. persona/rules) by `slot_id`.
+    pub async fn upsert_static_slot(&self, slot: StaticSlot) -> Result<()> {
+        let _ = self.gateway.put_static_slot(slot).await?;
         Ok(())
     }
 
-    /// Hot-removes a static prompt slot by `slot_id`, returning `true` if one existed.
-    pub fn remove_static_slot(&self, slot_id: &str) -> bool {
-        self.live_config.remove_static_slot(slot_id)
+    /// Hot-removes and durably deletes a static prompt slot by `slot_id`, returning `true` if one existed.
+    pub async fn remove_static_slot(&self, slot_id: &str) -> Result<bool> {
+        self.gateway.delete_static_slot(slot_id).await
     }
 
-    /// Atomically replaces all static prompt slots (validated and sorted by `slot_id`).
-    pub fn replace_static_slots(&self, slots: Vec<StaticSlot>) -> Result<()> {
-        self.live_config.replace_static_slots(slots)
+    /// Atomically replaces and durably persists all static prompt slots (validated and sorted by `slot_id`).
+    pub async fn replace_static_slots(&self, slots: Vec<StaticSlot>) -> Result<()> {
+        self.gateway.replace_static_slots(slots).await
     }
 
     /// Returns a serializable snapshot of all hot-reloadable runtime configuration fields.
@@ -387,9 +387,12 @@ impl Kernel {
         self.live_config.view()
     }
 
-    /// Atomically validates and applies a partial hot-reload configuration patch without restart.
-    pub fn update_runtime_config(&self, patch: &RuntimeConfigPatch) -> Result<RuntimeConfigView> {
-        self.live_config.apply_patch(patch)
+    /// Atomically validates, durably persists, and applies a partial hot-reload configuration patch.
+    pub async fn update_runtime_config(
+        &self,
+        patch: &RuntimeConfigPatch,
+    ) -> Result<RuntimeConfigView> {
+        self.gateway.apply_runtime_config_patch(patch.clone()).await
     }
 
     /// Executes a metered single-shot non-tool LLM generation request.
@@ -535,6 +538,9 @@ impl Kernel {
                     }),
                     created_at: self.clock.now_ms(),
                 });
+            }
+            if let Err(err) = self.gateway.purge_expired_pairings().await {
+                tracing::warn!(error = %err, "periodic pairing ticket sweep failed");
             }
         }
     }

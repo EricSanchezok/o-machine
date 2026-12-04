@@ -129,6 +129,74 @@ async fn route_fails_over_before_first_delta_but_never_splices_after_first_delta
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_delta_sse_error_event_upgrades_to_stream_interrupted_without_failover() -> TestResult
+{
+    let primary = MockServer::start(vec![MockResponse::sse(&[
+        "data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\n",
+        "data: {\"error\":{\"message\":\"upstream overloaded mid-stream\"}}\n\n",
+    ])])
+    .await?;
+    let backup = MockServer::start(vec![MockResponse::sse(&[
+        "data: {\"choices\":[{\"delta\":{\"content\":\"must not run\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    ])])
+    .await?;
+
+    let mut cfg = OracleConfig::default();
+    cfg.providers.insert(
+        "p1".to_owned(),
+        ProviderConfig::new(WireProtocol::OpenAiChat, primary.url(), None),
+    );
+    cfg.providers.insert(
+        "p2".to_owned(),
+        ProviderConfig::new(WireProtocol::OpenAiChat, backup.url(), None),
+    );
+    cfg.routes.insert(
+        "smart".to_owned(),
+        RouteConfig::new(vec![
+            RouteTarget::new("p1", "m1"),
+            RouteTarget::new("p2", "m2"),
+        ]),
+    );
+    let router = OracleRouter::new(cfg)?;
+    let blobs = InMemoryBlobStore::new();
+    let cancel = CancelToken::new();
+    let ctx = simple_ctx("hi");
+
+    let err = router
+        .infer(
+            InferRequest {
+                model: "smart",
+                context: &ctx,
+                capabilities: &[],
+                temperature: None,
+                max_tokens: None,
+                reasoning_effort: None,
+                extra: None,
+            },
+            &blobs,
+            &cancel,
+            &|_| {},
+        )
+        .await
+        .err()
+        .ok_or("expected StreamInterrupted on mid-stream SSE error frame")?;
+    assert!(matches!(
+        err,
+        KernelError::Oracle {
+            kind: OracleErrorKind::StreamInterrupted,
+            ..
+        }
+    ));
+    assert_eq!(
+        backup.recorded().len(),
+        0,
+        "post-delta SSE error must never silently fail over to backup target"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mid_stream_cancel_returns_partial_outcome_and_strips_incomplete_tool_calls() -> TestResult
 {
     let started = Arc::new(Notify::new());

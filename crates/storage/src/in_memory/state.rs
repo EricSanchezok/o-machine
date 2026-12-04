@@ -67,13 +67,27 @@ impl StateStore for InMemoryStateStore {
         Ok(())
     }
 
-    async fn scan(&self, prefix: &str, limit: usize) -> kernel::Result<Vec<(String, Value)>> {
+    async fn scan_after(
+        &self,
+        prefix: &str,
+        after_key: Option<&str>,
+        limit: usize,
+    ) -> kernel::Result<Vec<(String, Value)>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
         let map = read_lock(&self.kv);
-        Ok(map
-            .range(prefix.to_owned()..)
+        let iter = match after_key {
+            Some(cursor) if cursor >= prefix => map.range::<str, _>((
+                std::ops::Bound::Excluded(cursor),
+                std::ops::Bound::Unbounded,
+            )),
+            _ => map.range::<str, _>((
+                std::ops::Bound::Included(prefix),
+                std::ops::Bound::Unbounded,
+            )),
+        };
+        Ok(iter
             .take_while(|(k, _)| k.starts_with(prefix))
             .take(limit)
             .map(|(k, v)| (k.clone(), v.clone()))

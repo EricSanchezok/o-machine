@@ -543,14 +543,21 @@ impl StateStore for TestStateStore {
         Ok(())
     }
 
-    async fn scan(&self, prefix: &str, limit: usize) -> kernel::Result<Vec<(String, Value)>> {
+    async fn scan_after(
+        &self,
+        prefix: &str,
+        after_key: Option<&str>,
+        limit: usize,
+    ) -> kernel::Result<Vec<(String, Value)>> {
         let map = self
             .kv
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Ok(map
             .iter()
-            .filter(|(k, _)| k.starts_with(prefix))
+            .filter(|(k, _)| {
+                k.starts_with(prefix) && after_key.is_none_or(|cursor| k.as_str() > cursor)
+            })
             .take(limit)
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect())

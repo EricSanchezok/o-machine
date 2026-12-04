@@ -407,3 +407,99 @@ async fn cli_closed_loop_pairing_ask_blob_and_control_plane_against_live_server(
     daemon.shutdown().await?;
     Ok(())
 }
+
+struct BlockingOracle {
+    started: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl Oracle for BlockingOracle {
+    async fn infer(
+        &self,
+        req: InferRequest<'_>,
+        _blobs: &dyn BlobStore,
+        cancel: &CancelToken,
+        _on_delta: &(dyn for<'d> Fn(InferDelta<'d>) + Send + Sync),
+    ) -> kernel::Result<InferOutcome> {
+        self.started.notify_waiters();
+        cancel.cancelled().await;
+        Ok(InferOutcome {
+            turn: AssistantTurn {
+                parts: Vec::new(),
+                reasoning: Vec::new(),
+                calls: Vec::new(),
+            },
+            usage: fake_usage(req.model),
+            finish_reason: FinishReason::Cancelled,
+        })
+    }
+
+    fn model(&self, id: &str) -> Option<ModelSpec> {
+        Some(ModelSpec::fallback(id))
+    }
+
+    fn models(&self) -> Vec<ModelSpec> {
+        vec![ModelSpec::fallback("default")]
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ask_fails_with_error_when_server_closes_before_turn_end() -> TestResult {
+    let server_dir = TempDir::new("ask-eof-srv")?;
+    let cli_dir = TempDir::new("ask-eof-cli")?;
+    let started = Arc::new(tokio::sync::Notify::new());
+
+    let mut cfg = DaemonConfig::default();
+    cfg.server.bind = "127.0.0.1:0".to_owned();
+    cfg.storage = o_machine_server::StorageSection::InMemory {};
+    cfg.oracle.discover_from_env = false;
+
+    let daemon = ServerDaemon::start(DaemonStartOptions {
+        data_dir: server_dir.0.clone(),
+        config: cfg,
+        startup_pairing: StartupPairingPolicy::AutoIfNoTokens,
+        oracle_override: Some(Arc::new(BlockingOracle {
+            started: Arc::clone(&started),
+        })),
+    })
+    .await?;
+
+    let pair_uri = daemon
+        .startup_pairing()
+        .ok_or("expected startup pairing ticket")?
+        .uri
+        .clone();
+    let target_opts = TargetOptions {
+        cli_dir: cli_dir.0.clone(),
+        machine: None,
+        endpoint: None,
+        token: None,
+    };
+    let _ = execute_pair_join(&target_opts, &pair_uri, Some("eof-test"), None, None).await?;
+    let target = ConnectionTarget::resolve(&target_opts)?;
+
+    // Trigger server shutdown right after inference starts so the WS closes mid-turn.
+    let started_wait = Arc::clone(&started);
+    let shutdown_task = tokio::spawn(async move {
+        started_wait.notified().await;
+        daemon.shutdown().await
+    });
+
+    let ask_res = execute_ask(
+        &target,
+        Some("will disconnect mid-turn"),
+        &[],
+        Priority::High,
+        Duration::from_secs(10),
+        false,
+        ColorMode::Plain,
+    )
+    .await;
+    let _ = shutdown_task.await?;
+
+    assert!(
+        ask_res.is_err(),
+        "om ask must return an error when server closes WS before turn finishes"
+    );
+    Ok(())
+}

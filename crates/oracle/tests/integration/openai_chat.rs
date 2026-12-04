@@ -146,3 +146,77 @@ async fn openai_chat_streams_reasoning_tool_calls_and_normalizes_five_bucket_usa
     assert!(outcome.usage.cost_usd.is_some());
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn openai_chat_preserves_tool_error_flag_and_dedups_repeated_function_name() -> TestResult {
+    let server = MockServer::start(vec![MockResponse::sse(&[
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_1\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"get_weather\",\"arguments\":\"\\\"Tokyo\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n",
+    ])])
+    .await?;
+
+    let mut cfg = OracleConfig::default();
+    cfg.providers.insert(
+        "openai".to_owned(),
+        ProviderConfig::new(
+            WireProtocol::OpenAiChat,
+            server.url(),
+            Some("sk".to_owned()),
+        ),
+    );
+    let router = OracleRouter::new(cfg)?;
+    let ctx = Context {
+        system: Vec::new(),
+        items: vec![
+            EventKind::User {
+                parts: vec![Part::text("weather?")],
+            },
+            EventKind::Assistant(AssistantTurn {
+                parts: Vec::new(),
+                reasoning: Vec::new(),
+                calls: vec![CapabilityCall {
+                    call_id: "c_prev".to_owned(),
+                    name: "get_weather".to_owned(),
+                    args: json!({}),
+                }],
+            }),
+            EventKind::CapabilityResult {
+                call_id: "c_prev".to_owned(),
+                parts: vec![Part::text("permission denied")],
+                is_error: true,
+            },
+        ],
+    };
+    let blobs = InMemoryBlobStore::new();
+    let cancel = CancelToken::new();
+
+    let outcome = router
+        .infer(
+            InferRequest {
+                model: "openai/gpt-5.6",
+                context: &ctx,
+                capabilities: &[],
+                temperature: None,
+                max_tokens: None,
+                reasoning_effort: None,
+                extra: None,
+            },
+            &blobs,
+            &cancel,
+            &|_| {},
+        )
+        .await?;
+
+    let req_json = server.recorded()[0].json_body()?;
+    let tool_msg = req_json["messages"][2]["content"]
+        .as_str()
+        .ok_or("missing tool message content")?;
+    assert!(
+        tool_msg.starts_with("[tool_error]"),
+        "expected is_error tool result prefix, got: {tool_msg}"
+    );
+    assert_eq!(outcome.turn.calls[0].name, "get_weather");
+    assert_eq!(outcome.turn.calls[0].args, json!({ "city": "Tokyo" }));
+    Ok(())
+}

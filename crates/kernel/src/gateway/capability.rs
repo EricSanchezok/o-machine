@@ -25,7 +25,7 @@ impl Gateway {
         source: &Source,
         groups: Vec<CapabilityGroup>,
     ) -> Result<(CapabilitySession, mpsc::Receiver<CapabilityServerFrame>)> {
-        let policy = self.authenticate(token)?;
+        let (token_id, policy) = self.tokens.authenticate_with_id(token)?;
         if !policy.planes.capability {
             return Err(KernelError::Unauthorized(format!(
                 "token for '{}' lacks capability-plane permission",
@@ -42,7 +42,7 @@ impl Gateway {
         let (inbound_tx, inbound_rx) = mpsc::channel(CAPABILITY_CHANNEL_CAPACITY);
         let session = self
             .capabilities
-            .register_remote(source, groups, &inbound_tx)?;
+            .register_remote(token_id, source, groups, &inbound_tx)?;
         Ok((session, inbound_rx))
     }
 

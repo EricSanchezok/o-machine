@@ -17,7 +17,7 @@ use crate::cli::ui::{
 use crate::config::{CliConfigOverrides, DaemonConfig, LogFormat, StorageSection};
 use crate::env::{OMACHINE_CONFIG, OMACHINE_DATA_DIR, default_data_dir};
 use crate::error::{Result, ServerError};
-use crate::layout::ServerLayout;
+use crate::layout::{InstanceLock, ServerLayout};
 use crate::logging::init_daemon_logging;
 use crate::runtime::{DaemonStartOptions, ServerDaemon, StartupPairingPolicy};
 
@@ -92,6 +92,8 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
     )?;
 
     let layout = ServerLayout::from_config(&args.data_dir, &config)?;
+    layout.ensure_directories(config.logging.file.enabled)?;
+    let instance_lock = InstanceLock::acquire(&layout.instance_lock_path())?;
     let _log_guard = init_daemon_logging(&config.logging, &layout)?;
 
     let startup_pairing = if args.pair {
@@ -102,12 +104,17 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         StartupPairingPolicy::AutoIfNoTokens
     };
 
-    let mut daemon = ServerDaemon::start(DaemonStartOptions {
-        data_dir: args.data_dir,
-        config: config.clone(),
-        startup_pairing,
-        oracle_override: None,
-    })
+    let mut daemon = ServerDaemon::start_with_lock(
+        DaemonStartOptions {
+            data_dir: args.data_dir,
+            config: config.clone(),
+            startup_pairing,
+            oracle_override: None,
+        },
+        layout,
+        instance_lock,
+        args.config.as_deref(),
+    )
     .await?;
 
     print_serve_dashboard(&daemon, &config);

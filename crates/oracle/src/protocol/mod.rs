@@ -13,10 +13,10 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use kernel::oracle::{InferDelta, InferOutcome, InferRequest, ModelSpec};
+use kernel::oracle::{FinishReason, InferDelta, InferOutcome, InferRequest, ModelSpec};
 use kernel::store::BlobStore;
 use kernel::telemetry::Usage;
-use kernel::{CancelToken, KernelError};
+use kernel::{CancelToken, KernelError, OracleErrorKind};
 use proto::event::{EventKind, Part};
 use proto::{Map, Value};
 use reqwest::Url;
@@ -24,7 +24,7 @@ use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde_json::json;
 
 use crate::config::{ModelPricing, ProviderConfig, WireProtocol};
-use crate::error::{classify_http_error, classify_reqwest_error};
+use crate::error::{classify_http_error, classify_reqwest_error, is_context_overflow};
 use crate::sse::{SseDecoder, SseEvent};
 
 pub(crate) struct DispatchTarget<'a> {
@@ -143,15 +143,28 @@ async fn open_sse_response(
     let body_bytes = serde_json::to_vec(&prepared.body).map_err(|err| {
         KernelError::InvalidArgument(format!("serialize provider request body failed: {err}"))
     })?;
-    let req_builder = client
-        .post(prepared.url)
-        .headers(headers)
-        .timeout(target.request_timeout)
-        .body(body_bytes);
+    // Per-chunk idle timeout: bounded response header wait + per-chunk read wait so healthy
+    // long-running reasoning streams (>120s total) never time out while tokens keep arriving.
+    let req_builder = client.post(prepared.url).headers(headers).body(body_bytes);
 
-    let resp = match cancel.run_until_cancelled(req_builder.send()).await {
-        Some(Ok(resp)) => resp,
-        Some(Err(err)) => return Err(classify_reqwest_error(target.provider_id, &err, false)),
+    let mut resp = match cancel
+        .run_until_cancelled(tokio::time::timeout(
+            target.request_timeout,
+            req_builder.send(),
+        ))
+        .await
+    {
+        Some(Ok(Ok(resp))) => resp,
+        Some(Ok(Err(err))) => return Err(classify_reqwest_error(target.provider_id, &err, false)),
+        Some(Err(_)) => {
+            return Err(KernelError::oracle(
+                OracleErrorKind::Timeout,
+                format!(
+                    "provider '{}' timed out waiting for HTTP response headers after {:?}",
+                    target.provider_id, target.request_timeout
+                ),
+            ));
+        }
         None => return Err(KernelError::Cancelled),
     };
     if resp.status().is_success() {
@@ -160,17 +173,42 @@ async fn open_sse_response(
 
     let status = resp.status();
     let resp_headers = resp.headers().clone();
-    let err_body = match cancel.run_until_cancelled(resp.text()).await {
-        Some(Ok(text)) => text,
-        Some(Err(_)) => String::new(),
-        None => return Err(KernelError::Cancelled),
-    };
+    let err_body = read_bounded_error_body(&mut resp, cancel).await?;
     Err(classify_http_error(
         target.provider_id,
         status,
         &resp_headers,
         &err_body,
     ))
+}
+
+const MAX_HTTP_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+async fn read_bounded_error_body(
+    resp: &mut reqwest::Response,
+    cancel: &CancelToken,
+) -> kernel::Result<String> {
+    let mut buf = Vec::new();
+    loop {
+        let Some(chunk_res) = cancel.run_until_cancelled(resp.chunk()).await else {
+            return Err(KernelError::Cancelled);
+        };
+        match chunk_res {
+            Ok(Some(chunk)) => {
+                let remaining = MAX_HTTP_ERROR_BODY_BYTES.saturating_sub(buf.len());
+                if remaining == 0 {
+                    break;
+                }
+                let take = chunk.len().min(remaining);
+                buf.extend_from_slice(&chunk[..take]);
+                if buf.len() >= MAX_HTTP_ERROR_BODY_BYTES {
+                    break;
+                }
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 async fn run_sse_request<A: SseAccumulator>(
@@ -190,9 +228,26 @@ async fn run_sse_request<A: SseAccumulator>(
     let mut cancelled_mid_stream = false;
 
     loop {
-        let Some(chunk_res) = cancel.run_until_cancelled(resp.chunk()).await else {
+        let Some(timed) = cancel
+            .run_until_cancelled(tokio::time::timeout(target.request_timeout, resp.chunk()))
+            .await
+        else {
             cancelled_mid_stream = true;
             break;
+        };
+        let Ok(chunk_res) = timed else {
+            let kind = if emitted_any_delta.load(Ordering::Acquire) {
+                OracleErrorKind::StreamInterrupted
+            } else {
+                OracleErrorKind::Timeout
+            };
+            return Err(KernelError::oracle(
+                kind,
+                format!(
+                    "provider '{}' stream idle timeout after {:?}",
+                    target.provider_id, target.request_timeout
+                ),
+            ));
         };
         let chunk = match chunk_res {
             Ok(Some(bytes)) => bytes,
@@ -206,34 +261,38 @@ async fn run_sse_request<A: SseAccumulator>(
             }
         };
 
-        decoder.push(&chunk, |event| {
-            dispatch_event(
-                &mut acc,
-                event,
-                started,
-                &mut ttft_ms,
-                &mut stream_err,
-                emitted_any_delta,
-                on_delta,
-            );
-        });
+        decoder
+            .push(&chunk, |event| {
+                dispatch_event(
+                    &mut acc,
+                    event,
+                    started,
+                    &mut ttft_ms,
+                    &mut stream_err,
+                    emitted_any_delta,
+                    on_delta,
+                );
+            })
+            .map_err(|err| map_sse_decode_error(target.provider_id, err, emitted_any_delta))?;
         if let Some(err) = stream_err {
             return Err(err);
         }
     }
 
     if !cancelled_mid_stream {
-        decoder.finish(|event| {
-            dispatch_event(
-                &mut acc,
-                event,
-                started,
-                &mut ttft_ms,
-                &mut stream_err,
-                emitted_any_delta,
-                on_delta,
-            );
-        });
+        decoder
+            .finish(|event| {
+                dispatch_event(
+                    &mut acc,
+                    event,
+                    started,
+                    &mut ttft_ms,
+                    &mut stream_err,
+                    emitted_any_delta,
+                    on_delta,
+                );
+            })
+            .map_err(|err| map_sse_decode_error(target.provider_id, err, emitted_any_delta))?;
         if let Some(err) = stream_err {
             return Err(err);
         }
@@ -268,7 +327,17 @@ fn dispatch_event<A: SseAccumulator>(
         on_delta(delta);
     };
     if let Err(err) = acc.on_event(event, &mut emit) {
-        *stream_err = Some(err);
+        let adjusted = match err {
+            KernelError::Oracle {
+                kind: OracleErrorKind::Unavailable,
+                message,
+            } if emitted_any_delta.load(Ordering::Acquire) => KernelError::Oracle {
+                kind: OracleErrorKind::StreamInterrupted,
+                message,
+            },
+            other => other,
+        };
+        *stream_err = Some(adjusted);
     }
 }
 
@@ -315,7 +384,9 @@ fn apply_provider_headers(
     Ok(())
 }
 
-pub(crate) fn merge_extra(body: &mut Value, extra: Option<&Map<String, Value>>) {
+/// Recursively merges nested JSON objects from `extra` into `body` (skipping reserved `"stream"`),
+/// preserving sibling keys inside vendor config objects such as `generationConfig` or `reasoning`.
+pub(crate) fn deep_merge_extra(body: &mut Value, extra: Option<&Map<String, Value>>) {
     let Some(extra_map) = extra else {
         return;
     };
@@ -323,9 +394,119 @@ pub(crate) fn merge_extra(body: &mut Value, extra: Option<&Map<String, Value>>) 
         return;
     };
     for (key, val) in extra_map {
-        if key != "stream" {
+        if key == "stream" {
+            continue;
+        }
+        if let (Some(existing_obj), Some(extra_obj)) = (
+            obj.get_mut(key).and_then(Value::as_object_mut),
+            val.as_object(),
+        ) {
+            deep_merge_map(existing_obj, extra_obj);
+        } else {
             obj.insert(key.clone(), val.clone());
         }
+    }
+}
+
+fn deep_merge_map(dst: &mut Map<String, Value>, src: &Map<String, Value>) {
+    for (key, val) in src {
+        if let (Some(existing_obj), Some(src_obj)) = (
+            dst.get_mut(key).and_then(Value::as_object_mut),
+            val.as_object(),
+        ) {
+            deep_merge_map(existing_obj, src_obj);
+        } else {
+            dst.insert(key.clone(), val.clone());
+        }
+    }
+}
+
+/// Classifies an in-stream provider error payload symmetrically across all wire protocols.
+pub(crate) fn classify_sse_stream_error(message: impl Into<String>) -> KernelError {
+    let msg = message.into();
+    let kind = if is_context_overflow(&msg) {
+        OracleErrorKind::ContextOverflow
+    } else {
+        OracleErrorKind::Unavailable
+    };
+    KernelError::oracle(kind, msg)
+}
+
+/// Normalizes vendor finish reasons symmetrically across all wire protocols so tool calls returned
+/// alongside `"stop"` always resolve to [`FinishReason::ToolCalls`] unless truncated/filtered.
+pub(crate) const fn normalize_finish_reason(
+    cancelled: bool,
+    raw: Option<FinishReason>,
+    has_tool_calls: bool,
+) -> FinishReason {
+    if cancelled {
+        FinishReason::Cancelled
+    } else if let Some(reason @ (FinishReason::MaxTokens | FinishReason::ContentFilter)) = raw {
+        reason
+    } else if has_tool_calls {
+        FinishReason::ToolCalls
+    } else if let Some(reason) = raw {
+        reason
+    } else {
+        FinishReason::Stop
+    }
+}
+
+/// Appends `parts` onto the trailing role bucket when consecutive turns share `role`, preventing
+/// adjacent same-role messages on Anthropic and Gemini wire schemas.
+pub(crate) fn push_coalesced_role_parts(
+    turns: &mut Vec<(String, Vec<Value>)>,
+    role: &str,
+    mut parts: Vec<Value>,
+) {
+    if let Some((last_role, last_parts)) = turns.last_mut()
+        && last_role == role
+    {
+        last_parts.append(&mut parts);
+        return;
+    }
+    turns.push((role.to_owned(), parts));
+}
+
+fn map_sse_decode_error(
+    provider_id: &str,
+    err: crate::sse::SseDecodeError,
+    emitted_any_delta: &AtomicBool,
+) -> KernelError {
+    let kind = if emitted_any_delta.load(Ordering::Acquire) {
+        OracleErrorKind::StreamInterrupted
+    } else {
+        OracleErrorKind::Unavailable
+    };
+    KernelError::oracle(kind, format!("provider '{provider_id}': {err}"))
+}
+
+/// Formats text-only `CapabilityResult` payloads without fetching multi-MiB binary blobs into RAM,
+/// preserving `is_error` signals cleanly for `OpenAI` wire protocols.
+pub(crate) fn format_tool_result_text(parts: &[Part], is_error: bool) -> String {
+    let mut lines = Vec::new();
+    for part in parts {
+        match part {
+            Part::Text { text } => lines.push(text.clone()),
+            Part::Data { kind, payload } => {
+                let encoded = serde_json::to_string(payload).unwrap_or_else(|_| "null".to_owned());
+                lines.push(format!("[data:{kind}]\n{encoded}"));
+            }
+            Part::Blob { id, mime, name, .. } => {
+                let label = name.as_deref().unwrap_or("unnamed");
+                lines.push(format!("[binary attachment {label} id={id} ({mime})]"));
+            }
+        }
+    }
+    let body = lines.join("\n");
+    if is_error {
+        if body.is_empty() {
+            "[tool_error]".to_owned()
+        } else {
+            format!("[tool_error]\n{body}")
+        }
+    } else {
+        body
     }
 }
 

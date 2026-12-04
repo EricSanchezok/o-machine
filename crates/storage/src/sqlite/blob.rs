@@ -231,9 +231,16 @@ impl BlobStore for SqliteFsBlobStore {
                     .map_err(|err| map_sqlite_err("commit blob sweep", &err))?;
 
                 // Unlink payload files while still serialized on the writer thread so no concurrent
-                // `put` can race against file removal for the same content digest.
+                // `put` can race against file removal for the same content digest. Log individual
+                // unlink failures without aborting the loop so remaining files are still reclaimed.
                 for id in &expired_ids {
-                    cas.remove_if_exists_sync(id)?;
+                    if let Err(err) = cas.remove_if_exists_sync(id) {
+                        tracing::warn!(
+                            blob_id = %id,
+                            error = %err,
+                            "failed to unlink expired blob file after metadata deletion"
+                        );
+                    }
                 }
 
                 Ok(u64::try_from(removed).unwrap_or(u64::MAX))

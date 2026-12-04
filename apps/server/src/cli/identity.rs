@@ -13,6 +13,7 @@ use host::theme::success_badge;
 use kernel::SystemClock;
 use kernel::identity::RecoveryKey;
 use proto::identity::{FieldPatch, IdentityProfilePatch};
+use zeroize::Zeroize as _;
 
 use crate::cli::ui::{print_identity_card, print_recovery_key_banner};
 use crate::env::{
@@ -20,7 +21,7 @@ use crate::env::{
 };
 use crate::error::{Result, ServerError};
 use crate::keystore::Keystore;
-use crate::layout::ServerLayout;
+use crate::layout::{InstanceLock, ServerLayout};
 
 /// Subcommands under `oms identity`.
 #[derive(Debug, Subcommand)]
@@ -129,7 +130,9 @@ fn run_update(args: &IdentityUpdateArgs) -> Result<()> {
         ));
     }
 
-    let keystore = Keystore::from_layout(&ServerLayout::new(&args.data_dir));
+    let layout = ServerLayout::new(&args.data_dir);
+    let _instance_lock = InstanceLock::acquire(&layout.instance_lock_path())?;
+    let keystore = Keystore::from_layout(&layout);
     let patch = IdentityProfilePatch {
         display_name,
         handle,
@@ -152,14 +155,18 @@ fn run_update(args: &IdentityUpdateArgs) -> Result<()> {
 }
 
 fn run_rotate_key(args: &IdentityRotateKeyArgs) -> Result<()> {
-    let raw = process_var(&args.recovery_key_env).ok_or_else(|| {
+    let layout = ServerLayout::new(&args.data_dir);
+    let _instance_lock = InstanceLock::acquire(&layout.instance_lock_path())?;
+    let mut raw = process_var(&args.recovery_key_env).ok_or_else(|| {
         ServerError::InvalidArgument(format!(
             "environment variable '{}' must hold your offline om-rec-... Recovery Key",
             args.recovery_key_env
         ))
     })?;
-    let recovery = RecoveryKey::from_recovery_string(&raw)?;
-    let keystore = Keystore::from_layout(&ServerLayout::new(&args.data_dir));
+    let parsed_recovery = RecoveryKey::from_recovery_string(&raw);
+    raw.zeroize();
+    let recovery = parsed_recovery?;
+    let keystore = Keystore::from_layout(&layout);
     let rotated = keystore.rotate_offline(&recovery, SystemClock::new().now_ms())?;
 
     println!(

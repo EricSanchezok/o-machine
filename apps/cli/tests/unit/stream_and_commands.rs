@@ -250,3 +250,64 @@ fn stream_renderer_emits_tokens_immediately_suppresses_send_noise_and_dedups_own
     );
     Ok(())
 }
+
+#[test]
+fn stream_renderer_renders_historical_sync_arriving_after_ack_and_dedups_own_message() -> TestResult
+{
+    let channel = EventStream::Channel(SourceId::new("cli:sync-order")?);
+    let mut renderer = StreamRenderer::new(ColorMode::Plain, true);
+
+    // An Ack for newly sent event #5 arrives BEFORE initial historical Sync([1, 2, 5]).
+    assert!(
+        renderer
+            .handle_frame(DataServerFrame::Ack {
+                idempotency_key: "k5".to_owned(),
+                event_id: 5,
+            })
+            .is_empty()
+    );
+
+    let synced = renderer.handle_frame(DataServerFrame::Sync {
+        events: vec![
+            Event {
+                id: 1,
+                stream: channel.clone(),
+                source: None,
+                kind: EventKind::User {
+                    parts: vec![Part::text("earlier question")],
+                },
+                interrupted: false,
+                created_at: 1,
+            },
+            Event {
+                id: 2,
+                stream: channel.clone(),
+                source: None,
+                kind: EventKind::Assistant(AssistantTurn {
+                    parts: vec![Part::text("earlier answer")],
+                    reasoning: Vec::new(),
+                    calls: Vec::new(),
+                }),
+                interrupted: false,
+                created_at: 2,
+            },
+            Event {
+                id: 5,
+                stream: channel,
+                source: None,
+                kind: EventKind::User {
+                    parts: vec![Part::text("my just-sent prompt")],
+                },
+                interrupted: false,
+                created_at: 5,
+            },
+        ],
+        has_more: false,
+    });
+
+    // Historical events #1 and #2 MUST render, while own Ack'd event #5 is cleanly suppressed.
+    assert_eq!(synced.len(), 2);
+    assert!(matches!(&synced[0], StreamOutput::Block(b) if b.contains("earlier question")));
+    assert!(matches!(&synced[1], StreamOutput::Block(b) if b.contains("earlier answer")));
+    Ok(())
+}

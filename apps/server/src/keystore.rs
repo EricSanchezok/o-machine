@@ -191,6 +191,22 @@ impl Keystore {
 
     /// Atomically persists an updated [`SignedIdentityProfile`] to `identity_profile.json`.
     pub fn persist_profile(&self, profile: &SignedIdentityProfile) -> Result<()> {
+        ensure_secure_dir(&self.identity_dir)?;
+        write_json_atomic(&self.identity_profile_path(), profile)?;
+        Ok(())
+    }
+
+    /// Atomically persists a rotated `0600` Ed25519 hot signing key, updated [`IdentityLog`], and
+    /// re-signed [`SignedIdentityProfile`] to `identity/`.
+    pub fn persist_rotation(
+        &self,
+        log: &IdentityLog,
+        profile: &SignedIdentityProfile,
+        signing_key: &SigningKeySecret,
+    ) -> Result<()> {
+        ensure_secure_dir(&self.identity_dir)?;
+        write_signing_key_0600(&self.signing_key_path(), signing_key)?;
+        write_json_atomic(&self.identity_log_path(), log)?;
         write_json_atomic(&self.identity_profile_path(), profile)?;
         Ok(())
     }
@@ -233,9 +249,7 @@ impl Keystore {
         next_profile.updated_at = now_ms;
         let signed_profile = sign_profile(&rotated.signing_key, next_profile);
 
-        write_signing_key_0600(&self.signing_key_path(), &rotated.signing_key)?;
-        write_json_atomic(&self.identity_log_path(), &rotated.log)?;
-        write_json_atomic(&self.identity_profile_path(), &signed_profile)?;
+        self.persist_rotation(&rotated.log, &signed_profile, &rotated.signing_key)?;
 
         Ok(RotatedKeystore {
             log: rotated.log,

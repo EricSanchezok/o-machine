@@ -184,6 +184,7 @@ async fn collect_ask_turn(
     let mut ack_event_id: Option<u64> = None;
     let mut replies: Vec<Event> = Vec::new();
     let mut stream_err: Option<String> = None;
+    let mut completed_turn = false;
 
     while let Some(frame_res) = conn.recv().await {
         let frame = frame_res?;
@@ -207,6 +208,7 @@ async fn collect_ask_turn(
                 if show_thinking_stderr {
                     eprintln!("{}", error_badge(&format!("{code}: {message}"), mode));
                 }
+                continue;
             }
             DataServerFrame::Stream {
                 frame: StreamFrame::End { .. },
@@ -217,6 +219,7 @@ async fn collect_ask_turn(
                     write_stream_outputs(&mut std::io::stderr().lock(), &out);
                 }
                 if ack_event_id.is_some() {
+                    completed_turn = true;
                     break;
                 }
                 continue;
@@ -228,6 +231,12 @@ async fn collect_ask_turn(
             let out = renderer.handle_frame(frame);
             write_stream_outputs(&mut std::io::stderr().lock(), &out);
         }
+    }
+
+    if stream_err.is_none() && !completed_turn {
+        return Err(CliError::Gateway(gateway::GatewayError::WebSocket(
+            "data plane connection closed before turn completed".to_owned(),
+        )));
     }
     Ok((ack_event_id.unwrap_or(0), replies, stream_err))
 }

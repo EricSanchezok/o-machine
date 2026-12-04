@@ -74,13 +74,12 @@ impl ReconnectPolicy {
         let init_ms = u64::try_from(self.initial_delay.as_millis()).unwrap_or(u64::MAX);
         let max_ms = u64::try_from(self.max_delay.as_millis()).unwrap_or(u64::MAX);
         let ceiling = init_ms.saturating_mul(exp).min(max_ms);
-        let factor = jitter_unit.clamp(0.0, 1.0);
-        #[allow(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            clippy::cast_precision_loss
-        )]
-        let jittered_ms = ((ceiling as f64) * factor).round() as u64;
+        let scale = quantize_unit_ten_thousandths(jitter_unit);
+        let scaled = u128::from(ceiling)
+            .saturating_mul(u128::from(scale))
+            .saturating_add(5_000)
+            / 10_000;
+        let jittered_ms = u64::try_from(scaled).unwrap_or(ceiling);
         Some(Duration::from_millis(jittered_ms.min(ceiling)))
     }
 
@@ -282,7 +281,7 @@ impl OMachineClient {
         let token = self.config.token.clone();
 
         let bytes = self
-            .run_http_with_failover(move |http, base| {
+            .run_http_with_failover_policy(false, move |http, base| {
                 let body = body.clone();
                 let token = token.clone();
                 async move {
@@ -502,11 +501,27 @@ impl OMachineClient {
         F: Fn(reqwest::Client, String) -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
     {
+        self.run_http_with_failover_policy(true, op).await
+    }
+
+    async fn run_http_with_failover_policy<T, F, Fut>(
+        &self,
+        retry_on_timeout: bool,
+        op: F,
+    ) -> Result<T>
+    where
+        F: Fn(reqwest::Client, String) -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
         let active = self.endpoints.active_endpoint();
         let http = self.endpoints.http_for(&active).clone();
         match op(http, active).await {
             Ok(val) => Ok(val),
-            Err(err) if err.is_retryable() && self.endpoints.len() > 1 => {
+            Err(err)
+                if err.is_retryable()
+                    && (retry_on_timeout || !matches!(err, GatewayError::Timeout(_)))
+                    && self.endpoints.len() > 1 =>
+            {
                 let best = self
                     .endpoints
                     .probe_and_select(
@@ -520,6 +535,24 @@ impl OMachineClient {
             Err(err) => Err(err),
         }
     }
+}
+
+fn quantize_unit_ten_thousandths(unit: f64) -> u64 {
+    if !unit.is_finite() {
+        return 10_000;
+    }
+    let clamped = unit.clamp(0.0, 1.0);
+    let mut lo: u32 = 0;
+    let mut hi: u32 = 10_000;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if f64::from(mid) / 10_000.0 < clamped {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    u64::from(lo)
 }
 
 fn parse_blob_meta_headers(id: &BlobId, headers: &reqwest::header::HeaderMap) -> BlobMeta {

@@ -36,8 +36,7 @@ pub(super) struct ClientWsSession<Out, In> {
 
 enum ClientOutCmd {
     Payload(WirePayload),
-    Pong(Bytes),
-    Close,
+    Close(tokio::sync::oneshot::Sender<()>),
 }
 
 impl<Out, In> ClientWsSession<Out, In>
@@ -76,6 +75,7 @@ where
 
         let (ws_tx, ws_rx) = ws_stream.split();
         let (out_tx, out_rx) = mpsc::channel::<ClientOutCmd>(256);
+        let (pong_tx, pong_rx) = mpsc::channel::<Bytes>(16);
         let (in_tx, in_rx) = mpsc::channel::<Result<In>>(256);
 
         let cancel = CancelToken::new();
@@ -86,6 +86,7 @@ where
         spawn_client_writer(
             ws_tx,
             out_rx,
+            pong_rx,
             in_tx.clone(),
             ClientWriterConfig {
                 ping_interval: config.ping_interval,
@@ -98,7 +99,7 @@ where
         );
         spawn_client_reader(
             ws_rx,
-            out_tx.clone(),
+            pong_tx,
             in_tx,
             ClientReaderConfig {
                 codec: negotiated_codec,
@@ -137,7 +138,15 @@ where
     }
 
     pub(super) async fn close(&self) {
-        let _ = self.outbound_tx.send(ClientOutCmd::Close).await;
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        if self
+            .outbound_tx
+            .send(ClientOutCmd::Close(done_tx))
+            .await
+            .is_ok()
+        {
+            let _ = tokio::time::timeout(Duration::from_secs(2), done_rx).await;
+        }
         self.cancel.cancel();
     }
 }
@@ -195,6 +204,7 @@ fn build_ws_request(
 fn spawn_client_writer<S, In>(
     mut ws_tx: S,
     mut out_rx: mpsc::Receiver<ClientOutCmd>,
+    mut pong_rx: mpsc::Receiver<Bytes>,
     in_tx: mpsc::Sender<Result<In>>,
     cfg: ClientWriterConfig,
 ) where
@@ -213,6 +223,15 @@ fn spawn_client_writer<S, In>(
                 () = cfg.cancel.cancelled() => {
                     let _ = tokio::time::timeout(cfg.write_timeout, ws_tx.close()).await;
                     break;
+                }
+                Some(pong_bytes) = pong_rx.recv() => {
+                    if send_ws(&mut ws_tx, Message::Pong(pong_bytes), cfg.write_timeout)
+                        .await
+                        .is_err()
+                    {
+                        cfg.cancel.cancel();
+                        break;
+                    }
                 }
                 maybe_cmd = out_rx.recv() => {
                     if !handle_writer_cmd(&mut ws_tx, maybe_cmd, &in_tx, cfg.write_timeout, &cfg.cancel).await {
@@ -265,22 +284,18 @@ where
             }
             true
         }
-        Some(ClientOutCmd::Pong(bytes)) => {
-            if send_ws(ws_tx, Message::Pong(bytes), write_timeout)
-                .await
-                .is_err()
-            {
-                cancel.cancel();
-                return false;
-            }
-            true
-        }
-        Some(ClientOutCmd::Close) | None => {
+        Some(ClientOutCmd::Close(done_tx)) => {
             let close = Message::Close(Some(CloseFrame {
                 code: tungstenite::protocol::frame::coding::CloseCode::Normal,
                 reason: "client closing".into(),
             }));
             let _ = tokio::time::timeout(write_timeout, ws_tx.send(close)).await;
+            let _ = tokio::time::timeout(write_timeout, ws_tx.close()).await;
+            let _ = done_tx.send(());
+            cancel.cancel();
+            false
+        }
+        None => {
             let _ = tokio::time::timeout(write_timeout, ws_tx.close()).await;
             cancel.cancel();
             false
@@ -298,7 +313,7 @@ struct ClientReaderConfig {
 
 fn spawn_client_reader<R, In>(
     mut ws_rx: R,
-    pong_tx: mpsc::Sender<ClientOutCmd>,
+    pong_tx: mpsc::Sender<Bytes>,
     in_tx: mpsc::Sender<Result<In>>,
     cfg: ClientReaderConfig,
 ) where
@@ -332,15 +347,12 @@ fn spawn_client_reader<R, In>(
                             }
                         }
                         Message::Ping(bytes) => {
-                            let _ = pong_tx.try_send(ClientOutCmd::Pong(bytes));
+                            let _ = pong_tx.try_send(bytes);
                         }
                         Message::Pong(_) | Message::Frame(_) => {}
                         Message::Close(frame) => {
-                            let reason = frame.map_or_else(
-                                || "peer closed".to_owned(),
-                                |f| format!("{} ({})", f.code, f.reason),
-                            );
-                            let _ = in_tx.send(Err(GatewayError::Closed(reason))).await;
+                            let err = map_close_frame_error(frame);
+                            let _ = in_tx.send(Err(err)).await;
                             break;
                         }
                     }
@@ -353,6 +365,22 @@ fn spawn_client_reader<R, In>(
         }
         cfg.cancel.cancel();
     });
+}
+
+fn map_close_frame_error(frame: Option<CloseFrame>) -> GatewayError {
+    use tungstenite::protocol::frame::coding::CloseCode;
+    let Some(f) = frame else {
+        return GatewayError::WebSocket("peer closed connection".to_owned());
+    };
+    let detail = format!("{} ({})", f.code, f.reason);
+    match f.code {
+        CloseCode::Policy => GatewayError::Unauthorized(detail),
+        CloseCode::Invalid | CloseCode::Unsupported | CloseCode::Protocol => {
+            GatewayError::InvalidArgument(detail)
+        }
+        CloseCode::Size => GatewayError::FrameTooLarge { max_bytes: 0 },
+        _ => GatewayError::WebSocket(format!("peer closed: {detail}")),
+    }
 }
 
 fn payload_to_tungstenite(payload: WirePayload) -> Message {

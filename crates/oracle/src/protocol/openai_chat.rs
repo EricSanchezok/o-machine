@@ -19,10 +19,10 @@ use serde_json::json;
 
 use super::{
     DispatchTarget, PreparedHttpRequest, SseAccumulator, TokenCounts, build_endpoint_url,
-    concat_system_text, insert_header, merge_extra, parse_tool_args,
+    classify_sse_stream_error, concat_system_text, deep_merge_extra, format_tool_result_text,
+    insert_header, normalize_finish_reason, parse_tool_args,
 };
 use crate::config::WireProtocol;
-use crate::error::is_context_overflow;
 use crate::media::{ResolvedPart, encode_base64, materialize_parts};
 use crate::sse::SseEvent;
 
@@ -62,16 +62,12 @@ pub(crate) async fn build_request(
                     target.interleaved_reasoning_field,
                 ));
             }
-            EventKind::CapabilityResult { call_id, parts, .. } => {
-                let resolved = materialize_parts(
-                    parts,
-                    blobs,
-                    target.model_spec,
-                    WireProtocol::OpenAiChat,
-                    target.max_inline_blob_bytes,
-                )
-                .await?;
-                let content = join_resolved_text(&resolved);
+            EventKind::CapabilityResult {
+                call_id,
+                parts,
+                is_error,
+            } => {
+                let content = format_tool_result_text(parts, *is_error);
                 messages.push(json!({
                     "role": "tool",
                     "tool_call_id": call_id,
@@ -116,7 +112,7 @@ pub(crate) async fn build_request(
             obj.insert("reasoning_effort".to_owned(), json!(effort));
         }
     }
-    merge_extra(&mut body, req.extra);
+    deep_merge_extra(&mut body, req.extra);
 
     Ok(PreparedHttpRequest { url, headers, body })
 }
@@ -126,7 +122,15 @@ fn encode_user_content(parts: &[ResolvedPart]) -> Value {
         .iter()
         .any(|part| matches!(part, ResolvedPart::Binary { .. }));
     if !has_binary {
-        return Value::String(join_resolved_text(parts));
+        let joined = parts
+            .iter()
+            .filter_map(|part| match part {
+                ResolvedPart::Text(text) => Some(text.as_str()),
+                ResolvedPart::Binary { .. } => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Value::String(joined);
     }
 
     let blocks: Vec<Value> = parts
@@ -213,22 +217,6 @@ fn encode_assistant_turn(turn: &AssistantTurn, interleaved_reasoning_field: Opti
     Value::Object(msg)
 }
 
-fn join_resolved_text(parts: &[ResolvedPart]) -> String {
-    let mut out = Vec::new();
-    for part in parts {
-        match part {
-            ResolvedPart::Text(text) => out.push(text.clone()),
-            ResolvedPart::Binary { mime, name, .. } => {
-                out.push(format!(
-                    "[binary attachment {} ({mime})]",
-                    name.as_deref().unwrap_or("unnamed")
-                ));
-            }
-        }
-    }
-    out.join("\n")
-}
-
 #[derive(Default)]
 struct PendingToolCall {
     id: String,
@@ -280,12 +268,7 @@ impl SseAccumulator for OpenAiChatAccumulator {
 
         if let Some(err_obj) = chunk.error {
             let msg = err_obj.message.unwrap_or_else(|| trimmed.to_owned());
-            let kind = if is_context_overflow(&msg) {
-                OracleErrorKind::ContextOverflow
-            } else {
-                OracleErrorKind::Unavailable
-            };
-            return Err(KernelError::oracle(kind, msg));
+            return Err(classify_sse_stream_error(msg));
         }
 
         if let Some(usage) = chunk.usage {
@@ -331,8 +314,16 @@ impl SseAccumulator for OpenAiChatAccumulator {
                         entry.id = id;
                     }
                     if let Some(func) = tc.function {
-                        if let Some(name) = func.name {
-                            entry.name.push_str(&name);
+                        if let Some(name) = func.name
+                            && !name.is_empty()
+                        {
+                            // Guard against OpenAI-compatible vendors that repeat the full function
+                            // name on every subsequent delta chunk.
+                            if entry.name.is_empty() {
+                                entry.name = name;
+                            } else if entry.name != name {
+                                entry.name.push_str(&name);
+                            }
                         }
                         if let Some(args) = func.arguments {
                             entry.args_buf.push_str(&args);
@@ -379,15 +370,8 @@ impl SseAccumulator for OpenAiChatAccumulator {
                 .collect()
         };
 
-        let finish_reason = if cancelled {
-            FinishReason::Cancelled
-        } else if let Some(reason) = self.finish_reason {
-            reason
-        } else if !calls.is_empty() {
-            FinishReason::ToolCalls
-        } else {
-            FinishReason::Stop
-        };
+        let finish_reason =
+            normalize_finish_reason(cancelled, self.finish_reason, !calls.is_empty());
 
         InferOutcome {
             turn: AssistantTurn {

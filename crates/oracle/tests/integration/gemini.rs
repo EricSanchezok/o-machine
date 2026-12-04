@@ -129,3 +129,108 @@ async fn gemini_uses_header_auth_resolves_function_names_and_separates_cached_an
     assert_eq!(outcome.usage.reasoning_tokens, 45);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gemini_preserves_multi_call_signatures_unique_ids_and_deep_merges_extra() -> TestResult {
+    let server = MockServer::start(vec![
+        MockResponse::sse(&[
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"tool_a\",\"args\":{}},\"thoughtSignature\":\"sig_a\"},{\"functionCall\":{\"name\":\"tool_b\",\"args\":{}},\"thoughtSignature\":\"sig_b\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+        ]),
+        MockResponse::sse(&[
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"tool_c\",\"args\":{}}}]},\"finishReason\":\"STOP\"}]}\n\n",
+        ]),
+    ])
+    .await?;
+
+    let mut cfg = OracleConfig::default();
+    cfg.providers.insert(
+        "google".to_owned(),
+        ProviderConfig::new(WireProtocol::Gemini, server.url(), Some("k".to_owned())),
+    );
+    let router = OracleRouter::new(cfg)?;
+    let blobs = InMemoryBlobStore::new();
+    let cancel = CancelToken::new();
+
+    let ctx1 = Context {
+        system: Vec::new(),
+        items: vec![EventKind::User {
+            parts: vec![Part::text("step 1")],
+        }],
+    };
+    let extra = json!({ "generationConfig": { "topP": 0.8 } });
+    let turn1 = router
+        .infer(
+            InferRequest {
+                model: "google/gemini-4-argon",
+                context: &ctx1,
+                capabilities: &[],
+                temperature: Some(0.2),
+                max_tokens: Some(512),
+                reasoning_effort: Some("low"),
+                extra: extra.as_object(),
+            },
+            &blobs,
+            &cancel,
+            &|_| {},
+        )
+        .await?;
+
+    assert_eq!(turn1.turn.calls.len(), 2);
+    assert_ne!(turn1.turn.calls[0].call_id, turn1.turn.calls[1].call_id);
+
+    // Replay turn1 into turn2: both functionCall thoughtSignatures must replay directly on their calls,
+    // and synthetic call IDs in turn2 must never collide with turn1.
+    let ctx2 = Context {
+        system: Vec::new(),
+        items: vec![
+            EventKind::User {
+                parts: vec![Part::text("step 1")],
+            },
+            EventKind::Assistant(turn1.turn.clone()),
+            EventKind::CapabilityResult {
+                call_id: turn1.turn.calls[0].call_id.clone(),
+                parts: vec![Part::text("res_a")],
+                is_error: false,
+            },
+            EventKind::CapabilityResult {
+                call_id: turn1.turn.calls[1].call_id.clone(),
+                parts: vec![Part::text("res_b")],
+                is_error: false,
+            },
+        ],
+    };
+    let turn2 = router
+        .infer(
+            InferRequest {
+                model: "google/gemini-4-argon",
+                context: &ctx2,
+                capabilities: &[],
+                temperature: None,
+                max_tokens: None,
+                reasoning_effort: None,
+                extra: None,
+            },
+            &blobs,
+            &cancel,
+            &|_| {},
+        )
+        .await?;
+
+    assert_ne!(turn2.turn.calls[0].call_id, turn1.turn.calls[0].call_id);
+    assert_ne!(turn2.turn.calls[0].call_id, turn1.turn.calls[1].call_id);
+
+    let recorded = server.recorded();
+    let req1 = recorded[0].json_body()?;
+    // Deep merge preserved maxOutputTokens + thinkingConfig while adding topP.
+    assert_eq!(req1["generationConfig"]["maxOutputTokens"], 512);
+    assert_eq!(
+        req1["generationConfig"]["thinkingConfig"]["includeThoughts"],
+        true
+    );
+    assert_eq!(req1["generationConfig"]["topP"], 0.8);
+
+    let req2 = recorded[1].json_body()?;
+    assert_eq!(req2["contents"][1]["parts"][0]["thoughtSignature"], "sig_a");
+    assert_eq!(req2["contents"][1]["parts"][1]["thoughtSignature"], "sig_b");
+    Ok(())
+}

@@ -19,7 +19,8 @@ use kernel::{KernelError, Result, StoreErrorKind};
 use proto::Value;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Transaction, params, params_from_iter};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::task::JoinHandle;
 use tracing::warn;
 
 use crate::sqlite::codec::{
@@ -35,14 +36,19 @@ const TELEMETRY_FLUSH_INTERVAL: Duration = Duration::from_millis(200);
 enum TelemetryCmd {
     Record(TelemetryEntry),
     Flush(oneshot::Sender<Result<()>>),
+    Shutdown(oneshot::Sender<Result<()>>),
 }
 
-/// Durable SQLite implementation of [`Telemetry`] with asynchronous micro-batch commits.
+/// Durable SQLite implementation of [`Telemetry`] with asynchronous micro-batch commits and
+/// managed graceful drain/shutdown lifecycle.
 #[derive(Clone)]
 pub struct SqliteTelemetry {
     db: SqliteDb,
     tx: mpsc::Sender<TelemetryCmd>,
     dropped: Arc<AtomicU64>,
+    enqueued_seq: Arc<AtomicU64>,
+    flushed_seq: Arc<AtomicU64>,
+    task: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
 impl std::fmt::Debug for SqliteTelemetry {
@@ -55,32 +61,72 @@ impl std::fmt::Debug for SqliteTelemetry {
 }
 
 impl SqliteTelemetry {
-    /// Spawns the background micro-batch writer task bound to `db`.
+    /// Spawns the managed background micro-batch writer task bound to `db`.
     #[must_use]
     pub fn spawn(db: SqliteDb) -> Self {
         let (tx, rx) = mpsc::channel(TELEMETRY_CHANNEL_CAPACITY);
         let dropped = Arc::new(AtomicU64::new(0));
-        let worker_db = db.clone();
-        tokio::spawn(run_batcher_loop(worker_db, rx));
-        Self { db, tx, dropped }
+        let enqueued_seq = Arc::new(AtomicU64::new(0));
+        let flushed_seq = Arc::new(AtomicU64::new(0));
+        let handle = tokio::spawn(run_batcher_loop(db.clone(), rx, Arc::clone(&dropped)));
+        Self {
+            db,
+            tx,
+            dropped,
+            enqueued_seq,
+            flushed_seq,
+            task: Arc::new(Mutex::new(Some(handle))),
+        }
     }
 
-    /// Number of telemetry records dropped due to extreme channel saturation.
+    /// Number of telemetry records dropped due to channel saturation or failed batch commits.
     #[must_use]
     pub fn dropped_count(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Flushes remaining buffered telemetry and terminates the background batcher task so no
+    /// further writes occur after shutdown WAL checkpointing.
+    pub async fn shutdown(&self) -> Result<()> {
+        let target = self.enqueued_seq.load(Ordering::Acquire);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let outcome = if self.tx.send(TelemetryCmd::Shutdown(reply_tx)).await.is_ok() {
+            match reply_rx.await {
+                Ok(res) => res,
+                Err(_) => Ok(()),
+            }
+        } else {
+            Ok(())
+        };
+        if let Some(handle) = self.task.lock().await.take()
+            && let Err(err) = handle.await
+        {
+            warn!(error = %err, "sqlite telemetry batcher task join error during shutdown");
+        }
+        if outcome.is_ok() {
+            self.flushed_seq.fetch_max(target, Ordering::Release);
+        }
+        outcome
+    }
+
+    async fn flush_if_dirty(&self) -> Result<()> {
+        if self.flushed_seq.load(Ordering::Acquire) < self.enqueued_seq.load(Ordering::Acquire) {
+            self.flush().await?;
+        }
+        Ok(())
     }
 }
 
 #[async_trait]
 impl Telemetry for SqliteTelemetry {
     fn record(&self, entry: TelemetryEntry) {
+        self.enqueued_seq.fetch_add(1, Ordering::AcqRel);
         if self.tx.try_send(TelemetryCmd::Record(entry)).is_err() {
             let count = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
             if count == 1 || count.is_multiple_of(256) {
                 warn!(
                     dropped_total = count,
-                    "sqlite telemetry channel saturated; dropping telemetry record"
+                    "sqlite telemetry channel saturated or stopped; dropping telemetry record"
                 );
             }
         }
@@ -95,7 +141,7 @@ impl Telemetry for SqliteTelemetry {
         if limit == 0 || start_ms > end_ms {
             return Ok(Vec::new());
         }
-        self.flush().await?;
+        self.flush_if_dirty().await?;
         let lim = usize_to_i64_sat(limit);
         self.db
             .read(move |conn| {
@@ -139,7 +185,7 @@ impl Telemetry for SqliteTelemetry {
         if limit == 0 || start_ms > end_ms {
             return Ok(Vec::new());
         }
-        self.flush().await?;
+        self.flush_if_dirty().await?;
         let prefix = caller_prefix.filter(|p| !p.is_empty()).map(str::to_owned);
         let lim = usize_to_i64_sat(limit);
 
@@ -200,7 +246,7 @@ impl Telemetry for SqliteTelemetry {
         if start_ms > end_ms {
             return Ok(UsageSummary::default());
         }
-        self.flush().await?;
+        self.flush_if_dirty().await?;
         let prefix = caller_prefix.filter(|p| !p.is_empty()).map(str::to_owned);
 
         self.db
@@ -245,7 +291,7 @@ impl Telemetry for SqliteTelemetry {
         if limit == 0 || start_ms > end_ms {
             return Ok(Vec::new());
         }
-        self.flush().await?;
+        self.flush_if_dirty().await?;
         let prefix = kind_prefix.filter(|p| !p.is_empty()).map(str::to_owned);
         let lim = usize_to_i64_sat(limit);
 
@@ -292,6 +338,7 @@ impl Telemetry for SqliteTelemetry {
     }
 
     async fn flush(&self) -> Result<()> {
+        let target = self.enqueued_seq.load(Ordering::Acquire);
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(TelemetryCmd::Flush(reply_tx))
@@ -302,12 +349,16 @@ impl Telemetry for SqliteTelemetry {
                     "sqlite telemetry batcher task is stopped",
                 )
             })?;
-        reply_rx.await.map_err(|_| {
+        let res = reply_rx.await.map_err(|_| {
             KernelError::store(
                 StoreErrorKind::Unavailable,
                 "sqlite telemetry flush barrier dropped",
             )
-        })?
+        })?;
+        if res.is_ok() {
+            self.flushed_seq.fetch_max(target, Ordering::Release);
+        }
+        res
     }
 }
 
@@ -336,7 +387,11 @@ fn append_prefix_clause(
     }
 }
 
-async fn run_batcher_loop(db: SqliteDb, mut rx: mpsc::Receiver<TelemetryCmd>) {
+async fn run_batcher_loop(
+    db: SqliteDb,
+    mut rx: mpsc::Receiver<TelemetryCmd>,
+    dropped: Arc<AtomicU64>,
+) {
     let mut pending: Vec<TelemetryEntry> = Vec::with_capacity(TELEMETRY_BATCH_SIZE);
     let mut waiters: Vec<oneshot::Sender<Result<()>>> = Vec::new();
     let mut tick = tokio::time::interval(TELEMETRY_FLUSH_INTERVAL);
@@ -348,26 +403,38 @@ async fn run_batcher_loop(db: SqliteDb, mut rx: mpsc::Receiver<TelemetryCmd>) {
                 match maybe_cmd {
                     Some(TelemetryCmd::Record(entry)) => {
                         pending.push(entry);
-                        drain_ready_commands(&mut rx, &mut pending, &mut waiters);
-                        if pending.len() >= TELEMETRY_BATCH_SIZE || !waiters.is_empty() {
-                            commit_batch(&db, &mut pending, &mut waiters).await;
+                        let shutdown = drain_ready_commands(&mut rx, &mut pending, &mut waiters);
+                        if shutdown || pending.len() >= TELEMETRY_BATCH_SIZE || !waiters.is_empty() {
+                            commit_batch(&db, &mut pending, &mut waiters, &dropped).await;
+                        }
+                        if shutdown {
+                            break;
                         }
                     }
                     Some(TelemetryCmd::Flush(reply)) => {
                         waiters.push(reply);
-                        drain_ready_commands(&mut rx, &mut pending, &mut waiters);
-                        commit_batch(&db, &mut pending, &mut waiters).await;
+                        let shutdown = drain_ready_commands(&mut rx, &mut pending, &mut waiters);
+                        commit_batch(&db, &mut pending, &mut waiters, &dropped).await;
+                        if shutdown {
+                            break;
+                        }
+                    }
+                    Some(TelemetryCmd::Shutdown(reply)) => {
+                        waiters.push(reply);
+                        drain_all_on_shutdown(&mut rx, &mut pending, &mut waiters);
+                        commit_batch(&db, &mut pending, &mut waiters, &dropped).await;
+                        break;
                     }
                     None => {
                         if !pending.is_empty() || !waiters.is_empty() {
-                            commit_batch(&db, &mut pending, &mut waiters).await;
+                            commit_batch(&db, &mut pending, &mut waiters, &dropped).await;
                         }
                         break;
                     }
                 }
             }
             _ = tick.tick(), if !pending.is_empty() => {
-                commit_batch(&db, &mut pending, &mut waiters).await;
+                commit_batch(&db, &mut pending, &mut waiters, &dropped).await;
             }
         }
     }
@@ -377,12 +444,35 @@ fn drain_ready_commands(
     rx: &mut mpsc::Receiver<TelemetryCmd>,
     pending: &mut Vec<TelemetryEntry>,
     waiters: &mut Vec<oneshot::Sender<Result<()>>>,
-) {
+) -> bool {
+    let mut shutdown = false;
     while pending.len() < TELEMETRY_BATCH_SIZE {
         match rx.try_recv() {
             Ok(TelemetryCmd::Record(entry)) => pending.push(entry),
             Ok(TelemetryCmd::Flush(reply)) => waiters.push(reply),
+            Ok(TelemetryCmd::Shutdown(reply)) => {
+                waiters.push(reply);
+                shutdown = true;
+                break;
+            }
             Err(_) => break,
+        }
+    }
+    if shutdown {
+        drain_all_on_shutdown(rx, pending, waiters);
+    }
+    shutdown
+}
+
+fn drain_all_on_shutdown(
+    rx: &mut mpsc::Receiver<TelemetryCmd>,
+    pending: &mut Vec<TelemetryEntry>,
+    waiters: &mut Vec<oneshot::Sender<Result<()>>>,
+) {
+    while let Ok(cmd) = rx.try_recv() {
+        match cmd {
+            TelemetryCmd::Record(entry) => pending.push(entry),
+            TelemetryCmd::Flush(reply) | TelemetryCmd::Shutdown(reply) => waiters.push(reply),
         }
     }
 }
@@ -391,7 +481,9 @@ async fn commit_batch(
     db: &SqliteDb,
     pending: &mut Vec<TelemetryEntry>,
     waiters: &mut Vec<oneshot::Sender<Result<()>>>,
+    dropped: &AtomicU64,
 ) {
+    let batch_len = u64::try_from(pending.len()).unwrap_or(u64::MAX);
     let outcome = if pending.is_empty() {
         Ok(())
     } else {
@@ -401,7 +493,17 @@ async fn commit_batch(
     };
 
     if let Err(ref err) = outcome {
-        warn!(error = %err, "sqlite telemetry batch commit failed");
+        if batch_len > 0 {
+            let total = dropped.fetch_add(batch_len, Ordering::Relaxed) + batch_len;
+            warn!(
+                error = %err,
+                dropped_batch = batch_len,
+                dropped_total = total,
+                "sqlite telemetry batch commit failed"
+            );
+        } else {
+            warn!(error = %err, "sqlite telemetry batch commit failed");
+        }
     }
     for waiter in waiters.drain(..) {
         let _ = waiter.send(match &outcome {

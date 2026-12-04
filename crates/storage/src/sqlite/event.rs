@@ -46,7 +46,7 @@ impl SqliteEventStore {
 #[async_trait]
 impl EventStore for SqliteEventStore {
     async fn append(&self, event: NewEvent) -> Result<AppendOutcome> {
-        let created_at = self.clock.now_ms();
+        let clock = Arc::clone(&self.clock);
         let source_json = event
             .source
             .as_ref()
@@ -75,6 +75,7 @@ impl EventStore for SqliteEventStore {
                     }
                 }
 
+                let created_at = clock.now_ms();
                 tx.execute(
                     "INSERT INTO events
                         (stream_kind, stream_key, source_json, kind_json, interrupted, idempotency_key, created_at)

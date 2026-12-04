@@ -5,7 +5,8 @@
 //! Pre-upgrade HTTP/WebSocket authentication extraction and structured HTTP error mapping.
 
 use axum::Json;
-use axum::http::header::{AUTHORIZATION, CONTENT_RANGE, SEC_WEBSOCKET_PROTOCOL};
+use axum::body::{Body, Bytes, to_bytes};
+use axum::http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, SEC_WEBSOCKET_PROTOCOL};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use kernel::KernelError;
@@ -32,6 +33,26 @@ pub(super) fn extract_http_bearer(headers: &HeaderMap) -> Result<String> {
         })?;
     parse_bearer_authorization(raw)
         .ok_or_else(|| GatewayError::Unauthorized("malformed Authorization header".to_owned()))
+}
+
+/// Reads an HTTP request body up to `max_bytes` strictly *after* authentication has succeeded,
+/// rejecting oversized `Content-Length` headers before allocating any buffer.
+pub(super) async fn read_bounded_body(
+    headers: &HeaderMap,
+    body: Body,
+    max_bytes: usize,
+) -> Result<Bytes> {
+    if let Some(cl) = headers
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        && cl > max_bytes
+    {
+        return Err(GatewayError::PayloadTooLarge { max_bytes });
+    }
+    to_bytes(body, max_bytes)
+        .await
+        .map_err(|_| GatewayError::PayloadTooLarge { max_bytes })
 }
 
 /// Extracts bearer token and negotiated codec subprotocol for WebSocket upgrades.

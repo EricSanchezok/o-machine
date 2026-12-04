@@ -31,18 +31,22 @@ use crate::gateway::data::DataPlaneState;
 use crate::gateway::identity::{IDENTITY_LOG_STATE_KEY, IDENTITY_PROFILE_STATE_KEY, LiveIdentity};
 use crate::gateway::pairing::{PAIRING_STATE_PREFIX, PairingStore};
 use crate::oracle::Oracle;
-use crate::runtime::{LiveConfig, PriorityInbox};
+use crate::runtime::{
+    LiveConfig, PriorityInbox, RuntimeConfigPatch, RuntimeConfigView, StaticSlot,
+};
 use crate::store::{BlobMeta, BlobStore, EventStore, StateStore};
 use crate::telemetry::{RuntimeMetrics, Telemetry};
 
 pub use auth::{TokenPolicy, TokenSummary};
 pub use data::DataSession;
+pub use identity::IdentitySink;
 pub use pairing::{DEFAULT_PAIRING_TTL, MAX_PAIRING_TTL, MIN_PAIRING_TTL, PairingPolicy};
 
 pub(crate) use data::pending_channel_key;
 
-/// Canonical `StateStore` key persisting operator-configured `Zone 0C` static prompt slots.
-pub(crate) const STATIC_SLOTS_STATE_KEY: &str = "kernel:runtime:static_slots";
+/// Canonical `StateStore` key persisting runtime configuration & static slot overrides layered on
+/// top of boot defaults across daemon restarts.
+pub(crate) const RUNTIME_CONFIG_OVERRIDES_KEY: &str = "kernel:runtime:config_overrides";
 
 pub(crate) struct GatewayInit {
     pub(crate) clock: Arc<dyn Clock>,
@@ -75,6 +79,9 @@ pub struct Gateway {
     tokens: TokenStore,
     pairings: PairingStore,
     identity: RwLock<Option<LiveIdentity>>,
+    identity_sink: RwLock<Option<Arc<dyn IdentitySink>>>,
+    identity_op_lock: tokio::sync::Mutex<()>,
+    config_op_lock: tokio::sync::Mutex<()>,
     data_plane: RwLock<DataPlaneState>,
     active_foreground_abort: Arc<Mutex<Option<(u64, CancelToken)>>>,
     session_stream_capacity: usize,
@@ -120,6 +127,9 @@ impl Gateway {
             tokens: TokenStore::new(),
             pairings: PairingStore::new(),
             identity: RwLock::new(None),
+            identity_sink: RwLock::new(None),
+            identity_op_lock: tokio::sync::Mutex::new(()),
+            config_op_lock: tokio::sync::Mutex::new(()),
             data_plane: RwLock::new(DataPlaneState::default()),
             active_foreground_abort: Arc::new(Mutex::new(None)),
             session_stream_capacity: init.session_stream_capacity.max(1),
@@ -130,23 +140,119 @@ impl Gateway {
         }
     }
 
-    /// Reloads persisted bearer tokens, active pairing tickets, static prompt slots, and
-    /// crash-interrupted `Channel` inputs.
+    /// Reloads persisted bearer tokens, active pairing tickets, runtime config & static slot
+    /// overrides, and crash-interrupted `Channel` inputs.
     pub(crate) async fn reload_and_recover(&self) -> Result<usize> {
         let token_count = self.tokens.reload_from_state(self.state.as_ref()).await?;
         let _ = self
             .pairings
             .reload_from_state(self.state.as_ref(), self.clock.now_ms())
             .await?;
-        if let Some(slots) = self
+        if let Some(overrides) = self
             .state
-            .get_typed::<Vec<crate::runtime::StaticSlot>>(STATIC_SLOTS_STATE_KEY)
+            .get_typed::<RuntimeConfigPatch>(RUNTIME_CONFIG_OVERRIDES_KEY)
             .await?
         {
-            self.live_config.replace_static_slots(slots)?;
+            let _ = self.live_config.apply_patch(&overrides)?;
         }
         self.recover_pending_channel_inputs().await?;
         Ok(token_count)
+    }
+
+    /// Validates, durably persists into `StateStore`, and applies a partial [`RuntimeConfigPatch`]
+    /// atomically under serialized config ordering.
+    pub async fn apply_runtime_config_patch(
+        &self,
+        patch: RuntimeConfigPatch,
+    ) -> Result<RuntimeConfigView> {
+        let _guard = self.config_op_lock.lock().await;
+        self.live_config.validate_patch(&patch)?;
+        let roster_changed = patch.bot_roster_size.is_some();
+
+        let mut merged = self
+            .state
+            .get_typed::<RuntimeConfigPatch>(RUNTIME_CONFIG_OVERRIDES_KEY)
+            .await?
+            .unwrap_or_default();
+        merged.merge_from(&patch);
+        self.state
+            .set_typed(RUNTIME_CONFIG_OVERRIDES_KEY, &merged)
+            .await?;
+        let view = self.live_config.apply_patch(&patch)?;
+        if roster_changed && let Err(err) = self.bots.refresh_roster().await {
+            tracing::warn!(error = %err, "failed to refresh bot roster after bot_roster_size patch");
+        }
+        Ok(view)
+    }
+
+    /// Durably upserts a single `Zone 0C` / `Zone B0D` [`StaticSlot`] by `slot_id`.
+    pub async fn put_static_slot(&self, slot: StaticSlot) -> Result<usize> {
+        let id = slot.slot_id.trim();
+        if id.is_empty() {
+            return Err(KernelError::InvalidArgument(
+                "static slot 'slot_id' must not be empty".to_owned(),
+            ));
+        }
+        let clean = StaticSlot::new(id, slot.content);
+        let _guard = self.config_op_lock.lock().await;
+        let mut by_id: std::collections::BTreeMap<String, StaticSlot> = self
+            .live_config
+            .snapshot()
+            .static_slots
+            .iter()
+            .cloned()
+            .map(|s| (s.slot_id.clone(), s))
+            .collect();
+        by_id.insert(clean.slot_id.clone(), clean);
+        let next_slots: Vec<StaticSlot> = by_id.into_values().collect();
+        let count = next_slots.len();
+        self.persist_and_replace_slots_locked(next_slots).await?;
+        Ok(count)
+    }
+
+    /// Durably removes a [`StaticSlot`] by `slot_id`, returning `true` if one existed.
+    pub async fn delete_static_slot(&self, slot_id: &str) -> Result<bool> {
+        let target = slot_id.trim();
+        if target.is_empty() {
+            return Ok(false);
+        }
+        let _guard = self.config_op_lock.lock().await;
+        let current = self.live_config.snapshot();
+        let remaining: Vec<StaticSlot> = current
+            .static_slots
+            .iter()
+            .filter(|s| s.slot_id != target)
+            .cloned()
+            .collect();
+        if remaining.len() == current.static_slots.len() {
+            return Ok(false);
+        }
+        self.persist_and_replace_slots_locked(remaining).await?;
+        Ok(true)
+    }
+
+    /// Durably replaces the entire sorted `static_slots` list.
+    pub async fn replace_static_slots(&self, slots: Vec<StaticSlot>) -> Result<()> {
+        let _guard = self.config_op_lock.lock().await;
+        let preview_patch = RuntimeConfigPatch {
+            static_slots: Some(slots.clone()),
+            ..RuntimeConfigPatch::default()
+        };
+        self.live_config.validate_patch(&preview_patch)?;
+        self.persist_and_replace_slots_locked(slots).await
+    }
+
+    async fn persist_and_replace_slots_locked(&self, slots: Vec<StaticSlot>) -> Result<()> {
+        let mut merged = self
+            .state
+            .get_typed::<RuntimeConfigPatch>(RUNTIME_CONFIG_OVERRIDES_KEY)
+            .await?
+            .unwrap_or_default();
+        merged.static_slots = Some(slots.clone());
+        self.state
+            .set_typed(RUNTIME_CONFIG_OVERRIDES_KEY, &merged)
+            .await?;
+        self.live_config.replace_static_slots(slots)
     }
 
     fn require_blob_permission(&self, token: &str) -> Result<TokenPolicy> {

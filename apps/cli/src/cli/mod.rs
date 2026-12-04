@@ -22,6 +22,7 @@ pub mod token;
 pub mod ui;
 pub mod usage;
 
+use std::fmt;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
@@ -47,7 +48,9 @@ use crate::error::Result;
 use crate::target::TargetOptions;
 
 /// Top-level `om` terminal client parser.
-#[derive(Debug, Parser)]
+///
+/// Implements custom [`fmt::Debug`] so `--token` / `OMACHINE_TOKEN` is never printed in logs.
+#[derive(Parser)]
 #[command(
     name = "om",
     version,
@@ -77,6 +80,19 @@ pub struct Cli {
     /// Subcommand to execute.
     #[command(subcommand)]
     pub command: Command,
+}
+
+impl fmt::Debug for Cli {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Cli")
+            .field("cli_dir", &self.cli_dir)
+            .field("machine", &self.machine)
+            .field("endpoint", &self.endpoint)
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("json", &self.json)
+            .field("command", &self.command)
+            .finish()
+    }
 }
 
 impl Cli {

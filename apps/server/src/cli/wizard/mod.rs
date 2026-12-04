@@ -51,7 +51,10 @@ pub(super) async fn run_interactive_init(args: &InitArgs, mut config: DaemonConf
         .config
         .clone()
         .unwrap_or_else(|| ServerLayout::new(&data_dir).default_config_path());
-    let force = prompt_overwrite_if_needed(&data_dir, args.force)?;
+    let Some(force) = prompt_overwrite_if_needed(&data_dir, args.force)? else {
+        cliclack::outro_cancel("Setup cancelled. Existing identity preserved.")?;
+        return Ok(());
+    };
 
     let preview = render_review_table(&WizardReview {
         flow,
@@ -294,13 +297,13 @@ fn prompt_logging(base: &DaemonConfig) -> Result<(LogFormat, bool)> {
     Ok((log_format, log_file_enabled))
 }
 
-fn prompt_overwrite_if_needed(data_dir: &Path, force_flag: bool) -> Result<bool> {
+fn prompt_overwrite_if_needed(data_dir: &Path, force_flag: bool) -> Result<Option<bool>> {
     if force_flag {
-        return Ok(true);
+        return Ok(Some(true));
     }
     let keystore = Keystore::from_layout(&ServerLayout::new(data_dir));
     if !keystore.is_initialized() {
-        return Ok(false);
+        return Ok(Some(false));
     }
     cliclack::log::warning(format!(
         "An existing identity already lives at '{}'.",
@@ -309,7 +312,7 @@ fn prompt_overwrite_if_needed(data_dir: &Path, force_flag: bool) -> Result<bool>
     let overwrite = cliclack::confirm("Overwrite existing identity and generate a new MachineId?")
         .initial_value(false)
         .interact()?;
-    Ok(overwrite)
+    Ok(overwrite.then_some(true))
 }
 
 fn run_provision_with_spinner(params: InitParams) -> Result<crate::cli::init::InitResult> {

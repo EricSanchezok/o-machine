@@ -193,7 +193,14 @@ impl PriorityInbox {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-            if envelope.priority != Priority::Urgent && state.total_len() >= self.inner.max_depth {
+            let urgent_cap = self.inner.max_depth.saturating_mul(2).max(64);
+            if envelope.priority == Priority::Urgent {
+                if state.urgent.len() >= urgent_cap {
+                    return Err(KernelError::InboxSaturated {
+                        max_depth: urgent_cap,
+                    });
+                }
+            } else if state.total_len() >= self.inner.max_depth {
                 return Err(KernelError::InboxSaturated {
                     max_depth: self.inner.max_depth,
                 });

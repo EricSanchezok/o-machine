@@ -5,6 +5,9 @@
 //! Cryptographic KERI-inspired machine identity authority mounted on [`Gateway`]:
 //! installation, real-time challenge proofs, signed profile patches, and key rotation.
 
+use std::sync::Arc;
+
+use async_trait::async_trait;
 use proto::MachineId;
 use proto::identity::{
     FieldPatch, IdentityLog, IdentityProfilePatch, IdentitySnapshot, SignedIdentityProfile,
@@ -20,6 +23,23 @@ use crate::identity::{
 pub(super) const IDENTITY_LOG_STATE_KEY: &str = "kernel:identity:log";
 pub(super) const IDENTITY_PROFILE_STATE_KEY: &str = "kernel:identity:profile";
 
+/// Host durability hook persisting signed KERI identity updates immediately to the cryptographic
+/// keystore (`identity/identity_profile.json`, `identity/identity_log.json`, `identity/signing.key`)
+/// before publishing them into live memory.
+#[async_trait]
+pub trait IdentitySink: Send + Sync {
+    /// Atomically persists a re-signed [`SignedIdentityProfile`] to the host keystore.
+    async fn persist_profile(&self, profile: &SignedIdentityProfile) -> Result<()>;
+
+    /// Atomically persists a rotated key bundle (`log`, `profile`, `signing_key`) to the host keystore.
+    async fn persist_rotation(
+        &self,
+        log: &IdentityLog,
+        profile: &SignedIdentityProfile,
+        signing_key: &SigningKeySecret,
+    ) -> Result<()>;
+}
+
 pub(super) struct LiveIdentity {
     pub(super) log: IdentityLog,
     pub(super) profile: SignedIdentityProfile,
@@ -27,6 +47,23 @@ pub(super) struct LiveIdentity {
 }
 
 impl Gateway {
+    /// Installs an [`IdentitySink`] so runtime identity profile updates and key rotations flush
+    /// atomically to host disk before taking effect in memory.
+    pub fn set_identity_sink(&self, sink: Arc<dyn IdentitySink>) {
+        let mut guard = self
+            .identity_sink
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(sink);
+    }
+
+    fn identity_sink(&self) -> Option<Arc<dyn IdentitySink>> {
+        self.identity_sink
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Validates and installs the machine's cryptographic identity, persisting public `log` and
     /// `profile` into [`crate::store::StateStore`] while keeping `signing_key` strictly in memory.
     pub async fn install_identity(
@@ -35,6 +72,7 @@ impl Gateway {
         profile: SignedIdentityProfile,
         signing_key: SigningKeySecret,
     ) -> Result<MachineId> {
+        let _op_guard = self.identity_op_lock.lock().await;
         let verified = verify_identity_log(&log)?;
         if signing_key.public_key_bytes() != verified.active_signing_key {
             return Err(KernelError::Unauthorized(
@@ -113,11 +151,13 @@ impl Gateway {
     }
 
     /// Updates mutable identity metadata (`display_name`, `handle`, `endpoints`), increments
-    /// `version`, re-signs with the active hot key, and persists to [`crate::store::StateStore`].
+    /// `version`, re-signs with the active hot key, flushes through any installed [`IdentitySink`],
+    /// and persists to [`crate::store::StateStore`] under serialized identity mutation ordering.
     pub async fn update_identity_profile(
         &self,
         patch: IdentityProfilePatch,
     ) -> Result<SignedIdentityProfile> {
+        let _op_guard = self.identity_op_lock.lock().await;
         let updated = {
             let guard = self
                 .identity
@@ -139,6 +179,9 @@ impl Gateway {
             sign_profile(&live.signing_key, next)
         };
 
+        if let Some(sink) = self.identity_sink() {
+            sink.persist_profile(&updated).await?;
+        }
         self.state
             .set_typed(IDENTITY_PROFILE_STATE_KEY, &updated)
             .await?;
@@ -166,6 +209,7 @@ impl Gateway {
         new_log: IdentityLog,
         new_signing_key: SigningKeySecret,
     ) -> Result<IdentitySnapshot> {
+        let _op_guard = self.identity_op_lock.lock().await;
         let verified = verify_identity_log(&new_log)?;
         if new_signing_key.public_key_bytes() != verified.active_signing_key {
             return Err(KernelError::Unauthorized(
@@ -201,6 +245,10 @@ impl Gateway {
             sign_profile(&new_signing_key, next)
         };
 
+        if let Some(sink) = self.identity_sink() {
+            sink.persist_rotation(&new_log, &new_profile, &new_signing_key)
+                .await?;
+        }
         self.state
             .set_typed(IDENTITY_LOG_STATE_KEY, &new_log)
             .await?;

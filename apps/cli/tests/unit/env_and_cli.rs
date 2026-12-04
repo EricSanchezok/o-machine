@@ -249,5 +249,21 @@ fn cli_parser_covers_all_symmetrical_subcommands_and_rejects_conflicts() -> Test
         cli.command,
         Command::Chat(ref a) if a.history == 0 && a.hide_thinking
     ));
+
+    // Cli and TargetOptions Debug output must redact raw bearer tokens.
+    let auth_cli = Cli::try_parse_from([
+        "om",
+        "--endpoint",
+        "http://127.0.0.1:8080",
+        "--token",
+        "om_tok_super_secret_debug_check",
+        "status",
+    ])?;
+    let cli_dbg = format!("{auth_cli:?}");
+    let target_dbg = format!("{:?}", auth_cli.target_options());
+    assert!(!cli_dbg.contains("om_tok_super_secret_debug_check"));
+    assert!(!target_dbg.contains("om_tok_super_secret_debug_check"));
+    assert!(cli_dbg.contains("[REDACTED]"));
+    assert!(target_dbg.contains("[REDACTED]"));
     Ok(())
 }

@@ -948,3 +948,165 @@ async fn multimodal_talk_and_spawn_propagate_blobs_and_pin_on_foreground_report(
     assert!(h.blobs.head(&chart_id).await.is_ok());
     Ok(())
 }
+
+struct FailFirstRunningUpdateBotStore {
+    inner: Arc<crate::harness::TestBotStore>,
+    fail_once: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl BotStore for FailFirstRunningUpdateBotStore {
+    async fn create(&self, record: &BotRecord) -> kernel::Result<()> {
+        self.inner.create(record).await
+    }
+
+    async fn get(&self, id: &BotId) -> kernel::Result<Option<BotRecord>> {
+        self.inner.get(id).await
+    }
+
+    async fn update_status(
+        &self,
+        id: &BotId,
+        status: BotStatus,
+        status_note: Option<&str>,
+        updated_at: i64,
+    ) -> kernel::Result<()> {
+        if status == BotStatus::Running
+            && self
+                .fail_once
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            return Err(KernelError::store(
+                kernel::StoreErrorKind::Unavailable,
+                "injected activation failure",
+            ));
+        }
+        self.inner
+            .update_status(id, status, status_note, updated_at)
+            .await
+    }
+
+    async fn update_compaction(
+        &self,
+        id: &BotId,
+        through_id: u64,
+        summary: &str,
+        updated_at: i64,
+    ) -> kernel::Result<bool> {
+        self.inner
+            .update_compaction(id, through_id, summary, updated_at)
+            .await
+    }
+
+    async fn update_anchor(
+        &self,
+        id: &BotId,
+        anchor: &BotAnchor,
+        updated_at: i64,
+    ) -> kernel::Result<()> {
+        self.inner.update_anchor(id, anchor, updated_at).await
+    }
+
+    async fn record_usage(&self, id: &BotId, usage: &Usage, updated_at: i64) -> kernel::Result<()> {
+        self.inner.record_usage(id, usage, updated_at).await
+    }
+
+    async fn list_roster(&self, limit: usize) -> kernel::Result<Vec<kernel::store::BotSummary>> {
+        self.inner.list_roster(limit).await
+    }
+
+    async fn query(&self, query: &BotQuery) -> kernel::Result<kernel::store::BotPage> {
+        self.inner.query(query).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_pool_activation_failure_cleans_active_map_and_allows_retry() -> TestResult {
+    use kernel::{Clock, Kernel, KernelDeps, ManualClock};
+
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let blobs = Arc::new(crate::harness::TestBlobStore::new(
+        Arc::clone(&clock) as Arc<dyn Clock>
+    ));
+    let events = Arc::new(crate::harness::TestEventStore::new(
+        Arc::clone(&blobs),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+    ));
+    let inner_bots = Arc::new(crate::harness::TestBotStore::default());
+    let bots = Arc::new(FailFirstRunningUpdateBotStore {
+        inner: Arc::clone(&inner_bots),
+        fail_once: std::sync::atomic::AtomicBool::new(true),
+    });
+    let oracle = Arc::new(crate::harness::ScriptedOracle::default());
+    oracle.push_step(
+        "bot",
+        ScriptedStep::turn(text_turn("Recovered after retry")),
+    );
+
+    let kernel = Arc::new(Kernel::with_clock(
+        TestHarness::default_config(),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        KernelDeps {
+            events: events as Arc<dyn EventStore>,
+            bots: bots as Arc<dyn BotStore>,
+            state: Arc::new(crate::harness::TestStateStore::default()),
+            blobs: blobs as Arc<dyn BlobStore>,
+            oracle: Arc::clone(&oracle) as Arc<dyn kernel::oracle::Oracle>,
+            telemetry: Arc::new(crate::harness::TestTelemetry::default()),
+            hooks: Vec::new(),
+        },
+    ));
+
+    let bot = kernel
+        .bots()
+        .spawn("flaky-act".to_owned(), "Tester".to_owned(), None, None)
+        .await?;
+
+    // First `talk` fails mid-activation on `bots.update_status(Running)`.
+    // ActiveBotGuard MUST clean up `active` immediately (no zombie entry!).
+    let err = kernel
+        .bots()
+        .talk(
+            &Caller::Foreground,
+            &bot.id,
+            vec![Part::text("first attempt")],
+            Priority::Normal,
+        )
+        .await
+        .err()
+        .ok_or("expected injected activation failure")?;
+    assert_eq!(err.code(), "store_unavailable");
+    assert_eq!(
+        kernel.bots().active_count(),
+        0,
+        "failed activation must leave zero zombie entries in active map"
+    );
+
+    // Subsequent retry activates normally and completes!
+    kernel
+        .bots()
+        .talk(
+            &Caller::Foreground,
+            &bot.id,
+            vec![Part::text("retry attempt")],
+            Priority::Normal,
+        )
+        .await?;
+    for _ in 0..100 {
+        if kernel.bots().active_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let final_rec = kernel
+        .bots()
+        .get(&bot.id)
+        .await?
+        .ok_or("missing bot record")?;
+    assert_eq!(final_rec.status, BotStatus::Idle);
+    assert_eq!(
+        final_rec.status_note.as_deref(),
+        Some("Recovered after retry")
+    );
+    Ok(())
+}

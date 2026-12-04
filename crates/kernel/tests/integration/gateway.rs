@@ -673,3 +673,170 @@ async fn foreground_pre_turn_storage_failure_broadcasts_error_and_end_frames() -
     )));
     Ok(())
 }
+
+#[tokio::test]
+async fn state_store_scan_all_recovers_over_1024_keys_and_pairing_purges_and_blocks_hijack()
+-> TestResult {
+    use std::time::Duration;
+
+    use kernel::gateway::PairingPolicy;
+    use proto::identity::PairingRedeemRequest;
+
+    let h = TestHarness::new();
+    h.kernel
+        .gateway()
+        .init_ephemeral_identity(
+            Some("Scan Test".to_owned()),
+            None,
+            vec!["http://127.0.0.1:8080".to_owned()],
+        )
+        .await?;
+
+    // 1. StateStore::scan_all paginates seamlessly past 1,024 rows.
+    for idx in 0..1_100_u32 {
+        h.state
+            .set(&format!("test:bulk:{idx:04}"), json!(idx))
+            .await?;
+    }
+    let all = (h.state.as_ref() as &dyn StateStore)
+        .scan_all("test:bulk:")
+        .await?;
+    assert_eq!(all.len(), 1_100);
+    assert_eq!(all[0].0, "test:bulk:0000");
+    assert_eq!(all[1_099].0, "test:bulk:1099");
+
+    // 2. Expired pairing tickets are purged from persistent StateStore during sweep.
+    let (expired_summary, _ticket) = h
+        .kernel
+        .gateway()
+        .create_pairing_ticket(
+            PairingPolicy::full_peer(),
+            Some(Duration::from_secs(10)),
+            None,
+            None,
+        )
+        .await?;
+    let key = format!("kernel:auth:pair:{}", expired_summary.ticket_id);
+    assert!(h.state.get(&key).await?.is_some());
+    h.clock.advance_ms(30_000);
+    let purged = h.kernel.gateway().purge_expired_pairings().await?;
+    assert_eq!(purged, 1);
+    assert!(
+        h.state.get(&key).await?.is_none(),
+        "expired pairing ticket should be purged from StateStore"
+    );
+
+    // 3. Open peer ticket redemption rejects colliding with an already-issued token's SourceId.
+    let victim_sid = SourceId::new("cli:victim")?;
+    h.kernel
+        .gateway()
+        .put_token(
+            "tok_victim",
+            "secret_victim_token",
+            TokenPolicy::full(victim_sid.clone()),
+        )
+        .await?;
+    let (_open_summary, open_ticket) = h
+        .kernel
+        .gateway()
+        .create_pairing_ticket(
+            PairingPolicy::full_peer(),
+            Some(Duration::from_secs(300)),
+            None,
+            None,
+        )
+        .await?;
+    let hijack_err = h
+        .kernel
+        .gateway()
+        .redeem_pairing_ticket(&PairingRedeemRequest {
+            code: open_ticket.code,
+            client_nonce: "nonce_hijack_test_1234567890".to_owned(),
+            device_label: Some("Attacker".to_owned()),
+            device_kind: Some("cli".to_owned()),
+            source_id: Some(victim_sid),
+        })
+        .await
+        .err()
+        .ok_or("expected open-ticket SourceId collision to be rejected")?;
+    assert_eq!(hijack_err.code(), "invalid_argument");
+    Ok(())
+}
+
+#[tokio::test]
+async fn runtime_config_patch_persists_non_slot_fields_and_rejects_invalid_budget() -> TestResult {
+    use kernel::capability::RunBudget;
+    use kernel::runtime::{ModelOverridePatch, RuntimeConfigPatch};
+
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let shared_state = Arc::new(TestStateStore::default());
+    let shared_blobs = Arc::new(TestBlobStore::new(Arc::clone(&clock) as Arc<dyn Clock>));
+    let shared_events = Arc::new(TestEventStore::new(
+        Arc::clone(&shared_blobs),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+    ));
+    let shared_bots = Arc::new(TestBotStore::default());
+
+    let make_kernel = || {
+        Kernel::with_clock(
+            TestHarness::default_config(),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            KernelDeps {
+                events: Arc::clone(&shared_events) as Arc<dyn EventStore>,
+                bots: Arc::clone(&shared_bots) as Arc<dyn BotStore>,
+                state: Arc::clone(&shared_state) as Arc<dyn StateStore>,
+                blobs: Arc::clone(&shared_blobs) as Arc<dyn BlobStore>,
+                oracle: Arc::new(ScriptedOracle::default()) as Arc<dyn Oracle>,
+                telemetry: Arc::new(TestTelemetry::default()) as Arc<dyn Telemetry>,
+                hooks: Vec::new(),
+            },
+        )
+    };
+
+    let k1 = make_kernel();
+    k1.update_runtime_config(&RuntimeConfigPatch {
+        default_model: Some("custom/main-v2".to_owned()),
+        bot_model: ModelOverridePatch::Set("custom/bot-v2".to_owned()),
+        stuck_warn_threshold: Some(6),
+        bot_roster_size: Some(96),
+        ..RuntimeConfigPatch::default()
+    })
+    .await?;
+
+    // Reject negative and NaN cost budgets.
+    let neg_err = k1
+        .update_runtime_config(&RuntimeConfigPatch {
+            bot_default_budget: Some(RunBudget {
+                max_cost_usd: Some(-1.0),
+                ..RunBudget::default()
+            }),
+            ..RuntimeConfigPatch::default()
+        })
+        .await
+        .err()
+        .ok_or("expected negative max_cost_usd to be rejected")?;
+    assert_eq!(neg_err.code(), "invalid_argument");
+
+    let nan_err = k1
+        .update_runtime_config(&RuntimeConfigPatch {
+            bot_default_budget: Some(RunBudget {
+                max_cost_usd: Some(f64::NAN),
+                ..RunBudget::default()
+            }),
+            ..RuntimeConfigPatch::default()
+        })
+        .await
+        .err()
+        .ok_or("expected NaN max_cost_usd to be rejected")?;
+    assert_eq!(nan_err.code(), "invalid_argument");
+
+    // Simulate process restart against the same persistent StateStore: all patched fields recover!
+    let k2 = make_kernel();
+    let _ = k2.recover().await?;
+    let snap = k2.runtime_config();
+    assert_eq!(snap.default_model, "custom/main-v2");
+    assert_eq!(snap.bot_model.as_deref(), Some("custom/bot-v2"));
+    assert_eq!(snap.stuck_warn_threshold, 6);
+    assert_eq!(snap.bot_roster_size, 96);
+    Ok(())
+}

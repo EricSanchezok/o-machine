@@ -4,7 +4,7 @@
 
 //! Unit tests for incremental byte-framed [`SseDecoder`].
 
-use oracle::sse::{SseDecoder, SseEvent};
+use oracle::sse::{MAX_SSE_EVENT_BYTES, MAX_SSE_LINE_BYTES, SseDecodeError, SseDecoder, SseEvent};
 
 #[test]
 fn sse_decoder_handles_split_utf8_crlf_comments_and_multiline_data() {
@@ -23,9 +23,9 @@ fn sse_decoder_handles_split_utf8_crlf_comments_and_multiline_data() {
     let mut decoder = SseDecoder::new();
     let mut events = Vec::new();
     for b in bytes {
-        decoder.push(&[*b], |ev| events.push(ev));
+        assert!(decoder.push(&[*b], |ev| events.push(ev)).is_ok());
     }
-    decoder.finish(|ev| events.push(ev));
+    assert!(decoder.finish(|ev| events.push(ev)).is_ok());
 
     assert_eq!(
         events,
@@ -43,5 +43,42 @@ fn sse_decoder_handles_split_utf8_crlf_comments_and_multiline_data() {
                 data: "trailing-without-final-blank".to_owned(),
             },
         ]
+    );
+}
+
+#[test]
+fn sse_decoder_rejects_oversized_unterminated_line_and_event_without_oom() {
+    let mut line_decoder = SseDecoder::new();
+    let oversized_chunk = vec![b'a'; 1024 * 1024];
+    let mut line_err = None;
+    for _ in 0..8 {
+        if let Err(err) = line_decoder.push(&oversized_chunk, |_| {}) {
+            line_err = Some(err);
+            break;
+        }
+    }
+    assert_eq!(
+        line_err,
+        Some(SseDecodeError::LineTooLarge {
+            limit_bytes: MAX_SSE_LINE_BYTES,
+        })
+    );
+
+    let mut event_decoder = SseDecoder::new();
+    let mut line_payload = b"data: ".to_vec();
+    line_payload.extend(std::iter::repeat_n(b'x', 1024 * 1024));
+    line_payload.push(b'\n');
+    let mut event_err = None;
+    for _ in 0..24 {
+        if let Err(err) = event_decoder.push(&line_payload, |_| {}) {
+            event_err = Some(err);
+            break;
+        }
+    }
+    assert_eq!(
+        event_err,
+        Some(SseDecodeError::EventTooLarge {
+            limit_bytes: MAX_SSE_EVENT_BYTES,
+        })
     );
 }

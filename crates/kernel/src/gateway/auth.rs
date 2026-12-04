@@ -171,31 +171,36 @@ impl TokenStore {
         Ok(())
     }
 
-    pub(super) fn revoke_memory_token(&self, raw_token: &str) -> bool {
+    pub(super) fn revoke_memory_token(&self, raw_token: &str) -> Option<String> {
         if raw_token.is_empty() {
-            return false;
+            return None;
         }
         let digest = sha256_digest(raw_token.as_bytes());
         let mut records = self
             .records
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let before = records.len();
-        records.retain(|rec| rec.persisted || !ct_eq_32(&rec.digest, &digest));
-        records.len() < before
+        let revoked_id = records
+            .iter()
+            .find(|rec| !rec.persisted && ct_eq_32(&rec.digest, &digest))
+            .map(|rec| rec.id.clone());
+        if revoked_id.is_some() {
+            records.retain(|rec| rec.persisted || !ct_eq_32(&rec.digest, &digest));
+        }
+        revoked_id
     }
 
-    pub(super) fn authenticate(&self, raw_token: &str) -> Result<TokenPolicy> {
+    pub(super) fn authenticate_with_id(&self, raw_token: &str) -> Result<(String, TokenPolicy)> {
         let candidate = sha256_digest(raw_token.as_bytes());
         let records = self
             .records
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        let mut matched: Option<TokenPolicy> = None;
+        let mut matched: Option<(String, TokenPolicy)> = None;
         for rec in records.iter() {
             if ct_eq_32(&candidate, &rec.digest) {
-                matched = Some(rec.policy.clone());
+                matched = Some((rec.id.clone(), rec.policy.clone()));
             }
         }
 
@@ -203,6 +208,11 @@ impl TokenStore {
             return Err(KernelError::Unauthorized("missing bearer token".to_owned()));
         }
         matched.ok_or_else(|| KernelError::Unauthorized("invalid bearer token".to_owned()))
+    }
+
+    pub(super) fn authenticate(&self, raw_token: &str) -> Result<TokenPolicy> {
+        self.authenticate_with_id(raw_token)
+            .map(|(_, policy)| policy)
     }
 
     pub(super) async fn put_persisted_token(
@@ -271,7 +281,7 @@ impl TokenStore {
     }
 
     pub(super) async fn reload_from_state(&self, state: &dyn StateStore) -> Result<usize> {
-        let rows = state.scan(TOKEN_STATE_PREFIX, 1024).await?;
+        let rows = state.scan_all(TOKEN_STATE_PREFIX).await?;
         let mut loaded = Vec::with_capacity(rows.len());
         for (_key, val) in rows {
             let parsed: PersistedTokenRecord =
@@ -339,9 +349,14 @@ impl Gateway {
         self.tokens.set_memory_token(token.as_ref(), policy)
     }
 
-    /// Revokes an in-memory bearer token if present (never removes persisted tokens).
+    /// Revokes an in-memory bearer token if present (never removes persisted tokens) and
+    /// immediately evicts any live Data/Capability sessions bound to that token.
     pub fn revoke_memory_token(&self, token: &str) -> bool {
-        self.tokens.revoke_memory_token(token)
+        let Some(token_id) = self.tokens.revoke_memory_token(token) else {
+            return false;
+        };
+        self.evict_sessions_for_token(&token_id);
+        true
     }
 
     /// Persists a SHA-256-hashed bearer token under `id` in [`StateStore`] and activates it immediately.
@@ -357,11 +372,30 @@ impl Gateway {
             .await
     }
 
-    /// Revokes a persisted bearer token by `id` from [`StateStore`] and live memory.
+    /// Revokes a persisted bearer token by `id` from [`StateStore`] and live memory, and
+    /// immediately evicts any active Data/Capability sessions authenticated by that token.
     pub async fn revoke_token(&self, id: &str) -> Result<bool> {
-        self.tokens
+        let revoked = self
+            .tokens
             .revoke_persisted_token(self.state.as_ref(), id)
-            .await
+            .await?;
+        if revoked {
+            self.evict_sessions_for_token(id);
+        }
+        Ok(revoked)
+    }
+
+    fn evict_sessions_for_token(&self, token_id: &str) {
+        let data_evicted = self.disconnect_data_sessions_for_token(token_id);
+        let cap_evicted = self.capabilities.disconnect_remote_token(token_id);
+        if data_evicted > 0 || cap_evicted > 0 {
+            tracing::info!(
+                token_id,
+                data_evicted,
+                cap_evicted,
+                "evicted active sessions for revoked bearer token"
+            );
+        }
     }
 
     /// Returns the total count of currently active bearer tokens (both persisted and in-memory).

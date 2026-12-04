@@ -5,6 +5,8 @@
 //! Google Gemini streaming protocol driver (`:streamGenerateContent?alt=sse`) using header-based
 //! `x-goog-api-key` auth, native `inlineData` multimodal parts, and `thoughtSignature` round-trip.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use kernel::oracle::{FinishReason, InferDelta, InferOutcome, InferRequest};
 use kernel::store::BlobStore;
 use kernel::{KernelError, OracleErrorKind};
@@ -17,12 +19,14 @@ use serde_json::json;
 
 use super::{
     DispatchTarget, PreparedHttpRequest, SseAccumulator, TokenCounts, build_call_name_index,
-    build_endpoint_url, concat_system_text, insert_header, merge_extra,
+    build_endpoint_url, classify_sse_stream_error, concat_system_text, deep_merge_extra,
+    insert_header, normalize_finish_reason, push_coalesced_role_parts,
 };
 use crate::config::WireProtocol;
-use crate::error::is_context_overflow;
 use crate::media::{ResolvedPart, encode_base64, materialize_parts};
 use crate::sse::SseEvent;
+
+static GEMINI_CALL_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) async fn build_request(
     target: &DispatchTarget<'_>,
@@ -49,12 +53,12 @@ pub(crate) async fn build_request(
                     target.max_inline_blob_bytes,
                 )
                 .await?;
-                push_coalesced(&mut contents, "user", encode_parts(&resolved));
+                push_coalesced_role_parts(&mut contents, "user", encode_parts(&resolved));
             }
             EventKind::Assistant(turn) => {
                 let parts = encode_model_turn(turn);
                 if !parts.is_empty() {
-                    push_coalesced(&mut contents, "model", parts);
+                    push_coalesced_role_parts(&mut contents, "model", parts);
                 }
             }
             EventKind::CapabilityResult {
@@ -72,7 +76,7 @@ pub(crate) async fn build_request(
                 .await?;
                 let fn_name = call_names.get(call_id.as_str()).copied().unwrap_or("tool");
                 let resp_part = encode_function_response(call_id, fn_name, &resolved, *is_error);
-                push_coalesced(&mut contents, "user", resp_part);
+                push_coalesced_role_parts(&mut contents, "user", resp_part);
             }
         }
     }
@@ -129,19 +133,9 @@ pub(crate) async fn build_request(
             obj.insert("generationConfig".to_owned(), Value::Object(gen_cfg));
         }
     }
-    merge_extra(&mut body, req.extra);
+    deep_merge_extra(&mut body, req.extra);
 
     Ok(PreparedHttpRequest { url, headers, body })
-}
-
-fn push_coalesced(contents: &mut Vec<(String, Vec<Value>)>, role: &str, mut parts: Vec<Value>) {
-    if let Some((last_role, last_parts)) = contents.last_mut()
-        && last_role == role
-    {
-        last_parts.append(&mut parts);
-        return;
-    }
-    contents.push((role.to_owned(), parts));
 }
 
 fn encode_parts(parts: &[ResolvedPart]) -> Vec<Value> {
@@ -161,7 +155,17 @@ fn encode_parts(parts: &[ResolvedPart]) -> Vec<Value> {
 
 fn encode_model_turn(turn: &AssistantTurn) -> Vec<Value> {
     let mut parts = Vec::new();
+    let mut call_signatures: Vec<&str> = Vec::new();
     for block in &turn.reasoning {
+        // Signature-only blocks emitted alongside `functionCall` parts replay directly on the
+        // `functionCall` part (per Gemini thoughtSignature contract); text thoughts replay as `thought: true`.
+        if block.text.is_none()
+            && !turn.calls.is_empty()
+            && let Some(sig) = block.signature.as_deref()
+        {
+            call_signatures.push(sig);
+            continue;
+        }
         let mut obj = serde_json::Map::new();
         obj.insert("thought".to_owned(), json!(true));
         if let Some(text) = block.text.as_deref() {
@@ -181,14 +185,20 @@ fn encode_model_turn(turn: &AssistantTurn) -> Vec<Value> {
             parts.push(json!({ "text": text }));
         }
     }
-    for call in &turn.calls {
-        parts.push(json!({
-            "functionCall": {
+    for (idx, call) in turn.calls.iter().enumerate() {
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "functionCall".to_owned(),
+            json!({
                 "id": call.call_id,
                 "name": call.name,
                 "args": call.args,
-            }
-        }));
+            }),
+        );
+        if let Some(sig) = call_signatures.get(idx) {
+            obj.insert("thoughtSignature".to_owned(), json!(sig));
+        }
+        parts.push(Value::Object(obj));
     }
     parts
 }
@@ -242,6 +252,7 @@ pub(crate) struct GeminiAccumulator {
     text_buf: String,
     reasoning_text: String,
     thought_signature: Option<String>,
+    call_thought_signatures: Vec<String>,
     calls: Vec<CapabilityCall>,
     finish_reason: Option<FinishReason>,
     tokens: TokenCounts,
@@ -255,6 +266,7 @@ impl GeminiAccumulator {
             text_buf: String::new(),
             reasoning_text: String::new(),
             thought_signature: None,
+            call_thought_signatures: Vec::new(),
             calls: Vec::new(),
             finish_reason: None,
             tokens: TokenCounts::default(),
@@ -282,12 +294,7 @@ impl SseAccumulator for GeminiAccumulator {
 
         if let Some(err_obj) = chunk.error {
             let msg = err_obj.message.unwrap_or_else(|| trimmed.to_owned());
-            let kind = if is_context_overflow(&msg) {
-                OracleErrorKind::ContextOverflow
-            } else {
-                OracleErrorKind::Unavailable
-            };
-            return Err(KernelError::oracle(kind, msg));
+            return Err(classify_sse_stream_error(msg));
         }
 
         if let Some(usage) = chunk.usage_metadata {
@@ -304,12 +311,11 @@ impl SseAccumulator for GeminiAccumulator {
         if let Some(candidate) = chunk.candidates.into_iter().next() {
             if let Some(content) = candidate.content {
                 for part in content.parts {
-                    if let Some(sig) = part.thought_signature
-                        && !sig.is_empty()
-                    {
-                        self.thought_signature = Some(sig);
-                    }
+                    let sig = part.thought_signature.filter(|s| !s.is_empty());
                     if part.thought == Some(true) {
+                        if let Some(s) = sig {
+                            self.thought_signature = Some(s);
+                        }
                         if let Some(text) = part.text
                             && !text.is_empty()
                         {
@@ -318,10 +324,13 @@ impl SseAccumulator for GeminiAccumulator {
                         }
                         continue;
                     }
+                    if let Some(s) = sig {
+                        self.call_thought_signatures.push(s);
+                    }
                     if let Some(fc) = part.function_call {
-                        let idx = self.calls.len();
+                        let seq = GEMINI_CALL_SEQ.fetch_add(1, Ordering::Relaxed);
                         self.calls.push(CapabilityCall {
-                            call_id: fc.id.unwrap_or_else(|| format!("gemini_call_{idx}")),
+                            call_id: fc.id.unwrap_or_else(|| format!("gemini_call_{seq}")),
                             name: fc.name,
                             args: fc.args.unwrap_or_else(|| json!({})),
                         });
@@ -347,28 +356,23 @@ impl SseAccumulator for GeminiAccumulator {
         } else {
             vec![Part::text(self.text_buf)]
         };
-        let reasoning = if !self.reasoning_text.is_empty() || self.thought_signature.is_some() {
-            vec![ReasoningBlock {
+        let mut reasoning = Vec::new();
+        if !self.reasoning_text.is_empty() || self.thought_signature.is_some() {
+            reasoning.push(ReasoningBlock {
                 text: (!self.reasoning_text.is_empty()).then_some(self.reasoning_text),
                 signature: self.thought_signature,
-            }]
-        } else {
-            Vec::new()
-        };
+            });
+        }
+        for sig in self.call_thought_signatures {
+            reasoning.push(ReasoningBlock {
+                text: None,
+                signature: Some(sig),
+            });
+        }
         let calls = if cancelled { Vec::new() } else { self.calls };
 
-        let finish_reason = if cancelled {
-            FinishReason::Cancelled
-        } else if matches!(
-            self.finish_reason,
-            Some(FinishReason::MaxTokens | FinishReason::ContentFilter)
-        ) {
-            self.finish_reason.unwrap_or(FinishReason::Stop)
-        } else if !calls.is_empty() {
-            FinishReason::ToolCalls
-        } else {
-            self.finish_reason.unwrap_or(FinishReason::Stop)
-        };
+        let finish_reason =
+            normalize_finish_reason(cancelled, self.finish_reason, !calls.is_empty());
 
         InferOutcome {
             turn: AssistantTurn {

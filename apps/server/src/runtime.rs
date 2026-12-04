@@ -3,22 +3,23 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Headless daemon lifecycle (`ServerDaemon`): validates config & [`ServerLayout`], binds TCP,
-//! mounts the `0600` [`Keystore`] inside `identity/`, runs [`crate::assembly`] wiring, applies
-//! [`StartupPairingPolicy`], flushes updated profiles on shutdown, and handles `SIGINT`/`SIGTERM`
+//! mounts the `0600` [`Keystore`] inside `identity/` via [`kernel::gateway::IdentitySink`],
+//! runs [`crate::assembly`] wiring, applies [`StartupPairingPolicy`], and handles `SIGINT`/`SIGTERM`
 //! graceful draining.
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use gateway::GatewayServer;
-use kernel::gateway::PairingPolicy;
-use kernel::identity::RecoveryKey;
+use kernel::gateway::{IdentitySink, PairingPolicy};
+use kernel::identity::{RecoveryKey, SigningKeySecret};
 use kernel::oracle::Oracle;
-use kernel::{Kernel, SystemClock};
+use kernel::{Kernel, KernelError, StoreErrorKind, SystemClock};
 use proto::MachineId;
-use proto::identity::{PairingTicket, PairingTicketSummary};
+use proto::identity::{IdentityLog, PairingTicket, PairingTicketSummary, SignedIdentityProfile};
 use storage::StorageBundle;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -71,7 +72,6 @@ pub struct DaemonStartOptions {
 pub struct ServerDaemon {
     layout: ServerLayout,
     _instance_lock: InstanceLock,
-    keystore: Keystore,
     storage: StorageBundle,
     addr: SocketAddr,
     machine_id: MachineId,
@@ -94,7 +94,22 @@ impl ServerDaemon {
         let layout = ServerLayout::from_config(&opts.data_dir, &opts.config)?;
         layout.ensure_directories(opts.config.logging.file.enabled)?;
         let instance_lock = InstanceLock::acquire(&layout.instance_lock_path())?;
-        let _migration_report = crate::migrate::prepare_server_data_dir(&layout)?;
+        Self::start_with_lock(opts, layout, instance_lock, None).await
+    }
+
+    /// Starts [`ServerDaemon`] using a pre-validated [`ServerLayout`] and already-held
+    /// [`InstanceLock`] (used by `oms serve` to lock before opening rolling log files and to pass
+    /// an explicit `--config` path into host migrations).
+    pub async fn start_with_lock(
+        opts: DaemonStartOptions,
+        layout: ServerLayout,
+        instance_lock: InstanceLock,
+        explicit_config_path: Option<&Path>,
+    ) -> Result<Self> {
+        opts.config.validate()?;
+        layout.ensure_directories(opts.config.logging.file.enabled)?;
+        let _migration_report =
+            crate::migrate::prepare_server_data_dir(&layout, explicit_config_path)?;
 
         let bind_str = opts.config.server.bind.as_str();
         let listener = TcpListener::bind(bind_str).await.map_err(|err| {
@@ -116,6 +131,9 @@ impl ServerDaemon {
             deps,
         ));
 
+        kernel
+            .gateway()
+            .set_identity_sink(Arc::new(KeystoreIdentitySink { keystore }));
         let machine_id = kernel
             .gateway()
             .install_identity(
@@ -148,7 +166,6 @@ impl ServerDaemon {
         Ok(Self {
             layout,
             _instance_lock: instance_lock,
-            keystore,
             storage,
             addr,
             machine_id,
@@ -216,12 +233,6 @@ impl ServerDaemon {
         self.generated_recovery_key.take()
     }
 
-    /// Flushes the latest signed `IdentityProfile` from memory back to `identity/identity_profile.json`.
-    pub fn sync_profile_to_disk(&self) -> Result<()> {
-        let snap = self.kernel.gateway().identity_snapshot(None)?;
-        self.keystore.persist_profile(&snap.profile)
-    }
-
     /// Blocks until `SIGINT` or `SIGTERM` arrives, then performs coordinated graceful draining.
     pub async fn wait_for_shutdown_signal(self) -> Result<()> {
         wait_os_shutdown_signal().await;
@@ -229,31 +240,113 @@ impl ServerDaemon {
         self.shutdown().await
     }
 
-    /// Gracefully drains active WebSocket sessions (`Close(1001)`), flushes the latest signed
-    /// profile to disk, and shuts down the microkernel cleanly.
+    /// Gracefully drains active WebSocket sessions (`Close(1001)`), shuts down the microkernel,
+    /// and flushes/checkpoints durable storage before releasing `oms.lock`.
     pub async fn shutdown(mut self) -> Result<()> {
-        if let Err(err) = self.sync_profile_to_disk() {
-            warn!(error = %err, "failed to sync identity_profile.json during shutdown");
-        }
+        let mut first_err: Option<ServerError> = None;
+
         self.gateway_server.shutdown();
-        if let Some(task) = self.server_task.take()
-            && let Ok(res) = tokio::time::timeout(self.shutdown_timeout, task).await
-            && let Ok(Err(err)) = res
-        {
-            return Err(ServerError::Gateway(err));
+        if let Some(mut task) = self.server_task.take() {
+            match tokio::time::timeout(self.shutdown_timeout, &mut task).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(err))) => {
+                    first_err.get_or_insert(ServerError::Gateway(err));
+                }
+                Ok(Err(join_err)) => {
+                    first_err.get_or_insert(ServerError::Config(format!(
+                        "gateway server task panicked during shutdown: {join_err}"
+                    )));
+                }
+                Err(_) => {
+                    warn!(
+                        timeout_secs = self.shutdown_timeout.as_secs(),
+                        "gateway server did not drain within shutdown timeout; aborting"
+                    );
+                    task.abort();
+                    let _ = task.await;
+                }
+            }
         }
+
         self.kernel.shutdown();
-        if let Some(task) = self.kernel_task.take()
-            && let Ok(res) = tokio::time::timeout(self.shutdown_timeout, task).await
-            && let Ok(Err(err)) = res
-        {
-            return Err(ServerError::Kernel(err));
+        if let Some(mut task) = self.kernel_task.take() {
+            match tokio::time::timeout(self.shutdown_timeout, &mut task).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(err))) => {
+                    first_err.get_or_insert(ServerError::Kernel(err));
+                }
+                Ok(Err(join_err)) => {
+                    first_err.get_or_insert(ServerError::Config(format!(
+                        "kernel task panicked during shutdown: {join_err}"
+                    )));
+                }
+                Err(_) => {
+                    warn!(
+                        timeout_secs = self.shutdown_timeout.as_secs(),
+                        "kernel did not drain within shutdown timeout; aborting"
+                    );
+                    task.abort();
+                    let _ = task.await;
+                }
+            }
         }
+
         if let Err(err) = self.storage.shutdown().await {
             warn!(error = %err, "failed to flush/checkpoint storage during shutdown");
+            first_err.get_or_insert(ServerError::Config(format!(
+                "storage shutdown failed: {err}"
+            )));
+        }
+
+        if let Some(err) = first_err {
+            return Err(err);
         }
         info!(machine_id = %self.machine_id, "o-machine-server shutdown complete");
         Ok(())
+    }
+}
+
+struct KeystoreIdentitySink {
+    keystore: Keystore,
+}
+
+#[async_trait]
+impl IdentitySink for KeystoreIdentitySink {
+    async fn persist_profile(&self, profile: &SignedIdentityProfile) -> kernel::Result<()> {
+        let keystore = self.keystore.clone();
+        let profile = profile.clone();
+        tokio::task::spawn_blocking(move || keystore.persist_profile(&profile))
+            .await
+            .map_err(|err| KernelError::Store {
+                kind: StoreErrorKind::Internal,
+                message: format!("identity keystore task failed: {err}"),
+            })?
+            .map_err(|err| KernelError::Store {
+                kind: StoreErrorKind::Internal,
+                message: err.to_string(),
+            })
+    }
+
+    async fn persist_rotation(
+        &self,
+        log: &IdentityLog,
+        profile: &SignedIdentityProfile,
+        signing_key: &SigningKeySecret,
+    ) -> kernel::Result<()> {
+        let keystore = self.keystore.clone();
+        let log = log.clone();
+        let profile = profile.clone();
+        let signing_key = SigningKeySecret::from_bytes(*signing_key.as_bytes());
+        tokio::task::spawn_blocking(move || keystore.persist_rotation(&log, &profile, &signing_key))
+            .await
+            .map_err(|err| KernelError::Store {
+                kind: StoreErrorKind::Internal,
+                message: format!("identity keystore task failed: {err}"),
+            })?
+            .map_err(|err| KernelError::Store {
+                kind: StoreErrorKind::Internal,
+                message: err.to_string(),
+            })
     }
 }
 

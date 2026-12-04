@@ -25,7 +25,6 @@ use std::sync::Arc;
 use async_trait::async_trait;
 #[cfg(feature = "fs")]
 use kernel::store::BlobStore;
-use kernel::telemetry::Telemetry;
 use kernel::{Clock, Result, SystemClock};
 
 pub use background::{
@@ -128,12 +127,12 @@ impl SqliteStorage {
         Arc::clone(&self.telemetry)
     }
 
-    /// Stops any active background migration worker, flushes buffered telemetry records, and folds
-    /// WAL frames via `PRAGMA wal_checkpoint(TRUNCATE)`.
+    /// Stops any active background migration worker, drains and terminates the telemetry batcher,
+    /// closes the WAL reader pool, and folds WAL frames via `PRAGMA wal_checkpoint(TRUNCATE)`.
     pub async fn shutdown(&self) -> Result<()> {
         self.background.shutdown().await?;
-        self.telemetry.flush().await?;
-        self.db.checkpoint_truncate().await
+        self.telemetry.shutdown().await?;
+        self.db.shutdown_checkpoint_truncate().await
     }
 }
 

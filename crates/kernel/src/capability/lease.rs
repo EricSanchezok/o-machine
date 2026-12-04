@@ -68,9 +68,15 @@ pub(super) fn interpolate_locks(templates: &[String], args: &Value) -> Vec<Strin
         .collect()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LeaseHolder {
+    invocation_id: u64,
+    epoch: Option<u64>,
+}
+
 #[derive(Debug, Default)]
 struct LeaseTable {
-    held: BTreeMap<Resource, u64>,
+    held: BTreeMap<Resource, LeaseHolder>,
     next_invocation_id: u64,
 }
 
@@ -104,9 +110,13 @@ impl Drop for ResourceLease {
             return;
         }
         let mut released_any = false;
-        if let Ok(mut table) = inner.table.lock() {
+        {
+            let mut table = inner
+                .table
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             for res in &self.resources {
-                if table.held.get(res).copied() == Some(self.invocation_id) {
+                if table.held.get(res).map(|h| h.invocation_id) == Some(self.invocation_id) {
                     table.held.remove(res);
                     released_any = true;
                 }
@@ -135,10 +145,11 @@ impl LeaseManager {
     }
 
     /// Sorts and deduplicates `(scope, keys)`, then waits until all [`Resource`]s can be leased
-    /// atomically under a unique `invocation_id` or `cancel` triggers.
+    /// atomically under a unique `(invocation_id, epoch)` or `cancel` triggers.
     pub(super) async fn acquire(
         &self,
         scope: Option<&SourceId>,
+        epoch: Option<u64>,
         keys: &[String],
         cancel: &CancelToken,
     ) -> Result<ResourceLease> {
@@ -188,8 +199,12 @@ impl LeaseManager {
 
                 if ordered.iter().all(|res| !table.held.contains_key(res)) {
                     let mut acquired = Vec::with_capacity(ordered.len());
+                    let holder = LeaseHolder {
+                        invocation_id,
+                        epoch,
+                    };
                     for res in &ordered {
-                        table.held.insert(res.clone(), invocation_id);
+                        table.held.insert(res.clone(), holder);
                         acquired.push(res.clone());
                     }
                     self.inner.metrics.set_active_leases(table.held.len());
@@ -207,8 +222,9 @@ impl LeaseManager {
         }
     }
 
-    /// Immediately releases all active leases belonging to a disconnected remote `scope`.
-    pub(super) fn release_scope(&self, scope: &SourceId) -> usize {
+    /// Immediately releases only active leases held by a specific disconnected `(scope, epoch)`,
+    /// never disturbing leases already acquired by a newer reconnected epoch of the same node.
+    pub(super) fn release_remote_epoch(&self, scope: &SourceId, epoch: u64) -> usize {
         let removed = {
             let mut table = self
                 .inner
@@ -216,9 +232,9 @@ impl LeaseManager {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let before = table.held.len();
-            table
-                .held
-                .retain(|res, _| res.scope.as_ref() != Some(scope));
+            table.held.retain(|res, holder| {
+                !(res.scope.as_ref() == Some(scope) && holder.epoch == Some(epoch))
+            });
             let removed = before - table.held.len();
             if removed > 0 {
                 self.inner.metrics.set_active_leases(table.held.len());

@@ -186,7 +186,8 @@ impl ServerLayout {
     }
 
     /// Safely resolves a relative path strictly inside [`ServerLayout::workspace_dir`], rejecting
-    /// absolute paths, `..` parent traversal, and symlink escapes outside the workspace root.
+    /// absolute paths, `..` parent traversal, and symlink escapes (including dangling or chained
+    /// symlinks) outside the workspace root.
     pub fn resolve_workspace_path(&self, relative: &Path) -> Result<PathBuf> {
         if relative.is_absolute() {
             return Err(ServerError::Validation(format!(
@@ -194,44 +195,14 @@ impl ServerLayout {
                 relative.display()
             )));
         }
-        let mut clean_rel = PathBuf::new();
-        for comp in relative.components() {
-            match comp {
-                Component::Normal(seg) => clean_rel.push(seg),
-                Component::CurDir => {}
-                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                    return Err(ServerError::Validation(format!(
-                        "workspace path '{}' escapes workspace boundary",
-                        relative.display()
-                    )));
-                }
-            }
-        }
-
+        let clean_rel = sanitize_relative_workspace_path(relative)?;
         let canonical_root = self.workspace.canonicalize().map_err(|err| {
             ServerError::Validation(format!(
                 "workspace directory '{}' is not initialized: {err}",
                 self.workspace.display()
             ))
         })?;
-        let candidate = canonical_root.join(&clean_rel);
-
-        // If the target or any existing ancestor resolves via symlink, verify it stays inside `canonical_root`.
-        let mut probe = candidate.as_path();
-        while !probe.exists() {
-            let Some(parent) = probe.parent() else {
-                break;
-            };
-            probe = parent;
-        }
-        let canonical_existing = probe.canonicalize()?;
-        if !canonical_existing.starts_with(&canonical_root) {
-            return Err(ServerError::Validation(format!(
-                "workspace path '{}' resolves outside workspace root via symlink",
-                relative.display()
-            )));
-        }
-        Ok(candidate)
+        resolve_components_inside_root(&canonical_root, &clean_rel, relative, 0)
     }
 }
 
@@ -290,6 +261,94 @@ impl InstanceLock {
     pub fn path(&self) -> &Path {
         &self.path
     }
+}
+
+const MAX_WORKSPACE_SYMLINK_DEPTH: usize = 16;
+
+fn sanitize_relative_workspace_path(relative: &Path) -> Result<PathBuf> {
+    let mut clean_rel = PathBuf::new();
+    for comp in relative.components() {
+        match comp {
+            Component::Normal(seg) => clean_rel.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(ServerError::Validation(format!(
+                    "workspace path '{}' escapes workspace boundary",
+                    relative.display()
+                )));
+            }
+        }
+    }
+    Ok(clean_rel)
+}
+
+fn resolve_components_inside_root(
+    canonical_root: &Path,
+    clean_rel: &Path,
+    original_display: &Path,
+    depth: usize,
+) -> Result<PathBuf> {
+    if depth > MAX_WORKSPACE_SYMLINK_DEPTH {
+        return Err(ServerError::Validation(format!(
+            "workspace path '{}' exceeds maximum symlink resolution depth",
+            original_display.display()
+        )));
+    }
+    let mut current = canonical_root.to_path_buf();
+    for comp in clean_rel.components() {
+        let Component::Normal(seg) = comp else {
+            continue;
+        };
+        let next = current.join(seg);
+        match fs::symlink_metadata(&next) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if let Ok(resolved) = next.canonicalize() {
+                    if !resolved.starts_with(canonical_root) {
+                        return Err(ServerError::Validation(format!(
+                            "workspace path '{}' resolves outside workspace root via symlink",
+                            original_display.display()
+                        )));
+                    }
+                    current = resolved;
+                } else {
+                    // Dangling symlink: inspect link target without following into external paths.
+                    let link_target = fs::read_link(&next)?;
+                    let lexical_target = if link_target.is_absolute() {
+                        normalize_lexical(&link_target)
+                    } else {
+                        normalize_lexical(&current.join(&link_target))
+                    };
+                    let Ok(rel_inside_root) = lexical_target.strip_prefix(canonical_root) else {
+                        return Err(ServerError::Validation(format!(
+                            "workspace path '{}' resolves outside workspace root via dangling symlink",
+                            original_display.display()
+                        )));
+                    };
+                    current = resolve_components_inside_root(
+                        canonical_root,
+                        rel_inside_root,
+                        original_display,
+                        depth + 1,
+                    )?;
+                }
+            }
+            Ok(_) => {
+                let resolved = next.canonicalize()?;
+                if !resolved.starts_with(canonical_root) {
+                    return Err(ServerError::Validation(format!(
+                        "workspace path '{}' resolves outside workspace root via symlink",
+                        original_display.display()
+                    )));
+                }
+                current = resolved;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                current = next;
+            }
+            Err(err) => return Err(ServerError::Io(err)),
+        }
+    }
+    Ok(current)
 }
 
 fn resolve_under_root(root: &Path, candidate: &Path) -> PathBuf {

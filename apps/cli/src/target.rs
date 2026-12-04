@@ -7,6 +7,7 @@
 //! (`--endpoint` / `--token`) or the local [`MachineStore`] (`--machine` > `OMACHINE_MACHINE` >
 //! `active_machine`).
 
+use std::fmt;
 use std::path::PathBuf;
 
 use gateway::{ClientConfig, OMachineClient};
@@ -20,7 +21,9 @@ use crate::store::MachineStore;
 const DEFAULT_ADHOC_SOURCE_ID: &str = "cli";
 
 /// Global connection selection options parsed by top-level CLI flags and env vars.
-#[derive(Debug, Clone)]
+///
+/// Implements custom [`fmt::Debug`] so bearer tokens are never leaked in logs or diagnostics.
+#[derive(Clone)]
 pub struct TargetOptions {
     /// Local client home directory (`--cli-dir` / `OMACHINE_CLI_DIR`, default `~/.o-machine`).
     pub cli_dir: PathBuf,
@@ -30,6 +33,17 @@ pub struct TargetOptions {
     pub endpoint: Option<String>,
     /// Optional stateless ad-hoc bearer token (`--token` / `OMACHINE_TOKEN`).
     pub token: Option<String>,
+}
+
+impl fmt::Debug for TargetOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TargetOptions")
+            .field("cli_dir", &self.cli_dir)
+            .field("machine", &self.machine)
+            .field("endpoint", &self.endpoint)
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 /// Ready-to-use authenticated connection target for Data and Control Plane commands.

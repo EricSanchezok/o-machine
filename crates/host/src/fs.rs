@@ -86,7 +86,11 @@ fn write_atomic_impl(path: &Path, bytes: &[u8], mode_0600: bool) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent)?;
+        if mode_0600 {
+            ensure_secure_dir(parent)?;
+        } else {
+            fs::create_dir_all(parent)?;
+        }
     }
     let tmp = unique_temp_sibling(path);
     let write_res = (|| -> std::io::Result<()> {

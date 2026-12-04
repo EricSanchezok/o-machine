@@ -378,10 +378,45 @@ pub trait StateStore: Send + Sync {
     async fn delete(&self, key: &str) -> Result<()>;
 
     /// Scans up to `limit` `(key, value)` pairs matching `prefix` in lexicographical key order.
-    async fn scan(&self, prefix: &str, limit: usize) -> Result<Vec<(String, Value)>>;
+    async fn scan(&self, prefix: &str, limit: usize) -> Result<Vec<(String, Value)>> {
+        self.scan_after(prefix, None, limit).await
+    }
+
+    /// Scans up to `limit` `(key, value)` pairs matching `prefix` strictly after `after_key`
+    /// in lexicographical key order (keyset cursor pagination).
+    async fn scan_after(
+        &self,
+        prefix: &str,
+        after_key: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(String, Value)>>;
 }
 
+/// Default keyset page size used by [`StateStore::scan_all`].
+const STATE_SCAN_PAGE_SIZE: usize = 512;
+
 impl dyn StateStore + '_ {
+    /// Paginates through every `(key, value)` pair matching `prefix` in lexicographical order
+    /// without truncating at a single page limit.
+    pub async fn scan_all(&self, prefix: &str) -> Result<Vec<(String, Value)>> {
+        let mut all = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let page = self
+                .scan_after(prefix, cursor.as_deref(), STATE_SCAN_PAGE_SIZE)
+                .await?;
+            let page_len = page.len();
+            if let Some((last_key, _)) = page.last() {
+                cursor = Some(last_key.clone());
+            }
+            all.extend(page);
+            if page_len < STATE_SCAN_PAGE_SIZE {
+                break;
+            }
+        }
+        Ok(all)
+    }
+
     /// Reads and deserializes a JSON value stored at `key`, returning `Ok(None)` if absent.
     pub async fn get_typed<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
         let Some(raw) = self.get(key).await? else {

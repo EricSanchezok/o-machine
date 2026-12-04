@@ -10,6 +10,7 @@ use std::fs;
 use std::path::Path;
 
 use host::fs::{verify_secret_file_permissions, write_secret_0600_atomic};
+use zeroize::Zeroize as _;
 
 use crate::env::OMACHINE_RECOVERY_KEY;
 use crate::error::{Result, ServerError};
@@ -54,7 +55,7 @@ pub fn upsert_secrets_env_atomic(path: &Path, updates: &BTreeMap<String, String>
         validate_secret_env_entry(key, val)?;
     }
 
-    let existing_raw = if path.exists() {
+    let mut existing_raw = if path.exists() {
         verify_secret_file_permissions(path)?;
         Some(fs::read_to_string(path).map_err(|err| {
             ServerError::Config(format!("failed to read '{}': {err}", path.display()))
@@ -63,8 +64,13 @@ pub fn upsert_secrets_env_atomic(path: &Path, updates: &BTreeMap<String, String>
         None
     };
 
-    let rendered = merge_secrets_env_lines(existing_raw.as_deref(), updates);
-    write_secret_0600_atomic(path, rendered.as_bytes())?;
+    let mut rendered = merge_secrets_env_lines(existing_raw.as_deref(), updates);
+    if let Some(mut raw) = existing_raw.take() {
+        raw.zeroize();
+    }
+    let write_res = write_secret_0600_atomic(path, rendered.as_bytes());
+    rendered.zeroize();
+    write_res?;
     Ok(true)
 }
 
@@ -118,9 +124,13 @@ fn merge_secrets_env_lines(
     if let Some(raw) = existing_raw {
         for line in raw.lines() {
             if let Some(key) = extract_line_env_key(line)
-                && let Some(new_val) = remaining.remove(key)
+                && updates.contains_key(key)
             {
-                out_lines.push(format!("{key}={}", format_env_value(&new_val)));
+                if let Some(new_val) = remaining.remove(key) {
+                    out_lines.push(format!("{key}={}", format_env_value(&new_val)));
+                }
+                // Drop subsequent duplicate occurrences of an updated key so bottom-wins
+                // parsing never reverts the newly written value.
                 continue;
             }
             out_lines.push(line.to_owned());

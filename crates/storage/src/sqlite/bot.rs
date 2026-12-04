@@ -144,7 +144,10 @@ impl BotStore for SqliteBotStore {
                     return Err(KernelError::BotNotFound(bot_id));
                 };
                 let current_status = decode_bot_status(&current_raw)?;
-                if current_status.is_closed() && !status.is_closed() {
+                if current_status.is_closed() {
+                    if status.is_closed() {
+                        return Ok(());
+                    }
                     return Err(KernelError::BotClosed(bot_id));
                 }
 

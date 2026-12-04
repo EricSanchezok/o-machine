@@ -13,6 +13,8 @@
 
 pub mod config;
 
+use std::path::Path;
+
 use tracing::info;
 
 use crate::error::Result;
@@ -22,15 +24,20 @@ use crate::migrate::config::{ConfigMigrationOutcome, migrate_config_file_if_need
 /// Summary of host-level migrations performed during daemon startup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerMigrationReport {
-    /// Outcome of checking/migrating `<data-dir>/config.toml`.
+    /// Outcome of checking/migrating the active `config.toml` file.
     pub config: ConfigMigrationOutcome,
 }
 
-/// Executes host-level forward migrations against `layout` after [`crate::layout::InstanceLock`]
-/// has been acquired and before storage backends are opened.
-pub fn prepare_server_data_dir(layout: &ServerLayout) -> Result<ServerMigrationReport> {
-    let config_outcome =
-        migrate_config_file_if_needed(&layout.default_config_path(), layout.backups_dir())?;
+/// Executes host-level forward migrations against `layout` (and `explicit_config_path` when
+/// `--config` was supplied) after [`crate::layout::InstanceLock`] has been acquired and before
+/// storage backends are opened.
+pub fn prepare_server_data_dir(
+    layout: &ServerLayout,
+    explicit_config_path: Option<&Path>,
+) -> Result<ServerMigrationReport> {
+    let default_path = layout.default_config_path();
+    let config_path = explicit_config_path.unwrap_or(default_path.as_path());
+    let config_outcome = migrate_config_file_if_needed(config_path, layout.backups_dir())?;
     if let ConfigMigrationOutcome::Upgraded {
         from,
         to,
@@ -40,6 +47,7 @@ pub fn prepare_server_data_dir(layout: &ServerLayout) -> Result<ServerMigrationR
         info!(
             from_version = from,
             to_version = to,
+            config = %config_path.display(),
             backup = %backup_path.display(),
             "upgraded server config.toml schema"
         );

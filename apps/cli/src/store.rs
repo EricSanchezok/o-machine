@@ -143,16 +143,14 @@ impl MachineStore {
     }
 
     /// Loads `machines.toml` (returning an empty default when absent), checking `schema_version`
-    /// and executing any registered forward migration before strict deserialization.
+    /// and executing any registered forward migration in a single file read before strict
+    /// deserialization.
     pub fn load_config(&self) -> Result<MachinesConfig> {
         let path = self.layout.machines_config_path();
         if !path.exists() {
             return Ok(MachinesConfig::default());
         }
-        let _ = crate::migrate::migrate_machines_file_if_needed(&path)?;
-        let raw = fs::read_to_string(&path).map_err(|err| {
-            CliError::Store(format!("failed to read '{}': {err}", path.display()))
-        })?;
+        let (raw, _) = crate::migrate::load_and_migrate_machines_file(&path)?;
         let cfg: MachinesConfig = toml::from_str(&raw).map_err(|err| {
             CliError::Store(format!("invalid TOML in '{}': {err}", path.display()))
         })?;

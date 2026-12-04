@@ -304,3 +304,100 @@ async fn server_evicts_unresponsive_peer_on_pong_timeout_and_drains_on_shutdown(
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn token_revocation_disconnects_active_sessions_with_policy_close_and_halts_reconnect()
+-> TestResult {
+    let rig = GatewayTestRig::start().await?;
+    let admin = rig.client(crate::harness::TOKEN_CONTROL)?;
+
+    // Mint a dedicated persisted peer token so we can revoke it while both Data and Capability
+    // resilient sessions are live.
+    let ticket = admin
+        .create_pairing_ticket(&gateway::CreatePairingRequest::full_peer())
+        .await?;
+    let paired = gateway::OMachineClient::pair_from_uri(
+        &ticket.uri,
+        gateway::PairOptions {
+            device_label: Some("Revoke-Target".to_owned()),
+            device_kind: Some("cli".to_owned()),
+            source_id: None,
+        },
+    )
+    .await?;
+
+    let peer_client = rig.client_with(&paired.token, |cfg| {
+        cfg.reconnect = fast_reconnect();
+    })?;
+    let mut data_conn = peer_client.connect_data_resilient("cli", 0);
+    let mut cap_conn = peer_client.connect_capability_resilient(
+        Source::new(paired.source_id.clone(), "node"),
+        vec![CapabilityGroup {
+            name: "rev".to_owned(),
+            exposure: CapabilityExposure::Foreground,
+            claim: None,
+            instructions: None,
+            entries: vec![CapabilitySpec {
+                name: "ping".to_owned(),
+                description: "ping".to_owned(),
+                params_schema: json!({ "type": "object" }),
+                locks: Vec::new(),
+                interrupt_policy: InterruptPolicy::Cancel,
+            }],
+        }],
+    );
+
+    assert_eq!(
+        timeout_op("data connected", data_conn.recv()).await?,
+        Some(DataEvent::Connected { reconnected: false })
+    );
+    assert_eq!(
+        timeout_op("cap connected", cap_conn.recv()).await?,
+        Some(CapabilityEvent::Registered { reconnected: false })
+    );
+
+    // Revoke the active token via Control Plane.
+    assert!(admin.revoke_token(&paired.token_id).await?);
+
+    // Both resilient loops MUST immediately see non-retryable disconnect (`will_retry: false`) and stop.
+    let mut data_halted = false;
+    while let Some(evt) = timeout_op("data revoke event", data_conn.recv()).await? {
+        if matches!(
+            evt,
+            DataEvent::Disconnected {
+                will_retry: false,
+                ..
+            }
+        ) {
+            data_halted = true;
+        }
+        if matches!(evt, DataEvent::Closed) {
+            break;
+        }
+    }
+    assert!(
+        data_halted,
+        "data resilient client must halt without retrying after token revocation"
+    );
+
+    let mut cap_halted = false;
+    while let Some(evt) = timeout_op("cap revoke event", cap_conn.recv()).await? {
+        if matches!(
+            evt,
+            CapabilityEvent::Disconnected {
+                will_retry: false,
+                ..
+            }
+        ) {
+            cap_halted = true;
+        }
+        if matches!(evt, CapabilityEvent::Closed) {
+            break;
+        }
+    }
+    assert!(
+        cap_halted,
+        "capability resilient client must halt without retrying after token revocation"
+    );
+    Ok(())
+}

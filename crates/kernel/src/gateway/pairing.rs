@@ -196,27 +196,47 @@ impl PairingStore {
             expires_at,
         };
         let summary = rec.summary();
-        {
+        let expired_ids = {
             let mut guard = self
                 .records
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.retain(|r| r.expires_at > now_ms);
+            let expired = drain_expired_ticket_ids(&mut guard, now_ms);
             guard.push(rec);
-        }
+            expired
+        };
+        delete_pairing_state_keys(state, &expired_ids).await;
         Ok((summary, code))
     }
 
+    pub(super) async fn purge_expired(&self, state: &dyn StateStore, now_ms: i64) -> Result<usize> {
+        let expired_ids = {
+            let mut guard = self
+                .records
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            drain_expired_ticket_ids(&mut guard, now_ms)
+        };
+        let count = expired_ids.len();
+        delete_pairing_state_keys(state, &expired_ids).await;
+        Ok(count)
+    }
+
     pub(super) fn list_active(&self, now_ms: i64) -> Vec<PairingTicketSummary> {
-        let mut guard = self
+        let guard = self
             .records
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.retain(|r| r.expires_at > now_ms);
-        guard.iter().map(PairingRecord::summary).collect()
+        guard
+            .iter()
+            .filter(|r| r.expires_at > now_ms)
+            .map(PairingRecord::summary)
+            .collect()
     }
 
     pub(super) async fn revoke(&self, state: &dyn StateStore, ticket_id: &str) -> Result<bool> {
+        let state_key = format!("{PAIRING_STATE_PREFIX}{ticket_id}");
+        state.delete(&state_key).await?;
         let removed = {
             let mut guard = self
                 .records
@@ -226,8 +246,6 @@ impl PairingStore {
             guard.retain(|r| r.ticket_id != ticket_id);
             guard.len() != before
         };
-        let state_key = format!("{PAIRING_STATE_PREFIX}{ticket_id}");
-        state.delete(&state_key).await?;
         Ok(removed)
     }
 
@@ -266,7 +284,7 @@ impl PairingStore {
         };
 
         let state_key = format!("{PAIRING_STATE_PREFIX}{}", rec.ticket_id);
-        let _ = state.delete(&state_key).await;
+        state.delete(&state_key).await?;
 
         if rec.expires_at <= now_ms {
             return Err(KernelError::Unauthorized(
@@ -286,7 +304,7 @@ impl PairingStore {
         state: &dyn StateStore,
         now_ms: i64,
     ) -> Result<usize> {
-        let rows = state.scan(PAIRING_STATE_PREFIX, 1024).await?;
+        let rows = state.scan_all(PAIRING_STATE_PREFIX).await?;
         let mut loaded = Vec::new();
         for (key, raw) in rows {
             let Ok(persisted) = serde_json::from_value::<PersistedPairingRecord>(raw) else {
@@ -379,6 +397,13 @@ impl Gateway {
         self.pairings.list_active(self.clock.now_ms())
     }
 
+    /// Purges expired pairing tickets from both live memory and [`crate::store::StateStore`].
+    pub async fn purge_expired_pairings(&self) -> Result<usize> {
+        self.pairings
+            .purge_expired(self.state.as_ref(), self.clock.now_ms())
+            .await
+    }
+
     /// Revokes an unredeemed pairing ticket by `ticket_id`.
     pub async fn revoke_pairing_ticket(&self, ticket_id: &str) -> Result<bool> {
         self.pairings.revoke(self.state.as_ref(), ticket_id).await
@@ -459,6 +484,11 @@ impl Gateway {
             return Ok(pinned_id);
         }
         if let Some(requested_id) = requested {
+            if self.tokens.has_source_id(&requested_id) {
+                return Err(KernelError::InvalidArgument(format!(
+                    "requested source_id '{requested_id}' is already bound to an active device token"
+                )));
+            }
             return Ok(requested_id);
         }
 
@@ -495,6 +525,28 @@ impl Gateway {
             }
         }
         SourceId::new(format!("{base}-{short_suffix}")).map_err(KernelError::from)
+    }
+}
+
+fn drain_expired_ticket_ids(records: &mut Vec<PairingRecord>, now_ms: i64) -> Vec<String> {
+    let mut expired = Vec::new();
+    records.retain(|r| {
+        if r.expires_at <= now_ms {
+            expired.push(r.ticket_id.clone());
+            false
+        } else {
+            true
+        }
+    });
+    expired
+}
+
+async fn delete_pairing_state_keys(state: &dyn StateStore, ticket_ids: &[String]) {
+    for ticket_id in ticket_ids {
+        let key = format!("{PAIRING_STATE_PREFIX}{ticket_id}");
+        if let Err(err) = state.delete(&key).await {
+            tracing::warn!(ticket_id, error = %err, "failed to prune expired pairing ticket from state store");
+        }
     }
 }
 

@@ -121,43 +121,88 @@ impl StateStore for SqliteStateStore {
             .await
     }
 
-    async fn scan(&self, prefix: &str, limit: usize) -> Result<Vec<(String, Value)>> {
+    async fn scan_after(
+        &self,
+        prefix: &str,
+        after_key: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(String, Value)>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
         let prefix = prefix.to_owned();
+        let after_key = after_key.map(str::to_owned);
         let upper = prefix_upper_bound(&prefix);
         let lim = usize_to_i64_sat(limit);
 
         self.db
             .read(move |conn| {
-                let raw_rows: Vec<(String, String)> = if prefix.is_empty() {
-                    let mut stmt = conn
-                        .prepare_cached(
-                            "SELECT key, value_json FROM state ORDER BY key ASC LIMIT ?1",
-                        )
-                        .map_err(|err| map_sqlite_err("prepare state scan all", &err))?;
-                    collect_raw_pairs(&mut stmt, params![lim])?
-                } else if let Some(upper_bound) = upper {
-                    let mut stmt = conn
-                        .prepare_cached(
-                            "SELECT key, value_json FROM state
-                             WHERE key >= ?1 AND key < ?2
-                             ORDER BY key ASC
-                             LIMIT ?3",
-                        )
-                        .map_err(|err| map_sqlite_err("prepare state scan bounded", &err))?;
-                    collect_raw_pairs(&mut stmt, params![prefix, upper_bound, lim])?
-                } else {
-                    let mut stmt = conn
-                        .prepare_cached(
-                            "SELECT key, value_json FROM state
-                             WHERE key >= ?1
-                             ORDER BY key ASC
-                             LIMIT ?2",
-                        )
-                        .map_err(|err| map_sqlite_err("prepare state scan open", &err))?;
-                    collect_raw_pairs(&mut stmt, params![prefix, lim])?
+                let raw_rows: Vec<(String, String)> = match (prefix.is_empty(), upper, after_key) {
+                    (true, _, None) => {
+                        let mut stmt = conn
+                            .prepare_cached(
+                                "SELECT key, value_json FROM state ORDER BY key ASC LIMIT ?1",
+                            )
+                            .map_err(|err| map_sqlite_err("prepare state scan all", &err))?;
+                        collect_raw_pairs(&mut stmt, params![lim])?
+                    }
+                    (true, _, Some(after)) => {
+                        let mut stmt = conn
+                            .prepare_cached(
+                                "SELECT key, value_json FROM state
+                                 WHERE key > ?1
+                                 ORDER BY key ASC
+                                 LIMIT ?2",
+                            )
+                            .map_err(|err| map_sqlite_err("prepare state scan all after", &err))?;
+                        collect_raw_pairs(&mut stmt, params![after, lim])?
+                    }
+                    (false, Some(upper_bound), None) => {
+                        let mut stmt = conn
+                            .prepare_cached(
+                                "SELECT key, value_json FROM state
+                                 WHERE key >= ?1 AND key < ?2
+                                 ORDER BY key ASC
+                                 LIMIT ?3",
+                            )
+                            .map_err(|err| map_sqlite_err("prepare state scan bounded", &err))?;
+                        collect_raw_pairs(&mut stmt, params![prefix, upper_bound, lim])?
+                    }
+                    (false, Some(upper_bound), Some(after)) => {
+                        let mut stmt = conn
+                            .prepare_cached(
+                                "SELECT key, value_json FROM state
+                                 WHERE key >= ?1 AND key > ?2 AND key < ?3
+                                 ORDER BY key ASC
+                                 LIMIT ?4",
+                            )
+                            .map_err(|err| {
+                                map_sqlite_err("prepare state scan bounded after", &err)
+                            })?;
+                        collect_raw_pairs(&mut stmt, params![prefix, after, upper_bound, lim])?
+                    }
+                    (false, None, None) => {
+                        let mut stmt = conn
+                            .prepare_cached(
+                                "SELECT key, value_json FROM state
+                                 WHERE key >= ?1
+                                 ORDER BY key ASC
+                                 LIMIT ?2",
+                            )
+                            .map_err(|err| map_sqlite_err("prepare state scan open", &err))?;
+                        collect_raw_pairs(&mut stmt, params![prefix, lim])?
+                    }
+                    (false, None, Some(after)) => {
+                        let mut stmt = conn
+                            .prepare_cached(
+                                "SELECT key, value_json FROM state
+                                 WHERE key >= ?1 AND key > ?2
+                                 ORDER BY key ASC
+                                 LIMIT ?3",
+                            )
+                            .map_err(|err| map_sqlite_err("prepare state scan open after", &err))?;
+                        collect_raw_pairs(&mut stmt, params![prefix, after, lim])?
+                    }
                 };
 
                 let mut out = Vec::with_capacity(raw_rows.len());

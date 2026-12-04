@@ -7,6 +7,6 @@
 pub mod machines;
 
 pub use machines::{
-    MachinesMigrationOutcome, PreparedMachinesToml, migrate_machines_file_if_needed,
-    prepare_machines_toml,
+    MachinesMigrationOutcome, PreparedMachinesToml, load_and_migrate_machines_file,
+    migrate_machines_file_if_needed, prepare_machines_toml,
 };

@@ -854,3 +854,189 @@ async fn send_talk_and_spawn_schemas_share_multimodal_part_variants() -> TestRes
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn read_blob_at_or_past_eof_returns_clean_eof_without_panicking() -> TestResult {
+    use kernel::store::BlobStore as _;
+    use proto::event::BlobData;
+
+    let h = TestHarness::new();
+    let payload = "hello 世界!".as_bytes();
+    let total_bytes = payload.len();
+    let blob_id = h
+        .blobs
+        .put(BlobData::new(
+            "text/plain",
+            Some("eof.txt".to_owned()),
+            payload,
+        ))
+        .await?;
+
+    let (session, _rx) = h.connect_channel("cli:eof", "cli", "tok-eof")?;
+    send_text_frame(&h, &session, "eof-1", "read at and past eof").await?;
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(AssistantTurn {
+            parts: Vec::new(),
+            reasoning: Vec::new(),
+            calls: vec![
+                CapabilityCall {
+                    call_id: "at_eof".to_owned(),
+                    name: "read_blob".to_owned(),
+                    args: json!({ "id": blob_id.as_ref(), "offset": total_bytes, "limit": 64 }),
+                },
+                CapabilityCall {
+                    call_id: "past_eof".to_owned(),
+                    name: "read_blob".to_owned(),
+                    args: json!({ "id": blob_id.as_ref(), "offset": total_bytes + 500, "limit": 64 }),
+                },
+            ],
+        }),
+    );
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("done")));
+
+    h.kernel.step().await?;
+    let final_req = h
+        .oracle
+        .recorded_requests()
+        .into_iter()
+        .last()
+        .ok_or("missing final request")?;
+
+    for cid in ["at_eof", "past_eof"] {
+        let out = final_req
+            .items
+            .iter()
+            .find_map(|item| match item {
+                EventKind::CapabilityResult {
+                    call_id,
+                    parts,
+                    is_error: false,
+                } if call_id == cid => Some(concat_parts_text(parts)),
+                _ => None,
+            })
+            .ok_or_else(|| format!("missing non-error read_blob result for {cid}"))?;
+        assert!(
+            out.contains("eof=true"),
+            "expected eof=true for {cid}: {out}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_reconnect_disconnect_of_old_epoch_never_releases_new_epoch_lease() -> TestResult {
+    let h = Arc::new(TestHarness::new());
+    let node_id = SourceId::new("node:lease-race")?;
+    let node_src = Source::new(node_id.clone(), "node");
+    h.kernel.gateway().set_memory_token(
+        "tok-lease-node",
+        kernel::gateway::TokenPolicy::capability_only(node_id),
+    )?;
+
+    let mut locked_spec = simple_spec("build");
+    locked_spec.locks = vec!["cargo_target".to_owned()];
+    let group = CapabilityGroup {
+        name: "ci".to_owned(),
+        exposure: CapabilityExposure::Both,
+        claim: None,
+        instructions: None,
+        entries: vec![locked_spec],
+    };
+
+    // Epoch 1 connects and registers.
+    let (sess1, _rx1) =
+        h.kernel
+            .gateway()
+            .connect_capability("tok-lease-node", &node_src, vec![group.clone()])?;
+
+    // Epoch 2 supersedes Epoch 1 BEFORE Epoch 1 drops.
+    let (sess2, mut rx2) =
+        h.kernel
+            .gateway()
+            .connect_capability("tok-lease-node", &node_src, vec![group])?;
+
+    // Start a locked tool invocation on Epoch 2 (holds `cargo_target` lease under Epoch 2).
+    let (data_sess, _data_rx) = h.connect_channel("cli:lease", "cli", "tok-lease-cli")?;
+    send_text_frame(&h, &data_sess, "lease-1", "run build").await?;
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(call_turn("inv_e2", "node_lease-race_ci__build", json!({}))),
+    );
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("built")));
+
+    let h_step = Arc::clone(&h);
+    let step_task = tokio::spawn(async move { h_step.kernel.step().await });
+
+    let Some(CapabilityServerFrame::Invoke { call_id, .. }) = rx2.recv().await else {
+        return Err("expected Invoke on epoch 2".into());
+    };
+
+    // Now drop stale Epoch 1! Its cleanup MUST NOT wipe Epoch 2's active `cargo_target` lease.
+    drop(sess1);
+
+    // Spawn a competing Bot that tries to invoke the same locked tool on Epoch 2:
+    // because Epoch 2's lease survived stale Epoch 1's drop, the Bot MUST block waiting on the
+    // lease (no concurrent second `Invoke` reaches `rx2`) until Epoch 2 finishes `call_id`.
+    h.oracle.push_step(
+        "bot",
+        ScriptedStep::turn(call_turn(
+            "competing_bot_call",
+            "node_lease-race_ci__build",
+            json!({}),
+        )),
+    );
+    h.oracle
+        .push_step("bot", ScriptedStep::turn(text_turn("bot built second")));
+
+    let _bot = h
+        .kernel
+        .bots()
+        .spawn(
+            "lease-contender".to_owned(),
+            "Checks lock integrity".to_owned(),
+            None,
+            Some(vec![Part::text("try build")]),
+        )
+        .await?;
+
+    // Give the Bot worker time to reach lease acquisition; NO second Invoke may arrive yet!
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        rx2.try_recv().is_err(),
+        "stale epoch drop wiped active epoch lease and allowed concurrent Invoke!"
+    );
+
+    // Finish Epoch 2's first invocation -> releases lease cleanly so the queued Bot call runs next.
+    h.kernel.gateway().handle_capability_frame(
+        &sess2,
+        CapabilityNodeFrame::InvokeResult {
+            call_id,
+            parts: vec![Part::text("ok-first")],
+            is_error: false,
+        },
+    )?;
+
+    let Some(CapabilityServerFrame::Invoke {
+        call_id: bot_call_id,
+        ..
+    }) = tokio::time::timeout(Duration::from_secs(2), rx2.recv()).await?
+    else {
+        return Err("expected queued Bot Invoke after Epoch 2 released lease".into());
+    };
+    h.kernel.gateway().handle_capability_frame(
+        &sess2,
+        CapabilityNodeFrame::InvokeResult {
+            call_id: bot_call_id,
+            parts: vec![Part::text("ok-second")],
+            is_error: false,
+        },
+    )?;
+
+    step_task.await??;
+    h.wait_until_bots_idle().await;
+    drop(sess2);
+    Ok(())
+}

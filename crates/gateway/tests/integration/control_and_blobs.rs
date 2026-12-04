@@ -208,3 +208,65 @@ async fn typed_control_sdk_round_trips_status_config_slots_tokens_bots_usage_and
     assert_eq!(sweep.removed, 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn unauthenticated_endpoints_reject_before_body_and_multi_chunk_blob_streams_cleanly()
+-> TestResult {
+    let rig = GatewayTestRig::start_with_config(ServerConfig {
+        max_blob_upload_bytes: 1024 * 1024,
+        ..ServerConfig::default()
+    })
+    .await?;
+
+    // 1. Unauthenticated POST /v1/blobs and POST /v1/control must fail 401 BEFORE body/size checks.
+    let http = reqwest::Client::builder().no_proxy().build()?;
+    let oversized_unauth = http
+        .post(format!("{}/v1/blobs", rig.base_url))
+        .header("content-type", "application/octet-stream")
+        .body(vec![b'z'; 2 * 1024 * 1024])
+        .send()
+        .await?;
+    assert_eq!(
+        oversized_unauth.status().as_u16(),
+        401,
+        "unauthenticated blob upload must reject 401 before checking/reading body"
+    );
+
+    let unauth_ctrl = http
+        .post(format!("{}/v1/control", rig.base_url))
+        .header("content-type", "application/json")
+        .body(r#"{"method":"status","params":{}}"#)
+        .send()
+        .await?;
+    assert_eq!(unauth_ctrl.status().as_u16(), 401);
+
+    // 2. Multi-chunk (>512 KiB) streaming download serves exact full payload + Range 206 + ETag 304.
+    let client = rig.client(TOKEN_DATA)?;
+    let payload: Vec<u8> = (0..(600 * 1024))
+        .map(|i| u8::try_from(i % 251).unwrap_or(0))
+        .collect();
+    let receipt = client
+        .upload_blob(BlobData::new(
+            "application/octet-stream",
+            Some("chunked.bin".to_owned()),
+            Bytes::from(payload.clone()),
+        ))
+        .await?;
+    let full = client.download_blob(&receipt.id).await?;
+    assert_eq!(full.bytes.as_ref(), payload.as_slice());
+
+    let (slice_bytes, total_size) = client
+        .download_blob_range(&receipt.id, 260_000, 300_000)
+        .await?;
+    assert_eq!(total_size, u64::try_from(payload.len())?);
+    assert_eq!(slice_bytes.as_ref(), &payload[260_000..=300_000]);
+
+    let not_modified = http
+        .get(format!("{}/v1/blobs/{}", rig.base_url, receipt.id))
+        .bearer_auth(TOKEN_DATA)
+        .header("if-none-match", format!("\"{}\"", receipt.id))
+        .send()
+        .await?;
+    assert_eq!(not_modified.status().as_u16(), 304);
+    Ok(())
+}

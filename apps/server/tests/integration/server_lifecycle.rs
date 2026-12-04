@@ -449,3 +449,113 @@ async fn config_probe_resolves_0600_secrets_env_and_verifies_mock_upstream() -> 
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crash_after_identity_and_config_patch_preserves_both_and_blocks_offline_identity_update()
+-> TestResult {
+    use o_machine_server::cli::identity::{IdentityCommand, IdentityUpdateArgs};
+
+    let tmp = TempDir::new("crash-durability")?;
+
+    let daemon1 = ServerDaemon::start(DaemonStartOptions {
+        data_dir: tmp.0.clone(),
+        config: durable_config(),
+        startup_pairing: StartupPairingPolicy::AutoIfNoTokens,
+        oracle_override: Some(Arc::new(DummyOracle)),
+    })
+    .await?;
+
+    // 1. Offline `oms identity update` MUST fail fast on `oms.lock` while `daemon1` is running.
+    let lock_err = dispatch(Command::Identity {
+        command: IdentityCommand::Update(IdentityUpdateArgs {
+            data_dir: tmp.0.clone(),
+            name: Some("Concurrent Offline Race".to_owned()),
+            clear_name: false,
+            handle: None,
+            clear_handle: false,
+            endpoints: Vec::new(),
+        }),
+    })
+    .await
+    .err()
+    .ok_or("expected offline identity update to fail while oms.lock is held")?;
+    assert!(
+        lock_err.to_string().contains("oms.lock"),
+        "expected oms.lock conflict error, got: {lock_err}"
+    );
+
+    // 2. Pair a peer, apply BOTH `identity.update_profile` and non-slot `config.patch`.
+    let uri = daemon1
+        .startup_pairing()
+        .ok_or("expected startup pairing ticket")?
+        .uri
+        .clone();
+    let paired = OMachineClient::pair_from_uri(
+        &uri,
+        PairOptions {
+            device_label: Some("Crash-Test-Client".to_owned()),
+            device_kind: Some("cli".to_owned()),
+            source_id: None,
+        },
+    )
+    .await?;
+
+    let patched_profile = paired
+        .client
+        .update_identity_profile(&IdentityProfilePatch {
+            display_name: FieldPatch::Set("Crash Proof Machine".to_owned()),
+            handle: FieldPatch::Set("crash.proof".to_owned()),
+            endpoints: None,
+        })
+        .await?;
+    assert_eq!(patched_profile.profile.version, 2);
+
+    let patched_cfg = paired
+        .client
+        .patch_config(&kernel::runtime::RuntimeConfigPatch {
+            default_model: Some("patched/main-model".to_owned()),
+            bot_model: kernel::runtime::ModelOverridePatch::Set("patched/bot-model".to_owned()),
+            stuck_warn_threshold: Some(7),
+            bot_roster_size: Some(96),
+            ..kernel::runtime::RuntimeConfigPatch::default()
+        })
+        .await?;
+    assert_eq!(patched_cfg.default_model, "patched/main-model");
+
+    // 3. Simulate an ungraceful process crash: drop `daemon1` WITHOUT calling `shutdown()`!
+    drop(daemon1);
+
+    // 4. Restart a fresh `ServerDaemon` against the exact same `data_dir`.
+    //    Both `identity_profile.json` (version 2) and non-slot `config.patch` MUST survive!
+    let daemon2 = ServerDaemon::start(DaemonStartOptions {
+        data_dir: tmp.0.clone(),
+        config: durable_config(),
+        startup_pairing: StartupPairingPolicy::AutoIfNoTokens,
+        oracle_override: Some(Arc::new(DummyOracle)),
+    })
+    .await?;
+
+    let reconnected = OMachineClient::new(gateway::ClientConfig::new(
+        daemon2.local_http_url(),
+        paired.token,
+    ))?;
+    let identity_after = reconnected.fetch_identity(true).await?;
+    assert_eq!(identity_after.profile.profile.version, 2);
+    assert_eq!(
+        identity_after.profile.profile.display_name.as_deref(),
+        Some("Crash Proof Machine")
+    );
+    assert_eq!(
+        identity_after.profile.profile.handle.as_deref(),
+        Some("crash.proof")
+    );
+
+    let cfg_after = reconnected.get_config().await?;
+    assert_eq!(cfg_after.default_model, "patched/main-model");
+    assert_eq!(cfg_after.bot_model.as_deref(), Some("patched/bot-model"));
+    assert_eq!(cfg_after.stuck_warn_threshold, 7);
+    assert_eq!(cfg_after.bot_roster_size, 96);
+
+    daemon2.shutdown().await?;
+    Ok(())
+}

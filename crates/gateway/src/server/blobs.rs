@@ -6,8 +6,11 @@
 //! `GET /v1/blobs/{id}`) with `If-None-Match` (`304`), RFC 9110 `Range` (`206` / `416`),
 //! and `Cache-Control: immutable` for zero-Base64 content-addressed media transport.
 
+use std::io;
+use std::sync::Arc;
+
 use axum::Json;
-use axum::body::Bytes;
+use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::header::{
     ACCEPT_RANGES, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_NONE_MATCH,
@@ -15,6 +18,8 @@ use axum::http::header::{
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
+use futures_util::stream;
+use kernel::Kernel;
 use kernel::store::BlobMeta;
 use proto::BlobId;
 use proto::event::BlobData;
@@ -22,11 +27,12 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::ServerState;
-use super::auth::{error_response, extract_http_bearer, map_kernel_error};
+use super::auth::{error_response, extract_http_bearer, map_kernel_error, read_bounded_body};
 use crate::error::GatewayError;
 use crate::protocol::{ByteRange, HEADER_BLOB_NAME, HEADER_BLOB_PINNED, sanitize_header_filename};
 
 const IMMUTABLE_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
+const BLOB_STREAM_CHUNK_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct UploadQuery {
@@ -38,17 +44,25 @@ pub(super) async fn handle_upload(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Query(query): Query<UploadQuery>,
-    body: Bytes,
+    body: Body,
 ) -> Response {
     let token = match extract_http_bearer(&headers) {
         Ok(token) => token,
         Err(err) => return error_response(&err),
     };
-    if body.len() > state.config.max_blob_upload_bytes {
-        return error_response(&GatewayError::PayloadTooLarge {
-            max_bytes: state.config.max_blob_upload_bytes,
-        });
+    let policy = match state.kernel.gateway().authenticate(&token) {
+        Ok(policy) => policy,
+        Err(err) => return error_response(&map_kernel_error(&err)),
+    };
+    if policy.planes.is_empty() {
+        return error_response(&GatewayError::Unauthorized(
+            "token has no plane permissions for blob access".to_owned(),
+        ));
     }
+    let body = match read_bounded_body(&headers, body, state.config.max_blob_upload_bytes).await {
+        Ok(bytes) => bytes,
+        Err(err) => return error_response(&err),
+    };
 
     let mime = headers
         .get(CONTENT_TYPE)
@@ -139,19 +153,16 @@ pub(super) async fn handle_download(
             Ok(r) => r,
             Err(err) => return error_response(&err),
         };
-        let len = usize::try_from(range.len()).unwrap_or(usize::MAX);
-        let slice = match state
-            .kernel
-            .gateway()
-            .download_blob_range(&token, &id, range.start, len)
-            .await
-        {
-            Ok(bytes) => bytes,
-            Err(err) => return error_response(&map_kernel_error(&err)),
-        };
-        let actual_len = u64::try_from(slice.len()).unwrap_or(u64::MAX);
-        let mut resp = (StatusCode::PARTIAL_CONTENT, slice).into_response();
-        apply_blob_headers(resp.headers_mut(), &meta, actual_len);
+        let content_len = range.len();
+        let body = stream_blob_range(
+            Arc::clone(&state.kernel),
+            token,
+            id,
+            range.start,
+            content_len,
+        );
+        let mut resp = (StatusCode::PARTIAL_CONTENT, body).into_response();
+        apply_blob_headers(resp.headers_mut(), &meta, content_len);
         if let Ok(cr) = HeaderValue::from_str(&format!(
             "bytes {}-{}/{}",
             range.start, range.end, meta.size_bytes
@@ -161,14 +172,51 @@ pub(super) async fn handle_download(
         return resp;
     }
 
-    let data = match state.kernel.gateway().download_blob(&token, &id).await {
-        Ok(data) => data,
-        Err(err) => return error_response(&map_kernel_error(&err)),
-    };
-    let actual_len = u64::try_from(data.bytes.len()).unwrap_or(u64::MAX);
-    let mut resp = (StatusCode::OK, data.bytes).into_response();
-    apply_blob_headers(resp.headers_mut(), &meta, actual_len);
+    let body = stream_blob_range(Arc::clone(&state.kernel), token, id, 0, meta.size_bytes);
+    let mut resp = (StatusCode::OK, body).into_response();
+    apply_blob_headers(resp.headers_mut(), &meta, meta.size_bytes);
     resp
+}
+
+fn stream_blob_range(
+    kernel: Arc<Kernel>,
+    token: String,
+    id: BlobId,
+    start: u64,
+    total_len: u64,
+) -> Body {
+    let s = stream::unfold(
+        (kernel, token, id, start, total_len),
+        |(kernel, token, id, offset, remaining)| async move {
+            if remaining == 0 {
+                return None;
+            }
+            let to_read = usize::try_from(remaining)
+                .unwrap_or(BLOB_STREAM_CHUNK_BYTES)
+                .min(BLOB_STREAM_CHUNK_BYTES);
+            match kernel
+                .gateway()
+                .download_blob_range(&token, &id, offset, to_read)
+                .await
+            {
+                Ok(chunk) if chunk.is_empty() => None,
+                Ok(chunk) => {
+                    let read_len = u64::try_from(chunk.len()).unwrap_or(remaining);
+                    let next_offset = offset.saturating_add(read_len);
+                    let next_rem = remaining.saturating_sub(read_len);
+                    Some((
+                        Ok::<_, io::Error>(chunk),
+                        (kernel, token, id, next_offset, next_rem),
+                    ))
+                }
+                Err(err) => Some((
+                    Err(io::Error::other(err.to_string())),
+                    (kernel, token, id, offset, 0),
+                )),
+            }
+        },
+    );
+    Body::from_stream(s)
 }
 
 fn apply_blob_headers(headers: &mut HeaderMap, meta: &BlobMeta, content_len: u64) {

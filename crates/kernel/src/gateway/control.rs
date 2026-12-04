@@ -79,10 +79,7 @@ pub(super) async fn dispatch_control_op(gw: &Gateway, op: &str, payload: Value) 
         "token.put" => control_token_put(gw, &payload).await,
         "token.revoke" => {
             let id = required_str(&payload, "id")?;
-            let revoked = gw
-                .tokens
-                .revoke_persisted_token(gw.state.as_ref(), id)
-                .await?;
+            let revoked = gw.revoke_token(id).await?;
             Ok(json!({ "id": id, "revoked": revoked }))
         }
         "identity.get"
@@ -200,11 +197,7 @@ async fn control_blob_sweep(gw: &Gateway, payload: &Value) -> Result<Value> {
 async fn control_config_patch(gw: &Gateway, payload: Value) -> Result<Value> {
     let patch: RuntimeConfigPatch = serde_json::from_value(payload)
         .map_err(|e| KernelError::InvalidArgument(format!("invalid config.patch payload: {e}")))?;
-    let updated_slots = patch.static_slots.is_some();
-    let updated = gw.live_config.apply_patch(&patch)?;
-    if updated_slots {
-        persist_static_slots(gw).await?;
-    }
+    let updated = gw.apply_runtime_config_patch(patch).await?;
     Ok(json!({ "config": updated }))
 }
 
@@ -216,26 +209,15 @@ async fn control_slot_put(gw: &Gateway, payload: &Value) -> Result<Value> {
         .ok_or_else(|| KernelError::InvalidArgument("missing string field 'content'".to_owned()))?
         .to_owned();
     let slots_count = gw
-        .live_config
-        .upsert_static_slot(StaticSlot::new(slot_id.clone(), content))?;
-    persist_static_slots(gw).await?;
+        .put_static_slot(StaticSlot::new(slot_id.clone(), content))
+        .await?;
     Ok(json!({ "slot_id": slot_id, "slots_count": slots_count }))
 }
 
 async fn control_slot_delete(gw: &Gateway, payload: &Value) -> Result<Value> {
     let slot_id = required_str(payload, "slot_id")?.trim();
-    let removed = gw.live_config.remove_static_slot(slot_id);
-    if removed {
-        persist_static_slots(gw).await?;
-    }
+    let removed = gw.delete_static_slot(slot_id).await?;
     Ok(json!({ "slot_id": slot_id, "removed": removed }))
-}
-
-async fn persist_static_slots(gw: &Gateway) -> Result<()> {
-    let slots = gw.live_config.snapshot().static_slots.to_vec();
-    gw.state
-        .set_typed(super::STATIC_SLOTS_STATE_KEY, &slots)
-        .await
 }
 
 async fn control_state_scan(gw: &Gateway, payload: &Value) -> Result<Value> {

@@ -77,25 +77,35 @@ async fn serve_capability_socket(
     let (out_tx, out_rx) = mpsc::channel::<OutboundWs>(256);
     let forward_tx = out_tx.clone();
     let forward_shutdown = state.shutdown.clone();
+    let session_revoked = session.revoked_token().clone();
     let forward_task = tokio::spawn(async move {
-        while let Some(cmd) = forward_shutdown
-            .run_until_cancelled(inbound_rx.recv())
-            .await
-        {
-            let Some(cmd) = cmd else {
-                break;
-            };
-            match codec.encode_frame(&cmd, max_frame) {
-                Ok(payload) => {
-                    if forward_tx.send(OutboundWs::Payload(payload)).await.is_err() {
-                        break;
-                    }
-                }
-                Err(err) => {
+        loop {
+            tokio::select! {
+                biased;
+                () = session_revoked.cancelled() => {
                     let _ = forward_tx
-                        .send(OutboundWs::Close(1009, err.to_string()))
+                        .send(OutboundWs::Close(1008, "token revoked".to_owned()))
                         .await;
                     break;
+                }
+                () = forward_shutdown.cancelled() => break,
+                maybe_cmd = inbound_rx.recv() => {
+                    let Some(cmd) = maybe_cmd else {
+                        break;
+                    };
+                    match codec.encode_frame(&cmd, max_frame) {
+                        Ok(payload) => {
+                            if forward_tx.send(OutboundWs::Payload(payload)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = forward_tx
+                                .send(OutboundWs::Close(1009, err.to_string()))
+                                .await;
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -158,7 +168,7 @@ async fn await_initial_register(
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            close_with_reason(socket, 1008, "registration timeout").await;
+            close_with_reason(state, socket, 1008, "registration timeout").await;
             return None;
         }
         let next = match tokio::time::timeout(
@@ -170,7 +180,7 @@ async fn await_initial_register(
             Ok(Some(Some(Ok(msg)))) => msg,
             Ok(Some(Some(Err(_)) | None) | None) => return None,
             Err(_) => {
-                close_with_reason(socket, 1008, "registration timeout").await;
+                close_with_reason(state, socket, 1008, "registration timeout").await;
                 return None;
             }
         };
@@ -189,7 +199,7 @@ async fn await_initial_register(
                     GatewayError::FrameTooLarge { .. } => 1009,
                     _ => 1007,
                 };
-                close_with_reason(socket, code, &err.to_string()).await;
+                close_with_reason(state, socket, code, &err.to_string()).await;
                 return None;
             }
         };
@@ -202,22 +212,34 @@ async fn await_initial_register(
             {
                 Ok(pair) => return Some(pair),
                 Err(err) => {
-                    close_with_reason(socket, 1008, &err.to_string()).await;
+                    close_with_reason(state, socket, 1008, &err.to_string()).await;
                     return None;
                 }
             }
         }
-        close_with_reason(socket, 1008, "first capability frame must be 'register'").await;
+        close_with_reason(
+            state,
+            socket,
+            1008,
+            "first capability frame must be 'register'",
+        )
+        .await;
         return None;
     }
 }
 
-async fn close_with_reason(socket: &mut WebSocket, code: u16, reason: &str) {
-    let _ = socket
-        .send(Message::Close(Some(CloseFrame {
-            code,
-            reason: reason.to_owned().into(),
-        })))
+async fn close_with_reason(state: &ServerState, socket: &mut WebSocket, code: u16, reason: &str) {
+    let close_fut = async {
+        let _ = socket
+            .send(Message::Close(Some(CloseFrame {
+                code,
+                reason: reason.to_owned().into(),
+            })))
+            .await;
+        let _ = socket.close().await;
+    };
+    let _ = state
+        .shutdown
+        .run_until_cancelled(tokio::time::timeout(state.config.write_timeout, close_fut))
         .await;
-    let _ = socket.close().await;
 }

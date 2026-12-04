@@ -11,6 +11,7 @@ pub mod stream;
 
 use std::io::stdout;
 use std::path::Path;
+use std::time::Duration;
 
 use clap::Args;
 use gateway::{DataEvent, ResilientDataConnection};
@@ -81,6 +82,7 @@ impl<P: ExternalPrinter + Send> IdlePrinter for RustylineIdlePrinter<P> {
 }
 
 struct ChatIo {
+    is_tty: bool,
     idle_printer: Option<Box<dyn IdlePrinter>>,
     prompt_req_tx: Option<mpsc::Sender<()>>,
     reader_handle: Option<tokio::task::JoinHandle<()>>,
@@ -101,11 +103,25 @@ impl ChatIo {
         }
     }
 
-    async fn shutdown(mut self) {
+    async fn shutdown(mut self, wait_for_reader: bool) {
         drop(self.prompt_req_tx.take());
-        if let Some(handle) = self.reader_handle.take() {
-            let _ = handle.await;
+        let Some(handle) = self.reader_handle.take() else {
+            return;
+        };
+        if !self.is_tty {
+            if !wait_for_reader {
+                handle.abort();
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(100), handle).await;
+            return;
         }
+        let budget = if wait_for_reader {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_millis(50)
+        };
+        // Avoid hanging forever on a blocking TTY `editor.readline()` after remote disconnect.
+        let _ = tokio::time::timeout(budget, handle).await;
     }
 }
 
@@ -123,22 +139,26 @@ struct ChatSession {
 
 impl ChatSession {
     async fn run(mut self, mut action_rx: mpsc::Receiver<ReplAction>) {
+        let mut user_initiated_exit = false;
         loop {
             let streaming = self.phase.is_streaming();
+            let ready_for_input = !streaming && self.prompt_started;
             tokio::select! {
                 maybe_event = self.conn.recv() => {
                     if !self.handle_data_event(maybe_event).await {
                         break;
                     }
                 }
-                maybe_action = action_rx.recv(), if !streaming => {
+                maybe_action = action_rx.recv(), if ready_for_input => {
                     match maybe_action {
                         Some(ReplAction::Exit) | None => {
+                            user_initiated_exit = true;
                             self.conn.close();
                             break;
                         }
                         Some(ReplAction::Line(line)) => {
                             if !self.handle_user_line(&line).await {
+                                user_initiated_exit = true;
                                 self.conn.close();
                                 break;
                             }
@@ -150,7 +170,7 @@ impl ChatSession {
                 }
             }
         }
-        self.io.shutdown().await;
+        self.io.shutdown(user_initiated_exit).await;
     }
 
     async fn handle_data_event(&mut self, maybe_event: Option<DataEvent>) -> bool {
@@ -454,6 +474,7 @@ fn spawn_chat_io(
             run_tty_editor_loop(editor, &prompt, &history_path, prompt_req_rx, &action_tx);
         });
         Ok(ChatIo {
+            is_tty: true,
             idle_printer: Some(Box::new(RustylineIdlePrinter(printer))),
             prompt_req_tx: Some(prompt_req_tx),
             reader_handle: Some(handle),
@@ -469,6 +490,7 @@ fn spawn_chat_io(
             let _ = action_tx.send(ReplAction::Exit).await;
         });
         Ok(ChatIo {
+            is_tty: false,
             idle_printer: None,
             prompt_req_tx: None,
             reader_handle: Some(handle),

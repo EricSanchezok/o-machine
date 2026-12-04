@@ -19,10 +19,10 @@ use serde_json::json;
 
 use super::{
     DispatchTarget, PreparedHttpRequest, SseAccumulator, TokenCounts, build_endpoint_url,
-    concat_system_text, insert_header, merge_extra, parse_tool_args,
+    classify_sse_stream_error, concat_system_text, deep_merge_extra, insert_header,
+    normalize_finish_reason, parse_tool_args, push_coalesced_role_parts,
 };
 use crate::config::WireProtocol;
-use crate::error::is_context_overflow;
 use crate::media::{ResolvedPart, encode_base64, materialize_parts};
 use crate::sse::SseEvent;
 
@@ -45,12 +45,12 @@ async fn build_anthropic_messages(
                     target.max_inline_blob_bytes,
                 )
                 .await?;
-                push_coalesced_message(&mut messages, "user", encode_user_blocks(&resolved));
+                push_coalesced_role_parts(&mut messages, "user", encode_user_blocks(&resolved));
             }
             EventKind::Assistant(turn) => {
                 let blocks = encode_assistant_blocks(turn);
                 if !blocks.is_empty() {
-                    push_coalesced_message(&mut messages, "assistant", blocks);
+                    push_coalesced_role_parts(&mut messages, "assistant", blocks);
                 }
             }
             EventKind::CapabilityResult {
@@ -72,7 +72,7 @@ async fn build_anthropic_messages(
                     "content": encode_user_blocks(&resolved),
                     "is_error": is_error,
                 });
-                push_coalesced_message(&mut messages, "user", vec![tool_block]);
+                push_coalesced_role_parts(&mut messages, "user", vec![tool_block]);
             }
         }
     }
@@ -96,14 +96,18 @@ pub(crate) async fn build_request(
 
     let wire_messages = build_anthropic_messages(target, &req.context.items, blobs).await?;
 
-    let default_max =
-        u32::try_from(target.model_spec.max_output_tokens.clamp(1024, 8192)).unwrap_or(8192);
-    let mut max_tokens = req.max_tokens.unwrap_or(default_max);
-    let thinking_budget = req.reasoning_effort.map(effort_to_thinking_budget);
-    if let Some(budget) = thinking_budget
-        && max_tokens <= budget
-    {
-        max_tokens = budget.saturating_add(4096);
+    let model_max_output =
+        u32::try_from(target.model_spec.max_output_tokens.max(1024)).unwrap_or(u32::MAX);
+    let default_max = model_max_output.min(16_384);
+    let mut max_tokens = req.max_tokens.unwrap_or(default_max).min(model_max_output);
+    let mut thinking_budget = req.reasoning_effort.map(effort_to_thinking_budget);
+    if let Some(budget) = thinking_budget {
+        // Keep `budget < max_tokens <= model_max_output` so Anthropic never rejects the request.
+        let clamped_budget = budget.min(model_max_output.saturating_sub(1024).max(1024));
+        thinking_budget = Some(clamped_budget);
+        if max_tokens <= clamped_budget {
+            max_tokens = clamped_budget.saturating_add(4096).min(model_max_output);
+        }
     }
 
     let mut body = json!({
@@ -157,23 +161,9 @@ pub(crate) async fn build_request(
             obj.insert("temperature".to_owned(), json!(temp));
         }
     }
-    merge_extra(&mut body, req.extra);
+    deep_merge_extra(&mut body, req.extra);
 
     Ok(PreparedHttpRequest { url, headers, body })
-}
-
-fn push_coalesced_message(
-    messages: &mut Vec<(String, Vec<Value>)>,
-    role: &str,
-    mut blocks: Vec<Value>,
-) {
-    if let Some((last_role, last_blocks)) = messages.last_mut()
-        && last_role == role
-    {
-        last_blocks.append(&mut blocks);
-        return;
-    }
-    messages.push((role.to_owned(), blocks));
 }
 
 fn encode_user_blocks(parts: &[ResolvedPart]) -> Vec<Value> {
@@ -360,10 +350,16 @@ impl SseAccumulator for AnthropicAccumulator {
                 let idx = parsed.index.unwrap_or(0);
                 if let Some(block) = parsed.content_block {
                     let active = match block.kind.as_deref() {
-                        Some("thinking") => ActiveBlock::Thinking {
-                            text: block.thinking.unwrap_or_default(),
-                            signature: block.signature.unwrap_or_default(),
-                        },
+                        Some("thinking") => {
+                            let initial_thinking = block.thinking.unwrap_or_default();
+                            if !initial_thinking.is_empty() {
+                                emit(InferDelta::Reasoning(&initial_thinking));
+                            }
+                            ActiveBlock::Thinking {
+                                text: initial_thinking,
+                                signature: block.signature.unwrap_or_default(),
+                            }
+                        }
                         Some("redacted_thinking") => ActiveBlock::RedactedThinking {
                             data: block.data.unwrap_or_default(),
                         },
@@ -395,12 +391,7 @@ impl SseAccumulator for AnthropicAccumulator {
                     .error
                     .and_then(|e| e.message)
                     .unwrap_or_else(|| trimmed.to_owned());
-                let kind = if is_context_overflow(&msg) {
-                    OracleErrorKind::ContextOverflow
-                } else {
-                    OracleErrorKind::Unavailable
-                };
-                return Err(KernelError::oracle(kind, msg));
+                return Err(classify_sse_stream_error(msg));
             }
             _ => {}
         }
@@ -447,15 +438,8 @@ impl SseAccumulator for AnthropicAccumulator {
             }
         }
 
-        let finish_reason = if cancelled {
-            FinishReason::Cancelled
-        } else if let Some(reason) = self.finish_reason {
-            reason
-        } else if !calls.is_empty() {
-            FinishReason::ToolCalls
-        } else {
-            FinishReason::Stop
-        };
+        let finish_reason =
+            normalize_finish_reason(cancelled, self.finish_reason, !calls.is_empty());
 
         InferOutcome {
             turn: AssistantTurn {

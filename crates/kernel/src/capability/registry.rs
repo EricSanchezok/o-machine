@@ -297,6 +297,7 @@ async fn await_remote_response(
 #[derive(Clone)]
 pub(super) struct ResolvedCapability {
     pub(super) scope: Option<SourceId>,
+    pub(super) epoch: Option<u64>,
     pub(super) capability: Arc<dyn Capability>,
 }
 
@@ -304,6 +305,7 @@ struct RegisteredCapability {
     encoded_spec: CapabilitySpec,
     exposure: CapabilityExposure,
     scope: Option<SourceId>,
+    epoch: Option<u64>,
     capability: Arc<dyn Capability>,
 }
 
@@ -315,10 +317,16 @@ struct RegisteredGroupRecord {
     entries: Vec<RegisteredCapability>,
 }
 
+struct ActiveNodeSession {
+    epoch: u64,
+    token_id: String,
+    revoked: CancelToken,
+}
+
 struct RegistryState {
     groups: BTreeMap<String, RegisteredGroupRecord>,
     by_encoded_name: HashMap<String, (CapabilityExposure, ResolvedCapability)>,
-    node_epochs: HashMap<SourceId, u64>,
+    node_sessions: HashMap<SourceId, ActiveNodeSession>,
     next_epoch: u64,
     foreground_specs: Arc<[CapabilitySpec]>,
     bot_specs: Arc<[CapabilitySpec]>,
@@ -332,7 +340,7 @@ impl Default for RegistryState {
         Self {
             groups: BTreeMap::new(),
             by_encoded_name: HashMap::new(),
-            node_epochs: HashMap::new(),
+            node_sessions: HashMap::new(),
             next_epoch: 0,
             foreground_specs: Arc::from([]),
             bot_specs: Arc::from([]),
@@ -385,6 +393,7 @@ impl RegistryState {
                         entry.exposure,
                         ResolvedCapability {
                             scope: entry.scope.clone(),
+                            epoch: entry.epoch,
                             capability: Arc::clone(&entry.capability),
                         },
                     ),
@@ -416,6 +425,7 @@ pub struct CapabilitySession {
     registry: Arc<CapabilityRegistry>,
     source_id: SourceId,
     epoch: u64,
+    revoked: CancelToken,
     closed: bool,
 }
 
@@ -440,6 +450,12 @@ impl CapabilitySession {
     #[inline]
     pub fn epoch(&self) -> u64 {
         self.epoch
+    }
+
+    /// Cancellation token fired immediately if the bearer token authenticating this session is revoked.
+    #[inline]
+    pub fn revoked_token(&self) -> &CancelToken {
+        &self.revoked
     }
 
     /// Explicitly disconnects this remote capability session and cleans up its epoch state.
@@ -573,6 +589,7 @@ impl CapabilityRegistry {
                 encoded_spec: capability.spec().clone(),
                 exposure,
                 scope: None,
+                epoch: None,
                 capability,
             })
             .collect();
@@ -629,6 +646,7 @@ impl CapabilityRegistry {
                 encoded_spec,
                 exposure: meta.exposure,
                 scope: None,
+                epoch: None,
                 capability,
             });
         }
@@ -685,14 +703,16 @@ impl CapabilityRegistry {
     /// under `authenticated_source.id` and superseding any prior epoch for that node.
     pub(crate) fn register_remote(
         self: &Arc<Self>,
+        token_id: String,
         authenticated_source: &Source,
         groups: Vec<CapabilityGroup>,
         inbound_tx: &mpsc::Sender<CapabilityServerFrame>,
     ) -> Result<CapabilitySession> {
         let source_id = authenticated_source.id.clone();
         let prepared = prepare_remote_groups(&source_id, groups)?;
+        let revoked = CancelToken::new();
 
-        let (epoch, superseded_epoch) = {
+        let (epoch, superseded) = {
             let mut state = self
                 .state
                 .write()
@@ -701,7 +721,14 @@ impl CapabilityRegistry {
 
             state.next_epoch += 1;
             let epoch = state.next_epoch;
-            let prev = state.node_epochs.insert(source_id.clone(), epoch);
+            let prev = state.node_sessions.insert(
+                source_id.clone(),
+                ActiveNodeSession {
+                    epoch,
+                    token_id,
+                    revoked: revoked.clone(),
+                },
+            );
 
             state
                 .groups
@@ -725,6 +752,7 @@ impl CapabilityRegistry {
                         encoded_spec,
                         exposure: raw_group.exposure,
                         scope: Some(source_id.clone()),
+                        epoch: Some(epoch),
                         capability: remote_cap,
                     });
                 }
@@ -742,19 +770,21 @@ impl CapabilityRegistry {
 
             state.rebuild_snapshots();
             self.metrics
-                .set_active_capability_sessions(state.node_epochs.len());
+                .set_active_capability_sessions(state.node_sessions.len());
             (epoch, prev)
         };
 
-        if let Some(old_epoch) = superseded_epoch {
-            self.fail_pending_calls(&source_id, old_epoch);
-            self.leases.release_scope(&source_id);
+        if let Some(old_session) = superseded {
+            self.fail_pending_calls(&source_id, old_session.epoch);
+            self.leases
+                .release_remote_epoch(&source_id, old_session.epoch);
         }
 
         Ok(CapabilitySession {
             registry: Arc::clone(self),
             source_id,
             epoch,
+            revoked,
             closed: false,
         })
     }
@@ -835,29 +865,64 @@ impl CapabilityRegistry {
     }
 
     pub(super) fn disconnect_remote_epoch(&self, source_id: &SourceId, epoch: u64) {
-        let is_current = {
+        {
             let mut state = self
                 .state
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.node_epochs.get(source_id).copied() == Some(epoch) {
-                state.node_epochs.remove(source_id);
+            if state
+                .node_sessions
+                .get(source_id)
+                .is_some_and(|s| s.epoch == epoch)
+            {
+                state.node_sessions.remove(source_id);
                 state.groups.retain(|_, g| {
                     !matches!(&g.owner_node, Some((owner, ep)) if owner == source_id && *ep == epoch)
                 });
                 state.rebuild_snapshots();
                 self.metrics
-                    .set_active_capability_sessions(state.node_epochs.len());
-                true
-            } else {
-                false
+                    .set_active_capability_sessions(state.node_sessions.len());
             }
-        };
+        }
 
         self.fail_pending_calls(source_id, epoch);
-        if is_current {
-            self.leases.release_scope(source_id);
+        self.leases.release_remote_epoch(source_id, epoch);
+    }
+
+    /// Evicts and disconnects every active remote capability session authenticated by `token_id`.
+    pub(crate) fn disconnect_remote_token(&self, token_id: &str) -> usize {
+        let evicted: Vec<(SourceId, u64, CancelToken)> = {
+            let mut state = self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let matches: Vec<(SourceId, u64, CancelToken)> = state
+                .node_sessions
+                .iter()
+                .filter(|(_, s)| s.token_id == token_id)
+                .map(|(src, s)| (src.clone(), s.epoch, s.revoked.clone()))
+                .collect();
+            if !matches.is_empty() {
+                for (src, epoch, _) in &matches {
+                    state.node_sessions.remove(src);
+                    state.groups.retain(|_, g| {
+                        !matches!(&g.owner_node, Some((owner, ep)) if owner == src && *ep == *epoch)
+                    });
+                }
+                state.rebuild_snapshots();
+                self.metrics
+                    .set_active_capability_sessions(state.node_sessions.len());
+            }
+            matches
+        };
+
+        let count = evicted.len();
+        for (src, epoch, revoked) in evicted {
+            revoked.cancel();
+            self.fail_pending_calls(&src, epoch);
+            self.leases.release_remote_epoch(&src, epoch);
         }
+        count
     }
 
     fn fail_pending_calls(&self, source_id: &SourceId, epoch: u64) {
@@ -921,7 +986,17 @@ impl CapabilityRegistry {
         locks: &[String],
         cancel: &CancelToken,
     ) -> Result<ResourceLease> {
-        self.leases.acquire(scope, locks, cancel).await
+        self.leases.acquire(scope, None, locks, cancel).await
+    }
+
+    pub(crate) async fn acquire_leases_for_epoch(
+        &self,
+        scope: Option<&SourceId>,
+        epoch: Option<u64>,
+        locks: &[String],
+        cancel: &CancelToken,
+    ) -> Result<ResourceLease> {
+        self.leases.acquire(scope, epoch, locks, cancel).await
     }
 }
 

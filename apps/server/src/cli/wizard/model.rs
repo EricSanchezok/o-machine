@@ -6,6 +6,7 @@
 //! and optional live connectivity verification sub-flow for `oms init`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::time::Duration;
 
 use gateway::protocol::normalize_endpoint_url;
@@ -36,7 +37,7 @@ const POPULAR_PROVIDER_IDS: &[&str] = &[
 ];
 
 /// Result produced by [`run_model_setup`] to merge into `InitParams`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(super) struct ModelSetupOutcome {
     /// Selected default model (`"<provider>/<model>"` or preserved fallback `"default"`).
     pub default_model: String,
@@ -48,11 +49,38 @@ pub(super) struct ModelSetupOutcome {
     pub probe_verified: bool,
 }
 
-#[derive(Debug, Clone)]
+impl fmt::Debug for ModelSetupOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ModelSetupOutcome")
+            .field("default_model", &self.default_model)
+            .field("custom_provider", &self.custom_provider)
+            .field(
+                "secret_keys",
+                &self.secret_entries.keys().collect::<Vec<_>>(),
+            )
+            .field("probe_verified", &self.probe_verified)
+            .finish()
+    }
+}
+
+#[derive(Clone)]
 struct ModelSelection {
     default_model: String,
     custom_provider: Option<(String, ProviderEntry)>,
     secret_entries: BTreeMap<String, String>,
+}
+
+impl fmt::Debug for ModelSelection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ModelSelection")
+            .field("default_model", &self.default_model)
+            .field("custom_provider", &self.custom_provider)
+            .field(
+                "secret_keys",
+                &self.secret_entries.keys().collect::<Vec<_>>(),
+            )
+            .finish()
+    }
 }
 
 const MANUAL_MODEL_SENTINEL: &str = "__manual__";

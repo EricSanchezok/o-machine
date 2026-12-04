@@ -154,6 +154,78 @@ pub struct RuntimeConfigPatch {
     pub bot_max_status_note_bytes: Option<usize>,
 }
 
+impl RuntimeConfigPatch {
+    /// Merges every explicitly populated field from `next` into `self` for durable override layering.
+    pub(crate) fn merge_from(&mut self, next: &Self) {
+        if let Some(v) = &next.default_model {
+            self.default_model = Some(v.trim().to_owned());
+        }
+        if !next.bot_model.is_unchanged() {
+            self.bot_model = match &next.bot_model {
+                ModelOverridePatch::Set(v) => ModelOverridePatch::Set(v.trim().to_owned()),
+                other => other.clone(),
+            };
+        }
+        if !next.utility_model.is_unchanged() {
+            self.utility_model = match &next.utility_model {
+                ModelOverridePatch::Set(v) => ModelOverridePatch::Set(v.trim().to_owned()),
+                other => other.clone(),
+            };
+        }
+        if let Some(slots) = &next.static_slots {
+            self.static_slots = Some(slots.clone());
+        }
+        if let Some(v) = next.max_static_slot_bytes {
+            self.max_static_slot_bytes = Some(v);
+        }
+        if let Some(v) = next.max_dynamic_hook_bytes {
+            self.max_dynamic_hook_bytes = Some(v);
+        }
+        if let Some(v) = next.capability_idle_timeout_ms {
+            self.capability_idle_timeout_ms = Some(v);
+        }
+        if let Some(v) = next.stuck_warn_threshold {
+            self.stuck_warn_threshold = Some(v);
+        }
+        if let Some(v) = next.stuck_abort_threshold {
+            self.stuck_abort_threshold = Some(v);
+        }
+        if let Some(v) = next.max_inline_result_bytes {
+            self.max_inline_result_bytes = Some(v);
+        }
+        if let Some(v) = next.foreground_compaction_watermark_pct {
+            self.foreground_compaction_watermark_pct = Some(v);
+        }
+        if let Some(v) = next.foreground_min_recent_groups {
+            self.foreground_min_recent_groups = Some(v);
+        }
+        if let Some(v) = next.ephemeral_blob_ttl_ms {
+            self.ephemeral_blob_ttl_ms = Some(v);
+        }
+        if let Some(v) = next.bot_roster_size {
+            self.bot_roster_size = Some(v);
+        }
+        if let Some(v) = next.bot_inbox_capacity {
+            self.bot_inbox_capacity = Some(v);
+        }
+        if let Some(v) = next.bot_max_hops {
+            self.bot_max_hops = Some(v);
+        }
+        if let Some(v) = &next.bot_default_budget {
+            self.bot_default_budget = Some(v.clone());
+        }
+        if let Some(v) = next.bot_compaction_watermark_pct {
+            self.bot_compaction_watermark_pct = Some(v);
+        }
+        if let Some(v) = next.bot_min_recent_steps {
+            self.bot_min_recent_steps = Some(v);
+        }
+        if let Some(v) = next.bot_max_status_note_bytes {
+            self.bot_max_status_note_bytes = Some(v);
+        }
+    }
+}
+
 /// Immutable point-in-time snapshot shared cheaply (`Arc::clone`) across a turn or operation.
 #[derive(Debug, Clone)]
 pub(crate) struct LiveConfigSnapshot {
@@ -263,60 +335,6 @@ impl LiveConfig {
         self.snapshot().to_view()
     }
 
-    /// Upserts a single `Zone 0C` / `Zone B0D` [`StaticSlot`] by `slot_id`, re-sorting deterministically.
-    pub(crate) fn upsert_static_slot(&self, slot: StaticSlot) -> Result<usize> {
-        let id = slot.slot_id.trim();
-        if id.is_empty() {
-            return Err(KernelError::InvalidArgument(
-                "static slot 'slot_id' must not be empty".to_owned(),
-            ));
-        }
-        let clean = StaticSlot::new(id, slot.content);
-        let mut guard = self
-            .current
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut next = (**guard).clone();
-        let mut by_id: BTreeMap<String, StaticSlot> = next
-            .static_slots
-            .iter()
-            .cloned()
-            .map(|s| (s.slot_id.clone(), s))
-            .collect();
-        by_id.insert(clean.slot_id.clone(), clean);
-        let sorted: Vec<StaticSlot> = by_id.into_values().collect();
-        let count = sorted.len();
-        next.static_slots = Arc::from(sorted);
-        *guard = Arc::new(next);
-        Ok(count)
-    }
-
-    /// Removes a [`StaticSlot`] by `slot_id`, returning `true` if one existed.
-    pub(crate) fn remove_static_slot(&self, slot_id: &str) -> bool {
-        let target = slot_id.trim();
-        if target.is_empty() {
-            return false;
-        }
-        let mut guard = self
-            .current
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut next = (**guard).clone();
-        let before = next.static_slots.len();
-        let remaining: Vec<StaticSlot> = next
-            .static_slots
-            .iter()
-            .filter(|s| s.slot_id != target)
-            .cloned()
-            .collect();
-        if remaining.len() == before {
-            return false;
-        }
-        next.static_slots = Arc::from(remaining);
-        *guard = Arc::new(next);
-        true
-    }
-
     /// Atomically replaces the entire `static_slots` list after validating and sorting by `slot_id`.
     pub(crate) fn replace_static_slots(&self, slots: Vec<StaticSlot>) -> Result<()> {
         let normalized = validate_and_sort_slots(slots)?;
@@ -327,6 +345,14 @@ impl LiveConfig {
         let mut next = (**guard).clone();
         next.static_slots = normalized;
         *guard = Arc::new(next);
+        Ok(())
+    }
+
+    /// Validates `patch` against the active snapshot without mutating live state.
+    pub(crate) fn validate_patch(&self, patch: &RuntimeConfigPatch) -> Result<()> {
+        let mut preview = (*self.snapshot()).clone();
+        apply_model_and_slot_patch(&mut preview, patch)?;
+        apply_guardrail_and_bot_patch(&mut preview, patch)?;
         Ok(())
     }
 
@@ -430,7 +456,7 @@ fn apply_guardrail_and_bot_patch(
         next.stuck_abort_threshold = v;
     }
     if let Some(v) = patch.max_inline_result_bytes {
-        next.max_inline_result_bytes = v;
+        next.max_inline_result_bytes = v.max(256);
     }
     if let Some(v) = patch.foreground_min_recent_groups {
         next.foreground_min_recent_groups = v;
@@ -448,6 +474,13 @@ fn apply_guardrail_and_bot_patch(
         next.bot_max_hops = v;
     }
     if let Some(budget) = &patch.bot_default_budget {
+        if let Some(max_cost) = budget.max_cost_usd
+            && (!max_cost.is_finite() || max_cost < 0.0)
+        {
+            return Err(KernelError::InvalidArgument(
+                "'bot_default_budget.max_cost_usd' must be finite and >= 0.0".to_owned(),
+            ));
+        }
         next.bot_default_budget = budget.clone();
     }
     if let Some(v) = patch.bot_min_recent_steps {

@@ -384,11 +384,13 @@ impl SecretEnvOverlay {
             return Ok(Self::empty());
         }
         verify_secret_file_permissions(path)?;
-        let raw = fs::read_to_string(path).map_err(|err| {
+        let mut raw = fs::read_to_string(path).map_err(|err| {
             ServerError::Config(format!("failed to read '{}': {err}", path.display()))
         })?;
         let label = path.display().to_string();
-        let file_vars = parse_secrets_env_str(&raw, &label)?;
+        let parsed = parse_secrets_env_str(&raw, &label);
+        raw.zeroize();
+        let file_vars = parsed?;
         Ok(Self {
             file_vars,
             staged_vars: BTreeMap::new(),

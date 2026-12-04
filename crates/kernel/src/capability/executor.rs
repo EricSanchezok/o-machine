@@ -177,7 +177,12 @@ async fn execute_call(
     let lock_keys = resolved.capability.locks(&args);
     let lease_guard = match deps
         .registry
-        .acquire_leases(resolved.scope.as_ref(), &lock_keys, &ctx.cancel)
+        .acquire_leases_for_epoch(
+            resolved.scope.as_ref(),
+            resolved.epoch,
+            &lock_keys,
+            &ctx.cancel,
+        )
         .await
     {
         Ok(guard) => guard,

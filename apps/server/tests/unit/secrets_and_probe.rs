@@ -306,3 +306,34 @@ fn cli_parses_init_flow_and_config_probe_and_rejects_conflicts() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn upsert_secrets_env_deduplicates_preexisting_duplicate_keys_on_update() -> TestResult {
+    let tmp = TempDir::new("dedup-secrets");
+    let layout = ServerLayout::new(&tmp.0);
+    layout.ensure_directories(false)?;
+    let path = layout.secrets_env_path();
+
+    host::fs::write_secret_0600_atomic(
+        &path,
+        b"# operator edited file with duplicate key\nOPENAI_API_KEY=old-first\nOTHER_KEY=keep\nOPENAI_API_KEY=old-second\n",
+    )?;
+    let updates = BTreeMap::from([(
+        "OPENAI_API_KEY".to_owned(),
+        "sk-new-authoritative".to_owned(),
+    )]);
+    assert!(upsert_secrets_env_atomic(&path, &updates)?);
+
+    let reloaded = SecretEnvOverlay::load(&path)?;
+    assert_eq!(
+        reloaded.lookup_with_source_using("OPENAI_API_KEY", |_| None),
+        Some(("sk-new-authoritative".to_owned(), EnvSource::SecretsFile))
+    );
+    assert_eq!(
+        reloaded.lookup_with_source_using("OTHER_KEY", |_| None),
+        Some(("keep".to_owned(), EnvSource::SecretsFile))
+    );
+    let raw = fs::read_to_string(&path)?;
+    assert_eq!(raw.matches("OPENAI_API_KEY=").count(), 1);
+    Ok(())
+}

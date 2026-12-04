@@ -121,13 +121,26 @@ async fn read_utf8_blob_slice(
     limit: usize,
 ) -> Result<Vec<Part>> {
     let clamped_offset = raw_offset.min(total_bytes);
+    if clamped_offset == total_bytes {
+        return Ok(vec![Part::text(format!(
+            "[blob id={id} mime={mime} bytes={total_bytes}..{total_bytes}/{total_bytes} eof=true]\n"
+        ))]);
+    }
     let fetch_start = clamped_offset.saturating_sub(3);
     let backtrack = usize::try_from(clamped_offset - fetch_start).unwrap_or(0);
     let fetch_len = backtrack.saturating_add(limit).saturating_add(4);
 
     let window = blobs.get_range(id, fetch_start, fetch_len).await?;
+    if window.is_empty() {
+        return Ok(vec![Part::text(format!(
+            "[blob id={id} mime={mime} bytes={total_bytes}..{total_bytes}/{total_bytes} eof=true]\n"
+        ))]);
+    }
     let mut rel_start = backtrack.min(window.len());
-    while rel_start > 0 && (window[rel_start] & 0b1100_0000) == 0b1000_0000 {
+    while rel_start > 0
+        && rel_start < window.len()
+        && (window[rel_start] & 0b1100_0000) == 0b1000_0000
+    {
         rel_start -= 1;
     }
 

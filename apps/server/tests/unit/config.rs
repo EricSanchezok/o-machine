@@ -437,3 +437,45 @@ fn init_inherits_omachine_env_and_registry_redacts_sensitive_vars() -> TestResul
     assert_eq!(bind_entry.1, EnvVarStatus::Set("0.0.0.0:9095".to_owned()));
     Ok(())
 }
+
+#[test]
+fn redacted_config_masks_literal_provider_headers_while_preserving_env_placeholders() -> TestResult
+{
+    let raw = r#"
+[oracle.providers.custom]
+protocol = "open_ai_chat"
+base_url = "https://api.example.com/v1"
+api_key = "sk-literal-secret"
+
+[oracle.providers.custom.headers]
+Authorization = "Bearer hardcoded-secret-header"
+X-Api-Key = "literal-header-key"
+X-Env-Header = "${ENV_HEADER_SECRET}"
+"#;
+    let cfg = DaemonConfig::parse_toml(raw)?;
+    let redacted = cfg.redacted();
+    let rendered = cfg.render_redacted_toml()?;
+    assert!(!rendered.contains("sk-literal-secret"));
+    assert!(!rendered.contains("hardcoded-secret-header"));
+    assert!(!rendered.contains("literal-header-key"));
+    assert!(rendered.contains("${ENV_HEADER_SECRET}"));
+    let custom = redacted
+        .oracle
+        .providers
+        .get("custom")
+        .ok_or("missing custom provider")?;
+    assert_eq!(custom.api_key.as_deref(), Some("[REDACTED]"));
+    assert_eq!(
+        custom.headers.get("Authorization").map(String::as_str),
+        Some("[REDACTED]")
+    );
+    assert_eq!(
+        custom.headers.get("X-Api-Key").map(String::as_str),
+        Some("[REDACTED]")
+    );
+    assert_eq!(
+        custom.headers.get("X-Env-Header").map(String::as_str),
+        Some("${ENV_HEADER_SECRET}")
+    );
+    Ok(())
+}

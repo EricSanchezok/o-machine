@@ -97,6 +97,7 @@ pub(crate) struct BotPoolInit {
 
 struct ActiveBotHandle {
     inbox: Arc<PriorityInbox>,
+    close_cancel: CancelToken,
     turn_abort: CancelToken,
     closing: Arc<AtomicBool>,
 }
@@ -345,7 +346,8 @@ impl BotPool {
         let inbox_capacity = self.live_config.snapshot().bot_inbox_capacity;
         let inbox = Arc::new(PriorityInbox::new(inbox_capacity));
         inbox.deliver(envelope)?;
-        let turn_abort = self.shutdown.child();
+        let close_cancel = self.shutdown.child();
+        let turn_abort = close_cancel.child();
         let closing = Arc::new(AtomicBool::new(false));
 
         {
@@ -366,6 +368,7 @@ impl BotPool {
                 bot_id.clone(),
                 ActiveBotHandle {
                     inbox: Arc::clone(&inbox),
+                    close_cancel: close_cancel.clone(),
                     turn_abort: turn_abort.clone(),
                     closing: Arc::clone(&closing),
                 },
@@ -373,20 +376,14 @@ impl BotPool {
             self.metrics.set_active_bots(active.len());
         }
 
+        // Guard guarantees `bot_id` is removed from `self.active` if any `.await` fails or is
+        // cancelled before `tasks.spawn` takes ownership.
+        let mut activation_guard = ActiveBotGuard::new(Arc::clone(self), bot_id.clone());
+
         let now = self.clock.now_ms();
-        if let Err(err) = self
-            .bots
+        self.bots
             .update_status(bot_id, BotStatus::Running, None, now)
-            .await
-        {
-            let mut active = self
-                .active
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            active.remove(bot_id);
-            self.metrics.set_active_bots(active.len());
-            return Err(err);
-        }
+            .await?;
         self.refresh_roster().await?;
 
         let pool = Arc::clone(self);
@@ -397,9 +394,10 @@ impl BotPool {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         reap_finished_tasks(&mut tasks);
         tasks.spawn(async move {
-            pool.run_bot_worker(worker_bot_id, inbox, turn_abort, closing)
+            pool.run_bot_worker(worker_bot_id, inbox, close_cancel, turn_abort, closing)
                 .await;
         });
+        activation_guard.disarm();
         Ok(())
     }
 
@@ -451,7 +449,7 @@ impl BotPool {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             active.get(bot_id).map(|h| {
                 h.closing.store(true, Ordering::Release);
-                h.turn_abort.clone()
+                h.close_cancel.clone()
             })
         };
         if let Some(cancel) = token {
@@ -470,37 +468,44 @@ impl BotPool {
             .ok_or_else(|| KernelError::BotNotFound(bot_id.clone()))
     }
 
-    /// Converges stale `Running` records left behind by a prior unclean shutdown and warms the roster cache.
+    /// Converges all stale `Running` records left behind by a prior unclean shutdown across
+    /// every keyset page and warms the roster cache.
     pub async fn recover(&self) -> Result<Vec<BotRecord>> {
-        let stale_page = self
-            .bots
-            .query(&BotQuery {
-                status: Some(BotStatus::Running),
-                keyword: None,
-                cursor: None,
-                limit: 1024,
-            })
-            .await?;
-
-        let mut recovered = Vec::with_capacity(stale_page.items.len());
-        for summary in stale_page.items {
-            if let Some(mut rec) = self.bots.get(&summary.id).await?
-                && rec.status == BotStatus::Running
-            {
-                let now = self.clock.now_ms();
-                self.bots
-                    .update_status(
-                        &rec.id,
-                        BotStatus::Failed,
-                        Some(RESTART_INTERRUPTED_NOTE),
-                        now,
-                    )
-                    .await?;
-                rec.status = BotStatus::Failed;
-                rec.status_note = Some(RESTART_INTERRUPTED_NOTE.to_owned());
-                rec.updated_at = rec.updated_at.max(now);
-                self.notify_foreground_failure(&rec.id, &rec.name, RESTART_INTERRUPTED_NOTE);
-                recovered.push(rec);
+        let mut recovered = Vec::new();
+        let mut cursor = None;
+        loop {
+            let stale_page = self
+                .bots
+                .query(&BotQuery {
+                    status: Some(BotStatus::Running),
+                    keyword: None,
+                    cursor,
+                    limit: 512,
+                })
+                .await?;
+            for summary in stale_page.items {
+                if let Some(mut rec) = self.bots.get(&summary.id).await?
+                    && rec.status == BotStatus::Running
+                {
+                    let now = self.clock.now_ms();
+                    self.bots
+                        .update_status(
+                            &rec.id,
+                            BotStatus::Failed,
+                            Some(RESTART_INTERRUPTED_NOTE),
+                            now,
+                        )
+                        .await?;
+                    rec.status = BotStatus::Failed;
+                    rec.status_note = Some(RESTART_INTERRUPTED_NOTE.to_owned());
+                    rec.updated_at = rec.updated_at.max(now);
+                    self.notify_foreground_failure(&rec.id, &rec.name, RESTART_INTERRUPTED_NOTE);
+                    recovered.push(rec);
+                }
+            }
+            match stale_page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
             }
         }
         self.refresh_roster().await?;
@@ -528,7 +533,7 @@ impl BotPool {
         while set.join_next().await.is_some() {}
     }
 
-    async fn refresh_roster(&self) -> Result<()> {
+    pub(crate) async fn refresh_roster(&self) -> Result<()> {
         let roster_size = self.live_config.snapshot().bot_roster_size;
         let list = self.bots.list_roster(roster_size).await?;
         let mut guard = self
@@ -559,15 +564,18 @@ impl BotPool {
         self: Arc<Self>,
         bot_id: BotId,
         inbox: Arc<PriorityInbox>,
+        close_cancel: CancelToken,
         mut turn_abort: CancelToken,
         closing: Arc<AtomicBool>,
     ) {
+        let mut worker_guard = ActiveBotGuard::new(Arc::clone(&self), bot_id.clone());
         loop {
             let exec_res = self
                 .execute_single_bot_run(&bot_id, &inbox, &turn_abort, &closing)
                 .await;
 
-            self.finalize_bot_run(&bot_id, &closing, exec_res).await;
+            self.finalize_bot_run(&bot_id, &close_cancel, &closing, exec_res)
+                .await;
 
             // Atomically either restart on a freshly minted `turn_abort` when new `talk` mail
             // arrived, or retire the worker and persist any shutdown-interrupted envelopes.
@@ -580,7 +588,7 @@ impl BotPool {
                     && !self.shutdown.is_cancelled()
                     && !inbox.is_empty()
                 {
-                    let next_abort = self.shutdown.child();
+                    let next_abort = close_cancel.child();
                     if let Some(handle) = active.get_mut(&bot_id) {
                         handle.turn_abort = next_abort.clone();
                     }
@@ -589,6 +597,7 @@ impl BotPool {
                 } else {
                     active.remove(&bot_id);
                     self.metrics.set_active_bots(active.len());
+                    worker_guard.disarm();
                     let leftover = if closing.load(Ordering::Acquire) {
                         Vec::new()
                     } else {
@@ -602,7 +611,9 @@ impl BotPool {
                 self.persist_unexecuted_envelopes(&bot_id, shutdown_leftover)
                     .await;
             }
-            let _ = self.refresh_roster().await;
+            if let Err(err) = self.refresh_roster().await {
+                tracing::warn!(bot_id = %bot_id, error = %err, "failed to refresh bot roster after run");
+            }
             if !should_restart {
                 break;
             }
@@ -679,6 +690,7 @@ impl BotPool {
             record,
             current_hop: 0,
             max_context_tokens: model_spec.max_context_tokens,
+            turn_abort: turn_abort.clone(),
         };
 
         let initial_events = host.persist_envelopes(initial_envelopes).await?;
@@ -755,6 +767,7 @@ impl BotPool {
         &self,
         bot_id: &BotId,
         event: &Event,
+        close_cancel: &CancelToken,
         closing: &AtomicBool,
     ) -> Option<String> {
         let cfg = self.live_config.snapshot();
@@ -766,7 +779,7 @@ impl BotPool {
         if text.len() <= max_bytes {
             return Some(text);
         }
-        if self.shutdown.is_cancelled() || closing.load(Ordering::Acquire) {
+        if close_cancel.is_cancelled() || closing.load(Ordering::Acquire) {
             return Some(crate::text::truncate_utf8(&text, max_bytes, "..."));
         }
 
@@ -786,7 +799,7 @@ impl BotPool {
         .with_max_tokens(STATUS_NOTE_MAX_TOKENS)
         .with_temperature(0.0);
 
-        match self.infer.generate_text(req, &self.shutdown).await {
+        match self.infer.generate_text(req, close_cancel).await {
             Ok(summary) => {
                 let compact = crate::text::collapse_whitespace(&summary);
                 if !compact.is_empty() {
@@ -828,25 +841,36 @@ impl BotPool {
     async fn finalize_bot_run(
         &self,
         bot_id: &BotId,
+        close_cancel: &CancelToken,
         closing: &AtomicBool,
         outcome: Result<TurnOutcome>,
     ) {
-        let Ok(Some(record)) = self.bots.get(bot_id).await else {
-            return;
+        let record = match self.bots.get(bot_id).await {
+            Ok(Some(rec)) => rec,
+            Ok(None) => return,
+            Err(err) => {
+                tracing::warn!(bot_id = %bot_id, error = %err, "failed to load bot record during finalization");
+                return;
+            }
         };
 
         if closing.load(Ordering::Acquire) || record.status.is_closed() {
-            let _ = self
+            if let Err(err) = self
                 .bots
                 .update_status(bot_id, BotStatus::Closed, None, self.clock.now_ms())
-                .await;
+                .await
+            {
+                tracing::warn!(bot_id = %bot_id, error = %err, "failed to persist closed bot status");
+            }
             self.metrics.inc_cancelled_bot_runs();
             return;
         }
 
         match outcome {
             Ok(TurnOutcome::Completed { final_event }) => {
-                let note = self.build_status_note(bot_id, &final_event, closing).await;
+                let note = self
+                    .build_status_note(bot_id, &final_event, close_cancel, closing)
+                    .await;
                 let res = self
                     .bots
                     .update_status(
@@ -856,18 +880,24 @@ impl BotPool {
                         self.clock.now_ms(),
                     )
                     .await;
-                if matches!(res, Err(KernelError::BotClosed(_))) {
-                    self.metrics.inc_cancelled_bot_runs();
-                } else {
-                    self.metrics.inc_completed_bot_runs();
+                match res {
+                    Ok(()) => self.metrics.inc_completed_bot_runs(),
+                    Err(KernelError::BotClosed(_)) => self.metrics.inc_cancelled_bot_runs(),
+                    Err(err) => {
+                        tracing::warn!(bot_id = %bot_id, error = %err, "failed to transition completed bot to idle");
+                        self.metrics.inc_completed_bot_runs();
+                    }
                 }
             }
             Ok(TurnOutcome::Aborted { partial_event }) => {
                 let note = match partial_event {
-                    Some(ev) => self.build_status_note(bot_id, &ev, closing).await,
+                    Some(ev) => {
+                        self.build_status_note(bot_id, &ev, close_cancel, closing)
+                            .await
+                    }
                     None => None,
                 };
-                let _ = self
+                if let Err(err) = self
                     .bots
                     .update_status(
                         bot_id,
@@ -875,7 +905,11 @@ impl BotPool {
                         note.as_deref(),
                         self.clock.now_ms(),
                     )
-                    .await;
+                    .await
+                    && !matches!(err, KernelError::BotClosed(_))
+                {
+                    tracing::warn!(bot_id = %bot_id, error = %err, "failed to transition aborted bot to cancelled");
+                }
                 self.metrics.inc_cancelled_bot_runs();
             }
             Err(err) => {
@@ -892,13 +926,56 @@ impl BotPool {
                         self.clock.now_ms(),
                     )
                     .await;
-                if matches!(res, Err(KernelError::BotClosed(_))) {
-                    self.metrics.inc_cancelled_bot_runs();
-                } else {
-                    self.metrics.inc_failed_bot_runs();
-                    self.notify_foreground_failure(bot_id, &record.name, &msg);
+                match res {
+                    Err(KernelError::BotClosed(_)) => self.metrics.inc_cancelled_bot_runs(),
+                    Ok(()) => {
+                        self.metrics.inc_failed_bot_runs();
+                        self.notify_foreground_failure(bot_id, &record.name, &msg);
+                    }
+                    Err(store_err) => {
+                        tracing::warn!(bot_id = %bot_id, error = %store_err, "failed to persist failed bot status");
+                        self.metrics.inc_failed_bot_runs();
+                        self.notify_foreground_failure(bot_id, &record.name, &msg);
+                    }
                 }
             }
+        }
+    }
+}
+
+/// RAII guard removing `bot_id` from `BotPool::active` on error, cancellation, or worker panic.
+struct ActiveBotGuard {
+    pool: Arc<BotPool>,
+    bot_id: BotId,
+    armed: bool,
+}
+
+impl ActiveBotGuard {
+    fn new(pool: Arc<BotPool>, bot_id: BotId) -> Self {
+        Self {
+            pool,
+            bot_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ActiveBotGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut active = self
+            .pool
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if active.remove(&self.bot_id).is_some() {
+            self.pool.metrics.set_active_bots(active.len());
         }
     }
 }
@@ -910,6 +987,7 @@ struct BotTurnHost<'a> {
     record: BotRecord,
     current_hop: u8,
     max_context_tokens: usize,
+    turn_abort: CancelToken,
 }
 
 impl BotTurnHost<'_> {
@@ -1003,7 +1081,7 @@ impl TurnHost for BotTurnHost<'_> {
     }
 
     async fn maybe_compact_after_step(&mut self, usage: &Usage, ctx: &mut Context) -> Result<()> {
-        let _ = maybe_compact_bot(
+        if let Err(err) = maybe_compact_bot(
             BotCompactionDeps {
                 model: self.cfg.resolved_bot_model(),
                 max_context_tokens: self.max_context_tokens,
@@ -1019,9 +1097,16 @@ impl TurnHost for BotTurnHost<'_> {
             &mut self.record,
             usage,
             ctx,
-            &self.pool.shutdown,
+            &self.turn_abort,
         )
-        .await?;
+        .await
+        {
+            tracing::warn!(
+                bot_id = %self.record.id,
+                error = %err,
+                "post-step bot compaction failed; keeping committed turn intact"
+            );
+        }
         Ok(())
     }
 

@@ -18,6 +18,7 @@
 pub mod env;
 pub mod error;
 pub mod fs;
+pub mod migrate;
 pub mod qr;
 pub mod theme;
 
@@ -29,6 +30,10 @@ pub use error::{HostError, Result};
 pub use fs::{
     ensure_secure_dir, normalize_lexical, verify_secret_file_permissions, write_bytes_atomic,
     write_json_atomic, write_secret_0600_atomic,
+};
+pub use migrate::{
+    INITIAL_TOML_SCHEMA_VERSION, PreparedToml, TomlMigrationError, TomlMigrationOutcome,
+    TomlSchemaSpec, migrate_versioned_toml_file, prepare_versioned_toml,
 };
 pub use qr::{
     encode_qr_png, render_adaptive_terminal_qr, render_pairing_qr_block, render_terminal_qr,

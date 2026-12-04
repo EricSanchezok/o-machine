@@ -19,10 +19,10 @@ use serde_json::json;
 
 use super::{
     DispatchTarget, PreparedHttpRequest, SseAccumulator, TokenCounts, build_endpoint_url,
-    concat_system_text, insert_header, merge_extra, parse_tool_args,
+    classify_sse_stream_error, concat_system_text, deep_merge_extra, format_tool_result_text,
+    insert_header, normalize_finish_reason, parse_tool_args,
 };
 use crate::config::WireProtocol;
-use crate::error::is_context_overflow;
 use crate::media::{ResolvedPart, encode_base64, materialize_parts};
 use crate::sse::SseEvent;
 
@@ -55,19 +55,15 @@ pub(crate) async fn build_request(
                 }));
             }
             EventKind::Assistant(turn) => push_assistant_items(&mut input_items, turn),
-            EventKind::CapabilityResult { call_id, parts, .. } => {
-                let resolved = materialize_parts(
-                    parts,
-                    blobs,
-                    target.model_spec,
-                    WireProtocol::OpenAiResponses,
-                    target.max_inline_blob_bytes,
-                )
-                .await?;
+            EventKind::CapabilityResult {
+                call_id,
+                parts,
+                is_error,
+            } => {
                 input_items.push(json!({
                     "type": "function_call_output",
                     "call_id": call_id,
-                    "output": join_text(&resolved),
+                    "output": format_tool_result_text(parts, *is_error),
                 }));
             }
         }
@@ -113,7 +109,7 @@ pub(crate) async fn build_request(
             obj.insert("include".to_owned(), json!(["reasoning.encrypted_content"]));
         }
     }
-    merge_extra(&mut body, req.extra);
+    deep_merge_extra(&mut body, req.extra);
 
     Ok(PreparedHttpRequest { url, headers, body })
 }
@@ -183,22 +179,6 @@ fn push_assistant_items(out: &mut Vec<Value>, turn: &AssistantTurn) {
     }
 }
 
-fn join_text(parts: &[ResolvedPart]) -> String {
-    parts
-        .iter()
-        .map(|part| match part {
-            ResolvedPart::Text(text) => text.clone(),
-            ResolvedPart::Binary { mime, name, .. } => {
-                format!(
-                    "[binary attachment {} ({mime})]",
-                    name.as_deref().unwrap_or("unnamed")
-                )
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 #[derive(Default)]
 struct PendingCall {
     call_id: String,
@@ -264,7 +244,9 @@ impl OpenAiResponsesAccumulator {
                 if let Some(name) = item.name.as_deref() {
                     name.clone_into(&mut entry.name);
                 }
-                if let Some(args) = item.arguments.as_deref() {
+                if let Some(args) = item.arguments.as_deref()
+                    && !args.is_empty()
+                {
                     args.clone_into(&mut entry.args_buf);
                 }
             }
@@ -388,12 +370,7 @@ impl SseAccumulator for OpenAiResponsesAccumulator {
                     .or(parsed.error.as_ref())
                     .and_then(|e| e.message.as_deref())
                     .unwrap_or(trimmed);
-                let kind = if is_context_overflow(msg) {
-                    OracleErrorKind::ContextOverflow
-                } else {
-                    OracleErrorKind::Unavailable
-                };
-                return Err(KernelError::oracle(kind, msg));
+                return Err(classify_sse_stream_error(msg));
             }
             _ => {}
         }
@@ -434,15 +411,8 @@ impl SseAccumulator for OpenAiResponsesAccumulator {
                 .collect()
         };
 
-        let finish_reason = if cancelled {
-            FinishReason::Cancelled
-        } else if let Some(reason) = self.finish_reason {
-            reason
-        } else if !calls.is_empty() {
-            FinishReason::ToolCalls
-        } else {
-            FinishReason::Stop
-        };
+        let finish_reason =
+            normalize_finish_reason(cancelled, self.finish_reason, !calls.is_empty());
 
         InferOutcome {
             turn: AssistantTurn {

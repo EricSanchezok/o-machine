@@ -146,3 +146,77 @@ async fn anthropic_injects_cache_breakpoints_materializes_pdf_and_preserves_thin
     assert_eq!(outcome.usage.output_tokens, 35);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn anthropic_respects_model_max_output_tokens_and_emits_initial_thinking() -> TestResult {
+    let server = MockServer::start(vec![MockResponse::sse(&[
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"seed thought\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\" + more\"}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"ok\"}}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n",
+    ])])
+    .await?;
+
+    let mut cfg = OracleConfig::default();
+    let mut provider = ProviderConfig::new(
+        WireProtocol::Anthropic,
+        server.url(),
+        Some("sk-ant".to_owned()),
+    );
+    provider.models.insert(
+        "claude-compact".to_owned(),
+        oracle::ModelOverride {
+            max_output_tokens: Some(4096),
+            ..oracle::ModelOverride::default()
+        },
+    );
+    cfg.providers.insert("anthropic".to_owned(), provider);
+    let router = OracleRouter::new(cfg)?;
+    let blobs = InMemoryBlobStore::new();
+    let cancel = CancelToken::new();
+    let ctx = Context {
+        system: Vec::new(),
+        items: vec![EventKind::User {
+            parts: vec![Part::text("hi")],
+        }],
+    };
+    let reasoning_deltas = std::sync::Mutex::new(Vec::new());
+    let outcome = router
+        .infer(
+            InferRequest {
+                model: "anthropic/claude-compact",
+                context: &ctx,
+                capabilities: &[],
+                temperature: None,
+                max_tokens: None,
+                reasoning_effort: None,
+                extra: None,
+            },
+            &blobs,
+            &cancel,
+            &|delta| {
+                if let kernel::oracle::InferDelta::Reasoning(r) = delta {
+                    reasoning_deltas
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(r.to_owned());
+                }
+            },
+        )
+        .await?;
+
+    let req_json = server.recorded()[0].json_body()?;
+    assert_eq!(req_json["max_tokens"], 4096);
+    assert_eq!(
+        *reasoning_deltas
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        vec!["seed thought", " + more"]
+    );
+    assert_eq!(
+        outcome.turn.reasoning[0].text.as_deref(),
+        Some("seed thought + more")
+    );
+    Ok(())
+}

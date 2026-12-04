@@ -270,6 +270,7 @@ impl BackgroundMigrationRunner {
         let mut summary = BackgroundRunSummary::default();
 
         for job in jobs {
+            let mut job_rows: u64 = 0;
             loop {
                 if shutdown.load(Ordering::Acquire) {
                     summary.interrupted = true;
@@ -277,21 +278,21 @@ impl BackgroundMigrationRunner {
                 }
 
                 let now_ms = clock.now_ms();
-                let outcome = execute_single_batch(db, Arc::clone(job), batch_size, now_ms).await?;
-                match outcome {
-                    BatchOutcome::NotRunnable => break,
-                    BatchOutcome::Advanced {
+                match execute_single_batch(db, Arc::clone(job), batch_size, now_ms).await {
+                    Ok(BatchOutcome::NotRunnable) => break,
+                    Ok(BatchOutcome::Advanced {
                         rows_processed,
                         done,
-                    } => {
+                    }) => {
                         summary.batches_executed = summary.batches_executed.saturating_add(1);
                         summary.rows_processed =
                             summary.rows_processed.saturating_add(rows_processed);
+                        job_rows = job_rows.saturating_add(rows_processed);
                         if done {
                             summary.jobs_completed = summary.jobs_completed.saturating_add(1);
                             info!(
                                 job_id = job.id(),
-                                rows = summary.rows_processed,
+                                rows = job_rows,
                                 "background migration completed"
                             );
                             break;
@@ -299,6 +300,14 @@ impl BackgroundMigrationRunner {
                         if !config.yield_pause.is_zero() {
                             tokio::time::sleep(config.yield_pause).await;
                         }
+                    }
+                    Err(err) => {
+                        warn!(
+                            job_id = job.id(),
+                            error = %err,
+                            "background migration job halted; continuing remaining jobs"
+                        );
+                        break;
                     }
                 }
             }
@@ -404,20 +413,36 @@ async fn execute_single_batch(
         .await;
 
     if let Err(err) = step_result {
-        let err_msg = err.to_string();
-        let failed_id = job_id_static.to_owned();
-        let _ = db
-            .write_tx(move |tx| {
-                tx.execute(
-                    "UPDATE background_migrations
-                     SET status = 'failed', last_error = ?2, updated_at = ?3
-                     WHERE job_id = ?1",
-                    params![failed_id, err_msg, now_ms],
-                )
-                .map_err(|e| map_sqlite_err("mark background migration failed", &e))?;
-                Ok(())
-            })
-            .await;
+        let is_transient = matches!(
+            err,
+            KernelError::Store {
+                kind: StoreErrorKind::Unavailable,
+                ..
+            }
+        );
+        if !is_transient {
+            let err_msg = err.to_string();
+            let failed_id = job_id_static.to_owned();
+            if let Err(mark_err) = db
+                .write_tx(move |tx| {
+                    tx.execute(
+                        "UPDATE background_migrations
+                         SET status = 'failed', last_error = ?2, updated_at = ?3
+                         WHERE job_id = ?1",
+                        params![failed_id, err_msg, now_ms],
+                    )
+                    .map_err(|e| map_sqlite_err("mark background migration failed", &e))?;
+                    Ok(())
+                })
+                .await
+            {
+                warn!(
+                    job_id = job_id_static,
+                    error = %mark_err,
+                    "failed to persist background migration failure state"
+                );
+            }
+        }
         return Err(err);
     }
 

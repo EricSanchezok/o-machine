@@ -154,11 +154,14 @@ impl ModelCatalog {
         url: &str,
         etag: Option<&str>,
     ) -> kernel::Result<CatalogFetchOutcome> {
-        let mut req = client.get(url);
+        const CATALOG_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+        const MAX_CATALOG_BYTES: usize = 16 * 1024 * 1024;
+
+        let mut req = client.get(url).timeout(CATALOG_FETCH_TIMEOUT);
         if let Some(tag) = etag.filter(|val| !val.trim().is_empty()) {
             req = req.header(IF_NONE_MATCH, tag);
         }
-        let resp = req.send().await.map_err(|err| {
+        let mut resp = req.send().await.map_err(|err| {
             KernelError::oracle(
                 OracleErrorKind::Unavailable,
                 format!("fetch models.dev catalog failed: {err}"),
@@ -183,10 +186,25 @@ impl ModelCatalog {
             .get(ETAG)
             .and_then(|val| val.to_str().ok())
             .map(str::to_owned);
-        let raw_json = resp.text().await.map_err(|err| {
+        let mut raw_bytes = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|err| {
             KernelError::oracle(
                 OracleErrorKind::Unavailable,
                 format!("read models.dev catalog body failed: {err}"),
+            )
+        })? {
+            if raw_bytes.len().saturating_add(chunk.len()) > MAX_CATALOG_BYTES {
+                return Err(KernelError::oracle(
+                    OracleErrorKind::Unavailable,
+                    format!("models.dev catalog exceeded {MAX_CATALOG_BYTES}-byte safety limit"),
+                ));
+            }
+            raw_bytes.extend_from_slice(&chunk);
+        }
+        let raw_json = String::from_utf8(raw_bytes).map_err(|err| {
+            KernelError::oracle(
+                OracleErrorKind::Unavailable,
+                format!("models.dev catalog body is not valid UTF-8: {err}"),
             )
         })?;
         let catalog = Self::from_models_dev_json(&raw_json)?;
@@ -340,7 +358,7 @@ fn normalize_model(provider_id: &str, model_id: &str, raw: RawModel) -> CatalogM
 
     let interleaved_reasoning_field = match raw.interleaved {
         Some(RawInterleaved::Object { field }) if !field.trim().is_empty() => Some(field),
-        _ => None,
+        Some(RawInterleaved::Other(_) | RawInterleaved::Object { .. }) | None => None,
     };
 
     CatalogModel {
@@ -426,11 +444,8 @@ struct RawModel {
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum RawInterleaved {
-    #[allow(dead_code)]
-    Bool(bool),
-    Object {
-        field: String,
-    },
+    Object { field: String },
+    Other(serde::de::IgnoredAny),
 }
 
 #[derive(Deserialize)]

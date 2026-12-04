@@ -93,25 +93,39 @@ async fn run_data_socket(
     let max_frame = state.config.max_ws_frame_bytes;
     let (out_tx, out_rx) = mpsc::channel::<OutboundWs>(256);
 
-    // Forward kernel-originated `DataServerFrame`s into the encoded WebSocket writer queue.
+    // Forward kernel-originated `DataServerFrame`s into the encoded WebSocket writer queue,
+    // and immediately close the session with `Close(1008)` if its bearer token is revoked.
     let forward_tx = out_tx.clone();
     let forward_shutdown = state.shutdown.clone();
+    let session_revoked = session.revoked_token().clone();
     let forward_task = tokio::spawn(async move {
-        while let Some(frame) = forward_shutdown.run_until_cancelled(server_rx.recv()).await {
-            let Some(frame) = frame else {
-                break;
-            };
-            match codec.encode_frame(&frame, max_frame) {
-                Ok(payload) => {
-                    if forward_tx.send(OutboundWs::Payload(payload)).await.is_err() {
-                        break;
-                    }
-                }
-                Err(err) => {
+        loop {
+            tokio::select! {
+                biased;
+                () = session_revoked.cancelled() => {
                     let _ = forward_tx
-                        .send(OutboundWs::Close(1009, err.to_string()))
+                        .send(OutboundWs::Close(1008, "token revoked".to_owned()))
                         .await;
                     break;
+                }
+                () = forward_shutdown.cancelled() => break,
+                maybe_frame = server_rx.recv() => {
+                    let Some(frame) = maybe_frame else {
+                        break;
+                    };
+                    match codec.encode_frame(&frame, max_frame) {
+                        Ok(payload) => {
+                            if forward_tx.send(OutboundWs::Payload(payload)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = forward_tx
+                                .send(OutboundWs::Close(1009, err.to_string()))
+                                .await;
+                            break;
+                        }
+                    }
                 }
             }
         }

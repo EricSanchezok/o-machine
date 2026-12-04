@@ -105,7 +105,6 @@ impl StreamRenderer {
         match frame {
             DataServerFrame::Ack { event_id, .. } => {
                 self.own_user_event_ids.insert(event_id);
-                self.last_rendered_event_id = self.last_rendered_event_id.max(event_id);
                 Vec::new()
             }
             DataServerFrame::Sync { events, .. } => self.render_synced_events(events),
@@ -205,8 +204,11 @@ impl StreamRenderer {
         let mut out = Vec::new();
         self.finish_open_line(&mut out);
 
-        if self.own_user_event_ids.remove(&event.id) {
-            self.last_rendered_event_id = self.last_rendered_event_id.max(event.id);
+        if self.own_user_event_ids.contains(&event.id) {
+            if self.own_user_event_ids.len() > 256 {
+                let floor = self.last_rendered_event_id;
+                self.own_user_event_ids.retain(|id| *id > floor);
+            }
             return out;
         }
         if event.id <= self.last_rendered_event_id {
@@ -221,12 +223,18 @@ impl StreamRenderer {
         let mut out = Vec::new();
         self.finish_open_line(&mut out);
         for event in events {
+            if self.own_user_event_ids.remove(&event.id) {
+                self.last_rendered_event_id = self.last_rendered_event_id.max(event.id);
+                continue;
+            }
             if event.id <= self.last_rendered_event_id {
                 continue;
             }
             self.last_rendered_event_id = event.id;
             render_channel_event(&event, self.mode, &mut out);
         }
+        let floor = self.last_rendered_event_id;
+        self.own_user_event_ids.retain(|id| *id > floor);
         out
     }
 
