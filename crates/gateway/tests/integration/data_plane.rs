@@ -51,6 +51,7 @@ async fn data_plane_send_ack_stream_event_idempotency_and_sync() -> TestResult {
     .await?;
 
     let mut ack_event_id = None;
+    let mut saw_user_echo_after_ack = false;
     let mut saw_stream_text = String::new();
     let mut saw_reply_event = None;
     let mut saw_end = false;
@@ -71,15 +72,24 @@ async fn data_plane_send_ack_stream_event_idempotency_and_sync() -> TestResult {
                 frame: StreamFrame::Text { text },
                 ..
             } => saw_stream_text.push_str(&text),
-            DataServerFrame::Event { event } => {
-                if let EventKind::Assistant(turn) = &event.kind {
+            DataServerFrame::Event { event } => match &event.kind {
+                EventKind::User { .. } => {
+                    assert_eq!(
+                        ack_event_id,
+                        Some(event.id),
+                        "DataServerFrame::Ack must causally arrive strictly before echoed User Event"
+                    );
+                    saw_user_echo_after_ack = true;
+                }
+                EventKind::Assistant(turn) => {
                     saw_reply_event = turn
                         .parts
                         .first()
                         .and_then(Part::as_text)
                         .map(str::to_owned);
                 }
-            }
+                EventKind::CapabilityResult { .. } => {}
+            },
             DataServerFrame::Stream {
                 frame: StreamFrame::End { .. },
                 ..
@@ -89,6 +99,7 @@ async fn data_plane_send_ack_stream_event_idempotency_and_sync() -> TestResult {
     }
 
     let first_id = ack_event_id.ok_or("missing Ack frame")?;
+    assert!(saw_user_echo_after_ack);
     assert!(saw_stream_text.contains("Hi Alice!"));
     assert_eq!(saw_reply_event.as_deref(), Some("Hello from O-Machine!"));
 

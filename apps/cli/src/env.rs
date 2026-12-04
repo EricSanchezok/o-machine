@@ -9,6 +9,7 @@
 //!   or reads `std::env` (enforced by `scripts/verify-rust-hygiene.mjs`).
 
 use std::path::PathBuf;
+use std::process::Command;
 
 pub use host::env::{
     EnvVarSpec, EnvVarStatus, NO_COLOR, TerminalGraphics, detect_terminal_graphics_from,
@@ -22,12 +23,18 @@ use host::theme::{ColorMode, is_stdout_tty};
 pub const OMACHINE_CLI_DIR: &str = "OMACHINE_CLI_DIR";
 /// Overrides the active machine profile alias selected from `machines.toml` (`--machine`).
 pub const OMACHINE_MACHINE: &str = "OMACHINE_MACHINE";
+/// Optional default human-readable label for this workstation sent during `pair join`.
+pub const OMACHINE_DEVICE_LABEL: &str = "OMACHINE_DEVICE_LABEL";
 /// Ad-hoc stateless server HTTP(S) endpoint URL (`--endpoint`).
 pub const OMACHINE_ENDPOINT: &str = "OMACHINE_ENDPOINT";
 /// Ad-hoc stateless bearer token (`--token`, redacted in `config env`).
 pub const OMACHINE_TOKEN: &str = "OMACHINE_TOKEN";
 /// Optional `SourceId` override for ad-hoc `--endpoint`/`--token` Data Plane sessions.
 pub const OMACHINE_SOURCE_ID: &str = "OMACHINE_SOURCE_ID";
+
+const ENV_HOSTNAME: &str = "HOSTNAME";
+const ENV_HOST: &str = "HOST";
+const ENV_COMPUTERNAME: &str = "COMPUTERNAME";
 
 /// Complete, self-documenting registry of every environment variable read by `o-machine`.
 pub const ENV_SPECS: &[EnvVarSpec] = &[
@@ -44,6 +51,13 @@ pub const ENV_SPECS: &[EnvVarSpec] = &[
         default_hint: "<active_machine>",
         sensitive: false,
         description: "Paired machine profile alias to target (overrides active_machine)",
+    },
+    EnvVarSpec {
+        name: OMACHINE_DEVICE_LABEL,
+        scope: "client",
+        default_hint: "<hostname>",
+        sensitive: false,
+        description: "Human-readable label identifying this workstation when pairing with a server",
     },
     EnvVarSpec {
         name: OMACHINE_ENDPOINT,
@@ -103,6 +117,42 @@ pub fn detect_terminal_graphics(is_tty: bool) -> TerminalGraphics {
 #[must_use]
 pub fn default_cli_dir() -> PathBuf {
     resolve_home_subdir_from(".o-machine", |key| std::env::var_os(key))
+}
+
+/// Resolves a clean default human-readable device label for this workstation
+/// (`OMACHINE_DEVICE_LABEL` > system `hostname` stripped of `.local` > `HOSTNAME`/`HOST`/`COMPUTERNAME` > `"cli"`).
+#[must_use]
+pub fn default_device_label() -> String {
+    if let Some(explicit) = process_var(OMACHINE_DEVICE_LABEL)
+        && let Some(clean) = sanitize_hostname(&explicit)
+    {
+        return clean;
+    }
+    if let Ok(output) = Command::new("hostname").output()
+        && output.status.success()
+        && let Ok(raw) = String::from_utf8(output.stdout)
+        && let Some(clean) = sanitize_hostname(&raw)
+    {
+        return clean;
+    }
+    for key in [ENV_HOSTNAME, ENV_HOST, ENV_COMPUTERNAME] {
+        if let Some(val) = process_var(key)
+            && let Some(clean) = sanitize_hostname(&val)
+        {
+            return clean;
+        }
+    }
+    "cli".to_owned()
+}
+
+fn sanitize_hostname(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let without_local = trimmed
+        .strip_suffix(".local")
+        .or_else(|| trimmed.strip_suffix(".LOCAL"))
+        .unwrap_or(trimmed)
+        .trim();
+    (!without_local.is_empty()).then(|| without_local.chars().take(64).collect())
 }
 
 /// Captures live status for every entry in [`ENV_SPECS`] (masking sensitive values).

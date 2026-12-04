@@ -60,6 +60,7 @@ fn synthetic_paired_client(
         token: token.to_owned(),
         token_id: "tok_test_1".to_owned(),
         source_id: SourceId::new("cli:mac")?,
+        label: Some("MacBook".to_owned()),
         allow_data: true,
         allow_control: true,
         allow_capability: false,
@@ -127,11 +128,12 @@ fn machine_store_persists_isolated_0600_tokens_and_manages_multiple_profiles() -
     let (alias_a, _) = store.save_paired_machine(&paired_a, None, 1_700_000_000_000)?;
     assert_eq!(alias_a, "studio.dev");
 
-    // Verify machines.toml never contains the bearer token secret.
+    // Verify machines.toml never contains the bearer token secret and persists device_label.
     let raw_toml = fs::read_to_string(layout.machines_config_path())?;
     assert!(!raw_toml.contains("om_tok_alpha_secret"));
     assert!(raw_toml.contains("schema_version = 1"));
     assert!(raw_toml.contains("active_machine = \"studio.dev\""));
+    assert!(raw_toml.contains("device_label = \"MacBook\""));
 
     // Verify token file is 0600 and Debug output redacts StoredToken.
     let token_path_a = layout.token_path(&alias_a)?;
@@ -145,6 +147,7 @@ fn machine_store_persists_isolated_0600_tokens_and_manages_multiple_profiles() -
     }
     let loaded = store.load_machine(None)?;
     assert_eq!(loaded.name, "studio.dev");
+    assert_eq!(loaded.profile.device_label.as_deref(), Some("MacBook"));
     assert_eq!(loaded.token.as_str(), "om_tok_alpha_secret");
     assert!(!format!("{:?}", loaded.token).contains("om_tok_alpha_secret"));
     assert_eq!(

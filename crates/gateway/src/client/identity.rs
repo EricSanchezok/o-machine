@@ -24,11 +24,12 @@ use super::{ClientConfig, OMachineClient, check_http_status, map_reqwest_err};
 use crate::error::{GatewayError, Result};
 use crate::protocol::{PATH_IDENTITY, PATH_PAIR_REDEEM};
 
-/// Parameters sent by an authenticated admin device (Device A) to mint a single-use pairing ticket.
+/// Parameters sent by an authenticated peer device to mint a single-use pairing ticket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreatePairingRequest {
-    /// Authoritative `SourceId` bound to the joining device's issued token.
-    pub source_id: SourceId,
+    /// Optional pinned `SourceId` (`None` = open peer ticket where the joining device identifies itself).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<SourceId>,
     /// Grants Data Plane WebSocket access (`WS /v1/data`).
     pub allow_data: bool,
     /// Grants Control Plane RPC and raw blob access (`POST /v1/control`, `/v1/blobs`).
@@ -47,8 +48,15 @@ pub struct CreatePairingRequest {
 }
 
 impl CreatePairingRequest {
-    /// Creates a Data-Plane-only pairing request (ideal for phones and chat surfaces).
-    pub fn data_only(source_id: SourceId) -> Self {
+    /// Creates an open, full three-plane peer pairing request (recommended default for personal devices).
+    #[must_use]
+    pub const fn full_peer() -> Self {
+        Self::full(None)
+    }
+
+    /// Creates a Data-Plane-only pairing request (ideal for restricted chat bridges).
+    #[must_use]
+    pub const fn data_only(source_id: Option<SourceId>) -> Self {
         Self {
             source_id,
             allow_data: true,
@@ -61,7 +69,8 @@ impl CreatePairingRequest {
     }
 
     /// Creates a Capability-Plane-only pairing request (ideal for remote device nodes and MCUs).
-    pub fn capability_only(source_id: SourceId) -> Self {
+    #[must_use]
+    pub const fn capability_only(source_id: Option<SourceId>) -> Self {
         Self {
             source_id,
             allow_data: false,
@@ -73,8 +82,9 @@ impl CreatePairingRequest {
         }
     }
 
-    /// Creates a full three-plane administrative pairing request.
-    pub fn full(source_id: SourceId) -> Self {
+    /// Creates a full three-plane pairing request with an optional pinned `SourceId`.
+    #[must_use]
+    pub const fn full(source_id: Option<SourceId>) -> Self {
         Self {
             source_id,
             allow_data: true,
@@ -87,10 +97,22 @@ impl CreatePairingRequest {
     }
 }
 
-/// Ticket bundle returned to Device A for local QR code rendering or copy-paste sharing.
+/// Optional self-identification hints sent by a joining device during pairing ticket redemption.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PairOptions {
+    /// Human-readable device label persisted in the server's `TokenStore` (e.g. `"Eric's MacBook"`).
+    pub device_label: Option<String>,
+    /// Surface category prefix (`"cli"`, `"desktop"`, `"ios"`, `"node"`) used when deriving a
+    /// `SourceId` for an open peer ticket.
+    pub device_kind: Option<String>,
+    /// Explicit `SourceId` requested by the joining device (honored strictly on open tickets).
+    pub source_id: Option<SourceId>,
+}
+
+/// Ticket bundle returned to an authenticated device for local QR code rendering or sharing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreatedPairingTicket {
-    /// Non-secret ticket metadata (`ticket_id`, granted planes, expiration).
+    /// Non-secret ticket metadata (`ticket_id`, optional `source_id`, granted planes, expiration).
     pub summary: PairingTicketSummary,
     /// Structured single-use pairing ticket.
     pub ticket: PairingTicket,
@@ -98,7 +120,7 @@ pub struct CreatedPairingTicket {
     pub uri: String,
 }
 
-/// Verified outcome returned to Device B after redeeming a single-use pairing ticket.
+/// Verified outcome returned to the joining device after redeeming a single-use pairing ticket.
 pub struct PairedClient {
     /// Ready-to-use [`OMachineClient`] pinned to `machine_id` with merged endpoints.
     pub client: OMachineClient,
@@ -110,6 +132,8 @@ pub struct PairedClient {
     pub token_id: String,
     /// Authoritative `SourceId` bound to this device's token.
     pub source_id: SourceId,
+    /// Human-readable device label persisted in the server's `TokenStore`.
+    pub label: Option<String>,
     /// Whether Data Plane access was granted.
     pub allow_data: bool,
     /// Whether Control Plane access was granted.
@@ -127,6 +151,7 @@ impl fmt::Debug for PairedClient {
             .field("token", &"[REDACTED]")
             .field("token_id", &self.token_id)
             .field("source_id", &self.source_id)
+            .field("label", &self.label)
             .field("allow_data", &self.allow_data)
             .field("allow_control", &self.allow_control)
             .field("allow_capability", &self.allow_capability)
@@ -139,9 +164,21 @@ impl OMachineClient {
     /// the KERI `IdentityLog` and live challenge proof against `ticket.machine_id`, and returns a
     /// ready-to-use [`PairedClient`].
     pub async fn pair_from_uri(uri: &str, device_label: Option<String>) -> Result<PairedClient> {
+        Self::pair_from_uri_with(
+            uri,
+            PairOptions {
+                device_label,
+                ..PairOptions::default()
+            },
+        )
+        .await
+    }
+
+    /// Parses a compact `om://p/<base64url>` QR URI and redeems it with explicit [`PairOptions`].
+    pub async fn pair_from_uri_with(uri: &str, options: PairOptions) -> Result<PairedClient> {
         let ticket = PairingTicket::from_uri(uri)
             .map_err(|err| GatewayError::InvalidArgument(err.to_string()))?;
-        Self::pair(&ticket, device_label).await
+        Self::pair_with(&ticket, options).await
     }
 
     /// Redeems a [`PairingTicket`] directly against the server, racing candidate endpoints if needed,
@@ -150,6 +187,18 @@ impl OMachineClient {
         ticket: &PairingTicket,
         device_label: Option<String>,
     ) -> Result<PairedClient> {
+        Self::pair_with(
+            ticket,
+            PairOptions {
+                device_label,
+                ..PairOptions::default()
+            },
+        )
+        .await
+    }
+
+    /// Redeems a [`PairingTicket`] directly against the server with explicit [`PairOptions`].
+    pub async fn pair_with(ticket: &PairingTicket, options: PairOptions) -> Result<PairedClient> {
         let connect_timeout = Duration::from_secs(15);
         let request_timeout = Duration::from_secs(30);
         let pool = Arc::new(EndpointPool::new(
@@ -169,7 +218,9 @@ impl OMachineClient {
         let req_body = serde_json::to_vec(&PairingRedeemRequest {
             code: ticket.code.clone(),
             client_nonce: client_nonce.clone(),
-            device_label,
+            device_label: options.device_label,
+            device_kind: options.device_kind,
+            source_id: options.source_id,
         })
         .map_err(|err| {
             GatewayError::Codec(format!("serialize PairingRedeemRequest failed: {err}"))
@@ -211,6 +262,7 @@ impl OMachineClient {
             token: redeemed.token,
             token_id: redeemed.token_id,
             source_id: redeemed.source_id,
+            label: redeemed.label,
             allow_data: redeemed.allow_data,
             allow_control: redeemed.allow_control,
             allow_capability: redeemed.allow_capability,

@@ -468,8 +468,10 @@ impl fmt::Debug for PairingTicket {
 pub struct PairingTicketSummary {
     /// Unique identifier used to inspect or revoke this ticket prior to redemption.
     pub ticket_id: String,
-    /// Bound `SourceId` the joining device will receive upon redemption.
-    pub source_id: SourceId,
+    /// Optional pinned `SourceId` the joining device must receive (`None` = open peer ticket where
+    /// the joining device identifies itself upon redemption).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<SourceId>,
     /// Whether the issued token grants Data Plane access.
     pub allow_data: bool,
     /// Whether the issued token grants Control Plane access.
@@ -492,9 +494,17 @@ pub struct PairingRedeemRequest {
     pub code: String,
     /// Fresh client-generated random nonce for live server key-possession verification.
     pub client_nonce: String,
-    /// Optional human-readable device label recorded with the issued token metadata.
+    /// Optional human-readable device label persisted with the issued token metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_label: Option<String>,
+    /// Optional client surface category (`"cli"`, `"desktop"`, `"ios"`, `"node"`) used to derive
+    /// a natural `SourceId` (e.g. `"cli:erics-macbook"`) when redeeming an open peer ticket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_kind: Option<String>,
+    /// Optional explicit `SourceId` requested by the joining device (honored strictly on open
+    /// tickets where `ticket.source_id.is_none()`; ignored on pinned tickets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<SourceId>,
 }
 
 impl fmt::Debug for PairingRedeemRequest {
@@ -503,6 +513,8 @@ impl fmt::Debug for PairingRedeemRequest {
             .field("code", &"[REDACTED]")
             .field("client_nonce", &self.client_nonce)
             .field("device_label", &self.device_label)
+            .field("device_kind", &self.device_kind)
+            .field("source_id", &self.source_id)
             .finish()
     }
 }
@@ -516,6 +528,9 @@ pub struct PairingRedeemResponse {
     pub token_id: String,
     /// Authoritative `SourceId` bound to the issued token.
     pub source_id: SourceId,
+    /// Human-readable device label persisted with this token in `TokenStore`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     /// Whether Data Plane access is granted.
     pub allow_data: bool,
     /// Whether Control Plane access is granted.
@@ -532,6 +547,7 @@ impl fmt::Debug for PairingRedeemResponse {
             .field("token", &"[REDACTED]")
             .field("token_id", &self.token_id)
             .field("source_id", &self.source_id)
+            .field("label", &self.label)
             .field("allow_data", &self.allow_data)
             .field("allow_control", &self.allow_control)
             .field("allow_capability", &self.allow_capability)

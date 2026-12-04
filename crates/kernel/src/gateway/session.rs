@@ -34,7 +34,9 @@ use crate::clock::Clock;
 use crate::error::{KernelError, Result};
 use crate::gateway::auth::{TOKEN_STATE_PREFIX, TokenPolicy, TokenStore, sha256_digest};
 use crate::gateway::control::dispatch_control_op;
-use crate::gateway::pairing::{DEFAULT_PAIRING_TTL, PAIRING_STATE_PREFIX, PairingStore};
+use crate::gateway::pairing::{
+    DEFAULT_PAIRING_TTL, PAIRING_STATE_PREFIX, PairingPolicy, PairingStore,
+};
 use crate::identity::{
     SigningKeySecret, generate_identity, generate_random_secret, sign_challenge, sign_profile,
     verify_identity_log, verify_signed_profile,
@@ -470,7 +472,7 @@ impl Gateway {
     /// Device A to render as a QR code or copyable URI.
     pub async fn create_pairing_ticket(
         &self,
-        policy: TokenPolicy,
+        policy: PairingPolicy,
         ttl: Option<Duration>,
         label: Option<String>,
         endpoints_override: Option<Vec<String>>,
@@ -553,29 +555,98 @@ impl Gateway {
                 return Err(err);
             }
         };
+        let effective_label = normalize_optional_label(req.device_label.as_deref())
+            .or_else(|| normalize_optional_label(consumed.label.as_deref()));
+        let effective_source_id = self.resolve_redeemed_source_id(
+            consumed.policy.source_id,
+            req.source_id.clone(),
+            req.device_kind.as_deref(),
+            effective_label.as_deref(),
+            &consumed.ticket_id,
+        )?;
+        let token_policy = TokenPolicy {
+            source_id: effective_source_id,
+            allow_data: consumed.policy.allow_data,
+            allow_control: consumed.policy.allow_control,
+            allow_capability: consumed.policy.allow_capability,
+            label: effective_label,
+        };
+
         let token = generate_random_secret("om_tok_", 32);
         let token_id = format!("dev_{}", consumed.ticket_id);
-        self.put_token(&token_id, &token, consumed.policy.clone())
+        self.put_token(&token_id, &token, token_policy.clone())
             .await?;
         let identity = self.identity_snapshot(Some(&req.client_nonce))?;
         tracing::info!(
             ticket_id = %consumed.ticket_id,
-            source_id = %consumed.policy.source_id,
-            allow_data = consumed.policy.allow_data,
-            allow_control = consumed.policy.allow_control,
-            allow_capability = consumed.policy.allow_capability,
+            source_id = %token_policy.source_id,
+            label = ?token_policy.label,
+            allow_data = token_policy.allow_data,
+            allow_control = token_policy.allow_control,
+            allow_capability = token_policy.allow_capability,
             "pairing ticket redeemed"
         );
 
         Ok(PairingRedeemResponse {
             token,
             token_id,
-            source_id: consumed.policy.source_id,
-            allow_data: consumed.policy.allow_data,
-            allow_control: consumed.policy.allow_control,
-            allow_capability: consumed.policy.allow_capability,
+            source_id: token_policy.source_id,
+            label: token_policy.label,
+            allow_data: token_policy.allow_data,
+            allow_control: token_policy.allow_control,
+            allow_capability: token_policy.allow_capability,
             identity,
         })
+    }
+
+    fn resolve_redeemed_source_id(
+        &self,
+        pinned: Option<SourceId>,
+        requested: Option<SourceId>,
+        device_kind: Option<&str>,
+        effective_label: Option<&str>,
+        ticket_id: &str,
+    ) -> Result<SourceId> {
+        if let Some(pinned_id) = pinned {
+            return Ok(pinned_id);
+        }
+        if let Some(requested_id) = requested {
+            return Ok(requested_id);
+        }
+
+        let kind_slug = device_kind
+            .and_then(slugify_source_segment)
+            .unwrap_or_else(|| "device".to_owned());
+        let short_suffix = ticket_id
+            .strip_prefix("pair_")
+            .unwrap_or(ticket_id)
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .take(8)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        let name_slug = effective_label
+            .and_then(slugify_source_segment)
+            .unwrap_or_else(|| {
+                if short_suffix.is_empty() {
+                    "peer".to_owned()
+                } else {
+                    short_suffix.clone()
+                }
+            });
+
+        let base = format!("{kind_slug}:{name_slug}");
+        let base_id = SourceId::new(&base)?;
+        if !self.tokens.has_source_id(&base_id) {
+            return Ok(base_id);
+        }
+        for idx in 2_u32..=999 {
+            let candidate = SourceId::new(format!("{base}-{idx}"))?;
+            if !self.tokens.has_source_id(&candidate) {
+                return Ok(candidate);
+            }
+        }
+        SourceId::new(format!("{base}-{short_suffix}")).map_err(KernelError::from)
     }
 
     /// Installs or updates an in-memory bootstrap bearer token hashed via SHA-256.
@@ -803,6 +874,18 @@ impl Gateway {
         parts: Vec<Part>,
         idempotency_key: Option<String>,
     ) -> Result<AppendOutcome> {
+        self.submit_trigger_inner(priority, source, parts, idempotency_key, None)
+            .await
+    }
+
+    async fn submit_trigger_inner(
+        &self,
+        priority: Priority,
+        source: Source,
+        parts: Vec<Part>,
+        idempotency_key: Option<String>,
+        ack_session: Option<(&DataSession, String)>,
+    ) -> Result<AppendOutcome> {
         validate_non_empty_parts(&parts)?;
         if priority != Priority::Urgent && self.foreground_inbox.is_saturated() {
             return Err(KernelError::InboxSaturated {
@@ -825,7 +908,7 @@ impl Gateway {
             ))
             .await?;
 
-        match &outcome {
+        let should_push_event = match &outcome {
             AppendOutcome::Created(event) => {
                 let pending = PendingChannelInput {
                     event_id: event.id,
@@ -837,7 +920,8 @@ impl Gateway {
                 self.state
                     .set_typed(&pending_channel_key(event.id), &pending)
                     .await?;
-                self.deliver_pending_channel_event(event, pending).await?;
+                self.enqueue_pending_channel_event(event, pending).await?;
+                true
             }
             AppendOutcome::Duplicate(event) => {
                 let pending_key = pending_channel_key(event.id);
@@ -854,15 +938,32 @@ impl Gateway {
                         .compare_and_set_typed(&pending_key, Some(&pending), &claimed)
                         .await?
                     {
-                        self.deliver_pending_channel_event(event, claimed).await?;
+                        self.enqueue_pending_channel_event(event, claimed).await?;
+                        true
+                    } else {
+                        false
                     }
+                } else {
+                    false
                 }
             }
+        };
+
+        // Causally send `Ack` to the submitting session strictly BEFORE broadcasting the persisted
+        // `User` `Event` so sending clients can deterministically suppress self-echoes.
+        if let Some((session, ack_key)) = ack_session {
+            session.send_reliable(DataServerFrame::Ack {
+                idempotency_key: ack_key,
+                event_id: outcome.event().id,
+            });
+        }
+        if should_push_event {
+            self.push_channel_event(outcome.event());
         }
         Ok(outcome)
     }
 
-    async fn deliver_pending_channel_event(
+    async fn enqueue_pending_channel_event(
         &self,
         event: &Event,
         mut pending: PendingChannelInput,
@@ -881,7 +982,6 @@ impl Gateway {
             let _ = self.state.set_typed(&pending_key, &pending).await;
             return Err(err);
         }
-        self.push_channel_event(event);
         Ok(())
     }
 
@@ -929,13 +1029,15 @@ impl Gateway {
                         "'idempotency_key' must not be empty".to_owned(),
                     ));
                 }
-                let outcome = self
-                    .submit_trigger(priority, source, parts, Some(idempotency_key.clone()))
+                let _ = self
+                    .submit_trigger_inner(
+                        priority,
+                        source,
+                        parts,
+                        Some(idempotency_key.clone()),
+                        Some((session, idempotency_key)),
+                    )
                     .await?;
-                session.send_reliable(DataServerFrame::Ack {
-                    idempotency_key,
-                    event_id: outcome.event().id,
-                });
                 Ok(())
             }
             DataClientFrame::Cancel => {
@@ -1121,6 +1223,35 @@ fn apply_string_patch(slot: &mut Option<String>, patch: FieldPatch<String>) {
             let trimmed = val.trim();
             *slot = (!trimmed.is_empty()).then(|| trimmed.to_owned());
         }
+    }
+}
+
+fn normalize_optional_label(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(64).collect())
+}
+
+fn slugify_source_segment(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().chars() {
+        if ch == '\'' {
+            continue;
+        }
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.chars().take(40).collect())
     }
 }
 

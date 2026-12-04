@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! End-to-end integration tests for the `o-machine-server` headless daemon, `0600` keystore,
-//! bootstrap QR onboarding, Device-A → Device-B pairing, and offline KERI key rotation.
+//! startup QR peer onboarding, Device-A → Device-B pairing, and offline KERI key rotation.
 
 use std::error::Error;
 

@@ -42,4 +42,4 @@ pub use layout::{
     WORKSPACE_DIR_NAME,
 };
 pub use logging::{LogGuard, init_cli_logging, init_daemon_logging};
-pub use runtime::{BootstrapPairing, BootstrapPairingPolicy, DaemonStartOptions, ServerDaemon};
+pub use runtime::{DaemonStartOptions, ServerDaemon, StartupPairing, StartupPairingPolicy};

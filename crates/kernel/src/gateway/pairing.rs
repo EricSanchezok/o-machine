@@ -9,6 +9,7 @@ use std::fmt::Write as _;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use proto::SourceId;
 use proto::identity::PairingTicketSummary;
 use serde::{Deserialize, Serialize};
 
@@ -27,11 +28,85 @@ pub const MIN_PAIRING_TTL: Duration = Duration::from_secs(10);
 /// Maximum allowed pairing ticket TTL (`24 hours`).
 pub const MAX_PAIRING_TTL: Duration = Duration::from_hours(24);
 
+/// Permission template embedded in a single-use pairing ticket.
+///
+/// When `source_id` is `None` (open peer ticket), the joining device declares its own label and
+/// optional `SourceId` during redemption; when `Some(pinned)`, redemption strictly binds `pinned`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairingPolicy {
+    /// Optional pinned `SourceId` (`None` = open peer ticket).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<SourceId>,
+    /// Grants Data Plane WebSocket access (`WS /v1/data`).
+    pub allow_data: bool,
+    /// Grants Control Plane RPC and blob access (`POST /v1/control`, `/v1/blobs`).
+    pub allow_control: bool,
+    /// Grants Capability Plane reverse node access (`WS /v1/capability`).
+    pub allow_capability: bool,
+}
+
+impl PairingPolicy {
+    /// Creates an open, full three-plane peer pairing policy (recommended default for personal devices).
+    #[must_use]
+    pub const fn full_peer() -> Self {
+        Self {
+            source_id: None,
+            allow_data: true,
+            allow_control: true,
+            allow_capability: true,
+        }
+    }
+
+    /// Creates a full three-plane pairing policy with an optional pinned `SourceId`.
+    #[must_use]
+    pub const fn full(source_id: Option<SourceId>) -> Self {
+        Self {
+            source_id,
+            allow_data: true,
+            allow_control: true,
+            allow_capability: true,
+        }
+    }
+
+    /// Creates a Data-Plane-only pairing policy (e.g. restricted IM bridges or chat-only surfaces).
+    #[must_use]
+    pub const fn data_only(source_id: Option<SourceId>) -> Self {
+        Self {
+            source_id,
+            allow_data: true,
+            allow_control: false,
+            allow_capability: false,
+        }
+    }
+
+    /// Creates a Capability-Plane-only pairing policy (e.g. remote `o-machine-node` devices).
+    #[must_use]
+    pub const fn capability_only(source_id: Option<SourceId>) -> Self {
+        Self {
+            source_id,
+            allow_data: false,
+            allow_control: false,
+            allow_capability: true,
+        }
+    }
+}
+
+impl From<TokenPolicy> for PairingPolicy {
+    fn from(policy: TokenPolicy) -> Self {
+        Self {
+            source_id: Some(policy.source_id),
+            allow_data: policy.allow_data,
+            allow_control: policy.allow_control,
+            allow_capability: policy.allow_capability,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedPairingRecord {
     ticket_id: String,
     code_sha256_hex: String,
-    policy: TokenPolicy,
+    policy: PairingPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     label: Option<String>,
     created_at: i64,
@@ -42,7 +117,7 @@ struct PersistedPairingRecord {
 struct PairingRecord {
     ticket_id: String,
     digest: [u8; 32],
-    policy: TokenPolicy,
+    policy: PairingPolicy,
     label: Option<String>,
     created_at: i64,
     expires_at: i64,
@@ -66,7 +141,8 @@ impl PairingRecord {
 /// Atomically consumed pairing ticket record returned to the redeem handler.
 pub(super) struct ConsumedPairing {
     pub(super) ticket_id: String,
-    pub(super) policy: TokenPolicy,
+    pub(super) policy: PairingPolicy,
+    pub(super) label: Option<String>,
 }
 
 #[derive(Default)]
@@ -82,7 +158,7 @@ impl PairingStore {
     pub(super) async fn create(
         &self,
         state: &dyn StateStore,
-        policy: TokenPolicy,
+        policy: PairingPolicy,
         ttl: Duration,
         label: Option<String>,
         now_ms: i64,
@@ -207,6 +283,7 @@ impl PairingStore {
         Ok(ConsumedPairing {
             ticket_id: rec.ticket_id,
             policy: rec.policy,
+            label: rec.label,
         })
     }
 

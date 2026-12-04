@@ -10,7 +10,7 @@ mod pairing;
 mod session;
 
 pub use auth::{TokenPolicy, TokenSummary};
-pub use pairing::{DEFAULT_PAIRING_TTL, MAX_PAIRING_TTL, MIN_PAIRING_TTL};
+pub use pairing::{DEFAULT_PAIRING_TTL, MAX_PAIRING_TTL, MIN_PAIRING_TTL, PairingPolicy};
 pub use session::{DataSession, Gateway};
 
 pub(crate) use session::{GatewayInit, pending_channel_key};

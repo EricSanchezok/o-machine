@@ -548,5 +548,15 @@ pub(crate) fn prepend_attribution(header: &str, mut parts: Vec<Part>) -> Vec<Par
 
 /// Builds a `[source: <id> (<kind>)]` attribution header for an external [`Source`].
 pub(crate) fn format_source_header(source: &Source) -> String {
-    format!("[source: {} ({})]", source.id, source.kind)
+    match source
+        .meta
+        .get("label")
+        .and_then(proto::Value::as_str)
+        .map(str::trim)
+    {
+        Some(label) if !label.is_empty() => {
+            format!("[source: {} ({}, \"{label}\")]", source.id, source.kind)
+        }
+        _ => format!("[source: {} ({})]", source.id, source.kind),
+    }
 }

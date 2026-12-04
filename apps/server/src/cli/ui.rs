@@ -21,7 +21,7 @@ use crate::cli::theme::{
 use crate::config::DaemonConfig;
 use crate::env::detect_terminal_graphics;
 use crate::layout::ServerLayout;
-use crate::runtime::{BootstrapPairing, ServerDaemon};
+use crate::runtime::{ServerDaemon, StartupPairing};
 
 /// Prints the `o-machine-server serve` startup dashboard card.
 pub fn print_serve_dashboard(daemon: &ServerDaemon, config: &DaemonConfig) {
@@ -153,18 +153,18 @@ pub fn print_recovery_key_banner(recovery_key: &RecoveryKey) {
     println!("  {}", accent(&recovery_key.to_recovery_string(), mode));
 }
 
-/// Prints a single-use bootstrap pairing QR code (native 1:1 inline PNG when supported, or
+/// Prints a single-use startup pairing QR code (native 1:1 inline PNG when supported, or
 /// compact Unicode half-blocks) alongside its copyable URI.
-pub fn print_bootstrap_pairing_banner(bootstrap: &BootstrapPairing) {
+pub fn print_startup_pairing_banner(pairing: &StartupPairing) {
     let mode = detect_color_mode();
-    let ttl_ms = bootstrap
+    let ttl_ms = pairing
         .summary
         .expires_at
-        .saturating_sub(bootstrap.summary.created_at);
+        .saturating_sub(pairing.summary.created_at);
     let graphics = detect_terminal_graphics(is_stdout_tty());
     println!(
         "{}",
-        render_pairing_qr_block("Pair first device", ttl_ms, &bootstrap.uri, mode, graphics)
+        render_pairing_qr_block("Pair a device", ttl_ms, &pairing.uri, mode, graphics)
     );
 }
 

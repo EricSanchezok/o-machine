@@ -56,7 +56,12 @@ pub(super) async fn handle_ws_upgrade(
         .filter(|s| !s.is_empty())
         .unwrap_or("client")
         .to_owned();
-    let source = Source::new(policy.source_id, kind);
+    let mut source = Source::new(policy.source_id, kind);
+    if let Some(label) = policy.label {
+        source
+            .meta
+            .insert("label".to_owned(), proto::Value::String(label));
+    }
 
     let (session, server_rx) = match state.kernel.gateway().connect_data(&auth.token, source) {
         Ok(pair) => pair,

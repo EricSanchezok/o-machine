@@ -11,15 +11,15 @@ use std::path::PathBuf;
 use clap::Args;
 
 use crate::cli::ui::{
-    print_bootstrap_pairing_banner, print_recovery_key_banner, print_running_footer,
-    print_serve_dashboard, print_serve_warnings,
+    print_recovery_key_banner, print_running_footer, print_serve_dashboard, print_serve_warnings,
+    print_startup_pairing_banner,
 };
 use crate::config::{CliConfigOverrides, DaemonConfig, LogFormat, StorageSection};
 use crate::env::{OMACHINE_CONFIG, OMACHINE_DATA_DIR, default_data_dir};
 use crate::error::{Result, ServerError};
 use crate::layout::ServerLayout;
 use crate::logging::init_daemon_logging;
-use crate::runtime::{BootstrapPairingPolicy, DaemonStartOptions, ServerDaemon};
+use crate::runtime::{DaemonStartOptions, ServerDaemon, StartupPairingPolicy};
 
 /// CLI arguments for `o-machine-server serve`.
 #[derive(Debug, Args)]
@@ -49,12 +49,12 @@ pub struct ServeArgs {
     /// Disable rolling file logs for this run (overrides `config.toml` and env).
     #[arg(long, conflicts_with = "log_file")]
     pub no_log_file: bool,
-    /// Always mint and print an initial admin single-use pairing QR code on startup.
-    #[arg(long, conflicts_with = "no_bootstrap_pair")]
-    pub bootstrap_pair: bool,
-    /// Suppress automatic bootstrap pairing QR code even when zero paired tokens exist.
-    #[arg(long, conflicts_with = "bootstrap_pair")]
-    pub no_bootstrap_pair: bool,
+    /// Always mint and print a single-use peer pairing QR code on startup.
+    #[arg(long, conflicts_with = "no_pair")]
+    pub pair: bool,
+    /// Suppress automatic startup pairing QR code even when zero paired devices exist.
+    #[arg(long, conflicts_with = "pair")]
+    pub no_pair: bool,
 }
 
 pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
@@ -94,18 +94,18 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
     let layout = ServerLayout::from_config(&args.data_dir, &config)?;
     let _log_guard = init_daemon_logging(&config.logging, &layout)?;
 
-    let bootstrap_pairing = if args.bootstrap_pair {
-        BootstrapPairingPolicy::Always
-    } else if args.no_bootstrap_pair {
-        BootstrapPairingPolicy::Never
+    let startup_pairing = if args.pair {
+        StartupPairingPolicy::Always
+    } else if args.no_pair {
+        StartupPairingPolicy::Never
     } else {
-        BootstrapPairingPolicy::AutoIfNoTokens
+        StartupPairingPolicy::AutoIfNoTokens
     };
 
     let mut daemon = ServerDaemon::start(DaemonStartOptions {
         data_dir: args.data_dir,
         config: config.clone(),
-        bootstrap_pairing,
+        startup_pairing,
         oracle_override: None,
     })
     .await?;
@@ -116,8 +116,8 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
     if let Some(recovery_key) = daemon.take_generated_recovery_key() {
         print_recovery_key_banner(&recovery_key);
     }
-    if let Some(bootstrap) = daemon.bootstrap_pairing() {
-        print_bootstrap_pairing_banner(bootstrap);
+    if let Some(pairing) = daemon.startup_pairing() {
+        print_startup_pairing_banner(pairing);
     }
     print_running_footer();
 

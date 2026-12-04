@@ -37,7 +37,7 @@ use endpoints::EndpointPool;
 pub use capability::{CapabilityConnection, CapabilityEvent, ResilientCapabilityConnection};
 pub use control::{BlobSweepReport, CapabilitySnapshot, StatusSnapshot};
 pub use data::{DataConnection, DataEvent, ResilientDataConnection};
-pub use identity::{CreatePairingRequest, CreatedPairingTicket, PairedClient};
+pub use identity::{CreatePairingRequest, CreatedPairingTicket, PairOptions, PairedClient};
 
 /// Exponential Backoff with Full Jitter reconnection policy for resilient WebSocket clients.
 // Source: "Exponential Backoff and Jitter" — https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/

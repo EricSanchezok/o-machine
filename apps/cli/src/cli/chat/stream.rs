@@ -2,9 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Pure, zero-I/O streaming state machine ([`StreamRenderer`]) translating incoming
-//! [`DataServerFrame`] frames into clean line-oriented blocks safe for `rustyline`'s
-//! `ExternalPrinter` above the active `› ` prompt.
+//! Pure, zero-I/O token-by-token streaming state machine ([`StreamRenderer`]) translating
+//! incoming [`DataServerFrame`] frames into instant [`StreamOutput::Token`] slices and
+//! complete [`StreamOutput::Block`] lines.
 
 use std::collections::HashSet;
 
@@ -14,14 +14,22 @@ use proto::wire::{DataServerFrame, StreamFrame};
 
 use crate::cli::ui::{format_parts_text, truncate_single_line};
 
-/// Pure state machine converting [`DataServerFrame`] events into rendered terminal lines.
+/// Rendered output piece produced by [`StreamRenderer`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamOutput {
+    /// Incremental token slice written immediately (`write! + flush()`) without waiting for `\n`.
+    Token(String),
+    /// Complete logical line or card block (rendered on its own line).
+    Block(String),
+}
+
+/// Pure state machine converting [`DataServerFrame`] events into real-time token chunks and blocks.
 #[derive(Debug)]
 pub struct StreamRenderer {
     mode: ColorMode,
     show_thinking: bool,
     active_turn_id: Option<u64>,
-    reasoning_buf: String,
-    monologue_buf: String,
+    at_line_start: bool,
     own_user_event_ids: HashSet<u64>,
     last_rendered_event_id: u64,
 }
@@ -34,8 +42,7 @@ impl StreamRenderer {
             mode,
             show_thinking,
             active_turn_id: None,
-            reasoning_buf: String::new(),
-            monologue_buf: String::new(),
+            at_line_start: true,
             own_user_event_ids: HashSet::new(),
             last_rendered_event_id: 0,
         }
@@ -48,16 +55,14 @@ impl StreamRenderer {
         self.show_thinking
     }
 
-    /// Enables or disables live reasoning/monologue telemetry display (returning any flushed text).
-    pub fn set_show_thinking(&mut self, enabled: bool) -> Vec<String> {
+    /// Enables or disables live reasoning/monologue telemetry display, closing any open line.
+    pub fn set_show_thinking(&mut self, enabled: bool) -> Vec<StreamOutput> {
         self.show_thinking = enabled;
-        if enabled {
-            Vec::new()
-        } else {
-            self.reasoning_buf.clear();
-            self.monologue_buf.clear();
-            Vec::new()
+        let mut out = Vec::new();
+        if !enabled {
+            self.finish_open_line(&mut out);
         }
+        out
     }
 
     /// Returns `true` while a Foreground turn stream is currently open.
@@ -67,8 +72,16 @@ impl StreamRenderer {
         self.active_turn_id.is_some()
     }
 
-    /// Consumes one [`DataServerFrame`] and returns complete lines ready to emit cleanly.
-    pub fn handle_frame(&mut self, frame: DataServerFrame) -> Vec<String> {
+    /// Ensures any mid-line streamed gutter closes cleanly with `\n` (used on cancel/disconnect).
+    pub fn finish_turn(&mut self) -> Vec<StreamOutput> {
+        let mut out = Vec::new();
+        self.finish_open_line(&mut out);
+        self.active_turn_id = None;
+        out
+    }
+
+    /// Consumes one [`DataServerFrame`] and returns immediate token chunks and blocks to render.
+    pub fn handle_frame(&mut self, frame: DataServerFrame) -> Vec<StreamOutput> {
         match frame {
             DataServerFrame::Ack { event_id, .. } => {
                 self.own_user_event_ids.insert(event_id);
@@ -81,33 +94,29 @@ impl StreamRenderer {
         }
     }
 
-    fn handle_stream_frame(&mut self, turn_id: u64, frame: StreamFrame) -> Vec<String> {
+    fn handle_stream_frame(&mut self, turn_id: u64, frame: StreamFrame) -> Vec<StreamOutput> {
         let mut out = Vec::new();
         if self.active_turn_id != Some(turn_id) {
-            self.flush_buffers(&mut out);
+            self.finish_open_line(&mut out);
             self.active_turn_id = Some(turn_id);
         }
 
         match frame {
-            StreamFrame::Reasoning { text } => {
+            StreamFrame::Reasoning { text } | StreamFrame::Text { text } => {
                 if self.show_thinking {
-                    self.flush_monologue(&mut out);
-                    push_gutter_lines(&mut self.reasoning_buf, &text, self.mode, &mut out);
-                }
-            }
-            StreamFrame::Text { text } => {
-                if self.show_thinking {
-                    self.flush_reasoning(&mut out);
-                    push_gutter_lines(&mut self.monologue_buf, &text, self.mode, &mut out);
+                    self.emit_gutter_delta(&text, &mut out);
                 }
             }
             StreamFrame::CapabilityCall { name, args, .. } => {
-                self.flush_buffers(&mut out);
+                self.finish_open_line(&mut out);
                 // Foreground's explicit `send` tool delivers a clean `DataServerFrame::Event`
                 // directly, so suppress noisy raw `send(...)` tool-call telemetry.
                 if name != "send" {
                     let arg_preview = truncate_single_line(&args.to_string(), 72);
-                    out.push(muted(&format!("  ⚙ {name}({arg_preview})"), self.mode));
+                    out.push(StreamOutput::Block(muted(
+                        &format!("  ⚙ {name}({arg_preview})"),
+                        self.mode,
+                    )));
                 }
             }
             StreamFrame::CapabilityResult {
@@ -116,32 +125,65 @@ impl StreamRenderer {
                 is_error,
                 ..
             } => {
-                self.flush_buffers(&mut out);
+                self.finish_open_line(&mut out);
                 if name == "send" && !is_error {
                     return out;
                 }
                 if is_error {
                     let detail = truncate_single_line(&format_parts_text(&parts), 100);
-                    out.push(error_badge(&format!("{name}: {detail}"), self.mode));
+                    out.push(StreamOutput::Block(error_badge(
+                        &format!("{name}: {detail}"),
+                        self.mode,
+                    )));
                 } else {
-                    out.push(muted(&format!("  ✓ {name}"), self.mode));
+                    out.push(StreamOutput::Block(muted(
+                        &format!("  ✓ {name}"),
+                        self.mode,
+                    )));
                 }
             }
             StreamFrame::Error { code, message, .. } => {
-                self.flush_buffers(&mut out);
-                out.push(error_badge(&format!("{code}: {message}"), self.mode));
+                self.finish_open_line(&mut out);
+                out.push(StreamOutput::Block(error_badge(
+                    &format!("{code}: {message}"),
+                    self.mode,
+                )));
             }
             StreamFrame::End { .. } => {
-                self.flush_buffers(&mut out);
+                self.finish_open_line(&mut out);
                 self.active_turn_id = None;
             }
         }
         out
     }
 
-    fn render_live_event(&mut self, event: &Event) -> Vec<String> {
+    fn emit_gutter_delta(&mut self, delta: &str, out: &mut Vec<StreamOutput>) {
+        for segment in delta.split_inclusive('\n') {
+            let has_newline = segment.ends_with('\n');
+            let body = segment.trim_end_matches(['\r', '\n']);
+
+            if !body.is_empty() {
+                if self.at_line_start {
+                    out.push(StreamOutput::Token(muted(
+                        &format!("  │ {body}"),
+                        self.mode,
+                    )));
+                    self.at_line_start = false;
+                } else {
+                    out.push(StreamOutput::Token(muted(body, self.mode)));
+                }
+            }
+
+            if has_newline && !self.at_line_start {
+                out.push(StreamOutput::Token("\n".to_owned()));
+                self.at_line_start = true;
+            }
+        }
+    }
+
+    fn render_live_event(&mut self, event: &Event) -> Vec<StreamOutput> {
         let mut out = Vec::new();
-        self.flush_buffers(&mut out);
+        self.finish_open_line(&mut out);
 
         if self.own_user_event_ids.remove(&event.id) {
             self.last_rendered_event_id = self.last_rendered_event_id.max(event.id);
@@ -155,9 +197,9 @@ impl StreamRenderer {
         out
     }
 
-    fn render_synced_events(&mut self, events: Vec<Event>) -> Vec<String> {
+    fn render_synced_events(&mut self, events: Vec<Event>) -> Vec<StreamOutput> {
         let mut out = Vec::new();
-        self.flush_buffers(&mut out);
+        self.finish_open_line(&mut out);
         for event in events {
             if event.id <= self.last_rendered_event_id {
                 continue;
@@ -168,51 +210,29 @@ impl StreamRenderer {
         out
     }
 
-    fn flush_buffers(&mut self, out: &mut Vec<String>) {
-        self.flush_reasoning(out);
-        self.flush_monologue(out);
-    }
-
-    fn flush_reasoning(&mut self, out: &mut Vec<String>) {
-        let tail = self.reasoning_buf.trim_end_matches('\r');
-        if !tail.trim().is_empty() {
-            out.push(muted(&format!("  │ {tail}"), self.mode));
-        }
-        self.reasoning_buf.clear();
-    }
-
-    fn flush_monologue(&mut self, out: &mut Vec<String>) {
-        let tail = self.monologue_buf.trim_end_matches('\r');
-        if !tail.trim().is_empty() {
-            out.push(muted(&format!("  │ {tail}"), self.mode));
-        }
-        self.monologue_buf.clear();
-    }
-}
-
-fn push_gutter_lines(buf: &mut String, delta: &str, mode: ColorMode, out: &mut Vec<String>) {
-    buf.push_str(delta);
-    while let Some(newline_pos) = buf.find('\n') {
-        let line: String = buf.drain(..=newline_pos).collect();
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if !trimmed.trim().is_empty() {
-            out.push(muted(&format!("  │ {trimmed}"), mode));
+    fn finish_open_line(&mut self, out: &mut Vec<StreamOutput>) {
+        if !self.at_line_start {
+            out.push(StreamOutput::Token("\n".to_owned()));
+            self.at_line_start = true;
         }
     }
 }
 
-fn render_channel_event(event: &Event, mode: ColorMode, out: &mut Vec<String>) {
+fn render_channel_event(event: &Event, mode: ColorMode, out: &mut Vec<StreamOutput>) {
     match &event.kind {
         EventKind::User { parts } => {
             let text = format_parts_text(parts);
             if !text.is_empty() {
-                out.push(muted(&format!("› {text}"), mode));
+                out.push(StreamOutput::Block(muted(&format!("› {text}"), mode)));
             }
         }
         EventKind::Assistant(turn) => {
             let text = format_parts_text(&turn.parts);
             if !text.is_empty() {
-                out.push(format!("\n{}\n{text}\n", accent("◆ O-Machine", mode)));
+                out.push(StreamOutput::Block(format!(
+                    "\n{}\n{text}\n",
+                    accent("◆ O-Machine", mode)
+                )));
             }
         }
         EventKind::CapabilityResult { .. } => {}

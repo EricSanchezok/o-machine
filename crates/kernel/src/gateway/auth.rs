@@ -29,6 +29,9 @@ pub struct TokenPolicy {
     pub allow_control: bool,
     /// Grants access to the remote Capability Plane (`Register`, `InvokeProgress`, `InvokeResult`).
     pub allow_capability: bool,
+    /// Optional human-readable device label persisted in `TokenStore` (e.g. `"Eric's MacBook"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 impl TokenPolicy {
@@ -39,6 +42,7 @@ impl TokenPolicy {
             allow_data: true,
             allow_control: false,
             allow_capability: false,
+            label: None,
         }
     }
 
@@ -49,6 +53,7 @@ impl TokenPolicy {
             allow_data: false,
             allow_control: true,
             allow_capability: false,
+            label: None,
         }
     }
 
@@ -59,6 +64,7 @@ impl TokenPolicy {
             allow_data: false,
             allow_control: false,
             allow_capability: true,
+            label: None,
         }
     }
 
@@ -69,7 +75,17 @@ impl TokenPolicy {
             allow_data: true,
             allow_control: true,
             allow_capability: true,
+            label: None,
         }
+    }
+
+    /// Attaches a trimmed human-readable device label to this policy (ignoring empty strings).
+    #[must_use]
+    pub fn with_label(mut self, label: impl Into<String>) -> Self {
+        let raw = label.into();
+        let trimmed = raw.trim();
+        self.label = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        self
     }
 }
 
@@ -297,6 +313,14 @@ impl TokenStore {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .len()
+    }
+
+    pub(super) fn has_source_id(&self, source_id: &SourceId) -> bool {
+        self.records
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|rec| &rec.policy.source_id == source_id)
     }
 
     pub(super) fn list_summaries(&self) -> Vec<TokenSummary> {

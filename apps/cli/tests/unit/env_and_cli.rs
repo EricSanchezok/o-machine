@@ -16,7 +16,9 @@ use o_machine_cli::cli::pair::{PairCommand, PlanePreset};
 use o_machine_cli::cli::slot::SlotCommand;
 use o_machine_cli::cli::token::TokenCommand;
 use o_machine_cli::cli::{Cli, Command};
-use o_machine_cli::{EnvVarStatus, OMACHINE_CLI_DIR, OMACHINE_TOKEN, env_status_snapshot_from};
+use o_machine_cli::{
+    EnvVarStatus, OMACHINE_CLI_DIR, OMACHINE_DEVICE_LABEL, OMACHINE_TOKEN, env_status_snapshot_from,
+};
 
 use crate::TestResult;
 
@@ -25,6 +27,7 @@ fn env_registry_redacts_omachine_token_and_mime_detector_maps_common_types() {
     let snap = env_status_snapshot_from(|k| match k {
         OMACHINE_CLI_DIR => Some("/tmp/my-cli".to_owned()),
         OMACHINE_TOKEN => Some("om_tok_top_secret".to_owned()),
+        OMACHINE_DEVICE_LABEL => Some("Eric's MacBook".to_owned()),
         _ => None,
     });
     let token_entry = snap.iter().find(|(spec, _)| spec.name == OMACHINE_TOKEN);
@@ -34,6 +37,14 @@ fn env_registry_redacts_omachine_token_and_mime_detector_maps_common_types() {
     assert!(matches!(
         dir_entry,
         Some((_, EnvVarStatus::Set(v))) if v == "/tmp/my-cli"
+    ));
+
+    let label_entry = snap
+        .iter()
+        .find(|(spec, _)| spec.name == OMACHINE_DEVICE_LABEL);
+    assert!(matches!(
+        label_entry,
+        Some((_, EnvVarStatus::Set(v))) if v == "Eric's MacBook"
     ));
 
     assert_eq!(infer_mime_type(Path::new("photo.PNG")), "image/png");
@@ -64,12 +75,26 @@ fn cli_parser_covers_all_symmetrical_subcommands_and_rejects_conflicts() -> Test
         "local",
         "--label",
         "MacBook",
+        "--source",
+        "cli:work-mac",
     ])?;
     assert!(matches!(
         cli.command,
         Command::Pair {
             command: PairCommand::Join(ref a)
-        } if a.uri == "om://p/test" && a.name.as_deref() == Some("local")
+        } if a.uri == "om://p/test"
+            && a.name.as_deref() == Some("local")
+            && a.label.as_deref() == Some("MacBook")
+            && a.source.as_deref() == Some("cli:work-mac")
+    ));
+
+    // Bare `pair create` mints an open full-peer ticket (`source: None`, `planes: Full`).
+    let cli = Cli::try_parse_from(["o-machine", "pair", "create"])?;
+    assert!(matches!(
+        cli.command,
+        Command::Pair {
+            command: PairCommand::Create(ref a)
+        } if a.source.is_none() && a.planes == PlanePreset::Full
     ));
 
     let cli = Cli::try_parse_from([
@@ -87,7 +112,9 @@ fn cli_parser_covers_all_symmetrical_subcommands_and_rejects_conflicts() -> Test
         cli.command,
         Command::Pair {
             command: PairCommand::Create(ref a)
-        } if a.planes == PlanePreset::Capability && a.ttl_secs == Some(600)
+        } if a.source.as_deref() == Some("node:studio")
+            && a.planes == PlanePreset::Capability
+            && a.ttl_secs == Some(600)
     ));
 
     // Singular `machine` and alias `machines` both parse cleanly.

@@ -220,9 +220,16 @@ pub fn print_paired_card(alias: &str, profile: &MachineProfile) {
         ("Alias", alias.to_owned()),
         ("MachineId", profile.machine_id.to_string()),
         (
-            "Display Name",
+            "Server Name",
             profile
                 .display_name
+                .clone()
+                .unwrap_or_else(|| "<unset>".to_owned()),
+        ),
+        (
+            "Device Label",
+            profile
+                .device_label
                 .clone()
                 .unwrap_or_else(|| "<unset>".to_owned()),
         ),
@@ -245,7 +252,7 @@ pub fn print_paired_card(alias: &str, profile: &MachineProfile) {
     println!("{}", render_kv_table(&rows, mode));
 }
 
-/// Prints a newly minted single-use Device-B pairing ticket with adaptive 1:1 inline PNG QR.
+/// Prints a newly minted single-use peer pairing ticket with adaptive 1:1 inline PNG QR.
 pub fn print_created_pairing_ticket(created: &CreatedPairingTicket) {
     let mode = detect_color_mode();
     let graphics = detect_terminal_graphics(is_stdout_tty());
@@ -253,9 +260,14 @@ pub fn print_created_pairing_ticket(created: &CreatedPairingTicket) {
         .summary
         .expires_at
         .saturating_sub(created.summary.created_at);
+    let source_display = created
+        .summary
+        .source_id
+        .as_ref()
+        .map_or_else(|| "<auto>".to_owned(), ToString::to_string);
     let rows = vec![
         ("Ticket ID", created.summary.ticket_id.clone()),
-        ("SourceId", created.summary.source_id.to_string()),
+        ("SourceId", source_display),
         (
             "Planes",
             format_planes(
@@ -277,7 +289,7 @@ pub fn print_created_pairing_ticket(created: &CreatedPairingTicket) {
     println!("{}", render_kv_table(&rows, mode));
     println!(
         "{}",
-        render_pairing_qr_block("Pair new device", ttl_ms, &created.uri, mode, graphics)
+        render_pairing_qr_block("Pair a device", ttl_ms, &created.uri, mode, graphics)
     );
 }
 
@@ -294,7 +306,9 @@ pub fn print_pairing_tickets_table(tickets: &[PairingTicketSummary]) {
         .map(|t| {
             vec![
                 t.ticket_id.clone(),
-                t.source_id.to_string(),
+                t.source_id
+                    .as_ref()
+                    .map_or_else(|| "<auto>".to_owned(), ToString::to_string),
                 format_planes(t.allow_data, t.allow_control, t.allow_capability),
                 t.label.clone().unwrap_or_else(|| "-".to_owned()),
             ]
@@ -566,22 +580,18 @@ pub fn print_tokens_table(tokens: &[TokenSummary]) {
             vec![
                 t.id.clone(),
                 t.policy.source_id.to_string(),
+                t.policy.label.as_deref().unwrap_or("-").to_owned(),
                 format_policy_planes(&t.policy),
-                if t.persisted {
-                    "persisted"
-                } else {
-                    "bootstrap"
-                }
-                .to_owned(),
+                if t.persisted { "persisted" } else { "memory" }.to_owned(),
             ]
         })
         .collect();
     println!(
         "{}",
         render_table(
-            &["Token ID", "Source", "Planes", "Kind"],
+            &["Token ID", "Source", "Label", "Planes", "Kind"],
             &rows,
-            &[0, 1, 2, 3],
+            &[0, 1, 3, 4],
             mode
         )
     );

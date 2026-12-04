@@ -4,7 +4,7 @@
 
 //! Headless daemon lifecycle (`ServerDaemon`): validates config & [`ServerLayout`], binds TCP,
 //! mounts the `0600` [`Keystore`] inside `identity/`, runs [`crate::assembly`] wiring, applies
-//! [`BootstrapPairingPolicy`], flushes updated profiles on shutdown, and handles `SIGINT`/`SIGTERM`
+//! [`StartupPairingPolicy`], flushes updated profiles on shutdown, and handles `SIGINT`/`SIGTERM`
 //! graceful draining.
 
 use std::net::SocketAddr;
@@ -13,12 +13,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gateway::GatewayServer;
-use kernel::gateway::TokenPolicy;
+use kernel::gateway::PairingPolicy;
 use kernel::identity::RecoveryKey;
 use kernel::oracle::Oracle;
 use kernel::{Kernel, SystemClock};
+use proto::MachineId;
 use proto::identity::{PairingTicket, PairingTicketSummary};
-use proto::{MachineId, SourceId};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
@@ -31,21 +31,21 @@ use crate::error::{Result, ServerError};
 use crate::keystore::Keystore;
 use crate::layout::ServerLayout;
 
-/// Controls whether [`ServerDaemon::start`] mints a single-use bootstrap admin pairing ticket.
+/// Controls whether [`ServerDaemon::start`] mints a single-use open peer pairing ticket on startup.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum BootstrapPairingPolicy {
-    /// Mint a bootstrap admin ticket automatically when zero paired tokens exist after recovery.
+pub enum StartupPairingPolicy {
+    /// Mint an open peer ticket automatically when zero paired tokens exist after recovery.
     #[default]
     AutoIfNoTokens,
-    /// Always mint a fresh single-use bootstrap admin ticket on startup.
+    /// Always mint a fresh single-use open peer ticket on startup.
     Always,
-    /// Never mint a bootstrap ticket automatically (for pre-provisioned automation or tests).
+    /// Never mint a startup pairing ticket automatically (for pre-provisioned automation or tests).
     Never,
 }
 
-/// Bootstrap pairing ticket emitted during startup for onboarding the initial admin device.
+/// Single-use open peer pairing ticket emitted during startup for onboarding a device.
 #[derive(Debug, Clone)]
-pub struct BootstrapPairing {
+pub struct StartupPairing {
     /// Non-secret summary metadata (`ticket_id`, granted planes, expiration).
     pub summary: PairingTicketSummary,
     /// Structured single-use pairing ticket.
@@ -60,8 +60,8 @@ pub struct DaemonStartOptions {
     pub data_dir: PathBuf,
     /// Resolved and validated [`DaemonConfig`].
     pub config: DaemonConfig,
-    /// Controls automatic or explicit bootstrap admin QR ticket minting on startup.
-    pub bootstrap_pairing: BootstrapPairingPolicy,
+    /// Controls automatic or explicit startup pairing QR ticket minting.
+    pub startup_pairing: StartupPairingPolicy,
     /// Optional explicit `Oracle` implementation override (used by deterministic integration tests).
     pub oracle_override: Option<Arc<dyn Oracle>>,
 }
@@ -76,7 +76,7 @@ pub struct ServerDaemon {
     preflight: PreflightReport,
     kernel: Arc<Kernel>,
     gateway_server: GatewayServer,
-    bootstrap_pairing: Option<BootstrapPairing>,
+    startup_pairing: Option<StartupPairing>,
     generated_recovery_key: Option<RecoveryKey>,
     kernel_task: Option<JoinHandle<kernel::Result<()>>>,
     server_task: Option<JoinHandle<gateway::Result<()>>>,
@@ -121,8 +121,8 @@ impl ServerDaemon {
             .await?;
         let _ = kernel.recover().await?;
 
-        let bootstrap_pairing =
-            maybe_mint_bootstrap_pairing(&kernel, opts.bootstrap_pairing, advertised).await?;
+        let startup_pairing =
+            maybe_mint_startup_pairing(&kernel, opts.startup_pairing, advertised).await?;
 
         let gateway_server =
             GatewayServer::new(Arc::clone(&kernel), opts.config.to_gateway_server_config());
@@ -149,7 +149,7 @@ impl ServerDaemon {
             preflight,
             kernel,
             gateway_server,
-            bootstrap_pairing,
+            startup_pairing,
             generated_recovery_key: outcome.recovery_key,
             kernel_task: Some(kernel_task),
             server_task: Some(server_task),
@@ -197,11 +197,11 @@ impl ServerDaemon {
         &self.kernel
     }
 
-    /// Returns the bootstrap admin pairing ticket if one was minted during startup.
+    /// Returns the open peer startup pairing ticket if one was minted during startup.
     #[inline]
     #[must_use]
-    pub const fn bootstrap_pairing(&self) -> Option<&BootstrapPairing> {
-        self.bootstrap_pairing.as_ref()
+    pub const fn startup_pairing(&self) -> Option<&StartupPairing> {
+        self.startup_pairing.as_ref()
     }
 
     /// Takes the one-time offline [`RecoveryKey`] if a fresh identity was generated during startup.
@@ -281,34 +281,27 @@ fn resolve_oracle(
     }
 }
 
-async fn maybe_mint_bootstrap_pairing(
+async fn maybe_mint_startup_pairing(
     kernel: &Kernel,
-    policy: BootstrapPairingPolicy,
+    policy: StartupPairingPolicy,
     advertised: Vec<String>,
-) -> Result<Option<BootstrapPairing>> {
+) -> Result<Option<StartupPairing>> {
     let should_mint = match policy {
-        BootstrapPairingPolicy::Always => true,
-        BootstrapPairingPolicy::Never => false,
-        BootstrapPairingPolicy::AutoIfNoTokens => kernel.gateway().token_count() == 0,
+        StartupPairingPolicy::Always => true,
+        StartupPairingPolicy::Never => false,
+        StartupPairingPolicy::AutoIfNoTokens => kernel.gateway().token_count() == 0,
     };
     if !should_mint {
         return Ok(None);
     }
-    let source_id = SourceId::new("admin:bootstrap")
-        .map_err(|err| ServerError::InvalidArgument(err.to_string()))?;
     let (summary, ticket) = kernel
         .gateway()
-        .create_pairing_ticket(
-            TokenPolicy::full(source_id),
-            None,
-            Some("Bootstrap Admin".to_owned()),
-            Some(advertised),
-        )
+        .create_pairing_ticket(PairingPolicy::full_peer(), None, None, Some(advertised))
         .await?;
     let uri = ticket
         .to_uri()
         .map_err(|err| ServerError::InvalidArgument(err.to_string()))?;
-    Ok(Some(BootstrapPairing {
+    Ok(Some(StartupPairing {
         summary,
         ticket,
         uri,

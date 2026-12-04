@@ -14,10 +14,10 @@ pub mod store;
 pub mod target;
 
 pub use env::{
-    ENV_SPECS, EnvVarSpec, EnvVarStatus, NO_COLOR, OMACHINE_CLI_DIR, OMACHINE_ENDPOINT,
-    OMACHINE_MACHINE, OMACHINE_SOURCE_ID, OMACHINE_TOKEN, TerminalGraphics, default_cli_dir,
-    detect_color_mode, detect_terminal_graphics, detect_terminal_graphics_from,
-    env_status_snapshot, env_status_snapshot_from,
+    ENV_SPECS, EnvVarSpec, EnvVarStatus, NO_COLOR, OMACHINE_CLI_DIR, OMACHINE_DEVICE_LABEL,
+    OMACHINE_ENDPOINT, OMACHINE_MACHINE, OMACHINE_SOURCE_ID, OMACHINE_TOKEN, TerminalGraphics,
+    default_cli_dir, default_device_label, detect_color_mode, detect_terminal_graphics,
+    detect_terminal_graphics_from, env_status_snapshot, env_status_snapshot_from,
 };
 pub use error::{CliError, Result};
 pub use layout::{

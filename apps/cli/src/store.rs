@@ -64,6 +64,9 @@ pub struct MachineProfile {
     pub endpoints: Vec<String>,
     /// Authoritative [`SourceId`] bound to this device's bearer token.
     pub source_id: SourceId,
+    /// Human-readable label recorded for this device on the paired server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_label: Option<String>,
     /// Server-assigned token identifier (used for auditing or single-device revocation).
     pub token_id: String,
     /// Optional human-readable server display name from the verified identity profile.
@@ -88,6 +91,9 @@ pub struct MachineProfile {
 pub struct MachinesConfig {
     /// Configuration schema version (currently `1`).
     pub schema_version: u32,
+    /// Persistent human-readable label identifying this workstation across paired servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_label: Option<String>,
     /// Default target machine alias when `--machine` / `OMACHINE_MACHINE` is omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_machine: Option<String>,
@@ -100,6 +106,7 @@ impl Default for MachinesConfig {
     fn default() -> Self {
         Self {
             schema_version: MACHINES_SCHEMA_VERSION,
+            device_label: None,
             active_machine: None,
             machines: BTreeMap::new(),
         }
@@ -187,6 +194,7 @@ impl MachineStore {
             machine_id: paired.machine_id.clone(),
             endpoints,
             source_id: paired.source_id.clone(),
+            device_label: paired.label.clone(),
             token_id: paired.token_id.clone(),
             display_name: paired.identity.profile.profile.display_name.clone(),
             handle: paired.identity.profile.profile.handle.clone(),
@@ -202,6 +210,11 @@ impl MachineStore {
         token_body.zeroize();
         write_res?;
 
+        if cfg.device_label.is_none()
+            && let Some(label) = &paired.label
+        {
+            cfg.device_label = Some(label.clone());
+        }
         cfg.machines.insert(alias.clone(), profile.clone());
         cfg.active_machine = Some(alias.clone());
         self.save_config_atomic(&cfg)?;

@@ -32,6 +32,6 @@ pub use server::{GatewayServer, ServerConfig};
 pub use client::{
     BlobSweepReport, BlobUploadReceipt, CapabilityConnection, CapabilityEvent, CapabilitySnapshot,
     ClientConfig, CreatePairingRequest, CreatedPairingTicket, DataConnection, DataEvent,
-    HealthStatus, OMachineClient, PairedClient, ReconnectPolicy, ResilientCapabilityConnection,
-    ResilientDataConnection, StatusSnapshot,
+    HealthStatus, OMachineClient, PairOptions, PairedClient, ReconnectPolicy,
+    ResilientCapabilityConnection, ResilientDataConnection, StatusSnapshot,
 };

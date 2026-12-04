@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use host::theme::ColorMode;
 use o_machine_cli::cli::chat::commands::{SlashCommand, parse_slash_command};
-use o_machine_cli::cli::chat::stream::StreamRenderer;
+use o_machine_cli::cli::chat::stream::{StreamOutput, StreamRenderer};
 use proto::event::{AssistantTurn, Event, EventKind, EventStream, Part};
 use proto::wire::{DataServerFrame, StreamFrame};
 use proto::{BlobId, SourceId};
@@ -62,8 +62,9 @@ fn slash_command_parser_handles_all_commands_quotes_and_plain_messages() {
 
 #[test]
 #[allow(clippy::too_many_lines)]
-fn stream_renderer_buffers_lines_suppresses_send_noise_and_dedups_own_ack() -> TestResult {
-    let channel = EventStream::Channel(SourceId::new("cli")?);
+fn stream_renderer_emits_tokens_immediately_suppresses_send_noise_and_dedups_own_ack() -> TestResult
+{
+    let channel = EventStream::Channel(SourceId::new("cli:macbook")?);
     let mut renderer = StreamRenderer::new(ColorMode::Plain, true);
     assert!(!renderer.is_turn_active());
 
@@ -93,29 +94,37 @@ fn stream_renderer_buffers_lines_suppresses_send_noise_and_dedups_own_ack() -> T
             .is_empty()
     );
 
-    // Partial reasoning line buffers until newline or tool call.
-    assert!(
-        renderer
-            .handle_frame(DataServerFrame::Stream {
-                turn_id: 10,
-                frame: StreamFrame::Reasoning {
-                    text: "Checking ".to_owned(),
-                },
-            })
-            .is_empty()
+    // Partial reasoning token emits IMMEDIATELY (zero newline buffering) with leading gutter.
+    let first_chunk = renderer.handle_frame(DataServerFrame::Stream {
+        turn_id: 10,
+        frame: StreamFrame::Reasoning {
+            text: "Checking ".to_owned(),
+        },
+    });
+    assert_eq!(
+        first_chunk,
+        vec![StreamOutput::Token("  │ Checking ".to_owned())]
     );
     assert!(renderer.is_turn_active());
 
-    let lines = renderer.handle_frame(DataServerFrame::Stream {
+    // Continuation chunk appends inline, emits `\n`, and opens a new gutter immediately.
+    let second_chunk = renderer.handle_frame(DataServerFrame::Stream {
         turn_id: 10,
         frame: StreamFrame::Reasoning {
             text: "bots...\nStill thinking".to_owned(),
         },
     });
-    assert_eq!(lines, vec!["  │ Checking bots...".to_owned()]);
+    assert_eq!(
+        second_chunk,
+        vec![
+            StreamOutput::Token("bots...".to_owned()),
+            StreamOutput::Token("\n".to_owned()),
+            StreamOutput::Token("  │ Still thinking".to_owned()),
+        ]
+    );
 
-    // Non-send tool call flushes pending reasoning tail and emits compact tool badge.
-    let tool_lines = renderer.handle_frame(DataServerFrame::Stream {
+    // Non-send tool call closes the open mid-line with `\n` and emits compact tool badge block.
+    let tool_out = renderer.handle_frame(DataServerFrame::Stream {
         turn_id: 10,
         frame: StreamFrame::CapabilityCall {
             call_id: "c1".to_owned(),
@@ -123,9 +132,9 @@ fn stream_renderer_buffers_lines_suppresses_send_noise_and_dedups_own_ack() -> T
             args: json!({ "limit": 5 }),
         },
     });
-    assert_eq!(tool_lines.len(), 2);
-    assert_eq!(tool_lines[0], "  │ Still thinking");
-    assert!(tool_lines[1].contains("query_bots"));
+    assert_eq!(tool_out.len(), 2);
+    assert_eq!(tool_out[0], StreamOutput::Token("\n".to_owned()));
+    assert!(matches!(&tool_out[1], StreamOutput::Block(b) if b.contains("query_bots")));
 
     // Successful `send` wrapper call & result stay silent because Event renders the reply cleanly.
     assert!(
@@ -135,7 +144,7 @@ fn stream_renderer_buffers_lines_suppresses_send_noise_and_dedups_own_ack() -> T
                 frame: StreamFrame::CapabilityCall {
                     call_id: "c2".to_owned(),
                     name: "send".to_owned(),
-                    args: json!({ "target": "cli", "text": "Hello!" }),
+                    args: json!({ "target": "cli:macbook", "text": "Hello!" }),
                 },
             })
             .is_empty()
@@ -154,10 +163,10 @@ fn stream_renderer_buffers_lines_suppresses_send_noise_and_dedups_own_ack() -> T
             .is_empty()
     );
 
-    // Authoritative assistant Event with both text and Blob renders cleanly.
+    // Authoritative assistant Event with both text and Blob renders cleanly as a Block.
     let blob_id =
         BlobId::new("sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")?;
-    let reply_lines = renderer.handle_frame(DataServerFrame::Event {
+    let reply_out = renderer.handle_frame(DataServerFrame::Event {
         event: Event {
             id: 2,
             stream: channel.clone(),
@@ -174,10 +183,15 @@ fn stream_renderer_buffers_lines_suppresses_send_noise_and_dedups_own_ack() -> T
             created_at: 2,
         },
     });
-    assert_eq!(reply_lines.len(), 1);
-    assert!(reply_lines[0].contains("◆ O-Machine"));
-    assert!(reply_lines[0].contains("All clear!"));
-    assert!(reply_lines[0].contains("[attachment: chart.png · image/png"));
+    assert_eq!(reply_out.len(), 1);
+    match &reply_out[0] {
+        StreamOutput::Block(card) => {
+            assert!(card.contains("◆ O-Machine"));
+            assert!(card.contains("All clear!"));
+            assert!(card.contains("[attachment: chart.png · image/png"));
+        }
+        StreamOutput::Token(t) => return Err(format!("expected Block card, got Token({t})").into()),
+    }
 
     // Duplicate Sync containing already-rendered event #2 is skipped.
     assert!(
@@ -200,19 +214,24 @@ fn stream_renderer_buffers_lines_suppresses_send_noise_and_dedups_own_ack() -> T
             .is_empty()
     );
 
-    // StreamFrame::End clears turn_active.
-    assert!(
-        renderer
-            .handle_frame(DataServerFrame::Stream {
-                turn_id: 10,
-                frame: StreamFrame::End { event_id: Some(2) },
-            })
-            .is_empty()
-    );
+    // Post-reply monologue token followed by StreamFrame::End flushes `\n` and clears turn_active.
+    let tail_tok = renderer.handle_frame(DataServerFrame::Stream {
+        turn_id: 10,
+        frame: StreamFrame::Text {
+            text: "Done.".to_owned(),
+        },
+    });
+    assert_eq!(tail_tok, vec![StreamOutput::Token("  │ Done.".to_owned())]);
+
+    let end_out = renderer.handle_frame(DataServerFrame::Stream {
+        turn_id: 10,
+        frame: StreamFrame::End { event_id: Some(2) },
+    });
+    assert_eq!(end_out, vec![StreamOutput::Token("\n".to_owned())]);
     assert!(!renderer.is_turn_active());
 
     // Disabling thinking hides subsequent reasoning deltas.
-    renderer.set_show_thinking(false);
+    assert!(renderer.set_show_thinking(false).is_empty());
     assert!(
         renderer
             .handle_frame(DataServerFrame::Stream {

@@ -25,7 +25,7 @@ use o_machine_cli::cli::ask::execute_ask;
 use o_machine_cli::cli::pair::execute_pair_join;
 use o_machine_cli::cli::{Cli, dispatch};
 use o_machine_cli::{ClientLayout, ConnectionTarget, MachineStore, TargetOptions};
-use o_machine_server::{BootstrapPairingPolicy, DaemonConfig, DaemonStartOptions, ServerDaemon};
+use o_machine_server::{DaemonConfig, DaemonStartOptions, ServerDaemon, StartupPairingPolicy};
 use proto::capability::CapabilityCall;
 use proto::event::{AssistantTurn, EventKind, Part, Priority};
 use serde_json::json;
@@ -120,7 +120,7 @@ impl Oracle for ScriptedCliOracle {
 fn extract_latest_user_info(items: &[EventKind]) -> (String, usize, String) {
     for item in items.iter().rev() {
         if let EventKind::User { parts } = item {
-            let mut target = "admin:bootstrap".to_owned();
+            let mut target = String::new();
             let mut blobs = 0_usize;
             let mut texts = Vec::new();
             for part in parts {
@@ -162,7 +162,7 @@ fn extract_latest_user_info(items: &[EventKind]) -> (String, usize, String) {
             }
         }
     }
-    ("admin:bootstrap".to_owned(), 0, String::new())
+    (String::new(), 0, String::new())
 }
 
 fn fake_usage(model: &str) -> Usage {
@@ -194,14 +194,14 @@ async fn cli_closed_loop_pairing_ask_blob_and_control_plane_against_live_server(
     let daemon = ServerDaemon::start(DaemonStartOptions {
         data_dir: server_dir.0.clone(),
         config: srv_cfg,
-        bootstrap_pairing: BootstrapPairingPolicy::AutoIfNoTokens,
+        startup_pairing: StartupPairingPolicy::AutoIfNoTokens,
         oracle_override: Some(Arc::new(ScriptedCliOracle)),
     })
     .await?;
 
-    let bootstrap = daemon
-        .bootstrap_pairing()
-        .ok_or("expected bootstrap pairing ticket")?
+    let startup_pair = daemon
+        .startup_pairing()
+        .ok_or("expected startup pairing ticket")?
         .clone();
 
     let target_opts = TargetOptions {
@@ -211,17 +211,23 @@ async fn cli_closed_loop_pairing_ask_blob_and_control_plane_against_live_server(
         token: None,
     };
 
-    // 1. Pair CLI via `pair join` -> verifies MachineId and saves 0600 token.
+    // 1. Pair CLI via `pair join` -> verifies MachineId, derives `cli:<slug>` SourceId, and saves 0600 token.
     let (alias, profile) = execute_pair_join(
         &target_opts,
-        &bootstrap.uri,
+        &startup_pair.uri,
         Some("local"),
         Some("CLI Integration Test".to_owned()),
+        None,
     )
     .await?;
     assert_eq!(alias, "local");
     assert_eq!(profile.machine_id, *daemon.machine_id());
-    assert!(profile.allow_data && profile.allow_control);
+    assert_eq!(profile.source_id.as_str(), "cli:cli-integration-test");
+    assert_eq!(
+        profile.device_label.as_deref(),
+        Some("CLI Integration Test")
+    );
+    assert!(profile.allow_data && profile.allow_control && profile.allow_capability);
 
     let cli_dir_str = cli_dir.0.to_string_lossy().to_string();
 
@@ -287,13 +293,30 @@ async fn cli_closed_loop_pairing_ask_blob_and_control_plane_against_live_server(
     );
     assert_eq!(updated_local.profile.handle.as_deref(), Some("eric.local"));
 
-    // 3. Mint Device-B pairing ticket via `pair create`, verify `pair list`, then `pair revoke`.
+    // 3. Verify server-side TokenStore persisted `label`, then mint both an open peer ticket and a pinned ticket.
     let target = ConnectionTarget::resolve(&target_opts)?;
+    let tokens = target.client.list_tokens().await?;
+    assert!(tokens.iter().any(|t| {
+        t.persisted
+            && t.policy.source_id == profile.source_id
+            && t.policy.label.as_deref() == Some("CLI Integration Test")
+    }));
+
+    let open_ticket = target
+        .client
+        .create_pairing_ticket(&gateway::CreatePairingRequest::full_peer())
+        .await?;
+    assert!(open_ticket.summary.source_id.is_none());
+    target
+        .client
+        .revoke_pairing_ticket(&open_ticket.summary.ticket_id)
+        .await?;
+
     let created = target
         .client
-        .create_pairing_ticket(&gateway::CreatePairingRequest::data_only(
+        .create_pairing_ticket(&gateway::CreatePairingRequest::data_only(Some(
             proto::SourceId::new("phone:eric")?,
-        ))
+        )))
         .await?;
     assert_eq!(target.client.list_pairing_tickets().await?.len(), 1);
     dispatch(Cli::try_parse_from([

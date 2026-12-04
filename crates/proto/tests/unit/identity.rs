@@ -82,6 +82,8 @@ fn pairing_ticket_uri_round_trips_and_redacts_secrets_in_debug() -> TestResult {
         code: "secret-redeem-code".to_owned(),
         client_nonce: "nonce-123".to_owned(),
         device_label: Some("iPhone".to_owned()),
+        device_kind: Some("ios".to_owned()),
+        source_id: None,
     };
     let debug_redeem = format!("{redeem:?}");
     assert!(!debug_redeem.contains("secret-redeem-code"));

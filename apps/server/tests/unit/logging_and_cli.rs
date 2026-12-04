@@ -7,10 +7,12 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use clap::{CommandFactory as _, Parser as _};
 use o_machine_server::cli::init::{OnboardingMode, resolve_onboarding_mode};
 use o_machine_server::cli::theme::{
     ColorMode, render_env_table, render_header, render_kv_table, warning_badge,
 };
+use o_machine_server::cli::{Cli, Command};
 use o_machine_server::config::{FileLoggingSection, LogRotation};
 use o_machine_server::env::{OMACHINE_RECOVERY_KEY, env_status_snapshot_from};
 use o_machine_server::logging::{build_rolling_appender, resolve_env_filter};
@@ -126,4 +128,19 @@ fn theme_helpers_render_cleanly_in_plain_and_color_modes() {
     assert!(env_table.contains(OMACHINE_RECOVERY_KEY));
     assert!(env_table.contains("[SET]"));
     assert!(!env_table.contains("om-rec-top-secret"));
+}
+
+#[test]
+fn server_cli_parser_supports_pair_flags_and_rejects_removed_bootstrap_flag() -> TestResult {
+    Cli::command().debug_assert();
+
+    let parsed = Cli::try_parse_from(["o-machine-server", "serve", "--pair"])?;
+    assert!(matches!(parsed.command, Command::Serve(ref s) if s.pair && !s.no_pair));
+
+    let parsed = Cli::try_parse_from(["o-machine-server", "serve", "--no-pair"])?;
+    assert!(matches!(parsed.command, Command::Serve(ref s) if !s.pair && s.no_pair));
+
+    assert!(Cli::try_parse_from(["o-machine-server", "serve", "--pair", "--no-pair"]).is_err());
+    assert!(Cli::try_parse_from(["o-machine-server", "serve", "--bootstrap-pair"]).is_err());
+    Ok(())
 }

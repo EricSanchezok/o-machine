@@ -17,6 +17,7 @@ use crate::bot::BotPool;
 use crate::capability::Caller;
 use crate::error::{KernelError, Result};
 use crate::gateway::auth::{TokenPolicy, parse_sha256_hex, sha256_digest};
+use crate::gateway::pairing::PairingPolicy;
 use crate::gateway::session::Gateway;
 use crate::runtime::{RuntimeConfigPatch, StaticSlot};
 use crate::store::{BotQuery, Timeline};
@@ -371,7 +372,20 @@ async fn dispatch_identity_or_pair_op(gw: &Gateway, op: &str, payload: Value) ->
 }
 
 async fn control_pair_create(gw: &Gateway, payload: &Value) -> Result<Value> {
-    let source_id = SourceId::new(required_str(payload, "source_id")?)?;
+    let source_id = match payload.get("source_id") {
+        Some(Value::Null) | None => None,
+        Some(val) => {
+            let raw = val.as_str().ok_or_else(|| {
+                KernelError::InvalidArgument("'source_id' must be a string or null".to_owned())
+            })?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(SourceId::new(trimmed)?)
+            }
+        }
+    };
     let allow_data = payload
         .get("allow_data")
         .and_then(Value::as_bool)
@@ -379,12 +393,12 @@ async fn control_pair_create(gw: &Gateway, payload: &Value) -> Result<Value> {
     let allow_control = payload
         .get("allow_control")
         .and_then(Value::as_bool)
-        .unwrap_or(false);
+        .unwrap_or(true);
     let allow_capability = payload
         .get("allow_capability")
         .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let policy = TokenPolicy {
+        .unwrap_or(true);
+    let policy = PairingPolicy {
         source_id,
         allow_data,
         allow_control,

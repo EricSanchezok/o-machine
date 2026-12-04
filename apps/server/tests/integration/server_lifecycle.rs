@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Full closed-loop lifecycle tests against the real `o-machine-server` runtime (`ServerDaemon`),
-//! `0600` `Keystore`, automatic bootstrap pairing policy, and offline KERI pre-rotation.
+//! `0600` `Keystore`, automatic startup peer pairing policy, and offline KERI pre-rotation.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
-use gateway::{CreatePairingRequest, GatewayError, OMachineClient};
+use gateway::{CreatePairingRequest, GatewayError, OMachineClient, PairOptions};
 use kernel::oracle::{FinishReason, InferDelta, InferOutcome, InferRequest, ModelSpec, Oracle};
 use kernel::store::BlobStore;
 use kernel::telemetry::Usage;
@@ -24,8 +24,8 @@ use o_machine_server::cli::init::{InitParams, execute_init};
 use o_machine_server::cli::ui::render_terminal_qr;
 use o_machine_server::cli::{Command, dispatch};
 use o_machine_server::{
-    BootstrapPairingPolicy, DaemonConfig, DaemonStartOptions, Keystore, ProviderEntry,
-    SIGNING_KEY_FILE, ServerDaemon, ServerLayout, custom_provider_env_var,
+    DaemonConfig, DaemonStartOptions, Keystore, ProviderEntry, SIGNING_KEY_FILE, ServerDaemon,
+    ServerLayout, StartupPairingPolicy, custom_provider_env_var,
 };
 use oracle::WireProtocol;
 use proto::SourceId;
@@ -143,15 +143,15 @@ fn keystore_enforces_0600_permissions_on_signing_key() -> TestResult {
 }
 
 #[tokio::test]
-async fn server_closed_loop_bootstrap_device_a_to_b_profile_update_and_offline_rotation()
--> TestResult {
+#[allow(clippy::too_many_lines)]
+async fn server_closed_loop_peer_pairing_profile_update_and_offline_rotation() -> TestResult {
     let tmp = TempDir::new("lifecycle")?;
 
-    // 1. Default AutoIfNoTokens mints a bootstrap admin QR automatically on first boot.
+    // 1. Default AutoIfNoTokens mints an open peer QR automatically on first boot.
     let mut daemon = ServerDaemon::start(DaemonStartOptions {
         data_dir: tmp.0.clone(),
         config: ephemeral_config(),
-        bootstrap_pairing: BootstrapPairingPolicy::AutoIfNoTokens,
+        startup_pairing: StartupPairingPolicy::AutoIfNoTokens,
         oracle_override: Some(Arc::new(DummyOracle)),
     })
     .await?;
@@ -166,27 +166,37 @@ async fn server_closed_loop_bootstrap_device_a_to_b_profile_update_and_offline_r
     let recovery_key = daemon
         .take_generated_recovery_key()
         .ok_or("first boot must emit one-time RecoveryKey")?;
-    let bootstrap_uri = daemon
-        .bootstrap_pairing()
+    let startup_uri = daemon
+        .startup_pairing()
         .ok_or("AutoIfNoTokens must mint ticket when token_count == 0")?
         .uri
         .clone();
 
-    let qr_art = render_terminal_qr(&bootstrap_uri)?;
+    let qr_art = render_terminal_qr(&startup_uri)?;
     assert!(qr_art.lines().count() > 10);
 
-    // 2. Device A (Mac Admin) redeems bootstrap QR ticket -> gets pinned full-plane client.
-    let device_a = OMachineClient::pair_from_uri(&bootstrap_uri, Some("Mac".to_owned())).await?;
+    // 2. Peer A (Mac) redeems open startup QR -> derives `cli:mac` & persists label.
+    let device_a = OMachineClient::pair_from_uri_with(
+        &startup_uri,
+        PairOptions {
+            device_label: Some("Mac".to_owned()),
+            device_kind: Some("cli".to_owned()),
+            source_id: None,
+        },
+    )
+    .await?;
     assert_eq!(device_a.machine_id, original_id);
+    assert_eq!(device_a.source_id.as_str(), "cli:mac");
+    assert_eq!(device_a.label.as_deref(), Some("Mac"));
     assert!(device_a.allow_control);
     assert_eq!(daemon.kernel().gateway().token_count(), 1);
 
-    // 3. Device A issues QR ticket for Device B (Phone) -> Device B pairs directly & enforces Data-only.
+    // 3. Peer A issues pinned Data-only ticket for a restricted phone bridge.
     let b_ticket = device_a
         .client
-        .create_pairing_ticket(&CreatePairingRequest::data_only(SourceId::new(
+        .create_pairing_ticket(&CreatePairingRequest::data_only(Some(SourceId::new(
             "mobile:iphone",
-        )?))
+        )?)))
         .await?;
     let device_b = OMachineClient::pair_from_uri(&b_ticket.uri, Some("iPhone".to_owned())).await?;
     assert_eq!(device_b.machine_id, original_id);
@@ -200,7 +210,7 @@ async fn server_closed_loop_bootstrap_device_a_to_b_profile_update_and_offline_r
         Err(GatewayError::Forbidden(_))
     ));
 
-    // 4. Device A updates display_name & handle -> persisted cleanly on graceful shutdown!
+    // 4. Peer A updates display_name & handle -> persisted cleanly on graceful shutdown!
     let updated = device_a
         .client
         .update_identity_profile(&IdentityProfilePatch {
@@ -218,29 +228,29 @@ async fn server_closed_loop_bootstrap_device_a_to_b_profile_update_and_offline_r
     assert_eq!(rotated.log.machine_id, original_id);
     assert_eq!(rotated.log.events.len(), 2);
 
-    // 6. Verify BootstrapPairingPolicy::Never suppresses ticket minting cleanly.
+    // 6. Verify StartupPairingPolicy::Never suppresses ticket minting cleanly.
     let silent = ServerDaemon::start(DaemonStartOptions {
         data_dir: tmp.0.clone(),
         config: ephemeral_config(),
-        bootstrap_pairing: BootstrapPairingPolicy::Never,
+        startup_pairing: StartupPairingPolicy::Never,
         oracle_override: Some(Arc::new(DummyOracle)),
     })
     .await?;
-    assert!(silent.bootstrap_pairing().is_none());
+    assert!(silent.startup_pairing().is_none());
     silent.shutdown().await?;
 
     // 7. Restart with AutoIfNoTokens -> verifies rotated identity & preserved profile live!
     let restarted = ServerDaemon::start(DaemonStartOptions {
         data_dir: tmp.0.clone(),
         config: ephemeral_config(),
-        bootstrap_pairing: BootstrapPairingPolicy::AutoIfNoTokens,
+        startup_pairing: StartupPairingPolicy::AutoIfNoTokens,
         oracle_override: Some(Arc::new(DummyOracle)),
     })
     .await?;
     assert_eq!(restarted.machine_id(), &original_id);
     let uri2 = restarted
-        .bootstrap_pairing()
-        .ok_or("restarted bootstrap ticket missing")?
+        .startup_pairing()
+        .ok_or("restarted startup ticket missing")?
         .uri
         .clone();
     let verified_client = OMachineClient::pair_from_uri(&uri2, None).await?;
