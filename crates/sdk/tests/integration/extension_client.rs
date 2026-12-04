@@ -567,6 +567,7 @@ fn publish_facts_and_stream_burst(rig: &SdkTestRig) {
         rig.kernel
             .observe()
             .publish_stream_with(|| ObserveEvent::Stream {
+                actor: Actor::Foreground,
                 turn_id: 1,
                 frame: StreamFrame::Text {
                     text: format!("d-{i}"),

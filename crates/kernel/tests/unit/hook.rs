@@ -248,6 +248,7 @@ fn observe_bus_dual_channel_isolates_facts_from_stream_bursts() {
     }
     for i in 0..2_000_u64 {
         bus.publish_stream_with(|| ObserveEvent::Stream {
+            actor: Actor::Foreground,
             turn_id: 1,
             frame: StreamFrame::Text {
                 text: format!("tok-{i}"),
@@ -282,6 +283,7 @@ fn observe_bus_dual_channel_isolates_facts_from_stream_bursts() {
     bus.publish_stream_with(|| {
         evaluated = true;
         ObserveEvent::Stream {
+            actor: Actor::Foreground,
             turn_id: 99,
             frame: StreamFrame::End { event_id: None },
         }

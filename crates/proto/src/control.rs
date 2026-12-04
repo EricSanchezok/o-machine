@@ -7,8 +7,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::capability::{CapabilitySpec, GroupClaim};
-use crate::event::{Part, Priority, Source};
-use crate::id::SourceId;
+use crate::event::{Event, Part, Priority, Source};
+use crate::id::{BotId, SourceId};
 use crate::oracle::ModelSpec;
 use crate::store::BotSummary;
 use crate::telemetry::MetricsSnapshot;
@@ -102,4 +102,41 @@ pub struct TimelineSubmitReceipt {
     pub source_id: SourceId,
     /// `true` when newly created, `false` when deduplicated via `idempotency_key`.
     pub created: bool,
+}
+
+/// Cursor-paginated response returned by Control Plane `"event.list"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventPage {
+    /// Immutable events in strictly ascending `Event::id` order.
+    pub events: Vec<Event>,
+    /// `true` when additional events exist beyond this page in the queried direction.
+    #[serde(default)]
+    pub has_more: bool,
+}
+
+/// Request payload for Control Plane `"bot.spawn"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotSpawnRequest {
+    /// Short human-readable bot handle (e.g. `"code-auth"`).
+    pub name: String,
+    /// One-sentence responsibility summary shown in rosters and system context.
+    pub role: String,
+    /// Optional detailed domain system prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    /// Optional initial multimodal task parts delivered immediately upon creation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parts: Option<Vec<Part>>,
+}
+
+/// Request payload for Control Plane `"bot.talk"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotTalkRequest {
+    /// Target persistent specialist [`BotId`].
+    pub bot_id: BotId,
+    /// Non-empty multimodal message parts delivered to the Bot's `PriorityInbox`.
+    pub parts: Vec<Part>,
+    /// Scheduling priority (defaults to [`Priority::Normal`]).
+    #[serde(default)]
+    pub priority: Priority,
 }

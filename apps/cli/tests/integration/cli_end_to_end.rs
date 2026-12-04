@@ -99,6 +99,19 @@ impl Oracle for ScriptedCliOracle {
         on_delta(InferDelta::Reasoning("Preparing concise reply...\n"));
 
         let reply = format!("Echo({blob_count} attachment · {source_header}): {prompt_text}");
+        let has_send = req.capabilities.iter().any(|c| c.name == "send");
+        if !has_send {
+            on_delta(InferDelta::Text(&reply));
+            return Ok(InferOutcome {
+                turn: AssistantTurn {
+                    parts: vec![Part::text(reply)],
+                    reasoning: Vec::new(),
+                    calls: Vec::new(),
+                },
+                usage: fake_usage(req.model),
+                finish_reason: FinishReason::Stop,
+            });
+        }
         Ok(InferOutcome {
             turn: AssistantTurn {
                 parts: Vec::new(),
@@ -348,12 +361,22 @@ async fn cli_closed_loop_pairing_ask_blob_and_control_plane_against_live_server(
 
     // 5. Inspect channel events, locate uploaded BlobId, verify `blob head` and `blob download` byte-for-byte.
     let channel_timeline = format!("channel:{}", target.source_id);
-    let events = target
+    let event_page = target
         .client
         .timeline()
-        .events(&channel_timeline, 0, Some(20))
+        .events_since(&channel_timeline, 0, Some(20))
         .await?;
+    let events = event_page.events;
     assert!(events.len() >= 2);
+    assert!(!event_page.has_more);
+    let latest_one = target
+        .client
+        .timeline()
+        .events_before(&channel_timeline, None, Some(1))
+        .await?;
+    assert_eq!(latest_one.events.len(), 1);
+    assert!(latest_one.has_more);
+    assert_eq!(latest_one.events[0].id, events.last().map_or(0, |ev| ev.id));
     let uploaded_blob_id = events
         .iter()
         .find_map(|ev| match &ev.kind {
@@ -412,11 +435,100 @@ async fn cli_closed_loop_pairing_ask_blob_and_control_plane_against_live_server(
     assert!(usage.calls >= 2);
     assert!(usage.input_tokens >= 84);
 
-    // 7. Verify fresh minimal `oms` starts with zero built-in extensions.
+    // 7. Exercise `om bot spawn`, `om bot talk`, `om bot inspect --events`, and `om events --before/--since`.
+    verify_bot_cli_and_bidirectional_events(&target, &cli_dir_str).await?;
+
+    // 8. Verify fresh minimal `oms` starts with zero built-in extensions.
     assert!(target.client.extensions().list().await?.is_empty());
 
     daemon.shutdown().await?;
     Ok(())
+}
+
+async fn verify_bot_cli_and_bidirectional_events(
+    target: &ConnectionTarget,
+    cli_dir_str: &str,
+) -> TestResult {
+    let spawned = target
+        .client
+        .bots()
+        .spawn(&sdk::BotSpawnRequest {
+            name: "cli-coder".to_owned(),
+            role: "CLI end-to-end bot".to_owned(),
+            instructions: None,
+            parts: Some(vec![Part::text("hello bot")]),
+        })
+        .await?;
+    let spawned_id = spawned.id.to_string();
+    let bot_timeline = format!("bot:{spawned_id}");
+    wait_for_bot_events(&target.client, &bot_timeline, 2).await?;
+
+    dispatch(Cli::try_parse_from([
+        "om",
+        "--cli-dir",
+        cli_dir_str,
+        "bot",
+        "talk",
+        &spawned_id,
+        "second message",
+    ])?)
+    .await?;
+    wait_for_bot_events(&target.client, &bot_timeline, 4).await?;
+
+    let bot_latest = target
+        .client
+        .timeline()
+        .events_before(&bot_timeline, None, Some(2))
+        .await?;
+    assert_eq!(bot_latest.events.len(), 2);
+    assert!(bot_latest.has_more);
+    let oldest_latest_id = bot_latest.events[0].id.to_string();
+    for argv in [
+        vec![
+            "om",
+            "--cli-dir",
+            cli_dir_str,
+            "bot",
+            "inspect",
+            &spawned_id,
+            "--events",
+            "2",
+        ],
+        vec![
+            "om",
+            "--cli-dir",
+            cli_dir_str,
+            "events",
+            "--timeline",
+            &bot_timeline,
+            "--before",
+            &oldest_latest_id,
+            "--limit",
+            "2",
+        ],
+        vec!["om", "--cli-dir", cli_dir_str, "bot", "close", &spawned_id],
+    ] {
+        dispatch(Cli::try_parse_from(argv)?).await?;
+    }
+    Ok(())
+}
+
+async fn wait_for_bot_events(
+    client: &sdk::OMachineClient,
+    timeline: &str,
+    min_count: usize,
+) -> TestResult {
+    for _ in 0..80 {
+        let page = client
+            .timeline()
+            .events_before(timeline, None, Some(min_count + 2))
+            .await?;
+        if page.events.len() >= min_count {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Err(format!("timed out waiting for {min_count} events on {timeline}").into())
 }
 
 struct BlockingOracle {

@@ -1003,6 +1003,7 @@ async fn remote_reconnect_disconnect_of_old_epoch_never_releases_new_epoch_lease
         .kernel
         .bots()
         .spawn(
+            &kernel::bot::BotSender::foreground(),
             "lease-contender".to_owned(),
             "Checks lock integrity".to_owned(),
             None,

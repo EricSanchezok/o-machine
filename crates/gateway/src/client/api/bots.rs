@@ -2,9 +2,10 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! `bot.{roster,get,query,stop,close}` specialist Bot domain sub-client.
+//! `bot.{roster,get,query,spawn,talk,stop,close}` specialist Bot domain sub-client.
 
 use proto::BotId;
+use proto::control::{BotSpawnRequest, BotTalkRequest};
 use proto::store::{BotPage, BotQuery, BotRecord, BotSummary};
 use serde_json::json;
 
@@ -38,6 +39,24 @@ impl BotsApi<'_> {
             .map_err(|err| GatewayError::Codec(format!("serialize BotQuery failed: {err}")))?;
         let payload = self.0.control_ok("bot.query", req).await?;
         decode_value("bot.query", payload)
+    }
+
+    /// Creates a new specialist Bot and optionally delivers initial task parts (`"bot.spawn"`).
+    pub async fn spawn(&self, req: &BotSpawnRequest) -> Result<BotRecord> {
+        let body = serde_json::to_value(req).map_err(|err| {
+            GatewayError::Codec(format!("serialize BotSpawnRequest failed: {err}"))
+        })?;
+        let payload = self.0.control_ok("bot.spawn", body).await?;
+        decode_field("bot.spawn", payload, "bot")
+    }
+
+    /// Delivers multimodal message parts (`0ms` non-blocking) to a specialist Bot (`"bot.talk"`).
+    pub async fn talk(&self, req: &BotTalkRequest) -> Result<()> {
+        let body = serde_json::to_value(req).map_err(|err| {
+            GatewayError::Codec(format!("serialize BotTalkRequest failed: {err}"))
+        })?;
+        let _ = self.0.control_ok("bot.talk", body).await?;
+        Ok(())
     }
 
     /// Stops an actively running specialist Bot (`"bot.stop"`), returning `true` if a turn was aborted.

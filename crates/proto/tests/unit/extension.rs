@@ -134,6 +134,7 @@ fn observe_filter_and_extension_permissions_enforce_boundaries() -> TestResult {
         },
     };
     let stream_ev = ObserveEvent::Stream {
+        actor: Actor::Foreground,
         turn_id: 1,
         frame: StreamFrame::Text {
             text: "hi".to_owned(),
@@ -200,6 +201,72 @@ fn observe_filter_and_extension_permissions_enforce_boundaries() -> TestResult {
 
     let perms_rt: ExtensionPermissions = serde_json::from_str(&serde_json::to_string(&perms)?)?;
     assert_eq!(perms_rt, perms);
+    Ok(())
+}
+
+#[test]
+fn observe_filter_bot_ids_and_bot_control_scope_enforce_boundaries() -> TestResult {
+    let fg_stream = ObserveEvent::Stream {
+        actor: Actor::Foreground,
+        turn_id: 1,
+        frame: StreamFrame::Text {
+            text: "hi".to_owned(),
+        },
+    };
+    let bot_a = proto::BotId::new("bot_alpha")?;
+    let bot_b = proto::BotId::new("bot_beta")?;
+    let bot_a_stream = ObserveEvent::Stream {
+        actor: Actor::Bot {
+            id: bot_a.clone(),
+            name: "alpha".to_owned(),
+            role: Some("coder".to_owned()),
+            hop: 0,
+        },
+        turn_id: 7,
+        frame: StreamFrame::Text {
+            text: "patch".to_owned(),
+        },
+    };
+    let bot_b_status = ObserveEvent::BotStatusChanged {
+        bot_id: bot_b.clone(),
+        name: "beta".to_owned(),
+        status: "running".to_owned(),
+        status_note: None,
+    };
+    let bot_a_usage = ObserveEvent::UsageRecorded {
+        actor: format!("bot:{bot_a}"),
+        model: "m".to_owned(),
+        vendor: "v".to_owned(),
+        input_tokens: 1,
+        cached_read_tokens: 0,
+        cached_write_tokens: 0,
+        output_tokens: 1,
+        reasoning_tokens: 0,
+        cost_usd: None,
+        latency_ms: 1,
+    };
+    assert_eq!(fg_stream.bot_id(), None);
+    assert_eq!(bot_a_stream.bot_id(), Some("bot_alpha"));
+    assert_eq!(bot_b_status.bot_id(), Some("bot_beta"));
+    assert_eq!(bot_a_usage.bot_id(), Some("bot_alpha"));
+
+    let bot_a_filter = ObserveFilter::all().with_bot_ids([bot_a]);
+    assert!(bot_a_filter.wants_facts());
+    assert!(bot_a_filter.wants_stream());
+    assert!(bot_a_filter.matches(&bot_a_stream));
+    assert!(bot_a_filter.matches(&bot_a_usage));
+    assert!(!bot_a_filter.matches(&bot_b_status));
+    assert!(!bot_a_filter.matches(&fg_stream));
+
+    let impossible = ObserveFilter::all()
+        .with_channel_prefix("feishu:")
+        .with_bot_ids([bot_b]);
+    assert!(!impossible.wants_facts());
+    assert!(!impossible.wants_stream());
+    assert!(!impossible.matches(&bot_b_status));
+
+    assert_eq!(SyscallScope::BotControl.as_str(), "bot_control");
+    assert!(SyscallScope::ALL.contains(&SyscallScope::BotControl));
     Ok(())
 }
 

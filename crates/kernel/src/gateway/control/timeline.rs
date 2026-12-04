@@ -117,26 +117,27 @@ async fn handle_event_list(gw: &Gateway, payload: &Value) -> Result<Value> {
         .get("timeline")
         .and_then(Value::as_str)
         .unwrap_or("foreground");
-    let since_id = payload.get("since_id").and_then(Value::as_u64).unwrap_or(0);
+    let since_id = optional_u64(payload, "since_id")?;
+    let before_id = optional_u64(payload, "before_id")?;
+    if since_id.is_some() && before_id.is_some() {
+        return Err(KernelError::InvalidArgument(
+            "cannot specify both 'since_id' and 'before_id'".to_owned(),
+        ));
+    }
     let limit = parse_limit(payload, gw.max_sync_batch, gw.max_sync_batch);
+    let fetch_limit = limit.saturating_add(1);
 
-    let events = match kind {
-        "foreground" => {
-            gw.events
-                .list_since(Timeline::Foreground, since_id, limit)
-                .await?
-        }
+    let bot_id;
+    let source_id;
+    let timeline = match kind {
+        "foreground" => Timeline::Foreground,
         other if let Some(raw_id) = other.strip_prefix("bot:") => {
-            let bot_id = BotId::new(raw_id)?;
-            gw.events
-                .list_since(Timeline::Bot(bot_id.as_str()), since_id, limit)
-                .await?
+            bot_id = BotId::new(raw_id)?;
+            Timeline::Bot(bot_id.as_str())
         }
         other if let Some(raw_id) = other.strip_prefix("channel:") => {
-            let source_id = SourceId::new(raw_id)?;
-            gw.events
-                .list_since(Timeline::Channel(source_id.as_str()), since_id, limit)
-                .await?
+            source_id = SourceId::new(raw_id)?;
+            Timeline::Channel(source_id.as_str())
         }
         other => {
             return Err(KernelError::InvalidArgument(format!(
@@ -144,7 +145,35 @@ async fn handle_event_list(gw: &Gateway, payload: &Value) -> Result<Value> {
             )));
         }
     };
-    Ok(json!({ "events": events }))
+
+    let (events, has_more) = if let Some(since) = since_id {
+        let mut rows = gw.events.list_since(timeline, since, fetch_limit).await?;
+        let has_more = rows.len() > limit;
+        rows.truncate(limit);
+        (rows, has_more)
+    } else {
+        let mut rows = gw
+            .events
+            .list_before(timeline, before_id, fetch_limit)
+            .await?;
+        let has_more = rows.len() > limit;
+        if has_more {
+            let excess = rows.len() - limit;
+            rows.drain(..excess);
+        }
+        (rows, has_more)
+    };
+    Ok(json!({ "events": events, "has_more": has_more }))
+}
+
+fn optional_u64(payload: &Value, field: &str) -> Result<Option<u64>> {
+    match payload.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| KernelError::InvalidArgument(format!("invalid integer '{field}'"))),
+    }
 }
 
 fn resolve_authoritative_source_id(policy: &TokenPolicy, payload: &Value) -> Result<SourceId> {

@@ -14,7 +14,7 @@ use proto::event::{Event, EventKind, Part, Priority, Source};
 use proto::hook::BeforeInputPayload;
 use proto::observe::ObserveEvent;
 use proto::wire::{DataClientFrame, DataServerFrame, StreamFrame};
-use proto::{SourceId, Value};
+use proto::{Actor, SourceId, Value};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
@@ -327,6 +327,7 @@ impl Gateway {
     /// Broadcasts an ephemeral [`StreamFrame`] live-mind telemetry slice to connected UI observers.
     pub(crate) fn broadcast_stream(&self, turn_id: u64, frame: &StreamFrame) {
         self.observe.publish_stream_with(|| ObserveEvent::Stream {
+            actor: Actor::Foreground,
             turn_id,
             frame: frame.clone(),
         });

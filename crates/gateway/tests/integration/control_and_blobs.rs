@@ -215,8 +215,12 @@ async fn typed_control_sdk_round_trips_status_config_slots_tokens_bots_usage_and
             .is_empty()
     );
 
-    let events = admin.timeline().events("foreground", 0, Some(20)).await?;
-    assert!(events.is_empty());
+    let events = admin
+        .timeline()
+        .events_since("foreground", 0, Some(20))
+        .await?;
+    assert!(events.events.is_empty());
+    assert!(!events.has_more);
 
     let sweep = admin.blobs().sweep(Some(0)).await?;
     assert_eq!(sweep.removed, 0);

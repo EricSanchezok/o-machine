@@ -5,7 +5,7 @@
 //! Multi-timeline immutable event tape inspection command (`om events`).
 
 use clap::Args;
-use host::theme::render_header;
+use host::theme::{muted, render_header};
 use serde_json::json;
 
 use crate::cli::ui::{print_events_list, print_json};
@@ -19,9 +19,12 @@ pub struct EventsArgs {
     /// Timeline to inspect (`foreground`, `channel`, `channel:<source_id>`, or `bot:<bot_id>`).
     #[arg(long, default_value = "channel")]
     pub timeline: String,
-    /// Return events strictly after this monotonic `Event::id`.
-    #[arg(long, default_value_t = 0)]
-    pub since: u64,
+    /// Return events strictly after this monotonic `Event::id` (forward pagination; `0` = oldest).
+    #[arg(long, conflicts_with = "before")]
+    pub since: Option<u64>,
+    /// Return the latest events strictly before this monotonic `Event::id` (backward pagination).
+    #[arg(long, conflicts_with = "since")]
+    pub before: Option<u64>,
     /// Maximum number of events to return.
     #[arg(long, default_value_t = 50)]
     pub limit: usize,
@@ -40,17 +43,51 @@ pub async fn run_events(
         args.timeline.trim().to_owned()
     };
 
-    let events = target
-        .client
-        .timeline()
-        .events(&timeline, args.since, Some(args.limit))
-        .await?;
+    let page = if let Some(since_id) = args.since {
+        target
+            .client
+            .timeline()
+            .events_since(&timeline, since_id, Some(args.limit))
+            .await?
+    } else {
+        target
+            .client
+            .timeline()
+            .events_before(&timeline, args.before, Some(args.limit))
+            .await?
+    };
+
     if json_out {
-        print_json(&json!({ "timeline": timeline, "events": events }))?;
+        print_json(&json!({
+            "timeline": timeline,
+            "events": page.events,
+            "has_more": page.has_more,
+        }))?;
     } else {
         let mode = detect_color_mode();
         println!("{}", render_header(&format!("Events · {timeline}"), mode));
-        print_events_list(&events);
+        print_events_list(&page.events);
+        if page.has_more {
+            if args.since.is_some()
+                && let Some(last) = page.events.last()
+            {
+                println!(
+                    "{}",
+                    muted(
+                        &format!("More events available: pass --since {}", last.id),
+                        mode
+                    )
+                );
+            } else if let Some(first) = page.events.first() {
+                println!(
+                    "{}",
+                    muted(
+                        &format!("Older events available: pass --before {}", first.id),
+                        mode
+                    )
+                );
+            }
+        }
     }
     Ok(())
 }

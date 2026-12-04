@@ -266,6 +266,8 @@ pub enum SyscallScope {
     TimelineSubmit,
     /// Read-only `event.list` and `bot.{roster,get,query}`.
     TimelineRead,
+    /// Specialist Bot lifecycle & messaging (`bot.{spawn,talk,stop,close}`).
+    BotControl,
     /// Auto-scoped `slot.{list,put,delete}` (`ext:<id>:*`) prompt slot operations.
     Prompt,
     /// Controlled `inference.generate` calls via kernel `Oracle`.
@@ -276,10 +278,11 @@ pub enum SyscallScope {
 
 impl SyscallScope {
     /// All canonical Syscall scopes in deterministic display order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Storage,
         Self::TimelineSubmit,
         Self::TimelineRead,
+        Self::BotControl,
         Self::Prompt,
         Self::Inference,
         Self::Secrets,
@@ -293,6 +296,7 @@ impl SyscallScope {
             Self::Storage => "storage",
             Self::TimelineSubmit => "timeline_submit",
             Self::TimelineRead => "timeline_read",
+            Self::BotControl => "bot_control",
             Self::Prompt => "prompt",
             Self::Inference => "inference",
             Self::Secrets => "secrets",

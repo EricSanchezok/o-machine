@@ -76,7 +76,7 @@ pub(super) async fn dispatch_control_op(
         }
 
         "bot.roster" | "bot.get" | "bot.query" | "bot.spawn" | "bot.talk" | "bot.stop"
-        | "bot.close" => bot::dispatch(gw, op, payload).await,
+        | "bot.close" => bot::dispatch(gw, policy, op, payload).await,
 
         "token.list"
         | "token.put"

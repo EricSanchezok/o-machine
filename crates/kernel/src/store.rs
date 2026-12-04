@@ -148,8 +148,14 @@ pub trait EventStore: Send + Sync {
         limit: usize,
     ) -> Result<Vec<Event>>;
 
-    /// Returns up to the latest `limit` events on `timeline` in ascending `id` order.
-    async fn tail(&self, timeline: Timeline<'_>, limit: usize) -> Result<Vec<Event>>;
+    /// Lists up to `limit` latest events on `timeline` strictly before `before_id`
+    /// (or the latest `limit` events when `before_id` is `None`), returned in ascending `id` order.
+    async fn list_before(
+        &self,
+        timeline: Timeline<'_>,
+        before_id: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<Event>>;
 
     /// Returns up to `limit` events on `timeline` within `[start_id, end_id]` inclusive in ascending order.
     async fn range(
@@ -458,7 +464,9 @@ pub(crate) async fn load_uncompacted_events(
             return Ok(out);
         }
         if out.len() >= MAX_UNCOMPACTED_EVENTS {
-            let tail = events.tail(timeline, MAX_UNCOMPACTED_EVENTS).await?;
+            let tail = events
+                .list_before(timeline, None, MAX_UNCOMPACTED_EVENTS)
+                .await?;
             return Ok(tail
                 .into_iter()
                 .filter(|ev| ev.id > compacted_through_id)

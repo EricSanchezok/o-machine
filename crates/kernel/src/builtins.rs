@@ -15,7 +15,7 @@ use proto::event::{AssistantTurn, EventKind, Part, Priority, Source};
 use proto::{SourceId, Value};
 use serde_json::json;
 
-use crate::bot::BotPool;
+use crate::bot::{BotPool, BotSender};
 use crate::capability::{Caller, Capability, InvokeContext, ReadBlobCapability};
 use crate::error::{KernelError, Result};
 use crate::gateway::Gateway;
@@ -116,7 +116,7 @@ impl Capability for SpawnCapability {
         &self.spec
     }
 
-    async fn invoke(&self, args: Value, _ctx: InvokeContext) -> Result<Vec<Part>> {
+    async fn invoke(&self, args: Value, ctx: InvokeContext) -> Result<Vec<Part>> {
         let name = required_str(&args, "name")?.to_owned();
         let role = required_str(&args, "role")?.to_owned();
         let instructions = args
@@ -126,7 +126,10 @@ impl Capability for SpawnCapability {
         let initial_parts = parse_optional_parts(&args)?;
 
         let bots = upgrade_bots(&self.bots)?;
-        let record = bots.spawn(name, role, instructions, initial_parts).await?;
+        let sender = BotSender::Agent(ctx.caller);
+        let record = bots
+            .spawn(&sender, name, role, instructions, initial_parts)
+            .await?;
         Ok(vec![Part::text(
             json!({
                 "bot_id": record.id,
@@ -400,8 +403,9 @@ impl Capability for TalkCapability {
         }
 
         let bot_id = BotPool::parse_bot_id(to)?;
+        let sender = BotSender::Agent(ctx.caller);
         upgrade_bots(&self.bots)?
-            .talk(&ctx.caller, &bot_id, parts, priority)
+            .talk(&sender, &bot_id, parts, priority)
             .await?;
         Ok(vec![Part::text(
             json!({ "to": bot_id, "status": "delivered", "priority": priority }).to_string(),

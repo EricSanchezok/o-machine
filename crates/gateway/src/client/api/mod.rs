@@ -30,8 +30,8 @@ pub use extensions::ExtensionsApi;
 pub use identity::{CreatedPairingTicket, IdentityApi, PairOptions, PairedClient, PairingApi};
 pub use inference::InferenceApi;
 pub use proto::control::{
-    BlobSweepReport, CapabilitySnapshot, StateEntry, StateScanPage, StatusSnapshot,
-    TimelineSubmitReceipt, TimelineSubmitRequest,
+    BlobSweepReport, BotSpawnRequest, BotTalkRequest, CapabilitySnapshot, EventPage, StateEntry,
+    StateScanPage, StatusSnapshot, TimelineSubmitReceipt, TimelineSubmitRequest,
 };
 pub use proto::oracle::{InferenceGenerateRequest, InferenceGenerateResult};
 pub use proto::pairing::CreatePairingRequest;

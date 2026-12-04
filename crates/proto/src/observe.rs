@@ -20,7 +20,7 @@ pub enum ObserveChannel {
     /// Durable post-commit milestones (`Events`, `Turns`, `Bots`, `Usage`).
     #[default]
     Fact,
-    /// High-frequency ephemeral Foreground mind-telemetry slices (`Stream`).
+    /// High-frequency ephemeral agent mind-telemetry slices (`Stream`).
     Stream,
 }
 
@@ -54,7 +54,7 @@ pub enum ObserveTopic {
     Bots,
     /// Metered LLM inference usage and cost records.
     Usage,
-    /// Ephemeral live Foreground mind-telemetry stream frames.
+    /// Ephemeral live agent mind-telemetry stream frames (`Foreground` and specialist `Bot`s).
     Stream,
 }
 
@@ -79,9 +79,11 @@ impl ObserveTopic {
 
 /// Declarative filter applied to an `ObserveSubscription`.
 ///
-/// An empty `topics` list matches all topics. When `channel_prefix` is set, [`ObserveEvent::EventAppended`]
-/// events on [`EventStream::Channel`] are matched only if their `SourceId` starts with that prefix
-/// (non-channel events are excluded when `channel_prefix` is set).
+/// - An empty `topics` list matches all topics.
+/// - When `channel_prefix` is set, [`ObserveEvent::EventAppended`] events on [`EventStream::Channel`]
+///   are matched only if their `SourceId` starts with that prefix (non-channel events are excluded).
+/// - When `bot_ids` is non-empty, all matched topics (`Events`, `Turns`, `Bots`, `Usage`, `Stream`)
+///   are scoped strictly to those specialist [`BotId`]s.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObserveFilter {
     /// Allowed topics (`[]` subscribes to all topics).
@@ -90,15 +92,19 @@ pub struct ObserveFilter {
     /// Optional channel `SourceId` prefix scope (e.g. `"feishu:"` for a Feishu channel bridge).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel_prefix: Option<String>,
+    /// Optional specialist `BotId` allowlist scoping all matched topics strictly to those Bots.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bot_ids: Vec<BotId>,
 }
 
 impl ObserveFilter {
-    /// Matches all topics without channel filtering.
+    /// Matches all topics without channel or bot filtering.
     #[must_use]
     pub const fn all() -> Self {
         Self {
             topics: Vec::new(),
             channel_prefix: None,
+            bot_ids: Vec::new(),
         }
     }
 
@@ -108,6 +114,7 @@ impl ObserveFilter {
         Self {
             topics: topics.into(),
             channel_prefix: None,
+            bot_ids: Vec::new(),
         }
     }
 
@@ -118,9 +125,19 @@ impl ObserveFilter {
         self
     }
 
+    /// Restricts all matched topics strictly to the specified specialist [`BotId`]s.
+    #[must_use]
+    pub fn with_bot_ids(mut self, bot_ids: impl IntoIterator<Item = BotId>) -> Self {
+        self.bot_ids = bot_ids.into_iter().collect();
+        self
+    }
+
     /// Returns `true` when this filter can match at least one [`ObserveChannel::Fact`] topic.
     #[must_use]
     pub fn wants_facts(&self) -> bool {
+        if self.channel_prefix.is_some() && !self.bot_ids.is_empty() {
+            return false;
+        }
         if self.channel_prefix.is_some() {
             return self.topics.is_empty() || self.topics.contains(&ObserveTopic::Events);
         }
@@ -143,13 +160,24 @@ impl ObserveFilter {
             return false;
         }
         if let Some(prefix) = &self.channel_prefix {
-            return match event {
+            let channel_ok = match event {
                 ObserveEvent::EventAppended { event: tape_event } => matches!(
                     &tape_event.stream,
                     EventStream::Channel(src) if src.as_str().starts_with(prefix.as_str())
                 ),
                 _ => false,
             };
+            if !channel_ok {
+                return false;
+            }
+        }
+        if !self.bot_ids.is_empty() {
+            let Some(got_bot_id) = event.bot_id() else {
+                return false;
+            };
+            if !self.bot_ids.iter().any(|want| want.as_str() == got_bot_id) {
+                return false;
+            }
         }
         true
     }
@@ -168,7 +196,7 @@ pub enum ObserveEvent {
     TurnFinished {
         /// Agent that finished the turn.
         actor: Actor,
-        /// Monotonic turn identifier (`0` for non-numbered Bot turns).
+        /// Monotonic per-pool turn identifier (`ForegroundDriver` or `BotPool` sequence).
         turn_id: u64,
         /// `true` when terminated via cancellation/stop/shutdown rather than natural completion.
         aborted: bool,
@@ -212,9 +240,11 @@ pub enum ObserveEvent {
         /// End-to-end latency in milliseconds.
         latency_ms: u64,
     },
-    /// Ephemeral live Foreground mind-telemetry slice.
+    /// Ephemeral live agent mind-telemetry slice (`Foreground` or specialist `Bot`).
     Stream {
-        /// Monotonic Foreground turn identifier.
+        /// Agent emitting this live stream slice (`Actor::Foreground` or `Actor::Bot`).
+        actor: Actor,
+        /// Monotonic per-pool turn identifier (`ForegroundDriver` or `BotPool` sequence).
         turn_id: u64,
         /// Live incremental telemetry frame.
         frame: StreamFrame,
@@ -232,6 +262,23 @@ impl ObserveEvent {
             Self::BotStatusChanged { .. } => ObserveTopic::Bots,
             Self::UsageRecorded { .. } => ObserveTopic::Usage,
             Self::Stream { .. } => ObserveTopic::Stream,
+        }
+    }
+
+    /// Returns the owning specialist [`BotId`] string when this event originates from a `Bot`.
+    #[must_use]
+    pub fn bot_id(&self) -> Option<&str> {
+        match self {
+            Self::EventAppended { event } => match &event.stream {
+                EventStream::Bot(id) => Some(id.as_str()),
+                EventStream::Foreground | EventStream::Channel(_) => None,
+            },
+            Self::TurnFinished { actor, .. } | Self::Stream { actor, .. } => match actor {
+                Actor::Bot { id, .. } => Some(id.as_str()),
+                Actor::Foreground | Actor::Extension { .. } | Actor::Control { .. } => None,
+            },
+            Self::BotStatusChanged { bot_id, .. } => Some(bot_id.as_str()),
+            Self::UsageRecorded { actor, .. } => actor.strip_prefix("bot:"),
         }
     }
 }

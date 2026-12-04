@@ -8,6 +8,6 @@ mod compactor;
 mod context;
 mod pool;
 
-pub use pool::{BotConfig, BotPool};
+pub use pool::{BotConfig, BotPool, BotSender};
 
 pub(crate) use pool::BotPoolInit;

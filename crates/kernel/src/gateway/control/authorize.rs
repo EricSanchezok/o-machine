@@ -40,6 +40,12 @@ pub(super) fn authorize_control_op(policy: &TokenPolicy, op: &str) -> Result<()>
             SyscallScope::TimelineRead,
             op,
         ),
+        "bot.spawn" | "bot.talk" | "bot.stop" | "bot.close" => require_syscall(
+            perms.allows_syscall(SyscallScope::BotControl),
+            ext_id,
+            SyscallScope::BotControl,
+            op,
+        ),
         "slot.list" | "slot.put" | "slot.delete" => require_syscall(
             perms.allows_syscall(SyscallScope::Prompt),
             ext_id,

@@ -274,7 +274,15 @@ impl EventStore for TestEventStore {
             .collect())
     }
 
-    async fn tail(&self, timeline: Timeline<'_>, limit: usize) -> kernel::Result<Vec<Event>> {
+    async fn list_before(
+        &self,
+        timeline: Timeline<'_>,
+        before_id: Option<u64>,
+        limit: usize,
+    ) -> kernel::Result<Vec<Event>> {
+        if limit == 0 || before_id == Some(0) {
+            return Ok(Vec::new());
+        }
         let state = self
             .state
             .lock()
@@ -282,7 +290,9 @@ impl EventStore for TestEventStore {
         let matched: Vec<Event> = state
             .events
             .iter()
-            .filter(|ev| timeline.matches(&ev.stream))
+            .filter(|ev| {
+                timeline.matches(&ev.stream) && before_id.is_none_or(|bound| ev.id < bound)
+            })
             .cloned()
             .collect();
         let start = matched.len().saturating_sub(limit);

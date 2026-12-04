@@ -149,14 +149,23 @@ impl EventStore for InMemoryEventStore {
         Ok(slice[start..].iter().take(limit).cloned().collect())
     }
 
-    async fn tail(&self, timeline: Timeline<'_>, limit: usize) -> kernel::Result<Vec<Event>> {
-        if limit == 0 {
+    async fn list_before(
+        &self,
+        timeline: Timeline<'_>,
+        before_id: Option<u64>,
+        limit: usize,
+    ) -> kernel::Result<Vec<Event>> {
+        if limit == 0 || before_id == Some(0) {
             return Ok(Vec::new());
         }
         let state = read_lock(&self.state);
         let slice = state.timeline_slice(timeline);
-        let start = slice.len().saturating_sub(limit);
-        Ok(slice[start..].to_vec())
+        let end = match before_id {
+            Some(bound) => slice.partition_point(|ev| ev.id < bound),
+            None => slice.len(),
+        };
+        let start = end.saturating_sub(limit);
+        Ok(slice[start..end].to_vec())
     }
 
     async fn range(

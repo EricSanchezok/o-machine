@@ -212,6 +212,7 @@ async fn bot_step_compaction_reinserts_latest_user_anchor_and_handles_expired_bl
         .kernel
         .bots()
         .spawn(
+            &kernel::bot::BotSender::foreground(),
             "migrator".to_owned(),
             "Schema migrator".to_owned(),
             None,
@@ -251,7 +252,7 @@ async fn bot_step_compaction_reinserts_latest_user_anchor_and_handles_expired_bl
     h.kernel
         .bots()
         .talk(
-            &kernel::capability::Caller::Foreground,
+            &kernel::bot::BotSender::foreground(),
             &spawned.id,
             vec![Part::text("Now vacuum database")],
             Priority::Normal,
@@ -349,6 +350,7 @@ async fn context_overflow_heals_via_same_model_emergency_compact_then_falls_back
         .kernel
         .bots()
         .spawn(
+            &kernel::bot::BotSender::foreground(),
             "emerg-compact".to_owned(),
             "Recovery worker".to_owned(),
             None,
@@ -393,6 +395,7 @@ async fn context_overflow_heals_via_same_model_emergency_compact_then_falls_back
         .kernel
         .bots()
         .spawn(
+            &kernel::bot::BotSender::foreground(),
             "emerg-trim".to_owned(),
             "Fallback trim worker".to_owned(),
             None,

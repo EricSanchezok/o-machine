@@ -7,7 +7,7 @@ use std::path::Path;
 use clap::{CommandFactory as _, Parser as _};
 use o_machine_cli::cli::attach::infer_mime_type;
 use o_machine_cli::cli::blob::BlobCommand;
-use o_machine_cli::cli::bot::{BotCommand, BotStatusFilter};
+use o_machine_cli::cli::bot::{BotCommand, BotPriorityArg, BotStatusFilter};
 use o_machine_cli::cli::config::ConfigCommand;
 use o_machine_cli::cli::identity::IdentityCommand;
 use o_machine_cli::cli::machine::MachineCommand;
@@ -266,6 +266,66 @@ fn cli_parser_covers_all_symmetrical_subcommands_and_rejects_conflicts() -> Test
     assert!(cli_dbg.contains("[REDACTED]"));
     assert!(target_dbg.contains("[REDACTED]"));
 
+    // Bot spawn / talk and bidirectional events flags parse cleanly and reject conflicts.
+    let spawn_cli = Cli::try_parse_from([
+        "om",
+        "bot",
+        "spawn",
+        "code-auth",
+        "--role",
+        "Auth refactor specialist",
+        "--instructions",
+        "Keep tests green",
+        "--prompt",
+        "Audit auth module",
+    ])?;
+    assert!(matches!(
+        spawn_cli.command,
+        Command::Bot {
+            command: BotCommand::Spawn(ref a)
+        } if a.name == "code-auth"
+            && a.role == "Auth refactor specialist"
+            && a.instructions.as_deref() == Some("Keep tests green")
+            && a.prompt.as_deref() == Some("Audit auth module")
+    ));
+
+    let talk_cli = Cli::try_parse_from([
+        "om",
+        "bot",
+        "talk",
+        "bot_1",
+        "Check diff",
+        "--priority",
+        "urgent",
+    ])?;
+    assert!(matches!(
+        talk_cli.command,
+        Command::Bot {
+            command: BotCommand::Talk(ref a)
+        } if a.bot_id == "bot_1"
+            && a.prompt.as_deref() == Some("Check diff")
+            && a.priority == BotPriorityArg::Urgent
+    ));
+
+    let ev_before = Cli::try_parse_from([
+        "om",
+        "events",
+        "--timeline",
+        "bot:bot_1",
+        "--before",
+        "42",
+        "--limit",
+        "20",
+    ])?;
+    assert!(matches!(
+        ev_before.command,
+        Command::Events(ref a) if a.timeline == "bot:bot_1" && a.before == Some(42) && a.since.is_none() && a.limit == 20
+    ));
+    assert!(
+        Cli::try_parse_from(["om", "events", "--since", "1", "--before", "10"]).is_err(),
+        "--since and --before must be mutually exclusive"
+    );
+
     // Extension management and external subcommand routing parse cleanly (`om ext ...` + `om <name>`).
     let _ = Cli::try_parse_from(["om", "ext", "list"])?;
     let _ = Cli::try_parse_from(["om", "ext", "inspect", "mcp"])?;
@@ -300,7 +360,7 @@ pass_env = ["HTTPS_PROXY"]
 upcalls = ["capability", "hook", "observe", "control"]
 hook_points = ["before_input"]
 control_namespaces = ["channel-feishu"]
-syscalls = ["storage", "timeline_submit", "timeline_read", "secrets"]
+syscalls = ["storage", "timeline_submit", "timeline_read", "bot_control", "secrets"]
 "#,
     )?;
     manifest.validate()?;
@@ -314,6 +374,7 @@ syscalls = ["storage", "timeline_submit", "timeline_read", "secrets"]
     assert!(card.contains("before_input"));
     assert!(card.contains("timeline_submit"));
     assert!(card.contains("timeline_read"));
+    assert!(card.contains("bot_control"));
     assert!(card.contains("storage"));
     assert!(card.contains("secrets"));
     assert!(card.contains("HTTPS_PROXY"));

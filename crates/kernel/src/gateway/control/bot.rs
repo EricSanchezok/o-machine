@@ -5,17 +5,23 @@
 //! `bot.{roster,get,query,spawn,talk,stop,close}` Control Plane RPC handlers.
 
 use proto::Value;
-use proto::event::{Part, Priority};
+use proto::event::{Part, Priority, Source};
 use serde_json::json;
 
 use super::required_str;
-use crate::bot::BotPool;
-use crate::capability::Caller;
+use crate::bot::{BotPool, BotSender};
 use crate::error::{KernelError, Result};
 use crate::gateway::Gateway;
+use crate::gateway::auth::TokenPolicy;
+use crate::gateway::data::RESERVED_SOURCE_LABEL_KEY;
 use crate::store::BotQuery;
 
-pub(super) async fn dispatch(gw: &Gateway, op: &str, payload: Value) -> Result<Value> {
+pub(super) async fn dispatch(
+    gw: &Gateway,
+    policy: &TokenPolicy,
+    op: &str,
+    payload: Value,
+) -> Result<Value> {
     match op {
         "bot.roster" => Ok(json!({ "bots": gw.bots.roster_snapshot().as_ref() })),
         "bot.get" => {
@@ -24,8 +30,8 @@ pub(super) async fn dispatch(gw: &Gateway, op: &str, payload: Value) -> Result<V
             Ok(json!({ "bot": bot }))
         }
         "bot.query" => handle_query(gw, payload).await,
-        "bot.spawn" => handle_spawn(gw, &payload).await,
-        "bot.talk" => handle_talk(gw, &payload).await,
+        "bot.spawn" => handle_spawn(gw, policy, &payload).await,
+        "bot.talk" => handle_talk(gw, policy, &payload).await,
         "bot.stop" => {
             let id = BotPool::parse_bot_id(required_str(&payload, "bot_id")?)?;
             let stopped = gw.bots.stop(&id).await?;
@@ -55,7 +61,7 @@ async fn handle_query(gw: &Gateway, mut payload: Value) -> Result<Value> {
     Ok(serde_json::to_value(page).unwrap_or_else(|_| json!({})))
 }
 
-async fn handle_spawn(gw: &Gateway, payload: &Value) -> Result<Value> {
+async fn handle_spawn(gw: &Gateway, policy: &TokenPolicy, payload: &Value) -> Result<Value> {
     let name = required_str(payload, "name")?.to_owned();
     let role = required_str(payload, "role")?.to_owned();
     let instructions = payload
@@ -69,14 +75,15 @@ async fn handle_spawn(gw: &Gateway, payload: &Value) -> Result<Value> {
                 .map_err(|e| KernelError::InvalidArgument(format!("invalid 'parts': {e}")))?,
         ),
     };
+    let sender = BotSender::Source(control_source_from_policy(policy));
     let bot = gw
         .bots
-        .spawn(name, role, instructions, initial_parts)
+        .spawn(&sender, name, role, instructions, initial_parts)
         .await?;
     Ok(json!({ "bot": bot }))
 }
 
-async fn handle_talk(gw: &Gateway, payload: &Value) -> Result<Value> {
+async fn handle_talk(gw: &Gateway, policy: &TokenPolicy, payload: &Value) -> Result<Value> {
     let bot_id = BotPool::parse_bot_id(required_str(payload, "bot_id")?)?;
     let parts_val = payload
         .get("parts")
@@ -89,8 +96,23 @@ async fn handle_talk(gw: &Gateway, payload: &Value) -> Result<Value> {
         Some(v) => serde_json::from_value(v.clone())
             .map_err(|e| KernelError::InvalidArgument(format!("invalid 'priority': {e}")))?,
     };
-    gw.bots
-        .talk(&Caller::Foreground, &bot_id, parts, priority)
-        .await?;
+    let sender = BotSender::Source(control_source_from_policy(policy));
+    gw.bots.talk(&sender, &bot_id, parts, priority).await?;
     Ok(json!({ "bot_id": bot_id, "delivered": true }))
+}
+
+fn control_source_from_policy(policy: &TokenPolicy) -> Source {
+    let kind = if policy.extension.is_some() {
+        "extension"
+    } else {
+        "control"
+    };
+    let mut source = Source::new(policy.source_id.clone(), kind);
+    if let Some(label) = &policy.label {
+        source.meta.insert(
+            RESERVED_SOURCE_LABEL_KEY.to_owned(),
+            Value::String(label.clone()),
+        );
+    }
+    source
 }

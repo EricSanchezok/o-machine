@@ -120,7 +120,10 @@ async fn before_input_rewrites_protects_label_and_rejects_on_data_and_timeline_s
 
     // Rewrite applies cleanly while preserving server-owned `label`.
     send_text_frame(&h, &session, "k1", "hello").await?;
-    let events = h.events.tail(Timeline::Channel(sid.as_str()), 4).await?;
+    let events = h
+        .events
+        .list_before(Timeline::Channel(sid.as_str()), None, 4)
+        .await?;
     assert_eq!(events.len(), 1);
     assert_eq!(
         events[0].source.as_ref().and_then(|s| s.meta.get("label")),
@@ -269,7 +272,7 @@ async fn before_and_after_capability_hooks_cover_rewrite_short_circuit_deny_and_
     assert_eq!(invocations.load(Ordering::SeqCst), 1);
 
     // Verify Tape has all 3 paired CapabilityResults AND zero raw secrets leaked into EventStore!
-    let fg_events = h.events.tail(Timeline::Foreground, 16).await?;
+    let fg_events = h.events.list_before(Timeline::Foreground, None, 16).await?;
     let mut results = std::collections::HashMap::new();
     for ev in &fg_events {
         if let EventKind::CapabilityResult {
@@ -1082,7 +1085,7 @@ async fn h7_transactional_takeover_preserves_old_epoch_on_conflict_and_rejects_s
     ));
 
     let _ = step_task.await??;
-    let fg_events = h.events.tail(Timeline::Foreground, 8).await?;
+    let fg_events = h.events.list_before(Timeline::Foreground, None, 8).await?;
     let saw_real_pong = fg_events.iter().any(|ev| {
         matches!(
             &ev.kind,

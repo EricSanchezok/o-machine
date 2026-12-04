@@ -229,6 +229,7 @@ async fn hot_reload_static_slots_and_runtime_config_apply_on_next_turn_without_r
         .kernel
         .bots()
         .spawn(
+            &kernel::bot::BotSender::foreground(),
             "hot-bot".to_owned(),
             "Hot reload checker".to_owned(),
             None,

@@ -370,6 +370,7 @@ async fn max_duration_enforces_during_heartbeating_tool_and_aborted_step_records
         .kernel
         .bots()
         .spawn(
+            &kernel::bot::BotSender::foreground(),
             "budget-bot".to_owned(),
             "Duration test".to_owned(),
             None,
@@ -415,6 +416,7 @@ async fn max_duration_enforces_during_heartbeating_tool_and_aborted_step_records
         .kernel
         .bots()
         .spawn(
+            &kernel::bot::BotSender::foreground(),
             "stop-usage".to_owned(),
             "Stop usage test".to_owned(),
             None,
@@ -464,6 +466,7 @@ async fn late_arrivals_preserve_messages_and_enforce_token_budget() -> TestResul
         .kernel
         .bots()
         .spawn(
+            &kernel::bot::BotSender::foreground(),
             "late-ok".to_owned(),
             "Late arrival ok".to_owned(),
             None,
@@ -474,7 +477,7 @@ async fn late_arrivals_preserve_messages_and_enforce_token_budget() -> TestResul
     h.kernel
         .bots()
         .talk(
-            &kernel::capability::Caller::Foreground,
+            &kernel::bot::BotSender::foreground(),
             &bot.id,
             vec![Part::text("Follow-up task")],
             Priority::Normal,
@@ -513,6 +516,7 @@ async fn late_arrivals_over_token_budget_preserve_mail_before_guardrail_halt() -
         .kernel
         .bots()
         .spawn(
+            &kernel::bot::BotSender::foreground(),
             "late-breach".to_owned(),
             "Late arrival breach".to_owned(),
             None,
@@ -523,7 +527,7 @@ async fn late_arrivals_over_token_budget_preserve_mail_before_guardrail_halt() -
     h2.kernel
         .bots()
         .talk(
-            &kernel::capability::Caller::Foreground,
+            &kernel::bot::BotSender::foreground(),
             &bot2.id,
             vec![Part::text("Late follow-up preserved")],
             Priority::Normal,

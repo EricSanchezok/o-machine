@@ -10,6 +10,7 @@ use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use kernel::gateway::{Gateway, TokenPolicy};
+use kernel::observe::ObserveRecv;
 use kernel::oracle::Oracle;
 use kernel::runtime::{Envelope, PriorityInbox};
 use kernel::store::{
@@ -17,9 +18,10 @@ use kernel::store::{
 };
 use kernel::telemetry::Telemetry;
 use kernel::{Clock, Kernel, KernelDeps, KernelError, ManualClock, StoreErrorKind};
-use proto::SourceId;
-use proto::event::{Event, EventStream, Part, Priority, Source};
+use proto::event::{Event, EventKind, EventStream, Part, Priority, Source};
+use proto::observe::{ObserveEvent, ObserveFilter, ObserveTopic};
 use proto::wire::{ControlRequest, DataClientFrame, DataServerFrame, StreamFrame};
+use proto::{Actor, BotId, ExtensionId, ExtensionPermissions, SourceId, SyscallScope};
 use serde_json::json;
 
 use crate::TestResult;
@@ -372,8 +374,13 @@ impl EventStore for SaturateOnceEventStore {
         self.inner.list_since(timeline, since_id, limit).await
     }
 
-    async fn tail(&self, timeline: Timeline<'_>, limit: usize) -> kernel::Result<Vec<Event>> {
-        self.inner.tail(timeline, limit).await
+    async fn list_before(
+        &self,
+        timeline: Timeline<'_>,
+        before_id: Option<u64>,
+        limit: usize,
+    ) -> kernel::Result<Vec<Event>> {
+        self.inner.list_before(timeline, before_id, limit).await
     }
 
     async fn range(
@@ -595,8 +602,13 @@ impl EventStore for FailForegroundAppendStore {
         self.inner.list_since(timeline, since_id, limit).await
     }
 
-    async fn tail(&self, timeline: Timeline<'_>, limit: usize) -> kernel::Result<Vec<Event>> {
-        self.inner.tail(timeline, limit).await
+    async fn list_before(
+        &self,
+        timeline: Timeline<'_>,
+        before_id: Option<u64>,
+        limit: usize,
+    ) -> kernel::Result<Vec<Event>> {
+        self.inner.list_before(timeline, before_id, limit).await
     }
 
     async fn range(
@@ -980,4 +992,284 @@ async fn control_namespace_routes_enforces_reserved_and_drops_cleanly() -> TestR
         "capabilities must drop without Arc cycles"
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn event_list_supports_bidirectional_pagination_and_rejects_ambiguous_cursors() -> TestResult
+{
+    let h = TestHarness::new();
+    let admin_sid = SourceId::new("ctl:pager")?;
+    h.kernel
+        .gateway()
+        .set_memory_token("tok-pager", TokenPolicy::control_only(admin_sid))?;
+
+    let mut ids = Vec::new();
+    for i in 1..=5_u32 {
+        let ev = h
+            .events
+            .append(NewEvent::foreground(
+                None,
+                EventKind::User {
+                    parts: vec![Part::text(format!("m-{i}"))],
+                },
+                false,
+            ))
+            .await?
+            .into_event();
+        ids.push(ev.id);
+    }
+
+    // Omitting both `since_id` and `before_id` returns the latest `limit` events in ascending order.
+    let latest = ctl(
+        &h,
+        "tok-pager",
+        "event.list",
+        json!({ "timeline": "foreground", "limit": 2 }),
+    )
+    .await;
+    assert!(latest.ok);
+    assert_eq!(latest.payload["has_more"], json!(true));
+    let latest_events: Vec<Event> = serde_json::from_value(latest.payload["events"].clone())?;
+    assert_eq!(
+        latest_events.iter().map(|e| e.id).collect::<Vec<_>>(),
+        vec![ids[3], ids[4]]
+    );
+
+    // Scrolling up via `before_id` returns the next older page in ascending order.
+    let older = ctl(
+        &h,
+        "tok-pager",
+        "event.list",
+        json!({ "timeline": "foreground", "before_id": ids[3], "limit": 2 }),
+    )
+    .await;
+    assert!(older.ok);
+    assert_eq!(older.payload["has_more"], json!(true));
+    let older_events: Vec<Event> = serde_json::from_value(older.payload["events"].clone())?;
+    assert_eq!(
+        older_events.iter().map(|e| e.id).collect::<Vec<_>>(),
+        vec![ids[1], ids[2]]
+    );
+
+    // Final backward page has `has_more == false`.
+    let oldest = ctl(
+        &h,
+        "tok-pager",
+        "event.list",
+        json!({ "timeline": "foreground", "before_id": ids[1], "limit": 2 }),
+    )
+    .await;
+    assert!(oldest.ok);
+    assert_eq!(oldest.payload["has_more"], json!(false));
+    let oldest_events: Vec<Event> = serde_json::from_value(oldest.payload["events"].clone())?;
+    assert_eq!(
+        oldest_events.iter().map(|e| e.id).collect::<Vec<_>>(),
+        vec![ids[0]]
+    );
+
+    // Forward `since_id` pagination returns ascending events strictly after `since_id`.
+    let fwd = ctl(
+        &h,
+        "tok-pager",
+        "event.list",
+        json!({ "timeline": "foreground", "since_id": ids[1], "limit": 2 }),
+    )
+    .await;
+    assert!(fwd.ok);
+    assert_eq!(fwd.payload["has_more"], json!(true));
+    let fwd_events: Vec<Event> = serde_json::from_value(fwd.payload["events"].clone())?;
+    assert_eq!(
+        fwd_events.iter().map(|e| e.id).collect::<Vec<_>>(),
+        vec![ids[2], ids[3]]
+    );
+
+    // Specifying both `since_id` and `before_id` is rejected outright.
+    let both = ctl(
+        &h,
+        "tok-pager",
+        "event.list",
+        json!({ "timeline": "foreground", "since_id": 1, "before_id": 5 }),
+    )
+    .await;
+    assert!(!both.ok);
+    assert_eq!(both.payload["code"], "invalid_argument");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_control_enforces_source_attribution_syscall_scope_and_isolated_live_streams()
+-> TestResult {
+    let h = TestHarness::new();
+    let gw = h.kernel.gateway();
+    let op_sid = SourceId::new("ctl:desk")?;
+    gw.set_memory_token(
+        "tok-op",
+        TokenPolicy::control_only(op_sid).with_label("Desktop Console"),
+    )?;
+    let (data_session, mut data_rx) = h.connect_channel("cli:main", "cli", "tok-data")?;
+
+    // Extension without `SyscallScope::BotControl` is blocked from all bot write RPCs.
+    let readonly_id = ExtensionId::new("ro-ext")?;
+    let mut ro_perms = ExtensionPermissions::minimal(readonly_id);
+    ro_perms.syscalls.insert(SyscallScope::TimelineRead);
+    gw.set_memory_token("tok-ro", TokenPolicy::extension(ro_perms))?;
+    let denied = ctl(
+        &h,
+        "tok-ro",
+        "bot.spawn",
+        json!({ "name": "nope", "role": "denied" }),
+    )
+    .await;
+    assert!(!denied.ok && denied.payload["code"] == "unauthorized");
+
+    // Extension WITH `SyscallScope::BotControl` can spawn/talk/stop/close with authentic extension attribution.
+    let orch_id = ExtensionId::new("orch")?;
+    let mut orch_perms = ExtensionPermissions::minimal(orch_id);
+    orch_perms.syscalls.insert(SyscallScope::BotControl);
+    gw.set_memory_token("tok-orch", TokenPolicy::extension(orch_perms))?;
+
+    let op_bot_id = ctl_spawn_bot(&h, "tok-op", "coder-a", "Auth specialist").await?;
+    let ext_bot_id = ctl_spawn_bot(&h, "tok-orch", "coder-b", "Docs specialist").await?;
+
+    let mut sub_op = h.kernel.observe().subscribe(
+        ObserveFilter::topics([ObserveTopic::Stream, ObserveTopic::Turns])
+            .with_bot_ids([op_bot_id.clone()]),
+    );
+    h.oracle.push_step(
+        "bot",
+        ScriptedStep::Immediate {
+            text_chunks: vec!["chunk-1 ".to_owned(), "chunk-2".to_owned()],
+            turn: text_turn("chunk-1 chunk-2"),
+            input_tokens: 120,
+            output_tokens: 24,
+        },
+    );
+    assert!(
+        ctl(
+            &h,
+            "tok-op",
+            "bot.talk",
+            json!({ "bot_id": op_bot_id, "parts": [{ "type": "text", "text": "fix auth" }] }),
+        )
+        .await
+        .ok
+    );
+    h.wait_until_bots_idle().await;
+
+    h.oracle
+        .push_step("bot", ScriptedStep::turn(text_turn("bot-b-reply")));
+    assert!(
+        ctl(
+            &h,
+            "tok-orch",
+            "bot.talk",
+            json!({ "bot_id": ext_bot_id, "parts": [{ "type": "text", "text": "update docs" }] }),
+        )
+        .await
+        .ok
+    );
+    h.wait_until_bots_idle().await;
+
+    assert_bot_attribution_and_stream_isolation(
+        &h,
+        &op_bot_id,
+        &ext_bot_id,
+        &mut sub_op,
+        &mut data_rx,
+    )
+    .await?;
+    assert!(
+        ctl(&h, "tok-orch", "bot.close", json!({ "bot_id": ext_bot_id }))
+            .await
+            .ok
+    );
+    data_session.disconnect();
+    Ok(())
+}
+
+async fn assert_bot_attribution_and_stream_isolation(
+    h: &TestHarness,
+    op_bot_id: &BotId,
+    ext_bot_id: &BotId,
+    sub_op: &mut kernel::observe::ObserveSubscription,
+    data_rx: &mut tokio::sync::mpsc::Receiver<DataServerFrame>,
+) -> TestResult {
+    // Verify authentic Source headers on both bot timelines (never forged `[from: foreground]`).
+    let op_events = h
+        .events
+        .list_since(Timeline::Bot(op_bot_id.as_str()), 0, 10)
+        .await?;
+    let EventKind::User { parts: op_parts } = &op_events[0].kind else {
+        return Err("expected User event on op_bot".into());
+    };
+    let op_text = op_parts[0].as_text().unwrap_or("");
+    assert!(op_text.starts_with("[source: ctl:desk (control, \"Desktop Console\")]"));
+
+    let ext_events = h
+        .events
+        .list_since(Timeline::Bot(ext_bot_id.as_str()), 0, 10)
+        .await?;
+    let EventKind::User { parts: ext_parts } = &ext_events[0].kind else {
+        return Err("expected User event on ext_bot".into());
+    };
+    let ext_text = ext_parts[0].as_text().unwrap_or("");
+    assert!(ext_text.starts_with("[source: ext:orch (extension)]"));
+
+    // Drain filtered Observe subscription for op_bot: sees op_bot chunks + End + TurnFinished (matching non-zero turn_id) and ZERO ext_bot events.
+    let mut streamed_text = String::new();
+    let mut stream_end_turn = None;
+    let mut finished_turn = None;
+    while let Some(ObserveRecv::Event(ev)) = sub_op.try_recv() {
+        assert_eq!(ev.bot_id(), Some(op_bot_id.as_str()));
+        match ev {
+            ObserveEvent::Stream {
+                actor: Actor::Bot { id, .. },
+                turn_id,
+                frame,
+            } => {
+                assert_eq!(id, *op_bot_id);
+                assert!(turn_id >= 1);
+                match frame {
+                    StreamFrame::Text { text } => streamed_text.push_str(&text),
+                    StreamFrame::End { event_id } => {
+                        assert!(event_id.is_some());
+                        stream_end_turn = Some(turn_id);
+                    }
+                    _ => {}
+                }
+            }
+            ObserveEvent::TurnFinished {
+                actor: Actor::Bot { id, .. },
+                turn_id,
+                aborted,
+                ..
+            } => {
+                assert_eq!(id, *op_bot_id);
+                assert!(!aborted);
+                finished_turn = Some(turn_id);
+            }
+            other => return Err(format!("unexpected filtered observe event: {other:?}").into()),
+        }
+    }
+    assert_eq!(streamed_text, "chunk-1 chunk-2");
+    assert!(stream_end_turn.is_some());
+    assert_eq!(stream_end_turn, finished_turn);
+
+    // DataPlane stays 100% pure Foreground: zero Bot stream frames leaked onto DataSession.
+    assert!(drain_channel(data_rx).is_empty());
+    Ok(())
+}
+
+async fn ctl_spawn_bot(
+    h: &TestHarness,
+    token: &str,
+    name: &str,
+    role: &str,
+) -> Result<BotId, Box<dyn std::error::Error>> {
+    let resp = ctl(h, token, "bot.spawn", json!({ "name": name, "role": role })).await;
+    assert!(resp.ok, "bot.spawn failed for '{name}': {}", resp.payload);
+    let raw_id = resp.payload["bot"]["id"]
+        .as_str()
+        .ok_or("missing spawned bot id")?;
+    Ok(BotId::new(raw_id)?)
 }

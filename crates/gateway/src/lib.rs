@@ -34,12 +34,12 @@ pub use server::{GatewayServer, ServerConfig};
 
 #[cfg(feature = "client")]
 pub use client::{
-    BlobSweepReport, BlobUploadReceipt, BlobsApi, BotsApi, CapabilitySnapshot, ClientConfig,
-    ConfigApi, CreatePairingRequest, CreatedPairingTicket, DataConnection, DataEvent,
-    ExtensionConnection, ExtensionEvent, ExtensionSender, ExtensionsApi, HealthStatus, IdentityApi,
-    InferenceApi, InferenceGenerateRequest, InferenceGenerateResult, OMachineClient, PairOptions,
-    PairedClient, PairingApi, ReconnectPolicy, ResilientDataConnection,
-    ResilientExtensionConnection, RuntimeApi, SecretsApi, SlotsApi, StateApi, StateEntry,
-    StateScanPage, StatusSnapshot, TelemetryApi, TimelineApi, TimelineSubmitReceipt,
-    TimelineSubmitRequest, TokensApi,
+    BlobSweepReport, BlobUploadReceipt, BlobsApi, BotSpawnRequest, BotTalkRequest, BotsApi,
+    CapabilitySnapshot, ClientConfig, ConfigApi, CreatePairingRequest, CreatedPairingTicket,
+    DataConnection, DataEvent, EventPage, ExtensionConnection, ExtensionEvent, ExtensionSender,
+    ExtensionsApi, HealthStatus, IdentityApi, InferenceApi, InferenceGenerateRequest,
+    InferenceGenerateResult, OMachineClient, PairOptions, PairedClient, PairingApi,
+    ReconnectPolicy, ResilientDataConnection, ResilientExtensionConnection, RuntimeApi, SecretsApi,
+    SlotsApi, StateApi, StateEntry, StateScanPage, StatusSnapshot, TelemetryApi, TimelineApi,
+    TimelineSubmitReceipt, TimelineSubmitRequest, TokensApi,
 };

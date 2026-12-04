@@ -25,13 +25,14 @@ pub use proto;
 pub use gateway::protocol::normalize_endpoint_url;
 #[cfg(feature = "client")]
 pub use gateway::{
-    BlobSweepReport, BlobUploadReceipt, BlobsApi, BotsApi, CancelToken, CapabilitySnapshot,
-    ClientConfig, CodecKind, ConfigApi, CreatePairingRequest, CreatedPairingTicket, DataConnection,
-    DataEvent, ExtensionsApi, GatewayError, HealthStatus, IdentityApi, InferenceApi,
-    InferenceGenerateRequest, InferenceGenerateResult, OMachineClient, PairOptions, PairedClient,
-    PairingApi, ReconnectPolicy, ResilientDataConnection, Result, RuntimeApi, SecretsApi, SlotsApi,
-    StateApi, StateEntry, StateScanPage, StatusSnapshot, TelemetryApi, TimelineApi,
-    TimelineSubmitReceipt, TimelineSubmitRequest, TokensApi,
+    BlobSweepReport, BlobUploadReceipt, BlobsApi, BotSpawnRequest, BotTalkRequest, BotsApi,
+    CancelToken, CapabilitySnapshot, ClientConfig, CodecKind, ConfigApi, CreatePairingRequest,
+    CreatedPairingTicket, DataConnection, DataEvent, EventPage, ExtensionsApi, GatewayError,
+    HealthStatus, IdentityApi, InferenceApi, InferenceGenerateRequest, InferenceGenerateResult,
+    OMachineClient, PairOptions, PairedClient, PairingApi, ReconnectPolicy,
+    ResilientDataConnection, Result, RuntimeApi, SecretsApi, SlotsApi, StateApi, StateEntry,
+    StateScanPage, StatusSnapshot, TelemetryApi, TimelineApi, TimelineSubmitReceipt,
+    TimelineSubmitRequest, TokensApi,
 };
 
 #[cfg(feature = "ext")]

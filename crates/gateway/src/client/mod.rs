@@ -29,11 +29,12 @@ use crate::protocol::{HEADER_MACHINE_ID, PATH_CONTROL, PATH_HEALTHZ};
 use endpoints::EndpointPool;
 
 pub use api::{
-    BlobSweepReport, BlobsApi, BotsApi, CapabilitySnapshot, ConfigApi, CreatePairingRequest,
-    CreatedPairingTicket, ExtensionsApi, IdentityApi, InferenceApi, InferenceGenerateRequest,
-    InferenceGenerateResult, PairOptions, PairedClient, PairingApi, RuntimeApi, SecretsApi,
-    SlotsApi, StateApi, StateEntry, StateScanPage, StatusSnapshot, TelemetryApi, TimelineApi,
-    TimelineSubmitReceipt, TimelineSubmitRequest, TokensApi,
+    BlobSweepReport, BlobsApi, BotSpawnRequest, BotTalkRequest, BotsApi, CapabilitySnapshot,
+    ConfigApi, CreatePairingRequest, CreatedPairingTicket, EventPage, ExtensionsApi, IdentityApi,
+    InferenceApi, InferenceGenerateRequest, InferenceGenerateResult, PairOptions, PairedClient,
+    PairingApi, RuntimeApi, SecretsApi, SlotsApi, StateApi, StateEntry, StateScanPage,
+    StatusSnapshot, TelemetryApi, TimelineApi, TimelineSubmitReceipt, TimelineSubmitRequest,
+    TokensApi,
 };
 pub use data::{DataConnection, DataEvent, ResilientDataConnection};
 pub use extension::{

@@ -9,6 +9,7 @@
 
 use std::sync::Arc;
 
+use kernel::bot::BotSender;
 use kernel::capability::{Caller, CapabilityGroupMeta};
 use kernel::store::{
     BlobStore, BotAnchor, BotQuery, BotRecord, BotStatus, BotStore, EventStore, Timeline,
@@ -144,22 +145,31 @@ async fn spawn_talk_explicit_report_and_send_keep_three_timelines_disjoint() -> 
     Ok(())
 }
 
+async fn spawn_idle_bot(
+    h: &TestHarness,
+    name: &str,
+    role: &str,
+) -> Result<BotRecord, Box<dyn std::error::Error>> {
+    Ok(h.kernel
+        .bots()
+        .spawn(
+            &BotSender::foreground(),
+            name.to_owned(),
+            role.to_owned(),
+            None,
+            None,
+        )
+        .await?)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mid_flight_talk_uses_user_role_peer_talk_avoids_echo_and_enforces_hops() -> TestResult {
     let mut cfg = TestHarness::default_config();
     cfg.bot.max_bot_hops = 2;
     let h = TestHarness::with_config(cfg);
 
-    let bot_a = h
-        .kernel
-        .bots()
-        .spawn("bot-a".to_owned(), "Planner".to_owned(), None, None)
-        .await?;
-    let bot_b = h
-        .kernel
-        .bots()
-        .spawn("bot-b".to_owned(), "Reviewer".to_owned(), None, None)
-        .await?;
+    let bot_a = spawn_idle_bot(&h, "bot-a", "Planner").await?;
+    let bot_b = spawn_idle_bot(&h, "bot-b", "Reviewer").await?;
 
     // Gate Bot A's first step so we can inject a mid-flight Normal `talk` from Foreground.
     let step1_started = Arc::new(Notify::new());
@@ -191,7 +201,7 @@ async fn mid_flight_talk_uses_user_role_peer_talk_avoids_echo_and_enforces_hops(
     h.kernel
         .bots()
         .talk(
-            &Caller::Foreground,
+            &BotSender::foreground(),
             &bot_a.id,
             vec![Part::text("start planning")],
             Priority::Normal,
@@ -201,7 +211,7 @@ async fn mid_flight_talk_uses_user_role_peer_talk_avoids_echo_and_enforces_hops(
     h.kernel
         .bots()
         .talk(
-            &Caller::Foreground,
+            &BotSender::foreground(),
             &bot_a.id,
             vec![Part::text("include security section")],
             Priority::Normal,
@@ -243,11 +253,11 @@ async fn mid_flight_talk_uses_user_role_peer_talk_avoids_echo_and_enforces_hops(
         .kernel
         .bots()
         .talk(
-            &Caller::Bot {
+            &BotSender::Agent(Caller::Bot {
                 id: bot_a.id.clone(),
                 name: "bot-a".to_owned(),
                 hop: 2,
-            },
+            }),
             &bot_b.id,
             vec![Part::text("loop")],
             Priority::Normal,
@@ -267,6 +277,7 @@ async fn roster_prioritizes_running_soft_closes_archived_bots_and_recovers_crash
         .kernel
         .bots()
         .spawn(
+            &BotSender::foreground(),
             "older-idle".to_owned(),
             "Archive helper".to_owned(),
             None,
@@ -306,7 +317,7 @@ async fn roster_prioritizes_running_soft_closes_archived_bots_and_recovers_crash
         .kernel
         .bots()
         .talk(
-            &Caller::Foreground,
+            &BotSender::foreground(),
             &idle_bot.id,
             vec![Part::text("wake")],
             Priority::Normal,
@@ -349,7 +360,7 @@ async fn talk_and_read_bot(
     h.kernel
         .bots()
         .talk(
-            &Caller::Foreground,
+            &BotSender::foreground(),
             bot_id,
             vec![Part::text(message)],
             Priority::Normal,
@@ -383,6 +394,7 @@ async fn long_bot_response_distills_status_note_via_utility_model_and_falls_back
         .kernel
         .bots()
         .spawn(
+            &BotSender::foreground(),
             "auditor".to_owned(),
             "Code auditor".to_owned(),
             None,
@@ -565,6 +577,7 @@ async fn utility_model_defaults_to_default_model_when_unconfigured() -> TestResu
         .kernel
         .bots()
         .spawn(
+            &BotSender::foreground(),
             "fallback-bot".to_owned(),
             "Fallback test".to_owned(),
             None,
@@ -619,6 +632,7 @@ async fn talk_arriving_during_finalize_status_note_restarts_and_executes_instead
         .kernel
         .bots()
         .spawn(
+            &BotSender::foreground(),
             "restart-bot".to_owned(),
             "Finalize race verifier".to_owned(),
             None,
@@ -631,7 +645,7 @@ async fn talk_arriving_during_finalize_status_note_restarts_and_executes_instead
     h.kernel
         .bots()
         .talk(
-            &Caller::Foreground,
+            &BotSender::foreground(),
             &worker.id,
             vec![Part::text("Run 2 follow-up task")],
             Priority::Normal,
@@ -689,6 +703,7 @@ async fn talk_arriving_after_stop_mints_fresh_turn_abort_and_executes() -> TestR
         .kernel
         .bots()
         .spawn(
+            &BotSender::foreground(),
             "stop-restart-bot".to_owned(),
             "Stop race verifier".to_owned(),
             None,
@@ -704,7 +719,7 @@ async fn talk_arriving_after_stop_mints_fresh_turn_abort_and_executes() -> TestR
     h.kernel
         .bots()
         .talk(
-            &Caller::Foreground,
+            &BotSender::foreground(),
             &worker.id,
             vec![Part::text("Fresh task after stop")],
             Priority::Normal,
@@ -749,6 +764,7 @@ async fn stop_while_queued_on_semaphore_persists_envelope_and_stays_cancelled() 
         .kernel
         .bots()
         .spawn(
+            &BotSender::foreground(),
             "occupier".to_owned(),
             "Holds sole semaphore permit".to_owned(),
             None,
@@ -761,6 +777,7 @@ async fn stop_while_queued_on_semaphore_persists_envelope_and_stays_cancelled() 
         .kernel
         .bots()
         .spawn(
+            &BotSender::foreground(),
             "queued-bot".to_owned(),
             "Queued behind permit".to_owned(),
             None,
@@ -891,6 +908,7 @@ async fn multimodal_talk_and_spawn_propagate_blobs_and_pin_on_foreground_report(
         .kernel
         .bots()
         .spawn(
+            &BotSender::foreground(),
             "blank".to_owned(),
             "Validator".to_owned(),
             None,
@@ -911,7 +929,7 @@ async fn multimodal_talk_and_spawn_propagate_blobs_and_pin_on_foreground_report(
         .kernel
         .bots()
         .talk(
-            &Caller::Foreground,
+            &BotSender::foreground(),
             &spawned_id,
             vec![Part::text("  ")],
             Priority::Normal,
@@ -1059,7 +1077,13 @@ async fn bot_pool_activation_failure_cleans_active_map_and_allows_retry() -> Tes
 
     let bot = kernel
         .bots()
-        .spawn("flaky-act".to_owned(), "Tester".to_owned(), None, None)
+        .spawn(
+            &BotSender::foreground(),
+            "flaky-act".to_owned(),
+            "Tester".to_owned(),
+            None,
+            None,
+        )
         .await?;
 
     // First `talk` fails mid-activation on `bots.update_status(Running)`.
@@ -1067,7 +1091,7 @@ async fn bot_pool_activation_failure_cleans_active_map_and_allows_retry() -> Tes
     let err = kernel
         .bots()
         .talk(
-            &Caller::Foreground,
+            &BotSender::foreground(),
             &bot.id,
             vec![Part::text("first attempt")],
             Priority::Normal,
@@ -1086,7 +1110,7 @@ async fn bot_pool_activation_failure_cleans_active_map_and_allows_retry() -> Tes
     kernel
         .bots()
         .talk(
-            &Caller::Foreground,
+            &BotSender::foreground(),
             &bot.id,
             vec![Part::text("retry attempt")],
             Priority::Normal,

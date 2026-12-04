@@ -120,14 +120,11 @@ async fn verify_isolation_and_queries(
             .is_empty()
     );
 
-    // Cursor pagination (`list_since`), `tail`, inclusive `range`, and zero-limit / inverted bounds.
+    // Cursor pagination (`list_since`), backward pagination (`list_before`), inclusive `range`,
+    // and zero-limit / inverted / boundary cases.
     let after_1 = store.list_since(Timeline::Foreground, 1, 1).await?;
     assert_eq!(after_1.iter().map(|ev| ev.id).collect::<Vec<_>>(), vec![4]);
-    let fg_tail = store.tail(Timeline::Foreground, 2).await?;
-    assert_eq!(
-        fg_tail.iter().map(|ev| ev.id).collect::<Vec<_>>(),
-        vec![4, 5]
-    );
+    verify_list_before_boundaries(store).await?;
     let fg_range = store.range(Timeline::Foreground, 1, 4, 10).await?;
     assert_eq!(
         fg_range.iter().map(|ev| ev.id).collect::<Vec<_>>(),
@@ -139,7 +136,6 @@ async fn verify_isolation_and_queries(
             .await?
             .is_empty()
     );
-    assert!(store.tail(Timeline::Foreground, 0).await?.is_empty());
     assert!(
         store
             .range(Timeline::Foreground, 5, 1, 10)
@@ -147,6 +143,52 @@ async fn verify_isolation_and_queries(
             .is_empty()
     );
     assert!(store.range(Timeline::Foreground, 1, 5, 0).await?.is_empty());
+    Ok(())
+}
+
+async fn verify_list_before_boundaries(store: &Arc<dyn EventStore>) -> TestResult {
+    let fg_latest = store.list_before(Timeline::Foreground, None, 2).await?;
+    assert_eq!(
+        fg_latest.iter().map(|ev| ev.id).collect::<Vec<_>>(),
+        vec![4, 5]
+    );
+    let fg_before_5 = store.list_before(Timeline::Foreground, Some(5), 2).await?;
+    assert_eq!(
+        fg_before_5.iter().map(|ev| ev.id).collect::<Vec<_>>(),
+        vec![1, 4]
+    );
+    let fg_before_4 = store.list_before(Timeline::Foreground, Some(4), 2).await?;
+    assert_eq!(
+        fg_before_4.iter().map(|ev| ev.id).collect::<Vec<_>>(),
+        vec![1]
+    );
+    assert!(
+        store
+            .list_before(Timeline::Foreground, Some(1), 2)
+            .await?
+            .is_empty()
+    );
+    assert!(
+        store
+            .list_before(Timeline::Foreground, Some(0), 2)
+            .await?
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .list_before(Timeline::Foreground, Some(u64::MAX), 2)
+            .await?
+            .iter()
+            .map(|ev| ev.id)
+            .collect::<Vec<_>>(),
+        vec![4, 5]
+    );
+    assert!(
+        store
+            .list_before(Timeline::Foreground, None, 0)
+            .await?
+            .is_empty()
+    );
     Ok(())
 }
 

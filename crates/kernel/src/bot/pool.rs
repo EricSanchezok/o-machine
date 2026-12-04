@@ -11,8 +11,10 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
 use proto::Actor;
+use proto::capability::CapabilityCall;
 use proto::event::{Event, EventKind, Part, Priority, Source};
 use proto::observe::ObserveEvent;
+use proto::wire::StreamFrame;
 use proto::{BotId, SourceId};
 use serde_json::json;
 use tokio::sync::Semaphore;
@@ -29,7 +31,7 @@ use crate::observe::ObserveBus;
 use crate::oracle::{Context, GenerateRequest, InferCaller, InferDelta, ModelSpec, Oracle};
 use crate::runtime::{
     Envelope, LiveConfig, LiveConfigSnapshot, PriorityInbox, TurnDeps, TurnHost, TurnOutcome,
-    prepend_attribution, run_turn, validate_non_empty_parts,
+    format_source_header, prepend_attribution, run_turn, validate_non_empty_parts,
 };
 use crate::store::{
     BlobStore, BotAnchor, BotPage, BotQuery, BotRecord, BotStatus, BotStore, BotSummary,
@@ -100,6 +102,24 @@ pub(crate) struct BotPoolInit {
     pub(crate) shutdown: CancelToken,
 }
 
+/// Authenticated origin of a [`BotPool::spawn`] (initial task) or [`BotPool::talk`] message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BotSender {
+    /// Internal agent caller (`Foreground` or peer `Bot` carrying relay `hop`).
+    Agent(Caller),
+    /// Authenticated external Control Plane caller (operator console or `bot_control` extension).
+    Source(Source),
+}
+
+impl BotSender {
+    /// Convenience constructor for [`Caller::Foreground`].
+    #[inline]
+    #[must_use]
+    pub const fn foreground() -> Self {
+        Self::Agent(Caller::Foreground)
+    }
+}
+
 struct ActiveBotHandle {
     inbox: Arc<PriorityInbox>,
     close_cancel: CancelToken,
@@ -128,6 +148,7 @@ pub struct BotPool {
     roster_cache: RwLock<Arc<[BotSummary]>>,
     tasks: Mutex<JoinSet<()>>,
     next_id_seq: AtomicU64,
+    next_turn_seq: AtomicU64,
 }
 
 impl std::fmt::Debug for BotPool {
@@ -162,6 +183,7 @@ impl BotPool {
             roster_cache: RwLock::new(Arc::from([])),
             tasks: Mutex::new(JoinSet::new()),
             next_id_seq: AtomicU64::new(1),
+            next_turn_seq: AtomicU64::new(1),
         }
     }
 
@@ -206,9 +228,11 @@ impl BotPool {
         self.bots.query(query).await
     }
 
-    /// Creates a new specialist `Bot` in `BotStore` and optionally delivers `initial_parts`.
+    /// Creates a new specialist `Bot` in `BotStore` and optionally delivers `initial_parts`
+    /// attributed to `sender`.
     pub async fn spawn(
         self: &Arc<Self>,
+        sender: &BotSender,
         name: String,
         role: String,
         instructions: Option<String>,
@@ -254,8 +278,7 @@ impl BotPool {
         tracing::info!(bot_id = %id, name = %record.name, "bot spawned");
 
         if let Some(parts) = initial_parts {
-            self.talk(&Caller::Foreground, &id, parts, Priority::Normal)
-                .await?;
+            self.talk(sender, &id, parts, Priority::Normal).await?;
             return self
                 .bots
                 .get(&id)
@@ -265,11 +288,11 @@ impl BotPool {
         Ok(record)
     }
 
-    /// Delivers multimodal `talk` `parts` (`0ms` non-blocking) to `bot_id`, waking it if `Idle` or
-    /// queueing into its live `PriorityInbox` if `Running`.
+    /// Delivers multimodal `talk` `parts` (`0ms` non-blocking) attributed to `sender` to `bot_id`,
+    /// waking it if `Idle` or queueing into its live `PriorityInbox` if `Running`.
     pub async fn talk(
         self: &Arc<Self>,
-        caller: &Caller,
+        sender: &BotSender,
         bot_id: &BotId,
         parts: Vec<Part>,
         priority: Priority,
@@ -279,7 +302,7 @@ impl BotPool {
         }
         validate_non_empty_parts(&parts)?;
 
-        let (sender_header, sender_source, next_hop) = self.validate_sender(caller, bot_id)?;
+        let (sender_header, sender_source, next_hop) = self.validate_sender(sender, bot_id)?;
         let envelope = Envelope {
             source: Some(sender_source),
             parts: prepend_attribution(&sender_header, parts),
@@ -321,13 +344,17 @@ impl BotPool {
         Ok(())
     }
 
-    fn validate_sender(&self, caller: &Caller, target_bot: &BotId) -> Result<(String, Source, u8)> {
-        match caller {
-            Caller::Foreground => {
+    fn validate_sender(
+        &self,
+        sender: &BotSender,
+        target_bot: &BotId,
+    ) -> Result<(String, Source, u8)> {
+        match sender {
+            BotSender::Agent(Caller::Foreground) => {
                 let src = Source::new(SourceId::new("foreground")?, "foreground");
                 Ok(("[from: foreground]".to_owned(), src, 0))
             }
-            Caller::Bot { id, name, hop } => {
+            BotSender::Agent(Caller::Bot { id, name, hop }) => {
                 if id == target_bot {
                     return Err(KernelError::InvalidArgument(format!(
                         "bot '{id}' cannot talk to itself"
@@ -342,6 +369,7 @@ impl BotPool {
                 src.meta.insert("bot_name".to_owned(), json!(name));
                 Ok((format!("[from: bot:{id} ({name})]"), src, next_hop))
             }
+            BotSender::Source(source) => Ok((format_source_header(source), source.clone(), 0)),
         }
     }
 
@@ -577,11 +605,12 @@ impl BotPool {
     ) {
         let mut worker_guard = ActiveBotGuard::new(Arc::clone(&self), bot_id.clone());
         loop {
+            let turn_id = self.next_turn_seq.fetch_add(1, Ordering::Relaxed);
             let exec_res = self
-                .execute_single_bot_run(&bot_id, &inbox, &turn_abort, &closing)
+                .execute_single_bot_run(&bot_id, &inbox, turn_id, &turn_abort, &closing)
                 .await;
 
-            self.finalize_bot_run(&bot_id, &close_cancel, &closing, exec_res)
+            self.finalize_bot_run(&bot_id, turn_id, &close_cancel, &closing, exec_res)
                 .await;
 
             // Atomically either restart on a freshly minted `turn_abort` when new `talk` mail
@@ -655,6 +684,7 @@ impl BotPool {
         &self,
         bot_id: &BotId,
         inbox: &PriorityInbox,
+        turn_id: u64,
         turn_abort: &CancelToken,
         closing: &AtomicBool,
     ) -> Result<TurnOutcome> {
@@ -696,6 +726,7 @@ impl BotPool {
             pool: self,
             cfg: Arc::clone(&cfg),
             actor_id: format!("bot:{bot_id}"),
+            turn_id,
             record,
             current_hop: 0,
             max_context_tokens: model_spec.max_context_tokens,
@@ -860,21 +891,39 @@ impl BotPool {
             });
     }
 
+    fn bot_actor(record: &BotRecord) -> Actor {
+        Actor::Bot {
+            id: record.id.clone(),
+            name: record.name.clone(),
+            role: Some(record.role.clone()),
+            hop: 0,
+        }
+    }
+
+    fn publish_bot_stream(
+        &self,
+        record: &BotRecord,
+        turn_id: u64,
+        build: impl FnOnce() -> StreamFrame,
+    ) {
+        self.observe.publish_stream_with(|| ObserveEvent::Stream {
+            actor: Self::bot_actor(record),
+            turn_id,
+            frame: build(),
+        });
+    }
+
     fn publish_bot_turn_finished(
         &self,
         record: &BotRecord,
+        turn_id: u64,
         aborted: bool,
         final_event_id: Option<u64>,
     ) {
         self.observe
             .publish_fact_with(|| ObserveEvent::TurnFinished {
-                actor: Actor::Bot {
-                    id: record.id.clone(),
-                    name: record.name.clone(),
-                    role: Some(record.role.clone()),
-                    hop: 0,
-                },
-                turn_id: 0,
+                actor: Self::bot_actor(record),
+                turn_id,
                 aborted,
                 final_event_id,
             });
@@ -883,6 +932,7 @@ impl BotPool {
     async fn finalize_bot_run(
         &self,
         bot_id: &BotId,
+        turn_id: u64,
         close_cancel: &CancelToken,
         closing: &AtomicBool,
         outcome: Result<TurnOutcome>,
@@ -904,8 +954,9 @@ impl BotPool {
             {
                 tracing::warn!(bot_id = %bot_id, error = %err, "failed to persist closed bot status");
             }
+            self.publish_bot_stream(&record, turn_id, || StreamFrame::End { event_id: None });
             self.publish_bot_status(&record, BotStatus::Closed, None);
-            self.publish_bot_turn_finished(&record, true, None);
+            self.publish_bot_turn_finished(&record, turn_id, true, None);
             self.metrics.inc_cancelled_bot_runs();
             return;
         }
@@ -935,7 +986,10 @@ impl BotPool {
                         self.metrics.inc_completed_bot_runs();
                     }
                 }
-                self.publish_bot_turn_finished(&record, false, Some(final_event.id));
+                self.publish_bot_stream(&record, turn_id, || StreamFrame::End {
+                    event_id: Some(final_event.id),
+                });
+                self.publish_bot_turn_finished(&record, turn_id, false, Some(final_event.id));
             }
             Ok(TurnOutcome::Aborted { partial_event }) => {
                 let final_id = partial_event.as_ref().map(|ev| ev.id);
@@ -959,20 +1013,23 @@ impl BotPool {
                 {
                     tracing::warn!(bot_id = %bot_id, error = %err, "failed to transition aborted bot to cancelled");
                 }
+                self.publish_bot_stream(&record, turn_id, || StreamFrame::End {
+                    event_id: final_id,
+                });
                 self.publish_bot_status(&record, BotStatus::Cancelled, note.as_deref());
-                self.publish_bot_turn_finished(&record, true, final_id);
+                self.publish_bot_turn_finished(&record, turn_id, true, final_id);
                 self.metrics.inc_cancelled_bot_runs();
             }
             Err(err) => {
-                self.finalize_failed_bot_run(&record, &err.to_string())
-                    .await;
+                self.finalize_failed_bot_run(&record, turn_id, &err).await;
             }
         }
     }
 
-    async fn finalize_failed_bot_run(&self, record: &BotRecord, msg: &str) {
+    async fn finalize_failed_bot_run(&self, record: &BotRecord, turn_id: u64, err: &KernelError) {
+        let msg = err.to_string();
         let max_bytes = self.live_config.snapshot().bot_max_status_note_bytes;
-        let note = (max_bytes > 0).then(|| crate::text::truncate_utf8(msg, max_bytes, "..."));
+        let note = (max_bytes > 0).then(|| crate::text::truncate_utf8(&msg, max_bytes, "..."));
         let res = self
             .bots
             .update_status(
@@ -987,15 +1044,21 @@ impl BotPool {
             Ok(()) => {
                 self.publish_bot_status(record, BotStatus::Failed, note.as_deref());
                 self.metrics.inc_failed_bot_runs();
-                self.notify_foreground_failure(&record.id, &record.name, msg);
+                self.notify_foreground_failure(&record.id, &record.name, &msg);
             }
             Err(store_err) => {
                 tracing::warn!(bot_id = %record.id, error = %store_err, "failed to persist failed bot status");
                 self.metrics.inc_failed_bot_runs();
-                self.notify_foreground_failure(&record.id, &record.name, msg);
+                self.notify_foreground_failure(&record.id, &record.name, &msg);
             }
         }
-        self.publish_bot_turn_finished(record, true, None);
+        self.publish_bot_stream(record, turn_id, || StreamFrame::Error {
+            code: err.code().to_owned(),
+            message: msg,
+            retryable: err.is_retryable(),
+        });
+        self.publish_bot_stream(record, turn_id, || StreamFrame::End { event_id: None });
+        self.publish_bot_turn_finished(record, turn_id, true, None);
     }
 }
 
@@ -1040,6 +1103,7 @@ struct BotTurnHost<'a> {
     pool: &'a BotPool,
     cfg: Arc<LiveConfigSnapshot>,
     actor_id: String,
+    turn_id: u64,
     record: BotRecord,
     current_hop: u8,
     max_context_tokens: usize,
@@ -1047,6 +1111,24 @@ struct BotTurnHost<'a> {
 }
 
 impl BotTurnHost<'_> {
+    fn actor(&self) -> Actor {
+        Actor::Bot {
+            id: self.record.id.clone(),
+            name: self.record.name.clone(),
+            role: Some(self.record.role.clone()),
+            hop: self.current_hop,
+        }
+    }
+
+    fn publish_stream(&self, build: impl FnOnce() -> StreamFrame) {
+        self.pool
+            .observe
+            .publish_stream_with(|| ObserveEvent::Stream {
+                actor: self.actor(),
+                turn_id: self.turn_id,
+                frame: build(),
+            });
+    }
     async fn persist_envelopes(&mut self, envelopes: Vec<Envelope>) -> Result<Vec<Event>> {
         let mut committed = Vec::with_capacity(envelopes.len());
         for env in envelopes {
@@ -1100,7 +1182,39 @@ impl TurnHost for BotTurnHost<'_> {
         }
     }
 
-    fn on_delta(&self, _delta: InferDelta<'_>) {}
+    fn on_delta(&self, delta: InferDelta<'_>) {
+        match delta {
+            InferDelta::Text(t) if !t.is_empty() => {
+                self.publish_stream(|| StreamFrame::Text { text: t.to_owned() });
+            }
+            InferDelta::Reasoning(r) if !r.is_empty() => {
+                self.publish_stream(|| StreamFrame::Reasoning { text: r.to_owned() });
+            }
+            InferDelta::Text(_) | InferDelta::Reasoning(_) => {}
+        }
+    }
+
+    fn on_capability_calls(&self, calls: &[CapabilityCall]) {
+        if self.pool.observe.stream_subscriber_count() == 0 {
+            return;
+        }
+        for call in calls {
+            self.publish_stream(|| StreamFrame::CapabilityCall {
+                call_id: call.call_id.clone(),
+                name: call.name.clone(),
+                args: call.args.clone(),
+            });
+        }
+    }
+
+    fn on_capability_result(&self, call_id: &str, name: &str, parts: &[Part], is_error: bool) {
+        self.publish_stream(|| StreamFrame::CapabilityResult {
+            call_id: call_id.to_owned(),
+            name: name.to_owned(),
+            parts: parts.to_vec(),
+            is_error,
+        });
+    }
 
     async fn commit_step_event(&mut self, kind: EventKind, interrupted: bool) -> Result<Event> {
         let ev = self

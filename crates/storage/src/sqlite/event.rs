@@ -135,26 +135,46 @@ impl EventStore for SqliteEventStore {
             .await
     }
 
-    async fn tail(&self, timeline: Timeline<'_>, limit: usize) -> Result<Vec<Event>> {
-        if limit == 0 {
+    async fn list_before(
+        &self,
+        timeline: Timeline<'_>,
+        before_id: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<Event>> {
+        if limit == 0 || before_id == Some(0) {
             return Ok(Vec::new());
         }
         let (stream_kind, stream_key) = encode_timeline(timeline);
         let stream_key = stream_key.to_owned();
         let lim = usize_to_i64_sat(limit);
+        let bounded = before_id.filter(|&id| id <= i64::MAX.cast_unsigned());
 
         self.db
             .read(move |conn| {
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT id, stream_kind, stream_key, source_json, kind_json, interrupted, created_at
-                         FROM events
-                         WHERE stream_kind = ?1 AND stream_key = ?2
-                         ORDER BY id DESC
-                         LIMIT ?3",
-                    )
-                    .map_err(|err| map_sqlite_err("prepare tail", &err))?;
-                let mut events = collect_events(&mut stmt, params![stream_kind, stream_key, lim])?;
+                let mut events = if let Some(bound) = bounded {
+                    let before = u64_to_i64_sat(bound);
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT id, stream_kind, stream_key, source_json, kind_json, interrupted, created_at
+                             FROM events
+                             WHERE stream_kind = ?1 AND stream_key = ?2 AND id < ?3
+                             ORDER BY id DESC
+                             LIMIT ?4",
+                        )
+                        .map_err(|err| map_sqlite_err("prepare list_before", &err))?;
+                    collect_events(&mut stmt, params![stream_kind, stream_key, before, lim])?
+                } else {
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT id, stream_kind, stream_key, source_json, kind_json, interrupted, created_at
+                             FROM events
+                             WHERE stream_kind = ?1 AND stream_key = ?2
+                             ORDER BY id DESC
+                             LIMIT ?3",
+                        )
+                        .map_err(|err| map_sqlite_err("prepare list_before latest", &err))?;
+                    collect_events(&mut stmt, params![stream_kind, stream_key, lim])?
+                };
                 events.reverse();
                 Ok(events)
             })
