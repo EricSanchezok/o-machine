@@ -302,5 +302,29 @@ fn cli_parser_covers_all_symmetrical_subcommands_and_rejects_conflicts() -> Test
     let _ = Cli::try_parse_from(["om", "mcp", "auth", "notion", "--manual", "--no-browser"])?;
     let _ = Cli::try_parse_from(["om", "mcp", "pin-accept", "notion"])?;
     let _ = Cli::try_parse_from(["om", "mcp", "logout", "notion"])?;
+    // Hyphenated `--arg` flags (e.g. `-y`, `--stdio`) and trailing `--` args must parse cleanly.
+    let stdio_hyphen = Cli::try_parse_from([
+        "om",
+        "mcp",
+        "add",
+        "everything",
+        "--command",
+        "npx",
+        "--arg",
+        "-y",
+        "--arg",
+        "--stdio",
+        "--",
+        "@modelcontextprotocol/server-everything",
+        "--port",
+        "0",
+    ])?;
+    assert!(matches!(
+        stdio_hyphen.command,
+        Command::Mcp {
+            command: o_machine_cli::cli::mcp::McpCommand::Add(ref a)
+        } if a.args == vec!["-y", "--stdio"]
+            && a.trailing_args == vec!["@modelcontextprotocol/server-everything", "--port", "0"]
+    ));
     Ok(())
 }

@@ -114,6 +114,12 @@ impl ServerSnapshot {
             McpTransportSpec::Stdio { command, .. } => ("stdio".to_owned(), command.clone()),
             McpTransportSpec::Http { url, .. } => ("http".to_owned(), url.clone()),
         };
+        let tools_count = if matches!(self.state, McpServerState::Ready | McpServerState::Degraded)
+        {
+            self.tools.len()
+        } else {
+            0
+        };
         McpServerSummary {
             name: self.spec.name.clone(),
             enabled: self.spec.enabled,
@@ -121,7 +127,7 @@ impl ServerSnapshot {
             target,
             exposure: self.spec.exposure,
             state: self.state,
-            tools_count: self.tools.len(),
+            tools_count,
             pin_policy: self.spec.pin_policy,
             pin_status: self.pin_status,
             has_oauth_tokens,
@@ -935,6 +941,11 @@ impl ServerActor {
     fn unregister_group(&mut self) {
         let _ = self.deps.registry.unregister_group(&self.name);
         self.last_group_hash = None;
+        self.snapshot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .tools
+            .clear();
     }
 
     fn set_state(&self, state: McpServerState, last_error: Option<String>) {

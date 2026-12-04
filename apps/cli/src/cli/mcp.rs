@@ -122,9 +122,12 @@ pub struct McpAddArgs {
     /// Local `stdio` executable command (mutually exclusive with `--url`).
     #[arg(long, conflicts_with = "url")]
     pub command: Option<String>,
-    /// Positional argument passed to `--command` (repeatable).
-    #[arg(long = "arg")]
+    /// Positional argument passed to `--command` (repeatable; accepts values starting with `-`).
+    #[arg(long = "arg", allow_hyphen_values = true)]
     pub args: Vec<String>,
+    /// Optional trailing arguments passed to `--command` after `--` (e.g. `-- -y @pkg`).
+    #[arg(last = true, allow_hyphen_values = true)]
+    pub trailing_args: Vec<String>,
     /// Working directory for `--command` (defaults to server `workspace/`).
     #[arg(long)]
     pub cwd: Option<String>,
@@ -511,6 +514,11 @@ fn build_spec_and_secrets_from_add(args: &McpAddArgs) -> Result<(McpServerSpec, 
     let mut secrets = McpSecretUpdate::default();
     let transport = match (&args.url, &args.command) {
         (Some(url), None) => {
+            if !args.args.is_empty() || !args.trailing_args.is_empty() {
+                return Err(CliError::InvalidArgument(
+                    "--arg / trailing command arguments cannot be used with --url".to_owned(),
+                ));
+            }
             let headers = parse_kv_pairs(&args.headers, ':', "header")?;
             if !args.secret_headers.is_empty() {
                 secrets.secret_headers =
@@ -541,9 +549,11 @@ fn build_spec_and_secrets_from_add(args: &McpAddArgs) -> Result<(McpServerSpec, 
             if !args.secret_env.is_empty() {
                 secrets.secret_env = Some(parse_kv_pairs(&args.secret_env, '=', "secret-env")?);
             }
+            let mut cmd_args = args.args.clone();
+            cmd_args.extend(args.trailing_args.iter().cloned());
             McpTransportSpec::Stdio {
                 command: command.clone(),
-                args: args.args.clone(),
+                args: cmd_args,
                 cwd: args.cwd.clone(),
                 env,
             }

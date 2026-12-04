@@ -588,6 +588,11 @@ async fn streamable_http_hot_reload_multimodal_progress_cancel_and_pinning() -> 
         .await?;
     assert_eq!(blocked.server.state, McpServerState::PinMismatch);
     assert_eq!(blocked.server.pin_status, McpPinStatus::DriftBlocked);
+    assert_eq!(blocked.server.tools_count, 0);
+    assert!(
+        !mgr.get_server("demo")?.tools.is_empty(),
+        "blocked pin mismatch should keep discovered tools visible for operator audit"
+    );
     assert!(
         !kernel
             .capabilities()
@@ -610,6 +615,8 @@ async fn streamable_http_hot_reload_multimodal_progress_cancel_and_pinning() -> 
     // 5. Hot disable & delete cleanup.
     let disabled = mgr.set_enabled("demo", false).await?;
     assert_eq!(disabled.state, McpServerState::Disabled);
+    assert_eq!(disabled.tools_count, 0);
+    assert!(mgr.get_server("demo")?.tools.is_empty());
     assert!(
         !kernel
             .capabilities()
@@ -861,10 +868,10 @@ async fn headless_oauth21_reactive_401_pkce_relay_and_revoke() -> TestResult {
     let revoked = mgr.revoke_auth("oauth_srv").await?;
     assert!(revoked.cleared);
     assert!(registry.bot_capabilities().is_empty());
-    assert_eq!(
-        mgr.get_server("oauth_srv")?.summary.state,
-        McpServerState::NeedsAuth
-    );
+    let after_revoke = mgr.get_server("oauth_srv")?;
+    assert_eq!(after_revoke.summary.state, McpServerState::NeedsAuth);
+    assert_eq!(after_revoke.summary.tools_count, 0);
+    assert!(after_revoke.tools.is_empty());
 
     mgr.shutdown().await;
     ct.cancel();

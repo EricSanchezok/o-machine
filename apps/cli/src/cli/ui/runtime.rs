@@ -506,9 +506,14 @@ pub fn print_mcp_server_detail(detail: &McpServerDetail) {
                 ]
             })
             .collect();
+        let tools_heading = match s.state {
+            McpServerState::PinMismatch => "Discovered Tools (Blocked by Pin)",
+            McpServerState::Degraded => "Retained Tools (Reconnecting)",
+            _ => "Mounted Tools",
+        };
         println!(
             "\n{}",
-            render_header(&format!("Mounted Tools ({})", detail.tools.len()), mode)
+            render_header(&format!("{tools_heading} ({})", detail.tools.len()), mode)
         );
         println!(
             "{}",
