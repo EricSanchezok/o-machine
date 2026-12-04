@@ -144,7 +144,7 @@ fn run_config_env(args: &ConfigEnvArgs) -> Result<()> {
     let provider_statuses = secrets.provider_statuses(&ModelCatalog::builtin());
     println!(
         "\n{}",
-        render_header("Provider Credentials (secrets.env > Process Env)", mode)
+        render_header("Provider Credentials (secrets.env > env)", mode)
     );
     if provider_statuses.is_empty() {
         println!(

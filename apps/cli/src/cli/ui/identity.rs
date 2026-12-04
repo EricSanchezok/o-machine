@@ -222,7 +222,7 @@ pub fn print_tokens_table(tokens: &[TokenSummary]) {
         render_table(
             &["Token ID", "Source", "Label", "Planes", "Kind"],
             &rows,
-            &[0, 1, 3, 4],
+            &[4, 0, 1, 3],
             mode
         )
     );

@@ -77,15 +77,15 @@ pub fn parse_slash_command(raw: &str) -> Option<SlashCommand> {
 pub const fn slash_help_text() -> &'static str {
     "\
 Commands:
-  /urgent <message>          Preempt current step with an urgent message
-  /attach <path> [caption]   Upload a local file and send it to Foreground
-  /bots                      Show active specialist bots
-  /status                    Show live server status
-  /usage                     Show token and cost summary
-  /think [on|off]            Toggle live thinking & tool stream
-  /cancel                    Cancel the active turn (same as Ctrl+C while busy)
-  /help                      Show this help
-  /exit                      Disconnect and leave chat"
+  /urgent <msg>          Preempt active step urgently
+  /attach <path> [note]  Upload a file to Foreground
+  /bots                  Show active specialist bots
+  /status                Show live server status
+  /usage                 Show token and cost summary
+  /think [on|off]        Toggle live thinking stream
+  /cancel                Cancel active turn (or Ctrl+C)
+  /help                  Show this help
+  /exit                  Disconnect and leave chat"
 }
 
 fn parse_attach_args(rest: &str) -> (&str, Option<String>) {

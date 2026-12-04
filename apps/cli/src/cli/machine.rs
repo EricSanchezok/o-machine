@@ -75,7 +75,7 @@ pub fn run_machine(target_opts: &TargetOptions, cmd: MachineCommand, json_out: b
                     "{}",
                     muted(
                         &format!(
-                            "Tip: to revoke server access as well, run `o-machine token revoke {}` from an admin device.",
+                            "Tip: to revoke server access as well, run `o-machine token revoke {}` from another paired device.",
                             removed.token_id
                         ),
                         mode

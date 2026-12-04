@@ -12,7 +12,9 @@ use flate2::read::ZlibDecoder;
 use host::{
     ColorMode, EnvVarSpec, EnvVarStatus, TerminalGraphics, detect_terminal_graphics_from,
     env_status_snapshot_from, format_ttl_short, render_adaptive_terminal_qr, render_env_table,
-    render_pairing_qr_block, render_terminal_qr, resolve_home_subdir_from, running_badge,
+    render_env_table_for_width, render_kv_borderless, render_kv_table_for_width,
+    render_pairing_qr_block, render_table_for_width, render_terminal_qr, resolve_home_subdir_from,
+    running_badge,
 };
 
 use crate::TestResult;
@@ -148,4 +150,188 @@ fn terminal_graphics_and_adaptive_png_qr_rendering_are_exact() -> TestResult {
     assert_eq!(ColorMode::resolve(true, true), ColorMode::Plain);
     assert_eq!(ColorMode::resolve(false, false), ColorMode::Plain);
     Ok(())
+}
+
+fn strip_ansi(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for seq in chars.by_ref() {
+                if seq.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn assert_lines_fit(rendered: &str, max_width: u16) {
+    let limit = usize::from(max_width);
+    for (idx, line) in rendered.lines().enumerate() {
+        let visible = strip_ansi(line).chars().count();
+        assert!(
+            visible <= limit,
+            "line {idx} exceeded {limit} cols ({visible}): `{}`\nfull output:\n{rendered}",
+            strip_ansi(line)
+        );
+    }
+}
+
+#[test]
+fn responsive_token_table_switches_to_flush_stacked_cards_on_split_panes() {
+    let token_headers = &["Token ID", "Source", "Label", "Planes", "Kind"];
+    let token_rows = vec![
+        vec![
+            "dev_pair_kbzTML6UkUsiBRbW".to_owned(),
+            "cli:eric-macbook-pro-des".to_owned(),
+            "Eric-MacBook-Pro-DES".to_owned(),
+            "data,control,capability".to_owned(),
+            "persisted".to_owned(),
+        ],
+        vec![
+            "dev_pair_short123".to_owned(),
+            "cli:iphone".to_owned(),
+            "iPhone".to_owned(),
+            "data".to_owned(),
+            "persisted".to_owned(),
+        ],
+    ];
+
+    // Split panes (50, 64, 80 cols) automatically switch to stacked rounded KV cards with
+    // uniform right edges and zero 1-char vertical column collapse or border overflow.
+    for width in [50_u16, 64, 80] {
+        let rendered = render_table_for_width(
+            token_headers,
+            &token_rows,
+            &[4, 0, 1, 3],
+            ColorMode::Enabled,
+            Some(width),
+        );
+        assert_lines_fit(&rendered, width);
+        assert!(
+            !rendered.contains("│ L │"),
+            "must never crush header into 1-char vertical letters at {width} cols:\n{rendered}"
+        );
+        // Stacked cards produce one rounded top border per row, all sharing exact flush width.
+        let top_borders: Vec<usize> = rendered
+            .lines()
+            .filter(|l| l.starts_with('╭'))
+            .map(|l| strip_ansi(l).chars().count())
+            .collect();
+        assert_eq!(
+            top_borders.len(),
+            2,
+            "expected 2 stacked cards at {width} cols"
+        );
+        assert_eq!(
+            top_borders[0], top_borders[1],
+            "cards must share flush right border"
+        );
+        // Every full identifier stays intact on a single line at 64+ cols.
+        if width >= 64 {
+            assert!(rendered.contains("dev_pair_kbzTML6UkUsiBRbW"));
+            assert!(rendered.contains("cli:eric-macbook-pro-des"));
+            assert!(rendered.contains("Eric-MacBook-Pro-DES"));
+            assert!(rendered.contains("data,control,capability"));
+        }
+    }
+
+    // Medium (100 cols) and wide (130 cols) stay horizontal and never overflow.
+    for width in [100_u16, 130] {
+        let rendered = render_table_for_width(
+            token_headers,
+            &token_rows,
+            &[4, 0, 1, 3],
+            ColorMode::Enabled,
+            Some(width),
+        );
+        assert_lines_fit(&rendered, width);
+        let top_borders = rendered.lines().filter(|l| l.starts_with('╭')).count();
+        assert_eq!(
+            top_borders, 1,
+            "expected horizontal table at {width} cols:\n{rendered}"
+        );
+    }
+
+    // Plain mode always remains flat unbordered regardless of width.
+    let plain = render_table_for_width(
+        token_headers,
+        &token_rows,
+        &[4, 0, 1, 3],
+        ColorMode::Plain,
+        Some(50),
+    );
+    assert!(!plain.contains('╭'));
+    assert!(plain.contains("dev_pair_kbzTML6UkUsiBRbW"));
+    assert!(plain.contains("Eric-MacBook-Pro-DES"));
+}
+
+#[test]
+fn responsive_compact_and_env_tables_preserve_readability_at_64_cols() {
+    // Long compact-column tables like `om model list` remain horizontal even at 64 cols.
+    let model_rows = vec![vec![
+        "anthropic/claude-3-5-sonnet-20241022".to_owned(),
+        "anthropic".to_owned(),
+        "200k".to_owned(),
+        "8k".to_owned(),
+    ]];
+    let models_64 = render_table_for_width(
+        &["Model ID", "Vendor", "Context", "Max Out"],
+        &model_rows,
+        &[2, 3, 1],
+        ColorMode::Enabled,
+        Some(64),
+    );
+    assert_lines_fit(&models_64, 64);
+    assert_eq!(models_64.lines().filter(|l| l.starts_with('╭')).count(), 1);
+
+    // `render_env_table` with long variable names never overflows or crushes Description at 64 cols.
+    let long_env_specs: &[EnvVarSpec] = &[EnvVarSpec {
+        name: "OMACHINE_CAPABILITY_IDLE_TIMEOUT_MS",
+        scope: "kernel",
+        default_hint: "120000",
+        sensitive: false,
+        description: "Sliding idle watchdog timeout for remote capability calls",
+    }];
+    let env_snap = env_status_snapshot_from(long_env_specs, |_| None);
+    let env_64 = render_env_table_for_width(&env_snap, ColorMode::Enabled, Some(64));
+    assert_lines_fit(&env_64, 64);
+    assert!(!env_64.contains("│ D │"));
+}
+
+#[test]
+fn kv_tables_and_borderless_blocks_respect_narrow_width_bounds() {
+    let rows = vec![
+        (
+            "Default Model",
+            "minimax-cn/MiniMax-M2.5 (✓ verified)".to_owned(),
+        ),
+        (
+            "Capability Idle Timeout",
+            "120000 ms (sliding watchdog)".to_owned(),
+        ),
+        ("Home Dir", "/Users/eric/.o-machine-server".to_owned()),
+    ];
+
+    // Ultra-narrow 40-col pane gracefully wraps long keys without overflowing borders.
+    let kv_40 = render_kv_table_for_width(&rows, ColorMode::Enabled, Some(40));
+    assert_lines_fit(&kv_40, 40);
+    assert!(kv_40.contains('╭'));
+
+    // Borderless KV for `cliclack::note` omits all box-drawing characters and fits inset width.
+    let borderless_56 = render_kv_borderless(&rows, ColorMode::Enabled, Some(56));
+    assert_lines_fit(&borderless_56, 56);
+    assert!(!borderless_56.contains('╭'));
+    assert!(!borderless_56.contains('│'));
+    assert!(borderless_56.contains("Default Model"));
+
+    let borderless_plain = render_kv_borderless(&rows, ColorMode::Plain, Some(56));
+    assert_lines_fit(&borderless_plain, 56);
+    assert!(borderless_plain.contains("Default Model:"));
+    assert!(!borderless_plain.contains('\x1b'));
 }

@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use clap::{CommandFactory as _, Parser as _};
 use host::theme::{ColorMode, render_env_table, render_header, render_kv_table, warning_badge};
-use o_machine_server::cli::init::{OnboardingMode, resolve_onboarding_mode};
+use o_machine_server::cli::init::{
+    OnboardingMode, format_serve_launch_command, resolve_onboarding_mode,
+};
 use o_machine_server::cli::{Cli, Command};
 use o_machine_server::config::{FileLoggingSection, LogRotation};
 use o_machine_server::env::{OMACHINE_RECOVERY_KEY, env_status_snapshot_from};
@@ -141,4 +143,43 @@ fn server_cli_parser_supports_pair_flags_and_rejects_removed_bootstrap_flag() ->
     assert!(Cli::try_parse_from(["o-machine-server", "serve", "--pair", "--no-pair"]).is_err());
     assert!(Cli::try_parse_from(["o-machine-server", "serve", "--bootstrap-pair"]).is_err());
     Ok(())
+}
+
+#[test]
+fn format_serve_launch_command_omits_default_paths_and_quotes_spaces() {
+    let default_dir = PathBuf::from("/Users/eric/.o-machine-server");
+    let default_cfg = default_dir.join("config.toml");
+
+    // Default data dir + default config -> clean bare command.
+    assert_eq!(
+        format_serve_launch_command(&default_dir, &default_cfg, &default_dir),
+        "o-machine-server serve"
+    );
+    // Lexically equivalent path with trailing dot/slash still counts as default.
+    assert_eq!(
+        format_serve_launch_command(
+            &PathBuf::from("/Users/eric/./.o-machine-server/"),
+            &default_cfg,
+            &default_dir
+        ),
+        "o-machine-server serve"
+    );
+    // Custom data dir includes --data-dir only.
+    let custom_dir = PathBuf::from("/tmp/om-demo-v2");
+    assert_eq!(
+        format_serve_launch_command(&custom_dir, &custom_dir.join("config.toml"), &default_dir),
+        "o-machine-server serve --data-dir /tmp/om-demo-v2"
+    );
+    // Whitespace in custom paths is single-quoted for safe copy-paste.
+    let spaced_dir = PathBuf::from("/tmp/my server");
+    assert_eq!(
+        format_serve_launch_command(&spaced_dir, &spaced_dir.join("config.toml"), &default_dir),
+        "o-machine-server serve --data-dir '/tmp/my server'"
+    );
+    // Non-default config path is appended cleanly.
+    let custom_cfg = PathBuf::from("/etc/o-machine/prod.toml");
+    assert_eq!(
+        format_serve_launch_command(&default_dir, &custom_cfg, &default_dir),
+        "o-machine-server serve --config /etc/o-machine/prod.toml"
+    );
 }

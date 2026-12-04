@@ -7,9 +7,10 @@
 //! (`cli::wizard`).
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{Args, ValueEnum};
+use host::fs::normalize_lexical;
 use host::theme::{render_kv_table, success_badge};
 use kernel::SystemClock;
 use kernel::identity::RecoveryKey;
@@ -196,6 +197,37 @@ pub fn resolve_onboarding_mode(
                 Ok(OnboardingMode::NonInteractive)
             }
         }
+    }
+}
+
+/// Formats the concise `o-machine-server serve` command hint shown after `init`, omitting
+/// `--data-dir` when initialized in `default_root_dir` and `--config` when using the default
+/// `<data-dir>/config.toml`.
+#[must_use]
+pub fn format_serve_launch_command(
+    root_dir: &Path,
+    config_path: &Path,
+    default_root_dir: &Path,
+) -> String {
+    let mut cmd = String::from("o-machine-server serve");
+    if normalize_lexical(root_dir) != normalize_lexical(default_root_dir) {
+        cmd.push_str(" --data-dir ");
+        cmd.push_str(&shell_quote_path(root_dir));
+    }
+    let default_config = ServerLayout::new(root_dir).default_config_path();
+    if normalize_lexical(config_path) != normalize_lexical(&default_config) {
+        cmd.push_str(" --config ");
+        cmd.push_str(&shell_quote_path(config_path));
+    }
+    cmd
+}
+
+fn shell_quote_path(path: &Path) -> String {
+    let raw = path.display().to_string();
+    if raw.chars().any(char::is_whitespace) {
+        format!("'{}'", raw.replace('\'', "'\\''"))
+    } else {
+        raw
     }
 }
 

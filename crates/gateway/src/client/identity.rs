@@ -228,7 +228,7 @@ impl OMachineClient {
     }
 
     /// Creates a short-lived single-use pairing ticket via Control Plane `"pair.create"` so this
-    /// authenticated admin device (Device A) can display a QR code for a joining device (Device B).
+    /// authenticated peer device can display a QR code for a joining device.
     pub async fn create_pairing_ticket(
         &self,
         req: &CreatePairingRequest,

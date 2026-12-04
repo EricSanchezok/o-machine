@@ -119,7 +119,7 @@ pub fn render_bots_table_string(bots: &[BotSummary], mode: ColorMode) -> String 
     render_table(
         &["Bot ID", "Name", "Status", "Role / Note"],
         &rows,
-        &[0, 1, 2],
+        &[2, 0, 1],
         mode,
     )
 }
@@ -177,7 +177,7 @@ pub fn print_slots_table(slots: &[StaticSlot]) {
         .collect();
     println!(
         "{}",
-        render_table(&["Slot ID", "Size", "Preview"], &rows, &[0, 1], mode)
+        render_table(&["Slot ID", "Size", "Preview"], &rows, &[1, 0], mode)
     );
 }
 
@@ -205,7 +205,7 @@ pub fn print_models_table(models: &[ModelSpec]) {
         render_table(
             &["Model ID", "Vendor", "Context", "Max Out"],
             &rows,
-            &[1, 2, 3],
+            &[2, 3, 1],
             mode
         )
     );
@@ -304,7 +304,7 @@ pub fn print_usage_records_table(records: &[UsageRecord]) {
         render_table(
             &["Caller", "Model", "Tokens (in/out)", "Latency", "Cost"],
             &rows,
-            &[0, 3, 4],
+            &[3, 4, 0],
             mode
         )
     );

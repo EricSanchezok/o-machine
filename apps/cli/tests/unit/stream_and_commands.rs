@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 
 use host::theme::ColorMode;
-use o_machine_cli::cli::chat::commands::{SlashCommand, parse_slash_command};
+use o_machine_cli::cli::chat::commands::{SlashCommand, parse_slash_command, slash_help_text};
 use o_machine_cli::cli::chat::stream::{StreamOutput, StreamRenderer};
 use proto::event::{AssistantTurn, Event, EventKind, EventStream, Part};
 use proto::wire::{DataServerFrame, StreamFrame};
@@ -58,6 +58,12 @@ fn slash_command_parser_handles_all_commands_quotes_and_plain_messages() {
         parse_slash_command("/unknown"),
         Some(SlashCommand::Unknown("/unknown".to_owned()))
     );
+    for line in slash_help_text().lines() {
+        assert!(
+            line.chars().count() <= 60,
+            "slash help line should fit 60-col split panes: `{line}`"
+        );
+    }
 }
 
 #[test]

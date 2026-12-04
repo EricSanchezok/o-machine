@@ -35,6 +35,7 @@ pub use qr::{
 };
 pub use theme::{
     ColorMode, accent, error_badge, format_ttl_short, is_interactive_tty, is_stdout_tty, muted,
-    render_env_table, render_header, render_kv_table, render_table, running_badge, success_badge,
-    warning_badge,
+    render_env_table, render_env_table_for_width, render_header, render_kv_borderless,
+    render_kv_table, render_kv_table_for_width, render_table, render_table_for_width,
+    running_badge, success_badge, terminal_width, warning_badge,
 };

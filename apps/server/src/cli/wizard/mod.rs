@@ -17,14 +17,14 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gateway::protocol::normalize_endpoint_url;
-use host::theme::{ColorMode, accent, render_header, render_kv_table};
+use host::theme::{ColorMode, accent, render_header, render_kv_borderless, terminal_width};
 use indicatif::{ProgressBar, ProgressStyle};
 use kernel::SystemClock;
 
-use crate::cli::init::{InitArgs, InitFlow, InitParams, execute_init};
+use crate::cli::init::{InitArgs, InitFlow, InitParams, execute_init, format_serve_launch_command};
 use crate::cli::wizard::model::{ModelSetupOutcome, run_model_setup};
 use crate::config::{DaemonConfig, LogFormat};
-use crate::env::{SecretEnvOverlay, detect_color_mode};
+use crate::env::{SecretEnvOverlay, default_data_dir, detect_color_mode};
 use crate::error::{Result, ServerError};
 use crate::keystore::Keystore;
 use crate::layout::ServerLayout;
@@ -321,9 +321,9 @@ fn render_post_provision_summary(
     }
 
     cliclack::note(
-        "CRITICAL · Offline Recovery Key (shown ONCE, never saved to disk)",
+        "CRITICAL · Offline Recovery Key",
         format!(
-            "Store this key in a password manager. It lets you rotate signing.key without losing your MachineId:\n\n  {}",
+            "Shown ONCE and never saved to disk. Store this key in a password manager — it lets you rotate signing.key without losing your MachineId:\n\n  {}",
             accent(&result.recovery_key.to_recovery_string(), mode)
         ),
     )?;
@@ -332,10 +332,12 @@ fn render_post_provision_summary(
         .initial_value(true)
         .interact()?;
 
-    cliclack::outro(format!(
-        "All set! Launch your server with:\n  o-machine-server serve --data-dir {}",
-        result.layout.root_dir().display()
-    ))?;
+    let launch_cmd = format_serve_launch_command(
+        result.layout.root_dir(),
+        &result.config_path,
+        &default_data_dir(),
+    );
+    cliclack::outro(format!("All set! Launch your server with:\n  {launch_cmd}"))?;
     Ok(())
 }
 
@@ -396,7 +398,11 @@ fn render_review_table(review: &WizardReview<'_>) -> String {
             ),
         ),
     ];
-    render_kv_table(&rows, review.mode)
+    render_kv_borderless(
+        &rows,
+        review.mode,
+        terminal_width().map(|w| w.saturating_sub(8)),
+    )
 }
 
 fn parse_endpoints_csv(raw: &str) -> std::result::Result<Vec<String>, String> {
