@@ -3,14 +3,14 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Unified Extension Plane direct connection ([`ExtensionConnection`]) and self-healing client
-//! ([`ResilientExtensionConnection`]) with automatic re-registration, live state tracking across
-//! reconnects, and monotonic `epoch` takeover.
+//! ([`ResilientExtensionConnection`]) sharing a single [`ExtensionSender`] handle, automatic
+//! re-registration, stale-epoch outbound queue draining on reconnect, and monotonic `epoch` takeover.
 
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use kernel::CancelToken;
 use proto::Value;
+use proto::cancel::CancelToken;
 use proto::capability::CapabilityGroup;
 use proto::event::Part;
 use proto::hook::HookOutput;
@@ -21,10 +21,155 @@ use tokio::sync::mpsc;
 
 use super::ClientConfig;
 use super::endpoints::EndpointPool;
-use super::ws::ClientWsSession;
+use super::ws::{ClientWsSender, ClientWsSession};
 use crate::codec::CodecKind;
 use crate::error::{GatewayError, Result};
 use crate::protocol::PATH_EXTENSION;
+
+struct TrackedRegistration {
+    inner: ExtensionRegistration,
+    generation: u64,
+}
+
+#[derive(Clone)]
+enum ExtensionSenderInner {
+    Direct(ClientWsSender<ExtensionClientFrame>),
+    Resilient {
+        outbound_tx: mpsc::Sender<ExtensionClientFrame>,
+        registration: Arc<RwLock<TrackedRegistration>>,
+    },
+}
+
+/// Cloneable sender handle shared by both [`ExtensionConnection`] and [`ResilientExtensionConnection`].
+#[derive(Clone)]
+pub struct ExtensionSender {
+    inner: ExtensionSenderInner,
+}
+
+impl ExtensionSender {
+    /// Sends a raw [`ExtensionClientFrame`] over the active connection.
+    pub async fn send_frame(&self, frame: ExtensionClientFrame) -> Result<()> {
+        match &self.inner {
+            ExtensionSenderInner::Direct(ws) => ws.send(&frame).await,
+            ExtensionSenderInner::Resilient { outbound_tx, .. } => {
+                outbound_tx.send(frame).await.map_err(|_| {
+                    GatewayError::Closed("ResilientExtensionConnection is closed".to_owned())
+                })
+            }
+        }
+    }
+
+    /// Atomically updates tracked capability groups (when resilient) and transmits `CapabilitiesSync`.
+    pub async fn sync_capabilities(&self, groups: Vec<CapabilityGroup>) -> Result<()> {
+        if let ExtensionSenderInner::Resilient { registration, .. } = &self.inner {
+            let mut guard = registration
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.inner.capability_groups.clone_from(&groups);
+            guard.generation = guard.generation.wrapping_add(1);
+        }
+        self.send_frame(ExtensionClientFrame::CapabilitiesSync { groups })
+            .await
+    }
+
+    /// Sends a capability liveness heartbeat resetting the kernel's `capability_idle_timeout`.
+    pub async fn send_capability_progress(
+        &self,
+        call_id: impl Into<String>,
+        message: Option<String>,
+    ) -> Result<()> {
+        self.send_frame(ExtensionClientFrame::CapabilityProgress {
+            call_id: call_id.into(),
+            message,
+        })
+        .await
+    }
+
+    /// Sends the final execution result for an in-flight capability `call_id`.
+    pub async fn send_capability_result(
+        &self,
+        call_id: impl Into<String>,
+        parts: Vec<Part>,
+        is_error: bool,
+    ) -> Result<()> {
+        self.send_frame(ExtensionClientFrame::CapabilityResult {
+            call_id: call_id.into(),
+            parts,
+            is_error,
+        })
+        .await
+    }
+
+    /// Sends a hook liveness heartbeat extending a `BeforeCapability` hook with `allow_heartbeat`.
+    pub async fn send_hook_progress(
+        &self,
+        call_id: impl Into<String>,
+        message: Option<String>,
+    ) -> Result<()> {
+        self.send_frame(ExtensionClientFrame::HookProgress {
+            call_id: call_id.into(),
+            message,
+        })
+        .await
+    }
+
+    /// Sends the synchronous outcome for an in-flight hook `call_id`.
+    pub async fn send_hook_result(
+        &self,
+        call_id: impl Into<String>,
+        output: Option<HookOutput>,
+        error: Option<String>,
+    ) -> Result<()> {
+        self.send_frame(ExtensionClientFrame::HookResult {
+            call_id: call_id.into(),
+            output,
+            error,
+        })
+        .await
+    }
+
+    /// Dynamically updates or clears (`None`) the live `ObserveFilter` (persisted across reconnects).
+    pub async fn subscribe_observe(&self, filter: Option<ObserveFilter>) -> Result<()> {
+        if let ExtensionSenderInner::Resilient { registration, .. } = &self.inner {
+            let mut guard = registration
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.inner.observe.clone_from(&filter);
+            guard.generation = guard.generation.wrapping_add(1);
+        }
+        self.send_frame(ExtensionClientFrame::ObserveSubscribe { filter })
+            .await
+    }
+
+    /// Sends a successful Control Plane RPC payload for an in-flight `call_id`.
+    pub async fn send_control_result(
+        &self,
+        call_id: impl Into<String>,
+        payload: Value,
+    ) -> Result<()> {
+        self.send_frame(ExtensionClientFrame::ControlResult {
+            call_id: call_id.into(),
+            ok: true,
+            payload,
+        })
+        .await
+    }
+
+    /// Sends a structured Control Plane RPC error for an in-flight `call_id`.
+    pub async fn send_control_error(
+        &self,
+        call_id: impl Into<String>,
+        code: &str,
+        error: impl Into<String>,
+    ) -> Result<()> {
+        self.send_frame(ExtensionClientFrame::ControlResult {
+            call_id: call_id.into(),
+            ok: false,
+            payload: json!({ "code": code, "error": error.into() }),
+        })
+        .await
+    }
+}
 
 /// Direct single-session Extension Plane WebSocket connection (`WS /v1/extension`).
 pub struct ExtensionConnection {
@@ -101,114 +246,16 @@ impl ExtensionConnection {
         self.epoch
     }
 
+    /// Returns a cloneable [`ExtensionSender`] handle backed by this direct connection.
+    pub fn sender(&self) -> ExtensionSender {
+        ExtensionSender {
+            inner: ExtensionSenderInner::Direct(self.ws.sender()),
+        }
+    }
+
     /// Sends a raw [`ExtensionClientFrame`] over the active WebSocket.
     pub async fn send_frame(&self, frame: &ExtensionClientFrame) -> Result<()> {
         self.ws.send(frame).await
-    }
-
-    /// Atomically replaces this extension's registered capability groups without reconnecting.
-    pub async fn sync_capabilities(&self, groups: Vec<CapabilityGroup>) -> Result<()> {
-        self.ws
-            .send(&ExtensionClientFrame::CapabilitiesSync { groups })
-            .await
-    }
-
-    /// Sends a capability liveness heartbeat resetting the kernel's `capability_idle_timeout`.
-    pub async fn send_capability_progress(
-        &self,
-        call_id: impl Into<String>,
-        message: Option<String>,
-    ) -> Result<()> {
-        self.ws
-            .send(&ExtensionClientFrame::CapabilityProgress {
-                call_id: call_id.into(),
-                message,
-            })
-            .await
-    }
-
-    /// Sends the final execution result for an in-flight capability `call_id`.
-    pub async fn send_capability_result(
-        &self,
-        call_id: impl Into<String>,
-        parts: Vec<Part>,
-        is_error: bool,
-    ) -> Result<()> {
-        self.ws
-            .send(&ExtensionClientFrame::CapabilityResult {
-                call_id: call_id.into(),
-                parts,
-                is_error,
-            })
-            .await
-    }
-
-    /// Sends a hook liveness heartbeat extending a `BeforeCapability` hook with `allow_heartbeat`.
-    pub async fn send_hook_progress(
-        &self,
-        call_id: impl Into<String>,
-        message: Option<String>,
-    ) -> Result<()> {
-        self.ws
-            .send(&ExtensionClientFrame::HookProgress {
-                call_id: call_id.into(),
-                message,
-            })
-            .await
-    }
-
-    /// Sends the synchronous outcome for an in-flight hook `call_id`.
-    pub async fn send_hook_result(
-        &self,
-        call_id: impl Into<String>,
-        output: Option<HookOutput>,
-        error: Option<String>,
-    ) -> Result<()> {
-        self.ws
-            .send(&ExtensionClientFrame::HookResult {
-                call_id: call_id.into(),
-                output,
-                error,
-            })
-            .await
-    }
-
-    /// Dynamically updates or clears (`None`) this session's `Observe` subscription filter.
-    pub async fn subscribe_observe(&self, filter: Option<ObserveFilter>) -> Result<()> {
-        self.ws
-            .send(&ExtensionClientFrame::ObserveSubscribe { filter })
-            .await
-    }
-
-    /// Sends a successful Control Plane RPC payload for an in-flight `call_id`.
-    pub async fn send_control_result(
-        &self,
-        call_id: impl Into<String>,
-        payload: Value,
-    ) -> Result<()> {
-        self.ws
-            .send(&ExtensionClientFrame::ControlResult {
-                call_id: call_id.into(),
-                ok: true,
-                payload,
-            })
-            .await
-    }
-
-    /// Sends a structured Control Plane RPC error for an in-flight `call_id`.
-    pub async fn send_control_error(
-        &self,
-        call_id: impl Into<String>,
-        code: &str,
-        error: impl Into<String>,
-    ) -> Result<()> {
-        self.ws
-            .send(&ExtensionClientFrame::ControlResult {
-                call_id: call_id.into(),
-                ok: false,
-                payload: json!({ "code": code, "error": error.into() }),
-            })
-            .await
     }
 
     /// Receives the next server-dispatched [`ExtensionServerFrame`].
@@ -222,140 +269,17 @@ impl ExtensionConnection {
     }
 }
 
-/// Lifecycle and dispatch events emitted by [`ResilientExtensionConnection`].
+/// Lifecycle and dispatch events emitted by [`ResilientExtensionConnection`] (symmetric with [`super::DataEvent`]).
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExtensionEvent {
     /// Connected and received server `Registered` confirmation with monotonic `epoch`.
     Registered { epoch: u64, reconnected: bool },
     /// Server dispatched a `Capability*`, `Hook*`, `Observe*`, or `Control*` frame.
-    Inbound(ExtensionServerFrame),
+    Frame(ExtensionServerFrame),
     /// Connection dropped (with diagnostic reason and whether automatic reconnect will proceed).
     Disconnected { error: String, will_retry: bool },
     /// Client permanently closed.
     Closed,
-}
-
-/// Cloneable sender handle for transmitting frames onto a [`ResilientExtensionConnection`].
-#[derive(Clone)]
-pub struct ExtensionSender {
-    outbound_tx: mpsc::Sender<ExtensionClientFrame>,
-    registration: Arc<RwLock<ExtensionRegistration>>,
-}
-
-impl ExtensionSender {
-    /// Atomically updates the tracked capability groups and transmits `CapabilitiesSync` on the live socket.
-    pub async fn sync_capabilities(&self, groups: Vec<CapabilityGroup>) -> Result<()> {
-        self.registration
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .capability_groups
-            .clone_from(&groups);
-        self.send_frame(ExtensionClientFrame::CapabilitiesSync { groups })
-            .await
-    }
-
-    /// Sends a capability liveness heartbeat for `call_id`.
-    pub async fn send_capability_progress(
-        &self,
-        call_id: impl Into<String>,
-        message: Option<String>,
-    ) -> Result<()> {
-        self.send_frame(ExtensionClientFrame::CapabilityProgress {
-            call_id: call_id.into(),
-            message,
-        })
-        .await
-    }
-
-    /// Sends the final execution result for capability `call_id`.
-    pub async fn send_capability_result(
-        &self,
-        call_id: impl Into<String>,
-        parts: Vec<Part>,
-        is_error: bool,
-    ) -> Result<()> {
-        self.send_frame(ExtensionClientFrame::CapabilityResult {
-            call_id: call_id.into(),
-            parts,
-            is_error,
-        })
-        .await
-    }
-
-    /// Sends a hook liveness heartbeat for `call_id`.
-    pub async fn send_hook_progress(
-        &self,
-        call_id: impl Into<String>,
-        message: Option<String>,
-    ) -> Result<()> {
-        self.send_frame(ExtensionClientFrame::HookProgress {
-            call_id: call_id.into(),
-            message,
-        })
-        .await
-    }
-
-    /// Sends the synchronous outcome for hook `call_id`.
-    pub async fn send_hook_result(
-        &self,
-        call_id: impl Into<String>,
-        output: Option<HookOutput>,
-        error: Option<String>,
-    ) -> Result<()> {
-        self.send_frame(ExtensionClientFrame::HookResult {
-            call_id: call_id.into(),
-            output,
-            error,
-        })
-        .await
-    }
-
-    /// Updates the tracked `ObserveFilter` and transmits `ObserveSubscribe` on the live socket.
-    pub async fn subscribe_observe(&self, filter: Option<ObserveFilter>) -> Result<()> {
-        self.registration
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .observe
-            .clone_from(&filter);
-        self.send_frame(ExtensionClientFrame::ObserveSubscribe { filter })
-            .await
-    }
-
-    /// Sends a successful Control Plane RPC payload for `call_id`.
-    pub async fn send_control_result(
-        &self,
-        call_id: impl Into<String>,
-        payload: Value,
-    ) -> Result<()> {
-        self.send_frame(ExtensionClientFrame::ControlResult {
-            call_id: call_id.into(),
-            ok: true,
-            payload,
-        })
-        .await
-    }
-
-    /// Sends a structured Control Plane RPC error for `call_id`.
-    pub async fn send_control_error(
-        &self,
-        call_id: impl Into<String>,
-        code: &str,
-        error: impl Into<String>,
-    ) -> Result<()> {
-        self.send_frame(ExtensionClientFrame::ControlResult {
-            call_id: call_id.into(),
-            ok: false,
-            payload: json!({ "code": code, "error": error.into() }),
-        })
-        .await
-    }
-
-    async fn send_frame(&self, frame: ExtensionClientFrame) -> Result<()> {
-        self.outbound_tx
-            .send(frame)
-            .await
-            .map_err(|_| GatewayError::Closed("ResilientExtensionConnection is closed".to_owned()))
-    }
 }
 
 /// Self-healing Extension Plane client that automatically reconnects with Exponential Backoff +
@@ -374,7 +298,10 @@ impl ResilientExtensionConnection {
     ) -> Self {
         let (outbound_tx, outbound_rx) = mpsc::channel::<ExtensionClientFrame>(256);
         let (events_tx, events_rx) = mpsc::channel::<ExtensionEvent>(256);
-        let registration = Arc::new(RwLock::new(registration));
+        let registration = Arc::new(RwLock::new(TrackedRegistration {
+            inner: registration,
+            generation: 0,
+        }));
         let shutdown = CancelToken::new();
 
         tokio::spawn(run_extension_reconnect_loop(
@@ -388,8 +315,10 @@ impl ResilientExtensionConnection {
 
         Self {
             sender: ExtensionSender {
-                outbound_tx,
-                registration,
+                inner: ExtensionSenderInner::Resilient {
+                    outbound_tx,
+                    registration,
+                },
             },
             events_rx,
             shutdown,
@@ -400,75 +329,6 @@ impl ResilientExtensionConnection {
     #[inline]
     pub fn sender(&self) -> ExtensionSender {
         self.sender.clone()
-    }
-
-    /// Atomically updates capability groups locally and syncs them over the active connection.
-    pub async fn sync_capabilities(&self, groups: Vec<CapabilityGroup>) -> Result<()> {
-        self.sender.sync_capabilities(groups).await
-    }
-
-    /// Sends a capability liveness heartbeat for `call_id`.
-    pub async fn send_capability_progress(
-        &self,
-        call_id: impl Into<String>,
-        message: Option<String>,
-    ) -> Result<()> {
-        self.sender.send_capability_progress(call_id, message).await
-    }
-
-    /// Sends the final execution result for capability `call_id`.
-    pub async fn send_capability_result(
-        &self,
-        call_id: impl Into<String>,
-        parts: Vec<Part>,
-        is_error: bool,
-    ) -> Result<()> {
-        self.sender
-            .send_capability_result(call_id, parts, is_error)
-            .await
-    }
-
-    /// Sends a hook liveness heartbeat for `call_id`.
-    pub async fn send_hook_progress(
-        &self,
-        call_id: impl Into<String>,
-        message: Option<String>,
-    ) -> Result<()> {
-        self.sender.send_hook_progress(call_id, message).await
-    }
-
-    /// Sends the synchronous outcome for hook `call_id`.
-    pub async fn send_hook_result(
-        &self,
-        call_id: impl Into<String>,
-        output: Option<HookOutput>,
-        error: Option<String>,
-    ) -> Result<()> {
-        self.sender.send_hook_result(call_id, output, error).await
-    }
-
-    /// Updates the live `ObserveFilter` locally and syncs it over the active connection.
-    pub async fn subscribe_observe(&self, filter: Option<ObserveFilter>) -> Result<()> {
-        self.sender.subscribe_observe(filter).await
-    }
-
-    /// Sends a successful Control Plane RPC payload for `call_id`.
-    pub async fn send_control_result(
-        &self,
-        call_id: impl Into<String>,
-        payload: Value,
-    ) -> Result<()> {
-        self.sender.send_control_result(call_id, payload).await
-    }
-
-    /// Sends a structured Control Plane RPC error for `call_id`.
-    pub async fn send_control_error(
-        &self,
-        call_id: impl Into<String>,
-        code: &str,
-        error: impl Into<String>,
-    ) -> Result<()> {
-        self.sender.send_control_error(call_id, code, error).await
     }
 
     /// Receives the next lifecycle or server-dispatch [`ExtensionEvent`].
@@ -491,7 +351,7 @@ impl Drop for ResilientExtensionConnection {
 async fn run_extension_reconnect_loop(
     config: Arc<ClientConfig>,
     endpoints: Arc<EndpointPool>,
-    registration: Arc<RwLock<ExtensionRegistration>>,
+    registration: Arc<RwLock<TrackedRegistration>>,
     mut outbound_rx: mpsc::Receiver<ExtensionClientFrame>,
     events_tx: mpsc::Sender<ExtensionEvent>,
     shutdown: CancelToken,
@@ -500,17 +360,15 @@ async fn run_extension_reconnect_loop(
     let mut ever_connected = false;
 
     while !shutdown.is_cancelled() {
-        let reg_snapshot = registration
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let conn_res = Box::pin(shutdown.run_until_cancelled(ExtensionConnection::connect(
-            Arc::clone(&config),
-            Arc::clone(&endpoints),
-            reg_snapshot,
+        let Some(conn_res) = Box::pin(shutdown.run_until_cancelled(connect_and_prepare(
+            &config,
+            &endpoints,
+            &registration,
+            &mut outbound_rx,
+            ever_connected,
         )))
-        .await;
-        let Some(conn_res) = conn_res else {
+        .await
+        else {
             break;
         };
 
@@ -583,6 +441,75 @@ async fn run_extension_reconnect_loop(
     }
 
     let _ = events_tx.try_send(ExtensionEvent::Closed);
+}
+
+async fn connect_and_prepare(
+    config: &Arc<ClientConfig>,
+    endpoints: &Arc<EndpointPool>,
+    registration: &Arc<RwLock<TrackedRegistration>>,
+    outbound_rx: &mut mpsc::Receiver<ExtensionClientFrame>,
+    ever_connected: bool,
+) -> Result<ExtensionConnection> {
+    let (reg_snapshot, snap_gen) = {
+        let guard = registration
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (guard.inner.clone(), guard.generation)
+    };
+    let conn =
+        ExtensionConnection::connect(Arc::clone(config), Arc::clone(endpoints), reg_snapshot)
+            .await?;
+
+    // H7: Discard any stale result/progress frames queued during the previous dead epoch
+    // before entering the new epoch's dispatch loop, and reconcile concurrent state updates.
+    if ever_connected {
+        let dropped = drain_stale_outbound(outbound_rx);
+        if dropped > 0 {
+            tracing::debug!(
+                epoch = conn.epoch(),
+                dropped,
+                "drained stale outbound frames from prior extension epoch on reconnect"
+            );
+        }
+    }
+    if let Err(err) = reconcile_mid_handshake_updates(&conn, registration, snap_gen).await {
+        conn.close().await;
+        return Err(err);
+    }
+    Ok(conn)
+}
+
+fn drain_stale_outbound(outbound_rx: &mut mpsc::Receiver<ExtensionClientFrame>) -> usize {
+    let mut dropped = 0_usize;
+    while outbound_rx.try_recv().is_ok() {
+        dropped += 1;
+    }
+    dropped
+}
+
+async fn reconcile_mid_handshake_updates(
+    conn: &ExtensionConnection,
+    registration: &Arc<RwLock<TrackedRegistration>>,
+    snap_gen: u64,
+) -> Result<()> {
+    let maybe_latest = {
+        let guard = registration
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (guard.generation != snap_gen).then(|| {
+            (
+                guard.inner.capability_groups.clone(),
+                guard.inner.observe.clone(),
+            )
+        })
+    };
+    if let Some((groups, filter)) = maybe_latest {
+        conn.send_frame(&ExtensionClientFrame::CapabilitiesSync { groups })
+            .await?;
+        conn.send_frame(&ExtensionClientFrame::ObserveSubscribe { filter })
+            .await?;
+    }
+    Ok(())
 }
 
 const HEALTHY_SESSION_MIN_DURATION: Duration = Duration::from_secs(5);
@@ -670,7 +597,7 @@ async fn drive_extension_session(
                 match maybe_in {
                     Some(Ok(cmd)) => {
                         received_any_cmd = true;
-                        if send_event_cancellable(events_tx, ExtensionEvent::Inbound(cmd), shutdown)
+                        if send_event_cancellable(events_tx, ExtensionEvent::Frame(cmd), shutdown)
                             .await
                             .is_err()
                         {

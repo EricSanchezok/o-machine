@@ -89,6 +89,17 @@ impl McpEnvSnapshot {
     }
 }
 
+impl Drop for McpEnvSnapshot {
+    fn drop(&mut self) {
+        for val in self.baseline.values_mut() {
+            val.zeroize();
+        }
+        for val in self.placeholder_vars.values_mut() {
+            val.zeroize();
+        }
+    }
+}
+
 impl fmt::Debug for McpEnvSnapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let baseline_keys: Vec<&str> = self.baseline.keys().map(String::as_str).collect();

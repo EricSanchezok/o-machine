@@ -17,7 +17,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use proto::identity::is_valid_extension_id;
+use proto::ExtensionId;
 use tokio::process::Command;
 
 use crate::env::{
@@ -38,13 +38,13 @@ pub async fn run_external_subcommand(
         .first()
         .and_then(|s| s.to_str())
         .ok_or_else(|| CliError::InvalidArgument("missing subcommand name".to_owned()))?;
-    if !is_valid_extension_id(raw_name) {
-        return Err(CliError::InvalidArgument(format!(
-            "unknown subcommand '{raw_name}' (extension subcommands must match [a-z0-9_-])"
-        )));
-    }
+    let ext_id = ExtensionId::new(raw_name).map_err(|_| {
+        CliError::InvalidArgument(format!(
+            "unknown subcommand '{raw_name}' (extension subcommands must be a valid kebab-case ExtensionId [a-z0-9-])"
+        ))
+    })?;
 
-    let binary_path = resolve_companion_binary(&target_opts.cli_dir, raw_name)?;
+    let binary_path = resolve_companion_binary(&target_opts.cli_dir, ext_id.as_str())?;
     let tail = &args[1..];
     let mut cmd = Command::new(&binary_path);
     cmd.args(tail);

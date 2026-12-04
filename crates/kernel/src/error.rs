@@ -166,6 +166,37 @@ pub enum KernelError {
     #[error("capability failed: {0}")]
     CapabilityFailed(String),
 
+    /// Synchronous boundary hook returned a failure (or breached a `FailClosed` contract).
+    #[error("hook '{hook_id}' failed: {message}")]
+    HookFailed {
+        /// Identifier of the failing hook.
+        hook_id: String,
+        /// Diagnostic failure detail.
+        message: String,
+    },
+
+    /// Extension or host Control Plane handler returned an execution failure.
+    #[error("control '{namespace}.{action}' failed: {message}")]
+    ControlFailed {
+        /// Control Plane namespace.
+        namespace: String,
+        /// Action suffix within `namespace`.
+        action: String,
+        /// Diagnostic failure detail.
+        message: String,
+    },
+
+    /// Remote Control Plane handler exceeded its execution timeout.
+    #[error("control '{namespace}.{action}' timed out after {timeout_ms}ms")]
+    ControlTimeout {
+        /// Control Plane namespace.
+        namespace: String,
+        /// Action suffix within `namespace`.
+        action: String,
+        /// Configured timeout threshold in milliseconds.
+        timeout_ms: u64,
+    },
+
     /// Referenced specialist `Bot` does not exist in `BotStore`.
     #[error("bot not found: {0}")]
     BotNotFound(BotId),
@@ -244,6 +275,9 @@ impl KernelError {
             Self::ExtensionDisconnected { .. } => "extension_disconnected",
             Self::CapabilityTimeout { .. } => "capability_timeout",
             Self::CapabilityFailed(_) => "capability_failed",
+            Self::HookFailed { .. } => "hook_failed",
+            Self::ControlFailed { .. } => "control_failed",
+            Self::ControlTimeout { .. } => "control_timeout",
             Self::BotNotFound(_) => "bot_not_found",
             Self::BotClosed(_) => "bot_closed",
             Self::BotHopLimitExceeded { .. } => "bot_hop_limit_exceeded",
@@ -262,6 +296,7 @@ impl KernelError {
             Self::Oracle { kind, .. } => kind.is_retryable(),
             Self::ExtensionDisconnected { .. }
             | Self::CapabilityTimeout { .. }
+            | Self::ControlTimeout { .. }
             | Self::InboxSaturated { .. } => true,
             Self::InvalidId(_)
             | Self::InvalidArgument(_)
@@ -271,6 +306,8 @@ impl KernelError {
             | Self::ModelNotFound(_)
             | Self::CapabilityNotFound { .. }
             | Self::CapabilityFailed(_)
+            | Self::HookFailed { .. }
+            | Self::ControlFailed { .. }
             | Self::BotNotFound(_)
             | Self::BotClosed(_)
             | Self::BotHopLimitExceeded { .. }

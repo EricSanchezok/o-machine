@@ -9,10 +9,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use proto::Value;
 use proto::capability::{CapabilityCall, InterruptPolicy};
 use proto::event::{EventKind, Part};
-use proto::hook::{AfterCapabilityPayload, BeforeCapabilityPayload, HookActor};
+use proto::hook::{AfterCapabilityPayload, BeforeCapabilityPayload};
+use proto::{Actor, Value};
 use serde_json::json;
 use tokio::task::JoinSet;
 
@@ -178,13 +178,13 @@ struct CallDeps<'a> {
     max_inline_bytes: usize,
 }
 
-fn caller_to_hook_actor(caller: &Caller) -> HookActor {
+fn caller_to_actor(caller: &Caller) -> Actor {
     match caller {
-        Caller::Foreground => HookActor::Foreground,
-        Caller::Bot { id, name, hop } => HookActor::Bot {
+        Caller::Foreground => Actor::Foreground,
+        Caller::Bot { id, name, hop } => Actor::Bot {
             id: id.clone(),
             name: name.clone(),
-            role: String::new(),
+            role: None,
             hop: *hop,
         },
     }
@@ -198,7 +198,7 @@ async fn execute_call(
     args: Value,
     ctx: InvokeContext,
 ) -> CallOutcome {
-    let actor = caller_to_hook_actor(&ctx.caller);
+    let actor = caller_to_actor(&ctx.caller);
     let effective_args = match run_before_capability(
         deps.hooks,
         BeforeCapabilityPayload {
@@ -269,7 +269,7 @@ async fn execute_call(
 #[allow(clippy::too_many_arguments)]
 async fn await_capability_execution(
     deps: &CallDeps<'_>,
-    actor: HookActor,
+    actor: Actor,
     call_id: &str,
     encoded_name: &str,
     capability: Arc<dyn Capability>,
@@ -369,7 +369,7 @@ async fn await_capability_execution(
 #[allow(clippy::too_many_arguments)]
 async fn finalize_call_outcome(
     deps: &CallDeps<'_>,
-    actor: HookActor,
+    actor: Actor,
     call_id: &str,
     encoded_name: &str,
     raw_parts: Vec<Part>,

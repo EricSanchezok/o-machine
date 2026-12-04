@@ -101,8 +101,8 @@ impl McpManager {
         }
     }
 
-    /// Loads persisted MCP server records from `ext:mcp:server:*` via host `state.scan` and
-    /// spawns supervisors asynchronously without blocking extension startup.
+    /// Loads persisted MCP server records from relative `server:*` (`ext:mcp:server:*` on server)
+    /// via host `state.scan` and spawns supervisors asynchronously without blocking extension startup.
     pub async fn recover(&self) -> Result<usize> {
         let _guard = self.op_lock.lock().await;
         let entries = self.host.state_scan(MCP_STATE_PREFIX).await?;

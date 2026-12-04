@@ -145,16 +145,32 @@ impl Drop for DataSession {
     }
 }
 
+pub(super) struct ActiveForegroundTurn {
+    seq: u64,
+    trigger_sources: Vec<Option<SourceId>>,
+    abort: CancelToken,
+}
+
+impl ActiveForegroundTurn {
+    fn is_exclusively_owned_by(&self, source_id: &SourceId) -> bool {
+        !self.trigger_sources.is_empty()
+            && self
+                .trigger_sources
+                .iter()
+                .all(|src| src.as_ref() == Some(source_id))
+    }
+}
+
 /// RAII guard unregistering Foreground's active `turn_abort` token from [`Gateway`] on drop.
 pub(crate) struct ActiveForegroundGuard {
-    slot: Arc<Mutex<Option<(u64, CancelToken)>>>,
+    slot: Arc<Mutex<Option<ActiveForegroundTurn>>>,
     seq: u64,
 }
 
 impl Drop for ActiveForegroundGuard {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.slot.lock()
-            && guard.as_ref().is_some_and(|(s, _)| *s == self.seq)
+            && guard.as_ref().is_some_and(|t| t.seq == self.seq)
         {
             *guard = None;
         }
@@ -173,10 +189,13 @@ impl Gateway {
         )
     }
 
-    /// Registers an active Foreground `turn_abort` token so `DataClientFrame::Cancel` can trigger `AbortTurn`.
+    /// Registers an active Foreground `turn_abort` token alongside its triggering source IDs so
+    /// operator `DataClientFrame::Cancel` can preempt unconditionally while extension
+    /// `timeline.cancel` only aborts turns exclusively triggered by that extension.
     pub(crate) fn register_foreground_turn(
         &self,
         turn_abort: CancelToken,
+        trigger_sources: Vec<Option<SourceId>>,
     ) -> ActiveForegroundGuard {
         let seq = self.next_foreground_seq.fetch_add(1, Ordering::Relaxed);
         {
@@ -184,7 +203,11 @@ impl Gateway {
                 .active_foreground_abort
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *slot = Some((seq, turn_abort));
+            *slot = Some(ActiveForegroundTurn {
+                seq,
+                trigger_sources,
+                abort: turn_abort,
+            });
         }
         ActiveForegroundGuard {
             slot: Arc::clone(&self.active_foreground_abort),
@@ -577,7 +600,7 @@ impl Gateway {
                 Ok(())
             }
             DataClientFrame::Cancel => {
-                self.cancel_source_and_abort_foreground(session.source_id())
+                self.cancel_source_and_abort_foreground(session.source_id(), false)
                     .await;
                 Ok(())
             }
@@ -607,7 +630,11 @@ impl Gateway {
         Ok(())
     }
 
-    pub(super) async fn cancel_source_and_abort_foreground(&self, source_id: &SourceId) {
+    pub(super) async fn cancel_source_and_abort_foreground(
+        &self,
+        source_id: &SourceId,
+        only_if_owned_by_source: bool,
+    ) {
         self.foreground_inbox.purge_source(source_id);
 
         if let Ok(rows) = self.state.scan_all(PENDING_CHANNEL_PREFIX).await {
@@ -625,7 +652,13 @@ impl Gateway {
                 .active_foreground_abort
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            slot.as_ref().map(|(_, t)| t.clone())
+            slot.as_ref().and_then(|active| {
+                if !only_if_owned_by_source || active.is_exclusively_owned_by(source_id) {
+                    Some(active.abort.clone())
+                } else {
+                    None
+                }
+            })
         };
         if let Some(cancel) = token {
             self.metrics.inc_preempted_steps();

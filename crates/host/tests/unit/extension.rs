@@ -2,7 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Unit tests for `host::extension` bundle packaging, extraction hardening, and atomic CLI install.
+//! Unit tests for `host::extension` bundle packaging, duplicate-entry rejection, extraction
+//! hardening, and atomic CLI install (`bundle` feature).
 
 use std::fs;
 use std::path::PathBuf;
@@ -13,6 +14,7 @@ use flate2::write::GzEncoder;
 use host::extension::{
     BundleLimits, extract_extension_bundle_tar_gz, extract_file_from_tar_gz,
     install_executable_atomic, pack_extension_bundle_tar_gz, read_manifest_from_tar_gz,
+    read_manifest_with_sha256_from_tar_gz,
 };
 
 use crate::TestResult;
@@ -52,14 +54,28 @@ protocol = "om-ext/0-alpha"
 command = "bin/oms-ext-demo"
 cli_command = "bin/om-demo"
 
-[permissions.upcalls]
-capability = true
-control = true
+[permissions]
+upcalls = ["capability", "control"]
 control_namespaces = ["demo"]
+syscalls = ["storage", "secrets"]
+"#;
 
-[permissions.syscalls]
-storage = true
-secrets = true
+const ESCALATED_MANIFEST_TOML: &str = r#"
+schema_version = 1
+
+[extension]
+id = "demo"
+version = "0.2.0"
+protocol = "om-ext/0-alpha"
+
+[runtime]
+command = "bin/oms-ext-demo"
+
+[permissions]
+upcalls = ["capability", "hook", "observe", "control"]
+hook_points = ["before_capability"]
+control_namespaces = ["demo"]
+syscalls = ["storage", "timeline_submit", "timeline_read", "prompt", "inference", "secrets"]
 "#;
 
 #[test]
@@ -71,17 +87,21 @@ fn pack_read_and_extract_extension_bundle_round_trip() -> TestResult {
     fs::write(src.0.join("bin/om-demo"), b"#!/bin/sh\necho cli\n")?;
 
     let (packed_manifest, archive) = pack_extension_bundle_tar_gz(&src.0)?;
-    assert_eq!(packed_manifest.extension.id, "demo");
+    assert_eq!(packed_manifest.extension.id.as_str(), "demo");
 
-    let inspected = read_manifest_from_tar_gz(&archive)?;
+    let (inspected, inspected_sha) = read_manifest_with_sha256_from_tar_gz(&archive)?;
     assert_eq!(inspected, packed_manifest);
+    assert_eq!(read_manifest_from_tar_gz(&archive)?, packed_manifest);
+    assert_eq!(inspected_sha.len(), 64);
 
     let cli_bytes = extract_file_from_tar_gz(&archive, "bin/om-demo", 1024 * 1024)?;
     assert_eq!(cli_bytes, b"#!/bin/sh\necho cli\n");
 
     let dest = TempDir::new("dest")?;
-    let extracted = extract_extension_bundle_tar_gz(&archive, &dest.0, BundleLimits::default())?;
+    let (extracted, extracted_sha) =
+        extract_extension_bundle_tar_gz(&archive, &dest.0, BundleLimits::default())?;
     assert_eq!(extracted, packed_manifest);
+    assert_eq!(extracted_sha, inspected_sha);
     assert!(dest.0.join("bin/oms-ext-demo").is_file());
 
     #[cfg(unix)]
@@ -103,6 +123,30 @@ fn pack_read_and_extract_extension_bundle_round_trip() -> TestResult {
         let mode = fs::metadata(&cli_dest)?.permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
     }
+    Ok(())
+}
+
+#[test]
+fn tar_rejects_duplicate_manifest_entries_for_audit_bypass_protection() -> TestResult {
+    // Regression guard (C1): a malicious archive with benign first `extension.toml` and
+    // escalated second `extension.toml` MUST be rejected across inspect, extract_file, and extract.
+    let dup_archive = build_raw_tar_gz(|builder| {
+        append_bytes(builder, "extension.toml", VALID_MANIFEST_TOML.as_bytes())?;
+        append_bytes(builder, "bin/oms-ext-demo", b"#!/bin/sh\n")?;
+        append_bytes(
+            builder,
+            "extension.toml",
+            ESCALATED_MANIFEST_TOML.as_bytes(),
+        )?;
+        Ok(())
+    })?;
+
+    assert!(read_manifest_with_sha256_from_tar_gz(&dup_archive).is_err());
+    assert!(extract_file_from_tar_gz(&dup_archive, "bin/oms-ext-demo", 1024 * 1024).is_err());
+    let dest = TempDir::new("reject-dup")?;
+    assert!(
+        extract_extension_bundle_tar_gz(&dup_archive, &dest.0, BundleLimits::default()).is_err()
+    );
     Ok(())
 }
 
@@ -138,7 +182,7 @@ fn extract_rejects_traversal_symlinks_and_limits() -> TestResult {
             .is_err()
     );
 
-    // 3. Uncompressed byte limit enforced
+    // 3. Uncompressed byte limit & entry limit enforced
     let src = TempDir::new("limit-src")?;
     fs::create_dir_all(src.0.join("bin"))?;
     fs::write(src.0.join("extension.toml"), VALID_MANIFEST_TOML)?;
@@ -172,6 +216,18 @@ fn extract_rejects_traversal_symlinks_and_limits() -> TestResult {
     }
 
     Ok(())
+}
+
+fn append_bytes(
+    builder: &mut tar::Builder<GzEncoder<Vec<u8>>>,
+    path: &str,
+    data: &[u8],
+) -> std::io::Result<()> {
+    let mut hdr = tar::Header::new_gnu();
+    hdr.set_size(u64::try_from(data.len()).unwrap_or(0));
+    hdr.set_mode(0o644);
+    hdr.set_cksum();
+    builder.append_data(&mut hdr, path, data)
 }
 
 fn build_raw_tar_gz(

@@ -15,9 +15,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use gateway::{ClientConfig, OMachineClient};
+use ext_sdk::cli::ExtensionCliTarget;
+use gateway::OMachineClient;
 use host::theme::{accent, muted, success_badge, warning_badge};
-use proto::MachineId;
 use proto::capability::CapabilityExposure;
 use serde_json::json;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -32,49 +32,25 @@ use crate::contract::{
     McpSecretUpdate, McpServerSpec, McpServerState, McpServerSummary, McpTransportSpec, Result,
     parse_import_manifest, validate_server_spec,
 };
-use crate::env::{
-    OMACHINE_CLI_ENV_ENDPOINT, OMACHINE_CLI_ENV_MACHINE_ID, OMACHINE_CLI_ENV_TOKEN,
-    detect_color_mode, is_json_env_set,
-};
+use crate::env::{detect_color_mode, is_json_env_set};
 
 const MAX_LOOPBACK_REQUEST_BYTES: usize = 16 * 1024;
 const DEFAULT_MANUAL_REDIRECT_URI: &str = "http://127.0.0.1:18765/callback";
 
 /// Top-level CLI parser for `om-mcp` (invoked directly or via `om mcp ...`).
-#[derive(Parser)]
+#[derive(Debug, Parser)]
 #[command(
     name = "om-mcp",
     version,
     about = "Manage hot-reloadable MCP servers & headless OAuth 2.1 on O-Machine"
 )]
 pub struct McpCli {
-    /// Target O-Machine HTTP(S) endpoint URL (injected automatically by `om mcp ...`).
-    #[arg(long, global = true, env = OMACHINE_CLI_ENV_ENDPOINT)]
-    pub endpoint: Option<String>,
-    /// Authenticated O-Machine bearer token (injected automatically by `om mcp ...`).
-    #[arg(long, global = true, env = OMACHINE_CLI_ENV_TOKEN, hide_env_values = true)]
-    pub token: Option<String>,
-    /// Optional pinned cryptographic `MachineId` (injected automatically by `om mcp ...`).
-    #[arg(long, global = true, env = OMACHINE_CLI_ENV_MACHINE_ID)]
-    pub machine_id: Option<String>,
-    /// Emit machine-readable JSON output for scripting and automation.
-    #[arg(long, global = true)]
-    pub json: bool,
+    /// Shared O-Machine target connection flags (`--endpoint`, `--token`, `--machine-id`, `--json`).
+    #[command(flatten)]
+    pub target: ExtensionCliTarget,
     /// MCP action to execute.
     #[command(subcommand)]
     pub command: McpCommand,
-}
-
-impl fmt::Debug for McpCli {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("McpCli")
-            .field("endpoint", &self.endpoint)
-            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
-            .field("machine_id", &self.machine_id)
-            .field("json", &self.json)
-            .field("command", &self.command)
-            .finish()
-    }
 }
 
 /// Subcommands under `om mcp` / `om-mcp`.
@@ -284,47 +260,12 @@ pub async fn run() -> Result<()> {
 
 /// Executes a parsed [`McpCli`] command tree (shared by [`run`] and tests).
 pub async fn dispatch(cli: McpCli) -> Result<()> {
-    let json_out = cli.json || is_json_env_set();
-    let client = build_client(&cli)?;
+    let json_out = cli.target.is_json(is_json_env_set());
+    let client = cli
+        .target
+        .build_client()
+        .map_err(McpError::InvalidArgument)?;
     run_command(&client, cli.command, json_out).await
-}
-
-fn build_client(cli: &McpCli) -> Result<OMachineClient> {
-    let endpoint = cli
-        .endpoint
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            McpError::InvalidArgument(
-                "missing --endpoint / OMACHINE_ENDPOINT (invoke via `om mcp ...` or pass --endpoint and --token)"
-                    .to_owned(),
-            )
-        })?;
-    let token = cli
-        .token
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            McpError::InvalidArgument(
-                "missing --token / OMACHINE_TOKEN (invoke via `om mcp ...` or pass --endpoint and --token)"
-                    .to_owned(),
-            )
-        })?;
-
-    let mut cfg = ClientConfig::new(endpoint, token);
-    if let Some(raw_mid) = cli
-        .machine_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let mid = MachineId::new(raw_mid)
-            .map_err(|err| McpError::InvalidArgument(format!("invalid machine_id: {err}")))?;
-        cfg.expected_machine_id = Some(mid);
-    }
-    OMachineClient::new(cfg).map_err(|err| McpError::Transport(err.to_string()))
 }
 
 async fn run_command(client: &OMachineClient, cmd: McpCommand, json_out: bool) -> Result<()> {

@@ -7,15 +7,14 @@
 use proto::capability::{CapabilityExposure, InterruptPolicy};
 use proto::event::{Part, Priority};
 use proto::hook::{
-    BeforeCapabilityPayload, BeforeCapabilityVerdict, HookActor, HookInput, HookMeta, HookOutput,
-    HookPoint,
+    BeforeCapabilityPayload, BeforeCapabilityVerdict, HookInput, HookMeta, HookOutput, HookPoint,
 };
 use proto::observe::{ObserveFilter, ObserveTopic};
 use proto::wire::{
     ControlRequest, ControlResponse, DataClientFrame, DataServerFrame, EXTENSION_PROTOCOL_VERSION,
     ExtensionClientFrame, ExtensionRegistration, ExtensionServerFrame, StreamFrame,
 };
-use proto::{Map, Value};
+use proto::{Actor, Map, Value};
 use serde_json::json;
 
 use crate::TestResult;
@@ -194,7 +193,7 @@ fn extension_upcall_frames_round_trip() -> TestResult {
             call_id: "h_1".to_owned(),
             hook_id: "approval_gate".to_owned(),
             input: HookInput::BeforeCapability(BeforeCapabilityPayload {
-                actor: HookActor::Foreground,
+                actor: Actor::Foreground,
                 call_id: "c_99".to_owned(),
                 name: "send".to_owned(),
                 args: json!({ "text": "hi" }),

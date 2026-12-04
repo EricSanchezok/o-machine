@@ -8,29 +8,12 @@
 use std::time::Duration;
 
 use proto::capability::CapabilityCall;
-use serde::{Deserialize, Serialize};
+pub use proto::runtime::RunBudget;
 use tokio::time::Instant;
 
 pub use crate::cancel::Heartbeat;
 pub(crate) use crate::cancel::run_with_idle_timeout;
 use crate::telemetry::Usage;
-
-/// Optional host-configured resource ceilings per turn run (zero arbitrary `max_steps` cliffs).
-///
-/// All fields default to `None` so healthy long-horizon turns are governed by [`Heartbeat`] liveness
-/// and [`StuckDetector`] rather than static step counters.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct RunBudget {
-    /// Optional wall-clock execution limit in milliseconds (`None` = no wall-clock ceiling).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_duration_ms: Option<u64>,
-    /// Optional cumulative token budget (`total_input_tokens + total_output_tokens`) per turn run.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_tokens: Option<u64>,
-    /// Optional cumulative USD cost ceiling per turn run.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_cost_usd: Option<f64>,
-}
 
 /// Live duration, token, and USD spend tracker enforcing [`RunBudget`].
 #[derive(Debug)]

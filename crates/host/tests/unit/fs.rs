@@ -6,10 +6,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use host::migrate::{
-    INITIAL_TOML_SCHEMA_VERSION, TomlMigrationError, TomlMigrationOutcome, TomlSchemaSpec,
-    load_and_migrate_versioned_toml, prepare_versioned_toml,
-};
 use host::{
     HostError, ensure_secure_dir, normalize_lexical, verify_secret_file_permissions,
     write_bytes_atomic, write_json_atomic, write_secret_0600_atomic,
@@ -93,74 +89,4 @@ fn normalize_lexical_collapses_dot_and_parent_segments() {
         normalize_lexical(Path::new("a/./b/../c")),
         PathBuf::from("a/c")
     );
-}
-
-#[test]
-fn versioned_toml_migrator_defaults_omitted_version_to_v1_and_upgrades_atomically() -> TestResult {
-    let tmp = TempDir::new("toml-migrate");
-    ensure_secure_dir(&tmp.0)?;
-    let cfg_path = tmp.0.join("config.toml");
-    let backup_dir = tmp.0.join("backups");
-
-    // Legacy file omitting `schema_version` MUST be treated as v1 so v1 -> v2 migration runs.
-    let legacy_raw = "title = \"legacy\"\n";
-    write_bytes_atomic(&cfg_path, legacy_raw.as_bytes())?;
-
-    let v2_spec = TomlSchemaSpec {
-        file_label: "config.toml",
-        binary_name: "oms",
-        target_version: 2,
-    };
-    let prepared = prepare_versioned_toml(legacy_raw, v2_spec, |from, table| {
-        assert_eq!(from, INITIAL_TOML_SCHEMA_VERSION);
-        table.insert("migrated".to_owned(), toml::Value::Boolean(true));
-        Ok(())
-    })?;
-    assert_eq!(prepared.from_version, 1);
-    assert_eq!(prepared.to_version, 2);
-    assert!(
-        prepared
-            .upgraded_toml
-            .as_deref()
-            .is_some_and(|s| s.contains("schema_version = 2") && s.contains("migrated = true"))
-    );
-
-    let (effective, outcome) =
-        load_and_migrate_versioned_toml(&cfg_path, Some(&backup_dir), v2_spec, |from, table| {
-            assert_eq!(from, 1);
-            table.insert("migrated".to_owned(), toml::Value::Boolean(true));
-            Ok(())
-        })?;
-    assert!(effective.contains("schema_version = 2"));
-    assert!(effective.contains("migrated = true"));
-    let TomlMigrationOutcome::Upgraded {
-        from,
-        to,
-        backup_path,
-    } = outcome
-    else {
-        return Err("expected Upgraded outcome for omitted-version v1 file under target v2".into());
-    };
-    assert_eq!((from, to), (1, 2));
-    assert_eq!(fs::read_to_string(&backup_path)?, legacy_raw);
-    assert_eq!(fs::read_to_string(&cfg_path)?, effective);
-
-    // Newer schema_version must fail fast with NewerVersionUnsupported.
-    let v1_spec = TomlSchemaSpec {
-        file_label: "config.toml",
-        binary_name: "oms",
-        target_version: 1,
-    };
-    let err = prepare_versioned_toml("schema_version = 3\n", v1_spec, |_, _| Ok(()))
-        .err()
-        .ok_or("expected newer schema_version rejection")?;
-    assert!(matches!(
-        err,
-        TomlMigrationError::NewerVersionUnsupported {
-            found: 3,
-            supported: 1,
-            ..
-        }
-    ));
-    Ok(())
 }

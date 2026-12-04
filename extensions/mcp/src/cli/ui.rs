@@ -4,7 +4,7 @@
 
 //! Terminal cards, tables, and JSON emitters for `om-mcp`.
 
-use host::theme::{muted, render_header, render_kv_table, render_table};
+use host::theme::{muted, render_header, render_kv_table, render_table, truncate_single_line};
 use proto::capability::CapabilityExposure;
 
 use crate::contract::{
@@ -15,10 +15,7 @@ use crate::env::detect_color_mode;
 
 /// Prints `val` as pretty-printed JSON to `stdout`.
 pub fn print_json<T: serde::Serialize>(val: &T) -> Result<()> {
-    let rendered = serde_json::to_string_pretty(val)
-        .map_err(|err| McpError::InvalidArgument(format!("failed to render JSON output: {err}")))?;
-    println!("{rendered}");
-    Ok(())
+    host::theme::print_json(val).map_err(|err| McpError::InvalidArgument(err.to_string()))
 }
 
 /// Formats an [`McpServerState`] as a concise lowercase status label.
@@ -231,15 +228,4 @@ fn build_mcp_detail_rows(detail: &McpServerDetail) -> Vec<(&'static str, String)
         rows.push(("Last Error", err.clone()));
     }
     rows
-}
-
-fn truncate_single_line(raw: &str, max_chars: usize) -> String {
-    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut chars = collapsed.chars();
-    let head: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{head}…")
-    } else {
-        head
-    }
 }

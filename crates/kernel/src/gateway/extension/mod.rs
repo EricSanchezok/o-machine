@@ -1,0 +1,658 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Unified Extension Plane session lifecycle ([`ExtensionSession`]), least-privilege Upcall
+//! authorization, transactional monotonic `epoch` takeover, and coordination across the three
+//! symmetric remote bridges (`capability`, `hook`, `control`) plus `Observe` streaming.
+
+mod capability;
+mod control;
+mod hook;
+mod pending;
+
+use std::collections::HashMap;
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use proto::capability::CapabilityGroup;
+use proto::event::Part;
+use proto::hook::{HookMeta, HookOutput};
+use proto::wire::{
+    EXTENSION_PROTOCOL_VERSION, ExtensionClientFrame, ExtensionRegistration, ExtensionServerFrame,
+};
+use proto::{ExtensionPermissions, SourceId, UpcallKind, Value};
+use tokio::sync::mpsc;
+
+use self::capability::build_remote_capability_groups;
+use self::control::{build_remote_control_namespaces, decode_remote_control_error};
+use self::hook::build_remote_hooks;
+use self::pending::PendingExtensionCalls;
+use crate::cancel::CancelToken;
+use crate::error::{KernelError, Result};
+use crate::gateway::Gateway;
+use crate::observe::ObserveSubscription;
+
+const EXTENSION_CHANNEL_CAPACITY: usize = 256;
+pub(super) const REMOTE_CANCEL_SEND_TIMEOUT: Duration = Duration::from_millis(50);
+
+struct ActiveExtensionSession {
+    epoch: u64,
+    token_id: String,
+    outbound_tx: mpsc::Sender<ExtensionServerFrame>,
+    revoked: CancelToken,
+}
+
+/// Extension Plane registry state owned by [`Gateway`] (symmetric with `DataPlaneState`).
+pub(super) struct ExtensionPlaneState {
+    next_epoch: u64,
+    sessions: HashMap<SourceId, ActiveExtensionSession>,
+    pending: Arc<PendingExtensionCalls>,
+    active_before_input: Arc<RwLock<HashMap<SourceId, usize>>>,
+    call_seq: Arc<AtomicU64>,
+}
+
+impl Default for ExtensionPlaneState {
+    fn default() -> Self {
+        Self {
+            next_epoch: 0,
+            sessions: HashMap::new(),
+            pending: Arc::new(PendingExtensionCalls::default()),
+            active_before_input: Arc::new(RwLock::new(HashMap::new())),
+            call_seq: Arc::new(AtomicU64::new(1)),
+        }
+    }
+}
+
+/// Result returned by [`Gateway::handle_extension_frame`].
+#[derive(Debug)]
+pub enum ExtensionFrameAction {
+    /// Normal frame handled (`true` when a pending call or capability state was updated).
+    Handled(bool),
+    /// Extension updated its live `Observe` subscription (`None` unsubscribes).
+    SetObserve(Option<ObserveSubscription>),
+}
+
+/// Active Extension Plane session handle returned when a local extension or remote node connects.
+pub struct ExtensionSession {
+    gateway: Arc<Gateway>,
+    source_id: SourceId,
+    epoch: u64,
+    permissions: Option<ExtensionPermissions>,
+    revoked: CancelToken,
+    closed: bool,
+}
+
+impl std::fmt::Debug for ExtensionSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExtensionSession")
+            .field("source_id", &self.source_id)
+            .field("epoch", &self.epoch)
+            .field("closed", &self.closed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ExtensionSession {
+    /// Returns the authenticated [`SourceId`] bound to this extension session.
+    #[inline]
+    pub fn source_id(&self) -> &SourceId {
+        &self.source_id
+    }
+
+    /// Returns the monotonic `epoch` assigned to this connection.
+    #[inline]
+    pub const fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Returns the least-privilege [`ExtensionPermissions`] bound to this session (`None` = full device/operator token).
+    #[inline]
+    pub const fn permissions(&self) -> Option<&ExtensionPermissions> {
+        self.permissions.as_ref()
+    }
+
+    /// Cancellation token fired immediately if the bearer token is revoked or superseded by a newer epoch.
+    #[inline]
+    pub fn revoked_token(&self) -> &CancelToken {
+        &self.revoked
+    }
+
+    /// Explicitly disconnects this session and atomically cleans up all four Upcall registries.
+    pub fn disconnect(mut self) {
+        self.closed = true;
+        self.gateway
+            .disconnect_extension_epoch(&self.source_id, self.epoch);
+    }
+}
+
+impl Drop for ExtensionSession {
+    fn drop(&mut self) {
+        if !self.closed {
+            self.gateway
+                .disconnect_extension_epoch(&self.source_id, self.epoch);
+        }
+    }
+}
+
+struct MountUpcallRequest<'a> {
+    source_id: &'a SourceId,
+    epoch: u64,
+    prepared_groups: Vec<(String, CapabilityGroup)>,
+    hooks: Vec<HookMeta>,
+    control_namespaces: Vec<String>,
+    outbound_tx: &'a mpsc::Sender<ExtensionServerFrame>,
+    pending: &'a PendingExtensionCalls,
+    active_before_input: &'a Arc<RwLock<HashMap<SourceId, usize>>>,
+    call_seq: &'a Arc<AtomicU64>,
+}
+
+impl Gateway {
+    /// Returns `true` when `source_id` currently has an in-flight `HookPoint::BeforeInput`
+    /// invocation, used by `timeline.submit` to prevent synchronous re-entrancy deadlocks.
+    pub(super) fn is_source_in_before_input(&self, source_id: &SourceId) -> bool {
+        let active = Arc::clone(
+            &self
+                .extension_plane
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .active_before_input,
+        );
+        let guard = active
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.contains_key(source_id)
+    }
+
+    /// Authenticates an Extension Plane connection, enforces least-privilege [`ExtensionPermissions`],
+    /// transactionally validates and mounts all declared Upcalls across the four kernel registries,
+    /// and returns the session handle, outbound receiver (seeded with `Registered`), and optional
+    /// `Observe` subscription.
+    pub fn connect_extension(
+        self: &Arc<Self>,
+        token: &str,
+        registration: ExtensionRegistration,
+    ) -> Result<(
+        ExtensionSession,
+        mpsc::Receiver<ExtensionServerFrame>,
+        Option<ObserveSubscription>,
+    )> {
+        let (token_id, policy) = self.tokens.authenticate_with_id(token)?;
+        if !policy.planes.extension {
+            return Err(KernelError::Unauthorized(format!(
+                "token for '{}' lacks extension-plane permission",
+                policy.source_id
+            )));
+        }
+        if policy.source_id != registration.source.id {
+            return Err(KernelError::Unauthorized(format!(
+                "token bound to '{}' cannot register extension as '{}'",
+                policy.source_id, registration.source.id
+            )));
+        }
+        if let Some(perms) = &policy.extension {
+            let expected = perms.extension_id.source_id();
+            if policy.source_id != expected {
+                return Err(KernelError::Unauthorized(format!(
+                    "extension token source_id '{}' does not match canonical '{expected}'",
+                    policy.source_id
+                )));
+            }
+        }
+        if registration.protocol_version != EXTENSION_PROTOCOL_VERSION {
+            return Err(KernelError::InvalidArgument(format!(
+                "unsupported extension protocol_version '{}' (expected '{EXTENSION_PROTOCOL_VERSION}')",
+                registration.protocol_version
+            )));
+        }
+        authorize_registration(policy.extension.as_ref(), &registration)?;
+
+        let source_id = registration.source.id.clone();
+        let (outbound_tx, outbound_rx) = mpsc::channel(EXTENSION_CHANNEL_CAPACITY);
+        let revoked = CancelToken::new();
+
+        // Serialize registration validation + registry swap under `extension_plane` write lock so
+        // concurrent reconnects cannot race between pre-validation and registry replacement.
+        let (epoch, pending, superseded) = {
+            let mut plane = self
+                .extension_plane
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+            let prepared_groups = self
+                .capabilities
+                .validate_remote_groups(&source_id, registration.capability_groups)?;
+            self.hooks
+                .validate_remote_hooks(&source_id, &registration.hooks)?;
+            self.validate_remote_control_namespaces(&source_id, &registration.control_namespaces)?;
+
+            plane.next_epoch += 1;
+            let epoch = plane.next_epoch;
+            let pending = Arc::clone(&plane.pending);
+            let active_before_input = Arc::clone(&plane.active_before_input);
+            let call_seq = Arc::clone(&plane.call_seq);
+
+            self.mount_extension_upcalls(MountUpcallRequest {
+                source_id: &source_id,
+                epoch,
+                prepared_groups,
+                hooks: registration.hooks,
+                control_namespaces: registration.control_namespaces,
+                outbound_tx: &outbound_tx,
+                pending: &pending,
+                active_before_input: &active_before_input,
+                call_seq: &call_seq,
+            })?;
+
+            let prev = plane.sessions.insert(
+                source_id.clone(),
+                ActiveExtensionSession {
+                    epoch,
+                    token_id,
+                    outbound_tx: outbound_tx.clone(),
+                    revoked: revoked.clone(),
+                },
+            );
+            self.metrics
+                .set_active_extension_sessions(plane.sessions.len());
+            (epoch, pending, prev)
+        };
+
+        if let Some(old) = superseded {
+            old.revoked.cancel();
+            pending.fail_epoch(&source_id, old.epoch);
+            self.capabilities
+                .release_remote_epoch_leases(&source_id, old.epoch);
+        }
+
+        let observe_sub = registration.observe.map(|f| self.observe.subscribe(f));
+        let _ = outbound_tx.try_send(ExtensionServerFrame::Registered {
+            protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
+            epoch,
+        });
+
+        let session = ExtensionSession {
+            gateway: Arc::clone(self),
+            source_id,
+            epoch,
+            permissions: policy.extension,
+            revoked,
+            closed: false,
+        };
+        Ok((session, outbound_rx, observe_sub))
+    }
+
+    fn mount_extension_upcalls(&self, req: MountUpcallRequest<'_>) -> Result<()> {
+        let cap_groups = build_remote_capability_groups(
+            req.source_id,
+            req.epoch,
+            req.prepared_groups,
+            req.outbound_tx,
+            req.pending,
+            req.call_seq,
+        );
+        let hook_entries = build_remote_hooks(
+            req.source_id,
+            req.epoch,
+            req.hooks,
+            req.outbound_tx,
+            req.pending,
+            req.active_before_input,
+            req.call_seq,
+        );
+        let control_entries = build_remote_control_namespaces(
+            req.source_id,
+            req.epoch,
+            req.control_namespaces,
+            req.outbound_tx,
+            req.pending,
+            req.call_seq,
+        );
+        self.capabilities
+            .replace_remote_groups(req.source_id, req.epoch, cap_groups)?;
+        self.hooks
+            .replace_remote_hooks(req.source_id, req.epoch, hook_entries)?;
+        self.replace_remote_control_namespaces(req.source_id, req.epoch, control_entries)?;
+        Ok(())
+    }
+
+    /// Processes an inbound client frame from an authenticated [`ExtensionSession`].
+    pub fn handle_extension_frame(
+        &self,
+        session: &ExtensionSession,
+        frame: ExtensionClientFrame,
+    ) -> Result<ExtensionFrameAction> {
+        let src = session.source_id();
+        let epoch = session.epoch();
+        match frame {
+            ExtensionClientFrame::Register(_) => Err(KernelError::InvalidArgument(
+                "initial registration already completed; reconnect or use capabilities_sync / observe_subscribe"
+                    .to_owned(),
+            )),
+            ExtensionClientFrame::CapabilitiesSync { groups } => {
+                if let Some(perms) = session.permissions()
+                    && !perms.allows_upcall(UpcallKind::Capability)
+                {
+                    return Err(KernelError::Unauthorized(format!(
+                        "extension '{}' lacks 'capability' upcall permission",
+                        perms.extension_id
+                    )));
+                }
+                self.sync_extension_capabilities(src, epoch, groups)?;
+                Ok(ExtensionFrameAction::Handled(true))
+            }
+            ExtensionClientFrame::CapabilityProgress { call_id, .. } => {
+                let touched = self
+                    .pending_calls()
+                    .capabilities
+                    .touch_heartbeat(src, epoch, &call_id);
+                Ok(ExtensionFrameAction::Handled(touched))
+            }
+            ExtensionClientFrame::CapabilityResult {
+                call_id,
+                parts,
+                is_error,
+            } => {
+                let done = self.complete_capability_call(src, epoch, &call_id, parts, is_error);
+                Ok(ExtensionFrameAction::Handled(done))
+            }
+            ExtensionClientFrame::HookProgress { call_id, .. } => {
+                let touched = self
+                    .pending_calls()
+                    .hooks
+                    .touch_heartbeat(src, epoch, &call_id);
+                Ok(ExtensionFrameAction::Handled(touched))
+            }
+            ExtensionClientFrame::HookResult {
+                call_id,
+                output,
+                error,
+            } => {
+                let done = self.complete_hook_call(src, epoch, &call_id, output, error);
+                Ok(ExtensionFrameAction::Handled(done))
+            }
+            ExtensionClientFrame::ObserveSubscribe { filter } => {
+                if filter.is_some()
+                    && let Some(perms) = session.permissions()
+                    && !perms.allows_upcall(UpcallKind::Observe)
+                {
+                    return Err(KernelError::Unauthorized(format!(
+                        "extension '{}' lacks 'observe' upcall permission",
+                        perms.extension_id
+                    )));
+                }
+                let next_sub = filter.map(|f| self.observe.subscribe(f));
+                Ok(ExtensionFrameAction::SetObserve(next_sub))
+            }
+            ExtensionClientFrame::ControlResult {
+                call_id,
+                ok,
+                payload,
+            } => {
+                let done = self.complete_control_call(src, epoch, &call_id, ok, payload);
+                Ok(ExtensionFrameAction::Handled(done))
+            }
+        }
+    }
+
+    /// Returns the active monotonic `epoch` if `source_id` currently has a live Extension Plane session.
+    #[must_use]
+    pub fn extension_session_epoch(&self, source_id: &SourceId) -> Option<u64> {
+        self.extension_plane
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sessions
+            .get(source_id)
+            .map(|s| s.epoch)
+    }
+
+    fn sync_extension_capabilities(
+        &self,
+        source_id: &SourceId,
+        epoch: u64,
+        groups: Vec<CapabilityGroup>,
+    ) -> Result<()> {
+        let (outbound_tx, pending, call_seq) = {
+            let plane = self
+                .extension_plane
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(active) = plane.sessions.get(source_id) else {
+                return Err(KernelError::ExtensionDisconnected {
+                    source_id: source_id.clone(),
+                    call_id: "capabilities_sync".to_owned(),
+                });
+            };
+            if active.epoch != epoch {
+                return Ok(());
+            }
+            (
+                active.outbound_tx.clone(),
+                Arc::clone(&plane.pending),
+                Arc::clone(&plane.call_seq),
+            )
+        };
+
+        let prepared = self
+            .capabilities
+            .validate_remote_groups(source_id, groups)?;
+        let built = build_remote_capability_groups(
+            source_id,
+            epoch,
+            prepared,
+            &outbound_tx,
+            &pending,
+            &call_seq,
+        );
+        self.capabilities
+            .replace_remote_groups(source_id, epoch, built)
+    }
+
+    fn complete_capability_call(
+        &self,
+        source_id: &SourceId,
+        epoch: u64,
+        call_id: &str,
+        parts: Vec<Part>,
+        is_error: bool,
+    ) -> bool {
+        let Some(entry) = self
+            .pending_calls()
+            .capabilities
+            .take_for_epoch(source_id, epoch, call_id)
+        else {
+            return false;
+        };
+        let outcome = if is_error {
+            let text_segments: Vec<&str> = parts
+                .iter()
+                .filter_map(|p| match p {
+                    Part::Text { text } if !text.is_empty() => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let msg = if text_segments.is_empty() {
+                format!("remote capability error on '{call_id}'")
+            } else {
+                text_segments.join("\n")
+            };
+            Err(KernelError::CapabilityFailed(msg))
+        } else {
+            Ok(parts)
+        };
+        let _ = entry.tx.send(outcome);
+        true
+    }
+
+    fn complete_hook_call(
+        &self,
+        source_id: &SourceId,
+        epoch: u64,
+        call_id: &str,
+        output: Option<HookOutput>,
+        error: Option<String>,
+    ) -> bool {
+        let Some(entry) = self
+            .pending_calls()
+            .hooks
+            .take_for_epoch(source_id, epoch, call_id)
+        else {
+            return false;
+        };
+        let outcome = match (output, error) {
+            (_, Some(err)) => Err(KernelError::HookFailed {
+                hook_id: call_id.to_owned(),
+                message: err,
+            }),
+            (Some(out), None) => Ok(out),
+            (None, None) => Err(KernelError::HookFailed {
+                hook_id: call_id.to_owned(),
+                message: "remote hook returned neither output nor error".to_owned(),
+            }),
+        };
+        let _ = entry.tx.send(outcome);
+        true
+    }
+
+    fn complete_control_call(
+        &self,
+        source_id: &SourceId,
+        epoch: u64,
+        call_id: &str,
+        ok: bool,
+        payload: Value,
+    ) -> bool {
+        let Some(entry) = self
+            .pending_calls()
+            .controls
+            .take_for_epoch(source_id, epoch, call_id)
+        else {
+            return false;
+        };
+        let outcome = if ok {
+            Ok(payload)
+        } else {
+            Err(decode_remote_control_error(&payload))
+        };
+        let _ = entry.tx.send(outcome);
+        true
+    }
+
+    pub(super) fn disconnect_extension_epoch(&self, source_id: &SourceId, epoch: u64) {
+        let pending = {
+            let mut plane = self
+                .extension_plane
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if plane
+                .sessions
+                .get(source_id)
+                .is_some_and(|s| s.epoch == epoch)
+            {
+                plane.sessions.remove(source_id);
+                self.metrics
+                    .set_active_extension_sessions(plane.sessions.len());
+            }
+            Arc::clone(&plane.pending)
+        };
+
+        self.capabilities.unregister_remote_epoch(source_id, epoch);
+        let _ = self.hooks.unregister_remote_epoch(source_id, epoch);
+        let _ = self.unregister_remote_control_namespaces(source_id, epoch);
+        pending.fail_epoch(source_id, epoch);
+    }
+
+    pub(super) fn disconnect_extension_sessions_for_token(&self, token_id: &str) -> usize {
+        let (evicted, pending) = {
+            let mut plane = self
+                .extension_plane
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let matches: Vec<(SourceId, u64, CancelToken)> = plane
+                .sessions
+                .iter()
+                .filter(|(_, s)| s.token_id == token_id)
+                .map(|(src, s)| (src.clone(), s.epoch, s.revoked.clone()))
+                .collect();
+            for (src, _, _) in &matches {
+                plane.sessions.remove(src);
+            }
+            if !matches.is_empty() {
+                self.metrics
+                    .set_active_extension_sessions(plane.sessions.len());
+            }
+            (matches, Arc::clone(&plane.pending))
+        };
+
+        let count = evicted.len();
+        for (src, epoch, revoked) in evicted {
+            revoked.cancel();
+            self.capabilities.unregister_remote_epoch(&src, epoch);
+            let _ = self.hooks.unregister_remote_epoch(&src, epoch);
+            let _ = self.unregister_remote_control_namespaces(&src, epoch);
+            pending.fail_epoch(&src, epoch);
+        }
+        count
+    }
+
+    fn pending_calls(&self) -> Arc<PendingExtensionCalls> {
+        Arc::clone(
+            &self
+                .extension_plane
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pending,
+        )
+    }
+}
+
+fn authorize_registration(
+    permissions: Option<&ExtensionPermissions>,
+    reg: &ExtensionRegistration,
+) -> Result<()> {
+    let Some(perms) = permissions else {
+        return Ok(());
+    };
+    let ext_id = &perms.extension_id;
+    if !reg.capability_groups.is_empty() && !perms.allows_upcall(UpcallKind::Capability) {
+        return Err(KernelError::Unauthorized(format!(
+            "extension '{ext_id}' lacks 'capability' upcall permission"
+        )));
+    }
+    if !reg.hooks.is_empty() {
+        if !perms.allows_upcall(UpcallKind::Hook) {
+            return Err(KernelError::Unauthorized(format!(
+                "extension '{ext_id}' lacks 'hook' upcall permission"
+            )));
+        }
+        for hook in &reg.hooks {
+            if !perms.allows_hook_point(hook.point) {
+                return Err(KernelError::Unauthorized(format!(
+                    "extension '{ext_id}' is not authorized to register hook at '{}'",
+                    hook.point.as_str()
+                )));
+            }
+        }
+    }
+    if reg.observe.is_some() && !perms.allows_upcall(UpcallKind::Observe) {
+        return Err(KernelError::Unauthorized(format!(
+            "extension '{ext_id}' lacks 'observe' upcall permission"
+        )));
+    }
+    if !reg.control_namespaces.is_empty() {
+        if !perms.allows_upcall(UpcallKind::Control) {
+            return Err(KernelError::Unauthorized(format!(
+                "extension '{ext_id}' lacks 'control' upcall permission"
+            )));
+        }
+        for ns in &reg.control_namespaces {
+            if !perms.allows_control_namespace(ns) {
+                return Err(KernelError::Unauthorized(format!(
+                    "extension '{ext_id}' is not authorized to register control namespace '{ns}'"
+                )));
+            }
+        }
+    }
+    Ok(())
+}

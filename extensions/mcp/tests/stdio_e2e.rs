@@ -8,7 +8,7 @@
 //! `env_audit` tool (proving `env_clear()` blocks ambient provider keys while forwarding
 //! allowlisted + host `SecretStore` secret env vars).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::io::Write as _;
 use std::process::ExitCode;
@@ -24,7 +24,7 @@ use kernel::oracle::{FinishReason, InferDelta, InferOutcome, InferRequest, Model
 use kernel::store::{BlobStore, BotStatus, Timeline};
 use kernel::telemetry::Usage;
 use kernel::{Kernel, KernelConfig, SystemClock};
-use mcp::{
+use om_ext_mcp::{
     GatewayMcpHostPort, MCP_CONTROL_NAMESPACE, McpControlClient as _, McpEnvSnapshot, McpManager,
     McpManagerConfig, McpPinPolicy, McpSecretUpdate, McpServerSpec, McpServerState,
     McpTransportSpec,
@@ -32,7 +32,7 @@ use mcp::{
 use proto::capability::{CapabilityCall, CapabilityExposure};
 use proto::event::{AssistantTurn, EventKind, Part, Source};
 use proto::wire::{EXTENSION_PROTOCOL_VERSION, ExtensionRegistration};
-use proto::{ExtensionPermissions, SourceId, SyscallAccess, UpcallAccess};
+use proto::{ExtensionId, ExtensionPermissions, SourceId, SyscallScope, UpcallKind};
 use rmcp::ServerHandler;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData,
@@ -238,24 +238,13 @@ async fn start_stdio_gateway(
         .set_memory_token(admin_token, TokenPolicy::full(SourceId::new("cli:stdio")?))?;
     kernel.gateway().set_memory_token(
         ext_token,
-        TokenPolicy::extension(
-            SourceId::new("ext:mcp")?,
-            ExtensionPermissions {
-                extension_id: "mcp".to_owned(),
-                upcalls: UpcallAccess {
-                    capability: true,
-                    control: true,
-                    ..UpcallAccess::NONE
-                },
-                syscalls: SyscallAccess {
-                    storage: true,
-                    secrets: true,
-                    ..SyscallAccess::NONE
-                },
-                hook_points: Vec::new(),
-                control_namespaces: vec![MCP_CONTROL_NAMESPACE.to_owned()],
-            },
-        ),
+        TokenPolicy::extension(ExtensionPermissions {
+            extension_id: ExtensionId::new("mcp")?,
+            upcalls: BTreeSet::from([UpcallKind::Capability, UpcallKind::Control]),
+            syscalls: BTreeSet::from([SyscallScope::Storage, SyscallScope::Secrets]),
+            hook_points: BTreeSet::new(),
+            control_namespaces: BTreeSet::from([MCP_CONTROL_NAMESPACE.to_owned()]),
+        }),
     )?;
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;

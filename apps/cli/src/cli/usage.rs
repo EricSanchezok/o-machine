@@ -42,7 +42,8 @@ pub async fn run_usage(
     if args.list {
         let records = target
             .client
-            .list_usage(
+            .telemetry()
+            .usage_list(
                 args.start_ms,
                 args.end_ms,
                 args.caller.as_deref(),
@@ -57,6 +58,7 @@ pub async fn run_usage(
     } else {
         let summary = target
             .client
+            .telemetry()
             .usage_summary(args.start_ms, args.end_ms, args.caller.as_deref())
             .await?;
         if json_out {

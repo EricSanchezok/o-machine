@@ -1,0 +1,96 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! `bot.{roster,get,query,spawn,talk,stop,close}` Control Plane RPC handlers.
+
+use proto::Value;
+use proto::event::{Part, Priority};
+use serde_json::json;
+
+use super::required_str;
+use crate::bot::BotPool;
+use crate::capability::Caller;
+use crate::error::{KernelError, Result};
+use crate::gateway::Gateway;
+use crate::store::BotQuery;
+
+pub(super) async fn dispatch(gw: &Gateway, op: &str, payload: Value) -> Result<Value> {
+    match op {
+        "bot.roster" => Ok(json!({ "bots": gw.bots.roster_snapshot().as_ref() })),
+        "bot.get" => {
+            let id = BotPool::parse_bot_id(required_str(&payload, "bot_id")?)?;
+            let bot = gw.bots.get(&id).await?;
+            Ok(json!({ "bot": bot }))
+        }
+        "bot.query" => handle_query(gw, payload).await,
+        "bot.spawn" => handle_spawn(gw, &payload).await,
+        "bot.talk" => handle_talk(gw, &payload).await,
+        "bot.stop" => {
+            let id = BotPool::parse_bot_id(required_str(&payload, "bot_id")?)?;
+            let stopped = gw.bots.stop(&id).await?;
+            Ok(json!({ "bot_id": id, "stopped": stopped }))
+        }
+        "bot.close" => {
+            let id = BotPool::parse_bot_id(required_str(&payload, "bot_id")?)?;
+            let bot = gw.bots.close(&id).await?;
+            Ok(json!({ "bot": bot }))
+        }
+        _ => Err(KernelError::InvalidArgument(format!(
+            "unknown bot op '{op}'"
+        ))),
+    }
+}
+
+async fn handle_query(gw: &Gateway, mut payload: Value) -> Result<Value> {
+    if payload.get("limit").is_none()
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("limit".to_owned(), json!(50));
+    }
+    let mut query: BotQuery = serde_json::from_value(payload)
+        .map_err(|e| KernelError::InvalidArgument(format!("invalid bot.query payload: {e}")))?;
+    query.limit = query.limit.clamp(1, 200);
+    let page = gw.bots.query(&query).await?;
+    Ok(serde_json::to_value(page).unwrap_or_else(|_| json!({})))
+}
+
+async fn handle_spawn(gw: &Gateway, payload: &Value) -> Result<Value> {
+    let name = required_str(payload, "name")?.to_owned();
+    let role = required_str(payload, "role")?.to_owned();
+    let instructions = payload
+        .get("instructions")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let initial_parts = match payload.get("parts") {
+        Some(Value::Null) | None => None,
+        Some(v) => Some(
+            serde_json::from_value::<Vec<Part>>(v.clone())
+                .map_err(|e| KernelError::InvalidArgument(format!("invalid 'parts': {e}")))?,
+        ),
+    };
+    let bot = gw
+        .bots
+        .spawn(name, role, instructions, initial_parts)
+        .await?;
+    Ok(json!({ "bot": bot }))
+}
+
+async fn handle_talk(gw: &Gateway, payload: &Value) -> Result<Value> {
+    let bot_id = BotPool::parse_bot_id(required_str(payload, "bot_id")?)?;
+    let parts_val = payload
+        .get("parts")
+        .cloned()
+        .ok_or_else(|| KernelError::InvalidArgument("missing field 'parts'".to_owned()))?;
+    let parts: Vec<Part> = serde_json::from_value(parts_val)
+        .map_err(|e| KernelError::InvalidArgument(format!("invalid 'parts': {e}")))?;
+    let priority = match payload.get("priority") {
+        Some(Value::Null) | None => Priority::Normal,
+        Some(v) => serde_json::from_value(v.clone())
+            .map_err(|e| KernelError::InvalidArgument(format!("invalid 'priority': {e}")))?,
+    };
+    gw.bots
+        .talk(&Caller::Foreground, &bot_id, parts, priority)
+        .await?;
+    Ok(json!({ "bot_id": bot_id, "delivered": true }))
+}

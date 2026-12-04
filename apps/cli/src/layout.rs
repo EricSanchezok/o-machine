@@ -17,7 +17,7 @@
 use std::path::{Path, PathBuf};
 
 use host::fs::{ensure_secure_dir, normalize_lexical};
-use proto::identity::is_valid_extension_id;
+use proto::ExtensionId;
 
 use crate::error::{CliError, Result};
 
@@ -113,13 +113,8 @@ impl ClientLayout {
 
     /// Validates `extension_id` and returns `<root_dir>/extensions/om-<id>` (`.exe` on Windows).
     pub fn extension_cli_path(&self, extension_id: &str) -> Result<PathBuf> {
-        let clean = extension_id.trim();
-        if !is_valid_extension_id(clean) {
-            return Err(CliError::InvalidArgument(format!(
-                "invalid extension id '{extension_id}' (expected 1..=30 lowercase ASCII [a-z0-9_-])"
-            )));
-        }
-        Ok(self.extensions.join(companion_cli_filename(clean)))
+        let id = ExtensionId::new(extension_id.trim())?;
+        Ok(self.extensions.join(companion_cli_filename(id.as_str())))
     }
 
     /// Path to the persistent interactive `chat` REPL history file (`<root_dir>/history.txt`).

@@ -13,17 +13,7 @@ args = []
 cli_command = "bin/om-mcp"
 pass_env = []
 
-[permissions.upcalls]
-capability = true
-hook = false
-observe = false
-control = true
-hook_points = []
+[permissions]
+upcalls = ["capability", "control"]
 control_namespaces = ["mcp"]
-
-[permissions.syscalls]
-storage = true
-timeline = false
-prompt = false
-inference = false
-secrets = true
+syscalls = ["storage", "secrets"]

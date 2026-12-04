@@ -7,6 +7,7 @@ members = [
     "crates/oracle",
     "crates/gateway",
     "crates/host",
+    "crates/ext-sdk",
     "extensions/mcp",
     "apps/server",
     "apps/cli",
@@ -25,8 +26,8 @@ kernel = { path = "crates/kernel" }
 storage = { path = "crates/storage" }
 oracle = { path = "crates/oracle" }
 gateway = { path = "crates/gateway", default-features = false }
-host = { path = "crates/host" }
-mcp = { path = "extensions/mcp", default-features = false }
+host = { path = "crates/host", default-features = false }
+ext-sdk = { path = "crates/ext-sdk", default-features = false }
 
 async-trait = "0.1.92"
 axum = { version = "0.8", features = ["ws", "http2"] }

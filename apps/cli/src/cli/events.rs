@@ -42,7 +42,8 @@ pub async fn run_events(
 
     let events = target
         .client
-        .list_events(&timeline, args.since, Some(args.limit))
+        .timeline()
+        .events(&timeline, args.since, Some(args.limit))
         .await?;
     if json_out {
         print_json(&json!({ "timeline": timeline, "events": events }))?;

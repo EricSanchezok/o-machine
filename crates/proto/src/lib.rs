@@ -5,28 +5,45 @@
 //! Pure serializable domain and three-plane wire contracts for O-Machine.
 //!
 //! Module dependency order inside `proto` is strictly acyclic:
-//! `id` <- `capability` <- `event` <- `hook` <- `identity` <- `wire` <- `observe` <- `compat`.
+//! `id` / `permissions` <- `actor` <- `capability` <- `event` <- `hook` <- `identity` <- `pairing`
+//! <- `telemetry` <- `oracle` <- `store` <- `runtime` <- `wire` <- `observe` <- `extension`
+//! <- `control` <- `compat`.
 
+pub mod actor;
+#[cfg(feature = "cancel")]
+pub mod cancel;
 pub mod capability;
 pub mod compat;
+pub mod control;
 pub mod event;
 pub mod extension;
 pub mod hook;
 pub mod id;
 pub mod identity;
 pub mod observe;
+pub mod oracle;
+pub mod pairing;
+pub mod permissions;
+pub mod runtime;
+pub mod store;
+pub mod telemetry;
 pub mod wire;
 
+pub use actor::Actor;
 pub use bytes::Bytes;
+#[cfg(feature = "cancel")]
+pub use cancel::{CancelGuard, CancelToken};
 pub use compat::{Upcast, WIRE_SCHEMA_VERSION};
 pub use event::Priority;
 pub use extension::{
     EXT_CONTROL_NAMESPACE, EXTENSION_MANIFEST_FILE, EXTENSION_MANIFEST_SCHEMA_VERSION,
-    ExtensionDetail, ExtensionInstallResult, ExtensionManifest, ExtensionRemoveResult,
-    ExtensionRuntimeState, ExtensionSummary,
+    ExtensionDetail, ExtensionInstallRequest, ExtensionInstallResult, ExtensionManifest,
+    ExtensionRemoveResult, ExtensionRuntimeState, ExtensionSummary, is_forbidden_pass_env_key,
 };
-pub use id::{BlobId, BotId, IdError, MACHINE_ID_PREFIX, MachineId, SourceId};
-pub use identity::{ExtensionPermissions, PlaneAccess, SyscallAccess, UpcallAccess};
+pub use id::{BlobId, BotId, ExtensionId, IdError, MACHINE_ID_PREFIX, MachineId, SourceId};
+pub use permissions::{
+    ExtensionPermissions, PlaneAccess, SyscallScope, TokenPolicy, TokenSummary, UpcallKind,
+};
 
 /// Dynamic JSON value shared across structured payloads and arguments.
 pub type Value = serde_json::Value;

@@ -10,14 +10,14 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::Duration;
 
+use host::process::{compute_jittered_backoff, spawn_bounded_pipe_drain};
 use http::{HeaderName, HeaderValue};
 use process_wrap::tokio::{CommandWrap, KillOnDrop};
 use proto::SourceId;
 use proto::capability::{CapabilityGroup, CapabilitySpec, encode_remote_capability_name};
-use rand::RngExt as _;
 use rmcp::model::Tool;
 use rmcp::service::{Peer, QuitReason, RoleClient, RunningServiceCancellationToken, serve_client};
 use rmcp::transport::TokioChildProcess;
@@ -26,8 +26,7 @@ use rmcp::transport::streamable_http_client::{
     StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
 };
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt as _, BufReader};
-use tokio::process::{ChildStderr, Command};
+use tokio::process::Command;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -60,7 +59,8 @@ const MAX_HTTP_ERROR_BYTES: usize = 64 * 1024;
 const MAX_STDERR_LINES: usize = 32;
 const MAX_STDERR_LINE_BYTES: usize = 256;
 
-/// Persistent record written atomically into host `StateStore` at `"ext:mcp:server:<name>"`.
+/// Persistent record written atomically into host `StateStore` at relative `"server:<name>"`
+/// (transparently scoped by the server to `"ext:mcp:server:<name>"`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct StoredServerRecord {
     pub(crate) spec: McpServerSpec,
@@ -165,7 +165,7 @@ pub(crate) struct ServerSnapshot {
     pub(crate) tools: Vec<McpToolSummary>,
     pub(crate) last_error: Option<String>,
     pub(crate) cached_auth_challenge: Option<String>,
-    pub(crate) stderr_tail: VecDeque<String>,
+    pub(crate) stderr_tail: Arc<StdMutex<VecDeque<String>>>,
 }
 
 impl ServerSnapshot {
@@ -192,7 +192,7 @@ impl ServerSnapshot {
             tools: Vec::new(),
             last_error: None,
             cached_auth_challenge: None,
-            stderr_tail: VecDeque::with_capacity(MAX_STDERR_LINES),
+            stderr_tail: Arc::new(StdMutex::new(VecDeque::with_capacity(MAX_STDERR_LINES))),
         }
     }
 
@@ -239,7 +239,13 @@ impl ServerSnapshot {
             pinned_manifest_sha256: self.pinned_manifest_sha256.clone(),
             server_info: self.server_info.clone(),
             tools: self.tools.clone(),
-            stderr_tail: self.stderr_tail.iter().cloned().collect(),
+            stderr_tail: self
+                .stderr_tail
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .cloned()
+                .collect(),
         }
     }
 }
@@ -678,10 +684,19 @@ impl ServerActor {
             if let Some(prev) = self.pending_stderr_task.take() {
                 prev.abort();
             }
-            self.pending_stderr_task = Some(spawn_stderr_drain(
-                self.name.clone(),
+            let ring = Arc::clone(
+                &self
+                    .snapshot
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .stderr_tail,
+            );
+            self.pending_stderr_task = Some(spawn_bounded_pipe_drain(
+                format!("mcp:{}", self.name),
+                "stderr",
                 stderr,
-                Arc::clone(&self.snapshot),
+                Some((ring, MAX_STDERR_LINES)),
+                MAX_STDERR_LINE_BYTES,
             ));
         }
 
@@ -991,7 +1006,8 @@ impl ServerActor {
 
     async fn record_connect_failure(&mut self, reason: &str) -> Instant {
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-        let delay = compute_jittered_backoff(self.consecutive_failures);
+        let delay =
+            compute_jittered_backoff(self.consecutive_failures, BASE_BACKOFF_MS, MAX_BACKOFF_MS);
         if self.consecutive_failures >= CIRCUIT_BREAKER_THRESHOLD {
             warn!(
                 server = %self.name,
@@ -1299,55 +1315,10 @@ fn resolve_stdio_cwd(workspace_dir: &Path, configured: Option<&str>) -> Result<P
     Ok(target)
 }
 
-fn spawn_stderr_drain(
-    server_name: String,
-    stderr: ChildStderr,
-    snapshot: Arc<RwLock<ServerSnapshot>>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut reader = BufReader::new(stderr);
-        let mut line_buf = Vec::new();
-        loop {
-            line_buf.clear();
-            match reader.read_until(b'\n', &mut line_buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    let text = String::from_utf8_lossy(&line_buf);
-                    let trimmed = text.trim_end_matches(['\r', '\n']);
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    let capped = truncate_utf8(trimmed, MAX_STDERR_LINE_BYTES);
-                    tracing::debug!(server = %server_name, stderr = %capped, "mcp stdio stderr");
-                    let mut snap = snapshot
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if snap.stderr_tail.len() >= MAX_STDERR_LINES {
-                        snap.stderr_tail.pop_front();
-                    }
-                    snap.stderr_tail.push_back(capped);
-                }
-            }
-        }
-    })
-}
-
 fn earliest_deadline(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
     match (a, b) {
         (Some(x), Some(y)) => Some(x.min(y)),
         (Some(x), None) | (None, Some(x)) => Some(x),
         (None, None) => None,
     }
-}
-
-// Source: "Exponential Backoff and Jitter" — https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/
-// Derived: full jitter spreads concurrent reconnect storms across servers.
-fn compute_jittered_backoff(failures: u32) -> Duration {
-    let exp = failures.saturating_sub(1).min(6);
-    let ceiling = BASE_BACKOFF_MS
-        .saturating_mul(1_u64 << exp)
-        .min(MAX_BACKOFF_MS);
-    let low = (ceiling / 4).max(250);
-    let jittered = rand::rng().random_range(low..=ceiling);
-    Duration::from_millis(jittered)
 }

@@ -9,7 +9,7 @@ use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Query, State};
 use axum::response::{IntoResponse, Response};
-use proto::identity::PairingRedeemRequest;
+use proto::pairing::PairingRedeemRequest;
 use serde::Deserialize;
 
 use super::ServerState;

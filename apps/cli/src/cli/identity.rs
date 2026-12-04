@@ -53,7 +53,7 @@ pub async fn run_identity(
     let target = ConnectionTarget::resolve(target_opts)?;
     match cmd {
         IdentityCommand::Show => {
-            let snapshot = target.client.fetch_identity(true).await?;
+            let snapshot = target.client.identity().fetch(true).await?;
             if let Some(alias) = target.machine_name.as_deref() {
                 let store = ConnectionTarget::store_for(target_opts);
                 let _ = store.refresh_identity_metadata(
@@ -71,8 +71,8 @@ pub async fn run_identity(
         }
         IdentityCommand::Update(args) => {
             let patch = build_identity_patch(&args)?;
-            let updated = target.client.update_identity_profile(&patch).await?;
-            let snapshot = target.client.fetch_identity(true).await?;
+            let updated = target.client.identity().update_profile(&patch).await?;
+            let snapshot = target.client.identity().fetch(true).await?;
             if let Some(alias) = target.machine_name.as_deref() {
                 let store = ConnectionTarget::store_for(target_opts);
                 let _ = store.refresh_identity_metadata(

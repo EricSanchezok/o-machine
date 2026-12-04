@@ -17,19 +17,22 @@ pub use host::env::{
 use host::env::{
     env_status_snapshot_from as host_env_status_snapshot_from, resolve_home_subdir_from,
 };
-use host::extension::{OMACHINE_CLI_ENV_JSON, OMACHINE_CLI_ENV_MACHINE_ID};
-use host::theme::{ColorMode, is_stdout_tty};
+use host::extension::{
+    OMACHINE_CLI_ENV_DIR, OMACHINE_CLI_ENV_ENDPOINT, OMACHINE_CLI_ENV_JSON,
+    OMACHINE_CLI_ENV_MACHINE, OMACHINE_CLI_ENV_MACHINE_ID, OMACHINE_CLI_ENV_TOKEN,
+};
+use host::theme::{ColorMode, detect_color_mode_from};
 
 /// Default client home directory (`--cli-dir`, default `~/.o-machine`).
-pub const OMACHINE_CLI_DIR: &str = "OMACHINE_CLI_DIR";
+pub const OMACHINE_CLI_DIR: &str = OMACHINE_CLI_ENV_DIR;
 /// Overrides the active machine profile alias selected from `machines.toml` (`--machine`).
-pub const OMACHINE_MACHINE: &str = "OMACHINE_MACHINE";
+pub const OMACHINE_MACHINE: &str = OMACHINE_CLI_ENV_MACHINE;
 /// Optional default human-readable label for this workstation sent during `pair join`.
 pub const OMACHINE_DEVICE_LABEL: &str = "OMACHINE_DEVICE_LABEL";
 /// Ad-hoc stateless server HTTP(S) endpoint URL (`--endpoint`).
-pub const OMACHINE_ENDPOINT: &str = "OMACHINE_ENDPOINT";
+pub const OMACHINE_ENDPOINT: &str = OMACHINE_CLI_ENV_ENDPOINT;
 /// Ad-hoc stateless bearer token (`--token`, redacted in `config env`).
-pub const OMACHINE_TOKEN: &str = "OMACHINE_TOKEN";
+pub const OMACHINE_TOKEN: &str = OMACHINE_CLI_ENV_TOKEN;
 /// Optional `SourceId` override for ad-hoc `--endpoint`/`--token` Data Plane sessions.
 pub const OMACHINE_SOURCE_ID: &str = "OMACHINE_SOURCE_ID";
 /// Pinned `MachineId` propagated to external `om-<name>` extension CLIs.
@@ -109,7 +112,7 @@ pub fn is_no_color_set() -> bool {
 /// Auto-detects [`ColorMode`] from `stdout` TTY state and the process `NO_COLOR` flag.
 #[must_use]
 pub fn detect_color_mode() -> ColorMode {
-    ColorMode::resolve(is_stdout_tty(), is_no_color_set())
+    detect_color_mode_from(is_no_color_set())
 }
 
 /// Detects inline terminal graphics capability for crisp 1:1 QR rendering.

@@ -7,13 +7,13 @@
 
 use std::time::Duration;
 
-use proto::Value;
 use proto::event::{Event, EventKind, Part};
 use proto::hook::{
     AfterCapabilityOutput, AfterCapabilityPayload, BeforeCapabilityPayload,
-    BeforeCapabilityVerdict, BeforeInferPayload, BeforeInputPayload, BeforeInputVerdict, HookActor,
+    BeforeCapabilityVerdict, BeforeInferPayload, BeforeInputPayload, BeforeInputVerdict,
     HookFailurePolicy, HookInput, HookOutput, HookPoint,
 };
+use proto::{Actor, Value};
 use serde_json::json;
 
 use crate::cancel::{CancelToken, Heartbeat, run_with_idle_timeout};
@@ -59,7 +59,7 @@ async fn invoke_single_hook(
                 child_cancel.cancel();
                 return SingleHookOutcome::Cancelled;
             }
-            Some(Err(_)) => {
+            Some(Err(())) => {
                 child_cancel.cancel();
                 return SingleHookOutcome::Failed(format!(
                     "hook '{}' idle timed out after {}ms without heartbeat",
@@ -168,10 +168,10 @@ pub(crate) async fn run_before_input(
             SingleHookOutcome::Failed(reason) => {
                 record_hook_failure(entry, &reason, telemetry, clock);
                 if entry.meta.on_error == HookFailurePolicy::FailClosed {
-                    return Err(KernelError::CapabilityFailed(format!(
-                        "fail_closed before_input hook '{}' failed: {reason}",
-                        entry.meta.hook_id
-                    )));
+                    return Err(KernelError::HookFailed {
+                        hook_id: entry.meta.hook_id.clone(),
+                        message: format!("fail_closed before_input hook failed: {reason}"),
+                    });
                 }
             }
             SingleHookOutcome::Output(_) => {}
@@ -182,7 +182,7 @@ pub(crate) async fn run_before_input(
 
 /// Parameters for [`run_before_infer`].
 pub(crate) struct BeforeInferParams<'a> {
-    pub(crate) actor: HookActor,
+    pub(crate) actor: Actor,
     pub(crate) model_id: &'a str,
     pub(crate) initial_events: &'a [Event],
     pub(crate) max_dynamic_bytes: usize,

@@ -22,7 +22,7 @@ sqlite = [
     "dep:tokio-rusqlite",
     "dep:tracing",
 ]
-fs = ["dep:tempfile", "dep:tokio", "dep:zeroize"]
+fs = ["dep:tempfile", "dep:tokio", "dep:tracing", "dep:zeroize"]
 sqlite-fs = ["sqlite", "fs"]
 
 [dependencies]

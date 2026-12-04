@@ -11,7 +11,7 @@ use std::sync::RwLock;
 use async_trait::async_trait;
 use kernel::store::{SecretStore, is_valid_secret_key};
 use kernel::{KernelError, Result};
-use proto::identity::is_valid_extension_id;
+use proto::permissions::is_valid_extension_id;
 use zeroize::Zeroizing;
 
 use crate::in_memory::{read_lock, write_lock};

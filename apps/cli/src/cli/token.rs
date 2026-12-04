@@ -38,7 +38,7 @@ pub async fn run_token(
     let target = ConnectionTarget::resolve(target_opts)?;
     match cmd {
         TokenCommand::List => {
-            let tokens = target.client.list_tokens().await?;
+            let tokens = target.client.tokens().list().await?;
             if json_out {
                 print_json(&json!({ "tokens": tokens }))?;
             } else {
@@ -46,7 +46,7 @@ pub async fn run_token(
             }
         }
         TokenCommand::Revoke(args) => {
-            let revoked = target.client.revoke_token(&args.id).await?;
+            let revoked = target.client.tokens().revoke(&args.id).await?;
             if json_out {
                 print_json(&json!({ "id": args.id, "revoked": revoked }))?;
             } else {

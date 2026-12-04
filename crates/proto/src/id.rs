@@ -367,3 +367,165 @@ impl<'de> Deserialize<'de> for MachineId {
         }))
     }
 }
+
+/// Validated canonical kebab-case identifier of an out-of-process extension (`1..=30` lowercase
+/// ASCII `[a-z0-9-]`, starting with `[a-z]`, ending with `[a-z0-9]`, no `--`, non-reserved).
+///
+/// Acts as the single authoritative source of truth for deriving an extension's `SourceId`
+/// (`ext:<id>`), `StateStore`/`StaticSlot` prefix (`ext:<id>:`), `SecretStore` namespace (`<id>`),
+/// companion CLI filename (`om-<id>`), and daemon binary name (`oms-ext-<id>`).
+#[repr(transparent)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct ExtensionId(Arc<str>);
+
+fn validate_extension_id_str(raw: &str) -> Result<(), IdError> {
+    if raw.trim().is_empty() {
+        return Err(IdError::Empty);
+    }
+    if crate::permissions::is_reserved_extension_id(raw) {
+        return Err(IdError::InvalidFormat(
+            "extension_id collides with a reserved kernel, CLI, or system identifier",
+        ));
+    }
+    if !crate::permissions::is_valid_extension_id(raw) {
+        return Err(IdError::InvalidFormat(
+            "extension_id must be 1..=30 lowercase ASCII [a-z0-9-] (start with [a-z], end with [a-z0-9], no '--' or '_')",
+        ));
+    }
+    Ok(())
+}
+
+impl ExtensionId {
+    /// Creates a validated [`ExtensionId`] backed by an atomically reference-counted slice.
+    pub fn new(raw: impl AsRef<str>) -> Result<Self, IdError> {
+        let s = raw.as_ref();
+        validate_extension_id_str(s)?;
+        Ok(Self(Arc::from(s)))
+    }
+
+    /// Returns the canonical lowercase kebab-case extension identifier string.
+    #[inline]
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Derives the authoritative [`SourceId`] bound to this extension (`"ext:<id>"`).
+    #[must_use]
+    pub fn source_id(&self) -> SourceId {
+        SourceId(Arc::from(format!("ext:{}", self.0)))
+    }
+
+    /// Derives the `StateStore` isolation key prefix (`"ext:<id>:"`).
+    #[must_use]
+    pub fn state_prefix(&self) -> String {
+        format!("ext:{}:", self.0)
+    }
+
+    /// Derives the `StaticSlot` isolation key prefix (`"ext:<id>:"`).
+    #[must_use]
+    pub fn slot_prefix(&self) -> String {
+        format!("ext:{}:", self.0)
+    }
+
+    /// Returns the host `SecretStore` namespace (`"<id>"`).
+    #[inline]
+    #[must_use]
+    pub fn secret_namespace(&self) -> &str {
+        &self.0
+    }
+
+    /// Derives the companion CLI executable filename (`"om-<id>"`).
+    #[must_use]
+    pub fn cli_binary_name(&self) -> String {
+        format!("om-{}", self.0)
+    }
+
+    /// Derives the conventional server-side extension executable filename (`"oms-ext-<id>"`).
+    #[must_use]
+    pub fn daemon_binary_name(&self) -> String {
+        format!("oms-ext-{}", self.0)
+    }
+}
+
+impl fmt::Debug for ExtensionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ExtensionId({:?})", self.as_str())
+    }
+}
+
+impl fmt::Display for ExtensionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for ExtensionId {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Deref for ExtensionId {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Borrow<str> for ExtensionId {
+    #[inline]
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<&str> for ExtensionId {
+    type Error = IdError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl TryFrom<String> for ExtensionId {
+    type Error = IdError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        validate_extension_id_str(&value)?;
+        Ok(Self(Arc::from(value)))
+    }
+}
+
+impl TryFrom<Arc<str>> for ExtensionId {
+    type Error = IdError;
+
+    fn try_from(value: Arc<str>) -> Result<Self, Self::Error> {
+        validate_extension_id_str(&value)?;
+        Ok(Self(value))
+    }
+}
+
+impl From<ExtensionId> for Arc<str> {
+    fn from(id: ExtensionId) -> Self {
+        id.0
+    }
+}
+
+impl<'de> Deserialize<'de> for ExtensionId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let cow = Cow::<'de, str>::deserialize(deserializer)?;
+        validate_extension_id_str(&cow).map_err(de::Error::custom)?;
+        Ok(Self(match cow {
+            Cow::Borrowed(s) => Arc::from(s),
+            Cow::Owned(s) => Arc::from(s),
+        }))
+    }
+}

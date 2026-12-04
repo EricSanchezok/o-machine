@@ -8,8 +8,9 @@
 mod identity;
 mod runtime;
 
-use kernel::store::BotStatus;
+pub use host::theme::truncate_single_line;
 use proto::event::Part;
+use proto::store::BotStatus;
 
 use crate::error::{CliError, Result};
 
@@ -21,16 +22,13 @@ pub use runtime::{
     print_blob_meta_card, print_blob_sweep_report, print_bot_inspect, print_events_list,
     print_extension_detail, print_extension_permissions_card, print_extensions_table,
     print_models_table, print_runtime_config_card, print_slots_table, print_status_card,
-    print_usage_records_table, render_bots_table_string, render_status_string,
-    render_usage_summary_string,
+    print_usage_records_table, render_bots_table_string, render_extension_permissions_card,
+    render_status_string, render_usage_summary_string,
 };
 
 /// Prints `val` as pretty-printed JSON to `stdout`.
 pub fn print_json<T: serde::Serialize>(val: &T) -> Result<()> {
-    let rendered = serde_json::to_string_pretty(val)
-        .map_err(|err| CliError::Config(format!("failed to render JSON output: {err}")))?;
-    println!("{rendered}");
-    Ok(())
+    host::theme::print_json(val).map_err(CliError::Host)
 }
 
 /// Formats a [`BotStatus`] into a concise lowercase label.
@@ -88,17 +86,4 @@ pub fn format_parts_text(parts: &[Part]) -> String {
         }
     }
     blocks.join("\n")
-}
-
-/// Truncates a string to at most `max_chars` characters on a single line for compact tables.
-#[must_use]
-pub fn truncate_single_line(raw: &str, max_chars: usize) -> String {
-    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut chars = collapsed.chars();
-    let head: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{head}…")
-    } else {
-        head
-    }
 }

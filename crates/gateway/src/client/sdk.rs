@@ -3,24 +3,46 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! High-level ergonomic [`ExtensionClient`] SDK built on [`OMachineClient`] and
-//! [`ResilientExtensionConnection`], handling concurrent per-call dispatch, cooperative
-//! cancellation (`*Cancel`), liveness heartbeats (`*Progress`), and full 5-Syscall access.
+//! [`ResilientExtensionConnection`], featuring bounded concurrency, strict FIFO single-consumer
+//! `Observe` delivery with overflow folding, panic-isolated Upcall handlers, non-blocking
+//! `on_registered`, cooperative cancellation (`*Cancel`), and liveness heartbeats (`*Progress`).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use kernel::CancelToken;
 use proto::Value;
+use proto::cancel::CancelToken;
 use proto::capability::CapabilityGroup;
 use proto::event::Part;
 use proto::hook::{HookInput, HookOutput};
 use proto::observe::{ObserveEvent, ObserveFilter};
 use proto::wire::{ExtensionRegistration, ExtensionServerFrame};
+use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
+use tokio::sync::{Semaphore, mpsc};
 
 use super::OMachineClient;
 use super::extension::{ExtensionEvent, ExtensionSender, ResilientExtensionConnection};
 use crate::error::Result;
+
+/// Operational backpressure and concurrency limits for [`ExtensionClient`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtensionClientConfig {
+    /// Maximum concurrent in-flight Upcall invocations (`Capability` + `Hook` + `Control`; default `64`).
+    pub max_concurrency: usize,
+    /// Bounded FIFO queue depth for `Observe` events before folding overflow into `ObserveLagged` (default `512`).
+    pub observe_queue_capacity: usize,
+}
+
+impl Default for ExtensionClientConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrency: 64,
+            observe_queue_capacity: 512,
+        }
+    }
+}
 
 /// Machine-readable error returned by an [`ExtensionHandler`] callback.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,9 +77,9 @@ impl ExtensionHandlerError {
         Self::new("unauthorized", message)
     }
 
-    /// Creates a general `"capability_failed"` handler error.
+    /// Creates a general `"control_failed"` / `"capability_failed"` handler error.
     pub fn internal(message: impl Into<String>) -> Self {
-        Self::new("capability_failed", message)
+        Self::new("control_failed", message)
     }
 }
 
@@ -126,7 +148,7 @@ impl ExtensionCallContext {
 /// Trait implemented by Rust extensions (local or remote) to serve any subset of the 4 Upcalls.
 #[async_trait]
 pub trait ExtensionHandler: Send + Sync + 'static {
-    /// Called after each successful `Register` / reconnect confirmation with the server's `epoch`.
+    /// Called asynchronously off the transport receive loop after each `Registered` handshake.
     async fn on_registered(&self, _epoch: u64, _reconnected: bool) {}
 
     /// Upcall #1: executes a model-invoked capability within `(group, name)`.
@@ -154,10 +176,10 @@ pub trait ExtensionHandler: Send + Sync + 'static {
         )))
     }
 
-    /// Upcall #3: receives an asynchronous post-commit or live-stream [`ObserveEvent`].
+    /// Upcall #3: receives an asynchronous post-commit or live-stream [`ObserveEvent`] in strict FIFO order.
     async fn on_observe(&self, _event: ObserveEvent) {}
 
-    /// Upcall #3: notified when the server's bounded `ObserveBus` ring skipped `skipped` events.
+    /// Upcall #3: notified when the server ring or client observe queue skipped `skipped` events.
     async fn on_observe_lagged(&self, _skipped: u64) {}
 
     /// Upcall #4: handles an authenticated `<namespace>.<action>` Control Plane RPC.
@@ -174,22 +196,35 @@ pub trait ExtensionHandler: Send + Sync + 'static {
     }
 }
 
-/// High-level Extension Plane client bundling an [`OMachineClient`] (5 Syscalls) with a
-/// self-healing [`ResilientExtensionConnection`] (4 Upcalls) and concurrent call dispatcher.
+/// High-level Extension Plane client bundling an [`OMachineClient`] (Syscalls) with a self-healing
+/// [`ResilientExtensionConnection`] (4 Upcalls) and bounded panic-safe concurrent dispatcher.
 pub struct ExtensionClient {
     omachine: OMachineClient,
     conn: ResilientExtensionConnection,
+    config: ExtensionClientConfig,
 }
 
 impl ExtensionClient {
-    /// Spawns an [`ExtensionClient`] targeting `omachine` with initial `registration`.
+    /// Spawns an [`ExtensionClient`] targeting `omachine` with default concurrency/queue limits.
     pub fn connect(omachine: OMachineClient, registration: ExtensionRegistration) -> Self {
-        let conn = omachine.connect_extension_resilient(registration);
-        Self { omachine, conn }
+        Self::connect_with_config(omachine, registration, ExtensionClientConfig::default())
     }
 
-    /// Returns the underlying [`OMachineClient`] for invoking host Syscalls (`state.*`, `secret.*`,
-    /// `timeline.*`, `slot.*`, `inference.generate`, `/v1/blobs`).
+    /// Spawns an [`ExtensionClient`] targeting `omachine` with explicit [`ExtensionClientConfig`].
+    pub fn connect_with_config(
+        omachine: OMachineClient,
+        registration: ExtensionRegistration,
+        config: ExtensionClientConfig,
+    ) -> Self {
+        let conn = omachine.connect_extension_resilient(registration);
+        Self {
+            omachine,
+            conn,
+            config,
+        }
+    }
+
+    /// Returns the underlying [`OMachineClient`] for invoking host Syscalls and Control Plane APIs.
     #[inline]
     pub fn omachine(&self) -> &OMachineClient {
         &self.omachine
@@ -203,20 +238,32 @@ impl ExtensionClient {
 
     /// Atomically replaces this extension's exposed [`CapabilityGroup`]s without reconnecting.
     pub async fn sync_capabilities(&self, groups: Vec<CapabilityGroup>) -> Result<()> {
-        self.conn.sync_capabilities(groups).await
+        self.conn.sender().sync_capabilities(groups).await
     }
 
     /// Dynamically updates or disables (`None`) this extension's live `ObserveFilter`.
     pub async fn subscribe_observe(&self, filter: Option<ObserveFilter>) -> Result<()> {
-        self.conn.subscribe_observe(filter).await
+        self.conn.sender().subscribe_observe(filter).await
     }
 
-    /// Runs the concurrent Upcall dispatch loop against `handler` until `shutdown` fires or the
-    /// connection permanently closes.
+    /// Runs the bounded Upcall dispatch loop and sequential FIFO `Observe` worker against `handler`
+    /// until `shutdown` fires or the connection permanently closes.
     pub async fn run<H: ExtensionHandler>(mut self, handler: Arc<H>, shutdown: CancelToken) {
         let inflight: Arc<RwLock<HashMap<String, CancelToken>>> =
             Arc::new(RwLock::new(HashMap::new()));
         let sender = self.conn.sender();
+        let dispatch_ctx = UpcallDispatchCtx {
+            handler: Arc::clone(&handler),
+            omachine: self.omachine.clone(),
+            sender,
+            inflight: Arc::clone(&inflight),
+            semaphore: Arc::new(Semaphore::new(self.config.max_concurrency.max(1))),
+        };
+        let observe_queue = ObserveQueue::spawn(
+            Arc::clone(&handler),
+            self.config.observe_queue_capacity.max(1),
+            shutdown.clone(),
+        );
 
         loop {
             let Some(maybe_event) = shutdown.run_until_cancelled(self.conn.recv()).await else {
@@ -227,7 +274,12 @@ impl ExtensionClient {
             };
             match event {
                 ExtensionEvent::Registered { epoch, reconnected } => {
-                    handler.on_registered(epoch, reconnected).await;
+                    // H7: Run `on_registered` off the transport recv loop so handlers invoking
+                    // `sync_capabilities` or `subscribe_observe` cannot deadlock the socket pump.
+                    let h = Arc::clone(&handler);
+                    tokio::spawn(async move {
+                        h.on_registered(epoch, reconnected).await;
+                    });
                 }
                 ExtensionEvent::Disconnected { will_retry, .. } => {
                     cancel_all_inflight(&inflight);
@@ -239,23 +291,185 @@ impl ExtensionClient {
                     cancel_all_inflight(&inflight);
                     break;
                 }
-                ExtensionEvent::Inbound(frame) => {
-                    dispatch_inbound_frame(frame, &handler, &self.omachine, &sender, &inflight);
+                ExtensionEvent::Frame(frame) => {
+                    dispatch_inbound_frame(frame, &dispatch_ctx, &observe_queue);
                 }
             }
         }
 
         cancel_all_inflight(&inflight);
         self.conn.close();
+        observe_queue.shutdown().await;
+    }
+}
+
+enum ObserveItem {
+    Event(ObserveEvent),
+    Lagged(u64),
+}
+
+struct ObserveQueue {
+    tx: Option<mpsc::Sender<ObserveItem>>,
+    dropped: Arc<AtomicU64>,
+    worker: tokio::task::JoinHandle<()>,
+}
+
+impl ObserveQueue {
+    fn spawn<H: ExtensionHandler>(handler: Arc<H>, capacity: usize, shutdown: CancelToken) -> Self {
+        let (tx, mut rx) = mpsc::channel::<ObserveItem>(capacity);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let worker_dropped = Arc::clone(&dropped);
+        let worker = tokio::spawn(async move {
+            loop {
+                let item = match rx.try_recv() {
+                    Ok(item) => item,
+                    Err(TryRecvError::Empty) => {
+                        let trailing = worker_dropped.swap(0, Ordering::AcqRel);
+                        if trailing > 0 {
+                            ObserveItem::Lagged(trailing)
+                        } else {
+                            match shutdown.run_until_cancelled(rx.recv()).await {
+                                Some(Some(item)) => item,
+                                Some(None) | None => break,
+                            }
+                        }
+                    }
+                    Err(TryRecvError::Disconnected) => break,
+                };
+                // Isolate handler panics while preserving strict sequential FIFO delivery.
+                let h = Arc::clone(&handler);
+                if let Err(err) = tokio::spawn(async move {
+                    match item {
+                        ObserveItem::Event(ev) => h.on_observe(ev).await,
+                        ObserveItem::Lagged(skipped) => h.on_observe_lagged(skipped).await,
+                    }
+                })
+                .await
+                {
+                    tracing::error!(error = %err, "extension observe handler panicked");
+                }
+            }
+        });
+        Self {
+            tx: Some(tx),
+            dropped,
+            worker,
+        }
+    }
+
+    fn enqueue_event(&self, event: ObserveEvent) {
+        let Some(tx) = &self.tx else {
+            return;
+        };
+        let overflow = self.dropped.swap(0, Ordering::AcqRel);
+        if overflow > 0 {
+            match tx.try_send(ObserveItem::Lagged(overflow)) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => {
+                    self.dropped
+                        .fetch_add(overflow.saturating_add(1), Ordering::AcqRel);
+                    return;
+                }
+                Err(TrySendError::Closed(_)) => return,
+            }
+        }
+        if matches!(
+            tx.try_send(ObserveItem::Event(event)),
+            Err(TrySendError::Full(_))
+        ) {
+            self.dropped.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    fn enqueue_lagged(&self, skipped: u64) {
+        let Some(tx) = &self.tx else {
+            return;
+        };
+        let total = self
+            .dropped
+            .swap(0, Ordering::AcqRel)
+            .saturating_add(skipped);
+        if total == 0 {
+            return;
+        }
+        if matches!(
+            tx.try_send(ObserveItem::Lagged(total)),
+            Err(TrySendError::Full(_))
+        ) {
+            self.dropped.fetch_add(total, Ordering::AcqRel);
+        }
+    }
+
+    async fn shutdown(mut self) {
+        drop(self.tx.take());
+        let _ = self.worker.await;
+    }
+}
+
+struct UpcallDispatchCtx<H> {
+    handler: Arc<H>,
+    omachine: OMachineClient,
+    sender: ExtensionSender,
+    inflight: Arc<RwLock<HashMap<String, CancelToken>>>,
+    semaphore: Arc<Semaphore>,
+}
+
+enum UpcallJob {
+    Capability {
+        call_id: String,
+        group: String,
+        name: String,
+        args: Value,
+    },
+    Hook {
+        call_id: String,
+        hook_id: String,
+        input: HookInput,
+    },
+    Control {
+        call_id: String,
+        namespace: String,
+        action: String,
+        payload: Value,
+    },
+}
+
+impl UpcallJob {
+    fn call_id(&self) -> &str {
+        match self {
+            Self::Capability { call_id, .. }
+            | Self::Hook { call_id, .. }
+            | Self::Control { call_id, .. } => call_id,
+        }
+    }
+
+    const fn kind(&self) -> CallKind {
+        match self {
+            Self::Capability { .. } => CallKind::Capability,
+            Self::Hook { .. } => CallKind::Hook,
+            Self::Control { .. } => CallKind::Control,
+        }
+    }
+}
+
+struct InflightGuard {
+    inflight: Arc<RwLock<HashMap<String, CancelToken>>>,
+    call_id: String,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.inflight
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.call_id);
     }
 }
 
 fn dispatch_inbound_frame<H: ExtensionHandler>(
     frame: ExtensionServerFrame,
-    handler: &Arc<H>,
-    omachine: &OMachineClient,
-    sender: &ExtensionSender,
-    inflight: &Arc<RwLock<HashMap<String, CancelToken>>>,
+    ctx: &UpcallDispatchCtx<H>,
+    observe: &ObserveQueue,
 ) {
     match frame {
         ExtensionServerFrame::Registered { .. } => {}
@@ -265,15 +479,14 @@ fn dispatch_inbound_frame<H: ExtensionHandler>(
             name,
             args,
         } => {
-            spawn_capability_task(
-                call_id,
-                group,
-                name,
-                args,
-                Arc::clone(handler),
-                omachine.clone(),
-                sender.clone(),
-                Arc::clone(inflight),
+            spawn_upcall_task(
+                ctx,
+                UpcallJob::Capability {
+                    call_id,
+                    group,
+                    name,
+                    args,
+                },
             );
         }
         ExtensionServerFrame::HookInvoke {
@@ -281,14 +494,13 @@ fn dispatch_inbound_frame<H: ExtensionHandler>(
             hook_id,
             input,
         } => {
-            spawn_hook_task(
-                call_id,
-                hook_id,
-                input,
-                Arc::clone(handler),
-                omachine.clone(),
-                sender.clone(),
-                Arc::clone(inflight),
+            spawn_upcall_task(
+                ctx,
+                UpcallJob::Hook {
+                    call_id,
+                    hook_id,
+                    input,
+                },
             );
         }
         ExtensionServerFrame::ControlInvoke {
@@ -297,21 +509,21 @@ fn dispatch_inbound_frame<H: ExtensionHandler>(
             action,
             payload,
         } => {
-            spawn_control_task(
-                call_id,
-                namespace,
-                action,
-                payload,
-                Arc::clone(handler),
-                omachine.clone(),
-                sender.clone(),
-                Arc::clone(inflight),
+            spawn_upcall_task(
+                ctx,
+                UpcallJob::Control {
+                    call_id,
+                    namespace,
+                    action,
+                    payload,
+                },
             );
         }
         ExtensionServerFrame::CapabilityCancel { call_id }
         | ExtensionServerFrame::HookCancel { call_id }
         | ExtensionServerFrame::ControlCancel { call_id } => {
-            if let Some(tok) = inflight
+            if let Some(tok) = ctx
+                .inflight
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&call_id)
@@ -319,125 +531,145 @@ fn dispatch_inbound_frame<H: ExtensionHandler>(
                 tok.cancel();
             }
         }
-        ExtensionServerFrame::ObserveEvent { event } => {
-            let handler = Arc::clone(handler);
-            tokio::spawn(async move {
-                handler.on_observe(event).await;
-            });
-        }
-        ExtensionServerFrame::ObserveLagged { skipped } => {
-            let handler = Arc::clone(handler);
-            tokio::spawn(async move {
-                handler.on_observe_lagged(skipped).await;
-            });
-        }
+        ExtensionServerFrame::ObserveEvent { event } => observe.enqueue_event(event),
+        ExtensionServerFrame::ObserveLagged { skipped } => observe.enqueue_lagged(skipped),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn spawn_capability_task<H: ExtensionHandler>(
-    call_id: String,
-    group: String,
-    name: String,
-    args: Value,
-    handler: Arc<H>,
-    omachine: OMachineClient,
-    sender: ExtensionSender,
-    inflight: Arc<RwLock<HashMap<String, CancelToken>>>,
-) {
-    let cancel = register_inflight(&inflight, &call_id);
-    let ctx = ExtensionCallContext {
+fn spawn_upcall_task<H: ExtensionHandler>(ctx: &UpcallDispatchCtx<H>, job: UpcallJob) {
+    let call_id = job.call_id().to_owned();
+    let kind = job.kind();
+    let cancel = register_inflight(&ctx.inflight, &call_id);
+    let call_ctx = ExtensionCallContext {
         call_id: call_id.clone(),
-        kind: CallKind::Capability,
-        cancel,
-        sender: sender.clone(),
-        omachine,
+        kind,
+        cancel: cancel.clone(),
+        sender: ctx.sender.clone(),
+        omachine: ctx.omachine.clone(),
     };
+    let handler = Arc::clone(&ctx.handler);
+    let sender = ctx.sender.clone();
+    let inflight = Arc::clone(&ctx.inflight);
+    let semaphore = Arc::clone(&ctx.semaphore);
+
     tokio::spawn(async move {
-        let res = handler.invoke_capability(&group, &name, args, ctx).await;
-        remove_inflight(&inflight, &call_id);
-        match res {
-            Ok(parts) => {
-                let _ = sender.send_capability_result(call_id, parts, false).await;
-            }
-            Err(err) => {
-                let _ = sender
-                    .send_capability_result(call_id, vec![Part::text(err.message)], true)
-                    .await;
-            }
+        let _guard = InflightGuard {
+            inflight,
+            call_id: call_id.clone(),
+        };
+        let Some(Ok(_permit)) = cancel.run_until_cancelled(semaphore.acquire_owned()).await else {
+            return;
+        };
+
+        let send_res = execute_upcall_job(job, handler, call_ctx, &sender).await;
+
+        if let Err(err) = send_res {
+            tracing::warn!(
+                call_id = %call_id,
+                error = %err,
+                "failed to deliver extension upcall response"
+            );
         }
     });
 }
 
-#[allow(clippy::too_many_arguments)]
-fn spawn_hook_task<H: ExtensionHandler>(
-    call_id: String,
-    hook_id: String,
-    input: HookInput,
+async fn execute_upcall_job<H: ExtensionHandler>(
+    job: UpcallJob,
     handler: Arc<H>,
-    omachine: OMachineClient,
-    sender: ExtensionSender,
-    inflight: Arc<RwLock<HashMap<String, CancelToken>>>,
-) {
-    let cancel = register_inflight(&inflight, &call_id);
-    let ctx = ExtensionCallContext {
-        call_id: call_id.clone(),
-        kind: CallKind::Hook,
-        cancel,
-        sender: sender.clone(),
-        omachine,
-    };
-    tokio::spawn(async move {
-        let res = handler.invoke_hook(&hook_id, input, ctx).await;
-        remove_inflight(&inflight, &call_id);
-        match res {
-            Ok(output) => {
-                let _ = sender.send_hook_result(call_id, Some(output), None).await;
-            }
-            Err(err) => {
-                let _ = sender
-                    .send_hook_result(call_id, None, Some(err.message))
-                    .await;
-            }
-        }
-    });
-}
-
-#[allow(clippy::too_many_arguments)]
-fn spawn_control_task<H: ExtensionHandler>(
-    call_id: String,
-    namespace: String,
-    action: String,
-    payload: Value,
-    handler: Arc<H>,
-    omachine: OMachineClient,
-    sender: ExtensionSender,
-    inflight: Arc<RwLock<HashMap<String, CancelToken>>>,
-) {
-    let cancel = register_inflight(&inflight, &call_id);
-    let ctx = ExtensionCallContext {
-        call_id: call_id.clone(),
-        kind: CallKind::Control,
-        cancel,
-        sender: sender.clone(),
-        omachine,
-    };
-    tokio::spawn(async move {
-        let res = handler
-            .invoke_control(&namespace, &action, payload, ctx)
+    call_ctx: ExtensionCallContext,
+    sender: &ExtensionSender,
+) -> Result<()> {
+    match job {
+        UpcallJob::Capability {
+            call_id,
+            group,
+            name,
+            args,
+        } => {
+            let res = tokio::spawn(async move {
+                handler
+                    .invoke_capability(&group, &name, args, call_ctx)
+                    .await
+            })
             .await;
-        remove_inflight(&inflight, &call_id);
-        match res {
-            Ok(val) => {
-                let _ = sender.send_control_result(call_id, val).await;
-            }
-            Err(err) => {
-                let _ = sender
-                    .send_control_error(call_id, &err.code, err.message)
-                    .await;
+            match res {
+                Ok(Ok(parts)) => sender.send_capability_result(call_id, parts, false).await,
+                Ok(Err(err)) => {
+                    sender
+                        .send_capability_result(call_id, vec![Part::text(err.message)], true)
+                        .await
+                }
+                Err(join_err) => {
+                    tracing::error!(call_id = %call_id, error = %join_err, "capability handler panicked");
+                    sender
+                        .send_capability_result(
+                            call_id,
+                            vec![Part::text("extension capability handler panicked")],
+                            true,
+                        )
+                        .await
+                }
             }
         }
-    });
+        UpcallJob::Hook {
+            call_id,
+            hook_id,
+            input,
+        } => {
+            let res =
+                tokio::spawn(async move { handler.invoke_hook(&hook_id, input, call_ctx).await })
+                    .await;
+            match res {
+                Ok(Ok(output)) => sender.send_hook_result(call_id, Some(output), None).await,
+                Ok(Err(err)) => {
+                    sender
+                        .send_hook_result(call_id, None, Some(err.message))
+                        .await
+                }
+                Err(join_err) => {
+                    tracing::error!(call_id = %call_id, error = %join_err, "hook handler panicked");
+                    sender
+                        .send_hook_result(
+                            call_id,
+                            None,
+                            Some("extension hook handler panicked".to_owned()),
+                        )
+                        .await
+                }
+            }
+        }
+        UpcallJob::Control {
+            call_id,
+            namespace,
+            action,
+            payload,
+        } => {
+            let res = tokio::spawn(async move {
+                handler
+                    .invoke_control(&namespace, &action, payload, call_ctx)
+                    .await
+            })
+            .await;
+            match res {
+                Ok(Ok(val)) => sender.send_control_result(call_id, val).await,
+                Ok(Err(err)) => {
+                    sender
+                        .send_control_error(call_id, &err.code, err.message)
+                        .await
+                }
+                Err(join_err) => {
+                    tracing::error!(call_id = %call_id, error = %join_err, "control handler panicked");
+                    sender
+                        .send_control_error(
+                            call_id,
+                            "control_failed",
+                            "extension control handler panicked",
+                        )
+                        .await
+                }
+            }
+        }
+    }
 }
 
 fn register_inflight(
@@ -450,13 +682,6 @@ fn register_inflight(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(call_id.to_owned(), tok.clone());
     tok
-}
-
-fn remove_inflight(inflight: &Arc<RwLock<HashMap<String, CancelToken>>>, call_id: &str) {
-    inflight
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(call_id);
 }
 
 fn cancel_all_inflight(inflight: &Arc<RwLock<HashMap<String, CancelToken>>>) {

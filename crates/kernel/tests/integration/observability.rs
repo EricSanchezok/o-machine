@@ -11,14 +11,14 @@ use std::time::Duration;
 use async_trait::async_trait;
 use kernel::KernelError;
 use kernel::gateway::TokenPolicy;
-use kernel::hook::{BeforeInferOutput, Hook, HookActor, HookContext, HookMeta, HookPoint};
+use kernel::hook::{BeforeInferOutput, Hook, HookContext, HookMeta, HookPoint};
 use kernel::runtime::StaticSlot;
 use kernel::store::BlobStore;
 use kernel::telemetry::Telemetry;
-use proto::SourceId;
 use proto::event::{BlobData, EventKind, Part};
 use proto::hook::{HookInput, HookOutput};
 use proto::wire::ControlRequest;
+use proto::{Actor, SourceId};
 use serde_json::json;
 
 use crate::TestResult;
@@ -35,8 +35,9 @@ impl Hook for MemoryRecallHook {
             return Err(KernelError::InvalidArgument("unexpected point".to_owned()));
         };
         let text = match payload.actor {
-            HookActor::Foreground => "fg-memory: user likes Rust".to_owned(),
-            HookActor::Bot { name, .. } => format!("bot-memory for {name}"),
+            Actor::Foreground => "fg-memory: user likes Rust".to_owned(),
+            Actor::Bot { name, .. } => format!("bot-memory for {name}"),
+            other => format!("other-memory for {other}"),
         };
         Ok(HookOutput::BeforeInfer(BeforeInferOutput {
             inject_texts: vec![text],

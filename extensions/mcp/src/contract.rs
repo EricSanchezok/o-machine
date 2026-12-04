@@ -19,8 +19,10 @@ use url::Url;
 /// Registered Control Plane namespace (`mcp.*`) served over Extension Plane Upcall #4.
 pub const MCP_CONTROL_NAMESPACE: &str = "mcp";
 
-/// `StateStore` key prefix storing non-secret MCP server definitions (`ext:mcp:server:<name>`).
-pub const MCP_STATE_PREFIX: &str = "ext:mcp:server:";
+/// Relative `StateStore` key prefix storing non-secret MCP server definitions (`"server:<name>"`).
+///
+/// The O-Machine server transparently scopes every extension `state.*` syscall under `ext:mcp:`.
+pub const MCP_STATE_PREFIX: &str = "server:";
 
 /// Maximum allowed length of a static `claim` override or auto-synthesized `Zone 0B` claim.
 pub const MAX_CLAIM_BYTES: usize = 512;

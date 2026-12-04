@@ -14,7 +14,7 @@ use std::sync::{Arc, RwLock};
 use async_trait::async_trait;
 use kernel::store::{SecretStore, is_valid_secret_key};
 use kernel::{KernelError, Result, StoreErrorKind};
-use proto::identity::is_valid_extension_id;
+use proto::permissions::is_valid_extension_id;
 use tempfile::NamedTempFile;
 use tokio::sync::Mutex;
 use zeroize::Zeroize as _;
@@ -164,14 +164,40 @@ impl SecretStore for FsSecretStore {
         let lock = self.namespace_lock(namespace);
         let _guard = lock.lock().await;
         let path = self.file_path(namespace);
-        spawn_blocking_store(move || {
-            let mut map = read_namespace_map(&path)?;
-            let count = map.len();
-            zeroize_map(&mut map);
+        let ns_owned = namespace.to_owned();
+        let count = spawn_blocking_store(move || {
+            let count = match read_namespace_map(&path) {
+                Ok(mut map) => {
+                    let len = map.len();
+                    zeroize_map(&mut map);
+                    len
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        namespace = %ns_owned,
+                        path = %path.display(),
+                        error = %err,
+                        "clearing corrupt or mis-permissioned secret namespace file best-effort"
+                    );
+                    0
+                }
+            };
             remove_file_if_exists(&path)?;
             Ok(count)
         })
-        .await
+        .await?;
+        {
+            let mut guard = self
+                .locks
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.get(namespace).is_some_and(|existing| {
+                Arc::ptr_eq(existing, &lock) && Arc::strong_count(existing) == 2
+            }) {
+                guard.remove(namespace);
+            }
+        }
+        Ok(count)
     }
 }
 

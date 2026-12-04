@@ -28,7 +28,8 @@ pub async fn upload_attachment(
     let name = path.file_name().and_then(|s| s.to_str()).map(str::to_owned);
     let mime = infer_mime_type(path).to_owned();
     let receipt = client
-        .upload_blob(BlobData::new(mime.clone(), name.clone(), Bytes::from(raw)))
+        .blobs()
+        .upload(BlobData::new(mime.clone(), name.clone(), Bytes::from(raw)))
         .await?;
     let part = Part::blob(
         receipt.id.clone(),

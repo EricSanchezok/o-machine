@@ -105,12 +105,10 @@ protocol = "om-ext/0-alpha"
 command = "bin/oms-ext-demo"
 cli_command = "bin/om-demo"
 
-[permissions.upcalls]
-control = true
+[permissions]
+upcalls = ["control"]
 control_namespaces = ["demo"]
-
-[permissions.syscalls]
-storage = true
+syscalls = ["storage"]
 "#;
     fs::write(bundle_dir.join("extension.toml"), manifest)?;
 

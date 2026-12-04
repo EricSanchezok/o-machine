@@ -1,0 +1,214 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Pure serializable hot-reloadable runtime configuration, prompt slot, and run-budget contracts.
+
+use serde::{Deserialize, Serialize};
+
+use crate::identity::FieldPatch;
+
+/// Host- or extension-configured static system-prompt block rendered in `Zone 0C` / `Zone B0D`
+/// in deterministic `slot_id` lexicographical order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaticSlot {
+    /// Stable identifier controlling deterministic ordering in `Zone 0`.
+    pub slot_id: String,
+    /// Static Markdown/text content.
+    pub content: String,
+}
+
+impl StaticSlot {
+    /// Constructs a [`StaticSlot`].
+    #[must_use]
+    pub fn new(slot_id: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            slot_id: slot_id.into(),
+            content: content.into(),
+        }
+    }
+}
+
+/// Optional host-configured resource ceilings per turn run (zero arbitrary `max_steps` cliffs).
+///
+/// All fields default to `None` so healthy long-horizon turns are governed by `Heartbeat` liveness
+/// and `StuckDetector` rather than static step counters.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RunBudget {
+    /// Optional wall-clock execution limit in milliseconds (`None` = no wall-clock ceiling).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_duration_ms: Option<u64>,
+    /// Optional cumulative token budget (`total_input_tokens + total_output_tokens`) per turn run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u64>,
+    /// Optional cumulative USD cost ceiling per turn run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cost_usd: Option<f64>,
+}
+
+/// Serializable read-only snapshot of all hot-reloadable runtime settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RuntimeConfigView {
+    /// Primary model route/ID used by Foreground inference and Foreground compaction.
+    pub default_model: String,
+    /// Optional dedicated model route/ID for specialist Bot execution and Bot compaction (`None` = `default_model`).
+    pub bot_model: Option<String>,
+    /// Optional low-cost auxiliary model route/ID for Bot `status_note` distillation (`None` = `default_model`).
+    pub utility_model: Option<String>,
+    /// Deterministically sorted `Zone 0C` / `Zone B0D` static prompt slots.
+    pub static_slots: Vec<StaticSlot>,
+    /// Maximum total UTF-8 bytes rendered from `static_slots`.
+    pub max_static_slot_bytes: usize,
+    /// Maximum per-turn UTF-8 bytes accepted from dynamic `BeforeInfer` hooks.
+    pub max_dynamic_hook_bytes: usize,
+    /// Sliding liveness timeout in milliseconds for capability calls without `Heartbeat` progress.
+    pub capability_idle_timeout_ms: u64,
+    /// Repetitive capability calls before injecting a corrective warning.
+    pub stuck_warn_threshold: usize,
+    /// Repetitive capability calls before aborting the run.
+    pub stuck_abort_threshold: usize,
+    /// Maximum inline output bytes before offloading to `BlobStore` (and `read_blob` slice cap).
+    pub max_inline_result_bytes: usize,
+    /// Context window percentage triggering post-turn async Foreground compaction (`0` disables).
+    pub foreground_compaction_watermark_pct: u8,
+    /// Minimum complete `User` turn groups retained uncompressed on `Timeline::Foreground`.
+    pub foreground_min_recent_groups: usize,
+    /// Retention horizon in milliseconds for unpinned ephemeral blobs.
+    pub ephemeral_blob_ttl_ms: u64,
+    /// Maximum non-`Closed` `BotSummary` entries cached for Foreground's `Zone 3B`.
+    pub bot_roster_size: usize,
+    /// Bounded `PriorityInbox` depth for newly awakened `Bot`s.
+    pub bot_inbox_capacity: usize,
+    /// Maximum peer-to-peer `Bot -> Bot` `talk` hops.
+    pub bot_max_hops: u8,
+    /// Optional per-run duration/token/cost guardrails for specialist `Bot`s.
+    pub bot_default_budget: RunBudget,
+    /// Context window percentage triggering step-synchronous Bot compaction (`0` disables).
+    pub bot_compaction_watermark_pct: u8,
+    /// Minimum trailing atomic step units retained uncompressed when compacting a `Bot`.
+    pub bot_min_recent_steps: usize,
+    /// Maximum UTF-8 bytes stored in `BotRecord::status_note` (`0` disables).
+    pub bot_max_status_note_bytes: usize,
+}
+
+/// Partial hot-reload patch applied atomically via `Kernel::update_runtime_config` or Control Plane `"config.patch"`.
+///
+/// Omitted fields remain unchanged. On optional model overrides (`bot_model`, `utility_model`),
+/// JSON `null` (`FieldPatch::Clear`) resets the override back to `default_model`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RuntimeConfigPatch {
+    /// Replaces primary Foreground model route/ID.
+    pub default_model: Option<String>,
+    /// Sets (`Set(...)`) or clears (`Clear` / JSON `null`) the specialist `Bot` model override.
+    #[serde(default, skip_serializing_if = "FieldPatch::is_unchanged")]
+    pub bot_model: FieldPatch<String>,
+    /// Sets (`Set(...)`) or clears (`Clear` / JSON `null`) the auxiliary utility model override.
+    #[serde(default, skip_serializing_if = "FieldPatch::is_unchanged")]
+    pub utility_model: FieldPatch<String>,
+    /// Replaces the entire sorted `static_slots` list.
+    pub static_slots: Option<Vec<StaticSlot>>,
+    /// Updates static slot byte budget.
+    pub max_static_slot_bytes: Option<usize>,
+    /// Updates dynamic hook byte budget.
+    pub max_dynamic_hook_bytes: Option<usize>,
+    /// Updates sliding capability idle timeout in milliseconds (`0` disables).
+    pub capability_idle_timeout_ms: Option<u64>,
+    /// Updates behavioral `StuckDetector` warning threshold.
+    pub stuck_warn_threshold: Option<usize>,
+    /// Updates behavioral `StuckDetector` abort threshold.
+    pub stuck_abort_threshold: Option<usize>,
+    /// Updates inline output offload threshold and `read_blob` slice ceiling.
+    pub max_inline_result_bytes: Option<usize>,
+    /// Updates Foreground compaction watermark percentage (`0..=100`).
+    pub foreground_compaction_watermark_pct: Option<u8>,
+    /// Updates minimum recent Foreground `User` groups kept uncompressed.
+    pub foreground_min_recent_groups: Option<usize>,
+    /// Updates ephemeral blob retention TTL in milliseconds.
+    pub ephemeral_blob_ttl_ms: Option<u64>,
+    /// Updates cached active `Bot` roster size.
+    pub bot_roster_size: Option<usize>,
+    /// Updates `PriorityInbox` depth for newly awakened `Bot`s.
+    pub bot_inbox_capacity: Option<usize>,
+    /// Updates maximum `Bot -> Bot` `talk` hop count.
+    pub bot_max_hops: Option<u8>,
+    /// Replaces default per-run `Bot` budget guardrails.
+    pub bot_default_budget: Option<RunBudget>,
+    /// Updates `Bot` compaction watermark percentage (`0..=100`).
+    pub bot_compaction_watermark_pct: Option<u8>,
+    /// Updates minimum recent `Bot` step units kept uncompressed.
+    pub bot_min_recent_steps: Option<usize>,
+    /// Updates `BotRecord::status_note` byte cap (`0` disables).
+    pub bot_max_status_note_bytes: Option<usize>,
+}
+
+impl RuntimeConfigPatch {
+    /// Merges every explicitly populated field from `next` into `self` for durable override layering.
+    pub fn merge_from(&mut self, next: &Self) {
+        if let Some(v) = &next.default_model {
+            self.default_model = Some(v.trim().to_owned());
+        }
+        if !next.bot_model.is_unchanged() {
+            self.bot_model = match &next.bot_model {
+                FieldPatch::Set(v) => FieldPatch::Set(v.trim().to_owned()),
+                other => other.clone(),
+            };
+        }
+        if !next.utility_model.is_unchanged() {
+            self.utility_model = match &next.utility_model {
+                FieldPatch::Set(v) => FieldPatch::Set(v.trim().to_owned()),
+                other => other.clone(),
+            };
+        }
+        if let Some(slots) = &next.static_slots {
+            self.static_slots = Some(slots.clone());
+        }
+        if let Some(v) = next.max_static_slot_bytes {
+            self.max_static_slot_bytes = Some(v);
+        }
+        if let Some(v) = next.max_dynamic_hook_bytes {
+            self.max_dynamic_hook_bytes = Some(v);
+        }
+        if let Some(v) = next.capability_idle_timeout_ms {
+            self.capability_idle_timeout_ms = Some(v);
+        }
+        if let Some(v) = next.stuck_warn_threshold {
+            self.stuck_warn_threshold = Some(v);
+        }
+        if let Some(v) = next.stuck_abort_threshold {
+            self.stuck_abort_threshold = Some(v);
+        }
+        if let Some(v) = next.max_inline_result_bytes {
+            self.max_inline_result_bytes = Some(v);
+        }
+        if let Some(v) = next.foreground_compaction_watermark_pct {
+            self.foreground_compaction_watermark_pct = Some(v);
+        }
+        if let Some(v) = next.foreground_min_recent_groups {
+            self.foreground_min_recent_groups = Some(v);
+        }
+        if let Some(v) = next.ephemeral_blob_ttl_ms {
+            self.ephemeral_blob_ttl_ms = Some(v);
+        }
+        if let Some(v) = next.bot_roster_size {
+            self.bot_roster_size = Some(v);
+        }
+        if let Some(v) = next.bot_inbox_capacity {
+            self.bot_inbox_capacity = Some(v);
+        }
+        if let Some(v) = next.bot_max_hops {
+            self.bot_max_hops = Some(v);
+        }
+        if let Some(v) = &next.bot_default_budget {
+            self.bot_default_budget = Some(v.clone());
+        }
+        if let Some(v) = next.bot_compaction_watermark_pct {
+            self.bot_compaction_watermark_pct = Some(v);
+        }
+        if let Some(v) = next.bot_min_recent_steps {
+            self.bot_min_recent_steps = Some(v);
+        }
+        if let Some(v) = next.bot_max_status_note_bytes {
+            self.bot_max_status_note_bytes = Some(v);
+        }
+    }
+}

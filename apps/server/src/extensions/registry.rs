@@ -3,7 +3,8 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! On-disk extension registry under `<data-dir>/extensions/<id>/` (`extension.toml`, `state.json`,
-//! `bundle/`, `data/`) with atomic staging, strict path validation, and crash-safe state writes.
+//! `bundle/`, `data/`) with atomic staging, manifest SHA-256 verification (`C1`), install-time
+//! `control_namespaces` conflict detection, and crash-safe state writes.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,8 +15,8 @@ use host::extension::{
     pack_extension_bundle_tar_gz,
 };
 use host::fs::{ensure_secure_dir, write_bytes_atomic, write_json_atomic};
-use proto::identity::is_valid_extension_id;
-use proto::{EXTENSION_MANIFEST_FILE, ExtensionManifest};
+use proto::permissions::is_valid_extension_id;
+use proto::{EXTENSION_MANIFEST_FILE, ExtensionId, ExtensionManifest};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, ServerError};
@@ -36,7 +37,7 @@ pub(crate) struct ExtensionDiskState {
 /// Complete installed extension descriptor loaded from `<data-dir>/extensions/<id>/`.
 #[derive(Debug, Clone)]
 pub(crate) struct InstalledExtension {
-    pub(crate) id: String,
+    pub(crate) id: ExtensionId,
     pub(crate) manifest: ExtensionManifest,
     pub(crate) state: ExtensionDiskState,
     pub(crate) bundle_dir: PathBuf,
@@ -63,9 +64,8 @@ impl ExtensionDiskRegistry {
         Ok(Self { root })
     }
 
-    pub(crate) fn ext_dir(&self, id: &str) -> Result<PathBuf> {
-        validate_id(id)?;
-        Ok(self.root.join(id))
+    pub(crate) fn ext_dir(&self, id: &ExtensionId) -> PathBuf {
+        self.root.join(id.as_str())
     }
 
     /// Scans all installed extensions under `<data-dir>/extensions/<id>/` in sorted ID order.
@@ -88,11 +88,14 @@ impl ExtensionDiskRegistry {
             if name.starts_with('.') || !is_valid_extension_id(name) {
                 continue;
             }
-            match self.load_one(name) {
+            let Ok(ext_id) = ExtensionId::new(name) else {
+                continue;
+            };
+            match self.load_one(&ext_id) {
                 Ok(installed) => out.push(installed),
                 Err(err) => {
                     tracing::warn!(
-                        extension_id = name,
+                        extension_id = %ext_id,
                         error = %err,
                         "skipping invalid installed extension directory during recovery"
                     );
@@ -102,12 +105,12 @@ impl ExtensionDiskRegistry {
         Ok(out)
     }
 
-    pub(crate) fn load_one(&self, id: &str) -> Result<InstalledExtension> {
-        let dir = self.ext_dir(id)?;
+    pub(crate) fn load_one(&self, id: &ExtensionId) -> Result<InstalledExtension> {
+        let dir = self.ext_dir(id);
         let bundle_dir = dir.join(BUNDLE_DIR_NAME);
         let data_dir = dir.join(DATA_DIR_NAME);
         let manifest = load_extension_manifest_from_dir(&bundle_dir)?;
-        if manifest.extension.id != id {
+        if &manifest.extension.id != id {
             return Err(ServerError::Validation(format!(
                 "extension directory '{id}' mismatches manifest id '{}'",
                 manifest.extension.id
@@ -130,7 +133,7 @@ impl ExtensionDiskRegistry {
         };
         ensure_secure_dir(&data_dir)?;
         Ok(InstalledExtension {
-            id: id.to_owned(),
+            id: id.clone(),
             manifest,
             state,
             bundle_dir,
@@ -138,12 +141,14 @@ impl ExtensionDiskRegistry {
         })
     }
 
-    /// Safely extracts a `.tar.gz` bundle archive into `<root>/<id>/` atomically.
+    /// Safely extracts a `.tar.gz` bundle archive into `<root>/<id>/` atomically, verifying
+    /// optional `expected_manifest_sha256` (C1) and cross-extension `control_namespaces` conflicts.
     ///
     /// Returns `(InstalledExtension, replaced)`.
     pub(crate) fn install_from_tar_gz(
         &self,
         archive_bytes: &[u8],
+        expected_manifest_sha256: Option<&str>,
         enable: bool,
         replace: bool,
         now_ms: i64,
@@ -156,16 +161,31 @@ impl ExtensionDiskRegistry {
 
         let extract_res =
             extract_extension_bundle_tar_gz(archive_bytes, &staging_dir, BundleLimits::default());
-        let manifest = match extract_res {
-            Ok(manifest) => manifest,
+        let (manifest, actual_sha256) = match extract_res {
+            Ok(pair) => pair,
             Err(err) => {
                 let _ = fs::remove_dir_all(&staging_dir);
                 return Err(ServerError::Host(err));
             }
         };
 
+        if let Some(expected) = expected_manifest_sha256
+            && !actual_sha256.eq_ignore_ascii_case(expected.trim())
+        {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(ServerError::Validation(format!(
+                "extension manifest SHA-256 mismatch (expected '{}', extracted '{actual_sha256}')",
+                expected.trim()
+            )));
+        }
+
         let id = manifest.extension.id.clone();
-        let target_dir = self.ext_dir(&id)?;
+        if let Err(err) = self.check_control_namespace_conflicts(&id, &manifest) {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(err);
+        }
+
+        let target_dir = self.ext_dir(&id);
         let existed = target_dir.exists();
         if existed && !replace {
             let _ = fs::remove_dir_all(&staging_dir);
@@ -218,6 +238,36 @@ impl ExtensionDiskRegistry {
         ))
     }
 
+    fn check_control_namespace_conflicts(
+        &self,
+        installing_id: &ExtensionId,
+        manifest: &ExtensionManifest,
+    ) -> Result<()> {
+        if manifest.permissions.control_namespaces.is_empty() {
+            return Ok(());
+        }
+        let installed = self.load_all()?;
+        for existing in installed {
+            if &existing.id == installing_id {
+                continue;
+            }
+            for ns in &manifest.permissions.control_namespaces {
+                if existing
+                    .manifest
+                    .permissions
+                    .control_namespaces
+                    .contains(ns)
+                {
+                    return Err(ServerError::InvalidArgument(format!(
+                        "control namespace '{ns}' conflicts with already-installed extension '{}'",
+                        existing.id
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Packages and installs a local bundle directory through the exact same `.tar.gz` validation path.
     pub(crate) fn install_from_dir(
         &self,
@@ -227,32 +277,23 @@ impl ExtensionDiskRegistry {
         now_ms: i64,
     ) -> Result<(InstalledExtension, bool)> {
         let (_manifest, archive) = pack_extension_bundle_tar_gz(src_dir)?;
-        self.install_from_tar_gz(&archive, enable, replace, now_ms)
+        self.install_from_tar_gz(&archive, None, enable, replace, now_ms)
     }
 
     /// Atomically updates `<root>/<id>/state.json`.
-    pub(crate) fn save_state(&self, id: &str, state: &ExtensionDiskState) -> Result<()> {
-        let dir = self.ext_dir(id)?;
+    pub(crate) fn save_state(&self, id: &ExtensionId, state: &ExtensionDiskState) -> Result<()> {
+        let dir = self.ext_dir(id);
         write_json_atomic(&dir.join(STATE_FILE_NAME), state)?;
         Ok(())
     }
 
     /// Permanently removes `<root>/<id>/` from disk, returning `true` if it existed.
-    pub(crate) fn remove_dir(&self, id: &str) -> Result<bool> {
-        let dir = self.ext_dir(id)?;
+    pub(crate) fn remove_dir(&self, id: &ExtensionId) -> Result<bool> {
+        let dir = self.ext_dir(id);
         if !dir.exists() {
             return Ok(false);
         }
         fs::remove_dir_all(&dir)?;
         Ok(true)
     }
-}
-
-fn validate_id(id: &str) -> Result<()> {
-    if !is_valid_extension_id(id) {
-        return Err(ServerError::InvalidArgument(format!(
-            "invalid extension id '{id}' (expected 1..=30 lowercase ASCII [a-z0-9_-])"
-        )));
-    }
-    Ok(())
 }

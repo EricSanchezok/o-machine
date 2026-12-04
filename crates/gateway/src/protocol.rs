@@ -41,7 +41,7 @@ pub const HEADER_BLOB_NAME: &str = "x-blob-name";
 pub const HEADER_BLOB_PINNED: &str = "x-blob-pinned";
 
 /// Parsed result of inspecting client `Sec-WebSocket-Protocol` offer headers.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct WsProtocolOffer {
     /// Negotiated wire codec (defaults to [`CodecKind::Json`] when omitted).
     pub codec: CodecKind,
@@ -50,6 +50,19 @@ pub struct WsProtocolOffer {
     pub echo_subprotocol: Option<&'static str>,
     /// Optional bearer token extracted from a `bearer.<token>` subprotocol entry.
     pub bearer_token: Option<String>,
+}
+
+impl std::fmt::Debug for WsProtocolOffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WsProtocolOffer")
+            .field("codec", &self.codec)
+            .field("echo_subprotocol", &self.echo_subprotocol)
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 /// Extracts a bearer token from an HTTP `Authorization: Bearer <token>` header value.

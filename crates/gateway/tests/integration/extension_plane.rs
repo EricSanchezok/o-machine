@@ -12,10 +12,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use gateway::{
-    ExtensionCallContext, ExtensionClient, ExtensionHandler, ExtensionHandlerError, GatewayError,
-    InferenceGenerateRequest, TimelineSubmitRequest,
+    CancelToken, ExtensionCallContext, ExtensionClient, ExtensionClientConfig, ExtensionHandler,
+    ExtensionHandlerError, GatewayError, InferenceGenerateRequest, TimelineSubmitRequest,
 };
-use kernel::CancelToken;
 use kernel::gateway::TokenPolicy;
 use proto::capability::{CapabilityExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy};
 use proto::event::{BlobData, EventKind, Part, Priority, Source};
@@ -27,7 +26,9 @@ use proto::wire::{
     DataServerFrame, EXTENSION_PROTOCOL_VERSION, ExtensionRegistration, ExtensionServerFrame,
     StreamFrame,
 };
-use proto::{ExtensionPermissions, Map, SourceId, SyscallAccess, UpcallAccess, Value};
+use proto::{
+    Actor, ExtensionId, ExtensionPermissions, Map, SourceId, SyscallScope, UpcallKind, Value,
+};
 use serde_json::json;
 
 use crate::TestResult;
@@ -128,10 +129,11 @@ async fn extension_plane_capability_invoke_heartbeat_dynamic_sync_and_legacy_404
     assert_eq!(name, "run_local");
     assert_eq!(args["cmd"], json!("uname"));
 
-    node_conn
+    let node_sender = node_conn.sender();
+    node_sender
         .send_capability_progress(&call_id, Some("running uname...".to_owned()))
         .await?;
-    node_conn
+    node_sender
         .send_capability_result(&call_id, vec![Part::text("Darwin arm64")], false)
         .await?;
 
@@ -143,12 +145,12 @@ async fn extension_plane_capability_invoke_heartbeat_dynamic_sync_and_legacy_404
     .await?;
 
     // Dynamic `CapabilitiesSync` hot-swaps tools without reconnecting.
-    node_conn
+    node_sender
         .sync_capabilities(mac_capability_groups("run_v2"))
         .await?;
     let admin = rig.client(TOKEN_CONTROL)?;
     wait_for_condition("synced capability run_v2", || async {
-        let caps = admin.list_capabilities().await?;
+        let caps = admin.runtime().capabilities().await?;
         Ok(caps
             .capabilities
             .iter()
@@ -224,6 +226,7 @@ async fn extension_plane_wrong_plane_rejected_and_epoch_takeover_succeeds() -> T
         return Err("expected CapabilityInvoke on node_conn2".into());
     };
     node_conn2
+        .sender()
         .send_capability_result(&cid2, vec![Part::text("up 42 days")], false)
         .await?;
 
@@ -358,18 +361,17 @@ fn build_demo_registration(ext_source_id: SourceId) -> ExtensionRegistration {
 #[tokio::test]
 async fn extension_client_sdk_covers_all_four_upcalls_and_five_syscalls() -> TestResult {
     let rig = GatewayTestRig::start().await?;
-    let ext_source_id = SourceId::new("ext:demo")?;
-    let perms = ExtensionPermissions {
-        extension_id: "demo".to_owned(),
-        upcalls: UpcallAccess::FULL,
-        syscalls: SyscallAccess::FULL,
-        hook_points: vec![HookPoint::BeforeCapability, HookPoint::AfterCapability],
-        control_namespaces: vec!["demo".to_owned()],
-    };
-    rig.kernel.gateway().set_memory_token(
-        "tok-ext-demo",
-        TokenPolicy::extension(ext_source_id.clone(), perms),
-    )?;
+    let ext_id = ExtensionId::new("demo")?;
+    let ext_source_id = ext_id.source_id();
+    let mut perms = ExtensionPermissions::minimal(ext_id);
+    perms.upcalls = UpcallKind::ALL.into_iter().collect();
+    perms.syscalls = SyscallScope::ALL.into_iter().collect();
+    perms.hook_points.insert(HookPoint::BeforeCapability);
+    perms.hook_points.insert(HookPoint::AfterCapability);
+    perms.control_namespaces.insert("demo".to_owned());
+    rig.kernel
+        .gateway()
+        .set_memory_token("tok-ext-demo", TokenPolicy::extension(perms))?;
 
     let ext_omachine = rig.client("tok-ext-demo")?;
     let reg = build_demo_registration(ext_source_id);
@@ -381,8 +383,8 @@ async fn extension_client_sdk_covers_all_four_upcalls_and_five_syscalls() -> Tes
 
     let admin = rig.client(TOKEN_CONTROL)?;
     wait_for_condition("demo extension registered", || async {
-        let hooks = admin.list_hooks().await?;
-        let caps = admin.list_capabilities().await?;
+        let hooks = admin.runtime().hooks().await?;
+        let caps = admin.runtime().capabilities().await?;
         Ok(hooks.len() == 2
             && caps
                 .capabilities
@@ -438,8 +440,8 @@ async fn extension_client_sdk_covers_all_four_upcalls_and_five_syscalls() -> Tes
     shutdown.cancel();
     sdk_task.await?;
     wait_for_condition("atomic disconnect cleanup", || async {
-        let caps = admin.list_capabilities().await?;
-        let hooks = admin.list_hooks().await?;
+        let caps = admin.runtime().capabilities().await?;
+        let hooks = admin.runtime().hooks().await?;
         let health = admin.healthz().await?;
         Ok(health.active_extension_sessions == 0
             && hooks.is_empty()
@@ -459,24 +461,27 @@ async fn verify_all_five_syscalls(
     rig: &GatewayTestRig,
     ext_omachine: &gateway::OMachineClient,
 ) -> TestResult {
-    // 1) storage (state.* + blobs)
-    ext_omachine
-        .state_set("ext:demo:k1", json!({ "v": 1 }))
-        .await?;
+    // 1) storage (state.* + blobs) — extension passes relative keys, server auto-scopes `ext:demo:*`.
+    ext_omachine.state().set("k1", json!({ "v": 1 })).await?;
     assert_eq!(
-        ext_omachine.state_get("ext:demo:k1").await?,
+        ext_omachine.state().get("k1").await?,
         Some(json!({ "v": 1 }))
     );
     assert!(
         ext_omachine
-            .state_cas("ext:demo:k1", Some(json!({ "v": 1 })), json!({ "v": 2 }))
+            .state()
+            .cas("k1", Some(json!({ "v": 1 })), json!({ "v": 2 }))
             .await?
     );
-    assert_eq!(ext_omachine.state_scan("ext:demo:", None).await?.len(), 1);
-    assert!(ext_omachine.state_get("ext:other:secret").await.is_err());
-    ext_omachine.state_delete("ext:demo:k1").await?;
+    let scanned = ext_omachine.state().scan_all("").await?;
+    assert_eq!(scanned.len(), 1);
+    assert_eq!(scanned[0].key, "k1");
+    // Leading/trailing whitespace is rejected outright (H3).
+    assert!(ext_omachine.state().get(" k1 ").await.is_err());
+    ext_omachine.state().delete("k1").await?;
     let blob_receipt = ext_omachine
-        .upload_blob(BlobData::new(
+        .blobs()
+        .upload(BlobData::new(
             "text/plain",
             Some("note.txt".to_owned()),
             "hi",
@@ -484,44 +489,52 @@ async fn verify_all_five_syscalls(
         .await?;
     assert_eq!(
         ext_omachine
-            .download_blob(&blob_receipt.id)
+            .blobs()
+            .download(&blob_receipt.id)
             .await?
             .bytes
             .as_ref(),
         b"hi"
     );
 
-    // 2) prompt (slot.*)
+    // 2) prompt (slot.*) — transparent relative slot IDs.
     ext_omachine
-        .put_slot("ext:demo:summary", "Demo slot content")
+        .slots()
+        .put("summary", "Demo slot content")
         .await?;
-    assert_eq!(ext_omachine.list_slots().await?.len(), 1);
-    assert!(ext_omachine.put_slot("global:hijack", "bad").await.is_err());
-    assert!(ext_omachine.delete_slot("ext:demo:summary").await?);
+    let ext_slots = ext_omachine.slots().list().await?;
+    assert_eq!(ext_slots.len(), 1);
+    assert_eq!(ext_slots[0].slot_id, "summary");
+    assert!(ext_omachine.slots().delete("summary").await?);
 
     // 3) secrets (secret.*)
-    ext_omachine.secret_set(None, "api_key", "shh-123").await?;
+    ext_omachine
+        .secrets()
+        .set(None, "api_key", "shh-123")
+        .await?;
     assert_eq!(
-        ext_omachine.secret_get(None, "api_key").await?,
+        ext_omachine.secrets().get(None, "api_key").await?,
         Some("shh-123".to_owned())
     );
     assert_eq!(
-        ext_omachine.secret_list_keys(None).await?,
+        ext_omachine.secrets().list_keys(None).await?,
         vec!["api_key".to_owned()]
     );
     assert!(
         ext_omachine
-            .secret_get(Some("other"), "api_key")
+            .secrets()
+            .get(Some("other"), "api_key")
             .await
             .is_err()
     );
-    assert!(ext_omachine.secret_delete(None, "api_key").await?);
+    assert!(ext_omachine.secrets().delete(None, "api_key").await?);
 
     // 4) inference (inference.generate)
     rig.oracle
         .push(ScriptedStep::turn(text_turn("utility-summary")));
     let infer = ext_omachine
-        .inference_generate(&InferenceGenerateRequest {
+        .inference()
+        .generate(&InferenceGenerateRequest {
             parts: vec![Part::text("summarize")],
             ..InferenceGenerateRequest::default()
         })
@@ -530,7 +543,8 @@ async fn verify_all_five_syscalls(
 
     // 5) timeline (timeline.submit)
     let receipt = ext_omachine
-        .timeline_submit(&TimelineSubmitRequest {
+        .timeline()
+        .submit(&TimelineSubmitRequest {
             parts: vec![Part::text("cron trigger")],
             priority: Priority::Low,
             source_kind: Some("scheduler".to_owned()),
@@ -547,22 +561,13 @@ async fn verify_all_five_syscalls(
 #[tokio::test]
 async fn extension_plane_enforces_least_privilege_upcall_gates() -> TestResult {
     let rig = GatewayTestRig::start().await?;
-    let src_id = SourceId::new("ext:caponly")?;
-    let perms = ExtensionPermissions {
-        extension_id: "caponly".to_owned(),
-        upcalls: UpcallAccess {
-            capability: true,
-            hook: false,
-            observe: false,
-            control: false,
-        },
-        syscalls: SyscallAccess::NONE,
-        hook_points: Vec::new(),
-        control_namespaces: Vec::new(),
-    };
+    let ext_id = ExtensionId::new("caponly")?;
+    let src_id = ext_id.source_id();
+    let mut perms = ExtensionPermissions::minimal(ext_id);
+    perms.upcalls.insert(UpcallKind::Capability);
     rig.kernel
         .gateway()
-        .set_memory_token("tok-caponly", TokenPolicy::extension(src_id.clone(), perms))?;
+        .set_memory_token("tok-caponly", TokenPolicy::extension(perms))?;
     let client = rig.client("tok-caponly")?;
     let src = Source::new(src_id, "extension");
 
@@ -605,6 +610,115 @@ async fn extension_plane_enforces_least_privilege_upcall_gates() -> TestResult {
         )
         .await?;
     conn.close().await;
+    Ok(())
+}
+
+struct FifoAndPanicHandler {
+    turn_ids: Mutex<Vec<u64>>,
+}
+
+#[async_trait]
+impl ExtensionHandler for FifoAndPanicHandler {
+    async fn on_observe(&self, event: ObserveEvent) {
+        // Deliberately yield to expose any concurrent out-of-order dispatch.
+        tokio::task::yield_now().await;
+        if let ObserveEvent::TurnFinished { turn_id, .. } = event
+            && let Ok(mut guard) = self.turn_ids.lock()
+        {
+            guard.push(turn_id);
+        }
+    }
+
+    async fn invoke_control(
+        &self,
+        _namespace: &str,
+        action: &str,
+        _payload: Value,
+        _ctx: ExtensionCallContext,
+    ) -> std::result::Result<Value, ExtensionHandlerError> {
+        match action {
+            "boom" => panic!("simulated extension control panic"),
+            "ping" => Ok(json!({ "pong": true })),
+            other => Err(ExtensionHandlerError::invalid_argument(other)),
+        }
+    }
+}
+
+#[tokio::test]
+async fn c6_extension_client_preserves_fifo_observe_order_and_isolates_handler_panics() -> TestResult
+{
+    let rig = GatewayTestRig::start().await?;
+    let ext_id = ExtensionId::new("c6demo")?;
+    let ext_src = ext_id.source_id();
+    let mut perms = ExtensionPermissions::minimal(ext_id);
+    perms.upcalls.insert(UpcallKind::Observe);
+    perms.upcalls.insert(UpcallKind::Control);
+    perms.control_namespaces.insert("c6demo".to_owned());
+    rig.kernel
+        .gateway()
+        .set_memory_token("tok-c6", TokenPolicy::extension(perms))?;
+
+    let reg = ExtensionRegistration::new(Source::new(ext_src, "extension"))
+        .with_observe(ObserveFilter::topics([ObserveTopic::Turns]))
+        .with_control_namespaces(vec!["c6demo".to_owned()]);
+    let handler = Arc::new(FifoAndPanicHandler {
+        turn_ids: Mutex::new(Vec::new()),
+    });
+    let shutdown = CancelToken::new();
+    let sdk = ExtensionClient::connect_with_config(
+        rig.client("tok-c6")?,
+        reg,
+        ExtensionClientConfig {
+            max_concurrency: 8,
+            observe_queue_capacity: 512,
+        },
+    );
+    let sdk_task = tokio::spawn(sdk.run(Arc::clone(&handler), shutdown.clone()));
+
+    let admin = rig.client(TOKEN_CONTROL)?;
+    wait_for_condition("c6 extension ready", || async {
+        Ok(admin.control_ok("c6demo.ping", json!({})).await.is_ok())
+    })
+    .await?;
+
+    // 1. Publish 200 TurnFinished events in order -> handler MUST receive [1..=200] strictly FIFO!
+    for id in 1_u64..=200 {
+        rig.kernel.observe().publish(ObserveEvent::TurnFinished {
+            actor: Actor::Foreground,
+            turn_id: id,
+            aborted: false,
+            final_event_id: None,
+        });
+    }
+    wait_for_condition("200 FIFO observe events", || async {
+        let len = handler.turn_ids.lock().map_or(0, |g| g.len());
+        Ok(len == 200)
+    })
+    .await?;
+    let seen = handler
+        .turn_ids
+        .lock()
+        .map_or_else(|_| Vec::new(), |g| g.clone());
+    let expected: Vec<u64> = (1_u64..=200).collect();
+    assert_eq!(
+        seen, expected,
+        "ObserveEvent must arrive in strict FIFO order"
+    );
+
+    // 2. Handler panic returns structured error immediately (zero server hang) and keeps session alive!
+    let panic_resp = timeout_op(
+        "panic control call",
+        admin.control("c6demo.boom", json!({})),
+    )
+    .await??;
+    assert!(!panic_resp.ok);
+    assert_eq!(panic_resp.payload["code"], "control_failed");
+
+    let alive = admin.control_ok("c6demo.ping", json!({})).await?;
+    assert_eq!(alive["pong"], json!(true));
+
+    shutdown.cancel();
+    sdk_task.await?;
     Ok(())
 }
 

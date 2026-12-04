@@ -15,10 +15,11 @@ use proto::hook::{HookInput, HookOutput};
 use crate::cancel::{CancelToken, Heartbeat};
 use crate::error::Result;
 
+pub use proto::Actor;
 pub use proto::hook::{
     AfterCapabilityOutput, AfterCapabilityPayload, BeforeCapabilityPayload,
     BeforeCapabilityVerdict, BeforeInferOutput, BeforeInferPayload, BeforeInputPayload,
-    BeforeInputVerdict, HookActor, HookFailurePolicy, HookMeta, HookPoint, HookSummary,
+    BeforeInputVerdict, HookFailurePolicy, HookMeta, HookPoint, HookSummary,
 };
 pub use registry::HookRegistry;
 

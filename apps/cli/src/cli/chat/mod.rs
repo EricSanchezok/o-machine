@@ -316,7 +316,7 @@ impl ChatSession {
                     }
                 }
             }
-            SlashCommand::Bots => match self.target.client.roster_bots().await {
+            SlashCommand::Bots => match self.target.client.bots().roster().await {
                 Ok(bots) => println!("{}", render_bots_table_string(&bots, self.mode)),
                 Err(err) => println!("{}", error_badge(&err.to_string(), self.mode)),
             },
@@ -332,7 +332,13 @@ impl ChatSession {
                 ),
                 Err(err) => println!("{}", error_badge(&err.to_string(), self.mode)),
             },
-            SlashCommand::Usage => match self.target.client.usage_summary(None, None, None).await {
+            SlashCommand::Usage => match self
+                .target
+                .client
+                .telemetry()
+                .usage_summary(None, None, None)
+                .await
+            {
                 Ok(summary) => println!("{}", render_usage_summary_string(&summary, self.mode)),
                 Err(err) => println!("{}", error_badge(&err.to_string(), self.mode)),
             },

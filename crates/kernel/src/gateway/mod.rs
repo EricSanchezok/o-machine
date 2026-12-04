@@ -11,7 +11,6 @@ mod data;
 mod extension;
 mod identity;
 mod pairing;
-mod syscall;
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
@@ -19,17 +18,16 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use proto::event::BlobData;
 use proto::wire::{ControlRequest, ControlResponse};
-use proto::{BlobId, Bytes, SourceId};
+use proto::{BlobId, Bytes, SourceId, SyscallScope};
 use serde_json::json;
 
 use crate::bot::BotPool;
-use crate::cancel::CancelToken;
 use crate::capability::CapabilityRegistry;
 use crate::clock::Clock;
 use crate::error::{KernelError, Result};
 use crate::gateway::auth::{TOKEN_STATE_PREFIX, TokenStore};
 use crate::gateway::control::dispatch_control_op;
-use crate::gateway::data::DataPlaneState;
+use crate::gateway::data::{ActiveForegroundTurn, DataPlaneState};
 use crate::gateway::extension::ExtensionPlaneState;
 use crate::gateway::identity::{IDENTITY_LOG_STATE_KEY, IDENTITY_PROFILE_STATE_KEY, LiveIdentity};
 use crate::gateway::pairing::{PAIRING_STATE_PREFIX, PairingStore};
@@ -105,7 +103,7 @@ pub struct Gateway {
     config_op_lock: tokio::sync::Mutex<()>,
     data_plane: RwLock<DataPlaneState>,
     extension_plane: RwLock<ExtensionPlaneState>,
-    active_foreground_abort: Arc<Mutex<Option<(u64, CancelToken)>>>,
+    active_foreground_abort: Arc<Mutex<Option<ActiveForegroundTurn>>>,
     session_stream_capacity: usize,
     max_sync_batch: usize,
     live_config: Arc<LiveConfig>,
@@ -313,7 +311,7 @@ impl Gateway {
             ));
         }
         if let Some(perms) = &policy.extension
-            && !perms.syscalls.storage
+            && !perms.allows_syscall(SyscallScope::Storage)
         {
             return Err(KernelError::Unauthorized(format!(
                 "extension '{}' lacks 'storage' syscall permission for blob access",

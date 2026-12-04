@@ -2,26 +2,30 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Unit and contract tests for `extensions/mcp`: `extension.toml` manifest validation,
+//! Unit and contract tests for `om-ext-mcp`: `extension.toml` manifest validation,
 //! schema normalization, tool-name sanitization, manifest hashing, import parsing,
 //! host `SecretStore`-backed vault invariants, and `om-mcp` CLI flag parsing.
 
-use std::collections::{BTreeMap, HashSet};
+#[path = "../common/mod.rs"]
+mod common;
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::error::Error;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use mcp::schema::{
+use common::InMemoryMcpHostPort;
+use om_ext_mcp::schema::{
     ToolManifestEntry, compute_manifest_sha256, normalize_mcp_input_schema, sanitize_mcp_tool_name,
 };
-use mcp::vault::{McpEnvSnapshot, McpHostCredentialStore, McpSecretVault, McpServerSecrets};
-use mcp::{
-    InMemoryMcpHostPort, McpPinPolicy, McpSecretUpdate, McpServerSpec, McpTransportSpec,
+use om_ext_mcp::vault::{McpEnvSnapshot, McpHostCredentialStore, McpSecretVault, McpServerSecrets};
+use om_ext_mcp::{
+    MCP_STATE_PREFIX, McpPinPolicy, McpSecretUpdate, McpServerSpec, McpTransportSpec,
     parse_import_manifest, validate_server_spec,
 };
-use proto::SourceId;
 use proto::capability::{CapabilityExposure, is_valid_capability_name};
+use proto::{SourceId, SyscallScope, UpcallKind};
 use rmcp::transport::auth::{CredentialStore as _, OAuthTokenResponse, StoredCredentials};
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
@@ -30,23 +34,25 @@ type TestResult = Result<(), Box<dyn Error>>;
 
 #[test]
 fn extension_manifest_declares_minimal_permissions() -> TestResult {
-    let manifest = host::extension::parse_extension_manifest(include_str!("../extension.toml"))?;
-    assert_eq!(manifest.extension.id, "mcp");
+    let manifest = host::extension::parse_extension_manifest(include_str!("../../extension.toml"))?;
+    assert_eq!(manifest.extension.id.as_str(), "mcp");
     assert_eq!(manifest.runtime.command, "bin/oms-ext-mcp");
     assert_eq!(manifest.runtime.cli_command.as_deref(), Some("bin/om-mcp"));
     assert!(manifest.runtime.pass_env.is_empty());
+    assert_eq!(MCP_STATE_PREFIX, "server:");
 
     let perms = manifest.to_permissions();
-    assert!(perms.upcalls.capability);
-    assert!(perms.upcalls.control);
-    assert!(!perms.upcalls.hook);
-    assert!(!perms.upcalls.observe);
-    assert_eq!(perms.control_namespaces, vec!["mcp".to_owned()]);
-    assert!(perms.syscalls.storage);
-    assert!(perms.syscalls.secrets);
-    assert!(!perms.syscalls.timeline);
-    assert!(!perms.syscalls.prompt);
-    assert!(!perms.syscalls.inference);
+    assert_eq!(
+        perms.upcalls,
+        BTreeSet::from([UpcallKind::Capability, UpcallKind::Control])
+    );
+    assert_eq!(perms.control_namespaces, BTreeSet::from(["mcp".to_owned()]));
+    assert_eq!(
+        perms.syscalls,
+        BTreeSet::from([SyscallScope::Storage, SyscallScope::Secrets])
+    );
+    assert!(perms.hook_points.is_empty());
+    assert!(!om_ext_mcp::env::ENV_SPECS.is_empty());
     Ok(())
 }
 
@@ -275,9 +281,11 @@ async fn vault_enforces_host_secret_redaction_single_flight_refresh_and_invalid_
     };
     let saved = vault.apply_secret_update("demo", &update).await?;
     let dbg_str = format!("{saved:?}");
+    let host_dbg = format!("{host:?}");
     assert!(!dbg_str.contains("sk_super_secret"));
     assert!(!dbg_str.contains("top_secret"));
     assert!(!dbg_str.contains("cs_secret_value"));
+    assert!(!host_dbg.contains("sk_super_secret"));
     assert_eq!(saved.secret_env_keys(), vec!["API_KEY".to_owned()]);
     assert_eq!(host.secret_count(), 1);
 
@@ -363,7 +371,7 @@ async fn vault_enforces_host_secret_redaction_single_flight_refresh_and_invalid_
 #[test]
 fn om_mcp_cli_parses_flags_and_redacts_secrets_in_debug() -> TestResult {
     use clap::Parser as _;
-    use mcp::cli::{McpCli, McpCommand};
+    use om_ext_mcp::cli::{McpCli, McpCommand};
 
     let mcp_add = McpCli::try_parse_from([
         "om-mcp",

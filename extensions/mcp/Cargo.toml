@@ -1,5 +1,5 @@
 [package]
-name = "mcp"
+name = "om-ext-mcp"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -25,14 +25,17 @@ required-features = ["client"]
 
 [[test]]
 name = "unit"
+path = "tests/unit/main.rs"
 required-features = ["host"]
 
 [[test]]
-name = "e2e"
+name = "integration"
+path = "tests/integration/main.rs"
 required-features = ["host", "client"]
 
 [[test]]
 name = "stdio_e2e"
+path = "tests/stdio_e2e.rs"
 harness = false
 required-features = ["host", "client"]
 
@@ -40,12 +43,18 @@ required-features = ["host", "client"]
 default = ["host", "client"]
 client = [
     "dep:clap",
+    "dep:ext-sdk",
+    "ext-sdk/cli",
+    "host/tui",
     "dep:tokio",
 ]
 host = [
     "dep:async-trait",
     "dep:base64",
     "dep:bytes",
+    "dep:ext-sdk",
+    "ext-sdk/daemon",
+    "host/process",
     "dep:http",
     "dep:process-wrap",
     "dep:rand",
@@ -53,9 +62,7 @@ host = [
     "dep:rmcp",
     "dep:sha2",
     "dep:tokio",
-    "dep:tokio-util",
     "dep:tracing",
-    "dep:tracing-subscriber",
     "dep:zeroize",
 ]
 
@@ -69,6 +76,7 @@ thiserror.workspace = true
 toml.workspace = true
 url.workspace = true
 
+ext-sdk = { workspace = true, optional = true }
 clap = { workspace = true, optional = true }
 
 async-trait = { workspace = true, optional = true }
@@ -81,14 +89,13 @@ reqwest = { workspace = true, optional = true }
 rmcp = { workspace = true, optional = true, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest", "auth", "base64"] }
 sha2 = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = ["fs", "io-util", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
-tokio-util = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
-tracing-subscriber = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
 
 [dev-dependencies]
 axum.workspace = true
 gateway = { workspace = true, features = ["server", "client"] }
+host = { workspace = true, features = ["bundle"] }
 kernel.workspace = true
 rmcp = { workspace = true, features = ["server", "transport-io", "transport-streamable-http-server"] }
 storage = { workspace = true, features = ["in-memory"] }

@@ -49,7 +49,7 @@ pub struct KernelConfig {
     pub static_slots: Vec<StaticSlot>,
     /// Maximum total UTF-8 bytes rendered from `static_slots` (`32 KiB` default).
     pub max_static_slot_bytes: usize,
-    /// Maximum per-turn UTF-8 bytes accepted from dynamic `ContextHook`s (`16 KiB` default).
+    /// Maximum per-turn UTF-8 bytes accepted from dynamic `BeforeInfer` hooks (`16 KiB` default).
     pub max_dynamic_hook_bytes: usize,
     /// Sliding liveness timeout shared by Foreground and `Bot` capability calls without `Heartbeat`
     /// progress (`3 mins` default; `Duration::ZERO` disables).

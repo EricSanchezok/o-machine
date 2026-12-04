@@ -27,12 +27,17 @@ pub fn ensure_secure_dir(dir: &Path) -> Result<()> {
 
 /// Atomically writes `bytes` to `path` via a unique sibling temp file, `fsync`, and `rename`.
 pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    write_atomic_impl(path, bytes, false)
+    write_atomic_impl(path, bytes, None)
 }
 
 /// Atomically writes sensitive `bytes` to `path` with strict `0600` Unix permissions from creation.
 pub fn write_secret_0600_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    write_atomic_impl(path, bytes, true)
+    write_atomic_impl(path, bytes, Some(0o600))
+}
+
+/// Atomically writes an executable binary to `path` with strict `0700` Unix permissions before rename.
+pub fn write_executable_0700_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_atomic_impl(path, bytes, Some(0o700))
 }
 
 /// Atomically writes pretty-printed JSON (with trailing newline) to `path`.
@@ -82,11 +87,11 @@ pub fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
-fn write_atomic_impl(path: &Path, bytes: &[u8], mode_0600: bool) -> Result<()> {
+fn write_atomic_impl(path: &Path, bytes: &[u8], unix_mode: Option<u32>) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        if mode_0600 {
+        if unix_mode.is_some() {
             ensure_secure_dir(parent)?;
         } else {
             fs::create_dir_all(parent)?;
@@ -97,18 +102,19 @@ fn write_atomic_impl(path: &Path, bytes: &[u8], mode_0600: bool) -> Result<()> {
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
-        if mode_0600 {
+        if let Some(mode) = unix_mode {
             use std::os::unix::fs::OpenOptionsExt as _;
-            opts.mode(0o600);
+            opts.mode(mode);
         }
         let mut file = opts.open(&tmp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         #[cfg(unix)]
-        if mode_0600 {
+        if let Some(mode) = unix_mode {
             use std::os::unix::fs::PermissionsExt as _;
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
         }
+        drop(file);
         fs::rename(&tmp, path)?;
         Ok(())
     })();

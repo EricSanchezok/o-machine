@@ -12,11 +12,12 @@ use bytes::Bytes;
 use clap::{Args, Subcommand};
 use host::extension::{
     extract_file_from_tar_gz, install_executable_atomic, pack_extension_bundle_tar_gz,
-    read_manifest_from_tar_gz,
+    read_manifest_with_sha256_from_tar_gz,
 };
 use host::theme::{is_interactive_tty, success_badge, warning_badge};
 use proto::ExtensionManifest;
 use proto::event::BlobData;
+use proto::extension::ExtensionInstallRequest;
 use serde_json::{Value, json};
 
 use crate::cli::ui::{
@@ -124,7 +125,7 @@ enum ToggleOp {
 
 async fn run_list(target_opts: &TargetOptions, json_out: bool) -> Result<()> {
     let target = ConnectionTarget::resolve(target_opts)?;
-    let extensions = target.client.list_extensions().await?;
+    let extensions = target.client.extensions().list().await?;
     if json_out {
         print_json(&json!({ "extensions": extensions }))
     } else {
@@ -135,7 +136,7 @@ async fn run_list(target_opts: &TargetOptions, json_out: bool) -> Result<()> {
 
 async fn run_inspect(target_opts: &TargetOptions, id: &str, json_out: bool) -> Result<()> {
     let target = ConnectionTarget::resolve(target_opts)?;
-    let detail = target.client.get_extension(id).await?;
+    let detail = target.client.extensions().get(id).await?;
     if json_out {
         print_json(&detail)
     } else {
@@ -149,7 +150,7 @@ async fn run_install(
     args: &ExtInstallArgs,
     json_out: bool,
 ) -> Result<()> {
-    let (manifest, archive_bytes) = load_bundle_archive(&args.path).await?;
+    let (manifest, manifest_sha256, archive_bytes) = load_bundle_archive(&args.path).await?;
     if !args.yes {
         confirm_install_permissions(&manifest, json_out)?;
     }
@@ -158,7 +159,8 @@ async fn run_install(
     let archive_name = format!("{}.tar.gz", manifest.extension.id);
     let receipt = target
         .client
-        .upload_blob(BlobData::new(
+        .blobs()
+        .upload(BlobData::new(
             "application/gzip",
             Some(archive_name),
             Bytes::from(archive_bytes.clone()),
@@ -166,7 +168,13 @@ async fn run_install(
         .await?;
     let outcome = target
         .client
-        .install_extension(&receipt.id, !args.disabled, args.replace)
+        .extensions()
+        .install(&ExtensionInstallRequest {
+            blob_id: receipt.id,
+            expected_manifest_sha256: Some(manifest_sha256),
+            enable: !args.disabled,
+            replace: args.replace,
+        })
         .await?;
 
     let cli_installed_path = if args.no_cli {
@@ -228,7 +236,7 @@ async fn run_remove(
     json_out: bool,
 ) -> Result<()> {
     let target = ConnectionTarget::resolve(target_opts)?;
-    let outcome = target.client.remove_extension(id).await?;
+    let outcome = target.client.extensions().remove(id).await?;
 
     let mut cli_removed = false;
     if !keep_cli {
@@ -289,9 +297,9 @@ async fn run_toggle(
 ) -> Result<()> {
     let target = ConnectionTarget::resolve(target_opts)?;
     let (verb, summary) = match op {
-        ToggleOp::Enable => ("Enabled", target.client.enable_extension(id).await?),
-        ToggleOp::Disable => ("Disabled", target.client.disable_extension(id).await?),
-        ToggleOp::Reload => ("Reloaded", target.client.reload_extension(id).await?),
+        ToggleOp::Enable => ("Enabled", target.client.extensions().enable(id).await?),
+        ToggleOp::Disable => ("Disabled", target.client.extensions().disable(id).await?),
+        ToggleOp::Reload => ("Reloaded", target.client.extensions().reload(id).await?),
     };
     if json_out {
         print_json(&json!({ "extension": summary }))
@@ -338,7 +346,7 @@ async fn run_call(target_opts: &TargetOptions, op: &str, raw_payload: Option<&st
     print_json(&response)
 }
 
-async fn load_bundle_archive(path: &Path) -> Result<(ExtensionManifest, Vec<u8>)> {
+async fn load_bundle_archive(path: &Path) -> Result<(ExtensionManifest, String, Vec<u8>)> {
     let meta = tokio::fs::metadata(path).await.map_err(|err| {
         CliError::InvalidArgument(format!(
             "cannot read extension bundle '{}': {err}",
@@ -347,19 +355,24 @@ async fn load_bundle_archive(path: &Path) -> Result<(ExtensionManifest, Vec<u8>)
     })?;
     let owned = path.to_path_buf();
     if meta.is_dir() {
-        tokio::task::spawn_blocking(move || pack_extension_bundle_tar_gz(&owned))
-            .await
-            .map_err(|err| CliError::Config(format!("bundle packing task failed: {err}")))?
-            .map_err(CliError::Host)
+        tokio::task::spawn_blocking(move || -> host::Result<_> {
+            let (_, archive) = pack_extension_bundle_tar_gz(&owned)?;
+            let (manifest, manifest_sha256) = read_manifest_with_sha256_from_tar_gz(&archive)?;
+            Ok((manifest, manifest_sha256, archive))
+        })
+        .await
+        .map_err(|err| CliError::Config(format!("bundle packing task failed: {err}")))?
+        .map_err(CliError::Host)
     } else if meta.is_file() {
         let bytes = tokio::fs::read(&owned).await?;
         let bytes_for_manifest = bytes.clone();
-        let manifest =
-            tokio::task::spawn_blocking(move || read_manifest_from_tar_gz(&bytes_for_manifest))
-                .await
-                .map_err(|err| CliError::Config(format!("manifest parse task failed: {err}")))?
-                .map_err(CliError::Host)?;
-        Ok((manifest, bytes))
+        let (manifest, manifest_sha256) = tokio::task::spawn_blocking(move || {
+            read_manifest_with_sha256_from_tar_gz(&bytes_for_manifest)
+        })
+        .await
+        .map_err(|err| CliError::Config(format!("manifest parse task failed: {err}")))?
+        .map_err(CliError::Host)?;
+        Ok((manifest, manifest_sha256, bytes))
     } else {
         Err(CliError::InvalidArgument(format!(
             "extension path '{}' must be a bundle directory or .tar.gz file",
@@ -401,7 +414,7 @@ async fn maybe_install_companion_cli(
     };
     let layout = ClientLayout::new(&target_opts.cli_dir);
     layout.ensure_directories()?;
-    let dest = layout.extension_cli_path(&manifest.extension.id)?;
+    let dest = layout.extension_cli_path(manifest.extension.id.as_str())?;
     let archive = archive_bytes.to_vec();
     let dest_for_write = dest.clone();
     tokio::task::spawn_blocking(move || -> host::Result<()> {

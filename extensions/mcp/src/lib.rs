@@ -44,7 +44,7 @@ pub use contract::{
     McpTransportSpec, Result, parse_import_manifest, validate_server_spec,
 };
 #[cfg(feature = "host")]
-pub use host_port::{GatewayMcpHostPort, InMemoryMcpHostPort, McpHostPort};
+pub use host_port::{GatewayMcpHostPort, McpHostPort};
 #[cfg(feature = "host")]
 pub use manager::{McpManager, McpManagerConfig};
 #[cfg(feature = "host")]

@@ -94,6 +94,15 @@ pub struct CapabilityGroup {
     pub entries: Vec<CapabilitySpec>,
 }
 
+/// Sorted `(group, claim)` pair rendered into Foreground's `Zone 0B` system prompt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupClaim {
+    /// Registered group name.
+    pub group: String,
+    /// One-sentence capability summary.
+    pub claim: String,
+}
+
 /// Structured capability invocation emitted by a model turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilityCall {
@@ -168,18 +177,41 @@ pub fn sanitize_group_segment(raw: &str) -> String {
     }
 }
 
+/// Returns `true` when `source_id` has exact canonical `<kind>:<slug>` form where `<kind>` is
+/// lowercase ASCII alphanumeric (`[a-z0-9]+`) and `<slug>` is lowercase ASCII kebab-case
+/// (`[a-z0-9-]+`, zero `_`, zero `:`). For such canonical sources (`ext:<id>`, `node:<host>`),
+/// `<kind>_<slug>_<group>` is mathematically injective without needing a hash suffix.
+fn is_canonical_colon_source(raw: &str) -> bool {
+    let Some((kind, slug)) = raw.split_once(':') else {
+        return false;
+    };
+    !kind.is_empty()
+        && !slug.is_empty()
+        && kind
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
 /// Computes the deterministic, collision-free capability group name (`<= MAX_GROUP_NAME_LEN`)
 /// for an out-of-process extension or remote node identified by `source_id`.
+///
+/// Canonical `<kind>:<kebab-slug>` sources (including all [`crate::ExtensionId`]-derived `ext:<id>`
+/// sources, which forbid `_`) encode cleanly as `<kind>_<slug>_<group>` whenever `<= 30` chars.
+/// Non-canonical sources (containing `_` or lacking `:`) and names exceeding `30` chars always
+/// include a deterministic 4-hex FNV-1a disambiguator tag over `(source_id, group_name)`.
 #[must_use]
 pub fn namespace_remote_group(source_id: &SourceId, group_name: &str) -> String {
     let prefix = sanitize_group_segment(source_id.as_str());
     let suffix = sanitize_group_segment(group_name);
     let combined = format!("{prefix}_{suffix}");
-    if combined.len() <= MAX_GROUP_NAME_LEN {
+    if is_canonical_colon_source(source_id.as_str()) && combined.len() <= MAX_GROUP_NAME_LEN {
         return combined;
     }
 
-    // Fold 32-bit FNV-1a into a deterministic 4-hex-char tag so long-prefix providers never collide.
+    // Fold 32-bit FNV-1a into a deterministic 4-hex-char tag so ambiguous/long providers never collide.
     let hash = fnv1a_32(&[source_id.as_str(), group_name]);
     let tag = format!("{:04x}", (hash >> 16) ^ (hash & 0xffff));
 

@@ -2,19 +2,28 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Pure contract round-trip tests for `proto::hook`, `proto::observe`, and `ExtensionPermissions`.
+//! Pure contract round-trip tests for `proto::hook`, `proto::observe`, `ExtensionId`,
+//! `namespace_remote_group`, `ExtensionPermissions`, and `ExtensionManifest`.
 
+use std::collections::BTreeSet;
+
+use proto::capability::namespace_remote_group;
 use proto::event::{Event, EventKind, EventStream, Part, Priority, Source};
+use proto::extension::{
+    EXTENSION_MANIFEST_SCHEMA_VERSION, ExtensionDetail, ExtensionInstallResult, ExtensionManifest,
+    ExtensionMetaSection, ExtensionPermissionsSection, ExtensionRemoveResult,
+    ExtensionRuntimeSection, ExtensionRuntimeState, ExtensionSummary, is_forbidden_pass_env_key,
+};
 use proto::hook::{
     AfterCapabilityOutput, AfterCapabilityPayload, BeforeCapabilityPayload,
     BeforeCapabilityVerdict, BeforeInferOutput, BeforeInferPayload, BeforeInputPayload,
-    BeforeInputVerdict, HookActor, HookFailurePolicy, HookInput, HookMeta, HookOutput, HookPoint,
+    BeforeInputVerdict, HookFailurePolicy, HookInput, HookMeta, HookOutput, HookPoint,
     is_valid_hook_id,
 };
-use proto::identity::is_valid_extension_id;
 use proto::observe::{ObserveEvent, ObserveFilter, ObserveTopic};
+use proto::permissions::is_valid_extension_id;
 use proto::wire::StreamFrame;
-use proto::{ExtensionPermissions, Map, SourceId, SyscallAccess, UpcallAccess};
+use proto::{Actor, ExtensionId, ExtensionPermissions, Map, SourceId, SyscallScope, UpcallKind};
 use serde_json::json;
 
 use crate::TestResult;
@@ -50,7 +59,7 @@ fn hook_contracts_round_trip_and_validate_identifiers() -> TestResult {
         ),
         (
             HookInput::BeforeInfer(BeforeInferPayload {
-                actor: HookActor::Foreground,
+                actor: Actor::Foreground,
                 model_id: "smart".to_owned(),
                 trigger_parts: vec![Part::text("hi")],
                 now_ms: 1_700_000_000_000,
@@ -62,7 +71,7 @@ fn hook_contracts_round_trip_and_validate_identifiers() -> TestResult {
         ),
         (
             HookInput::BeforeCapability(BeforeCapabilityPayload {
-                actor: HookActor::Foreground,
+                actor: Actor::Foreground,
                 call_id: "c1".to_owned(),
                 name: "shell__exec".to_owned(),
                 args: json!({ "cmd": "ls" }),
@@ -73,7 +82,7 @@ fn hook_contracts_round_trip_and_validate_identifiers() -> TestResult {
         ),
         (
             HookInput::AfterCapability(AfterCapabilityPayload {
-                actor: HookActor::Foreground,
+                actor: Actor::Foreground,
                 call_id: "c1".to_owned(),
                 name: "shell__exec".to_owned(),
                 parts: vec![Part::text("SECRET")],
@@ -128,33 +137,59 @@ fn observe_filter_and_extension_permissions_enforce_boundaries() -> TestResult {
             text: "hi".to_owned(),
         },
     };
+    let turn_ev = ObserveEvent::TurnFinished {
+        actor: Actor::Foreground,
+        turn_id: 1,
+        aborted: false,
+        final_event_id: Some(1),
+    };
 
     let feishu_only = ObserveFilter::topics([ObserveTopic::Events]).with_channel_prefix("feishu:");
     assert!(feishu_only.matches(&feishu_ev));
     assert!(!feishu_only.matches(&cli_ev));
     assert!(!feishu_only.matches(&stream_ev));
 
+    // channel_prefix excludes non-EventAppended events even when `topics` is empty.
+    let prefix_all_topics = ObserveFilter::all().with_channel_prefix("feishu:");
+    assert!(prefix_all_topics.matches(&feishu_ev));
+    assert!(!prefix_all_topics.matches(&cli_ev));
+    assert!(!prefix_all_topics.matches(&turn_ev));
+    assert!(!prefix_all_topics.matches(&stream_ev));
+
     let ev_rt: ObserveEvent = serde_json::from_str(&serde_json::to_string(&feishu_ev)?)?;
     assert_eq!(ev_rt, feishu_ev);
 
+    // ExtensionId enforces strict kebab-case [a-z0-9-] and rejects underscores & reserved names.
     assert!(is_valid_extension_id("mcp"));
-    assert!(is_valid_extension_id("memory_v2-beta"));
+    assert!(is_valid_extension_id("memory-v2-beta"));
     assert!(!is_valid_extension_id(""));
     assert!(!is_valid_extension_id("BadExt"));
+    assert!(!is_valid_extension_id("memory_v2"));
+    assert!(!is_valid_extension_id("9ext"));
+    assert!(!is_valid_extension_id("bad--ext"));
+    assert!(!is_valid_extension_id("bad-"));
+    for reserved in [
+        "chat", "events", "status", "ext", "kernel", "secret", "machine",
+    ] {
+        assert!(
+            ExtensionId::new(reserved).is_err(),
+            "reserved extension id '{reserved}' must be rejected"
+        );
+    }
 
-    let mut perms = ExtensionPermissions::minimal("memory");
-    perms.upcalls = UpcallAccess {
-        hook: true,
-        observe: true,
-        ..UpcallAccess::NONE
-    };
-    perms.syscalls = SyscallAccess {
-        storage: true,
-        inference: true,
-        ..SyscallAccess::NONE
-    };
-    perms.hook_points = vec![HookPoint::BeforeInfer];
-    perms.control_namespaces = vec!["memory".to_owned()];
+    let mem_id = ExtensionId::new("memory")?;
+    assert_eq!(mem_id.source_id().as_str(), "ext:memory");
+    assert_eq!(mem_id.state_prefix(), "ext:memory:");
+    assert_eq!(mem_id.slot_prefix(), "ext:memory:");
+    assert_eq!(mem_id.secret_namespace(), "memory");
+    assert_eq!(mem_id.cli_binary_name(), "om-memory");
+    assert_eq!(mem_id.daemon_binary_name(), "oms-ext-memory");
+
+    let mut perms = ExtensionPermissions::minimal(mem_id);
+    perms.upcalls = BTreeSet::from([UpcallKind::Hook, UpcallKind::Observe]);
+    perms.syscalls = BTreeSet::from([SyscallScope::Storage, SyscallScope::Inference]);
+    perms.hook_points = BTreeSet::from([HookPoint::BeforeInfer]);
+    perms.control_namespaces = BTreeSet::from(["memory".to_owned()]);
 
     assert_eq!(perms.key_prefix(), "ext:memory:");
     assert!(perms.allows_hook_point(HookPoint::BeforeInfer));
@@ -166,16 +201,44 @@ fn observe_filter_and_extension_permissions_enforce_boundaries() -> TestResult {
     Ok(())
 }
 
-fn sample_mcp_manifest() -> proto::extension::ExtensionManifest {
-    use proto::extension::{
-        EXTENSION_MANIFEST_SCHEMA_VERSION, ExtensionManifest, ExtensionMetaSection,
-        ExtensionPermissionsSection, ExtensionRuntimeSection, ExtensionUpcallsSection,
-    };
+#[test]
+fn namespace_remote_group_is_collision_free_across_canonical_and_ambiguous_sources() -> TestResult {
+    // Canonical ExtensionId sources encode cleanly and injectively without underscores in id.
+    let mcp = ExtensionId::new("mcp")?.source_id();
+    assert_eq!(
+        namespace_remote_group(&mcp, "demo_stdio"),
+        "ext_mcp_demo_stdio"
+    );
 
+    let ext_ab = ExtensionId::new("a-b")?.source_id();
+    let ext_a = ExtensionId::new("a")?.source_id();
+    assert_ne!(
+        namespace_remote_group(&ext_ab, "c"),
+        namespace_remote_group(&ext_a, "b-c")
+    );
+
+    // Ambiguous non-canonical remote SourceIds containing `_` or lacking `:` receive FNV-1a tags.
+    let node_ab = SourceId::new("node:a_b")?;
+    let node_a = SourceId::new("node:a")?;
+    assert_ne!(
+        namespace_remote_group(&node_ab, "c"),
+        namespace_remote_group(&node_a, "b_c")
+    );
+
+    let bare = SourceId::new("foo")?;
+    let colon = SourceId::new("foo:a")?;
+    assert_ne!(
+        namespace_remote_group(&bare, "a_b"),
+        namespace_remote_group(&colon, "b")
+    );
+    Ok(())
+}
+
+fn sample_mcp_manifest() -> ExtensionManifest {
     ExtensionManifest {
         schema_version: EXTENSION_MANIFEST_SCHEMA_VERSION,
         extension: ExtensionMetaSection {
-            id: "mcp".to_owned(),
+            id: ExtensionId::new("mcp").unwrap_or_else(|e| panic!("valid id: {e}")),
             version: "0.1.0".to_owned(),
             name: Some("MCP Adapter".to_owned()),
             description: Some("Hot-pluggable MCP bridge".to_owned()),
@@ -188,19 +251,10 @@ fn sample_mcp_manifest() -> proto::extension::ExtensionManifest {
             pass_env: vec!["CUSTOM_CA_BUNDLE".to_owned()],
         },
         permissions: ExtensionPermissionsSection {
-            upcalls: ExtensionUpcallsSection {
-                capability: true,
-                hook: false,
-                observe: false,
-                control: true,
-                hook_points: Vec::new(),
-                control_namespaces: vec!["mcp".to_owned()],
-            },
-            syscalls: SyscallAccess {
-                storage: true,
-                secrets: true,
-                ..SyscallAccess::NONE
-            },
+            upcalls: BTreeSet::from([UpcallKind::Capability, UpcallKind::Control]),
+            syscalls: BTreeSet::from([SyscallScope::Storage, SyscallScope::Secrets]),
+            hook_points: BTreeSet::new(),
+            control_namespaces: BTreeSet::from(["mcp".to_owned()]),
         },
     }
 }
@@ -210,21 +264,20 @@ fn extension_manifest_validates_strict_boundaries_and_maps_permissions() -> Test
     let valid = sample_mcp_manifest();
     valid.validate().map_err(std::io::Error::other)?;
     let mapped = valid.to_permissions();
-    assert_eq!(mapped.extension_id, "mcp");
-    assert!(mapped.upcalls.capability);
-    assert!(mapped.upcalls.control);
-    assert!(!mapped.upcalls.hook);
-    assert!(mapped.syscalls.storage);
-    assert!(mapped.syscalls.secrets);
-    assert!(!mapped.syscalls.inference);
-    assert_eq!(mapped.control_namespaces, vec!["mcp".to_owned()]);
+    assert_eq!(mapped.extension_id.as_str(), "mcp");
+    assert!(mapped.allows_upcall(UpcallKind::Capability));
+    assert!(mapped.allows_upcall(UpcallKind::Control));
+    assert!(!mapped.allows_upcall(UpcallKind::Hook));
+    assert!(mapped.allows_syscall(SyscallScope::Storage));
+    assert!(mapped.allows_syscall(SyscallScope::Secrets));
+    assert!(!mapped.allows_syscall(SyscallScope::Inference));
+    assert_eq!(
+        mapped.control_namespaces,
+        BTreeSet::from(["mcp".to_owned()])
+    );
 
     let mut bad = valid.clone();
     bad.schema_version = 99;
-    assert!(bad.validate().is_err());
-
-    let mut bad = valid.clone();
-    bad.extension.id = "Bad_ID".to_owned();
     assert!(bad.validate().is_err());
 
     let mut bad = valid.clone();
@@ -235,37 +288,55 @@ fn extension_manifest_validates_strict_boundaries_and_maps_permissions() -> Test
     bad.runtime.cli_command = Some("/usr/bin/sh".to_owned());
     assert!(bad.validate().is_err());
 
-    let mut bad = valid.clone();
-    bad.runtime.pass_env = vec!["OMACHINE_TOKEN".to_owned()];
-    assert!(bad.validate().is_err());
-
-    let mut bad = valid.clone();
-    bad.permissions.upcalls.hook = true;
-    assert!(bad.validate().is_err());
-
-    let mut bad = valid.clone();
-    bad.permissions.upcalls.hook = false;
-    bad.permissions.upcalls.hook_points = vec![HookPoint::BeforeInfer];
-    assert!(bad.validate().is_err());
-
-    for reserved in ["ext", "secret", "status", "capability"] {
+    for forbidden in [
+        "OMACHINE_TOKEN",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "AWS_SECRET_ACCESS_KEY",
+        "LD_PRELOAD",
+        "DYLD_INSERT_LIBRARIES",
+        "GITHUB_TOKEN",
+        "SSH_AUTH_SOCK",
+    ] {
+        assert!(is_forbidden_pass_env_key(forbidden));
         let mut bad = valid.clone();
-        bad.permissions.upcalls.control_namespaces = vec![reserved.to_owned()];
-        assert!(bad.validate().is_err(), "expected '{reserved}' rejected");
+        bad.runtime.pass_env = vec![forbidden.to_owned()];
+        assert!(
+            bad.validate().is_err(),
+            "expected forbidden pass_env '{forbidden}' rejected"
+        );
     }
+
+    let mut bad = valid.clone();
+    bad.permissions.upcalls.insert(UpcallKind::Hook);
+    assert!(bad.validate().is_err());
+
+    let mut bad = valid.clone();
+    bad.permissions.hook_points.insert(HookPoint::BeforeInfer);
+    assert!(bad.validate().is_err());
+
+    // Control namespaces must be non-reserved and bound to `extension.id` or `<id>-*`.
+    for bad_ns in ["ext", "secret", "status", "capability", "memory", "mcp2"] {
+        let mut bad = valid.clone();
+        bad.permissions.control_namespaces = BTreeSet::from([bad_ns.to_owned()]);
+        assert!(
+            bad.validate().is_err(),
+            "expected control namespace '{bad_ns}' rejected for ext 'mcp'"
+        );
+    }
+    let mut sub_ns = valid.clone();
+    sub_ns.permissions.control_namespaces =
+        BTreeSet::from(["mcp".to_owned(), "mcp-admin".to_owned()]);
+    sub_ns.validate().map_err(std::io::Error::other)?;
     Ok(())
 }
 
 #[test]
 fn extension_runtime_dtos_round_trip() -> TestResult {
-    use proto::extension::{
-        ExtensionDetail, ExtensionInstallResult, ExtensionRemoveResult, ExtensionRuntimeState,
-        ExtensionSummary,
-    };
-
     let valid = sample_mcp_manifest();
+    let mcp_id = ExtensionId::new("mcp")?;
     let summary = ExtensionSummary {
-        id: "mcp".to_owned(),
+        id: mcp_id.clone(),
         version: "0.1.0".to_owned(),
         name: Some("MCP Adapter".to_owned()),
         enabled: true,
@@ -288,7 +359,7 @@ fn extension_runtime_dtos_round_trip() -> TestResult {
         replaced: false,
     };
     let remove_res = ExtensionRemoveResult {
-        id: "mcp".to_owned(),
+        id: mcp_id,
         removed: true,
         wiped_state_keys: 2,
         wiped_slots: 1,

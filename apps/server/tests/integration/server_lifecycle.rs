@@ -197,7 +197,8 @@ async fn server_closed_loop_peer_pairing_profile_update_and_offline_rotation() -
     // 3. Peer A issues pinned Data-only ticket for a restricted phone bridge.
     let b_ticket = device_a
         .client
-        .create_pairing_ticket(&CreatePairingRequest::data_only(Some(SourceId::new(
+        .pairing()
+        .create(&CreatePairingRequest::data_only(Some(SourceId::new(
             "mobile:iphone",
         )?)))
         .await?;
@@ -217,7 +218,8 @@ async fn server_closed_loop_peer_pairing_profile_update_and_offline_rotation() -
     // 4. Peer A updates display_name & handle -> persisted cleanly on graceful shutdown!
     let updated = device_a
         .client
-        .update_identity_profile(&IdentityProfilePatch {
+        .identity()
+        .update_profile(&IdentityProfilePatch {
             display_name: FieldPatch::Set("Eric's Emily".to_owned()),
             handle: FieldPatch::Set("emily.eric.dev".to_owned()),
             endpoints: None,
@@ -258,7 +260,7 @@ async fn server_closed_loop_peer_pairing_profile_update_and_offline_rotation() -
         .uri
         .clone();
     let verified_client = OMachineClient::pair_from_uri(&uri2, PairOptions::default()).await?;
-    let live_snap = verified_client.client.fetch_identity(true).await?;
+    let live_snap = verified_client.client.identity().fetch(true).await?;
     assert_eq!(live_snap.machine_id, original_id);
     assert_eq!(live_snap.log.events.len(), 2);
     assert_eq!(
@@ -322,11 +324,13 @@ async fn durable_sqlite_fs_persists_tokens_slots_blobs_and_blocks_duplicate_daem
     .await?;
     paired
         .client
-        .put_slot("persona", "Remember everything across restarts.")
+        .slots()
+        .put("persona", "Remember everything across restarts.")
         .await?;
     let receipt = paired
         .client
-        .upload_blob(proto::event::BlobData::new(
+        .blobs()
+        .upload(proto::event::BlobData::new(
             "text/plain",
             Some("memo.txt".to_owned()),
             b"persisted-memo".as_slice(),
@@ -353,19 +357,19 @@ async fn durable_sqlite_fs_persists_tokens_slots_blobs_and_blocks_duplicate_daem
         daemon2.local_http_url(),
         paired.token,
     ))?;
-    let tokens = reconnected.list_tokens().await?;
+    let tokens = reconnected.tokens().list().await?;
     assert_eq!(tokens.len(), 1);
     assert_eq!(
         tokens[0].policy.label.as_deref(),
         Some("MacBook-Restart-Test")
     );
 
-    let slots = reconnected.list_slots().await?;
+    let slots = reconnected.slots().list().await?;
     assert_eq!(slots.len(), 1);
     assert_eq!(slots[0].slot_id, "persona");
     assert_eq!(slots[0].content, "Remember everything across restarts.");
 
-    let downloaded = reconnected.download_blob(&receipt.id).await?;
+    let downloaded = reconnected.blobs().download(&receipt.id).await?;
     assert_eq!(downloaded.bytes.as_ref(), b"persisted-memo");
 
     daemon2.shutdown().await?;
@@ -502,7 +506,8 @@ async fn crash_after_identity_and_config_patch_preserves_both_and_blocks_offline
 
     let patched_profile = paired
         .client
-        .update_identity_profile(&IdentityProfilePatch {
+        .identity()
+        .update_profile(&IdentityProfilePatch {
             display_name: FieldPatch::Set("Crash Proof Machine".to_owned()),
             handle: FieldPatch::Set("crash.proof".to_owned()),
             endpoints: None,
@@ -512,12 +517,13 @@ async fn crash_after_identity_and_config_patch_preserves_both_and_blocks_offline
 
     let patched_cfg = paired
         .client
-        .patch_config(&kernel::runtime::RuntimeConfigPatch {
+        .config()
+        .patch(&proto::runtime::RuntimeConfigPatch {
             default_model: Some("patched/main-model".to_owned()),
-            bot_model: kernel::runtime::ModelOverridePatch::Set("patched/bot-model".to_owned()),
+            bot_model: FieldPatch::Set("patched/bot-model".to_owned()),
             stuck_warn_threshold: Some(7),
             bot_roster_size: Some(96),
-            ..kernel::runtime::RuntimeConfigPatch::default()
+            ..proto::runtime::RuntimeConfigPatch::default()
         })
         .await?;
     assert_eq!(patched_cfg.default_model, "patched/main-model");
@@ -539,7 +545,7 @@ async fn crash_after_identity_and_config_patch_preserves_both_and_blocks_offline
         daemon2.local_http_url(),
         paired.token,
     ))?;
-    let identity_after = reconnected.fetch_identity(true).await?;
+    let identity_after = reconnected.identity().fetch(true).await?;
     assert_eq!(identity_after.profile.profile.version, 2);
     assert_eq!(
         identity_after.profile.profile.display_name.as_deref(),
@@ -550,7 +556,7 @@ async fn crash_after_identity_and_config_patch_preserves_both_and_blocks_offline
         Some("crash.proof")
     );
 
-    let cfg_after = reconnected.get_config().await?;
+    let cfg_after = reconnected.config().get().await?;
     assert_eq!(cfg_after.default_model, "patched/main-model");
     assert_eq!(cfg_after.bot_model.as_deref(), Some("patched/bot-model"));
     assert_eq!(cfg_after.stuck_warn_threshold, 7);

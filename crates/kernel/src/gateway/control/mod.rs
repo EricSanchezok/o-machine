@@ -1,0 +1,120 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Modular Control Plane RPC router (`status`, `config.*`, `slot.*`, `state.*`, `secret.*`,
+//! `timeline.*`, `inference.*`, `bot.*`, `event.*`, `blob.*`, `metrics.*`, `usage.*`, `trace.*`,
+//! `capability.*`, `hook.*`, `model.*`, `token.*`, `identity.*`, `pair.*`) plus reserved-safe
+//! [`ControlNamespace`] extension dispatch.
+
+mod auth;
+mod authorize;
+mod bot;
+mod inference;
+mod runtime;
+mod secret;
+mod slot;
+mod state;
+mod timeline;
+
+use async_trait::async_trait;
+use proto::Value;
+pub use proto::permissions::{MAX_CONTROL_NAMESPACE_LEN, is_valid_control_namespace};
+
+use crate::error::{KernelError, Result};
+use crate::gateway::Gateway;
+use crate::gateway::auth::TokenPolicy;
+
+/// Extension handler mounted under a non-reserved `<namespace>.*` Control Plane prefix.
+///
+/// Authentication (`planes.control`), request size limits, and structured [`ControlResponse`]
+/// error envelopes remain centralized in [`Gateway::handle_control`]. Implementations must never
+/// hold strong `Arc<Gateway>` or `Arc<Kernel>` references to preserve runtime `Arc` acyclicity.
+///
+/// [`ControlResponse`]: proto::wire::ControlResponse
+#[async_trait]
+pub trait ControlNamespace: Send + Sync {
+    /// Executes `action` (the suffix after `<namespace>.`) with JSON `payload`.
+    async fn handle(&self, action: &str, payload: Value) -> Result<Value>;
+}
+
+pub(super) async fn dispatch_control_op(
+    gw: &Gateway,
+    policy: &TokenPolicy,
+    op: &str,
+    payload: Value,
+) -> Result<Value> {
+    authorize::authorize_control_op(policy, op)?;
+
+    match op {
+        "status" | "config.get" | "config.patch" | "model.list" | "capability.list"
+        | "hook.list" | "metrics.series" | "usage.list" | "usage.summary" | "trace.list"
+        | "blob.head" | "blob.sweep" => runtime::dispatch(gw, op, payload).await,
+
+        "slot.list" | "slot.put" | "slot.delete" => slot::dispatch(gw, policy, op, &payload).await,
+
+        "state.get" | "state.set" | "state.cas" | "state.delete" | "state.scan" => {
+            state::dispatch(gw, policy, op, &payload).await
+        }
+
+        "secret.get" | "secret.set" | "secret.delete" | "secret.list_keys" => {
+            secret::dispatch(gw, policy, op, &payload).await
+        }
+
+        "timeline.submit" | "timeline.cancel" | "event.list" => {
+            timeline::dispatch(gw, policy, op, &payload).await
+        }
+
+        "inference.generate" => inference::dispatch(gw, policy, &payload).await,
+
+        "bot.roster" | "bot.get" | "bot.query" | "bot.spawn" | "bot.talk" | "bot.stop"
+        | "bot.close" => bot::dispatch(gw, op, payload).await,
+
+        "token.list"
+        | "token.put"
+        | "token.revoke"
+        | "identity.get"
+        | "identity.update_profile"
+        | "pair.create"
+        | "pair.list"
+        | "pair.revoke" => auth::dispatch(gw, op, payload).await,
+
+        other => {
+            if let Some((namespace, action)) = other.split_once('.')
+                && !action.is_empty()
+                && let Some(handler) = gw.resolve_control_namespace(namespace)
+            {
+                return handler.handle(action, payload).await;
+            }
+            Err(KernelError::InvalidArgument(format!(
+                "unknown control operation '{other}'"
+            )))
+        }
+    }
+}
+
+pub(super) fn parse_time_window(payload: &Value) -> (i64, i64) {
+    let start_ms = payload.get("start_ms").and_then(Value::as_i64).unwrap_or(0);
+    let end_ms = payload
+        .get("end_ms")
+        .and_then(Value::as_i64)
+        .unwrap_or(i64::MAX);
+    (start_ms, end_ms)
+}
+
+pub(super) fn parse_limit(payload: &Value, default: usize, max: usize) -> usize {
+    payload
+        .get("limit")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(default)
+        .clamp(1, max)
+}
+
+pub(super) fn required_str<'a>(payload: &'a Value, field: &str) -> Result<&'a str> {
+    payload
+        .get(field)
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| KernelError::InvalidArgument(format!("missing non-empty string '{field}'")))
+}

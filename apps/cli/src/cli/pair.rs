@@ -4,10 +4,11 @@
 
 //! Symmetrical peer pairing subcommands: `om pair { join | create | list | revoke }`.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use clap::{Args, Subcommand, ValueEnum};
 use gateway::{CreatePairingRequest, OMachineClient, PairOptions};
 use host::theme::{success_badge, warning_badge};
-use kernel::SystemClock;
 use proto::SourceId;
 use serde_json::json;
 
@@ -129,7 +130,15 @@ pub async fn execute_pair_join(
         },
     )
     .await?;
-    store.save_paired_machine(&paired, name, SystemClock::new().now_ms())
+    store.save_paired_machine(&paired, name, now_unix_ms())
+}
+
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
 }
 
 async fn run_join(target_opts: &TargetOptions, args: &PairJoinArgs, json_out: bool) -> Result<()> {
@@ -174,7 +183,7 @@ async fn run_create(
         req.endpoints = Some(args.advertised_endpoints.clone());
     }
 
-    let created = target.client.create_pairing_ticket(&req).await?;
+    let created = target.client.pairing().create(&req).await?;
     if json_out {
         print_json(&created)?;
     } else {
@@ -185,7 +194,7 @@ async fn run_create(
 
 async fn run_list(target_opts: &TargetOptions, json_out: bool) -> Result<()> {
     let target = ConnectionTarget::resolve(target_opts)?;
-    let tickets = target.client.list_pairing_tickets().await?;
+    let tickets = target.client.pairing().list().await?;
     if json_out {
         print_json(&json!({ "tickets": tickets }))?;
     } else {
@@ -200,7 +209,7 @@ async fn run_revoke(
     json_out: bool,
 ) -> Result<()> {
     let target = ConnectionTarget::resolve(target_opts)?;
-    let revoked = target.client.revoke_pairing_ticket(&args.ticket_id).await?;
+    let revoked = target.client.pairing().revoke(&args.ticket_id).await?;
     if json_out {
         print_json(&json!({ "ticket_id": args.ticket_id, "revoked": revoked }))?;
     } else {

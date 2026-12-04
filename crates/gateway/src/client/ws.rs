@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-use kernel::CancelToken;
+use proto::cancel::CancelToken;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::mpsc;
@@ -24,6 +24,34 @@ use super::ClientConfig;
 use crate::codec::{CodecKind, WirePayload};
 use crate::error::{GatewayError, Result};
 use crate::protocol::{BEARER_SUBPROTOCOL_PREFIX, build_ws_url};
+
+pub(super) struct ClientWsSender<Out> {
+    outbound_tx: mpsc::Sender<ClientOutCmd>,
+    codec: CodecKind,
+    max_frame_bytes: usize,
+    _marker: std::marker::PhantomData<fn(Out)>,
+}
+
+impl<Out> Clone for ClientWsSender<Out> {
+    fn clone(&self) -> Self {
+        Self {
+            outbound_tx: self.outbound_tx.clone(),
+            codec: self.codec,
+            max_frame_bytes: self.max_frame_bytes,
+            _marker: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<Out: Serialize> ClientWsSender<Out> {
+    pub(super) async fn send(&self, frame: &Out) -> Result<()> {
+        let payload = self.codec.encode_frame(frame, self.max_frame_bytes)?;
+        self.outbound_tx
+            .send(ClientOutCmd::Payload(payload))
+            .await
+            .map_err(|_| GatewayError::Closed("WebSocket outbound channel closed".to_owned()))
+    }
+}
 
 pub(super) struct ClientWsSession<Out, In> {
     outbound_tx: mpsc::Sender<ClientOutCmd>,
@@ -123,6 +151,15 @@ where
     #[inline]
     pub(super) const fn codec(&self) -> CodecKind {
         self.codec
+    }
+
+    pub(super) fn sender(&self) -> ClientWsSender<Out> {
+        ClientWsSender {
+            outbound_tx: self.outbound_tx.clone(),
+            codec: self.codec,
+            max_frame_bytes: self.max_frame_bytes,
+            _marker: std::marker::PhantomData,
+        }
     }
 
     pub(super) async fn send(&self, frame: &Out) -> Result<()> {

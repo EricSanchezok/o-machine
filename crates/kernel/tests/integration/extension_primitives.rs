@@ -20,14 +20,17 @@ use kernel::hook::{
     HookFailurePolicy, HookMeta, HookPoint,
 };
 use kernel::observe::ObserveRecv;
-use kernel::store::{EventStore, SecretStore as _, Timeline};
+use kernel::store::{EventStore, SecretStore as _, StateStore as _, Timeline};
 use kernel::telemetry::Telemetry;
 use proto::capability::{CapabilityExposure, CapabilitySpec, InterruptPolicy};
 use proto::event::{BlobData, EventKind, Part};
 use proto::hook::{HookInput, HookOutput};
 use proto::observe::{ObserveEvent, ObserveFilter, ObserveTopic};
-use proto::wire::ControlRequest;
-use proto::{ExtensionPermissions, SourceId, SyscallAccess, UpcallAccess, Value};
+use proto::wire::{
+    ControlRequest, EXTENSION_PROTOCOL_VERSION, ExtensionClientFrame, ExtensionRegistration,
+    ExtensionServerFrame,
+};
+use proto::{ExtensionId, ExtensionPermissions, SourceId, SyscallScope, UpcallKind, Value};
 use serde_json::json;
 
 use crate::TestResult;
@@ -500,65 +503,78 @@ async fn ctrl(
     .await
 }
 
-fn demo_extension_policy(ext_src: SourceId) -> TokenPolicy {
-    let mut perms = ExtensionPermissions::minimal("demo");
-    perms.upcalls = UpcallAccess::FULL;
-    perms.syscalls = SyscallAccess::FULL;
-    perms.control_namespaces = vec!["demo".to_owned()];
-    TokenPolicy::extension(ext_src, perms)
+fn demo_extension_policy() -> kernel::Result<TokenPolicy> {
+    let ext_id = ExtensionId::new("demo")?;
+    let mut perms = ExtensionPermissions::minimal(ext_id);
+    perms.upcalls = UpcallKind::ALL.into_iter().collect();
+    perms.syscalls = SyscallScope::ALL.into_iter().collect();
+    perms.hook_points.insert(HookPoint::BeforeInput);
+    perms.control_namespaces.insert("demo".to_owned());
+    Ok(TokenPolicy::extension(perms))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn syscalls_enforce_least_privilege_storage_prompt_secrets_and_inference() -> TestResult {
     let h = TestHarness::new();
-    let ext_src = SourceId::new("ext:demo")?;
-    h.kernel
-        .gateway()
-        .set_memory_token("tok-ext", demo_extension_policy(ext_src))?;
     let gw = h.kernel.gateway();
+    gw.set_memory_token("tok-ext", demo_extension_policy()?)?;
+    gw.set_memory_token("tok-op", TokenPolicy::full(SourceId::new("cli:op")?))?;
 
-    // 1. Storage Syscall: allowed under `ext:demo:*`, denied outside prefix.
+    // 1. Storage Syscall: transparent auto-scoping (`k1` -> stored under `ext:demo:k1`, exposed as `k1`)
+    //    and strict whitespace rejection (H3).
     assert!(
         ctrl(
             gw,
             "tok-ext",
             "state.set",
-            json!({ "key": "ext:demo:k1", "value": "v1" })
+            json!({ "key": "k1", "value": "v1" })
         )
         .await
         .ok
     );
-    let bad_set = ctrl(
+    assert_eq!(h.state.get("ext:demo:k1").await?, Some(json!("v1")));
+    let got = ctrl(gw, "tok-ext", "state.get", json!({ "key": "k1" })).await;
+    assert!(got.ok);
+    assert_eq!(got.payload["key"], "k1");
+    assert_eq!(got.payload["value"], "v1");
+
+    // Leading/trailing whitespace is rejected outright.
+    let ws_err = ctrl(
         gw,
         "tok-ext",
         "state.set",
-        json!({ "key": "kernel:auth:token:x", "value": "pwn" }),
+        json!({ "key": " k1 ", "value": "pwn" }),
     )
     .await;
-    assert!(!bad_set.ok);
-    assert_eq!(bad_set.payload["code"], "unauthorized");
+    assert!(!ws_err.ok);
+    assert_eq!(ws_err.payload["code"], "invalid_argument");
 
-    // 2. Prompt Syscall: isolated `ext:demo:*` static slot.
+    // 2. Prompt Syscall: transparent auto-scoping (`rules` -> stored as `ext:demo:rules`, listed as `rules`)
+    //    and operator cannot write into `ext:*` slots.
     assert!(
         ctrl(
             gw,
             "tok-ext",
             "slot.put",
-            json!({ "slot_id": "ext:demo:rules", "content": "rule A" })
+            json!({ "slot_id": "rules", "content": "rule A" })
         )
         .await
         .ok
     );
-    assert!(
-        !ctrl(
-            gw,
-            "tok-ext",
-            "slot.put",
-            json!({ "slot_id": "other:rules", "content": "pwn" })
-        )
-        .await
-        .ok
-    );
+    let listed_ext = ctrl(gw, "tok-ext", "slot.list", json!({})).await;
+    assert!(listed_ext.ok);
+    assert_eq!(listed_ext.payload["slots"][0]["slot_id"], "rules");
+    let listed_op = ctrl(gw, "tok-op", "slot.list", json!({})).await;
+    assert_eq!(listed_op.payload["slots"][0]["slot_id"], "ext:demo:rules");
+    let op_write_ext = ctrl(
+        gw,
+        "tok-op",
+        "slot.put",
+        json!({ "slot_id": "ext:demo:hijack", "content": "nope" }),
+    )
+    .await;
+    assert!(!op_write_ext.ok);
+    assert_eq!(op_write_ext.payload["code"], "invalid_argument");
 
     // 3. Secrets Syscall: isolated to namespace `demo` and denied cross-namespace.
     assert!(
@@ -585,8 +601,16 @@ async fn syscalls_enforce_least_privilege_storage_prompt_secrets_and_inference()
         .await
         .ok
     );
+    Ok(())
+}
 
-    // 4. Inference Syscall: defaults to `utility_model` and attributes Telemetry to `ext:demo`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn syscalls_enforce_inference_attribution_and_timeline_scope_separation() -> TestResult {
+    let h = TestHarness::new();
+    let gw = h.kernel.gateway();
+    gw.set_memory_token("tok-ext", demo_extension_policy()?)?;
+
+    // Inference Syscall: defaults to `utility_model` and attributes Telemetry to `ext:demo`.
     h.oracle
         .push_step("utility", ScriptedStep::turn(text_turn("distilled")));
     let infer_res = ctrl(
@@ -603,6 +627,21 @@ async fn syscalls_enforce_least_privilege_storage_prompt_secrets_and_inference()
         .query_usage(0, i64::MAX, Some("ext:demo"), 8)
         .await?;
     assert_eq!(usage.len(), 1);
+
+    // TimelineSubmit vs TimelineRead permission separation.
+    let mut submit_only = ExtensionPermissions::minimal(ExtensionId::new("submitter")?);
+    submit_only.syscalls.insert(SyscallScope::TimelineSubmit);
+    gw.set_memory_token("tok-submit-only", TokenPolicy::extension(submit_only))?;
+    assert!(
+        !ctrl(gw, "tok-submit-only", "event.list", json!({}))
+            .await
+            .ok
+    );
+    assert!(
+        !ctrl(gw, "tok-submit-only", "bot.roster", json!({}))
+            .await
+            .ok
+    );
     Ok(())
 }
 
@@ -613,43 +652,43 @@ async fn syscalls_protect_timeline_blobs_remote_namespaces_and_drop_without_arc_
     let ext_src = SourceId::new("ext:demo")?;
     h.kernel
         .gateway()
-        .set_memory_token("tok-ext", demo_extension_policy(ext_src.clone()))?;
+        .set_memory_token("tok-ext", demo_extension_policy()?)?;
     let gw = h.kernel.gateway();
 
-    // Timeline Syscall refuses spoofed `source_id` and blocks admin-only ops.
+    // Timeline Syscall refuses spoofed `source_id`, refuses `Priority::Urgent` for extensions,
+    // and blocks admin-only ops.
     assert!(
-        !gw.handle_control(
+        !ctrl(
+            gw,
             "tok-ext",
-            ControlRequest {
-                op: "timeline.submit".to_owned(),
-                payload: json!({
-                    "source_id": "cli:victim",
-                    "parts": [{ "type": "text", "text": "spoof" }]
-                }),
-            },
+            "timeline.submit",
+            json!({
+                "source_id": "cli:victim",
+                "parts": [{ "type": "text", "text": "spoof" }]
+            }),
         )
         .await
         .ok
     );
-    assert!(
-        !gw.handle_control(
-            "tok-ext",
-            ControlRequest {
-                op: "token.list".to_owned(),
-                payload: json!({}),
-            },
-        )
-        .await
-        .ok
-    );
+    let urgent_resp = ctrl(
+        gw,
+        "tok-ext",
+        "timeline.submit",
+        json!({
+            "priority": "urgent",
+            "parts": [{ "type": "text", "text": "preempt!" }]
+        }),
+    )
+    .await;
+    assert!(!urgent_resp.ok);
+    assert_eq!(urgent_resp.payload["code"], "unauthorized");
 
-    // Extension without `storage` bit cannot upload blobs.
+    assert!(!ctrl(gw, "tok-ext", "token.list", json!({})).await.ok);
+
+    // Extension without `storage` scope cannot upload blobs.
     gw.set_memory_token(
         "tok-locked",
-        TokenPolicy::extension(
-            SourceId::new("ext:locked")?,
-            ExtensionPermissions::minimal("locked"),
-        ),
+        TokenPolicy::extension(ExtensionPermissions::minimal(ExtensionId::new("locked")?)),
     )?;
     assert!(
         gw.upload_blob("tok-locked", BlobData::new("text/plain", None, "x"))
@@ -659,15 +698,7 @@ async fn syscalls_protect_timeline_blobs_remote_namespaces_and_drop_without_arc_
 
     // Remote ControlNamespace ownership & epoch teardown + zero Arc leaks on Kernel drop.
     gw.register_remote_control_namespace(ext_src.clone(), 1, "demo", Arc::new(DummyControlNs))?;
-    let ns_res = gw
-        .handle_control(
-            "tok-ext",
-            ControlRequest {
-                op: "demo.ping".to_owned(),
-                payload: json!({ "ok": true }),
-            },
-        )
-        .await;
+    let ns_res = ctrl(gw, "tok-ext", "demo.ping", json!({ "ok": true })).await;
     assert!(ns_res.ok);
     assert_eq!(gw.unregister_remote_control_namespaces(&ext_src, 99), 0);
     assert_eq!(gw.unregister_remote_control_namespaces(&ext_src, 1), 1);
@@ -679,5 +710,306 @@ async fn syscalls_protect_timeline_blobs_remote_namespaces_and_drop_without_arc_
     assert!(weak_hooks.upgrade().is_none());
     assert!(weak_observe.upgrade().is_none());
     assert!(weak_gw.upgrade().is_none());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn state_scan_paginates_over_1500_extension_keys_without_truncation() -> TestResult {
+    let h = TestHarness::new();
+    let gw = h.kernel.gateway();
+    gw.set_memory_token("tok-ext", demo_extension_policy()?)?;
+
+    // Seed 1,500 keys directly under `ext:demo:item:*` and verify cursor pagination exposes relative keys.
+    for idx in 0..1_500_u32 {
+        h.state
+            .set(&format!("ext:demo:item:{idx:04}"), json!(idx))
+            .await?;
+    }
+    h.state.set("ext:other:item:0000", json!(9999)).await?;
+
+    let mut collected = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut pages = 0_usize;
+    loop {
+        pages += 1;
+        let mut payload = json!({ "prefix": "item:", "limit": 400 });
+        if let Some(after) = &cursor {
+            payload["after_key"] = json!(after);
+        }
+        let resp = ctrl(gw, "tok-ext", "state.scan", payload).await;
+        assert!(resp.ok, "scan failed: {:?}", resp.payload);
+        let page: proto::control::StateScanPage = serde_json::from_value(resp.payload)?;
+        for entry in page.entries {
+            assert!(entry.key.starts_with("item:"));
+            collected.push(entry.key);
+        }
+        if !page.has_more {
+            assert!(page.next_cursor.is_none());
+            break;
+        }
+        cursor = page.next_cursor;
+        assert!(cursor.is_some());
+    }
+    assert_eq!(pages, 4);
+    assert_eq!(collected.len(), 1_500);
+    assert_eq!(collected.first().map(String::as_str), Some("item:0000"));
+    assert_eq!(collected.last().map(String::as_str), Some("item:1499"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c4_before_input_reentrancy_is_rejected_without_deadlock() -> TestResult {
+    let h = Arc::new(TestHarness::new());
+    let gw = Arc::clone(h.kernel.gateway());
+    gw.set_memory_token("tok-ext", demo_extension_policy()?)?;
+
+    // Mount remote BeforeInput hook on `ext:demo`. When triggered, attempt re-entrant
+    // `timeline.submit` from `ext:demo` -> immediately rejected with `invalid_argument`!
+    let ext_src = SourceId::new("ext:demo")?;
+    let reg = ExtensionRegistration {
+        protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
+        source: proto::event::Source::new(ext_src, "extension"),
+        capability_groups: Vec::new(),
+        hooks: vec![HookMeta::new("reenter", HookPoint::BeforeInput).with_timeout_ms(2_000)],
+        control_namespaces: Vec::new(),
+        observe: None,
+    };
+    let (session, mut out_rx, _) = gw.connect_extension("tok-ext", reg)?;
+    let _ = out_rx.recv().await;
+
+    let gw_hook = Arc::clone(&gw);
+    let hook_task = tokio::spawn(async move {
+        let Some(ExtensionServerFrame::HookInvoke { call_id, .. }) = out_rx.recv().await else {
+            return Err("expected HookInvoke".to_owned());
+        };
+        let reenter = ctrl(
+            &gw_hook,
+            "tok-ext",
+            "timeline.submit",
+            json!({ "parts": [{ "type": "text", "text": "loop!" }] }),
+        )
+        .await;
+        if reenter.ok || reenter.payload["code"] != "invalid_argument" {
+            return Err(format!("expected re-entrancy rejection, got {reenter:?}"));
+        }
+        gw_hook
+            .handle_extension_frame(
+                &session,
+                ExtensionClientFrame::HookResult {
+                    call_id,
+                    output: Some(HookOutput::BeforeInput(BeforeInputVerdict::Continue)),
+                    error: None,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        Ok::<_, String>(session)
+    });
+
+    let submit_res = ctrl(
+        &gw,
+        "tok-ext",
+        "timeline.submit",
+        json!({ "parts": [{ "type": "text", "text": "hello" }] }),
+    )
+    .await;
+    assert!(
+        submit_res.ok,
+        "outer submit failed: {:?}",
+        submit_res.payload
+    );
+    let session = hook_task.await??;
+    session.disconnect();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c4_extension_timeline_cancel_never_aborts_human_foreground_turn() -> TestResult {
+    let h = Arc::new(TestHarness::new());
+    let gw = Arc::clone(h.kernel.gateway());
+    gw.set_memory_token("tok-ext", demo_extension_policy()?)?;
+    let human_sid = SourceId::new("cli:human")?;
+    gw.set_memory_token("tok-human", TokenPolicy::full(human_sid.clone()))?;
+
+    let cancelled_seen = Arc::new(AtomicBool::new(false));
+    h.kernel.hooks().register(
+        "slow-gate",
+        HookMeta::new("pause", HookPoint::BeforeCapability)
+            .with_timeout_ms(500)
+            .with_heartbeat(true),
+        Arc::new(HeartbeatApprovalHook {
+            wait_ms: 140,
+            cancelled_seen: Arc::clone(&cancelled_seen),
+        }),
+    )?;
+    let inv = Arc::new(AtomicUsize::new(0));
+    h.kernel.capabilities().register_group(
+        CapabilityGroupMeta {
+            name: "ops".to_owned(),
+            exposure: CapabilityExposure::Foreground,
+            claim: None,
+            instructions: None,
+        },
+        vec![Arc::new(EchoTool::new("run", Arc::clone(&inv)))],
+    )?;
+
+    // 1. Human starts a Foreground turn; `ext:demo` calls `timeline.cancel` -> human turn MUST survive.
+    let (human_session, _rx) =
+        gw.connect_data("tok-human", proto::event::Source::new(human_sid, "cli"))?;
+    send_text_frame(&h, &human_session, "h1", "human work").await?;
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(call_turn("c-h", "ops__run", json!({ "msg": "ok" }))),
+    );
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("human done")));
+
+    let h_run = Arc::clone(&h);
+    let step_handle = tokio::spawn(async move { h_run.kernel.step().await });
+    tokio::time::sleep(Duration::from_millis(45)).await;
+    assert!(ctrl(&gw, "tok-ext", "timeline.cancel", json!({})).await.ok);
+    let final_ev = step_handle.await??;
+    assert!(final_ev.is_some());
+    assert!(
+        !cancelled_seen.load(Ordering::SeqCst),
+        "extension cancel must not abort human turn"
+    );
+    assert_eq!(inv.load(Ordering::SeqCst), 1);
+
+    // 2. When `ext:demo` itself exclusively triggers a Foreground turn, its `timeline.cancel` DOES abort it.
+    assert!(
+        ctrl(
+            &gw,
+            "tok-ext",
+            "timeline.submit",
+            json!({ "parts": [{ "type": "text", "text": "ext work" }] }),
+        )
+        .await
+        .ok
+    );
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(call_turn("c-e", "ops__run", json!({ "msg": "ext" }))),
+    );
+    let h_run2 = Arc::clone(&h);
+    let step_handle2 = tokio::spawn(async move { h_run2.kernel.step().await });
+    tokio::time::sleep(Duration::from_millis(45)).await;
+    assert!(ctrl(&gw, "tok-ext", "timeline.cancel", json!({})).await.ok);
+    let _ = step_handle2.await??;
+    assert!(
+        cancelled_seen.load(Ordering::SeqCst),
+        "extension cancel should abort its own turn"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h7_transactional_takeover_preserves_old_epoch_on_conflict_and_rejects_stale_results()
+-> TestResult {
+    let h = Arc::new(TestHarness::new());
+    let gw = Arc::clone(h.kernel.gateway());
+    gw.set_memory_token("tok-ext", demo_extension_policy()?)?;
+    let ext_src = SourceId::new("ext:demo")?;
+
+    // Another provider owns `other-ns`.
+    gw.register_control_namespace("other-ns", Arc::new(DummyControlNs))?;
+
+    let make_reg = |namespaces: Vec<String>| ExtensionRegistration {
+        protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
+        source: proto::event::Source::new(ext_src.clone(), "extension"),
+        capability_groups: vec![proto::capability::CapabilityGroup {
+            name: "tools".to_owned(),
+            exposure: CapabilityExposure::Foreground,
+            claim: None,
+            instructions: None,
+            entries: vec![CapabilitySpec {
+                name: "ping".to_owned(),
+                description: "ping".to_owned(),
+                params_schema: json!({ "type": "object" }),
+                locks: Vec::new(),
+                interrupt_policy: InterruptPolicy::Cancel,
+            }],
+        }],
+        hooks: Vec::new(),
+        control_namespaces: namespaces,
+        observe: None,
+    };
+
+    // Connect epoch 1 cleanly.
+    let (sess1, mut rx1, _) = gw.connect_extension("tok-ext", make_reg(vec!["demo".to_owned()]))?;
+    assert_eq!(sess1.epoch(), 1);
+    let _ = rx1.recv().await;
+
+    // A full device token (no extension namespace restriction) tries to take over `ext:demo`
+    // while colliding on `other-ns`: MUST fail transactionally WITHOUT unmounting epoch 1!
+    gw.set_memory_token("tok-admin-ext", TokenPolicy::full(ext_src.clone()))?;
+    assert!(
+        gw.connect_extension("tok-admin-ext", make_reg(vec!["other-ns".to_owned()]))
+            .is_err()
+    );
+    assert_eq!(gw.extension_session_epoch(&ext_src), Some(1));
+    assert!(!sess1.revoked_token().is_cancelled());
+
+    // Now take over cleanly with epoch 2; epoch 1 is revoked and cannot spoof epoch 2 calls.
+    let (sess2, mut rx2, _) = gw.connect_extension("tok-ext", make_reg(vec!["demo".to_owned()]))?;
+    assert_eq!(sess2.epoch(), 2);
+    assert!(sess1.revoked_token().is_cancelled());
+    let _ = rx2.recv().await;
+
+    let (client_sess, _crx) = h.connect_channel("cli:h7", "cli", "tok-h7")?;
+    send_text_frame(&h, &client_sess, "m1", "call ping").await?;
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(call_turn("c-h7", "ext_demo_tools__ping", json!({}))),
+    );
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("done")));
+
+    let h_run = Arc::clone(&h);
+    let step_task = tokio::spawn(async move { h_run.kernel.step().await });
+
+    let Some(ExtensionServerFrame::CapabilityInvoke { call_id, .. }) = rx2.recv().await else {
+        return Err("expected CapabilityInvoke on epoch 2".into());
+    };
+
+    // Stale epoch 1 attempts to spoof a result for epoch 2's call_id -> ignored (Handled(false))!
+    let spoof = gw.handle_extension_frame(
+        &sess1,
+        ExtensionClientFrame::CapabilityResult {
+            call_id: call_id.clone(),
+            parts: vec![Part::text("SPOOFED")],
+            is_error: false,
+        },
+    )?;
+    assert!(matches!(
+        spoof,
+        kernel::gateway::ExtensionFrameAction::Handled(false)
+    ));
+
+    // Genuine epoch 2 completes the call cleanly.
+    let legit = gw.handle_extension_frame(
+        &sess2,
+        ExtensionClientFrame::CapabilityResult {
+            call_id,
+            parts: vec![Part::text("REAL_PONG")],
+            is_error: false,
+        },
+    )?;
+    assert!(matches!(
+        legit,
+        kernel::gateway::ExtensionFrameAction::Handled(true)
+    ));
+
+    let _ = step_task.await??;
+    let fg_events = h.events.tail(Timeline::Foreground, 8).await?;
+    let saw_real_pong = fg_events.iter().any(|ev| {
+        matches!(
+            &ev.kind,
+            EventKind::CapabilityResult { parts, .. }
+                if parts.first().and_then(Part::as_text) == Some("REAL_PONG")
+        )
+    });
+    assert!(saw_real_pong, "expected REAL_PONG in foreground tape");
+    sess2.disconnect();
+    sess1.disconnect();
     Ok(())
 }

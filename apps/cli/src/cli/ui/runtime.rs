@@ -5,18 +5,19 @@
 //! Terminal cards and tables for live runtime telemetry, specialist bots, static slots,
 //! models, live config, usage billing, event timelines, and binary blobs.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use gateway::{BlobSweepReport, StatusSnapshot};
 use host::theme::{ColorMode, muted, render_header, render_kv_table, render_table, success_badge};
-use kernel::oracle::ModelSpec;
-use kernel::runtime::{RuntimeConfigView, StaticSlot};
-use kernel::store::{BlobMeta, BotRecord, BotSummary};
-use kernel::telemetry::{UsageRecord, UsageSummary};
 use proto::event::{Event, EventKind};
+use proto::oracle::ModelSpec;
+use proto::runtime::{RuntimeConfigView, StaticSlot};
+use proto::store::{BlobMeta, BotRecord, BotSummary};
+use proto::telemetry::{UsageRecord, UsageSummary};
 use proto::{
-    ExtensionDetail, ExtensionManifest, ExtensionPermissions, ExtensionSummary, SyscallAccess,
-    UpcallAccess,
+    ExtensionDetail, ExtensionManifest, ExtensionPermissions, ExtensionSummary, SyscallScope,
+    UpcallKind,
 };
 
 use crate::cli::ui::{format_bot_status, format_bytes, format_parts_text, truncate_single_line};
@@ -407,11 +408,11 @@ pub fn print_extensions_table(extensions: &[ExtensionSummary]) {
         .iter()
         .map(|e| {
             vec![
-                e.id.clone(),
+                e.id.to_string(),
                 e.version.clone(),
                 e.state.as_str().to_owned(),
-                format_upcalls_brief(e.permissions.upcalls),
-                format_syscalls_brief(e.permissions.syscalls),
+                format_upcalls_brief(&e.permissions.upcalls),
+                format_syscalls_brief(&e.permissions.syscalls),
                 e.pid.map_or_else(|| "-".to_owned(), |p| p.to_string()),
                 e.restarts.to_string(),
             ]
@@ -440,7 +441,7 @@ pub fn print_extension_detail(detail: &ExtensionDetail) {
     let s = &detail.summary;
     let m = &detail.manifest;
     let mut rows = vec![
-        ("ID", s.id.clone()),
+        ("ID", s.id.to_string()),
         ("Version", s.version.clone()),
         (
             "Name",
@@ -494,9 +495,15 @@ pub fn print_extension_detail(detail: &ExtensionDetail) {
 /// Prints a least-privilege permission audit card for an extension manifest prior to install.
 pub fn print_extension_permissions_card(manifest: &ExtensionManifest) {
     let mode = detect_color_mode();
+    println!("{}", render_extension_permissions_card(manifest, mode));
+}
+
+/// Renders a least-privilege permission audit card string for `manifest` (pure testable helper).
+#[must_use]
+pub fn render_extension_permissions_card(manifest: &ExtensionManifest, mode: ColorMode) -> String {
     let perms = manifest.to_permissions();
     let mut rows = vec![
-        ("Extension ID", manifest.extension.id.clone()),
+        ("Extension ID", manifest.extension.id.to_string()),
         ("Version", manifest.extension.version.clone()),
         ("Protocol", manifest.extension.protocol.clone()),
         (
@@ -519,8 +526,11 @@ pub fn print_extension_permissions_card(manifest: &ExtensionManifest) {
     ));
     append_permission_rows(&mut rows, &perms, &manifest.runtime.pass_env);
 
-    println!("{}", render_header("Extension Permission Audit", mode));
-    println!("{}", render_kv_table(&rows, mode));
+    format!(
+        "{}\n{}",
+        render_header("Extension Permission Audit", mode),
+        render_kv_table(&rows, mode)
+    )
 }
 
 fn append_permission_rows(
@@ -528,15 +538,20 @@ fn append_permission_rows(
     perms: &ExtensionPermissions,
     pass_env: &[String],
 ) {
-    rows.push(("Upcalls", format_upcalls_brief(perms.upcalls)));
+    rows.push(("Upcalls", format_upcalls_brief(&perms.upcalls)));
     if !perms.hook_points.is_empty() {
         let hooks: Vec<&str> = perms.hook_points.iter().map(|hp| hp.as_str()).collect();
         rows.push(("Hook Points", hooks.join(", ")));
     }
     if !perms.control_namespaces.is_empty() {
-        rows.push(("Control Namespaces", perms.control_namespaces.join(", ")));
+        let namespaces: Vec<&str> = perms
+            .control_namespaces
+            .iter()
+            .map(String::as_str)
+            .collect();
+        rows.push(("Control Namespaces", namespaces.join(", ")));
     }
-    rows.push(("Syscalls", format_syscalls_brief(perms.syscalls)));
+    rows.push(("Syscalls", format_syscalls_brief(&perms.syscalls)));
     if !pass_env.is_empty() {
         rows.push(("Pass Env", pass_env.join(", ")));
     }
@@ -550,47 +565,24 @@ fn format_command_line(command: &str, args: &[String]) -> String {
     }
 }
 
-fn format_upcalls_brief(up: UpcallAccess) -> String {
-    let mut labels = Vec::new();
-    if up.capability {
-        labels.push("capability");
+fn format_upcalls_brief(upcalls: &BTreeSet<UpcallKind>) -> String {
+    if upcalls.is_empty() {
+        return "-".to_owned();
     }
-    if up.hook {
-        labels.push("hook");
-    }
-    if up.observe {
-        labels.push("observe");
-    }
-    if up.control {
-        labels.push("control");
-    }
-    if labels.is_empty() {
-        "-".to_owned()
-    } else {
-        labels.join(",")
-    }
+    upcalls
+        .iter()
+        .map(|kind| kind.as_str())
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
-fn format_syscalls_brief(sys: SyscallAccess) -> String {
-    let mut labels = Vec::new();
-    if sys.storage {
-        labels.push("storage");
+fn format_syscalls_brief(syscalls: &BTreeSet<SyscallScope>) -> String {
+    if syscalls.is_empty() {
+        return "-".to_owned();
     }
-    if sys.timeline {
-        labels.push("timeline");
-    }
-    if sys.prompt {
-        labels.push("prompt");
-    }
-    if sys.inference {
-        labels.push("inference");
-    }
-    if sys.secrets {
-        labels.push("secrets");
-    }
-    if labels.is_empty() {
-        "-".to_owned()
-    } else {
-        labels.join(",")
-    }
+    syscalls
+        .iter()
+        .map(|scope| scope.as_str())
+        .collect::<Vec<_>>()
+        .join(",")
 }

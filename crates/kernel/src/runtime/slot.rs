@@ -2,31 +2,10 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Static `Zone 0C` / `Zone B0D` prompt slot primitives preserving prefix KV-caching across turns.
+//! Static `Zone 0C` / `Zone B0D` prompt slot rendering preserving prefix KV-caching across turns.
 
 use proto::event::Part;
-use serde::{Deserialize, Serialize};
-
-/// Host- or extension-configured static system-prompt block rendered in `Zone 0C` / `Zone B0D`
-/// in deterministic `slot_id` lexicographical order.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StaticSlot {
-    /// Stable identifier controlling deterministic ordering in `Zone 0`.
-    pub slot_id: String,
-    /// Static Markdown/text content.
-    pub content: String,
-}
-
-impl StaticSlot {
-    /// Constructs a [`StaticSlot`].
-    #[must_use]
-    pub fn new(slot_id: impl Into<String>, content: impl Into<String>) -> Self {
-        Self {
-            slot_id: slot_id.into(),
-            content: content.into(),
-        }
-    }
-}
+use proto::runtime::StaticSlot;
 
 /// Appends non-empty [`StaticSlot`] blocks into `system` within the `max_static_bytes` UTF-8 budget.
 pub(crate) fn append_static_slots(

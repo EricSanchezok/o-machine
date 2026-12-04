@@ -8,8 +8,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use kernel::CancelToken;
 use proto::Map;
+use proto::cancel::CancelToken;
 use proto::event::{Part, Priority};
 use proto::wire::{DataClientFrame, DataServerFrame};
 use tokio::sync::mpsc;

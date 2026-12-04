@@ -10,7 +10,7 @@ use crate::cancel::CancelToken;
 use crate::capability::GroupInstructions;
 use crate::clock::Clock;
 use crate::error::Result;
-use crate::hook::{BeforeInferParams, HookActor, HookRegistry, run_before_infer};
+use crate::hook::{Actor, BeforeInferParams, HookRegistry, run_before_infer};
 use crate::oracle::{Context, ModelSpec};
 use crate::runtime::{
     StaticSlot, align_context_items, append_static_slots, archived_summary_event,
@@ -70,10 +70,10 @@ pub(crate) async fn build_bot_context(params: BotContextBuild<'_>) -> Result<Con
     let dynamic_parts = run_before_infer(
         params.hooks,
         BeforeInferParams {
-            actor: HookActor::Bot {
+            actor: Actor::Bot {
                 id: params.record.id.clone(),
                 name: params.record.name.clone(),
-                role: params.record.role.clone(),
+                role: Some(params.record.role.clone()),
                 hop: 0,
             },
             model_id: &params.model.id,

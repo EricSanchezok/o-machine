@@ -1,0 +1,60 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! `bot.{roster,get,query,stop,close}` specialist Bot domain sub-client.
+
+use proto::BotId;
+use proto::store::{BotPage, BotQuery, BotRecord, BotSummary};
+use serde_json::json;
+
+use super::{decode_field, decode_value};
+use crate::client::OMachineClient;
+use crate::error::{GatewayError, Result};
+
+/// Zero-cost borrowed sub-client for specialist Bot Control Plane RPCs (`bot.*`).
+#[derive(Debug, Clone, Copy)]
+pub struct BotsApi<'a>(pub(super) &'a OMachineClient);
+
+impl BotsApi<'_> {
+    /// Lists active specialist Bots from the live roster (`"bot.roster"`).
+    pub async fn roster(&self) -> Result<Vec<BotSummary>> {
+        let payload = self.0.control_ok("bot.roster", json!({})).await?;
+        decode_field("bot.roster", payload, "bots")
+    }
+
+    /// Fetches a full specialist [`BotRecord`] by [`BotId`] (`"bot.get"`).
+    pub async fn get(&self, bot_id: &BotId) -> Result<Option<BotRecord>> {
+        let payload = self
+            .0
+            .control_ok("bot.get", json!({ "bot_id": bot_id }))
+            .await?;
+        decode_field("bot.get", payload, "bot")
+    }
+
+    /// Queries specialist Bots with status filter, keyword search, and keyset pagination (`"bot.query"`).
+    pub async fn query(&self, query: &BotQuery) -> Result<BotPage> {
+        let req = serde_json::to_value(query)
+            .map_err(|err| GatewayError::Codec(format!("serialize BotQuery failed: {err}")))?;
+        let payload = self.0.control_ok("bot.query", req).await?;
+        decode_value("bot.query", payload)
+    }
+
+    /// Stops an actively running specialist Bot (`"bot.stop"`), returning `true` if a turn was aborted.
+    pub async fn stop(&self, bot_id: &BotId) -> Result<bool> {
+        let payload = self
+            .0
+            .control_ok("bot.stop", json!({ "bot_id": bot_id }))
+            .await?;
+        decode_field("bot.stop", payload, "stopped")
+    }
+
+    /// Permanently closes a specialist Bot (`"bot.close"`), returning its updated [`BotRecord`].
+    pub async fn close(&self, bot_id: &BotId) -> Result<BotRecord> {
+        let payload = self
+            .0
+            .control_ok("bot.close", json!({ "bot_id": bot_id }))
+            .await?;
+        decode_field("bot.close", payload, "bot")
+    }
+}

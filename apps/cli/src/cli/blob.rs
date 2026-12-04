@@ -60,7 +60,7 @@ pub async fn run_blob(target_opts: &TargetOptions, cmd: BlobCommand, json_out: b
     match cmd {
         BlobCommand::Head(args) => {
             let id = BlobId::new(&args.id)?;
-            let meta = target.client.head_blob(&id).await?;
+            let meta = target.client.blobs().head(&id).await?;
             if json_out {
                 print_json(&meta)?;
             } else {
@@ -69,7 +69,7 @@ pub async fn run_blob(target_opts: &TargetOptions, cmd: BlobCommand, json_out: b
         }
         BlobCommand::Download(args) => {
             let id = BlobId::new(&args.id)?;
-            let blob = target.client.download_blob(&id).await?;
+            let blob = target.client.blobs().download(&id).await?;
             write_bytes_atomic(&args.out, &blob.bytes)?;
             let size = u64::try_from(blob.bytes.len()).unwrap_or(u64::MAX);
             if json_out {
@@ -100,7 +100,7 @@ pub async fn run_blob(target_opts: &TargetOptions, cmd: BlobCommand, json_out: b
             let ttl_ms = args
                 .ttl_secs
                 .map(|secs| i64::try_from(secs.saturating_mul(1000)).unwrap_or(i64::MAX));
-            let report = target.client.sweep_blobs(ttl_ms).await?;
+            let report = target.client.blobs().sweep(ttl_ms).await?;
             if json_out {
                 print_json(&report)?;
             } else {

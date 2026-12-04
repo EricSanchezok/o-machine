@@ -16,9 +16,10 @@ pub mod target;
 
 pub use env::{
     ENV_SPECS, EnvVarSpec, EnvVarStatus, NO_COLOR, OMACHINE_CLI_DIR, OMACHINE_DEVICE_LABEL,
-    OMACHINE_ENDPOINT, OMACHINE_MACHINE, OMACHINE_SOURCE_ID, OMACHINE_TOKEN, TerminalGraphics,
-    default_cli_dir, default_device_label, detect_color_mode, detect_terminal_graphics,
-    detect_terminal_graphics_from, env_status_snapshot, env_status_snapshot_from,
+    OMACHINE_ENDPOINT, OMACHINE_JSON, OMACHINE_MACHINE, OMACHINE_MACHINE_ID, OMACHINE_SOURCE_ID,
+    OMACHINE_TOKEN, TerminalGraphics, current_exe_dir, default_cli_dir, default_device_label,
+    detect_color_mode, detect_terminal_graphics, detect_terminal_graphics_from,
+    env_status_snapshot, env_status_snapshot_from, find_executable_in_path, is_executable_file,
 };
 pub use error::{CliError, Result};
 pub use layout::{

@@ -5,16 +5,13 @@
 //! Full-platform reusable async Rust client SDK (`OMachineClient`, `DataConnection`,
 //! `ResilientDataConnection`, `ExtensionConnection`, `ResilientExtensionConnection`,
 //! `ExtensionClient`) with multi-endpoint automatic failover, cryptographic identity verification,
-//! and QR pairing.
+//! and QR pairing — zero dependency on `kernel`.
 
-mod control;
+mod api;
 mod data;
 mod endpoints;
-mod ext;
 mod extension;
-mod identity;
 mod sdk;
-mod syscall;
 mod ws;
 
 use std::fmt;
@@ -22,31 +19,30 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use kernel::store::BlobMeta;
-use proto::event::BlobData;
 use proto::wire::{ControlRequest, ControlResponse, ExtensionRegistration};
 use proto::{BlobId, MachineId, Value};
-use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE};
+use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 
 use crate::codec::CodecKind;
 use crate::error::{GatewayError, Result};
-use crate::protocol::{
-    HEADER_BLOB_NAME, HEADER_BLOB_PINNED, PATH_BLOBS, PATH_CONTROL, PATH_HEALTHZ,
-    sanitize_header_filename,
-};
+use crate::protocol::{PATH_CONTROL, PATH_HEALTHZ};
 use endpoints::EndpointPool;
 
-pub use control::{BlobSweepReport, CapabilitySnapshot, StatusSnapshot};
+pub use api::{
+    BlobSweepReport, BlobsApi, BotsApi, CapabilitySnapshot, ConfigApi, CreatePairingRequest,
+    CreatedPairingTicket, ExtensionsApi, IdentityApi, InferenceApi, InferenceGenerateRequest,
+    InferenceGenerateResult, PairOptions, PairedClient, PairingApi, RuntimeApi, SecretsApi,
+    SlotsApi, StateApi, StateEntry, StateScanPage, StatusSnapshot, TelemetryApi, TimelineApi,
+    TimelineSubmitReceipt, TimelineSubmitRequest, TokensApi,
+};
 pub use data::{DataConnection, DataEvent, ResilientDataConnection};
 pub use extension::{
     ExtensionConnection, ExtensionEvent, ExtensionSender, ResilientExtensionConnection,
 };
-pub use identity::{CreatePairingRequest, CreatedPairingTicket, PairOptions, PairedClient};
-pub use sdk::{ExtensionCallContext, ExtensionClient, ExtensionHandler, ExtensionHandlerError};
-pub use syscall::{
-    InferenceGenerateRequest, InferenceGenerateResult, StateEntry, TimelineSubmitReceipt,
-    TimelineSubmitRequest,
+pub use sdk::{
+    ExtensionCallContext, ExtensionClient, ExtensionClientConfig, ExtensionHandler,
+    ExtensionHandlerError,
 };
 
 /// Exponential Backoff with Full Jitter reconnection policy for resilient WebSocket clients.
@@ -313,125 +309,6 @@ impl OMachineClient {
             .map_err(|err| GatewayError::Codec(format!("decode ControlResponse failed: {err}")))
     }
 
-    /// Uploads raw binary bytes directly (`POST /v1/blobs`, zero Base64 bloat).
-    pub async fn upload_blob(&self, data: BlobData) -> Result<BlobUploadReceipt> {
-        let token = self.config.token.clone();
-        let mime = data.mime;
-        let name = data.name.as_deref().and_then(sanitize_header_filename);
-        let raw_bytes = data.bytes;
-
-        let bytes = self
-            .run_http_with_failover(move |http, base| {
-                let token = token.clone();
-                let mime = mime.clone();
-                let name = name.clone();
-                let raw_bytes = raw_bytes.clone();
-                async move {
-                    let url = format!("{base}{PATH_BLOBS}");
-                    let mut req = http
-                        .post(url)
-                        .header(AUTHORIZATION, format!("Bearer {token}"))
-                        .header(CONTENT_TYPE, mime);
-                    if let Some(name) = name {
-                        req = req.header(HEADER_BLOB_NAME, name);
-                    }
-                    let resp = req
-                        .body(raw_bytes)
-                        .send()
-                        .await
-                        .map_err(|e| map_reqwest_err(&e))?;
-                    let resp = check_http_status(resp).await?;
-                    resp.bytes().await.map_err(|e| map_reqwest_err(&e))
-                }
-            })
-            .await?;
-        serde_json::from_slice(&bytes)
-            .map_err(|err| GatewayError::Codec(format!("decode BlobUploadReceipt failed: {err}")))
-    }
-
-    /// Inspects blob metadata (`HEAD /v1/blobs/{id}`) without downloading payload bytes.
-    pub async fn head_blob(&self, id: &BlobId) -> Result<BlobMeta> {
-        let id_owned = id.clone();
-        let token = self.config.token.clone();
-        self.run_http_with_failover(move |http, base| {
-            let id_owned = id_owned.clone();
-            let token = token.clone();
-            async move {
-                let url = format!("{base}{PATH_BLOBS}/{id_owned}");
-                let resp = http
-                    .head(url)
-                    .header(AUTHORIZATION, format!("Bearer {token}"))
-                    .send()
-                    .await
-                    .map_err(|e| map_reqwest_err(&e))?;
-                let resp = check_http_status(resp).await?;
-                Ok(parse_blob_meta_headers(&id_owned, resp.headers()))
-            }
-        })
-        .await
-    }
-
-    /// Downloads an entire binary asset (`GET /v1/blobs/{id}`).
-    pub async fn download_blob(&self, id: &BlobId) -> Result<BlobData> {
-        let id_owned = id.clone();
-        let token = self.config.token.clone();
-        self.run_http_with_failover(move |http, base| {
-            let id_owned = id_owned.clone();
-            let token = token.clone();
-            async move {
-                let url = format!("{base}{PATH_BLOBS}/{id_owned}");
-                let resp = http
-                    .get(url)
-                    .header(AUTHORIZATION, format!("Bearer {token}"))
-                    .send()
-                    .await
-                    .map_err(|e| map_reqwest_err(&e))?;
-                let resp = check_http_status(resp).await?;
-                let mime = header_str(resp.headers(), CONTENT_TYPE)
-                    .unwrap_or("application/octet-stream")
-                    .to_owned();
-                let name = header_str(resp.headers(), HEADER_BLOB_NAME).map(str::to_owned);
-                let bytes = resp.bytes().await.map_err(|e| map_reqwest_err(&e))?;
-                Ok(BlobData::new(mime, name, bytes))
-            }
-        })
-        .await
-    }
-
-    /// Downloads an inclusive byte range `[start, end]` (`GET /v1/blobs/{id}` with `Range`),
-    /// returning `(slice_bytes, total_blob_bytes)` for resumable downloads.
-    pub async fn download_blob_range(
-        &self,
-        id: &BlobId,
-        start: u64,
-        end: u64,
-    ) -> Result<(Bytes, u64)> {
-        let id_owned = id.clone();
-        let token = self.config.token.clone();
-        self.run_http_with_failover(move |http, base| {
-            let id_owned = id_owned.clone();
-            let token = token.clone();
-            async move {
-                let url = format!("{base}{PATH_BLOBS}/{id_owned}");
-                let resp = http
-                    .get(url)
-                    .header(AUTHORIZATION, format!("Bearer {token}"))
-                    .header(RANGE, format!("bytes={start}-{end}"))
-                    .send()
-                    .await
-                    .map_err(|e| map_reqwest_err(&e))?;
-                let resp = check_http_status(resp).await?;
-                let total =
-                    header_str(resp.headers(), CONTENT_RANGE).and_then(parse_content_range_total);
-                let bytes = resp.bytes().await.map_err(|e| map_reqwest_err(&e))?;
-                let resolved_total =
-                    total.unwrap_or_else(|| u64::try_from(bytes.len()).unwrap_or(u64::MAX));
-                Ok((bytes, resolved_total))
-            }
-        })
-        .await
-    }
-
     /// Opens a direct single-session Data Plane WebSocket connection (`WS /v1/data`).
     pub async fn connect_data(&self, source_kind: &str) -> Result<DataConnection> {
         DataConnection::connect(
@@ -502,7 +379,7 @@ impl OMachineClient {
         .await
     }
 
-    async fn run_http_with_failover<T, F, Fut>(&self, op: F) -> Result<T>
+    pub(super) async fn run_http_with_failover<T, F, Fut>(&self, op: F) -> Result<T>
     where
         F: Fn(reqwest::Client, String) -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
@@ -561,25 +438,7 @@ fn quantize_unit_ten_thousandths(unit: f64) -> u64 {
     u64::from(lo)
 }
 
-fn parse_blob_meta_headers(id: &BlobId, headers: &reqwest::header::HeaderMap) -> BlobMeta {
-    let mime = header_str(headers, CONTENT_TYPE)
-        .unwrap_or("application/octet-stream")
-        .to_owned();
-    let name = header_str(headers, HEADER_BLOB_NAME).map(str::to_owned);
-    let size_bytes = header_str(headers, CONTENT_LENGTH)
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0);
-    let pinned = header_str(headers, HEADER_BLOB_PINNED).is_some_and(|s| s == "true");
-    BlobMeta {
-        id: id.clone(),
-        mime,
-        name,
-        size_bytes,
-        pinned,
-    }
-}
-
-fn header_str<K: reqwest::header::AsHeaderName>(
+pub(super) fn header_str<K: reqwest::header::AsHeaderName>(
     headers: &reqwest::header::HeaderMap,
     key: K,
 ) -> Option<&str> {
@@ -627,7 +486,7 @@ pub(super) async fn check_http_status(resp: reqwest::Response) -> Result<reqwest
     Err(err)
 }
 
-fn parse_content_range_total(raw: &str) -> Option<u64> {
+pub(super) fn parse_content_range_total(raw: &str) -> Option<u64> {
     let (_, total_str) = raw.rsplit_once('/')?;
     total_str.trim().parse::<u64>().ok()
 }

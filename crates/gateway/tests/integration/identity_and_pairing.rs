@@ -26,19 +26,19 @@ async fn device_a_issues_qr_ticket_and_device_b_pairs_verifies_and_chats() -> Te
     // 1. Device A creates a pinned Data-Plane-only pairing ticket for a restricted phone bridge.
     let mut req = CreatePairingRequest::data_only(Some(SourceId::new("mobile:iphone16")?));
     req.label = Some("Eric's iPhone 16".to_owned());
-    let created = device_a.create_pairing_ticket(&req).await?;
-    assert!(created.uri.starts_with(proto::identity::PAIRING_URI_PREFIX));
+    let created = device_a.pairing().create(&req).await?;
+    assert!(created.uri.starts_with(proto::pairing::PAIRING_URI_PREFIX));
     assert_eq!(
         created.summary.source_id.as_ref().map(SourceId::as_str),
         Some("mobile:iphone16")
     );
 
-    let active_list = device_a.list_pairing_tickets().await?;
+    let active_list = device_a.pairing().list().await?;
     assert_eq!(active_list.len(), 1);
     assert_eq!(active_list[0].ticket_id, created.summary.ticket_id);
 
     // 2. Device B redeems QR URI -> pinned source_id is enforced even if client requests another;
-    //    device_label persists in TokenStore and shows up in `list_tokens()`.
+    //    device_label persists in TokenStore and shows up in `tokens().list()`.
     let paired = OMachineClient::pair_from_uri(
         &created.uri,
         PairOptions {
@@ -51,7 +51,7 @@ async fn device_a_issues_qr_ticket_and_device_b_pairs_verifies_and_chats() -> Te
     assert_eq!(paired.source_id.as_str(), "mobile:iphone16");
     assert_eq!(paired.label.as_deref(), Some("iPhone 16"));
     assert_eq!(paired.planes, PlaneAccess::DATA_ONLY);
-    let persisted_tokens = device_a.list_tokens().await?;
+    let persisted_tokens = device_a.tokens().list().await?;
     assert!(
         persisted_tokens
             .iter()
@@ -63,7 +63,7 @@ async fn device_a_issues_qr_ticket_and_device_b_pairs_verifies_and_chats() -> Te
     );
 
     // Ticket is consumed and gone from active list.
-    assert!(device_a.list_pairing_tickets().await?.is_empty());
+    assert!(device_a.pairing().list().await?.is_empty());
 
     // 3. Device B enforces least-privilege: cannot invoke Control Plane RPCs.
     let forbidden = paired.client.control("status", json!({})).await;
@@ -128,7 +128,8 @@ async fn pairing_blocks_concurrent_double_redeem_revocation_and_mitm_id_mismatch
 
     // 1. Concurrent double-redeem of identical single-use ticket: strictly 1 succeeds, 1 fails 401.
     let created = admin
-        .create_pairing_ticket(&CreatePairingRequest::data_only(Some(SourceId::new(
+        .pairing()
+        .create(&CreatePairingRequest::data_only(Some(SourceId::new(
             "cli:race",
         )?)))
         .await?;
@@ -144,21 +145,19 @@ async fn pairing_blocks_concurrent_double_redeem_revocation_and_mitm_id_mismatch
 
     // 2. Revoked ticket cannot be redeemed.
     let to_revoke = admin
-        .create_pairing_ticket(&CreatePairingRequest::data_only(Some(SourceId::new(
+        .pairing()
+        .create(&CreatePairingRequest::data_only(Some(SourceId::new(
             "cli:rev",
         )?)))
         .await?;
-    assert!(
-        admin
-            .revoke_pairing_ticket(&to_revoke.summary.ticket_id)
-            .await?
-    );
+    assert!(admin.pairing().revoke(&to_revoke.summary.ticket_id).await?);
     let rev_res = OMachineClient::pair(&to_revoke.ticket, PairOptions::default()).await;
     assert!(matches!(rev_res, Err(GatewayError::Unauthorized(_))));
 
     // 3. Tampered `machine_id` (MITM simulation) fails with IdentityMismatch!
     let mitm_created = admin
-        .create_pairing_ticket(&CreatePairingRequest::data_only(Some(SourceId::new(
+        .pairing()
+        .create(&CreatePairingRequest::data_only(Some(SourceId::new(
             "cli:mitm",
         )?)))
         .await?;
@@ -173,7 +172,8 @@ async fn pairing_blocks_concurrent_double_redeem_revocation_and_mitm_id_mismatch
     // 4. Open peer pairing derives unique `<kind>:<slug>` source_ids with collision suffix `-2`
     //    and grants symmetric full three-plane access.
     let open_1 = admin
-        .create_pairing_ticket(&CreatePairingRequest::full_peer())
+        .pairing()
+        .create(&CreatePairingRequest::full_peer())
         .await?;
     assert_eq!(open_1.summary.source_id, None);
     let peer_1 = OMachineClient::pair_from_uri(
@@ -187,7 +187,8 @@ async fn pairing_blocks_concurrent_double_redeem_revocation_and_mitm_id_mismatch
 
     let open_2 = peer_1
         .client
-        .create_pairing_ticket(&CreatePairingRequest::full_peer())
+        .pairing()
+        .create(&CreatePairingRequest::full_peer())
         .await?;
     let peer_2 = OMachineClient::pair_from_uri(
         &open_2.uri,
@@ -202,7 +203,7 @@ async fn pairing_blocks_concurrent_double_redeem_revocation_and_mitm_id_mismatch
 async fn mutable_signed_profile_and_multi_endpoint_failover_work_end_to_end() -> TestResult {
     let rig = GatewayTestRig::start().await?;
     let admin = rig.client(TOKEN_CONTROL)?;
-    let initial = admin.fetch_identity(true).await?;
+    let initial = admin.identity().fetch(true).await?;
     assert_eq!(initial.profile.profile.version, 1);
     assert_eq!(
         initial.profile.profile.display_name.as_deref(),
@@ -215,7 +216,8 @@ async fn mutable_signed_profile_and_multi_endpoint_failover_work_end_to_end() ->
 
     // 1. Update display_name, clear handle, and add secondary advertised endpoint -> re-signed v2!
     let updated = admin
-        .update_identity_profile(&IdentityProfilePatch {
+        .identity()
+        .update_profile(&IdentityProfilePatch {
             display_name: FieldPatch::Set("Emily Home".to_owned()),
             handle: FieldPatch::Clear,
             endpoints: Some(vec![
@@ -229,7 +231,7 @@ async fn mutable_signed_profile_and_multi_endpoint_failover_work_end_to_end() ->
     assert_eq!(updated.profile.handle, None);
 
     // Public `GET /v1/identity?nonce=...` verifies updated v2 profile offline with live challenge!
-    let verified = admin.fetch_identity(true).await?;
+    let verified = admin.identity().fetch(true).await?;
     assert_eq!(verified.profile.profile.version, 2);
     assert_eq!(
         verified.profile.profile.display_name.as_deref(),
@@ -304,7 +306,8 @@ async fn update_identity_profile_rejects_tampered_profile_before_merging_endpoin
     let client = gateway::OMachineClient::new(cfg)?;
 
     let err = client
-        .update_identity_profile(&proto::identity::IdentityProfilePatch {
+        .identity()
+        .update_profile(&proto::identity::IdentityProfilePatch {
             display_name: proto::identity::FieldPatch::Set("New Name".to_owned()),
             handle: proto::identity::FieldPatch::Unchanged,
             endpoints: None,

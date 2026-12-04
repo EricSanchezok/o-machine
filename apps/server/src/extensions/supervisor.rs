@@ -3,13 +3,13 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Per-extension asynchronous OS process-group supervisor (`process-wrap`, `env_clear()`,
-//! ephemeral 256-bit in-memory least-privilege token minted per run and revoked immediately on
-//! exit, bounded 32-line `stderr` diagnostic ring, and jittered crash backoff).
+//! ephemeral 256-bit in-memory least-privilege token zeroized on drop, bounded non-UTF-8-safe
+//! `stderr`/`stdout` draining via `host::process`, and jittered crash backoff).
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::{Arc, Mutex as StdMutex, RwLock, Weak};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -18,19 +18,17 @@ use host::extension::{
     OMACHINE_EXT_DATA_DIR, OMACHINE_EXT_ENDPOINT, OMACHINE_EXT_ID, OMACHINE_EXT_SOURCE_ID,
     OMACHINE_EXT_TOKEN, OMACHINE_EXT_WORKSPACE_DIR,
 };
+use host::process::{compute_jittered_backoff, spawn_bounded_pipe_drain};
 use kernel::gateway::{Gateway, TokenPolicy};
 use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
-use proto::{
-    ExtensionDetail, ExtensionManifest, ExtensionRuntimeState, ExtensionSummary, SourceId,
-};
+use proto::{ExtensionDetail, ExtensionManifest, ExtensionRuntimeState, ExtensionSummary};
 use rand::RngExt as _;
-use tokio::io::{AsyncBufReadExt as _, BufReader};
-use tokio::process::{ChildStderr, Command};
+use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::{info, warn};
-use zeroize::Zeroize as _;
+use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::env::ExtensionHostEnv;
 use crate::extensions::registry::InstalledExtension;
@@ -41,7 +39,7 @@ const HEALTHY_UPTIME_RESET: Duration = Duration::from_secs(30);
 const CIRCUIT_BREAKER_THRESHOLD: u32 = 5;
 const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_STDERR_LINES: usize = 32;
-const MAX_STDERR_LINE_BYTES: usize = 256;
+const MAX_STDERR_LINE_BYTES: usize = 512;
 
 /// Live point-in-time operational snapshot updated by the supervisor and read lock-free by RPCs.
 pub(crate) struct ExtensionSnapshot {
@@ -50,7 +48,7 @@ pub(crate) struct ExtensionSnapshot {
     pub(crate) pid: Option<u32>,
     pub(crate) restarts: u64,
     pub(crate) last_error: Option<String>,
-    pub(crate) stderr_tail: VecDeque<String>,
+    pub(crate) stderr_tail: Arc<StdMutex<VecDeque<String>>>,
 }
 
 impl ExtensionSnapshot {
@@ -66,15 +64,13 @@ impl ExtensionSnapshot {
             pid: None,
             restarts: 0,
             last_error: None,
-            stderr_tail: VecDeque::with_capacity(MAX_STDERR_LINES),
+            stderr_tail: Arc::new(StdMutex::new(VecDeque::with_capacity(MAX_STDERR_LINES))),
         }
     }
 
     pub(crate) fn to_summary(&self, gateway: Option<&Gateway>) -> ExtensionSummary {
-        let source_id = SourceId::new(format!("ext:{}", self.installed.id)).ok();
-        let epoch = source_id
-            .as_ref()
-            .and_then(|src| gateway.and_then(|gw| gw.extension_session_epoch(src)));
+        let source_id = self.installed.id.source_id();
+        let epoch = gateway.and_then(|gw| gw.extension_session_epoch(&source_id));
         let connected = epoch.is_some();
         let effective_state = if connected && self.state == ExtensionRuntimeState::Starting {
             ExtensionRuntimeState::Running
@@ -97,11 +93,15 @@ impl ExtensionSnapshot {
     }
 
     pub(crate) fn to_detail(&self, gateway: Option<&Gateway>) -> ExtensionDetail {
+        let stderr_tail = self
+            .stderr_tail
+            .lock()
+            .map_or_else(|_| Vec::new(), |ring| ring.iter().cloned().collect());
         ExtensionDetail {
             summary: self.to_summary(gateway),
             manifest: self.installed.manifest.clone(),
             installed_at_ms: self.installed.state.installed_at_ms,
-            stderr_tail: self.stderr_tail.iter().cloned().collect(),
+            stderr_tail,
         }
     }
 }
@@ -155,12 +155,17 @@ pub(crate) fn spawn_extension_supervisor(
 
 struct ActiveProcess {
     child: Box<dyn ChildWrapper>,
-    token: String,
+    token: Zeroizing<String>,
     started_at: Instant,
+    stdout_task: Option<JoinHandle<()>>,
     stderr_task: Option<JoinHandle<()>>,
 }
 
-type SpawnedChild = (Box<dyn ChildWrapper>, Option<JoinHandle<()>>);
+struct SpawnedChild {
+    child: Box<dyn ChildWrapper>,
+    stdout_task: Option<JoinHandle<()>>,
+    stderr_task: Option<JoinHandle<()>>,
+}
 
 struct ExtensionActor {
     installed: InstalledExtension,
@@ -262,7 +267,9 @@ impl ExtensionActor {
                         .write()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     snap.installed = self.installed.clone();
-                    snap.stderr_tail.clear();
+                    if let Ok(mut ring) = snap.stderr_tail.lock() {
+                        ring.clear();
+                    }
                 }
                 if self.installed.state.enabled {
                     *retry_at = self.try_spawn();
@@ -285,26 +292,17 @@ impl ExtensionActor {
             self.set_state(ExtensionRuntimeState::Stopped, None, None);
             return None;
         };
-        let source_id_str = format!("ext:{}", self.installed.id);
-        let Ok(source_id) = SourceId::new(&source_id_str) else {
-            self.set_state(
-                ExtensionRuntimeState::Failed,
-                None,
-                Some(format!("invalid extension source_id '{source_id_str}'")),
-            );
-            return None;
-        };
-
+        let source_id = self.installed.id.source_id();
         let raw_token = mint_ephemeral_extension_token();
-        let policy = TokenPolicy::extension(source_id, self.installed.manifest.to_permissions());
-        if let Err(err) = gateway.set_memory_token(&raw_token, policy) {
+        let policy = TokenPolicy::extension(self.installed.manifest.to_permissions());
+        if let Err(err) = gateway.set_memory_token(raw_token.as_str(), policy) {
             let reason = format!("failed to mint ephemeral extension token: {err}");
             return self.record_failure(&reason);
         }
 
-        match self.spawn_child_process(&raw_token, &source_id_str) {
-            Ok((child, stderr_task)) => {
-                let pid = child.id();
+        match self.spawn_child_process(raw_token.as_str(), source_id.as_str()) {
+            Ok(spawned) => {
+                let pid = spawned.child.id();
                 self.set_state(ExtensionRuntimeState::Starting, pid, None);
                 info!(
                     extension_id = %self.installed.id,
@@ -312,15 +310,16 @@ impl ExtensionActor {
                     "spawned supervised extension process"
                 );
                 self.active = Some(ActiveProcess {
-                    child,
+                    child: spawned.child,
                     token: raw_token,
                     started_at: Instant::now(),
-                    stderr_task,
+                    stdout_task: spawned.stdout_task,
+                    stderr_task: spawned.stderr_task,
                 });
                 None
             }
             Err(reason) => {
-                let _ = gateway.revoke_memory_token(&raw_token);
+                let _ = gateway.revoke_memory_token(raw_token.as_str());
                 self.record_failure(&reason)
             }
         }
@@ -338,7 +337,7 @@ impl ExtensionActor {
         cmd.args(&manifest.runtime.args)
             .current_dir(&self.installed.bundle_dir)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .env_clear();
 
@@ -346,7 +345,7 @@ impl ExtensionActor {
         cmd.envs(env_map);
         cmd.env(OMACHINE_EXT_ENDPOINT, &self.deps.loopback_endpoint);
         cmd.env(OMACHINE_EXT_TOKEN, raw_token);
-        cmd.env(OMACHINE_EXT_ID, &self.installed.id);
+        cmd.env(OMACHINE_EXT_ID, self.installed.id.as_str());
         cmd.env(OMACHINE_EXT_SOURCE_ID, source_id_str);
         cmd.env(OMACHINE_EXT_DATA_DIR, &self.installed.data_dir);
         cmd.env(OMACHINE_EXT_WORKSPACE_DIR, &self.deps.workspace_dir);
@@ -361,14 +360,32 @@ impl ExtensionActor {
         let mut child = wrapped
             .spawn()
             .map_err(|err| format!("failed to spawn '{}': {err}", cmd_path.display()))?;
+
+        let stderr_ring = Arc::clone(
+            &self
+                .snapshot
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .stderr_tail,
+        );
+        let label = self.installed.id.to_string();
+        let stdout_task = child.stdout().take().map(|stdout| {
+            spawn_bounded_pipe_drain(label.clone(), "stdout", stdout, None, MAX_STDERR_LINE_BYTES)
+        });
         let stderr_task = child.stderr().take().map(|stderr| {
-            spawn_stderr_drain(
-                self.installed.id.clone(),
+            spawn_bounded_pipe_drain(
+                label,
+                "stderr",
                 stderr,
-                Arc::clone(&self.snapshot),
+                Some((stderr_ring, MAX_STDERR_LINES)),
+                MAX_STDERR_LINE_BYTES,
             )
         });
-        Ok((child, stderr_task))
+        Ok(SpawnedChild {
+            child,
+            stdout_task,
+            stderr_task,
+        })
     }
 
     async fn handle_process_exit(
@@ -378,7 +395,10 @@ impl ExtensionActor {
         let mut proc = self.active.take()?;
         let ran_for = proc.started_at.elapsed();
         self.revoke_process_token(&mut proc.token);
-        if let Some(task) = proc.stderr_task.take() {
+        for task in [proc.stdout_task.take(), proc.stderr_task.take()]
+            .into_iter()
+            .flatten()
+        {
             let _ = tokio::time::timeout(Duration::from_millis(200), task).await;
         }
         if ran_for >= HEALTHY_UPTIME_RESET {
@@ -414,7 +434,8 @@ impl ExtensionActor {
             self.set_state(ExtensionRuntimeState::Failed, None, Some(reason.to_owned()));
             return None;
         }
-        let delay = compute_jittered_backoff(self.consecutive_failures);
+        let delay =
+            compute_jittered_backoff(self.consecutive_failures, BASE_BACKOFF_MS, MAX_BACKOFF_MS);
         warn!(
             extension_id = %self.installed.id,
             failures = self.consecutive_failures,
@@ -449,15 +470,18 @@ impl ExtensionActor {
         {
             let _ = Box::into_pin(proc.child.kill()).await;
         }
-        if let Some(task) = proc.stderr_task.take() {
+        for task in [proc.stdout_task.take(), proc.stderr_task.take()]
+            .into_iter()
+            .flatten()
+        {
             task.abort();
         }
     }
 
-    fn revoke_process_token(&self, token: &mut String) {
+    fn revoke_process_token(&self, token: &mut Zeroizing<String>) {
         if !token.is_empty() {
             if let Some(gw) = self.deps.gateway.upgrade() {
-                let _ = gw.revoke_memory_token(token);
+                let _ = gw.revoke_memory_token(token.as_str());
             }
             token.zeroize();
         }
@@ -479,49 +503,10 @@ impl ExtensionActor {
     }
 }
 
-fn mint_ephemeral_extension_token() -> String {
+fn mint_ephemeral_extension_token() -> Zeroizing<String> {
     let mut bytes = [0_u8; 32];
     rand::rng().fill(&mut bytes);
-    let token = format!("om_ext_{}", URL_SAFE_NO_PAD.encode(bytes));
+    let token = Zeroizing::new(format!("om_ext_{}", URL_SAFE_NO_PAD.encode(bytes)));
     bytes.zeroize();
     token
-}
-
-fn compute_jittered_backoff(attempt: u32) -> Duration {
-    let exp = 1_u64
-        .checked_shl(attempt.saturating_sub(1).min(10))
-        .unwrap_or(u64::MAX);
-    let ceiling = BASE_BACKOFF_MS.saturating_mul(exp).min(MAX_BACKOFF_MS);
-    let low = ceiling / 2;
-    let ms = if ceiling > low {
-        rand::rng().random_range(low..=ceiling)
-    } else {
-        ceiling
-    };
-    Duration::from_millis(ms)
-}
-
-fn spawn_stderr_drain(
-    ext_id: String,
-    stderr: ChildStderr,
-    snapshot: Arc<RwLock<ExtensionSnapshot>>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut lines = BufReader::new(stderr).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let bounded: String = trimmed.chars().take(MAX_STDERR_LINE_BYTES).collect();
-            warn!(extension_id = %ext_id, line = %bounded, "extension stderr");
-            let mut snap = snapshot
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if snap.stderr_tail.len() >= MAX_STDERR_LINES {
-                snap.stderr_tail.pop_front();
-            }
-            snap.stderr_tail.push_back(bounded);
-        }
-    })
 }

@@ -81,6 +81,35 @@ pub fn is_stdout_tty() -> bool {
     stdout().is_terminal()
 }
 
+/// Resolves [`ColorMode`] from stdout TTY status and an injected `NO_COLOR` flag.
+#[inline]
+#[must_use]
+pub fn detect_color_mode_from(no_color: bool) -> ColorMode {
+    ColorMode::resolve(is_stdout_tty(), no_color)
+}
+
+/// Pretty-prints any `Serialize` value as JSON to `stdout`.
+pub fn print_json<T: serde::Serialize>(value: &T) -> crate::error::Result<()> {
+    let rendered = serde_json::to_string_pretty(value)
+        .map_err(|err| crate::error::HostError::Serialization(format!("encode json: {err}")))?;
+    println!("{rendered}");
+    Ok(())
+}
+
+/// Collapses newlines and truncates `raw` to at most `max_chars` Unicode scalar values.
+#[must_use]
+pub fn truncate_single_line(raw: &str, max_chars: usize) -> String {
+    let single = raw.replace(['\r', '\n'], " ");
+    let trimmed = single.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_owned()
+    } else {
+        let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
 /// Returns the detected terminal column width for `stdout`, or `None` when not attached to a TTY.
 #[must_use]
 pub fn terminal_width() -> Option<u16> {

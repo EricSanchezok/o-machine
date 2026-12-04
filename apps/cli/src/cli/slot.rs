@@ -51,7 +51,7 @@ pub async fn run_slot(target_opts: &TargetOptions, cmd: SlotCommand, json_out: b
     let target = ConnectionTarget::resolve(target_opts)?;
     match cmd {
         SlotCommand::List => {
-            let slots = target.client.list_slots().await?;
+            let slots = target.client.slots().list().await?;
             if json_out {
                 print_json(&json!({ "slots": slots }))?;
             } else {
@@ -73,7 +73,7 @@ pub async fn run_slot(target_opts: &TargetOptions, cmd: SlotCommand, json_out: b
                     "slot set requires either inline <content> or --file <path>".to_owned(),
                 ));
             };
-            let count = target.client.put_slot(&args.slot_id, &content).await?;
+            let count = target.client.slots().put(&args.slot_id, &content).await?;
             if json_out {
                 print_json(&json!({ "slot_id": args.slot_id, "slots_count": count }))?;
             } else {
@@ -91,7 +91,7 @@ pub async fn run_slot(target_opts: &TargetOptions, cmd: SlotCommand, json_out: b
             }
         }
         SlotCommand::Delete(args) => {
-            let removed = target.client.delete_slot(&args.slot_id).await?;
+            let removed = target.client.slots().delete(&args.slot_id).await?;
             if json_out {
                 print_json(&json!({ "slot_id": args.slot_id, "removed": removed }))?;
             } else {

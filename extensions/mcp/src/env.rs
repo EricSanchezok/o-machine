@@ -2,87 +2,93 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Single authoritative process environment registry for `extensions/mcp` (`oms-ext-mcp` and `om-mcp`).
+//! Single authoritative process environment registry for `om-ext-mcp` (`oms-ext-mcp` and `om-mcp`).
 //!
 //! Architectural invariant:
-//! - This module is the **only** file in `extensions/mcp/src/` permitted to call `std::env::var*`
-//!   (enforced by `scripts/verify-rust-hygiene.mjs`).
+//! - This module is the **only** file in `extensions/mcp/src/` permitted to access `std::env`
+//!   (enforced by `scripts/verify-rust-hygiene.mjs`), delegating all parsing and tracing logic to
+//!   [`ext_sdk`] and [`host`].
 
 #[cfg(feature = "host")]
 use std::collections::BTreeMap;
-#[cfg(feature = "host")]
-use std::path::PathBuf;
 
+#[cfg(feature = "client")]
+pub use ext_sdk::cli::CLI_ENV_SPECS;
+#[cfg(feature = "host")]
+pub use ext_sdk::daemon::{DAEMON_ENV_SPECS, ExtensionRuntimeEnv};
+pub use host::env::EnvVarSpec;
 #[cfg(feature = "client")]
 pub use host::extension::{
     OMACHINE_CLI_ENV_ENDPOINT, OMACHINE_CLI_ENV_JSON, OMACHINE_CLI_ENV_MACHINE,
     OMACHINE_CLI_ENV_MACHINE_ID, OMACHINE_CLI_ENV_TOKEN,
 };
 #[cfg(feature = "host")]
-use host::extension::{
-    OMACHINE_EXT_DATA_DIR, OMACHINE_EXT_ENDPOINT, OMACHINE_EXT_ID, OMACHINE_EXT_SOURCE_ID,
-    OMACHINE_EXT_TOKEN, OMACHINE_EXT_WORKSPACE_DIR, SAFE_CHILD_BASELINE_ENV_KEYS,
-};
+use host::extension::{OMACHINE_ENV_PREFIX, SAFE_CHILD_BASELINE_ENV_KEYS};
 #[cfg(feature = "client")]
-use host::theme::{ColorMode, is_stdout_tty};
+use host::theme::{ColorMode, detect_color_mode_from};
 
 #[cfg(feature = "host")]
 use crate::contract::{McpError, Result};
 #[cfg(feature = "host")]
 use crate::vault::McpEnvSnapshot;
 
-/// Parsed host-injected runtime environment for `oms-ext-mcp`.
+#[cfg(all(feature = "host", feature = "client"))]
+const COMBINED_ENV_SPECS: [EnvVarSpec; DAEMON_ENV_SPECS.len() + CLI_ENV_SPECS.len()] = {
+    let mut out = [DAEMON_ENV_SPECS[0]; DAEMON_ENV_SPECS.len() + CLI_ENV_SPECS.len()];
+    let mut i = 0;
+    while i < DAEMON_ENV_SPECS.len() {
+        out[i] = DAEMON_ENV_SPECS[i];
+        i += 1;
+    }
+    let mut j = 0;
+    while j < CLI_ENV_SPECS.len() {
+        out[DAEMON_ENV_SPECS.len() + j] = CLI_ENV_SPECS[j];
+        j += 1;
+    }
+    out
+};
+
+/// Authoritative registry of every environment variable read by `om-ext-mcp` binaries.
+#[cfg(all(feature = "host", feature = "client"))]
+pub const ENV_SPECS: &[EnvVarSpec] = &COMBINED_ENV_SPECS;
+/// Authoritative registry of every environment variable read by `oms-ext-mcp`.
+#[cfg(all(feature = "host", not(feature = "client")))]
+pub const ENV_SPECS: &[EnvVarSpec] = DAEMON_ENV_SPECS;
+/// Authoritative registry of every environment variable read by `om-mcp`.
+#[cfg(all(feature = "client", not(feature = "host")))]
+pub const ENV_SPECS: &[EnvVarSpec] = CLI_ENV_SPECS;
+/// Empty fallback registry when compiled without binary features.
+#[cfg(not(any(feature = "host", feature = "client")))]
+pub const ENV_SPECS: &[EnvVarSpec] = &[];
+
+/// Host-injected runtime environment and sanitized stdio child-process snapshot for `oms-ext-mcp`.
 #[cfg(feature = "host")]
-pub struct ExtensionRuntimeEnv {
-    /// Loopback HTTP(S) base URL of the supervising `oms` instance.
-    pub endpoint: String,
-    /// Ephemeral in-memory least-privilege bearer token minted by `ExtensionHost`.
-    pub token: zeroize::Zeroizing<String>,
-    /// Canonical extension ID (`"mcp"`).
-    pub extension_id: String,
-    /// Authoritative `SourceId` (`"ext:mcp"`).
-    pub source_id: proto::SourceId,
-    /// Private `0700` scratch directory (`<data-dir>/extensions/mcp/data`).
-    pub data_dir: PathBuf,
-    /// Sandboxed agent workspace directory (`<data-dir>/workspace`).
-    pub workspace_dir: PathBuf,
-    /// Sandboxed child-process baseline + non-`OMACHINE_*` placeholder lookup snapshot.
+#[derive(Debug)]
+pub struct McpDaemonRuntimeEnv {
+    /// Validated `OMACHINE_EXT_*` runtime variables loaded via [`ext_sdk::daemon`].
+    pub runtime: ExtensionRuntimeEnv,
+    /// Sandboxed child-process baseline + placeholder lookup snapshot (zeroized on drop).
     pub snapshot: McpEnvSnapshot,
 }
 
+/// Initializes `RUST_LOG`-aware stderr tracing for `oms-ext-mcp` via [`ext_sdk::daemon`].
 #[cfg(feature = "host")]
-impl std::fmt::Debug for ExtensionRuntimeEnv {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ExtensionRuntimeEnv")
-            .field("endpoint", &self.endpoint)
-            .field("token", &"[REDACTED]")
-            .field("extension_id", &self.extension_id)
-            .field("source_id", &self.source_id)
-            .field("data_dir", &self.data_dir)
-            .field("workspace_dir", &self.workspace_dir)
-            .field("snapshot", &self.snapshot)
-            .finish()
-    }
+pub fn init_daemon_tracing() {
+    ext_sdk::daemon::init_extension_tracing_from(|key| std::env::var(key).ok());
 }
 
-/// Reads and validates the six `OMACHINE_EXT_*` variables injected by `oms` `ExtensionHost`
-/// along with the sandboxed child environment snapshot.
+/// Reads and validates the `OMACHINE_EXT_*` environment variables injected by `oms` `ExtensionHost`
+/// alongside a sanitized [`McpEnvSnapshot`] excluding `OMACHINE_*` and forbidden credential/linker vars.
 #[cfg(feature = "host")]
-pub fn load_extension_runtime_env() -> Result<ExtensionRuntimeEnv> {
-    let endpoint = require_env(OMACHINE_EXT_ENDPOINT)?;
-    let token = zeroize::Zeroizing::new(require_env(OMACHINE_EXT_TOKEN)?);
-    let extension_id = require_env(OMACHINE_EXT_ID)?;
-    let raw_source_id = require_env(OMACHINE_EXT_SOURCE_ID)?;
-    let source_id = proto::SourceId::new(raw_source_id).map_err(|err| {
-        McpError::InvalidArgument(format!("invalid {OMACHINE_EXT_SOURCE_ID}: {err}"))
-    })?;
-    let data_dir = PathBuf::from(require_env(OMACHINE_EXT_DATA_DIR)?);
-    let workspace_dir = PathBuf::from(require_env(OMACHINE_EXT_WORKSPACE_DIR)?);
+pub fn load_extension_runtime_env() -> Result<McpDaemonRuntimeEnv> {
+    let runtime = ext_sdk::daemon::load_daemon_env_from(|key| std::env::var(key).ok())
+        .map_err(McpError::InvalidArgument)?;
 
     let mut baseline = BTreeMap::new();
     let mut placeholder_vars = BTreeMap::new();
     for (key, value) in std::env::vars() {
-        if key.starts_with("OMACHINE_") {
+        if key.starts_with(OMACHINE_ENV_PREFIX) || proto::extension::is_forbidden_pass_env_key(&key)
+        {
             continue;
         }
         if SAFE_CHILD_BASELINE_ENV_KEYS.contains(&key.as_str()) {
@@ -91,42 +97,22 @@ pub fn load_extension_runtime_env() -> Result<ExtensionRuntimeEnv> {
         placeholder_vars.insert(key, value);
     }
 
-    Ok(ExtensionRuntimeEnv {
-        endpoint,
-        token,
-        extension_id,
-        source_id,
-        data_dir,
-        workspace_dir,
+    Ok(McpDaemonRuntimeEnv {
+        runtime,
         snapshot: McpEnvSnapshot::new(baseline, placeholder_vars),
     })
-}
-
-#[cfg(feature = "host")]
-fn require_env(name: &str) -> Result<String> {
-    std::env::var(name)
-        .ok()
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty())
-        .ok_or_else(|| {
-            McpError::InvalidArgument(format!(
-                "missing required extension environment variable '{name}' (must be launched by oms ExtensionHost)"
-            ))
-        })
 }
 
 /// Auto-detects [`ColorMode`] for `om-mcp` from `stdout` TTY state and `NO_COLOR`.
 #[cfg(feature = "client")]
 #[must_use]
 pub fn detect_color_mode() -> ColorMode {
-    let no_color = std::env::var_os(host::env::NO_COLOR).is_some();
-    ColorMode::resolve(is_stdout_tty(), no_color)
+    detect_color_mode_from(std::env::var_os(host::env::NO_COLOR).is_some())
 }
 
-/// Returns `true` when `om` propagated `OMACHINE_JSON=1` (or `"true"`).
+/// Returns `true` when `om` propagated `OMACHINE_JSON=1` (or `"true"` / `"yes"`).
 #[cfg(feature = "client")]
 #[must_use]
 pub fn is_json_env_set() -> bool {
-    std::env::var(OMACHINE_CLI_ENV_JSON)
-        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    ext_sdk::cli::ExtensionCliTarget::is_json_env_set_from(|key| std::env::var(key).ok())
 }

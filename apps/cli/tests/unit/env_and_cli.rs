@@ -278,3 +278,44 @@ fn cli_parser_covers_all_symmetrical_subcommands_and_rejects_conflicts() -> Test
     ));
     Ok(())
 }
+
+#[test]
+fn extension_permission_card_displays_declarative_timeline_submit_and_read() -> TestResult {
+    let manifest: proto::ExtensionManifest = toml::from_str(
+        r#"
+schema_version = 1
+
+[extension]
+id = "channel-feishu"
+version = "0.2.0"
+name = "Feishu Bridge"
+protocol = "om-ext/0-alpha"
+
+[runtime]
+command = "bin/oms-ext-feishu"
+cli_command = "bin/om-feishu"
+pass_env = ["HTTPS_PROXY"]
+
+[permissions]
+upcalls = ["capability", "hook", "observe", "control"]
+hook_points = ["before_input"]
+control_namespaces = ["channel-feishu"]
+syscalls = ["storage", "timeline_submit", "timeline_read", "secrets"]
+"#,
+    )?;
+    manifest.validate()?;
+
+    let card = o_machine_cli::cli::ui::render_extension_permissions_card(
+        &manifest,
+        host::theme::ColorMode::Plain,
+    );
+    assert!(card.contains("channel-feishu"));
+    assert!(card.contains("capability,hook,observe,control"));
+    assert!(card.contains("before_input"));
+    assert!(card.contains("timeline_submit"));
+    assert!(card.contains("timeline_read"));
+    assert!(card.contains("storage"));
+    assert!(card.contains("secrets"));
+    assert!(card.contains("HTTPS_PROXY"));
+    Ok(())
+}

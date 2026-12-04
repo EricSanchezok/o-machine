@@ -10,8 +10,9 @@ use host::qr::render_pairing_qr_block;
 use host::theme::{
     is_stdout_tty, muted, render_header, render_kv_table, render_table, success_badge,
 };
-use kernel::gateway::TokenSummary;
-use proto::identity::{IdentityLog, PairingTicketSummary, SignedIdentityProfile};
+use proto::identity::{IdentityLog, SignedIdentityProfile};
+use proto::pairing::PairingTicketSummary;
+use proto::permissions::TokenSummary;
 
 use crate::env::{detect_color_mode, detect_terminal_graphics};
 use crate::store::{MachineProfile, MachinesConfig};

@@ -6,8 +6,8 @@
 
 use clap::{Args, Subcommand, ValueEnum};
 use host::theme::{render_header, success_badge, warning_badge};
-use kernel::store::{BotQuery, BotStatus};
 use proto::BotId;
+use proto::store::{BotQuery, BotStatus};
 use serde_json::json;
 
 use crate::cli::ui::{print_bot_inspect, print_json, render_bots_table_string};
@@ -93,7 +93,8 @@ pub async fn run_bot(target_opts: &TargetOptions, cmd: BotCommand, json_out: boo
         BotCommand::List(args) => {
             let page = target
                 .client
-                .query_bots(&BotQuery {
+                .bots()
+                .query(&BotQuery {
                     status: args.status.map(BotStatus::from),
                     keyword: args.keyword,
                     cursor: None,
@@ -110,7 +111,7 @@ pub async fn run_bot(target_opts: &TargetOptions, cmd: BotCommand, json_out: boo
         }
         BotCommand::Inspect(args) => {
             let bot_id = BotId::new(&args.bot_id)?;
-            let Some(bot) = target.client.get_bot(&bot_id).await? else {
+            let Some(bot) = target.client.bots().get(&bot_id).await? else {
                 return Err(CliError::Gateway(gateway::GatewayError::NotFound(format!(
                     "bot '{bot_id}' not found"
                 ))));
@@ -119,7 +120,8 @@ pub async fn run_bot(target_opts: &TargetOptions, cmd: BotCommand, json_out: boo
                 let timeline = format!("bot:{bot_id}");
                 target
                     .client
-                    .list_events(&timeline, 0, Some(args.events))
+                    .timeline()
+                    .events(&timeline, 0, Some(args.events))
                     .await?
             } else {
                 Vec::new()
@@ -132,7 +134,7 @@ pub async fn run_bot(target_opts: &TargetOptions, cmd: BotCommand, json_out: boo
         }
         BotCommand::Stop(args) => {
             let bot_id = BotId::new(&args.bot_id)?;
-            let stopped = target.client.stop_bot(&bot_id).await?;
+            let stopped = target.client.bots().stop(&bot_id).await?;
             if json_out {
                 print_json(&json!({ "bot_id": bot_id, "stopped": stopped }))?;
             } else {
@@ -152,7 +154,7 @@ pub async fn run_bot(target_opts: &TargetOptions, cmd: BotCommand, json_out: boo
         }
         BotCommand::Close(args) => {
             let bot_id = BotId::new(&args.bot_id)?;
-            let bot = target.client.close_bot(&bot_id).await?;
+            let bot = target.client.bots().close(&bot_id).await?;
             if json_out {
                 print_json(&json!({ "bot": bot }))?;
             } else {

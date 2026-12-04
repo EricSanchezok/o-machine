@@ -12,9 +12,9 @@ use kernel::hook::{
 };
 use kernel::observe::{ObserveBus, ObserveRecv};
 use kernel::runtime::StaticSlot;
-use proto::SourceId;
-use proto::hook::{HookActor, HookInput, HookOutput};
+use proto::hook::{HookInput, HookOutput};
 use proto::observe::{ObserveEvent, ObserveFilter, ObserveTopic};
+use proto::{Actor, SourceId};
 
 struct NoopHook;
 
@@ -137,6 +137,38 @@ fn hook_registry_enforces_validation_deterministic_ordering_and_epoch_teardown()
 }
 
 #[test]
+fn hook_registry_forbids_local_ext_prefix_and_local_remote_collision()
+-> Result<(), Box<dyn std::error::Error>> {
+    let reg = HookRegistry::new();
+    let noop: Arc<dyn Hook> = Arc::new(NoopHook);
+
+    assert!(
+        reg.register(
+            "ext:spoof",
+            HookMeta::new("h1", HookPoint::BeforeInfer),
+            Arc::clone(&noop),
+        )
+        .is_err()
+    );
+    reg.register(
+        "node:box",
+        HookMeta::new("shared", HookPoint::BeforeCapability),
+        Arc::clone(&noop),
+    )?;
+    assert!(
+        reg.register_remote(
+            SourceId::new("node:box")?,
+            1,
+            HookMeta::new("shared", HookPoint::BeforeCapability),
+            Arc::clone(&noop),
+        )
+        .is_err()
+    );
+    assert!(reg.unregister("node:box", "shared"));
+    Ok(())
+}
+
+#[test]
 fn observe_bus_filters_topics_reports_lag_and_never_blocks() {
     let bus = ObserveBus::new(16);
     assert!(!bus.has_subscribers());
@@ -161,7 +193,7 @@ fn observe_bus_filters_topics_reports_lag_and_never_blocks() {
 
     // Matching topic arrives cleanly.
     bus.publish(ObserveEvent::TurnFinished {
-        actor: HookActor::Foreground,
+        actor: Actor::Foreground,
         turn_id: 7,
         aborted: false,
         final_event_id: Some(42),
@@ -177,7 +209,7 @@ fn observe_bus_filters_topics_reports_lag_and_never_blocks() {
     // Overflowing the bounded ring never blocks publisher and surfaces Lagged to slow subscriber.
     for i in 0..32_u64 {
         bus.publish(ObserveEvent::TurnFinished {
-            actor: HookActor::Foreground,
+            actor: Actor::Foreground,
             turn_id: i,
             aborted: false,
             final_event_id: None,

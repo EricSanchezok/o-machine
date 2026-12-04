@@ -45,11 +45,11 @@ Chosen option: **Option 1** — establish a clean, symmetric **`4 Upcalls × 5 S
 3. **`Observe`** (asynchronous out-of-path read-only stream): Cursor-resumable subscription (`ObserveBus` + `EventStore` catch-up) to committed facts (`EventAppended`, `TurnCompleted`, `BotChanged`, `UsageRecorded`) and live `StreamFrame`s. Strictly non-blocking so slow or crashed observers never stall agent turns.
 4. **`Control`** (operator-facing service surface): Isolated `<namespace>.*` RPC surface routed centrally through `Gateway` (`RemoteControlNamespace`), eliminating ad-hoc per-extension HTTP ports.
 
-**Syscalls (Kernel -> Extension permission-gated host services via Control Plane)**:
+**Syscalls (Kernel -> Extension permission-gated host services via Control Plane; declarative `BTreeSet<SyscallScope>` with transparent server-side `ext:<id>:` scoping)**:
 
-1. **`storage`**: Namespace-isolated KV (`ext:<id>:*`) on `StateStore` and content-addressed `BlobStore`.
-2. **`timeline`**: Priority input submission (`timeline.submit`), turn cancellation (`timeline.cancel`), and read-only event/bot queries.
-3. **`prompt`**: Extension-scoped `StaticSlot` updates (`Zone 0C` / `Zone B0D`) preserving prefix KV-caching.
+1. **`storage`**: Transparently scoped KV (`state.*` with relative keys mapped server-side to `ext:<id>:*` and true keyset cursor pagination) plus content-addressed `BlobStore`.
+2. **`timeline_submit` & `timeline_read`**: Fine-grained split between priority input submission / owned-turn cancellation (`timeline.submit` rejecting `Urgent` and `BeforeInput` re-entrancy; `timeline.cancel` scoped strictly to extension-owned turns) and read-only event/bot queries (`event.list`, `bot.*`).
+3. **`prompt`**: Extension-scoped `StaticSlot` updates (`Zone 0C` / `Zone B0D`, transparently scoped to `ext:<id>:*`, with operator writes to `ext:*` slots rejected) preserving prefix KV-caching.
 4. **`inference`**: Controlled invocation of kernel-configured models (defaulting to `utility_model`) routed through `Oracle` with unified failover and `Telemetry` billing.
 5. **`secrets`**: Host-managed `0600` namespace-isolated credential vault (`secret.{get,set,delete,list_keys}`), deterministically wiped on extension removal.
 
@@ -61,9 +61,9 @@ Chosen option: **Option 1** — establish a clean, symmetric **`4 Upcalls × 5 S
 
 ### 3. Minimal `oms` / `om`, Least-Privilege Manifests, and Anti-Rot Evolution
 
-- **`oms` (`ExtensionHost`)**: Sheds compile-time extension dependencies; supervises `<data-dir>/extensions/<id>/` (`extension.toml` manifest declaring required Upcalls & Syscalls, executable/script entry, isolated `0700` data dir) via `process-wrap` process groups, `env_clear()`, crash backoff, and built-in `ext.*` hot install/enable/disable/reload/remove RPCs.
-- **`om` CLI**: Sheds compile-time extension dependencies; provides built-in `om ext { list | inspect | install | remove | enable | disable | reload | call }` (prompting permission confirmation on `install` unless `--yes`) plus `git`/`kubectl`-style external subcommand dispatch (`om <name> ...` -> `~/.o-machine/extensions/om-<name>` or `$PATH`) with active target endpoint/token injection.
-- **`extensions/mcp` Migration**: Refactored into the first standalone hot-pluggable extension (`extension.toml` + `oms-ext-mcp` + `om-mcp`), reusing its existing `rmcp`/OAuth/schema/pinning core while removing compile-time `mcp` dependencies from `apps/server` and `apps/cli`.
+- **`oms` (`ExtensionHost`)**: Sheds compile-time extension dependencies; supervises `<data-dir>/extensions/<id>/` (`extension.toml` manifest with validated kebab-case `ExtensionId`, declarative `upcalls`/`syscalls`/`hook_points`/`control_namespaces` sets, `expected_manifest_sha256` verification, install-time `control_namespaces` conflict rejection, isolated `0700` data dir) via `process-wrap` process groups, sanitized `env_clear()`, non-UTF-8-safe bounded pipe draining (`host::process`), jittered crash backoff, and built-in `ext.*` hot install/enable/disable/reload/remove RPCs.
+- **`om` CLI**: Sheds both compile-time extension dependencies and `kernel` completely; provides built-in `om ext { list | inspect | install | remove | enable | disable | reload | call }` (prompting permission confirmation over all declared `UpcallKind`/`SyscallScope` values on `install` unless `--yes`, binding `expected_manifest_sha256` to the audited manifest) plus `git`/`kubectl`-style external subcommand dispatch (`om <name> ...` -> `~/.o-machine/extensions/om-<name>` or `$PATH`) with active target endpoint/token injection.
+- **Shared `crates/ext-sdk` & `extensions/mcp` (`om-ext-mcp`)**: Shared `ext-sdk` (`daemon` + `cli` orthogonal features) eliminates per-extension runtime/CLI boilerplate; `extensions/mcp` (`om-ext-mcp` shipping `extension.toml` + `oms-ext-mcp` + `om-mcp`) builds on `ext-sdk` and `gateway[client]` with zero direct or transitive `kernel` dependency.
 - **Protocol Evolution**: Handshake capability negotiation starts at `om-ext/0-alpha` during `v0.x` and freezes to `om-ext/1` at `v1.0` after validating `mcp`, `workspace`/`approval`, `memory`, and `scheduler` against the live protocol. Kernel core implements `vLatest` exclusively; any future protocol compatibility adapters stay confined to `crates/gateway` edge layers.
 
 ### Positive Consequences

@@ -9,7 +9,7 @@
 //! cooperative cancellation (`bot.stop` -> `CapabilityCancel` -> `notifications/cancelled`),
 //! anti-rug-pull manifest pinning (`warn` vs `strict`), and headless OAuth 2.1 PKCE relay.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::error::Error;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
@@ -31,7 +31,7 @@ use kernel::oracle::{FinishReason, InferDelta, InferOutcome, InferRequest, Model
 use kernel::store::{BlobStore, BotStatus, Timeline};
 use kernel::telemetry::Usage;
 use kernel::{Kernel, KernelConfig, SystemClock};
-use mcp::{
+use om_ext_mcp::{
     GatewayMcpHostPort, MCP_CONTROL_NAMESPACE, McpAuthBeginRequest, McpAuthCompleteRequest,
     McpControlClient as _, McpEnvSnapshot, McpManager, McpManagerConfig, McpPinPolicy,
     McpPinStatus, McpSecretUpdate, McpServerSpec, McpServerState, McpTransportSpec,
@@ -39,7 +39,7 @@ use mcp::{
 use proto::capability::{CapabilityCall, CapabilityExposure};
 use proto::event::{AssistantTurn, EventKind, Part, Source};
 use proto::wire::{EXTENSION_PROTOCOL_VERSION, ExtensionRegistration};
-use proto::{ExtensionPermissions, SourceId, SyscallAccess, UpcallAccess};
+use proto::{ExtensionId, ExtensionPermissions, SourceId, SyscallScope, UpcallKind};
 use rmcp::ServerHandler;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData,
@@ -56,7 +56,6 @@ use storage::StorageBundle;
 use tempfile::tempdir;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
-use tokio_util::sync::CancellationToken;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -304,27 +303,19 @@ impl ExtensionHarness {
             .gateway()
             .set_memory_token(admin_token, TokenPolicy::full(SourceId::new("cli:e2e")?))?;
 
-        let mcp_source = SourceId::new("ext:mcp")?;
+        let mcp_id = ExtensionId::new("mcp")?;
+        let mcp_source = mcp_id.source_id();
         let mcp_perms = ExtensionPermissions {
-            extension_id: "mcp".to_owned(),
-            upcalls: UpcallAccess {
-                capability: true,
-                control: true,
-                ..UpcallAccess::NONE
-            },
-            syscalls: SyscallAccess {
-                storage: true,
-                secrets: true,
-                ..SyscallAccess::NONE
-            },
-            hook_points: Vec::new(),
-            control_namespaces: vec![MCP_CONTROL_NAMESPACE.to_owned()],
+            extension_id: mcp_id,
+            upcalls: BTreeSet::from([UpcallKind::Capability, UpcallKind::Control]),
+            syscalls: BTreeSet::from([SyscallScope::Storage, SyscallScope::Secrets]),
+            hook_points: BTreeSet::new(),
+            control_namespaces: BTreeSet::from([MCP_CONTROL_NAMESPACE.to_owned()]),
         };
         let ext_token = "tok_ext_mcp_e2e";
-        kernel.gateway().set_memory_token(
-            ext_token,
-            TokenPolicy::extension(mcp_source.clone(), mcp_perms),
-        )?;
+        kernel
+            .gateway()
+            .set_memory_token(ext_token, TokenPolicy::extension(mcp_perms))?;
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
@@ -421,8 +412,8 @@ async fn wait_for_capability(kernel: &Kernel, encoded_name: &str, expected: bool
 
 async fn spawn_http_mcp_server(
     state: MockMcpState,
-) -> Result<(String, CancellationToken), Box<dyn Error>> {
-    let ct = CancellationToken::new();
+) -> Result<(String, CancelToken), Box<dyn Error>> {
+    let ct = CancelToken::new();
     let svc_state = state;
     let service: StreamableHttpService<MockMcpServer, LocalSessionManager> =
         StreamableHttpService::new(
@@ -432,9 +423,7 @@ async fn spawn_http_mcp_server(
                 })
             },
             Arc::new(LocalSessionManager::default()),
-            StreamableHttpServerConfig::default()
-                .with_json_response(true)
-                .with_cancellation_token(ct.child_token()),
+            StreamableHttpServerConfig::default().with_json_response(true),
         );
     let router = Router::new().route_service("/mcp", service);
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -442,7 +431,7 @@ async fn spawn_http_mcp_server(
     let shutdown_ct = ct.clone();
     tokio::spawn(async move {
         let _ = axum::serve(listener, router)
-            .with_graceful_shutdown(async move { shutdown_ct.cancelled_owned().await })
+            .with_graceful_shutdown(async move { shutdown_ct.cancelled().await })
             .await;
     });
     Ok((format!("http://{addr}/mcp"), ct))
@@ -528,6 +517,12 @@ async fn streamable_http_hot_reload_multimodal_progress_cancel_and_pinning() -> 
     assert_eq!(put_res.server.state, McpServerState::Ready);
     assert_eq!(put_res.server.tools_count, 4);
     assert_eq!(put_res.server.pin_status, McpPinStatus::Pinned);
+
+    // Server auto-scoping stores relative `"server:demo"` under `"ext:mcp:server:demo"`.
+    assert!(
+        h.admin.state().get("ext:mcp:server:demo").await?.is_some(),
+        "server must transparently scope MCP state under ext:mcp:server:demo"
+    );
 
     wait_for_capability(&h.kernel, "ext_mcp_demo__mock_echo", true).await;
     assert!(
@@ -745,7 +740,7 @@ async fn headless_oauth21_reactive_401_pkce_relay_and_revoke() -> TestResult {
     let dir = tempdir()?;
     let oauth_state = MockOAuthServerState::default();
     let mcp_state = MockMcpState::default();
-    let ct = CancellationToken::new();
+    let ct = CancelToken::new();
 
     let mcp_service: StreamableHttpService<MockMcpServer, LocalSessionManager> =
         StreamableHttpService::new(
@@ -755,9 +750,7 @@ async fn headless_oauth21_reactive_401_pkce_relay_and_revoke() -> TestResult {
                 })
             },
             Arc::new(LocalSessionManager::default()),
-            StreamableHttpServerConfig::default()
-                .with_json_response(true)
-                .with_cancellation_token(ct.child_token()),
+            StreamableHttpServerConfig::default().with_json_response(true),
         );
 
     let oauth_for_mw = oauth_state.clone();
@@ -819,7 +812,7 @@ async fn headless_oauth21_reactive_401_pkce_relay_and_revoke() -> TestResult {
     let shutdown_ct = ct.clone();
     tokio::spawn(async move {
         let _ = axum::serve(listener, app)
-            .with_graceful_shutdown(async move { shutdown_ct.cancelled_owned().await })
+            .with_graceful_shutdown(async move { shutdown_ct.cancelled().await })
             .await;
     });
 

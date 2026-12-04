@@ -5,12 +5,15 @@
 //! Declarative out-of-process extension manifest (`extension.toml`), validation, and `ext.*`
 //! Control Plane runtime contracts shared across `host`, `gateway`, `oms`, and `om`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::hook::HookPoint;
-use crate::identity::{ExtensionPermissions, SyscallAccess, UpcallAccess, is_valid_extension_id};
+use crate::id::{BlobId, ExtensionId};
+use crate::permissions::{
+    ExtensionPermissions, SyscallScope, UpcallKind, is_valid_control_namespace,
+};
 use crate::wire::EXTENSION_PROTOCOL_VERSION;
 
 /// Canonical manifest filename at the root of every extension bundle (`extension.toml`).
@@ -22,32 +25,62 @@ pub const EXTENSION_MANIFEST_SCHEMA_VERSION: u32 = 1;
 /// Built-in host Control Plane namespace serving extension lifecycle operations (`ext.*`).
 pub const EXT_CONTROL_NAMESPACE: &str = "ext";
 
-/// Maximum length of a Control Plane namespace declared in `extension.toml`.
-const MAX_DECLARED_NAMESPACE_LEN: usize = 30;
-
-/// Reserved kernel and host Control Plane namespaces that extensions may never claim.
-const RESERVED_DECLARED_NAMESPACES: &[&str] = &[
-    "status",
-    "config",
-    "slot",
-    "model",
-    "capability",
-    "hook",
-    "timeline",
-    "inference",
-    "secret",
-    "metrics",
-    "usage",
-    "trace",
-    "blob",
-    "state",
-    "bot",
-    "event",
-    "token",
-    "identity",
-    "pair",
-    "ext",
+/// Exact sensitive host environment variable names that `runtime.pass_env` may never forward.
+const FORBIDDEN_PASS_ENV_EXACT: &[&str] = &[
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "SSH_AUTH_SOCK",
+    "SSH_AGENT_PID",
+    "GPG_AGENT_INFO",
+    "KUBECONFIG",
+    "DOCKER_AUTH_CONFIG",
+    "NPM_TOKEN",
+    "CARGO_REGISTRY_TOKEN",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GITLAB_TOKEN",
+    "HF_TOKEN",
 ];
+
+/// Sensitive host environment variable prefixes that `runtime.pass_env` may never forward.
+const FORBIDDEN_PASS_ENV_PREFIXES: &[&str] = &[
+    "OMACHINE_",
+    "LD_",
+    "DYLD_",
+    "AWS_",
+    "OPENAI_",
+    "ANTHROPIC_",
+    "GEMINI_",
+    "AZURE_",
+    "GCP_",
+    "GOOGLE_CLOUD_",
+];
+
+/// Sensitive host environment variable suffixes that `runtime.pass_env` may never forward.
+const FORBIDDEN_PASS_ENV_SUFFIXES: &[&str] = &[
+    "_API_KEY",
+    "_SECRET",
+    "_SECRET_KEY",
+    "_TOKEN",
+    "_PASSWORD",
+    "_PASSWD",
+    "_PRIVATE_KEY",
+    "_CREDENTIALS",
+    "_CREDENTIAL",
+];
+
+/// Returns `true` when `key` is a forbidden host environment variable that must never be
+/// forwarded to an extension child process via `runtime.pass_env`.
+#[must_use]
+pub fn is_forbidden_pass_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    FORBIDDEN_PASS_ENV_EXACT.contains(&upper.as_str())
+        || FORBIDDEN_PASS_ENV_PREFIXES
+            .iter()
+            .any(|prefix| upper.starts_with(prefix))
+        || FORBIDDEN_PASS_ENV_SUFFIXES
+            .iter()
+            .any(|suffix| upper.ends_with(suffix))
+}
 
 /// Declarative manifest parsed from `extension.toml` describing an out-of-process extension's
 /// identity, executable entrypoints, and strict least-privilege Upcall/Syscall boundaries.
@@ -74,8 +107,8 @@ const fn default_manifest_schema_version() -> u32 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExtensionMetaSection {
-    /// Unique lowercase extension ID (`1..=30` `[a-z0-9_-]`), determining `ext:<id>` isolation.
-    pub id: String,
+    /// Unique lowercase kebab-case extension ID (`1..=30` `[a-z0-9-]`), determining `ext:<id>` isolation.
+    pub id: ExtensionId,
     /// `SemVer` version string (e.g. `"0.1.0"`).
     pub version: String,
     /// Optional human-readable display name.
@@ -105,46 +138,29 @@ pub struct ExtensionRuntimeSection {
     /// Optional relative path inside the bundle to a client-side `om-<id>` companion CLI binary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cli_command: Option<String>,
-    /// Optional explicit host environment variable names forwarded beyond the safe OS baseline.
+    /// Optional explicit non-secret host environment variable names forwarded beyond the safe OS baseline.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pass_env: Vec<String>,
 }
 
-/// `[permissions]` section of `extension.toml`.
+/// Declarative `[permissions]` section of `extension.toml` listing granted Upcalls, Syscalls,
+/// hook points, and Control Plane namespaces as explicit sets (zero bool-bag drift).
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExtensionPermissionsSection {
-    /// Allowed Extension Plane Upcalls, hook points, and Control Plane namespaces.
-    #[serde(default)]
-    pub upcalls: ExtensionUpcallsSection,
-    /// Allowed Control Plane host Syscall families.
-    #[serde(default)]
-    pub syscalls: SyscallAccess,
-}
-
-/// `[permissions.upcalls]` section combining Upcall flags with fine-grained whitelists.
-#[allow(clippy::struct_excessive_bools)]
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ExtensionUpcallsSection {
-    /// Permit registering `CapabilityGroup` tools.
-    #[serde(default)]
-    pub capability: bool,
-    /// Permit registering synchronous hooks on `hook_points`.
-    #[serde(default)]
-    pub hook: bool,
-    /// Permit subscribing to asynchronous read-only `ObserveEvent` streams.
-    #[serde(default)]
-    pub observe: bool,
-    /// Permit registering Control Plane handlers under `control_namespaces`.
-    #[serde(default)]
-    pub control: bool,
-    /// Explicit hook points allowed when `hook == true`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub hook_points: Vec<HookPoint>,
-    /// Explicit non-reserved Control Plane namespaces allowed when `control == true`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub control_namespaces: Vec<String>,
+    /// Granted Extension Plane Upcall slots (`capability`, `hook`, `observe`, `control`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub upcalls: BTreeSet<UpcallKind>,
+    /// Granted host Syscall scopes (`storage`, `timeline_submit`, `timeline_read`, `prompt`, `inference`, `secrets`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub syscalls: BTreeSet<SyscallScope>,
+    /// Explicit hook points allowed when `upcalls` contains `hook`.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub hook_points: BTreeSet<HookPoint>,
+    /// Explicit non-reserved Control Plane namespaces allowed when `upcalls` contains `control`.
+    /// Every declared namespace must equal `extension.id` or begin with `<extension.id>-`.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub control_namespaces: BTreeSet<String>,
 }
 
 impl ExtensionManifest {
@@ -154,12 +170,6 @@ impl ExtensionManifest {
             return Err(format!(
                 "unsupported extension.toml schema_version {} (expected {EXTENSION_MANIFEST_SCHEMA_VERSION})",
                 self.schema_version
-            ));
-        }
-        if !is_valid_extension_id(&self.extension.id) {
-            return Err(format!(
-                "invalid extension.id '{}' (expected 1..=30 lowercase ASCII [a-z0-9_-])",
-                self.extension.id
             ));
         }
         if self.extension.version.trim().is_empty() {
@@ -176,25 +186,19 @@ impl ExtensionManifest {
             validate_bundle_rel_path("runtime.cli_command", cli_cmd)?;
         }
         validate_pass_env(&self.runtime.pass_env)?;
-        validate_upcalls(&self.permissions.upcalls)?;
+        validate_permissions(&self.extension.id, &self.permissions)?;
         Ok(())
     }
 
     /// Converts the manifest's declarative `[permissions]` into the kernel's [`ExtensionPermissions`].
     #[must_use]
     pub fn to_permissions(&self) -> ExtensionPermissions {
-        let up = &self.permissions.upcalls;
         ExtensionPermissions {
             extension_id: self.extension.id.clone(),
-            upcalls: UpcallAccess {
-                capability: up.capability,
-                hook: up.hook,
-                observe: up.observe,
-                control: up.control,
-            },
-            syscalls: self.permissions.syscalls,
-            hook_points: up.hook_points.clone(),
-            control_namespaces: up.control_namespaces.clone(),
+            upcalls: self.permissions.upcalls.clone(),
+            syscalls: self.permissions.syscalls.clone(),
+            hook_points: self.permissions.hook_points.clone(),
+            control_namespaces: self.permissions.control_namespaces.clone(),
         }
     }
 }
@@ -222,13 +226,17 @@ fn validate_bundle_rel_path(field: &str, raw: &str) -> Result<(), String> {
 fn validate_pass_env(vars: &[String]) -> Result<(), String> {
     let mut seen = HashSet::with_capacity(vars.len());
     for key in vars {
-        let valid = !key.is_empty()
+        let valid_chars = !key.is_empty()
             && key.len() <= 128
-            && !key.starts_with("OMACHINE_")
             && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-        if !valid {
+        if !valid_chars {
             return Err(format!(
-                "invalid runtime.pass_env variable '{key}' (must be [A-Za-z0-9_] and never OMACHINE_*)"
+                "invalid runtime.pass_env variable '{key}' (must be 1..=128 ASCII [A-Za-z0-9_])"
+            ));
+        }
+        if is_forbidden_pass_env_key(key) {
+            return Err(format!(
+                "forbidden runtime.pass_env variable '{key}' (host secrets, loader vars, and OMACHINE_* cannot be forwarded)"
             ));
         }
         if !seen.insert(key.as_str()) {
@@ -238,46 +246,70 @@ fn validate_pass_env(vars: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_upcalls(up: &ExtensionUpcallsSection) -> Result<(), String> {
-    if up.hook && up.hook_points.is_empty() {
+fn validate_permissions(
+    ext_id: &ExtensionId,
+    perms: &ExtensionPermissionsSection,
+) -> Result<(), String> {
+    let has_hook = perms.upcalls.contains(&UpcallKind::Hook);
+    if has_hook && perms.hook_points.is_empty() {
         return Err(
-            "permissions.upcalls.hook = true requires at least one entry in hook_points".to_owned(),
-        );
-    }
-    if !up.hook && !up.hook_points.is_empty() {
-        return Err("permissions.upcalls.hook_points must be empty when hook = false".to_owned());
-    }
-    if up.control && up.control_namespaces.is_empty() {
-        return Err(
-            "permissions.upcalls.control = true requires at least one entry in control_namespaces"
+            "permissions.upcalls containing 'hook' requires at least one entry in hook_points"
                 .to_owned(),
         );
     }
-    if !up.control && !up.control_namespaces.is_empty() {
+    if !has_hook && !perms.hook_points.is_empty() {
         return Err(
-            "permissions.upcalls.control_namespaces must be empty when control = false".to_owned(),
+            "permissions.hook_points must be empty unless 'hook' is listed in upcalls".to_owned(),
         );
     }
-    let mut seen_ns = HashSet::with_capacity(up.control_namespaces.len());
-    for ns in &up.control_namespaces {
-        let valid = !ns.is_empty()
-            && ns.len() <= MAX_DECLARED_NAMESPACE_LEN
-            && ns
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
-            && !RESERVED_DECLARED_NAMESPACES.contains(&ns.as_str());
-        if !valid {
+    let has_control = perms.upcalls.contains(&UpcallKind::Control);
+    if has_control && perms.control_namespaces.is_empty() {
+        return Err(
+            "permissions.upcalls containing 'control' requires at least one entry in control_namespaces"
+                .to_owned(),
+        );
+    }
+    if !has_control && !perms.control_namespaces.is_empty() {
+        return Err(
+            "permissions.control_namespaces must be empty unless 'control' is listed in upcalls"
+                .to_owned(),
+        );
+    }
+    let prefix = format!("{ext_id}-");
+    for ns in &perms.control_namespaces {
+        if !is_valid_control_namespace(ns) {
             return Err(format!(
-                "invalid or reserved control namespace '{ns}' in permissions.upcalls.control_namespaces"
+                "invalid or reserved control namespace '{ns}' in permissions.control_namespaces"
             ));
         }
-        if !seen_ns.insert(ns.as_str()) {
+        if ns != ext_id.as_str() && !ns.starts_with(&prefix) {
             return Err(format!(
-                "duplicate control namespace '{ns}' in permissions.upcalls.control_namespaces"
+                "control namespace '{ns}' must equal extension.id '{ext_id}' or start with '{prefix}'"
             ));
         }
     }
     Ok(())
+}
+
+/// Request payload for Control Plane `"ext.install"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionInstallRequest {
+    /// Content-addressed blob ID of the uploaded `.tar.gz` bundle archive.
+    pub blob_id: BlobId,
+    /// Optional operator-audited SHA-256 hex digest of `extension.toml` verified against the
+    /// extracted manifest before activation (defeats CLI-vs-server TOCTOU tampering).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_manifest_sha256: Option<String>,
+    /// Whether to start the extension immediately after installation (defaults to `true`).
+    #[serde(default = "default_true")]
+    pub enable: bool,
+    /// Whether replacing an already-installed extension with the same `id` is permitted.
+    #[serde(default)]
+    pub replace: bool,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 /// Live lifecycle status of an installed host-supervised extension.
@@ -318,8 +350,8 @@ impl ExtensionRuntimeState {
 /// Concise operational summary returned by Control Plane `"ext.list"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtensionSummary {
-    /// Canonical extension identifier (`1..=30` `[a-z0-9_-]`).
-    pub id: String,
+    /// Canonical kebab-case extension identifier (`1..=30` `[a-z0-9-]`).
+    pub id: ExtensionId,
     /// Manifest `SemVer` version string.
     pub version: String,
     /// Optional human-readable display name.
@@ -373,7 +405,7 @@ pub struct ExtensionInstallResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtensionRemoveResult {
     /// Target extension identifier.
-    pub id: String,
+    pub id: ExtensionId,
     /// `true` when an installed extension existed and was removed.
     pub removed: bool,
     /// Number of `StateStore` keys purged under `ext:<id>:*`.

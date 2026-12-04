@@ -112,3 +112,40 @@ async fn fs_secret_store_rejects_invalid_namespace_and_loose_permissions() -> Te
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn fs_secret_store_clear_namespace_unlinks_corrupt_and_mispermissioned_files() -> TestResult {
+    let tmp = TempDir::new("clear-corrupt")?;
+    let root = tmp.0.join("secrets");
+    let store = FsSecretStore::open(&root)?;
+
+    // Corrupt JSON must never block extension uninstall.
+    let corrupt_file = root.join("mcp.json");
+    fs::write(&corrupt_file, "{not valid json")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&corrupt_file, fs::Permissions::from_mode(0o600))?;
+    }
+    assert_eq!(store.clear_namespace("mcp").await?, 0);
+    assert!(!corrupt_file.exists());
+
+    // Loose permissions (0644) must also be unlinked cleanly on uninstall.
+    store.set("demo", "api_key", "secret".to_owned()).await?;
+    let loose_file = root.join("demo.json");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&loose_file, fs::Permissions::from_mode(0o644))?;
+        assert!(store.get("demo", "api_key").await.is_err());
+    }
+    let _ = store.clear_namespace("demo").await?;
+    assert!(!loose_file.exists());
+    // Subsequent re-install works cleanly on the vacated namespace.
+    store.set("demo", "api_key", "fresh".to_owned()).await?;
+    assert_eq!(
+        store.get("demo", "api_key").await?.as_deref(),
+        Some("fresh")
+    );
+    Ok(())
+}

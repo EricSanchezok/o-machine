@@ -291,7 +291,7 @@ async fn cli_closed_loop_pairing_ask_blob_and_control_plane_against_live_server(
 
     // 3. Verify server-side TokenStore persisted `label`, then mint both an open peer ticket and a pinned ticket.
     let target = ConnectionTarget::resolve(&target_opts)?;
-    let tokens = target.client.list_tokens().await?;
+    let tokens = target.client.tokens().list().await?;
     assert!(tokens.iter().any(|t| {
         t.persisted
             && t.policy.source_id == profile.source_id
@@ -300,21 +300,24 @@ async fn cli_closed_loop_pairing_ask_blob_and_control_plane_against_live_server(
 
     let open_ticket = target
         .client
-        .create_pairing_ticket(&gateway::CreatePairingRequest::full_peer())
+        .pairing()
+        .create(&gateway::CreatePairingRequest::full_peer())
         .await?;
     assert!(open_ticket.summary.source_id.is_none());
     target
         .client
-        .revoke_pairing_ticket(&open_ticket.summary.ticket_id)
+        .pairing()
+        .revoke(&open_ticket.summary.ticket_id)
         .await?;
 
     let created = target
         .client
-        .create_pairing_ticket(&gateway::CreatePairingRequest::data_only(Some(
+        .pairing()
+        .create(&gateway::CreatePairingRequest::data_only(Some(
             proto::SourceId::new("phone:eric")?,
         )))
         .await?;
-    assert_eq!(target.client.list_pairing_tickets().await?.len(), 1);
+    assert_eq!(target.client.pairing().list().await?.len(), 1);
     dispatch(Cli::try_parse_from([
         "om",
         "--cli-dir",
@@ -324,7 +327,7 @@ async fn cli_closed_loop_pairing_ask_blob_and_control_plane_against_live_server(
         &created.summary.ticket_id,
     ])?)
     .await?;
-    assert!(target.client.list_pairing_tickets().await?.is_empty());
+    assert!(target.client.pairing().list().await?.is_empty());
 
     // 4. Execute multimodal `ask` with real local `--attach` file -> receives explicit Foreground reply.
     let ask_outcome = execute_ask(
@@ -347,7 +350,8 @@ async fn cli_closed_loop_pairing_ask_blob_and_control_plane_against_live_server(
     let channel_timeline = format!("channel:{}", target.source_id);
     let events = target
         .client
-        .list_events(&channel_timeline, 0, Some(20))
+        .timeline()
+        .events(&channel_timeline, 0, Some(20))
         .await?;
     assert!(events.len() >= 2);
     let uploaded_blob_id = events
@@ -400,12 +404,16 @@ async fn cli_closed_loop_pairing_ask_blob_and_control_plane_against_live_server(
     assert_eq!(fs::read(&download_out)?, sample_bytes);
 
     // 6. Verify usage recorded our scripted inference calls cleanly.
-    let usage = target.client.usage_summary(None, None, None).await?;
+    let usage = target
+        .client
+        .telemetry()
+        .usage_summary(None, None, None)
+        .await?;
     assert!(usage.calls >= 2);
     assert!(usage.input_tokens >= 84);
 
     // 7. Verify fresh minimal `oms` starts with zero built-in extensions.
-    assert!(target.client.list_extensions().await?.is_empty());
+    assert!(target.client.extensions().list().await?.is_empty());
 
     daemon.shutdown().await?;
     Ok(())

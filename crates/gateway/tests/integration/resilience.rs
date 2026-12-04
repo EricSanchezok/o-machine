@@ -195,7 +195,12 @@ async fn resilient_extension_client_re_registers_after_server_restart() -> TestR
         })
     ));
 
-    // Restart GatewayServer on same port -> extension automatically reconnects and re-registers!
+    // Restart GatewayServer on same port -> queue a stale epoch-1 result while offline and verify
+    // H7 drains stale outbound frames before serving epoch 2!
+    rig.stop_server().await?;
+    node.sender()
+        .send_capability_result("stale-epoch-1-call", vec![Part::text("STALE")], false)
+        .await?;
     rig.restart_server().await?;
 
     loop {
@@ -232,17 +237,16 @@ async fn resilient_extension_client_re_registers_after_server_restart() -> TestR
         let Some(evt) = timeout_op("edge invoke", node.recv()).await? else {
             return Err("node closed before invoke".into());
         };
-        if let ExtensionEvent::Inbound(ExtensionServerFrame::CapabilityInvoke {
-            call_id,
-            name,
-            ..
+        if let ExtensionEvent::Frame(ExtensionServerFrame::CapabilityInvoke {
+            call_id, name, ..
         }) = evt
         {
             assert_eq!(name, "ping_edge");
             break call_id;
         }
     };
-    node.send_capability_result(&invoke_call_id, vec![Part::text("pong-edge")], false)
+    node.sender()
+        .send_capability_result(&invoke_call_id, vec![Part::text("pong-edge")], false)
         .await?;
 
     loop {
@@ -330,7 +334,8 @@ async fn token_revocation_disconnects_active_sessions_with_policy_close_and_halt
     // Mint a dedicated persisted peer token so we can revoke it while both Data and Capability
     // resilient sessions are live.
     let ticket = admin
-        .create_pairing_ticket(&gateway::CreatePairingRequest::full_peer())
+        .pairing()
+        .create(&gateway::CreatePairingRequest::full_peer())
         .await?;
     let paired = gateway::OMachineClient::pair_from_uri(
         &ticket.uri,
@@ -376,7 +381,7 @@ async fn token_revocation_disconnects_active_sessions_with_policy_close_and_halt
     ));
 
     // Revoke the active token via Control Plane.
-    assert!(admin.revoke_token(&paired.token_id).await?);
+    assert!(admin.tokens().revoke(&paired.token_id).await?);
 
     // Both resilient loops MUST immediately see non-retryable disconnect (`will_retry: false`) and stop.
     let mut data_halted = false;

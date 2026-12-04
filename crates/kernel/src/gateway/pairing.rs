@@ -8,7 +8,7 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
-use proto::identity::{
+use proto::pairing::{
     PAIRING_TICKET_VERSION, PairingRedeemRequest, PairingRedeemResponse, PairingTicket,
     PairingTicketSummary,
 };

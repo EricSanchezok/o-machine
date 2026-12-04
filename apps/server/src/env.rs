@@ -23,10 +23,11 @@ pub use host::env::{
 use host::env::{
     env_status_snapshot_from as host_env_status_snapshot_from, resolve_home_subdir_from,
 };
-use host::extension::SAFE_CHILD_BASELINE_ENV_KEYS;
+use host::extension::{OMACHINE_ENV_PREFIX, SAFE_CHILD_BASELINE_ENV_KEYS};
 use host::fs::verify_secret_file_permissions;
-use host::theme::{ColorMode, is_stdout_tty};
+use host::theme::{ColorMode, detect_color_mode_from};
 use oracle::ModelCatalog;
+use proto::extension::is_forbidden_pass_env_key;
 use zeroize::Zeroize as _;
 
 use crate::config::schema::{
@@ -202,7 +203,7 @@ pub fn is_no_color_set() -> bool {
 /// Auto-detects [`ColorMode`] from `stdout` TTY state and the process `NO_COLOR` flag.
 #[must_use]
 pub fn detect_color_mode() -> ColorMode {
-    ColorMode::resolve(is_stdout_tty(), is_no_color_set())
+    detect_color_mode_from(is_no_color_set())
 }
 
 /// Detects inline terminal graphics capability for crisp 1:1 QR rendering.
@@ -496,8 +497,10 @@ impl SecretEnvOverlay {
 
 /// Sanitized environment snapshot injected into [`crate::extensions::ExtensionHost`].
 ///
-/// Contains strictly allowlisted safe OS baseline variables plus a non-`OMACHINE_*` ambient lookup
-/// table exclusively for manifest-declared `runtime.pass_env` entries; NEVER reads `secrets.env`.
+/// Contains strictly allowlisted safe OS baseline variables plus a filtered ambient lookup table
+/// exclusively for manifest-declared `runtime.pass_env` entries; NEVER reads `secrets.env` and
+/// strips all `OMACHINE_*`, dynamic linker (`LD_*`/`DYLD_*`), and high-risk credential variables
+/// at capture time, zeroizing all values on drop.
 #[derive(Clone, Default)]
 pub struct ExtensionHostEnv {
     baseline: BTreeMap<String, String>,
@@ -506,14 +509,21 @@ pub struct ExtensionHostEnv {
 
 impl ExtensionHostEnv {
     /// Constructs an [`ExtensionHostEnv`] from explicit baseline and pass-through maps (testable).
+    ///
+    /// Forbidden keys (`OMACHINE_*`, `LD_*`/`DYLD_*`, `*_API_KEY`, `*_SECRET*`, `*_TOKEN`, `AWS_*`,
+    /// etc.) are stripped immediately so they are never retained in memory.
     #[must_use]
     pub fn new(
         baseline: BTreeMap<String, String>,
         pass_env_pool: BTreeMap<String, String>,
     ) -> Self {
+        let filtered_pool = pass_env_pool
+            .into_iter()
+            .filter(|(k, _)| !k.starts_with(OMACHINE_ENV_PREFIX) && !is_forbidden_pass_env_key(k))
+            .collect();
         Self {
             baseline,
-            pass_env_pool,
+            pass_env_pool: filtered_pool,
         }
     }
 
@@ -522,13 +532,25 @@ impl ExtensionHostEnv {
     pub fn env_for_extension(&self, pass_env: &[String]) -> BTreeMap<String, String> {
         let mut out = self.baseline.clone();
         for key in pass_env {
-            if !key.starts_with("OMACHINE_")
+            if !key.starts_with(OMACHINE_ENV_PREFIX)
+                && !is_forbidden_pass_env_key(key)
                 && let Some(val) = self.pass_env_pool.get(key)
             {
                 out.insert(key.clone(), val.clone());
             }
         }
         out
+    }
+}
+
+impl Drop for ExtensionHostEnv {
+    fn drop(&mut self) {
+        for val in self.baseline.values_mut() {
+            val.zeroize();
+        }
+        for val in self.pass_env_pool.values_mut() {
+            val.zeroize();
+        }
     }
 }
 
@@ -546,20 +568,29 @@ impl fmt::Debug for ExtensionHostEnv {
 
 /// Captures a sanitized [`ExtensionHostEnv`] strictly inside `apps/server/src/env.rs`.
 ///
-/// Explicitly never reads `<data-dir>/secrets.env` and excludes all `OMACHINE_*` variables.
+/// Explicitly never reads `<data-dir>/secrets.env` and excludes all `OMACHINE_*`, dynamic linker,
+/// and sensitive credential environment variables at collection time.
 #[must_use]
 pub fn build_extension_host_env() -> ExtensionHostEnv {
+    build_extension_host_env_from(std::env::vars())
+}
+
+/// Pure testable builder for [`ExtensionHostEnv`] from an explicit `(key, value)` iterator.
+#[must_use]
+pub fn build_extension_host_env_from<I>(vars: I) -> ExtensionHostEnv
+where
+    I: IntoIterator<Item = (String, String)>,
+{
     let mut baseline = BTreeMap::new();
-    for key in SAFE_CHILD_BASELINE_ENV_KEYS {
-        if let Some(val) = process_var(key) {
-            baseline.insert((*key).to_owned(), val);
-        }
-    }
     let mut pass_env_pool = BTreeMap::new();
-    for (k, v) in std::env::vars() {
-        if !k.starts_with("OMACHINE_") {
-            pass_env_pool.insert(k, v);
+    for (k, v) in vars {
+        if k.starts_with(OMACHINE_ENV_PREFIX) || is_forbidden_pass_env_key(&k) {
+            continue;
         }
+        if SAFE_CHILD_BASELINE_ENV_KEYS.contains(&k.as_str()) {
+            baseline.insert(k.clone(), v.clone());
+        }
+        pass_env_pool.insert(k, v);
     }
     ExtensionHostEnv::new(baseline, pass_env_pool)
 }

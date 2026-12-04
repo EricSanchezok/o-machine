@@ -4,9 +4,10 @@
 
 //! Unit and golden contract tests for [`MachineId`], [`IdentityProfilePatch`], and [`PairingTicket`].
 
-use proto::identity::{
-    CreatePairingRequest, FieldPatch, IdentityProfilePatch, PAIRING_TICKET_VERSION,
-    PAIRING_URI_PREFIX, PairingRedeemRequest, PairingTicket, PairingUriError,
+use proto::identity::{FieldPatch, IdentityProfilePatch};
+use proto::pairing::{
+    CreatePairingRequest, PAIRING_TICKET_VERSION, PAIRING_URI_PREFIX, PairingRedeemRequest,
+    PairingTicket, PairingUriError,
 };
 use proto::{IdError, MACHINE_ID_PREFIX, MachineId, PlaneAccess};
 use serde_json::json;

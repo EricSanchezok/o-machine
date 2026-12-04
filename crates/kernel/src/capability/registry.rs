@@ -117,14 +117,7 @@ pub struct CapabilityGroupMeta {
     pub instructions: Option<String>,
 }
 
-/// Sorted `(group, claim)` pair rendered into Foreground's `Zone 0B` system prompt.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GroupClaim {
-    /// Registered group name.
-    pub group: String,
-    /// One-sentence capability summary.
-    pub claim: String,
-}
+pub use proto::capability::GroupClaim;
 
 /// Sorted `(group, instructions)` pair rendered into a Bot's `Zone B0C` system prompt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

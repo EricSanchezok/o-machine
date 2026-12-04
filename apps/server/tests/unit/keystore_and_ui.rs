@@ -19,7 +19,8 @@ use o_machine_server::{
     StorageSection, TerminalGraphics, WORKSPACE_DIR_NAME, detect_terminal_graphics_from,
 };
 use proto::MachineId;
-use proto::identity::{FieldPatch, IdentityProfilePatch, PAIRING_TICKET_VERSION, PairingTicket};
+use proto::identity::{FieldPatch, IdentityProfilePatch};
+use proto::pairing::{PAIRING_TICKET_VERSION, PairingTicket};
 
 use crate::TestResult;
 
@@ -279,4 +280,42 @@ fn execute_init_creates_partitioned_layout_and_starter_config() -> TestResult {
         ))
     );
     Ok(())
+}
+
+#[test]
+fn extension_host_env_strips_sensitive_credentials_and_linker_vars() {
+    let host_env = o_machine_server::env::build_extension_host_env_from([
+        ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+        ("OPENAI_API_KEY".to_owned(), "sk-secret".to_owned()),
+        ("AWS_SECRET_ACCESS_KEY".to_owned(), "aws-secret".to_owned()),
+        ("LD_PRELOAD".to_owned(), "/tmp/evil.so".to_owned()),
+        (
+            "DYLD_INSERT_LIBRARIES".to_owned(),
+            "/tmp/evil.dylib".to_owned(),
+        ),
+        ("OMACHINE_TOKEN".to_owned(), "om_tok_host".to_owned()),
+        ("CUSTOM_SAFE_FLAG".to_owned(), "enabled".to_owned()),
+    ]);
+
+    let child_env = host_env.env_for_extension(&[
+        "OPENAI_API_KEY".to_owned(),
+        "AWS_SECRET_ACCESS_KEY".to_owned(),
+        "LD_PRELOAD".to_owned(),
+        "DYLD_INSERT_LIBRARIES".to_owned(),
+        "OMACHINE_TOKEN".to_owned(),
+        "CUSTOM_SAFE_FLAG".to_owned(),
+    ]);
+    assert_eq!(
+        child_env.get("PATH").map(String::as_str),
+        Some("/usr/bin:/bin")
+    );
+    assert_eq!(
+        child_env.get("CUSTOM_SAFE_FLAG").map(String::as_str),
+        Some("enabled")
+    );
+    assert!(!child_env.contains_key("OPENAI_API_KEY"));
+    assert!(!child_env.contains_key("AWS_SECRET_ACCESS_KEY"));
+    assert!(!child_env.contains_key("LD_PRELOAD"));
+    assert!(!child_env.contains_key("DYLD_INSERT_LIBRARIES"));
+    assert!(!child_env.contains_key("OMACHINE_TOKEN"));
 }

@@ -680,7 +680,7 @@ async fn state_store_scan_all_recovers_over_1024_keys_and_pairing_purges_and_blo
     use std::time::Duration;
 
     use kernel::gateway::PairingPolicy;
-    use proto::identity::PairingRedeemRequest;
+    use proto::pairing::PairingRedeemRequest;
 
     let h = TestHarness::new();
     h.kernel
@@ -766,7 +766,8 @@ async fn state_store_scan_all_recovers_over_1024_keys_and_pairing_purges_and_blo
 #[tokio::test]
 async fn runtime_config_patch_persists_non_slot_fields_and_rejects_invalid_budget() -> TestResult {
     use kernel::capability::RunBudget;
-    use kernel::runtime::{ModelOverridePatch, RuntimeConfigPatch};
+    use kernel::runtime::RuntimeConfigPatch;
+    use proto::identity::FieldPatch;
 
     let clock = Arc::new(ManualClock::new(1_700_000_000_000));
     let shared_state = Arc::new(TestStateStore::default());
@@ -796,7 +797,7 @@ async fn runtime_config_patch_persists_non_slot_fields_and_rejects_invalid_budge
     let k1 = make_kernel();
     k1.update_runtime_config(&RuntimeConfigPatch {
         default_model: Some("custom/main-v2".to_owned()),
-        bot_model: ModelOverridePatch::Set("custom/bot-v2".to_owned()),
+        bot_model: FieldPatch::Set("custom/bot-v2".to_owned()),
         stuck_warn_threshold: Some(6),
         bot_roster_size: Some(96),
         ..RuntimeConfigPatch::default()
@@ -890,7 +891,17 @@ async fn control_namespace_routes_enforces_reserved_and_drops_cleanly() -> TestR
     .await?;
 
     for bad in [
-        "bot", "token", "config", "status", "identity", "pair", "ext", "", "BadCap", "a.b",
+        "bot",
+        "token",
+        "config",
+        "status",
+        "identity",
+        "pair",
+        "ext",
+        "",
+        "BadCap",
+        "a.b",
+        "custom_ext",
     ] {
         assert!(!is_valid_control_namespace(bad), "'{bad}' must be rejected");
         let handler = Arc::new(EchoControlNamespace {
@@ -906,21 +917,21 @@ async fn control_namespace_routes_enforces_reserved_and_drops_cleanly() -> TestR
     let gw_weak = Arc::downgrade(gw);
     let caps_weak = Arc::downgrade(h.kernel.capabilities());
     let ext_dyn: Arc<dyn ControlNamespace> = ext;
-    gw.register_control_namespace("custom_ext", Arc::clone(&ext_dyn))?;
+    gw.register_control_namespace("custom-ext", Arc::clone(&ext_dyn))?;
     assert!(
-        gw.register_control_namespace("custom_ext", ext_dyn)
+        gw.register_control_namespace("custom-ext", ext_dyn)
             .is_err()
     );
 
     let unauth = gw
-        .handle_control(data_only_token, ctrl_req("custom_ext.ping", json!({})))
+        .handle_control(data_only_token, ctrl_req("custom-ext.ping", json!({})))
         .await;
     assert!(!unauth.ok && unauth.payload["code"] == "unauthorized");
 
     let resp = gw
         .handle_control(
             ctrl_token,
-            ctrl_req("custom_ext.auth.begin", json!({ "server": "notion" })),
+            ctrl_req("custom-ext.auth.begin", json!({ "server": "notion" })),
         )
         .await;
     assert!(resp.ok, "unexpected failure: {}", resp.payload);
@@ -928,19 +939,19 @@ async fn control_namespace_routes_enforces_reserved_and_drops_cleanly() -> TestR
     assert_eq!(resp.payload["echo"]["server"], "notion");
 
     let bad_action = gw
-        .handle_control(ctrl_token, ctrl_req("custom_ext.nope", json!({})))
+        .handle_control(ctrl_token, ctrl_req("custom-ext.nope", json!({})))
         .await;
     assert!(!bad_action.ok && bad_action.payload["code"] == "invalid_argument");
 
-    assert!(gw.unregister_control_namespace("custom_ext"));
-    assert!(!gw.unregister_control_namespace("custom_ext"));
+    assert!(gw.unregister_control_namespace("custom-ext"));
+    assert!(!gw.unregister_control_namespace("custom-ext"));
     assert!(
         ext_weak.upgrade().is_none(),
         "handler must drop on unregister"
     );
 
     let after = gw
-        .handle_control(ctrl_token, ctrl_req("custom_ext.ping", json!({})))
+        .handle_control(ctrl_token, ctrl_req("custom-ext.ping", json!({})))
         .await;
     assert!(!after.ok && after.payload["code"] == "invalid_argument");
 

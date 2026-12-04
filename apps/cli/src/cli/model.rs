@@ -27,7 +27,7 @@ pub async fn run_model(
     let target = ConnectionTarget::resolve(target_opts)?;
     match cmd {
         ModelCommand::List => {
-            let models = target.client.list_models().await?;
+            let models = target.client.runtime().models().await?;
             if json_out {
                 print_json(&json!({ "models": models }))?;
             } else {

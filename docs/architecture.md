@@ -20,21 +20,22 @@ The repository is organized into four orthogonal top-level zones (`crates/`, `ex
 ```text
 o-machine/
 ├── crates/                 # Pure Rust core libraries and feature-gated backend adapters
-│   ├── proto/              # Zero-dependency serializable contracts (id, capability, event, hook, identity, wire, observe, compat)
+│   ├── proto/              # Zero-dependency serializable contracts (id, permissions, identity[/verify], pairing, actor, cancel, capability, event, hook, observe, extension, telemetry, oracle, store, runtime, control, wire, compat)
 │   ├── kernel/             # Pure microkernel (store/telemetry/oracle <- hook/observe <- capability <- runtime <- bot <- gateway <- foreground)
 │   ├── storage/            # Persistence backends gated by Cargo features (in_memory/, sqlite/, fs/, postgres/, s3/)
 │   ├── oracle/             # Multi-vendor LLM routing, SSE streaming assembly, and deterministic failover
-│   ├── gateway/            # Three-plane HTTP/WS server, typed OMachineClient SDK, and extensible WireCodec
-│   └── host/               # Leaf shared host-OS primitives for Rust executables (0600 atomic fs, theme, 1:1 QR, env descriptors)
-├── extensions/             # First-party pluggable extensions and standard capability packs
+│   ├── gateway/            # Three-plane HTTP/WS server (`server` feature), zero-kernel typed domain-API OMachineClient SDK (`client` feature), and extensible WireCodec
+│   ├── host/               # Feature-split leaf host-OS primitives (default: fs/env/ext constants; optional `tui`, `migrate`, `bundle`, `process`)
+│   └── ext-sdk/            # Orthogonal out-of-process extension SDK (`daemon` for `oms-ext-*`, `cli` for `om-*`, zero `kernel` dep)
+├── extensions/             # First-party pluggable extensions (Cargo package naming `om-ext-<id>`) and standard capability packs
 │   ├── memory/             # Hook + Observe extensions (long-term recall, knowledge extraction)
 │   ├── scheduler/          # Persistent cron & reminder component (schedule capabilities + StateStore)
-│   ├── mcp/                # First-party hot-pluggable MCP 2025-11-25/2026 adapter extension (`extension.toml` + `oms-ext-mcp` + `om-mcp`, zero compile-time coupling to `oms`/`om`)
+│   ├── mcp/                # First-party hot-pluggable MCP 2025-11-25/2026 adapter extension (package `om-ext-mcp`, `extension.toml` + `oms-ext-mcp` + `om-mcp`, zero compile-time coupling to `oms`/`om`/`kernel`)
 │   ├── channels/           # Messaging channel bridges (Feishu, Telegram, webhooks, etc.)
 │   └── device/             # Standard device node capabilities (shell, fs, screen, CUA)
 ├── apps/                   # Shippable multi-platform executables and client surfaces (multi-language)
 │   ├── server/             # Cloud authoritative minimal headless daemon (binary `oms`, package `o-machine-server`, `~/.o-machine-server`, `0600` keystore + `FsSecretStore`, `ExtensionHost`, default `sqlite_fs` durability + `oms.lock`, startup peer QR pairing)
-│   ├── cli/                # Cross-platform minimal terminal client & operator console (binary `om`, package `o-machine-cli`, `~/.o-machine`, streaming REPL, ask, `om ext` lifecycle + `om-<name>` external subcommand dispatch, `0600` token store)
+│   ├── cli/                # Cross-platform minimal zero-kernel terminal client & operator console (binary `om`, package `o-machine-cli`, `~/.o-machine`, streaming REPL, ask, `om ext` lifecycle + `om-<name>` external subcommand dispatch, `0600` token store)
 │   ├── node/               # Cross-platform lightweight device node daemon (binary `omn`, outbound Extension Plane)
 │   ├── voice/              # Full-duplex realtime voice bridge (e.g. LiveKit / Pipecat)
 │   └── web · desktop · mobile  # Multi-platform visual & companion surfaces
@@ -78,7 +79,7 @@ flowchart LR
 - **`Capability` & `CapabilityGroupMeta` (`kernel::capability`)**: Universal execution seam for local plugins, MCP `2025-11-25`/`2026` servers, and remote device nodes under Stage-1 `CapabilityExposure` (`Foreground | Bot | Both`).
 - **`Hook` & `HookRegistry` (`kernel::hook`)**: Hot-pluggable synchronous boundary interception across the four immutable topological crossings (`BeforeInput`, `BeforeInfer`, `BeforeCapability`, `AfterCapability`) with deterministic `(priority, owner, hook_id)` ordering, `FailOpen`/`FailClosed` policy, `Heartbeat` approval support, and `Zone 3A` byte quotas alongside static `StaticSlot` (`Zone 0C` / `Zone B0D`) in `kernel::runtime`.
 - **`ObserveBus` & `ObserveSubscription` (`kernel::observe`)**: Asynchronous, non-blocking post-commit event and live stream observation (`EventAppended`, `TurnFinished`, `BotStatusChanged`, `UsageRecorded`, `Stream`) with topic/channel filtering and durable `EventStore` cursor catch-up.
-- **`ControlNamespace` & `ExtensionPermissions` (`kernel::gateway`)**: Reserved-safe `<namespace>.*` Control Plane RPC extension seam (`register_control_namespace` / `register_remote_control_namespace`) plus centralized least-privilege Syscall routing (`storage`, `timeline`, `prompt`, `inference`, `secrets`).
+- **`ControlNamespace` & `ExtensionPermissions` (`kernel::gateway`)**: Reserved-safe `<namespace>.*` Control Plane RPC extension seam (`register_control_namespace` / `register_remote_control_namespace`) plus centralized least-privilege Syscall routing (`storage`, `timeline_submit`, `timeline_read`, `prompt`, `inference`, `secrets`) with transparent server-side `ext:<id>:` scoping across `state.*`, `slot.*`, and `secret.*`.
 - **`Oracle` (`kernel::oracle`)**: Pluggable multi-vendor LLM routing, streaming protocol adaptation, and multimodal fallback seam (`default_model` for Foreground inference & compaction + optional `bot_model` for Bot execution & compaction + optional `utility_model` for Bot `status_note` distillation and extension `inference.generate` Syscalls).
 - **`EventStore` / `BotStore` / `StateStore` / `BlobStore` / `SecretStore` / `Telemetry` / `Clock` (`kernel::store`, `kernel::telemetry`, `kernel::Clock`)**: Pluggable persistence, isolated host secret vault, dual-tier observability, and monotonic wall-clock boundaries.
 - **`WireCodec` (`gateway::codec`)**: Symmetric transport framing seam (`JsonCodec`, `GzipJsonCodec`, and future custom compression or AEAD encryption) shared by `GatewayServer` and `OMachineClient` without altering `proto` or `kernel`.
@@ -88,7 +89,7 @@ flowchart LR
 - New behavior goes on documented extension points; a decision record is required when a core-flow change chooses among meaningful alternatives.
 - Explicit > implicit at boundaries: defaulting is an explicit step in the owning implementation, never a hidden fallback.
 - Registrations are effects: every contribution goes through the owning registry and cleans up leases and registrations deterministically on teardown.
-- Cross-boundary identifiers (`SourceId`, `BlobId`, `BotId`, `MachineId`) and timeline selectors (`Timeline<'_>`) carry explicit domain types at module seams.
+- Cross-boundary identifiers (`SourceId`, `BlobId`, `BotId`, `MachineId`, `ExtensionId`) and timeline selectors (`Timeline<'_>`) carry explicit domain types at module seams.
 - Public crate surfaces expose only canonical domain contracts (`pub(crate)` by default for internal mechanisms) and follow the workspace naming and upstream-downstream sync rules in [docs/development.md](development.md#naming-and-contract-alignment).
 
 ## Change procedure

@@ -8,8 +8,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::actor::Actor;
 use crate::event::{Part, Priority, Source};
-use crate::id::BotId;
 use crate::{Map, Value};
 
 /// Maximum ASCII length of a [`HookMeta::hook_id`] identifier.
@@ -140,27 +140,6 @@ pub fn is_valid_hook_id(id: &str) -> bool {
         })
 }
 
-/// Serializable agent identity supplied to boundary hooks and post-commit observers.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "tier", rename_all = "snake_case")]
-pub enum HookActor {
-    /// Singleton Foreground consciousness.
-    Foreground,
-    /// Persistent specialist `Bot`.
-    Bot {
-        /// Persistent `Bot` identifier.
-        id: BotId,
-        /// Human-readable `Bot` handle.
-        name: String,
-        /// One-sentence `Bot` responsibility (empty when omitted in call-only contexts).
-        #[serde(default, skip_serializing_if = "String::is_empty")]
-        role: String,
-        /// Current peer-to-peer `talk` relay hop depth.
-        #[serde(default)]
-        hop: u8,
-    },
-}
-
 /// Payload delivered to [`HookPoint::BeforeInput`] hooks prior to tape ingestion.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BeforeInputPayload {
@@ -203,7 +182,7 @@ pub enum BeforeInputVerdict {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BeforeInferPayload {
     /// Agent tier assembling context.
-    pub actor: HookActor,
+    pub actor: Actor,
     /// Primary model identifier serving this turn.
     pub model_id: String,
     /// Incoming user parts triggering this turn.
@@ -226,7 +205,7 @@ pub struct BeforeInferOutput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BeforeCapabilityPayload {
     /// Unforgeable calling agent identity.
-    pub actor: HookActor,
+    pub actor: Actor,
     /// Unique `call_id` correlating this invocation with its 1:1 `CapabilityResult`.
     pub call_id: String,
     /// Encoded capability name (`"send"`, `"spawn"`, `"<group>__<tool>"`, etc.).
@@ -265,7 +244,7 @@ pub enum BeforeCapabilityVerdict {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AfterCapabilityPayload {
     /// Unforgeable calling agent identity.
-    pub actor: HookActor,
+    pub actor: Actor,
     /// Unique `call_id` of the completed invocation.
     pub call_id: String,
     /// Encoded capability name.

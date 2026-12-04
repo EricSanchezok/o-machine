@@ -7,8 +7,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::actor::Actor;
 use crate::event::{Event, EventStream};
-use crate::hook::HookActor;
 use crate::id::BotId;
 use crate::wire::StreamFrame;
 
@@ -75,13 +75,14 @@ impl ObserveFilter {
         if !self.topics.is_empty() && !self.topics.contains(&event.topic()) {
             return false;
         }
-        if let Some(prefix) = &self.channel_prefix
-            && let ObserveEvent::EventAppended { event: tape_event } = event
-        {
-            return matches!(
-                &tape_event.stream,
-                EventStream::Channel(src) if src.as_str().starts_with(prefix.as_str())
-            );
+        if let Some(prefix) = &self.channel_prefix {
+            return match event {
+                ObserveEvent::EventAppended { event: tape_event } => matches!(
+                    &tape_event.stream,
+                    EventStream::Channel(src) if src.as_str().starts_with(prefix.as_str())
+                ),
+                _ => false,
+            };
         }
         true
     }
@@ -99,7 +100,7 @@ pub enum ObserveEvent {
     /// Foreground or specialist `Bot` turn completed or aborted.
     TurnFinished {
         /// Agent that finished the turn.
-        actor: HookActor,
+        actor: Actor,
         /// Monotonic turn identifier (`0` for non-numbered Bot turns).
         turn_id: u64,
         /// `true` when terminated via cancellation/stop/shutdown rather than natural completion.

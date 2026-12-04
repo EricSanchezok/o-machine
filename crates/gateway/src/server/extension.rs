@@ -83,13 +83,15 @@ async fn serve_extension_socket(
         mpsc::unbounded_channel::<Option<ObserveSubscription>>();
     let forward_task = tokio::spawn(run_outbound_forwarder(
         server_rx,
-        initial_observe,
-        observe_ctrl_rx,
-        out_tx.clone(),
-        session.revoked_token().clone(),
-        state.shutdown.clone(),
-        codec,
-        max_frame,
+        OutboundForwardCtx {
+            observe_sub: initial_observe,
+            observe_ctrl_rx,
+            forward_tx: out_tx.clone(),
+            session_revoked: session.revoked_token().clone(),
+            shutdown: state.shutdown.clone(),
+            codec,
+            max_frame,
+        },
     ));
 
     let loop_cfg = WsLoopConfig {
@@ -145,48 +147,52 @@ async fn serve_extension_socket(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_outbound_forwarder(
-    mut server_rx: mpsc::Receiver<ExtensionServerFrame>,
-    mut observe_sub: Option<ObserveSubscription>,
-    mut observe_ctrl_rx: mpsc::UnboundedReceiver<Option<ObserveSubscription>>,
+struct OutboundForwardCtx {
+    observe_sub: Option<ObserveSubscription>,
+    observe_ctrl_rx: mpsc::UnboundedReceiver<Option<ObserveSubscription>>,
     forward_tx: mpsc::Sender<OutboundWs>,
     session_revoked: kernel::CancelToken,
     shutdown: kernel::CancelToken,
     codec: CodecKind,
     max_frame: usize,
+}
+
+async fn run_outbound_forwarder(
+    mut server_rx: mpsc::Receiver<ExtensionServerFrame>,
+    mut ctx: OutboundForwardCtx,
 ) {
     loop {
         tokio::select! {
             biased;
-            () = session_revoked.cancelled() => {
-                let _ = forward_tx
+            () = ctx.session_revoked.cancelled() => {
+                let _ = ctx
+                    .forward_tx
                     .send(OutboundWs::Close(1008, "session revoked or superseded".to_owned()))
                     .await;
                 break;
             }
-            () = shutdown.cancelled() => break,
-            Some(next_sub) = observe_ctrl_rx.recv() => {
-                observe_sub = next_sub;
+            () = ctx.shutdown.cancelled() => break,
+            Some(next_sub) = ctx.observe_ctrl_rx.recv() => {
+                ctx.observe_sub = next_sub;
             }
             maybe_cmd = server_rx.recv() => {
                 let Some(cmd) = maybe_cmd else {
                     break;
                 };
-                if !encode_and_forward(&cmd, &forward_tx, codec, max_frame).await {
+                if !encode_and_forward(&cmd, &ctx.forward_tx, ctx.codec, ctx.max_frame).await {
                     break;
                 }
             }
-            obs = recv_optional_observe(&mut observe_sub) => {
+            obs = recv_optional_observe(&mut ctx.observe_sub) => {
                 let frame = match obs {
                     ObserveRecv::Event(event) => ExtensionServerFrame::ObserveEvent { event },
                     ObserveRecv::Lagged { skipped } => ExtensionServerFrame::ObserveLagged { skipped },
                     ObserveRecv::Closed => {
-                        observe_sub = None;
+                        ctx.observe_sub = None;
                         continue;
                     }
                 };
-                if !encode_and_forward(&frame, &forward_tx, codec, max_frame).await {
+                if !encode_and_forward(&frame, &ctx.forward_tx, ctx.codec, ctx.max_frame).await {
                     break;
                 }
             }

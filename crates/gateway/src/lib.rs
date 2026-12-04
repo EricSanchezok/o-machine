@@ -25,17 +25,22 @@ pub mod client;
 
 pub use codec::{CodecKind, GzipJsonCodec, JsonCodec, WireCodec, WirePayload};
 pub use error::{GatewayError, Result};
-pub use kernel::CancelToken;
+
+#[cfg(any(feature = "server", feature = "client"))]
+pub use proto::cancel::CancelToken;
 
 #[cfg(feature = "server")]
 pub use server::{GatewayServer, ServerConfig};
 
 #[cfg(feature = "client")]
 pub use client::{
-    BlobSweepReport, BlobUploadReceipt, CapabilitySnapshot, ClientConfig, CreatePairingRequest,
-    CreatedPairingTicket, DataConnection, DataEvent, ExtensionCallContext, ExtensionClient,
-    ExtensionConnection, ExtensionEvent, ExtensionHandler, ExtensionHandlerError, ExtensionSender,
-    HealthStatus, InferenceGenerateRequest, InferenceGenerateResult, OMachineClient, PairOptions,
-    PairedClient, ReconnectPolicy, ResilientDataConnection, ResilientExtensionConnection,
-    StateEntry, StatusSnapshot, TimelineSubmitReceipt, TimelineSubmitRequest,
+    BlobSweepReport, BlobUploadReceipt, BlobsApi, BotsApi, CapabilitySnapshot, ClientConfig,
+    ConfigApi, CreatePairingRequest, CreatedPairingTicket, DataConnection, DataEvent,
+    ExtensionCallContext, ExtensionClient, ExtensionClientConfig, ExtensionConnection,
+    ExtensionEvent, ExtensionHandler, ExtensionHandlerError, ExtensionSender, ExtensionsApi,
+    HealthStatus, IdentityApi, InferenceApi, InferenceGenerateRequest, InferenceGenerateResult,
+    OMachineClient, PairOptions, PairedClient, PairingApi, ReconnectPolicy,
+    ResilientDataConnection, ResilientExtensionConnection, RuntimeApi, SecretsApi, SlotsApi,
+    StateApi, StateEntry, StateScanPage, StatusSnapshot, TelemetryApi, TimelineApi,
+    TimelineSubmitReceipt, TimelineSubmitRequest, TokensApi,
 };

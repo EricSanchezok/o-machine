@@ -7,7 +7,8 @@
 
 use clap::{Args, Subcommand};
 use host::theme::{render_env_table, render_header, success_badge};
-use kernel::runtime::{ModelOverridePatch, RuntimeConfigPatch};
+use proto::identity::FieldPatch;
+use proto::runtime::RuntimeConfigPatch;
 use serde_json::json;
 
 use crate::cli::ui::{print_json, print_runtime_config_card};
@@ -64,7 +65,7 @@ pub async fn run_config(
     match cmd {
         ConfigCommand::Show => {
             let target = ConnectionTarget::resolve(target_opts)?;
-            let cfg = target.client.get_config().await?;
+            let cfg = target.client.config().get().await?;
             if json_out {
                 print_json(&cfg)?;
             } else {
@@ -74,7 +75,7 @@ pub async fn run_config(
         ConfigCommand::Patch(args) => {
             let patch = build_config_patch(&args)?;
             let target = ConnectionTarget::resolve(target_opts)?;
-            let updated = target.client.patch_config(&patch).await?;
+            let updated = target.client.config().patch(&patch).await?;
             if json_out {
                 print_json(&updated)?;
             } else {
@@ -120,23 +121,23 @@ pub async fn run_config(
 
 fn build_config_patch(args: &ConfigPatchArgs) -> Result<RuntimeConfigPatch> {
     let bot_model = if args.clear_bot_model {
-        ModelOverridePatch::Clear
+        FieldPatch::Clear
     } else if let Some(model) = &args.bot_model {
-        ModelOverridePatch::Set(model.clone())
+        FieldPatch::Set(model.clone())
     } else {
-        ModelOverridePatch::Unchanged
+        FieldPatch::Unchanged
     };
     let utility_model = if args.clear_utility_model {
-        ModelOverridePatch::Clear
+        FieldPatch::Clear
     } else if let Some(model) = &args.utility_model {
-        ModelOverridePatch::Set(model.clone())
+        FieldPatch::Set(model.clone())
     } else {
-        ModelOverridePatch::Unchanged
+        FieldPatch::Unchanged
     };
 
     let any_set = args.default_model.is_some()
-        || !matches!(bot_model, ModelOverridePatch::Unchanged)
-        || !matches!(utility_model, ModelOverridePatch::Unchanged)
+        || !matches!(bot_model, FieldPatch::Unchanged)
+        || !matches!(utility_model, FieldPatch::Unchanged)
         || args.capability_idle_timeout_ms.is_some()
         || args.foreground_compaction_watermark_pct.is_some()
         || args.bot_compaction_watermark_pct.is_some();

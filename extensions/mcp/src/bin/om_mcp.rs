@@ -6,13 +6,22 @@
 
 use std::process::ExitCode;
 
-use host::theme::error_badge;
-use mcp::env::detect_color_mode;
+use clap::Parser as _;
+use ext_sdk::cli::print_cli_error;
+use om_ext_mcp::cli::{McpCli, dispatch};
+use om_ext_mcp::env::{detect_color_mode, is_json_env_set};
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    if let Err(err) = mcp::cli::run().await {
-        eprintln!("{}", error_badge(&err.to_string(), detect_color_mode()));
+    let cli = McpCli::parse();
+    let json_mode = cli.target.is_json(is_json_env_set());
+    if let Err(err) = dispatch(cli).await {
+        print_cli_error(
+            json_mode,
+            "mcp_error",
+            &err.to_string(),
+            detect_color_mode(),
+        );
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS

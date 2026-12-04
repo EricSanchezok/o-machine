@@ -9,9 +9,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
+use proto::Actor;
 use proto::capability::CapabilityCall;
 use proto::event::{Event, EventKind, Part};
-use proto::hook::HookActor;
 use proto::observe::ObserveEvent;
 use proto::wire::StreamFrame;
 
@@ -124,7 +124,13 @@ impl ForegroundDriver {
 
         let turn_id = self.turn_seq.fetch_add(1, Ordering::Relaxed);
         let turn_abort = self.shutdown.child();
-        let _foreground_abort_guard = self.gateway.register_foreground_turn(turn_abort.clone());
+        let trigger_sources: Vec<Option<proto::SourceId>> = initial_envelopes
+            .iter()
+            .map(|env| env.source.as_ref().map(|s| s.id.clone()))
+            .collect();
+        let _foreground_abort_guard = self
+            .gateway
+            .register_foreground_turn(turn_abort.clone(), trigger_sources);
 
         let cfg = self.live_config.snapshot();
         match self
@@ -139,7 +145,7 @@ impl ForegroundDriver {
                     },
                 );
                 self.observe.publish(ObserveEvent::TurnFinished {
-                    actor: HookActor::Foreground,
+                    actor: Actor::Foreground,
                     turn_id,
                     aborted: false,
                     final_event_id: Some(final_event.id),
@@ -157,7 +163,7 @@ impl ForegroundDriver {
                     },
                 );
                 self.observe.publish(ObserveEvent::TurnFinished {
-                    actor: HookActor::Foreground,
+                    actor: Actor::Foreground,
                     turn_id,
                     aborted: true,
                     final_event_id,
@@ -168,7 +174,7 @@ impl ForegroundDriver {
                 self.gateway
                     .broadcast_stream(turn_id, &StreamFrame::End { event_id: None });
                 self.observe.publish(ObserveEvent::TurnFinished {
-                    actor: HookActor::Foreground,
+                    actor: Actor::Foreground,
                     turn_id,
                     aborted: true,
                     final_event_id: None,

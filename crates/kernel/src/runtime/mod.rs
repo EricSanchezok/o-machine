@@ -13,9 +13,9 @@ mod turn;
 pub use align::{
     align_context_items, select_bot_cut, select_foreground_cut, trim_context_for_overflow,
 };
-pub use config::{ModelOverridePatch, RuntimeConfigPatch, RuntimeConfigView};
 pub use inbox::{Envelope, PriorityInbox};
-pub use slot::StaticSlot;
+pub use proto::identity::FieldPatch;
+pub use proto::runtime::{RuntimeConfigPatch, RuntimeConfigView, StaticSlot};
 
 pub(crate) use align::{
     archive_transcript_budget, archived_summary_event, exceeds_compaction_watermark,

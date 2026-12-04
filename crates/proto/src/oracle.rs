@@ -1,0 +1,126 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Pure serializable model metadata, finish reasons, and `inference.generate` Syscall contracts.
+
+use serde::{Deserialize, Serialize};
+
+use crate::event::{AssistantTurn, Part};
+use crate::telemetry::Usage;
+use crate::{Map, Value};
+
+/// Capabilities and window budgets of a concrete model endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelSpec {
+    /// Concrete model identifier (e.g. `"claude-sonnet-4-5"`, `"gemini-2.5-pro"`).
+    pub id: String,
+    /// Vendor identifier (e.g. `"anthropic"`, `"google"`, `"openai"`).
+    pub vendor: String,
+    /// Supported multimodal MIME patterns (e.g. `"image/png"`, `"audio/*"`).
+    pub supported_mimes: Vec<String>,
+    /// Maximum combined input + output context window in tokens.
+    pub max_context_tokens: usize,
+    /// Maximum output tokens the model can emit in a single turn.
+    pub max_output_tokens: usize,
+}
+
+impl ModelSpec {
+    /// Conservative fallback specification used when an `Oracle` does not publish metadata
+    /// for a configured model route/ID.
+    #[must_use]
+    pub fn fallback(model_id: impl Into<String>) -> Self {
+        Self {
+            id: model_id.into(),
+            vendor: "unknown".to_owned(),
+            supported_mimes: vec!["text/*".to_owned()],
+            max_context_tokens: 128_000,
+            max_output_tokens: 8_192,
+        }
+    }
+
+    /// Checks whether `mime` (stripping optional `; charset=...` parameters) matches any pattern
+    /// in [`ModelSpec::supported_mimes`] (`"*/*"`, `"type/*"`, or exact `"type/subtype"`).
+    #[must_use]
+    pub fn supports_mime(&self, mime: &str) -> bool {
+        let essence = mime.split(';').next().unwrap_or("").trim();
+        let Some((media_type, subtype)) = essence.split_once('/') else {
+            return false;
+        };
+        let media_type = media_type.trim();
+        let subtype = subtype.trim();
+        if media_type.is_empty() || subtype.is_empty() {
+            return false;
+        }
+
+        self.supported_mimes.iter().any(|pattern| {
+            let pat = pattern.split(';').next().unwrap_or("").trim();
+            if pat == "*/*" {
+                return true;
+            }
+            let Some((pat_type, pat_sub)) = pat.split_once('/') else {
+                return false;
+            };
+            pat_type.trim().eq_ignore_ascii_case(media_type)
+                && (pat_sub.trim() == "*" || pat_sub.trim().eq_ignore_ascii_case(subtype))
+        })
+    }
+}
+
+/// Normalized termination reason of a single `Oracle::infer` generation step.
+// Source: Anthropic Messages `stop_reason` & OpenTelemetry GenAI `finish_reasons` —
+// https://docs.anthropic.com/en/api/handling-stop-reasons
+// Derived: explicit `MaxTokens` vs `ToolCalls` distinction prevents executing truncated tool-call JSON.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FinishReason {
+    /// Natural completion (`"end_turn"` / `"stop"` / `STOP`).
+    #[default]
+    Stop,
+    /// Model paused generation to invoke one or more capabilities (`"tool_use"` / `"tool_calls"`).
+    ToolCalls,
+    /// Generation hit `max_tokens` / `max_output_tokens` ceiling (`"max_tokens"` / `"length"`).
+    MaxTokens,
+    /// Generation halted by safety or policy filters (`"refusal"` / `"content_filter"` / `SAFETY`).
+    ContentFilter,
+    /// Generation preempted cooperatively via cancellation.
+    Cancelled,
+}
+
+/// Request payload for Syscall `"inference.generate"`.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InferenceGenerateRequest {
+    /// Optional model override (defaults to kernel `utility_model` / `default_model`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Optional system instructions parts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub system: Vec<Part>,
+    /// Non-empty user prompt parts.
+    pub parts: Vec<Part>,
+    /// Optional sampling temperature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+    /// Optional completion token cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+    /// Optional reasoning effort hint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    /// Optional provider-specific extra parameters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra: Option<Map<String, Value>>,
+}
+
+/// Outcome returned by Syscall `"inference.generate"`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InferenceGenerateResult {
+    /// Concatenated visible text generated by the model.
+    pub text: String,
+    /// Complete structured assistant turn.
+    pub turn: AssistantTurn,
+    /// Metered token & USD usage record.
+    pub usage: Usage,
+    /// Provider finish reason.
+    pub finish_reason: FinishReason,
+}

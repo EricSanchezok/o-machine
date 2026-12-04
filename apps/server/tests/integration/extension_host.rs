@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use gateway::{ClientConfig, OMachineClient, PairOptions};
-use host::extension::pack_extension_bundle_tar_gz;
+use host::extension::{pack_extension_bundle_tar_gz, read_manifest_with_sha256_from_tar_gz};
 use kernel::CancelToken;
 use kernel::oracle::{FinishReason, InferDelta, InferOutcome, InferRequest, ModelSpec, Oracle};
 use kernel::store::BlobStore;
@@ -24,6 +24,7 @@ use o_machine_server::{
 };
 use proto::capability::{CapabilityExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy};
 use proto::event::{AssistantTurn, BlobData, Part, Source};
+use proto::extension::ExtensionInstallRequest;
 use proto::wire::{EXTENSION_PROTOCOL_VERSION, ExtensionRegistration};
 use proto::{ExtensionRuntimeState, SourceId, Value};
 use serde_json::json;
@@ -95,30 +96,36 @@ impl Oracle for DummyOracle {
     }
 }
 
-fn build_probe_bundle(bundle_dir: &Path) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+fn build_test_bundle(
+    bundle_dir: &Path,
+    id: &str,
+    control_namespaces: &[&str],
+) -> Result<(Vec<u8>, String), Box<dyn std::error::Error>> {
     fs::create_dir_all(bundle_dir.join("bin"))?;
-    let manifest = r#"
+    let ns_list = control_namespaces
+        .iter()
+        .map(|ns| format!("\"{ns}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let manifest = format!(
+        r#"
 schema_version = 1
 
 [extension]
-id = "probe"
+id = "{id}"
 version = "0.1.0"
-name = "Probe Extension"
+name = "Test Extension {id}"
 protocol = "om-ext/0-alpha"
 
 [runtime]
 command = "bin/run-probe"
 
-[permissions.upcalls]
-capability = true
-control = true
-control_namespaces = ["probe"]
-
-[permissions.syscalls]
-storage = true
-prompt = true
-secrets = true
-"#;
+[permissions]
+upcalls = ["capability", "control"]
+control_namespaces = [{ns_list}]
+syscalls = ["storage", "prompt", "secrets"]
+"#
+    );
     fs::write(bundle_dir.join("extension.toml"), manifest)?;
 
     let script = concat!(
@@ -139,7 +146,8 @@ secrets = true
         fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o700))?;
     }
     let (_, archive) = pack_extension_bundle_tar_gz(bundle_dir)?;
-    Ok(archive)
+    let (_, manifest_sha256) = read_manifest_with_sha256_from_tar_gz(&archive)?;
+    Ok((archive, manifest_sha256))
 }
 
 async fn wait_for_file(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
@@ -193,20 +201,8 @@ async fn extension_host_enforces_sandbox_ephemeral_tokens_and_deterministic_wipe
     .await?;
     let admin = paired.client;
 
-    // Upload and hot-install probe extension without restarting oms.
-    let bundle_dir = tmp.0.join("probe-bundle");
-    let archive = build_probe_bundle(&bundle_dir)?;
-    let blob = admin
-        .upload_blob(BlobData::new(
-            "application/gzip",
-            Some("probe.tar.gz".to_owned()),
-            archive,
-        ))
-        .await?;
-    let installed = admin.install_extension(&blob.id, true, false).await?;
-    assert_eq!(installed.extension.id, "probe");
-    assert!(!installed.replaced);
-    assert!(installed.extension.pid.is_some());
+    // Upload and hot-install probe extension without restarting oms, plus verify C1 & namespace guards.
+    verify_install_guards_and_install(&admin, &tmp.0, &daemon).await?;
 
     let ext_data_dir = daemon.layout().extensions_dir().join("probe/data");
     let env_dump = wait_for_file(&ext_data_dir.join("env.txt")).await?;
@@ -233,6 +229,88 @@ async fn extension_host_enforces_sandbox_ephemeral_tokens_and_deterministic_wipe
     assert!(
         weak_gateway.upgrade().is_none(),
         "Gateway leaked after ServerDaemon shutdown"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn verify_install_guards_and_install(
+    admin: &OMachineClient,
+    scratch_root: &Path,
+    daemon: &ServerDaemon,
+) -> TestResult {
+    let bundle_dir = scratch_root.join("probe-bundle");
+    let (archive, manifest_sha256) =
+        build_test_bundle(&bundle_dir, "probe", &["probe", "probe-shared"])?;
+    let blob = admin
+        .blobs()
+        .upload(BlobData::new(
+            "application/gzip",
+            Some("probe.tar.gz".to_owned()),
+            archive,
+        ))
+        .await?;
+
+    // C1 regression: mismatched expected_manifest_sha256 must be rejected before installation.
+    let mismatch = admin
+        .extensions()
+        .install(&ExtensionInstallRequest {
+            blob_id: blob.id.clone(),
+            expected_manifest_sha256: Some("0".repeat(64)),
+            enable: true,
+            replace: false,
+        })
+        .await;
+    assert!(
+        mismatch.is_err(),
+        "ext.install must reject mismatched expected_manifest_sha256"
+    );
+    assert!(!daemon.layout().extensions_dir().join("probe").exists());
+
+    let installed = admin
+        .extensions()
+        .install(&ExtensionInstallRequest {
+            blob_id: blob.id,
+            expected_manifest_sha256: Some(manifest_sha256),
+            enable: true,
+            replace: false,
+        })
+        .await?;
+    assert_eq!(installed.extension.id.as_str(), "probe");
+    assert!(!installed.replaced);
+    assert!(installed.extension.pid.is_some());
+
+    // Cross-extension control_namespaces conflict must be rejected at install time.
+    let conflict_dir = scratch_root.join("conflict-bundle");
+    let (conflict_archive, conflict_sha) =
+        build_test_bundle(&conflict_dir, "probe-shared", &["probe-shared"])?;
+    let conflict_blob = admin
+        .blobs()
+        .upload(BlobData::new(
+            "application/gzip",
+            Some("probe-shared.tar.gz".to_owned()),
+            conflict_archive,
+        ))
+        .await?;
+    let conflict_res = admin
+        .extensions()
+        .install(&ExtensionInstallRequest {
+            blob_id: conflict_blob.id,
+            expected_manifest_sha256: Some(conflict_sha),
+            enable: true,
+            replace: false,
+        })
+        .await;
+    assert!(
+        conflict_res.is_err(),
+        "ext.install must reject cross-extension control_namespaces conflict"
+    );
+    assert!(
+        !daemon
+            .layout()
+            .extensions_dir()
+            .join("probe-shared")
+            .exists()
     );
     Ok(())
 }
@@ -267,7 +345,7 @@ async fn verify_ephemeral_token_scope_and_connection(
         control_namespaces: vec!["probe".to_owned()],
     };
     let conn = ext_client.connect_extension(reg).await?;
-    let detail = admin.get_extension("probe").await?;
+    let detail = admin.extensions().get("probe").await?;
     assert_eq!(detail.summary.state, ExtensionRuntimeState::Running);
     assert!(detail.summary.connected);
     assert_eq!(detail.summary.epoch, Some(1));
@@ -278,24 +356,59 @@ async fn verify_ephemeral_token_scope_and_connection(
             .any(|l| l.contains("probe-booted"))
     );
 
-    // Allowed Syscalls: state (ext:probe:*), prompt slot (ext:probe:*), secrets (namespace "probe").
+    // Allowed Syscalls with transparent server-side scoping (relative keys/slots -> `ext:probe:*`).
     ext_client
-        .state_set("ext:probe:cfg", Value::String("v1".to_owned()))
+        .state()
+        .set("cfg", Value::String("v1".to_owned()))
         .await?;
+    assert_eq!(
+        ext_client.state().get("cfg").await?,
+        Some(Value::String("v1".to_owned()))
+    );
+    assert_eq!(
+        admin.state().get("ext:probe:cfg").await?,
+        Some(Value::String("v1".to_owned()))
+    );
+    ext_client.slots().put("prompt", "hello from probe").await?;
+    assert!(
+        admin
+            .slots()
+            .list()
+            .await?
+            .iter()
+            .any(|slot| slot.slot_id == "ext:probe:prompt" && slot.content == "hello from probe")
+    );
     ext_client
-        .put_slot("ext:probe:prompt", "hello from probe")
-        .await?;
-    ext_client
-        .secret_set(Some("probe"), "api_key", "s3cr3t")
+        .secrets()
+        .set(Some("probe"), "api_key", "s3cr3t")
         .await?;
     assert!(daemon.layout().secrets_dir().join("probe.json").is_file());
 
-    // Forbidden Syscalls: host ext.*, cross-namespace state, cross-namespace secrets, inference.
-    assert!(ext_client.list_extensions().await.is_err());
-    assert!(ext_client.state_get("ext:other:cfg").await.is_err());
+    // Isolation & forbidden syscalls: host ext.*, cross-namespace state/secrets, operator ext:* slots.
+    admin
+        .state()
+        .set("ext:other:cfg", Value::String("isolated".to_owned()))
+        .await?;
+    assert_eq!(ext_client.state().get("ext:other:cfg").await?, None);
     assert!(
         ext_client
-            .secret_get(Some("other"), "api_key")
+            .state()
+            .set(" bad", Value::String("x".to_owned()))
+            .await
+            .is_err()
+    );
+    assert!(
+        admin
+            .slots()
+            .put("ext:probe:prompt", "operator cannot overwrite ext slot")
+            .await
+            .is_err()
+    );
+    assert!(ext_client.extensions().list().await.is_err());
+    assert!(
+        ext_client
+            .secrets()
+            .get(Some("other"), "api_key")
             .await
             .is_err()
     );
@@ -312,31 +425,31 @@ async fn verify_lifecycle_and_wipe(
     daemon: &ServerDaemon,
 ) -> TestResult {
     // Disable stops the process and IMMEDIATELY revokes the first ephemeral token.
-    let disabled = admin.disable_extension("probe").await?;
+    let disabled = admin.extensions().disable("probe").await?;
     assert_eq!(disabled.state, ExtensionRuntimeState::Disabled);
     assert!(!disabled.enabled);
 
     let stale_client = OMachineClient::new(ClientConfig::new(ext_endpoint, first_token))?;
     assert!(
-        stale_client.state_get("ext:probe:cfg").await.is_err(),
+        stale_client.state().get("cfg").await.is_err(),
         "revoked ephemeral token must be rejected immediately"
     );
 
     // Enable restarts with a new PID; reload rotates PID again.
-    let enabled = admin.enable_extension("probe").await?;
+    let enabled = admin.extensions().enable("probe").await?;
     assert!(enabled.enabled);
     assert!(enabled.pid.is_some());
-    let reloaded = admin.reload_extension("probe").await?;
+    let reloaded = admin.extensions().reload("probe").await?;
     assert!(reloaded.pid.is_some());
 
     // Remove wipes bundle dir, ext:probe:* state, ext:probe:* slots, and secrets/probe.json.
-    let removed = admin.remove_extension("probe").await?;
+    let removed = admin.extensions().remove("probe").await?;
     assert!(removed.removed);
     assert_eq!(removed.wiped_state_keys, 1);
     assert_eq!(removed.wiped_slots, 1);
     assert_eq!(removed.wiped_secrets, 1);
     assert!(!daemon.layout().extensions_dir().join("probe").exists());
     assert!(!daemon.layout().secrets_dir().join("probe.json").exists());
-    assert!(admin.list_extensions().await?.is_empty());
+    assert!(admin.extensions().list().await?.is_empty());
     Ok(())
 }

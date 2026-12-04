@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
+use proto::Actor;
 use proto::event::{Event, EventKind, Part, Priority, Source};
-use proto::hook::HookActor;
 use proto::observe::ObserveEvent;
 use proto::{BotId, SourceId};
 use serde_json::json;
@@ -867,10 +867,10 @@ impl BotPool {
         final_event_id: Option<u64>,
     ) {
         self.observe.publish_with(|| ObserveEvent::TurnFinished {
-            actor: HookActor::Bot {
+            actor: Actor::Bot {
                 id: record.id.clone(),
                 name: record.name.clone(),
-                role: record.role.clone(),
+                role: Some(record.role.clone()),
                 hop: 0,
             },
             turn_id: 0,

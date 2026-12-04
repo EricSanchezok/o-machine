@@ -3,8 +3,10 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Copy-on-write, hot-pluggable [`HookRegistry`] supporting deterministic `(priority, owner, id)`
-//! execution ordering and epoch-safe remote session teardown.
+//! execution ordering, point-indexed snapshot lookup (`BTreeMap<HookPoint, Arc<[RegisteredHook]>>`),
+//! and epoch-safe remote session teardown.
 
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, RwLock};
 
 use proto::SourceId;
@@ -40,10 +42,7 @@ pub(crate) struct RegisteredHook {
 #[derive(Default)]
 struct HookRegistryState {
     entries: Vec<RegisteredHook>,
-    before_input: Arc<[RegisteredHook]>,
-    before_infer: Arc<[RegisteredHook]>,
-    before_capability: Arc<[RegisteredHook]>,
-    after_capability: Arc<[RegisteredHook]>,
+    by_point: BTreeMap<HookPoint, Arc<[RegisteredHook]>>,
 }
 
 impl HookRegistryState {
@@ -55,20 +54,17 @@ impl HookRegistryState {
                 .then_with(|| a.owner.label().cmp(b.owner.label()))
                 .then_with(|| a.meta.hook_id.cmp(&b.meta.hook_id))
         });
-        self.before_input = self.collect_point(HookPoint::BeforeInput);
-        self.before_infer = self.collect_point(HookPoint::BeforeInfer);
-        self.before_capability = self.collect_point(HookPoint::BeforeCapability);
-        self.after_capability = self.collect_point(HookPoint::AfterCapability);
-    }
-
-    fn collect_point(&self, point: HookPoint) -> Arc<[RegisteredHook]> {
-        let filtered: Vec<RegisteredHook> = self
-            .entries
-            .iter()
-            .filter(|e| e.meta.point == point)
-            .cloned()
+        let mut grouped: BTreeMap<HookPoint, Vec<RegisteredHook>> = BTreeMap::new();
+        for entry in &self.entries {
+            grouped
+                .entry(entry.meta.point)
+                .or_default()
+                .push(entry.clone());
+        }
+        self.by_point = grouped
+            .into_iter()
+            .map(|(point, items)| (point, Arc::from(items)))
             .collect();
-        Arc::from(filtered)
     }
 }
 
@@ -76,6 +72,7 @@ impl HookRegistryState {
 #[derive(Default)]
 pub struct HookRegistry {
     state: RwLock<HookRegistryState>,
+    empty_snapshot: Arc<[RegisteredHook]>,
 }
 
 impl std::fmt::Debug for HookRegistry {
@@ -88,7 +85,7 @@ impl std::fmt::Debug for HookRegistry {
             .len();
         f.debug_struct("HookRegistry")
             .field("hooks", &count)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -99,7 +96,10 @@ impl HookRegistry {
         Self::default()
     }
 
-    /// Registers an in-process local hook under `owner_id` (e.g. an extension or host module).
+    /// Registers an in-process local hook under `owner_id` (e.g. a host or built-in module).
+    ///
+    /// Local `owner_id` values may never use the reserved `"ext:"` prefix owned by out-of-process
+    /// extensions, preventing local/remote owner collisions.
     pub fn register(
         &self,
         owner_id: impl Into<String>,
@@ -111,6 +111,11 @@ impl HookRegistry {
             return Err(KernelError::InvalidArgument(
                 "hook owner_id must not be empty".to_owned(),
             ));
+        }
+        if owner.starts_with("ext:") {
+            return Err(KernelError::InvalidArgument(format!(
+                "local hook owner_id '{owner}' may not use reserved 'ext:' prefix"
+            )));
         }
         self.insert(HookOwner::Local(owner), meta, hook)
     }
@@ -180,15 +185,36 @@ impl HookRegistry {
         removed
     }
 
-    /// Pre-validates a batch of remote [`HookMeta`] registrations before mutating any registry.
-    pub(crate) fn validate_remote_hooks(hooks: &[HookMeta]) -> Result<()> {
-        let mut seen = std::collections::HashSet::with_capacity(hooks.len());
+    /// Pre-validates a batch of remote [`HookMeta`] registrations against syntax, intra-batch
+    /// duplicates, and any colliding [`HookOwner::Local`] entries before mutating any registry.
+    pub(crate) fn validate_remote_hooks(
+        &self,
+        source_id: &SourceId,
+        hooks: &[HookMeta],
+    ) -> Result<()> {
+        let mut seen = HashSet::with_capacity(hooks.len());
         for meta in hooks {
             validate_hook_meta(meta)?;
             if !seen.insert(meta.hook_id.as_str()) {
                 return Err(KernelError::InvalidArgument(format!(
                     "duplicate remote hook_id '{}' in registration",
                     meta.hook_id
+                )));
+            }
+        }
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for meta in hooks {
+            let collides_local = state.entries.iter().any(|e| {
+                matches!(&e.owner, HookOwner::Local(o) if o == source_id.as_str())
+                    && e.meta.hook_id == meta.hook_id
+            });
+            if collides_local {
+                return Err(KernelError::InvalidArgument(format!(
+                    "remote hook '{}:{}' conflicts with an existing local hook",
+                    source_id, meta.hook_id
                 )));
             }
         }
@@ -202,7 +228,7 @@ impl HookRegistry {
         epoch: u64,
         entries: Vec<(HookMeta, Arc<dyn Hook>)>,
     ) -> Result<()> {
-        let mut seen = std::collections::HashSet::with_capacity(entries.len());
+        let mut seen = HashSet::with_capacity(entries.len());
         for (meta, _) in &entries {
             validate_hook_meta(meta)?;
             if !seen.insert(meta.hook_id.as_str()) {
@@ -216,6 +242,18 @@ impl HookRegistry {
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (meta, _) in &entries {
+            let collides_local = state.entries.iter().any(|e| {
+                matches!(&e.owner, HookOwner::Local(o) if o == source_id.as_str())
+                    && e.meta.hook_id == meta.hook_id
+            });
+            if collides_local {
+                return Err(KernelError::InvalidArgument(format!(
+                    "remote hook '{}:{}' conflicts with an existing local hook",
+                    source_id, meta.hook_id
+                )));
+            }
+        }
         state.entries.retain(|e| {
             !matches!(
                 &e.owner,
@@ -256,12 +294,10 @@ impl HookRegistry {
             .state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match point {
-            HookPoint::BeforeInput => Arc::clone(&state.before_input),
-            HookPoint::BeforeInfer => Arc::clone(&state.before_infer),
-            HookPoint::BeforeCapability => Arc::clone(&state.before_capability),
-            HookPoint::AfterCapability => Arc::clone(&state.after_capability),
-        }
+        state
+            .by_point
+            .get(&point)
+            .map_or_else(|| Arc::clone(&self.empty_snapshot), Arc::clone)
     }
 
     fn insert(&self, owner: HookOwner, meta: HookMeta, hook: Arc<dyn Hook>) -> Result<()> {

@@ -20,13 +20,11 @@ test = false
 
 [dependencies]
 proto.workspace = true
-kernel.workspace = true
-host.workspace = true
+host = { workspace = true, features = ["tui", "migrate", "bundle"] }
 gateway = { workspace = true, default-features = false, features = ["client"] }
 
 bytes.workspace = true
 clap.workspace = true
-indicatif.workspace = true
 rand.workspace = true
 rustyline.workspace = true
 serde.workspace = true
@@ -34,11 +32,11 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "signal", "io-std", "io-util", "fs", "net", "process"] }
 toml.workspace = true
-url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
+kernel.workspace = true
 o-machine-server = { path = "../server" }
 storage.workspace = true
 

@@ -14,11 +14,13 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use gateway::GatewayServer;
+use host::process::wait_os_shutdown_signal;
 use kernel::gateway::{ControlNamespace, IdentitySink, PairingPolicy};
 use kernel::identity::{RecoveryKey, SigningKeySecret};
 use kernel::oracle::Oracle;
 use kernel::{Clock, Kernel, KernelError, StoreErrorKind, SystemClock};
-use proto::identity::{IdentityLog, PairingTicket, PairingTicketSummary, SignedIdentityProfile};
+use proto::identity::{IdentityLog, SignedIdentityProfile};
+use proto::pairing::{PairingTicket, PairingTicketSummary};
 use proto::{EXT_CONTROL_NAMESPACE, MachineId};
 use storage::{FsSecretStore, StorageBundle};
 use tokio::net::TcpListener;
@@ -474,26 +476,4 @@ fn mount_extension_host(
         .gateway()
         .register_host_control_namespace(EXT_CONTROL_NAMESPACE, ext_ctrl)?;
     Ok(extensions)
-}
-
-async fn wait_os_shutdown_signal() {
-    #[cfg(unix)]
-    {
-        let mut sigterm =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            () = async {
-                if let Some(ref mut term) = sigterm {
-                    let _ = term.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {}
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
 }
