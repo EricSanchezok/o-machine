@@ -1,0 +1,51 @@
+# First-Party Hot-Pluggable Workspace Execution Extension (`extensions/workspace`)
+
+Artifact-Version: 1
+Status: Approved
+
+## Intent
+
+Provide O-Machine's first-party workspace code-execution and binary asset-bridging extension (`extensions/workspace`, package `om-ext-workspace`) over the unified ADR 0008 `ExtensionPlane` (`/v1/extension`) and `crates/sdk`, optimized primarily for **unprivileged Cloud Linux Sidecar containers** while establishing clean, honest multi-platform module boundaries (`platform/unix/{mod,linux,macos}.rs`, `platform/windows/mod.rs`).
+
+Non-goals for this milestone:
+- Embedding shell execution directly inside `oms` (`apps/server`) — `oms` remains a pure microkernel.
+- Hand-rolling `unsafe` Windows Restricted Token / NTFS ACL sandboxes or complex macOS Seatbelt SBPL compilers (both platforms keep clean trait/module seams with honest `SandboxReport` visibility).
+- Imposing arbitrary low ceilings on process concurrency, lifetimes, `yield_ms`, `wait_ms`, or client-side blob sizes (`0` / `None` defaults to unlimited, aligned with `eee84f9`).
+
+## Contract
+
+1. **Minimal 4-tool Capability surface (`CapabilityExposure::Bot`, default group `"ws"`)**:
+   - `exec(cmd, cwd?, yield_ms?, background?, interactive?)`: Executes a command confined to the mounted workdir. Exits return immediately (never waiting out `yield_ms`); commands still running past `yield_ms` (default `20_000` ms) or launched with `background: true` transition seamlessly into the managed `ProcessManager` returning `{ status: "running", proc_id, elapsed_ms, silent_for_ms, output_so_far }`. Default `stdin` is `Stdio::null()` unless `interactive: true` or `background: true`. Sync waits emit periodic `CapabilityProgress` heartbeats and kill the entire process group on `CapabilityCancel`.
+   - `proc(id?, input?, eof?, wait_ms?, kill?)`: Unified process inspector/controller. Omitting `id` lists active and recently exited processes; supplying `id` returns incremental output past an internal per-process read cursor (with optional `wait_ms` wake-up), writes `input` (plus optional `eof`), or gracefully terminates the entire process tree (`SIGTERM` → grace → `SIGKILL`) when `kill: true`.
+   - `pull_blob(blob_id, path, overwrite?)`: Pre-checks metadata via `OMachineClient::blobs().head()`, downloads raw binary bytes via `/v1/blobs`, and atomically writes inside the mounted workdir via `cap-std`.
+   - `push_blob(path, mime?, name?, attach?)`: Opens only regular files inside the mounted workdir via `cap-std` (rejecting `..`, absolute paths, symlink escapes, FIFOs/devices, and Windows reserved names), detects MIME via `infer` + text-extension fallback, uploads via `/v1/blobs`, and attaches `Part::Blob` for images when `attach != false`.
+2. **Control Plane namespace (`workspace.*`) & companion CLI (`om-workspace`)**:
+   - Exposes `workspace.status`, `workspace.procs`, and `workspace.kill` over `ExtensionHandler::invoke_control`, paired with a thin `om-workspace` binary (`client` feature).
+3. **Cloud Linux Sidecar hardening & resilience invariants (`unsafe_code = "forbid"`)**:
+   - **Zero `unsafe`**: Process-tree isolation uses `process-wrap 11` (`ProcessGroup::leader()` / `JobObject` / `KillOnDrop`). Linux child hardening uses a hidden self-reexec subcommand (`oms-ext-workspace _exec-child`) applying safe `/proc/self/oom_score_adj = +1000`, safe `landlock 0.4` best-effort/strict filesystem confinement (compatible with default unprivileged Docker containers; never requiring `bwrap` or `systemd-run`), and safe `CommandExt::exec`. Never applies `RLIMIT_AS`.
+   - **O(1) RAM & pipe-deadlock safety**: `OutputSpool` caps per-process memory via bounded Head/Tail/incremental buffers, strips ANSI via `strip-ansi-escapes` and folds `\r` progress noise, spills full logs to a private temp spool directory (never polluting `workdir`), and keeps draining pipes after spool caps. On main child exit, pipe readers drain only within `pipe_drain_grace_ms` (`100` ms default) so grandchildren inheriting stdout/stderr FDs never hang `exec`.
+   - **Sanitized child env & generous defaults**: Clears ambient env before rebuilding from `SAFE_CHILD_BASELINE_ENV_KEYS` + operator `pass_env` (stripping `OMACHINE_*` and `is_forbidden_pass_env_key`) plus non-interactive defaults (`CI=true`, `GIT_TERMINAL_PROMPT=0`, `PAGER=cat`, `PIP_NO_INPUT=1`, `DEBIAN_FRONTEND=noninteractive`, `TERM=dumb`). `WorkspaceLimits` defaults `max_concurrent_procs = 0`, `max_yield_ms = 0`, `max_wait_ms = 0`, `max_blob_transfer_bytes = 0`, and `max_proc_lifetime_secs = None`.
+   - **Multi-mount & dual launch**: One `oms-ext-workspace` process mounts 1 or N named workdirs (`--mount <group>=<dir>` or `--workdir <dir>`) and supports both standalone Cloud Sidecar flags/`OMACHINE_WORKSPACE_*` env and `oms ExtensionHost` (`OMACHINE_EXT_*`, `extension.toml`). Transient disconnects preserve background processes across automatic reconnect.
+4. **Layering & hygiene**: `om-ext-workspace` depends strictly on `sdk`/`host`/`proto` with zero direct `gateway` or `kernel` production dependencies, `[lib] test = false`, `src/env.rs` owning all `std::env` access with `pub const ENV_SPECS`, and zero inline tests in `src/`.
+
+## Plan
+
+1. Record Spec 0010 and ADR 0009 in the isolated worktree branch from latest `main`.
+2. Add `cap-std`, `landlock`, `strip-ansi-escapes`, and `infer` to root `Cargo.toml` and build `extensions/workspace` foundational modules (`contract`, `env`, `path`, `spool`, `platform/{mod,unix/{mod,linux,macos},windows}`) with comprehensive unit tests.
+3. Build `proc_manager`, `blob_bridge`, `handler`, `client`, `cli`, `oms-ext-workspace`, `om-workspace`, and `extension.toml` with full real-subprocess + real loopback `GatewayServer` integration suites.
+4. Add Cloud Linux Sidecar reference templates under `deploy/workspace-sidecar/`, synchronize repository docs, run full verification gates, and mark Spec 0010 Implemented with durable evidence links.
+
+## Verification
+
+- `node scripts/run-gates.mjs`
+- `cargo fmt --all -- --check`
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings`
+- `cargo clippy -p om-ext-workspace --no-default-features --features host --all-targets -- -D warnings`
+- `cargo clippy -p om-ext-workspace --no-default-features --features client --all-targets -- -D warnings`
+- `cargo test --workspace --all-features`
+- `cargo tree -p om-ext-workspace --edges normal | grep -E "kernel|axum"` (empty)
+- `cargo tree -p o-machine-server --edges normal | grep "workspace"` (empty)
+
+## Evidence
+
+Pending implementation.
