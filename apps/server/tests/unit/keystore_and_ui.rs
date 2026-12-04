@@ -287,7 +287,13 @@ fn extension_host_env_strips_sensitive_credentials_and_linker_vars() {
     let host_env = o_machine_server::env::build_extension_host_env_from([
         ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
         ("OPENAI_API_KEY".to_owned(), "sk-secret".to_owned()),
+        (
+            "OPENAI_BASE_URL".to_owned(),
+            "https://api.example.com".to_owned(),
+        ),
+        ("AWS_REGION".to_owned(), "us-west-2".to_owned()),
         ("AWS_SECRET_ACCESS_KEY".to_owned(), "aws-secret".to_owned()),
+        ("AWS_SESSION_TOKEN".to_owned(), "aws-sess".to_owned()),
         ("LD_PRELOAD".to_owned(), "/tmp/evil.so".to_owned()),
         (
             "DYLD_INSERT_LIBRARIES".to_owned(),
@@ -299,7 +305,10 @@ fn extension_host_env_strips_sensitive_credentials_and_linker_vars() {
 
     let child_env = host_env.env_for_extension(&[
         "OPENAI_API_KEY".to_owned(),
+        "OPENAI_BASE_URL".to_owned(),
+        "AWS_REGION".to_owned(),
         "AWS_SECRET_ACCESS_KEY".to_owned(),
+        "AWS_SESSION_TOKEN".to_owned(),
         "LD_PRELOAD".to_owned(),
         "DYLD_INSERT_LIBRARIES".to_owned(),
         "OMACHINE_TOKEN".to_owned(),
@@ -313,8 +322,17 @@ fn extension_host_env_strips_sensitive_credentials_and_linker_vars() {
         child_env.get("CUSTOM_SAFE_FLAG").map(String::as_str),
         Some("enabled")
     );
+    assert_eq!(
+        child_env.get("AWS_REGION").map(String::as_str),
+        Some("us-west-2")
+    );
+    assert_eq!(
+        child_env.get("OPENAI_BASE_URL").map(String::as_str),
+        Some("https://api.example.com")
+    );
     assert!(!child_env.contains_key("OPENAI_API_KEY"));
     assert!(!child_env.contains_key("AWS_SECRET_ACCESS_KEY"));
+    assert!(!child_env.contains_key("AWS_SESSION_TOKEN"));
     assert!(!child_env.contains_key("LD_PRELOAD"));
     assert!(!child_env.contains_key("DYLD_INSERT_LIBRARIES"));
     assert!(!child_env.contains_key("OMACHINE_TOKEN"));

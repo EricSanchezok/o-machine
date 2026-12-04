@@ -46,30 +46,30 @@ pub struct RunBudget {
     pub max_cost_usd: Option<f64>,
 }
 
-/// Default per-call `max_tokens` ceiling applied to extension `inference.generate` calls (`4096`).
-pub const DEFAULT_EXT_INFER_MAX_OUTPUT_TOKENS: u32 = 4_096;
-/// Default concurrent in-flight `inference.generate` limit per extension (`4`).
+/// Default per-call `max_tokens` ceiling applied to extension `inference.generate` calls (`0` = unlimited).
+pub const DEFAULT_EXT_INFER_MAX_OUTPUT_TOKENS: u32 = 0;
+/// Default concurrent in-flight `inference.generate` limit per extension (`4`; `0` = unlimited).
 pub const DEFAULT_EXT_INFER_MAX_CONCURRENCY: usize = 4;
-/// Default sliding 60-second request rate limit per extension (`30` RPM).
-pub const DEFAULT_EXT_INFER_MAX_RPM: u32 = 30;
-/// Default sliding 60-second total token budget per extension (`100_000` TPM).
-pub const DEFAULT_EXT_INFER_MAX_TPM: u64 = 100_000;
+/// Default sliding 60-second request rate limit per extension (`0` = unlimited).
+pub const DEFAULT_EXT_INFER_MAX_RPM: u32 = 0;
+/// Default sliding 60-second total token budget per extension (`0` = unlimited).
+pub const DEFAULT_EXT_INFER_MAX_TPM: u64 = 0;
 
 /// Host-enforced rate, concurrency, output-size, and daily budget guardrails for extension
 /// `inference.generate` Syscalls (hot-reloadable via `config.patch`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExtensionInferenceGuardrails {
-    /// Maximum `max_tokens` per extension call (`4096` default; also applied when omitted; `0` = unlimited).
+    /// Maximum `max_tokens` per extension call (`0` = unlimited default; when > 0, also applied when omitted).
     #[serde(default = "default_ext_infer_max_output_tokens")]
     pub max_output_tokens: u32,
     /// Maximum concurrent in-flight `inference.generate` calls per extension (`4` default; `0` = unlimited).
     #[serde(default = "default_ext_infer_max_concurrency")]
     pub max_concurrency: usize,
-    /// Sliding 60-second request cap per extension (`30` RPM default; `0` = unlimited).
+    /// Sliding 60-second request cap per extension (`0` = unlimited default).
     #[serde(default = "default_ext_infer_max_rpm")]
     pub max_requests_per_minute: u32,
-    /// Sliding 60-second cumulative token cap per extension (`100_000` TPM default; `0` = unlimited).
+    /// Sliding 60-second cumulative token cap per extension (`0` = unlimited default).
     #[serde(default = "default_ext_infer_max_tpm")]
     pub max_tokens_per_minute: u64,
     /// Optional rolling 24-hour cumulative token ceiling per extension (`None` = unlimited).

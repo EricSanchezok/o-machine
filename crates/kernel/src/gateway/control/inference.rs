@@ -57,7 +57,6 @@ pub(super) async fn dispatch(
                 gw,
                 perms,
                 &caller,
-                utility_model,
                 &cfg.extension_inference,
                 &mut parsed,
             )
@@ -163,14 +162,13 @@ async fn enforce_extension_inference_guardrails(
     gw: &Gateway,
     perms: &proto::ExtensionPermissions,
     caller: &str,
-    utility_model: &str,
     guardrails: &proto::runtime::ExtensionInferenceGuardrails,
     parsed: &mut ParsedInferenceArgs,
 ) -> Result<super::inference_limiter::InFlightGuard> {
-    if !perms.allows_inference_model(&parsed.model, utility_model) {
+    if !perms.allows_inference_model(&parsed.model) {
         return Err(KernelError::Unauthorized(format!(
-            "extension '{}' is not authorized to invoke model '{}' (allowed: utility_model '{}' and {:?})",
-            perms.extension_id, parsed.model, utility_model, perms.inference_models
+            "extension '{}' is not authorized to invoke model '{}' (allowed: {:?})",
+            perms.extension_id, parsed.model, perms.inference_models
         )));
     }
     if guardrails.max_output_tokens > 0 {

@@ -417,6 +417,23 @@ impl ExtensionId {
         SourceId(Arc::from(format!("ext:{}", self.0)))
     }
 
+    /// Returns `true` when `source_id` equals `"ext:<id>"` or a non-empty sub-channel
+    /// `"ext:<id>:<subchannel>"` owned by this extension (for multi-chat IM bridges).
+    #[must_use]
+    pub fn owns_source_id(&self, source_id: &SourceId) -> bool {
+        let s = source_id.as_str();
+        let Some(rest) = s.strip_prefix("ext:") else {
+            return false;
+        };
+        let Some(after_id) = rest.strip_prefix(self.as_str()) else {
+            return false;
+        };
+        after_id.is_empty()
+            || after_id
+                .strip_prefix(':')
+                .is_some_and(|sub| !sub.is_empty())
+    }
+
     /// Derives the `StateStore` isolation key prefix (`"ext:<id>:"`).
     #[must_use]
     pub fn state_prefix(&self) -> String {

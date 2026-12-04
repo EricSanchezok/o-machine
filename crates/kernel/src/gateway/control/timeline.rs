@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! `timeline.{submit,cancel}` and `event.list` Control Plane & Syscall handlers with
-//! `BeforeInput` re-entrancy guards, extension priority caps, and source-scoped cancellation.
+//! `BeforeInput` re-entrancy guards and source-scoped (`ext:<id>` / `ext:<id>:*`) cancellation.
 
 use proto::event::{Part, Priority, Source};
 use proto::{BotId, Map, SourceId, Value};
@@ -35,11 +35,12 @@ pub(super) async fn dispatch(
 async fn handle_submit(gw: &Gateway, policy: &TokenPolicy, payload: &Value) -> Result<Value> {
     let source_id = resolve_authoritative_source_id(policy, payload)?;
 
-    // C4 re-entrancy guard: reject extensions submitting back into `timeline.submit` while their
-    // own `BeforeInput` hook is still executing (prevents unbounded recursive deadlock).
-    if policy.extension.is_some() && gw.is_source_in_before_input(&source_id) {
+    // C4 re-entrancy guard: reject extensions submitting back into `timeline.submit` (even on a
+    // sub-channel `ext:<id>:*`) while their own `BeforeInput` hook is still executing.
+    if policy.extension.is_some() && gw.is_source_in_before_input(&policy.source_id) {
         return Err(KernelError::InvalidArgument(format!(
-            "re-entrant timeline.submit from '{source_id}' while its BeforeInput hook is active is forbidden"
+            "re-entrant timeline.submit from '{}' while its BeforeInput hook is active is forbidden",
+            policy.source_id
         )));
     }
 
@@ -55,12 +56,6 @@ async fn handle_submit(gw: &Gateway, policy: &TokenPolicy, payload: &Value) -> R
             .map_err(|e| KernelError::InvalidArgument(format!("invalid 'priority': {e}")))?,
         None => Priority::High,
     };
-    if policy.extension.is_some() && priority == Priority::Urgent {
-        return Err(KernelError::Unauthorized(
-            "extension tokens may not submit Priority::Urgent events (use low, normal, or high)"
-                .to_owned(),
-        ));
-    }
 
     let kind = payload
         .get("source_kind")
@@ -153,14 +148,16 @@ async fn handle_event_list(gw: &Gateway, payload: &Value) -> Result<Value> {
 }
 
 fn resolve_authoritative_source_id(policy: &TokenPolicy, payload: &Value) -> Result<SourceId> {
-    if policy.extension.is_some() {
-        if let Some(req_src) = payload.get("source_id").and_then(Value::as_str)
-            && req_src != policy.source_id.as_str()
-        {
-            return Err(KernelError::Unauthorized(format!(
-                "extension token bound to '{}' cannot spoof source_id '{req_src}'",
-                policy.source_id
-            )));
+    if let Some(perms) = &policy.extension {
+        if let Some(req_src) = payload.get("source_id").and_then(Value::as_str) {
+            let candidate = SourceId::new(req_src)?;
+            if !perms.extension_id.owns_source_id(&candidate) {
+                return Err(KernelError::Unauthorized(format!(
+                    "extension '{}' may only address '{}' or '{}:*' sub-channels (got '{req_src}')",
+                    perms.extension_id, policy.source_id, policy.source_id
+                )));
+            }
+            return Ok(candidate);
         }
         return Ok(policy.source_id.clone());
     }

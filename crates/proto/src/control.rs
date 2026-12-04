@@ -76,7 +76,7 @@ pub struct StateScanPage {
 pub struct TimelineSubmitRequest {
     /// Non-empty multimodal message parts injected onto `Timeline::Channel`.
     pub parts: Vec<Part>,
-    /// Scheduling priority (defaults to `Priority::High`; extensions may not submit `Priority::Urgent`).
+    /// Scheduling priority (defaults to `Priority::High`).
     #[serde(default = "Priority::high")]
     pub priority: Priority,
     /// Optional source kind tag (defaults to `"system"`).

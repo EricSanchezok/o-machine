@@ -18,6 +18,8 @@ pub(super) fn authorize_control_op(policy: &TokenPolicy, op: &str) -> Result<()>
     let ext_id = &perms.extension_id;
 
     match op {
+        // Non-sensitive read-only runtime metadata available to any authenticated extension.
+        "status" | "model.list" | "capability.list" | "usage.summary" => Ok(()),
         "state.get" | "state.set" | "state.cas" | "state.delete" | "state.scan" | "blob.head" => {
             require_syscall(
                 perms.allows_syscall(SyscallScope::Storage),

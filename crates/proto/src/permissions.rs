@@ -262,7 +262,7 @@ impl fmt::Display for UpcallKind {
 pub enum SyscallScope {
     /// Auto-scoped `state.*` KV (`ext:<id>:*`) and `BlobStore` operations.
     Storage,
-    /// Write-only `timeline.submit` (`Normal`/`High` priority on own channel) and own-scoped `timeline.cancel`.
+    /// Write-only `timeline.submit` and own-scoped `timeline.cancel` on `ext:<id>` and `ext:<id>:*` sub-channels.
     TimelineSubmit,
     /// Read-only `event.list` and `bot.{roster,get,query}`.
     TimelineRead,
@@ -327,8 +327,8 @@ pub struct ExtensionPermissions {
     /// Allowed Control Plane namespaces when [`UpcallKind::Control`] is granted.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub control_namespaces: BTreeSet<String>,
-    /// Explicitly allowed extra `inference.generate` model routes/IDs when [`SyscallScope::Inference`]
-    /// is granted (empty = strictly restricted to the kernel's resolved `utility_model`).
+    /// Optional `inference.generate` model allowlist when [`SyscallScope::Inference`] is granted
+    /// (empty = any configured model route/ID permitted).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub inference_models: BTreeSet<String>,
 }
@@ -400,12 +400,13 @@ impl ExtensionPermissions {
 
     /// Returns `true` when this extension is authorized to invoke `model` via `inference.generate`.
     ///
-    /// When `inference_models` is empty, only `resolved_utility_model` is permitted.
+    /// When `inference_models` is empty, any configured model route/ID is permitted.
+    /// When non-empty, only the explicitly listed model routes/IDs are permitted.
     #[inline]
     #[must_use]
-    pub fn allows_inference_model(&self, model: &str, resolved_utility_model: &str) -> bool {
+    pub fn allows_inference_model(&self, model: &str) -> bool {
         self.allows_syscall(SyscallScope::Inference)
-            && (model == resolved_utility_model || self.inference_models.contains(model))
+            && (self.inference_models.is_empty() || self.inference_models.contains(model))
     }
 }
 

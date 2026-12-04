@@ -510,8 +510,9 @@ pub struct ExtensionHostEnv {
 impl ExtensionHostEnv {
     /// Constructs an [`ExtensionHostEnv`] from explicit baseline and pass-through maps (testable).
     ///
-    /// Forbidden keys (`OMACHINE_*`, `LD_*`/`DYLD_*`, `*_API_KEY`, `*_SECRET*`, `*_TOKEN`, `AWS_*`,
-    /// etc.) are stripped immediately so they are never retained in memory.
+    /// Forbidden keys (`OMACHINE_*`, `LD_*`/`DYLD_*`, `*_API_KEY`, `*_SECRET*`, `*_TOKEN`,
+    /// `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, etc.) are stripped immediately so they are
+    /// never retained in memory.
     #[must_use]
     pub fn new(
         baseline: BTreeMap<String, String>,

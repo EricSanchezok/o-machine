@@ -27,6 +27,10 @@ pub const EXT_CONTROL_NAMESPACE: &str = "ext";
 
 /// Exact sensitive host environment variable names that `runtime.pass_env` may never forward.
 const FORBIDDEN_PASS_ENV_EXACT: &[&str] = &[
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AZURE_CLIENT_SECRET",
     "GOOGLE_APPLICATION_CREDENTIALS",
     "SSH_AUTH_SOCK",
     "SSH_AGENT_PID",
@@ -41,19 +45,12 @@ const FORBIDDEN_PASS_ENV_EXACT: &[&str] = &[
     "HF_TOKEN",
 ];
 
-/// Sensitive host environment variable prefixes that `runtime.pass_env` may never forward.
-const FORBIDDEN_PASS_ENV_PREFIXES: &[&str] = &[
-    "OMACHINE_",
-    "LD_",
-    "DYLD_",
-    "AWS_",
-    "OPENAI_",
-    "ANTHROPIC_",
-    "GEMINI_",
-    "AZURE_",
-    "GCP_",
-    "GOOGLE_CLOUD_",
-];
+/// Host-internal and dynamic-loader environment prefixes that `runtime.pass_env` may never forward.
+///
+/// Non-secret cloud configuration variables (e.g. `AWS_REGION`, `AWS_PROFILE`, `GCP_PROJECT`,
+/// `OPENAI_BASE_URL`) remain forwardable when explicitly declared in `pass_env`, while actual
+/// secrets are blocked via [`FORBIDDEN_PASS_ENV_EXACT`] and [`FORBIDDEN_PASS_ENV_SUFFIXES`].
+const FORBIDDEN_PASS_ENV_PREFIXES: &[&str] = &["OMACHINE_", "LD_", "DYLD_"];
 
 /// Sensitive host environment variable suffixes that `runtime.pass_env` may never forward.
 const FORBIDDEN_PASS_ENV_SUFFIXES: &[&str] = &[
@@ -161,8 +158,8 @@ pub struct ExtensionPermissionsSection {
     /// Every declared namespace must equal `extension.id` or begin with `<extension.id>-`.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub control_namespaces: BTreeSet<String>,
-    /// Optional extra `inference.generate` model routes/IDs allowed when `syscalls` contains
-    /// `inference` (empty = strictly restricted to the kernel's resolved `utility_model`).
+    /// Optional model allowlist for `inference.generate` when `syscalls` contains `inference`
+    /// (empty = any configured model allowed, defaulting to `utility_model` when omitted).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub inference_models: BTreeSet<String>,
 }

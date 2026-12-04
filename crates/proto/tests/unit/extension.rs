@@ -294,7 +294,10 @@ fn extension_manifest_validates_strict_boundaries_and_maps_permissions() -> Test
         "OMACHINE_TOKEN",
         "OPENAI_API_KEY",
         "ANTHROPIC_API_KEY",
+        "AWS_ACCESS_KEY_ID",
         "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "AZURE_CLIENT_SECRET",
         "LD_PRELOAD",
         "DYLD_INSERT_LIBRARIES",
         "GITHUB_TOKEN",
@@ -308,6 +311,34 @@ fn extension_manifest_validates_strict_boundaries_and_maps_permissions() -> Test
             "expected forbidden pass_env '{forbidden}' rejected"
         );
     }
+
+    // Non-secret vendor/cloud config vars remain explicitly passable via `runtime.pass_env`.
+    for allowed in [
+        "AWS_REGION",
+        "AWS_PROFILE",
+        "GCP_PROJECT",
+        "GOOGLE_CLOUD_PROJECT",
+        "OPENAI_BASE_URL",
+        "HTTPS_PROXY",
+    ] {
+        assert!(
+            !is_forbidden_pass_env_key(allowed),
+            "expected non-secret pass_env '{allowed}' allowed"
+        );
+        let mut ok = valid.clone();
+        ok.runtime.pass_env = vec![allowed.to_owned()];
+        ok.validate().map_err(std::io::Error::other)?;
+    }
+
+    // `ExtensionId::owns_source_id` allows both exact `ext:<id>` and non-empty `ext:<id>:*` sub-channels.
+    let mcp_id = ExtensionId::new("mcp")?;
+    assert!(mcp_id.owns_source_id(&SourceId::new("ext:mcp")?));
+    assert!(mcp_id.owns_source_id(&SourceId::new("ext:mcp:chat_42")?));
+    assert!(mcp_id.owns_source_id(&SourceId::new("ext:mcp:a:b")?));
+    assert!(!mcp_id.owns_source_id(&SourceId::new("ext:mcp:")?));
+    assert!(!mcp_id.owns_source_id(&SourceId::new("ext:mcp2")?));
+    assert!(!mcp_id.owns_source_id(&SourceId::new("ext:other:chat_42")?));
+    assert!(!mcp_id.owns_source_id(&SourceId::new("cli:human")?));
 
     let mut bad = valid.clone();
     bad.permissions.upcalls.insert(UpcallKind::Hook);
@@ -418,9 +449,30 @@ fn observe_channel_routing_and_inference_policy_contracts() -> TestResult {
         .insert(SyscallScope::Inference);
     manifest.validate().map_err(std::io::Error::other)?;
     let perms = manifest.to_permissions();
-    assert!(perms.allows_inference_model("utility-fast", "utility-fast"));
-    assert!(perms.allows_inference_model("default", "utility-fast"));
-    assert!(!perms.allows_inference_model("opus-ultra", "utility-fast"));
+    assert!(perms.allows_inference_model("default"));
+    assert!(!perms.allows_inference_model("utility-fast"));
+    assert!(!perms.allows_inference_model("opus-ultra"));
+
+    // Empty `inference_models` with `inference` syscall allows any configured model.
+    let mut open_manifest = sample_mcp_manifest();
+    open_manifest
+        .permissions
+        .syscalls
+        .insert(SyscallScope::Inference);
+    open_manifest.validate().map_err(std::io::Error::other)?;
+    let open_perms = open_manifest.to_permissions();
+    assert!(open_perms.allows_inference_model("utility-fast"));
+    assert!(open_perms.allows_inference_model("default"));
+    assert!(open_perms.allows_inference_model("opus-ultra"));
+
+    // Defaults impose no output/RPM/TPM cap while keeping a modest concurrency guard.
+    let defaults = ExtensionInferenceGuardrails::default();
+    assert_eq!(defaults.max_output_tokens, 0);
+    assert_eq!(defaults.max_requests_per_minute, 0);
+    assert_eq!(defaults.max_tokens_per_minute, 0);
+    assert_eq!(defaults.max_concurrency, 4);
+    assert_eq!(defaults.max_daily_tokens, None);
+    assert_eq!(defaults.max_daily_cost_usd, None);
 
     manifest
         .permissions

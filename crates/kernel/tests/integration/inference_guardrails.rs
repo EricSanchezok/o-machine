@@ -159,34 +159,39 @@ async fn inference_generate_enforces_model_allowlist_and_max_output_tokens() -> 
     let gw = h.kernel.gateway();
     let no_cancel = CancelToken::new();
 
-    gw.set_memory_token("tok-util-only", ext_infer_policy("mem", &[])?)?;
-    gw.set_memory_token("tok-extra", ext_infer_policy("planner", &["foreground"])?)?;
+    gw.set_memory_token("tok-any-model", ext_infer_policy("mem", &[])?)?;
+    gw.set_memory_token(
+        "tok-restricted",
+        ext_infer_policy("planner", &["foreground"])?,
+    )?;
     gw.set_memory_token(
         "tok-admin",
         TokenPolicy::control_only(SourceId::new("ctl:a")?),
     )?;
 
-    // Default empty `inference_models` permits `utility` and blocks `foreground`.
+    // Empty `inference_models` defaults omitted `model` to `utility_model` and allows any model.
     h.oracle
-        .push_step("utility", ScriptedStep::turn(text_turn("ok")));
-    let ok_util = call_infer(gw, "tok-util-only", json!({ "prompt": "hi" }), &no_cancel).await;
+        .push_step("utility", ScriptedStep::turn(text_turn("ok-util")));
+    let ok_util = call_infer(gw, "tok-any-model", json!({ "prompt": "hi" }), &no_cancel).await;
     assert!(ok_util.ok, "unexpected error: {}", ok_util.payload);
 
-    let denied = call_infer(
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("ok-fg")));
+    let ok_any_fg = call_infer(
         gw,
-        "tok-util-only",
+        "tok-any-model",
         json!({ "prompt": "hi", "model": "foreground" }),
         &no_cancel,
     )
     .await;
-    assert!(!denied.ok && denied.payload["code"] == "unauthorized");
+    assert!(ok_any_fg.ok, "unexpected error: {}", ok_any_fg.payload);
 
-    // Explicit `inference_models = ["foreground"]` permits `foreground`, still denies `bot`.
+    // Explicit `inference_models = ["foreground"]` restricts to `foreground` only.
     h.oracle
         .push_step("foreground", ScriptedStep::turn(text_turn("planned")));
     let ok_fg = call_infer(
         gw,
-        "tok-extra",
+        "tok-restricted",
         json!({ "prompt": "plan", "model": "foreground" }),
         &no_cancel,
     )
@@ -195,12 +200,15 @@ async fn inference_generate_enforces_model_allowlist_and_max_output_tokens() -> 
 
     let denied_bot = call_infer(
         gw,
-        "tok-extra",
+        "tok-restricted",
         json!({ "prompt": "x", "model": "bot" }),
         &no_cancel,
     )
     .await;
     assert!(!denied_bot.ok && denied_bot.payload["code"] == "unauthorized");
+
+    let denied_util = call_infer(gw, "tok-restricted", json!({ "prompt": "x" }), &no_cancel).await;
+    assert!(!denied_util.ok && denied_util.payload["code"] == "unauthorized");
 
     // Full operator tokens remain unrestricted.
     h.oracle
@@ -214,15 +222,35 @@ async fn inference_generate_enforces_model_allowlist_and_max_output_tokens() -> 
     .await;
     assert!(ok_admin.ok);
 
-    // Oversized `max_tokens` rejected for extensions with `guardrail_exceeded`.
+    // Oversized `max_tokens` rejected when `max_output_tokens > 0`; zero defaults allow any size.
     let too_large = call_infer(
         gw,
-        "tok-util-only",
+        "tok-any-model",
         json!({ "prompt": "x", "max_tokens": 513 }),
         &no_cancel,
     )
     .await;
     assert!(!too_large.ok && too_large.payload["code"] == "guardrail_exceeded");
+
+    // Default `ExtensionInferenceGuardrails::default()` sets max_output_tokens/RPM/TPM to 0 (unlimited).
+    let default_h = TestHarness::new();
+    let default_gw = default_h.kernel.gateway();
+    default_gw.set_memory_token("tok-default", ext_infer_policy("mem", &[])?)?;
+    default_h
+        .oracle
+        .push_step("utility", ScriptedStep::turn(text_turn("large-ok")));
+    let unlimited_ok = call_infer(
+        default_gw,
+        "tok-default",
+        json!({ "prompt": "x", "max_tokens": 32_768 }),
+        &no_cancel,
+    )
+    .await;
+    assert!(
+        unlimited_ok.ok,
+        "expected default unlimited max_output_tokens to permit 32768: {}",
+        unlimited_ok.payload
+    );
     Ok(())
 }
 

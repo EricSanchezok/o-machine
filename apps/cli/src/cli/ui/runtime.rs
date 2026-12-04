@@ -558,10 +558,10 @@ fn append_permission_rows(
     rows.push(("Syscalls", format_syscalls_brief(&perms.syscalls)));
     if perms.allows_syscall(SyscallScope::Inference) {
         let models = if perms.inference_models.is_empty() {
-            "utility_model only".to_owned()
+            "any (default: utility_model)".to_owned()
         } else {
             let list: Vec<&str> = perms.inference_models.iter().map(String::as_str).collect();
-            format!("utility_model + {}", list.join(", "))
+            list.join(", ")
         };
         rows.push(("Inference Models", models));
     }
@@ -571,11 +571,18 @@ fn append_permission_rows(
 }
 
 fn format_ext_inference_guardrails(g: &proto::runtime::ExtensionInferenceGuardrails) -> String {
+    let limit = |n: u64| {
+        if n == 0 {
+            "unlimited".to_owned()
+        } else {
+            n.to_string()
+        }
+    };
     let mut parts = vec![
-        format!("max_out={}", g.max_output_tokens),
-        format!("conc={}", g.max_concurrency),
-        format!("rpm={}", g.max_requests_per_minute),
-        format!("tpm={}", g.max_tokens_per_minute),
+        format!("max_out={}", limit(u64::from(g.max_output_tokens))),
+        format!("conc={}", limit(g.max_concurrency as u64)),
+        format!("rpm={}", limit(u64::from(g.max_requests_per_minute))),
+        format!("tpm={}", limit(g.max_tokens_per_minute)),
     ];
     if let Some(tok) = g.max_daily_tokens {
         parts.push(format!("daily_tok={tok}"));

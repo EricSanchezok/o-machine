@@ -659,41 +659,79 @@ async fn syscalls_protect_timeline_blobs_remote_namespaces_and_drop_without_arc_
         .set_memory_token("tok-ext", demo_extension_policy()?)?;
     let gw = h.kernel.gateway();
 
-    // Timeline Syscall refuses spoofed `source_id`, refuses `Priority::Urgent` for extensions,
-    // and blocks admin-only ops.
-    assert!(
-        !ctrl(
-            gw,
-            "tok-ext",
-            "timeline.submit",
-            json!({
-                "source_id": "cli:victim",
-                "parts": [{ "type": "text", "text": "spoof" }]
-            }),
-        )
-        .await
-        .ok
-    );
-    let urgent_resp = ctrl(
+    // Timeline Syscall refuses spoofed `source_id` outside `ext:<id>` / `ext:<id>:*`,
+    // allows owned sub-channels + `Priority::Urgent`, and blocks admin-only ops.
+    for spoof in ["cli:victim", "ext:other", "ext:demo2", "ext:demo:"] {
+        assert!(
+            !ctrl(
+                gw,
+                "tok-ext",
+                "timeline.submit",
+                json!({
+                    "source_id": spoof,
+                    "parts": [{ "type": "text", "text": "spoof" }]
+                }),
+            )
+            .await
+            .ok,
+            "expected spoofed source_id '{spoof}' rejected"
+        );
+    }
+    let subchannel_urgent = ctrl(
         gw,
         "tok-ext",
         "timeline.submit",
         json!({
+            "source_id": "ext:demo:chat_42",
             "priority": "urgent",
-            "parts": [{ "type": "text", "text": "preempt!" }]
+            "parts": [{ "type": "text", "text": "preempt from feishu!" }]
         }),
     )
     .await;
-    assert!(!urgent_resp.ok);
-    assert_eq!(urgent_resp.payload["code"], "unauthorized");
+    assert!(
+        subchannel_urgent.ok,
+        "expected owned sub-channel Urgent submit allowed: {}",
+        subchannel_urgent.payload
+    );
+    assert_eq!(subchannel_urgent.payload["source_id"], "ext:demo:chat_42");
+    assert!(
+        ctrl(
+            gw,
+            "tok-ext",
+            "timeline.cancel",
+            json!({ "source_id": "ext:demo:chat_42" }),
+        )
+        .await
+        .ok
+    );
+    assert!(
+        !ctrl(
+            gw,
+            "tok-ext",
+            "timeline.cancel",
+            json!({ "source_id": "ext:other" }),
+        )
+        .await
+        .ok
+    );
 
     assert!(!ctrl(gw, "tok-ext", "token.list", json!({})).await.ok);
 
-    // Extension without `storage` scope cannot upload blobs.
+    // Extension without `storage` scope cannot upload blobs, yet any authenticated extension
+    // can inspect non-sensitive read-only runtime metadata (`status`, `model.list`, etc.).
     gw.set_memory_token(
         "tok-locked",
         TokenPolicy::extension(ExtensionPermissions::minimal(ExtensionId::new("locked")?)),
     )?;
+    for readonly_op in ["status", "model.list", "capability.list", "usage.summary"] {
+        let resp = ctrl(gw, "tok-locked", readonly_op, json!({})).await;
+        assert!(
+            resp.ok,
+            "expected read-only op '{readonly_op}' allowed for minimal extension: {}",
+            resp.payload
+        );
+    }
+    assert!(!ctrl(gw, "tok-locked", "config.patch", json!({})).await.ok);
     assert!(
         gw.upload_blob("tok-locked", BlobData::new("text/plain", None, "x"))
             .await
