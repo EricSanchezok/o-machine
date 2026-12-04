@@ -56,6 +56,7 @@ struct ModelSelection {
 }
 
 const MANUAL_MODEL_SENTINEL: &str = "__manual__";
+const SELECT_MAX_ROWS: usize = 12;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ProviderChoice {
@@ -144,16 +145,18 @@ fn prompt_provider_choice(
 ) -> Result<ProviderChoice> {
     let detected = secrets.provider_statuses(catalog);
     let mut seen = BTreeSet::new();
-    let mut select = cliclack::select("Select LLM provider (type to filter)").filter_mode();
+    let mut select = cliclack::select("Select LLM provider (↑/↓ scroll · type to filter)")
+        .filter_mode()
+        .max_rows(SELECT_MAX_ROWS);
 
     for status in &detected {
         seen.insert(status.provider_id.clone());
         let model_count = catalog
             .provider(&status.provider_id)
             .map_or(0, |p| p.models.len());
-        let label = format!("{} ({})", status.provider_name, status.provider_id);
+        let label = format!("✓ {} ({})", status.provider_name, status.provider_id);
         let hint = format!(
-            "✓ {} ({}) · {} models",
+            "{} ({}) · {} models",
             status.env_var,
             status.source.as_str(),
             model_count
@@ -385,10 +388,11 @@ fn prompt_catalog_model(provider: &CatalogProvider) -> Result<String> {
     }
 
     let mut select = cliclack::select(format!(
-        "Select default model for {} (type to filter)",
+        "Select default model for {} (↑/↓ scroll · type to filter)",
         provider.name
     ))
-    .filter_mode();
+    .filter_mode()
+    .max_rows(SELECT_MAX_ROWS);
     for (id, model) in &models {
         select = select.item((*id).to_owned(), *id, format_model_hint(model));
     }
