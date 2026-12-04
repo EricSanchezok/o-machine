@@ -56,7 +56,7 @@ pub struct BootstrapPairing {
 
 /// Launch parameters for [`ServerDaemon::start`].
 pub struct DaemonStartOptions {
-    /// Host root directory (`~/.o-machine` or `--data-dir`) hosting `identity/`, `data/`, `logs/`, and `workspace/`.
+    /// Host root directory (`~/.o-machine-server` or `--data-dir`) hosting `identity/`, `data/`, `logs/`, and `workspace/`.
     pub data_dir: PathBuf,
     /// Resolved and validated [`DaemonConfig`].
     pub config: DaemonConfig,

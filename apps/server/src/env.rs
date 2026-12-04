@@ -17,6 +17,13 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+pub use host::env::{
+    EnvSource, EnvVarSpec, EnvVarStatus, NO_COLOR, TerminalGraphics, detect_terminal_graphics_from,
+};
+use host::env::{
+    env_status_snapshot_from as host_env_status_snapshot_from, resolve_home_subdir_from,
+};
+use host::fs::{verify_secret_file_permissions, write_secret_0600_atomic};
 use oracle::ModelCatalog;
 use zeroize::Zeroize as _;
 
@@ -24,7 +31,6 @@ use crate::config::schema::{
     DEFAULT_BIND, DEFAULT_LOG_LEVEL, DEFAULT_MODEL, DaemonConfig, LogFormat, StorageSection,
 };
 use crate::error::{Result, ServerError};
-use crate::fs_atomic::write_secret_0600_atomic;
 use crate::layout::WORKSPACE_DIR_NAME;
 
 /// Default server home directory (`--data-dir`).
@@ -57,62 +63,13 @@ pub const OMACHINE_UTILITY_MODEL: &str = "OMACHINE_UTILITY_MODEL";
 pub const OMACHINE_DISCOVER_FROM_ENV: &str = "OMACHINE_DISCOVER_FROM_ENV";
 /// Offline `om-rec-...` Recovery Key consumed by `identity rotate-key`.
 pub const OMACHINE_RECOVERY_KEY: &str = "OMACHINE_RECOVERY_KEY";
-/// Standard cross-CLI convention disabling ANSI colors when set to any value.
-pub const NO_COLOR: &str = "NO_COLOR";
-
-const ENV_HOME: &str = "HOME";
-const ENV_USERPROFILE: &str = "USERPROFILE";
-const ENV_TERM: &str = "TERM";
-const ENV_TERM_PROGRAM: &str = "TERM_PROGRAM";
-const ENV_KITTY_WINDOW_ID: &str = "KITTY_WINDOW_ID";
-const ENV_GHOSTTY_RESOURCES_DIR: &str = "GHOSTTY_RESOURCES_DIR";
-const ENV_WEZTERM_EXECUTABLE: &str = "WEZTERM_EXECUTABLE";
-const ENV_TMUX: &str = "TMUX";
-const ENV_STY: &str = "STY";
-
-/// Supported inline terminal graphics protocol detected from standard terminal environment vars.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TerminalGraphics {
-    /// iTerm2 / `WezTerm` inline image protocol (`OSC 1337`).
-    ITerm2,
-    /// Kitty / Ghostty graphics protocol (`APC G`).
-    Kitty,
-    /// Universal Unicode half-block fallback (plain SSH, tmux/screen, non-TTY, or `NO_COLOR`).
-    UnicodeFallback,
-}
-
-/// Static descriptor documenting one environment variable honored by `o-machine-server`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EnvVarSpec {
-    /// Exact environment variable name.
-    pub name: &'static str,
-    /// Owning config section or operational domain.
-    pub scope: &'static str,
-    /// Effective fallback when unset.
-    pub default_hint: &'static str,
-    /// When `true`, live inspection (`config env`) masks the value as `[SET]` instead of printing it.
-    pub sensitive: bool,
-    /// Concise operator description.
-    pub description: &'static str,
-}
-
-/// Live presence state reported by [`env_status_snapshot`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EnvVarStatus {
-    /// Variable is not set in the current environment.
-    Unset,
-    /// Non-sensitive variable is set to the displayed value.
-    Set(String),
-    /// Sensitive variable is set (value masked for safety).
-    SetRedacted,
-}
 
 /// Complete, self-documenting registry of every environment variable read by `o-machine-server`.
 pub const ENV_SPECS: &[EnvVarSpec] = &[
     EnvVarSpec {
         name: OMACHINE_DATA_DIR,
         scope: "host",
-        default_hint: "~/.o-machine",
+        default_hint: "~/.o-machine-server",
         sensitive: false,
         description: "Root server home directory (identity/, data/, logs/, workspace/, config.toml)",
     },
@@ -238,44 +195,7 @@ pub fn is_no_color_set() -> bool {
 /// Detects inline terminal graphics capability for crisp 1:1 QR rendering.
 #[must_use]
 pub fn detect_terminal_graphics(is_tty: bool) -> TerminalGraphics {
-    detect_terminal_graphics_from(is_tty, |key| std::env::var(key).ok())
-}
-
-/// Pure testable variant of [`detect_terminal_graphics`] accepting an injectable env lookup.
-#[must_use]
-pub fn detect_terminal_graphics_from(
-    is_tty: bool,
-    lookup: impl Fn(&str) -> Option<String>,
-) -> TerminalGraphics {
-    if !is_tty || lookup(NO_COLOR).is_some() {
-        return TerminalGraphics::UnicodeFallback;
-    }
-    // Terminal multiplexers strip or mangle raw inline image escape sequences unless
-    // passthrough is explicitly configured; prefer clean Unicode half-blocks inside them.
-    if lookup(ENV_TMUX).is_some() || lookup(ENV_STY).is_some() {
-        return TerminalGraphics::UnicodeFallback;
-    }
-
-    let term_program = lookup(ENV_TERM_PROGRAM)
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let term = lookup(ENV_TERM).unwrap_or_default().to_ascii_lowercase();
-
-    if term_program == "iterm.app"
-        || term_program == "wezterm"
-        || lookup(ENV_WEZTERM_EXECUTABLE).is_some()
-    {
-        return TerminalGraphics::ITerm2;
-    }
-    if term_program == "ghostty"
-        || term == "xterm-ghostty"
-        || term == "xterm-kitty"
-        || lookup(ENV_GHOSTTY_RESOURCES_DIR).is_some()
-        || lookup(ENV_KITTY_WINDOW_ID).is_some()
-    {
-        return TerminalGraphics::Kitty;
-    }
-    TerminalGraphics::UnicodeFallback
+    detect_terminal_graphics_from(is_tty, process_var)
 }
 
 /// Returns `true` when `RUST_LOG` is explicitly set in the process environment.
@@ -284,15 +204,10 @@ pub fn has_rust_log() -> bool {
     std::env::var_os(RUST_LOG).is_some()
 }
 
-/// Resolves the default host data directory (`$HOME/.o-machine`, `$USERPROFILE/.o-machine`, or `.o-machine`).
+/// Resolves the default host data directory (`$HOME/.o-machine-server`, `$USERPROFILE/.o-machine-server`, or `.o-machine-server`).
 #[must_use]
 pub fn default_data_dir() -> PathBuf {
-    std::env::var_os(ENV_HOME)
-        .or_else(|| std::env::var_os(ENV_USERPROFILE))
-        .map_or_else(
-            || PathBuf::from(".o-machine"),
-            |home| PathBuf::from(home).join(".o-machine"),
-        )
+    resolve_home_subdir_from(".o-machine-server", |key| std::env::var_os(key))
 }
 
 /// Captures live status for every entry in [`ENV_SPECS`] (masking sensitive values).
@@ -306,17 +221,7 @@ pub fn env_status_snapshot() -> Vec<(&'static EnvVarSpec, EnvVarStatus)> {
 pub fn env_status_snapshot_from(
     lookup: impl Fn(&str) -> Option<String>,
 ) -> Vec<(&'static EnvVarSpec, EnvVarStatus)> {
-    ENV_SPECS
-        .iter()
-        .map(|spec| {
-            let status = match lookup(spec.name) {
-                None => EnvVarStatus::Unset,
-                Some(_) if spec.sensitive => EnvVarStatus::SetRedacted,
-                Some(val) => EnvVarStatus::Set(val),
-            };
-            (spec, status)
-        })
-        .collect()
+    host_env_status_snapshot_from(ENV_SPECS, lookup)
 }
 
 /// Applies all config-level environment overrides (`OMACHINE_*` and `RUST_LOG`) from the live process.
@@ -420,30 +325,6 @@ fn parse_env_bool(key: &str, raw: &str) -> Result<bool> {
         other => Err(ServerError::Config(format!(
             "invalid boolean '{other}' for {key} (expected true/false/1/0)"
         ))),
-    }
-}
-
-/// Authoritative provenance of a resolved static credential variable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EnvSource {
-    /// Supplied by the live process environment (Docker `-e`, systemd, shell `export`).
-    Process,
-    /// Loaded from `<data-dir>/secrets.env` (`0600`).
-    SecretsFile,
-    /// Staged in-memory during interactive onboarding prior to atomic disk persistence.
-    Staged,
-}
-
-impl EnvSource {
-    /// Human-readable short provenance label rendered in CLI tables and wizard prompts.
-    #[inline]
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Process => "process",
-            Self::SecretsFile => "secrets.env",
-            Self::Staged => "staged",
-        }
     }
 }
 
@@ -851,26 +732,4 @@ pub fn is_valid_env_key(key: &str) -> bool {
     };
     (first.is_ascii_alphabetic() || first == b'_')
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}
-
-fn verify_secret_file_permissions(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let meta = fs::metadata(path)?;
-        let mode = meta.permissions().mode() & 0o777;
-        if (mode & 0o077) != 0 {
-            return Err(ServerError::Config(format!(
-                "refusing to read '{}' with insecure permissions {:04o}; run `chmod 600 {}`",
-                path.display(),
-                mode,
-                path.display()
-            )));
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-    }
-    Ok(())
 }

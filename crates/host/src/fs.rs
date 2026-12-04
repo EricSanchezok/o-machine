@@ -2,20 +2,20 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Crash-safe atomic filesystem helpers (`temp -> write -> sync_all -> rename`) and POSIX
-//! `0700`/`0600` permission guards shared by `config` and `keystore`.
+//! Crash-safe atomic filesystem helpers (`temp -> write -> sync_all -> rename`), POSIX
+//! `0700`/`0600` permission guards, and lexical path normalization shared by O-Machine executables.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::error::{Result, ServerError};
+use crate::error::{HostError, Result};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Creates `dir` (and any missing parents) and enforces `0700` permissions on Unix.
-pub(crate) fn ensure_secure_dir(dir: &Path) -> Result<()> {
+pub fn ensure_secure_dir(dir: &Path) -> Result<()> {
     fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
@@ -26,21 +26,60 @@ pub(crate) fn ensure_secure_dir(dir: &Path) -> Result<()> {
 }
 
 /// Atomically writes `bytes` to `path` via a unique sibling temp file, `fsync`, and `rename`.
-pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     write_atomic_impl(path, bytes, false)
 }
 
 /// Atomically writes sensitive `bytes` to `path` with strict `0600` Unix permissions from creation.
-pub(crate) fn write_secret_0600_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+pub fn write_secret_0600_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     write_atomic_impl(path, bytes, true)
 }
 
 /// Atomically writes pretty-printed JSON (with trailing newline) to `path`.
-pub(crate) fn write_json_atomic<T: serde::Serialize>(path: &Path, val: &T) -> Result<()> {
+pub fn write_json_atomic<T: serde::Serialize>(path: &Path, val: &T) -> Result<()> {
     let mut bytes = serde_json::to_vec_pretty(val)
-        .map_err(|err| ServerError::Keystore(format!("serialize json failed: {err}")))?;
+        .map_err(|err| HostError::Serialization(format!("serialize json failed: {err}")))?;
     bytes.push(b'\n');
     write_bytes_atomic(path, &bytes)
+}
+
+/// Fails fast on Unix if `path` exposes group or other permission bits (`mode & 0o077 != 0`).
+pub fn verify_secret_file_permissions(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let meta = fs::metadata(path)?;
+        let mode = meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return Err(HostError::InsecurePermissions {
+                path: path.to_path_buf(),
+                mode,
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+/// Lexically normalizes `.` and `..` components without requiring `path` to exist on disk.
+#[must_use]
+pub fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 fn write_atomic_impl(path: &Path, bytes: &[u8], mode_0600: bool) -> Result<()> {
@@ -71,7 +110,7 @@ fn write_atomic_impl(path: &Path, bytes: &[u8], mode_0600: bool) -> Result<()> {
     })();
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp);
-        return Err(ServerError::Io(err));
+        return Err(HostError::Io(err));
     }
     Ok(())
 }

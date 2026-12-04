@@ -13,7 +13,7 @@ use kernel::SystemClock;
 use kernel::identity::RecoveryKey;
 use proto::identity::{FieldPatch, IdentityProfilePatch};
 
-use crate::cli::theme::{ColorMode, success_badge};
+use crate::cli::theme::{detect_color_mode, success_badge};
 use crate::cli::ui::{print_identity_card, print_recovery_key_banner};
 use crate::env::{OMACHINE_DATA_DIR, OMACHINE_RECOVERY_KEY, default_data_dir, process_var};
 use crate::error::{Result, ServerError};
@@ -142,7 +142,7 @@ fn run_update(args: &IdentityUpdateArgs) -> Result<()> {
                 "Identity profile updated (version {}).",
                 updated.profile.version
             ),
-            ColorMode::detect()
+            detect_color_mode()
         )
     );
     print_identity_card(&log, &updated);
@@ -167,7 +167,7 @@ fn run_rotate_key(args: &IdentityRotateKeyArgs) -> Result<()> {
                 "Signing key rotated (MachineId unchanged, rotation #{}).",
                 rotated.log.events.len() - 1
             ),
-            ColorMode::detect()
+            detect_color_mode()
         )
     );
     print_identity_card(&rotated.log, &rotated.profile);

@@ -14,7 +14,7 @@ use kernel::SystemClock;
 use kernel::identity::RecoveryKey;
 use proto::MachineId;
 
-use crate::cli::theme::{ColorMode, render_kv_table, success_badge};
+use crate::cli::theme::{detect_color_mode, render_kv_table, success_badge};
 use crate::cli::ui::{is_interactive_tty, print_recovery_key_banner};
 use crate::cli::wizard::run_interactive_init;
 use crate::config::{DaemonConfig, LogFormat, StorageSection};
@@ -137,7 +137,7 @@ impl InitArgs {
 /// interactive streaming wizard.
 #[derive(Debug, Clone)]
 pub struct InitParams {
-    /// Host root directory (`~/.o-machine` or `--data-dir`).
+    /// Host root directory (`~/.o-machine-server` or `--data-dir`).
     pub data_dir: PathBuf,
     /// Output path for starter `config.toml`.
     pub config_path: PathBuf,
@@ -279,7 +279,7 @@ pub(super) async fn run_init(args: InitArgs) -> Result<()> {
     };
 
     let result = execute_init(params, SystemClock::new().now_ms())?;
-    let color = ColorMode::detect();
+    let color = detect_color_mode();
     let rows = vec![
         ("MachineId", result.machine_id.to_string()),
         (

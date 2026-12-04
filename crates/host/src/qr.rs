@@ -18,7 +18,8 @@ use flate2::write::ZlibEncoder;
 use qrcode::{Color as QrColor, EcLevel, QrCode};
 
 use crate::env::TerminalGraphics;
-use crate::error::{Result, ServerError};
+use crate::error::{HostError, Result};
+use crate::theme::{ColorMode, accent, format_ttl_short, muted};
 
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 const INLINE_PNG_QUIET_MODULES: usize = 2;
@@ -53,6 +54,31 @@ pub fn render_adaptive_terminal_qr(
     }
 }
 
+/// Renders a cohesive, aligned pairing QR section (title + single-use expiry + 1:1 QR + URI)
+/// shared symmetrically by `o-machine-server serve` and `o-machine pair create`.
+#[must_use]
+pub fn render_pairing_qr_block(
+    title: &str,
+    ttl_ms: i64,
+    uri: &str,
+    mode: ColorMode,
+    graphics: TerminalGraphics,
+) -> String {
+    let ttl_label = format_ttl_short(ttl_ms);
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "\n  {} {}",
+        accent(title, mode),
+        muted(&format!("(single-use · expires in {ttl_label})"), mode)
+    );
+    if let Ok(qr) = render_adaptive_terminal_qr(uri, graphics, "  ") {
+        let _ = writeln!(out, "\n{qr}");
+    }
+    let _ = write!(out, "\n  {}", muted(uri, mode));
+    out
+}
+
 /// Encodes a [`QrCode`] into a crisp 8-bit grayscale ISO PNG (`0x00` dark modules on `0xFF` white canvas).
 pub fn encode_qr_png(code: &QrCode, quiet: usize, scale: usize) -> Result<Vec<u8>> {
     let matrix_w = code.width();
@@ -60,7 +86,7 @@ pub fn encode_qr_png(code: &QrCode, quiet: usize, scale: usize) -> Result<Vec<u8
     let total_modules = matrix_w + quiet * 2;
     let pixel_side = total_modules * scale;
     let dim_u32 = u32::try_from(pixel_side)
-        .map_err(|_| ServerError::InvalidArgument("QR PNG dimension overflow".to_owned()))?;
+        .map_err(|_| HostError::InvalidArgument("QR PNG dimension overflow".to_owned()))?;
 
     let mut raw_scanlines = Vec::with_capacity((pixel_side + 1) * pixel_side);
     for mod_r in 0..total_modules {
@@ -105,7 +131,7 @@ pub fn encode_qr_png(code: &QrCode, quiet: usize, scale: usize) -> Result<Vec<u8
 
 fn encode_qr_code(payload: &str) -> Result<QrCode> {
     QrCode::with_error_correction_level(payload.as_bytes(), EcLevel::L)
-        .map_err(|err| ServerError::InvalidArgument(format!("failed to encode QR code: {err}")))
+        .map_err(|err| HostError::InvalidArgument(format!("failed to encode QR code: {err}")))
 }
 
 fn format_iterm2_inline_png(png_bytes: &[u8], display_px: u32, indent: &str) -> String {
@@ -176,7 +202,7 @@ fn render_half_block_qr(code: &QrCode, quiet: usize, indent: &str) -> String {
 
 fn write_png_chunk(out: &mut Vec<u8>, chunk_type: [u8; 4], data: &[u8]) -> Result<()> {
     let len = u32::try_from(data.len())
-        .map_err(|_| ServerError::InvalidArgument("PNG chunk exceeds 4 GiB".to_owned()))?;
+        .map_err(|_| HostError::InvalidArgument("PNG chunk exceeds 4 GiB".to_owned()))?;
     out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(&chunk_type);
     out.extend_from_slice(data);

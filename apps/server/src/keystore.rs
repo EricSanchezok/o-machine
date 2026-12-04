@@ -18,8 +18,11 @@ use kernel::identity::{
 use proto::identity::{FieldPatch, IdentityLog, IdentityProfilePatch, SignedIdentityProfile};
 use zeroize::Zeroize;
 
+use host::fs::{
+    ensure_secure_dir, verify_secret_file_permissions, write_json_atomic, write_secret_0600_atomic,
+};
+
 use crate::error::{Result, ServerError};
-use crate::fs_atomic::{ensure_secure_dir, write_json_atomic, write_secret_0600_atomic};
 use crate::layout::ServerLayout;
 
 /// Filename of the `0600`-protected Ed25519 online signing private key.
@@ -188,7 +191,8 @@ impl Keystore {
 
     /// Atomically persists an updated [`SignedIdentityProfile`] to `identity_profile.json`.
     pub fn persist_profile(&self, profile: &SignedIdentityProfile) -> Result<()> {
-        write_json_atomic(&self.identity_profile_path(), profile)
+        write_json_atomic(&self.identity_profile_path(), profile)?;
+        Ok(())
     }
 
     /// Applies an [`IdentityProfilePatch`] offline using the `0600` signing key, increments
@@ -260,24 +264,12 @@ fn write_signing_key_0600(path: &Path, secret: &SigningKeySecret) -> Result<()> 
     );
     let res = write_secret_0600_atomic(path, encoded.as_bytes());
     encoded.zeroize();
-    res
+    res?;
+    Ok(())
 }
 
 fn read_signing_key_0600(path: &Path) -> Result<SigningKeySecret> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let meta = fs::metadata(path).map_err(|err| {
-            ServerError::Keystore(format!("cannot stat '{}': {err}", path.display()))
-        })?;
-        let mode = meta.permissions().mode() & 0o777;
-        if mode & 0o077 != 0 {
-            return Err(ServerError::Keystore(format!(
-                "insecure permissions {mode:04o} on '{}'; expected 0600 (chmod 600)",
-                path.display()
-            )));
-        }
-    }
+    verify_secret_file_permissions(path).map_err(|err| ServerError::Keystore(err.to_string()))?;
     let mut raw = fs::read_to_string(path)
         .map_err(|err| ServerError::Keystore(format!("cannot read '{}': {err}", path.display())))?;
     let parsed = (|| -> Result<SigningKeySecret> {

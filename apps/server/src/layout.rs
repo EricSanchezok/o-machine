@@ -8,9 +8,10 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use host::fs::{ensure_secure_dir, normalize_lexical};
+
 use crate::config::{CONFIG_FILE_NAME, DaemonConfig};
 use crate::error::{Result, ServerError};
-use crate::fs_atomic::ensure_secure_dir;
 
 /// Subdirectory holding the `0600 signing.key`, `identity_log.json`, and `identity_profile.json`.
 pub const IDENTITY_DIR_NAME: &str = "identity";
@@ -23,7 +24,7 @@ pub const WORKSPACE_DIR_NAME: &str = "workspace";
 /// Optional `0600` dotenv file holding operator/wizard-persisted static provider API keys.
 pub const SECRETS_ENV_FILE_NAME: &str = "secrets.env";
 
-/// Partitioned filesystem layout rooted at a server's `data_dir` (default `~/.o-machine`).
+/// Partitioned filesystem layout rooted at a server's `data_dir` (default `~/.o-machine-server`).
 ///
 /// ```text
 /// <root_dir>/               (0700)
@@ -84,7 +85,7 @@ impl ServerLayout {
         })
     }
 
-    /// Root server directory (`~/.o-machine` or `--data-dir`).
+    /// Root server directory (`~/.o-machine-server` or `--data-dir`).
     #[inline]
     #[must_use]
     pub fn root_dir(&self) -> &Path {
@@ -235,20 +236,4 @@ fn validate_workspace_isolation(
         }
     }
     Ok(())
-}
-
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push(comp);
-                }
-            }
-            other => out.push(other),
-        }
-    }
-    out
 }

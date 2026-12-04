@@ -6,6 +6,7 @@ members = [
     "crates/storage",
     "crates/oracle",
     "crates/gateway",
+    "crates/host",
     "apps/server",
 ]
 
@@ -21,7 +22,8 @@ proto = { path = "crates/proto" }
 kernel = { path = "crates/kernel" }
 storage = { path = "crates/storage" }
 oracle = { path = "crates/oracle" }
-gateway = { path = "crates/gateway" }
+gateway = { path = "crates/gateway", default-features = false }
+host = { path = "crates/host" }
 
 async-trait = "0.1.92"
 axum = { version = "0.8", features = ["ws", "http2"] }

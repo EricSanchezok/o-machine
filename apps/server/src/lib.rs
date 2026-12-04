@@ -12,7 +12,6 @@ pub mod cli;
 pub mod config;
 pub mod env;
 pub mod error;
-mod fs_atomic;
 pub mod keystore;
 pub mod layout;
 pub mod logging;

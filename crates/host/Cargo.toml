@@ -1,0 +1,25 @@
+[package]
+name = "host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Shared host-OS executable primitives for O-Machine surfaces (atomic 0600 fs, env descriptors, terminal theme, adaptive 1:1 QR)"
+
+[lib]
+test = false
+
+[dependencies]
+base64.workspace = true
+comfy-table.workspace = true
+flate2.workspace = true
+owo-colors.workspace = true
+qrcode.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

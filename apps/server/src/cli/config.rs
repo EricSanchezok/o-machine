@@ -14,7 +14,7 @@ use oracle::{DEFAULT_PROBE_TIMEOUT, ModelCatalog};
 
 use crate::assembly::{assemble_oracle, run_preflight};
 use crate::cli::theme::{
-    ColorMode, muted, render_env_table, render_header, render_provider_env_table,
+    detect_color_mode, muted, render_env_table, render_header, render_provider_env_table,
 };
 use crate::cli::ui::{
     is_interactive_tty, print_preflight_warnings, print_probe_card, print_validation_card,
@@ -134,7 +134,7 @@ pub(super) async fn run_config(cmd: ConfigCommand) -> Result<()> {
 }
 
 fn run_config_env(args: &ConfigEnvArgs) -> Result<()> {
-    let mode = ColorMode::detect();
+    let mode = detect_color_mode();
     let snapshot = env_status_snapshot();
     println!("{}", render_header("Environment Variables Registry", mode));
     println!("{}", render_env_table(&snapshot, mode));

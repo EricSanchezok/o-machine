@@ -21,7 +21,7 @@ use indicatif::{ProgressBar, ProgressStyle};
 use kernel::SystemClock;
 
 use crate::cli::init::{InitArgs, InitFlow, InitParams, execute_init};
-use crate::cli::theme::{ColorMode, accent, render_header, render_kv_table};
+use crate::cli::theme::{ColorMode, accent, detect_color_mode, render_header, render_kv_table};
 use crate::cli::wizard::model::{ModelSetupOutcome, run_model_setup};
 use crate::config::{DaemonConfig, LogFormat};
 use crate::env::SecretEnvOverlay;
@@ -32,7 +32,7 @@ use crate::layout::ServerLayout;
 /// Launches the interactive streaming setup wizard seeded with `config` (`Default < env < CLI`)
 /// and feeds collected answers into [`execute_init`].
 pub(super) async fn run_interactive_init(args: &InitArgs, mut config: DaemonConfig) -> Result<()> {
-    let mode = ColorMode::detect();
+    let mode = detect_color_mode();
     println!();
     cliclack::intro(render_header("Interactive Setup", mode))?;
 

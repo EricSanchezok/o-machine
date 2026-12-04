@@ -6,12 +6,12 @@
 
 use std::process::ExitCode;
 
-use o_machine_server::cli::theme::{ColorMode, error_badge};
+use o_machine_server::cli::theme::{detect_color_mode, error_badge};
 
 #[tokio::main]
 async fn main() -> ExitCode {
     if let Err(err) = o_machine_server::cli::run().await {
-        eprintln!("{}", error_badge(&err.to_string(), ColorMode::detect()));
+        eprintln!("{}", error_badge(&err.to_string(), detect_color_mode()));
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS

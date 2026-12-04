@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use crate::config::schema::redacted_secret_label;
 use crate::env::{apply_env_overrides_from, apply_process_env_overrides};
 use crate::error::{Result, ServerError};
-use crate::fs_atomic::write_bytes_atomic;
+use host::fs::write_bytes_atomic;
 
 pub use schema::{
     CONFIG_SCHEMA_VERSION, DEFAULT_BIND, DEFAULT_LOG_FILE_PREFIX, DEFAULT_LOG_LEVEL, DEFAULT_MODEL,

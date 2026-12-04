@@ -1,0 +1,86 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use host::{
+    HostError, ensure_secure_dir, normalize_lexical, verify_secret_file_permissions,
+    write_bytes_atomic, write_json_atomic, write_secret_0600_atomic,
+};
+use serde_json::json;
+
+use crate::TestResult;
+
+static COUNTER: AtomicU64 = AtomicU64::new(1);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "o-machine-host-unit-{label}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn atomic_writes_and_0600_permission_verification_work_end_to_end() -> TestResult {
+    let tmp = TempDir::new("fs");
+    ensure_secure_dir(&tmp.0)?;
+
+    let plain = tmp.0.join("nested/hello.txt");
+    write_bytes_atomic(&plain, b"hello world")?;
+    assert_eq!(fs::read(&plain)?, b"hello world");
+
+    let json_path = tmp.0.join("meta.json");
+    write_json_atomic(&json_path, &json!({ "ok": true }))?;
+    assert!(fs::read_to_string(&json_path)?.contains("\"ok\": true"));
+
+    let secret = tmp.0.join("tokens/default.token");
+    write_secret_0600_atomic(&secret, b"om_tok_secret\n")?;
+    verify_secret_file_permissions(&secret)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(fs::metadata(&tmp.0)?.permissions().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(&secret)?.permissions().mode() & 0o777, 0o600);
+
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o644))?;
+        let Err(err) = verify_secret_file_permissions(&secret) else {
+            return Err("expected 0644 secret file to fail permission check".into());
+        };
+        assert!(matches!(
+            err,
+            HostError::InsecurePermissions { mode: 0o644, .. }
+        ));
+        assert!(err.to_string().contains("chmod 600"));
+    }
+
+    Ok(())
+}
+
+#[test]
+fn normalize_lexical_collapses_dot_and_parent_segments() {
+    assert_eq!(
+        normalize_lexical(Path::new("/var/lib/./o-machine/../o-machine-server/data")),
+        PathBuf::from("/var/lib/o-machine-server/data")
+    );
+    assert_eq!(
+        normalize_lexical(Path::new("a/./b/../c")),
+        PathBuf::from("a/c")
+    );
+}

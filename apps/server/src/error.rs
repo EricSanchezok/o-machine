@@ -36,6 +36,10 @@ pub enum ServerError {
     #[error("gateway error: {0}")]
     Gateway(#[from] gateway::GatewayError),
 
+    /// Shared host filesystem, permission, or terminal utility failure.
+    #[error("{0}")]
+    Host(#[from] host::HostError),
+
     /// Invalid CLI argument or runtime invocation.
     #[error("invalid argument: {0}")]
     InvalidArgument(String),

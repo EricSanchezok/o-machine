@@ -22,8 +22,8 @@ use tracing_subscriber::{EnvFilter, Layer as _, fmt};
 use crate::config::{FileLoggingSection, LogFormat, LogRotation, LoggingSection};
 use crate::env::{RUST_LOG, has_rust_log, is_no_color_set, process_var};
 use crate::error::{Result, ServerError};
-use crate::fs_atomic::ensure_secure_dir;
 use crate::layout::ServerLayout;
+use host::fs::ensure_secure_dir;
 
 /// RAII flush guard keeping the background non-blocking log writer alive until process shutdown.
 ///
