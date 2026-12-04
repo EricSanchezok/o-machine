@@ -30,7 +30,8 @@ pub use server::{GatewayServer, ServerConfig};
 
 #[cfg(feature = "client")]
 pub use client::{
-    BlobUploadReceipt, CapabilityConnection, CapabilityEvent, ClientConfig, CreatePairingRequest,
-    CreatedPairingTicket, DataConnection, DataEvent, HealthStatus, OMachineClient, PairedClient,
-    ReconnectPolicy, ResilientCapabilityConnection, ResilientDataConnection,
+    BlobSweepReport, BlobUploadReceipt, CapabilityConnection, CapabilityEvent, CapabilitySnapshot,
+    ClientConfig, CreatePairingRequest, CreatedPairingTicket, DataConnection, DataEvent,
+    HealthStatus, OMachineClient, PairedClient, ReconnectPolicy, ResilientCapabilityConnection,
+    ResilientDataConnection, StatusSnapshot,
 };

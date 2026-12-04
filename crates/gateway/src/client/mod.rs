@@ -7,6 +7,7 @@
 //! multi-endpoint automatic failover, cryptographic identity verification, and QR pairing.
 
 mod capability;
+mod control;
 mod data;
 mod endpoints;
 mod identity;
@@ -34,6 +35,7 @@ use crate::protocol::{
 use endpoints::EndpointPool;
 
 pub use capability::{CapabilityConnection, CapabilityEvent, ResilientCapabilityConnection};
+pub use control::{BlobSweepReport, CapabilitySnapshot, StatusSnapshot};
 pub use data::{DataConnection, DataEvent, ResilientDataConnection};
 pub use identity::{CreatePairingRequest, CreatedPairingTicket, PairedClient};
 

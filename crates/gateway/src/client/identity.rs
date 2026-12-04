@@ -249,14 +249,8 @@ impl OMachineClient {
         let payload = serde_json::to_value(patch).map_err(|err| {
             GatewayError::Codec(format!("serialize IdentityProfilePatch failed: {err}"))
         })?;
-        let resp = self.control("identity.update_profile", payload).await?;
-        if !resp.ok {
-            return Err(control_failure_error(
-                "identity.update_profile",
-                &resp.payload,
-            ));
-        }
-        let profile_val = resp.payload.get("profile").cloned().ok_or_else(|| {
+        let payload = self.control_ok("identity.update_profile", payload).await?;
+        let profile_val = payload.get("profile").cloned().ok_or_else(|| {
             GatewayError::Codec("identity.update_profile response missing 'profile'".to_owned())
         })?;
         let signed: SignedIdentityProfile = serde_json::from_value(profile_val).map_err(|err| {
@@ -275,26 +269,16 @@ impl OMachineClient {
         let payload = serde_json::to_value(req).map_err(|err| {
             GatewayError::Codec(format!("serialize CreatePairingRequest failed: {err}"))
         })?;
-        let resp = self.control("pair.create", payload).await?;
-        if !resp.ok {
-            return Err(control_failure_error("pair.create", &resp.payload));
-        }
-        serde_json::from_value(resp.payload).map_err(|err| {
+        let resp = self.control_ok("pair.create", payload).await?;
+        serde_json::from_value(resp).map_err(|err| {
             GatewayError::Codec(format!("decode CreatedPairingTicket failed: {err}"))
         })
     }
 
     /// Lists currently active unredeemed pairing tickets via Control Plane `"pair.list"`.
     pub async fn list_pairing_tickets(&self) -> Result<Vec<PairingTicketSummary>> {
-        let resp = self.control("pair.list", json!({})).await?;
-        if !resp.ok {
-            return Err(control_failure_error("pair.list", &resp.payload));
-        }
-        let val = resp
-            .payload
-            .get("tickets")
-            .cloned()
-            .unwrap_or_else(|| json!([]));
+        let resp = self.control_ok("pair.list", json!({})).await?;
+        let val = resp.get("tickets").cloned().unwrap_or_else(|| json!([]));
         serde_json::from_value(val)
             .map_err(|err| GatewayError::Codec(format!("decode pair.list tickets failed: {err}")))
     }
@@ -302,13 +286,9 @@ impl OMachineClient {
     /// Revokes an unredeemed pairing ticket by `ticket_id` via Control Plane `"pair.revoke"`.
     pub async fn revoke_pairing_ticket(&self, ticket_id: &str) -> Result<bool> {
         let resp = self
-            .control("pair.revoke", json!({ "ticket_id": ticket_id }))
+            .control_ok("pair.revoke", json!({ "ticket_id": ticket_id }))
             .await?;
-        if !resp.ok {
-            return Err(control_failure_error("pair.revoke", &resp.payload));
-        }
         Ok(resp
-            .payload
             .get("revoked")
             .and_then(proto::Value::as_bool)
             .unwrap_or(false))
@@ -331,20 +311,4 @@ fn verify_snapshot_or_mismatch(
     verify_identity_snapshot(snapshot, expected_machine_id, expected_nonce)
         .map(|_| ())
         .map_err(|err| GatewayError::IdentityVerification(err.to_string()))
-}
-
-fn control_failure_error(op: &str, payload: &proto::Value) -> GatewayError {
-    let msg = payload
-        .get("error")
-        .and_then(proto::Value::as_str)
-        .unwrap_or("control operation failed");
-    match payload.get("code").and_then(proto::Value::as_str) {
-        Some("unauthorized") => GatewayError::Unauthorized(msg.to_owned()),
-        Some("invalid_argument") => GatewayError::InvalidArgument(msg.to_owned()),
-        Some("not_found") => GatewayError::NotFound(msg.to_owned()),
-        _ => GatewayError::Http {
-            status: 400,
-            message: format!("{op}: {msg}"),
-        },
-    }
 }

@@ -8,9 +8,8 @@
 use std::fmt::Write as _;
 use std::sync::RwLock;
 
-use proto::{SourceId, Value};
+use proto::SourceId;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use sha2::{Digest as _, Sha256};
 
 use crate::error::{KernelError, Result};
@@ -72,6 +71,17 @@ impl TokenPolicy {
             allow_capability: true,
         }
     }
+}
+
+/// Non-secret summary of an active bearer token returned by Control Plane `"token.list"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenSummary {
+    /// Stable identifier assigned when the token was minted or registered.
+    pub id: String,
+    /// `true` when persisted in `StateStore` (survives restart and revocable via `"token.revoke"`).
+    pub persisted: bool,
+    /// Authorization policy (`source_id` and granted planes) bound to this token.
+    pub policy: TokenPolicy,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -289,7 +299,7 @@ impl TokenStore {
             .len()
     }
 
-    pub(super) fn list_metadata(&self) -> Vec<Value> {
+    pub(super) fn list_summaries(&self) -> Vec<TokenSummary> {
         let mut list: Vec<TokenRecord> = self
             .records
             .read()
@@ -297,12 +307,10 @@ impl TokenStore {
             .clone();
         list.sort_by(|a, b| a.id.cmp(&b.id));
         list.into_iter()
-            .map(|rec| {
-                json!({
-                    "id": rec.id,
-                    "persisted": rec.persisted,
-                    "policy": rec.policy,
-                })
+            .map(|rec| TokenSummary {
+                id: rec.id,
+                persisted: rec.persisted,
+                policy: rec.policy,
             })
             .collect()
     }

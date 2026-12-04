@@ -74,7 +74,7 @@ pub(super) async fn dispatch_control_op(gw: &Gateway, op: &str, payload: Value) 
             Ok(json!({ "bot": bot }))
         }
         "event.list" => control_event_list(gw, &payload).await,
-        "token.list" => Ok(json!({ "tokens": gw.tokens.list_metadata() })),
+        "token.list" => Ok(json!({ "tokens": gw.tokens.list_summaries() })),
         "token.put" => control_token_put(gw, &payload).await,
         "token.revoke" => {
             let id = required_str(&payload, "id")?;

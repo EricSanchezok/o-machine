@@ -145,3 +145,66 @@ async fn blobs_support_raw_upload_head_get_etag_304_range_206_416_and_413() -> T
     assert!(matches!(too_big, Err(GatewayError::PayloadTooLarge { .. })));
     Ok(())
 }
+
+#[tokio::test]
+async fn typed_control_sdk_round_trips_status_config_slots_tokens_bots_usage_and_blobs()
+-> TestResult {
+    use kernel::runtime::{ModelOverridePatch, RuntimeConfigPatch};
+    use kernel::store::BotQuery;
+
+    let rig = GatewayTestRig::start().await?;
+    let admin = rig.client(TOKEN_CONTROL)?;
+
+    let status = admin.status().await?;
+    assert!(!status.models.is_empty());
+
+    let models = admin.list_models().await?;
+    assert_eq!(models, status.models);
+
+    let caps = admin.list_capabilities().await?;
+    assert_eq!(caps.capabilities, status.capabilities);
+
+    let cfg = admin.get_config().await?;
+    let patched = admin
+        .patch_config(&RuntimeConfigPatch {
+            bot_model: ModelOverridePatch::Set(cfg.default_model.clone()),
+            ..RuntimeConfigPatch::default()
+        })
+        .await?;
+    assert_eq!(
+        patched.bot_model.as_deref(),
+        Some(cfg.default_model.as_str())
+    );
+
+    assert_eq!(admin.put_slot("persona", "Be crisp and helpful.").await?, 1);
+    let slots = admin.list_slots().await?;
+    assert_eq!(slots.len(), 1);
+    assert_eq!(slots[0].slot_id, "persona");
+    assert!(admin.delete_slot("persona").await?);
+    assert!(admin.list_slots().await?.is_empty());
+
+    let roster = admin.roster_bots().await?;
+    assert!(roster.is_empty());
+    let page = admin.query_bots(&BotQuery::default()).await?;
+    assert!(page.items.is_empty());
+
+    let tokens = admin.list_tokens().await?;
+    assert!(!tokens.is_empty());
+    assert!(!admin.revoke_token("nonexistent-token-id").await?);
+
+    let summary = admin.usage_summary(None, None, None).await?;
+    assert_eq!(summary.calls, 0);
+    assert!(
+        admin
+            .list_usage(None, None, None, Some(10))
+            .await?
+            .is_empty()
+    );
+
+    let events = admin.list_events("foreground", 0, Some(20)).await?;
+    assert!(events.is_empty());
+
+    let sweep = admin.sweep_blobs(Some(0)).await?;
+    assert_eq!(sweep.removed, 0);
+    Ok(())
+}
