@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! `o-machine-server identity { show | update | rotate-key }` cryptographic identity management
+//! `oms identity { show | update | rotate-key }` cryptographic identity management
 //! subcommands operating directly on the isolated `<data-dir>/identity/` [`Keystore`].
 
 use std::path::PathBuf;
@@ -22,7 +22,7 @@ use crate::error::{Result, ServerError};
 use crate::keystore::Keystore;
 use crate::layout::ServerLayout;
 
-/// Subcommands under `o-machine-server identity`.
+/// Subcommands under `oms identity`.
 #[derive(Debug, Subcommand)]
 pub enum IdentityCommand {
     /// Verify and print this server's `MachineId`, rotation sequence, and signed profile offline.
@@ -33,7 +33,7 @@ pub enum IdentityCommand {
     RotateKey(IdentityRotateKeyArgs),
 }
 
-/// CLI arguments for `o-machine-server identity show`.
+/// CLI arguments for `oms identity show`.
 #[derive(Debug, Args)]
 pub struct IdentityShowArgs {
     /// Host data directory containing `identity/identity_log.json` and `identity/identity_profile.json`.
@@ -41,7 +41,7 @@ pub struct IdentityShowArgs {
     pub data_dir: PathBuf,
 }
 
-/// CLI arguments for `o-machine-server identity update`.
+/// CLI arguments for `oms identity update`.
 #[derive(Debug, Args)]
 pub struct IdentityUpdateArgs {
     /// Host data directory containing `identity/signing.key` (`0600`).
@@ -64,7 +64,7 @@ pub struct IdentityUpdateArgs {
     pub endpoints: Vec<String>,
 }
 
-/// CLI arguments for `o-machine-server identity rotate-key`.
+/// CLI arguments for `oms identity rotate-key`.
 #[derive(Debug, Args)]
 pub struct IdentityRotateKeyArgs {
     /// Host data directory containing `identity/identity_log.json` and `identity/signing.key`.

@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Local multi-machine profile management: `o-machine machine { list | use | remove }`.
+//! Local multi-machine profile management: `om machine { list | use | remove }`.
 
 use clap::{Args, Subcommand};
 use host::theme::{muted, success_badge};
@@ -13,7 +13,7 @@ use crate::env::detect_color_mode;
 use crate::error::Result;
 use crate::target::{ConnectionTarget, TargetOptions};
 
-/// Subcommands under `o-machine machine`.
+/// Subcommands under `om machine`.
 #[derive(Debug, Subcommand)]
 pub enum MachineCommand {
     /// List all paired machines stored in `machines.toml`.
@@ -75,7 +75,7 @@ pub fn run_machine(target_opts: &TargetOptions, cmd: MachineCommand, json_out: b
                     "{}",
                     muted(
                         &format!(
-                            "Tip: to revoke server access as well, run `o-machine token revoke {}` from another paired device.",
+                            "Tip: to revoke server access as well, run `om token revoke {}` from another paired device.",
                             removed.token_id
                         ),
                         mode

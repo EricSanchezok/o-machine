@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Presentation formatters for `o-machine` subcommands, delegating visual palette, rounded UTF-8
+//! Presentation formatters for `om` subcommands, delegating visual palette, rounded UTF-8
 //! tables, and adaptive 1:1 inline PNG QR codes to [`host::theme`] and [`host::qr`].
 
 mod identity;

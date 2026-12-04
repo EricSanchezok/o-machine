@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! `o-machine-server config { validate | show | env | probe }` operator inspection and
+//! `oms config { validate | show | env | probe }` operator inspection and
 //! connectivity verification subcommands.
 
 use std::path::PathBuf;
@@ -26,7 +26,7 @@ use crate::env::{
 use crate::error::{Result, ServerError};
 use crate::layout::ServerLayout;
 
-/// Subcommands under `o-machine-server config`.
+/// Subcommands under `oms config`.
 #[derive(Debug, Subcommand)]
 pub enum ConfigCommand {
     /// Load, merge (`OMACHINE_*` / `RUST_LOG` env), and validate `config.toml`, `secrets.env`, layout isolation, and preflight checks.
@@ -50,7 +50,7 @@ pub struct ConfigPathArgs {
     pub config: Option<PathBuf>,
 }
 
-/// CLI arguments for `o-machine-server config env`.
+/// CLI arguments for `oms config env`.
 #[derive(Debug, Args)]
 pub struct ConfigEnvArgs {
     /// Host data directory used to inspect optional `0600 secrets.env` alongside process env vars.
@@ -58,7 +58,7 @@ pub struct ConfigEnvArgs {
     pub data_dir: PathBuf,
 }
 
-/// Output format for `o-machine-server config show`.
+/// Output format for `oms config show`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ConfigOutputFormat {
     /// Pretty-printed TOML (default).
@@ -68,7 +68,7 @@ pub enum ConfigOutputFormat {
     Json,
 }
 
-/// CLI arguments for `o-machine-server config show`.
+/// CLI arguments for `oms config show`.
 #[derive(Debug, Args)]
 pub struct ConfigShowArgs {
     /// Host data directory containing default `config.toml`.
@@ -82,7 +82,7 @@ pub struct ConfigShowArgs {
     pub format: ConfigOutputFormat,
 }
 
-/// CLI arguments for `o-machine-server config probe`.
+/// CLI arguments for `oms config probe`.
 #[derive(Debug, Args)]
 pub struct ConfigProbeArgs {
     /// Host data directory containing `config.toml` and optional `0600 secrets.env`.

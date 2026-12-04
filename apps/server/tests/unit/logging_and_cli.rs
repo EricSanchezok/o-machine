@@ -134,14 +134,14 @@ fn theme_helpers_render_cleanly_in_plain_and_color_modes() {
 fn server_cli_parser_supports_pair_flags_and_rejects_removed_bootstrap_flag() -> TestResult {
     Cli::command().debug_assert();
 
-    let parsed = Cli::try_parse_from(["o-machine-server", "serve", "--pair"])?;
+    let parsed = Cli::try_parse_from(["oms", "serve", "--pair"])?;
     assert!(matches!(parsed.command, Command::Serve(ref s) if s.pair && !s.no_pair));
 
-    let parsed = Cli::try_parse_from(["o-machine-server", "serve", "--no-pair"])?;
+    let parsed = Cli::try_parse_from(["oms", "serve", "--no-pair"])?;
     assert!(matches!(parsed.command, Command::Serve(ref s) if !s.pair && s.no_pair));
 
-    assert!(Cli::try_parse_from(["o-machine-server", "serve", "--pair", "--no-pair"]).is_err());
-    assert!(Cli::try_parse_from(["o-machine-server", "serve", "--bootstrap-pair"]).is_err());
+    assert!(Cli::try_parse_from(["oms", "serve", "--pair", "--no-pair"]).is_err());
+    assert!(Cli::try_parse_from(["oms", "serve", "--bootstrap-pair"]).is_err());
     Ok(())
 }
 
@@ -153,7 +153,7 @@ fn format_serve_launch_command_omits_default_paths_and_quotes_spaces() {
     // Default data dir + default config -> clean bare command.
     assert_eq!(
         format_serve_launch_command(&default_dir, &default_cfg, &default_dir),
-        "o-machine-server serve"
+        "oms serve"
     );
     // Lexically equivalent path with trailing dot/slash still counts as default.
     assert_eq!(
@@ -162,24 +162,24 @@ fn format_serve_launch_command_omits_default_paths_and_quotes_spaces() {
             &default_cfg,
             &default_dir
         ),
-        "o-machine-server serve"
+        "oms serve"
     );
     // Custom data dir includes --data-dir only.
     let custom_dir = PathBuf::from("/tmp/om-demo-v2");
     assert_eq!(
         format_serve_launch_command(&custom_dir, &custom_dir.join("config.toml"), &default_dir),
-        "o-machine-server serve --data-dir /tmp/om-demo-v2"
+        "oms serve --data-dir /tmp/om-demo-v2"
     );
     // Whitespace in custom paths is single-quoted for safe copy-paste.
     let spaced_dir = PathBuf::from("/tmp/my server");
     assert_eq!(
         format_serve_launch_command(&spaced_dir, &spaced_dir.join("config.toml"), &default_dir),
-        "o-machine-server serve --data-dir '/tmp/my server'"
+        "oms serve --data-dir '/tmp/my server'"
     );
     // Non-default config path is appended cleanly.
     let custom_cfg = PathBuf::from("/etc/o-machine/prod.toml");
     assert_eq!(
         format_serve_launch_command(&default_dir, &custom_cfg, &default_dir),
-        "o-machine-server serve --config /etc/o-machine/prod.toml"
+        "oms serve --config /etc/o-machine/prod.toml"
     );
 }

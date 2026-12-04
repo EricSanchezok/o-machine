@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Shared local file loader, MIME detector, and zero-Base64 `BlobData` uploader producing
-//! [`proto::event::Part::Blob`] references for both `o-machine chat` (`/attach`) and `o-machine ask` (`--attach`).
+//! [`proto::event::Part::Blob`] references for both `om chat` (`/attach`) and `om ask` (`--attach`).
 
 use std::path::Path;
 

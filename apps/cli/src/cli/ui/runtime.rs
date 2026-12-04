@@ -18,7 +18,7 @@ use proto::event::{Event, EventKind};
 use crate::cli::ui::{format_bot_status, format_bytes, format_parts_text, truncate_single_line};
 use crate::env::detect_color_mode;
 
-/// Prints the `o-machine status` summary card.
+/// Prints the `om status` summary card.
 pub fn print_status_card(machine_label: &str, endpoint: &str, snapshot: &StatusSnapshot) {
     let mode = detect_color_mode();
     println!(
@@ -27,7 +27,7 @@ pub fn print_status_card(machine_label: &str, endpoint: &str, snapshot: &StatusS
     );
 }
 
-/// Renders a formatted status card string (shared by `o-machine status` and REPL `/status`).
+/// Renders a formatted status card string (shared by `om status` and REPL `/status`).
 #[must_use]
 pub fn render_status_string(
     machine_label: &str,
@@ -99,7 +99,7 @@ pub fn render_status_string(
     )
 }
 
-/// Renders a specialist Bot roster table string (shared by `o-machine bot list` and REPL `/bots`).
+/// Renders a specialist Bot roster table string (shared by `om bot list` and REPL `/bots`).
 #[must_use]
 pub fn render_bots_table_string(bots: &[BotSummary], mode: ColorMode) -> String {
     if bots.is_empty() {
@@ -257,7 +257,7 @@ pub fn print_runtime_config_card(cfg: &RuntimeConfigView) {
     println!("{}", render_kv_table(&rows, mode));
 }
 
-/// Renders a usage summary string (shared by `o-machine usage` and REPL `/usage`).
+/// Renders a usage summary string (shared by `om usage` and REPL `/usage`).
 #[must_use]
 pub fn render_usage_summary_string(summary: &UsageSummary, mode: ColorMode) -> String {
     let rows = vec![
@@ -363,7 +363,7 @@ pub fn print_events_list(events: &[Event]) {
     );
 }
 
-/// Prints metadata for a binary blob (`o-machine blob head`).
+/// Prints metadata for a binary blob (`om blob head`).
 pub fn print_blob_meta_card(meta: &BlobMeta) {
     let mode = detect_color_mode();
     let rows = vec![
@@ -380,7 +380,7 @@ pub fn print_blob_meta_card(meta: &BlobMeta) {
     println!("{}", render_kv_table(&rows, mode));
 }
 
-/// Prints a blob sweep report (`o-machine blob sweep`).
+/// Prints a blob sweep report (`om blob sweep`).
 pub fn print_blob_sweep_report(report: BlobSweepReport) {
     let mode = detect_color_mode();
     println!(

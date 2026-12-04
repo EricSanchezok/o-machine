@@ -16,7 +16,7 @@ use crate::env::SecretEnvOverlay;
 use crate::error::Result;
 use crate::layout::ServerLayout;
 
-/// Startup diagnostic report produced during component assembly or `o-machine-server config validate`.
+/// Startup diagnostic report produced during component assembly or `oms config validate`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreflightReport {
     /// Active persistence backend identifier (e.g. `"in_memory"`).
@@ -108,7 +108,7 @@ fn build_preflight_report(config: &DaemonConfig, oracle_cfg: &OracleConfig) -> P
     if oracle_cfg.providers.is_empty() {
         warnings.push(
             "no LLM providers are currently configured; set provider API key env vars \
-             (e.g. OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY), run `o-machine-server init`, \
+             (e.g. OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY), run `oms init`, \
              or declare [oracle.providers] in config.toml"
                 .to_owned(),
         );

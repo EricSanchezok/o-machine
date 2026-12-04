@@ -231,7 +231,7 @@ impl MachineStore {
                 })
                 .ok_or_else(|| {
                     CliError::Config(
-                        "no paired O-Machine configured yet; run `o-machine pair join <uri>` \
+                        "no paired O-Machine configured yet; run `om pair join <uri>` \
                          (or pass --endpoint and --token)"
                             .to_owned(),
                     )
@@ -240,7 +240,7 @@ impl MachineStore {
 
         let profile = cfg.machines.get(&resolved_name).cloned().ok_or_else(|| {
             CliError::Store(format!(
-                "machine profile '{resolved_name}' not found; run `o-machine machine list`"
+                "machine profile '{resolved_name}' not found; run `om machine list`"
             ))
         })?;
 
@@ -259,7 +259,7 @@ impl MachineStore {
         let mut cfg = self.load_config()?;
         let Some(profile) = cfg.machines.get(clean).cloned() else {
             return Err(CliError::Store(format!(
-                "machine profile '{clean}' not found; run `o-machine machine list`"
+                "machine profile '{clean}' not found; run `om machine list`"
             )));
         };
         cfg.active_machine = Some(clean.to_owned());
@@ -270,13 +270,13 @@ impl MachineStore {
     /// Removes a paired profile from `machines.toml` and deletes its local `0600` token file.
     ///
     /// Note: removing a local profile does not revoke the token on the remote server; use
-    /// `o-machine token revoke <id>` beforehand if you want server-side revocation.
+    /// `om token revoke <id>` beforehand if you want server-side revocation.
     pub fn remove_machine(&self, name: &str) -> Result<MachineProfile> {
         let clean = validate_machine_name(name)?;
         let mut cfg = self.load_config()?;
         let Some(removed) = cfg.machines.remove(clean) else {
             return Err(CliError::Store(format!(
-                "machine profile '{clean}' not found; run `o-machine machine list`"
+                "machine profile '{clean}' not found; run `om machine list`"
             )));
         };
         if cfg.active_machine.as_deref() == Some(clean) {
@@ -324,7 +324,7 @@ impl MachineStore {
 fn read_token_0600(path: &Path) -> Result<StoredToken> {
     if !path.exists() {
         return Err(CliError::Store(format!(
-            "bearer token file '{}' is missing; re-pair with `o-machine pair join <uri>`",
+            "bearer token file '{}' is missing; re-pair with `om pair join <uri>`",
             path.display()
         )));
     }

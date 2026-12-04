@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Interactive "Inference First" LLM provider, single-track credential, model catalog selection,
-//! and optional live connectivity verification sub-flow for `o-machine-server init`.
+//! and optional live connectivity verification sub-flow for `oms init`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -91,7 +91,7 @@ pub(super) async fn run_model_setup(
         let selection = match choice {
             ProviderChoice::Skip => {
                 cliclack::log::info(
-                    "Skipped model setup. You can export provider API keys or run `o-machine-server config probe` later.",
+                    "Skipped model setup. You can export provider API keys or run `oms config probe` later.",
                 )?;
                 return Ok(ModelSetupOutcome {
                     default_model: base.kernel.default_model.clone(),

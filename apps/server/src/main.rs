@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Thin binary entrypoint for `o-machine-server`.
+//! Thin binary entrypoint for `oms` (`o-machine-server`).
 
 use std::process::ExitCode;
 

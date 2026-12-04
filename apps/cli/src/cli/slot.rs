@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Static prompt slot management: `o-machine slot { list | set | delete }`.
+//! Static prompt slot management: `om slot { list | set | delete }`.
 
 use std::path::PathBuf;
 
@@ -15,7 +15,7 @@ use crate::env::detect_color_mode;
 use crate::error::{CliError, Result};
 use crate::target::{ConnectionTarget, TargetOptions};
 
-/// Subcommands under `o-machine slot`.
+/// Subcommands under `om slot`.
 #[derive(Debug, Subcommand)]
 pub enum SlotCommand {
     /// List active `Zone 0C` static prompt slots.
@@ -26,7 +26,7 @@ pub enum SlotCommand {
     Delete(SlotDeleteArgs),
 }
 
-/// CLI arguments for `o-machine slot set`.
+/// CLI arguments for `om slot set`.
 #[derive(Debug, Args)]
 pub struct SlotSetArgs {
     /// Unique static slot identifier (e.g. `"persona"`, `"style"`).
@@ -39,7 +39,7 @@ pub struct SlotSetArgs {
     pub file: Option<PathBuf>,
 }
 
-/// CLI arguments for `o-machine slot delete`.
+/// CLI arguments for `om slot delete`.
 #[derive(Debug, Args)]
 pub struct SlotDeleteArgs {
     /// Identifier of the static slot to remove.

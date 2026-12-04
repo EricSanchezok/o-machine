@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Scriptable one-shot query command (`o-machine ask`) supporting piped `stdin`, zero-Base64
+//! Scriptable one-shot query command (`om ask`) supporting piped `stdin`, zero-Base64
 //! multimodal `--attach`, `--urgent` barge-in, `--show-thinking` to `stderr`, and `--json`.
 
 use std::io::IsTerminal as _;
@@ -24,7 +24,7 @@ use crate::env::detect_color_mode;
 use crate::error::{CliError, Result};
 use crate::target::{ConnectionTarget, TargetOptions};
 
-/// CLI arguments for `o-machine ask`.
+/// CLI arguments for `om ask`.
 #[derive(Debug, Args)]
 pub struct AskArgs {
     /// Prompt text to send (optional when piping `stdin` or passing `--attach`).
@@ -54,7 +54,7 @@ pub struct AskOutcome {
     pub text: String,
 }
 
-/// Runs `o-machine ask` from CLI arguments and optional piped `stdin`.
+/// Runs `om ask` from CLI arguments and optional piped `stdin`.
 pub async fn run_ask(target_opts: &TargetOptions, args: &AskArgs, json_out: bool) -> Result<()> {
     if args.timeout_secs == 0 {
         return Err(CliError::InvalidArgument(

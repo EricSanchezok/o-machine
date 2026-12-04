@@ -62,12 +62,12 @@ fn cli_parser_covers_all_symmetrical_subcommands_and_rejects_conflicts() -> Test
     // Verify zero global/local flag collisions across the entire clap command tree.
     Cli::command().debug_assert();
 
-    let cli = Cli::try_parse_from(["o-machine", "--json", "status"])?;
+    let cli = Cli::try_parse_from(["om", "--json", "status"])?;
     assert!(cli.json);
     assert!(matches!(cli.command, Command::Status));
 
     let cli = Cli::try_parse_from([
-        "o-machine",
+        "om",
         "pair",
         "join",
         "om://p/test",
@@ -89,7 +89,7 @@ fn cli_parser_covers_all_symmetrical_subcommands_and_rejects_conflicts() -> Test
     ));
 
     // Bare `pair create` mints an open full-peer ticket (`source: None`, `planes: Full`).
-    let cli = Cli::try_parse_from(["o-machine", "pair", "create"])?;
+    let cli = Cli::try_parse_from(["om", "pair", "create"])?;
     assert!(matches!(
         cli.command,
         Command::Pair {
@@ -98,7 +98,7 @@ fn cli_parser_covers_all_symmetrical_subcommands_and_rejects_conflicts() -> Test
     ));
 
     let cli = Cli::try_parse_from([
-        "o-machine",
+        "om",
         "pair",
         "create",
         "--source",
@@ -118,7 +118,7 @@ fn cli_parser_covers_all_symmetrical_subcommands_and_rejects_conflicts() -> Test
     ));
 
     // Singular `machine` and alias `machines` both parse cleanly.
-    let cli = Cli::try_parse_from(["o-machine", "machines", "use", "local"])?;
+    let cli = Cli::try_parse_from(["om", "machines", "use", "local"])?;
     assert!(matches!(
         cli.command,
         Command::Machine {
@@ -126,15 +126,7 @@ fn cli_parser_covers_all_symmetrical_subcommands_and_rejects_conflicts() -> Test
         } if a.name == "local"
     ));
 
-    let cli = Cli::try_parse_from([
-        "o-machine",
-        "bot",
-        "list",
-        "--status",
-        "running",
-        "--limit",
-        "10",
-    ])?;
+    let cli = Cli::try_parse_from(["om", "bot", "list", "--status", "running", "--limit", "10"])?;
     assert!(matches!(
         cli.command,
         Command::Bot {
@@ -142,7 +134,7 @@ fn cli_parser_covers_all_symmetrical_subcommands_and_rejects_conflicts() -> Test
         } if a.status == Some(BotStatusFilter::Running) && a.limit == 10
     ));
 
-    let cli = Cli::try_parse_from(["o-machine", "slot", "set", "persona", "Be direct."])?;
+    let cli = Cli::try_parse_from(["om", "slot", "set", "persona", "Be direct."])?;
     assert!(matches!(
         cli.command,
         Command::Slot {
@@ -150,19 +142,11 @@ fn cli_parser_covers_all_symmetrical_subcommands_and_rejects_conflicts() -> Test
         } if a.slot_id == "persona" && a.content.as_deref() == Some("Be direct.")
     ));
     assert!(
-        Cli::try_parse_from([
-            "o-machine",
-            "slot",
-            "set",
-            "persona",
-            "inline",
-            "--file",
-            "p.txt",
-        ])
-        .is_err()
+        Cli::try_parse_from(["om", "slot", "set", "persona", "inline", "--file", "p.txt",])
+            .is_err()
     );
 
-    let cli = Cli::try_parse_from(["o-machine", "model", "list"])?;
+    let cli = Cli::try_parse_from(["om", "model", "list"])?;
     assert!(matches!(
         cli.command,
         Command::Model {
@@ -171,7 +155,7 @@ fn cli_parser_covers_all_symmetrical_subcommands_and_rejects_conflicts() -> Test
     ));
 
     let cli = Cli::try_parse_from([
-        "o-machine",
+        "om",
         "config",
         "patch",
         "--default-model",
@@ -186,7 +170,7 @@ fn cli_parser_covers_all_symmetrical_subcommands_and_rejects_conflicts() -> Test
     ));
     assert!(
         Cli::try_parse_from([
-            "o-machine",
+            "om",
             "config",
             "patch",
             "--bot-model",
@@ -196,7 +180,7 @@ fn cli_parser_covers_all_symmetrical_subcommands_and_rejects_conflicts() -> Test
         .is_err()
     );
 
-    let cli = Cli::try_parse_from(["o-machine", "config", "show"])?;
+    let cli = Cli::try_parse_from(["om", "config", "show"])?;
     assert!(matches!(
         cli.command,
         Command::Config {
@@ -204,7 +188,7 @@ fn cli_parser_covers_all_symmetrical_subcommands_and_rejects_conflicts() -> Test
         }
     ));
 
-    let cli = Cli::try_parse_from(["o-machine", "identity", "update", "--name", "Studio"])?;
+    let cli = Cli::try_parse_from(["om", "identity", "update", "--name", "Studio"])?;
     assert!(matches!(
         cli.command,
         Command::Identity {
@@ -213,7 +197,7 @@ fn cli_parser_covers_all_symmetrical_subcommands_and_rejects_conflicts() -> Test
     ));
     assert!(
         Cli::try_parse_from([
-            "o-machine",
+            "om",
             "identity",
             "update",
             "--name",
@@ -223,7 +207,7 @@ fn cli_parser_covers_all_symmetrical_subcommands_and_rejects_conflicts() -> Test
         .is_err()
     );
 
-    let cli = Cli::try_parse_from(["o-machine", "token", "revoke", "tok_123"])?;
+    let cli = Cli::try_parse_from(["om", "token", "revoke", "tok_123"])?;
     assert!(matches!(
         cli.command,
         Command::Token {
@@ -232,7 +216,7 @@ fn cli_parser_covers_all_symmetrical_subcommands_and_rejects_conflicts() -> Test
     ));
 
     let cli = Cli::try_parse_from([
-        "o-machine",
+        "om",
         "blob",
         "download",
         "sha256:0000000000000000000000000000000000000000000000000000000000000000",
@@ -247,7 +231,7 @@ fn cli_parser_covers_all_symmetrical_subcommands_and_rejects_conflicts() -> Test
     ));
 
     let cli = Cli::try_parse_from([
-        "o-machine",
+        "om",
         "ask",
         "Summarize this",
         "--attach",
@@ -260,7 +244,7 @@ fn cli_parser_covers_all_symmetrical_subcommands_and_rejects_conflicts() -> Test
         Command::Ask(ref a) if a.urgent && a.show_thinking && a.attachments.len() == 1
     ));
 
-    let cli = Cli::try_parse_from(["o-machine", "chat", "--history", "0", "--hide-thinking"])?;
+    let cli = Cli::try_parse_from(["om", "chat", "--history", "0", "--hide-thinking"])?;
     assert!(matches!(
         cli.command,
         Command::Chat(ref a) if a.history == 0 && a.hide_thinking

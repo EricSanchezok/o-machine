@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Specialist Bot lifecycle and inspection subcommands: `o-machine bot { list | inspect | stop | close }`.
+//! Specialist Bot lifecycle and inspection subcommands: `om bot { list | inspect | stop | close }`.
 
 use clap::{Args, Subcommand, ValueEnum};
 use host::theme::{render_header, success_badge, warning_badge};
@@ -15,7 +15,7 @@ use crate::env::detect_color_mode;
 use crate::error::{CliError, Result};
 use crate::target::{ConnectionTarget, TargetOptions};
 
-/// Subcommands under `o-machine bot`.
+/// Subcommands under `om bot`.
 #[derive(Debug, Subcommand)]
 pub enum BotCommand {
     /// List specialist bots (optionally filtered by status or keyword).
@@ -55,7 +55,7 @@ impl From<BotStatusFilter> for BotStatus {
     }
 }
 
-/// CLI arguments for `o-machine bot list`.
+/// CLI arguments for `om bot list`.
 #[derive(Debug, Args)]
 pub struct BotListArgs {
     /// Filter bots by lifecycle status (`idle`, `running`, `failed`, `cancelled`, `closed`).
@@ -69,7 +69,7 @@ pub struct BotListArgs {
     pub limit: usize,
 }
 
-/// CLI arguments for `o-machine bot inspect`.
+/// CLI arguments for `om bot inspect`.
 #[derive(Debug, Args)]
 pub struct BotInspectArgs {
     /// Persistent specialist `BotId`.

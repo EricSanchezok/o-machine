@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Symmetrical peer pairing subcommands: `o-machine pair { join | create | list | revoke }`.
+//! Symmetrical peer pairing subcommands: `om pair { join | create | list | revoke }`.
 
 use clap::{Args, Subcommand, ValueEnum};
 use gateway::{CreatePairingRequest, OMachineClient, PairOptions};
@@ -19,7 +19,7 @@ use crate::error::Result;
 use crate::store::MachineProfile;
 use crate::target::{ConnectionTarget, TargetOptions};
 
-/// Subcommands under `o-machine pair`.
+/// Subcommands under `om pair`.
 #[derive(Debug, Subcommand)]
 pub enum PairCommand {
     /// Redeem a single-use `om://p/...` pairing URI, verify `MachineId`, and store its `0600` bearer token.
@@ -32,10 +32,10 @@ pub enum PairCommand {
     Revoke(PairRevokeArgs),
 }
 
-/// CLI arguments for `o-machine pair join`.
+/// CLI arguments for `om pair join`.
 #[derive(Debug, Args)]
 pub struct PairJoinArgs {
-    /// Compact `om://p/<base64url>` pairing URI displayed by `o-machine-server` or `o-machine pair create`.
+    /// Compact `om://p/<base64url>` pairing URI displayed by `oms` or `om pair create`.
     pub uri: String,
     /// Optional local alias for this server in `machines.toml` (defaults to handle/name or `"default"`).
     #[arg(long)]
@@ -48,7 +48,7 @@ pub struct PairJoinArgs {
     pub source: Option<String>,
 }
 
-/// Plane permission preset for `o-machine pair create`.
+/// Plane permission preset for `om pair create`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum PlanePreset {
     /// Full three-plane peer access (Data + Control + Capability; default for personal devices).
@@ -58,11 +58,11 @@ pub enum PlanePreset {
     Data,
     /// Administrative Control Plane only (scripts, monitoring dashboards).
     Control,
-    /// Outbound remote Capability Plane only (`o-machine-node`, hardware peripherals).
+    /// Outbound remote Capability Plane only (`omn`, hardware peripherals).
     Capability,
 }
 
-/// CLI arguments for `o-machine pair create`.
+/// CLI arguments for `om pair create`.
 #[derive(Debug, Args)]
 pub struct PairCreateArgs {
     /// Optional pinned `SourceId` (`None` = open peer ticket where the joining device identifies itself).
@@ -82,7 +82,7 @@ pub struct PairCreateArgs {
     pub advertised_endpoints: Vec<String>,
 }
 
-/// CLI arguments for `o-machine pair revoke`.
+/// CLI arguments for `om pair revoke`.
 #[derive(Debug, Args)]
 pub struct PairRevokeArgs {
     /// Identifier of the pairing ticket to revoke.

@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Modular CLI frontend for `o-machine`: multi-machine pairing, streaming terminal REPL (`chat`),
+//! Modular CLI frontend for `om`: multi-machine pairing, streaming terminal REPL (`chat`),
 //! scriptable `ask`, and complete Control Plane console.
 
 pub mod ask;
@@ -46,10 +46,10 @@ use crate::env::{
 use crate::error::Result;
 use crate::target::TargetOptions;
 
-/// Top-level `o-machine` terminal client parser.
+/// Top-level `om` terminal client parser.
 #[derive(Debug, Parser)]
 #[command(
-    name = "o-machine",
+    name = "om",
     version,
     about = "Cross-platform terminal client and operator console for O-Machine"
 )]

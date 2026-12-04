@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! `o-machine-server init` subcommand unifying deterministic non-interactive automation
+//! `oms init` subcommand unifying deterministic non-interactive automation
 //! (`flags` / `OMACHINE_*` env / `config.toml`) and the interactive streaming setup wizard
 //! (`cli::wizard`).
 
@@ -27,7 +27,7 @@ use crate::error::{Result, ServerError};
 use crate::keystore::Keystore;
 use crate::layout::ServerLayout;
 
-/// Execution mode for `o-machine-server init`, preserving clean coexistence between headless
+/// Execution mode for `oms init`, preserving clean coexistence between headless
 /// automation (Docker / systemd / CI) and interactive SSH onboarding wizards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnboardingMode {
@@ -37,7 +37,7 @@ pub enum OnboardingMode {
     Interactive,
 }
 
-/// Interactive onboarding depth selected during `o-machine-server init`.
+/// Interactive onboarding depth selected during `oms init`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum InitFlow {
     /// Guided 3-step setup: Inference first + optional display name, smart defaults for everything else.
@@ -59,7 +59,7 @@ impl InitFlow {
     }
 }
 
-/// CLI arguments for `o-machine-server init`.
+/// CLI arguments for `oms init`.
 ///
 /// Config-level flags use `Option<T>` so `DaemonConfig::default()` + `OMACHINE_*` environment
 /// overrides remain the single source of truth for defaults and explicit flag detection is exact.
@@ -200,7 +200,7 @@ pub fn resolve_onboarding_mode(
     }
 }
 
-/// Formats the concise `o-machine-server serve` command hint shown after `init`, omitting
+/// Formats the concise `oms serve` command hint shown after `init`, omitting
 /// `--data-dir` when initialized in `default_root_dir` and `--config` when using the default
 /// `<data-dir>/config.toml`.
 #[must_use]
@@ -209,7 +209,7 @@ pub fn format_serve_launch_command(
     config_path: &Path,
     default_root_dir: &Path,
 ) -> String {
-    let mut cmd = String::from("o-machine-server serve");
+    let mut cmd = String::from("oms serve");
     if normalize_lexical(root_dir) != normalize_lexical(default_root_dir) {
         cmd.push_str(" --data-dir ");
         cmd.push_str(&shell_quote_path(root_dir));

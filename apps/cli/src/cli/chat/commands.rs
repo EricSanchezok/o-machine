@@ -2,11 +2,11 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Pure slash-command parser and in-session handlers for `o-machine chat`.
+//! Pure slash-command parser and in-session handlers for `om chat`.
 
 use std::path::PathBuf;
 
-/// Structured slash command recognized inside `o-machine chat`.
+/// Structured slash command recognized inside `om chat`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlashCommand {
     /// `/urgent <message>` — preempts Foreground's active step (`Priority::Urgent`).

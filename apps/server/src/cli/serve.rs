@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! `o-machine-server serve` subcommand: resolves 4-tier config + [`ServerLayout`], installs the
+//! `oms serve` subcommand: resolves 4-tier config + [`ServerLayout`], installs the
 //! unified production logging pipeline (holding [`crate::logging::LogGuard`] through shutdown),
 //! boots [`ServerDaemon`], renders the dashboard card & QR banner, and drains on OS signals.
 
@@ -21,7 +21,7 @@ use crate::layout::ServerLayout;
 use crate::logging::init_daemon_logging;
 use crate::runtime::{DaemonStartOptions, ServerDaemon, StartupPairingPolicy};
 
-/// CLI arguments for `o-machine-server serve`.
+/// CLI arguments for `oms serve`.
 #[derive(Debug, Args)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct ServeArgs {

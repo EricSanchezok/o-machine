@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Token consumption and USD billing analytics command (`o-machine usage`).
+//! Token consumption and USD billing analytics command (`om usage`).
 
 use clap::Args;
 use serde_json::json;
@@ -12,7 +12,7 @@ use crate::env::detect_color_mode;
 use crate::error::Result;
 use crate::target::{ConnectionTarget, TargetOptions};
 
-/// CLI arguments for `o-machine usage`.
+/// CLI arguments for `om usage`.
 #[derive(Debug, Args)]
 pub struct UsageArgs {
     /// Filter records/summary by caller prefix (e.g. `"foreground"` or `"bot:"`).

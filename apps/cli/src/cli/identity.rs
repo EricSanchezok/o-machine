@@ -2,8 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Remote verified cryptographic identity subcommands: `o-machine identity { show | update }`
-//! (flag- and verb-symmetrical with `o-machine-server identity`).
+//! Remote verified cryptographic identity subcommands: `om identity { show | update }`
+//! (flag- and verb-symmetrical with `oms identity`).
 
 use clap::{Args, Subcommand};
 use gateway::protocol::normalize_endpoint_url;
@@ -15,7 +15,7 @@ use crate::env::detect_color_mode;
 use crate::error::{CliError, Result};
 use crate::target::{ConnectionTarget, TargetOptions};
 
-/// Subcommands under `o-machine identity`.
+/// Subcommands under `om identity`.
 #[derive(Debug, Subcommand)]
 pub enum IdentityCommand {
     /// Fetch and cryptographically verify the connected server's identity (with live nonce challenge).
@@ -24,7 +24,7 @@ pub enum IdentityCommand {
     Update(IdentityUpdateArgs),
 }
 
-/// CLI arguments for `o-machine identity update`.
+/// CLI arguments for `om identity update`.
 #[derive(Debug, Args)]
 pub struct IdentityUpdateArgs {
     /// Set a new human-readable display name.

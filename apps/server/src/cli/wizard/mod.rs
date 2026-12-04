@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Streaming interactive SSH onboarding wizard for `o-machine-server init` built with
+//! Streaming interactive SSH onboarding wizard for `oms init` built with
 //! `cliclack`, `indicatif`, `owo-colors`, and `comfy-table`.
 //!
 //! Supports two depths following an "Inference First" onboarding flow:

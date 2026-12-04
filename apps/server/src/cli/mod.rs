@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Modular CLI frontend for `o-machine-server` (`init`, `serve`, `config`, `identity`).
+//! Modular CLI frontend for `oms` (`init`, `serve`, `config`, `identity`).
 
 pub mod config;
 pub mod identity;
@@ -20,10 +20,10 @@ use crate::cli::serve::{ServeArgs, run_serve};
 use crate::error::Result;
 use crate::logging::init_cli_logging;
 
-/// Top-level `o-machine-server` command-line parser.
+/// Top-level `oms` command-line parser.
 #[derive(Debug, Parser)]
 #[command(
-    name = "o-machine-server",
+    name = "oms",
     version,
     about = "Cloud-authoritative headless O-Machine daemon"
 )]

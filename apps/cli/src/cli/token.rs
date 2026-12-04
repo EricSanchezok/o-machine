@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Bearer token auditing and revocation subcommands: `o-machine token { list | revoke }`.
+//! Bearer token auditing and revocation subcommands: `om token { list | revoke }`.
 
 use clap::{Args, Subcommand};
 use host::theme::{success_badge, warning_badge};
@@ -13,7 +13,7 @@ use crate::env::detect_color_mode;
 use crate::error::Result;
 use crate::target::{ConnectionTarget, TargetOptions};
 
-/// Subcommands under `o-machine token`.
+/// Subcommands under `om token`.
 #[derive(Debug, Subcommand)]
 pub enum TokenCommand {
     /// List active bearer tokens and their granted planes.
@@ -22,7 +22,7 @@ pub enum TokenCommand {
     Revoke(TokenRevokeArgs),
 }
 
-/// CLI arguments for `o-machine token revoke`.
+/// CLI arguments for `om token revoke`.
 #[derive(Debug, Args)]
 pub struct TokenRevokeArgs {
     /// Server-assigned token identifier to revoke.

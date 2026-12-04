@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Full-duplex streaming terminal REPL (`o-machine chat`) combining true token-by-token
+//! Full-duplex streaming terminal REPL (`om chat`) combining true token-by-token
 //! `stdout` streaming during active turns with a persistent `rustyline` prompt (`ExternalPrinter`
 //! + `0600` history) when idle, preserving native terminal scrollback and mouse text selection.
 
@@ -36,7 +36,7 @@ use crate::error::Result;
 use crate::layout::ClientLayout;
 use crate::target::{ConnectionTarget, TargetOptions};
 
-/// CLI arguments for `o-machine chat`.
+/// CLI arguments for `om chat`.
 #[derive(Debug, Args)]
 pub struct ChatArgs {
     /// Number of recent channel events to sync on connect (`0` skips initial replay).
@@ -388,7 +388,7 @@ impl ChatSession {
     }
 }
 
-/// Runs the interactive (or piped) token-streaming `o-machine chat` session.
+/// Runs the interactive (or piped) token-streaming `om chat` session.
 pub async fn run_chat(target_opts: &TargetOptions, args: &ChatArgs) -> Result<()> {
     let target = ConnectionTarget::resolve(target_opts)?;
     let mode = detect_color_mode();

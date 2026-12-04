@@ -236,11 +236,11 @@ async fn cli_closed_loop_pairing_ask_blob_and_control_plane_against_live_server(
 
     // 2. Drive Control Plane commands through full CLI dispatch (`status`, `model`, `config`, `slot`, `identity`).
     for argv in [
-        vec!["o-machine", "--cli-dir", &cli_dir_str, "status", "--json"],
-        vec!["o-machine", "--cli-dir", &cli_dir_str, "model", "list"],
-        vec!["o-machine", "--cli-dir", &cli_dir_str, "config", "show"],
+        vec!["om", "--cli-dir", &cli_dir_str, "status", "--json"],
+        vec!["om", "--cli-dir", &cli_dir_str, "model", "list"],
+        vec!["om", "--cli-dir", &cli_dir_str, "config", "show"],
         vec![
-            "o-machine",
+            "om",
             "--cli-dir",
             &cli_dir_str,
             "config",
@@ -249,7 +249,7 @@ async fn cli_closed_loop_pairing_ask_blob_and_control_plane_against_live_server(
             "fast",
         ],
         vec![
-            "o-machine",
+            "om",
             "--cli-dir",
             &cli_dir_str,
             "slot",
@@ -257,18 +257,11 @@ async fn cli_closed_loop_pairing_ask_blob_and_control_plane_against_live_server(
             "persona",
             "Be crisp.",
         ],
-        vec!["o-machine", "--cli-dir", &cli_dir_str, "slot", "list"],
+        vec!["om", "--cli-dir", &cli_dir_str, "slot", "list"],
+        vec!["om", "--cli-dir", &cli_dir_str, "slot", "delete", "persona"],
+        vec!["om", "--cli-dir", &cli_dir_str, "identity", "show"],
         vec![
-            "o-machine",
-            "--cli-dir",
-            &cli_dir_str,
-            "slot",
-            "delete",
-            "persona",
-        ],
-        vec!["o-machine", "--cli-dir", &cli_dir_str, "identity", "show"],
-        vec![
-            "o-machine",
+            "om",
             "--cli-dir",
             &cli_dir_str,
             "identity",
@@ -278,10 +271,10 @@ async fn cli_closed_loop_pairing_ask_blob_and_control_plane_against_live_server(
             "--handle",
             "eric.local",
         ],
-        vec!["o-machine", "--cli-dir", &cli_dir_str, "token", "list"],
-        vec!["o-machine", "--cli-dir", &cli_dir_str, "bot", "list"],
-        vec!["o-machine", "--cli-dir", &cli_dir_str, "config", "env"],
-        vec!["o-machine", "--cli-dir", &cli_dir_str, "machine", "list"],
+        vec!["om", "--cli-dir", &cli_dir_str, "token", "list"],
+        vec!["om", "--cli-dir", &cli_dir_str, "bot", "list"],
+        vec!["om", "--cli-dir", &cli_dir_str, "config", "env"],
+        vec!["om", "--cli-dir", &cli_dir_str, "machine", "list"],
     ] {
         let parsed = Cli::try_parse_from(argv)?;
         dispatch(parsed).await?;
@@ -323,7 +316,7 @@ async fn cli_closed_loop_pairing_ask_blob_and_control_plane_against_live_server(
         .await?;
     assert_eq!(target.client.list_pairing_tickets().await?.len(), 1);
     dispatch(Cli::try_parse_from([
-        "o-machine",
+        "om",
         "--cli-dir",
         &cli_dir_str,
         "pair",
@@ -373,7 +366,7 @@ async fn cli_closed_loop_pairing_ask_blob_and_control_plane_against_live_server(
     let blob_id_str = uploaded_blob_id.to_string();
     for argv in [
         vec![
-            "o-machine",
+            "om",
             "--cli-dir",
             &cli_dir_str,
             "blob",
@@ -381,7 +374,7 @@ async fn cli_closed_loop_pairing_ask_blob_and_control_plane_against_live_server(
             &blob_id_str,
         ],
         vec![
-            "o-machine",
+            "om",
             "--cli-dir",
             &cli_dir_str,
             "blob",
@@ -390,17 +383,17 @@ async fn cli_closed_loop_pairing_ask_blob_and_control_plane_against_live_server(
             "--out",
             &download_out_str,
         ],
-        vec!["o-machine", "--cli-dir", &cli_dir_str, "blob", "sweep"],
+        vec!["om", "--cli-dir", &cli_dir_str, "blob", "sweep"],
         vec![
-            "o-machine",
+            "om",
             "--cli-dir",
             &cli_dir_str,
             "events",
             "--timeline",
             "channel",
         ],
-        vec!["o-machine", "--cli-dir", &cli_dir_str, "usage"],
-        vec!["o-machine", "--cli-dir", &cli_dir_str, "usage", "--list"],
+        vec!["om", "--cli-dir", &cli_dir_str, "usage"],
+        vec!["om", "--cli-dir", &cli_dir_str, "usage", "--list"],
     ] {
         dispatch(Cli::try_parse_from(argv)?).await?;
     }

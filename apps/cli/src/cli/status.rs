@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Live runtime status overview command (`o-machine status`).
+//! Live runtime status overview command (`om status`).
 
 use crate::cli::ui::{print_json, print_status_card};
 use crate::error::Result;

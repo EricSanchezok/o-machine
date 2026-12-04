@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Binary blob inspection, download, and cleanup subcommands:
-//! `o-machine blob { head | download | sweep }`.
+//! `om blob { head | download | sweep }`.
 
 use std::path::PathBuf;
 
@@ -18,7 +18,7 @@ use crate::env::detect_color_mode;
 use crate::error::Result;
 use crate::target::{ConnectionTarget, TargetOptions};
 
-/// Subcommands under `o-machine blob`.
+/// Subcommands under `om blob`.
 #[derive(Debug, Subcommand)]
 pub enum BlobCommand {
     /// Inspect blob MIME, filename, byte size, and pin state without downloading bytes.
@@ -36,7 +36,7 @@ pub struct BlobIdArgs {
     pub id: String,
 }
 
-/// CLI arguments for `o-machine blob download`.
+/// CLI arguments for `om blob download`.
 #[derive(Debug, Args)]
 pub struct BlobDownloadArgs {
     /// Content-addressed `BlobId` (`"sha256:<64-hex>"`).
@@ -46,7 +46,7 @@ pub struct BlobDownloadArgs {
     pub out: PathBuf,
 }
 
-/// CLI arguments for `o-machine blob sweep`.
+/// CLI arguments for `om blob sweep`.
 #[derive(Debug, Args)]
 pub struct BlobSweepArgs {
     /// Optional retention horizon override in seconds (defaults to server `ephemeral_blob_ttl`).

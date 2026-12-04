@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Multi-timeline immutable event tape inspection command (`o-machine events`).
+//! Multi-timeline immutable event tape inspection command (`om events`).
 
 use clap::Args;
 use host::theme::render_header;
@@ -13,7 +13,7 @@ use crate::env::detect_color_mode;
 use crate::error::Result;
 use crate::target::{ConnectionTarget, TargetOptions};
 
-/// CLI arguments for `o-machine events`.
+/// CLI arguments for `om events`.
 #[derive(Debug, Args)]
 pub struct EventsArgs {
     /// Timeline to inspect (`foreground`, `channel`, `channel:<source_id>`, or `bot:<bot_id>`).

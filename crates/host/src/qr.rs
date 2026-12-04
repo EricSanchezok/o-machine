@@ -55,7 +55,7 @@ pub fn render_adaptive_terminal_qr(
 }
 
 /// Renders a cohesive, aligned pairing QR section (title + single-use expiry + 1:1 QR + URI)
-/// shared symmetrically by `o-machine-server serve` and `o-machine pair create`.
+/// shared symmetrically by `oms serve` and `om pair create`.
 #[must_use]
 pub fn render_pairing_qr_block(
     title: &str,

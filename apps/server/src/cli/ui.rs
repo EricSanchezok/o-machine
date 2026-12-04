@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! High-level terminal presentation components for `o-machine-server` CLI: rounded `comfy-table`
+//! High-level terminal presentation components for `oms` CLI: rounded `comfy-table`
 //! dashboards, adaptive 1:1 pairing QR banners, one-time `RecoveryKey` callouts, and preflight notices.
 
 use host::qr::render_pairing_qr_block;
@@ -22,7 +22,7 @@ use crate::env::{ProviderEnvStatus, detect_color_mode, detect_terminal_graphics}
 use crate::layout::ServerLayout;
 use crate::runtime::{ServerDaemon, StartupPairing};
 
-/// Prints the `o-machine-server serve` startup dashboard card.
+/// Prints the `oms serve` startup dashboard card.
 pub fn print_serve_dashboard(daemon: &ServerDaemon, config: &DaemonConfig) {
     let mode = detect_color_mode();
     let log_target = if config.logging.file.enabled {
@@ -71,7 +71,7 @@ pub fn print_serve_dashboard(daemon: &ServerDaemon, config: &DaemonConfig) {
     println!("{}", render_kv_table(&rows, mode));
 }
 
-/// Prints the `o-machine-server config validate` verification summary card.
+/// Prints the `oms config validate` verification summary card.
 pub fn print_validation_card(cfg: &DaemonConfig, layout: &ServerLayout, report: &PreflightReport) {
     let mode = detect_color_mode();
     let rows = vec![
@@ -104,7 +104,7 @@ pub fn print_validation_card(cfg: &DaemonConfig, layout: &ServerLayout, report: 
     println!("{}", render_kv_table(&rows, mode));
 }
 
-/// Prints the verified `o-machine-server identity show` summary card.
+/// Prints the verified `oms identity show` summary card.
 pub fn print_identity_card(log: &IdentityLog, signed: &SignedIdentityProfile) {
     let mode = detect_color_mode();
     let seq = log.events.last().map_or(0, |e| e.seq);
@@ -196,7 +196,7 @@ pub fn print_preflight_warnings(report: &PreflightReport) {
     }
 }
 
-/// Prints the live connectivity verification card for `o-machine-server config probe`.
+/// Prints the live connectivity verification card for `oms config probe`.
 pub fn print_probe_card(report: &ProbeReport) {
     let mode = detect_color_mode();
     let mut rows = vec![
@@ -220,7 +220,7 @@ pub fn print_probe_card(report: &ProbeReport) {
 }
 
 /// Renders active LLM provider credentials (values always redacted) with single-track provenance
-/// (`secrets.env > Process Env`) for `o-machine-server config env`.
+/// (`secrets.env > Process Env`) for `oms config env`.
 #[must_use]
 pub fn render_provider_env_table(entries: &[ProviderEnvStatus], mode: ColorMode) -> String {
     let rows: Vec<Vec<String>> = entries

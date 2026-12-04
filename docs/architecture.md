@@ -33,9 +33,9 @@ o-machine/
 │   ├── channels/           # Messaging channel bridges (Feishu, Telegram, webhooks, etc.)
 │   └── device/             # Standard device node capabilities (shell, fs, screen, CUA)
 ├── apps/                   # Shippable multi-platform executables and client surfaces (multi-language)
-│   ├── server/             # Cloud authoritative headless daemon (o-machine-server, ~/.o-machine-server, 0600 keystore, startup peer QR pairing)
-│   ├── cli/                # Cross-platform terminal client & operator console (o-machine, ~/.o-machine, streaming REPL, ask, 0600 token store)
-│   ├── node/               # Cross-platform lightweight device node daemon (outbound Capability Plane)
+│   ├── server/             # Cloud authoritative headless daemon (binary `oms`, package `o-machine-server`, `~/.o-machine-server`, 0600 keystore, startup peer QR pairing)
+│   ├── cli/                # Cross-platform terminal client & operator console (binary `om`, package `o-machine-cli`, `~/.o-machine`, streaming REPL, ask, 0600 token store)
+│   ├── node/               # Cross-platform lightweight device node daemon (binary `omn`, outbound Capability Plane)
 │   ├── voice/              # Full-duplex realtime voice bridge (e.g. LiveKit / Pipecat)
 │   └── web · desktop · mobile  # Multi-platform visual & companion surfaces
 ├── deploy/                 # Multi-platform packaging, installers, and deployment manifests

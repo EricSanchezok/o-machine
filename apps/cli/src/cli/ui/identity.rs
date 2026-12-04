@@ -16,7 +16,7 @@ use proto::identity::{IdentityLog, PairingTicketSummary, SignedIdentityProfile};
 use crate::env::{detect_color_mode, detect_terminal_graphics};
 use crate::store::{MachineProfile, MachinesConfig};
 
-/// Prints the saved machine profile confirmation card after `o-machine pair join`.
+/// Prints the saved machine profile confirmation card after `om pair join`.
 pub fn print_paired_card(alias: &str, profile: &MachineProfile) {
     let mode = detect_color_mode();
     let rows = vec![
@@ -122,7 +122,7 @@ pub fn print_machines_table(cfg: &MachinesConfig) {
         println!(
             "{}",
             muted(
-                "No paired machines yet. Run `o-machine pair join <uri>` to connect.",
+                "No paired machines yet. Run `om pair join <uri>` to connect.",
                 mode
             )
         );
@@ -162,7 +162,7 @@ pub fn print_machines_table(cfg: &MachinesConfig) {
     );
 }
 
-/// Prints verified remote identity (`o-machine identity show` / `update`).
+/// Prints verified remote identity (`om identity show` / `update`).
 pub fn print_identity_card(log: &IdentityLog, signed: &SignedIdentityProfile) {
     let mode = detect_color_mode();
     let seq = log.events.last().map_or(0, |e| e.seq);

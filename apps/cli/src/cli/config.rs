@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Live runtime configuration & client environment registry subcommands:
-//! `o-machine config { show | patch | env }` (verb-symmetrical with `o-machine-server config`).
+//! `om config { show | patch | env }` (verb-symmetrical with `oms config`).
 
 use clap::{Args, Subcommand};
 use host::theme::{render_env_table, render_header, success_badge};
@@ -15,18 +15,18 @@ use crate::env::{EnvVarStatus, detect_color_mode, env_status_snapshot};
 use crate::error::{CliError, Result};
 use crate::target::{ConnectionTarget, TargetOptions};
 
-/// Subcommands under `o-machine config`.
+/// Subcommands under `om config`.
 #[derive(Debug, Subcommand)]
 pub enum ConfigCommand {
     /// Show the connected server's live hot-reloadable runtime configuration.
     Show,
     /// Patch live runtime model routing or guardrails without restarting the server.
     Patch(ConfigPatchArgs),
-    /// Print the authoritative local `o-machine` CLI environment variables registry.
+    /// Print the authoritative local `om` CLI environment variables registry.
     Env,
 }
 
-/// CLI arguments for `o-machine config patch`.
+/// CLI arguments for `om config patch`.
 #[derive(Debug, Args)]
 pub struct ConfigPatchArgs {
     /// Replace primary Foreground model route/ID (`default_model`).

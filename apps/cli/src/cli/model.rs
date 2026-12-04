@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Model catalog inspection subcommands: `o-machine model { list }`.
+//! Model catalog inspection subcommands: `om model { list }`.
 
 use clap::Subcommand;
 use serde_json::json;
@@ -11,7 +11,7 @@ use crate::cli::ui::{print_json, print_models_table};
 use crate::error::Result;
 use crate::target::{ConnectionTarget, TargetOptions};
 
-/// Subcommands under `o-machine model`.
+/// Subcommands under `om model`.
 #[derive(Debug, Subcommand)]
 pub enum ModelCommand {
     /// List configured and discovered models exposed by the connected server's `Oracle`.
