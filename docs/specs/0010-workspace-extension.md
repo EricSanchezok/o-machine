@@ -1,7 +1,7 @@
 # First-Party Hot-Pluggable Workspace Execution Extension (`extensions/workspace`)
 
 Artifact-Version: 1
-Status: Approved
+Status: Implemented
 
 ## Intent
 
@@ -48,4 +48,8 @@ Non-goals for this milestone:
 
 ## Evidence
 
-Pending implementation.
+- Extension manifest, crate configuration, contracts, and env registry: [extensions/workspace/extension.toml](../../extensions/workspace/extension.toml), [extensions/workspace/Cargo.toml](../../extensions/workspace/Cargo.toml), [extensions/workspace/src/lib.rs](../../extensions/workspace/src/lib.rs), [extensions/workspace/src/contract.rs](../../extensions/workspace/src/contract.rs), [extensions/workspace/src/env.rs](../../extensions/workspace/src/env.rs)
+- Capability-based path confinement (`cap-std`), bounded `OutputSpool`, and multi-platform launcher (`process-wrap` + zero-`unsafe` Linux Landlock/`oom_score_adj` `_exec-child` + macOS/Windows seams): [extensions/workspace/src/path.rs](../../extensions/workspace/src/path.rs), [extensions/workspace/src/spool.rs](../../extensions/workspace/src/spool.rs), [extensions/workspace/src/platform/mod.rs](../../extensions/workspace/src/platform/mod.rs), [extensions/workspace/src/platform/unix/mod.rs](../../extensions/workspace/src/platform/unix/mod.rs), [extensions/workspace/src/platform/unix/linux.rs](../../extensions/workspace/src/platform/unix/linux.rs), [extensions/workspace/src/platform/unix/macos.rs](../../extensions/workspace/src/platform/unix/macos.rs), [extensions/workspace/src/platform/windows/mod.rs](../../extensions/workspace/src/platform/windows/mod.rs)
+- `ProcessManager`, `BlobBridge` (`infer` MIME detection + atomic `/v1/blobs` transfer), `ExtensionHandler`, `workspace.*` client, and binaries (`oms-ext-workspace` + `om-workspace`): [extensions/workspace/src/proc_manager.rs](../../extensions/workspace/src/proc_manager.rs), [extensions/workspace/src/blob_bridge.rs](../../extensions/workspace/src/blob_bridge.rs), [extensions/workspace/src/handler.rs](../../extensions/workspace/src/handler.rs), [extensions/workspace/src/client.rs](../../extensions/workspace/src/client.rs), [extensions/workspace/src/cli/mod.rs](../../extensions/workspace/src/cli/mod.rs), [extensions/workspace/src/bin/oms_ext_workspace.rs](../../extensions/workspace/src/bin/oms_ext_workspace.rs), [extensions/workspace/src/bin/om_workspace.rs](../../extensions/workspace/src/bin/om_workspace.rs)
+- Unit and real-subprocess / loopback `GatewayServer` integration suites: [extensions/workspace/tests/unit/main.rs](../../extensions/workspace/tests/unit/main.rs), [extensions/workspace/tests/integration/main.rs](../../extensions/workspace/tests/integration/main.rs)
+- Cloud Linux Sidecar reference templates: [deploy/workspace-sidecar/Dockerfile](../../deploy/workspace-sidecar/Dockerfile), [deploy/workspace-sidecar/docker-compose.example.yml](../../deploy/workspace-sidecar/docker-compose.example.yml), [deploy/workspace-sidecar/README.md](../../deploy/workspace-sidecar/README.md)
