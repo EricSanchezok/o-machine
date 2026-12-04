@@ -14,7 +14,7 @@ use proto::capability::{
     is_valid_capability_name, is_valid_group_name, namespace_remote_group,
 };
 use proto::event::Part;
-use proto::{BotId, SourceId, Value};
+use proto::{Actor, BotId, SourceId, Value};
 use serde::{Deserialize, Serialize};
 
 use crate::cancel::CancelToken;
@@ -51,6 +51,20 @@ impl Caller {
     #[inline]
     pub const fn is_bot(&self) -> bool {
         matches!(self, Self::Bot { .. })
+    }
+
+    /// Converts this kernel-internal [`Caller`] into its canonical wire [`Actor`].
+    #[must_use]
+    pub fn to_actor(&self) -> Actor {
+        match self {
+            Self::Foreground => Actor::Foreground,
+            Self::Bot { id, name, hop } => Actor::Bot {
+                id: id.clone(),
+                name: name.clone(),
+                role: None,
+                hop: *hop,
+            },
+        }
     }
 }
 

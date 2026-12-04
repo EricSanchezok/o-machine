@@ -11,6 +11,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::actor::Actor;
 use crate::hook::HookPoint;
 use crate::id::{ExtensionId, SourceId};
 
@@ -504,6 +505,19 @@ impl TokenPolicy {
         self.source_id = permissions.extension_id.source_id();
         self.extension = Some(permissions);
         self
+    }
+
+    /// Converts this authenticated token policy into its unforgeable Control Plane [`Actor`].
+    #[must_use]
+    pub fn to_actor(&self) -> Actor {
+        match &self.extension {
+            Some(perms) => Actor::Extension {
+                id: perms.extension_id.clone(),
+            },
+            None => Actor::Control {
+                source_id: self.source_id.clone(),
+            },
+        }
     }
 }
 

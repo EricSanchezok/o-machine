@@ -111,6 +111,7 @@ async fn extension_plane_capability_invoke_heartbeat_dynamic_sync_and_legacy_404
     };
     let ExtensionServerFrame::CapabilityInvoke {
         call_id,
+        actor,
         group,
         name,
         args,
@@ -118,6 +119,7 @@ async fn extension_plane_capability_invoke_heartbeat_dynamic_sync_and_legacy_404
     else {
         return Err("expected ExtensionServerFrame::CapabilityInvoke".into());
     };
+    assert_eq!(actor, proto::Actor::Foreground);
     assert_eq!(group, "mac_tools");
     assert_eq!(name, "run_local");
     assert_eq!(args["cmd"], json!("uname"));

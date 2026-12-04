@@ -849,10 +849,16 @@ struct EchoControlNamespace {
 
 #[async_trait::async_trait]
 impl kernel::gateway::ControlNamespace for EchoControlNamespace {
-    async fn handle(&self, action: &str, payload: proto::Value) -> kernel::Result<proto::Value> {
+    async fn handle(
+        &self,
+        action: &str,
+        payload: proto::Value,
+        ctx: kernel::gateway::ControlContext,
+    ) -> kernel::Result<proto::Value> {
         match action {
             "ping" | "auth.begin" => Ok(json!({
                 "action": action,
+                "actor": ctx.actor.label(),
                 "echo": payload,
                 "online_caps": self.registry.online_capabilities().len(),
             })),

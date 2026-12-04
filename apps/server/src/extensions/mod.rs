@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use kernel::Clock;
-use kernel::gateway::{ControlNamespace, Gateway};
+use kernel::gateway::{ControlContext, ControlNamespace, Gateway};
 use kernel::store::{BlobStore, SecretStore, StateStore};
 use kernel::{KernelError, Result as KernelResult, StoreErrorKind};
 use proto::{
@@ -815,7 +815,12 @@ struct IdPayload {
 
 #[async_trait]
 impl ControlNamespace for ExtensionHost {
-    async fn handle(&self, action: &str, payload: Value) -> KernelResult<Value> {
+    async fn handle(
+        &self,
+        action: &str,
+        payload: Value,
+        _ctx: ControlContext,
+    ) -> KernelResult<Value> {
         match action {
             "list" => Ok(json!({ "extensions": self.list_extensions() })),
             "get" => {

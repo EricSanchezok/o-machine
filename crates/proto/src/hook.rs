@@ -297,6 +297,19 @@ impl HookInput {
             Self::AfterCapability(_) => HookPoint::AfterCapability,
         }
     }
+
+    /// Returns the unforgeable [`Actor`] when present (`BeforeInfer`, `BeforeCapability`,
+    /// `AfterCapability`), or `None` for external channel ingestion (`BeforeInput`).
+    #[inline]
+    #[must_use]
+    pub const fn actor(&self) -> Option<&Actor> {
+        match self {
+            Self::BeforeInput(_) => None,
+            Self::BeforeInfer(p) => Some(&p.actor),
+            Self::BeforeCapability(p) => Some(&p.actor),
+            Self::AfterCapability(p) => Some(&p.actor),
+        }
+    }
 }
 
 /// Tagged output envelope returned by a [`HookPoint`] handler (isomorphic to wire `HookResult`).

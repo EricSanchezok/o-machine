@@ -61,6 +61,8 @@ impl ExtensionHandler for FullDemoExtension {
         ctx: ExtensionCallContext,
     ) -> std::result::Result<Vec<Part>, ExtensionHandlerError> {
         let _ = ctx.progress(Some("working".to_owned())).await;
+        assert_eq!(ctx.actor(), Some(&proto::Actor::Foreground));
+        assert!(ctx.bot_id().is_none());
         let query = args["query"].as_str().unwrap_or("");
         Ok(vec![Part::text(format!(
             "{group}.{name}:{query}:SECRET_TOKEN_XYZ"
@@ -71,8 +73,9 @@ impl ExtensionHandler for FullDemoExtension {
         &self,
         _hook_id: &str,
         input: HookInput,
-        _ctx: ExtensionCallContext,
+        ctx: ExtensionCallContext,
     ) -> std::result::Result<HookOutput, ExtensionHandlerError> {
+        assert_eq!(ctx.actor(), Some(&proto::Actor::Foreground));
         match input {
             HookInput::BeforeCapability(mut payload) => {
                 if let Some(obj) = payload.args.as_object_mut() {
@@ -117,10 +120,13 @@ impl ExtensionHandler for FullDemoExtension {
         _namespace: &str,
         action: &str,
         payload: Value,
-        _ctx: ExtensionCallContext,
+        ctx: ExtensionCallContext,
     ) -> std::result::Result<Value, ExtensionHandlerError> {
         match action {
-            "echo" => Ok(json!({ "echo": payload })),
+            "echo" => Ok(json!({
+                "echo": payload,
+                "actor": ctx.actor().map(proto::Actor::label),
+            })),
             "missing" => Err(ExtensionHandlerError::not_found("item does not exist")),
             "bad" => Err(ExtensionHandlerError::invalid_argument("bad input")),
             other => Err(ExtensionHandlerError::invalid_argument(format!(
@@ -191,9 +197,10 @@ async fn extension_client_sdk_covers_all_four_upcalls_and_five_syscalls() -> Tes
     })
     .await?;
 
-    // Upcall #4: ControlNamespace + error code mapping.
+    // Upcall #4: ControlNamespace + actor attribution + error code mapping.
     let echo = admin.control_ok("demo.echo", json!({ "n": 42 })).await?;
     assert_eq!(echo["echo"]["n"], json!(42));
+    assert_eq!(echo["actor"], json!("control:admin:ctrl"));
     assert!(matches!(
         admin.control_ok("demo.missing", json!({})).await,
         Err(GatewayError::NotFound(_))

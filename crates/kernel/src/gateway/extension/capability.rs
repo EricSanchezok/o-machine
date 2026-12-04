@@ -59,6 +59,7 @@ impl Capability for RemoteCapability {
 
         let frame = ExtensionServerFrame::CapabilityInvoke {
             call_id: call_id.clone(),
+            actor: ctx.caller.to_actor(),
             group: self.raw_group.clone(),
             name: self.spec.name.clone(),
             args,

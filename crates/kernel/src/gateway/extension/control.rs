@@ -18,7 +18,7 @@ use tokio::sync::{mpsc, oneshot};
 use super::REMOTE_CANCEL_SEND_TIMEOUT;
 use super::pending::{PendingCallGuard, PendingCallTable, PendingEntry, PendingExtensionCalls};
 use crate::error::{KernelError, Result};
-use crate::gateway::control::ControlNamespace;
+use crate::gateway::control::{ControlContext, ControlNamespace};
 
 const REMOTE_CONTROL_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -33,7 +33,7 @@ struct RemoteControlNamespace {
 
 #[async_trait]
 impl ControlNamespace for RemoteControlNamespace {
-    async fn handle(&self, action: &str, payload: Value) -> Result<Value> {
+    async fn handle(&self, action: &str, payload: Value, ctx: ControlContext) -> Result<Value> {
         let seq = self.call_seq.fetch_add(1, Ordering::Relaxed);
         let call_id = format!("ctrl_{}_{}", self.epoch, seq);
         let (tx, rx) = oneshot::channel();
@@ -56,31 +56,44 @@ impl ControlNamespace for RemoteControlNamespace {
 
         let frame = ExtensionServerFrame::ControlInvoke {
             call_id: call_id.clone(),
+            actor: ctx.actor,
             namespace: self.namespace.clone(),
             action: action.to_owned(),
             payload,
         };
-        if self.outbound_tx.send(frame).await.is_err() {
-            guard.suppress_cancel();
-            return Err(KernelError::ExtensionDisconnected {
-                source_id: self.source_id.clone(),
-                call_id,
-            });
+        match ctx
+            .cancel
+            .run_until_cancelled(self.outbound_tx.send(frame))
+            .await
+        {
+            Some(Ok(())) => {}
+            Some(Err(_)) => {
+                guard.suppress_cancel();
+                return Err(KernelError::ExtensionDisconnected {
+                    source_id: self.source_id.clone(),
+                    call_id,
+                });
+            }
+            None => {
+                guard.suppress_cancel();
+                return Err(KernelError::Cancelled);
+            }
         }
 
-        match tokio::time::timeout(REMOTE_CONTROL_TIMEOUT, rx).await {
-            Ok(Ok(result)) => {
+        let timed = tokio::time::timeout(REMOTE_CONTROL_TIMEOUT, rx);
+        match ctx.cancel.run_until_cancelled(timed).await {
+            Some(Ok(Ok(result))) => {
                 guard.disarm();
                 result
             }
-            Ok(Err(_)) => {
+            Some(Ok(Err(_))) => {
                 guard.disarm();
                 Err(KernelError::ExtensionDisconnected {
                     source_id: self.source_id.clone(),
                     call_id,
                 })
             }
-            Err(_) => {
+            Some(Err(_)) => {
                 let removed = self.table.remove_unconditional(&call_id);
                 guard.disarm();
                 if removed.is_some() {
@@ -97,6 +110,19 @@ impl ControlNamespace for RemoteControlNamespace {
                     timeout_ms: u64::try_from(REMOTE_CONTROL_TIMEOUT.as_millis())
                         .unwrap_or(u64::MAX),
                 })
+            }
+            None => {
+                let removed = self.table.remove_unconditional(&call_id);
+                guard.disarm();
+                if removed.is_some() {
+                    let _ = tokio::time::timeout(
+                        REMOTE_CANCEL_SEND_TIMEOUT,
+                        self.outbound_tx
+                            .send(ExtensionServerFrame::ControlCancel { call_id }),
+                    )
+                    .await;
+                }
+                Err(KernelError::Cancelled)
             }
         }
     }

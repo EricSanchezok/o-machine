@@ -14,7 +14,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use kernel::KernelError;
 use kernel::capability::{Capability, CapabilityGroupMeta, InvokeContext};
-use kernel::gateway::{ControlNamespace, TokenPolicy};
+use kernel::gateway::{ControlContext, ControlNamespace, TokenPolicy};
 use kernel::hook::{
     AfterCapabilityOutput, BeforeCapabilityVerdict, BeforeInputVerdict, Hook, HookContext,
     HookFailurePolicy, HookMeta, HookPoint,
@@ -485,8 +485,13 @@ struct DummyControlNs;
 
 #[async_trait]
 impl ControlNamespace for DummyControlNs {
-    async fn handle(&self, action: &str, payload: Value) -> kernel::Result<Value> {
-        Ok(json!({ "action": action, "echo": payload }))
+    async fn handle(
+        &self,
+        action: &str,
+        payload: Value,
+        ctx: ControlContext,
+    ) -> kernel::Result<Value> {
+        Ok(json!({ "action": action, "actor": ctx.actor.label(), "echo": payload }))
     }
 }
 
@@ -1093,5 +1098,77 @@ async fn h7_transactional_takeover_preserves_old_epoch_on_conflict_and_rejects_s
     assert!(saw_real_pong, "expected REAL_PONG in foreground tape");
     sess2.disconnect();
     sess1.disconnect();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_control_namespace_propagates_actor_and_live_cancel() -> TestResult {
+    let h = Arc::new(TestHarness::new());
+    let gw = Arc::clone(h.kernel.gateway());
+    gw.set_memory_token("tok-ext", demo_extension_policy()?)?;
+    gw.set_memory_token(
+        "tok-admin",
+        TokenPolicy::control_only(SourceId::new("cli:operator")?),
+    )?;
+
+    let ext_src = SourceId::new("ext:demo")?;
+    let reg = ExtensionRegistration {
+        protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
+        source: proto::event::Source::new(ext_src, "extension"),
+        capability_groups: Vec::new(),
+        hooks: Vec::new(),
+        control_namespaces: vec!["demo".to_owned()],
+        observe: None,
+    };
+    let (sess, mut out_rx, _) = gw.connect_extension("tok-ext", reg)?;
+    let _ = out_rx.recv().await;
+
+    let cancel = kernel::CancelToken::new();
+    let gw_call = Arc::clone(&gw);
+    let cancel_call = cancel.clone();
+    let call_task = tokio::spawn(async move {
+        gw_call
+            .handle_control(
+                "tok-admin",
+                ControlRequest {
+                    op: "demo.slow".to_owned(),
+                    payload: json!({ "step": 1 }),
+                },
+                &cancel_call,
+            )
+            .await
+    });
+
+    let Some(ExtensionServerFrame::ControlInvoke {
+        call_id,
+        actor,
+        namespace,
+        action,
+        ..
+    }) = out_rx.recv().await
+    else {
+        return Err("expected ControlInvoke".into());
+    };
+    assert_eq!(
+        actor,
+        proto::Actor::Control {
+            source_id: SourceId::new("cli:operator")?,
+        }
+    );
+    assert_eq!(namespace, "demo");
+    assert_eq!(action, "slow");
+
+    // Triggering caller CancelToken cancels immediately and emits ControlCancel.
+    cancel.cancel();
+    let resp = tokio::time::timeout(Duration::from_secs(2), call_task).await??;
+    assert!(!resp.ok);
+    assert_eq!(resp.payload["code"], json!("cancelled"));
+
+    let cancel_frame = tokio::time::timeout(Duration::from_secs(2), out_rx.recv()).await?;
+    assert_eq!(
+        cancel_frame,
+        Some(ExtensionServerFrame::ControlCancel { call_id })
+    );
+    sess.disconnect();
     Ok(())
 }

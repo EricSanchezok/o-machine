@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::actor::Actor;
 use crate::capability::CapabilityGroup;
 use crate::event::{Event, Part, Priority, Source};
 use crate::hook::{HookInput, HookMeta, HookOutput};
@@ -248,6 +249,7 @@ pub enum ExtensionServerFrame {
     /// Upcall #1: dispatches a capability invocation to the extension.
     CapabilityInvoke {
         call_id: String,
+        actor: Actor,
         group: String,
         name: String,
         args: Value,
@@ -275,6 +277,7 @@ pub enum ExtensionServerFrame {
     /// Upcall #4: dispatches an authenticated `<namespace>.<action>` Control Plane RPC to the extension.
     ControlInvoke {
         call_id: String,
+        actor: Actor,
         namespace: String,
         action: String,
         payload: Value,

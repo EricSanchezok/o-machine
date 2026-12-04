@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::actor::Actor;
 use crate::event::{Event, EventStream};
 use crate::id::BotId;
+use crate::store::BotStatus;
 use crate::wire::StreamFrame;
 
 /// Logical delivery channel inside `ObserveBus` separating durable low-frequency facts from
@@ -182,8 +183,8 @@ pub enum ObserveEvent {
         bot_id: BotId,
         /// Human-readable `Bot` handle.
         name: String,
-        /// New lowercase lifecycle status (`"idle"`, `"running"`, `"failed"`, `"cancelled"`, `"closed"`).
-        status: String,
+        /// New typed lifecycle status (`Idle`, `Running`, `Failed`, `Cancelled`, `Closed`).
+        status: BotStatus,
         /// Optional distilled status summary.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         status_note: Option<String>,

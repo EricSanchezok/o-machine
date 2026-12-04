@@ -57,6 +57,46 @@ impl Actor {
         matches!(self, Self::Bot { .. })
     }
 
+    /// Returns the persistent [`BotId`] when this actor is [`Actor::Bot`].
+    #[inline]
+    #[must_use]
+    pub const fn bot_id(&self) -> Option<&BotId> {
+        match self {
+            Self::Bot { id, .. } => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Returns the human-readable bot handle when this actor is [`Actor::Bot`].
+    #[inline]
+    #[must_use]
+    pub fn bot_name(&self) -> Option<&str> {
+        match self {
+            Self::Bot { name, .. } => Some(name.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical [`ExtensionId`] when this actor is [`Actor::Extension`].
+    #[inline]
+    #[must_use]
+    pub const fn extension_id(&self) -> Option<&ExtensionId> {
+        match self {
+            Self::Extension { id } => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Returns the authenticated [`SourceId`] when this actor is [`Actor::Control`].
+    #[inline]
+    #[must_use]
+    pub const fn source_id(&self) -> Option<&SourceId> {
+        match self {
+            Self::Control { source_id } => Some(source_id),
+            _ => None,
+        }
+    }
+
     /// Canonical compact attribution tag used in telemetry and observability (`"foreground"`,
     /// `"bot:<id>"`, `"ext:<id>"`, `"control:<source_id>"`).
     #[must_use]

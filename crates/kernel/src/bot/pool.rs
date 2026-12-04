@@ -855,7 +855,7 @@ impl BotPool {
             .publish_fact_with(|| ObserveEvent::BotStatusChanged {
                 bot_id: record.id.clone(),
                 name: record.name.clone(),
-                status: status.as_str().to_owned(),
+                status,
                 status_note: note.map(str::to_owned),
             });
     }
