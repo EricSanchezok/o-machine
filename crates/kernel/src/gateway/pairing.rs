@@ -447,6 +447,7 @@ impl Gateway {
             source_id: effective_source_id,
             planes: consumed.policy.planes,
             label: effective_label,
+            extension: None,
         };
 
         let token = generate_random_secret("om_tok_", 32);

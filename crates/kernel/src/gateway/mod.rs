@@ -11,6 +11,7 @@ mod control;
 mod data;
 mod identity;
 mod pairing;
+mod syscall;
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
@@ -18,7 +19,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use proto::event::BlobData;
 use proto::wire::{ControlRequest, ControlResponse};
-use proto::{BlobId, Bytes};
+use proto::{BlobId, Bytes, SourceId};
 use serde_json::json;
 
 use crate::bot::BotPool;
@@ -31,11 +32,13 @@ use crate::gateway::control::dispatch_control_op;
 use crate::gateway::data::DataPlaneState;
 use crate::gateway::identity::{IDENTITY_LOG_STATE_KEY, IDENTITY_PROFILE_STATE_KEY, LiveIdentity};
 use crate::gateway::pairing::{PAIRING_STATE_PREFIX, PairingStore};
-use crate::oracle::Oracle;
+use crate::hook::HookRegistry;
+use crate::observe::ObserveBus;
+use crate::oracle::{InferCaller, Oracle};
 use crate::runtime::{
     LiveConfig, PriorityInbox, RuntimeConfigPatch, RuntimeConfigView, StaticSlot,
 };
-use crate::store::{BlobMeta, BlobStore, EventStore, StateStore};
+use crate::store::{BlobMeta, BlobStore, EventStore, SecretStore, StateStore};
 use crate::telemetry::{RuntimeMetrics, Telemetry};
 
 pub use auth::{TokenPolicy, TokenSummary};
@@ -55,15 +58,24 @@ pub(crate) struct GatewayInit {
     pub(crate) events: Arc<dyn EventStore>,
     pub(crate) state: Arc<dyn StateStore>,
     pub(crate) blobs: Arc<dyn BlobStore>,
+    pub(crate) secrets: Option<Arc<dyn SecretStore>>,
     pub(crate) oracle: Arc<dyn Oracle>,
+    pub(crate) infer: InferCaller,
     pub(crate) telemetry: Arc<dyn Telemetry>,
     pub(crate) metrics: Arc<RuntimeMetrics>,
     pub(crate) capabilities: Arc<CapabilityRegistry>,
+    pub(crate) hooks: Arc<HookRegistry>,
+    pub(crate) observe: Arc<ObserveBus>,
     pub(crate) bots: Arc<BotPool>,
     pub(crate) foreground_inbox: Arc<PriorityInbox>,
     pub(crate) session_stream_capacity: usize,
     pub(crate) max_sync_batch: usize,
     pub(crate) live_config: Arc<LiveConfig>,
+}
+
+struct ControlNamespaceEntry {
+    handler: Arc<dyn ControlNamespace>,
+    owner_node: Option<(SourceId, u64)>,
 }
 
 /// Pure-Rust transport-agnostic gateway routing Data, Control, and Capability planes.
@@ -72,17 +84,21 @@ pub struct Gateway {
     events: Arc<dyn EventStore>,
     state: Arc<dyn StateStore>,
     blobs: Arc<dyn BlobStore>,
+    secrets: Option<Arc<dyn SecretStore>>,
     oracle: Arc<dyn Oracle>,
+    infer: InferCaller,
     telemetry: Arc<dyn Telemetry>,
     metrics: Arc<RuntimeMetrics>,
     capabilities: Arc<CapabilityRegistry>,
+    hooks: Arc<HookRegistry>,
+    observe: Arc<ObserveBus>,
     bots: Arc<BotPool>,
     foreground_inbox: Arc<PriorityInbox>,
     tokens: TokenStore,
     pairings: PairingStore,
     identity: RwLock<Option<LiveIdentity>>,
     identity_sink: RwLock<Option<Arc<dyn IdentitySink>>>,
-    control_namespaces: RwLock<HashMap<String, Arc<dyn ControlNamespace>>>,
+    control_namespaces: RwLock<HashMap<String, ControlNamespaceEntry>>,
     identity_op_lock: tokio::sync::Mutex<()>,
     config_op_lock: tokio::sync::Mutex<()>,
     data_plane: RwLock<DataPlaneState>,
@@ -121,10 +137,14 @@ impl Gateway {
             events: init.events,
             state: init.state,
             blobs: init.blobs,
+            secrets: init.secrets,
             oracle: init.oracle,
+            infer: init.infer,
             telemetry: init.telemetry,
             metrics: init.metrics,
             capabilities: init.capabilities,
+            hooks: init.hooks,
+            observe: init.observe,
             bots: init.bots,
             foreground_inbox: init.foreground_inbox,
             tokens: TokenStore::new(),
@@ -266,6 +286,14 @@ impl Gateway {
                 "token has no plane permissions for blob access".to_owned(),
             ));
         }
+        if let Some(perms) = &policy.extension
+            && !perms.syscalls.storage
+        {
+            return Err(KernelError::Unauthorized(format!(
+                "extension '{}' lacks 'storage' syscall permission for blob access",
+                perms.extension_id
+            )));
+        }
         Ok(policy)
     }
 
@@ -306,7 +334,26 @@ impl Gateway {
         namespace: impl Into<String>,
         handler: Arc<dyn ControlNamespace>,
     ) -> Result<()> {
-        let namespace = namespace.into();
+        self.insert_control_namespace(namespace.into(), handler, None)
+    }
+
+    /// Registers a cross-process [`ControlNamespace`] scoped to `(source_id, epoch)`.
+    pub fn register_remote_control_namespace(
+        &self,
+        source_id: SourceId,
+        epoch: u64,
+        namespace: impl Into<String>,
+        handler: Arc<dyn ControlNamespace>,
+    ) -> Result<()> {
+        self.insert_control_namespace(namespace.into(), handler, Some((source_id, epoch)))
+    }
+
+    fn insert_control_namespace(
+        &self,
+        namespace: String,
+        handler: Arc<dyn ControlNamespace>,
+        owner_node: Option<(SourceId, u64)>,
+    ) -> Result<()> {
         if !is_valid_control_namespace(&namespace) {
             return Err(KernelError::InvalidArgument(format!(
                 "invalid or reserved control namespace '{namespace}'"
@@ -321,7 +368,13 @@ impl Gateway {
                 "control namespace '{namespace}' is already registered"
             )));
         }
-        map.insert(namespace, handler);
+        map.insert(
+            namespace,
+            ControlNamespaceEntry {
+                handler,
+                owner_node,
+            },
+        );
         Ok(())
     }
 
@@ -334,6 +387,22 @@ impl Gateway {
             .is_some()
     }
 
+    /// Atomically removes every remote [`ControlNamespace`] owned by `(source_id, epoch)`.
+    pub fn unregister_remote_control_namespaces(&self, source_id: &SourceId, epoch: u64) -> usize {
+        let mut map = self
+            .control_namespaces
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = map.len();
+        map.retain(|_, entry| {
+            !matches!(
+                &entry.owner_node,
+                Some((owner, ep)) if owner == source_id && *ep == epoch
+            )
+        });
+        before.saturating_sub(map.len())
+    }
+
     pub(super) fn resolve_control_namespace(
         &self,
         namespace: &str,
@@ -342,23 +411,26 @@ impl Gateway {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(namespace)
-            .cloned()
+            .map(|entry| Arc::clone(&entry.handler))
     }
 
     /// Executes an authenticated Control Plane structured RPC request.
     pub async fn handle_control(&self, token: &str, req: ControlRequest) -> ControlResponse {
-        if let Err(err) = self.require_control_permission(token) {
-            return ControlResponse {
-                ok: false,
-                payload: json!({
-                    "code": err.code(),
-                    "retryable": err.is_retryable(),
-                    "error": err.to_string(),
-                }),
-            };
-        }
+        let policy = match self.require_control_permission(token) {
+            Ok(policy) => policy,
+            Err(err) => {
+                return ControlResponse {
+                    ok: false,
+                    payload: json!({
+                        "code": err.code(),
+                        "retryable": err.is_retryable(),
+                        "error": err.to_string(),
+                    }),
+                };
+            }
+        };
 
-        match dispatch_control_op(self, &req.op, req.payload).await {
+        match dispatch_control_op(self, &policy, &req.op, req.payload).await {
             Ok(payload) => ControlResponse { ok: true, payload },
             Err(err) => ControlResponse {
                 ok: false,

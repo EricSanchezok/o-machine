@@ -1051,9 +1051,9 @@ async fn bot_pool_activation_failure_cleans_active_map_and_allows_retry() -> Tes
             bots: bots as Arc<dyn BotStore>,
             state: Arc::new(crate::harness::TestStateStore::default()),
             blobs: blobs as Arc<dyn BlobStore>,
+            secrets: None,
             oracle: Arc::clone(&oracle) as Arc<dyn kernel::oracle::Oracle>,
             telemetry: Arc::new(crate::harness::TestTelemetry::default()),
-            hooks: Vec::new(),
         },
     ));
 

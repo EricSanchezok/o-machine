@@ -711,3 +711,63 @@ impl Telemetry for TestTelemetry {
         Ok(())
     }
 }
+
+#[derive(Default)]
+pub(crate) struct TestSecretStore {
+    namespaces: Mutex<BTreeMap<String, BTreeMap<String, String>>>,
+}
+
+#[async_trait]
+impl kernel::store::SecretStore for TestSecretStore {
+    async fn get(&self, namespace: &str, key: &str) -> kernel::Result<Option<String>> {
+        let map = self
+            .namespaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(map.get(namespace).and_then(|ns| ns.get(key)).cloned())
+    }
+
+    async fn set(&self, namespace: &str, key: &str, value: String) -> kernel::Result<()> {
+        let mut map = self
+            .namespaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.entry(namespace.to_owned())
+            .or_default()
+            .insert(key.to_owned(), value);
+        Ok(())
+    }
+
+    async fn delete(&self, namespace: &str, key: &str) -> kernel::Result<bool> {
+        let mut map = self
+            .namespaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let removed = map
+            .get_mut(namespace)
+            .is_some_and(|ns| ns.remove(key).is_some());
+        if map.get(namespace).is_some_and(BTreeMap::is_empty) {
+            map.remove(namespace);
+        }
+        Ok(removed)
+    }
+
+    async fn list_keys(&self, namespace: &str) -> kernel::Result<Vec<String>> {
+        let map = self
+            .namespaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(map
+            .get(namespace)
+            .map(|ns| ns.keys().cloned().collect())
+            .unwrap_or_default())
+    }
+
+    async fn clear_namespace(&self, namespace: &str) -> kernel::Result<usize> {
+        let mut map = self
+            .namespaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(map.remove(namespace).map_or(0, |ns| ns.len()))
+    }
+}

@@ -10,6 +10,7 @@
 mod blob;
 mod bot;
 mod event;
+mod secret;
 mod state;
 mod telemetry;
 
@@ -23,6 +24,7 @@ use crate::bundle::StorageBundle;
 pub use blob::InMemoryBlobStore;
 pub use bot::InMemoryBotStore;
 pub use event::InMemoryEventStore;
+pub use secret::InMemorySecretStore;
 pub use state::InMemoryStateStore;
 pub use telemetry::InMemoryTelemetry;
 
@@ -37,6 +39,8 @@ pub struct InMemoryStorage {
     pub state: Arc<InMemoryStateStore>,
     /// SHA-256 content-addressed binary asset store.
     pub blobs: Arc<InMemoryBlobStore>,
+    /// Namespace-isolated in-memory secret store backing `secret.*` Syscalls.
+    pub secrets: Arc<InMemorySecretStore>,
     /// Time-ordered telemetry metrics, usage, and trace store.
     pub telemetry: Arc<InMemoryTelemetry>,
 }
@@ -54,11 +58,12 @@ impl InMemoryStorage {
             bots: Arc::new(InMemoryBotStore::new()),
             state: Arc::new(InMemoryStateStore::new()),
             blobs: Arc::new(InMemoryBlobStore::with_clock(clock)),
+            secrets: Arc::new(InMemorySecretStore::new()),
             telemetry: Arc::new(InMemoryTelemetry::new()),
         }
     }
 
-    /// Wraps all five concrete handles into a trait-erased [`StorageBundle`].
+    /// Wraps all concrete handles into a trait-erased [`StorageBundle`].
     pub fn bundle(&self) -> StorageBundle {
         StorageBundle::new(
             Arc::clone(&self.events) as Arc<dyn kernel::store::EventStore>,
@@ -67,6 +72,7 @@ impl InMemoryStorage {
             Arc::clone(&self.blobs) as Arc<dyn kernel::store::BlobStore>,
             Arc::clone(&self.telemetry) as Arc<dyn kernel::telemetry::Telemetry>,
         )
+        .with_secrets(Arc::clone(&self.secrets) as Arc<dyn kernel::store::SecretStore>)
     }
 }
 

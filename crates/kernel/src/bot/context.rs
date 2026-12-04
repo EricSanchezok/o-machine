@@ -4,17 +4,16 @@
 
 //! Specialist `Bot` 4-zone physical `Context` projection and expired ephemeral `Blob` fallback.
 
-use std::sync::Arc;
-
 use proto::event::{Event, EventKind, Part};
 
+use crate::cancel::CancelToken;
 use crate::capability::GroupInstructions;
 use crate::clock::Clock;
 use crate::error::Result;
+use crate::hook::{BeforeInferParams, HookActor, HookRegistry, run_before_infer};
 use crate::oracle::{Context, ModelSpec};
 use crate::runtime::{
-    ContextHook, DynamicHookInput, HookTarget, StaticSlot, align_context_items,
-    append_static_slots, archived_summary_event, collect_dynamic_hook_parts,
+    StaticSlot, align_context_items, append_static_slots, archived_summary_event,
 };
 use crate::store::{BlobStore, BotRecord, EventStore, Timeline, load_uncompacted_events};
 use crate::telemetry::Telemetry;
@@ -30,11 +29,12 @@ pub(crate) struct BotContextBuild<'a> {
     pub(crate) group_instructions: &'a [GroupInstructions],
     pub(crate) static_slots: &'a [StaticSlot],
     pub(crate) max_static_bytes: usize,
-    pub(crate) hooks: &'a [Arc<dyn ContextHook>],
+    pub(crate) hooks: &'a HookRegistry,
     pub(crate) max_dynamic_bytes: usize,
     pub(crate) turn_start_id: u64,
     pub(crate) initial_events: &'a [Event],
     pub(crate) now_ms: i64,
+    pub(crate) cancel: &'a CancelToken,
     pub(crate) events: &'a dyn EventStore,
     pub(crate) blobs: &'a dyn BlobStore,
     pub(crate) telemetry: &'a dyn Telemetry,
@@ -67,20 +67,24 @@ pub(crate) async fn build_bot_context(params: BotContextBuild<'_>) -> Result<Con
         items.push(project_bot_event(ev, params.blobs).await);
     }
 
-    let dynamic_parts = collect_dynamic_hook_parts(DynamicHookInput {
-        target: HookTarget::Bot {
-            id: &params.record.id,
-            name: &params.record.name,
-            role: &params.record.role,
+    let dynamic_parts = run_before_infer(
+        params.hooks,
+        BeforeInferParams {
+            actor: HookActor::Bot {
+                id: params.record.id.clone(),
+                name: params.record.name.clone(),
+                role: params.record.role.clone(),
+                hop: 0,
+            },
+            model_id: &params.model.id,
+            initial_events: params.initial_events,
+            max_dynamic_bytes: params.max_dynamic_bytes,
+            now_ms: params.now_ms,
+            cancel: params.cancel,
+            telemetry: params.telemetry,
+            clock: params.clock,
         },
-        model: params.model,
-        initial_events: params.initial_events,
-        hooks: params.hooks,
-        max_dynamic_bytes: params.max_dynamic_bytes,
-        now_ms: params.now_ms,
-        telemetry: params.telemetry,
-        clock: params.clock,
-    })
+    )
     .await;
     if !dynamic_parts.is_empty() {
         items.push(EventKind::User {

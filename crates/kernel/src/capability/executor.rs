@@ -12,6 +12,7 @@ use std::time::Duration;
 use proto::Value;
 use proto::capability::{CapabilityCall, InterruptPolicy};
 use proto::event::{EventKind, Part};
+use proto::hook::{AfterCapabilityPayload, BeforeCapabilityPayload, HookActor};
 use serde_json::json;
 use tokio::task::JoinSet;
 
@@ -23,6 +24,10 @@ use crate::capability::registry::{
 };
 use crate::clock::Clock;
 use crate::error::KernelError;
+use crate::hook::{
+    AfterCapabilityOutcome, BeforeCapabilityOutcome, HookRegistry, run_after_capability,
+    run_before_capability,
+};
 use crate::store::BlobStore;
 use crate::telemetry::{RuntimeMetrics, Telemetry, TelemetryEntry};
 
@@ -37,6 +42,7 @@ struct CallOutcome {
 #[derive(Clone, Copy)]
 pub(crate) struct BatchDeps<'a> {
     pub(crate) registry: &'a Arc<CapabilityRegistry>,
+    pub(crate) hooks: &'a Arc<HookRegistry>,
     pub(crate) blobs: &'a Arc<dyn BlobStore>,
     pub(crate) telemetry: &'a Arc<dyn Telemetry>,
     pub(crate) clock: &'a Arc<dyn Clock>,
@@ -77,11 +83,13 @@ pub(crate) async fn execute_batch(
         match deps.registry.resolve_for_caller(&call.name, caller) {
             Ok(resolved) => {
                 let registry = Arc::clone(deps.registry);
+                let hooks = Arc::clone(deps.hooks);
                 let telemetry = Arc::clone(deps.telemetry);
                 let clock = Arc::clone(deps.clock);
                 let metrics = Arc::clone(deps.metrics);
                 let idle_timeout = deps.idle_timeout;
                 let max_inline_bytes = deps.max_inline_bytes;
+                let call_id = call.call_id.clone();
                 let call_name = call.name.clone();
                 let args = call.args.clone();
                 let invoke_ctx =
@@ -91,12 +99,14 @@ pub(crate) async fn execute_batch(
                     let outcome = execute_call(
                         CallDeps {
                             registry: &registry,
+                            hooks: &hooks,
                             telemetry: &telemetry,
                             clock: &clock,
                             metrics: &metrics,
                             idle_timeout,
                             max_inline_bytes,
                         },
+                        &call_id,
                         &call_name,
                         resolved,
                         args,
@@ -160,6 +170,7 @@ pub(crate) async fn execute_batch(
 
 struct CallDeps<'a> {
     registry: &'a Arc<CapabilityRegistry>,
+    hooks: &'a Arc<HookRegistry>,
     telemetry: &'a Arc<dyn Telemetry>,
     clock: &'a Arc<dyn Clock>,
     metrics: &'a Arc<RuntimeMetrics>,
@@ -167,14 +178,60 @@ struct CallDeps<'a> {
     max_inline_bytes: usize,
 }
 
+fn caller_to_hook_actor(caller: &Caller) -> HookActor {
+    match caller {
+        Caller::Foreground => HookActor::Foreground,
+        Caller::Bot { id, name, hop } => HookActor::Bot {
+            id: id.clone(),
+            name: name.clone(),
+            role: String::new(),
+            hop: *hop,
+        },
+    }
+}
+
 async fn execute_call(
     deps: CallDeps<'_>,
+    call_id: &str,
     encoded_name: &str,
     resolved: ResolvedCapability,
     args: Value,
     ctx: InvokeContext,
 ) -> CallOutcome {
-    let lock_keys = resolved.capability.locks(&args);
+    let actor = caller_to_hook_actor(&ctx.caller);
+    let effective_args = match run_before_capability(
+        deps.hooks,
+        BeforeCapabilityPayload {
+            actor: actor.clone(),
+            call_id: call_id.to_owned(),
+            name: encoded_name.to_owned(),
+            args,
+        },
+        &ctx.cancel,
+        deps.telemetry.as_ref(),
+        deps.clock.as_ref(),
+    )
+    .await
+    {
+        BeforeCapabilityOutcome::Proceed(next_args) => next_args,
+        BeforeCapabilityOutcome::ShortCircuit { parts, is_error } => {
+            return finalize_call_outcome(
+                &deps,
+                actor,
+                call_id,
+                encoded_name,
+                parts,
+                is_error,
+                ctx.blobs.as_ref(),
+                &ctx.cancel,
+            )
+            .await;
+        }
+        BeforeCapabilityOutcome::Denied(reason) => return failed_outcome(deps.metrics, reason),
+        BeforeCapabilityOutcome::Cancelled => return cancelled_outcome(),
+    };
+
+    let lock_keys = resolved.capability.locks(&effective_args);
     let lease_guard = match deps
         .registry
         .acquire_leases_for_epoch(
@@ -192,8 +249,38 @@ async fn execute_call(
 
     let policy = resolved.capability.spec().interrupt_policy;
     let blobs = Arc::clone(&ctx.blobs);
-    let heartbeat = ctx.heartbeat.clone();
     let caller_cancel = ctx.cancel.clone();
+    await_capability_execution(
+        &deps,
+        actor,
+        call_id,
+        encoded_name,
+        resolved.capability,
+        effective_args,
+        lease_guard,
+        policy,
+        blobs,
+        caller_cancel,
+        ctx,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn await_capability_execution(
+    deps: &CallDeps<'_>,
+    actor: HookActor,
+    call_id: &str,
+    encoded_name: &str,
+    capability: Arc<dyn Capability>,
+    effective_args: Value,
+    lease_guard: crate::capability::lease::ResourceLease,
+    policy: InterruptPolicy,
+    blobs: Arc<dyn BlobStore>,
+    caller_cancel: CancelToken,
+    ctx: InvokeContext,
+) -> CallOutcome {
+    let heartbeat = ctx.heartbeat.clone();
     let child_cancel = match policy {
         InterruptPolicy::Cancel => caller_cancel.child(),
         InterruptPolicy::Atomic | InterruptPolicy::Detach => CancelToken::new(),
@@ -202,11 +289,10 @@ async fn execute_call(
         cancel: child_cancel.clone(),
         ..ctx
     };
-    let capability: Arc<dyn Capability> = resolved.capability;
 
     let mut join_handle = tokio::spawn(async move {
         let _lease = lease_guard;
-        capability.invoke(args, invoke_ctx).await
+        capability.invoke(effective_args, invoke_ctx).await
     });
 
     let watched = if policy == InterruptPolicy::Detach {
@@ -227,27 +313,32 @@ async fn execute_call(
 
     match watched {
         Ok(Ok(Ok(raw_parts))) => {
-            deps.metrics.record_capability_outcome(false);
-            let bounded = if encoded_name == ReadBlobCapability::NAME {
-                raw_parts
-            } else {
-                offload_oversized_parts(
-                    raw_parts,
-                    blobs.as_ref(),
-                    deps.telemetry.as_ref(),
-                    deps.clock.as_ref(),
-                    deps.max_inline_bytes,
-                )
-                .await
-            };
-            CallOutcome {
-                parts: bounded,
-                is_error: false,
-                was_cancelled: false,
-            }
+            finalize_call_outcome(
+                deps,
+                actor,
+                call_id,
+                encoded_name,
+                raw_parts,
+                false,
+                blobs.as_ref(),
+                &caller_cancel,
+            )
+            .await
         }
         Ok(Ok(Err(KernelError::Cancelled))) => cancelled_outcome(),
-        Ok(Ok(Err(err))) => failed_outcome(deps.metrics, err.to_string()),
+        Ok(Ok(Err(err))) => {
+            finalize_call_outcome(
+                deps,
+                actor,
+                call_id,
+                encoded_name,
+                vec![Part::text(err.to_string())],
+                true,
+                blobs.as_ref(),
+                &caller_cancel,
+            )
+            .await
+        }
         Ok(Err(join_err)) => {
             child_cancel.cancel();
             if join_err.is_panic() {
@@ -270,8 +361,59 @@ async fn execute_call(
                 join_handle.abort();
                 let _ = join_handle.await;
             }
-            record_timeout_outcome(&deps, encoded_name)
+            record_timeout_outcome(deps, encoded_name)
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_call_outcome(
+    deps: &CallDeps<'_>,
+    actor: HookActor,
+    call_id: &str,
+    encoded_name: &str,
+    raw_parts: Vec<Part>,
+    raw_is_error: bool,
+    blobs: &dyn BlobStore,
+    cancel: &CancelToken,
+) -> CallOutcome {
+    let (parts, is_error) = match run_after_capability(
+        deps.hooks,
+        AfterCapabilityPayload {
+            actor,
+            call_id: call_id.to_owned(),
+            name: encoded_name.to_owned(),
+            parts: raw_parts,
+            is_error: raw_is_error,
+        },
+        cancel,
+        deps.telemetry.as_ref(),
+        deps.clock.as_ref(),
+    )
+    .await
+    {
+        AfterCapabilityOutcome::Resolved { parts, is_error } => (parts, is_error),
+        AfterCapabilityOutcome::Failed(reason) => return failed_outcome(deps.metrics, reason),
+        AfterCapabilityOutcome::Cancelled => return cancelled_outcome(),
+    };
+
+    deps.metrics.record_capability_outcome(is_error);
+    let bounded = if encoded_name == ReadBlobCapability::NAME {
+        parts
+    } else {
+        offload_oversized_parts(
+            parts,
+            blobs,
+            deps.telemetry.as_ref(),
+            deps.clock.as_ref(),
+            deps.max_inline_bytes,
+        )
+        .await
+    };
+    CallOutcome {
+        parts: bounded,
+        is_error,
+        was_cancelled: false,
     }
 }
 

@@ -89,7 +89,7 @@ async fn bundle_assembles_mixed_stores_flushes_and_wires_kernel() -> TestResult 
     let from_ref: StorageBundle = (&shared).into();
     from_ref.flush_telemetry().await?;
 
-    let deps = from_owned.into_kernel_deps(Arc::new(NoopOracle), Vec::new());
+    let deps = from_owned.into_kernel_deps(Arc::new(NoopOracle));
     let kernel = Kernel::with_clock(KernelConfig::default(), clock, deps);
     assert!(format!("{kernel:?}").contains("Kernel"));
     assert!(format!("{shared:?}").contains("InMemoryStorage"));

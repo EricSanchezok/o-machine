@@ -179,7 +179,7 @@ async fn run_stdio_e2e_test() -> Result<(), Box<dyn Error>> {
             ..KernelConfig::default()
         },
         SystemClock::shared(),
-        bundle.clone().into_kernel_deps(oracle, Vec::new()),
+        bundle.clone().into_kernel_deps(oracle),
     ));
 
     // Only safe PATH in baseline; placeholder overlay carries `REF_VAL` (not inherited unless referenced).

@@ -21,12 +21,14 @@ use crate::foreground::{
     ForegroundCompactor, ForegroundCompactorInit, ForegroundDriver, ForegroundDriverInit,
 };
 use crate::gateway::{Gateway, GatewayInit};
+use crate::hook::HookRegistry;
+use crate::observe::ObserveBus;
 use crate::oracle::{GenerateRequest, InferCaller, InferOutcome, Oracle};
 use crate::runtime::{
-    ContextHook, LiveConfig, LiveConfigSnapshot, PriorityInbox, RuntimeConfigPatch,
-    RuntimeConfigView, StaticSlot,
+    LiveConfig, LiveConfigSnapshot, PriorityInbox, RuntimeConfigPatch, RuntimeConfigView,
+    StaticSlot,
 };
-use crate::store::{BlobStore, BotRecord, BotStore, EventStore, StateStore};
+use crate::store::{BlobStore, BotRecord, BotStore, EventStore, SecretStore, StateStore};
 use crate::telemetry::{RuntimeMetrics, Telemetry, TelemetryEntry};
 
 /// Top-level runtime configuration and operational guardrails for [`Kernel`].
@@ -143,7 +145,7 @@ impl KernelConfig {
     }
 }
 
-/// Pluggable persistence, oracle, telemetry, and hook boundaries injected into [`Kernel`].
+/// Pluggable persistence, oracle, and telemetry boundaries injected into [`Kernel`].
 pub struct KernelDeps {
     /// Authoritative three-timeline append-only event tape.
     pub events: Arc<dyn EventStore>,
@@ -153,22 +155,24 @@ pub struct KernelDeps {
     pub state: Arc<dyn StateStore>,
     /// Content-addressed binary asset store.
     pub blobs: Arc<dyn BlobStore>,
+    /// Optional host-managed isolated credential vault backing `secret.*` Syscalls.
+    pub secrets: Option<Arc<dyn SecretStore>>,
     /// Multi-vendor streaming LLM inference boundary.
     pub oracle: Arc<dyn Oracle>,
     /// Asynchronous usage, metrics, and trace sink.
     pub telemetry: Arc<dyn Telemetry>,
-    /// Optional per-turn dynamic `Zone 3A` context extension hooks.
-    pub hooks: Vec<Arc<dyn ContextHook>>,
 }
 
 /// Complete cloud-authoritative microkernel assembling `Gateway`, `PriorityInbox`, `BotPool`,
-/// `ForegroundDriver`, and `CapabilityRegistry`.
+/// `ForegroundDriver`, `CapabilityRegistry`, `HookRegistry`, and `ObserveBus`.
 pub struct Kernel {
     clock: Arc<dyn Clock>,
     blobs: Arc<dyn BlobStore>,
     telemetry: Arc<dyn Telemetry>,
     metrics: Arc<RuntimeMetrics>,
     capabilities: Arc<CapabilityRegistry>,
+    hooks: Arc<HookRegistry>,
+    observe: Arc<ObserveBus>,
     foreground_inbox: Arc<PriorityInbox>,
     bots: Arc<BotPool>,
     gateway: Arc<Gateway>,
@@ -209,6 +213,8 @@ impl Kernel {
 
         let metrics = Arc::new(RuntimeMetrics::new());
         let capabilities = Arc::new(CapabilityRegistry::with_metrics(Arc::clone(&metrics)));
+        let hooks = Arc::new(HookRegistry::new());
+        let observe = Arc::new(ObserveBus::default());
         let foreground_inbox = Arc::new(PriorityInbox::with_metrics(
             foreground_inbox_capacity,
             Arc::clone(&metrics),
@@ -216,10 +222,10 @@ impl Kernel {
         let live_config = Arc::new(LiveConfig::new(config.into_live_snapshot()));
         let shutdown = CancelToken::new();
 
-        let hooks: Arc<[Arc<dyn ContextHook>]> = Arc::from(deps.hooks);
         let events = deps.events;
         let state = deps.state;
         let blobs = deps.blobs;
+        let secrets = deps.secrets;
         let oracle = deps.oracle;
         let telemetry = deps.telemetry;
 
@@ -229,40 +235,30 @@ impl Kernel {
             Arc::clone(&blobs),
             Arc::clone(&telemetry),
             Arc::clone(&metrics),
+            Arc::clone(&observe),
         );
 
-        let bots = Arc::new(BotPool::new(BotPoolInit {
+        let (bots, gateway) = assemble_bots_and_gateway(BotsGatewayAssembly {
             max_concurrent_bots,
-            live_config: Arc::clone(&live_config),
-            hooks: Arc::clone(&hooks),
-            clock: Arc::clone(&clock),
-            events: Arc::clone(&events),
-            bots: deps.bots,
-            blobs: Arc::clone(&blobs),
-            oracle: Arc::clone(&oracle),
-            infer: infer.clone(),
-            telemetry: Arc::clone(&telemetry),
-            metrics: Arc::clone(&metrics),
-            capabilities: Arc::clone(&capabilities),
-            foreground_inbox: Arc::clone(&foreground_inbox),
-            shutdown: shutdown.clone(),
-        }));
-
-        let gateway = Arc::new(Gateway::new(GatewayInit {
-            clock: Arc::clone(&clock),
-            events: Arc::clone(&events),
-            state: Arc::clone(&state),
-            blobs: Arc::clone(&blobs),
-            oracle: Arc::clone(&oracle),
-            telemetry: Arc::clone(&telemetry),
-            metrics: Arc::clone(&metrics),
-            capabilities: Arc::clone(&capabilities),
-            bots: Arc::clone(&bots),
-            foreground_inbox: Arc::clone(&foreground_inbox),
             session_stream_capacity,
             max_sync_batch,
-            live_config: Arc::clone(&live_config),
-        }));
+            live_config: &live_config,
+            hooks: &hooks,
+            observe: &observe,
+            clock: &clock,
+            events: &events,
+            state: &state,
+            bots_store: deps.bots,
+            blobs: &blobs,
+            secrets,
+            oracle: &oracle,
+            infer: &infer,
+            telemetry: &telemetry,
+            metrics: &metrics,
+            capabilities: &capabilities,
+            foreground_inbox: &foreground_inbox,
+            shutdown: &shutdown,
+        });
 
         let builtins = build_kernel_builtins(
             &bots,
@@ -275,7 +271,8 @@ impl Kernel {
 
         let foreground = assemble_foreground_driver(ForegroundAssembly {
             live_config: &live_config,
-            hooks,
+            hooks: Arc::clone(&hooks),
+            observe: Arc::clone(&observe),
             inbox: &foreground_inbox,
             gateway: &gateway,
             bots: &bots,
@@ -297,6 +294,8 @@ impl Kernel {
             telemetry,
             metrics,
             capabilities,
+            hooks,
+            observe,
             foreground_inbox,
             bots,
             gateway,
@@ -325,6 +324,18 @@ impl Kernel {
     #[inline]
     pub fn capabilities(&self) -> &Arc<CapabilityRegistry> {
         &self.capabilities
+    }
+
+    /// Returns the hot-pluggable synchronous boundary [`HookRegistry`].
+    #[inline]
+    pub fn hooks(&self) -> &Arc<HookRegistry> {
+        &self.hooks
+    }
+
+    /// Returns the asynchronous post-commit [`ObserveBus`].
+    #[inline]
+    pub fn observe(&self) -> &Arc<ObserveBus> {
+        &self.observe
     }
 
     /// Returns Foreground's [`PriorityInbox`].
@@ -546,9 +557,73 @@ impl Kernel {
     }
 }
 
+struct BotsGatewayAssembly<'a> {
+    max_concurrent_bots: usize,
+    session_stream_capacity: usize,
+    max_sync_batch: usize,
+    live_config: &'a Arc<LiveConfig>,
+    hooks: &'a Arc<HookRegistry>,
+    observe: &'a Arc<ObserveBus>,
+    clock: &'a Arc<dyn Clock>,
+    events: &'a Arc<dyn EventStore>,
+    state: &'a Arc<dyn StateStore>,
+    bots_store: Arc<dyn BotStore>,
+    blobs: &'a Arc<dyn BlobStore>,
+    secrets: Option<Arc<dyn SecretStore>>,
+    oracle: &'a Arc<dyn Oracle>,
+    infer: &'a InferCaller,
+    telemetry: &'a Arc<dyn Telemetry>,
+    metrics: &'a Arc<RuntimeMetrics>,
+    capabilities: &'a Arc<CapabilityRegistry>,
+    foreground_inbox: &'a Arc<PriorityInbox>,
+    shutdown: &'a CancelToken,
+}
+
+fn assemble_bots_and_gateway(params: BotsGatewayAssembly<'_>) -> (Arc<BotPool>, Arc<Gateway>) {
+    let bots = Arc::new(BotPool::new(BotPoolInit {
+        max_concurrent_bots: params.max_concurrent_bots,
+        live_config: Arc::clone(params.live_config),
+        hooks: Arc::clone(params.hooks),
+        observe: Arc::clone(params.observe),
+        clock: Arc::clone(params.clock),
+        events: Arc::clone(params.events),
+        bots: params.bots_store,
+        blobs: Arc::clone(params.blobs),
+        oracle: Arc::clone(params.oracle),
+        infer: params.infer.clone(),
+        telemetry: Arc::clone(params.telemetry),
+        metrics: Arc::clone(params.metrics),
+        capabilities: Arc::clone(params.capabilities),
+        foreground_inbox: Arc::clone(params.foreground_inbox),
+        shutdown: params.shutdown.clone(),
+    }));
+
+    let gateway = Arc::new(Gateway::new(GatewayInit {
+        clock: Arc::clone(params.clock),
+        events: Arc::clone(params.events),
+        state: Arc::clone(params.state),
+        blobs: Arc::clone(params.blobs),
+        secrets: params.secrets,
+        oracle: Arc::clone(params.oracle),
+        infer: params.infer.clone(),
+        telemetry: Arc::clone(params.telemetry),
+        metrics: Arc::clone(params.metrics),
+        capabilities: Arc::clone(params.capabilities),
+        hooks: Arc::clone(params.hooks),
+        observe: Arc::clone(params.observe),
+        bots: Arc::clone(&bots),
+        foreground_inbox: Arc::clone(params.foreground_inbox),
+        session_stream_capacity: params.session_stream_capacity,
+        max_sync_batch: params.max_sync_batch,
+        live_config: Arc::clone(params.live_config),
+    }));
+    (bots, gateway)
+}
+
 struct ForegroundAssembly<'a> {
     live_config: &'a Arc<LiveConfig>,
-    hooks: Arc<[Arc<dyn ContextHook>]>,
+    hooks: Arc<HookRegistry>,
+    observe: Arc<ObserveBus>,
     inbox: &'a Arc<PriorityInbox>,
     gateway: &'a Arc<Gateway>,
     bots: &'a Arc<BotPool>,
@@ -578,6 +653,7 @@ fn assemble_foreground_driver(params: ForegroundAssembly<'_>) -> ForegroundDrive
     ForegroundDriver::new(ForegroundDriverInit {
         live_config: Arc::clone(params.live_config),
         hooks: params.hooks,
+        observe: params.observe,
         inbox: Arc::clone(params.inbox),
         compactor,
         gateway: Arc::clone(params.gateway),

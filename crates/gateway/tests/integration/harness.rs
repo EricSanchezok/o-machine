@@ -186,8 +186,8 @@ impl GatewayTestRig {
         server_config: ServerConfig,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let oracle = Arc::new(ScriptedOracle::default());
-        let deps = StorageBundle::in_memory()
-            .into_kernel_deps(Arc::clone(&oracle) as Arc<dyn Oracle>, Vec::new());
+        let deps =
+            StorageBundle::in_memory().into_kernel_deps(Arc::clone(&oracle) as Arc<dyn Oracle>);
         let kcfg = KernelConfig {
             default_model: "foreground".to_owned(),
             bot_model: Some("foreground".to_owned()),

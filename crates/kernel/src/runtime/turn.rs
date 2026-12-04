@@ -24,6 +24,7 @@ use crate::capability::{
 };
 use crate::clock::Clock;
 use crate::error::{KernelError, Result};
+use crate::hook::HookRegistry;
 use crate::oracle::{Context, InferCaller, InferDelta, InferOutcome, InferRequest};
 use crate::runtime::align::trim_context_for_overflow;
 use crate::runtime::inbox::{Envelope, PriorityInbox};
@@ -111,6 +112,7 @@ pub(crate) struct TurnDeps<'a> {
     pub(crate) max_inline_bytes: usize,
     pub(crate) infer: &'a InferCaller,
     pub(crate) registry: &'a Arc<CapabilityRegistry>,
+    pub(crate) hooks: &'a Arc<HookRegistry>,
     pub(crate) blobs: &'a Arc<dyn BlobStore>,
     pub(crate) telemetry: &'a Arc<dyn Telemetry>,
     pub(crate) clock: &'a Arc<dyn Clock>,
@@ -401,6 +403,7 @@ async fn run_and_commit_calls<H: TurnHost>(
     let batch = execute_batch(
         BatchDeps {
             registry: deps.registry,
+            hooks: deps.hooks,
             blobs: deps.blobs,
             telemetry: deps.telemetry,
             clock: deps.clock,

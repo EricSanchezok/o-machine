@@ -20,6 +20,10 @@ use crate::error::{KernelError, Result};
 use crate::gateway::Gateway;
 use crate::gateway::auth::{TokenPolicy, parse_sha256_hex, sha256_digest};
 use crate::gateway::pairing::PairingPolicy;
+use crate::gateway::syscall::{
+    authorize_control_op, syscall_inference_generate, syscall_secret_op, syscall_timeline_cancel,
+    syscall_timeline_submit,
+};
 use crate::runtime::{RuntimeConfigPatch, StaticSlot};
 use crate::store::{BotQuery, Timeline};
 
@@ -33,6 +37,10 @@ const RESERVED_CONTROL_NAMESPACES: &[&str] = &[
     "slot",
     "model",
     "capability",
+    "hook",
+    "timeline",
+    "inference",
+    "secret",
     "metrics",
     "usage",
     "trace",
@@ -71,7 +79,14 @@ pub fn is_valid_control_namespace(namespace: &str) -> bool {
         && !RESERVED_CONTROL_NAMESPACES.contains(&namespace)
 }
 
-pub(super) async fn dispatch_control_op(gw: &Gateway, op: &str, payload: Value) -> Result<Value> {
+pub(super) async fn dispatch_control_op(
+    gw: &Gateway,
+    policy: &TokenPolicy,
+    op: &str,
+    payload: Value,
+) -> Result<Value> {
+    authorize_control_op(policy, op, &payload)?;
+
     match op {
         "status" => Ok(json!({
             "metrics": gw.metrics.snapshot(),
@@ -83,7 +98,7 @@ pub(super) async fn dispatch_control_op(gw: &Gateway, op: &str, payload: Value) 
         })),
         "config.get" => Ok(json!({ "config": gw.live_config.view() })),
         "config.patch" => control_config_patch(gw, payload).await,
-        "slot.list" => Ok(json!({ "slots": gw.live_config.snapshot().static_slots.as_ref() })),
+        "slot.list" => Ok(control_slot_list(gw, policy)),
         "slot.put" => control_slot_put(gw, &payload).await,
         "slot.delete" => control_slot_delete(gw, &payload).await,
         "model.list" => Ok(json!({ "models": gw.oracle.models() })),
@@ -91,6 +106,13 @@ pub(super) async fn dispatch_control_op(gw: &Gateway, op: &str, payload: Value) 
             "capabilities": gw.capabilities.online_capabilities().as_ref(),
             "bot_claims": gw.capabilities.bot_group_claims().as_ref(),
         })),
+        "hook.list" => Ok(json!({ "hooks": gw.hooks.list() })),
+        "timeline.submit" => syscall_timeline_submit(gw, policy, &payload).await,
+        "timeline.cancel" => syscall_timeline_cancel(gw, policy, &payload).await,
+        "inference.generate" => syscall_inference_generate(gw, policy, &payload).await,
+        "secret.get" | "secret.set" | "secret.delete" | "secret.list_keys" => {
+            syscall_secret_op(gw, policy, op, &payload).await
+        }
         "metrics.series" => control_metrics_series(gw, &payload).await,
         "usage.list" => control_usage_list(gw, &payload).await,
         "usage.summary" => control_usage_summary(gw, &payload).await,
@@ -256,6 +278,21 @@ async fn control_config_patch(gw: &Gateway, payload: Value) -> Result<Value> {
         .map_err(|e| KernelError::InvalidArgument(format!("invalid config.patch payload: {e}")))?;
     let updated = gw.apply_runtime_config_patch(patch).await?;
     Ok(json!({ "config": updated }))
+}
+
+fn control_slot_list(gw: &Gateway, policy: &TokenPolicy) -> Value {
+    let snap = gw.live_config.snapshot();
+    if let Some(perms) = &policy.extension {
+        let prefix = perms.key_prefix();
+        let filtered: Vec<&StaticSlot> = snap
+            .static_slots
+            .iter()
+            .filter(|s| s.slot_id.starts_with(&prefix))
+            .collect();
+        json!({ "slots": filtered })
+    } else {
+        json!({ "slots": snap.static_slots.as_ref() })
+    }
 }
 
 async fn control_slot_put(gw: &Gateway, payload: &Value) -> Result<Value> {

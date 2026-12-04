@@ -8,7 +8,7 @@
 use std::fmt::Write as _;
 use std::sync::RwLock;
 
-use proto::{PlaneAccess, SourceId};
+use proto::{ExtensionPermissions, PlaneAccess, SourceId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -19,7 +19,8 @@ use crate::store::StateStore;
 /// `StateStore` key prefix storing hashed [`PersistedTokenRecord`] entries (`kernel:auth:token:<id>`).
 pub(super) const TOKEN_STATE_PREFIX: &str = "kernel:auth:token:";
 
-/// Per-token authorization policy binding a bearer secret to a specific `SourceId` and [`PlaneAccess`].
+/// Per-token authorization policy binding a bearer secret to a specific `SourceId`,
+/// [`PlaneAccess`], optional device label, and optional least-privilege [`ExtensionPermissions`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenPolicy {
     /// Authenticated `SourceId` bound to this token.
@@ -29,6 +30,9 @@ pub struct TokenPolicy {
     /// Optional human-readable device label persisted in `TokenStore` (e.g. `"Eric's MacBook"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// Optional least-privilege extension scope (`None` = full operator/device token).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension: Option<ExtensionPermissions>,
 }
 
 impl TokenPolicy {
@@ -39,6 +43,7 @@ impl TokenPolicy {
             source_id,
             planes: PlaneAccess::DATA_ONLY,
             label: None,
+            extension: None,
         }
     }
 
@@ -49,6 +54,7 @@ impl TokenPolicy {
             source_id,
             planes: PlaneAccess::CONTROL_ONLY,
             label: None,
+            extension: None,
         }
     }
 
@@ -59,6 +65,7 @@ impl TokenPolicy {
             source_id,
             planes: PlaneAccess::CAPABILITY_ONLY,
             label: None,
+            extension: None,
         }
     }
 
@@ -69,6 +76,23 @@ impl TokenPolicy {
             source_id,
             planes: PlaneAccess::FULL,
             label: None,
+            extension: None,
+        }
+    }
+
+    /// Creates a least-privilege extension token granting Control + Extension Plane access
+    /// strictly bounded by `permissions`.
+    #[must_use]
+    pub fn extension(source_id: SourceId, permissions: ExtensionPermissions) -> Self {
+        Self {
+            source_id,
+            planes: PlaneAccess {
+                data: false,
+                control: true,
+                capability: true,
+            },
+            label: None,
+            extension: Some(permissions),
         }
     }
 
@@ -78,6 +102,13 @@ impl TokenPolicy {
         let raw = label.into();
         let trimmed = raw.trim();
         self.label = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        self
+    }
+
+    /// Attaches an explicit [`ExtensionPermissions`] scope to this policy.
+    #[must_use]
+    pub fn with_extension_permissions(mut self, permissions: ExtensionPermissions) -> Self {
+        self.extension = Some(permissions);
         self
     }
 }

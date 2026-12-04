@@ -10,8 +10,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use kernel::KernelDeps;
 use kernel::oracle::Oracle;
-use kernel::runtime::ContextHook;
-use kernel::store::{BlobStore, BotStore, EventStore, StateStore};
+use kernel::store::{BlobStore, BotStore, EventStore, SecretStore, StateStore};
 use kernel::telemetry::Telemetry;
 
 #[cfg(feature = "in-memory")]
@@ -40,6 +39,8 @@ pub struct StorageBundle {
     pub state: Arc<dyn StateStore>,
     /// Content-addressed binary asset store.
     pub blobs: Arc<dyn BlobStore>,
+    /// Optional host-managed isolated credential vault backing `secret.*` Syscalls.
+    pub secrets: Option<Arc<dyn SecretStore>>,
     /// Asynchronous usage, metrics, and diagnostic trace sink.
     pub telemetry: Arc<dyn Telemetry>,
     lifecycle: Option<Arc<dyn StorageLifecycle>>,
@@ -59,9 +60,17 @@ impl StorageBundle {
             bots,
             state,
             blobs,
+            secrets: None,
             telemetry,
             lifecycle: None,
         }
+    }
+
+    /// Attaches a host-managed [`SecretStore`] to this [`StorageBundle`].
+    #[must_use]
+    pub fn with_secrets(mut self, secrets: Arc<dyn SecretStore>) -> Self {
+        self.secrets = Some(secrets);
+        self
     }
 
     #[cfg(all(feature = "sqlite", feature = "fs"))]
@@ -78,6 +87,7 @@ impl StorageBundle {
             bots,
             state,
             blobs,
+            secrets: None,
             telemetry,
             lifecycle: Some(lifecycle),
         }
@@ -112,20 +122,16 @@ impl StorageBundle {
             .bundle())
     }
 
-    /// Converts this storage bundle plus inference and hook boundaries into [`KernelDeps`].
-    pub fn into_kernel_deps(
-        self,
-        oracle: Arc<dyn Oracle>,
-        hooks: Vec<Arc<dyn ContextHook>>,
-    ) -> KernelDeps {
+    /// Converts this storage bundle plus inference boundary into [`KernelDeps`].
+    pub fn into_kernel_deps(self, oracle: Arc<dyn Oracle>) -> KernelDeps {
         KernelDeps {
             events: self.events,
             bots: self.bots,
             state: self.state,
             blobs: self.blobs,
+            secrets: self.secrets,
             oracle,
             telemetry: self.telemetry,
-            hooks,
         }
     }
 

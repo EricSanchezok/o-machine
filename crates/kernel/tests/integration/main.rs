@@ -11,6 +11,7 @@ pub(crate) type TestResult = Result<(), Box<dyn Error>>;
 mod bot_lifecycle;
 mod capability;
 mod compaction;
+mod extension_primitives;
 mod gateway;
 pub(crate) mod harness;
 mod observability;

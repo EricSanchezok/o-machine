@@ -11,6 +11,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::hook::HookPoint;
 use crate::id::{MachineId, SourceId};
 
 /// Canonical compact URI prefix for QR-encodable single-use pairing tickets (`om://p/<base64url>`).
@@ -543,6 +544,152 @@ impl fmt::Display for PlaneAccess {
             f.write_str("none")?;
         }
         Ok(())
+    }
+}
+
+/// Maximum ASCII length of a canonical extension identifier (`1..=30` lowercase `[a-z0-9_-]`).
+pub const MAX_EXTENSION_ID_LEN: usize = 30;
+
+/// Returns `true` when `id` is `1..=30` lowercase ASCII `[a-z0-9_-]` characters.
+#[inline]
+#[must_use]
+pub fn is_valid_extension_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_EXTENSION_ID_LEN
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// Upcall registration permissions granted to an extension token.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpcallAccess {
+    /// Permit registering [`crate::capability::CapabilityGroup`] tools.
+    #[serde(default)]
+    pub capability: bool,
+    /// Permit registering synchronous boundary hooks on allowed [`HookPoint`]s.
+    #[serde(default)]
+    pub hook: bool,
+    /// Permit subscribing to asynchronous [`crate::observe::ObserveEvent`] streams.
+    #[serde(default)]
+    pub observe: bool,
+    /// Permit registering allowed Control Plane `<namespace>.*` handlers.
+    #[serde(default)]
+    pub control: bool,
+}
+
+impl UpcallAccess {
+    /// Zero Upcall permissions.
+    pub const NONE: Self = Self {
+        capability: false,
+        hook: false,
+        observe: false,
+        control: false,
+    };
+
+    /// Full Upcall permissions across all four slots.
+    pub const FULL: Self = Self {
+        capability: true,
+        hook: true,
+        observe: true,
+        control: true,
+    };
+}
+
+/// Host Syscall permissions granted to an extension token over the Control Plane.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyscallAccess {
+    /// Permit namespace-isolated `state.*` KV (`ext:<id>:*`) and `BlobStore` operations.
+    #[serde(default)]
+    pub storage: bool,
+    /// Permit `timeline.{submit,cancel}`, read-only `event.list`, and `bot.{roster,get,query}`.
+    #[serde(default)]
+    pub timeline: bool,
+    /// Permit namespace-isolated `slot.{list,put,delete}` (`ext:<id>:*`) prompt slot operations.
+    #[serde(default)]
+    pub prompt: bool,
+    /// Permit controlled `inference.generate` calls via kernel `Oracle` (`utility_model`).
+    #[serde(default)]
+    pub inference: bool,
+    /// Permit namespace-isolated `secret.{get,set,delete,list_keys}` host `0600` vault operations.
+    #[serde(default)]
+    pub secrets: bool,
+}
+
+impl SyscallAccess {
+    /// Zero Syscall permissions.
+    pub const NONE: Self = Self {
+        storage: false,
+        timeline: false,
+        prompt: false,
+        inference: false,
+        secrets: false,
+    };
+
+    /// Full Syscall permissions across all five host service families.
+    pub const FULL: Self = Self {
+        storage: true,
+        timeline: true,
+        prompt: true,
+        inference: true,
+        secrets: true,
+    };
+}
+
+/// Least-privilege permission boundary bound to an extension token.
+///
+/// Full operator and paired-device tokens omit this field (`None`), whereas host-supervised and
+/// scoped remote extension tokens enforce strict Upcall registration whitelists, Syscall gates,
+/// and `ext:<extension_id>:` namespace isolation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionPermissions {
+    /// Canonical extension identifier enforcing `ext:<extension_id>:` namespace isolation.
+    pub extension_id: String,
+    /// Allowed Upcall registration slots.
+    #[serde(default)]
+    pub upcalls: UpcallAccess,
+    /// Allowed host Syscall families.
+    #[serde(default)]
+    pub syscalls: SyscallAccess,
+    /// Allowed synchronous hook boundary points when `upcalls.hook == true`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hook_points: Vec<HookPoint>,
+    /// Allowed Control Plane namespaces when `upcalls.control == true`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub control_namespaces: Vec<String>,
+}
+
+impl ExtensionPermissions {
+    /// Creates a minimal zero-permission boundary for `extension_id`.
+    #[must_use]
+    pub fn minimal(extension_id: impl Into<String>) -> Self {
+        Self {
+            extension_id: extension_id.into(),
+            upcalls: UpcallAccess::NONE,
+            syscalls: SyscallAccess::NONE,
+            hook_points: Vec::new(),
+            control_namespaces: Vec::new(),
+        }
+    }
+
+    /// Canonical key/slot prefix enforced for this extension (`"ext:<extension_id>:"`).
+    #[must_use]
+    pub fn key_prefix(&self) -> String {
+        format!("ext:{}:", self.extension_id)
+    }
+
+    /// Returns `true` when this extension is authorized to register hooks at `point`.
+    #[must_use]
+    pub fn allows_hook_point(&self, point: HookPoint) -> bool {
+        self.upcalls.hook && self.hook_points.contains(&point)
+    }
+
+    /// Returns `true` when this extension is authorized to register Control Plane `namespace`.
+    #[must_use]
+    pub fn allows_control_namespace(&self, namespace: &str) -> bool {
+        self.upcalls.control && self.control_namespaces.iter().any(|ns| ns == namespace)
     }
 }
 

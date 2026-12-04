@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
 use proto::event::{Event, EventKind, Part, Priority, Source};
+use proto::hook::HookActor;
+use proto::observe::ObserveEvent;
 use proto::{BotId, SourceId};
 use serde_json::json;
 use tokio::sync::Semaphore;
@@ -22,10 +24,12 @@ use crate::cancel::CancelToken;
 use crate::capability::{Caller, CapabilityRegistry, RunBudget};
 use crate::clock::Clock;
 use crate::error::{KernelError, Result};
+use crate::hook::HookRegistry;
+use crate::observe::ObserveBus;
 use crate::oracle::{Context, GenerateRequest, InferCaller, InferDelta, ModelSpec, Oracle};
 use crate::runtime::{
-    ContextHook, Envelope, LiveConfig, LiveConfigSnapshot, PriorityInbox, TurnDeps, TurnHost,
-    TurnOutcome, prepend_attribution, run_turn, validate_non_empty_parts,
+    Envelope, LiveConfig, LiveConfigSnapshot, PriorityInbox, TurnDeps, TurnHost, TurnOutcome,
+    prepend_attribution, run_turn, validate_non_empty_parts,
 };
 use crate::store::{
     BlobStore, BotAnchor, BotPage, BotQuery, BotRecord, BotStatus, BotStore, BotSummary,
@@ -81,7 +85,8 @@ impl Default for BotConfig {
 pub(crate) struct BotPoolInit {
     pub(crate) max_concurrent_bots: usize,
     pub(crate) live_config: Arc<LiveConfig>,
-    pub(crate) hooks: Arc<[Arc<dyn ContextHook>]>,
+    pub(crate) hooks: Arc<HookRegistry>,
+    pub(crate) observe: Arc<ObserveBus>,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) events: Arc<dyn EventStore>,
     pub(crate) bots: Arc<dyn BotStore>,
@@ -105,7 +110,8 @@ struct ActiveBotHandle {
 /// Persistent specialist `Bot` lifecycle manager and concurrent execution pool.
 pub struct BotPool {
     live_config: Arc<LiveConfig>,
-    hooks: Arc<[Arc<dyn ContextHook>]>,
+    hooks: Arc<HookRegistry>,
+    observe: Arc<ObserveBus>,
     clock: Arc<dyn Clock>,
     events: Arc<dyn EventStore>,
     bots: Arc<dyn BotStore>,
@@ -139,6 +145,7 @@ impl BotPool {
         Self {
             live_config: init.live_config,
             hooks: init.hooks,
+            observe: init.observe,
             clock: init.clock,
             events: init.events,
             bots: init.bots,
@@ -620,6 +627,30 @@ impl BotPool {
         }
     }
 
+    async fn activate_runnable_bot(&self, bot_id: &BotId) -> Result<Option<BotRecord>> {
+        let mut record = self
+            .bots
+            .get(bot_id)
+            .await?
+            .ok_or_else(|| KernelError::BotNotFound(bot_id.clone()))?;
+        if record.status.is_closed() {
+            return Ok(None);
+        }
+        let now = self.clock.now_ms();
+        match self
+            .bots
+            .update_status(bot_id, BotStatus::Running, None, now)
+            .await
+        {
+            Ok(()) => {}
+            Err(KernelError::BotClosed(_)) => return Ok(None),
+            Err(err) => return Err(err),
+        }
+        record.status = BotStatus::Running;
+        record.updated_at = record.updated_at.max(now);
+        Ok(Some(record))
+    }
+
     async fn execute_single_bot_run(
         &self,
         bot_id: &BotId,
@@ -642,33 +673,11 @@ impl BotPool {
             });
         }
 
-        let mut record = self
-            .bots
-            .get(bot_id)
-            .await?
-            .ok_or_else(|| KernelError::BotNotFound(bot_id.clone()))?;
-        if record.status.is_closed() {
+        let Some(record) = self.activate_runnable_bot(bot_id).await? else {
             return Ok(TurnOutcome::Aborted {
                 partial_event: None,
             });
-        }
-        let now = self.clock.now_ms();
-        match self
-            .bots
-            .update_status(bot_id, BotStatus::Running, None, now)
-            .await
-        {
-            Ok(()) => {
-                record.status = BotStatus::Running;
-                record.updated_at = record.updated_at.max(now);
-            }
-            Err(KernelError::BotClosed(_)) => {
-                return Ok(TurnOutcome::Aborted {
-                    partial_event: None,
-                });
-            }
-            Err(err) => return Err(err),
-        }
+        };
 
         let initial_envelopes = inbox.drain_ready();
         if initial_envelopes.is_empty() {
@@ -703,11 +712,12 @@ impl BotPool {
             group_instructions: &group_instructions,
             static_slots: &cfg.static_slots,
             max_static_bytes: cfg.max_static_slot_bytes,
-            hooks: &self.hooks,
+            hooks: self.hooks.as_ref(),
             max_dynamic_bytes: cfg.max_dynamic_hook_bytes,
             turn_start_id,
             initial_events: &initial_events,
             now_ms: self.clock.now_ms(),
+            cancel: turn_abort,
             events: self.events.as_ref(),
             blobs: self.blobs.as_ref(),
             telemetry: self.telemetry.as_ref(),
@@ -726,12 +736,14 @@ impl BotPool {
             max_inline_bytes: cfg.max_inline_result_bytes,
             infer: &self.infer,
             registry: &self.capabilities,
+            hooks: &self.hooks,
             blobs: &self.blobs,
             telemetry: &self.telemetry,
             clock: &self.clock,
             metrics: &self.metrics,
         };
 
+        self.publish_bot_status(&host.record, BotStatus::Running, None);
         run_turn(&deps, &mut host, inbox, &mut ctx, turn_abort).await
     }
 
@@ -838,6 +850,35 @@ impl BotPool {
         });
     }
 
+    fn publish_bot_status(&self, record: &BotRecord, status: BotStatus, note: Option<&str>) {
+        self.observe
+            .publish_with(|| ObserveEvent::BotStatusChanged {
+                bot_id: record.id.clone(),
+                name: record.name.clone(),
+                status: status.as_str().to_owned(),
+                status_note: note.map(str::to_owned),
+            });
+    }
+
+    fn publish_bot_turn_finished(
+        &self,
+        record: &BotRecord,
+        aborted: bool,
+        final_event_id: Option<u64>,
+    ) {
+        self.observe.publish_with(|| ObserveEvent::TurnFinished {
+            actor: HookActor::Bot {
+                id: record.id.clone(),
+                name: record.name.clone(),
+                role: record.role.clone(),
+                hop: 0,
+            },
+            turn_id: 0,
+            aborted,
+            final_event_id,
+        });
+    }
+
     async fn finalize_bot_run(
         &self,
         bot_id: &BotId,
@@ -862,6 +903,8 @@ impl BotPool {
             {
                 tracing::warn!(bot_id = %bot_id, error = %err, "failed to persist closed bot status");
             }
+            self.publish_bot_status(&record, BotStatus::Closed, None);
+            self.publish_bot_turn_finished(&record, true, None);
             self.metrics.inc_cancelled_bot_runs();
             return;
         }
@@ -881,15 +924,20 @@ impl BotPool {
                     )
                     .await;
                 match res {
-                    Ok(()) => self.metrics.inc_completed_bot_runs(),
+                    Ok(()) => {
+                        self.publish_bot_status(&record, BotStatus::Idle, note.as_deref());
+                        self.metrics.inc_completed_bot_runs();
+                    }
                     Err(KernelError::BotClosed(_)) => self.metrics.inc_cancelled_bot_runs(),
                     Err(err) => {
                         tracing::warn!(bot_id = %bot_id, error = %err, "failed to transition completed bot to idle");
                         self.metrics.inc_completed_bot_runs();
                     }
                 }
+                self.publish_bot_turn_finished(&record, false, Some(final_event.id));
             }
             Ok(TurnOutcome::Aborted { partial_event }) => {
+                let final_id = partial_event.as_ref().map(|ev| ev.id);
                 let note = match partial_event {
                     Some(ev) => {
                         self.build_status_note(bot_id, &ev, close_cancel, closing)
@@ -910,36 +958,43 @@ impl BotPool {
                 {
                     tracing::warn!(bot_id = %bot_id, error = %err, "failed to transition aborted bot to cancelled");
                 }
+                self.publish_bot_status(&record, BotStatus::Cancelled, note.as_deref());
+                self.publish_bot_turn_finished(&record, true, final_id);
                 self.metrics.inc_cancelled_bot_runs();
             }
             Err(err) => {
-                let msg = err.to_string();
-                let max_bytes = self.live_config.snapshot().bot_max_status_note_bytes;
-                let note =
-                    (max_bytes > 0).then(|| crate::text::truncate_utf8(&msg, max_bytes, "..."));
-                let res = self
-                    .bots
-                    .update_status(
-                        bot_id,
-                        BotStatus::Failed,
-                        note.as_deref(),
-                        self.clock.now_ms(),
-                    )
+                self.finalize_failed_bot_run(&record, &err.to_string())
                     .await;
-                match res {
-                    Err(KernelError::BotClosed(_)) => self.metrics.inc_cancelled_bot_runs(),
-                    Ok(()) => {
-                        self.metrics.inc_failed_bot_runs();
-                        self.notify_foreground_failure(bot_id, &record.name, &msg);
-                    }
-                    Err(store_err) => {
-                        tracing::warn!(bot_id = %bot_id, error = %store_err, "failed to persist failed bot status");
-                        self.metrics.inc_failed_bot_runs();
-                        self.notify_foreground_failure(bot_id, &record.name, &msg);
-                    }
-                }
             }
         }
+    }
+
+    async fn finalize_failed_bot_run(&self, record: &BotRecord, msg: &str) {
+        let max_bytes = self.live_config.snapshot().bot_max_status_note_bytes;
+        let note = (max_bytes > 0).then(|| crate::text::truncate_utf8(msg, max_bytes, "..."));
+        let res = self
+            .bots
+            .update_status(
+                &record.id,
+                BotStatus::Failed,
+                note.as_deref(),
+                self.clock.now_ms(),
+            )
+            .await;
+        match res {
+            Err(KernelError::BotClosed(_)) => self.metrics.inc_cancelled_bot_runs(),
+            Ok(()) => {
+                self.publish_bot_status(record, BotStatus::Failed, note.as_deref());
+                self.metrics.inc_failed_bot_runs();
+                self.notify_foreground_failure(&record.id, &record.name, msg);
+            }
+            Err(store_err) => {
+                tracing::warn!(bot_id = %record.id, error = %store_err, "failed to persist failed bot status");
+                self.metrics.inc_failed_bot_runs();
+                self.notify_foreground_failure(&record.id, &record.name, msg);
+            }
+        }
+        self.publish_bot_turn_finished(record, true, None);
     }
 }
 
@@ -1013,6 +1068,9 @@ impl BotTurnHost<'_> {
                 event_id: ev.id,
                 parts: env.parts,
             });
+            self.pool
+                .observe
+                .publish_with(|| ObserveEvent::EventAppended { event: ev.clone() });
             committed.push(ev);
         }
         if let Some(anchor) = &self.record.anchor {
@@ -1044,7 +1102,7 @@ impl TurnHost for BotTurnHost<'_> {
     fn on_delta(&self, _delta: InferDelta<'_>) {}
 
     async fn commit_step_event(&mut self, kind: EventKind, interrupted: bool) -> Result<Event> {
-        Ok(self
+        let ev = self
             .pool
             .events
             .append(NewEvent::bot(
@@ -1054,7 +1112,11 @@ impl TurnHost for BotTurnHost<'_> {
                 interrupted,
             ))
             .await?
-            .into_event())
+            .into_event();
+        self.pool
+            .observe
+            .publish_with(|| ObserveEvent::EventAppended { event: ev.clone() });
+        Ok(ev)
     }
 
     async fn commit_envelopes(

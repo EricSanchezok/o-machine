@@ -410,9 +410,9 @@ async fn submit_trigger_saturation_withholds_ui_event_and_idempotent_retry_deliv
             bots: Arc::new(TestBotStore::default()) as Arc<dyn BotStore>,
             state: Arc::new(TestStateStore::default()) as Arc<dyn StateStore>,
             blobs: Arc::clone(&blobs) as Arc<dyn BlobStore>,
+            secrets: None,
             oracle: Arc::new(ScriptedOracle::default()) as Arc<dyn Oracle>,
             telemetry: Arc::new(TestTelemetry::default()) as Arc<dyn Telemetry>,
-            hooks: Vec::new(),
         },
     ));
     let _ = events.inbox.set(Arc::clone(kernel.foreground_inbox()));
@@ -626,9 +626,9 @@ async fn foreground_pre_turn_storage_failure_broadcasts_error_and_end_frames() -
             bots: Arc::new(TestBotStore::default()) as Arc<dyn BotStore>,
             state: Arc::new(TestStateStore::default()) as Arc<dyn StateStore>,
             blobs: Arc::clone(&blobs) as Arc<dyn BlobStore>,
+            secrets: None,
             oracle: Arc::new(ScriptedOracle::default()) as Arc<dyn Oracle>,
             telemetry: Arc::new(TestTelemetry::default()) as Arc<dyn Telemetry>,
-            hooks: Vec::new(),
         },
     ));
 
@@ -786,9 +786,9 @@ async fn runtime_config_patch_persists_non_slot_fields_and_rejects_invalid_budge
                 bots: Arc::clone(&shared_bots) as Arc<dyn BotStore>,
                 state: Arc::clone(&shared_state) as Arc<dyn StateStore>,
                 blobs: Arc::clone(&shared_blobs) as Arc<dyn BlobStore>,
+                secrets: None,
                 oracle: Arc::new(ScriptedOracle::default()) as Arc<dyn Oracle>,
                 telemetry: Arc::new(TestTelemetry::default()) as Arc<dyn Telemetry>,
-                hooks: Vec::new(),
             },
         )
     };

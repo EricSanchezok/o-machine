@@ -13,8 +13,7 @@ use async_trait::async_trait;
 use kernel::capability::{Capability, InvokeContext};
 use kernel::gateway::{DataSession, TokenPolicy};
 use kernel::oracle::Oracle;
-use kernel::runtime::ContextHook;
-use kernel::store::{BlobStore, BotStore, EventStore, StateStore};
+use kernel::store::{BlobStore, BotStore, EventStore, SecretStore, StateStore};
 use kernel::telemetry::Telemetry;
 use kernel::{Clock, Kernel, KernelConfig, KernelDeps, ManualClock};
 use proto::capability::{CapabilityCall, CapabilitySpec};
@@ -25,7 +24,7 @@ use tokio::sync::mpsc;
 
 pub(crate) use oracle::{ScriptedOracle, ScriptedStep};
 pub(crate) use stores::{
-    TestBlobStore, TestBotStore, TestEventStore, TestStateStore, TestTelemetry,
+    TestBlobStore, TestBotStore, TestEventStore, TestSecretStore, TestStateStore, TestTelemetry,
 };
 
 pub(crate) struct TestHarness {
@@ -35,6 +34,7 @@ pub(crate) struct TestHarness {
     pub(crate) bots: Arc<TestBotStore>,
     pub(crate) state: Arc<TestStateStore>,
     pub(crate) blobs: Arc<TestBlobStore>,
+    pub(crate) secrets: Arc<TestSecretStore>,
     pub(crate) telemetry: Arc<TestTelemetry>,
     pub(crate) oracle: Arc<ScriptedOracle>,
 }
@@ -54,10 +54,6 @@ impl TestHarness {
     }
 
     pub(crate) fn with_config(config: KernelConfig) -> Self {
-        Self::with_hooks(config, Vec::new())
-    }
-
-    pub(crate) fn with_hooks(config: KernelConfig, hooks: Vec<Arc<dyn ContextHook>>) -> Self {
         let clock = Arc::new(ManualClock::new(1_700_000_000_000));
         let blobs = Arc::new(TestBlobStore::new(Arc::clone(&clock) as Arc<dyn Clock>));
         let events = Arc::new(TestEventStore::new(
@@ -66,6 +62,7 @@ impl TestHarness {
         ));
         let bots = Arc::new(TestBotStore::default());
         let state = Arc::new(TestStateStore::default());
+        let secrets = Arc::new(TestSecretStore::default());
         let telemetry = Arc::new(TestTelemetry::default());
         let oracle = Arc::new(ScriptedOracle::default());
 
@@ -77,9 +74,9 @@ impl TestHarness {
                 bots: Arc::clone(&bots) as Arc<dyn BotStore>,
                 state: Arc::clone(&state) as Arc<dyn StateStore>,
                 blobs: Arc::clone(&blobs) as Arc<dyn BlobStore>,
+                secrets: Some(Arc::clone(&secrets) as Arc<dyn SecretStore>),
                 oracle: Arc::clone(&oracle) as Arc<dyn Oracle>,
                 telemetry: Arc::clone(&telemetry) as Arc<dyn Telemetry>,
-                hooks,
             },
         ));
 
@@ -90,6 +87,7 @@ impl TestHarness {
             bots,
             state,
             blobs,
+            secrets,
             telemetry,
             oracle,
         }

@@ -310,11 +310,7 @@ async fn hot_reload_day0_passthrough_etag_refresh_and_live_kernel_smoke() -> Tes
         default_model: "live_ds/ds-v9".to_owned(),
         ..KernelConfig::default()
     };
-    let kernel = Kernel::with_clock(
-        cfg,
-        clock,
-        storage.bundle().into_kernel_deps(router, Vec::new()),
-    );
+    let kernel = Kernel::with_clock(cfg, clock, storage.bundle().into_kernel_deps(router));
 
     let sid = SourceId::new("cli:live")?;
     let source = Source::new(sid.clone(), "cli");

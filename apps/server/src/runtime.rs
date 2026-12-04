@@ -126,7 +126,7 @@ impl ServerDaemon {
 
         let (oracle_impl, preflight) = resolve_oracle(&opts.config, &layout, opts.oracle_override)?;
         let storage = assemble_storage(&opts.config.storage, &layout, Arc::clone(&clock)).await?;
-        let deps = storage.clone().into_kernel_deps(oracle_impl, Vec::new());
+        let deps = storage.clone().into_kernel_deps(oracle_impl);
         let kernel = Arc::new(Kernel::with_clock(
             opts.config.to_kernel_config(),
             Arc::clone(&clock),

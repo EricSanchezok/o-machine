@@ -11,6 +11,8 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use proto::event::{Event, EventKind, Part, Priority, Source};
+use proto::hook::BeforeInputPayload;
+use proto::observe::ObserveEvent;
 use proto::wire::{DataClientFrame, DataServerFrame, StreamFrame};
 use proto::{SourceId, Value};
 use serde::{Deserialize, Serialize};
@@ -20,6 +22,7 @@ use tokio::sync::mpsc::error::TrySendError;
 use crate::cancel::CancelToken;
 use crate::error::{KernelError, Result};
 use crate::gateway::Gateway;
+use crate::hook::run_before_input;
 use crate::runtime::{
     Envelope, format_source_header, prepend_attribution, validate_non_empty_parts,
 };
@@ -32,7 +35,7 @@ const RESERVED_RELIABLE_SLOTS: usize = 32;
 pub(crate) const PENDING_CHANNEL_PREFIX: &str = "kernel:channel:pending:";
 
 /// Reserved `Source.meta` key owned exclusively by the server's `TokenPolicy.label`.
-const RESERVED_SOURCE_LABEL_KEY: &str = "label";
+pub(super) const RESERVED_SOURCE_LABEL_KEY: &str = "label";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PendingChannelInput {
@@ -300,6 +303,10 @@ impl Gateway {
 
     /// Broadcasts an ephemeral [`StreamFrame`] live-mind telemetry slice to connected UI observers.
     pub(crate) fn broadcast_stream(&self, turn_id: u64, frame: &StreamFrame) {
+        self.observe.publish_with(|| ObserveEvent::Stream {
+            turn_id,
+            frame: frame.clone(),
+        });
         let is_transient = matches!(
             frame,
             StreamFrame::Text { .. } | StreamFrame::Reasoning { .. }
@@ -329,6 +336,9 @@ impl Gateway {
 
     /// Delivers a persisted `Timeline::Channel` event point-to-point to all sessions matching its channel `SourceId`.
     pub(crate) fn push_channel_event(&self, event: &Event) -> usize {
+        self.observe.publish_with(|| ObserveEvent::EventAppended {
+            event: event.clone(),
+        });
         let proto::event::EventStream::Channel(ref target_id) = event.stream else {
             return 0;
         };
@@ -380,6 +390,36 @@ impl Gateway {
         idempotency_key: Option<String>,
         ack_session: Option<(&DataSession, String)>,
     ) -> Result<AppendOutcome> {
+        let original_label = source.meta.get(RESERVED_SOURCE_LABEL_KEY).cloned();
+        let hook_meta = source.meta.clone();
+        let hooked = run_before_input(
+            self.hooks.as_ref(),
+            BeforeInputPayload {
+                source: source.clone(),
+                parts,
+                priority,
+                meta: hook_meta,
+            },
+            &CancelToken::new(),
+            self.telemetry.as_ref(),
+            self.clock.as_ref(),
+        )
+        .await?;
+        let mut source = source;
+        source.meta = hooked.meta;
+        match original_label {
+            Some(label) => {
+                source
+                    .meta
+                    .insert(RESERVED_SOURCE_LABEL_KEY.to_owned(), label);
+            }
+            None => {
+                source.meta.remove(RESERVED_SOURCE_LABEL_KEY);
+            }
+        }
+        let parts = hooked.parts;
+        let priority = hooked.priority;
+
         validate_non_empty_parts(&parts)?;
         if priority != Priority::Urgent && self.foreground_inbox.is_saturated() {
             return Err(KernelError::InboxSaturated {
@@ -567,7 +607,7 @@ impl Gateway {
         Ok(())
     }
 
-    async fn cancel_source_and_abort_foreground(&self, source_id: &SourceId) {
+    pub(super) async fn cancel_source_and_abort_foreground(&self, source_id: &SourceId) {
         self.foreground_inbox.purge_source(source_id);
 
         if let Ok(rows) = self.state.scan_all(PENDING_CHANNEL_PREFIX).await {

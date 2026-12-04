@@ -181,7 +181,7 @@ async fn kernel_with_in_memory_storage_end_to_end_smoke() -> TestResult {
     let kernel = Kernel::with_clock(
         cfg,
         Arc::clone(&clock) as _,
-        storage.bundle().into_kernel_deps(oracle, Vec::new()),
+        storage.bundle().into_kernel_deps(oracle),
     );
 
     let sid = SourceId::new("cli:smoke")?;
@@ -227,5 +227,55 @@ async fn kernel_with_in_memory_storage_end_to_end_smoke() -> TestResult {
     assert!(storage.blobs.head(&temp_id).await.is_err());
 
     kernel.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn secret_store_conformance() -> TestResult {
+    use kernel::store::SecretStore as _;
+
+    let storage = InMemoryStorage::new();
+    let secrets = &storage.secrets;
+
+    assert!(secrets.get("mcp", "api_key").await?.is_none());
+    secrets
+        .set("mcp", "api_key", "super-secret-123".to_owned())
+        .await?;
+    secrets
+        .set("mcp", "oauth.token", "tok-abc".to_owned())
+        .await?;
+    secrets
+        .set("memory", "api_key", "other-secret".to_owned())
+        .await?;
+
+    // Debug output must never leak plaintext credentials.
+    let dbg = format!("{secrets:?}");
+    assert!(!dbg.contains("super-secret-123"));
+    assert!(!dbg.contains("tok-abc"));
+
+    assert_eq!(
+        secrets.get("mcp", "api_key").await?.as_deref(),
+        Some("super-secret-123")
+    );
+    assert_eq!(
+        secrets.list_keys("mcp").await?,
+        vec!["api_key", "oauth.token"]
+    );
+    assert!(secrets.delete("mcp", "api_key").await?);
+    assert!(!secrets.delete("mcp", "api_key").await?);
+    assert_eq!(secrets.clear_namespace("mcp").await?, 1);
+    assert!(secrets.list_keys("mcp").await?.is_empty());
+    // Clearing `mcp` must never touch `memory`.
+    assert_eq!(
+        secrets.get("memory", "api_key").await?.as_deref(),
+        Some("other-secret")
+    );
+    assert!(secrets.set("Bad Ns", "k", "v".to_owned()).await.is_err());
+    assert!(
+        secrets
+            .set("mcp", "bad key!", "v".to_owned())
+            .await
+            .is_err()
+    );
     Ok(())
 }

@@ -11,11 +11,13 @@ use std::time::Duration;
 use async_trait::async_trait;
 use kernel::KernelError;
 use kernel::gateway::TokenPolicy;
-use kernel::runtime::{ContextHook, DynamicInjector, HookTarget, HookView, StaticSlot};
+use kernel::hook::{BeforeInferOutput, Hook, HookActor, HookContext, HookMeta, HookPoint};
+use kernel::runtime::StaticSlot;
 use kernel::store::BlobStore;
 use kernel::telemetry::Telemetry;
 use proto::SourceId;
 use proto::event::{BlobData, EventKind, Part};
+use proto::hook::{HookInput, HookOutput};
 use proto::wire::ControlRequest;
 use serde_json::json;
 
@@ -27,21 +29,18 @@ use crate::harness::{
 struct MemoryRecallHook;
 
 #[async_trait]
-impl ContextHook for MemoryRecallHook {
-    async fn inject(
-        &self,
-        view: &HookView<'_>,
-        injector: &mut DynamicInjector,
-    ) -> kernel::Result<()> {
-        let label = match view.target {
-            HookTarget::Foreground => "fg-memory: user likes Rust",
-            HookTarget::Bot { name, .. } => {
-                injector.push_text(format!("bot-memory for {name}"));
-                return Ok(());
-            }
+impl Hook for MemoryRecallHook {
+    async fn call(&self, input: HookInput, _ctx: HookContext) -> kernel::Result<HookOutput> {
+        let HookInput::BeforeInfer(payload) = input else {
+            return Err(KernelError::InvalidArgument("unexpected point".to_owned()));
         };
-        injector.push_text(label);
-        Ok(())
+        let text = match payload.actor {
+            HookActor::Foreground => "fg-memory: user likes Rust".to_owned(),
+            HookActor::Bot { name, .. } => format!("bot-memory for {name}"),
+        };
+        Ok(HookOutput::BeforeInfer(BeforeInferOutput {
+            inject_texts: vec![text],
+        }))
     }
 }
 
@@ -55,10 +54,12 @@ async fn static_slots_sort_deterministically_hooks_target_zone_3a_and_kernel_shu
     ];
     cfg.metrics_sample_interval = Duration::from_millis(15);
 
-    let h = Arc::new(TestHarness::with_hooks(
-        cfg,
-        vec![Arc::new(MemoryRecallHook)],
-    ));
+    let h = Arc::new(TestHarness::with_config(cfg));
+    h.kernel.hooks().register(
+        "memory",
+        HookMeta::new("recall", HookPoint::BeforeInfer),
+        Arc::new(MemoryRecallHook),
+    )?;
 
     let (session, _rx) = h.connect_channel("cli:obs", "cli", "tok-obs")?;
     send_text_frame(&h, &session, "o1", "hello").await?;
@@ -248,12 +249,8 @@ async fn hot_reload_static_slots_and_runtime_config_apply_on_next_turn_without_r
 struct FailingContextHook;
 
 #[async_trait]
-impl ContextHook for FailingContextHook {
-    async fn inject(
-        &self,
-        _view: &HookView<'_>,
-        _injector: &mut DynamicInjector,
-    ) -> kernel::Result<()> {
+impl Hook for FailingContextHook {
+    async fn call(&self, _input: HookInput, _ctx: HookContext) -> kernel::Result<HookOutput> {
         Err(KernelError::InvalidArgument(
             "rag backend timeout".to_owned(),
         ))
@@ -263,10 +260,17 @@ impl ContextHook for FailingContextHook {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failing_context_hook_degrades_gracefully_with_trace_and_preserves_healthy_hooks()
 -> TestResult {
-    let h = TestHarness::with_hooks(
-        TestHarness::default_config(),
-        vec![Arc::new(FailingContextHook), Arc::new(MemoryRecallHook)],
-    );
+    let h = TestHarness::new();
+    h.kernel.hooks().register(
+        "broken",
+        HookMeta::new("rag", HookPoint::BeforeInfer).with_priority(-10),
+        Arc::new(FailingContextHook),
+    )?;
+    h.kernel.hooks().register(
+        "memory",
+        HookMeta::new("recall", HookPoint::BeforeInfer).with_priority(10),
+        Arc::new(MemoryRecallHook),
+    )?;
     let (session, _rx) = h.connect_channel("cli:hook", "cli", "tok-hook")?;
     send_text_frame(&h, &session, "hk1", "hello").await?;
     h.oracle
@@ -288,11 +292,12 @@ async fn failing_context_hook_degrades_gracefully_with_trace_and_preserves_healt
 
     let traces = h
         .telemetry
-        .query_traces(0, i64::MAX, Some("runtime.context_hook_error"), 8)
+        .query_traces(0, i64::MAX, Some("hook.failed"), 8)
         .await?;
     assert_eq!(traces.len(), 1);
-    assert_eq!(traces[0].payload["target"], "foreground");
-    assert_eq!(traces[0].payload["hook_index"], 0);
+    assert_eq!(traces[0].payload["owner"], "broken");
+    assert_eq!(traces[0].payload["hook_id"], "rag");
+    assert_eq!(traces[0].payload["point"], "before_infer");
     Ok(())
 }
 

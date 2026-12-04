@@ -2,8 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Four orthogonal persistence boundaries (`EventStore`, `BotStore`, `StateStore`, `BlobStore`),
-//! three-timeline `Timeline` isolation, and pin-before-append helpers.
+//! Five orthogonal persistence boundaries (`EventStore`, `BotStore`, `StateStore`, `BlobStore`,
+//! `SecretStore`), three-timeline `Timeline` isolation, and pin-before-append helpers.
 
 use std::collections::BTreeSet;
 
@@ -186,6 +186,19 @@ impl BotStatus {
     #[inline]
     pub const fn is_closed(self) -> bool {
         matches!(self, Self::Closed)
+    }
+
+    /// Stable lowercase status label matching serde representation.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Running => "running",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::Closed => "closed",
+        }
     }
 }
 
@@ -514,6 +527,43 @@ pub trait BlobStore: Send + Sync {
     /// Garbage-collects unpinned ephemeral blobs whose last-touched timestamp is strictly older
     /// than `cutoff_ms`, returning the count of removed blobs.
     async fn sweep_expired(&self, cutoff_ms: i64) -> Result<u64>;
+}
+
+/// Maximum ASCII length of a [`SecretStore`] key within an extension namespace.
+pub const MAX_SECRET_KEY_LEN: usize = 128;
+
+/// Returns `true` when `key` is `1..=128` ASCII `[a-zA-Z0-9_.:-]` characters (safe across host vaults).
+#[inline]
+#[must_use]
+pub fn is_valid_secret_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= MAX_SECRET_KEY_LEN
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+}
+
+/// Host-managed isolated credential vault boundary backing the `secrets` Syscall (`secret.*`).
+///
+/// Secrets are strictly partitioned by extension `namespace` (`1..=30` `[a-z0-9_-]`), stored
+/// outside SQLite/WAL backups (e.g. `0700/0600` host vault files), and deterministically wiped
+/// via [`SecretStore::clear_namespace`] when an extension is removed.
+#[async_trait]
+pub trait SecretStore: Send + Sync {
+    /// Reads a secret value under `(namespace, key)`, returning `None` when absent.
+    async fn get(&self, namespace: &str, key: &str) -> Result<Option<String>>;
+
+    /// Persists or replaces a secret value under `(namespace, key)`.
+    async fn set(&self, namespace: &str, key: &str, value: String) -> Result<()>;
+
+    /// Deletes a secret under `(namespace, key)`, returning `true` when one existed.
+    async fn delete(&self, namespace: &str, key: &str) -> Result<bool>;
+
+    /// Lists sorted secret key names stored under `namespace` without exposing values.
+    async fn list_keys(&self, namespace: &str) -> Result<Vec<String>>;
+
+    /// Permanently erases every secret belonging to `namespace`, returning the number removed.
+    async fn clear_namespace(&self, namespace: &str) -> Result<usize>;
 }
 
 const UNCOMPACTED_PAGE_SIZE: usize = 256;

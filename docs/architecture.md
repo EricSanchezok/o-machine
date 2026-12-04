@@ -20,14 +20,14 @@ The repository is organized into four orthogonal top-level zones (`crates/`, `ex
 ```text
 o-machine/
 ├── crates/                 # Pure Rust core libraries and feature-gated backend adapters
-│   ├── proto/              # Zero-dependency serializable contracts (id, identity, capability, event, wire, compat)
-│   ├── kernel/             # Pure microkernel (store/telemetry/oracle <- identity/capability <- runtime <- bot <- gateway <- foreground)
+│   ├── proto/              # Zero-dependency serializable contracts (id, capability, event, hook, identity, wire, observe, compat)
+│   ├── kernel/             # Pure microkernel (store/telemetry/oracle <- hook/observe <- capability <- runtime <- bot <- gateway <- foreground)
 │   ├── storage/            # Persistence backends gated by Cargo features (in_memory/, sqlite/, fs/, postgres/, s3/)
 │   ├── oracle/             # Multi-vendor LLM routing, SSE streaming assembly, and deterministic failover
 │   ├── gateway/            # Three-plane HTTP/WS server, typed OMachineClient SDK, and extensible WireCodec
 │   └── host/               # Leaf shared host-OS primitives for Rust executables (0600 atomic fs, theme, 1:1 QR, env descriptors)
 ├── extensions/             # First-party pluggable extensions and standard capability packs
-│   ├── memory/             # ContextHook extensions (long-term recall, knowledge extraction)
+│   ├── memory/             # Hook + Observe extensions (long-term recall, knowledge extraction)
 │   ├── scheduler/          # Persistent cron & reminder component (schedule capabilities + StateStore)
 │   ├── mcp/                # Standard MCP 2025-11-25/2026 CapabilityGroup host adapter (`stdio` + Streamable HTTP + headless OAuth 2.1, split `client`/`host` features)
 │   ├── channels/           # Messaging channel bridges (Feishu, Telegram, webhooks, etc.)
@@ -76,10 +76,11 @@ flowchart LR
 ## Extension points
 
 - **`Capability` & `CapabilityGroupMeta` (`kernel::capability`)**: Universal execution seam for local plugins, MCP `2025-11-25`/`2026` servers, and remote device nodes under Stage-1 `CapabilityExposure` (`Foreground | Bot | Both`).
-- **`ControlNamespace` (`kernel::gateway`)**: Reserved-safe `<namespace>.*` Control Plane RPC extension seam (`register_control_namespace` / `unregister_control_namespace`, used by `extensions/mcp` for `mcp.*` and future `scheduler`/`channels`/`memory` extensions) that keeps bearer auth, error envelopes, and transport routing centralized in `Gateway`.
-- **`StaticSlot` & `ContextHook` (`kernel::runtime`)**: Quota-bounded hot-reloadable static (`Zone 0C` / `Zone B0D`) and fault-isolated per-turn dynamic (`Zone 3A` via `DynamicInjector`) context extension seams that physically cannot mutate `Zone 0..2` history or capabilities.
-- **`Oracle` (`kernel::oracle`)**: Pluggable multi-vendor LLM routing, streaming protocol adaptation, and multimodal fallback seam (`default_model` for Foreground inference & compaction + optional `bot_model` for Bot execution & compaction + optional `utility_model` for Bot `status_note` distillation and lightweight extension chores).
-- **`EventStore` / `BotStore` / `StateStore` / `BlobStore` / `Telemetry` / `Clock` (`kernel::store`, `kernel::telemetry`, `kernel::Clock`)**: Pluggable persistence, dual-tier observability, and monotonic wall-clock boundaries.
+- **`Hook` & `HookRegistry` (`kernel::hook`)**: Hot-pluggable synchronous boundary interception across the four immutable topological crossings (`BeforeInput`, `BeforeInfer`, `BeforeCapability`, `AfterCapability`) with deterministic `(priority, owner, hook_id)` ordering, `FailOpen`/`FailClosed` policy, `Heartbeat` approval support, and `Zone 3A` byte quotas alongside static `StaticSlot` (`Zone 0C` / `Zone B0D`) in `kernel::runtime`.
+- **`ObserveBus` & `ObserveSubscription` (`kernel::observe`)**: Asynchronous, non-blocking post-commit event and live stream observation (`EventAppended`, `TurnFinished`, `BotStatusChanged`, `UsageRecorded`, `Stream`) with topic/channel filtering and durable `EventStore` cursor catch-up.
+- **`ControlNamespace` & `ExtensionPermissions` (`kernel::gateway`)**: Reserved-safe `<namespace>.*` Control Plane RPC extension seam (`register_control_namespace` / `register_remote_control_namespace`) plus centralized least-privilege Syscall routing (`storage`, `timeline`, `prompt`, `inference`, `secrets`).
+- **`Oracle` (`kernel::oracle`)**: Pluggable multi-vendor LLM routing, streaming protocol adaptation, and multimodal fallback seam (`default_model` for Foreground inference & compaction + optional `bot_model` for Bot execution & compaction + optional `utility_model` for Bot `status_note` distillation and extension `inference.generate` Syscalls).
+- **`EventStore` / `BotStore` / `StateStore` / `BlobStore` / `SecretStore` / `Telemetry` / `Clock` (`kernel::store`, `kernel::telemetry`, `kernel::Clock`)**: Pluggable persistence, isolated host secret vault, dual-tier observability, and monotonic wall-clock boundaries.
 - **`WireCodec` (`gateway::codec`)**: Symmetric transport framing seam (`JsonCodec`, `GzipJsonCodec`, and future custom compression or AEAD encryption) shared by `GatewayServer` and `OMachineClient` without altering `proto` or `kernel`.
 
 ## Conventions

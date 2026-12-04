@@ -16,8 +16,10 @@ use serde_json::json;
 use crate::cancel::CancelToken;
 use crate::clock::Clock;
 use crate::error::{KernelError, OracleErrorKind, Result};
+use crate::observe::ObserveBus;
 use crate::store::BlobStore;
 use crate::telemetry::{RuntimeMetrics, Telemetry, TelemetryEntry, Usage};
+use proto::observe::ObserveEvent;
 
 /// Transient single-step model input projected from `EventStore`, `BotStore`, `StateStore`, and `ContextHook`.
 ///
@@ -271,6 +273,7 @@ pub(crate) struct InferCaller {
     blobs: Arc<dyn BlobStore>,
     telemetry: Arc<dyn Telemetry>,
     metrics: Arc<RuntimeMetrics>,
+    observe: Arc<ObserveBus>,
 }
 
 impl InferCaller {
@@ -280,6 +283,7 @@ impl InferCaller {
         blobs: Arc<dyn BlobStore>,
         telemetry: Arc<dyn Telemetry>,
         metrics: Arc<RuntimeMetrics>,
+        observe: Arc<ObserveBus>,
     ) -> Self {
         Self {
             clock,
@@ -287,6 +291,7 @@ impl InferCaller {
             blobs,
             telemetry,
             metrics,
+            observe,
         }
     }
 
@@ -317,6 +322,18 @@ impl InferCaller {
                     caller: caller.to_owned(),
                     usage: outcome.usage.clone(),
                     created_at: now_ms,
+                });
+                self.observe.publish_with(|| ObserveEvent::UsageRecorded {
+                    actor: caller.to_owned(),
+                    model: outcome.usage.model.clone(),
+                    vendor: outcome.usage.vendor.clone(),
+                    input_tokens: outcome.usage.input_tokens,
+                    cached_read_tokens: outcome.usage.cached_read_tokens,
+                    cached_write_tokens: outcome.usage.cached_write_tokens,
+                    output_tokens: outcome.usage.output_tokens,
+                    reasoning_tokens: outcome.usage.reasoning_tokens,
+                    cost_usd: outcome.usage.cost_usd,
+                    latency_ms: outcome.usage.latency_ms,
                 });
 
                 if outcome.is_truncated() && !outcome.turn.calls.is_empty() {

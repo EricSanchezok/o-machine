@@ -2,28 +2,188 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! `StaticSlot` constructors and `DynamicInjector` UTF-8 byte-quota enforcement.
+//! `StaticSlot`, `HookRegistry` validation/ordering/epoch cleanup, and `ObserveBus` unit tests.
 
-use kernel::runtime::{DynamicInjector, StaticSlot};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use kernel::hook::{
+    BeforeInferOutput, Hook, HookContext, HookFailurePolicy, HookMeta, HookPoint, HookRegistry,
+};
+use kernel::observe::{ObserveBus, ObserveRecv};
+use kernel::runtime::StaticSlot;
+use proto::SourceId;
+use proto::hook::{HookActor, HookInput, HookOutput};
+use proto::observe::{ObserveEvent, ObserveFilter, ObserveTopic};
+
+struct NoopHook;
+
+#[async_trait]
+impl Hook for NoopHook {
+    async fn call(&self, _input: HookInput, _ctx: HookContext) -> kernel::Result<HookOutput> {
+        Ok(HookOutput::BeforeInfer(BeforeInferOutput::default()))
+    }
+}
 
 #[test]
-fn dynamic_injector_enforces_strict_byte_quota_and_ignores_blank_strings() {
+fn hook_registry_enforces_validation_deterministic_ordering_and_epoch_teardown()
+-> Result<(), Box<dyn std::error::Error>> {
     let slot = StaticSlot::new("01-identity", "You are Emily.");
     assert_eq!(slot.slot_id, "01-identity");
 
-    let mut injector = DynamicInjector::new(10);
-    assert_eq!(injector.remaining_bytes(), 10);
-    assert!(injector.push_text("   \n\t  "));
-    assert_eq!(injector.remaining_bytes(), 10);
+    let reg = HookRegistry::new();
+    let noop: Arc<dyn Hook> = Arc::new(NoopHook);
 
-    assert!(injector.push_text("  hello  "));
-    assert_eq!(injector.remaining_bytes(), 5);
+    // Invalid hook_id, zero timeout, BeforeInfer+FailClosed, and non-BeforeCapability heartbeat are rejected.
+    assert!(
+        reg.register(
+            "ext",
+            HookMeta::new("Bad ID!", HookPoint::BeforeInfer),
+            Arc::clone(&noop)
+        )
+        .is_err()
+    );
+    assert!(
+        reg.register(
+            "ext",
+            HookMeta::new("zero", HookPoint::BeforeInfer).with_timeout_ms(0),
+            Arc::clone(&noop)
+        )
+        .is_err()
+    );
+    assert!(
+        reg.register(
+            "ext",
+            HookMeta::new("bad-policy", HookPoint::BeforeInfer)
+                .with_on_error(HookFailurePolicy::FailClosed),
+            Arc::clone(&noop)
+        )
+        .is_err()
+    );
+    assert!(
+        reg.register(
+            "ext",
+            HookMeta::new("bad-hb", HookPoint::AfterCapability).with_heartbeat(true),
+            Arc::clone(&noop)
+        )
+        .is_err()
+    );
 
-    // 6 bytes > 5 remaining -> rejected without consuming quota.
-    assert!(!injector.push_text("123456"));
-    assert_eq!(injector.remaining_bytes(), 5);
+    // Valid registrations sort deterministically by (priority, owner, hook_id).
+    reg.register(
+        "zeta",
+        HookMeta::new("h1", HookPoint::BeforeCapability)
+            .with_priority(10)
+            .with_on_error(HookFailurePolicy::FailClosed)
+            .with_heartbeat(true),
+        Arc::clone(&noop),
+    )?;
+    reg.register(
+        "alpha",
+        HookMeta::new("h2", HookPoint::BeforeCapability).with_priority(10),
+        Arc::clone(&noop),
+    )?;
+    reg.register(
+        "beta",
+        HookMeta::new("h0", HookPoint::BeforeCapability).with_priority(-5),
+        Arc::clone(&noop),
+    )?;
 
-    // Exact 5-byte fit succeeds.
-    assert!(injector.push_text("world"));
-    assert_eq!(injector.remaining_bytes(), 0);
+    // Duplicate (owner, hook_id) is rejected.
+    assert!(
+        reg.register(
+            "alpha",
+            HookMeta::new("h2", HookPoint::BeforeCapability),
+            Arc::clone(&noop)
+        )
+        .is_err()
+    );
+
+    let ordered: Vec<(String, String)> = reg
+        .list()
+        .into_iter()
+        .map(|s| (s.owner, s.meta.hook_id))
+        .collect();
+    assert_eq!(
+        ordered,
+        vec![
+            ("beta".to_owned(), "h0".to_owned()),
+            ("alpha".to_owned(), "h2".to_owned()),
+            ("zeta".to_owned(), "h1".to_owned()),
+        ]
+    );
+
+    // Remote epoch registration & teardown never removes hooks from another epoch.
+    let remote = SourceId::new("ext:approval")?;
+    reg.register_remote(
+        remote.clone(),
+        1,
+        HookMeta::new("gate-v1", HookPoint::BeforeCapability),
+        Arc::clone(&noop),
+    )?;
+    reg.register_remote(
+        remote.clone(),
+        2,
+        HookMeta::new("gate-v2", HookPoint::BeforeCapability),
+        Arc::clone(&noop),
+    )?;
+    assert_eq!(reg.unregister_remote_epoch(&remote, 1), 1);
+    assert!(reg.list().iter().any(|s| s.meta.hook_id == "gate-v2"));
+    assert!(!reg.list().iter().any(|s| s.meta.hook_id == "gate-v1"));
+    assert_eq!(reg.unregister_remote_epoch(&remote, 2), 1);
+    assert!(reg.unregister("alpha", "h2"));
+    assert_eq!(reg.unregister_owner("beta"), 1);
+    Ok(())
+}
+
+#[test]
+fn observe_bus_filters_topics_reports_lag_and_never_blocks() {
+    let bus = ObserveBus::new(16);
+    assert!(!bus.has_subscribers());
+
+    let mut sub = bus.subscribe(ObserveFilter::topics([ObserveTopic::Turns]));
+    assert!(bus.has_subscribers());
+
+    // Non-matching topic is skipped transparently.
+    bus.publish(ObserveEvent::UsageRecorded {
+        actor: "foreground".to_owned(),
+        model: "m".to_owned(),
+        vendor: "v".to_owned(),
+        input_tokens: 1,
+        cached_read_tokens: 0,
+        cached_write_tokens: 0,
+        output_tokens: 1,
+        reasoning_tokens: 0,
+        cost_usd: None,
+        latency_ms: 10,
+    });
+    assert!(sub.try_recv().is_none());
+
+    // Matching topic arrives cleanly.
+    bus.publish(ObserveEvent::TurnFinished {
+        actor: HookActor::Foreground,
+        turn_id: 7,
+        aborted: false,
+        final_event_id: Some(42),
+    });
+    assert!(matches!(
+        sub.try_recv(),
+        Some(ObserveRecv::Event(ObserveEvent::TurnFinished {
+            turn_id: 7,
+            ..
+        }))
+    ));
+
+    // Overflowing the bounded ring never blocks publisher and surfaces Lagged to slow subscriber.
+    for i in 0..32_u64 {
+        bus.publish(ObserveEvent::TurnFinished {
+            actor: HookActor::Foreground,
+            turn_id: i,
+            aborted: false,
+            final_event_id: None,
+        });
+    }
+    assert!(matches!(sub.try_recv(), Some(ObserveRecv::Lagged { .. })));
+    drop(sub);
+    assert!(!bus.has_subscribers());
 }

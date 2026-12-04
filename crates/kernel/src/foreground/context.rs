@@ -5,19 +5,18 @@
 //! Foreground 4-zone physical `Context` projection (`Zone 0` static protocol & `claim`s,
 //! `Zone 1` summary, `Zone 2` `Timeline::Foreground` history, and `Zone 3` dynamic/live tail).
 
-use std::sync::Arc;
-
 use proto::event::{Event, EventKind, Part, Source};
 use serde_json::json;
 
+use crate::cancel::CancelToken;
 use crate::capability::GroupClaim;
 use crate::clock::Clock;
 use crate::error::Result;
 use crate::foreground::compactor::ForegroundCompaction;
+use crate::hook::{BeforeInferParams, HookActor, HookRegistry, run_before_infer};
 use crate::oracle::{Context, ModelSpec};
 use crate::runtime::{
-    ContextHook, DynamicHookInput, HookTarget, StaticSlot, align_context_items,
-    append_static_slots, archived_summary_event, collect_dynamic_hook_parts,
+    StaticSlot, align_context_items, append_static_slots, archived_summary_event,
 };
 use crate::store::{BotSummary, EventStore, Timeline, load_uncompacted_events};
 use crate::telemetry::Telemetry;
@@ -35,11 +34,12 @@ pub(crate) struct ForegroundContextBuild<'a> {
     pub(crate) compaction: Option<&'a ForegroundCompaction>,
     pub(crate) turn_start_id: u64,
     pub(crate) initial_events: &'a [Event],
-    pub(crate) hooks: &'a [Arc<dyn ContextHook>],
+    pub(crate) hooks: &'a HookRegistry,
     pub(crate) max_dynamic_bytes: usize,
     pub(crate) active_sources: &'a [Source],
     pub(crate) bots_roster: &'a [BotSummary],
     pub(crate) now_ms: i64,
+    pub(crate) cancel: &'a CancelToken,
     pub(crate) events: &'a dyn EventStore,
     pub(crate) telemetry: &'a dyn Telemetry,
     pub(crate) clock: &'a dyn Clock,
@@ -74,16 +74,19 @@ pub(crate) async fn build_foreground_context(
         items.push(project_foreground_event(ev));
     }
 
-    let dynamic_parts = collect_dynamic_hook_parts(DynamicHookInput {
-        target: HookTarget::Foreground,
-        model: params.model,
-        initial_events: params.initial_events,
-        hooks: params.hooks,
-        max_dynamic_bytes: params.max_dynamic_bytes,
-        now_ms: params.now_ms,
-        telemetry: params.telemetry,
-        clock: params.clock,
-    })
+    let dynamic_parts = run_before_infer(
+        params.hooks,
+        BeforeInferParams {
+            actor: HookActor::Foreground,
+            model_id: &params.model.id,
+            initial_events: params.initial_events,
+            max_dynamic_bytes: params.max_dynamic_bytes,
+            now_ms: params.now_ms,
+            cancel: params.cancel,
+            telemetry: params.telemetry,
+            clock: params.clock,
+        },
+    )
     .await;
     if !dynamic_parts.is_empty() {
         items.push(EventKind::User {

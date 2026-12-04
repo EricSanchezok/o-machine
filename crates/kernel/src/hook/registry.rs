@@ -1,0 +1,260 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Copy-on-write, hot-pluggable [`HookRegistry`] supporting deterministic `(priority, owner, id)`
+//! execution ordering and epoch-safe remote session teardown.
+
+use std::sync::{Arc, RwLock};
+
+use proto::SourceId;
+use proto::hook::{
+    HookFailurePolicy, HookMeta, HookPoint, HookSummary, MAX_HOOK_TIMEOUT_MS, is_valid_hook_id,
+};
+
+use crate::error::{KernelError, Result};
+use crate::hook::Hook;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HookOwner {
+    Local(String),
+    Remote { source_id: SourceId, epoch: u64 },
+}
+
+impl HookOwner {
+    pub(crate) fn label(&self) -> &str {
+        match self {
+            Self::Local(owner) => owner.as_str(),
+            Self::Remote { source_id, .. } => source_id.as_str(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct RegisteredHook {
+    pub(crate) owner: HookOwner,
+    pub(crate) meta: HookMeta,
+    pub(crate) hook: Arc<dyn Hook>,
+}
+
+#[derive(Default)]
+struct HookRegistryState {
+    entries: Vec<RegisteredHook>,
+    before_input: Arc<[RegisteredHook]>,
+    before_infer: Arc<[RegisteredHook]>,
+    before_capability: Arc<[RegisteredHook]>,
+    after_capability: Arc<[RegisteredHook]>,
+}
+
+impl HookRegistryState {
+    fn rebuild_snapshots(&mut self) {
+        self.entries.sort_by(|a, b| {
+            a.meta
+                .priority
+                .cmp(&b.meta.priority)
+                .then_with(|| a.owner.label().cmp(b.owner.label()))
+                .then_with(|| a.meta.hook_id.cmp(&b.meta.hook_id))
+        });
+        self.before_input = self.collect_point(HookPoint::BeforeInput);
+        self.before_infer = self.collect_point(HookPoint::BeforeInfer);
+        self.before_capability = self.collect_point(HookPoint::BeforeCapability);
+        self.after_capability = self.collect_point(HookPoint::AfterCapability);
+    }
+
+    fn collect_point(&self, point: HookPoint) -> Arc<[RegisteredHook]> {
+        let filtered: Vec<RegisteredHook> = self
+            .entries
+            .iter()
+            .filter(|e| e.meta.point == point)
+            .cloned()
+            .collect();
+        Arc::from(filtered)
+    }
+}
+
+/// Thread-safe, hot-pluggable registry of synchronous boundary hooks owned by `Kernel`.
+#[derive(Default)]
+pub struct HookRegistry {
+    state: RwLock<HookRegistryState>,
+}
+
+impl std::fmt::Debug for HookRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let count = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .len();
+        f.debug_struct("HookRegistry")
+            .field("hooks", &count)
+            .finish()
+    }
+}
+
+impl HookRegistry {
+    /// Creates an empty [`HookRegistry`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers an in-process local hook under `owner_id` (e.g. an extension or host module).
+    pub fn register(
+        &self,
+        owner_id: impl Into<String>,
+        meta: HookMeta,
+        hook: Arc<dyn Hook>,
+    ) -> Result<()> {
+        let owner = owner_id.into();
+        if owner.trim().is_empty() {
+            return Err(KernelError::InvalidArgument(
+                "hook owner_id must not be empty".to_owned(),
+            ));
+        }
+        self.insert(HookOwner::Local(owner), meta, hook)
+    }
+
+    /// Registers a cross-process remote hook scoped to `(source_id, epoch)`.
+    pub fn register_remote(
+        &self,
+        source_id: SourceId,
+        epoch: u64,
+        meta: HookMeta,
+        hook: Arc<dyn Hook>,
+    ) -> Result<()> {
+        self.insert(HookOwner::Remote { source_id, epoch }, meta, hook)
+    }
+
+    /// Unregisters a single local hook by `(owner_id, hook_id)`, returning `true` when removed.
+    pub fn unregister(&self, owner_id: &str, hook_id: &str) -> bool {
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = state.entries.len();
+        state.entries.retain(|e| {
+            !(matches!(&e.owner, HookOwner::Local(o) if o == owner_id) && e.meta.hook_id == hook_id)
+        });
+        let removed = state.entries.len() < before;
+        if removed {
+            state.rebuild_snapshots();
+        }
+        removed
+    }
+
+    /// Unregisters every local hook belonging to `owner_id`, returning the count removed.
+    pub fn unregister_owner(&self, owner_id: &str) -> usize {
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = state.entries.len();
+        state
+            .entries
+            .retain(|e| !matches!(&e.owner, HookOwner::Local(o) if o == owner_id));
+        let removed = before.saturating_sub(state.entries.len());
+        if removed > 0 {
+            state.rebuild_snapshots();
+        }
+        removed
+    }
+
+    /// Atomically removes every remote hook bound to `(source_id, epoch)` on disconnect.
+    pub fn unregister_remote_epoch(&self, source_id: &SourceId, epoch: u64) -> usize {
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = state.entries.len();
+        state.entries.retain(|e| {
+            !matches!(
+                &e.owner,
+                HookOwner::Remote { source_id: s, epoch: ep } if s == source_id && *ep == epoch
+            )
+        });
+        let removed = before.saturating_sub(state.entries.len());
+        if removed > 0 {
+            state.rebuild_snapshots();
+        }
+        removed
+    }
+
+    /// Returns a diagnostic snapshot of all mounted hooks in deterministic execution order.
+    #[must_use]
+    pub fn list(&self) -> Vec<HookSummary> {
+        self.state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .iter()
+            .map(|e| HookSummary {
+                owner: e.owner.label().to_owned(),
+                meta: e.meta.clone(),
+            })
+            .collect()
+    }
+
+    pub(crate) fn snapshot_for(&self, point: HookPoint) -> Arc<[RegisteredHook]> {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match point {
+            HookPoint::BeforeInput => Arc::clone(&state.before_input),
+            HookPoint::BeforeInfer => Arc::clone(&state.before_infer),
+            HookPoint::BeforeCapability => Arc::clone(&state.before_capability),
+            HookPoint::AfterCapability => Arc::clone(&state.after_capability),
+        }
+    }
+
+    fn insert(&self, owner: HookOwner, meta: HookMeta, hook: Arc<dyn Hook>) -> Result<()> {
+        validate_hook_meta(&meta)?;
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let duplicate = state
+            .entries
+            .iter()
+            .any(|e| e.owner.label() == owner.label() && e.meta.hook_id == meta.hook_id);
+        if duplicate {
+            return Err(KernelError::InvalidArgument(format!(
+                "hook '{}:{}' is already registered",
+                owner.label(),
+                meta.hook_id
+            )));
+        }
+        state.entries.push(RegisteredHook { owner, meta, hook });
+        state.rebuild_snapshots();
+        Ok(())
+    }
+}
+
+fn validate_hook_meta(meta: &HookMeta) -> Result<()> {
+    if !is_valid_hook_id(&meta.hook_id) {
+        return Err(KernelError::InvalidArgument(format!(
+            "invalid hook_id '{}' (expected 1..=64 lowercase ASCII [a-z0-9_.-])",
+            meta.hook_id
+        )));
+    }
+    if meta.timeout_ms == 0 || meta.timeout_ms > MAX_HOOK_TIMEOUT_MS {
+        return Err(KernelError::InvalidArgument(format!(
+            "hook '{}' timeout_ms must be in 1..={MAX_HOOK_TIMEOUT_MS}",
+            meta.hook_id
+        )));
+    }
+    if meta.point == HookPoint::BeforeInfer && meta.on_error == HookFailurePolicy::FailClosed {
+        return Err(KernelError::InvalidArgument(format!(
+            "hook '{}': before_infer hooks must use fail_open policy",
+            meta.hook_id
+        )));
+    }
+    if meta.allow_heartbeat && meta.point != HookPoint::BeforeCapability {
+        return Err(KernelError::InvalidArgument(format!(
+            "hook '{}': allow_heartbeat is only permitted on before_capability hooks",
+            meta.hook_id
+        )));
+    }
+    Ok(())
+}

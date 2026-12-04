@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use async_trait::async_trait;
 use proto::capability::CapabilityCall;
 use proto::event::{Event, EventKind, Part};
+use proto::hook::HookActor;
+use proto::observe::ObserveEvent;
 use proto::wire::StreamFrame;
 
 use crate::bot::BotPool;
@@ -23,10 +25,12 @@ use crate::foreground::context::{
     ForegroundContextBuild, build_foreground_context, rebuild_foreground_items_after_compaction,
 };
 use crate::gateway::{Gateway, pending_channel_key};
+use crate::hook::HookRegistry;
+use crate::observe::ObserveBus;
 use crate::oracle::{Context, InferCaller, InferDelta, ModelSpec, Oracle};
 use crate::runtime::{
-    ContextHook, Envelope, LiveConfig, LiveConfigSnapshot, PriorityInbox, TurnDeps, TurnHost,
-    TurnOutcome, run_turn,
+    Envelope, LiveConfig, LiveConfigSnapshot, PriorityInbox, TurnDeps, TurnHost, TurnOutcome,
+    run_turn,
 };
 use crate::store::{BlobStore, EventStore, NewEvent, StateStore, pin_event_blobs};
 use crate::telemetry::{RuntimeMetrics, Telemetry, TelemetryEntry, Usage};
@@ -49,7 +53,8 @@ impl Drop for ForegroundBusyGuard<'_> {
 
 pub(crate) struct ForegroundDriverInit {
     pub(crate) live_config: Arc<LiveConfig>,
-    pub(crate) hooks: Arc<[Arc<dyn ContextHook>]>,
+    pub(crate) hooks: Arc<HookRegistry>,
+    pub(crate) observe: Arc<ObserveBus>,
     pub(crate) inbox: Arc<PriorityInbox>,
     pub(crate) compactor: Arc<ForegroundCompactor>,
     pub(crate) gateway: Arc<Gateway>,
@@ -69,7 +74,8 @@ pub(crate) struct ForegroundDriverInit {
 /// Singleton Foreground mind runner.
 pub(crate) struct ForegroundDriver {
     live_config: Arc<LiveConfig>,
-    hooks: Arc<[Arc<dyn ContextHook>]>,
+    hooks: Arc<HookRegistry>,
+    observe: Arc<ObserveBus>,
     inbox: Arc<PriorityInbox>,
     compactor: Arc<ForegroundCompactor>,
     gateway: Arc<Gateway>,
@@ -92,6 +98,7 @@ impl ForegroundDriver {
         Self {
             live_config: init.live_config,
             hooks: init.hooks,
+            observe: init.observe,
             inbox: init.inbox,
             compactor: init.compactor,
             gateway: init.gateway,
@@ -131,22 +138,41 @@ impl ForegroundDriver {
                         event_id: Some(final_event.id),
                     },
                 );
+                self.observe.publish(ObserveEvent::TurnFinished {
+                    actor: HookActor::Foreground,
+                    turn_id,
+                    aborted: false,
+                    final_event_id: Some(final_event.id),
+                });
                 self.compactor
                     .maybe_spawn(last_used_tokens, max_context_tokens);
                 Ok(Some(final_event))
             }
             Ok((TurnOutcome::Aborted { partial_event }, _, _)) => {
+                let final_event_id = partial_event.as_ref().map(|e| e.id);
                 self.gateway.broadcast_stream(
                     turn_id,
                     &StreamFrame::End {
-                        event_id: partial_event.as_ref().map(|e| e.id),
+                        event_id: final_event_id,
                     },
                 );
+                self.observe.publish(ObserveEvent::TurnFinished {
+                    actor: HookActor::Foreground,
+                    turn_id,
+                    aborted: true,
+                    final_event_id,
+                });
                 Ok(partial_event)
             }
             Err(KernelError::Cancelled) => {
                 self.gateway
                     .broadcast_stream(turn_id, &StreamFrame::End { event_id: None });
+                self.observe.publish(ObserveEvent::TurnFinished {
+                    actor: HookActor::Foreground,
+                    turn_id,
+                    aborted: true,
+                    final_event_id: None,
+                });
                 Ok(None)
             }
             Err(err) => {
@@ -201,11 +227,12 @@ impl ForegroundDriver {
             compaction: compaction.as_ref(),
             turn_start_id,
             initial_events: &initial_events,
-            hooks: &self.hooks,
+            hooks: self.hooks.as_ref(),
             max_dynamic_bytes: cfg.max_dynamic_hook_bytes,
             active_sources: &active_sources,
             bots_roster: &bots_roster,
             now_ms: self.clock.now_ms(),
+            cancel: turn_abort,
             events: self.events.as_ref(),
             telemetry: self.telemetry.as_ref(),
             clock: self.clock.as_ref(),
@@ -223,6 +250,7 @@ impl ForegroundDriver {
             max_inline_bytes: cfg.max_inline_result_bytes,
             infer: &self.infer,
             registry: &self.capabilities,
+            hooks: &self.hooks,
             blobs: &self.blobs,
             telemetry: &self.telemetry,
             clock: &self.clock,
@@ -266,6 +294,9 @@ impl ForegroundTurnHost<'_> {
             if let Some(ch_id) = env.channel_event_id {
                 let _ = self.driver.state.delete(&pending_channel_key(ch_id)).await;
             }
+            self.driver
+                .observe
+                .publish_with(|| ObserveEvent::EventAppended { event: ev.clone() });
             committed.push(ev);
         }
         Ok(committed)
@@ -325,12 +356,16 @@ impl TurnHost for ForegroundTurnHost<'_> {
 
     async fn commit_step_event(&mut self, kind: EventKind, interrupted: bool) -> Result<Event> {
         pin_event_blobs(self.driver.blobs.as_ref(), &kind).await?;
-        Ok(self
+        let ev = self
             .driver
             .events
             .append(NewEvent::foreground(None, kind, interrupted))
             .await?
-            .into_event())
+            .into_event();
+        self.driver
+            .observe
+            .publish_with(|| ObserveEvent::EventAppended { event: ev.clone() });
+        Ok(ev)
     }
 
     async fn commit_envelopes(

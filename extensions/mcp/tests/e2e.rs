@@ -371,7 +371,7 @@ async fn streamable_http_hot_reload_multimodal_progress_cancel_and_pinning() -> 
     let kernel = Arc::new(Kernel::with_clock(
         cfg,
         SystemClock::shared(),
-        bundle.clone().into_kernel_deps(oracle, Vec::new()),
+        bundle.clone().into_kernel_deps(oracle),
     ));
     let mgr = new_test_manager(dir.path(), Arc::clone(kernel.capabilities()), &bundle)?;
     let mgr_ctrl: Arc<dyn kernel::gateway::ControlNamespace> =
