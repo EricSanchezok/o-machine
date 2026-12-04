@@ -23,7 +23,7 @@ use kernel::SystemClock;
 
 use crate::cli::init::{InitArgs, InitFlow, InitParams, execute_init, format_serve_launch_command};
 use crate::cli::wizard::model::{ModelSetupOutcome, run_model_setup};
-use crate::config::{DaemonConfig, LogFormat};
+use crate::config::{DaemonConfig, LogFormat, StorageSection};
 use crate::env::{SecretEnvOverlay, default_data_dir, detect_color_mode};
 use crate::error::{Result, ServerError};
 use crate::keystore::Keystore;
@@ -147,10 +147,7 @@ async fn run_custom_prompts(
     let secrets = SecretEnvOverlay::load(&ServerLayout::new(&data_dir).secrets_env_path())?;
     let model_outcome = run_model_setup(config, &secrets, mode).await?;
 
-    cliclack::log::info(format!(
-        "Storage backend: {} (identity, config.toml & secrets.env persist on disk; sqlite+fs coming next)",
-        config.storage.backend_name()
-    ))?;
+    config.storage = prompt_storage(&config.storage)?;
 
     let (display_name, handle) = prompt_identity(args)?;
     let (bind, endpoints) = prompt_network(config)?;
@@ -193,6 +190,42 @@ fn prompt_directories(default_root_path: &Path, base: &DaemonConfig) -> Result<(
         })
         .interact()?;
     Ok((data_dir, PathBuf::from(ws_raw.trim())))
+}
+
+fn prompt_storage(current: &StorageSection) -> Result<StorageSection> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum StorageChoice {
+        SqliteFs,
+        InMemory,
+    }
+    let initial = if current.is_volatile() {
+        StorageChoice::InMemory
+    } else {
+        StorageChoice::SqliteFs
+    };
+    let picked = cliclack::select("Storage backend")
+        .initial_value(initial)
+        .item(
+            StorageChoice::SqliteFs,
+            "sqlite_fs (Recommended)",
+            "Durable local SQLite (WAL) + filesystem blobs under data/",
+        )
+        .item(
+            StorageChoice::InMemory,
+            "in_memory",
+            "Volatile RAM-only runtime state (resets on restart)",
+        )
+        .interact()?;
+    Ok(match picked {
+        StorageChoice::SqliteFs => {
+            if current.is_volatile() {
+                StorageSection::default()
+            } else {
+                current.clone()
+            }
+        }
+        StorageChoice::InMemory => StorageSection::InMemory {},
+    })
 }
 
 fn prompt_identity(args: &InitArgs) -> Result<(Option<String>, Option<String>)> {

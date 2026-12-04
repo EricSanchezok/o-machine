@@ -40,7 +40,7 @@ pub fn print_serve_dashboard(daemon: &ServerDaemon, config: &DaemonConfig) {
             daemon.preflight().storage_backend
         )
     } else {
-        daemon.preflight().storage_backend.to_owned()
+        format!("{} (durable)", daemon.preflight().storage_backend)
     };
     let providers_label = if daemon.preflight().route_aliases > 0 {
         format!(

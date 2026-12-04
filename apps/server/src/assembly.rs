@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use kernel::Clock;
 use oracle::{ModelCatalog, OracleConfig, OracleRouter};
-use storage::StorageBundle;
+use storage::{SqliteFsConfig, StorageBundle};
 
 use crate::config::{DaemonConfig, StorageSection};
 use crate::env::SecretEnvOverlay;
@@ -40,10 +40,25 @@ pub struct AssembledOracle {
 }
 
 /// Assembles the concrete [`StorageBundle`] selected by `[storage]` in `config.toml`.
-#[must_use]
-pub fn assemble_storage(section: &StorageSection, clock: Arc<dyn Clock>) -> StorageBundle {
+pub async fn assemble_storage(
+    section: &StorageSection,
+    layout: &ServerLayout,
+    clock: Arc<dyn Clock>,
+) -> Result<StorageBundle> {
     match section {
-        StorageSection::InMemory {} => StorageBundle::in_memory_with_clock(clock),
+        StorageSection::SqliteFs {
+            sync,
+            read_pool_size,
+        } => {
+            let cfg = SqliteFsConfig {
+                db_path: layout.sqlite_db_path(),
+                blobs_dir: layout.blobs_dir(),
+                sync_mode: sync.to_storage_sync_mode(),
+                read_pool_size: *read_pool_size,
+            };
+            Ok(StorageBundle::sqlite_fs_with_clock(cfg, clock).await?)
+        }
+        StorageSection::InMemory {} => Ok(StorageBundle::in_memory_with_clock(clock)),
     }
 }
 

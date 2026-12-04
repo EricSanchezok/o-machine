@@ -101,6 +101,13 @@ impl Oracle for DummyOracle {
 fn ephemeral_config() -> DaemonConfig {
     let mut cfg = DaemonConfig::default();
     "127.0.0.1:0".clone_into(&mut cfg.server.bind);
+    cfg.storage = o_machine_server::config::StorageSection::InMemory {};
+    cfg
+}
+
+fn durable_config() -> DaemonConfig {
+    let mut cfg = DaemonConfig::default();
+    "127.0.0.1:0".clone_into(&mut cfg.server.bind);
     cfg
 }
 
@@ -264,6 +271,104 @@ async fn server_closed_loop_peer_pairing_profile_update_and_offline_rotation() -
     );
 
     restarted.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn durable_sqlite_fs_persists_tokens_slots_blobs_and_blocks_duplicate_daemon() -> TestResult {
+    let tmp = TempDir::new("durable-restart")?;
+
+    // 1. Boot with default durable `sqlite_fs` backend -> AutoIfNoTokens mints initial QR.
+    let daemon1 = ServerDaemon::start(DaemonStartOptions {
+        data_dir: tmp.0.clone(),
+        config: durable_config(),
+        startup_pairing: StartupPairingPolicy::AutoIfNoTokens,
+        oracle_override: Some(Arc::new(DummyOracle)),
+    })
+    .await?;
+    assert_eq!(daemon1.preflight().storage_backend, "sqlite_fs");
+    assert!(!daemon1.preflight().storage_volatile);
+
+    // 2. Launching a second `ServerDaemon` against the same `data_dir` fails fast on `oms.lock`.
+    let Err(dup_err) = ServerDaemon::start(DaemonStartOptions {
+        data_dir: tmp.0.clone(),
+        config: durable_config(),
+        startup_pairing: StartupPairingPolicy::Never,
+        oracle_override: Some(Arc::new(DummyOracle)),
+    })
+    .await
+    else {
+        return Err("second daemon on same data_dir should have been blocked".into());
+    };
+    assert!(
+        dup_err.to_string().contains("oms.lock"),
+        "expected oms.lock conflict error, got: {dup_err}"
+    );
+
+    // 3. Pair device, persist a static slot and a blob, then gracefully shut down.
+    let uri = daemon1
+        .startup_pairing()
+        .ok_or("expected initial startup pairing ticket")?
+        .uri
+        .clone();
+    let paired = OMachineClient::pair_from_uri(
+        &uri,
+        PairOptions {
+            device_label: Some("MacBook-Restart-Test".to_owned()),
+            device_kind: Some("cli".to_owned()),
+            source_id: None,
+        },
+    )
+    .await?;
+    paired
+        .client
+        .put_slot("persona", "Remember everything across restarts.")
+        .await?;
+    let receipt = paired
+        .client
+        .upload_blob(proto::event::BlobData::new(
+            "text/plain",
+            Some("memo.txt".to_owned()),
+            b"persisted-memo".as_slice(),
+        ))
+        .await?;
+    daemon1.shutdown().await?;
+
+    // 4. Restart fresh ServerDaemon against the same `data_dir`:
+    //    - AutoIfNoTokens must NOT mint a fresh QR because the paired token survived!
+    //    - The original bearer token authenticates directly and reads back persisted state & blob!
+    let daemon2 = ServerDaemon::start(DaemonStartOptions {
+        data_dir: tmp.0.clone(),
+        config: durable_config(),
+        startup_pairing: StartupPairingPolicy::AutoIfNoTokens,
+        oracle_override: Some(Arc::new(DummyOracle)),
+    })
+    .await?;
+    assert!(
+        daemon2.startup_pairing().is_none(),
+        "restarted durable server with persisted token must not mint a bootstrap QR"
+    );
+
+    let reconnected = OMachineClient::new(gateway::ClientConfig::new(
+        daemon2.local_http_url(),
+        paired.token,
+    ))?;
+    let tokens = reconnected.list_tokens().await?;
+    assert_eq!(tokens.len(), 1);
+    assert_eq!(
+        tokens[0].policy.label.as_deref(),
+        Some("MacBook-Restart-Test")
+    );
+
+    let slots = reconnected.list_slots().await?;
+    assert_eq!(slots.len(), 1);
+    assert_eq!(slots[0].slot_id, "persona");
+    assert_eq!(slots[0].content, "Remember everything across restarts.");
+
+    let downloaded = reconnected.download_blob(&receipt.id).await?;
+    assert_eq!(downloaded.bytes.as_ref(), b"persisted-memo");
+
+    daemon2.shutdown().await?;
     Ok(())
 }
 

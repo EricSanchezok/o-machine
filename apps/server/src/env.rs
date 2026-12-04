@@ -103,9 +103,9 @@ pub const ENV_SPECS: &[EnvVarSpec] = &[
     EnvVarSpec {
         name: OMACHINE_STORAGE_BACKEND,
         scope: "[storage]",
-        default_hint: "in_memory",
+        default_hint: "sqlite_fs",
         sensitive: false,
-        description: "Persistence backend selector (currently: in_memory)",
+        description: "Persistence backend selector (sqlite_fs | in_memory)",
     },
     EnvVarSpec {
         name: OMACHINE_WORKSPACE_DIR,

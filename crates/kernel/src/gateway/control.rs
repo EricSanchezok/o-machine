@@ -33,10 +33,10 @@ pub(super) async fn dispatch_control_op(gw: &Gateway, op: &str, payload: Value) 
             "models": gw.oracle.models(),
         })),
         "config.get" => Ok(json!({ "config": gw.live_config.view() })),
-        "config.patch" => control_config_patch(gw, payload),
+        "config.patch" => control_config_patch(gw, payload).await,
         "slot.list" => Ok(json!({ "slots": gw.live_config.snapshot().static_slots.as_ref() })),
-        "slot.put" => control_slot_put(gw, &payload),
-        "slot.delete" => control_slot_delete(gw, &payload),
+        "slot.put" => control_slot_put(gw, &payload).await,
+        "slot.delete" => control_slot_delete(gw, &payload).await,
         "model.list" => Ok(json!({ "models": gw.oracle.models() })),
         "capability.list" => Ok(json!({
             "capabilities": gw.capabilities.online_capabilities().as_ref(),
@@ -197,14 +197,18 @@ async fn control_blob_sweep(gw: &Gateway, payload: &Value) -> Result<Value> {
     Ok(json!({ "removed": removed, "cutoff_ms": cutoff_ms }))
 }
 
-fn control_config_patch(gw: &Gateway, payload: Value) -> Result<Value> {
+async fn control_config_patch(gw: &Gateway, payload: Value) -> Result<Value> {
     let patch: RuntimeConfigPatch = serde_json::from_value(payload)
         .map_err(|e| KernelError::InvalidArgument(format!("invalid config.patch payload: {e}")))?;
+    let updated_slots = patch.static_slots.is_some();
     let updated = gw.live_config.apply_patch(&patch)?;
+    if updated_slots {
+        persist_static_slots(gw).await?;
+    }
     Ok(json!({ "config": updated }))
 }
 
-fn control_slot_put(gw: &Gateway, payload: &Value) -> Result<Value> {
+async fn control_slot_put(gw: &Gateway, payload: &Value) -> Result<Value> {
     let slot_id = required_str(payload, "slot_id")?.trim().to_owned();
     let content = payload
         .get("content")
@@ -214,13 +218,24 @@ fn control_slot_put(gw: &Gateway, payload: &Value) -> Result<Value> {
     let slots_count = gw
         .live_config
         .upsert_static_slot(StaticSlot::new(slot_id.clone(), content))?;
+    persist_static_slots(gw).await?;
     Ok(json!({ "slot_id": slot_id, "slots_count": slots_count }))
 }
 
-fn control_slot_delete(gw: &Gateway, payload: &Value) -> Result<Value> {
+async fn control_slot_delete(gw: &Gateway, payload: &Value) -> Result<Value> {
     let slot_id = required_str(payload, "slot_id")?.trim();
     let removed = gw.live_config.remove_static_slot(slot_id);
+    if removed {
+        persist_static_slots(gw).await?;
+    }
     Ok(json!({ "slot_id": slot_id, "removed": removed }))
+}
+
+async fn persist_static_slots(gw: &Gateway) -> Result<()> {
+    let slots = gw.live_config.snapshot().static_slots.to_vec();
+    gw.state
+        .set_typed(super::STATIC_SLOTS_STATE_KEY, &slots)
+        .await
 }
 
 async fn control_state_scan(gw: &Gateway, payload: &Value) -> Result<Value> {

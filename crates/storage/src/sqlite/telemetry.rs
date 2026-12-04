@@ -1,0 +1,487 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! SQLite-backed [`Telemetry`] sink pairing a lock-free bounded hot-path channel + background
+//! micro-batch group-commit flusher with read-your-own-writes flush barriers and indexed SQL
+//! time-window queries & aggregations.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use kernel::telemetry::{
+    MetricsPoint, MetricsSnapshot, Telemetry, TelemetryEntry, TraceRecord, Usage, UsageRecord,
+    UsageSummary,
+};
+use kernel::{KernelError, Result, StoreErrorKind};
+use proto::Value;
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{Transaction, params, params_from_iter};
+use tokio::sync::{mpsc, oneshot};
+use tracing::warn;
+
+use crate::sqlite::codec::{
+    i64_to_u64_sat, map_json_err, map_sqlite_err, prefix_upper_bound, u64_to_i64_sat,
+    usize_to_i64_sat,
+};
+use crate::sqlite::db::SqliteDb;
+
+const TELEMETRY_CHANNEL_CAPACITY: usize = 4_096;
+const TELEMETRY_BATCH_SIZE: usize = 64;
+const TELEMETRY_FLUSH_INTERVAL: Duration = Duration::from_millis(200);
+
+enum TelemetryCmd {
+    Record(TelemetryEntry),
+    Flush(oneshot::Sender<Result<()>>),
+}
+
+/// Durable SQLite implementation of [`Telemetry`] with asynchronous micro-batch commits.
+#[derive(Clone)]
+pub struct SqliteTelemetry {
+    db: SqliteDb,
+    tx: mpsc::Sender<TelemetryCmd>,
+    dropped: Arc<AtomicU64>,
+}
+
+impl std::fmt::Debug for SqliteTelemetry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SqliteTelemetry")
+            .field("db", &self.db)
+            .field("dropped", &self.dropped.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl SqliteTelemetry {
+    /// Spawns the background micro-batch writer task bound to `db`.
+    #[must_use]
+    pub fn spawn(db: SqliteDb) -> Self {
+        let (tx, rx) = mpsc::channel(TELEMETRY_CHANNEL_CAPACITY);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let worker_db = db.clone();
+        tokio::spawn(run_batcher_loop(worker_db, rx));
+        Self { db, tx, dropped }
+    }
+
+    /// Number of telemetry records dropped due to extreme channel saturation.
+    #[must_use]
+    pub fn dropped_count(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+}
+
+#[async_trait]
+impl Telemetry for SqliteTelemetry {
+    fn record(&self, entry: TelemetryEntry) {
+        if self.tx.try_send(TelemetryCmd::Record(entry)).is_err() {
+            let count = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+            if count == 1 || count.is_multiple_of(256) {
+                warn!(
+                    dropped_total = count,
+                    "sqlite telemetry channel saturated; dropping telemetry record"
+                );
+            }
+        }
+    }
+
+    async fn query_metrics(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<MetricsPoint>> {
+        if limit == 0 || start_ms > end_ms {
+            return Ok(Vec::new());
+        }
+        self.flush().await?;
+        let lim = usize_to_i64_sat(limit);
+        self.db
+            .read(move |conn| {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT created_at, snapshot_json
+                         FROM telemetry_metrics
+                         WHERE created_at >= ?1 AND created_at <= ?2
+                         ORDER BY created_at ASC, seq ASC
+                         LIMIT ?3",
+                    )
+                    .map_err(|err| map_sqlite_err("prepare query_metrics", &err))?;
+                let rows = stmt
+                    .query_map(params![start_ms, end_ms, lim], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                    })
+                    .map_err(|err| map_sqlite_err("query_metrics", &err))?;
+                let mut out = Vec::new();
+                for item in rows {
+                    let (created_at, snap_json) =
+                        item.map_err(|err| map_sqlite_err("read metrics row", &err))?;
+                    let snapshot: MetricsSnapshot = serde_json::from_str(&snap_json)
+                        .map_err(|err| map_json_err("deserialize metrics snapshot", &err))?;
+                    out.push(MetricsPoint {
+                        created_at,
+                        snapshot,
+                    });
+                }
+                Ok(out)
+            })
+            .await
+    }
+
+    async fn query_usage(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+        caller_prefix: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<UsageRecord>> {
+        if limit == 0 || start_ms > end_ms {
+            return Ok(Vec::new());
+        }
+        self.flush().await?;
+        let prefix = caller_prefix.filter(|p| !p.is_empty()).map(str::to_owned);
+        let lim = usize_to_i64_sat(limit);
+
+        self.db
+            .read(move |conn| {
+                let mut sql = String::from(
+                    "SELECT created_at, caller, model, vendor, input_tokens, cached_read_tokens,
+                            cached_write_tokens, output_tokens, reasoning_tokens, cost_usd,
+                            ttft_ms, latency_ms
+                     FROM telemetry_usage
+                     WHERE created_at >= ? AND created_at <= ?",
+                );
+                let mut binds = vec![SqlValue::Integer(start_ms), SqlValue::Integer(end_ms)];
+                append_prefix_clause(&mut sql, &mut binds, "caller", prefix.as_deref());
+                sql.push_str(" ORDER BY created_at ASC, seq ASC LIMIT ?");
+                binds.push(SqlValue::Integer(lim));
+
+                let mut stmt = conn
+                    .prepare(&sql)
+                    .map_err(|err| map_sqlite_err("prepare query_usage", &err))?;
+                let rows = stmt
+                    .query_map(params_from_iter(binds), |row| {
+                        let ttft: Option<i64> = row.get(10)?;
+                        Ok(UsageRecord {
+                            created_at: row.get(0)?,
+                            caller: row.get(1)?,
+                            usage: Usage {
+                                model: row.get(2)?,
+                                vendor: row.get(3)?,
+                                input_tokens: i64_to_u64_sat(row.get(4)?),
+                                cached_read_tokens: i64_to_u64_sat(row.get(5)?),
+                                cached_write_tokens: i64_to_u64_sat(row.get(6)?),
+                                output_tokens: i64_to_u64_sat(row.get(7)?),
+                                reasoning_tokens: i64_to_u64_sat(row.get(8)?),
+                                cost_usd: row.get(9)?,
+                                ttft_ms: ttft.map(i64_to_u64_sat),
+                                latency_ms: i64_to_u64_sat(row.get(11)?),
+                            },
+                        })
+                    })
+                    .map_err(|err| map_sqlite_err("query_usage", &err))?;
+
+                let mut out = Vec::new();
+                for item in rows {
+                    out.push(item.map_err(|err| map_sqlite_err("read usage row", &err))?);
+                }
+                Ok(out)
+            })
+            .await
+    }
+
+    async fn summarize_usage(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+        caller_prefix: Option<&str>,
+    ) -> Result<UsageSummary> {
+        if start_ms > end_ms {
+            return Ok(UsageSummary::default());
+        }
+        self.flush().await?;
+        let prefix = caller_prefix.filter(|p| !p.is_empty()).map(str::to_owned);
+
+        self.db
+            .read(move |conn| {
+                let mut sql = String::from(
+                    "SELECT COUNT(*),
+                            COALESCE(SUM(input_tokens), 0),
+                            COALESCE(SUM(cached_read_tokens), 0),
+                            COALESCE(SUM(cached_write_tokens), 0),
+                            COALESCE(SUM(output_tokens), 0),
+                            COALESCE(SUM(reasoning_tokens), 0),
+                            COALESCE(SUM(cost_usd_sanitized), 0.0)
+                     FROM telemetry_usage
+                     WHERE created_at >= ? AND created_at <= ?",
+                );
+                let mut binds = vec![SqlValue::Integer(start_ms), SqlValue::Integer(end_ms)];
+                append_prefix_clause(&mut sql, &mut binds, "caller", prefix.as_deref());
+
+                conn.query_row(&sql, params_from_iter(binds), |row| {
+                    Ok(UsageSummary {
+                        calls: i64_to_u64_sat(row.get(0)?),
+                        input_tokens: i64_to_u64_sat(row.get(1)?),
+                        cached_read_tokens: i64_to_u64_sat(row.get(2)?),
+                        cached_write_tokens: i64_to_u64_sat(row.get(3)?),
+                        output_tokens: i64_to_u64_sat(row.get(4)?),
+                        reasoning_tokens: i64_to_u64_sat(row.get(5)?),
+                        cost_usd: row.get(6)?,
+                    })
+                })
+                .map_err(|err| map_sqlite_err("summarize_usage", &err))
+            })
+            .await
+    }
+
+    async fn query_traces(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+        kind_prefix: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<TraceRecord>> {
+        if limit == 0 || start_ms > end_ms {
+            return Ok(Vec::new());
+        }
+        self.flush().await?;
+        let prefix = kind_prefix.filter(|p| !p.is_empty()).map(str::to_owned);
+        let lim = usize_to_i64_sat(limit);
+
+        self.db
+            .read(move |conn| {
+                let mut sql = String::from(
+                    "SELECT created_at, kind, payload_json
+                     FROM telemetry_traces
+                     WHERE created_at >= ? AND created_at <= ?",
+                );
+                let mut binds = vec![SqlValue::Integer(start_ms), SqlValue::Integer(end_ms)];
+                append_prefix_clause(&mut sql, &mut binds, "kind", prefix.as_deref());
+                sql.push_str(" ORDER BY created_at ASC, seq ASC LIMIT ?");
+                binds.push(SqlValue::Integer(lim));
+
+                let mut stmt = conn
+                    .prepare(&sql)
+                    .map_err(|err| map_sqlite_err("prepare query_traces", &err))?;
+                let rows = stmt
+                    .query_map(params_from_iter(binds), |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    })
+                    .map_err(|err| map_sqlite_err("query_traces", &err))?;
+
+                let mut out = Vec::new();
+                for item in rows {
+                    let (created_at, kind, payload_json) =
+                        item.map_err(|err| map_sqlite_err("read trace row", &err))?;
+                    let payload: Value = serde_json::from_str(&payload_json)
+                        .map_err(|err| map_json_err("deserialize trace payload", &err))?;
+                    out.push(TraceRecord {
+                        created_at,
+                        kind,
+                        payload,
+                    });
+                }
+                Ok(out)
+            })
+            .await
+    }
+
+    async fn flush(&self) -> Result<()> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(TelemetryCmd::Flush(reply_tx))
+            .await
+            .map_err(|_| {
+                KernelError::store(
+                    StoreErrorKind::Unavailable,
+                    "sqlite telemetry batcher task is stopped",
+                )
+            })?;
+        reply_rx.await.map_err(|_| {
+            KernelError::store(
+                StoreErrorKind::Unavailable,
+                "sqlite telemetry flush barrier dropped",
+            )
+        })?
+    }
+}
+
+fn append_prefix_clause(
+    sql: &mut String,
+    binds: &mut Vec<SqlValue>,
+    col: &str,
+    prefix: Option<&str>,
+) {
+    let Some(p) = prefix else {
+        return;
+    };
+    if let Some(upper) = prefix_upper_bound(p) {
+        sql.push_str(" AND ");
+        sql.push_str(col);
+        sql.push_str(" >= ? AND ");
+        sql.push_str(col);
+        sql.push_str(" < ?");
+        binds.push(SqlValue::Text(p.to_owned()));
+        binds.push(SqlValue::Text(upper));
+    } else {
+        sql.push_str(" AND ");
+        sql.push_str(col);
+        sql.push_str(" >= ?");
+        binds.push(SqlValue::Text(p.to_owned()));
+    }
+}
+
+async fn run_batcher_loop(db: SqliteDb, mut rx: mpsc::Receiver<TelemetryCmd>) {
+    let mut pending: Vec<TelemetryEntry> = Vec::with_capacity(TELEMETRY_BATCH_SIZE);
+    let mut waiters: Vec<oneshot::Sender<Result<()>>> = Vec::new();
+    let mut tick = tokio::time::interval(TELEMETRY_FLUSH_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        tokio::select! {
+            maybe_cmd = rx.recv() => {
+                match maybe_cmd {
+                    Some(TelemetryCmd::Record(entry)) => {
+                        pending.push(entry);
+                        drain_ready_commands(&mut rx, &mut pending, &mut waiters);
+                        if pending.len() >= TELEMETRY_BATCH_SIZE || !waiters.is_empty() {
+                            commit_batch(&db, &mut pending, &mut waiters).await;
+                        }
+                    }
+                    Some(TelemetryCmd::Flush(reply)) => {
+                        waiters.push(reply);
+                        drain_ready_commands(&mut rx, &mut pending, &mut waiters);
+                        commit_batch(&db, &mut pending, &mut waiters).await;
+                    }
+                    None => {
+                        if !pending.is_empty() || !waiters.is_empty() {
+                            commit_batch(&db, &mut pending, &mut waiters).await;
+                        }
+                        break;
+                    }
+                }
+            }
+            _ = tick.tick(), if !pending.is_empty() => {
+                commit_batch(&db, &mut pending, &mut waiters).await;
+            }
+        }
+    }
+}
+
+fn drain_ready_commands(
+    rx: &mut mpsc::Receiver<TelemetryCmd>,
+    pending: &mut Vec<TelemetryEntry>,
+    waiters: &mut Vec<oneshot::Sender<Result<()>>>,
+) {
+    while pending.len() < TELEMETRY_BATCH_SIZE {
+        match rx.try_recv() {
+            Ok(TelemetryCmd::Record(entry)) => pending.push(entry),
+            Ok(TelemetryCmd::Flush(reply)) => waiters.push(reply),
+            Err(_) => break,
+        }
+    }
+}
+
+async fn commit_batch(
+    db: &SqliteDb,
+    pending: &mut Vec<TelemetryEntry>,
+    waiters: &mut Vec<oneshot::Sender<Result<()>>>,
+) {
+    let outcome = if pending.is_empty() {
+        Ok(())
+    } else {
+        let batch = std::mem::take(pending);
+        db.write_tx(move |tx| insert_telemetry_batch(tx, &batch))
+            .await
+    };
+
+    if let Err(ref err) = outcome {
+        warn!(error = %err, "sqlite telemetry batch commit failed");
+    }
+    for waiter in waiters.drain(..) {
+        let _ = waiter.send(match &outcome {
+            Ok(()) => Ok(()),
+            Err(err) => Err(KernelError::store(
+                StoreErrorKind::Internal,
+                format!("telemetry batch flush failed: {err}"),
+            )),
+        });
+    }
+}
+
+fn insert_telemetry_batch(tx: &Transaction<'_>, batch: &[TelemetryEntry]) -> Result<()> {
+    let mut metrics_stmt = tx
+        .prepare_cached("INSERT INTO telemetry_metrics (created_at, snapshot_json) VALUES (?1, ?2)")
+        .map_err(|err| map_sqlite_err("prepare insert metrics", &err))?;
+    let mut usage_stmt = tx
+        .prepare_cached(
+            "INSERT INTO telemetry_usage (
+                created_at, caller, model, vendor, input_tokens, cached_read_tokens,
+                cached_write_tokens, output_tokens, reasoning_tokens, cost_usd,
+                cost_usd_sanitized, ttft_ms, latency_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        )
+        .map_err(|err| map_sqlite_err("prepare insert usage", &err))?;
+    let mut trace_stmt = tx
+        .prepare_cached(
+            "INSERT INTO telemetry_traces (created_at, kind, payload_json) VALUES (?1, ?2, ?3)",
+        )
+        .map_err(|err| map_sqlite_err("prepare insert trace", &err))?;
+
+    for entry in batch {
+        match entry {
+            TelemetryEntry::Metrics {
+                snapshot,
+                created_at,
+            } => {
+                let json = serde_json::to_string(snapshot)
+                    .map_err(|err| map_json_err("serialize metrics snapshot", &err))?;
+                metrics_stmt
+                    .execute(params![created_at, json])
+                    .map_err(|err| map_sqlite_err("insert metrics", &err))?;
+            }
+            TelemetryEntry::Usage {
+                caller,
+                usage,
+                created_at,
+            } => {
+                let raw_cost = usage.cost_usd.filter(|c| c.is_finite());
+                let sanitized_cost = usage.sanitized_cost_usd();
+                usage_stmt
+                    .execute(params![
+                        created_at,
+                        caller,
+                        usage.model,
+                        usage.vendor,
+                        u64_to_i64_sat(usage.input_tokens),
+                        u64_to_i64_sat(usage.cached_read_tokens),
+                        u64_to_i64_sat(usage.cached_write_tokens),
+                        u64_to_i64_sat(usage.output_tokens),
+                        u64_to_i64_sat(usage.reasoning_tokens),
+                        raw_cost,
+                        sanitized_cost,
+                        usage.ttft_ms.map(u64_to_i64_sat),
+                        u64_to_i64_sat(usage.latency_ms),
+                    ])
+                    .map_err(|err| map_sqlite_err("insert usage", &err))?;
+            }
+            TelemetryEntry::Trace {
+                kind,
+                payload,
+                created_at,
+            } => {
+                let json = serde_json::to_string(payload)
+                    .map_err(|err| map_json_err("serialize trace payload", &err))?;
+                trace_stmt
+                    .execute(params![created_at, kind, json])
+                    .map_err(|err| map_sqlite_err("insert trace", &err))?;
+            }
+        }
+    }
+    Ok(())
+}

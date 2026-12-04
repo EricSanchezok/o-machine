@@ -9,7 +9,8 @@ use o_machine_server::ServerError;
 use o_machine_server::assembly::run_preflight_with_env;
 use o_machine_server::cli::init::{InitArgs, build_init_config_with_env};
 use o_machine_server::config::{
-    CliConfigOverrides, DaemonConfig, LogFormat, LogRotation, ProviderEntry, StorageSection,
+    CliConfigOverrides, DaemonConfig, LogFormat, LogRotation, ProviderEntry, SqliteSyncMode,
+    StorageSection,
 };
 use o_machine_server::env::{
     ENV_SPECS, EnvVarStatus, OMACHINE_ADVERTISED_ENDPOINTS, OMACHINE_BIND, OMACHINE_BOT_MODEL,
@@ -208,6 +209,54 @@ fn validation_catches_schema_bounds_workspace_logging_urls_and_routes() {
     assert!(matches!(
         bad_route.validate(),
         Err(ServerError::Validation(_))
+    ));
+}
+
+#[test]
+fn storage_validation_and_toml_round_trip() {
+    // Default storage is durable `sqlite_fs`; invalid `read_pool_size` fails fast.
+    let default_cfg = DaemonConfig::default();
+    assert_eq!(default_cfg.storage.backend_name(), "sqlite_fs");
+    assert!(!default_cfg.storage.is_volatile());
+
+    let zero_pool = DaemonConfig {
+        storage: StorageSection::SqliteFs {
+            sync: SqliteSyncMode::Full,
+            read_pool_size: 0,
+        },
+        ..DaemonConfig::default()
+    };
+    assert!(matches!(
+        zero_pool.validate(),
+        Err(ServerError::Validation(_))
+    ));
+
+    let huge_pool = DaemonConfig {
+        storage: StorageSection::SqliteFs {
+            sync: SqliteSyncMode::Normal,
+            read_pool_size: 65,
+        },
+        ..DaemonConfig::default()
+    };
+    assert!(matches!(
+        huge_pool.validate(),
+        Err(ServerError::Validation(_))
+    ));
+
+    let parsed_sqlite = DaemonConfig::parse_toml(
+        r#"
+[storage]
+backend = "sqlite_fs"
+sync = "full"
+read_pool_size = 8
+"#,
+    );
+    assert!(matches!(
+        parsed_sqlite,
+        Ok(cfg) if cfg.storage == StorageSection::SqliteFs {
+            sync: SqliteSyncMode::Full,
+            read_pool_size: 8,
+        }
     ));
 }
 

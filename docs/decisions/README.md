@@ -73,3 +73,4 @@ A decision starts `Proposed`. Once implemented, its status becomes `Accepted` an
 - [0003 — repo-review instantiated per project](0003-repo-review-instantiated-per-project.md)
 - [0004 — O-Machine v1.0 microkernel baseline](0004-microkernel-v1-baseline.md)
 - [0005 — Unified `run_turn` runtime, three-timeline isolation, and stateful `Bot` architecture](0005-unified-runtime-and-bot-architecture.md)
+- [0006 — SWMR SQLite (`rusqlite` + `tokio-rusqlite` + `deadpool-sqlite`) and sharded local FS CAS as default durable storage](0006-sqlite-swmr-and-fs-cas-storage.md)

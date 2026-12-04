@@ -1,0 +1,243 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! TOCTOU-free [`BlobStore`] composing SQLite ACID metadata (`blobs` table) with local sharded
+//! content-addressed filesystem payloads ([`FsBlobCas`]).
+//!
+//! # Crash & Concurrency Invariants
+//! - **Data-first writes**: `put` writes payload bytes off the writer thread via [`FsBlobCas`],
+//!   then verifies file presence on the single writer thread before committing SQLite metadata
+//!   (re-materializing only in the rare race where a concurrent `sweep_expired` removed the exact
+//!   same digest in the microsecond window between disk write and SQLite commit).
+//! - **Metadata-first sweeps**: `sweep_expired` deletes expired unpinned rows inside `BEGIN
+//!   IMMEDIATE`, commits, and removes the returned files while still serialized on the single
+//!   writer thread — preventing any concurrent `put`/`pin` from creating a dangling blob row.
+//! - **True bounded range reads**: `get_range` verifies metadata in SQLite and reads only the
+//!   requested `[offset, offset + limit)` window via `seek + take`.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use kernel::Clock;
+use kernel::store::{BlobMeta, BlobStore};
+use kernel::{KernelError, Result};
+use proto::event::BlobData;
+use proto::{BlobId, Bytes};
+use rusqlite::{OptionalExtension as _, TransactionBehavior, params};
+
+use crate::digest::content_blob_id;
+use crate::fs::FsBlobCas;
+use crate::sqlite::codec::{i64_to_u64_sat, map_sqlite_err, u64_to_i64_sat};
+use crate::sqlite::db::SqliteDb;
+
+/// Durable `sqlite + fs` implementation of [`BlobStore`].
+#[derive(Clone)]
+pub struct SqliteFsBlobStore {
+    db: SqliteDb,
+    cas: FsBlobCas,
+    clock: Arc<dyn Clock>,
+}
+
+impl std::fmt::Debug for SqliteFsBlobStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SqliteFsBlobStore")
+            .field("db", &self.db)
+            .field("cas", &self.cas)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SqliteFsBlobStore {
+    /// Creates a [`SqliteFsBlobStore`] coordinating SQLite metadata in `db` with disk payloads in `cas`.
+    #[must_use]
+    pub fn new(db: SqliteDb, cas: FsBlobCas, clock: Arc<dyn Clock>) -> Self {
+        Self { db, cas, clock }
+    }
+}
+
+#[async_trait]
+impl BlobStore for SqliteFsBlobStore {
+    async fn put(&self, data: BlobData) -> Result<BlobId> {
+        let id = content_blob_id(&data.bytes);
+        let size_bytes = u64::try_from(data.bytes.len()).unwrap_or(u64::MAX);
+        let bytes = data.bytes;
+
+        // Stage and persist immutable payload bytes off the SQLite writer thread first.
+        self.cas.write_if_absent(id.clone(), bytes.clone()).await?;
+
+        let now_ms = self.clock.now_ms();
+        let cas = self.cas.clone();
+        let ret_id = id.clone();
+        self.db
+            .write_conn(move |conn| {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|err| map_sqlite_err("begin blob put transaction", &err))?;
+
+                // Close the rare TOCTOU window if `sweep_expired` deleted this exact digest
+                // between the off-thread write above and acquiring the serialized writer turn.
+                if !cas.exists_sync(&id)? {
+                    cas.write_if_absent_sync(&id, &bytes)?;
+                }
+
+                tx.execute(
+                    "INSERT INTO blobs (id, mime, name, size_bytes, pinned, last_touched_at)
+                     VALUES (?1, ?2, ?3, ?4, 0, ?5)
+                     ON CONFLICT(id) DO UPDATE SET
+                         last_touched_at = MAX(last_touched_at, excluded.last_touched_at)",
+                    params![
+                        id.as_str(),
+                        data.mime,
+                        data.name,
+                        u64_to_i64_sat(size_bytes),
+                        now_ms,
+                    ],
+                )
+                .map_err(|err| map_sqlite_err("upsert blob metadata", &err))?;
+
+                tx.commit()
+                    .map_err(|err| map_sqlite_err("commit blob put", &err))?;
+                Ok(())
+            })
+            .await?;
+
+        Ok(ret_id)
+    }
+
+    async fn get(&self, id: &BlobId) -> Result<BlobData> {
+        let meta = self.head(id).await?;
+        let bytes = self.cas.read_all(id.clone()).await?;
+        Ok(BlobData {
+            mime: meta.mime,
+            name: meta.name,
+            bytes,
+        })
+    }
+
+    async fn head(&self, id: &BlobId) -> Result<BlobMeta> {
+        let target = id.clone();
+        self.db
+            .read(move |conn| {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT mime, name, size_bytes, pinned FROM blobs WHERE id = ?1",
+                    )
+                    .map_err(|err| map_sqlite_err("prepare blob head", &err))?;
+                let row: Option<(String, Option<String>, i64, i64)> = stmt
+                    .query_row(params![target.as_str()], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                    })
+                    .optional()
+                    .map_err(|err| map_sqlite_err("query blob head", &err))?;
+                let Some((mime, name, size_bytes, pinned)) = row else {
+                    return Err(KernelError::BlobNotFound(target));
+                };
+                Ok(BlobMeta {
+                    id: target,
+                    mime,
+                    name,
+                    size_bytes: i64_to_u64_sat(size_bytes),
+                    pinned: pinned != 0,
+                })
+            })
+            .await
+    }
+
+    async fn get_range(&self, id: &BlobId, offset: u64, limit: usize) -> Result<Bytes> {
+        let _ = self.head(id).await?;
+        self.cas.read_range(id.clone(), offset, limit).await
+    }
+
+    async fn pin(&self, ids: &[BlobId]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let unique: Vec<BlobId> = ids
+            .iter()
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+
+        self.db
+            .write_tx(move |tx| {
+                // Validate every ID exists first so the batch is strictly all-or-nothing.
+                {
+                    let mut check = tx
+                        .prepare_cached("SELECT 1 FROM blobs WHERE id = ?1")
+                        .map_err(|err| map_sqlite_err("prepare blob pin check", &err))?;
+                    for id in &unique {
+                        let exists: Option<i64> = check
+                            .query_row(params![id.as_str()], |row| row.get(0))
+                            .optional()
+                            .map_err(|err| map_sqlite_err("check blob pin existence", &err))?;
+                        if exists.is_none() {
+                            return Err(KernelError::BlobNotFound(id.clone()));
+                        }
+                    }
+                }
+                {
+                    let mut update = tx
+                        .prepare_cached("UPDATE blobs SET pinned = 1 WHERE id = ?1")
+                        .map_err(|err| map_sqlite_err("prepare blob pin update", &err))?;
+                    for id in &unique {
+                        update
+                            .execute(params![id.as_str()])
+                            .map_err(|err| map_sqlite_err("pin blob", &err))?;
+                    }
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    async fn sweep_expired(&self, cutoff_ms: i64) -> Result<u64> {
+        let cas = self.cas.clone();
+        self.db
+            .write_conn(move |conn| {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|err| map_sqlite_err("begin blob sweep transaction", &err))?;
+
+                let expired_ids: Vec<BlobId> = {
+                    let mut stmt = tx
+                        .prepare_cached(
+                            "SELECT id FROM blobs WHERE pinned = 0 AND last_touched_at < ?1",
+                        )
+                        .map_err(|err| map_sqlite_err("prepare blob sweep select", &err))?;
+                    let rows = stmt
+                        .query_map(params![cutoff_ms], |row| row.get::<_, String>(0))
+                        .map_err(|err| map_sqlite_err("select expired blobs", &err))?;
+                    let mut ids = Vec::new();
+                    for item in rows {
+                        let raw =
+                            item.map_err(|err| map_sqlite_err("read expired blob id", &err))?;
+                        if let Ok(id) = BlobId::new(raw) {
+                            ids.push(id);
+                        }
+                    }
+                    ids
+                };
+
+                let removed = tx
+                    .execute(
+                        "DELETE FROM blobs WHERE pinned = 0 AND last_touched_at < ?1",
+                        params![cutoff_ms],
+                    )
+                    .map_err(|err| map_sqlite_err("delete expired blobs", &err))?;
+                tx.commit()
+                    .map_err(|err| map_sqlite_err("commit blob sweep", &err))?;
+
+                // Unlink payload files while still serialized on the writer thread so no concurrent
+                // `put` can race against file removal for the same content digest.
+                for id in &expired_ids {
+                    cas.remove_if_exists_sync(id)?;
+                }
+
+                Ok(u64::try_from(removed).unwrap_or(u64::MAX))
+            })
+            .await
+    }
+}

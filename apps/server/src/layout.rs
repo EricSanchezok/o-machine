@@ -6,6 +6,8 @@
 //! isolation between cryptographic secrets (`identity/`) and the cloud agent working root
 //! (`workspace/`).
 
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 
 use host::fs::{ensure_secure_dir, normalize_lexical};
@@ -15,8 +17,14 @@ use crate::error::{Result, ServerError};
 
 /// Subdirectory holding the `0600 signing.key`, `identity_log.json`, and `identity_profile.json`.
 pub const IDENTITY_DIR_NAME: &str = "identity";
-/// Subdirectory holding persistent storage driver files (future `sqlite` DB and `blobs/`).
+/// Subdirectory holding persistent storage driver files (`o-machine.db`, `blobs/`, and `oms.lock`).
 pub const STORAGE_DIR_NAME: &str = "data";
+/// Canonical SQLite WAL database filename inside `<root_dir>/data/`.
+pub const SQLITE_DB_FILE_NAME: &str = "o-machine.db";
+/// Canonical content-addressed blob payload directory inside `<root_dir>/data/`.
+pub const BLOBS_DIR_NAME: &str = "blobs";
+/// Canonical exclusive process lock filename inside `<root_dir>/data/`.
+pub const INSTANCE_LOCK_FILE_NAME: &str = "oms.lock";
 /// Default subdirectory holding optional rotating daemon log files.
 pub const LOGS_DIR_NAME: &str = "logs";
 /// Default subdirectory holding the sandboxed cloud agent workspace.
@@ -118,6 +126,24 @@ impl ServerLayout {
         &self.storage
     }
 
+    /// Durable SQLite WAL database path (`<root_dir>/data/o-machine.db`).
+    #[must_use]
+    pub fn sqlite_db_path(&self) -> PathBuf {
+        self.storage.join(SQLITE_DB_FILE_NAME)
+    }
+
+    /// Durable content-addressed blob payload directory (`<root_dir>/data/blobs`).
+    #[must_use]
+    pub fn blobs_dir(&self) -> PathBuf {
+        self.storage.join(BLOBS_DIR_NAME)
+    }
+
+    /// Exclusive single-instance daemon lock path (`<root_dir>/data/oms.lock`).
+    #[must_use]
+    pub fn instance_lock_path(&self) -> PathBuf {
+        self.storage.join(INSTANCE_LOCK_FILE_NAME)
+    }
+
     /// Rolling log output directory (`<root_dir>/logs` or `[logging.file].dir`).
     #[inline]
     #[must_use]
@@ -191,6 +217,63 @@ impl ServerLayout {
             )));
         }
         Ok(candidate)
+    }
+}
+
+/// OS-backed exclusive daemon instance lock (`std::fs::File::try_lock`) preventing two `oms serve`
+/// processes from running concurrently against the same `<data-dir>`.
+///
+/// Released automatically when dropped or if the process terminates unexpectedly.
+#[derive(Debug)]
+pub struct InstanceLock {
+    _file: File,
+    path: PathBuf,
+}
+
+impl InstanceLock {
+    /// Acquires an exclusive non-blocking OS file lock on `lock_path` (creating it `0600` if
+    /// needed) and writes the current PID for operator diagnostics.
+    pub fn acquire(lock_path: &Path) -> Result<Self> {
+        if let Some(parent) = lock_path.parent() {
+            ensure_secure_dir(parent)?;
+        }
+        let mut opts = OpenOptions::new();
+        opts.create(true).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(lock_path)?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                let holder = fs::read_to_string(lock_path)
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                let detail = holder.map_or_else(String::new, |pid| format!(" (holder pid={pid})"));
+                return Err(ServerError::Config(format!(
+                    "another oms instance is already running against this data_dir (lock held on '{}'{detail})",
+                    lock_path.display()
+                )));
+            }
+            Err(TryLockError::Error(err)) => return Err(ServerError::Io(err)),
+        }
+        let _ = file.set_len(0);
+        let _ = writeln!(file, "{}", std::process::id());
+        let _ = file.flush();
+        Ok(Self {
+            _file: file,
+            path: lock_path.to_path_buf(),
+        })
+    }
+
+    /// Path to the held instance lock file.
+    #[inline]
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 }
 

@@ -21,7 +21,7 @@ test = false
 [dependencies]
 proto.workspace = true
 kernel.workspace = true
-storage.workspace = true
+storage = { workspace = true, features = ["in-memory", "sqlite-fs"] }
 oracle.workspace = true
 gateway = { workspace = true, default-features = false, features = ["server"] }
 host.workspace = true

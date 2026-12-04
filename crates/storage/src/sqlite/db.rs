@@ -1,0 +1,407 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Single-Writer / Multiple-Reader (SWMR) SQLite WAL runtime built on:
+//! - `tokio-rusqlite` (`0.10`) for a dedicated OS writer thread executing `BEGIN IMMEDIATE`
+//!   transactions (eliminating write-lock `SQLITE_BUSY` upgrade failures)
+//! - `deadpool-sqlite` (`0.15`) for a concurrent `PRAGMA query_only = ON` WAL reader pool
+//! - `rusqlite_migration` (`2.9`) for transactional `PRAGMA user_version` schema migrations
+//! - `rusqlite` (`0.43`, `bundled`, `functions`, `backup`) with a custom Unicode case-insensitive
+//!   substring scalar function (`om_contains_ci`) and online hot backup (`backup_to`).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use deadpool_sqlite::{Config as PoolConfig, Hook, HookError, Pool, Runtime};
+use kernel::{KernelError, Result, StoreErrorKind};
+use rusqlite::backup::Backup;
+use rusqlite::functions::FunctionFlags;
+use rusqlite::{Connection, Transaction, TransactionBehavior};
+use tokio_rusqlite::Connection as AsyncWriterConnection;
+
+use crate::sqlite::migrations::migrations;
+
+/// Default maximum concurrent WAL read connections in the `deadpool-sqlite` reader pool.
+pub const DEFAULT_READ_POOL_SIZE: usize = 4;
+const DEFAULT_BUSY_TIMEOUT_MS: u32 = 5_000;
+const WRITER_CACHE_KB: i64 = -16_000; // 16 MiB
+const READER_CACHE_KB: i64 = -8_000; // 8 MiB
+const BACKUP_PAGES_PER_STEP: i32 = 100;
+const BACKUP_STEP_PAUSE: Duration = Duration::from_millis(5);
+
+/// SQLite WAL durability mode controlling `PRAGMA synchronous`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum SqliteSyncMode {
+    /// `PRAGMA synchronous = NORMAL` — crash-safe in WAL mode with high write throughput (default).
+    #[default]
+    Normal,
+    /// `PRAGMA synchronous = FULL` — fsyncs every WAL commit for maximum power-loss durability.
+    Full,
+}
+
+impl SqliteSyncMode {
+    const fn pragma_value(self) -> &'static str {
+        match self {
+            Self::Normal => "NORMAL",
+            Self::Full => "FULL",
+        }
+    }
+}
+
+/// Configuration parameters for opening a [`SqliteDb`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqliteConfig {
+    /// Target SQLite database file path (e.g. `<data-dir>/data/o-machine.db`).
+    pub db_path: PathBuf,
+    /// WAL durability mode (`Normal` default or `Full`).
+    pub sync_mode: SqliteSyncMode,
+    /// Maximum concurrent read connections in the WAL reader pool (`1..=64`, default `4`).
+    pub read_pool_size: usize,
+}
+
+impl SqliteConfig {
+    /// Creates a [`SqliteConfig`] at `db_path` with recommended WAL defaults.
+    #[must_use]
+    pub fn new(db_path: impl Into<PathBuf>) -> Self {
+        Self {
+            db_path: db_path.into(),
+            sync_mode: SqliteSyncMode::Normal,
+            read_pool_size: DEFAULT_READ_POOL_SIZE,
+        }
+    }
+}
+
+/// Shared, cheaply cloneable SWMR handle over one dedicated SQLite writer thread and a
+/// `deadpool-sqlite` concurrent WAL reader pool.
+#[derive(Clone)]
+pub struct SqliteDb {
+    db_path: PathBuf,
+    writer: AsyncWriterConnection,
+    readers: Pool,
+}
+
+impl std::fmt::Debug for SqliteDb {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SqliteDb")
+            .field("db_path", &self.db_path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SqliteDb {
+    /// Opens or creates the SQLite database at `config.db_path`, enforces `0600` file permissions
+    /// on Unix, enables WAL mode, applies pending `rusqlite_migration` schema versions, and builds
+    /// the concurrent `query_only` reader pool.
+    pub async fn open(config: SqliteConfig) -> Result<Self> {
+        if config.read_pool_size == 0 || config.read_pool_size > 64 {
+            return Err(KernelError::InvalidArgument(format!(
+                "sqlite read_pool_size must be in 1..=64 (got {})",
+                config.read_pool_size
+            )));
+        }
+
+        if let Some(parent) = config.db_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            ensure_dir_0700(parent)?;
+        }
+
+        let writer = AsyncWriterConnection::open(&config.db_path)
+            .await
+            .map_err(|err| {
+                KernelError::store(
+                    StoreErrorKind::Internal,
+                    format!("open sqlite writer '{}': {err}", config.db_path.display()),
+                )
+            })?;
+
+        let sync_mode = config.sync_mode;
+        writer
+            .call(move |conn| -> std::result::Result<(), KernelError> {
+                configure_writer_connection(conn, sync_mode)?;
+                migrations().to_latest(conn).map_err(|err| {
+                    KernelError::store(
+                        StoreErrorKind::Internal,
+                        format!("apply sqlite migrations: {err}"),
+                    )
+                })?;
+                Ok(())
+            })
+            .await
+            .map_err(map_tokio_rusqlite_err)?;
+
+        enforce_db_files_0600(&config.db_path);
+
+        let readers = PoolConfig::new(config.db_path.clone())
+            .builder(Runtime::Tokio1)
+            .map_err(|err| {
+                KernelError::store(
+                    StoreErrorKind::Internal,
+                    format!("configure sqlite reader pool: {err}"),
+                )
+            })?
+            .max_size(config.read_pool_size)
+            .post_create(Hook::async_fn(|conn, _| {
+                Box::pin(async move {
+                    conn.interact(|c| configure_reader_connection(c))
+                        .await
+                        .map_err(|err| HookError::message(format!("reader hook interact: {err}")))?
+                        .map_err(|err| HookError::message(format!("reader pragma setup: {err}")))
+                })
+            }))
+            .build()
+            .map_err(|err| {
+                KernelError::store(
+                    StoreErrorKind::Internal,
+                    format!("build sqlite reader pool: {err}"),
+                )
+            })?;
+
+        Ok(Self {
+            db_path: config.db_path,
+            writer,
+            readers,
+        })
+    }
+
+    /// Path to the backing SQLite database file.
+    #[inline]
+    #[must_use]
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    /// Executes `f` inside an exclusive `BEGIN IMMEDIATE` transaction on the dedicated writer
+    /// thread and commits atomically on `Ok`.
+    pub async fn write_tx<F, R>(&self, f: F) -> Result<R>
+    where
+        F: FnOnce(&Transaction<'_>) -> Result<R> + Send + 'static,
+        R: Send + 'static,
+    {
+        self.writer
+            .call(move |conn| {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|err| {
+                        KernelError::store(
+                            StoreErrorKind::Internal,
+                            format!("begin immediate transaction: {err}"),
+                        )
+                    })?;
+                let out = f(&tx)?;
+                tx.commit().map_err(|err| {
+                    KernelError::store(
+                        StoreErrorKind::Internal,
+                        format!("commit transaction: {err}"),
+                    )
+                })?;
+                Ok(out)
+            })
+            .await
+            .map_err(map_tokio_rusqlite_err)
+    }
+
+    /// Executes a closure directly on the dedicated writer connection without an automatic
+    /// transaction wrapper (used when post-commit filesystem cleanup must remain serialized with
+    /// subsequent writers, e.g. `SqliteFsBlobStore::sweep_expired`).
+    pub async fn write_conn<F, R>(&self, f: F) -> Result<R>
+    where
+        F: FnOnce(&mut Connection) -> Result<R> + Send + 'static,
+        R: Send + 'static,
+    {
+        self.writer.call(f).await.map_err(map_tokio_rusqlite_err)
+    }
+
+    /// Executes a read-only query concurrently on a pooled WAL reader connection.
+    pub async fn read<F, R>(&self, f: F) -> Result<R>
+    where
+        F: FnOnce(&Connection) -> Result<R> + Send + 'static,
+        R: Send + 'static,
+    {
+        let conn = self.readers.get().await.map_err(|err| {
+            KernelError::store(
+                StoreErrorKind::Unavailable,
+                format!("acquire sqlite reader connection: {err}"),
+            )
+        })?;
+        conn.interact(move |c| f(c)).await.map_err(|err| {
+            KernelError::store(
+                StoreErrorKind::Internal,
+                format!("sqlite reader interact failed: {err}"),
+            )
+        })?
+    }
+
+    /// Runs `PRAGMA wal_checkpoint(TRUNCATE)` on the dedicated writer connection to fold WAL
+    /// frames back into the main database file and prevent unbounded `-wal` growth on shutdown.
+    pub async fn checkpoint_truncate(&self) -> Result<()> {
+        let db_path = self.db_path.clone();
+        self.writer
+            .call(move |conn| {
+                conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                    .map_err(|err| {
+                        KernelError::store(
+                            StoreErrorKind::Internal,
+                            format!("sqlite wal_checkpoint(TRUNCATE): {err}"),
+                        )
+                    })?;
+                enforce_db_files_0600(&db_path);
+                Ok(())
+            })
+            .await
+            .map_err(map_tokio_rusqlite_err)
+    }
+
+    /// Creates a consistent online hot backup of this database at `dest_path` via SQLite's
+    /// native Backup API (`rusqlite::backup::Backup`) without halting concurrent readers.
+    pub async fn backup_to(&self, dest_path: impl Into<PathBuf>) -> Result<()> {
+        let dest = dest_path.into();
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            ensure_dir_0700(parent)?;
+        }
+        self.read(move |src| {
+            let mut backup_conn = Connection::open(&dest).map_err(|err| {
+                KernelError::store(
+                    StoreErrorKind::Internal,
+                    format!("open backup destination '{}': {err}", dest.display()),
+                )
+            })?;
+            let backup = Backup::new(src, &mut backup_conn).map_err(|err| {
+                KernelError::store(
+                    StoreErrorKind::Internal,
+                    format!("initialize sqlite backup: {err}"),
+                )
+            })?;
+            backup
+                .run_to_completion(BACKUP_PAGES_PER_STEP, BACKUP_STEP_PAUSE, None)
+                .map_err(|err| {
+                    KernelError::store(
+                        StoreErrorKind::Internal,
+                        format!("execute sqlite online backup: {err}"),
+                    )
+                })?;
+            enforce_db_files_0600(&dest);
+            Ok(())
+        })
+        .await
+    }
+}
+
+fn configure_writer_connection(conn: &Connection, sync_mode: SqliteSyncMode) -> Result<()> {
+    let pragmas = format!(
+        "PRAGMA journal_mode = WAL;\
+         PRAGMA synchronous = {};\
+         PRAGMA foreign_keys = ON;\
+         PRAGMA busy_timeout = {DEFAULT_BUSY_TIMEOUT_MS};\
+         PRAGMA temp_store = MEMORY;\
+         PRAGMA cache_size = {WRITER_CACHE_KB};",
+        sync_mode.pragma_value()
+    );
+    conn.execute_batch(&pragmas).map_err(|err| {
+        KernelError::store(
+            StoreErrorKind::Internal,
+            format!("configure sqlite writer pragmas: {err}"),
+        )
+    })?;
+    register_unicode_functions(conn)
+}
+
+fn configure_reader_connection(conn: &Connection) -> Result<()> {
+    let pragmas = format!(
+        "PRAGMA query_only = ON;\
+         PRAGMA foreign_keys = ON;\
+         PRAGMA busy_timeout = {DEFAULT_BUSY_TIMEOUT_MS};\
+         PRAGMA temp_store = MEMORY;\
+         PRAGMA cache_size = {READER_CACHE_KB};"
+    );
+    conn.execute_batch(&pragmas).map_err(|err| {
+        KernelError::store(
+            StoreErrorKind::Internal,
+            format!("configure sqlite reader pragmas: {err}"),
+        )
+    })?;
+    register_unicode_functions(conn)
+}
+
+/// Registers `om_contains_ci(haystack, needle)` for full Unicode case-insensitive substring
+/// search (SQLite's built-in `LIKE` and `LOWER` only fold ASCII characters).
+fn register_unicode_functions(conn: &Connection) -> Result<()> {
+    conn.create_scalar_function(
+        "om_contains_ci",
+        2,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let haystack = ctx.get::<String>(0)?;
+            let needle = ctx.get::<String>(1)?;
+            Ok(haystack.to_lowercase().contains(&needle.to_lowercase()))
+        },
+    )
+    .map_err(|err| {
+        KernelError::store(
+            StoreErrorKind::Internal,
+            format!("register sqlite om_contains_ci function: {err}"),
+        )
+    })
+}
+
+fn map_tokio_rusqlite_err(err: tokio_rusqlite::Error<KernelError>) -> KernelError {
+    match err {
+        tokio_rusqlite::Error::Error(kernel_err) => kernel_err,
+        tokio_rusqlite::Error::ConnectionClosed => KernelError::store(
+            StoreErrorKind::Unavailable,
+            "sqlite writer connection is closed",
+        ),
+        tokio_rusqlite::Error::Close((_, err)) => KernelError::store(
+            StoreErrorKind::Internal,
+            format!("sqlite writer close error: {err}"),
+        ),
+        other => KernelError::store(
+            StoreErrorKind::Internal,
+            format!("sqlite writer error: {other}"),
+        ),
+    }
+}
+
+fn ensure_dir_0700(dir: &Path) -> Result<()> {
+    fs::create_dir_all(dir).map_err(|err| {
+        KernelError::store(
+            StoreErrorKind::Internal,
+            format!("create sqlite directory '{}': {err}", dir.display()),
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Ok(meta) = fs::metadata(dir)
+            && (meta.permissions().mode() & 0o777) != 0o700
+        {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
+    }
+    Ok(())
+}
+
+fn enforce_db_files_0600(db_path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = db_path.as_os_str().to_os_string();
+        let mut wal = base.clone();
+        wal.push("-wal");
+        let mut shm = base;
+        shm.push("-shm");
+        for path in [db_path, Path::new(&wal), Path::new(&shm)] {
+            if let Ok(meta) = fs::metadata(path)
+                && (meta.permissions().mode() & 0o777) != 0o600
+            {
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = db_path;
+}

@@ -6,6 +6,8 @@
 
 mod bundle;
 mod digest;
+#[cfg(feature = "sqlite")]
+mod sqlite_codec;
 
 #[cfg(feature = "in-memory")]
 pub(crate) type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;

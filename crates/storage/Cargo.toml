@@ -14,6 +14,16 @@ test = false
 [features]
 default = ["in-memory"]
 in-memory = []
+sqlite = [
+    "dep:deadpool-sqlite",
+    "dep:rusqlite",
+    "dep:rusqlite_migration",
+    "dep:tokio",
+    "dep:tokio-rusqlite",
+    "dep:tracing",
+]
+fs = ["dep:tempfile", "dep:tokio"]
+sqlite-fs = ["sqlite", "fs"]
 
 [dependencies]
 proto.workspace = true
@@ -21,11 +31,19 @@ kernel.workspace = true
 
 async-trait.workspace = true
 bytes.workspace = true
+deadpool-sqlite = { workspace = true, optional = true }
+rusqlite = { workspace = true, optional = true }
+rusqlite_migration = { workspace = true, optional = true }
 serde_json.workspace = true
 sha2.workspace = true
+tempfile = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+tokio-rusqlite = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [lints]

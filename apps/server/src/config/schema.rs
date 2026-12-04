@@ -111,10 +111,43 @@ impl Default for ServerSection {
     }
 }
 
+/// SQLite WAL durability mode (`[storage].sync` for `backend = "sqlite_fs"`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SqliteSyncMode {
+    /// `PRAGMA synchronous = NORMAL` — crash-safe in WAL mode with high write throughput (default).
+    #[default]
+    Normal,
+    /// `PRAGMA synchronous = FULL` — fsyncs every WAL commit for maximum power-loss durability.
+    Full,
+}
+
+impl SqliteSyncMode {
+    /// Converts into [`storage::SqliteSyncMode`].
+    #[inline]
+    #[must_use]
+    pub const fn to_storage_sync_mode(self) -> storage::SqliteSyncMode {
+        match self {
+            Self::Normal => storage::SqliteSyncMode::Normal,
+            Self::Full => storage::SqliteSyncMode::Full,
+        }
+    }
+}
+
 /// `[storage]` section selecting the concrete persistence backend assembled by `assembly.rs`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "backend", rename_all = "snake_case", deny_unknown_fields)]
 pub enum StorageSection {
+    /// Durable local SQLite (WAL) + sharded content-addressed filesystem blob storage under
+    /// `<data-dir>/data/` (`o-machine.db` and `blobs/`).
+    SqliteFs {
+        /// SQLite WAL durability level (`"normal"` default or `"full"`).
+        #[serde(default)]
+        sync: SqliteSyncMode,
+        /// Maximum concurrent WAL read connections (`4` default; must be `1..=64`).
+        #[serde(default = "default_sqlite_read_pool_size")]
+        read_pool_size: usize,
+    },
     /// Volatile in-memory backend: events, bots, tokens, pairings, and blobs live in RAM and reset
     /// on restart while `identity/` and `config.toml` remain persisted on disk.
     InMemory {},
@@ -122,7 +155,10 @@ pub enum StorageSection {
 
 impl Default for StorageSection {
     fn default() -> Self {
-        Self::InMemory {}
+        Self::SqliteFs {
+            sync: SqliteSyncMode::default(),
+            read_pool_size: default_sqlite_read_pool_size(),
+        }
     }
 }
 
@@ -132,6 +168,7 @@ impl StorageSection {
     #[must_use]
     pub const fn backend_name(&self) -> &'static str {
         match self {
+            Self::SqliteFs { .. } => "sqlite_fs",
             Self::InMemory {} => "in_memory",
         }
     }
@@ -141,6 +178,7 @@ impl StorageSection {
     #[must_use]
     pub const fn is_volatile(&self) -> bool {
         match self {
+            Self::SqliteFs { .. } => false,
             Self::InMemory {} => true,
         }
     }
@@ -148,9 +186,10 @@ impl StorageSection {
     /// Parses a canonical backend identifier string (used by CLI flags and `OMACHINE_STORAGE_BACKEND`).
     pub fn from_backend_name(raw: &str) -> std::result::Result<Self, String> {
         match raw.trim() {
+            "sqlite_fs" => Ok(Self::default()),
             "in_memory" => Ok(Self::InMemory {}),
             other => Err(format!(
-                "unsupported storage backend '{other}' (currently available: in_memory)"
+                "unsupported storage backend '{other}' (available: sqlite_fs, in_memory)"
             )),
         }
     }
@@ -438,4 +477,8 @@ const fn default_cap_idle_secs() -> u64 {
 
 const fn default_true() -> bool {
     true
+}
+
+const fn default_sqlite_read_pool_size() -> usize {
+    storage::DEFAULT_READ_POOL_SIZE
 }

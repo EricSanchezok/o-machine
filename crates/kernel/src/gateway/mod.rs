@@ -41,6 +41,9 @@ pub use pairing::{DEFAULT_PAIRING_TTL, MAX_PAIRING_TTL, MIN_PAIRING_TTL, Pairing
 
 pub(crate) use data::pending_channel_key;
 
+/// Canonical `StateStore` key persisting operator-configured `Zone 0C` static prompt slots.
+pub(crate) const STATIC_SLOTS_STATE_KEY: &str = "kernel:runtime:static_slots";
+
 pub(crate) struct GatewayInit {
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) events: Arc<dyn EventStore>,
@@ -127,13 +130,21 @@ impl Gateway {
         }
     }
 
-    /// Reloads persisted bearer tokens, active pairing tickets, and crash-interrupted `Channel` inputs.
+    /// Reloads persisted bearer tokens, active pairing tickets, static prompt slots, and
+    /// crash-interrupted `Channel` inputs.
     pub(crate) async fn reload_and_recover(&self) -> Result<usize> {
         let token_count = self.tokens.reload_from_state(self.state.as_ref()).await?;
         let _ = self
             .pairings
             .reload_from_state(self.state.as_ref(), self.clock.now_ms())
             .await?;
+        if let Some(slots) = self
+            .state
+            .get_typed::<Vec<crate::runtime::StaticSlot>>(STATIC_SLOTS_STATE_KEY)
+            .await?
+        {
+            self.live_config.replace_static_slots(slots)?;
+        }
         self.recover_pending_channel_inputs().await?;
         Ok(token_count)
     }

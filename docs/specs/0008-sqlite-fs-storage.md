@@ -1,0 +1,59 @@
+# Durable `sqlite + fs` persistence backend and `oms` default durability (`crates/storage`, `crates/kernel`, `apps/server`)
+
+Artifact-Version: 1
+Status: Implemented
+
+## Intent
+
+Ship O-Machine's first durable single-host persistence backend (`sqlite + fs`) inside `crates/storage` (`features = ["sqlite", "fs", "sqlite-fs"]`), promote `sqlite_fs` to the default `[storage]` backend in `apps/server` (`oms`), guard against accidental duplicate daemons via an OS-backed exclusive `InstanceLock` (`<data-dir>/data/oms.lock`), and ensure Control Plane static prompt slots (`Zone 0C`) persist across daemon restarts via `StateStore`.
+
+Non-goals: multi-host distributed databases (`postgres`, `s3`), automatic background cloud sync, or `oms data backup` CLI subcommands (library-level `SqliteDb::backup_to` online hot backup is shipped and tested for future CLI wiring).
+
+## Contract
+
+1. **Pure local content-addressed filesystem CAS (`crates/storage/src/fs/mod.rs`, `feature = "fs"`)**:
+   - `FsBlobCas` operates with zero SQLite dependency: two-level SHA-256 sharding (`<blobs_dir>/<ab>/<cd>/<hex>`), same-mount `.tmp/` staging with `tempfile::NamedTempFile::persist_noclobber` (`0600` + `sync_all` + parent dir sync), `0700` Unix directories, startup `.tmp/` orphan sweep, and true bounded-RAM `read_range` via `seek + take`.
+2. **SWMR SQLite WAL core & five durable stores (`crates/storage/src/sqlite/`, `feature = "sqlite"`, `feature = "sqlite-fs"`)**:
+   - `SqliteDb` pairs a dedicated OS writer thread (`tokio-rusqlite` executing `BEGIN IMMEDIATE` transactions) with a concurrent `PRAGMA query_only = ON` WAL reader pool (`deadpool-sqlite`), applying `STRICT`-table schema migrations via `rusqlite_migration` (`PRAGMA user_version`), enforcing `0600` permissions on DB/WAL/SHM files, registering `om_contains_ci` for full Unicode case-insensitive substring search, and exposing `checkpoint_truncate` (`PRAGMA wal_checkpoint(TRUNCATE)`) and `backup_to` (`rusqlite::backup::Backup`).
+   - `SqliteEventStore`, `SqliteBotStore`, `SqliteStateStore`, `SqliteTelemetry`, and `SqliteFsBlobStore` satisfy all five backend-agnostic conformance suites (`crates/storage/tests/integration/conformance/`):
+     - Saturating `u64`/`usize` -> `i64` boundary clamping and zero-limit short-circuits prevent `-1` SQLite `LIMIT` wrap-around.
+     - `StateStore::scan` and `Telemetry` prefix filters use UTF-8 `COLLATE BINARY` range bounds (`prefix_upper_bound`) rather than `LIKE`, immune to `_` and `%` metacharacters; `StateStore::compare_and_set` performs exact structural `serde_json::Value` equality inside `BEGIN IMMEDIATE`.
+     - `SqliteTelemetry` ingests `record()` lock-free into a bounded channel (`4096`), group-commits micro-batches in single transactions, and flushes via read-your-own-writes barriers before every query/summary.
+     - `SqliteFsBlobStore` stages payloads off the writer thread, re-verifies presence inside the serialized writer before metadata commit, validates `pin(&ids)` all-or-nothing, and deletes swept files on the same serialized writer turn — eliminating TOCTOU dangling blob rows under concurrent `put`/`pin`/`sweep_expired`.
+   - `StorageBundle::shutdown()` triggers backend lifecycle teardown (flushing telemetry and checkpointing WAL).
+3. **Static slot durability in `crates/kernel`**:
+   - Control Plane `slot.put`, `slot.delete`, and `config.patch` (when updating `static_slots`) persist sorted `StaticSlot` entries to `StateStore["kernel:runtime:static_slots"]`, and `Gateway::reload_and_recover()` reloads them on boot.
+4. **Durable default wiring & exclusive daemon lock in `apps/server` (`oms`)**:
+   - `StorageSection` adds `SqliteFs { sync: SqliteSyncMode::{Normal, Full}, read_pool_size: usize }` (`1..=64`, default `4`) as `StorageSection::default()` (`backend = "sqlite_fs"`), retaining `InMemory {}` via `--storage in_memory` / `OMACHINE_STORAGE_BACKEND=in_memory` / `config.toml`.
+   - `InstanceLock::acquire` locks `<data-dir>/data/oms.lock` via Rust stdlib `std::fs::File::try_lock()`, failing fast if another `oms` instance holds the directory and releasing automatically on exit or crash.
+   - `ServerDaemon::shutdown()` invokes `self.storage.shutdown().await` after draining `kernel_task`.
+
+## Plan
+
+1. Add workspace dependencies (`rusqlite`, `rusqlite_migration`, `tokio-rusqlite`, `deadpool-sqlite`, `tempfile`) and orthogonal features (`sqlite`, `fs`, `sqlite-fs`) in `crates/storage`.
+2. Implement `FsBlobCas` (`crates/storage/src/fs/`) and the SWMR SQLite core + 5 stores (`crates/storage/src/sqlite/`) plus `StorageBundle::shutdown()`.
+3. Wire `sqlite_fs` default config, `InstanceLock`, wizard selector, and durable `StaticSlot` recovery in `apps/server` and `crates/kernel`.
+4. Verify all 5 conformance suites, durability/TOCTOU/backup/codec tests, cross-restart `ServerDaemon` E2E tests, 6 `storage` + 3 `gateway` feature permutations, and repository governance gates.
+
+## Verification
+
+- `cargo fmt --all -- --check`
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings`
+- `cargo clippy -p storage --no-default-features --all-targets -- -D warnings`
+- `cargo clippy -p storage --no-default-features --features in-memory --all-targets -- -D warnings`
+- `cargo clippy -p storage --no-default-features --features sqlite --all-targets -- -D warnings`
+- `cargo clippy -p storage --no-default-features --features fs --all-targets -- -D warnings`
+- `cargo clippy -p storage --no-default-features --features sqlite-fs --all-targets -- -D warnings`
+- `cargo test --workspace --all-features`
+- `cargo test -p storage --no-default-features`
+- `node scripts/run-gates.mjs`
+- `cargo build --bin oms --bin om`
+
+## Evidence
+
+- Pure local filesystem CAS (`crates/storage/src/fs/`): [crates/storage/src/fs/mod.rs](../../crates/storage/src/fs/mod.rs)
+- SWMR SQLite core, migrations, codec, and five durable stores (`crates/storage/src/sqlite/`): [crates/storage/Cargo.toml](../../crates/storage/Cargo.toml), [crates/storage/src/lib.rs](../../crates/storage/src/lib.rs), [crates/storage/src/bundle.rs](../../crates/storage/src/bundle.rs), [crates/storage/src/sqlite/mod.rs](../../crates/storage/src/sqlite/mod.rs), [crates/storage/src/sqlite/db.rs](../../crates/storage/src/sqlite/db.rs), [crates/storage/src/sqlite/migrations.rs](../../crates/storage/src/sqlite/migrations.rs), [crates/storage/src/sqlite/codec.rs](../../crates/storage/src/sqlite/codec.rs), [crates/storage/src/sqlite/event.rs](../../crates/storage/src/sqlite/event.rs), [crates/storage/src/sqlite/bot.rs](../../crates/storage/src/sqlite/bot.rs), [crates/storage/src/sqlite/state.rs](../../crates/storage/src/sqlite/state.rs), [crates/storage/src/sqlite/telemetry.rs](../../crates/storage/src/sqlite/telemetry.rs), [crates/storage/src/sqlite/blob.rs](../../crates/storage/src/sqlite/blob.rs)
+- Kernel static slot durability across restart: [crates/kernel/src/gateway/mod.rs](../../crates/kernel/src/gateway/mod.rs), [crates/kernel/src/gateway/control.rs](../../crates/kernel/src/gateway/control.rs)
+- Server default `sqlite_fs` wiring & `InstanceLock`: [apps/server/Cargo.toml](../../apps/server/Cargo.toml), [apps/server/src/config/schema.rs](../../apps/server/src/config/schema.rs), [apps/server/src/config/validate.rs](../../apps/server/src/config/validate.rs), [apps/server/src/layout.rs](../../apps/server/src/layout.rs), [apps/server/src/assembly.rs](../../apps/server/src/assembly.rs), [apps/server/src/runtime.rs](../../apps/server/src/runtime.rs), [apps/server/src/cli/wizard/mod.rs](../../apps/server/src/cli/wizard/mod.rs)
+- Conformance, codec, durability, TOCTOU, hot-backup, and cross-restart E2E tests: [crates/storage/tests/unit/sqlite_codec.rs](../../crates/storage/tests/unit/sqlite_codec.rs), [crates/storage/tests/integration/sqlite_fs.rs](../../crates/storage/tests/integration/sqlite_fs.rs), [apps/server/tests/unit/config.rs](../../apps/server/tests/unit/config.rs), [apps/server/tests/integration/server_lifecycle.rs](../../apps/server/tests/integration/server_lifecycle.rs)
+- Architectural decision record: [docs/decisions/0006-sqlite-swmr-and-fs-cas-storage.md](../decisions/0006-sqlite-swmr-and-fs-cas-storage.md)

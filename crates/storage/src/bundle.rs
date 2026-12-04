@@ -7,6 +7,7 @@
 use std::fmt;
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use kernel::KernelDeps;
 use kernel::oracle::Oracle;
 use kernel::runtime::ContextHook;
@@ -15,12 +16,20 @@ use kernel::telemetry::Telemetry;
 
 #[cfg(feature = "in-memory")]
 use crate::in_memory::InMemoryStorage;
+#[cfg(all(feature = "sqlite", feature = "fs"))]
+use crate::sqlite::{SqliteFsConfig, SqliteFsStorage};
+
+/// Internal backend shutdown hook (e.g. flushing telemetry and checkpointing SQLite WAL).
+#[async_trait]
+pub(crate) trait StorageLifecycle: Send + Sync {
+    async fn shutdown(&self) -> kernel::Result<()>;
+}
 
 /// Composable handle bundling all five orthogonal persistence boundaries required by [`kernel::Kernel`].
 ///
 /// Structured stores (`events`, `bots`, `state`, `telemetry`) and binary object storage (`blobs`)
-/// are intentionally independent so hosts can freely pair backends (for example `in_memory`, or
-/// future `sqlite + fs` and `postgres + s3`) without changing downstream kernel assembly.
+/// are intentionally independent so hosts can freely pair backends (for example `in_memory`,
+/// `sqlite + fs`, or future `postgres + s3`) without changing downstream kernel assembly.
 #[derive(Clone)]
 pub struct StorageBundle {
     /// Authoritative three-timeline append-only event tape.
@@ -33,6 +42,7 @@ pub struct StorageBundle {
     pub blobs: Arc<dyn BlobStore>,
     /// Asynchronous usage, metrics, and diagnostic trace sink.
     pub telemetry: Arc<dyn Telemetry>,
+    lifecycle: Option<Arc<dyn StorageLifecycle>>,
 }
 
 impl StorageBundle {
@@ -50,6 +60,26 @@ impl StorageBundle {
             state,
             blobs,
             telemetry,
+            lifecycle: None,
+        }
+    }
+
+    #[cfg(all(feature = "sqlite", feature = "fs"))]
+    pub(crate) fn with_lifecycle(
+        events: Arc<dyn EventStore>,
+        bots: Arc<dyn BotStore>,
+        state: Arc<dyn StateStore>,
+        blobs: Arc<dyn BlobStore>,
+        telemetry: Arc<dyn Telemetry>,
+        lifecycle: Arc<dyn StorageLifecycle>,
+    ) -> Self {
+        Self {
+            events,
+            bots,
+            state,
+            blobs,
+            telemetry,
+            lifecycle: Some(lifecycle),
         }
     }
 
@@ -63,6 +93,23 @@ impl StorageBundle {
     #[cfg(feature = "in-memory")]
     pub fn in_memory_with_clock(clock: Arc<dyn kernel::Clock>) -> Self {
         InMemoryStorage::with_clock(clock).bundle()
+    }
+
+    /// Opens a durable local `sqlite + fs` [`StorageBundle`] backed by [`kernel::SystemClock`].
+    #[cfg(all(feature = "sqlite", feature = "fs"))]
+    pub async fn sqlite_fs(config: SqliteFsConfig) -> kernel::Result<Self> {
+        Ok(SqliteFsStorage::open(config).await?.bundle())
+    }
+
+    /// Opens a durable local `sqlite + fs` [`StorageBundle`] sharing an explicit [`kernel::Clock`].
+    #[cfg(all(feature = "sqlite", feature = "fs"))]
+    pub async fn sqlite_fs_with_clock(
+        config: SqliteFsConfig,
+        clock: Arc<dyn kernel::Clock>,
+    ) -> kernel::Result<Self> {
+        Ok(SqliteFsStorage::open_with_clock(config, clock)
+            .await?
+            .bundle())
     }
 
     /// Converts this storage bundle plus inference and hook boundaries into [`KernelDeps`].
@@ -85,6 +132,16 @@ impl StorageBundle {
     /// Flushes buffered telemetry records prior to graceful host shutdown.
     pub async fn flush_telemetry(&self) -> kernel::Result<()> {
         self.telemetry.flush().await
+    }
+
+    /// Performs backend-appropriate graceful shutdown (flushing buffered telemetry and running
+    /// any registered durability teardown such as SQLite `PRAGMA wal_checkpoint(TRUNCATE)`).
+    pub async fn shutdown(&self) -> kernel::Result<()> {
+        if let Some(lifecycle) = &self.lifecycle {
+            lifecycle.shutdown().await
+        } else {
+            self.flush_telemetry().await
+        }
     }
 }
 

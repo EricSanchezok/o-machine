@@ -5,18 +5,28 @@
 //! Feature-gated persistence backends implementing O-Machine's five microkernel storage boundaries
 //! (`EventStore`, `BotStore`, `StateStore`, `BlobStore`, `Telemetry`).
 //!
-//! Backends live in horizontal, feature-gated submodules (`in_memory`, and future `sqlite`, `fs`,
+//! Backends live in horizontal, feature-gated submodules (`in_memory`, `sqlite`, `fs`, and future
 //! `postgres`, `s3`) unified by [`StorageBundle`] and shared SHA-256 content addressing in
 //! [`digest`].
 
 mod bundle;
 pub mod digest;
 
+#[cfg(feature = "fs")]
+pub mod fs;
 #[cfg(feature = "in-memory")]
 pub mod in_memory;
+#[cfg(feature = "sqlite")]
+pub mod sqlite;
 
 pub use bundle::StorageBundle;
 pub use digest::{BLOB_ID_PREFIX, content_blob_id, sha256_bytes, sha256_hex};
 
+#[cfg(feature = "fs")]
+pub use fs::FsBlobCas;
 #[cfg(feature = "in-memory")]
 pub use in_memory::InMemoryStorage;
+#[cfg(feature = "sqlite")]
+pub use sqlite::{DEFAULT_READ_POOL_SIZE, SqliteConfig, SqliteDb, SqliteStorage, SqliteSyncMode};
+#[cfg(all(feature = "sqlite", feature = "fs"))]
+pub use sqlite::{SqliteFsBlobStore, SqliteFsConfig, SqliteFsStorage};

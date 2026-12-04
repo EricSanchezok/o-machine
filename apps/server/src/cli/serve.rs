@@ -34,7 +34,7 @@ pub struct ServeArgs {
     /// Override TCP socket bind address (e.g. `"0.0.0.0:8080"`).
     #[arg(long)]
     pub bind: Option<String>,
-    /// Override `[storage]` backend (currently available: `in_memory`).
+    /// Override `[storage]` backend (`sqlite_fs` or `in_memory`).
     #[arg(long)]
     pub storage: Option<String>,
     /// Override `[workspace].dir`.

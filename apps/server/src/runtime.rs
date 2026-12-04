@@ -19,6 +19,7 @@ use kernel::oracle::Oracle;
 use kernel::{Kernel, SystemClock};
 use proto::MachineId;
 use proto::identity::{PairingTicket, PairingTicketSummary};
+use storage::StorageBundle;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
@@ -29,7 +30,7 @@ use crate::assembly::{
 use crate::config::DaemonConfig;
 use crate::error::{Result, ServerError};
 use crate::keystore::Keystore;
-use crate::layout::ServerLayout;
+use crate::layout::{InstanceLock, ServerLayout};
 
 /// Controls whether [`ServerDaemon::start`] mints a single-use open peer pairing ticket on startup.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -69,7 +70,9 @@ pub struct DaemonStartOptions {
 /// Active running headless O-Machine daemon handle.
 pub struct ServerDaemon {
     layout: ServerLayout,
+    _instance_lock: InstanceLock,
     keystore: Keystore,
+    storage: StorageBundle,
     addr: SocketAddr,
     machine_id: MachineId,
     shutdown_timeout: Duration,
@@ -83,13 +86,14 @@ pub struct ServerDaemon {
 }
 
 impl ServerDaemon {
-    /// Validates `opts.config` and [`ServerLayout`], binds TCP, loads/initializes `identity/`
-    /// [`Keystore`], assembles storage + oracle + kernel + gateway, runs recovery, and spawns
-    /// background service loops.
+    /// Validates `opts.config` and [`ServerLayout`], acquires the exclusive [`InstanceLock`],
+    /// binds TCP, loads/initializes `identity/` [`Keystore`], assembles storage + oracle + kernel
+    /// + gateway, runs recovery, and spawns background service loops.
     pub async fn start(opts: DaemonStartOptions) -> Result<Self> {
         opts.config.validate()?;
         let layout = ServerLayout::from_config(&opts.data_dir, &opts.config)?;
         layout.ensure_directories(opts.config.logging.file.enabled)?;
+        let instance_lock = InstanceLock::acquire(&layout.instance_lock_path())?;
 
         let bind_str = opts.config.server.bind.as_str();
         let listener = TcpListener::bind(bind_str).await.map_err(|err| {
@@ -103,8 +107,8 @@ impl ServerDaemon {
         let outcome = keystore.load_or_init(clock.now_ms(), advertised.clone())?;
 
         let (oracle_impl, preflight) = resolve_oracle(&opts.config, &layout, opts.oracle_override)?;
-        let storage = assemble_storage(&opts.config.storage, Arc::clone(&clock));
-        let deps = storage.into_kernel_deps(oracle_impl, Vec::new());
+        let storage = assemble_storage(&opts.config.storage, &layout, Arc::clone(&clock)).await?;
+        let deps = storage.clone().into_kernel_deps(oracle_impl, Vec::new());
         let kernel = Arc::new(Kernel::with_clock(
             opts.config.to_kernel_config(),
             clock,
@@ -142,7 +146,9 @@ impl ServerDaemon {
 
         Ok(Self {
             layout,
+            _instance_lock: instance_lock,
             keystore,
+            storage,
             addr,
             machine_id,
             shutdown_timeout,
@@ -241,6 +247,9 @@ impl ServerDaemon {
             && let Ok(Err(err)) = res
         {
             return Err(ServerError::Kernel(err));
+        }
+        if let Err(err) = self.storage.shutdown().await {
+            warn!(error = %err, "failed to flush/checkpoint storage during shutdown");
         }
         info!(machine_id = %self.machine_id, "o-machine-server shutdown complete");
         Ok(())

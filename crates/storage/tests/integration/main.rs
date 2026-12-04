@@ -4,10 +4,12 @@
 
 //! Storage backend conformance and kernel-composition integration test suite.
 
-#[cfg(feature = "in-memory")]
+#[cfg(any(feature = "in-memory", all(feature = "sqlite", feature = "fs")))]
 mod conformance;
 #[cfg(feature = "in-memory")]
 mod in_memory;
+#[cfg(all(feature = "sqlite", feature = "fs"))]
+mod sqlite_fs;
 
-#[cfg(feature = "in-memory")]
+#[cfg(any(feature = "in-memory", all(feature = "sqlite", feature = "fs")))]
 pub(crate) type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;

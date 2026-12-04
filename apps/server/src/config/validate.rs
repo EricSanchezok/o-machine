@@ -19,7 +19,7 @@ use oracle::{
 };
 use tracing_subscriber::EnvFilter;
 
-use crate::config::schema::{CONFIG_SCHEMA_VERSION, DaemonConfig};
+use crate::config::schema::{CONFIG_SCHEMA_VERSION, DaemonConfig, StorageSection};
 use crate::env::{expand_env_placeholder_with, process_var};
 use crate::error::{Result, ServerError};
 
@@ -33,6 +33,7 @@ impl DaemonConfig {
             )));
         }
         self.validate_server()?;
+        self.validate_storage()?;
         self.validate_workspace()?;
         self.validate_logging()?;
         self.validate_kernel()?;
@@ -89,6 +90,17 @@ impl DaemonConfig {
             return Err(ServerError::Validation(
                 "server.shutdown_timeout_secs must be >= 1".to_owned(),
             ));
+        }
+        Ok(())
+    }
+
+    fn validate_storage(&self) -> Result<()> {
+        if let StorageSection::SqliteFs { read_pool_size, .. } = self.storage
+            && (read_pool_size == 0 || read_pool_size > 64)
+        {
+            return Err(ServerError::Validation(format!(
+                "storage.read_pool_size ({read_pool_size}) must be within 1..=64"
+            )));
         }
         Ok(())
     }

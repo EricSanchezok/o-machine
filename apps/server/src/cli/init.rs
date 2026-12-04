@@ -75,7 +75,7 @@ pub struct InitArgs {
     /// Override TCP bind address written into starter `config.toml`.
     #[arg(long)]
     pub bind: Option<String>,
-    /// Override persistence backend written into `[storage]` (currently available: `in_memory`).
+    /// Override persistence backend written into `[storage]` (`sqlite_fs` or `in_memory`).
     #[arg(long)]
     pub storage: Option<String>,
     /// Override isolated cloud agent workspace path (relative to `<data-dir>` or absolute).
