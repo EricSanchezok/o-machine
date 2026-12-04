@@ -10,57 +10,17 @@ use std::io::{IsTerminal as _, stdin, stdout};
 use kernel::identity::RecoveryKey;
 use oracle::ProbeReport;
 use proto::identity::{IdentityLog, SignedIdentityProfile};
-use qrcode::{Color as QrColor, EcLevel, QrCode};
 
 use crate::assembly::PreflightReport;
+pub use crate::cli::qr::{render_adaptive_terminal_qr, render_terminal_qr};
 use crate::cli::theme::{
-    ColorMode, accent, muted, render_header, render_kv_table, success_badge, warning_badge,
+    ColorMode, accent, muted, render_header, render_kv_table, running_badge, success_badge,
+    warning_badge,
 };
 use crate::config::DaemonConfig;
-use crate::error::{Result, ServerError};
+use crate::env::detect_terminal_graphics;
 use crate::layout::ServerLayout;
 use crate::runtime::{BootstrapPairing, ServerDaemon};
-
-/// Encodes `payload` (e.g. a compact `om://p/...` URI) into a dense terminal Unicode QR code
-/// using `EcLevel::L` and a crisp 1-module light quiet zone (~39x20 cells for typical tickets).
-pub fn render_terminal_qr(payload: &str) -> Result<String> {
-    let code = QrCode::with_error_correction_level(payload.as_bytes(), EcLevel::L)
-        .map_err(|err| ServerError::InvalidArgument(format!("failed to encode QR code: {err}")))?;
-    Ok(render_half_block_qr(&code, 1))
-}
-
-fn render_half_block_qr(code: &QrCode, quiet: usize) -> String {
-    let width = code.width();
-    let colors = code.to_colors();
-    let total = width + quiet * 2;
-    let is_light = |r: usize, c: usize| -> bool {
-        if r < quiet || c < quiet || r >= quiet + width || c >= quiet + width {
-            true
-        } else {
-            colors[(r - quiet) * width + (c - quiet)] == QrColor::Light
-        }
-    };
-
-    let mut out = String::with_capacity((total + 1) * total.div_ceil(2) * 3);
-    for r in (0..total).step_by(2) {
-        if r > 0 {
-            out.push('\n');
-        }
-        let has_bottom = r + 1 < total;
-        for c in 0..total {
-            let top_light = is_light(r, c);
-            let bottom_light = has_bottom && is_light(r + 1, c);
-            let glyph = match (top_light, bottom_light) {
-                (true, true) => '█',
-                (true, false) => '▀',
-                (false, true) => '▄',
-                (false, false) => ' ',
-            };
-            out.push(glyph);
-        }
-    }
-    out
-}
 
 /// Returns `true` when both `stdin` and `stdout` are attached to an interactive terminal.
 #[must_use]
@@ -80,25 +40,40 @@ pub fn print_serve_dashboard(daemon: &ServerDaemon, config: &DaemonConfig) {
     } else {
         format!("stderr ({})", config.logging.format.as_str())
     };
+    let storage_label = if daemon.preflight().storage_volatile {
+        format!(
+            "{} (volatile · resets on restart)",
+            daemon.preflight().storage_backend
+        )
+    } else {
+        daemon.preflight().storage_backend.to_owned()
+    };
+    let providers_label = if daemon.preflight().route_aliases > 0 {
+        format!(
+            "{} active · {} routes · default: {}",
+            daemon.preflight().configured_providers,
+            daemon.preflight().route_aliases,
+            config.kernel.default_model
+        )
+    } else {
+        format!(
+            "{} active · default: {}",
+            daemon.preflight().configured_providers,
+            config.kernel.default_model
+        )
+    };
     let rows = vec![
         ("Endpoint", daemon.local_http_url()),
         ("MachineId", daemon.machine_id().to_string()),
-        ("Storage", daemon.preflight().storage_backend.to_owned()),
+        ("Storage", storage_label),
         (
             "Workspace",
             daemon.layout().workspace_dir().display().to_string(),
         ),
-        (
-            "Providers",
-            format!(
-                "{} active · {} route aliases",
-                daemon.preflight().configured_providers,
-                daemon.preflight().route_aliases
-            ),
-        ),
+        ("Providers", providers_label),
         ("Logging", log_target),
     ];
-    println!("{}", render_header("Headless Cloud Daemon", mode));
+    println!("{}", render_header("Ready", mode));
     println!("{}", render_kv_table(&rows, mode));
 }
 
@@ -183,13 +158,47 @@ pub fn print_recovery_key_banner(recovery_key: &RecoveryKey) {
     println!("  {}", accent(&recovery_key.to_recovery_string(), mode));
 }
 
-/// Prints a single-use bootstrap pairing URI alongside its terminal QR code.
+/// Prints a single-use bootstrap pairing QR code (native 1:1 inline PNG when supported, or
+/// compact Unicode half-blocks) alongside its copyable URI.
 pub fn print_bootstrap_pairing_banner(bootstrap: &BootstrapPairing) {
     let mode = ColorMode::detect();
-    println!("\n{}", accent("Bootstrap Admin Pairing (single-use)", mode));
-    println!("{} {}", muted("URI:", mode), bootstrap.uri);
-    if let Ok(qr) = render_terminal_qr(&bootstrap.uri) {
+    let ttl_label = format_ttl_short(
+        bootstrap
+            .summary
+            .expires_at
+            .saturating_sub(bootstrap.summary.created_at),
+    );
+    let graphics = detect_terminal_graphics(stdout().is_terminal());
+
+    println!(
+        "\n  {} {}",
+        accent("Pair first device", mode),
+        muted(&format!("(single-use · expires in {ttl_label})"), mode)
+    );
+    if let Ok(qr) = render_adaptive_terminal_qr(&bootstrap.uri, graphics, "  ") {
         println!("\n{qr}");
+    }
+    println!("\n  {}", muted(&bootstrap.uri, mode));
+}
+
+/// Prints the unambiguous closing status line confirming the autonomous engine is running.
+pub fn print_running_footer() {
+    let mode = ColorMode::detect();
+    println!(
+        "\n{}",
+        running_badge("Running", "Press Ctrl+C to stop", mode)
+    );
+}
+
+/// Prints actionable startup warnings for `serve`, omitting the routine volatile-storage note
+/// that is already displayed inline inside the dashboard `Storage` row.
+pub fn print_serve_warnings(report: &PreflightReport) {
+    let mode = ColorMode::detect();
+    for warning in &report.warnings {
+        if report.storage_volatile && warning.starts_with("storage backend '") {
+            continue;
+        }
+        eprintln!("{}", warning_badge(warning, mode));
     }
 }
 
@@ -198,6 +207,17 @@ pub fn print_preflight_warnings(report: &PreflightReport) {
     let mode = ColorMode::detect();
     for warning in &report.warnings {
         eprintln!("{}", warning_badge(warning, mode));
+    }
+}
+
+fn format_ttl_short(ttl_ms: i64) -> String {
+    let secs = ttl_ms.max(0) / 1000;
+    if secs >= 3600 && secs % 3600 == 0 {
+        format!("{}h", secs / 3600)
+    } else if secs >= 60 && secs % 60 == 0 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{secs}s")
     }
 }
 

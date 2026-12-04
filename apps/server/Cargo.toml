@@ -29,6 +29,7 @@ base64.workspace = true
 clap.workspace = true
 cliclack.workspace = true
 comfy-table.workspace = true
+flate2.workspace = true
 indicatif.workspace = true
 owo-colors.workspace = true
 qrcode.workspace = true

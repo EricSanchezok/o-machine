@@ -1428,6 +1428,7 @@ dependencies = [
  "clap",
  "cliclack",
  "comfy-table",
+ "flate2",
  "gateway",
  "indicatif",
  "kernel",

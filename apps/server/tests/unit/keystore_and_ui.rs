@@ -4,14 +4,19 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use flate2::read::ZlibDecoder;
 use o_machine_server::cli::init::{InitParams, execute_init};
-use o_machine_server::cli::ui::render_terminal_qr;
+use o_machine_server::cli::theme::{ColorMode, running_badge};
+use o_machine_server::cli::ui::{render_adaptive_terminal_qr, render_terminal_qr};
 use o_machine_server::{
     DaemonConfig, IDENTITY_PROFILE_FILE, Keystore, LogFormat, SecretEnvOverlay, ServerLayout,
-    StorageSection, WORKSPACE_DIR_NAME,
+    StorageSection, TerminalGraphics, WORKSPACE_DIR_NAME, detect_terminal_graphics_from,
 };
 use proto::MachineId;
 use proto::identity::{FieldPatch, IdentityProfilePatch, PAIRING_TICKET_VERSION, PairingTicket};
@@ -67,6 +72,75 @@ fn terminal_qr_renders_compact_unicode_matrix_for_compact_pairing_uri() -> TestR
         lines.len() <= 22,
         "expected compact QR height <= 22 lines, got {}",
         lines.len()
+    );
+
+    // Terminal graphics protocol detection honors emulators, multiplexers, non-TTY, and NO_COLOR.
+    assert_eq!(
+        detect_terminal_graphics_from(true, |k| (k == "TERM_PROGRAM").then(|| "iTerm.app".into())),
+        TerminalGraphics::ITerm2
+    );
+    assert_eq!(
+        detect_terminal_graphics_from(true, |k| (k == "TERM_PROGRAM").then(|| "ghostty".into())),
+        TerminalGraphics::Kitty
+    );
+    assert_eq!(
+        detect_terminal_graphics_from(true, |k| (k == "TERM").then(|| "xterm-kitty".into())),
+        TerminalGraphics::Kitty
+    );
+    assert_eq!(
+        detect_terminal_graphics_from(true, |k| match k {
+            "TERM_PROGRAM" => Some("iTerm.app".into()),
+            "TMUX" => Some("/tmp/tmux-1000/default,1,0".into()),
+            _ => None,
+        }),
+        TerminalGraphics::UnicodeFallback
+    );
+    assert_eq!(
+        detect_terminal_graphics_from(false, |k| (k == "TERM_PROGRAM").then(|| "iTerm.app".into())),
+        TerminalGraphics::UnicodeFallback
+    );
+    assert_eq!(
+        detect_terminal_graphics_from(true, |k| match k {
+            "TERM_PROGRAM" => Some("iTerm.app".into()),
+            "NO_COLOR" => Some("1".into()),
+            _ => None,
+        }),
+        TerminalGraphics::UnicodeFallback
+    );
+
+    // Adaptive renderer emits valid square PNG payloads for iTerm2 and Kitty protocols.
+    let iterm = render_adaptive_terminal_qr(&uri, TerminalGraphics::ITerm2, "  ")?;
+    assert!(iterm.starts_with("  \x1b]1337;File="));
+    assert!(iterm.contains("width=180px;height=180px;preserveAspectRatio=1;inline=1:"));
+    let b64_png = iterm
+        .split_once("inline=1:")
+        .and_then(|(_, rest)| rest.strip_suffix('\x07'))
+        .ok_or("missing iTerm2 inline PNG payload")?;
+    let png = BASE64_STANDARD.decode(b64_png)?;
+    assert_eq!(&png[0..8], b"\x89PNG\r\n\x1a\n");
+    assert_eq!(&png[12..16], b"IHDR");
+    let png_w = u32::from_be_bytes([png[16], png[17], png[18], png[19]]);
+    let png_h = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
+    assert_eq!(png_w, png_h, "inline QR PNG must be strictly 1:1 square");
+    assert!(png_w >= 200);
+    // Verify IDAT chunk zlib stream decompresses cleanly to exact (1 + width) * height scanlines.
+    assert_eq!(&png[37..41], b"IDAT");
+    let idat_len = usize::try_from(u32::from_be_bytes([png[33], png[34], png[35], png[36]]))?;
+    let mut decoder = ZlibDecoder::new(&png[41..41 + idat_len]);
+    let mut raw_pixels = Vec::new();
+    decoder.read_to_end(&mut raw_pixels)?;
+    assert_eq!(
+        raw_pixels.len(),
+        (usize::try_from(png_w)? + 1) * usize::try_from(png_h)?
+    );
+
+    let kitty = render_adaptive_terminal_qr(&uri, TerminalGraphics::Kitty, "  ")?;
+    assert!(kitty.starts_with("  \x1b_Ga=T,f=100,t=d,q=2,m="));
+    assert!(kitty.ends_with("\x1b\\"));
+
+    assert_eq!(
+        running_badge("Running", "Press Ctrl+C to stop", ColorMode::Plain),
+        "[running] Press Ctrl+C to stop"
     );
     Ok(())
 }

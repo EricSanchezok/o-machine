@@ -62,6 +62,24 @@ pub const NO_COLOR: &str = "NO_COLOR";
 
 const ENV_HOME: &str = "HOME";
 const ENV_USERPROFILE: &str = "USERPROFILE";
+const ENV_TERM: &str = "TERM";
+const ENV_TERM_PROGRAM: &str = "TERM_PROGRAM";
+const ENV_KITTY_WINDOW_ID: &str = "KITTY_WINDOW_ID";
+const ENV_GHOSTTY_RESOURCES_DIR: &str = "GHOSTTY_RESOURCES_DIR";
+const ENV_WEZTERM_EXECUTABLE: &str = "WEZTERM_EXECUTABLE";
+const ENV_TMUX: &str = "TMUX";
+const ENV_STY: &str = "STY";
+
+/// Supported inline terminal graphics protocol detected from standard terminal environment vars.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalGraphics {
+    /// iTerm2 / `WezTerm` inline image protocol (`OSC 1337`).
+    ITerm2,
+    /// Kitty / Ghostty graphics protocol (`APC G`).
+    Kitty,
+    /// Universal Unicode half-block fallback (plain SSH, tmux/screen, non-TTY, or `NO_COLOR`).
+    UnicodeFallback,
+}
 
 /// Static descriptor documenting one environment variable honored by `o-machine-server`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,6 +233,49 @@ pub fn process_var(name: &str) -> Option<String> {
 #[must_use]
 pub fn is_no_color_set() -> bool {
     std::env::var_os(NO_COLOR).is_some()
+}
+
+/// Detects inline terminal graphics capability for crisp 1:1 QR rendering.
+#[must_use]
+pub fn detect_terminal_graphics(is_tty: bool) -> TerminalGraphics {
+    detect_terminal_graphics_from(is_tty, |key| std::env::var(key).ok())
+}
+
+/// Pure testable variant of [`detect_terminal_graphics`] accepting an injectable env lookup.
+#[must_use]
+pub fn detect_terminal_graphics_from(
+    is_tty: bool,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> TerminalGraphics {
+    if !is_tty || lookup(NO_COLOR).is_some() {
+        return TerminalGraphics::UnicodeFallback;
+    }
+    // Terminal multiplexers strip or mangle raw inline image escape sequences unless
+    // passthrough is explicitly configured; prefer clean Unicode half-blocks inside them.
+    if lookup(ENV_TMUX).is_some() || lookup(ENV_STY).is_some() {
+        return TerminalGraphics::UnicodeFallback;
+    }
+
+    let term_program = lookup(ENV_TERM_PROGRAM)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let term = lookup(ENV_TERM).unwrap_or_default().to_ascii_lowercase();
+
+    if term_program == "iterm.app"
+        || term_program == "wezterm"
+        || lookup(ENV_WEZTERM_EXECUTABLE).is_some()
+    {
+        return TerminalGraphics::ITerm2;
+    }
+    if term_program == "ghostty"
+        || term == "xterm-ghostty"
+        || term == "xterm-kitty"
+        || lookup(ENV_GHOSTTY_RESOURCES_DIR).is_some()
+        || lookup(ENV_KITTY_WINDOW_ID).is_some()
+    {
+        return TerminalGraphics::Kitty;
+    }
+    TerminalGraphics::UnicodeFallback
 }
 
 /// Returns `true` when `RUST_LOG` is explicitly set in the process environment.

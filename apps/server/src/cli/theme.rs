@@ -74,6 +74,20 @@ pub fn muted(text: &str, mode: ColorMode) -> String {
     }
 }
 
+/// Styles an active autonomous-engine status footer line (e.g. `● Running · Press Ctrl+C to stop`).
+#[must_use]
+pub fn running_badge(status: &str, hint: &str, mode: ColorMode) -> String {
+    match mode {
+        ColorMode::Enabled => format!(
+            "{} {} {}",
+            "●".color(EMERALD).bold(),
+            status.bold(),
+            format!("· {hint}").color(SLATE_MUTED)
+        ),
+        ColorMode::Plain => format!("[{}] {hint}", status.to_ascii_lowercase()),
+    }
+}
+
 /// Styles a success status indicator line.
 #[must_use]
 pub fn success_badge(text: &str, mode: ColorMode) -> String {

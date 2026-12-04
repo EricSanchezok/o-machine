@@ -11,8 +11,8 @@ use std::path::PathBuf;
 use clap::Args;
 
 use crate::cli::ui::{
-    print_bootstrap_pairing_banner, print_preflight_warnings, print_recovery_key_banner,
-    print_serve_dashboard,
+    print_bootstrap_pairing_banner, print_recovery_key_banner, print_running_footer,
+    print_serve_dashboard, print_serve_warnings,
 };
 use crate::config::{CliConfigOverrides, DaemonConfig, LogFormat, StorageSection};
 use crate::env::{OMACHINE_CONFIG, OMACHINE_DATA_DIR, default_data_dir};
@@ -111,7 +111,7 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
     .await?;
 
     print_serve_dashboard(&daemon, &config);
-    print_preflight_warnings(daemon.preflight());
+    print_serve_warnings(daemon.preflight());
 
     if let Some(recovery_key) = daemon.take_generated_recovery_key() {
         print_recovery_key_banner(&recovery_key);
@@ -119,6 +119,7 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
     if let Some(bootstrap) = daemon.bootstrap_pairing() {
         print_bootstrap_pairing_banner(bootstrap);
     }
+    print_running_footer();
 
     daemon.wait_for_shutdown_signal().await
 }

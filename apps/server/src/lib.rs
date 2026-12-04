@@ -30,7 +30,8 @@ pub use config::{
 };
 pub use env::{
     ENV_SPECS, EnvSource, EnvVarSpec, EnvVarStatus, ProviderEnvStatus, SecretEnvOverlay,
-    custom_provider_env_var, upsert_secrets_env_atomic,
+    TerminalGraphics, custom_provider_env_var, detect_terminal_graphics,
+    detect_terminal_graphics_from, upsert_secrets_env_atomic,
 };
 pub use error::{Result, ServerError};
 pub use keystore::{
