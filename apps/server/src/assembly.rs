@@ -12,8 +12,9 @@ use oracle::{ModelCatalog, OracleConfig, OracleRouter};
 use storage::StorageBundle;
 
 use crate::config::{DaemonConfig, StorageSection};
-use crate::env::process_var;
+use crate::env::SecretEnvOverlay;
 use crate::error::Result;
+use crate::layout::ServerLayout;
 
 /// Startup diagnostic report produced during component assembly or `o-machine-server config validate`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,19 +47,31 @@ pub fn assemble_storage(section: &StorageSection, clock: Arc<dyn Clock>) -> Stor
     }
 }
 
-/// Builds the live [`OracleRouter`] from `config` and computes its [`PreflightReport`].
-pub fn assemble_oracle(config: &DaemonConfig) -> Result<AssembledOracle> {
+/// Builds the live [`OracleRouter`] from `config` and the host's single-track credential overlay
+/// (`Process Env > <data-dir>/secrets.env`), returning both router and [`PreflightReport`].
+pub fn assemble_oracle(config: &DaemonConfig, layout: &ServerLayout) -> Result<AssembledOracle> {
+    let secrets = SecretEnvOverlay::load(&layout.secrets_env_path())?;
+    assemble_oracle_with_overlay(config, &secrets)
+}
+
+/// Builds the live [`OracleRouter`] from `config` and an explicit [`SecretEnvOverlay`]
+/// (also used by onboarding connectivity probes before any files are written to disk).
+pub fn assemble_oracle_with_overlay(
+    config: &DaemonConfig,
+    secrets: &SecretEnvOverlay,
+) -> Result<AssembledOracle> {
     let catalog = ModelCatalog::builtin();
-    let oracle_cfg = config.to_oracle_config(&catalog)?;
+    let oracle_cfg = config.to_oracle_config_with_env(&catalog, |key| secrets.get(key))?;
     let preflight = build_preflight_report(config, &oracle_cfg);
     let router = Arc::new(OracleRouter::with_catalog(oracle_cfg, catalog)?);
     Ok(AssembledOracle { router, preflight })
 }
 
-/// Runs startup preflight diagnostics against `config` and the current process environment without
-/// opening sockets or touching disk.
-pub fn run_preflight(config: &DaemonConfig) -> Result<PreflightReport> {
-    run_preflight_with_env(config, process_var)
+/// Runs startup preflight diagnostics against `config` and the host's `Process Env > secrets.env`
+/// credential overlay without opening sockets or mutating disk.
+pub fn run_preflight(config: &DaemonConfig, layout: &ServerLayout) -> Result<PreflightReport> {
+    let secrets = SecretEnvOverlay::load(&layout.secrets_env_path())?;
+    run_preflight_with_env(config, |key| secrets.get(key))
 }
 
 /// Pure testable preflight helper accepting an injectable environment lookup closure.
@@ -95,10 +108,23 @@ fn build_preflight_report(config: &DaemonConfig, oracle_cfg: &OracleConfig) -> P
     if oracle_cfg.providers.is_empty() {
         warnings.push(
             "no LLM providers are currently configured; set provider API key env vars \
-             (e.g. OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY) or declare \
-             [oracle.providers] in config.toml"
+             (e.g. OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY), run `o-machine-server init`, \
+             or declare [oracle.providers] in config.toml"
                 .to_owned(),
         );
+    }
+    if let Some((provider_id, _)) = config.kernel.default_model.trim().split_once('/')
+        && !config
+            .oracle
+            .routes
+            .contains_key(config.kernel.default_model.trim())
+        && !oracle_cfg.providers.contains_key(provider_id)
+    {
+        warnings.push(format!(
+            "kernel.default_model '{}' references provider '{}' which is not currently configured \
+             (export its API key or add it to 0600 secrets.env)",
+            config.kernel.default_model, provider_id
+        ));
     }
     for (alias, targets) in &config.oracle.routes {
         for target in targets {

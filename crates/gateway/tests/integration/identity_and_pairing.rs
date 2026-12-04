@@ -27,7 +27,7 @@ async fn device_a_issues_qr_ticket_and_device_b_pairs_verifies_and_chats() -> Te
     let mut req = CreatePairingRequest::data_only(SourceId::new("mobile:iphone16")?);
     req.label = Some("Eric's iPhone 16".to_owned());
     let created = device_a.create_pairing_ticket(&req).await?;
-    assert!(created.uri.starts_with("om://pair?v=1&data="));
+    assert!(created.uri.starts_with(proto::identity::PAIRING_URI_PREFIX));
     assert_eq!(created.summary.source_id.as_str(), "mobile:iphone16");
 
     let active_list = device_a.list_pairing_tickets().await?;

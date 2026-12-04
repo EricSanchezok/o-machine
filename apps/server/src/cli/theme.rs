@@ -11,7 +11,7 @@ use comfy_table::presets::{NOTHING, UTF8_FULL_CONDENSED};
 use comfy_table::{Cell, Color, ColumnConstraint, ContentArrangement, Table};
 use owo_colors::{OwoColorize as _, Rgb};
 
-use crate::env::{EnvVarSpec, EnvVarStatus, is_no_color_set};
+use crate::env::{EnvVarSpec, EnvVarStatus, ProviderEnvStatus, is_no_color_set};
 
 const ACCENT_CYAN: Rgb = Rgb(56, 189, 248);
 const ACCENT_TEAL: Rgb = Rgb(45, 212, 191);
@@ -192,6 +192,58 @@ pub fn render_env_table(
         col.set_constraint(ColumnConstraint::ContentWidth);
     }
     if let Some(col) = table.column_mut(1) {
+        col.set_constraint(ColumnConstraint::ContentWidth);
+    }
+    table.to_string()
+}
+
+/// Renders active LLM provider credentials (values always redacted) with single-track provenance
+/// (`process` vs `secrets.env`) for `o-machine-server config env`.
+#[must_use]
+pub fn render_provider_env_table(entries: &[ProviderEnvStatus], mode: ColorMode) -> String {
+    let mut table = Table::new();
+    match mode {
+        ColorMode::Enabled => {
+            table
+                .set_content_arrangement(ContentArrangement::DynamicFullWidth)
+                .load_style(UTF8_FULL_CONDENSED.with_rounded_corners());
+            table.set_header(vec![
+                Cell::new("Provider").fg(Color::Rgb {
+                    r: 56,
+                    g: 189,
+                    b: 248,
+                }),
+                Cell::new("Variable").fg(Color::Rgb {
+                    r: 52,
+                    g: 211,
+                    b: 153,
+                }),
+                Cell::new("Status").fg(Color::Rgb {
+                    r: 148,
+                    g: 163,
+                    b: 184,
+                }),
+            ]);
+        }
+        ColorMode::Plain => {
+            table
+                .set_content_arrangement(ContentArrangement::Disabled)
+                .load_style(NOTHING);
+            table.set_header(vec!["Provider", "Variable", "Status"]);
+        }
+    }
+
+    for entry in entries {
+        table.add_row(vec![
+            Cell::new(format!("{} ({})", entry.provider_name, entry.provider_id)),
+            Cell::new(&entry.env_var),
+            Cell::new(format!("[SET · {}]", entry.source.as_str())),
+        ]);
+    }
+    if let Some(col) = table.column_mut(1) {
+        col.set_constraint(ColumnConstraint::ContentWidth);
+    }
+    if let Some(col) = table.column_mut(2) {
         col.set_constraint(ColumnConstraint::ContentWidth);
     }
     table.to_string()

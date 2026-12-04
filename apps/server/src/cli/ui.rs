@@ -8,9 +8,9 @@
 use std::io::{IsTerminal as _, stdin, stdout};
 
 use kernel::identity::RecoveryKey;
+use oracle::ProbeReport;
 use proto::identity::{IdentityLog, SignedIdentityProfile};
-use qrcode::QrCode;
-use qrcode::render::unicode;
+use qrcode::{Color as QrColor, EcLevel, QrCode};
 
 use crate::assembly::PreflightReport;
 use crate::cli::theme::{
@@ -21,16 +21,45 @@ use crate::error::{Result, ServerError};
 use crate::layout::ServerLayout;
 use crate::runtime::{BootstrapPairing, ServerDaemon};
 
-/// Encodes `payload` (e.g. an `om://pair?v=1&data=...` URI) into a compact terminal Unicode QR code.
+/// Encodes `payload` (e.g. a compact `om://p/...` URI) into a dense terminal Unicode QR code
+/// using `EcLevel::L` and a crisp 1-module light quiet zone (~39x20 cells for typical tickets).
 pub fn render_terminal_qr(payload: &str) -> Result<String> {
-    let code = QrCode::new(payload.as_bytes())
+    let code = QrCode::with_error_correction_level(payload.as_bytes(), EcLevel::L)
         .map_err(|err| ServerError::InvalidArgument(format!("failed to encode QR code: {err}")))?;
-    Ok(code
-        .render::<unicode::Dense1x2>()
-        .dark_color(unicode::Dense1x2::Light)
-        .light_color(unicode::Dense1x2::Dark)
-        .quiet_zone(true)
-        .build())
+    Ok(render_half_block_qr(&code, 1))
+}
+
+fn render_half_block_qr(code: &QrCode, quiet: usize) -> String {
+    let width = code.width();
+    let colors = code.to_colors();
+    let total = width + quiet * 2;
+    let is_light = |r: usize, c: usize| -> bool {
+        if r < quiet || c < quiet || r >= quiet + width || c >= quiet + width {
+            true
+        } else {
+            colors[(r - quiet) * width + (c - quiet)] == QrColor::Light
+        }
+    };
+
+    let mut out = String::with_capacity((total + 1) * total.div_ceil(2) * 3);
+    for r in (0..total).step_by(2) {
+        if r > 0 {
+            out.push('\n');
+        }
+        let has_bottom = r + 1 < total;
+        for c in 0..total {
+            let top_light = is_light(r, c);
+            let bottom_light = has_bottom && is_light(r + 1, c);
+            let glyph = match (top_light, bottom_light) {
+                (true, true) => '█',
+                (true, false) => '▀',
+                (false, true) => '▄',
+                (false, false) => ' ',
+            };
+            out.push(glyph);
+        }
+    }
+    out
 }
 
 /// Returns `true` when both `stdin` and `stdout` are attached to an interactive terminal.
@@ -170,4 +199,27 @@ pub fn print_preflight_warnings(report: &PreflightReport) {
     for warning in &report.warnings {
         eprintln!("{}", warning_badge(warning, mode));
     }
+}
+
+/// Prints the live connectivity verification card for `o-machine-server config probe`.
+pub fn print_probe_card(report: &ProbeReport) {
+    let mode = ColorMode::detect();
+    let mut rows = vec![
+        ("Provider", report.provider.clone()),
+        ("Model", report.model.clone()),
+        ("Latency", format!("{} ms", report.latency_ms)),
+    ];
+    if let Some(ttft) = report.ttft_ms {
+        rows.push(("TTFT", format!("{ttft} ms")));
+    }
+    rows.push((
+        "Reply",
+        if report.reply_preview.is_empty() {
+            "<authenticated; no visible text>".to_owned()
+        } else {
+            report.reply_preview.clone()
+        },
+    ));
+    println!("{}", success_badge("Model connectivity verified.", mode));
+    println!("{}", render_kv_table(&rows, mode));
 }

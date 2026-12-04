@@ -7,6 +7,7 @@
 pub mod config;
 pub mod identity;
 pub mod init;
+mod model_wizard;
 pub mod serve;
 pub mod theme;
 pub mod ui;
@@ -41,7 +42,7 @@ pub enum Command {
     Init(InitArgs),
     /// Run the headless O-Machine HTTP/WebSocket daemon until `SIGINT` or `SIGTERM`.
     Serve(ServeArgs),
-    /// Validate, inspect effective layered `config.toml`, or list environment variables (`validate`, `show`, `env`).
+    /// Validate, inspect effective layered `config.toml`, list env vars, or probe model connectivity (`validate`, `show`, `env`, `probe`).
     Config {
         /// Configuration action to execute.
         #[command(subcommand)]
@@ -67,11 +68,11 @@ pub async fn dispatch(cmd: Command) -> Result<()> {
         Command::Serve(args) => run_serve(args).await,
         Command::Init(args) => {
             init_cli_logging();
-            run_init(args)
+            run_init(args).await
         }
         Command::Config { command } => {
             init_cli_logging();
-            run_config(command)
+            run_config(command).await
         }
         Command::Identity { command } => {
             init_cli_logging();

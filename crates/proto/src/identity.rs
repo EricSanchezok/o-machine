@@ -13,11 +13,19 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::id::{MachineId, SourceId};
 
-/// Canonical URI prefix for QR-encodable single-use pairing tickets.
-pub const PAIRING_URI_PREFIX: &str = "om://pair?v=1&data=";
+/// Canonical compact URI prefix for QR-encodable single-use pairing tickets (`om://p/<base64url>`).
+pub const PAIRING_URI_PREFIX: &str = "om://p/";
 
 /// Current wire schema version for [`PairingTicket`].
 pub const PAIRING_TICKET_VERSION: u8 = 1;
+
+const MAX_EXPIRES_AT_MS: i64 = (1_i64 << 48) - 1;
+const COMPACT_CODE_PREFIX: &str = "om_pair_";
+const CODE_TAG_UTF8: u8 = 0x00;
+const CODE_TAG_OM_PAIR_RAW: u8 = 0x01;
+const SCHEME_TAG_RAW: u8 = 0x00;
+const SCHEME_TAG_HTTP: u8 = 0x01;
+const SCHEME_TAG_HTTPS: u8 = 0x02;
 
 /// Failure returned when encoding or parsing a [`PairingTicket`] URI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,8 +36,8 @@ pub enum PairingUriError {
     UnsupportedVersion(u8),
     /// `Base64URL` payload could not be decoded.
     InvalidEncoding(String),
-    /// JSON payload could not be serialized or deserialized.
-    InvalidJson(String),
+    /// Compact binary ticket frame could not be decoded cleanly.
+    InvalidBinary(&'static str),
     /// Decoded ticket failed structural validation.
     InvalidTicket(&'static str),
 }
@@ -40,7 +48,7 @@ impl fmt::Display for PairingUriError {
             Self::InvalidPrefix => write!(f, "pairing URI must start with '{PAIRING_URI_PREFIX}'"),
             Self::UnsupportedVersion(v) => write!(f, "unsupported pairing ticket version {v}"),
             Self::InvalidEncoding(msg) => write!(f, "invalid pairing URI encoding: {msg}"),
-            Self::InvalidJson(msg) => write!(f, "invalid pairing ticket JSON: {msg}"),
+            Self::InvalidBinary(msg) => write!(f, "invalid pairing ticket binary payload: {msg}"),
             Self::InvalidTicket(msg) => f.write_str(msg),
         }
     }
@@ -209,7 +217,7 @@ pub struct IdentitySnapshot {
     pub proof: Option<IdentityChallengeProof>,
 }
 
-/// Short-lived, single-use pairing ticket encoded into QR codes (`om://pair?v=1&data=...`).
+/// Short-lived, single-use pairing ticket encoded into compact QR URIs (`om://p/<base64url>`).
 ///
 /// Never embeds the issuing device's bearer token or server private key material.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -227,16 +235,26 @@ pub struct PairingTicket {
 }
 
 impl PairingTicket {
-    /// Serializes this ticket into a compact QR-friendly `om://pair?v=1&data=...` URI.
+    /// Serializes this ticket into a lossless, compact QR-friendly `om://p/<base64url>` URI.
     pub fn to_uri(&self) -> Result<String, PairingUriError> {
         self.validate()?;
-        let json = serde_json::to_vec(self)
-            .map_err(|err| PairingUriError::InvalidJson(err.to_string()))?;
-        let encoded = URL_SAFE_NO_PAD.encode(json);
+        let mut buf = Vec::with_capacity(96);
+        buf.push(self.version);
+        buf.extend_from_slice(&self.machine_id.to_sha256_bytes());
+
+        let expires_u64 = u64::try_from(self.expires_at).map_err(|_| {
+            PairingUriError::InvalidTicket("pairing expires_at must be non-negative")
+        })?;
+        buf.extend_from_slice(&expires_u64.to_be_bytes()[2..8]);
+
+        encode_compact_code(&self.code, &mut buf)?;
+        encode_compact_endpoints(&self.endpoints, &mut buf)?;
+
+        let encoded = URL_SAFE_NO_PAD.encode(buf);
         Ok(format!("{PAIRING_URI_PREFIX}{encoded}"))
     }
 
-    /// Parses and validates a `om://pair?v=1&data=...` pairing URI.
+    /// Parses and validates a compact `om://p/<base64url>` pairing URI.
     pub fn from_uri(uri: &str) -> Result<Self, PairingUriError> {
         let trimmed = uri.trim();
         let Some(encoded) = trimmed.strip_prefix(PAIRING_URI_PREFIX) else {
@@ -245,8 +263,39 @@ impl PairingTicket {
         let bytes = URL_SAFE_NO_PAD
             .decode(encoded.trim())
             .map_err(|err| PairingUriError::InvalidEncoding(err.to_string()))?;
-        let ticket: Self = serde_json::from_slice(&bytes)
-            .map_err(|err| PairingUriError::InvalidJson(err.to_string()))?;
+
+        let mut cursor = 0_usize;
+        let version = read_u8(&bytes, &mut cursor)?;
+        if version != PAIRING_TICKET_VERSION {
+            return Err(PairingUriError::UnsupportedVersion(version));
+        }
+
+        let digest_slice = read_slice(&bytes, &mut cursor, 32)?;
+        let mut digest = [0_u8; 32];
+        digest.copy_from_slice(digest_slice);
+        let machine_id = MachineId::from_sha256_bytes(&digest);
+
+        let exp_slice = read_slice(&bytes, &mut cursor, 6)?;
+        let mut exp_bytes = [0_u8; 8];
+        exp_bytes[2..8].copy_from_slice(exp_slice);
+        let expires_at = i64::try_from(u64::from_be_bytes(exp_bytes))
+            .map_err(|_| PairingUriError::InvalidBinary("expires_at overflow"))?;
+
+        let code = decode_compact_code(&bytes, &mut cursor)?;
+        let endpoints = decode_compact_endpoints(&bytes, &mut cursor)?;
+        if cursor != bytes.len() {
+            return Err(PairingUriError::InvalidBinary(
+                "unexpected trailing bytes in pairing ticket",
+            ));
+        }
+
+        let ticket = Self {
+            version,
+            machine_id,
+            endpoints,
+            code,
+            expires_at,
+        };
         ticket.validate()?;
         Ok(ticket)
     }
@@ -265,8 +314,141 @@ impl PairingTicket {
                 "pairing ticket must contain at least one endpoint",
             ));
         }
+        if self.endpoints.len() > usize::from(u8::MAX) {
+            return Err(PairingUriError::InvalidTicket(
+                "pairing ticket cannot encode more than 255 endpoints",
+            ));
+        }
+        if !(0..=MAX_EXPIRES_AT_MS).contains(&self.expires_at) {
+            return Err(PairingUriError::InvalidTicket(
+                "pairing ticket 'expires_at' must be within valid 48-bit epoch millisecond range",
+            ));
+        }
         Ok(())
     }
+}
+
+fn encode_compact_code(code: &str, buf: &mut Vec<u8>) -> Result<(), PairingUriError> {
+    if let Some(tail) = code.strip_prefix(COMPACT_CODE_PREFIX)
+        && let Ok(raw) = URL_SAFE_NO_PAD.decode(tail)
+        && let Ok(len) = u8::try_from(raw.len())
+        && !raw.is_empty()
+        && URL_SAFE_NO_PAD.encode(&raw) == tail
+    {
+        buf.push(CODE_TAG_OM_PAIR_RAW);
+        buf.push(len);
+        buf.extend_from_slice(&raw);
+        return Ok(());
+    }
+    let raw = code.as_bytes();
+    let len = u16::try_from(raw.len())
+        .map_err(|_| PairingUriError::InvalidTicket("pairing code exceeds 65535 bytes"))?;
+    buf.push(CODE_TAG_UTF8);
+    buf.extend_from_slice(&len.to_be_bytes());
+    buf.extend_from_slice(raw);
+    Ok(())
+}
+
+fn decode_compact_code(bytes: &[u8], cursor: &mut usize) -> Result<String, PairingUriError> {
+    let tag = read_u8(bytes, cursor)?;
+    match tag {
+        CODE_TAG_OM_PAIR_RAW => {
+            let len = usize::from(read_u8(bytes, cursor)?);
+            let raw = read_slice(bytes, cursor, len)?;
+            Ok(format!(
+                "{COMPACT_CODE_PREFIX}{}",
+                URL_SAFE_NO_PAD.encode(raw)
+            ))
+        }
+        CODE_TAG_UTF8 => {
+            let len_bytes = read_slice(bytes, cursor, 2)?;
+            let len = usize::from(u16::from_be_bytes([len_bytes[0], len_bytes[1]]));
+            let raw = read_slice(bytes, cursor, len)?;
+            let s = std::str::from_utf8(raw)
+                .map_err(|_| PairingUriError::InvalidBinary("pairing code is not valid UTF-8"))?;
+            Ok(s.to_owned())
+        }
+        _ => Err(PairingUriError::InvalidBinary("unknown pairing code tag")),
+    }
+}
+
+fn encode_compact_endpoints(
+    endpoints: &[String],
+    buf: &mut Vec<u8>,
+) -> Result<(), PairingUriError> {
+    let count = u8::try_from(endpoints.len())
+        .map_err(|_| PairingUriError::InvalidTicket("too many endpoints"))?;
+    buf.push(count);
+    for ep in endpoints {
+        let (tag, rest) = if let Some(rest) = ep.strip_prefix("http://") {
+            (SCHEME_TAG_HTTP, rest)
+        } else if let Some(rest) = ep.strip_prefix("https://") {
+            (SCHEME_TAG_HTTPS, rest)
+        } else {
+            (SCHEME_TAG_RAW, ep.as_str())
+        };
+        let len = u8::try_from(rest.len()).map_err(|_| {
+            PairingUriError::InvalidTicket("pairing endpoint URL exceeds 255 bytes")
+        })?;
+        buf.push(tag);
+        buf.push(len);
+        buf.extend_from_slice(rest.as_bytes());
+    }
+    Ok(())
+}
+
+fn decode_compact_endpoints(
+    bytes: &[u8],
+    cursor: &mut usize,
+) -> Result<Vec<String>, PairingUriError> {
+    let count = usize::from(read_u8(bytes, cursor)?);
+    let mut endpoints = Vec::with_capacity(count);
+    for _ in 0..count {
+        let tag = read_u8(bytes, cursor)?;
+        let len = usize::from(read_u8(bytes, cursor)?);
+        let raw = read_slice(bytes, cursor, len)?;
+        let rest = std::str::from_utf8(raw)
+            .map_err(|_| PairingUriError::InvalidBinary("pairing endpoint is not valid UTF-8"))?;
+        let full = match tag {
+            SCHEME_TAG_HTTP => format!("http://{rest}"),
+            SCHEME_TAG_HTTPS => format!("https://{rest}"),
+            SCHEME_TAG_RAW => rest.to_owned(),
+            _ => {
+                return Err(PairingUriError::InvalidBinary(
+                    "unknown pairing endpoint scheme tag",
+                ));
+            }
+        };
+        endpoints.push(full);
+    }
+    Ok(endpoints)
+}
+
+fn read_u8(bytes: &[u8], cursor: &mut usize) -> Result<u8, PairingUriError> {
+    let byte = *bytes.get(*cursor).ok_or(PairingUriError::InvalidBinary(
+        "unexpected end of pairing payload",
+    ))?;
+    *cursor += 1;
+    Ok(byte)
+}
+
+fn read_slice<'a>(
+    bytes: &'a [u8],
+    cursor: &mut usize,
+    len: usize,
+) -> Result<&'a [u8], PairingUriError> {
+    let end = cursor
+        .checked_add(len)
+        .ok_or(PairingUriError::InvalidBinary(
+            "pairing payload length overflow",
+        ))?;
+    let slice = bytes
+        .get(*cursor..end)
+        .ok_or(PairingUriError::InvalidBinary(
+            "unexpected end of pairing payload",
+        ))?;
+    *cursor = end;
+    Ok(slice)
 }
 
 impl fmt::Debug for PairingTicket {

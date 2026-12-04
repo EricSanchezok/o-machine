@@ -55,6 +55,15 @@ pub struct CatalogProvider {
     pub models: BTreeMap<String, CatalogModel>,
 }
 
+impl CatalogProvider {
+    /// Returns the canonical primary API key environment variable name for this provider, if any.
+    #[inline]
+    #[must_use]
+    pub fn primary_env_var(&self) -> Option<&str> {
+        self.env.first().map(String::as_str)
+    }
+}
+
 /// Outcome of an `ETag`-aware [`ModelCatalog::fetch_models_dev`] refresh request.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CatalogFetchOutcome {

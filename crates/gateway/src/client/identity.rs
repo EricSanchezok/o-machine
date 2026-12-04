@@ -94,7 +94,7 @@ pub struct CreatedPairingTicket {
     pub summary: PairingTicketSummary,
     /// Structured single-use pairing ticket.
     pub ticket: PairingTicket,
-    /// Compact `om://pair?v=1&data=...` URI ready to encode into a QR code.
+    /// Compact `om://p/<base64url>` URI ready to encode into a QR code.
     pub uri: String,
 }
 
@@ -135,7 +135,7 @@ impl fmt::Debug for PairedClient {
 }
 
 impl OMachineClient {
-    /// Parses a `om://pair?v=1&data=...` QR URI, redeems it directly against the server, offline-verifies
+    /// Parses a compact `om://p/<base64url>` QR URI, redeems it directly against the server, offline-verifies
     /// the KERI `IdentityLog` and live challenge proof against `ticket.machine_id`, and returns a
     /// ready-to-use [`PairedClient`].
     pub async fn pair_from_uri(uri: &str, device_label: Option<String>) -> Result<PairedClient> {

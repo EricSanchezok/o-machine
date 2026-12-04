@@ -1,0 +1,97 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Integration tests for [`OracleRouter::probe_model`] covering live success, auth failures,
+//! hard timeout cancellation, and input validation.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use kernel::{KernelError, OracleErrorKind};
+use oracle::{OracleConfig, OracleRouter, ProviderConfig, WireProtocol};
+use tokio::sync::Notify;
+
+use crate::TestResult;
+use crate::mock_server::{MockResponse, MockServer, StreamPiece};
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn probe_model_verifies_live_stream_classifies_auth_and_enforces_timeout() -> TestResult {
+    let gate = Arc::new(Notify::new());
+    let server = MockServer::start(vec![
+        MockResponse::sse(&[
+            "data: {\"choices\":[{\"delta\":{\"content\":\"OK.\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        ]),
+        MockResponse::json(
+            401,
+            r#"{"error":{"message":"invalid api key"}}"#,
+            Vec::new(),
+        ),
+        MockResponse::sse_pieces(vec![StreamPiece::Wait {
+            started: None,
+            release: Arc::clone(&gate),
+        }]),
+    ])
+    .await?;
+
+    let mut cfg = OracleConfig::default();
+    cfg.providers.insert(
+        "demo".to_owned(),
+        ProviderConfig::new(
+            WireProtocol::OpenAiChat,
+            server.url(),
+            Some("sk-demo".into()),
+        ),
+    );
+    let router = OracleRouter::new(cfg)?;
+
+    // 1. Live streaming success.
+    let report = router
+        .probe_model("demo/test-model", Duration::from_secs(5))
+        .await?;
+    assert_eq!(report.provider, "demo");
+    assert_eq!(report.model, "test-model");
+    assert_eq!(report.reply_preview, "OK.");
+
+    // 2. HTTP 401 classified cleanly as AuthFailed error.
+    let auth_err = router
+        .probe_model("demo/test-model", Duration::from_secs(5))
+        .await
+        .err()
+        .ok_or("expected AuthFailed error")?;
+    assert!(matches!(
+        auth_err,
+        KernelError::Oracle {
+            kind: OracleErrorKind::AuthFailed,
+            ..
+        }
+    ));
+
+    // 3. Hanging stream cancels cleanly at timeout ceiling.
+    let timeout_err = router
+        .probe_model("demo/test-model", Duration::from_millis(120))
+        .await
+        .err()
+        .ok_or("expected timeout error")?;
+    gate.notify_waiters();
+    assert!(matches!(
+        timeout_err,
+        KernelError::Oracle {
+            kind: OracleErrorKind::Timeout,
+            ..
+        }
+    ));
+    assert!(timeout_err.to_string().contains("timed out"));
+
+    // 4. Input guards reject empty model & zero timeout.
+    assert!(matches!(
+        router.probe_model("  ", Duration::from_secs(1)).await,
+        Err(KernelError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        router.probe_model("demo/test-model", Duration::ZERO).await,
+        Err(KernelError::InvalidArgument(_))
+    ));
+    Ok(())
+}

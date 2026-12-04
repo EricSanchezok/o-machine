@@ -6,9 +6,10 @@
 //! (`flags` / `OMACHINE_*` env / `config.toml`) and the interactive streaming setup wizard
 //! (`cli::wizard`).
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use clap::Args;
+use clap::{Args, ValueEnum};
 use kernel::SystemClock;
 use kernel::identity::RecoveryKey;
 use proto::MachineId;
@@ -19,7 +20,7 @@ use crate::cli::wizard::run_interactive_init;
 use crate::config::{DaemonConfig, LogFormat, StorageSection};
 use crate::env::{
     OMACHINE_CONFIG, OMACHINE_DATA_DIR, apply_env_overrides_from, apply_process_env_overrides,
-    default_data_dir,
+    default_data_dir, upsert_secrets_env_atomic,
 };
 use crate::error::{Result, ServerError};
 use crate::keystore::Keystore;
@@ -33,6 +34,28 @@ pub enum OnboardingMode {
     NonInteractive,
     /// Interactive `cliclack` streaming wizard populating [`InitParams`] before calling [`execute_init`].
     Interactive,
+}
+
+/// Interactive onboarding depth selected during `o-machine-server init`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum InitFlow {
+    /// Guided 3-step setup: Inference first + optional display name, smart defaults for everything else.
+    #[default]
+    Quickstart,
+    /// Full step-by-step setup: directories, model/provider, identity, network, and logging.
+    Custom,
+}
+
+impl InitFlow {
+    /// Canonical human-readable flow label rendered in summary tables.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Quickstart => "quickstart",
+            Self::Custom => "custom",
+        }
+    }
 }
 
 /// CLI arguments for `o-machine-server init`.
@@ -79,11 +102,14 @@ pub struct InitArgs {
     #[arg(long = "endpoint")]
     pub endpoints: Vec<String>,
     /// Run strictly non-interactively using flags, env vars, and defaults (suitable for Docker/systemd/CI).
-    #[arg(long, conflicts_with = "interactive")]
+    #[arg(long, conflicts_with_all = ["interactive", "flow"])]
     pub non_interactive: bool,
     /// Launch the interactive streaming SSH onboarding wizard.
     #[arg(long, conflicts_with = "non_interactive")]
     pub interactive: bool,
+    /// Interactive onboarding depth (`quickstart` or `custom`; implies interactive mode).
+    #[arg(long, value_enum, conflicts_with = "non_interactive")]
+    pub flow: Option<InitFlow>,
     /// Overwrite an existing identity keystore and starter `config.toml` if present.
     #[arg(long)]
     pub force: bool,
@@ -121,6 +147,8 @@ pub struct InitParams {
     pub display_name: Option<String>,
     /// Initial handle/alias in `identity/identity_profile.json`.
     pub handle: Option<String>,
+    /// Optional static API key entries atomically persisted to `0600 <data-dir>/secrets.env`.
+    pub secret_entries: BTreeMap<String, String>,
     /// Overwrite existing keystore and `config.toml` when `true`.
     pub force: bool,
 }
@@ -136,6 +164,10 @@ pub struct InitResult {
     pub config_path: PathBuf,
     /// `true` if `config.toml` was written/overwritten, `false` if preserved untouched.
     pub config_written: bool,
+    /// Path to `<data-dir>/secrets.env` (`0600`).
+    pub secrets_path: PathBuf,
+    /// `true` if `secrets.env` was created or updated, `false` if untouched.
+    pub secrets_written: bool,
     /// One-time offline cold [`RecoveryKey`] (never persisted to server disk).
     pub recovery_key: RecoveryKey,
 }
@@ -198,23 +230,27 @@ pub fn execute_init(params: InitParams, now_ms: i64) -> Result<InitResult> {
     let config_written = params
         .config
         .write_starter_atomic(&params.config_path, params.force)?;
+    let secrets_path = layout.secrets_env_path();
+    let secrets_written = upsert_secrets_env_atomic(&secrets_path, &params.secret_entries)?;
     Ok(InitResult {
         machine_id: loaded.log.machine_id,
         layout,
         config_path: params.config_path,
         config_written,
+        secrets_path,
+        secrets_written,
         recovery_key,
     })
 }
 
-pub(super) fn run_init(args: InitArgs) -> Result<()> {
+pub(super) async fn run_init(args: InitArgs) -> Result<()> {
     let mut base_config = DaemonConfig::default();
     apply_process_env_overrides(&mut base_config)?;
     apply_init_args_overrides(&mut base_config, &args)?;
 
     let explicit = if args.non_interactive {
         Some(OnboardingMode::NonInteractive)
-    } else if args.interactive {
+    } else if args.interactive || args.flow.is_some() {
         Some(OnboardingMode::Interactive)
     } else {
         None
@@ -225,7 +261,7 @@ pub(super) fn run_init(args: InitArgs) -> Result<()> {
         is_interactive_tty(),
     )?;
     if mode == OnboardingMode::Interactive {
-        return run_interactive_init(&args, base_config);
+        return run_interactive_init(&args, base_config).await;
     }
 
     let config_path = args
@@ -238,6 +274,7 @@ pub(super) fn run_init(args: InitArgs) -> Result<()> {
         config: base_config,
         display_name: args.name,
         handle: args.handle,
+        secret_entries: BTreeMap::new(),
         force: args.force,
     };
 

@@ -13,3 +13,4 @@ mod config;
 mod keystore_and_ui;
 mod layout;
 mod logging_and_cli;
+mod secrets_and_probe;

@@ -20,13 +20,16 @@ pub const STORAGE_DIR_NAME: &str = "data";
 pub const LOGS_DIR_NAME: &str = "logs";
 /// Default subdirectory holding the sandboxed cloud agent workspace.
 pub const WORKSPACE_DIR_NAME: &str = "workspace";
+/// Optional `0600` dotenv file holding operator/wizard-persisted static provider API keys.
+pub const SECRETS_ENV_FILE_NAME: &str = "secrets.env";
 
 /// Partitioned filesystem layout rooted at a server's `data_dir` (default `~/.o-machine`).
 ///
 /// ```text
 /// <root_dir>/               (0700)
-/// ├── config.toml           Operator-owned configuration
-/// ├── identity/             (0700) Cryptographic root (0600 signing.key, log, profile)
+/// ├── config.toml           Operator-owned non-secret configuration
+/// ├── secrets.env           (0600) Optional static provider API keys (Process Env > secrets.env)
+/// ├── identity/             (0700) Pure KERI cryptographic root (0600 signing.key, log, profile)
 /// ├── data/                 (0700) Persistence backend storage root
 /// ├── logs/                 (0700) Optional rolling daemon logs
 /// └── workspace/            (0700) Sandboxed cloud agent working root
@@ -92,6 +95,12 @@ impl ServerLayout {
     #[must_use]
     pub fn default_config_path(&self) -> PathBuf {
         self.root.join(CONFIG_FILE_NAME)
+    }
+
+    /// Path to the optional `0600` static credential dotenv file (`<root_dir>/secrets.env`).
+    #[must_use]
+    pub fn secrets_env_path(&self) -> PathBuf {
+        self.root.join(SECRETS_ENV_FILE_NAME)
     }
 
     /// High-sensitivity identity directory (`<root_dir>/identity`).

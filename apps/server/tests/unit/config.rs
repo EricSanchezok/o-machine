@@ -323,6 +323,7 @@ fn init_inherits_omachine_env_and_registry_redacts_sensitive_vars() -> TestResul
         endpoints: Vec::new(),
         non_interactive: true,
         interactive: false,
+        flow: None,
         force: false,
     };
     assert!(!args.has_explicit_automation_flags());

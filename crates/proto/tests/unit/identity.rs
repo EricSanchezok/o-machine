@@ -19,6 +19,7 @@ fn machine_id_derives_52_char_lowercase_base32_and_validates_strictly() -> TestR
     let id = MachineId::from_sha256_bytes(&digest);
     assert!(id.as_str().starts_with(MACHINE_ID_PREFIX));
     assert_eq!(id.as_str().len(), MACHINE_ID_PREFIX.len() + 52);
+    assert_eq!(id.to_sha256_bytes(), digest);
 
     // Valid round-trip via `MachineId::new` and serde.
     let parsed = MachineId::new(id.as_str())?;
@@ -27,7 +28,7 @@ fn machine_id_derives_52_char_lowercase_base32_and_validates_strictly() -> TestR
     let back: MachineId = serde_json::from_value(json_val)?;
     assert_eq!(back, id);
 
-    // Reject empty, wrong prefix, wrong length, uppercase, or non-base32 digits ('0', '1', '8', '9').
+    // Reject empty, wrong prefix, wrong length, uppercase, non-base32 digits, or non-canonical padding.
     assert_eq!(MachineId::new("   "), Err(IdError::Empty));
     assert!(matches!(
         MachineId::new("om2_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
@@ -43,6 +44,11 @@ fn machine_id_derives_52_char_lowercase_base32_and_validates_strictly() -> TestR
     ));
     assert!(matches!(
         MachineId::new("om1_0189aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        Err(IdError::InvalidFormat(_))
+    ));
+    // 52nd char 'b' has non-zero low 4 bits (padding bits must be zero).
+    assert!(matches!(
+        MachineId::new("om1_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab"),
         Err(IdError::InvalidFormat(_))
     ));
     Ok(())
@@ -81,17 +87,38 @@ fn pairing_ticket_uri_round_trips_and_redacts_secrets_in_debug() -> TestResult {
     assert!(!debug_redeem.contains("secret-redeem-code"));
     assert!(debug_redeem.contains("[REDACTED]"));
 
-    // Invalid prefix & unsupported version fail cleanly.
+    // Invalid prefix, corrupted binary frames, and unsupported version fail cleanly.
     assert_eq!(
         PairingTicket::from_uri("https://example.com"),
         Err(PairingUriError::InvalidPrefix)
     );
-    let mut bad_ver = ticket;
+    assert!(matches!(
+        PairingTicket::from_uri("om://p/AQ"),
+        Err(PairingUriError::InvalidBinary(_))
+    ));
+    let mut bad_ver = ticket.clone();
     bad_ver.version = 99;
     assert_eq!(
         bad_ver.to_uri(),
         Err(PairingUriError::UnsupportedVersion(99))
     );
+
+    // Standard 128-bit `om_pair_` single-endpoint ticket must stay compact (QR Version 5 <= 106 chars).
+    let compact_ticket = PairingTicket {
+        version: PAIRING_TICKET_VERSION,
+        machine_id,
+        endpoints: vec!["http://127.0.0.1:8080".to_owned()],
+        code: "om_pair_AQIDBAUGBwgJCgsMDQ4PEA".to_owned(),
+        expires_at: 1_796_351_234_567,
+    };
+    let compact_uri = compact_ticket.to_uri()?;
+    assert!(compact_uri.starts_with(PAIRING_URI_PREFIX));
+    assert!(
+        compact_uri.len() <= 106,
+        "expected compact QR Version 5 URI <= 106 chars, got {} chars: {compact_uri}",
+        compact_uri.len()
+    );
+    assert_eq!(PairingTicket::from_uri(&compact_uri)?, compact_ticket);
     Ok(())
 }
 

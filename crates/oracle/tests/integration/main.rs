@@ -10,6 +10,7 @@ mod gemini;
 mod mock_server;
 mod openai_chat;
 mod openai_responses;
+mod probe;
 mod router;
 
 pub(crate) type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;

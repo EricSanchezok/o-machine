@@ -5,7 +5,10 @@
 //! Full closed-loop lifecycle tests against the real `o-machine-server` runtime (`ServerDaemon`),
 //! `0600` `Keystore`, automatic bootstrap pairing policy, and offline KERI pre-rotation.
 
+use std::collections::BTreeMap;
 use std::fs;
+use std::io::{Read as _, Write as _};
+use std::net::TcpListener as StdTcpListener;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,11 +19,15 @@ use kernel::oracle::{FinishReason, InferDelta, InferOutcome, InferRequest, Model
 use kernel::store::BlobStore;
 use kernel::telemetry::Usage;
 use kernel::{CancelToken, SystemClock};
+use o_machine_server::cli::config::{ConfigCommand, ConfigProbeArgs};
+use o_machine_server::cli::init::{InitParams, execute_init};
 use o_machine_server::cli::ui::render_terminal_qr;
+use o_machine_server::cli::{Command, dispatch};
 use o_machine_server::{
-    BootstrapPairingPolicy, DaemonConfig, DaemonStartOptions, Keystore, SIGNING_KEY_FILE,
-    ServerDaemon, ServerLayout,
+    BootstrapPairingPolicy, DaemonConfig, DaemonStartOptions, Keystore, ProviderEntry,
+    SIGNING_KEY_FILE, ServerDaemon, ServerLayout, custom_provider_env_var,
 };
+use oracle::WireProtocol;
 use proto::SourceId;
 use proto::event::{AssistantTurn, Part};
 use proto::identity::{FieldPatch, IdentityProfilePatch};
@@ -250,5 +257,83 @@ async fn server_closed_loop_bootstrap_device_a_to_b_profile_update_and_offline_r
     );
 
     restarted.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn config_probe_resolves_0600_secrets_env_and_verifies_mock_upstream() -> TestResult {
+    let listener = StdTcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+
+    let mock_handle = std::thread::spawn(move || -> Result<String, std::io::Error> {
+        let (mut stream, _) = listener.accept()?;
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
+        let mut buf = [0_u8; 4096];
+        let n = stream.read(&mut buf)?;
+        let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(resp.as_bytes())?;
+        stream.flush()?;
+        Ok(req_text)
+    });
+
+    let tmp = TempDir::new("probe")?;
+    let layout = ServerLayout::new(&tmp.0);
+    let env_var = custom_provider_env_var("localmock");
+    let mut cfg = DaemonConfig::default();
+    "localmock/test-v1".clone_into(&mut cfg.kernel.default_model);
+    cfg.oracle.discover_from_env = false;
+    cfg.oracle.providers.insert(
+        "localmock".to_owned(),
+        ProviderEntry {
+            protocol: WireProtocol::OpenAiChat,
+            base_url: format!("http://{addr}/v1"),
+            api_key: Some(format!("${{{env_var}}}")),
+            headers: BTreeMap::new(),
+        },
+    );
+
+    let init = execute_init(
+        InitParams {
+            data_dir: tmp.0.clone(),
+            config_path: layout.default_config_path(),
+            config: cfg,
+            display_name: None,
+            handle: None,
+            secret_entries: BTreeMap::from([(env_var, "sk-probe-secret-777".to_owned())]),
+            force: false,
+        },
+        SystemClock::new().now_ms(),
+    )?;
+    assert!(init.secrets_written);
+    assert!(!fs::read_to_string(&init.config_path)?.contains("sk-probe-secret-777"));
+
+    dispatch(Command::Config {
+        command: ConfigCommand::Probe(ConfigProbeArgs {
+            data_dir: tmp.0.clone(),
+            config: None,
+            model: None,
+            timeout_secs: 5,
+        }),
+    })
+    .await?;
+
+    let captured_req = mock_handle
+        .join()
+        .map_err(|_| "mock HTTP server thread panicked")??;
+    assert!(
+        captured_req
+            .to_ascii_lowercase()
+            .contains("authorization: bearer sk-probe-secret-777"),
+        "upstream probe request did not carry secrets.env bearer token: {captured_req}"
+    );
     Ok(())
 }

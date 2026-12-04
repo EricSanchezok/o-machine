@@ -50,7 +50,7 @@ pub struct BootstrapPairing {
     pub summary: PairingTicketSummary,
     /// Structured single-use pairing ticket.
     pub ticket: PairingTicket,
-    /// Compact `om://pair?v=1&data=...` URI ready for terminal QR rendering or copy-paste.
+    /// Compact `om://p/<base64url>` URI ready for terminal QR rendering or copy-paste.
     pub uri: String,
 }
 
@@ -102,7 +102,7 @@ impl ServerDaemon {
         let keystore = Keystore::from_layout(&layout);
         let outcome = keystore.load_or_init(clock.now_ms(), advertised.clone())?;
 
-        let (oracle_impl, preflight) = resolve_oracle(&opts.config, opts.oracle_override)?;
+        let (oracle_impl, preflight) = resolve_oracle(&opts.config, &layout, opts.oracle_override)?;
         let storage = assemble_storage(&opts.config.storage, Arc::clone(&clock));
         let deps = storage.into_kernel_deps(oracle_impl, Vec::new());
         let kernel = Arc::new(Kernel::with_clock(
@@ -270,12 +270,13 @@ fn resolve_advertised_endpoints(config: &DaemonConfig, addr: SocketAddr) -> Vec<
 
 fn resolve_oracle(
     config: &DaemonConfig,
+    layout: &ServerLayout,
     override_impl: Option<Arc<dyn Oracle>>,
 ) -> Result<(Arc<dyn Oracle>, PreflightReport)> {
     if let Some(custom) = override_impl {
         Ok((custom, preflight_for_custom_oracle(config)))
     } else {
-        let assembled = assemble_oracle(config)?;
+        let assembled = assemble_oracle(config, layout)?;
         Ok((assembled.router, assembled.preflight))
     }
 }

@@ -9,6 +9,7 @@ pub mod catalog;
 pub mod config;
 pub mod error;
 pub mod media;
+pub mod probe;
 mod protocol;
 pub mod router;
 pub mod sse;
@@ -21,4 +22,5 @@ pub use config::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_MAX_INLINE_BLOB_BYTES, DEFAULT_REQUEST_TIMEOUT, ModelOverride,
     ModelPricing, OracleConfig, ProviderConfig, RouteConfig, RouteTarget, WireProtocol,
 };
+pub use probe::{DEFAULT_PROBE_TIMEOUT, ProbeReport};
 pub use router::OracleRouter;

@@ -19,7 +19,8 @@ pub mod logging;
 pub mod runtime;
 
 pub use assembly::{
-    AssembledOracle, PreflightReport, assemble_oracle, assemble_storage, run_preflight,
+    AssembledOracle, PreflightReport, assemble_oracle, assemble_oracle_with_overlay,
+    assemble_storage, run_preflight,
 };
 pub use config::{
     CONFIG_FILE_NAME, CONFIG_SCHEMA_VERSION, CliConfigOverrides, DEFAULT_BIND,
@@ -27,14 +28,18 @@ pub use config::{
     KernelSection, LogFormat, LogRotation, LoggingSection, OracleSection, ProviderEntry,
     RouteEntry, ServerSection, StorageSection, WorkspaceSection,
 };
-pub use env::{ENV_SPECS, EnvVarSpec, EnvVarStatus};
+pub use env::{
+    ENV_SPECS, EnvSource, EnvVarSpec, EnvVarStatus, ProviderEnvStatus, SecretEnvOverlay,
+    custom_provider_env_var, upsert_secrets_env_atomic,
+};
 pub use error::{Result, ServerError};
 pub use keystore::{
     IDENTITY_LOG_FILE, IDENTITY_PROFILE_FILE, Keystore, KeystoreLoadOutcome, LoadedIdentity,
     RotatedKeystore, SIGNING_KEY_FILE,
 };
 pub use layout::{
-    IDENTITY_DIR_NAME, LOGS_DIR_NAME, STORAGE_DIR_NAME, ServerLayout, WORKSPACE_DIR_NAME,
+    IDENTITY_DIR_NAME, LOGS_DIR_NAME, SECRETS_ENV_FILE_NAME, STORAGE_DIR_NAME, ServerLayout,
+    WORKSPACE_DIR_NAME,
 };
 pub use logging::{LogGuard, init_cli_logging, init_daemon_logging};
 pub use runtime::{BootstrapPairing, BootstrapPairingPolicy, DaemonStartOptions, ServerDaemon};

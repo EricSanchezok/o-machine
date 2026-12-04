@@ -2,6 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,10 +10,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use o_machine_server::cli::init::{InitParams, execute_init};
 use o_machine_server::cli::ui::render_terminal_qr;
 use o_machine_server::{
-    DaemonConfig, IDENTITY_PROFILE_FILE, Keystore, LogFormat, ServerLayout, StorageSection,
-    WORKSPACE_DIR_NAME,
+    DaemonConfig, IDENTITY_PROFILE_FILE, Keystore, LogFormat, SecretEnvOverlay, ServerLayout,
+    StorageSection, WORKSPACE_DIR_NAME,
 };
-use proto::identity::{FieldPatch, IdentityProfilePatch};
+use proto::MachineId;
+use proto::identity::{FieldPatch, IdentityProfilePatch, PAIRING_TICKET_VERSION, PairingTicket};
 
 use crate::TestResult;
 
@@ -39,10 +41,33 @@ impl Drop for TempDir {
 }
 
 #[test]
-fn terminal_qr_renders_non_empty_unicode_matrix() -> TestResult {
-    let qr = render_terminal_qr("om://pair?v=1&data=example-payload")?;
-    assert!(!qr.trim().is_empty());
-    assert!(qr.lines().count() >= 10);
+fn terminal_qr_renders_compact_unicode_matrix_for_compact_pairing_uri() -> TestResult {
+    let ticket = PairingTicket {
+        version: PAIRING_TICKET_VERSION,
+        machine_id: MachineId::from_sha256_bytes(&[0x33_u8; 32]),
+        endpoints: vec!["http://127.0.0.1:8080".to_owned()],
+        code: "om_pair_AQIDBAUGBwgJCgsMDQ4PEA".to_owned(),
+        expires_at: 1_796_351_234_567,
+    };
+    let uri = ticket.to_uri()?;
+    let qr = render_terminal_qr(&uri)?;
+    let lines: Vec<&str> = qr.lines().collect();
+    assert!(!lines.is_empty());
+    let max_cols = lines
+        .iter()
+        .map(|line| line.chars().count())
+        .max()
+        .unwrap_or(0);
+    // Version 5 (37x37) + 1-module quiet zone => 39 cols x 20 rows (compact like lark-cli).
+    assert!(
+        max_cols <= 43,
+        "expected compact QR width <= 43 cols, got {max_cols}"
+    );
+    assert!(
+        lines.len() <= 22,
+        "expected compact QR height <= 22 lines, got {}",
+        lines.len()
+    );
     Ok(())
 }
 
@@ -113,11 +138,14 @@ fn execute_init_creates_partitioned_layout_and_starter_config() -> TestResult {
             config: cfg,
             display_name: Some("Eric's Core".to_owned()),
             handle: Some("eric.dev".to_owned()),
+            secret_entries: BTreeMap::new(),
             force: false,
         },
         1_700_000_000_000,
     )?;
     assert!(init.config_written);
+    assert!(!init.secrets_written);
+    assert!(!init.secrets_path.exists());
     assert!(init.layout.identity_dir().is_dir());
     assert!(init.layout.storage_dir().is_dir());
     assert!(init.layout.logs_dir().is_dir());
@@ -144,5 +172,37 @@ fn execute_init_creates_partitioned_layout_and_starter_config() -> TestResult {
     assert_eq!(log.machine_id, init.machine_id);
     assert_eq!(profile.profile.display_name.as_deref(), Some("Eric's Core"));
     assert_eq!(profile.profile.handle.as_deref(), Some("eric.dev"));
+
+    // Re-init with staged secret_entries writes 0600 secrets.env without leaking plaintext into config.toml.
+    let tmp_sec = TempDir::new("init-secrets");
+    let cfg_path_sec = ServerLayout::new(&tmp_sec.0).default_config_path();
+    let mut sec_cfg = DaemonConfig::default();
+    "openai/gpt-5.2".clone_into(&mut sec_cfg.kernel.default_model);
+    let init_sec = execute_init(
+        InitParams {
+            data_dir: tmp_sec.0.clone(),
+            config_path: cfg_path_sec.clone(),
+            config: sec_cfg,
+            display_name: None,
+            handle: None,
+            secret_entries: BTreeMap::from([(
+                "OPENAI_API_KEY".to_owned(),
+                "sk-test-123".to_owned(),
+            )]),
+            force: false,
+        },
+        1_700_000_000_000,
+    )?;
+    assert!(init_sec.secrets_written);
+    assert!(init_sec.secrets_path.is_file());
+    assert!(!fs::read_to_string(&cfg_path_sec)?.contains("sk-test-123"));
+    let loaded_overlay = SecretEnvOverlay::load(&init_sec.secrets_path)?;
+    assert_eq!(
+        loaded_overlay.lookup_with_source_using("OPENAI_API_KEY", |_| None),
+        Some((
+            "sk-test-123".to_owned(),
+            o_machine_server::EnvSource::SecretsFile
+        ))
+    );
     Ok(())
 }

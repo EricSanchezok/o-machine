@@ -4,7 +4,12 @@
 
 //! Streaming interactive SSH onboarding wizard for `o-machine-server init` built with
 //! `cliclack`, `indicatif`, `owo-colors`, and `comfy-table`.
+//!
+//! Supports two depths following an "Inference First" onboarding flow:
+//! - [`InitFlow::Quickstart`]: Model/credentials + optional display name (3-4 steps, smart defaults).
+//! - [`InitFlow::Custom`]: Full step-by-step control over directories, model, identity, network, and logging.
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -12,38 +17,33 @@ use std::time::Duration;
 use gateway::protocol::normalize_endpoint_url;
 use indicatif::{ProgressBar, ProgressStyle};
 use kernel::SystemClock;
-use oracle::{ModelCatalog, discover_providers_from_process_env};
 
-use crate::cli::init::{InitArgs, InitParams, execute_init};
+use crate::cli::init::{InitArgs, InitFlow, InitParams, execute_init};
+use crate::cli::model_wizard::{ModelWizardOutcome, run_model_wizard};
 use crate::cli::theme::{ColorMode, accent, render_header, render_kv_table};
-use crate::config::{DaemonConfig, LogFormat, StorageSection};
+use crate::config::{DaemonConfig, LogFormat};
+use crate::env::SecretEnvOverlay;
 use crate::error::{Result, ServerError};
 use crate::keystore::Keystore;
 use crate::layout::ServerLayout;
 
-/// Launches the interactive streaming setup wizard seeded with `base_config` (`Default < env < CLI`)
+/// Launches the interactive streaming setup wizard seeded with `config` (`Default < env < CLI`)
 /// and feeds collected answers into [`execute_init`].
-pub(super) fn run_interactive_init(args: &InitArgs, mut config: DaemonConfig) -> Result<()> {
+pub(super) async fn run_interactive_init(args: &InitArgs, mut config: DaemonConfig) -> Result<()> {
     let mode = ColorMode::detect();
     println!();
     cliclack::intro(render_header("Interactive Setup", mode))?;
-    cliclack::note(
-        "Partitioned Host Layout",
-        "Keys live in identity/ (0600), runtime data in data/, logs in logs/, and agent files in workspace/.\n\
-         Your operator config.toml is never overwritten by the running daemon.",
-    )?;
 
-    let (data_dir, workspace_dir) = prompt_directories(&args.data_dir, &config)?;
-    config.workspace.dir = workspace_dir;
-    config.storage = prompt_storage()?;
-    let (display_name, handle) = prompt_identity(args)?;
-    let (bind, endpoints) = prompt_network(&config)?;
-    config.server.bind = bind;
-    config.server.advertised_endpoints = endpoints;
-    let (log_format, log_file_enabled, default_model) = prompt_logging_and_model(&config)?;
-    config.logging.format = log_format;
-    config.logging.file.enabled = log_file_enabled;
-    config.kernel.default_model = default_model;
+    let flow = resolve_flow(args.flow)?;
+    let (data_dir, display_name, handle, model_outcome) = match flow {
+        InitFlow::Quickstart => run_quickstart_prompts(args, &mut config, mode).await?,
+        InitFlow::Custom => run_custom_prompts(args, &mut config, mode).await?,
+    };
+
+    if let Some((provider_id, entry)) = model_outcome.custom_provider {
+        config.oracle.providers.insert(provider_id, entry);
+    }
+    config.kernel.default_model = model_outcome.default_model;
 
     let config_path = args
         .config
@@ -52,10 +52,13 @@ pub(super) fn run_interactive_init(args: &InitArgs, mut config: DaemonConfig) ->
     let force = prompt_overwrite_if_needed(&data_dir, args.force)?;
 
     let preview = build_review_table(
+        flow,
         &data_dir,
         &config,
         display_name.as_deref(),
         handle.as_deref(),
+        &model_outcome.secret_entries,
+        model_outcome.probe_verified,
         mode,
     );
     cliclack::note("Configuration Summary", preview)?;
@@ -74,42 +77,89 @@ pub(super) fn run_interactive_init(args: &InitArgs, mut config: DaemonConfig) ->
         config,
         display_name,
         handle,
+        secret_entries: model_outcome.secret_entries,
         force,
     };
 
     let result = run_provision_with_spinner(params)?;
+    render_post_provision_summary(&result, mode)?;
+    Ok(())
+}
 
-    cliclack::log::success(format!(
-        "Generated cryptographic MachineId: {}",
-        accent(result.machine_id.as_ref(), mode)
-    ))?;
-    cliclack::log::info(format!(
-        "Config: {} ({})",
-        result.config_path.display(),
-        if result.config_written {
-            "written"
-        } else {
-            "preserved"
-        }
-    ))?;
+fn resolve_flow(explicit: Option<InitFlow>) -> Result<InitFlow> {
+    if let Some(flow) = explicit {
+        return Ok(flow);
+    }
+    Ok(cliclack::select("Setup mode")
+        .initial_value(InitFlow::Quickstart)
+        .item(
+            InitFlow::Quickstart,
+            "QuickStart (Recommended)",
+            "Pick model & optional name; smart defaults for directories, network & logging",
+        )
+        .item(
+            InitFlow::Custom,
+            "Custom",
+            "Configure every setting (directories, identity, bind address, endpoints, logging)",
+        )
+        .interact()?)
+}
 
-    cliclack::note(
-        "CRITICAL · Offline Recovery Key (shown ONCE, never saved to disk)",
-        format!(
-            "Store this key in a password manager. It lets you rotate signing.key without losing your MachineId:\n\n  {}",
-            accent(&result.recovery_key.to_recovery_string(), mode)
-        ),
-    )?;
+async fn run_quickstart_prompts(
+    args: &InitArgs,
+    config: &mut DaemonConfig,
+    mode: ColorMode,
+) -> Result<(PathBuf, Option<String>, Option<String>, ModelWizardOutcome)> {
+    let data_dir = args.data_dir.clone();
+    let secrets = SecretEnvOverlay::load(&ServerLayout::new(&data_dir).secrets_env_path())?;
+    let model_outcome = run_model_wizard(config, &secrets, mode).await?;
 
-    let _saved = cliclack::confirm("I have safely recorded my offline Recovery Key")
-        .initial_value(true)
+    let name_raw: String = cliclack::input("Machine display name (optional; Enter to skip)")
+        .placeholder("Eric's O-Machine")
+        .default_input(args.name.as_deref().unwrap_or(""))
+        .required(false)
         .interact()?;
 
-    cliclack::outro(format!(
-        "All set! Launch your server with:\n  o-machine-server serve --data-dir {}",
-        data_dir.display()
+    Ok((
+        data_dir,
+        trim_optional(&name_raw),
+        args.handle.clone(),
+        model_outcome,
+    ))
+}
+
+async fn run_custom_prompts(
+    args: &InitArgs,
+    config: &mut DaemonConfig,
+    mode: ColorMode,
+) -> Result<(PathBuf, Option<String>, Option<String>, ModelWizardOutcome)> {
+    cliclack::note(
+        "Partitioned Host Layout",
+        "Keys live in identity/ (0600), static API keys in secrets.env (0600), data in data/, logs in logs/, and agent files in workspace/.\n\
+         Your operator config.toml is never overwritten by the running daemon.",
+    )?;
+
+    let (data_dir, workspace_dir) = prompt_directories(&args.data_dir, config)?;
+    config.workspace.dir = workspace_dir;
+
+    let secrets = SecretEnvOverlay::load(&ServerLayout::new(&data_dir).secrets_env_path())?;
+    let model_outcome = run_model_wizard(config, &secrets, mode).await?;
+
+    cliclack::log::info(format!(
+        "Storage backend: {} (identity, config.toml & secrets.env persist on disk; sqlite+fs coming next)",
+        config.storage.backend_name()
     ))?;
-    Ok(())
+
+    let (display_name, handle) = prompt_identity(args)?;
+    let (bind, endpoints) = prompt_network(config)?;
+    config.server.bind = bind;
+    config.server.advertised_endpoints = endpoints;
+
+    let (log_format, log_file_enabled) = prompt_logging(config)?;
+    config.logging.format = log_format;
+    config.logging.file.enabled = log_file_enabled;
+
+    Ok((data_dir, display_name, handle, model_outcome))
 }
 
 fn prompt_directories(default_root_path: &Path, base: &DaemonConfig) -> Result<(PathBuf, PathBuf)> {
@@ -141,17 +191,6 @@ fn prompt_directories(default_root_path: &Path, base: &DaemonConfig) -> Result<(
         })
         .interact()?;
     Ok((data_dir, PathBuf::from(ws_raw.trim())))
-}
-
-fn prompt_storage() -> Result<StorageSection> {
-    let selected = cliclack::select("Select persistence backend")
-        .item(
-            StorageSection::InMemory {}.backend_name(),
-            "In-Memory (development / volatile)",
-            "Identity & config persist on disk; runtime events/tokens reset on restart (sqlite+fs coming next)",
-        )
-        .interact()?;
-    StorageSection::from_backend_name(selected).map_err(ServerError::InvalidArgument)
 }
 
 fn prompt_identity(args: &InitArgs) -> Result<(Option<String>, Option<String>)> {
@@ -194,7 +233,7 @@ fn prompt_network(base: &DaemonConfig) -> Result<(String, Vec<String>)> {
     Ok((bind.trim().to_owned(), endpoints))
 }
 
-fn prompt_logging_and_model(base: &DaemonConfig) -> Result<(LogFormat, bool, String)> {
+fn prompt_logging(base: &DaemonConfig) -> Result<(LogFormat, bool)> {
     let log_format = cliclack::select("Diagnostic log format (stderr)")
         .initial_value(base.logging.format)
         .item(
@@ -218,37 +257,7 @@ fn prompt_logging_and_model(base: &DaemonConfig) -> Result<(LogFormat, bool, Str
         cliclack::confirm("Enable non-blocking daily rolling log files in logs/ (max 14 files)?")
             .initial_value(base.logging.file.enabled)
             .interact()?;
-
-    let detected = discover_providers_from_process_env(&ModelCatalog::builtin());
-    if detected.is_empty() {
-        cliclack::log::warning(
-            "No LLM API keys detected in current environment (export OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY or edit [oracle] later).",
-        )?;
-    } else {
-        let mut names: Vec<&str> = detected.keys().map(String::as_str).collect();
-        names.sort_unstable();
-        cliclack::log::info(format!(
-            "Detected {} LLM provider(s) from environment: {}",
-            names.len(),
-            names.join(", ")
-        ))?;
-    }
-
-    let default_model: String = cliclack::input("Default model alias or provider/model ID")
-        .default_input(&base.kernel.default_model)
-        .validate(|raw: &String| {
-            if raw.trim().is_empty() {
-                Err("Default model cannot be empty")
-            } else {
-                Ok(())
-            }
-        })
-        .interact()?;
-    Ok((
-        log_format,
-        log_file_enabled,
-        default_model.trim().to_owned(),
-    ))
+    Ok((log_format, log_file_enabled))
 }
 
 fn prompt_overwrite_if_needed(data_dir: &Path, force_flag: bool) -> Result<bool> {
@@ -276,7 +285,7 @@ fn run_provision_with_spinner(params: InitParams) -> Result<crate::cli::init::In
         .tick_strings(&["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏", "✓"]);
     spinner.set_style(style);
     spinner.enable_steady_tick(Duration::from_millis(80));
-    spinner.set_message("Creating 0700 layout, 0600 Ed25519 identity, and atomic config.toml...");
+    spinner.set_message("Creating 0700 layout, 0600 Ed25519 identity, and atomic config...");
 
     let res = execute_init(params, SystemClock::new().now_ms());
     match &res {
@@ -286,14 +295,75 @@ fn run_provision_with_spinner(params: InitParams) -> Result<crate::cli::init::In
     res
 }
 
+fn render_post_provision_summary(
+    result: &crate::cli::init::InitResult,
+    mode: ColorMode,
+) -> Result<()> {
+    cliclack::log::success(format!(
+        "Generated cryptographic MachineId: {}",
+        accent(result.machine_id.as_ref(), mode)
+    ))?;
+    cliclack::log::info(format!(
+        "Config: {} ({})",
+        result.config_path.display(),
+        if result.config_written {
+            "written"
+        } else {
+            "preserved"
+        }
+    ))?;
+    if result.secrets_written {
+        cliclack::log::info(format!(
+            "Secrets: {} (0600 updated)",
+            result.secrets_path.display()
+        ))?;
+    }
+
+    cliclack::note(
+        "CRITICAL · Offline Recovery Key (shown ONCE, never saved to disk)",
+        format!(
+            "Store this key in a password manager. It lets you rotate signing.key without losing your MachineId:\n\n  {}",
+            accent(&result.recovery_key.to_recovery_string(), mode)
+        ),
+    )?;
+
+    let _saved = cliclack::confirm("I have safely recorded my offline Recovery Key")
+        .initial_value(true)
+        .interact()?;
+
+    cliclack::outro(format!(
+        "All set! Launch your server with:\n  o-machine-server serve --data-dir {}",
+        result.layout.root_dir().display()
+    ))?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_review_table(
+    flow: InitFlow,
     data_dir: &Path,
     cfg: &DaemonConfig,
     display_name: Option<&str>,
     handle: Option<&str>,
+    secret_entries: &BTreeMap<String, String>,
+    probe_verified: bool,
     mode: ColorMode,
 ) -> String {
+    let model_label = if probe_verified {
+        format!("{} (✓ verified)", cfg.kernel.default_model)
+    } else {
+        cfg.kernel.default_model.clone()
+    };
+    let credentials_label = if secret_entries.is_empty() {
+        "Process env / existing secrets.env".to_owned()
+    } else {
+        let keys: Vec<&str> = secret_entries.keys().map(String::as_str).collect();
+        format!("Write {} to 0600 secrets.env", keys.join(", "))
+    };
     let rows = vec![
+        ("Setup Mode", flow.as_str().to_owned()),
+        ("Default Model", model_label),
+        ("Credentials", credentials_label),
         ("Home Dir", data_dir.display().to_string()),
         ("Workspace", cfg.workspace.dir.display().to_string()),
         ("Storage", cfg.storage.backend_name().to_owned()),
@@ -320,7 +390,6 @@ fn build_review_table(
                 }
             ),
         ),
-        ("Default Model", cfg.kernel.default_model.clone()),
     ];
     render_kv_table(&rows, mode)
 }

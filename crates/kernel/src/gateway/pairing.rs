@@ -101,7 +101,7 @@ impl PairingStore {
         }
 
         let ticket_id = generate_random_secret("pair_", 12);
-        let code = generate_random_secret("om_pair_", 32);
+        let code = generate_random_secret("om_pair_", 16);
         let digest = sha256_digest(code.as_bytes());
         let ttl_ms = i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX);
         let expires_at = now_ms.saturating_add(ttl_ms);

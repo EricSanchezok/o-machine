@@ -173,6 +173,43 @@ pub const MACHINE_ID_BODY_LEN: usize = 52;
 
 const BASE32_LOWER: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
 
+fn decode_base32_256(body: &str) -> Result<[u8; 32], IdError> {
+    let bytes = body.as_bytes();
+    if bytes.len() != MACHINE_ID_BODY_LEN {
+        return Err(IdError::InvalidFormat(
+            "machine_id body must be exactly 52 lowercase RFC 4648 base32 characters [a-z2-7]",
+        ));
+    }
+    let mut out = [0_u8; 32];
+    let mut out_idx = 0_usize;
+    let mut buffer: u32 = 0;
+    let mut bits: u8 = 0;
+    for &ch in bytes {
+        let val = match ch {
+            b'a'..=b'z' => ch - b'a',
+            b'2'..=b'7' => 26 + (ch - b'2'),
+            _ => {
+                return Err(IdError::InvalidFormat(
+                    "machine_id body must be exactly 52 lowercase RFC 4648 base32 characters [a-z2-7]",
+                ));
+            }
+        };
+        buffer = (buffer << 5) | u32::from(val);
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out[out_idx] = u8::try_from((buffer >> bits) & 0xff).unwrap_or(0);
+            out_idx += 1;
+        }
+    }
+    if out_idx != 32 || (buffer & 0x0f) != 0 {
+        return Err(IdError::InvalidFormat(
+            "machine_id body has non-canonical RFC 4648 base32 trailing padding bits",
+        ));
+    }
+    Ok(out)
+}
+
 fn validate_machine_id(raw: &str) -> Result<(), IdError> {
     if raw.trim().is_empty() {
         return Err(IdError::Empty);
@@ -182,15 +219,7 @@ fn validate_machine_id(raw: &str) -> Result<(), IdError> {
             "machine_id must start with 'om1_' followed by 52 lowercase base32 characters",
         ));
     };
-    if body.len() != MACHINE_ID_BODY_LEN
-        || !body
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || matches!(b, b'2'..=b'7'))
-    {
-        return Err(IdError::InvalidFormat(
-            "machine_id body must be exactly 52 lowercase RFC 4648 base32 characters [a-z2-7]",
-        ));
-    }
+    let _ = decode_base32_256(body)?;
     Ok(())
 }
 
@@ -232,6 +261,17 @@ impl MachineId {
             out.push(char::from(BASE32_LOWER[idx]));
         }
         Self(Arc::from(out))
+    }
+
+    /// Decodes this validated [`MachineId`] back into its canonical 32-byte SHA-256 inception digest.
+    ///
+    /// Exact inverse of [`MachineId::from_sha256_bytes`].
+    #[must_use]
+    pub fn to_sha256_bytes(&self) -> [u8; 32] {
+        self.0
+            .strip_prefix(MACHINE_ID_PREFIX)
+            .and_then(|body| decode_base32_256(body).ok())
+            .unwrap_or([0_u8; 32])
     }
 
     /// Returns the underlying string slice.
