@@ -70,9 +70,14 @@ Install or run the companion CLI `om-workspace` (discovered automatically by `om
 
 ```sh
 om workspace status
-om workspace procs --all
+om workspace procs
+om workspace procs --bot <bot-id>
 om workspace kill <proc-id>
+om workspace kill --bot <bot-id>
+om workspace kill --all
 ```
+
+Every spawned process records the unforgeable calling `Actor` (`Foreground` or `Bot { id, name }`). Background processes survive when a `Bot` finishes a turn (`BotStatus::Idle`) and are automatically reaped when a `Bot` is permanently archived via `close` (`BotStatus::Closed`; disable with `--reap-on-bot-close=false`).
 
 ## Non-Blocking Defaults
 
