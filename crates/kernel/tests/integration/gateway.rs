@@ -873,94 +873,74 @@ async fn control_namespace_routes_enforces_reserved_and_drops_cleanly() -> TestR
     use kernel::gateway::{ControlNamespace, is_valid_control_namespace};
 
     let h = TestHarness::new();
+    let gw = h.kernel.gateway();
     let ctrl_token = "tok_ctrl_ns_secret";
     let data_only_token = "tok_data_only_secret";
-    h.kernel
-        .gateway()
-        .put_token(
-            "tok_ctrl_ns",
-            ctrl_token,
-            TokenPolicy::full(SourceId::new("cli:ctrl")?),
-        )
-        .await?;
-    h.kernel
-        .gateway()
-        .put_token(
-            "tok_data_only",
-            data_only_token,
-            TokenPolicy::data_only(SourceId::new("cli:data")?),
-        )
-        .await?;
+    gw.put_token(
+        "tok_ctrl_ns",
+        ctrl_token,
+        TokenPolicy::full(SourceId::new("cli:ctrl")?),
+    )
+    .await?;
+    gw.put_token(
+        "tok_data_only",
+        data_only_token,
+        TokenPolicy::data_only(SourceId::new("cli:data")?),
+    )
+    .await?;
 
     for bad in [
-        "bot", "token", "config", "status", "identity", "pair", "", "BadCap", "a.b",
+        "bot", "token", "config", "status", "identity", "pair", "ext", "", "BadCap", "a.b",
     ] {
         assert!(!is_valid_control_namespace(bad), "'{bad}' must be rejected");
         let handler = Arc::new(EchoControlNamespace {
             registry: Arc::clone(h.kernel.capabilities()),
         });
-        assert!(
-            h.kernel
-                .gateway()
-                .register_control_namespace(bad, handler)
-                .is_err()
-        );
+        assert!(gw.register_control_namespace(bad, handler).is_err());
     }
 
     let ext = Arc::new(EchoControlNamespace {
         registry: Arc::clone(h.kernel.capabilities()),
     });
     let ext_weak = Arc::downgrade(&ext);
-    let gw_weak = Arc::downgrade(h.kernel.gateway());
+    let gw_weak = Arc::downgrade(gw);
     let caps_weak = Arc::downgrade(h.kernel.capabilities());
     let ext_dyn: Arc<dyn ControlNamespace> = ext;
-    h.kernel
-        .gateway()
-        .register_control_namespace("ext", Arc::clone(&ext_dyn))?;
+    gw.register_control_namespace("custom_ext", Arc::clone(&ext_dyn))?;
     assert!(
-        h.kernel
-            .gateway()
-            .register_control_namespace("ext", ext_dyn)
+        gw.register_control_namespace("custom_ext", ext_dyn)
             .is_err()
     );
 
-    let unauth = h
-        .kernel
-        .gateway()
-        .handle_control(data_only_token, ctrl_req("ext.ping", json!({})))
+    let unauth = gw
+        .handle_control(data_only_token, ctrl_req("custom_ext.ping", json!({})))
         .await;
     assert!(!unauth.ok && unauth.payload["code"] == "unauthorized");
 
-    let resp = h
-        .kernel
-        .gateway()
+    let resp = gw
         .handle_control(
             ctrl_token,
-            ctrl_req("ext.auth.begin", json!({ "server": "notion" })),
+            ctrl_req("custom_ext.auth.begin", json!({ "server": "notion" })),
         )
         .await;
     assert!(resp.ok, "unexpected failure: {}", resp.payload);
     assert_eq!(resp.payload["action"], "auth.begin");
     assert_eq!(resp.payload["echo"]["server"], "notion");
 
-    let bad_action = h
-        .kernel
-        .gateway()
-        .handle_control(ctrl_token, ctrl_req("ext.nope", json!({})))
+    let bad_action = gw
+        .handle_control(ctrl_token, ctrl_req("custom_ext.nope", json!({})))
         .await;
     assert!(!bad_action.ok && bad_action.payload["code"] == "invalid_argument");
 
-    assert!(h.kernel.gateway().unregister_control_namespace("ext"));
-    assert!(!h.kernel.gateway().unregister_control_namespace("ext"));
+    assert!(gw.unregister_control_namespace("custom_ext"));
+    assert!(!gw.unregister_control_namespace("custom_ext"));
     assert!(
         ext_weak.upgrade().is_none(),
         "handler must drop on unregister"
     );
 
-    let after = h
-        .kernel
-        .gateway()
-        .handle_control(ctrl_token, ctrl_req("ext.ping", json!({})))
+    let after = gw
+        .handle_control(ctrl_token, ctrl_req("custom_ext.ping", json!({})))
         .await;
     assert!(!after.ok && after.payload["code"] == "invalid_argument");
 

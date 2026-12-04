@@ -12,6 +12,7 @@ pub mod cli;
 pub mod config;
 pub mod env;
 pub mod error;
+pub mod extensions;
 pub mod keystore;
 pub mod layout;
 pub mod logging;
@@ -30,18 +31,19 @@ pub use config::{
     RouteEntry, ServerSection, StorageSection, WorkspaceSection,
 };
 pub use env::{
-    ENV_SPECS, EnvSource, EnvVarSpec, EnvVarStatus, ProviderEnvStatus, SecretEnvOverlay,
-    TerminalGraphics, custom_provider_env_var, detect_color_mode, detect_terminal_graphics,
-    detect_terminal_graphics_from, upsert_secrets_env_atomic,
+    ENV_SPECS, EnvSource, EnvVarSpec, EnvVarStatus, ExtensionHostEnv, ProviderEnvStatus,
+    SecretEnvOverlay, TerminalGraphics, custom_provider_env_var, detect_color_mode,
+    detect_terminal_graphics, detect_terminal_graphics_from, upsert_secrets_env_atomic,
 };
 pub use error::{Result, ServerError};
+pub use extensions::{ExtensionHost, ExtensionHostConfig};
 pub use keystore::{
     IDENTITY_LOG_FILE, IDENTITY_PROFILE_FILE, Keystore, KeystoreLoadOutcome, LoadedIdentity,
     RotatedKeystore, SIGNING_KEY_FILE,
 };
 pub use layout::{
-    BACKUPS_DIR_NAME, IDENTITY_DIR_NAME, LOGS_DIR_NAME, SECRETS_ENV_FILE_NAME, STORAGE_DIR_NAME,
-    ServerLayout, WORKSPACE_DIR_NAME,
+    BACKUPS_DIR_NAME, EXTENSIONS_DIR_NAME, IDENTITY_DIR_NAME, LOGS_DIR_NAME, SECRETS_DIR_NAME,
+    SECRETS_ENV_FILE_NAME, STORAGE_DIR_NAME, ServerLayout, WORKSPACE_DIR_NAME,
 };
 pub use logging::{LogGuard, init_cli_logging, init_daemon_logging};
 pub use migrate::{ServerMigrationReport, prepare_server_data_dir};

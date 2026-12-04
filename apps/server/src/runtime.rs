@@ -19,9 +19,9 @@ use kernel::identity::{RecoveryKey, SigningKeySecret};
 use kernel::oracle::Oracle;
 use kernel::{Clock, Kernel, KernelError, StoreErrorKind, SystemClock};
 use mcp::{MCP_CONTROL_NAMESPACE, McpManager, McpManagerConfig};
-use proto::MachineId;
 use proto::identity::{IdentityLog, PairingTicket, PairingTicketSummary, SignedIdentityProfile};
-use storage::StorageBundle;
+use proto::{EXT_CONTROL_NAMESPACE, MachineId};
+use storage::{FsSecretStore, StorageBundle};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
@@ -31,6 +31,7 @@ use crate::assembly::{
 };
 use crate::config::DaemonConfig;
 use crate::error::{Result, ServerError};
+use crate::extensions::{ExtensionHost, ExtensionHostConfig};
 use crate::keystore::Keystore;
 use crate::layout::{InstanceLock, ServerLayout};
 
@@ -79,6 +80,7 @@ pub struct ServerDaemon {
     shutdown_timeout: Duration,
     preflight: PreflightReport,
     kernel: Arc<Kernel>,
+    extensions: Arc<ExtensionHost>,
     mcp: Arc<McpManager>,
     gateway_server: GatewayServer,
     startup_pairing: Option<StartupPairing>,
@@ -125,7 +127,10 @@ impl ServerDaemon {
         let outcome = keystore.load_or_init(clock.now_ms(), advertised.clone())?;
 
         let (oracle_impl, preflight) = resolve_oracle(&opts.config, &layout, opts.oracle_override)?;
-        let storage = assemble_storage(&opts.config.storage, &layout, Arc::clone(&clock)).await?;
+        let secret_store = Arc::new(FsSecretStore::open(layout.secrets_dir())?);
+        let storage = assemble_storage(&opts.config.storage, &layout, Arc::clone(&clock))
+            .await?
+            .with_secrets(secret_store);
         let deps = storage.clone().into_kernel_deps(oracle_impl);
         let kernel = Arc::new(Kernel::with_clock(
             opts.config.to_kernel_config(),
@@ -145,6 +150,9 @@ impl ServerDaemon {
             )
             .await?;
         let _ = kernel.recover().await?;
+
+        let extensions =
+            mount_extension_host(&kernel, &storage, &layout, addr, Arc::clone(&clock))?;
 
         let mcp_env = crate::env::build_mcp_env_snapshot(&layout.secrets_env_path())?;
         let mcp = Arc::new(McpManager::new(
@@ -172,6 +180,8 @@ impl ServerDaemon {
         let kernel_task = tokio::spawn(async move { kernel_runner.run().await });
         let server_handle = gateway_server.clone();
         let server_task = tokio::spawn(async move { server_handle.serve_listener(listener).await });
+        // Recover local extensions AFTER the gateway listener is accepting `/v1/extension` sockets.
+        let _ = extensions.recover().await?;
 
         let shutdown_timeout = Duration::from_secs(opts.config.server.shutdown_timeout_secs);
         info!(
@@ -191,6 +201,7 @@ impl ServerDaemon {
             shutdown_timeout,
             preflight,
             kernel,
+            extensions,
             mcp,
             gateway_server,
             startup_pairing,
@@ -241,6 +252,13 @@ impl ServerDaemon {
         &self.kernel
     }
 
+    /// Returns the running [`ExtensionHost`] handle supervising local out-of-process extensions.
+    #[inline]
+    #[must_use]
+    pub fn extensions(&self) -> &Arc<ExtensionHost> {
+        &self.extensions
+    }
+
     /// Returns the running [`McpManager`] extension handle.
     #[inline]
     #[must_use]
@@ -271,6 +289,12 @@ impl ServerDaemon {
     /// and flushes/checkpoints durable storage before releasing `oms.lock`.
     pub async fn shutdown(mut self) -> Result<()> {
         let mut first_err: Option<ServerError> = None;
+
+        let _ = self
+            .kernel
+            .gateway()
+            .unregister_control_namespace(EXT_CONTROL_NAMESPACE);
+        self.extensions.shutdown().await;
 
         self.gateway_server.shutdown();
         if let Some(mut task) = self.server_task.take() {
@@ -385,6 +409,12 @@ impl IdentitySink for KeystoreIdentitySink {
 
 impl Drop for ServerDaemon {
     fn drop(&mut self) {
+        let _ = self
+            .kernel
+            .gateway()
+            .unregister_control_namespace(EXT_CONTROL_NAMESPACE);
+        self.extensions.abort_all();
+
         self.gateway_server.shutdown();
         let _ = self
             .kernel
@@ -407,6 +437,15 @@ fn resolve_advertised_endpoints(config: &DaemonConfig, addr: SocketAddr) -> Vec<
         vec![format!("http://{addr}")]
     } else {
         config.server.advertised_endpoints.clone()
+    }
+}
+
+fn resolve_loopback_endpoint(addr: SocketAddr) -> String {
+    match addr {
+        SocketAddr::V4(v4) if v4.ip().is_unspecified() => format!("http://127.0.0.1:{}", v4.port()),
+        SocketAddr::V6(v6) if v6.ip().is_unspecified() => format!("http://[::1]:{}", v6.port()),
+        SocketAddr::V6(v6) => format!("http://[{}]:{}", v6.ip(), v6.port()),
+        SocketAddr::V4(v4) => format!("http://{v4}"),
     }
 }
 
@@ -448,6 +487,33 @@ async fn maybe_mint_startup_pairing(
         ticket,
         uri,
     }))
+}
+
+fn mount_extension_host(
+    kernel: &Arc<Kernel>,
+    storage: &StorageBundle,
+    layout: &ServerLayout,
+    addr: SocketAddr,
+    clock: Arc<dyn Clock>,
+) -> Result<Arc<ExtensionHost>> {
+    let extensions = Arc::new(ExtensionHost::new(
+        Arc::downgrade(kernel.gateway()),
+        Arc::clone(&storage.state),
+        Arc::clone(&storage.blobs),
+        storage.secrets.clone(),
+        clock,
+        ExtensionHostConfig {
+            extensions_dir: layout.extensions_dir().to_path_buf(),
+            workspace_dir: layout.workspace_dir().to_path_buf(),
+            loopback_endpoint: resolve_loopback_endpoint(addr),
+            env: crate::env::build_extension_host_env(),
+        },
+    )?);
+    let ext_ctrl: Arc<dyn ControlNamespace> = Arc::clone(&extensions) as Arc<dyn ControlNamespace>;
+    kernel
+        .gateway()
+        .register_host_control_namespace(EXT_CONTROL_NAMESPACE, ext_ctrl)?;
+    Ok(extensions)
 }
 
 async fn wait_os_shutdown_signal() {

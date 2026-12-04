@@ -6,10 +6,12 @@
 
 #[cfg(any(feature = "in-memory", all(feature = "sqlite", feature = "fs")))]
 mod conformance;
+#[cfg(feature = "fs")]
+mod fs_secret;
 #[cfg(feature = "in-memory")]
 mod in_memory;
 #[cfg(all(feature = "sqlite", feature = "fs"))]
 mod sqlite_fs;
 
-#[cfg(any(feature = "in-memory", all(feature = "sqlite", feature = "fs")))]
+#[cfg(any(feature = "in-memory", feature = "fs"))]
 pub(crate) type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;

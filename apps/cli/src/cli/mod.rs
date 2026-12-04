@@ -12,6 +12,8 @@ pub mod bot;
 pub mod chat;
 pub mod config;
 pub mod events;
+pub mod ext;
+pub mod external;
 pub mod identity;
 pub mod machine;
 pub mod mcp;
@@ -23,6 +25,7 @@ pub mod token;
 pub mod ui;
 pub mod usage;
 
+use std::ffi::OsString;
 use std::fmt;
 use std::path::PathBuf;
 
@@ -34,6 +37,8 @@ use crate::cli::bot::{BotCommand, run_bot};
 use crate::cli::chat::{ChatArgs, run_chat};
 use crate::cli::config::{ConfigCommand, run_config};
 use crate::cli::events::{EventsArgs, run_events};
+use crate::cli::ext::{ExtCommand, run_ext};
+use crate::cli::external::run_external_subcommand;
 use crate::cli::identity::{IdentityCommand, run_identity};
 use crate::cli::machine::{MachineCommand, run_machine};
 use crate::cli::mcp::{McpCommand, run_mcp};
@@ -178,12 +183,22 @@ pub enum Command {
     Usage(UsageArgs),
     /// Inspect immutable timeline events (`foreground`, `channel`, or `bot:<id>`).
     Events(EventsArgs),
+    /// Manage hot-pluggable out-of-process extensions (`list`, `inspect`, `install`, `remove`, `enable`, `disable`, `reload`, `call`).
+    #[command(visible_aliases = ["extension", "extensions"])]
+    Ext {
+        /// Extension lifecycle action to execute.
+        #[command(subcommand)]
+        command: ExtCommand,
+    },
     /// Inspect, download, or sweep binary blobs (`head`, `download`, `sweep`).
     Blob {
         /// Blob action to execute.
         #[command(subcommand)]
         command: BlobCommand,
     },
+    /// Dispatch any unknown `<name>` subcommand to a companion `om-<name>` extension binary.
+    #[command(external_subcommand)]
+    External(Vec<OsString>),
 }
 
 /// Parses process arguments and executes the selected CLI subcommand.
@@ -211,6 +226,8 @@ pub async fn dispatch(cli: Cli) -> Result<()> {
         Command::Token { command } => run_token(&target_opts, command, json_out).await,
         Command::Usage(args) => run_usage(&target_opts, &args, json_out).await,
         Command::Events(args) => run_events(&target_opts, &args, json_out).await,
+        Command::Ext { command } => run_ext(&target_opts, command, json_out).await,
         Command::Blob { command } => run_blob(&target_opts, command, json_out).await,
+        Command::External(args) => run_external_subcommand(&target_opts, json_out, &args).await,
     }
 }

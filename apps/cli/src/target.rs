@@ -12,6 +12,7 @@ use std::path::PathBuf;
 
 use gateway::{ClientConfig, OMachineClient};
 use proto::{MachineId, SourceId};
+use zeroize::Zeroizing;
 
 use crate::env::{OMACHINE_SOURCE_ID, process_var};
 use crate::error::{CliError, Result};
@@ -46,6 +47,31 @@ impl fmt::Debug for TargetOptions {
     }
 }
 
+/// Resolved raw endpoint + bearer credentials injected into external `om-<name>` companion CLIs.
+///
+/// Implements custom [`fmt::Debug`] so bearer tokens are never printed in logs or diagnostics.
+pub struct ResolvedCredentials {
+    /// Active server HTTP(S) base URL.
+    pub endpoint: String,
+    /// Active bearer token (zeroized on drop).
+    pub token: Zeroizing<String>,
+    /// Optional cryptographically pinned [`MachineId`] from `machines.toml`.
+    pub machine_id: Option<MachineId>,
+    /// Optional local paired machine alias from `machines.toml`.
+    pub machine_name: Option<String>,
+}
+
+impl fmt::Debug for ResolvedCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedCredentials")
+            .field("endpoint", &self.endpoint)
+            .field("token", &"[REDACTED]")
+            .field("machine_id", &self.machine_id)
+            .field("machine_name", &self.machine_name)
+            .finish()
+    }
+}
+
 /// Ready-to-use authenticated connection target for Data and Control Plane commands.
 #[derive(Debug, Clone)]
 pub struct ConnectionTarget {
@@ -62,6 +88,44 @@ pub struct ConnectionTarget {
 }
 
 impl ConnectionTarget {
+    /// Resolves raw endpoint and bearer token credentials for delegating to an external `om-<name>` CLI.
+    pub fn resolve_credentials(opts: &TargetOptions) -> Result<ResolvedCredentials> {
+        let endpoint = normalize_opt(opts.endpoint.as_deref());
+        let token = normalize_opt(opts.token.as_deref());
+
+        match (endpoint, token) {
+            (Some(ep), Some(tok)) => Ok(ResolvedCredentials {
+                endpoint: ep.to_owned(),
+                token: Zeroizing::new(tok.to_owned()),
+                machine_id: None,
+                machine_name: None,
+            }),
+            (Some(_), None) => Err(CliError::InvalidArgument(
+                "--endpoint / OMACHINE_ENDPOINT also requires --token / OMACHINE_TOKEN".to_owned(),
+            )),
+            (None, Some(_)) => Err(CliError::InvalidArgument(
+                "--token / OMACHINE_TOKEN also requires --endpoint / OMACHINE_ENDPOINT".to_owned(),
+            )),
+            (None, None) => {
+                let store = MachineStore::from_layout(&ClientLayout::new(&opts.cli_dir));
+                let loaded = store.load_machine(normalize_opt(opts.machine.as_deref()))?;
+                let primary_endpoint =
+                    loaded.profile.endpoints.first().cloned().ok_or_else(|| {
+                        CliError::Config(format!(
+                            "paired machine profile '{}' has no endpoints",
+                            loaded.name
+                        ))
+                    })?;
+                Ok(ResolvedCredentials {
+                    endpoint: primary_endpoint,
+                    token: Zeroizing::new(loaded.token.as_str().to_owned()),
+                    machine_id: Some(loaded.profile.machine_id),
+                    machine_name: Some(loaded.name),
+                })
+            }
+        }
+    }
+
     /// Resolves a [`ConnectionTarget`] from global [`TargetOptions`].
     ///
     /// Precedence:

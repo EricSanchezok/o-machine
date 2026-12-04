@@ -10,6 +10,7 @@
 pub mod capability;
 pub mod compat;
 pub mod event;
+pub mod extension;
 pub mod hook;
 pub mod id;
 pub mod identity;
@@ -19,6 +20,11 @@ pub mod wire;
 pub use bytes::Bytes;
 pub use compat::{Upcast, WIRE_SCHEMA_VERSION};
 pub use event::Priority;
+pub use extension::{
+    EXT_CONTROL_NAMESPACE, EXTENSION_MANIFEST_FILE, EXTENSION_MANIFEST_SCHEMA_VERSION,
+    ExtensionDetail, ExtensionInstallResult, ExtensionManifest, ExtensionRemoveResult,
+    ExtensionRuntimeState, ExtensionSummary,
+};
 pub use id::{BlobId, BotId, IdError, MACHINE_ID_PREFIX, MachineId, SourceId};
 pub use identity::{ExtensionPermissions, PlaneAccess, SyscallAccess, UpcallAccess};
 

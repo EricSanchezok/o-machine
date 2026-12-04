@@ -51,6 +51,7 @@ const RESERVED_CONTROL_NAMESPACES: &[&str] = &[
     "token",
     "identity",
     "pair",
+    "ext",
 ];
 
 /// Extension handler mounted under a non-reserved `<namespace>.*` Control Plane prefix.

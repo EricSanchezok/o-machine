@@ -259,6 +259,28 @@ impl Gateway {
         Ok(true)
     }
 
+    /// Durably removes every [`StaticSlot`] whose `slot_id` starts with `prefix`, returning the count removed.
+    pub async fn delete_static_slots_with_prefix(&self, prefix: &str) -> Result<usize> {
+        let target = prefix.trim();
+        if target.is_empty() {
+            return Ok(0);
+        }
+        let _guard = self.config_op_lock.lock().await;
+        let current = self.live_config.snapshot();
+        let remaining: Vec<StaticSlot> = current
+            .static_slots
+            .iter()
+            .filter(|s| !s.slot_id.starts_with(target))
+            .cloned()
+            .collect();
+        let removed = current.static_slots.len().saturating_sub(remaining.len());
+        if removed == 0 {
+            return Ok(0);
+        }
+        self.persist_and_replace_slots_locked(remaining).await?;
+        Ok(removed)
+    }
+
     /// Durably replaces the entire sorted `static_slots` list.
     pub async fn replace_static_slots(&self, slots: Vec<StaticSlot>) -> Result<()> {
         let _guard = self.config_op_lock.lock().await;
@@ -338,7 +360,17 @@ impl Gateway {
         namespace: impl Into<String>,
         handler: Arc<dyn ControlNamespace>,
     ) -> Result<()> {
-        self.insert_control_namespace(namespace.into(), handler, None)
+        self.insert_control_namespace(namespace.into(), handler, None, false)
+    }
+
+    /// Registers a trusted host-owned [`ControlNamespace`] (such as `"ext"` for `oms ExtensionHost`),
+    /// permitting reserved host namespaces while keeping them unreachable to extension registration.
+    pub fn register_host_control_namespace(
+        &self,
+        namespace: impl Into<String>,
+        handler: Arc<dyn ControlNamespace>,
+    ) -> Result<()> {
+        self.insert_control_namespace(namespace.into(), handler, None, true)
     }
 
     /// Registers a cross-process [`ControlNamespace`] scoped to `(source_id, epoch)`.
@@ -349,7 +381,7 @@ impl Gateway {
         namespace: impl Into<String>,
         handler: Arc<dyn ControlNamespace>,
     ) -> Result<()> {
-        self.insert_control_namespace(namespace.into(), handler, Some((source_id, epoch)))
+        self.insert_control_namespace(namespace.into(), handler, Some((source_id, epoch)), false)
     }
 
     fn insert_control_namespace(
@@ -357,8 +389,18 @@ impl Gateway {
         namespace: String,
         handler: Arc<dyn ControlNamespace>,
         owner_node: Option<(SourceId, u64)>,
+        allow_reserved: bool,
     ) -> Result<()> {
-        if !is_valid_control_namespace(&namespace) {
+        let valid = if allow_reserved {
+            !namespace.is_empty()
+                && namespace.len() <= MAX_CONTROL_NAMESPACE_LEN
+                && namespace
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        } else {
+            is_valid_control_namespace(&namespace)
+        };
+        if !valid {
             return Err(KernelError::InvalidArgument(format!(
                 "invalid or reserved control namespace '{namespace}'"
             )));

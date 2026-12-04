@@ -17,6 +17,7 @@
 
 pub mod env;
 pub mod error;
+pub mod extension;
 pub mod fs;
 pub mod migrate;
 pub mod qr;
@@ -27,6 +28,15 @@ pub use env::{
     detect_terminal_graphics_from, env_status_snapshot_from, resolve_home_subdir_from,
 };
 pub use error::{HostError, Result};
+pub use extension::{
+    BundleLimits, OMACHINE_CLI_ENV_DIR, OMACHINE_CLI_ENV_ENDPOINT, OMACHINE_CLI_ENV_JSON,
+    OMACHINE_CLI_ENV_MACHINE, OMACHINE_CLI_ENV_MACHINE_ID, OMACHINE_CLI_ENV_TOKEN,
+    OMACHINE_EXT_DATA_DIR, OMACHINE_EXT_ENDPOINT, OMACHINE_EXT_ID, OMACHINE_EXT_SOURCE_ID,
+    OMACHINE_EXT_TOKEN, OMACHINE_EXT_WORKSPACE_DIR, SAFE_CHILD_BASELINE_ENV_KEYS,
+    extract_extension_bundle_tar_gz, extract_file_from_tar_gz, install_executable_atomic,
+    load_extension_manifest_from_dir, pack_extension_bundle_tar_gz, parse_extension_manifest,
+    read_manifest_from_tar_gz,
+};
 pub use fs::{
     ensure_secure_dir, normalize_lexical, verify_secret_file_permissions, write_bytes_atomic,
     write_json_atomic, write_secret_0600_atomic,

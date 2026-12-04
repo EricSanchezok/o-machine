@@ -23,6 +23,7 @@ pub use host::env::{
 use host::env::{
     env_status_snapshot_from as host_env_status_snapshot_from, resolve_home_subdir_from,
 };
+use host::extension::SAFE_CHILD_BASELINE_ENV_KEYS;
 use host::fs::verify_secret_file_permissions;
 use host::theme::{ColorMode, is_stdout_tty};
 use mcp::McpEnvSnapshot;
@@ -493,6 +494,76 @@ impl SecretEnvOverlay {
     pub fn file_keys(&self) -> Vec<&str> {
         self.file_vars.keys().map(String::as_str).collect()
     }
+}
+
+/// Sanitized environment snapshot injected into [`crate::extensions::ExtensionHost`].
+///
+/// Contains strictly allowlisted safe OS baseline variables plus a non-`OMACHINE_*` ambient lookup
+/// table exclusively for manifest-declared `runtime.pass_env` entries; NEVER reads `secrets.env`.
+#[derive(Clone, Default)]
+pub struct ExtensionHostEnv {
+    baseline: BTreeMap<String, String>,
+    pass_env_pool: BTreeMap<String, String>,
+}
+
+impl ExtensionHostEnv {
+    /// Constructs an [`ExtensionHostEnv`] from explicit baseline and pass-through maps (testable).
+    #[must_use]
+    pub fn new(
+        baseline: BTreeMap<String, String>,
+        pass_env_pool: BTreeMap<String, String>,
+    ) -> Self {
+        Self {
+            baseline,
+            pass_env_pool,
+        }
+    }
+
+    /// Computes the exact clean environment map for a child extension declaring `pass_env`.
+    #[must_use]
+    pub fn env_for_extension(&self, pass_env: &[String]) -> BTreeMap<String, String> {
+        let mut out = self.baseline.clone();
+        for key in pass_env {
+            if !key.starts_with("OMACHINE_")
+                && let Some(val) = self.pass_env_pool.get(key)
+            {
+                out.insert(key.clone(), val.clone());
+            }
+        }
+        out
+    }
+}
+
+impl fmt::Debug for ExtensionHostEnv {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExtensionHostEnv")
+            .field(
+                "baseline_keys",
+                &self.baseline.keys().collect::<Vec<&String>>(),
+            )
+            .field("pass_env_pool_count", &self.pass_env_pool.len())
+            .finish()
+    }
+}
+
+/// Captures a sanitized [`ExtensionHostEnv`] strictly inside `apps/server/src/env.rs`.
+///
+/// Explicitly never reads `<data-dir>/secrets.env` and excludes all `OMACHINE_*` variables.
+#[must_use]
+pub fn build_extension_host_env() -> ExtensionHostEnv {
+    let mut baseline = BTreeMap::new();
+    for key in SAFE_CHILD_BASELINE_ENV_KEYS {
+        if let Some(val) = process_var(key) {
+            baseline.insert((*key).to_owned(), val);
+        }
+    }
+    let mut pass_env_pool = BTreeMap::new();
+    for (k, v) in std::env::vars() {
+        if !k.starts_with("OMACHINE_") {
+            pass_env_pool.insert(k, v);
+        }
+    }
+    ExtensionHostEnv::new(baseline, pass_env_pool)
 }
 
 /// Builds an injectable [`McpEnvSnapshot`] for `extensions/mcp` strictly inside `apps/server/src/env.rs`:

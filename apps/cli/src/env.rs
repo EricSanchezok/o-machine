@@ -8,7 +8,7 @@
 //! - This module is the **only** place in `apps/cli` that defines environment variable names
 //!   or reads `std::env` (enforced by `scripts/verify-rust-hygiene.mjs`).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub use host::env::{
@@ -17,6 +17,7 @@ pub use host::env::{
 use host::env::{
     env_status_snapshot_from as host_env_status_snapshot_from, resolve_home_subdir_from,
 };
+use host::extension::{OMACHINE_CLI_ENV_JSON, OMACHINE_CLI_ENV_MACHINE_ID};
 use host::theme::{ColorMode, is_stdout_tty};
 
 /// Default client home directory (`--cli-dir`, default `~/.o-machine`).
@@ -31,6 +32,10 @@ pub const OMACHINE_ENDPOINT: &str = "OMACHINE_ENDPOINT";
 pub const OMACHINE_TOKEN: &str = "OMACHINE_TOKEN";
 /// Optional `SourceId` override for ad-hoc `--endpoint`/`--token` Data Plane sessions.
 pub const OMACHINE_SOURCE_ID: &str = "OMACHINE_SOURCE_ID";
+/// Pinned `MachineId` propagated to external `om-<name>` extension CLIs.
+pub const OMACHINE_MACHINE_ID: &str = OMACHINE_CLI_ENV_MACHINE_ID;
+/// Propagated `"1"` JSON output flag for external `om-<name>` extension CLIs.
+pub const OMACHINE_JSON: &str = OMACHINE_CLI_ENV_JSON;
 
 const ENV_HOSTNAME: &str = "HOSTNAME";
 const ENV_HOST: &str = "HOST";
@@ -167,4 +172,45 @@ pub fn env_status_snapshot_from(
     lookup: impl Fn(&str) -> Option<String>,
 ) -> Vec<(&'static EnvVarSpec, EnvVarStatus)> {
     host_env_status_snapshot_from(ENV_SPECS, lookup)
+}
+
+/// Returns the parent directory of the running `om` executable, if resolvable.
+#[must_use]
+pub fn current_exe_dir() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+}
+
+/// Searches the process `PATH` for an executable regular file named `binary_name`.
+#[must_use]
+pub fn find_executable_in_path(binary_name: &str) -> Option<PathBuf> {
+    let path_os = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_os) {
+        let candidate = dir.join(binary_name);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Returns `true` when `path` points to an existing regular file with executable permission.
+#[must_use]
+pub fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }

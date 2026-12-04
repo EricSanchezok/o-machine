@@ -18,6 +18,10 @@ use mcp::{
 };
 use proto::capability::CapabilityExposure;
 use proto::event::{Event, EventKind};
+use proto::{
+    ExtensionDetail, ExtensionManifest, ExtensionPermissions, ExtensionSummary, SyscallAccess,
+    UpcallAccess,
+};
 
 use crate::cli::ui::{format_bot_status, format_bytes, format_parts_text, truncate_single_line};
 use crate::env::detect_color_mode;
@@ -606,4 +610,203 @@ fn build_mcp_detail_rows(detail: &McpServerDetail) -> Vec<(&'static str, String)
         rows.push(("Last Error", err.clone()));
     }
     rows
+}
+
+/// Prints the `om ext list` summary table.
+pub fn print_extensions_table(extensions: &[ExtensionSummary]) {
+    let mode = detect_color_mode();
+    if extensions.is_empty() {
+        println!("{}", muted("No extensions installed.", mode));
+        return;
+    }
+    let rows: Vec<Vec<String>> = extensions
+        .iter()
+        .map(|e| {
+            vec![
+                e.id.clone(),
+                e.version.clone(),
+                e.state.as_str().to_owned(),
+                format_upcalls_brief(e.permissions.upcalls),
+                format_syscalls_brief(e.permissions.syscalls),
+                e.pid.map_or_else(|| "-".to_owned(), |p| p.to_string()),
+                e.restarts.to_string(),
+            ]
+        })
+        .collect();
+    println!(
+        "{}",
+        render_header(&format!("Extensions ({})", extensions.len()), mode)
+    );
+    println!(
+        "{}",
+        render_table(
+            &[
+                "ID", "Version", "State", "Upcalls", "Syscalls", "PID", "Restarts"
+            ],
+            &rows,
+            &[0, 1, 2, 5, 6],
+            mode,
+        )
+    );
+}
+
+/// Prints the `om ext inspect <id>` diagnostic card and recent `stderr` tail.
+pub fn print_extension_detail(detail: &ExtensionDetail) {
+    let mode = detect_color_mode();
+    let s = &detail.summary;
+    let m = &detail.manifest;
+    let mut rows = vec![
+        ("ID", s.id.clone()),
+        ("Version", s.version.clone()),
+        (
+            "Name",
+            m.extension
+                .name
+                .clone()
+                .unwrap_or_else(|| "<unnamed>".to_owned()),
+        ),
+        ("State", s.state.as_str().to_owned()),
+        ("Enabled", s.enabled.to_string()),
+        (
+            "Connected",
+            if s.connected { "yes" } else { "no" }.to_owned(),
+        ),
+        (
+            "PID",
+            s.pid.map_or_else(|| "-".to_owned(), |p| p.to_string()),
+        ),
+        (
+            "Session Epoch",
+            s.epoch.map_or_else(|| "-".to_owned(), |e| e.to_string()),
+        ),
+        ("Restarts", s.restarts.to_string()),
+        (
+            "Command",
+            format_command_line(&m.runtime.command, &m.runtime.args),
+        ),
+    ];
+    if let Some(desc) = &m.extension.description {
+        rows.push(("Description", desc.clone()));
+    }
+    if let Some(cli_cmd) = &m.runtime.cli_command {
+        rows.push(("Companion CLI", format!("om-{} ({cli_cmd})", s.id)));
+    }
+    append_permission_rows(&mut rows, &s.permissions, &m.runtime.pass_env);
+    if let Some(err) = &s.last_error {
+        rows.push(("Last Error", err.clone()));
+    }
+
+    println!("{}", render_header(&format!("Extension · {}", s.id), mode));
+    println!("{}", render_kv_table(&rows, mode));
+
+    if !detail.stderr_tail.is_empty() {
+        println!("\n{}", render_header("Recent stderr", mode));
+        for line in &detail.stderr_tail {
+            println!("  {}", muted(line, mode));
+        }
+    }
+}
+
+/// Prints a least-privilege permission audit card for an extension manifest prior to install.
+pub fn print_extension_permissions_card(manifest: &ExtensionManifest) {
+    let mode = detect_color_mode();
+    let perms = manifest.to_permissions();
+    let mut rows = vec![
+        ("Extension ID", manifest.extension.id.clone()),
+        ("Version", manifest.extension.version.clone()),
+        ("Protocol", manifest.extension.protocol.clone()),
+        (
+            "Command",
+            format_command_line(&manifest.runtime.command, &manifest.runtime.args),
+        ),
+    ];
+    if let Some(name) = &manifest.extension.name {
+        rows.push(("Name", name.clone()));
+    }
+    if let Some(desc) = &manifest.extension.description {
+        rows.push(("Description", desc.clone()));
+    }
+    rows.push((
+        "Companion CLI",
+        manifest.runtime.cli_command.as_ref().map_or_else(
+            || "none".to_owned(),
+            |rel| format!("om-{} ({rel})", manifest.extension.id),
+        ),
+    ));
+    append_permission_rows(&mut rows, &perms, &manifest.runtime.pass_env);
+
+    println!("{}", render_header("Extension Permission Audit", mode));
+    println!("{}", render_kv_table(&rows, mode));
+}
+
+fn append_permission_rows(
+    rows: &mut Vec<(&'static str, String)>,
+    perms: &ExtensionPermissions,
+    pass_env: &[String],
+) {
+    rows.push(("Upcalls", format_upcalls_brief(perms.upcalls)));
+    if !perms.hook_points.is_empty() {
+        let hooks: Vec<&str> = perms.hook_points.iter().map(|hp| hp.as_str()).collect();
+        rows.push(("Hook Points", hooks.join(", ")));
+    }
+    if !perms.control_namespaces.is_empty() {
+        rows.push(("Control Namespaces", perms.control_namespaces.join(", ")));
+    }
+    rows.push(("Syscalls", format_syscalls_brief(perms.syscalls)));
+    if !pass_env.is_empty() {
+        rows.push(("Pass Env", pass_env.join(", ")));
+    }
+}
+
+fn format_command_line(command: &str, args: &[String]) -> String {
+    if args.is_empty() {
+        command.to_owned()
+    } else {
+        format!("{command} {}", args.join(" "))
+    }
+}
+
+fn format_upcalls_brief(up: UpcallAccess) -> String {
+    let mut labels = Vec::new();
+    if up.capability {
+        labels.push("capability");
+    }
+    if up.hook {
+        labels.push("hook");
+    }
+    if up.observe {
+        labels.push("observe");
+    }
+    if up.control {
+        labels.push("control");
+    }
+    if labels.is_empty() {
+        "-".to_owned()
+    } else {
+        labels.join(",")
+    }
+}
+
+fn format_syscalls_brief(sys: SyscallAccess) -> String {
+    let mut labels = Vec::new();
+    if sys.storage {
+        labels.push("storage");
+    }
+    if sys.timeline {
+        labels.push("timeline");
+    }
+    if sys.prompt {
+        labels.push("prompt");
+    }
+    if sys.inference {
+        labels.push("inference");
+    }
+    if sys.secrets {
+        labels.push("secrets");
+    }
+    if labels.is_empty() {
+        "-".to_owned()
+    } else {
+        labels.join(",")
+    }
 }

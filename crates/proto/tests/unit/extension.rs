@@ -165,3 +165,142 @@ fn observe_filter_and_extension_permissions_enforce_boundaries() -> TestResult {
     assert_eq!(perms_rt, perms);
     Ok(())
 }
+
+fn sample_mcp_manifest() -> proto::extension::ExtensionManifest {
+    use proto::extension::{
+        EXTENSION_MANIFEST_SCHEMA_VERSION, ExtensionManifest, ExtensionMetaSection,
+        ExtensionPermissionsSection, ExtensionRuntimeSection, ExtensionUpcallsSection,
+    };
+
+    ExtensionManifest {
+        schema_version: EXTENSION_MANIFEST_SCHEMA_VERSION,
+        extension: ExtensionMetaSection {
+            id: "mcp".to_owned(),
+            version: "0.1.0".to_owned(),
+            name: Some("MCP Adapter".to_owned()),
+            description: Some("Hot-pluggable MCP bridge".to_owned()),
+            protocol: proto::wire::EXTENSION_PROTOCOL_VERSION.to_owned(),
+        },
+        runtime: ExtensionRuntimeSection {
+            command: "bin/oms-ext-mcp".to_owned(),
+            args: vec!["--stdio".to_owned()],
+            cli_command: Some("bin/om-mcp".to_owned()),
+            pass_env: vec!["CUSTOM_CA_BUNDLE".to_owned()],
+        },
+        permissions: ExtensionPermissionsSection {
+            upcalls: ExtensionUpcallsSection {
+                capability: true,
+                hook: false,
+                observe: false,
+                control: true,
+                hook_points: Vec::new(),
+                control_namespaces: vec!["mcp".to_owned()],
+            },
+            syscalls: SyscallAccess {
+                storage: true,
+                secrets: true,
+                ..SyscallAccess::NONE
+            },
+        },
+    }
+}
+
+#[test]
+fn extension_manifest_validates_strict_boundaries_and_maps_permissions() -> TestResult {
+    let valid = sample_mcp_manifest();
+    valid.validate().map_err(std::io::Error::other)?;
+    let mapped = valid.to_permissions();
+    assert_eq!(mapped.extension_id, "mcp");
+    assert!(mapped.upcalls.capability);
+    assert!(mapped.upcalls.control);
+    assert!(!mapped.upcalls.hook);
+    assert!(mapped.syscalls.storage);
+    assert!(mapped.syscalls.secrets);
+    assert!(!mapped.syscalls.inference);
+    assert_eq!(mapped.control_namespaces, vec!["mcp".to_owned()]);
+
+    let mut bad = valid.clone();
+    bad.schema_version = 99;
+    assert!(bad.validate().is_err());
+
+    let mut bad = valid.clone();
+    bad.extension.id = "Bad_ID".to_owned();
+    assert!(bad.validate().is_err());
+
+    let mut bad = valid.clone();
+    bad.runtime.command = "../escape".to_owned();
+    assert!(bad.validate().is_err());
+
+    let mut bad = valid.clone();
+    bad.runtime.cli_command = Some("/usr/bin/sh".to_owned());
+    assert!(bad.validate().is_err());
+
+    let mut bad = valid.clone();
+    bad.runtime.pass_env = vec!["OMACHINE_TOKEN".to_owned()];
+    assert!(bad.validate().is_err());
+
+    let mut bad = valid.clone();
+    bad.permissions.upcalls.hook = true;
+    assert!(bad.validate().is_err());
+
+    let mut bad = valid.clone();
+    bad.permissions.upcalls.hook = false;
+    bad.permissions.upcalls.hook_points = vec![HookPoint::BeforeInfer];
+    assert!(bad.validate().is_err());
+
+    for reserved in ["ext", "secret", "status", "capability"] {
+        let mut bad = valid.clone();
+        bad.permissions.upcalls.control_namespaces = vec![reserved.to_owned()];
+        assert!(bad.validate().is_err(), "expected '{reserved}' rejected");
+    }
+    Ok(())
+}
+
+#[test]
+fn extension_runtime_dtos_round_trip() -> TestResult {
+    use proto::extension::{
+        ExtensionDetail, ExtensionInstallResult, ExtensionRemoveResult, ExtensionRuntimeState,
+        ExtensionSummary,
+    };
+
+    let valid = sample_mcp_manifest();
+    let summary = ExtensionSummary {
+        id: "mcp".to_owned(),
+        version: "0.1.0".to_owned(),
+        name: Some("MCP Adapter".to_owned()),
+        enabled: true,
+        state: ExtensionRuntimeState::Running,
+        connected: true,
+        pid: Some(4242),
+        epoch: Some(1),
+        restarts: 0,
+        permissions: valid.to_permissions(),
+        last_error: None,
+    };
+    let detail = ExtensionDetail {
+        summary: summary.clone(),
+        manifest: valid,
+        installed_at_ms: 1_700_000_000_000,
+        stderr_tail: vec!["ready".to_owned()],
+    };
+    let install_res = ExtensionInstallResult {
+        extension: summary,
+        replaced: false,
+    };
+    let remove_res = ExtensionRemoveResult {
+        id: "mcp".to_owned(),
+        removed: true,
+        wiped_state_keys: 2,
+        wiped_slots: 1,
+        wiped_secrets: 3,
+    };
+
+    let detail_rt: ExtensionDetail = serde_json::from_str(&serde_json::to_string(&detail)?)?;
+    assert_eq!(detail_rt, detail);
+    let inst_rt: ExtensionInstallResult =
+        serde_json::from_str(&serde_json::to_string(&install_res)?)?;
+    assert_eq!(inst_rt, install_res);
+    let rem_rt: ExtensionRemoveResult = serde_json::from_str(&serde_json::to_string(&remove_res)?)?;
+    assert_eq!(rem_rt, remove_res);
+    Ok(())
+}

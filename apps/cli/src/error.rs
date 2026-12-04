@@ -47,4 +47,8 @@ pub enum CliError {
     /// Interactive session or operation interrupted by the user.
     #[error("interrupted")]
     Interrupted,
+
+    /// External companion extension CLI (`om-<name>`) exited with a non-zero status code.
+    #[error("external command exited with status {0}")]
+    ExternalExit(i32),
 }

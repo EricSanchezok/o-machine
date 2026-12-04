@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 mod env_and_ui;
+mod extension;
 mod fs;
 
 pub(crate) type TestResult = Result<(), Box<dyn std::error::Error>>;

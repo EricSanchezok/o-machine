@@ -33,6 +33,10 @@ pub const LOGS_DIR_NAME: &str = "logs";
 pub const WORKSPACE_DIR_NAME: &str = "workspace";
 /// Default subdirectory holding `0600` MCP inline secrets and OAuth 2.1 credentials.
 pub const MCP_DIR_NAME: &str = "mcp";
+/// Default subdirectory holding `0600` host-managed extension secrets (`FsSecretStore`).
+pub const SECRETS_DIR_NAME: &str = "secrets";
+/// Default subdirectory holding installed out-of-process extensions (`<id>/extension.toml`, `bundle/`, `data/`).
+pub const EXTENSIONS_DIR_NAME: &str = "extensions";
 /// Optional `0600` dotenv file holding operator/wizard-persisted static provider API keys.
 pub const SECRETS_ENV_FILE_NAME: &str = "secrets.env";
 
@@ -44,7 +48,8 @@ pub const SECRETS_ENV_FILE_NAME: &str = "secrets.env";
 /// ├── secrets.env           (0600) Optional static provider API keys (secrets.env > Process Env)
 /// ├── identity/             (0700) Pure KERI cryptographic root (0600 signing.key, log, profile)
 /// ├── data/                 (0700) Persistence backend storage root
-/// ├── mcp/                  (0700) 0600 MCP secret & OAuth 2.1 credential vault
+/// ├── secrets/              (0700) 0600 host-managed per-extension secret vault (`FsSecretStore`)
+/// ├── extensions/           (0700) Hot-pluggable out-of-process extensions (`<id>/`)
 /// ├── backups/              (0700) Lazy consistent pre-migration hot backups & config snapshots
 /// ├── logs/                 (0700) Optional rolling daemon logs
 /// └── workspace/            (0700) Sandboxed cloud agent working root
@@ -55,6 +60,8 @@ pub struct ServerLayout {
     identity: PathBuf,
     storage: PathBuf,
     mcp: PathBuf,
+    secrets: PathBuf,
+    extensions: PathBuf,
     backups: PathBuf,
     logs: PathBuf,
     workspace: PathBuf,
@@ -68,6 +75,8 @@ impl ServerLayout {
         let identity = root.join(IDENTITY_DIR_NAME);
         let storage = root.join(STORAGE_DIR_NAME);
         let mcp = root.join(MCP_DIR_NAME);
+        let secrets = root.join(SECRETS_DIR_NAME);
+        let extensions = root.join(EXTENSIONS_DIR_NAME);
         let backups = root.join(BACKUPS_DIR_NAME);
         let logs = root.join(LOGS_DIR_NAME);
         let workspace = root.join(WORKSPACE_DIR_NAME);
@@ -76,6 +85,8 @@ impl ServerLayout {
             identity,
             storage,
             mcp,
+            secrets,
+            extensions,
             backups,
             logs,
             workspace,
@@ -83,12 +94,14 @@ impl ServerLayout {
     }
 
     /// Resolves a [`ServerLayout`] from `root_dir` and `config`, enforcing that `workspace_dir`
-    /// never overlaps `root_dir`, `identity/`, `data/`, `mcp/`, `backups/`, or `logs/`.
+    /// never overlaps `root_dir`, `identity/`, `data/`, `secrets/`, `extensions/`, `mcp/`, `backups/`, or `logs/`.
     pub fn from_config(root_dir: impl Into<PathBuf>, config: &DaemonConfig) -> Result<Self> {
         let root = root_dir.into();
         let identity = root.join(IDENTITY_DIR_NAME);
         let storage = root.join(STORAGE_DIR_NAME);
         let mcp = root.join(MCP_DIR_NAME);
+        let secrets = root.join(SECRETS_DIR_NAME);
+        let extensions = root.join(EXTENSIONS_DIR_NAME);
         let backups = root.join(BACKUPS_DIR_NAME);
         let logs = match &config.logging.file.dir {
             Some(custom) => resolve_under_root(&root, custom),
@@ -97,7 +110,17 @@ impl ServerLayout {
         let workspace = resolve_under_root(&root, &config.workspace.dir);
 
         validate_workspace_isolation(
-            &root, &identity, &storage, &mcp, &backups, &logs, &workspace,
+            &root,
+            &[
+                ("identity", &identity),
+                ("storage data", &storage),
+                ("secrets vault", &secrets),
+                ("extensions", &extensions),
+                ("mcp vault", &mcp),
+                ("backups", &backups),
+                ("logs", &logs),
+            ],
+            &workspace,
         )?;
 
         Ok(Self {
@@ -105,6 +128,8 @@ impl ServerLayout {
             identity,
             storage,
             mcp,
+            secrets,
+            extensions,
             backups,
             logs,
             workspace,
@@ -169,6 +194,20 @@ impl ServerLayout {
         &self.mcp
     }
 
+    /// High-sensitivity `0700` host-managed extension secret vault directory (`<root_dir>/secrets`).
+    #[inline]
+    #[must_use]
+    pub fn secrets_dir(&self) -> &Path {
+        &self.secrets
+    }
+
+    /// Hot-pluggable out-of-process extension root directory (`<root_dir>/extensions`).
+    #[inline]
+    #[must_use]
+    pub fn extensions_dir(&self) -> &Path {
+        &self.extensions
+    }
+
     /// Lazily created directory holding consistent pre-migration hot backups (`<root_dir>/backups`).
     #[inline]
     #[must_use]
@@ -196,6 +235,8 @@ impl ServerLayout {
         ensure_secure_dir(&self.identity)?;
         ensure_secure_dir(&self.storage)?;
         ensure_secure_dir(&self.mcp)?;
+        ensure_secure_dir(&self.secrets)?;
+        ensure_secure_dir(&self.extensions)?;
         ensure_secure_dir(&self.workspace)?;
         if create_logs {
             ensure_secure_dir(&self.logs)?;
@@ -379,11 +420,7 @@ fn resolve_under_root(root: &Path, candidate: &Path) -> PathBuf {
 
 fn validate_workspace_isolation(
     root_dir: &Path,
-    identity_dir: &Path,
-    storage_dir: &Path,
-    mcp_dir: &Path,
-    backups_dir: &Path,
-    logs_dir: &Path,
+    protected_dirs: &[(&str, &Path)],
     workspace_dir: &Path,
 ) -> Result<()> {
     let norm_root = normalize_lexical(root_dir);
@@ -395,13 +432,7 @@ fn validate_workspace_isolation(
                 .to_owned(),
         ));
     }
-    for (label, protected) in [
-        ("identity", identity_dir),
-        ("storage data", storage_dir),
-        ("mcp vault", mcp_dir),
-        ("backups", backups_dir),
-        ("logs", logs_dir),
-    ] {
+    for (label, protected) in protected_dirs {
         let norm_protected = normalize_lexical(protected);
         if norm_workspace == norm_protected
             || norm_workspace.starts_with(&norm_protected)

@@ -2,12 +2,12 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Pure content-addressed local filesystem blob store ([`FsBlobCas`]):
-//! - Two-level SHA-256 directory sharding (`<root>/<ab>/<cd>/<hex>`) preventing directory degradation
-//! - Same-mount `.tmp/` staging with [`tempfile::NamedTempFile::persist_noclobber`] (`0600` +
-//!   `sync_all` + parent dir `sync_all`), eliminating `EXDEV` and partial-write corruption
-//! - True bounded-RAM range reads via `seek + take` (never loading multi-MiB blobs into RAM)
-//! - Zero dependency on SQLite, reusable across `sqlite + fs`, `postgres + fs`, or custom indexes.
+//! Local filesystem persistence primitives: content-addressed blob store ([`FsBlobCas`]) and
+//! `0700`/`0600` per-namespace credential vault ([`FsSecretStore`]).
+
+mod secret;
+
+pub use secret::FsSecretStore;
 
 use std::fs::{self, File};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
@@ -208,7 +208,7 @@ fn extract_valid_sha256_hex(id: &BlobId) -> Result<&str> {
     Ok(hex)
 }
 
-fn ensure_dir_0700(dir: &Path) -> Result<()> {
+pub(super) fn ensure_dir_0700(dir: &Path) -> Result<()> {
     fs::create_dir_all(dir)
         .map_err(|err| io_err(&format!("create directory '{}'", dir.display()), &err))?;
     #[cfg(unix)]
@@ -239,7 +239,7 @@ fn sweep_tmp_dir(tmp_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn sync_dir_best_effort(dir: &Path) {
+pub(super) fn sync_dir_best_effort(dir: &Path) {
     #[cfg(unix)]
     if let Ok(handle) = File::open(dir) {
         let _ = handle.sync_all();
@@ -248,6 +248,6 @@ fn sync_dir_best_effort(dir: &Path) {
     let _ = dir;
 }
 
-fn io_err(action: &str, err: &io::Error) -> KernelError {
+pub(super) fn io_err(action: &str, err: &io::Error) -> KernelError {
     KernelError::store(StoreErrorKind::Internal, format!("{action}: {err}"))
 }

@@ -32,10 +32,12 @@ base64.workspace = true
 clap.workspace = true
 cliclack.workspace = true
 indicatif.workspace = true
+process-wrap = { workspace = true, features = ["tokio1", "process-group", "job-object", "kill-on-drop"] }
+rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "net", "signal"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "signal", "process", "io-util", "fs"] }
 toml.workspace = true
 tracing.workspace = true
 tracing-appender.workspace = true

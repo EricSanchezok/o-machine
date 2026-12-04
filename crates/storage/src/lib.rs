@@ -23,7 +23,7 @@ pub use bundle::StorageBundle;
 pub use digest::{BLOB_ID_PREFIX, content_blob_id, sha256_bytes, sha256_hex};
 
 #[cfg(feature = "fs")]
-pub use fs::FsBlobCas;
+pub use fs::{FsBlobCas, FsSecretStore};
 #[cfg(feature = "in-memory")]
 pub use in_memory::InMemoryStorage;
 #[cfg(feature = "sqlite")]

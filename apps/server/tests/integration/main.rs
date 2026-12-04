@@ -9,4 +9,5 @@ use std::error::Error;
 
 pub(crate) type TestResult = Result<(), Box<dyn Error>>;
 
+mod extension_host;
 mod server_lifecycle;

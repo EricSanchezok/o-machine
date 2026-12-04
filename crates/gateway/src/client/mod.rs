@@ -10,6 +10,7 @@
 mod control;
 mod data;
 mod endpoints;
+mod ext;
 mod extension;
 mod identity;
 mod sdk;
