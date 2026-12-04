@@ -320,3 +320,26 @@ async fn kernel_run_periodic_blob_sweeper_reclaims_expired_blobs() -> TestResult
     assert!(h.blobs.head(&ephemeral_id).await.is_err());
     Ok(())
 }
+
+#[test]
+fn dropping_kernel_releases_bots_gateway_and_registry_without_arc_cycles() {
+    let h = TestHarness::new();
+    let weak_bots = Arc::downgrade(h.kernel.bots());
+    let weak_gateway = Arc::downgrade(h.kernel.gateway());
+    let weak_caps = Arc::downgrade(h.kernel.capabilities());
+
+    drop(h);
+
+    assert!(
+        weak_bots.upgrade().is_none(),
+        "BotPool leaked after Kernel drop (Arc cycle)"
+    );
+    assert!(
+        weak_gateway.upgrade().is_none(),
+        "Gateway leaked after Kernel drop (Arc cycle)"
+    );
+    assert!(
+        weak_caps.upgrade().is_none(),
+        "CapabilityRegistry leaked after Kernel drop (Arc cycle)"
+    );
+}

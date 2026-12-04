@@ -6,8 +6,8 @@
 //! - `Foreground`-exclusive: `spawn`, `stop`, `close`, `send`
 //! - `Both` (Foreground + Bots): `talk`, `query_bots` (paired with `read_blob` from `capability/`).
 
-use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
 use proto::capability::{CapabilityExposure, CapabilitySpec, InterruptPolicy};
@@ -23,6 +23,9 @@ use crate::runtime::{Envelope, PriorityInbox, prepend_attribution, validate_non_
 use crate::store::{BotCursor, BotQuery, BotStatus, EventStore, NewEvent, pin_event_blobs};
 
 /// Assembles all 7 `"kernel"` built-in `(CapabilityExposure, Arc<dyn Capability>)` pairs.
+///
+/// Built-ins hold [`Weak`] references back to [`BotPool`] and [`Gateway`] so `CapabilityRegistry`
+/// never forms strong `Arc` reference cycles with the kernel subsystems that own it.
 pub(crate) fn build_kernel_builtins(
     bots: &Arc<BotPool>,
     foreground_inbox: &Arc<PriorityInbox>,
@@ -33,30 +36,33 @@ pub(crate) fn build_kernel_builtins(
     vec![
         (
             CapabilityExposure::Foreground,
-            Arc::new(SpawnCapability::new(Arc::clone(bots))),
+            Arc::new(SpawnCapability::new(Arc::downgrade(bots))),
         ),
         (
             CapabilityExposure::Foreground,
-            Arc::new(StopCapability::new(Arc::clone(bots))),
+            Arc::new(StopCapability::new(Arc::downgrade(bots))),
         ),
         (
             CapabilityExposure::Foreground,
-            Arc::new(CloseCapability::new(Arc::clone(bots))),
+            Arc::new(CloseCapability::new(Arc::downgrade(bots))),
         ),
         (
             CapabilityExposure::Foreground,
-            Arc::new(SendCapability::new(Arc::clone(events), Arc::clone(gateway))),
+            Arc::new(SendCapability::new(
+                Arc::clone(events),
+                Arc::downgrade(gateway),
+            )),
         ),
         (
             CapabilityExposure::Both,
             Arc::new(TalkCapability::new(
-                Arc::clone(bots),
+                Arc::downgrade(bots),
                 Arc::clone(foreground_inbox),
             )),
         ),
         (
             CapabilityExposure::Both,
-            Arc::new(QueryBotsCapability::new(Arc::clone(bots))),
+            Arc::new(QueryBotsCapability::new(Arc::downgrade(bots))),
         ),
         (
             CapabilityExposure::Both,
@@ -65,15 +71,23 @@ pub(crate) fn build_kernel_builtins(
     ]
 }
 
+fn upgrade_bots(weak: &Weak<BotPool>) -> Result<Arc<BotPool>> {
+    weak.upgrade().ok_or(KernelError::ShuttingDown)
+}
+
+fn upgrade_gateway(weak: &Weak<Gateway>) -> Result<Arc<Gateway>> {
+    weak.upgrade().ok_or(KernelError::ShuttingDown)
+}
+
 struct SpawnCapability {
     spec: CapabilitySpec,
-    bots: Arc<BotPool>,
+    bots: Weak<BotPool>,
 }
 
 impl SpawnCapability {
     const NAME: &'static str = "spawn";
 
-    fn new(bots: Arc<BotPool>) -> Self {
+    fn new(bots: Weak<BotPool>) -> Self {
         Self {
             spec: CapabilitySpec {
                 name: Self::NAME.to_owned(),
@@ -111,10 +125,8 @@ impl Capability for SpawnCapability {
             .map(str::to_owned);
         let initial_parts = parse_optional_parts(&args)?;
 
-        let record = self
-            .bots
-            .spawn(name, role, instructions, initial_parts)
-            .await?;
+        let bots = upgrade_bots(&self.bots)?;
+        let record = bots.spawn(name, role, instructions, initial_parts).await?;
         Ok(vec![Part::text(
             json!({
                 "bot_id": record.id,
@@ -128,13 +140,13 @@ impl Capability for SpawnCapability {
 
 struct StopCapability {
     spec: CapabilitySpec,
-    bots: Arc<BotPool>,
+    bots: Weak<BotPool>,
 }
 
 impl StopCapability {
     const NAME: &'static str = "stop";
 
-    fn new(bots: Arc<BotPool>) -> Self {
+    fn new(bots: Weak<BotPool>) -> Self {
         Self {
             spec: CapabilitySpec {
                 name: Self::NAME.to_owned(),
@@ -162,7 +174,7 @@ impl Capability for StopCapability {
 
     async fn invoke(&self, args: Value, _ctx: InvokeContext) -> Result<Vec<Part>> {
         let bot_id = BotPool::parse_bot_id(required_str(&args, "bot_id")?)?;
-        let stopped = self.bots.stop(&bot_id).await?;
+        let stopped = upgrade_bots(&self.bots)?.stop(&bot_id).await?;
         Ok(vec![Part::text(
             json!({ "bot_id": bot_id, "stopped": stopped }).to_string(),
         )])
@@ -171,13 +183,13 @@ impl Capability for StopCapability {
 
 struct CloseCapability {
     spec: CapabilitySpec,
-    bots: Arc<BotPool>,
+    bots: Weak<BotPool>,
 }
 
 impl CloseCapability {
     const NAME: &'static str = "close";
 
-    fn new(bots: Arc<BotPool>) -> Self {
+    fn new(bots: Weak<BotPool>) -> Self {
         Self {
             spec: CapabilitySpec {
                 name: Self::NAME.to_owned(),
@@ -205,7 +217,7 @@ impl Capability for CloseCapability {
 
     async fn invoke(&self, args: Value, _ctx: InvokeContext) -> Result<Vec<Part>> {
         let bot_id = BotPool::parse_bot_id(required_str(&args, "bot_id")?)?;
-        let closed = self.bots.close(&bot_id).await?;
+        let closed = upgrade_bots(&self.bots)?.close(&bot_id).await?;
         Ok(vec![Part::text(
             json!({ "bot_id": closed.id, "status": closed.status }).to_string(),
         )])
@@ -215,13 +227,13 @@ impl Capability for CloseCapability {
 struct SendCapability {
     spec: CapabilitySpec,
     events: Arc<dyn EventStore>,
-    gateway: Arc<Gateway>,
+    gateway: Weak<Gateway>,
 }
 
 impl SendCapability {
     const NAME: &'static str = "send";
 
-    fn new(events: Arc<dyn EventStore>, gateway: Arc<Gateway>) -> Self {
+    fn new(events: Arc<dyn EventStore>, gateway: Weak<Gateway>) -> Self {
         Self {
             spec: CapabilitySpec {
                 name: Self::NAME.to_owned(),
@@ -250,10 +262,10 @@ impl SendCapability {
         }
     }
 
-    fn resolve_target(&self, raw: Value) -> Result<Source> {
+    fn resolve_target(gateway: &Gateway, raw: Value) -> Result<Source> {
         if let Some(id_str) = raw.as_str() {
             let sid = SourceId::new(id_str.trim())?;
-            if let Some(found) = self.gateway.active_sources().iter().find(|s| s.id == sid) {
+            if let Some(found) = gateway.active_sources().iter().find(|s| s.id == sid) {
                 return Ok(found.clone());
             }
             let inferred_kind = sid
@@ -277,11 +289,12 @@ impl Capability for SendCapability {
     }
 
     async fn invoke(&self, args: Value, ctx: InvokeContext) -> Result<Vec<Part>> {
+        let gateway = upgrade_gateway(&self.gateway)?;
         let target_val = args
             .get("target")
             .cloned()
             .ok_or_else(|| KernelError::InvalidArgument("missing field 'target'".to_owned()))?;
-        let target = self.resolve_target(target_val)?;
+        let target = Self::resolve_target(&gateway, target_val)?;
 
         let parts = parse_required_parts(&args)?;
 
@@ -302,7 +315,7 @@ impl Capability for SendCapability {
             ))
             .await?
             .into_event();
-        let delivered_sessions = self.gateway.push_channel_event(&event);
+        let delivered_sessions = gateway.push_channel_event(&event);
 
         Ok(vec![Part::text(
             json!({
@@ -317,14 +330,14 @@ impl Capability for SendCapability {
 
 struct TalkCapability {
     spec: CapabilitySpec,
-    bots: Arc<BotPool>,
+    bots: Weak<BotPool>,
     foreground_inbox: Arc<PriorityInbox>,
 }
 
 impl TalkCapability {
     const NAME: &'static str = "talk";
 
-    fn new(bots: Arc<BotPool>, foreground_inbox: Arc<PriorityInbox>) -> Self {
+    fn new(bots: Weak<BotPool>, foreground_inbox: Arc<PriorityInbox>) -> Self {
         Self {
             spec: CapabilitySpec {
                 name: Self::NAME.to_owned(),
@@ -387,7 +400,7 @@ impl Capability for TalkCapability {
         }
 
         let bot_id = BotPool::parse_bot_id(to)?;
-        self.bots
+        upgrade_bots(&self.bots)?
             .talk(&ctx.caller, &bot_id, parts, priority)
             .await?;
         Ok(vec![Part::text(
@@ -398,13 +411,13 @@ impl Capability for TalkCapability {
 
 struct QueryBotsCapability {
     spec: CapabilitySpec,
-    bots: Arc<BotPool>,
+    bots: Weak<BotPool>,
 }
 
 impl QueryBotsCapability {
     const NAME: &'static str = "query_bots";
 
-    fn new(bots: Arc<BotPool>) -> Self {
+    fn new(bots: Weak<BotPool>) -> Self {
         Self {
             spec: CapabilitySpec {
                 name: Self::NAME.to_owned(),
@@ -442,15 +455,12 @@ impl Capability for QueryBotsCapability {
     }
 
     async fn invoke(&self, args: Value, _ctx: InvokeContext) -> Result<Vec<Part>> {
+        let bots = upgrade_bots(&self.bots)?;
         if let Some(raw_id) = args.get("bot_id").and_then(Value::as_str)
             && !raw_id.trim().is_empty()
         {
             let id = BotPool::parse_bot_id(raw_id)?;
-            let record = self
-                .bots
-                .get(&id)
-                .await?
-                .ok_or(KernelError::BotNotFound(id))?;
+            let record = bots.get(&id).await?.ok_or(KernelError::BotNotFound(id))?;
             return Ok(vec![Part::text(
                 serde_json::to_string(&record).unwrap_or_else(|_| "{}".to_owned()),
             )]);
@@ -481,8 +491,7 @@ impl Capability for QueryBotsCapability {
             .unwrap_or(20)
             .clamp(1, 100);
 
-        let page = self
-            .bots
+        let page = bots
             .query(&BotQuery {
                 status,
                 keyword,
