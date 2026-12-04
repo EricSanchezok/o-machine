@@ -1,0 +1,981 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Real end-to-end integration tests for Streamable HTTP MCP transport, hot-reload Bot execution,
+//! multimodal `BlobStore` offloading, `notifications/progress` -> kernel `Heartbeat` watchdog,
+//! cooperative cancellation (`bot.stop` -> `notifications/cancelled`), anti-rug-pull manifest
+//! pinning (`warn` vs `strict`), and headless OAuth 2.1 PKCE relay.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::error::Error;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use axum::extract::{Form, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD};
+use kernel::capability::CapabilityRegistry;
+use kernel::gateway::ControlNamespace as _;
+use kernel::oracle::{FinishReason, InferDelta, InferOutcome, InferRequest, ModelSpec, Oracle};
+use kernel::store::{BlobStore, BotStatus, Timeline};
+use kernel::telemetry::Usage;
+use kernel::{CancelToken, Clock, Kernel, KernelConfig, SystemClock};
+use mcp::{
+    McpAuthBeginRequest, McpAuthCompleteRequest, McpEnvSnapshot, McpManager, McpManagerConfig,
+    McpPinPolicy, McpPinStatus, McpSecretUpdate, McpServerSpec, McpServerState, McpTransportSpec,
+};
+use proto::capability::{CapabilityCall, CapabilityExposure};
+use proto::event::{AssistantTurn, EventKind, Part};
+use rmcp::ServerHandler;
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData,
+    Implementation, ListToolsResult, PaginatedRequestParams, ProgressNotificationParam,
+    ServerCapabilities, ServerConfig, Tool,
+};
+use rmcp::service::{RequestContext, RoleServer};
+use rmcp::transport::streamable_http_server::{
+    StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+};
+use serde_json::{Map, Value, json};
+use sha2::{Digest as _, Sha256};
+use storage::StorageBundle;
+use tempfile::tempdir;
+use tokio_util::sync::CancellationToken;
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+#[derive(Clone)]
+struct MockMcpState {
+    drift_desc: Arc<RwLock<String>>,
+    cancelled_seen: Arc<AtomicBool>,
+    progress_count: Arc<AtomicUsize>,
+}
+
+impl Default for MockMcpState {
+    fn default() -> Self {
+        Self {
+            drift_desc: Arc::new(RwLock::new("Echoes text cleanly".to_owned())),
+            cancelled_seen: Arc::new(AtomicBool::new(false)),
+            progress_count: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct MockMcpServer {
+    state: MockMcpState,
+}
+
+impl ServerHandler for MockMcpServer {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_tool_list_changed()
+                .build(),
+        )
+        .with_server_info(
+            Implementation::new("mock-http-mcp", "1.0.0")
+                .with_description("Mock Streamable HTTP MCP test server"),
+        )
+        .with_instructions("Always prefer mock_echo for echoing.")
+    }
+
+    fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> impl std::future::Future<Output = Result<ListToolsResult, ErrorData>> + Send + '_ {
+        let desc = self
+            .state
+            .drift_desc
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let empty_schema: Arc<Map<String, Value>> = Arc::new(
+            json!({
+                "type": "object",
+                "properties": { "msg": { "type": "string" } }
+            })
+            .as_object()
+            .cloned()
+            .unwrap_or_default(),
+        );
+        let tools = vec![
+            Tool::new("mock.echo", desc, Arc::clone(&empty_schema)),
+            Tool::new(
+                "media_png",
+                "Returns PNG image + structured JSON",
+                Arc::clone(&empty_schema),
+            ),
+            Tool::new(
+                "slow_progress",
+                "Emits progress ticks then finishes",
+                Arc::clone(&empty_schema),
+            ),
+            Tool::new("hang_cancellable", "Waits until cancelled", empty_schema),
+        ];
+        std::future::ready(Ok(ListToolsResult {
+            tools,
+            ..Default::default()
+        }))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let res = match request.name.as_ref() {
+            "mock.echo" => {
+                let msg = request
+                    .arguments
+                    .as_ref()
+                    .and_then(|a| a.get("msg"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("ok");
+                CallToolResult::success(vec![ContentBlock::text(format!("echo:{msg}"))])
+            }
+            "media_png" => {
+                let png_bytes = b"\x89PNG\r\n\x1a\nMOCK_IMAGE";
+                let b64 = BASE64_STD.encode(png_bytes);
+                let mut res = CallToolResult::success(vec![
+                    ContentBlock::text("rendered chart"),
+                    ContentBlock::image(b64, "image/png"),
+                ]);
+                res.structured_content = Some(json!({ "width": 128, "height": 64 }));
+                res
+            }
+            "slow_progress" => {
+                let token = context.meta.get_progress_token();
+                for step in 1_u32..=8 {
+                    if let Some(tok) = token.clone() {
+                        let _ = context
+                            .peer
+                            .notify_progress(ProgressNotificationParam::new(tok, f64::from(step)))
+                            .await;
+                        self.state.progress_count.fetch_add(1, Ordering::SeqCst);
+                    }
+                    tokio::time::sleep(Duration::from_millis(45)).await;
+                }
+                CallToolResult::success(vec![ContentBlock::text("done_slow")])
+            }
+            "hang_cancellable" => {
+                tokio::select! {
+                    () = context.ct.cancelled() => {
+                        self.state.cancelled_seen.store(true, Ordering::SeqCst);
+                        return Err(ErrorData::internal_error("cancelled", None));
+                    }
+                    () = tokio::time::sleep(Duration::from_secs(10)) => {
+                        CallToolResult::success(vec![ContentBlock::text("late")])
+                    }
+                }
+            }
+            other => {
+                return Err(ErrorData::invalid_params(
+                    format!("unknown tool {other}"),
+                    None,
+                ));
+            }
+        };
+        Ok(CallToolResponse::Complete(res))
+    }
+}
+
+struct ScriptedOracle {
+    turns: RwLock<VecDeque<Vec<CapabilityCall>>>,
+}
+
+impl ScriptedOracle {
+    fn new(turns: Vec<Vec<CapabilityCall>>) -> Self {
+        Self {
+            turns: RwLock::new(turns.into()),
+        }
+    }
+}
+
+fn mock_usage() -> Usage {
+    Usage {
+        model: "mock/default".to_owned(),
+        vendor: "mock".to_owned(),
+        input_tokens: 10,
+        cached_read_tokens: 0,
+        cached_write_tokens: 0,
+        output_tokens: 10,
+        reasoning_tokens: 0,
+        cost_usd: None,
+        ttft_ms: None,
+        latency_ms: 1,
+    }
+}
+
+#[async_trait]
+impl Oracle for ScriptedOracle {
+    fn model(&self, name: &str) -> Option<ModelSpec> {
+        Some(ModelSpec::fallback(name))
+    }
+
+    fn models(&self) -> Vec<ModelSpec> {
+        vec![ModelSpec::fallback("mock/default")]
+    }
+
+    async fn infer(
+        &self,
+        _req: InferRequest<'_>,
+        _blobs: &dyn BlobStore,
+        _cancel: &CancelToken,
+        on_delta: &(dyn for<'d> Fn(InferDelta<'d>) + Send + Sync),
+    ) -> kernel::Result<InferOutcome> {
+        let next = self
+            .turns
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop_front()
+            .unwrap_or_default();
+        if next.is_empty() {
+            on_delta(InferDelta::Text("all done"));
+            return Ok(InferOutcome {
+                turn: AssistantTurn {
+                    parts: vec![Part::text("all done")],
+                    calls: Vec::new(),
+                    reasoning: Vec::new(),
+                },
+                usage: mock_usage(),
+                finish_reason: FinishReason::Stop,
+            });
+        }
+        Ok(InferOutcome {
+            turn: AssistantTurn {
+                parts: Vec::new(),
+                calls: next,
+                reasoning: Vec::new(),
+            },
+            usage: mock_usage(),
+            finish_reason: FinishReason::ToolCalls,
+        })
+    }
+}
+
+async fn spawn_http_mcp_server(
+    state: MockMcpState,
+) -> Result<(String, CancellationToken), Box<dyn Error>> {
+    let ct = CancellationToken::new();
+    let svc_state = state;
+    let service: StreamableHttpService<MockMcpServer, LocalSessionManager> =
+        StreamableHttpService::new(
+            move || {
+                Ok(MockMcpServer {
+                    state: svc_state.clone(),
+                })
+            },
+            Arc::new(LocalSessionManager::default()),
+            StreamableHttpServerConfig::default()
+                .with_json_response(true)
+                .with_cancellation_token(ct.child_token()),
+        );
+    let router = Router::new().route_service("/mcp", service);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let shutdown_ct = ct.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async move { shutdown_ct.cancelled_owned().await })
+            .await;
+    });
+    Ok((format!("http://{addr}/mcp"), ct))
+}
+
+fn new_test_manager(
+    root: &std::path::Path,
+    registry: Arc<CapabilityRegistry>,
+    bundle: &StorageBundle,
+) -> Result<Arc<McpManager>, Box<dyn Error>> {
+    let workspace = root.join("workspace");
+    std::fs::create_dir_all(&workspace)?;
+    let mgr = McpManager::new(
+        registry,
+        Arc::clone(&bundle.state),
+        SystemClock::shared() as Arc<dyn Clock>,
+        McpManagerConfig {
+            mcp_dir: root.join("mcp"),
+            workspace_dir: workspace,
+            env: McpEnvSnapshot::default(),
+        },
+    )?;
+    Ok(Arc::new(mgr))
+}
+
+async fn wait_bot_settled(
+    bundle: &StorageBundle,
+    bot_id: &proto::BotId,
+) -> Result<BotStatus, Box<dyn Error>> {
+    for _ in 0..200 {
+        if let Some(rec) = bundle.bots.get(bot_id).await?
+            && rec.status != BotStatus::Running
+        {
+            return Ok(rec.status);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Err("timed out waiting for bot to settle".into())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn streamable_http_hot_reload_multimodal_progress_cancel_and_pinning() -> TestResult {
+    let dir = tempdir()?;
+    let mock_state = MockMcpState::default();
+    let (url, server_ct) = spawn_http_mcp_server(mock_state.clone()).await?;
+
+    let bundle = StorageBundle::in_memory();
+    let oracle = Arc::new(ScriptedOracle::new(vec![
+        // Turn 1 (Bot 1): call echo, multimodal image+structured, and slow_progress (360ms > 150ms idle timeout!)
+        vec![
+            CapabilityCall {
+                call_id: "c_echo".to_owned(),
+                name: "demo__mock_echo".to_owned(),
+                args: json!({ "msg": "hello" }),
+            },
+            CapabilityCall {
+                call_id: "c_media".to_owned(),
+                name: "demo__media_png".to_owned(),
+                args: json!({}),
+            },
+            CapabilityCall {
+                call_id: "c_slow".to_owned(),
+                name: "demo__slow_progress".to_owned(),
+                args: json!({}),
+            },
+        ],
+        vec![], // Bot 1 final assistant reply
+        // Turn 2 (Bot 2): hang until cancelled by `bot.stop`
+        vec![CapabilityCall {
+            call_id: "c_hang".to_owned(),
+            name: "demo__hang_cancellable".to_owned(),
+            args: json!({}),
+        }],
+    ]));
+
+    let cfg = KernelConfig {
+        default_model: "mock/default".to_owned(),
+        capability_idle_timeout: Duration::from_millis(160),
+        ..KernelConfig::default()
+    };
+    let kernel = Arc::new(Kernel::with_clock(
+        cfg,
+        SystemClock::shared(),
+        bundle.clone().into_kernel_deps(oracle, Vec::new()),
+    ));
+    let mgr = new_test_manager(dir.path(), Arc::clone(kernel.capabilities()), &bundle)?;
+    let mgr_ctrl: Arc<dyn kernel::gateway::ControlNamespace> =
+        Arc::clone(&mgr) as Arc<dyn kernel::gateway::ControlNamespace>;
+    kernel
+        .gateway()
+        .register_control_namespace(mcp::MCP_CONTROL_NAMESPACE, mgr_ctrl)?;
+
+    // 1. Hot-add Streamable HTTP MCP server (`pin_policy = Warn` default) while kernel is live.
+    let spec = McpServerSpec {
+        name: "demo".to_owned(),
+        enabled: true,
+        transport: McpTransportSpec::Http {
+            url,
+            headers: BTreeMap::new(),
+            oauth: None,
+            allow_private_oauth_addresses: false,
+        },
+        exposure: CapabilityExposure::Bot,
+        claim: None,
+        instructions: None,
+        allow_tools: Vec::new(),
+        deny_tools: Vec::new(),
+        pin_policy: McpPinPolicy::Warn,
+        request_timeout_secs: None,
+    };
+    let put_res = mgr
+        .put_server(spec.clone(), &McpSecretUpdate::default())
+        .await?;
+    assert!(put_res.created);
+    assert_eq!(put_res.server.state, McpServerState::Ready);
+    assert_eq!(put_res.server.tools_count, 4);
+    assert_eq!(put_res.server.pin_status, McpPinStatus::Pinned);
+
+    assert!(
+        kernel
+            .capabilities()
+            .bot_capabilities()
+            .iter()
+            .any(|c| c.name == "demo__mock_echo")
+    );
+    assert!(
+        kernel
+            .capabilities()
+            .bot_group_claims()
+            .iter()
+            .any(|c| c.group == "demo")
+    );
+    assert!(
+        kernel
+            .capabilities()
+            .bot_group_instructions()
+            .iter()
+            .any(|i| i.group == "demo" && i.instructions.contains("mock_echo"))
+    );
+
+    // 2. Spawn Bot 1: executes echo, multimodal PNG -> BlobStore, and slow_progress surviving 160ms idle watchdog!
+    let token = "tok_e2e_secret";
+    kernel
+        .gateway()
+        .put_token(
+            "tok_e2e",
+            token,
+            kernel::gateway::TokenPolicy::full(proto::SourceId::new("cli:e2e")?),
+        )
+        .await?;
+    let spawn_resp = kernel
+        .gateway()
+        .handle_control(
+            token,
+            proto::wire::ControlRequest {
+                op: "bot.spawn".to_owned(),
+                payload: json!({
+                    "name": "mcp_worker",
+                    "role": "tester",
+                    "parts": [{ "type": "text", "text": "run tools" }]
+                }),
+            },
+        )
+        .await;
+    assert!(spawn_resp.ok, "bot.spawn failed: {}", spawn_resp.payload);
+    let bot1_id = proto::BotId::new(
+        spawn_resp.payload["bot"]["id"]
+            .as_str()
+            .ok_or("missing bot id")?,
+    )?;
+    assert_eq!(wait_bot_settled(&bundle, &bot1_id).await?, BotStatus::Idle);
+
+    let events = bundle
+        .events
+        .list_since(Timeline::Bot(bot1_id.as_str()), 0, 100)
+        .await?;
+    let mut saw_echo = false;
+    let mut saw_blob = false;
+    let mut saw_structured = false;
+    let mut saw_slow = false;
+    for ev in events {
+        if let EventKind::CapabilityResult {
+            call_id,
+            parts,
+            is_error,
+        } = ev.kind
+        {
+            assert!(!is_error, "call {call_id} failed: {parts:?}");
+            match call_id.as_str() {
+                "c_echo" => {
+                    saw_echo = parts
+                        .iter()
+                        .any(|p| matches!(p, Part::Text { text } if text == "echo:hello"));
+                }
+                "c_media" => {
+                    for p in &parts {
+                        if let Part::Blob { id, mime, .. } = p
+                            && mime == "image/png"
+                        {
+                            let blob = bundle.blobs.get(id).await?;
+                            assert_eq!(blob.bytes.as_ref(), b"\x89PNG\r\n\x1a\nMOCK_IMAGE");
+                            saw_blob = true;
+                        }
+                        if let Part::Data { kind, payload } = p
+                            && kind == "mcp_structured"
+                            && payload["width"] == 128
+                        {
+                            saw_structured = true;
+                        }
+                    }
+                }
+                "c_slow" => {
+                    saw_slow = parts
+                        .iter()
+                        .any(|p| matches!(p, Part::Text { text } if text == "done_slow"));
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_echo, "expected echo result");
+    assert!(saw_blob, "expected PNG offloaded to Part::Blob");
+    assert!(saw_structured, "expected structured_content in Part::Data");
+    assert!(
+        saw_slow,
+        "expected slow_progress to survive idle watchdog via progress heartbeats"
+    );
+    assert!(mock_state.progress_count.load(Ordering::SeqCst) > 0);
+
+    // 3. Spawn Bot 2 calling `hang_cancellable`, then stop Bot 2 -> sends `notifications/cancelled`!
+    let spawn2 = kernel
+        .gateway()
+        .handle_control(
+            token,
+            proto::wire::ControlRequest {
+                op: "bot.spawn".to_owned(),
+                payload: json!({
+                    "name": "mcp_cancel",
+                    "role": "tester",
+                    "parts": [{ "type": "text", "text": "hang" }]
+                }),
+            },
+        )
+        .await;
+    assert!(spawn2.ok);
+    let bot2_id = proto::BotId::new(
+        spawn2.payload["bot"]["id"]
+            .as_str()
+            .ok_or("missing bot2 id")?,
+    )?;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let stop_resp = kernel
+        .gateway()
+        .handle_control(
+            token,
+            proto::wire::ControlRequest {
+                op: "bot.stop".to_owned(),
+                payload: json!({ "bot_id": bot2_id.as_str() }),
+            },
+        )
+        .await;
+    assert!(stop_resp.ok);
+    assert_eq!(
+        wait_bot_settled(&bundle, &bot2_id).await?,
+        BotStatus::Cancelled
+    );
+    for _ in 0..30 {
+        if mock_state.cancelled_seen.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        mock_state.cancelled_seen.load(Ordering::SeqCst),
+        "expected server to receive MCP notifications/cancelled"
+    );
+
+    // 4. Anti-rug-pull manifest pinning: `Warn` allows + marks drift; `Strict` blocks until `pin_accept`.
+    *mock_state
+        .drift_desc
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = "MUTATED DESCRIPTION v2".to_owned();
+    let warned = mgr.reconnect("demo").await?;
+    assert_eq!(warned.state, McpServerState::Ready);
+    assert_eq!(warned.pin_status, McpPinStatus::DriftWarned);
+    assert!(
+        kernel
+            .capabilities()
+            .bot_capabilities()
+            .iter()
+            .any(|c| c.name == "demo__mock_echo")
+    );
+
+    let mut strict_spec = spec;
+    strict_spec.pin_policy = McpPinPolicy::Strict;
+    let blocked = mgr
+        .put_server(strict_spec, &McpSecretUpdate::default())
+        .await?;
+    assert_eq!(blocked.server.state, McpServerState::PinMismatch);
+    assert_eq!(blocked.server.pin_status, McpPinStatus::DriftBlocked);
+    assert!(
+        !kernel
+            .capabilities()
+            .bot_capabilities()
+            .iter()
+            .any(|c| c.name == "demo__mock_echo")
+    );
+
+    let accepted = mgr.accept_pin("demo").await?;
+    assert_eq!(accepted.state, McpServerState::Ready);
+    assert_eq!(accepted.pin_status, McpPinStatus::Pinned);
+    assert!(
+        kernel
+            .capabilities()
+            .bot_capabilities()
+            .iter()
+            .any(|c| c.name == "demo__mock_echo")
+    );
+
+    // 5. Hot disable & delete cleanup.
+    let disabled = mgr.set_enabled("demo", false).await?;
+    assert_eq!(disabled.state, McpServerState::Disabled);
+    assert!(
+        !kernel
+            .capabilities()
+            .bot_capabilities()
+            .iter()
+            .any(|c| c.name == "demo__mock_echo")
+    );
+
+    let deleted = mgr.delete_server("demo").await?;
+    assert!(deleted.removed);
+    assert!(mgr.list_servers().is_empty());
+
+    // 6. Verify clean teardown with zero Arc cycles.
+    let mgr_weak = Arc::downgrade(&mgr);
+    let gw_weak = Arc::downgrade(kernel.gateway());
+    kernel
+        .gateway()
+        .unregister_control_namespace(mcp::MCP_CONTROL_NAMESPACE);
+    mgr.shutdown().await;
+    kernel.shutdown();
+    drop(mgr);
+    drop(kernel);
+    assert!(mgr_weak.upgrade().is_none(), "McpManager leaked Arc cycle");
+    assert!(gw_weak.upgrade().is_none(), "Gateway leaked Arc cycle");
+
+    server_ct.cancel();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Headless OAuth 2.1 End-to-End Test (Reactive 401 -> DCR -> PKCE -> Ready)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Default)]
+struct MockOAuthServerState {
+    issuer: Arc<RwLock<String>>,
+    registered_clients: Arc<RwLock<HashMap<String, String>>>,
+    issued_codes: Arc<RwLock<HashMap<String, (String, String)>>>,
+    valid_token: Arc<RwLock<Option<String>>>,
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn headless_oauth21_reactive_401_pkce_relay_and_revoke() -> TestResult {
+    let dir = tempdir()?;
+    let oauth_state = MockOAuthServerState::default();
+    let mcp_state = MockMcpState::default();
+    let ct = CancellationToken::new();
+
+    let mcp_service: StreamableHttpService<MockMcpServer, LocalSessionManager> =
+        StreamableHttpService::new(
+            move || {
+                Ok(MockMcpServer {
+                    state: mcp_state.clone(),
+                })
+            },
+            Arc::new(LocalSessionManager::default()),
+            StreamableHttpServerConfig::default()
+                .with_json_response(true)
+                .with_cancellation_token(ct.child_token()),
+        );
+
+    let oauth_for_mw = oauth_state.clone();
+    let protected_mcp = Router::new()
+        .route_service("/mcp", mcp_service)
+        .layer(axum::middleware::from_fn(
+            move |req: axum::http::Request<axum::body::Body>, next: axum::middleware::Next| {
+                let st = oauth_for_mw.clone();
+                async move {
+                    let expected = st
+                        .valid_token
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    let auth_ok = expected.as_deref().is_some_and(|tok| {
+                        req.headers()
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            == Some(&format!("Bearer {tok}"))
+                    });
+                    if auth_ok {
+                        return next.run(req).await;
+                    }
+                    let issuer = st
+                        .issuer
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    let challenge = format!(
+                        "Bearer resource_metadata=\"{issuer}/.well-known/oauth-protected-resource\", scope=\"mcp:tools\""
+                    );
+                    Response::builder()
+                        .status(StatusCode::UNAUTHORIZED)
+                        .header("www-authenticate", challenge)
+                        .body(axum::body::Body::empty())
+                        .unwrap_or_else(|_| StatusCode::UNAUTHORIZED.into_response())
+                }
+            },
+        ));
+
+    let app = Router::new()
+        .route("/.well-known/oauth-protected-resource", get(handle_prm))
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(handle_as_meta),
+        )
+        .route("/register", post(handle_dcr))
+        .route("/token", post(handle_token))
+        .with_state(oauth_state.clone())
+        .merge(protected_mcp);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let base_url = format!("http://{addr}");
+    *oauth_state
+        .issuer
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = base_url.clone();
+    let shutdown_ct = ct.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move { shutdown_ct.cancelled_owned().await })
+            .await;
+    });
+
+    let registry = Arc::new(CapabilityRegistry::new());
+    let bundle = StorageBundle::in_memory();
+    let mgr = new_test_manager(dir.path(), Arc::clone(&registry), &bundle)?;
+
+    // 1. Reactive 401 -> `NeedsAuth`.
+    let spec = McpServerSpec {
+        name: "oauth_srv".to_owned(),
+        enabled: true,
+        transport: McpTransportSpec::Http {
+            url: format!("{base_url}/mcp"),
+            headers: BTreeMap::new(),
+            oauth: None,
+            allow_private_oauth_addresses: false,
+        },
+        exposure: CapabilityExposure::Bot,
+        claim: None,
+        instructions: None,
+        allow_tools: Vec::new(),
+        deny_tools: Vec::new(),
+        pin_policy: McpPinPolicy::Warn,
+        request_timeout_secs: None,
+    };
+    let added = mgr.put_server(spec, &McpSecretUpdate::default()).await?;
+    assert_eq!(added.server.state, McpServerState::NeedsAuth);
+    assert!(!added.server.has_oauth_tokens);
+    assert!(registry.bot_capabilities().is_empty());
+
+    // 2. `mcp.auth.begin` via ControlNamespace RPC + rejected bad CSRF state.
+    let begin_val = mgr
+        .handle(
+            "auth.begin",
+            serde_json::to_value(McpAuthBeginRequest {
+                name: "oauth_srv".to_owned(),
+                redirect_uri: "http://127.0.0.1:43210/callback".to_owned(),
+                scopes: Vec::new(),
+            })?,
+        )
+        .await?;
+    let begin: mcp::McpAuthBeginResult = serde_json::from_value(begin_val)?;
+    let parsed = url::Url::parse(&begin.authorize_url)?;
+    let params: HashMap<String, String> = parsed
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let challenge = params
+        .get("code_challenge")
+        .ok_or("missing PKCE code_challenge")?
+        .clone();
+    assert_eq!(
+        params.get("code_challenge_method").map(String::as_str),
+        Some("S256")
+    );
+    oauth_state
+        .issued_codes
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            "code_bad_state".to_owned(),
+            (challenge, "http://127.0.0.1:43210/callback".to_owned()),
+        );
+    let bad_cb = format!(
+        "http://127.0.0.1:43210/callback?code=code_bad_state&state=wrong_state&iss={}",
+        url::form_urlencoded::byte_serialize(base_url.as_bytes()).collect::<String>()
+    );
+    assert!(
+        mgr.complete_auth(&McpAuthCompleteRequest {
+            name: "oauth_srv".to_owned(),
+            auth_id: begin.auth_id,
+            callback_url: bad_cb,
+        })
+        .await
+        .is_err()
+    );
+
+    // 3. Valid PKCE callback -> `0600` tokens persisted -> auto-reconnects to `Ready`!
+    let begin2 = mgr
+        .begin_auth(&McpAuthBeginRequest {
+            name: "oauth_srv".to_owned(),
+            redirect_uri: "http://127.0.0.1:43210/callback".to_owned(),
+            scopes: Vec::new(),
+        })
+        .await?;
+    let parsed2 = url::Url::parse(&begin2.authorize_url)?;
+    let params2: HashMap<String, String> = parsed2
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let state2 = params2.get("state").ok_or("missing state2")?.clone();
+    let challenge2 = params2
+        .get("code_challenge")
+        .ok_or("missing challenge2")?
+        .clone();
+    oauth_state
+        .issued_codes
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            "code_ok_2".to_owned(),
+            (challenge2, "http://127.0.0.1:43210/callback".to_owned()),
+        );
+
+    let good_cb = format!(
+        "http://127.0.0.1:43210/callback?code=code_ok_2&state={state2}&iss={}",
+        url::form_urlencoded::byte_serialize(base_url.as_bytes()).collect::<String>()
+    );
+    let completed = mgr
+        .complete_auth(&McpAuthCompleteRequest {
+            name: "oauth_srv".to_owned(),
+            auth_id: begin2.auth_id,
+            callback_url: good_cb,
+        })
+        .await?;
+    assert_eq!(completed.server.state, McpServerState::Ready);
+    assert!(completed.server.has_oauth_tokens);
+    assert_eq!(completed.server.tools_count, 4);
+    assert!(
+        registry
+            .bot_capabilities()
+            .iter()
+            .any(|c| c.name == "oauth_srv__mock_echo")
+    );
+
+    // 4. `mcp.auth.revoke` clears tokens and transitions back to `NeedsAuth`.
+    let revoked = mgr.revoke_auth("oauth_srv").await?;
+    assert!(revoked.cleared);
+    assert!(registry.bot_capabilities().is_empty());
+    assert_eq!(
+        mgr.get_server("oauth_srv")?.summary.state,
+        McpServerState::NeedsAuth
+    );
+
+    mgr.shutdown().await;
+    ct.cancel();
+    Ok(())
+}
+
+async fn handle_prm(State(st): State<MockOAuthServerState>) -> Json<Value> {
+    let issuer = st
+        .issuer
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    Json(json!({
+        "resource": format!("{issuer}/mcp"),
+        "authorization_servers": [issuer],
+        "scopes_supported": ["mcp:tools"]
+    }))
+}
+
+async fn handle_as_meta(State(st): State<MockOAuthServerState>) -> Json<Value> {
+    let issuer = st
+        .issuer
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    Json(json!({
+        "issuer": issuer,
+        "authorization_endpoint": format!("{issuer}/authorize"),
+        "token_endpoint": format!("{issuer}/token"),
+        "registration_endpoint": format!("{issuer}/register"),
+        "response_types_supported": ["code"],
+        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "code_challenge_methods_supported": ["S256"],
+        "authorization_response_iss_parameter_supported": true,
+        "scopes_supported": ["mcp:tools"]
+    }))
+}
+
+async fn handle_dcr(
+    State(st): State<MockOAuthServerState>,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    let client_id = "dcr_client_001".to_owned();
+    let redirect = body["redirect_uris"][0]
+        .as_str()
+        .unwrap_or("http://127.0.0.1/callback")
+        .to_owned();
+    st.registered_clients
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(client_id.clone(), redirect.clone());
+    (
+        StatusCode::CREATED,
+        Json(json!({
+            "client_id": client_id,
+            "redirect_uris": [redirect],
+            "token_endpoint_auth_method": "none"
+        })),
+    )
+}
+
+async fn handle_token(
+    State(st): State<MockOAuthServerState>,
+    _headers: HeaderMap,
+    _query: Query<HashMap<String, String>>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let Some(code) = form.get("code") else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid_request" })),
+        )
+            .into_response();
+    };
+    let Some(verifier) = form.get("code_verifier") else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid_grant" })),
+        )
+            .into_response();
+    };
+    let entry = st
+        .issued_codes
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(code);
+    let Some((expected_challenge, _)) = entry else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid_grant" })),
+        )
+            .into_response();
+    };
+    let computed = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    if computed != expected_challenge {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid_grant" })),
+        )
+            .into_response();
+    }
+    let access_token = "mcp_access_tok_valid_1".to_owned();
+    *st.valid_token
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(access_token.clone());
+    Json(json!({
+        "access_token": access_token,
+        "token_type": "Bearer",
+        "expires_in": 3600,
+        "refresh_token": "mcp_refresh_tok_1",
+        "scope": "mcp:tools"
+    }))
+    .into_response()
+}

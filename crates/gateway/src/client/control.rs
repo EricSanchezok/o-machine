@@ -215,7 +215,7 @@ impl OMachineClient {
     }
 
     /// Invokes a Control Plane RPC and maps `ok == false` payloads to structured [`GatewayError`].
-    pub(super) async fn control_ok(&self, op: &str, payload: Value) -> Result<Value> {
+    pub async fn control_ok(&self, op: &str, payload: Value) -> Result<Value> {
         let resp = self.control(op, payload).await?;
         if !resp.ok {
             return Err(control_failure_error(op, &resp.payload));
@@ -232,7 +232,9 @@ pub(super) fn control_failure_error(op: &str, payload: &Value) -> GatewayError {
     match payload.get("code").and_then(Value::as_str) {
         Some("unauthorized") => GatewayError::Unauthorized(msg.to_owned()),
         Some("invalid_argument") => GatewayError::InvalidArgument(msg.to_owned()),
-        Some("not_found") => GatewayError::NotFound(msg.to_owned()),
+        Some("not_found" | "capability_not_found" | "bot_not_found" | "blob_not_found") => {
+            GatewayError::NotFound(msg.to_owned())
+        }
         _ => GatewayError::Http {
             status: 400,
             message: format!("{op}: {msg}"),

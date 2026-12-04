@@ -14,10 +14,11 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use gateway::GatewayServer;
-use kernel::gateway::{IdentitySink, PairingPolicy};
+use kernel::gateway::{ControlNamespace, IdentitySink, PairingPolicy};
 use kernel::identity::{RecoveryKey, SigningKeySecret};
 use kernel::oracle::Oracle;
-use kernel::{Kernel, KernelError, StoreErrorKind, SystemClock};
+use kernel::{Clock, Kernel, KernelError, StoreErrorKind, SystemClock};
+use mcp::{MCP_CONTROL_NAMESPACE, McpManager, McpManagerConfig};
 use proto::MachineId;
 use proto::identity::{IdentityLog, PairingTicket, PairingTicketSummary, SignedIdentityProfile};
 use storage::StorageBundle;
@@ -78,6 +79,7 @@ pub struct ServerDaemon {
     shutdown_timeout: Duration,
     preflight: PreflightReport,
     kernel: Arc<Kernel>,
+    mcp: Arc<McpManager>,
     gateway_server: GatewayServer,
     startup_pairing: Option<StartupPairing>,
     generated_recovery_key: Option<RecoveryKey>,
@@ -127,7 +129,7 @@ impl ServerDaemon {
         let deps = storage.clone().into_kernel_deps(oracle_impl, Vec::new());
         let kernel = Arc::new(Kernel::with_clock(
             opts.config.to_kernel_config(),
-            clock,
+            Arc::clone(&clock),
             deps,
         ));
 
@@ -143,6 +145,23 @@ impl ServerDaemon {
             )
             .await?;
         let _ = kernel.recover().await?;
+
+        let mcp_env = crate::env::build_mcp_env_snapshot(&layout.secrets_env_path())?;
+        let mcp = Arc::new(McpManager::new(
+            Arc::clone(kernel.capabilities()),
+            Arc::clone(&storage.state),
+            clock as Arc<dyn Clock>,
+            McpManagerConfig {
+                mcp_dir: layout.mcp_dir().to_path_buf(),
+                workspace_dir: layout.workspace_dir().to_path_buf(),
+                env: mcp_env,
+            },
+        )?);
+        let mcp_ctrl: Arc<dyn ControlNamespace> = Arc::clone(&mcp) as Arc<dyn ControlNamespace>;
+        kernel
+            .gateway()
+            .register_control_namespace(MCP_CONTROL_NAMESPACE, mcp_ctrl)?;
+        let _ = mcp.recover().await?;
 
         let startup_pairing =
             maybe_mint_startup_pairing(&kernel, opts.startup_pairing, advertised).await?;
@@ -172,6 +191,7 @@ impl ServerDaemon {
             shutdown_timeout,
             preflight,
             kernel,
+            mcp,
             gateway_server,
             startup_pairing,
             generated_recovery_key: outcome.recovery_key,
@@ -221,6 +241,13 @@ impl ServerDaemon {
         &self.kernel
     }
 
+    /// Returns the running [`McpManager`] extension handle.
+    #[inline]
+    #[must_use]
+    pub fn mcp(&self) -> &Arc<McpManager> {
+        &self.mcp
+    }
+
     /// Returns the open peer startup pairing ticket if one was minted during startup.
     #[inline]
     #[must_use]
@@ -267,6 +294,12 @@ impl ServerDaemon {
                 }
             }
         }
+
+        let _ = self
+            .kernel
+            .gateway()
+            .unregister_control_namespace(MCP_CONTROL_NAMESPACE);
+        self.mcp.shutdown().await;
 
         self.kernel.shutdown();
         if let Some(mut task) = self.kernel_task.take() {
@@ -353,6 +386,12 @@ impl IdentitySink for KeystoreIdentitySink {
 impl Drop for ServerDaemon {
     fn drop(&mut self) {
         self.gateway_server.shutdown();
+        let _ = self
+            .kernel
+            .gateway()
+            .unregister_control_namespace(MCP_CONTROL_NAMESPACE);
+        self.mcp.abort_all();
+
         self.kernel.shutdown();
         if let Some(task) = self.server_task.take() {
             task.abort();

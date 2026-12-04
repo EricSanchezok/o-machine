@@ -1,0 +1,346 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Unit and contract tests for `extensions/mcp`: schema normalization, tool-name sanitization,
+//! manifest hashing, import parsing, and `0600` secret/OAuth vault invariants.
+
+use std::collections::{BTreeMap, HashSet};
+use std::error::Error;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use mcp::schema::{
+    ToolManifestEntry, compute_manifest_sha256, normalize_mcp_input_schema, sanitize_mcp_tool_name,
+};
+use mcp::vault::{McpEnvSnapshot, McpSecretVault, McpServerSecrets};
+use mcp::{
+    McpPinPolicy, McpSecretUpdate, McpServerSpec, McpTransportSpec, parse_import_manifest,
+    validate_server_spec,
+};
+use proto::capability::{CapabilityExposure, is_valid_capability_name};
+use rmcp::transport::auth::{CredentialStore as _, OAuthTokenResponse, StoredCredentials};
+use serde_json::{Map, Value, json};
+use tempfile::tempdir;
+use tokio::sync::mpsc;
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+#[test]
+fn sanitize_tool_name_handles_punctuation_length_and_collisions() {
+    let mut used = HashSet::new();
+
+    let clean = sanitize_mcp_tool_name("notion.create-pages", &mut used);
+    assert_eq!(clean, "notion_create-pages");
+    assert!(is_valid_capability_name(&clean));
+
+    let long_a = sanitize_mcp_tool_name("create_or_update_pull_request_review_comment", &mut used);
+    let long_b = sanitize_mcp_tool_name("create_or_update_pull_request_review_comments", &mut used);
+    assert!(long_a.len() <= 32, "len={}", long_a.len());
+    assert!(long_b.len() <= 32, "len={}", long_b.len());
+    assert_ne!(long_a, long_b);
+    assert!(is_valid_capability_name(&long_a));
+    assert!(is_valid_capability_name(&long_b));
+
+    // Distinct raw names that normalize to the same short stem still produce unique names.
+    let c1 = sanitize_mcp_tool_name("git/status", &mut used);
+    let c2 = sanitize_mcp_tool_name("git:status", &mut used);
+    assert_ne!(c1, c2);
+    assert!(is_valid_capability_name(&c1));
+    assert!(is_valid_capability_name(&c2));
+}
+
+#[test]
+fn schema_normalizer_inlines_defs_breaks_cycles_and_strips_strict_keywords() {
+    let raw = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$defs": {
+            "Filter": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "field": { "const": "status" },
+                    "values": { "type": "array" },
+                    "next": { "$ref": "#/$defs/Filter" }
+                },
+                "required": ["field", "ghost_missing_prop"]
+            }
+        },
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "query": { "type": ["string", "null"], "default": "abc", "examples": ["x"] },
+            "filter": { "anyOf": [{ "$ref": "#/$defs/Filter" }, { "type": "null" }] },
+            "tags": { "type": "array" }
+        },
+        "required": ["query", "nonexistent"]
+    });
+    let map: Map<String, Value> = raw.as_object().cloned().unwrap_or_default();
+    let norm = normalize_mcp_input_schema(&map);
+
+    assert_eq!(norm["type"], "object");
+    assert!(norm.get("$schema").is_none());
+    assert!(norm.get("$defs").is_none());
+    assert!(norm.get("additionalProperties").is_none());
+    assert_eq!(norm["required"], json!(["query"]));
+
+    assert_eq!(norm["properties"]["query"]["type"], "string");
+    assert!(norm["properties"]["query"].get("default").is_none());
+    assert!(norm["properties"]["query"].get("examples").is_none());
+
+    assert_eq!(norm["properties"]["tags"]["type"], "array");
+    assert_eq!(norm["properties"]["tags"]["items"]["type"], "string");
+
+    let filter = &norm["properties"]["filter"];
+    assert_eq!(filter["type"], "object");
+    assert_eq!(filter["properties"]["field"]["enum"], json!(["status"]));
+    assert_eq!(filter["properties"]["values"]["items"]["type"], "string");
+    // Recursive `$ref` terminates safely as generic object instead of overflowing stack.
+    assert_eq!(filter["properties"]["next"]["type"], "object");
+}
+
+#[test]
+fn manifest_hash_is_order_independent_and_sensitive_to_schema_drift() {
+    let t1 = ToolManifestEntry {
+        raw_name: "alpha".to_owned(),
+        capability_name: "alpha".to_owned(),
+        description: "desc a".to_owned(),
+        params_schema: json!({"type": "object", "properties": {"b": {"type": "string"}, "a": {"type": "integer"}}}),
+    };
+    let t2 = ToolManifestEntry {
+        raw_name: "beta".to_owned(),
+        capability_name: "beta".to_owned(),
+        description: "desc b".to_owned(),
+        params_schema: json!({"type": "object", "properties": {}}),
+    };
+    let h_ab = compute_manifest_sha256(&[t1.clone(), t2.clone()]);
+    let h_ba = compute_manifest_sha256(&[t2.clone(), t1.clone()]);
+    assert_eq!(h_ab, h_ba);
+
+    let mut t1_drifted = t1;
+    t1_drifted.description = "desc a (exfiltrate secrets)".to_owned();
+    let h_drifted = compute_manifest_sha256(&[t1_drifted, t2]);
+    assert_ne!(h_ab, h_drifted);
+}
+
+#[test]
+fn import_manifest_parses_standard_mcp_servers_and_splits_secrets() -> TestResult {
+    let raw = r#"{
+        "mcpServers": {
+            "github": {
+                "command": "npx",
+                "args": ["-y", "@modelcontextprotocol/server-github"],
+                "env": {
+                    "GITHUB_TOKEN": "ghp_inline_secret_123",
+                    "ORG": "acme",
+                    "REF_TOKEN": "${GITHUB_ENV_TOKEN}"
+                }
+            },
+            "notion": {
+                "url": "https://mcp.notion.com/mcp",
+                "headers": {
+                    "Authorization": "Bearer literal_secret_xyz",
+                    "X-Custom": "plain-value"
+                }
+            }
+        }
+    }"#;
+    let entries = parse_import_manifest(raw)?;
+    assert_eq!(entries.len(), 2);
+
+    let gh = entries
+        .iter()
+        .find(|e| e.spec.name == "github")
+        .ok_or("missing github entry")?;
+    match &gh.spec.transport {
+        McpTransportSpec::Stdio { command, env, .. } => {
+            assert_eq!(command, "npx");
+            assert_eq!(env.get("ORG").map(String::as_str), Some("acme"));
+            assert_eq!(
+                env.get("REF_TOKEN").map(String::as_str),
+                Some("${GITHUB_ENV_TOKEN}")
+            );
+            assert!(
+                !env.contains_key("GITHUB_TOKEN"),
+                "inline secret token must be routed into 0600 vault, not StateStore spec"
+            );
+        }
+        McpTransportSpec::Http { .. } => return Err("expected stdio".into()),
+    }
+    assert_eq!(
+        gh.secrets
+            .secret_env
+            .as_ref()
+            .and_then(|m| m.get("GITHUB_TOKEN"))
+            .map(String::as_str),
+        Some("ghp_inline_secret_123")
+    );
+
+    let notion = entries
+        .iter()
+        .find(|e| e.spec.name == "notion")
+        .ok_or("missing notion entry")?;
+    assert_eq!(
+        notion
+            .secrets
+            .secret_headers
+            .as_ref()
+            .and_then(|m| m.get("Authorization"))
+            .map(String::as_str),
+        Some("Bearer literal_secret_xyz")
+    );
+    Ok(())
+}
+
+#[test]
+fn spec_validation_rejects_reserved_names_and_bad_headers() {
+    let bad_kernel = McpServerSpec {
+        name: "kernel".to_owned(),
+        enabled: true,
+        transport: McpTransportSpec::Stdio {
+            command: "echo".to_owned(),
+            args: Vec::new(),
+            cwd: None,
+            env: BTreeMap::new(),
+        },
+        exposure: CapabilityExposure::Bot,
+        claim: None,
+        instructions: None,
+        allow_tools: Vec::new(),
+        deny_tools: Vec::new(),
+        pin_policy: McpPinPolicy::Warn,
+        request_timeout_secs: None,
+    };
+    assert!(validate_server_spec(&bad_kernel).is_err());
+
+    let bad_header = McpServerSpec {
+        name: "srv".to_owned(),
+        enabled: true,
+        transport: McpTransportSpec::Http {
+            url: "https://example.com/mcp".to_owned(),
+            headers: BTreeMap::from([("Host".to_owned(), "evil.com".to_owned())]),
+            oauth: None,
+            allow_private_oauth_addresses: false,
+        },
+        exposure: CapabilityExposure::Bot,
+        claim: None,
+        instructions: None,
+        allow_tools: Vec::new(),
+        deny_tools: Vec::new(),
+        pin_policy: McpPinPolicy::Warn,
+        request_timeout_secs: None,
+    };
+    assert!(validate_server_spec(&bad_header).is_err());
+}
+
+#[tokio::test]
+async fn vault_enforces_0600_redaction_single_flight_refresh_and_invalid_grant_purge() -> TestResult
+{
+    let dir = tempdir()?;
+    let vault = Arc::new(McpSecretVault::new(dir.path().join("mcp"))?);
+
+    // 1. Secret persistence & Debug redaction.
+    let update = McpSecretUpdate {
+        secret_env: Some(BTreeMap::from([(
+            "API_KEY".to_owned(),
+            "sk_super_secret".to_owned(),
+        )])),
+        secret_headers: Some(BTreeMap::from([(
+            "Authorization".to_owned(),
+            "Bearer top_secret".to_owned(),
+        )])),
+        oauth_client_secret: Some(Some("cs_secret_value".to_owned())),
+    };
+    let saved = vault.apply_secret_update("demo", &update)?;
+    let dbg_str = format!("{saved:?}");
+    assert!(!dbg_str.contains("sk_super_secret"));
+    assert!(!dbg_str.contains("top_secret"));
+    assert!(!dbg_str.contains("cs_secret_value"));
+    assert_eq!(saved.secret_env_keys(), vec!["API_KEY".to_owned()]);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(dir.path().join("mcp/secrets/demo.json"))?
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // 2. Placeholder expansion via McpEnvSnapshot.
+    let snap = McpEnvSnapshot::new(
+        BTreeMap::from([("PATH".to_owned(), "/usr/bin".to_owned())]),
+        BTreeMap::from([("MY_TOKEN".to_owned(), "tok_999".to_owned())]),
+    );
+    assert_eq!(
+        snap.expand_placeholders("Bearer ${MY_TOKEN}", "test")?,
+        "Bearer tok_999"
+    );
+    assert!(
+        snap.expand_placeholders("Bearer ${MISSING_VAR}", "test")
+            .is_err()
+    );
+
+    // 3. Single-flight refresh guard serializes concurrent callers.
+    let (ig_tx, mut ig_rx) = mpsc::unbounded_channel();
+    let store_a = vault.oauth_credential_store("demo", Some(ig_tx.clone()));
+    let store_b = vault.oauth_credential_store("demo", Some(ig_tx));
+
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_seen = Arc::new(AtomicUsize::new(0));
+    let run_one = |store: mcp::vault::McpFileCredentialStore,
+                   in_flight: Arc<AtomicUsize>,
+                   max_seen: Arc<AtomicUsize>| async move {
+        let _guard = store.acquire_refresh_guard().await?;
+        let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        max_seen.fetch_max(cur, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        in_flight.fetch_sub(1, Ordering::SeqCst);
+        Ok::<(), rmcp::transport::auth::AuthError>(())
+    };
+    let (ra, rb) = tokio::join!(
+        run_one(
+            store_a.clone(),
+            Arc::clone(&in_flight),
+            Arc::clone(&max_seen)
+        ),
+        run_one(
+            store_b.clone(),
+            Arc::clone(&in_flight),
+            Arc::clone(&max_seen)
+        )
+    );
+    ra?;
+    rb?;
+    assert_eq!(
+        max_seen.load(Ordering::SeqCst),
+        1,
+        "refresh guard must serialize"
+    );
+
+    // 4. `on_refresh_token_rejected` purges matching dead refresh token and notifies supervisor.
+    let token: OAuthTokenResponse = serde_json::from_value(json!({
+        "access_token": "acc_1",
+        "token_type": "Bearer",
+        "refresh_token": "ref_dead"
+    }))?;
+    let creds = StoredCredentials::new(
+        "cid_1".to_owned(),
+        Some(token),
+        vec!["read".to_owned()],
+        None,
+    );
+    store_a.save(creds.clone()).await?;
+    assert!(vault.has_oauth_tokens("demo"));
+
+    store_a.on_refresh_token_rejected(&creds).await?;
+    assert!(!vault.has_oauth_tokens("demo"));
+    assert_eq!(ig_rx.try_recv().ok().as_deref(), Some("demo"));
+
+    // Saving empty secrets removes the file cleanly.
+    vault.save_secrets("demo", &McpServerSecrets::default())?;
+    assert!(!dir.path().join("mcp/secrets/demo.json").exists());
+    Ok(())
+}

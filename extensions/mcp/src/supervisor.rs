@@ -1,0 +1,1241 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Per-server asynchronous supervisor actor managing `stdio` process-group isolation, Streamable
+//! HTTP + reactive OAuth 2.1 transport, anti-rug-pull manifest pinning, debounced
+//! `tools/list_changed` refreshes, jittered reconnect backoff, and KV-cache anti-flapping.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use http::{HeaderName, HeaderValue};
+use kernel::capability::{Capability, CapabilityGroupMeta, CapabilityRegistry};
+use kernel::store::StateStore;
+use process_wrap::tokio::{CommandWrap, KillOnDrop};
+use proto::capability::{CapabilitySpec, encode_capability_name};
+use rand::RngExt as _;
+use rmcp::model::Tool;
+use rmcp::service::{Peer, QuitReason, RoleClient, RunningServiceCancellationToken, serve_client};
+use rmcp::transport::TokioChildProcess;
+use rmcp::transport::auth::AuthClient;
+use rmcp::transport::streamable_http_client::{
+    StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
+};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt as _, BufReader};
+use tokio::process::{ChildStderr, Command};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+use tracing::{info, warn};
+
+use crate::bridge::{McpClientHandler, McpLiveSlot, McpToolCapability, ProgressHeartbeats};
+use crate::contract::{
+    MAX_CLAIM_BYTES, MAX_INSTRUCTIONS_BYTES, MCP_STATE_PREFIX, McpError, McpPinPolicy,
+    McpPinStatus, McpServerDetail, McpServerSpec, McpServerState, McpServerSummary, McpToolSummary,
+    McpTransportSpec, Result,
+};
+use crate::oauth::{build_auth_manager, restore_stored_oauth_credentials};
+use crate::schema::{
+    ToolManifestEntry, compute_group_snapshot_sha256, compute_manifest_sha256,
+    normalize_mcp_input_schema, sanitize_mcp_tool_name,
+};
+use crate::vault::{McpEnvSnapshot, McpSecretVault};
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+const SHUTDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const TOOLS_CHANGED_DEBOUNCE: Duration = Duration::from_millis(500);
+const BASE_BACKOFF_MS: u64 = 1_000;
+const MAX_BACKOFF_MS: u64 = 60_000;
+const HEALTHY_SESSION_RESET: Duration = Duration::from_secs(30);
+const CIRCUIT_BREAKER_THRESHOLD: u32 = 5;
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_HTTP_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+const MAX_HTTP_ERROR_BYTES: usize = 64 * 1024;
+const MAX_STDERR_LINES: usize = 32;
+const MAX_STDERR_LINE_BYTES: usize = 256;
+
+/// Persistent record written atomically into `StateStore` at `"mcp:server:<name>"`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct StoredServerRecord {
+    pub(crate) spec: McpServerSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pinned_manifest_sha256: Option<String>,
+}
+
+/// Shared point-in-time operational snapshot updated by the supervisor and read lock-free by RPCs.
+pub(crate) struct ServerSnapshot {
+    pub(crate) spec: McpServerSpec,
+    pub(crate) state: McpServerState,
+    pub(crate) pin_status: McpPinStatus,
+    pub(crate) pinned_manifest_sha256: Option<String>,
+    pub(crate) current_manifest_sha256: Option<String>,
+    pub(crate) server_info: Option<String>,
+    pub(crate) tools: Vec<McpToolSummary>,
+    pub(crate) last_error: Option<String>,
+    pub(crate) cached_auth_challenge: Option<String>,
+    pub(crate) stderr_tail: VecDeque<String>,
+}
+
+impl ServerSnapshot {
+    fn new(record: StoredServerRecord) -> Self {
+        let state = if record.spec.enabled {
+            McpServerState::Connecting
+        } else {
+            McpServerState::Disabled
+        };
+        let pin_status = if record.pinned_manifest_sha256.is_some()
+            && record.spec.pin_policy != McpPinPolicy::Off
+        {
+            McpPinStatus::Pinned
+        } else {
+            McpPinStatus::Unpinned
+        };
+        Self {
+            spec: record.spec,
+            state,
+            pin_status,
+            pinned_manifest_sha256: record.pinned_manifest_sha256,
+            current_manifest_sha256: None,
+            server_info: None,
+            tools: Vec::new(),
+            last_error: None,
+            cached_auth_challenge: None,
+            stderr_tail: VecDeque::with_capacity(MAX_STDERR_LINES),
+        }
+    }
+
+    pub(crate) fn to_summary(&self, has_oauth_tokens: bool) -> McpServerSummary {
+        let (transport_kind, target) = match &self.spec.transport {
+            McpTransportSpec::Stdio { command, .. } => ("stdio".to_owned(), command.clone()),
+            McpTransportSpec::Http { url, .. } => ("http".to_owned(), url.clone()),
+        };
+        McpServerSummary {
+            name: self.spec.name.clone(),
+            enabled: self.spec.enabled,
+            transport_kind,
+            target,
+            exposure: self.spec.exposure,
+            state: self.state,
+            tools_count: self.tools.len(),
+            pin_policy: self.spec.pin_policy,
+            pin_status: self.pin_status,
+            has_oauth_tokens,
+            last_error: self.last_error.clone(),
+        }
+    }
+
+    pub(crate) fn to_detail(
+        &self,
+        secret_env_keys: Vec<String>,
+        secret_header_keys: Vec<String>,
+        has_oauth_client_secret: bool,
+        has_oauth_tokens: bool,
+    ) -> McpServerDetail {
+        McpServerDetail {
+            spec: self.spec.clone(),
+            summary: self.to_summary(has_oauth_tokens),
+            secret_env_keys,
+            secret_header_keys,
+            has_oauth_client_secret,
+            current_manifest_sha256: self.current_manifest_sha256.clone(),
+            pinned_manifest_sha256: self.pinned_manifest_sha256.clone(),
+            server_info: self.server_info.clone(),
+            tools: self.tools.clone(),
+            stderr_tail: self.stderr_tail.iter().cloned().collect(),
+        }
+    }
+}
+
+pub(crate) enum SupervisorCommand {
+    Reconcile {
+        spec: Box<McpServerSpec>,
+        ack: Option<oneshot::Sender<McpServerSummary>>,
+    },
+    SetEnabled {
+        enabled: bool,
+        ack: oneshot::Sender<McpServerSummary>,
+    },
+    Reconnect {
+        ack: oneshot::Sender<McpServerSummary>,
+    },
+    AcceptPin {
+        ack: oneshot::Sender<Result<McpServerSummary>>,
+    },
+    AuthCompleted {
+        ack: oneshot::Sender<McpServerSummary>,
+    },
+    AuthRevoked {
+        ack: oneshot::Sender<()>,
+    },
+    Shutdown,
+}
+
+pub(crate) struct ServerHandle {
+    pub(crate) snapshot: Arc<RwLock<ServerSnapshot>>,
+    pub(crate) cmd_tx: mpsc::UnboundedSender<SupervisorCommand>,
+    pub(crate) invalid_grant_tx: mpsc::UnboundedSender<String>,
+    pub(crate) task: JoinHandle<()>,
+}
+
+pub(crate) struct SupervisorDeps {
+    pub(crate) registry: Arc<CapabilityRegistry>,
+    pub(crate) state: Arc<dyn StateStore>,
+    pub(crate) vault: Arc<McpSecretVault>,
+    pub(crate) env: Arc<McpEnvSnapshot>,
+    pub(crate) workspace_dir: PathBuf,
+}
+
+pub(crate) fn spawn_server_supervisor(
+    record: StoredServerRecord,
+    deps: SupervisorDeps,
+    initial_ack: Option<oneshot::Sender<McpServerSummary>>,
+) -> ServerHandle {
+    let snapshot = Arc::new(RwLock::new(ServerSnapshot::new(record.clone())));
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (invalid_grant_tx, invalid_grant_rx) = mpsc::unbounded_channel();
+
+    let actor = ServerActor {
+        name: record.spec.name.clone(),
+        spec: record.spec,
+        pinned_manifest_sha256: record.pinned_manifest_sha256,
+        deps,
+        snapshot: Arc::clone(&snapshot),
+        live_slot: Arc::new(McpLiveSlot::new()),
+        progress: Arc::new(ProgressHeartbeats::new()),
+        invalid_grant_tx: invalid_grant_tx.clone(),
+        last_group_hash: None,
+        consecutive_failures: 0,
+        active: None,
+        tools_changed_rx: None,
+        pending_stderr_task: None,
+    };
+
+    let task = tokio::spawn(actor.run(cmd_rx, invalid_grant_rx, initial_ack));
+    ServerHandle {
+        snapshot,
+        cmd_tx,
+        invalid_grant_tx,
+        task,
+    }
+}
+
+struct ActiveSession {
+    peer: Peer<RoleClient>,
+    cancel_token: RunningServiceCancellationToken,
+    exit_task: JoinHandle<std::result::Result<QuitReason, tokio::task::JoinError>>,
+    connected_at: Instant,
+}
+
+struct ServerActor {
+    name: String,
+    spec: McpServerSpec,
+    pinned_manifest_sha256: Option<String>,
+    deps: SupervisorDeps,
+    snapshot: Arc<RwLock<ServerSnapshot>>,
+    live_slot: Arc<McpLiveSlot>,
+    progress: Arc<ProgressHeartbeats>,
+    invalid_grant_tx: mpsc::UnboundedSender<String>,
+    last_group_hash: Option<String>,
+    consecutive_failures: u32,
+    active: Option<ActiveSession>,
+    tools_changed_rx: Option<mpsc::UnboundedReceiver<()>>,
+    pending_stderr_task: Option<JoinHandle<()>>,
+}
+
+impl ServerActor {
+    async fn run(
+        mut self,
+        mut cmd_rx: mpsc::UnboundedReceiver<SupervisorCommand>,
+        mut invalid_grant_rx: mpsc::UnboundedReceiver<String>,
+        initial_ack: Option<oneshot::Sender<McpServerSummary>>,
+    ) {
+        let mut retry_at: Option<Instant> = None;
+
+        if self.spec.enabled {
+            retry_at = self.attempt_connect().await;
+        } else {
+            self.set_state(McpServerState::Disabled, None);
+        }
+        if let Some(ack) = initial_ack {
+            let _ = ack.send(self.current_summary());
+        }
+
+        let mut debounce_deadline: Option<Instant> = None;
+
+        loop {
+            let sleep_target = earliest_deadline(retry_at, debounce_deadline);
+            let timer = async move {
+                match sleep_target {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::pin!(timer);
+
+            let has_active = self.active.is_some();
+            tokio::select! {
+                biased;
+
+                cmd = cmd_rx.recv() => {
+                    let Some(cmd) = cmd else {
+                        break;
+                    };
+                    if self.handle_command(cmd, &mut retry_at, &mut debounce_deadline).await {
+                        break;
+                    }
+                }
+
+                Some(_) = invalid_grant_rx.recv() => {
+                    warn!(server = %self.name, "OAuth refresh token rejected (invalid_grant); transitioning to needs_auth");
+                    self.disconnect_active(true).await;
+                    retry_at = None;
+                    debounce_deadline = None;
+                    self.set_state(
+                        McpServerState::NeedsAuth,
+                        Some("OAuth refresh token expired or revoked; run `om mcp auth`".to_owned()),
+                    );
+                }
+
+                res = async {
+                    if let Some(active) = self.active.as_mut() {
+                        Some((&mut active.exit_task).await)
+                    } else {
+                        std::future::pending().await
+                    }
+                }, if has_active => {
+                    if let Some(exit_res) = res {
+                        self.handle_unexpected_exit(&exit_res, &mut retry_at, &mut debounce_deadline);
+                    }
+                }
+
+                notif = async {
+                    if let Some(rx) = self.tools_changed_rx.as_mut() {
+                        rx.recv().await
+                    } else {
+                        std::future::pending().await
+                    }
+                }, if self.tools_changed_rx.is_some() => {
+                    if notif.is_some() {
+                        debounce_deadline = Some(Instant::now() + TOOLS_CHANGED_DEBOUNCE);
+                    }
+                }
+
+                () = &mut timer, if sleep_target.is_some() => {
+                    let now = Instant::now();
+                    if let Some(dl) = debounce_deadline && now >= dl {
+                        debounce_deadline = None;
+                        self.refresh_active_tools().await;
+                    }
+                    if let Some(rt) = retry_at && now >= rt {
+                        retry_at = None;
+                        if self.spec.enabled && self.active.is_none() {
+                            retry_at = self.attempt_connect().await;
+                        }
+                    }
+                }
+            }
+        }
+
+        self.disconnect_active(true).await;
+    }
+
+    async fn reset_and_reconnect(
+        &mut self,
+        retry_at: &mut Option<Instant>,
+        debounce_deadline: &mut Option<Instant>,
+    ) {
+        self.consecutive_failures = 0;
+        *retry_at = None;
+        *debounce_deadline = None;
+        self.disconnect_active(!self.spec.enabled).await;
+        if self.spec.enabled {
+            *retry_at = self.attempt_connect().await;
+        } else {
+            self.set_state(McpServerState::Disabled, None);
+        }
+    }
+
+    async fn handle_command(
+        &mut self,
+        cmd: SupervisorCommand,
+        retry_at: &mut Option<Instant>,
+        debounce_deadline: &mut Option<Instant>,
+    ) -> bool {
+        match cmd {
+            SupervisorCommand::Reconcile { spec, ack } => {
+                self.spec = *spec;
+                self.snapshot
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .spec = self.spec.clone();
+                self.reset_and_reconnect(retry_at, debounce_deadline).await;
+                if let Some(tx) = ack {
+                    let _ = tx.send(self.current_summary());
+                }
+                false
+            }
+            SupervisorCommand::SetEnabled { enabled, ack } => {
+                self.spec.enabled = enabled;
+                self.snapshot
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .spec
+                    .enabled = enabled;
+                let _ = self.persist_record().await;
+                self.reset_and_reconnect(retry_at, debounce_deadline).await;
+                let _ = ack.send(self.current_summary());
+                false
+            }
+            SupervisorCommand::Reconnect { ack } => {
+                if self.spec.enabled {
+                    self.reset_and_reconnect(retry_at, debounce_deadline).await;
+                }
+                let _ = ack.send(self.current_summary());
+                false
+            }
+            SupervisorCommand::AcceptPin { ack } => {
+                let _ = ack.send(self.accept_current_manifest_pin().await);
+                false
+            }
+            SupervisorCommand::AuthCompleted { ack } => {
+                self.snapshot
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .cached_auth_challenge = None;
+                if self.spec.enabled {
+                    self.reset_and_reconnect(retry_at, debounce_deadline).await;
+                }
+                let _ = ack.send(self.current_summary());
+                false
+            }
+            SupervisorCommand::AuthRevoked { ack } => {
+                *retry_at = None;
+                *debounce_deadline = None;
+                self.disconnect_active(true).await;
+                if self.spec.enabled {
+                    self.set_state(
+                        McpServerState::NeedsAuth,
+                        Some(
+                            "OAuth credentials cleared; run `om mcp auth` to re-authorize"
+                                .to_owned(),
+                        ),
+                    );
+                }
+                let _ = ack.send(());
+                false
+            }
+            SupervisorCommand::Shutdown => true,
+        }
+    }
+
+    fn handle_unexpected_exit(
+        &mut self,
+        exit_res: &std::result::Result<
+            std::result::Result<QuitReason, tokio::task::JoinError>,
+            tokio::task::JoinError,
+        >,
+        retry_at: &mut Option<Instant>,
+        debounce_deadline: &mut Option<Instant>,
+    ) {
+        let uptime = self
+            .active
+            .as_ref()
+            .map_or(Duration::ZERO, |a| a.connected_at.elapsed());
+        self.active = None;
+        self.tools_changed_rx = None;
+        self.live_slot.set(None);
+        *debounce_deadline = None;
+        if let Some(handle) = self.pending_stderr_task.take() {
+            handle.abort();
+        }
+        if uptime >= HEALTHY_SESSION_RESET {
+            self.consecutive_failures = 0;
+        }
+        let reason = format!("MCP session closed ({exit_res:?})");
+        *retry_at = Some(self.record_connect_failure(&reason));
+    }
+
+    async fn attempt_connect(&mut self) -> Option<Instant> {
+        self.set_state(McpServerState::Connecting, None);
+        let (tools_changed_tx, tools_changed_rx) = mpsc::unbounded_channel();
+        let handler = McpClientHandler::new(
+            self.name.clone(),
+            Arc::clone(&self.progress),
+            tools_changed_tx,
+        );
+
+        let connect_result = match &self.spec.transport {
+            McpTransportSpec::Stdio { .. } => self.connect_stdio(handler).await,
+            McpTransportSpec::Http { .. } => self.connect_http(handler).await,
+        };
+
+        let (peer, cancel_token, exit_task) = match connect_result {
+            Ok(session) => session,
+            Err(ConnectOutcome::NeedsAuth { challenge, message }) => {
+                self.unregister_group();
+                {
+                    let mut snap = self
+                        .snapshot
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    snap.state = McpServerState::NeedsAuth;
+                    snap.last_error = Some(message);
+                    if challenge.is_some() {
+                        snap.cached_auth_challenge = challenge;
+                    }
+                }
+                return None;
+            }
+            Err(ConnectOutcome::Transient(message)) => {
+                return Some(self.record_connect_failure(&message));
+            }
+        };
+
+        self.live_slot.set(Some(peer.clone()));
+        self.tools_changed_rx = Some(tools_changed_rx);
+        self.active = Some(ActiveSession {
+            peer,
+            cancel_token,
+            exit_task,
+            connected_at: Instant::now(),
+        });
+
+        if let Err(err) = self.sync_tools_from_active().await {
+            warn!(server = %self.name, error = %err, "initial tools/list failed after connect");
+            self.disconnect_active(false).await;
+            return Some(self.record_connect_failure(&err.to_string()));
+        }
+
+        self.consecutive_failures = 0;
+        None
+    }
+
+    async fn connect_stdio(
+        &mut self,
+        handler: McpClientHandler,
+    ) -> std::result::Result<
+        (
+            Peer<RoleClient>,
+            RunningServiceCancellationToken,
+            JoinHandle<std::result::Result<QuitReason, tokio::task::JoinError>>,
+        ),
+        ConnectOutcome,
+    > {
+        let McpTransportSpec::Stdio {
+            command,
+            args,
+            cwd,
+            env,
+        } = &self.spec.transport
+        else {
+            return Err(ConnectOutcome::Transient(
+                "expected stdio transport".to_owned(),
+            ));
+        };
+
+        let secrets = self
+            .deps
+            .vault
+            .load_secrets(&self.name)
+            .map_err(|e| ConnectOutcome::Transient(e.to_string()))?;
+
+        let mut cmd = Command::new(command);
+        cmd.args(args).env_clear();
+        for (k, v) in self.deps.env.baseline() {
+            cmd.env(k, v);
+        }
+        cmd.env("PYTHONUNBUFFERED", "1");
+        for (k, v) in env {
+            let expanded = self
+                .deps
+                .env
+                .expand_placeholders(v, &format!("mcp:{}:env:{k}", self.name))
+                .map_err(|e| ConnectOutcome::Transient(e.to_string()))?;
+            cmd.env(k, expanded);
+        }
+        for (k, v) in &secrets.secret_env {
+            cmd.env(k, v);
+        }
+
+        let resolved_cwd = resolve_stdio_cwd(&self.deps.workspace_dir, cwd.as_deref())
+            .map_err(|e| ConnectOutcome::Transient(e.to_string()))?;
+        cmd.current_dir(resolved_cwd);
+
+        let mut wrapped = CommandWrap::from(cmd);
+        #[cfg(unix)]
+        wrapped.wrap(process_wrap::tokio::ProcessGroup::leader());
+        #[cfg(windows)]
+        wrapped.wrap(process_wrap::tokio::JobObject);
+        wrapped.wrap(KillOnDrop);
+
+        let (transport, stderr_opt) = TokioChildProcess::builder(wrapped)
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|err| {
+                ConnectOutcome::Transient(format!("failed to spawn '{command}': {err}"))
+            })?;
+
+        if let Some(stderr) = stderr_opt {
+            if let Some(prev) = self.pending_stderr_task.take() {
+                prev.abort();
+            }
+            self.pending_stderr_task = Some(spawn_stderr_drain(
+                self.name.clone(),
+                stderr,
+                Arc::clone(&self.snapshot),
+            ));
+        }
+
+        let running = tokio::time::timeout(HANDSHAKE_TIMEOUT, serve_client(handler, transport))
+            .await
+            .map_err(|_| {
+                ConnectOutcome::Transient(format!(
+                    "MCP stdio handshake timed out after {}s",
+                    HANDSHAKE_TIMEOUT.as_secs()
+                ))
+            })?
+            .map_err(|err| {
+                ConnectOutcome::Transient(format!("MCP stdio initialize failed: {err}"))
+            })?;
+
+        let peer = running.peer().clone();
+        let cancel_token = running.cancellation_token();
+        let exit_task = tokio::spawn(async move { running.waiting().await });
+        Ok((peer, cancel_token, exit_task))
+    }
+
+    async fn connect_http(
+        &mut self,
+        handler: McpClientHandler,
+    ) -> std::result::Result<
+        (
+            Peer<RoleClient>,
+            RunningServiceCancellationToken,
+            JoinHandle<std::result::Result<QuitReason, tokio::task::JoinError>>,
+        ),
+        ConnectOutcome,
+    > {
+        let McpTransportSpec::Http {
+            url,
+            headers,
+            oauth,
+            allow_private_oauth_addresses,
+        } = &self.spec.transport
+        else {
+            return Err(ConnectOutcome::Transient(
+                "expected http transport".to_owned(),
+            ));
+        };
+
+        let secrets = self
+            .deps
+            .vault
+            .load_secrets(&self.name)
+            .map_err(|e| ConnectOutcome::Transient(e.to_string()))?;
+
+        let custom_headers =
+            build_http_headers(&self.name, headers, &secrets.secret_headers, &self.deps.env)
+                .map_err(|e| ConnectOutcome::Transient(e.to_string()))?;
+
+        let reqwest_client = reqwest::Client::builder()
+            .connect_timeout(HTTP_CONNECT_TIMEOUT)
+            .tcp_nodelay(true)
+            .build()
+            .map_err(|err| {
+                ConnectOutcome::Transient(format!("failed to build HTTP client: {err}"))
+            })?;
+
+        let has_static_auth = custom_headers.contains_key(&http::header::AUTHORIZATION);
+        let config = StreamableHttpClientTransportConfig::with_uri(url.as_str())
+            .custom_headers(custom_headers)
+            .reinit_on_expired_session(true)
+            .max_sse_event_size(MAX_HTTP_PAYLOAD_BYTES)
+            .max_json_response_size(MAX_HTTP_PAYLOAD_BYTES)
+            .max_error_response_size(MAX_HTTP_ERROR_BYTES);
+
+        let init_res = if has_static_auth {
+            let transport = StreamableHttpClientTransport::with_client(reqwest_client, config);
+            tokio::time::timeout(HANDSHAKE_TIMEOUT, serve_client(handler, transport)).await
+        } else {
+            let cred_store = self
+                .deps
+                .vault
+                .oauth_credential_store(&self.name, Some(self.invalid_grant_tx.clone()));
+            let mut auth_manager = build_auth_manager(
+                url,
+                oauth.as_ref(),
+                *allow_private_oauth_addresses,
+                cred_store,
+            )
+            .await
+            .map_err(|e| ConnectOutcome::Transient(e.to_string()))?;
+            let _ = restore_stored_oauth_credentials(
+                &mut auth_manager,
+                oauth.as_ref(),
+                secrets.oauth_client_secret.as_deref(),
+            )
+            .await
+            .map_err(|e| ConnectOutcome::Transient(e.to_string()))?;
+            let auth_client = AuthClient::new(reqwest_client, auth_manager);
+            let transport = StreamableHttpClientTransport::with_client(auth_client, config);
+            tokio::time::timeout(HANDSHAKE_TIMEOUT, serve_client(handler, transport)).await
+        };
+
+        let running = match init_res {
+            Ok(Ok(running)) => running,
+            Ok(Err(err)) if err.is_authorization_required() => {
+                let challenge = err.auth_challenge().map(str::to_owned);
+                return Err(ConnectOutcome::NeedsAuth {
+                    challenge,
+                    message: format!(
+                        "OAuth authorization required; run `om mcp auth {}`",
+                        self.name
+                    ),
+                });
+            }
+            Ok(Err(err)) => {
+                return Err(ConnectOutcome::Transient(format!(
+                    "MCP HTTP initialize failed: {err}"
+                )));
+            }
+            Err(_) => {
+                return Err(ConnectOutcome::Transient(format!(
+                    "MCP HTTP handshake timed out after {}s",
+                    HANDSHAKE_TIMEOUT.as_secs()
+                )));
+            }
+        };
+
+        let peer = running.peer().clone();
+        let cancel_token = running.cancellation_token();
+        let exit_task = tokio::spawn(async move { running.waiting().await });
+        Ok((peer, cancel_token, exit_task))
+    }
+
+    async fn refresh_active_tools(&mut self) {
+        if let Err(err) = self.sync_tools_from_active().await {
+            warn!(server = %self.name, error = %err, "tools/list refresh failed");
+        }
+    }
+
+    async fn sync_tools_from_active(&mut self) -> Result<()> {
+        let Some(active) = self.active.as_ref() else {
+            return Ok(());
+        };
+        let peer = active.peer.clone();
+        let raw_tools = peer
+            .list_all_tools()
+            .await
+            .map_err(|err| McpError::Transport(format!("tools/list failed: {err}")))?;
+
+        let (server_info_label, server_desc, server_instructions) = extract_peer_metadata(&peer);
+        let prepared = build_tool_bundle(&self.spec, &raw_tools);
+        let manifest_sha = compute_manifest_sha256(&prepared.manifest_entries);
+        let pin_outcome = self.evaluate_manifest_pin(&manifest_sha).await;
+
+        let effective_claim = Some(resolve_group_claim(
+            &self.spec,
+            server_desc.as_deref(),
+            prepared.summaries.len(),
+        ));
+        let effective_instructions =
+            resolve_group_instructions(&self.spec, server_instructions.as_deref());
+
+        let (state, pin_status, last_error) = match pin_outcome {
+            PinEvaluation::Mount(status, warn_msg) => {
+                let exposure_tag = format!("{:?}", self.spec.exposure);
+                let group_hash = compute_group_snapshot_sha256(
+                    &exposure_tag,
+                    effective_claim.as_deref(),
+                    effective_instructions.as_deref(),
+                    &manifest_sha,
+                );
+                if self.last_group_hash.as_deref() != Some(group_hash.as_str()) {
+                    let entries = build_capability_entries(
+                        &self.name,
+                        &prepared.specs,
+                        &self.live_slot,
+                        &self.progress,
+                        self.spec.request_timeout_secs.map(Duration::from_secs),
+                    );
+                    let meta = CapabilityGroupMeta {
+                        name: self.name.clone(),
+                        exposure: self.spec.exposure,
+                        claim: effective_claim,
+                        instructions: effective_instructions,
+                    };
+                    self.deps
+                        .registry
+                        .register_group(meta, entries)
+                        .map_err(|err| {
+                            McpError::Transport(format!("register_group failed: {err}"))
+                        })?;
+                    self.last_group_hash = Some(group_hash);
+                    info!(
+                        server = %self.name,
+                        tools = prepared.summaries.len(),
+                        manifest = %&manifest_sha[..12.min(manifest_sha.len())],
+                        "mounted MCP capability group"
+                    );
+                }
+                (McpServerState::Ready, status, warn_msg)
+            }
+            PinEvaluation::Block(msg) => {
+                self.unregister_group();
+                (
+                    McpServerState::PinMismatch,
+                    McpPinStatus::DriftBlocked,
+                    Some(msg),
+                )
+            }
+        };
+
+        {
+            let mut snap = self
+                .snapshot
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            snap.state = state;
+            snap.pin_status = pin_status;
+            snap.pinned_manifest_sha256
+                .clone_from(&self.pinned_manifest_sha256);
+            snap.current_manifest_sha256 = Some(manifest_sha);
+            snap.server_info = server_info_label;
+            snap.tools = prepared.summaries;
+            snap.last_error = last_error;
+        }
+        Ok(())
+    }
+
+    async fn evaluate_manifest_pin(&mut self, current_sha: &str) -> PinEvaluation {
+        match self.spec.pin_policy {
+            McpPinPolicy::Off => PinEvaluation::Mount(McpPinStatus::Unpinned, None),
+            McpPinPolicy::Warn | McpPinPolicy::Strict => {
+                let Some(pinned) = self.pinned_manifest_sha256.as_deref() else {
+                    self.pinned_manifest_sha256 = Some(current_sha.to_owned());
+                    let _ = self.persist_record().await;
+                    return PinEvaluation::Mount(McpPinStatus::Pinned, None);
+                };
+                if pinned == current_sha {
+                    return PinEvaluation::Mount(McpPinStatus::Pinned, None);
+                }
+                let msg = format!(
+                    "MCP tool manifest changed for '{}' (pinned {}.. != current {}..)",
+                    self.name,
+                    &pinned[..12.min(pinned.len())],
+                    &current_sha[..12.min(current_sha.len())],
+                );
+                match self.spec.pin_policy {
+                    McpPinPolicy::Warn => {
+                        warn!(server = %self.name, pinned = %pinned, current = %current_sha, "MCP manifest drift detected (policy=warn)");
+                        PinEvaluation::Mount(McpPinStatus::DriftWarned, Some(msg))
+                    }
+                    McpPinPolicy::Strict => {
+                        warn!(server = %self.name, pinned = %pinned, current = %current_sha, "MCP manifest drift blocked (policy=strict)");
+                        PinEvaluation::Block(format!(
+                            "{msg}; run `om mcp pin-accept {}` to trust the updated tools",
+                            self.name
+                        ))
+                    }
+                    McpPinPolicy::Off => PinEvaluation::Mount(McpPinStatus::Unpinned, None),
+                }
+            }
+        }
+    }
+
+    async fn accept_current_manifest_pin(&mut self) -> Result<McpServerSummary> {
+        let current = self
+            .snapshot
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .current_manifest_sha256
+            .clone()
+            .ok_or_else(|| {
+                McpError::InvalidArgument(format!(
+                    "MCP server '{}' has no discovered tool manifest to accept yet",
+                    self.name
+                ))
+            })?;
+        self.pinned_manifest_sha256 = Some(current);
+        self.persist_record().await?;
+        self.last_group_hash = None;
+        if self.active.is_some() {
+            self.sync_tools_from_active().await?;
+        } else {
+            let mut snap = self
+                .snapshot
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            snap.pinned_manifest_sha256
+                .clone_from(&self.pinned_manifest_sha256);
+            snap.pin_status = McpPinStatus::Pinned;
+        }
+        Ok(self.current_summary())
+    }
+
+    async fn persist_record(&self) -> Result<()> {
+        let record = StoredServerRecord {
+            spec: self.spec.clone(),
+            pinned_manifest_sha256: self.pinned_manifest_sha256.clone(),
+        };
+        let key = format!("{MCP_STATE_PREFIX}{}", self.name);
+        self.deps
+            .state
+            .set_typed(&key, &record)
+            .await
+            .map_err(|err| McpError::Transport(format!("failed to persist MCP record: {err}")))
+    }
+
+    fn record_connect_failure(&mut self, reason: &str) -> Instant {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let delay = compute_jittered_backoff(self.consecutive_failures);
+        if self.consecutive_failures >= CIRCUIT_BREAKER_THRESHOLD {
+            warn!(
+                server = %self.name,
+                failures = self.consecutive_failures,
+                error = %reason,
+                "MCP circuit breaker tripped; unregistering capability group"
+            );
+            self.unregister_group();
+            self.set_state(McpServerState::CircuitOpen, Some(reason.to_owned()));
+            Instant::now() + Duration::from_millis(MAX_BACKOFF_MS)
+        } else {
+            warn!(
+                server = %self.name,
+                failures = self.consecutive_failures,
+                retry_ms = delay.as_millis(),
+                error = %reason,
+                "MCP server degraded; retaining group during transient reconnect backoff"
+            );
+            self.set_state(McpServerState::Degraded, Some(reason.to_owned()));
+            Instant::now() + delay
+        }
+    }
+
+    async fn disconnect_active(&mut self, unregister: bool) {
+        self.live_slot.set(None);
+        self.tools_changed_rx = None;
+        if let Some(active) = self.active.take() {
+            active.cancel_token.cancel();
+            let _ = tokio::time::timeout(SHUTDOWN_WAIT_TIMEOUT, active.exit_task).await;
+        }
+        if let Some(handle) = self.pending_stderr_task.take() {
+            handle.abort();
+        }
+        if unregister {
+            self.unregister_group();
+        }
+    }
+
+    fn unregister_group(&mut self) {
+        let _ = self.deps.registry.unregister_group(&self.name);
+        self.last_group_hash = None;
+    }
+
+    fn set_state(&self, state: McpServerState, last_error: Option<String>) {
+        let mut snap = self
+            .snapshot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        snap.state = state;
+        snap.last_error = last_error;
+    }
+
+    fn current_summary(&self) -> McpServerSummary {
+        let has_oauth = self.deps.vault.has_oauth_tokens(&self.name);
+        self.snapshot
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .to_summary(has_oauth)
+    }
+}
+
+enum ConnectOutcome {
+    NeedsAuth {
+        challenge: Option<String>,
+        message: String,
+    },
+    Transient(String),
+}
+
+enum PinEvaluation {
+    Mount(McpPinStatus, Option<String>),
+    Block(String),
+}
+
+struct PreparedToolBundle {
+    specs: Vec<(String, CapabilitySpec)>,
+    manifest_entries: Vec<ToolManifestEntry>,
+    summaries: Vec<McpToolSummary>,
+}
+
+fn extract_peer_metadata(
+    peer: &Peer<RoleClient>,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let peer_info = peer.peer_info();
+    let label = peer_info.as_ref().and_then(|info| {
+        info.server_info
+            .as_ref()
+            .map(|s| format!("{} {}", s.name, s.version))
+    });
+    let desc = peer_info
+        .as_ref()
+        .and_then(|info| info.server_info.as_ref())
+        .and_then(|s| s.description.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let instructions = peer_info
+        .as_ref()
+        .and_then(|info| info.instructions.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    (label, desc, instructions)
+}
+
+fn build_tool_bundle(spec: &McpServerSpec, raw_tools: &[Tool]) -> PreparedToolBundle {
+    let allow_set: HashSet<&str> = spec.allow_tools.iter().map(String::as_str).collect();
+    let deny_set: HashSet<&str> = spec.deny_tools.iter().map(String::as_str).collect();
+
+    let mut filtered: Vec<&Tool> = raw_tools
+        .iter()
+        .filter(|tool| {
+            let name = tool.name.as_ref();
+            if deny_set.contains(name) {
+                return false;
+            }
+            allow_set.is_empty() || allow_set.contains(name)
+        })
+        .collect();
+    filtered.sort_by(|a, b| a.name.as_ref().cmp(b.name.as_ref()));
+
+    let mut used_names = HashSet::with_capacity(filtered.len());
+    let mut specs = Vec::with_capacity(filtered.len());
+    let mut manifest_entries = Vec::with_capacity(filtered.len());
+    let mut summaries = Vec::with_capacity(filtered.len());
+
+    for tool in filtered {
+        let raw_name = tool.name.as_ref().to_owned();
+        let cap_name = sanitize_mcp_tool_name(&raw_name, &mut used_names);
+        let raw_desc = tool
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+            .unwrap_or("MCP tool");
+        let description = if cap_name == raw_name {
+            raw_desc.to_owned()
+        } else {
+            format!("[mcp: {raw_name}] {raw_desc}")
+        };
+        let params_schema = normalize_mcp_input_schema(&tool.input_schema);
+        let encoded_name = encode_capability_name(&spec.name, &cap_name);
+
+        let cap_spec = CapabilitySpec {
+            name: cap_name.clone(),
+            description: description.clone(),
+            params_schema: params_schema.clone(),
+            locks: Vec::new(),
+            interrupt_policy: proto::capability::InterruptPolicy::Cancel,
+        };
+        manifest_entries.push(ToolManifestEntry {
+            raw_name: raw_name.clone(),
+            capability_name: cap_name.clone(),
+            description: description.clone(),
+            params_schema,
+        });
+        summaries.push(McpToolSummary {
+            raw_name: raw_name.clone(),
+            capability_name: cap_name,
+            encoded_name,
+            description,
+        });
+        specs.push((raw_name, cap_spec));
+    }
+
+    PreparedToolBundle {
+        specs,
+        manifest_entries,
+        summaries,
+    }
+}
+
+fn build_capability_entries(
+    server_name: &str,
+    specs: &[(String, CapabilitySpec)],
+    live_slot: &Arc<McpLiveSlot>,
+    progress: &Arc<ProgressHeartbeats>,
+    request_timeout: Option<Duration>,
+) -> Vec<Arc<dyn Capability>> {
+    specs
+        .iter()
+        .map(|(raw_name, cap_spec)| {
+            Arc::new(McpToolCapability::new(
+                cap_spec.clone(),
+                raw_name.clone(),
+                server_name.to_owned(),
+                Arc::clone(live_slot),
+                Arc::clone(progress),
+                request_timeout,
+            )) as Arc<dyn Capability>
+        })
+        .collect()
+}
+
+fn resolve_group_claim(
+    spec: &McpServerSpec,
+    server_desc: Option<&str>,
+    tools_count: usize,
+) -> String {
+    if let Some(explicit) = spec
+        .claim
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return truncate_utf8(explicit, MAX_CLAIM_BYTES);
+    }
+    let synthesized = server_desc.map_or_else(
+        || {
+            format!(
+                "MCP server '{}' providing {tools_count} tool(s).",
+                spec.name
+            )
+        },
+        ToOwned::to_owned,
+    );
+    truncate_utf8(&synthesized, MAX_CLAIM_BYTES)
+}
+
+fn resolve_group_instructions(
+    spec: &McpServerSpec,
+    server_instructions: Option<&str>,
+) -> Option<String> {
+    let raw = spec
+        .instructions
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(server_instructions)?;
+    Some(truncate_utf8(raw, MAX_INSTRUCTIONS_BYTES))
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
+}
+
+fn build_http_headers(
+    server_name: &str,
+    plain: &std::collections::BTreeMap<String, String>,
+    secret: &std::collections::BTreeMap<String, String>,
+    env: &McpEnvSnapshot,
+) -> Result<HashMap<HeaderName, HeaderValue>> {
+    let mut out = HashMap::with_capacity(plain.len() + secret.len());
+    for (k, v) in plain {
+        let expanded = env.expand_placeholders(v, &format!("mcp:{server_name}:header:{k}"))?;
+        let name = HeaderName::from_bytes(k.as_bytes()).map_err(|err| {
+            McpError::InvalidArgument(format!("invalid HTTP header name '{k}': {err}"))
+        })?;
+        let value = HeaderValue::from_str(&expanded).map_err(|err| {
+            McpError::InvalidArgument(format!("invalid HTTP header value for '{k}': {err}"))
+        })?;
+        out.insert(name, value);
+    }
+    for (k, v) in secret {
+        let name = HeaderName::from_bytes(k.as_bytes()).map_err(|err| {
+            McpError::InvalidArgument(format!("invalid secret HTTP header name '{k}': {err}"))
+        })?;
+        let value = HeaderValue::from_str(v).map_err(|err| {
+            McpError::InvalidArgument(format!("invalid secret HTTP header value for '{k}': {err}"))
+        })?;
+        out.insert(name, value);
+    }
+    Ok(out)
+}
+
+fn resolve_stdio_cwd(workspace_dir: &Path, configured: Option<&str>) -> Result<PathBuf> {
+    let target = match configured.map(str::trim).filter(|s| !s.is_empty()) {
+        None => workspace_dir.to_path_buf(),
+        Some(raw) => {
+            let path = Path::new(raw);
+            if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                workspace_dir.join(path)
+            }
+        }
+    };
+    if !target.is_dir() {
+        return Err(McpError::InvalidArgument(format!(
+            "stdio working directory '{}' does not exist or is not a directory",
+            target.display()
+        )));
+    }
+    Ok(target)
+}
+
+fn spawn_stderr_drain(
+    server_name: String,
+    stderr: ChildStderr,
+    snapshot: Arc<RwLock<ServerSnapshot>>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(stderr);
+        let mut line_buf = Vec::new();
+        loop {
+            line_buf.clear();
+            match reader.read_until(b'\n', &mut line_buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let text = String::from_utf8_lossy(&line_buf);
+                    let trimmed = text.trim_end_matches(['\r', '\n']);
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let capped = truncate_utf8(trimmed, MAX_STDERR_LINE_BYTES);
+                    tracing::debug!(server = %server_name, stderr = %capped, "mcp stdio stderr");
+                    let mut snap = snapshot
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if snap.stderr_tail.len() >= MAX_STDERR_LINES {
+                        snap.stderr_tail.pop_front();
+                    }
+                    snap.stderr_tail.push_back(capped);
+                }
+            }
+        }
+    })
+}
+
+fn earliest_deadline(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+// Source: "Exponential Backoff and Jitter" — https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/
+// Derived: full jitter spreads concurrent reconnect storms across servers.
+fn compute_jittered_backoff(failures: u32) -> Duration {
+    let exp = failures.saturating_sub(1).min(6);
+    let ceiling = BASE_BACKOFF_MS
+        .saturating_mul(1_u64 << exp)
+        .min(MAX_BACKOFF_MS);
+    let low = (ceiling / 4).max(250);
+    let jittered = rand::rng().random_range(low..=ceiling);
+    Duration::from_millis(jittered)
+}

@@ -265,5 +265,42 @@ fn cli_parser_covers_all_symmetrical_subcommands_and_rejects_conflicts() -> Test
     assert!(!target_dbg.contains("om_tok_super_secret_debug_check"));
     assert!(cli_dbg.contains("[REDACTED]"));
     assert!(target_dbg.contains("[REDACTED]"));
+
+    // MCP subcommands parse cleanly, reject `--url` + `--command`, and redact secrets in Debug.
+    let mcp_add = Cli::try_parse_from([
+        "om",
+        "mcp",
+        "add",
+        "notion",
+        "--url",
+        "https://mcp.notion.com/mcp",
+        "--secret-header",
+        "Authorization: Bearer super_secret_hdr_val",
+        "--oauth-client-id",
+        "cid_1",
+        "--oauth-client-secret",
+        "cs_super_secret_val",
+        "--pin-policy",
+        "strict",
+    ])?;
+    let mcp_dbg = format!("{mcp_add:?}");
+    assert!(!mcp_dbg.contains("super_secret_hdr_val"));
+    assert!(!mcp_dbg.contains("cs_super_secret_val"));
+    assert!(
+        Cli::try_parse_from([
+            "om",
+            "mcp",
+            "add",
+            "both",
+            "--url",
+            "https://example.com/mcp",
+            "--command",
+            "npx",
+        ])
+        .is_err()
+    );
+    let _ = Cli::try_parse_from(["om", "mcp", "auth", "notion", "--manual", "--no-browser"])?;
+    let _ = Cli::try_parse_from(["om", "mcp", "pin-accept", "notion"])?;
+    let _ = Cli::try_parse_from(["om", "mcp", "logout", "notion"])?;
     Ok(())
 }

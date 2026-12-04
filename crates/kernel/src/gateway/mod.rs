@@ -12,6 +12,7 @@ mod data;
 mod identity;
 mod pairing;
 
+use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -38,6 +39,7 @@ use crate::store::{BlobMeta, BlobStore, EventStore, StateStore};
 use crate::telemetry::{RuntimeMetrics, Telemetry};
 
 pub use auth::{TokenPolicy, TokenSummary};
+pub use control::{ControlNamespace, MAX_CONTROL_NAMESPACE_LEN, is_valid_control_namespace};
 pub use data::DataSession;
 pub use identity::IdentitySink;
 pub use pairing::{DEFAULT_PAIRING_TTL, MAX_PAIRING_TTL, MIN_PAIRING_TTL, PairingPolicy};
@@ -80,6 +82,7 @@ pub struct Gateway {
     pairings: PairingStore,
     identity: RwLock<Option<LiveIdentity>>,
     identity_sink: RwLock<Option<Arc<dyn IdentitySink>>>,
+    control_namespaces: RwLock<HashMap<String, Arc<dyn ControlNamespace>>>,
     identity_op_lock: tokio::sync::Mutex<()>,
     config_op_lock: tokio::sync::Mutex<()>,
     data_plane: RwLock<DataPlaneState>,
@@ -128,6 +131,7 @@ impl Gateway {
             pairings: PairingStore::new(),
             identity: RwLock::new(None),
             identity_sink: RwLock::new(None),
+            control_namespaces: RwLock::new(HashMap::new()),
             identity_op_lock: tokio::sync::Mutex::new(()),
             config_op_lock: tokio::sync::Mutex::new(()),
             data_plane: RwLock::new(DataPlaneState::default()),
@@ -293,6 +297,52 @@ impl Gateway {
     ) -> Result<Bytes> {
         let _ = self.require_blob_permission(token)?;
         self.blobs.get_range(id, offset, limit).await
+    }
+
+    /// Registers an extension [`ControlNamespace`] under `<namespace>.*` (rejecting invalid,
+    /// reserved built-in, or already-registered namespaces).
+    pub fn register_control_namespace(
+        &self,
+        namespace: impl Into<String>,
+        handler: Arc<dyn ControlNamespace>,
+    ) -> Result<()> {
+        let namespace = namespace.into();
+        if !is_valid_control_namespace(&namespace) {
+            return Err(KernelError::InvalidArgument(format!(
+                "invalid or reserved control namespace '{namespace}'"
+            )));
+        }
+        let mut map = self
+            .control_namespaces
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.contains_key(&namespace) {
+            return Err(KernelError::InvalidArgument(format!(
+                "control namespace '{namespace}' is already registered"
+            )));
+        }
+        map.insert(namespace, handler);
+        Ok(())
+    }
+
+    /// Unregisters a previously mounted extension [`ControlNamespace`], returning `true` if present.
+    pub fn unregister_control_namespace(&self, namespace: &str) -> bool {
+        self.control_namespaces
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(namespace)
+            .is_some()
+    }
+
+    pub(super) fn resolve_control_namespace(
+        &self,
+        namespace: &str,
+    ) -> Option<Arc<dyn ControlNamespace>> {
+        self.control_namespaces
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(namespace)
+            .cloned()
     }
 
     /// Executes an authenticated Control Plane structured RPC request.

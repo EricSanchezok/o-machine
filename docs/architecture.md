@@ -29,7 +29,7 @@ o-machine/
 ├── extensions/             # First-party pluggable extensions and standard capability packs
 │   ├── memory/             # ContextHook extensions (long-term recall, knowledge extraction)
 │   ├── scheduler/          # Persistent cron & reminder component (schedule capabilities + StateStore)
-│   ├── mcp/                # Standard MCP 2025-11-25 CapabilityGroup host adapter
+│   ├── mcp/                # Standard MCP 2025-11-25/2026 CapabilityGroup host adapter (`stdio` + Streamable HTTP + headless OAuth 2.1, split `client`/`host` features)
 │   ├── channels/           # Messaging channel bridges (Feishu, Telegram, webhooks, etc.)
 │   └── device/             # Standard device node capabilities (shell, fs, screen, CUA)
 ├── apps/                   # Shippable multi-platform executables and client surfaces (multi-language)
@@ -75,7 +75,8 @@ flowchart LR
 
 ## Extension points
 
-- **`Capability` & `CapabilityGroupMeta` (`kernel::capability`)**: Universal execution seam for local plugins, MCP `2025-11-25` servers, and remote device nodes under Stage-1 `CapabilityExposure` (`Foreground | Bot | Both`).
+- **`Capability` & `CapabilityGroupMeta` (`kernel::capability`)**: Universal execution seam for local plugins, MCP `2025-11-25`/`2026` servers, and remote device nodes under Stage-1 `CapabilityExposure` (`Foreground | Bot | Both`).
+- **`ControlNamespace` (`kernel::gateway`)**: Reserved-safe `<namespace>.*` Control Plane RPC extension seam (`register_control_namespace` / `unregister_control_namespace`, used by `extensions/mcp` for `mcp.*` and future `scheduler`/`channels`/`memory` extensions) that keeps bearer auth, error envelopes, and transport routing centralized in `Gateway`.
 - **`StaticSlot` & `ContextHook` (`kernel::runtime`)**: Quota-bounded hot-reloadable static (`Zone 0C` / `Zone B0D`) and fault-isolated per-turn dynamic (`Zone 3A` via `DynamicInjector`) context extension seams that physically cannot mutate `Zone 0..2` history or capabilities.
 - **`Oracle` (`kernel::oracle`)**: Pluggable multi-vendor LLM routing, streaming protocol adaptation, and multimodal fallback seam (`default_model` for Foreground inference & compaction + optional `bot_model` for Bot execution & compaction + optional `utility_model` for Bot `status_note` distillation and lightweight extension chores).
 - **`EventStore` / `BotStore` / `StateStore` / `BlobStore` / `Telemetry` / `Clock` (`kernel::store`, `kernel::telemetry`, `kernel::Clock`)**: Pluggable persistence, dual-tier observability, and monotonic wall-clock boundaries.

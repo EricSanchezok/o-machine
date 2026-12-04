@@ -1,0 +1,740 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Pure `serde` Control Plane & `StateStore` contracts, validation, and batch import parsers for
+//! O-Machine's MCP adapter.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use proto::capability::{
+    CapabilityExposure, KERNEL_GROUP_NAME, MAX_GROUP_NAME_LEN, is_valid_group_name,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use thiserror::Error;
+use url::Url;
+
+/// Registered Control Plane namespace (`mcp.*`) mounted on `kernel::gateway::Gateway`.
+pub const MCP_CONTROL_NAMESPACE: &str = "mcp";
+
+/// `StateStore` key prefix storing non-secret MCP server definitions (`mcp:server:<name>`).
+pub const MCP_STATE_PREFIX: &str = "mcp:server:";
+
+/// Maximum allowed length of a static `claim` override or auto-synthesized `Zone 0B` claim.
+pub const MAX_CLAIM_BYTES: usize = 512;
+
+/// Maximum allowed length of `instructions` injected into Bot `Zone B0C`.
+pub const MAX_INSTRUCTIONS_BYTES: usize = 16 * 1024;
+
+/// Maximum allowed `request_timeout_secs` override (`24h`).
+pub const MAX_REQUEST_TIMEOUT_SECS: u64 = 86_400;
+
+/// Errors raised during MCP contract validation, import parsing, or runtime supervision.
+#[derive(Debug, Error)]
+pub enum McpError {
+    /// Invalid server specification, transport URL, or import document.
+    #[error("invalid MCP argument: {0}")]
+    InvalidArgument(String),
+    /// Requested MCP server does not exist.
+    #[error("MCP server '{0}' not found")]
+    NotFound(String),
+    /// Server requires interactive OAuth authorization before connecting.
+    #[error("MCP server '{0}' requires OAuth authorization")]
+    AuthRequired(String),
+    /// OAuth flow error (discovery, registration, PKCE state/issuer mismatch, token exchange).
+    #[error("MCP OAuth error: {0}")]
+    OAuth(String),
+    /// Strict manifest pin rejected a drifted upstream tool list.
+    #[error("MCP server '{0}' tool manifest changed under strict pin policy")]
+    PinMismatch(String),
+    /// Host `0600` secret/OAuth vault I/O failure.
+    #[error("MCP secret vault error: {0}")]
+    Vault(String),
+    /// Underlying transport or MCP protocol error.
+    #[error("MCP transport error: {0}")]
+    Transport(String),
+}
+
+/// Convenience result alias for [`McpError`].
+pub type Result<T> = std::result::Result<T, McpError>;
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Anti-rug-pull policy governing unexpected changes to an MCP server's discovered tool manifest.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpPinPolicy {
+    /// Pin on first use (TOFU); log warnings and mark drift on changes without blocking tools.
+    #[default]
+    Warn,
+    /// Pin on first use (TOFU); block tool mounting on changes until explicit `mcp.pin_accept`.
+    Strict,
+    /// Disable manifest change detection for this server.
+    Off,
+}
+
+/// Current anti-rug-pull manifest verification state for a server.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpPinStatus {
+    /// No successful tool discovery has completed yet (or `pin_policy == Off`).
+    #[default]
+    Unpinned,
+    /// Current tool manifest matches the recorded SHA-256 digest.
+    Pinned,
+    /// Tool manifest changed under `Warn` policy (tools remain mounted).
+    DriftWarned,
+    /// Tool manifest changed under `Strict` policy (tools are unmounted until accepted).
+    DriftBlocked,
+}
+
+/// Optional OAuth 2.1 client overrides for a remote Streamable HTTP MCP server.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpOAuthSpec {
+    /// Pre-registered OAuth `client_id` (takes priority over CIMD and Dynamic Client Registration).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    /// HTTPS Client ID Metadata Document URL (SEP-991 / CIMD).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_metadata_url: Option<String>,
+    /// Explicit OAuth scopes to request (empty = reactive/automatic scope selection).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+    /// Permit OAuth servers that omit RFC 9207 `iss` in authorization callbacks.
+    #[serde(default)]
+    pub allow_missing_issuer: bool,
+}
+
+/// Transport configuration for an MCP server (`stdio` child process or Streamable HTTP).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum McpTransportSpec {
+    /// Local `stdio` child process spawned under a hardened environment & process group.
+    Stdio {
+        /// Executable binary name or path.
+        command: String,
+        /// Positional CLI arguments passed to `command`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<String>,
+        /// Optional working directory (relative to server `workspace/` or absolute path).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        /// Non-secret environment variables (supports `"${ENV_VAR}"` placeholder expansion).
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        env: BTreeMap<String, String>,
+    },
+    /// Remote MCP Streamable HTTP endpoint (MCP 2025-11-25 / 2026 single-track).
+    Http {
+        /// Canonical Streamable HTTP endpoint URL (`http://` or `https://`).
+        url: String,
+        /// Non-secret custom HTTP headers (supports `"${ENV_VAR}"` placeholder expansion).
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        headers: BTreeMap<String, String>,
+        /// Optional OAuth 2.1 configuration (reactive `401` OAuth works even when `None`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        oauth: Option<McpOAuthSpec>,
+        /// Allow discovered OAuth metadata hosts to resolve to RFC 1918 private LAN addresses.
+        #[serde(default)]
+        allow_private_oauth_addresses: bool,
+    },
+}
+
+/// Non-secret declarative specification of one MCP server persisted in `StateStore`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServerSpec {
+    /// Unique server and `CapabilityGroup` identifier (`1..=30` ASCII `[a-zA-Z0-9_-]`, no `"__"`).
+    pub name: String,
+    /// Whether this server should actively connect and mount tools.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Transport configuration (`stdio` or Streamable `http`).
+    pub transport: McpTransportSpec,
+    /// Stage-1 kernel exposure tier (defaults to [`CapabilityExposure::Bot`]).
+    #[serde(default)]
+    pub exposure: CapabilityExposure,
+    /// Optional explicit Foreground `Zone 0B` capability claim override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim: Option<String>,
+    /// Optional explicit Bot `Zone B0C` instructions override (otherwise uses server `instructions`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    /// Optional raw MCP tool name allowlist (empty = allow all non-denied tools).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_tools: Vec<String>,
+    /// Optional raw MCP tool name denylist (takes precedence over `allow_tools`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny_tools: Vec<String>,
+    /// Anti-rug-pull manifest pinning policy (defaults to [`McpPinPolicy::Warn`]).
+    #[serde(default)]
+    pub pin_policy: McpPinPolicy,
+    /// Optional hard per-tool-call timeout ceiling in seconds (in addition to sliding `Heartbeat`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_timeout_secs: Option<u64>,
+}
+
+/// Write-only secret payload accepted by `mcp.put` and stored strictly in `0600 <data-dir>/mcp/secrets/`.
+///
+/// Never persisted in `StateStore` and redacted in [`fmt::Debug`].
+#[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSecretUpdate {
+    /// Optional replacement/upsert map of secret `stdio` env vars (`None` preserves existing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_env: Option<BTreeMap<String, String>>,
+    /// Optional replacement/upsert map of secret HTTP headers (`None` preserves existing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_headers: Option<BTreeMap<String, String>>,
+    /// Optional OAuth pre-registered `client_secret` (`None` preserves existing, `Some(None)` clears).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_client_secret: Option<Option<String>>,
+}
+
+impl McpSecretUpdate {
+    /// Returns `true` when no secret fields are being modified.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.secret_env.is_none()
+            && self.secret_headers.is_none()
+            && self.oauth_client_secret.is_none()
+    }
+}
+
+impl fmt::Debug for McpSecretUpdate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let env_keys: Option<Vec<&str>> = self
+            .secret_env
+            .as_ref()
+            .map(|m| m.keys().map(String::as_str).collect());
+        let header_keys: Option<Vec<&str>> = self
+            .secret_headers
+            .as_ref()
+            .map(|m| m.keys().map(String::as_str).collect());
+        f.debug_struct("McpSecretUpdate")
+            .field("secret_env_keys", &env_keys)
+            .field("secret_header_keys", &header_keys)
+            .field(
+                "oauth_client_secret",
+                &self
+                    .oauth_client_secret
+                    .as_ref()
+                    .map(|opt| opt.as_ref().map(|_| "[REDACTED]")),
+            )
+            .finish()
+    }
+}
+
+/// Live operational state of a supervised MCP server connection.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpServerState {
+    /// Server is explicitly disabled.
+    Disabled,
+    /// Initial connection or handshake in progress.
+    #[default]
+    Connecting,
+    /// Connected, initialized, and tools mounted in `CapabilityRegistry`.
+    Ready,
+    /// Waiting for headless OAuth authorization (`om mcp auth <name>`).
+    NeedsAuth,
+    /// Blocked by `Strict` anti-rug-pull policy until `om mcp pin-accept <name>`.
+    PinMismatch,
+    /// Transient disconnect/error; reconnecting with jittered backoff (keeps group mounted).
+    Degraded,
+    /// Consecutive rapid failures tripped the circuit breaker (group unmounted until recovery).
+    CircuitOpen,
+}
+
+/// Summary of one discovered MCP tool mounted into O-Machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpToolSummary {
+    /// Original tool name advertised by the upstream MCP server.
+    pub raw_name: String,
+    /// Sanitized O-Machine `CapabilitySpec::name` (`<= 32` chars).
+    pub capability_name: String,
+    /// Encoded kernel capability name (`<group>__<capability_name>`).
+    pub encoded_name: String,
+    /// Concise tool description.
+    pub description: String,
+}
+
+/// Compact operational overview returned by `mcp.list` and mutations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServerSummary {
+    /// Server and `CapabilityGroup` name.
+    pub name: String,
+    /// Whether the server is enabled.
+    pub enabled: bool,
+    /// Transport kind (`"stdio"` or `"http"`).
+    pub transport_kind: String,
+    /// Human-readable target (`command` or `url`, never including secrets).
+    pub target: String,
+    /// Stage-1 exposure tier.
+    pub exposure: CapabilityExposure,
+    /// Current supervisor state.
+    pub state: McpServerState,
+    /// Number of currently discovered/mounted tools.
+    pub tools_count: usize,
+    /// Anti-rug-pull policy.
+    pub pin_policy: McpPinPolicy,
+    /// Current manifest verification state.
+    pub pin_status: McpPinStatus,
+    /// Whether stored `0600` OAuth tokens exist for this server.
+    pub has_oauth_tokens: bool,
+    /// Most recent diagnostic error message, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+/// Full redacted inspection record returned by `mcp.get`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServerDetail {
+    /// Non-secret server specification.
+    pub spec: McpServerSpec,
+    /// Live summary snapshot.
+    pub summary: McpServerSummary,
+    /// Names of secret env vars stored in the `0600` vault (values never returned).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_env_keys: Vec<String>,
+    /// Names of secret HTTP headers stored in the `0600` vault (values never returned).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_header_keys: Vec<String>,
+    /// Whether a pre-registered OAuth `client_secret` is stored in the `0600` vault.
+    pub has_oauth_client_secret: bool,
+    /// Latest computed tool manifest SHA-256 hex digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_manifest_sha256: Option<String>,
+    /// Pinned (accepted) tool manifest SHA-256 hex digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_manifest_sha256: Option<String>,
+    /// Upstream server implementation name/version reported during `initialize`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_info: Option<String>,
+    /// Currently discovered/mounted tools.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<McpToolSummary>,
+    /// Rolling diagnostic tail of `stdio` child `stderr` lines (bounded, never secrets).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stderr_tail: Vec<String>,
+}
+
+/// Response payload for `mcp.put`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpPutResult {
+    /// Live summary after applying the hot-reload reconciliation.
+    pub server: McpServerSummary,
+    /// `true` when this server was newly created rather than updated in place.
+    pub created: bool,
+}
+
+/// Response payload for `mcp.delete`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpDeleteResult {
+    /// Deleted server name.
+    pub name: String,
+    /// `true` when the server existed and was removed.
+    pub removed: bool,
+}
+
+/// Request payload for `mcp.auth.begin`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpAuthBeginRequest {
+    /// Target Streamable HTTP MCP server name.
+    pub name: String,
+    /// Callback redirect URI (`http://127.0.0.1:<port>/callback` or explicit custom URI).
+    pub redirect_uri: String,
+    /// Optional explicit scopes overriding server default scopes for this login.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+}
+
+/// Response payload for `mcp.auth.begin`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpAuthBeginResult {
+    /// Server-minted single-use authorization flow correlation ID.
+    pub auth_id: String,
+    /// Browser authorization URL containing PKCE challenge and CSRF `state`.
+    pub authorize_url: String,
+    /// Echoed redirect URI bound to this authorization session.
+    pub redirect_uri: String,
+    /// Time-to-live of the pending server-side PKCE session in seconds.
+    pub expires_in_secs: u64,
+    /// Scopes requested in the authorization URL.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+}
+
+/// Request payload for `mcp.auth.complete`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpAuthCompleteRequest {
+    /// Target Streamable HTTP MCP server name.
+    pub name: String,
+    /// Single-use `auth_id` returned by `mcp.auth.begin`.
+    pub auth_id: String,
+    /// Full redirected callback URL containing `code`, `state`, and optional RFC 9207 `iss`.
+    pub callback_url: String,
+}
+
+/// Response payload for `mcp.auth.complete`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpAuthCompleteResult {
+    /// Live server summary after saving OAuth tokens and reconnecting.
+    pub server: McpServerSummary,
+}
+
+/// Response payload for `mcp.auth.revoke`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpRevokeAuthResult {
+    /// Target server name.
+    pub name: String,
+    /// `true` when stored OAuth credentials existed and were cleared.
+    pub cleared: bool,
+}
+
+/// One server definition parsed from a batch import file (`om mcp import <file>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpImportEntry {
+    /// Validated non-secret server specification.
+    pub spec: McpServerSpec,
+    /// Optional secrets extracted when importing inline headers/env vars explicitly marked secret.
+    pub secrets: McpSecretUpdate,
+}
+
+/// Validates a complete [`McpServerSpec`] before persisting or spawning.
+pub fn validate_server_spec(spec: &McpServerSpec) -> Result<()> {
+    if spec.name == KERNEL_GROUP_NAME || !is_valid_group_name(&spec.name) {
+        return Err(McpError::InvalidArgument(format!(
+            "invalid MCP server name '{}' (must be 1..={MAX_GROUP_NAME_LEN} ASCII [a-zA-Z0-9_-], without '__' or reserved '{KERNEL_GROUP_NAME}')",
+            spec.name
+        )));
+    }
+    if let Some(claim) = &spec.claim
+        && claim.len() > MAX_CLAIM_BYTES
+    {
+        return Err(McpError::InvalidArgument(format!(
+            "claim exceeds maximum length of {MAX_CLAIM_BYTES} bytes"
+        )));
+    }
+    if let Some(instructions) = &spec.instructions
+        && instructions.len() > MAX_INSTRUCTIONS_BYTES
+    {
+        return Err(McpError::InvalidArgument(format!(
+            "instructions exceed maximum length of {MAX_INSTRUCTIONS_BYTES} bytes"
+        )));
+    }
+    if let Some(secs) = spec.request_timeout_secs
+        && (secs == 0 || secs > MAX_REQUEST_TIMEOUT_SECS)
+    {
+        return Err(McpError::InvalidArgument(format!(
+            "request_timeout_secs must be within 1..={MAX_REQUEST_TIMEOUT_SECS}"
+        )));
+    }
+
+    match &spec.transport {
+        McpTransportSpec::Stdio { command, env, .. } => {
+            if command.trim().is_empty() {
+                return Err(McpError::InvalidArgument(
+                    "stdio transport requires a non-empty command".to_owned(),
+                ));
+            }
+            validate_env_map(env)?;
+        }
+        McpTransportSpec::Http {
+            url,
+            headers,
+            oauth,
+            ..
+        } => {
+            validate_http_url(url, "MCP server url")?;
+            validate_header_map(headers)?;
+            if let Some(oauth) = oauth {
+                validate_oauth_spec(oauth)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates a write-only [`McpSecretUpdate`] payload.
+pub fn validate_secret_update(update: &McpSecretUpdate) -> Result<()> {
+    if let Some(env) = &update.secret_env {
+        validate_env_map(env)?;
+    }
+    if let Some(headers) = &update.secret_headers {
+        validate_header_map(headers)?;
+    }
+    if let Some(Some(secret)) = &update.oauth_client_secret
+        && secret.trim().is_empty()
+    {
+        return Err(McpError::InvalidArgument(
+            "oauth_client_secret cannot be empty".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Parses a batch MCP import manifest in either:
+/// 1. Standard `{ "mcpServers": { "<name>": { "command" | "url", ... } } }` JSON format, or
+/// 2. Native O-Machine `{ "servers": [ McpServerSpec, ... ] }` JSON or TOML format.
+pub fn parse_import_manifest(raw: &str) -> Result<Vec<McpImportEntry>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(McpError::InvalidArgument(
+            "import manifest is empty".to_owned(),
+        ));
+    }
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        let value: Value = serde_json::from_str(trimmed)
+            .map_err(|err| McpError::InvalidArgument(format!("invalid JSON manifest: {err}")))?;
+        parse_import_json_value(&value)
+    } else {
+        #[derive(Deserialize)]
+        struct NativeTomlBundle {
+            servers: Vec<McpServerSpec>,
+        }
+        let bundle: NativeTomlBundle = toml::from_str(trimmed)
+            .map_err(|err| McpError::InvalidArgument(format!("invalid TOML manifest: {err}")))?;
+        let mut entries = Vec::with_capacity(bundle.servers.len());
+        for spec in bundle.servers {
+            validate_server_spec(&spec)?;
+            entries.push(McpImportEntry {
+                spec,
+                secrets: McpSecretUpdate::default(),
+            });
+        }
+        Ok(entries)
+    }
+}
+
+fn parse_import_json_value(value: &Value) -> Result<Vec<McpImportEntry>> {
+    if let Some(servers_val) = value.get("servers") {
+        let specs: Vec<McpServerSpec> = serde_json::from_value(servers_val.clone())
+            .map_err(|err| McpError::InvalidArgument(format!("invalid 'servers' array: {err}")))?;
+        let mut out = Vec::with_capacity(specs.len());
+        for spec in specs {
+            validate_server_spec(&spec)?;
+            out.push(McpImportEntry {
+                spec,
+                secrets: McpSecretUpdate::default(),
+            });
+        }
+        return Ok(out);
+    }
+
+    if let Some(map) = value.get("mcpServers").and_then(Value::as_object) {
+        let mut out = Vec::with_capacity(map.len());
+        for (raw_name, item) in map {
+            out.push(parse_standard_mcp_server_entry(raw_name, item)?);
+        }
+        return Ok(out);
+    }
+
+    if let Some(arr) = value.as_array() {
+        let specs: Vec<McpServerSpec> = serde_json::from_value(Value::Array(arr.clone()))
+            .map_err(|err| McpError::InvalidArgument(format!("invalid server list JSON: {err}")))?;
+        let mut out = Vec::with_capacity(specs.len());
+        for spec in specs {
+            validate_server_spec(&spec)?;
+            out.push(McpImportEntry {
+                spec,
+                secrets: McpSecretUpdate::default(),
+            });
+        }
+        return Ok(out);
+    }
+
+    Err(McpError::InvalidArgument(
+        "expected JSON object with 'mcpServers' or 'servers', or a TOML file with '[[servers]]'"
+            .to_owned(),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StandardMcpServerEntry {
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    #[serde(default, alias = "serverUrl")]
+    url: Option<String>,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
+    #[serde(default)]
+    disabled: bool,
+}
+
+fn parse_standard_mcp_server_entry(raw_name: &str, item: &Value) -> Result<McpImportEntry> {
+    let entry: StandardMcpServerEntry = serde_json::from_value(item.clone()).map_err(|err| {
+        McpError::InvalidArgument(format!("invalid mcpServers['{raw_name}'] entry: {err}"))
+    })?;
+    let mut secrets = McpSecretUpdate::default();
+    let transport = match (entry.command, entry.url) {
+        (Some(command), None) => {
+            let (plain_env, secret_env) = split_placeholder_vs_secret_map(entry.env);
+            if !secret_env.is_empty() {
+                secrets.secret_env = Some(secret_env);
+            }
+            McpTransportSpec::Stdio {
+                command,
+                args: entry.args,
+                cwd: entry.cwd,
+                env: plain_env,
+            }
+        }
+        (None, Some(url)) => {
+            let (plain_headers, secret_headers) = split_placeholder_vs_secret_map(entry.headers);
+            if !secret_headers.is_empty() {
+                secrets.secret_headers = Some(secret_headers);
+            }
+            McpTransportSpec::Http {
+                url,
+                headers: plain_headers,
+                oauth: None,
+                allow_private_oauth_addresses: false,
+            }
+        }
+        (Some(_), Some(_)) => {
+            return Err(McpError::InvalidArgument(format!(
+                "mcpServers['{raw_name}'] cannot specify both 'command' and 'url'"
+            )));
+        }
+        (None, None) => {
+            return Err(McpError::InvalidArgument(format!(
+                "mcpServers['{raw_name}'] must specify either 'command' (stdio) or 'url' (http)"
+            )));
+        }
+    };
+
+    let spec = McpServerSpec {
+        name: raw_name.to_owned(),
+        enabled: !entry.disabled,
+        transport,
+        exposure: CapabilityExposure::Bot,
+        claim: None,
+        instructions: None,
+        allow_tools: Vec::new(),
+        deny_tools: Vec::new(),
+        pin_policy: McpPinPolicy::Warn,
+        request_timeout_secs: None,
+    };
+    validate_server_spec(&spec)?;
+    validate_secret_update(&secrets)?;
+    Ok(McpImportEntry { spec, secrets })
+}
+
+/// Routes inline credentials (keys suggesting secrets with literal values) into the `0600` vault
+/// during `om mcp import` so importing Claude Desktop / Cursor JSON never spills keys into SQLite.
+fn split_placeholder_vs_secret_map(
+    raw: BTreeMap<String, String>,
+) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+    let mut plain = BTreeMap::new();
+    let mut secret = BTreeMap::new();
+    for (k, v) in raw {
+        let uses_placeholder = v.contains("${") && v.contains('}');
+        let looks_sensitive = {
+            let lower = k.to_ascii_lowercase();
+            lower.contains("token")
+                || lower.contains("secret")
+                || lower.contains("key")
+                || lower.contains("password")
+                || lower.contains("auth")
+                || lower.contains("cookie")
+        };
+        if looks_sensitive && !uses_placeholder {
+            secret.insert(k, v);
+        } else {
+            plain.insert(k, v);
+        }
+    }
+    (plain, secret)
+}
+
+fn validate_oauth_spec(oauth: &McpOAuthSpec) -> Result<()> {
+    if let Some(client_id) = &oauth.client_id
+        && client_id.trim().is_empty()
+    {
+        return Err(McpError::InvalidArgument(
+            "oauth.client_id cannot be empty".to_owned(),
+        ));
+    }
+    if let Some(meta_url) = &oauth.client_metadata_url {
+        let parsed = Url::parse(meta_url).map_err(|err| {
+            McpError::InvalidArgument(format!("invalid oauth.client_metadata_url: {err}"))
+        })?;
+        if parsed.scheme() != "https" || parsed.path() == "/" || parsed.path().is_empty() {
+            return Err(McpError::InvalidArgument(
+                "oauth.client_metadata_url must be an HTTPS URL with a non-root path".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_http_url(raw: &str, label: &str) -> Result<()> {
+    let parsed = Url::parse(raw)
+        .map_err(|err| McpError::InvalidArgument(format!("invalid {label}: {err}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(McpError::InvalidArgument(format!(
+            "{label} must be an http:// or https:// URL with a host"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_env_map(env: &BTreeMap<String, String>) -> Result<()> {
+    for (key, val) in env {
+        let mut bytes = key.bytes();
+        let valid_key = bytes
+            .next()
+            .is_some_and(|first| first.is_ascii_alphabetic() || first == b'_')
+            && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if !valid_key {
+            return Err(McpError::InvalidArgument(format!(
+                "invalid environment variable name '{key}'"
+            )));
+        }
+        if val.contains('\0') {
+            return Err(McpError::InvalidArgument(format!(
+                "environment variable '{key}' value cannot contain NUL bytes"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_header_map(headers: &BTreeMap<String, String>) -> Result<()> {
+    for (name, val) in headers {
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(McpError::InvalidArgument(format!(
+                "invalid HTTP header name '{name}'"
+            )));
+        }
+        let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "host" | "content-length" | "transfer-encoding" | "connection" | "mcp-session-id"
+        ) {
+            return Err(McpError::InvalidArgument(format!(
+                "HTTP header '{name}' is reserved by the transport"
+            )));
+        }
+        if val.bytes().any(|b| b < 0x20 && b != b'\t' || b == 0x7f) {
+            return Err(McpError::InvalidArgument(format!(
+                "HTTP header '{name}' contains invalid control characters"
+            )));
+        }
+    }
+    Ok(())
+}

@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // verify-rust-hygiene.mjs — Rust source & test hygiene gate.
-// Enforces three deterministic workspace invariants across `crates/` and `apps/`:
+// Enforces three deterministic workspace invariants across `crates/`, `extensions/`, and `apps/`:
 // 1. Every `.rs` file must begin with the standard MPL-2.0 file header.
-// 2. Production `{crates,apps}/*/src/**/*.rs` files must never contain inline `#[cfg(test)]`,
+// 2. Production `{crates,extensions,apps}/*/src/**/*.rs` files must never contain inline `#[cfg(test)]`,
 //    `#[test]`, or `#[tokio::test]` blocks (because `[lib] test = false` would silently
 //    leave dead uncompiled test code inside `src/`).
 // 3. Direct `std::env::var*` reads in production `src/` files are restricted strictly to each
@@ -44,7 +44,7 @@ async function collectRustFiles(dir, out = []) {
 
 export async function verifyRustHygiene(repoRoot) {
   const rustFiles = [];
-  for (const rootName of ['crates', 'apps']) {
+  for (const rootName of ['crates', 'extensions', 'apps']) {
     await collectRustFiles(path.join(repoRoot, rootName), rustFiles);
   }
   const errors = [];
@@ -58,7 +58,7 @@ export async function verifyRustHygiene(repoRoot) {
       errors.push(`${rel}: missing canonical MPL-2.0 license header`);
     }
 
-    if (/^(?:crates|apps)\/[^/]+\/src\//.test(rel)) {
+    if (/^(?:crates|extensions|apps)\/[^/]+\/src\//.test(rel)) {
       if (INLINE_TEST_ATTR_RE.test(normalized)) {
         errors.push(`${rel}: inline #[cfg(test)] / #[test] forbidden in src/; place tests under <pkg>/tests/`);
       }

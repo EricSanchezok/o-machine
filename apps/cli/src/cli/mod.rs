@@ -14,6 +14,7 @@ pub mod config;
 pub mod events;
 pub mod identity;
 pub mod machine;
+pub mod mcp;
 pub mod model;
 pub mod pair;
 pub mod slot;
@@ -35,6 +36,7 @@ use crate::cli::config::{ConfigCommand, run_config};
 use crate::cli::events::{EventsArgs, run_events};
 use crate::cli::identity::{IdentityCommand, run_identity};
 use crate::cli::machine::{MachineCommand, run_machine};
+use crate::cli::mcp::{McpCommand, run_mcp};
 use crate::cli::model::{ModelCommand, run_model};
 use crate::cli::pair::{PairCommand, run_pair};
 use crate::cli::slot::{SlotCommand, run_slot};
@@ -148,6 +150,12 @@ pub enum Command {
         #[command(subcommand)]
         command: ModelCommand,
     },
+    /// Manage hot-reloadable MCP servers & headless OAuth 2.1 (`list`, `inspect`, `add`, `import`, `remove`, `enable`, `disable`, `reconnect`, `auth`, `logout`, `pin-accept`).
+    Mcp {
+        /// MCP action to execute.
+        #[command(subcommand)]
+        command: McpCommand,
+    },
     /// Inspect or hot-patch live runtime configuration, or show local CLI env vars (`show`, `patch`, `env`).
     Config {
         /// Config action to execute.
@@ -197,6 +205,7 @@ pub async fn dispatch(cli: Cli) -> Result<()> {
         Command::Bot { command } => run_bot(&target_opts, command, json_out).await,
         Command::Slot { command } => run_slot(&target_opts, command, json_out).await,
         Command::Model { command } => run_model(&target_opts, command, json_out).await,
+        Command::Mcp { command } => run_mcp(&target_opts, command, json_out).await,
         Command::Config { command } => run_config(&target_opts, command, json_out).await,
         Command::Identity { command } => run_identity(&target_opts, command, json_out).await,
         Command::Token { command } => run_token(&target_opts, command, json_out).await,

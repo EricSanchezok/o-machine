@@ -840,3 +840,138 @@ async fn runtime_config_patch_persists_non_slot_fields_and_rejects_invalid_budge
     assert_eq!(snap.bot_roster_size, 96);
     Ok(())
 }
+
+struct EchoControlNamespace {
+    registry: Arc<kernel::capability::CapabilityRegistry>,
+}
+
+#[async_trait::async_trait]
+impl kernel::gateway::ControlNamespace for EchoControlNamespace {
+    async fn handle(&self, action: &str, payload: proto::Value) -> kernel::Result<proto::Value> {
+        match action {
+            "ping" | "auth.begin" => Ok(json!({
+                "action": action,
+                "echo": payload,
+                "online_caps": self.registry.online_capabilities().len(),
+            })),
+            other => Err(KernelError::InvalidArgument(format!(
+                "unknown echo action '{other}'"
+            ))),
+        }
+    }
+}
+
+fn ctrl_req(op: &str, payload: proto::Value) -> ControlRequest {
+    ControlRequest {
+        op: op.to_owned(),
+        payload,
+    }
+}
+
+#[tokio::test]
+async fn control_namespace_routes_enforces_reserved_and_drops_cleanly() -> TestResult {
+    use kernel::gateway::{ControlNamespace, is_valid_control_namespace};
+
+    let h = TestHarness::new();
+    let ctrl_token = "tok_ctrl_ns_secret";
+    let data_only_token = "tok_data_only_secret";
+    h.kernel
+        .gateway()
+        .put_token(
+            "tok_ctrl_ns",
+            ctrl_token,
+            TokenPolicy::full(SourceId::new("cli:ctrl")?),
+        )
+        .await?;
+    h.kernel
+        .gateway()
+        .put_token(
+            "tok_data_only",
+            data_only_token,
+            TokenPolicy::data_only(SourceId::new("cli:data")?),
+        )
+        .await?;
+
+    for bad in [
+        "bot", "token", "config", "status", "identity", "pair", "", "BadCap", "a.b",
+    ] {
+        assert!(!is_valid_control_namespace(bad), "'{bad}' must be rejected");
+        let handler = Arc::new(EchoControlNamespace {
+            registry: Arc::clone(h.kernel.capabilities()),
+        });
+        assert!(
+            h.kernel
+                .gateway()
+                .register_control_namespace(bad, handler)
+                .is_err()
+        );
+    }
+
+    let ext = Arc::new(EchoControlNamespace {
+        registry: Arc::clone(h.kernel.capabilities()),
+    });
+    let ext_weak = Arc::downgrade(&ext);
+    let gw_weak = Arc::downgrade(h.kernel.gateway());
+    let caps_weak = Arc::downgrade(h.kernel.capabilities());
+    let ext_dyn: Arc<dyn ControlNamespace> = ext;
+    h.kernel
+        .gateway()
+        .register_control_namespace("ext", Arc::clone(&ext_dyn))?;
+    assert!(
+        h.kernel
+            .gateway()
+            .register_control_namespace("ext", ext_dyn)
+            .is_err()
+    );
+
+    let unauth = h
+        .kernel
+        .gateway()
+        .handle_control(data_only_token, ctrl_req("ext.ping", json!({})))
+        .await;
+    assert!(!unauth.ok && unauth.payload["code"] == "unauthorized");
+
+    let resp = h
+        .kernel
+        .gateway()
+        .handle_control(
+            ctrl_token,
+            ctrl_req("ext.auth.begin", json!({ "server": "notion" })),
+        )
+        .await;
+    assert!(resp.ok, "unexpected failure: {}", resp.payload);
+    assert_eq!(resp.payload["action"], "auth.begin");
+    assert_eq!(resp.payload["echo"]["server"], "notion");
+
+    let bad_action = h
+        .kernel
+        .gateway()
+        .handle_control(ctrl_token, ctrl_req("ext.nope", json!({})))
+        .await;
+    assert!(!bad_action.ok && bad_action.payload["code"] == "invalid_argument");
+
+    assert!(h.kernel.gateway().unregister_control_namespace("ext"));
+    assert!(!h.kernel.gateway().unregister_control_namespace("ext"));
+    assert!(
+        ext_weak.upgrade().is_none(),
+        "handler must drop on unregister"
+    );
+
+    let after = h
+        .kernel
+        .gateway()
+        .handle_control(ctrl_token, ctrl_req("ext.ping", json!({})))
+        .await;
+    assert!(!after.ok && after.payload["code"] == "invalid_argument");
+
+    drop(h);
+    assert!(
+        gw_weak.upgrade().is_none(),
+        "gateway must drop without Arc cycles"
+    );
+    assert!(
+        caps_weak.upgrade().is_none(),
+        "capabilities must drop without Arc cycles"
+    );
+    Ok(())
+}

@@ -25,6 +25,8 @@ use host::env::{
 };
 use host::fs::verify_secret_file_permissions;
 use host::theme::{ColorMode, is_stdout_tty};
+use mcp::McpEnvSnapshot;
+use mcp::vault::SAFE_STDIO_BASELINE_ENV_KEYS;
 use oracle::ModelCatalog;
 use zeroize::Zeroize as _;
 
@@ -491,6 +493,30 @@ impl SecretEnvOverlay {
     pub fn file_keys(&self) -> Vec<&str> {
         self.file_vars.keys().map(String::as_str).collect()
     }
+}
+
+/// Builds an injectable [`McpEnvSnapshot`] for `extensions/mcp` strictly inside `apps/server/src/env.rs`:
+/// - `baseline`: only [`SAFE_STDIO_BASELINE_ENV_KEYS`] from the ambient OS environment (never leaking
+///   `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, or `OMACHINE_*`).
+/// - `placeholder_vars`: ambient process env overlaid with `0600 <data-dir>/secrets.env`
+///   (`secrets.env > Process Env`) for explicit `"${ENV_VAR}"` expansion.
+pub fn build_mcp_env_snapshot(secrets_env_path: &Path) -> Result<McpEnvSnapshot> {
+    let overlay = SecretEnvOverlay::load(secrets_env_path)?;
+    let mut baseline = BTreeMap::new();
+    for key in SAFE_STDIO_BASELINE_ENV_KEYS {
+        if let Some(val) = process_var(key) {
+            baseline.insert((*key).to_owned(), val);
+        }
+    }
+
+    let mut placeholders = BTreeMap::new();
+    for (k, v) in std::env::vars() {
+        placeholders.insert(k, v);
+    }
+    for (k, v) in &overlay.file_vars {
+        placeholders.insert(k.clone(), v.clone());
+    }
+    Ok(McpEnvSnapshot::new(baseline, placeholders))
 }
 
 impl Drop for SecretEnvOverlay {

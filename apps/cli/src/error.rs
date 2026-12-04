@@ -24,6 +24,10 @@ pub enum CliError {
     #[error("gateway error: {0}")]
     Gateway(#[from] gateway::GatewayError),
 
+    /// MCP contract validation or manifest import error.
+    #[error("{0}")]
+    Mcp(#[from] mcp::McpError),
+
     /// Protocol identifier validation failure.
     #[error("invalid identifier: {0}")]
     Id(#[from] proto::IdError),

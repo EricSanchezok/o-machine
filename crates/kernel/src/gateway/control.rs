@@ -4,10 +4,11 @@
 
 //! Administrative Control Plane RPC router (`status`, `config.*`, `slot.*`, `metrics.*`,
 //! `usage.*`, `trace.*`, `blob.*`, `state.*`, `bot.*`, `event.*`, `capability.*`, `model.*`,
-//! and `token.*`).
+//! `token.*`, `identity.*`, `pair.*`) plus reserved-safe [`ControlNamespace`] extension dispatch.
 
 use std::time::Duration;
 
+use async_trait::async_trait;
 use proto::event::{Part, Priority};
 use proto::identity::{CreatePairingRequest, IdentityProfilePatch};
 use proto::{BlobId, BotId, SourceId, Value};
@@ -21,6 +22,54 @@ use crate::gateway::auth::{TokenPolicy, parse_sha256_hex, sha256_digest};
 use crate::gateway::pairing::PairingPolicy;
 use crate::runtime::{RuntimeConfigPatch, StaticSlot};
 use crate::store::{BotQuery, Timeline};
+
+/// Maximum ASCII length of a registered [`ControlNamespace`] identifier.
+pub const MAX_CONTROL_NAMESPACE_LEN: usize = 30;
+
+/// Built-in kernel Control Plane namespaces that extensions may never register or shadow.
+const RESERVED_CONTROL_NAMESPACES: &[&str] = &[
+    "status",
+    "config",
+    "slot",
+    "model",
+    "capability",
+    "metrics",
+    "usage",
+    "trace",
+    "blob",
+    "state",
+    "bot",
+    "event",
+    "token",
+    "identity",
+    "pair",
+];
+
+/// Extension handler mounted under a non-reserved `<namespace>.*` Control Plane prefix.
+///
+/// Authentication (`planes.control`), request size limits, and structured [`ControlResponse`]
+/// error envelopes remain centralized in [`Gateway::handle_control`]. Implementations must never
+/// hold strong `Arc<Gateway>` or `Arc<Kernel>` references to preserve runtime `Arc` acyclicity.
+///
+/// [`ControlResponse`]: proto::wire::ControlResponse
+#[async_trait]
+pub trait ControlNamespace: Send + Sync {
+    /// Executes `action` (the suffix after `<namespace>.`) with JSON `payload`.
+    async fn handle(&self, action: &str, payload: Value) -> Result<Value>;
+}
+
+/// Returns `true` when `namespace` is `1..=30` lowercase ASCII `[a-z0-9_-]` characters and not a
+/// reserved built-in kernel Control Plane namespace.
+#[inline]
+#[must_use]
+pub fn is_valid_control_namespace(namespace: &str) -> bool {
+    !namespace.is_empty()
+        && namespace.len() <= MAX_CONTROL_NAMESPACE_LEN
+        && namespace
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        && !RESERVED_CONTROL_NAMESPACES.contains(&namespace)
+}
 
 pub(super) async fn dispatch_control_op(gw: &Gateway, op: &str, payload: Value) -> Result<Value> {
     match op {
@@ -87,9 +136,17 @@ pub(super) async fn dispatch_control_op(gw: &Gateway, op: &str, payload: Value) 
         | "pair.create"
         | "pair.list"
         | "pair.revoke" => dispatch_identity_or_pair_op(gw, op, payload).await,
-        other => Err(KernelError::InvalidArgument(format!(
-            "unknown control operation '{other}'"
-        ))),
+        other => {
+            if let Some((namespace, action)) = other.split_once('.')
+                && !action.is_empty()
+                && let Some(handler) = gw.resolve_control_namespace(namespace)
+            {
+                return handler.handle(action, payload).await;
+            }
+            Err(KernelError::InvalidArgument(format!(
+                "unknown control operation '{other}'"
+            )))
+        }
     }
 }
 
