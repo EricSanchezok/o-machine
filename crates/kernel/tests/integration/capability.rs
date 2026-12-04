@@ -18,7 +18,7 @@ use proto::capability::{
     decode_capability_name, is_valid_group_name,
 };
 use proto::event::{AssistantTurn, EventKind, Part, Priority, Source};
-use proto::wire::{CapabilityNodeFrame, CapabilityServerFrame};
+use proto::wire::{ExtensionClientFrame, ExtensionRegistration, ExtensionServerFrame};
 use proto::{SourceId, Value};
 use serde_json::json;
 use tokio::sync::Notify;
@@ -69,25 +69,27 @@ fn register_test_exposure_groups(h: &TestHarness) -> TestResult {
 
 fn spawn_remote_shell_worker(
     gw: Arc<kernel::gateway::Gateway>,
-    live_sess: kernel::capability::CapabilitySession,
-    mut live_rx: tokio::sync::mpsc::Receiver<CapabilityServerFrame>,
+    live_sess: kernel::gateway::ExtensionSession,
+    mut live_rx: tokio::sync::mpsc::Receiver<ExtensionServerFrame>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        if let Some(CapabilityServerFrame::Invoke { call_id, .. }) = live_rx.recv().await {
+        // Consume initial Registered handshake confirmation frame.
+        let _ = live_rx.recv().await;
+        if let Some(ExtensionServerFrame::CapabilityInvoke { call_id, .. }) = live_rx.recv().await {
             for _ in 0..3 {
                 tokio::time::sleep(Duration::from_millis(30)).await;
-                let _ = gw.handle_capability_frame(
+                let _ = gw.handle_extension_frame(
                     &live_sess,
-                    CapabilityNodeFrame::InvokeProgress {
+                    ExtensionClientFrame::CapabilityProgress {
                         call_id: call_id.clone(),
                         message: Some("compiling...".to_owned()),
                     },
                 );
             }
             let big = "LINE_DATA_0123456789\n".repeat(10);
-            let _ = gw.handle_capability_frame(
+            let _ = gw.handle_extension_frame(
                 &live_sess,
-                CapabilityNodeFrame::InvokeResult {
+                ExtensionClientFrame::CapabilityResult {
                     call_id,
                     parts: vec![Part::text(big)],
                     is_error: false,
@@ -202,7 +204,7 @@ async fn remote_epoch_superseding_heartbeat_progress_and_blob_offload_work() -> 
     let node_src = Source::new(node_id.clone(), "node");
     h.kernel.gateway().set_memory_token(
         "tok-node",
-        kernel::gateway::TokenPolicy::capability_only(node_id),
+        kernel::gateway::TokenPolicy::extension_only(node_id),
     )?;
 
     let group = CapabilityGroup {
@@ -212,14 +214,14 @@ async fn remote_epoch_superseding_heartbeat_progress_and_blob_offload_work() -> 
         instructions: None,
         entries: vec![simple_spec("exec")],
     };
-    let (stale_sess, _stale_rx) =
-        h.kernel
-            .gateway()
-            .connect_capability("tok-node", &node_src, vec![group.clone()])?;
-    let (live_sess, live_rx) =
-        h.kernel
-            .gateway()
-            .connect_capability("tok-node", &node_src, vec![group])?;
+    let (stale_sess, _stale_rx, _) = h.kernel.gateway().connect_extension(
+        "tok-node",
+        ExtensionRegistration::new(node_src.clone()).with_capability_groups(vec![group.clone()]),
+    )?;
+    let (live_sess, live_rx, _) = h.kernel.gateway().connect_extension(
+        "tok-node",
+        ExtensionRegistration::new(node_src).with_capability_groups(vec![group]),
+    )?;
     // Dropping stale epoch session must NOT unregister `node_lab_shell__exec` owned by `live_sess`.
     stale_sess.disconnect();
     assert!(
@@ -364,7 +366,7 @@ async fn remote_detach_waits_normally_and_skips_cancel_on_preempt() -> TestResul
     let node_src = Source::new(node_id.clone(), "node");
     h.kernel.gateway().set_memory_token(
         "tok-ci",
-        kernel::gateway::TokenPolicy::capability_only(node_id),
+        kernel::gateway::TokenPolicy::extension_only(node_id),
     )?;
     let mut detach_spec = simple_spec("deploy");
     detach_spec.interrupt_policy = InterruptPolicy::Detach;
@@ -375,10 +377,13 @@ async fn remote_detach_waits_normally_and_skips_cancel_on_preempt() -> TestResul
         instructions: None,
         entries: vec![detach_spec],
     };
-    let (cap_sess, mut cap_rx) =
-        h.kernel
-            .gateway()
-            .connect_capability("tok-ci", &node_src, vec![group])?;
+    let (cap_sess, mut cap_rx, _) = h.kernel.gateway().connect_extension(
+        "tok-ci",
+        ExtensionRegistration::new(node_src).with_capability_groups(vec![group]),
+    )?;
+    let Some(ExtensionServerFrame::Registered { .. }) = cap_rx.recv().await else {
+        return Err("expected Registered handshake frame".into());
+    };
 
     let (session, _rx) = h.connect_channel("cli:det", "cli", "tok-det")?;
 
@@ -394,12 +399,12 @@ async fn remote_detach_waits_normally_and_skips_cancel_on_preempt() -> TestResul
     let gw = Arc::clone(h.kernel.gateway());
     let h_step = Arc::clone(&h);
     let step1 = tokio::spawn(async move { h_step.kernel.step().await });
-    let Some(CapabilityServerFrame::Invoke { call_id, .. }) = cap_rx.recv().await else {
-        return Err("expected first remote Invoke".into());
+    let Some(ExtensionServerFrame::CapabilityInvoke { call_id, .. }) = cap_rx.recv().await else {
+        return Err("expected first remote CapabilityInvoke".into());
     };
-    gw.handle_capability_frame(
+    gw.handle_extension_frame(
         &cap_sess,
-        CapabilityNodeFrame::InvokeResult {
+        ExtensionClientFrame::CapabilityResult {
             call_id,
             parts: vec![Part::text("deploy-v1-ok")],
             is_error: false,
@@ -432,8 +437,8 @@ async fn remote_detach_waits_normally_and_skips_cancel_on_preempt() -> TestResul
 
     let h_step2 = Arc::clone(&h);
     let step2 = tokio::spawn(async move { h_step2.kernel.step().await });
-    let Some(CapabilityServerFrame::Invoke { .. }) = cap_rx.recv().await else {
-        return Err("expected second remote Invoke".into());
+    let Some(ExtensionServerFrame::CapabilityInvoke { .. }) = cap_rx.recv().await else {
+        return Err("expected second remote CapabilityInvoke".into());
     };
     send_priority_frame(&h, &session, "d2-urg", "pivot now", Priority::Urgent).await?;
     step2.await??;
@@ -672,11 +677,11 @@ async fn registry_prevents_namespace_truncation_collision_and_cross_owner_overwr
     let long_b = SourceId::new("macbook-pro-m4-max-studio-2")?;
     h.kernel.gateway().set_memory_token(
         "tok-a",
-        kernel::gateway::TokenPolicy::capability_only(long_a.clone()),
+        kernel::gateway::TokenPolicy::extension_only(long_a.clone()),
     )?;
     h.kernel.gateway().set_memory_token(
         "tok-b",
-        kernel::gateway::TokenPolicy::capability_only(long_b.clone()),
+        kernel::gateway::TokenPolicy::extension_only(long_b.clone()),
     )?;
 
     let shell_group = CapabilityGroup {
@@ -686,15 +691,15 @@ async fn registry_prevents_namespace_truncation_collision_and_cross_owner_overwr
         instructions: None,
         entries: vec![simple_spec("exec")],
     };
-    let (_sa, _rxa) = h.kernel.gateway().connect_capability(
+    let (_sa, _rxa, _) = h.kernel.gateway().connect_extension(
         "tok-a",
-        &Source::new(long_a, "node"),
-        vec![shell_group.clone()],
+        ExtensionRegistration::new(Source::new(long_a, "node"))
+            .with_capability_groups(vec![shell_group.clone()]),
     )?;
-    let (_sb, _rxb) = h.kernel.gateway().connect_capability(
+    let (_sb, _rxb, _) = h.kernel.gateway().connect_extension(
         "tok-b",
-        &Source::new(long_b, "node"),
-        vec![shell_group.clone()],
+        ExtensionRegistration::new(Source::new(long_b, "node"))
+            .with_capability_groups(vec![shell_group.clone()]),
     )?;
 
     let exec_names: Vec<String> = h
@@ -717,12 +722,12 @@ async fn registry_prevents_namespace_truncation_collision_and_cross_owner_overwr
     let lab_id = SourceId::new("node:lab")?;
     h.kernel.gateway().set_memory_token(
         "tok-lab",
-        kernel::gateway::TokenPolicy::capability_only(lab_id.clone()),
+        kernel::gateway::TokenPolicy::extension_only(lab_id.clone()),
     )?;
-    let remote_collision = h.kernel.gateway().connect_capability(
+    let remote_collision = h.kernel.gateway().connect_extension(
         "tok-lab",
-        &Source::new(lab_id, "node"),
-        vec![shell_group],
+        ExtensionRegistration::new(Source::new(lab_id, "node"))
+            .with_capability_groups(vec![shell_group]),
     );
     assert!(matches!(
         remote_collision,
@@ -932,7 +937,7 @@ async fn remote_reconnect_disconnect_of_old_epoch_never_releases_new_epoch_lease
     let node_src = Source::new(node_id.clone(), "node");
     h.kernel.gateway().set_memory_token(
         "tok-lease-node",
-        kernel::gateway::TokenPolicy::capability_only(node_id),
+        kernel::gateway::TokenPolicy::extension_only(node_id),
     )?;
 
     let mut locked_spec = simple_spec("build");
@@ -946,16 +951,19 @@ async fn remote_reconnect_disconnect_of_old_epoch_never_releases_new_epoch_lease
     };
 
     // Epoch 1 connects and registers.
-    let (sess1, _rx1) =
-        h.kernel
-            .gateway()
-            .connect_capability("tok-lease-node", &node_src, vec![group.clone()])?;
+    let (sess1, _rx1, _) = h.kernel.gateway().connect_extension(
+        "tok-lease-node",
+        ExtensionRegistration::new(node_src.clone()).with_capability_groups(vec![group.clone()]),
+    )?;
 
     // Epoch 2 supersedes Epoch 1 BEFORE Epoch 1 drops.
-    let (sess2, mut rx2) =
-        h.kernel
-            .gateway()
-            .connect_capability("tok-lease-node", &node_src, vec![group])?;
+    let (sess2, mut rx2, _) = h.kernel.gateway().connect_extension(
+        "tok-lease-node",
+        ExtensionRegistration::new(node_src).with_capability_groups(vec![group]),
+    )?;
+    let Some(ExtensionServerFrame::Registered { .. }) = rx2.recv().await else {
+        return Err("expected Registered on epoch 2".into());
+    };
 
     // Start a locked tool invocation on Epoch 2 (holds `cargo_target` lease under Epoch 2).
     let (data_sess, _data_rx) = h.connect_channel("cli:lease", "cli", "tok-lease-cli")?;
@@ -970,8 +978,8 @@ async fn remote_reconnect_disconnect_of_old_epoch_never_releases_new_epoch_lease
     let h_step = Arc::clone(&h);
     let step_task = tokio::spawn(async move { h_step.kernel.step().await });
 
-    let Some(CapabilityServerFrame::Invoke { call_id, .. }) = rx2.recv().await else {
-        return Err("expected Invoke on epoch 2".into());
+    let Some(ExtensionServerFrame::CapabilityInvoke { call_id, .. }) = rx2.recv().await else {
+        return Err("expected CapabilityInvoke on epoch 2".into());
     };
 
     // Now drop stale Epoch 1! Its cleanup MUST NOT wipe Epoch 2's active `cargo_target` lease.
@@ -979,7 +987,7 @@ async fn remote_reconnect_disconnect_of_old_epoch_never_releases_new_epoch_lease
 
     // Spawn a competing Bot that tries to invoke the same locked tool on Epoch 2:
     // because Epoch 2's lease survived stale Epoch 1's drop, the Bot MUST block waiting on the
-    // lease (no concurrent second `Invoke` reaches `rx2`) until Epoch 2 finishes `call_id`.
+    // lease (no concurrent second `CapabilityInvoke` reaches `rx2`) until Epoch 2 finishes `call_id`.
     h.oracle.push_step(
         "bot",
         ScriptedStep::turn(call_turn(
@@ -1006,29 +1014,29 @@ async fn remote_reconnect_disconnect_of_old_epoch_never_releases_new_epoch_lease
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert!(
         rx2.try_recv().is_err(),
-        "stale epoch drop wiped active epoch lease and allowed concurrent Invoke!"
+        "stale epoch drop wiped active epoch lease and allowed concurrent CapabilityInvoke!"
     );
 
     // Finish Epoch 2's first invocation -> releases lease cleanly so the queued Bot call runs next.
-    h.kernel.gateway().handle_capability_frame(
+    h.kernel.gateway().handle_extension_frame(
         &sess2,
-        CapabilityNodeFrame::InvokeResult {
+        ExtensionClientFrame::CapabilityResult {
             call_id,
             parts: vec![Part::text("ok-first")],
             is_error: false,
         },
     )?;
 
-    let Some(CapabilityServerFrame::Invoke {
+    let Some(ExtensionServerFrame::CapabilityInvoke {
         call_id: bot_call_id,
         ..
     }) = tokio::time::timeout(Duration::from_secs(2), rx2.recv()).await?
     else {
-        return Err("expected queued Bot Invoke after Epoch 2 released lease".into());
+        return Err("expected queued Bot CapabilityInvoke after Epoch 2 released lease".into());
     };
-    h.kernel.gateway().handle_capability_frame(
+    h.kernel.gateway().handle_extension_frame(
         &sess2,
-        CapabilityNodeFrame::InvokeResult {
+        ExtensionClientFrame::CapabilityResult {
             call_id: bot_call_id,
             parts: vec![Part::text("ok-second")],
             is_error: false,

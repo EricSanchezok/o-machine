@@ -104,7 +104,7 @@ fn cli_parser_covers_all_symmetrical_subcommands_and_rejects_conflicts() -> Test
         "--source",
         "node:studio",
         "--planes",
-        "capability",
+        "extension",
         "--ttl-secs",
         "600",
     ])?;
@@ -113,7 +113,7 @@ fn cli_parser_covers_all_symmetrical_subcommands_and_rejects_conflicts() -> Test
         Command::Pair {
             command: PairCommand::Create(ref a)
         } if a.source.as_deref() == Some("node:studio")
-            && a.planes == PlanePreset::Capability
+            && a.planes == PlanePreset::Extension
             && a.ttl_secs == Some(600)
     ));
 

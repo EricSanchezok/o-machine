@@ -8,6 +8,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::Value;
+use crate::id::SourceId;
 
 /// Reserved group name for kernel built-in capabilities (`spawn`, `talk`, `stop`, `close`, `query_bots`, `send`, `read_blob`).
 pub const KERNEL_GROUP_NAME: &str = "kernel";
@@ -165,4 +166,65 @@ pub fn sanitize_group_segment(raw: &str) -> String {
     } else {
         out
     }
+}
+
+/// Computes the deterministic, collision-free capability group name (`<= MAX_GROUP_NAME_LEN`)
+/// for an out-of-process extension or remote node identified by `source_id`.
+#[must_use]
+pub fn namespace_remote_group(source_id: &SourceId, group_name: &str) -> String {
+    let prefix = sanitize_group_segment(source_id.as_str());
+    let suffix = sanitize_group_segment(group_name);
+    let combined = format!("{prefix}_{suffix}");
+    if combined.len() <= MAX_GROUP_NAME_LEN {
+        return combined;
+    }
+
+    // Fold 32-bit FNV-1a into a deterministic 4-hex-char tag so long-prefix providers never collide.
+    let hash = fnv1a_32(&[source_id.as_str(), group_name]);
+    let tag = format!("{:04x}", (hash >> 16) ^ (hash & 0xffff));
+
+    if suffix.len().saturating_add(6) <= MAX_GROUP_NAME_LEN {
+        let max_prefix = MAX_GROUP_NAME_LEN - suffix.len() - 6;
+        let trimmed = prefix[..max_prefix.min(prefix.len())].trim_end_matches('_');
+        if trimmed.is_empty() {
+            format!("{tag}_{suffix}")
+        } else {
+            format!("{trimmed}_{tag}_{suffix}")
+        }
+    } else {
+        let max_suffix = MAX_GROUP_NAME_LEN - 5;
+        let trimmed = suffix[..max_suffix.min(suffix.len())]
+            .trim_start_matches('_')
+            .trim_end_matches('_');
+        if trimmed.is_empty() {
+            tag
+        } else {
+            format!("{tag}_{trimmed}")
+        }
+    }
+}
+
+/// Computes the exact callable capability name exposed by the kernel for a remote extension's
+/// `(source_id, raw_group, raw_capability_name)` tuple.
+#[must_use]
+pub fn encode_remote_capability_name(
+    source_id: &SourceId,
+    group_name: &str,
+    capability_name: &str,
+) -> String {
+    let namespaced = namespace_remote_group(source_id, group_name);
+    encode_capability_name(&namespaced, capability_name)
+}
+
+fn fnv1a_32(parts: &[&str]) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for part in parts {
+        for byte in part.as_bytes() {
+            hash ^= u32::from(*byte);
+            hash = hash.wrapping_mul(0x0100_0193);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
 }

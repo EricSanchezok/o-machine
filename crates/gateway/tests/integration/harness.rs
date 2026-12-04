@@ -29,7 +29,7 @@ use crate::TestResult;
 
 pub(crate) const TOKEN_DATA: &str = "tok-data-alice";
 pub(crate) const TOKEN_CONTROL: &str = "tok-control-admin";
-pub(crate) const TOKEN_CAPABILITY: &str = "tok-cap-macbook";
+pub(crate) const TOKEN_EXTENSION: &str = "tok-ext-macbook";
 pub(crate) const TOKEN_FULL: &str = "tok-full-ops";
 
 pub(crate) enum ScriptedStep {
@@ -208,8 +208,8 @@ impl GatewayTestRig {
             TokenPolicy::control_only(SourceId::new("admin:ctrl")?),
         )?;
         gw.set_memory_token(
-            TOKEN_CAPABILITY,
-            TokenPolicy::capability_only(SourceId::new("node:macbook")?),
+            TOKEN_EXTENSION,
+            TokenPolicy::extension_only(SourceId::new("node:macbook")?),
         )?;
         gw.set_memory_token(TOKEN_FULL, TokenPolicy::full(SourceId::new("ops:root")?))?;
 

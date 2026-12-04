@@ -3,23 +3,19 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! `CapabilityGroup`-based copy-on-write `CapabilityRegistry`, `<group>__<tool>` collision-free
-//! encoding, Stage-1 exposure gates, unforgeable `Caller` identity, and epoch-safe remote routing.
+//! encoding, Stage-1 exposure gates, unforgeable `Caller` identity, and epoch-safe remote groups.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
 
 use async_trait::async_trait;
 use proto::capability::{
-    CapabilityExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy, KERNEL_GROUP_NAME,
-    MAX_GROUP_NAME_LEN, encode_capability_name, is_valid_capability_name, is_valid_group_name,
-    sanitize_group_segment,
+    CapabilityExposure, CapabilityGroup, CapabilitySpec, KERNEL_GROUP_NAME, encode_capability_name,
+    is_valid_capability_name, is_valid_group_name, namespace_remote_group,
 };
-use proto::event::{Part, Source};
-use proto::wire::{CapabilityNodeFrame, CapabilityServerFrame};
+use proto::event::Part;
 use proto::{BotId, SourceId, Value};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, oneshot};
 
 use crate::cancel::CancelToken;
 use crate::capability::guard::Heartbeat;
@@ -93,7 +89,7 @@ impl std::fmt::Debug for InvokeContext {
     }
 }
 
-/// Universal capability execution interface for built-ins, local plugins, MCP tools, and remote nodes.
+/// Universal capability execution interface for built-ins, local plugins, and remote extensions.
 #[async_trait]
 pub trait Capability: Send + Sync {
     /// Returns the raw declarative specification of this capability within its group.
@@ -139,159 +135,11 @@ pub struct GroupInstructions {
     pub instructions: String,
 }
 
-const REMOTE_CANCEL_SEND_TIMEOUT: Duration = Duration::from_millis(50);
-
-struct PendingRemoteCall {
-    source_id: SourceId,
-    epoch: u64,
-    heartbeat: Heartbeat,
-    tx: oneshot::Sender<Result<Vec<Part>>>,
-}
-
-struct PendingCallGuard {
-    pending: Option<Arc<RwLock<HashMap<String, PendingRemoteCall>>>>,
-    cancel_tx: Option<mpsc::Sender<CapabilityServerFrame>>,
-    call_id: String,
-}
-
-impl PendingCallGuard {
-    fn disarm(&mut self) {
-        self.pending = None;
-        self.cancel_tx = None;
-    }
-}
-
-impl Drop for PendingCallGuard {
-    fn drop(&mut self) {
-        if let Some(map_lock) = self.pending.take()
-            && let Ok(mut map) = map_lock.write()
-            && map.remove(&self.call_id).is_some()
-            && let Some(tx) = self.cancel_tx.take()
-        {
-            let _ = tx.try_send(CapabilityServerFrame::Cancel {
-                call_id: self.call_id.clone(),
-            });
-        }
-    }
-}
-
-struct RemoteCapability {
-    spec: CapabilitySpec,
-    raw_group: String,
-    source_id: SourceId,
-    epoch: u64,
-    inbound_tx: mpsc::Sender<CapabilityServerFrame>,
-    pending: Arc<RwLock<HashMap<String, PendingRemoteCall>>>,
-    next_seq: Arc<std::sync::atomic::AtomicU64>,
-}
-
-#[async_trait]
-impl Capability for RemoteCapability {
-    fn spec(&self) -> &CapabilitySpec {
-        &self.spec
-    }
-
-    async fn invoke(&self, args: Value, ctx: InvokeContext) -> Result<Vec<Part>> {
-        let seq = self
-            .next_seq
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let call_id = format!("rcall_{}_{}", self.epoch, seq);
-        let policy = self.spec.interrupt_policy;
-        let (tx, rx) = oneshot::channel();
-
-        self.pending
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
-                call_id.clone(),
-                PendingRemoteCall {
-                    source_id: self.source_id.clone(),
-                    epoch: self.epoch,
-                    heartbeat: ctx.heartbeat.clone(),
-                    tx,
-                },
-            );
-        let mut call_guard = PendingCallGuard {
-            pending: Some(Arc::clone(&self.pending)),
-            cancel_tx: (policy == InterruptPolicy::Cancel).then(|| self.inbound_tx.clone()),
-            call_id: call_id.clone(),
-        };
-
-        let outbound_msg = CapabilityServerFrame::Invoke {
-            call_id: call_id.clone(),
-            group: self.raw_group.clone(),
-            name: self.spec.name.clone(),
-            args,
-        };
-        match ctx
-            .cancel
-            .run_until_cancelled(self.inbound_tx.send(outbound_msg))
-            .await
-        {
-            Some(Ok(())) => {}
-            Some(Err(_)) => {
-                // Invoke frame never reached remote node; suppress spurious Cancel on drop.
-                call_guard.cancel_tx = None;
-                return Err(KernelError::CapabilityDisconnected {
-                    source_id: self.source_id.clone(),
-                    call_id,
-                });
-            }
-            None => {
-                call_guard.cancel_tx = None;
-                return Err(KernelError::Cancelled);
-            }
-        }
-
-        await_remote_response(&self.source_id, call_id, policy, rx, self, &ctx, call_guard).await
-    }
-}
-
-async fn await_remote_response(
-    source_id: &SourceId,
-    call_id: String,
-    policy: InterruptPolicy,
-    rx: oneshot::Receiver<Result<Vec<Part>>>,
-    cap: &RemoteCapability,
-    ctx: &InvokeContext,
-    mut call_guard: PendingCallGuard,
-) -> Result<Vec<Part>> {
-    if policy == InterruptPolicy::Atomic {
-        let res = rx.await.unwrap_or_else(|_| {
-            Err(KernelError::CapabilityDisconnected {
-                source_id: source_id.clone(),
-                call_id,
-            })
-        });
-        call_guard.disarm();
-        return res;
-    }
-
-    if let Some(res) = ctx.cancel.run_until_cancelled(rx).await {
-        call_guard.disarm();
-        res.unwrap_or_else(|_| {
-            Err(KernelError::CapabilityDisconnected {
-                source_id: source_id.clone(),
-                call_id,
-            })
-        })
-    } else {
-        let removed = cap
-            .pending
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&call_id);
-        call_guard.disarm();
-        if removed.is_some() && policy == InterruptPolicy::Cancel {
-            let _ = tokio::time::timeout(
-                REMOTE_CANCEL_SEND_TIMEOUT,
-                cap.inbound_tx
-                    .send(CapabilityServerFrame::Cancel { call_id }),
-            )
-            .await;
-        }
-        Err(KernelError::Cancelled)
-    }
+/// Validated remote capability group plus its constructed [`Capability`] bridges.
+pub(crate) struct RemoteCapabilityGroup {
+    pub(crate) namespaced_name: String,
+    pub(crate) group: CapabilityGroup,
+    pub(crate) handlers: Vec<Arc<dyn Capability>>,
 }
 
 #[derive(Clone)]
@@ -317,17 +165,9 @@ struct RegisteredGroupRecord {
     entries: Vec<RegisteredCapability>,
 }
 
-struct ActiveNodeSession {
-    epoch: u64,
-    token_id: String,
-    revoked: CancelToken,
-}
-
 struct RegistryState {
     groups: BTreeMap<String, RegisteredGroupRecord>,
     by_encoded_name: HashMap<String, (CapabilityExposure, ResolvedCapability)>,
-    node_sessions: HashMap<SourceId, ActiveNodeSession>,
-    next_epoch: u64,
     foreground_specs: Arc<[CapabilitySpec]>,
     bot_specs: Arc<[CapabilitySpec]>,
     all_specs: Arc<[CapabilitySpec]>,
@@ -340,8 +180,6 @@ impl Default for RegistryState {
         Self {
             groups: BTreeMap::new(),
             by_encoded_name: HashMap::new(),
-            node_sessions: HashMap::new(),
-            next_epoch: 0,
             foreground_specs: Arc::from([]),
             bot_specs: Arc::from([]),
             all_specs: Arc::from([]),
@@ -420,68 +258,10 @@ impl RegistryState {
     }
 }
 
-/// Active Capability Plane session handle returned when a remote capability node connects.
-pub struct CapabilitySession {
-    registry: Arc<CapabilityRegistry>,
-    source_id: SourceId,
-    epoch: u64,
-    revoked: CancelToken,
-    closed: bool,
-}
-
-impl std::fmt::Debug for CapabilitySession {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CapabilitySession")
-            .field("source_id", &self.source_id)
-            .field("epoch", &self.epoch)
-            .field("closed", &self.closed)
-            .finish_non_exhaustive()
-    }
-}
-
-impl CapabilitySession {
-    /// Returns the authenticated [`SourceId`] bound to this remote capability session.
-    #[inline]
-    pub fn source_id(&self) -> &SourceId {
-        &self.source_id
-    }
-
-    /// Returns the monotonic epoch assigned to this connection.
-    #[inline]
-    pub fn epoch(&self) -> u64 {
-        self.epoch
-    }
-
-    /// Cancellation token fired immediately if the bearer token authenticating this session is revoked.
-    #[inline]
-    pub fn revoked_token(&self) -> &CancelToken {
-        &self.revoked
-    }
-
-    /// Explicitly disconnects this remote capability session and cleans up its epoch state.
-    pub fn disconnect(mut self) {
-        self.closed = true;
-        self.registry
-            .disconnect_remote_epoch(&self.source_id, self.epoch);
-    }
-}
-
-impl Drop for CapabilitySession {
-    fn drop(&mut self) {
-        if !self.closed {
-            self.registry
-                .disconnect_remote_epoch(&self.source_id, self.epoch);
-        }
-    }
-}
-
 /// Copy-on-write [`CapabilityGroup`] directory, Stage-1 exposure gate, and `Resource` lease coordinator.
 pub struct CapabilityRegistry {
     state: RwLock<RegistryState>,
     leases: LeaseManager,
-    metrics: Arc<RuntimeMetrics>,
-    pending_remote: Arc<RwLock<HashMap<String, PendingRemoteCall>>>,
-    remote_seq: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl std::fmt::Debug for CapabilityRegistry {
@@ -506,14 +286,11 @@ impl CapabilityRegistry {
         Self::with_metrics(Arc::new(RuntimeMetrics::new()))
     }
 
-    /// Creates an empty [`CapabilityRegistry`] reporting live gauges into `metrics`.
+    /// Creates an empty [`CapabilityRegistry`] reporting live lease gauges into `metrics`.
     pub fn with_metrics(metrics: Arc<RuntimeMetrics>) -> Self {
         Self {
             state: RwLock::new(RegistryState::default()),
-            leases: LeaseManager::with_metrics(Arc::clone(&metrics)),
-            metrics,
-            pending_remote: Arc::new(RwLock::new(HashMap::new())),
-            remote_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            leases: LeaseManager::with_metrics(metrics),
         }
     }
 
@@ -611,7 +388,7 @@ impl CapabilityRegistry {
         state.rebuild_snapshots();
     }
 
-    /// Registers or replaces a local [`CapabilityGroup`] (e.g. an in-process plugin or MCP bridge).
+    /// Registers or replaces a local [`CapabilityGroup`] (e.g. an in-process plugin).
     pub fn register_group(
         &self,
         meta: CapabilityGroupMeta,
@@ -659,7 +436,7 @@ impl CapabilityRegistry {
             && let Some((owner, _)) = &existing.owner_node
         {
             return Err(KernelError::InvalidArgument(format!(
-                "local capability group '{}' conflicts with remote node '{}'",
+                "local capability group '{}' conflicts with remote extension '{}'",
                 meta.name, owner
             )));
         }
@@ -699,255 +476,105 @@ impl CapabilityRegistry {
         }
     }
 
-    /// Registers a remote node's capability groups for `authenticated_source`, namespacing each group
-    /// under `authenticated_source.id` and superseding any prior epoch for that node.
-    pub(crate) fn register_remote(
-        self: &Arc<Self>,
-        token_id: String,
-        authenticated_source: &Source,
-        groups: Vec<CapabilityGroup>,
-        inbound_tx: &mpsc::Sender<CapabilityServerFrame>,
-    ) -> Result<CapabilitySession> {
-        let source_id = authenticated_source.id.clone();
-        let prepared = prepare_remote_groups(&source_id, groups)?;
-        let revoked = CancelToken::new();
-
-        let (epoch, superseded) = {
-            let mut state = self
-                .state
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            check_remote_group_conflicts(&state.groups, &source_id, &prepared)?;
-
-            state.next_epoch += 1;
-            let epoch = state.next_epoch;
-            let prev = state.node_sessions.insert(
-                source_id.clone(),
-                ActiveNodeSession {
-                    epoch,
-                    token_id,
-                    revoked: revoked.clone(),
-                },
-            );
-
-            state
-                .groups
-                .retain(|_, g| !matches!(&g.owner_node, Some((owner, _)) if owner == &source_id));
-
-            for (namespaced_group, raw_group) in prepared {
-                let mut entries = Vec::with_capacity(raw_group.entries.len());
-                for raw_spec in raw_group.entries {
-                    let mut encoded_spec = raw_spec.clone();
-                    encoded_spec.name = encode_capability_name(&namespaced_group, &raw_spec.name);
-                    let remote_cap = Arc::new(RemoteCapability {
-                        spec: raw_spec,
-                        raw_group: raw_group.name.clone(),
-                        source_id: source_id.clone(),
-                        epoch,
-                        inbound_tx: inbound_tx.clone(),
-                        pending: Arc::clone(&self.pending_remote),
-                        next_seq: Arc::clone(&self.remote_seq),
-                    });
-                    entries.push(RegisteredCapability {
-                        encoded_spec,
-                        exposure: raw_group.exposure,
-                        scope: Some(source_id.clone()),
-                        epoch: Some(epoch),
-                        capability: remote_cap,
-                    });
-                }
-                state.groups.insert(
-                    namespaced_group,
-                    RegisteredGroupRecord {
-                        exposure: raw_group.exposure,
-                        claim: raw_group.claim,
-                        instructions: raw_group.instructions,
-                        owner_node: Some((source_id.clone(), epoch)),
-                        entries,
-                    },
-                );
-            }
-
-            state.rebuild_snapshots();
-            self.metrics
-                .set_active_capability_sessions(state.node_sessions.len());
-            (epoch, prev)
-        };
-
-        if let Some(old_session) = superseded {
-            self.fail_pending_calls(&source_id, old_session.epoch);
-            self.leases
-                .release_remote_epoch(&source_id, old_session.epoch);
-        }
-
-        Ok(CapabilitySession {
-            registry: Arc::clone(self),
-            source_id,
-            epoch,
-            revoked,
-            closed: false,
-        })
-    }
-
-    /// Refreshes the liveness [`Heartbeat`] for an in-flight `call_id` owned by `source_id`.
-    pub(crate) fn record_remote_progress(
+    /// Pre-validates remote [`CapabilityGroup`] definitions and checks for cross-owner conflicts
+    /// before mutating any kernel registry.
+    pub(crate) fn validate_remote_groups(
         &self,
         source_id: &SourceId,
-        call_id: &str,
-        _message: Option<&str>,
-    ) -> bool {
-        let map = self
-            .pending_remote
+        groups: Vec<CapabilityGroup>,
+    ) -> Result<Vec<(String, CapabilityGroup)>> {
+        let prepared = prepare_remote_groups(source_id, groups)?;
+        let state = self
+            .state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(entry) = map.get(call_id) else {
-            return false;
-        };
-        if &entry.source_id != source_id {
-            return false;
-        }
-        entry.heartbeat.touch();
-        true
+        check_remote_group_conflicts(&state.groups, source_id, &prepared)?;
+        Ok(prepared)
     }
 
-    /// Resolves an incoming [`CapabilityNodeFrame::InvokeResult`] idempotently by `call_id`.
-    pub(crate) fn complete_remote_call(
+    /// Atomically replaces every remote [`CapabilityGroup`] owned by `source_id` under `epoch`.
+    pub(crate) fn replace_remote_groups(
         &self,
         source_id: &SourceId,
-        frame: CapabilityNodeFrame,
-    ) -> bool {
-        let CapabilityNodeFrame::InvokeResult {
-            call_id,
-            parts,
-            is_error,
-        } = frame
-        else {
-            return false;
-        };
-
-        let pending = {
-            let mut map = self
-                .pending_remote
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(entry) = map.get(&call_id) else {
-                return false;
-            };
-            if &entry.source_id != source_id {
-                return false;
+        epoch: u64,
+        groups: Vec<RemoteCapabilityGroup>,
+    ) -> Result<()> {
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for item in &groups {
+            if let Some(existing) = state.groups.get(&item.namespaced_name) {
+                let owned_by_same =
+                    matches!(&existing.owner_node, Some((owner, _)) if owner == source_id);
+                if !owned_by_same {
+                    return Err(KernelError::InvalidArgument(format!(
+                        "remote capability group '{}' conflicts with an existing group owned by another provider",
+                        item.namespaced_name
+                    )));
+                }
             }
-            map.remove(&call_id)
-        };
-
-        if let Some(entry) = pending {
-            let outcome = if is_error {
-                let text_segments: Vec<&str> = parts
-                    .iter()
-                    .filter_map(|p| match p {
-                        Part::Text { text } if !text.is_empty() => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect();
-                let msg = if text_segments.is_empty() {
-                    format!("remote capability error on '{call_id}'")
-                } else {
-                    text_segments.join("\n")
-                };
-                Err(KernelError::CapabilityFailed(msg))
-            } else {
-                Ok(parts)
-            };
-            let _ = entry.tx.send(outcome);
-            true
-        } else {
-            false
         }
+
+        state
+            .groups
+            .retain(|_, g| !matches!(&g.owner_node, Some((owner, _)) if owner == source_id));
+
+        for RemoteCapabilityGroup {
+            namespaced_name,
+            group: raw_group,
+            handlers,
+        } in groups
+        {
+            let mut entries = Vec::with_capacity(handlers.len());
+            for capability in handlers {
+                let mut encoded_spec = capability.spec().clone();
+                encoded_spec.name = encode_capability_name(&namespaced_name, &encoded_spec.name);
+                entries.push(RegisteredCapability {
+                    encoded_spec,
+                    exposure: raw_group.exposure,
+                    scope: Some(source_id.clone()),
+                    epoch: Some(epoch),
+                    capability,
+                });
+            }
+            state.groups.insert(
+                namespaced_name,
+                RegisteredGroupRecord {
+                    exposure: raw_group.exposure,
+                    claim: raw_group.claim,
+                    instructions: raw_group.instructions,
+                    owner_node: Some((source_id.clone(), epoch)),
+                    entries,
+                },
+            );
+        }
+
+        state.rebuild_snapshots();
+        Ok(())
     }
 
-    pub(super) fn disconnect_remote_epoch(&self, source_id: &SourceId, epoch: u64) {
+    /// Atomically removes remote groups and releases held leases bound to `(source_id, epoch)`.
+    pub(crate) fn unregister_remote_epoch(&self, source_id: &SourceId, epoch: u64) {
         {
             let mut state = self
                 .state
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state
-                .node_sessions
-                .get(source_id)
-                .is_some_and(|s| s.epoch == epoch)
-            {
-                state.node_sessions.remove(source_id);
-                state.groups.retain(|_, g| {
-                    !matches!(&g.owner_node, Some((owner, ep)) if owner == source_id && *ep == epoch)
-                });
+            let before = state.groups.len();
+            state.groups.retain(|_, g| {
+                !matches!(&g.owner_node, Some((owner, ep)) if owner == source_id && *ep == epoch)
+            });
+            if state.groups.len() != before {
                 state.rebuild_snapshots();
-                self.metrics
-                    .set_active_capability_sessions(state.node_sessions.len());
             }
         }
-
-        self.fail_pending_calls(source_id, epoch);
         self.leases.release_remote_epoch(source_id, epoch);
     }
 
-    /// Evicts and disconnects every active remote capability session authenticated by `token_id`.
-    pub(crate) fn disconnect_remote_token(&self, token_id: &str) -> usize {
-        let evicted: Vec<(SourceId, u64, CancelToken)> = {
-            let mut state = self
-                .state
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let matches: Vec<(SourceId, u64, CancelToken)> = state
-                .node_sessions
-                .iter()
-                .filter(|(_, s)| s.token_id == token_id)
-                .map(|(src, s)| (src.clone(), s.epoch, s.revoked.clone()))
-                .collect();
-            if !matches.is_empty() {
-                for (src, epoch, _) in &matches {
-                    state.node_sessions.remove(src);
-                    state.groups.retain(|_, g| {
-                        !matches!(&g.owner_node, Some((owner, ep)) if owner == src && *ep == *epoch)
-                    });
-                }
-                state.rebuild_snapshots();
-                self.metrics
-                    .set_active_capability_sessions(state.node_sessions.len());
-            }
-            matches
-        };
-
-        let count = evicted.len();
-        for (src, epoch, revoked) in evicted {
-            revoked.cancel();
-            self.fail_pending_calls(&src, epoch);
-            self.leases.release_remote_epoch(&src, epoch);
-        }
-        count
-    }
-
-    fn fail_pending_calls(&self, source_id: &SourceId, epoch: u64) {
-        let drained: Vec<(String, PendingRemoteCall)> = {
-            let mut map = self
-                .pending_remote
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let matching_keys: Vec<String> = map
-                .iter()
-                .filter(|(_, p)| &p.source_id == source_id && p.epoch == epoch)
-                .map(|(k, _)| k.clone())
-                .collect();
-            matching_keys
-                .into_iter()
-                .filter_map(|k| map.remove(&k).map(|v| (k, v)))
-                .collect()
-        };
-
-        for (call_id, pending) in drained {
-            let _ = pending.tx.send(Err(KernelError::CapabilityDisconnected {
-                source_id: source_id.clone(),
-                call_id,
-            }));
-        }
+    /// Releases every resource lease held by a superseded `(source_id, epoch)`.
+    pub(crate) fn release_remote_epoch_leases(&self, source_id: &SourceId, epoch: u64) {
+        self.leases.release_remote_epoch(source_id, epoch);
     }
 
     /// Resolves `encoded_name` while strictly enforcing Stage-1 exposure isolation for `caller`.
@@ -1058,50 +685,4 @@ fn check_remote_group_conflicts(
         }
     }
     Ok(())
-}
-
-fn fnv1a_32(parts: &[&str]) -> u32 {
-    let mut hash: u32 = 0x811c_9dc5;
-    for part in parts {
-        for byte in part.as_bytes() {
-            hash ^= u32::from(*byte);
-            hash = hash.wrapping_mul(0x0100_0193);
-        }
-        hash ^= 0xff;
-        hash = hash.wrapping_mul(0x0100_0193);
-    }
-    hash
-}
-
-fn namespace_remote_group(source_id: &SourceId, group_name: &str) -> String {
-    let prefix = sanitize_group_segment(source_id.as_str());
-    let suffix = sanitize_group_segment(group_name);
-    let combined = format!("{prefix}_{suffix}");
-    if combined.len() <= MAX_GROUP_NAME_LEN {
-        return combined;
-    }
-
-    // Fold 32-bit FNV-1a into a deterministic 4-hex-char tag so long-prefix nodes never collide.
-    let hash = fnv1a_32(&[source_id.as_str(), group_name]);
-    let tag = format!("{:04x}", (hash >> 16) ^ (hash & 0xffff));
-
-    if suffix.len().saturating_add(6) <= MAX_GROUP_NAME_LEN {
-        let max_prefix = MAX_GROUP_NAME_LEN - suffix.len() - 6;
-        let trimmed = prefix[..max_prefix.min(prefix.len())].trim_end_matches('_');
-        if trimmed.is_empty() {
-            format!("{tag}_{suffix}")
-        } else {
-            format!("{trimmed}_{tag}_{suffix}")
-        }
-    } else {
-        let max_suffix = MAX_GROUP_NAME_LEN - 5;
-        let trimmed = suffix[..max_suffix.min(suffix.len())]
-            .trim_start_matches('_')
-            .trim_end_matches('_');
-        if trimmed.is_empty() {
-            tag
-        } else {
-            format!("{tag}_{trimmed}")
-        }
-    }
 }

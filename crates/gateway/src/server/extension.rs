@@ -2,15 +2,18 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Capability Plane remote-node reverse WebSocket handler (`WS /v1/capability`).
+//! Unified Extension Plane WebSocket handler (`WS /v1/extension`) serving both server-supervised
+//! local extensions and remote device nodes across all four Upcalls (`Capability`, `Hook`,
+//! `Observe`, `Control`).
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use axum::extract::{State, WebSocketUpgrade};
 use axum::http::HeaderMap;
 use axum::response::Response;
 use futures_util::{SinkExt, StreamExt};
-use kernel::capability::CapabilitySession;
-use proto::wire::{CapabilityNodeFrame, CapabilityServerFrame};
+use kernel::gateway::{ExtensionFrameAction, ExtensionSession};
+use kernel::observe::{ObserveRecv, ObserveSubscription};
+use proto::wire::{ExtensionClientFrame, ExtensionServerFrame};
 use tokio::sync::mpsc;
 
 use super::ServerState;
@@ -33,9 +36,9 @@ pub(super) async fn handle_ws_upgrade(
         Ok(policy) => policy,
         Err(err) => return error_response(&map_kernel_error(&err)),
     };
-    if !policy.planes.capability {
+    if !policy.planes.extension {
         return error_response(&GatewayError::Forbidden(format!(
-            "token for '{}' lacks capability-plane permission",
+            "token for '{}' lacks extension-plane permission",
             policy.source_id
         )));
     }
@@ -50,11 +53,11 @@ pub(super) async fn handle_ws_upgrade(
     let token = auth.token;
     let source_id = policy.source_id;
     upgrade.on_upgrade(move |socket| async move {
-        serve_capability_socket(state, socket, token, source_id, codec).await;
+        serve_extension_socket(state, socket, token, source_id, codec).await;
     })
 }
 
-async fn serve_capability_socket(
+async fn serve_extension_socket(
     state: ServerState,
     mut socket: WebSocket,
     token: String,
@@ -62,54 +65,32 @@ async fn serve_capability_socket(
     codec: CodecKind,
 ) {
     let max_frame = state.config.max_ws_frame_bytes;
-    let Some((session, mut inbound_rx)) =
+    let Some((session, server_rx, initial_observe)) =
         await_initial_register(&state, &mut socket, &token, codec, max_frame).await
     else {
         return;
     };
     tracing::info!(
-        plane = "capability",
+        plane = "extension",
         source_id = %source_id,
+        epoch = session.epoch(),
         codec = codec.subprotocol(),
         "gateway session connected"
     );
 
     let (out_tx, out_rx) = mpsc::channel::<OutboundWs>(256);
-    let forward_tx = out_tx.clone();
-    let forward_shutdown = state.shutdown.clone();
-    let session_revoked = session.revoked_token().clone();
-    let forward_task = tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                biased;
-                () = session_revoked.cancelled() => {
-                    let _ = forward_tx
-                        .send(OutboundWs::Close(1008, "token revoked".to_owned()))
-                        .await;
-                    break;
-                }
-                () = forward_shutdown.cancelled() => break,
-                maybe_cmd = inbound_rx.recv() => {
-                    let Some(cmd) = maybe_cmd else {
-                        break;
-                    };
-                    match codec.encode_frame(&cmd, max_frame) {
-                        Ok(payload) => {
-                            if forward_tx.send(OutboundWs::Payload(payload)).await.is_err() {
-                                break;
-                            }
-                        }
-                        Err(err) => {
-                            let _ = forward_tx
-                                .send(OutboundWs::Close(1009, err.to_string()))
-                                .await;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    });
+    let (observe_ctrl_tx, observe_ctrl_rx) =
+        mpsc::unbounded_channel::<Option<ObserveSubscription>>();
+    let forward_task = tokio::spawn(run_outbound_forwarder(
+        server_rx,
+        initial_observe,
+        observe_ctrl_rx,
+        out_tx.clone(),
+        session.revoked_token().clone(),
+        state.shutdown.clone(),
+        codec,
+        max_frame,
+    ));
 
     let loop_cfg = WsLoopConfig {
         ping_interval: state.config.ping_interval,
@@ -126,8 +107,9 @@ async fn serve_capability_socket(
             let kernel = &state.kernel;
             let session = &session;
             let out_tx = &out_tx;
+            let observe_ctrl_tx = &observe_ctrl_tx;
             async move {
-                let frame: CapabilityNodeFrame = match codec.decode_frame(&payload, max_frame) {
+                let frame: ExtensionClientFrame = match codec.decode_frame(&payload, max_frame) {
                     Ok(frame) => frame,
                     Err(err) => {
                         let code = match err {
@@ -138,11 +120,17 @@ async fn serve_capability_socket(
                         return false;
                     }
                 };
-                if let Err(err) = kernel.gateway().handle_capability_frame(session, frame) {
-                    let _ = out_tx.send(OutboundWs::Close(1008, err.to_string())).await;
-                    return false;
+                match kernel.gateway().handle_extension_frame(session, frame) {
+                    Ok(ExtensionFrameAction::Handled(_)) => true,
+                    Ok(ExtensionFrameAction::SetObserve(sub)) => {
+                        let _ = observe_ctrl_tx.send(sub);
+                        true
+                    }
+                    Err(err) => {
+                        let _ = out_tx.send(OutboundWs::Close(1008, err.to_string())).await;
+                        false
+                    }
                 }
-                true
             }
         },
     )
@@ -151,10 +139,83 @@ async fn serve_capability_socket(
     forward_task.abort();
     session.disconnect();
     tracing::info!(
-        plane = "capability",
+        plane = "extension",
         source_id = %source_id,
         "gateway session disconnected"
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_outbound_forwarder(
+    mut server_rx: mpsc::Receiver<ExtensionServerFrame>,
+    mut observe_sub: Option<ObserveSubscription>,
+    mut observe_ctrl_rx: mpsc::UnboundedReceiver<Option<ObserveSubscription>>,
+    forward_tx: mpsc::Sender<OutboundWs>,
+    session_revoked: kernel::CancelToken,
+    shutdown: kernel::CancelToken,
+    codec: CodecKind,
+    max_frame: usize,
+) {
+    loop {
+        tokio::select! {
+            biased;
+            () = session_revoked.cancelled() => {
+                let _ = forward_tx
+                    .send(OutboundWs::Close(1008, "session revoked or superseded".to_owned()))
+                    .await;
+                break;
+            }
+            () = shutdown.cancelled() => break,
+            Some(next_sub) = observe_ctrl_rx.recv() => {
+                observe_sub = next_sub;
+            }
+            maybe_cmd = server_rx.recv() => {
+                let Some(cmd) = maybe_cmd else {
+                    break;
+                };
+                if !encode_and_forward(&cmd, &forward_tx, codec, max_frame).await {
+                    break;
+                }
+            }
+            obs = recv_optional_observe(&mut observe_sub) => {
+                let frame = match obs {
+                    ObserveRecv::Event(event) => ExtensionServerFrame::ObserveEvent { event },
+                    ObserveRecv::Lagged { skipped } => ExtensionServerFrame::ObserveLagged { skipped },
+                    ObserveRecv::Closed => {
+                        observe_sub = None;
+                        continue;
+                    }
+                };
+                if !encode_and_forward(&frame, &forward_tx, codec, max_frame).await {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn recv_optional_observe(slot: &mut Option<ObserveSubscription>) -> ObserveRecv {
+    match slot.as_mut() {
+        Some(sub) => sub.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn encode_and_forward(
+    frame: &ExtensionServerFrame,
+    forward_tx: &mpsc::Sender<OutboundWs>,
+    codec: CodecKind,
+    max_frame: usize,
+) -> bool {
+    match codec.encode_frame(frame, max_frame) {
+        Ok(payload) => forward_tx.send(OutboundWs::Payload(payload)).await.is_ok(),
+        Err(err) => {
+            let _ = forward_tx
+                .send(OutboundWs::Close(1009, err.to_string()))
+                .await;
+            false
+        }
+    }
 }
 
 async fn await_initial_register(
@@ -163,7 +224,11 @@ async fn await_initial_register(
     token: &str,
     codec: CodecKind,
     max_frame: usize,
-) -> Option<(CapabilitySession, mpsc::Receiver<CapabilityServerFrame>)> {
+) -> Option<(
+    ExtensionSession,
+    mpsc::Receiver<ExtensionServerFrame>,
+    Option<ObserveSubscription>,
+)> {
     let deadline = tokio::time::Instant::now() + state.config.register_timeout;
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -192,7 +257,7 @@ async fn await_initial_register(
             continue;
         };
 
-        let frame: CapabilityNodeFrame = match codec.decode_frame(&payload, max_frame) {
+        let frame: ExtensionClientFrame = match codec.decode_frame(&payload, max_frame) {
             Ok(frame) => frame,
             Err(err) => {
                 let code = match err {
@@ -204,13 +269,9 @@ async fn await_initial_register(
             }
         };
 
-        if let CapabilityNodeFrame::Register { source, groups } = frame {
-            match state
-                .kernel
-                .gateway()
-                .connect_capability(token, &source, groups)
-            {
-                Ok(pair) => return Some(pair),
+        if let ExtensionClientFrame::Register(reg) = frame {
+            match state.kernel.gateway().connect_extension(token, reg) {
+                Ok(triple) => return Some(triple),
                 Err(err) => {
                     close_with_reason(state, socket, 1008, &err.to_string()).await;
                     return None;
@@ -221,7 +282,7 @@ async fn await_initial_register(
             state,
             socket,
             1008,
-            "first capability frame must be 'register'",
+            "first extension frame must be 'register'",
         )
         .await;
         return None;

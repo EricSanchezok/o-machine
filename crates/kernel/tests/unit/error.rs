@@ -43,11 +43,11 @@ fn error_codes_and_retryability_match_failure_semantics() -> TestResult {
     assert_eq!(store_corrupt.code(), "store_serialization");
     assert!(!store_corrupt.is_retryable());
 
-    let disconnected = KernelError::CapabilityDisconnected {
+    let disconnected = KernelError::ExtensionDisconnected {
         source_id: SourceId::new("node:desk")?,
         call_id: "c_1".to_owned(),
     };
-    assert_eq!(disconnected.code(), "capability_disconnected");
+    assert_eq!(disconnected.code(), "extension_disconnected");
     assert!(disconnected.is_retryable());
 
     let timed_out = KernelError::CapabilityTimeout {

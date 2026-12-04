@@ -64,7 +64,7 @@ fn synthetic_paired_client(
         planes: PlaneAccess {
             data: true,
             control: true,
-            capability: false,
+            extension: false,
         },
         identity: IdentitySnapshot {
             machine_id,

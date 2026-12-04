@@ -146,10 +146,10 @@ fn identity_profile_patch_distinguishes_omitted_null_and_value() -> TestResult {
 fn plane_access_display_defaults_and_create_pairing_request_round_trip() -> TestResult {
     assert!(PlaneAccess::default().is_empty());
     assert_eq!(PlaneAccess::default().to_string(), "none");
-    assert_eq!(PlaneAccess::FULL.to_string(), "data,control,capability");
+    assert_eq!(PlaneAccess::FULL.to_string(), "data,control,extension");
     assert_eq!(PlaneAccess::DATA_ONLY.to_string(), "data");
     assert_eq!(PlaneAccess::CONTROL_ONLY.to_string(), "control");
-    assert_eq!(PlaneAccess::CAPABILITY_ONLY.to_string(), "capability");
+    assert_eq!(PlaneAccess::EXTENSION_ONLY.to_string(), "extension");
 
     // Empty JSON object deserializes into an open full-peer pairing request.
     let open: CreatePairingRequest = serde_json::from_value(json!({}))?;
@@ -157,7 +157,8 @@ fn plane_access_display_defaults_and_create_pairing_request_round_trip() -> Test
     assert_eq!(open.planes, PlaneAccess::FULL);
     assert!(open.source_id.is_none());
 
-    // Unknown fields are rejected strictly.
+    // Legacy `capability` field and unknown fields are rejected strictly (pure single-track).
+    assert!(serde_json::from_value::<PlaneAccess>(json!({ "capability": true })).is_err());
     assert!(serde_json::from_value::<PlaneAccess>(json!({ "unknown": true })).is_err());
     Ok(())
 }

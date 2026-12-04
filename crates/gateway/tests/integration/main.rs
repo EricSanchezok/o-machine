@@ -10,9 +10,9 @@ use std::error::Error;
 
 pub(crate) type TestResult = Result<(), Box<dyn Error>>;
 
-mod capability_plane;
 mod control_and_blobs;
 mod data_plane;
+mod extension_plane;
 pub(crate) mod harness;
 mod identity_and_pairing;
 mod resilience;

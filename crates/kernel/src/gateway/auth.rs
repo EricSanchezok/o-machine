@@ -58,18 +58,18 @@ impl TokenPolicy {
         }
     }
 
-    /// Grants Capability Plane access only for `source_id`.
+    /// Grants Extension Plane access only for `source_id`.
     #[must_use]
-    pub const fn capability_only(source_id: SourceId) -> Self {
+    pub const fn extension_only(source_id: SourceId) -> Self {
         Self {
             source_id,
-            planes: PlaneAccess::CAPABILITY_ONLY,
+            planes: PlaneAccess::EXTENSION_ONLY,
             label: None,
             extension: None,
         }
     }
 
-    /// Grants Data, Control, and Capability Plane access for `source_id`.
+    /// Grants Data, Control, and Extension Plane access for `source_id`.
     #[must_use]
     pub const fn full(source_id: SourceId) -> Self {
         Self {
@@ -89,7 +89,7 @@ impl TokenPolicy {
             planes: PlaneAccess {
                 data: false,
                 control: true,
-                capability: true,
+                extension: true,
             },
             label: None,
             extension: Some(permissions),
@@ -418,12 +418,12 @@ impl Gateway {
 
     fn evict_sessions_for_token(&self, token_id: &str) {
         let data_evicted = self.disconnect_data_sessions_for_token(token_id);
-        let cap_evicted = self.capabilities.disconnect_remote_token(token_id);
-        if data_evicted > 0 || cap_evicted > 0 {
+        let ext_evicted = self.disconnect_extension_sessions_for_token(token_id);
+        if data_evicted > 0 || ext_evicted > 0 {
             tracing::info!(
                 token_id,
                 data_evicted,
-                cap_evicted,
+                ext_evicted,
                 "evicted active sessions for revoked bearer token"
             );
         }

@@ -2,13 +2,18 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Three-plane JSON wire framing contracts (`DataClientFrame`, `DataServerFrame`, `Control*`, `Capability*`).
+//! Three-plane JSON wire framing contracts (`DataClientFrame`, `DataServerFrame`, `Control*`, `Extension*`).
 
 use proto::capability::{CapabilityExposure, InterruptPolicy};
 use proto::event::{Part, Priority};
+use proto::hook::{
+    BeforeCapabilityPayload, BeforeCapabilityVerdict, HookActor, HookInput, HookMeta, HookOutput,
+    HookPoint,
+};
+use proto::observe::{ObserveFilter, ObserveTopic};
 use proto::wire::{
-    CapabilityNodeFrame, CapabilityServerFrame, ControlRequest, ControlResponse, DataClientFrame,
-    DataServerFrame, StreamFrame,
+    ControlRequest, ControlResponse, DataClientFrame, DataServerFrame, EXTENSION_PROTOCOL_VERSION,
+    ExtensionClientFrame, ExtensionRegistration, ExtensionServerFrame, StreamFrame,
 };
 use proto::{Map, Value};
 use serde_json::json;
@@ -104,11 +109,12 @@ fn data_plane_frames_apply_high_default_priority_and_round_trip() -> TestResult 
 }
 
 #[test]
-fn control_and_capability_plane_group_frames_round_trip() -> TestResult {
+fn extension_register_frame_round_trip() -> TestResult {
     let raw_register = json!({
         "type": "register",
+        "protocol_version": EXTENSION_PROTOCOL_VERSION,
         "source": { "id": "node:macbook", "kind": "node" },
-        "groups": [{
+        "capability_groups": [{
             "name": "desktop",
             "claim": "Capture screenshots and inspect local display",
             "entries": [{
@@ -116,37 +122,122 @@ fn control_and_capability_plane_group_frames_round_trip() -> TestResult {
                 "description": "Capture active display screenshot",
                 "params_schema": { "type": "object" }
             }]
-        }]
+        }],
+        "hooks": [{
+            "hook_id": "approval_gate",
+            "point": "before_capability",
+            "priority": 10,
+            "allow_heartbeat": true
+        }],
+        "observe": { "topics": ["events", "turns"] },
+        "control_namespaces": ["desktop"]
     });
 
-    let decoded: CapabilityNodeFrame = serde_json::from_value(raw_register)?;
-    let CapabilityNodeFrame::Register { source, groups } = decoded else {
+    let decoded: ExtensionClientFrame = serde_json::from_value(raw_register)?;
+    let ExtensionClientFrame::Register(ExtensionRegistration {
+        protocol_version,
+        source,
+        capability_groups,
+        hooks,
+        observe,
+        control_namespaces,
+    }) = decoded
+    else {
         return Err("expected Register variant".into());
     };
 
+    assert_eq!(protocol_version, EXTENSION_PROTOCOL_VERSION);
     assert_eq!(source.id.as_str(), "node:macbook");
-    assert_eq!(groups.len(), 1);
-    assert_eq!(groups[0].exposure, CapabilityExposure::Bot);
+    assert_eq!(capability_groups.len(), 1);
+    assert_eq!(capability_groups[0].exposure, CapabilityExposure::Bot);
     assert_eq!(
-        groups[0].claim.as_deref(),
+        capability_groups[0].claim.as_deref(),
         Some("Capture screenshots and inspect local display")
     );
     assert_eq!(
-        groups[0].entries[0].interrupt_policy,
+        capability_groups[0].entries[0].interrupt_policy,
         InterruptPolicy::Cancel
     );
-
-    let invoke = CapabilityServerFrame::Invoke {
-        call_id: "c_99".to_owned(),
-        group: "desktop".to_owned(),
-        name: "capture".to_owned(),
-        args: Value::Object(serde_json::Map::new()),
-    };
     assert_eq!(
-        serde_json::from_value::<CapabilityServerFrame>(serde_json::to_value(&invoke)?)?,
-        invoke
+        hooks,
+        vec![
+            HookMeta::new("approval_gate", HookPoint::BeforeCapability)
+                .with_priority(10)
+                .with_heartbeat(true)
+        ]
     );
+    assert_eq!(
+        observe,
+        Some(ObserveFilter::topics([
+            ObserveTopic::Events,
+            ObserveTopic::Turns
+        ]))
+    );
+    assert_eq!(control_namespaces, vec!["desktop".to_owned()]);
+    Ok(())
+}
 
+#[test]
+fn extension_upcall_frames_round_trip() -> TestResult {
+    let server_frames = vec![
+        ExtensionServerFrame::Registered {
+            protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
+            epoch: 3,
+        },
+        ExtensionServerFrame::CapabilityInvoke {
+            call_id: "c_99".to_owned(),
+            group: "desktop".to_owned(),
+            name: "capture".to_owned(),
+            args: Value::Object(serde_json::Map::new()),
+        },
+        ExtensionServerFrame::HookInvoke {
+            call_id: "h_1".to_owned(),
+            hook_id: "approval_gate".to_owned(),
+            input: HookInput::BeforeCapability(BeforeCapabilityPayload {
+                actor: HookActor::Foreground,
+                call_id: "c_99".to_owned(),
+                name: "send".to_owned(),
+                args: json!({ "text": "hi" }),
+            }),
+        },
+        ExtensionServerFrame::ObserveLagged { skipped: 4 },
+        ExtensionServerFrame::ControlInvoke {
+            call_id: "ctrl_1".to_owned(),
+            namespace: "desktop".to_owned(),
+            action: "ping".to_owned(),
+            payload: json!({}),
+        },
+    ];
+    for frame in server_frames {
+        assert_eq!(
+            serde_json::from_value::<ExtensionServerFrame>(serde_json::to_value(&frame)?)?,
+            frame
+        );
+    }
+
+    let client_frames = vec![
+        ExtensionClientFrame::HookResult {
+            call_id: "h_1".to_owned(),
+            output: Some(HookOutput::BeforeCapability(BeforeCapabilityVerdict::Allow)),
+            error: None,
+        },
+        ExtensionClientFrame::ControlResult {
+            call_id: "ctrl_1".to_owned(),
+            ok: true,
+            payload: json!({ "pong": true }),
+        },
+    ];
+    for frame in client_frames {
+        assert_eq!(
+            serde_json::from_value::<ExtensionClientFrame>(serde_json::to_value(&frame)?)?,
+            frame
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn control_plane_frames_round_trip() -> TestResult {
     let ctrl_req = ControlRequest {
         op: "bot.query".to_owned(),
         payload: json!({ "status": "running" }),

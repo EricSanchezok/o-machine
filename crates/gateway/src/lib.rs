@@ -9,8 +9,9 @@
 //! - Always available: [`codec`], [`protocol`], [`error`]
 //! - `server` feature: [`server`] (`axum 0.8` three-plane server with `TCP_NODELAY`, Ping/Pong
 //!   dead-peer eviction, RFC 9110 `Range` blob streaming, and graceful shutdown)
-//! - `client` feature: [`client`] (`OMachineClient`, `ResilientDataConnection`, and
-//!   `ResilientCapabilityConnection` reusable across CLI, desktop, device nodes, and mobile FFI)
+//! - `client` feature: [`client`] (`OMachineClient`, `ResilientDataConnection`,
+//!   `ResilientExtensionConnection`, and `ExtensionClient` reusable across CLI, desktop,
+//!   local/remote extensions, device nodes, and mobile FFI)
 
 pub mod codec;
 pub mod error;
@@ -30,8 +31,10 @@ pub use server::{GatewayServer, ServerConfig};
 
 #[cfg(feature = "client")]
 pub use client::{
-    BlobSweepReport, BlobUploadReceipt, CapabilityConnection, CapabilityEvent, CapabilitySnapshot,
-    ClientConfig, CreatePairingRequest, CreatedPairingTicket, DataConnection, DataEvent,
-    HealthStatus, OMachineClient, PairOptions, PairedClient, ReconnectPolicy,
-    ResilientCapabilityConnection, ResilientDataConnection, StatusSnapshot,
+    BlobSweepReport, BlobUploadReceipt, CapabilitySnapshot, ClientConfig, CreatePairingRequest,
+    CreatedPairingTicket, DataConnection, DataEvent, ExtensionCallContext, ExtensionClient,
+    ExtensionConnection, ExtensionEvent, ExtensionHandler, ExtensionHandlerError, ExtensionSender,
+    HealthStatus, InferenceGenerateRequest, InferenceGenerateResult, OMachineClient, PairOptions,
+    PairedClient, ReconnectPolicy, ResilientDataConnection, ResilientExtensionConnection,
+    StateEntry, StatusSnapshot, TimelineSubmitReceipt, TimelineSubmitRequest,
 };

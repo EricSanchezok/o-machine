@@ -23,7 +23,7 @@ pub(super) async fn handle_healthz(State(state): State<ServerState>) -> impl Int
         "status": "ok",
         "machine_id": machine_id,
         "active_data_sessions": snap.active_data_sessions,
-        "active_capability_sessions": snap.active_capability_sessions,
+        "active_extension_sessions": snap.active_extension_sessions,
         "active_bots": snap.active_bots,
         "foreground_busy": snap.foreground_busy,
     }))

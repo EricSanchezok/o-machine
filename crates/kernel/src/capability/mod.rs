@@ -14,10 +14,11 @@ mod registry;
 pub use guard::{Heartbeat, RunBudget, StuckDetector, StuckVerdict};
 pub use lease::{Resource, ResourceLease};
 pub use registry::{
-    Caller, Capability, CapabilityGroupMeta, CapabilityRegistry, CapabilitySession, GroupClaim,
-    GroupInstructions, InvokeContext,
+    Caller, Capability, CapabilityGroupMeta, CapabilityRegistry, GroupClaim, GroupInstructions,
+    InvokeContext,
 };
 
 pub(crate) use executor::{BatchDeps, execute_batch};
 pub(crate) use guard::BudgetTracker;
 pub(crate) use offload::ReadBlobCapability;
+pub(crate) use registry::RemoteCapabilityGroup;

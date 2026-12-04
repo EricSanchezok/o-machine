@@ -3,16 +3,16 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! End-to-end resilience tests: `ResilientDataConnection` reconnect + automatic `Sync` catch-up,
-//! `ResilientCapabilityConnection` automatic re-registration, Ping/Pong dead-peer eviction, and
+//! `ResilientExtensionConnection` automatic re-registration, Ping/Pong dead-peer eviction, and
 //! graceful `GatewayServer::shutdown` draining.
 
 use std::time::Duration;
 
-use gateway::{CapabilityEvent, DataEvent, ReconnectPolicy, ServerConfig};
+use gateway::{DataEvent, ExtensionEvent, ReconnectPolicy, ServerConfig};
 use proto::SourceId;
 use proto::capability::{CapabilityExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy};
 use proto::event::{EventKind, Part, Priority, Source};
-use proto::wire::{CapabilityServerFrame, DataServerFrame, StreamFrame};
+use proto::wire::{DataServerFrame, ExtensionRegistration, ExtensionServerFrame, StreamFrame};
 use serde_json::json;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -20,7 +20,7 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 
 use crate::TestResult;
 use crate::harness::{
-    GatewayTestRig, ScriptedStep, TOKEN_CAPABILITY, TOKEN_DATA, call_turn, text_turn, timeout_op,
+    GatewayTestRig, ScriptedStep, TOKEN_DATA, TOKEN_EXTENSION, call_turn, text_turn, timeout_op,
 };
 
 fn fast_reconnect() -> ReconnectPolicy {
@@ -162,7 +162,7 @@ async fn inject_offline_outbound_reply(rig: &GatewayTestRig, reply_text: &str) -
 }
 
 #[tokio::test]
-async fn resilient_capability_client_re_registers_after_server_restart() -> TestResult {
+async fn resilient_extension_client_re_registers_after_server_restart() -> TestResult {
     let mut rig = GatewayTestRig::start().await?;
     let source = Source::new(SourceId::new("node:macbook")?, "node");
     let groups = vec![CapabilityGroup {
@@ -179,25 +179,36 @@ async fn resilient_capability_client_re_registers_after_server_restart() -> Test
         }],
     }];
 
-    let cap_client = rig.client_with(TOKEN_CAPABILITY, |cfg| {
+    let ext_client = rig.client_with(TOKEN_EXTENSION, |cfg| {
         cfg.reconnect = fast_reconnect();
     })?;
-    let mut node = cap_client.connect_capability_resilient(source, groups);
-
-    let first = timeout_op("initial Registered", node.recv()).await?;
-    assert_eq!(
-        first,
-        Some(CapabilityEvent::Registered { reconnected: false })
+    let mut node = ext_client.connect_extension_resilient(
+        ExtensionRegistration::new(source).with_capability_groups(groups),
     );
 
-    // Restart GatewayServer on same port -> node automatically reconnects and re-registers!
+    let first = timeout_op("initial Registered", node.recv()).await?;
+    assert!(matches!(
+        first,
+        Some(ExtensionEvent::Registered {
+            reconnected: false,
+            ..
+        })
+    ));
+
+    // Restart GatewayServer on same port -> extension automatically reconnects and re-registers!
     rig.restart_server().await?;
 
     loop {
         let Some(evt) = timeout_op("re-registered event", node.recv()).await? else {
-            return Err("ResilientCapabilityConnection stopped instead of re-registering".into());
+            return Err("ResilientExtensionConnection stopped instead of re-registering".into());
         };
-        if matches!(evt, CapabilityEvent::Registered { reconnected: true }) {
+        if matches!(
+            evt,
+            ExtensionEvent::Registered {
+                reconnected: true,
+                ..
+            }
+        ) {
             break;
         }
     }
@@ -221,12 +232,17 @@ async fn resilient_capability_client_re_registers_after_server_restart() -> Test
         let Some(evt) = timeout_op("edge invoke", node.recv()).await? else {
             return Err("node closed before invoke".into());
         };
-        if let CapabilityEvent::Inbound(CapabilityServerFrame::Invoke { call_id, name, .. }) = evt {
+        if let ExtensionEvent::Inbound(ExtensionServerFrame::CapabilityInvoke {
+            call_id,
+            name,
+            ..
+        }) = evt
+        {
             assert_eq!(name, "ping_edge");
             break call_id;
         }
     };
-    node.send_result(&invoke_call_id, vec![Part::text("pong-edge")], false)
+    node.send_capability_result(&invoke_call_id, vec![Part::text("pong-edge")], false)
         .await?;
 
     loop {
@@ -330,31 +346,34 @@ async fn token_revocation_disconnects_active_sessions_with_policy_close_and_halt
         cfg.reconnect = fast_reconnect();
     })?;
     let mut data_conn = peer_client.connect_data_resilient("cli", 0);
-    let mut cap_conn = peer_client.connect_capability_resilient(
-        Source::new(paired.source_id.clone(), "node"),
-        vec![CapabilityGroup {
-            name: "rev".to_owned(),
-            exposure: CapabilityExposure::Foreground,
-            claim: None,
-            instructions: None,
-            entries: vec![CapabilitySpec {
-                name: "ping".to_owned(),
-                description: "ping".to_owned(),
-                params_schema: json!({ "type": "object" }),
-                locks: Vec::new(),
-                interrupt_policy: InterruptPolicy::Cancel,
-            }],
-        }],
+    let mut ext_conn = peer_client.connect_extension_resilient(
+        ExtensionRegistration::new(Source::new(paired.source_id.clone(), "node"))
+            .with_capability_groups(vec![CapabilityGroup {
+                name: "rev".to_owned(),
+                exposure: CapabilityExposure::Foreground,
+                claim: None,
+                instructions: None,
+                entries: vec![CapabilitySpec {
+                    name: "ping".to_owned(),
+                    description: "ping".to_owned(),
+                    params_schema: json!({ "type": "object" }),
+                    locks: Vec::new(),
+                    interrupt_policy: InterruptPolicy::Cancel,
+                }],
+            }]),
     );
 
     assert_eq!(
         timeout_op("data connected", data_conn.recv()).await?,
         Some(DataEvent::Connected { reconnected: false })
     );
-    assert_eq!(
-        timeout_op("cap connected", cap_conn.recv()).await?,
-        Some(CapabilityEvent::Registered { reconnected: false })
-    );
+    assert!(matches!(
+        timeout_op("ext connected", ext_conn.recv()).await?,
+        Some(ExtensionEvent::Registered {
+            reconnected: false,
+            ..
+        })
+    ));
 
     // Revoke the active token via Control Plane.
     assert!(admin.revoke_token(&paired.token_id).await?);
@@ -380,24 +399,24 @@ async fn token_revocation_disconnects_active_sessions_with_policy_close_and_halt
         "data resilient client must halt without retrying after token revocation"
     );
 
-    let mut cap_halted = false;
-    while let Some(evt) = timeout_op("cap revoke event", cap_conn.recv()).await? {
+    let mut ext_halted = false;
+    while let Some(evt) = timeout_op("ext revoke event", ext_conn.recv()).await? {
         if matches!(
             evt,
-            CapabilityEvent::Disconnected {
+            ExtensionEvent::Disconnected {
                 will_retry: false,
                 ..
             }
         ) {
-            cap_halted = true;
+            ext_halted = true;
         }
-        if matches!(evt, CapabilityEvent::Closed) {
+        if matches!(evt, ExtensionEvent::Closed) {
             break;
         }
     }
     assert!(
-        cap_halted,
-        "capability resilient client must halt without retrying after token revocation"
+        ext_halted,
+        "extension resilient client must halt without retrying after token revocation"
     );
     Ok(())
 }

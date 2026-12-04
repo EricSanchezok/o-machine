@@ -51,15 +51,15 @@ pub struct PairJoinArgs {
 /// Plane permission preset for `om pair create`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum PlanePreset {
-    /// Full three-plane peer access (Data + Control + Capability; default for personal devices).
+    /// Full three-plane peer access (Data + Control + Extension; default for personal devices).
     #[default]
     Full,
     /// Conversational Data Plane only (ideal for restricted IM bridges or chat-only surfaces).
     Data,
     /// Administrative Control Plane only (scripts, monitoring dashboards).
     Control,
-    /// Outbound remote Capability Plane only (`omn`, hardware peripherals).
-    Capability,
+    /// Extension Plane only (remote extensions, `omn`, hardware peripherals).
+    Extension,
 }
 
 /// CLI arguments for `om pair create`.
@@ -68,7 +68,7 @@ pub struct PairCreateArgs {
     /// Optional pinned `SourceId` (`None` = open peer ticket where the joining device identifies itself).
     #[arg(long)]
     pub source: Option<String>,
-    /// Plane permission preset (`full`, `data`, `control`, or `capability`; defaults to `full`).
+    /// Plane permission preset (`full`, `data`, `control`, or `extension`; defaults to `full`).
     #[arg(long, value_enum, default_value_t = PlanePreset::Full)]
     pub planes: PlanePreset,
     /// Ticket time-to-live in seconds (`10..=86400`; server default `300`).
@@ -166,7 +166,7 @@ async fn run_create(
         PlanePreset::Full => CreatePairingRequest::full(source_id),
         PlanePreset::Data => CreatePairingRequest::data_only(source_id),
         PlanePreset::Control => CreatePairingRequest::control_only(source_id),
-        PlanePreset::Capability => CreatePairingRequest::capability_only(source_id),
+        PlanePreset::Extension => CreatePairingRequest::extension_only(source_id),
     };
     req.ttl_secs = args.ttl_secs;
     req.label.clone_from(&args.label);

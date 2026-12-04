@@ -8,9 +8,9 @@
 
 mod auth;
 mod blobs;
-mod capability;
 mod control;
 mod data;
+mod extension;
 mod identity;
 mod ws;
 
@@ -29,7 +29,7 @@ use tower_http::cors::{Any, CorsLayer};
 
 use crate::error::Result;
 use crate::protocol::{
-    PATH_BLOBS, PATH_CAPABILITY, PATH_CONTROL, PATH_DATA, PATH_HEALTHZ, PATH_IDENTITY,
+    PATH_BLOBS, PATH_CONTROL, PATH_DATA, PATH_EXTENSION, PATH_HEALTHZ, PATH_IDENTITY,
     PATH_PAIR_REDEEM,
 };
 
@@ -91,7 +91,7 @@ pub(super) struct ServerState {
     pub(super) shutdown: CancelToken,
 }
 
-/// Transport server exposing O-Machine's Data, Control (RPC + Blobs), and Capability planes.
+/// Transport server exposing O-Machine's Data, Control (RPC + Blobs), and Extension planes.
 #[derive(Clone)]
 pub struct GatewayServer {
     state: ServerState,
@@ -156,7 +156,7 @@ impl GatewayServer {
                 get(blobs::handle_download).head(blobs::handle_head),
             )
             .route(PATH_DATA, get(data::handle_ws_upgrade))
-            .route(PATH_CAPABILITY, get(capability::handle_ws_upgrade))
+            .route(PATH_EXTENSION, get(extension::handle_ws_upgrade))
             .with_state(self.state.clone());
 
         if let Some(cors) = build_cors_layer(self.state.config.cors_allowed_origins.as_deref()) {

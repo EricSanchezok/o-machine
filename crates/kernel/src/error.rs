@@ -116,6 +116,10 @@ pub enum KernelError {
         message: String,
     },
 
+    /// Requested resource was not found.
+    #[error("not found: {0}")]
+    NotFound(String),
+
     /// Referenced binary asset was not found or has expired in `BlobStore`.
     #[error("blob not found: {0}")]
     BlobNotFound(BlobId),
@@ -140,10 +144,10 @@ pub enum KernelError {
         name: String,
     },
 
-    /// Remote capability node disconnected before completing an in-flight call.
-    #[error("remote node '{source_id}' disconnected during call '{call_id}'")]
-    CapabilityDisconnected {
-        /// Disconnected remote node identifier.
+    /// Remote extension or node disconnected before completing an in-flight call.
+    #[error("extension '{source_id}' disconnected during call '{call_id}'")]
+    ExtensionDisconnected {
+        /// Disconnected extension or node identifier.
         source_id: SourceId,
         /// In-flight invocation identifier.
         call_id: String,
@@ -232,11 +236,12 @@ impl KernelError {
             Self::InvalidArgument(_) => "invalid_argument",
             Self::Unauthorized(_) => "unauthorized",
             Self::Store { kind, .. } => kind.code(),
+            Self::NotFound(_) => "not_found",
             Self::BlobNotFound(_) => "blob_not_found",
             Self::ModelNotFound(_) => "model_not_found",
             Self::Oracle { kind, .. } => kind.code(),
             Self::CapabilityNotFound { .. } => "capability_not_found",
-            Self::CapabilityDisconnected { .. } => "capability_disconnected",
+            Self::ExtensionDisconnected { .. } => "extension_disconnected",
             Self::CapabilityTimeout { .. } => "capability_timeout",
             Self::CapabilityFailed(_) => "capability_failed",
             Self::BotNotFound(_) => "bot_not_found",
@@ -255,12 +260,13 @@ impl KernelError {
         match self {
             Self::Store { kind, .. } => kind.is_retryable(),
             Self::Oracle { kind, .. } => kind.is_retryable(),
-            Self::CapabilityDisconnected { .. }
+            Self::ExtensionDisconnected { .. }
             | Self::CapabilityTimeout { .. }
             | Self::InboxSaturated { .. } => true,
             Self::InvalidId(_)
             | Self::InvalidArgument(_)
             | Self::Unauthorized(_)
+            | Self::NotFound(_)
             | Self::BlobNotFound(_)
             | Self::ModelNotFound(_)
             | Self::CapabilityNotFound { .. }

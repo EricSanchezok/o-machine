@@ -3,14 +3,17 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Full-platform reusable async Rust client SDK (`OMachineClient`, `DataConnection`,
-//! `ResilientDataConnection`, `CapabilityConnection`, `ResilientCapabilityConnection`) with
-//! multi-endpoint automatic failover, cryptographic identity verification, and QR pairing.
+//! `ResilientDataConnection`, `ExtensionConnection`, `ResilientExtensionConnection`,
+//! `ExtensionClient`) with multi-endpoint automatic failover, cryptographic identity verification,
+//! and QR pairing.
 
-mod capability;
 mod control;
 mod data;
 mod endpoints;
+mod extension;
 mod identity;
+mod sdk;
+mod syscall;
 mod ws;
 
 use std::fmt;
@@ -19,9 +22,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use kernel::store::BlobMeta;
-use proto::capability::CapabilityGroup;
-use proto::event::{BlobData, Source};
-use proto::wire::{ControlRequest, ControlResponse};
+use proto::event::BlobData;
+use proto::wire::{ControlRequest, ControlResponse, ExtensionRegistration};
 use proto::{BlobId, MachineId, Value};
 use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE};
 use serde::{Deserialize, Serialize};
@@ -34,10 +36,17 @@ use crate::protocol::{
 };
 use endpoints::EndpointPool;
 
-pub use capability::{CapabilityConnection, CapabilityEvent, ResilientCapabilityConnection};
 pub use control::{BlobSweepReport, CapabilitySnapshot, StatusSnapshot};
 pub use data::{DataConnection, DataEvent, ResilientDataConnection};
+pub use extension::{
+    ExtensionConnection, ExtensionEvent, ExtensionSender, ResilientExtensionConnection,
+};
 pub use identity::{CreatePairingRequest, CreatedPairingTicket, PairOptions, PairedClient};
+pub use sdk::{ExtensionCallContext, ExtensionClient, ExtensionHandler, ExtensionHandlerError};
+pub use syscall::{
+    InferenceGenerateRequest, InferenceGenerateResult, StateEntry, TimelineSubmitReceipt,
+    TimelineSubmitRequest,
+};
 
 /// Exponential Backoff with Full Jitter reconnection policy for resilient WebSocket clients.
 // Source: "Exponential Backoff and Jitter" — https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/
@@ -172,8 +181,8 @@ pub struct HealthStatus {
     pub machine_id: Option<MachineId>,
     /// Currently active Data Plane WebSocket sessions.
     pub active_data_sessions: u64,
-    /// Currently active Capability Plane remote node sessions.
-    pub active_capability_sessions: u64,
+    /// Currently active Extension Plane sessions (local extensions and remote device nodes).
+    pub active_extension_sessions: u64,
     /// Currently running specialist Bots.
     pub active_bots: u64,
     /// Whether Foreground is actively running a turn.
@@ -194,8 +203,8 @@ pub struct BlobUploadReceipt {
     pub size_bytes: u64,
 }
 
-/// Reusable async Rust client for O-Machine's Data, Control (RPC + Blobs), Capability, and
-/// Identity/Pairing planes across CLI, desktop, device nodes, and mobile FFI.
+/// Reusable async Rust client for O-Machine's Data, Control (RPC + Blobs), Extension, and
+/// Identity/Pairing planes across CLI, desktop, local extensions, device nodes, and mobile FFI.
 #[derive(Clone)]
 pub struct OMachineClient {
     endpoints: Arc<EndpointPool>,
@@ -447,34 +456,30 @@ impl OMachineClient {
         )
     }
 
-    /// Opens a direct single-session Capability Plane WebSocket connection (`WS /v1/capability`)
-    /// and transmits the initial `Register` handshake frame.
-    pub async fn connect_capability(
+    /// Opens a direct single-session Extension Plane WebSocket connection (`WS /v1/extension`),
+    /// transmits `Register`, and awaits the server's `Registered` handshake confirmation.
+    pub async fn connect_extension(
         &self,
-        source: Source,
-        groups: Vec<CapabilityGroup>,
-    ) -> Result<CapabilityConnection> {
-        CapabilityConnection::connect(
+        registration: ExtensionRegistration,
+    ) -> Result<ExtensionConnection> {
+        ExtensionConnection::connect(
             Arc::clone(&self.config),
             Arc::clone(&self.endpoints),
-            source,
-            groups,
+            registration,
         )
         .await
     }
 
-    /// Spawns a self-healing [`ResilientCapabilityConnection`] that automatically reconnects,
-    /// fails over across endpoints, and re-registers `groups` (triggering seamless monotonic `epoch` takeover).
-    pub fn connect_capability_resilient(
+    /// Spawns a self-healing [`ResilientExtensionConnection`] that automatically reconnects,
+    /// fails over across endpoints, and re-registers its latest Upcalls (monotonic `epoch` takeover).
+    pub fn connect_extension_resilient(
         &self,
-        source: Source,
-        groups: Vec<CapabilityGroup>,
-    ) -> ResilientCapabilityConnection {
-        ResilientCapabilityConnection::spawn(
+        registration: ExtensionRegistration,
+    ) -> ResilientExtensionConnection {
+        ResilientExtensionConnection::spawn(
             Arc::clone(&self.config),
             Arc::clone(&self.endpoints),
-            source,
-            groups,
+            registration,
         )
     }
 

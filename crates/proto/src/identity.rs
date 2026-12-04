@@ -475,38 +475,38 @@ pub struct PlaneAccess {
     /// Grants Control Plane RPC and raw blob access (`POST /v1/control`, `/v1/blobs`).
     #[serde(default)]
     pub control: bool,
-    /// Grants Capability Plane outbound remote-node access (`WS /v1/capability`).
+    /// Grants Extension Plane WebSocket access (`WS /v1/extension`) for local and remote extensions.
     #[serde(default)]
-    pub capability: bool,
+    pub extension: bool,
 }
 
 impl PlaneAccess {
-    /// Full three-plane peer access (Data + Control + Capability).
+    /// Full three-plane peer access (Data + Control + Extension).
     pub const FULL: Self = Self {
         data: true,
         control: true,
-        capability: true,
+        extension: true,
     };
 
     /// Conversational Data Plane access only.
     pub const DATA_ONLY: Self = Self {
         data: true,
         control: false,
-        capability: false,
+        extension: false,
     };
 
     /// Administrative Control Plane access only.
     pub const CONTROL_ONLY: Self = Self {
         data: false,
         control: true,
-        capability: false,
+        extension: false,
     };
 
-    /// Outbound remote Capability Plane access only.
-    pub const CAPABILITY_ONLY: Self = Self {
+    /// Extension Plane access only (local extensions and remote device nodes).
+    pub const EXTENSION_ONLY: Self = Self {
         data: false,
         control: false,
-        capability: true,
+        extension: true,
     };
 
     /// Serde default helper returning [`PlaneAccess::FULL`] for open peer pairing requests.
@@ -520,7 +520,7 @@ impl PlaneAccess {
     #[inline]
     #[must_use]
     pub const fn is_empty(self) -> bool {
-        !self.data && !self.control && !self.capability
+        !self.data && !self.control && !self.extension
     }
 }
 
@@ -530,7 +530,7 @@ impl fmt::Display for PlaneAccess {
         for (enabled, name) in [
             (self.data, "data"),
             (self.control, "control"),
-            (self.capability, "capability"),
+            (self.extension, "extension"),
         ] {
             if enabled {
                 if !first {
@@ -758,12 +758,12 @@ impl CreatePairingRequest {
         }
     }
 
-    /// Creates a Capability-Plane-only pairing request (ideal for remote device nodes and MCUs).
+    /// Creates an Extension-Plane-only pairing request (ideal for remote device nodes and extensions).
     #[must_use]
-    pub const fn capability_only(source_id: Option<SourceId>) -> Self {
+    pub const fn extension_only(source_id: Option<SourceId>) -> Self {
         Self {
             source_id,
-            planes: PlaneAccess::CAPABILITY_ONLY,
+            planes: PlaneAccess::EXTENSION_ONLY,
             ttl_secs: None,
             label: None,
             endpoints: None,

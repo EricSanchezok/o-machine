@@ -2,13 +2,13 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Transport-agnostic three-plane `Gateway` (`Data`, `Control`, `Capability`), constant-time
+//! Transport-agnostic three-plane `Gateway` (`Data`, `Control`, `Extension`), constant-time
 //! SHA-256 `TokenStore`, KERI identity authority, single-use `PairingStore`, and Control Plane RPC.
 
 mod auth;
-mod capability;
 mod control;
 mod data;
+mod extension;
 mod identity;
 mod pairing;
 mod syscall;
@@ -30,6 +30,7 @@ use crate::error::{KernelError, Result};
 use crate::gateway::auth::{TOKEN_STATE_PREFIX, TokenStore};
 use crate::gateway::control::dispatch_control_op;
 use crate::gateway::data::DataPlaneState;
+use crate::gateway::extension::ExtensionPlaneState;
 use crate::gateway::identity::{IDENTITY_LOG_STATE_KEY, IDENTITY_PROFILE_STATE_KEY, LiveIdentity};
 use crate::gateway::pairing::{PAIRING_STATE_PREFIX, PairingStore};
 use crate::hook::HookRegistry;
@@ -44,6 +45,7 @@ use crate::telemetry::{RuntimeMetrics, Telemetry};
 pub use auth::{TokenPolicy, TokenSummary};
 pub use control::{ControlNamespace, MAX_CONTROL_NAMESPACE_LEN, is_valid_control_namespace};
 pub use data::DataSession;
+pub use extension::{ExtensionFrameAction, ExtensionSession};
 pub use identity::IdentitySink;
 pub use pairing::{DEFAULT_PAIRING_TTL, MAX_PAIRING_TTL, MIN_PAIRING_TTL, PairingPolicy};
 
@@ -78,7 +80,7 @@ struct ControlNamespaceEntry {
     owner_node: Option<(SourceId, u64)>,
 }
 
-/// Pure-Rust transport-agnostic gateway routing Data, Control, and Capability planes.
+/// Pure-Rust transport-agnostic gateway routing Data, Control, and Extension planes.
 pub struct Gateway {
     clock: Arc<dyn Clock>,
     events: Arc<dyn EventStore>,
@@ -102,6 +104,7 @@ pub struct Gateway {
     identity_op_lock: tokio::sync::Mutex<()>,
     config_op_lock: tokio::sync::Mutex<()>,
     data_plane: RwLock<DataPlaneState>,
+    extension_plane: RwLock<ExtensionPlaneState>,
     active_foreground_abort: Arc<Mutex<Option<(u64, CancelToken)>>>,
     session_stream_capacity: usize,
     max_sync_batch: usize,
@@ -155,6 +158,7 @@ impl Gateway {
             identity_op_lock: tokio::sync::Mutex::new(()),
             config_op_lock: tokio::sync::Mutex::new(()),
             data_plane: RwLock::new(DataPlaneState::default()),
+            extension_plane: RwLock::new(ExtensionPlaneState::default()),
             active_foreground_abort: Arc::new(Mutex::new(None)),
             session_stream_capacity: init.session_stream_capacity.max(1),
             max_sync_batch: init.max_sync_batch.max(1),
@@ -401,6 +405,79 @@ impl Gateway {
             )
         });
         before.saturating_sub(map.len())
+    }
+
+    pub(super) fn validate_remote_control_namespaces(
+        &self,
+        source_id: &SourceId,
+        namespaces: &[String],
+    ) -> Result<()> {
+        let mut seen = std::collections::HashSet::with_capacity(namespaces.len());
+        let map = self
+            .control_namespaces
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for ns in namespaces {
+            if !is_valid_control_namespace(ns) {
+                return Err(KernelError::InvalidArgument(format!(
+                    "invalid or reserved control namespace '{ns}'"
+                )));
+            }
+            if !seen.insert(ns.as_str()) {
+                return Err(KernelError::InvalidArgument(format!(
+                    "duplicate control namespace '{ns}' in registration"
+                )));
+            }
+            if let Some(existing) = map.get(ns) {
+                let owned_by_same =
+                    matches!(&existing.owner_node, Some((owner, _)) if owner == source_id);
+                if !owned_by_same {
+                    return Err(KernelError::InvalidArgument(format!(
+                        "control namespace '{ns}' is already registered by another provider"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn replace_remote_control_namespaces(
+        &self,
+        source_id: &SourceId,
+        epoch: u64,
+        entries: Vec<(String, Arc<dyn ControlNamespace>)>,
+    ) -> Result<()> {
+        let mut map = self
+            .control_namespaces
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (ns, _) in &entries {
+            if !is_valid_control_namespace(ns) {
+                return Err(KernelError::InvalidArgument(format!(
+                    "invalid or reserved control namespace '{ns}'"
+                )));
+            }
+            if let Some(existing) = map.get(ns) {
+                let owned_by_same =
+                    matches!(&existing.owner_node, Some((owner, _)) if owner == source_id);
+                if !owned_by_same {
+                    return Err(KernelError::InvalidArgument(format!(
+                        "control namespace '{ns}' is already registered by another provider"
+                    )));
+                }
+            }
+        }
+        map.retain(|_, entry| !matches!(&entry.owner_node, Some((owner, _)) if owner == source_id));
+        for (ns, handler) in entries {
+            map.insert(
+                ns,
+                ControlNamespaceEntry {
+                    handler,
+                    owner_node: Some((source_id.clone(), epoch)),
+                },
+            );
+        }
+        Ok(())
     }
 
     pub(super) fn resolve_control_namespace(

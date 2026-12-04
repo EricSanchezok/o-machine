@@ -14,6 +14,7 @@ use kernel::store::{BotPage, BotQuery, BotRecord, BotSummary};
 use kernel::telemetry::{MetricsSnapshot, UsageRecord, UsageSummary};
 use proto::capability::CapabilitySpec;
 use proto::event::{Event, Source};
+use proto::hook::HookSummary;
 use proto::{BotId, Value};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, json};
@@ -113,6 +114,12 @@ impl OMachineClient {
     pub async fn list_capabilities(&self) -> Result<CapabilitySnapshot> {
         let payload = self.control_ok("capability.list", json!({})).await?;
         decode_value("capability.list", payload)
+    }
+
+    /// Lists mounted synchronous boundary hooks in deterministic execution order (`"hook.list"`).
+    pub async fn list_hooks(&self) -> Result<Vec<HookSummary>> {
+        let payload = self.control_ok("hook.list", json!({})).await?;
+        decode_field("hook.list", payload, "hooks")
     }
 
     /// Lists active specialist Bots from the live roster (`"bot.roster"`).

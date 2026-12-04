@@ -104,8 +104,8 @@ pub struct MetricsSnapshot {
     pub cancelled_bot_runs_total: u64,
     /// Currently connected Data Plane client sessions.
     pub active_data_sessions: u64,
-    /// Currently connected Capability Plane remote node sessions.
-    pub active_capability_sessions: u64,
+    /// Currently connected Extension Plane sessions (local extensions and remote device nodes).
+    pub active_extension_sessions: u64,
     /// Cumulative transient `DataServerFrame::Stream` frames dropped due to slow client buffers.
     pub dropped_stream_frames_total: u64,
     /// Cumulative `Oracle` inference calls completed since boot.
@@ -142,7 +142,7 @@ pub struct RuntimeMetrics {
     failed_bot_runs_total: AtomicU64,
     cancelled_bot_runs_total: AtomicU64,
     active_data_sessions: AtomicU64,
-    active_capability_sessions: AtomicU64,
+    active_extension_sessions: AtomicU64,
     dropped_stream_frames_total: AtomicU64,
     infer_calls_total: AtomicU64,
     infer_errors_total: AtomicU64,
@@ -176,7 +176,7 @@ impl RuntimeMetrics {
             failed_bot_runs_total: self.failed_bot_runs_total.load(Ordering::Relaxed),
             cancelled_bot_runs_total: self.cancelled_bot_runs_total.load(Ordering::Relaxed),
             active_data_sessions: self.active_data_sessions.load(Ordering::Relaxed),
-            active_capability_sessions: self.active_capability_sessions.load(Ordering::Relaxed),
+            active_extension_sessions: self.active_extension_sessions.load(Ordering::Relaxed),
             dropped_stream_frames_total: self.dropped_stream_frames_total.load(Ordering::Relaxed),
             infer_calls_total: self.infer_calls_total.load(Ordering::Relaxed),
             infer_errors_total: self.infer_errors_total.load(Ordering::Relaxed),
@@ -250,8 +250,8 @@ impl RuntimeMetrics {
     }
 
     #[inline]
-    pub(crate) fn set_active_capability_sessions(&self, count: usize) {
-        self.active_capability_sessions
+    pub(crate) fn set_active_extension_sessions(&self, count: usize) {
+        self.active_extension_sessions
             .store(usize_to_u64(count), Ordering::Relaxed);
     }
 

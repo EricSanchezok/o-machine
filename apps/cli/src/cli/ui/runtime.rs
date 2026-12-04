@@ -61,8 +61,8 @@ pub fn render_status_string(
         (
             "Sessions",
             format!(
-                "{} data · {} capability nodes",
-                m.active_data_sessions, m.active_capability_sessions
+                "{} data · {} extensions",
+                m.active_data_sessions, m.active_extension_sessions
             ),
         ),
         (

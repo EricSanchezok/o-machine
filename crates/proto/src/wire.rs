@@ -2,13 +2,18 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Orthogonal wire frames for the Data, Control, and Capability planes.
+//! Orthogonal wire frames for the Data, Control, and Extension planes.
 
 use serde::{Deserialize, Serialize};
 
 use crate::capability::CapabilityGroup;
 use crate::event::{Event, Part, Priority, Source};
+use crate::hook::{HookInput, HookMeta, HookOutput};
+use crate::observe::{ObserveEvent, ObserveFilter};
 use crate::{Map, Value};
+
+/// Negotiated Extension Plane protocol version during the `v0.x` stabilization phase.
+pub const EXTENSION_PROTOCOL_VERSION: &str = "om-ext/0-alpha";
 
 /// Data Plane client-to-cloud frame.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,42 +110,169 @@ pub struct ControlResponse {
     pub payload: Value,
 }
 
-/// Capability Plane remote-node-to-cloud frame.
+/// Initial handshake payload submitted by a local extension or remote device node on `WS /v1/extension`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionRegistration {
+    /// Protocol version requested by the extension (currently [`EXTENSION_PROTOCOL_VERSION`]).
+    #[serde(default = "default_extension_protocol_version")]
+    pub protocol_version: String,
+    /// Authoritative [`Source`] identity (must match the bearer token's bound `source_id`).
+    pub source: Source,
+    /// Upcall #1: initial capability groups exposed by this extension.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capability_groups: Vec<CapabilityGroup>,
+    /// Upcall #2: synchronous boundary hooks mounted by this extension.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hooks: Vec<HookMeta>,
+    /// Upcall #3: optional asynchronous read-only `Observe` event subscription filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observe: Option<ObserveFilter>,
+    /// Upcall #4: non-reserved Control Plane `<namespace>.*` prefixes claimed by this extension.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub control_namespaces: Vec<String>,
+}
+
+impl ExtensionRegistration {
+    /// Creates an empty [`ExtensionRegistration`] targeting [`EXTENSION_PROTOCOL_VERSION`] for `source`.
+    #[must_use]
+    pub fn new(source: Source) -> Self {
+        Self {
+            protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
+            source,
+            capability_groups: Vec::new(),
+            hooks: Vec::new(),
+            observe: None,
+            control_namespaces: Vec::new(),
+        }
+    }
+
+    /// Declares initial [`CapabilityGroup`]s exposed by this extension.
+    #[must_use]
+    pub fn with_capability_groups(mut self, groups: Vec<CapabilityGroup>) -> Self {
+        self.capability_groups = groups;
+        self
+    }
+
+    /// Declares synchronous boundary [`HookMeta`] registrations exposed by this extension.
+    #[must_use]
+    pub fn with_hooks(mut self, hooks: Vec<HookMeta>) -> Self {
+        self.hooks = hooks;
+        self
+    }
+
+    /// Declares an initial asynchronous [`ObserveFilter`] subscription.
+    #[must_use]
+    pub fn with_observe(mut self, filter: ObserveFilter) -> Self {
+        self.observe = Some(filter);
+        self
+    }
+
+    /// Declares Control Plane `<namespace>.*` prefixes served by this extension.
+    #[must_use]
+    pub fn with_control_namespaces(mut self, namespaces: Vec<String>) -> Self {
+        self.control_namespaces = namespaces;
+        self
+    }
+}
+
+fn default_extension_protocol_version() -> String {
+    EXTENSION_PROTOCOL_VERSION.to_owned()
+}
+
+/// Extension Plane extension-to-server frame (`WS /v1/extension`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum CapabilityNodeFrame {
-    /// Dynamic registration of capability groups exposed by this remote node or MCP bridge.
-    Register {
-        source: Source,
-        groups: Vec<CapabilityGroup>,
-    },
-    /// Liveness heartbeat and optional status note for an in-flight `call_id`,
-    /// resetting the kernel's sliding `capability_idle_timeout` watchdog.
-    InvokeProgress {
+pub enum ExtensionClientFrame {
+    /// Initial registration handshake declaring protocol version, identity, and Upcall slots.
+    Register(ExtensionRegistration),
+
+    /// Upcall #1: atomically replaces this session's registered capability groups without reconnecting.
+    CapabilitiesSync { groups: Vec<CapabilityGroup> },
+    /// Upcall #1: liveness heartbeat resetting the sliding `capability_idle_timeout` watchdog.
+    CapabilityProgress {
         call_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<String>,
     },
-    /// Execution result for a previously dispatched `CapabilityServerFrame::Invoke`.
-    InvokeResult {
+    /// Upcall #1: execution result for a previously dispatched `ExtensionServerFrame::CapabilityInvoke`.
+    CapabilityResult {
         call_id: String,
         parts: Vec<Part>,
         #[serde(default)]
         is_error: bool,
     },
+
+    /// Upcall #2: liveness heartbeat extending a `BeforeCapability` hook with `allow_heartbeat == true`.
+    HookProgress {
+        call_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
+    /// Upcall #2: synchronous outcome for a previously dispatched `ExtensionServerFrame::HookInvoke`.
+    HookResult {
+        call_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<HookOutput>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+
+    /// Upcall #3: dynamically updates or clears (`None`) this session's `Observe` filter.
+    ObserveSubscribe {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filter: Option<ObserveFilter>,
+    },
+
+    /// Upcall #4: structured JSON response for a previously dispatched `ExtensionServerFrame::ControlInvoke`.
+    ControlResult {
+        call_id: String,
+        ok: bool,
+        #[serde(default)]
+        payload: Value,
+    },
 }
 
-/// Capability Plane cloud-to-remote-node frame.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Extension Plane server-to-extension frame (`WS /v1/extension`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum CapabilityServerFrame {
-    /// Dispatches a capability execution to the remote node.
-    Invoke {
+pub enum ExtensionServerFrame {
+    /// Confirms successful handshake, negotiated protocol version, and monotonic session `epoch`.
+    Registered {
+        protocol_version: String,
+        epoch: u64,
+    },
+
+    /// Upcall #1: dispatches a capability invocation to the extension.
+    CapabilityInvoke {
         call_id: String,
         group: String,
         name: String,
         args: Value,
     },
-    /// Cancels an in-flight `call_id` according to its `InterruptPolicy`.
-    Cancel { call_id: String },
+    /// Upcall #1: cancels an in-flight capability `call_id` according to its `InterruptPolicy`.
+    CapabilityCancel { call_id: String },
+
+    /// Upcall #2: dispatches a synchronous boundary hook invocation to the extension.
+    HookInvoke {
+        call_id: String,
+        hook_id: String,
+        input: HookInput,
+    },
+    /// Upcall #2: cancels an in-flight hook `call_id` on turn abort, preemption, or timeout.
+    HookCancel { call_id: String },
+
+    /// Upcall #3: delivers an asynchronous read-only event matching this session's `ObserveFilter`.
+    ObserveEvent { event: ObserveEvent },
+    /// Upcall #3: notifies the subscriber that `skipped` ring entries were dropped due to slow consumption.
+    ObserveLagged { skipped: u64 },
+
+    /// Upcall #4: dispatches an authenticated `<namespace>.<action>` Control Plane RPC to the extension.
+    ControlInvoke {
+        call_id: String,
+        namespace: String,
+        action: String,
+        payload: Value,
+    },
+    /// Upcall #4: cancels an in-flight Control Plane RPC `call_id`.
+    ControlCancel { call_id: String },
 }

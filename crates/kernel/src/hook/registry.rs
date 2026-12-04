@@ -180,6 +180,62 @@ impl HookRegistry {
         removed
     }
 
+    /// Pre-validates a batch of remote [`HookMeta`] registrations before mutating any registry.
+    pub(crate) fn validate_remote_hooks(hooks: &[HookMeta]) -> Result<()> {
+        let mut seen = std::collections::HashSet::with_capacity(hooks.len());
+        for meta in hooks {
+            validate_hook_meta(meta)?;
+            if !seen.insert(meta.hook_id.as_str()) {
+                return Err(KernelError::InvalidArgument(format!(
+                    "duplicate remote hook_id '{}' in registration",
+                    meta.hook_id
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Atomically replaces every remote hook owned by `source_id` with `entries` under `epoch`.
+    pub(crate) fn replace_remote_hooks(
+        &self,
+        source_id: &SourceId,
+        epoch: u64,
+        entries: Vec<(HookMeta, Arc<dyn Hook>)>,
+    ) -> Result<()> {
+        let mut seen = std::collections::HashSet::with_capacity(entries.len());
+        for (meta, _) in &entries {
+            validate_hook_meta(meta)?;
+            if !seen.insert(meta.hook_id.as_str()) {
+                return Err(KernelError::InvalidArgument(format!(
+                    "duplicate remote hook_id '{}' in registration",
+                    meta.hook_id
+                )));
+            }
+        }
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.entries.retain(|e| {
+            !matches!(
+                &e.owner,
+                HookOwner::Remote { source_id: s, .. } if s == source_id
+            )
+        });
+        for (meta, hook) in entries {
+            state.entries.push(RegisteredHook {
+                owner: HookOwner::Remote {
+                    source_id: source_id.clone(),
+                    epoch,
+                },
+                meta,
+                hook,
+            });
+        }
+        state.rebuild_snapshots();
+        Ok(())
+    }
+
     /// Returns a diagnostic snapshot of all mounted hooks in deterministic execution order.
     #[must_use]
     pub fn list(&self) -> Vec<HookSummary> {

@@ -5,6 +5,8 @@
 //! Shared HTTP/WebSocket route paths, subprotocol negotiation, bearer-token extraction, and
 //! RFC 9110 `Range` byte-range parsing used identically by server and client.
 
+pub use proto::wire::EXTENSION_PROTOCOL_VERSION;
+
 use crate::codec::CodecKind;
 use crate::error::{GatewayError, Result};
 
@@ -14,8 +16,8 @@ pub const PATH_DATA: &str = "/v1/data";
 pub const PATH_CONTROL: &str = "/v1/control";
 /// Control Plane raw binary blob upload/download endpoint (`POST` / `HEAD` / `GET /v1/blobs/{id}`).
 pub const PATH_BLOBS: &str = "/v1/blobs";
-/// Capability Plane remote-node outbound WebSocket endpoint.
-pub const PATH_CAPABILITY: &str = "/v1/capability";
+/// Extension Plane unified WebSocket endpoint for local extensions and remote device nodes.
+pub const PATH_EXTENSION: &str = "/v1/extension";
 /// Unauthenticated health & lock-free metrics probe endpoint (`GET`).
 pub const PATH_HEALTHZ: &str = "/healthz";
 /// Unauthenticated cryptographic identity & live challenge endpoint (`GET`).

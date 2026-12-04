@@ -14,7 +14,7 @@ test = false
 [features]
 default = ["server", "client"]
 server = ["dep:axum", "dep:tower-http", "dep:futures-util", "tokio/net"]
-client = ["dep:reqwest", "dep:tokio-tungstenite", "dep:futures-util", "dep:rand", "tokio/net"]
+client = ["dep:async-trait", "dep:reqwest", "dep:tokio-tungstenite", "dep:futures-util", "dep:rand", "tokio/net"]
 
 [dependencies]
 proto.workspace = true
@@ -28,6 +28,7 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
+async-trait = { workspace = true, optional = true }
 axum = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }

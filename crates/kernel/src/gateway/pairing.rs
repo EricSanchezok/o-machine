@@ -79,12 +79,12 @@ impl PairingPolicy {
         }
     }
 
-    /// Creates a Capability-Plane-only pairing policy (e.g. remote `o-machine-node` devices).
+    /// Creates an Extension-Plane-only pairing policy (e.g. remote `o-machine-node` devices).
     #[must_use]
-    pub const fn capability_only(source_id: Option<SourceId>) -> Self {
+    pub const fn extension_only(source_id: Option<SourceId>) -> Self {
         Self {
             source_id,
-            planes: PlaneAccess::CAPABILITY_ONLY,
+            planes: PlaneAccess::EXTENSION_ONLY,
         }
     }
 }
