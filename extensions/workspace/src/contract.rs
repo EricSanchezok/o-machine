@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use proto::capability::is_valid_group_name;
+use proto::{Actor, BotId};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -317,8 +318,20 @@ pub struct WorkspaceConfig {
     pub sandbox_mode: SandboxMode,
     /// Optional path to the current executable used by Linux self-reexec (`_exec-child`).
     pub self_exe: Option<PathBuf>,
+    /// When `true` (default), automatically kills running processes owned by a `Bot` upon
+    /// `ObserveEvent::BotStatusChanged { status: BotStatus::Closed, .. }` (never on `Idle`).
+    pub reap_on_bot_close: bool,
     /// Operational limits (`0` / `None` = unlimited by default).
     pub limits: WorkspaceLimits,
+}
+
+/// Running and retained-exited process counts for a workspace mount.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessCounts {
+    /// Currently running processes.
+    pub running: usize,
+    /// Exited or killed processes retained within TTL/retention limits.
+    pub exited: usize,
 }
 
 /// Lifecycle state of a tracked workspace process.
@@ -340,6 +353,8 @@ pub struct ProcessSummary {
     pub group: String,
     /// Unique process handle within the mount (e.g. `"p1"`).
     pub proc_id: String,
+    /// Unforgeable calling [`Actor`] that spawned this process (`Foreground` or `Bot { id, .. }`).
+    pub owner: Actor,
     /// OS process ID if still available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
@@ -371,7 +386,7 @@ pub struct ProcessSummary {
     pub stdin_open: bool,
     /// Optional private spool log file path when on-disk spooling is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub log_path: Option<String>,
+    pub spool_path: Option<String>,
 }
 
 /// Structured status response for Control Plane `"workspace.status"`.
@@ -402,6 +417,17 @@ pub struct WorkspaceMountStatus {
     pub exited_procs: usize,
 }
 
+/// Structured filter payload for Control Plane `"workspace.procs"`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceProcsRequest {
+    /// Optional workspace mount group filter (e.g. `"ws"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// Optional owning [`BotId`] filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<BotId>,
+}
+
 /// Structured process list response for Control Plane `"workspace.procs"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceProcsReport {
@@ -409,10 +435,27 @@ pub struct WorkspaceProcsReport {
     pub procs: Vec<ProcessSummary>,
 }
 
+/// Structured kill request payload for Control Plane `"workspace.kill"`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceKillRequest {
+    /// Optional workspace mount group filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// Optional specific process identifier to terminate (e.g. `"p1"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proc_id: Option<String>,
+    /// Optional owning [`BotId`] whose running processes should be terminated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<BotId>,
+    /// When `true`, terminates every currently running process across matching mounts.
+    #[serde(default)]
+    pub all: bool,
+}
+
 /// Structured kill response for Control Plane `"workspace.kill"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceKillReport {
-    /// Process IDs terminated by this request.
+    /// Process IDs actively running and terminated by this request.
     pub killed: Vec<String>,
 }
 

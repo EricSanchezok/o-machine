@@ -116,6 +116,32 @@ pub const LINUX_LANDLOCK_RO_DEFAULTS: &[&str] = &[
     "/dev",
 ];
 
+/// Classification of a Landlock rule target so non-directory files (such as `/dev/null`) never
+/// receive directory-only `AccessFs` flags (which cause `EINVAL` on Linux `landlock_add_rule`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LandlockRuleKind {
+    /// Directory granted read-only traversal and file read/exec rights (`AccessFs::from_read`).
+    ReadOnlyDir,
+    /// Non-directory file/device granted read-only file rights (`from_read & from_file`).
+    ReadOnlyFile,
+    /// Directory granted full read-write rights (`AccessFs::from_all`).
+    ReadWriteDir,
+    /// Non-directory file/device granted file read-write rights (`from_all & from_file`).
+    ReadWriteFile,
+}
+
+/// Classifies a Landlock target path by `(is_dir, writable)` into its safe [`LandlockRuleKind`].
+#[inline]
+#[must_use]
+pub const fn classify_landlock_rule(is_dir: bool, writable: bool) -> LandlockRuleKind {
+    match (is_dir, writable) {
+        (true, false) => LandlockRuleKind::ReadOnlyDir,
+        (false, false) => LandlockRuleKind::ReadOnlyFile,
+        (true, true) => LandlockRuleKind::ReadWriteDir,
+        (false, true) => LandlockRuleKind::ReadWriteFile,
+    }
+}
+
 /// Standard Linux scratch paths granted read-write access alongside `workspace_root` and `temp_dir`.
 pub const LINUX_LANDLOCK_RW_DEFAULTS: &[&str] = &["/tmp", "/dev/null", "/dev/shm"];
 

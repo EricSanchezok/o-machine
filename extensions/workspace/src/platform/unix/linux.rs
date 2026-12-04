@@ -11,14 +11,15 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use landlock::{
-    ABI, Access, AccessFs, PathBeneath, PathFd, Ruleset, RulesetAttr as _, RulesetCreatedAttr as _,
-    RulesetStatus,
+    ABI, Access, AccessFs, BitFlags, CompatLevel, Compatible as _, PathBeneath, PathFd, Ruleset,
+    RulesetAttr as _, RulesetCreatedAttr as _, RulesetStatus,
 };
 use tokio::process::Command;
 
 use crate::contract::{Result, SandboxLevel, SandboxMode, SandboxReport, WorkspaceError};
 use crate::platform::{
-    LaunchSpec, LinuxSandboxPlan, build_linux_sandbox_plan, parse_cgroup_oom_kill_count,
+    LandlockRuleKind, LaunchSpec, LinuxSandboxPlan, build_linux_sandbox_plan,
+    classify_landlock_rule, parse_cgroup_oom_kill_count,
 };
 
 /// Internal hidden subcommand name used by zero-`unsafe` Linux self-reexec confinement.
@@ -150,14 +151,29 @@ pub fn read_cgroup_oom_kill_count() -> Option<u64> {
 }
 
 fn probe_landlock_support() -> bool {
+    // Require `HardRequirement` against minimum `ABI::V1` (Linux 5.13+) so non-Landlock kernels
+    // return an error instead of silently succeeding with a no-op `BestEffort` ruleset.
     Ruleset::default()
-        .handle_access(AccessFs::from_all(TARGET_LANDLOCK_ABI))
+        .set_compatibility(CompatLevel::HardRequirement)
+        .handle_access(AccessFs::from_read(ABI::V1))
         .and_then(Ruleset::create)
         .is_ok()
 }
 
+fn access_for_rule_kind(kind: LandlockRuleKind) -> BitFlags<AccessFs> {
+    match kind {
+        LandlockRuleKind::ReadOnlyDir => AccessFs::from_read(TARGET_LANDLOCK_ABI),
+        LandlockRuleKind::ReadOnlyFile => {
+            AccessFs::from_read(TARGET_LANDLOCK_ABI) & AccessFs::from_file(TARGET_LANDLOCK_ABI)
+        }
+        LandlockRuleKind::ReadWriteDir => AccessFs::from_all(TARGET_LANDLOCK_ABI),
+        LandlockRuleKind::ReadWriteFile => {
+            AccessFs::from_all(TARGET_LANDLOCK_ABI) & AccessFs::from_file(TARGET_LANDLOCK_ABI)
+        }
+    }
+}
+
 fn apply_landlock_plan(plan: &LinuxSandboxPlan) -> std::result::Result<(), String> {
-    let read_access = AccessFs::from_read(TARGET_LANDLOCK_ABI);
     let full_access = AccessFs::from_all(TARGET_LANDLOCK_ABI);
 
     let mut ruleset = Ruleset::default()
@@ -167,17 +183,25 @@ fn apply_landlock_plan(plan: &LinuxSandboxPlan) -> std::result::Result<(), Strin
         .map_err(|err| format!("ruleset create failed: {err}"))?;
 
     for ro in &plan.read_only_paths {
+        let Ok(meta) = std::fs::metadata(ro) else {
+            continue;
+        };
         if let Ok(fd) = PathFd::new(ro) {
+            let access = access_for_rule_kind(classify_landlock_rule(meta.is_dir(), false));
             ruleset = ruleset
-                .add_rule(PathBeneath::new(fd, read_access))
+                .add_rule(PathBeneath::new(fd, access))
                 .map_err(|err| format!("add RO rule '{}' failed: {err}", ro.display()))?;
         }
     }
 
     for rw in &plan.read_write_paths {
+        let Ok(meta) = std::fs::metadata(rw) else {
+            continue;
+        };
         if let Ok(fd) = PathFd::new(rw) {
+            let access = access_for_rule_kind(classify_landlock_rule(meta.is_dir(), true));
             ruleset = ruleset
-                .add_rule(PathBeneath::new(fd, full_access))
+                .add_rule(PathBeneath::new(fd, access))
                 .map_err(|err| format!("add RW rule '{}' failed: {err}", rw.display()))?;
         }
     }

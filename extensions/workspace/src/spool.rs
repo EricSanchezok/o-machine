@@ -2,18 +2,98 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! O(1)-RAM streaming output spool (`OutputSpool`) with ANSI stripping, `\r` progress folding,
-//! UTF-8 boundary-safe head/tail previews, incremental cursor reads for `proc`, and optional
-//! bounded on-disk log spilling outside user workdirs.
+//! O(1)-RAM streaming output spool ([`OutputSpool`]) with per-stream lock-free `\r` progress
+//! folding ([`CrFolder`]), ANSI stripping, interactive prompt idle-flushing, UTF-8 boundary-safe
+//! head/tail previews, incremental cursor reads for `proc`, and optional bounded on-disk log
+//! spilling outside user workdirs.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::fs::File;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::Notify;
+
+/// Maximum pending bytes buffered inside [`CrFolder`] before forcing emission on pathological
+/// CR-only / newline-free streams (`8 KiB`).
+const MAX_PENDING_CR_LINE_BYTES: usize = 8 * 1024;
+
+/// Idle duration after which a newline-free pending line (such as an interactive REPL prompt
+/// `">>> "` or `"Password: "`) flushes automatically into [`OutputSpool`] and wakes `wait_ms`
+/// callers, while rapid `\r` progress bars stay collapsed.
+pub const CR_IDLE_FLUSH_MS: u64 = 50;
+
+/// Per-stream lock-free `\r` progress-bar folder owned independently by each `stdout` / `stderr`
+/// reader task so concurrent streams never clobber one another's partial lines.
+#[derive(Debug, Default, Clone)]
+pub struct CrFolder {
+    pending: Vec<u8>,
+    saw_cr: bool,
+}
+
+impl CrFolder {
+    /// Creates an empty [`CrFolder`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+            saw_cr: false,
+        }
+    }
+
+    /// Returns `true` when partial line bytes are waiting for `\n`, overwrite, or idle flush.
+    #[inline]
+    #[must_use]
+    pub const fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// Feeds raw stream bytes, collapsing bare `\r` progress overwrites and normalizing `\r\n`
+    /// to `\n`. Returns completed bytes ready for ANSI stripping and spool append.
+    pub fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
+        let mut emitted = Vec::with_capacity(chunk.len());
+        for &b in chunk {
+            if self.saw_cr {
+                self.saw_cr = false;
+                if b == b'\n' {
+                    emitted.extend_from_slice(&self.pending);
+                    emitted.push(b'\n');
+                    self.pending.clear();
+                    continue;
+                }
+                // Bare `\r` followed by more data on the same line: overwrite previous segment.
+                self.pending.clear();
+            }
+
+            match b {
+                b'\r' => {
+                    self.saw_cr = true;
+                }
+                b'\n' => {
+                    emitted.extend_from_slice(&self.pending);
+                    emitted.push(b'\n');
+                    self.pending.clear();
+                }
+                other => {
+                    self.pending.push(other);
+                    if self.pending.len() >= MAX_PENDING_CR_LINE_BYTES {
+                        emitted.extend_from_slice(&self.pending);
+                        self.pending.clear();
+                    }
+                }
+            }
+        }
+        emitted
+    }
+
+    /// Drains any pending partial line bytes (called on EOF or after [`CR_IDLE_FLUSH_MS`] silence).
+    pub fn flush(&mut self) -> Vec<u8> {
+        self.saw_cr = false;
+        std::mem::take(&mut self.pending)
+    }
+}
 
 /// Configuration governing memory and disk budgets of one [`OutputSpool`].
 #[derive(Debug, Clone)]
@@ -38,7 +118,7 @@ pub struct InlineOutputSnapshot {
     /// Number of middle bytes omitted from `text` due to the inline budget.
     pub truncated_bytes: u64,
     /// Number of bytes omitted from the on-disk spool file after hitting `max_spool_file_bytes`.
-    pub dropped_spool_bytes: u64,
+    pub dropped_bytes: u64,
 }
 
 /// Incremental slice returned by [`OutputSpool::read_incremental`] for `proc(id)` polling.
@@ -53,7 +133,7 @@ pub struct IncrementalOutputSlice {
     /// Total logical bytes captured so far.
     pub total_bytes: u64,
     /// Number of bytes omitted from the on-disk spool file.
-    pub dropped_spool_bytes: u64,
+    pub dropped_bytes: u64,
 }
 
 struct SpoolInner {
@@ -68,13 +148,9 @@ struct SpoolInner {
     /// Current logical read cursor used by incremental `proc(id)` polling.
     read_cursor: u64,
     /// Bytes dropped from the on-disk spool after hitting `max_spool_file_bytes`.
-    dropped_spool_bytes: u64,
+    dropped_bytes: u64,
     /// Monotonic timestamp of the most recent non-empty output chunk (or creation time).
     last_output_at: Instant,
-    /// Pending carriage-return line buffer for folding spinner/progress-bar overwrites.
-    pending_cr_line: Vec<u8>,
-    /// Whether the most recent byte seen was `\r` (waiting to distinguish `\r\n` vs bare `\r`).
-    saw_cr: bool,
 }
 
 /// Thread-safe, strictly O(1)-RAM streaming output collector shared between pipe reader tasks and
@@ -110,10 +186,8 @@ impl OutputSpool {
                 tail_start_offset: 0,
                 total_bytes: 0,
                 read_cursor: 0,
-                dropped_spool_bytes: 0,
+                dropped_bytes: 0,
                 last_output_at: Instant::now(),
-                pending_cr_line: Vec::new(),
-                saw_cr: false,
             }),
             notify: Arc::new(Notify::new()),
             spool_path: config.spool_path,
@@ -135,6 +209,26 @@ impl OutputSpool {
         self.spool_path.as_ref()
     }
 
+    /// Returns `true` when buffered output exists past the current incremental `read_cursor`.
+    #[must_use]
+    pub fn has_unread(&self) -> bool {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.read_cursor < guard.total_bytes
+    }
+
+    /// Returns total logical output bytes captured so far.
+    #[must_use]
+    pub fn total_bytes(&self) -> u64 {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.total_bytes
+    }
+
     /// Returns milliseconds elapsed since the most recent non-empty output chunk.
     #[must_use]
     pub fn silent_for_ms(&self) -> u64 {
@@ -145,61 +239,24 @@ impl OutputSpool {
         u64::try_from(guard.last_output_at.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    /// Returns `(total_output_bytes, dropped_spool_bytes)` counters.
+    /// Returns `(total_output_bytes, dropped_bytes)` counters.
     #[must_use]
     pub fn byte_counters(&self) -> (u64, u64) {
         let guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (guard.total_bytes, guard.dropped_spool_bytes)
+        (guard.total_bytes, guard.dropped_bytes)
     }
 
-    /// Sanitizes (`\r` progress-bar folding followed by `strip-ansi-escapes`) and appends `raw`
-    /// bytes into the bounded in-memory buffers, returning the cleaned bytes to mirror to disk.
-    pub fn push_raw(&self, raw: &[u8]) -> Vec<u8> {
-        if raw.is_empty() {
-            return Vec::new();
-        }
-        // Fold bare `\r` progress overwrites BEFORE `strip_ansi_escapes::strip`, because
-        // `strip-ansi-escapes` removes `\r` control bytes directly.
-        let folded = {
-            let mut guard = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            fold_cr_chunk(&mut guard, raw)
-        };
+    /// Strips ANSI escape sequences from `folded` (already CR-folded by a per-stream [`CrFolder`]),
+    /// appends the cleaned bytes into the bounded in-memory buffers under a single lock, notifies
+    /// waiters, and returns the cleaned bytes to mirror to disk.
+    pub fn push_folded(&self, folded: &[u8]) -> Vec<u8> {
         if folded.is_empty() {
             return Vec::new();
         }
-        let cleaned = strip_ansi_escapes::strip(&folded);
-        if !cleaned.is_empty() {
-            let mut guard = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            append_cleaned_locked(&mut guard, &cleaned);
-            drop(guard);
-            self.notify.notify_waiters();
-        }
-        cleaned
-    }
-
-    /// Flushes any trailing line buffered for `\r` progress folding when a stream reaches EOF.
-    pub fn flush_pending(&self) -> Vec<u8> {
-        let pending = {
-            let mut guard = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.saw_cr = false;
-            std::mem::take(&mut guard.pending_cr_line)
-        };
-        if pending.is_empty() {
-            return Vec::new();
-        }
-        let cleaned = strip_ansi_escapes::strip(&pending);
+        let cleaned = strip_ansi_escapes::strip(folded);
         if !cleaned.is_empty() {
             let mut guard = self
                 .inner
@@ -213,7 +270,7 @@ impl OutputSpool {
     }
 
     /// Records bytes dropped from the on-disk spool after hitting `max_spool_file_bytes`.
-    pub fn record_dropped_spool_bytes(&self, count: u64) {
+    pub fn record_dropped_bytes(&self, count: u64) {
         if count == 0 {
             return;
         }
@@ -221,11 +278,11 @@ impl OutputSpool {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.dropped_spool_bytes = guard.dropped_spool_bytes.saturating_add(count);
+        guard.dropped_bytes = guard.dropped_bytes.saturating_add(count);
     }
 
     /// Advances the incremental read cursor to the current end of output (called when `exec`
-    /// hands off `output_so_far` to a background transition so the next `proc(id)` returns only
+    /// hands off `output` to a background transition so the next `proc(id)` returns only
     /// subsequent output).
     pub fn mark_cursor_at_end(&self) {
         let mut guard = self
@@ -245,7 +302,7 @@ impl OutputSpool {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         let total = guard.total_bytes;
-        let dropped = guard.dropped_spool_bytes;
+        let dropped = guard.dropped_bytes;
         let total_usize = usize::try_from(total).unwrap_or(usize::MAX);
 
         if guard.tail_start_offset == 0 && total_usize <= budget {
@@ -254,7 +311,7 @@ impl OutputSpool {
                 text: lossy_utf8_prefix(&all, budget),
                 total_bytes: total,
                 truncated_bytes: 0,
-                dropped_spool_bytes: dropped,
+                dropped_bytes: dropped,
             };
         }
 
@@ -280,7 +337,7 @@ impl OutputSpool {
             text,
             total_bytes: total,
             truncated_bytes: omitted,
-            dropped_spool_bytes: dropped,
+            dropped_bytes: dropped,
         }
     }
 
@@ -312,7 +369,7 @@ impl OutputSpool {
                 skipped_bytes: skipped,
                 has_more: false,
                 total_bytes: guard.total_bytes,
-                dropped_spool_bytes: guard.dropped_spool_bytes,
+                dropped_bytes: guard.dropped_bytes,
             };
         }
 
@@ -331,43 +388,69 @@ impl OutputSpool {
             skipped_bytes: skipped,
             has_more,
             total_bytes: guard.total_bytes,
-            dropped_spool_bytes: guard.dropped_spool_bytes,
+            dropped_bytes: guard.dropped_bytes,
         }
     }
 
-    /// Continuously drains an async pipe (`stdout` or `stderr`) into this spool and optional
-    /// bounded disk file until EOF, never blocking the child even after hitting disk caps.
+    /// Continuously drains an async pipe (`stdout` or `stderr`) through a stream-local
+    /// [`CrFolder`] into this spool and optional bounded disk file until EOF, flushing newline-free
+    /// interactive prompts after [`CR_IDLE_FLUSH_MS`] silence and never blocking the child past
+    /// disk spool caps.
     pub async fn drain_stream<R>(
         self: Arc<Self>,
         mut reader: R,
-        mut disk_file: Option<Arc<tokio::sync::Mutex<DiskSpoolWriter>>>,
+        disk_file: Option<Arc<tokio::sync::Mutex<DiskSpoolWriter>>>,
     ) where
         R: AsyncRead + Unpin + Send + 'static,
     {
         let mut buf = [0_u8; 8 * 1024];
+        let mut cr = CrFolder::new();
+        let idle_dur = Duration::from_millis(CR_IDLE_FLUSH_MS);
+
         loop {
-            match reader.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let cleaned = self.push_raw(&buf[..n]);
-                    if !cleaned.is_empty()
-                        && let Some(ref writer) = disk_file
-                    {
-                        let dropped = writer.lock().await.write_bounded(&cleaned).await;
-                        if dropped > 0 {
-                            self.record_dropped_spool_bytes(dropped);
-                        }
-                    }
+            let read_res = if cr.has_pending() {
+                tokio::select! {
+                    biased;
+                    res = reader.read(&mut buf) => Some(res),
+                    () = tokio::time::sleep(idle_dur) => None,
+                }
+            } else {
+                Some(reader.read(&mut buf).await)
+            };
+
+            match read_res {
+                Some(Ok(0) | Err(_)) => break,
+                Some(Ok(n)) => {
+                    let folded = cr.push(&buf[..n]);
+                    self.emit_folded(&folded, disk_file.as_ref()).await;
+                }
+                None => {
+                    // Stream paused with a newline-free prompt (e.g. `>>> `): flush immediately.
+                    let flushed = cr.flush();
+                    self.emit_folded(&flushed, disk_file.as_ref()).await;
                 }
             }
         }
-        let trailing = self.flush_pending();
-        if !trailing.is_empty()
-            && let Some(ref mut writer) = disk_file
+
+        let trailing = cr.flush();
+        self.emit_folded(&trailing, disk_file.as_ref()).await;
+    }
+
+    async fn emit_folded(
+        &self,
+        folded: &[u8],
+        disk_file: Option<&Arc<tokio::sync::Mutex<DiskSpoolWriter>>>,
+    ) {
+        if folded.is_empty() {
+            return;
+        }
+        let cleaned = self.push_folded(folded);
+        if !cleaned.is_empty()
+            && let Some(writer) = disk_file
         {
-            let dropped = writer.lock().await.write_bounded(&trailing).await;
+            let dropped = writer.lock().await.write_bounded(&cleaned).await;
             if dropped > 0 {
-                self.record_dropped_spool_bytes(dropped);
+                self.record_dropped_bytes(dropped);
             }
         }
     }
@@ -440,46 +523,6 @@ impl DiskSpoolWriter {
         }
         len.saturating_sub(u64::try_from(to_write).unwrap_or(0))
     }
-}
-
-/// Folds bare `\r` progress overwrites while converting `\r\n` cleanly to `\n`.
-/// Caps pending line memory at `8 KiB` so pathological CR-only streams stay strictly bounded.
-const MAX_PENDING_CR_LINE_BYTES: usize = 8 * 1024;
-
-fn fold_cr_chunk(inner: &mut SpoolInner, chunk: &[u8]) -> Vec<u8> {
-    let mut emitted = Vec::with_capacity(chunk.len());
-    for &b in chunk {
-        if inner.saw_cr {
-            inner.saw_cr = false;
-            if b == b'\n' {
-                emitted.extend_from_slice(&inner.pending_cr_line);
-                emitted.push(b'\n');
-                inner.pending_cr_line.clear();
-                continue;
-            }
-            // Bare `\r` followed by more data on the same line: overwrite previous segment.
-            inner.pending_cr_line.clear();
-        }
-
-        match b {
-            b'\r' => {
-                inner.saw_cr = true;
-            }
-            b'\n' => {
-                emitted.extend_from_slice(&inner.pending_cr_line);
-                emitted.push(b'\n');
-                inner.pending_cr_line.clear();
-            }
-            other => {
-                inner.pending_cr_line.push(other);
-                if inner.pending_cr_line.len() >= MAX_PENDING_CR_LINE_BYTES {
-                    emitted.extend_from_slice(&inner.pending_cr_line);
-                    inner.pending_cr_line.clear();
-                }
-            }
-        }
-    }
-    emitted
 }
 
 fn append_cleaned_locked(inner: &mut SpoolInner, bytes: &[u8]) {

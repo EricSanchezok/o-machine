@@ -4,7 +4,7 @@
 
 //! Binary asset bridge (`pull_blob` / `push_blob`) transferring zero-Base64 raw payloads between
 //! `oms`'s `BlobStore` (`/v1/blobs` via [`sdk::OMachineClient`]) and a `cap-std`-confined
-//! [`WorkspaceDir`].
+//! [`WorkspaceDir`], with full cooperative [`CancelToken`] support.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -12,9 +12,8 @@ use std::sync::Arc;
 use bytes::Bytes;
 use proto::BlobId;
 use proto::event::{BlobData, Part};
-use sdk::OMachineClient;
+use sdk::{CancelToken, OMachineClient};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 
 use crate::contract::{Result, WorkspaceError};
 use crate::path::WorkspaceDir;
@@ -79,20 +78,35 @@ pub struct PushBlobResponse {
     pub attached: bool,
 }
 
-/// Downloads a blob from `oms` and atomically writes it inside `workspace_dir`.
+/// Typed outcome of [`push_blob`] separating structured receipt metadata from an optional
+/// multimodal [`Part::Blob`] attachment (assembled into wire `Vec<Part>` by `handler`).
+#[derive(Debug, Clone)]
+pub struct PushBlobOutput {
+    /// JSON receipt describing the uploaded blob.
+    pub response: PushBlobResponse,
+    /// Optional multimodal [`Part::Blob`] appended to the tool response when `attached == true`.
+    pub attachment: Option<Part>,
+}
+
+/// Downloads a blob from `oms` and atomically writes it inside `workspace_dir`, honoring `cancel`.
 pub async fn pull_blob(
     workspace_dir: Arc<WorkspaceDir>,
     omachine: &OMachineClient,
     req: PullBlobRequest,
     max_transfer_bytes: u64,
+    cancel: &CancelToken,
 ) -> Result<PullBlobResponse> {
+    if cancel.is_cancelled() {
+        return Err(WorkspaceError::Cancelled);
+    }
+
     let blob_id = BlobId::new(req.blob_id.trim())
         .map_err(|err| WorkspaceError::InvalidArgument(format!("invalid blob_id: {err}")))?;
 
-    let meta = omachine
-        .blobs()
-        .head(&blob_id)
+    let meta = cancel
+        .run_until_cancelled(omachine.blobs().head(&blob_id))
         .await
+        .ok_or(WorkspaceError::Cancelled)?
         .map_err(|err| WorkspaceError::Transport(format!("blob head failed: {err}")))?;
 
     if max_transfer_bytes > 0 && meta.size_bytes > max_transfer_bytes {
@@ -102,10 +116,10 @@ pub async fn pull_blob(
         )));
     }
 
-    let downloaded = omachine
-        .blobs()
-        .download(&blob_id)
+    let downloaded = cancel
+        .run_until_cancelled(omachine.blobs().download(&blob_id))
         .await
+        .ok_or(WorkspaceError::Cancelled)?
         .map_err(|err| WorkspaceError::Transport(format!("blob download failed: {err}")))?;
 
     let actual_len = u64::try_from(downloaded.bytes.len()).unwrap_or(u64::MAX);
@@ -113,6 +127,9 @@ pub async fn pull_blob(
         return Err(WorkspaceError::LimitExceeded(format!(
             "blob '{blob_id}' ({actual_len} bytes) exceeds max_blob_transfer_bytes ({max_transfer_bytes} bytes)"
         )));
+    }
+    if cancel.is_cancelled() {
+        return Err(WorkspaceError::Cancelled);
     }
 
     let target_path = req.path.clone();
@@ -133,19 +150,28 @@ pub async fn pull_blob(
 }
 
 /// Reads a confined regular file from `workspace_dir`, detects its MIME type, uploads it to
-/// `oms` `BlobStore`, and returns capability `Part`s (JSON receipt + optional multimodal `Part::Blob`).
+/// `oms` `BlobStore` (honoring `cancel`), and returns a typed [`PushBlobOutput`].
 pub async fn push_blob(
     workspace_dir: Arc<WorkspaceDir>,
     omachine: &OMachineClient,
     req: PushBlobRequest,
     max_transfer_bytes: u64,
-) -> Result<Vec<Part>> {
+    cancel: &CancelToken,
+) -> Result<PushBlobOutput> {
+    if cancel.is_cancelled() {
+        return Err(WorkspaceError::Cancelled);
+    }
+
     let source_path = req.path.clone();
     let bytes = tokio::task::spawn_blocking(move || {
         workspace_dir.read_regular_file(&source_path, max_transfer_bytes)
     })
     .await
     .map_err(|err| WorkspaceError::Process(format!("blob read task panicked: {err}")))??;
+
+    if cancel.is_cancelled() {
+        return Err(WorkspaceError::Cancelled);
+    }
 
     let size_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     let mime = req
@@ -170,15 +196,15 @@ pub async fn push_blob(
         });
 
     let upload_data = BlobData::new(mime.clone(), name.clone(), Bytes::from(bytes));
-    let receipt = omachine
-        .blobs()
-        .upload(upload_data)
+    let receipt = cancel
+        .run_until_cancelled(omachine.blobs().upload(upload_data))
         .await
+        .ok_or(WorkspaceError::Cancelled)?
         .map_err(|err| WorkspaceError::Transport(format!("blob upload failed: {err}")))?;
 
     let attach = req.attach.unwrap_or_else(|| mime.starts_with("image/"));
     let normalized_path = req.path.replace('\\', "/");
-    let summary = PushBlobResponse {
+    let response = PushBlobResponse {
         blob_id: receipt.id.to_string(),
         path: normalized_path,
         mime: mime.clone(),
@@ -186,15 +212,12 @@ pub async fn push_blob(
         size_bytes,
         attached: attach,
     };
+    let attachment = attach.then(|| Part::blob(receipt.id, mime, name));
 
-    let mut parts = vec![Part::text(
-        serde_json::to_string(&summary)
-            .unwrap_or_else(|_| json!({"blob_id": receipt.id}).to_string()),
-    )];
-    if attach {
-        parts.push(Part::blob(receipt.id, mime, name));
-    }
-    Ok(parts)
+    Ok(PushBlobOutput {
+        response,
+        attachment,
+    })
 }
 
 /// Detects an accurate IANA MIME type using `infer` magic-byte inspection first, falling back to

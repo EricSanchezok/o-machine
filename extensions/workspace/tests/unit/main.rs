@@ -3,18 +3,24 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Focused unit tests for `om-ext-workspace` foundational layers:
-//! path confinement (`cap-std`), O(1)-RAM `OutputSpool`, limits/contract invariants,
-//! environment sanitization, and Linux Landlock/cgroup pure logic.
+//! path confinement (`cap-std`), O(1)-RAM `OutputSpool` + per-stream `CrFolder`,
+//! interactive prompt idle-flushing, limits/contract invariants, environment sanitization,
+//! and Linux Landlock file-vs-dir / cgroup pure logic.
 
 use std::path::Path;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use om_ext_workspace::env::build_sanitized_child_env;
-use om_ext_workspace::{
-    OutputSpool, SandboxMode, SpoolConfig, WorkspaceDir, WorkspaceError, WorkspaceLimits,
-    WorkspaceMount, build_linux_sandbox_plan, detect_mime, parse_cgroup_oom_kill_count,
-    sanitize_relative_path,
+use om_ext_workspace::path::sanitize_relative_path;
+use om_ext_workspace::platform::{
+    LandlockRuleKind, build_linux_sandbox_plan, classify_landlock_rule, parse_cgroup_oom_kill_count,
 };
+use om_ext_workspace::{
+    CrFolder, OutputSpool, SandboxMode, SpoolConfig, WorkspaceDir, WorkspaceError, WorkspaceLimits,
+    WorkspaceMount, detect_mime,
+};
+use tokio::io::AsyncWriteExt as _;
 
 type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
 
@@ -27,14 +33,12 @@ fn limits_default_to_non_blocking_unlimited_ceilings() {
     assert_eq!(limits.max_blob_transfer_bytes, 0);
     assert_eq!(limits.max_proc_lifetime_secs, None);
 
-    // Caller requesting 5 minutes yield is honored verbatim when max_yield_ms == 0.
     assert_eq!(
         limits.resolve_yield_duration(Some(300_000)),
         Duration::from_millis(300_000)
     );
     assert_eq!(limits.resolve_yield_duration(None), Duration::from_secs(20));
 
-    // When an operator explicitly sets max_yield_ms > 0, it caps cleanly.
     let capped = WorkspaceLimits {
         max_yield_ms: 15_000,
         max_wait_ms: 5_000,
@@ -159,7 +163,6 @@ fn workspace_dir_atomic_write_read_and_symlink_confinement() -> TestResult {
         b"hello world"
     );
 
-    // Without overwrite=true, writing again fails cleanly.
     assert!(matches!(
         dir.write_file_atomic("nested/hello.txt", b"replaced", false),
         Err(WorkspaceError::PathViolation(_))
@@ -167,19 +170,16 @@ fn workspace_dir_atomic_write_read_and_symlink_confinement() -> TestResult {
     dir.write_file_atomic("nested/hello.txt", b"replaced", true)?;
     assert_eq!(dir.read_regular_file("nested/hello.txt", 0)?, b"replaced");
 
-    // Enforces explicit max_bytes when configured (> 0).
     assert!(matches!(
         dir.read_regular_file("nested/hello.txt", 4),
         Err(WorkspaceError::LimitExceeded(_))
     ));
 
-    // Rejects directory reads as non-regular files.
     assert!(matches!(
         dir.read_regular_file("nested", 0),
         Err(WorkspaceError::PathViolation(_))
     ));
 
-    // Symlink pointing outside workspace must be rejected by cap-std.
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(&outside, ws_root.join("escape.txt"))?;
@@ -197,7 +197,7 @@ fn workspace_dir_atomic_write_read_and_symlink_confinement() -> TestResult {
 }
 
 #[test]
-fn output_spool_strips_ansi_folds_cr_and_preserves_utf8_boundaries() {
+fn cr_folder_and_output_spool_strip_ansi_fold_cr_and_isolate_streams() {
     let spool = OutputSpool::new(SpoolConfig {
         ram_ring_bytes: 8 * 1024,
         head_preview_bytes: 2 * 1024,
@@ -205,14 +205,55 @@ fn output_spool_strips_ansi_folds_cr_and_preserves_utf8_boundaries() {
         max_spool_file_bytes: 0,
     });
 
-    // ANSI colors + spinner CR overwrite + CRLF normalization.
-    spool.push_raw(b"\x1b[32mStarting\x1b[0m\r\n10%\r50%\r100% done!\n");
-    spool.push_raw("中文测试输出🚀\n".as_bytes());
-    spool.flush_pending();
+    // Separate per-stream CrFolders prevent stderr bare `\r` from clobbering stdout partial line.
+    let mut stdout_cr = CrFolder::new();
+    let mut stderr_cr = CrFolder::new();
+
+    let s1 = stdout_cr.push(b"\x1b[32mStarting\x1b[0m\r\nhello ");
+    let e1 = stderr_cr.push(b"10%\r50%\r100% done!\n");
+    let s2 = stdout_cr.push("world 中文🚀\n".as_bytes());
+    spool.push_folded(&s1);
+    spool.push_folded(&e1);
+    spool.push_folded(&s2);
+    spool.push_folded(&stdout_cr.flush());
+    spool.push_folded(&stderr_cr.flush());
 
     let snap = spool.snapshot_inline(4096);
     assert_eq!(snap.truncated_bytes, 0);
-    assert_eq!(snap.text, "Starting\n100% done!\n中文测试输出🚀\n");
+    assert_eq!(snap.text, "Starting\n100% done!\nhello world 中文🚀\n");
+}
+
+#[tokio::test]
+async fn drain_stream_flushes_newline_free_interactive_prompt_on_idle() -> TestResult {
+    let spool = Arc::new(OutputSpool::new(SpoolConfig {
+        ram_ring_bytes: 4 * 1024,
+        head_preview_bytes: 1024,
+        spool_path: None,
+        max_spool_file_bytes: 0,
+    }));
+    let (mut writer, reader) = tokio::io::duplex(256);
+    let drain_task = tokio::spawn(Arc::clone(&spool).drain_stream(reader, None));
+
+    let notify = spool.notifier();
+    let waiter = notify.notified();
+    let started = Instant::now();
+    // Write an interactive prompt without trailing `\n` and keep the pipe open.
+    writer.write_all(b">>> ").await?;
+    writer.flush().await?;
+
+    tokio::time::timeout(Duration::from_millis(500), waiter).await?;
+    assert!(
+        started.elapsed() < Duration::from_millis(400),
+        "interactive prompt should idle-flush promptly"
+    );
+    assert!(spool.has_unread());
+    let slice = spool.read_incremental(1024);
+    assert_eq!(slice.text, ">>> ");
+    assert!(!spool.has_unread());
+
+    drop(writer);
+    drain_task.await?;
+    Ok(())
 }
 
 #[test]
@@ -226,7 +267,7 @@ fn output_spool_stays_bounded_under_large_flood_and_tracks_incremental_cursor() 
 
     let line = "你好世界-0123456789-abcdef\n";
     for _ in 0..500 {
-        spool.push_raw(line.as_bytes());
+        spool.push_folded(line.as_bytes());
     }
 
     let snap = spool.snapshot_inline(1024);
@@ -234,7 +275,6 @@ fn output_spool_stays_bounded_under_large_flood_and_tracks_incremental_cursor() 
     assert!(snap.text.contains("truncated"));
     assert!(snap.text.starts_with("你好世界"));
 
-    // Incremental read skips wrapped bytes cleanly and advances cursor without repeating.
     let first = spool.read_incremental(2048);
     assert!(first.skipped_bytes > 0);
     assert!(!first.text.is_empty());
@@ -247,16 +287,36 @@ fn output_spool_stays_bounded_under_large_flood_and_tracks_incremental_cursor() 
     let third = spool.read_incremental(2048);
     assert!(third.text.is_empty());
     assert!(!third.has_more);
+    assert!(!spool.has_unread());
 
-    // Subsequent chunk arrives strictly after cursor.
-    spool.push_raw(b"fresh-tail\n");
+    spool.push_folded(b"fresh-tail\n");
+    assert!(spool.has_unread());
     let fourth = spool.read_incremental(2048);
     assert_eq!(fourth.text, "fresh-tail\n");
     assert_eq!(fourth.skipped_bytes, 0);
 }
 
 #[test]
-fn linux_sandbox_plan_and_cgroup_oom_parser_work_cross_platform() {
+fn linux_sandbox_plan_landlock_rule_classification_and_cgroup_parser() {
+    assert_eq!(
+        classify_landlock_rule(true, false),
+        LandlockRuleKind::ReadOnlyDir
+    );
+    assert_eq!(
+        classify_landlock_rule(false, false),
+        LandlockRuleKind::ReadOnlyFile
+    );
+    assert_eq!(
+        classify_landlock_rule(true, true),
+        LandlockRuleKind::ReadWriteDir
+    );
+    // Non-directory files like `/dev/null` must map to ReadWriteFile (AccessFs::from_file)
+    // so Linux `landlock_add_rule` never rejects them with `EINVAL`.
+    assert_eq!(
+        classify_landlock_rule(false, true),
+        LandlockRuleKind::ReadWriteFile
+    );
+
     let plan = build_linux_sandbox_plan(
         "python3 app.py".to_owned(),
         Path::new("/workspace/sub").to_path_buf(),

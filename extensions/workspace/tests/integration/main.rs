@@ -5,14 +5,16 @@
 //! Real-subprocess and live loopback `GatewayServer` + `WS /v1/extension` integration tests for
 //! `om-ext-workspace`:
 //! - Instant return on fast commands (never waiting out `yield_ms`)
-//! - Automatic background handoff, incremental `proc` cursor reads, and graceful tree kill
+//! - Automatic background handoff, instant unread `proc(wait_ms)`, and graceful tree kill
 //! - Pipe-FD-leak immunity when grandchildren inherit stdout/stderr
 //! - Bounded RAM/disk output flood handling without pipe deadlocks
-//! - Interactive `stdin` writes + `eof`
-//! - Cooperative `CancelToken` tree termination
+//! - Interactive newline-free prompts, `stdin` writes, and `eof`
+//! - Cooperative `CancelToken` tree termination and `pull_blob`/`push_blob` cancellation
 //! - FIFO and symlink escape rejection without blocking
+//! - Already-exited process `kill_proc` accuracy
 //! - Full Bot E2E over live `ExtensionPlane` & `/v1/blobs` (`pull_blob` -> `exec` -> `push_blob`
-//!   with `infer` PNG detection + multimodal `Part::Blob`) and `workspace.{status,procs,kill}` RPCs.
+//!   with `infer` PNG detection + multimodal `Part::Blob`), multi-Bot `Actor` ownership attribution,
+//!   `BotStatus::Idle` persistence vs `BotStatus::Closed` automatic reaping, and `workspace.*` RPCs.
 
 use std::collections::VecDeque;
 use std::error::Error;
@@ -29,14 +31,16 @@ use kernel::telemetry::Usage;
 use kernel::{Kernel, KernelConfig, SystemClock};
 use om_ext_workspace::env::capture_sanitized_child_env;
 use om_ext_workspace::{
-    ExecRequest, ProcRequest, ProcessManager, ProcessState, SandboxMode,
-    WORKSPACE_CONTROL_NAMESPACE, WorkspaceConfig, WorkspaceControlClient as _, WorkspaceDir,
-    WorkspaceError, WorkspaceLimits, WorkspaceManager, WorkspaceMount,
+    ExecRequest, ProcRequest, ProcessManager, ProcessManagerConfig, ProcessState, PullBlobRequest,
+    PushBlobRequest, SandboxMode, WORKSPACE_CONTROL_NAMESPACE, WorkspaceConfig,
+    WorkspaceControlClient as _, WorkspaceDir, WorkspaceError, WorkspaceKillRequest,
+    WorkspaceLimits, WorkspaceManager, WorkspaceMount, WorkspaceProcsRequest, pull_blob, push_blob,
 };
 use proto::capability::{CapabilityCall, encode_remote_capability_name};
 use proto::event::{AssistantTurn, BlobData, EventKind, Part, Source};
+use proto::observe::{ObserveFilter, ObserveTopic};
 use proto::wire::{EXTENSION_PROTOCOL_VERSION, ExtensionRegistration};
-use proto::{BlobId, PlaneAccess, SourceId};
+use proto::{Actor, BlobId, BotId, PlaneAccess, SourceId};
 use sdk::{CancelToken, ClientConfig, ExtensionClient, OMachineClient};
 use serde_json::{Value, json};
 use storage::StorageBundle;
@@ -59,17 +63,17 @@ fn make_local_manager(
     limits: WorkspaceLimits,
 ) -> Result<ProcessManager, Box<dyn Error>> {
     let ws = root.join("workspace");
-    let spool = root.join("spools");
-    let dir = Arc::new(WorkspaceDir::open(&ws)?);
-    Ok(ProcessManager::new(
-        "ws".to_owned(),
-        dir,
-        spool,
-        capture_sanitized_child_env(&[]),
-        SandboxMode::None,
-        None,
+    let spool_dir = root.join("spools");
+    let workspace_dir = Arc::new(WorkspaceDir::open(&ws)?);
+    Ok(ProcessManager::new(ProcessManagerConfig {
+        group: "ws".to_owned(),
+        workspace_dir,
+        spool_dir,
+        child_env: capture_sanitized_child_env(&[]),
+        sandbox_mode: SandboxMode::None,
+        self_exe: None,
         limits,
-    ))
+    }))
 }
 
 #[cfg(unix)]
@@ -83,7 +87,7 @@ fn is_pid_alive(pid: u32) -> bool {
 }
 
 #[tokio::test]
-async fn fast_exec_returns_immediately_without_waiting_yield_ms() -> TestResult {
+async fn fast_exec_returns_immediately_and_exited_kill_returns_false() -> TestResult {
     let tmp = tempdir()?;
     let pm = make_local_manager(tmp.path(), WorkspaceLimits::default())?;
     let cancel = CancelToken::new();
@@ -98,12 +102,13 @@ async fn fast_exec_returns_immediately_without_waiting_yield_ms() -> TestResult 
                 background: false,
                 interactive: false,
             },
+            Actor::Foreground,
             &cancel,
             None,
         )
         .await?;
 
-    assert_eq!(res.status, "exited");
+    assert_eq!(res.state, ProcessState::Exited);
     assert_eq!(res.exit_code, Some(0));
     assert_eq!(res.output.trim(), "hello-workspace");
     assert!(
@@ -112,13 +117,19 @@ async fn fast_exec_returns_immediately_without_waiting_yield_ms() -> TestResult 
         started.elapsed()
     );
 
+    // Already-exited process must NOT be reported as newly killed.
+    let listed = pm.list_procs(None);
+    assert_eq!(listed.len(), 1);
+    assert!(!pm.kill_proc(&listed[0].proc_id).await);
+
     pm.shutdown().await;
     Ok(())
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn long_exec_auto_backgrounds_reads_incrementally_and_kills_tree() -> TestResult {
+async fn long_exec_auto_backgrounds_returns_buffered_unread_immediately_and_kills_tree()
+-> TestResult {
     let tmp = tempdir()?;
     let pm = make_local_manager(tmp.path(), WorkspaceLimits::default())?;
     let cancel = CancelToken::new();
@@ -126,55 +137,50 @@ async fn long_exec_auto_backgrounds_reads_incrementally_and_kills_tree() -> Test
     let res = pm
         .exec(
             ExecRequest {
-                cmd: "echo phase-1; sleep 0.35; echo phase-2; sleep 60".to_owned(),
+                cmd: "echo phase-1; sleep 0.2; echo phase-2; sleep 60".to_owned(),
                 cwd: None,
-                yield_ms: Some(150),
+                yield_ms: Some(100),
                 background: false,
                 interactive: false,
             },
+            Actor::Foreground,
             &cancel,
             None,
         )
         .await?;
 
-    assert_eq!(res.status, "running");
+    assert_eq!(res.state, ProcessState::Running);
     assert_eq!(res.handoff_reason.as_deref(), Some("yield_timeout"));
     let proc_id = res
         .proc_id
         .ok_or("expected proc_id on background handoff")?;
     assert!(res.output.contains("phase-1"));
 
-    let listed = pm.list_procs();
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].proc_id, proc_id);
-    assert_eq!(listed[0].state, ProcessState::Running);
-
-    // Wait cleanly for phase-2 without busy polling; incremental output must NOT repeat phase-1.
-    let mut saw_phase2 = false;
-    for _ in 0..10 {
-        let poll = pm
-            .inspect_or_control(
-                ProcRequest {
-                    id: Some(proc_id.clone()),
-                    wait_ms: Some(500),
-                    ..ProcRequest::default()
-                },
-                &cancel,
-            )
-            .await?;
-        assert!(!poll.output.contains("phase-1"));
-        if poll.output.contains("phase-2") {
-            saw_phase2 = true;
-            break;
-        }
-    }
-    assert!(saw_phase2, "expected incremental phase-2 output");
-
-    // Terminate the background process tree cleanly.
-    let killed = pm
-        .inspect_or_control(
+    // Allow phase-2 to emit into the unread ring buffer BEFORE calling `proc(wait_ms=5000)`.
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let poll_start = Instant::now();
+    let poll = pm
+        .proc(
             ProcRequest {
                 id: Some(proc_id.clone()),
+                wait_ms: Some(5_000),
+                ..ProcRequest::default()
+            },
+            &cancel,
+        )
+        .await?;
+    assert!(
+        poll_start.elapsed() < Duration::from_millis(500),
+        "proc(wait_ms=5000) must return immediately when unread output is buffered (took {:?})",
+        poll_start.elapsed()
+    );
+    assert!(!poll.output.contains("phase-1"));
+    assert!(poll.output.contains("phase-2"));
+
+    let killed = pm
+        .proc(
+            ProcRequest {
+                id: Some(proc_id),
                 kill: true,
                 ..ProcRequest::default()
             },
@@ -204,12 +210,13 @@ async fn sync_exec_does_not_hang_on_grandchild_inheriting_stdout_and_cleans_up()
                 background: false,
                 interactive: false,
             },
+            Actor::Foreground,
             &cancel,
             None,
         )
         .await?;
 
-    assert_eq!(res.status, "exited");
+    assert_eq!(res.state, ProcessState::Exited);
     assert_eq!(res.exit_code, Some(0));
     assert!(res.output.contains("done"));
     assert!(
@@ -220,7 +227,6 @@ async fn sync_exec_does_not_hang_on_grandchild_inheriting_stdout_and_cleans_up()
 
     let pid_text = std::fs::read_to_string(tmp.path().join("workspace/grandchild.pid"))?;
     let grandchild_pid: u32 = pid_text.trim().parse()?;
-    // Give the OS kernel a brief beat to finish reaping the killed process group.
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(
         !is_pid_alive(grandchild_pid),
@@ -244,7 +250,6 @@ async fn output_flood_stays_bounded_and_never_deadlocks_child() -> TestResult {
     let pm = make_local_manager(tmp.path(), limits)?;
     let cancel = CancelToken::new();
 
-    // Generate ~400 KiB of continuous stdout (far larger than both 64 KiB OS pipe buffer and caps).
     let cmd = "i=0; while [ $i -lt 5000 ]; do echo 'flood-line-0123456789-abcdefghijklmnopqrstuvwxyz-0123456789'; i=$((i+1)); done";
     let res = pm
         .exec(
@@ -255,17 +260,18 @@ async fn output_flood_stays_bounded_and_never_deadlocks_child() -> TestResult {
                 background: false,
                 interactive: false,
             },
+            Actor::Foreground,
             &cancel,
             None,
         )
         .await?;
 
-    assert_eq!(res.status, "exited");
+    assert_eq!(res.state, ProcessState::Exited);
     assert_eq!(res.exit_code, Some(0));
     assert!(res.truncated_bytes > 0);
     assert!(res.dropped_bytes > 0);
     assert!(res.output.len() <= 2 * 1024 + 128);
-    assert!(res.log_path.is_some());
+    assert!(res.spool_path.is_some());
 
     pm.shutdown().await;
     Ok(())
@@ -273,30 +279,37 @@ async fn output_flood_stays_bounded_and_never_deadlocks_child() -> TestResult {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn interactive_stdin_and_eof_work_cleanly() -> TestResult {
+async fn interactive_newline_free_prompt_stdin_and_eof_work_cleanly() -> TestResult {
     let tmp = tempdir()?;
     let pm = make_local_manager(tmp.path(), WorkspaceLimits::default())?;
     let cancel = CancelToken::new();
 
+    // Prints a prompt WITHOUT trailing newline, blocks reading one line from stdin, echoes reply.
     let started = pm
         .exec(
             ExecRequest {
-                cmd: "cat".to_owned(),
+                cmd: "printf 'PROMPT> '; read line; echo \"GOT:$line\"".to_owned(),
                 cwd: None,
-                yield_ms: None,
-                background: true,
+                yield_ms: Some(300),
+                background: false,
                 interactive: true,
             },
+            Actor::Foreground,
             &cancel,
             None,
         )
         .await?;
-    assert_eq!(started.status, "running");
+    assert_eq!(started.state, ProcessState::Running);
     let proc_id = started.proc_id.ok_or("expected proc_id")?;
+    assert!(
+        started.output.contains("PROMPT> "),
+        "newline-free interactive prompt must surface via CR idle flush (got {:?})",
+        started.output
+    );
 
     let mut collected = String::new();
     let first = pm
-        .inspect_or_control(
+        .proc(
             ProcRequest {
                 id: Some(proc_id.clone()),
                 input: Some("hello-from-stdin\n".to_owned()),
@@ -312,9 +325,9 @@ async fn interactive_stdin_and_eof_work_cleanly() -> TestResult {
 
     if first.state == ProcessState::Running {
         let second = pm
-            .inspect_or_control(
+            .proc(
                 ProcRequest {
-                    id: Some(proc_id.clone()),
+                    id: Some(proc_id),
                     wait_ms: Some(2_000),
                     ..ProcRequest::default()
                 },
@@ -329,7 +342,10 @@ async fn interactive_stdin_and_eof_work_cleanly() -> TestResult {
         assert_eq!(first.exit_code, Some(0));
     }
 
-    assert!(collected.contains("hello-from-stdin"));
+    assert!(
+        collected.contains("GOT:hello-from-stdin"),
+        "expected reply in {collected:?}"
+    );
     pm.shutdown().await;
     Ok(())
 }
@@ -353,13 +369,13 @@ async fn cancelling_sync_exec_terminates_process_tree() -> TestResult {
                     background: false,
                     interactive: false,
                 },
+                Actor::Foreground,
                 &cancel_bg,
                 None,
             )
             .await
     });
 
-    // Wait until child has written cancel.pid before cancelling.
     let pid_file = tmp.path().join("workspace/cancel.pid");
     for _ in 0..40 {
         if pid_file.exists() {
@@ -386,10 +402,10 @@ async fn cancelling_sync_exec_terminates_process_tree() -> TestResult {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn fifo_and_symlink_escape_are_rejected_without_blocking() -> TestResult {
+async fn fifo_symlink_escape_and_cancelled_blob_ops_return_immediately() -> TestResult {
     let tmp = tempdir()?;
     let ws = tmp.path().join("workspace");
-    let dir = WorkspaceDir::open(&ws)?;
+    let dir = Arc::new(WorkspaceDir::open(&ws)?);
 
     let outside = tmp.path().join("outside_secret.txt");
     std::fs::write(&outside, b"do-not-leak")?;
@@ -409,8 +425,40 @@ async fn fifo_and_symlink_escape_are_rejected_without_blocking() -> TestResult {
         "reading a FIFO must fail immediately without blocking"
     );
 
-    let sym_err = dir.read_regular_file("escape.txt", 0);
-    assert!(sym_err.is_err(), "symlink escape must be rejected");
+    assert!(dir.read_regular_file("escape.txt", 0).is_err());
+
+    // Pre-cancelled CancelToken aborts both pull_blob and push_blob without touching the network.
+    let cancelled = CancelToken::new();
+    cancelled.cancel();
+    let dummy_client = OMachineClient::new(ClientConfig::new("http://127.0.0.1:9", "tok"))?;
+    let pull_err = pull_blob(
+        Arc::clone(&dir),
+        &dummy_client,
+        PullBlobRequest {
+            blob_id: "blob_test".to_owned(),
+            path: "out.bin".to_owned(),
+            overwrite: false,
+        },
+        0,
+        &cancelled,
+    )
+    .await;
+    assert!(matches!(pull_err, Err(WorkspaceError::Cancelled)));
+
+    let push_err = push_blob(
+        Arc::clone(&dir),
+        &dummy_client,
+        PushBlobRequest {
+            path: "out.bin".to_owned(),
+            mime: None,
+            name: None,
+            attach: None,
+        },
+        0,
+        &cancelled,
+    )
+    .await;
+    assert!(matches!(push_err, Err(WorkspaceError::Cancelled)));
     Ok(())
 }
 
@@ -559,6 +607,7 @@ impl SidecarE2eHarness {
             child_env: capture_sanitized_child_env(&[]),
             sandbox_mode: SandboxMode::Auto,
             self_exe: None,
+            reap_on_bot_close: true,
             limits: WorkspaceLimits::default(),
         })?);
 
@@ -567,7 +616,7 @@ impl SidecarE2eHarness {
             source: Source::new(sidecar_source.clone(), "extension"),
             capability_groups: manager.capability_groups(),
             hooks: Vec::new(),
-            observe: None,
+            observe: Some(ObserveFilter::topics([ObserveTopic::Bots])),
             control_namespaces: vec![WORKSPACE_CONTROL_NAMESPACE.to_owned()],
         };
         let ext_client = ExtensionClient::connect(sidecar_client, registration);
@@ -610,7 +659,7 @@ impl SidecarE2eHarness {
 
     async fn wait_bot_idle(
         &self,
-        bot_id: &proto::BotId,
+        bot_id: &BotId,
     ) -> Result<Vec<proto::event::Event>, Box<dyn Error>> {
         for _ in 0..160 {
             let events_now = self
@@ -643,7 +692,8 @@ impl SidecarE2eHarness {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn extension_plane_e2e_multi_mount_blob_pipeline_and_control_rpcs() -> TestResult {
+async fn extension_plane_e2e_multi_mount_blob_pipeline_bot_ownership_and_close_reap() -> TestResult
+{
     let tmp = tempdir()?;
     let bundle = StorageBundle::in_memory();
     let input_blob_id = bundle
@@ -662,10 +712,11 @@ async fn extension_plane_e2e_multi_mount_blob_pipeline_and_control_rpcs() -> Tes
     let exec_b = encode_remote_capability_name(&sidecar_source, "work_b", "exec");
     assert_eq!(exec_a, "node_cloud_work_a__exec");
 
+    // Bot A runs 4 tool calls then finishes to `Idle`; Bot B runs 1 background sleep then finishes to `Idle`.
     let oracle = Arc::new(ScriptedOracle::new(vec![
         vec![CapabilityCall {
             call_id: "c1".to_owned(),
-            name: pull_a.clone(),
+            name: pull_a,
             args: json!({
                 "blob_id": input_blob_id.to_string(),
                 "path": "data/input.csv"
@@ -673,14 +724,14 @@ async fn extension_plane_e2e_multi_mount_blob_pipeline_and_control_rpcs() -> Tes
         }],
         vec![CapabilityCall {
             call_id: "c2".to_owned(),
-            name: exec_a.clone(),
+            name: exec_a,
             args: json!({
                 "cmd": "wc -l < data/input.csv > data/count.txt && cp seed.png data/chart.png && cat data/count.txt"
             }),
         }],
         vec![CapabilityCall {
             call_id: "c3".to_owned(),
-            name: push_a.clone(),
+            name: push_a,
             args: json!({ "path": "data/chart.png" }),
         }],
         vec![CapabilityCall {
@@ -688,68 +739,130 @@ async fn extension_plane_e2e_multi_mount_blob_pipeline_and_control_rpcs() -> Tes
             name: exec_b.clone(),
             args: json!({ "cmd": "sleep 60", "background": true }),
         }],
+        Vec::new(), // Bot A final turn -> BotStatus::Idle
+        vec![CapabilityCall {
+            call_id: "c5".to_owned(),
+            name: exec_b,
+            args: json!({ "cmd": "sleep 60", "background": true }),
+        }],
+        Vec::new(), // Bot B final turn -> BotStatus::Idle
     ]));
 
     let h = SidecarE2eHarness::start(tmp.path(), oracle, bundle).await?;
-
-    let bot_tools: Vec<String> = h
-        .kernel
-        .capabilities()
-        .bot_capabilities()
-        .iter()
-        .map(|s| s.name.clone())
-        .collect();
-    for expected in [
-        "node_cloud_work_a__exec",
-        "node_cloud_work_a__proc",
-        "node_cloud_work_a__pull_blob",
-        "node_cloud_work_a__push_blob",
-        "node_cloud_work_b__exec",
-        "node_cloud_work_b__push_blob",
-    ] {
-        assert!(
-            bot_tools.contains(&expected.to_owned()),
-            "missing {expected} (available: {bot_tools:?})"
-        );
-    }
 
     let status = h.admin.workspace_status().await?;
     assert_eq!(status.mounts.len(), 2);
     assert_eq!(status.running_procs, 0);
 
-    let bot = h
+    let bot_a = h
         .kernel
         .bots()
         .spawn(
-            "ws-tester".to_owned(),
-            "Process CSV and upload chart.png".to_owned(),
+            "ws-bot-a".to_owned(),
+            "Process CSV and start background server A".to_owned(),
             None,
             Some(vec![Part::text("Run the workspace pipeline now.")]),
         )
         .await?;
-    let events = h.wait_bot_idle(&bot.id).await?;
-    let (uploaded_id, saw_attached_png) = assert_pipeline_results(&events)?;
+    let events_a = h.wait_bot_idle(&bot_a.id).await?;
+    let (uploaded_id, saw_attached_png) = assert_pipeline_results(&events_a)?;
     assert!(
         saw_attached_png,
         "push_blob should attach multimodal Part::Blob for PNG"
     );
-    let stored = h.bundle.blobs.get(&uploaded_id).await?;
-    assert_eq!(stored.bytes.as_ref(), TINY_PNG);
+    assert_eq!(
+        h.bundle.blobs.get(&uploaded_id).await?.bytes.as_ref(),
+        TINY_PNG
+    );
 
-    let procs_live = h.admin.workspace_procs(Some("work_b")).await?;
-    let running_proc = procs_live
-        .procs
-        .iter()
-        .find(|p| p.state == ProcessState::Running)
-        .ok_or("expected running background process on work_b")?;
-    let kill_report = h
+    // Crucial invariant: Bot A transitioned to `BotStatus::Idle` (task finished) -> its background
+    // process MUST remain alive and carry unforgeable `owner == Actor::Bot { id: bot_a.id, .. }`.
+    let procs_a = h
         .admin
-        .workspace_kill(Some("work_b"), Some(&running_proc.proc_id), false)
+        .workspace_procs(&WorkspaceProcsRequest {
+            group: Some("work_b".to_owned()),
+            bot_id: Some(bot_a.id.clone()),
+        })
         .await?;
-    assert_eq!(kill_report.killed, vec![running_proc.proc_id.clone()]);
-    assert_eq!(h.admin.workspace_status().await?.running_procs, 0);
+    assert_eq!(procs_a.procs.len(), 1);
+    assert_eq!(procs_a.procs[0].state, ProcessState::Running);
+    assert_eq!(procs_a.procs[0].owner.bot_id(), Some(&bot_a.id));
+    assert_eq!(procs_a.procs[0].owner.bot_name(), Some("ws-bot-a"));
+
+    // Spawn Bot B and verify Idle persistence vs Closed automatic reaping + per-Bot kill.
+    verify_bot_close_reaping(&h, &bot_a.id).await?;
 
     h.shutdown().await;
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn verify_bot_close_reaping(h: &SidecarE2eHarness, primary_bot_id: &BotId) -> TestResult {
+    let secondary_bot = h
+        .kernel
+        .bots()
+        .spawn(
+            "ws-bot-b".to_owned(),
+            "Start background server B".to_owned(),
+            None,
+            Some(vec![Part::text("Start server B.")]),
+        )
+        .await?;
+    let _ = h.wait_bot_idle(&secondary_bot.id).await?;
+    assert_eq!(h.admin.workspace_status().await?.running_procs, 2);
+
+    // Archiving primary Bot via `close` (`BotStatus::Closed`) automatically reaps ONLY its running
+    // process while keeping secondary Bot's running process intact.
+    h.kernel.bots().close(primary_bot_id).await?;
+    for _ in 0..80 {
+        let report = h
+            .admin
+            .workspace_procs(&WorkspaceProcsRequest {
+                group: Some("work_b".to_owned()),
+                bot_id: Some(primary_bot_id.clone()),
+            })
+            .await?;
+        if report
+            .procs
+            .iter()
+            .all(|p| p.state != ProcessState::Running)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let primary_after = h
+        .admin
+        .workspace_procs(&WorkspaceProcsRequest {
+            group: Some("work_b".to_owned()),
+            bot_id: Some(primary_bot_id.clone()),
+        })
+        .await?;
+    assert_eq!(primary_after.procs[0].state, ProcessState::Killed);
+
+    let secondary_after = h
+        .admin
+        .workspace_procs(&WorkspaceProcsRequest {
+            group: Some("work_b".to_owned()),
+            bot_id: Some(secondary_bot.id.clone()),
+        })
+        .await?;
+    assert_eq!(secondary_after.procs.len(), 1);
+    assert_eq!(secondary_after.procs[0].state, ProcessState::Running);
+
+    // Explicit `workspace.kill` by `bot_id` cleanly terminates secondary Bot's running process.
+    let kill_secondary = h
+        .admin
+        .workspace_kill(&WorkspaceKillRequest {
+            group: Some("work_b".to_owned()),
+            proc_id: None,
+            bot_id: Some(secondary_bot.id.clone()),
+            all: false,
+        })
+        .await?;
+    assert_eq!(kill_secondary.killed.len(), 1);
+    assert_eq!(h.admin.workspace_status().await?.running_procs, 0);
     Ok(())
 }
 

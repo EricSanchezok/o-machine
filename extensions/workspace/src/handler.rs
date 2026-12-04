@@ -3,30 +3,33 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Multi-mount [`WorkspaceManager`] implementing [`sdk::ExtensionHandler`] across Capability
-//! Upcalls (`exec`, `proc`, `pull_blob`, `push_blob`) and Control Upcalls (`workspace.*`).
+//! Upcalls (`exec`, `proc`, `pull_blob`, `push_blob`), Observe Upcalls (`BotStatus::Closed`
+//! process reaping), and Control Upcalls (`workspace.*`).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use proto::Value;
 use proto::capability::{CapabilityExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy};
 use proto::event::Part;
+use proto::observe::ObserveEvent;
+use proto::store::BotStatus;
+use proto::{Actor, BotId, Value};
 use sdk::{ExtensionCallContext, ExtensionHandler, ExtensionHandlerError};
-use serde::Deserialize;
 use serde_json::json;
+use tracing::info;
 
 use crate::blob_bridge::{PullBlobRequest, PushBlobRequest, pull_blob, push_blob};
 use crate::contract::{
     CTRL_KILL, CTRL_PROCS, CTRL_STATUS, Result, SandboxReport, TOOL_EXEC, TOOL_PROC,
     TOOL_PULL_BLOB, TOOL_PUSH_BLOB, WORKSPACE_CONTROL_NAMESPACE, WorkspaceConfig, WorkspaceError,
-    WorkspaceKillReport, WorkspaceLimits, WorkspaceMountStatus, WorkspaceProcsReport,
-    WorkspaceStatusReport,
+    WorkspaceKillReport, WorkspaceKillRequest, WorkspaceLimits, WorkspaceMountStatus,
+    WorkspaceProcsReport, WorkspaceProcsRequest, WorkspaceStatusReport,
 };
 use crate::path::WorkspaceDir;
 use crate::platform::probe_sandbox;
-use crate::proc_manager::{ExecRequest, ProcRequest, ProcessManager};
+use crate::proc_manager::{ExecRequest, ProcRequest, ProcessManager, ProcessManagerConfig};
 
 struct MountedWorkspace {
     group: String,
@@ -41,6 +44,7 @@ pub struct WorkspaceManager {
     mounts: BTreeMap<String, Arc<MountedWorkspace>>,
     sandbox: SandboxReport,
     spool_dir: PathBuf,
+    reap_on_bot_close: bool,
     limits: WorkspaceLimits,
 }
 
@@ -51,6 +55,7 @@ impl std::fmt::Debug for WorkspaceManager {
             .field("mounts", &mount_names)
             .field("sandbox", &self.sandbox)
             .field("spool_dir", &self.spool_dir)
+            .field("reap_on_bot_close", &self.reap_on_bot_close)
             .finish_non_exhaustive()
     }
 }
@@ -83,15 +88,15 @@ impl WorkspaceManager {
                     mount.group, sandbox.os, sandbox.arch
                 )
             });
-            let procs = ProcessManager::new(
-                mount.group.clone(),
-                Arc::clone(&dir),
-                config.spool_dir.clone(),
-                config.child_env.clone(),
-                config.sandbox_mode,
-                config.self_exe.clone(),
-                config.limits.clone(),
-            );
+            let procs = ProcessManager::new(ProcessManagerConfig {
+                group: mount.group.clone(),
+                workspace_dir: Arc::clone(&dir),
+                spool_dir: config.spool_dir.clone(),
+                child_env: config.child_env.clone(),
+                sandbox_mode: config.sandbox_mode,
+                self_exe: config.self_exe.clone(),
+                limits: config.limits.clone(),
+            });
             mounts.insert(
                 mount.group.clone(),
                 Arc::new(MountedWorkspace {
@@ -107,6 +112,7 @@ impl WorkspaceManager {
             mounts,
             sandbox,
             spool_dir: config.spool_dir,
+            reap_on_bot_close: config.reap_on_bot_close,
             limits: config.limits,
         })
     }
@@ -129,20 +135,20 @@ impl WorkspaceManager {
 
     /// Returns live status across all mounted workspaces (backs Control Plane `"workspace.status"`).
     #[must_use]
-    pub fn status_report(&self) -> WorkspaceStatusReport {
+    pub fn workspace_status(&self) -> WorkspaceStatusReport {
         let mut mount_statuses = Vec::with_capacity(self.mounts.len());
         let mut total_running = 0_usize;
         let mut total_exited = 0_usize;
 
         for mount in self.mounts.values() {
-            let (running, exited) = mount.procs.counts();
-            total_running += running;
-            total_exited += exited;
+            let counts = mount.procs.counts();
+            total_running += counts.running;
+            total_exited += counts.exited;
             mount_statuses.push(WorkspaceMountStatus {
                 group: mount.group.clone(),
                 root: mount.dir.canonical_root().display().to_string(),
-                running_procs: running,
-                exited_procs: exited,
+                running_procs: counts.running,
+                exited_procs: counts.exited,
             });
         }
 
@@ -155,46 +161,52 @@ impl WorkspaceManager {
         }
     }
 
-    /// Lists active and retained processes across all mounts or one specific `group`.
+    /// Lists active and retained processes matching `req` (backs Control Plane `"workspace.procs"`).
     #[must_use]
-    pub fn procs_report(&self, group_filter: Option<&str>) -> WorkspaceProcsReport {
+    pub fn workspace_procs(&self, req: &WorkspaceProcsRequest) -> WorkspaceProcsReport {
         let mut procs = Vec::new();
         for (group, mount) in &self.mounts {
-            if group_filter.is_some_and(|want| want != group) {
+            if req.group.as_deref().is_some_and(|want| want != group) {
                 continue;
             }
-            procs.extend(mount.procs.list_procs());
+            procs.extend(mount.procs.list_procs(req.bot_id.as_ref()));
         }
         WorkspaceProcsReport { procs }
     }
 
-    /// Kills a single process or all running processes across mounts (`"workspace.kill"`).
-    pub async fn kill_control(
-        &self,
-        group_filter: Option<&str>,
-        proc_id: Option<&str>,
-        all: bool,
-    ) -> Result<WorkspaceKillReport> {
-        if !all && proc_id.is_none() {
+    /// Kills matching running processes across mounts (backs Control Plane `"workspace.kill"`).
+    pub async fn workspace_kill(&self, req: &WorkspaceKillRequest) -> Result<WorkspaceKillReport> {
+        if !req.all && req.proc_id.is_none() && req.bot_id.is_none() {
             return Err(WorkspaceError::InvalidArgument(
-                "workspace.kill requires either 'proc_id' or 'all: true'".to_owned(),
+                "workspace.kill requires 'proc_id', 'bot_id', or 'all: true'".to_owned(),
             ));
         }
 
         let mut killed = Vec::new();
         for (group, mount) in &self.mounts {
-            if group_filter.is_some_and(|want| want != group) {
+            if req.group.as_deref().is_some_and(|want| want != group) {
                 continue;
             }
-            if all {
+            if req.all {
                 killed.extend(mount.procs.kill_all_running().await);
-            } else if let Some(id) = proc_id
-                && mount.procs.kill_proc(id).await
+            } else if let Some(ref bot_id) = req.bot_id {
+                killed.extend(mount.procs.kill_by_bot(bot_id).await);
+            } else if let Some(ref proc_id) = req.proc_id
+                && mount.procs.kill_proc(proc_id).await
             {
-                killed.push(id.to_owned());
+                killed.push(proc_id.clone());
             }
         }
         Ok(WorkspaceKillReport { killed })
+    }
+
+    /// Terminates every currently running process owned by `bot_id` across all mounted workspaces.
+    pub async fn reap_bot_procs(&self, bot_id: &BotId) -> Vec<String> {
+        let mut killed = Vec::new();
+        for mount in self.mounts.values() {
+            killed.extend(mount.procs.kill_by_bot(bot_id).await);
+        }
+        killed
     }
 
     /// Gracefully terminates all running processes and cleans up private spool files.
@@ -229,9 +241,10 @@ impl ExtensionHandler for WorkspaceManager {
                 let req: ExecRequest = serde_json::from_value(args).map_err(|err| {
                     ExtensionHandlerError::invalid_argument(format!("invalid exec args: {err}"))
                 })?;
+                let owner = ctx.actor().cloned().unwrap_or(Actor::Foreground);
                 let res = mount
                     .procs
-                    .exec(req, ctx.cancel(), Some(&ctx))
+                    .exec(req, owner, ctx.cancel(), Some(&ctx))
                     .await
                     .map_err(|err| map_handler_err(&err))?;
                 Ok(vec![Part::text(serialize_json(&res)?)])
@@ -241,12 +254,12 @@ impl ExtensionHandler for WorkspaceManager {
                     ExtensionHandlerError::invalid_argument(format!("invalid proc args: {err}"))
                 })?;
                 if req.id.as_deref().map(str::trim).is_none_or(str::is_empty) {
-                    let list = mount.procs.list_procs();
+                    let list = mount.procs.list_procs(None);
                     return Ok(vec![Part::text(serialize_json(&json!({ "procs": list }))?)]);
                 }
                 let res = mount
                     .procs
-                    .inspect_or_control(req, ctx.cancel())
+                    .proc(req, ctx.cancel())
                     .await
                     .map_err(|err| map_handler_err(&err))?;
                 Ok(vec![Part::text(serialize_json(&res)?)])
@@ -262,6 +275,7 @@ impl ExtensionHandler for WorkspaceManager {
                     ctx.omachine(),
                     req,
                     self.limits.max_blob_transfer_bytes,
+                    ctx.cancel(),
                 )
                 .await
                 .map_err(|err| map_handler_err(&err))?;
@@ -273,18 +287,45 @@ impl ExtensionHandler for WorkspaceManager {
                         "invalid push_blob args: {err}"
                     ))
                 })?;
-                push_blob(
+                let out = push_blob(
                     Arc::clone(&mount.dir),
                     ctx.omachine(),
                     req,
                     self.limits.max_blob_transfer_bytes,
+                    ctx.cancel(),
                 )
                 .await
-                .map_err(|err| map_handler_err(&err))
+                .map_err(|err| map_handler_err(&err))?;
+                let mut parts = vec![Part::text(serialize_json(&out.response)?)];
+                if let Some(attachment) = out.attachment {
+                    parts.push(attachment);
+                }
+                Ok(parts)
             }
             other => Err(ExtensionHandlerError::not_found(format!(
                 "unknown workspace capability '{group}.{other}'"
             ))),
+        }
+    }
+
+    async fn on_observe(&self, event: ObserveEvent) {
+        if !self.reap_on_bot_close {
+            return;
+        }
+        if let ObserveEvent::BotStatusChanged {
+            bot_id,
+            status: BotStatus::Closed,
+            ..
+        } = event
+        {
+            let killed = self.reap_bot_procs(&bot_id).await;
+            if !killed.is_empty() {
+                info!(
+                    bot_id = %bot_id,
+                    killed = ?killed,
+                    "reaped workspace processes owned by closed bot"
+                );
+            }
         }
     }
 
@@ -302,35 +343,22 @@ impl ExtensionHandler for WorkspaceManager {
         }
 
         match action {
-            CTRL_STATUS => serde_json::to_value(self.status_report())
+            CTRL_STATUS => serde_json::to_value(self.workspace_status())
                 .map_err(|err| ExtensionHandlerError::internal(err.to_string())),
             CTRL_PROCS => {
-                #[derive(Default, Deserialize)]
-                struct ProcsFilter {
-                    #[serde(default)]
-                    group: Option<String>,
-                }
-                let filter: ProcsFilter = serde_json::from_value(payload).unwrap_or_default();
-                serde_json::to_value(self.procs_report(filter.group.as_deref()))
+                let req: WorkspaceProcsRequest =
+                    serde_json::from_value(payload).unwrap_or_default();
+                serde_json::to_value(self.workspace_procs(&req))
                     .map_err(|err| ExtensionHandlerError::internal(err.to_string()))
             }
             CTRL_KILL => {
-                #[derive(Default, Deserialize)]
-                struct KillReq {
-                    #[serde(default)]
-                    group: Option<String>,
-                    #[serde(default)]
-                    proc_id: Option<String>,
-                    #[serde(default)]
-                    all: bool,
-                }
-                let req: KillReq = serde_json::from_value(payload).map_err(|err| {
+                let req: WorkspaceKillRequest = serde_json::from_value(payload).map_err(|err| {
                     ExtensionHandlerError::invalid_argument(format!(
                         "invalid workspace.kill payload: {err}"
                     ))
                 })?;
                 let report = self
-                    .kill_control(req.group.as_deref(), req.proc_id.as_deref(), req.all)
+                    .workspace_kill(&req)
                     .await
                     .map_err(|err| map_handler_err(&err))?;
                 serde_json::to_value(report)
@@ -347,7 +375,7 @@ fn build_capability_group(mount: &MountedWorkspace, sandbox: &SandboxReport) -> 
     let instructions = format!(
         "Workspace root: {} ({}/{}).\n\
          - Use `{TOOL_EXEC}` for shell commands. Fast commands return immediately; long-running commands auto-transition to background after `yield_ms` returning `proc_id`. Pass `background: true` for servers/daemons or `interactive: true` if you plan to send stdin.\n\
-         - Use `{TOOL_PROC}` without `id` to list processes, or with `id` to read incremental output (`wait_ms` waits cleanly for new output/exit), write `input` (+ optional `eof`), or stop with `kill: true`.\n\
+         - Use `{TOOL_PROC}` without `id` to list processes (each showing `owner`), or with `id` to read incremental output (`wait_ms` returns immediately if unread output is buffered, otherwise waits cleanly for new output/exit), write `input` (+ optional `eof`), or stop with `kill: true`.\n\
          - Use `{TOOL_PULL_BLOB}` to materialize a `BlobId` onto disk before processing it with scripts, and `{TOOL_PUSH_BLOB}` to upload generated charts/files back into `BlobStore`.",
         mount.dir.canonical_root().display(),
         sandbox.os,

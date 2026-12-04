@@ -9,11 +9,14 @@ use host::theme::{
     ColorMode, print_json, render_header, render_kv_borderless, render_table, success_badge,
     terminal_width, warning_badge,
 };
+use proto::BotId;
 use sdk::OMachineClient;
 use sdk::cli::ExtensionCliTarget;
 
 use crate::client::WorkspaceControlClient as _;
-use crate::contract::{ProcessState, Result, WorkspaceError};
+use crate::contract::{
+    ProcessState, Result, WorkspaceError, WorkspaceKillRequest, WorkspaceProcsRequest,
+};
 use crate::env::{detect_color_mode, is_json_env_set};
 
 /// Top-level `om-workspace` companion CLI parser.
@@ -39,7 +42,7 @@ pub enum WorkspaceCommand {
     Status,
     /// List running and recently exited workspace processes.
     Procs(ProcsArgs),
-    /// Terminate a specific workspace process or all running processes.
+    /// Terminate a specific workspace process, all processes for a bot, or all running processes.
     Kill(KillArgs),
 }
 
@@ -49,6 +52,9 @@ pub struct ProcsArgs {
     /// Optional workspace mount group filter (e.g. `ws`).
     #[arg(long)]
     pub group: Option<String>,
+    /// Optional owning `BotId` filter.
+    #[arg(long)]
+    pub bot: Option<String>,
 }
 
 /// Arguments for `om workspace kill`.
@@ -59,6 +65,9 @@ pub struct KillArgs {
     /// Optional workspace mount group filter.
     #[arg(long)]
     pub group: Option<String>,
+    /// Terminate all running processes owned by the given `BotId`.
+    #[arg(long)]
+    pub bot: Option<String>,
     /// Terminate every currently running process across selected mounts.
     #[arg(long)]
     pub all: bool,
@@ -146,8 +155,13 @@ async fn run_procs(
     json_mode: bool,
     color: ColorMode,
 ) -> Result<()> {
+    let bot_id = parse_optional_bot_id(args.bot.as_deref())?;
+    let req = WorkspaceProcsRequest {
+        group: args.group.clone(),
+        bot_id,
+    };
     let report = client
-        .workspace_procs(args.group.as_deref())
+        .workspace_procs(&req)
         .await
         .map_err(|err| WorkspaceError::Transport(err.to_string()))?;
     if json_mode {
@@ -173,6 +187,7 @@ async fn run_procs(
             vec![
                 p.group.clone(),
                 p.proc_id.clone(),
+                p.owner.label(),
                 st.to_owned(),
                 exit,
                 format!("{}ms", p.elapsed_ms),
@@ -183,9 +198,11 @@ async fn run_procs(
     println!(
         "{}",
         render_table(
-            &["Group", "Proc", "State", "Exit", "Elapsed", "Command"],
+            &[
+                "Group", "Proc", "Owner", "State", "Exit", "Elapsed", "Command"
+            ],
             &rows,
-            &[0, 1, 2, 3, 4],
+            &[0, 1, 2, 3, 4, 5],
             color,
         )
     );
@@ -198,13 +215,20 @@ async fn run_kill(
     json_mode: bool,
     color: ColorMode,
 ) -> Result<()> {
-    if !args.all && args.proc_id.is_none() {
+    let bot_id = parse_optional_bot_id(args.bot.as_deref())?;
+    if !args.all && args.proc_id.is_none() && bot_id.is_none() {
         return Err(WorkspaceError::InvalidArgument(
-            "specify a <proc_id> or pass --all".to_owned(),
+            "specify a <proc_id>, pass --bot <bot_id>, or pass --all".to_owned(),
         ));
     }
+    let req = WorkspaceKillRequest {
+        group: args.group.clone(),
+        proc_id: args.proc_id.clone(),
+        bot_id,
+        all: args.all,
+    };
     let report = client
-        .workspace_kill(args.group.as_deref(), args.proc_id.as_deref(), args.all)
+        .workspace_kill(&req)
         .await
         .map_err(|err| WorkspaceError::Transport(err.to_string()))?;
     if json_mode {
@@ -225,4 +249,13 @@ async fn run_kill(
         );
     }
     Ok(())
+}
+
+fn parse_optional_bot_id(raw: Option<&str>) -> Result<Option<BotId>> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    BotId::new(trimmed)
+        .map(Some)
+        .map_err(|err| WorkspaceError::InvalidArgument(format!("invalid --bot '{trimmed}': {err}")))
 }

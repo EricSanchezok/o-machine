@@ -5,17 +5,25 @@
 //! First-party hot-pluggable workspace execution and binary blob-bridging extension for
 //! O-Machine (`om-ext-workspace`), built exclusively on [`sdk`] and [`host`] with zero direct
 //! dependency on `kernel` or `gateway`.
+//!
+//! Delivered as two decoupled out-of-process binaries:
+//! - `oms-ext-workspace` (`host` feature): Cloud Linux Sidecar / supervised extension daemon
+//!   serving `exec`, `proc`, `pull_blob`, `push_blob`, `BotStatus::Closed` process reaping, and
+//!   `workspace.*` Control Plane RPCs.
+//! - `om-workspace` (`client` feature): companion CLI automatically dispatched by `om workspace ...`.
 
-#[cfg(feature = "host")]
-pub mod blob_bridge;
+pub mod contract;
+pub mod env;
+
 #[cfg(feature = "client")]
 pub mod cli;
 #[cfg(feature = "client")]
 pub mod client;
-pub mod contract;
-pub mod env;
+
 #[cfg(feature = "host")]
-pub mod handler;
+pub mod blob_bridge;
+#[cfg(feature = "host")]
+mod handler;
 #[cfg(feature = "host")]
 pub mod path;
 #[cfg(feature = "host")]
@@ -27,8 +35,8 @@ pub mod spool;
 
 #[cfg(feature = "host")]
 pub use blob_bridge::{
-    PullBlobRequest, PullBlobResponse, PushBlobRequest, PushBlobResponse, detect_mime, pull_blob,
-    push_blob,
+    PullBlobRequest, PullBlobResponse, PushBlobOutput, PushBlobRequest, PushBlobResponse,
+    detect_mime, pull_blob, push_blob,
 };
 #[cfg(feature = "client")]
 pub use client::WorkspaceControlClient;
@@ -36,27 +44,19 @@ pub use contract::{
     CTRL_KILL, CTRL_PROCS, CTRL_STATUS, DEFAULT_EXITED_TTL_SECS, DEFAULT_INLINE_OUTPUT_BYTES,
     DEFAULT_KILL_GRACE_MS, DEFAULT_MAX_EXITED_RETAINED, DEFAULT_MAX_SPOOL_FILE_BYTES,
     DEFAULT_PIPE_DRAIN_GRACE_MS, DEFAULT_PROGRESS_HEARTBEAT_MS, DEFAULT_RAM_RING_BYTES,
-    DEFAULT_WORKSPACE_GROUP, DEFAULT_YIELD_MS, ProcessState, ProcessSummary, Result, SandboxLevel,
-    SandboxMode, SandboxReport, TOOL_EXEC, TOOL_PROC, TOOL_PULL_BLOB, TOOL_PUSH_BLOB,
+    DEFAULT_WORKSPACE_GROUP, DEFAULT_YIELD_MS, ProcessCounts, ProcessState, ProcessSummary, Result,
+    SandboxLevel, SandboxMode, SandboxReport, TOOL_EXEC, TOOL_PROC, TOOL_PULL_BLOB, TOOL_PUSH_BLOB,
     WORKSPACE_CONTROL_NAMESPACE, WorkspaceConfig, WorkspaceError, WorkspaceKillReport,
-    WorkspaceLimits, WorkspaceMount, WorkspaceMountStatus, WorkspaceProcsReport,
-    WorkspaceStatusReport,
+    WorkspaceKillRequest, WorkspaceLimits, WorkspaceMount, WorkspaceMountStatus,
+    WorkspaceProcsReport, WorkspaceProcsRequest, WorkspaceStatusReport,
 };
 #[cfg(feature = "host")]
 pub use handler::WorkspaceManager;
 #[cfg(feature = "host")]
-pub use path::{WorkspaceDir, sanitize_relative_path};
-#[cfg(feature = "host")]
-pub use platform::{
-    ExitDiagnostics, LINUX_LANDLOCK_RO_DEFAULTS, LINUX_LANDLOCK_RW_DEFAULTS, LaunchSpec,
-    LinuxSandboxPlan, NON_INTERACTIVE_ENV_DEFAULTS, SpawnedChild, build_linux_sandbox_plan,
-    parse_cgroup_oom_kill_count, probe_sandbox,
-};
+pub use path::WorkspaceDir;
 #[cfg(feature = "host")]
 pub use proc_manager::{
-    ExecRequest, ExecResponse, ProcInspectResponse, ProcRequest, ProcessManager,
+    ExecRequest, ExecResponse, ProcRequest, ProcResponse, ProcessManager, ProcessManagerConfig,
 };
 #[cfg(feature = "host")]
-pub use spool::{
-    DiskSpoolWriter, IncrementalOutputSlice, InlineOutputSnapshot, OutputSpool, SpoolConfig,
-};
+pub use spool::{CrFolder, IncrementalOutputSlice, InlineOutputSnapshot, OutputSpool, SpoolConfig};

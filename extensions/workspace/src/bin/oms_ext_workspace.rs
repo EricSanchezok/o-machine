@@ -29,6 +29,7 @@ use om_ext_workspace::{
 };
 use proto::SourceId;
 use proto::event::Source;
+use proto::observe::{ObserveFilter, ObserveTopic};
 use proto::wire::{EXTENSION_PROTOCOL_VERSION, ExtensionRegistration};
 use sdk::daemon::run_extension_daemon;
 use sdk::{ClientConfig, ExtensionClient, ExtensionClientConfig, OMachineClient};
@@ -121,6 +122,10 @@ struct ServeArgs {
     /// multiple sidecars against one `oms` so only one sidecar owns `workspace.*`).
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     control_namespace: bool,
+    /// Automatically reap running processes owned by a `Bot` when it is archived via `close`
+    /// (`BotStatus::Closed`; never kills processes when a `Bot` merely finishes and becomes `Idle`).
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    reap_on_bot_close: bool,
     /// Maximum concurrent in-flight Upcalls handled by `ExtensionClient` (default `128`).
     #[arg(long, default_value_t = 128)]
     max_upcall_concurrency: usize,
@@ -204,6 +209,7 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         child_env: capture_sanitized_child_env(&args.pass_env),
         sandbox_mode: args.sandbox.into(),
         self_exe: current_exe_path(),
+        reap_on_bot_close: args.reap_on_bot_close,
         limits: WorkspaceLimits {
             default_yield_ms: args.default_yield_ms,
             max_concurrent_procs: args.max_concurrent_procs,
@@ -219,13 +225,16 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     } else {
         Vec::new()
     };
+    let observe = args
+        .reap_on_bot_close
+        .then(|| ObserveFilter::topics([ObserveTopic::Bots]));
 
     let registration = ExtensionRegistration {
         protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
         source: resolved.source.clone(),
         capability_groups: manager.capability_groups(),
         hooks: Vec::new(),
-        observe: None,
+        observe,
         control_namespaces,
     };
 

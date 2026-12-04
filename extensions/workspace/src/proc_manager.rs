@@ -2,20 +2,23 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Managed workspace process lifecycle engine (`ProcessManager`) powering `exec` and `proc`:
+//! Managed workspace process lifecycle engine ([`ProcessManager`]) powering `exec` and `proc`:
 //! - Instant return on fast process exit (never stalling for `yield_ms`).
 //! - Seamless foreground-to-background handoff past `yield_ms` or with `background: true`.
-//! - Incremental cursor reads + zero-busy-poll `wait_ms` wakeups via `tokio::sync::Notify`.
+//! - Unforgeable [`Actor`] ownership tracking and per-[`BotId`] listing / cleanup.
+//! - Incremental cursor reads + instant return when unread output is buffered + zero-busy-poll
+//!   `wait_ms` wakeups via `tokio::sync::Notify`.
 //! - Graceful process-tree termination (`SIGTERM -> SIGKILL` / `JobObject`) + residual pipe-FD-leak
 //!   protection so grandchildren inheriting stdout/stderr never hang `exec`.
 //! - Non-blocking defaults (`max_concurrent_procs = 0`, `max_proc_lifetime_secs = None`).
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use proto::{Actor, BotId};
 use sdk::{CancelToken, ExtensionCallContext};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt as _;
@@ -25,13 +28,33 @@ use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 use crate::contract::{
-    ProcessState, ProcessSummary, Result, SandboxMode, WorkspaceError, WorkspaceLimits,
+    ProcessCounts, ProcessState, ProcessSummary, Result, SandboxMode, WorkspaceError,
+    WorkspaceLimits,
 };
 use crate::path::WorkspaceDir;
 use crate::platform::{
     ExitDiagnostics, LaunchSpec, cleanup_residual_tree, diagnose_exit, spawn_child, terminate_tree,
 };
 use crate::spool::{DiskSpoolWriter, OutputSpool, SpoolConfig};
+
+/// Construction configuration for one per-mount [`ProcessManager`].
+#[derive(Debug, Clone)]
+pub struct ProcessManagerConfig {
+    /// Registered `CapabilityGroup` name owning this mount (e.g. `"ws"`).
+    pub group: String,
+    /// Capability-confined handle to the mounted workspace directory.
+    pub workspace_dir: Arc<WorkspaceDir>,
+    /// Private root directory for process log spools and child `TMPDIR` (outside user workdirs).
+    pub spool_dir: PathBuf,
+    /// Sanitized baseline environment variables inherited by spawned child commands.
+    pub child_env: BTreeMap<String, String>,
+    /// Desired OS sandbox posture.
+    pub sandbox_mode: SandboxMode,
+    /// Optional path to `oms-ext-workspace` enabling Linux zero-`unsafe` self-reexec `_exec-child`.
+    pub self_exe: Option<PathBuf>,
+    /// Operational limits (`0` / `None` = unlimited by default).
+    pub limits: WorkspaceLimits,
+}
 
 /// Parsed input arguments for the `exec` capability.
 #[derive(Debug, Clone, Deserialize)]
@@ -55,9 +78,9 @@ pub struct ExecRequest {
 /// Structured output returned by `exec`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecResponse {
-    /// `"exited"` when completed within `yield_ms`, `"running"` when handed off to background.
-    pub status: String,
-    /// Assigned process identifier (always present when `status == "running"`).
+    /// Lifecycle state when `exec` returned (`Exited`, `Killed`, or `Running` on handoff).
+    pub state: ProcessState,
+    /// Assigned process identifier (always present when `state == ProcessState::Running`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proc_id: Option<String>,
     /// Normal process exit code when exited.
@@ -85,7 +108,7 @@ pub struct ExecResponse {
     pub dropped_bytes: u64,
     /// Optional private on-disk spool log file path when spooling is active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub log_path: Option<String>,
+    pub spool_path: Option<String>,
     /// Optional reason why `exec` returned while still running (`"background"` or `"yield_timeout"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_reason: Option<String>,
@@ -113,9 +136,11 @@ pub struct ProcRequest {
 
 /// Structured output returned by `proc` when targeting a specific `id`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ProcInspectResponse {
+pub struct ProcResponse {
     /// Target process ID.
     pub proc_id: String,
+    /// Unforgeable calling [`Actor`] that spawned this process.
+    pub owner: Actor,
     /// Current lifecycle state.
     pub state: ProcessState,
     /// Normal exit code when terminated.
@@ -146,10 +171,11 @@ pub struct ProcInspectResponse {
     pub stdin_open: bool,
     /// Optional private on-disk spool log path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub log_path: Option<String>,
+    pub spool_path: Option<String>,
 }
 
-struct ProcessStateSnapshot {
+#[derive(Debug, Clone, Copy)]
+struct ProcessSnapshot {
     state: ProcessState,
     exit_code: Option<i32>,
     signal: Option<i32>,
@@ -160,6 +186,7 @@ struct ProcessStateSnapshot {
 struct ProcessEntry {
     proc_id: String,
     group: String,
+    owner: Actor,
     pid: Option<u32>,
     command_preview: String,
     cwd_display: String,
@@ -168,38 +195,23 @@ struct ProcessEntry {
     stdin: Arc<tokio::sync::Mutex<Option<ChildStdin>>>,
     stdin_open: Arc<AtomicBool>,
     detached_background: Arc<AtomicBool>,
-    state: Arc<Mutex<ProcessStateSnapshot>>,
+    state: Arc<Mutex<ProcessSnapshot>>,
     exit_notify: Arc<Notify>,
     kill_tx: Mutex<Option<oneshot::Sender<()>>>,
     temp_dir: PathBuf,
 }
 
 impl ProcessEntry {
-    fn snapshot(
-        &self,
-    ) -> (
-        ProcessState,
-        Option<i32>,
-        Option<i32>,
-        bool,
-        Option<Instant>,
-    ) {
-        let guard = self
+    fn snapshot(&self) -> ProcessSnapshot {
+        *self
             .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (
-            guard.state,
-            guard.exit_code,
-            guard.signal,
-            guard.oom_killed,
-            guard.finished_at,
-        )
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn elapsed_ms(&self) -> u64 {
-        let (_, _, _, _, finished) = self.snapshot();
-        let dur = finished.map_or_else(
+        let snap = self.snapshot();
+        let dur = snap.finished_at.map_or_else(
             || self.started_at.elapsed(),
             |end| end.saturating_duration_since(self.started_at),
         );
@@ -207,24 +219,25 @@ impl ProcessEntry {
     }
 
     fn summary(&self) -> ProcessSummary {
-        let (state, exit_code, signal, oom_killed, _) = self.snapshot();
+        let snap = self.snapshot();
         let (total_output_bytes, dropped_bytes) = self.spool.byte_counters();
         ProcessSummary {
             group: self.group.clone(),
             proc_id: self.proc_id.clone(),
+            owner: self.owner.clone(),
             pid: self.pid,
             command: self.command_preview.clone(),
             cwd: self.cwd_display.clone(),
-            state,
-            exit_code,
-            signal,
-            oom_killed,
+            state: snap.state,
+            exit_code: snap.exit_code,
+            signal: snap.signal,
+            oom_killed: snap.oom_killed,
             elapsed_ms: self.elapsed_ms(),
             silent_for_ms: self.spool.silent_for_ms(),
             total_output_bytes,
             dropped_bytes,
             stdin_open: self.stdin_open.load(Ordering::Acquire),
-            log_path: self.spool.spool_path().map(|p| p.display().to_string()),
+            spool_path: self.spool.spool_path().map(|p| p.display().to_string()),
         }
     }
 
@@ -247,7 +260,7 @@ impl ProcessEntry {
 pub struct ProcessManager {
     group: String,
     workspace_dir: Arc<WorkspaceDir>,
-    spool_root: PathBuf,
+    spool_dir: PathBuf,
     child_env: BTreeMap<String, String>,
     sandbox_mode: SandboxMode,
     self_exe: Option<PathBuf>,
@@ -261,7 +274,7 @@ impl std::fmt::Debug for ProcessManager {
         f.debug_struct("ProcessManager")
             .field("group", &self.group)
             .field("workspace_root", &self.workspace_dir.canonical_root())
-            .field("spool_root", &self.spool_root)
+            .field("spool_dir", &self.spool_dir)
             .field("sandbox_mode", &self.sandbox_mode)
             .finish_non_exhaustive()
     }
@@ -270,58 +283,50 @@ impl std::fmt::Debug for ProcessManager {
 impl ProcessManager {
     /// Creates a [`ProcessManager`] bound to one mounted workspace directory.
     #[must_use]
-    pub fn new(
-        group: String,
-        workspace_dir: Arc<WorkspaceDir>,
-        spool_root: PathBuf,
-        child_env: BTreeMap<String, String>,
-        sandbox_mode: SandboxMode,
-        self_exe: Option<PathBuf>,
-        limits: WorkspaceLimits,
-    ) -> Self {
+    pub fn new(config: ProcessManagerConfig) -> Self {
         Self {
-            group,
-            workspace_dir,
-            spool_root,
-            child_env,
-            sandbox_mode,
-            self_exe,
-            limits,
+            group: config.group,
+            workspace_dir: config.workspace_dir,
+            spool_dir: config.spool_dir,
+            child_env: config.child_env,
+            sandbox_mode: config.sandbox_mode,
+            self_exe: config.self_exe,
+            limits: config.limits,
             next_seq: AtomicU64::new(0),
             procs: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Returns `(running_count, exited_count)` after sweeping expired exited entries.
+    /// Returns running and retained-exited counts after sweeping expired exited entries.
     #[must_use]
-    pub fn counts(&self) -> (usize, usize) {
+    pub fn counts(&self) -> ProcessCounts {
         self.gc_exited();
         let guard = self
             .procs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut running = 0_usize;
-        let mut exited = 0_usize;
+        let mut counts = ProcessCounts::default();
         for entry in guard.values() {
-            let (st, _, _, _, _) = entry.snapshot();
-            if st == ProcessState::Running {
-                running += 1;
+            if entry.snapshot().state == ProcessState::Running {
+                counts.running += 1;
             } else {
-                exited += 1;
+                counts.exited += 1;
             }
         }
-        (running, exited)
+        counts
     }
 
-    /// Lists all active and retained exited processes in this mount, sorted newest-first.
+    /// Lists active and retained exited processes in this mount, optionally filtered by `bot_id`,
+    /// sorted newest-first.
     #[must_use]
-    pub fn list_procs(&self) -> Vec<ProcessSummary> {
+    pub fn list_procs(&self, bot_filter: Option<&BotId>) -> Vec<ProcessSummary> {
         self.gc_exited();
         let entries: Vec<Arc<ProcessEntry>> = self
             .procs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
+            .filter(|entry| bot_filter.is_none_or(|want| entry.owner.bot_id() == Some(want)))
             .cloned()
             .collect();
         let mut list: Vec<(Instant, ProcessSummary)> = entries
@@ -332,18 +337,19 @@ impl ProcessManager {
         list.into_iter().map(|(_, summary)| summary).collect()
     }
 
-    /// Executes `req`, returning immediately on completion or handing off to background after
-    /// `yield_ms` (or immediately when `req.background == true`).
+    /// Executes `req` under unforgeable `owner`, returning immediately on completion or handing off
+    /// to background after `yield_ms` (or immediately when `req.background == true`).
     pub async fn exec(
         &self,
         req: ExecRequest,
+        owner: Actor,
         cancel: &CancelToken,
         progress_ctx: Option<&ExtensionCallContext>,
     ) -> Result<ExecResponse> {
-        let (entry, log_path) = self.spawn_managed_entry(&req).await?;
+        let (entry, spool_path) = self.spawn_managed_entry(&req, owner).await?;
 
         if req.background {
-            return Ok(self.build_running_exec_response(&entry, &log_path, "background"));
+            return Ok(self.build_running_exec_response(&entry, &spool_path, "background"));
         }
 
         let yield_dur = self.limits.resolve_yield_duration(req.yield_ms);
@@ -354,12 +360,144 @@ impl ProcessManager {
         match outcome {
             SyncWaitOutcome::Exited => {
                 self.gc_exited();
-                Ok(self.build_exited_exec_response(&entry, &log_path))
+                Ok(self.build_exited_exec_response(&entry, &spool_path))
             }
             SyncWaitOutcome::Yielded => {
                 entry.detached_background.store(true, Ordering::Release);
-                Ok(self.build_running_exec_response(&entry, &log_path, "yield_timeout"))
+                Ok(self.build_running_exec_response(&entry, &spool_path, "yield_timeout"))
             }
+        }
+    }
+
+    /// Handles `proc(id, input?, eof?, wait_ms?, kill?)` for a specific process ID.
+    pub async fn proc(&self, req: ProcRequest, cancel: &CancelToken) -> Result<ProcResponse> {
+        let Some(id) = req.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(WorkspaceError::InvalidArgument(
+                "missing 'id' for proc inspect/control".to_owned(),
+            ));
+        };
+        let entry = self
+            .procs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(id)
+            .cloned()
+            .ok_or_else(|| {
+                WorkspaceError::NotFound(format!(
+                    "process '{id}' not found in workspace '{}'",
+                    self.group
+                ))
+            })?;
+
+        if req.kill {
+            let _ = self.kill_entry(&entry).await;
+        } else {
+            let wrote_stdin = req.input.is_some() || req.eof;
+            let pre_write_bytes = entry.spool.total_bytes();
+            if let Some(ref input) = req.input {
+                write_entry_stdin(&entry, input.as_bytes()).await?;
+            }
+            if req.eof {
+                close_entry_stdin(&entry).await;
+            }
+            let wait_dur = self.limits.resolve_wait_duration(req.wait_ms);
+            if !wait_dur.is_zero() {
+                let min_bytes = wrote_stdin.then_some(pre_write_bytes);
+                wait_for_output_or_exit(&entry, wait_dur, min_bytes, cancel).await?;
+            }
+        }
+
+        let snap = entry.snapshot();
+        let slice = entry
+            .spool
+            .read_incremental(self.limits.effective_inline_output_bytes());
+        Ok(ProcResponse {
+            proc_id: entry.proc_id.clone(),
+            owner: entry.owner.clone(),
+            state: snap.state,
+            exit_code: snap.exit_code,
+            signal: snap.signal,
+            oom_killed: snap.oom_killed,
+            elapsed_ms: entry.elapsed_ms(),
+            silent_for_ms: entry.spool.silent_for_ms(),
+            output: slice.text,
+            skipped_bytes: slice.skipped_bytes,
+            has_more: slice.has_more,
+            dropped_bytes: slice.dropped_bytes,
+            stdin_open: entry.stdin_open.load(Ordering::Acquire),
+            spool_path: entry.spool.spool_path().map(|p| p.display().to_string()),
+        })
+    }
+
+    /// Terminates a single actively running process by `proc_id`, returning `true` only when it
+    /// was actively running and terminated by this call.
+    pub async fn kill_proc(&self, proc_id: &str) -> bool {
+        let entry = self
+            .procs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(proc_id)
+            .cloned();
+        let Some(entry) = entry else {
+            return false;
+        };
+        self.kill_entry(&entry).await
+    }
+
+    /// Terminates every currently running process owned by `bot_id`, returning terminated IDs.
+    pub async fn kill_by_bot(&self, bot_id: &BotId) -> Vec<String> {
+        let running: Vec<Arc<ProcessEntry>> = self
+            .procs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter(|e| {
+                e.snapshot().state == ProcessState::Running && e.owner.bot_id() == Some(bot_id)
+            })
+            .cloned()
+            .collect();
+
+        let mut killed = Vec::with_capacity(running.len());
+        for entry in running {
+            if self.kill_entry(&entry).await {
+                killed.push(entry.proc_id.clone());
+            }
+        }
+        killed
+    }
+
+    /// Gracefully kills every currently running process in this mount, returning terminated IDs.
+    pub async fn kill_all_running(&self) -> Vec<String> {
+        let running: Vec<Arc<ProcessEntry>> = self
+            .procs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter(|e| e.snapshot().state == ProcessState::Running)
+            .cloned()
+            .collect();
+
+        let mut killed = Vec::with_capacity(running.len());
+        for entry in running {
+            if self.kill_entry(&entry).await {
+                killed.push(entry.proc_id.clone());
+            }
+        }
+        killed
+    }
+
+    /// Terminates all active processes and removes private spool files owned by this mount.
+    pub async fn shutdown(&self) {
+        let _ = self.kill_all_running().await;
+        let drained: Vec<Arc<ProcessEntry>> = self
+            .procs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain()
+            .map(|(_, entry)| entry)
+            .collect();
+        for entry in drained {
+            cleanup_entry_files(&entry);
         }
     }
 
@@ -372,8 +510,8 @@ impl ProcessManager {
 
         self.gc_exited();
         if self.limits.max_concurrent_procs > 0 {
-            let (running, _) = self.counts();
-            if running >= self.limits.max_concurrent_procs {
+            let counts = self.counts();
+            if counts.running >= self.limits.max_concurrent_procs {
                 return Err(WorkspaceError::LimitExceeded(format!(
                     "workspace '{}' reached max_concurrent_procs ({})",
                     self.group, self.limits.max_concurrent_procs
@@ -392,14 +530,18 @@ impl ProcessManager {
         Ok((resolved_cwd, cwd_display))
     }
 
-    async fn spawn_managed_entry(&self, req: &ExecRequest) -> Result<(Arc<ProcessEntry>, PathBuf)> {
+    async fn spawn_managed_entry(
+        &self,
+        req: &ExecRequest,
+        owner: Actor,
+    ) -> Result<(Arc<ProcessEntry>, PathBuf)> {
         let (resolved_cwd, cwd_display) = self.validate_exec_request(req)?;
 
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let proc_id = format!("p{seq}");
-        let proc_spool_root = self.spool_root.join(&self.group).join(&proc_id);
+        let proc_spool_root = self.spool_dir.join(&self.group).join(&proc_id);
         let temp_dir = proc_spool_root.join("tmp");
-        let log_path = proc_spool_root.join("output.log");
+        let spool_path = proc_spool_root.join("output.log");
 
         let pipe_stdin = req.interactive || req.background;
         let spawned = spawn_child(&LaunchSpec {
@@ -416,12 +558,15 @@ impl ProcessManager {
         let spool = Arc::new(OutputSpool::new(SpoolConfig {
             ram_ring_bytes: self.limits.effective_ram_ring_bytes(),
             head_preview_bytes: self.limits.effective_inline_output_bytes() / 3,
-            spool_path: Some(log_path.clone()),
+            spool_path: Some(spool_path.clone()),
             max_spool_file_bytes: self.limits.max_spool_file_bytes,
         }));
 
-        let disk_writer = match DiskSpoolWriter::create(&log_path, self.limits.max_spool_file_bytes)
-            .await
+        let disk_writer = match DiskSpoolWriter::create(
+            &spool_path,
+            self.limits.max_spool_file_bytes,
+        )
+        .await
         {
             Ok(writer) => Some(Arc::new(tokio::sync::Mutex::new(writer))),
             Err(err) => {
@@ -437,9 +582,11 @@ impl ProcessManager {
             .map(|stderr| tokio::spawn(Arc::clone(&spool).drain_stream(stderr, disk_writer)));
 
         let (kill_tx, kill_rx) = oneshot::channel::<()>();
+        let owner_label = owner.label();
         let entry = Arc::new(ProcessEntry {
             proc_id: proc_id.clone(),
             group: self.group.clone(),
+            owner,
             pid,
             command_preview: truncate_command_preview(&req.cmd, 160),
             cwd_display,
@@ -448,7 +595,7 @@ impl ProcessManager {
             stdin: Arc::new(tokio::sync::Mutex::new(spawned.stdin)),
             stdin_open: Arc::new(AtomicBool::new(pipe_stdin)),
             detached_background: Arc::new(AtomicBool::new(req.background)),
-            state: Arc::new(Mutex::new(ProcessStateSnapshot {
+            state: Arc::new(Mutex::new(ProcessSnapshot {
                 state: ProcessState::Running,
                 exit_code: None,
                 signal: None,
@@ -478,31 +625,34 @@ impl ProcessManager {
                 max_lifetime: self.limits.max_proc_lifetime_secs.map(Duration::from_secs),
             },
         ));
-        info!(group = %self.group, proc_id = %proc_id, pid = ?pid, background = req.background, "workspace process spawned");
-        Ok((entry, log_path))
+        info!(
+            group = %self.group,
+            proc_id = %proc_id,
+            owner = %owner_label,
+            pid = ?pid,
+            background = req.background,
+            "workspace process spawned"
+        );
+        Ok((entry, spool_path))
     }
 
-    fn build_exited_exec_response(
-        &self,
-        entry: &ProcessEntry,
-        log_path: &std::path::Path,
-    ) -> ExecResponse {
-        let (_, exit_code, signal, oom_killed, _) = entry.snapshot();
+    fn build_exited_exec_response(&self, entry: &ProcessEntry, spool_path: &Path) -> ExecResponse {
+        let snap = entry.snapshot();
         let inline = entry
             .spool
             .snapshot_inline(self.limits.effective_inline_output_bytes());
         ExecResponse {
-            status: "exited".to_owned(),
+            state: snap.state,
             proc_id: None,
-            exit_code,
-            signal,
-            oom_killed,
+            exit_code: snap.exit_code,
+            signal: snap.signal,
+            oom_killed: snap.oom_killed,
             elapsed_ms: entry.elapsed_ms(),
             silent_for_ms: 0,
             output: inline.text,
             truncated_bytes: inline.truncated_bytes,
-            dropped_bytes: inline.dropped_spool_bytes,
-            log_path: (inline.truncated_bytes > 0).then(|| log_path.display().to_string()),
+            dropped_bytes: inline.dropped_bytes,
+            spool_path: (inline.truncated_bytes > 0).then(|| spool_path.display().to_string()),
             handoff_reason: None,
         }
     }
@@ -510,7 +660,7 @@ impl ProcessManager {
     fn build_running_exec_response(
         &self,
         entry: &ProcessEntry,
-        log_path: &std::path::Path,
+        spool_path: &Path,
         reason: &str,
     ) -> ExecResponse {
         let inline = entry
@@ -518,7 +668,7 @@ impl ProcessManager {
             .snapshot_inline(self.limits.effective_inline_output_bytes());
         entry.spool.mark_cursor_at_end();
         ExecResponse {
-            status: "running".to_owned(),
+            state: ProcessState::Running,
             proc_id: Some(entry.proc_id.clone()),
             exit_code: None,
             signal: None,
@@ -527,118 +677,9 @@ impl ProcessManager {
             silent_for_ms: entry.spool.silent_for_ms(),
             output: inline.text,
             truncated_bytes: inline.truncated_bytes,
-            dropped_bytes: inline.dropped_spool_bytes,
-            log_path: Some(log_path.display().to_string()),
+            dropped_bytes: inline.dropped_bytes,
+            spool_path: Some(spool_path.display().to_string()),
             handoff_reason: Some(reason.to_owned()),
-        }
-    }
-
-    /// Handles `proc(id, input?, eof?, wait_ms?, kill?)` for a specific process ID.
-    pub async fn inspect_or_control(
-        &self,
-        req: ProcRequest,
-        cancel: &CancelToken,
-    ) -> Result<ProcInspectResponse> {
-        let Some(id) = req.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
-            return Err(WorkspaceError::InvalidArgument(
-                "missing 'id' for proc inspect/control".to_owned(),
-            ));
-        };
-        let entry = self
-            .procs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(id)
-            .cloned()
-            .ok_or_else(|| {
-                WorkspaceError::NotFound(format!(
-                    "process '{id}' not found in workspace '{}'",
-                    self.group
-                ))
-            })?;
-
-        if req.kill {
-            self.kill_entry(&entry).await;
-        } else {
-            if let Some(ref input) = req.input {
-                write_entry_stdin(&entry, input.as_bytes()).await?;
-            }
-            if req.eof {
-                close_entry_stdin(&entry).await;
-            }
-            let wait_dur = self.limits.resolve_wait_duration(req.wait_ms);
-            if !wait_dur.is_zero() {
-                wait_for_output_or_exit(&entry, wait_dur, cancel).await?;
-            }
-        }
-
-        let (state, exit_code, signal, oom_killed, _) = entry.snapshot();
-        let slice = entry
-            .spool
-            .read_incremental(self.limits.effective_inline_output_bytes());
-        Ok(ProcInspectResponse {
-            proc_id: entry.proc_id.clone(),
-            state,
-            exit_code,
-            signal,
-            oom_killed,
-            elapsed_ms: entry.elapsed_ms(),
-            silent_for_ms: entry.spool.silent_for_ms(),
-            output: slice.text,
-            skipped_bytes: slice.skipped_bytes,
-            has_more: slice.has_more,
-            dropped_bytes: slice.dropped_spool_bytes,
-            stdin_open: entry.stdin_open.load(Ordering::Acquire),
-            log_path: entry.spool.spool_path().map(|p| p.display().to_string()),
-        })
-    }
-
-    /// Kills a single tracked process by `proc_id`, returning `true` if found.
-    pub async fn kill_proc(&self, proc_id: &str) -> bool {
-        let entry = self
-            .procs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(proc_id)
-            .cloned();
-        let Some(entry) = entry else {
-            return false;
-        };
-        self.kill_entry(&entry).await;
-        true
-    }
-
-    /// Gracefully kills every currently running process in this mount, returning killed IDs.
-    pub async fn kill_all_running(&self) -> Vec<String> {
-        let running: Vec<Arc<ProcessEntry>> = self
-            .procs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .filter(|e| e.snapshot().0 == ProcessState::Running)
-            .cloned()
-            .collect();
-
-        let mut killed = Vec::with_capacity(running.len());
-        for entry in running {
-            killed.push(entry.proc_id.clone());
-            self.kill_entry(&entry).await;
-        }
-        killed
-    }
-
-    /// Terminates all active processes and removes private spool files owned by this mount.
-    pub async fn shutdown(&self) {
-        let _ = self.kill_all_running().await;
-        let drained: Vec<Arc<ProcessEntry>> = self
-            .procs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .drain()
-            .map(|(_, entry)| entry)
-            .collect();
-        for entry in drained {
-            cleanup_entry_files(&entry);
         }
     }
 
@@ -657,14 +698,12 @@ impl ProcessManager {
             iv
         });
         if let Some(ref mut iv) = hb_interval {
-            // Consume immediate initial tick so first heartbeat fires after `hb_ms`.
             iv.tick().await;
         }
 
         loop {
-            // Register waiter BEFORE checking state so exit notifications can never be missed.
             let notified = entry.exit_notify.notified();
-            if entry.snapshot().0 != ProcessState::Running {
+            if entry.snapshot().state != ProcessState::Running {
                 return Ok(SyncWaitOutcome::Exited);
             }
             if tokio::time::Instant::now() >= deadline {
@@ -674,16 +713,16 @@ impl ProcessManager {
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => {
-                    self.kill_entry(entry).await;
+                    let _ = self.kill_entry(entry).await;
                     return Err(WorkspaceError::Cancelled);
                 }
                 () = notified => {
-                    if entry.snapshot().0 != ProcessState::Running {
+                    if entry.snapshot().state != ProcessState::Running {
                         return Ok(SyncWaitOutcome::Exited);
                     }
                 }
                 () = tokio::time::sleep_until(deadline) => {
-                    if entry.snapshot().0 != ProcessState::Running {
+                    if entry.snapshot().state != ProcessState::Running {
                         return Ok(SyncWaitOutcome::Exited);
                     }
                     return Ok(SyncWaitOutcome::Yielded);
@@ -708,13 +747,13 @@ impl ProcessManager {
         }
     }
 
-    async fn kill_entry(&self, entry: &Arc<ProcessEntry>) {
+    async fn kill_entry(&self, entry: &Arc<ProcessEntry>) -> bool {
         close_entry_stdin(entry).await;
         let notified = entry.exit_notify.notified();
-        if entry.snapshot().0 != ProcessState::Running {
-            return;
+        if entry.snapshot().state != ProcessState::Running {
+            return false;
         }
-        entry.trigger_kill();
+        let triggered = entry.trigger_kill();
         let wait_bound = Duration::from_millis(
             self.limits
                 .kill_grace_ms
@@ -722,6 +761,7 @@ impl ProcessManager {
                 .saturating_add(2_000),
         );
         let _ = tokio::time::timeout(wait_bound, notified).await;
+        triggered
     }
 
     fn gc_exited(&self) {
@@ -740,9 +780,11 @@ impl ProcessManager {
                 let expired: Vec<String> = guard
                     .iter()
                     .filter_map(|(id, e)| {
-                        let (st, _, _, _, fin) = e.snapshot();
-                        if st != ProcessState::Running
-                            && fin.is_some_and(|t| now.saturating_duration_since(t) > ttl_dur)
+                        let snap = e.snapshot();
+                        if snap.state != ProcessState::Running
+                            && snap
+                                .finished_at
+                                .is_some_and(|t| now.saturating_duration_since(t) > ttl_dur)
                         {
                             Some(id.clone())
                         } else {
@@ -761,9 +803,9 @@ impl ProcessManager {
                 let mut exited: Vec<(Instant, String)> = guard
                     .iter()
                     .filter_map(|(id, e)| {
-                        let (st, _, _, _, fin) = e.snapshot();
-                        (st != ProcessState::Running)
-                            .then_some((fin.unwrap_or(e.started_at), id.clone()))
+                        let snap = e.snapshot();
+                        (snap.state != ProcessState::Running)
+                            .then_some((snap.finished_at.unwrap_or(e.started_at), id.clone()))
                     })
                     .collect();
                 if exited.len() > max_keep {
@@ -826,11 +868,8 @@ async fn run_child_supervisor(
         }
     };
 
-    // Close stdin handle once main child exits.
     close_entry_stdin(&entry).await;
 
-    // Drain stdout/stderr up to `pipe_drain_grace` so legitimate trailing output is captured,
-    // while grandchildren inheriting pipe FDs can NEVER hang `exec` waiting for EOF.
     let pipes_finished = drain_pipe_tasks(stdout_task, stderr_task, cfg.pipe_drain_grace).await;
     if !pipes_finished || was_killed || !entry.detached_background.load(Ordering::Acquire) {
         cleanup_residual_tree(&mut child).await;
@@ -869,6 +908,7 @@ async fn run_child_supervisor(
     info!(
         group = %entry.group,
         proc_id = %entry.proc_id,
+        owner = %entry.owner,
         exit_code = ?diag.exit_code,
         signal = ?diag.signal,
         oom_killed = diag.oom_killed,
@@ -930,17 +970,24 @@ async fn close_entry_stdin(entry: &Arc<ProcessEntry>) {
 async fn wait_for_output_or_exit(
     entry: &Arc<ProcessEntry>,
     wait_dur: Duration,
+    min_bytes_after_write: Option<u64>,
     cancel: &CancelToken,
 ) -> Result<()> {
-    if entry.snapshot().0 != ProcessState::Running {
-        return Ok(());
-    }
     let output_notify = entry.spool.notifier();
     let deadline = tokio::time::Instant::now() + wait_dur;
+
+    // Register waiters BEFORE checking state/unread buffers so no notification can be missed.
     let out_fut = output_notify.notified();
     let exit_fut = entry.exit_notify.notified();
 
-    if entry.snapshot().0 != ProcessState::Running {
+    if entry.snapshot().state != ProcessState::Running {
+        return Ok(());
+    }
+    let already_ready = match min_bytes_after_write {
+        Some(before) => entry.spool.total_bytes() > before,
+        None => entry.spool.has_unread(),
+    };
+    if already_ready {
         return Ok(());
     }
 
@@ -955,9 +1002,9 @@ async fn wait_for_output_or_exit(
 
 fn cleanup_entry_files(entry: &ProcessEntry) {
     let _ = std::fs::remove_dir_all(&entry.temp_dir);
-    if let Some(log_path) = entry.spool.spool_path() {
-        let _ = std::fs::remove_file(log_path);
-        if let Some(parent) = log_path.parent() {
+    if let Some(spool_path) = entry.spool.spool_path() {
+        let _ = std::fs::remove_file(spool_path);
+        if let Some(parent) = spool_path.parent() {
             let _ = std::fs::remove_dir(parent);
         }
     }
