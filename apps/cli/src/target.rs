@@ -1,0 +1,116 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Resolves an active [`ConnectionTarget`] (`OMachineClient`, authoritative [`SourceId`], and
+//! optional machine profile identity) from either stateless ad-hoc overrides
+//! (`--endpoint` / `--token`) or the local [`MachineStore`] (`--machine` > `OMACHINE_MACHINE` >
+//! `active_machine`).
+
+use std::path::PathBuf;
+
+use gateway::{ClientConfig, OMachineClient};
+use proto::{MachineId, SourceId};
+
+use crate::env::{OMACHINE_SOURCE_ID, process_var};
+use crate::error::{CliError, Result};
+use crate::layout::ClientLayout;
+use crate::store::MachineStore;
+
+const DEFAULT_ADHOC_SOURCE_ID: &str = "cli";
+
+/// Global connection selection options parsed by top-level CLI flags and env vars.
+#[derive(Debug, Clone)]
+pub struct TargetOptions {
+    /// Local client home directory (`--cli-dir` / `OMACHINE_CLI_DIR`, default `~/.o-machine`).
+    pub cli_dir: PathBuf,
+    /// Optional explicit paired machine alias (`--machine` / `OMACHINE_MACHINE`).
+    pub machine: Option<String>,
+    /// Optional stateless ad-hoc server HTTP(S) endpoint (`--endpoint` / `OMACHINE_ENDPOINT`).
+    pub endpoint: Option<String>,
+    /// Optional stateless ad-hoc bearer token (`--token` / `OMACHINE_TOKEN`).
+    pub token: Option<String>,
+}
+
+/// Ready-to-use authenticated connection target for Data and Control Plane commands.
+#[derive(Debug, Clone)]
+pub struct ConnectionTarget {
+    /// Authenticated, endpoint-failover-capable [`OMachineClient`].
+    pub client: OMachineClient,
+    /// Authoritative [`SourceId`] bound to the active bearer token.
+    pub source_id: SourceId,
+    /// Human-readable display label (paired profile alias or active endpoint URL).
+    pub label: String,
+    /// Local profile alias when resolved from [`MachineStore`] (`None` in stateless ad-hoc mode).
+    pub machine_name: Option<String>,
+    /// Cryptographically pinned [`MachineId`] when loaded from [`MachineStore`].
+    pub machine_id: Option<MachineId>,
+}
+
+impl ConnectionTarget {
+    /// Resolves a [`ConnectionTarget`] from global [`TargetOptions`].
+    ///
+    /// Precedence:
+    /// 1. Stateless ad-hoc mode when either `--endpoint` or `--token` is provided (requires both).
+    /// 2. Paired profile from [`MachineStore`] (`--machine` > `OMACHINE_MACHINE` > `active_machine`).
+    pub fn resolve(opts: &TargetOptions) -> Result<Self> {
+        let endpoint = normalize_opt(opts.endpoint.as_deref());
+        let token = normalize_opt(opts.token.as_deref());
+
+        match (endpoint, token) {
+            (Some(ep), Some(tok)) => {
+                let raw_source = process_var(OMACHINE_SOURCE_ID)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| DEFAULT_ADHOC_SOURCE_ID.to_owned());
+                let source_id = SourceId::new(raw_source)?;
+                let cfg = ClientConfig::new(ep, tok);
+                let client = OMachineClient::new(cfg)?;
+                let label = client.active_endpoint();
+                Ok(Self {
+                    client,
+                    source_id,
+                    label,
+                    machine_name: None,
+                    machine_id: None,
+                })
+            }
+            (Some(_), None) => Err(CliError::InvalidArgument(
+                "--endpoint / OMACHINE_ENDPOINT also requires --token / OMACHINE_TOKEN".to_owned(),
+            )),
+            (None, Some(_)) => Err(CliError::InvalidArgument(
+                "--token / OMACHINE_TOKEN also requires --endpoint / OMACHINE_ENDPOINT".to_owned(),
+            )),
+            (None, None) => {
+                let store = MachineStore::from_layout(&ClientLayout::new(&opts.cli_dir));
+                let loaded = store.load_machine(normalize_opt(opts.machine.as_deref()))?;
+                let mut cfg = ClientConfig::with_endpoints(
+                    loaded.profile.endpoints.clone(),
+                    loaded.token.as_str(),
+                );
+                cfg.expected_machine_id = Some(loaded.profile.machine_id.clone());
+                let client = OMachineClient::new(cfg)?;
+                let label = loaded.profile.display_name.as_deref().map_or_else(
+                    || loaded.name.clone(),
+                    |dn| format!("{} ({dn})", loaded.name),
+                );
+                Ok(Self {
+                    client,
+                    source_id: loaded.profile.source_id,
+                    label,
+                    machine_name: Some(loaded.name),
+                    machine_id: Some(loaded.profile.machine_id),
+                })
+            }
+        }
+    }
+
+    /// Returns the local [`MachineStore`] for `opts.cli_dir`.
+    #[must_use]
+    pub fn store_for(opts: &TargetOptions) -> MachineStore {
+        MachineStore::from_layout(&ClientLayout::new(&opts.cli_dir))
+    }
+}
+
+fn normalize_opt(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|s| !s.is_empty())
+}

@@ -1,0 +1,45 @@
+[package]
+name = "o-machine-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Cross-platform terminal client and operator console for O-Machine (multi-machine pairing, streaming REPL, ask, and Control Plane CLI)"
+
+[lib]
+name = "o_machine_cli"
+path = "src/lib.rs"
+test = false
+
+[[bin]]
+name = "o-machine"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+proto.workspace = true
+kernel.workspace = true
+host.workspace = true
+gateway = { workspace = true, default-features = false, features = ["client"] }
+
+bytes.workspace = true
+clap.workspace = true
+indicatif.workspace = true
+rand.workspace = true
+rustyline.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "signal", "io-std", "io-util", "fs"] }
+toml.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+o-machine-server = { path = "../server" }
+storage.workspace = true
+
+[lints]
+workspace = true

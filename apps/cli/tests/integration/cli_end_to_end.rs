@@ -1,0 +1,390 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Full closed-loop end-to-end integration test: boots a real in-process `o-machine-server`
+//! (`ServerDaemon`) with a deterministic scripted `Oracle`, then exercises `o-machine` CLI
+//! pairing (`pair join`), Control Plane operations (`status`, `model`, `config`, `slot`,
+//! `identity`, `pair create/list/revoke`, `token`, `bot`, `events`, `usage`), multimodal
+//! `ask --attach`, and `blob head/download/sweep`.
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use clap::Parser as _;
+use host::theme::ColorMode;
+use kernel::CancelToken;
+use kernel::oracle::{FinishReason, InferDelta, InferOutcome, InferRequest, ModelSpec, Oracle};
+use kernel::store::BlobStore;
+use kernel::telemetry::Usage;
+use o_machine_cli::cli::ask::execute_ask;
+use o_machine_cli::cli::pair::execute_pair_join;
+use o_machine_cli::cli::{Cli, dispatch};
+use o_machine_cli::{ClientLayout, ConnectionTarget, MachineStore, TargetOptions};
+use o_machine_server::{BootstrapPairingPolicy, DaemonConfig, DaemonStartOptions, ServerDaemon};
+use proto::capability::CapabilityCall;
+use proto::event::{AssistantTurn, EventKind, Part, Priority};
+use serde_json::json;
+
+use crate::TestResult;
+
+static COUNTER: AtomicU64 = AtomicU64::new(1);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Result<Self, std::io::Error> {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "o-machine-cli-e2e-{label}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Deterministic scripted Oracle that inspects incoming User parts (including uploaded `Part::Blob`)
+/// and replies explicitly via Foreground's `send` builtin on step 1, then finishes cleanly on step 2.
+struct ScriptedCliOracle;
+
+#[async_trait]
+impl Oracle for ScriptedCliOracle {
+    fn model(&self, id: &str) -> Option<ModelSpec> {
+        Some(ModelSpec::fallback(id))
+    }
+
+    fn models(&self) -> Vec<ModelSpec> {
+        vec![ModelSpec::fallback("default"), ModelSpec::fallback("fast")]
+    }
+
+    async fn infer(
+        &self,
+        req: InferRequest<'_>,
+        _blobs: &dyn BlobStore,
+        _cancel: &CancelToken,
+        on_delta: &(dyn for<'d> Fn(InferDelta<'d>) + Send + Sync),
+    ) -> kernel::Result<InferOutcome> {
+        let already_sent = req
+            .context
+            .items
+            .last()
+            .is_some_and(|item| matches!(item, EventKind::CapabilityResult { .. }));
+
+        if already_sent {
+            return Ok(InferOutcome {
+                turn: AssistantTurn {
+                    parts: Vec::new(),
+                    reasoning: Vec::new(),
+                    calls: Vec::new(),
+                },
+                usage: fake_usage(req.model),
+                finish_reason: FinishReason::Stop,
+            });
+        }
+
+        let (target_source, blob_count, prompt_text) = extract_latest_user_info(&req.context.items);
+        on_delta(InferDelta::Reasoning("Preparing concise reply...\n"));
+
+        let reply = format!("Echo({blob_count} attachment): {prompt_text}");
+        Ok(InferOutcome {
+            turn: AssistantTurn {
+                parts: Vec::new(),
+                reasoning: Vec::new(),
+                calls: vec![CapabilityCall {
+                    call_id: "call_send_1".to_owned(),
+                    name: "send".to_owned(),
+                    args: json!({
+                        "target": target_source,
+                        "parts": [{ "type": "text", "text": reply }],
+                    }),
+                }],
+            },
+            usage: fake_usage(req.model),
+            finish_reason: FinishReason::ToolCalls,
+        })
+    }
+}
+
+fn extract_latest_user_info(items: &[EventKind]) -> (String, usize, String) {
+    for item in items.iter().rev() {
+        if let EventKind::User { parts } = item {
+            let mut target = "admin:bootstrap".to_owned();
+            let mut blobs = 0_usize;
+            let mut texts = Vec::new();
+            for part in parts {
+                match part {
+                    Part::Blob { .. } => blobs += 1,
+                    Part::Text { text } => {
+                        let trimmed = text.trim();
+                        if trimmed.starts_with("<runtime_snapshot>") {
+                            continue;
+                        }
+                        if let Some(rest) = trimmed
+                            .strip_prefix("[source:")
+                            .or_else(|| trimmed.strip_prefix("[from:"))
+                        {
+                            if let Some((header, body)) = rest.split_once(']') {
+                                if let Some(id_token) = header
+                                    .split_whitespace()
+                                    .find(|tok| tok.contains(':'))
+                                    .map(|tok| {
+                                        tok.trim_matches(|c| c == '(' || c == ')' || c == ',')
+                                    })
+                                {
+                                    id_token.clone_into(&mut target);
+                                }
+                                let body = body.trim();
+                                if !body.is_empty() {
+                                    texts.push(body);
+                                }
+                            }
+                        } else if !trimmed.is_empty() {
+                            texts.push(trimmed);
+                        }
+                    }
+                    Part::Data { .. } => {}
+                }
+            }
+            if !texts.is_empty() || blobs > 0 {
+                return (target, blobs, texts.join(" "));
+            }
+        }
+    }
+    ("admin:bootstrap".to_owned(), 0, String::new())
+}
+
+fn fake_usage(model: &str) -> Usage {
+    Usage {
+        model: model.to_owned(),
+        vendor: "scripted".to_owned(),
+        input_tokens: 42,
+        cached_read_tokens: 0,
+        cached_write_tokens: 0,
+        output_tokens: 12,
+        reasoning_tokens: 6,
+        cost_usd: Some(0.0002),
+        ttft_ms: Some(5),
+        latency_ms: 15,
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn cli_closed_loop_pairing_ask_blob_and_control_plane_against_live_server() -> TestResult {
+    let server_dir = TempDir::new("server")?;
+    let cli_dir = TempDir::new("cli")?;
+    let sample_file = cli_dir.0.join("notes.txt");
+    let sample_bytes = b"O-Machine multimodal attachment test payload!\n";
+    fs::write(&sample_file, sample_bytes)?;
+
+    let mut srv_cfg = DaemonConfig::default();
+    "127.0.0.1:0".clone_into(&mut srv_cfg.server.bind);
+    let daemon = ServerDaemon::start(DaemonStartOptions {
+        data_dir: server_dir.0.clone(),
+        config: srv_cfg,
+        bootstrap_pairing: BootstrapPairingPolicy::AutoIfNoTokens,
+        oracle_override: Some(Arc::new(ScriptedCliOracle)),
+    })
+    .await?;
+
+    let bootstrap = daemon
+        .bootstrap_pairing()
+        .ok_or("expected bootstrap pairing ticket")?
+        .clone();
+
+    let target_opts = TargetOptions {
+        cli_dir: cli_dir.0.clone(),
+        machine: None,
+        endpoint: None,
+        token: None,
+    };
+
+    // 1. Pair CLI via `pair join` -> verifies MachineId and saves 0600 token.
+    let (alias, profile) = execute_pair_join(
+        &target_opts,
+        &bootstrap.uri,
+        Some("local"),
+        Some("CLI Integration Test".to_owned()),
+    )
+    .await?;
+    assert_eq!(alias, "local");
+    assert_eq!(profile.machine_id, *daemon.machine_id());
+    assert!(profile.allow_data && profile.allow_control);
+
+    let cli_dir_str = cli_dir.0.to_string_lossy().to_string();
+
+    // 2. Drive Control Plane commands through full CLI dispatch (`status`, `model`, `config`, `slot`, `identity`).
+    for argv in [
+        vec!["o-machine", "--cli-dir", &cli_dir_str, "status", "--json"],
+        vec!["o-machine", "--cli-dir", &cli_dir_str, "model", "list"],
+        vec!["o-machine", "--cli-dir", &cli_dir_str, "config", "show"],
+        vec![
+            "o-machine",
+            "--cli-dir",
+            &cli_dir_str,
+            "config",
+            "patch",
+            "--bot-model",
+            "fast",
+        ],
+        vec![
+            "o-machine",
+            "--cli-dir",
+            &cli_dir_str,
+            "slot",
+            "set",
+            "persona",
+            "Be crisp.",
+        ],
+        vec!["o-machine", "--cli-dir", &cli_dir_str, "slot", "list"],
+        vec![
+            "o-machine",
+            "--cli-dir",
+            &cli_dir_str,
+            "slot",
+            "delete",
+            "persona",
+        ],
+        vec!["o-machine", "--cli-dir", &cli_dir_str, "identity", "show"],
+        vec![
+            "o-machine",
+            "--cli-dir",
+            &cli_dir_str,
+            "identity",
+            "update",
+            "--name",
+            "Eric's Local Core",
+            "--handle",
+            "eric.local",
+        ],
+        vec!["o-machine", "--cli-dir", &cli_dir_str, "token", "list"],
+        vec!["o-machine", "--cli-dir", &cli_dir_str, "bot", "list"],
+        vec!["o-machine", "--cli-dir", &cli_dir_str, "config", "env"],
+        vec!["o-machine", "--cli-dir", &cli_dir_str, "machine", "list"],
+    ] {
+        let parsed = Cli::try_parse_from(argv)?;
+        dispatch(parsed).await?;
+    }
+
+    // Verify local cached metadata synced after `identity update`.
+    let store = MachineStore::from_layout(&ClientLayout::new(&cli_dir.0));
+    let updated_local = store.load_machine(Some("local"))?;
+    assert_eq!(
+        updated_local.profile.display_name.as_deref(),
+        Some("Eric's Local Core")
+    );
+    assert_eq!(updated_local.profile.handle.as_deref(), Some("eric.local"));
+
+    // 3. Mint Device-B pairing ticket via `pair create`, verify `pair list`, then `pair revoke`.
+    let target = ConnectionTarget::resolve(&target_opts)?;
+    let created = target
+        .client
+        .create_pairing_ticket(&gateway::CreatePairingRequest::data_only(
+            proto::SourceId::new("phone:eric")?,
+        ))
+        .await?;
+    assert_eq!(target.client.list_pairing_tickets().await?.len(), 1);
+    dispatch(Cli::try_parse_from([
+        "o-machine",
+        "--cli-dir",
+        &cli_dir_str,
+        "pair",
+        "revoke",
+        &created.summary.ticket_id,
+    ])?)
+    .await?;
+    assert!(target.client.list_pairing_tickets().await?.is_empty());
+
+    // 4. Execute multimodal `ask` with real local `--attach` file -> receives explicit Foreground reply.
+    let ask_outcome = execute_ask(
+        &target,
+        Some("Inspect attached note"),
+        std::slice::from_ref(&sample_file),
+        Priority::High,
+        Duration::from_secs(10),
+        false,
+        ColorMode::Plain,
+    )
+    .await?;
+    assert!(ask_outcome.ack_event_id > 0);
+    assert_eq!(
+        ask_outcome.text,
+        "Echo(1 attachment): Inspect attached note"
+    );
+
+    // 5. Inspect channel events, locate uploaded BlobId, verify `blob head` and `blob download` byte-for-byte.
+    let channel_timeline = format!("channel:{}", target.source_id);
+    let events = target
+        .client
+        .list_events(&channel_timeline, 0, Some(20))
+        .await?;
+    assert!(events.len() >= 2);
+    let uploaded_blob_id = events
+        .iter()
+        .find_map(|ev| match &ev.kind {
+            EventKind::User { parts } => parts.iter().find_map(|p| match p {
+                Part::Blob { id, .. } => Some(id.clone()),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .ok_or("expected uploaded Part::Blob on channel timeline")?;
+
+    let download_out = cli_dir.0.join("downloaded.txt");
+    let download_out_str = download_out.to_string_lossy().to_string();
+    let blob_id_str = uploaded_blob_id.to_string();
+    for argv in [
+        vec![
+            "o-machine",
+            "--cli-dir",
+            &cli_dir_str,
+            "blob",
+            "head",
+            &blob_id_str,
+        ],
+        vec![
+            "o-machine",
+            "--cli-dir",
+            &cli_dir_str,
+            "blob",
+            "download",
+            &blob_id_str,
+            "--out",
+            &download_out_str,
+        ],
+        vec!["o-machine", "--cli-dir", &cli_dir_str, "blob", "sweep"],
+        vec![
+            "o-machine",
+            "--cli-dir",
+            &cli_dir_str,
+            "events",
+            "--timeline",
+            "channel",
+        ],
+        vec!["o-machine", "--cli-dir", &cli_dir_str, "usage"],
+        vec!["o-machine", "--cli-dir", &cli_dir_str, "usage", "--list"],
+    ] {
+        dispatch(Cli::try_parse_from(argv)?).await?;
+    }
+    assert_eq!(fs::read(&download_out)?, sample_bytes);
+
+    // 6. Verify usage recorded our scripted inference calls cleanly.
+    let usage = target.client.usage_summary(None, None, None).await?;
+    assert!(usage.calls >= 2);
+    assert!(usage.input_tokens >= 84);
+
+    daemon.shutdown().await?;
+    Ok(())
+}

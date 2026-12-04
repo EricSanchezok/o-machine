@@ -1,0 +1,191 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Modular CLI frontend for `o-machine`: multi-machine pairing, streaming terminal REPL (`chat`),
+//! scriptable `ask`, and complete Control Plane console.
+
+pub mod ask;
+pub mod attach;
+pub mod blob;
+pub mod bot;
+pub mod chat;
+pub mod config;
+pub mod events;
+pub mod identity;
+pub mod machine;
+pub mod model;
+pub mod pair;
+pub mod slot;
+pub mod status;
+pub mod token;
+pub mod ui;
+pub mod usage;
+
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand};
+
+use crate::cli::ask::{AskArgs, run_ask};
+use crate::cli::blob::{BlobCommand, run_blob};
+use crate::cli::bot::{BotCommand, run_bot};
+use crate::cli::chat::{ChatArgs, run_chat};
+use crate::cli::config::{ConfigCommand, run_config};
+use crate::cli::events::{EventsArgs, run_events};
+use crate::cli::identity::{IdentityCommand, run_identity};
+use crate::cli::machine::{MachineCommand, run_machine};
+use crate::cli::model::{ModelCommand, run_model};
+use crate::cli::pair::{PairCommand, run_pair};
+use crate::cli::slot::{SlotCommand, run_slot};
+use crate::cli::status::run_status;
+use crate::cli::token::{TokenCommand, run_token};
+use crate::cli::usage::{UsageArgs, run_usage};
+use crate::env::{
+    OMACHINE_CLI_DIR, OMACHINE_ENDPOINT, OMACHINE_MACHINE, OMACHINE_TOKEN, default_cli_dir,
+};
+use crate::error::Result;
+use crate::target::TargetOptions;
+
+/// Top-level `o-machine` terminal client parser.
+#[derive(Debug, Parser)]
+#[command(
+    name = "o-machine",
+    version,
+    about = "Cross-platform terminal client and operator console for O-Machine"
+)]
+pub struct Cli {
+    /// Local client home directory storing `machines.toml`, `0600 tokens/`, and `history.txt`.
+    #[arg(
+        long,
+        global = true,
+        env = OMACHINE_CLI_DIR,
+        default_value_os_t = default_cli_dir()
+    )]
+    pub cli_dir: PathBuf,
+    /// Target a specific paired machine profile alias from `machines.toml`.
+    #[arg(short = 'm', long, global = true, env = OMACHINE_MACHINE)]
+    pub machine: Option<String>,
+    /// Stateless ad-hoc server HTTP(S) endpoint URL (requires `--token` / `OMACHINE_TOKEN`).
+    #[arg(long, global = true, env = OMACHINE_ENDPOINT)]
+    pub endpoint: Option<String>,
+    /// Stateless ad-hoc bearer token (requires `--endpoint` / `OMACHINE_ENDPOINT`).
+    #[arg(long, global = true, env = OMACHINE_TOKEN, hide_env_values = true)]
+    pub token: Option<String>,
+    /// Emit machine-readable JSON output for scripting and automation.
+    #[arg(long, global = true)]
+    pub json: bool,
+    /// Subcommand to execute.
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+impl Cli {
+    /// Builds [`TargetOptions`] from top-level connection selector flags.
+    #[must_use]
+    pub fn target_options(&self) -> TargetOptions {
+        TargetOptions {
+            cli_dir: self.cli_dir.clone(),
+            machine: self.machine.clone(),
+            endpoint: self.endpoint.clone(),
+            token: self.token.clone(),
+        }
+    }
+}
+
+/// Top-level subcommands grouped symmetrically by operational domain.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Open an interactive full-duplex streaming chat session with Foreground.
+    Chat(ChatArgs),
+    /// Send a one-shot prompt (supports piped `stdin`, `--attach`, and `--json`).
+    Ask(AskArgs),
+    /// Show live server status, sessions, bots, capabilities, and inference metrics.
+    Status,
+    /// Pair with an O-Machine server or manage single-use pairing tickets (`join`, `create`, `list`, `revoke`).
+    Pair {
+        /// Pairing action to execute.
+        #[command(subcommand)]
+        command: PairCommand,
+    },
+    /// Manage locally paired O-Machine profiles (`list`, `use`, `remove`).
+    #[command(visible_alias = "machines")]
+    Machine {
+        /// Machine profile action to execute.
+        #[command(subcommand)]
+        command: MachineCommand,
+    },
+    /// Inspect and control specialist Bots (`list`, `inspect`, `stop`, `close`).
+    Bot {
+        /// Bot action to execute.
+        #[command(subcommand)]
+        command: BotCommand,
+    },
+    /// Manage live `Zone 0C` static prompt slots (`list`, `set`, `delete`).
+    Slot {
+        /// Slot action to execute.
+        #[command(subcommand)]
+        command: SlotCommand,
+    },
+    /// Inspect configured models on the connected server (`list`).
+    Model {
+        /// Model action to execute.
+        #[command(subcommand)]
+        command: ModelCommand,
+    },
+    /// Inspect or hot-patch live runtime configuration, or show local CLI env vars (`show`, `patch`, `env`).
+    Config {
+        /// Config action to execute.
+        #[command(subcommand)]
+        command: ConfigCommand,
+    },
+    /// Verify or update the connected server's signed cryptographic identity (`show`, `update`).
+    Identity {
+        /// Identity action to execute.
+        #[command(subcommand)]
+        command: IdentityCommand,
+    },
+    /// Audit or revoke active server bearer tokens (`list`, `revoke`).
+    Token {
+        /// Token action to execute.
+        #[command(subcommand)]
+        command: TokenCommand,
+    },
+    /// Query token consumption and estimated USD usage (`--list` for per-call records).
+    Usage(UsageArgs),
+    /// Inspect immutable timeline events (`foreground`, `channel`, or `bot:<id>`).
+    Events(EventsArgs),
+    /// Inspect, download, or sweep binary blobs (`head`, `download`, `sweep`).
+    Blob {
+        /// Blob action to execute.
+        #[command(subcommand)]
+        command: BlobCommand,
+    },
+}
+
+/// Parses process arguments and executes the selected CLI subcommand.
+pub async fn run() -> Result<()> {
+    let cli = Cli::parse();
+    dispatch(cli).await
+}
+
+/// Dispatches a parsed [`Cli`] command tree (shared by [`run`] and integration tests).
+pub async fn dispatch(cli: Cli) -> Result<()> {
+    let target_opts = cli.target_options();
+    let json_out = cli.json;
+    match cli.command {
+        Command::Chat(args) => run_chat(&target_opts, &args).await,
+        Command::Ask(args) => run_ask(&target_opts, &args, json_out).await,
+        Command::Status => run_status(&target_opts, json_out).await,
+        Command::Pair { command } => run_pair(&target_opts, command, json_out).await,
+        Command::Machine { command } => run_machine(&target_opts, command, json_out),
+        Command::Bot { command } => run_bot(&target_opts, command, json_out).await,
+        Command::Slot { command } => run_slot(&target_opts, command, json_out).await,
+        Command::Model { command } => run_model(&target_opts, command, json_out).await,
+        Command::Config { command } => run_config(&target_opts, command, json_out).await,
+        Command::Identity { command } => run_identity(&target_opts, command, json_out).await,
+        Command::Token { command } => run_token(&target_opts, command, json_out).await,
+        Command::Usage(args) => run_usage(&target_opts, &args, json_out).await,
+        Command::Events(args) => run_events(&target_opts, &args, json_out).await,
+        Command::Blob { command } => run_blob(&target_opts, command, json_out).await,
+    }
+}

@@ -1,0 +1,242 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+use std::path::Path;
+
+use clap::{CommandFactory as _, Parser as _};
+use o_machine_cli::cli::attach::infer_mime_type;
+use o_machine_cli::cli::blob::BlobCommand;
+use o_machine_cli::cli::bot::{BotCommand, BotStatusFilter};
+use o_machine_cli::cli::config::ConfigCommand;
+use o_machine_cli::cli::identity::IdentityCommand;
+use o_machine_cli::cli::machine::MachineCommand;
+use o_machine_cli::cli::model::ModelCommand;
+use o_machine_cli::cli::pair::{PairCommand, PlanePreset};
+use o_machine_cli::cli::slot::SlotCommand;
+use o_machine_cli::cli::token::TokenCommand;
+use o_machine_cli::cli::{Cli, Command};
+use o_machine_cli::{EnvVarStatus, OMACHINE_CLI_DIR, OMACHINE_TOKEN, env_status_snapshot_from};
+
+use crate::TestResult;
+
+#[test]
+fn env_registry_redacts_omachine_token_and_mime_detector_maps_common_types() {
+    let snap = env_status_snapshot_from(|k| match k {
+        OMACHINE_CLI_DIR => Some("/tmp/my-cli".to_owned()),
+        OMACHINE_TOKEN => Some("om_tok_top_secret".to_owned()),
+        _ => None,
+    });
+    let token_entry = snap.iter().find(|(spec, _)| spec.name == OMACHINE_TOKEN);
+    assert!(matches!(token_entry, Some((_, EnvVarStatus::SetRedacted))));
+
+    let dir_entry = snap.iter().find(|(spec, _)| spec.name == OMACHINE_CLI_DIR);
+    assert!(matches!(
+        dir_entry,
+        Some((_, EnvVarStatus::Set(v))) if v == "/tmp/my-cli"
+    ));
+
+    assert_eq!(infer_mime_type(Path::new("photo.PNG")), "image/png");
+    assert_eq!(infer_mime_type(Path::new("report.pdf")), "application/pdf");
+    assert_eq!(infer_mime_type(Path::new("main.rs")), "text/plain");
+    assert_eq!(
+        infer_mime_type(Path::new("data.bin")),
+        "application/octet-stream"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cli_parser_covers_all_symmetrical_subcommands_and_rejects_conflicts() -> TestResult {
+    // Verify zero global/local flag collisions across the entire clap command tree.
+    Cli::command().debug_assert();
+
+    let cli = Cli::try_parse_from(["o-machine", "--json", "status"])?;
+    assert!(cli.json);
+    assert!(matches!(cli.command, Command::Status));
+
+    let cli = Cli::try_parse_from([
+        "o-machine",
+        "pair",
+        "join",
+        "om://p/test",
+        "--name",
+        "local",
+        "--label",
+        "MacBook",
+    ])?;
+    assert!(matches!(
+        cli.command,
+        Command::Pair {
+            command: PairCommand::Join(ref a)
+        } if a.uri == "om://p/test" && a.name.as_deref() == Some("local")
+    ));
+
+    let cli = Cli::try_parse_from([
+        "o-machine",
+        "pair",
+        "create",
+        "--source",
+        "node:studio",
+        "--planes",
+        "capability",
+        "--ttl-secs",
+        "600",
+    ])?;
+    assert!(matches!(
+        cli.command,
+        Command::Pair {
+            command: PairCommand::Create(ref a)
+        } if a.planes == PlanePreset::Capability && a.ttl_secs == Some(600)
+    ));
+
+    // Singular `machine` and alias `machines` both parse cleanly.
+    let cli = Cli::try_parse_from(["o-machine", "machines", "use", "local"])?;
+    assert!(matches!(
+        cli.command,
+        Command::Machine {
+            command: MachineCommand::Use(ref a)
+        } if a.name == "local"
+    ));
+
+    let cli = Cli::try_parse_from([
+        "o-machine",
+        "bot",
+        "list",
+        "--status",
+        "running",
+        "--limit",
+        "10",
+    ])?;
+    assert!(matches!(
+        cli.command,
+        Command::Bot {
+            command: BotCommand::List(ref a)
+        } if a.status == Some(BotStatusFilter::Running) && a.limit == 10
+    ));
+
+    let cli = Cli::try_parse_from(["o-machine", "slot", "set", "persona", "Be direct."])?;
+    assert!(matches!(
+        cli.command,
+        Command::Slot {
+            command: SlotCommand::Set(ref a)
+        } if a.slot_id == "persona" && a.content.as_deref() == Some("Be direct.")
+    ));
+    assert!(
+        Cli::try_parse_from([
+            "o-machine",
+            "slot",
+            "set",
+            "persona",
+            "inline",
+            "--file",
+            "p.txt",
+        ])
+        .is_err()
+    );
+
+    let cli = Cli::try_parse_from(["o-machine", "model", "list"])?;
+    assert!(matches!(
+        cli.command,
+        Command::Model {
+            command: ModelCommand::List
+        }
+    ));
+
+    let cli = Cli::try_parse_from([
+        "o-machine",
+        "config",
+        "patch",
+        "--default-model",
+        "smart",
+        "--clear-bot-model",
+    ])?;
+    assert!(matches!(
+        cli.command,
+        Command::Config {
+            command: ConfigCommand::Patch(ref a)
+        } if a.default_model.as_deref() == Some("smart") && a.clear_bot_model
+    ));
+    assert!(
+        Cli::try_parse_from([
+            "o-machine",
+            "config",
+            "patch",
+            "--bot-model",
+            "fast",
+            "--clear-bot-model",
+        ])
+        .is_err()
+    );
+
+    let cli = Cli::try_parse_from(["o-machine", "config", "show"])?;
+    assert!(matches!(
+        cli.command,
+        Command::Config {
+            command: ConfigCommand::Show
+        }
+    ));
+
+    let cli = Cli::try_parse_from(["o-machine", "identity", "update", "--name", "Studio"])?;
+    assert!(matches!(
+        cli.command,
+        Command::Identity {
+            command: IdentityCommand::Update(ref a)
+        } if a.name.as_deref() == Some("Studio")
+    ));
+    assert!(
+        Cli::try_parse_from([
+            "o-machine",
+            "identity",
+            "update",
+            "--name",
+            "Studio",
+            "--clear-name",
+        ])
+        .is_err()
+    );
+
+    let cli = Cli::try_parse_from(["o-machine", "token", "revoke", "tok_123"])?;
+    assert!(matches!(
+        cli.command,
+        Command::Token {
+            command: TokenCommand::Revoke(ref a)
+        } if a.id == "tok_123"
+    ));
+
+    let cli = Cli::try_parse_from([
+        "o-machine",
+        "blob",
+        "download",
+        "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "--out",
+        "/tmp/out.bin",
+    ])?;
+    assert!(matches!(
+        cli.command,
+        Command::Blob {
+            command: BlobCommand::Download(_)
+        }
+    ));
+
+    let cli = Cli::try_parse_from([
+        "o-machine",
+        "ask",
+        "Summarize this",
+        "--attach",
+        "a.png",
+        "--urgent",
+        "--show-thinking",
+    ])?;
+    assert!(matches!(
+        cli.command,
+        Command::Ask(ref a) if a.urgent && a.show_thinking && a.attachments.len() == 1
+    ));
+
+    let cli = Cli::try_parse_from(["o-machine", "chat", "--history", "0", "--hide-thinking"])?;
+    assert!(matches!(
+        cli.command,
+        Command::Chat(ref a) if a.history == 0 && a.hide_thinking
+    ));
+    Ok(())
+}

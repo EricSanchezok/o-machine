@@ -1,0 +1,159 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Live runtime configuration & client environment registry subcommands:
+//! `o-machine config { show | patch | env }` (verb-symmetrical with `o-machine-server config`).
+
+use clap::{Args, Subcommand};
+use host::theme::{render_env_table, render_header, success_badge};
+use kernel::runtime::{ModelOverridePatch, RuntimeConfigPatch};
+use serde_json::json;
+
+use crate::cli::ui::{print_json, print_runtime_config_card};
+use crate::env::{EnvVarStatus, detect_color_mode, env_status_snapshot};
+use crate::error::{CliError, Result};
+use crate::target::{ConnectionTarget, TargetOptions};
+
+/// Subcommands under `o-machine config`.
+#[derive(Debug, Subcommand)]
+pub enum ConfigCommand {
+    /// Show the connected server's live hot-reloadable runtime configuration.
+    Show,
+    /// Patch live runtime model routing or guardrails without restarting the server.
+    Patch(ConfigPatchArgs),
+    /// Print the authoritative local `o-machine` CLI environment variables registry.
+    Env,
+}
+
+/// CLI arguments for `o-machine config patch`.
+#[derive(Debug, Args)]
+pub struct ConfigPatchArgs {
+    /// Replace primary Foreground model route/ID (`default_model`).
+    #[arg(long)]
+    pub default_model: Option<String>,
+    /// Set dedicated specialist Bot model route/ID (`bot_model`).
+    #[arg(long, conflicts_with = "clear_bot_model")]
+    pub bot_model: Option<String>,
+    /// Clear `bot_model` override so Bots inherit `default_model`.
+    #[arg(long, conflicts_with = "bot_model")]
+    pub clear_bot_model: bool,
+    /// Set lightweight utility model route/ID (`utility_model`).
+    #[arg(long, conflicts_with = "clear_utility_model")]
+    pub utility_model: Option<String>,
+    /// Clear `utility_model` override so utility tasks inherit `default_model`.
+    #[arg(long, conflicts_with = "utility_model")]
+    pub clear_utility_model: bool,
+    /// Override sliding capability idle watchdog timeout in milliseconds.
+    #[arg(long)]
+    pub capability_idle_timeout_ms: Option<u64>,
+    /// Override Foreground compaction context-window watermark percent (`0` disables).
+    #[arg(long)]
+    pub foreground_compaction_watermark_pct: Option<u8>,
+    /// Override Bot compaction context-window watermark percent (`0` disables).
+    #[arg(long)]
+    pub bot_compaction_watermark_pct: Option<u8>,
+}
+
+/// Executes a `config` subcommand.
+pub async fn run_config(
+    target_opts: &TargetOptions,
+    cmd: ConfigCommand,
+    json_out: bool,
+) -> Result<()> {
+    match cmd {
+        ConfigCommand::Show => {
+            let target = ConnectionTarget::resolve(target_opts)?;
+            let cfg = target.client.get_config().await?;
+            if json_out {
+                print_json(&cfg)?;
+            } else {
+                print_runtime_config_card(&cfg);
+            }
+        }
+        ConfigCommand::Patch(args) => {
+            let patch = build_config_patch(&args)?;
+            let target = ConnectionTarget::resolve(target_opts)?;
+            let updated = target.client.patch_config(&patch).await?;
+            if json_out {
+                print_json(&updated)?;
+            } else {
+                let mode = detect_color_mode();
+                println!(
+                    "{}",
+                    success_badge("Applied live runtime configuration patch.", mode)
+                );
+                print_runtime_config_card(&updated);
+            }
+        }
+        ConfigCommand::Env => {
+            let snap = env_status_snapshot();
+            if json_out {
+                let entries: Vec<serde_json::Value> = snap
+                    .iter()
+                    .map(|(spec, status)| {
+                        let value = match status {
+                            EnvVarStatus::Unset => serde_json::Value::Null,
+                            EnvVarStatus::Set(val) => json!(val),
+                            EnvVarStatus::SetRedacted => json!("[SET]"),
+                        };
+                        json!({
+                            "name": spec.name,
+                            "scope": spec.scope,
+                            "default": spec.default_hint,
+                            "sensitive": spec.sensitive,
+                            "current": value,
+                            "description": spec.description,
+                        })
+                    })
+                    .collect();
+                print_json(&json!({ "env": entries }))?;
+            } else {
+                let mode = detect_color_mode();
+                println!("{}", render_header("CLI Environment Registry", mode));
+                println!("{}", render_env_table(&snap, mode));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn build_config_patch(args: &ConfigPatchArgs) -> Result<RuntimeConfigPatch> {
+    let bot_model = if args.clear_bot_model {
+        ModelOverridePatch::Clear
+    } else if let Some(model) = &args.bot_model {
+        ModelOverridePatch::Set(model.clone())
+    } else {
+        ModelOverridePatch::Unchanged
+    };
+    let utility_model = if args.clear_utility_model {
+        ModelOverridePatch::Clear
+    } else if let Some(model) = &args.utility_model {
+        ModelOverridePatch::Set(model.clone())
+    } else {
+        ModelOverridePatch::Unchanged
+    };
+
+    let any_set = args.default_model.is_some()
+        || !matches!(bot_model, ModelOverridePatch::Unchanged)
+        || !matches!(utility_model, ModelOverridePatch::Unchanged)
+        || args.capability_idle_timeout_ms.is_some()
+        || args.foreground_compaction_watermark_pct.is_some()
+        || args.bot_compaction_watermark_pct.is_some();
+    if !any_set {
+        return Err(CliError::InvalidArgument(
+            "config patch requires at least one flag (e.g. --default-model, --bot-model, or --utility-model)"
+                .to_owned(),
+        ));
+    }
+
+    Ok(RuntimeConfigPatch {
+        default_model: args.default_model.clone(),
+        bot_model,
+        utility_model,
+        capability_idle_timeout_ms: args.capability_idle_timeout_ms,
+        foreground_compaction_watermark_pct: args.foreground_compaction_watermark_pct,
+        bot_compaction_watermark_pct: args.bot_compaction_watermark_pct,
+        ..RuntimeConfigPatch::default()
+    })
+}
