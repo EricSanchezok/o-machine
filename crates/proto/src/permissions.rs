@@ -327,6 +327,10 @@ pub struct ExtensionPermissions {
     /// Allowed Control Plane namespaces when [`UpcallKind::Control`] is granted.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub control_namespaces: BTreeSet<String>,
+    /// Explicitly allowed extra `inference.generate` model routes/IDs when [`SyscallScope::Inference`]
+    /// is granted (empty = strictly restricted to the kernel's resolved `utility_model`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub inference_models: BTreeSet<String>,
 }
 
 impl ExtensionPermissions {
@@ -339,6 +343,7 @@ impl ExtensionPermissions {
             syscalls: BTreeSet::new(),
             hook_points: BTreeSet::new(),
             control_namespaces: BTreeSet::new(),
+            inference_models: BTreeSet::new(),
         }
     }
 
@@ -355,6 +360,7 @@ impl ExtensionPermissions {
             syscalls: SyscallScope::ALL.into_iter().collect(),
             hook_points: hook_points.into_iter().collect(),
             control_namespaces: control_namespaces.into_iter().collect(),
+            inference_models: BTreeSet::new(),
         }
     }
 
@@ -390,6 +396,16 @@ impl ExtensionPermissions {
     #[must_use]
     pub fn allows_control_namespace(&self, namespace: &str) -> bool {
         self.allows_upcall(UpcallKind::Control) && self.control_namespaces.contains(namespace)
+    }
+
+    /// Returns `true` when this extension is authorized to invoke `model` via `inference.generate`.
+    ///
+    /// When `inference_models` is empty, only `resolved_utility_model` is permitted.
+    #[inline]
+    #[must_use]
+    pub fn allows_inference_model(&self, model: &str, resolved_utility_model: &str) -> bool {
+        self.allows_syscall(SyscallScope::Inference)
+            && (model == resolved_utility_model || self.inference_models.contains(model))
     }
 }
 

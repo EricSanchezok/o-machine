@@ -12,6 +12,36 @@ use crate::event::{Event, EventStream};
 use crate::id::BotId;
 use crate::wire::StreamFrame;
 
+/// Logical delivery channel inside `ObserveBus` separating durable low-frequency facts from
+/// high-frequency ephemeral streaming deltas.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObserveChannel {
+    /// Durable post-commit milestones (`Events`, `Turns`, `Bots`, `Usage`).
+    #[default]
+    Fact,
+    /// High-frequency ephemeral Foreground mind-telemetry slices (`Stream`).
+    Stream,
+}
+
+impl ObserveChannel {
+    /// Stable lowercase label matching serde wire representation.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fact => "fact",
+            Self::Stream => "stream",
+        }
+    }
+}
+
+impl std::fmt::Display for ObserveChannel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// High-level event topic selectable in an [`ObserveFilter`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -26,6 +56,25 @@ pub enum ObserveTopic {
     Usage,
     /// Ephemeral live Foreground mind-telemetry stream frames.
     Stream,
+}
+
+impl ObserveTopic {
+    /// Returns the [`ObserveChannel`] carrying events of this topic.
+    #[inline]
+    #[must_use]
+    pub const fn channel(self) -> ObserveChannel {
+        match self {
+            Self::Stream => ObserveChannel::Stream,
+            Self::Events | Self::Turns | Self::Bots | Self::Usage => ObserveChannel::Fact,
+        }
+    }
+
+    /// Returns `true` when this topic belongs to the ephemeral [`ObserveChannel::Stream`] ring.
+    #[inline]
+    #[must_use]
+    pub const fn is_stream(self) -> bool {
+        matches!(self, Self::Stream)
+    }
 }
 
 /// Declarative filter applied to an `ObserveSubscription`.
@@ -67,6 +116,24 @@ impl ObserveFilter {
     pub fn with_channel_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.channel_prefix = Some(prefix.into());
         self
+    }
+
+    /// Returns `true` when this filter can match at least one [`ObserveChannel::Fact`] topic.
+    #[must_use]
+    pub fn wants_facts(&self) -> bool {
+        if self.channel_prefix.is_some() {
+            return self.topics.is_empty() || self.topics.contains(&ObserveTopic::Events);
+        }
+        self.topics.is_empty() || self.topics.iter().any(|t| !t.is_stream())
+    }
+
+    /// Returns `true` when this filter can match ephemeral [`ObserveChannel::Stream`] frames.
+    #[must_use]
+    pub fn wants_stream(&self) -> bool {
+        if self.channel_prefix.is_some() {
+            return false;
+        }
+        self.topics.is_empty() || self.topics.contains(&ObserveTopic::Stream)
     }
 
     /// Returns `true` if `event` satisfies this subscription filter.

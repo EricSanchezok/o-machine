@@ -2,81 +2,116 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Upcall #3 (`Observe`): asynchronous, non-blocking post-commit event bus (`ObserveBus`) and
-//! filtered subscription stream (`ObserveSubscription`).
+//! Upcall #3 (`Observe`): dual-channel asynchronous, non-blocking post-commit event bus
+//! ([`ObserveBus`]) and filtered subscription stream ([`ObserveSubscription`]).
 //!
-//! Publishing never awaits slow subscribers; lagged consumers receive a deterministic lag count
-//! and catch up durably from `EventStore` using their last processed event cursor.
+//! Durable low-frequency facts (`Events`, `Turns`, `Bots`, `Usage`) and high-frequency ephemeral
+//! stream slices (`Stream`) flow through completely separate broadcast rings so token-streaming
+//! bursts can never evict committed facts from fact-only observers.
 
-use proto::observe::{ObserveEvent, ObserveFilter};
+use proto::observe::{ObserveChannel, ObserveEvent, ObserveFilter};
 use tokio::sync::broadcast;
-use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 
-/// Default ring capacity of [`ObserveBus`] before slow subscribers observe lag.
-pub const DEFAULT_OBSERVE_CAPACITY: usize = 512;
+/// Default ring capacity for durable fact topics (`Events`, `Turns`, `Bots`, `Usage`).
+pub const DEFAULT_FACT_OBSERVE_CAPACITY: usize = 2_048;
 
-/// Non-blocking broadcast bus publishing committed facts and live stream slices to observers.
+/// Default ring capacity for ephemeral live `Stream` deltas.
+pub const DEFAULT_STREAM_OBSERVE_CAPACITY: usize = 512;
+
+/// Non-blocking dual-channel broadcast bus separating committed facts from live stream slices.
 pub struct ObserveBus {
-    tx: broadcast::Sender<ObserveEvent>,
+    fact_tx: broadcast::Sender<ObserveEvent>,
+    stream_tx: broadcast::Sender<ObserveEvent>,
 }
 
 impl std::fmt::Debug for ObserveBus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ObserveBus")
-            .field("subscribers", &self.tx.receiver_count())
+            .field("fact_subscribers", &self.fact_tx.receiver_count())
+            .field("stream_subscribers", &self.stream_tx.receiver_count())
             .finish()
     }
 }
 
 impl Default for ObserveBus {
     fn default() -> Self {
-        Self::new(DEFAULT_OBSERVE_CAPACITY)
+        Self::new(
+            DEFAULT_FACT_OBSERVE_CAPACITY,
+            DEFAULT_STREAM_OBSERVE_CAPACITY,
+        )
     }
 }
 
 impl ObserveBus {
-    /// Creates an [`ObserveBus`] backed by a bounded ring of `capacity` events (`>= 16`).
+    /// Creates a dual-channel [`ObserveBus`] backed by independent bounded rings (each `>= 16`).
     #[must_use]
-    pub fn new(capacity: usize) -> Self {
-        let (tx, _rx) = broadcast::channel(capacity.max(16));
-        Self { tx }
+    pub fn new(fact_capacity: usize, stream_capacity: usize) -> Self {
+        let (fact_tx, _fact_rx) = broadcast::channel(fact_capacity.max(16));
+        let (stream_tx, _stream_rx) = broadcast::channel(stream_capacity.max(16));
+        Self { fact_tx, stream_tx }
     }
 
-    /// Returns `true` when at least one active [`ObserveSubscription`] is listening.
+    /// Returns `true` when at least one active [`ObserveSubscription`] is listening on either channel.
     #[inline]
     #[must_use]
     pub fn has_subscribers(&self) -> bool {
-        self.tx.receiver_count() > 0
+        self.fact_tx.receiver_count() > 0 || self.stream_tx.receiver_count() > 0
     }
 
-    /// Number of currently active subscriptions.
+    /// Number of active subscriptions listening to durable fact topics.
     #[inline]
     #[must_use]
-    pub fn subscriber_count(&self) -> usize {
-        self.tx.receiver_count()
+    pub fn fact_subscriber_count(&self) -> usize {
+        self.fact_tx.receiver_count()
     }
 
-    /// Publishes an [`ObserveEvent`] without ever blocking the caller.
+    /// Number of active subscriptions listening to ephemeral `Stream` frames.
+    #[inline]
+    #[must_use]
+    pub fn stream_subscriber_count(&self) -> usize {
+        self.stream_tx.receiver_count()
+    }
+
+    /// Publishes an [`ObserveEvent`] to its owning channel (`Fact` or `Stream`) without blocking.
     #[inline]
     pub fn publish(&self, event: ObserveEvent) {
-        if self.tx.receiver_count() > 0 {
-            let _ = self.tx.send(event);
+        let tx = match event.topic().channel() {
+            ObserveChannel::Fact => &self.fact_tx,
+            ObserveChannel::Stream => &self.stream_tx,
+        };
+        if tx.receiver_count() > 0 {
+            let _ = tx.send(event);
         }
     }
 
-    /// Evaluates `build` and publishes only when at least one subscriber is active (zero-allocation fast path).
+    /// Evaluates `build` and publishes to the durable `Fact` channel only when at least one fact
+    /// subscriber is active (zero-allocation fast path).
     #[inline]
-    pub fn publish_with(&self, build: impl FnOnce() -> ObserveEvent) {
-        if self.tx.receiver_count() > 0 {
-            let _ = self.tx.send(build());
+    pub fn publish_fact_with(&self, build: impl FnOnce() -> ObserveEvent) {
+        if self.fact_tx.receiver_count() > 0 {
+            let _ = self.fact_tx.send(build());
         }
     }
 
-    /// Subscribes to future [`ObserveEvent`]s matching `filter`. Dropping the returned handle auto-unsubscribes.
+    /// Evaluates `build` and publishes to the ephemeral `Stream` channel only when at least one
+    /// stream subscriber is active (zero-allocation fast path even when fact observers exist).
+    #[inline]
+    pub fn publish_stream_with(&self, build: impl FnOnce() -> ObserveEvent) {
+        if self.stream_tx.receiver_count() > 0 {
+            let _ = self.stream_tx.send(build());
+        }
+    }
+
+    /// Subscribes only to the underlying channel(s) required by `filter`.
+    /// Dropping the returned handle automatically unsubscribes.
     #[must_use]
     pub fn subscribe(&self, filter: ObserveFilter) -> ObserveSubscription {
+        let fact_rx = filter.wants_facts().then(|| self.fact_tx.subscribe());
+        let stream_rx = filter.wants_stream().then(|| self.stream_tx.subscribe());
         ObserveSubscription {
-            rx: self.tx.subscribe(),
+            fact_rx,
+            stream_rx,
             filter,
         }
     }
@@ -87,8 +122,10 @@ impl ObserveBus {
 pub enum ObserveRecv {
     /// Next event matching the subscription's [`ObserveFilter`].
     Event(ObserveEvent),
-    /// Subscriber fell behind the bounded ring and skipped `skipped` events (resume from `EventStore` cursor).
+    /// Subscriber fell behind the bounded ring on `channel` and skipped `skipped` entries.
     Lagged {
+        /// Which ring (`Fact` or `Stream`) experienced overflow.
+        channel: ObserveChannel,
         /// Number of ring entries overwritten before the subscriber caught up.
         skipped: u64,
     },
@@ -96,9 +133,10 @@ pub enum ObserveRecv {
     Closed,
 }
 
-/// Filtered async receiver for [`ObserveEvent`]s. Unsubscribes automatically on `Drop`.
+/// Filtered dual-channel async receiver for [`ObserveEvent`]s. Unsubscribes automatically on `Drop`.
 pub struct ObserveSubscription {
-    rx: broadcast::Receiver<ObserveEvent>,
+    fact_rx: Option<broadcast::Receiver<ObserveEvent>>,
+    stream_rx: Option<broadcast::Receiver<ObserveEvent>>,
     filter: ObserveFilter,
 }
 
@@ -106,6 +144,8 @@ impl std::fmt::Debug for ObserveSubscription {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ObserveSubscription")
             .field("filter", &self.filter)
+            .field("has_fact_rx", &self.fact_rx.is_some())
+            .field("has_stream_rx", &self.stream_rx.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -118,30 +158,90 @@ impl ObserveSubscription {
         &self.filter
     }
 
-    /// Awaits the next matching [`ObserveEvent`], reporting ring lag or bus closure explicitly.
+    /// Awaits the next matching [`ObserveEvent`], prioritizing durable facts over ephemeral deltas
+    /// when both channels are subscribed and reporting ring lag per channel explicitly.
     pub async fn recv(&mut self) -> ObserveRecv {
         loop {
-            match self.rx.recv().await {
-                Ok(event) if self.filter.matches(&event) => return ObserveRecv::Event(event),
-                Ok(_) => {}
-                Err(RecvError::Lagged(skipped)) => return ObserveRecv::Lagged { skipped },
-                Err(RecvError::Closed) => return ObserveRecv::Closed,
+            let outcome = match (&mut self.fact_rx, &mut self.stream_rx) {
+                (Some(fact_rx), None) => recv_channel(fact_rx, ObserveChannel::Fact).await,
+                (None, Some(stream_rx)) => recv_channel(stream_rx, ObserveChannel::Stream).await,
+                (Some(fact_rx), Some(stream_rx)) => {
+                    tokio::select! {
+                        biased;
+                        res = fact_rx.recv() => (ObserveChannel::Fact, res),
+                        res = stream_rx.recv() => (ObserveChannel::Stream, res),
+                    }
+                }
+                (None, None) => return ObserveRecv::Closed,
+            };
+
+            match outcome {
+                (_, Ok(event)) if self.filter.matches(&event) => return ObserveRecv::Event(event),
+                (_, Ok(_)) => {}
+                (channel, Err(RecvError::Lagged(skipped))) => {
+                    return ObserveRecv::Lagged { channel, skipped };
+                }
+                (ObserveChannel::Fact, Err(RecvError::Closed)) => {
+                    self.fact_rx = None;
+                    if self.stream_rx.is_none() {
+                        return ObserveRecv::Closed;
+                    }
+                }
+                (ObserveChannel::Stream, Err(RecvError::Closed)) => {
+                    self.stream_rx = None;
+                    if self.fact_rx.is_none() {
+                        return ObserveRecv::Closed;
+                    }
+                }
             }
         }
     }
 
-    /// Non-blocking poll for the next matching event already queued in the ring.
+    /// Non-blocking poll for the next matching event already queued (checking `Fact` before `Stream`).
     pub fn try_recv(&mut self) -> Option<ObserveRecv> {
-        loop {
-            match self.rx.try_recv() {
-                Ok(event) if self.filter.matches(&event) => return Some(ObserveRecv::Event(event)),
-                Ok(_) => {}
-                Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
-                    return Some(ObserveRecv::Lagged { skipped });
-                }
-                Err(broadcast::error::TryRecvError::Closed) => return Some(ObserveRecv::Closed),
-                Err(broadcast::error::TryRecvError::Empty) => return None,
+        if let Some(res) = try_recv_channel(&mut self.fact_rx, ObserveChannel::Fact, &self.filter)
+            && (!matches!(res, ObserveRecv::Closed) || self.stream_rx.is_none())
+        {
+            return Some(res);
+        }
+        if let Some(res) =
+            try_recv_channel(&mut self.stream_rx, ObserveChannel::Stream, &self.filter)
+            && (!matches!(res, ObserveRecv::Closed) || self.fact_rx.is_none())
+        {
+            return Some(res);
+        }
+        if self.fact_rx.is_none() && self.stream_rx.is_none() {
+            return Some(ObserveRecv::Closed);
+        }
+        None
+    }
+}
+
+async fn recv_channel(
+    rx: &mut broadcast::Receiver<ObserveEvent>,
+    channel: ObserveChannel,
+) -> (ObserveChannel, std::result::Result<ObserveEvent, RecvError>) {
+    (channel, rx.recv().await)
+}
+
+fn try_recv_channel(
+    slot: &mut Option<broadcast::Receiver<ObserveEvent>>,
+    channel: ObserveChannel,
+    filter: &ObserveFilter,
+) -> Option<ObserveRecv> {
+    loop {
+        let rx = slot.as_mut()?;
+        match rx.try_recv() {
+            Ok(event) if filter.matches(&event) => return Some(ObserveRecv::Event(event)),
+            Ok(_) => {}
+            Err(TryRecvError::Lagged(skipped)) => {
+                return Some(ObserveRecv::Lagged { channel, skipped });
             }
+            Err(TryRecvError::Closed) => {
+                *slot = None;
+                return Some(ObserveRecv::Closed);
+            }
+            Err(TryRecvError::Empty) => return None,
         }
     }
 }

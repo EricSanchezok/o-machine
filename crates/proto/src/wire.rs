@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::capability::CapabilityGroup;
 use crate::event::{Event, Part, Priority, Source};
 use crate::hook::{HookInput, HookMeta, HookOutput};
-use crate::observe::{ObserveEvent, ObserveFilter};
+use crate::observe::{ObserveChannel, ObserveEvent, ObserveFilter};
 use crate::{Map, Value};
 
 /// Negotiated Extension Plane protocol version during the `v0.x` stabilization phase.
@@ -241,6 +241,9 @@ pub enum ExtensionServerFrame {
         protocol_version: String,
         epoch: u64,
     },
+    /// Graceful supervisor/server shutdown notice instructing the extension to exit cleanly
+    /// without reconnecting (allowing final state/secret flushes before token revocation).
+    Shutdown { reason: String },
 
     /// Upcall #1: dispatches a capability invocation to the extension.
     CapabilityInvoke {
@@ -263,8 +266,11 @@ pub enum ExtensionServerFrame {
 
     /// Upcall #3: delivers an asynchronous read-only event matching this session's `ObserveFilter`.
     ObserveEvent { event: ObserveEvent },
-    /// Upcall #3: notifies the subscriber that `skipped` ring entries were dropped due to slow consumption.
-    ObserveLagged { skipped: u64 },
+    /// Upcall #3: notifies the subscriber that `skipped` ring entries on `channel` were dropped due to slow consumption.
+    ObserveLagged {
+        channel: ObserveChannel,
+        skipped: u64,
+    },
 
     /// Upcall #4: dispatches an authenticated `<namespace>.<action>` Control Plane RPC to the extension.
     ControlInvoke {

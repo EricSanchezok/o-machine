@@ -249,18 +249,19 @@ impl InferCaller {
                     usage: outcome.usage.clone(),
                     created_at: now_ms,
                 });
-                self.observe.publish_with(|| ObserveEvent::UsageRecorded {
-                    actor: caller.to_owned(),
-                    model: outcome.usage.model.clone(),
-                    vendor: outcome.usage.vendor.clone(),
-                    input_tokens: outcome.usage.input_tokens,
-                    cached_read_tokens: outcome.usage.cached_read_tokens,
-                    cached_write_tokens: outcome.usage.cached_write_tokens,
-                    output_tokens: outcome.usage.output_tokens,
-                    reasoning_tokens: outcome.usage.reasoning_tokens,
-                    cost_usd: outcome.usage.cost_usd,
-                    latency_ms: outcome.usage.latency_ms,
-                });
+                self.observe
+                    .publish_fact_with(|| ObserveEvent::UsageRecorded {
+                        actor: caller.to_owned(),
+                        model: outcome.usage.model.clone(),
+                        vendor: outcome.usage.vendor.clone(),
+                        input_tokens: outcome.usage.input_tokens,
+                        cached_read_tokens: outcome.usage.cached_read_tokens,
+                        cached_write_tokens: outcome.usage.cached_write_tokens,
+                        output_tokens: outcome.usage.output_tokens,
+                        reasoning_tokens: outcome.usage.reasoning_tokens,
+                        cost_usd: outcome.usage.cost_usd,
+                        latency_ms: outcome.usage.latency_ms,
+                    });
 
                 if outcome.is_truncated() && !outcome.turn.calls.is_empty() {
                     self.metrics.inc_infer_errors();

@@ -142,5 +142,15 @@ async fn verify_atomic_pin_and_toctou_sweep(
     assert!(store.head(&keep_pinned).await.is_ok());
     assert!(store.head(&touched).await.is_ok());
     assert!(store.head(&at_cutoff).await.is_ok());
+
+    // `delete_unpinned` removes unpinned blobs immediately, refuses pinned blobs, and is idempotent.
+    assert!(!store.delete_unpinned(&keep_pinned).await?);
+    assert!(store.head(&keep_pinned).await.is_ok());
+    assert!(store.delete_unpinned(&touched).await?);
+    assert!(matches!(
+        store.head(&touched).await,
+        Err(KernelError::BlobNotFound(_))
+    ));
+    assert!(!store.delete_unpinned(&touched).await?);
     Ok(())
 }

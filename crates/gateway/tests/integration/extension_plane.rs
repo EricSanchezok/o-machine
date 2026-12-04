@@ -21,7 +21,7 @@ use proto::event::{BlobData, EventKind, Part, Priority, Source};
 use proto::hook::{
     AfterCapabilityOutput, BeforeCapabilityVerdict, HookInput, HookMeta, HookOutput, HookPoint,
 };
-use proto::observe::{ObserveEvent, ObserveFilter, ObserveTopic};
+use proto::observe::{ObserveChannel, ObserveEvent, ObserveFilter, ObserveTopic};
 use proto::wire::{
     DataServerFrame, EXTENSION_PROTOCOL_VERSION, ExtensionRegistration, ExtensionServerFrame,
     StreamFrame,
@@ -784,6 +784,175 @@ async fn drain_until_turn_end(
     assert!(
         saw_outbound,
         "missing expected outbound event {expected_outbound_text:?}"
+    );
+    Ok(())
+}
+
+struct DualChannelHandler {
+    observed_facts: Arc<Mutex<Vec<ObserveEvent>>>,
+    lagged_channels: Arc<Mutex<Vec<(ObserveChannel, u64)>>>,
+}
+
+#[async_trait]
+impl ExtensionHandler for DualChannelHandler {
+    async fn on_observe(&self, event: ObserveEvent) {
+        if event.topic().channel() == ObserveChannel::Fact
+            && let Ok(mut guard) = self.observed_facts.lock()
+        {
+            guard.push(event);
+        }
+    }
+
+    async fn on_observe_lagged(&self, channel: ObserveChannel, skipped: u64) {
+        if let Ok(mut guard) = self.lagged_channels.lock() {
+            guard.push((channel, skipped));
+        }
+    }
+}
+
+#[tokio::test]
+async fn extension_client_exits_cleanly_on_shutdown_frame_and_isolates_dual_channel_observe()
+-> TestResult {
+    let rig = GatewayTestRig::start().await?;
+    let ext_id = ExtensionId::new("obs-guard")?;
+    let mut perms = ExtensionPermissions::minimal(ext_id.clone());
+    perms.upcalls.insert(UpcallKind::Observe);
+    perms.syscalls.insert(SyscallScope::Storage);
+    rig.kernel
+        .gateway()
+        .set_memory_token("tok-obs-guard", TokenPolicy::extension(perms))?;
+
+    let client = rig.client("tok-obs-guard")?;
+    let reg = ExtensionRegistration::new(Source::new(ext_id.source_id(), "extension"))
+        .with_observe(ObserveFilter::all());
+    let ext_client = ExtensionClient::connect_with_config(
+        client.clone(),
+        reg,
+        ExtensionClientConfig {
+            max_concurrency: 4,
+            observe_queue_capacity: 16,
+        },
+    );
+    let observed_facts = Arc::new(Mutex::new(Vec::new()));
+    let lagged_channels = Arc::new(Mutex::new(Vec::new()));
+    let handler = Arc::new(DualChannelHandler {
+        observed_facts: Arc::clone(&observed_facts),
+        lagged_channels: Arc::clone(&lagged_channels),
+    });
+
+    let shutdown = CancelToken::new();
+    let mut rev_rx = rig.kernel.gateway().subscribe_extension_sessions();
+    let sdk_task = tokio::spawn(ext_client.run(handler, shutdown.clone()));
+
+    // Wait event-driven via `subscribe_extension_sessions()` (zero polling).
+    timeout_op("extension connect watch", async {
+        while rig
+            .kernel
+            .gateway()
+            .extension_session_epoch(&ext_id.source_id())
+            .is_none()
+        {
+            if rev_rx.changed().await.is_err() {
+                break;
+            }
+        }
+    })
+    .await?;
+
+    // Publish 2 facts and burst 1_000 ephemeral stream deltas.
+    for turn_id in 1..=2_u64 {
+        rig.kernel
+            .observe()
+            .publish_fact_with(|| ObserveEvent::TurnFinished {
+                actor: Actor::Foreground,
+                turn_id,
+                aborted: false,
+                final_event_id: Some(turn_id),
+            });
+    }
+    for i in 0..1_000_u64 {
+        rig.kernel
+            .observe()
+            .publish_stream_with(|| ObserveEvent::Stream {
+                turn_id: 1,
+                frame: StreamFrame::Text {
+                    text: format!("d-{i}"),
+                },
+            });
+    }
+
+    wait_for_condition("2 facts received", || async {
+        Ok(observed_facts.lock().is_ok_and(|g| g.len() >= 2))
+    })
+    .await?;
+
+    // Verify no Fact lag occurred despite Stream burst.
+    if let Ok(lags) = lagged_channels.lock() {
+        assert!(
+            !lags.iter().any(|(ch, _)| *ch == ObserveChannel::Fact),
+            "fact channel must never lag under stream burst: {lags:?}"
+        );
+    }
+
+    // Server sends graceful Shutdown WITHOUT revoking the bearer token -> SDK exits cleanly
+    // (no reconnect loop), and the extension can STILL flush a final state.set before exit!
+    assert!(
+        rig.kernel
+            .gateway()
+            .notify_extension_shutdown(&ext_id.source_id(), "supervisor stopping")
+    );
+    timeout_op("sdk graceful exit on Shutdown frame", sdk_task).await??;
+
+    // Token is STILL valid after Shutdown frame (revoked only after OS process exit).
+    client
+        .state()
+        .set("graceful_flush", Value::String("saved".to_owned()))
+        .await?;
+    assert_eq!(
+        client.state().get("graceful_flush").await?,
+        Some(Value::String("saved".to_owned()))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_control_inference_propagates_shutdown_and_token_cancellation() -> TestResult {
+    let rig = GatewayTestRig::start().await?;
+    let started = Arc::new(tokio::sync::Notify::new());
+    rig.oracle.push(ScriptedStep::WaitUntilCancelled {
+        started: Arc::clone(&started),
+    });
+
+    let ext_id = ExtensionId::new("infer-cancel")?;
+    let mut perms = ExtensionPermissions::minimal(ext_id);
+    perms.syscalls.insert(SyscallScope::Inference);
+    rig.kernel
+        .gateway()
+        .set_memory_token("tok-infer-cancel", TokenPolicy::extension(perms))?;
+
+    let client = rig.client("tok-infer-cancel")?;
+    let started_fut = started.notified();
+    let call_task = tokio::spawn(async move {
+        client
+            .inference()
+            .generate(&InferenceGenerateRequest {
+                parts: vec![Part::text("slow prompt")],
+                ..InferenceGenerateRequest::default()
+            })
+            .await
+    });
+    timeout_op("oracle entered", started_fut).await?;
+
+    // Revoking token immediately cancels the in-flight HTTP `POST /v1/control` inference call!
+    assert!(rig.kernel.gateway().revoke_memory_token("tok-infer-cancel"));
+    let res = timeout_op("cancelled inference response", call_task).await??;
+    let Err(err) = res else {
+        return Err("expected cancelled inference error".into());
+    };
+    let err_msg = err.to_string();
+    assert!(
+        err_msg.contains("cancelled"),
+        "expected 'cancelled' error message, got: {err_msg}"
     );
     Ok(())
 }

@@ -2,7 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! `inference.generate` single-shot metered LLM generation Syscall handler.
+//! `inference.generate` single-shot metered LLM generation Syscall handler featuring
+//! end-to-end cancellation propagation (HTTP disconnect, server shutdown, token revocation,
+//! extension session disconnect), model allowlist enforcement, and host-owned rate/budget guardrails.
 
 use proto::event::{EventKind, Part};
 use proto::{Actor, Map, Value};
@@ -14,14 +16,197 @@ use crate::gateway::Gateway;
 use crate::gateway::auth::TokenPolicy;
 use crate::oracle::GenerateRequest;
 
-pub(super) async fn dispatch(gw: &Gateway, policy: &TokenPolicy, payload: &Value) -> Result<Value> {
+struct ParsedInferenceArgs {
+    model: String,
+    system: Vec<Part>,
+    user_parts: Vec<Part>,
+    temperature: Option<f32>,
+    max_tokens: Option<u32>,
+    reasoning_effort: Option<String>,
+    extra: Option<Map<String, Value>>,
+}
+
+pub(super) async fn dispatch(
+    gw: &Gateway,
+    policy: &TokenPolicy,
+    token_revoked: &CancelToken,
+    req_cancel: &CancelToken,
+    payload: &Value,
+) -> Result<Value> {
+    if req_cancel.is_cancelled() || token_revoked.is_cancelled() {
+        return Err(KernelError::Cancelled);
+    }
+
     let cfg = gw.live_config.snapshot();
+    let utility_model = cfg.resolved_utility_model();
+    let mut parsed = parse_inference_args(payload, utility_model)?;
+
+    let actor = match &policy.extension {
+        Some(perms) => Actor::Extension {
+            id: perms.extension_id.clone(),
+        },
+        None => Actor::Control {
+            source_id: policy.source_id.clone(),
+        },
+    };
+    let caller = actor.label();
+
+    let (mut _inflight_guard, ext_id_for_record) = match &policy.extension {
+        Some(perms) => {
+            let permit = enforce_extension_inference_guardrails(
+                gw,
+                perms,
+                &caller,
+                utility_model,
+                &cfg.extension_inference,
+                &mut parsed,
+            )
+            .await?;
+            (Some(permit), Some(perms.extension_id.clone()))
+        }
+        None => (None, None),
+    };
+
+    let session_revoked = policy
+        .extension
+        .as_ref()
+        .and_then(|_| gw.extension_session_revoked(&policy.source_id));
+    let effective_cancel = req_cancel.child();
+    if token_revoked.is_cancelled()
+        || session_revoked
+            .as_ref()
+            .is_some_and(CancelToken::is_cancelled)
+    {
+        return Err(KernelError::Cancelled);
+    }
+
+    let req = GenerateRequest {
+        caller: &caller,
+        model: &parsed.model,
+        system: parsed.system,
+        items: vec![EventKind::User {
+            parts: parsed.user_parts,
+        }],
+        temperature: parsed.temperature,
+        max_tokens: parsed.max_tokens,
+        reasoning_effort: parsed.reasoning_effort.as_deref(),
+        extra: parsed.extra.as_ref(),
+    };
+
+    let outcome = run_generate_with_cancel(
+        gw,
+        req,
+        &effective_cancel,
+        token_revoked,
+        session_revoked.as_ref(),
+    )
+    .await?;
+
+    if let Some(ext_id) = &ext_id_for_record {
+        gw.inference_limiter.record_usage(
+            ext_id,
+            gw.clock.now_ms(),
+            outcome.usage.total_context_tokens(),
+            outcome.usage.cost_usd,
+        );
+    }
+
+    if outcome.is_cancelled() || effective_cancel.is_cancelled() {
+        return Err(KernelError::Cancelled);
+    }
+
+    let text: String = outcome
+        .turn
+        .parts
+        .iter()
+        .filter_map(Part::as_text)
+        .collect::<Vec<_>>()
+        .join("");
+
+    Ok(json!({
+        "text": text,
+        "turn": outcome.turn,
+        "usage": outcome.usage,
+        "finish_reason": outcome.finish_reason,
+    }))
+}
+
+async fn run_generate_with_cancel(
+    gw: &Gateway,
+    req: GenerateRequest<'_>,
+    effective: &CancelToken,
+    token_revoked: &CancelToken,
+    session_revoked: Option<&CancelToken>,
+) -> Result<crate::oracle::InferOutcome> {
+    let cancel_watch = async {
+        tokio::select! {
+            () = token_revoked.cancelled() => {}
+            () = async {
+                match session_revoked {
+                    Some(tok) => tok.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            } => {}
+        }
+        effective.cancel();
+        // Keep `infer.generate` polled so it observes `effective` and flushes partial `Usage`.
+        std::future::pending::<()>().await;
+    };
+
+    tokio::select! {
+        res = gw.infer.generate(req, effective) => res,
+        () = cancel_watch => unreachable!(),
+    }
+}
+
+async fn enforce_extension_inference_guardrails(
+    gw: &Gateway,
+    perms: &proto::ExtensionPermissions,
+    caller: &str,
+    utility_model: &str,
+    guardrails: &proto::runtime::ExtensionInferenceGuardrails,
+    parsed: &mut ParsedInferenceArgs,
+) -> Result<super::inference_limiter::InFlightGuard> {
+    if !perms.allows_inference_model(&parsed.model, utility_model) {
+        return Err(KernelError::Unauthorized(format!(
+            "extension '{}' is not authorized to invoke model '{}' (allowed: utility_model '{}' and {:?})",
+            perms.extension_id, parsed.model, utility_model, perms.inference_models
+        )));
+    }
+    if guardrails.max_output_tokens > 0 {
+        match parsed.max_tokens {
+            Some(requested) if requested > guardrails.max_output_tokens => {
+                return Err(KernelError::GuardrailExceeded {
+                    actor: caller.to_owned(),
+                    reason: format!(
+                        "requested max_tokens ({requested}) exceeds extension limit ({})",
+                        guardrails.max_output_tokens
+                    ),
+                });
+            }
+            None => parsed.max_tokens = Some(guardrails.max_output_tokens),
+            Some(_) => {}
+        }
+    }
+    let now_ms = gw.clock.now_ms();
+    gw.inference_limiter
+        .acquire_permit(
+            &perms.extension_id,
+            caller,
+            guardrails,
+            now_ms,
+            gw.telemetry.as_ref(),
+        )
+        .await
+}
+
+fn parse_inference_args(payload: &Value, default_model: &str) -> Result<ParsedInferenceArgs> {
     let model = payload
         .get("model")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| cfg.resolved_utility_model())
+        .unwrap_or(default_model)
         .to_owned();
 
     let system = parse_optional_parts(payload, "system")?;
@@ -41,16 +226,6 @@ pub(super) async fn dispatch(gw: &Gateway, policy: &TokenPolicy, payload: &Value
             "inference.generate requires non-empty input".to_owned(),
         ));
     }
-
-    let actor = match &policy.extension {
-        Some(perms) => Actor::Extension {
-            id: perms.extension_id.clone(),
-        },
-        None => Actor::Control {
-            source_id: policy.source_id.clone(),
-        },
-    };
-    let caller = actor.label();
 
     #[allow(clippy::cast_possible_truncation)]
     let temperature = payload
@@ -73,31 +248,15 @@ pub(super) async fn dispatch(gw: &Gateway, policy: &TokenPolicy, payload: &Value
         None => None,
     };
 
-    let req = GenerateRequest {
-        caller: &caller,
-        model: &model,
+    Ok(ParsedInferenceArgs {
+        model,
         system,
-        items: vec![EventKind::User { parts: user_parts }],
+        user_parts,
         temperature,
         max_tokens,
-        reasoning_effort: reasoning_effort.as_deref(),
-        extra: extra.as_ref(),
-    };
-    let outcome = gw.infer.generate(req, &CancelToken::new()).await?;
-    let text: String = outcome
-        .turn
-        .parts
-        .iter()
-        .filter_map(Part::as_text)
-        .collect::<Vec<_>>()
-        .join("");
-
-    Ok(json!({
-        "text": text,
-        "turn": outcome.turn,
-        "usage": outcome.usage,
-        "finish_reason": outcome.finish_reason,
-    }))
+        reasoning_effort,
+        extra,
+    })
 }
 
 fn parse_optional_parts(payload: &Value, field: &str) -> Result<Vec<Part>> {

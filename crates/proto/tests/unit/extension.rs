@@ -20,8 +20,9 @@ use proto::hook::{
     BeforeInputVerdict, HookFailurePolicy, HookInput, HookMeta, HookOutput, HookPoint,
     is_valid_hook_id,
 };
-use proto::observe::{ObserveEvent, ObserveFilter, ObserveTopic};
+use proto::observe::{ObserveChannel, ObserveEvent, ObserveFilter, ObserveTopic};
 use proto::permissions::is_valid_extension_id;
+use proto::runtime::{ExtensionInferenceGuardrails, RuntimeConfigPatch};
 use proto::wire::StreamFrame;
 use proto::{Actor, ExtensionId, ExtensionPermissions, Map, SourceId, SyscallScope, UpcallKind};
 use serde_json::json;
@@ -255,6 +256,7 @@ fn sample_mcp_manifest() -> ExtensionManifest {
             syscalls: BTreeSet::from([SyscallScope::Storage, SyscallScope::Secrets]),
             hook_points: BTreeSet::new(),
             control_namespaces: BTreeSet::from(["mcp".to_owned()]),
+            inference_models: BTreeSet::new(),
         },
     }
 }
@@ -373,5 +375,72 @@ fn extension_runtime_dtos_round_trip() -> TestResult {
     assert_eq!(inst_rt, install_res);
     let rem_rt: ExtensionRemoveResult = serde_json::from_str(&serde_json::to_string(&remove_res)?)?;
     assert_eq!(rem_rt, remove_res);
+    Ok(())
+}
+
+#[test]
+fn observe_channel_routing_and_inference_policy_contracts() -> TestResult {
+    assert_eq!(ObserveTopic::Events.channel(), ObserveChannel::Fact);
+    assert_eq!(ObserveTopic::Turns.channel(), ObserveChannel::Fact);
+    assert_eq!(ObserveTopic::Bots.channel(), ObserveChannel::Fact);
+    assert_eq!(ObserveTopic::Usage.channel(), ObserveChannel::Fact);
+    assert_eq!(ObserveTopic::Stream.channel(), ObserveChannel::Stream);
+
+    let all = ObserveFilter::all();
+    assert!(all.wants_facts());
+    assert!(all.wants_stream());
+
+    let fact_only = ObserveFilter::topics([ObserveTopic::Turns, ObserveTopic::Usage]);
+    assert!(fact_only.wants_facts());
+    assert!(!fact_only.wants_stream());
+
+    let stream_only = ObserveFilter::topics([ObserveTopic::Stream]);
+    assert!(!stream_only.wants_facts());
+    assert!(stream_only.wants_stream());
+
+    let prefixed = ObserveFilter::all().with_channel_prefix("feishu:");
+    assert!(prefixed.wants_facts());
+    assert!(!prefixed.wants_stream());
+
+    let mut manifest = sample_mcp_manifest();
+    manifest
+        .permissions
+        .inference_models
+        .insert("default".to_owned());
+    assert!(
+        manifest.validate().is_err(),
+        "inference_models requires 'inference' syscall"
+    );
+
+    manifest
+        .permissions
+        .syscalls
+        .insert(SyscallScope::Inference);
+    manifest.validate().map_err(std::io::Error::other)?;
+    let perms = manifest.to_permissions();
+    assert!(perms.allows_inference_model("utility-fast", "utility-fast"));
+    assert!(perms.allows_inference_model("default", "utility-fast"));
+    assert!(!perms.allows_inference_model("opus-ultra", "utility-fast"));
+
+    manifest
+        .permissions
+        .inference_models
+        .insert("bad model".to_owned());
+    assert!(manifest.validate().is_err());
+
+    let guardrails = ExtensionInferenceGuardrails {
+        max_output_tokens: 1024,
+        max_concurrency: 2,
+        max_requests_per_minute: 10,
+        max_tokens_per_minute: 20_000,
+        max_daily_tokens: Some(500_000),
+        max_daily_cost_usd: Some(2.5),
+    };
+    let mut patch = RuntimeConfigPatch::default();
+    patch.merge_from(&RuntimeConfigPatch {
+        extension_inference: Some(guardrails.clone()),
+        ..RuntimeConfigPatch::default()
+    });
+    assert_eq!(patch.extension_inference, Some(guardrails));
     Ok(())
 }

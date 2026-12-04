@@ -171,6 +171,7 @@ async fn ctl(
                 op: op.to_owned(),
                 payload,
             },
+            &kernel::CancelToken::new(),
         )
         .await
 }
@@ -923,8 +924,13 @@ async fn control_namespace_routes_enforces_reserved_and_drops_cleanly() -> TestR
             .is_err()
     );
 
+    let no_cancel = kernel::CancelToken::new();
     let unauth = gw
-        .handle_control(data_only_token, ctrl_req("custom-ext.ping", json!({})))
+        .handle_control(
+            data_only_token,
+            ctrl_req("custom-ext.ping", json!({})),
+            &no_cancel,
+        )
         .await;
     assert!(!unauth.ok && unauth.payload["code"] == "unauthorized");
 
@@ -932,6 +938,7 @@ async fn control_namespace_routes_enforces_reserved_and_drops_cleanly() -> TestR
         .handle_control(
             ctrl_token,
             ctrl_req("custom-ext.auth.begin", json!({ "server": "notion" })),
+            &no_cancel,
         )
         .await;
     assert!(resp.ok, "unexpected failure: {}", resp.payload);
@@ -939,7 +946,11 @@ async fn control_namespace_routes_enforces_reserved_and_drops_cleanly() -> TestR
     assert_eq!(resp.payload["echo"]["server"], "notion");
 
     let bad_action = gw
-        .handle_control(ctrl_token, ctrl_req("custom-ext.nope", json!({})))
+        .handle_control(
+            ctrl_token,
+            ctrl_req("custom-ext.nope", json!({})),
+            &no_cancel,
+        )
         .await;
     assert!(!bad_action.ok && bad_action.payload["code"] == "invalid_argument");
 
@@ -951,7 +962,11 @@ async fn control_namespace_routes_enforces_reserved_and_drops_cleanly() -> TestR
     );
 
     let after = gw
-        .handle_control(ctrl_token, ctrl_req("custom-ext.ping", json!({})))
+        .handle_control(
+            ctrl_token,
+            ctrl_req("custom-ext.ping", json!({})),
+            &no_cancel,
+        )
         .await;
     assert!(!after.ok && after.payload["code"] == "invalid_argument");
 

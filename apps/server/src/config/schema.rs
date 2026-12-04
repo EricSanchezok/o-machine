@@ -14,6 +14,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 use oracle::WireProtocol;
+use proto::runtime::ExtensionInferenceGuardrails;
 use serde::{Deserialize, Serialize};
 
 use crate::layout::WORKSPACE_DIR_NAME;
@@ -30,7 +31,7 @@ pub const DEFAULT_LOG_LEVEL: &str = "info";
 pub const DEFAULT_LOG_FILE_PREFIX: &str = "o-machine-server";
 
 /// Top-level `o-machine-server` configuration resolved from `Default < config.toml < OMACHINE_* env < CLI flags`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DaemonConfig {
     /// Configuration schema version (must equal [`CONFIG_SCHEMA_VERSION`]).
@@ -322,7 +323,7 @@ impl Default for LoggingSection {
 }
 
 /// `[kernel]` section in `config.toml` providing startup defaults for `KernelConfig`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KernelSection {
     /// Primary model route/ID for Foreground inference and Foreground compaction.
@@ -337,6 +338,9 @@ pub struct KernelSection {
     /// Sliding capability liveness timeout in seconds (`180` default; `0` disables).
     #[serde(default = "default_cap_idle_secs")]
     pub capability_idle_timeout_secs: u64,
+    /// Host-enforced guardrails for extension `inference.generate` Syscalls.
+    #[serde(default, skip_serializing_if = "is_default_ext_inference")]
+    pub extension_inference: ExtensionInferenceGuardrails,
 }
 
 impl Default for KernelSection {
@@ -346,8 +350,13 @@ impl Default for KernelSection {
             bot_model: None,
             utility_model: None,
             capability_idle_timeout_secs: default_cap_idle_secs(),
+            extension_inference: ExtensionInferenceGuardrails::default(),
         }
     }
+}
+
+fn is_default_ext_inference(g: &ExtensionInferenceGuardrails) -> bool {
+    g == &ExtensionInferenceGuardrails::default()
 }
 
 /// `[oracle]` section in `config.toml`.

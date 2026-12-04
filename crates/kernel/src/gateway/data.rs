@@ -326,7 +326,7 @@ impl Gateway {
 
     /// Broadcasts an ephemeral [`StreamFrame`] live-mind telemetry slice to connected UI observers.
     pub(crate) fn broadcast_stream(&self, turn_id: u64, frame: &StreamFrame) {
-        self.observe.publish_with(|| ObserveEvent::Stream {
+        self.observe.publish_stream_with(|| ObserveEvent::Stream {
             turn_id,
             frame: frame.clone(),
         });
@@ -359,9 +359,10 @@ impl Gateway {
 
     /// Delivers a persisted `Timeline::Channel` event point-to-point to all sessions matching its channel `SourceId`.
     pub(crate) fn push_channel_event(&self, event: &Event) -> usize {
-        self.observe.publish_with(|| ObserveEvent::EventAppended {
-            event: event.clone(),
-        });
+        self.observe
+            .publish_fact_with(|| ObserveEvent::EventAppended {
+                event: event.clone(),
+            });
         let proto::event::EventStream::Channel(ref target_id) = event.stream else {
             return 0;
         };

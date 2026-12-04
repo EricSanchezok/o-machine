@@ -257,6 +257,10 @@ pub fn print_runtime_config_card(cfg: &RuntimeConfigView) {
             "Ephemeral Blob TTL",
             format!("{} ms", cfg.ephemeral_blob_ttl_ms),
         ),
+        (
+            "Extension Inference",
+            format_ext_inference_guardrails(&cfg.extension_inference),
+        ),
     ];
     println!("{}", render_header("Live Runtime Config", mode));
     println!("{}", render_kv_table(&rows, mode));
@@ -552,9 +556,34 @@ fn append_permission_rows(
         rows.push(("Control Namespaces", namespaces.join(", ")));
     }
     rows.push(("Syscalls", format_syscalls_brief(&perms.syscalls)));
+    if perms.allows_syscall(SyscallScope::Inference) {
+        let models = if perms.inference_models.is_empty() {
+            "utility_model only".to_owned()
+        } else {
+            let list: Vec<&str> = perms.inference_models.iter().map(String::as_str).collect();
+            format!("utility_model + {}", list.join(", "))
+        };
+        rows.push(("Inference Models", models));
+    }
     if !pass_env.is_empty() {
         rows.push(("Pass Env", pass_env.join(", ")));
     }
+}
+
+fn format_ext_inference_guardrails(g: &proto::runtime::ExtensionInferenceGuardrails) -> String {
+    let mut parts = vec![
+        format!("max_out={}", g.max_output_tokens),
+        format!("conc={}", g.max_concurrency),
+        format!("rpm={}", g.max_requests_per_minute),
+        format!("tpm={}", g.max_tokens_per_minute),
+    ];
+    if let Some(tok) = g.max_daily_tokens {
+        parts.push(format!("daily_tok={tok}"));
+    }
+    if let Some(usd) = g.max_daily_cost_usd {
+        parts.push(format!("daily_usd=${usd:.2}"));
+    }
+    parts.join(" · ")
 }
 
 fn format_command_line(command: &str, args: &[String]) -> String {

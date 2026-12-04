@@ -3,8 +3,9 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Host-side [`ExtensionHost`] supervising `<data-dir>/extensions/<id>/` processes, minting
-//! ephemeral in-memory least-privilege tokens, enforcing deterministic uninstall wipes, and
-//! serving the reserved `"ext"` Control Plane namespace (`ext.{list,get,install,remove,enable,disable,reload}`).
+//! ephemeral in-memory least-privilege tokens, enforcing transactional stop-before-swap upgrades
+//! with automatic rollback, event-driven `watch` readiness probing, immediate cleanup of temporary
+//! upload blobs, deterministic uninstall wipes, and the reserved `"ext"` Control Plane namespace.
 //!
 //! Strictly preserves runtime `Arc` acyclicity: holds only [`Weak<Gateway>`], never a strong
 //! `Arc<Gateway>` or `Arc<Kernel>`.
@@ -28,18 +29,22 @@ use proto::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::{Mutex, mpsc, oneshot};
-use tracing::info;
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use tracing::{info, warn};
 
 use crate::env::ExtensionHostEnv;
 use crate::error::{Result, ServerError};
-use crate::extensions::registry::ExtensionDiskRegistry;
+use crate::extensions::registry::{
+    ExtensionDiskRegistry, InstalledExtension, RollbackBackup, StagedBundle,
+};
 use crate::extensions::supervisor::{
-    ExtensionHandle, SupervisorCommand, SupervisorDeps, spawn_extension_supervisor,
+    ExtensionHandle, SupervisorCommand, SupervisorDeps, SupervisorStatus,
+    spawn_extension_supervisor,
 };
 
 const COMMAND_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_WAIT_TIMEOUT: Duration = Duration::from_secs(8);
+const ZERO_UPCALL_STABILITY_WAIT: Duration = Duration::from_secs(1);
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// Wiring configuration for [`ExtensionHost`].
@@ -52,6 +57,12 @@ pub struct ExtensionHostConfig {
     pub loopback_endpoint: String,
     /// Sanitized host environment snapshot (safe OS baseline + filtered `pass_env` pool; never `secrets.env`).
     pub env: ExtensionHostEnv,
+}
+
+enum ReadinessOutcome {
+    Ready,
+    Failed(String),
+    TimedOut,
 }
 
 /// Host supervisor managing installed out-of-process extensions and serving `ext.*` RPCs.
@@ -116,11 +127,12 @@ impl ExtensionHost {
     pub async fn recover(&self) -> Result<usize> {
         let _guard = self.op_lock.lock().await;
         let disk = self.disk.clone();
-        let installed = tokio::task::spawn_blocking(move || disk.load_all())
-            .await
-            .map_err(|err| {
-                ServerError::Config(format!("extension recover task panicked: {err}"))
-            })??;
+        let installed = tokio::task::spawn_blocking(move || {
+            disk.reconcile_startup_artifacts()?;
+            disk.load_all()
+        })
+        .await
+        .map_err(|err| ServerError::Config(format!("extension recover task panicked: {err}")))??;
         let count = installed.len();
         for item in installed {
             let id = item.id.clone();
@@ -206,8 +218,9 @@ impl ExtensionHost {
         Ok(detail)
     }
 
-    /// Installs or upgrades an extension from an uploaded `.tar.gz` blob in [`BlobStore`],
-    /// optionally enforcing `expected_manifest_sha256` against audit-time tampering (`C1`).
+    /// Installs or transactionally upgrades an extension from an uploaded `.tar.gz` blob in
+    /// [`BlobStore`], enforcing `expected_manifest_sha256` (`C1`), auto-rolling back failed
+    /// upgrades, and unconditionally cleaning up the unpinned temporary blob afterward.
     pub async fn install_from_blob(
         &self,
         blob_id: &BlobId,
@@ -215,28 +228,21 @@ impl ExtensionHost {
         enable: bool,
         replace: bool,
     ) -> Result<ExtensionInstallResult> {
-        let blob = self.blobs.get(blob_id).await?;
-        let bytes = blob.bytes.to_vec();
-        let now_ms = self.clock.now_ms();
-        let _guard = self.op_lock.lock().await;
-
-        let disk = self.disk.clone();
-        let (installed, replaced) = tokio::task::spawn_blocking(move || {
-            disk.install_from_tar_gz(
-                &bytes,
-                expected_manifest_sha256.as_deref(),
-                enable,
-                replace,
-                now_ms,
-            )
-        })
-        .await
-        .map_err(|err| ServerError::Config(format!("extension extract task panicked: {err}")))??;
-
-        self.activate_installed_locked(installed, replaced).await
+        let bytes = self.blobs.get(blob_id).await?.bytes.to_vec();
+        let result = self
+            .install_tar_gz_bytes(bytes, expected_manifest_sha256, enable, replace)
+            .await;
+        if let Err(err) = self.blobs.delete_unpinned(blob_id).await {
+            warn!(
+                blob_id = %blob_id,
+                error = %err,
+                "failed to clean up temporary extension install blob"
+            );
+        }
+        result
     }
 
-    /// Installs or upgrades an extension directly from a local bundle directory.
+    /// Installs or transactionally upgrades an extension directly from a local bundle directory.
     pub async fn install_from_dir(
         &self,
         src_dir: &Path,
@@ -248,56 +254,262 @@ impl ExtensionHost {
         let _guard = self.op_lock.lock().await;
 
         let disk = self.disk.clone();
-        let (installed, replaced) = tokio::task::spawn_blocking(move || {
-            disk.install_from_dir(&src_dir, enable, replace, now_ms)
-        })
-        .await
-        .map_err(|err| ServerError::Config(format!("extension install task panicked: {err}")))??;
-
-        self.activate_installed_locked(installed, replaced).await
+        let staged = tokio::task::spawn_blocking(move || disk.stage_from_dir(&src_dir, replace))
+            .await
+            .map_err(|err| {
+                ServerError::Config(format!("extension stage task panicked: {err}"))
+            })??;
+        self.install_staged_locked(staged, enable, now_ms).await
     }
 
-    async fn activate_installed_locked(
+    async fn install_tar_gz_bytes(
         &self,
-        installed: registry::InstalledExtension,
-        replaced: bool,
+        bytes: Vec<u8>,
+        expected_manifest_sha256: Option<String>,
+        enable: bool,
+        replace: bool,
     ) -> Result<ExtensionInstallResult> {
+        let now_ms = self.clock.now_ms();
+        let _guard = self.op_lock.lock().await;
+
+        let disk = self.disk.clone();
+        let staged = tokio::task::spawn_blocking(move || {
+            disk.stage_from_tar_gz(&bytes, expected_manifest_sha256.as_deref(), replace)
+        })
+        .await
+        .map_err(|err| ServerError::Config(format!("extension stage task panicked: {err}")))??;
+        self.install_staged_locked(staged, enable, now_ms).await
+    }
+
+    async fn install_staged_locked(
+        &self,
+        staged: StagedBundle,
+        enable: bool,
+        now_ms: i64,
+    ) -> Result<ExtensionInstallResult> {
+        let id = staged.id.clone();
+        let replaced = staged.existed;
+        let new_version = staged.manifest.extension.version.clone();
+        let has_upcalls = !staged.manifest.permissions.upcalls.is_empty();
+        let prev_epoch = self
+            .gateway
+            .upgrade()
+            .and_then(|gw| gw.extension_session_epoch(&id.source_id()))
+            .unwrap_or(0);
+
+        // Phase 1.5: stop any existing process BEFORE swapping `<id>/bundle/` (Windows-safe & race-free).
+        let prev_ctx = self.suspend_existing_if_present(&id).await?;
+        let prev_state = prev_ctx.as_ref().map(|(prev, _)| prev.state.clone());
+
+        // Phase 2: atomic swap preserving previous bundle in `.rollback-*`.
+        let disk = self.disk.clone();
+        let commit_res = tokio::task::spawn_blocking(move || {
+            disk.commit_staged_with_backup(staged, enable, now_ms, prev_state)
+        })
+        .await
+        .map_err(|err| ServerError::Config(format!("extension swap task panicked: {err}")))?;
+
+        let (installed, rollback_backup) = match commit_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                if let Some((prev_installed, tx)) = prev_ctx {
+                    let _ = send_supervisor_command(&id, &tx, |ack| SupervisorCommand::Reload {
+                        installed: Box::new(prev_installed),
+                        ack,
+                    })
+                    .await;
+                }
+                return Err(err);
+            }
+        };
+
+        // Phase 3: reload existing supervisor or spawn fresh supervisor.
+        let target_generation = self
+            .activate_handle_locked(installed, prev_ctx.as_ref().map(|(_, tx)| tx))
+            .await?;
+
+        if !enable {
+            commit_rollback_backup(rollback_backup).await;
+            return Ok(ExtensionInstallResult {
+                extension: self.summary_for(&id)?,
+                replaced,
+            });
+        }
+
+        // Phase 4: event-driven readiness probe -> commit backup OR auto-rollback upgrade.
+        match self
+            .wait_for_readiness(&id, prev_epoch, target_generation, has_upcalls)
+            .await
+        {
+            ReadinessOutcome::Ready => {
+                commit_rollback_backup(rollback_backup).await;
+                Ok(ExtensionInstallResult {
+                    extension: self.summary_for(&id)?,
+                    replaced,
+                })
+            }
+            failure @ (ReadinessOutcome::Failed(_) | ReadinessOutcome::TimedOut) => {
+                if replaced && let Some(backup) = rollback_backup {
+                    let reason = self.describe_readiness_failure(&id, failure);
+                    let restored_version = self
+                        .rollback_failed_upgrade(&id, backup, prev_ctx.as_ref().map(|(_, tx)| tx))
+                        .await?;
+                    return Err(ServerError::UpgradeRolledBack {
+                        id: id.to_string(),
+                        failed_version: new_version,
+                        restored_version,
+                        reason,
+                    });
+                }
+                commit_rollback_backup(rollback_backup).await;
+                Ok(ExtensionInstallResult {
+                    extension: self.summary_for(&id)?,
+                    replaced,
+                })
+            }
+        }
+    }
+
+    async fn suspend_existing_if_present(
+        &self,
+        id: &ExtensionId,
+    ) -> Result<Option<(InstalledExtension, mpsc::UnboundedSender<SupervisorCommand>)>> {
+        let existing = {
+            let map = self
+                .handles
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.get(id).map(|h| {
+                let installed = h
+                    .snapshot
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .installed
+                    .clone();
+                (installed, h.cmd_tx.clone())
+            })
+        };
+        if let Some((prev_installed, tx)) = existing {
+            send_supervisor_command(id, &tx, |ack| SupervisorCommand::Suspend { ack }).await?;
+            Ok(Some((prev_installed, tx)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn activate_handle_locked(
+        &self,
+        installed: InstalledExtension,
+        existing_tx: Option<&mpsc::UnboundedSender<SupervisorCommand>>,
+    ) -> Result<u64> {
         let id = installed.id.clone();
-        let enabled = installed.state.enabled;
-
-        let existing_tx = self
-            .handles
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&id)
-            .map(|h| h.cmd_tx.clone());
-
         if let Some(tx) = existing_tx {
-            send_supervisor_command(&id, &tx, |ack| SupervisorCommand::Reload {
+            send_supervisor_command(&id, tx, |ack| SupervisorCommand::Reload {
                 installed: Box::new(installed),
                 ack,
             })
-            .await?;
+            .await
         } else {
+            let enabled = installed.state.enabled;
             let handle = spawn_extension_supervisor(installed, self.deps.clone());
             self.handles
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(id.clone(), handle);
+                .insert(id, handle);
+            Ok(u64::from(enabled))
         }
+    }
 
-        if enabled {
-            self.wait_until_connected_or_failed(&id).await;
+    async fn rollback_failed_upgrade(
+        &self,
+        id: &ExtensionId,
+        backup: RollbackBackup,
+        existing_tx: Option<&mpsc::UnboundedSender<SupervisorCommand>>,
+    ) -> Result<String> {
+        let tx = match existing_tx {
+            Some(tx) => Some(tx.clone()),
+            None => self
+                .handles
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(id)
+                .map(|h| h.cmd_tx.clone()),
+        };
+        if let Some(tx) = &tx {
+            let _ = send_supervisor_command(id, tx, |ack| SupervisorCommand::Suspend { ack }).await;
         }
-        let summary = self.summary_for(&id)?;
-        Ok(ExtensionInstallResult {
-            extension: summary,
-            replaced,
-        })
+        let disk = self.disk.clone();
+        let restored = tokio::task::spawn_blocking(move || backup.restore(&disk))
+            .await
+            .map_err(|err| {
+                ServerError::Config(format!("extension rollback task panicked: {err}"))
+            })??;
+        let restored_version = restored.manifest.extension.version.clone();
+        let restored_enabled = restored.state.enabled;
+        let restored_has_upcalls = !restored.manifest.permissions.upcalls.is_empty();
+        let prev_epoch = self
+            .gateway
+            .upgrade()
+            .and_then(|gw| gw.extension_session_epoch(&id.source_id()))
+            .unwrap_or(0);
+
+        let generation = if let Some(tx) = &tx {
+            send_supervisor_command(id, tx, |ack| SupervisorCommand::Reload {
+                installed: Box::new(restored),
+                ack,
+            })
+            .await?
+        } else {
+            let handle = spawn_extension_supervisor(restored, self.deps.clone());
+            self.handles
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(id.clone(), handle);
+            u64::from(restored_enabled)
+        };
+        if restored_enabled {
+            let _ = self
+                .wait_for_readiness(id, prev_epoch, generation, restored_has_upcalls)
+                .await;
+        }
+        warn!(
+            extension_id = %id,
+            restored_version = %restored_version,
+            "rolled back failed extension upgrade to previous healthy version"
+        );
+        Ok(restored_version)
+    }
+
+    fn describe_readiness_failure(&self, id: &ExtensionId, failure: ReadinessOutcome) -> String {
+        let base = match failure {
+            ReadinessOutcome::Failed(reason) => reason,
+            ReadinessOutcome::TimedOut => format!(
+                "timed out waiting {}s for extension readiness handshake",
+                CONNECT_WAIT_TIMEOUT.as_secs()
+            ),
+            ReadinessOutcome::Ready => String::new(),
+        };
+        let tail = self
+            .handles
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(id)
+            .and_then(|h| {
+                let lines = h
+                    .snapshot
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .stderr_tail_snapshot();
+                lines.last().cloned()
+            });
+        match tail {
+            Some(line) if !line.is_empty() => format!("{base}; last stderr: {line}"),
+            _ => base,
+        }
     }
 
     /// Stops, uninstalls, and deterministically wipes bundle files, `StateStore` (`ext:<id>:*`),
-    /// `StaticSlot`s (`ext:<id>:*`), and host `SecretStore` namespace `<id>`.
+    /// `StaticSlot`s (`ext:<id>:*`), inference limiter windows, and host `SecretStore` namespace.
     pub async fn remove_extension(&self, id: &str) -> Result<ExtensionRemoveResult> {
         let ext_id = parse_extension_id(id)?;
         let _guard = self.op_lock.lock().await;
@@ -321,7 +533,6 @@ impl ExtensionHost {
                 ServerError::Config(format!("extension remove task panicked: {err}"))
             })??;
 
-        // Deterministically wipe all host-managed state, prompt slots, and secrets for `ext_id`.
         let state_prefix = ext_id.state_prefix();
         let slot_prefix = ext_id.slot_prefix();
         let state_entries = self.state.scan_all(&state_prefix).await?;
@@ -330,7 +541,10 @@ impl ExtensionHost {
             self.state.delete(&key).await?;
         }
         let wiped_slots = match self.gateway.upgrade() {
-            Some(gw) => gw.delete_static_slots_with_prefix(&slot_prefix).await?,
+            Some(gw) => {
+                gw.clear_extension_inference_state(&ext_id);
+                gw.delete_static_slots_with_prefix(&slot_prefix).await?
+            }
             None => 0,
         };
         let wiped_secrets = match &self.secrets {
@@ -351,7 +565,7 @@ impl ExtensionHost {
     pub async fn set_enabled(&self, id: &str, enabled: bool) -> Result<ExtensionSummary> {
         let ext_id = parse_extension_id(id)?;
         let _guard = self.op_lock.lock().await;
-        let (tx, mut disk_state) = {
+        let (tx, mut disk_state, has_upcalls) = {
             let map = self
                 .handles
                 .read()
@@ -359,15 +573,21 @@ impl ExtensionHost {
             let handle = map.get(&ext_id).ok_or_else(|| {
                 ServerError::InvalidArgument(format!("extension '{ext_id}' not found"))
             })?;
-            let state = handle
+            let snap = handle
                 .snapshot
                 .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .installed
-                .state
-                .clone();
-            (handle.cmd_tx.clone(), state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                handle.cmd_tx.clone(),
+                snap.installed.state.clone(),
+                !snap.installed.manifest.permissions.upcalls.is_empty(),
+            )
         };
+        let prev_epoch = self
+            .gateway
+            .upgrade()
+            .and_then(|gw| gw.extension_session_epoch(&ext_id.source_id()))
+            .unwrap_or(0);
         disk_state.enabled = enabled;
         let disk = self.disk.clone();
         let ext_id_disk = ext_id.clone();
@@ -377,13 +597,14 @@ impl ExtensionHost {
                 ServerError::Config(format!("extension save_state task panicked: {err}"))
             })??;
 
-        send_supervisor_command(&ext_id, &tx, |ack| SupervisorCommand::SetEnabled {
-            enabled,
-            ack,
+        let generation = send_supervisor_command(&ext_id, &tx, |ack| {
+            SupervisorCommand::SetEnabled { enabled, ack }
         })
         .await?;
         if enabled {
-            self.wait_until_connected_or_failed(&ext_id).await;
+            let _ = self
+                .wait_for_readiness(&ext_id, prev_epoch, generation, has_upcalls)
+                .await;
         }
         self.summary_for(&ext_id)
     }
@@ -400,6 +621,12 @@ impl ExtensionHost {
                 ServerError::Config(format!("extension reload task panicked: {err}"))
             })??;
         let enabled = installed.state.enabled;
+        let has_upcalls = !installed.manifest.permissions.upcalls.is_empty();
+        let prev_epoch = self
+            .gateway
+            .upgrade()
+            .and_then(|gw| gw.extension_session_epoch(&ext_id.source_id()))
+            .unwrap_or(0);
         let tx = {
             let map = self
                 .handles
@@ -409,44 +636,75 @@ impl ExtensionHost {
                 ServerError::InvalidArgument(format!("extension '{ext_id}' not found"))
             })?
         };
-        send_supervisor_command(&ext_id, &tx, |ack| SupervisorCommand::Reload {
+        let generation = send_supervisor_command(&ext_id, &tx, |ack| SupervisorCommand::Reload {
             installed: Box::new(installed),
             ack,
         })
         .await?;
         if enabled {
-            self.wait_until_connected_or_failed(&ext_id).await;
+            let _ = self
+                .wait_for_readiness(&ext_id, prev_epoch, generation, has_upcalls)
+                .await;
         }
         self.summary_for(&ext_id)
     }
 
-    async fn wait_until_connected_or_failed(&self, id: &ExtensionId) {
+    /// Event-driven readiness probe backed by `Gateway::subscribe_extension_sessions` and the
+    /// supervisor's `state_rx` `watch` channel (zero polling).
+    async fn wait_for_readiness(
+        &self,
+        id: &ExtensionId,
+        prev_epoch: u64,
+        target_generation: u64,
+        has_upcalls: bool,
+    ) -> ReadinessOutcome {
+        let Some(mut state_rx) = self
+            .handles
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(id)
+            .map(|h| h.state_rx.clone())
+        else {
+            return ReadinessOutcome::Failed("extension handle disappeared".to_owned());
+        };
+
+        if !has_upcalls {
+            return wait_zero_upcall_stability(&mut state_rx, target_generation).await;
+        }
+
+        let Some(gw) = self.gateway.upgrade() else {
+            return ReadinessOutcome::Failed("gateway shut down".to_owned());
+        };
         let source_id = id.source_id();
+        let mut session_rx = gw.subscribe_extension_sessions();
         let deadline = tokio::time::Instant::now() + CONNECT_WAIT_TIMEOUT;
-        while tokio::time::Instant::now() < deadline {
-            if let Some(gw) = self.gateway.upgrade()
-                && gw.extension_session_epoch(&source_id).is_some()
+
+        loop {
+            if gw
+                .extension_session_epoch(&source_id)
+                .is_some_and(|ep| ep > prev_epoch)
             {
-                return;
+                return ReadinessOutcome::Ready;
             }
-            let terminal = self
-                .handles
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(id)
-                .is_some_and(|h| {
-                    matches!(
-                        h.snapshot
-                            .read()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .state,
-                        ExtensionRuntimeState::Failed | ExtensionRuntimeState::Disabled
-                    )
-                });
-            if terminal {
-                return;
+            if let Some(outcome) = inspect_supervisor_failure(&state_rx, target_generation) {
+                return outcome;
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+
+            let sleep = tokio::time::sleep_until(deadline);
+            tokio::select! {
+                biased;
+                res = session_rx.changed() => {
+                    if res.is_err() {
+                        return ReadinessOutcome::Failed("gateway session watch closed".to_owned());
+                    }
+                }
+                res = state_rx.changed() => {
+                    if res.is_err() {
+                        return ReadinessOutcome::Failed("extension supervisor exited".to_owned());
+                    }
+                }
+                () = sleep => return ReadinessOutcome::TimedOut,
+            }
         }
     }
 
@@ -468,11 +726,65 @@ impl ExtensionHost {
     }
 }
 
-async fn send_supervisor_command(
+async fn wait_zero_upcall_stability(
+    state_rx: &mut watch::Receiver<SupervisorStatus>,
+    target_generation: u64,
+) -> ReadinessOutcome {
+    let deadline = tokio::time::Instant::now() + ZERO_UPCALL_STABILITY_WAIT;
+    loop {
+        if let Some(outcome) = inspect_supervisor_failure(state_rx, target_generation) {
+            return outcome;
+        }
+        let sleep = tokio::time::sleep_until(deadline);
+        tokio::select! {
+            biased;
+            res = state_rx.changed() => {
+                if res.is_err() {
+                    return ReadinessOutcome::Failed("extension supervisor exited".to_owned());
+                }
+            }
+            () = sleep => return ReadinessOutcome::Ready,
+        }
+    }
+}
+
+fn inspect_supervisor_failure(
+    state_rx: &watch::Receiver<SupervisorStatus>,
+    target_generation: u64,
+) -> Option<ReadinessOutcome> {
+    let status = state_rx.borrow();
+    if status.generation < target_generation {
+        return None;
+    }
+    match status.state {
+        ExtensionRuntimeState::Degraded | ExtensionRuntimeState::Failed => {
+            Some(ReadinessOutcome::Failed(
+                status
+                    .last_error
+                    .clone()
+                    .unwrap_or_else(|| "extension process exited prematurely".to_owned()),
+            ))
+        }
+        ExtensionRuntimeState::Disabled => {
+            Some(ReadinessOutcome::Failed("extension is disabled".to_owned()))
+        }
+        ExtensionRuntimeState::Starting
+        | ExtensionRuntimeState::Running
+        | ExtensionRuntimeState::Stopped => None,
+    }
+}
+
+async fn commit_rollback_backup(backup: Option<RollbackBackup>) {
+    if let Some(b) = backup {
+        let _ = tokio::task::spawn_blocking(move || b.commit()).await;
+    }
+}
+
+async fn send_supervisor_command<T>(
     id: &ExtensionId,
     tx: &mpsc::UnboundedSender<SupervisorCommand>,
-    build: impl FnOnce(oneshot::Sender<()>) -> SupervisorCommand,
-) -> Result<()> {
+    build: impl FnOnce(oneshot::Sender<T>) -> SupervisorCommand,
+) -> Result<T> {
     let (ack_tx, ack_rx) = oneshot::channel();
     tx.send(build(ack_tx)).map_err(|_| {
         ServerError::Config(format!(
@@ -480,7 +792,7 @@ async fn send_supervisor_command(
         ))
     })?;
     match tokio::time::timeout(COMMAND_ACK_TIMEOUT, ack_rx).await {
-        Ok(Ok(())) => Ok(()),
+        Ok(Ok(val)) => Ok(val),
         Ok(Err(_)) => Err(ServerError::Config(format!(
             "supervisor for extension '{id}' dropped before acknowledging command"
         ))),

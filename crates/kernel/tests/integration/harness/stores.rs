@@ -127,6 +127,17 @@ impl BlobStore for TestBlobStore {
         Ok(())
     }
 
+    async fn delete_unpinned(&self, id: &BlobId) -> kernel::Result<bool> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.pinned.contains(id) {
+            return Ok(false);
+        }
+        Ok(state.blobs.remove(id).is_some())
+    }
+
     async fn sweep_expired(&self, cutoff_ms: i64) -> kernel::Result<u64> {
         let mut state = self
             .state

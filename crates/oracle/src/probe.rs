@@ -140,6 +140,10 @@ impl BlobStore for NullBlobStore {
         Ok(())
     }
 
+    async fn delete_unpinned(&self, _id: &BlobId) -> kernel::Result<bool> {
+        Ok(false)
+    }
+
     async fn sweep_expired(&self, _cutoff_ms: i64) -> kernel::Result<u64> {
         Ok(0)
     }

@@ -193,6 +193,36 @@ impl BlobStore for SqliteFsBlobStore {
             .await
     }
 
+    async fn delete_unpinned(&self, id: &BlobId) -> Result<bool> {
+        let target = id.clone();
+        let cas = self.cas.clone();
+        self.db
+            .write_conn(move |conn| {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|err| map_sqlite_err("begin blob delete transaction", &err))?;
+                let removed = tx
+                    .execute(
+                        "DELETE FROM blobs WHERE id = ?1 AND pinned = 0",
+                        params![target.as_str()],
+                    )
+                    .map_err(|err| map_sqlite_err("delete unpinned blob", &err))?;
+                tx.commit()
+                    .map_err(|err| map_sqlite_err("commit blob delete", &err))?;
+                if removed > 0
+                    && let Err(err) = cas.remove_if_exists_sync(&target)
+                {
+                    tracing::warn!(
+                        blob_id = %target,
+                        error = %err,
+                        "failed to unlink deleted unpinned blob file after metadata deletion"
+                    );
+                }
+                Ok(removed > 0)
+            })
+            .await
+    }
+
     async fn sweep_expired(&self, cutoff_ms: i64) -> Result<u64> {
         let cas = self.cas.clone();
         self.db

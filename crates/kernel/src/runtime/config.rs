@@ -12,7 +12,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use proto::identity::FieldPatch;
-use proto::runtime::{RuntimeConfigPatch, RuntimeConfigView};
+use proto::runtime::{ExtensionInferenceGuardrails, RuntimeConfigPatch, RuntimeConfigView};
 
 use crate::capability::RunBudget;
 use crate::error::{KernelError, Result};
@@ -41,6 +41,7 @@ pub(crate) struct LiveConfigSnapshot {
     pub(crate) bot_compaction_watermark_pct: u8,
     pub(crate) bot_min_recent_steps: usize,
     pub(crate) bot_max_status_note_bytes: usize,
+    pub(crate) extension_inference: ExtensionInferenceGuardrails,
 }
 
 impl LiveConfigSnapshot {
@@ -81,6 +82,7 @@ impl LiveConfigSnapshot {
             bot_compaction_watermark_pct: self.bot_compaction_watermark_pct,
             bot_min_recent_steps: self.bot_min_recent_steps,
             bot_max_status_note_bytes: self.bot_max_status_note_bytes,
+            extension_inference: self.extension_inference.clone(),
         }
     }
 }
@@ -280,6 +282,16 @@ fn apply_guardrail_and_bot_patch(
     }
     if let Some(v) = patch.bot_max_status_note_bytes {
         next.bot_max_status_note_bytes = v;
+    }
+    if let Some(guardrails) = &patch.extension_inference {
+        if let Some(max_cost) = guardrails.max_daily_cost_usd
+            && (!max_cost.is_finite() || max_cost < 0.0)
+        {
+            return Err(KernelError::InvalidArgument(
+                "'extension_inference.max_daily_cost_usd' must be finite and >= 0.0".to_owned(),
+            ));
+        }
+        next.extension_inference = guardrails.clone();
     }
     Ok(())
 }

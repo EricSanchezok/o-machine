@@ -13,6 +13,7 @@ pub use proto::permissions::{TokenPolicy, TokenSummary};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
+use crate::cancel::CancelToken;
 use crate::error::{KernelError, Result};
 use crate::gateway::Gateway;
 use crate::store::StateStore;
@@ -33,6 +34,7 @@ struct TokenRecord {
     digest: [u8; 32],
     policy: TokenPolicy,
     persisted: bool,
+    revoked: CancelToken,
 }
 
 /// Thread-safe bearer-token directory storing only 32-byte SHA-256 digests and verifying
@@ -93,6 +95,7 @@ impl TokenStore {
                 digest,
                 policy,
                 persisted: false,
+                revoked: CancelToken::new(),
             });
         }
         Ok(())
@@ -103,31 +106,42 @@ impl TokenStore {
             return None;
         }
         let digest = sha256_digest(raw_token.as_bytes());
-        let mut records = self
-            .records
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let revoked_id = records
-            .iter()
-            .find(|rec| !rec.persisted && ct_eq_32(&rec.digest, &digest))
-            .map(|rec| rec.id.clone());
-        if revoked_id.is_some() {
-            records.retain(|rec| rec.persisted || !ct_eq_32(&rec.digest, &digest));
+        let removed: Vec<(String, CancelToken)> = {
+            let mut records = self
+                .records
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut matched = Vec::new();
+            records.retain(|rec| {
+                if !rec.persisted && ct_eq_32(&rec.digest, &digest) {
+                    matched.push((rec.id.clone(), rec.revoked.clone()));
+                    false
+                } else {
+                    true
+                }
+            });
+            matched
+        };
+        for (_, revoked) in &removed {
+            revoked.cancel();
         }
-        revoked_id
+        removed.into_iter().next().map(|(id, _)| id)
     }
 
-    pub(super) fn authenticate_with_id(&self, raw_token: &str) -> Result<(String, TokenPolicy)> {
+    pub(super) fn authenticate_with_revocation(
+        &self,
+        raw_token: &str,
+    ) -> Result<(String, TokenPolicy, CancelToken)> {
         let candidate = sha256_digest(raw_token.as_bytes());
         let records = self
             .records
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        let mut matched: Option<(String, TokenPolicy)> = None;
+        let mut matched: Option<(String, TokenPolicy, CancelToken)> = None;
         for rec in records.iter() {
             if ct_eq_32(&candidate, &rec.digest) {
-                matched = Some((rec.id.clone(), rec.policy.clone()));
+                matched = Some((rec.id.clone(), rec.policy.clone(), rec.revoked.clone()));
             }
         }
 
@@ -135,6 +149,11 @@ impl TokenStore {
             return Err(KernelError::Unauthorized("missing bearer token".to_owned()));
         }
         matched.ok_or_else(|| KernelError::Unauthorized("invalid bearer token".to_owned()))
+    }
+
+    pub(super) fn authenticate_with_id(&self, raw_token: &str) -> Result<(String, TokenPolicy)> {
+        self.authenticate_with_revocation(raw_token)
+            .map(|(id, policy, _)| (id, policy))
     }
 
     pub(super) fn authenticate(&self, raw_token: &str) -> Result<TokenPolicy> {
@@ -185,6 +204,7 @@ impl TokenStore {
             digest,
             policy,
             persisted: true,
+            revoked: CancelToken::new(),
         });
         Ok(())
     }
@@ -198,13 +218,26 @@ impl TokenStore {
         let key = format!("{TOKEN_STATE_PREFIX}{id}");
         state.delete(&key).await?;
 
-        let mut records = self
-            .records
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let before = records.len();
-        records.retain(|rec| rec.id != id);
-        Ok(records.len() < before)
+        let removed: Vec<CancelToken> = {
+            let mut records = self
+                .records
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut matched = Vec::new();
+            records.retain(|rec| {
+                if rec.id == id {
+                    matched.push(rec.revoked.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            matched
+        };
+        for revoked in &removed {
+            revoked.cancel();
+        }
+        Ok(!removed.is_empty())
     }
 
     pub(super) async fn reload_from_state(&self, state: &dyn StateStore) -> Result<usize> {
@@ -222,6 +255,7 @@ impl TokenStore {
                 digest,
                 policy: parsed.policy,
                 persisted: true,
+                revoked: CancelToken::new(),
             });
         }
 

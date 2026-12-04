@@ -357,6 +357,11 @@ pub trait BlobStore: Send + Sync {
     /// Promotes the given [`BlobId`]s from ephemeral TTL state to permanent retention.
     async fn pin(&self, ids: &[BlobId]) -> Result<()>;
 
+    /// Atomically removes a single blob if and only if it is NOT pinned (`pinned == 0`).
+    ///
+    /// Returns `Ok(true)` if the unpinned blob was deleted, or `Ok(false)` when absent or pinned.
+    async fn delete_unpinned(&self, id: &BlobId) -> Result<bool>;
+
     /// Garbage-collects unpinned ephemeral blobs whose last-touched timestamp is strictly older
     /// than `cutoff_ms`, returning the count of removed blobs.
     async fn sweep_expired(&self, cutoff_ms: i64) -> Result<u64>;

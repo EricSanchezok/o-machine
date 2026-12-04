@@ -247,11 +247,12 @@ async fn verify_install_guards_and_install(
         .upload(BlobData::new(
             "application/gzip",
             Some("probe.tar.gz".to_owned()),
-            archive,
+            archive.clone(),
         ))
         .await?;
 
-    // C1 regression: mismatched expected_manifest_sha256 must be rejected before installation.
+    // C1 regression: mismatched expected_manifest_sha256 must be rejected before installation,
+    // AND the temporary unpinned upload blob must be cleaned up automatically.
     let mismatch = admin
         .extensions()
         .install(&ExtensionInstallRequest {
@@ -266,11 +267,23 @@ async fn verify_install_guards_and_install(
         "ext.install must reject mismatched expected_manifest_sha256"
     );
     assert!(!daemon.layout().extensions_dir().join("probe").exists());
+    assert!(
+        admin.blobs().head(&blob.id).await.is_err(),
+        "temporary unpinned install blob must be deleted even after failed install"
+    );
 
+    let blob2 = admin
+        .blobs()
+        .upload(BlobData::new(
+            "application/gzip",
+            Some("probe.tar.gz".to_owned()),
+            archive,
+        ))
+        .await?;
     let installed = admin
         .extensions()
         .install(&ExtensionInstallRequest {
-            blob_id: blob.id,
+            blob_id: blob2.id.clone(),
             expected_manifest_sha256: Some(manifest_sha256),
             enable: true,
             replace: false,
@@ -279,6 +292,10 @@ async fn verify_install_guards_and_install(
     assert_eq!(installed.extension.id.as_str(), "probe");
     assert!(!installed.replaced);
     assert!(installed.extension.pid.is_some());
+    assert!(
+        admin.blobs().head(&blob2.id).await.is_err(),
+        "temporary unpinned install blob must be deleted after successful install"
+    );
 
     // Cross-extension control_namespaces conflict must be rejected at install time.
     let conflict_dir = scratch_root.join("conflict-bundle");
@@ -451,5 +468,256 @@ async fn verify_lifecycle_and_wipe(
     assert!(!daemon.layout().extensions_dir().join("probe").exists());
     assert!(!daemon.layout().secrets_dir().join("probe.json").exists());
     assert!(admin.extensions().list().await?.is_empty());
+    Ok(())
+}
+
+#[cfg(unix)]
+fn build_zero_upcall_bundle(
+    bundle_dir: &Path,
+    id: &str,
+    version: &str,
+    script: &str,
+) -> Result<(Vec<u8>, String), Box<dyn std::error::Error>> {
+    let _ = fs::remove_dir_all(bundle_dir);
+    fs::create_dir_all(bundle_dir.join("bin"))?;
+    let manifest = format!(
+        r#"
+schema_version = 1
+
+[extension]
+id = "{id}"
+version = "{version}"
+name = "Worker {id}"
+protocol = "om-ext/0-alpha"
+
+[runtime]
+command = "bin/run-worker"
+
+[permissions]
+syscalls = ["storage"]
+"#
+    );
+    fs::write(bundle_dir.join("extension.toml"), manifest)?;
+    let bin_path = bundle_dir.join("bin/run-worker");
+    fs::write(&bin_path, script)?;
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o700))?;
+    }
+    let (_, archive) = pack_extension_bundle_tar_gz(bundle_dir)?;
+    let (_, manifest_sha256) = read_manifest_with_sha256_from_tar_gz(&archive)?;
+    Ok((archive, manifest_sha256))
+}
+
+#[cfg(unix)]
+async fn upload_and_install(
+    admin: &OMachineClient,
+    archive: Vec<u8>,
+    sha: String,
+    replace: bool,
+) -> gateway::Result<proto::ExtensionInstallResult> {
+    let blob = admin
+        .blobs()
+        .upload(BlobData::new(
+            "application/gzip",
+            Some("worker.tar.gz".to_owned()),
+            archive,
+        ))
+        .await?;
+    admin
+        .extensions()
+        .install(&ExtensionInstallRequest {
+            blob_id: blob.id,
+            expected_manifest_sha256: Some(sha),
+            enable: true,
+            replace,
+        })
+        .await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn extension_host_graceful_shutdown_transactional_rollback_and_pinned_blob_preservation()
+-> TestResult {
+    let tmp = TempDir::new("wave-c1")?;
+    let data_dir = tmp.0.join("server-data");
+    fs::create_dir_all(&data_dir)?;
+    let mut cfg = DaemonConfig::default();
+    "127.0.0.1:0".clone_into(&mut cfg.server.bind);
+    let daemon = ServerDaemon::start(DaemonStartOptions {
+        data_dir,
+        config: cfg,
+        oracle_override: Some(Arc::new(DummyOracle)),
+        startup_pairing: StartupPairingPolicy::Always,
+    })
+    .await?;
+
+    let uri = daemon
+        .startup_pairing()
+        .ok_or("missing startup pairing ticket")?
+        .uri
+        .clone();
+    let admin = OMachineClient::pair_from_uri(
+        &uri,
+        PairOptions::for_surface("cli", Some("wave-c1-test".to_owned())),
+    )
+    .await?
+    .client;
+
+    verify_graceful_term_flush_and_revoke(&admin, &tmp.0, &daemon).await?;
+    verify_upgrade_rollback_and_pinned_blob(&admin, &tmp.0, &daemon).await?;
+    daemon.shutdown().await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn verify_graceful_term_flush_and_revoke(
+    admin: &OMachineClient,
+    scratch: &Path,
+    daemon: &ServerDaemon,
+) -> TestResult {
+    let v1_script = concat!(
+        "#!/bin/sh\n",
+        "set -eu\n",
+        "printf '%s' \"$OMACHINE_EXT_TOKEN\" > \"$OMACHINE_EXT_DATA_DIR/token.txt\"\n",
+        "printf '%s' \"$OMACHINE_EXT_ENDPOINT\" > \"$OMACHINE_EXT_DATA_DIR/endpoint.txt\"\n",
+        "on_term() {\n",
+        "  printf 'term' > \"$OMACHINE_EXT_DATA_DIR/got_term.txt\"\n",
+        "  sleep 0.35\n",
+        "  exit 0\n",
+        "}\n",
+        "trap on_term TERM INT\n",
+        "while true; do sleep 0.05; done\n",
+    );
+    let (v1_archive, v1_sha) =
+        build_zero_upcall_bundle(&scratch.join("v1"), "worker", "0.1.0", v1_script)?;
+    let inst1 = upload_and_install(admin, v1_archive, v1_sha, false).await?;
+    assert_eq!(inst1.extension.version, "0.1.0");
+    assert!(inst1.extension.pid.is_some());
+
+    let ext_data = daemon.layout().extensions_dir().join("worker/data");
+    let ext_token = wait_for_file(&ext_data.join("token.txt")).await?;
+    let ext_endpoint = wait_for_file(&ext_data.join("endpoint.txt")).await?;
+
+    // SIGTERM arrives BEFORE token revocation, allowing a final `state.set` flush while stopping,
+    // then the token is rejected immediately once the process exits.
+    let admin_bg = admin.clone();
+    let disable_task = tokio::spawn(async move { admin_bg.extensions().disable("worker").await });
+    let _ = wait_for_file(&ext_data.join("got_term.txt")).await?;
+    let ext_client = OMachineClient::new(ClientConfig::new(&ext_endpoint, &ext_token))?;
+    ext_client
+        .state()
+        .set("graceful_flush", Value::String("persisted".to_owned()))
+        .await?;
+    let disabled = disable_task.await??;
+    assert_eq!(disabled.state, ExtensionRuntimeState::Disabled);
+    assert!(
+        ext_client.state().get("graceful_flush").await.is_err(),
+        "ephemeral token must be revoked immediately after process exit"
+    );
+    assert_eq!(
+        admin.state().get("ext:worker:graceful_flush").await?,
+        Some(Value::String("persisted".to_owned()))
+    );
+
+    let reenabled = admin.extensions().enable("worker").await?;
+    assert!(reenabled.enabled && reenabled.pid.is_some());
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn verify_upgrade_rollback_and_pinned_blob(
+    admin: &OMachineClient,
+    scratch: &Path,
+    daemon: &ServerDaemon,
+) -> TestResult {
+    // Failed upgrade (v0.2.0-bad exits immediately with code 1) MUST auto-rollback to v0.1.0.
+    let bad_script = "#!/bin/sh\necho 'fatal-v2-crash' >&2\nexit 1\n";
+    let (bad_archive, bad_sha) =
+        build_zero_upcall_bundle(&scratch.join("v2-bad"), "worker", "0.2.0-bad", bad_script)?;
+    let bad_res = upload_and_install(admin, bad_archive, bad_sha, true).await;
+    let Err(bad_err) = bad_res else {
+        return Err("broken v0.2.0-bad upgrade must fail and roll back".into());
+    };
+    let msg = bad_err.to_string();
+    assert!(
+        msg.contains("automatically rolled back to v0.1.0") && msg.contains("fatal-v2-crash"),
+        "expected rollback diagnostic with stderr tail, got: {msg}"
+    );
+    let after_rb = admin.extensions().get("worker").await?;
+    assert_eq!(after_rb.summary.version, "0.1.0");
+    assert!(after_rb.summary.enabled && after_rb.summary.pid.is_some());
+    assert_no_temp_extension_dirs(daemon.layout().extensions_dir())?;
+
+    // Healthy upgrade to v0.2.0 using a PINNED blob succeeds AND preserves the pinned blob.
+    let v2_script = "#!/bin/sh\ntrap 'exit 0' TERM INT\nwhile true; do sleep 0.1; done\n";
+    let (v2_archive, v2_sha) =
+        build_zero_upcall_bundle(&scratch.join("v2-ok"), "worker", "0.2.0", v2_script)?;
+    let pinned_blob = admin
+        .blobs()
+        .upload(BlobData::new(
+            "application/gzip",
+            Some("worker-v2.tar.gz".to_owned()),
+            v2_archive,
+        ))
+        .await?;
+    // Pin the uploaded archive blob through the real pin-before-append timeline path.
+    admin
+        .timeline()
+        .submit(&gateway::TimelineSubmitRequest {
+            parts: vec![Part::Blob {
+                id: pinned_blob.id.clone(),
+                mime: "application/gzip".to_owned(),
+                name: Some("worker-v2.tar.gz".to_owned()),
+            }],
+            priority: proto::Priority::Low,
+            source_kind: Some("test".to_owned()),
+            source_id: None,
+            idempotency_key: Some("pin-worker-v2".to_owned()),
+            meta: proto::Map::new(),
+        })
+        .await?;
+    let upgraded = admin
+        .extensions()
+        .install(&ExtensionInstallRequest {
+            blob_id: pinned_blob.id.clone(),
+            expected_manifest_sha256: Some(v2_sha),
+            enable: true,
+            replace: true,
+        })
+        .await?;
+    assert!(upgraded.replaced);
+    assert_eq!(upgraded.extension.version, "0.2.0");
+    assert!(upgraded.extension.pid.is_some());
+    assert!(
+        admin.blobs().head(&pinned_blob.id).await?.pinned,
+        "pinned blob matching an extension archive must never be deleted by ext.install"
+    );
+    assert_no_temp_extension_dirs(daemon.layout().extensions_dir())?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn assert_no_temp_extension_dirs(extensions_root: &Path) -> TestResult {
+    for entry in fs::read_dir(extensions_root)? {
+        let path = entry?.path();
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        assert!(
+            !name.starts_with(".staging-"),
+            "leftover staging dir found: {}",
+            path.display()
+        );
+        if path.is_dir() && !name.starts_with('.') {
+            for sub in fs::read_dir(&path)? {
+                let sub_path = sub?.path();
+                let sub_name = sub_path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                assert!(
+                    !sub_name.starts_with(".rollback-"),
+                    "leftover rollback dir found: {}",
+                    sub_path.display()
+                );
+            }
+        }
+    }
     Ok(())
 }

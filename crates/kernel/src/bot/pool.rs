@@ -852,7 +852,7 @@ impl BotPool {
 
     fn publish_bot_status(&self, record: &BotRecord, status: BotStatus, note: Option<&str>) {
         self.observe
-            .publish_with(|| ObserveEvent::BotStatusChanged {
+            .publish_fact_with(|| ObserveEvent::BotStatusChanged {
                 bot_id: record.id.clone(),
                 name: record.name.clone(),
                 status: status.as_str().to_owned(),
@@ -866,17 +866,18 @@ impl BotPool {
         aborted: bool,
         final_event_id: Option<u64>,
     ) {
-        self.observe.publish_with(|| ObserveEvent::TurnFinished {
-            actor: Actor::Bot {
-                id: record.id.clone(),
-                name: record.name.clone(),
-                role: Some(record.role.clone()),
-                hop: 0,
-            },
-            turn_id: 0,
-            aborted,
-            final_event_id,
-        });
+        self.observe
+            .publish_fact_with(|| ObserveEvent::TurnFinished {
+                actor: Actor::Bot {
+                    id: record.id.clone(),
+                    name: record.name.clone(),
+                    role: Some(record.role.clone()),
+                    hop: 0,
+                },
+                turn_id: 0,
+                aborted,
+                final_event_id,
+            });
     }
 
     async fn finalize_bot_run(
@@ -1070,7 +1071,7 @@ impl BotTurnHost<'_> {
             });
             self.pool
                 .observe
-                .publish_with(|| ObserveEvent::EventAppended { event: ev.clone() });
+                .publish_fact_with(|| ObserveEvent::EventAppended { event: ev.clone() });
             committed.push(ev);
         }
         if let Some(anchor) = &self.record.anchor {
@@ -1115,7 +1116,7 @@ impl TurnHost for BotTurnHost<'_> {
             .into_event();
         self.pool
             .observe
-            .publish_with(|| ObserveEvent::EventAppended { event: ev.clone() });
+            .publish_fact_with(|| ObserveEvent::EventAppended { event: ev.clone() });
         Ok(ev)
     }
 

@@ -131,6 +131,7 @@ async fn ctl(
                 op: op.to_owned(),
                 payload,
             },
+            &kernel::CancelToken::new(),
         )
         .await
 }

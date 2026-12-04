@@ -244,6 +244,7 @@ async fn start_stdio_gateway(
             syscalls: BTreeSet::from([SyscallScope::Storage, SyscallScope::Secrets]),
             hook_points: BTreeSet::new(),
             control_namespaces: BTreeSet::from([MCP_CONTROL_NAMESPACE.to_owned()]),
+            inference_models: BTreeSet::new(),
         }),
     )?;
 

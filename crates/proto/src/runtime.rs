@@ -46,6 +46,69 @@ pub struct RunBudget {
     pub max_cost_usd: Option<f64>,
 }
 
+/// Default per-call `max_tokens` ceiling applied to extension `inference.generate` calls (`4096`).
+pub const DEFAULT_EXT_INFER_MAX_OUTPUT_TOKENS: u32 = 4_096;
+/// Default concurrent in-flight `inference.generate` limit per extension (`4`).
+pub const DEFAULT_EXT_INFER_MAX_CONCURRENCY: usize = 4;
+/// Default sliding 60-second request rate limit per extension (`30` RPM).
+pub const DEFAULT_EXT_INFER_MAX_RPM: u32 = 30;
+/// Default sliding 60-second total token budget per extension (`100_000` TPM).
+pub const DEFAULT_EXT_INFER_MAX_TPM: u64 = 100_000;
+
+/// Host-enforced rate, concurrency, output-size, and daily budget guardrails for extension
+/// `inference.generate` Syscalls (hot-reloadable via `config.patch`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtensionInferenceGuardrails {
+    /// Maximum `max_tokens` per extension call (`4096` default; also applied when omitted; `0` = unlimited).
+    #[serde(default = "default_ext_infer_max_output_tokens")]
+    pub max_output_tokens: u32,
+    /// Maximum concurrent in-flight `inference.generate` calls per extension (`4` default; `0` = unlimited).
+    #[serde(default = "default_ext_infer_max_concurrency")]
+    pub max_concurrency: usize,
+    /// Sliding 60-second request cap per extension (`30` RPM default; `0` = unlimited).
+    #[serde(default = "default_ext_infer_max_rpm")]
+    pub max_requests_per_minute: u32,
+    /// Sliding 60-second cumulative token cap per extension (`100_000` TPM default; `0` = unlimited).
+    #[serde(default = "default_ext_infer_max_tpm")]
+    pub max_tokens_per_minute: u64,
+    /// Optional rolling 24-hour cumulative token ceiling per extension (`None` = unlimited).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_daily_tokens: Option<u64>,
+    /// Optional rolling 24-hour cumulative USD cost ceiling per extension (`None` = unlimited).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_daily_cost_usd: Option<f64>,
+}
+
+impl Default for ExtensionInferenceGuardrails {
+    fn default() -> Self {
+        Self {
+            max_output_tokens: DEFAULT_EXT_INFER_MAX_OUTPUT_TOKENS,
+            max_concurrency: DEFAULT_EXT_INFER_MAX_CONCURRENCY,
+            max_requests_per_minute: DEFAULT_EXT_INFER_MAX_RPM,
+            max_tokens_per_minute: DEFAULT_EXT_INFER_MAX_TPM,
+            max_daily_tokens: None,
+            max_daily_cost_usd: None,
+        }
+    }
+}
+
+const fn default_ext_infer_max_output_tokens() -> u32 {
+    DEFAULT_EXT_INFER_MAX_OUTPUT_TOKENS
+}
+
+const fn default_ext_infer_max_concurrency() -> usize {
+    DEFAULT_EXT_INFER_MAX_CONCURRENCY
+}
+
+const fn default_ext_infer_max_rpm() -> u32 {
+    DEFAULT_EXT_INFER_MAX_RPM
+}
+
+const fn default_ext_infer_max_tpm() -> u64 {
+    DEFAULT_EXT_INFER_MAX_TPM
+}
+
 /// Serializable read-only snapshot of all hot-reloadable runtime settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RuntimeConfigView {
@@ -89,6 +152,9 @@ pub struct RuntimeConfigView {
     pub bot_min_recent_steps: usize,
     /// Maximum UTF-8 bytes stored in `BotRecord::status_note` (`0` disables).
     pub bot_max_status_note_bytes: usize,
+    /// Host-enforced guardrails for extension `inference.generate` Syscalls.
+    #[serde(default)]
+    pub extension_inference: ExtensionInferenceGuardrails,
 }
 
 /// Partial hot-reload patch applied atomically via `Kernel::update_runtime_config` or Control Plane `"config.patch"`.
@@ -139,6 +205,9 @@ pub struct RuntimeConfigPatch {
     pub bot_min_recent_steps: Option<usize>,
     /// Updates `BotRecord::status_note` byte cap (`0` disables).
     pub bot_max_status_note_bytes: Option<usize>,
+    /// Replaces host-enforced extension `inference.generate` guardrails.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension_inference: Option<ExtensionInferenceGuardrails>,
 }
 
 impl RuntimeConfigPatch {
@@ -209,6 +278,9 @@ impl RuntimeConfigPatch {
         }
         if let Some(v) = next.bot_max_status_note_bytes {
             self.bot_max_status_note_bytes = Some(v);
+        }
+        if let Some(v) = &next.extension_inference {
+            self.extension_inference = Some(v.clone());
         }
     }
 }

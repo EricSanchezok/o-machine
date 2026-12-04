@@ -150,6 +150,7 @@ async fn before_input_rewrites_protects_label_and_rejects_on_data_and_timeline_s
                 op: "timeline.submit".to_owned(),
                 payload: json!({ "parts": [{ "type": "text", "text": "FORBIDDEN" }] }),
             },
+            &kernel::CancelToken::new(),
         )
         .await;
     assert!(!resp.ok);
@@ -409,6 +410,7 @@ async fn before_capability_heartbeat_approval_extends_timeout_and_honors_cancel(
                 op: "timeline.cancel".to_owned(),
                 payload: json!({}),
             },
+            &kernel::CancelToken::new(),
         )
         .await;
     assert!(cancel_resp.ok);
@@ -468,6 +470,7 @@ async fn observe_bus_emits_events_turns_usage_and_stream_without_blocking() -> T
                 op: "inference.generate".to_owned(),
                 payload: json!({ "prompt": "summarize" }),
             },
+            &kernel::CancelToken::new(),
         )
         .await;
     assert!(infer_resp.ok);
@@ -499,6 +502,7 @@ async fn ctrl(
             op: op.to_owned(),
             payload,
         },
+        &kernel::CancelToken::new(),
     )
     .await
 }

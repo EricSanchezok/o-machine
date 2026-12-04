@@ -595,6 +595,13 @@ async fn drive_extension_session(
             }
             maybe_in = conn.recv() => {
                 match maybe_in {
+                    Some(Ok(ExtensionServerFrame::Shutdown { reason })) => {
+                        return SessionOutcome {
+                            reason,
+                            retryable: false,
+                            healthy: true,
+                        };
+                    }
                     Some(Ok(cmd)) => {
                         received_any_cmd = true;
                         if send_event_cancellable(events_tx, ExtensionEvent::Frame(cmd), shutdown)

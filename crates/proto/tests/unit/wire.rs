@@ -9,7 +9,7 @@ use proto::event::{Part, Priority};
 use proto::hook::{
     BeforeCapabilityPayload, BeforeCapabilityVerdict, HookInput, HookMeta, HookOutput, HookPoint,
 };
-use proto::observe::{ObserveFilter, ObserveTopic};
+use proto::observe::{ObserveChannel, ObserveFilter, ObserveTopic};
 use proto::wire::{
     ControlRequest, ControlResponse, DataClientFrame, DataServerFrame, EXTENSION_PROTOCOL_VERSION,
     ExtensionClientFrame, ExtensionRegistration, ExtensionServerFrame, StreamFrame,
@@ -199,7 +199,13 @@ fn extension_upcall_frames_round_trip() -> TestResult {
                 args: json!({ "text": "hi" }),
             }),
         },
-        ExtensionServerFrame::ObserveLagged { skipped: 4 },
+        ExtensionServerFrame::Shutdown {
+            reason: "supervisor stopping".to_owned(),
+        },
+        ExtensionServerFrame::ObserveLagged {
+            channel: ObserveChannel::Stream,
+            skipped: 4,
+        },
         ExtensionServerFrame::ControlInvoke {
             call_id: "ctrl_1".to_owned(),
             namespace: "desktop".to_owned(),

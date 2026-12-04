@@ -43,4 +43,19 @@ pub enum ServerError {
     /// Invalid CLI argument or runtime invocation.
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
+
+    /// Hot-upgrade readiness check failed and the previous healthy extension version was restored.
+    #[error(
+        "upgrade of extension '{id}' to v{failed_version} failed ({reason}); automatically rolled back to v{restored_version}"
+    )]
+    UpgradeRolledBack {
+        /// Canonical extension identifier.
+        id: String,
+        /// Version that failed readiness probing.
+        failed_version: String,
+        /// Previous healthy version restored on disk and restarted.
+        restored_version: String,
+        /// Concrete startup/readiness failure detail.
+        reason: String,
+    },
 }

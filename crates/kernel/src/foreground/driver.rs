@@ -302,7 +302,7 @@ impl ForegroundTurnHost<'_> {
             }
             self.driver
                 .observe
-                .publish_with(|| ObserveEvent::EventAppended { event: ev.clone() });
+                .publish_fact_with(|| ObserveEvent::EventAppended { event: ev.clone() });
             committed.push(ev);
         }
         Ok(committed)
@@ -370,7 +370,7 @@ impl TurnHost for ForegroundTurnHost<'_> {
             .into_event();
         self.driver
             .observe
-            .publish_with(|| ObserveEvent::EventAppended { event: ev.clone() });
+            .publish_fact_with(|| ObserveEvent::EventAppended { event: ev.clone() });
         Ok(ev)
     }
 

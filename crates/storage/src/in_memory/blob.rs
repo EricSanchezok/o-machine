@@ -132,6 +132,15 @@ impl BlobStore for InMemoryBlobStore {
         Ok(())
     }
 
+    async fn delete_unpinned(&self, id: &BlobId) -> kernel::Result<bool> {
+        let mut map = write_lock(&self.blobs);
+        if map.get(id).is_some_and(|entry| !entry.pinned) {
+            map.remove(id);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     async fn sweep_expired(&self, cutoff_ms: i64) -> kernel::Result<u64> {
         let mut map = write_lock(&self.blobs);
         let before = map.len();

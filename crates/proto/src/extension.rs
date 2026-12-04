@@ -161,6 +161,10 @@ pub struct ExtensionPermissionsSection {
     /// Every declared namespace must equal `extension.id` or begin with `<extension.id>-`.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub control_namespaces: BTreeSet<String>,
+    /// Optional extra `inference.generate` model routes/IDs allowed when `syscalls` contains
+    /// `inference` (empty = strictly restricted to the kernel's resolved `utility_model`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub inference_models: BTreeSet<String>,
 }
 
 impl ExtensionManifest {
@@ -199,6 +203,7 @@ impl ExtensionManifest {
             syscalls: self.permissions.syscalls.clone(),
             hook_points: self.permissions.hook_points.clone(),
             control_namespaces: self.permissions.control_namespaces.clone(),
+            inference_models: self.permissions.inference_models.clone(),
         }
     }
 }
@@ -285,6 +290,25 @@ fn validate_permissions(
         if ns != ext_id.as_str() && !ns.starts_with(&prefix) {
             return Err(format!(
                 "control namespace '{ns}' must equal extension.id '{ext_id}' or start with '{prefix}'"
+            ));
+        }
+    }
+    let has_inference = perms.syscalls.contains(&SyscallScope::Inference);
+    if !has_inference && !perms.inference_models.is_empty() {
+        return Err(
+            "permissions.inference_models must be empty unless 'inference' is listed in syscalls"
+                .to_owned(),
+        );
+    }
+    for model in &perms.inference_models {
+        let trimmed = model.trim();
+        if trimmed.is_empty()
+            || trimmed != model
+            || trimmed.len() > 128
+            || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(format!(
+                "invalid model identifier '{model}' in permissions.inference_models"
             ));
         }
     }

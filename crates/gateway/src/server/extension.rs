@@ -186,7 +186,9 @@ async fn run_outbound_forwarder(
             obs = recv_optional_observe(&mut ctx.observe_sub) => {
                 let frame = match obs {
                     ObserveRecv::Event(event) => ExtensionServerFrame::ObserveEvent { event },
-                    ObserveRecv::Lagged { skipped } => ExtensionServerFrame::ObserveLagged { skipped },
+                    ObserveRecv::Lagged { channel, skipped } => {
+                        ExtensionServerFrame::ObserveLagged { channel, skipped }
+                    }
                     ObserveRecv::Closed => {
                         ctx.observe_sub = None;
                         continue;

@@ -170,11 +170,13 @@ fn hook_registry_forbids_local_ext_prefix_and_local_remote_collision()
 
 #[test]
 fn observe_bus_filters_topics_reports_lag_and_never_blocks() {
-    let bus = ObserveBus::new(16);
+    let bus = ObserveBus::new(16, 16);
     assert!(!bus.has_subscribers());
 
     let mut sub = bus.subscribe(ObserveFilter::topics([ObserveTopic::Turns]));
     assert!(bus.has_subscribers());
+    assert_eq!(bus.fact_subscriber_count(), 1);
+    assert_eq!(bus.stream_subscriber_count(), 0);
 
     // Non-matching topic is skipped transparently.
     bus.publish(ObserveEvent::UsageRecorded {
@@ -215,7 +217,77 @@ fn observe_bus_filters_topics_reports_lag_and_never_blocks() {
             final_event_id: None,
         });
     }
-    assert!(matches!(sub.try_recv(), Some(ObserveRecv::Lagged { .. })));
+    assert!(matches!(
+        sub.try_recv(),
+        Some(ObserveRecv::Lagged {
+            channel: proto::observe::ObserveChannel::Fact,
+            ..
+        })
+    ));
     drop(sub);
     assert!(!bus.has_subscribers());
+}
+
+#[test]
+fn observe_bus_dual_channel_isolates_facts_from_stream_bursts() {
+    use proto::observe::ObserveChannel;
+    use proto::wire::StreamFrame;
+
+    let bus = ObserveBus::new(32, 16);
+    let mut fact_sub = bus.subscribe(ObserveFilter::topics([ObserveTopic::Turns]));
+    let mut stream_sub = bus.subscribe(ObserveFilter::topics([ObserveTopic::Stream]));
+
+    // Publish 3 facts, then flood stream channel with 2_000 deltas without draining fact_sub.
+    for turn_id in 1..=3_u64 {
+        bus.publish_fact_with(|| ObserveEvent::TurnFinished {
+            actor: Actor::Foreground,
+            turn_id,
+            aborted: false,
+            final_event_id: Some(turn_id),
+        });
+    }
+    for i in 0..2_000_u64 {
+        bus.publish_stream_with(|| ObserveEvent::Stream {
+            turn_id: 1,
+            frame: StreamFrame::Text {
+                text: format!("tok-{i}"),
+            },
+        });
+    }
+
+    // Fact-only subscriber receives 100% of facts with ZERO lag.
+    for expected in 1..=3_u64 {
+        assert!(matches!(
+            fact_sub.try_recv(),
+            Some(ObserveRecv::Event(ObserveEvent::TurnFinished {
+                turn_id,
+                ..
+            })) if turn_id == expected
+        ));
+    }
+    assert!(fact_sub.try_recv().is_none());
+
+    // Stream subscriber sees Stream-channel lag explicitly.
+    assert!(matches!(
+        stream_sub.try_recv(),
+        Some(ObserveRecv::Lagged {
+            channel: ObserveChannel::Stream,
+            skipped,
+        }) if skipped > 0
+    ));
+
+    // Once stream subscriber drops, publish_stream_with never evaluates its closure.
+    drop(stream_sub);
+    let mut evaluated = false;
+    bus.publish_stream_with(|| {
+        evaluated = true;
+        ObserveEvent::Stream {
+            turn_id: 99,
+            frame: StreamFrame::End { event_id: None },
+        }
+    });
+    assert!(
+        !evaluated,
+        "stream closure must not run without stream subscribers"
+    );
 }

@@ -62,6 +62,12 @@ pub(super) async fn handle_control(
         }
     };
 
-    let resp = state.kernel.gateway().handle_control(&token, req).await;
+    let req_cancel = state.shutdown.child();
+    let _drop_guard = req_cancel.drop_guard();
+    let resp = state
+        .kernel
+        .gateway()
+        .handle_control(&token, req, &req_cancel)
+        .await;
     Json(resp).into_response()
 }

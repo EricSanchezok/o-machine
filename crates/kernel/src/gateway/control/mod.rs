@@ -11,6 +11,7 @@ mod auth;
 mod authorize;
 mod bot;
 mod inference;
+mod inference_limiter;
 mod runtime;
 mod secret;
 mod slot;
@@ -21,9 +22,12 @@ use async_trait::async_trait;
 use proto::Value;
 pub use proto::permissions::{MAX_CONTROL_NAMESPACE_LEN, is_valid_control_namespace};
 
+use crate::cancel::CancelToken;
 use crate::error::{KernelError, Result};
 use crate::gateway::Gateway;
 use crate::gateway::auth::TokenPolicy;
+
+pub(super) use self::inference_limiter::ExtensionInferenceLimiter;
 
 /// Extension handler mounted under a non-reserved `<namespace>.*` Control Plane prefix.
 ///
@@ -41,6 +45,8 @@ pub trait ControlNamespace: Send + Sync {
 pub(super) async fn dispatch_control_op(
     gw: &Gateway,
     policy: &TokenPolicy,
+    token_revoked: &CancelToken,
+    cancel: &CancelToken,
     op: &str,
     payload: Value,
 ) -> Result<Value> {
@@ -65,7 +71,9 @@ pub(super) async fn dispatch_control_op(
             timeline::dispatch(gw, policy, op, &payload).await
         }
 
-        "inference.generate" => inference::dispatch(gw, policy, &payload).await,
+        "inference.generate" => {
+            inference::dispatch(gw, policy, token_revoked, cancel, &payload).await
+        }
 
         "bot.roster" | "bot.get" | "bot.query" | "bot.spawn" | "bot.talk" | "bot.stop"
         | "bot.close" => bot::dispatch(gw, op, payload).await,

@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use proto::event::Event;
+use proto::runtime::ExtensionInferenceGuardrails;
 use serde_json::json;
 
 use crate::bot::{BotConfig, BotPool, BotPoolInit};
@@ -78,6 +79,8 @@ pub struct KernelConfig {
     pub ephemeral_blob_ttl: Duration,
     /// Specialist `BotPool` parameters.
     pub bot: BotConfig,
+    /// Host-enforced guardrails for extension `inference.generate` Syscalls.
+    pub extension_inference: ExtensionInferenceGuardrails,
 }
 
 impl Default for KernelConfig {
@@ -102,6 +105,7 @@ impl Default for KernelConfig {
             blob_sweep_interval: Duration::from_hours(1),
             ephemeral_blob_ttl: Duration::from_hours(72),
             bot: BotConfig::default(),
+            extension_inference: ExtensionInferenceGuardrails::default(),
         }
     }
 }
@@ -141,6 +145,7 @@ impl KernelConfig {
             bot_compaction_watermark_pct: self.bot.compaction_watermark_pct,
             bot_min_recent_steps: self.bot.min_recent_steps,
             bot_max_status_note_bytes: self.bot.max_status_note_bytes,
+            extension_inference: self.extension_inference,
         }
     }
 }

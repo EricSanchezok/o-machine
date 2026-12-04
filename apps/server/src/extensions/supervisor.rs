@@ -3,8 +3,9 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Per-extension asynchronous OS process-group supervisor (`process-wrap`, `env_clear()`,
-//! ephemeral 256-bit in-memory least-privilege token zeroized on drop, bounded non-UTF-8-safe
-//! `stderr`/`stdout` draining via `host::process`, and jittered crash backoff).
+//! graceful `ExtensionServerFrame::Shutdown` + `SIGTERM` drain strictly BEFORE revoking the
+//! ephemeral 256-bit in-memory least-privilege token, bounded non-UTF-8-safe pipe draining,
+//! event-driven `watch` status notifications, and jittered crash backoff).
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -24,7 +25,7 @@ use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
 use proto::{ExtensionDetail, ExtensionManifest, ExtensionRuntimeState, ExtensionSummary};
 use rand::RngExt as _;
 use tokio::process::Command;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::{info, warn};
@@ -38,8 +39,17 @@ const MAX_BACKOFF_MS: u64 = 30_000;
 const HEALTHY_UPTIME_RESET: Duration = Duration::from_secs(30);
 const CIRCUIT_BREAKER_THRESHOLD: u32 = 5;
 const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(200);
 const MAX_STDERR_LINES: usize = 32;
 const MAX_STDERR_LINE_BYTES: usize = 512;
+
+/// Event-driven lifecycle status published over `watch` on every spawn or state transition.
+#[derive(Debug, Clone)]
+pub(crate) struct SupervisorStatus {
+    pub(crate) state: ExtensionRuntimeState,
+    pub(crate) generation: u64,
+    pub(crate) last_error: Option<String>,
+}
 
 /// Live point-in-time operational snapshot updated by the supervisor and read lock-free by RPCs.
 pub(crate) struct ExtensionSnapshot {
@@ -93,10 +103,7 @@ impl ExtensionSnapshot {
     }
 
     pub(crate) fn to_detail(&self, gateway: Option<&Gateway>) -> ExtensionDetail {
-        let stderr_tail = self
-            .stderr_tail
-            .lock()
-            .map_or_else(|_| Vec::new(), |ring| ring.iter().cloned().collect());
+        let stderr_tail = self.stderr_tail_snapshot();
         ExtensionDetail {
             summary: self.to_summary(gateway),
             manifest: self.installed.manifest.clone(),
@@ -104,22 +111,33 @@ impl ExtensionSnapshot {
             stderr_tail,
         }
     }
+
+    pub(crate) fn stderr_tail_snapshot(&self) -> Vec<String> {
+        self.stderr_tail
+            .lock()
+            .map_or_else(|_| Vec::new(), |ring| ring.iter().cloned().collect())
+    }
 }
 
 pub(crate) enum SupervisorCommand {
     SetEnabled {
         enabled: bool,
+        ack: oneshot::Sender<u64>,
+    },
+    /// Gracefully stops the active process and pauses restarts so `bundle/` can be swapped safely.
+    Suspend {
         ack: oneshot::Sender<()>,
     },
     Reload {
         installed: Box<InstalledExtension>,
-        ack: oneshot::Sender<()>,
+        ack: oneshot::Sender<u64>,
     },
     Shutdown,
 }
 
 pub(crate) struct ExtensionHandle {
     pub(crate) snapshot: Arc<RwLock<ExtensionSnapshot>>,
+    pub(crate) state_rx: watch::Receiver<SupervisorStatus>,
     pub(crate) cmd_tx: mpsc::UnboundedSender<SupervisorCommand>,
     pub(crate) task: JoinHandle<()>,
 }
@@ -136,18 +154,31 @@ pub(crate) fn spawn_extension_supervisor(
     installed: InstalledExtension,
     deps: SupervisorDeps,
 ) -> ExtensionHandle {
+    let initial_state = if installed.state.enabled {
+        ExtensionRuntimeState::Starting
+    } else {
+        ExtensionRuntimeState::Disabled
+    };
     let snapshot = Arc::new(RwLock::new(ExtensionSnapshot::new(installed.clone())));
+    let (state_tx, state_rx) = watch::channel(SupervisorStatus {
+        state: initial_state,
+        generation: 0,
+        last_error: None,
+    });
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let actor = ExtensionActor {
         installed,
         deps,
         snapshot: Arc::clone(&snapshot),
+        state_tx,
         active: None,
+        generation: 0,
         consecutive_failures: 0,
     };
     let task = tokio::spawn(actor.run(cmd_rx));
     ExtensionHandle {
         snapshot,
+        state_rx,
         cmd_tx,
         task,
     }
@@ -155,10 +186,47 @@ pub(crate) fn spawn_extension_supervisor(
 
 struct ActiveProcess {
     child: Box<dyn ChildWrapper>,
+    gateway: Weak<Gateway>,
     token: Zeroizing<String>,
     started_at: Instant,
     stdout_task: Option<JoinHandle<()>>,
     stderr_task: Option<JoinHandle<()>>,
+}
+
+impl ActiveProcess {
+    fn revoke_token(&mut self) {
+        revoke_ephemeral_token(&self.gateway, &mut self.token);
+    }
+
+    async fn drain_pipes(&mut self) {
+        let drain_one = |task: Option<JoinHandle<()>>| async move {
+            if let Some(mut handle) = task
+                && tokio::time::timeout(PIPE_DRAIN_GRACE, &mut handle)
+                    .await
+                    .is_err()
+            {
+                handle.abort();
+            }
+        };
+        tokio::join!(
+            drain_one(self.stdout_task.take()),
+            drain_one(self.stderr_task.take()),
+        );
+    }
+}
+
+impl Drop for ActiveProcess {
+    fn drop(&mut self) {
+        // Safeguard: if the supervisor task is aborted abruptly (`abort_all`), guarantee the
+        // ephemeral memory token is revoked and zeroized even when `stop_active_process` was bypassed.
+        self.revoke_token();
+        for task in [self.stdout_task.take(), self.stderr_task.take()]
+            .into_iter()
+            .flatten()
+        {
+            task.abort();
+        }
+    }
 }
 
 struct SpawnedChild {
@@ -171,7 +239,9 @@ struct ExtensionActor {
     installed: InstalledExtension,
     deps: SupervisorDeps,
     snapshot: Arc<RwLock<ExtensionSnapshot>>,
+    state_tx: watch::Sender<SupervisorStatus>,
     active: Option<ActiveProcess>,
+    generation: u64,
     consecutive_failures: u32,
 }
 
@@ -253,6 +323,13 @@ impl ExtensionActor {
                     self.stop_active_process().await;
                     self.set_state(ExtensionRuntimeState::Disabled, None, None);
                 }
+                let _ = ack.send(self.generation);
+                false
+            }
+            SupervisorCommand::Suspend { ack } => {
+                *retry_at = None;
+                self.stop_active_process().await;
+                self.set_state(ExtensionRuntimeState::Stopped, None, None);
                 let _ = ack.send(());
                 false
             }
@@ -276,7 +353,7 @@ impl ExtensionActor {
                 } else {
                     self.set_state(ExtensionRuntimeState::Disabled, None, None);
                 }
-                let _ = ack.send(());
+                let _ = ack.send(self.generation);
                 false
             }
             SupervisorCommand::Shutdown => {
@@ -288,14 +365,16 @@ impl ExtensionActor {
     }
 
     fn try_spawn(&mut self) -> Option<Instant> {
+        self.generation = self.generation.saturating_add(1);
         let Some(gateway) = self.deps.gateway.upgrade() else {
             self.set_state(ExtensionRuntimeState::Stopped, None, None);
             return None;
         };
         let source_id = self.installed.id.source_id();
-        let raw_token = mint_ephemeral_extension_token();
+        let mut raw_token = mint_ephemeral_extension_token();
         let policy = TokenPolicy::extension(self.installed.manifest.to_permissions());
         if let Err(err) = gateway.set_memory_token(raw_token.as_str(), policy) {
+            raw_token.zeroize();
             let reason = format!("failed to mint ephemeral extension token: {err}");
             return self.record_failure(&reason);
         }
@@ -307,10 +386,12 @@ impl ExtensionActor {
                 info!(
                     extension_id = %self.installed.id,
                     pid = ?pid,
+                    generation = self.generation,
                     "spawned supervised extension process"
                 );
                 self.active = Some(ActiveProcess {
                     child: spawned.child,
+                    gateway: Weak::clone(&self.deps.gateway),
                     token: raw_token,
                     started_at: Instant::now(),
                     stdout_task: spawned.stdout_task,
@@ -319,7 +400,7 @@ impl ExtensionActor {
                 None
             }
             Err(reason) => {
-                let _ = gateway.revoke_memory_token(raw_token.as_str());
+                revoke_ephemeral_token(&self.deps.gateway, &mut raw_token);
                 self.record_failure(&reason)
             }
         }
@@ -394,13 +475,8 @@ impl ExtensionActor {
     ) -> Option<Instant> {
         let mut proc = self.active.take()?;
         let ran_for = proc.started_at.elapsed();
-        self.revoke_process_token(&mut proc.token);
-        for task in [proc.stdout_task.take(), proc.stderr_task.take()]
-            .into_iter()
-            .flatten()
-        {
-            let _ = tokio::time::timeout(Duration::from_millis(200), task).await;
-        }
+        proc.revoke_token();
+        proc.drain_pipes().await;
         if ran_for >= HEALTHY_UPTIME_RESET {
             self.consecutive_failures = 0;
         }
@@ -451,40 +527,42 @@ impl ExtensionActor {
         Some(Instant::now() + delay)
     }
 
+    /// Gracefully stops the active process: signals `ExtensionServerFrame::Shutdown` + Unix
+    /// `SIGTERM`, waits up to `GRACEFUL_STOP_TIMEOUT` so the extension can flush final Syscalls
+    /// while its ephemeral token is still valid, escalates to hard kill on timeout, drains pipes,
+    /// and **revokes + zeroizes the ephemeral token strictly after process exit**.
     async fn stop_active_process(&mut self) {
         let Some(mut proc) = self.active.take() else {
             return;
         };
-        self.revoke_process_token(&mut proc.token);
+        let source_id = self.installed.id.source_id();
+        let ws_notified = self
+            .deps
+            .gateway
+            .upgrade()
+            .is_some_and(|gw| gw.notify_extension_shutdown(&source_id, "supervisor stopping"));
+
         #[cfg(unix)]
         {
+            let _ = ws_notified;
             let _ = proc.child.signal(15); // SIGTERM entire process group
         }
         #[cfg(not(unix))]
         {
-            let _ = proc.child.start_kill();
+            if !ws_notified {
+                let _ = proc.child.start_kill();
+            }
         }
+
         if tokio::time::timeout(GRACEFUL_STOP_TIMEOUT, proc.child.wait())
             .await
             .is_err()
         {
             let _ = Box::into_pin(proc.child.kill()).await;
+            let _ = proc.child.wait().await;
         }
-        for task in [proc.stdout_task.take(), proc.stderr_task.take()]
-            .into_iter()
-            .flatten()
-        {
-            task.abort();
-        }
-    }
-
-    fn revoke_process_token(&self, token: &mut Zeroizing<String>) {
-        if !token.is_empty() {
-            if let Some(gw) = self.deps.gateway.upgrade() {
-                let _ = gw.revoke_memory_token(token.as_str());
-            }
-            token.zeroize();
-        }
+        proc.drain_pipes().await;
+        proc.revoke_token();
     }
 
     fn set_state(
@@ -493,13 +571,29 @@ impl ExtensionActor {
         pid: Option<u32>,
         last_error: Option<String>,
     ) {
-        let mut snap = self
-            .snapshot
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        snap.state = state;
-        snap.pid = pid;
-        snap.last_error = last_error;
+        {
+            let mut snap = self
+                .snapshot
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            snap.state = state;
+            snap.pid = pid;
+            snap.last_error.clone_from(&last_error);
+        }
+        let _ = self.state_tx.send(SupervisorStatus {
+            state,
+            generation: self.generation,
+            last_error,
+        });
+    }
+}
+
+fn revoke_ephemeral_token(gateway: &Weak<Gateway>, token: &mut Zeroizing<String>) {
+    if !token.is_empty() {
+        if let Some(gw) = gateway.upgrade() {
+            let _ = gw.revoke_memory_token(token.as_str());
+        }
+        token.zeroize();
     }
 }
 

@@ -23,7 +23,7 @@ use proto::wire::{
     EXTENSION_PROTOCOL_VERSION, ExtensionClientFrame, ExtensionRegistration, ExtensionServerFrame,
 };
 use proto::{ExtensionPermissions, SourceId, UpcallKind, Value};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use self::capability::build_remote_capability_groups;
 use self::control::{build_remote_control_namespaces, decode_remote_control_error};
@@ -51,17 +51,27 @@ pub(super) struct ExtensionPlaneState {
     pending: Arc<PendingExtensionCalls>,
     active_before_input: Arc<RwLock<HashMap<SourceId, usize>>>,
     call_seq: Arc<AtomicU64>,
+    session_rev_tx: watch::Sender<u64>,
 }
 
 impl Default for ExtensionPlaneState {
     fn default() -> Self {
+        let (session_rev_tx, _rx) = watch::channel(0_u64);
         Self {
             next_epoch: 0,
             sessions: HashMap::new(),
             pending: Arc::new(PendingExtensionCalls::default()),
             active_before_input: Arc::new(RwLock::new(HashMap::new())),
             call_seq: Arc::new(AtomicU64::new(1)),
+            session_rev_tx,
         }
+    }
+}
+
+impl ExtensionPlaneState {
+    fn bump_session_revision(&self) {
+        let next = self.session_rev_tx.borrow().saturating_add(1);
+        let _ = self.session_rev_tx.send(next);
     }
 }
 
@@ -256,6 +266,7 @@ impl Gateway {
             );
             self.metrics
                 .set_active_extension_sessions(plane.sessions.len());
+            plane.bump_session_revision();
             (epoch, pending, prev)
         };
 
@@ -407,6 +418,49 @@ impl Gateway {
             .map(|s| s.epoch)
     }
 
+    /// Subscribes to monotonic Extension Plane session-revision changes (`connect`, `supersede`,
+    /// `disconnect`) for event-driven readiness probing without polling.
+    #[must_use]
+    pub fn subscribe_extension_sessions(&self) -> watch::Receiver<u64> {
+        self.extension_plane
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .session_rev_tx
+            .subscribe()
+    }
+
+    /// Sends a graceful [`ExtensionServerFrame::Shutdown`] frame to the currently connected
+    /// Extension Plane session for `source_id` **without** revoking its bearer token so the
+    /// extension can flush final Syscalls before exiting.
+    ///
+    /// Returns `true` when an active session accepted the shutdown notice.
+    #[must_use]
+    pub fn notify_extension_shutdown(&self, source_id: &SourceId, reason: &str) -> bool {
+        let tx = self
+            .extension_plane
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sessions
+            .get(source_id)
+            .map(|s| s.outbound_tx.clone());
+        tx.is_some_and(|outbound| {
+            outbound
+                .try_send(ExtensionServerFrame::Shutdown {
+                    reason: reason.to_owned(),
+                })
+                .is_ok()
+        })
+    }
+
+    pub(super) fn extension_session_revoked(&self, source_id: &SourceId) -> Option<CancelToken> {
+        self.extension_plane
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sessions
+            .get(source_id)
+            .map(|s| s.revoked.clone())
+    }
+
     fn sync_extension_capabilities(
         &self,
         source_id: &SourceId,
@@ -550,9 +604,12 @@ impl Gateway {
                 .get(source_id)
                 .is_some_and(|s| s.epoch == epoch)
             {
-                plane.sessions.remove(source_id);
+                if let Some(removed) = plane.sessions.remove(source_id) {
+                    removed.revoked.cancel();
+                }
                 self.metrics
                     .set_active_extension_sessions(plane.sessions.len());
+                plane.bump_session_revision();
             }
             Arc::clone(&plane.pending)
         };
@@ -581,6 +638,7 @@ impl Gateway {
             if !matches.is_empty() {
                 self.metrics
                     .set_active_extension_sessions(plane.sessions.len());
+                plane.bump_session_revision();
             }
             (matches, Arc::clone(&plane.pending))
         };

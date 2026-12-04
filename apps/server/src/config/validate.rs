@@ -178,6 +178,14 @@ impl DaemonConfig {
                 "kernel.utility_model must not be empty when set".to_owned(),
             ));
         }
+        if let Some(max_cost) = self.kernel.extension_inference.max_daily_cost_usd
+            && (!max_cost.is_finite() || max_cost < 0.0)
+        {
+            return Err(ServerError::Validation(
+                "kernel.extension_inference.max_daily_cost_usd must be finite and >= 0.0"
+                    .to_owned(),
+            ));
+        }
         Ok(())
     }
 
@@ -253,6 +261,7 @@ impl DaemonConfig {
             bot_model: self.kernel.bot_model.clone(),
             utility_model: self.kernel.utility_model.clone(),
             capability_idle_timeout: Duration::from_secs(self.kernel.capability_idle_timeout_secs),
+            extension_inference: self.kernel.extension_inference.clone(),
             ..KernelConfig::default()
         }
     }

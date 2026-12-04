@@ -311,6 +311,7 @@ impl ExtensionHarness {
             syscalls: BTreeSet::from([SyscallScope::Storage, SyscallScope::Secrets]),
             hook_points: BTreeSet::new(),
             control_namespaces: BTreeSet::from([MCP_CONTROL_NAMESPACE.to_owned()]),
+            inference_models: BTreeSet::new(),
         };
         let ext_token = "tok_ext_mcp_e2e";
         kernel

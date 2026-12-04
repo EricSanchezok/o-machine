@@ -14,5 +14,6 @@ mod compaction;
 mod extension_primitives;
 mod gateway;
 pub(crate) mod harness;
+mod inference_guardrails;
 mod observability;
 mod turn_loop;

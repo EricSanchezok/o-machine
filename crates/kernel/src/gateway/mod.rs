@@ -18,15 +18,16 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use proto::event::BlobData;
 use proto::wire::{ControlRequest, ControlResponse};
-use proto::{BlobId, Bytes, SourceId, SyscallScope};
+use proto::{BlobId, Bytes, ExtensionId, SourceId, SyscallScope};
 use serde_json::json;
 
 use crate::bot::BotPool;
+use crate::cancel::CancelToken;
 use crate::capability::CapabilityRegistry;
 use crate::clock::Clock;
 use crate::error::{KernelError, Result};
 use crate::gateway::auth::{TOKEN_STATE_PREFIX, TokenStore};
-use crate::gateway::control::dispatch_control_op;
+use crate::gateway::control::{ExtensionInferenceLimiter, dispatch_control_op};
 use crate::gateway::data::{ActiveForegroundTurn, DataPlaneState};
 use crate::gateway::extension::ExtensionPlaneState;
 use crate::gateway::identity::{IDENTITY_LOG_STATE_KEY, IDENTITY_PROFILE_STATE_KEY, LiveIdentity};
@@ -103,6 +104,7 @@ pub struct Gateway {
     config_op_lock: tokio::sync::Mutex<()>,
     data_plane: RwLock<DataPlaneState>,
     extension_plane: RwLock<ExtensionPlaneState>,
+    inference_limiter: ExtensionInferenceLimiter,
     active_foreground_abort: Arc<Mutex<Option<ActiveForegroundTurn>>>,
     session_stream_capacity: usize,
     max_sync_batch: usize,
@@ -157,6 +159,7 @@ impl Gateway {
             config_op_lock: tokio::sync::Mutex::new(()),
             data_plane: RwLock::new(DataPlaneState::default()),
             extension_plane: RwLock::new(ExtensionPlaneState::default()),
+            inference_limiter: ExtensionInferenceLimiter::default(),
             active_foreground_abort: Arc::new(Mutex::new(None)),
             session_stream_capacity: init.session_stream_capacity.max(1),
             max_sync_batch: init.max_sync_batch.max(1),
@@ -531,10 +534,21 @@ impl Gateway {
             .map(|entry| Arc::clone(&entry.handler))
     }
 
-    /// Executes an authenticated Control Plane structured RPC request.
-    pub async fn handle_control(&self, token: &str, req: ControlRequest) -> ControlResponse {
-        let policy = match self.require_control_permission(token) {
-            Ok(policy) => policy,
+    /// Clears in-memory `inference.generate` rate/budget tracking state for an uninstalled extension.
+    pub fn clear_extension_inference_state(&self, id: &ExtensionId) {
+        self.inference_limiter.clear_extension(id);
+    }
+
+    /// Executes an authenticated Control Plane structured RPC request, propagating `cancel` and
+    /// bearer-token / extension-session revocation into long-running handlers such as `inference.generate`.
+    pub async fn handle_control(
+        &self,
+        token: &str,
+        req: ControlRequest,
+        cancel: &CancelToken,
+    ) -> ControlResponse {
+        let (policy, token_revoked) = match self.require_control_permission_with_revocation(token) {
+            Ok(pair) => pair,
             Err(err) => {
                 return ControlResponse {
                     ok: false,
@@ -547,7 +561,8 @@ impl Gateway {
             }
         };
 
-        match dispatch_control_op(self, &policy, &req.op, req.payload).await {
+        match dispatch_control_op(self, &policy, &token_revoked, cancel, &req.op, req.payload).await
+        {
             Ok(payload) => ControlResponse { ok: true, payload },
             Err(err) => ControlResponse {
                 ok: false,
@@ -560,14 +575,17 @@ impl Gateway {
         }
     }
 
-    fn require_control_permission(&self, token: &str) -> Result<TokenPolicy> {
-        let policy = self.authenticate(token)?;
+    fn require_control_permission_with_revocation(
+        &self,
+        token: &str,
+    ) -> Result<(TokenPolicy, CancelToken)> {
+        let (_id, policy, revoked) = self.tokens.authenticate_with_revocation(token)?;
         if !policy.planes.control {
             return Err(KernelError::Unauthorized(format!(
                 "token for '{}' lacks control-plane permission",
                 policy.source_id
             )));
         }
-        Ok(policy)
+        Ok((policy, revoked))
     }
 }
