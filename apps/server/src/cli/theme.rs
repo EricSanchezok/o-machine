@@ -234,10 +234,15 @@ pub fn render_provider_env_table(entries: &[ProviderEnvStatus], mode: ColorMode)
     }
 
     for entry in entries {
+        let status = if entry.shadows_process_env {
+            "[SET · secrets.env (overrides env)]".to_owned()
+        } else {
+            format!("[SET · {}]", entry.source.as_str())
+        };
         table.add_row(vec![
             Cell::new(format!("{} ({})", entry.provider_name, entry.provider_id)),
             Cell::new(&entry.env_var),
-            Cell::new(format!("[SET · {}]", entry.source.as_str())),
+            Cell::new(status),
         ]);
     }
     if let Some(col) = table.column_mut(1) {

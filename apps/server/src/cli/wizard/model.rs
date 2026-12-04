@@ -106,10 +106,9 @@ pub(super) async fn run_model_setup(
             ProviderChoice::Custom => configure_custom_provider()?,
         };
 
-        let should_probe =
-            cliclack::confirm("Test model connectivity now? (sends a minimal 1-word probe)")
-                .initial_value(true)
-                .interact()?;
+        let should_probe = cliclack::confirm("Verify connection now?")
+            .initial_value(true)
+            .interact()?;
         if !should_probe {
             return Ok(ModelSetupOutcome {
                 default_model: selection.default_model,
@@ -227,31 +226,32 @@ fn configure_catalog_provider(
 
     match (existing, provider.primary_env_var()) {
         (Some((matched_var, source)), _) => {
-            let reuse_label = format!("Use existing {matched_var} ({})", source.as_str());
-            let reuse_hint = match source {
-                EnvSource::Process => {
-                    "Recommended — keeps key in shell env without copying to disk"
-                }
-                EnvSource::SecretsFile | EnvSource::Staged => {
-                    "Reuse key already stored in 0600 secrets.env"
-                }
+            let (reuse_label, reuse_hint, new_label, new_hint) = match source {
+                EnvSource::Process => (
+                    format!("Use {matched_var} from environment"),
+                    "Recommended",
+                    "Enter a new API key",
+                    "Saved to secrets.env (overrides environment variable)",
+                ),
+                EnvSource::SecretsFile | EnvSource::Staged => (
+                    format!("Keep saved {matched_var}"),
+                    "From secrets.env",
+                    "Replace saved API key",
+                    "Updates secrets.env",
+                ),
             };
             let choice = cliclack::select(format!("Credentials for {}", provider.name))
                 .initial_value(CredentialChoice::ReuseExisting)
                 .item(CredentialChoice::ReuseExisting, reuse_label, reuse_hint)
-                .item(
-                    CredentialChoice::EnterNew,
-                    format!("Enter a new API key for {matched_var}"),
-                    "Saved atomically to 0600 secrets.env",
-                )
+                .item(CredentialChoice::EnterNew, new_label, new_hint)
                 .interact()?;
             if choice == CredentialChoice::EnterNew {
-                let api_key = prompt_required_api_key(&provider.name, matched_var)?;
+                let api_key = prompt_required_api_key(&provider.name)?;
                 secret_entries.insert(matched_var.to_owned(), api_key);
             }
         }
         (None, Some(primary_var)) => {
-            let api_key = prompt_required_api_key(&provider.name, primary_var)?;
+            let api_key = prompt_required_api_key(&provider.name)?;
             secret_entries.insert(primary_var.to_owned(), api_key);
         }
         (None, None) => {}
@@ -284,26 +284,26 @@ fn configure_custom_provider() -> Result<ModelSelection> {
         .interact()?;
     let provider_id = provider_id.trim().to_owned();
 
-    let protocol = cliclack::select("Upstream wire protocol")
+    let protocol = cliclack::select("API protocol")
         .initial_value(WireProtocol::OpenAiChat)
         .item(
             WireProtocol::OpenAiChat,
-            "OpenAI Chat Completions (/chat/completions)",
-            "Standard for Ollama, vLLM, LM Studio, LiteLLM, DeepSeek, Qwen",
+            "OpenAI-compatible (Chat Completions)",
+            "Ollama, vLLM, LM Studio, LiteLLM, DeepSeek, Qwen",
         )
         .item(
             WireProtocol::OpenAiResponses,
-            "OpenAI Responses (/responses)",
+            "OpenAI Responses",
             "Native OpenAI reasoning endpoints",
         )
         .item(
             WireProtocol::Anthropic,
-            "Anthropic Messages (/messages)",
+            "Anthropic Messages",
             "Claude-compatible gateways",
         )
         .item(
             WireProtocol::Gemini,
-            "Google Gemini Streaming",
+            "Google Gemini",
             "Gemini-compatible gateways",
         )
         .interact()?;
@@ -316,12 +316,11 @@ fn configure_custom_provider() -> Result<ModelSelection> {
         .map_err(|err| ServerError::Validation(err.to_string()))?;
 
     let env_var = custom_provider_env_var(&provider_id);
-    let raw_key = cliclack::password(format!(
-        "API key (optional; saved as {env_var} in 0600 secrets.env, press Enter to skip for local endpoints)"
-    ))
-    .mask('•')
-    .allow_empty()
-    .interact()?;
+    let raw_key =
+        cliclack::password("API key (optional; press Enter for local endpoints like Ollama)")
+            .mask('•')
+            .allow_empty()
+            .interact()?;
 
     let mut secret_entries = BTreeMap::new();
     let api_key_ref = if raw_key.trim().is_empty() {
@@ -362,22 +361,20 @@ fn configure_custom_provider() -> Result<ModelSelection> {
     })
 }
 
-fn prompt_required_api_key(provider_name: &str, env_var: &str) -> Result<String> {
-    let key = cliclack::password(format!(
-        "Enter API key for {provider_name} (saved to 0600 secrets.env as {env_var})"
-    ))
-    .mask('•')
-    .validate(|raw: &String| {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            Err("API key cannot be empty")
-        } else if trimmed.contains('\n') || trimmed.contains('\r') {
-            Err("API key must be a single line")
-        } else {
-            Ok(())
-        }
-    })
-    .interact()?;
+fn prompt_required_api_key(provider_name: &str) -> Result<String> {
+    let key = cliclack::password(format!("Enter {provider_name} API key"))
+        .mask('•')
+        .validate(|raw: &String| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Err("API key cannot be empty")
+            } else if trimmed.contains('\n') || trimmed.contains('\r') {
+                Err("API key must be a single line")
+            } else {
+                Ok(())
+            }
+        })
+        .interact()?;
     Ok(key.trim().to_owned())
 }
 
@@ -399,7 +396,7 @@ fn prompt_catalog_model(provider: &CatalogProvider) -> Result<String> {
     select = select.item(
         MANUAL_MODEL_SENTINEL.to_owned(),
         "Enter model ID manually...",
-        "Day-0 passthrough for brand-new models not yet in the built-in catalog",
+        "Use a model ID not listed above",
     );
 
     let picked = select.interact()?;

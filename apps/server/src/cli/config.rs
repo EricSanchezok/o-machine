@@ -33,7 +33,7 @@ pub enum ConfigCommand {
     Validate(ConfigPathArgs),
     /// Print the effective resolved configuration with all literal secrets redacted.
     Show(ConfigShowArgs),
-    /// Print the authoritative registry of runtime env vars and single-track provider credentials (`Process Env > secrets.env`).
+    /// Print the authoritative registry of runtime env vars and single-track provider credentials (`secrets.env > Process Env`).
     Env(ConfigEnvArgs),
     /// Send a minimal live streaming probe to verify upstream provider credentials and model routing.
     Probe(ConfigProbeArgs),
@@ -144,10 +144,7 @@ fn run_config_env(args: &ConfigEnvArgs) -> Result<()> {
     let provider_statuses = secrets.provider_statuses(&ModelCatalog::builtin());
     println!(
         "\n{}",
-        render_header(
-            "Provider Credentials (Process Env > 0600 secrets.env)",
-            mode
-        )
+        render_header("Provider Credentials (secrets.env > Process Env)", mode)
     );
     if provider_statuses.is_empty() {
         println!(

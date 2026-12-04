@@ -48,7 +48,7 @@ pub fn assemble_storage(section: &StorageSection, clock: Arc<dyn Clock>) -> Stor
 }
 
 /// Builds the live [`OracleRouter`] from `config` and the host's single-track credential overlay
-/// (`Process Env > <data-dir>/secrets.env`), returning both router and [`PreflightReport`].
+/// (`<data-dir>/secrets.env > ambient Process Env`), returning both router and [`PreflightReport`].
 pub fn assemble_oracle(config: &DaemonConfig, layout: &ServerLayout) -> Result<AssembledOracle> {
     let secrets = SecretEnvOverlay::load(&layout.secrets_env_path())?;
     assemble_oracle_with_overlay(config, &secrets)
@@ -67,7 +67,7 @@ pub fn assemble_oracle_with_overlay(
     Ok(AssembledOracle { router, preflight })
 }
 
-/// Runs startup preflight diagnostics against `config` and the host's `Process Env > secrets.env`
+/// Runs startup preflight diagnostics against `config` and the host's `secrets.env > Process Env`
 /// credential overlay without opening sockets or mutating disk.
 pub fn run_preflight(config: &DaemonConfig, layout: &ServerLayout) -> Result<PreflightReport> {
     let secrets = SecretEnvOverlay::load(&layout.secrets_env_path())?;
@@ -122,7 +122,7 @@ fn build_preflight_report(config: &DaemonConfig, oracle_cfg: &OracleConfig) -> P
     {
         warnings.push(format!(
             "kernel.default_model '{}' references provider '{}' which is not currently configured \
-             (export its API key or add it to 0600 secrets.env)",
+             (export its API key or save it in secrets.env)",
             config.kernel.default_model, provider_id
         ));
     }

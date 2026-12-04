@@ -7,8 +7,10 @@
 //! Architectural invariants:
 //! - This module is the **only** place in `apps/server` that defines environment variable names,
 //!   reads `std::env`, or loads/writes `<data-dir>/secrets.env`.
-//! - Static provider credentials obey a single-track overlay: **`Process Env > secrets.env (0600)`**.
-//!   `config.toml` stays free of plaintext secrets while process env vars always override persisted keys.
+//! - Operational runtime flags (`OMACHINE_*`, `RUST_LOG`) follow `CLI > Process Env > config.toml`.
+//! - Static provider credentials obey a single per-instance override track:
+//!   **`secrets.env (0600) > ambient Process Env`** so interactive onboarding and future remote
+//!   key updates survive restarts even when host shells export older shared keys.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -393,14 +395,16 @@ pub struct ProviderEnvStatus {
     pub provider_name: String,
     /// Matched environment variable name (e.g. `"OPENAI_API_KEY"`).
     pub env_var: String,
-    /// Provenance (`process` vs `secrets.env`).
+    /// Provenance (`secrets.env` vs `process`).
     pub source: EnvSource,
+    /// `true` when an entry in `secrets.env` explicitly overrides a non-empty ambient process env var.
+    pub shadows_process_env: bool,
 }
 
-/// Single-track static credential overlay (`Process Env > 0600 secrets.env`), zeroized on drop.
+/// Single-track static credential overlay (`0600 secrets.env > ambient Process Env`), zeroized on drop.
 ///
 /// Optional `staged_vars` take top priority exclusively during pre-save onboarding connectivity probes
-/// so newly entered replacement keys are tested before anything is written to disk.
+/// so newly entered keys are verified before anything is written to disk.
 #[derive(Clone, Default)]
 pub struct SecretEnvOverlay {
     file_vars: BTreeMap<String, String>,
@@ -455,19 +459,20 @@ impl SecretEnvOverlay {
         copy
     }
 
-    /// Resolves `key` against the live process environment and loaded `secrets.env` overlay.
+    /// Resolves `key` against `<data-dir>/secrets.env` and the ambient process environment.
     #[must_use]
     pub fn get(&self, key: &str) -> Option<String> {
         self.lookup_with_source(key).map(|(val, _)| val)
     }
 
-    /// Resolves `key` alongside its [`EnvSource`] (`Staged > Process > SecretsFile`).
+    /// Resolves `key` alongside its [`EnvSource`] (`Staged > SecretsFile > Process`).
     #[must_use]
     pub fn lookup_with_source(&self, key: &str) -> Option<(String, EnvSource)> {
         self.lookup_with_source_using(key, process_var)
     }
 
-    /// Pure testable resolution accepting an injectable process-environment lookup closure.
+    /// Pure testable resolution accepting an injectable process-environment lookup closure
+    /// (`Staged > SecretsFile > Process`).
     #[must_use]
     pub fn lookup_with_source_using(
         &self,
@@ -479,20 +484,20 @@ impl SecretEnvOverlay {
         {
             return Some((val.clone(), EnvSource::Staged));
         }
-        if let Some(val) = process_lookup(key)
-            && !val.trim().is_empty()
-        {
-            return Some((val, EnvSource::Process));
-        }
         if let Some(val) = self.file_vars.get(key)
             && !val.trim().is_empty()
         {
             return Some((val.clone(), EnvSource::SecretsFile));
         }
+        if let Some(val) = process_lookup(key)
+            && !val.trim().is_empty()
+        {
+            return Some((val, EnvSource::Process));
+        }
         None
     }
 
-    /// Returns every catalog provider currently satisfied by `Process Env` or `secrets.env`.
+    /// Returns every catalog provider currently satisfied by `secrets.env` or ambient `Process Env`.
     #[must_use]
     pub fn provider_statuses(&self, catalog: &ModelCatalog) -> Vec<ProviderEnvStatus> {
         self.provider_statuses_with(catalog, process_var)
@@ -511,11 +516,14 @@ impl SecretEnvOverlay {
                 self.lookup_with_source_using(var, &process_lookup)
                     .map(|(_, src)| (var.clone(), src))
             }) {
+                let shadows_process_env = source == EnvSource::SecretsFile
+                    && process_lookup(&env_var).is_some_and(|val| !val.trim().is_empty());
                 statuses.push(ProviderEnvStatus {
                     provider_id: provider.id.clone(),
                     provider_name: provider.name.clone(),
                     env_var,
                     source,
+                    shadows_process_env,
                 });
             }
         }
@@ -600,8 +608,8 @@ pub fn upsert_secrets_env_atomic(path: &Path, updates: &BTreeMap<String, String>
 }
 
 const SECRETS_ENV_HEADER: &str = "\
-# O-Machine Server static provider & secret credentials (0600; operator/wizard-owned).\n\
-# Process environment variables always take precedence over entries in this file.\n";
+# O-Machine Server static provider & secret credentials (0600).\n\
+# Entries here are specific to this O-Machine instance and take precedence over ambient environment variables.\n";
 
 fn merge_secrets_env_lines(
     existing_raw: Option<&str>,

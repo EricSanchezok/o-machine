@@ -166,7 +166,7 @@ pub fn print_identity_card(log: &IdentityLog, signed: &SignedIdentityProfile) {
         ),
         ("Endpoints", endpoints),
     ];
-    println!("{}", render_header("Verified Cryptographic Identity", mode));
+    println!("{}", render_header("Verified Identity", mode));
     println!("{}", render_kv_table(&rows, mode));
 }
 

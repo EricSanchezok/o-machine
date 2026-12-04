@@ -73,12 +73,19 @@ CUSTOM_INLINE=val123 # trailing note
         Some(("val123".to_owned(), EnvSource::SecretsFile))
     );
 
-    // Process env always wins over secrets.env.
+    // secrets.env (per-instance) takes precedence over ambient process env,
+    // while ambient process env fills any key not present in secrets.env.
     assert_eq!(
         overlay.lookup_with_source_using("OPENAI_API_KEY", |k| {
             (k == "OPENAI_API_KEY").then(|| "sk-from-process".to_owned())
         }),
-        Some(("sk-from-process".to_owned(), EnvSource::Process))
+        Some(("sk-from-file".to_owned(), EnvSource::SecretsFile))
+    );
+    assert_eq!(
+        overlay.lookup_with_source_using("DEEPSEEK_API_KEY", |k| {
+            (k == "DEEPSEEK_API_KEY").then(|| "sk-ds-process".to_owned())
+        }),
+        Some(("sk-ds-process".to_owned(), EnvSource::Process))
     );
 
     // Staged wizard key takes top precedence exclusively during pre-save probing.
@@ -99,27 +106,41 @@ CUSTOM_INLINE=val123 # trailing note
     assert!(!dbg.contains("sk-staged-new"));
     assert!(dbg.contains("OPENAI_API_KEY"));
 
-    // Provider status table always redacts values and prints provenance cleanly.
+    // Provider status table always redacts values and explicitly marks overrides.
     let catalog = ModelCatalog::builtin();
-    let statuses = overlay.provider_statuses_with(&catalog, |k| {
-        (k == "OPENAI_API_KEY").then(|| "sk-process-override".to_owned())
+    let statuses = overlay.provider_statuses_with(&catalog, |k| match k {
+        "OPENAI_API_KEY" => Some("sk-process-shadowed".to_owned()),
+        "DEEPSEEK_API_KEY" => Some("sk-ds-process".to_owned()),
+        _ => None,
     });
     let openai = statuses
         .iter()
         .find(|s| s.provider_id == "openai")
         .ok_or("missing openai status")?;
-    assert_eq!(openai.source, EnvSource::Process);
+    assert_eq!(openai.source, EnvSource::SecretsFile);
+    assert!(openai.shadows_process_env);
+
     let anthropic = statuses
         .iter()
         .find(|s| s.provider_id == "anthropic")
         .ok_or("missing anthropic status")?;
     assert_eq!(anthropic.source, EnvSource::SecretsFile);
+    assert!(!anthropic.shadows_process_env);
+
+    let deepseek = statuses
+        .iter()
+        .find(|s| s.provider_id == "deepseek")
+        .ok_or("missing deepseek status")?;
+    assert_eq!(deepseek.source, EnvSource::Process);
+    assert!(!deepseek.shadows_process_env);
 
     let table = render_provider_env_table(&statuses, ColorMode::Plain);
-    assert!(table.contains("[SET · process]"));
+    assert!(table.contains("[SET · secrets.env (overrides env)]"));
     assert!(table.contains("[SET · secrets.env]"));
+    assert!(table.contains("[SET · process]"));
     assert!(!table.contains("sk-from-file"));
-    assert!(!table.contains("sk-process-override"));
+    assert!(!table.contains("sk-process-shadowed"));
+    assert!(!table.contains("sk-ds-process"));
 
     // Malformed lines report line numbers cleanly.
     assert!(SecretEnvOverlay::from_dotenv_str("BROKEN_LINE_NO_EQUALS", "test.env").is_err());

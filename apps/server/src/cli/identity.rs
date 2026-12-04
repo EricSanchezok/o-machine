@@ -139,7 +139,7 @@ fn run_update(args: &IdentityUpdateArgs) -> Result<()> {
         "{}",
         success_badge(
             &format!(
-                "Updated signed identity_profile.json (version={}).",
+                "Identity profile updated (version {}).",
                 updated.profile.version
             ),
             ColorMode::detect()
@@ -164,7 +164,7 @@ fn run_rotate_key(args: &IdentityRotateKeyArgs) -> Result<()> {
         "{}",
         success_badge(
             &format!(
-                "Rotated signing.key cleanly while preserving MachineId (active seq={}).",
+                "Signing key rotated (MachineId unchanged, rotation #{}).",
                 rotated.log.events.len() - 1
             ),
             ColorMode::detect()

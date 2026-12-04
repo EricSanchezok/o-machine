@@ -136,9 +136,9 @@ async fn run_custom_prompts(
     mode: ColorMode,
 ) -> Result<(PathBuf, Option<String>, Option<String>, ModelSetupOutcome)> {
     cliclack::note(
-        "Partitioned Host Layout",
-        "Keys live in identity/ (0600), static API keys in secrets.env (0600), data in data/, logs in logs/, and agent files in workspace/.\n\
-         Your operator config.toml is never overwritten by the running daemon.",
+        "Directory Layout",
+        "Keys stay in identity/, API keys in secrets.env, app data in data/, logs in logs/, and agent files in workspace/.\n\
+         Your config.toml is never overwritten by the running server.",
     )?;
 
     let (data_dir, workspace_dir) = prompt_directories(&args.data_dir, config)?;
@@ -166,7 +166,7 @@ async fn run_custom_prompts(
 
 fn prompt_directories(default_root_path: &Path, base: &DaemonConfig) -> Result<(PathBuf, PathBuf)> {
     let default_root = default_root_path.display().to_string();
-    let root_raw: String = cliclack::input("Server home directory (--data-dir)")
+    let root_raw: String = cliclack::input("Server home directory")
         .default_input(&default_root)
         .validate(|raw: &String| {
             if raw.trim().is_empty() {
@@ -181,7 +181,7 @@ fn prompt_directories(default_root_path: &Path, base: &DaemonConfig) -> Result<(
     let default_ws = base.workspace.dir.display().to_string();
     let data_dir_for_check = data_dir.clone();
     let base_for_check = base.clone();
-    let ws_raw: String = cliclack::input("Isolated cloud agent workspace directory")
+    let ws_raw: String = cliclack::input("Agent workspace directory")
         .default_input(&default_ws)
         .validate(move |raw: &String| {
             let mut probe = base_for_check.clone();
@@ -196,7 +196,7 @@ fn prompt_directories(default_root_path: &Path, base: &DaemonConfig) -> Result<(
 }
 
 fn prompt_identity(args: &InitArgs) -> Result<(Option<String>, Option<String>)> {
-    let name_raw: String = cliclack::input("Human-readable display name (optional)")
+    let name_raw: String = cliclack::input("Display name (optional)")
         .placeholder("Eric's O-Machine")
         .default_input(args.name.as_deref().unwrap_or(""))
         .required(false)
@@ -210,7 +210,7 @@ fn prompt_identity(args: &InitArgs) -> Result<(Option<String>, Option<String>)> 
 }
 
 fn prompt_network(base: &DaemonConfig) -> Result<(String, Vec<String>)> {
-    let bind: String = cliclack::input("TCP socket bind address")
+    let bind: String = cliclack::input("Listen address")
         .default_input(&base.server.bind)
         .validate(|raw: &String| {
             raw.trim()
@@ -226,7 +226,7 @@ fn prompt_network(base: &DaemonConfig) -> Result<(String, Vec<String>)> {
         base.server.advertised_endpoints.join(", ")
     };
     let endpoints_raw: String =
-        cliclack::input("Advertised HTTP(S) endpoints (comma-separated, used in QR codes)")
+        cliclack::input("Public endpoints (comma-separated, used in QR codes)")
             .default_input(&default_ep)
             .required(false)
             .validate(|raw: &String| parse_endpoints_csv(raw).map(|_| ()))
@@ -236,7 +236,7 @@ fn prompt_network(base: &DaemonConfig) -> Result<(String, Vec<String>)> {
 }
 
 fn prompt_logging(base: &DaemonConfig) -> Result<(LogFormat, bool)> {
-    let log_format = cliclack::select("Diagnostic log format (stderr)")
+    let log_format = cliclack::select("Console log format")
         .initial_value(base.logging.format)
         .item(
             LogFormat::Pretty,
@@ -255,10 +255,9 @@ fn prompt_logging(base: &DaemonConfig) -> Result<(LogFormat, bool)> {
         )
         .interact()?;
 
-    let log_file_enabled =
-        cliclack::confirm("Enable non-blocking daily rolling log files in logs/ (max 14 files)?")
-            .initial_value(base.logging.file.enabled)
-            .interact()?;
+    let log_file_enabled = cliclack::confirm("Save daily log files to logs/ (keeps last 14 days)?")
+        .initial_value(base.logging.file.enabled)
+        .interact()?;
     Ok((log_format, log_file_enabled))
 }
 
@@ -287,7 +286,7 @@ fn run_provision_with_spinner(params: InitParams) -> Result<crate::cli::init::In
         .tick_strings(&["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏", "✓"]);
     spinner.set_style(style);
     spinner.enable_steady_tick(Duration::from_millis(80));
-    spinner.set_message("Creating 0700 layout, 0600 Ed25519 identity, and atomic config...");
+    spinner.set_message("Setting up server identity and configuration...");
 
     let res = execute_init(params, SystemClock::new().now_ms());
     match &res {
@@ -302,7 +301,7 @@ fn render_post_provision_summary(
     mode: ColorMode,
 ) -> Result<()> {
     cliclack::log::success(format!(
-        "Generated cryptographic MachineId: {}",
+        "Machine ID: {}",
         accent(result.machine_id.as_ref(), mode)
     ))?;
     cliclack::log::info(format!(
@@ -316,7 +315,7 @@ fn render_post_provision_summary(
     ))?;
     if result.secrets_written {
         cliclack::log::info(format!(
-            "Secrets: {} (0600 updated)",
+            "Secrets: {} (saved)",
             result.secrets_path.display()
         ))?;
     }
@@ -357,10 +356,10 @@ fn build_review_table(
         cfg.kernel.default_model.clone()
     };
     let credentials_label = if secret_entries.is_empty() {
-        "Process env / existing secrets.env".to_owned()
+        "Existing credentials".to_owned()
     } else {
         let keys: Vec<&str> = secret_entries.keys().map(String::as_str).collect();
-        format!("Write {} to 0600 secrets.env", keys.join(", "))
+        format!("Save {} to secrets.env", keys.join(", "))
     };
     let rows = vec![
         ("Setup Mode", flow.as_str().to_owned()),

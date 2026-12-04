@@ -28,7 +28,7 @@ pub const SECRETS_ENV_FILE_NAME: &str = "secrets.env";
 /// ```text
 /// <root_dir>/               (0700)
 /// ├── config.toml           Operator-owned non-secret configuration
-/// ├── secrets.env           (0600) Optional static provider API keys (Process Env > secrets.env)
+/// ├── secrets.env           (0600) Optional static provider API keys (secrets.env > Process Env)
 /// ├── identity/             (0700) Pure KERI cryptographic root (0600 signing.key, log, profile)
 /// ├── data/                 (0700) Persistence backend storage root
 /// ├── logs/                 (0700) Optional rolling daemon logs
