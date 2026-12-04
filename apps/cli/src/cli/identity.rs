@@ -6,9 +6,9 @@
 //! (flag- and verb-symmetrical with `oms identity`).
 
 use clap::{Args, Subcommand};
-use gateway::protocol::normalize_endpoint_url;
 use host::theme::success_badge;
 use proto::identity::{FieldPatch, IdentityProfilePatch};
+use sdk::normalize_endpoint_url;
 
 use crate::cli::ui::{print_identity_card, print_json};
 use crate::env::detect_color_mode;

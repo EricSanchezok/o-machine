@@ -5,7 +5,6 @@
 //! Terminal cards and tables for paired machines, single-use peer pairing tickets,
 //! cryptographic identity profiles, and active bearer tokens.
 
-use gateway::CreatedPairingTicket;
 use host::qr::render_pairing_qr_block;
 use host::theme::{
     is_stdout_tty, muted, render_header, render_kv_table, render_table, success_badge,
@@ -13,6 +12,7 @@ use host::theme::{
 use proto::identity::{IdentityLog, SignedIdentityProfile};
 use proto::pairing::PairingTicketSummary;
 use proto::permissions::TokenSummary;
+use sdk::CreatedPairingTicket;
 
 use crate::env::{detect_color_mode, detect_terminal_graphics};
 use crate::store::{MachineProfile, MachinesConfig};

@@ -10,7 +10,6 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use gateway::{CancelToken, ClientConfig, ExtensionClient, ExtensionHandler, OMachineClient};
 use host::env::EnvVarSpec;
 use host::extension::{
     OMACHINE_EXT_DATA_DIR, OMACHINE_EXT_ENDPOINT, OMACHINE_EXT_ID, OMACHINE_EXT_SOURCE_ID,
@@ -21,6 +20,9 @@ use proto::event::Source;
 use proto::{ExtensionId, SourceId};
 use tracing_subscriber::EnvFilter;
 use zeroize::Zeroizing;
+
+use crate::ext::{ExtensionClient, ExtensionHandler};
+use crate::{CancelToken, ClientConfig, OMachineClient};
 
 /// Standard Rust tracing log-filter environment variable honored by all extension daemons.
 pub const ENV_RUST_LOG: &str = "RUST_LOG";
@@ -109,7 +111,7 @@ impl fmt::Debug for ExtensionRuntimeEnv {
 
 impl ExtensionRuntimeEnv {
     /// Builds a ready-to-use [`OMachineClient`] authenticated with this extension's ephemeral token.
-    pub fn build_client(&self) -> gateway::Result<OMachineClient> {
+    pub fn build_client(&self) -> crate::Result<OMachineClient> {
         OMachineClient::new(ClientConfig::new(&self.endpoint, self.token.as_str()))
     }
 
@@ -123,7 +125,7 @@ impl ExtensionRuntimeEnv {
 /// Loads and validates the six `OMACHINE_EXT_*` host-injected variables via a pure injectable lookup.
 pub fn load_daemon_env_from(
     lookup: impl Fn(&str) -> Option<String>,
-) -> Result<ExtensionRuntimeEnv, String> {
+) -> std::result::Result<ExtensionRuntimeEnv, String> {
     let endpoint = require_var(&lookup, OMACHINE_EXT_ENDPOINT)?;
     let token = Zeroizing::new(require_var(&lookup, OMACHINE_EXT_TOKEN)?);
     let raw_id = require_var(&lookup, OMACHINE_EXT_ID)?;
@@ -192,7 +194,10 @@ pub async fn run_extension_daemon<H: ExtensionHandler>(
     sig_task.abort();
 }
 
-fn require_var(lookup: &impl Fn(&str) -> Option<String>, name: &str) -> Result<String, String> {
+fn require_var(
+    lookup: &impl Fn(&str) -> Option<String>,
+    name: &str,
+) -> std::result::Result<String, String> {
     lookup(name)
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty())

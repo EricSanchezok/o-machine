@@ -15,10 +15,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use ext_sdk::cli::ExtensionCliTarget;
-use gateway::OMachineClient;
 use host::theme::{accent, muted, success_badge, warning_badge};
 use proto::capability::CapabilityExposure;
+use sdk::OMachineClient;
+use sdk::cli::ExtensionCliTarget;
 use serde_json::json;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
@@ -761,6 +761,6 @@ async fn try_open_browser(url: &str) {
 }
 
 #[allow(clippy::needless_pass_by_value)]
-fn map_gw(err: gateway::GatewayError) -> McpError {
+fn map_gw(err: sdk::GatewayError) -> McpError {
     McpError::Transport(err.to_string())
 }

@@ -1,0 +1,43 @@
+[package]
+name = "sdk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Unified O-Machine SDK for client apps, bidirectional extensions/device nodes, supervised daemons, and companion CLIs"
+
+[lib]
+test = false
+
+[features]
+default = ["client"]
+client = ["dep:gateway", "gateway/client"]
+ext = ["client", "dep:async-trait", "dep:tokio", "dep:tracing"]
+ext-daemon = ["ext", "dep:host", "host/process", "dep:tracing-subscriber", "dep:zeroize"]
+ext-cli = ["client", "dep:clap", "dep:host", "host/tui", "dep:serde_json"]
+
+[dependencies]
+proto.workspace = true
+
+async-trait = { workspace = true, optional = true }
+clap = { workspace = true, optional = true }
+gateway = { workspace = true, optional = true }
+host = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+tracing-subscriber = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
+
+[dev-dependencies]
+async-trait.workspace = true
+gateway = { workspace = true, features = ["server", "client"] }
+kernel.workspace = true
+serde_json.workspace = true
+storage.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "net"] }
+
+[lints]
+workspace = true

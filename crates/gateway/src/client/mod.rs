@@ -2,16 +2,15 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Full-platform reusable async Rust client SDK (`OMachineClient`, `DataConnection`,
-//! `ResilientDataConnection`, `ExtensionConnection`, `ResilientExtensionConnection`,
-//! `ExtensionClient`) with multi-endpoint automatic failover, cryptographic identity verification,
-//! and QR pairing — zero dependency on `kernel`.
+//! Low-level async Rust transport client (`OMachineClient`, `DataConnection`,
+//! `ResilientDataConnection`, `ExtensionConnection`, `ResilientExtensionConnection`) with
+//! multi-endpoint automatic failover, cryptographic identity verification, and QR pairing —
+//! zero dependency on `kernel` or high-level extension dispatch frameworks.
 
 mod api;
 mod data;
 mod endpoints;
 mod extension;
-mod sdk;
 mod ws;
 
 use std::fmt;
@@ -39,10 +38,6 @@ pub use api::{
 pub use data::{DataConnection, DataEvent, ResilientDataConnection};
 pub use extension::{
     ExtensionConnection, ExtensionEvent, ExtensionSender, ResilientExtensionConnection,
-};
-pub use sdk::{
-    ExtensionCallContext, ExtensionClient, ExtensionClientConfig, ExtensionHandler,
-    ExtensionHandlerError,
 };
 
 /// Exponential Backoff with Full Jitter reconnection policy for resilient WebSocket clients.

@@ -7,9 +7,9 @@
 use std::process::ExitCode;
 
 use clap::Parser as _;
-use ext_sdk::cli::print_cli_error;
 use om_ext_mcp::cli::{McpCli, dispatch};
 use om_ext_mcp::env::{detect_color_mode, is_json_env_set};
+use sdk::cli::print_cli_error;
 
 #[tokio::main]
 async fn main() -> ExitCode {

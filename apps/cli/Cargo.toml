@@ -21,7 +21,7 @@ test = false
 [dependencies]
 proto.workspace = true
 host = { workspace = true, features = ["tui", "migrate", "bundle"] }
-gateway = { workspace = true, default-features = false, features = ["client"] }
+sdk = { workspace = true, features = ["client"] }
 
 bytes.workspace = true
 clap.workspace = true

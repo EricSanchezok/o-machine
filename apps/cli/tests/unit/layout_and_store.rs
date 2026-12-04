@@ -6,13 +6,13 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use gateway::{ClientConfig, OMachineClient, PairedClient};
 use kernel::identity::generate_identity;
 use o_machine_cli::{
     ClientLayout, ConnectionTarget, MachineStore, StoredToken, TargetOptions, validate_machine_name,
 };
 use proto::identity::IdentitySnapshot;
 use proto::{PlaneAccess, SourceId};
+use sdk::{ClientConfig, OMachineClient, PairedClient};
 
 use crate::TestResult;
 

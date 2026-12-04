@@ -12,9 +12,9 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use gateway::{ExtensionCallContext, ExtensionHandler, ExtensionHandlerError};
 use proto::Value;
 use proto::event::Part;
+use sdk::{ExtensionCallContext, ExtensionHandler, ExtensionHandlerError};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::{Mutex, oneshot};

@@ -8,7 +8,6 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use gateway::{BlobSweepReport, StatusSnapshot};
 use host::theme::{ColorMode, muted, render_header, render_kv_table, render_table, success_badge};
 use proto::event::{Event, EventKind};
 use proto::oracle::ModelSpec;
@@ -19,6 +18,7 @@ use proto::{
     ExtensionDetail, ExtensionManifest, ExtensionPermissions, ExtensionSummary, SyscallScope,
     UpcallKind,
 };
+use sdk::{BlobSweepReport, StatusSnapshot};
 
 use crate::cli::ui::{format_bot_status, format_bytes, format_parts_text, truncate_single_line};
 use crate::env::detect_color_mode;

@@ -1,0 +1,54 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Unified official Rust SDK for O-Machine clients, bidirectional extensions / device nodes,
+//! `oms`-supervised daemons, and `om-<id>` companion CLIs — zero dependency on `kernel`.
+//!
+//! Composable orthogonal features:
+//! - Always available: [`proto`] re-export.
+//! - `client` (default): [`OMachineClient`], [`DataConnection`], [`ResilientDataConnection`],
+//!   all 14 typed Control Plane API sub-clients, [`GatewayError`], [`Result`], [`CancelToken`],
+//!   and [`normalize_endpoint_url`] — suitable for `om`, desktop/mobile apps, scripts, and FFI.
+//! - `ext` (implies `client`): [`ext`] module plus [`ExtensionClient`], [`ExtensionHandler`],
+//!   [`ExtensionCallContext`], [`ExtensionHandlerError`], [`ExtensionClientConfig`], and low-level
+//!   [`ExtensionConnection`] / [`ResilientExtensionConnection`] — zero `clap`, zero
+//!   `tracing-subscriber`, zero `host`.
+//! - `ext-daemon` (implies `ext`): [`daemon`] bootstrap for `oms`-supervised extension daemons
+//!   (`OMACHINE_EXT_*` loading, `RUST_LOG` stderr tracing, `SIGINT`/`SIGTERM` lifecycle).
+//! - `ext-cli` (implies `client`): [`cli`] companion CLI helpers (`ExtensionCliTarget`,
+//!   `CLI_ENV_SPECS`, `print_cli_error`) for `om-<id>` external subcommands.
+
+pub use proto;
+
+#[cfg(feature = "client")]
+pub use gateway::protocol::normalize_endpoint_url;
+#[cfg(feature = "client")]
+pub use gateway::{
+    BlobSweepReport, BlobUploadReceipt, BlobsApi, BotsApi, CancelToken, CapabilitySnapshot,
+    ClientConfig, CodecKind, ConfigApi, CreatePairingRequest, CreatedPairingTicket, DataConnection,
+    DataEvent, ExtensionsApi, GatewayError, HealthStatus, IdentityApi, InferenceApi,
+    InferenceGenerateRequest, InferenceGenerateResult, OMachineClient, PairOptions, PairedClient,
+    PairingApi, ReconnectPolicy, ResilientDataConnection, Result, RuntimeApi, SecretsApi, SlotsApi,
+    StateApi, StateEntry, StateScanPage, StatusSnapshot, TelemetryApi, TimelineApi,
+    TimelineSubmitReceipt, TimelineSubmitRequest, TokensApi,
+};
+
+#[cfg(feature = "ext")]
+pub mod ext;
+
+#[cfg(feature = "ext")]
+pub use ext::{
+    ExtensionCallContext, ExtensionClient, ExtensionClientConfig, ExtensionHandler,
+    ExtensionHandlerError,
+};
+#[cfg(feature = "ext")]
+pub use gateway::{
+    ExtensionConnection, ExtensionEvent, ExtensionSender, ResilientExtensionConnection,
+};
+
+#[cfg(feature = "ext-daemon")]
+pub mod daemon;
+
+#[cfg(feature = "ext-cli")]
+pub mod cli;

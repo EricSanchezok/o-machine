@@ -152,7 +152,7 @@ pub async fn execute_ask(
     let (ack_event_id, replies, stream_err) = match collected {
         Ok(res) => res?,
         Err(_) => {
-            return Err(CliError::Gateway(gateway::GatewayError::Timeout(format!(
+            return Err(CliError::Gateway(sdk::GatewayError::Timeout(format!(
                 "timed out after {}s waiting for assistant reply",
                 timeout.as_secs()
             ))));
@@ -160,7 +160,7 @@ pub async fn execute_ask(
     };
 
     if let Some(err_msg) = stream_err {
-        return Err(CliError::Gateway(gateway::GatewayError::Http {
+        return Err(CliError::Gateway(sdk::GatewayError::Http {
             status: 500,
             message: err_msg,
         }));
@@ -175,7 +175,7 @@ pub async fn execute_ask(
 }
 
 async fn collect_ask_turn(
-    conn: &mut gateway::DataConnection,
+    conn: &mut sdk::DataConnection,
     idempotency_key: &str,
     show_thinking_stderr: bool,
     mode: ColorMode,
@@ -234,7 +234,7 @@ async fn collect_ask_turn(
     }
 
     if stream_err.is_none() && !completed_turn {
-        return Err(CliError::Gateway(gateway::GatewayError::WebSocket(
+        return Err(CliError::Gateway(sdk::GatewayError::WebSocket(
             "data plane connection closed before turn completed".to_owned(),
         )));
     }

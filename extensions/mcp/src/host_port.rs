@@ -10,10 +10,10 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use gateway::{ExtensionSender, OMachineClient};
 use proto::capability::CapabilityGroup;
 use proto::event::BlobData;
 use proto::{BlobId, SourceId, Value};
+use sdk::{ExtensionSender, OMachineClient};
 use zeroize::Zeroize as _;
 
 use crate::contract::{McpError, Result};

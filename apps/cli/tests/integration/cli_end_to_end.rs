@@ -301,7 +301,7 @@ async fn cli_closed_loop_pairing_ask_blob_and_control_plane_against_live_server(
     let open_ticket = target
         .client
         .pairing()
-        .create(&gateway::CreatePairingRequest::full_peer())
+        .create(&sdk::CreatePairingRequest::full_peer())
         .await?;
     assert!(open_ticket.summary.source_id.is_none());
     target
@@ -313,7 +313,7 @@ async fn cli_closed_loop_pairing_ask_blob_and_control_plane_against_live_server(
     let created = target
         .client
         .pairing()
-        .create(&gateway::CreatePairingRequest::data_only(Some(
+        .create(&sdk::CreatePairingRequest::data_only(Some(
             proto::SourceId::new("phone:eric")?,
         )))
         .await?;

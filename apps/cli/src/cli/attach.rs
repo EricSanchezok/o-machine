@@ -8,8 +8,8 @@
 use std::path::Path;
 
 use bytes::Bytes;
-use gateway::{BlobUploadReceipt, OMachineClient};
 use proto::event::{BlobData, Part};
+use sdk::{BlobUploadReceipt, OMachineClient};
 
 use crate::error::{CliError, Result};
 

@@ -43,8 +43,7 @@ required-features = ["host", "client"]
 default = ["host", "client"]
 client = [
     "dep:clap",
-    "dep:ext-sdk",
-    "ext-sdk/cli",
+    "sdk/ext-cli",
     "host/tui",
     "dep:tokio",
 ]
@@ -52,8 +51,7 @@ host = [
     "dep:async-trait",
     "dep:base64",
     "dep:bytes",
-    "dep:ext-sdk",
-    "ext-sdk/daemon",
+    "sdk/ext-daemon",
     "host/process",
     "dep:http",
     "dep:process-wrap",
@@ -69,14 +67,13 @@ host = [
 [dependencies]
 proto.workspace = true
 host.workspace = true
-gateway = { workspace = true, default-features = false, features = ["client"] }
+sdk = { workspace = true, default-features = false, features = ["client"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 url.workspace = true
 
-ext-sdk = { workspace = true, optional = true }
 clap = { workspace = true, optional = true }
 
 async-trait = { workspace = true, optional = true }
@@ -94,7 +91,7 @@ zeroize = { workspace = true, optional = true }
 
 [dev-dependencies]
 axum.workspace = true
-gateway = { workspace = true, features = ["server", "client"] }
+gateway = { workspace = true, features = ["server"] }
 host = { workspace = true, features = ["bundle"] }
 kernel.workspace = true
 rmcp = { workspace = true, features = ["server", "transport-io", "transport-streamable-http-server"] }

@@ -10,9 +10,9 @@ use std::fmt;
 use std::fs;
 use std::path::Path;
 
-use gateway::PairedClient;
 use host::fs::{verify_secret_file_permissions, write_bytes_atomic, write_secret_0600_atomic};
 use proto::{MachineId, PlaneAccess, SourceId};
+use sdk::PairedClient;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize as _, ZeroizeOnDrop};
 
@@ -40,7 +40,7 @@ impl StoredToken {
         Ok(Self(secret))
     }
 
-    /// Exposes the raw bearer token secret for constructing an authenticated [`gateway::ClientConfig`].
+    /// Exposes the raw bearer token secret for constructing an authenticated [`sdk::ClientConfig`].
     #[inline]
     #[must_use]
     pub fn as_str(&self) -> &str {

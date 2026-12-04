@@ -23,9 +23,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD};
-use gateway::{
-    CancelToken, ClientConfig, ExtensionClient, GatewayServer, OMachineClient, ServerConfig,
-};
+use gateway::{GatewayServer, ServerConfig};
 use kernel::gateway::TokenPolicy;
 use kernel::oracle::{FinishReason, InferDelta, InferOutcome, InferRequest, ModelSpec, Oracle};
 use kernel::store::{BlobStore, BotStatus, Timeline};
@@ -50,6 +48,7 @@ use rmcp::service::{RequestContext, RoleServer};
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
+use sdk::{CancelToken, ClientConfig, ExtensionClient, OMachineClient};
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 use storage::StorageBundle;

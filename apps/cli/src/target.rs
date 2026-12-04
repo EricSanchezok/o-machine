@@ -10,8 +10,8 @@
 use std::fmt;
 use std::path::PathBuf;
 
-use gateway::{ClientConfig, OMachineClient};
 use proto::{MachineId, SourceId};
+use sdk::{ClientConfig, OMachineClient};
 use zeroize::Zeroizing;
 
 use crate::env::{OMACHINE_SOURCE_ID, process_var};

@@ -7,9 +7,9 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Subcommand, ValueEnum};
-use gateway::{CreatePairingRequest, OMachineClient, PairOptions};
 use host::theme::{success_badge, warning_badge};
 use proto::SourceId;
+use sdk::{CreatePairingRequest, OMachineClient, PairOptions};
 use serde_json::json;
 
 use crate::cli::ui::{

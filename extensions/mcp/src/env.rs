@@ -7,15 +7,11 @@
 //! Architectural invariant:
 //! - This module is the **only** file in `extensions/mcp/src/` permitted to access `std::env`
 //!   (enforced by `scripts/verify-rust-hygiene.mjs`), delegating all parsing and tracing logic to
-//!   [`ext_sdk`] and [`host`].
+//!   [`sdk`] and [`host`].
 
 #[cfg(feature = "host")]
 use std::collections::BTreeMap;
 
-#[cfg(feature = "client")]
-pub use ext_sdk::cli::CLI_ENV_SPECS;
-#[cfg(feature = "host")]
-pub use ext_sdk::daemon::{DAEMON_ENV_SPECS, ExtensionRuntimeEnv};
 pub use host::env::EnvVarSpec;
 #[cfg(feature = "client")]
 pub use host::extension::{
@@ -26,6 +22,10 @@ pub use host::extension::{
 use host::extension::{OMACHINE_ENV_PREFIX, SAFE_CHILD_BASELINE_ENV_KEYS};
 #[cfg(feature = "client")]
 use host::theme::{ColorMode, detect_color_mode_from};
+#[cfg(feature = "client")]
+pub use sdk::cli::CLI_ENV_SPECS;
+#[cfg(feature = "host")]
+pub use sdk::daemon::{DAEMON_ENV_SPECS, ExtensionRuntimeEnv};
 
 #[cfg(feature = "host")]
 use crate::contract::{McpError, Result};
@@ -65,23 +65,23 @@ pub const ENV_SPECS: &[EnvVarSpec] = &[];
 #[cfg(feature = "host")]
 #[derive(Debug)]
 pub struct McpDaemonRuntimeEnv {
-    /// Validated `OMACHINE_EXT_*` runtime variables loaded via [`ext_sdk::daemon`].
+    /// Validated `OMACHINE_EXT_*` runtime variables loaded via [`sdk::daemon`].
     pub runtime: ExtensionRuntimeEnv,
     /// Sandboxed child-process baseline + placeholder lookup snapshot (zeroized on drop).
     pub snapshot: McpEnvSnapshot,
 }
 
-/// Initializes `RUST_LOG`-aware stderr tracing for `oms-ext-mcp` via [`ext_sdk::daemon`].
+/// Initializes `RUST_LOG`-aware stderr tracing for `oms-ext-mcp` via [`sdk::daemon`].
 #[cfg(feature = "host")]
 pub fn init_daemon_tracing() {
-    ext_sdk::daemon::init_extension_tracing_from(|key| std::env::var(key).ok());
+    sdk::daemon::init_extension_tracing_from(|key| std::env::var(key).ok());
 }
 
 /// Reads and validates the `OMACHINE_EXT_*` environment variables injected by `oms` `ExtensionHost`
 /// alongside a sanitized [`McpEnvSnapshot`] excluding `OMACHINE_*` and forbidden credential/linker vars.
 #[cfg(feature = "host")]
 pub fn load_extension_runtime_env() -> Result<McpDaemonRuntimeEnv> {
-    let runtime = ext_sdk::daemon::load_daemon_env_from(|key| std::env::var(key).ok())
+    let runtime = sdk::daemon::load_daemon_env_from(|key| std::env::var(key).ok())
         .map_err(McpError::InvalidArgument)?;
 
     let mut baseline = BTreeMap::new();
@@ -114,5 +114,5 @@ pub fn detect_color_mode() -> ColorMode {
 #[cfg(feature = "client")]
 #[must_use]
 pub fn is_json_env_set() -> bool {
-    ext_sdk::cli::ExtensionCliTarget::is_json_env_set_from(|key| std::env::var(key).ok())
+    sdk::cli::ExtensionCliTarget::is_json_env_set_from(|key| std::env::var(key).ok())
 }

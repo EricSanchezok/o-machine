@@ -7,13 +7,13 @@
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use ext_sdk::daemon::run_extension_daemon;
-use gateway::ExtensionClient;
 use om_ext_mcp::env::{init_daemon_tracing, load_extension_runtime_env};
 use om_ext_mcp::{
     GatewayMcpHostPort, MCP_CONTROL_NAMESPACE, McpError, McpManager, McpManagerConfig,
 };
 use proto::wire::{EXTENSION_PROTOCOL_VERSION, ExtensionRegistration};
+use sdk::ExtensionClient;
+use sdk::daemon::run_extension_daemon;
 use tracing::{error, info};
 
 #[tokio::main]

@@ -13,8 +13,12 @@
 //    and `#[derive(...Debug...)]` structs must not expose raw secret/token/private_key fields
 //    (unless explicitly opted out with `// hygiene: allow-debug-secret`).
 // 6. Every library package (`src/lib.rs`) must declare `[lib] test = false` in `Cargo.toml`, and
-//    library crates under `crates/*` (except `crates/ext-sdk`) must not depend on `tracing-subscriber`
+//    library crates under `crates/*` (except `crates/sdk`) must not depend on `tracing-subscriber`
 //    in production dependencies.
+// 7. Layering invariants in production `[dependencies]` (excluding `[dev-dependencies]`):
+//    - `crates/sdk` must not depend on `kernel` or `axum`.
+//    - `apps/cli` and `extensions/*` must not depend directly on `gateway` or `kernel`
+//      (all client apps and extensions consume O-Machine through `crates/sdk`).
 import { readdir, readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import process from 'node:process';
@@ -207,17 +211,44 @@ function checkCargoTomlHygiene(rel, tomlText, hasLibRs) {
     }
   }
 
+  const prodDeps = new Set();
+  for (const sec of sections) {
+    if (sec.header === 'dependencies' || sec.header.endsWith('.dependencies')) {
+      for (const rawLine of sec.lines) {
+        const line = stripLineComment(rawLine);
+        const keyMatch = line.match(/^\s*([A-Za-z0-9_-]+)\s*(?:=|\.)/);
+        if (keyMatch) prodDeps.add(keyMatch[1]);
+        const pkgMatch = line.match(/\bpackage\s*=\s*"([A-Za-z0-9_-]+)"/);
+        if (pkgMatch) prodDeps.add(pkgMatch[1]);
+      }
+    }
+  }
+
   const pkgRelDir = path.posix.dirname(rel);
-  if (pkgRelDir.startsWith('crates/') && pkgRelDir !== 'crates/ext-sdk') {
-    for (const sec of sections) {
-      if (sec.header === 'dependencies' || sec.header.endsWith('.dependencies')) {
-        for (const line of sec.lines) {
-          if (/^\s*tracing-subscriber\b/.test(line)) {
-            errors.push(
-              `${rel}: library crate under crates/* (except crates/ext-sdk) must not depend on tracing-subscriber`
-            );
-          }
-        }
+  if (pkgRelDir.startsWith('crates/') && pkgRelDir !== 'crates/sdk') {
+    if (prodDeps.has('tracing-subscriber')) {
+      errors.push(
+        `${rel}: library crate under crates/* (except crates/sdk) must not depend on tracing-subscriber`
+      );
+    }
+  }
+
+  if (pkgRelDir === 'crates/sdk') {
+    for (const forbidden of ['kernel', 'axum']) {
+      if (prodDeps.has(forbidden)) {
+        errors.push(
+          `${rel}: crates/sdk must not depend on '${forbidden}' in production dependencies`
+        );
+      }
+    }
+  }
+
+  if (pkgRelDir === 'apps/cli' || pkgRelDir.startsWith('extensions/')) {
+    for (const forbidden of ['gateway', 'kernel']) {
+      if (prodDeps.has(forbidden)) {
+        errors.push(
+          `${rel}: ${pkgRelDir} must not depend directly on '${forbidden}' in production dependencies (use crates/sdk instead)`
+        );
       }
     }
   }

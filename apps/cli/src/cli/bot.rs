@@ -112,7 +112,7 @@ pub async fn run_bot(target_opts: &TargetOptions, cmd: BotCommand, json_out: boo
         BotCommand::Inspect(args) => {
             let bot_id = BotId::new(&args.bot_id)?;
             let Some(bot) = target.client.bots().get(&bot_id).await? else {
-                return Err(CliError::Gateway(gateway::GatewayError::NotFound(format!(
+                return Err(CliError::Gateway(sdk::GatewayError::NotFound(format!(
                     "bot '{bot_id}' not found"
                 ))));
             };

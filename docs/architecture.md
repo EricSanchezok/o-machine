@@ -24,9 +24,9 @@ o-machine/
 │   ├── kernel/             # Pure microkernel (store/telemetry/oracle <- hook/observe <- capability <- runtime <- bot <- gateway <- foreground)
 │   ├── storage/            # Persistence backends gated by Cargo features (in_memory/, sqlite/, fs/, postgres/, s3/)
 │   ├── oracle/             # Multi-vendor LLM routing, SSE streaming assembly, and deterministic failover
-│   ├── gateway/            # Three-plane HTTP/WS server (`server` feature), zero-kernel typed domain-API OMachineClient SDK (`client` feature), and extensible WireCodec
+│   ├── gateway/            # Pure symmetric HTTP/WS transport layer (`server` feature + low-level `client` transport + extensible WireCodec)
 │   ├── host/               # Feature-split leaf host-OS primitives (default: fs/env/ext constants; optional `tui`, `migrate`, `bundle`, `process`)
-│   └── ext-sdk/            # Orthogonal out-of-process extension SDK (`daemon` for `oms-ext-*`, `cli` for `om-*`, zero `kernel` dep)
+│   └── sdk/                # Unified official zero-kernel SDK (`client` default for apps/scripts, `ext` for bidirectional extensions/nodes, `ext-daemon` for `oms-ext-*`, `ext-cli` for `om-*`)
 ├── extensions/             # First-party pluggable extensions (Cargo package naming `om-ext-<id>`) and standard capability packs
 │   ├── memory/             # Hook + Observe extensions (long-term recall, knowledge extraction)
 │   ├── scheduler/          # Persistent cron & reminder component (schedule capabilities + StateStore)

@@ -16,7 +16,6 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
-use gateway::{CancelToken, ExtensionCallContext, ExtensionHandlerError};
 use proto::Value;
 use proto::capability::CapabilitySpec;
 use proto::event::{BlobData, Part};
@@ -31,6 +30,7 @@ use rmcp::model::{
 };
 use rmcp::service::{NotificationContext, Peer, PeerRequestOptions, RequestContext, RoleClient};
 use rmcp::{ErrorData as McpProtocolError, ServiceError};
+use sdk::{CancelToken, ExtensionCallContext, ExtensionHandlerError};
 use tokio::sync::mpsc;
 use tracing::debug;
 

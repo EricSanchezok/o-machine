@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Shared host-OS executable primitives used across O-Machine Rust binaries (`apps/server`,
-//! `apps/cli`, `crates/ext-sdk`, and standalone extensions):
+//! `apps/cli`, `crates/sdk`, and standalone extensions):
 //!
 //! - [`fs`] *(default leaf)*: crash-safe atomic writes (`temp -> sync_all -> rename`), `0700`/`0600`
 //!   POSIX permission guards, and lexical path normalization.

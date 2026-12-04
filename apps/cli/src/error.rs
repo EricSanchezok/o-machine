@@ -22,7 +22,7 @@ pub enum CliError {
 
     /// Underlying gateway HTTP, WebSocket, authentication, or Control Plane error.
     #[error("gateway error: {0}")]
-    Gateway(#[from] gateway::GatewayError),
+    Gateway(#[from] sdk::GatewayError),
 
     /// Protocol identifier validation failure.
     #[error("invalid identifier: {0}")]

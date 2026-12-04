@@ -14,7 +14,6 @@ use std::path::Path;
 use std::time::Duration;
 
 use clap::Args;
-use gateway::{DataEvent, ResilientDataConnection};
 use host::fs::write_secret_0600_atomic;
 use host::theme::{
     ColorMode, error_badge, is_interactive_tty, muted, render_header, running_badge, warning_badge,
@@ -23,6 +22,7 @@ use proto::event::{Part, Priority};
 use proto::wire::{DataServerFrame, StreamFrame};
 use rand::RngExt as _;
 use rustyline::{DefaultEditor, ExternalPrinter};
+use sdk::{DataEvent, ResilientDataConnection};
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::sync::mpsc;
 

@@ -16,9 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use gateway::{
-    CancelToken, ClientConfig, ExtensionClient, GatewayServer, OMachineClient, ServerConfig,
-};
+use gateway::{GatewayServer, ServerConfig};
 use kernel::gateway::TokenPolicy;
 use kernel::oracle::{FinishReason, InferDelta, InferOutcome, InferRequest, ModelSpec, Oracle};
 use kernel::store::{BlobStore, BotStatus, Timeline};
@@ -40,6 +38,7 @@ use rmcp::model::{
     ServerConfig as McpServerConfig, Tool,
 };
 use rmcp::service::{RequestContext, RoleServer, serve_server};
+use sdk::{CancelToken, ClientConfig, ExtensionClient, OMachineClient};
 use serde_json::{Map, Value, json};
 use storage::StorageBundle;
 use tempfile::tempdir;

@@ -2,16 +2,16 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Three-plane HTTP/WebSocket transport server, reusable full-platform Rust client SDK, and
+//! Three-plane HTTP/WebSocket transport server, low-level async client transport, and
 //! extensible wire codec pipeline for O-Machine.
 //!
 //! Feature-gated cleanly into:
 //! - Always available: [`codec`], [`protocol`], [`error`]
 //! - `server` feature: [`server`] (`axum 0.8` three-plane server with `TCP_NODELAY`, Ping/Pong
 //!   dead-peer eviction, RFC 9110 `Range` blob streaming, and graceful shutdown)
-//! - `client` feature: [`client`] (`OMachineClient`, `ResilientDataConnection`,
-//!   `ResilientExtensionConnection`, and `ExtensionClient` reusable across CLI, desktop,
-//!   local/remote extensions, device nodes, and mobile FFI)
+//! - `client` feature: [`client`] (low-level symmetric HTTP/WS transport primitives:
+//!   `OMachineClient`, `DataConnection`, `ResilientDataConnection`, `ExtensionConnection`,
+//!   `ResilientExtensionConnection`, and Control Plane API clients — consumed through `crates/sdk`)
 
 pub mod codec;
 pub mod error;
@@ -36,11 +36,10 @@ pub use server::{GatewayServer, ServerConfig};
 pub use client::{
     BlobSweepReport, BlobUploadReceipt, BlobsApi, BotsApi, CapabilitySnapshot, ClientConfig,
     ConfigApi, CreatePairingRequest, CreatedPairingTicket, DataConnection, DataEvent,
-    ExtensionCallContext, ExtensionClient, ExtensionClientConfig, ExtensionConnection,
-    ExtensionEvent, ExtensionHandler, ExtensionHandlerError, ExtensionSender, ExtensionsApi,
-    HealthStatus, IdentityApi, InferenceApi, InferenceGenerateRequest, InferenceGenerateResult,
-    OMachineClient, PairOptions, PairedClient, PairingApi, ReconnectPolicy,
-    ResilientDataConnection, ResilientExtensionConnection, RuntimeApi, SecretsApi, SlotsApi,
-    StateApi, StateEntry, StateScanPage, StatusSnapshot, TelemetryApi, TimelineApi,
-    TimelineSubmitReceipt, TimelineSubmitRequest, TokensApi,
+    ExtensionConnection, ExtensionEvent, ExtensionSender, ExtensionsApi, HealthStatus, IdentityApi,
+    InferenceApi, InferenceGenerateRequest, InferenceGenerateResult, OMachineClient, PairOptions,
+    PairedClient, PairingApi, ReconnectPolicy, ResilientDataConnection,
+    ResilientExtensionConnection, RuntimeApi, SecretsApi, SlotsApi, StateApi, StateEntry,
+    StateScanPage, StatusSnapshot, TelemetryApi, TimelineApi, TimelineSubmitReceipt,
+    TimelineSubmitRequest, TokensApi,
 };

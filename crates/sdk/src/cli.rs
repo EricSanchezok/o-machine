@@ -9,7 +9,6 @@
 use std::fmt;
 
 use clap::Args;
-use gateway::{ClientConfig, OMachineClient};
 use host::env::{EnvVarSpec, NO_COLOR};
 use host::extension::{
     OMACHINE_CLI_ENV_DIR, OMACHINE_CLI_ENV_ENDPOINT, OMACHINE_CLI_ENV_JSON,
@@ -18,6 +17,8 @@ use host::extension::{
 use host::theme::{ColorMode, error_badge};
 use proto::MachineId;
 use serde_json::json;
+
+use crate::{ClientConfig, OMachineClient};
 
 /// Authoritative environment variable specification for every `om-<id>` companion CLI binary.
 pub const CLI_ENV_SPECS: &[EnvVarSpec] = &[
