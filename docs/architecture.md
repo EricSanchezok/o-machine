@@ -31,6 +31,7 @@ o-machine/
 │   ├── memory/             # Hook + Observe extensions (long-term recall, knowledge extraction)
 │   ├── scheduler/          # Persistent cron & reminder component (schedule capabilities + StateStore)
 │   ├── mcp/                # First-party hot-pluggable MCP 2025-11-25/2026 adapter extension (package `om-ext-mcp`, `extension.toml` + `oms-ext-mcp` + `om-mcp`, zero compile-time coupling to `oms`/`om`/`kernel`)
+│   ├── workspace/          # First-party hot-pluggable workspace execution & binary blob-bridging extension (package `om-ext-workspace`, `extension.toml` + `oms-ext-workspace` + `om-workspace`, 4-tool Bot surface `exec`/`proc`/`pull_blob`/`push_blob`, Cloud Linux Sidecar Landlock + `oom_score_adj` hardening, zero compile-time coupling to `oms`/`om`/`kernel`)
 │   ├── channels/           # Messaging channel bridges (Feishu, Telegram, webhooks, etc.)
 │   └── device/             # Standard device node capabilities (shell, fs, screen, CUA)
 ├── apps/                   # Shippable multi-platform executables and client surfaces (multi-language)

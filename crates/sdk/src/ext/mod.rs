@@ -18,12 +18,12 @@ use gateway::{
     CancelToken, ExtensionEvent, ExtensionSender, OMachineClient, ResilientExtensionConnection,
     Result,
 };
-use proto::Value;
 use proto::capability::CapabilityGroup;
 use proto::event::Part;
 use proto::hook::{HookInput, HookOutput};
 use proto::observe::{ObserveChannel, ObserveEvent, ObserveFilter};
 use proto::wire::{ExtensionRegistration, ExtensionServerFrame};
+use proto::{Actor, BotId, Value};
 use tokio::sync::Semaphore;
 
 use observe::ObserveQueue;
@@ -79,6 +79,11 @@ impl ExtensionHandlerError {
         Self::new("unauthorized", message)
     }
 
+    /// Creates a `"cancelled"` handler error.
+    pub fn cancelled(message: impl Into<String>) -> Self {
+        Self::new("cancelled", message)
+    }
+
     /// Creates a general `"control_failed"` / `"capability_failed"` handler error.
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new("control_failed", message)
@@ -105,6 +110,7 @@ enum CallKind {
 pub struct ExtensionCallContext {
     call_id: String,
     kind: CallKind,
+    actor: Option<Actor>,
     cancel: CancelToken,
     sender: ExtensionSender,
     omachine: OMachineClient,
@@ -115,6 +121,27 @@ impl ExtensionCallContext {
     #[inline]
     pub fn call_id(&self) -> &str {
         &self.call_id
+    }
+
+    /// Returns the unforgeable calling [`Actor`] injected by the kernel:
+    /// - `Some(&Actor::Foreground | &Actor::Bot { .. })` for Upcall #1 (`Capability`).
+    /// - `Some(&Actor::Control { .. } | &Actor::Extension { .. })` for Upcall #4 (`Control`).
+    /// - `Some(&Actor)` for `BeforeInfer` / `BeforeCapability` / `AfterCapability` hooks, and
+    ///   `None` for external channel ingestion (`BeforeInput`).
+    #[inline]
+    #[must_use]
+    pub const fn actor(&self) -> Option<&Actor> {
+        self.actor.as_ref()
+    }
+
+    /// Returns the invoking specialist [`BotId`] when this call originated from an [`Actor::Bot`].
+    #[inline]
+    #[must_use]
+    pub const fn bot_id(&self) -> Option<&BotId> {
+        match self.actor.as_ref() {
+            Some(actor) => actor.bot_id(),
+            None => None,
+        }
     }
 
     /// Returns the cooperative [`CancelToken`] fired when the server sends `*Cancel` or disconnects.
@@ -316,6 +343,7 @@ struct UpcallDispatchCtx<H> {
 enum UpcallJob {
     Capability {
         call_id: String,
+        actor: Actor,
         group: String,
         name: String,
         args: Value,
@@ -327,6 +355,7 @@ enum UpcallJob {
     },
     Control {
         call_id: String,
+        actor: Actor,
         namespace: String,
         action: String,
         payload: Value,
@@ -347,6 +376,13 @@ impl UpcallJob {
             Self::Capability { .. } => CallKind::Capability,
             Self::Hook { .. } => CallKind::Hook,
             Self::Control { .. } => CallKind::Control,
+        }
+    }
+
+    fn actor(&self) -> Option<Actor> {
+        match self {
+            Self::Capability { actor, .. } | Self::Control { actor, .. } => Some(actor.clone()),
+            Self::Hook { input, .. } => input.actor().cloned(),
         }
     }
 }
@@ -374,6 +410,7 @@ fn dispatch_inbound_frame<H: ExtensionHandler>(
         ExtensionServerFrame::Registered { .. } | ExtensionServerFrame::Shutdown { .. } => {}
         ExtensionServerFrame::CapabilityInvoke {
             call_id,
+            actor,
             group,
             name,
             args,
@@ -382,6 +419,7 @@ fn dispatch_inbound_frame<H: ExtensionHandler>(
                 ctx,
                 UpcallJob::Capability {
                     call_id,
+                    actor,
                     group,
                     name,
                     args,
@@ -404,6 +442,7 @@ fn dispatch_inbound_frame<H: ExtensionHandler>(
         }
         ExtensionServerFrame::ControlInvoke {
             call_id,
+            actor,
             namespace,
             action,
             payload,
@@ -412,6 +451,7 @@ fn dispatch_inbound_frame<H: ExtensionHandler>(
                 ctx,
                 UpcallJob::Control {
                     call_id,
+                    actor,
                     namespace,
                     action,
                     payload,
@@ -440,10 +480,12 @@ fn dispatch_inbound_frame<H: ExtensionHandler>(
 fn spawn_upcall_task<H: ExtensionHandler>(ctx: &UpcallDispatchCtx<H>, job: UpcallJob) {
     let call_id = job.call_id().to_owned();
     let kind = job.kind();
+    let actor = job.actor();
     let cancel = register_inflight(&ctx.inflight, &call_id);
     let call_ctx = ExtensionCallContext {
         call_id: call_id.clone(),
         kind,
+        actor,
         cancel: cancel.clone(),
         sender: ctx.sender.clone(),
         omachine: ctx.omachine.clone(),
@@ -483,6 +525,7 @@ async fn execute_upcall_job<H: ExtensionHandler>(
     match job {
         UpcallJob::Capability {
             call_id,
+            actor: _,
             group,
             name,
             args,
@@ -541,6 +584,7 @@ async fn execute_upcall_job<H: ExtensionHandler>(
         }
         UpcallJob::Control {
             call_id,
+            actor: _,
             namespace,
             action,
             payload,

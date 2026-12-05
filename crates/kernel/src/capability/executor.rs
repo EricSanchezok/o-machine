@@ -178,18 +178,6 @@ struct CallDeps<'a> {
     max_inline_bytes: usize,
 }
 
-fn caller_to_actor(caller: &Caller) -> Actor {
-    match caller {
-        Caller::Foreground => Actor::Foreground,
-        Caller::Bot { id, name, hop } => Actor::Bot {
-            id: id.clone(),
-            name: name.clone(),
-            role: None,
-            hop: *hop,
-        },
-    }
-}
-
 async fn execute_call(
     deps: CallDeps<'_>,
     call_id: &str,
@@ -198,7 +186,7 @@ async fn execute_call(
     args: Value,
     ctx: InvokeContext,
 ) -> CallOutcome {
-    let actor = caller_to_actor(&ctx.caller);
+    let actor = ctx.caller.to_actor();
     let effective_args = match run_before_capability(
         deps.hooks,
         BeforeCapabilityPayload {

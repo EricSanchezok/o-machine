@@ -7,7 +7,7 @@
 //! extension session disconnect), model allowlist enforcement, and host-owned rate/budget guardrails.
 
 use proto::event::{EventKind, Part};
-use proto::{Actor, Map, Value};
+use proto::{Map, Value};
 use serde_json::json;
 
 use crate::cancel::CancelToken;
@@ -41,14 +41,7 @@ pub(super) async fn dispatch(
     let utility_model = cfg.resolved_utility_model();
     let mut parsed = parse_inference_args(payload, utility_model)?;
 
-    let actor = match &policy.extension {
-        Some(perms) => Actor::Extension {
-            id: perms.extension_id.clone(),
-        },
-        None => Actor::Control {
-            source_id: policy.source_id.clone(),
-        },
-    };
+    let actor = policy.to_actor();
     let caller = actor.label();
 
     let (mut _inflight_guard, ext_id_for_record) = match &policy.extension {

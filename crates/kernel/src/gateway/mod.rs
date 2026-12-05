@@ -42,7 +42,9 @@ use crate::store::{BlobMeta, BlobStore, EventStore, SecretStore, StateStore};
 use crate::telemetry::{RuntimeMetrics, Telemetry};
 
 pub use auth::{TokenPolicy, TokenSummary};
-pub use control::{ControlNamespace, MAX_CONTROL_NAMESPACE_LEN, is_valid_control_namespace};
+pub use control::{
+    ControlContext, ControlNamespace, MAX_CONTROL_NAMESPACE_LEN, is_valid_control_namespace,
+};
 pub use data::DataSession;
 pub use extension::{ExtensionFrameAction, ExtensionSession};
 pub use identity::IdentitySink;

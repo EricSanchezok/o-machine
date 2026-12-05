@@ -9,6 +9,7 @@ members = [
     "crates/host",
     "crates/sdk",
     "extensions/mcp",
+    "extensions/workspace",
     "apps/server",
     "apps/cli",
 ]
@@ -33,6 +34,7 @@ async-trait = "0.1.92"
 axum = { version = "0.8", features = ["ws", "http2"] }
 base64 = "0.23"
 bytes = "1.12.2"
+cap-std = "4"
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
 clap = { version = "4.6", features = ["derive", "env"] }
 cliclack = "0.5"
@@ -45,6 +47,8 @@ hkdf = "0.13"
 http = "1"
 httpdate = "1"
 indicatif = "0.18"
+infer = "0.22"
+landlock = "0.4"
 libc = "0.2"
 owo-colors = { version = "4", features = ["supports-colors"] }
 process-wrap = { version = "11", default-features = false }
@@ -54,10 +58,12 @@ reqwest = { version = "0.13", features = ["gzip", "brotli"] }
 rmcp = { version = "3.12", default-features = false }
 rusqlite = { version = "0.43", default-features = false, features = ["bundled", "functions", "backup"] }
 rusqlite_migration = "2.9"
+rustix = { version = "1.1", default-features = false }
 rustyline = { version = "19", default-features = false, features = ["with-file-history"] }
 serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json = "1.0.154"
 sha2 = "0.11"
+strip-ansi-escapes = "0.2"
 tar = "0.4"
 tempfile = "3.27"
 thiserror = "2.0.21"

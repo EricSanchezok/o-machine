@@ -76,3 +76,4 @@ A decision starts `Proposed`. Once implemented, its status becomes `Accepted` an
 - [0006 — SWMR SQLite (`rusqlite` + `tokio-rusqlite` + `deadpool-sqlite`) and sharded local FS CAS as default durable storage](0006-sqlite-swmr-and-fs-cas-storage.md)
 - [0007 — First-party MCP adapter (`rmcp 3.12`), single-track dynamic config, and `ControlNamespace` seam](0007-mcp-adapter-and-control-namespaces.md)
 - [0008 — Unified `ExtensionPlane`, `4 Upcalls × 5 Syscalls` contract, and hot-pluggable out-of-process extensions](0008-extension-plane-and-hot-plug-architecture.md)
+- [0009 — Standalone `extensions/workspace` execution extension, Cloud Linux Sidecar first, and non-blocking limits](0009-workspace-extension-architecture.md)

@@ -1,0 +1,19 @@
+schema_version = 1
+
+[extension]
+id = "workspace"
+version = "0.1.0"
+name = "Workspace Executor"
+description = "Hot-pluggable workspace command execution (exec/proc) and binary blob transfer (pull_blob/push_blob)"
+protocol = "om-ext/0-alpha"
+
+[runtime]
+command = "bin/oms-ext-workspace"
+args = []
+cli_command = "bin/om-workspace"
+pass_env = []
+
+[permissions]
+upcalls = ["capability", "control", "observe"]
+control_namespaces = ["workspace"]
+syscalls = []

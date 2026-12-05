@@ -230,7 +230,7 @@ fn observe_filter_bot_ids_and_bot_control_scope_enforce_boundaries() -> TestResu
     let bot_b_status = ObserveEvent::BotStatusChanged {
         bot_id: bot_b.clone(),
         name: "beta".to_owned(),
-        status: "running".to_owned(),
+        status: proto::store::BotStatus::Running,
         status_note: None,
     };
     let bot_a_usage = ObserveEvent::UsageRecorded {

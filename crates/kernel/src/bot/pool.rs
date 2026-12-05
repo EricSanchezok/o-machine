@@ -471,11 +471,12 @@ impl BotPool {
 
     /// Soft-archives `bot_id` as `Closed`, aborting any active run and evicting it from the 64-slot roster.
     pub async fn close(&self, bot_id: &BotId) -> Result<BotRecord> {
-        let _existing = self
+        let existing = self
             .bots
             .get(bot_id)
             .await?
             .ok_or_else(|| KernelError::BotNotFound(bot_id.clone()))?;
+        let was_closed = existing.status.is_closed();
 
         let token = {
             let active = self
@@ -496,11 +497,16 @@ impl BotPool {
             .update_status(bot_id, BotStatus::Closed, None, now)
             .await?;
         self.refresh_roster().await?;
-        tracing::info!(bot_id = %bot_id, "bot closed");
-        self.bots
+        let closed = self
+            .bots
             .get(bot_id)
             .await?
-            .ok_or_else(|| KernelError::BotNotFound(bot_id.clone()))
+            .ok_or_else(|| KernelError::BotNotFound(bot_id.clone()))?;
+        if !was_closed {
+            self.publish_bot_status(&closed, BotStatus::Closed, None);
+        }
+        tracing::info!(bot_id = %bot_id, "bot closed");
+        Ok(closed)
     }
 
     /// Converges all stale `Running` records left behind by a prior unclean shutdown across
@@ -886,7 +892,7 @@ impl BotPool {
             .publish_fact_with(|| ObserveEvent::BotStatusChanged {
                 bot_id: record.id.clone(),
                 name: record.name.clone(),
-                status: status.as_str().to_owned(),
+                status,
                 status_note: note.map(str::to_owned),
             });
     }
@@ -955,7 +961,6 @@ impl BotPool {
                 tracing::warn!(bot_id = %bot_id, error = %err, "failed to persist closed bot status");
             }
             self.publish_bot_stream(&record, turn_id, || StreamFrame::End { event_id: None });
-            self.publish_bot_status(&record, BotStatus::Closed, None);
             self.publish_bot_turn_finished(&record, turn_id, true, None);
             self.metrics.inc_cancelled_bot_runs();
             return;

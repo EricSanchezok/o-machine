@@ -19,8 +19,8 @@ mod state;
 mod timeline;
 
 use async_trait::async_trait;
-use proto::Value;
 pub use proto::permissions::{MAX_CONTROL_NAMESPACE_LEN, is_valid_control_namespace};
+use proto::{Actor, Value};
 
 use crate::cancel::CancelToken;
 use crate::error::{KernelError, Result};
@@ -28,6 +28,33 @@ use crate::gateway::Gateway;
 use crate::gateway::auth::TokenPolicy;
 
 pub(super) use self::inference_limiter::ExtensionInferenceLimiter;
+
+/// Execution context passed to [`ControlNamespace::handle`], mirroring
+/// [`crate::capability::InvokeContext`] and [`crate::hook::HookContext`].
+#[derive(Clone)]
+pub struct ControlContext {
+    /// Unforgeable authenticated Control Plane caller (`Actor::Control` or `Actor::Extension`).
+    pub actor: Actor,
+    /// Cooperative cancellation token fired when the HTTP caller disconnects or cancels.
+    pub cancel: CancelToken,
+}
+
+impl ControlContext {
+    /// Creates a [`ControlContext`] from an authenticated caller [`Actor`] and [`CancelToken`].
+    #[must_use]
+    pub const fn new(actor: Actor, cancel: CancelToken) -> Self {
+        Self { actor, cancel }
+    }
+}
+
+impl std::fmt::Debug for ControlContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ControlContext")
+            .field("actor", &self.actor)
+            .field("cancelled", &self.cancel.is_cancelled())
+            .finish()
+    }
+}
 
 /// Extension handler mounted under a non-reserved `<namespace>.*` Control Plane prefix.
 ///
@@ -38,8 +65,8 @@ pub(super) use self::inference_limiter::ExtensionInferenceLimiter;
 /// [`ControlResponse`]: proto::wire::ControlResponse
 #[async_trait]
 pub trait ControlNamespace: Send + Sync {
-    /// Executes `action` (the suffix after `<namespace>.`) with JSON `payload`.
-    async fn handle(&self, action: &str, payload: Value) -> Result<Value>;
+    /// Executes `action` (the suffix after `<namespace>.`) with JSON `payload` and [`ControlContext`].
+    async fn handle(&self, action: &str, payload: Value, ctx: ControlContext) -> Result<Value>;
 }
 
 pub(super) async fn dispatch_control_op(
@@ -92,7 +119,8 @@ pub(super) async fn dispatch_control_op(
                 && !action.is_empty()
                 && let Some(handler) = gw.resolve_control_namespace(namespace)
             {
-                return handler.handle(action, payload).await;
+                let ctx = ControlContext::new(policy.to_actor(), cancel.clone());
+                return handler.handle(action, payload, ctx).await;
             }
             Err(KernelError::InvalidArgument(format!(
                 "unknown control operation '{other}'"

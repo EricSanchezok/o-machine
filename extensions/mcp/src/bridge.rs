@@ -551,10 +551,9 @@ fn map_service_error(
     err: &ServiceError,
 ) -> ExtensionHandlerError {
     match err {
-        ServiceError::Cancelled { .. } => ExtensionHandlerError::new(
-            "cancelled",
-            format!("MCP tool '{server_name}.{tool_name}' cancelled"),
-        ),
+        ServiceError::Cancelled { .. } => ExtensionHandlerError::cancelled(format!(
+            "MCP tool '{server_name}.{tool_name}' cancelled"
+        )),
         ServiceError::McpError(data) => ExtensionHandlerError::internal(format!(
             "MCP error from '{server_name}.{tool_name}': {data}"
         )),

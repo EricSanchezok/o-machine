@@ -1,0 +1,95 @@
+[package]
+name = "om-ext-workspace"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "First-party hot-pluggable workspace execution and blob-bridging extension for O-Machine (oms-ext-workspace runtime + om-workspace companion CLI)"
+
+[lib]
+test = false
+
+[[bin]]
+name = "oms-ext-workspace"
+path = "src/bin/oms_ext_workspace.rs"
+test = false
+required-features = ["host"]
+
+[[bin]]
+name = "om-workspace"
+path = "src/bin/om_workspace.rs"
+test = false
+required-features = ["client"]
+
+[[test]]
+name = "unit"
+path = "tests/unit/main.rs"
+required-features = ["host"]
+
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"
+required-features = ["host", "client"]
+
+[features]
+default = ["host", "client"]
+client = [
+    "dep:clap",
+    "sdk/ext-cli",
+    "host/tui",
+    "dep:tokio",
+]
+host = [
+    "dep:async-trait",
+    "dep:bytes",
+    "dep:cap-std",
+    "dep:clap",
+    "sdk/ext-daemon",
+    "host/process",
+    "dep:infer",
+    "dep:landlock",
+    "dep:process-wrap",
+    "dep:rand",
+    "dep:rustix",
+    "dep:strip-ansi-escapes",
+    "dep:tokio",
+    "dep:tracing",
+    "dep:zeroize",
+]
+
+[dependencies]
+proto.workspace = true
+host.workspace = true
+sdk = { workspace = true, default-features = false, features = ["client"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+clap = { workspace = true, optional = true }
+
+async-trait = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+cap-std = { workspace = true, optional = true }
+infer = { workspace = true, optional = true }
+process-wrap = { workspace = true, optional = true, features = ["tokio1", "process-group", "job-object", "kill-on-drop"] }
+rand = { workspace = true, optional = true }
+strip-ansi-escapes = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["fs", "io-util", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = { workspace = true, optional = true }
+rustix = { workspace = true, optional = true, features = ["process"] }
+
+[dev-dependencies]
+gateway = { workspace = true, features = ["server"] }
+kernel.workspace = true
+storage = { workspace = true, features = ["in-memory"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["full"] }
+
+[lints]
+workspace = true

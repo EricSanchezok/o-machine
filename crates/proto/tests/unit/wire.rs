@@ -178,6 +178,34 @@ fn extension_register_frame_round_trip() -> TestResult {
 
 #[test]
 fn extension_upcall_frames_round_trip() -> TestResult {
+    let bot_actor = Actor::Bot {
+        id: proto::BotId::new("bot_coder")?,
+        name: "coder".to_owned(),
+        role: None,
+        hop: 0,
+    };
+    assert_eq!(
+        bot_actor.bot_id().map(proto::BotId::as_str),
+        Some("bot_coder")
+    );
+    assert_eq!(bot_actor.bot_name(), Some("coder"));
+
+    let ctrl_actor = Actor::Control {
+        source_id: proto::SourceId::new("cli:laptop")?,
+    };
+    assert_eq!(
+        ctrl_actor.source_id().map(proto::SourceId::as_str),
+        Some("cli:laptop")
+    );
+
+    let hook_input = HookInput::BeforeCapability(BeforeCapabilityPayload {
+        actor: Actor::Foreground,
+        call_id: "c_99".to_owned(),
+        name: "send".to_owned(),
+        args: json!({ "text": "hi" }),
+    });
+    assert_eq!(hook_input.actor(), Some(&Actor::Foreground));
+
     let server_frames = vec![
         ExtensionServerFrame::Registered {
             protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
@@ -185,6 +213,7 @@ fn extension_upcall_frames_round_trip() -> TestResult {
         },
         ExtensionServerFrame::CapabilityInvoke {
             call_id: "c_99".to_owned(),
+            actor: bot_actor,
             group: "desktop".to_owned(),
             name: "capture".to_owned(),
             args: Value::Object(serde_json::Map::new()),
@@ -192,12 +221,15 @@ fn extension_upcall_frames_round_trip() -> TestResult {
         ExtensionServerFrame::HookInvoke {
             call_id: "h_1".to_owned(),
             hook_id: "approval_gate".to_owned(),
-            input: HookInput::BeforeCapability(BeforeCapabilityPayload {
-                actor: Actor::Foreground,
-                call_id: "c_99".to_owned(),
-                name: "send".to_owned(),
-                args: json!({ "text": "hi" }),
-            }),
+            input: hook_input,
+        },
+        ExtensionServerFrame::ObserveEvent {
+            event: proto::observe::ObserveEvent::BotStatusChanged {
+                bot_id: proto::BotId::new("bot_coder")?,
+                name: "coder".to_owned(),
+                status: proto::store::BotStatus::Closed,
+                status_note: Some("archived".to_owned()),
+            },
         },
         ExtensionServerFrame::Shutdown {
             reason: "supervisor stopping".to_owned(),
@@ -208,6 +240,7 @@ fn extension_upcall_frames_round_trip() -> TestResult {
         },
         ExtensionServerFrame::ControlInvoke {
             call_id: "ctrl_1".to_owned(),
+            actor: ctrl_actor,
             namespace: "desktop".to_owned(),
             action: "ping".to_owned(),
             payload: json!({}),
