@@ -1292,6 +1292,56 @@ async fn ctl_spawn_bot(
     Ok(BotId::new(raw_id)?)
 }
 
+fn register_ext_token(
+    h: &TestHarness,
+    token: &str,
+    ext_name: &str,
+    scopes: &[SyscallScope],
+) -> TestResult {
+    let mut perms = ExtensionPermissions::minimal(ExtensionId::new(ext_name)?);
+    perms.syscalls.extend(scopes.iter().copied());
+    h.kernel
+        .gateway()
+        .set_memory_token(token, TokenPolicy::extension(perms))?;
+    Ok(())
+}
+
+async fn spawn_isolated_avatar_bot(
+    h: &TestHarness,
+    token: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let spawn_resp = ctl(
+        h,
+        token,
+        "bot.spawn",
+        json!({
+            "name": "avatar-bob",
+            "role": "External peer session",
+            "instructions": "Initial instructions",
+            "policy": {
+                "layers": {
+                    "isolation": {
+                        "before_infer_hooks": { "mode": "allow_only", "allow": [] },
+                        "static_slots": { "mode": "allow_only", "allow": [] }
+                    }
+                },
+                "in_roster": false
+            }
+        }),
+    )
+    .await;
+    assert!(spawn_resp.ok, "bot.spawn failed: {}", spawn_resp.payload);
+    assert_eq!(spawn_resp.payload["bot"]["owner"], json!("ext:avatar"));
+    assert_eq!(
+        spawn_resp.payload["bot"]["policy"]["in_roster"],
+        json!(false)
+    );
+    Ok(spawn_resp.payload["bot"]["id"]
+        .as_str()
+        .ok_or("missing bot id")?
+        .to_owned())
+}
+
 #[tokio::test]
 async fn bot_patch_enforces_bot_control_scope_and_persists_policy_layers() -> TestResult {
     let h = TestHarness::new();
@@ -1302,44 +1352,20 @@ async fn bot_patch_enforces_bot_control_scope_and_persists_policy_layers() -> Te
     h.kernel
         .gateway()
         .set_memory_token(op_tok, TokenPolicy::full(SourceId::new("cli:op-patch")?))?;
-    let mut ro_perms = ExtensionPermissions::minimal(ExtensionId::new("reader")?);
-    ro_perms.syscalls.insert(SyscallScope::TimelineRead);
-    h.kernel
-        .gateway()
-        .set_memory_token(read_only_ext_tok, TokenPolicy::extension(ro_perms))?;
-
-    let mut ctl_perms = ExtensionPermissions::minimal(ExtensionId::new("avatar")?);
-    ctl_perms.syscalls.insert(SyscallScope::TimelineRead);
-    ctl_perms.syscalls.insert(SyscallScope::BotControl);
-    h.kernel
-        .gateway()
-        .set_memory_token(bot_ctl_ext_tok, TokenPolicy::extension(ctl_perms))?;
-
-    let spawn_resp = ctl(
+    register_ext_token(
+        &h,
+        read_only_ext_tok,
+        "reader",
+        &[SyscallScope::TimelineRead],
+    )?;
+    register_ext_token(
         &h,
         bot_ctl_ext_tok,
-        "bot.spawn",
-        json!({
-            "name": "avatar-bob",
-            "role": "External peer session",
-            "instructions": "Initial instructions",
-            "policy": {
-                "inherit_static_slots": false,
-                "inherit_before_infer_hooks": false,
-                "in_roster": false
-            }
-        }),
-    )
-    .await;
-    assert!(spawn_resp.ok, "bot.spawn failed: {}", spawn_resp.payload);
-    let bot_id = spawn_resp.payload["bot"]["id"]
-        .as_str()
-        .ok_or("missing bot id")?
-        .to_owned();
-    assert_eq!(
-        spawn_resp.payload["bot"]["policy"]["in_roster"],
-        json!(false)
-    );
+        "avatar",
+        &[SyscallScope::TimelineRead, SyscallScope::BotControl],
+    )?;
+
+    let bot_id = spawn_isolated_avatar_bot(&h, bot_ctl_ext_tok).await?;
 
     // Extension lacking `SyscallScope::BotControl` is rejected on `bot.patch`.
     let denied = ctl(
@@ -1352,6 +1378,17 @@ async fn bot_patch_enforces_bot_control_scope_and_persists_policy_layers() -> Te
     assert!(!denied.ok);
     assert_eq!(denied.payload["code"], json!("unauthorized"));
 
+    // Strict `deny_unknown_fields`: unknown typo key on `bot.patch` or legacy `capability_layers` fails loudly.
+    let typo_patch = ctl(
+        &h,
+        bot_ctl_ext_tok,
+        "bot.patch",
+        json!({ "bot_id": bot_id, "polcy": { "in_roster": true } }),
+    )
+    .await;
+    assert!(!typo_patch.ok);
+    assert_eq!(typo_patch.payload["code"], json!("invalid_argument"));
+
     // Authorized extension patches name, clears instructions (`null`), and installs `privacy` layer.
     let patched = ctl(
         &h,
@@ -1362,10 +1399,12 @@ async fn bot_patch_enforces_bot_control_scope_and_persists_policy_layers() -> Te
             "name": "avatar-bob-v2",
             "instructions": null,
             "policy": {
-                "capability_layers": {
+                "layers": {
                     "privacy": {
-                        "mode": "allow_only",
-                        "allow": [{ "kind": "tool", "value": "ext_mcp_cal__free_slots" }]
+                        "capabilities": {
+                            "mode": "allow_only",
+                            "allow": [{ "kind": "tool", "value": "ext_mcp_cal__free_slots" }]
+                        }
                     }
                 }
             }
@@ -1375,7 +1414,8 @@ async fn bot_patch_enforces_bot_control_scope_and_persists_policy_layers() -> Te
     assert!(patched.ok, "bot.patch failed: {}", patched.payload);
     assert_eq!(patched.payload["bot"]["name"], json!("avatar-bob-v2"));
     assert!(patched.payload["bot"].get("instructions").is_none());
-    assert!(patched.payload["bot"]["policy"]["capability_layers"]["privacy"].is_object());
+    assert!(patched.payload["bot"]["policy"]["layers"]["privacy"]["capabilities"].is_object());
+    assert!(patched.payload["bot"]["policy"]["layers"]["isolation"]["static_slots"].is_object());
 
     // Operator query with `in_roster: false` finds it while `bot.roster` omits it.
     let roster = ctl(&h, op_tok, "bot.roster", json!({})).await;
@@ -1386,6 +1426,167 @@ async fn bot_patch_enforces_bot_control_scope_and_persists_policy_layers() -> Te
     assert_eq!(
         query_non_roster.payload["items"].as_array().map(Vec::len),
         Some(1)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn bot_control_isolates_bots_by_owner_and_scopes_event_list() -> TestResult {
+    let h = TestHarness::new();
+    let gw = h.kernel.gateway();
+    gw.set_memory_token("tok-op", TokenPolicy::full(SourceId::new("cli:op-iso")?))?;
+
+    for (tok, ext_name) in [("tok-alpha", "alpha"), ("tok-beta", "beta")] {
+        let mut perms = ExtensionPermissions::minimal(ExtensionId::new(ext_name)?);
+        perms.syscalls.insert(SyscallScope::BotControl);
+        gw.set_memory_token(tok, TokenPolicy::extension(perms))?;
+    }
+
+    let op_bot = ctl_spawn_bot(&h, "tok-op", "op-worker", "Operator bot").await?;
+    let alpha_bot = ctl_spawn_bot(&h, "tok-alpha", "alpha-avatar", "Alpha bot").await?;
+    let beta_bot = ctl_spawn_bot(&h, "tok-beta", "beta-avatar", "Beta bot").await?;
+
+    // BotControl-only `ext:alpha` reads ONLY its own bot and its own `bot:<id>` timeline.
+    assert!(
+        ctl(&h, "tok-alpha", "bot.get", json!({ "bot_id": alpha_bot }))
+            .await
+            .ok
+    );
+    let alpha_roster = ctl(&h, "tok-alpha", "bot.roster", json!({})).await;
+    assert!(alpha_roster.ok);
+    assert_eq!(
+        alpha_roster.payload["bots"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(alpha_roster.payload["bots"][0]["id"], json!(alpha_bot));
+
+    let alpha_query = ctl(&h, "tok-alpha", "bot.query", json!({})).await;
+    assert!(alpha_query.ok);
+    assert_eq!(
+        alpha_query.payload["items"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(alpha_query.payload["items"][0]["id"], json!(alpha_bot));
+
+    let alpha_events = ctl(
+        &h,
+        "tok-alpha",
+        "event.list",
+        json!({ "timeline": format!("bot:{alpha_bot}") }),
+    )
+    .await;
+    assert!(
+        alpha_events.ok,
+        "own bot event.list failed: {}",
+        alpha_events.payload
+    );
+
+    // Cross-tenant reads/writes and non-own timelines are strictly unauthorized for `ext:alpha`.
+    for (op, payload) in [
+        ("bot.get", json!({ "bot_id": beta_bot })),
+        ("bot.get", json!({ "bot_id": op_bot })),
+        ("bot.query", json!({ "owner": "ext:beta" })),
+        ("bot.patch", json!({ "bot_id": beta_bot, "name": "hijack" })),
+        ("bot.patch", json!({ "bot_id": op_bot, "name": "hijack" })),
+        (
+            "bot.talk",
+            json!({ "bot_id": beta_bot, "parts": [{ "type": "text", "text": "hi" }] }),
+        ),
+        ("bot.stop", json!({ "bot_id": beta_bot })),
+        ("bot.close", json!({ "bot_id": beta_bot })),
+        (
+            "event.list",
+            json!({ "timeline": format!("bot:{beta_bot}") }),
+        ),
+        ("event.list", json!({ "timeline": format!("bot:{op_bot}") })),
+        ("event.list", json!({ "timeline": "foreground" })),
+        ("event.list", json!({ "timeline": "channel:cli:op-iso" })),
+    ] {
+        let resp = ctl(&h, "tok-alpha", op, payload).await;
+        assert!(
+            !resp.ok && resp.payload["code"] == "unauthorized",
+            "expected unauthorized for ext:alpha on {op}: {}",
+            resp.payload
+        );
+    }
+
+    // Operator retains full visibility across all owners and can filter by `owner`.
+    let op_all = ctl(&h, "tok-op", "bot.query", json!({})).await;
+    assert_eq!(op_all.payload["items"].as_array().map(Vec::len), Some(3));
+    let op_beta = ctl(&h, "tok-op", "bot.query", json!({ "owner": "ext:beta" })).await;
+    assert_eq!(op_beta.payload["items"].as_array().map(Vec::len), Some(1));
+    assert_eq!(op_beta.payload["items"][0]["id"], json!(beta_bot));
+    Ok(())
+}
+
+#[tokio::test]
+async fn identity_sign_enforces_scope_pins_source_and_verifies_offline() -> TestResult {
+    use kernel::identity::{generate_identity, rotate_identity};
+    use proto::identity::verify::{verify_identity_signature, verify_identity_snapshot};
+    use proto::identity::{IdentitySignRequest, IdentitySignature, IdentitySnapshot};
+
+    let h = TestHarness::new();
+    let gw = h.kernel.gateway();
+    let generated = generate_identity(
+        1_700_000_000_000,
+        Some("SignerNode".to_owned()),
+        None,
+        vec![],
+    );
+    let initial_log = generated.log.clone();
+    gw.install_identity(generated.log, generated.profile, generated.signing_key)
+        .await?;
+    register_ext_token(&h, "tok-min", "minimal", &[])?;
+    register_ext_token(&h, "tok-peer", "peer", &[SyscallScope::IdentitySign])?;
+
+    let payload = b"{\"from\":\"om1_alice\",\"msg\":\"hi\"}";
+    let sign_req = serde_json::to_value(IdentitySignRequest::from_bytes("peer.envelope", payload))?;
+
+    // Minimal extension can read `identity.get` and `hook.list`, but cannot call `identity.sign`.
+    assert!(ctl(&h, "tok-min", "identity.get", json!({})).await.ok);
+    assert!(ctl(&h, "tok-min", "hook.list", json!({})).await.ok);
+    let denied = ctl(&h, "tok-min", "identity.sign", sign_req.clone()).await;
+    assert!(!denied.ok && denied.payload["code"] == "unauthorized");
+
+    // Invalid purpose returns `invalid_argument`.
+    let bad_purpose = ctl(
+        &h,
+        "tok-peer",
+        "identity.sign",
+        serde_json::to_value(IdentitySignRequest::from_bytes("Bad Purpose", payload))?,
+    )
+    .await;
+    assert!(!bad_purpose.ok && bad_purpose.payload["code"] == "invalid_argument");
+
+    // Authorized extension signs under server-authoritative `ext:peer` and verifies offline.
+    let snap_v0: IdentitySnapshot =
+        serde_json::from_value(ctl(&h, "tok-peer", "identity.get", json!({})).await.payload)?;
+    let verified_v0 = verify_identity_snapshot(&snap_v0, None, None)?;
+
+    let sig_resp = ctl(&h, "tok-peer", "identity.sign", sign_req.clone()).await;
+    assert!(sig_resp.ok, "identity.sign failed: {}", sig_resp.payload);
+    let sig_v0: IdentitySignature = serde_json::from_value(sig_resp.payload)?;
+    let peer_src = SourceId::new("ext:peer")?;
+    assert_eq!(sig_v0.source_id, peer_src);
+    assert_eq!(sig_v0.key_seq, 0);
+    verify_identity_signature(&verified_v0, &sig_v0, &peer_src, "peer.envelope", payload)?;
+
+    // After offline cold-key rotation, new signature carries key_seq=1 and old key_seq=0 fails against active key.
+    let rotated = rotate_identity(&initial_log, &generated.recovery_key, 1_700_000_005_000)?;
+    gw.apply_identity_rotation(rotated.log, rotated.signing_key)
+        .await?;
+    let snap_v1: IdentitySnapshot =
+        serde_json::from_value(ctl(&h, "tok-peer", "identity.get", json!({})).await.payload)?;
+    let verified_v1 = verify_identity_snapshot(&snap_v1, Some(&verified_v0.machine_id), None)?;
+    assert_eq!(verified_v1.active_seq, 1);
+
+    let sig_v1: IdentitySignature =
+        serde_json::from_value(ctl(&h, "tok-peer", "identity.sign", sign_req).await.payload)?;
+    assert_eq!(sig_v1.key_seq, 1);
+    verify_identity_signature(&verified_v1, &sig_v1, &peer_src, "peer.envelope", payload)?;
+    assert!(
+        verify_identity_signature(&verified_v1, &sig_v0, &peer_src, "peer.envelope", payload)
+            .is_err()
     );
     Ok(())
 }

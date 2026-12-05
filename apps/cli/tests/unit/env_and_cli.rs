@@ -126,12 +126,16 @@ fn cli_parser_covers_all_symmetrical_subcommands_and_rejects_conflicts() -> Test
         } if a.name == "local"
     ));
 
-    let cli = Cli::try_parse_from(["om", "bot", "list", "--status", "running", "--limit", "10"])?;
+    let cli = Cli::try_parse_from([
+        "om", "bot", "list", "--status", "running", "--owner", "ext:p2p", "--limit", "10",
+    ])?;
     assert!(matches!(
         cli.command,
         Command::Bot {
             command: BotCommand::List(ref a)
-        } if a.status == Some(BotStatusFilter::Running) && a.limit == 10
+        } if a.status == Some(BotStatusFilter::Running)
+            && a.owner.as_deref() == Some("ext:p2p")
+            && a.limit == 10
     ));
 
     let cli = Cli::try_parse_from(["om", "slot", "set", "persona", "Be direct."])?;
@@ -360,7 +364,7 @@ pass_env = ["HTTPS_PROXY"]
 upcalls = ["capability", "hook", "observe", "control"]
 hook_points = ["before_input"]
 control_namespaces = ["channel-feishu"]
-syscalls = ["storage", "timeline_submit", "timeline_read", "bot_control", "secrets"]
+syscalls = ["storage", "timeline_submit", "timeline_read", "bot_control", "identity_sign", "secrets"]
 "#,
     )?;
     manifest.validate()?;
@@ -375,8 +379,69 @@ syscalls = ["storage", "timeline_submit", "timeline_read", "bot_control", "secre
     assert!(card.contains("timeline_submit"));
     assert!(card.contains("timeline_read"));
     assert!(card.contains("bot_control"));
+    assert!(card.contains("identity_sign"));
     assert!(card.contains("storage"));
     assert!(card.contains("secrets"));
     assert!(card.contains("HTTPS_PROXY"));
+    Ok(())
+}
+
+#[test]
+fn bot_policy_cli_flags_parse_layers_and_reject_conflicts() -> TestResult {
+    let spawn_cli = Cli::try_parse_from([
+        "om",
+        "bot",
+        "spawn",
+        "peer-bob",
+        "--role",
+        "External avatar",
+        "--group",
+        "ext_mcp_cal",
+        "--layer",
+        r#"privacy={"static_slots":{"mode":"allow_only","allow":[]}}"#,
+        "--no-roster",
+    ])?;
+    assert!(matches!(
+        spawn_cli.command,
+        Command::Bot {
+            command: BotCommand::Spawn(ref a)
+        } if a.groups == vec!["ext_mcp_cal"] && a.layers.len() == 1 && a.no_roster
+    ));
+
+    let patch_cli = Cli::try_parse_from([
+        "om",
+        "bot",
+        "patch",
+        "bot_1",
+        "--clear-groups",
+        "--layer",
+        r#"privacy={"before_infer_hooks":{"mode":"allow_only","allow":[]}}"#,
+        "--clear-layer",
+        "temp",
+        "--in-roster",
+        "true",
+    ])?;
+    assert!(matches!(
+        patch_cli.command,
+        Command::Bot {
+            command: BotCommand::Patch(ref a)
+        } if a.clear_groups
+            && a.layers.len() == 1
+            && a.clear_layers == vec!["temp"]
+            && a.in_roster == Some(true)
+    ));
+
+    assert!(
+        Cli::try_parse_from([
+            "om",
+            "bot",
+            "patch",
+            "bot_1",
+            "--group",
+            "repo_a",
+            "--clear-groups",
+        ])
+        .is_err()
+    );
     Ok(())
 }

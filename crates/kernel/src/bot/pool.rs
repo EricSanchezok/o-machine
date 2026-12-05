@@ -108,8 +108,10 @@ pub(crate) struct BotPoolInit {
 pub enum BotSender {
     /// Internal agent caller (`Foreground` or peer `Bot` carrying relay `hop`).
     Agent(Caller),
-    /// Authenticated external Control Plane caller (operator console or `bot_control` extension).
-    Source(Source),
+    /// Authenticated full operator Control Plane caller (`owner = None`).
+    Control(Source),
+    /// Authenticated least-privilege extension caller (`owner = Some(source.id)`).
+    Extension(Source),
 }
 
 impl BotSender {
@@ -118,6 +120,16 @@ impl BotSender {
     #[must_use]
     pub const fn foreground() -> Self {
         Self::Agent(Caller::Foreground)
+    }
+
+    /// Returns the immutable owning extension [`SourceId`] when spawned by an extension token.
+    #[inline]
+    #[must_use]
+    pub fn owner(&self) -> Option<SourceId> {
+        match self {
+            Self::Extension(source) => Some(source.id.clone()),
+            Self::Agent(_) | Self::Control(_) => None,
+        }
     }
 }
 
@@ -267,6 +279,7 @@ impl BotPool {
 
         let record = BotRecord {
             id: id.clone(),
+            owner: sender.owner(),
             name,
             role,
             instructions: clean_inst,
@@ -452,7 +465,9 @@ impl BotPool {
                 src.meta.insert("bot_name".to_owned(), json!(name));
                 Ok((format!("[from: bot:{id} ({name})]"), src, next_hop))
             }
-            BotSender::Source(source) => Ok((format_source_header(source), source.clone(), 0)),
+            BotSender::Control(source) | BotSender::Extension(source) => {
+                Ok((format_source_header(source), source.clone(), 0))
+            }
         }
     }
 
@@ -602,6 +617,7 @@ impl BotPool {
                 .bots
                 .query(&BotQuery {
                     status: Some(BotStatus::Running),
+                    owner: None,
                     in_roster: None,
                     keyword: None,
                     cursor,

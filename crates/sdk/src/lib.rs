@@ -25,15 +25,16 @@ pub use proto;
 pub use gateway::protocol::normalize_endpoint_url;
 #[cfg(feature = "client")]
 pub use gateway::{
-    BlobSweepReport, BlobUploadReceipt, BlobsApi, BotPatch, BotPolicy, BotPolicyPatch,
-    BotSpawnRequest, BotTalkRequest, BotsApi, CancelToken, CapabilityRule, CapabilitySelector,
+    BlobSweepReport, BlobUploadReceipt, BlobsApi, BotPatch, BotPolicy, BotPolicyLayer,
+    BotPolicyPatch, BotSpawnRequest, BotTalkRequest, BotsApi, CancelToken, CapabilitySelector,
     CapabilitySnapshot, ClientConfig, CodecKind, ConfigApi, CreatePairingRequest,
     CreatedPairingTicket, DataConnection, DataEvent, EventPage, ExtensionsApi, GatewayError,
-    HealthStatus, IdentityApi, InferenceApi, InferenceGenerateRequest, InferenceGenerateResult,
-    MOUNT_POLICY_LAYER, OMachineClient, PairOptions, PairedClient, PairingApi, ReconnectPolicy,
-    ResilientDataConnection, Result, RuntimeApi, SecretsApi, SlotsApi, StateApi, StateEntry,
-    StateScanPage, StatusSnapshot, TelemetryApi, TimelineApi, TimelineSubmitReceipt,
-    TimelineSubmitRequest, TokensApi,
+    HealthStatus, HookSelector, IdentityApi, IdentitySignRequest, IdentitySignature, InferenceApi,
+    InferenceGenerateRequest, InferenceGenerateResult, MOUNT_POLICY_LAYER, OMachineClient,
+    PairOptions, PairedClient, PairingApi, PolicyRule, ReconnectPolicy, ResilientDataConnection,
+    Result, RuntimeApi, SecretsApi, SlotSelector, SlotsApi, StateApi, StateEntry, StateScanPage,
+    StatusSnapshot, TelemetryApi, TimelineApi, TimelineSubmitReceipt, TimelineSubmitRequest,
+    TokensApi,
 };
 
 #[cfg(feature = "ext")]

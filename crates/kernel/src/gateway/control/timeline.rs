@@ -6,7 +6,7 @@
 //! `BeforeInput` re-entrancy guards and source-scoped (`ext:<id>` / `ext:<id>:*`) cancellation.
 
 use proto::event::{Part, Priority, Source};
-use proto::{BotId, Map, SourceId, Value};
+use proto::{BotId, Map, SourceId, SyscallScope, Value};
 use serde_json::json;
 
 use super::parse_limit;
@@ -25,7 +25,7 @@ pub(super) async fn dispatch(
     match op {
         "timeline.submit" => handle_submit(gw, policy, payload).await,
         "timeline.cancel" => handle_cancel(gw, policy, payload).await,
-        "event.list" => handle_event_list(gw, payload).await,
+        "event.list" => handle_event_list(gw, policy, payload).await,
         _ => Err(KernelError::InvalidArgument(format!(
             "unknown timeline op '{op}'"
         ))),
@@ -112,7 +112,7 @@ async fn handle_cancel(gw: &Gateway, policy: &TokenPolicy, payload: &Value) -> R
     Ok(json!({ "source_id": source_id, "cancelled": true }))
 }
 
-async fn handle_event_list(gw: &Gateway, payload: &Value) -> Result<Value> {
+async fn handle_event_list(gw: &Gateway, policy: &TokenPolicy, payload: &Value) -> Result<Value> {
     let kind = payload
         .get("timeline")
         .and_then(Value::as_str)
@@ -145,6 +145,29 @@ async fn handle_event_list(gw: &Gateway, payload: &Value) -> Result<Value> {
             )));
         }
     };
+
+    if let Some(perms) = &policy.extension
+        && !perms.allows_syscall(SyscallScope::TimelineRead)
+    {
+        let Timeline::Bot(raw_bot_id) = timeline else {
+            return Err(KernelError::Unauthorized(format!(
+                "extension '{}' requires syscall scope 'timeline_read' to read timeline '{kind}'",
+                perms.extension_id
+            )));
+        };
+        let target_id = BotId::new(raw_bot_id)?;
+        let owns_bot = gw
+            .bots
+            .get(&target_id)
+            .await?
+            .is_some_and(|bot| bot.owner.as_ref() == Some(&policy.source_id));
+        if !owns_bot {
+            return Err(KernelError::Unauthorized(format!(
+                "extension '{}' may only read timelines of bots it owns without 'timeline_read'",
+                perms.extension_id
+            )));
+        }
+    }
 
     let (events, has_more) = if let Some(since) = since_id {
         let mut rows = gw.events.list_since(timeline, since, fetch_limit).await?;

@@ -15,7 +15,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use proto::capability::{CapabilityCall, CapabilitySpec};
 use proto::event::{AssistantTurn, Event, EventKind, Part, Source};
-use proto::store::BotPolicy;
+use proto::policy::BotPolicy;
 use serde_json::json;
 
 use crate::cancel::CancelToken;

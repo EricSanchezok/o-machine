@@ -294,6 +294,7 @@ async fn roster_prioritizes_running_soft_closes_archived_bots_and_recovers_crash
     h.bots
         .create(&BotRecord {
             id: stale_id.clone(),
+            owner: None,
             name: "crashed-worker".to_owned(),
             role: "Long indexer".to_owned(),
             instructions: None,
@@ -335,6 +336,7 @@ async fn roster_prioritizes_running_soft_closes_archived_bots_and_recovers_crash
         .bots()
         .query(&BotQuery {
             status: Some(BotStatus::Closed),
+            owner: None,
             in_roster: None,
             keyword: Some("archive".to_owned()),
             cursor: None,
@@ -471,6 +473,7 @@ async fn bot_store_partial_updates_guard_closed_resurrection_and_monotonic_compa
     let bot_id = BotId::new("bot_guard_1")?;
     let initial = BotRecord {
         id: bot_id.clone(),
+        owner: None,
         name: "guard-bot".to_owned(),
         role: "Invariant verifier".to_owned(),
         instructions: Some("Never resurrect closed state".to_owned()),
@@ -1159,6 +1162,7 @@ async fn bot_pool_activation_failure_cleans_active_map_and_allows_retry() -> Tes
 
 struct CountingBeforeInferHook {
     calls: Arc<std::sync::atomic::AtomicUsize>,
+    text: String,
 }
 
 #[async_trait::async_trait]
@@ -1172,7 +1176,7 @@ impl kernel::hook::Hook for CountingBeforeInferHook {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(proto::hook::HookOutput::BeforeInfer(
             proto::hook::BeforeInferOutput {
-                inject_texts: vec!["PRIVATE_MEMORY_SECRET".to_owned()],
+                inject_texts: vec![self.text.clone()],
             },
         ))
     }
@@ -1235,33 +1239,136 @@ fn register_scoped_test_groups(h: &TestHarness) -> TestResult {
     Ok(())
 }
 
-fn make_scoped_avatar_policy() -> kernel::store::BotPolicy {
+fn make_scoped_avatar_policy() -> Result<kernel::store::BotPolicy, proto::IdError> {
     use std::collections::BTreeMap;
 
     use kernel::store::BotPolicy;
-    use proto::capability::{CapabilityRule, CapabilitySelector, MOUNT_POLICY_LAYER};
+    use proto::SourceId;
+    use proto::policy::{
+        BotPolicyLayer, CapabilitySelector, HookSelector, MOUNT_POLICY_LAYER, PolicyRule,
+        SlotSelector,
+    };
 
     let mut layers = BTreeMap::new();
     layers.insert(
         MOUNT_POLICY_LAYER.to_owned(),
-        CapabilityRule::allow_groups_with_kernel(["repo_a", "cal"]),
+        BotPolicyLayer {
+            capabilities: Some(PolicyRule::allow_groups_with_kernel(["repo_a", "cal"])),
+            before_infer_hooks: Some(PolicyRule::AllowOnly {
+                allow: vec![
+                    HookSelector::Hook {
+                        owner: "memory".to_owned(),
+                        hook_id: "rag_public".to_owned(),
+                    },
+                    HookSelector::Hook {
+                        owner: "memory".to_owned(),
+                        hook_id: "rag_work".to_owned(),
+                    },
+                ],
+                deny: Vec::new(),
+            }),
+            static_slots: Some(PolicyRule::AllowOnly {
+                allow: vec![
+                    SlotSelector::Slot("public_bio".to_owned()),
+                    SlotSelector::Source(SourceId::new("ext:memory")?),
+                ],
+                deny: Vec::new(),
+            }),
+        },
     );
     layers.insert(
         "privacy".to_owned(),
-        CapabilityRule::All {
-            deny: vec![
-                CapabilitySelector::Group("repo_a".to_owned()),
-                CapabilitySelector::Tool("cal__create_event".to_owned()),
-                CapabilitySelector::Tool("query_bots".to_owned()),
-            ],
+        BotPolicyLayer {
+            capabilities: Some(PolicyRule::All {
+                deny: vec![
+                    CapabilitySelector::Group("repo_a".to_owned()),
+                    CapabilitySelector::Tool("cal__create_event".to_owned()),
+                    CapabilitySelector::Tool("query_bots".to_owned()),
+                ],
+            }),
+            before_infer_hooks: Some(PolicyRule::All {
+                deny: vec![HookSelector::Hook {
+                    owner: "memory".to_owned(),
+                    hook_id: "rag_work".to_owned(),
+                }],
+            }),
+            static_slots: Some(PolicyRule::All {
+                deny: vec![SlotSelector::Slot("ext:memory:secret".to_owned())],
+            }),
         },
     );
-    BotPolicy {
-        capability_layers: layers,
-        inherit_static_slots: false,
-        inherit_before_infer_hooks: false,
+    Ok(BotPolicy {
+        layers,
         in_roster: false,
+    })
+}
+
+fn concat_infer_items_text(items: &[EventKind]) -> String {
+    let mut out = String::new();
+    for item in items {
+        if let EventKind::User { parts } = item {
+            out.push_str(&concat_parts_text(parts));
+            out.push('\n');
+        }
     }
+    out
+}
+
+struct ScopedHookCounters {
+    rag_public: Arc<std::sync::atomic::AtomicUsize>,
+    rag_work: Arc<std::sync::atomic::AtomicUsize>,
+    rag_private: Arc<std::sync::atomic::AtomicUsize>,
+    diary_notes: Arc<std::sync::atomic::AtomicUsize>,
+    before_cap: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+fn register_scoped_test_hooks(
+    h: &TestHarness,
+) -> Result<ScopedHookCounters, Box<dyn std::error::Error>> {
+    use std::sync::atomic::AtomicUsize;
+
+    use kernel::hook::{HookMeta, HookPoint};
+
+    let counters = ScopedHookCounters {
+        rag_public: Arc::new(AtomicUsize::new(0)),
+        rag_work: Arc::new(AtomicUsize::new(0)),
+        rag_private: Arc::new(AtomicUsize::new(0)),
+        diary_notes: Arc::new(AtomicUsize::new(0)),
+        before_cap: Arc::new(AtomicUsize::new(0)),
+    };
+    for (owner, hook_id, counter, text) in [
+        (
+            "memory",
+            "rag_public",
+            &counters.rag_public,
+            "PUBLIC_RAG_FACT",
+        ),
+        ("memory", "rag_work", &counters.rag_work, "WORK_RAG_DENIED"),
+        (
+            "memory",
+            "rag_private",
+            &counters.rag_private,
+            "PRIVATE_RAG_SECRET",
+        ),
+        ("diary", "notes", &counters.diary_notes, "DIARY_SECRET"),
+    ] {
+        h.kernel.hooks().register(
+            owner,
+            HookMeta::new(hook_id, HookPoint::BeforeInfer),
+            Arc::new(CountingBeforeInferHook {
+                calls: Arc::clone(counter),
+                text: text.to_owned(),
+            }),
+        )?;
+    }
+    h.kernel.hooks().register(
+        "sec",
+        HookMeta::new("audit_gate", HookPoint::BeforeCapability),
+        Arc::new(CountingBeforeCapHook {
+            calls: Arc::clone(&counters.before_cap),
+        }),
+    )?;
+    Ok(counters)
 }
 
 async fn assert_scoped_bot_call_outcomes(h: &TestHarness, bot_id: &BotId) -> TestResult {
@@ -1296,32 +1403,20 @@ async fn assert_scoped_bot_call_outcomes(h: &TestHarness, bot_id: &BotId) -> Tes
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bot_policy_enforces_layered_and_capabilities_context_isolation_and_runtime_gate()
 -> TestResult {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::Ordering;
 
-    use kernel::hook::{HookMeta, HookPoint};
     use kernel::runtime::StaticSlot;
 
     let mut cfg = TestHarness::default_config();
-    cfg.static_slots = vec![StaticSlot::new("persona", "PRIVATE_STATIC_SLOT_SECRET")];
+    cfg.static_slots = vec![
+        StaticSlot::new("persona", "PRIVATE_STATIC_SLOT_SECRET"),
+        StaticSlot::new("public_bio", "PUBLIC_BIO_VISIBLE"),
+        StaticSlot::new("ext:memory:profile", "MEMORY_PROFILE_VISIBLE"),
+        StaticSlot::new("ext:memory:secret", "MEMORY_SECRET_DENIED"),
+    ];
     let h = TestHarness::with_config(cfg);
     register_scoped_test_groups(&h)?;
-
-    let before_infer_hits = Arc::new(AtomicUsize::new(0));
-    let before_cap_hits = Arc::new(AtomicUsize::new(0));
-    h.kernel.hooks().register(
-        "mem",
-        HookMeta::new("private_recall", HookPoint::BeforeInfer),
-        Arc::new(CountingBeforeInferHook {
-            calls: Arc::clone(&before_infer_hits),
-        }),
-    )?;
-    h.kernel.hooks().register(
-        "sec",
-        HookMeta::new("audit_gate", HookPoint::BeforeCapability),
-        Arc::new(CountingBeforeCapHook {
-            calls: Arc::clone(&before_cap_hits),
-        }),
-    )?;
+    let hooks = register_scoped_test_hooks(&h)?;
 
     // Bot calls both an allowed tool (`cal__free_slots`) and a hallucinated denied tool
     // (`cal__create_event`) in the same batch to verify runtime enforcement.
@@ -1356,7 +1451,7 @@ async fn bot_policy_enforces_layered_and_capabilities_context_isolation_and_runt
             "External avatar for Bob".to_owned(),
             None,
             Some(vec![Part::text("When is Eric free?")]),
-            Some(make_scoped_avatar_policy()),
+            Some(make_scoped_avatar_policy()?),
         )
         .await?;
     h.wait_until_bots_idle().await;
@@ -1370,8 +1465,8 @@ async fn bot_policy_enforces_layered_and_capabilities_context_isolation_and_runt
             .all(|b| b.id != bot.id)
     );
 
-    // 2. Inspect recorded Oracle request: only intersected tools, only `cal` instructions,
-    //    no private StaticSlot, and zero `BeforeInfer` invocations.
+    // 2. Inspect recorded Oracle request: intersected tools, intersected `StaticSlot`s,
+    //    and strictly intersected `BeforeInfer` hook (`ext:memory/rag_public` ONLY).
     let reqs = h.oracle.recorded_requests();
     let bot_req = reqs
         .iter()
@@ -1384,12 +1479,24 @@ async fn bot_policy_enforces_layered_and_capabilities_context_isolation_and_runt
     let sys_text = concat_parts_text(&bot_req.system);
     assert!(sys_text.contains("CALENDAR_MANUAL"));
     assert!(!sys_text.contains("REPO_A_MANUAL"));
+    assert!(sys_text.contains("PUBLIC_BIO_VISIBLE"));
+    assert!(sys_text.contains("MEMORY_PROFILE_VISIBLE"));
     assert!(!sys_text.contains("PRIVATE_STATIC_SLOT_SECRET"));
-    assert_eq!(before_infer_hits.load(Ordering::Relaxed), 0);
+    assert!(!sys_text.contains("MEMORY_SECRET_DENIED"));
 
-    // 3. Runtime gate allowed `cal__free_slots` (still invoking `BeforeCapability`) and rejected
-    //    `cal__create_event` with an error `CapabilityResult`.
-    assert_eq!(before_cap_hits.load(Ordering::Relaxed), 1);
+    let items_text = concat_infer_items_text(&bot_req.items);
+    assert!(items_text.contains("PUBLIC_RAG_FACT"));
+    assert!(!items_text.contains("WORK_RAG_DENIED"));
+    assert!(!items_text.contains("PRIVATE_RAG_SECRET"));
+    assert!(!items_text.contains("DIARY_SECRET"));
+    assert!(hooks.rag_public.load(Ordering::Relaxed) >= 1);
+    assert_eq!(hooks.rag_work.load(Ordering::Relaxed), 0);
+    assert_eq!(hooks.rag_private.load(Ordering::Relaxed), 0);
+    assert_eq!(hooks.diary_notes.load(Ordering::Relaxed), 0);
+
+    // 3. Runtime gate allowed `cal__free_slots` (still invoking `BeforeCapability` unconditionally)
+    //    and rejected `cal__create_event` with an error `CapabilityResult`.
+    assert_eq!(hooks.before_cap.load(Ordering::Relaxed), 1);
     assert_scoped_bot_call_outcomes(&h, &bot.id).await
 }
 
@@ -1529,7 +1636,7 @@ async fn foreground_spawn_groups_and_patch_bot_preserve_sibling_layers_and_rejec
     use std::collections::BTreeMap;
 
     use kernel::store::{BotPatch, BotPolicyPatch};
-    use proto::capability::{CapabilityRule, CapabilitySelector, MOUNT_POLICY_LAYER};
+    use proto::policy::{BotPolicyLayer, CapabilitySelector, MOUNT_POLICY_LAYER, PolicyRule};
 
     let h = TestHarness::new();
     register_scoped_test_groups(&h)?;
@@ -1567,8 +1674,11 @@ async fn foreground_spawn_groups_and_patch_bot_preserve_sibling_layers_and_rejec
     let mut priv_layers = BTreeMap::new();
     priv_layers.insert(
         "privacy".to_owned(),
-        Some(CapabilityRule::All {
-            deny: vec![CapabilitySelector::Tool("query_bots".to_owned())],
+        Some(BotPolicyLayer {
+            capabilities: Some(PolicyRule::All {
+                deny: vec![CapabilitySelector::Tool("query_bots".to_owned())],
+            }),
+            ..BotPolicyLayer::default()
         }),
     );
     h.kernel
@@ -1577,8 +1687,8 @@ async fn foreground_spawn_groups_and_patch_bot_preserve_sibling_layers_and_rejec
             &spawned_id,
             BotPatch {
                 policy: Some(BotPolicyPatch {
-                    capability_layers: priv_layers,
-                    ..BotPolicyPatch::default()
+                    layers: priv_layers,
+                    in_roster: None,
                 }),
                 ..BotPatch::default()
             },
@@ -1617,14 +1727,73 @@ async fn foreground_spawn_groups_and_patch_bot_preserve_sibling_layers_and_rejec
         after.instructions.as_deref(),
         Some("Follow updated repo rules.")
     );
-    assert!(
-        !after
-            .policy
-            .capability_layers
-            .contains_key(MOUNT_POLICY_LAYER)
-    );
-    assert!(after.policy.capability_layers.contains_key("privacy"));
+    assert!(!after.policy.layers.contains_key(MOUNT_POLICY_LAYER));
+    assert!(after.policy.layers.contains_key("privacy"));
     assert_eq!(h.kernel.bots().roster_snapshot()[0].name, "repo-coder-v2");
 
     verify_patched_bot_next_run_and_fg_only_gate(&h, &spawned_id).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn query_bots_builtin_filters_in_roster_cleanly() -> TestResult {
+    use kernel::store::BotPolicy;
+
+    let h = TestHarness::new();
+    let roster_bot = h
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::foreground(),
+            "visible-worker".to_owned(),
+            "Roster bot".to_owned(),
+            None,
+            None,
+            None,
+        )
+        .await?;
+    let hidden_bot = h
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::foreground(),
+            "hidden-avatar".to_owned(),
+            "Non-roster avatar".to_owned(),
+            None,
+            None,
+            Some(BotPolicy {
+                in_roster: false,
+                ..BotPolicy::default()
+            }),
+        )
+        .await?;
+
+    let (session, _rx) = h.connect_channel("cli:fg-q", "cli", "tok-fg-q")?;
+    send_text_frame(&h, &session, "q-1", "find hidden bots").await?;
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(call_turn(
+            "qb_hidden",
+            "query_bots",
+            json!({ "in_roster": false }),
+        )),
+    );
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("found")));
+    h.kernel.step().await?;
+
+    let fg_events = h.events.list_since(Timeline::Foreground, 0, 20).await?;
+    let result_text = fg_events
+        .iter()
+        .find_map(|ev| match &ev.kind {
+            EventKind::CapabilityResult {
+                call_id,
+                parts,
+                is_error: false,
+            } if call_id == "qb_hidden" => Some(concat_parts_text(parts)),
+            _ => None,
+        })
+        .ok_or("missing query_bots result")?;
+    assert!(result_text.contains(hidden_bot.id.as_str()));
+    assert!(!result_text.contains(roster_bot.id.as_str()));
+    Ok(())
 }

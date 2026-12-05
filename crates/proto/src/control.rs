@@ -10,7 +10,8 @@ use crate::capability::{CapabilitySpec, GroupClaim};
 use crate::event::{Event, Part, Priority, Source};
 use crate::id::{BotId, SourceId};
 use crate::oracle::ModelSpec;
-use crate::store::{BotPolicy, BotSummary};
+use crate::policy::BotPolicy;
+use crate::store::BotSummary;
 use crate::telemetry::MetricsSnapshot;
 use crate::{Map, Value};
 

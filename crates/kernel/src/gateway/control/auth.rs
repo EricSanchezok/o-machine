@@ -7,7 +7,7 @@
 use std::time::Duration;
 
 use proto::Value;
-use proto::identity::IdentityProfilePatch;
+use proto::identity::{IdentityProfilePatch, IdentitySignRequest};
 use proto::pairing::CreatePairingRequest;
 use serde_json::json;
 
@@ -17,7 +17,12 @@ use crate::gateway::Gateway;
 use crate::gateway::auth::{TokenPolicy, parse_sha256_hex, sha256_digest};
 use crate::gateway::pairing::PairingPolicy;
 
-pub(super) async fn dispatch(gw: &Gateway, op: &str, payload: Value) -> Result<Value> {
+pub(super) async fn dispatch(
+    gw: &Gateway,
+    policy: &TokenPolicy,
+    op: &str,
+    payload: Value,
+) -> Result<Value> {
     match op {
         "token.list" => Ok(json!({ "tokens": gw.tokens.list_summaries() })),
         "token.put" => handle_token_put(gw, &payload).await,
@@ -29,6 +34,13 @@ pub(super) async fn dispatch(gw: &Gateway, op: &str, payload: Value) -> Result<V
         "identity.get" => {
             let snap = gw.identity_snapshot(None)?;
             Ok(serde_json::to_value(snap).unwrap_or_else(|_| json!({})))
+        }
+        "identity.sign" => {
+            let req: IdentitySignRequest = serde_json::from_value(payload).map_err(|e| {
+                KernelError::InvalidArgument(format!("invalid identity.sign payload: {e}"))
+            })?;
+            let sig = gw.sign_source_payload(&policy.source_id, &req)?;
+            Ok(serde_json::to_value(sig).unwrap_or_else(|_| json!({})))
         }
         "identity.update_profile" => {
             let patch: IdentityProfilePatch = serde_json::from_value(payload).map_err(|e| {

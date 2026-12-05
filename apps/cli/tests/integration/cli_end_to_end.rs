@@ -510,6 +510,8 @@ async fn verify_bot_cli_patch_and_close(
     oldest_latest_id: &str,
 ) -> TestResult {
     let spawned_id = bot_id.to_string();
+    let privacy_layer = r#"privacy={"static_slots":{"mode":"allow_only","allow":[]}}"#;
+    let temp_layer = r#"temp={"before_infer_hooks":{"mode":"allow_only","allow":[]}}"#;
     for argv in [
         vec![
             "om",
@@ -524,8 +526,22 @@ async fn verify_bot_cli_patch_and_close(
             "Updated CLI bot",
             "--group",
             "node_cloud_ws",
+            "--layer",
+            privacy_layer,
+            "--layer",
+            temp_layer,
             "--in-roster",
             "false",
+        ],
+        vec![
+            "om",
+            "--cli-dir",
+            cli_dir_str,
+            "bot",
+            "patch",
+            &spawned_id,
+            "--clear-layer",
+            "temp",
         ],
         vec![
             "om",
@@ -574,9 +590,12 @@ async fn verify_bot_cli_patch_and_close(
     assert!(
         final_bot
             .policy
-            .capability_layers
+            .layers
             .contains_key(sdk::MOUNT_POLICY_LAYER)
     );
+    assert!(final_bot.policy.layers.contains_key("privacy"));
+    assert!(!final_bot.policy.layers.contains_key("temp"));
+    assert!(!final_bot.policy.allows_static_slot("persona"));
     Ok(())
 }
 

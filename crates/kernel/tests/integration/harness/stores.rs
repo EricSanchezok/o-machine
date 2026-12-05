@@ -504,6 +504,12 @@ impl BotStore for TestBotStore {
             .filter(|r| query.status.is_none_or(|st| r.status == st))
             .filter(|r| {
                 query
+                    .owner
+                    .as_ref()
+                    .is_none_or(|want| r.owner.as_ref() == Some(want))
+            })
+            .filter(|r| {
+                query
                     .in_roster
                     .is_none_or(|want| r.policy.in_roster == want)
             })

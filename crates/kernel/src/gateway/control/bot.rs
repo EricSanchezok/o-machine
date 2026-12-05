@@ -4,8 +4,8 @@
 
 //! `bot.{roster,get,query,spawn,patch,talk,stop,close}` Control Plane RPC handlers.
 
-use proto::Value;
 use proto::event::{Part, Priority, Source};
+use proto::{BotId, SyscallScope, Value};
 use serde_json::json;
 
 use super::required_str;
@@ -23,23 +23,21 @@ pub(super) async fn dispatch(
     payload: Value,
 ) -> Result<Value> {
     match op {
-        "bot.roster" => Ok(json!({ "bots": gw.bots.roster_snapshot().as_ref() })),
-        "bot.get" => {
-            let id = BotPool::parse_bot_id(required_str(&payload, "bot_id")?)?;
-            let bot = gw.bots.get(&id).await?;
-            Ok(json!({ "bot": bot }))
-        }
-        "bot.query" => handle_query(gw, payload).await,
+        "bot.roster" => Ok(handle_roster(gw, policy)),
+        "bot.get" => handle_get(gw, policy, &payload).await,
+        "bot.query" => handle_query(gw, policy, payload).await,
         "bot.spawn" => handle_spawn(gw, policy, &payload).await,
-        "bot.patch" => handle_patch(gw, payload).await,
+        "bot.patch" => handle_patch(gw, policy, payload).await,
         "bot.talk" => handle_talk(gw, policy, &payload).await,
         "bot.stop" => {
             let id = BotPool::parse_bot_id(required_str(&payload, "bot_id")?)?;
+            ensure_extension_owns_bot(gw, policy, &id).await?;
             let stopped = gw.bots.stop(&id).await?;
             Ok(json!({ "bot_id": id, "stopped": stopped }))
         }
         "bot.close" => {
             let id = BotPool::parse_bot_id(required_str(&payload, "bot_id")?)?;
+            ensure_extension_owns_bot(gw, policy, &id).await?;
             let bot = gw.bots.close(&id).await?;
             Ok(json!({ "bot": bot }))
         }
@@ -49,7 +47,61 @@ pub(super) async fn dispatch(
     }
 }
 
-async fn handle_query(gw: &Gateway, mut payload: Value) -> Result<Value> {
+fn has_global_bot_read(policy: &TokenPolicy) -> bool {
+    policy
+        .extension
+        .as_ref()
+        .is_none_or(|perms| perms.allows_syscall(SyscallScope::TimelineRead))
+}
+
+async fn ensure_extension_owns_bot(gw: &Gateway, policy: &TokenPolicy, id: &BotId) -> Result<()> {
+    let Some(perms) = &policy.extension else {
+        return Ok(());
+    };
+    if let Some(bot) = gw.bots.get(id).await?
+        && bot.owner.as_ref() != Some(&policy.source_id)
+    {
+        return Err(KernelError::Unauthorized(format!(
+            "extension '{}' does not own bot '{id}'",
+            perms.extension_id
+        )));
+    }
+    Ok(())
+}
+
+fn handle_roster(gw: &Gateway, policy: &TokenPolicy) -> Value {
+    let roster = gw.bots.roster_snapshot();
+    if has_global_bot_read(policy) {
+        json!({ "bots": roster.as_ref() })
+    } else {
+        let owned: Vec<_> = roster
+            .iter()
+            .filter(|b| b.owner.as_ref() == Some(&policy.source_id))
+            .cloned()
+            .collect();
+        json!({ "bots": owned })
+    }
+}
+
+async fn handle_get(gw: &Gateway, policy: &TokenPolicy, payload: &Value) -> Result<Value> {
+    let id = BotPool::parse_bot_id(required_str(payload, "bot_id")?)?;
+    let bot = gw.bots.get(&id).await?;
+    if !has_global_bot_read(policy)
+        && let Some(ref record) = bot
+        && record.owner.as_ref() != Some(&policy.source_id)
+    {
+        let ext_id = policy
+            .extension
+            .as_ref()
+            .map_or("unknown", |p| p.extension_id.as_str());
+        return Err(KernelError::Unauthorized(format!(
+            "extension '{ext_id}' does not own bot '{id}'"
+        )));
+    }
+    Ok(json!({ "bot": bot }))
+}
+
+async fn handle_query(gw: &Gateway, policy: &TokenPolicy, mut payload: Value) -> Result<Value> {
     if payload.get("limit").is_none()
         && let Some(obj) = payload.as_object_mut()
     {
@@ -57,6 +109,21 @@ async fn handle_query(gw: &Gateway, mut payload: Value) -> Result<Value> {
     }
     let mut query: BotQuery = serde_json::from_value(payload)
         .map_err(|e| KernelError::InvalidArgument(format!("invalid bot.query payload: {e}")))?;
+    if !has_global_bot_read(policy) {
+        if let Some(requested_owner) = &query.owner
+            && requested_owner != &policy.source_id
+        {
+            let ext_id = policy
+                .extension
+                .as_ref()
+                .map_or("unknown", |p| p.extension_id.as_str());
+            return Err(KernelError::Unauthorized(format!(
+                "extension '{ext_id}' may only query bots owned by '{}' (got '{requested_owner}')",
+                policy.source_id
+            )));
+        }
+        query.owner = Some(policy.source_id.clone());
+    }
     query.limit = query.limit.clamp(1, 200);
     let page = gw.bots.query(&query).await?;
     Ok(serde_json::to_value(page).unwrap_or_else(|_| json!({})))
@@ -83,7 +150,7 @@ async fn handle_spawn(gw: &Gateway, policy: &TokenPolicy, payload: &Value) -> Re
                 .map_err(|e| KernelError::InvalidArgument(format!("invalid 'policy': {e}")))?,
         ),
     };
-    let sender = BotSender::Source(control_source_from_policy(policy));
+    let sender = bot_sender_from_policy(policy);
     let bot = gw
         .bots
         .spawn(&sender, name, role, instructions, initial_parts, bot_policy)
@@ -91,8 +158,12 @@ async fn handle_spawn(gw: &Gateway, policy: &TokenPolicy, payload: &Value) -> Re
     Ok(json!({ "bot": bot }))
 }
 
-async fn handle_patch(gw: &Gateway, payload: Value) -> Result<Value> {
+async fn handle_patch(gw: &Gateway, policy: &TokenPolicy, mut payload: Value) -> Result<Value> {
     let bot_id = BotPool::parse_bot_id(required_str(&payload, "bot_id")?)?;
+    ensure_extension_owns_bot(gw, policy, &bot_id).await?;
+    if let Some(obj) = payload.as_object_mut() {
+        obj.remove("bot_id");
+    }
     let patch: BotPatch = serde_json::from_value(payload)
         .map_err(|e| KernelError::InvalidArgument(format!("invalid bot.patch payload: {e}")))?;
     let bot = gw.bots.patch(&bot_id, patch).await?;
@@ -101,6 +172,7 @@ async fn handle_patch(gw: &Gateway, payload: Value) -> Result<Value> {
 
 async fn handle_talk(gw: &Gateway, policy: &TokenPolicy, payload: &Value) -> Result<Value> {
     let bot_id = BotPool::parse_bot_id(required_str(payload, "bot_id")?)?;
+    ensure_extension_owns_bot(gw, policy, &bot_id).await?;
     let parts_val = payload
         .get("parts")
         .cloned()
@@ -112,9 +184,18 @@ async fn handle_talk(gw: &Gateway, policy: &TokenPolicy, payload: &Value) -> Res
         Some(v) => serde_json::from_value(v.clone())
             .map_err(|e| KernelError::InvalidArgument(format!("invalid 'priority': {e}")))?,
     };
-    let sender = BotSender::Source(control_source_from_policy(policy));
+    let sender = bot_sender_from_policy(policy);
     gw.bots.talk(&sender, &bot_id, parts, priority).await?;
     Ok(json!({ "bot_id": bot_id, "delivered": true }))
+}
+
+fn bot_sender_from_policy(policy: &TokenPolicy) -> BotSender {
+    let source = control_source_from_policy(policy);
+    if policy.extension.is_some() {
+        BotSender::Extension(source)
+    } else {
+        BotSender::Control(source)
+    }
 }
 
 fn control_source_from_policy(policy: &TokenPolicy) -> Source {

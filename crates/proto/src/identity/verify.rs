@@ -14,16 +14,17 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest as _, Sha256};
 
 use super::{
-    IdentityChallengeProof, IdentityLog, IdentityProfile, IdentitySnapshot, KeyEvent, KeyEventKind,
-    SignedIdentityProfile,
+    IdentityChallengeProof, IdentityLog, IdentityProfile, IdentitySignature, IdentitySnapshot,
+    KeyEvent, KeyEventKind, SignedIdentityProfile, is_valid_sign_purpose,
 };
-use crate::id::MachineId;
+use crate::id::{MachineId, SourceId};
 
 const DOMAIN_INCEPTION: &[u8] = b"omachine.id.inception.v1\0";
 const DOMAIN_ROTATE: &[u8] = b"omachine.id.rotate.v1\0";
 const DOMAIN_EVENT_HASH: &[u8] = b"omachine.id.event_hash.v1\0";
 const DOMAIN_PROFILE: &[u8] = b"omachine.id.profile.v1\0";
 const DOMAIN_CHALLENGE: &[u8] = b"omachine.id.challenge.v1\0";
+const DOMAIN_SOURCE_SIGN: &[u8] = b"omachine.id.source_sign.v1\0";
 
 /// Error returned during offline cryptographic identity verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,6 +137,64 @@ pub fn verify_challenge_proof(
         &payload,
         &proof.signature,
         "challenge",
+    )
+}
+
+/// Offline-verifies a domain-separated [`IdentitySignature`] against `verified`, checking
+/// `machine_id`, active `key_seq`, authoritative `source_id`, `purpose`, `SHA-256(expected_payload)`,
+/// and strict Ed25519 signature authenticity.
+pub fn verify_identity_signature(
+    verified: &VerifiedIdentity,
+    signed: &IdentitySignature,
+    expected_source_id: &SourceId,
+    expected_purpose: &str,
+    expected_payload: &[u8],
+) -> Result<(), IdentityVerifyError> {
+    if signed.machine_id != verified.machine_id {
+        return Err(IdentityVerifyError::Untrusted(format!(
+            "identity signature machine_id '{}' does not match verified '{}'",
+            signed.machine_id, verified.machine_id
+        )));
+    }
+    if signed.key_seq != verified.active_seq {
+        return Err(IdentityVerifyError::Untrusted(format!(
+            "identity signature key_seq {} does not match active key seq {}",
+            signed.key_seq, verified.active_seq
+        )));
+    }
+    if &signed.source_id != expected_source_id {
+        return Err(IdentityVerifyError::Untrusted(format!(
+            "identity signature source_id '{}' does not match expected '{expected_source_id}'",
+            signed.source_id
+        )));
+    }
+    if !is_valid_sign_purpose(&signed.purpose) || signed.purpose != expected_purpose {
+        return Err(IdentityVerifyError::Untrusted(format!(
+            "identity signature purpose '{}' does not match expected '{expected_purpose}'",
+            signed.purpose
+        )));
+    }
+    let claimed_hash =
+        decode_fixed_b64::<32>(&signed.payload_sha256, "identity_signature.payload_sha256")?;
+    let expected_hash = sha256_bytes(expected_payload);
+    if claimed_hash != expected_hash {
+        return Err(IdentityVerifyError::Untrusted(
+            "identity signature payload_sha256 digest mismatch".to_owned(),
+        ));
+    }
+    let canonical = canonical_source_sign_bytes(
+        &signed.machine_id,
+        signed.key_seq,
+        &signed.source_id,
+        &signed.purpose,
+        &expected_hash,
+        signed.signed_at,
+    );
+    verify_ed25519_strict(
+        &verified.active_signing_key,
+        &canonical,
+        &signed.signature,
+        "identity_signature",
     )
 }
 
@@ -269,6 +328,29 @@ pub fn canonical_challenge_bytes(machine_id: &MachineId, nonce: &str, signed_at:
     buf.extend_from_slice(DOMAIN_CHALLENGE);
     push_len_str(&mut buf, machine_id.as_str());
     push_len_str(&mut buf, nonce);
+    buf.extend_from_slice(&signed_at.to_be_bytes());
+    buf
+}
+
+/// Builds the domain-separated canonical signing bytes for an [`IdentitySignature`].
+#[must_use]
+pub fn canonical_source_sign_bytes(
+    machine_id: &MachineId,
+    key_seq: u64,
+    source_id: &SourceId,
+    purpose: &str,
+    payload_sha256: &[u8; 32],
+    signed_at: i64,
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(
+        DOMAIN_SOURCE_SIGN.len() + machine_id.len() + source_id.len() + purpose.len() + 64,
+    );
+    buf.extend_from_slice(DOMAIN_SOURCE_SIGN);
+    push_len_str(&mut buf, machine_id.as_str());
+    buf.extend_from_slice(&key_seq.to_be_bytes());
+    push_len_str(&mut buf, source_id.as_str());
+    push_len_str(&mut buf, purpose);
+    buf.extend_from_slice(payload_sha256);
     buf.extend_from_slice(&signed_at.to_be_bytes());
     buf
 }

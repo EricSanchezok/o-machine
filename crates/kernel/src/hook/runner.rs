@@ -21,6 +21,7 @@ use crate::clock::Clock;
 use crate::error::{KernelError, Result};
 use crate::hook::HookContext;
 use crate::hook::registry::{HookRegistry, RegisteredHook};
+use crate::store::BotPolicy;
 use crate::telemetry::{Telemetry, TelemetryEntry};
 
 enum SingleHookOutcome {
@@ -183,6 +184,7 @@ pub(crate) async fn run_before_input(
 /// Parameters for [`run_before_infer`].
 pub(crate) struct BeforeInferParams<'a> {
     pub(crate) actor: Actor,
+    pub(crate) policy: Option<&'a BotPolicy>,
     pub(crate) model_id: &'a str,
     pub(crate) initial_events: &'a [Event],
     pub(crate) max_dynamic_bytes: usize,
@@ -192,13 +194,25 @@ pub(crate) struct BeforeInferParams<'a> {
     pub(crate) clock: &'a dyn Clock,
 }
 
-/// Runs all [`HookPoint::BeforeInfer`] hooks (`FailOpen`, shared `Zone 3A` byte budget).
+/// Runs eligible [`HookPoint::BeforeInfer`] hooks (`FailOpen`, shared `Zone 3A` byte budget).
 pub(crate) async fn run_before_infer(
     hooks: &HookRegistry,
     params: BeforeInferParams<'_>,
 ) -> Vec<Part> {
     let entries = hooks.snapshot_for(HookPoint::BeforeInfer);
     if entries.is_empty() || params.max_dynamic_bytes == 0 {
+        return Vec::new();
+    }
+
+    let eligible: Vec<&RegisteredHook> = entries
+        .iter()
+        .filter(|entry| {
+            params.policy.is_none_or(|policy| {
+                policy.allows_before_infer_hook(entry.owner.label(), &entry.meta.hook_id)
+            })
+        })
+        .collect();
+    if eligible.is_empty() {
         return Vec::new();
     }
 
@@ -215,7 +229,7 @@ pub(crate) async fn run_before_infer(
     let mut out = Vec::new();
     let mut used_bytes = 0_usize;
 
-    for entry in entries.iter() {
+    for entry in eligible {
         let remaining = params.max_dynamic_bytes.saturating_sub(used_bytes);
         if remaining == 0 {
             break;

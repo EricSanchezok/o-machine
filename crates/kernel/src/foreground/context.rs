@@ -78,6 +78,7 @@ pub(crate) async fn build_foreground_context(
         params.hooks,
         BeforeInferParams {
             actor: Actor::Foreground,
+            policy: None,
             model_id: &params.model.id,
             initial_events: params.initial_events,
             max_dynamic_bytes: params.max_dynamic_bytes,

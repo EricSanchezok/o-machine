@@ -267,7 +267,8 @@ pub enum SyscallScope {
     TimelineSubmit,
     /// Read-only `event.list` and `bot.{roster,get,query}`.
     TimelineRead,
-    /// Specialist Bot lifecycle & messaging (`bot.{spawn,talk,stop,close}`).
+    /// Specialist Bot lifecycle & messaging (`bot.{roster,get,query,spawn,patch,talk,stop,close}`)
+    /// plus reading events on extension-owned Bot timelines (`event.list("bot:<own_id>")`).
     BotControl,
     /// Auto-scoped `slot.{list,put,delete}` (`ext:<id>:*`) prompt slot operations.
     Prompt,
@@ -275,11 +276,13 @@ pub enum SyscallScope {
     Inference,
     /// Auto-scoped `secret.{get,set,delete,list_keys}` host `0600` vault operations.
     Secrets,
+    /// Domain-separated HSM signing (`identity.sign`) under the host's active Ed25519 identity key.
+    IdentitySign,
 }
 
 impl SyscallScope {
     /// All canonical Syscall scopes in deterministic display order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Storage,
         Self::TimelineSubmit,
         Self::TimelineRead,
@@ -287,6 +290,7 @@ impl SyscallScope {
         Self::Prompt,
         Self::Inference,
         Self::Secrets,
+        Self::IdentitySign,
     ];
 
     /// Stable lowercase label matching serde and `extension.toml`.
@@ -301,6 +305,7 @@ impl SyscallScope {
             Self::Prompt => "prompt",
             Self::Inference => "inference",
             Self::Secrets => "secrets",
+            Self::IdentitySign => "identity_sign",
         }
     }
 }

@@ -766,12 +766,21 @@ async fn syscalls_protect_timeline_blobs_remote_namespaces_and_drop_without_arc_
     assert!(!ctrl(gw, "tok-ext", "token.list", json!({})).await.ok);
 
     // Extension without `storage` scope cannot upload blobs, yet any authenticated extension
-    // can inspect non-sensitive read-only runtime metadata (`status`, `model.list`, etc.).
+    // can inspect non-sensitive read-only runtime metadata (`status`, `identity.get`, `hook.list`, etc.).
+    gw.init_ephemeral_identity(Some("TestHost".to_owned()), None, Vec::new())
+        .await?;
     gw.set_memory_token(
         "tok-locked",
         TokenPolicy::extension(ExtensionPermissions::minimal(ExtensionId::new("locked")?)),
     )?;
-    for readonly_op in ["status", "model.list", "capability.list", "usage.summary"] {
+    for readonly_op in [
+        "status",
+        "model.list",
+        "capability.list",
+        "hook.list",
+        "identity.get",
+        "usage.summary",
+    ] {
         let resp = ctrl(gw, "tok-locked", readonly_op, json!({})).await;
         assert!(
             resp.ok,

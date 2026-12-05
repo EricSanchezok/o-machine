@@ -199,6 +199,12 @@ impl BotStore for InMemoryBotStore {
             .filter(|rec| query.status.is_none_or(|want| rec.status == want))
             .filter(|rec| {
                 query
+                    .owner
+                    .as_ref()
+                    .is_none_or(|want| rec.owner.as_ref() == Some(want))
+            })
+            .filter(|rec| {
+                query
                     .in_roster
                     .is_none_or(|want| rec.policy.in_roster == want)
             })

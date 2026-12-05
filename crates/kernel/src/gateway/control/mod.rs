@@ -109,10 +109,11 @@ pub(super) async fn dispatch_control_op(
         | "token.put"
         | "token.revoke"
         | "identity.get"
+        | "identity.sign"
         | "identity.update_profile"
         | "pair.create"
         | "pair.list"
-        | "pair.revoke" => auth::dispatch(gw, op, payload).await,
+        | "pair.revoke" => auth::dispatch(gw, policy, op, payload).await,
 
         other => {
             if let Some((namespace, action)) = other.split_once('.')

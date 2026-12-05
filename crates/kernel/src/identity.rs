@@ -10,16 +10,17 @@ use std::fmt;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_dalek::{Signer as _, SigningKey};
-use proto::MachineId;
 pub use proto::identity::verify::VerifiedIdentity;
 use proto::identity::verify::{
     IdentityVerifyError, canonical_challenge_bytes, canonical_event_hash,
-    canonical_inception_bytes, canonical_profile_bytes, canonical_rotate_bytes, sha256_bytes,
+    canonical_inception_bytes, canonical_profile_bytes, canonical_rotate_bytes,
+    canonical_source_sign_bytes, sha256_bytes,
 };
 use proto::identity::{
-    IdentityChallengeProof, IdentityLog, IdentityProfile, IdentitySnapshot, KeyEvent, KeyEventKind,
-    SignedIdentityProfile,
+    IdentityChallengeProof, IdentityLog, IdentityProfile, IdentitySignature, IdentitySnapshot,
+    KeyEvent, KeyEventKind, SignedIdentityProfile,
 };
+use proto::{MachineId, SourceId};
 use rand::Rng as _;
 use zeroize::Zeroize;
 
@@ -350,6 +351,59 @@ pub fn sign_challenge(
         signed_at: now_ms,
         signature: URL_SAFE_NO_PAD.encode(sig),
     }
+}
+
+/// Produces a domain-separated HSM Ed25519 signature over `payload` bound to `source_id`, `purpose`,
+/// and active `key_seq` under the machine's active Ed25519 hot signing key.
+#[must_use]
+pub fn sign_source_payload(
+    signing_key: &SigningKeySecret,
+    machine_id: MachineId,
+    key_seq: u64,
+    source_id: SourceId,
+    purpose: impl Into<String>,
+    payload: &[u8],
+    now_ms: i64,
+) -> IdentitySignature {
+    let purpose = purpose.into();
+    let payload_hash = sha256_bytes(payload);
+    let canonical = canonical_source_sign_bytes(
+        &machine_id,
+        key_seq,
+        &source_id,
+        &purpose,
+        &payload_hash,
+        now_ms,
+    );
+    let sig = signing_key.sign_bytes(&canonical);
+    IdentitySignature {
+        machine_id,
+        key_seq,
+        source_id,
+        purpose,
+        payload_sha256: URL_SAFE_NO_PAD.encode(payload_hash),
+        signed_at: now_ms,
+        signature: URL_SAFE_NO_PAD.encode(sig),
+    }
+}
+
+/// Offline-verifies a domain-separated [`IdentitySignature`] against `verified`, `expected_source_id`,
+/// `expected_purpose`, and `expected_payload`.
+pub fn verify_identity_signature(
+    verified: &VerifiedIdentity,
+    signed: &IdentitySignature,
+    expected_source_id: &SourceId,
+    expected_purpose: &str,
+    expected_payload: &[u8],
+) -> Result<()> {
+    proto::identity::verify::verify_identity_signature(
+        verified,
+        signed,
+        expected_source_id,
+        expected_purpose,
+        expected_payload,
+    )
+    .map_err(map_verify_err)
 }
 
 /// Offline-verifies an entire hash-chained [`IdentityLog`] from `seq == 0` through the latest event.

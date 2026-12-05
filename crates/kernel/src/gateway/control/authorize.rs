@@ -19,7 +19,8 @@ pub(super) fn authorize_control_op(policy: &TokenPolicy, op: &str) -> Result<()>
 
     match op {
         // Non-sensitive read-only runtime metadata available to any authenticated extension.
-        "status" | "model.list" | "capability.list" | "usage.summary" => Ok(()),
+        "status" | "model.list" | "capability.list" | "hook.list" | "usage.summary"
+        | "identity.get" => Ok(()),
         "state.get" | "state.set" | "state.cas" | "state.delete" | "state.scan" | "blob.head" => {
             require_syscall(
                 perms.allows_syscall(SyscallScope::Storage),
@@ -34,10 +35,20 @@ pub(super) fn authorize_control_op(policy: &TokenPolicy, op: &str) -> Result<()>
             SyscallScope::TimelineSubmit,
             op,
         ),
-        "event.list" | "bot.roster" | "bot.get" | "bot.query" => require_syscall(
-            perms.allows_syscall(SyscallScope::TimelineRead),
+        // `event.list` is allowed with `TimelineRead` (all timelines) OR `BotControl` (enforced
+        // in `timeline::handle_event_list` strictly for extension-owned `bot:<own_id>` timelines).
+        "event.list" => require_syscall(
+            perms.allows_syscall(SyscallScope::TimelineRead)
+                || perms.allows_syscall(SyscallScope::BotControl),
             ext_id,
             SyscallScope::TimelineRead,
+            op,
+        ),
+        "bot.roster" | "bot.get" | "bot.query" => require_syscall(
+            perms.allows_syscall(SyscallScope::BotControl)
+                || perms.allows_syscall(SyscallScope::TimelineRead),
+            ext_id,
+            SyscallScope::BotControl,
             op,
         ),
         "bot.spawn" | "bot.patch" | "bot.talk" | "bot.stop" | "bot.close" => require_syscall(
@@ -66,6 +77,12 @@ pub(super) fn authorize_control_op(policy: &TokenPolicy, op: &str) -> Result<()>
                 op,
             )
         }
+        "identity.sign" => require_syscall(
+            perms.allows_syscall(SyscallScope::IdentitySign),
+            ext_id,
+            SyscallScope::IdentitySign,
+            op,
+        ),
         other => {
             if let Some((namespace, action)) = other.split_once('.')
                 && !action.is_empty()

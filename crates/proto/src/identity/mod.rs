@@ -8,9 +8,28 @@
 #[cfg(feature = "verify")]
 pub mod verify;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::id::MachineId;
+use crate::id::{MachineId, SourceId};
+
+/// Maximum decoded byte length accepted by Control Plane `"identity.sign"` (`64 KiB`).
+pub const MAX_IDENTITY_SIGN_BYTES: usize = 65_536;
+
+/// Maximum ASCII length of an [`IdentitySignRequest::purpose`] tag (`1..=64` ASCII `[a-z0-9_.-]`).
+pub const MAX_IDENTITY_SIGN_PURPOSE_LEN: usize = 64;
+
+/// Validates a domain-separated signing purpose label (`1..=64` ASCII `[a-z0-9_.-]`).
+#[inline]
+#[must_use]
+pub fn is_valid_sign_purpose(purpose: &str) -> bool {
+    !purpose.is_empty()
+        && purpose.len() <= MAX_IDENTITY_SIGN_PURPOSE_LEN
+        && purpose.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.')
+        })
+}
 
 /// Discriminated key lifecycle transition inside an [`IdentityLog`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,4 +190,65 @@ pub struct IdentitySnapshot {
     /// Optional real-time challenge signature when caller supplied a `nonce`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proof: Option<IdentityChallengeProof>,
+}
+
+/// Request payload for Control Plane `"identity.sign"` (domain-separated HSM signing under the
+/// machine's active Ed25519 key without ever exposing private key material).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdentitySignRequest {
+    /// Application-defined domain tag scoped beneath the caller's authoritative `source_id`
+    /// (`1..=64` ASCII `[a-z0-9_.-]`, e.g. `"peer.cert"` or `"peer.envelope"`).
+    pub purpose: String,
+    /// Unpadded `Base64URL`-encoded payload bytes (`<= 64 KiB`) to hash and sign.
+    pub payload_b64: String,
+}
+
+impl IdentitySignRequest {
+    /// Constructs an [`IdentitySignRequest`] encoding `payload` as unpadded `Base64URL`.
+    #[must_use]
+    pub fn from_bytes(purpose: impl Into<String>, payload: &[u8]) -> Self {
+        Self {
+            purpose: purpose.into(),
+            payload_b64: URL_SAFE_NO_PAD.encode(payload),
+        }
+    }
+
+    /// Validates `purpose` and decodes `payload_b64`, enforcing [`MAX_IDENTITY_SIGN_BYTES`].
+    pub fn decode_validated(&self) -> Result<(String, Vec<u8>), String> {
+        let purpose = self.purpose.trim();
+        if !is_valid_sign_purpose(purpose) {
+            return Err(format!("invalid identity.sign purpose '{}'", self.purpose));
+        }
+        let decoded = URL_SAFE_NO_PAD
+            .decode(self.payload_b64.trim())
+            .map_err(|err| format!("invalid base64url 'payload_b64': {err}"))?;
+        if decoded.len() > MAX_IDENTITY_SIGN_BYTES {
+            return Err(format!(
+                "identity.sign payload exceeds maximum of {MAX_IDENTITY_SIGN_BYTES} bytes (got {})",
+                decoded.len()
+            ));
+        }
+        Ok((purpose.to_owned(), decoded))
+    }
+}
+
+/// Domain-separated Ed25519 signature issued by Control Plane `"identity.sign"`, binding the
+/// caller's server-authoritative `source_id`, `purpose`, active `key_seq`, and `SHA-256(payload)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentitySignature {
+    /// Self-certifying machine identifier that issued the signature.
+    pub machine_id: MachineId,
+    /// Active KERI key sequence number (`KeyEvent::seq`) whose signing key produced `signature`.
+    pub key_seq: u64,
+    /// Server-authoritative caller [`SourceId`] (e.g. `"ext:peer"` or `"cli:macbook"`).
+    pub source_id: SourceId,
+    /// Domain-separation purpose tag echoed from [`IdentitySignRequest::purpose`].
+    pub purpose: String,
+    /// Unpadded `Base64URL`-encoded 32-byte `SHA-256(payload)` digest.
+    pub payload_sha256: String,
+    /// Signing timestamp in Unix epoch milliseconds.
+    pub signed_at: i64,
+    /// Unpadded `Base64URL`-encoded 64-byte Ed25519 signature over the canonical domain payload.
+    pub signature: String,
 }

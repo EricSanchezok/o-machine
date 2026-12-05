@@ -132,24 +132,37 @@ pub fn render_bots_table_string(bots: &[BotSummary], mode: ColorMode) -> String 
 /// Prints a detailed specialist Bot record and optional trailing events.
 pub fn print_bot_inspect(bot: &BotRecord, events: &[Event]) {
     let mode = detect_color_mode();
-    let layers_summary = if bot.policy.capability_layers.is_empty() {
-        "unrestricted (all Bot capabilities)".to_owned()
+    let layers_summary = if bot.policy.layers.is_empty() {
+        "unrestricted".to_owned()
     } else {
         bot.policy
-            .capability_layers
-            .keys()
-            .cloned()
+            .layers
+            .iter()
+            .map(|(name, layer)| {
+                let mut dims = Vec::new();
+                if layer.capabilities.is_some() {
+                    dims.push("cap");
+                }
+                if layer.before_infer_hooks.is_some() {
+                    dims.push("hooks");
+                }
+                if layer.static_slots.is_some() {
+                    dims.push("slots");
+                }
+                format!("{name}({})", dims.join(","))
+            })
             .collect::<Vec<_>>()
             .join(", ")
     };
     let policy_summary = format!(
-        "layers=[{layers_summary}] · static_slots={} · before_infer={} · in_roster={}",
-        bot.policy.inherit_static_slots,
-        bot.policy.inherit_before_infer_hooks,
+        "layers=[{layers_summary}] · in_roster={}",
         bot.policy.in_roster
     );
-    let rows = vec![
-        ("Bot ID", bot.id.to_string()),
+    let mut rows = vec![("Bot ID", bot.id.to_string())];
+    if let Some(owner) = &bot.owner {
+        rows.push(("Owner", owner.to_string()));
+    }
+    rows.extend([
         ("Name", bot.name.clone()),
         ("Status", format_bot_status(bot.status).to_owned()),
         ("Role", bot.role.clone()),
@@ -170,7 +183,7 @@ pub fn print_bot_inspect(bot: &BotRecord, events: &[Event]) {
                 bot.total_usage.cost_usd
             ),
         ),
-    ];
+    ]);
     println!("{}", render_header("Bot Details", mode));
     println!("{}", render_kv_table(&rows, mode));
     if !events.is_empty() {

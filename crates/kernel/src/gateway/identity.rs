@@ -8,16 +8,17 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use proto::MachineId;
 use proto::identity::{
-    FieldPatch, IdentityLog, IdentityProfilePatch, IdentitySnapshot, SignedIdentityProfile,
+    FieldPatch, IdentityLog, IdentityProfilePatch, IdentitySignRequest, IdentitySignature,
+    IdentitySnapshot, SignedIdentityProfile,
 };
+use proto::{MachineId, SourceId};
 
 use crate::error::{KernelError, Result};
 use crate::gateway::Gateway;
 use crate::identity::{
-    SigningKeySecret, generate_identity, sign_challenge, sign_profile, verify_identity_log,
-    verify_signed_profile,
+    SigningKeySecret, generate_identity, sign_challenge, sign_profile, sign_source_payload,
+    verify_identity_log, verify_signed_profile,
 };
 
 pub(super) const IDENTITY_LOG_STATE_KEY: &str = "kernel:identity:log";
@@ -148,6 +149,37 @@ impl Gateway {
             profile: live.profile.clone(),
             proof,
         })
+    }
+
+    /// Produces a domain-separated HSM Ed25519 signature over `req` bound to the caller's
+    /// server-authoritative `source_id`, keeping the machine's private key strictly inside `Gateway`.
+    pub fn sign_source_payload(
+        &self,
+        source_id: &SourceId,
+        req: &IdentitySignRequest,
+    ) -> Result<IdentitySignature> {
+        let (purpose, payload_bytes) = req
+            .decode_validated()
+            .map_err(KernelError::InvalidArgument)?;
+        let guard = self
+            .identity
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(live) = guard.as_ref() else {
+            return Err(KernelError::InvalidArgument(
+                "machine identity is not initialized".to_owned(),
+            ));
+        };
+        let key_seq = live.log.events.last().map_or(0, |e| e.seq);
+        Ok(sign_source_payload(
+            &live.signing_key,
+            live.log.machine_id.clone(),
+            key_seq,
+            source_id.clone(),
+            purpose,
+            &payload_bytes,
+            self.clock.now_ms(),
+        ))
     }
 
     /// Updates mutable identity metadata (`display_name`, `handle`, `endpoints`), increments

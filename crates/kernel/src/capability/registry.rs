@@ -14,7 +14,7 @@ use proto::capability::{
     encode_capability_name, is_valid_capability_name, is_valid_group_name, namespace_remote_group,
 };
 use proto::event::Part;
-use proto::store::BotPolicy;
+use proto::policy::BotPolicy;
 use proto::{Actor, BotId, SourceId, Value};
 use serde::{Deserialize, Serialize};
 
@@ -342,7 +342,7 @@ impl CapabilityRegistry {
     }
 
     /// Returns the sorted `Bot | Both` [`CapabilitySpec`] set permitted by `policy`
-    /// (`CapabilityExposure::allows_bot()` intersected with every layer in `policy.capability_layers`).
+    /// (`CapabilityExposure::allows_bot()` intersected with every layer in `policy.layers`).
     pub fn bot_capabilities_for(&self, policy: &BotPolicy) -> Arc<[CapabilitySpec]> {
         let state = self
             .state

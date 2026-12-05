@@ -10,12 +10,12 @@ use std::path::PathBuf;
 
 use clap::{Args, Subcommand, ValueEnum};
 use host::theme::{render_header, success_badge, warning_badge};
-use proto::BotId;
 use proto::event::{Part, Priority};
 use proto::identity::FieldPatch;
 use proto::store::{BotQuery, BotStatus};
+use proto::{BotId, SourceId};
 use sdk::{
-    BotPatch, BotPolicy, BotPolicyPatch, BotSpawnRequest, BotTalkRequest, CapabilityRule,
+    BotPatch, BotPolicy, BotPolicyLayer, BotPolicyPatch, BotSpawnRequest, BotTalkRequest,
     MOUNT_POLICY_LAYER, OMachineClient,
 };
 use serde_json::json;
@@ -103,6 +103,9 @@ pub struct BotListArgs {
     /// Filter bots by lifecycle status (`idle`, `running`, `failed`, `cancelled`, `closed`).
     #[arg(long, value_enum)]
     pub status: Option<BotStatusFilter>,
+    /// Filter bots by owning extension `SourceId` (e.g. `ext:peer`).
+    #[arg(long)]
+    pub owner: Option<String>,
     /// Filter bots by Foreground roster visibility (`true` or `false`).
     #[arg(long)]
     pub in_roster: Option<bool>,
@@ -144,12 +147,9 @@ pub struct BotSpawnArgs {
     /// Optional capability group(s) mounted in the `"mount"` policy layer (repeatable; always keeps kernel built-ins).
     #[arg(long = "group")]
     pub groups: Vec<String>,
-    /// Disable inheriting host `StaticSlot` blocks into `Zone B0D`.
-    #[arg(long)]
-    pub no_static_slots: bool,
-    /// Disable running host `HookPoint::BeforeInfer` hooks into `Zone 3A`.
-    #[arg(long)]
-    pub no_before_infer_hooks: bool,
+    /// Named policy layer specification `<name>=<json>` (repeatable; full `BotPolicyLayer` JSON).
+    #[arg(long = "layer")]
+    pub layers: Vec<String>,
     /// Exclude this bot from Foreground's 64-slot `Zone 3B` live roster (and automatic failure alerts).
     #[arg(long)]
     pub no_roster: bool,
@@ -178,12 +178,12 @@ pub struct BotPatchArgs {
     /// Remove the `"mount"` capability layer (restores unrestricted mounting unless another layer restricts).
     #[arg(long, conflicts_with = "groups")]
     pub clear_groups: bool,
-    /// Update `policy.inherit_static_slots` (`true` or `false`).
-    #[arg(long)]
-    pub inherit_static_slots: Option<bool>,
-    /// Update `policy.inherit_before_infer_hooks` (`true` or `false`).
-    #[arg(long)]
-    pub inherit_before_infer_hooks: Option<bool>,
+    /// Upsert a named policy layer `<name>=<json>` (repeatable; replaces that layer atomically).
+    #[arg(long = "layer")]
+    pub layers: Vec<String>,
+    /// Remove a named policy layer `<name>` (repeatable).
+    #[arg(long = "clear-layer")]
+    pub clear_layers: Vec<String>,
     /// Update `policy.in_roster` (`true` or `false`).
     #[arg(long)]
     pub in_roster: Option<bool>,
@@ -226,10 +226,12 @@ pub async fn run_bot(target_opts: &TargetOptions, cmd: BotCommand, json_out: boo
 }
 
 async fn handle_bot_list(client: &OMachineClient, args: BotListArgs, json_out: bool) -> Result<()> {
+    let owner = args.owner.map(SourceId::new).transpose()?;
     let page = client
         .bots()
         .query(&BotQuery {
             status: args.status.map(BotStatus::from),
+            owner,
             in_roster: args.in_roster,
             keyword: args.keyword,
             cursor: None,
@@ -281,24 +283,22 @@ async fn handle_bot_spawn(
     json_out: bool,
 ) -> Result<()> {
     let parts = collect_message_parts(client, args.prompt.as_deref(), &args.attachments).await?;
-    let has_custom_policy = !args.groups.is_empty()
-        || args.no_static_slots
-        || args.no_before_infer_hooks
-        || args.no_roster;
-    let policy = has_custom_policy.then(|| {
-        let mut capability_layers = BTreeMap::new();
-        if !args.groups.is_empty() {
-            capability_layers.insert(
-                MOUNT_POLICY_LAYER.to_owned(),
-                CapabilityRule::allow_groups_with_kernel(args.groups),
-            );
+    let mut layers = parse_policy_layers(&args.layers)?;
+    if !args.groups.is_empty() {
+        if layers.contains_key(MOUNT_POLICY_LAYER) {
+            return Err(CliError::InvalidArgument(
+                "cannot specify both --group and --layer mount=...".to_owned(),
+            ));
         }
-        BotPolicy {
-            capability_layers,
-            inherit_static_slots: !args.no_static_slots,
-            inherit_before_infer_hooks: !args.no_before_infer_hooks,
-            in_roster: !args.no_roster,
-        }
+        layers.insert(
+            MOUNT_POLICY_LAYER.to_owned(),
+            BotPolicyLayer::mount_groups(args.groups),
+        );
+    }
+    let has_custom_policy = !layers.is_empty() || args.no_roster;
+    let policy = has_custom_policy.then_some(BotPolicy {
+        layers,
+        in_roster: !args.no_roster,
     });
     let req = BotSpawnRequest {
         name: args.name,
@@ -333,19 +333,41 @@ async fn handle_bot_patch(
     } else {
         FieldPatch::Unchanged
     };
-    let mut capability_layers = BTreeMap::new();
-    if args.clear_groups {
-        capability_layers.insert(MOUNT_POLICY_LAYER.to_owned(), None);
-    } else if !args.groups.is_empty() {
-        capability_layers.insert(
-            MOUNT_POLICY_LAYER.to_owned(),
-            Some(CapabilityRule::allow_groups_with_kernel(args.groups)),
-        );
+    let mut layers: BTreeMap<String, Option<BotPolicyLayer>> = parse_policy_layers(&args.layers)?
+        .into_iter()
+        .map(|(k, v)| (k, Some(v)))
+        .collect();
+    for raw_name in &args.clear_layers {
+        let name = raw_name.trim();
+        if name.is_empty() {
+            return Err(CliError::InvalidArgument(
+                "--clear-layer name must not be empty".to_owned(),
+            ));
+        }
+        if layers.contains_key(name) {
+            return Err(CliError::InvalidArgument(format!(
+                "cannot specify both --layer {name}=... and --clear-layer {name}"
+            )));
+        }
+        layers.insert(name.to_owned(), None);
+    }
+    if args.clear_groups || !args.groups.is_empty() {
+        if layers.contains_key(MOUNT_POLICY_LAYER) {
+            return Err(CliError::InvalidArgument(
+                "cannot combine --group/--clear-groups with --layer/--clear-layer mount".to_owned(),
+            ));
+        }
+        if args.clear_groups {
+            layers.insert(MOUNT_POLICY_LAYER.to_owned(), None);
+        } else {
+            layers.insert(
+                MOUNT_POLICY_LAYER.to_owned(),
+                Some(BotPolicyLayer::mount_groups(args.groups)),
+            );
+        }
     }
     let policy_patch = BotPolicyPatch {
-        capability_layers,
-        inherit_static_slots: args.inherit_static_slots,
-        inherit_before_infer_hooks: args.inherit_before_infer_hooks,
+        layers,
         in_roster: args.in_roster,
     };
     let patch = BotPatch {
@@ -356,7 +378,7 @@ async fn handle_bot_patch(
     };
     if patch.is_empty() {
         return Err(CliError::InvalidArgument(
-            "bot patch requires at least one field flag (--name, --role, --instructions, --group, etc.)"
+            "bot patch requires at least one field flag (--name, --role, --instructions, --group, --layer, etc.)"
                 .to_owned(),
         ));
     }
@@ -371,6 +393,32 @@ async fn handle_bot_patch(
         );
     }
     Ok(())
+}
+
+fn parse_policy_layers(raw_specs: &[String]) -> Result<BTreeMap<String, BotPolicyLayer>> {
+    let mut out = BTreeMap::new();
+    for raw in raw_specs {
+        let Some((raw_name, raw_json)) = raw.split_once('=') else {
+            return Err(CliError::InvalidArgument(format!(
+                "invalid --layer '{raw}': expected <name>=<json>"
+            )));
+        };
+        let name = raw_name.trim();
+        if name.is_empty() {
+            return Err(CliError::InvalidArgument(format!(
+                "invalid --layer '{raw}': layer name must not be empty"
+            )));
+        }
+        let layer: BotPolicyLayer = serde_json::from_str(raw_json.trim()).map_err(|err| {
+            CliError::InvalidArgument(format!("invalid JSON for --layer '{name}': {err}"))
+        })?;
+        if out.insert(name.to_owned(), layer).is_some() {
+            return Err(CliError::InvalidArgument(format!(
+                "duplicate --layer '{name}'"
+            )));
+        }
+    }
+    Ok(out)
 }
 
 async fn handle_bot_talk(client: &OMachineClient, args: BotTalkArgs, json_out: bool) -> Result<()> {

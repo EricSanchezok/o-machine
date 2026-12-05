@@ -13,7 +13,7 @@ use kernel::store::{
 };
 use kernel::telemetry::{Usage, UsageSummary};
 use kernel::{KernelError, Result, StoreErrorKind};
-use proto::BotId;
+use proto::{BotId, SourceId};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{OptionalExtension as _, Row, params, params_from_iter};
 
@@ -45,7 +45,7 @@ impl BotStore for SqliteBotStore {
             .read(move |conn| {
                 let mut stmt = conn
                     .prepare_cached(
-                        "SELECT id, name, role, instructions, policy_json, status, status_note,
+                        "SELECT id, owner, name, role, instructions, policy_json, status, status_note,
                                 compacted_through_id, compacted_summary, anchor_json,
                                 usage_calls, usage_input_tokens, usage_cached_read,
                                 usage_cached_write, usage_output_tokens, usage_reasoning_tokens,
@@ -85,20 +85,21 @@ impl BotStore for SqliteBotStore {
             .write_tx(move |tx| {
                 tx.execute(
                     "INSERT INTO bots (
-                        id, name, role, instructions, policy_json, in_roster, status, status_note,
+                        id, owner, name, role, instructions, policy_json, in_roster, status, status_note,
                         compacted_through_id, compacted_summary, anchor_event_id, anchor_json,
                         usage_calls, usage_input_tokens, usage_cached_read, usage_cached_write,
                         usage_output_tokens, usage_reasoning_tokens, usage_cost_usd,
                         created_at, updated_at
                      ) VALUES (
-                        ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
-                        ?9, ?10, ?11, ?12,
-                        ?13, ?14, ?15, ?16,
-                        ?17, ?18, ?19,
-                        ?20, ?21
+                        ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
+                        ?10, ?11, ?12, ?13,
+                        ?14, ?15, ?16, ?17,
+                        ?18, ?19, ?20,
+                        ?21, ?22
                      )",
                     params![
                         rec.id.as_str(),
+                        rec.owner.as_deref(),
                         rec.name,
                         rec.role,
                         rec.instructions,
@@ -178,7 +179,7 @@ impl BotStore for SqliteBotStore {
             .write_tx(move |tx| {
                 let raw: Option<RawBotRecord> = tx
                     .query_row(
-                        "SELECT id, name, role, instructions, policy_json, status, status_note,
+                        "SELECT id, owner, name, role, instructions, policy_json, status, status_note,
                                 compacted_through_id, compacted_summary, anchor_json,
                                 usage_calls, usage_input_tokens, usage_cached_read,
                                 usage_cached_write, usage_output_tokens, usage_reasoning_tokens,
@@ -356,7 +357,7 @@ impl BotStore for SqliteBotStore {
             .read(move |conn| {
                 let mut stmt = conn
                     .prepare_cached(
-                        "SELECT id, name, role, status, status_note, updated_at
+                        "SELECT id, owner, name, role, status, status_note, updated_at
                          FROM bots
                          WHERE status != 'closed' AND in_roster = 1
                          ORDER BY CASE WHEN status = 'running' THEN 0 ELSE 1 END ASC,
@@ -389,13 +390,17 @@ impl BotStore for SqliteBotStore {
         self.db
             .read(move |conn| {
                 let mut sql = String::from(
-                    "SELECT id, name, role, status, status_note, updated_at FROM bots WHERE 1=1",
+                    "SELECT id, owner, name, role, status, status_note, updated_at FROM bots WHERE 1=1",
                 );
                 let mut bind_vals: Vec<SqlValue> = Vec::new();
 
                 if let Some(status) = q.status {
                     sql.push_str(" AND status = ?");
                     bind_vals.push(SqlValue::Text(encode_bot_status(status).to_owned()));
+                }
+                if let Some(owner) = &q.owner {
+                    sql.push_str(" AND owner = ?");
+                    bind_vals.push(SqlValue::Text(owner.as_str().to_owned()));
                 }
                 if let Some(in_roster) = q.in_roster {
                     sql.push_str(" AND in_roster = ?");
@@ -459,6 +464,7 @@ impl BotStore for SqliteBotStore {
 
 struct RawBotRecord {
     id: String,
+    owner: Option<String>,
     name: String,
     role: String,
     instructions: Option<String>,
@@ -487,6 +493,12 @@ impl RawBotRecord {
                 format!("corrupt bot id: {err}"),
             )
         })?;
+        let owner = self.owner.map(SourceId::new).transpose().map_err(|err| {
+            KernelError::store(
+                StoreErrorKind::Serialization,
+                format!("corrupt bot owner: {err}"),
+            )
+        })?;
         let status = decode_bot_status(&self.status)?;
         let policy: BotPolicy = serde_json::from_str(&self.policy_json)
             .map_err(|err| map_json_err("deserialize bot policy", &err))?;
@@ -498,6 +510,7 @@ impl RawBotRecord {
             .map_err(|err| map_json_err("deserialize bot anchor", &err))?;
         Ok(BotRecord {
             id,
+            owner,
             name: self.name,
             role: self.role,
             instructions: self.instructions,
@@ -525,29 +538,31 @@ impl RawBotRecord {
 fn read_bot_record_row(row: &Row<'_>) -> rusqlite::Result<RawBotRecord> {
     Ok(RawBotRecord {
         id: row.get(0)?,
-        name: row.get(1)?,
-        role: row.get(2)?,
-        instructions: row.get(3)?,
-        policy_json: row.get(4)?,
-        status: row.get(5)?,
-        status_note: row.get(6)?,
-        compacted_through_id: row.get(7)?,
-        compacted_summary: row.get(8)?,
-        anchor_json: row.get(9)?,
-        usage_calls: row.get(10)?,
-        usage_input_tokens: row.get(11)?,
-        usage_cached_read: row.get(12)?,
-        usage_cached_write: row.get(13)?,
-        usage_output_tokens: row.get(14)?,
-        usage_reasoning_tokens: row.get(15)?,
-        usage_cost_usd: row.get(16)?,
-        created_at: row.get(17)?,
-        updated_at: row.get(18)?,
+        owner: row.get(1)?,
+        name: row.get(2)?,
+        role: row.get(3)?,
+        instructions: row.get(4)?,
+        policy_json: row.get(5)?,
+        status: row.get(6)?,
+        status_note: row.get(7)?,
+        compacted_through_id: row.get(8)?,
+        compacted_summary: row.get(9)?,
+        anchor_json: row.get(10)?,
+        usage_calls: row.get(11)?,
+        usage_input_tokens: row.get(12)?,
+        usage_cached_read: row.get(13)?,
+        usage_cached_write: row.get(14)?,
+        usage_output_tokens: row.get(15)?,
+        usage_reasoning_tokens: row.get(16)?,
+        usage_cost_usd: row.get(17)?,
+        created_at: row.get(18)?,
+        updated_at: row.get(19)?,
     })
 }
 
 struct RawBotSummary {
     id: String,
+    owner: Option<String>,
     name: String,
     role: String,
     status: String,
@@ -563,8 +578,15 @@ impl RawBotSummary {
                 format!("corrupt bot id: {err}"),
             )
         })?;
+        let owner = self.owner.map(SourceId::new).transpose().map_err(|err| {
+            KernelError::store(
+                StoreErrorKind::Serialization,
+                format!("corrupt bot owner: {err}"),
+            )
+        })?;
         Ok(BotSummary {
             id,
+            owner,
             name: self.name,
             role: self.role,
             status: decode_bot_status(&self.status)?,
@@ -577,10 +599,11 @@ impl RawBotSummary {
 fn read_bot_summary_row(row: &Row<'_>) -> rusqlite::Result<RawBotSummary> {
     Ok(RawBotSummary {
         id: row.get(0)?,
-        name: row.get(1)?,
-        role: row.get(2)?,
-        status: row.get(3)?,
-        status_note: row.get(4)?,
-        updated_at: row.get(5)?,
+        owner: row.get(1)?,
+        name: row.get(2)?,
+        role: row.get(3)?,
+        status: row.get(4)?,
+        status_note: row.get(5)?,
+        updated_at: row.get(6)?,
     })
 }

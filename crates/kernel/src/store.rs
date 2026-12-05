@@ -9,9 +9,12 @@ use std::collections::BTreeSet;
 
 use async_trait::async_trait;
 use proto::event::{BlobData, Event, EventKind, EventStream, Part, Source};
+pub use proto::policy::{
+    BotPolicy, BotPolicyLayer, BotPolicyPatch, CapabilitySelector, HookSelector,
+    MOUNT_POLICY_LAYER, PolicyRule, SlotSelector,
+};
 pub use proto::store::{
-    BlobMeta, BotAnchor, BotCursor, BotPage, BotPatch, BotPolicy, BotPolicyPatch, BotQuery,
-    BotRecord, BotStatus, BotSummary,
+    BlobMeta, BotAnchor, BotCursor, BotPage, BotPatch, BotQuery, BotRecord, BotStatus, BotSummary,
 };
 use proto::{BlobId, BotId, Bytes, SourceId, Value};
 use serde::Serialize;

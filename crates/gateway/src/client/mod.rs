@@ -29,13 +29,14 @@ use crate::protocol::{HEADER_MACHINE_ID, PATH_CONTROL, PATH_HEALTHZ};
 use endpoints::EndpointPool;
 
 pub use api::{
-    BlobSweepReport, BlobsApi, BotPatch, BotPolicy, BotPolicyPatch, BotSpawnRequest,
-    BotTalkRequest, BotsApi, CapabilityRule, CapabilitySelector, CapabilitySnapshot, ConfigApi,
-    CreatePairingRequest, CreatedPairingTicket, EventPage, ExtensionsApi, IdentityApi,
-    InferenceApi, InferenceGenerateRequest, InferenceGenerateResult, MOUNT_POLICY_LAYER,
-    PairOptions, PairedClient, PairingApi, RuntimeApi, SecretsApi, SlotsApi, StateApi, StateEntry,
-    StateScanPage, StatusSnapshot, TelemetryApi, TimelineApi, TimelineSubmitReceipt,
-    TimelineSubmitRequest, TokensApi,
+    BlobSweepReport, BlobsApi, BotPatch, BotPolicy, BotPolicyLayer, BotPolicyPatch,
+    BotSpawnRequest, BotTalkRequest, BotsApi, CapabilitySelector, CapabilitySnapshot, ConfigApi,
+    CreatePairingRequest, CreatedPairingTicket, EventPage, ExtensionsApi, HookSelector,
+    IdentityApi, IdentitySignRequest, IdentitySignature, InferenceApi, InferenceGenerateRequest,
+    InferenceGenerateResult, MOUNT_POLICY_LAYER, PairOptions, PairedClient, PairingApi, PolicyRule,
+    RuntimeApi, SecretsApi, SlotSelector, SlotsApi, StateApi, StateEntry, StateScanPage,
+    StatusSnapshot, TelemetryApi, TimelineApi, TimelineSubmitReceipt, TimelineSubmitRequest,
+    TokensApi,
 };
 pub use data::{DataConnection, DataEvent, ResilientDataConnection};
 pub use extension::{

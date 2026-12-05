@@ -25,6 +25,7 @@ CREATE UNIQUE INDEX idx_events_stream_idem
 
 CREATE TABLE bots (
     id                      TEXT    PRIMARY KEY,
+    owner                   TEXT,
     name                    TEXT    NOT NULL,
     role                    TEXT    NOT NULL,
     instructions            TEXT,
@@ -49,6 +50,10 @@ CREATE TABLE bots (
 
 CREATE INDEX idx_bots_updated_id
     ON bots (updated_at DESC, id DESC);
+
+CREATE INDEX idx_bots_owner_updated
+    ON bots (owner, updated_at DESC, id DESC)
+    WHERE owner IS NOT NULL;
 
 CREATE INDEX idx_bots_active_status_updated
     ON bots (status, updated_at DESC, id DESC)

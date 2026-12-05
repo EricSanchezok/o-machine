@@ -15,7 +15,10 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use proto::identity::verify::{
     verify_identity_log, verify_identity_snapshot, verify_signed_profile,
 };
-use proto::identity::{IdentityProfilePatch, IdentitySnapshot, SignedIdentityProfile};
+use proto::identity::{
+    IdentityProfilePatch, IdentitySignRequest, IdentitySignature, IdentitySnapshot,
+    SignedIdentityProfile,
+};
 use proto::pairing::{
     CreatePairingRequest, PairingRedeemRequest, PairingRedeemResponse, PairingTicket,
     PairingTicketSummary,
@@ -163,6 +166,16 @@ impl IdentityApi<'_> {
             .map_err(|err| GatewayError::IdentityVerification(err.to_string()))?;
         self.0.endpoints.merge_endpoints(&signed.profile.endpoints);
         Ok(signed)
+    }
+
+    /// Produces a domain-separated HSM Ed25519 signature over `req` bound to the caller's
+    /// server-authoritative `SourceId` via Control Plane `"identity.sign"`.
+    pub async fn sign(&self, req: &IdentitySignRequest) -> Result<IdentitySignature> {
+        let payload = serde_json::to_value(req).map_err(|err| {
+            GatewayError::Codec(format!("serialize IdentitySignRequest failed: {err}"))
+        })?;
+        let resp = self.0.control_ok("identity.sign", payload).await?;
+        decode_value("identity.sign", resp)
     }
 }
 

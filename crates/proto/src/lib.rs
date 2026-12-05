@@ -5,9 +5,9 @@
 //! Pure serializable domain and three-plane wire contracts for O-Machine.
 //!
 //! Module dependency order inside `proto` is strictly acyclic:
-//! `id` / `permissions` <- `actor` <- `capability` <- `event` <- `hook` <- `identity` <- `pairing`
-//! <- `telemetry` <- `oracle` <- `store` <- `runtime` <- `wire` <- `observe` <- `extension`
-//! <- `control` <- `compat`.
+//! `id` / `permissions` <- `actor` <- `capability` <- `event` <- `hook` <- `policy` <- `identity`
+//! <- `pairing` <- `telemetry` <- `oracle` <- `store` <- `runtime` <- `wire` <- `observe`
+//! <- `extension` <- `control` <- `compat`.
 
 pub mod actor;
 #[cfg(feature = "cancel")]
@@ -24,6 +24,7 @@ pub mod observe;
 pub mod oracle;
 pub mod pairing;
 pub mod permissions;
+pub mod policy;
 pub mod runtime;
 pub mod store;
 pub mod telemetry;

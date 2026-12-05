@@ -50,7 +50,7 @@ impl BotsApi<'_> {
         decode_field("bot.spawn", payload, "bot")
     }
 
-    /// Partially updates a non-`Closed` specialist Bot's profile and/or [`proto::store::BotPolicy`]
+    /// Partially updates a non-`Closed` specialist Bot's profile and/or [`proto::policy::BotPolicy`]
     /// (`"bot.patch"`), returning its updated [`BotRecord`].
     pub async fn patch(&self, bot_id: &BotId, patch: &BotPatch) -> Result<BotRecord> {
         let mut body = serde_json::to_value(patch)

@@ -12,11 +12,11 @@ use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
 use proto::capability::{
-    CapabilityExposure, CapabilityRule, CapabilitySpec, InterruptPolicy, KERNEL_GROUP_NAME,
-    MOUNT_POLICY_LAYER, is_valid_group_name,
+    CapabilityExposure, CapabilitySpec, InterruptPolicy, KERNEL_GROUP_NAME, is_valid_group_name,
 };
 use proto::event::{AssistantTurn, EventKind, Part, Priority, Source};
 use proto::identity::FieldPatch;
+use proto::policy::{BotPolicyLayer, MOUNT_POLICY_LAYER};
 use proto::{SourceId, Value};
 use serde_json::json;
 
@@ -142,13 +142,13 @@ impl Capability for SpawnCapability {
             .map(str::to_owned);
         let initial_parts = parse_optional_parts(&args)?;
         let policy = parse_optional_mount_groups(&args)?.map(|groups| {
-            let mut capability_layers = BTreeMap::new();
-            capability_layers.insert(
+            let mut layers = BTreeMap::new();
+            layers.insert(
                 MOUNT_POLICY_LAYER.to_owned(),
-                CapabilityRule::allow_groups_with_kernel(groups),
+                BotPolicyLayer::mount_groups(groups),
             );
             BotPolicy {
-                capability_layers,
+                layers,
                 ..BotPolicy::default()
             }
         });
@@ -249,22 +249,22 @@ impl Capability for PatchBotCapability {
         let policy = match args.get("groups") {
             None => None,
             Some(Value::Null) => {
-                let mut capability_layers = BTreeMap::new();
-                capability_layers.insert(MOUNT_POLICY_LAYER.to_owned(), None);
+                let mut layers = BTreeMap::new();
+                layers.insert(MOUNT_POLICY_LAYER.to_owned(), None);
                 Some(BotPolicyPatch {
-                    capability_layers,
+                    layers,
                     ..BotPolicyPatch::default()
                 })
             }
             Some(val) => {
                 let groups = parse_group_name_list(val)?;
-                let mut capability_layers = BTreeMap::new();
-                capability_layers.insert(
+                let mut layers = BTreeMap::new();
+                layers.insert(
                     MOUNT_POLICY_LAYER.to_owned(),
-                    Some(CapabilityRule::allow_groups_with_kernel(groups)),
+                    Some(BotPolicyLayer::mount_groups(groups)),
                 );
                 Some(BotPolicyPatch {
-                    capability_layers,
+                    layers,
                     ..BotPolicyPatch::default()
                 })
             }
@@ -583,6 +583,7 @@ impl QueryBotsCapability {
                     "properties": {
                         "bot_id": { "type": "string" },
                         "status": { "type": "string", "enum": ["idle", "running", "failed", "cancelled", "closed"] },
+                        "in_roster": { "type": "boolean", "description": "Optional filter on Foreground roster visibility" },
                         "keyword": { "type": "string" },
                         "cursor": {
                             "type": "object",
@@ -627,6 +628,15 @@ impl Capability for QueryBotsCapability {
                     .map_err(|e| KernelError::InvalidArgument(format!("invalid 'status': {e}")))?,
             ),
         };
+        let in_roster = match args.get("in_roster") {
+            Some(Value::Null) | None => None,
+            Some(Value::Bool(flag)) => Some(*flag),
+            Some(_) => {
+                return Err(KernelError::InvalidArgument(
+                    "invalid 'in_roster': expected boolean".to_owned(),
+                ));
+            }
+        };
         let keyword = args
             .get("keyword")
             .and_then(Value::as_str)
@@ -648,7 +658,8 @@ impl Capability for QueryBotsCapability {
         let page = bots
             .query(&BotQuery {
                 status,
-                in_roster: None,
+                owner: None,
+                in_roster,
                 keyword,
                 cursor,
                 limit,

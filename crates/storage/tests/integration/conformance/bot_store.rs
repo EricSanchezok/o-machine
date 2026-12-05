@@ -12,10 +12,12 @@ use kernel::store::{
     BotAnchor, BotPatch, BotPolicy, BotPolicyPatch, BotQuery, BotRecord, BotStatus, BotStore,
 };
 use kernel::telemetry::{Usage, UsageSummary};
-use proto::BotId;
-use proto::capability::{CapabilityRule, CapabilitySelector, MOUNT_POLICY_LAYER};
 use proto::event::Part;
 use proto::identity::FieldPatch;
+use proto::policy::{
+    BotPolicyLayer, CapabilitySelector, HookSelector, MOUNT_POLICY_LAYER, PolicyRule, SlotSelector,
+};
+use proto::{BotId, SourceId};
 use tokio::task::JoinSet;
 
 use crate::TestResult;
@@ -37,6 +39,7 @@ fn sample_bot(
 ) -> Result<BotRecord, proto::IdError> {
     Ok(BotRecord {
         id: BotId::new(id)?,
+        owner: None,
         name: name.to_owned(),
         role: role.to_owned(),
         instructions: Some("Be concise.".to_owned()),
@@ -154,28 +157,44 @@ async fn verify_lifecycle_and_monotonic_mutations(store: &Arc<dyn BotStore>) -> 
     Ok(())
 }
 
-async fn verify_patch_and_roster_policy(store: &Arc<dyn BotStore>) -> TestResult {
+fn scoped_avatar_record(owner: &SourceId) -> Result<BotRecord, proto::IdError> {
     let mut rec = sample_bot("b_scoped", "ext-bob", "Peer avatar", BotStatus::Idle, 450)?;
+    rec.owner = Some(owner.clone());
     rec.policy.in_roster = false;
-    rec.policy.inherit_static_slots = false;
-    rec.policy.inherit_before_infer_hooks = false;
-    rec.policy.capability_layers.insert(
+    rec.policy.layers.insert(
         "privacy".to_owned(),
-        CapabilityRule::AllowOnly {
-            allow: vec![CapabilitySelector::Tool(
-                "ext_mcp_cal__free_slots".to_owned(),
-            )],
-            deny: Vec::new(),
+        BotPolicyLayer {
+            capabilities: Some(PolicyRule::AllowOnly {
+                allow: vec![CapabilitySelector::Tool(
+                    "ext_mcp_cal__free_slots".to_owned(),
+                )],
+                deny: Vec::new(),
+            }),
+            before_infer_hooks: Some(PolicyRule::AllowOnly {
+                allow: vec![HookSelector::Owner("ext:memory".to_owned())],
+                deny: Vec::new(),
+            }),
+            static_slots: Some(PolicyRule::AllowOnly {
+                allow: vec![SlotSelector::Slot("public_bio".to_owned())],
+                deny: Vec::new(),
+            }),
         },
     );
+    Ok(rec)
+}
+
+async fn verify_patch_and_roster_policy(store: &Arc<dyn BotStore>) -> TestResult {
+    let avatar_owner = SourceId::new("ext:avatar")?;
+    let rec = scoped_avatar_record(&avatar_owner)?;
     store.create(&rec).await?;
 
-    // Non-roster bot must NOT appear in `list_roster`, but MUST appear in unfiltered `query`
-    // and `query(in_roster = Some(false))`.
+    // Non-roster bot must NOT appear in `list_roster`, but MUST appear in `query(in_roster = false)`
+    // and `query(owner = Some("ext:avatar"))` while being excluded from another owner filter.
     let roster_before = store.list_roster(64).await?;
     assert!(roster_before.iter().all(|b| b.id != rec.id));
     let non_roster_page = store
         .query(&BotQuery {
+            owner: Some(avatar_owner.clone()),
             in_roster: Some(false),
             limit: 10,
             ..BotQuery::default()
@@ -183,12 +202,26 @@ async fn verify_patch_and_roster_policy(store: &Arc<dyn BotStore>) -> TestResult
         .await?;
     assert_eq!(non_roster_page.items.len(), 1);
     assert_eq!(non_roster_page.items[0].id, rec.id);
+    assert_eq!(non_roster_page.items[0].owner.as_ref(), Some(&avatar_owner));
+
+    let other_owner_page = store
+        .query(&BotQuery {
+            owner: Some(SourceId::new("ext:other")?),
+            limit: 10,
+            ..BotQuery::default()
+        })
+        .await?;
+    assert!(
+        other_owner_page.items.is_empty(),
+        "unexpected cross-owner match: {:?}",
+        other_owner_page.items
+    );
 
     // Patch name/role/instructions and add a sibling `mount` layer without disturbing `privacy`.
     let mut layers = BTreeMap::new();
     layers.insert(
         MOUNT_POLICY_LAYER.to_owned(),
-        Some(CapabilityRule::allow_groups_with_kernel(["ext_mcp_cal"])),
+        Some(BotPolicyLayer::mount_groups(["ext_mcp_cal"])),
     );
     let patched = store
         .patch(
@@ -198,27 +231,24 @@ async fn verify_patch_and_roster_policy(store: &Arc<dyn BotStore>) -> TestResult
                 role: Some("Peer scheduler".to_owned()),
                 instructions: FieldPatch::Clear,
                 policy: Some(BotPolicyPatch {
-                    capability_layers: layers,
+                    layers,
                     in_roster: Some(true),
-                    ..BotPolicyPatch::default()
                 }),
             },
             460,
         )
         .await?;
+    assert_eq!(patched.owner.as_ref(), Some(&avatar_owner));
     assert_eq!(patched.name, "ext-bob-v2");
     assert_eq!(patched.role, "Peer scheduler");
     assert_eq!(patched.instructions, None);
     assert!(patched.policy.in_roster);
-    assert!(!patched.policy.inherit_static_slots);
-    assert!(!patched.policy.inherit_before_infer_hooks);
-    assert!(patched.policy.capability_layers.contains_key("privacy"));
-    assert!(
-        patched
-            .policy
-            .capability_layers
-            .contains_key(MOUNT_POLICY_LAYER)
-    );
+    assert!(patched.policy.layers.contains_key("privacy"));
+    assert!(patched.policy.layers.contains_key(MOUNT_POLICY_LAYER));
+    assert!(patched.policy.allows_before_infer_hook("ext:memory", "rag"));
+    assert!(!patched.policy.allows_before_infer_hook("ext:diary", "rag"));
+    assert!(patched.policy.allows_static_slot("public_bio"));
+    assert!(!patched.policy.allows_static_slot("persona"));
     assert_eq!(patched.updated_at, 460);
 
     // Now visible in roster after patching `in_roster = true`; remove `mount` layer and restore `in_roster = false`.
@@ -231,22 +261,16 @@ async fn verify_patch_and_roster_policy(store: &Arc<dyn BotStore>) -> TestResult
             &rec.id,
             &BotPatch {
                 policy: Some(BotPolicyPatch {
-                    capability_layers: rm_layers,
+                    layers: rm_layers,
                     in_roster: Some(false),
-                    ..BotPolicyPatch::default()
                 }),
                 ..BotPatch::default()
             },
             470,
         )
         .await?;
-    assert!(
-        !cleaned
-            .policy
-            .capability_layers
-            .contains_key(MOUNT_POLICY_LAYER)
-    );
-    assert!(cleaned.policy.capability_layers.contains_key("privacy"));
+    assert!(!cleaned.policy.layers.contains_key(MOUNT_POLICY_LAYER));
+    assert!(cleaned.policy.layers.contains_key("privacy"));
     assert!(!cleaned.policy.in_roster);
     Ok(())
 }

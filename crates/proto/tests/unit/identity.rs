@@ -4,7 +4,10 @@
 
 //! Unit and golden contract tests for [`MachineId`], [`IdentityProfilePatch`], and [`PairingTicket`].
 
-use proto::identity::{FieldPatch, IdentityProfilePatch};
+use proto::identity::{
+    FieldPatch, IdentityProfilePatch, IdentitySignRequest, MAX_IDENTITY_SIGN_BYTES,
+    is_valid_sign_purpose,
+};
 use proto::pairing::{
     CreatePairingRequest, PAIRING_TICKET_VERSION, PAIRING_URI_PREFIX, PairingRedeemRequest,
     PairingTicket, PairingUriError,
@@ -161,5 +164,112 @@ fn plane_access_display_defaults_and_create_pairing_request_round_trip() -> Test
     // Legacy `capability` field and unknown fields are rejected strictly (pure single-track).
     assert!(serde_json::from_value::<PlaneAccess>(json!({ "capability": true })).is_err());
     assert!(serde_json::from_value::<PlaneAccess>(json!({ "unknown": true })).is_err());
+    Ok(())
+}
+
+#[test]
+fn identity_sign_request_validates_purpose_size_and_rejects_unknown_fields() -> TestResult {
+    assert!(is_valid_sign_purpose("peer.envelope"));
+    assert!(is_valid_sign_purpose("p2p_v1-cert.2"));
+    assert!(!is_valid_sign_purpose(""));
+    assert!(!is_valid_sign_purpose("BadPurpose"));
+    assert!(!is_valid_sign_purpose("has space"));
+
+    let req = IdentitySignRequest::from_bytes("peer.envelope", b"hello-p2p");
+    let (purpose, decoded) = req.decode_validated().map_err(std::io::Error::other)?;
+    assert_eq!(purpose, "peer.envelope");
+    assert_eq!(decoded, b"hello-p2p");
+
+    let oversized = IdentitySignRequest::from_bytes(
+        "peer.envelope",
+        &vec![0xAA_u8; MAX_IDENTITY_SIGN_BYTES + 1],
+    );
+    assert!(oversized.decode_validated().is_err());
+
+    let bad_purpose = IdentitySignRequest::from_bytes("UpperCase", b"ok");
+    assert!(bad_purpose.decode_validated().is_err());
+
+    let bad_b64 = IdentitySignRequest {
+        purpose: "peer.envelope".to_owned(),
+        payload_b64: "!!!not-base64!!!".to_owned(),
+    };
+    assert!(bad_b64.decode_validated().is_err());
+
+    assert!(
+        serde_json::from_value::<IdentitySignRequest>(json!({
+            "purpose": "peer.envelope",
+            "payload_b64": "",
+            "extra": true
+        }))
+        .is_err()
+    );
+    Ok(())
+}
+
+#[cfg(feature = "verify")]
+#[test]
+fn verify_identity_signature_checks_domain_source_purpose_payload_and_key_seq() -> TestResult {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use ed25519_dalek::{Signer as _, SigningKey};
+    use proto::SourceId;
+    use proto::identity::IdentitySignature;
+    use proto::identity::verify::{
+        VerifiedIdentity, canonical_source_sign_bytes, verify_identity_signature,
+    };
+    use sha2::{Digest as _, Sha256};
+
+    let signing_key = SigningKey::from_bytes(&[0x19_u8; 32]);
+    let pub_bytes = signing_key.verifying_key().to_bytes();
+    let machine_id = MachineId::from_sha256_bytes(&Sha256::digest(pub_bytes).into());
+    let verified = VerifiedIdentity {
+        machine_id: machine_id.clone(),
+        active_seq: 2,
+        active_signing_key: pub_bytes,
+        next_key_hash: [0x22_u8; 32],
+    };
+
+    let source_id = SourceId::new("ext:peer")?;
+    let payload = b"{\"msg\":\"hello\"}";
+    let digest: [u8; 32] = Sha256::digest(payload).into();
+    let canonical = canonical_source_sign_bytes(
+        &machine_id,
+        2,
+        &source_id,
+        "peer.envelope",
+        &digest,
+        1_700_000_000_000,
+    );
+    let sig = signing_key.sign(&canonical);
+    let signed = IdentitySignature {
+        machine_id: machine_id.clone(),
+        key_seq: 2,
+        source_id: source_id.clone(),
+        purpose: "peer.envelope".to_owned(),
+        payload_sha256: URL_SAFE_NO_PAD.encode(digest),
+        signed_at: 1_700_000_000_000,
+        signature: URL_SAFE_NO_PAD.encode(sig.to_bytes()),
+    };
+
+    verify_identity_signature(&verified, &signed, &source_id, "peer.envelope", payload)?;
+
+    // Tampered payload, wrong source_id, wrong purpose, and stale key_seq must all fail.
+    assert!(
+        verify_identity_signature(&verified, &signed, &source_id, "peer.envelope", b"tampered")
+            .is_err()
+    );
+    let other_source = SourceId::new("ext:spoof")?;
+    assert!(
+        verify_identity_signature(&verified, &signed, &other_source, "peer.envelope", payload)
+            .is_err()
+    );
+    assert!(
+        verify_identity_signature(&verified, &signed, &source_id, "peer.other", payload).is_err()
+    );
+    let mut rotated = verified;
+    rotated.active_seq = 3;
+    assert!(
+        verify_identity_signature(&rotated, &signed, &source_id, "peer.envelope", payload).is_err()
+    );
     Ok(())
 }

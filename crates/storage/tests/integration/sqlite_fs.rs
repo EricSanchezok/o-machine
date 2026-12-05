@@ -112,17 +112,27 @@ async fn seed_durable_fixture(
         .await?;
     assert_eq!(ev.event().id, 1);
 
+    let mut durable_policy = kernel::store::BotPolicy::default();
+    durable_policy.layers.insert(
+        "privacy".to_owned(),
+        proto::policy::BotPolicyLayer {
+            capabilities: None,
+            before_infer_hooks: Some(proto::policy::PolicyRule::AllowOnly {
+                allow: vec![proto::policy::HookSelector::Owner("ext:memory".to_owned())],
+                deny: Vec::new(),
+            }),
+            static_slots: Some(proto::policy::PolicyRule::deny_all()),
+        },
+    );
     bundle
         .bots
         .create(&BotRecord {
             id: bot_id.clone(),
+            owner: Some(SourceId::new("ext:p2p")?),
             name: "ÜberBot".to_owned(),
             role: "Handles durable storage".to_owned(),
             instructions: None,
-            policy: kernel::store::BotPolicy {
-                inherit_static_slots: false,
-                ..kernel::store::BotPolicy::default()
-            },
+            policy: durable_policy,
             status: BotStatus::Idle,
             status_note: Some("ready".to_owned()),
             compacted_through_id: 0,
@@ -224,7 +234,21 @@ async fn sqlite_fs_persists_all_stores_across_close_reopen_and_hot_backup() -> T
         .get(&bot_id)
         .await?
         .ok_or("missing reopened bot")?;
-    assert!(!reloaded_bot.policy.inherit_static_slots);
+    assert_eq!(
+        reloaded_bot.owner.as_ref().map(SourceId::as_str),
+        Some("ext:p2p")
+    );
+    assert!(!reloaded_bot.policy.allows_static_slot("persona"));
+    assert!(
+        reloaded_bot
+            .policy
+            .allows_before_infer_hook("ext:memory", "rag")
+    );
+    assert!(
+        !reloaded_bot
+            .policy
+            .allows_before_infer_hook("ext:diary", "rag")
+    );
     assert!(reloaded_bot.policy.in_roster);
 
     // JSON structural CAS ignores object key ordering (`{"b":2,"a":1}` == `{"a":1,"b":2}`).
@@ -639,6 +663,7 @@ async fn sqlite_fs_hardening_wal_limit_atomic_backup_idempotent_close_and_teleme
     let bot_id = BotId::new("bot_close_idem")?;
     let rec = BotRecord {
         id: bot_id.clone(),
+        owner: None,
         name: "idem".to_owned(),
         role: "tester".to_owned(),
         instructions: None,

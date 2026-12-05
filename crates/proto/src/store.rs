@@ -5,14 +5,12 @@
 //! Pure serializable persistence record & query DTOs (`Bot*` and `BlobMeta`) shared between
 //! `kernel`, `storage`, `gateway`, and `apps/cli`.
 
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
 
-use crate::capability::{CapabilityRule, MAX_POLICY_LAYERS, is_valid_policy_layer_name};
 use crate::event::Part;
 use crate::id::{BlobId, BotId, SourceId};
 use crate::identity::FieldPatch;
+use crate::policy::{BotPolicy, BotPolicyPatch, MAX_POLICY_LAYERS};
 use crate::telemetry::UsageSummary;
 
 /// Lifecycle state of a specialist `Bot` persisted in `BotStore`.
@@ -68,166 +66,9 @@ pub struct BotAnchor {
     pub parts: Vec<Part>,
 }
 
-const fn default_true() -> bool {
-    true
-}
-
-/// Pure, semantic-free isolation and capability-scoping policy persisted on each [`BotRecord`].
-///
-/// Defaults mirror an unrestricted internal specialist Bot (empty `capability_layers`,
-/// `inherit_static_slots = true`, `inherit_before_infer_hooks = true`, `in_roster = true`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BotPolicy {
-    /// Named declarative capability filter layers evaluated as strict logical `AND` intersection
-    /// on top of `CapabilityExposure::allows_bot()`. Empty map inherits all Bot capabilities.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub capability_layers: BTreeMap<String, CapabilityRule>,
-    /// Whether this Bot inherits host `StaticSlot` blocks into `Zone B0D` (`true` default).
-    #[serde(default = "default_true")]
-    pub inherit_static_slots: bool,
-    /// Whether this Bot runs host `HookPoint::BeforeInfer` hooks into `Zone 3A` (`true` default).
-    /// `BeforeCapability` and `AfterCapability` security/DLP hooks always run regardless of this flag.
-    #[serde(default = "default_true")]
-    pub inherit_before_infer_hooks: bool,
-    /// Whether this Bot appears in Foreground's 64-slot `Zone 3B` live roster (`true` default).
-    /// Non-roster Bots (`false`) remain queryable via `bot.query`/`bot.get` and do not send
-    /// automatic failure alerts to Foreground.
-    #[serde(default = "default_true")]
-    pub in_roster: bool,
-}
-
-impl Default for BotPolicy {
-    fn default() -> Self {
-        Self {
-            capability_layers: BTreeMap::new(),
-            inherit_static_slots: true,
-            inherit_before_infer_hooks: true,
-            in_roster: true,
-        }
-    }
-}
-
-impl BotPolicy {
-    /// Returns `true` when no capability filter layers restrict the `allows_bot()` tool pool.
-    #[inline]
-    #[must_use]
-    pub fn is_unrestricted_capabilities(&self) -> bool {
-        self.capability_layers.is_empty()
-    }
-
-    /// Returns `true` when every configured capability layer permits `(encoded_name, group_name, source_id)`.
-    #[must_use]
-    pub fn allows_capability(
-        &self,
-        encoded_name: &str,
-        group_name: &str,
-        source_id: Option<&SourceId>,
-    ) -> bool {
-        self.capability_layers
-            .values()
-            .all(|rule| rule.allows(encoded_name, group_name, source_id))
-    }
-
-    /// Validates and normalizes every layer name and selector inside this policy.
-    pub fn normalize(&self) -> Result<Self, String> {
-        if self.capability_layers.len() > MAX_POLICY_LAYERS {
-            return Err(format!(
-                "bot policy exceeds maximum of {MAX_POLICY_LAYERS} capability layers"
-            ));
-        }
-        let mut normalized_layers = BTreeMap::new();
-        for (layer_name, rule) in &self.capability_layers {
-            if !is_valid_policy_layer_name(layer_name) {
-                return Err(format!("invalid bot policy layer name '{layer_name}'"));
-            }
-            normalized_layers.insert(layer_name.clone(), rule.normalize()?);
-        }
-        Ok(Self {
-            capability_layers: normalized_layers,
-            inherit_static_slots: self.inherit_static_slots,
-            inherit_before_infer_hooks: self.inherit_before_infer_hooks,
-            in_roster: self.in_roster,
-        })
-    }
-
-    /// Applies `patch` in-place, upserting `Some` layers, removing `None` layers, and updating flags.
-    pub fn apply_patch(&mut self, patch: &BotPolicyPatch) {
-        for (layer_name, maybe_rule) in &patch.capability_layers {
-            match maybe_rule {
-                Some(rule) => {
-                    self.capability_layers
-                        .insert(layer_name.clone(), rule.clone());
-                }
-                None => {
-                    self.capability_layers.remove(layer_name);
-                }
-            }
-        }
-        if let Some(v) = patch.inherit_static_slots {
-            self.inherit_static_slots = v;
-        }
-        if let Some(v) = patch.inherit_before_infer_hooks {
-            self.inherit_before_infer_hooks = v;
-        }
-        if let Some(v) = patch.in_roster {
-            self.in_roster = v;
-        }
-    }
-}
-
-/// Partial update applied to a Bot's [`BotPolicy`] via `bot.patch` or `patch_bot`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BotPolicyPatch {
-    /// Named capability layers to upsert (`Some(rule)`) or remove (`None` / JSON `null`).
-    /// Unmentioned layer keys remain untouched.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub capability_layers: BTreeMap<String, Option<CapabilityRule>>,
-    /// Optional update to [`BotPolicy::inherit_static_slots`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inherit_static_slots: Option<bool>,
-    /// Optional update to [`BotPolicy::inherit_before_infer_hooks`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inherit_before_infer_hooks: Option<bool>,
-    /// Optional update to [`BotPolicy::in_roster`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub in_roster: Option<bool>,
-}
-
-impl BotPolicyPatch {
-    /// Returns `true` when no field or capability layer is modified.
-    #[inline]
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.capability_layers.is_empty()
-            && self.inherit_static_slots.is_none()
-            && self.inherit_before_infer_hooks.is_none()
-            && self.in_roster.is_none()
-    }
-
-    /// Validates and normalizes every layer name and rule present in this patch.
-    pub fn normalize(&self) -> Result<Self, String> {
-        let mut normalized_layers = BTreeMap::new();
-        for (layer_name, maybe_rule) in &self.capability_layers {
-            if !is_valid_policy_layer_name(layer_name) {
-                return Err(format!("invalid bot policy layer name '{layer_name}'"));
-            }
-            let normalized_rule = maybe_rule
-                .as_ref()
-                .map(CapabilityRule::normalize)
-                .transpose()?;
-            normalized_layers.insert(layer_name.clone(), normalized_rule);
-        }
-        Ok(Self {
-            capability_layers: normalized_layers,
-            inherit_static_slots: self.inherit_static_slots,
-            inherit_before_infer_hooks: self.inherit_before_infer_hooks,
-            in_roster: self.in_roster,
-        })
-    }
-}
-
 /// Partial profile and policy update payload for Control Plane `"bot.patch"` and `BotStore::patch`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BotPatch {
     /// Optional replacement Bot handle (`name`, trimmed non-empty).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -260,6 +101,10 @@ impl BotPatch {
 pub struct BotRecord {
     /// Unique persistent `Bot` identifier.
     pub id: BotId,
+    /// Immutable owning extension [`SourceId`] when spawned by an extension token (`None` for
+    /// Foreground / operator-owned Bots). Enforces per-extension `SyscallScope::BotControl` isolation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<SourceId>,
     /// Short human- and model-readable handle (e.g. `"mc-companion"`, `"sqlite-dev"`).
     pub name: String,
     /// One-sentence responsibility shown in Foreground's `Zone 3B` 64-slot roster and Bot's `Zone 0B`.
@@ -300,9 +145,9 @@ impl BotRecord {
         let mut next_policy = self.policy.clone();
         if let Some(policy_patch) = &patch.policy {
             next_policy.apply_patch(policy_patch);
-            if next_policy.capability_layers.len() > MAX_POLICY_LAYERS {
+            if next_policy.layers.len() > MAX_POLICY_LAYERS {
                 return Err(format!(
-                    "bot policy exceeds maximum of {MAX_POLICY_LAYERS} capability layers"
+                    "bot policy exceeds maximum of {MAX_POLICY_LAYERS} policy layers"
                 ));
             }
         }
@@ -328,6 +173,10 @@ impl BotRecord {
 pub struct BotSummary {
     /// Unique `Bot` identifier.
     pub id: BotId,
+    /// Immutable owning extension [`SourceId`] when spawned by an extension token (`None` for
+    /// Foreground / operator-owned Bots).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<SourceId>,
     /// Short handle.
     pub name: String,
     /// One-sentence responsibility summary.
@@ -345,6 +194,7 @@ impl From<&BotRecord> for BotSummary {
     fn from(rec: &BotRecord) -> Self {
         Self {
             id: rec.id.clone(),
+            owner: rec.owner.clone(),
             name: rec.name.clone(),
             role: rec.role.clone(),
             status: rec.status,
@@ -369,6 +219,9 @@ pub struct BotQuery {
     /// Optional status filter (`None` searches all statuses including `Closed`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<BotStatus>,
+    /// Optional owning extension [`SourceId`] filter (`None` searches all owners).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<SourceId>,
     /// Optional filter on [`BotPolicy::in_roster`] (`None` searches both roster and non-roster Bots).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub in_roster: Option<bool>,

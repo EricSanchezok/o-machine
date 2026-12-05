@@ -12,7 +12,7 @@ use std::time::Duration;
 use proto::capability::{CapabilityCall, InterruptPolicy};
 use proto::event::{EventKind, Part};
 use proto::hook::{AfterCapabilityPayload, BeforeCapabilityPayload};
-use proto::store::BotPolicy;
+use proto::policy::BotPolicy;
 use proto::{Actor, Value};
 use serde_json::json;
 use tokio::task::JoinSet;

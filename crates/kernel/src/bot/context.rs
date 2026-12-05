@@ -43,10 +43,17 @@ pub(crate) struct BotContextBuild<'a> {
 
 /// Assembles a `Bot`'s 4-zone [`Context`] (`Zone B0` in `ctx.system`, `Zone B1..B3` in `ctx.items`).
 pub(crate) async fn build_bot_context(params: BotContextBuild<'_>) -> Result<Context> {
-    let static_slots = if params.record.policy.inherit_static_slots {
+    let filtered_slots: Vec<StaticSlot>;
+    let static_slots = if params.record.policy.is_unrestricted_static_slots() {
         params.static_slots
     } else {
-        &[]
+        filtered_slots = params
+            .static_slots
+            .iter()
+            .filter(|slot| params.record.policy.allows_static_slot(&slot.slot_id))
+            .cloned()
+            .collect();
+        filtered_slots.as_slice()
     };
     let system = build_bot_system_zone(
         params.record,
@@ -72,31 +79,30 @@ pub(crate) async fn build_bot_context(params: BotContextBuild<'_>) -> Result<Con
         items.push(project_bot_event(ev, params.blobs).await);
     }
 
-    if params.record.policy.inherit_before_infer_hooks {
-        let dynamic_parts = run_before_infer(
-            params.hooks,
-            BeforeInferParams {
-                actor: Actor::Bot {
-                    id: params.record.id.clone(),
-                    name: params.record.name.clone(),
-                    role: Some(params.record.role.clone()),
-                    hop: 0,
-                },
-                model_id: &params.model.id,
-                initial_events: params.initial_events,
-                max_dynamic_bytes: params.max_dynamic_bytes,
-                now_ms: params.now_ms,
-                cancel: params.cancel,
-                telemetry: params.telemetry,
-                clock: params.clock,
+    let dynamic_parts = run_before_infer(
+        params.hooks,
+        BeforeInferParams {
+            actor: Actor::Bot {
+                id: params.record.id.clone(),
+                name: params.record.name.clone(),
+                role: Some(params.record.role.clone()),
+                hop: 0,
             },
-        )
-        .await;
-        if !dynamic_parts.is_empty() {
-            items.push(EventKind::User {
-                parts: dynamic_parts,
-            });
-        }
+            policy: Some(&params.record.policy),
+            model_id: &params.model.id,
+            initial_events: params.initial_events,
+            max_dynamic_bytes: params.max_dynamic_bytes,
+            now_ms: params.now_ms,
+            cancel: params.cancel,
+            telemetry: params.telemetry,
+            clock: params.clock,
+        },
+    )
+    .await;
+    if !dynamic_parts.is_empty() {
+        items.push(EventKind::User {
+            parts: dynamic_parts,
+        });
     }
 
     for ev in params.initial_events {
