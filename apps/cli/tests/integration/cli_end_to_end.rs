@@ -457,6 +457,7 @@ async fn verify_bot_cli_and_bidirectional_events(
             role: "CLI end-to-end bot".to_owned(),
             instructions: None,
             parts: Some(vec![Part::text("hello bot")]),
+            policy: None,
         })
         .await?;
     let spawned_id = spawned.id.to_string();
@@ -483,7 +484,50 @@ async fn verify_bot_cli_and_bidirectional_events(
     assert_eq!(bot_latest.events.len(), 2);
     assert!(bot_latest.has_more);
     let oldest_latest_id = bot_latest.events[0].id.to_string();
+    verify_bot_cli_patch_and_close(
+        target,
+        cli_dir_str,
+        &spawned.id,
+        &bot_timeline,
+        &oldest_latest_id,
+    )
+    .await
+}
+
+async fn verify_bot_cli_patch_and_close(
+    target: &ConnectionTarget,
+    cli_dir_str: &str,
+    bot_id: &proto::BotId,
+    bot_timeline: &str,
+    oldest_latest_id: &str,
+) -> TestResult {
+    let spawned_id = bot_id.to_string();
     for argv in [
+        vec![
+            "om",
+            "--cli-dir",
+            cli_dir_str,
+            "bot",
+            "patch",
+            &spawned_id,
+            "--name",
+            "cli-coder-v2",
+            "--role",
+            "Updated CLI bot",
+            "--group",
+            "node_cloud_ws",
+            "--in-roster",
+            "false",
+        ],
+        vec![
+            "om",
+            "--cli-dir",
+            cli_dir_str,
+            "bot",
+            "list",
+            "--in-roster",
+            "false",
+        ],
         vec![
             "om",
             "--cli-dir",
@@ -500,9 +544,9 @@ async fn verify_bot_cli_and_bidirectional_events(
             cli_dir_str,
             "events",
             "--timeline",
-            &bot_timeline,
+            bot_timeline,
             "--before",
-            &oldest_latest_id,
+            oldest_latest_id,
             "--limit",
             "2",
         ],
@@ -510,6 +554,21 @@ async fn verify_bot_cli_and_bidirectional_events(
     ] {
         dispatch(Cli::try_parse_from(argv)?).await?;
     }
+    let final_bot = target
+        .client
+        .bots()
+        .get(bot_id)
+        .await?
+        .ok_or("expected patched bot")?;
+    assert_eq!(final_bot.name, "cli-coder-v2");
+    assert_eq!(final_bot.role, "Updated CLI bot");
+    assert!(!final_bot.policy.in_roster);
+    assert!(
+        final_bot
+            .policy
+            .capability_layers
+            .contains_key(sdk::MOUNT_POLICY_LAYER)
+    );
     Ok(())
 }
 

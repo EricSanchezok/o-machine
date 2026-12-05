@@ -10,7 +10,7 @@ use crate::capability::{CapabilitySpec, GroupClaim};
 use crate::event::{Event, Part, Priority, Source};
 use crate::id::{BotId, SourceId};
 use crate::oracle::ModelSpec;
-use crate::store::BotSummary;
+use crate::store::{BotPolicy, BotSummary};
 use crate::telemetry::MetricsSnapshot;
 use crate::{Map, Value};
 
@@ -127,6 +127,9 @@ pub struct BotSpawnRequest {
     /// Optional initial multimodal task parts delivered immediately upon creation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parts: Option<Vec<Part>>,
+    /// Optional isolation and capability-scoping policy (defaults to unrestricted internal Bot).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<BotPolicy>,
 }
 
 /// Request payload for Control Plane `"bot.talk"`.

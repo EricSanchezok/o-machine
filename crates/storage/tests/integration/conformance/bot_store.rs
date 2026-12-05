@@ -4,19 +4,25 @@
 
 //! Backend-agnostic conformance suite for [`BotStore`].
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use kernel::KernelError;
-use kernel::store::{BotAnchor, BotQuery, BotRecord, BotStatus, BotStore};
+use kernel::store::{
+    BotAnchor, BotPatch, BotPolicy, BotPolicyPatch, BotQuery, BotRecord, BotStatus, BotStore,
+};
 use kernel::telemetry::{Usage, UsageSummary};
 use proto::BotId;
+use proto::capability::{CapabilityRule, CapabilitySelector, MOUNT_POLICY_LAYER};
 use proto::event::Part;
+use proto::identity::FieldPatch;
 use tokio::task::JoinSet;
 
 use crate::TestResult;
 
 pub(crate) async fn run(store: Arc<dyn BotStore>) -> TestResult {
     verify_lifecycle_and_monotonic_mutations(&store).await?;
+    verify_patch_and_roster_policy(&store).await?;
     verify_roster_and_keyset_pagination(&store).await?;
     verify_concurrent_usage_accumulation(&store).await?;
     Ok(())
@@ -34,6 +40,7 @@ fn sample_bot(
         name: name.to_owned(),
         role: role.to_owned(),
         instructions: Some("Be concise.".to_owned()),
+        policy: BotPolicy::default(),
         status,
         status_note: None,
         compacted_through_id: 0,
@@ -131,6 +138,116 @@ async fn verify_lifecycle_and_monotonic_mutations(store: &Arc<dyn BotStore>) -> 
             .await,
         Err(KernelError::BotClosed(_))
     ));
+    assert!(matches!(
+        store
+            .patch(
+                &rec.id,
+                &BotPatch {
+                    name: Some("revived".to_owned()),
+                    ..BotPatch::default()
+                },
+                430,
+            )
+            .await,
+        Err(KernelError::BotClosed(_))
+    ));
+    Ok(())
+}
+
+async fn verify_patch_and_roster_policy(store: &Arc<dyn BotStore>) -> TestResult {
+    let mut rec = sample_bot("b_scoped", "ext-bob", "Peer avatar", BotStatus::Idle, 450)?;
+    rec.policy.in_roster = false;
+    rec.policy.inherit_static_slots = false;
+    rec.policy.inherit_before_infer_hooks = false;
+    rec.policy.capability_layers.insert(
+        "privacy".to_owned(),
+        CapabilityRule::AllowOnly {
+            allow: vec![CapabilitySelector::Tool(
+                "ext_mcp_cal__free_slots".to_owned(),
+            )],
+            deny: Vec::new(),
+        },
+    );
+    store.create(&rec).await?;
+
+    // Non-roster bot must NOT appear in `list_roster`, but MUST appear in unfiltered `query`
+    // and `query(in_roster = Some(false))`.
+    let roster_before = store.list_roster(64).await?;
+    assert!(roster_before.iter().all(|b| b.id != rec.id));
+    let non_roster_page = store
+        .query(&BotQuery {
+            in_roster: Some(false),
+            limit: 10,
+            ..BotQuery::default()
+        })
+        .await?;
+    assert_eq!(non_roster_page.items.len(), 1);
+    assert_eq!(non_roster_page.items[0].id, rec.id);
+
+    // Patch name/role/instructions and add a sibling `mount` layer without disturbing `privacy`.
+    let mut layers = BTreeMap::new();
+    layers.insert(
+        MOUNT_POLICY_LAYER.to_owned(),
+        Some(CapabilityRule::allow_groups_with_kernel(["ext_mcp_cal"])),
+    );
+    let patched = store
+        .patch(
+            &rec.id,
+            &BotPatch {
+                name: Some("ext-bob-v2".to_owned()),
+                role: Some("Peer scheduler".to_owned()),
+                instructions: FieldPatch::Clear,
+                policy: Some(BotPolicyPatch {
+                    capability_layers: layers,
+                    in_roster: Some(true),
+                    ..BotPolicyPatch::default()
+                }),
+            },
+            460,
+        )
+        .await?;
+    assert_eq!(patched.name, "ext-bob-v2");
+    assert_eq!(patched.role, "Peer scheduler");
+    assert_eq!(patched.instructions, None);
+    assert!(patched.policy.in_roster);
+    assert!(!patched.policy.inherit_static_slots);
+    assert!(!patched.policy.inherit_before_infer_hooks);
+    assert!(patched.policy.capability_layers.contains_key("privacy"));
+    assert!(
+        patched
+            .policy
+            .capability_layers
+            .contains_key(MOUNT_POLICY_LAYER)
+    );
+    assert_eq!(patched.updated_at, 460);
+
+    // Now visible in roster after patching `in_roster = true`; remove `mount` layer and restore `in_roster = false`.
+    let roster_mid = store.list_roster(64).await?;
+    assert!(roster_mid.iter().any(|b| b.id == rec.id));
+    let mut rm_layers = BTreeMap::new();
+    rm_layers.insert(MOUNT_POLICY_LAYER.to_owned(), None);
+    let cleaned = store
+        .patch(
+            &rec.id,
+            &BotPatch {
+                policy: Some(BotPolicyPatch {
+                    capability_layers: rm_layers,
+                    in_roster: Some(false),
+                    ..BotPolicyPatch::default()
+                }),
+                ..BotPatch::default()
+            },
+            470,
+        )
+        .await?;
+    assert!(
+        !cleaned
+            .policy
+            .capability_layers
+            .contains_key(MOUNT_POLICY_LAYER)
+    );
+    assert!(cleaned.policy.capability_layers.contains_key("privacy"));
+    assert!(!cleaned.policy.in_roster);
     Ok(())
 }
 
@@ -207,7 +324,9 @@ async fn verify_roster_and_keyset_pagination(store: &Arc<dyn BotStore>) -> TestR
     }
     assert_eq!(
         collected,
-        vec!["b_06", "b_02", "b_05", "b_04", "b_03", "b_01", "bot_life"]
+        vec![
+            "b_06", "b_02", "b_05", "b_04", "b_03", "b_01", "b_scoped", "bot_life"
+        ]
     );
     Ok(())
 }

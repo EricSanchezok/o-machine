@@ -132,11 +132,28 @@ pub fn render_bots_table_string(bots: &[BotSummary], mode: ColorMode) -> String 
 /// Prints a detailed specialist Bot record and optional trailing events.
 pub fn print_bot_inspect(bot: &BotRecord, events: &[Event]) {
     let mode = detect_color_mode();
+    let layers_summary = if bot.policy.capability_layers.is_empty() {
+        "unrestricted (all Bot capabilities)".to_owned()
+    } else {
+        bot.policy
+            .capability_layers
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let policy_summary = format!(
+        "layers=[{layers_summary}] · static_slots={} · before_infer={} · in_roster={}",
+        bot.policy.inherit_static_slots,
+        bot.policy.inherit_before_infer_hooks,
+        bot.policy.in_roster
+    );
     let rows = vec![
         ("Bot ID", bot.id.to_string()),
         ("Name", bot.name.clone()),
         ("Status", format_bot_status(bot.status).to_owned()),
         ("Role", bot.role.clone()),
+        ("Policy", policy_summary),
         (
             "Status Note",
             bot.status_note

@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use proto::Actor;
 use proto::capability::CapabilityCall;
 use proto::event::{Event, EventKind, Part, Priority, Source};
+use proto::identity::FieldPatch;
 use proto::observe::ObserveEvent;
 use proto::wire::StreamFrame;
 use proto::{BotId, SourceId};
@@ -34,8 +35,8 @@ use crate::runtime::{
     format_source_header, prepend_attribution, run_turn, validate_non_empty_parts,
 };
 use crate::store::{
-    BlobStore, BotAnchor, BotPage, BotQuery, BotRecord, BotStatus, BotStore, BotSummary,
-    EventStore, NewEvent,
+    BlobStore, BotAnchor, BotPage, BotPatch, BotPolicy, BotQuery, BotRecord, BotStatus, BotStore,
+    BotSummary, EventStore, NewEvent,
 };
 use crate::telemetry::{RuntimeMetrics, Telemetry, TelemetryEntry, Usage, UsageSummary};
 
@@ -228,8 +229,8 @@ impl BotPool {
         self.bots.query(query).await
     }
 
-    /// Creates a new specialist `Bot` in `BotStore` and optionally delivers `initial_parts`
-    /// attributed to `sender`.
+    /// Creates a new specialist `Bot` in `BotStore` with optional [`BotPolicy`] and optionally
+    /// delivers `initial_parts` attributed to `sender`.
     pub async fn spawn(
         self: &Arc<Self>,
         sender: &BotSender,
@@ -237,6 +238,7 @@ impl BotPool {
         role: String,
         instructions: Option<String>,
         initial_parts: Option<Vec<Part>>,
+        policy: Option<BotPolicy>,
     ) -> Result<BotRecord> {
         if self.shutdown.is_cancelled() {
             return Err(KernelError::ShuttingDown);
@@ -251,6 +253,10 @@ impl BotPool {
         if let Some(parts) = initial_parts.as_deref() {
             validate_non_empty_parts(parts)?;
         }
+        let policy = match policy {
+            Some(raw) => raw.normalize().map_err(KernelError::InvalidArgument)?,
+            None => BotPolicy::default(),
+        };
 
         let now = self.clock.now_ms();
         let seq = self.next_id_seq.fetch_add(1, Ordering::Relaxed);
@@ -264,6 +270,7 @@ impl BotPool {
             name,
             role,
             instructions: clean_inst,
+            policy,
             status: BotStatus::Idle,
             status_note: None,
             compacted_through_id: 0,
@@ -275,7 +282,12 @@ impl BotPool {
         };
         self.bots.create(&record).await?;
         self.refresh_roster().await?;
-        tracing::info!(bot_id = %id, name = %record.name, "bot spawned");
+        tracing::info!(
+            bot_id = %id,
+            name = %record.name,
+            in_roster = record.policy.in_roster,
+            "bot spawned"
+        );
 
         if let Some(parts) = initial_parts {
             self.talk(sender, &id, parts, Priority::Normal).await?;
@@ -286,6 +298,77 @@ impl BotPool {
                 .ok_or(KernelError::BotNotFound(id));
         }
         Ok(record)
+    }
+
+    /// Partially updates a non-`Closed` Bot's profile (`name`, `role`, `instructions`) and/or
+    /// [`BotPolicy`] (persists and refreshes the live roster immediately; changes to prompt/policy
+    /// apply cleanly on the Bot's next run).
+    pub async fn patch(&self, bot_id: &BotId, patch: BotPatch) -> Result<BotRecord> {
+        if self.shutdown.is_cancelled() {
+            return Err(KernelError::ShuttingDown);
+        }
+        if patch.is_empty() {
+            return Err(KernelError::InvalidArgument(
+                "bot patch must specify at least one field to update".to_owned(),
+            ));
+        }
+        let name = match patch.name {
+            Some(raw) => {
+                let trimmed = raw.trim().to_owned();
+                if trimmed.is_empty() {
+                    return Err(KernelError::InvalidArgument(
+                        "bot 'name' must not be empty".to_owned(),
+                    ));
+                }
+                Some(trimmed)
+            }
+            None => None,
+        };
+        let role = match patch.role {
+            Some(raw) => {
+                let trimmed = raw.trim().to_owned();
+                if trimmed.is_empty() {
+                    return Err(KernelError::InvalidArgument(
+                        "bot 'role' must not be empty".to_owned(),
+                    ));
+                }
+                Some(trimmed)
+            }
+            None => None,
+        };
+        let instructions = match patch.instructions {
+            FieldPatch::Unchanged => FieldPatch::Unchanged,
+            FieldPatch::Clear => FieldPatch::Clear,
+            FieldPatch::Set(raw) => {
+                let trimmed = raw.trim().to_owned();
+                if trimmed.is_empty() {
+                    FieldPatch::Clear
+                } else {
+                    FieldPatch::Set(trimmed)
+                }
+            }
+        };
+        let policy = patch
+            .policy
+            .map(|pp| pp.normalize().map_err(KernelError::InvalidArgument))
+            .transpose()?;
+
+        let normalized = BotPatch {
+            name,
+            role,
+            instructions,
+            policy,
+        };
+        let now = self.clock.now_ms();
+        let updated = self.bots.patch(bot_id, &normalized, now).await?;
+        self.refresh_roster().await?;
+        tracing::info!(
+            bot_id = %bot_id,
+            name = %updated.name,
+            in_roster = updated.policy.in_roster,
+            "bot patched"
+        );
+        Ok(updated)
     }
 
     /// Delivers multimodal `talk` `parts` (`0ms` non-blocking) attributed to `sender` to `bot_id`,
@@ -519,6 +602,7 @@ impl BotPool {
                 .bots
                 .query(&BotQuery {
                     status: Some(BotStatus::Running),
+                    in_roster: None,
                     keyword: None,
                     cursor,
                     limit: 512,
@@ -741,7 +825,9 @@ impl BotPool {
 
         let initial_events = host.persist_envelopes(initial_envelopes).await?;
         let turn_start_id = initial_events.first().map_or(u64::MAX, |e| e.id);
-        let group_instructions = self.capabilities.bot_group_instructions();
+        let group_instructions = self
+            .capabilities
+            .bot_group_instructions_for(&host.record.policy);
 
         let mut ctx = build_bot_context(BotContextBuild {
             record: &host.record,
@@ -762,10 +848,12 @@ impl BotPool {
         })
         .await?;
 
-        let bot_specs = self.capabilities.bot_capabilities();
+        let bot_specs = self.capabilities.bot_capabilities_for(&host.record.policy);
+        let bot_policy = host.record.policy.clone();
         let deps = TurnDeps {
             model: bot_model,
             capability_specs: &bot_specs,
+            bot_policy: Some(&bot_policy),
             budget: cfg.bot_default_budget.clone(),
             capability_idle_timeout: cfg.capability_idle_timeout,
             stuck_warn_threshold: cfg.stuck_warn_threshold,
@@ -1049,12 +1137,16 @@ impl BotPool {
             Ok(()) => {
                 self.publish_bot_status(record, BotStatus::Failed, note.as_deref());
                 self.metrics.inc_failed_bot_runs();
-                self.notify_foreground_failure(&record.id, &record.name, &msg);
+                if record.policy.in_roster {
+                    self.notify_foreground_failure(&record.id, &record.name, &msg);
+                }
             }
             Err(store_err) => {
                 tracing::warn!(bot_id = %record.id, error = %store_err, "failed to persist failed bot status");
                 self.metrics.inc_failed_bot_runs();
-                self.notify_foreground_failure(&record.id, &record.name, &msg);
+                if record.policy.in_roster {
+                    self.notify_foreground_failure(&record.id, &record.name, &msg);
+                }
             }
         }
         self.publish_bot_stream(record, turn_id, || StreamFrame::Error {

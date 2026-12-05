@@ -15,6 +15,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use proto::capability::{CapabilityCall, CapabilitySpec};
 use proto::event::{AssistantTurn, Event, EventKind, Part, Source};
+use proto::store::BotPolicy;
 use serde_json::json;
 
 use crate::cancel::CancelToken;
@@ -105,6 +106,7 @@ pub(crate) enum TurnOutcome {
 pub(crate) struct TurnDeps<'a> {
     pub(crate) model: &'a str,
     pub(crate) capability_specs: &'a [CapabilitySpec],
+    pub(crate) bot_policy: Option<&'a BotPolicy>,
     pub(crate) budget: RunBudget,
     pub(crate) capability_idle_timeout: Duration,
     pub(crate) stuck_warn_threshold: usize,
@@ -408,6 +410,7 @@ async fn run_and_commit_calls<H: TurnHost>(
             telemetry: deps.telemetry,
             clock: deps.clock,
             metrics: deps.metrics,
+            bot_policy: deps.bot_policy,
             idle_timeout: deps.capability_idle_timeout,
             max_inline_bytes: deps.max_inline_bytes,
         },

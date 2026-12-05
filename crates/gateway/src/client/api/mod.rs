@@ -29,12 +29,14 @@ pub use bots::BotsApi;
 pub use extensions::ExtensionsApi;
 pub use identity::{CreatedPairingTicket, IdentityApi, PairOptions, PairedClient, PairingApi};
 pub use inference::InferenceApi;
+pub use proto::capability::{CapabilityRule, CapabilitySelector, MOUNT_POLICY_LAYER};
 pub use proto::control::{
     BlobSweepReport, BotSpawnRequest, BotTalkRequest, CapabilitySnapshot, EventPage, StateEntry,
     StateScanPage, StatusSnapshot, TimelineSubmitReceipt, TimelineSubmitRequest,
 };
 pub use proto::oracle::{InferenceGenerateRequest, InferenceGenerateResult};
 pub use proto::pairing::CreatePairingRequest;
+pub use proto::store::{BotPatch, BotPolicy, BotPolicyPatch};
 pub use runtime::{ConfigApi, RuntimeApi};
 pub use secrets::SecretsApi;
 pub use slots::SlotsApi;

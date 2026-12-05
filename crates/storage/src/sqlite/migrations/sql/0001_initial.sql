@@ -28,6 +28,8 @@ CREATE TABLE bots (
     name                    TEXT    NOT NULL,
     role                    TEXT    NOT NULL,
     instructions            TEXT,
+    policy_json             TEXT    NOT NULL DEFAULT '{}',
+    in_roster               INTEGER NOT NULL DEFAULT 1,
     status                  TEXT    NOT NULL,
     status_note             TEXT,
     compacted_through_id    INTEGER NOT NULL DEFAULT 0,
@@ -50,7 +52,7 @@ CREATE INDEX idx_bots_updated_id
 
 CREATE INDEX idx_bots_active_status_updated
     ON bots (status, updated_at DESC, id DESC)
-    WHERE status != 'closed';
+    WHERE status != 'closed' AND in_roster = 1;
 
 CREATE TABLE state (
     key        TEXT PRIMARY KEY,

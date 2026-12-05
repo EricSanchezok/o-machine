@@ -10,7 +10,8 @@ use std::collections::BTreeSet;
 use async_trait::async_trait;
 use proto::event::{BlobData, Event, EventKind, EventStream, Part, Source};
 pub use proto::store::{
-    BlobMeta, BotAnchor, BotCursor, BotPage, BotQuery, BotRecord, BotStatus, BotSummary,
+    BlobMeta, BotAnchor, BotCursor, BotPage, BotPatch, BotPolicy, BotPolicyPatch, BotQuery,
+    BotRecord, BotStatus, BotSummary,
 };
 use proto::{BlobId, BotId, Bytes, SourceId, Value};
 use serde::Serialize;
@@ -179,7 +180,7 @@ pub trait BotStore: Send + Sync {
     async fn create(&self, record: &BotRecord) -> Result<()>;
 
     /// Transitions `BotRecord::status` and optionally updates `status_note` without touching
-    /// static profile fields, compaction state, anchor, or `total_usage`.
+    /// static profile fields, policy, compaction state, anchor, or `total_usage`.
     ///
     /// - `status_note == Some(note)` replaces `BotRecord::status_note`; `None` preserves the existing note.
     /// - Returns `Err(KernelError::BotNotFound)` if `id` does not exist.
@@ -192,6 +193,13 @@ pub trait BotStore: Send + Sync {
         status_note: Option<&str>,
         updated_at: i64,
     ) -> Result<()>;
+
+    /// Atomically updates mutable profile (`name`, `role`, `instructions`) and/or [`BotPolicy`]
+    /// fields without touching `status`, `status_note`, `anchor`, compaction state, or `total_usage`.
+    ///
+    /// - Returns `Err(KernelError::BotNotFound)` if `id` does not exist.
+    /// - Refuses to mutate an already-`Closed` Bot with `Err(KernelError::BotClosed)`.
+    async fn patch(&self, id: &BotId, patch: &BotPatch, updated_at: i64) -> Result<BotRecord>;
 
     /// Monotonically advances `BotRecord::anchor` when `anchor.event_id` is newer than or equal to
     /// the stored anchor, without touching `status` or static profile fields.
@@ -217,8 +225,8 @@ pub trait BotStore: Send + Sync {
     /// Returns `Err(KernelError::BotNotFound)` if `id` does not exist.
     async fn record_usage(&self, id: &BotId, usage: &Usage, updated_at: i64) -> Result<()>;
 
-    /// Lists up to `limit` non-`Closed` Bots ordered strictly with `Running` first, then
-    /// `(updated_at DESC, id DESC)` to populate Foreground's 64-slot live roster.
+    /// Lists up to `limit` non-`Closed` Bots with `policy.in_roster == true` ordered strictly with
+    /// `Running` first, then `(updated_at DESC, id DESC)` to populate Foreground's 64-slot live roster.
     async fn list_roster(&self, limit: usize) -> Result<Vec<BotSummary>>;
 
     /// Executes a filtered, keyword-searchable, keyset-paginated query ordered by `(updated_at DESC, id DESC)`.

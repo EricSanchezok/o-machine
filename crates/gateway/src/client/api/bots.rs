@@ -2,11 +2,11 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! `bot.{roster,get,query,spawn,talk,stop,close}` specialist Bot domain sub-client.
+//! `bot.{roster,get,query,spawn,patch,talk,stop,close}` specialist Bot domain sub-client.
 
 use proto::BotId;
 use proto::control::{BotSpawnRequest, BotTalkRequest};
-use proto::store::{BotPage, BotQuery, BotRecord, BotSummary};
+use proto::store::{BotPage, BotPatch, BotQuery, BotRecord, BotSummary};
 use serde_json::json;
 
 use super::{decode_field, decode_value};
@@ -48,6 +48,19 @@ impl BotsApi<'_> {
         })?;
         let payload = self.0.control_ok("bot.spawn", body).await?;
         decode_field("bot.spawn", payload, "bot")
+    }
+
+    /// Partially updates a non-`Closed` specialist Bot's profile and/or [`proto::store::BotPolicy`]
+    /// (`"bot.patch"`), returning its updated [`BotRecord`].
+    pub async fn patch(&self, bot_id: &BotId, patch: &BotPatch) -> Result<BotRecord> {
+        let mut body = serde_json::to_value(patch)
+            .map_err(|err| GatewayError::Codec(format!("serialize BotPatch failed: {err}")))?;
+        let obj = body.as_object_mut().ok_or_else(|| {
+            GatewayError::Codec("serialized BotPatch must be a JSON object".to_owned())
+        })?;
+        obj.insert("bot_id".to_owned(), json!(bot_id));
+        let payload = self.0.control_ok("bot.patch", body).await?;
+        decode_field("bot.patch", payload, "bot")
     }
 
     /// Delivers multimodal message parts (`0ms` non-blocking) to a specialist Bot (`"bot.talk"`).

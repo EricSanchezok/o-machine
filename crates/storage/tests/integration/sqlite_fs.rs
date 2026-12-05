@@ -119,6 +119,10 @@ async fn seed_durable_fixture(
             name: "ÜberBot".to_owned(),
             role: "Handles durable storage".to_owned(),
             instructions: None,
+            policy: kernel::store::BotPolicy {
+                inherit_static_slots: false,
+                ..kernel::store::BotPolicy::default()
+            },
             status: BotStatus::Idle,
             status_note: Some("ready".to_owned()),
             compacted_through_id: 0,
@@ -215,6 +219,13 @@ async fn sqlite_fs_persists_all_stores_across_close_reopen_and_hot_backup() -> T
         .await?;
     assert_eq!(unicode_hits.items.len(), 1);
     assert_eq!(unicode_hits.items[0].id, bot_id);
+    let reloaded_bot = bundle
+        .bots
+        .get(&bot_id)
+        .await?
+        .ok_or("missing reopened bot")?;
+    assert!(!reloaded_bot.policy.inherit_static_slots);
+    assert!(reloaded_bot.policy.in_roster);
 
     // JSON structural CAS ignores object key ordering (`{"b":2,"a":1}` == `{"a":1,"b":2}`).
     let reordered: serde_json::Value = serde_json::from_str(r#"{"b":2,"a":1}"#)?;
@@ -630,6 +641,7 @@ async fn sqlite_fs_hardening_wal_limit_atomic_backup_idempotent_close_and_teleme
         name: "idem".to_owned(),
         role: "tester".to_owned(),
         instructions: None,
+        policy: kernel::store::BotPolicy::default(),
         status: BotStatus::Idle,
         status_note: None,
         compacted_through_id: 0,

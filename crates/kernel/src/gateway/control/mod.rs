@@ -102,8 +102,8 @@ pub(super) async fn dispatch_control_op(
             inference::dispatch(gw, policy, token_revoked, cancel, &payload).await
         }
 
-        "bot.roster" | "bot.get" | "bot.query" | "bot.spawn" | "bot.talk" | "bot.stop"
-        | "bot.close" => bot::dispatch(gw, policy, op, payload).await,
+        "bot.roster" | "bot.get" | "bot.query" | "bot.spawn" | "bot.patch" | "bot.talk"
+        | "bot.stop" | "bot.close" => bot::dispatch(gw, policy, op, payload).await,
 
         "token.list"
         | "token.put"

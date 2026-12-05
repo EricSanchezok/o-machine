@@ -217,6 +217,7 @@ async fn bot_step_compaction_reinserts_latest_user_anchor_and_handles_expired_bl
             "Schema migrator".to_owned(),
             None,
             Some(vec![Part::text("Execute migration v2 end-to-end")]),
+            None,
         )
         .await?;
     h.wait_until_bots_idle().await;
@@ -355,6 +356,7 @@ async fn context_overflow_heals_via_same_model_emergency_compact_then_falls_back
             "Recovery worker".to_owned(),
             None,
             Some(vec![Part::text("Run emergency compact task")]),
+            None,
         )
         .await?;
     h.wait_until_bots_idle().await;
@@ -400,6 +402,7 @@ async fn context_overflow_heals_via_same_model_emergency_compact_then_falls_back
             "Fallback trim worker".to_owned(),
             None,
             Some(vec![Part::text("Run single-group trim task")]),
+            None,
         )
         .await?;
     h.wait_until_bots_idle().await;

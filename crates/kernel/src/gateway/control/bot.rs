@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! `bot.{roster,get,query,spawn,talk,stop,close}` Control Plane RPC handlers.
+//! `bot.{roster,get,query,spawn,patch,talk,stop,close}` Control Plane RPC handlers.
 
 use proto::Value;
 use proto::event::{Part, Priority, Source};
@@ -14,7 +14,7 @@ use crate::error::{KernelError, Result};
 use crate::gateway::Gateway;
 use crate::gateway::auth::TokenPolicy;
 use crate::gateway::data::RESERVED_SOURCE_LABEL_KEY;
-use crate::store::BotQuery;
+use crate::store::{BotPatch, BotPolicy, BotQuery};
 
 pub(super) async fn dispatch(
     gw: &Gateway,
@@ -31,6 +31,7 @@ pub(super) async fn dispatch(
         }
         "bot.query" => handle_query(gw, payload).await,
         "bot.spawn" => handle_spawn(gw, policy, &payload).await,
+        "bot.patch" => handle_patch(gw, payload).await,
         "bot.talk" => handle_talk(gw, policy, &payload).await,
         "bot.stop" => {
             let id = BotPool::parse_bot_id(required_str(&payload, "bot_id")?)?;
@@ -75,11 +76,26 @@ async fn handle_spawn(gw: &Gateway, policy: &TokenPolicy, payload: &Value) -> Re
                 .map_err(|e| KernelError::InvalidArgument(format!("invalid 'parts': {e}")))?,
         ),
     };
+    let bot_policy = match payload.get("policy") {
+        Some(Value::Null) | None => None,
+        Some(v) => Some(
+            serde_json::from_value::<BotPolicy>(v.clone())
+                .map_err(|e| KernelError::InvalidArgument(format!("invalid 'policy': {e}")))?,
+        ),
+    };
     let sender = BotSender::Source(control_source_from_policy(policy));
     let bot = gw
         .bots
-        .spawn(&sender, name, role, instructions, initial_parts)
+        .spawn(&sender, name, role, instructions, initial_parts, bot_policy)
         .await?;
+    Ok(json!({ "bot": bot }))
+}
+
+async fn handle_patch(gw: &Gateway, payload: Value) -> Result<Value> {
+    let bot_id = BotPool::parse_bot_id(required_str(&payload, "bot_id")?)?;
+    let patch: BotPatch = serde_json::from_value(payload)
+        .map_err(|e| KernelError::InvalidArgument(format!("invalid bot.patch payload: {e}")))?;
+    let bot = gw.bots.patch(&bot_id, patch).await?;
     Ok(json!({ "bot": bot }))
 }
 

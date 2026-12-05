@@ -249,6 +249,7 @@ impl ForegroundDriver {
         let deps = TurnDeps {
             model: &cfg.default_model,
             capability_specs: &foreground_specs,
+            bot_policy: None,
             budget: RunBudget::default(),
             capability_idle_timeout: cfg.capability_idle_timeout,
             stuck_warn_threshold: cfg.stuck_warn_threshold,

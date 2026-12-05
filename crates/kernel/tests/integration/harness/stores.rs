@@ -391,6 +391,27 @@ impl BotStore for TestBotStore {
         Ok(())
     }
 
+    async fn patch(
+        &self,
+        id: &BotId,
+        patch: &kernel::store::BotPatch,
+        updated_at: i64,
+    ) -> kernel::Result<BotRecord> {
+        let mut map = self
+            .records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rec = map
+            .get_mut(id)
+            .ok_or_else(|| KernelError::BotNotFound(id.clone()))?;
+        if rec.status.is_closed() {
+            return Err(KernelError::BotClosed(id.clone()));
+        }
+        rec.apply_patch(patch, updated_at)
+            .map_err(KernelError::InvalidArgument)?;
+        Ok(rec.clone())
+    }
+
     async fn update_anchor(
         &self,
         id: &BotId,
@@ -458,7 +479,7 @@ impl BotStore for TestBotStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut items: Vec<BotSummary> = map
             .values()
-            .filter(|r| !r.status.is_closed())
+            .filter(|r| !r.status.is_closed() && r.policy.in_roster)
             .map(BotSummary::from)
             .collect();
         items.sort_by_key(|s| {
@@ -481,6 +502,11 @@ impl BotStore for TestBotStore {
         let mut matched: Vec<BotSummary> = map
             .values()
             .filter(|r| query.status.is_none_or(|st| r.status == st))
+            .filter(|r| {
+                query
+                    .in_roster
+                    .is_none_or(|want| r.policy.in_roster == want)
+            })
             .filter(|r| {
                 needle
                     .as_deref()

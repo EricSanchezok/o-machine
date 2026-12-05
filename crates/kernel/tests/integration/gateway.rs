@@ -1279,3 +1279,101 @@ async fn ctl_spawn_bot(
         .ok_or("missing spawned bot id")?;
     Ok(BotId::new(raw_id)?)
 }
+
+#[tokio::test]
+async fn bot_patch_enforces_bot_control_scope_and_persists_policy_layers() -> TestResult {
+    let h = TestHarness::new();
+    let op_tok = "tok_op_patch";
+    let read_only_ext_tok = "tok_ext_ro_patch";
+    let bot_ctl_ext_tok = "tok_ext_ctl_patch";
+
+    h.kernel
+        .gateway()
+        .set_memory_token(op_tok, TokenPolicy::full(SourceId::new("cli:op-patch")?))?;
+    let mut ro_perms = ExtensionPermissions::minimal(ExtensionId::new("reader")?);
+    ro_perms.syscalls.insert(SyscallScope::TimelineRead);
+    h.kernel
+        .gateway()
+        .set_memory_token(read_only_ext_tok, TokenPolicy::extension(ro_perms))?;
+
+    let mut ctl_perms = ExtensionPermissions::minimal(ExtensionId::new("avatar")?);
+    ctl_perms.syscalls.insert(SyscallScope::TimelineRead);
+    ctl_perms.syscalls.insert(SyscallScope::BotControl);
+    h.kernel
+        .gateway()
+        .set_memory_token(bot_ctl_ext_tok, TokenPolicy::extension(ctl_perms))?;
+
+    let spawn_resp = ctl(
+        &h,
+        bot_ctl_ext_tok,
+        "bot.spawn",
+        json!({
+            "name": "avatar-bob",
+            "role": "External peer session",
+            "instructions": "Initial instructions",
+            "policy": {
+                "inherit_static_slots": false,
+                "inherit_before_infer_hooks": false,
+                "in_roster": false
+            }
+        }),
+    )
+    .await;
+    assert!(spawn_resp.ok, "bot.spawn failed: {}", spawn_resp.payload);
+    let bot_id = spawn_resp.payload["bot"]["id"]
+        .as_str()
+        .ok_or("missing bot id")?
+        .to_owned();
+    assert_eq!(
+        spawn_resp.payload["bot"]["policy"]["in_roster"],
+        json!(false)
+    );
+
+    // Extension lacking `SyscallScope::BotControl` is rejected on `bot.patch`.
+    let denied = ctl(
+        &h,
+        read_only_ext_tok,
+        "bot.patch",
+        json!({ "bot_id": bot_id, "name": "unauthorized" }),
+    )
+    .await;
+    assert!(!denied.ok);
+    assert_eq!(denied.payload["code"], json!("unauthorized"));
+
+    // Authorized extension patches name, clears instructions (`null`), and installs `privacy` layer.
+    let patched = ctl(
+        &h,
+        bot_ctl_ext_tok,
+        "bot.patch",
+        json!({
+            "bot_id": bot_id,
+            "name": "avatar-bob-v2",
+            "instructions": null,
+            "policy": {
+                "capability_layers": {
+                    "privacy": {
+                        "mode": "allow_only",
+                        "allow": [{ "kind": "tool", "value": "ext_mcp_cal__free_slots" }]
+                    }
+                }
+            }
+        }),
+    )
+    .await;
+    assert!(patched.ok, "bot.patch failed: {}", patched.payload);
+    assert_eq!(patched.payload["bot"]["name"], json!("avatar-bob-v2"));
+    assert!(patched.payload["bot"].get("instructions").is_none());
+    assert!(patched.payload["bot"]["policy"]["capability_layers"]["privacy"].is_object());
+
+    // Operator query with `in_roster: false` finds it while `bot.roster` omits it.
+    let roster = ctl(&h, op_tok, "bot.roster", json!({})).await;
+    assert!(roster.ok);
+    assert_eq!(roster.payload["bots"].as_array().map(Vec::len), Some(0));
+    let query_non_roster = ctl(&h, op_tok, "bot.query", json!({ "in_roster": false })).await;
+    assert!(query_non_roster.ok);
+    assert_eq!(
+        query_non_roster.payload["items"].as_array().map(Vec::len),
+        Some(1)
+    );
+    Ok(())
+}

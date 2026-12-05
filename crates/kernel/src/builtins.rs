@@ -3,15 +3,20 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Kernel built-in orchestration and communication capabilities:
-//! - `Foreground`-exclusive: `spawn`, `stop`, `close`, `send`
+//! - `Foreground`-exclusive: `spawn`, `patch_bot`, `stop`, `close`, `send`
 //! - `Both` (Foreground + Bots): `talk`, `query_bots` (paired with `read_blob` from `capability/`).
 
+use std::collections::BTreeMap;
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
-use proto::capability::{CapabilityExposure, CapabilitySpec, InterruptPolicy};
+use proto::capability::{
+    CapabilityExposure, CapabilityRule, CapabilitySpec, InterruptPolicy, KERNEL_GROUP_NAME,
+    MOUNT_POLICY_LAYER, is_valid_group_name,
+};
 use proto::event::{AssistantTurn, EventKind, Part, Priority, Source};
+use proto::identity::FieldPatch;
 use proto::{SourceId, Value};
 use serde_json::json;
 
@@ -20,9 +25,12 @@ use crate::capability::{Caller, Capability, InvokeContext, ReadBlobCapability};
 use crate::error::{KernelError, Result};
 use crate::gateway::Gateway;
 use crate::runtime::{Envelope, PriorityInbox, prepend_attribution, validate_non_empty_parts};
-use crate::store::{BotCursor, BotQuery, BotStatus, EventStore, NewEvent, pin_event_blobs};
+use crate::store::{
+    BotCursor, BotPatch, BotPolicy, BotPolicyPatch, BotQuery, BotStatus, EventStore, NewEvent,
+    pin_event_blobs,
+};
 
-/// Assembles all 7 `"kernel"` built-in `(CapabilityExposure, Arc<dyn Capability>)` pairs.
+/// Assembles all 8 `"kernel"` built-in `(CapabilityExposure, Arc<dyn Capability>)` pairs.
 ///
 /// Built-ins hold [`Weak`] references back to [`BotPool`] and [`Gateway`] so `CapabilityRegistry`
 /// never forms strong `Arc` reference cycles with the kernel subsystems that own it.
@@ -37,6 +45,10 @@ pub(crate) fn build_kernel_builtins(
         (
             CapabilityExposure::Foreground,
             Arc::new(SpawnCapability::new(Arc::downgrade(bots))),
+        ),
+        (
+            CapabilityExposure::Foreground,
+            Arc::new(PatchBotCapability::new(Arc::downgrade(bots))),
         ),
         (
             CapabilityExposure::Foreground,
@@ -91,7 +103,7 @@ impl SpawnCapability {
         Self {
             spec: CapabilitySpec {
                 name: Self::NAME.to_owned(),
-                description: "Create a persistent specialist Bot with role and optional instructions/initial multimodal parts".to_owned(),
+                description: "Create a persistent specialist Bot with role and optional instructions, mounted capability groups, or initial multimodal parts".to_owned(),
                 params_schema: json!({
                     "type": "object",
                     "required": ["name", "role"],
@@ -99,6 +111,11 @@ impl SpawnCapability {
                         "name": { "type": "string", "description": "Short handle (e.g. 'mc-companion')" },
                         "role": { "type": "string", "description": "One-sentence responsibility summary" },
                         "instructions": { "type": "string", "description": "Detailed behavioral/domain system prompt" },
+                        "groups": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Optional Zone 0B capability group names to mount in the 'mount' policy layer (kernel built-ins talk/query_bots/read_blob are included automatically; omit to inherit all Bot capabilities)"
+                        },
                         "parts": multimodal_parts_schema("Optional initial multimodal task parts delivered immediately")
                     }
                 }),
@@ -124,17 +141,150 @@ impl Capability for SpawnCapability {
             .and_then(Value::as_str)
             .map(str::to_owned);
         let initial_parts = parse_optional_parts(&args)?;
+        let policy = parse_optional_mount_groups(&args)?.map(|groups| {
+            let mut capability_layers = BTreeMap::new();
+            capability_layers.insert(
+                MOUNT_POLICY_LAYER.to_owned(),
+                CapabilityRule::allow_groups_with_kernel(groups),
+            );
+            BotPolicy {
+                capability_layers,
+                ..BotPolicy::default()
+            }
+        });
 
         let bots = upgrade_bots(&self.bots)?;
         let sender = BotSender::Agent(ctx.caller);
         let record = bots
-            .spawn(&sender, name, role, instructions, initial_parts)
+            .spawn(&sender, name, role, instructions, initial_parts, policy)
             .await?;
         Ok(vec![Part::text(
             json!({
                 "bot_id": record.id,
                 "name": record.name,
+                "role": record.role,
                 "status": record.status,
+                "policy": record.policy,
+            })
+            .to_string(),
+        )])
+    }
+}
+
+struct PatchBotCapability {
+    spec: CapabilitySpec,
+    bots: Weak<BotPool>,
+}
+
+impl PatchBotCapability {
+    const NAME: &'static str = "patch_bot";
+
+    fn new(bots: Weak<BotPool>) -> Self {
+        Self {
+            spec: CapabilitySpec {
+                name: Self::NAME.to_owned(),
+                description: "Partially update an existing Bot's name, role, instructions, or mounted capability groups (changes persist immediately and apply on its next run)".to_owned(),
+                params_schema: json!({
+                    "type": "object",
+                    "required": ["bot_id"],
+                    "properties": {
+                        "bot_id": { "type": "string", "description": "Target persistent BotId" },
+                        "name": { "type": "string", "description": "Replacement short handle" },
+                        "role": { "type": "string", "description": "Replacement one-sentence responsibility summary" },
+                        "instructions": {
+                            "type": ["string", "null"],
+                            "description": "Replacement domain system prompt, or null to clear"
+                        },
+                        "groups": {
+                            "type": ["array", "null"],
+                            "items": { "type": "string" },
+                            "description": "Replacement Zone 0B capability group names for the 'mount' policy layer (includes kernel built-ins automatically), or null to clear the 'mount' layer"
+                        }
+                    }
+                }),
+                locks: Vec::new(),
+                interrupt_policy: InterruptPolicy::Cancel,
+            },
+            bots,
+        }
+    }
+}
+
+#[async_trait]
+impl Capability for PatchBotCapability {
+    fn spec(&self) -> &CapabilitySpec {
+        &self.spec
+    }
+
+    async fn invoke(&self, args: Value, _ctx: InvokeContext) -> Result<Vec<Part>> {
+        let bot_id = BotPool::parse_bot_id(required_str(&args, "bot_id")?)?;
+        let name = match args.get("name") {
+            None => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(_) => {
+                return Err(KernelError::InvalidArgument(
+                    "invalid 'name': expected non-empty string".to_owned(),
+                ));
+            }
+        };
+        let role = match args.get("role") {
+            None => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(_) => {
+                return Err(KernelError::InvalidArgument(
+                    "invalid 'role': expected non-empty string".to_owned(),
+                ));
+            }
+        };
+        let instructions = match args.get("instructions") {
+            None => FieldPatch::Unchanged,
+            Some(Value::Null) => FieldPatch::Clear,
+            Some(Value::String(s)) => FieldPatch::Set(s.clone()),
+            Some(_) => {
+                return Err(KernelError::InvalidArgument(
+                    "invalid 'instructions': expected string or null".to_owned(),
+                ));
+            }
+        };
+        let policy = match args.get("groups") {
+            None => None,
+            Some(Value::Null) => {
+                let mut capability_layers = BTreeMap::new();
+                capability_layers.insert(MOUNT_POLICY_LAYER.to_owned(), None);
+                Some(BotPolicyPatch {
+                    capability_layers,
+                    ..BotPolicyPatch::default()
+                })
+            }
+            Some(val) => {
+                let groups = parse_group_name_list(val)?;
+                let mut capability_layers = BTreeMap::new();
+                capability_layers.insert(
+                    MOUNT_POLICY_LAYER.to_owned(),
+                    Some(CapabilityRule::allow_groups_with_kernel(groups)),
+                );
+                Some(BotPolicyPatch {
+                    capability_layers,
+                    ..BotPolicyPatch::default()
+                })
+            }
+        };
+
+        let patch = BotPatch {
+            name,
+            role,
+            instructions,
+            policy,
+        };
+        let updated = upgrade_bots(&self.bots)?.patch(&bot_id, patch).await?;
+        Ok(vec![Part::text(
+            json!({
+                "bot_id": updated.id,
+                "name": updated.name,
+                "role": updated.role,
+                "instructions": updated.instructions,
+                "status": updated.status,
+                "policy": updated.policy,
             })
             .to_string(),
         )])
@@ -498,6 +648,7 @@ impl Capability for QueryBotsCapability {
         let page = bots
             .query(&BotQuery {
                 status,
+                in_roster: None,
                 keyword,
                 cursor,
                 limit,
@@ -569,6 +720,32 @@ fn parse_optional_parts(args: &Value) -> Result<Option<Vec<Part>>> {
             Ok(Some(parts))
         }
     }
+}
+
+fn parse_optional_mount_groups(args: &Value) -> Result<Option<Vec<String>>> {
+    match args.get("groups") {
+        Some(Value::Null) | None => Ok(None),
+        Some(val) => parse_group_name_list(val).map(Some),
+    }
+}
+
+fn parse_group_name_list(val: &Value) -> Result<Vec<String>> {
+    let raw: Vec<String> = serde_json::from_value(val.clone()).map_err(|e| {
+        KernelError::InvalidArgument(format!("invalid 'groups': expected string array ({e})"))
+    })?;
+    let mut out = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let trimmed = entry.trim();
+        if trimmed != KERNEL_GROUP_NAME && !is_valid_group_name(trimmed) {
+            return Err(KernelError::InvalidArgument(format!(
+                "invalid capability group name '{entry}' in 'groups'"
+            )));
+        }
+        if !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    Ok(out)
 }
 
 fn required_str<'a>(args: &'a Value, field: &str) -> Result<&'a str> {

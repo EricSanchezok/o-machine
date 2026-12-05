@@ -765,6 +765,7 @@ async fn extension_plane_e2e_multi_mount_blob_pipeline_bot_ownership_and_close_r
             "Process CSV and start background server A".to_owned(),
             None,
             Some(vec![Part::text("Run the workspace pipeline now.")]),
+            None,
         )
         .await?;
     let events_a = h.wait_bot_idle(&bot_a.id).await?;
@@ -810,6 +811,7 @@ async fn verify_bot_close_reaping(h: &SidecarE2eHarness, primary_bot_id: &BotId)
             "Start background server B".to_owned(),
             None,
             Some(vec![Part::text("Start server B.")]),
+            None,
         )
         .await?;
     let _ = h.wait_bot_idle(&secondary_bot.id).await?;

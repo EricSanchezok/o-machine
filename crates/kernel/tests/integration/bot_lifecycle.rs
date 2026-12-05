@@ -158,6 +158,7 @@ async fn spawn_idle_bot(
             role.to_owned(),
             None,
             None,
+            None,
         )
         .await?)
 }
@@ -282,6 +283,7 @@ async fn roster_prioritizes_running_soft_closes_archived_bots_and_recovers_crash
             "Archive helper".to_owned(),
             None,
             None,
+            None,
         )
         .await?;
     h.clock.advance_ms(1_000);
@@ -295,6 +297,7 @@ async fn roster_prioritizes_running_soft_closes_archived_bots_and_recovers_crash
             name: "crashed-worker".to_owned(),
             role: "Long indexer".to_owned(),
             instructions: None,
+            policy: kernel::store::BotPolicy::default(),
             status: BotStatus::Running,
             status_note: None,
             compacted_through_id: 0,
@@ -332,6 +335,7 @@ async fn roster_prioritizes_running_soft_closes_archived_bots_and_recovers_crash
         .bots()
         .query(&BotQuery {
             status: Some(BotStatus::Closed),
+            in_roster: None,
             keyword: Some("archive".to_owned()),
             cursor: None,
             limit: 10,
@@ -399,6 +403,7 @@ async fn long_bot_response_distills_status_note_via_utility_model_and_falls_back
             "Code auditor".to_owned(),
             None,
             Some(vec![Part::text("Audit all modules")]),
+            None,
         )
         .await?;
     h.wait_until_bots_idle().await;
@@ -469,6 +474,7 @@ async fn bot_store_partial_updates_guard_closed_resurrection_and_monotonic_compa
         name: "guard-bot".to_owned(),
         role: "Invariant verifier".to_owned(),
         instructions: Some("Never resurrect closed state".to_owned()),
+        policy: kernel::store::BotPolicy::default(),
         status: BotStatus::Idle,
         status_note: Some("initial note".to_owned()),
         compacted_through_id: 0,
@@ -582,6 +588,7 @@ async fn utility_model_defaults_to_default_model_when_unconfigured() -> TestResu
             "Fallback test".to_owned(),
             None,
             Some(vec![Part::text("Generate long report")]),
+            None,
         )
         .await?;
     h.wait_until_bots_idle().await;
@@ -637,6 +644,7 @@ async fn talk_arriving_during_finalize_status_note_restarts_and_executes_instead
             "Finalize race verifier".to_owned(),
             None,
             Some(vec![Part::text("Run 1 task")]),
+            None,
         )
         .await?;
 
@@ -708,6 +716,7 @@ async fn talk_arriving_after_stop_mints_fresh_turn_abort_and_executes() -> TestR
             "Stop race verifier".to_owned(),
             None,
             Some(vec![Part::text("Long run 1")]),
+            None,
         )
         .await?;
 
@@ -769,6 +778,7 @@ async fn stop_while_queued_on_semaphore_persists_envelope_and_stays_cancelled() 
             "Holds sole semaphore permit".to_owned(),
             None,
             Some(vec![Part::text("Occupy permit")]),
+            None,
         )
         .await?;
     b1_started.notified().await;
@@ -782,6 +792,7 @@ async fn stop_while_queued_on_semaphore_persists_envelope_and_stays_cancelled() 
             "Queued behind permit".to_owned(),
             None,
             Some(vec![Part::text("Queued work to cancel")]),
+            None,
         )
         .await?;
     assert!(h.kernel.bots().stop(&bot2.id).await?);
@@ -913,6 +924,7 @@ async fn multimodal_talk_and_spawn_propagate_blobs_and_pin_on_foreground_report(
             "Validator".to_owned(),
             None,
             Some(vec![Part::text("   ")]),
+            None,
         )
         .await
         .err()
@@ -1004,6 +1016,15 @@ impl BotStore for FailFirstRunningUpdateBotStore {
             .await
     }
 
+    async fn patch(
+        &self,
+        id: &BotId,
+        patch: &kernel::store::BotPatch,
+        updated_at: i64,
+    ) -> kernel::Result<BotRecord> {
+        self.inner.patch(id, patch, updated_at).await
+    }
+
     async fn update_compaction(
         &self,
         id: &BotId,
@@ -1083,6 +1104,7 @@ async fn bot_pool_activation_failure_cleans_active_map_and_allows_retry() -> Tes
             "Tester".to_owned(),
             None,
             None,
+            None,
         )
         .await?;
 
@@ -1133,4 +1155,477 @@ async fn bot_pool_activation_failure_cleans_active_map_and_allows_retry() -> Tes
         Some("Recovered after retry")
     );
     Ok(())
+}
+
+struct CountingBeforeInferHook {
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl kernel::hook::Hook for CountingBeforeInferHook {
+    async fn call(
+        &self,
+        _input: proto::hook::HookInput,
+        _ctx: kernel::hook::HookContext,
+    ) -> kernel::Result<proto::hook::HookOutput> {
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(proto::hook::HookOutput::BeforeInfer(
+            proto::hook::BeforeInferOutput {
+                inject_texts: vec!["PRIVATE_MEMORY_SECRET".to_owned()],
+            },
+        ))
+    }
+}
+
+struct CountingBeforeCapHook {
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl kernel::hook::Hook for CountingBeforeCapHook {
+    async fn call(
+        &self,
+        _input: proto::hook::HookInput,
+        _ctx: kernel::hook::HookContext,
+    ) -> kernel::Result<proto::hook::HookOutput> {
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(proto::hook::HookOutput::BeforeCapability(
+            proto::hook::BeforeCapabilityVerdict::Allow,
+        ))
+    }
+}
+
+fn static_bot_cap(name: &str, output: &str) -> Arc<dyn kernel::capability::Capability> {
+    Arc::new(StaticCapability {
+        spec: CapabilitySpec {
+            name: name.to_owned(),
+            description: format!("test tool {name}"),
+            params_schema: json!({ "type": "object" }),
+            locks: Vec::new(),
+            interrupt_policy: InterruptPolicy::Cancel,
+        },
+        output: output.to_owned(),
+    })
+}
+
+fn register_scoped_test_groups(h: &TestHarness) -> TestResult {
+    h.kernel.capabilities().register_group(
+        CapabilityGroupMeta {
+            name: "repo_a".to_owned(),
+            exposure: CapabilityExposure::Bot,
+            claim: Some("Workspace repo A".to_owned()),
+            instructions: Some("REPO_A_MANUAL".to_owned()),
+        },
+        vec![static_bot_cap("exec", "repo-a-ok")],
+    )?;
+    h.kernel.capabilities().register_group(
+        CapabilityGroupMeta {
+            name: "cal".to_owned(),
+            exposure: CapabilityExposure::Bot,
+            claim: Some("Calendar tools".to_owned()),
+            instructions: Some("CALENDAR_MANUAL".to_owned()),
+        },
+        vec![
+            static_bot_cap("free_slots", "Thu 14:00"),
+            static_bot_cap("create_event", "event-created"),
+        ],
+    )?;
+    Ok(())
+}
+
+fn make_scoped_avatar_policy() -> kernel::store::BotPolicy {
+    use std::collections::BTreeMap;
+
+    use kernel::store::BotPolicy;
+    use proto::capability::{CapabilityRule, CapabilitySelector, MOUNT_POLICY_LAYER};
+
+    let mut layers = BTreeMap::new();
+    layers.insert(
+        MOUNT_POLICY_LAYER.to_owned(),
+        CapabilityRule::allow_groups_with_kernel(["repo_a", "cal"]),
+    );
+    layers.insert(
+        "privacy".to_owned(),
+        CapabilityRule::All {
+            deny: vec![
+                CapabilitySelector::Group("repo_a".to_owned()),
+                CapabilitySelector::Tool("cal__create_event".to_owned()),
+                CapabilitySelector::Tool("query_bots".to_owned()),
+            ],
+        },
+    );
+    BotPolicy {
+        capability_layers: layers,
+        inherit_static_slots: false,
+        inherit_before_infer_hooks: false,
+        in_roster: false,
+    }
+}
+
+async fn assert_scoped_bot_call_outcomes(h: &TestHarness, bot_id: &BotId) -> TestResult {
+    let events = h
+        .events
+        .list_since(Timeline::Bot(bot_id.as_str()), 0, 20)
+        .await?;
+    let mut saw_ok = false;
+    let mut saw_denied = false;
+    for ev in &events {
+        if let EventKind::CapabilityResult {
+            call_id,
+            parts,
+            is_error,
+        } = &ev.kind
+        {
+            if call_id == "c_ok" {
+                assert!(!is_error);
+                assert!(concat_parts_text(parts).contains("Thu 14:00"));
+                saw_ok = true;
+            } else if call_id == "c_denied" {
+                assert!(*is_error);
+                assert!(concat_parts_text(parts).contains("not permitted by this bot's policy"));
+                saw_denied = true;
+            }
+        }
+    }
+    assert!(saw_ok && saw_denied);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_policy_enforces_layered_and_capabilities_context_isolation_and_runtime_gate()
+-> TestResult {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use kernel::hook::{HookMeta, HookPoint};
+    use kernel::runtime::StaticSlot;
+
+    let mut cfg = TestHarness::default_config();
+    cfg.static_slots = vec![StaticSlot::new("persona", "PRIVATE_STATIC_SLOT_SECRET")];
+    let h = TestHarness::with_config(cfg);
+    register_scoped_test_groups(&h)?;
+
+    let before_infer_hits = Arc::new(AtomicUsize::new(0));
+    let before_cap_hits = Arc::new(AtomicUsize::new(0));
+    h.kernel.hooks().register(
+        "mem",
+        HookMeta::new("private_recall", HookPoint::BeforeInfer),
+        Arc::new(CountingBeforeInferHook {
+            calls: Arc::clone(&before_infer_hits),
+        }),
+    )?;
+    h.kernel.hooks().register(
+        "sec",
+        HookMeta::new("audit_gate", HookPoint::BeforeCapability),
+        Arc::new(CountingBeforeCapHook {
+            calls: Arc::clone(&before_cap_hits),
+        }),
+    )?;
+
+    // Bot calls both an allowed tool (`cal__free_slots`) and a hallucinated denied tool
+    // (`cal__create_event`) in the same batch to verify runtime enforcement.
+    h.oracle.push_step(
+        "bot",
+        ScriptedStep::turn(proto::event::AssistantTurn {
+            parts: Vec::new(),
+            calls: vec![
+                proto::capability::CapabilityCall {
+                    call_id: "c_ok".to_owned(),
+                    name: "cal__free_slots".to_owned(),
+                    args: json!({}),
+                },
+                proto::capability::CapabilityCall {
+                    call_id: "c_denied".to_owned(),
+                    name: "cal__create_event".to_owned(),
+                    args: json!({}),
+                },
+            ],
+            reasoning: Vec::new(),
+        }),
+    );
+    h.oracle
+        .push_step("bot", ScriptedStep::turn(text_turn("Thu 14:00 is free.")));
+
+    let bot = h
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::foreground(),
+            "peer-bob".to_owned(),
+            "External avatar for Bob".to_owned(),
+            None,
+            Some(vec![Part::text("When is Eric free?")]),
+            Some(make_scoped_avatar_policy()),
+        )
+        .await?;
+    h.wait_until_bots_idle().await;
+
+    // 1. Non-roster bot is excluded from Foreground's 64-slot roster.
+    assert!(
+        h.kernel
+            .bots()
+            .roster_snapshot()
+            .iter()
+            .all(|b| b.id != bot.id)
+    );
+
+    // 2. Inspect recorded Oracle request: only intersected tools, only `cal` instructions,
+    //    no private StaticSlot, and zero `BeforeInfer` invocations.
+    let reqs = h.oracle.recorded_requests();
+    let bot_req = reqs
+        .iter()
+        .find(|r| r.capability_names.iter().any(|n| n == "cal__free_slots"))
+        .ok_or("missing scoped bot inference request")?;
+    assert_eq!(
+        bot_req.capability_names,
+        vec!["cal__free_slots", "read_blob", "talk"]
+    );
+    let sys_text = concat_parts_text(&bot_req.system);
+    assert!(sys_text.contains("CALENDAR_MANUAL"));
+    assert!(!sys_text.contains("REPO_A_MANUAL"));
+    assert!(!sys_text.contains("PRIVATE_STATIC_SLOT_SECRET"));
+    assert_eq!(before_infer_hits.load(Ordering::Relaxed), 0);
+
+    // 3. Runtime gate allowed `cal__free_slots` (still invoking `BeforeCapability`) and rejected
+    //    `cal__create_event` with an error `CapabilityResult`.
+    assert_eq!(before_cap_hits.load(Ordering::Relaxed), 1);
+    assert_scoped_bot_call_outcomes(&h, &bot.id).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_roster_bot_failure_suppresses_foreground_alert() -> TestResult {
+    use kernel::store::BotPolicy;
+    use proto::observe::{ObserveEvent, ObserveFilter, ObserveTopic};
+
+    let h = TestHarness::new();
+    let mut sub = h
+        .kernel
+        .observe()
+        .subscribe(ObserveFilter::topics([ObserveTopic::Bots]));
+
+    h.oracle.push_step(
+        "bot",
+        ScriptedStep::Fail(KernelError::oracle(
+            OracleErrorKind::Unavailable,
+            "upstream 503",
+        )),
+    );
+
+    let bot = h
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::foreground(),
+            "quiet-peer".to_owned(),
+            "External peer session".to_owned(),
+            None,
+            Some(vec![Part::text("ping")]),
+            Some(BotPolicy {
+                in_roster: false,
+                ..BotPolicy::default()
+            }),
+        )
+        .await?;
+    h.wait_until_bots_idle().await;
+
+    let saved = h
+        .kernel
+        .bots()
+        .get(&bot.id)
+        .await?
+        .ok_or("missing failed bot")?;
+    assert_eq!(saved.status, BotStatus::Failed);
+
+    // ObserveBus still broadcasts BotStatus::Failed...
+    let mut saw_failed_event = false;
+    while let Ok(kernel::observe::ObserveRecv::Event(ev)) =
+        tokio::time::timeout(std::time::Duration::from_millis(20), sub.recv()).await
+    {
+        if matches!(
+            ev,
+            ObserveEvent::BotStatusChanged {
+                ref bot_id,
+                status: BotStatus::Failed,
+                ..
+            } if bot_id == &bot.id
+        ) {
+            saw_failed_event = true;
+            break;
+        }
+    }
+    assert!(saw_failed_event, "expected BotStatusChanged(Failed) event");
+
+    // ...while Foreground's inbox stays completely uninterrupted.
+    assert!(h.kernel.foreground_inbox().is_empty());
+    assert!(
+        h.events
+            .list_since(Timeline::Foreground, 0, 10)
+            .await?
+            .is_empty()
+    );
+    Ok(())
+}
+
+async fn verify_patched_bot_next_run_and_fg_only_gate(
+    h: &TestHarness,
+    spawned_id: &BotId,
+) -> TestResult {
+    // Next Bot run sees updated instructions + `repo_a`/`cal` tools, still lacks `query_bots`,
+    // and attempting to invoke Foreground-only `patch_bot` is strictly rejected.
+    h.oracle.push_step(
+        "bot",
+        ScriptedStep::turn(call_turn(
+            "bot_pb",
+            "patch_bot",
+            json!({ "bot_id": spawned_id.as_str(), "name": "hacked" }),
+        )),
+    );
+    h.oracle
+        .push_step("bot", ScriptedStep::turn(text_turn("done")));
+    h.kernel
+        .bots()
+        .talk(
+            &BotSender::foreground(),
+            spawned_id,
+            vec![Part::text("verify next run")],
+            Priority::Normal,
+        )
+        .await?;
+    h.wait_until_bots_idle().await;
+
+    let bot_req = h
+        .oracle
+        .recorded_requests()
+        .into_iter()
+        .find(|r| r.capability_names.iter().any(|n| n == "repo_a__exec"))
+        .ok_or("missing bot run request after patch")?;
+    assert!(concat_parts_text(&bot_req.system).contains("Follow updated repo rules."));
+    assert!(
+        bot_req
+            .capability_names
+            .iter()
+            .any(|n| n == "cal__free_slots")
+    );
+    assert!(!bot_req.capability_names.iter().any(|n| n == "query_bots"));
+    assert!(!bot_req.capability_names.iter().any(|n| n == "patch_bot"));
+
+    let bot_events = h
+        .events
+        .list_since(Timeline::Bot(spawned_id.as_str()), 0, 20)
+        .await?;
+    assert!(bot_events.iter().any(|ev| {
+        matches!(
+            &ev.kind,
+            EventKind::CapabilityResult { call_id, is_error: true, parts }
+                if call_id == "bot_pb" && concat_parts_text(parts).contains("not exposed")
+        )
+    }));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn foreground_spawn_groups_and_patch_bot_preserve_sibling_layers_and_reject_bot_caller()
+-> TestResult {
+    use std::collections::BTreeMap;
+
+    use kernel::store::{BotPatch, BotPolicyPatch};
+    use proto::capability::{CapabilityRule, CapabilitySelector, MOUNT_POLICY_LAYER};
+
+    let h = TestHarness::new();
+    register_scoped_test_groups(&h)?;
+
+    let (session, _rx) = h.connect_channel("cli:fg", "cli", "tok-fg")?;
+    send_text_frame(&h, &session, "fg-1", "spawn repo_a coder").await?;
+
+    // Turn 1: Foreground spawns a Bot mounted strictly to `repo_a` (plus automatic `kernel`).
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(call_turn(
+            "sp_grp",
+            "spawn",
+            json!({
+                "name": "repo-coder",
+                "role": "Repo A specialist",
+                "groups": ["repo_a"]
+            }),
+        )),
+    );
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("spawned")));
+    h.kernel.step().await?;
+
+    let spawned_id = h
+        .kernel
+        .bots()
+        .roster_snapshot()
+        .first()
+        .ok_or("expected bot in roster")?
+        .id
+        .clone();
+
+    // External privacy controller adds a sibling `"privacy"` layer denying `query_bots`.
+    let mut priv_layers = BTreeMap::new();
+    priv_layers.insert(
+        "privacy".to_owned(),
+        Some(CapabilityRule::All {
+            deny: vec![CapabilitySelector::Tool("query_bots".to_owned())],
+        }),
+    );
+    h.kernel
+        .bots()
+        .patch(
+            &spawned_id,
+            BotPatch {
+                policy: Some(BotPolicyPatch {
+                    capability_layers: priv_layers,
+                    ..BotPolicyPatch::default()
+                }),
+                ..BotPatch::default()
+            },
+        )
+        .await?;
+
+    // Turn 2: Foreground invokes `patch_bot` to rename, update instructions, and clear `groups` (`null`).
+    send_text_frame(&h, &session, "fg-2", "broaden coder").await?;
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(call_turn(
+            "pb_1",
+            "patch_bot",
+            json!({
+                "bot_id": spawned_id.as_str(),
+                "name": "repo-coder-v2",
+                "role": "Full-stack specialist",
+                "instructions": "Follow updated repo rules.",
+                "groups": null
+            }),
+        )),
+    );
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("patched")));
+    h.kernel.step().await?;
+
+    let after = h
+        .kernel
+        .bots()
+        .get(&spawned_id)
+        .await?
+        .ok_or("missing patched bot")?;
+    assert_eq!(after.name, "repo-coder-v2");
+    assert_eq!(after.role, "Full-stack specialist");
+    assert_eq!(
+        after.instructions.as_deref(),
+        Some("Follow updated repo rules.")
+    );
+    assert!(
+        !after
+            .policy
+            .capability_layers
+            .contains_key(MOUNT_POLICY_LAYER)
+    );
+    assert!(after.policy.capability_layers.contains_key("privacy"));
+    assert_eq!(h.kernel.bots().roster_snapshot()[0].name, "repo-coder-v2");
+
+    verify_patched_bot_next_run_and_fg_only_gate(&h, &spawned_id).await
 }

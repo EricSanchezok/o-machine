@@ -19,6 +19,15 @@ pub const MAX_GROUP_NAME_LEN: usize = 30;
 /// Maximum length of a `CapabilitySpec::name` (`<= 32` so `<group>__<name>` never exceeds `64` chars).
 pub const MAX_CAPABILITY_NAME_LEN: usize = 32;
 
+/// Maximum ASCII length of a [`crate::store::BotPolicy`] layer key (`1..=64` ASCII `[a-z0-9_.-]`).
+pub const MAX_POLICY_LAYER_NAME_LEN: usize = 64;
+
+/// Maximum number of named capability filter layers permitted on a single [`crate::store::BotPolicy`].
+pub const MAX_POLICY_LAYERS: usize = 32;
+
+/// Canonical policy layer key managed by Foreground `spawn(groups)` and `patch_bot(groups)` sugar.
+pub const MOUNT_POLICY_LAYER: &str = "mount";
+
 /// Stage-1 kernel exposure gate declaring which agent tier may mount a [`CapabilityGroup`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -112,6 +121,174 @@ pub struct CapabilityCall {
     pub name: String,
     /// Structured JSON arguments validated against `CapabilitySpec::params_schema`.
     pub args: Value,
+}
+
+/// Pure, semantic-free coordinate matching a registered capability by exact tool name,
+/// capability group name, or owning extension/node [`SourceId`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum CapabilitySelector {
+    /// Matches one exact encoded capability name (e.g. `"talk"`, `"node_cloud_ws__exec"`).
+    Tool(String),
+    /// Matches every capability inside one registered group (e.g. `"kernel"`, `"node_cloud_repo_a"`).
+    Group(String),
+    /// Matches every capability group owned by one extension/node [`SourceId`] (e.g. `"node:cloud"`).
+    Source(SourceId),
+}
+
+impl CapabilitySelector {
+    /// Returns `true` when this selector matches the capability identified by
+    /// `(encoded_name, group_name, source_id)`.
+    #[inline]
+    #[must_use]
+    pub fn matches(
+        &self,
+        encoded_name: &str,
+        group_name: &str,
+        source_id: Option<&SourceId>,
+    ) -> bool {
+        match self {
+            Self::Tool(tool) => encoded_name == tool,
+            Self::Group(group) => group_name == group,
+            Self::Source(source) => source_id == Some(source),
+        }
+    }
+
+    /// Validates and trims this selector into canonical form.
+    pub fn normalize(&self) -> Result<Self, String> {
+        match self {
+            Self::Tool(raw) => {
+                let trimmed = raw.trim();
+                if !is_valid_encoded_capability_name(trimmed) {
+                    return Err(format!("invalid capability tool selector '{raw}'"));
+                }
+                Ok(Self::Tool(trimmed.to_owned()))
+            }
+            Self::Group(raw) => {
+                let trimmed = raw.trim();
+                if trimmed != KERNEL_GROUP_NAME && !is_valid_group_name(trimmed) {
+                    return Err(format!("invalid capability group selector '{raw}'"));
+                }
+                Ok(Self::Group(trimmed.to_owned()))
+            }
+            Self::Source(source) => Ok(Self::Source(source.clone())),
+        }
+    }
+}
+
+/// Declarative per-layer capability filter rule evaluated inside [`crate::store::BotPolicy`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum CapabilityRule {
+    /// Permit every `CapabilityExposure::allows_bot()` capability except those matching `deny`.
+    All {
+        /// Selectors explicitly excluded by this layer.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        deny: Vec<CapabilitySelector>,
+    },
+    /// Least-privilege allowlist: permit ONLY capabilities matching `allow` and NOT matching `deny`.
+    /// An empty `allow` list permits zero capabilities (pure zero-tool sandbox).
+    AllowOnly {
+        /// Selectors explicitly permitted by this layer.
+        #[serde(default)]
+        allow: Vec<CapabilitySelector>,
+        /// Selectors explicitly excluded even if matched by `allow`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        deny: Vec<CapabilitySelector>,
+    },
+}
+
+impl CapabilityRule {
+    /// Builds an [`CapabilityRule::AllowOnly`] mounting `"kernel"` built-ins plus the given group
+    /// names (deduplicated in insertion order), used by Foreground `spawn(groups)` / `patch_bot(groups)`.
+    #[must_use]
+    pub fn allow_groups_with_kernel<I, S>(groups: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut allow = vec![CapabilitySelector::Group(KERNEL_GROUP_NAME.to_owned())];
+        for raw in groups {
+            let group = raw.into();
+            let sel = CapabilitySelector::Group(group);
+            if !allow.contains(&sel) {
+                allow.push(sel);
+            }
+        }
+        Self::AllowOnly {
+            allow,
+            deny: Vec::new(),
+        }
+    }
+
+    /// Returns `true` when this rule permits the capability `(encoded_name, group_name, source_id)`.
+    #[must_use]
+    pub fn allows(
+        &self,
+        encoded_name: &str,
+        group_name: &str,
+        source_id: Option<&SourceId>,
+    ) -> bool {
+        match self {
+            Self::All { deny } => !deny
+                .iter()
+                .any(|sel| sel.matches(encoded_name, group_name, source_id)),
+            Self::AllowOnly { allow, deny } => {
+                allow
+                    .iter()
+                    .any(|sel| sel.matches(encoded_name, group_name, source_id))
+                    && !deny
+                        .iter()
+                        .any(|sel| sel.matches(encoded_name, group_name, source_id))
+            }
+        }
+    }
+
+    /// Validates and normalizes every selector inside this rule.
+    pub fn normalize(&self) -> Result<Self, String> {
+        match self {
+            Self::All { deny } => Ok(Self::All {
+                deny: normalize_selectors(deny)?,
+            }),
+            Self::AllowOnly { allow, deny } => Ok(Self::AllowOnly {
+                allow: normalize_selectors(allow)?,
+                deny: normalize_selectors(deny)?,
+            }),
+        }
+    }
+}
+
+fn normalize_selectors(raw: &[CapabilitySelector]) -> Result<Vec<CapabilitySelector>, String> {
+    let mut out = Vec::with_capacity(raw.len());
+    for sel in raw {
+        let normalized = sel.normalize()?;
+        if !out.contains(&normalized) {
+            out.push(normalized);
+        }
+    }
+    Ok(out)
+}
+
+/// Validates a [`crate::store::BotPolicy`] layer key (`1..=64` ASCII `[a-z0-9_.-]`).
+#[inline]
+#[must_use]
+pub fn is_valid_policy_layer_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_POLICY_LAYER_NAME_LEN
+        && name.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.')
+        })
+}
+
+/// Validates an encoded capability name (`<name>` for `"kernel"`, or `<group>__<name>`).
+#[inline]
+#[must_use]
+pub fn is_valid_encoded_capability_name(encoded: &str) -> bool {
+    if let Some((group, name)) = encoded.split_once("__") {
+        group != KERNEL_GROUP_NAME && is_valid_group_name(group) && is_valid_capability_name(name)
+    } else {
+        is_valid_capability_name(encoded)
+    }
 }
 
 /// Validates that `name` is `1..=MAX_GROUP_NAME_LEN` ASCII `[a-zA-Z0-9_-]` characters and contains no `"__"`.

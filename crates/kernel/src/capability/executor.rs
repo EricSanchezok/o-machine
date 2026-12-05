@@ -12,6 +12,7 @@ use std::time::Duration;
 use proto::capability::{CapabilityCall, InterruptPolicy};
 use proto::event::{EventKind, Part};
 use proto::hook::{AfterCapabilityPayload, BeforeCapabilityPayload};
+use proto::store::BotPolicy;
 use proto::{Actor, Value};
 use serde_json::json;
 use tokio::task::JoinSet;
@@ -47,6 +48,7 @@ pub(crate) struct BatchDeps<'a> {
     pub(crate) telemetry: &'a Arc<dyn Telemetry>,
     pub(crate) clock: &'a Arc<dyn Clock>,
     pub(crate) metrics: &'a Arc<RuntimeMetrics>,
+    pub(crate) bot_policy: Option<&'a BotPolicy>,
     pub(crate) idle_timeout: Duration,
     pub(crate) max_inline_bytes: usize,
 }
@@ -80,7 +82,10 @@ pub(crate) async fn execute_batch(
     let mut set = JoinSet::new();
 
     for (idx, call) in calls.iter().enumerate() {
-        match deps.registry.resolve_for_caller(&call.name, caller) {
+        match deps
+            .registry
+            .resolve_for_caller(&call.name, caller, deps.bot_policy)
+        {
             Ok(resolved) => {
                 let registry = Arc::clone(deps.registry);
                 let hooks = Arc::clone(deps.hooks);

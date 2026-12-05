@@ -12,7 +12,7 @@ use std::sync::RwLock;
 
 use async_trait::async_trait;
 use kernel::store::{
-    BotAnchor, BotCursor, BotPage, BotQuery, BotRecord, BotStatus, BotStore, BotSummary,
+    BotAnchor, BotCursor, BotPage, BotPatch, BotQuery, BotRecord, BotStatus, BotStore, BotSummary,
 };
 use kernel::telemetry::Usage;
 use kernel::{KernelError, StoreErrorKind};
@@ -95,6 +95,24 @@ impl BotStore for InMemoryBotStore {
         Ok(())
     }
 
+    async fn patch(
+        &self,
+        id: &BotId,
+        patch: &BotPatch,
+        updated_at: i64,
+    ) -> kernel::Result<BotRecord> {
+        let mut map = write_lock(&self.records);
+        let rec = map
+            .get_mut(id)
+            .ok_or_else(|| KernelError::BotNotFound(id.clone()))?;
+        if rec.status.is_closed() {
+            return Err(KernelError::BotClosed(id.clone()));
+        }
+        rec.apply_patch(patch, updated_at)
+            .map_err(KernelError::InvalidArgument)?;
+        Ok(rec.clone())
+    }
+
     async fn update_anchor(
         &self,
         id: &BotId,
@@ -153,7 +171,7 @@ impl BotStore for InMemoryBotStore {
         let map = read_lock(&self.records);
         let mut items: Vec<BotSummary> = map
             .values()
-            .filter(|rec| !rec.status.is_closed())
+            .filter(|rec| !rec.status.is_closed() && rec.policy.in_roster)
             .map(BotSummary::from)
             .collect();
         items.sort_by_key(|summary| {
@@ -179,6 +197,11 @@ impl BotStore for InMemoryBotStore {
         let mut matched: Vec<BotSummary> = map
             .values()
             .filter(|rec| query.status.is_none_or(|want| rec.status == want))
+            .filter(|rec| {
+                query
+                    .in_roster
+                    .is_none_or(|want| rec.policy.in_roster == want)
+            })
             .filter(|rec| {
                 needle
                     .as_deref()

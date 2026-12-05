@@ -3,16 +3,21 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Specialist Bot lifecycle and messaging subcommands:
-//! `om bot { list | inspect | spawn | talk | stop | close }`.
+//! `om bot { list | inspect | spawn | patch | talk | stop | close }`.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use clap::{Args, Subcommand, ValueEnum};
 use host::theme::{render_header, success_badge, warning_badge};
 use proto::BotId;
 use proto::event::{Part, Priority};
+use proto::identity::FieldPatch;
 use proto::store::{BotQuery, BotStatus};
-use sdk::{BotSpawnRequest, BotTalkRequest, OMachineClient};
+use sdk::{
+    BotPatch, BotPolicy, BotPolicyPatch, BotSpawnRequest, BotTalkRequest, CapabilityRule,
+    MOUNT_POLICY_LAYER, OMachineClient,
+};
 use serde_json::json;
 
 use crate::cli::attach::upload_attachment;
@@ -30,6 +35,8 @@ pub enum BotCommand {
     Inspect(BotInspectArgs),
     /// Create a persistent specialist bot (optionally with an initial task message).
     Spawn(BotSpawnArgs),
+    /// Partially update a specialist bot's profile or isolation policy.
+    Patch(BotPatchArgs),
     /// Send a direct multimodal message (`0ms` non-blocking) to a specialist bot.
     Talk(BotTalkArgs),
     /// Stop an actively running specialist bot (remains addressable for future work).
@@ -96,6 +103,9 @@ pub struct BotListArgs {
     /// Filter bots by lifecycle status (`idle`, `running`, `failed`, `cancelled`, `closed`).
     #[arg(long, value_enum)]
     pub status: Option<BotStatusFilter>,
+    /// Filter bots by Foreground roster visibility (`true` or `false`).
+    #[arg(long)]
+    pub in_roster: Option<bool>,
     /// Case-insensitive keyword matching name, role, or status note.
     #[arg(long)]
     pub keyword: Option<String>,
@@ -131,6 +141,52 @@ pub struct BotSpawnArgs {
     /// Local file(s) to upload via `POST /v1/blobs` and attach to the initial task (repeatable).
     #[arg(short = 'a', long = "attach")]
     pub attachments: Vec<PathBuf>,
+    /// Optional capability group(s) mounted in the `"mount"` policy layer (repeatable; always keeps kernel built-ins).
+    #[arg(long = "group")]
+    pub groups: Vec<String>,
+    /// Disable inheriting host `StaticSlot` blocks into `Zone B0D`.
+    #[arg(long)]
+    pub no_static_slots: bool,
+    /// Disable running host `HookPoint::BeforeInfer` hooks into `Zone 3A`.
+    #[arg(long)]
+    pub no_before_infer_hooks: bool,
+    /// Exclude this bot from Foreground's 64-slot `Zone 3B` live roster (and automatic failure alerts).
+    #[arg(long)]
+    pub no_roster: bool,
+}
+
+/// CLI arguments for `om bot patch`.
+#[derive(Debug, Args)]
+pub struct BotPatchArgs {
+    /// Target persistent specialist `BotId`.
+    pub bot_id: String,
+    /// Replacement short handle (`name`).
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Replacement one-sentence responsibility summary (`role`).
+    #[arg(long)]
+    pub role: Option<String>,
+    /// Replacement domain system prompt (`instructions`).
+    #[arg(long, conflicts_with = "clear_instructions")]
+    pub instructions: Option<String>,
+    /// Clear stored `instructions`.
+    #[arg(long, conflicts_with = "instructions")]
+    pub clear_instructions: bool,
+    /// Replace the `"mount"` capability layer with these group(s) (repeatable; keeps kernel built-ins).
+    #[arg(long = "group", conflicts_with = "clear_groups")]
+    pub groups: Vec<String>,
+    /// Remove the `"mount"` capability layer (restores unrestricted mounting unless another layer restricts).
+    #[arg(long, conflicts_with = "groups")]
+    pub clear_groups: bool,
+    /// Update `policy.inherit_static_slots` (`true` or `false`).
+    #[arg(long)]
+    pub inherit_static_slots: Option<bool>,
+    /// Update `policy.inherit_before_infer_hooks` (`true` or `false`).
+    #[arg(long)]
+    pub inherit_before_infer_hooks: Option<bool>,
+    /// Update `policy.in_roster` (`true` or `false`).
+    #[arg(long)]
+    pub in_roster: Option<bool>,
 }
 
 /// CLI arguments for `om bot talk`.
@@ -162,6 +218,7 @@ pub async fn run_bot(target_opts: &TargetOptions, cmd: BotCommand, json_out: boo
         BotCommand::List(args) => handle_bot_list(&target.client, args, json_out).await,
         BotCommand::Inspect(args) => handle_bot_inspect(&target.client, args, json_out).await,
         BotCommand::Spawn(args) => handle_bot_spawn(&target.client, args, json_out).await,
+        BotCommand::Patch(args) => handle_bot_patch(&target.client, args, json_out).await,
         BotCommand::Talk(args) => handle_bot_talk(&target.client, args, json_out).await,
         BotCommand::Stop(args) => handle_bot_stop(&target.client, args, json_out).await,
         BotCommand::Close(args) => handle_bot_close(&target.client, args, json_out).await,
@@ -173,6 +230,7 @@ async fn handle_bot_list(client: &OMachineClient, args: BotListArgs, json_out: b
         .bots()
         .query(&BotQuery {
             status: args.status.map(BotStatus::from),
+            in_roster: args.in_roster,
             keyword: args.keyword,
             cursor: None,
             limit: args.limit.clamp(1, 200),
@@ -223,11 +281,31 @@ async fn handle_bot_spawn(
     json_out: bool,
 ) -> Result<()> {
     let parts = collect_message_parts(client, args.prompt.as_deref(), &args.attachments).await?;
+    let has_custom_policy = !args.groups.is_empty()
+        || args.no_static_slots
+        || args.no_before_infer_hooks
+        || args.no_roster;
+    let policy = has_custom_policy.then(|| {
+        let mut capability_layers = BTreeMap::new();
+        if !args.groups.is_empty() {
+            capability_layers.insert(
+                MOUNT_POLICY_LAYER.to_owned(),
+                CapabilityRule::allow_groups_with_kernel(args.groups),
+            );
+        }
+        BotPolicy {
+            capability_layers,
+            inherit_static_slots: !args.no_static_slots,
+            inherit_before_infer_hooks: !args.no_before_infer_hooks,
+            in_roster: !args.no_roster,
+        }
+    });
     let req = BotSpawnRequest {
         name: args.name,
         role: args.role,
         instructions: args.instructions,
         parts: (!parts.is_empty()).then_some(parts),
+        policy,
     };
     let bot = client.bots().spawn(&req).await?;
     if json_out {
@@ -237,6 +315,59 @@ async fn handle_bot_spawn(
         println!(
             "{}",
             success_badge(&format!("Spawned bot '{}' ({}).", bot.name, bot.id), mode)
+        );
+    }
+    Ok(())
+}
+
+async fn handle_bot_patch(
+    client: &OMachineClient,
+    args: BotPatchArgs,
+    json_out: bool,
+) -> Result<()> {
+    let bot_id = BotId::new(&args.bot_id)?;
+    let instructions = if args.clear_instructions {
+        FieldPatch::Clear
+    } else if let Some(inst) = args.instructions {
+        FieldPatch::Set(inst)
+    } else {
+        FieldPatch::Unchanged
+    };
+    let mut capability_layers = BTreeMap::new();
+    if args.clear_groups {
+        capability_layers.insert(MOUNT_POLICY_LAYER.to_owned(), None);
+    } else if !args.groups.is_empty() {
+        capability_layers.insert(
+            MOUNT_POLICY_LAYER.to_owned(),
+            Some(CapabilityRule::allow_groups_with_kernel(args.groups)),
+        );
+    }
+    let policy_patch = BotPolicyPatch {
+        capability_layers,
+        inherit_static_slots: args.inherit_static_slots,
+        inherit_before_infer_hooks: args.inherit_before_infer_hooks,
+        in_roster: args.in_roster,
+    };
+    let patch = BotPatch {
+        name: args.name,
+        role: args.role,
+        instructions,
+        policy: (!policy_patch.is_empty()).then_some(policy_patch),
+    };
+    if patch.is_empty() {
+        return Err(CliError::InvalidArgument(
+            "bot patch requires at least one field flag (--name, --role, --instructions, --group, etc.)"
+                .to_owned(),
+        ));
+    }
+    let bot = client.bots().patch(&bot_id, &patch).await?;
+    if json_out {
+        print_json(&json!({ "bot": bot }))?;
+    } else {
+        let mode = detect_color_mode();
+        println!(
+            "{}",
+            success_badge(&format!("Patched bot '{}' ({}).", bot.name, bot.id), mode)
         );
     }
     Ok(())

@@ -10,10 +10,11 @@ use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use proto::capability::{
-    CapabilityExposure, CapabilityGroup, CapabilitySpec, KERNEL_GROUP_NAME, encode_capability_name,
-    is_valid_capability_name, is_valid_group_name, namespace_remote_group,
+    CapabilityExposure, CapabilityGroup, CapabilitySpec, KERNEL_GROUP_NAME, decode_capability_name,
+    encode_capability_name, is_valid_capability_name, is_valid_group_name, namespace_remote_group,
 };
 use proto::event::Part;
+use proto::store::BotPolicy;
 use proto::{Actor, BotId, SourceId, Value};
 use serde::{Deserialize, Serialize};
 
@@ -340,6 +341,34 @@ impl CapabilityRegistry {
         )
     }
 
+    /// Returns the sorted `Bot | Both` [`CapabilitySpec`] set permitted by `policy`
+    /// (`CapabilityExposure::allows_bot()` intersected with every layer in `policy.capability_layers`).
+    pub fn bot_capabilities_for(&self, policy: &BotPolicy) -> Arc<[CapabilitySpec]> {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if policy.is_unrestricted_capabilities() {
+            return Arc::clone(&state.bot_specs);
+        }
+        let mut specs = Vec::new();
+        for (group_name, group) in &state.groups {
+            for entry in &group.entries {
+                if entry.exposure.allows_bot()
+                    && policy.allows_capability(
+                        &entry.encoded_spec.name,
+                        group_name,
+                        entry.scope.as_ref(),
+                    )
+                {
+                    specs.push(entry.encoded_spec.clone());
+                }
+            }
+        }
+        specs.sort_by(|a, b| a.name.cmp(&b.name));
+        Arc::from(specs)
+    }
+
     /// Returns sorted `(group, claim)` declarations of online `Bot | Both` groups for Foreground's `Zone 0B`.
     pub fn bot_group_claims(&self) -> Arc<[GroupClaim]> {
         Arc::clone(
@@ -360,6 +389,47 @@ impl CapabilityRegistry {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .bot_instructions,
         )
+    }
+
+    /// Returns sorted `(group, instructions)` manuals restricted to groups that have at least one
+    /// capability permitted by `policy`.
+    pub fn bot_group_instructions_for(&self, policy: &BotPolicy) -> Arc<[GroupInstructions]> {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if policy.is_unrestricted_capabilities() {
+            return Arc::clone(&state.bot_instructions);
+        }
+        let mut instructions = Vec::new();
+        for (group_name, group) in &state.groups {
+            if !group.exposure.allows_bot() {
+                continue;
+            }
+            let Some(inst) = group
+                .instructions
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let has_allowed_entry = group.entries.iter().any(|entry| {
+                entry.exposure.allows_bot()
+                    && policy.allows_capability(
+                        &entry.encoded_spec.name,
+                        group_name,
+                        entry.scope.as_ref(),
+                    )
+            });
+            if has_allowed_entry {
+                instructions.push(GroupInstructions {
+                    group: group_name.clone(),
+                    instructions: inst.to_owned(),
+                });
+            }
+        }
+        Arc::from(instructions)
     }
 
     /// Registers the reserved `"kernel"` built-in capabilities (`(exposure, capability)` pairs).
@@ -584,11 +654,13 @@ impl CapabilityRegistry {
         self.leases.release_remote_epoch(source_id, epoch);
     }
 
-    /// Resolves `encoded_name` while strictly enforcing Stage-1 exposure isolation for `caller`.
+    /// Resolves `encoded_name` while strictly enforcing Stage-1 exposure isolation and any
+    /// active per-Bot [`BotPolicy`] capability filter layers for `caller`.
     pub(super) fn resolve_for_caller(
         &self,
         encoded_name: &str,
         caller: &Caller,
+        policy: Option<&BotPolicy>,
     ) -> Result<ResolvedCapability> {
         let state = self
             .state
@@ -608,6 +680,16 @@ impl CapabilityRegistry {
             return Err(KernelError::Unauthorized(format!(
                 "capability '{encoded_name}' is not exposed to this caller tier"
             )));
+        }
+        if caller.is_bot()
+            && let Some(bot_policy) = policy
+        {
+            let (group_name, _) = decode_capability_name(encoded_name);
+            if !bot_policy.allows_capability(encoded_name, group_name, resolved.scope.as_ref()) {
+                return Err(KernelError::Unauthorized(format!(
+                    "capability '{encoded_name}' is not permitted by this bot's policy"
+                )));
+            }
         }
 
         Ok(resolved.clone())

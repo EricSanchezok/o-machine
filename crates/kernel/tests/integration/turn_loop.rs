@@ -375,6 +375,7 @@ async fn max_duration_enforces_during_heartbeating_tool_and_aborted_step_records
             "Duration test".to_owned(),
             None,
             Some(vec![Part::text("Run until budget expires")]),
+            None,
         )
         .await?;
     h.wait_until_bots_idle().await;
@@ -421,6 +422,7 @@ async fn max_duration_enforces_during_heartbeating_tool_and_aborted_step_records
             "Stop usage test".to_owned(),
             None,
             Some(vec![Part::text("Start slow inference")]),
+            None,
         )
         .await?;
     started.notified().await;
@@ -471,6 +473,7 @@ async fn late_arrivals_preserve_messages_and_enforce_token_budget() -> TestResul
             "Late arrival ok".to_owned(),
             None,
             Some(vec![Part::text("First task")]),
+            None,
         )
         .await?;
     started.notified().await;
@@ -521,6 +524,7 @@ async fn late_arrivals_over_token_budget_preserve_mail_before_guardrail_halt() -
             "Late arrival breach".to_owned(),
             None,
             Some(vec![Part::text("Initial task")]),
+            None,
         )
         .await?;
     started2.notified().await;

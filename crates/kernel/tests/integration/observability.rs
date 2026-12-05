@@ -234,6 +234,7 @@ async fn hot_reload_static_slots_and_runtime_config_apply_on_next_turn_without_r
             "Hot reload checker".to_owned(),
             None,
             Some(vec![Part::text("check live config")]),
+            None,
         )
         .await?;
     h.wait_until_bots_idle().await;

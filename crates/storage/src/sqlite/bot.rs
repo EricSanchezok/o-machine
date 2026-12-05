@@ -8,7 +8,8 @@
 
 use async_trait::async_trait;
 use kernel::store::{
-    BotAnchor, BotCursor, BotPage, BotQuery, BotRecord, BotStatus, BotStore, BotSummary,
+    BotAnchor, BotCursor, BotPage, BotPatch, BotPolicy, BotQuery, BotRecord, BotStatus, BotStore,
+    BotSummary,
 };
 use kernel::telemetry::{Usage, UsageSummary};
 use kernel::{KernelError, Result, StoreErrorKind};
@@ -44,7 +45,7 @@ impl BotStore for SqliteBotStore {
             .read(move |conn| {
                 let mut stmt = conn
                     .prepare_cached(
-                        "SELECT id, name, role, instructions, status, status_note,
+                        "SELECT id, name, role, instructions, policy_json, status, status_note,
                                 compacted_through_id, compacted_summary, anchor_json,
                                 usage_calls, usage_input_tokens, usage_cached_read,
                                 usage_cached_write, usage_output_tokens, usage_reasoning_tokens,
@@ -71,6 +72,9 @@ impl BotStore for SqliteBotStore {
             .map(serde_json::to_string)
             .transpose()
             .map_err(|err| map_json_err("serialize bot anchor", &err))?;
+        let policy_json = serde_json::to_string(&rec.policy)
+            .map_err(|err| map_json_err("serialize bot policy", &err))?;
+        let in_roster = i64::from(rec.policy.in_roster);
         let cost = if rec.total_usage.cost_usd.is_finite() && rec.total_usage.cost_usd >= 0.0 {
             rec.total_usage.cost_usd
         } else {
@@ -81,23 +85,25 @@ impl BotStore for SqliteBotStore {
             .write_tx(move |tx| {
                 tx.execute(
                     "INSERT INTO bots (
-                        id, name, role, instructions, status, status_note,
+                        id, name, role, instructions, policy_json, in_roster, status, status_note,
                         compacted_through_id, compacted_summary, anchor_event_id, anchor_json,
                         usage_calls, usage_input_tokens, usage_cached_read, usage_cached_write,
                         usage_output_tokens, usage_reasoning_tokens, usage_cost_usd,
                         created_at, updated_at
                      ) VALUES (
-                        ?1, ?2, ?3, ?4, ?5, ?6,
-                        ?7, ?8, ?9, ?10,
-                        ?11, ?12, ?13, ?14,
-                        ?15, ?16, ?17,
-                        ?18, ?19
+                        ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                        ?9, ?10, ?11, ?12,
+                        ?13, ?14, ?15, ?16,
+                        ?17, ?18, ?19,
+                        ?20, ?21
                      )",
                     params![
                         rec.id.as_str(),
                         rec.name,
                         rec.role,
                         rec.instructions,
+                        policy_json,
+                        in_roster,
                         encode_bot_status(rec.status),
                         rec.status_note,
                         u64_to_i64_sat(rec.compacted_through_id),
@@ -161,6 +167,64 @@ impl BotStore for SqliteBotStore {
                 )
                 .map_err(|err| map_sqlite_err("update bot status", &err))?;
                 Ok(())
+            })
+            .await
+    }
+
+    async fn patch(&self, id: &BotId, patch: &BotPatch, updated_at: i64) -> Result<BotRecord> {
+        let bot_id = id.clone();
+        let patch = patch.clone();
+        self.db
+            .write_tx(move |tx| {
+                let raw: Option<RawBotRecord> = tx
+                    .query_row(
+                        "SELECT id, name, role, instructions, policy_json, status, status_note,
+                                compacted_through_id, compacted_summary, anchor_json,
+                                usage_calls, usage_input_tokens, usage_cached_read,
+                                usage_cached_write, usage_output_tokens, usage_reasoning_tokens,
+                                usage_cost_usd, created_at, updated_at
+                         FROM bots
+                         WHERE id = ?1",
+                        params![bot_id.as_str()],
+                        read_bot_record_row,
+                    )
+                    .optional()
+                    .map_err(|err| map_sqlite_err("lookup bot for patch", &err))?;
+                let Some(raw) = raw else {
+                    return Err(KernelError::BotNotFound(bot_id));
+                };
+                let mut record = raw.into_record()?;
+                if record.status.is_closed() {
+                    return Err(KernelError::BotClosed(bot_id));
+                }
+                record
+                    .apply_patch(&patch, updated_at)
+                    .map_err(KernelError::InvalidArgument)?;
+                let policy_json = serde_json::to_string(&record.policy)
+                    .map_err(|err| map_json_err("serialize patched bot policy", &err))?;
+                let in_roster = i64::from(record.policy.in_roster);
+
+                tx.execute(
+                    "UPDATE bots
+                     SET name = ?1,
+                         role = ?2,
+                         instructions = ?3,
+                         policy_json = ?4,
+                         in_roster = ?5,
+                         updated_at = ?6
+                     WHERE id = ?7",
+                    params![
+                        record.name,
+                        record.role,
+                        record.instructions,
+                        policy_json,
+                        in_roster,
+                        record.updated_at,
+                        bot_id.as_str(),
+                    ],
+                )
+                .map_err(|err| map_sqlite_err("patch bot", &err))?;
+                Ok(record)
             })
             .await
     }
@@ -294,7 +358,7 @@ impl BotStore for SqliteBotStore {
                     .prepare_cached(
                         "SELECT id, name, role, status, status_note, updated_at
                          FROM bots
-                         WHERE status != 'closed'
+                         WHERE status != 'closed' AND in_roster = 1
                          ORDER BY CASE WHEN status = 'running' THEN 0 ELSE 1 END ASC,
                                   updated_at DESC,
                                   id DESC
@@ -332,6 +396,10 @@ impl BotStore for SqliteBotStore {
                 if let Some(status) = q.status {
                     sql.push_str(" AND status = ?");
                     bind_vals.push(SqlValue::Text(encode_bot_status(status).to_owned()));
+                }
+                if let Some(in_roster) = q.in_roster {
+                    sql.push_str(" AND in_roster = ?");
+                    bind_vals.push(SqlValue::Integer(i64::from(in_roster)));
                 }
                 if let Some(kw) = q
                     .keyword
@@ -394,6 +462,7 @@ struct RawBotRecord {
     name: String,
     role: String,
     instructions: Option<String>,
+    policy_json: String,
     status: String,
     status_note: Option<String>,
     compacted_through_id: i64,
@@ -419,6 +488,8 @@ impl RawBotRecord {
             )
         })?;
         let status = decode_bot_status(&self.status)?;
+        let policy: BotPolicy = serde_json::from_str(&self.policy_json)
+            .map_err(|err| map_json_err("deserialize bot policy", &err))?;
         let anchor: Option<BotAnchor> = self
             .anchor_json
             .as_deref()
@@ -430,6 +501,7 @@ impl RawBotRecord {
             name: self.name,
             role: self.role,
             instructions: self.instructions,
+            policy,
             status,
             status_note: self.status_note,
             compacted_through_id: i64_to_u64_sat(self.compacted_through_id),
@@ -456,20 +528,21 @@ fn read_bot_record_row(row: &Row<'_>) -> rusqlite::Result<RawBotRecord> {
         name: row.get(1)?,
         role: row.get(2)?,
         instructions: row.get(3)?,
-        status: row.get(4)?,
-        status_note: row.get(5)?,
-        compacted_through_id: row.get(6)?,
-        compacted_summary: row.get(7)?,
-        anchor_json: row.get(8)?,
-        usage_calls: row.get(9)?,
-        usage_input_tokens: row.get(10)?,
-        usage_cached_read: row.get(11)?,
-        usage_cached_write: row.get(12)?,
-        usage_output_tokens: row.get(13)?,
-        usage_reasoning_tokens: row.get(14)?,
-        usage_cost_usd: row.get(15)?,
-        created_at: row.get(16)?,
-        updated_at: row.get(17)?,
+        policy_json: row.get(4)?,
+        status: row.get(5)?,
+        status_note: row.get(6)?,
+        compacted_through_id: row.get(7)?,
+        compacted_summary: row.get(8)?,
+        anchor_json: row.get(9)?,
+        usage_calls: row.get(10)?,
+        usage_input_tokens: row.get(11)?,
+        usage_cached_read: row.get(12)?,
+        usage_cached_write: row.get(13)?,
+        usage_output_tokens: row.get(14)?,
+        usage_reasoning_tokens: row.get(15)?,
+        usage_cost_usd: row.get(16)?,
+        created_at: row.get(17)?,
+        updated_at: row.get(18)?,
     })
 }
 
