@@ -41,7 +41,6 @@ o-machine/
 │   ├── voice/              # Full-duplex realtime voice bridge (e.g. LiveKit / Pipecat)
 │   └── web · desktop · mobile  # Multi-platform visual & companion surfaces
 ├── deploy/                 # Multi-platform packaging, installers, and deployment manifests
-│   └── workspace-sidecar/  # Unprivileged Cloud Linux Sidecar Dockerfile, docker-compose.example.yml, and operator guide for `oms-ext-workspace`
 ├── docs/                   # Architecture map, testing policy, specs, MADR decisions, postmortems
 └── scripts/                # Deterministic repository governance gates
 ```
