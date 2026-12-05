@@ -281,64 +281,31 @@ impl OutputSpool {
         guard.dropped_bytes = guard.dropped_bytes.saturating_add(count);
     }
 
-    /// Advances the incremental read cursor to the current end of output (called when `exec`
-    /// hands off `output` to a background transition so the next `proc(id)` returns only
-    /// subsequent output).
-    pub fn mark_cursor_at_end(&self) {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.read_cursor = guard.total_bytes;
-    }
-
     /// Produces a UTF-8-safe head+tail preview bounded to `max_inline_bytes`.
     #[must_use]
     pub fn snapshot_inline(&self, max_inline_bytes: usize) -> InlineOutputSnapshot {
-        let budget = max_inline_bytes.max(128);
         let guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        snapshot_inline_locked(&guard, max_inline_bytes)
+    }
 
-        let total = guard.total_bytes;
-        let dropped = guard.dropped_bytes;
-        let total_usize = usize::try_from(total).unwrap_or(usize::MAX);
-
-        if guard.tail_start_offset == 0 && total_usize <= budget {
-            let all = copy_deque_range(&guard.tail, 0, guard.tail.len());
-            return InlineOutputSnapshot {
-                text: lossy_utf8_prefix(&all, budget),
-                total_bytes: total,
-                truncated_bytes: 0,
-                dropped_bytes: dropped,
-            };
-        }
-
-        let head_budget = (budget / 3).min(guard.head.len());
-        let head_text = lossy_utf8_prefix(&guard.head, head_budget);
-        let head_used = head_text.len();
-
-        let reserve_marker = 64_usize;
-        let tail_budget = budget.saturating_sub(head_used + reserve_marker);
-        let tail_start = guard.tail.len().saturating_sub(tail_budget);
-        let tail_raw = copy_deque_range(&guard.tail, tail_start, guard.tail.len());
-        let tail_text = lossy_utf8_suffix(&tail_raw, tail_budget);
-
-        let shown = u64::try_from(head_text.len().saturating_add(tail_text.len())).unwrap_or(total);
-        let omitted = total.saturating_sub(shown);
-        let text = if omitted == 0 {
-            format!("{head_text}{tail_text}")
-        } else {
-            format!("{head_text}\n... [truncated {omitted} bytes] ...\n{tail_text}")
-        };
-
-        InlineOutputSnapshot {
-            text,
-            total_bytes: total,
-            truncated_bytes: omitted,
-            dropped_bytes: dropped,
-        }
+    /// Atomically produces a bounded head+tail preview and advances the incremental `read_cursor`
+    /// to the exact end of the snapshotted output under a single lock, preventing bytes written
+    /// concurrently during foreground-to-background handoff from being silently skipped.
+    #[must_use]
+    pub fn snapshot_inline_and_advance_cursor(
+        &self,
+        max_inline_bytes: usize,
+    ) -> InlineOutputSnapshot {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let snap = snapshot_inline_locked(&guard, max_inline_bytes);
+        guard.read_cursor = guard.total_bytes;
+        snap
     }
 
     /// Reads fresh output emitted after the internal `read_cursor` up to `max_bytes`, advancing
@@ -522,6 +489,48 @@ impl DiskSpoolWriter {
             self.file = None;
         }
         len.saturating_sub(u64::try_from(to_write).unwrap_or(0))
+    }
+}
+
+fn snapshot_inline_locked(guard: &SpoolInner, max_inline_bytes: usize) -> InlineOutputSnapshot {
+    let budget = max_inline_bytes.max(128);
+    let total = guard.total_bytes;
+    let dropped = guard.dropped_bytes;
+    let total_usize = usize::try_from(total).unwrap_or(usize::MAX);
+
+    if guard.tail_start_offset == 0 && total_usize <= budget {
+        let all = copy_deque_range(&guard.tail, 0, guard.tail.len());
+        return InlineOutputSnapshot {
+            text: lossy_utf8_prefix(&all, budget),
+            total_bytes: total,
+            truncated_bytes: 0,
+            dropped_bytes: dropped,
+        };
+    }
+
+    let head_budget = (budget / 3).min(guard.head.len());
+    let head_text = lossy_utf8_prefix(&guard.head, head_budget);
+    let head_used = head_text.len();
+
+    let reserve_marker = 64_usize;
+    let tail_budget = budget.saturating_sub(head_used + reserve_marker);
+    let tail_start = guard.tail.len().saturating_sub(tail_budget);
+    let tail_raw = copy_deque_range(&guard.tail, tail_start, guard.tail.len());
+    let tail_text = lossy_utf8_suffix(&tail_raw, tail_budget);
+
+    let shown = u64::try_from(head_text.len().saturating_add(tail_text.len())).unwrap_or(total);
+    let omitted = total.saturating_sub(shown);
+    let text = if omitted == 0 {
+        format!("{head_text}{tail_text}")
+    } else {
+        format!("{head_text}\n... [truncated {omitted} bytes] ...\n{tail_text}")
+    };
+
+    InlineOutputSnapshot {
+        text,
+        total_bytes: total,
+        truncated_bytes: omitted,
+        dropped_bytes: dropped,
     }
 }
 

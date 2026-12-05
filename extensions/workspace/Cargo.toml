@@ -49,8 +49,10 @@ host = [
     "sdk/ext-daemon",
     "host/process",
     "dep:infer",
+    "dep:landlock",
     "dep:process-wrap",
     "dep:rand",
+    "dep:rustix",
     "dep:strip-ansi-escapes",
     "dep:tokio",
     "dep:tracing",
@@ -80,6 +82,7 @@ zeroize = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = { workspace = true, optional = true }
+rustix = { workspace = true, optional = true, features = ["process"] }
 
 [dev-dependencies]
 gateway = { workspace = true, features = ["server"] }

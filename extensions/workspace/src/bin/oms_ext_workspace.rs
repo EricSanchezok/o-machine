@@ -15,7 +15,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::parser::ValueSource;
+use clap::{Args, CommandFactory as _, FromArgMatches as _, Parser, Subcommand, ValueEnum};
 use om_ext_workspace::env::{
     OMACHINE_WORKSPACE_CLAIM, OMACHINE_WORKSPACE_DIR, OMACHINE_WORKSPACE_ENDPOINT,
     OMACHINE_WORKSPACE_GROUP, OMACHINE_WORKSPACE_MOUNTS, OMACHINE_WORKSPACE_PASS_ENV,
@@ -156,7 +157,16 @@ impl fmt::Debug for ServeArgs {
 }
 
 fn main() -> ExitCode {
-    let cli = DaemonCli::parse();
+    let matches = DaemonCli::command().get_matches();
+    let workdir_explicit_cli = matches
+        .subcommand_matches("serve")
+        .unwrap_or(&matches)
+        .value_source("workdir")
+        == Some(ValueSource::CommandLine);
+    let cli = match DaemonCli::from_arg_matches(&matches) {
+        Ok(cli) => cli,
+        Err(err) => err.exit(),
+    };
     if let Some(DaemonCommand::ExecChild(args)) = cli.command {
         return run_exec_child_dispatch(&args.plan_json);
     }
@@ -179,7 +189,7 @@ fn main() -> ExitCode {
         }
     };
 
-    if let Err(err) = rt.block_on(run_serve(serve_args)) {
+    if let Err(err) = rt.block_on(run_serve(serve_args, workdir_explicit_cli)) {
         error!(error = %err, "oms-ext-workspace exited with error");
         eprintln!("oms-ext-workspace: {err}");
         return ExitCode::FAILURE;
@@ -200,8 +210,9 @@ fn run_exec_child_dispatch(plan_json: &str) -> ExitCode {
     }
 }
 
-async fn run_serve(args: ServeArgs) -> Result<()> {
-    let resolved = resolve_connection_and_mounts(&args)?;
+async fn run_serve(args: ServeArgs, workdir_explicit_cli: bool) -> Result<()> {
+    let non_dumpable = om_ext_workspace::platform::harden_daemon_process();
+    let resolved = resolve_connection_and_mounts(&args, workdir_explicit_cli)?;
 
     let config = WorkspaceConfig {
         mounts: resolved.mounts,
@@ -252,6 +263,7 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         sandbox_level = ?sandbox.effective_level,
         landlock_active = sandbox.landlock_active,
         oom_score_adj_active = sandbox.oom_score_adj_active,
+        non_dumpable,
         sandbox_note = %sandbox.note,
         "oms-ext-workspace initialized"
     );
@@ -270,7 +282,10 @@ struct ResolvedDaemonConfig {
     register_control_namespace: bool,
 }
 
-fn resolve_connection_and_mounts(args: &ServeArgs) -> Result<ResolvedDaemonConfig> {
+fn resolve_connection_and_mounts(
+    args: &ServeArgs,
+    workdir_explicit_cli: bool,
+) -> Result<ResolvedDaemonConfig> {
     let standalone_mode = !args.endpoints.is_empty() || args.token.is_some();
 
     if !standalone_mode && has_supervised_env() {
@@ -278,7 +293,11 @@ fn resolve_connection_and_mounts(args: &ServeArgs) -> Result<ResolvedDaemonConfi
         let omachine = supervised.build_client().map_err(|err| {
             WorkspaceError::Transport(format!("build OMachineClient failed: {err}"))
         })?;
-        let mounts = resolve_mounts(args, Some(supervised.workspace_dir.clone()))?;
+        let mounts = resolve_mounts(
+            args,
+            workdir_explicit_cli,
+            Some(supervised.workspace_dir.clone()),
+        )?;
         let spool_dir = args
             .spool_dir
             .clone()
@@ -328,7 +347,7 @@ fn resolve_connection_and_mounts(args: &ServeArgs) -> Result<ResolvedDaemonConfi
     let omachine = OMachineClient::new(client_cfg)
         .map_err(|err| WorkspaceError::Transport(format!("build OMachineClient failed: {err}")))?;
 
-    let mounts = resolve_mounts(args, None)?;
+    let mounts = resolve_mounts(args, workdir_explicit_cli, None)?;
     let spool_dir = args.spool_dir.clone().unwrap_or_else(default_spool_dir);
 
     Ok(ResolvedDaemonConfig {
@@ -340,7 +359,11 @@ fn resolve_connection_and_mounts(args: &ServeArgs) -> Result<ResolvedDaemonConfi
     })
 }
 
-fn resolve_mounts(args: &ServeArgs, fallback_dir: Option<PathBuf>) -> Result<Vec<WorkspaceMount>> {
+fn resolve_mounts(
+    args: &ServeArgs,
+    workdir_explicit_cli: bool,
+    fallback_dir: Option<PathBuf>,
+) -> Result<Vec<WorkspaceMount>> {
     let mut mounts = Vec::new();
     for spec in &args.mounts {
         let trimmed = spec.trim();
@@ -350,7 +373,7 @@ fn resolve_mounts(args: &ServeArgs, fallback_dir: Option<PathBuf>) -> Result<Vec
     }
 
     if let Some(workdir) = args.workdir.clone().or(fallback_dir)
-        && (mounts.is_empty() || args.workdir.is_some())
+        && (mounts.is_empty() || workdir_explicit_cli)
     {
         mounts.push(WorkspaceMount::new(
             args.group.clone(),

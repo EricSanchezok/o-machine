@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use om_ext_workspace::env::build_sanitized_child_env;
+use om_ext_workspace::env::{build_sanitized_child_env, resolve_default_spool_dir_from};
 use om_ext_workspace::path::sanitize_relative_path;
 use om_ext_workspace::platform::{
     LandlockRuleKind, build_linux_sandbox_plan, classify_landlock_rule, parse_cgroup_oom_kill_count,
@@ -339,6 +339,12 @@ fn linux_sandbox_plan_landlock_rule_classification_and_cgroup_parser() {
         plan.read_only_paths
             .contains(&Path::new("/usr").to_path_buf())
     );
+    assert!(
+        !plan
+            .read_only_paths
+            .contains(&Path::new("/var/lib").to_path_buf()),
+        "/var/lib must not be blanket-exposed read-only to sandboxed children"
+    );
 
     let disabled = build_linux_sandbox_plan(
         "echo hi".to_owned(),
@@ -375,4 +381,66 @@ fn detect_mime_uses_magic_bytes_then_extensions_then_utf8_sniff() {
         detect_mime(Path::new("blob.unknown"), &[0x00, 0xFF, 0xFE, 0x01]),
         "application/octet-stream"
     );
+}
+
+#[test]
+fn default_spool_dir_prefers_xdg_or_home_outside_shared_tmp() {
+    let fallback = Path::new("/tmp");
+
+    let from_state = resolve_default_spool_dir_from(
+        |k| match k {
+            "XDG_STATE_HOME" => Some("/home/ws/.local/state".to_owned()),
+            "HOME" => Some("/home/ws".to_owned()),
+            _ => None,
+        },
+        fallback,
+    );
+    assert_eq!(
+        from_state,
+        Path::new("/home/ws/.local/state/om-ext-workspace/spools")
+    );
+
+    let from_cache = resolve_default_spool_dir_from(
+        |k| match k {
+            "XDG_CACHE_HOME" => Some("/var/cache/ws".to_owned()),
+            "HOME" => Some("/home/ws".to_owned()),
+            _ => None,
+        },
+        fallback,
+    );
+    assert_eq!(
+        from_cache,
+        Path::new("/var/cache/ws/om-ext-workspace/spools")
+    );
+
+    let from_home =
+        resolve_default_spool_dir_from(|k| (k == "HOME").then(|| "/home/ws".to_owned()), fallback);
+    assert_eq!(
+        from_home,
+        Path::new("/home/ws/.cache/om-ext-workspace/spools")
+    );
+
+    let from_fallback = resolve_default_spool_dir_from(|_| None, fallback);
+    assert_eq!(from_fallback, Path::new("/tmp/om-ext-workspace/spools"));
+}
+
+#[test]
+fn snapshot_inline_and_advance_cursor_hands_off_cleanly() {
+    let spool = OutputSpool::new(SpoolConfig {
+        ram_ring_bytes: 4 * 1024,
+        head_preview_bytes: 1024,
+        spool_path: None,
+        max_spool_file_bytes: 0,
+    });
+
+    spool.push_folded(b"phase-1\n");
+    let snap = spool.snapshot_inline_and_advance_cursor(1024);
+    assert_eq!(snap.text, "phase-1\n");
+    assert!(!spool.has_unread());
+
+    spool.push_folded(b"phase-2\n");
+    assert!(spool.has_unread());
+    let next = spool.read_incremental(1024);
+    assert_eq!(next.text, "phase-2\n");
+    assert!(!spool.has_unread());
 }

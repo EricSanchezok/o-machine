@@ -30,9 +30,9 @@ pub struct LaunchSpec {
     pub command: String,
     /// Canonical working directory strictly inside the mounted workspace.
     pub cwd: PathBuf,
-    /// Canonical root of the mounted workspace (used as Landlock RW boundary & `HOME`).
+    /// Canonical root of the mounted workspace (used as Landlock RW boundary).
     pub workspace_root: PathBuf,
-    /// Private per-process temporary directory (`TMPDIR`, strictly outside user workdirs).
+    /// Private per-process temporary directory (`TMPDIR` + isolated child `HOME` at `<temp_dir>/home`, strictly outside user workdirs).
     pub temp_dir: PathBuf,
     /// Sanitized environment variables (already stripped of `OMACHINE_*` and secrets).
     pub env: BTreeMap<String, String>,
@@ -100,7 +100,8 @@ pub struct LinuxSandboxPlan {
 }
 
 /// Standard Linux read-only system paths required for common CLI/Python/Node/Rust toolchains
-/// inside unprivileged containers without exposing host secrets or `oms` directories.
+/// inside unprivileged containers without exposing host secrets, `oms` directories, or `/var/lib`
+/// service/spool state.
 pub const LINUX_LANDLOCK_RO_DEFAULTS: &[&str] = &[
     "/usr",
     "/lib",
@@ -112,7 +113,6 @@ pub const LINUX_LANDLOCK_RO_DEFAULTS: &[&str] = &[
     "/proc",
     "/sys",
     "/var/cache",
-    "/var/lib",
     "/dev",
 ];
 
@@ -200,6 +200,21 @@ pub const NON_INTERACTIVE_ENV_DEFAULTS: &[(&str, &str)] = &[
     ("TERM", "dumb"),
     ("PYTHONUNBUFFERED", "1"),
 ];
+
+/// Applies OS-specific daemon-process hardening at startup (on Linux, sets
+/// `PR_SET_DUMPABLE = NotDumpable` via safe `rustix` so same-UID child commands cannot read
+/// `/proc/<daemon_pid>/environ` or inspect daemon memory). Returns `true` when applied.
+#[must_use]
+pub fn harden_daemon_process() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        unix::linux::harden_daemon_process()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
 
 /// Probes the current OS sandbox posture at startup, failing fast if `SandboxMode::Strict` cannot
 /// be satisfied on this host.

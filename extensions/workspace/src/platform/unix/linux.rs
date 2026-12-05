@@ -14,6 +14,7 @@ use landlock::{
     ABI, Access, AccessFs, BitFlags, CompatLevel, Compatible as _, PathBeneath, PathFd, Ruleset,
     RulesetAttr as _, RulesetCreatedAttr as _, RulesetStatus,
 };
+use rustix::process::{DumpableBehavior, set_dumpable_behavior};
 use tokio::process::Command;
 
 use crate::contract::{Result, SandboxLevel, SandboxMode, SandboxReport, WorkspaceError};
@@ -28,6 +29,14 @@ pub const EXEC_CHILD_SUBCOMMAND: &str = "_exec-child";
 const OOM_SCORE_ADJ_PATH: &str = "/proc/self/oom_score_adj";
 const CGROUP_MEMORY_EVENTS_PATH: &str = "/sys/fs/cgroup/memory.events";
 const TARGET_LANDLOCK_ABI: ABI = ABI::V5;
+
+/// Marks the `oms-ext-workspace` daemon non-dumpable (`PR_SET_DUMPABLE = 0`) so same-UID
+/// non-root child processes cannot read `/proc/<daemon_pid>/environ` or attach via `ptrace`,
+/// while keeping `/proc/self/*` functional for child toolchains (`cargo`, `python3`, `node`).
+#[must_use]
+pub fn harden_daemon_process() -> bool {
+    set_dumpable_behavior(DumpableBehavior::NotDumpable).is_ok()
+}
 
 /// Probes Linux Landlock ABI availability and `/proc/self/oom_score_adj` writability at startup.
 pub fn probe_sandbox(mode: SandboxMode, self_exe_available: bool) -> Result<SandboxReport> {

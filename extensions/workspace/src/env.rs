@@ -104,7 +104,7 @@ pub const WORKSPACE_ENV_SPECS: &[EnvVarSpec] = &[
     EnvVarSpec {
         name: OMACHINE_WORKSPACE_SPOOL_DIR,
         scope: "workspace.sidecar",
-        default_hint: "<OS temp dir>/om-ext-workspace",
+        default_hint: "<XDG state/cache or HOME/.cache>/om-ext-workspace/spools",
         sensitive: false,
         description: "Private temporary directory for bounded process log spools",
     },
@@ -240,11 +240,37 @@ pub fn current_exe_path() -> Option<PathBuf> {
     std::env::current_exe().ok()
 }
 
-/// Resolves the default private spool directory inside the OS temporary directory.
+/// Pure resolver for the default private spool directory, placing spools outside `/tmp`
+/// (under `XDG_STATE_HOME`, `XDG_CACHE_HOME`, or `HOME/.cache`) whenever available so Linux
+/// Landlock RW access to `/tmp` never exposes other processes' spool logs.
+#[cfg(feature = "host")]
+#[must_use]
+pub fn resolve_default_spool_dir_from<F>(
+    mut lookup: F,
+    fallback_temp_dir: &std::path::Path,
+) -> PathBuf
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    for var in ["XDG_STATE_HOME", "XDG_CACHE_HOME"] {
+        if let Some(dir) = lookup(var).filter(|v| !v.trim().is_empty()) {
+            return PathBuf::from(dir).join("om-ext-workspace").join("spools");
+        }
+    }
+    if let Some(home) = lookup("HOME").filter(|v| !v.trim().is_empty()) {
+        return PathBuf::from(home)
+            .join(".cache")
+            .join("om-ext-workspace")
+            .join("spools");
+    }
+    fallback_temp_dir.join("om-ext-workspace").join("spools")
+}
+
+/// Resolves the default private spool directory outside shared `/tmp` when XDG/HOME is set.
 #[cfg(feature = "host")]
 #[must_use]
 pub fn default_spool_dir() -> PathBuf {
-    std::env::temp_dir().join("om-ext-workspace")
+    resolve_default_spool_dir_from(|key| std::env::var(key).ok(), &std::env::temp_dir())
 }
 
 /// Auto-detects [`ColorMode`] for `om-workspace` from `stdout` TTY state and `NO_COLOR`.

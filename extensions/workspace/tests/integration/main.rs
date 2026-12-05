@@ -906,3 +906,43 @@ fn assert_pipeline_results(
         saw_attached_png,
     ))
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn child_home_is_isolated_outside_workspace_root() -> TestResult {
+    let tmp = tempdir()?;
+    let pm = make_local_manager(tmp.path(), WorkspaceLimits::default())?;
+    let cancel = CancelToken::new();
+
+    let res = pm
+        .exec(
+            ExecRequest {
+                cmd: "touch \"$HOME/.tool-cache-marker\" && printf '%s' \"$HOME\"".to_owned(),
+                cwd: None,
+                yield_ms: Some(5_000),
+                background: false,
+                interactive: false,
+            },
+            Actor::Foreground,
+            &cancel,
+            None,
+        )
+        .await?;
+
+    assert_eq!(res.state, ProcessState::Exited);
+    assert_eq!(res.exit_code, Some(0));
+
+    let ws_canon = std::fs::canonicalize(tmp.path().join("workspace"))?;
+    let reported_home = std::path::Path::new(res.output.trim());
+    assert_ne!(
+        reported_home, ws_canon,
+        "child HOME must not overwrite or point to workspace_root"
+    );
+    assert!(
+        !ws_canon.join(".tool-cache-marker").exists(),
+        "child HOME dotfiles must never pollute workspace_root"
+    );
+
+    pm.shutdown().await;
+    Ok(())
+}

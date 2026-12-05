@@ -665,8 +665,7 @@ impl ProcessManager {
     ) -> ExecResponse {
         let inline = entry
             .spool
-            .snapshot_inline(self.limits.effective_inline_output_bytes());
-        entry.spool.mark_cursor_at_end();
+            .snapshot_inline_and_advance_cursor(self.limits.effective_inline_output_bytes());
         ExecResponse {
             state: ProcessState::Running,
             proc_id: Some(entry.proc_id.clone()),
