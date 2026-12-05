@@ -38,7 +38,11 @@ fn extension_manifest_declares_minimal_permissions() -> TestResult {
     assert_eq!(manifest.extension.id.as_str(), "mcp");
     assert_eq!(manifest.runtime.command.as_deref(), Some("bin/oms-ext-mcp"));
     assert_eq!(manifest.runtime.cli_command.as_deref(), Some("bin/om-mcp"));
-    assert!(manifest.runtime.pass_env.is_empty());
+    assert!(
+        manifest.runtime.pass_env.is_empty(),
+        "unexpected pass_env: {:?}",
+        manifest.runtime.pass_env
+    );
     assert_eq!(MCP_STATE_PREFIX, "server:");
 
     let perms = manifest.to_permissions();
@@ -52,7 +56,10 @@ fn extension_manifest_declares_minimal_permissions() -> TestResult {
         BTreeSet::from([SyscallScope::Storage, SyscallScope::Secrets])
     );
     assert!(perms.hook_points.is_empty());
-    assert!(!om_ext_mcp::env::ENV_SPECS.is_empty());
+    assert!(
+        !om_ext_mcp::env::ENV_SPECS.is_empty(),
+        "expected non-empty MCP ENV_SPECS"
+    );
     Ok(())
 }
 

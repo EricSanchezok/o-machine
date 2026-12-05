@@ -303,7 +303,11 @@ async fn secret_store_conformance() -> TestResult {
     assert!(bounded.set("mcp", "k2", "x".to_owned()).await.is_err());
 
     assert_eq!(secrets.clear_namespace("mcp").await?, 1);
-    assert!(secrets.list_keys("mcp").await?.is_empty());
+    let cleared_keys = secrets.list_keys("mcp").await?;
+    assert!(
+        cleared_keys.is_empty(),
+        "expected no keys after clear_namespace: {cleared_keys:?}"
+    );
     // Clearing `mcp` must never touch `memory`.
     assert_eq!(
         secrets.get("memory", "api_key").await?.as_deref(),

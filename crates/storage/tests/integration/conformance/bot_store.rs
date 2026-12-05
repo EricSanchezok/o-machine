@@ -277,7 +277,11 @@ async fn verify_roster_and_keyset_pagination(store: &Arc<dyn BotStore>) -> TestR
     }
 
     // Roster excludes Closed, ranks Running strictly ahead of Idle/Failed, then (updated_at DESC, id DESC).
-    assert!(store.list_roster(0).await?.is_empty());
+    let zero_roster = store.list_roster(0).await?;
+    assert!(
+        zero_roster.is_empty(),
+        "expected empty roster for limit 0: {zero_roster:?}"
+    );
     let roster = store.list_roster(4).await?;
     assert_eq!(
         roster.iter().map(|b| b.id.as_str()).collect::<Vec<_>>(),
@@ -291,7 +295,11 @@ async fn verify_roster_and_keyset_pagination(store: &Arc<dyn BotStore>) -> TestR
             ..BotQuery::default()
         })
         .await?;
-    assert!(empty.items.is_empty());
+    assert!(
+        empty.items.is_empty(),
+        "expected empty query page for limit 0: {:?}",
+        empty.items
+    );
     assert!(empty.next_cursor.is_none());
 
     // Unicode + case-insensitive keyword filter.

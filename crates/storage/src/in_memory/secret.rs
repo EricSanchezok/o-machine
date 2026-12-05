@@ -131,8 +131,7 @@ impl SecretStore for InMemorySecretStore {
         }
         Ok(read_lock(&self.namespaces)
             .get(namespace)
-            .map(|ns| ns.keys().cloned().collect())
-            .unwrap_or_default())
+            .map_or_default(|ns| ns.keys().cloned().collect()))
     }
 
     async fn clear_namespace(&self, namespace: &str) -> Result<usize> {

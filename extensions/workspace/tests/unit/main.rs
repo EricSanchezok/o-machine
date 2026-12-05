@@ -277,15 +277,15 @@ fn output_spool_stays_bounded_under_large_flood_and_tracks_incremental_cursor() 
 
     let first = spool.read_incremental(2048);
     assert!(first.skipped_bytes > 0);
-    assert!(!first.text.is_empty());
+    assert_ne!(first.text, "");
 
     let second = spool.read_incremental(2048);
     assert_eq!(second.skipped_bytes, 0);
-    assert!(!second.text.is_empty());
+    assert_ne!(second.text, "");
     assert!(!second.has_more);
 
     let third = spool.read_incremental(2048);
-    assert!(third.text.is_empty());
+    assert_eq!(third.text, "");
     assert!(!third.has_more);
     assert!(!spool.has_unread());
 

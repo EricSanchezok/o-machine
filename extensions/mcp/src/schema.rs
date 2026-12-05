@@ -117,8 +117,7 @@ pub fn normalize_mcp_input_schema(root: &Map<String, Value>) -> Value {
         let prop_keys: HashSet<String> = obj
             .get("properties")
             .and_then(Value::as_object)
-            .map(|p| p.keys().cloned().collect())
-            .unwrap_or_default();
+            .map_or_default(|p| p.keys().cloned().collect());
         let filtered: Vec<Value> = req
             .iter()
             .filter_map(Value::as_str)

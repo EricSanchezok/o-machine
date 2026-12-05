@@ -75,29 +75,26 @@ fn stream_renderer_emits_tokens_immediately_suppresses_send_noise_and_dedups_own
     assert!(!renderer.is_turn_active());
 
     // Own Ack registers event_id #1 so server echo of our own User event is suppressed.
+    let ack_out = renderer.handle_frame(DataServerFrame::Ack {
+        idempotency_key: "k1".to_owned(),
+        event_id: 1,
+    });
+    assert!(ack_out.is_empty(), "expected no output on Ack: {ack_out:?}");
+    let echo_out = renderer.handle_frame(DataServerFrame::Event {
+        event: Event {
+            id: 1,
+            stream: channel.clone(),
+            source: None,
+            kind: EventKind::User {
+                parts: vec![Part::text("hi")],
+            },
+            interrupted: false,
+            created_at: 1,
+        },
+    });
     assert!(
-        renderer
-            .handle_frame(DataServerFrame::Ack {
-                idempotency_key: "k1".to_owned(),
-                event_id: 1,
-            })
-            .is_empty()
-    );
-    assert!(
-        renderer
-            .handle_frame(DataServerFrame::Event {
-                event: Event {
-                    id: 1,
-                    stream: channel.clone(),
-                    source: None,
-                    kind: EventKind::User {
-                        parts: vec![Part::text("hi")],
-                    },
-                    interrupted: false,
-                    created_at: 1,
-                },
-            })
-            .is_empty()
+        echo_out.is_empty(),
+        "expected own User echo suppressed: {echo_out:?}"
     );
 
     // Partial reasoning token emits IMMEDIATELY (zero newline buffering) with leading gutter.
@@ -143,30 +140,30 @@ fn stream_renderer_emits_tokens_immediately_suppresses_send_noise_and_dedups_own
     assert!(matches!(&tool_out[1], StreamOutput::Block(b) if b.contains("query_bots")));
 
     // Successful `send` wrapper call & result stay silent because Event renders the reply cleanly.
+    let send_call_out = renderer.handle_frame(DataServerFrame::Stream {
+        turn_id: 10,
+        frame: StreamFrame::CapabilityCall {
+            call_id: "c2".to_owned(),
+            name: "send".to_owned(),
+            args: json!({ "target": "cli:macbook", "text": "Hello!" }),
+        },
+    });
     assert!(
-        renderer
-            .handle_frame(DataServerFrame::Stream {
-                turn_id: 10,
-                frame: StreamFrame::CapabilityCall {
-                    call_id: "c2".to_owned(),
-                    name: "send".to_owned(),
-                    args: json!({ "target": "cli:macbook", "text": "Hello!" }),
-                },
-            })
-            .is_empty()
+        send_call_out.is_empty(),
+        "expected send call silent: {send_call_out:?}"
     );
+    let send_res_out = renderer.handle_frame(DataServerFrame::Stream {
+        turn_id: 10,
+        frame: StreamFrame::CapabilityResult {
+            call_id: "c2".to_owned(),
+            name: "send".to_owned(),
+            parts: vec![Part::text("sent")],
+            is_error: false,
+        },
+    });
     assert!(
-        renderer
-            .handle_frame(DataServerFrame::Stream {
-                turn_id: 10,
-                frame: StreamFrame::CapabilityResult {
-                    call_id: "c2".to_owned(),
-                    name: "send".to_owned(),
-                    parts: vec![Part::text("sent")],
-                    is_error: false,
-                },
-            })
-            .is_empty()
+        send_res_out.is_empty(),
+        "expected send result silent: {send_res_out:?}"
     );
 
     // Authoritative assistant Event with both text and Blob renders cleanly as a Block.
@@ -200,24 +197,24 @@ fn stream_renderer_emits_tokens_immediately_suppresses_send_noise_and_dedups_own
     }
 
     // Duplicate Sync containing already-rendered event #2 is skipped.
+    let dup_sync_out = renderer.handle_frame(DataServerFrame::Sync {
+        events: vec![Event {
+            id: 2,
+            stream: channel.clone(),
+            source: None,
+            kind: EventKind::Assistant(AssistantTurn {
+                parts: vec![Part::text("All clear!")],
+                reasoning: Vec::new(),
+                calls: Vec::new(),
+            }),
+            interrupted: false,
+            created_at: 2,
+        }],
+        has_more: false,
+    });
     assert!(
-        renderer
-            .handle_frame(DataServerFrame::Sync {
-                events: vec![Event {
-                    id: 2,
-                    stream: channel.clone(),
-                    source: None,
-                    kind: EventKind::Assistant(AssistantTurn {
-                        parts: vec![Part::text("All clear!")],
-                        reasoning: Vec::new(),
-                        calls: Vec::new(),
-                    }),
-                    interrupted: false,
-                    created_at: 2,
-                }],
-                has_more: false,
-            })
-            .is_empty()
+        dup_sync_out.is_empty(),
+        "expected duplicate Sync skipped: {dup_sync_out:?}"
     );
 
     // Post-reply monologue token followed by StreamFrame::End flushes `\n` and clears turn_active.
@@ -237,16 +234,20 @@ fn stream_renderer_emits_tokens_immediately_suppresses_send_noise_and_dedups_own
     assert!(!renderer.is_turn_active());
 
     // Disabling thinking hides subsequent reasoning deltas.
-    assert!(renderer.set_show_thinking(false).is_empty());
+    let toggle_out = renderer.set_show_thinking(false);
     assert!(
-        renderer
-            .handle_frame(DataServerFrame::Stream {
-                turn_id: 11,
-                frame: StreamFrame::Reasoning {
-                    text: "hidden thought\n".to_owned(),
-                },
-            })
-            .is_empty()
+        toggle_out.is_empty(),
+        "expected no output toggling thinking off: {toggle_out:?}"
+    );
+    let hidden_out = renderer.handle_frame(DataServerFrame::Stream {
+        turn_id: 11,
+        frame: StreamFrame::Reasoning {
+            text: "hidden thought\n".to_owned(),
+        },
+    });
+    assert!(
+        hidden_out.is_empty(),
+        "expected hidden reasoning suppressed: {hidden_out:?}"
     );
     Ok(())
 }
@@ -258,14 +259,11 @@ fn stream_renderer_renders_historical_sync_arriving_after_ack_and_dedups_own_mes
     let mut renderer = StreamRenderer::new(ColorMode::Plain, true);
 
     // An Ack for newly sent event #5 arrives BEFORE initial historical Sync([1, 2, 5]).
-    assert!(
-        renderer
-            .handle_frame(DataServerFrame::Ack {
-                idempotency_key: "k5".to_owned(),
-                event_id: 5,
-            })
-            .is_empty()
-    );
+    let ack5_out = renderer.handle_frame(DataServerFrame::Ack {
+        idempotency_key: "k5".to_owned(),
+        event_id: 5,
+    });
+    assert!(ack5_out.is_empty(), "expected Ack silent: {ack5_out:?}");
 
     let synced = renderer.handle_frame(DataServerFrame::Sync {
         events: vec![

@@ -162,7 +162,7 @@ async fn typed_control_sdk_round_trips_status_config_slots_tokens_bots_usage_and
     let admin = rig.client(TOKEN_CONTROL)?;
 
     let status = admin.status().await?;
-    assert!(!status.models.is_empty());
+    assert!(!status.models.is_empty(), "expected non-empty models list");
 
     let models = admin.runtime().models().await?;
     assert_eq!(models, status.models);
@@ -194,32 +194,45 @@ async fn typed_control_sdk_round_trips_status_config_slots_tokens_bots_usage_and
     assert_eq!(slots.len(), 1);
     assert_eq!(slots[0].slot_id, "persona");
     assert!(admin.slots().delete("persona").await?);
-    assert!(admin.slots().list().await?.is_empty());
+    let remaining_slots = admin.slots().list().await?;
+    assert!(
+        remaining_slots.is_empty(),
+        "expected slots empty after delete: {remaining_slots:?}"
+    );
 
     let roster = admin.bots().roster().await?;
-    assert!(roster.is_empty());
+    assert!(roster.is_empty(), "expected empty roster: {roster:?}");
     let page = admin.bots().query(&BotQuery::default()).await?;
-    assert!(page.items.is_empty());
+    assert!(
+        page.items.is_empty(),
+        "expected empty bot query: {:?}",
+        page.items
+    );
 
     let tokens = admin.tokens().list().await?;
-    assert!(!tokens.is_empty());
+    assert!(!tokens.is_empty(), "expected at least one auth token");
     assert!(!admin.tokens().revoke("nonexistent-token-id").await?);
 
     let summary = admin.telemetry().usage_summary(None, None, None).await?;
     assert_eq!(summary.calls, 0);
+    let usage_rows = admin
+        .telemetry()
+        .usage_list(None, None, None, Some(10))
+        .await?;
     assert!(
-        admin
-            .telemetry()
-            .usage_list(None, None, None, Some(10))
-            .await?
-            .is_empty()
+        usage_rows.is_empty(),
+        "expected no usage rows yet: {usage_rows:?}"
     );
 
     let events = admin
         .timeline()
         .events_since("foreground", 0, Some(20))
         .await?;
-    assert!(events.events.is_empty());
+    assert!(
+        events.events.is_empty(),
+        "expected empty foreground timeline: {:?}",
+        events.events
+    );
     assert!(!events.has_more);
 
     let sweep = admin.blobs().sweep(Some(0)).await?;

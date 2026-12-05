@@ -445,7 +445,11 @@ async fn submit_trigger_saturation_withholds_ui_event_and_idempotent_retry_deliv
         .err()
         .ok_or("expected InboxSaturated")?;
     assert!(matches!(err, KernelError::InboxSaturated { max_depth: 2 }));
-    assert!(drain_channel(&mut rx).is_empty());
+    let drained = drain_channel(&mut rx);
+    assert!(
+        drained.is_empty(),
+        "expected no frames on InboxSaturated: {drained:?}"
+    );
 
     // 2. Drain the fillers and retry with the same idempotency key: delivers once & emits 1 UI Event.
     assert_eq!(kernel.foreground_inbox().drain_ready().len(), 2);
@@ -480,7 +484,11 @@ async fn submit_trigger_saturation_withholds_ui_event_and_idempotent_retry_deliv
         .await?;
     assert!(duplicate.is_duplicate());
     assert_eq!(kernel.foreground_inbox().len(), 1);
-    assert!(drain_channel(&mut rx).is_empty());
+    let dup_drained = drain_channel(&mut rx);
+    assert!(
+        dup_drained.is_empty(),
+        "expected no frames on duplicate retry: {dup_drained:?}"
+    );
     Ok(())
 }
 
@@ -1262,7 +1270,11 @@ async fn assert_bot_attribution_and_stream_isolation(
     assert_eq!(stream_end_turn, finished_turn);
 
     // DataPlane stays 100% pure Foreground: zero Bot stream frames leaked onto DataSession.
-    assert!(drain_channel(data_rx).is_empty());
+    let leaked = drain_channel(data_rx);
+    assert!(
+        leaked.is_empty(),
+        "expected zero Bot frames on DataPlane: {leaked:?}"
+    );
     Ok(())
 }
 

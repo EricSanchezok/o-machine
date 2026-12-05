@@ -350,7 +350,10 @@ async fn run_stdio_e2e_test() -> Result<(), Box<dyn Error>> {
     assert_eq!(audit_json["vault_secret"], "vault_0600_val");
 
     let detail = admin.mcp_get("local_stdio").await?;
-    assert!(!detail.stderr_tail.is_empty());
+    assert!(
+        !detail.stderr_tail.is_empty(),
+        "expected non-empty MCP server stderr_tail"
+    );
     assert!(detail.stderr_tail.len() <= 32);
     assert_eq!(detail.secret_env_keys, vec!["VAULT_SECRET".to_owned()]);
 

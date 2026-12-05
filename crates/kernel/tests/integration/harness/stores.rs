@@ -842,8 +842,7 @@ impl kernel::store::SecretStore for TestSecretStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Ok(map
             .get(namespace)
-            .map(|ns| ns.keys().cloned().collect())
-            .unwrap_or_default())
+            .map_or_default(|ns| ns.keys().cloned().collect()))
     }
 
     async fn clear_namespace(&self, namespace: &str) -> kernel::Result<usize> {

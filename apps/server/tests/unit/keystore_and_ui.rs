@@ -58,7 +58,7 @@ fn terminal_qr_renders_compact_unicode_matrix_for_compact_pairing_uri() -> TestR
     let uri = ticket.to_uri()?;
     let qr = render_terminal_qr(&uri)?;
     let lines: Vec<&str> = qr.lines().collect();
-    assert!(!lines.is_empty());
+    assert!(!lines.is_empty(), "expected non-empty terminal QR output");
     let max_cols = lines
         .iter()
         .map(|line| line.chars().count())

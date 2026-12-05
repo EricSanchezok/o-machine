@@ -251,7 +251,11 @@ async fn mid_stream_cancel_returns_partial_outcome_and_strips_incomplete_tool_ca
 
     assert_eq!(outcome.finish_reason, FinishReason::Cancelled);
     assert_eq!(outcome.turn.parts, vec![Part::text("Halfway ")]);
-    assert!(outcome.turn.calls.is_empty());
+    assert!(
+        outcome.turn.calls.is_empty(),
+        "unexpected calls on cancelled stream: {:?}",
+        outcome.turn.calls
+    );
     assert!(outcome.usage.ttft_ms.is_some());
     Ok(())
 }

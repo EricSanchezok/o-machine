@@ -305,7 +305,8 @@ async fn sqlite_fs_edge_cases_wildcards_u64_max_and_concurrent_blob_sweep_toctou
             .events
             .list_since(Timeline::Foreground, u64::MAX, 10)
             .await?
-            .is_empty()
+            .is_empty(),
+        "expected empty list_since after u64::MAX"
     );
 
     // 3. Concurrent put + sweep_expired TOCTOU stress on identical SHA-256 content:

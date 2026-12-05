@@ -678,7 +678,10 @@ async fn streamable_http_hot_reload_multimodal_progress_cancel_and_pinning() -> 
     assert_eq!(blocked.server.state, McpServerState::PinMismatch);
     assert_eq!(blocked.server.pin_status, McpPinStatus::DriftBlocked);
     assert_eq!(blocked.server.tools_count, 0);
-    assert!(!h.admin.mcp_get("demo").await?.tools.is_empty());
+    assert!(
+        !h.admin.mcp_get("demo").await?.tools.is_empty(),
+        "expected discovered tools preserved while drift-blocked"
+    );
     wait_for_capability(&h.kernel, "ext_mcp_demo__mock_echo", false).await;
     assert!(
         !h.kernel
@@ -704,12 +707,21 @@ async fn streamable_http_hot_reload_multimodal_progress_cancel_and_pinning() -> 
     let disabled = h.admin.mcp_set_enabled("demo", false).await?;
     assert_eq!(disabled.state, McpServerState::Disabled);
     assert_eq!(disabled.tools_count, 0);
-    assert!(h.admin.mcp_get("demo").await?.tools.is_empty());
+    let disabled_detail = h.admin.mcp_get("demo").await?;
+    assert!(
+        disabled_detail.tools.is_empty(),
+        "expected no tools when disabled: {:?}",
+        disabled_detail.tools
+    );
     wait_for_capability(&h.kernel, "ext_mcp_demo__mock_echo", false).await;
 
     let deleted = h.admin.mcp_delete("demo").await?;
     assert!(deleted.removed);
-    assert!(h.admin.mcp_list().await?.is_empty());
+    let remaining = h.admin.mcp_list().await?;
+    assert!(
+        remaining.is_empty(),
+        "expected empty MCP list after delete: {remaining:?}"
+    );
 
     // 6. Clean teardown with zero Arc cycles.
     let mgr_weak = Arc::downgrade(&h.manager);
@@ -959,7 +971,11 @@ async fn headless_oauth21_reactive_401_pkce_relay_and_revoke() -> TestResult {
     let after_revoke = h.admin.mcp_get("oauth_srv").await?;
     assert_eq!(after_revoke.summary.state, McpServerState::NeedsAuth);
     assert_eq!(after_revoke.summary.tools_count, 0);
-    assert!(after_revoke.tools.is_empty());
+    assert!(
+        after_revoke.tools.is_empty(),
+        "expected no tools after OAuth revoke: {:?}",
+        after_revoke.tools
+    );
 
     h.shutdown().await;
     ct.cancel();

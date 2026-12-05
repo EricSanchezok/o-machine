@@ -81,8 +81,14 @@ async fn verify_sorted_window_and_prefix_queries(telemetry: &Arc<dyn Telemetry>)
             .collect::<Vec<_>>(),
         vec![(100, 1), (200, 2)]
     );
-    assert!(telemetry.query_metrics(300, 100, 10).await?.is_empty());
-    assert!(telemetry.query_metrics(100, 300, 0).await?.is_empty());
+    assert!(
+        telemetry.query_metrics(300, 100, 10).await?.is_empty(),
+        "expected empty metrics for inverted time window"
+    );
+    assert!(
+        telemetry.query_metrics(100, 300, 0).await?.is_empty(),
+        "expected empty metrics for limit 0"
+    );
 
     let oracle_traces = telemetry
         .query_traces(100, 400, Some("oracle."), 10)

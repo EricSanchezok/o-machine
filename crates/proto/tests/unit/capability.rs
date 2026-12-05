@@ -202,7 +202,7 @@ fn bot_policy_named_layers_intersect_selectors_and_patch_cleanly() -> TestResult
             CapabilitySelector::Group("repo_a".to_owned()),
         ]
     );
-    assert!(deny.is_empty());
+    assert!(deny.is_empty(), "unexpected deny selectors: {deny:?}");
 
     // Serde round-trip of BotPolicyPatch preserving explicit null removal vs omitted untouched.
     let mut map = BTreeMap::new();

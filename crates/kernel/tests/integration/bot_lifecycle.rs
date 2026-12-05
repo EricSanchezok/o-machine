@@ -1458,11 +1458,10 @@ async fn non_roster_bot_failure_suppresses_foreground_alert() -> TestResult {
 
     // ...while Foreground's inbox stays completely uninterrupted.
     assert!(h.kernel.foreground_inbox().is_empty());
+    let fg_events = h.events.list_since(Timeline::Foreground, 0, 10).await?;
     assert!(
-        h.events
-            .list_since(Timeline::Foreground, 0, 10)
-            .await?
-            .is_empty()
+        fg_events.is_empty(),
+        "expected empty foreground timeline: {fg_events:?}"
     );
     Ok(())
 }

@@ -472,7 +472,11 @@ async fn verify_lifecycle_and_wipe(
     assert_eq!(removed.wiped_secrets, 1);
     assert!(!daemon.layout().extensions_dir().join("probe").exists());
     assert!(!daemon.layout().secrets_dir().join("probe.vault").exists());
-    assert!(admin.extensions().list().await?.is_empty());
+    let remaining = admin.extensions().list().await?;
+    assert!(
+        remaining.is_empty(),
+        "expected no extensions after remove: {remaining:?}"
+    );
     Ok(())
 }
 

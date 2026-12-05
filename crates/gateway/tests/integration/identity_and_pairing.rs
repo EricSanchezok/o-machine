@@ -63,7 +63,11 @@ async fn device_a_issues_qr_ticket_and_device_b_pairs_verifies_and_chats() -> Te
     );
 
     // Ticket is consumed and gone from active list.
-    assert!(device_a.pairing().list().await?.is_empty());
+    let active_tickets = device_a.pairing().list().await?;
+    assert!(
+        active_tickets.is_empty(),
+        "expected consumed ticket absent: {active_tickets:?}"
+    );
 
     // 3. Device B enforces least-privilege: cannot invoke Control Plane RPCs.
     let forbidden = paired.client.control("status", json!({})).await;

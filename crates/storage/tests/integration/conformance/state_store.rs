@@ -35,7 +35,10 @@ async fn verify_crud_typed_and_prefix_scan(store: &Arc<dyn StateStore>) -> TestR
     store.set("other:a", json!(99)).await?;
 
     assert_eq!(store.get("app:a").await?, Some(json!(1)));
-    assert!(store.scan("app:", 0).await?.is_empty());
+    assert!(
+        store.scan("app:", 0).await?.is_empty(),
+        "expected empty scan for limit 0"
+    );
 
     let scanned = store.scan("app:", 2).await?;
     assert_eq!(

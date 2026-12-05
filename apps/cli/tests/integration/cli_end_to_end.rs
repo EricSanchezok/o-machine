@@ -340,7 +340,11 @@ async fn cli_closed_loop_pairing_ask_blob_and_control_plane_against_live_server(
         &created.summary.ticket_id,
     ])?)
     .await?;
-    assert!(target.client.pairing().list().await?.is_empty());
+    let tickets = target.client.pairing().list().await?;
+    assert!(
+        tickets.is_empty(),
+        "expected no pairing tickets after revoke: {tickets:?}"
+    );
 
     // 4. Execute multimodal `ask` with real local `--attach` file -> receives explicit Foreground reply.
     let ask_outcome = execute_ask(
@@ -439,7 +443,11 @@ async fn cli_closed_loop_pairing_ask_blob_and_control_plane_against_live_server(
     verify_bot_cli_and_bidirectional_events(&target, &cli_dir_str).await?;
 
     // 8. Verify fresh minimal `oms` starts with zero built-in extensions.
-    assert!(target.client.extensions().list().await?.is_empty());
+    let extensions = target.client.extensions().list().await?;
+    assert!(
+        extensions.is_empty(),
+        "expected zero built-in extensions: {extensions:?}"
+    );
 
     daemon.shutdown().await?;
     Ok(())

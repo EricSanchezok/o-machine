@@ -112,7 +112,10 @@ async fn static_slots_sort_deterministically_hooks_target_zone_3a_and_kernel_shu
         .await?;
     assert_eq!(usage.calls, 1);
     let metrics_points = h.telemetry.query_metrics(0, i64::MAX, 16).await?;
-    assert!(!metrics_points.is_empty());
+    assert!(
+        !metrics_points.is_empty(),
+        "expected sampled runtime metrics points"
+    );
     assert_eq!(h.telemetry.flush_count(), 1);
     Ok(())
 }

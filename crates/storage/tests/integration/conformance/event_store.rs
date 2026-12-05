@@ -104,7 +104,8 @@ async fn verify_isolation_and_queries(
         store
             .list_since(Timeline::Bot(bot_b.as_str()), 0, 10)
             .await?
-            .is_empty()
+            .is_empty(),
+        "expected empty bot_b timeline"
     );
     assert_eq!(
         store
@@ -117,7 +118,8 @@ async fn verify_isolation_and_queries(
         store
             .list_since(Timeline::Channel(ch_2.as_str()), 0, 10)
             .await?
-            .is_empty()
+            .is_empty(),
+        "expected empty ch_2 timeline"
     );
 
     // Cursor pagination (`list_since`), backward pagination (`list_before`), inclusive `range`,
@@ -134,15 +136,20 @@ async fn verify_isolation_and_queries(
         store
             .list_since(Timeline::Foreground, 0, 0)
             .await?
-            .is_empty()
+            .is_empty(),
+        "expected empty list_since for limit 0"
     );
     assert!(
         store
             .range(Timeline::Foreground, 5, 1, 10)
             .await?
-            .is_empty()
+            .is_empty(),
+        "expected empty inverted range"
     );
-    assert!(store.range(Timeline::Foreground, 1, 5, 0).await?.is_empty());
+    assert!(
+        store.range(Timeline::Foreground, 1, 5, 0).await?.is_empty(),
+        "expected empty range for limit 0"
+    );
     Ok(())
 }
 
@@ -166,13 +173,15 @@ async fn verify_list_before_boundaries(store: &Arc<dyn EventStore>) -> TestResul
         store
             .list_before(Timeline::Foreground, Some(1), 2)
             .await?
-            .is_empty()
+            .is_empty(),
+        "expected empty list_before(Some(1))"
     );
     assert!(
         store
             .list_before(Timeline::Foreground, Some(0), 2)
             .await?
-            .is_empty()
+            .is_empty(),
+        "expected empty list_before(Some(0))"
     );
     assert_eq!(
         store
@@ -187,7 +196,8 @@ async fn verify_list_before_boundaries(store: &Arc<dyn EventStore>) -> TestResul
         store
             .list_before(Timeline::Foreground, None, 0)
             .await?
-            .is_empty()
+            .is_empty(),
+        "expected empty list_before for limit 0"
     );
     Ok(())
 }

@@ -51,7 +51,11 @@ async fn fs_secret_store_round_trip_encryption_permissions_and_clear() -> TestRe
 
     let store = FsSecretStore::open(&root, master_key)?;
     assert_eq!(store.get("mcp", "server:github").await?, None);
-    assert!(store.list_keys("mcp").await?.is_empty());
+    let initial_keys = store.list_keys("mcp").await?;
+    assert!(
+        initial_keys.is_empty(),
+        "expected no initial secret keys: {initial_keys:?}"
+    );
 
     store
         .set("mcp", "server:github", "ghp_secret_123".to_owned())
