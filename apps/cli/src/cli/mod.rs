@@ -9,6 +9,7 @@ pub mod ask;
 pub mod attach;
 pub mod blob;
 pub mod bot;
+pub mod capability;
 pub mod chat;
 pub mod config;
 pub mod events;
@@ -35,6 +36,7 @@ use clap::{Parser, Subcommand};
 use crate::cli::ask::{AskArgs, run_ask};
 use crate::cli::blob::{BlobCommand, run_blob};
 use crate::cli::bot::{BotCommand, run_bot};
+use crate::cli::capability::{CapabilityCommand, run_capability};
 use crate::cli::chat::{ChatArgs, run_chat};
 use crate::cli::config::{ConfigCommand, run_config};
 use crate::cli::events::{EventsArgs, run_events};
@@ -138,11 +140,18 @@ pub enum Command {
         #[command(subcommand)]
         command: MachineCommand,
     },
-    /// Inspect and control specialist Bots (`list`, `inspect`, `spawn`, `patch`, `talk`, `stop`, `close`).
+    /// Inspect and control specialist Bots (`list`, `inspect`, `spawn`, `patch`, `talk`, `watch`, `stop`, `close`).
     Bot {
         /// Bot action to execute.
         #[command(subcommand)]
         command: BotCommand,
+    },
+    /// Inspect online capability groups and mounted tools (`list`).
+    #[command(visible_alias = "cap")]
+    Capability {
+        /// Capability action to execute.
+        #[command(subcommand)]
+        command: CapabilityCommand,
     },
     /// Manage live `Zone 0C` static prompt slots (`list`, `set`, `delete`).
     Slot {
@@ -156,7 +165,7 @@ pub enum Command {
         #[command(subcommand)]
         command: SkillCommand,
     },
-    /// Inspect configured models on the connected server (`list`).
+    /// Manage models, LLM providers, failover routes, catalog, and probes (`list`, `probe`, `provider`, `route`, `catalog`).
     Model {
         /// Model action to execute.
         #[command(subcommand)]
@@ -219,6 +228,7 @@ pub async fn dispatch(cli: Cli) -> Result<()> {
         Command::Pair { command } => run_pair(&target_opts, command, json_out).await,
         Command::Machine { command } => run_machine(&target_opts, command, json_out),
         Command::Bot { command } => run_bot(&target_opts, command, json_out).await,
+        Command::Capability { command } => run_capability(&target_opts, command, json_out).await,
         Command::Slot { command } => run_slot(&target_opts, command, json_out).await,
         Command::Skill { command } => run_skill(&target_opts, command, json_out).await,
         Command::Model { command } => run_model(&target_opts, command, json_out).await,

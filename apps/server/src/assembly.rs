@@ -5,10 +5,12 @@
 //! Pure dependency wiring (`StorageBundle`, `OracleRouter`) and startup preflight diagnostics
 //! separated cleanly from process lifecycle management in [`crate::runtime`].
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use kernel::Clock;
-use oracle::{ModelCatalog, OracleConfig, OracleRouter};
+use oracle::{ModelCatalog, OracleConfig, OracleRouter, ProviderConfig, RouteConfig};
+use proto::oracle::ProviderOrigin;
 use storage::{SqliteFsConfig, StorageBundle};
 
 use crate::config::{DaemonConfig, StorageSection};
@@ -31,10 +33,65 @@ pub struct PreflightReport {
     pub warnings: Vec<String>,
 }
 
-/// Assembled `OracleRouter` paired with its resolved [`PreflightReport`].
+/// Immutable startup baseline provider preserving `Env` vs `Config` provenance and redacting
+/// sensitive config headers from non-secret introspection APIs.
+#[derive(Clone)]
+pub struct BaselineProvider {
+    /// Bootstrap origin (`Env` or `Config`).
+    pub origin: ProviderOrigin,
+    /// Full resolved runtime [`ProviderConfig`] (including expanded credentials).
+    pub config: ProviderConfig,
+    /// Non-secret static headers safe to return from `oracle.provider.get`.
+    pub public_headers: BTreeMap<String, String>,
+    /// Expanded secret headers kept confidential (only keys reported via `secret_header_keys`).
+    pub secret_headers: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for BaselineProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BaselineProvider")
+            .field("origin", &self.origin)
+            .field("config", &self.config)
+            .field(
+                "public_headers",
+                &self.public_headers.keys().collect::<Vec<_>>(),
+            )
+            .field(
+                "secret_headers",
+                &self.secret_headers.keys().collect::<Vec<_>>(),
+            )
+            .finish()
+    }
+}
+
+/// Immutable startup baseline assembled from `secrets.env > Process Env` and `config.toml`.
+#[derive(Debug, Clone, Default)]
+pub struct OracleBaseline {
+    /// Bootstrap providers keyed by provider ID.
+    pub providers: BTreeMap<String, BaselineProvider>,
+    /// Bootstrap failover route aliases declared in `[oracle.routes]`.
+    pub routes: BTreeMap<String, RouteConfig>,
+}
+
+impl OracleBaseline {
+    /// Projects this baseline into an [`OracleConfig`] for router initialization.
+    #[must_use]
+    pub fn to_oracle_config(&self) -> OracleConfig {
+        let mut cfg = OracleConfig::default();
+        for (id, entry) in &self.providers {
+            cfg.providers.insert(id.clone(), entry.config.clone());
+        }
+        cfg.routes.clone_from(&self.routes);
+        cfg
+    }
+}
+
+/// Assembled `OracleRouter` paired with its immutable [`OracleBaseline`] and [`PreflightReport`].
 pub struct AssembledOracle {
     /// Ready-to-run multi-vendor LLM router.
     pub router: Arc<OracleRouter>,
+    /// Immutable startup baseline used by [`crate::OracleHost`] for overlays and `reset`.
+    pub baseline: OracleBaseline,
     /// Startup diagnostic report reflecting resolved providers, routes, and storage durability.
     pub preflight: PreflightReport,
 }
@@ -77,10 +134,15 @@ pub fn assemble_oracle_with_overlay(
     secrets: &SecretEnvOverlay,
 ) -> Result<AssembledOracle> {
     let catalog = ModelCatalog::builtin();
-    let oracle_cfg = config.to_oracle_config_with_env(&catalog, |key| secrets.get(key))?;
+    let baseline = config.to_oracle_baseline_with_env(&catalog, |key| secrets.get(key))?;
+    let oracle_cfg = baseline.to_oracle_config();
     let preflight = build_preflight_report(config, &oracle_cfg);
     let router = Arc::new(OracleRouter::with_catalog(oracle_cfg, catalog)?);
-    Ok(AssembledOracle { router, preflight })
+    Ok(AssembledOracle {
+        router,
+        baseline,
+        preflight,
+    })
 }
 
 /// Runs startup preflight diagnostics against `config` and the host's `secrets.env > Process Env`
@@ -112,6 +174,48 @@ pub fn preflight_for_custom_oracle(config: &DaemonConfig) -> PreflightReport {
         storage_volatile: config.storage.is_volatile(),
         configured_providers: 1,
         route_aliases: config.oracle.routes.len(),
+        warnings,
+    }
+}
+
+/// Rebuilds [`PreflightReport`] against live active provider and route IDs (e.g. after
+/// [`crate::OracleHost::recover`] merges persisted remote overlays).
+#[must_use]
+pub fn preflight_from_active_router(
+    config: &DaemonConfig,
+    router: &OracleRouter,
+) -> PreflightReport {
+    let active_providers: std::collections::BTreeSet<String> =
+        router.provider_ids().into_iter().collect();
+    let active_routes: std::collections::BTreeSet<String> =
+        router.route_aliases().into_iter().collect();
+    let mut warnings = Vec::new();
+    if config.storage.is_volatile() {
+        warnings.push(volatile_storage_warning(config.storage.backend_name()));
+    }
+    if active_providers.is_empty() {
+        warnings.push(
+            "no LLM providers are currently configured; set provider API key env vars \
+             (e.g. OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY), run `oms init`, \
+             or add one remotely via `om model provider add`"
+                .to_owned(),
+        );
+    }
+    if let Some((provider_id, _)) = config.kernel.default_model.trim().split_once('/')
+        && !active_routes.contains(config.kernel.default_model.trim())
+        && !active_providers.contains(provider_id)
+    {
+        warnings.push(format!(
+            "kernel.default_model '{}' references provider '{}' which is not currently configured \
+             (export its API key, save it in secrets.env, or add it via `om model provider add`)",
+            config.kernel.default_model, provider_id
+        ));
+    }
+    PreflightReport {
+        storage_backend: config.storage.backend_name(),
+        storage_volatile: config.storage.is_volatile(),
+        configured_providers: active_providers.len(),
+        route_aliases: active_routes.len(),
         warnings,
     }
 }

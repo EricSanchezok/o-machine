@@ -103,6 +103,26 @@ pub struct GroupClaim {
     pub claim: String,
 }
 
+/// Structured summary of an online [`CapabilityGroup`] exposed by Control Plane `"capability.list"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityGroupSummary {
+    /// Namespaced group identifier (e.g. `"kernel"`, `"ext_mcp_github"`, `"node_mac_work"`).
+    pub name: String,
+    /// Owning remote extension or node [`SourceId`] (`None` for kernel built-ins and host-local groups).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<SourceId>,
+    /// Stage-1 mounting domain (`Foreground`, `Bot`, or `Both`).
+    pub exposure: CapabilityExposure,
+    /// Optional concise capability claim shown in Foreground's `Zone 0B`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim: Option<String>,
+    /// Optional operational instructions shown in Bot's `Zone B0C`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    /// Callable capabilities belonging to this group (with encoded wire names).
+    pub entries: Vec<CapabilitySpec>,
+}
+
 /// Structured capability invocation emitted by a model turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilityCall {

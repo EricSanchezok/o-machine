@@ -21,7 +21,7 @@ use kernel::oracle::Oracle;
 use kernel::{Clock, Kernel, KernelError, StoreErrorKind, SystemClock};
 use proto::identity::{IdentityLog, SignedIdentityProfile};
 use proto::pairing::{PairingTicket, PairingTicketSummary};
-use proto::{EXT_CONTROL_NAMESPACE, MachineId};
+use proto::{EXT_CONTROL_NAMESPACE, MachineId, ORACLE_CONTROL_NAMESPACE};
 use storage::{FsSecretStore, SecretMasterKey, StorageBundle};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -29,6 +29,7 @@ use tracing::{info, warn};
 
 use crate::assembly::{
     PreflightReport, assemble_oracle, assemble_storage, preflight_for_custom_oracle,
+    preflight_from_active_router,
 };
 use crate::config::DaemonConfig;
 use crate::env::{OMACHINE_SECRET_MASTER_KEY, SecretEnvOverlay};
@@ -36,6 +37,7 @@ use crate::error::{Result, ServerError};
 use crate::extensions::{ExtensionHost, ExtensionHostConfig};
 use crate::keystore::Keystore;
 use crate::layout::{InstanceLock, ServerLayout};
+use crate::oracle_host::OracleHost;
 
 /// Controls whether [`ServerDaemon::start`] mints a single-use open peer pairing ticket on startup.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +84,7 @@ pub struct ServerDaemon {
     shutdown_timeout: Duration,
     preflight: PreflightReport,
     kernel: Arc<Kernel>,
+    oracle_host: Option<Arc<OracleHost>>,
     extensions: Arc<ExtensionHost>,
     gateway_server: GatewayServer,
     startup_pairing: Option<StartupPairing>,
@@ -127,12 +130,22 @@ impl ServerDaemon {
         let keystore = Keystore::from_layout(&layout);
         let outcome = keystore.load_or_init(clock.now_ms(), advertised.clone())?;
 
-        let (oracle_impl, preflight) = resolve_oracle(&opts.config, &layout, opts.oracle_override)?;
         let master_key = resolve_secret_master_key(&layout)?;
-        let secret_store = Arc::new(FsSecretStore::open(layout.secrets_dir(), master_key)?);
+        let secret_store: Arc<dyn kernel::store::SecretStore> =
+            Arc::new(FsSecretStore::open(layout.secrets_dir(), master_key)?);
         let storage = assemble_storage(&opts.config.storage, &layout, Arc::clone(&clock))
             .await?
-            .with_secrets(secret_store);
+            .with_secrets(Arc::clone(&secret_store));
+
+        let (oracle_impl, oracle_host, preflight) = resolve_oracle_and_host(
+            &opts.config,
+            &layout,
+            &storage,
+            secret_store,
+            opts.oracle_override,
+        )
+        .await?;
+
         let deps = storage.clone().into_kernel_deps(oracle_impl);
         let kernel = Arc::new(Kernel::with_clock(
             opts.config.to_kernel_config(),
@@ -152,6 +165,15 @@ impl ServerDaemon {
             )
             .await?;
         let _ = kernel.recover().await?;
+
+        if let Some(host) = oracle_host.as_ref() {
+            host.attach_observe(Arc::downgrade(kernel.observe()));
+            let oracle_ctrl: Arc<dyn ControlNamespace> =
+                Arc::clone(host) as Arc<dyn ControlNamespace>;
+            kernel
+                .gateway()
+                .register_host_control_namespace(ORACLE_CONTROL_NAMESPACE, oracle_ctrl)?;
+        }
 
         let extensions = mount_extension_host(&kernel, &storage, &layout, addr, clock)?;
 
@@ -185,6 +207,7 @@ impl ServerDaemon {
             shutdown_timeout,
             preflight,
             kernel,
+            oracle_host,
             extensions,
             gateway_server,
             startup_pairing,
@@ -228,6 +251,13 @@ impl ServerDaemon {
         &self.kernel
     }
 
+    /// Returns the mounted host [`OracleHost`] when running with the built-in `OracleRouter`.
+    #[inline]
+    #[must_use]
+    pub fn oracle_host(&self) -> Option<&Arc<OracleHost>> {
+        self.oracle_host.as_ref()
+    }
+
     /// Returns the open peer startup pairing ticket if one was minted during startup.
     #[inline]
     #[must_use]
@@ -252,6 +282,10 @@ impl ServerDaemon {
     pub async fn shutdown(mut self) -> Result<()> {
         let mut first_err: Option<ServerError> = None;
 
+        let _ = self
+            .kernel
+            .gateway()
+            .unregister_control_namespace(ORACLE_CONTROL_NAMESPACE);
         let _ = self
             .kernel
             .gateway()
@@ -368,6 +402,10 @@ impl Drop for ServerDaemon {
         let _ = self
             .kernel
             .gateway()
+            .unregister_control_namespace(ORACLE_CONTROL_NAMESPACE);
+        let _ = self
+            .kernel
+            .gateway()
             .unregister_control_namespace(EXT_CONTROL_NAMESPACE);
         self.extensions.abort_all();
 
@@ -411,17 +449,26 @@ fn resolve_secret_master_key(layout: &ServerLayout) -> Result<SecretMasterKey> {
     )?)
 }
 
-fn resolve_oracle(
+async fn resolve_oracle_and_host(
     config: &DaemonConfig,
     layout: &ServerLayout,
+    storage: &StorageBundle,
+    secret_store: Arc<dyn kernel::store::SecretStore>,
     override_impl: Option<Arc<dyn Oracle>>,
-) -> Result<(Arc<dyn Oracle>, PreflightReport)> {
+) -> Result<(Arc<dyn Oracle>, Option<Arc<OracleHost>>, PreflightReport)> {
     if let Some(custom) = override_impl {
-        Ok((custom, preflight_for_custom_oracle(config)))
-    } else {
-        let assembled = assemble_oracle(config, layout)?;
-        Ok((assembled.router, assembled.preflight))
+        return Ok((custom, None, preflight_for_custom_oracle(config)));
     }
+    let assembled = assemble_oracle(config, layout)?;
+    let host = Arc::new(OracleHost::new(
+        Arc::clone(&assembled.router),
+        assembled.baseline,
+        Arc::clone(&storage.state),
+        secret_store,
+    ));
+    host.recover().await?;
+    let preflight = preflight_from_active_router(config, &assembled.router);
+    Ok((assembled.router, Some(host), preflight))
 }
 
 async fn maybe_mint_startup_pairing(

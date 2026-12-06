@@ -8,7 +8,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use kernel::{KernelError, OracleErrorKind};
+use kernel::{CancelToken, KernelError, OracleErrorKind};
 use oracle::{OracleConfig, OracleRouter, ProviderConfig, WireProtocol};
 use tokio::sync::Notify;
 
@@ -18,6 +18,8 @@ use crate::mock_server::{MockResponse, MockServer, StreamPiece};
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn probe_model_verifies_live_stream_classifies_auth_and_enforces_timeout() -> TestResult {
     let gate = Arc::new(Notify::new());
+    let cancel_started = Arc::new(Notify::new());
+    let cancel_gate = Arc::new(Notify::new());
     let server = MockServer::start(vec![
         MockResponse::sse(&[
             "data: {\"choices\":[{\"delta\":{\"content\":\"OK.\"},\"finish_reason\":\"stop\"}]}\n\n",
@@ -31,6 +33,10 @@ async fn probe_model_verifies_live_stream_classifies_auth_and_enforces_timeout()
         MockResponse::sse_pieces(vec![StreamPiece::Wait {
             started: None,
             release: Arc::clone(&gate),
+        }]),
+        MockResponse::sse_pieces(vec![StreamPiece::Wait {
+            started: Some(Arc::clone(&cancel_started)),
+            release: Arc::clone(&cancel_gate),
         }]),
     ])
     .await?;
@@ -84,7 +90,20 @@ async fn probe_model_verifies_live_stream_classifies_auth_and_enforces_timeout()
     ));
     assert!(timeout_err.to_string().contains("timed out"));
 
-    // 4. Input guards reject empty model & zero timeout.
+    // 4. Cooperative CancelToken aborts live probe immediately.
+    let cancel = CancelToken::new();
+    let cancel_trigger = cancel.clone();
+    let started_wait = Arc::clone(&cancel_started);
+    tokio::spawn(async move {
+        started_wait.notified().await;
+        cancel_trigger.cancel();
+    });
+    let cancelled = router
+        .probe_model_with_cancel("demo/test-model", Duration::from_secs(10), &cancel)
+        .await;
+    assert!(matches!(cancelled, Err(KernelError::Cancelled)));
+
+    // 5. Input guards reject empty model & zero timeout.
     assert!(matches!(
         router.probe_model("  ", Duration::from_secs(1)).await,
         Err(KernelError::InvalidArgument(_))

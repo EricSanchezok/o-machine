@@ -24,8 +24,9 @@ Non-goals: inbound WebSocket/HTTP transport (`crates/gateway`), executable start
    - `materialize_parts` checks `ModelSpec::supports_mime`, protocol capability, and configurable `max_inline_blob_bytes` (`20 MiB` default) via `blobs.head()` before loading bytes, degrading unsupported, oversized, or missing (`BlobNotFound`) assets cleanly into text placeholders.
    - Byte-framed `SseDecoder` tolerates arbitrary multi-byte UTF-8 and CRLF chunk splits.
    - HTTP status + RFC 9110 `Retry-After` / `retry-after-ms` + vendor error body classifier maps deterministically to `OracleErrorKind` (`AuthFailed`, `RateLimited`, `Timeout`, `Unavailable`, `ContextOverflow`, `InvalidRequest`, `StreamInterrupted`).
-4. **Hot-reloadable `OracleRouter` & safe failover (`router.rs`)**:
-   - `RwLock`-backed live mutations (`upsert_provider`, `remove_provider`, `upsert_route`, `remove_route`, `replace_catalog`) require zero restarts.
+4. **Hot-reloadable `OracleRouter`, cancellable probes & safe failover (`router.rs`, `probe.rs`)**:
+   - `RwLock`-backed live mutations (`upsert_provider`, `remove_provider`, `upsert_route`, `remove_route`, `replace_providers_and_routes`, `replace_catalog`) require zero restarts; pure serializable wire DTOs (`WireProtocol`, `ModelPricing`, `ModelOverride`, `RouteTarget`, `ProbeReport`) live once in `crates/proto::oracle` and are re-exported by `crates/oracle`.
+   - `OracleRouter::probe_model_with_cancel` races upstream streaming probes against both `timeout` and caller `CancelToken` (propagating HTTP disconnect and server shutdown cleanly).
    - Model resolution prioritizes explicit `routes` -> `split_once('/')` `"<provider>/<model_id>"` (preserving multi-slash IDs such as `openrouter/anthropic/...` and passing through Day-0 uncataloged models via `ModelSpec::fallback`) -> bare model lookup.
    - Pre-first-delta retryable failures fail over cleanly across route targets; post-first-delta transport breaks return `OracleErrorKind::StreamInterrupted` without splicing; mid-stream `CancelToken` preemption strips incomplete tool calls and returns `FinishReason::Cancelled` with captured `TTFT`/latency and partial `Usage`.
 

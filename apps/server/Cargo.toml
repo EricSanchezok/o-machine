@@ -30,6 +30,7 @@ async-trait.workspace = true
 base64.workspace = true
 clap.workspace = true
 cliclack.workspace = true
+flate2.workspace = true
 indicatif.workspace = true
 process-wrap = { workspace = true, features = ["tokio1", "process-group", "job-object", "kill-on-drop"] }
 rand.workspace = true
@@ -44,7 +45,6 @@ tracing-subscriber.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-flate2.workspace = true
 gateway = { workspace = true, default-features = false, features = ["client"] }
 
 [lints]

@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::capability::{CapabilitySpec, GroupClaim};
+use crate::capability::{CapabilityGroupSummary, CapabilitySpec, GroupClaim};
 use crate::event::{Event, Part, Priority, Source};
 use crate::id::{BotId, SourceId};
 use crate::oracle::ModelSpec;
@@ -14,6 +14,16 @@ use crate::policy::BotPolicy;
 use crate::store::BotSummary;
 use crate::telemetry::MetricsSnapshot;
 use crate::{Map, Value};
+
+/// Summary of one online Control Plane `<namespace>.*` handler registered on the server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlNamespaceSummary {
+    /// Registered Control Plane namespace prefix (e.g. `"ext"`, `"oracle"`, `"mcp"`, `"workspace"`).
+    pub namespace: String,
+    /// Owning extension or remote node [`SourceId`] (`None` for built-in host namespaces such as `"ext"` or `"oracle"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<SourceId>,
+}
 
 /// Typed point-in-time overview returned by Control Plane `"status"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,6 +40,9 @@ pub struct StatusSnapshot {
     pub bot_claims: Vec<GroupClaim>,
     /// Configured/discovered model specs exposed by the server's `Oracle`.
     pub models: Vec<ModelSpec>,
+    /// Sorted list of online host and extension Control Plane namespaces.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub control_namespaces: Vec<ControlNamespaceSummary>,
 }
 
 /// Typed capability inventory returned by Control Plane `"capability.list"`.
@@ -39,6 +52,9 @@ pub struct CapabilitySnapshot {
     pub capabilities: Vec<CapabilitySpec>,
     /// Stage-1 Foreground capability group claims.
     pub bot_claims: Vec<GroupClaim>,
+    /// Structured per-group capability directory (with owner, exposure, claim, instructions, and entries).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<CapabilityGroupSummary>,
 }
 
 /// Typed cleanup report returned by Control Plane `"blob.sweep"`.

@@ -3,16 +3,19 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Specialist Bot lifecycle and messaging subcommands:
-//! `om bot { list | inspect | spawn | patch | talk | stop | close }`.
+//! `om bot { list | inspect | spawn | patch | talk | watch | stop | close }`.
 
 use std::collections::BTreeMap;
+use std::io::{self, Write as _};
 use std::path::PathBuf;
 
 use clap::{Args, Subcommand, ValueEnum};
-use host::theme::{render_header, success_badge, warning_badge};
+use host::theme::{muted, render_header, success_badge, warning_badge};
 use proto::event::{Part, Priority};
 use proto::identity::FieldPatch;
+use proto::observe::{ObserveEvent, ObserveFilter, ObserveTopic};
 use proto::store::{BotQuery, BotStatus};
+use proto::wire::{ObserveServerFrame, StreamFrame};
 use proto::{BotId, SourceId};
 use sdk::{
     BotPatch, BotPolicy, BotPolicyLayer, BotPolicyPatch, BotSpawnRequest, BotTalkRequest,
@@ -39,6 +42,8 @@ pub enum BotCommand {
     Patch(BotPatchArgs),
     /// Send a direct multimodal message (`0ms` non-blocking) to a specialist bot.
     Talk(BotTalkArgs),
+    /// Watch live reasoning, output, tool calls, and status changes for a specialist bot (`WS /v1/observe`).
+    Watch(BotWatchArgs),
     /// Stop an actively running specialist bot (remains addressable for future work).
     Stop(BotIdArgs),
     /// Permanently close and archive a specialist bot.
@@ -213,6 +218,16 @@ pub struct BotTalkArgs {
     pub priority: BotPriorityArg,
 }
 
+/// CLI arguments for `om bot watch`.
+#[derive(Debug, Args)]
+pub struct BotWatchArgs {
+    /// Target persistent specialist `BotId`.
+    pub bot_id: String,
+    /// Exit automatically once the watched bot transitions to a resting state (`idle`, `failed`, `cancelled`, or `closed`).
+    #[arg(long)]
+    pub until_idle: bool,
+}
+
 /// Shared `BotId` argument for `bot stop` and `bot close`.
 #[derive(Debug, Args)]
 pub struct BotIdArgs {
@@ -229,6 +244,7 @@ pub async fn run_bot(target_opts: &TargetOptions, cmd: BotCommand, json_out: boo
         BotCommand::Spawn(args) => handle_bot_spawn(&target.client, args, json_out).await,
         BotCommand::Patch(args) => handle_bot_patch(&target.client, args, json_out).await,
         BotCommand::Talk(args) => handle_bot_talk(&target.client, args, json_out).await,
+        BotCommand::Watch(args) => handle_bot_watch(&target.client, args, json_out).await,
         BotCommand::Stop(args) => handle_bot_stop(&target.client, args, json_out).await,
         BotCommand::Close(args) => handle_bot_close(&target.client, args, json_out).await,
     }
@@ -487,6 +503,215 @@ async fn handle_bot_talk(client: &OMachineClient, args: BotTalkArgs, json_out: b
         );
     }
     Ok(())
+}
+
+async fn handle_bot_watch(
+    client: &OMachineClient,
+    args: BotWatchArgs,
+    json_out: bool,
+) -> Result<()> {
+    let bot_id = BotId::new(&args.bot_id)?;
+    let Some(bot) = client.bots().get(&bot_id).await? else {
+        return Err(CliError::InvalidArgument(format!(
+            "specialist bot '{bot_id}' not found"
+        )));
+    };
+    let mode = detect_color_mode();
+    let filter = ObserveFilter::topics([
+        ObserveTopic::Stream,
+        ObserveTopic::Bots,
+        ObserveTopic::Turns,
+    ])
+    .with_bot_ids([bot_id.clone()]);
+    let mut obs = client.connect_observe(filter).await?;
+
+    if !json_out {
+        println!(
+            "{}",
+            render_header(&format!("Watching Bot: {} ({})", bot.name, bot.id), mode)
+        );
+        println!(
+            "{}",
+            muted("Connected to WS /v1/observe (Ctrl-C to stop).", mode)
+        );
+    }
+
+    let mut need_newline = false;
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                if need_newline && !json_out {
+                    println!();
+                }
+                obs.close().await;
+                break;
+            }
+            maybe_frame = obs.recv() => {
+                let Some(frame_res) = maybe_frame else {
+                    if need_newline && !json_out {
+                        println!();
+                    }
+                    break;
+                };
+                let frame = frame_res?;
+                match frame {
+                    ObserveServerFrame::Event { event } => {
+                        let should_exit = args.until_idle && is_resting_bot_status(&event);
+                        if json_out {
+                            let line = serde_json::to_string(&event).map_err(|err| {
+                                CliError::InvalidArgument(format!("serialize observe event failed: {err}"))
+                            })?;
+                            println!("{line}");
+                        } else {
+                            render_bot_observe_event(&event, &mut need_newline, mode);
+                        }
+                        if should_exit {
+                            if need_newline && !json_out {
+                                println!();
+                            }
+                            obs.close().await;
+                            break;
+                        }
+                    }
+                    ObserveServerFrame::Lagged { channel, skipped } => {
+                        if json_out {
+                            let line = serde_json::to_string(&json!({
+                                "type": "lagged",
+                                "channel": channel,
+                                "skipped": skipped,
+                            }))
+                            .map_err(|err| {
+                                CliError::InvalidArgument(format!("serialize lagged event failed: {err}"))
+                            })?;
+                            println!("{line}");
+                        } else {
+                            if need_newline {
+                                println!();
+                                need_newline = false;
+                            }
+                            println!(
+                                "{}",
+                                warning_badge(
+                                    &format!("Observe stream lagged ({channel:?}): skipped {skipped} events."),
+                                    mode
+                                )
+                            );
+                        }
+                    }
+                    ObserveServerFrame::Subscribed { .. } => {}
+                    ObserveServerFrame::Error { code, message } => {
+                        return Err(CliError::InvalidArgument(format!(
+                            "observe stream error ({code}): {message}"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+const fn is_resting_bot_status(event: &ObserveEvent) -> bool {
+    matches!(
+        event,
+        ObserveEvent::BotStatusChanged {
+            status: BotStatus::Idle | BotStatus::Failed | BotStatus::Cancelled | BotStatus::Closed,
+            ..
+        }
+    )
+}
+
+fn render_bot_observe_event(
+    event: &ObserveEvent,
+    need_newline: &mut bool,
+    mode: host::theme::ColorMode,
+) {
+    match event {
+        ObserveEvent::Stream { frame, .. } => match frame {
+            StreamFrame::Text { text } => {
+                print!("{text}");
+                let _ = io::stdout().flush();
+                *need_newline = !text.ends_with('\n');
+            }
+            StreamFrame::Reasoning { text } => {
+                print!("{}", muted(text, mode));
+                let _ = io::stdout().flush();
+                *need_newline = !text.ends_with('\n');
+            }
+            StreamFrame::CapabilityCall { name, .. } => {
+                if *need_newline {
+                    println!();
+                    *need_newline = false;
+                }
+                println!("{}", muted(&format!("▸ calling tool {name}..."), mode));
+            }
+            StreamFrame::CapabilityResult { name, is_error, .. } => {
+                if *need_newline {
+                    println!();
+                    *need_newline = false;
+                }
+                let tag = if *is_error { "error" } else { "ok" };
+                println!("{}", muted(&format!("✓ tool {name} ({tag})"), mode));
+            }
+            StreamFrame::Error { code, message, .. } => {
+                if *need_newline {
+                    println!();
+                    *need_newline = false;
+                }
+                println!(
+                    "{}",
+                    warning_badge(&format!("Stream error ({code}): {message}"), mode)
+                );
+            }
+            StreamFrame::End { .. } => {
+                if *need_newline {
+                    println!();
+                    *need_newline = false;
+                }
+            }
+        },
+        ObserveEvent::BotStatusChanged {
+            status,
+            status_note,
+            ..
+        } => {
+            if *need_newline {
+                println!();
+                *need_newline = false;
+            }
+            let detail = status_note
+                .as_deref()
+                .map_or_else(String::new, |n| format!(" · {n}"));
+            println!(
+                "{}",
+                muted(
+                    &format!(
+                        "[status: {}{detail}]",
+                        crate::cli::ui::format_bot_status(*status)
+                    ),
+                    mode
+                )
+            );
+        }
+        ObserveEvent::TurnFinished {
+            turn_id,
+            aborted,
+            final_event_id,
+            ..
+        } => {
+            if *need_newline {
+                println!();
+                *need_newline = false;
+            }
+            let outcome = if *aborted { "aborted" } else { "completed" };
+            let ev = final_event_id.map_or_else(String::new, |id| format!(" · event #{id}"));
+            println!(
+                "{}",
+                muted(&format!("[turn #{turn_id} {outcome}{ev}]"), mode)
+            );
+        }
+        _ => {}
+    }
 }
 
 async fn handle_bot_stop(client: &OMachineClient, args: BotIdArgs, json_out: bool) -> Result<()> {

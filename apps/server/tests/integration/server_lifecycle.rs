@@ -416,6 +416,7 @@ async fn config_probe_resolves_0600_secrets_env_and_verifies_mock_upstream() -> 
             base_url: format!("http://{addr}/v1"),
             api_key: Some(format!("${{{env_var}}}")),
             headers: BTreeMap::new(),
+            models: BTreeMap::new(),
         },
     );
 

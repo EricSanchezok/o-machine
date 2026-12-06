@@ -1567,3 +1567,176 @@ async fn identity_sign_enforces_scope_pins_source_and_verifies_offline() -> Test
     );
     Ok(())
 }
+
+fn drain_runtime_kinds(
+    sub: &mut kernel::observe::ObserveSubscription,
+) -> std::collections::BTreeSet<proto::observe::RuntimeChangeKind> {
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(kernel::observe::ObserveRecv::Event(
+        proto::observe::ObserveEvent::RuntimeChanged { kind },
+    )) = sub.try_recv()
+    {
+        seen.insert(kind);
+    }
+    seen
+}
+
+fn demo_remote_registration() -> Result<proto::wire::ExtensionRegistration, proto::IdError> {
+    use proto::capability::{CapabilityExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy};
+    use proto::wire::ExtensionRegistration;
+    let mut reg = ExtensionRegistration::new(Source::new(SourceId::new("ext:demo")?, "extension"));
+    reg.control_namespaces = vec!["demo".to_owned()];
+    reg.capability_groups = vec![CapabilityGroup {
+        name: "tools".to_owned(),
+        exposure: CapabilityExposure::Bot,
+        claim: Some("Demo tools".to_owned()),
+        instructions: Some("Use ping wisely.".to_owned()),
+        entries: vec![CapabilitySpec {
+            name: "ping".to_owned(),
+            description: "Ping".to_owned(),
+            params_schema: json!({ "type": "object" }),
+            locks: Vec::new(),
+            interrupt_policy: InterruptPolicy::default(),
+        }],
+    }];
+    Ok(reg)
+}
+
+async fn setup_introspection_tokens(h: &TestHarness) -> TestResult {
+    use proto::{ExtensionId, ExtensionPermissions, PlaneAccess};
+    let gw = h.kernel.gateway();
+    gw.put_token(
+        "admin-1",
+        "tok-admin",
+        TokenPolicy::full(SourceId::new("desktop:mac")?),
+    )
+    .await?;
+    gw.set_memory_token(
+        "tok-data",
+        TokenPolicy {
+            source_id: SourceId::new("mobile:ios")?,
+            label: None,
+            planes: PlaneAccess::DATA_ONLY,
+            extension: None,
+        },
+    )?;
+    let mut ext_perms = ExtensionPermissions::minimal(ExtensionId::new("demo")?);
+    ext_perms.upcalls.insert(proto::UpcallKind::Capability);
+    ext_perms.upcalls.insert(proto::UpcallKind::Control);
+    ext_perms.control_namespaces.insert("demo".to_owned());
+    gw.set_memory_token("tok-ext", TokenPolicy::extension(ext_perms))?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn status_namespaces_capability_groups_runtime_events_and_readonly_observe_stream()
+-> TestResult {
+    use proto::ORACLE_CONTROL_NAMESPACE;
+    use proto::capability::CapabilityExposure;
+    use proto::control::{CapabilitySnapshot, StatusSnapshot};
+    use proto::observe::{ObserveFilter, ObserveTopic, RuntimeChangeKind};
+
+    let h = TestHarness::new();
+    setup_introspection_tokens(&h).await?;
+    let gw = h.kernel.gateway();
+
+    assert!(
+        gw.open_observe_stream("tok-data", ObserveFilter::all())
+            .is_err()
+    );
+    assert!(
+        gw.open_observe_stream("tok-ext", ObserveFilter::all())
+            .is_err()
+    );
+    let (mut obs_a, revoked_a, src_a) =
+        gw.open_observe_stream("tok-admin", ObserveFilter::topics([ObserveTopic::Runtime]))?;
+    let (mut obs_b, revoked_b, src_b) =
+        gw.open_observe_stream("tok-admin", ObserveFilter::topics([ObserveTopic::Runtime]))?;
+    assert_eq!(src_a, SourceId::new("desktop:mac")?);
+    assert_eq!(src_a, src_b);
+
+    gw.register_host_control_namespace(
+        ORACLE_CONTROL_NAMESPACE,
+        Arc::new(EchoControlNamespace {
+            registry: Arc::clone(h.kernel.capabilities()),
+        }),
+    )?;
+    let (ext_session, _ext_rx, _ext_obs) = gw
+        .connect_extension("tok-ext", demo_remote_registration()?)
+        .await?;
+
+    let status: StatusSnapshot =
+        serde_json::from_value(ctl(&h, "tok-admin", "status", json!({})).await.payload)?;
+    let ns_pairs: Vec<(&str, Option<&str>)> = status
+        .control_namespaces
+        .iter()
+        .map(|n| (n.namespace.as_str(), n.owner.as_ref().map(SourceId::as_str)))
+        .collect();
+    assert_eq!(ns_pairs, vec![("demo", Some("ext:demo")), ("oracle", None)]);
+
+    let caps: CapabilitySnapshot = serde_json::from_value(
+        ctl(&h, "tok-admin", "capability.list", json!({}))
+            .await
+            .payload,
+    )?;
+    let remote_group = caps
+        .groups
+        .iter()
+        .find(|g| g.name == "ext_demo_tools")
+        .ok_or("expected structured remote capability group")?;
+    assert_eq!(remote_group.owner, Some(SourceId::new("ext:demo")?));
+    assert_eq!(remote_group.exposure, CapabilityExposure::Bot);
+    assert_eq!(remote_group.claim.as_deref(), Some("Demo tools"));
+    assert_eq!(
+        remote_group.instructions.as_deref(),
+        Some("Use ping wisely.")
+    );
+    assert_eq!(remote_group.entries[0].name, "ext_demo_tools__ping");
+
+    let _ = ctl(
+        &h,
+        "tok-admin",
+        "config.patch",
+        json!({ "stuck_warn_threshold": 4 }),
+    )
+    .await;
+    let _ = ctl(
+        &h,
+        "tok-admin",
+        "slot.put",
+        json!({ "slot_id": "persona", "content": "concise" }),
+    )
+    .await;
+    drop(ext_session);
+
+    let (seen_a, seen_b) = (
+        drain_runtime_kinds(&mut obs_a),
+        drain_runtime_kinds(&mut obs_b),
+    );
+    for expected in [
+        RuntimeChangeKind::ControlNamespaces,
+        RuntimeChangeKind::Capabilities,
+        RuntimeChangeKind::Config,
+        RuntimeChangeKind::Slots,
+    ] {
+        assert!(seen_a.contains(&expected), "obs_a missed {expected:?}");
+        assert!(seen_b.contains(&expected), "obs_b missed {expected:?}");
+    }
+
+    let secret_denied = ctl(
+        &h,
+        "tok-admin",
+        "secret.get",
+        json!({ "namespace": "oracle", "key": "provider:openai" }),
+    )
+    .await;
+    assert!(!secret_denied.ok);
+
+    // Revoking token immediately fires cancellation tokens on every open observe stream.
+    assert!(!revoked_a.is_cancelled());
+    assert!(!revoked_b.is_cancelled());
+    assert!(gw.revoke_token("admin-1").await?);
+    assert!(revoked_a.is_cancelled());
+    assert!(revoked_b.is_cancelled());
+    Ok(())
+}

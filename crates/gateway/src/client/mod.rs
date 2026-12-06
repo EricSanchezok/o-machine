@@ -11,6 +11,7 @@ mod api;
 mod data;
 mod endpoints;
 mod extension;
+mod observe;
 mod ws;
 
 use std::fmt;
@@ -18,6 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use proto::observe::ObserveFilter;
 use proto::wire::{ControlRequest, ControlResponse, ExtensionRegistration};
 use proto::{BlobId, MachineId, Value};
 use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, CONTENT_TYPE};
@@ -30,21 +32,28 @@ use endpoints::EndpointPool;
 
 pub use api::{
     BlobSweepReport, BlobsApi, BotPatch, BotPolicy, BotPolicyLayer, BotPolicyPatch,
-    BotSpawnRequest, BotTalkRequest, BotsApi, CapabilitySelector, CapabilitySnapshot, ConfigApi,
-    CreatePairingRequest, CreatedPairingTicket, EventPage, ExtensionsApi, HookSelector,
-    IGNORED_SKILL_ENTRIES, IdentityApi, IdentitySignRequest, IdentitySignature, InferenceApi,
-    InferenceGenerateRequest, InferenceGenerateResult, LocalSkillFile, MOUNT_POLICY_LAYER,
-    PairOptions, PairedClient, PairingApi, PolicyRule, RemoteSkillSpec, ResolvedSkillMetadata,
-    RuntimeApi, SecretsApi, SkillFile, SkillFrontmatter, SkillListResponse, SkillPutFile,
-    SkillPutRequest, SkillPutTreeOutcome, SkillRecord, SkillSelector, SkillSummary, SkillsApi,
-    SlotSelector, SlotsApi, StateApi, StateEntry, StateScanPage, StatusSnapshot, TelemetryApi,
-    TimelineApi, TimelineSubmitReceipt, TimelineSubmitRequest, TokensApi,
-    infer_skill_name_from_path, parse_skill_frontmatter, resolve_skill_metadata,
+    BotSpawnRequest, BotTalkRequest, BotsApi, CapabilityGroupSummary, CapabilitySelector,
+    CapabilitySnapshot, CatalogModelSummary, CatalogProviderSummary, CatalogRefreshResult,
+    ConfigApi, ControlNamespaceSummary, CreatePairingRequest, CreatedPairingTicket,
+    DraftProviderProbe, EventPage, ExtensionsApi, HookSelector, IGNORED_SKILL_ENTRIES, IdentityApi,
+    IdentitySignRequest, IdentitySignature, InferenceApi, InferenceGenerateRequest,
+    InferenceGenerateResult, LocalSkillFile, MOUNT_POLICY_LAYER, ModelOverride, ModelPricing,
+    ORACLE_CONTROL_NAMESPACE, OracleApi, OracleProbeRequest, PairOptions, PairedClient, PairingApi,
+    PolicyRule, ProbeReport, ProviderDeleteResult, ProviderDetail, ProviderOrigin,
+    ProviderPutRequest, ProviderPutResult, ProviderResetResult, ProviderSummary, RemoteSkillSpec,
+    ResolvedSkillMetadata, RouteDeleteResult, RoutePutRequest, RoutePutResult, RouteResetResult,
+    RouteSummary, RouteTarget, RuntimeApi, RuntimeChangeKind, SecretsApi, SkillFile,
+    SkillFrontmatter, SkillListResponse, SkillPutFile, SkillPutRequest, SkillPutTreeOutcome,
+    SkillRecord, SkillSelector, SkillSummary, SkillsApi, SlotSelector, SlotsApi, StateApi,
+    StateEntry, StateScanPage, StatusSnapshot, TelemetryApi, TimelineApi, TimelineSubmitReceipt,
+    TimelineSubmitRequest, TokensApi, WireProtocol, infer_skill_name_from_path,
+    parse_skill_frontmatter, resolve_skill_metadata,
 };
 pub use data::{DataConnection, DataEvent, ResilientDataConnection};
 pub use extension::{
     ExtensionConnection, ExtensionEvent, ExtensionSender, ResilientExtensionConnection,
 };
+pub use observe::{ObserveConnection, ObserveStreamEvent, ResilientObserveConnection};
 
 /// Exponential Backoff with Full Jitter reconnection policy for resilient WebSocket clients.
 // Source: "Exponential Backoff and Jitter" — https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/
@@ -338,6 +347,28 @@ impl OMachineClient {
             Arc::clone(&self.endpoints),
             source_kind.into(),
             initial_since_id,
+        )
+    }
+
+    /// Opens a direct non-exclusive read-only observation WebSocket connection (`WS /v1/observe`),
+    /// transmits the initial `Subscribe` filter, and awaits the server's `Subscribed` confirmation.
+    pub async fn connect_observe(&self, filter: ObserveFilter) -> Result<ObserveConnection> {
+        ObserveConnection::connect(
+            Arc::clone(&self.config),
+            Arc::clone(&self.endpoints),
+            filter,
+        )
+        .await
+    }
+
+    /// Spawns a self-healing [`ResilientObserveConnection`] that automatically reconnects,
+    /// fails over across endpoints, resubscribes its latest [`ObserveFilter`], and stops on
+    /// terminal `Close(1008)` token revocation.
+    pub fn connect_observe_resilient(&self, filter: ObserveFilter) -> ResilientObserveConnection {
+        ResilientObserveConnection::spawn(
+            Arc::clone(&self.config),
+            Arc::clone(&self.endpoints),
+            filter,
         )
     }
 

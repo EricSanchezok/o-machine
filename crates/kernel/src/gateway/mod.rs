@@ -16,7 +16,9 @@ use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, RwLock};
 
+use proto::control::ControlNamespaceSummary;
 use proto::event::BlobData;
+use proto::observe::{ObserveEvent, ObserveFilter, RuntimeChangeKind};
 use proto::wire::{ControlRequest, ControlResponse};
 use proto::{BlobId, Bytes, ExtensionId, SourceId, SyscallScope};
 use serde_json::json;
@@ -35,7 +37,7 @@ use crate::gateway::extension::ExtensionPlaneState;
 use crate::gateway::identity::{IDENTITY_LOG_STATE_KEY, IDENTITY_PROFILE_STATE_KEY, LiveIdentity};
 use crate::gateway::pairing::{PAIRING_STATE_PREFIX, PairingStore};
 use crate::hook::HookRegistry;
-use crate::observe::ObserveBus;
+use crate::observe::{ObserveBus, ObserveSubscription};
 use crate::oracle::{InferCaller, Oracle};
 use crate::runtime::{
     LiveConfig, PriorityInbox, RuntimeConfigPatch, RuntimeConfigView, StaticSlot,
@@ -206,6 +208,7 @@ impl Gateway {
         let _guard = self.config_op_lock.lock().await;
         self.live_config.validate_patch(&patch)?;
         let roster_changed = patch.bot_roster_size.is_some();
+        let slots_changed = patch.static_slots.is_some();
 
         let mut merged = self
             .state
@@ -219,6 +222,10 @@ impl Gateway {
         let view = self.live_config.apply_patch(&patch)?;
         if roster_changed && let Err(err) = self.bots.refresh_roster().await {
             tracing::warn!(error = %err, "failed to refresh bot roster after bot_roster_size patch");
+        }
+        self.notify_runtime_changed(RuntimeChangeKind::Config);
+        if slots_changed {
+            self.notify_runtime_changed(RuntimeChangeKind::Slots);
         }
         Ok(view)
     }
@@ -312,7 +319,9 @@ impl Gateway {
         self.state
             .set_typed(RUNTIME_CONFIG_OVERRIDES_KEY, &merged)
             .await?;
-        self.live_config.replace_static_slots(slots)
+        self.live_config.replace_static_slots(slots)?;
+        self.notify_runtime_changed(RuntimeChangeKind::Slots);
+        Ok(())
     }
 
     fn require_blob_permission(&self, token: &str) -> Result<TokenPolicy> {
@@ -404,32 +413,87 @@ impl Gateway {
                 "invalid or reserved control namespace '{namespace}'"
             )));
         }
-        let mut map = self
-            .control_namespaces
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if map.contains_key(&namespace) {
-            return Err(KernelError::InvalidArgument(format!(
-                "control namespace '{namespace}' is already registered"
-            )));
+        {
+            let mut map = self
+                .control_namespaces
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if map.contains_key(&namespace) {
+                return Err(KernelError::InvalidArgument(format!(
+                    "control namespace '{namespace}' is already registered"
+                )));
+            }
+            map.insert(
+                namespace,
+                ControlNamespaceEntry {
+                    handler,
+                    owner_node,
+                },
+            );
         }
-        map.insert(
-            namespace,
-            ControlNamespaceEntry {
-                handler,
-                owner_node,
-            },
-        );
+        self.notify_runtime_changed(RuntimeChangeKind::ControlNamespaces);
         Ok(())
     }
 
     /// Unregisters a previously mounted extension [`ControlNamespace`], returning `true` if present.
     pub fn unregister_control_namespace(&self, namespace: &str) -> bool {
-        self.control_namespaces
+        let removed = self
+            .control_namespaces
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(namespace)
-            .is_some()
+            .is_some();
+        if removed {
+            self.notify_runtime_changed(RuntimeChangeKind::ControlNamespaces);
+        }
+        removed
+    }
+
+    /// Lists all currently online Control Plane namespaces sorted deterministically by name.
+    #[must_use]
+    pub fn list_control_namespaces(&self) -> Vec<ControlNamespaceSummary> {
+        let mut out: Vec<ControlNamespaceSummary> = self
+            .control_namespaces
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|(namespace, entry)| ControlNamespaceSummary {
+                namespace: namespace.clone(),
+                owner: entry.owner_node.as_ref().map(|(src, _)| src.clone()),
+            })
+            .collect();
+        out.sort_by(|a, b| a.namespace.cmp(&b.namespace));
+        out
+    }
+
+    /// Opens a non-exclusive read-only Control Plane observation stream (`WS /v1/observe`).
+    ///
+    /// Requires an operator or paired-device token with `planes.control == true` and rejects
+    /// extension tokens (extensions continue using least-privilege `WS /v1/extension`).
+    pub fn open_observe_stream(
+        &self,
+        token: &str,
+        filter: ObserveFilter,
+    ) -> Result<(ObserveSubscription, CancelToken, SourceId)> {
+        let (_, policy, revoked) = self.tokens.authenticate_with_revocation(token)?;
+        if !policy.planes.control || policy.extension.is_some() {
+            return Err(KernelError::Unauthorized(format!(
+                "token for '{}' lacks read-only control observe permission",
+                policy.source_id
+            )));
+        }
+        Ok((self.observe.subscribe(filter), revoked, policy.source_id))
+    }
+
+    /// Replaces the [`ObserveFilter`] on an already-authenticated read-only observe stream.
+    #[must_use]
+    pub fn resubscribe_observe(&self, filter: ObserveFilter) -> ObserveSubscription {
+        self.observe.subscribe(filter)
+    }
+
+    pub(super) fn notify_runtime_changed(&self, kind: RuntimeChangeKind) {
+        self.observe
+            .publish_fact_with(|| ObserveEvent::RuntimeChanged { kind });
     }
 
     /// Atomically removes every remote [`ControlNamespace`] owned by `(source_id, epoch)`.
@@ -438,18 +502,24 @@ impl Gateway {
         source_id: &SourceId,
         epoch: u64,
     ) -> usize {
-        let mut map = self
-            .control_namespaces
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let before = map.len();
-        map.retain(|_, entry| {
-            !matches!(
-                &entry.owner_node,
-                Some((owner, ep)) if owner == source_id && *ep == epoch
-            )
-        });
-        before.saturating_sub(map.len())
+        let removed = {
+            let mut map = self
+                .control_namespaces
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let before = map.len();
+            map.retain(|_, entry| {
+                !matches!(
+                    &entry.owner_node,
+                    Some((owner, ep)) if owner == source_id && *ep == epoch
+                )
+            });
+            before.saturating_sub(map.len())
+        };
+        if removed > 0 {
+            self.notify_runtime_changed(RuntimeChangeKind::ControlNamespaces);
+        }
+        removed
     }
 
     pub(super) fn validate_remote_control_namespaces(
@@ -492,35 +562,47 @@ impl Gateway {
         epoch: u64,
         entries: Vec<(String, Arc<dyn ControlNamespace>)>,
     ) -> Result<()> {
-        let mut map = self
-            .control_namespaces
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (ns, _) in &entries {
-            if !is_valid_control_namespace(ns) {
-                return Err(KernelError::InvalidArgument(format!(
-                    "invalid or reserved control namespace '{ns}'"
-                )));
-            }
-            if let Some(existing) = map.get(ns) {
-                let owned_by_same =
-                    matches!(&existing.owner_node, Some((owner, _)) if owner == source_id);
-                if !owned_by_same {
+        let changed = {
+            let mut map = self
+                .control_namespaces
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (ns, _) in &entries {
+                if !is_valid_control_namespace(ns) {
                     return Err(KernelError::InvalidArgument(format!(
-                        "control namespace '{ns}' is already registered by another provider"
+                        "invalid or reserved control namespace '{ns}'"
                     )));
                 }
+                if let Some(existing) = map.get(ns) {
+                    let owned_by_same =
+                        matches!(&existing.owner_node, Some((owner, _)) if owner == source_id);
+                    if !owned_by_same {
+                        return Err(KernelError::InvalidArgument(format!(
+                            "control namespace '{ns}' is already registered by another provider"
+                        )));
+                    }
+                }
             }
-        }
-        map.retain(|_, entry| !matches!(&entry.owner_node, Some((owner, _)) if owner == source_id));
-        for (ns, handler) in entries {
-            map.insert(
-                ns,
-                ControlNamespaceEntry {
-                    handler,
-                    owner_node: Some((source_id.clone(), epoch)),
-                },
+            let had_existing = map
+                .values()
+                .any(|entry| matches!(&entry.owner_node, Some((owner, _)) if owner == source_id));
+            let has_new = !entries.is_empty();
+            map.retain(
+                |_, entry| !matches!(&entry.owner_node, Some((owner, _)) if owner == source_id),
             );
+            for (ns, handler) in entries {
+                map.insert(
+                    ns,
+                    ControlNamespaceEntry {
+                        handler,
+                        owner_node: Some((source_id.clone(), epoch)),
+                    },
+                );
+            }
+            had_existing || has_new
+        };
+        if changed {
+            self.notify_runtime_changed(RuntimeChangeKind::ControlNamespaces);
         }
         Ok(())
     }

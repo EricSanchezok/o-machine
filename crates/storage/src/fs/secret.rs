@@ -16,7 +16,7 @@ use std::sync::{Arc, RwLock};
 use async_trait::async_trait;
 use kernel::store::{SecretStore, is_valid_secret_key};
 use kernel::{KernelError, Result, StoreErrorKind};
-use proto::permissions::is_valid_extension_id;
+use proto::permissions::is_valid_secret_namespace;
 use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
@@ -281,7 +281,7 @@ async fn spawn_blocking_store<T: Send + 'static>(
 }
 
 fn validate_ns(namespace: &str) -> Result<()> {
-    if !is_valid_extension_id(namespace) {
+    if !is_valid_secret_namespace(namespace) {
         return Err(KernelError::InvalidArgument(format!(
             "invalid secret namespace '{namespace}'"
         )));

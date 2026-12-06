@@ -16,6 +16,8 @@ pub const PATH_DATA: &str = "/v1/data";
 pub const PATH_CONTROL: &str = "/v1/control";
 /// Control Plane raw binary blob upload/download endpoint (`POST` / `HEAD` / `GET /v1/blobs/{id}`).
 pub const PATH_BLOBS: &str = "/v1/blobs";
+/// Control Plane non-exclusive read-only event observation WebSocket endpoint (`GET`).
+pub const PATH_OBSERVE: &str = "/v1/observe";
 /// Extension Plane unified WebSocket endpoint for local extensions and remote device nodes.
 pub const PATH_EXTENSION: &str = "/v1/extension";
 /// Unauthenticated health & lock-free metrics probe endpoint (`GET`).

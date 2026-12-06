@@ -57,8 +57,26 @@ pub enum ObserveTopic {
     Usage,
     /// Cloud or remote `Skill` catalog mutations (`SkillsChanged`).
     Skills,
+    /// Coarse-grained runtime topology, config, slot, or oracle mutations (`RuntimeChanged`).
+    Runtime,
     /// Ephemeral live agent mind-telemetry stream frames (`Foreground` and specialist `Bot`s).
     Stream,
+}
+
+/// Domain category identifying which runtime view changed in [`ObserveEvent::RuntimeChanged`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeChangeKind {
+    /// Online capability groups changed (register, unregister, sync, or disconnect).
+    Capabilities,
+    /// Hot-reloadable runtime configuration changed (`config.patch`).
+    Config,
+    /// Online Control Plane namespaces changed (host or extension register/unregister).
+    ControlNamespaces,
+    /// Live Oracle providers, routes, or model catalog changed (`oracle.*`).
+    Oracle,
+    /// `Zone 0C` / `Zone B0D` static prompt slots changed (`slot.*`).
+    Slots,
 }
 
 impl ObserveTopic {
@@ -68,9 +86,12 @@ impl ObserveTopic {
     pub const fn channel(self) -> ObserveChannel {
         match self {
             Self::Stream => ObserveChannel::Stream,
-            Self::Events | Self::Turns | Self::Bots | Self::Usage | Self::Skills => {
-                ObserveChannel::Fact
-            }
+            Self::Events
+            | Self::Turns
+            | Self::Bots
+            | Self::Usage
+            | Self::Skills
+            | Self::Runtime => ObserveChannel::Fact,
         }
     }
 
@@ -250,6 +271,11 @@ pub enum ObserveEvent {
         /// Canonical `"sha256:<64-hex>"` digest over the sorted `(name, tree_sha256)` skill catalog.
         root_sha256: String,
     },
+    /// Coarse-grained invalidation signal notifying dashboards that a runtime domain changed.
+    RuntimeChanged {
+        /// Domain whose snapshot should be refreshed (`capabilities`, `config`, `control_namespaces`, `oracle`, or `slots`).
+        kind: RuntimeChangeKind,
+    },
     /// Ephemeral live agent mind-telemetry slice (`Foreground` or specialist `Bot`).
     Stream {
         /// Agent emitting this live stream slice (`Actor::Foreground` or `Actor::Bot`).
@@ -272,6 +298,7 @@ impl ObserveEvent {
             Self::BotStatusChanged { .. } => ObserveTopic::Bots,
             Self::UsageRecorded { .. } => ObserveTopic::Usage,
             Self::SkillsChanged { .. } => ObserveTopic::Skills,
+            Self::RuntimeChanged { .. } => ObserveTopic::Runtime,
             Self::Stream { .. } => ObserveTopic::Stream,
         }
     }
@@ -290,7 +317,7 @@ impl ObserveEvent {
             },
             Self::BotStatusChanged { bot_id, .. } => Some(bot_id.as_str()),
             Self::UsageRecorded { actor, .. } => actor.strip_prefix("bot:"),
-            Self::SkillsChanged { .. } => None,
+            Self::SkillsChanged { .. } | Self::RuntimeChanged { .. } => None,
         }
     }
 }

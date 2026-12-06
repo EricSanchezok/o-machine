@@ -8,8 +8,9 @@
 //! Composable orthogonal features:
 //! - Always available: [`proto`] re-export.
 //! - `client` (default): [`OMachineClient`], [`DataConnection`], [`ResilientDataConnection`],
-//!   all 15 typed Control Plane API sub-clients, [`GatewayError`], [`Result`], [`CancelToken`],
-//!   and [`normalize_endpoint_url`] — suitable for `om`, desktop/mobile apps, scripts, and FFI.
+//!   [`ObserveConnection`], [`ResilientObserveConnection`], all 16 typed Control Plane API
+//!   sub-clients, [`GatewayError`], [`Result`], [`CancelToken`], and [`normalize_endpoint_url`] —
+//!   suitable for `om`, desktop/mobile apps, scripts, and FFI.
 //! - `ext` (implies `client`): [`ext`] module plus [`ExtensionClient`], [`ExtensionHandler`],
 //!   [`ExtensionCallContext`], [`ExtensionHandlerError`], [`ExtensionClientConfig`], and low-level
 //!   [`ExtensionConnection`] / [`ResilientExtensionConnection`] — zero `clap`, zero
@@ -26,18 +27,25 @@ pub use gateway::protocol::normalize_endpoint_url;
 #[cfg(feature = "client")]
 pub use gateway::{
     BlobSweepReport, BlobUploadReceipt, BlobsApi, BotPatch, BotPolicy, BotPolicyLayer,
-    BotPolicyPatch, BotSpawnRequest, BotTalkRequest, BotsApi, CancelToken, CapabilitySelector,
-    CapabilitySnapshot, ClientConfig, CodecKind, ConfigApi, CreatePairingRequest,
-    CreatedPairingTicket, DataConnection, DataEvent, EventPage, ExtensionsApi, GatewayError,
-    HealthStatus, HookSelector, IGNORED_SKILL_ENTRIES, IdentityApi, IdentitySignRequest,
-    IdentitySignature, InferenceApi, InferenceGenerateRequest, InferenceGenerateResult,
-    LocalSkillFile, MOUNT_POLICY_LAYER, OMachineClient, PairOptions, PairedClient, PairingApi,
-    PolicyRule, ReconnectPolicy, RemoteSkillSpec, ResilientDataConnection, ResolvedSkillMetadata,
-    Result, RuntimeApi, SecretsApi, SkillFile, SkillFrontmatter, SkillListResponse, SkillPutFile,
-    SkillPutRequest, SkillPutTreeOutcome, SkillRecord, SkillSelector, SkillSummary, SkillsApi,
-    SlotSelector, SlotsApi, StateApi, StateEntry, StateScanPage, StatusSnapshot, TelemetryApi,
-    TimelineApi, TimelineSubmitReceipt, TimelineSubmitRequest, TokensApi,
-    infer_skill_name_from_path, parse_skill_frontmatter, resolve_skill_metadata,
+    BotPolicyPatch, BotSpawnRequest, BotTalkRequest, BotsApi, CancelToken, CapabilityGroupSummary,
+    CapabilitySelector, CapabilitySnapshot, CatalogModelSummary, CatalogProviderSummary,
+    CatalogRefreshResult, ClientConfig, CodecKind, ConfigApi, ControlNamespaceSummary,
+    CreatePairingRequest, CreatedPairingTicket, DataConnection, DataEvent, DraftProviderProbe,
+    EventPage, ExtensionsApi, GatewayError, HealthStatus, HookSelector, IGNORED_SKILL_ENTRIES,
+    IdentityApi, IdentitySignRequest, IdentitySignature, InferenceApi, InferenceGenerateRequest,
+    InferenceGenerateResult, LocalSkillFile, MOUNT_POLICY_LAYER, ModelOverride, ModelPricing,
+    OMachineClient, ORACLE_CONTROL_NAMESPACE, ObserveConnection, ObserveStreamEvent, OracleApi,
+    OracleProbeRequest, PairOptions, PairedClient, PairingApi, PolicyRule, ProbeReport,
+    ProviderDeleteResult, ProviderDetail, ProviderOrigin, ProviderPutRequest, ProviderPutResult,
+    ProviderResetResult, ProviderSummary, ReconnectPolicy, RemoteSkillSpec,
+    ResilientDataConnection, ResilientObserveConnection, ResolvedSkillMetadata, Result,
+    RouteDeleteResult, RoutePutRequest, RoutePutResult, RouteResetResult, RouteSummary,
+    RouteTarget, RuntimeApi, RuntimeChangeKind, SecretsApi, SkillFile, SkillFrontmatter,
+    SkillListResponse, SkillPutFile, SkillPutRequest, SkillPutTreeOutcome, SkillRecord,
+    SkillSelector, SkillSummary, SkillsApi, SlotSelector, SlotsApi, StateApi, StateEntry,
+    StateScanPage, StatusSnapshot, TelemetryApi, TimelineApi, TimelineSubmitReceipt,
+    TimelineSubmitRequest, TokensApi, WireProtocol, infer_skill_name_from_path,
+    parse_skill_frontmatter, resolve_skill_metadata,
 };
 
 #[cfg(feature = "ext")]

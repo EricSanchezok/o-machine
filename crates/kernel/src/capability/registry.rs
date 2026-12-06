@@ -10,8 +10,9 @@ use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use proto::capability::{
-    CapabilityExposure, CapabilityGroup, CapabilitySpec, KERNEL_GROUP_NAME, decode_capability_name,
-    encode_capability_name, is_valid_capability_name, is_valid_group_name, namespace_remote_group,
+    CapabilityExposure, CapabilityGroup, CapabilityGroupSummary, CapabilitySpec, KERNEL_GROUP_NAME,
+    decode_capability_name, encode_capability_name, is_valid_capability_name, is_valid_group_name,
+    namespace_remote_group,
 };
 use proto::event::Part;
 use proto::policy::BotPolicy;
@@ -189,6 +190,7 @@ struct RegistryState {
     foreground_specs: Arc<[CapabilitySpec]>,
     bot_specs: Arc<[CapabilitySpec]>,
     all_specs: Arc<[CapabilitySpec]>,
+    group_summaries: Arc<[CapabilityGroupSummary]>,
     bot_claims: Arc<[GroupClaim]>,
     bot_instructions: Arc<[GroupInstructions]>,
 }
@@ -201,6 +203,7 @@ impl Default for RegistryState {
             foreground_specs: Arc::from([]),
             bot_specs: Arc::from([]),
             all_specs: Arc::from([]),
+            group_summaries: Arc::from([]),
             bot_claims: Arc::from([]),
             bot_instructions: Arc::from([]),
         }
@@ -213,35 +216,40 @@ impl RegistryState {
         let mut foreground_specs = Vec::new();
         let mut bot_specs = Vec::new();
         let mut all_specs = Vec::new();
+        let mut group_summaries = Vec::with_capacity(self.groups.len());
         let mut claims = Vec::new();
         let mut instructions = Vec::new();
 
         for (group_name, group) in &self.groups {
+            let clean_claim = group
+                .claim
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let clean_instructions = group
+                .instructions
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+
             if group.exposure.allows_bot() {
-                if let Some(claim) = group
-                    .claim
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
+                if let Some(claim) = &clean_claim {
                     claims.push(GroupClaim {
                         group: group_name.clone(),
-                        claim: claim.to_owned(),
+                        claim: claim.clone(),
                     });
                 }
-                if let Some(inst) = group
-                    .instructions
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
+                if let Some(inst) = &clean_instructions {
                     instructions.push(GroupInstructions {
                         group: group_name.clone(),
-                        instructions: inst.to_owned(),
+                        instructions: inst.clone(),
                     });
                 }
             }
 
+            let mut group_entries = Vec::with_capacity(group.entries.len());
             for entry in &group.entries {
                 self.by_encoded_name.insert(
                     entry.encoded_spec.name.clone(),
@@ -255,6 +263,7 @@ impl RegistryState {
                     ),
                 );
                 all_specs.push(entry.encoded_spec.clone());
+                group_entries.push(entry.encoded_spec.clone());
                 if entry.exposure.allows_foreground() {
                     foreground_specs.push(entry.encoded_spec.clone());
                 }
@@ -262,6 +271,15 @@ impl RegistryState {
                     bot_specs.push(entry.encoded_spec.clone());
                 }
             }
+            group_entries.sort_by(|a, b| a.name.cmp(&b.name));
+            group_summaries.push(CapabilityGroupSummary {
+                name: group_name.clone(),
+                owner: group.owner_node.as_ref().map(|(src, _)| src.clone()),
+                exposure: group.exposure,
+                claim: clean_claim,
+                instructions: clean_instructions,
+                entries: group_entries,
+            });
         }
 
         foreground_specs.sort_by(|a, b| a.name.cmp(&b.name));
@@ -271,6 +289,7 @@ impl RegistryState {
         self.foreground_specs = Arc::from(foreground_specs);
         self.bot_specs = Arc::from(bot_specs);
         self.all_specs = Arc::from(all_specs);
+        self.group_summaries = Arc::from(group_summaries);
         self.bot_claims = Arc::from(claims);
         self.bot_instructions = Arc::from(instructions);
     }
@@ -326,6 +345,18 @@ impl CapabilityRegistry {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .all_specs,
+        )
+    }
+
+    /// Returns structured summaries of all online capability groups (with owner, exposure, claim,
+    /// instructions, and entries) sorted deterministically by group name.
+    pub fn online_groups(&self) -> Arc<[CapabilityGroupSummary]> {
+        Arc::clone(
+            &self
+                .state
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .group_summaries,
         )
     }
 
@@ -585,7 +616,7 @@ impl CapabilityRegistry {
         source_id: &SourceId,
         epoch: u64,
         groups: Vec<RemoteCapabilityGroup>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let mut state = self
             .state
             .write()
@@ -603,6 +634,11 @@ impl CapabilityRegistry {
             }
         }
 
+        let had_existing = state
+            .groups
+            .values()
+            .any(|g| matches!(&g.owner_node, Some((owner, _)) if owner == source_id));
+        let has_new = !groups.is_empty();
         state
             .groups
             .retain(|_, g| !matches!(&g.owner_node, Some((owner, _)) if owner == source_id));
@@ -638,12 +674,13 @@ impl CapabilityRegistry {
         }
 
         state.rebuild_snapshots();
-        Ok(())
+        Ok(had_existing || has_new)
     }
 
     /// Atomically removes remote groups and releases held leases bound to `(source_id, epoch)`.
-    pub(crate) fn unregister_remote_epoch(&self, source_id: &SourceId, epoch: u64) {
-        {
+    /// Returns `true` when at least one remote group was removed.
+    pub(crate) fn unregister_remote_epoch(&self, source_id: &SourceId, epoch: u64) -> bool {
+        let removed = {
             let mut state = self
                 .state
                 .write()
@@ -652,11 +689,14 @@ impl CapabilityRegistry {
             state.groups.retain(|_, g| {
                 !matches!(&g.owner_node, Some((owner, ep)) if owner == source_id && *ep == epoch)
             });
-            if state.groups.len() != before {
+            let changed = state.groups.len() != before;
+            if changed {
                 state.rebuild_snapshots();
             }
-        }
+            changed
+        };
         self.leases.release_remote_epoch(source_id, epoch);
+        removed
     }
 
     /// Releases every resource lease held by a superseded `(source_id, epoch)`.

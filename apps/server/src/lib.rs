@@ -17,12 +17,13 @@ pub mod keystore;
 pub mod layout;
 pub mod logging;
 pub mod migrate;
+pub mod oracle_host;
 pub mod runtime;
 pub mod secrets_env;
 
 pub use assembly::{
-    AssembledOracle, PreflightReport, assemble_oracle, assemble_oracle_with_overlay,
-    assemble_storage, run_preflight,
+    AssembledOracle, BaselineProvider, OracleBaseline, PreflightReport, assemble_oracle,
+    assemble_oracle_with_overlay, assemble_storage, preflight_from_active_router, run_preflight,
 };
 pub use config::{
     CONFIG_FILE_NAME, CONFIG_SCHEMA_VERSION, CliConfigOverrides, DEFAULT_BIND,
@@ -47,4 +48,5 @@ pub use layout::{
 };
 pub use logging::{LogGuard, init_cli_logging, init_daemon_logging};
 pub use migrate::{ServerMigrationReport, prepare_server_data_dir};
+pub use oracle_host::OracleHost;
 pub use runtime::{DaemonStartOptions, ServerDaemon, StartupPairing, StartupPairingPolicy};

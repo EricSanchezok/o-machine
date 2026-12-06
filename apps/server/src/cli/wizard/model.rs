@@ -380,6 +380,7 @@ fn configure_custom_provider() -> Result<ModelSelection> {
         base_url,
         api_key: api_key_ref,
         headers: BTreeMap::new(),
+        models: BTreeMap::new(),
     };
     let qualified = format!("{provider_id}/{model_id}");
     Ok(ModelSelection {

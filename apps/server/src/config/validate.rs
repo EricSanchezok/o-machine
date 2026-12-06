@@ -5,7 +5,7 @@
 //! Fail-fast semantic validation and downstream crate configuration conversions for
 //! [`DaemonConfig`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::Component;
 use std::time::Duration;
@@ -17,7 +17,10 @@ use oracle::{
     ModelCatalog, OracleConfig, ProviderConfig, RouteConfig, RouteTarget,
     discover_providers_from_env,
 };
+use proto::oracle::ProviderOrigin;
 use tracing_subscriber::EnvFilter;
+
+use crate::assembly::{BaselineProvider, OracleBaseline};
 
 use crate::config::schema::{CONFIG_SCHEMA_VERSION, DaemonConfig, StorageSection};
 use crate::env::expand_env_placeholder_with;
@@ -209,6 +212,16 @@ impl DaemonConfig {
                     )));
                 }
             }
+            for (model_id, ov) in &entry.models {
+                if model_id.trim().is_empty() {
+                    return Err(ServerError::Validation(format!(
+                        "oracle.providers.{id}.models contains an empty model id"
+                    )));
+                }
+                if let Some(pricing) = ov.pricing {
+                    validate_pricing(&format!("oracle.providers.{id}.models.{model_id}"), pricing)?;
+                }
+            }
         }
 
         for (alias, targets) in &self.oracle.routes {
@@ -266,16 +279,26 @@ impl DaemonConfig {
         }
     }
 
-    /// Builds [`OracleConfig`] using an injectable environment lookup closure (pure and testable).
-    pub fn to_oracle_config_with_env(
+    /// Builds [`OracleBaseline`] preserving `Env` vs `Config` provenance and separating
+    /// potentially sensitive config headers (those referencing `${ENV}` or auth/key header names)
+    /// from public static headers.
+    pub fn to_oracle_baseline_with_env(
         &self,
         catalog: &ModelCatalog,
         lookup: impl Fn(&str) -> Option<String>,
-    ) -> Result<OracleConfig> {
-        let mut cfg = OracleConfig::default();
+    ) -> Result<OracleBaseline> {
+        let mut baseline = OracleBaseline::default();
         if self.oracle.discover_from_env {
             for (id, provider) in discover_providers_from_env(catalog, &lookup) {
-                cfg.providers.insert(id, provider);
+                baseline.providers.insert(
+                    id,
+                    BaselineProvider {
+                        origin: ProviderOrigin::Env,
+                        config: provider,
+                        public_headers: BTreeMap::new(),
+                        secret_headers: BTreeMap::new(),
+                    },
+                );
             }
         }
         for (id, entry) in &self.oracle.providers {
@@ -284,20 +307,83 @@ impl DaemonConfig {
                 None => None,
             };
             let mut provider = ProviderConfig::new(entry.protocol, &entry.base_url, api_key);
-            for (k, v) in &entry.headers {
-                provider
-                    .headers
-                    .insert(k.clone(), expand_env_placeholder_with(v, &lookup)?);
+            let mut public_headers = BTreeMap::new();
+            let mut secret_headers = BTreeMap::new();
+            for (k, raw_v) in &entry.headers {
+                let expanded = expand_env_placeholder_with(raw_v, &lookup)?;
+                provider.headers.insert(k.clone(), expanded.clone());
+                if is_sensitive_config_header(k, raw_v) {
+                    secret_headers.insert(k.clone(), expanded);
+                } else {
+                    public_headers.insert(k.clone(), expanded);
+                }
             }
-            cfg.providers.insert(id.clone(), provider);
+            provider.models.clone_from(&entry.models);
+            baseline.providers.insert(
+                id.clone(),
+                BaselineProvider {
+                    origin: ProviderOrigin::Config,
+                    config: provider,
+                    public_headers,
+                    secret_headers,
+                },
+            );
         }
         for (alias, targets) in &self.oracle.routes {
             let list = targets
                 .iter()
                 .map(|t| RouteTarget::new(&t.provider, &t.model))
                 .collect();
-            cfg.routes.insert(alias.clone(), RouteConfig::new(list));
+            baseline
+                .routes
+                .insert(alias.clone(), RouteConfig::new(list));
         }
-        Ok(cfg)
+        Ok(baseline)
     }
+
+    /// Builds [`OracleConfig`] using an injectable environment lookup closure (pure and testable).
+    pub fn to_oracle_config_with_env(
+        &self,
+        catalog: &ModelCatalog,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<OracleConfig> {
+        let baseline = self.to_oracle_baseline_with_env(catalog, lookup)?;
+        Ok(baseline.to_oracle_config())
+    }
+}
+
+fn validate_pricing(label: &str, p: oracle::ModelPricing) -> Result<()> {
+    let check = |field: &str, val: f64| -> Result<()> {
+        if !val.is_finite() || val < 0.0 {
+            return Err(ServerError::Validation(format!(
+                "{label}.pricing.{field} must be finite and >= 0.0"
+            )));
+        }
+        Ok(())
+    };
+    check("input", p.input)?;
+    check("output", p.output)?;
+    if let Some(v) = p.reasoning {
+        check("reasoning", v)?;
+    }
+    if let Some(v) = p.cache_read {
+        check("cache_read", v)?;
+    }
+    if let Some(v) = p.cache_write {
+        check("cache_write", v)?;
+    }
+    Ok(())
+}
+
+fn is_sensitive_config_header(name: &str, raw_value: &str) -> bool {
+    if raw_value.contains("${") {
+        return true;
+    }
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "authorization" | "proxy-authorization" | "x-api-key" | "api-key" | "x-goog-api-key"
+    ) || lower.contains("secret")
+        || lower.contains("token")
+        || lower.contains("key")
 }

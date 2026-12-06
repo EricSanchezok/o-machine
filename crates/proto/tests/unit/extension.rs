@@ -447,6 +447,7 @@ fn observe_channel_routing_and_inference_policy_contracts() -> TestResult {
     assert_eq!(ObserveTopic::Bots.channel(), ObserveChannel::Fact);
     assert_eq!(ObserveTopic::Usage.channel(), ObserveChannel::Fact);
     assert_eq!(ObserveTopic::Skills.channel(), ObserveChannel::Fact);
+    assert_eq!(ObserveTopic::Runtime.channel(), ObserveChannel::Fact);
     assert_eq!(ObserveTopic::Stream.channel(), ObserveChannel::Stream);
 
     let all = ObserveFilter::all();
@@ -601,5 +602,85 @@ fn multi_arch_runtime_targets_resolve_and_validate() -> TestResult {
         },
     );
     assert!(bad_key.validate().is_err());
+    Ok(())
+}
+
+#[test]
+fn oracle_control_contracts_redact_secrets_and_observe_runtime_frames_round_trip() -> TestResult {
+    use std::collections::BTreeMap;
+
+    use proto::identity::FieldPatch;
+    use proto::observe::{ObserveEvent, RuntimeChangeKind};
+    use proto::oracle::{
+        DraftProviderProbe, ProviderPutRequest, WireProtocol, is_valid_oracle_identifier,
+    };
+    use proto::permissions::{is_valid_extension_id, is_valid_secret_namespace};
+    use proto::wire::{ObserveClientFrame, ObserveServerFrame};
+
+    // Host secret namespace `"oracle"` is allowed in FsSecretStore but reserved against extension IDs.
+    assert!(is_valid_secret_namespace("oracle"));
+    assert!(!is_valid_extension_id("oracle"));
+    assert!(!is_valid_secret_namespace("../escape"));
+    assert!(is_valid_oracle_identifier("openai"));
+    assert!(is_valid_oracle_identifier("local.ollama-v2"));
+    assert!(!is_valid_oracle_identifier("bad/name"));
+    assert!(!is_valid_oracle_identifier("bad__name"));
+
+    let put = ProviderPutRequest {
+        id: "custom".to_owned(),
+        protocol: WireProtocol::OpenAiChat,
+        base_url: "https://api.example.com/v1".to_owned(),
+        api_key: FieldPatch::Set("sk_live_top_secret".to_owned()),
+        headers: None,
+        secret_headers: Some(BTreeMap::from([(
+            "X-Secret".to_owned(),
+            FieldPatch::Set("hdr_top_secret".to_owned()),
+        )])),
+        models: None,
+        enabled: Some(true),
+    };
+    let dbg_put = format!("{put:?}");
+    assert!(!dbg_put.contains("sk_live_top_secret"));
+    assert!(!dbg_put.contains("hdr_top_secret"));
+
+    let draft = DraftProviderProbe {
+        protocol: WireProtocol::Anthropic,
+        base_url: "https://api.anthropic.com".to_owned(),
+        api_key: FieldPatch::Set("sk_ant_secret".to_owned()),
+        reuse_secrets_from_provider: None,
+        headers: BTreeMap::new(),
+        secret_headers: BTreeMap::from([("X-Auth".to_owned(), "tok_secret".to_owned())]),
+    };
+    let dbg_draft = format!("{draft:?}");
+    assert!(!dbg_draft.contains("sk_ant_secret"));
+    assert!(!dbg_draft.contains("tok_secret"));
+
+    // RuntimeChanged matches Runtime topic / wildcard, but not bot-scoped or channel-scoped filters.
+    let ev = ObserveEvent::RuntimeChanged {
+        kind: RuntimeChangeKind::Oracle,
+    };
+    assert!(ObserveFilter::all().matches(&ev));
+    assert!(ObserveFilter::topics([ObserveTopic::Runtime]).matches(&ev));
+    assert!(!ObserveFilter::topics([ObserveTopic::Bots]).matches(&ev));
+    assert!(
+        !ObserveFilter::all()
+            .with_bot_ids([proto::BotId::new("bot_1")?])
+            .matches(&ev)
+    );
+    assert!(
+        !ObserveFilter::all()
+            .with_channel_prefix("cli:")
+            .matches(&ev)
+    );
+
+    let sub = ObserveClientFrame::Subscribe {
+        filter: ObserveFilter::topics([ObserveTopic::Runtime, ObserveTopic::Bots]),
+    };
+    let sub_back: ObserveClientFrame = serde_json::from_str(&serde_json::to_string(&sub)?)?;
+    assert_eq!(sub, sub_back);
+
+    let srv = ObserveServerFrame::Event { event: ev };
+    let srv_back: ObserveServerFrame = serde_json::from_str(&serde_json::to_string(&srv)?)?;
+    assert_eq!(srv, srv_back);
     Ok(())
 }

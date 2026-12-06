@@ -12,6 +12,7 @@ mod control;
 mod data;
 mod extension;
 mod identity;
+mod observe;
 mod ws;
 
 use std::io;
@@ -32,7 +33,7 @@ use tower_http::cors::{Any, CorsLayer};
 use crate::error::Result;
 use crate::protocol::{
     HEADER_MACHINE_ID, PATH_BLOBS, PATH_CONTROL, PATH_DATA, PATH_EXTENSION, PATH_HEALTHZ,
-    PATH_IDENTITY, PATH_PAIR_REDEEM,
+    PATH_IDENTITY, PATH_OBSERVE, PATH_PAIR_REDEEM,
 };
 
 /// Default WebSocket Ping heartbeat interval (`20s`).
@@ -158,6 +159,7 @@ impl GatewayServer {
                 get(blobs::handle_download).head(blobs::handle_head),
             )
             .route(PATH_DATA, get(data::handle_ws_upgrade))
+            .route(PATH_OBSERVE, get(observe::handle_ws_upgrade))
             .route(PATH_EXTENSION, get(extension::handle_ws_upgrade))
             .layer(middleware::from_fn_with_state(
                 self.state.clone(),

@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 
-use oracle::WireProtocol;
+use oracle::{ModelOverride, WireProtocol};
 use proto::runtime::ExtensionInferenceGuardrails;
 use serde::{Deserialize, Serialize};
 
@@ -360,7 +360,7 @@ fn is_default_ext_inference(g: &ExtensionInferenceGuardrails) -> bool {
 }
 
 /// `[oracle]` section in `config.toml`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OracleSection {
     /// Auto-discover configured LLM providers from standard environment variables (`true` default).
@@ -387,7 +387,7 @@ impl Default for OracleSection {
 /// Explicit LLM provider declaration inside `[oracle.providers.<id>]`.
 ///
 /// Implements custom [`fmt::Debug`] so `api_key` is never leaked in logs or panic messages.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderEntry {
     /// Upstream wire protocol (`"open_ai_chat"`, `"open_ai_responses"`, `"anthropic"`, `"gemini"`).
@@ -400,6 +400,9 @@ pub struct ProviderEntry {
     /// Optional static HTTP headers (values also support `"${ENV_VAR}"` expansion).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
+    /// Optional per-model capability, context, and pricing overrides taking precedence over `models.dev`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub models: BTreeMap<String, ModelOverride>,
 }
 
 impl fmt::Debug for ProviderEntry {
@@ -412,6 +415,7 @@ impl fmt::Debug for ProviderEntry {
                 &self.api_key.as_deref().map(redacted_secret_label),
             )
             .field("headers", &self.headers.keys().collect::<Vec<_>>())
+            .field("models_count", &self.models.len())
             .finish()
     }
 }

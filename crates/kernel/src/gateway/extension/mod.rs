@@ -367,11 +367,15 @@ impl Gateway {
             req.pending,
             req.call_seq,
         );
-        self.capabilities
-            .replace_remote_groups(req.source_id, req.epoch, cap_groups)?;
+        let caps_changed =
+            self.capabilities
+                .replace_remote_groups(req.source_id, req.epoch, cap_groups)?;
         self.hooks
             .replace_remote_hooks(req.source_id, req.epoch, hook_entries)?;
         self.replace_remote_control_namespaces(req.source_id, req.epoch, control_entries)?;
+        if caps_changed {
+            self.notify_runtime_changed(proto::observe::RuntimeChangeKind::Capabilities);
+        }
         Ok(())
     }
 
@@ -558,8 +562,13 @@ impl Gateway {
             &pending,
             &call_seq,
         );
-        self.capabilities
-            .replace_remote_groups(source_id, epoch, built)
+        let changed = self
+            .capabilities
+            .replace_remote_groups(source_id, epoch, built)?;
+        if changed {
+            self.notify_runtime_changed(proto::observe::RuntimeChangeKind::Capabilities);
+        }
+        Ok(())
     }
 
     async fn sync_extension_skills(
@@ -703,9 +712,12 @@ impl Gateway {
             Arc::clone(&plane.pending)
         };
 
-        self.capabilities.unregister_remote_epoch(source_id, epoch);
+        let caps_removed = self.capabilities.unregister_remote_epoch(source_id, epoch);
         let _ = self.hooks.unregister_remote_epoch(source_id, epoch);
         let _ = self.unregister_remote_control_namespaces(source_id, epoch);
+        if caps_removed {
+            self.notify_runtime_changed(proto::observe::RuntimeChangeKind::Capabilities);
+        }
         let pin_owner = self.skills.unregister_remote_epoch_sync(source_id, epoch);
         pending.fail_epoch(source_id, epoch);
         pin_owner
@@ -750,7 +762,9 @@ impl Gateway {
         let mut pin_owners = Vec::new();
         for (src, epoch, revoked) in evicted {
             revoked.cancel();
-            self.capabilities.unregister_remote_epoch(&src, epoch);
+            if self.capabilities.unregister_remote_epoch(&src, epoch) {
+                self.notify_runtime_changed(proto::observe::RuntimeChangeKind::Capabilities);
+            }
             let _ = self.hooks.unregister_remote_epoch(&src, epoch);
             let _ = self.unregister_remote_control_namespaces(&src, epoch);
             if let Some(owner) = self.skills.unregister_remote_epoch_sync(&src, epoch) {

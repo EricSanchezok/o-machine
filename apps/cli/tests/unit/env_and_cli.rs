@@ -6,6 +6,8 @@ use std::path::Path;
 
 use clap::{CommandFactory as _, Parser as _};
 use o_machine_cli::cli::attach::infer_mime_type;
+use o_machine_cli::cli::bot::BotCommand;
+use o_machine_cli::cli::capability::CapabilityCommand;
 use o_machine_cli::cli::machine::MachineCommand;
 use o_machine_cli::cli::{Cli, Command};
 use o_machine_cli::{
@@ -91,6 +93,25 @@ fn cli_parser_enforces_conflicts_aliases_redaction_and_external_dispatch() -> Te
             "repo_a",
             "--clear-groups",
         ][..],
+        &[
+            "om",
+            "model",
+            "provider",
+            "add",
+            "openai",
+            "--api-key",
+            "sk-a",
+            "--clear-api-key",
+        ][..],
+        &[
+            "om",
+            "model",
+            "probe",
+            "gpt-4o",
+            "--api-key",
+            "sk-a",
+            "--api-key-stdin",
+        ][..],
     ] {
         assert!(
             Cli::try_parse_from(conflicting).is_err(),
@@ -120,6 +141,65 @@ fn cli_parser_enforces_conflicts_aliases_redaction_and_external_dispatch() -> Te
         ext_dispatch.command,
         Command::External(ref argv) if argv.len() == 2 && argv[0] == "mcp" && argv[1] == "list"
     ));
+    Ok(())
+}
+
+#[test]
+fn cli_parser_supports_capability_watch_and_redacts_model_secrets() -> TestResult {
+    let cap_cli = Cli::try_parse_from(["om", "cap", "list", "--verbose"])?;
+    assert!(matches!(
+        cap_cli.command,
+        Command::Capability {
+            command: CapabilityCommand::List(ref a)
+        } if a.verbose
+    ));
+
+    let watch_cli = Cli::try_parse_from(["om", "bot", "watch", "bot_42", "--until-idle"])?;
+    assert!(matches!(
+        watch_cli.command,
+        Command::Bot {
+            command: BotCommand::Watch(ref a)
+        } if a.bot_id == "bot_42" && a.until_idle
+    ));
+
+    let add_cli = Cli::try_parse_from([
+        "om",
+        "model",
+        "provider",
+        "add",
+        "custom",
+        "--protocol",
+        "openai-chat",
+        "--base-url",
+        "https://api.example.com/v1",
+        "--api-key",
+        "sk-provider-secret-999",
+        "--secret-header",
+        "X-Api-Secret:sh-hidden-123",
+    ])?;
+    let add_dbg = format!("{add_cli:?}");
+    assert!(!add_dbg.contains("sk-provider-secret-999"));
+    assert!(!add_dbg.contains("sh-hidden-123"));
+    assert!(add_dbg.contains("[REDACTED]"));
+
+    let probe_cli = Cli::try_parse_from([
+        "om",
+        "model",
+        "probe",
+        "custom/test",
+        "--protocol",
+        "open_ai_chat",
+        "--base-url",
+        "https://api.example.com/v1",
+        "--api-key",
+        "sk-probe-secret-888",
+        "--secret-header",
+        "X-Probe-Sec:sh-probe-456",
+    ])?;
+    let probe_dbg = format!("{probe_cli:?}");
+    assert!(!probe_dbg.contains("sk-probe-secret-888"));
+    assert!(!probe_dbg.contains("sh-probe-456"));
+    assert!(probe_dbg.contains("[REDACTED]"));
     Ok(())
 }
 

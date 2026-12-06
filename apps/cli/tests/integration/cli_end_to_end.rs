@@ -911,3 +911,211 @@ async fn verify_cli_bot_skill_mount_merge(
     assert!(p3.allows_skill("unmounted", None));
     Ok(())
 }
+
+async fn spawn_mock_openai_sse_server()
+-> Result<(String, tokio::task::JoinHandle<()>), std::io::Error> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let mock_addr = mock_listener.local_addr()?;
+    let mock_url = format!("http://{mock_addr}/v1");
+    let mock_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = mock_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 32 * 1024];
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let resp = if req.contains("authorization: bearer sk-cli-mock") {
+                    let sse = concat!(
+                        "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hello-cli-watch\"},\"finish_reason\":null}]}\n\n",
+                        "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2}}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                        sse.len()
+                    )
+                } else {
+                    let body = r#"{"error":{"message":"unauthorized"}}"#;
+                    format!(
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    Ok((mock_url, mock_task))
+}
+
+async fn verify_cli_oracle_commands(cli_dir_str: &str, mock_url: &str) -> TestResult {
+    run_cli(
+        cli_dir_str,
+        &["model", "catalog", "providers", "--query", "openai"],
+    )
+    .await?;
+    run_cli(
+        cli_dir_str,
+        &["model", "catalog", "models", "openai", "--query", "gpt"],
+    )
+    .await?;
+    run_cli(
+        cli_dir_str,
+        &[
+            "model",
+            "probe",
+            "cli-v1",
+            "--protocol",
+            "openai-chat",
+            "--base-url",
+            mock_url,
+            "--api-key",
+            "sk-cli-mock",
+        ],
+    )
+    .await?;
+    run_cli(
+        cli_dir_str,
+        &[
+            "model",
+            "provider",
+            "add",
+            "climock",
+            "--protocol",
+            "openai-chat",
+            "--base-url",
+            mock_url,
+            "--api-key",
+            "sk-cli-mock",
+            "--header",
+            "X-Tag:cli",
+            "--secret-header",
+            "X-Sec:s1",
+            "--model",
+            "cli-v1",
+            "--probe",
+            "cli-v1",
+        ],
+    )
+    .await?;
+    run_cli(cli_dir_str, &["model", "provider", "list"]).await?;
+    run_cli(cli_dir_str, &["model", "provider", "inspect", "climock"]).await?;
+    run_cli(
+        cli_dir_str,
+        &[
+            "model",
+            "route",
+            "set",
+            "default",
+            "--target",
+            "climock/cli-v1",
+        ],
+    )
+    .await?;
+    run_cli(cli_dir_str, &["model", "route", "list"]).await?;
+    run_cli(cli_dir_str, &["model", "probe", "default"]).await
+}
+
+#[tokio::test]
+async fn cli_oracle_management_capability_list_status_namespaces_and_bot_watch() -> TestResult {
+    let (mock_url, mock_task) = spawn_mock_openai_sse_server().await?;
+    let server_dir = TempDir::new("oracle-cli-srv")?;
+    let cli_dir = TempDir::new("oracle-cli-home")?;
+    let mut cfg = DaemonConfig::default();
+    "127.0.0.1:0".clone_into(&mut cfg.server.bind);
+    cfg.oracle.discover_from_env = false;
+
+    let daemon = ServerDaemon::start(DaemonStartOptions {
+        data_dir: server_dir.0.clone(),
+        config: cfg,
+        startup_pairing: StartupPairingPolicy::Always,
+        oracle_override: None,
+    })
+    .await?;
+    let pairing = daemon
+        .startup_pairing()
+        .ok_or("expected startup pairing ticket")?;
+    let pair_opts = TargetOptions {
+        cli_dir: cli_dir.0.clone(),
+        machine: None,
+        endpoint: None,
+        token: None,
+    };
+    let _paired = execute_pair_join(
+        &pair_opts,
+        &pairing.uri,
+        Some("oracle-box"),
+        Some("CLI E2E".to_owned()),
+        None,
+    )
+    .await?;
+
+    let cli_dir_str = cli_dir.0.to_string_lossy().into_owned();
+    let target = ConnectionTarget::resolve(&TargetOptions {
+        cli_dir: cli_dir.0.clone(),
+        machine: Some("oracle-box".to_owned()),
+        endpoint: None,
+        token: None,
+    })?;
+
+    let status = target.client.status().await?;
+    let status_text = o_machine_cli::cli::ui::render_status_string(
+        "oracle-box",
+        &daemon.local_http_url(),
+        &status,
+        ColorMode::Plain,
+    );
+    assert!(status_text.contains("Control Namespaces"));
+    assert!(status_text.contains("oracle") && status_text.contains("ext"));
+    run_cli(&cli_dir_str, &["status"]).await?;
+    run_cli(&cli_dir_str, &["capability", "list"]).await?;
+    run_cli(&cli_dir_str, &["cap", "list", "--verbose"]).await?;
+
+    verify_cli_oracle_commands(&cli_dir_str, &mock_url).await?;
+
+    run_cli(
+        &cli_dir_str,
+        &["bot", "spawn", "watch-bot", "--role", "Live watch demo"],
+    )
+    .await?;
+    let bot_id = target
+        .client
+        .bots()
+        .roster()
+        .await?
+        .into_iter()
+        .find(|b| b.name == "watch-bot")
+        .ok_or("expected spawned watch-bot")?
+        .id
+        .to_string();
+
+    let watch_args = ["bot", "watch", &bot_id, "--until-idle"];
+    let watch_fut = run_cli(&cli_dir_str, &watch_args);
+    let talk_fut = async {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        run_cli(&cli_dir_str, &["bot", "talk", &bot_id, "ping watch"]).await
+    };
+    Box::pin(tokio::time::timeout(Duration::from_secs(10), async {
+        let (watch_res, talk_res) = tokio::join!(watch_fut, talk_fut);
+        talk_res?;
+        watch_res?;
+        Ok::<(), Box<dyn std::error::Error>>(())
+    }))
+    .await??;
+
+    run_cli(&cli_dir_str, &["model", "route", "remove", "default"]).await?;
+    run_cli(&cli_dir_str, &["model", "provider", "remove", "climock"]).await?;
+    assert_eq!(target.client.oracle().providers().await?, Vec::new());
+
+    mock_task.abort();
+    daemon.shutdown().await?;
+    Ok(())
+}

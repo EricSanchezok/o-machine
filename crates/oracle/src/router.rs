@@ -113,6 +113,17 @@ impl OracleRouter {
         write_lock(&self.state).routes.remove(alias).is_some()
     }
 
+    /// Atomically replaces the active provider and route maps under a single write lock.
+    pub fn replace_providers_and_routes(
+        &self,
+        providers: BTreeMap<String, ProviderConfig>,
+        routes: BTreeMap<String, RouteConfig>,
+    ) {
+        let mut guard = write_lock(&self.state);
+        guard.providers = providers;
+        guard.routes = routes;
+    }
+
     /// Atomically hot-swaps the active [`ModelCatalog`] (e.g. after a background `models.dev` refresh).
     pub fn replace_catalog(&self, catalog: ModelCatalog) {
         write_lock(&self.state).catalog = catalog;

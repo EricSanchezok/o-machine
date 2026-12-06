@@ -271,6 +271,16 @@ async fn fs_secret_store_rejects_invalid_namespace_and_unlinks_corrupt_on_clear(
         assert!(store.get("demo", "api_key").await.is_err());
         assert!(store.set("demo", "k2", "v2".to_owned()).await.is_err());
     }
+    // Reserved host internal vault namespaces (such as `"oracle"`) persist encrypted outside SQLite.
+    store
+        .set("oracle", "provider:openai", "sk_host_secret".to_owned())
+        .await?;
+    assert_eq!(
+        store.get("oracle", "provider:openai").await?.as_deref(),
+        Some("sk_host_secret")
+    );
+    assert!(store.get("../escape", "k").await.is_err());
+
     let _ = store.clear_namespace("demo").await?;
     assert!(!loose_file.exists());
     store.set("demo", "api_key", "fresh".to_owned()).await?;

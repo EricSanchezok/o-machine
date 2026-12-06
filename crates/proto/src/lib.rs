@@ -44,6 +44,7 @@ pub use extension::{
     current_platform_target, is_forbidden_pass_env_key, is_valid_platform_target,
 };
 pub use id::{BlobId, BotId, ExtensionId, IdError, MACHINE_ID_PREFIX, MachineId, SourceId};
+pub use oracle::ORACLE_CONTROL_NAMESPACE;
 pub use permissions::{
     ExtensionPermissions, PlaneAccess, SyscallScope, TokenPolicy, TokenSummary, UpcallKind,
 };

@@ -44,6 +44,7 @@ pub const RESERVED_CONTROL_NAMESPACES: &[&str] = &[
     "identity",
     "pair",
     "ext",
+    "oracle",
 ];
 
 /// Built-in `om` CLI subcommands and aliases that extensions may never shadow via `om-<id>`.
@@ -57,6 +58,8 @@ pub const RESERVED_CLI_COMMANDS: &[&str] = &[
     "bot",
     "slot",
     "skill",
+    "capability",
+    "cap",
     "model",
     "config",
     "identity",
@@ -85,13 +88,17 @@ pub fn is_reserved_extension_id(id: &str) -> bool {
         || RESERVED_SYSTEM_IDS.contains(&id)
 }
 
-/// Returns `true` when `id` is a valid non-reserved kebab-case extension identifier
+/// Returns `true` when `namespace` has valid secret-vault namespace syntax
 /// (`1..=30` lowercase ASCII `[a-z0-9-]`, starting with `[a-z]`, ending with `[a-z0-9]`,
 /// containing no consecutive `--` and no `_`).
+///
+/// Unlike [`is_valid_extension_id`], this permits host-reserved internal vault namespaces such as
+/// `"oracle"`, while Control Plane `secret.*` RPCs enforce [`is_valid_extension_id`] so host vaults
+/// remain unreachable to extensions and generic `secret.*` callers.
 #[inline]
 #[must_use]
-pub fn is_valid_extension_id(id: &str) -> bool {
-    let bytes = id.as_bytes();
+pub fn is_valid_secret_namespace(namespace: &str) -> bool {
+    let bytes = namespace.as_bytes();
     if bytes.is_empty() || bytes.len() > MAX_EXTENSION_ID_LEN {
         return false;
     }
@@ -102,16 +109,21 @@ pub fn is_valid_extension_id(id: &str) -> bool {
     if !(last.is_ascii_lowercase() || last.is_ascii_digit()) {
         return false;
     }
-    if id.contains("--") {
+    if namespace.contains("--") {
         return false;
     }
-    if !bytes
+    bytes
         .iter()
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
-    {
-        return false;
-    }
-    !is_reserved_extension_id(id)
+}
+
+/// Returns `true` when `id` is a valid non-reserved kebab-case extension identifier
+/// (`1..=30` lowercase ASCII `[a-z0-9-]`, starting with `[a-z]`, ending with `[a-z0-9]`,
+/// containing no consecutive `--` and no `_`).
+#[inline]
+#[must_use]
+pub fn is_valid_extension_id(id: &str) -> bool {
+    is_valid_secret_namespace(id) && !is_reserved_extension_id(id)
 }
 
 /// Returns `true` when `namespace` is `1..=30` lowercase ASCII `[a-z0-9-]` (starting with `[a-z]`,

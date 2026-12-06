@@ -299,3 +299,28 @@ pub enum ExtensionServerFrame {
     /// Upcall #4: cancels an in-flight Control Plane RPC `call_id`.
     ControlCancel { call_id: String },
 }
+
+/// Control Plane read-only observe client-to-server frame (`WS /v1/observe`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ObserveClientFrame {
+    /// Starts or replaces the live [`ObserveFilter`] on this non-exclusive read-only stream.
+    Subscribe { filter: ObserveFilter },
+}
+
+/// Control Plane read-only observe server-to-client frame (`WS /v1/observe`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ObserveServerFrame {
+    /// Confirms that `filter` is now active on this stream.
+    Subscribed { filter: ObserveFilter },
+    /// Delivers a post-commit fact or ephemeral agent stream event matching the active filter.
+    Event { event: ObserveEvent },
+    /// Notifies the client that `skipped` ring entries on `channel` were overwritten due to slow reads.
+    Lagged {
+        channel: ObserveChannel,
+        skipped: u64,
+    },
+    /// Structured protocol or authorization error emitted prior to closing the socket.
+    Error { code: String, message: String },
+}

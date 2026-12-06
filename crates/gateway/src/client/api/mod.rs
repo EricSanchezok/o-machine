@@ -10,6 +10,7 @@ mod bots;
 mod extensions;
 mod identity;
 mod inference;
+mod oracle;
 mod runtime;
 mod secrets;
 mod skills;
@@ -30,12 +31,23 @@ pub use bots::BotsApi;
 pub use extensions::ExtensionsApi;
 pub use identity::{CreatedPairingTicket, IdentityApi, PairOptions, PairedClient, PairingApi};
 pub use inference::InferenceApi;
+pub use oracle::OracleApi;
+pub use proto::capability::CapabilityGroupSummary;
 pub use proto::control::{
-    BlobSweepReport, BotSpawnRequest, BotTalkRequest, CapabilitySnapshot, EventPage, StateEntry,
-    StateScanPage, StatusSnapshot, TimelineSubmitReceipt, TimelineSubmitRequest,
+    BlobSweepReport, BotSpawnRequest, BotTalkRequest, CapabilitySnapshot, ControlNamespaceSummary,
+    EventPage, StateEntry, StateScanPage, StatusSnapshot, TimelineSubmitReceipt,
+    TimelineSubmitRequest,
 };
 pub use proto::identity::{IdentitySignRequest, IdentitySignature};
-pub use proto::oracle::{InferenceGenerateRequest, InferenceGenerateResult};
+pub use proto::observe::RuntimeChangeKind;
+pub use proto::oracle::{
+    CatalogModelSummary, CatalogProviderSummary, CatalogRefreshResult, DraftProviderProbe,
+    InferenceGenerateRequest, InferenceGenerateResult, ModelOverride, ModelPricing,
+    ORACLE_CONTROL_NAMESPACE, OracleProbeRequest, ProbeReport, ProviderDeleteResult,
+    ProviderDetail, ProviderOrigin, ProviderPutRequest, ProviderPutResult, ProviderResetResult,
+    ProviderSummary, RouteDeleteResult, RoutePutRequest, RoutePutResult, RouteResetResult,
+    RouteSummary, RouteTarget, WireProtocol,
+};
 pub use proto::pairing::CreatePairingRequest;
 pub use proto::policy::{
     BotPolicy, BotPolicyLayer, BotPolicyPatch, CapabilitySelector, HookSelector,
@@ -118,6 +130,12 @@ impl OMachineClient {
     #[inline]
     pub const fn inference(&self) -> InferenceApi<'_> {
         InferenceApi(self)
+    }
+
+    /// Returns the host remote LLM provider, route, catalog, and probe sub-client (`oracle.*`).
+    #[inline]
+    pub const fn oracle(&self) -> OracleApi<'_> {
+        OracleApi(self)
     }
 
     /// Returns the specialist Bot lifecycle sub-client (`bot.*`).

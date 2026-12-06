@@ -19,7 +19,11 @@ use proto::{
     ExtensionDetail, ExtensionManifest, ExtensionPermissions, ExtensionSummary, SyscallScope,
     UpcallKind,
 };
-use sdk::{BlobSweepReport, StatusSnapshot};
+use sdk::{
+    BlobSweepReport, CapabilityGroupSummary, CapabilitySnapshot, CatalogModelSummary,
+    CatalogProviderSummary, ProbeReport, ProviderDetail, ProviderSummary, RouteSummary,
+    StatusSnapshot,
+};
 
 use crate::cli::ui::{format_bot_status, format_bytes, format_parts_text, truncate_single_line};
 use crate::env::detect_color_mode;
@@ -84,6 +88,22 @@ pub fn render_status_string(
                 snapshot.bot_claims.len(),
                 m.active_leases
             ),
+        ),
+        (
+            "Control Namespaces",
+            if snapshot.control_namespaces.is_empty() {
+                "<none>".to_owned()
+            } else {
+                snapshot
+                    .control_namespaces
+                    .iter()
+                    .map(|ns| match &ns.owner {
+                        Some(owner) => format!("{} ({owner})", ns.namespace),
+                        None => ns.namespace.clone(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            },
         ),
         ("Models", format!("{} available", snapshot.models.len())),
         (
@@ -341,6 +361,387 @@ pub fn print_models_table(models: &[ModelSpec]) {
             mode
         )
     );
+}
+
+/// Prints configured and tombstoned LLM providers (`om model provider list`).
+pub fn print_providers_table(providers: &[ProviderSummary]) {
+    let mode = detect_color_mode();
+    println!("{}", render_header("LLM Providers", mode));
+    if providers.is_empty() {
+        println!(
+            "{}",
+            muted(
+                "No LLM providers configured. Add one via `om model provider add <id>`.",
+                mode
+            )
+        );
+        return;
+    }
+    let rows: Vec<Vec<String>> = providers
+        .iter()
+        .map(|p| {
+            let status = match (p.enabled, p.overridden) {
+                (true, true) => "active (override)".to_owned(),
+                (true, false) => "active".to_owned(),
+                (false, true) => "disabled (tombstone)".to_owned(),
+                (false, false) => "disabled".to_owned(),
+            };
+            let auth = if p.has_api_key { "key" } else { "none" };
+            vec![
+                p.id.clone(),
+                p.protocol.as_str().to_owned(),
+                p.origin.as_str().to_owned(),
+                status,
+                auth.to_owned(),
+                truncate_single_line(&p.base_url, 48),
+            ]
+        })
+        .collect();
+    println!(
+        "{}",
+        render_table(
+            &["ID", "Protocol", "Origin", "Status", "Auth", "Base URL"],
+            &rows,
+            &[1, 2, 3, 4],
+            mode
+        )
+    );
+}
+
+/// Prints detailed non-secret metadata for one provider (`om model provider inspect <id>`).
+pub fn print_provider_detail(detail: &ProviderDetail) {
+    let mode = detect_color_mode();
+    let s = &detail.summary;
+    let status = if s.enabled { "enabled" } else { "disabled" };
+    let rows = vec![
+        ("ID", s.id.clone()),
+        ("Protocol", s.protocol.as_str().to_owned()),
+        ("Base URL", s.base_url.clone()),
+        (
+            "Origin",
+            if s.overridden {
+                format!("{} (overridden)", s.origin)
+            } else {
+                s.origin.to_string()
+            },
+        ),
+        ("Status", status.to_owned()),
+        (
+            "API Key",
+            if s.has_api_key {
+                "configured (redacted)".to_owned()
+            } else {
+                "<none>".to_owned()
+            },
+        ),
+        (
+            "Secret Headers",
+            if s.secret_header_keys.is_empty() {
+                "<none>".to_owned()
+            } else {
+                s.secret_header_keys.join(", ")
+            },
+        ),
+        (
+            "Catalog Models",
+            format!(
+                "{} catalog · {} overrides",
+                s.catalog_model_count, s.model_override_count
+            ),
+        ),
+    ];
+    println!("{}", render_header("Provider Details", mode));
+    println!("{}", render_kv_table(&rows, mode));
+
+    if !detail.headers.is_empty() {
+        let h_rows: Vec<Vec<String>> = detail
+            .headers
+            .iter()
+            .map(|(k, v)| vec![k.clone(), truncate_single_line(v, 72)])
+            .collect();
+        println!("\n{}", render_header("Public Headers", mode));
+        println!(
+            "{}",
+            render_table(&["Header", "Value"], &h_rows, &[0], mode)
+        );
+    }
+    if !detail.models.is_empty() {
+        let m_rows: Vec<Vec<String>> = detail
+            .models
+            .iter()
+            .map(|(id, ov)| {
+                vec![
+                    id.clone(),
+                    ov.max_context_tokens
+                        .map_or_else(|| "-".to_owned(), |n| format!("{n}")),
+                    ov.max_output_tokens
+                        .map_or_else(|| "-".to_owned(), |n| format!("{n}")),
+                    ov.supported_mimes
+                        .as_ref()
+                        .map_or_else(|| "-".to_owned(), |m| m.join(", ")),
+                ]
+            })
+            .collect();
+        println!("\n{}", render_header("Model Overrides", mode));
+        println!(
+            "{}",
+            render_table(
+                &["Model ID", "Max Context", "Max Output", "Modalities"],
+                &m_rows,
+                &[1, 2],
+                mode
+            )
+        );
+    }
+}
+
+/// Prints failover route aliases (`om model route list`).
+pub fn print_routes_table(routes: &[RouteSummary]) {
+    let mode = detect_color_mode();
+    println!("{}", render_header("Model Routes", mode));
+    if routes.is_empty() {
+        println!("{}", muted("No failover routes configured.", mode));
+        return;
+    }
+    let rows: Vec<Vec<String>> = routes
+        .iter()
+        .map(|r| {
+            let chain = r
+                .targets
+                .iter()
+                .map(|t| format!("{}/{}", t.provider, t.model))
+                .collect::<Vec<_>>()
+                .join(" -> ");
+            let status = if r.enabled {
+                if r.overridden {
+                    "active (override)"
+                } else {
+                    "active"
+                }
+            } else {
+                "disabled"
+            };
+            vec![
+                r.alias.clone(),
+                r.origin.as_str().to_owned(),
+                status.to_owned(),
+                truncate_single_line(&chain, 72),
+            ]
+        })
+        .collect();
+    println!(
+        "{}",
+        render_table(
+            &["Alias", "Origin", "Status", "Targets"],
+            &rows,
+            &[1, 2],
+            mode
+        )
+    );
+}
+
+/// Prints `models.dev` catalog providers (`om model catalog providers`).
+pub fn print_catalog_providers_table(providers: &[CatalogProviderSummary]) {
+    let mode = detect_color_mode();
+    println!("{}", render_header("Catalog Providers (models.dev)", mode));
+    if providers.is_empty() {
+        println!("{}", muted("No matching catalog providers found.", mode));
+        return;
+    }
+    let rows: Vec<Vec<String>> = providers
+        .iter()
+        .map(|p| {
+            vec![
+                p.id.clone(),
+                truncate_single_line(&p.name, 28),
+                p.protocol.as_str().to_owned(),
+                p.model_count.to_string(),
+                if p.configured { "yes" } else { "no" }.to_owned(),
+                p.env_vars
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "-".to_owned()),
+            ]
+        })
+        .collect();
+    println!(
+        "{}",
+        render_table(
+            &["ID", "Name", "Protocol", "Models", "Active", "Primary Env"],
+            &rows,
+            &[2, 3, 4],
+            mode
+        )
+    );
+}
+
+/// Prints `models.dev` catalog models for one provider (`om model catalog models <provider>`).
+pub fn print_catalog_models_table(provider: &str, models: &[CatalogModelSummary]) {
+    let mode = detect_color_mode();
+    println!(
+        "{}",
+        render_header(&format!("Catalog Models: {provider}"), mode)
+    );
+    if models.is_empty() {
+        println!("{}", muted("No matching catalog models found.", mode));
+        return;
+    }
+    let rows: Vec<Vec<String>> = models
+        .iter()
+        .map(|m| {
+            let mut flags = Vec::new();
+            if m.supports_tool_call {
+                flags.push("tools");
+            }
+            if m.supports_reasoning {
+                flags.push("reasoning");
+            }
+            if m.deprecated {
+                flags.push("deprecated");
+            }
+            let price = m.pricing.map_or_else(
+                || "-".to_owned(),
+                |p| format!("${:.2}/${:.2}", p.input, p.output),
+            );
+            vec![
+                m.id.clone(),
+                format!("{}k", m.max_context_tokens / 1000),
+                format!("{}k", m.max_output_tokens / 1000),
+                price,
+                flags.join(","),
+            ]
+        })
+        .collect();
+    println!(
+        "{}",
+        render_table(
+            &[
+                "Model ID",
+                "Context",
+                "Max Out",
+                "Price (in/out 1M)",
+                "Features"
+            ],
+            &rows,
+            &[1, 2, 3],
+            mode
+        )
+    );
+}
+
+/// Prints a connectivity probe report (`om model probe`).
+pub fn print_probe_report(report: &ProbeReport) {
+    let mode = detect_color_mode();
+    let ttft = report
+        .ttft_ms
+        .map_or_else(|| "-".to_owned(), |ms| format!("{ms} ms"));
+    let preview = if report.reply_preview.is_empty() {
+        "<empty>".to_owned()
+    } else {
+        truncate_single_line(&report.reply_preview, 80)
+    };
+    let rows = vec![
+        ("Provider", report.provider.clone()),
+        ("Model", report.model.clone()),
+        ("TTFT", ttft),
+        ("Latency", format!("{} ms", report.latency_ms)),
+        ("Reply Preview", preview),
+    ];
+    println!(
+        "{}",
+        success_badge("Model connectivity probe succeeded.", mode)
+    );
+    println!("{}", render_kv_table(&rows, mode));
+}
+
+/// Prints structured online capability groups (`om capability list`).
+pub fn print_capability_groups_table(snapshot: &CapabilitySnapshot, verbose: bool) {
+    let mode = detect_color_mode();
+    println!(
+        "{}",
+        render_header(
+            &format!(
+                "Capabilities ({} groups · {} tools)",
+                snapshot.groups.len(),
+                snapshot.capabilities.len()
+            ),
+            mode
+        )
+    );
+    if snapshot.groups.is_empty() {
+        println!("{}", muted("No capability groups currently online.", mode));
+        return;
+    }
+    let rows: Vec<Vec<String>> = snapshot
+        .groups
+        .iter()
+        .map(format_capability_group_row)
+        .collect();
+    println!(
+        "{}",
+        render_table(
+            &["Group", "Owner", "Exposure", "Tools", "Claim / Summary"],
+            &rows,
+            &[1, 2, 3],
+            mode
+        )
+    );
+    if verbose {
+        for group in &snapshot.groups {
+            let owner = group
+                .owner
+                .as_ref()
+                .map_or_else(|| "host/kernel".to_owned(), ToString::to_string);
+            println!(
+                "\n{}",
+                render_header(&format!("{} ({owner})", group.name), mode)
+            );
+            let tool_rows: Vec<Vec<String>> = group
+                .entries
+                .iter()
+                .map(|entry| {
+                    vec![
+                        entry.name.clone(),
+                        truncate_single_line(&entry.description, 88),
+                    ]
+                })
+                .collect();
+            println!(
+                "{}",
+                render_table(&["Tool", "Description"], &tool_rows, &[0], mode)
+            );
+        }
+    }
+}
+
+fn format_capability_group_row(group: &CapabilityGroupSummary) -> Vec<String> {
+    let owner = group
+        .owner
+        .as_ref()
+        .map_or_else(|| "host/kernel".to_owned(), ToString::to_string);
+    let exposure = format!("{:?}", group.exposure).to_ascii_lowercase();
+    let summary = group
+        .claim
+        .as_deref()
+        .or(group.instructions.as_deref())
+        .map_or_else(
+            || {
+                group
+                    .entries
+                    .iter()
+                    .map(|e| e.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            },
+            str::to_owned,
+        );
+    vec![
+        group.name.clone(),
+        owner,
+        exposure,
+        group.entries.len().to_string(),
+        truncate_single_line(&summary, 64),
+    ]
 }
 
 /// Prints the server's live hot-reloadable [`RuntimeConfigView`].

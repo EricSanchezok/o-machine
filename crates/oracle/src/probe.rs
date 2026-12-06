@@ -13,6 +13,7 @@ use kernel::store::{BlobMeta, BlobStore};
 use kernel::{CancelToken, KernelError, OracleErrorKind, StoreErrorKind};
 use proto::BlobId;
 use proto::event::{BlobData, EventKind, Part};
+pub use proto::oracle::ProbeReport;
 
 use crate::router::OracleRouter;
 
@@ -23,26 +24,23 @@ const PROBE_PROMPT: &str = "Reply with OK.";
 const PROBE_MAX_TOKENS: u32 = 32;
 const MAX_REPLY_PREVIEW_CHARS: usize = 64;
 
-/// Structured outcome of a successful live connectivity probe via [`OracleRouter::probe_model`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProbeReport {
-    /// Resolved upstream vendor/provider identifier (matching `Usage.vendor`).
-    pub provider: String,
-    /// Resolved concrete upstream model identifier (matching `Usage.model`).
-    pub model: String,
-    /// Time to first streamed delta in milliseconds, when reported by the stream.
-    pub ttft_ms: Option<u64>,
-    /// End-to-end probe latency in milliseconds.
-    pub latency_ms: u64,
-    /// Compact trimmed visible text preview returned by the model (may be empty for reasoning-only bursts).
-    pub reply_preview: String,
-}
-
 impl OracleRouter {
     /// Sends a minimal streaming completion probe to `model` (route alias, `<provider>/<model>`,
     /// or bare model ID) bounded by `timeout` to verify endpoint reachability, credentials, and
     /// model routing across all supported wire protocols.
     pub async fn probe_model(&self, model: &str, timeout: Duration) -> kernel::Result<ProbeReport> {
+        let cancel = CancelToken::new();
+        self.probe_model_with_cancel(model, timeout, &cancel).await
+    }
+
+    /// Sends a minimal streaming completion probe to `model`, aborting promptly if either
+    /// `timeout` expires or `cancel` fires (e.g. HTTP client disconnect or server shutdown).
+    pub async fn probe_model_with_cancel(
+        &self,
+        model: &str,
+        timeout: Duration,
+        cancel: &CancelToken,
+    ) -> kernel::Result<ProbeReport> {
         let trimmed = model.trim();
         if trimmed.is_empty() {
             return Err(KernelError::InvalidArgument(
@@ -53,6 +51,9 @@ impl OracleRouter {
             return Err(KernelError::InvalidArgument(
                 "probe timeout must be greater than zero".to_owned(),
             ));
+        }
+        if cancel.is_cancelled() {
+            return Err(KernelError::Cancelled);
         }
 
         let context = Context {
@@ -70,20 +71,29 @@ impl OracleRouter {
             reasoning_effort: None,
             extra: None,
         };
-        let cancel = CancelToken::new();
+        let child_cancel = cancel.child();
         let blobs = NullBlobStore;
 
-        let Ok(res) =
-            tokio::time::timeout(timeout, self.infer(req, &blobs, &cancel, &|_| {})).await
-        else {
-            cancel.cancel();
-            return Err(KernelError::oracle(
-                OracleErrorKind::Timeout,
-                format!(
-                    "model probe for '{trimmed}' timed out after {}s",
-                    timeout.as_secs()
-                ),
-            ));
+        let res = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                child_cancel.cancel();
+                return Err(KernelError::Cancelled);
+            }
+            timed = tokio::time::timeout(timeout, self.infer(req, &blobs, &child_cancel, &|_| {})) => {
+                if let Ok(inner) = timed {
+                    inner
+                } else {
+                    child_cancel.cancel();
+                    return Err(KernelError::oracle(
+                        OracleErrorKind::Timeout,
+                        format!(
+                            "model probe for '{trimmed}' timed out after {}s",
+                            timeout.as_secs()
+                        ),
+                    ));
+                }
+            }
         };
         let outcome = res?;
 
