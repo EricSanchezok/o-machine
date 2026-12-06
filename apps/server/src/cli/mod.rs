@@ -2,11 +2,12 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Modular CLI frontend for `oms` (`init`, `serve`, `config`, `identity`).
+//! Modular CLI frontend for `oms` (`init`, `serve`, `config`, `identity`, `backup`, `restore`, `doctor`).
 
 pub mod config;
 pub mod identity;
 pub mod init;
+pub mod ops;
 pub mod serve;
 pub mod ui;
 mod wizard;
@@ -16,6 +17,7 @@ use clap::{Parser, Subcommand};
 use crate::cli::config::{ConfigCommand, run_config};
 use crate::cli::identity::{IdentityCommand, run_identity};
 use crate::cli::init::{InitArgs, run_init};
+use crate::cli::ops::{BackupArgs, DoctorArgs, RestoreArgs, run_backup, run_doctor, run_restore};
 use crate::cli::serve::{ServeArgs, run_serve};
 use crate::error::Result;
 use crate::logging::init_cli_logging;
@@ -52,6 +54,12 @@ pub enum Command {
         #[command(subcommand)]
         command: IdentityCommand,
     },
+    /// Create a consistent `0600` `.tar.gz` backup snapshot of `<data-dir>` (safe while `oms serve` runs).
+    Backup(BackupArgs),
+    /// Restore a verified `oms backup` snapshot into `<data-dir>` under an exclusive daemon lock.
+    Restore(RestoreArgs),
+    /// Run strictly read-only host diagnostics across permissions, identity, SQLite, config, and extensions.
+    Doctor(DoctorArgs),
 }
 
 /// Parses process arguments and executes the selected CLI subcommand.
@@ -75,6 +83,18 @@ pub async fn dispatch(cmd: Command) -> Result<()> {
         Command::Identity { command } => {
             init_cli_logging();
             run_identity(command)
+        }
+        Command::Backup(args) => {
+            init_cli_logging();
+            run_backup(&args)
+        }
+        Command::Restore(args) => {
+            init_cli_logging();
+            run_restore(&args)
+        }
+        Command::Doctor(args) => {
+            init_cli_logging();
+            run_doctor(&args)
         }
     }
 }

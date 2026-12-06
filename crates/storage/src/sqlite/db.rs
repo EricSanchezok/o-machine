@@ -18,10 +18,12 @@ use deadpool_sqlite::{Config as PoolConfig, Hook, HookError, Pool, Runtime};
 use kernel::{Clock, KernelError, Result, StoreErrorKind, SystemClock};
 use rusqlite::backup::Backup;
 use rusqlite::functions::FunctionFlags;
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 use tokio_rusqlite::Connection as AsyncWriterConnection;
 
-use crate::sqlite::migrations::{MigrationOutcome, apply_migrations_with_safety};
+use crate::sqlite::migrations::{
+    MigrationOutcome, TARGET_SCHEMA_VERSION, apply_migrations_with_safety,
+};
 
 /// Default maximum concurrent WAL read connections in the `deadpool-sqlite` reader pool.
 pub const DEFAULT_READ_POOL_SIZE: usize = 4;
@@ -301,6 +303,118 @@ impl SqliteDb {
         self.read(move |src| backup_connection_sync(src, &dest))
             .await
     }
+}
+
+/// Read-only diagnostic summary returned by [`inspect_sqlite_db`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqliteHealthSummary {
+    /// Active on-disk `PRAGMA user_version` (`0` if uninitialized).
+    pub schema_version: usize,
+    /// Target `PRAGMA user_version` supported by this binary.
+    pub target_schema_version: usize,
+    /// Active `PRAGMA journal_mode` (e.g. `"wal"`).
+    pub journal_mode: String,
+    /// First-row result of `PRAGMA quick_check(1)` (`"ok"` when structurally intact).
+    pub quick_check: String,
+    /// Main SQLite database file size in bytes.
+    pub db_bytes: u64,
+    /// Companion `-wal` file size in bytes (`0` when absent).
+    pub wal_bytes: u64,
+}
+
+impl SqliteHealthSummary {
+    /// Returns `true` when `quick_check == "ok"` and the database schema is not newer than supported.
+    #[inline]
+    #[must_use]
+    pub fn is_healthy(&self) -> bool {
+        self.quick_check.eq_ignore_ascii_case("ok")
+            && self.schema_version <= self.target_schema_version
+    }
+}
+
+/// Inspects an existing SQLite database strictly read-only (`SQLITE_OPEN_READ_ONLY`), never
+/// creating or modifying the database file or WAL.
+pub fn inspect_sqlite_db(db_path: &Path) -> Result<SqliteHealthSummary> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(db_path, flags).map_err(|err| {
+        KernelError::store(
+            StoreErrorKind::Internal,
+            format!(
+                "open sqlite database read-only '{}': {err}",
+                db_path.display()
+            ),
+        )
+    })?;
+    conn.busy_timeout(Duration::from_millis(u64::from(DEFAULT_BUSY_TIMEOUT_MS)))
+        .map_err(|err| {
+            KernelError::store(
+                StoreErrorKind::Internal,
+                format!("configure sqlite read-only busy_timeout: {err}"),
+            )
+        })?;
+
+    let raw_version: i64 = conn
+        .query_row("PRAGMA user_version;", [], |row| row.get(0))
+        .map_err(|err| {
+            KernelError::store(
+                StoreErrorKind::Internal,
+                format!("read sqlite PRAGMA user_version: {err}"),
+            )
+        })?;
+    let schema_version = usize::try_from(raw_version).unwrap_or(0);
+    let journal_mode: String = conn
+        .query_row("PRAGMA journal_mode;", [], |row| row.get(0))
+        .map_err(|err| {
+            KernelError::store(
+                StoreErrorKind::Internal,
+                format!("read sqlite PRAGMA journal_mode: {err}"),
+            )
+        })?;
+    let quick_check: String = conn
+        .query_row("PRAGMA quick_check(1);", [], |row| row.get(0))
+        .map_err(|err| {
+            KernelError::store(
+                StoreErrorKind::Internal,
+                format!("run sqlite PRAGMA quick_check: {err}"),
+            )
+        })?;
+
+    let db_bytes = fs::metadata(db_path).map_or(0, |m| m.len());
+    let mut wal_os = db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal_bytes = fs::metadata(Path::new(&wal_os)).map_or(0, |m| m.len());
+
+    Ok(SqliteHealthSummary {
+        schema_version,
+        target_schema_version: TARGET_SCHEMA_VERSION,
+        journal_mode,
+        quick_check,
+        db_bytes,
+        wal_bytes,
+    })
+}
+
+/// Creates a consistent online hot backup of `src_path` at `dest_path` using SQLite's native
+/// Backup API over a read-only connection (safe whether `oms serve` is running or stopped).
+pub fn backup_sqlite_file(src_path: &Path, dest_path: &Path) -> Result<()> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let src = Connection::open_with_flags(src_path, flags).map_err(|err| {
+        KernelError::store(
+            StoreErrorKind::Internal,
+            format!(
+                "open sqlite database for backup '{}': {err}",
+                src_path.display()
+            ),
+        )
+    })?;
+    src.busy_timeout(Duration::from_millis(u64::from(DEFAULT_BUSY_TIMEOUT_MS)))
+        .map_err(|err| {
+            KernelError::store(
+                StoreErrorKind::Internal,
+                format!("configure sqlite backup busy_timeout: {err}"),
+            )
+        })?;
+    backup_connection_sync(&src, dest_path)
 }
 
 /// Synchronously copies `src` into a consistent `0600` backup database at `dest` via SQLite's

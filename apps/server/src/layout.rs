@@ -237,6 +237,20 @@ impl ServerLayout {
     }
 }
 
+/// Non-destructive status returned by [`InstanceLock::probe_status`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstanceLockStatus {
+    /// Lock file does not exist.
+    Absent,
+    /// Lock file exists and is not currently locked by any live process.
+    Unlocked,
+    /// Lock is actively held by a running `oms` process.
+    Locked {
+        /// Best-effort PID text stored in the lock file, if non-empty.
+        holder_pid: Option<String>,
+    },
+}
+
 /// OS-backed exclusive daemon instance lock (`std::fs::File::try_lock`) preventing two `oms serve`
 /// processes from running concurrently against the same `<data-dir>`.
 ///
@@ -248,6 +262,29 @@ pub struct InstanceLock {
 }
 
 impl InstanceLock {
+    /// Non-destructively probes whether `lock_path` is currently locked without creating, opening
+    /// for write, or truncating the lock file.
+    pub fn probe_status(lock_path: &Path) -> Result<InstanceLockStatus> {
+        let file = match File::open(lock_path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(InstanceLockStatus::Absent);
+            }
+            Err(err) => return Err(ServerError::Io(err)),
+        };
+        match file.try_lock_shared() {
+            Ok(()) => Ok(InstanceLockStatus::Unlocked),
+            Err(TryLockError::WouldBlock) => {
+                let holder_pid = fs::read_to_string(lock_path)
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                Ok(InstanceLockStatus::Locked { holder_pid })
+            }
+            Err(TryLockError::Error(err)) => Err(ServerError::Io(err)),
+        }
+    }
+
     /// Acquires an exclusive non-blocking OS file lock on `lock_path` (creating it `0600` if
     /// needed) and writes the current PID for operator diagnostics.
     pub fn acquire(lock_path: &Path) -> Result<Self> {

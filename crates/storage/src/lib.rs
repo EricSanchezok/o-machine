@@ -33,7 +33,8 @@ pub use sqlite::{
     BackgroundMigrationConfig, BackgroundMigrationJob, BackgroundMigrationRecord,
     BackgroundMigrationRunner, BackgroundMigrationStatus, BackgroundRunSummary, BatchStep,
     DEFAULT_READ_POOL_SIZE, MigrationOutcome, SchemaVersionState, SqliteConfig, SqliteDb,
-    SqliteStorage, SqliteSyncMode, TARGET_SCHEMA_VERSION,
+    SqliteHealthSummary, SqliteStorage, SqliteSyncMode, TARGET_SCHEMA_VERSION, backup_sqlite_file,
+    inspect_sqlite_db,
 };
 #[cfg(all(feature = "sqlite", feature = "fs"))]
 pub use sqlite::{SqliteFsBlobStore, SqliteFsConfig, SqliteFsStorage};

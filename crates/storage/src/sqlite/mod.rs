@@ -36,7 +36,10 @@ pub use background::{
 #[cfg(feature = "fs")]
 pub use blob::SqliteFsBlobStore;
 pub use bot::SqliteBotStore;
-pub use db::{DEFAULT_READ_POOL_SIZE, SqliteConfig, SqliteDb, SqliteSyncMode};
+pub use db::{
+    DEFAULT_READ_POOL_SIZE, SqliteConfig, SqliteDb, SqliteHealthSummary, SqliteSyncMode,
+    backup_sqlite_file, inspect_sqlite_db,
+};
 pub use event::SqliteEventStore;
 pub use migrations::{
     MigrationOutcome, SchemaVersionState, TARGET_SCHEMA_VERSION, apply_migrations_with_safety,

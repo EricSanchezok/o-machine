@@ -96,6 +96,15 @@ impl SecretMasterKey {
         Ok(Self(key))
     }
 
+    /// Loads an existing `0600` master key file strictly read-only (`O_NOFOLLOW` + `fstat`),
+    /// returning `Ok(None)` when absent without creating any directory or key file.
+    pub fn load_file_readonly(path: &Path) -> Result<Option<Self>> {
+        let Some(bytes) = read_secret_file_nofollow(path, MAX_KEY_FILE_BYTES)? else {
+            return Ok(None);
+        };
+        parse_key_bytes(&bytes, path).map(Some)
+    }
+
     /// Loads an existing `0600` master key file at `path` (via `O_NOFOLLOW` + `fstat`), or
     /// atomically generates and persists a new `0600` key file if absent.
     pub fn load_or_init_file(path: &Path) -> Result<Self> {
