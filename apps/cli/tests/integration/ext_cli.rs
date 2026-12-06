@@ -10,6 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use clap::Parser as _;
@@ -21,9 +22,13 @@ use o_machine_cli::cli::ext_cache::{ExtensionCliCache, binding_scope_key};
 use o_machine_cli::cli::pair::execute_pair_join;
 use o_machine_cli::cli::{Cli, dispatch};
 use o_machine_cli::{CliError, ClientLayout, MachineStore, TargetOptions};
-use o_machine_server::{DaemonConfig, DaemonStartOptions, ServerDaemon, StartupPairingPolicy};
-use proto::event::{AssistantTurn, Part};
-use proto::{ExtensionId, current_platform_target};
+use o_machine_server::{
+    DaemonConfig, DaemonStartOptions, ServerDaemon, StartupPairingPolicy, StorageSection,
+};
+use proto::event::{AssistantTurn, Part, Source};
+use proto::wire::ExtensionRegistration;
+use proto::{ExtensionId, SourceId, current_platform_target};
+use sdk::{ClientConfig, OMachineClient};
 
 use crate::TestResult;
 
@@ -127,7 +132,16 @@ syscalls = ["storage"]
     );
     fs::write(bundle_dir.join("extension.toml"), manifest)?;
 
-    let ext_script = "#!/bin/sh\ntrap 'exit 0' TERM INT\nwhile true; do sleep 1; done\n";
+    let ext_script = concat!(
+        "#!/bin/sh\n",
+        "set -eu\n",
+        "printf '%s' \"$OMACHINE_EXT_ENDPOINT\" > \"$OMACHINE_EXT_DATA_DIR/endpoint.txt.tmp\"\n",
+        "mv \"$OMACHINE_EXT_DATA_DIR/endpoint.txt.tmp\" \"$OMACHINE_EXT_DATA_DIR/endpoint.txt\"\n",
+        "printf '%s' \"$OMACHINE_EXT_TOKEN\" > \"$OMACHINE_EXT_DATA_DIR/token.txt.tmp\"\n",
+        "mv \"$OMACHINE_EXT_DATA_DIR/token.txt.tmp\" \"$OMACHINE_EXT_DATA_DIR/token.txt\"\n",
+        "trap 'exit 0' TERM INT\n",
+        "while true; do sleep 1; done\n",
+    );
     let cli_script = format!(
         concat!(
             "#!/bin/sh\n",
@@ -164,6 +178,51 @@ syscalls = ["storage"]
 }
 
 #[cfg(unix)]
+struct AutoDemoConnector {
+    task: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(unix)]
+impl AutoDemoConnector {
+    fn spawn(ext_data_dir: PathBuf) -> Result<Self, Box<dyn std::error::Error>> {
+        let reg = ExtensionRegistration::new(Source::new(SourceId::new("ext:demo")?, "extension"))
+            .with_control_namespaces(vec!["demo".to_owned()]);
+        let task = tokio::spawn(async move {
+            let mut last_token = String::new();
+            let mut active_conn = None;
+            let token_path = ext_data_dir.join("token.txt");
+            let endpoint_path = ext_data_dir.join("endpoint.txt");
+            loop {
+                if let (Ok(token), Ok(endpoint)) = (
+                    fs::read_to_string(&token_path),
+                    fs::read_to_string(&endpoint_path),
+                ) && !token.is_empty()
+                    && !endpoint.is_empty()
+                    && token != last_token
+                {
+                    drop(active_conn.take());
+                    if let Ok(client) = OMachineClient::new(ClientConfig::new(&endpoint, &token))
+                        && let Ok(conn) = client.connect_extension(reg.clone()).await
+                    {
+                        last_token = token;
+                        active_conn = Some(conn);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        Ok(Self { task })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for AutoDemoConnector {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn om_ext_install_dispatch_and_remove_end_to_end() -> TestResult {
     let tmp = TempDir::new("e2e")?;
@@ -175,6 +234,7 @@ async fn om_ext_install_dispatch_and_remove_end_to_end() -> TestResult {
 
     let mut cfg = DaemonConfig::default();
     "127.0.0.1:0".clone_into(&mut cfg.server.bind);
+    cfg.storage = StorageSection::InMemory {};
     let daemon = ServerDaemon::start(DaemonStartOptions {
         data_dir: server_dir,
         config: cfg,
@@ -182,6 +242,7 @@ async fn om_ext_install_dispatch_and_remove_end_to_end() -> TestResult {
         startup_pairing: StartupPairingPolicy::Always,
     })
     .await?;
+    let _demo_conn = AutoDemoConnector::spawn(daemon.layout().extensions_dir().join("demo/data"))?;
 
     let uri = daemon
         .startup_pairing()
@@ -369,6 +430,7 @@ async fn multi_machine_cli_cache_isolation_gc_integrity_and_multi_endpoint_injec
     // Start two independent oms daemons (Machine A and Machine B).
     let mut cfg_a = DaemonConfig::default();
     "127.0.0.1:0".clone_into(&mut cfg_a.server.bind);
+    cfg_a.storage = StorageSection::InMemory {};
     let daemon_a = ServerDaemon::start(DaemonStartOptions {
         data_dir: tmp.0.join("server-a"),
         config: cfg_a,
@@ -376,9 +438,11 @@ async fn multi_machine_cli_cache_isolation_gc_integrity_and_multi_endpoint_injec
         startup_pairing: StartupPairingPolicy::Always,
     })
     .await?;
+    let _conn_a = AutoDemoConnector::spawn(daemon_a.layout().extensions_dir().join("demo/data"))?;
 
     let mut cfg_b = DaemonConfig::default();
     "127.0.0.1:0".clone_into(&mut cfg_b.server.bind);
+    cfg_b.storage = StorageSection::InMemory {};
     let daemon_b = ServerDaemon::start(DaemonStartOptions {
         data_dir: tmp.0.join("server-b"),
         config: cfg_b,
@@ -386,6 +450,7 @@ async fn multi_machine_cli_cache_isolation_gc_integrity_and_multi_endpoint_injec
         startup_pairing: StartupPairingPolicy::Always,
     })
     .await?;
+    let _conn_b = AutoDemoConnector::spawn(daemon_b.layout().extensions_dir().join("demo/data"))?;
 
     let target_opts = TargetOptions {
         cli_dir: cli_dir.clone(),

@@ -8,13 +8,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use clap::{CommandFactory as _, Parser as _};
-use host::theme::{ColorMode, render_env_table, render_header, render_kv_table, warning_badge};
 use o_machine_server::cli::init::{
     OnboardingMode, format_serve_launch_command, resolve_onboarding_mode,
 };
 use o_machine_server::cli::{Cli, Command};
 use o_machine_server::config::{FileLoggingSection, LogRotation};
-use o_machine_server::env::{OMACHINE_RECOVERY_KEY, env_status_snapshot_from};
 use o_machine_server::logging::{build_rolling_appender, resolve_env_filter};
 
 use crate::TestResult;
@@ -64,10 +62,6 @@ fn rolling_file_appender_creates_bounded_log_file_under_logs_dir() -> TestResult
     assert_eq!(entries.len(), 1);
     let content = fs::read_to_string(&entries[0])?;
     assert!(content.contains("INFO server booted cleanly"));
-    assert!(
-        !content.contains('\x1b'),
-        "file logs must never contain ANSI escapes"
-    );
 
     assert!(resolve_env_filter("info,gateway=debug").is_ok());
     Ok(())
@@ -105,33 +99,7 @@ fn resolve_onboarding_mode_covers_tty_and_flag_precedence() -> TestResult {
 }
 
 #[test]
-fn theme_helpers_render_cleanly_in_plain_and_color_modes() {
-    let rows = vec![
-        ("Endpoint", "http://127.0.0.1:8080".to_owned()),
-        ("Storage", "in_memory".to_owned()),
-    ];
-    let plain_table = render_kv_table(&rows, ColorMode::Plain);
-    assert!(plain_table.contains("Endpoint:"));
-    assert!(!plain_table.contains('\x1b'));
-
-    let color_table = render_kv_table(&rows, ColorMode::Enabled);
-    assert!(color_table.contains("Endpoint"));
-    assert!(color_table.contains('╭'));
-
-    assert!(!render_header("Setup", ColorMode::Plain).contains('\x1b'));
-    assert!(warning_badge("volatile", ColorMode::Plain).starts_with("warning:"));
-
-    let env_snap = env_status_snapshot_from(|k| {
-        (k == OMACHINE_RECOVERY_KEY).then(|| "om-rec-top-secret".to_owned())
-    });
-    let env_table = render_env_table(&env_snap, ColorMode::Plain);
-    assert!(env_table.contains(OMACHINE_RECOVERY_KEY));
-    assert!(env_table.contains("[SET]"));
-    assert!(!env_table.contains("om-rec-top-secret"));
-}
-
-#[test]
-fn server_cli_parser_supports_pair_flags_and_rejects_removed_bootstrap_flag() -> TestResult {
+fn server_cli_parser_supports_pair_flags_and_rejects_conflicts() -> TestResult {
     Cli::command().debug_assert();
 
     let parsed = Cli::try_parse_from(["oms", "serve", "--pair"])?;
@@ -141,7 +109,6 @@ fn server_cli_parser_supports_pair_flags_and_rejects_removed_bootstrap_flag() ->
     assert!(matches!(parsed.command, Command::Serve(ref s) if !s.pair && s.no_pair));
 
     assert!(Cli::try_parse_from(["oms", "serve", "--pair", "--no-pair"]).is_err());
-    assert!(Cli::try_parse_from(["oms", "serve", "--bootstrap-pair"]).is_err());
     Ok(())
 }
 

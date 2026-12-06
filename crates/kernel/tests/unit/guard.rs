@@ -2,13 +2,11 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! `RunBudget` wire omission, `Heartbeat` lock-free touch, and two-stage `StuckDetector` patterns.
+//! Two-stage `StuckDetector` pattern tests.
 
-use kernel::capability::{Heartbeat, RunBudget, StuckDetector, StuckVerdict};
+use kernel::capability::{StuckDetector, StuckVerdict};
 use proto::capability::CapabilityCall;
 use serde_json::json;
-
-use crate::TestResult;
 
 fn make_call(name: &str, arg: &str) -> CapabilityCall {
     CapabilityCall {
@@ -16,26 +14,6 @@ fn make_call(name: &str, arg: &str) -> CapabilityCall {
         name: name.to_owned(),
         args: json!({ "q": arg }),
     }
-}
-
-#[test]
-fn run_budget_omits_unset_wire_fields_and_heartbeat_clones_cleanly() -> TestResult {
-    let default_budget = RunBudget::default();
-    assert_eq!(serde_json::to_value(&default_budget)?, json!({}));
-
-    let custom = RunBudget {
-        max_duration_ms: Some(1_800_000),
-        max_tokens: Some(400_000),
-        max_cost_usd: None,
-    };
-    let roundtrip: RunBudget = serde_json::from_value(serde_json::to_value(&custom)?)?;
-    assert_eq!(roundtrip, custom);
-
-    let hb = Heartbeat::new();
-    let hb_clone = hb.clone();
-    hb_clone.touch();
-    hb.touch();
-    Ok(())
 }
 
 #[test]

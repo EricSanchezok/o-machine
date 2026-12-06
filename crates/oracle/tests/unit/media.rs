@@ -7,7 +7,7 @@
 use kernel::oracle::ModelSpec;
 use kernel::store::BlobStore;
 use oracle::WireProtocol;
-use oracle::media::{ResolvedPart, encode_base64, materialize_parts};
+use oracle::media::{ResolvedPart, materialize_parts};
 use proto::BlobId;
 use proto::event::{BlobData, Part};
 use serde_json::json;
@@ -84,6 +84,5 @@ async fn materializes_supported_blobs_and_degrades_missing_unsupported_or_oversi
         &resolved[5],
         ResolvedPart::Text(msg) if msg.contains("[data:card]") && msg.contains("\"ok\":true")
     ));
-    assert_eq!(encode_base64(b"hello"), "aGVsbG8=");
     Ok(())
 }

@@ -27,12 +27,6 @@ const INLINE_PNG_PIXEL_SCALE: usize = 8;
 const ITERM2_DISPLAY_PX: u32 = 180;
 const KITTY_CHUNK_LEN: usize = 4096;
 
-/// Encodes `payload` into a dense Unicode half-block QR matrix (`EcLevel::L`, 1-module light quiet zone).
-pub fn render_terminal_qr(payload: &str) -> Result<String> {
-    let code = encode_qr_code(payload)?;
-    Ok(render_half_block_qr(&code, 1, ""))
-}
-
 /// Renders `payload` using native 1:1 square inline PNG when supported by `graphics`, or
 /// falls back cleanly to indented Unicode half-blocks.
 pub fn render_adaptive_terminal_qr(

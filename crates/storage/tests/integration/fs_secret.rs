@@ -67,7 +67,6 @@ async fn fs_secret_store_round_trip_encryption_permissions_and_clear() -> TestRe
 
     let mcp_vault = root.join("mcp.vault");
     assert!(mcp_vault.is_file());
-    assert!(!root.join("mcp.json").exists());
 
     // Raw encrypted vault on disk must contain zero plaintext key or secret substrings.
     let raw_bytes = fs::read(&mcp_vault)?;

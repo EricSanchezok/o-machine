@@ -383,17 +383,6 @@ impl Gateway {
         self.insert_control_namespace(namespace.into(), handler, None, true)
     }
 
-    /// Registers a cross-process [`ControlNamespace`] scoped to `(source_id, epoch)`.
-    pub fn register_remote_control_namespace(
-        &self,
-        source_id: SourceId,
-        epoch: u64,
-        namespace: impl Into<String>,
-        handler: Arc<dyn ControlNamespace>,
-    ) -> Result<()> {
-        self.insert_control_namespace(namespace.into(), handler, Some((source_id, epoch)), false)
-    }
-
     fn insert_control_namespace(
         &self,
         namespace: String,
@@ -444,7 +433,11 @@ impl Gateway {
     }
 
     /// Atomically removes every remote [`ControlNamespace`] owned by `(source_id, epoch)`.
-    pub fn unregister_remote_control_namespaces(&self, source_id: &SourceId, epoch: u64) -> usize {
+    pub(super) fn unregister_remote_control_namespaces(
+        &self,
+        source_id: &SourceId,
+        epoch: u64,
+    ) -> usize {
         let mut map = self
             .control_namespaces
             .write()

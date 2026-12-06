@@ -13,8 +13,7 @@ use host::{
     ColorMode, EnvVarSpec, EnvVarStatus, TerminalGraphics, detect_terminal_graphics_from,
     env_status_snapshot_from, format_ttl_short, render_adaptive_terminal_qr, render_env_table,
     render_env_table_for_width, render_kv_borderless, render_kv_table_for_width,
-    render_pairing_qr_block, render_table_for_width, render_terminal_qr, resolve_home_subdir_from,
-    running_badge,
+    render_pairing_qr_block, render_table_for_width, resolve_home_subdir_from, running_badge,
 };
 
 use crate::TestResult;
@@ -78,6 +77,10 @@ fn terminal_graphics_and_adaptive_png_qr_rendering_are_exact() -> TestResult {
         TerminalGraphics::Kitty
     );
     assert_eq!(
+        detect_terminal_graphics_from(true, |k| (k == "TERM").then(|| "xterm-kitty".into())),
+        TerminalGraphics::Kitty
+    );
+    assert_eq!(
         detect_terminal_graphics_from(true, |k| match k {
             "TERM_PROGRAM" => Some("iTerm.app".into()),
             "TMUX" => Some("/tmp/tmux".into()),
@@ -99,7 +102,8 @@ fn terminal_graphics_and_adaptive_png_qr_rendering_are_exact() -> TestResult {
     );
 
     let sample_uri = "om://p/Ack9xPlYfP9yfP02cbdR3aBLSNvv9e_mgGn5LHdm2QxtAaI_ZQt8ARBhWxm2MvuNqzMPZCbSVZqCAQEOMTI3LjAuMC4xOjgwODA";
-    let half_block = render_terminal_qr(sample_uri)?;
+    let half_block =
+        render_adaptive_terminal_qr(sample_uri, TerminalGraphics::UnicodeFallback, "")?;
     assert!(half_block.lines().count() <= 22);
 
     let iterm = render_adaptive_terminal_qr(sample_uri, TerminalGraphics::ITerm2, "  ")?;

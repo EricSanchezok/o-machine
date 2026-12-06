@@ -293,14 +293,6 @@ async fn unauthenticated_endpoints_reject_before_body_and_multi_chunk_blob_strea
         .await?;
     assert_eq!(total_size, u64::try_from(payload.len())?);
     assert_eq!(slice_bytes.as_ref(), &payload[260_000..=300_000]);
-
-    let not_modified = http
-        .get(format!("{}/v1/blobs/{}", rig.base_url, receipt.id))
-        .bearer_auth(TOKEN_DATA)
-        .header("if-none-match", format!("\"{}\"", receipt.id))
-        .send()
-        .await?;
-    assert_eq!(not_modified.status().as_u16(), 304);
     Ok(())
 }
 

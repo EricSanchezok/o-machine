@@ -2,30 +2,24 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Golden schemas and ordering invariants for `Priority`, `EventStream`, `Part`, `BlobData`, and `Event`.
+//! Golden schemas and ordering invariants for `Priority`, `EventStream`, `Part`, and `Event`.
 
 use proto::capability::CapabilityCall;
 use proto::event::{
-    AssistantTurn, BlobData, Event, EventKind, EventStream, Part, Priority, ReasoningBlock, Source,
+    AssistantTurn, Event, EventKind, EventStream, Part, Priority, ReasoningBlock, Source,
 };
-use proto::{BlobId, BotId, Bytes, SourceId};
+use proto::{BlobId, BotId, SourceId};
 use serde_json::json;
 
 use crate::TestResult;
 
 #[test]
-fn priority_ordering_and_blob_zero_copy_invariants_hold() -> TestResult {
+fn priority_ordering_and_default_hold() -> TestResult {
     assert!(Priority::Urgent > Priority::High);
     assert!(Priority::High > Priority::Normal);
     assert!(Priority::Normal > Priority::Low);
     assert_eq!(Priority::default(), Priority::Normal);
     assert_eq!(serde_json::to_value(Priority::Urgent)?, json!("urgent"));
-
-    let raw = Bytes::from_static(b"\x89PNG\r\n\x1a\npayload");
-    let blob = BlobData::new("image/png", Some("screen.png".to_owned()), raw);
-    let cloned = blob.clone();
-    assert_eq!(blob, cloned);
-    assert_eq!(blob.bytes.as_ptr(), cloned.bytes.as_ptr());
     Ok(())
 }
 

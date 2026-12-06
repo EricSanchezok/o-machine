@@ -18,7 +18,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use proto::{ExtensionId, MachineId};
+use proto::ExtensionId;
 use tokio::process::Command;
 
 use crate::cli::ext_cache::{ExtensionCliCache, binding_scope_key};
@@ -122,16 +122,6 @@ pub fn resolve_companion_binary(
         "unknown command '{id}' (companion binary '{bin_name}' not found in '{}', alongside 'om', or on PATH). Run 'om ext list' to inspect installed extensions or 'om ext call <namespace>.<action>' for raw RPC.",
         layout.extension_cache_dir().display()
     )))
-}
-
-/// Convenience helper for resolving a companion binary scoped to a specific [`MachineId`].
-pub fn resolve_companion_binary_for_machine(
-    cli_dir: &std::path::Path,
-    id: &ExtensionId,
-    machine_id: Option<&MachineId>,
-) -> Result<PathBuf> {
-    let scope = binding_scope_key(machine_id);
-    resolve_companion_binary(cli_dir, id, Some(&scope))
 }
 
 fn is_meta_help_or_version(tail: &[OsString]) -> bool {

@@ -22,8 +22,8 @@ use crate::cli::ui::{is_interactive_tty, print_recovery_key_banner};
 use crate::cli::wizard::run_interactive_init;
 use crate::config::{DaemonConfig, LogFormat, StorageSection};
 use crate::env::{
-    OMACHINE_CONFIG, OMACHINE_DATA_DIR, apply_env_overrides_from, apply_process_env_overrides,
-    default_data_dir, detect_color_mode, upsert_secrets_env_atomic,
+    OMACHINE_CONFIG, OMACHINE_DATA_DIR, apply_env_overrides_from, default_data_dir,
+    detect_color_mode, process_var, upsert_secrets_env_atomic,
 };
 use crate::error::{Result, ServerError};
 use crate::keystore::Keystore;
@@ -317,9 +317,7 @@ fn zeroize_secret_map(map: &mut BTreeMap<String, String>) {
 }
 
 pub(super) async fn run_init(args: InitArgs) -> Result<()> {
-    let mut base_config = DaemonConfig::default();
-    apply_process_env_overrides(&mut base_config)?;
-    apply_init_args_overrides(&mut base_config, &args)?;
+    let base_config = build_init_config_with_env(&args, process_var)?;
 
     let explicit = if args.non_interactive {
         Some(OnboardingMode::NonInteractive)

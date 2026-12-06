@@ -207,6 +207,7 @@ async fn cli_closed_loop_pairing_ask_blob_and_control_plane_against_live_server(
 
     let mut srv_cfg = DaemonConfig::default();
     "127.0.0.1:0".clone_into(&mut srv_cfg.server.bind);
+    srv_cfg.storage = o_machine_server::StorageSection::InMemory {};
     let daemon = ServerDaemon::start(DaemonStartOptions {
         data_dir: server_dir.0.clone(),
         config: srv_cfg,
@@ -441,13 +442,6 @@ async fn cli_closed_loop_pairing_ask_blob_and_control_plane_against_live_server(
 
     // 7. Exercise `om bot spawn`, `om bot talk`, `om bot inspect --events`, and `om events --before/--since`.
     verify_bot_cli_and_bidirectional_events(&target, &cli_dir_str).await?;
-
-    // 8. Verify fresh minimal `oms` starts with zero built-in extensions.
-    let extensions = target.client.extensions().list().await?;
-    assert!(
-        extensions.is_empty(),
-        "expected zero built-in extensions: {extensions:?}"
-    );
 
     daemon.shutdown().await?;
     Ok(())
@@ -759,6 +753,7 @@ async fn cli_skill_lifecycle_and_bot_skill_mount_dimension_preservation() -> Tes
 
     let mut srv_cfg = DaemonConfig::default();
     "127.0.0.1:0".clone_into(&mut srv_cfg.server.bind);
+    srv_cfg.storage = o_machine_server::StorageSection::InMemory {};
     let daemon = ServerDaemon::start(DaemonStartOptions {
         data_dir: server_dir.0.clone(),
         config: srv_cfg,

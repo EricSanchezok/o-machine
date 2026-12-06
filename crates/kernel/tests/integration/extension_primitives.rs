@@ -698,10 +698,8 @@ async fn syscalls_enforce_inference_attribution_and_timeline_scope_separation() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn syscalls_protect_timeline_blobs_remote_namespaces_and_drop_without_arc_cycles()
--> TestResult {
+async fn syscalls_protect_timeline_blobs_and_public_readonly_ops() -> TestResult {
     let h = TestHarness::new();
-    let ext_src = SourceId::new("ext:demo")?;
     h.kernel
         .gateway()
         .set_memory_token("tok-ext", demo_extension_policy()?)?;
@@ -794,21 +792,6 @@ async fn syscalls_protect_timeline_blobs_remote_namespaces_and_drop_without_arc_
             .await
             .is_err()
     );
-
-    // Remote ControlNamespace ownership & epoch teardown + zero Arc leaks on Kernel drop.
-    gw.register_remote_control_namespace(ext_src.clone(), 1, "demo", Arc::new(DummyControlNs))?;
-    let ns_res = ctrl(gw, "tok-ext", "demo.ping", json!({ "ok": true })).await;
-    assert!(ns_res.ok);
-    assert_eq!(gw.unregister_remote_control_namespaces(&ext_src, 99), 0);
-    assert_eq!(gw.unregister_remote_control_namespaces(&ext_src, 1), 1);
-
-    let weak_hooks = Arc::downgrade(h.kernel.hooks());
-    let weak_observe = Arc::downgrade(h.kernel.observe());
-    let weak_gw = Arc::downgrade(h.kernel.gateway());
-    drop(h);
-    assert!(weak_hooks.upgrade().is_none());
-    assert!(weak_observe.upgrade().is_none());
-    assert!(weak_gw.upgrade().is_none());
     Ok(())
 }
 
@@ -1004,6 +987,7 @@ async fn c4_extension_timeline_cancel_never_aborts_human_foreground_turn() -> Te
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
 async fn h7_transactional_takeover_preserves_old_epoch_on_conflict_and_rejects_stale_results()
 -> TestResult {
     let h = Arc::new(TestHarness::new());
@@ -1011,8 +995,27 @@ async fn h7_transactional_takeover_preserves_old_epoch_on_conflict_and_rejects_s
     gw.set_memory_token("tok-ext", demo_extension_policy()?)?;
     let ext_src = SourceId::new("ext:demo")?;
 
-    // Another provider owns `other-ns`.
+    // Another provider owns `other-ns`; a local hook owns `("node:box", "shared")`.
     gw.register_control_namespace("other-ns", Arc::new(DummyControlNs))?;
+    h.kernel.hooks().register(
+        "node:box",
+        HookMeta::new("shared", HookPoint::BeforeCapability),
+        Arc::new(CapPolicyHook),
+    )?;
+    gw.set_memory_token("tok-box", TokenPolicy::full(SourceId::new("node:box")?))?;
+    assert!(
+        gw.connect_extension(
+            "tok-box",
+            ExtensionRegistration::new(proto::event::Source::new(
+                SourceId::new("node:box")?,
+                "node",
+            ))
+            .with_hooks(vec![HookMeta::new("shared", HookPoint::BeforeCapability)]),
+        )
+        .await
+        .is_err(),
+        "remote hook colliding with a local hook must be rejected transactionally"
+    );
 
     let make_reg = |namespaces: Vec<String>| ExtensionRegistration {
         protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
@@ -1120,8 +1123,11 @@ async fn h7_transactional_takeover_preserves_old_epoch_on_conflict_and_rejects_s
         )
     });
     assert!(saw_real_pong, "expected REAL_PONG in foreground tape");
-    sess2.disconnect();
+    // Disconnecting stale epoch 1 must leave epoch 2's session and namespace intact.
     sess1.disconnect();
+    assert_eq!(gw.extension_session_epoch(&ext_src), Some(2));
+    sess2.disconnect();
+    assert_eq!(gw.extension_session_epoch(&ext_src), None);
     Ok(())
 }
 

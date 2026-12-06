@@ -3,8 +3,8 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! End-to-end Extension Plane transport tests (`WS /v1/extension`): capability invoke, dynamic
-//! `CapabilitiesSync`, least-privilege Upcall gates, monotonic `epoch` takeover, HTTP control
-//! inference cancellation, and removal of legacy `/v1/capability`.
+//! `CapabilitiesSync`, least-privilege Upcall gates, monotonic `epoch` takeover, and HTTP control
+//! inference cancellation.
 //!
 //! High-level `ExtensionClient` / `ExtensionHandler` framework tests live in `crates/sdk`.
 
@@ -51,19 +51,9 @@ fn mac_capability_groups(tool_name: &str) -> Vec<CapabilityGroup> {
 }
 
 #[tokio::test]
-async fn extension_plane_capability_invoke_heartbeat_dynamic_sync_and_legacy_404() -> TestResult {
+async fn extension_plane_capability_invoke_heartbeat_and_dynamic_sync() -> TestResult {
     let rig = GatewayTestRig::start().await?;
     let node_source = Source::new(SourceId::new("node:macbook")?, "node");
-
-    // Legacy `/v1/capability` route is permanently deleted (single-track `/v1/extension`).
-    let http = reqwest::Client::builder().no_proxy().build()?;
-    let legacy_status = http
-        .get(format!("{}/v1/capability", rig.base_url))
-        .header("authorization", format!("Bearer {TOKEN_EXTENSION}"))
-        .send()
-        .await?
-        .status();
-    assert_eq!(legacy_status.as_u16(), 404);
 
     let node_client = rig.client(TOKEN_EXTENSION)?;
     let mut node_conn = node_client
@@ -415,12 +405,8 @@ async fn drain_until_turn_end(
 }
 
 #[tokio::test]
-async fn http_control_inference_propagates_shutdown_and_token_cancellation() -> TestResult {
-    let rig = GatewayTestRig::start().await?;
-    let started = Arc::new(tokio::sync::Notify::new());
-    rig.oracle.push(ScriptedStep::WaitUntilCancelled {
-        started: Arc::clone(&started),
-    });
+async fn http_control_inference_propagates_client_disconnect_and_server_shutdown() -> TestResult {
+    let mut rig = GatewayTestRig::start().await?;
 
     let ext_id = ExtensionId::new("infer-cancel")?;
     let mut perms = ExtensionPermissions::minimal(ext_id);
@@ -429,29 +415,53 @@ async fn http_control_inference_propagates_shutdown_and_token_cancellation() -> 
         .gateway()
         .set_memory_token("tok-infer-cancel", TokenPolicy::extension(perms))?;
 
-    let client = rig.client("tok-infer-cancel")?;
-    let started_fut = started.notified();
-    let call_task = tokio::spawn(async move {
-        client
+    // 1. Aborting an in-flight HTTP `POST /v1/control` request cancels the server-side Oracle via drop_guard.
+    let started1 = Arc::new(tokio::sync::Notify::new());
+    rig.oracle.push(ScriptedStep::WaitUntilCancelled {
+        started: Arc::clone(&started1),
+    });
+    let client1 = rig.client("tok-infer-cancel")?;
+    let started1_fut = started1.notified();
+    let cancelled1_fut = rig.oracle.cancelled.notified();
+    let call1 = tokio::spawn(async move {
+        client1
             .inference()
             .generate(&InferenceGenerateRequest {
-                parts: vec![Part::text("slow prompt")],
+                parts: vec![Part::text("disconnect me")],
                 ..InferenceGenerateRequest::default()
             })
             .await
     });
-    timeout_op("oracle entered", started_fut).await?;
+    timeout_op("oracle entered (disconnect)", started1_fut).await?;
+    call1.abort();
+    let _ = call1.await;
+    timeout_op("oracle cancelled on HTTP disconnect", cancelled1_fut).await?;
 
-    // Revoking token immediately cancels the in-flight HTTP `POST /v1/control` inference call!
-    assert!(rig.kernel.gateway().revoke_memory_token("tok-infer-cancel"));
-    let res = timeout_op("cancelled inference response", call_task).await??;
-    let Err(err) = res else {
-        return Err("expected cancelled inference error".into());
-    };
-    let err_msg = err.to_string();
+    // 2. Stopping `GatewayServer` cancels an in-flight HTTP `POST /v1/control` inference call cleanly.
+    let started2 = Arc::new(tokio::sync::Notify::new());
+    rig.oracle.push(ScriptedStep::WaitUntilCancelled {
+        started: Arc::clone(&started2),
+    });
+    let client2 = rig.client("tok-infer-cancel")?;
+    let oracle = Arc::clone(&rig.oracle);
+    let started2_fut = started2.notified();
+    let cancelled2_fut = oracle.cancelled.notified();
+    let call2 = tokio::spawn(async move {
+        client2
+            .inference()
+            .generate(&InferenceGenerateRequest {
+                parts: vec![Part::text("shutdown me")],
+                ..InferenceGenerateRequest::default()
+            })
+            .await
+    });
+    timeout_op("oracle entered (shutdown)", started2_fut).await?;
+    rig.stop_server().await?;
+    timeout_op("oracle cancelled on server shutdown", cancelled2_fut).await?;
+    let res = timeout_op("cancelled inference response on shutdown", call2).await??;
     assert!(
-        err_msg.contains("cancelled"),
-        "expected 'cancelled' error message, got: {err_msg}"
+        res.is_err(),
+        "expected cancelled/closed error when server shuts down mid-inference"
     );
     Ok(())
 }

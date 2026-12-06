@@ -21,6 +21,7 @@ use kernel::store::BlobStore;
 use kernel::telemetry::Usage;
 use o_machine_server::{
     DaemonConfig, DaemonStartOptions, SECRETS_ENV_FILE_NAME, ServerDaemon, StartupPairingPolicy,
+    StorageSection,
 };
 use proto::capability::{CapabilityExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy};
 use proto::event::{AssistantTurn, BlobData, Part, Source};
@@ -131,9 +132,12 @@ syscalls = ["storage", "prompt", "secrets"]
     let script = concat!(
         "#!/bin/sh\n",
         "set -eu\n",
-        "env > \"$OMACHINE_EXT_DATA_DIR/env.txt\"\n",
-        "printf '%s' \"$OMACHINE_EXT_TOKEN\" > \"$OMACHINE_EXT_DATA_DIR/token.txt\"\n",
-        "printf '%s' \"$OMACHINE_EXT_ENDPOINT\" > \"$OMACHINE_EXT_DATA_DIR/endpoint.txt\"\n",
+        "env > \"$OMACHINE_EXT_DATA_DIR/env.txt.tmp\"\n",
+        "mv \"$OMACHINE_EXT_DATA_DIR/env.txt.tmp\" \"$OMACHINE_EXT_DATA_DIR/env.txt\"\n",
+        "printf '%s' \"$OMACHINE_EXT_ENDPOINT\" > \"$OMACHINE_EXT_DATA_DIR/endpoint.txt.tmp\"\n",
+        "mv \"$OMACHINE_EXT_DATA_DIR/endpoint.txt.tmp\" \"$OMACHINE_EXT_DATA_DIR/endpoint.txt\"\n",
+        "printf '%s' \"$OMACHINE_EXT_TOKEN\" > \"$OMACHINE_EXT_DATA_DIR/token.txt.tmp\"\n",
+        "mv \"$OMACHINE_EXT_DATA_DIR/token.txt.tmp\" \"$OMACHINE_EXT_DATA_DIR/token.txt\"\n",
         "echo 'probe-booted' >&2\n",
         "trap 'exit 0' TERM INT\n",
         "while true; do sleep 1; done\n",
@@ -150,14 +154,57 @@ syscalls = ["storage", "prompt", "secrets"]
     Ok((archive, manifest_sha256))
 }
 
+#[cfg(unix)]
+struct AutoExtConnector {
+    task: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(unix)]
+impl AutoExtConnector {
+    fn spawn(ext_data_dir: PathBuf, reg: ExtensionRegistration) -> Self {
+        let task = tokio::spawn(async move {
+            let mut last_token = String::new();
+            let mut active_conn = None;
+            let token_path = ext_data_dir.join("token.txt");
+            let endpoint_path = ext_data_dir.join("endpoint.txt");
+            loop {
+                if let (Ok(token), Ok(endpoint)) = (
+                    fs::read_to_string(&token_path),
+                    fs::read_to_string(&endpoint_path),
+                ) && !token.is_empty()
+                    && !endpoint.is_empty()
+                    && token != last_token
+                {
+                    drop(active_conn.take());
+                    if let Ok(client) = OMachineClient::new(ClientConfig::new(&endpoint, &token))
+                        && let Ok(conn) = client.connect_extension(reg.clone()).await
+                    {
+                        last_token = token;
+                        active_conn = Some(conn);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        Self { task }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for AutoExtConnector {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 async fn wait_for_file(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
-    for _ in 0..80 {
+    for _ in 0..400 {
         if let Ok(content) = fs::read_to_string(path)
             && !content.is_empty()
         {
             return Ok(content);
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     Err(format!("timed out waiting for '{}'", path.display()).into())
 }
@@ -181,6 +228,7 @@ async fn extension_host_enforces_sandbox_ephemeral_tokens_and_deterministic_wipe
 
     let mut cfg = DaemonConfig::default();
     "127.0.0.1:0".clone_into(&mut cfg.server.bind);
+    cfg.storage = StorageSection::InMemory {};
     let daemon = ServerDaemon::start(DaemonStartOptions {
         data_dir: data_dir.clone(),
         config: cfg,
@@ -201,10 +249,33 @@ async fn extension_host_enforces_sandbox_ephemeral_tokens_and_deterministic_wipe
     .await?;
     let admin = paired.client;
 
+    let ext_data_dir = daemon.layout().extensions_dir().join("probe/data");
+    let probe_reg = ExtensionRegistration {
+        protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
+        source: Source::new(SourceId::new("ext:probe")?, "extension"),
+        capability_groups: vec![CapabilityGroup {
+            name: "tools".to_owned(),
+            exposure: CapabilityExposure::Both,
+            claim: None,
+            instructions: None,
+            entries: vec![CapabilitySpec {
+                name: "ping".to_owned(),
+                description: "Returns pong".to_owned(),
+                params_schema: json!({"type": "object"}),
+                locks: Vec::new(),
+                interrupt_policy: InterruptPolicy::default(),
+            }],
+        }],
+        skills: Vec::new(),
+        hooks: Vec::new(),
+        observe: None,
+        control_namespaces: vec!["probe".to_owned()],
+    };
+    let probe_connector = AutoExtConnector::spawn(ext_data_dir.clone(), probe_reg);
+
     // Upload and hot-install probe extension without restarting oms, plus verify C1 & namespace guards.
     verify_install_guards_and_install(&admin, &tmp.0, &daemon).await?;
 
-    let ext_data_dir = daemon.layout().extensions_dir().join("probe/data");
     let env_dump = wait_for_file(&ext_data_dir.join("env.txt")).await?;
     let ext_token = wait_for_file(&ext_data_dir.join("token.txt")).await?;
     let ext_endpoint = wait_for_file(&ext_data_dir.join("endpoint.txt")).await?;
@@ -216,6 +287,7 @@ async fn extension_host_enforces_sandbox_ephemeral_tokens_and_deterministic_wipe
 
     verify_ephemeral_token_scope_and_connection(&admin, &ext_endpoint, &ext_token, &daemon).await?;
     verify_lifecycle_and_wipe(&admin, &ext_endpoint, &ext_token, &daemon).await?;
+    drop(probe_connector);
 
     // Verify zero Arc reference cycles on daemon shutdown + drop.
     let weak_kernel = Arc::downgrade(daemon.kernel());
@@ -340,29 +412,7 @@ async fn verify_ephemeral_token_scope_and_connection(
     daemon: &ServerDaemon,
 ) -> TestResult {
     let ext_client = OMachineClient::new(ClientConfig::new(ext_endpoint, ext_token))?;
-    // Connect via WS /v1/extension using the minted ephemeral token.
-    let reg = ExtensionRegistration {
-        protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
-        source: Source::new(SourceId::new("ext:probe")?, "extension"),
-        capability_groups: vec![CapabilityGroup {
-            name: "tools".to_owned(),
-            exposure: CapabilityExposure::Both,
-            claim: None,
-            instructions: None,
-            entries: vec![CapabilitySpec {
-                name: "ping".to_owned(),
-                description: "Returns pong".to_owned(),
-                params_schema: json!({"type": "object"}),
-                locks: Vec::new(),
-                interrupt_policy: InterruptPolicy::default(),
-            }],
-        }],
-        skills: Vec::new(),
-        hooks: Vec::new(),
-        observe: None,
-        control_namespaces: vec!["probe".to_owned()],
-    };
-    let conn = ext_client.connect_extension(reg).await?;
+    // AutoExtConnector connected WS /v1/extension during install using the minted ephemeral token.
     let detail = admin.extensions().get("probe").await?;
     assert_eq!(detail.summary.state, ExtensionRuntimeState::Running);
     assert!(detail.summary.connected);
@@ -435,8 +485,6 @@ async fn verify_ephemeral_token_scope_and_connection(
             .await
             .is_err()
     );
-
-    drop(conn);
     Ok(())
 }
 
@@ -458,11 +506,12 @@ async fn verify_lifecycle_and_wipe(
         "revoked ephemeral token must be rejected immediately"
     );
 
-    // Enable restarts with a new PID; reload rotates PID again.
+    // Enable restarts with a new PID & epoch; reload rotates PID & epoch again.
     let enabled = admin.extensions().enable("probe").await?;
-    assert!(enabled.enabled);
+    assert!(enabled.enabled && enabled.connected && enabled.epoch == Some(2));
     assert!(enabled.pid.is_some());
     let reloaded = admin.extensions().reload("probe").await?;
+    assert!(reloaded.connected && reloaded.epoch == Some(3));
     assert!(reloaded.pid.is_some());
 
     // Remove wipes bundle dir, ext:probe:* state, ext:probe:* slots, and secrets/probe.vault.
@@ -482,14 +531,20 @@ async fn verify_lifecycle_and_wipe(
 }
 
 #[cfg(unix)]
-fn build_zero_upcall_bundle(
+fn build_worker_bundle(
     bundle_dir: &Path,
     id: &str,
     version: &str,
+    with_control_upcall: bool,
     script: &str,
 ) -> Result<(Vec<u8>, String), Box<dyn std::error::Error>> {
     let _ = fs::remove_dir_all(bundle_dir);
     fs::create_dir_all(bundle_dir.join("bin"))?;
+    let upcalls_block = if with_control_upcall {
+        format!("upcalls = [\"control\"]\ncontrol_namespaces = [\"{id}\"]\n")
+    } else {
+        String::new()
+    };
     let manifest = format!(
         r#"
 schema_version = 1
@@ -504,7 +559,7 @@ protocol = "om-ext/0-alpha"
 command = "bin/run-worker"
 
 [permissions]
-syscalls = ["storage"]
+{upcalls_block}syscalls = ["storage"]
 "#
     );
     fs::write(bundle_dir.join("extension.toml"), manifest)?;
@@ -554,6 +609,7 @@ async fn extension_host_graceful_shutdown_transactional_rollback_and_pinned_blob
     fs::create_dir_all(&data_dir)?;
     let mut cfg = DaemonConfig::default();
     "127.0.0.1:0".clone_into(&mut cfg.server.bind);
+    cfg.storage = StorageSection::InMemory {};
     let daemon = ServerDaemon::start(DaemonStartOptions {
         data_dir,
         config: cfg,
@@ -574,8 +630,16 @@ async fn extension_host_graceful_shutdown_transactional_rollback_and_pinned_blob
     .await?
     .client;
 
+    let worker_reg =
+        ExtensionRegistration::new(Source::new(SourceId::new("ext:worker")?, "extension"))
+            .with_control_namespaces(vec!["worker".to_owned()]);
+    let worker_connector = AutoExtConnector::spawn(
+        daemon.layout().extensions_dir().join("worker/data"),
+        worker_reg,
+    );
     verify_graceful_term_flush_and_revoke(&admin, &tmp.0, &daemon).await?;
     verify_upgrade_rollback_and_pinned_blob(&admin, &tmp.0, &daemon).await?;
+    drop(worker_connector);
     daemon.shutdown().await?;
     Ok(())
 }
@@ -589,21 +653,25 @@ async fn verify_graceful_term_flush_and_revoke(
     let v1_script = concat!(
         "#!/bin/sh\n",
         "set -eu\n",
-        "printf '%s' \"$OMACHINE_EXT_TOKEN\" > \"$OMACHINE_EXT_DATA_DIR/token.txt\"\n",
-        "printf '%s' \"$OMACHINE_EXT_ENDPOINT\" > \"$OMACHINE_EXT_DATA_DIR/endpoint.txt\"\n",
+        "printf '%s' \"$OMACHINE_EXT_ENDPOINT\" > \"$OMACHINE_EXT_DATA_DIR/endpoint.txt.tmp\"\n",
+        "mv \"$OMACHINE_EXT_DATA_DIR/endpoint.txt.tmp\" \"$OMACHINE_EXT_DATA_DIR/endpoint.txt\"\n",
+        "printf '%s' \"$OMACHINE_EXT_TOKEN\" > \"$OMACHINE_EXT_DATA_DIR/token.txt.tmp\"\n",
+        "mv \"$OMACHINE_EXT_DATA_DIR/token.txt.tmp\" \"$OMACHINE_EXT_DATA_DIR/token.txt\"\n",
         "on_term() {\n",
-        "  printf 'term' > \"$OMACHINE_EXT_DATA_DIR/got_term.txt\"\n",
-        "  sleep 0.35\n",
+        "  printf 'term' > \"$OMACHINE_EXT_DATA_DIR/got_term.txt.tmp\"\n",
+        "  mv \"$OMACHINE_EXT_DATA_DIR/got_term.txt.tmp\" \"$OMACHINE_EXT_DATA_DIR/got_term.txt\"\n",
+        "  while [ ! -f \"$OMACHINE_EXT_DATA_DIR/flush_done.txt\" ]; do sleep 0.01; done\n",
         "  exit 0\n",
         "}\n",
         "trap on_term TERM INT\n",
         "while true; do sleep 0.05; done\n",
     );
     let (v1_archive, v1_sha) =
-        build_zero_upcall_bundle(&scratch.join("v1"), "worker", "0.1.0", v1_script)?;
+        build_worker_bundle(&scratch.join("v1"), "worker", "0.1.0", true, v1_script)?;
     let inst1 = upload_and_install(admin, v1_archive, v1_sha, false).await?;
     assert_eq!(inst1.extension.version, "0.1.0");
     assert!(inst1.extension.pid.is_some());
+    assert!(inst1.extension.connected);
 
     let ext_data = daemon.layout().extensions_dir().join("worker/data");
     let ext_token = wait_for_file(&ext_data.join("token.txt")).await?;
@@ -619,6 +687,7 @@ async fn verify_graceful_term_flush_and_revoke(
         .state()
         .set("graceful_flush", Value::String("persisted".to_owned()))
         .await?;
+    fs::write(ext_data.join("flush_done.txt"), b"ok")?;
     let disabled = disable_task.await??;
     assert_eq!(disabled.state, ExtensionRuntimeState::Disabled);
     assert!(
@@ -643,8 +712,13 @@ async fn verify_upgrade_rollback_and_pinned_blob(
 ) -> TestResult {
     // Failed upgrade (v0.2.0-bad exits immediately with code 1) MUST auto-rollback to v0.1.0.
     let bad_script = "#!/bin/sh\necho 'fatal-v2-crash' >&2\nexit 1\n";
-    let (bad_archive, bad_sha) =
-        build_zero_upcall_bundle(&scratch.join("v2-bad"), "worker", "0.2.0-bad", bad_script)?;
+    let (bad_archive, bad_sha) = build_worker_bundle(
+        &scratch.join("v2-bad"),
+        "worker",
+        "0.2.0-bad",
+        false,
+        bad_script,
+    )?;
     let bad_res = upload_and_install(admin, bad_archive, bad_sha, true).await;
     let Err(bad_err) = bad_res else {
         return Err("broken v0.2.0-bad upgrade must fail and roll back".into());
@@ -659,10 +733,11 @@ async fn verify_upgrade_rollback_and_pinned_blob(
     assert!(after_rb.summary.enabled && after_rb.summary.pid.is_some());
     assert_no_temp_extension_dirs(daemon.layout().extensions_dir())?;
 
-    // Healthy upgrade to v0.2.0 using a PINNED blob succeeds AND preserves the pinned blob.
+    // Healthy upgrade to zero-upcall v0.2.0 using a PINNED blob exercises ZERO_UPCALL_STABILITY_WAIT
+    // AND preserves the pinned blob.
     let v2_script = "#!/bin/sh\ntrap 'exit 0' TERM INT\nwhile true; do sleep 0.1; done\n";
     let (v2_archive, v2_sha) =
-        build_zero_upcall_bundle(&scratch.join("v2-ok"), "worker", "0.2.0", v2_script)?;
+        build_worker_bundle(&scratch.join("v2-ok"), "worker", "0.2.0", false, v2_script)?;
     let pinned_blob = admin
         .blobs()
         .upload(BlobData::new(

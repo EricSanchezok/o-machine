@@ -274,7 +274,8 @@
       "sha256": "9cc3beb5745c497313b9b8e4137665387d6ad2003c81100e8b445e96e253d335",
       "category": "github",
       "extension": "ci",
-      "capability": "ci"
+      "capability": "ci",
+      "userModified": true
     },
     {
       "path": "SECURITY.md",

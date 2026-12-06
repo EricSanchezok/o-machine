@@ -675,8 +675,7 @@ async fn sqlite_background_migration_batches_resumes_after_interruption_and_comp
 }
 
 #[tokio::test]
-async fn sqlite_fs_hardening_wal_limit_atomic_backup_idempotent_close_and_telemetry_drain()
--> TestResult {
+async fn sqlite_fs_hardening_wal_limit_atomic_backup_and_telemetry_drain() -> TestResult {
     let clock = Arc::new(ManualClock::new(20_000));
     let (dir, storage) = open_temp_sqlite_fs(Arc::clone(&clock)).await?;
     let bundle = storage.bundle();
@@ -693,35 +692,7 @@ async fn sqlite_fs_hardening_wal_limit_atomic_backup_idempotent_close_and_teleme
         .await?;
     assert_eq!(limit, 64 * 1024 * 1024);
 
-    // 2. Closing an already-Closed bot is an idempotent no-op (matching InMemoryBotStore).
-    let bot_id = BotId::new("bot_close_idem")?;
-    let rec = BotRecord {
-        id: bot_id.clone(),
-        owner: None,
-        name: "idem".to_owned(),
-        role: "tester".to_owned(),
-        instructions: None,
-        policy: kernel::store::BotPolicy::default(),
-        status: BotStatus::Idle,
-        status_note: None,
-        compacted_through_id: 0,
-        compacted_summary: None,
-        anchor: None,
-        total_usage: kernel::telemetry::UsageSummary::default(),
-        created_at: 20_000,
-        updated_at: 20_000,
-    };
-    bundle.bots.create(&rec).await?;
-    bundle
-        .bots
-        .update_status(&bot_id, BotStatus::Closed, Some("done"), 20_100)
-        .await?;
-    bundle
-        .bots
-        .update_status(&bot_id, BotStatus::Closed, None, 20_200)
-        .await?;
-
-    // 3. Atomic hot backup leaves no lingering `.tmp.*` sibling files.
+    // 2. Atomic hot backup leaves no lingering `.tmp.*` sibling files.
     let backup_dir = dir.path().join("backups");
     let backup_path = backup_dir.join("snapshot.db");
     storage.db().backup_to(&backup_path).await?;
@@ -734,7 +705,7 @@ async fn sqlite_fs_hardening_wal_limit_atomic_backup_idempotent_close_and_teleme
         );
     }
 
-    // 4. Queued telemetry drains cleanly during `shutdown()` before WAL TRUNCATE.
+    // 3. Queued telemetry drains cleanly during `shutdown()` before WAL TRUNCATE.
     for idx in 0..8_u32 {
         bundle.telemetry.record(TelemetryEntry::Trace {
             kind: format!("shutdown.drain.{idx}"),

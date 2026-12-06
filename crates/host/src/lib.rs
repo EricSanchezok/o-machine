@@ -40,8 +40,8 @@ pub use error::{HostError, Result};
 pub use extension::{
     BundleLimits, MAX_MANIFEST_BYTES, extract_extension_bundle_tar_gz, extract_file_from_tar_gz,
     load_extension_manifest_from_dir, load_extension_manifest_with_sha256_from_dir,
-    pack_extension_bundle_tar_gz, parse_extension_manifest, read_manifest_from_tar_gz,
-    read_manifest_with_sha256_from_tar_gz, sha256_hex,
+    pack_extension_bundle_tar_gz, parse_extension_manifest, read_manifest_with_sha256_from_tar_gz,
+    sha256_hex,
 };
 pub use extension::{
     OMACHINE_CLI_ENV_DIR, OMACHINE_CLI_ENV_ENDPOINT, OMACHINE_CLI_ENV_JSON,
@@ -65,9 +65,7 @@ pub use process::{
     wait_os_shutdown_signal,
 };
 #[cfg(feature = "tui")]
-pub use qr::{
-    encode_qr_png, render_adaptive_terminal_qr, render_pairing_qr_block, render_terminal_qr,
-};
+pub use qr::{encode_qr_png, render_adaptive_terminal_qr, render_pairing_qr_block};
 #[cfg(feature = "tui")]
 pub use theme::{
     ColorMode, accent, detect_color_mode_from, error_badge, format_ttl_short, is_interactive_tty,

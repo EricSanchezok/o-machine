@@ -12,7 +12,7 @@ use serde_json::json;
 use crate::TestResult;
 
 #[test]
-fn domain_ids_reject_empty_whitespace_and_share_allocations() -> TestResult {
+fn domain_ids_reject_empty_whitespace_and_support_borrowed_lookup() -> TestResult {
     for raw in ["", "   ", "\t\n "] {
         assert_eq!(SourceId::new(raw), Err(IdError::Empty));
         assert_eq!(BlobId::new(raw), Err(IdError::Empty));
@@ -25,8 +25,6 @@ fn domain_ids_reject_empty_whitespace_and_share_allocations() -> TestResult {
     }
 
     let bot_id = BotId::new("bot_mc_01")?;
-    let bot_clone = bot_id.clone();
-    assert!(bot_id.ptr_eq(&bot_clone));
     assert_eq!(serde_json::to_value(&bot_id)?, json!("bot_mc_01"));
 
     let source_id = SourceId::new("feishu:work")?;

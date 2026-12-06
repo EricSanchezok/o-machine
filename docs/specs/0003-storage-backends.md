@@ -31,7 +31,7 @@ Non-goals for this initial milestone: disk/database drivers (`sqlite`, `fs`, `po
 
 1. Wire `crates/storage` into the Cargo workspace and implement shared `digest` and `StorageBundle` primitives.
 2. Implement the five `in_memory` stores and `InMemoryStorage` aggregate builder.
-3. Implement unit tests (`digest`, `bundle`), reusable five-store conformance suites, and an end-to-end `Kernel` smoke test.
+3. Implement unit tests (`digest`), reusable five-store conformance suites, and an end-to-end `Kernel` smoke test.
 
 ## Verification
 
@@ -46,5 +46,5 @@ Non-goals for this initial milestone: disk/database drivers (`sqlite`, `fs`, `po
 
 - Crate manifest, shared facade, bundle, and FIPS 180-4 SHA-256 content addressing: [crates/storage/Cargo.toml](../../crates/storage/Cargo.toml), [crates/storage/src/lib.rs](../../crates/storage/src/lib.rs), [crates/storage/src/bundle.rs](../../crates/storage/src/bundle.rs), [crates/storage/src/digest.rs](../../crates/storage/src/digest.rs)
 - `in_memory` reference backend: [crates/storage/src/in_memory/mod.rs](../../crates/storage/src/in_memory/mod.rs), [crates/storage/src/in_memory/event.rs](../../crates/storage/src/in_memory/event.rs), [crates/storage/src/in_memory/bot.rs](../../crates/storage/src/in_memory/bot.rs), [crates/storage/src/in_memory/state.rs](../../crates/storage/src/in_memory/state.rs), [crates/storage/src/in_memory/blob.rs](../../crates/storage/src/in_memory/blob.rs), [crates/storage/src/in_memory/telemetry.rs](../../crates/storage/src/in_memory/telemetry.rs)
-- Unit tests: [crates/storage/tests/unit/main.rs](../../crates/storage/tests/unit/main.rs), [crates/storage/tests/unit/digest.rs](../../crates/storage/tests/unit/digest.rs), [crates/storage/tests/unit/bundle.rs](../../crates/storage/tests/unit/bundle.rs)
+- Unit tests: [crates/storage/tests/unit/main.rs](../../crates/storage/tests/unit/main.rs), [crates/storage/tests/unit/digest.rs](../../crates/storage/tests/unit/digest.rs)
 - Reusable black-box conformance suites & `Kernel` smoke test: [crates/storage/tests/integration/main.rs](../../crates/storage/tests/integration/main.rs), [crates/storage/tests/integration/in_memory.rs](../../crates/storage/tests/integration/in_memory.rs), [crates/storage/tests/integration/conformance/mod.rs](../../crates/storage/tests/integration/conformance/mod.rs), [crates/storage/tests/integration/conformance/event_store.rs](../../crates/storage/tests/integration/conformance/event_store.rs), [crates/storage/tests/integration/conformance/bot_store.rs](../../crates/storage/tests/integration/conformance/bot_store.rs), [crates/storage/tests/integration/conformance/state_store.rs](../../crates/storage/tests/integration/conformance/state_store.rs), [crates/storage/tests/integration/conformance/blob_store.rs](../../crates/storage/tests/integration/conformance/blob_store.rs), [crates/storage/tests/integration/conformance/telemetry.rs](../../crates/storage/tests/integration/conformance/telemetry.rs)

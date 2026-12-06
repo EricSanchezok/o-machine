@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Three-plane JSON wire framing contracts (`DataClientFrame`, `DataServerFrame`, `Control*`, `Extension*`).
+//! Three-plane JSON wire framing contracts (`DataClientFrame`, `DataServerFrame`, `Extension*`).
 
 use proto::capability::{CapabilityExposure, InterruptPolicy};
 use proto::event::{Part, Priority};
@@ -11,8 +11,8 @@ use proto::hook::{
 };
 use proto::observe::{ObserveChannel, ObserveFilter, ObserveTopic};
 use proto::wire::{
-    ControlRequest, ControlResponse, DataClientFrame, DataServerFrame, EXTENSION_PROTOCOL_VERSION,
-    ExtensionClientFrame, ExtensionRegistration, ExtensionServerFrame, StreamFrame,
+    DataClientFrame, DataServerFrame, EXTENSION_PROTOCOL_VERSION, ExtensionClientFrame,
+    ExtensionRegistration, ExtensionServerFrame, StreamFrame,
 };
 use proto::{Actor, Map, Value};
 use serde_json::json;
@@ -273,26 +273,5 @@ fn extension_upcall_frames_round_trip() -> TestResult {
             frame
         );
     }
-    Ok(())
-}
-
-#[test]
-fn control_plane_frames_round_trip() -> TestResult {
-    let ctrl_req = ControlRequest {
-        op: "bot.query".to_owned(),
-        payload: json!({ "status": "running" }),
-    };
-    let ctrl_resp = ControlResponse {
-        ok: true,
-        payload: json!({ "bots": [] }),
-    };
-    assert_eq!(
-        serde_json::from_value::<ControlRequest>(serde_json::to_value(&ctrl_req)?)?,
-        ctrl_req
-    );
-    assert_eq!(
-        serde_json::from_value::<ControlResponse>(serde_json::to_value(&ctrl_resp)?)?,
-        ctrl_resp
-    );
     Ok(())
 }

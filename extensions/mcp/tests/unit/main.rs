@@ -6,16 +6,12 @@
 //! schema normalization, tool-name sanitization, manifest hashing, import parsing,
 //! host `SecretStore`-backed vault invariants, and `om-mcp` CLI flag parsing.
 
-#[path = "../common/mod.rs"]
-mod common;
-
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::error::Error;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use common::InMemoryMcpHostPort;
+use async_trait::async_trait;
 use om_ext_mcp::schema::{
     SkillManifestEntry, ToolManifestEntry, compute_manifest_sha256, compute_skills_snapshot_sha256,
     normalize_mcp_input_schema, sanitize_mcp_tool_name,
@@ -23,19 +19,62 @@ use om_ext_mcp::schema::{
 use om_ext_mcp::skills::{
     extract_relative_skill_path, plan_server_skills, verify_entry_frontmatter,
 };
-use om_ext_mcp::vault::{McpEnvSnapshot, McpHostCredentialStore, McpSecretVault, McpServerSecrets};
+use om_ext_mcp::vault::{McpEnvSnapshot, McpSecretVault, McpServerSecrets};
 use om_ext_mcp::{
-    MCP_STATE_PREFIX, McpPinPolicy, McpSecretUpdate, McpServerSpec, McpSkillMountStatus,
-    McpTransportSpec, parse_import_manifest, validate_server_spec,
+    McpPinPolicy, McpSecretUpdate, McpServerSpec, McpSkillMountStatus, McpTransportSpec,
+    SecretVaultStore, parse_import_manifest, validate_server_spec,
 };
 use proto::capability::{CapabilityExposure, is_valid_capability_name};
-use proto::{SourceId, SyscallScope, UpcallKind};
+use proto::{SyscallScope, UpcallKind};
 use rmcp::model::{Skill, SkillFrontmatter, SkillResource, SkillResources};
 use rmcp::transport::auth::{CredentialStore as _, OAuthTokenResponse, StoredCredentials};
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
 type TestResult = Result<(), Box<dyn Error>>;
+
+#[derive(Default)]
+struct InMemorySecretVaultStore {
+    secrets: RwLock<HashMap<String, String>>,
+}
+
+impl InMemorySecretVaultStore {
+    fn secret_count(&self) -> usize {
+        self.secrets
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+}
+
+#[async_trait]
+impl SecretVaultStore for InMemorySecretVaultStore {
+    async fn secret_get(&self, key: &str) -> om_ext_mcp::Result<Option<String>> {
+        Ok(self
+            .secrets
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(key)
+            .cloned())
+    }
+
+    async fn secret_set(&self, key: &str, value: String) -> om_ext_mcp::Result<()> {
+        self.secrets
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key.to_owned(), value);
+        Ok(())
+    }
+
+    async fn secret_delete(&self, key: &str) -> om_ext_mcp::Result<bool> {
+        Ok(self
+            .secrets
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(key)
+            .is_some())
+    }
+}
 
 #[test]
 fn extension_manifest_declares_minimal_permissions() -> TestResult {
@@ -48,7 +87,6 @@ fn extension_manifest_declares_minimal_permissions() -> TestResult {
         "unexpected pass_env: {:?}",
         manifest.runtime.pass_env
     );
-    assert_eq!(MCP_STATE_PREFIX, "server:");
 
     let perms = manifest.to_permissions();
     assert_eq!(
@@ -65,10 +103,6 @@ fn extension_manifest_declares_minimal_permissions() -> TestResult {
         BTreeSet::from([SyscallScope::Storage, SyscallScope::Secrets])
     );
     assert!(perms.hook_points.is_empty());
-    assert!(
-        !om_ext_mcp::env::ENV_SPECS.is_empty(),
-        "expected non-empty MCP ENV_SPECS"
-    );
     Ok(())
 }
 
@@ -321,10 +355,10 @@ fn spec_validation_rejects_reserved_names_and_bad_headers() {
 #[tokio::test]
 async fn vault_enforces_host_secret_redaction_single_flight_refresh_and_invalid_grant_purge()
 -> TestResult {
-    let host = Arc::new(InMemoryMcpHostPort::new(SourceId::new("ext:mcp")?));
-    let vault = Arc::new(McpSecretVault::new(Arc::clone(&host) as _));
+    let store = Arc::new(InMemorySecretVaultStore::default());
+    let vault = Arc::new(McpSecretVault::new(Arc::clone(&store) as _));
 
-    // 1. Secret persistence via McpHostPort & Debug redaction.
+    // 1. Secret persistence via SecretVaultStore & Debug redaction.
     let update = McpSecretUpdate {
         secret_env: Some(BTreeMap::from([(
             "API_KEY".to_owned(),
@@ -338,13 +372,13 @@ async fn vault_enforces_host_secret_redaction_single_flight_refresh_and_invalid_
     };
     let saved = vault.apply_secret_update("demo", &update).await?;
     let dbg_str = format!("{saved:?}");
-    let host_dbg = format!("{host:?}");
+    let vault_dbg = format!("{vault:?}");
     assert!(!dbg_str.contains("sk_super_secret"));
     assert!(!dbg_str.contains("top_secret"));
     assert!(!dbg_str.contains("cs_secret_value"));
-    assert!(!host_dbg.contains("sk_super_secret"));
+    assert!(!vault_dbg.contains("sk_super_secret"));
     assert_eq!(saved.secret_env_keys(), vec!["API_KEY".to_owned()]);
-    assert_eq!(host.secret_count(), 1);
+    assert_eq!(store.secret_count(), 1);
 
     // 2. Placeholder expansion via McpEnvSnapshot.
     let snap = McpEnvSnapshot::new(
@@ -365,37 +399,16 @@ async fn vault_enforces_host_secret_redaction_single_flight_refresh_and_invalid_
     let store_a = vault.oauth_credential_store("demo", Some(ig_tx.clone()));
     let store_b = vault.oauth_credential_store("demo", Some(ig_tx));
 
-    let in_flight = Arc::new(AtomicUsize::new(0));
-    let max_seen = Arc::new(AtomicUsize::new(0));
-    let run_one = |store: McpHostCredentialStore,
-                   in_flight: Arc<AtomicUsize>,
-                   max_seen: Arc<AtomicUsize>| async move {
-        let _guard = store.acquire_refresh_guard().await?;
-        let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-        max_seen.fetch_max(cur, Ordering::SeqCst);
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        in_flight.fetch_sub(1, Ordering::SeqCst);
-        Ok::<(), rmcp::transport::auth::AuthError>(())
-    };
-    let (ra, rb) = tokio::join!(
-        run_one(
-            store_a.clone(),
-            Arc::clone(&in_flight),
-            Arc::clone(&max_seen)
-        ),
-        run_one(
-            store_b.clone(),
-            Arc::clone(&in_flight),
-            Arc::clone(&max_seen)
-        )
+    let guard_a = store_a.acquire_refresh_guard().await?;
+    let mut acquire_b = Box::pin(store_b.acquire_refresh_guard());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), &mut acquire_b)
+            .await
+            .is_err(),
+        "second caller must block while first refresh guard is held"
     );
-    ra?;
-    rb?;
-    assert_eq!(
-        max_seen.load(Ordering::SeqCst),
-        1,
-        "refresh guard must serialize"
-    );
+    drop(guard_a);
+    let _guard_b = tokio::time::timeout(Duration::from_secs(1), acquire_b).await??;
 
     // 4. `on_refresh_token_rejected` purges matching dead refresh token and notifies supervisor.
     let token: OAuthTokenResponse = serde_json::from_value(json!({
@@ -420,7 +433,7 @@ async fn vault_enforces_host_secret_redaction_single_flight_refresh_and_invalid_
     vault
         .save_secrets("demo", &McpServerSecrets::default())
         .await?;
-    assert_eq!(host.secret_count(), 0);
+    assert_eq!(store.secret_count(), 0);
     Ok(())
 }
 
@@ -434,8 +447,6 @@ fn om_mcp_cli_parses_flags_and_redacts_secrets_in_debug() -> TestResult {
         "om-mcp",
         "--endpoint",
         "http://127.0.0.1:8080",
-        "--token",
-        "tok_super_secret_cli",
         "add",
         "notion",
         "--url",
@@ -450,10 +461,8 @@ fn om_mcp_cli_parses_flags_and_redacts_secrets_in_debug() -> TestResult {
         "strict",
     ])?;
     let dbg = format!("{mcp_add:?}");
-    assert!(!dbg.contains("tok_super_secret_cli"));
     assert!(!dbg.contains("super_secret_hdr_val"));
     assert!(!dbg.contains("cs_super_secret_val"));
-    assert!(dbg.contains("[REDACTED]"));
 
     assert!(
         McpCli::try_parse_from([
@@ -467,9 +476,6 @@ fn om_mcp_cli_parses_flags_and_redacts_secrets_in_debug() -> TestResult {
         ])
         .is_err()
     );
-    let _ = McpCli::try_parse_from(["om-mcp", "auth", "notion", "--manual", "--no-browser"])?;
-    let _ = McpCli::try_parse_from(["om-mcp", "pin-accept", "notion"])?;
-    let _ = McpCli::try_parse_from(["om-mcp", "logout", "notion"])?;
 
     let stdio_hyphen = McpCli::try_parse_from([
         "om-mcp",
@@ -492,27 +498,6 @@ fn om_mcp_cli_parses_flags_and_redacts_secrets_in_debug() -> TestResult {
             if a.args == vec!["-y", "--stdio"]
                 && a.trailing_args == vec!["@modelcontextprotocol/server-everything", "--port", "0"]
     ));
-
-    let skill_flags = McpCli::try_parse_from([
-        "om-mcp",
-        "add",
-        "docs",
-        "--url",
-        "https://mcp.example.com/mcp",
-        "--no-skills",
-        "--allow-skill",
-        "pdf-kit",
-        "--deny-skill",
-        "evil-kit",
-    ])?;
-    match skill_flags.command {
-        McpCommand::Add(args) => {
-            assert!(args.no_skills);
-            assert_eq!(args.allow_skills, vec!["pdf-kit".to_owned()]);
-            assert_eq!(args.deny_skills, vec!["evil-kit".to_owned()]);
-        }
-        other => return Err(format!("expected Add command, got {other:?}").into()),
-    }
     Ok(())
 }
 

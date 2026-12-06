@@ -2,13 +2,11 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Unit tests for [`WireCodec`], [`JsonCodec`], [`GzipJsonCodec`], and custom codec extensibility.
+//! Unit tests for [`CodecKind`] JSON and gzip wire framing and decompression-bomb limits.
 
 use bytes::Bytes;
-use gateway::codec::{
-    CodecKind, GzipJsonCodec, JsonCodec, WireCodec, WirePayload, decode_with, encode_with,
-};
-use gateway::error::{GatewayError, Result};
+use gateway::codec::{CodecKind, GzipJsonCodec, WireCodec, WirePayload};
+use gateway::error::GatewayError;
 use proto::Map;
 use proto::event::{Part, Priority};
 use proto::wire::DataClientFrame;
@@ -92,50 +90,5 @@ fn gzip_codec_rejects_decompression_bomb_before_oom() -> TestResult {
         return Err("corrupt gzip stream must error".into());
     };
     assert!(matches!(corrupt_err, GatewayError::Codec(_)));
-    Ok(())
-}
-
-/// Demonstrates plugging a future custom compression or encryption layer into `WireCodec`.
-struct XorEnvelopeCodec {
-    key: u8,
-}
-
-impl WireCodec for XorEnvelopeCodec {
-    fn subprotocol(&self) -> &'static str {
-        "o-machine.v1.xor-demo"
-    }
-
-    fn encode_bytes(&self, json_bytes: &[u8]) -> Result<WirePayload> {
-        let masked: Vec<u8> = json_bytes.iter().map(|b| b ^ self.key).collect();
-        Ok(WirePayload::Binary(Bytes::from(masked)))
-    }
-
-    fn decode_bytes(&self, payload: &WirePayload, max_decoded_bytes: usize) -> Result<Vec<u8>> {
-        let WirePayload::Binary(bytes) = payload else {
-            return Err(GatewayError::Codec("expected binary payload".to_owned()));
-        };
-        if bytes.len() > max_decoded_bytes {
-            return Err(GatewayError::FrameTooLarge {
-                max_bytes: max_decoded_bytes,
-            });
-        }
-        Ok(bytes.iter().map(|b| b ^ self.key).collect())
-    }
-}
-
-#[test]
-fn custom_wire_codec_plugs_into_shared_framing_helpers() -> TestResult {
-    let codec = XorEnvelopeCodec { key: 0x5A };
-    assert_eq!(codec.subprotocol(), "o-machine.v1.xor-demo");
-    assert_eq!(JsonCodec.subprotocol(), "o-machine.v1");
-
-    let frame = DataClientFrame::Sync {
-        since_id: 42,
-        limit: 100,
-    };
-    let wire = encode_with(&codec, &frame, 1024)?;
-    assert!(matches!(wire, WirePayload::Binary(_)));
-    let decoded: DataClientFrame = decode_with(&codec, &wire, 1024)?;
-    assert_eq!(decoded, frame);
     Ok(())
 }

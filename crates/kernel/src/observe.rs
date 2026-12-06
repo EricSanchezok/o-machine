@@ -52,20 +52,6 @@ impl ObserveBus {
         Self { fact_tx, stream_tx }
     }
 
-    /// Returns `true` when at least one active [`ObserveSubscription`] is listening on either channel.
-    #[inline]
-    #[must_use]
-    pub fn has_subscribers(&self) -> bool {
-        self.fact_tx.receiver_count() > 0 || self.stream_tx.receiver_count() > 0
-    }
-
-    /// Number of active subscriptions listening to durable fact topics.
-    #[inline]
-    #[must_use]
-    pub fn fact_subscriber_count(&self) -> usize {
-        self.fact_tx.receiver_count()
-    }
-
     /// Number of active subscriptions listening to ephemeral `Stream` frames.
     #[inline]
     #[must_use]

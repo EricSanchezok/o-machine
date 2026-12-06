@@ -248,11 +248,6 @@ pub fn env_status_snapshot_from(
     host_env_status_snapshot_from(ENV_SPECS, lookup)
 }
 
-/// Applies all config-level environment overrides (`OMACHINE_*` and `RUST_LOG`) from the live process.
-pub fn apply_process_env_overrides(cfg: &mut DaemonConfig) -> Result<()> {
-    apply_env_overrides_from(cfg, process_var)
-}
-
 /// Applies config-level environment overrides using an injectable `lookup` closure.
 ///
 /// For log filtering, `RUST_LOG` overrides `OMACHINE_LOG` so `config validate`, `config show`,
@@ -310,11 +305,6 @@ pub fn apply_env_overrides_from(
         cfg.oracle.discover_from_env = parse_env_bool(OMACHINE_DISCOVER_FROM_ENV, &raw_bool)?;
     }
     Ok(())
-}
-
-/// Expands a `"${ENV_VAR}"` placeholder against the live process environment.
-pub fn expand_env_placeholder(raw: &str) -> Result<String> {
-    expand_env_placeholder_with(raw, process_var)
 }
 
 /// Expands a `"${ENV_VAR}"` placeholder using an injectable `lookup` closure.
@@ -400,13 +390,9 @@ impl SecretEnvOverlay {
             ServerError::Config(format!("failed to read '{}': {err}", path.display()))
         })?;
         let label = path.display().to_string();
-        let parsed = parse_secrets_env_str(&raw, &label);
+        let parsed = Self::from_dotenv_str(&raw, &label);
         raw.zeroize();
-        let file_vars = parsed?;
-        Ok(Self {
-            file_vars,
-            staged_vars: BTreeMap::new(),
-        })
+        parsed
     }
 
     /// Parses an in-memory `.env` document into a [`SecretEnvOverlay`] (pure testable helper).

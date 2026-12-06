@@ -4,19 +4,18 @@
 
 //! Unit contract tests for `proto::skill`, `ObserveTopic::Skills`, and reserved `"skill"` namespaces.
 
-use proto::observe::{ObserveChannel, ObserveEvent, ObserveFilter, ObserveTopic};
+use proto::observe::{ObserveEvent, ObserveFilter, ObserveTopic};
 use proto::permissions::{
     RESERVED_CLI_COMMANDS, RESERVED_CONTROL_NAMESPACES, is_valid_control_namespace,
 };
 use proto::skill::{
-    IGNORED_SKILL_ENTRIES, MAX_REMOTE_SKILLS_PER_EXTENSION, MAX_SKILL_DESCRIPTION_CHARS,
-    MAX_SKILL_FILES, MAX_SKILL_TOTAL_BYTES, RemoteSkillSpec, ResolvedSkillMetadata,
-    SKILL_ENTRY_FILE, SkillFile, SkillFrontmatter, SkillListResponse, SkillPutFile,
-    SkillPutRequest, SkillRecord, infer_skill_name_from_path, is_valid_sha256_digest,
+    MAX_SKILL_DESCRIPTION_CHARS, MAX_SKILL_FILES, MAX_SKILL_TOTAL_BYTES, RemoteSkillSpec,
+    ResolvedSkillMetadata, SKILL_ENTRY_FILE, SkillFile, SkillFrontmatter, SkillListResponse,
+    SkillPutFile, SkillPutRequest, SkillRecord, infer_skill_name_from_path, is_valid_sha256_digest,
     is_valid_skill_file_path, is_valid_skill_name, parse_skill_frontmatter, resolve_skill_metadata,
 };
 use proto::wire::{ExtensionClientFrame, ExtensionRegistration};
-use proto::{BlobId, BotId, ExtensionId, SourceId, UpcallKind};
+use proto::{BlobId, BotId, SourceId, UpcallKind};
 use serde_json::json;
 
 use crate::TestResult;
@@ -211,9 +210,7 @@ fn observe_topic_skills_and_reserved_skill_namespace_contracts() -> TestResult {
     assert!(RESERVED_CONTROL_NAMESPACES.contains(&"skill"));
     assert!(RESERVED_CLI_COMMANDS.contains(&"skill"));
     assert!(!is_valid_control_namespace("skill"));
-    assert!(ExtensionId::new("skill").is_err());
 
-    assert_eq!(ObserveTopic::Skills.channel(), ObserveChannel::Fact);
     let ev = ObserveEvent::SkillsChanged {
         root_sha256: sample_digest('c'),
     };
@@ -294,7 +291,6 @@ fn parse_skill_frontmatter_handles_single_quoted_multiline_bom_and_edge_cases() 
 
 #[test]
 fn resolve_skill_metadata_and_path_inference_enforce_canonical_precedence() {
-    assert!(IGNORED_SKILL_ENTRIES.contains(&".git"));
     assert_eq!(
         infer_skill_name_from_path("drafts/PDF-Editor/"),
         Some("pdf-editor".to_owned())
@@ -335,15 +331,12 @@ fn resolve_skill_metadata_and_path_inference_enforce_canonical_precedence() {
     .err()
     .unwrap_or_default();
     assert!(err.contains("[a-z0-9-]"));
-    assert!(!err.contains("[a-z0-9._-]"));
 }
 
 #[test]
 fn upcall_kind_skill_and_remote_skill_wire_frames_round_trip() -> TestResult {
-    assert_eq!(UpcallKind::ALL.len(), 5);
     assert_eq!(UpcallKind::Skill.as_str(), "skill");
     assert_eq!(serde_json::to_string(&UpcallKind::Skill)?, "\"skill\"");
-    assert_eq!(MAX_REMOTE_SKILLS_PER_EXTENSION, 256);
 
     let spec = RemoteSkillSpec {
         name: "pdf-processing".to_owned(),

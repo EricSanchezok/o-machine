@@ -93,11 +93,10 @@ fn client_layout_validates_names_and_rejects_path_traversal() -> TestResult {
     let layout = ClientLayout::new(&tmp.0);
     layout.ensure_directories()?;
     assert!(layout.root_dir().is_dir());
-    assert!(layout.tokens_dir().is_dir());
-    assert_eq!(
-        layout.token_path("studio")?,
-        layout.tokens_dir().join("studio.token")
-    );
+    let studio_token = layout.token_path("studio")?;
+    let tokens_dir = studio_token.parent().ok_or("missing tokens dir")?;
+    assert!(tokens_dir.is_dir());
+    assert!(tokens_dir.ends_with("tokens"));
     assert!(layout.token_path("../escape").is_err());
 
     #[cfg(unix)]
@@ -108,7 +107,7 @@ fn client_layout_validates_names_and_rejects_path_traversal() -> TestResult {
             0o700
         );
         assert_eq!(
-            fs::metadata(layout.tokens_dir())?.permissions().mode() & 0o777,
+            fs::metadata(tokens_dir)?.permissions().mode() & 0o777,
             0o700
         );
     }

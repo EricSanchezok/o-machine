@@ -161,8 +161,7 @@ fn plane_access_display_defaults_and_create_pairing_request_round_trip() -> Test
     assert_eq!(open.planes, PlaneAccess::FULL);
     assert!(open.source_id.is_none());
 
-    // Legacy `capability` field and unknown fields are rejected strictly (pure single-track).
-    assert!(serde_json::from_value::<PlaneAccess>(json!({ "capability": true })).is_err());
+    // Unknown fields are rejected strictly (`#[serde(deny_unknown_fields)]`).
     assert!(serde_json::from_value::<PlaneAccess>(json!({ "unknown": true })).is_err());
     Ok(())
 }

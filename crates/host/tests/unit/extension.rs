@@ -13,8 +13,7 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use host::extension::{
     BundleLimits, extract_extension_bundle_tar_gz, extract_file_from_tar_gz,
-    install_executable_atomic, pack_extension_bundle_tar_gz, read_manifest_from_tar_gz,
-    read_manifest_with_sha256_from_tar_gz,
+    install_executable_atomic, pack_extension_bundle_tar_gz, read_manifest_with_sha256_from_tar_gz,
 };
 
 use crate::TestResult;
@@ -91,7 +90,6 @@ fn pack_read_and_extract_extension_bundle_round_trip() -> TestResult {
 
     let (inspected, inspected_sha) = read_manifest_with_sha256_from_tar_gz(&archive)?;
     assert_eq!(inspected, packed_manifest);
-    assert_eq!(read_manifest_from_tar_gz(&archive)?, packed_manifest);
     assert_eq!(inspected_sha.len(), 64);
 
     let cli_bytes = extract_file_from_tar_gz(&archive, "bin/om-demo", 1024 * 1024)?;

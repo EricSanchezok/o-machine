@@ -13,7 +13,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use host::extension::{
     BundleLimits, extract_extension_bundle_tar_gz, load_extension_manifest_from_dir,
-    pack_extension_bundle_tar_gz,
 };
 use host::fs::{ensure_secure_dir, write_bytes_atomic, write_json_atomic};
 use proto::permissions::is_valid_extension_id;
@@ -296,12 +295,6 @@ impl ExtensionDiskRegistry {
             staging_dir,
             committed: false,
         })
-    }
-
-    /// Phase 1 helper for local bundle directories: packs and stages through the exact same `.tar.gz` path.
-    pub(crate) fn stage_from_dir(&self, src_dir: &Path, replace: bool) -> Result<StagedBundle> {
-        let (_manifest, archive) = pack_extension_bundle_tar_gz(src_dir)?;
-        self.stage_from_tar_gz(&archive, None, replace)
     }
 
     /// Phase 2 (called strictly AFTER stopping any previous extension process): swaps `staged`

@@ -120,17 +120,6 @@ impl HookRegistry {
         self.insert(HookOwner::Local(owner), meta, hook)
     }
 
-    /// Registers a cross-process remote hook scoped to `(source_id, epoch)`.
-    pub fn register_remote(
-        &self,
-        source_id: SourceId,
-        epoch: u64,
-        meta: HookMeta,
-        hook: Arc<dyn Hook>,
-    ) -> Result<()> {
-        self.insert(HookOwner::Remote { source_id, epoch }, meta, hook)
-    }
-
     /// Unregisters a single local hook by `(owner_id, hook_id)`, returning `true` when removed.
     pub fn unregister(&self, owner_id: &str, hook_id: &str) -> bool {
         let mut state = self
@@ -148,25 +137,8 @@ impl HookRegistry {
         removed
     }
 
-    /// Unregisters every local hook belonging to `owner_id`, returning the count removed.
-    pub fn unregister_owner(&self, owner_id: &str) -> usize {
-        let mut state = self
-            .state
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let before = state.entries.len();
-        state
-            .entries
-            .retain(|e| !matches!(&e.owner, HookOwner::Local(o) if o == owner_id));
-        let removed = before.saturating_sub(state.entries.len());
-        if removed > 0 {
-            state.rebuild_snapshots();
-        }
-        removed
-    }
-
     /// Atomically removes every remote hook bound to `(source_id, epoch)` on disconnect.
-    pub fn unregister_remote_epoch(&self, source_id: &SourceId, epoch: u64) -> usize {
+    pub(crate) fn unregister_remote_epoch(&self, source_id: &SourceId, epoch: u64) -> usize {
         let mut state = self
             .state
             .write()

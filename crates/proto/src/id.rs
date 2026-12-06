@@ -60,12 +60,6 @@ macro_rules! define_id {
             pub fn as_str(&self) -> &str {
                 &self.0
             }
-
-            /// Returns `true` when two identifiers share the exact same heap allocation.
-            #[inline]
-            pub fn ptr_eq(&self, other: &Self) -> bool {
-                Arc::ptr_eq(&self.0, &other.0)
-            }
         }
 
         impl fmt::Debug for $name {
@@ -278,12 +272,6 @@ impl MachineId {
     #[inline]
     pub fn as_str(&self) -> &str {
         &self.0
-    }
-
-    /// Returns `true` when two identifiers share the exact same heap allocation.
-    #[inline]
-    pub fn ptr_eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 

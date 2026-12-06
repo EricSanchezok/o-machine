@@ -201,13 +201,6 @@ impl ServerDaemon {
         &self.layout
     }
 
-    /// Returns the bound local TCP socket address.
-    #[inline]
-    #[must_use]
-    pub const fn local_addr(&self) -> SocketAddr {
-        self.addr
-    }
-
     /// Returns the canonical HTTP base URL for this bound socket (`http://<addr>`).
     #[must_use]
     pub fn local_http_url(&self) -> String {
@@ -233,13 +226,6 @@ impl ServerDaemon {
     #[must_use]
     pub fn kernel(&self) -> &Arc<Kernel> {
         &self.kernel
-    }
-
-    /// Returns the running [`ExtensionHost`] handle supervising local out-of-process extensions.
-    #[inline]
-    #[must_use]
-    pub fn extensions(&self) -> &Arc<ExtensionHost> {
-        &self.extensions
     }
 
     /// Returns the open peer startup pairing ticket if one was minted during startup.

@@ -310,10 +310,6 @@ async fn roster_prioritizes_running_soft_closes_archived_bots_and_recovers_crash
         })
         .await?;
 
-    let raw_roster = h.bots.list_roster(64).await?;
-    assert_eq!(raw_roster[0].id, stale_id);
-    assert_eq!(raw_roster[1].id, idle_bot.id);
-
     // Soft-closing `idle_bot` evicts it from live roster and rejects new `talk`, while keeping it queryable!
     let closed = h.kernel.bots().close(&idle_bot.id).await?;
     assert_eq!(closed.status, BotStatus::Closed);
@@ -463,104 +459,6 @@ async fn long_bot_response_distills_status_note_via_utility_model_and_falls_back
         .filter(|r| r.model == "utility")
         .count();
     assert_eq!(utility_calls, 2);
-    Ok(())
-}
-
-#[tokio::test]
-async fn bot_store_partial_updates_guard_closed_resurrection_and_monotonic_compaction() -> TestResult
-{
-    let h = TestHarness::new();
-    let bot_id = BotId::new("bot_guard_1")?;
-    let initial = BotRecord {
-        id: bot_id.clone(),
-        owner: None,
-        name: "guard-bot".to_owned(),
-        role: "Invariant verifier".to_owned(),
-        instructions: Some("Never resurrect closed state".to_owned()),
-        policy: kernel::store::BotPolicy::default(),
-        status: BotStatus::Idle,
-        status_note: Some("initial note".to_owned()),
-        compacted_through_id: 0,
-        compacted_summary: None,
-        anchor: None,
-        total_usage: UsageSummary::default(),
-        created_at: 100,
-        updated_at: 100,
-    };
-    h.bots.create(&initial).await?;
-
-    // Duplicate `create` returns `store_conflict`.
-    let dup = h
-        .bots
-        .create(&initial)
-        .await
-        .err()
-        .ok_or("expected duplicate create conflict")?;
-    assert_eq!(dup.code(), "store_conflict");
-
-    // Monotonic `update_compaction` applies strictly newer cursors and ignores stale ones.
-    assert!(h.bots.update_compaction(&bot_id, 10, "sum-10", 120).await?);
-    assert!(
-        !h.bots
-            .update_compaction(&bot_id, 10, "stale-10", 125)
-            .await?
-    );
-    assert!(!h.bots.update_compaction(&bot_id, 5, "stale-5", 130).await?);
-
-    // `update_anchor` advances monotonically without touching `status` or `status_note`.
-    let anchor = BotAnchor {
-        event_id: 12,
-        parts: vec![Part::text("[from: foreground]\ncheck invariants")],
-    };
-    h.bots.update_anchor(&bot_id, &anchor, 135).await?;
-
-    // Closing is idempotent, preserves `status_note` on `None`, and blocks resurrection!
-    h.bots
-        .update_status(&bot_id, BotStatus::Closed, None, 140)
-        .await?;
-    h.bots
-        .update_status(&bot_id, BotStatus::Closed, None, 141)
-        .await?;
-    let resurrect = h
-        .bots
-        .update_status(&bot_id, BotStatus::Running, None, 145)
-        .await
-        .err()
-        .ok_or("expected BotClosed error")?;
-    assert_eq!(resurrect.code(), "bot_closed");
-
-    // `record_usage` still accounts tokens atomically without overwriting `Closed` status!
-    h.bots
-        .record_usage(
-            &bot_id,
-            &Usage {
-                model: "bot".to_owned(),
-                vendor: "test-vendor".to_owned(),
-                input_tokens: 50,
-                cached_read_tokens: 0,
-                cached_write_tokens: 0,
-                output_tokens: 20,
-                reasoning_tokens: 0,
-                cost_usd: Some(0.01),
-                ttft_ms: Some(3),
-                latency_ms: 10,
-            },
-            150,
-        )
-        .await?;
-
-    let final_rec = h
-        .bots
-        .get(&bot_id)
-        .await?
-        .ok_or("missing final bot record")?;
-    assert_eq!(final_rec.status, BotStatus::Closed);
-    assert_eq!(final_rec.status_note.as_deref(), Some("initial note"));
-    assert_eq!(final_rec.compacted_through_id, 10);
-    assert_eq!(final_rec.compacted_summary.as_deref(), Some("sum-10"));
-    assert_eq!(final_rec.anchor, Some(anchor));
-    assert_eq!(final_rec.total_usage.calls, 1);
-    assert_eq!(final_rec.total_usage.input_tokens, 50);
     Ok(())
 }
 

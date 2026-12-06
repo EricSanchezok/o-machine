@@ -262,13 +262,7 @@ pub struct McpAuthArgs {
     pub scopes: Vec<String>,
 }
 
-/// Parses process arguments and runs `om-mcp`.
-pub async fn run() -> Result<()> {
-    let cli = McpCli::parse();
-    dispatch(cli).await
-}
-
-/// Executes a parsed [`McpCli`] command tree (shared by [`run`] and tests).
+/// Executes a parsed [`McpCli`] command tree.
 pub async fn dispatch(cli: McpCli) -> Result<()> {
     let json_out = cli.target.is_json(is_json_env_set());
     let client = cli

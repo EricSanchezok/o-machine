@@ -2,23 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Unit tests for `sdk` (`client`, `ext-daemon`, and `ext-cli` feature-gated surfaces).
-
-#[cfg(feature = "client")]
-#[test]
-fn client_surface_normalizes_endpoints_and_builds_config() {
-    use sdk::{ClientConfig, OMachineClient, normalize_endpoint_url};
-
-    assert_eq!(
-        normalize_endpoint_url("http://127.0.0.1:8080/")
-            .ok()
-            .as_deref(),
-        Some("http://127.0.0.1:8080")
-    );
-    let client = OMachineClient::new(ClientConfig::new("http://127.0.0.1:8080", "tok"))
-        .unwrap_or_else(|err| panic!("expected valid OMachineClient: {err}"));
-    assert_eq!(client.endpoints(), vec!["http://127.0.0.1:8080".to_owned()]);
-}
+//! Unit tests for `sdk` (`ext-daemon` and `ext-cli` feature-gated surfaces).
 
 #[cfg(feature = "ext-daemon")]
 #[test]
@@ -26,9 +10,8 @@ fn load_daemon_env_validates_id_source_binding_and_redacts_debug()
 -> Result<(), Box<dyn std::error::Error>> {
     use std::collections::HashMap;
 
-    use sdk::daemon::{DAEMON_ENV_SPECS, load_daemon_env_from};
+    use sdk::daemon::load_daemon_env_from;
 
-    assert!(DAEMON_ENV_SPECS.iter().any(|s| s.name == "RUST_LOG"));
     let mut vars = HashMap::from([
         ("OMACHINE_EXT_ENDPOINT", "http://127.0.0.1:8080"),
         ("OMACHINE_EXT_TOKEN", "ephemeral-secret-xyz"),
@@ -59,9 +42,8 @@ fn load_daemon_env_validates_id_source_binding_and_redacts_debug()
 #[cfg(feature = "ext-cli")]
 #[test]
 fn cli_target_redacts_token_and_builds_client() {
-    use sdk::cli::{CLI_ENV_SPECS, ExtensionCliTarget};
+    use sdk::cli::ExtensionCliTarget;
 
-    assert!(CLI_ENV_SPECS.iter().any(|s| s.name == "OMACHINE_ENDPOINT"));
     let target = ExtensionCliTarget {
         endpoints: vec![
             "http://127.0.0.1:8080".to_owned(),

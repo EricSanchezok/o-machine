@@ -20,7 +20,7 @@ use oracle::{
 use tracing_subscriber::EnvFilter;
 
 use crate::config::schema::{CONFIG_SCHEMA_VERSION, DaemonConfig, StorageSection};
-use crate::env::{expand_env_placeholder_with, process_var};
+use crate::env::expand_env_placeholder_with;
 use crate::error::{Result, ServerError};
 
 impl DaemonConfig {
@@ -264,11 +264,6 @@ impl DaemonConfig {
             extension_inference: self.kernel.extension_inference.clone(),
             ..KernelConfig::default()
         }
-    }
-
-    /// Builds [`OracleConfig`] against the live process environment.
-    pub fn to_oracle_config(&self, catalog: &ModelCatalog) -> Result<OracleConfig> {
-        self.to_oracle_config_with_env(catalog, process_var)
     }
 
     /// Builds [`OracleConfig`] using an injectable environment lookup closure (pure and testable).

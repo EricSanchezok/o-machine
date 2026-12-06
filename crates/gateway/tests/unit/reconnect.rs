@@ -8,32 +8,39 @@ use std::time::Duration;
 
 use gateway::{ClientConfig, ReconnectPolicy};
 
-use crate::TestResult;
-
 #[test]
-fn reconnect_policy_respects_exponential_ceiling_and_max_attempts() -> TestResult {
+fn reconnect_policy_respects_exponential_ceiling_and_max_attempts() {
     let policy = ReconnectPolicy {
         initial_delay: Duration::from_millis(100),
         max_delay: Duration::from_millis(1_000),
         max_attempts: Some(5),
     };
 
-    for attempt in 0..5 {
-        let cap_ms = 100_u64.saturating_mul(1_u64 << attempt).min(1_000);
-        for _ in 0..32 {
-            let Some(delay) = policy.next_delay(attempt) else {
-                return Err("attempt below max_attempts must return Some".into());
-            };
-            assert!(
-                delay <= Duration::from_millis(cap_ms),
-                "jittered delay {delay:?} exceeded ceiling {cap_ms}ms on attempt {attempt}"
-            );
-        }
+    for (attempt, expected_cap_ms) in [100_u64, 200, 400, 800, 1_000].into_iter().enumerate() {
+        let attempt = u32::try_from(attempt).unwrap_or(u32::MAX);
+        assert_eq!(policy.compute_delay(attempt, 0.0), Some(Duration::ZERO));
+        assert_eq!(
+            policy.compute_delay(attempt, 0.5),
+            Some(Duration::from_millis(expected_cap_ms / 2))
+        );
+        assert_eq!(
+            policy.compute_delay(attempt, 1.0),
+            Some(Duration::from_millis(expected_cap_ms))
+        );
+        // Out-of-range and NaN jitter inputs clamp safely into [0, ceiling].
+        assert_eq!(policy.compute_delay(attempt, -0.5), Some(Duration::ZERO));
+        assert_eq!(
+            policy.compute_delay(attempt, 2.0),
+            Some(Duration::from_millis(expected_cap_ms))
+        );
+        assert_eq!(
+            policy.compute_delay(attempt, f64::NAN),
+            Some(Duration::from_millis(expected_cap_ms))
+        );
     }
 
     assert_eq!(policy.next_delay(5), None);
     assert_eq!(policy.next_delay(100), None);
-    Ok(())
 }
 
 #[test]

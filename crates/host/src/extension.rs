@@ -121,14 +121,6 @@ mod bundle_io {
         Ok((manifest, bytes))
     }
 
-    /// Reads and validates `extension.toml` directly from a `.tar.gz` bundle archive without
-    /// writing to disk, scanning the entire archive to reject duplicate paths, symlinks, and
-    /// excessive entry counts (prevents duplicate-manifest TOCTOU audit bypass).
-    pub fn read_manifest_from_tar_gz(archive_bytes: &[u8]) -> Result<ExtensionManifest> {
-        let (manifest, _) = read_manifest_with_sha256_from_tar_gz(archive_bytes)?;
-        Ok(manifest)
-    }
-
     /// Reads, validates, and hashes `extension.toml` directly from a `.tar.gz` bundle archive,
     /// scanning the full archive to reject duplicate normalized paths and unsafe entries.
     pub fn read_manifest_with_sha256_from_tar_gz(
@@ -427,8 +419,8 @@ mod bundle_io {
 pub use bundle_io::{
     BundleLimits, MAX_MANIFEST_BYTES, extract_extension_bundle_tar_gz, extract_file_from_tar_gz,
     load_extension_manifest_from_dir, load_extension_manifest_with_sha256_from_dir,
-    pack_extension_bundle_tar_gz, parse_extension_manifest, read_manifest_from_tar_gz,
-    read_manifest_with_sha256_from_tar_gz, sha256_hex,
+    pack_extension_bundle_tar_gz, parse_extension_manifest, read_manifest_with_sha256_from_tar_gz,
+    sha256_hex,
 };
 
 /// Shared environment variable prefix reserved for O-Machine runtime controls (`"OMACHINE_"`).

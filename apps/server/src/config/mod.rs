@@ -19,7 +19,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::config::schema::redacted_secret_label;
-use crate::env::{apply_env_overrides_from, apply_process_env_overrides};
+use crate::env::{apply_env_overrides_from, process_var};
 use crate::error::{Result, ServerError};
 use host::fs::write_bytes_atomic;
 
@@ -68,10 +68,11 @@ impl DaemonConfig {
         let raw = fs::read_to_string(path).map_err(|err| {
             ServerError::Config(format!("failed to read '{}': {err}", path.display()))
         })?;
-        let prepared = crate::migrate::config::prepare_config_toml(&raw)?;
-        let effective = prepared.upgraded_toml.as_deref().unwrap_or(&raw);
-        toml::from_str(effective).map_err(|err| {
-            ServerError::Config(format!("invalid TOML in '{}': {err}", path.display()))
+        Self::parse_toml(&raw).map_err(|err| match err {
+            ServerError::Config(msg) => {
+                ServerError::Config(format!("invalid TOML in '{}': {msg}", path.display()))
+            }
+            other => other,
         })
     }
 
@@ -90,14 +91,11 @@ impl DaemonConfig {
         default_path: &Path,
         cli: &CliConfigOverrides,
     ) -> Result<Self> {
-        let mut cfg = match explicit_path {
+        let cfg = match explicit_path {
             Some(path) => Self::load_from_file(path)?,
             None => Self::load_or_default(default_path)?,
         };
-        apply_process_env_overrides(&mut cfg)?;
-        cfg.apply_cli_overrides(cli);
-        cfg.validate()?;
-        Ok(cfg)
+        Self::resolve_with_env(cfg, process_var, cli)
     }
 
     /// Deterministic testable variant of [`DaemonConfig::load_resolved`] accepting an env lookup closure.

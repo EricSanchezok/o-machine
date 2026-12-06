@@ -151,13 +151,6 @@ impl WorkspaceManager {
         &self.sandbox
     }
 
-    /// Returns the active [`SkillSyncer`] handle when cloud skill syncing is enabled.
-    #[inline]
-    #[must_use]
-    pub const fn skill_sync(&self) -> Option<&Arc<SkillSyncer>> {
-        self.skill_sync.as_ref()
-    }
-
     /// Builds the [`CapabilityGroup`] definitions registered on `WS /v1/extension`.
     #[must_use]
     pub fn capability_groups(&self) -> Vec<CapabilityGroup> {

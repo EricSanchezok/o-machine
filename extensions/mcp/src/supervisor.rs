@@ -39,7 +39,7 @@ use crate::contract::{
     McpPinStatus, McpServerDetail, McpServerSpec, McpServerState, McpServerSummary,
     McpSkillMountStatus, McpSkillSummary, McpToolSummary, McpTransportSpec, Result,
 };
-use crate::host_port::McpHostPort;
+use crate::host_port::GatewayMcpHostPort;
 use crate::oauth::{build_auth_manager, restore_stored_oauth_credentials};
 use crate::schema::{
     ToolManifestEntry, compute_group_snapshot_sha256, compute_manifest_sha256,
@@ -95,7 +95,7 @@ impl MountedGroupRegistry {
         &self,
         server_name: String,
         mounted: MountedMcpGroup,
-        host: &dyn McpHostPort,
+        host: &GatewayMcpHostPort,
     ) -> Result<()> {
         let _sync_guard = self.sync_lock.lock().await;
         let snapshot = {
@@ -109,7 +109,7 @@ impl MountedGroupRegistry {
         host.sync_capability_groups(snapshot).await
     }
 
-    pub(crate) async fn remove(&self, server_name: &str, host: &dyn McpHostPort) -> Result<()> {
+    pub(crate) async fn remove(&self, server_name: &str, host: &GatewayMcpHostPort) -> Result<()> {
         let _sync_guard = self.sync_lock.lock().await;
         let snapshot = {
             let mut map = self
@@ -124,7 +124,7 @@ impl MountedGroupRegistry {
         host.sync_capability_groups(snapshot).await
     }
 
-    pub(crate) async fn clear_all(&self, host: &dyn McpHostPort) {
+    pub(crate) async fn clear_all(&self, host: &GatewayMcpHostPort) {
         let _sync_guard = self.sync_lock.lock().await;
         {
             let mut map = self
@@ -175,7 +175,7 @@ impl MountedSkillRegistry {
         &self,
         server_name: String,
         skills: Vec<RemoteSkillSpec>,
-        host: &dyn McpHostPort,
+        host: &GatewayMcpHostPort,
     ) -> Result<()> {
         let _sync_guard = self.sync_lock.lock().await;
         let merged = {
@@ -195,7 +195,7 @@ impl MountedSkillRegistry {
         host.sync_skills(merged).await
     }
 
-    pub(crate) async fn remove(&self, server_name: &str, host: &dyn McpHostPort) -> Result<()> {
+    pub(crate) async fn remove(&self, server_name: &str, host: &GatewayMcpHostPort) -> Result<()> {
         let _sync_guard = self.sync_lock.lock().await;
         let merged = {
             let mut map = self
@@ -210,7 +210,7 @@ impl MountedSkillRegistry {
         host.sync_skills(merged).await
     }
 
-    pub(crate) async fn clear_all(&self, host: &dyn McpHostPort) {
+    pub(crate) async fn clear_all(&self, host: &GatewayMcpHostPort) {
         let _sync_guard = self.sync_lock.lock().await;
         {
             let mut map = self
@@ -398,7 +398,7 @@ pub(crate) struct ServerHandle {
 }
 
 pub(crate) struct SupervisorDeps {
-    pub(crate) host: Arc<dyn McpHostPort>,
+    pub(crate) host: Arc<GatewayMcpHostPort>,
     pub(crate) mounted: Arc<MountedGroupRegistry>,
     pub(crate) mounted_skills: Arc<MountedSkillRegistry>,
     pub(crate) vault: Arc<McpSecretVault>,

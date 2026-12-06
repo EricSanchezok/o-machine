@@ -463,11 +463,29 @@ async fn c6_extension_client_preserves_fifo_observe_order_and_isolates_handler_p
 struct DualChannelHandler {
     observed_facts: Arc<Mutex<Vec<ObserveEvent>>>,
     lagged_channels: Arc<Mutex<Vec<(ObserveChannel, u64)>>>,
+    stream_entered: Arc<tokio::sync::Notify>,
+    stream_released: Arc<std::sync::atomic::AtomicBool>,
+    release_stream: Arc<tokio::sync::Notify>,
 }
 
 #[async_trait]
 impl ExtensionHandler for DualChannelHandler {
     async fn on_observe(&self, event: ObserveEvent) {
+        if event.topic().channel() == ObserveChannel::Stream {
+            if !self
+                .stream_released
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                self.stream_entered.notify_waiters();
+                while !self
+                    .stream_released
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    self.release_stream.notified().await;
+                }
+            }
+            return;
+        }
         if event.topic().channel() == ObserveChannel::Fact
             && let Ok(mut guard) = self.observed_facts.lock()
         {
@@ -507,9 +525,15 @@ async fn extension_client_exits_cleanly_on_shutdown_frame_and_isolates_dual_chan
     );
     let observed_facts = Arc::new(Mutex::new(Vec::new()));
     let lagged_channels = Arc::new(Mutex::new(Vec::new()));
+    let stream_entered = Arc::new(tokio::sync::Notify::new());
+    let stream_released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let release_stream = Arc::new(tokio::sync::Notify::new());
     let handler = Arc::new(DualChannelHandler {
         observed_facts: Arc::clone(&observed_facts),
         lagged_channels: Arc::clone(&lagged_channels),
+        stream_entered: Arc::clone(&stream_entered),
+        stream_released: Arc::clone(&stream_released),
+        release_stream: Arc::clone(&release_stream),
     });
 
     let shutdown = CancelToken::new();
@@ -527,8 +551,17 @@ async fn extension_client_exits_cleanly_on_shutdown_frame_and_isolates_dual_chan
     })
     .await?;
 
-    publish_facts_and_stream_burst(&rig);
-    wait_for_condition("2 facts received", || async {
+    // Saturate the 16-slot Stream channel while the sequential worker is paused on the first
+    // Stream frame, THEN publish 2 durable Facts and release the worker: a single shared FIFO
+    // queue would have dropped the trailing Facts behind the 1,000-frame Stream burst.
+    let stream_blocked = stream_entered.notified();
+    publish_stream_burst_then_facts(&rig, stream_blocked).await?;
+    // Allow WS transport a brief moment to enqueue the burst before releasing the worker.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    stream_released.store(true, std::sync::atomic::Ordering::Release);
+    release_stream.notify_waiters();
+
+    wait_for_condition("2 facts received after saturated stream burst", || async {
         Ok(observed_facts.lock().is_ok_and(|g| g.len() >= 2))
     })
     .await?;
@@ -559,17 +592,21 @@ async fn extension_client_exits_cleanly_on_shutdown_frame_and_isolates_dual_chan
     Ok(())
 }
 
-fn publish_facts_and_stream_burst(rig: &SdkTestRig) {
-    for turn_id in 1..=2_u64 {
-        rig.kernel
-            .observe()
-            .publish_fact_with(|| ObserveEvent::TurnFinished {
-                actor: Actor::Foreground,
-                turn_id,
-                aborted: false,
-                final_event_id: Some(turn_id),
-            });
-    }
+async fn publish_stream_burst_then_facts(
+    rig: &SdkTestRig,
+    stream_blocked: impl std::future::Future<Output = ()>,
+) -> TestResult {
+    // Emit one Stream frame first to pin the Stream worker at `release_stream`, then flood 1,000 more.
+    rig.kernel
+        .observe()
+        .publish_stream_with(|| ObserveEvent::Stream {
+            actor: Actor::Foreground,
+            turn_id: 1,
+            frame: StreamFrame::Text {
+                text: "blocker".to_owned(),
+            },
+        });
+    timeout_op("stream worker blocked", stream_blocked).await?;
     for i in 0..1_000_u64 {
         rig.kernel
             .observe()
@@ -581,6 +618,17 @@ fn publish_facts_and_stream_burst(rig: &SdkTestRig) {
                 },
             });
     }
+    for turn_id in 1..=2_u64 {
+        rig.kernel
+            .observe()
+            .publish_fact_with(|| ObserveEvent::TurnFinished {
+                actor: Actor::Foreground,
+                turn_id,
+                aborted: false,
+                final_event_id: Some(turn_id),
+            });
+    }
+    Ok(())
 }
 
 async fn wait_for_condition<F, Fut>(label: &str, mut check: F) -> TestResult

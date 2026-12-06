@@ -153,13 +153,6 @@ impl SkillSyncer {
         Ok(syncer)
     }
 
-    /// Returns the canonical directory path exposed as `$OMACHINE_SKILLS_DIR`.
-    #[inline]
-    #[must_use]
-    pub fn skills_dir(&self) -> &Path {
-        &self.skills_dir
-    }
-
     /// Returns the latest [`SkillSyncSnapshot`].
     #[must_use]
     pub fn snapshot(&self) -> SkillSyncSnapshot {

@@ -372,23 +372,6 @@ impl ExtensionPermissions {
         }
     }
 
-    /// Creates a full-Upcall, full-Syscall permission boundary for `extension_id` (primarily for tests).
-    #[must_use]
-    pub fn full_for(
-        extension_id: ExtensionId,
-        hook_points: impl IntoIterator<Item = HookPoint>,
-        control_namespaces: impl IntoIterator<Item = String>,
-    ) -> Self {
-        Self {
-            extension_id,
-            upcalls: UpcallKind::ALL.into_iter().collect(),
-            syscalls: SyscallScope::ALL.into_iter().collect(),
-            hook_points: hook_points.into_iter().collect(),
-            control_namespaces: control_namespaces.into_iter().collect(),
-            inference_models: BTreeSet::new(),
-        }
-    }
-
     /// Canonical key/slot prefix enforced for this extension (`"ext:<extension_id>:"`).
     #[must_use]
     pub fn key_prefix(&self) -> String {

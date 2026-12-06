@@ -475,18 +475,6 @@ impl SkillRegistry {
         })
     }
 
-    /// Checks whether `source_id` owns any mounted remote skill.
-    #[must_use]
-    pub fn count_by_source(&self, source_id: &SourceId) -> usize {
-        self.cache
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .by_name
-            .values()
-            .filter(|rec| rec.source.as_ref() == Some(source_id))
-            .count()
-    }
-
     /// Validates a batch of [`RemoteSkillSpec`] entries off-lock (names, descriptions, duplicate
     /// batch names, file manifests, `BlobStore::head` existence, and size bounds) prior to
     /// [`Self::replace_remote_skills`].

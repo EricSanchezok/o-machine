@@ -37,9 +37,13 @@ jobs:
           components: rustfmt, clippy
       - name: Rust build cache
         uses: Swatinem/rust-cache@v2
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run Clippy lints
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: Run workspace tests
-        run: cargo test --workspace --all-features
+        run: cargo nextest run --workspace --all-features --no-fail-fast
+      - name: Run workspace doctests
+        run: cargo test --doc --workspace --all-features

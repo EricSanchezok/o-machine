@@ -61,6 +61,7 @@ impl ScriptedStep {
 #[derive(Default)]
 pub(crate) struct ScriptedOracle {
     steps: Mutex<VecDeque<ScriptedStep>>,
+    pub(crate) cancelled: Notify,
 }
 
 impl ScriptedOracle {
@@ -118,6 +119,13 @@ impl Oracle for ScriptedOracle {
                 })
             }
             ScriptedStep::WaitUntilCancelled { started } => {
+                struct CancelDropGuard<'a>(&'a Notify);
+                impl Drop for CancelDropGuard<'_> {
+                    fn drop(&mut self) {
+                        self.0.notify_one();
+                    }
+                }
+                let _guard = CancelDropGuard(&self.cancelled);
                 on_delta(InferDelta::Text("thinking..."));
                 started.notify_waiters();
                 cancel.cancelled().await;

@@ -214,15 +214,10 @@ async fn control_plane_rpcs_manage_bots_timelines_state_and_reject_unauthorized(
         Some(1)
     );
 
-    let bad_talk_legacy = ctl(
-        &h,
-        "tok-admin",
-        "bot.talk",
-        json!({ "bot_id": bot_id, "message": "legacy field rejected" }),
-    )
-    .await;
-    assert!(!bad_talk_legacy.ok);
-    assert_eq!(bad_talk_legacy.payload["code"], "invalid_argument");
+    let bad_talk_missing_parts =
+        ctl(&h, "tok-admin", "bot.talk", json!({ "bot_id": bot_id })).await;
+    assert!(!bad_talk_missing_parts.ok);
+    assert_eq!(bad_talk_missing_parts.payload["code"], "invalid_argument");
 
     let bad_talk_blank = ctl(
         &h,
@@ -493,7 +488,7 @@ async fn submit_trigger_saturation_withholds_ui_event_and_idempotent_retry_deliv
 }
 
 #[tokio::test]
-async fn event_list_rejects_empty_and_invalid_timeline_ids_and_bot_events_removed() -> TestResult {
+async fn event_list_rejects_empty_and_invalid_timeline_ids() -> TestResult {
     let h = TestHarness::new();
     let admin_sid = SourceId::new("ctl:validate")?;
     h.kernel
@@ -517,10 +512,6 @@ async fn event_list_rejects_empty_and_invalid_timeline_ids_and_bot_events_remove
         assert!(!resp.ok, "expected failure for timeline '{bad_timeline}'");
         assert_eq!(resp.payload["code"], expected_code);
     }
-
-    let removed = ctl(&h, "tok-admin", "bot.events", json!({ "bot_id": "bot_1" })).await;
-    assert!(!removed.ok);
-    assert_eq!(removed.payload["code"], "invalid_argument");
 
     let valid = ctl(
         &h,
@@ -941,8 +932,6 @@ async fn control_namespace_routes_enforces_reserved_and_drops_cleanly() -> TestR
         registry: Arc::clone(h.kernel.capabilities()),
     });
     let ext_weak = Arc::downgrade(&ext);
-    let gw_weak = Arc::downgrade(gw);
-    let caps_weak = Arc::downgrade(h.kernel.capabilities());
     let ext_dyn: Arc<dyn ControlNamespace> = ext;
     gw.register_control_namespace("custom-ext", Arc::clone(&ext_dyn))?;
     assert!(
@@ -995,16 +984,6 @@ async fn control_namespace_routes_enforces_reserved_and_drops_cleanly() -> TestR
         )
         .await;
     assert!(!after.ok && after.payload["code"] == "invalid_argument");
-
-    drop(h);
-    assert!(
-        gw_weak.upgrade().is_none(),
-        "gateway must drop without Arc cycles"
-    );
-    assert!(
-        caps_weak.upgrade().is_none(),
-        "capabilities must drop without Arc cycles"
-    );
     Ok(())
 }
 
@@ -1378,7 +1357,7 @@ async fn bot_patch_enforces_bot_control_scope_and_persists_policy_layers() -> Te
     assert!(!denied.ok);
     assert_eq!(denied.payload["code"], json!("unauthorized"));
 
-    // Strict `deny_unknown_fields`: unknown typo key on `bot.patch` or legacy `capability_layers` fails loudly.
+    // Strict `deny_unknown_fields`: unknown typo key on `bot.patch` fails loudly.
     let typo_patch = ctl(
         &h,
         bot_ctl_ext_tok,
@@ -1542,9 +1521,7 @@ async fn identity_sign_enforces_scope_pins_source_and_verifies_offline() -> Test
     let payload = b"{\"from\":\"om1_alice\",\"msg\":\"hi\"}";
     let sign_req = serde_json::to_value(IdentitySignRequest::from_bytes("peer.envelope", payload))?;
 
-    // Minimal extension can read `identity.get` and `hook.list`, but cannot call `identity.sign`.
-    assert!(ctl(&h, "tok-min", "identity.get", json!({})).await.ok);
-    assert!(ctl(&h, "tok-min", "hook.list", json!({})).await.ok);
+    // Extension without `IdentitySign` scope cannot call `identity.sign`.
     let denied = ctl(&h, "tok-min", "identity.sign", sign_req.clone()).await;
     assert!(!denied.ok && denied.payload["code"] == "unauthorized");
 

@@ -34,7 +34,7 @@ use sdk::{CancelToken, ExtensionCallContext, ExtensionHandlerError};
 use tokio::sync::mpsc;
 use tracing::debug;
 
-use crate::host_port::McpHostPort;
+use crate::host_port::GatewayMcpHostPort;
 
 /// Maximum decoded binary payload size accepted from a single MCP multimodal content block (`25 MiB`).
 pub(crate) const MAX_MCP_BINARY_PART_BYTES: usize = 25 * 1024 * 1024;
@@ -270,7 +270,7 @@ impl McpToolRuntime {
         &self,
         args: Value,
         ctx: &ExtensionCallContext,
-        host: &dyn McpHostPort,
+        host: &GatewayMcpHostPort,
     ) -> std::result::Result<Vec<Part>, ExtensionHandlerError> {
         let Some(peer) = self.live_slot.get() else {
             return Err(ExtensionHandlerError::internal(format!(
@@ -400,7 +400,7 @@ async fn convert_server_result(
     server_name: &str,
     tool_name: &str,
     result: ServerResult,
-    host: &dyn McpHostPort,
+    host: &GatewayMcpHostPort,
 ) -> std::result::Result<Vec<Part>, ExtensionHandlerError> {
     let call_result = match result {
         ServerResult::CallToolResult(res) => res,
@@ -442,7 +442,7 @@ async fn convert_server_result(
 
 async fn convert_content_block(
     block: ContentBlock,
-    host: &dyn McpHostPort,
+    host: &GatewayMcpHostPort,
 ) -> std::result::Result<Part, ExtensionHandlerError> {
     match block {
         ContentBlock::Text(text) => Ok(Part::text(text.text)),
@@ -492,7 +492,7 @@ async fn store_base64_blob(
     encoded: &str,
     mime: &str,
     name: Option<String>,
-    host: &dyn McpHostPort,
+    host: &GatewayMcpHostPort,
 ) -> std::result::Result<Part, ExtensionHandlerError> {
     let trimmed = encoded.trim();
     let max_b64_len = (MAX_MCP_BINARY_PART_BYTES / 3 + 2) * 4;

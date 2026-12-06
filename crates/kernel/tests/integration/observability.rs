@@ -339,6 +339,9 @@ fn dropping_kernel_releases_bots_gateway_and_registry_without_arc_cycles() {
     let weak_bots = Arc::downgrade(h.kernel.bots());
     let weak_gateway = Arc::downgrade(h.kernel.gateway());
     let weak_caps = Arc::downgrade(h.kernel.capabilities());
+    let weak_hooks = Arc::downgrade(h.kernel.hooks());
+    let weak_observe = Arc::downgrade(h.kernel.observe());
+    let weak_skills = Arc::downgrade(h.kernel.skills());
 
     drop(h);
 
@@ -353,5 +356,17 @@ fn dropping_kernel_releases_bots_gateway_and_registry_without_arc_cycles() {
     assert!(
         weak_caps.upgrade().is_none(),
         "CapabilityRegistry leaked after Kernel drop (Arc cycle)"
+    );
+    assert!(
+        weak_hooks.upgrade().is_none(),
+        "HookRegistry leaked after Kernel drop (Arc cycle)"
+    );
+    assert!(
+        weak_observe.upgrade().is_none(),
+        "ObserveBus leaked after Kernel drop (Arc cycle)"
+    );
+    assert!(
+        weak_skills.upgrade().is_none(),
+        "SkillRegistry leaked after Kernel drop (Arc cycle)"
     );
 }

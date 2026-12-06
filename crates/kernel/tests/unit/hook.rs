@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! `StaticSlot`, `HookRegistry` validation/ordering/epoch cleanup, and `ObserveBus` unit tests.
+//! `HookRegistry` validation/ordering and `ObserveBus` unit tests.
 
 use std::sync::Arc;
 
@@ -11,10 +11,9 @@ use kernel::hook::{
     BeforeInferOutput, Hook, HookContext, HookFailurePolicy, HookMeta, HookPoint, HookRegistry,
 };
 use kernel::observe::{ObserveBus, ObserveRecv};
-use kernel::runtime::StaticSlot;
+use proto::Actor;
 use proto::hook::{HookInput, HookOutput};
 use proto::observe::{ObserveEvent, ObserveFilter, ObserveTopic};
-use proto::{Actor, SourceId};
 
 struct NoopHook;
 
@@ -26,11 +25,8 @@ impl Hook for NoopHook {
 }
 
 #[test]
-fn hook_registry_enforces_validation_deterministic_ordering_and_epoch_teardown()
+fn hook_registry_enforces_validation_deterministic_ordering_and_unregister()
 -> Result<(), Box<dyn std::error::Error>> {
-    let slot = StaticSlot::new("01-identity", "You are Emily.");
-    assert_eq!(slot.slot_id, "01-identity");
-
     let reg = HookRegistry::new();
     let noop: Arc<dyn Hook> = Arc::new(NoopHook);
 
@@ -113,32 +109,18 @@ fn hook_registry_enforces_validation_deterministic_ordering_and_epoch_teardown()
         ]
     );
 
-    // Remote epoch registration & teardown never removes hooks from another epoch.
-    let remote = SourceId::new("ext:approval")?;
-    reg.register_remote(
-        remote.clone(),
-        1,
-        HookMeta::new("gate-v1", HookPoint::BeforeCapability),
-        Arc::clone(&noop),
-    )?;
-    reg.register_remote(
-        remote.clone(),
-        2,
-        HookMeta::new("gate-v2", HookPoint::BeforeCapability),
-        Arc::clone(&noop),
-    )?;
-    assert_eq!(reg.unregister_remote_epoch(&remote, 1), 1);
-    assert!(reg.list().iter().any(|s| s.meta.hook_id == "gate-v2"));
-    assert!(!reg.list().iter().any(|s| s.meta.hook_id == "gate-v1"));
-    assert_eq!(reg.unregister_remote_epoch(&remote, 2), 1);
     assert!(reg.unregister("alpha", "h2"));
-    assert_eq!(reg.unregister_owner("beta"), 1);
+    assert!(!reg.unregister("alpha", "h2"));
+    assert!(
+        !reg.list()
+            .iter()
+            .any(|s| s.owner == "alpha" && s.meta.hook_id == "h2")
+    );
     Ok(())
 }
 
 #[test]
-fn hook_registry_forbids_local_ext_prefix_and_local_remote_collision()
--> Result<(), Box<dyn std::error::Error>> {
+fn hook_registry_forbids_local_ext_prefix() {
     let reg = HookRegistry::new();
     let noop: Arc<dyn Hook> = Arc::new(NoopHook);
 
@@ -146,37 +128,16 @@ fn hook_registry_forbids_local_ext_prefix_and_local_remote_collision()
         reg.register(
             "ext:spoof",
             HookMeta::new("h1", HookPoint::BeforeInfer),
-            Arc::clone(&noop),
+            noop,
         )
         .is_err()
     );
-    reg.register(
-        "node:box",
-        HookMeta::new("shared", HookPoint::BeforeCapability),
-        Arc::clone(&noop),
-    )?;
-    assert!(
-        reg.register_remote(
-            SourceId::new("node:box")?,
-            1,
-            HookMeta::new("shared", HookPoint::BeforeCapability),
-            Arc::clone(&noop),
-        )
-        .is_err()
-    );
-    assert!(reg.unregister("node:box", "shared"));
-    Ok(())
 }
 
 #[test]
 fn observe_bus_filters_topics_reports_lag_and_never_blocks() {
     let bus = ObserveBus::new(16, 16);
-    assert!(!bus.has_subscribers());
-
     let mut sub = bus.subscribe(ObserveFilter::topics([ObserveTopic::Turns]));
-    assert!(bus.has_subscribers());
-    assert_eq!(bus.fact_subscriber_count(), 1);
-    assert_eq!(bus.stream_subscriber_count(), 0);
 
     // Non-matching topic is skipped transparently.
     bus.publish(ObserveEvent::UsageRecorded {
@@ -224,8 +185,6 @@ fn observe_bus_filters_topics_reports_lag_and_never_blocks() {
             ..
         })
     ));
-    drop(sub);
-    assert!(!bus.has_subscribers());
 }
 
 #[test]

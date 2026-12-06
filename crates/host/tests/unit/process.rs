@@ -55,9 +55,21 @@ async fn bounded_pipe_drain_survives_invalid_utf8_and_megabyte_unbroken_lines() 
 
 #[test]
 fn compute_jittered_backoff_respects_bounds() {
-    for failures in 1..=12 {
-        let d = compute_jittered_backoff(failures, 1_000, 60_000);
-        assert!(d.as_millis() >= 250);
-        assert!(d.as_millis() <= 60_000);
+    for (failures, min_ms, max_ms) in [
+        (1, 500, 1_000),
+        (2, 1_000, 2_000),
+        (3, 2_000, 4_000),
+        (7, 30_000, 60_000),
+        (12, 30_000, 60_000),
+    ] {
+        for _ in 0..8 {
+            let ms = compute_jittered_backoff(failures, 1_000, 60_000).as_millis();
+            assert!(
+                (min_ms..=max_ms).contains(&ms),
+                "failures={failures} produced {ms}ms outside [{min_ms}, {max_ms}]"
+            );
+        }
     }
+    // Small base_ms below the 250ms floor clamps low to ceiling (exact 100ms).
+    assert_eq!(compute_jittered_backoff(1, 100, 1_000).as_millis(), 100);
 }

@@ -13,7 +13,7 @@ use o_machine_server::config::{
     StorageSection,
 };
 use o_machine_server::env::{
-    ENV_SPECS, EnvVarStatus, OMACHINE_ADVERTISED_ENDPOINTS, OMACHINE_BIND, OMACHINE_BOT_MODEL,
+    EnvVarStatus, OMACHINE_ADVERTISED_ENDPOINTS, OMACHINE_BIND, OMACHINE_BOT_MODEL,
     OMACHINE_DEFAULT_MODEL, OMACHINE_DISCOVER_FROM_ENV, OMACHINE_LOG, OMACHINE_LOG_FILE_ENABLED,
     OMACHINE_LOG_FORMAT, OMACHINE_RECOVERY_KEY, OMACHINE_STORAGE_BACKEND, OMACHINE_UTILITY_MODEL,
     OMACHINE_WORKSPACE_DIR, RUST_LOG, env_status_snapshot_from, expand_env_placeholder_with,
@@ -114,7 +114,7 @@ model = "qwen3:32b"
 }
 
 #[test]
-fn deny_unknown_fields_rejects_typos_and_removed_identity_section() {
+fn deny_unknown_fields_rejects_typos_and_unknown_backends() {
     let typo_toml = "
 [server]
 max_blob_bytes = 1048576
@@ -122,15 +122,6 @@ max_blob_bytes = 1048576
     assert!(
         DaemonConfig::parse_toml(typo_toml).is_err(),
         "unknown field must be rejected by deny_unknown_fields"
-    );
-
-    let legacy_identity = r#"
-[identity]
-display_name = "Split Brain"
-"#;
-    assert!(
-        DaemonConfig::parse_toml(legacy_identity).is_err(),
-        "removed [identity] section must be rejected"
     );
 
     let bad_storage = r#"
@@ -373,11 +364,6 @@ api_key = "${ANTHROPIC_API_KEY}"
     assert!(!debug_str.contains("sk-literal-secret-999"));
     assert!(debug_str.contains("[REDACTED]"));
 
-    let redacted_toml = resolved.render_redacted_toml()?;
-    assert!(!redacted_toml.contains("sk-literal-secret-999"));
-    assert!(redacted_toml.contains("[REDACTED]"));
-    assert!(redacted_toml.contains("${ANTHROPIC_API_KEY}"));
-
     assert!(expand_env_placeholder_with("${}", |_| None).is_err());
     assert!(expand_env_placeholder_with("${MISSING_KEY}", |_| None).is_err());
     assert_eq!(
@@ -424,7 +410,6 @@ fn init_inherits_omachine_env_and_registry_redacts_sensitive_vars() -> TestResul
 
     // Registry snapshot must mask sensitive env vars while displaying normal ones cleanly.
     let snap = env_status_snapshot_from(|k| env_map.get(k).map(|v| (*v).to_owned()));
-    assert_eq!(snap.len(), ENV_SPECS.len());
     let rec_entry = snap
         .iter()
         .find(|(spec, _)| spec.name == OMACHINE_RECOVERY_KEY)

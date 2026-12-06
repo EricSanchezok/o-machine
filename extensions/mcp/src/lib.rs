@@ -47,7 +47,7 @@ pub use contract::{
     validate_server_spec,
 };
 #[cfg(feature = "host")]
-pub use host_port::{GatewayMcpHostPort, McpHostPort};
+pub use host_port::{GatewayMcpHostPort, SecretVaultStore};
 #[cfg(feature = "host")]
 pub use manager::{McpManager, McpManagerConfig};
 #[cfg(feature = "host")]

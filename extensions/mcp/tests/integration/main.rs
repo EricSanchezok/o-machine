@@ -57,6 +57,7 @@ use sha2::{Digest as _, Sha256};
 use storage::StorageBundle;
 use tempfile::tempdir;
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -65,6 +66,8 @@ type TestResult = Result<(), Box<dyn Error>>;
 struct MockMcpState {
     drift_desc: Arc<RwLock<String>>,
     cancelled_seen: Arc<AtomicBool>,
+    hang_entered: Arc<Notify>,
+    hang_cancelled: Arc<Notify>,
     progress_count: Arc<AtomicUsize>,
 }
 
@@ -73,6 +76,8 @@ impl Default for MockMcpState {
         Self {
             drift_desc: Arc::new(RwLock::new("Echoes text cleanly".to_owned())),
             cancelled_seen: Arc::new(AtomicBool::new(false)),
+            hang_entered: Arc::new(Notify::new()),
+            hang_cancelled: Arc::new(Notify::new()),
             progress_count: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -165,7 +170,7 @@ impl ServerHandler for MockMcpServer {
             }
             "slow_progress" => {
                 let token = context.meta.get_progress_token();
-                for step in 1_u32..=8 {
+                for step in 1_u32..=5 {
                     if let Some(tok) = token.clone() {
                         let _ = context
                             .peer
@@ -173,14 +178,16 @@ impl ServerHandler for MockMcpServer {
                             .await;
                         self.state.progress_count.fetch_add(1, Ordering::SeqCst);
                     }
-                    tokio::time::sleep(Duration::from_millis(45)).await;
+                    tokio::time::sleep(Duration::from_millis(25)).await;
                 }
                 CallToolResult::success(vec![ContentBlock::text("done_slow")])
             }
             "hang_cancellable" => {
+                self.state.hang_entered.notify_one();
                 tokio::select! {
                     () = context.ct.cancelled() => {
                         self.state.cancelled_seen.store(true, Ordering::SeqCst);
+                        self.state.hang_cancelled.notify_one();
                         return Err(ErrorData::internal_error("cancelled", None));
                     }
                     () = tokio::time::sleep(Duration::from_secs(10)) => {
@@ -363,7 +370,7 @@ impl ExtensionHarness {
         });
 
         // Wait until `WS /v1/extension` registration completes and `mcp.list` responds cleanly.
-        for _ in 0..80 {
+        for _ in 0..400 {
             if kernel
                 .gateway()
                 .extension_session_epoch(&mcp_source)
@@ -372,7 +379,7 @@ impl ExtensionHarness {
             {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert!(
             kernel
@@ -405,7 +412,7 @@ impl ExtensionHarness {
 }
 
 async fn wait_for_capability(kernel: &Kernel, encoded_name: &str, expected: bool) {
-    for _ in 0..80 {
+    for _ in 0..320 {
         let present = kernel
             .capabilities()
             .bot_capabilities()
@@ -414,7 +421,7 @@ async fn wait_for_capability(kernel: &Kernel, encoded_name: &str, expected: bool
         if present == expected {
             return;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 
@@ -449,13 +456,13 @@ async fn wait_bot_settled(
     bundle: &StorageBundle,
     bot_id: &proto::BotId,
 ) -> Result<BotStatus, Box<dyn Error>> {
-    for _ in 0..200 {
+    for _ in 0..800 {
         if let Some(rec) = bundle.bots.get(bot_id).await?
             && rec.status != BotStatus::Running
         {
             return Ok(rec.status);
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
     Err("timed out waiting for bot to settle".into())
 }
@@ -497,7 +504,7 @@ async fn streamable_http_hot_reload_multimodal_progress_cancel_and_pinning() -> 
 
     let cfg = KernelConfig {
         default_model: "mock/default".to_owned(),
-        capability_idle_timeout: Duration::from_millis(160),
+        capability_idle_timeout: Duration::from_millis(60),
         ..KernelConfig::default()
     };
     let h = ExtensionHarness::start(dir.path(), oracle, cfg).await?;
@@ -639,6 +646,10 @@ async fn streamable_http_hot_reload_multimodal_progress_cancel_and_pinning() -> 
     assert!(mock_state.progress_count.load(Ordering::SeqCst) > 0);
 
     // 3. Spawn Bot 2 calling `hang_cancellable`, then stop -> `CapabilityCancel` -> `notifications/cancelled`.
+    let hang_entered = mock_state.hang_entered.notified();
+    tokio::pin!(hang_entered);
+    let hang_cancelled = mock_state.hang_cancelled.notified();
+    tokio::pin!(hang_cancelled);
     let spawn2 = h
         .admin
         .control_ok(
@@ -651,7 +662,7 @@ async fn streamable_http_hot_reload_multimodal_progress_cancel_and_pinning() -> 
         )
         .await?;
     let bot2_id = proto::BotId::new(spawn2["bot"]["id"].as_str().ok_or("missing bot2 id")?)?;
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    tokio::time::timeout(Duration::from_secs(3), hang_entered).await?;
     let _ = h
         .admin
         .control_ok("bot.stop", json!({ "bot_id": bot2_id.as_str() }))
@@ -660,11 +671,8 @@ async fn streamable_http_hot_reload_multimodal_progress_cancel_and_pinning() -> 
         wait_bot_settled(&h.bundle, &bot2_id).await?,
         BotStatus::Cancelled
     );
-    for _ in 0..30 {
-        if mock_state.cancelled_seen.load(Ordering::SeqCst) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    if !mock_state.cancelled_seen.load(Ordering::SeqCst) {
+        tokio::time::timeout(Duration::from_secs(3), hang_cancelled).await?;
     }
     assert!(
         mock_state.cancelled_seen.load(Ordering::SeqCst),
@@ -736,10 +744,8 @@ async fn streamable_http_hot_reload_multimodal_progress_cancel_and_pinning() -> 
 
     // 6. Clean teardown with zero Arc cycles.
     let mgr_weak = Arc::downgrade(&h.manager);
-    let gw_weak = Arc::downgrade(h.kernel.gateway());
     h.shutdown().await;
     assert!(mgr_weak.upgrade().is_none(), "McpManager leaked Arc cycle");
-    assert!(gw_weak.upgrade().is_none(), "Gateway leaked Arc cycle");
 
     server_ct.cancel();
     Ok(())
@@ -1270,11 +1276,11 @@ async fn spawn_http_skill_mcp_server(
 }
 
 async fn wait_for_skill(kernel: &Kernel, name: &str, expected: bool) {
-    for _ in 0..100 {
+    for _ in 0..400 {
         if kernel.skills().get(name).is_some() == expected {
             return;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 

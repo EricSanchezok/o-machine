@@ -14,7 +14,7 @@ mod registry;
 mod supervisor;
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
 
@@ -240,26 +240,6 @@ impl ExtensionHost {
             );
         }
         result
-    }
-
-    /// Installs or transactionally upgrades an extension directly from a local bundle directory.
-    pub async fn install_from_dir(
-        &self,
-        src_dir: &Path,
-        enable: bool,
-        replace: bool,
-    ) -> Result<ExtensionInstallResult> {
-        let src_dir = src_dir.to_path_buf();
-        let now_ms = self.clock.now_ms();
-        let _guard = self.op_lock.lock().await;
-
-        let disk = self.disk.clone();
-        let staged = tokio::task::spawn_blocking(move || disk.stage_from_dir(&src_dir, replace))
-            .await
-            .map_err(|err| {
-                ServerError::Config(format!("extension stage task panicked: {err}"))
-            })??;
-        self.install_staged_locked(staged, enable, now_ms).await
     }
 
     async fn install_tar_gz_bytes(

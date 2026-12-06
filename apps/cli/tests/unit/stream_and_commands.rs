@@ -72,7 +72,6 @@ fn stream_renderer_emits_tokens_immediately_suppresses_send_noise_and_dedups_own
 {
     let channel = EventStream::Channel(SourceId::new("cli:macbook")?);
     let mut renderer = StreamRenderer::new(ColorMode::Plain, true);
-    assert!(!renderer.is_turn_active());
 
     // Own Ack registers event_id #1 so server echo of our own User event is suppressed.
     let ack_out = renderer.handle_frame(DataServerFrame::Ack {
@@ -108,7 +107,6 @@ fn stream_renderer_emits_tokens_immediately_suppresses_send_noise_and_dedups_own
         first_chunk,
         vec![StreamOutput::Token("  │ Checking ".to_owned())]
     );
-    assert!(renderer.is_turn_active());
 
     // Continuation chunk appends inline, emits `\n`, and opens a new gutter immediately.
     let second_chunk = renderer.handle_frame(DataServerFrame::Stream {
@@ -231,7 +229,6 @@ fn stream_renderer_emits_tokens_immediately_suppresses_send_noise_and_dedups_own
         frame: StreamFrame::End { event_id: Some(2) },
     });
     assert_eq!(end_out, vec![StreamOutput::Token("\n".to_owned())]);
-    assert!(!renderer.is_turn_active());
 
     // Disabling thinking hides subsequent reasoning deltas.
     let toggle_out = renderer.set_show_thinking(false);

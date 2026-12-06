@@ -26,7 +26,7 @@ use rmcp::service::{Peer, RoleClient};
 use tracing::warn;
 
 use crate::contract::{McpServerSpec, McpSkillMountStatus, McpSkillSummary};
-use crate::host_port::McpHostPort;
+use crate::host_port::GatewayMcpHostPort;
 use crate::schema::SkillManifestEntry;
 
 const MAX_CONCURRENT_RESOURCE_READS: usize = 8;
@@ -164,7 +164,7 @@ pub(crate) fn summaries_blocked_by_pin(planned: &PlannedSkillBundle) -> Vec<McpS
 pub(crate) async fn materialize_server_skills(
     server_name: &str,
     peer: &Peer<RoleClient>,
-    host: &Arc<dyn McpHostPort>,
+    host: &Arc<GatewayMcpHostPort>,
     planned: &PlannedSkillBundle,
     cache: &mut VerifiedSkillBlobCache,
 ) -> MaterializedSkillBundle {
@@ -356,7 +356,7 @@ enum FileMaterializationRecord {
 
 async fn materialize_single_skill(
     peer: &Peer<RoleClient>,
-    host: &Arc<dyn McpHostPort>,
+    host: &Arc<GatewayMcpHostPort>,
     candidate: &PlannedSkill,
     cache: &mut VerifiedSkillBlobCache,
 ) -> std::result::Result<RemoteSkillSpec, String> {
@@ -438,7 +438,7 @@ async fn materialize_single_skill(
 
 async fn materialize_single_file(
     peer: Peer<RoleClient>,
-    host: Arc<dyn McpHostPort>,
+    host: Arc<GatewayMcpHostPort>,
     file: PlannedSkillFile,
     already_verified: bool,
     expected_name: String,

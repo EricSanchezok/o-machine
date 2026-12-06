@@ -96,13 +96,6 @@ impl ClientLayout {
         self.root.join(MACHINES_CONFIG_FILE)
     }
 
-    /// Directory storing `0600` per-machine bearer token files (`<root_dir>/tokens`).
-    #[inline]
-    #[must_use]
-    pub fn tokens_dir(&self) -> &Path {
-        &self.tokens
-    }
-
     /// Validates `machine_name` and returns `<root_dir>/tokens/<machine_name>.token`.
     pub fn token_path(&self, machine_name: &str) -> Result<PathBuf> {
         let clean = validate_machine_name(machine_name)?;

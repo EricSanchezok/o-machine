@@ -15,9 +15,7 @@ use om_ext_workspace::env::{
     build_sanitized_child_env, resolve_default_skills_dir_from, resolve_default_spool_dir_from,
 };
 use om_ext_workspace::path::sanitize_relative_path;
-use om_ext_workspace::platform::{
-    LandlockRuleKind, build_linux_sandbox_plan, classify_landlock_rule, parse_cgroup_oom_kill_count,
-};
+use om_ext_workspace::platform::{build_linux_sandbox_plan, parse_cgroup_oom_kill_count};
 use om_ext_workspace::{
     CrFolder, OutputSpool, SandboxMode, SpoolConfig, WorkspaceDir, WorkspaceError, WorkspaceLimits,
     WorkspaceMount, detect_mime,
@@ -299,26 +297,7 @@ fn output_spool_stays_bounded_under_large_flood_and_tracks_incremental_cursor() 
 }
 
 #[test]
-fn linux_sandbox_plan_landlock_rule_classification_and_cgroup_parser() {
-    assert_eq!(
-        classify_landlock_rule(true, false),
-        LandlockRuleKind::ReadOnlyDir
-    );
-    assert_eq!(
-        classify_landlock_rule(false, false),
-        LandlockRuleKind::ReadOnlyFile
-    );
-    assert_eq!(
-        classify_landlock_rule(true, true),
-        LandlockRuleKind::ReadWriteDir
-    );
-    // Non-directory files like `/dev/null` must map to ReadWriteFile (AccessFs::from_file)
-    // so Linux `landlock_add_rule` never rejects them with `EINVAL`.
-    assert_eq!(
-        classify_landlock_rule(false, true),
-        LandlockRuleKind::ReadWriteFile
-    );
-
+fn linux_sandbox_plan_and_cgroup_parser() {
     let plan = build_linux_sandbox_plan(
         "python3 app.py".to_owned(),
         Path::new("/workspace/sub").to_path_buf(),

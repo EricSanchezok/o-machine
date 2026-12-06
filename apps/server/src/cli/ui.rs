@@ -5,8 +5,8 @@
 //! High-level terminal presentation components for `oms` CLI: rounded `comfy-table`
 //! dashboards, adaptive 1:1 pairing QR banners, one-time `RecoveryKey` callouts, and preflight notices.
 
+pub use host::qr::render_adaptive_terminal_qr;
 use host::qr::render_pairing_qr_block;
-pub use host::qr::{render_adaptive_terminal_qr, render_terminal_qr};
 pub use host::theme::is_interactive_tty;
 use host::theme::{
     ColorMode, accent, is_stdout_tty, render_header, render_kv_table, render_table, running_badge,

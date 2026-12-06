@@ -86,9 +86,10 @@ impl ServerHandler for MockStdioServer {
         }
         let _ = stderr.flush();
 
+        let mut env_keys: Vec<String> = std::env::vars().map(|(k, _)| k).collect();
+        env_keys.sort();
         let report = json!({
-            "has_openai": std::env::var("OPENAI_API_KEY").is_ok(),
-            "has_omachine": std::env::var("OMACHINE_DATA_DIR").is_ok(),
+            "env_keys": env_keys,
             "python_unbuffered": std::env::var("PYTHONUNBUFFERED").ok(),
             "expanded_token": std::env::var("EXPANDED_TOKEN").ok(),
             "vault_secret": std::env::var("VAULT_SECRET").ok(),
@@ -266,6 +267,7 @@ async fn start_stdio_gateway(
     })
 }
 
+#[allow(clippy::too_many_lines)]
 async fn run_stdio_e2e_test() -> Result<(), Box<dyn Error>> {
     let dir = tempdir()?;
     let workspace = dir.path().join("workspace");
@@ -282,21 +284,41 @@ async fn run_stdio_e2e_test() -> Result<(), Box<dyn Error>> {
     if let Ok(path) = std::env::var("PATH") {
         baseline.insert("PATH".to_owned(), path);
     }
+    let ambient_non_baseline: Vec<String> = std::env::vars()
+        .map(|(k, _)| k)
+        .filter(|k| {
+            !matches!(
+                k.as_str(),
+                "PATH"
+                    | "PYTHONUNBUFFERED"
+                    | "EXPANDED_TOKEN"
+                    | "VAULT_SECRET"
+                    // macOS libSystem/CoreFoundation re-injects `__CF_USER_TEXT_ENCODING` into
+                    // spawned processes on startup even after `env_clear()`.
+                    | "__CF_USER_TEXT_ENCODING"
+            )
+        })
+        .collect();
+    assert!(
+        !ambient_non_baseline.is_empty(),
+        "parent test runner must expose ambient env vars to verify child env_clear()"
+    );
     let env_snap = McpEnvSnapshot::new(
         baseline,
         BTreeMap::from([
             ("REF_VAL".to_owned(), "expanded_from_overlay".to_owned()),
             ("OPENAI_API_KEY".to_owned(), "sk_must_never_leak".to_owned()),
+            ("OMACHINE_DATA_DIR".to_owned(), "/secret/data".to_owned()),
         ]),
     );
     let (mgr, ext_shutdown, ext_task) =
         connect_mcp_extension(&endpoint, ext_token, workspace.clone(), env_snap)?;
 
-    for _ in 0..80 {
+    for _ in 0..400 {
         if admin.mcp_list().await.is_ok() {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
     let exe = std::env::current_exe()?;
@@ -332,7 +354,7 @@ async fn run_stdio_e2e_test() -> Result<(), Box<dyn Error>> {
     assert_eq!(added.server.state, McpServerState::Ready);
     assert_eq!(added.server.tools_count, 1);
 
-    for _ in 0..80 {
+    for _ in 0..320 {
         if kernel
             .capabilities()
             .bot_capabilities()
@@ -341,17 +363,29 @@ async fn run_stdio_e2e_test() -> Result<(), Box<dyn Error>> {
         {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
     let audit_json = execute_env_audit_bot(&admin, &bundle).await?;
-    assert_eq!(
-        audit_json["has_openai"], false,
-        "OPENAI_API_KEY must never leak"
+    let child_env_keys: BTreeSet<String> = audit_json["env_keys"]
+        .as_array()
+        .ok_or("missing env_keys array")?
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect();
+    for leaked in &ambient_non_baseline {
+        assert!(
+            !child_env_keys.contains(leaked),
+            "ambient parent env var '{leaked}' leaked across child env_clear(): {child_env_keys:?}"
+        );
+    }
+    assert!(
+        !child_env_keys.contains("OPENAI_API_KEY"),
+        "placeholder_vars OPENAI_API_KEY must never leak unless explicitly mapped"
     );
-    assert_eq!(
-        audit_json["has_omachine"], false,
-        "OMACHINE_* must never leak"
+    assert!(
+        !child_env_keys.contains("OMACHINE_DATA_DIR"),
+        "placeholder_vars OMACHINE_DATA_DIR must never leak unless explicitly mapped"
     );
     assert_eq!(audit_json["python_unbuffered"], "1");
     assert_eq!(audit_json["expanded_token"], "expanded_from_overlay");
@@ -394,14 +428,14 @@ async fn execute_env_audit_bot(
         .await?;
     let bot_id = proto::BotId::new(resp["bot"]["id"].as_str().ok_or("missing id")?)?;
 
-    for _ in 0..200 {
+    for _ in 0..800 {
         if let Some(rec) = bundle.bots.get(&bot_id).await?
             && rec.status != BotStatus::Running
         {
             assert_eq!(rec.status, BotStatus::Idle);
             break;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
     let events = bundle
@@ -443,13 +477,13 @@ async fn verify_stdio_recovery(
         ),
     )?;
     assert_eq!(mgr2.recover().await?, 1);
-    for _ in 0..100 {
+    for _ in 0..500 {
         if let Ok(detail) = admin.mcp_get("local_stdio").await
             && detail.summary.state == McpServerState::Ready
         {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert_eq!(
         admin.mcp_get("local_stdio").await?.summary.state,

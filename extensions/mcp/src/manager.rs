@@ -26,7 +26,7 @@ use crate::contract::{
     McpRevokeAuthResult, McpSecretUpdate, McpServerDetail, McpServerSpec, McpServerSummary, Result,
     validate_secret_update, validate_server_spec,
 };
-use crate::host_port::McpHostPort;
+use crate::host_port::{GatewayMcpHostPort, SecretVaultStore};
 use crate::oauth::PendingAuthRegistry;
 use crate::supervisor::{
     MountedGroupRegistry, MountedSkillRegistry, ServerHandle, StoredServerRecord,
@@ -49,7 +49,7 @@ pub struct McpManagerConfig {
 /// Standalone extension runtime owning all supervised MCP server connections and implementing
 /// [`ExtensionHandler`] for Extension Plane `Capability` + `Control` (`mcp.*`) Upcalls.
 pub struct McpManager {
-    host: Arc<dyn McpHostPort>,
+    host: Arc<GatewayMcpHostPort>,
     mounted: Arc<MountedGroupRegistry>,
     mounted_skills: Arc<MountedSkillRegistry>,
     vault: Arc<McpSecretVault>,
@@ -78,8 +78,9 @@ impl std::fmt::Debug for McpManager {
 impl McpManager {
     /// Creates a new [`McpManager`] backed by `host` and `config`.
     #[must_use]
-    pub fn new(host: Arc<dyn McpHostPort>, config: McpManagerConfig) -> Self {
-        let vault = Arc::new(McpSecretVault::new(Arc::clone(&host)));
+    pub fn new(host: Arc<GatewayMcpHostPort>, config: McpManagerConfig) -> Self {
+        let vault_store: Arc<dyn SecretVaultStore> = host.clone();
+        let vault = Arc::new(McpSecretVault::new(vault_store));
         Self {
             host,
             mounted: Arc::new(MountedGroupRegistry::new()),

@@ -10,9 +10,8 @@ use std::collections::BTreeSet;
 use proto::capability::namespace_remote_group;
 use proto::event::{Event, EventKind, EventStream, Part, Priority, Source};
 use proto::extension::{
-    EXTENSION_MANIFEST_SCHEMA_VERSION, ExtensionDetail, ExtensionInstallResult, ExtensionManifest,
-    ExtensionMetaSection, ExtensionPermissionsSection, ExtensionRemoveResult,
-    ExtensionRuntimeSection, ExtensionRuntimeState, ExtensionRuntimeTarget, ExtensionSummary,
+    EXTENSION_MANIFEST_SCHEMA_VERSION, ExtensionManifest, ExtensionMetaSection,
+    ExtensionPermissionsSection, ExtensionRuntimeSection, ExtensionRuntimeTarget,
     current_platform_target, is_forbidden_pass_env_key, is_valid_platform_target,
 };
 use proto::hook::{
@@ -268,7 +267,6 @@ fn observe_filter_bot_ids_and_bot_control_scope_enforce_boundaries() -> TestResu
     assert_eq!(SyscallScope::BotControl.as_str(), "bot_control");
     assert_eq!(SyscallScope::IdentitySign.as_str(), "identity_sign");
     assert_eq!(SyscallScope::Skills.as_str(), "skills");
-    assert_eq!(SyscallScope::ALL.len(), 9);
     assert!(SyscallScope::ALL.contains(&SyscallScope::BotControl));
     assert!(SyscallScope::ALL.contains(&SyscallScope::IdentitySign));
     assert!(SyscallScope::ALL.contains(&SyscallScope::Skills));
@@ -439,51 +437,6 @@ fn extension_manifest_validates_strict_boundaries_and_maps_permissions() -> Test
     sub_ns.permissions.control_namespaces =
         BTreeSet::from(["mcp".to_owned(), "mcp-admin".to_owned()]);
     sub_ns.validate().map_err(std::io::Error::other)?;
-    Ok(())
-}
-
-#[test]
-fn extension_runtime_dtos_round_trip() -> TestResult {
-    let valid = sample_mcp_manifest();
-    let mcp_id = ExtensionId::new("mcp")?;
-    let summary = ExtensionSummary {
-        id: mcp_id.clone(),
-        version: "0.1.0".to_owned(),
-        name: Some("MCP Adapter".to_owned()),
-        enabled: true,
-        state: ExtensionRuntimeState::Running,
-        connected: true,
-        pid: Some(4242),
-        epoch: Some(1),
-        restarts: 0,
-        permissions: valid.to_permissions(),
-        last_error: None,
-    };
-    let detail = ExtensionDetail {
-        summary: summary.clone(),
-        manifest: valid,
-        installed_at_ms: 1_700_000_000_000,
-        stderr_tail: vec!["ready".to_owned()],
-    };
-    let install_res = ExtensionInstallResult {
-        extension: summary,
-        replaced: false,
-    };
-    let remove_res = ExtensionRemoveResult {
-        id: mcp_id,
-        removed: true,
-        wiped_state_keys: 2,
-        wiped_slots: 1,
-        wiped_secrets: 3,
-    };
-
-    let detail_rt: ExtensionDetail = serde_json::from_str(&serde_json::to_string(&detail)?)?;
-    assert_eq!(detail_rt, detail);
-    let inst_rt: ExtensionInstallResult =
-        serde_json::from_str(&serde_json::to_string(&install_res)?)?;
-    assert_eq!(inst_rt, install_res);
-    let rem_rt: ExtensionRemoveResult = serde_json::from_str(&serde_json::to_string(&remove_res)?)?;
-    assert_eq!(rem_rt, remove_res);
     Ok(())
 }
 

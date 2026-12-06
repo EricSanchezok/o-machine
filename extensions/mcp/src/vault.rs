@@ -21,7 +21,7 @@ use tokio::sync::{Mutex, mpsc};
 use zeroize::Zeroize as _;
 
 use crate::contract::{McpError, McpSecretUpdate, Result};
-use crate::host_port::McpHostPort;
+use crate::host_port::SecretVaultStore;
 
 /// Injectable, pure host environment snapshot used by `extensions/mcp` (zero direct `std::env` reads).
 #[derive(Default, Clone)]
@@ -177,22 +177,20 @@ impl fmt::Debug for McpServerSecrets {
 /// Host `SecretStore`-backed vault isolating MCP inline secrets (`"server:<name>"`) and OAuth
 /// tokens (`"oauth:<name>"`) inside `oms`'s encrypted `0600 <data-dir>/secrets/mcp.vault`.
 pub struct McpSecretVault {
-    host: Arc<dyn McpHostPort>,
+    host: Arc<dyn SecretVaultStore>,
     refresh_locks: RwLock<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl fmt::Debug for McpSecretVault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("McpSecretVault")
-            .field("source_id", self.host.source_id())
-            .finish_non_exhaustive()
+        f.debug_struct("McpSecretVault").finish_non_exhaustive()
     }
 }
 
 impl McpSecretVault {
     /// Creates a vault delegating all secret storage to `host`'s `secret.*` Syscall boundary.
     #[must_use]
-    pub fn new(host: Arc<dyn McpHostPort>) -> Self {
+    pub fn new(host: Arc<dyn SecretVaultStore>) -> Self {
         Self {
             host,
             refresh_locks: RwLock::new(HashMap::new()),
@@ -331,7 +329,7 @@ impl McpSecretVault {
 pub struct McpHostCredentialStore {
     server_name: String,
     secret_key: String,
-    host: Arc<dyn McpHostPort>,
+    host: Arc<dyn SecretVaultStore>,
     refresh_lock: Arc<Mutex<()>>,
     on_invalid_grant: Option<mpsc::UnboundedSender<String>>,
 }

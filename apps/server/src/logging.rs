@@ -38,7 +38,7 @@ pub struct LogGuard {
 ///
 /// - Diagnostic logs stream to `stderr` so `stdout` stays clean for QR codes and structured output
 ///   (container runtimes and `systemd` capture both `stdout` and `stderr`).
-/// - Respects `RUST_LOG` first (also merged into `section.level` by `env::apply_process_env_overrides`),
+/// - Respects `RUST_LOG` first (also merged into `section.level` by `env::apply_env_overrides_from`),
 ///   falling back to `section.level`.
 /// - When `[logging.file].enabled` is `true`, attaches a non-blocking, ANSI-free rolling file
 ///   appender under `layout.logs_dir()` with bounded `max_files` retention.

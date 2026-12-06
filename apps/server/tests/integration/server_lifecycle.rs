@@ -21,7 +21,6 @@ use kernel::telemetry::Usage;
 use kernel::{CancelToken, SystemClock};
 use o_machine_server::cli::config::{ConfigCommand, ConfigProbeArgs};
 use o_machine_server::cli::init::{InitParams, execute_init};
-use o_machine_server::cli::ui::render_terminal_qr;
 use o_machine_server::cli::{Command, dispatch};
 use o_machine_server::{
     DaemonConfig, DaemonStartOptions, Keystore, ProviderEntry, SIGNING_KEY_FILE, ServerDaemon,
@@ -166,7 +165,13 @@ async fn server_closed_loop_peer_pairing_profile_update_and_offline_rotation() -
     assert_eq!(daemon.preflight().storage_backend, "in_memory");
     assert!(daemon.preflight().storage_volatile);
     assert!(daemon.layout().identity_dir().is_dir());
-    assert!(daemon.layout().storage_dir().is_dir());
+    assert!(
+        daemon
+            .layout()
+            .sqlite_db_path()
+            .parent()
+            .is_some_and(std::path::Path::is_dir)
+    );
     assert!(daemon.layout().workspace_dir().is_dir());
 
     let original_id = daemon.machine_id().clone();
@@ -179,9 +184,6 @@ async fn server_closed_loop_peer_pairing_profile_update_and_offline_rotation() -
         .uri
         .clone();
 
-    let qr_art = render_terminal_qr(&startup_uri)?;
-    assert!(qr_art.lines().count() > 10);
-
     // 2. Peer A (Mac) redeems open startup QR -> derives `cli:mac` & persists label.
     let device_a = OMachineClient::pair_from_uri(
         &startup_uri,
@@ -192,7 +194,7 @@ async fn server_closed_loop_peer_pairing_profile_update_and_offline_rotation() -
     assert_eq!(device_a.source_id.as_str(), "cli:mac");
     assert_eq!(device_a.label.as_deref(), Some("Mac"));
     assert!(device_a.planes.control);
-    assert_eq!(daemon.kernel().gateway().token_count(), 1);
+    assert_eq!(device_a.client.tokens().list().await?.len(), 1);
 
     // 3. Peer A issues pinned Data-only ticket for a restricted phone bridge.
     let b_ticket = device_a

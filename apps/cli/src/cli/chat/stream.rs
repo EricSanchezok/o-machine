@@ -85,13 +85,6 @@ impl StreamRenderer {
         out
     }
 
-    /// Returns `true` while a Foreground turn stream is currently open.
-    #[inline]
-    #[must_use]
-    pub const fn is_turn_active(&self) -> bool {
-        self.active_turn_id.is_some()
-    }
-
     /// Ensures any mid-line streamed gutter closes cleanly with `\n` (used on cancel/disconnect).
     pub fn finish_turn(&mut self) -> Vec<StreamOutput> {
         let mut out = Vec::new();
