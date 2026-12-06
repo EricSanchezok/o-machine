@@ -1,0 +1,23 @@
+# Automatic Let's Encrypt HTTPS + WebSocket reverse proxy for O-Machine Server (`oms`).
+# Requires `OMS_DOMAIN` (e.g. `om.example.com`) and TCP ports 80/443 pointing to this host.
+#
+# Pair with:
+#   OMACHINE_ADVERTISED_ENDPOINTS=https://om.example.com
+#   OMACHINE_TRUSTED_PROXIES=172.16.0.0/12,10.0.0.0/8,192.168.0.0/16
+
+{$OMS_DOMAIN} {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+
+	# Reverse proxy HTTP/1.1, HTTP/2, and WebSockets (/v1/data, /v1/observe, /v1/extension)
+	# with unbuffered streaming for large blob uploads/downloads (`POST/GET /v1/blobs`).
+	reverse_proxy oms:8080 {
+		flush_interval -1
+	}
+}

@@ -1,0 +1,74 @@
+# O-Machine Cloud Deployment — Standard Preset Override (OMS + Isolated Workspace Sidecar)
+#
+# Usage:
+#   1. Create a 256-bit shared sidecar secret (0600, never commit):
+#        mkdir -p deploy/secrets && chmod 700 deploy/secrets
+#        openssl rand -hex 32 > deploy/secrets/workspace_token
+#        chmod 600 deploy/secrets/workspace_token
+#   2. Launch Standard preset (add `--profile tls` for automatic HTTPS via Caddy):
+#        docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.standard.yml up -d
+#
+# Security guarantees:
+#   - `workspace_token` is mounted strictly as a file secret (`/run/secrets/workspace_token`),
+#     never exposed in CLI arguments, environment variables, `ps`, or `docker inspect`.
+#   - `oms` registers `node:workspace` strictly with `PlaneAccess::EXTENSION_ONLY` after
+#     first-boot peer pairing evaluation, so first-boot QR onboarding stays intact and the
+#     sidecar can never invoke privileged Control Plane or Data Plane operations.
+
+services:
+  oms:
+    command:
+      - serve
+      - --recovery-key-file
+      - /run/handoff/recovery.key
+      - --extension-token-file
+      - node:workspace=/run/secrets/workspace_token
+    secrets:
+      - source: workspace_token
+        target: workspace_token
+        uid: "10001"
+        gid: "10001"
+        mode: 0400
+
+  oms-workspace:
+    image: ${OMS_WORKSPACE_IMAGE:-ghcr.io/ericsanchezok/o-machine-workspace:latest}
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.workspace
+    restart: unless-stopped
+    init: true
+    depends_on:
+      oms:
+        condition: service_healthy
+    command:
+      - serve
+      - --endpoint
+      - http://oms:8080
+      - --token-file
+      - /run/secrets/workspace_token
+      - --allow-insecure-http
+      - --source
+      - node:workspace
+      - --workdir
+      - /workspace
+    secrets:
+      - source: workspace_token
+        target: workspace_token
+        uid: "10001"
+        gid: "10001"
+        mode: 0400
+    volumes:
+      - oms_workspace:/workspace
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - omachine_net
+
+secrets:
+  workspace_token:
+    file: ${OMS_WORKSPACE_TOKEN_FILE:-./secrets/workspace_token}
+
+volumes:
+  oms_workspace:

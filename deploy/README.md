@@ -1,0 +1,158 @@
+# O-Machine Cloud & Self-Hosted Deployment Guide
+
+This directory contains production-ready container images, Docker Compose presets, automatic HTTPS reverse proxy templates, and native OS service definitions for deploying O-Machine Server (`oms`) on any Linux VPS (Alibaba Cloud ECS, AWS EC2, Hetzner, DigitalOcean) or macOS workstation.
+
+## Architecture at a Glance
+
+- **Minimal Core Image (`deploy/Dockerfile.oms`)**: ships only `oms` (`debian:bookworm-slim`, non-root UID `10001`, zero pre-bundled extensions). Persistent state lives strictly inside `/var/lib/o-machine` (SQLite WAL + content-addressed blob CAS + `0600` identity keystore + encrypted secret vault).
+- **Isolated Workspace Sidecar (`deploy/Dockerfile.workspace`)**: ships `oms-ext-workspace` in its own unprivileged container (`cap_drop: [ALL]`, `no-new-privileges: true`) sharing a single file-mounted least-privilege secret (`/run/secrets/workspace_token`) with `oms`.
+- **Dynamic Extension Distribution**: install or hot-upgrade extensions at runtime from any paired device with `om ext search` and `om ext install <id>` — `oms` downloads and SHA-256-verifies bundles directly over HTTPS (anti-SSRF hardened) and performs transactional stop-before-swap upgrades with automatic rollback.
+
+---
+
+## Quickstart 1: Docker Compose (`Minimal` Core)
+
+Runs only `oms`, bound to `127.0.0.1:8080` by default (never accidentally exposing plaintext HTTP to the public internet):
+
+```bash
+# 1. Start minimal oms core
+docker compose -f deploy/docker-compose.yml up -d
+
+# 2. Capture your one-time offline Recovery Key from tmpfs handoff, save it offline, then delete it
+docker compose -f deploy/docker-compose.yml exec oms cat /run/handoff/recovery.key
+docker compose -f deploy/docker-compose.yml exec oms rm -f /run/handoff/recovery.key
+
+# 3. View the first-boot peer pairing QR / URI in logs and pair your workstation CLI
+docker compose -f deploy/docker-compose.yml logs oms | grep -A4 "om-pair://"
+om pair join "om-pair://..."
+```
+
+> **Note:** To build images locally from a git checkout instead of pulling from GHCR, append `--build`.
+
+---
+
+## Quickstart 2: Docker Compose (`Standard` = Core + Isolated Workspace Sidecar)
+
+Adds the isolated `oms-workspace` container sharing a 256-bit Docker Secret (`workspace_token`) over the private Compose bridge network:
+
+```bash
+# 1. Generate a 0600 256-bit shared sidecar secret (never commit deploy/secrets/)
+mkdir -p deploy/secrets && chmod 700 deploy/secrets
+openssl rand -hex 32 > deploy/secrets/workspace_token
+chmod 600 deploy/secrets/workspace_token
+
+# 2. Start oms + oms-workspace sidecar
+docker compose \
+  -f deploy/docker-compose.yml \
+  -f deploy/docker-compose.standard.yml \
+  up -d
+```
+
+Security invariants enforced automatically:
+- `workspace_token` is never passed in CLI flags, environment variables, or `docker inspect`.
+- `oms` binds `node:workspace` strictly to `PlaneAccess::EXTENSION_ONLY` **after** evaluating first-boot `AutoIfNoTokens`, so your initial peer pairing QR is never suppressed and the sidecar can never call privileged Control Plane or Data Plane endpoints.
+
+---
+
+## Quickstart 3: Public HTTPS with Automatic Let's Encrypt (`--profile tls`)
+
+Point an `A`/`AAAA` DNS record (e.g. `om.example.com`) to your Alibaba Cloud ECS or AWS EC2 public IP and open TCP ports `80` and `443` in the cloud security group.
+
+Create `deploy/.env` (never commit):
+
+```dotenv
+OMS_DOMAIN=om.example.com
+OMACHINE_ADVERTISED_ENDPOINTS=https://om.example.com
+OMACHINE_TRUSTED_PROXIES=172.16.0.0/12,10.0.0.0/8,192.168.0.0/16
+# Optional: configure your LLM provider keys (or manage them remotely via `om oracle`)
+# OPENAI_API_KEY=sk-...
+# ANTHROPIC_API_KEY=sk-ant-...
+```
+
+Start with `--profile tls` (works with either `minimal` or `standard`):
+
+```bash
+docker compose \
+  -f deploy/docker-compose.yml \
+  -f deploy/docker-compose.standard.yml \
+  --profile tls \
+  up -d
+```
+
+Caddy automatically obtains and renews TLS certificates, enables HTTP/2 + WebSockets (`/v1/data`, `/v1/observe`, `/v1/extension`), streams large blobs unbuffered (`flush_interval -1`), and forwards client IPs cleanly to `oms`'s rate limiter.
+
+---
+
+## Private Exposure Without Opening Public Ports
+
+If you do not want a public domain or open inbound ports on your cloud VM:
+
+1. **Tailscale Serve** (zero public ingress, automatic MagicDNS HTTPS):
+   ```bash
+   tailscale serve --bg http://127.0.0.1:8080
+   # Set OMACHINE_ADVERTISED_ENDPOINTS=https://<host>.<tailnet>.ts.net
+   ```
+2. **Cloudflare Tunnel (`cloudflared`)**:
+   ```bash
+   cloudflared tunnel --url http://127.0.0.1:8080
+   # Set OMACHINE_ADVERTISED_ENDPOINTS=https://om.yourdomain.com
+   ```
+
+---
+
+## Installing & Upgrading Extensions at Runtime
+
+After pairing your local `om` CLI (`om pair join ...`):
+
+```bash
+# Search the official static extension registry
+om ext search
+
+# Hot-install an extension directly onto the server (server downloads & SHA-256 verifies directly;
+# client downloads only the local companion CLI binary if available)
+om ext install mcp
+om ext install workspace
+
+# Hot-upgrade in place (transactional stop-before-swap with automatic rollback on failure)
+om ext install mcp --replace
+
+# Inspect installed extensions
+om ext list
+```
+
+For air-gapped or enterprise mirrors, point `OMACHINE_EXT_REGISTRY` (or `--registry`) to your internal mirror URL or local `registry.json` path, and restrict server download hosts via `[extensions].allowed_install_hosts` / `OMACHINE_EXT_ALLOWED_INSTALL_HOSTS`.
+
+---
+
+## Backups, Restore & Diagnostics (`oms backup` / `restore` / `doctor`)
+
+All persistent state (`o-machine.db`, `blobs/`, `identity/`, `secrets/`, `extensions/`, `config.toml`, `secrets.env`) can be backed up **online** while `oms` is live using SQLite's online Backup API:
+
+```bash
+# Run diagnostics (strictly read-only; exits non-zero on any failure)
+docker compose -f deploy/docker-compose.yml exec oms oms doctor
+
+# Create a consistent 0600 backup archive with SHA-256 manifest
+docker compose -f deploy/docker-compose.yml exec oms \
+  oms backup --output /var/lib/o-machine/backups/oms-$(date +%F).tar.gz
+
+# Sync encrypted-at-rest archives to S3 or Alibaba Cloud OSS (cron example on host)
+# aws s3 cp /path/to/oms-2026-01-01.tar.gz s3://my-bucket/o-machine-backups/
+# ossutil cp /path/to/oms-2026-01-01.tar.gz oss://my-bucket/o-machine-backups/
+```
+
+To restore onto a fresh server or after disaster recovery (**stop `oms` first** — `oms restore` refuses to run while `oms.lock` is held):
+
+```bash
+oms restore --data-dir /var/lib/o-machine /path/to/oms-2026-01-01.tar.gz --force
+oms doctor --data-dir /var/lib/o-machine
+```
+
+> **Security Reminder:** Backup archives contain `identity/signing.key`, `identity/vault.key`, and `secrets.env`. Store them strictly with `0600` permissions and server-side or client-side encryption (e.g. `age` / KMS-encrypted S3 or OSS bucket).
+
+---
+
+## Native Bare-Metal Service Units
+
+- **Linux (`systemd`)**: see [systemd/oms.service](systemd/oms.service) (uses `DynamicUser=yes`, `StateDirectory=o-machine`, `ProtectSystem=strict`, and optional `LoadCredential` for sidecar secrets).
+- **macOS (`launchd`)**: see [launchd/com.omachine.oms.plist](launchd/com.omachine.oms.plist) (per-user LaunchAgent template).

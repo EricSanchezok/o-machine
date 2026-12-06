@@ -1,0 +1,60 @@
+# Hardened systemd service unit for O-Machine Server (`oms`).
+#
+# Install:
+#   sudo install -m 0755 oms /usr/local/bin/oms
+#   sudo cp deploy/systemd/oms.service /etc/systemd/system/oms.service
+#   sudo mkdir -p /etc/o-machine && sudo chmod 0700 /etc/o-machine
+#   # Optional: put OMACHINE_* / provider API keys in /etc/o-machine/oms.env (chmod 0600)
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now oms
+#
+# Optional Sidecar Secret Credential (systemd >= 250):
+#   Uncomment `LoadCredential=workspace_token:/etc/o-machine/workspace_token` and append
+#   `--extension-token-file node:workspace=%d/workspace_token` to ExecStart so the sidecar
+#   token never appears in environment variables or `ps`.
+
+[Unit]
+Description=O-Machine Server (oms)
+Documentation=https://github.com/EricSanchezok/o-machine
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=o-machine
+StateDirectoryMode=0700
+RuntimeDirectory=o-machine
+RuntimeDirectoryMode=0700
+WorkingDirectory=/var/lib/o-machine
+
+Environment=OMACHINE_DATA_DIR=/var/lib/o-machine
+Environment=OMACHINE_BIND=127.0.0.1:8080
+Environment=OMACHINE_LOG_FORMAT=json
+Environment=OMACHINE_LOG_FILE_ENABLED=false
+EnvironmentFile=-/etc/o-machine/oms.env
+
+# LoadCredential=workspace_token:/etc/o-machine/workspace_token
+ExecStart=/usr/local/bin/oms serve --recovery-key-file /run/o-machine/recovery.key
+
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=30s
+KillSignal=SIGTERM
+
+# Kernel & filesystem hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+UMask=0077
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

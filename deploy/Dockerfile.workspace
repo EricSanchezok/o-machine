@@ -1,0 +1,51 @@
+# syntax=docker/dockerfile:1.7
+# Isolated O-Machine Workspace Sidecar (`oms-ext-workspace`) image.
+# Connects to `oms` over Extension Plane (`WS /v1/extension`) using a least-privilege
+# file-mounted secret (`--token-file /run/secrets/workspace_token`).
+
+ARG RUST_VERSION=1.98
+FROM rust:${RUST_VERSION}-bookworm AS builder
+
+WORKDIR /src
+
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY apps ./apps
+COPY extensions ./extensions
+
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/src/target \
+    cargo build --release --locked --package om-ext-workspace --bin oms-ext-workspace \
+    && cp /src/target/release/oms-ext-workspace /usr/local/bin/oms-ext-workspace
+
+FROM debian:bookworm-slim AS runtime
+
+LABEL org.opencontainers.image.title="o-machine-workspace" \
+      org.opencontainers.image.description="Isolated O-Machine workspace executor sidecar (oms-ext-workspace)" \
+      org.opencontainers.image.source="https://github.com/EricSanchezok/o-machine" \
+      org.opencontainers.image.licenses="MPL-2.0"
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates tzdata git bash curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 omachine \
+    && useradd --uid 10001 --gid 10001 --home-dir /home/omachine --shell /bin/bash --create-home omachine \
+    && install -d -m 0750 -o 10001 -g 10001 /workspace \
+    && install -d -m 0700 -o 10001 -g 10001 /var/tmp/om-spool /var/lib/om-skills
+
+COPY --from=builder /usr/local/bin/oms-ext-workspace /usr/local/bin/oms-ext-workspace
+
+ENV OMACHINE_WORKSPACE_DIR=/workspace \
+    OMACHINE_WORKSPACE_SPOOL_DIR=/var/tmp/om-spool \
+    OMACHINE_WORKSPACE_SKILLS_DIR=/var/lib/om-skills \
+    OMACHINE_WORKSPACE_SOURCE_ID=node:workspace \
+    OMACHINE_WORKSPACE_SANDBOX=auto
+
+USER 10001:10001
+WORKDIR /workspace
+VOLUME ["/workspace"]
+STOPSIGNAL SIGTERM
+
+ENTRYPOINT ["/usr/local/bin/oms-ext-workspace"]
+CMD ["serve"]

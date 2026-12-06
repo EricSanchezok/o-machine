@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  macOS launchd LaunchAgent template for O-Machine Server (`oms`).
+
+  Install for current user:
+    mkdir -p ~/Library/LaunchAgents ~/.o-machine-server/logs
+    sed "s|/Users/YOUR_USER|$HOME|g" deploy/launchd/com.omachine.oms.plist \
+      > ~/Library/LaunchAgents/com.omachine.oms.plist
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.omachine.oms.plist
+    launchctl kickstart -k gui/$(id -u)/com.omachine.oms
+
+  Check status / stop:
+    launchctl print gui/$(id -u)/com.omachine.oms
+    launchctl bootout gui/$(id -u)/com.omachine.oms
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.omachine.oms</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/oms</string>
+    <string>serve</string>
+    <string>--data-dir</string>
+    <string>/Users/YOUR_USER/.o-machine-server</string>
+  </array>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>OMACHINE_BIND</key>
+    <string>127.0.0.1:8080</string>
+    <key>OMACHINE_LOG_FORMAT</key>
+    <string>json</string>
+    <key>OMACHINE_LOG_FILE_ENABLED</key>
+    <string>true</string>
+  </dict>
+
+  <key>WorkingDirectory</key>
+  <string>/Users/YOUR_USER/.o-machine-server</string>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+
+  <key>ProcessType</key>
+  <string>Background</string>
+
+  <key>ExitTimeOut</key>
+  <integer>30</integer>
+
+  <key>StandardOutPath</key>
+  <string>/Users/YOUR_USER/.o-machine-server/logs/launchd.stdout.log</string>
+
+  <key>StandardErrorPath</key>
+  <string>/Users/YOUR_USER/.o-machine-server/logs/launchd.stderr.log</string>
+</dict>
+</plist>

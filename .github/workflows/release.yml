@@ -1,0 +1,220 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag label for dry-run packaging (e.g. v0.1.0-rc.1)"
+        required: false
+        default: "v0.1.0-dev"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-artifacts:
+    name: Build (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-22.04
+            archive_ext: tar.gz
+            exe_ext: ""
+          - platform: linux-aarch64
+            runner: ubuntu-22.04-arm
+            archive_ext: tar.gz
+            exe_ext: ""
+          - platform: macos-aarch64
+            runner: macos-14
+            archive_ext: tar.gz
+            exe_ext: ""
+          - platform: windows-x86_64
+            runner: windows-2022
+            archive_ext: zip
+            exe_ext: ".exe"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust build cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build release binaries
+        run: cargo build --release --locked --workspace --bins
+
+      - name: Package core binaries and official extensions
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          ARCHIVE_EXT: ${{ matrix.archive_ext }}
+          EXE_EXT: ${{ matrix.exe_ext }}
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag || 'v0.1.0-dev' }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/core dist/extensions
+
+          # 1. Core server + CLI bundle (`oms` + `om`)
+          CORE_STAGE="$(mktemp -d)"
+          cp "target/release/oms${EXE_EXT}" "${CORE_STAGE}/"
+          cp "target/release/om${EXE_EXT}" "${CORE_STAGE}/"
+          if [ "${ARCHIVE_EXT}" = "zip" ]; then
+            (cd "${CORE_STAGE}" && 7z a -tzip "${GITHUB_WORKSPACE}/dist/core/o-machine-core-${RELEASE_TAG}-${PLATFORM}.zip" .)
+          else
+            COPYFILE_DISABLE=1 tar -czf "dist/core/o-machine-core-${RELEASE_TAG}-${PLATFORM}.tar.gz" -C "${CORE_STAGE}" "oms${EXE_EXT}" "om${EXE_EXT}"
+          fi
+          rm -rf "${CORE_STAGE}"
+
+          # 2. Official extension bundles + standalone companion CLIs + registry metadata
+          for ext in mcp workspace; do
+            node scripts/build-extension-bundle.mjs pack \
+              --ext-dir "extensions/${ext}" \
+              --platform "${PLATFORM}" \
+              --target-dir target/release \
+              --out-dir dist/extensions
+          done
+
+      - name: Upload platform release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: dist/
+          retention-days: 7
+
+  publish-release:
+    name: Assemble Registry & Publish Release
+    needs: build-artifacts
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: staged-artifacts
+
+      - name: Flatten artifacts and generate registry.json + SHA256SUMS
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag || 'v0.1.0-dev' }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-files
+          find staged-artifacts -type f ! -name '*.meta.json' -exec cp {} release-files/ \;
+
+          BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}"
+          node scripts/build-extension-bundle.mjs index \
+            --input-dir staged-artifacts \
+            --base-url "${BASE_URL}" \
+            --out release-files/registry.json \
+            --checksums release-files/SHA256SUMS
+
+          # Recompute SHA256SUMS across the exact flat release-files directory (including registry.json)
+          (cd release-files && rm -f SHA256SUMS && sha256sum * > SHA256SUMS)
+          ls -lh release-files/
+
+      - name: Upload assembled release bundle (dry-run inspection)
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assembled
+          path: release-files/
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" release-files/* --clobber
+          else
+            gh release create "${TAG}" release-files/* \
+              --title "O-Machine ${TAG}" \
+              --generate-notes
+          fi
+
+  publish-containers:
+    name: Build & Push Multi-Arch Containers (${{ matrix.name }})
+    needs: build-artifacts
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: o-machine-server
+            dockerfile: deploy/Dockerfile.oms
+          - name: o-machine-workspace
+            dockerfile: deploy/Dockerfile.workspace
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compute lowercase GHCR repository
+        id: meta
+        shell: bash
+        run: |
+          OWNER_LOWER="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          IMAGE="ghcr.io/${OWNER_LOWER}/${{ matrix.name }}"
+          echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+            echo "push=true" >> "$GITHUB_OUTPUT"
+            echo "tags=${IMAGE}:${VER},${IMAGE}:latest" >> "$GITHUB_OUTPUT"
+          else
+            echo "push=false" >> "$GITHUB_OUTPUT"
+            echo "tags=${IMAGE}:dev" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: steps.meta.outputs.push == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push multi-arch OCI image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64,linux/arm64
+          push: ${{ steps.meta.outputs.push == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

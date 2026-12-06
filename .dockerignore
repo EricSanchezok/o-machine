@@ -1,0 +1,12 @@
+# Keep Docker build context lean and free of local build artifacts or secrets.
+.git
+.github
+target
+node_modules
+dist
+backups
+deploy/secrets
+deploy/.env
+*.log
+.DS_Store
+Thumbs.db

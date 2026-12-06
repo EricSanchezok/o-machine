@@ -9,9 +9,11 @@ lcov.info
 .env
 .env.*
 !.env.example
+deploy/secrets/
 
 # Local runtime data & scratch
 /data/
+/dist/
 *.db
 *.db-shm
 *.db-wal

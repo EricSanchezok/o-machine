@@ -1,0 +1,84 @@
+# O-Machine Cloud Deployment — Minimal Core (+ Optional Auto-HTTPS Caddy Proxy)
+#
+# Presets:
+#   Minimal (core only, localhost bind):
+#     docker compose -f deploy/docker-compose.yml up -d
+#
+#   Minimal + Auto-HTTPS Reverse Proxy (Caddy + Let's Encrypt):
+#     OMS_DOMAIN=om.example.com OMACHINE_ADVERTISED_ENDPOINTS=https://om.example.com \
+#       docker compose -f deploy/docker-compose.yml --profile tls up -d
+#
+#   Standard (core + isolated workspace sidecar via Docker Secrets):
+#     docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.standard.yml up -d
+#
+#   Standard + Auto-HTTPS:
+#     OMS_DOMAIN=om.example.com OMACHINE_ADVERTISED_ENDPOINTS=https://om.example.com \
+#       docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.standard.yml --profile tls up -d
+
+name: o-machine
+
+services:
+  oms:
+    image: ${OMS_IMAGE:-ghcr.io/ericsanchezok/o-machine-server:latest}
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.oms
+    restart: unless-stopped
+    init: true
+    command:
+      - serve
+      - --recovery-key-file
+      - /run/handoff/recovery.key
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      OMACHINE_DATA_DIR: /var/lib/o-machine
+      OMACHINE_BIND: 0.0.0.0:8080
+      OMACHINE_LOG_FORMAT: ${OMACHINE_LOG_FORMAT:-json}
+      OMACHINE_LOG_FILE_ENABLED: "false"
+    ports:
+      - "${OMS_HOST_BIND:-127.0.0.1}:${OMS_PORT:-8080}:8080"
+    volumes:
+      - oms_data:/var/lib/o-machine
+    tmpfs:
+      - /run/handoff:uid=10001,gid=10001,mode=0700,size=1m
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - omachine_net
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/livez"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+
+  caddy:
+    image: caddy:2-alpine
+    profiles: ["tls"]
+    restart: unless-stopped
+    depends_on:
+      oms:
+        condition: service_healthy
+    environment:
+      OMS_DOMAIN: ${OMS_DOMAIN:-localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - omachine_net
+
+volumes:
+  oms_data:
+  caddy_data:
+  caddy_config:
+
+networks:
+  omachine_net:
+    driver: bridge
