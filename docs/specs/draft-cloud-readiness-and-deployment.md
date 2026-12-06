@@ -21,9 +21,9 @@ Non-goals for this master plan: multi-tenant SaaS user management inside a singl
 
 Implemented and verified in [0011 — Public-Internet Hardening, Domain-Migration Sync, and Token Lifecycle Hygiene](0011-public-hardening-and-token-hygiene.md).
 
-### Wave 2 — Multi-Client Extension Distribution, Sidecar Secret-File Auth, Packaging & Single-Host Ops (P1 + Single-Host P2)
+### Wave 2 — Multi-Client Extension Distribution, Sidecar Secret-File Auth, Packaging & Single-Host Ops (P1 + Single-Host P2, Implemented)
 
-Promoted to Approved specification: [0012 — Wave 1 Audit Remediation, Single-Host Cloud Ops, Multi-Client Extension Distribution, and Packaging](0012-cloud-ops-extension-distribution-and-packaging.md).
+Implemented and verified in [0012 — Wave 1 Audit Remediation, Single-Host Cloud Ops, Multi-Client Extension Distribution, and Packaging](0012-cloud-ops-extension-distribution-and-packaging.md).
 
 - Note: GUI control-schema self-description (`<namespace>.schema`) is intentionally deferred until Desktop/Mobile GUI development (YAGNI), where it will reuse standard JSON Schema symmetrical with `CapabilitySpec`.
 - Note: Sidecar bootstrap credentials standardized on Docker/Kubernetes/systemd read-only secret file mounts (`[[extensions.external_tokens]]` / `--extension-token-file` + `--token-file`) backed by `Gateway::set_memory_token`, avoiding plaintext secret env-var DSLs.
@@ -55,4 +55,5 @@ Promoted to Approved specification: [0012 — Wave 1 Audit Remediation, Single-H
 ## Evidence
 
 - Wave 1 implemented evidence: [0011-public-hardening-and-token-hygiene.md](0011-public-hardening-and-token-hygiene.md).
-- Waves 2–3 pending until implementation. Baseline code audit references: [crates/gateway/src/server/blobs.rs](../../crates/gateway/src/server/blobs.rs), [crates/gateway/src/server/control.rs](../../crates/gateway/src/server/control.rs), [crates/gateway/src/server/mod.rs](../../crates/gateway/src/server/mod.rs), [crates/gateway/src/client/endpoints.rs](../../crates/gateway/src/client/endpoints.rs), [crates/kernel/src/gateway/auth.rs](../../crates/kernel/src/gateway/auth.rs), [crates/proto/src/extension.rs](../../crates/proto/src/extension.rs), [apps/server/src/layout.rs](../../apps/server/src/layout.rs), [apps/server/src/env.rs](../../apps/server/src/env.rs), [apps/server/src/runtime.rs](../../apps/server/src/runtime.rs), [apps/server/src/extensions/mod.rs](../../apps/server/src/extensions/mod.rs), [apps/cli/src/cli/ext.rs](../../apps/cli/src/cli/ext.rs), [docs/roadmap.md](../roadmap.md).
+- Wave 2 implemented evidence: [0012-cloud-ops-extension-distribution-and-packaging.md](0012-cloud-ops-extension-distribution-and-packaging.md).
+- Wave 3 pending until implementation. Baseline storage & host seams: [crates/storage/src/bundle.rs](../../crates/storage/src/bundle.rs), [crates/storage/src/fs/secret.rs](../../crates/storage/src/fs/secret.rs), [apps/server/src/env.rs](../../apps/server/src/env.rs), [apps/server/src/extensions/mod.rs](../../apps/server/src/extensions/mod.rs), [docs/roadmap.md](../roadmap.md).

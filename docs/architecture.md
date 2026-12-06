@@ -26,7 +26,7 @@ o-machine/
 │   ├── oracle/             # Multi-vendor LLM routing, SSE streaming assembly, and deterministic failover
 │   ├── gateway/            # Pure symmetric HTTP/WS transport layer (`server` feature + low-level `client` transport + extensible WireCodec)
 │   ├── host/               # Feature-split leaf host-OS primitives (default: fs/env/ext constants; optional `tui`, `migrate`, `bundle`, `process`)
-│   └── sdk/                # Unified official zero-kernel SDK (`client` default for apps/scripts, `ext` for bidirectional extensions/nodes, `ext-daemon` for `oms-ext-*`, `ext-cli` for `om-*`)
+│   └── sdk/                # Unified official zero-kernel SDK (`client` default with `RegistryClient` for apps/scripts, `ext` for bidirectional extensions/nodes, `ext-daemon` for `oms-ext-*`, `ext-cli` for `om-*`)
 ├── extensions/             # First-party pluggable extensions (Cargo package naming `om-ext-<id>`) and standard capability packs
 │   ├── memory/             # Hook + Observe extensions (long-term recall, knowledge extraction)
 │   ├── scheduler/          # Persistent cron & reminder component (schedule capabilities + StateStore)
@@ -35,14 +35,14 @@ o-machine/
 │   ├── channels/           # Messaging channel bridges (Feishu, Telegram, webhooks, etc.)
 │   └── device/             # Standard device node capabilities (shell, fs, screen, CUA)
 ├── apps/                   # Shippable multi-platform executables and client surfaces (multi-language)
-│   ├── server/             # Cloud authoritative minimal headless daemon (binary `oms`, package `o-machine-server`, `~/.o-machine-server`, `0600` keystore + AEAD `FsSecretStore`, `OracleHost` `oracle.*` + `oracle.vault`, `ExtensionHost`, default `sqlite_fs` durability + `oms.lock`, startup peer QR pairing)
-│   ├── cli/                # Cross-platform minimal zero-kernel/zero-oracle terminal client & operator console (binary `om`, package `o-machine-cli`, `~/.o-machine`, streaming REPL, ask, `om model` / `om capability` / `om skill` / `om bot watch` / `om ext` lifecycle + `om-<name>` external subcommand dispatch, `0600` token store)
+│   ├── server/             # Cloud authoritative minimal headless daemon (binary `oms`, package `o-machine-server`, `~/.o-machine-server`, `0600` keystore + AEAD `FsSecretStore`, `OracleHost` `oracle.*` + `oracle.vault`, anti-SSRF `ExtensionHost` + Secret-File external tokens, default `sqlite_fs` durability + `oms.lock`, `oms {backup, restore, doctor}`, startup peer QR pairing)
+│   ├── cli/                # Cross-platform minimal zero-kernel/zero-oracle terminal client & operator console (binary `om`, package `o-machine-cli`, `~/.o-machine`, streaming REPL, ask, `om model` / `om capability` / `om skill` / `om bot watch` / `om ext {search, install, ...}` lifecycle + `om-<name>` external subcommand dispatch, `0600` token store)
 │   ├── node/               # Cross-platform lightweight device node daemon (binary `omn`, outbound Extension Plane)
 │   ├── voice/              # Full-duplex realtime voice bridge (e.g. LiveKit / Pipecat)
 │   └── web · desktop · mobile  # Multi-platform visual & companion surfaces
-├── deploy/                 # Multi-platform packaging, installers, and deployment manifests
+├── deploy/                 # Production multi-stage Dockerfiles (`Dockerfile.oms`, `Dockerfile.workspace`), Compose presets (`docker-compose.yml`, `docker-compose.standard.yml`), `Caddyfile`, `systemd`/`launchd` units, and cloud quickstart guide
 ├── docs/                   # Architecture map, testing policy, specs, MADR decisions, postmortems
-└── scripts/                # Deterministic repository governance gates
+└── scripts/                # Deterministic repository governance gates and pure-Node extension packager (`build-extension-bundle.mjs`)
 ```
 
 Within `crates/proto` and `crates/kernel`, dependencies form a strict one-way DAG built bottom-up without cyclic references:
