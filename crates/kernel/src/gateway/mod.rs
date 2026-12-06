@@ -46,7 +46,7 @@ use crate::skill::SkillRegistry;
 use crate::store::{BlobMeta, BlobStore, EventStore, SecretStore, StateStore};
 use crate::telemetry::{RuntimeMetrics, Telemetry};
 
-pub use auth::{TokenPolicy, TokenSummary};
+pub use auth::{AuthenticatedToken, BlobAccessGrant, TokenPolicy, TokenSummary};
 pub use control::{
     ControlContext, ControlNamespace, MAX_CONTROL_NAMESPACE_LEN, is_valid_control_namespace,
 };
@@ -327,14 +327,15 @@ impl Gateway {
         Ok(())
     }
 
-    fn require_blob_permission(&self, token: &str) -> Result<TokenPolicy> {
-        let policy = self.authenticate(token)?;
-        if policy.planes.is_empty() {
+    /// Authorizes an already-authenticated bearer token for Blob Plane access, returning an
+    /// unforgeable [`BlobAccessGrant`] suitable for `O(1)` per-chunk revocation/expiry checks.
+    pub fn authorize_blob(&self, auth: &AuthenticatedToken) -> Result<BlobAccessGrant> {
+        if auth.policy.planes.is_empty() {
             return Err(KernelError::Unauthorized(
                 "token has no plane permissions for blob access".to_owned(),
             ));
         }
-        if let Some(perms) = &policy.extension
+        if let Some(perms) = &auth.policy.extension
             && !perms.allows_syscall(SyscallScope::Storage)
         {
             return Err(KernelError::Unauthorized(format!(
@@ -342,24 +343,60 @@ impl Gateway {
                 perms.extension_id
             )));
         }
-        Ok(policy)
+        Ok(BlobAccessGrant::new(auth.revoked.clone(), auth.expires_at))
+    }
+
+    fn require_blob_grant(&self, token: &str) -> Result<BlobAccessGrant> {
+        let auth = self.authenticate_with_revocation(token)?;
+        self.authorize_blob(&auth)
+    }
+
+    fn ensure_blob_grant_active(&self, grant: &BlobAccessGrant) -> Result<()> {
+        if grant.is_active(self.clock.now_ms()) {
+            Ok(())
+        } else {
+            Err(KernelError::Unauthorized(
+                "bearer token has been revoked or expired".to_owned(),
+            ))
+        }
     }
 
     /// Uploads a raw binary asset over the Control Plane into [`BlobStore`] (ephemeral until pinned).
     pub async fn upload_blob(&self, token: &str, data: BlobData) -> Result<BlobId> {
-        let _ = self.require_blob_permission(token)?;
+        let grant = self.require_blob_grant(token)?;
+        self.upload_blob_granted(&grant, data).await
+    }
+
+    /// Uploads a raw binary asset using a pre-verified [`BlobAccessGrant`].
+    pub async fn upload_blob_granted(
+        &self,
+        grant: &BlobAccessGrant,
+        data: BlobData,
+    ) -> Result<BlobId> {
+        self.ensure_blob_grant_active(grant)?;
         self.blobs.put(data).await
     }
 
     /// Inspects binary asset metadata over the Control Plane without loading payload bytes into RAM.
     pub async fn head_blob(&self, token: &str, id: &BlobId) -> Result<BlobMeta> {
-        let _ = self.require_blob_permission(token)?;
+        let grant = self.require_blob_grant(token)?;
+        self.head_blob_granted(&grant, id).await
+    }
+
+    /// Inspects binary asset metadata using a pre-verified [`BlobAccessGrant`].
+    pub async fn head_blob_granted(
+        &self,
+        grant: &BlobAccessGrant,
+        id: &BlobId,
+    ) -> Result<BlobMeta> {
+        self.ensure_blob_grant_active(grant)?;
         self.blobs.head(id).await
     }
 
     /// Downloads a binary asset over the Control Plane by [`BlobId`].
     pub async fn download_blob(&self, token: &str, id: &BlobId) -> Result<BlobData> {
-        let _ = self.require_blob_permission(token)?;
+        let grant = self.require_blob_grant(token)?;
+        self.ensure_blob_grant_active(&grant)?;
         self.blobs.get(id).await
     }
 
@@ -371,7 +408,21 @@ impl Gateway {
         offset: u64,
         limit: usize,
     ) -> Result<Bytes> {
-        let _ = self.require_blob_permission(token)?;
+        let grant = self.require_blob_grant(token)?;
+        self.download_blob_range_granted(&grant, id, offset, limit)
+            .await
+    }
+
+    /// Reads up to `limit` bytes starting at `offset` using a pre-verified [`BlobAccessGrant`],
+    /// checking revocation and expiry in `O(1)` without re-hashing the bearer token per chunk.
+    pub async fn download_blob_range_granted(
+        &self,
+        grant: &BlobAccessGrant,
+        id: &BlobId,
+        offset: u64,
+        limit: usize,
+    ) -> Result<Bytes> {
+        self.ensure_blob_grant_active(grant)?;
         self.blobs.get_range(id, offset, limit).await
     }
 
@@ -478,16 +529,20 @@ impl Gateway {
         token: &str,
         filter: ObserveFilter,
     ) -> Result<(ObserveSubscription, CancelToken, SourceId)> {
-        let (_, policy, revoked) = self
+        let auth = self
             .tokens
             .authenticate_with_revocation(token, self.clock.now_ms())?;
-        if !policy.planes.control || policy.extension.is_some() {
+        if !auth.policy.planes.control || auth.policy.extension.is_some() {
             return Err(KernelError::Unauthorized(format!(
                 "token for '{}' lacks read-only control observe permission",
-                policy.source_id
+                auth.policy.source_id
             )));
         }
-        Ok((self.observe.subscribe(filter), revoked, policy.source_id))
+        Ok((
+            self.observe.subscribe(filter),
+            auth.revoked,
+            auth.policy.source_id,
+        ))
     }
 
     /// Replaces the [`ObserveFilter`] on an already-authenticated read-only observe stream.
@@ -636,32 +691,21 @@ impl Gateway {
         req: ControlRequest,
         cancel: &CancelToken,
     ) -> ControlResponse {
-        let (caller_token_id, policy, token_revoked) =
-            match self.require_control_permission_with_revocation(token, &req.op) {
-                Ok(triple) => triple,
-                Err(err) => {
-                    return ControlResponse {
-                        ok: false,
-                        payload: json!({
-                            "code": err.code(),
-                            "retryable": err.is_retryable(),
-                            "error": err.to_string(),
-                        }),
-                    };
-                }
-            };
+        let caller = match self.require_control_permission_with_revocation(token, &req.op) {
+            Ok(auth) => auth,
+            Err(err) => {
+                return ControlResponse {
+                    ok: false,
+                    payload: json!({
+                        "code": err.code(),
+                        "retryable": err.is_retryable(),
+                        "error": err.to_string(),
+                    }),
+                };
+            }
+        };
 
-        match dispatch_control_op(
-            self,
-            &caller_token_id,
-            &policy,
-            &token_revoked,
-            cancel,
-            &req.op,
-            req.payload,
-        )
-        .await
-        {
+        match dispatch_control_op(self, &caller, cancel, &req.op, req.payload).await {
             Ok(payload) => ControlResponse { ok: true, payload },
             Err(err) => ControlResponse {
                 ok: false,
@@ -678,19 +722,19 @@ impl Gateway {
         &self,
         token: &str,
         op: &str,
-    ) -> Result<(String, TokenPolicy, CancelToken)> {
-        let (id, policy, revoked) = self
+    ) -> Result<AuthenticatedToken> {
+        let auth = self
             .tokens
             .authenticate_with_revocation(token, self.clock.now_ms())?;
-        if policy.planes.control {
-            return Ok((id, policy, revoked));
+        if auth.policy.planes.control {
+            return Ok(auth);
         }
-        if policy.planes.extension && is_public_readonly_control_op(op) {
-            return Ok((id, policy, revoked));
+        if auth.policy.planes.extension && is_public_readonly_control_op(op) {
+            return Ok(auth);
         }
         Err(KernelError::Unauthorized(format!(
             "token for '{}' lacks control-plane permission for '{op}'",
-            policy.source_id
+            auth.policy.source_id
         )))
     }
 }

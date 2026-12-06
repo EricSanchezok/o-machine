@@ -423,9 +423,10 @@ impl Gateway {
             ));
         }
 
+        let now_ms = self.clock.now_ms();
         let consumed = match self
             .pairings
-            .consume_by_code(self.state.as_ref(), &req.code, self.clock.now_ms())
+            .consume_by_code(self.state.as_ref(), &req.code, now_ms)
             .await
         {
             Ok(consumed) => consumed,
@@ -442,6 +443,7 @@ impl Gateway {
             req.device_kind.as_deref(),
             effective_label.as_deref(),
             &consumed.ticket_id,
+            now_ms,
         )?;
         let token_policy = TokenPolicy {
             source_id: effective_source_id,
@@ -480,12 +482,13 @@ impl Gateway {
         device_kind: Option<&str>,
         effective_label: Option<&str>,
         ticket_id: &str,
+        now_ms: i64,
     ) -> Result<SourceId> {
         if let Some(pinned_id) = pinned {
             return Ok(pinned_id);
         }
         if let Some(requested_id) = requested {
-            if self.tokens.has_source_id(&requested_id) {
+            if self.tokens.has_source_id(&requested_id, now_ms) {
                 return Err(KernelError::InvalidArgument(format!(
                     "requested source_id '{requested_id}' is already bound to an active device token"
                 )));
@@ -516,12 +519,12 @@ impl Gateway {
 
         let base = format!("{kind_slug}:{name_slug}");
         let base_id = SourceId::new(&base)?;
-        if !self.tokens.has_source_id(&base_id) {
+        if !self.tokens.has_source_id(&base_id, now_ms) {
             return Ok(base_id);
         }
         for idx in 2_u32..=999 {
             let candidate = SourceId::new(format!("{base}-{idx}"))?;
-            if !self.tokens.has_source_id(&candidate) {
+            if !self.tokens.has_source_id(&candidate, now_ms) {
                 return Ok(candidate);
             }
         }

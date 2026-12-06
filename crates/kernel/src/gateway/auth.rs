@@ -12,7 +12,7 @@ use std::sync::{Arc, RwLock};
 use proto::SourceId;
 use proto::permissions::{
     CreateTokenRequest, CreatedToken, MAX_TOKEN_ROTATE_GRACE_SECS, MAX_TOKEN_TTL_SECS,
-    RotateTokenRequest, RotatedToken,
+    RotateTokenRequest, RotatedToken, is_valid_control_namespace,
 };
 pub use proto::permissions::{TokenPolicy, TokenSummary};
 use serde::{Deserialize, Serialize};
@@ -27,6 +27,66 @@ use crate::store::StateStore;
 /// `StateStore` key prefix storing hashed [`PersistedTokenRecord`] entries (`kernel:auth:token:<id>`).
 pub(super) const TOKEN_STATE_PREFIX: &str = "kernel:auth:token:";
 const UNSET_TIMESTAMP: i64 = i64::MIN;
+
+/// Verified bearer token credentials returned by [`Gateway::authenticate_with_revocation`].
+#[derive(Clone)]
+pub struct AuthenticatedToken {
+    /// Stable token identifier (`tok_*`, `dev_*`, or `mem:*`).
+    pub id: String,
+    /// Authorized source identity, plane access mask, label, and optional extension permissions.
+    pub policy: TokenPolicy,
+    /// Live cancellation handle fired immediately upon revocation, replacement, or expiry purge.
+    pub revoked: CancelToken,
+    /// Optional Unix-ms expiration timestamp (`None` = non-expiring).
+    pub expires_at: Option<i64>,
+}
+
+impl std::fmt::Debug for AuthenticatedToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthenticatedToken")
+            .field("id", &self.id)
+            .field("source_id", &self.policy.source_id)
+            .field("planes", &self.policy.planes)
+            .field("expires_at", &self.expires_at)
+            .field("revoked", &self.revoked.is_cancelled())
+            .finish()
+    }
+}
+
+/// Unforgeable proof of authenticated and authorized Blob Plane access.
+///
+/// Captures the backing token's live revocation handle and optional expiration so streaming blob
+/// transfers check liveness in `O(1)` per chunk without re-hashing the bearer secret.
+#[derive(Clone)]
+pub struct BlobAccessGrant {
+    revoked: CancelToken,
+    expires_at: Option<i64>,
+}
+
+impl BlobAccessGrant {
+    pub(super) fn new(revoked: CancelToken, expires_at: Option<i64>) -> Self {
+        Self {
+            revoked,
+            expires_at,
+        }
+    }
+
+    /// Returns `true` while the backing bearer token remains unrevoked and unexpired.
+    #[inline]
+    #[must_use]
+    pub fn is_active(&self, now_ms: i64) -> bool {
+        !self.revoked.is_cancelled() && self.expires_at.is_none_or(|exp| now_ms < exp)
+    }
+}
+
+impl std::fmt::Debug for BlobAccessGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BlobAccessGrant")
+            .field("expires_at", &self.expires_at)
+            .field("revoked", &self.revoked.is_cancelled())
+            .finish()
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedTokenRecord {
@@ -81,6 +141,7 @@ impl TokenRecord {
 #[derive(Default)]
 pub(super) struct TokenStore {
     records: RwLock<Vec<TokenRecord>>,
+    op_lock: tokio::sync::Mutex<()>,
 }
 
 impl std::fmt::Debug for TokenStore {
@@ -112,6 +173,7 @@ impl TokenStore {
                 "bearer 'token' must not be empty".to_owned(),
             ));
         }
+        validate_token_policy(&policy)?;
         let digest = sha256_digest(raw_token.as_bytes());
         let id = format!("mem:{}", hex_encode(&digest[..8]));
         let mut records = self
@@ -180,20 +242,23 @@ impl TokenStore {
         &self,
         raw_token: &str,
         now_ms: i64,
-    ) -> Result<(String, TokenPolicy, CancelToken)> {
+    ) -> Result<AuthenticatedToken> {
         let candidate = sha256_digest(raw_token.as_bytes());
         let records = self
             .records
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        let mut matched: Option<(String, TokenPolicy, CancelToken, bool, Arc<AtomicI64>)> = None;
+        let mut matched: Option<(AuthenticatedToken, bool, Arc<AtomicI64>)> = None;
         for rec in records.iter() {
             if ct_eq_32(&candidate, &rec.digest) {
                 matched = Some((
-                    rec.id.clone(),
-                    rec.policy.clone(),
-                    rec.revoked.clone(),
+                    AuthenticatedToken {
+                        id: rec.id.clone(),
+                        policy: rec.policy.clone(),
+                        revoked: rec.revoked.clone(),
+                        expires_at: rec.expires_at,
+                    },
                     rec.is_expired(now_ms),
                     Arc::clone(&rec.last_used_at),
                 ));
@@ -203,7 +268,7 @@ impl TokenStore {
         if raw_token.is_empty() {
             return Err(KernelError::Unauthorized("missing bearer token".to_owned()));
         }
-        let Some((id, policy, revoked, expired, last_used_at)) = matched else {
+        let Some((auth, expired, last_used_at)) = matched else {
             return Err(KernelError::Unauthorized("invalid bearer token".to_owned()));
         };
         if expired {
@@ -212,7 +277,7 @@ impl TokenStore {
             ));
         }
         last_used_at.fetch_max(now_ms, Ordering::Relaxed);
-        Ok((id, policy, revoked))
+        Ok(auth)
     }
 
     pub(super) fn authenticate_with_id(
@@ -221,7 +286,7 @@ impl TokenStore {
         now_ms: i64,
     ) -> Result<(String, TokenPolicy)> {
         self.authenticate_with_revocation(raw_token, now_ms)
-            .map(|(id, policy, _)| (id, policy))
+            .map(|auth| (auth.id, auth.policy))
     }
 
     pub(super) fn authenticate(&self, raw_token: &str, now_ms: i64) -> Result<TokenPolicy> {
@@ -237,8 +302,69 @@ impl TokenStore {
         policy: TokenPolicy,
         created_at: i64,
         expires_at: Option<i64>,
-    ) -> Result<TokenSummary> {
+    ) -> Result<(TokenSummary, bool)> {
+        let _op = self.op_lock.lock().await;
+        self.put_persisted_token_locked(state, id, digest, policy, created_at, expires_at)
+            .await
+    }
+
+    pub(super) async fn put_persisted_token_checked(
+        &self,
+        state: &dyn StateStore,
+        caller: &AuthenticatedToken,
+        id: &str,
+        digest: [u8; 32],
+        policy: TokenPolicy,
+        created_at: i64,
+    ) -> Result<(TokenSummary, bool)> {
         validate_token_id(id)?;
+        validate_token_policy(&policy)?;
+        if caller.expires_at.is_some() {
+            return Err(KernelError::Unauthorized(
+                "expiring bearer token cannot persist non-expiring tokens via token.put".to_owned(),
+            ));
+        }
+        if !caller.policy.planes.contains(policy.planes) {
+            return Err(KernelError::Unauthorized(format!(
+                "caller planes '{}' cannot grant broader planes '{}'",
+                caller.policy.planes, policy.planes
+            )));
+        }
+
+        let _op = self.op_lock.lock().await;
+        let existing_planes = {
+            let records = self
+                .records
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            records
+                .iter()
+                .find(|rec| rec.persisted && rec.id == id)
+                .map(|rec| rec.policy.planes)
+        };
+        if let Some(prev_planes) = existing_planes
+            && !caller.policy.planes.contains(prev_planes)
+        {
+            return Err(KernelError::Unauthorized(format!(
+                "caller planes '{}' cannot overwrite token '{id}' with planes '{prev_planes}'",
+                caller.policy.planes
+            )));
+        }
+        self.put_persisted_token_locked(state, id, digest, policy, created_at, None)
+            .await
+    }
+
+    async fn put_persisted_token_locked(
+        &self,
+        state: &dyn StateStore,
+        id: &str,
+        digest: [u8; 32],
+        policy: TokenPolicy,
+        created_at: i64,
+        expires_at: Option<i64>,
+    ) -> Result<(TokenSummary, bool)> {
+        validate_token_id(id)?;
+        validate_token_policy(&policy)?;
         {
             let records = self
                 .records
@@ -278,17 +404,36 @@ impl TokenStore {
             revoked: CancelToken::new(),
         };
         let summary = new_rec.summary();
-        let mut records = self
-            .records
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Replace any previous record for `id` and drop any in-memory shadow sharing `digest`.
-        records.retain(|rec| rec.id != id && (rec.persisted || !ct_eq_32(&rec.digest, &digest)));
-        records.push(new_rec);
-        Ok(summary)
+        let (replaced_revocations, replaced_existing_id) = {
+            let mut records = self
+                .records
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut replaced = Vec::new();
+            let mut had_same_id = false;
+            // Replace any previous record for `id` and drop any in-memory shadow sharing `digest`.
+            records.retain(|rec| {
+                if rec.id == id {
+                    had_same_id = true;
+                    replaced.push(rec.revoked.clone());
+                    false
+                } else if !rec.persisted && ct_eq_32(&rec.digest, &digest) {
+                    replaced.push(rec.revoked.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            records.push(new_rec);
+            (replaced, had_same_id)
+        };
+        for revoked in &replaced_revocations {
+            revoked.cancel();
+        }
+        Ok((summary, replaced_existing_id))
     }
 
-    pub(super) async fn tighten_persisted_expiry(
+    async fn tighten_persisted_expiry_locked(
         &self,
         state: &dyn StateStore,
         id: &str,
@@ -338,35 +483,139 @@ impl TokenStore {
         Ok(Some(effective))
     }
 
-    pub(super) fn get_persisted_snapshot(
+    pub(super) async fn rotate_persisted_token(
         &self,
-        id: &str,
+        state: &dyn StateStore,
+        caller_token_id: &str,
+        caller_check: Option<&AuthenticatedToken>,
+        req: RotateTokenRequest,
         now_ms: i64,
-    ) -> Result<Option<(TokenPolicy, Option<i64>, bool)>> {
-        let records = self
-            .records
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(rec) = records.iter().find(|rec| rec.id == id) else {
-            return Ok(None);
-        };
-        if !rec.persisted {
+    ) -> Result<(RotatedToken, bool)> {
+        let requested_expires_at = compute_expires_at(now_ms, req.ttl_secs)?;
+        let grace_secs = req.grace_secs.unwrap_or(0);
+        if grace_secs > MAX_TOKEN_ROTATE_GRACE_SECS {
             return Err(KernelError::InvalidArgument(format!(
-                "in-memory token '{id}' cannot be rotated"
+                "grace_secs ({grace_secs}) must not exceed {MAX_TOKEN_ROTATE_GRACE_SECS}"
             )));
         }
-        Ok(Some((
-            rec.policy.clone(),
-            rec.expires_at,
-            rec.is_expired(now_ms),
-        )))
+
+        let target_id = req
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(caller_token_id);
+
+        let _op = self.op_lock.lock().await;
+        let (policy, existing_exp, expired) = {
+            let records = self
+                .records
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(rec) = records.iter().find(|rec| rec.id == target_id) else {
+                return Err(KernelError::NotFound(format!(
+                    "persisted bearer token '{target_id}' not found"
+                )));
+            };
+            if !rec.persisted {
+                return Err(KernelError::InvalidArgument(format!(
+                    "in-memory token '{target_id}' cannot be rotated"
+                )));
+            }
+            (rec.policy.clone(), rec.expires_at, rec.is_expired(now_ms))
+        };
+        if expired {
+            return Err(KernelError::Unauthorized(format!(
+                "bearer token '{target_id}' has already expired"
+            )));
+        }
+
+        if let Some(caller) = caller_check
+            && target_id != caller.id
+            && !caller.policy.planes.contains(policy.planes)
+        {
+            return Err(KernelError::Unauthorized(format!(
+                "caller planes '{}' cannot rotate token '{target_id}' with planes '{}'",
+                caller.policy.planes, policy.planes
+            )));
+        }
+
+        // Preserve existing expiry when `req.ttl_secs` is omitted; enforce monotonic TTL cap when
+        // the caller itself is an expiring token.
+        let new_expires_at = requested_expires_at.or(existing_exp);
+        if let Some(caller) = caller_check
+            && let Some(cap) = caller.expires_at
+            && new_expires_at.is_none_or(|exp| exp > cap)
+        {
+            return Err(KernelError::Unauthorized(
+                "expiring bearer token cannot extend token expiration beyond its own expires_at"
+                    .to_owned(),
+            ));
+        }
+
+        let new_id = generate_random_secret("tok_", 12);
+        let new_secret = generate_random_secret("om_tok_", 32);
+        let new_digest = sha256_digest(new_secret.as_bytes());
+        let (summary, _) = self
+            .put_persisted_token_locked(state, &new_id, new_digest, policy, now_ms, new_expires_at)
+            .await?;
+
+        let (previous_expires_at, should_evict_previous) = self
+            .finalize_rotation_previous_locked(state, target_id, &new_id, grace_secs, now_ms)
+            .await?;
+
+        Ok((
+            RotatedToken {
+                token: new_secret,
+                summary,
+                previous_id: target_id.to_owned(),
+                previous_expires_at,
+            },
+            should_evict_previous,
+        ))
+    }
+
+    async fn finalize_rotation_previous_locked(
+        &self,
+        state: &dyn StateStore,
+        target_id: &str,
+        new_id: &str,
+        grace_secs: u64,
+        now_ms: i64,
+    ) -> Result<(Option<i64>, bool)> {
+        let step_res = if grace_secs == 0 {
+            self.revoke_persisted_token_locked(state, target_id)
+                .await
+                .map(|_| (None, true))
+        } else {
+            let grace_ms = i64::try_from(grace_secs.saturating_mul(1000)).unwrap_or(i64::MAX);
+            let grace_deadline = now_ms.saturating_add(grace_ms);
+            self.tighten_persisted_expiry_locked(state, target_id, grace_deadline)
+                .await
+                .map(|effective| (effective, false))
+        };
+        match step_res {
+            Ok(outcome) => Ok(outcome),
+            Err(err) => {
+                if let Err(rb_err) = self.revoke_persisted_token_locked(state, new_id).await {
+                    tracing::warn!(
+                        new_id = %new_id,
+                        error = %rb_err,
+                        "failed to roll back newly minted replacement token after rotation error"
+                    );
+                }
+                Err(err)
+            }
+        }
     }
 
     pub(super) async fn flush_last_used(
         &self,
         state: &dyn StateStore,
         min_interval_ms: i64,
+        now_ms: i64,
     ) -> Result<usize> {
+        let _op = self.op_lock.lock().await;
         let dirty: Vec<(TokenRecord, i64)> = {
             let records = self
                 .records
@@ -374,7 +623,7 @@ impl TokenStore {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             records
                 .iter()
-                .filter(|rec| rec.persisted)
+                .filter(|rec| rec.persisted && !rec.is_expired(now_ms))
                 .filter_map(|rec| {
                     let live = rec.last_used_at.load(Ordering::Relaxed);
                     if live == UNSET_TIMESTAMP {
@@ -416,6 +665,7 @@ impl TokenStore {
         state: &dyn StateStore,
         now_ms: i64,
     ) -> Result<Vec<(String, CancelToken)>> {
+        let _op = self.op_lock.lock().await;
         let expired: Vec<(String, bool, CancelToken)> = {
             let mut records = self
                 .records
@@ -451,6 +701,39 @@ impl TokenStore {
         &self,
         state: &dyn StateStore,
         id: &str,
+        caller_check: Option<&AuthenticatedToken>,
+    ) -> Result<bool> {
+        validate_token_id(id)?;
+        let _op = self.op_lock.lock().await;
+        if let Some(caller) = caller_check
+            && id != caller.id
+        {
+            let target_planes = {
+                let records = self
+                    .records
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                records
+                    .iter()
+                    .find(|rec| rec.persisted && rec.id == id)
+                    .map(|rec| rec.policy.planes)
+            };
+            if let Some(planes) = target_planes
+                && !caller.policy.planes.contains(planes)
+            {
+                return Err(KernelError::Unauthorized(format!(
+                    "caller planes '{}' cannot revoke token '{id}' with planes '{planes}'",
+                    caller.policy.planes
+                )));
+            }
+        }
+        self.revoke_persisted_token_locked(state, id).await
+    }
+
+    async fn revoke_persisted_token_locked(
+        &self,
+        state: &dyn StateStore,
+        id: &str,
     ) -> Result<bool> {
         validate_token_id(id)?;
         let key = format!("{TOKEN_STATE_PREFIX}{id}");
@@ -483,6 +766,7 @@ impl TokenStore {
         state: &dyn StateStore,
         now_ms: i64,
     ) -> Result<usize> {
+        let _op = self.op_lock.lock().await;
         let rows = state.scan_all(TOKEN_STATE_PREFIX).await?;
         let mut loaded = Vec::with_capacity(rows.len());
         let mut expired_keys = Vec::new();
@@ -536,12 +820,12 @@ impl TokenStore {
             .count()
     }
 
-    pub(super) fn has_source_id(&self, source_id: &SourceId) -> bool {
+    pub(super) fn has_source_id(&self, source_id: &SourceId, now_ms: i64) -> bool {
         self.records
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
-            .any(|rec| &rec.policy.source_id == source_id)
+            .any(|rec| !rec.is_expired(now_ms) && &rec.policy.source_id == source_id)
     }
 
     pub(super) fn list_summaries(&self, now_ms: i64) -> Vec<TokenSummary> {
@@ -578,6 +862,9 @@ impl Gateway {
     }
 
     /// Persists a SHA-256-hashed bearer token under `id` in [`StateStore`] and activates it immediately.
+    ///
+    /// If `id` replaces an existing persisted token, active Data/Extension sessions bound to the
+    /// previous token record are evicted immediately.
     pub async fn put_token(&self, id: &str, token: &str, policy: TokenPolicy) -> Result<()> {
         if token.is_empty() {
             return Err(KernelError::InvalidArgument(
@@ -585,7 +872,7 @@ impl Gateway {
             ));
         }
         let digest = sha256_digest(token.as_bytes());
-        let _ = self
+        let (_, replaced) = self
             .tokens
             .put_persisted_token(
                 self.state.as_ref(),
@@ -596,27 +883,77 @@ impl Gateway {
                 None,
             )
             .await?;
+        if replaced {
+            for owner in self.evict_sessions_for_token_sync(id) {
+                self.skills.clear_remote_skill_pins(&owner).await;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn put_token_digest_for_caller(
+        &self,
+        caller: &AuthenticatedToken,
+        id: &str,
+        digest: [u8; 32],
+        policy: TokenPolicy,
+    ) -> Result<()> {
+        let (_, replaced) = self
+            .tokens
+            .put_persisted_token_checked(
+                self.state.as_ref(),
+                caller,
+                id,
+                digest,
+                policy,
+                self.clock.now_ms(),
+            )
+            .await?;
+        if replaced {
+            for owner in self.evict_sessions_for_token_sync(id) {
+                self.skills.clear_remote_skill_pins(&owner).await;
+            }
+        }
         Ok(())
     }
 
     /// Mints and persists a brand-new 256-bit scoped bearer token directly without a pairing ticket.
     pub async fn create_token(&self, req: CreateTokenRequest) -> Result<CreatedToken> {
-        if req.planes.is_empty() {
-            return Err(KernelError::InvalidArgument(
-                "token policy must grant at least one plane permission".to_owned(),
-            ));
-        }
-        if let Some(perms) = &req.extension {
-            let expected = perms.extension_id.source_id();
-            if req.source_id != expected {
-                return Err(KernelError::InvalidArgument(format!(
-                    "extension token source_id '{}' must match canonical '{expected}'",
-                    req.source_id
-                )));
-            }
-        }
+        self.create_token_inner(None, req).await
+    }
+
+    pub(super) async fn create_token_for_caller(
+        &self,
+        caller: &AuthenticatedToken,
+        req: CreateTokenRequest,
+    ) -> Result<CreatedToken> {
+        self.create_token_inner(Some(caller), req).await
+    }
+
+    async fn create_token_inner(
+        &self,
+        caller: Option<&AuthenticatedToken>,
+        req: CreateTokenRequest,
+    ) -> Result<CreatedToken> {
         let now_ms = self.clock.now_ms();
         let expires_at = compute_expires_at(now_ms, req.ttl_secs)?;
+        if let Some(caller) = caller {
+            if !caller.policy.planes.contains(req.planes) {
+                return Err(KernelError::Unauthorized(format!(
+                    "caller planes '{}' cannot mint broader planes '{}'",
+                    caller.policy.planes, req.planes
+                )));
+            }
+            if let Some(cap) = caller.expires_at
+                && expires_at.is_none_or(|exp| exp > cap)
+            {
+                return Err(KernelError::Unauthorized(
+                    "expiring bearer token cannot mint a token that outlives its own expires_at"
+                        .to_owned(),
+                ));
+            }
+        }
+
         let label = req
             .label
             .as_deref()
@@ -629,10 +966,12 @@ impl Gateway {
             label,
             extension: req.extension,
         };
+        validate_token_policy(&policy)?;
+
         let id = generate_random_secret("tok_", 12);
         let secret = generate_random_secret("om_tok_", 32);
         let digest = sha256_digest(secret.as_bytes());
-        let summary = self
+        let (summary, _) = self
             .tokens
             .put_persisted_token(self.state.as_ref(), &id, digest, policy, now_ms, expires_at)
             .await?;
@@ -652,82 +991,55 @@ impl Gateway {
     /// Atomically rotates a persisted bearer token (or the caller's own token when `req.id` is `None`).
     ///
     /// Persists the replacement token before revoking or tightening the previous token so storage
-    /// failures never lock the operator out. When `grace_secs` is `None` or `Some(0)`, the previous
-    /// token is revoked immediately and its active sessions are evicted; when `grace_secs` is
-    /// `1..=MAX_TOKEN_ROTATE_GRACE_SECS`, the previous token's `expires_at` is tightened so in-flight
-    /// services can cut over with zero downtime.
+    /// failures never lock the operator out (and rolls back the replacement if step 2 fails).
+    /// When `req.ttl_secs` is `None`, the target token's existing `expires_at` is preserved.
     pub async fn rotate_token(
         &self,
         caller_token_id: &str,
         req: RotateTokenRequest,
     ) -> Result<RotatedToken> {
+        self.rotate_token_inner(caller_token_id, None, req).await
+    }
+
+    pub(super) async fn rotate_token_for_caller(
+        &self,
+        caller: &AuthenticatedToken,
+        req: RotateTokenRequest,
+    ) -> Result<RotatedToken> {
+        self.rotate_token_inner(&caller.id, Some(caller), req).await
+    }
+
+    async fn rotate_token_inner(
+        &self,
+        caller_token_id: &str,
+        caller_check: Option<&AuthenticatedToken>,
+        req: RotateTokenRequest,
+    ) -> Result<RotatedToken> {
         let now_ms = self.clock.now_ms();
-        let new_expires_at = compute_expires_at(now_ms, req.ttl_secs)?;
         let grace_secs = req.grace_secs.unwrap_or(0);
-        if grace_secs > MAX_TOKEN_ROTATE_GRACE_SECS {
-            return Err(KernelError::InvalidArgument(format!(
-                "grace_secs ({grace_secs}) must not exceed {MAX_TOKEN_ROTATE_GRACE_SECS}"
-            )));
-        }
-
-        let target_id = req
-            .id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(caller_token_id);
-        let Some((policy, _existing_exp, expired)) =
-            self.tokens.get_persisted_snapshot(target_id, now_ms)?
-        else {
-            return Err(KernelError::NotFound(format!(
-                "persisted bearer token '{target_id}' not found"
-            )));
-        };
-        if expired {
-            return Err(KernelError::Unauthorized(format!(
-                "bearer token '{target_id}' has already expired"
-            )));
-        }
-
-        let new_id = generate_random_secret("tok_", 12);
-        let new_secret = generate_random_secret("om_tok_", 32);
-        let new_digest = sha256_digest(new_secret.as_bytes());
-        let summary = self
+        let (rotated, evict_prev) = self
             .tokens
-            .put_persisted_token(
+            .rotate_persisted_token(
                 self.state.as_ref(),
-                &new_id,
-                new_digest,
-                policy,
+                caller_token_id,
+                caller_check,
+                req,
                 now_ms,
-                new_expires_at,
             )
             .await?;
-
-        let previous_expires_at = if grace_secs == 0 {
-            let _ = self.revoke_token(target_id).await?;
-            None
-        } else {
-            let grace_ms = i64::try_from(grace_secs.saturating_mul(1000)).unwrap_or(i64::MAX);
-            let grace_deadline = now_ms.saturating_add(grace_ms);
-            self.tokens
-                .tighten_persisted_expiry(self.state.as_ref(), target_id, grace_deadline)
-                .await?
-        };
-
+        if evict_prev {
+            for owner in self.evict_sessions_for_token_sync(&rotated.previous_id) {
+                self.skills.clear_remote_skill_pins(&owner).await;
+            }
+        }
         tracing::info!(
-            previous_id = %target_id,
-            new_id = %summary.id,
-            source_id = %summary.policy.source_id,
+            previous_id = %rotated.previous_id,
+            new_id = %rotated.summary.id,
+            source_id = %rotated.summary.policy.source_id,
             grace_secs,
             "persisted bearer token rotated"
         );
-        Ok(RotatedToken {
-            token: new_secret,
-            summary,
-            previous_id: target_id.to_owned(),
-            previous_expires_at,
-        })
+        Ok(rotated)
     }
 
     /// Returns non-secret summaries of all currently active, unexpired bearer tokens.
@@ -740,7 +1052,7 @@ impl Gateway {
     /// activity advanced by at least `min_interval_ms` since the last flush.
     pub async fn flush_token_usage(&self, min_interval_ms: i64) -> Result<usize> {
         self.tokens
-            .flush_last_used(self.state.as_ref(), min_interval_ms)
+            .flush_last_used(self.state.as_ref(), min_interval_ms, self.clock.now_ms())
             .await
     }
 
@@ -763,9 +1075,25 @@ impl Gateway {
     /// Revokes a persisted bearer token by `id` from [`StateStore`] and live memory, and
     /// immediately evicts any active Data/Extension sessions authenticated by that token.
     pub async fn revoke_token(&self, id: &str) -> Result<bool> {
+        self.revoke_token_inner(id, None).await
+    }
+
+    pub(super) async fn revoke_token_for_caller(
+        &self,
+        caller: &AuthenticatedToken,
+        id: &str,
+    ) -> Result<bool> {
+        self.revoke_token_inner(id, Some(caller)).await
+    }
+
+    async fn revoke_token_inner(
+        &self,
+        id: &str,
+        caller_check: Option<&AuthenticatedToken>,
+    ) -> Result<bool> {
         let revoked = self
             .tokens
-            .revoke_persisted_token(self.state.as_ref(), id)
+            .revoke_persisted_token(self.state.as_ref(), id, caller_check)
             .await?;
         if revoked {
             for owner in self.evict_sessions_for_token_sync(id) {
@@ -799,6 +1127,38 @@ impl Gateway {
     pub fn authenticate(&self, token: &str) -> Result<TokenPolicy> {
         self.tokens.authenticate(token, self.clock.now_ms())
     }
+
+    /// Validates `token` in constant time and returns its full [`AuthenticatedToken`] metadata,
+    /// including its live revocation handle and expiration timestamp.
+    pub fn authenticate_with_revocation(&self, token: &str) -> Result<AuthenticatedToken> {
+        self.tokens
+            .authenticate_with_revocation(token, self.clock.now_ms())
+    }
+}
+
+fn validate_token_policy(policy: &TokenPolicy) -> Result<()> {
+    if policy.planes.is_empty() {
+        return Err(KernelError::InvalidArgument(
+            "token policy must grant at least one plane permission".to_owned(),
+        ));
+    }
+    if let Some(perms) = &policy.extension {
+        let expected = perms.extension_id.source_id();
+        if policy.source_id != expected {
+            return Err(KernelError::InvalidArgument(format!(
+                "extension token source_id '{}' must match canonical '{expected}'",
+                policy.source_id
+            )));
+        }
+        for ns in &perms.control_namespaces {
+            if !is_valid_control_namespace(ns) {
+                return Err(KernelError::InvalidArgument(format!(
+                    "invalid or reserved extension control namespace '{ns}'"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn compute_expires_at(now_ms: i64, ttl_secs: Option<u64>) -> Result<Option<i64>> {

@@ -44,15 +44,16 @@ pub use extension::{
     sha256_hex,
 };
 pub use extension::{
-    OMACHINE_CLI_ENV_DIR, OMACHINE_CLI_ENV_ENDPOINT, OMACHINE_CLI_ENV_JSON,
-    OMACHINE_CLI_ENV_MACHINE, OMACHINE_CLI_ENV_MACHINE_ID, OMACHINE_CLI_ENV_TOKEN,
-    OMACHINE_ENV_PREFIX, OMACHINE_EXT_DATA_DIR, OMACHINE_EXT_ENDPOINT, OMACHINE_EXT_ID,
-    OMACHINE_EXT_SOURCE_ID, OMACHINE_EXT_TOKEN, OMACHINE_EXT_WORKSPACE_DIR,
+    OMACHINE_CLI_ENV_ALLOW_INSECURE_HTTP, OMACHINE_CLI_ENV_DIR, OMACHINE_CLI_ENV_ENDPOINT,
+    OMACHINE_CLI_ENV_JSON, OMACHINE_CLI_ENV_MACHINE, OMACHINE_CLI_ENV_MACHINE_ID,
+    OMACHINE_CLI_ENV_TOKEN, OMACHINE_ENV_PREFIX, OMACHINE_EXT_DATA_DIR, OMACHINE_EXT_ENDPOINT,
+    OMACHINE_EXT_ID, OMACHINE_EXT_SOURCE_ID, OMACHINE_EXT_TOKEN, OMACHINE_EXT_WORKSPACE_DIR,
     SAFE_CHILD_BASELINE_ENV_KEYS, install_executable_atomic,
 };
 pub use fs::{
-    ensure_secure_dir, normalize_lexical, verify_secret_file_permissions, write_bytes_atomic,
-    write_executable_0700_atomic, write_json_atomic, write_secret_0600_atomic,
+    ensure_secure_dir, normalize_lexical, verify_secret_file_not_world_readable,
+    verify_secret_file_permissions, write_bytes_atomic, write_executable_0700_atomic,
+    write_json_atomic, write_secret_0600_atomic, write_secret_0600_create_new,
 };
 #[cfg(feature = "migrate")]
 pub use migrate::{

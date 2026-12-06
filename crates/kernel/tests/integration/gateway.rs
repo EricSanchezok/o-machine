@@ -1799,36 +1799,44 @@ async fn token_create_rotate_expiry_last_used_and_status_platform() -> TestResul
     assert_eq!(found.last_used_at, Some(h.clock.now_ms()));
     assert!(gw.flush_token_usage(0).await? >= 1);
 
-    // `token.rotate` with a grace window issues a replacement secret while keeping the old one
-    // valid until the grace deadline, then rejecting it deterministically once the clock advances.
-    let grace_resp = ctl(
+    // Expiring token cannot self-extend; omitting `ttl_secs` preserves `expires_at`.
+    let extend_denied = ctl(
         &h,
         &created.token,
         "token.rotate",
         json!({ "grace_secs": 10, "ttl_secs": 120 }),
     )
     .await;
+    assert!(!extend_denied.ok && extend_denied.payload["code"] == "unauthorized");
+
+    let grace_resp = ctl(
+        &h,
+        &created.token,
+        "token.rotate",
+        json!({ "grace_secs": 10 }),
+    )
+    .await;
     assert!(grace_resp.ok, "{:?}", grace_resp.payload);
     let rotated_grace: proto::RotatedToken = serde_json::from_value(grace_resp.payload)?;
     assert_eq!(rotated_grace.previous_id, created.summary.id);
+    assert_eq!(rotated_grace.summary.expires_at, created.summary.expires_at);
     assert_eq!(
         rotated_grace.previous_expires_at,
         Some(h.clock.now_ms() + 10_000)
     );
-    assert!(gw.authenticate(&created.token).is_ok());
-    assert!(gw.authenticate(&rotated_grace.token).is_ok());
+    assert!(
+        gw.authenticate(&created.token).is_ok() && gw.authenticate(&rotated_grace.token).is_ok()
+    );
 
     h.clock.advance_ms(10_000);
-    let exp_err = gw
-        .authenticate(&created.token)
-        .err()
-        .ok_or("expected old grace token to expire")?;
-    assert_eq!(exp_err.code(), "unauthorized");
+    assert_eq!(
+        gw.authenticate(&created.token).err().map(|e| e.code()),
+        Some("unauthorized")
+    );
     assert!(gw.authenticate(&rotated_grace.token).is_ok());
     assert_eq!(gw.purge_expired_tokens().await?, 1);
 
-    // `token.rotate` with default `grace_secs = 0` immediately revokes the previous secret and
-    // cancels any open observe stream bound to it.
+    // Default `grace_secs = 0` immediately revokes the previous secret and cancels observe streams.
     let (_sub, obs_revoked, _) = gw.open_observe_stream(
         &rotated_grace.token,
         proto::observe::ObserveFilter::default(),
@@ -1838,13 +1846,216 @@ async fn token_create_rotate_expiry_last_used_and_status_platform() -> TestResul
     assert!(immediate_resp.ok, "{:?}", immediate_resp.payload);
     let rotated_now: proto::RotatedToken = serde_json::from_value(immediate_resp.payload)?;
     assert_eq!(rotated_now.previous_expires_at, None);
+    assert_eq!(rotated_now.summary.expires_at, created.summary.expires_at);
     assert!(obs_revoked.is_cancelled());
-    assert!(gw.authenticate(&rotated_grace.token).is_err());
-    assert!(gw.authenticate(&rotated_now.token).is_ok());
+    assert!(
+        gw.authenticate(&rotated_grace.token).is_err()
+            && gw.authenticate(&rotated_now.token).is_ok()
+    );
 
-    // Ephemeral in-memory tokens cannot be rotated.
     gw.set_memory_token("mem-secret", TokenPolicy::full(SourceId::new("cli:mem")?))?;
-    let mem_rot = ctl(&h, "mem-secret", "token.rotate", json!({})).await;
-    assert!(!mem_rot.ok);
+    assert!(!ctl(&h, "mem-secret", "token.rotate", json!({})).await.ok);
+    Ok(())
+}
+
+#[tokio::test]
+async fn token_and_pair_enforce_privilege_attenuation() -> TestResult {
+    let h = TestHarness::new();
+    let gw = h.kernel.gateway();
+    gw.init_ephemeral_identity(
+        Some("Node".to_owned()),
+        None,
+        vec!["https://node.example.com".to_owned()],
+    )
+    .await?;
+    gw.put_token(
+        "root-full",
+        "tok-root-full",
+        TokenPolicy::full(SourceId::new("cli:root")?),
+    )
+    .await?;
+    gw.put_token(
+        "ctl-only",
+        "tok-ctl-only",
+        TokenPolicy::control_only(SourceId::new("cli:ctl")?),
+    )
+    .await?;
+
+    let denied_ops = [
+        (
+            "token.create",
+            json!({ "source_id": "cli:esc", "planes": { "data": true, "control": true, "extension": true } }),
+        ),
+        (
+            "token.put",
+            json!({ "id": "forged", "token": "tok-forged", "policy": { "source_id": "cli:f", "planes": { "data": true, "control": true, "extension": true } } }),
+        ),
+        (
+            "token.put",
+            json!({ "id": "root-full", "token": "tok-hijack", "policy": { "source_id": "cli:ctl", "planes": { "data": false, "control": true, "extension": false } } }),
+        ),
+        ("token.rotate", json!({ "id": "root-full" })),
+        ("token.revoke", json!({ "id": "root-full" })),
+        (
+            "pair.create",
+            json!({ "planes": { "data": true, "control": true, "extension": true } }),
+        ),
+    ];
+    for (op, body) in denied_ops {
+        let resp = ctl(&h, "tok-ctl-only", op, body).await;
+        assert!(!resp.ok, "expected CONTROL_ONLY to be denied for {op}");
+        assert_eq!(resp.payload["code"], "unauthorized");
+    }
+
+    let ok_pair = ctl(
+        &h,
+        "tok-ctl-only",
+        "pair.create",
+        json!({ "planes": { "data": false, "control": true, "extension": false } }),
+    )
+    .await;
+    assert!(ok_pair.ok, "{:?}", ok_pair.payload);
+
+    let mut bad_perms = proto::ExtensionPermissions::minimal(proto::ExtensionId::new("evil")?);
+    bad_perms.upcalls.insert(proto::UpcallKind::Control);
+    bad_perms.control_namespaces.insert("token".to_owned());
+    let bad_ns_resp = ctl(
+        &h,
+        "tok-root-full",
+        "token.create",
+        json!({
+            "source_id": "ext:evil",
+            "planes": { "data": false, "control": false, "extension": true },
+            "extension": bad_perms
+        }),
+    )
+    .await;
+    assert!(!bad_ns_resp.ok && bad_ns_resp.payload["code"] == "invalid_argument");
+
+    let exp_resp = ctl(
+        &h,
+        "tok-root-full",
+        "token.create",
+        json!({
+            "source_id": "cli:temp-admin",
+            "planes": { "data": true, "control": true, "extension": true },
+            "ttl_secs": 30
+        }),
+    )
+    .await;
+    let exp_full: proto::CreatedToken = serde_json::from_value(exp_resp.payload)?;
+    let child_denied = ctl(
+        &h,
+        &exp_full.token,
+        "token.create",
+        json!({ "source_id": "cli:imm", "planes": { "data": false, "control": true, "extension": false } }),
+    )
+    .await;
+    assert!(!child_denied.ok && child_denied.payload["code"] == "unauthorized");
+    let pair_denied = ctl(
+        &h,
+        &exp_full.token,
+        "pair.create",
+        json!({ "planes": { "data": false, "control": true, "extension": false } }),
+    )
+    .await;
+    assert!(!pair_denied.ok && pair_denied.payload["code"] == "unauthorized");
+    Ok(())
+}
+
+#[tokio::test]
+async fn token_put_eviction_and_dedicated_auth_maintenance_work() -> TestResult {
+    let cfg = kernel::KernelConfig {
+        blob_sweep_interval: std::time::Duration::ZERO,
+        auth_maintenance_interval: std::time::Duration::from_millis(20),
+        metrics_sample_interval: std::time::Duration::ZERO,
+        ..kernel::KernelConfig::default()
+    };
+    let h = TestHarness::with_config(cfg);
+    let gw = h.kernel.gateway();
+    gw.init_ephemeral_identity(
+        Some("Node".to_owned()),
+        None,
+        vec!["https://node.example.com".to_owned()],
+    )
+    .await?;
+    gw.put_token(
+        "root-full",
+        "tok-root-full",
+        TokenPolicy::full(SourceId::new("cli:root")?),
+    )
+    .await?;
+    gw.put_token(
+        "ctl-only",
+        "tok-ctl-only",
+        TokenPolicy::control_only(SourceId::new("cli:ctl")?),
+    )
+    .await?;
+
+    let (_sub, obs_revoked, _) =
+        gw.open_observe_stream("tok-ctl-only", proto::observe::ObserveFilter::default())?;
+    assert!(!obs_revoked.is_cancelled());
+    let replace_resp = ctl(
+        &h,
+        "tok-root-full",
+        "token.put",
+        json!({
+            "id": "ctl-only",
+            "token": "tok-ctl-only-v2",
+            "policy": {
+                "source_id": "cli:ctl",
+                "planes": { "data": false, "control": true, "extension": false }
+            }
+        }),
+    )
+    .await;
+    assert!(replace_resp.ok, "{:?}", replace_resp.payload);
+    assert!(obs_revoked.is_cancelled());
+    assert!(gw.authenticate("tok-ctl-only").is_err() && gw.authenticate("tok-ctl-only-v2").is_ok());
+
+    let exp_full = gw
+        .create_token(proto::permissions::CreateTokenRequest {
+            source_id: SourceId::new("cli:temp-admin")?,
+            planes: proto::PlaneAccess::FULL,
+            label: None,
+            extension: None,
+            ttl_secs: Some(30),
+        })
+        .await?;
+    let (_sub2, exp_obs_revoked, _) =
+        gw.open_observe_stream(&exp_full.token, proto::observe::ObserveFilter::default())?;
+    let kernel_task = {
+        let kernel = Arc::clone(&h.kernel);
+        tokio::spawn(async move { kernel.run().await })
+    };
+    h.clock.advance_ms(31_000);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        exp_obs_revoked.cancelled(),
+    )
+    .await
+    .map_err(|_| "auth maintenance did not purge expired token while blob_sweep_interval = 0")?;
+
+    let (_, ticket) = gw
+        .create_pairing_ticket(
+            kernel::gateway::PairingPolicy::full_peer(),
+            None,
+            None,
+            None,
+        )
+        .await?;
+    let redeemed = gw
+        .redeem_pairing_ticket(&proto::pairing::PairingRedeemRequest {
+            code: ticket.code,
+            client_nonce: "nonce-reuse-expired-source".to_owned(),
+            device_label: Some("Temp Admin".to_owned()),
+            device_kind: Some("cli".to_owned()),
+            source_id: Some(SourceId::new("cli:temp-admin")?),
+        })
+        .await?;
+    assert_eq!(redeemed.source_id.as_str(), "cli:temp-admin");
+
+    h.kernel.shutdown();
+    let _ = kernel_task.await?;
     Ok(())
 }

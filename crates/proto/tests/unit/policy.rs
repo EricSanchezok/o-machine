@@ -280,3 +280,31 @@ fn bot_policy_and_patch_reject_unknown_fields_and_legacy_shapes() {
             .is_err()
     );
 }
+
+#[test]
+fn plane_access_contains_enforces_monotonic_subset_lattice() {
+    use proto::PlaneAccess;
+
+    let none = PlaneAccess::default();
+    assert!(PlaneAccess::FULL.contains(PlaneAccess::FULL));
+    assert!(PlaneAccess::FULL.contains(PlaneAccess::CONTROL_ONLY));
+    assert!(PlaneAccess::FULL.contains(PlaneAccess::DATA_ONLY));
+    assert!(PlaneAccess::FULL.contains(PlaneAccess::EXTENSION_ONLY));
+    assert!(PlaneAccess::FULL.contains(none));
+
+    assert!(PlaneAccess::CONTROL_ONLY.contains(PlaneAccess::CONTROL_ONLY));
+    assert!(PlaneAccess::CONTROL_ONLY.contains(none));
+    assert!(!PlaneAccess::CONTROL_ONLY.contains(PlaneAccess::FULL));
+    assert!(!PlaneAccess::CONTROL_ONLY.contains(PlaneAccess::DATA_ONLY));
+    assert!(!PlaneAccess::CONTROL_ONLY.contains(PlaneAccess::EXTENSION_ONLY));
+
+    let dc = PlaneAccess {
+        data: true,
+        control: true,
+        extension: false,
+    };
+    assert!(dc.contains(PlaneAccess::DATA_ONLY));
+    assert!(dc.contains(PlaneAccess::CONTROL_ONLY));
+    assert!(!dc.contains(PlaneAccess::EXTENSION_ONLY));
+    assert!(!dc.contains(PlaneAccess::FULL));
+}

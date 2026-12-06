@@ -15,24 +15,23 @@ use serde_json::json;
 use super::required_str;
 use crate::error::{KernelError, Result};
 use crate::gateway::Gateway;
-use crate::gateway::auth::{TokenPolicy, parse_sha256_hex, sha256_digest};
+use crate::gateway::auth::{AuthenticatedToken, TokenPolicy, parse_sha256_hex, sha256_digest};
 use crate::gateway::pairing::PairingPolicy;
 
 pub(super) async fn dispatch(
     gw: &Gateway,
-    caller_token_id: &str,
-    policy: &TokenPolicy,
+    caller: &AuthenticatedToken,
     op: &str,
     payload: Value,
 ) -> Result<Value> {
     match op {
         "token.list" => Ok(json!({ "tokens": gw.list_token_summaries() })),
-        "token.create" => handle_token_create(gw, payload).await,
-        "token.rotate" => handle_token_rotate(gw, caller_token_id, payload).await,
-        "token.put" => handle_token_put(gw, &payload).await,
+        "token.create" => handle_token_create(gw, caller, payload).await,
+        "token.rotate" => handle_token_rotate(gw, caller, payload).await,
+        "token.put" => handle_token_put(gw, caller, &payload).await,
         "token.revoke" => {
             let id = required_str(&payload, "id")?;
-            let revoked = gw.revoke_token(id).await?;
+            let revoked = gw.revoke_token_for_caller(caller, id).await?;
             Ok(json!({ "id": id, "revoked": revoked }))
         }
         "identity.get" => {
@@ -43,7 +42,7 @@ pub(super) async fn dispatch(
             let req: IdentitySignRequest = serde_json::from_value(payload).map_err(|e| {
                 KernelError::InvalidArgument(format!("invalid identity.sign payload: {e}"))
             })?;
-            let sig = gw.sign_source_payload(&policy.source_id, &req)?;
+            let sig = gw.sign_source_payload(&caller.policy.source_id, &req)?;
             Ok(serde_json::to_value(sig).unwrap_or_else(|_| json!({})))
         }
         "identity.update_profile" => {
@@ -55,7 +54,7 @@ pub(super) async fn dispatch(
             let profile = gw.update_identity_profile(patch).await?;
             Ok(json!({ "profile": profile }))
         }
-        "pair.create" => handle_pair_create(gw, payload).await,
+        "pair.create" => handle_pair_create(gw, caller, payload).await,
         "pair.list" => Ok(json!({ "tickets": gw.list_pairing_tickets() })),
         "pair.revoke" => {
             let ticket_id = required_str(&payload, "ticket_id")?;
@@ -68,15 +67,23 @@ pub(super) async fn dispatch(
     }
 }
 
-async fn handle_token_create(gw: &Gateway, payload: Value) -> Result<Value> {
+async fn handle_token_create(
+    gw: &Gateway,
+    caller: &AuthenticatedToken,
+    payload: Value,
+) -> Result<Value> {
     let req: CreateTokenRequest = serde_json::from_value(payload)
         .map_err(|e| KernelError::InvalidArgument(format!("invalid token.create payload: {e}")))?;
-    let created = gw.create_token(req).await?;
+    let created = gw.create_token_for_caller(caller, req).await?;
     serde_json::to_value(&created)
         .map_err(|e| KernelError::InvalidArgument(format!("serialize token.create failed: {e}")))
 }
 
-async fn handle_token_rotate(gw: &Gateway, caller_token_id: &str, payload: Value) -> Result<Value> {
+async fn handle_token_rotate(
+    gw: &Gateway,
+    caller: &AuthenticatedToken,
+    payload: Value,
+) -> Result<Value> {
     let req: RotateTokenRequest = if payload.is_null() {
         RotateTokenRequest::default()
     } else {
@@ -84,12 +91,16 @@ async fn handle_token_rotate(gw: &Gateway, caller_token_id: &str, payload: Value
             KernelError::InvalidArgument(format!("invalid token.rotate payload: {e}"))
         })?
     };
-    let rotated = gw.rotate_token(caller_token_id, req).await?;
+    let rotated = gw.rotate_token_for_caller(caller, req).await?;
     serde_json::to_value(&rotated)
         .map_err(|e| KernelError::InvalidArgument(format!("serialize token.rotate failed: {e}")))
 }
 
-async fn handle_token_put(gw: &Gateway, payload: &Value) -> Result<Value> {
+async fn handle_token_put(
+    gw: &Gateway,
+    caller: &AuthenticatedToken,
+    payload: &Value,
+) -> Result<Value> {
     let id = required_str(payload, "id")?;
     let policy_val = payload
         .get("policy")
@@ -113,22 +124,29 @@ async fn handle_token_put(gw: &Gateway, payload: &Value) -> Result<Value> {
         ));
     };
 
-    gw.tokens
-        .put_persisted_token(
-            gw.state.as_ref(),
-            id,
-            digest,
-            policy.clone(),
-            gw.clock.now_ms(),
-            None,
-        )
+    gw.put_token_digest_for_caller(caller, id, digest, policy.clone())
         .await?;
     Ok(json!({ "id": id, "policy": policy, "persisted": true }))
 }
 
-async fn handle_pair_create(gw: &Gateway, payload: Value) -> Result<Value> {
+async fn handle_pair_create(
+    gw: &Gateway,
+    caller: &AuthenticatedToken,
+    payload: Value,
+) -> Result<Value> {
     let req: CreatePairingRequest = serde_json::from_value(payload)
         .map_err(|e| KernelError::InvalidArgument(format!("invalid pair.create payload: {e}")))?;
+    if !caller.policy.planes.contains(req.planes) {
+        return Err(KernelError::Unauthorized(format!(
+            "caller planes '{}' cannot mint pairing ticket with broader planes '{}'",
+            caller.policy.planes, req.planes
+        )));
+    }
+    if caller.expires_at.is_some() {
+        return Err(KernelError::Unauthorized(
+            "expiring bearer token cannot mint non-expiring pairing tickets".to_owned(),
+        ));
+    }
     let policy = PairingPolicy {
         source_id: req.source_id,
         planes: req.planes,

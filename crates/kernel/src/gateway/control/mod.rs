@@ -26,7 +26,7 @@ use proto::{Actor, Value};
 use crate::cancel::CancelToken;
 use crate::error::{KernelError, Result};
 use crate::gateway::Gateway;
-use crate::gateway::auth::TokenPolicy;
+use crate::gateway::auth::AuthenticatedToken;
 
 pub(super) use self::authorize::is_public_readonly_control_op;
 pub(super) use self::inference_limiter::ExtensionInferenceLimiter;
@@ -73,13 +73,12 @@ pub trait ControlNamespace: Send + Sync {
 
 pub(super) async fn dispatch_control_op(
     gw: &Gateway,
-    caller_token_id: &str,
-    policy: &TokenPolicy,
-    token_revoked: &CancelToken,
+    caller: &AuthenticatedToken,
     cancel: &CancelToken,
     op: &str,
     payload: Value,
 ) -> Result<Value> {
+    let policy = &caller.policy;
     authorize::authorize_control_op(policy, op)?;
 
     match op {
@@ -102,7 +101,7 @@ pub(super) async fn dispatch_control_op(
         }
 
         "inference.generate" => {
-            inference::dispatch(gw, policy, token_revoked, cancel, &payload).await
+            inference::dispatch(gw, policy, &caller.revoked, cancel, &payload).await
         }
 
         "bot.roster" | "bot.get" | "bot.query" | "bot.spawn" | "bot.patch" | "bot.talk"
@@ -122,7 +121,7 @@ pub(super) async fn dispatch_control_op(
         | "identity.update_profile"
         | "pair.create"
         | "pair.list"
-        | "pair.revoke" => auth::dispatch(gw, caller_token_id, policy, op, payload).await,
+        | "pair.revoke" => auth::dispatch(gw, caller, op, payload).await,
 
         other => {
             if let Some((namespace, action)) = other.split_once('.')

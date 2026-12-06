@@ -210,6 +210,16 @@ impl PlaneAccess {
     pub const fn is_empty(self) -> bool {
         !self.data && !self.control && !self.extension
     }
+
+    /// Returns `true` when every plane granted by `other` is also granted by `self`
+    /// (monotonic privilege-attenuation subset check).
+    #[inline]
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        (!other.data || self.data)
+            && (!other.control || self.control)
+            && (!other.extension || self.extension)
+    }
 }
 
 impl fmt::Display for PlaneAccess {

@@ -120,6 +120,16 @@ impl Gateway {
             .map(|id| id.log.machine_id.clone())
     }
 
+    /// Atomically reads both the installed [`MachineId`] and current signed profile `version`
+    /// under a single read lock acquisition.
+    pub fn machine_id_and_profile_version(&self) -> Option<(MachineId, u64)> {
+        self.identity
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|id| (id.log.machine_id.clone(), id.profile.profile.version))
+    }
+
     /// Returns the monotonically increasing version number of the active signed identity profile,
     /// or `None` if no identity has been installed.
     pub fn identity_profile_version(&self) -> Option<u64> {

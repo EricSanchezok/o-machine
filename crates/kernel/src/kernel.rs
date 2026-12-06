@@ -76,6 +76,9 @@ pub struct KernelConfig {
     pub metrics_sample_interval: Duration,
     /// Interval between automatic [`Kernel::sweep_expired_blobs`] runs in [`Kernel::run`] (`1 hour` default; `Duration::ZERO` disables).
     pub blob_sweep_interval: Duration,
+    /// Interval between automatic expired bearer-token & pairing-ticket purges in [`Kernel::run`]
+    /// (`15s` default; `Duration::ZERO` disables). Runs independently of `blob_sweep_interval`.
+    pub auth_maintenance_interval: Duration,
     /// Retention horizon for unpinned ephemeral blobs (`72 hours` default).
     pub ephemeral_blob_ttl: Duration,
     /// Specialist `BotPool` parameters.
@@ -104,6 +107,7 @@ impl Default for KernelConfig {
             max_sync_batch: 256,
             metrics_sample_interval: Duration::from_secs(30),
             blob_sweep_interval: Duration::from_hours(1),
+            auth_maintenance_interval: Duration::from_secs(15),
             ephemeral_blob_ttl: Duration::from_hours(72),
             bot: BotConfig::default(),
             extension_inference: ExtensionInferenceGuardrails::default(),
@@ -188,6 +192,7 @@ pub struct Kernel {
     live_config: Arc<LiveConfig>,
     metrics_sample_interval: Duration,
     blob_sweep_interval: Duration,
+    auth_maintenance_interval: Duration,
     shutdown: CancelToken,
 }
 
@@ -216,6 +221,7 @@ impl Kernel {
         let max_sync_batch = config.max_sync_batch;
         let metrics_sample_interval = config.metrics_sample_interval;
         let blob_sweep_interval = config.blob_sweep_interval;
+        let auth_maintenance_interval = config.auth_maintenance_interval;
 
         let core = CoreRegistries::new(&config, &deps, &clock);
         let live_config = Arc::new(LiveConfig::new(config.into_live_snapshot()));
@@ -278,6 +284,7 @@ impl Kernel {
             live_config,
             metrics_sample_interval,
             blob_sweep_interval,
+            auth_maintenance_interval,
             shutdown,
         }
     }
@@ -470,10 +477,11 @@ impl Kernel {
             }
         };
 
-        let (res, (), ()) = tokio::join!(
+        let (res, (), (), ()) = tokio::join!(
             foreground_loop,
             self.run_metrics_sampler(),
             self.run_blob_sweeper(),
+            self.run_auth_maintenance(),
         );
         self.shutdown.cancel();
         self.bots.drain().await;
@@ -533,14 +541,47 @@ impl Kernel {
                     created_at: self.clock.now_ms(),
                 });
             }
+        }
+    }
+
+    async fn run_auth_maintenance(&self) {
+        const TOKEN_USAGE_FLUSH_INTERVAL: Duration = Duration::from_mins(5);
+        const TOKEN_USAGE_FLUSH_MIN_DELTA_MS: i64 = 300_000;
+
+        let interval = self.auth_maintenance_interval;
+        if interval.is_zero() {
+            self.shutdown.cancelled().await;
+            return;
+        }
+        let Some(first_tick) = tokio::time::Instant::now().checked_add(interval) else {
+            self.shutdown.cancelled().await;
+            return;
+        };
+
+        let mut ticker = tokio::time::interval_at(first_tick, interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_usage_flush = tokio::time::Instant::now();
+        while self
+            .shutdown
+            .run_until_cancelled(ticker.tick())
+            .await
+            .is_some()
+        {
             if let Err(err) = self.gateway.purge_expired_pairings().await {
                 tracing::warn!(error = %err, "periodic pairing ticket sweep failed");
             }
             if let Err(err) = self.gateway.purge_expired_tokens().await {
                 tracing::warn!(error = %err, "periodic expired token sweep failed");
             }
-            if let Err(err) = self.gateway.flush_token_usage(300_000).await {
-                tracing::warn!(error = %err, "periodic token last_used_at flush failed");
+            if last_usage_flush.elapsed() >= TOKEN_USAGE_FLUSH_INTERVAL {
+                if let Err(err) = self
+                    .gateway
+                    .flush_token_usage(TOKEN_USAGE_FLUSH_MIN_DELTA_MS)
+                    .await
+                {
+                    tracing::warn!(error = %err, "periodic token last_used_at flush failed");
+                }
+                last_usage_flush = tokio::time::Instant::now();
             }
         }
     }
