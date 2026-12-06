@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use kernel::oracle::{Context, InferRequest, Oracle as _};
+use kernel::oracle::{Context, FinishReason, InferRequest, Oracle as _};
 use kernel::store::{BlobMeta, BlobStore};
 use kernel::{CancelToken, KernelError, OracleErrorKind, StoreErrorKind};
 use proto::BlobId;
@@ -96,6 +96,9 @@ impl OracleRouter {
             }
         };
         let outcome = res?;
+        if cancel.is_cancelled() || outcome.finish_reason == FinishReason::Cancelled {
+            return Err(KernelError::Cancelled);
+        }
 
         let visible: String = outcome
             .turn

@@ -101,6 +101,7 @@ async fn probe_model_verifies_live_stream_classifies_auth_and_enforces_timeout()
     let cancelled = router
         .probe_model_with_cancel("demo/test-model", Duration::from_secs(10), &cancel)
         .await;
+    cancel_gate.notify_waiters();
     assert!(matches!(cancelled, Err(KernelError::Cancelled)));
 
     // 5. Input guards reject empty model & zero timeout.
