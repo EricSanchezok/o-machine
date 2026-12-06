@@ -23,7 +23,7 @@ use proto::skill::RemoteSkillSpec;
 use proto::wire::{
     EXTENSION_PROTOCOL_VERSION, ExtensionClientFrame, ExtensionRegistration, ExtensionServerFrame,
 };
-use proto::{ExtensionPermissions, SourceId, TokenPolicy, UpcallKind, Value};
+use proto::{ExtensionPermissions, SourceId, UpcallKind, Value};
 use tokio::sync::{mpsc, watch};
 
 use self::capability::build_remote_capability_groups;
@@ -196,7 +196,8 @@ impl Gateway {
         mpsc::Receiver<ExtensionServerFrame>,
         Option<ObserveSubscription>,
     )> {
-        let (token_id, policy) = self.authenticate_extension_registration(token, &registration)?;
+        let auth = self.authenticate_extension_registration(token, &registration)?;
+        let (token_id, policy, token_revoked) = (auth.id, auth.policy, auth.revoked);
 
         // Validate remote skill manifests and check BlobStore existence off-lock before acquiring
         // the Extension Plane session write lock.
@@ -210,7 +211,9 @@ impl Gateway {
 
         let source_id = registration.source.id.clone();
         let (outbound_tx, outbound_rx) = mpsc::channel(EXTENSION_CHANNEL_CAPACITY);
-        let revoked = CancelToken::new();
+        // Derive from the backing token's live revocation handle so a token revoked/replaced
+        // during the async `prepare_remote_skills` window can never establish a zombie session.
+        let revoked = token_revoked.child();
 
         // Serialize registration validation + registry swap under `extension_plane` write lock so
         // concurrent reconnects cannot race between pre-validation and registry replacement.
@@ -219,6 +222,12 @@ impl Gateway {
                 .extension_plane
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+            if token_revoked.is_cancelled() {
+                return Err(KernelError::Unauthorized(
+                    "bearer token has been revoked or expired".to_owned(),
+                ));
+            }
 
             let prepared_groups = self
                 .capabilities
@@ -308,10 +317,11 @@ impl Gateway {
         &self,
         token: &str,
         registration: &ExtensionRegistration,
-    ) -> Result<(String, TokenPolicy)> {
-        let (token_id, policy) = self
+    ) -> Result<crate::gateway::auth::AuthenticatedToken> {
+        let auth = self
             .tokens
-            .authenticate_with_id(token, self.clock.now_ms())?;
+            .authenticate_with_revocation(token, self.clock.now_ms())?;
+        let policy = &auth.policy;
         if !policy.planes.extension {
             return Err(KernelError::Unauthorized(format!(
                 "token for '{}' lacks extension-plane permission",
@@ -340,7 +350,7 @@ impl Gateway {
             )));
         }
         authorize_registration(policy.extension.as_ref(), registration)?;
-        Ok((token_id, policy))
+        Ok(auth)
     }
 
     fn mount_extension_upcalls(&self, req: MountUpcallRequest<'_>) -> Result<()> {

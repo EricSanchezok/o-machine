@@ -38,7 +38,8 @@ pub use env::{
 pub use error::{HostError, Result};
 #[cfg(feature = "bundle")]
 pub use extension::{
-    BundleLimits, MAX_MANIFEST_BYTES, extract_extension_bundle_tar_gz, extract_file_from_tar_gz,
+    BundleLimits, MAX_MANIFEST_BYTES, extract_extension_bundle_tar_gz,
+    extract_extension_bundle_tar_gz_reader, extract_file_from_tar_gz,
     load_extension_manifest_from_dir, load_extension_manifest_with_sha256_from_dir,
     pack_extension_bundle_tar_gz, parse_extension_manifest, read_manifest_with_sha256_from_tar_gz,
     sha256_hex,
@@ -51,9 +52,10 @@ pub use extension::{
     SAFE_CHILD_BASELINE_ENV_KEYS, install_executable_atomic,
 };
 pub use fs::{
-    ensure_secure_dir, normalize_lexical, verify_secret_file_not_world_readable,
-    verify_secret_file_permissions, write_bytes_atomic, write_executable_0700_atomic,
-    write_json_atomic, write_secret_0600_atomic, write_secret_0600_create_new,
+    ensure_secure_dir, normalize_lexical, read_secret_token_file,
+    verify_secret_file_not_world_readable, verify_secret_file_permissions, write_bytes_atomic,
+    write_executable_0700_atomic, write_json_atomic, write_secret_0600_atomic,
+    write_secret_0600_create_new,
 };
 #[cfg(feature = "migrate")]
 pub use migrate::{

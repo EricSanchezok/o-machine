@@ -193,8 +193,10 @@ impl TokenStore {
             .iter_mut()
             .find(|rec| !rec.persisted && (ct_eq_32(&rec.digest, &digest) || rec.id == id))
         {
+            existing.revoked.cancel();
             existing.digest = digest;
             existing.policy = policy;
+            existing.revoked = CancelToken::new();
         } else {
             records.push(TokenRecord {
                 id,

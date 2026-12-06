@@ -119,6 +119,12 @@ impl ServerDaemon {
         let _migration_report =
             crate::migrate::prepare_server_data_dir(&layout, explicit_config_path)?;
 
+        // Validate and read any pre-shared external sidecar token files BEFORE initializing the
+        // identity keystore so a bad/missing secret file on first boot fails cleanly without
+        // creating `identity/signing.key` and dropping an unseen one-time Recovery Key.
+        let loaded_external_tokens =
+            load_external_extension_tokens(&opts.config.extensions.external_tokens)?;
+
         let bind_str = opts.config.server.bind.as_str();
         let listener = TcpListener::bind(bind_str).await.map_err(|err| {
             ServerError::Config(format!("failed to bind TCP listener '{bind_str}': {err}"))
@@ -181,17 +187,10 @@ impl ServerDaemon {
         let startup_pairing =
             maybe_mint_startup_pairing(&kernel, opts.startup_pairing, advertised).await?;
 
-        // Load external sidecar secret-file tokens STRICTLY AFTER `maybe_mint_startup_pairing`
-        // so first-boot `AutoIfNoTokens` peer pairing QR is never suppressed by pre-wired sidecars,
-        // and BEFORE the TCP listener begins serving requests.
-        let external_token_count =
-            install_external_extension_tokens(&kernel, &opts.config.extensions.external_tokens)?;
-        if external_token_count > 0 {
-            info!(
-                count = external_token_count,
-                "loaded external secret-file sidecar extension tokens"
-            );
-        }
+        // Register pre-validated external sidecar secret-file tokens STRICTLY AFTER
+        // `maybe_mint_startup_pairing` so first-boot `AutoIfNoTokens` peer pairing QR is never
+        // suppressed by pre-wired sidecars, and BEFORE the TCP listener begins serving requests.
+        register_external_extension_tokens(&kernel, loaded_external_tokens)?;
 
         let gateway_server =
             GatewayServer::new(Arc::clone(&kernel), opts.config.to_gateway_server_config());
@@ -542,13 +541,16 @@ fn mount_extension_host(
 
 const MAX_EXTERNAL_TOKEN_FILE_BYTES: u64 = 4_096;
 
-fn install_external_extension_tokens(
-    kernel: &Kernel,
-    entries: &[crate::config::ExternalExtensionTokenEntry],
-) -> Result<usize> {
-    use std::io::Read as _;
-    use zeroize::Zeroizing;
+struct LoadedExternalToken {
+    source_id: proto::SourceId,
+    token: zeroize::Zeroizing<String>,
+    label: Option<String>,
+}
 
+fn load_external_extension_tokens(
+    entries: &[crate::config::ExternalExtensionTokenEntry],
+) -> Result<Vec<LoadedExternalToken>> {
+    let mut loaded = Vec::with_capacity(entries.len());
     for entry in entries {
         let source_id = proto::SourceId::new(entry.source_id.trim()).map_err(|err| {
             ServerError::Validation(format!(
@@ -556,7 +558,16 @@ fn install_external_extension_tokens(
                 entry.source_id
             ))
         })?;
-        let group_readable = host::fs::verify_secret_file_not_world_readable(&entry.token_file)?;
+        let (token, group_readable) = host::fs::read_secret_token_file(
+            &entry.token_file,
+            MAX_EXTERNAL_TOKEN_FILE_BYTES,
+        )
+        .map_err(|err| {
+            ServerError::Config(format!(
+                "failed to load external extension token file '{}' for '{source_id}': {err}",
+                entry.token_file.display()
+            ))
+        })?;
         if group_readable {
             info!(
                 source_id = %source_id,
@@ -564,47 +575,30 @@ fn install_external_extension_tokens(
                 "loading group-readable external extension token file (container/fsGroup mount)"
             );
         }
-        let file = std::fs::File::open(&entry.token_file).map_err(|err| {
-            ServerError::Config(format!(
-                "failed to open external extension token file '{}' for '{source_id}': {err}",
-                entry.token_file.display()
-            ))
-        })?;
-        let meta = file.metadata()?;
-        if !meta.file_type().is_file() {
-            return Err(ServerError::Config(format!(
-                "external extension token path '{}' for '{source_id}' is not a regular file",
-                entry.token_file.display()
-            )));
-        }
-        if meta.len() > MAX_EXTERNAL_TOKEN_FILE_BYTES {
-            return Err(ServerError::Config(format!(
-                "external extension token file '{}' exceeds {MAX_EXTERNAL_TOKEN_FILE_BYTES} bytes",
-                entry.token_file.display()
-            )));
-        }
-        let mut raw = Zeroizing::new(String::new());
-        file.take(MAX_EXTERNAL_TOKEN_FILE_BYTES.saturating_add(1))
-            .read_to_string(&mut raw)
-            .map_err(|err| {
-                ServerError::Config(format!(
-                    "failed to read UTF-8 external extension token file '{}': {err}",
-                    entry.token_file.display()
-                ))
-            })?;
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
-            return Err(ServerError::Validation(format!(
-                "external extension token file '{}' for '{source_id}' is empty or contains control characters",
-                entry.token_file.display()
-            )));
-        }
-        let mut policy = kernel::gateway::TokenPolicy::extension_only(source_id);
-        policy.label = entry
-            .label
-            .clone()
-            .or_else(|| Some("external-sidecar".to_owned()));
-        kernel.gateway().set_memory_token(trimmed, policy)?;
+        loaded.push(LoadedExternalToken {
+            source_id,
+            token,
+            label: entry.label.clone(),
+        });
     }
-    Ok(entries.len())
+    Ok(loaded)
+}
+
+fn register_external_extension_tokens(
+    kernel: &Kernel,
+    entries: Vec<LoadedExternalToken>,
+) -> Result<()> {
+    let count = entries.len();
+    for entry in entries {
+        let mut policy = kernel::gateway::TokenPolicy::extension_only(entry.source_id);
+        policy.label = entry.label.or_else(|| Some("external-sidecar".to_owned()));
+        kernel.gateway().set_memory_token(&entry.token, policy)?;
+    }
+    if count > 0 {
+        info!(
+            count,
+            "loaded external secret-file sidecar extension tokens"
+        );
+    }
+    Ok(())
 }

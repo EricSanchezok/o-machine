@@ -222,9 +222,11 @@ impl Gateway {
         token: &str,
         mut source: Source,
     ) -> Result<(DataSession, mpsc::Receiver<DataServerFrame>)> {
-        let (token_id, policy) = self
+        let auth = self
             .tokens
-            .authenticate_with_id(token, self.clock.now_ms())?;
+            .authenticate_with_revocation(token, self.clock.now_ms())?;
+        let token_id = auth.id;
+        let policy = auth.policy;
         if !policy.planes.data {
             return Err(KernelError::Unauthorized(format!(
                 "token for '{}' lacks data-plane permission",
@@ -254,13 +256,20 @@ impl Gateway {
             .session_stream_capacity
             .saturating_add(RESERVED_RELIABLE_SLOTS);
         let (tx, rx) = mpsc::channel(total_cap);
-        let revoked = CancelToken::new();
+        // Derive from the backing token's live revocation handle so any concurrent revocation,
+        // replacement, or expiry purge closes this session even if it lands before lock acquisition.
+        let revoked = auth.revoked.child();
 
         {
             let mut state = self
                 .data_plane
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if auth.revoked.is_cancelled() {
+                return Err(KernelError::Unauthorized(
+                    "bearer token has been revoked or expired".to_owned(),
+                ));
+            }
             state.sessions.insert(
                 session_id,
                 DataSessionEntry {

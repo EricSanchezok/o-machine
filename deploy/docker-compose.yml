@@ -33,10 +33,12 @@ services:
       - path: .env
         required: false
     environment:
-      OMACHINE_DATA_DIR: /var/lib/o-machine
-      OMACHINE_BIND: 0.0.0.0:8080
-      OMACHINE_LOG_FORMAT: ${OMACHINE_LOG_FORMAT:-json}
-      OMACHINE_LOG_FILE_ENABLED: "false"
+      - OMACHINE_DATA_DIR=/var/lib/o-machine
+      - OMACHINE_BIND=0.0.0.0:8080
+      - OMACHINE_LOG_FORMAT=${OMACHINE_LOG_FORMAT:-json}
+      - OMACHINE_LOG_FILE_ENABLED=false
+      - OMACHINE_ADVERTISED_ENDPOINTS
+      - OMACHINE_TRUSTED_PROXIES
     ports:
       - "${OMS_HOST_BIND:-127.0.0.1}:${OMS_PORT:-8080}:8080"
     volumes:

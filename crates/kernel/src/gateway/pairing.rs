@@ -234,6 +234,36 @@ impl PairingStore {
             .collect()
     }
 
+    pub(super) async fn revoke_checked(
+        &self,
+        state: &dyn StateStore,
+        ticket_id: &str,
+        caller_planes: proto::permissions::PlaneAccess,
+    ) -> Result<bool> {
+        let removed = {
+            let mut guard = self
+                .records
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(idx) = guard.iter().position(|r| r.ticket_id == ticket_id) {
+                if !caller_planes.contains(guard[idx].policy.planes) {
+                    return Err(KernelError::Unauthorized(format!(
+                        "cannot revoke pairing ticket '{ticket_id}' whose planes exceed caller privileges"
+                    )));
+                }
+                guard.swap_remove(idx);
+                true
+            } else {
+                false
+            }
+        };
+        if removed {
+            let state_key = format!("{PAIRING_STATE_PREFIX}{ticket_id}");
+            state.delete(&state_key).await?;
+        }
+        Ok(removed)
+    }
+
     pub(super) async fn revoke(&self, state: &dyn StateStore, ticket_id: &str) -> Result<bool> {
         let state_key = format!("{PAIRING_STATE_PREFIX}{ticket_id}");
         state.delete(&state_key).await?;
@@ -407,6 +437,18 @@ impl Gateway {
     /// Revokes an unredeemed pairing ticket by `ticket_id`.
     pub async fn revoke_pairing_ticket(&self, ticket_id: &str) -> Result<bool> {
         self.pairings.revoke(self.state.as_ref(), ticket_id).await
+    }
+
+    /// Revokes an unredeemed pairing ticket on behalf of an authenticated Control Plane caller,
+    /// enforcing monotonic plane privilege containment (`caller.planes.contains(ticket.planes)`).
+    pub(super) async fn revoke_pairing_ticket_for_caller(
+        &self,
+        caller: &crate::gateway::auth::AuthenticatedToken,
+        ticket_id: &str,
+    ) -> Result<bool> {
+        self.pairings
+            .revoke_checked(self.state.as_ref(), ticket_id, caller.policy.planes)
+            .await
     }
 
     /// Atomically consumes a single-use pairing code, mints an independent device-scoped bearer

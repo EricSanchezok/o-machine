@@ -296,39 +296,44 @@ async fn external_extension_token_file_enforces_perms_preserves_first_boot_qr_an
     let tok_file = tmp.path().join("workspace_token");
     fs::write(&tok_file, "om_sidecar_secret_token_value_123456\n")?;
 
-    // 2. World-readable (0644) secret file MUST fail fast.
-    fs::set_permissions(&tok_file, fs::Permissions::from_mode(0o644))?;
-    let mut bad_cfg = local_sqlite_config();
-    bad_cfg.storage = StorageSection::InMemory {};
-    bad_cfg.extensions.external_tokens = vec![ExternalExtensionTokenEntry {
-        source_id: "node:workspace".to_owned(),
-        token_file: tok_file.clone(),
-        label: Some("Cloud Sidecar".to_owned()),
-    }];
+    let make_ext_cfg = |tok: &Path| {
+        let mut cfg = local_sqlite_config();
+        cfg.storage = StorageSection::InMemory {};
+        cfg.extensions.external_tokens = vec![ExternalExtensionTokenEntry {
+            source_id: "node:workspace".to_owned(),
+            token_file: tok.to_path_buf(),
+            label: Some("Cloud Sidecar".to_owned()),
+        }];
+        cfg
+    };
+
+    // 2. World-readable (0644) and group-writable (0660) secret files MUST fail fast BEFORE
+    //    initializing `identity/` so a bad token file on first boot never drops an unseen Recovery Key.
+    let bad_dir = tmp.path().join("node-bad");
+    for bad_mode in [0o644, 0o660] {
+        fs::set_permissions(&tok_file, fs::Permissions::from_mode(bad_mode))?;
+        assert!(
+            ServerDaemon::start(DaemonStartOptions {
+                data_dir: bad_dir.clone(),
+                config: make_ext_cfg(&tok_file),
+                startup_pairing: StartupPairingPolicy::AutoIfNoTokens,
+                oracle_override: None,
+            })
+            .await
+            .is_err(),
+            "insecure mode {bad_mode:04o} external token file must be rejected"
+        );
+    }
     assert!(
-        ServerDaemon::start(DaemonStartOptions {
-            data_dir: tmp.path().join("node-bad"),
-            config: bad_cfg,
-            startup_pairing: StartupPairingPolicy::AutoIfNoTokens,
-            oracle_override: None,
-        })
-        .await
-        .is_err(),
-        "world-readable 0644 external token file must be rejected"
+        !bad_dir.join("identity/signing.key").exists(),
+        "failed external token load on first boot must not initialize identity keystore"
     );
 
     // 3. Group-readable (0440 Docker/K8s fsGroup mount) succeeds AND preserves first-boot QR!
     fs::set_permissions(&tok_file, fs::Permissions::from_mode(0o440))?;
-    let mut ok_cfg = local_sqlite_config();
-    ok_cfg.storage = StorageSection::InMemory {};
-    ok_cfg.extensions.external_tokens = vec![ExternalExtensionTokenEntry {
-        source_id: "node:workspace".to_owned(),
-        token_file: tok_file.clone(),
-        label: Some("Cloud Sidecar".to_owned()),
-    }];
     let daemon = ServerDaemon::start(DaemonStartOptions {
         data_dir: tmp.path().join("node-ok"),
-        config: ok_cfg,
+        config: make_ext_cfg(&tok_file),
         startup_pairing: StartupPairingPolicy::AutoIfNoTokens,
         oracle_override: None,
     })
@@ -382,5 +387,53 @@ async fn external_extension_token_file_enforces_perms_preserves_first_boot_qr_an
     );
     ext_conn.close().await;
     daemon.shutdown().await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn backup_preserves_external_parent_mode_and_doctor_accepts_symlinked_root() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempfile::tempdir()?;
+    let node_dir = tmp.path().join("node");
+    let daemon = ServerDaemon::start(DaemonStartOptions {
+        data_dir: node_dir.clone(),
+        config: local_sqlite_config(),
+        startup_pairing: StartupPairingPolicy::Never,
+        oracle_override: None,
+    })
+    .await?;
+    daemon.shutdown().await?;
+
+    let ext_out_dir = tmp.path().join("external-0755");
+    fs::create_dir_all(&ext_out_dir)?;
+    fs::set_permissions(&ext_out_dir, fs::Permissions::from_mode(0o755))?;
+    let snap_path = ext_out_dir.join("snap.tar.gz");
+    let _ = execute_backup(&BackupArgs {
+        data_dir: node_dir.clone(),
+        config: None,
+        output: Some(snap_path.clone()),
+        include_workspace: false,
+    })?;
+    let dir_mode = fs::metadata(&ext_out_dir)?.permissions().mode() & 0o777;
+    assert_eq!(
+        dir_mode, 0o755,
+        "explicit backup --output must never mutate permissions of existing external parent dir"
+    );
+    let snap_mode = fs::metadata(&snap_path)?.permissions().mode() & 0o777;
+    assert_eq!(snap_mode, 0o600, "backup archive itself must remain 0600");
+
+    let symlink_root = tmp.path().join("systemd-root-link");
+    std::os::unix::fs::symlink(&node_dir, &symlink_root)?;
+    let doc = execute_doctor(&DoctorArgs {
+        data_dir: symlink_root,
+        config: None,
+        json: true,
+    });
+    assert!(
+        doc.overall_ok,
+        "doctor should accept symlinked root_dir (systemd DynamicUser=yes): {doc:#?}"
+    );
     Ok(())
 }

@@ -169,8 +169,8 @@ fn classify_install_target(raw: &str) -> InstallTargetKind {
     let looks_like_path = path.exists()
         || trimmed.starts_with("./")
         || trimmed.starts_with("../")
-        || trimmed.starts_with('/')
-        || trimmed.starts_with('\\')
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
         || path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("gz") || ext.eq_ignore_ascii_case("tgz"));
@@ -246,7 +246,27 @@ async fn install_from_local_path(
     path: &Path,
     json_out: bool,
 ) -> Result<()> {
+    let pinned_archive_sha = parse_optional_sha256(args.sha256.as_deref(), "--sha256")?;
+    let pinned_manifest_sha =
+        parse_optional_sha256(args.manifest_sha256.as_deref(), "--manifest-sha256")?;
     let (manifest, manifest_sha256, archive_bytes) = load_bundle_archive(path).await?;
+    if let Some(expected_sha) = pinned_archive_sha.as_deref() {
+        let actual_sha = host::extension::sha256_hex(&archive_bytes);
+        if actual_sha != expected_sha {
+            return Err(CliError::InvalidArgument(format!(
+                "local bundle '{}' SHA-256 mismatch (expected '{expected_sha}', got '{actual_sha}')",
+                path.display()
+            )));
+        }
+    }
+    if let Some(expected_manifest) = pinned_manifest_sha.as_deref()
+        && manifest_sha256 != expected_manifest
+    {
+        return Err(CliError::InvalidArgument(format!(
+            "local bundle '{}' manifest SHA-256 mismatch (expected '{expected_manifest}', got '{manifest_sha256}')",
+            path.display()
+        )));
+    }
     if !args.yes {
         confirm_install_permissions(&manifest, json_out)?;
     }
@@ -298,7 +318,7 @@ async fn install_from_local_path(
             target_opts,
             target.machine_id.as_ref(),
             &manifest,
-            &archive_bytes,
+            archive_bytes,
         )
         .await?
     };
@@ -312,24 +332,16 @@ async fn install_from_direct_url(
     url: &str,
     json_out: bool,
 ) -> Result<()> {
-    let expected_sha = args.sha256.as_deref().map(str::trim).ok_or_else(|| {
-        CliError::InvalidArgument(
-            "direct URL installation requires --sha256 <64-char-hex-sha256> to verify archive integrity"
-                .to_owned(),
-        )
-    })?;
-    if !is_valid_sha256_hex(expected_sha) {
-        return Err(CliError::InvalidArgument(format!(
-            "invalid --sha256 '{expected_sha}' (expected 64 hexadecimal characters)"
-        )));
-    }
-    if let Some(m_sha) = args.manifest_sha256.as_deref()
-        && !is_valid_sha256_hex(m_sha)
-    {
-        return Err(CliError::InvalidArgument(format!(
-            "invalid --manifest-sha256 '{m_sha}' (expected 64 hexadecimal characters)"
-        )));
-    }
+    let expected_sha = parse_optional_sha256(args.sha256.as_deref(), "--sha256")?.ok_or_else(
+        || {
+            CliError::InvalidArgument(
+                "direct URL installation requires --sha256 <64-char-hex-sha256> to verify archive integrity"
+                    .to_owned(),
+            )
+        },
+    )?;
+    let expected_manifest_sha256 =
+        parse_optional_sha256(args.manifest_sha256.as_deref(), "--manifest-sha256")?;
     if !args.yes {
         confirm_prompt(
             &format!(
@@ -346,12 +358,9 @@ async fn install_from_direct_url(
         .install(&ExtensionInstallRequest {
             source: ExtensionInstallSource::Url {
                 url: url.to_owned(),
-                expected_archive_sha256: expected_sha.to_ascii_lowercase(),
+                expected_archive_sha256: expected_sha,
             },
-            expected_manifest_sha256: args
-                .manifest_sha256
-                .as_deref()
-                .map(|s| s.trim().to_ascii_lowercase()),
+            expected_manifest_sha256,
             enable: !args.disabled,
             replace: args.replace,
         })
@@ -365,6 +374,10 @@ async fn install_from_registry(
     spec: &str,
     json_out: bool,
 ) -> Result<()> {
+    let pinned_archive_sha = parse_optional_sha256(args.sha256.as_deref(), "--sha256")?;
+    let pinned_manifest_sha =
+        parse_optional_sha256(args.manifest_sha256.as_deref(), "--manifest-sha256")?;
+
     let target = ConnectionTarget::resolve(target_opts)?;
     let status = target.client.status().await?;
     let server_platform = status.platform.ok_or_else(|| {
@@ -386,6 +399,24 @@ async fn install_from_registry(
             available.join(", ")
         ))
     })?;
+    if let Some(expected_sha) = pinned_archive_sha.as_deref()
+        && bundle.sha256.to_ascii_lowercase() != expected_sha
+    {
+        return Err(CliError::InvalidArgument(format!(
+            "registry bundle for '{}@{}' ({server_platform}) SHA-256 '{}' does not match pinned --sha256 '{expected_sha}'",
+            entry.id, entry.version, bundle.sha256
+        )));
+    }
+    let expected_manifest_sha256 = match (pinned_manifest_sha, bundle.manifest_sha256.as_deref()) {
+        (Some(pinned), Some(reg_sha)) if reg_sha.to_ascii_lowercase() != pinned => {
+            return Err(CliError::InvalidArgument(format!(
+                "registry bundle for '{}@{}' manifest SHA-256 '{reg_sha}' does not match pinned --manifest-sha256 '{pinned}'",
+                entry.id, entry.version
+            )));
+        }
+        (Some(pinned), _) => Some(pinned),
+        (None, reg) => reg.map(str::to_ascii_lowercase),
+    };
 
     if !args.yes {
         if json_out || !is_interactive_tty() {
@@ -404,16 +435,14 @@ async fn install_from_registry(
         )?;
     }
 
-    // Instruct `oms` to download and verify the server bundle directly (zero client upload).
+    let source = resolve_registry_install_source(&registry_client, &target, entry, bundle).await?;
+
     let outcome = target
         .client
         .extensions()
         .install(&ExtensionInstallRequest {
-            source: ExtensionInstallSource::Url {
-                url: bundle.url.clone(),
-                expected_archive_sha256: bundle.sha256.clone(),
-            },
-            expected_manifest_sha256: bundle.manifest_sha256.clone(),
+            source,
+            expected_manifest_sha256,
             enable: !args.disabled,
             replace: args.replace,
         })
@@ -432,6 +461,51 @@ async fn install_from_registry(
     };
 
     render_install_outcome(&outcome, cli_installed_path.as_deref(), json_out)
+}
+
+async fn resolve_registry_install_source(
+    registry_client: &RegistryClient,
+    target: &ConnectionTarget,
+    entry: &RegistryExtensionEntry,
+    bundle: &proto::RegistryArtifact,
+) -> Result<ExtensionInstallSource> {
+    let lower = bundle.url.trim().to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        // Remote HTTP(S) registry: instruct `oms` to download and verify directly (zero client upload).
+        return Ok(ExtensionInstallSource::Url {
+            url: bundle.url.clone(),
+            expected_archive_sha256: bundle.sha256.clone(),
+        });
+    }
+    // Local/offline mirror (`file://` or filesystem `registry.json`): verify SHA-256 locally
+    // and upload to `oms` via the Blob Plane so air-gapped installs work end-to-end.
+    let bytes = registry_client
+        .download_verified_artifact(bundle, 256 * 1024 * 1024)
+        .await?;
+    let receipt = target
+        .client
+        .blobs()
+        .upload(BlobData::new(
+            "application/gzip",
+            Some(format!("{}.tar.gz", entry.id)),
+            Bytes::from(bytes),
+        ))
+        .await?;
+    Ok(ExtensionInstallSource::Blob {
+        blob_id: receipt.id,
+    })
+}
+
+fn parse_optional_sha256(raw: Option<&str>, flag: &str) -> Result<Option<String>> {
+    let Some(val) = raw.map(str::trim) else {
+        return Ok(None);
+    };
+    if !is_valid_sha256_hex(val) {
+        return Err(CliError::InvalidArgument(format!(
+            "invalid {flag} '{val}' (expected 64 hexadecimal characters)"
+        )));
+    }
+    Ok(Some(val.to_ascii_lowercase()))
 }
 
 fn render_install_outcome(
@@ -617,9 +691,9 @@ async fn load_bundle_archive(path: &Path) -> Result<(ExtensionManifest, String, 
         .map_err(CliError::Host)
     } else if meta.is_file() {
         let bytes = tokio::fs::read(&owned).await?;
-        let bytes_for_manifest = bytes.clone();
-        let (manifest, manifest_sha256) = tokio::task::spawn_blocking(move || {
-            read_manifest_with_sha256_from_tar_gz(&bytes_for_manifest)
+        let (manifest, manifest_sha256, bytes) = tokio::task::spawn_blocking(move || {
+            let (manifest, manifest_sha256) = read_manifest_with_sha256_from_tar_gz(&bytes)?;
+            host::Result::Ok((manifest, manifest_sha256, bytes))
         })
         .await
         .map_err(|err| CliError::Config(format!("manifest parse task failed: {err}")))?
@@ -673,7 +747,7 @@ async fn maybe_install_companion_cli_from_archive(
     target_opts: &TargetOptions,
     machine_id: Option<&MachineId>,
     manifest: &ExtensionManifest,
-    archive_bytes: &[u8],
+    archive_bytes: Bytes,
 ) -> Result<Option<PathBuf>> {
     let client_platform = current_platform_target();
     let Some(cli_rel) = manifest
@@ -688,10 +762,9 @@ async fn maybe_install_companion_cli_from_archive(
     let scope = binding_scope_key(machine_id);
     let ext_id = manifest.extension.id.clone();
     let version = manifest.extension.version.clone();
-    let archive = archive_bytes.to_vec();
     let now_ms = current_unix_ms();
     let dest = tokio::task::spawn_blocking(move || -> Result<PathBuf> {
-        let cli_bytes = extract_file_from_tar_gz(&archive, &cli_rel, MAX_COMPANION_CLI_BYTES)
+        let cli_bytes = extract_file_from_tar_gz(&archive_bytes, &cli_rel, MAX_COMPANION_CLI_BYTES)
             .map_err(CliError::Host)?;
         cache.install(
             &scope,

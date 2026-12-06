@@ -264,7 +264,9 @@ fn parse_endpoint_parts(raw: &str) -> Option<(&'static str, &str, &str)> {
     let authority = &after_scheme[..auth_end];
     let rest = &after_scheme[auth_end..];
     if authority.is_empty()
+        || authority.contains('@')
         || rest.starts_with('\\')
+        || rest.contains(['?', '#'])
         || authority
             .bytes()
             .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
@@ -272,8 +274,7 @@ fn parse_endpoint_parts(raw: &str) -> Option<(&'static str, &str, &str)> {
         return None;
     }
 
-    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
-    if !is_valid_host_port(host_port) {
+    if !is_valid_host_port(authority) {
         return None;
     }
     Some((canonical_scheme, authority, rest))

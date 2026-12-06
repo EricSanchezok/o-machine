@@ -281,13 +281,17 @@ impl DaemonConfig {
             ),
         ] {
             for host in hosts {
-                let trimmed = host.trim();
-                if trimmed.is_empty()
-                    || trimmed.chars().any(char::is_whitespace)
-                    || trimmed.contains('/')
+                let normalized = normalize_host_entry(host);
+                let is_ipv6_literal = normalized.parse::<std::net::Ipv6Addr>().is_ok();
+                if normalized.is_empty()
+                    || normalized
+                        .chars()
+                        .any(|c| c.is_whitespace() || c.is_control())
+                    || normalized.contains(['/', '?', '#', '@'])
+                    || (!is_ipv6_literal && normalized.contains(':'))
                 {
                     return Err(ServerError::Validation(format!(
-                        "invalid host '{host}' in {field}"
+                        "invalid host '{host}' in {field} (expected bare hostname or IP without scheme/port/path)"
                     )));
                 }
             }
@@ -332,13 +336,13 @@ impl DaemonConfig {
                 .extensions
                 .allowed_install_hosts
                 .iter()
-                .map(|h| h.trim().to_ascii_lowercase())
+                .map(|h| normalize_host_entry(h))
                 .collect(),
             allow_private_registry_hosts: self
                 .extensions
                 .allow_private_registry_hosts
                 .iter()
-                .map(|h| h.trim().to_ascii_lowercase())
+                .map(|h| normalize_host_entry(h))
                 .collect(),
             max_bytes: u64::try_from(
                 self.extensions
@@ -484,6 +488,15 @@ fn validate_pricing(label: &str, p: oracle::ModelPricing) -> Result<()> {
         check("cache_write", v)?;
     }
     Ok(())
+}
+
+fn normalize_host_entry(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    stripped.to_ascii_lowercase()
 }
 
 fn is_sensitive_config_header(name: &str, raw_value: &str) -> bool {

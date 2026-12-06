@@ -433,44 +433,26 @@ fn resolve_mounts(
     Ok(mounts)
 }
 
-fn load_standalone_token(args: &ServeArgs) -> Result<Zeroizing<String>> {
-    use std::io::Read as _;
+const MAX_STANDALONE_TOKEN_FILE_BYTES: u64 = 4_096;
 
+fn load_standalone_token(args: &ServeArgs) -> Result<Zeroizing<String>> {
     if let Some(path) = args.token_file.as_deref() {
-        let group_readable =
-            host::fs::verify_secret_file_not_world_readable(path).map_err(|err| {
-                WorkspaceError::InvalidArgument(format!(
-                    "invalid --token-file '{}': {err}",
-                    path.display()
-                ))
-            })?;
+        let (token, group_readable) =
+            host::fs::read_secret_token_file(path, MAX_STANDALONE_TOKEN_FILE_BYTES).map_err(
+                |err| {
+                    WorkspaceError::InvalidArgument(format!(
+                        "invalid --token-file '{}': {err}",
+                        path.display()
+                    ))
+                },
+            )?;
         if group_readable {
             info!(
                 path = %path.display(),
                 "loading group-readable workspace token file (container/fsGroup mount)"
             );
         }
-        let file = std::fs::File::open(path).map_err(|err| {
-            WorkspaceError::InvalidArgument(format!(
-                "failed to open --token-file '{}': {err}",
-                path.display()
-            ))
-        })?;
-        let mut raw = Zeroizing::new(String::new());
-        file.take(4097).read_to_string(&mut raw).map_err(|err| {
-            WorkspaceError::InvalidArgument(format!(
-                "failed to read --token-file '{}': {err}",
-                path.display()
-            ))
-        })?;
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
-            return Err(WorkspaceError::InvalidArgument(format!(
-                "--token-file '{}' is empty or contains control characters",
-                path.display()
-            )));
-        }
-        return Ok(Zeroizing::new(trimmed.to_owned()));
+        return Ok(token);
     }
 
     let raw_token = args

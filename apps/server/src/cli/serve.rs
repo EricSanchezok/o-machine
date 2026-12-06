@@ -21,6 +21,7 @@ use crate::env::{
     OMACHINE_CONFIG, OMACHINE_DATA_DIR, OMACHINE_RECOVERY_KEY_FILE, default_data_dir,
 };
 use crate::error::{Result, ServerError};
+use crate::keystore::Keystore;
 use crate::layout::{InstanceLock, ServerLayout};
 use crate::logging::init_daemon_logging;
 use crate::runtime::{DaemonStartOptions, ServerDaemon, StartupPairingPolicy};
@@ -140,12 +141,24 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
     )?;
 
     let layout = ServerLayout::from_config(&args.data_dir, &config)?;
-    if let Some(rec_path) = args.recovery_key_file.as_deref() {
+    let keystore_initialized = Keystore::from_layout(&layout).is_initialized();
+    if let Some(rec_path) = args.recovery_key_file.as_deref()
+        && !keystore_initialized
+    {
         validate_recovery_key_file_path(rec_path, &layout)?;
     }
     layout.ensure_directories(config.logging.file.enabled)?;
     let instance_lock = InstanceLock::acquire(&layout.instance_lock_path())?;
     let _log_guard = init_daemon_logging(&config.logging, &layout)?;
+    if keystore_initialized
+        && let Some(rec_path) = args.recovery_key_file.as_deref()
+        && rec_path.exists()
+    {
+        tracing::warn!(
+            path = %rec_path.display(),
+            "identity keystore is already initialized, but --recovery-key-file still exists on disk; retrieve it safely, delete the handoff file, and remove --recovery-key-file / OMACHINE_RECOVERY_KEY_FILE"
+        );
+    }
 
     let startup_pairing = if args.pair {
         StartupPairingPolicy::Always

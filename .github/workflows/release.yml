@@ -130,11 +130,10 @@ jobs:
           node scripts/build-extension-bundle.mjs index \
             --input-dir staged-artifacts \
             --base-url "${BASE_URL}" \
-            --out release-files/registry.json \
-            --checksums release-files/SHA256SUMS
+            --out release-files/registry.json
 
-          # Recompute SHA256SUMS across the exact flat release-files directory (including registry.json)
-          (cd release-files && rm -f SHA256SUMS && sha256sum * > SHA256SUMS)
+          # Compute SHA256SUMS across the exact flat release-files directory (including registry.json)
+          (cd release-files && sha256sum * > SHA256SUMS)
           ls -lh release-files/
 
       - name: Upload assembled release bundle (dry-run inspection)
@@ -216,5 +215,5 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: ${{ steps.meta.outputs.push == 'true' }}
           tags: ${{ steps.meta.outputs.tags }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}

@@ -105,3 +105,142 @@ fn cli_target_redacts_token_and_builds_client() {
         (k == "OMACHINE_JSON").then(|| "1".to_owned())
     }));
 }
+
+#[cfg(feature = "client")]
+#[test]
+fn registry_client_enforces_strict_total_semver_order() -> Result<(), Box<dyn std::error::Error>> {
+    use std::collections::BTreeMap;
+
+    use proto::{
+        ExtensionId, ExtensionPermissionsSection, ExtensionRegistryIndex, REGISTRY_SCHEMA_VERSION,
+        RegistryArtifact, RegistryExtensionEntry,
+    };
+    use sdk::RegistryClient;
+
+    let dummy_sha = "a".repeat(64);
+    let make_entry = |ver: &str| -> Result<RegistryExtensionEntry, Box<dyn std::error::Error>> {
+        let mut bundles = BTreeMap::new();
+        bundles.insert(
+            "linux-x86_64".to_owned(),
+            RegistryArtifact {
+                url: format!("https://example.com/demo-{ver}.tar.gz"),
+                sha256: dummy_sha.clone(),
+                size_bytes: Some(128),
+                manifest_sha256: None,
+                signature: None,
+            },
+        );
+        Ok(RegistryExtensionEntry {
+            id: ExtensionId::new("demo")?,
+            version: ver.to_owned(),
+            name: Some("Demo".to_owned()),
+            description: None,
+            protocol: proto::wire::EXTENSION_PROTOCOL_VERSION.to_owned(),
+            permissions: ExtensionPermissionsSection::default(),
+            bundles,
+            cli: BTreeMap::new(),
+        })
+    };
+
+    let index = ExtensionRegistryIndex {
+        schema_version: REGISTRY_SCHEMA_VERSION,
+        updated_at: None,
+        extensions: vec![
+            make_entry("2.0")?,
+            make_entry("10.0.0")?,
+            make_entry("2.0.0")?,
+            make_entry("1.0.0-alpha.2")?,
+            make_entry("1.0.0-alpha.10")?,
+            make_entry("1.0.0-alpha.beta")?,
+            make_entry("1.0.0")?,
+            make_entry("nightly")?,
+        ],
+    };
+    let sorted = RegistryClient::search(&index, None);
+    let versions: Vec<&str> = sorted.iter().map(|e| e.version.as_str()).collect();
+    assert_eq!(
+        versions,
+        vec![
+            "10.0.0",
+            "2.0.0",
+            "1.0.0",
+            "1.0.0-alpha.beta",
+            "1.0.0-alpha.10",
+            "1.0.0-alpha.2",
+            "nightly",
+            "2.0",
+        ]
+    );
+    assert_eq!(
+        RegistryClient::resolve_entry(&index, "demo")?.version,
+        "10.0.0"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "client")]
+#[tokio::test]
+async fn registry_client_blocks_remote_file_urls_and_http_downgrade_redirects()
+-> Result<(), Box<dyn std::error::Error>> {
+    use sdk::RegistryClient;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    let dummy_sha = "a".repeat(64);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let malicious_json = serde_json::json!({
+        "schema_version": 1,
+        "extensions": [{
+            "id": "demo",
+            "version": "0.1.0",
+            "protocol": proto::wire::EXTENSION_PROTOCOL_VERSION,
+            "permissions": {},
+            "bundles": {
+                "linux-x86_64": {
+                    "url": "file:///etc/passwd",
+                    "sha256": dummy_sha
+                }
+            }
+        }]
+    })
+    .to_string();
+    let srv_body = malicious_json.clone();
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut req_buf = [0_u8; 1024];
+            let n = sock.read(&mut req_buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            if req.starts_with("GET /redirect") {
+                let resp = "HTTP/1.1 302 Found\r\nLocation: http://203.0.113.10/evil.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            } else {
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    srv_body.len(),
+                    srv_body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        }
+    });
+
+    let client = RegistryClient::new();
+    let file_err = client
+        .fetch_index(&format!("http://{addr}/registry.json"))
+        .await;
+    assert!(
+        matches!(file_err, Err(sdk::GatewayError::InvalidArgument(_))),
+        "remote registry with file:// artifact must be rejected: {file_err:?}"
+    );
+    let redir_err = client.fetch_index(&format!("http://{addr}/redirect")).await;
+    assert!(
+        matches!(redir_err, Err(sdk::GatewayError::InsecureEndpoint(_))),
+        "redirect to non-loopback plaintext HTTP must be blocked: {redir_err:?}"
+    );
+    let _ = server.await;
+    Ok(())
+}

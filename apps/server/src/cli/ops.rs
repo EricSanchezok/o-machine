@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Component, Path, PathBuf};
 
 use clap::Args;
@@ -19,7 +19,10 @@ use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use host::extension::load_extension_manifest_from_dir;
-use host::fs::{ensure_secure_dir, normalize_lexical, verify_secret_file_permissions};
+use host::fs::{
+    ensure_secure_dir, normalize_lexical, verify_secret_file_not_world_readable,
+    verify_secret_file_permissions,
+};
 use host::theme::{
     error_badge, muted, render_header, render_kv_table, render_table, success_badge, warning_badge,
 };
@@ -33,7 +36,7 @@ use crate::assembly::run_preflight;
 use crate::config::{CliConfigOverrides, DaemonConfig, StorageSection};
 use crate::env::{
     OMACHINE_CONFIG, OMACHINE_DATA_DIR, OMACHINE_SECRET_MASTER_KEY, SecretEnvOverlay,
-    default_data_dir, detect_color_mode, process_var,
+    current_working_dir, default_data_dir, detect_color_mode, process_var,
 };
 use crate::error::{Result, ServerError};
 use crate::keystore::{Keystore, SIGNING_KEY_FILE};
@@ -281,13 +284,15 @@ pub fn execute_backup(args: &BackupArgs) -> Result<BackupSummary> {
             .backups_dir()
             .join(format!("oms-backup-{now_ms}.tar.gz")),
     };
-    validate_backup_output_path(&output_path, &layout)?;
+    validate_backup_output_path(&output_path, &layout, args.include_workspace)?;
 
     let out_parent = output_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    ensure_secure_dir(out_parent)?;
+    if args.output.is_none() || !out_parent.exists() {
+        ensure_secure_dir(out_parent)?;
+    }
 
     let db_staging = tempfile::tempdir()?;
     let mut files = BTreeMap::new();
@@ -427,7 +432,11 @@ pub fn execute_restore(args: &RestoreArgs) -> Result<RestoreSummary> {
 
     let has_existing_state = layout.sqlite_db_path().exists()
         || layout.identity_dir().join(SIGNING_KEY_FILE).exists()
-        || layout.default_config_path().exists();
+        || layout.default_config_path().exists()
+        || layout.secrets_env_path().exists()
+        || dir_has_entries(layout.secrets_dir())
+        || dir_has_entries(layout.extensions_dir())
+        || dir_has_entries(&layout.blobs_dir());
     if has_existing_state && !args.force {
         return Err(ServerError::Config(format!(
             "data_dir '{}' already contains live server state (pass --force to replace with rollback backup)",
@@ -480,6 +489,7 @@ pub fn execute_doctor(args: &DoctorArgs) -> DoctorReport {
     checks.push(check_vault_key(&layout));
     checks.push(check_sqlite_database(&layout, loaded_cfg.as_ref()));
     checks.push(check_extensions(&layout));
+    checks.push(check_external_tokens(loaded_cfg.as_ref()));
     checks.push(check_disk_usage(&layout));
 
     let passed = checks
@@ -512,20 +522,38 @@ fn resolve_layout_best_effort(data_dir: &Path, config: Option<&Path>) -> ServerL
         .unwrap_or_else(|| ServerLayout::new(data_dir))
 }
 
-fn validate_backup_output_path(output: &Path, layout: &ServerLayout) -> Result<()> {
-    let norm_out = normalize_lexical(output);
-    for (label, protected) in [
+fn validate_backup_output_path(
+    output: &Path,
+    layout: &ServerLayout,
+    include_workspace: bool,
+) -> Result<()> {
+    let cwd = current_working_dir();
+    let resolve_abs = |p: &Path| -> PathBuf {
+        if p.is_absolute() {
+            normalize_lexical(p)
+        } else if let Some(base) = &cwd {
+            normalize_lexical(&base.join(p))
+        } else {
+            normalize_lexical(p)
+        }
+    };
+    let norm_out = resolve_abs(output);
+    let mut protected: Vec<(&str, &Path)> = vec![
         ("identity", layout.identity_dir()),
         ("data", layout.storage_dir()),
         ("secrets", layout.secrets_dir()),
         ("extensions", layout.extensions_dir()),
-    ] {
-        let norm_dir = normalize_lexical(protected);
+    ];
+    if include_workspace {
+        protected.push(("workspace", layout.workspace_dir()));
+    }
+    for (label, dir) in protected {
+        let norm_dir = resolve_abs(dir);
         if norm_out == norm_dir || norm_out.starts_with(&norm_dir) {
             return Err(ServerError::Validation(format!(
                 "backup output '{}' must not reside inside live {label} directory '{}'",
                 output.display(),
-                protected.display()
+                dir.display()
             )));
         }
     }
@@ -607,7 +635,11 @@ fn append_file_entry<W: io::Write>(
     archive_path: &str,
     files: &mut BTreeMap<String, BackupFileEntry>,
 ) -> Result<()> {
-    let (size_bytes, sha256) = hash_file_streaming(src_path)?;
+    // Open once and seek back to 0 so concurrent atomic replacements of live files cannot cause a
+    // digest/size TOCTOU mismatch between hashing and tar serialization.
+    let mut file = File::open(src_path)?;
+    let (size_bytes, sha256) = hash_open_file_streaming(&mut file)?;
+    file.seek(SeekFrom::Start(0))?;
     let mode = archive_file_mode(src_path, archive_path)?;
     let mut header = tar::Header::new_gnu();
     header.set_entry_type(tar::EntryType::Regular);
@@ -616,7 +648,6 @@ fn append_file_entry<W: io::Write>(
     header.set_mtime(0);
     header.set_cksum();
 
-    let file = File::open(src_path)?;
     tar.append_data(&mut header, archive_path, file.take(size_bytes))?;
     files.insert(
         archive_path.to_owned(),
@@ -954,8 +985,30 @@ fn check_layout_permissions(layout: &ServerLayout) -> DoctorCheck {
         };
     }
     let mut bad = Vec::new();
+    // Allow `root_dir` itself to be a symlink to a real 0700 directory (e.g. systemd
+    // `DynamicUser=yes` + `StateDirectory=o-machine` symlinks `/var/lib/o-machine` ->
+    // `/var/lib/private/o-machine`), while keeping strict non-symlink checks on subdirectories.
+    if let Ok(root_meta) = fs::metadata(layout.root_dir()) {
+        if root_meta.is_dir() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = root_meta.permissions().mode() & 0o777;
+                if (mode & 0o077) != 0 {
+                    bad.push(format!(
+                        "root: mode {mode:04o} (expected 0700) on {}",
+                        layout.root_dir().display()
+                    ));
+                }
+            }
+        } else {
+            bad.push(format!(
+                "root: not a directory ({})",
+                layout.root_dir().display()
+            ));
+        }
+    }
     for (label, dir) in [
-        ("root", layout.root_dir()),
         ("identity", layout.identity_dir()),
         ("data", layout.storage_dir()),
         ("secrets", layout.secrets_dir()),
@@ -1178,7 +1231,12 @@ fn check_vault_key(layout: &ServerLayout) -> DoctorCheck {
             .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("vault"))
     });
 
-    if let Some(env_raw) = process_var(OMACHINE_SECRET_MASTER_KEY) {
+    // Mirror `runtime::resolve_secret_master_key`: check `secrets.env > ambient process env`.
+    let resolved_master = SecretEnvOverlay::load(&layout.secrets_env_path())
+        .ok()
+        .and_then(|overlay| overlay.get(OMACHINE_SECRET_MASTER_KEY))
+        .or_else(|| process_var(OMACHINE_SECRET_MASTER_KEY).filter(|raw| !raw.trim().is_empty()));
+    if let Some(env_raw) = resolved_master {
         return match SecretMasterKey::parse_encoded(&env_raw) {
             Ok(_) => DoctorCheck {
                 name: "vault_key".to_owned(),
@@ -1350,6 +1408,57 @@ fn check_extensions(layout: &ServerLayout) -> DoctorCheck {
     }
 }
 
+fn check_external_tokens(cfg: Option<&DaemonConfig>) -> DoctorCheck {
+    let Some(entries) = cfg.map(|c| &c.extensions.external_tokens) else {
+        return DoctorCheck {
+            name: "external_tokens".to_owned(),
+            status: DoctorStatus::Pass,
+            summary: "skipped (config not loaded)".to_owned(),
+            details: None,
+        };
+    };
+    if entries.is_empty() {
+        return DoctorCheck {
+            name: "external_tokens".to_owned(),
+            status: DoctorStatus::Pass,
+            summary: "none configured".to_owned(),
+            details: None,
+        };
+    }
+    let mut bad = Vec::new();
+    let mut group_notes = Vec::new();
+    for entry in entries {
+        match verify_secret_file_not_world_readable(&entry.token_file) {
+            Ok(true) => group_notes.push(format!(
+                "{} ({} group-readable)",
+                entry.source_id,
+                entry.token_file.display()
+            )),
+            Ok(false) => {}
+            Err(err) => bad.push(format!(
+                "{} ({}): {err}",
+                entry.source_id,
+                entry.token_file.display()
+            )),
+        }
+    }
+    if bad.is_empty() {
+        DoctorCheck {
+            name: "external_tokens".to_owned(),
+            status: DoctorStatus::Pass,
+            summary: format!("{} configured and verified", entries.len()),
+            details: (!group_notes.is_empty()).then(|| group_notes.join("; ")),
+        }
+    } else {
+        DoctorCheck {
+            name: "external_tokens".to_owned(),
+            status: DoctorStatus::Fail,
+            summary: format!("{} invalid external extension token file(s)", bad.len()),
+            details: Some(bad.join("; ")),
+        }
+    }
+}
+
 fn check_disk_usage(layout: &ServerLayout) -> DoctorCheck {
     let data_bytes = dir_size_bytes(layout.storage_dir());
     let ext_bytes = dir_size_bytes(layout.extensions_dir());
@@ -1481,8 +1590,11 @@ fn path_to_slash(path: &Path) -> Result<String> {
     Ok(parts.join("/"))
 }
 
-fn hash_file_streaming(path: &Path) -> Result<(u64, String)> {
-    let mut file = File::open(path)?;
+fn dir_has_entries(path: &Path) -> bool {
+    fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_some())
+}
+
+fn hash_open_file_streaming(file: &mut File) -> Result<(u64, String)> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0_u8; IO_BUF_BYTES];
     let mut total = 0_u64;

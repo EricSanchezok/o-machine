@@ -291,6 +291,12 @@ mod bundle_io {
             }
             let mut entry = entry_res?;
             let entry_type = entry.header().entry_type();
+            if !entry_type.is_file() && !entry_type.is_dir() {
+                return Err(HostError::Serialization(format!(
+                    "extension bundle contains unsupported non-regular entry '{}'",
+                    entry.path()?.display()
+                )));
+            }
             #[cfg(unix)]
             let raw_mode = entry.header().mode().unwrap_or(0o600);
             let rel = clean_archive_rel_path(&entry.path()?)?;
@@ -347,11 +353,6 @@ mod bundle_io {
                     use std::os::unix::fs::PermissionsExt as _;
                     file.set_permissions(fs::Permissions::from_mode(safe_mode))?;
                 }
-            } else {
-                return Err(HostError::Serialization(format!(
-                    "extension bundle contains unsupported entry type at '{}' (symlinks and special files forbidden)",
-                    rel.display()
-                )));
             }
         }
 

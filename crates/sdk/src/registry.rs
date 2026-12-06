@@ -6,10 +6,14 @@
 //! resolver, and SHA-256-verified companion CLI downloader — zero dependency on `kernel` or `host`.
 
 use std::cmp::Ordering;
-use std::fmt::Write as _;
+use std::error::Error as StdError;
+use std::fmt::{self, Write as _};
+use std::fs::File;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use gateway::protocol::is_loopback_endpoint;
 use gateway::{GatewayError, Result, is_secure_or_loopback_endpoint};
 use proto::{
     ExtensionRegistryIndex, RegistryArtifact, RegistryExtensionEntry, is_valid_sha256_hex,
@@ -22,14 +26,27 @@ pub const DEFAULT_REGISTRY_URL: &str =
     "https://github.com/EricSanchezok/o-machine/releases/latest/download/registry.json";
 
 const MAX_REGISTRY_INDEX_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_REDIRECT_HOPS: usize = 10;
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+
+#[derive(Debug)]
+struct InsecureRedirectError(String);
+
+impl fmt::Display for InsecureRedirectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl StdError for InsecureRedirectError {}
 
 /// Pure client-side fetcher and resolver for static `registry.json` extension catalogs.
 #[derive(Debug, Clone)]
 pub struct RegistryClient {
     allow_insecure_http: bool,
-    http: reqwest::Client,
+    loopback_client: reqwest::Client,
+    remote_client: reqwest::Client,
 }
 
 impl Default for RegistryClient {
@@ -39,7 +56,7 @@ impl Default for RegistryClient {
 }
 
 impl RegistryClient {
-    /// Creates a [`RegistryClient`] enforcing HTTPS for non-loopback HTTP registries.
+    /// Creates a [`RegistryClient`] enforcing HTTPS for non-loopback HTTP registries and redirects.
     #[must_use]
     pub fn new() -> Self {
         Self::with_insecure_http(false)
@@ -48,19 +65,29 @@ impl RegistryClient {
     /// Creates a [`RegistryClient`] optionally permitting non-loopback plaintext `http://`.
     #[must_use]
     pub fn with_insecure_http(allow_insecure_http: bool) -> Self {
-        let http = reqwest::Client::builder()
-            .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
-            .timeout(DEFAULT_REQUEST_TIMEOUT)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let build_client = |no_proxy: bool| {
+            let mut builder = reqwest::Client::builder()
+                .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+                .timeout(DEFAULT_REQUEST_TIMEOUT)
+                .redirect(build_redirect_policy(allow_insecure_http));
+            if no_proxy {
+                builder = builder.no_proxy();
+            }
+            builder.build().unwrap_or_else(|_| reqwest::Client::new())
+        };
         Self {
             allow_insecure_http,
-            http,
+            loopback_client: build_client(true),
+            remote_client: build_client(false),
         }
     }
 
     /// Fetches, parses, validates, and resolves relative artifact URLs in `registry.json` from
     /// an HTTPS URL, loopback HTTP URL, `file://` URL, or local filesystem path.
+    ///
+    /// When `source` is a remote HTTP(S) URL, any artifact attempting to reference `file://`,
+    /// local filesystem paths, or non-HTTP(S) schemes (as well as plaintext HTTP when
+    /// `!allow_insecure_http`) is rejected fail-closed.
     pub async fn fetch_index(&self, source: &str) -> Result<ExtensionRegistryIndex> {
         let trimmed = source.trim();
         if trimmed.is_empty() {
@@ -80,7 +107,7 @@ impl RegistryClient {
                     "invalid extension registry JSON '{trimmed}': {err}"
                 ))
             })?;
-        resolve_relative_artifact_urls(&mut index, trimmed)?;
+        resolve_relative_artifact_urls(&mut index, trimmed, self.allow_insecure_http)?;
         index.validate().map_err(GatewayError::InvalidArgument)?;
         Ok(index)
     }
@@ -200,15 +227,16 @@ impl RegistryClient {
                 "refusing plaintext HTTP registry/artifact URL '{url}' (HTTPS required)"
             )));
         }
-        let mut resp = self
-            .http
+        let client = if is_loopback_endpoint(url) {
+            &self.loopback_client
+        } else {
+            &self.remote_client
+        };
+        let mut resp = client
             .get(url)
             .send()
             .await
-            .map_err(|err| GatewayError::Http {
-                status: 0,
-                message: format!("failed to fetch '{url}': {err}"),
-            })?;
+            .map_err(|err| map_registry_reqwest_err(url, &err))?;
         let status = resp.status();
         if !status.is_success() {
             return Err(GatewayError::Http {
@@ -242,6 +270,40 @@ impl RegistryClient {
     }
 }
 
+fn build_redirect_policy(allow_insecure_http: bool) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= MAX_REDIRECT_HOPS {
+            return attempt.error(format!("too many redirects (max {MAX_REDIRECT_HOPS})"));
+        }
+        let target = attempt.url().as_str().to_owned();
+        if !is_http_url(&target) {
+            return attempt.error(InsecureRedirectError(format!(
+                "refusing redirect to non-HTTP(S) URL '{target}'"
+            )));
+        }
+        if !allow_insecure_http && !is_secure_or_loopback_endpoint(&target) {
+            return attempt.error(InsecureRedirectError(format!(
+                "refusing insecure redirect to plaintext HTTP URL '{target}' (HTTPS required)"
+            )));
+        }
+        attempt.follow()
+    })
+}
+
+fn map_registry_reqwest_err(url: &str, err: &reqwest::Error) -> GatewayError {
+    let mut source: Option<&(dyn StdError + 'static)> = Some(err);
+    while let Some(cur) = source {
+        if let Some(insecure) = cur.downcast_ref::<InsecureRedirectError>() {
+            return GatewayError::InsecureEndpoint(insecure.0.clone());
+        }
+        source = cur.source();
+    }
+    GatewayError::Http {
+        status: 0,
+        message: format!("failed to fetch '{url}': {err}"),
+    }
+}
+
 fn is_http_url(raw: &str) -> bool {
     let lower = raw.to_ascii_lowercase();
     lower.starts_with("https://") || lower.starts_with("http://")
@@ -249,13 +311,28 @@ fn is_http_url(raw: &str) -> bool {
 
 fn read_local_source_bytes(raw: &str, max_bytes: u64) -> Result<Vec<u8>> {
     let path = resolve_local_path(raw)?;
-    let meta = std::fs::metadata(&path)?;
+    let file = File::open(&path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(GatewayError::InvalidArgument(format!(
+            "local registry/artifact path '{}' is not a regular file",
+            path.display()
+        )));
+    }
     if meta.len() > max_bytes {
         return Err(GatewayError::PayloadTooLarge {
             max_bytes: usize::try_from(max_bytes).unwrap_or(usize::MAX),
         });
     }
-    Ok(std::fs::read(&path)?)
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > max_bytes {
+        return Err(GatewayError::PayloadTooLarge {
+            max_bytes: usize::try_from(max_bytes).unwrap_or(usize::MAX),
+        });
+    }
+    Ok(buf)
 }
 
 fn resolve_local_path(raw: &str) -> Result<PathBuf> {
@@ -271,7 +348,11 @@ fn resolve_local_path(raw: &str) -> Result<PathBuf> {
     }
 }
 
-fn resolve_relative_artifact_urls(index: &mut ExtensionRegistryIndex, source: &str) -> Result<()> {
+fn resolve_relative_artifact_urls(
+    index: &mut ExtensionRegistryIndex,
+    source: &str,
+    allow_insecure_http: bool,
+) -> Result<()> {
     let base_url = if is_http_url(source) {
         Some(Url::parse(source).map_err(|err| {
             GatewayError::InvalidArgument(format!("invalid registry URL '{source}': {err}"))
@@ -289,20 +370,42 @@ fn resolve_relative_artifact_urls(index: &mut ExtensionRegistryIndex, source: &s
     for entry in &mut index.extensions {
         for artifact in entry.bundles.values_mut().chain(entry.cli.values_mut()) {
             let trimmed = artifact.url.trim();
-            if is_http_url(trimmed) || trimmed.to_ascii_lowercase().starts_with("file://") {
-                continue;
-            }
             if let Some(base) = &base_url {
-                let joined = base.join(trimmed).map_err(|err| {
-                    GatewayError::InvalidArgument(format!(
-                        "invalid relative artifact url '{trimmed}': {err}"
-                    ))
-                })?;
-                artifact.url = joined.to_string();
-            } else if let Some(dir) = &base_dir
-                && !Path::new(trimmed).is_absolute()
-            {
-                artifact.url = dir.join(trimmed).display().to_string();
+                let resolved = if is_http_url(trimmed) {
+                    Url::parse(trimmed).map_err(|err| {
+                        GatewayError::InvalidArgument(format!(
+                            "invalid artifact URL '{trimmed}': {err}"
+                        ))
+                    })?
+                } else {
+                    base.join(trimmed).map_err(|err| {
+                        GatewayError::InvalidArgument(format!(
+                            "invalid relative artifact URL '{trimmed}': {err}"
+                        ))
+                    })?
+                };
+                if !matches!(resolved.scheme(), "http" | "https") {
+                    return Err(GatewayError::InvalidArgument(format!(
+                        "remote registry artifact URL '{resolved}' uses disallowed scheme '{}' (expected http/https)",
+                        resolved.scheme()
+                    )));
+                }
+                let resolved_str = resolved.to_string();
+                if !allow_insecure_http && !is_secure_or_loopback_endpoint(&resolved_str) {
+                    return Err(GatewayError::InsecureEndpoint(format!(
+                        "remote registry artifact URL '{resolved_str}' uses plaintext HTTP (HTTPS required)"
+                    )));
+                }
+                artifact.url = resolved_str;
+            } else {
+                if is_http_url(trimmed) || trimmed.to_ascii_lowercase().starts_with("file://") {
+                    continue;
+                }
+                if let Some(dir) = &base_dir
+                    && !Path::new(trimmed).is_absolute()
+                {
+                    artifact.url = dir.join(trimmed).display().to_string();
+                }
             }
         }
     }
@@ -320,14 +423,44 @@ fn compare_versions(a: &str, b: &str) -> Ordering {
     match (parse_semver_core(a), parse_semver_core(b)) {
         (Some(va), Some(vb)) => (va.major, va.minor, va.patch)
             .cmp(&(vb.major, vb.minor, vb.patch))
-            .then_with(|| match (va.pre, vb.pre) {
-                (None, None) => Ordering::Equal,
-                (None, Some(_)) => Ordering::Greater,
-                (Some(_), None) => Ordering::Less,
-                (Some(pa), Some(pb)) => pa.cmp(pb),
-            }),
-        _ => a.cmp(b),
+            .then_with(|| compare_prerelease(va.pre, vb.pre))
+            .then_with(|| a.cmp(b)),
+        // Strict total order: valid SemVer versions always sort higher than non-SemVer strings.
+        (Some(_), None) => Ordering::Greater,
+        (None, Some(_)) => Ordering::Less,
+        (None, None) => a.cmp(b),
     }
+}
+
+fn compare_prerelease(a: Option<&str>, b: Option<&str>) -> Ordering {
+    match (a, b) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(pa), Some(pb)) => {
+            for (ia, ib) in pa.split('.').zip(pb.split('.')) {
+                let ord = match (parse_numeric_ident(ia), parse_numeric_ident(ib)) {
+                    (Some(na), Some(nb)) => na.cmp(&nb),
+                    // Per SemVer 2.0.0 §11.4.3: numeric identifiers always have lower precedence
+                    // than non-numeric identifiers.
+                    (Some(_), None) => Ordering::Less,
+                    (None, Some(_)) => Ordering::Greater,
+                    (None, None) => ia.cmp(ib),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            pa.split('.').count().cmp(&pb.split('.').count())
+        }
+    }
+}
+
+fn parse_numeric_ident(ident: &str) -> Option<u64> {
+    if ident.is_empty() || !ident.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    ident.parse::<u64>().ok()
 }
 
 fn parse_semver_core(raw: &str) -> Option<ParsedSemver<'_>> {

@@ -104,8 +104,8 @@ impl ConnectionTarget {
 
         match (endpoint, token) {
             (Some(ep), Some(tok)) => {
-                let endpoints = split_endpoints(ep)?;
-                validate_credentials_endpoints(&endpoints, opts.allow_insecure_http)?;
+                let endpoints =
+                    filter_credentials_endpoints(split_endpoints(ep)?, opts.allow_insecure_http)?;
                 Ok(ResolvedCredentials {
                     endpoints,
                     token: Zeroizing::new(tok.to_owned()),
@@ -130,9 +130,10 @@ impl ConnectionTarget {
                     )));
                 }
                 let allow_insecure = opts.allow_insecure_http || loaded.profile.allow_insecure_http;
-                validate_credentials_endpoints(&loaded.profile.endpoints, allow_insecure)?;
+                let endpoints =
+                    filter_credentials_endpoints(loaded.profile.endpoints, allow_insecure)?;
                 Ok(ResolvedCredentials {
-                    endpoints: loaded.profile.endpoints,
+                    endpoints,
                     token: Zeroizing::new(loaded.token.as_str().to_owned()),
                     machine_id: Some(loaded.profile.machine_id),
                     machine_name: Some(loaded.name),
@@ -227,19 +228,28 @@ fn normalize_opt(raw: Option<&str>) -> Option<&str> {
     raw.map(str::trim).filter(|s| !s.is_empty())
 }
 
-fn validate_credentials_endpoints(endpoints: &[String], allow_insecure_http: bool) -> Result<()> {
-    if allow_insecure_http
-        || endpoints
-            .iter()
-            .any(|ep| is_secure_or_loopback_endpoint(ep))
-    {
-        return Ok(());
+fn filter_credentials_endpoints(
+    endpoints: Vec<String>,
+    allow_insecure_http: bool,
+) -> Result<Vec<String>> {
+    if allow_insecure_http {
+        return Ok(endpoints);
     }
-    let sample = endpoints.first().map_or("<empty>", String::as_str);
-    Err(CliError::Gateway(GatewayError::InsecureEndpoint(format!(
-        "refusing to pass credentials to companion CLI over non-loopback plaintext endpoint '{sample}'; \
-         use HTTPS/WSS or pass --allow-insecure-http"
-    ))))
+    let sample = endpoints
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "<empty>".to_owned());
+    let allowed: Vec<String> = endpoints
+        .into_iter()
+        .filter(|ep| is_secure_or_loopback_endpoint(ep))
+        .collect();
+    if allowed.is_empty() {
+        return Err(CliError::Gateway(GatewayError::InsecureEndpoint(format!(
+            "refusing to pass credentials to companion CLI over non-loopback plaintext endpoint '{sample}'; \
+             use HTTPS/WSS or pass --allow-insecure-http"
+        ))));
+    }
+    Ok(allowed)
 }
 
 fn split_endpoints(raw: &str) -> Result<Vec<String>> {

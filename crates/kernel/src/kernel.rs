@@ -495,10 +495,11 @@ impl Kernel {
             }
         };
 
-        let (res, (), (), ()) = tokio::join!(
+        let (res, (), (), (), ()) = tokio::join!(
             foreground_loop,
             self.run_metrics_sampler(),
             self.run_blob_sweeper(),
+            self.run_telemetry_pruner(),
             self.run_auth_maintenance(),
         );
         self.shutdown.cancel();
@@ -559,21 +560,43 @@ impl Kernel {
                     created_at: self.clock.now_ms(),
                 });
             }
-            if self.telemetry_retention_days > 0 {
-                match self.prune_expired_telemetry().await {
-                    Ok(report) if report.total_removed() > 0 => {
-                        tracing::info!(
-                            metrics_removed = report.metrics_removed,
-                            usage_removed = report.usage_removed,
-                            traces_removed = report.traces_removed,
-                            retention_days = self.telemetry_retention_days,
-                            "pruned expired telemetry records"
-                        );
-                    }
-                    Ok(_) => {}
-                    Err(err) => {
-                        tracing::warn!(error = %err, "periodic telemetry retention prune failed");
-                    }
+        }
+    }
+
+    async fn run_telemetry_pruner(&self) {
+        const TELEMETRY_PRUNE_INTERVAL: Duration = Duration::from_hours(1);
+
+        if self.telemetry_retention_days == 0 {
+            self.shutdown.cancelled().await;
+            return;
+        }
+        let Some(first_tick) = tokio::time::Instant::now().checked_add(TELEMETRY_PRUNE_INTERVAL)
+        else {
+            self.shutdown.cancelled().await;
+            return;
+        };
+
+        let mut ticker = tokio::time::interval_at(first_tick, TELEMETRY_PRUNE_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        while self
+            .shutdown
+            .run_until_cancelled(ticker.tick())
+            .await
+            .is_some()
+        {
+            match self.prune_expired_telemetry().await {
+                Ok(report) if report.total_removed() > 0 => {
+                    tracing::info!(
+                        metrics_removed = report.metrics_removed,
+                        usage_removed = report.usage_removed,
+                        traces_removed = report.traces_removed,
+                        retention_days = self.telemetry_retention_days,
+                        "pruned expired telemetry records"
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(error = %err, "periodic telemetry retention prune failed");
                 }
             }
         }

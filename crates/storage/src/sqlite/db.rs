@@ -418,8 +418,15 @@ pub fn backup_sqlite_file(src_path: &Path, dest_path: &Path) -> Result<()> {
 }
 
 /// Synchronously copies `src` into a consistent `0600` backup database at `dest` via SQLite's
-/// native Backup API, staging into a sibling temp file and renaming atomically onto `dest`.
+/// native Backup API, pre-creating a unique `0600` sibling temp file before opening SQLite and
+/// renaming atomically onto `dest`.
 pub(crate) fn backup_connection_sync(src: &Connection, dest: &Path) -> Result<()> {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher as _, Hasher as _};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static BACKUP_SEQ: AtomicU64 = AtomicU64::new(1);
+
     if let Some(parent) = dest.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -429,8 +436,31 @@ pub(crate) fn backup_connection_sync(src: &Connection, dest: &Path) -> Result<()
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("backup.db");
-    let staging = dest.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
-    let _ = fs::remove_file(&staging);
+    let seq = BACKUP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(seq);
+    hasher.write_u32(std::process::id());
+    let nonce = hasher.finish();
+    let staging = dest.with_file_name(format!(
+        ".{file_name}.tmp.{}.{seq}.{nonce:016x}",
+        std::process::id()
+    ));
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open_opts.mode(0o600);
+    }
+    open_opts.open(&staging).map_err(|err| {
+        KernelError::store(
+            StoreErrorKind::Internal,
+            format!(
+                "pre-create 0600 backup staging '{}': {err}",
+                staging.display()
+            ),
+        )
+    })?;
 
     let copy_res: Result<()> = (|| {
         let mut backup_conn = Connection::open(&staging).map_err(|err| {

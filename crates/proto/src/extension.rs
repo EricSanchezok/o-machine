@@ -483,6 +483,7 @@ pub enum ExtensionInstallSource {
 
 /// Request payload for Control Plane `"ext.install"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExtensionInstallRequest {
     /// Acquisition source (`Blob` or `Url`).
     pub source: ExtensionInstallSource,
@@ -571,8 +572,11 @@ pub struct RegistryExtensionEntry {
 impl RegistryExtensionEntry {
     /// Validates entry metadata, permissions, platform keys, and artifact SHA-256 digests.
     pub fn validate(&self) -> Result<(), String> {
-        if self.version.trim().is_empty() {
-            return Err(format!("registry entry '{}' has empty version", self.id));
+        if self.version.trim().is_empty() || self.version.trim() != self.version {
+            return Err(format!(
+                "registry entry '{}' has empty or untrimmed version",
+                self.id
+            ));
         }
         if self.protocol != EXTENSION_PROTOCOL_VERSION {
             return Err(format!(
@@ -630,17 +634,19 @@ pub struct RegistryArtifact {
 
 impl RegistryArtifact {
     fn validate(&self, label: &str) -> Result<(), String> {
-        if self.url.trim().is_empty() {
-            return Err(format!("registry artifact '{label}' has empty url"));
+        if self.url.trim().is_empty() || self.url.trim() != self.url {
+            return Err(format!(
+                "registry artifact '{label}' has empty or untrimmed url"
+            ));
         }
-        if !is_valid_sha256_hex(&self.sha256) {
+        if self.sha256.trim() != self.sha256 || !is_valid_sha256_hex(&self.sha256) {
             return Err(format!(
                 "registry artifact '{label}' has invalid sha256 '{}' (expected 64 hex chars)",
                 self.sha256
             ));
         }
         if let Some(m) = &self.manifest_sha256
-            && !is_valid_sha256_hex(m)
+            && (m.trim() != m || !is_valid_sha256_hex(m))
         {
             return Err(format!(
                 "registry artifact '{label}' has invalid manifest_sha256 '{m}' (expected 64 hex chars)"

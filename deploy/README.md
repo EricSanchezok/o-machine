@@ -23,8 +23,8 @@ docker compose -f deploy/docker-compose.yml exec oms cat /run/handoff/recovery.k
 docker compose -f deploy/docker-compose.yml exec oms rm -f /run/handoff/recovery.key
 
 # 3. View the first-boot peer pairing QR / URI in logs and pair your workstation CLI
-docker compose -f deploy/docker-compose.yml logs oms | grep -A4 "om-pair://"
-om pair join "om-pair://..."
+docker compose -f deploy/docker-compose.yml logs oms | grep -A4 "om://p/"
+om pair join "om://p/..."
 ```
 
 > **Note:** To build images locally from a git checkout instead of pulling from GHCR, append `--build`.
@@ -36,10 +36,13 @@ om pair join "om-pair://..."
 Adds the isolated `oms-workspace` container sharing a 256-bit Docker Secret (`workspace_token`) over the private Compose bridge network:
 
 ```bash
-# 1. Generate a 0600 256-bit shared sidecar secret (never commit deploy/secrets/)
+# 1. Generate a 256-bit shared sidecar secret readable by container UID/GID 10001 (never commit deploy/secrets/)
 mkdir -p deploy/secrets && chmod 700 deploy/secrets
 openssl rand -hex 32 > deploy/secrets/workspace_token
-chmod 600 deploy/secrets/workspace_token
+# Standalone Linux Docker Engine ignores Compose `secrets[].uid/gid/mode` (Swarm-only),
+# so assign ownership/group to UID/GID 10001 explicitly:
+sudo chown 10001:10001 deploy/secrets/workspace_token && sudo chmod 0400 deploy/secrets/workspace_token
+# (Alternative preserving your host user as owner: `sudo chgrp 10001 deploy/secrets/workspace_token && chmod 0440 deploy/secrets/workspace_token`)
 
 # 2. Start oms + oms-workspace sidecar
 docker compose \
@@ -64,7 +67,7 @@ Create `deploy/.env` (never commit):
 OMS_DOMAIN=om.example.com
 OMACHINE_ADVERTISED_ENDPOINTS=https://om.example.com
 OMACHINE_TRUSTED_PROXIES=172.16.0.0/12,10.0.0.0/8,192.168.0.0/16
-# Optional: configure your LLM provider keys (or manage them remotely via `om oracle`)
+# Optional: configure your LLM provider keys (or manage them remotely via `om model provider add`)
 # OPENAI_API_KEY=sk-...
 # ANTHROPIC_API_KEY=sk-ant-...
 ```

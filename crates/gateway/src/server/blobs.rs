@@ -83,11 +83,12 @@ pub(super) async fn handle_upload(
         Err(resp) => return resp,
     };
     let max_bytes = state.config.max_blob_upload_bytes;
+    let max_bytes_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
     if let Some(cl) = headers
         .get(CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        && cl > max_bytes
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        && cl > max_bytes_u64
     {
         return error_response(&GatewayError::PayloadTooLarge { max_bytes });
     }
@@ -104,7 +105,6 @@ pub(super) async fn handle_upload(
         .and_then(|v| v.to_str().ok())
         .or(query.name.as_deref())
         .and_then(sanitize_header_filename);
-    let max_bytes_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
 
     let mut writer = match state
         .kernel

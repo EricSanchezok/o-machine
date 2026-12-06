@@ -6,26 +6,27 @@
 // build-extension-bundle.mjs — zero-dependency O-Machine extension packager and
 // static `registry.json` index generator.
 //
+// Uses pure-Node deterministic POSIX ustar `.tar` + `node:zlib` gzip compression so
+// archives are identical across Linux, macOS, and Windows (no external `tar` dialect bugs).
+//
 // Subcommands:
 //   pack  --ext-dir <dir> --platform <os-arch> --target-dir <dir> --out-dir <dir>
 //   index --input-dir <dir> --out <registry.json> [--base-url <url>] [--checksums <SHA256SUMS>]
 
 import { createHash } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
 import {
   chmod,
   copyFile,
   mkdir,
-  mkdtemp,
   readdir,
   readFile,
-  rm,
   stat,
   writeFile,
 } from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
+import { pathToFileURL } from 'node:url';
+import { gzipSync } from 'node:zlib';
 
 const REGISTRY_SCHEMA_VERSION = 1;
 const EXTENSION_MANIFEST_SCHEMA_VERSION = 1;
@@ -94,7 +95,6 @@ function parseTomlValue(raw) {
     return JSON.parse(trimmed);
   }
   if (trimmed.startsWith('[')) {
-    // Support trailing commas inside TOML string arrays.
     const normalized = trimmed.replace(/,\s*\]$/, ']');
     const parsed = JSON.parse(normalized);
     if (!Array.isArray(parsed)) {
@@ -135,7 +135,6 @@ export function parseExtensionManifestToml(source) {
     const key = line.slice(0, eq).trim();
     let rawVal = line.slice(eq + 1).trim();
 
-    // Handle multi-line arrays (`key = [\n  "a",\n]`).
     while (rawVal.startsWith('[') && !rawVal.endsWith(']')) {
       i += 1;
       if (i >= lines.length) {
@@ -170,6 +169,81 @@ async function sha256File(filePath) {
 
 function sha256Bytes(bytes) {
   return createHash('sha256').update(bytes).digest('hex');
+}
+
+function writeOctalField(header, offset, length, value) {
+  const str = value.toString(8).padStart(length - 1, '0');
+  if (str.length >= length) {
+    throw new Error(`tar field overflow at offset ${offset} for value ${value}`);
+  }
+  header.write(str, offset, 'ascii');
+  header[offset + length - 1] = 0;
+}
+
+/**
+ * Encodes a deterministic POSIX ustar `.tar` archive from `{ name, mode, data }` entries
+ * (`mtime=0`, `uid=0`, `gid=0`), independent of host `tar` binaries or OS permissions.
+ */
+export function buildDeterministicUstarTar(entries) {
+  const chunks = [];
+  const sorted = [...entries].sort((a, b) => a.name.localeCompare(b.name));
+
+  for (const entry of sorted) {
+    const cleanName = entry.name.replace(/\\/g, '/').replace(/^\/+/, '');
+    let nameField = cleanName;
+    let prefixField = '';
+    if (Buffer.byteLength(cleanName, 'utf8') > 100) {
+      const slash = cleanName.lastIndexOf('/');
+      if (slash === -1) {
+        throw new Error(`tar entry name too long (>100 bytes): ${cleanName}`);
+      }
+      prefixField = cleanName.slice(0, slash);
+      nameField = cleanName.slice(slash + 1);
+      if (
+        Buffer.byteLength(nameField, 'utf8') > 100 ||
+        Buffer.byteLength(prefixField, 'utf8') > 155
+      ) {
+        throw new Error(`tar entry path exceeds POSIX ustar limits: ${cleanName}`);
+      }
+    }
+
+    const header = Buffer.alloc(512, 0);
+    header.write(nameField, 0, 'utf8');
+    writeOctalField(header, 100, 8, entry.mode);
+    writeOctalField(header, 108, 8, 0); // uid
+    writeOctalField(header, 116, 8, 0); // gid
+    writeOctalField(header, 124, 12, entry.data.length);
+    writeOctalField(header, 136, 12, 0); // deterministic mtime = 0
+    header.fill(0x20, 148, 156); // checksum placeholder spaces
+    header[156] = 0x30; // '0' regular file
+    header.write('ustar\0', 257, 'ascii');
+    header.write('00', 263, 'ascii');
+    if (prefixField) {
+      header.write(prefixField, 345, 'utf8');
+    }
+
+    let sum = 0;
+    for (let i = 0; i < 512; i += 1) {
+      sum += header[i];
+    }
+    const cksum = sum.toString(8).padStart(6, '0');
+    header.write(cksum, 148, 'ascii');
+    header[154] = 0;
+    header[155] = 0x20;
+
+    chunks.push(header);
+    if (entry.data.length > 0) {
+      chunks.push(entry.data);
+      const rem = entry.data.length % 512;
+      if (rem !== 0) {
+        chunks.push(Buffer.alloc(512 - rem, 0));
+      }
+    }
+  }
+
+  // Standard 1024-byte EOF trailer (two zero blocks).
+  chunks.push(Buffer.alloc(1024, 0));
+  return Buffer.concat(chunks);
 }
 
 function withExeSuffix(relPath, isWindows) {
@@ -250,104 +324,87 @@ async function runPack(flags) {
   const serverBinName = path.basename(serverRel);
   const serverSrcPath = path.join(targetDir, serverBinName);
   await stat(serverSrcPath);
+  const serverBytes = await readFile(serverSrcPath);
 
   let cliRel = null;
   let cliBinName = null;
   let cliSrcPath = null;
+  let cliBytes = null;
   if (runtime.cli_command) {
     cliRel = withExeSuffix(runtime.cli_command, isWindows);
     cliBinName = path.basename(cliRel);
     cliSrcPath = path.join(targetDir, cliBinName);
     await stat(cliSrcPath);
+    cliBytes = await readFile(cliSrcPath);
   }
 
   const stagedManifestText = isWindows
     ? rewriteWindowsManifestPaths(manifestRaw, runtime.command, runtime.cli_command)
     : manifestRaw;
-  const manifestSha256 = sha256Bytes(Buffer.from(stagedManifestText, 'utf8'));
+  const stagedManifestBuf = Buffer.from(stagedManifestText, 'utf8');
+  const manifestSha256 = sha256Bytes(stagedManifestBuf);
+
+  const tarEntries = [
+    { name: 'extension.toml', mode: 0o644, data: stagedManifestBuf },
+    { name: serverRel, mode: 0o755, data: serverBytes },
+  ];
+  if (cliRel && cliBytes) {
+    tarEntries.push({ name: cliRel, mode: 0o755, data: cliBytes });
+  }
+
+  const tarBytes = buildDeterministicUstarTar(tarEntries);
+  const gzBytes = gzipSync(tarBytes, { level: 9 });
 
   await mkdir(outDir, { recursive: true });
-  const stageDir = await mkdtemp(path.join(os.tmpdir(), `om-ext-pack-${ext.id}-`));
+  const archiveFilename = `om-ext-${ext.id}-${ext.version}-${platform}.tar.gz`;
+  const archivePath = path.join(outDir, archiveFilename);
+  await writeFile(archivePath, gzBytes);
 
-  try {
-    await writeFile(path.join(stageDir, 'extension.toml'), stagedManifestText, 'utf8');
-    await chmod(path.join(stageDir, 'extension.toml'), 0o644);
+  const bundleDigest = {
+    sha256: sha256Bytes(gzBytes),
+    size_bytes: gzBytes.length,
+  };
 
-    const serverDest = path.join(stageDir, ...serverRel.split('/'));
-    await mkdir(path.dirname(serverDest), { recursive: true });
-    await copyFile(serverSrcPath, serverDest);
-    await chmod(serverDest, 0o755);
-
-    if (cliRel && cliSrcPath) {
-      const cliDest = path.join(stageDir, ...cliRel.split('/'));
-      await mkdir(path.dirname(cliDest), { recursive: true });
-      await copyFile(cliSrcPath, cliDest);
-      await chmod(cliDest, 0o755);
-    }
-
-    const archiveFilename = `om-ext-${ext.id}-${ext.version}-${platform}.tar.gz`;
-    const archivePath = path.join(outDir, archiveFilename);
-    const stageTopEntries = (await readdir(stageDir)).sort();
-
-    const tarResult = spawnSync(
-      'tar',
-      ['-czf', archivePath, '-C', stageDir, ...stageTopEntries],
-      {
-        stdio: 'inherit',
-        env: { ...process.env, COPYFILE_DISABLE: '1' },
-      },
-    );
-    if (tarResult.error) {
-      throw tarResult.error;
-    }
-    if (tarResult.status !== 0) {
-      throw new Error(`tar failed with exit code ${tarResult.status}`);
-    }
-
-    const bundleDigest = await sha256File(archivePath);
-
-    let cliArtifact = null;
-    if (cliBinName && cliSrcPath) {
-      const cliStem = cliBinName.replace(/\.exe$/i, '');
-      const cliOutName = isWindows
-        ? `${cliStem}-${ext.version}-${platform}.exe`
-        : `${cliStem}-${ext.version}-${platform}`;
-      const cliOutPath = path.join(outDir, cliOutName);
-      await copyFile(cliSrcPath, cliOutPath);
+  let cliArtifact = null;
+  if (cliBinName && cliSrcPath && cliBytes) {
+    const cliStem = cliBinName.replace(/\.exe$/i, '');
+    const cliOutName = isWindows
+      ? `${cliStem}-${ext.version}-${platform}.exe`
+      : `${cliStem}-${ext.version}-${platform}`;
+    const cliOutPath = path.join(outDir, cliOutName);
+    await copyFile(cliSrcPath, cliOutPath);
+    if (!isWindows) {
       await chmod(cliOutPath, 0o755);
-      const cliDigest = await sha256File(cliOutPath);
-      cliArtifact = {
-        filename: cliOutName,
-        sha256: cliDigest.sha256,
-        size_bytes: cliDigest.size_bytes,
-      };
     }
-
-    const meta = {
-      id: ext.id,
-      version: ext.version,
-      ...(ext.name ? { name: ext.name } : {}),
-      ...(ext.description ? { description: ext.description } : {}),
-      protocol,
-      permissions: buildPermissionsObject(parsed.permissions),
-      platform,
-      bundle: {
-        filename: archiveFilename,
-        sha256: bundleDigest.sha256,
-        size_bytes: bundleDigest.size_bytes,
-        manifest_sha256: manifestSha256,
-      },
-      ...(cliArtifact ? { cli: cliArtifact } : {}),
+    cliArtifact = {
+      filename: cliOutName,
+      sha256: sha256Bytes(cliBytes),
+      size_bytes: cliBytes.length,
     };
-
-    const metaPath = path.join(outDir, `om-ext-${ext.id}-${ext.version}-${platform}.meta.json`);
-    await writeFile(metaPath, `${JSON.stringify(meta, null, 2)}\n`, 'utf8');
-    console.log(
-      `packed ${archiveFilename} (${bundleDigest.size_bytes} bytes, sha256=${bundleDigest.sha256})`,
-    );
-  } finally {
-    await rm(stageDir, { recursive: true, force: true });
   }
+
+  const meta = {
+    id: ext.id,
+    version: ext.version,
+    ...(ext.name ? { name: ext.name } : {}),
+    ...(ext.description ? { description: ext.description } : {}),
+    protocol,
+    permissions: buildPermissionsObject(parsed.permissions),
+    platform,
+    bundle: {
+      filename: archiveFilename,
+      sha256: bundleDigest.sha256,
+      size_bytes: bundleDigest.size_bytes,
+      manifest_sha256: manifestSha256,
+    },
+    ...(cliArtifact ? { cli: cliArtifact } : {}),
+  };
+
+  const metaPath = path.join(outDir, `om-ext-${ext.id}-${ext.version}-${platform}.meta.json`);
+  await writeFile(metaPath, `${JSON.stringify(meta, null, 2)}\n`, 'utf8');
+  console.log(
+    `packed ${archiveFilename} (${bundleDigest.size_bytes} bytes, sha256=${bundleDigest.sha256})`,
+  );
 }
 
 async function collectFilesRecursive(dir) {
@@ -499,7 +556,12 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error(`build-extension-bundle: ${err instanceof Error ? err.message : String(err)}`);
-  process.exit(1);
-});
+const isMain =
+  process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (isMain) {
+  main().catch((err) => {
+    console.error(`build-extension-bundle: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  });
+}

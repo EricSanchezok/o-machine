@@ -249,6 +249,7 @@ pub struct OMachineClient {
     endpoints: Arc<EndpointPool>,
     config: Arc<ClientConfig>,
     known_profile_version: Arc<AtomicU64>,
+    profile_update_lock: Arc<Mutex<()>>,
     identity_sync_lock: Arc<tokio::sync::Mutex<()>>,
     last_failed_sync: Arc<Mutex<Option<(u64, Instant)>>>,
 }
@@ -281,6 +282,7 @@ impl OMachineClient {
             endpoints: Arc::new(pool),
             config: Arc::new(config),
             known_profile_version: Arc::new(AtomicU64::new(initial_ver)),
+            profile_update_lock: Arc::new(Mutex::new(())),
             identity_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
             last_failed_sync: Arc::new(Mutex::new(None)),
         })
@@ -303,6 +305,7 @@ impl OMachineClient {
             endpoints: Arc::new(pool),
             config: Arc::new(config),
             known_profile_version: Arc::new(AtomicU64::new(initial_ver)),
+            profile_update_lock: Arc::new(Mutex::new(())),
             identity_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
             last_failed_sync: Arc::new(Mutex::new(None)),
         })
@@ -315,30 +318,41 @@ impl OMachineClient {
     }
 
     pub(super) fn record_verified_profile(&self, profile: &SignedIdentityProfile) {
-        let next_ver = profile.profile.version;
-        let prev = self.known_profile_version.load(Ordering::Acquire);
-        if next_ver < prev {
-            tracing::warn!(
-                known_version = prev,
-                received_version = next_ver,
-                "ignoring signed identity profile downgrade"
-            );
-            return;
-        }
-        let effective_endpoints = self
-            .endpoints
-            .apply_verified_endpoints(&profile.profile.endpoints, self.config.allow_insecure_http);
-        let prev_before_update = self
-            .known_profile_version
-            .fetch_max(next_ver, Ordering::AcqRel);
-        if next_ver > prev_before_update {
-            *self
-                .last_failed_sync
+        let hook_payload = {
+            let _guard = self
+                .profile_update_lock
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-            if let Some(hook) = &self.config.on_identity_updated {
-                hook(profile, &effective_endpoints);
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let next_ver = profile.profile.version;
+            let prev = self.known_profile_version.load(Ordering::Acquire);
+            if next_ver < prev {
+                tracing::warn!(
+                    known_version = prev,
+                    received_version = next_ver,
+                    "ignoring signed identity profile downgrade"
+                );
+                return;
             }
+            let effective_endpoints = self.endpoints.apply_verified_endpoints(
+                &profile.profile.endpoints,
+                self.config.allow_insecure_http,
+            );
+            self.known_profile_version
+                .store(next_ver, Ordering::Release);
+            if next_ver > prev {
+                *self
+                    .last_failed_sync
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                Some(effective_endpoints)
+            } else {
+                None
+            }
+        };
+        if let Some(effective_endpoints) = hook_payload
+            && let Some(hook) = &self.config.on_identity_updated
+        {
+            hook(profile, &effective_endpoints);
         }
     }
 

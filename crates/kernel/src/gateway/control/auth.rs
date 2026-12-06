@@ -58,7 +58,9 @@ pub(super) async fn dispatch(
         "pair.list" => Ok(json!({ "tickets": gw.list_pairing_tickets() })),
         "pair.revoke" => {
             let ticket_id = required_str(&payload, "ticket_id")?;
-            let revoked = gw.revoke_pairing_ticket(ticket_id).await?;
+            let revoked = gw
+                .revoke_pairing_ticket_for_caller(caller, ticket_id)
+                .await?;
             Ok(json!({ "ticket_id": ticket_id, "revoked": revoked }))
         }
         _ => Err(KernelError::InvalidArgument(format!(

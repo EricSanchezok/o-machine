@@ -318,6 +318,8 @@ impl RateLimiter {
             origin: Instant::now(),
             identity: Mutex::new(IpTable::new(identity_spec, identity_mult)),
             pair_redeem: Mutex::new(IpTable::new(pair_spec, pair_mult)),
+            // Deliberately per-IP / IPv6-/64 without a global cap: a global failure bucket would
+            // let a botnet spraying invalid tokens lock out legitimate operators' valid tokens.
             auth_failure: Mutex::new(IpTable::new(auth_spec, None)),
         }
     }

@@ -310,6 +310,7 @@ impl OMachineClient {
             endpoints: pool,
             config: Arc::new(cfg),
             known_profile_version: Arc::new(AtomicU64::new(profile_ver)),
+            profile_update_lock: Arc::new(Mutex::new(())),
             identity_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
             last_failed_sync: Arc::new(Mutex::new(None)),
         };

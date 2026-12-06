@@ -22,6 +22,7 @@ process = ["dep:tokio", "dep:rand", "dep:tracing"]
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+zeroize.workspace = true
 
 base64 = { workspace = true, optional = true }
 comfy-table = { workspace = true, optional = true }

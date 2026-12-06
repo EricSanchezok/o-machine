@@ -6,12 +6,14 @@
 //! `0700`/`0600` permission guards, and lexical path normalization shared by O-Machine executables.
 
 use std::collections::hash_map::RandomState;
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::hash::{BuildHasher as _, Hasher as _};
-use std::io::{ErrorKind, Write as _};
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use zeroize::Zeroizing;
 
 use crate::error::{HostError, Result};
 
@@ -147,29 +149,87 @@ pub fn verify_secret_file_permissions(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Fails fast on Unix if `path` is world-readable/writable/executable (`mode & 0o007 != 0`),
-/// while allowing owner-only (`0400`/`0600`) and group-scoped (`0440`/`0640`, common for Docker
-/// Secrets and Kubernetes `fsGroup` mounts). Returns `Ok(true)` when group bits are set so callers
-/// can emit an informational note.
+/// Fails fast if `path` is not a regular file or, on Unix, has world bits or group write/exec bits
+/// set (`mode & 0o037 != 0`), while allowing owner-only (`0400`/`0600`) and group-read-only
+/// (`0440`/`0640`, common for Docker Secrets and Kubernetes `fsGroup` mounts). Returns `Ok(true)`
+/// when group-read permission (`0o040`) is set so callers can emit an informational note.
 pub fn verify_secret_file_not_world_readable(path: &Path) -> Result<bool> {
+    let meta = fs::metadata(path)?;
+    if !meta.file_type().is_file() {
+        return Err(HostError::Io(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("secret file '{}' is not a regular file", path.display()),
+        )));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let meta = fs::metadata(path)?;
         let mode = meta.permissions().mode() & 0o777;
-        if (mode & 0o007) != 0 {
+        if (mode & 0o037) != 0 {
             return Err(HostError::InsecurePermissions {
                 path: path.to_path_buf(),
                 mode,
             });
         }
-        Ok((mode & 0o070) != 0)
+        Ok((mode & 0o040) != 0)
     }
     #[cfg(not(unix))]
     {
-        let _ = path;
         Ok(false)
     }
+}
+
+/// Reads and validates a single-line bearer token from `path` into a [`Zeroizing<String>`],
+/// enforcing regular-file type, non-world-readable / non-group-writable permissions
+/// (`0400`/`0600`/`0440`/`0640`), a strict `max_bytes` ceiling (without silent truncation),
+/// non-empty content, and absence of control characters.
+///
+/// Returns `(trimmed_token, group_readable)`.
+pub fn read_secret_token_file(path: &Path, max_bytes: u64) -> Result<(Zeroizing<String>, bool)> {
+    let group_readable = verify_secret_file_not_world_readable(path)?;
+    let file = File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(HostError::Io(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "secret token path '{}' is not a regular file",
+                path.display()
+            ),
+        )));
+    }
+    if meta.len() > max_bytes {
+        return Err(HostError::Io(std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "secret token file '{}' exceeds {max_bytes} bytes",
+                path.display()
+            ),
+        )));
+    }
+    let mut raw = Zeroizing::new(String::new());
+    file.take(max_bytes.saturating_add(1))
+        .read_to_string(&mut raw)?;
+    if u64::try_from(raw.len()).unwrap_or(u64::MAX) > max_bytes {
+        return Err(HostError::Io(std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "secret token file '{}' exceeds {max_bytes} bytes",
+                path.display()
+            ),
+        )));
+    }
+    let trimmed = Zeroizing::new(raw.trim().to_owned());
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err(HostError::Io(std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "secret token file '{}' is empty or contains control characters",
+                path.display()
+            ),
+        )));
+    }
+    Ok((trimmed, group_readable))
 }
 
 /// Lexically normalizes `.` and `..` components without requiring `path` to exist on disk.

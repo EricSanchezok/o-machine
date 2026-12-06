@@ -107,13 +107,21 @@ const fn is_disallowed_ipv4(v4: Ipv4Addr) -> bool {
 
 const fn is_disallowed_ipv6(v6: Ipv6Addr) -> bool {
     let segs = v6.segments();
+    let [b0, b1] = segs[1].to_be_bytes();
+    let [b2, b3] = segs[2].to_be_bytes();
+    let is_6to4_disallowed = segs[0] == 0x2002 && is_disallowed_ipv4(Ipv4Addr::new(b0, b1, b2, b3));
     v6.is_unspecified()
         || v6.is_loopback()
         || v6.is_multicast()
         || (segs[0] & 0xfe00) == 0xfc00 // fc00::/7 (Unique Local)
         || (segs[0] & 0xffc0) == 0xfe80 // fe80::/10 (Link-Local)
+        || (segs[0] & 0xffc0) == 0xfec0 // fec0::/10 (Deprecated Site-Local)
+        || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0) // 100::/64 (RFC 6666 Discard)
+        || (segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0) // ::/96 (Deprecated IPv4-compatible)
         || (segs[0] == 0x2001 && segs[1] == 0x0db8) // 2001:db8::/32 (Documentation)
-        || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0) // 64:ff9b::/96 (NAT64)
+        || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0) // 64:ff9b::/96 (NAT64 Well-Known)
+        || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001) // 64:ff9b:1::/48 (RFC 8215 Local-Use NAT64)
+        || is_6to4_disallowed
 }
 
 struct ResolvedHop {

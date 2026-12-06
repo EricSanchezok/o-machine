@@ -289,3 +289,29 @@ syscalls = ["storage", "timeline_submit", "timeline_read", "bot_control", "ident
     assert!(card.contains("HTTPS_PROXY"));
     Ok(())
 }
+
+#[test]
+fn resolve_credentials_strips_plaintext_http_from_mixed_endpoint_lists() -> TestResult {
+    use o_machine_cli::target::{ConnectionTarget, TargetOptions};
+
+    let tmp = std::env::temp_dir().join(format!("om-cli-cred-filter-{}", std::process::id()));
+    let opts = TargetOptions {
+        cli_dir: tmp,
+        machine: None,
+        endpoint: Some("http://203.0.113.10:8080, https://om.example.com".to_owned()),
+        token: Some("om_tok_secret".to_owned()),
+        allow_insecure_http: false,
+    };
+    let resolved = ConnectionTarget::resolve_credentials(&opts)?;
+    assert_eq!(
+        resolved.endpoints,
+        vec!["https://om.example.com".to_owned()]
+    );
+
+    let insecure_only = TargetOptions {
+        endpoint: Some("http://203.0.113.10:8080".to_owned()),
+        ..opts
+    };
+    assert!(ConnectionTarget::resolve_credentials(&insecure_only).is_err());
+    Ok(())
+}

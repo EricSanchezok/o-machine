@@ -199,7 +199,7 @@ pub enum Command {
     Usage(UsageArgs),
     /// Inspect immutable timeline events (`foreground`, `channel`, or `bot:<id>`).
     Events(EventsArgs),
-    /// Manage hot-pluggable out-of-process extensions (`list`, `inspect`, `install`, `remove`, `enable`, `disable`, `reload`, `call`).
+    /// Manage hot-pluggable out-of-process extensions (`list`, `search`, `inspect`, `install`, `remove`, `enable`, `disable`, `reload`, `call`).
     #[command(visible_aliases = ["extension", "extensions"])]
     Ext {
         /// Extension lifecycle action to execute.
