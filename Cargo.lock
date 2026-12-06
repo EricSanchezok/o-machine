@@ -1960,6 +1960,7 @@ dependencies = [
  "process-wrap",
  "proto",
  "rand 0.10.4",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -1972,6 +1973,7 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "url",
  "zeroize",
 ]
 
@@ -2786,11 +2788,14 @@ dependencies = [
  "host",
  "kernel",
  "proto",
+ "reqwest",
  "serde_json",
+ "sha2 0.11.3",
  "storage",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "url",
  "zeroize",
 ]
 

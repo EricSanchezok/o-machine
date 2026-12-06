@@ -12,4 +12,5 @@ pub(crate) type TestResult = Result<(), Box<dyn Error>>;
 mod extension_host;
 mod ops;
 mod oracle_host;
+mod remote_install;
 mod server_lifecycle;

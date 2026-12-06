@@ -27,9 +27,9 @@ pub use assembly::{
 };
 pub use config::{
     CONFIG_FILE_NAME, CONFIG_SCHEMA_VERSION, CliConfigOverrides, DEFAULT_BIND,
-    DEFAULT_LOG_FILE_PREFIX, DEFAULT_LOG_LEVEL, DEFAULT_MODEL, DaemonConfig, FileLoggingSection,
-    KernelSection, LogFormat, LogRotation, LoggingSection, OracleSection, ProviderEntry,
-    RouteEntry, ServerSection, StorageSection, WorkspaceSection,
+    DEFAULT_LOG_FILE_PREFIX, DEFAULT_LOG_LEVEL, DEFAULT_MODEL, DaemonConfig, ExtensionsSection,
+    FileLoggingSection, KernelSection, LogFormat, LogRotation, LoggingSection, OracleSection,
+    ProviderEntry, RouteEntry, ServerSection, StorageSection, WorkspaceSection,
 };
 pub use env::{
     ENV_SPECS, EnvSource, EnvVarSpec, EnvVarStatus, ExtensionHostEnv, ProviderEnvStatus,
@@ -37,7 +37,7 @@ pub use env::{
     detect_terminal_graphics, detect_terminal_graphics_from, upsert_secrets_env_atomic,
 };
 pub use error::{Result, ServerError};
-pub use extensions::{ExtensionHost, ExtensionHostConfig};
+pub use extensions::{ExtensionHost, ExtensionHostConfig, RemoteBundleFetchPolicy};
 pub use keystore::{
     IDENTITY_LOG_FILE, IDENTITY_PROFILE_FILE, Keystore, KeystoreLoadOutcome, LoadedIdentity,
     RotatedKeystore, SIGNING_KEY_FILE,

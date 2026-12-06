@@ -55,6 +55,9 @@ pub struct DaemonConfig {
     /// Multi-vendor LLM provider and route defaults (`[oracle]`).
     #[serde(default)]
     pub oracle: OracleSection,
+    /// Remote extension download policies and external sidecar configuration (`[extensions]`).
+    #[serde(default, skip_serializing_if = "is_default_extensions")]
+    pub extensions: ExtensionsSection,
 }
 
 impl Default for DaemonConfig {
@@ -67,6 +70,7 @@ impl Default for DaemonConfig {
             logging: LoggingSection::default(),
             kernel: KernelSection::default(),
             oracle: OracleSection::default(),
+            extensions: ExtensionsSection::default(),
         }
     }
 }
@@ -412,6 +416,41 @@ impl Default for KernelSection {
 
 fn is_default_ext_inference(g: &ExtensionInferenceGuardrails) -> bool {
     g == &ExtensionInferenceGuardrails::default()
+}
+
+/// `[extensions]` section controlling server-side remote bundle installs and external sidecars.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtensionsSection {
+    /// Optional strict host allowlist for remote `ext.install(Url)` downloads
+    /// (empty = allow any public HTTPS host).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_install_hosts: Vec<String>,
+    /// Explicit hostnames permitted to resolve to private/loopback IPs or use plaintext `http://`
+    /// (intended exclusively for private enterprise mirrors and local integration tests).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_private_registry_hosts: Vec<String>,
+    /// Maximum remote `.tar.gz` bundle download size in MiB (`128` default; must be `>= 1`).
+    #[serde(default = "default_max_remote_bundle_mb")]
+    pub max_remote_bundle_mb: usize,
+}
+
+impl Default for ExtensionsSection {
+    fn default() -> Self {
+        Self {
+            allowed_install_hosts: Vec::new(),
+            allow_private_registry_hosts: Vec::new(),
+            max_remote_bundle_mb: default_max_remote_bundle_mb(),
+        }
+    }
+}
+
+fn is_default_extensions(ext: &ExtensionsSection) -> bool {
+    ext == &ExtensionsSection::default()
+}
+
+const fn default_max_remote_bundle_mb() -> usize {
+    128
 }
 
 /// `[oracle]` section in `config.toml`.

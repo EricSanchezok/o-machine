@@ -262,12 +262,24 @@ mod bundle_io {
         dest_dir: &Path,
         limits: BundleLimits,
     ) -> Result<(ExtensionManifest, String)> {
+        extract_extension_bundle_tar_gz_reader(Cursor::new(archive_bytes), dest_dir, limits)
+    }
+
+    /// Streaming reader variant of [`extract_extension_bundle_tar_gz`] that extracts directly from
+    /// any `Read` source (such as a downloaded temp file) in bounded memory without double-buffering
+    /// large archives in RAM.
+    pub fn extract_extension_bundle_tar_gz_reader<R: std::io::Read>(
+        reader: R,
+        dest_dir: &Path,
+        limits: BundleLimits,
+    ) -> Result<(ExtensionManifest, String)> {
         ensure_secure_dir(dest_dir)?;
-        let decoder = GzDecoder::new(Cursor::new(archive_bytes));
+        let decoder = GzDecoder::new(reader);
         let mut archive = tar::Archive::new(decoder);
         let mut seen_paths: HashSet<PathBuf> = HashSet::new();
         let mut total_bytes: u64 = 0;
         let mut entry_count: usize = 0;
+        let mut copy_buf = vec![0_u8; 64 * 1024];
 
         for entry_res in archive.entries()? {
             entry_count += 1;
@@ -277,7 +289,7 @@ mod bundle_io {
                     limits.max_entries
                 )));
             }
-            let entry = entry_res?;
+            let mut entry = entry_res?;
             let entry_type = entry.header().entry_type();
             #[cfg(unix)]
             let raw_mode = entry.header().mode().unwrap_or(0o600);
@@ -295,19 +307,6 @@ mod bundle_io {
             if entry_type.is_dir() {
                 ensure_secure_dir(&target)?;
             } else if entry_type.is_file() {
-                let remaining = limits.max_uncompressed_bytes.saturating_sub(total_bytes);
-                let mut buf = Vec::new();
-                entry
-                    .take(remaining.saturating_add(1))
-                    .read_to_end(&mut buf)?;
-                let written = u64::try_from(buf.len()).unwrap_or(u64::MAX);
-                total_bytes = total_bytes.saturating_add(written);
-                if total_bytes > limits.max_uncompressed_bytes {
-                    return Err(HostError::Serialization(format!(
-                        "extension bundle exceeds uncompressed size limit ({} bytes)",
-                        limits.max_uncompressed_bytes
-                    )));
-                }
                 if let Some(parent) = target.parent() {
                     ensure_secure_dir(parent)?;
                 }
@@ -325,7 +324,23 @@ mod bundle_io {
                     opts.mode(safe_mode);
                 }
                 let mut file = opts.open(&target)?;
-                file.write_all(&buf)?;
+                loop {
+                    let n = entry.read(&mut copy_buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    let chunk_len = u64::try_from(n).unwrap_or(u64::MAX);
+                    total_bytes = total_bytes.saturating_add(chunk_len);
+                    if total_bytes > limits.max_uncompressed_bytes {
+                        drop(file);
+                        let _ = fs::remove_file(&target);
+                        return Err(HostError::Serialization(format!(
+                            "extension bundle exceeds uncompressed size limit ({} bytes)",
+                            limits.max_uncompressed_bytes
+                        )));
+                    }
+                    file.write_all(&copy_buf[..n])?;
+                }
                 file.sync_all()?;
                 #[cfg(unix)]
                 {
@@ -417,7 +432,8 @@ mod bundle_io {
 
 #[cfg(feature = "bundle")]
 pub use bundle_io::{
-    BundleLimits, MAX_MANIFEST_BYTES, extract_extension_bundle_tar_gz, extract_file_from_tar_gz,
+    BundleLimits, MAX_MANIFEST_BYTES, extract_extension_bundle_tar_gz,
+    extract_extension_bundle_tar_gz_reader, extract_file_from_tar_gz,
     load_extension_manifest_from_dir, load_extension_manifest_with_sha256_from_dir,
     pack_extension_bundle_tar_gz, parse_extension_manifest, read_manifest_with_sha256_from_tar_gz,
     sha256_hex,

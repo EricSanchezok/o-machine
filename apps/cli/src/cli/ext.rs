@@ -2,8 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! `om ext` hot-pluggable extension lifecycle console (`list`, `inspect`, `install`, `remove`,
-//! `enable`, `disable`, `reload`, `call`).
+//! `om ext` hot-pluggable extension lifecycle console (`list`, `search`, `inspect`, `install`,
+//! `remove`, `enable`, `disable`, `reload`, `call`).
 
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -16,27 +16,53 @@ use host::extension::{
 };
 use host::theme::{is_interactive_tty, success_badge, warning_badge};
 use proto::event::BlobData;
-use proto::extension::ExtensionInstallRequest;
-use proto::{ExtensionId, ExtensionManifest, MachineId, current_platform_target};
+use proto::extension::{
+    ExtensionInstallRequest, ExtensionInstallSource, ExtensionRegistryIndex,
+    RegistryExtensionEntry, is_valid_sha256_hex,
+};
+use proto::{
+    ExtensionId, ExtensionInstallResult, ExtensionManifest, MachineId, current_platform_target,
+};
+use sdk::{DEFAULT_REGISTRY_URL, RegistryClient};
 use serde_json::{Value, json};
 
 use crate::cli::ext_cache::{ExtensionCliCache, binding_scope_key};
 use crate::cli::ui::{
     print_extension_detail, print_extension_permissions_card, print_extensions_table, print_json,
+    print_registry_permissions_card, print_registry_search_table,
 };
-use crate::env::detect_color_mode;
+use crate::env::{OMACHINE_EXT_REGISTRY, detect_color_mode};
 use crate::error::{CliError, Result};
 use crate::layout::ClientLayout;
 use crate::target::{ConnectionTarget, TargetOptions};
 
 const MAX_COMPANION_CLI_BYTES: u64 = 128 * 1024 * 1024;
 
+/// Arguments for `om ext search`.
+#[derive(Debug, Clone, Args)]
+pub struct ExtSearchArgs {
+    /// Optional case-insensitive substring matching extension ID, name, or description.
+    pub query: Option<String>,
+    /// Static `registry.json` URL or local file path (defaults to official release registry).
+    #[arg(long, env = OMACHINE_EXT_REGISTRY, default_value = DEFAULT_REGISTRY_URL)]
+    pub registry: String,
+}
+
 /// Arguments for `om ext install`.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Args)]
 pub struct ExtInstallArgs {
-    /// Local extension bundle directory (with `extension.toml`) or `.tar.gz` archive.
-    pub path: PathBuf,
+    /// Extension registry ID (`mcp`, `workspace@0.1.0`), direct HTTPS `.tar.gz` URL, or local bundle path.
+    pub target: String,
+    /// Static `registry.json` URL or local file path used when installing by registry ID.
+    #[arg(long, env = OMACHINE_EXT_REGISTRY, default_value = DEFAULT_REGISTRY_URL)]
+    pub registry: String,
+    /// Expected 64-char hex SHA-256 of the `.tar.gz` archive (required for direct URL installs).
+    #[arg(long)]
+    pub sha256: Option<String>,
+    /// Optional 64-char hex SHA-256 of `extension.toml` verified on the server before activation.
+    #[arg(long)]
+    pub manifest_sha256: Option<String>,
     /// Skip interactive permission confirmation prompt (required in non-TTY scripts).
     #[arg(short = 'y', long)]
     pub yes: bool,
@@ -56,12 +82,14 @@ pub struct ExtInstallArgs {
 pub enum ExtCommand {
     /// List installed host-supervised extensions and their live runtime status.
     List,
+    /// Search published extensions in a static `registry.json` catalog.
+    Search(ExtSearchArgs),
     /// Inspect an extension's manifest, permission boundary, PID, and recent `stderr` tail.
     Inspect {
         /// Extension identifier (e.g. `mcp`).
         id: String,
     },
-    /// Audit permissions, upload, and hot-install an extension bundle without restarting `oms`.
+    /// Audit permissions and hot-install an extension from a registry ID, HTTPS URL, or local bundle.
     Install(ExtInstallArgs),
     /// Stop, uninstall, and wipe an extension's server bundle, state, slots, secrets, and local CLI.
     Remove {
@@ -103,6 +131,7 @@ pub async fn run_ext(
 ) -> Result<()> {
     match command {
         ExtCommand::List => run_list(target_opts, json_out).await,
+        ExtCommand::Search(args) => run_search(target_opts, &args, json_out).await,
         ExtCommand::Inspect { id } => run_inspect(target_opts, &id, json_out).await,
         ExtCommand::Install(args) => run_install(target_opts, &args, json_out).await,
         ExtCommand::Remove { id, keep_cli } => {
@@ -124,6 +153,34 @@ enum ToggleOp {
     Reload,
 }
 
+enum InstallTargetKind {
+    LocalPath(PathBuf),
+    DirectUrl(String),
+    RegistrySpec(String),
+}
+
+fn classify_install_target(raw: &str) -> InstallTargetKind {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        return InstallTargetKind::DirectUrl(trimmed.to_owned());
+    }
+    let path = Path::new(trimmed);
+    let looks_like_path = path.exists()
+        || trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("gz") || ext.eq_ignore_ascii_case("tgz"));
+    if looks_like_path {
+        InstallTargetKind::LocalPath(path.to_path_buf())
+    } else {
+        InstallTargetKind::RegistrySpec(trimmed.to_owned())
+    }
+}
+
 async fn run_list(target_opts: &TargetOptions, json_out: bool) -> Result<()> {
     let target = ConnectionTarget::resolve(target_opts)?;
     let extensions = target.client.extensions().list().await?;
@@ -131,6 +188,25 @@ async fn run_list(target_opts: &TargetOptions, json_out: bool) -> Result<()> {
         print_json(&json!({ "extensions": extensions }))
     } else {
         print_extensions_table(&extensions);
+        Ok(())
+    }
+}
+
+async fn run_search(
+    target_opts: &TargetOptions,
+    args: &ExtSearchArgs,
+    json_out: bool,
+) -> Result<()> {
+    let client = RegistryClient::with_insecure_http(target_opts.allow_insecure_http);
+    let index = client.fetch_index(&args.registry).await?;
+    let matches = RegistryClient::search(&index, args.query.as_deref());
+    if json_out {
+        print_json(&json!({
+            "registry": args.registry,
+            "extensions": matches,
+        }))
+    } else {
+        print_registry_search_table(&matches);
         Ok(())
     }
 }
@@ -151,15 +227,31 @@ async fn run_install(
     args: &ExtInstallArgs,
     json_out: bool,
 ) -> Result<()> {
-    let (manifest, manifest_sha256, archive_bytes) = load_bundle_archive(&args.path).await?;
+    match classify_install_target(&args.target) {
+        InstallTargetKind::LocalPath(path) => {
+            install_from_local_path(target_opts, args, &path, json_out).await
+        }
+        InstallTargetKind::DirectUrl(url) => {
+            install_from_direct_url(target_opts, args, &url, json_out).await
+        }
+        InstallTargetKind::RegistrySpec(spec) => {
+            install_from_registry(target_opts, args, &spec, json_out).await
+        }
+    }
+}
+
+async fn install_from_local_path(
+    target_opts: &TargetOptions,
+    args: &ExtInstallArgs,
+    path: &Path,
+    json_out: bool,
+) -> Result<()> {
+    let (manifest, manifest_sha256, archive_bytes) = load_bundle_archive(path).await?;
     if !args.yes {
         confirm_install_permissions(&manifest, json_out)?;
     }
 
     let target = ConnectionTarget::resolve(target_opts)?;
-    // Fail fast before uploading potentially large bundle bytes if the remote server's platform
-    // target has no matching `runtime.command` declared in `extension.toml`. Only ignore `Codec`
-    // errors (e.g. older servers omitting newer status fields); propagate auth/MITM/network errors.
     match target.client.status().await {
         Ok(status) => {
             if let Some(server_platform) = status.platform.as_deref()
@@ -174,6 +266,7 @@ async fn run_install(
         Err(sdk::GatewayError::Codec(_)) => {}
         Err(err) => return Err(err.into()),
     }
+
     let archive_bytes = Bytes::from(archive_bytes);
     let archive_name = format!("{}.tar.gz", manifest.extension.id);
     let receipt = target
@@ -189,7 +282,9 @@ async fn run_install(
         .client
         .extensions()
         .install(&ExtensionInstallRequest {
-            blob_id: receipt.id,
+            source: ExtensionInstallSource::Blob {
+                blob_id: receipt.id,
+            },
             expected_manifest_sha256: Some(manifest_sha256),
             enable: !args.disabled,
             replace: args.replace,
@@ -199,7 +294,7 @@ async fn run_install(
     let cli_installed_path = if args.no_cli {
         None
     } else {
-        maybe_install_companion_cli(
+        maybe_install_companion_cli_from_archive(
             target_opts,
             target.machine_id.as_ref(),
             &manifest,
@@ -208,50 +303,185 @@ async fn run_install(
         .await?
     };
 
+    render_install_outcome(&outcome, cli_installed_path.as_deref(), json_out)
+}
+
+async fn install_from_direct_url(
+    target_opts: &TargetOptions,
+    args: &ExtInstallArgs,
+    url: &str,
+    json_out: bool,
+) -> Result<()> {
+    let expected_sha = args.sha256.as_deref().map(str::trim).ok_or_else(|| {
+        CliError::InvalidArgument(
+            "direct URL installation requires --sha256 <64-char-hex-sha256> to verify archive integrity"
+                .to_owned(),
+        )
+    })?;
+    if !is_valid_sha256_hex(expected_sha) {
+        return Err(CliError::InvalidArgument(format!(
+            "invalid --sha256 '{expected_sha}' (expected 64 hexadecimal characters)"
+        )));
+    }
+    if let Some(m_sha) = args.manifest_sha256.as_deref()
+        && !is_valid_sha256_hex(m_sha)
+    {
+        return Err(CliError::InvalidArgument(format!(
+            "invalid --manifest-sha256 '{m_sha}' (expected 64 hexadecimal characters)"
+        )));
+    }
+    if !args.yes {
+        confirm_prompt(
+            &format!(
+                "Download and install extension bundle from '{url}' (sha256={expected_sha})? [y/N]: "
+            ),
+            json_out,
+        )?;
+    }
+
+    let target = ConnectionTarget::resolve(target_opts)?;
+    let outcome = target
+        .client
+        .extensions()
+        .install(&ExtensionInstallRequest {
+            source: ExtensionInstallSource::Url {
+                url: url.to_owned(),
+                expected_archive_sha256: expected_sha.to_ascii_lowercase(),
+            },
+            expected_manifest_sha256: args
+                .manifest_sha256
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase()),
+            enable: !args.disabled,
+            replace: args.replace,
+        })
+        .await?;
+    render_install_outcome(&outcome, None, json_out)
+}
+
+async fn install_from_registry(
+    target_opts: &TargetOptions,
+    args: &ExtInstallArgs,
+    spec: &str,
+    json_out: bool,
+) -> Result<()> {
+    let target = ConnectionTarget::resolve(target_opts)?;
+    let status = target.client.status().await?;
+    let server_platform = status.platform.ok_or_else(|| {
+        CliError::InvalidArgument(
+            "target server did not advertise its platform target in status(); use a direct URL or local bundle"
+                .to_owned(),
+        )
+    })?;
+
+    let registry_client = RegistryClient::with_insecure_http(target_opts.allow_insecure_http);
+    let index: ExtensionRegistryIndex = registry_client.fetch_index(&args.registry).await?;
+    let entry: &RegistryExtensionEntry = RegistryClient::resolve_entry(&index, spec)?;
+    let bundle = entry.bundles.get(&server_platform).ok_or_else(|| {
+        let available: Vec<&str> = entry.bundles.keys().map(String::as_str).collect();
+        CliError::InvalidArgument(format!(
+            "extension '{}@{}' has no bundle for server platform '{server_platform}' (available: [{}])",
+            entry.id,
+            entry.version,
+            available.join(", ")
+        ))
+    })?;
+
+    if !args.yes {
+        if json_out || !is_interactive_tty() {
+            return Err(CliError::InvalidArgument(
+                "refusing to install extension without --yes in non-interactive or --json mode; inspect permissions and pass --yes to confirm"
+                    .to_owned(),
+            ));
+        }
+        print_registry_permissions_card(entry, &server_platform, &bundle.url);
+        confirm_prompt(
+            &format!(
+                "Install extension '{}' v{} with these permissions? [y/N]: ",
+                entry.id, entry.version
+            ),
+            json_out,
+        )?;
+    }
+
+    // Instruct `oms` to download and verify the server bundle directly (zero client upload).
+    let outcome = target
+        .client
+        .extensions()
+        .install(&ExtensionInstallRequest {
+            source: ExtensionInstallSource::Url {
+                url: bundle.url.clone(),
+                expected_archive_sha256: bundle.sha256.clone(),
+            },
+            expected_manifest_sha256: bundle.manifest_sha256.clone(),
+            enable: !args.disabled,
+            replace: args.replace,
+        })
+        .await?;
+
+    let cli_installed_path = if args.no_cli {
+        None
+    } else {
+        maybe_install_companion_cli_from_registry(
+            &registry_client,
+            target_opts,
+            target.machine_id.as_ref(),
+            entry,
+        )
+        .await?
+    };
+
+    render_install_outcome(&outcome, cli_installed_path.as_deref(), json_out)
+}
+
+fn render_install_outcome(
+    outcome: &ExtensionInstallResult,
+    cli_installed_path: Option<&Path>,
+    json_out: bool,
+) -> Result<()> {
     if json_out {
-        print_json(&json!({
+        return print_json(&json!({
             "extension": outcome.extension,
             "replaced": outcome.replaced,
             "cli_installed_path": cli_installed_path,
-        }))
+        }));
+    }
+    let mode = detect_color_mode();
+    let verb = if outcome.replaced {
+        "Replaced"
     } else {
-        let mode = detect_color_mode();
-        let verb = if outcome.replaced {
-            "Replaced"
-        } else {
-            "Installed"
-        };
+        "Installed"
+    };
+    println!(
+        "{}",
+        success_badge(
+            &format!(
+                "{verb} extension '{}' v{} (state: {}, connected: {})",
+                outcome.extension.id,
+                outcome.extension.version,
+                outcome.extension.state.as_str(),
+                outcome.extension.connected
+            ),
+            mode
+        )
+    );
+    if let Some(cli_path) = cli_installed_path {
         println!(
             "{}",
             success_badge(
                 &format!(
-                    "{verb} extension '{}' v{} (state: {}, connected: {})",
+                    "Installed companion CLI 'om-{}' -> {}",
                     outcome.extension.id,
-                    outcome.extension.version,
-                    outcome.extension.state.as_str(),
-                    outcome.extension.connected
+                    cli_path.display()
                 ),
                 mode
             )
         );
-        if let Some(cli_path) = cli_installed_path {
-            println!(
-                "{}",
-                success_badge(
-                    &format!(
-                        "Installed companion CLI 'om-{}' -> {}",
-                        manifest.extension.id,
-                        cli_path.display()
-                    ),
-                    mode
-                )
-            );
-        }
-        if let Some(err) = &outcome.extension.last_error {
-            println!("{}", warning_badge(err, mode));
-        }
-        Ok(())
     }
+    if let Some(err) = &outcome.extension.last_error {
+        println!("{}", warning_badge(err, mode));
+    }
+    Ok(())
 }
 
 async fn run_remove(
@@ -411,10 +641,23 @@ fn confirm_install_permissions(manifest: &ExtensionManifest, json_out: bool) -> 
         ));
     }
     print_extension_permissions_card(manifest);
-    print!(
-        "Install extension '{}' v{} with these permissions? [y/N]: ",
-        manifest.extension.id, manifest.extension.version
-    );
+    confirm_prompt(
+        &format!(
+            "Install extension '{}' v{} with these permissions? [y/N]: ",
+            manifest.extension.id, manifest.extension.version
+        ),
+        json_out,
+    )
+}
+
+fn confirm_prompt(prompt: &str, json_out: bool) -> Result<()> {
+    if json_out || !is_interactive_tty() {
+        return Err(CliError::InvalidArgument(
+            "refusing to install extension without --yes in non-interactive or --json mode; pass --yes to confirm"
+                .to_owned(),
+        ));
+    }
+    print!("{prompt}");
     io::stdout().flush()?;
     let mut answer = String::new();
     io::stdin().read_line(&mut answer)?;
@@ -426,7 +669,7 @@ fn confirm_install_permissions(manifest: &ExtensionManifest, json_out: bool) -> 
     }
 }
 
-async fn maybe_install_companion_cli(
+async fn maybe_install_companion_cli_from_archive(
     target_opts: &TargetOptions,
     machine_id: Option<&MachineId>,
     manifest: &ExtensionManifest,
@@ -450,6 +693,40 @@ async fn maybe_install_companion_cli(
     let dest = tokio::task::spawn_blocking(move || -> Result<PathBuf> {
         let cli_bytes = extract_file_from_tar_gz(&archive, &cli_rel, MAX_COMPANION_CLI_BYTES)
             .map_err(CliError::Host)?;
+        cache.install(
+            &scope,
+            &ext_id,
+            &version,
+            &client_platform,
+            &cli_bytes,
+            now_ms,
+        )
+    })
+    .await
+    .map_err(|err| CliError::Config(format!("companion CLI install task failed: {err}")))??;
+    Ok(Some(dest))
+}
+
+async fn maybe_install_companion_cli_from_registry(
+    registry_client: &RegistryClient,
+    target_opts: &TargetOptions,
+    machine_id: Option<&MachineId>,
+    entry: &RegistryExtensionEntry,
+) -> Result<Option<PathBuf>> {
+    let client_platform = current_platform_target();
+    let Some(artifact) = entry.cli.get(&client_platform) else {
+        return Ok(None);
+    };
+    let cli_bytes = registry_client
+        .download_verified_artifact(artifact, MAX_COMPANION_CLI_BYTES)
+        .await?;
+    let layout = ClientLayout::new(&target_opts.cli_dir);
+    let cache = ExtensionCliCache::from_layout(&layout);
+    let scope = binding_scope_key(machine_id);
+    let ext_id = entry.id.clone();
+    let version = entry.version.clone();
+    let now_ms = current_unix_ms();
+    let dest = tokio::task::spawn_blocking(move || {
         cache.install(
             &scope,
             &ext_id,

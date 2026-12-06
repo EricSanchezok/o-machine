@@ -49,6 +49,12 @@ pub use gateway::{
     is_secure_or_loopback_endpoint, parse_skill_frontmatter, resolve_skill_metadata,
 };
 
+#[cfg(feature = "client")]
+pub mod registry;
+
+#[cfg(feature = "client")]
+pub use registry::{DEFAULT_REGISTRY_URL, RegistryClient};
+
 #[cfg(feature = "ext")]
 pub mod ext;
 

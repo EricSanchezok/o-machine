@@ -10,8 +10,11 @@
 //! Strictly preserves runtime `Arc` acyclicity: holds only [`Weak<Gateway>`], never a strong
 //! `Arc<Gateway>` or `Arc<Kernel>`.
 
+pub mod fetch;
 mod registry;
 mod supervisor;
+
+pub use fetch::RemoteBundleFetchPolicy;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -25,7 +28,7 @@ use kernel::store::{BlobStore, SecretStore, StateStore};
 use kernel::{KernelError, Result as KernelResult, StoreErrorKind};
 use proto::{
     BlobId, ExtensionDetail, ExtensionId, ExtensionInstallRequest, ExtensionInstallResult,
-    ExtensionRemoveResult, ExtensionRuntimeState, ExtensionSummary, Value,
+    ExtensionInstallSource, ExtensionRemoveResult, ExtensionRuntimeState, ExtensionSummary, Value,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -57,6 +60,8 @@ pub struct ExtensionHostConfig {
     pub loopback_endpoint: String,
     /// Sanitized host environment snapshot (safe OS baseline + filtered `pass_env` pool; never `secrets.env`).
     pub env: ExtensionHostEnv,
+    /// Anti-SSRF policy governing remote `ExtensionInstallSource::Url` bundle downloads.
+    pub fetch_policy: RemoteBundleFetchPolicy,
 }
 
 enum ReadinessOutcome {
@@ -74,6 +79,7 @@ pub struct ExtensionHost {
     secrets: Option<Arc<dyn SecretStore>>,
     clock: Arc<dyn Clock>,
     deps: SupervisorDeps,
+    fetch_policy: RemoteBundleFetchPolicy,
     op_lock: Mutex<()>,
     handles: RwLock<BTreeMap<ExtensionId, ExtensionHandle>>,
 }
@@ -117,6 +123,7 @@ impl ExtensionHost {
             secrets,
             clock,
             deps,
+            fetch_policy: config.fetch_policy,
             op_lock: Mutex::new(()),
             handles: RwLock::new(BTreeMap::new()),
         })
@@ -216,6 +223,63 @@ impl ExtensionHost {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .to_detail(gw.as_deref());
         Ok(detail)
+    }
+
+    /// Dispatches an [`ExtensionInstallRequest`] from either an uploaded [`BlobStore`] archive or
+    /// a server-fetched anti-SSRF HTTPS URL through the unified transactional installer.
+    pub async fn install(&self, req: ExtensionInstallRequest) -> Result<ExtensionInstallResult> {
+        match req.source {
+            ExtensionInstallSource::Blob { blob_id } => {
+                self.install_from_blob(
+                    &blob_id,
+                    req.expected_manifest_sha256,
+                    req.enable,
+                    req.replace,
+                )
+                .await
+            }
+            ExtensionInstallSource::Url {
+                url,
+                expected_archive_sha256,
+            } => {
+                self.install_from_url(
+                    &url,
+                    &expected_archive_sha256,
+                    req.expected_manifest_sha256,
+                    req.enable,
+                    req.replace,
+                )
+                .await
+            }
+        }
+    }
+
+    /// Downloads a remote `.tar.gz` bundle directly on the server with anti-SSRF & archive SHA-256
+    /// verification, then extracts and activates it through the transactional upgrade pipeline.
+    pub async fn install_from_url(
+        &self,
+        url: &str,
+        expected_archive_sha256: &str,
+        expected_manifest_sha256: Option<String>,
+        enable: bool,
+        replace: bool,
+    ) -> Result<ExtensionInstallResult> {
+        // Perform network download + archive SHA-256 verification outside `op_lock` so slow
+        // registries never block concurrent `ext.list` / `ext.reload` operations.
+        let staged_archive =
+            fetch::fetch_remote_bundle_to_temp(url, expected_archive_sha256, &self.fetch_policy)
+                .await?;
+
+        let now_ms = self.clock.now_ms();
+        let _guard = self.op_lock.lock().await;
+        let disk = self.disk.clone();
+        let staged = tokio::task::spawn_blocking(move || {
+            let file = staged_archive.as_file();
+            disk.stage_from_tar_gz_reader(file, expected_manifest_sha256.as_deref(), replace)
+        })
+        .await
+        .map_err(|err| ServerError::Config(format!("extension stage task panicked: {err}")))??;
+        self.install_staged_locked(staged, enable, now_ms).await
     }
 
     /// Installs or transactionally upgrades an extension from an uploaded `.tar.gz` blob in
@@ -813,12 +877,7 @@ impl ControlNamespace for ExtensionHost {
             "install" => {
                 let req: ExtensionInstallRequest = decode_payload(action, payload)?;
                 let res = self
-                    .install_from_blob(
-                        &req.blob_id,
-                        req.expected_manifest_sha256,
-                        req.enable,
-                        req.replace,
-                    )
+                    .install(req)
                     .await
                     .map_err(|err| map_server_error(action, err))?;
                 to_json_value(res)

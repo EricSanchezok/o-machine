@@ -42,6 +42,8 @@ pub const OMACHINE_MACHINE_ID: &str = OMACHINE_CLI_ENV_MACHINE_ID;
 pub const OMACHINE_JSON: &str = OMACHINE_CLI_ENV_JSON;
 /// Opt-in flag allowing bearer tokens over non-loopback plaintext `http://`/`ws://`.
 pub const OMACHINE_ALLOW_INSECURE_HTTP: &str = OMACHINE_CLI_ENV_ALLOW_INSECURE_HTTP;
+/// Overrides the default static `registry.json` URL/path used by `om ext search` and `om ext install <id>`.
+pub const OMACHINE_EXT_REGISTRY: &str = "OMACHINE_EXT_REGISTRY";
 
 const ENV_HOSTNAME: &str = "HOSTNAME";
 const ENV_HOST: &str = "HOST";
@@ -97,6 +99,13 @@ pub const ENV_SPECS: &[EnvVarSpec] = &[
         default_hint: "false",
         sensitive: false,
         description: "Explicitly permit transmitting bearer tokens over non-loopback plaintext http:// or ws://",
+    },
+    EnvVarSpec {
+        name: OMACHINE_EXT_REGISTRY,
+        scope: "extensions",
+        default_hint: "https://github.com/.../registry.json",
+        sensitive: false,
+        description: "Static extension registry.json URL or local file path for om ext search/install",
     },
     EnvVarSpec {
         name: NO_COLOR,

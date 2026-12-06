@@ -606,3 +606,197 @@ async fn verify_multi_machine_install_dispatch_and_gc(
     assert!(matches!(tampered_err, Err(CliError::Store(_))));
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn om_ext_search_and_registry_install_downloads_server_bundle_and_companion_cli() -> TestResult
+{
+    use host::extension::{
+        pack_extension_bundle_tar_gz, read_manifest_with_sha256_from_tar_gz, sha256_hex,
+    };
+
+    let tmp = TempDir::new("reg-install")?;
+    let server_dir = tmp.0.join("server");
+    let cli_dir = tmp.0.join("cli");
+    let bundle_dir = tmp.0.join("bundle");
+    let dump_file = tmp.0.join("cli-dump.txt");
+    write_demo_bundle(&bundle_dir, &dump_file)?;
+
+    let (_, archive_bytes) = pack_extension_bundle_tar_gz(&bundle_dir)?;
+    let (_, manifest_sha) = read_manifest_with_sha256_from_tar_gz(&archive_bytes)?;
+    let archive_sha = sha256_hex(&archive_bytes);
+    let cli_bytes = b"#!/bin/sh\necho registry-cli-ok\n".to_vec();
+    let cli_sha = sha256_hex(&cli_bytes);
+    let platform = proto::current_platform_target();
+
+    let (reg_addr, reg_task) = spawn_mock_registry_server(
+        platform,
+        archive_bytes,
+        archive_sha,
+        manifest_sha,
+        cli_bytes,
+        cli_sha,
+    )
+    .await?;
+    let registry_url = format!("http://{reg_addr}/registry.json");
+
+    let mut cfg = DaemonConfig::default();
+    "127.0.0.1:0".clone_into(&mut cfg.server.bind);
+    cfg.storage = StorageSection::InMemory {};
+    cfg.extensions.allow_private_registry_hosts = vec!["127.0.0.1".to_owned()];
+    let daemon = ServerDaemon::start(DaemonStartOptions {
+        data_dir: server_dir,
+        config: cfg,
+        oracle_override: Some(Arc::new(DummyOracle)),
+        startup_pairing: StartupPairingPolicy::Always,
+    })
+    .await?;
+    let _demo_conn = AutoDemoConnector::spawn(daemon.layout().extensions_dir().join("demo/data"))?;
+
+    let uri = daemon
+        .startup_pairing()
+        .ok_or("missing startup pairing")?
+        .uri
+        .clone();
+    let target_opts = TargetOptions {
+        cli_dir: cli_dir.clone(),
+        machine: None,
+        endpoint: None,
+        token: None,
+        allow_insecure_http: false,
+    };
+    let _ = execute_pair_join(
+        &target_opts,
+        &uri,
+        Some("reg"),
+        Some("cli".to_owned()),
+        None,
+    )
+    .await?;
+    let cli_dir_str = cli_dir.to_string_lossy().into_owned();
+
+    // 1. `om ext search` against mock static registry.json succeeds.
+    dispatch(Cli::try_parse_from([
+        "om",
+        "--cli-dir",
+        &cli_dir_str,
+        "--json",
+        "ext",
+        "search",
+        "demo",
+        "--registry",
+        &registry_url,
+    ])?)
+    .await?;
+
+    // 2. `om ext install demo --registry <url> --yes` installs on server directly via Url
+    //    (zero blob upload from client) and downloads verified standalone companion CLI locally.
+    dispatch(Cli::try_parse_from([
+        "om",
+        "--cli-dir",
+        &cli_dir_str,
+        "--json",
+        "ext",
+        "install",
+        "demo",
+        "--registry",
+        &registry_url,
+        "--yes",
+    ])?)
+    .await?;
+
+    let layout = ClientLayout::new(&cli_dir);
+    let cache = ExtensionCliCache::from_layout(&layout);
+    let demo_id = ExtensionId::new("demo")?;
+    let scope = binding_scope_key(Some(daemon.machine_id()));
+    let cached_cli = cache
+        .resolve(Some(&scope), &demo_id)?
+        .ok_or("expected companion CLI installed from registry")?;
+    assert!(fs::read_to_string(&cached_cli)?.contains("registry-cli-ok"));
+
+    daemon.shutdown().await?;
+    reg_task.abort();
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn spawn_mock_registry_server(
+    platform: String,
+    archive_bytes: Vec<u8>,
+    archive_sha: String,
+    manifest_sha: String,
+    cli_bytes: Vec<u8>,
+    cli_sha: String,
+) -> Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>), std::io::Error> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let registry_json = serde_json::json!({
+        "schema_version": 1,
+        "updated_at": "2026-12-06T00:00:00Z",
+        "extensions": [{
+            "id": "demo",
+            "version": "0.1.0",
+            "name": "Demo Extension",
+            "description": "Registry distribution test extension",
+            "protocol": proto::wire::EXTENSION_PROTOCOL_VERSION,
+            "permissions": {
+                "upcalls": ["control"],
+                "control_namespaces": ["demo"]
+            },
+            "bundles": {
+                platform.clone(): {
+                    "url": "demo-server.tar.gz",
+                    "sha256": archive_sha,
+                    "manifest_sha256": manifest_sha
+                }
+            },
+            "cli": {
+                platform: {
+                    "url": "om-demo",
+                    "sha256": cli_sha
+                }
+            }
+        }]
+    })
+    .to_string()
+    .into_bytes();
+
+    let handle = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let reg = registry_json.clone();
+            let arc = archive_bytes.clone();
+            let cli = cli_bytes.clone();
+            tokio::spawn(async move {
+                let mut buf = [0_u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let line = std::str::from_utf8(&buf[..n])
+                    .unwrap_or("")
+                    .lines()
+                    .next()
+                    .unwrap_or("");
+                let (ct, body) = if line.contains("/registry.json") {
+                    ("application/json", reg)
+                } else if line.contains("/demo-server.tar.gz") {
+                    ("application/gzip", arc)
+                } else if line.contains("/om-demo") {
+                    ("application/octet-stream", cli)
+                } else {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    return;
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+            });
+        }
+    });
+    Ok((addr, handle))
+}

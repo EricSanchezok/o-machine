@@ -82,6 +82,8 @@ pub const OMACHINE_UTILITY_MODEL: &str = "OMACHINE_UTILITY_MODEL";
 pub const OMACHINE_TELEMETRY_RETENTION_DAYS: &str = "OMACHINE_TELEMETRY_RETENTION_DAYS";
 /// Overrides `[oracle].discover_from_env` (`true`/`false`/`1`/`0`).
 pub const OMACHINE_DISCOVER_FROM_ENV: &str = "OMACHINE_DISCOVER_FROM_ENV";
+/// Overrides `[extensions].allowed_install_hosts` (comma-separated lowercase hostnames).
+pub const OMACHINE_EXT_ALLOWED_INSTALL_HOSTS: &str = "OMACHINE_EXT_ALLOWED_INSTALL_HOSTS";
 /// Offline `om-rec-...` Recovery Key consumed by `identity rotate-key`.
 pub const OMACHINE_RECOVERY_KEY: &str = "OMACHINE_RECOVERY_KEY";
 /// Optional `0600` file path where first-boot `oms init` / `oms serve` writes the one-time
@@ -239,6 +241,13 @@ pub const ENV_SPECS: &[EnvVarSpec] = &[
         default_hint: "true",
         sensitive: false,
         description: "Auto-discover LLM providers from vendor API key env vars (true | false)",
+    },
+    EnvVarSpec {
+        name: OMACHINE_EXT_ALLOWED_INSTALL_HOSTS,
+        scope: "[extensions]",
+        default_hint: "<any public HTTPS>",
+        sensitive: false,
+        description: "Comma-separated HTTPS host allowlist for remote ext.install(Url) downloads",
     },
     EnvVarSpec {
         name: OMACHINE_RECOVERY_KEY,
@@ -401,6 +410,14 @@ pub fn apply_env_overrides_from(
     }
     if let Some(raw_bool) = lookup(OMACHINE_DISCOVER_FROM_ENV) {
         cfg.oracle.discover_from_env = parse_env_bool(OMACHINE_DISCOVER_FROM_ENV, &raw_bool)?;
+    }
+    if let Some(raw_hosts) = lookup(OMACHINE_EXT_ALLOWED_INSTALL_HOSTS) {
+        cfg.extensions.allowed_install_hosts = raw_hosts
+            .split(',')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect();
     }
     Ok(())
 }

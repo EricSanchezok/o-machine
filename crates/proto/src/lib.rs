@@ -39,9 +39,11 @@ pub use compat::{Upcast, WIRE_SCHEMA_VERSION};
 pub use event::Priority;
 pub use extension::{
     EXT_CONTROL_NAMESPACE, EXTENSION_MANIFEST_FILE, EXTENSION_MANIFEST_SCHEMA_VERSION,
-    ExtensionDetail, ExtensionInstallRequest, ExtensionInstallResult, ExtensionManifest,
-    ExtensionRemoveResult, ExtensionRuntimeState, ExtensionRuntimeTarget, ExtensionSummary,
-    current_platform_target, is_forbidden_pass_env_key, is_valid_platform_target,
+    ExtensionDetail, ExtensionInstallRequest, ExtensionInstallResult, ExtensionInstallSource,
+    ExtensionManifest, ExtensionPermissionsSection, ExtensionRegistryIndex, ExtensionRemoveResult,
+    ExtensionRuntimeState, ExtensionRuntimeTarget, ExtensionSummary, REGISTRY_SCHEMA_VERSION,
+    RegistryArtifact, RegistryExtensionEntry, current_platform_target, is_forbidden_pass_env_key,
+    is_valid_platform_target, is_valid_sha256_hex,
 };
 pub use id::{BlobId, BotId, ExtensionId, IdError, MACHINE_ID_PREFIX, MachineId, SourceId};
 pub use oracle::ORACLE_CONTROL_NAMESPACE;

@@ -1075,6 +1075,76 @@ pub fn render_extension_permissions_card(manifest: &ExtensionManifest, mode: Col
     )
 }
 
+/// Prints matching static `registry.json` extensions for `om ext search`.
+pub fn print_registry_search_table(entries: &[&proto::RegistryExtensionEntry]) {
+    let mode = detect_color_mode();
+    println!("{}", render_header("Extension Registry", mode));
+    if entries.is_empty() {
+        println!(
+            "{}",
+            muted("No matching extensions found in registry.", mode)
+        );
+        return;
+    }
+    let rows: Vec<Vec<String>> = entries
+        .iter()
+        .map(|entry| {
+            let platforms: Vec<&str> = entry.bundles.keys().map(String::as_str).collect();
+            vec![
+                entry.id.to_string(),
+                entry.version.clone(),
+                truncate_single_line(entry.description.as_deref().unwrap_or("-"), 48),
+                platforms.join(", "),
+            ]
+        })
+        .collect();
+    println!(
+        "{}",
+        render_table(
+            &["ID", "Version", "Description", "Platforms"],
+            &rows,
+            &[2, 3],
+            mode
+        )
+    );
+}
+
+/// Prints the pre-install permission audit card for a static `registry.json` entry.
+pub fn print_registry_permissions_card(
+    entry: &proto::RegistryExtensionEntry,
+    server_platform: &str,
+    bundle_url: &str,
+) {
+    let mode = detect_color_mode();
+    let perms = ExtensionPermissions {
+        extension_id: entry.id.clone(),
+        upcalls: entry.permissions.upcalls.clone(),
+        syscalls: entry.permissions.syscalls.clone(),
+        hook_points: entry.permissions.hook_points.clone(),
+        control_namespaces: entry.permissions.control_namespaces.clone(),
+        inference_models: entry.permissions.inference_models.clone(),
+    };
+    let mut rows = vec![
+        ("Extension ID", entry.id.to_string()),
+        ("Version", entry.version.clone()),
+        ("Server Platform", server_platform.to_owned()),
+        ("Bundle URL", truncate_single_line(bundle_url, 68)),
+    ];
+    if let Some(desc) = &entry.description {
+        rows.push(("Description", truncate_single_line(desc, 68)));
+    }
+    let local_platform = proto::current_platform_target();
+    let cli_label = if entry.cli.contains_key(&local_platform) {
+        format!("om-{} ({local_platform})", entry.id)
+    } else {
+        "none".to_owned()
+    };
+    rows.push(("Companion CLI", cli_label));
+    append_permission_rows(&mut rows, &perms, &[]);
+    println!("{}", render_header("Extension Permission Audit", mode));
+    println!("{}", render_kv_table(&rows, mode));
+}
+
 fn append_permission_rows(
     rows: &mut Vec<(&'static str, String)>,
     perms: &ExtensionPermissions,

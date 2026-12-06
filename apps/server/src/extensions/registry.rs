@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use host::extension::{
-    BundleLimits, extract_extension_bundle_tar_gz, load_extension_manifest_from_dir,
+    BundleLimits, extract_extension_bundle_tar_gz_reader, load_extension_manifest_from_dir,
 };
 use host::fs::{ensure_secure_dir, write_bytes_atomic, write_json_atomic};
 use proto::permissions::is_valid_extension_id;
@@ -248,6 +248,20 @@ impl ExtensionDiskRegistry {
         expected_manifest_sha256: Option<&str>,
         replace: bool,
     ) -> Result<StagedBundle> {
+        self.stage_from_tar_gz_reader(
+            std::io::Cursor::new(archive_bytes),
+            expected_manifest_sha256,
+            replace,
+        )
+    }
+
+    /// Streaming reader variant of [`Self::stage_from_tar_gz`] avoiding full-archive RAM copies.
+    pub(crate) fn stage_from_tar_gz_reader<R: std::io::Read>(
+        &self,
+        reader: R,
+        expected_manifest_sha256: Option<&str>,
+        replace: bool,
+    ) -> Result<StagedBundle> {
         ensure_secure_dir(&self.root)?;
         let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
         let staging_dir = self
@@ -255,7 +269,7 @@ impl ExtensionDiskRegistry {
             .join(format!("{STAGING_PREFIX}{}-{seq}", std::process::id()));
 
         let extract_res =
-            extract_extension_bundle_tar_gz(archive_bytes, &staging_dir, BundleLimits::default());
+            extract_extension_bundle_tar_gz_reader(reader, &staging_dir, BundleLimits::default());
         let (manifest, actual_sha256) = match extract_res {
             Ok(pair) => pair,
             Err(err) => {

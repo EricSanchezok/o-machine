@@ -25,7 +25,7 @@ use o_machine_server::{
 };
 use proto::capability::{CapabilityExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy};
 use proto::event::{AssistantTurn, BlobData, Part, Source};
-use proto::extension::ExtensionInstallRequest;
+use proto::extension::{ExtensionInstallRequest, ExtensionInstallSource};
 use proto::wire::{EXTENSION_PROTOCOL_VERSION, ExtensionRegistration};
 use proto::{ExtensionRuntimeState, SourceId, Value};
 use serde_json::json;
@@ -328,7 +328,9 @@ async fn verify_install_guards_and_install(
     let mismatch = admin
         .extensions()
         .install(&ExtensionInstallRequest {
-            blob_id: blob.id.clone(),
+            source: ExtensionInstallSource::Blob {
+                blob_id: blob.id.clone(),
+            },
             expected_manifest_sha256: Some("0".repeat(64)),
             enable: true,
             replace: false,
@@ -355,7 +357,9 @@ async fn verify_install_guards_and_install(
     let installed = admin
         .extensions()
         .install(&ExtensionInstallRequest {
-            blob_id: blob2.id.clone(),
+            source: ExtensionInstallSource::Blob {
+                blob_id: blob2.id.clone(),
+            },
             expected_manifest_sha256: Some(manifest_sha256),
             enable: true,
             replace: false,
@@ -384,7 +388,9 @@ async fn verify_install_guards_and_install(
     let conflict_res = admin
         .extensions()
         .install(&ExtensionInstallRequest {
-            blob_id: conflict_blob.id,
+            source: ExtensionInstallSource::Blob {
+                blob_id: conflict_blob.id,
+            },
             expected_manifest_sha256: Some(conflict_sha),
             enable: true,
             replace: false,
@@ -592,7 +598,7 @@ async fn upload_and_install(
     admin
         .extensions()
         .install(&ExtensionInstallRequest {
-            blob_id: blob.id,
+            source: ExtensionInstallSource::Blob { blob_id: blob.id },
             expected_manifest_sha256: Some(sha),
             enable: true,
             replace,
@@ -765,7 +771,9 @@ async fn verify_upgrade_rollback_and_pinned_blob(
     let upgraded = admin
         .extensions()
         .install(&ExtensionInstallRequest {
-            blob_id: pinned_blob.id.clone(),
+            source: ExtensionInstallSource::Blob {
+                blob_id: pinned_blob.id.clone(),
+            },
             expected_manifest_sha256: Some(v2_sha),
             enable: true,
             replace: true,

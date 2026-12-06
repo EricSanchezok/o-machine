@@ -25,6 +25,7 @@ use crate::assembly::{BaselineProvider, OracleBaseline};
 use crate::config::schema::{CONFIG_SCHEMA_VERSION, DaemonConfig, StorageSection};
 use crate::env::expand_env_placeholder_with;
 use crate::error::{Result, ServerError};
+use crate::extensions::RemoteBundleFetchPolicy;
 
 impl DaemonConfig {
     /// Performs strict fail-fast semantic validation across every configuration section.
@@ -41,6 +42,7 @@ impl DaemonConfig {
         self.validate_logging()?;
         self.validate_kernel()?;
         self.validate_oracle()?;
+        self.validate_extensions()?;
         Ok(())
     }
 
@@ -260,6 +262,62 @@ impl DaemonConfig {
             }
         }
         Ok(())
+    }
+
+    fn validate_extensions(&self) -> Result<()> {
+        if self.extensions.max_remote_bundle_mb == 0 {
+            return Err(ServerError::Validation(
+                "extensions.max_remote_bundle_mb must be >= 1".to_owned(),
+            ));
+        }
+        for (field, hosts) in [
+            (
+                "extensions.allowed_install_hosts",
+                &self.extensions.allowed_install_hosts,
+            ),
+            (
+                "extensions.allow_private_registry_hosts",
+                &self.extensions.allow_private_registry_hosts,
+            ),
+        ] {
+            for host in hosts {
+                let trimmed = host.trim();
+                if trimmed.is_empty()
+                    || trimmed.chars().any(char::is_whitespace)
+                    || trimmed.contains('/')
+                {
+                    return Err(ServerError::Validation(format!(
+                        "invalid host '{host}' in {field}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Converts `[extensions]` into [`RemoteBundleFetchPolicy`] for `ExtensionHost`.
+    #[must_use]
+    pub fn to_remote_bundle_fetch_policy(&self) -> RemoteBundleFetchPolicy {
+        RemoteBundleFetchPolicy {
+            allowed_install_hosts: self
+                .extensions
+                .allowed_install_hosts
+                .iter()
+                .map(|h| h.trim().to_ascii_lowercase())
+                .collect(),
+            allow_private_registry_hosts: self
+                .extensions
+                .allow_private_registry_hosts
+                .iter()
+                .map(|h| h.trim().to_ascii_lowercase())
+                .collect(),
+            max_bytes: u64::try_from(
+                self.extensions
+                    .max_remote_bundle_mb
+                    .saturating_mul(1024 * 1024),
+            )
+            .unwrap_or(u64::MAX),
+        }
     }
 
     /// Converts `[server]` into [`gateway::ServerConfig`] after validation.

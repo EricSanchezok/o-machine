@@ -453,11 +453,39 @@ fn validate_permissions(
     Ok(())
 }
 
+/// Current static extension registry (`registry.json`) schema version.
+pub const REGISTRY_SCHEMA_VERSION: u32 = 1;
+
+/// Returns `true` when `raw` is a valid 64-character hexadecimal SHA-256 digest (case-insensitive).
+#[must_use]
+pub fn is_valid_sha256_hex(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Source from which `oms` acquires an extension `.tar.gz` bundle during `"ext.install"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ExtensionInstallSource {
+    /// Previously uploaded content-addressed blob in `BlobStore` (local / air-gapped install).
+    Blob {
+        /// Content-addressed blob ID of the uploaded `.tar.gz` bundle archive.
+        blob_id: BlobId,
+    },
+    /// Remote HTTPS `.tar.gz` bundle downloaded directly by `oms` with anti-SSRF and SHA-256 verification.
+    Url {
+        /// Remote bundle download URL.
+        url: String,
+        /// Required 64-character hex SHA-256 digest of the `.tar.gz` archive bytes.
+        expected_archive_sha256: String,
+    },
+}
+
 /// Request payload for Control Plane `"ext.install"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtensionInstallRequest {
-    /// Content-addressed blob ID of the uploaded `.tar.gz` bundle archive.
-    pub blob_id: BlobId,
+    /// Acquisition source (`Blob` or `Url`).
+    pub source: ExtensionInstallSource,
     /// Optional operator-audited SHA-256 hex digest of `extension.toml` verified against the
     /// extracted manifest before activation (defeats CLI-vs-server TOCTOU tampering).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -468,6 +496,158 @@ pub struct ExtensionInstallRequest {
     /// Whether replacing an already-installed extension with the same `id` is permitted.
     #[serde(default)]
     pub replace: bool,
+}
+
+/// Pure-data static extension distribution index (`registry.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtensionRegistryIndex {
+    /// Registry schema version (must equal [`REGISTRY_SCHEMA_VERSION`]).
+    #[serde(default = "default_registry_schema_version")]
+    pub schema_version: u32,
+    /// Optional RFC 3339 generation timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+    /// Published extension release entries.
+    #[serde(default)]
+    pub extensions: Vec<RegistryExtensionEntry>,
+}
+
+const fn default_registry_schema_version() -> u32 {
+    REGISTRY_SCHEMA_VERSION
+}
+
+impl ExtensionRegistryIndex {
+    /// Validates schema version, extension metadata, platform target keys, and SHA-256 digests.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema_version != REGISTRY_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported registry schema_version {} (expected {REGISTRY_SCHEMA_VERSION})",
+                self.schema_version
+            ));
+        }
+        let mut seen_versions = HashSet::with_capacity(self.extensions.len());
+        for entry in &self.extensions {
+            entry.validate()?;
+            if !seen_versions.insert((entry.id.as_str(), entry.version.as_str())) {
+                return Err(format!(
+                    "duplicate registry entry for '{}@{}'",
+                    entry.id, entry.version
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Single published extension version entry inside [`ExtensionRegistryIndex`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistryExtensionEntry {
+    /// Canonical kebab-case extension identifier (`1..=30` `[a-z0-9-]`).
+    pub id: ExtensionId,
+    /// `SemVer` version string (e.g. `"0.1.0"`).
+    pub version: String,
+    /// Optional human-readable display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional concise summary shown in `om ext search`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Target Extension Plane wire protocol (must match [`EXTENSION_PROTOCOL_VERSION`]).
+    #[serde(default = "default_extension_protocol")]
+    pub protocol: String,
+    /// Declarative permission preview displayed to operators before confirming installation.
+    #[serde(default)]
+    pub permissions: ExtensionPermissionsSection,
+    /// Server-side `.tar.gz` bundle artifacts keyed by canonical `<os>-<arch>` target.
+    #[serde(default)]
+    pub bundles: BTreeMap<String, RegistryArtifact>,
+    /// Optional standalone client-side companion CLI (`om-<id>`) binary artifacts keyed by `<os>-<arch>`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cli: BTreeMap<String, RegistryArtifact>,
+}
+
+impl RegistryExtensionEntry {
+    /// Validates entry metadata, permissions, platform keys, and artifact SHA-256 digests.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.version.trim().is_empty() {
+            return Err(format!("registry entry '{}' has empty version", self.id));
+        }
+        if self.protocol != EXTENSION_PROTOCOL_VERSION {
+            return Err(format!(
+                "registry entry '{}@{}' targets unsupported protocol '{}' (expected '{EXTENSION_PROTOCOL_VERSION}')",
+                self.id, self.version, self.protocol
+            ));
+        }
+        validate_permissions(&self.id, &self.permissions)?;
+        if self.bundles.is_empty() {
+            return Err(format!(
+                "registry entry '{}@{}' must declare at least one platform bundle",
+                self.id, self.version
+            ));
+        }
+        for (platform, artifact) in &self.bundles {
+            if !is_valid_platform_target(platform) {
+                return Err(format!(
+                    "registry entry '{}@{}' has invalid bundle platform '{platform}'",
+                    self.id, self.version
+                ));
+            }
+            artifact.validate(&format!("{}@{}.bundles.{platform}", self.id, self.version))?;
+        }
+        for (platform, artifact) in &self.cli {
+            if !is_valid_platform_target(platform) {
+                return Err(format!(
+                    "registry entry '{}@{}' has invalid cli platform '{platform}'",
+                    self.id, self.version
+                ));
+            }
+            artifact.validate(&format!("{}@{}.cli.{platform}", self.id, self.version))?;
+        }
+        Ok(())
+    }
+}
+
+/// Single verifiable downloadable artifact inside [`RegistryExtensionEntry`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistryArtifact {
+    /// Download URL (HTTPS URL, or relative/local path when loaded from a local mirror).
+    pub url: String,
+    /// Lowercase 64-character hex SHA-256 digest of the downloaded artifact bytes.
+    pub sha256: String,
+    /// Optional declared artifact size in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    /// Optional 64-character hex SHA-256 digest of `extension.toml` inside the bundle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_sha256: Option<String>,
+    /// Reserved optional detached cryptographic signature (e.g. Sigstore/minisign) for future releases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+}
+
+impl RegistryArtifact {
+    fn validate(&self, label: &str) -> Result<(), String> {
+        if self.url.trim().is_empty() {
+            return Err(format!("registry artifact '{label}' has empty url"));
+        }
+        if !is_valid_sha256_hex(&self.sha256) {
+            return Err(format!(
+                "registry artifact '{label}' has invalid sha256 '{}' (expected 64 hex chars)",
+                self.sha256
+            ));
+        }
+        if let Some(m) = &self.manifest_sha256
+            && !is_valid_sha256_hex(m)
+        {
+            return Err(format!(
+                "registry artifact '{label}' has invalid manifest_sha256 '{m}' (expected 64 hex chars)"
+            ));
+        }
+        Ok(())
+    }
 }
 
 const fn default_true() -> bool {

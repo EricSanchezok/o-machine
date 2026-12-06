@@ -13,7 +13,7 @@ test = false
 
 [features]
 default = ["client"]
-client = ["dep:gateway", "gateway/client"]
+client = ["dep:gateway", "gateway/client", "dep:reqwest", "dep:serde_json", "dep:sha2", "dep:url"]
 ext = ["client", "dep:async-trait", "dep:tokio", "dep:tracing"]
 ext-daemon = ["ext", "dep:host", "host/process", "dep:tracing-subscriber", "dep:zeroize"]
 ext-cli = ["client", "dep:clap", "dep:host", "host/tui", "dep:serde_json"]
@@ -25,10 +25,13 @@ async-trait = { workspace = true, optional = true }
 clap = { workspace = true, optional = true }
 gateway = { workspace = true, optional = true }
 host = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
 
 [dev-dependencies]

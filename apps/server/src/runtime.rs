@@ -175,7 +175,8 @@ impl ServerDaemon {
                 .register_host_control_namespace(ORACLE_CONTROL_NAMESPACE, oracle_ctrl)?;
         }
 
-        let extensions = mount_extension_host(&kernel, &storage, &layout, addr, clock)?;
+        let extensions =
+            mount_extension_host(&kernel, &storage, &layout, &opts.config, addr, clock)?;
 
         let startup_pairing =
             maybe_mint_startup_pairing(&kernel, opts.startup_pairing, advertised).await?;
@@ -502,6 +503,7 @@ fn mount_extension_host(
     kernel: &Arc<Kernel>,
     storage: &StorageBundle,
     layout: &ServerLayout,
+    config: &DaemonConfig,
     addr: SocketAddr,
     clock: Arc<dyn Clock>,
 ) -> Result<Arc<ExtensionHost>> {
@@ -516,6 +518,7 @@ fn mount_extension_host(
             workspace_dir: layout.workspace_dir().to_path_buf(),
             loopback_endpoint: resolve_loopback_endpoint(addr),
             env: crate::env::build_extension_host_env(),
+            fetch_policy: config.to_remote_bundle_fetch_policy(),
         },
     )?);
     let ext_ctrl: Arc<dyn ControlNamespace> = Arc::clone(&extensions) as Arc<dyn ControlNamespace>;
