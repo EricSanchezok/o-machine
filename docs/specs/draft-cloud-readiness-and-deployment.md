@@ -17,9 +17,9 @@ Non-goals for this master plan: multi-tenant SaaS user management inside a singl
 
 ## Contract
 
-### Wave 1 — Public-Internet Hardening & Identity/Token Hygiene (P0)
+### Wave 1 — Public-Internet Hardening & Identity/Token Hygiene (P0, Implemented)
 
-Promoted to Approved specification: [0011 — Public-Internet Hardening, Domain-Migration Sync, and Token Lifecycle Hygiene](0011-public-hardening-and-token-hygiene.md).
+Implemented and verified in [0011 — Public-Internet Hardening, Domain-Migration Sync, and Token Lifecycle Hygiene](0011-public-hardening-and-token-hygiene.md).
 
 ### Wave 2 — Multi-Client Extension Distribution, Sidecar Bootstrap, Packaging & Single-Host Ops (P1 + Single-Host P2)
 
@@ -64,4 +64,5 @@ Promoted to Approved specification: [0011 — Public-Internet Hardening, Domain-
 
 ## Evidence
 
-Pending until implementation (Wave 1–3). Baseline code audit references: [crates/gateway/src/server/blobs.rs](../../crates/gateway/src/server/blobs.rs), [crates/gateway/src/server/control.rs](../../crates/gateway/src/server/control.rs), [crates/gateway/src/server/mod.rs](../../crates/gateway/src/server/mod.rs), [crates/gateway/src/client/endpoints.rs](../../crates/gateway/src/client/endpoints.rs), [crates/kernel/src/gateway/auth.rs](../../crates/kernel/src/gateway/auth.rs), [crates/proto/src/extension.rs](../../crates/proto/src/extension.rs), [apps/server/src/layout.rs](../../apps/server/src/layout.rs), [apps/server/src/env.rs](../../apps/server/src/env.rs), [apps/server/src/runtime.rs](../../apps/server/src/runtime.rs), [apps/server/src/extensions/mod.rs](../../apps/server/src/extensions/mod.rs), [apps/cli/src/cli/ext.rs](../../apps/cli/src/cli/ext.rs), [docs/roadmap.md](../roadmap.md).
+- Wave 1 implemented evidence: [0011-public-hardening-and-token-hygiene.md](0011-public-hardening-and-token-hygiene.md).
+- Waves 2–3 pending until implementation. Baseline code audit references: [crates/gateway/src/server/blobs.rs](../../crates/gateway/src/server/blobs.rs), [crates/gateway/src/server/control.rs](../../crates/gateway/src/server/control.rs), [crates/gateway/src/server/mod.rs](../../crates/gateway/src/server/mod.rs), [crates/gateway/src/client/endpoints.rs](../../crates/gateway/src/client/endpoints.rs), [crates/kernel/src/gateway/auth.rs](../../crates/kernel/src/gateway/auth.rs), [crates/proto/src/extension.rs](../../crates/proto/src/extension.rs), [apps/server/src/layout.rs](../../apps/server/src/layout.rs), [apps/server/src/env.rs](../../apps/server/src/env.rs), [apps/server/src/runtime.rs](../../apps/server/src/runtime.rs), [apps/server/src/extensions/mod.rs](../../apps/server/src/extensions/mod.rs), [apps/cli/src/cli/ext.rs](../../apps/cli/src/cli/ext.rs), [docs/roadmap.md](../roadmap.md).
