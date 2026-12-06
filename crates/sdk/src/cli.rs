@@ -11,8 +11,9 @@ use std::fmt;
 use clap::Args;
 use host::env::{EnvVarSpec, NO_COLOR};
 use host::extension::{
-    OMACHINE_CLI_ENV_DIR, OMACHINE_CLI_ENV_ENDPOINT, OMACHINE_CLI_ENV_JSON,
-    OMACHINE_CLI_ENV_MACHINE, OMACHINE_CLI_ENV_MACHINE_ID, OMACHINE_CLI_ENV_TOKEN,
+    OMACHINE_CLI_ENV_ALLOW_INSECURE_HTTP, OMACHINE_CLI_ENV_DIR, OMACHINE_CLI_ENV_ENDPOINT,
+    OMACHINE_CLI_ENV_JSON, OMACHINE_CLI_ENV_MACHINE, OMACHINE_CLI_ENV_MACHINE_ID,
+    OMACHINE_CLI_ENV_TOKEN,
 };
 use host::theme::{ColorMode, error_badge};
 use proto::MachineId;
@@ -65,6 +66,13 @@ pub const CLI_ENV_SPECS: &[EnvVarSpec] = &[
         description: "Set to 1/true when invoked via 'om --json <ext> ...'",
     },
     EnvVarSpec {
+        name: OMACHINE_CLI_ENV_ALLOW_INSECURE_HTTP,
+        scope: "extension.cli",
+        default_hint: "false",
+        sensitive: false,
+        description: "Explicitly permit non-loopback plaintext http:// or ws:// endpoints",
+    },
+    EnvVarSpec {
         name: NO_COLOR,
         scope: "terminal",
         default_hint: "<unset>",
@@ -94,6 +102,9 @@ pub struct ExtensionCliTarget {
     /// Emit machine-readable JSON output for scripting and automation.
     #[arg(long, global = true)]
     pub json: bool,
+    /// Explicitly permit transmitting bearer tokens over non-loopback plaintext `http://`/`ws://`.
+    #[arg(long, global = true, env = OMACHINE_CLI_ENV_ALLOW_INSECURE_HTTP)]
+    pub allow_insecure_http: bool,
 }
 
 impl fmt::Debug for ExtensionCliTarget {
@@ -103,6 +114,7 @@ impl fmt::Debug for ExtensionCliTarget {
             .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
             .field("machine_id", &self.machine_id)
             .field("json", &self.json)
+            .field("allow_insecure_http", &self.allow_insecure_http)
             .finish()
     }
 }
@@ -149,6 +161,7 @@ impl ExtensionCliTarget {
             })?;
 
         let mut cfg = ClientConfig::with_endpoints(endpoints, token);
+        cfg.allow_insecure_http = self.allow_insecure_http;
         if let Some(raw_mid) = self
             .machine_id
             .as_deref()

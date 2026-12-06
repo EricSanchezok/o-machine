@@ -456,6 +456,9 @@ pub const OMACHINE_CLI_ENV_MACHINE: &str = "OMACHINE_MACHINE";
 pub const OMACHINE_CLI_ENV_DIR: &str = "OMACHINE_CLI_DIR";
 /// Set to `"1"` when the operator invoked `om --json <name> ...`.
 pub const OMACHINE_CLI_ENV_JSON: &str = "OMACHINE_JSON";
+/// Set to `"1"` / `"true"` to explicitly permit transmitting bearer tokens over non-loopback
+/// plaintext `http://`/`ws://` endpoints (propagated from `om` to companion `om-<name>` CLIs).
+pub const OMACHINE_CLI_ENV_ALLOW_INSECURE_HTTP: &str = "OMACHINE_ALLOW_INSECURE_HTTP";
 
 /// Allowlisted safe ambient OS environment variables inherited by hardened child processes
 /// (`ExtensionHost` extensions and `stdio` MCP servers).

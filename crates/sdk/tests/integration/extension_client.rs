@@ -246,8 +246,8 @@ async fn extension_client_sdk_covers_all_four_upcalls_and_five_syscalls() -> Tes
     wait_for_condition("atomic disconnect cleanup", || async {
         let caps = admin.runtime().capabilities().await?;
         let hooks = admin.runtime().hooks().await?;
-        let health = admin.healthz().await?;
-        Ok(health.active_extension_sessions == 0
+        let status = admin.status().await?;
+        Ok(status.metrics.active_extension_sessions == 0
             && hooks.is_empty()
             && !caps
                 .capabilities

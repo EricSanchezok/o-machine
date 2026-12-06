@@ -52,6 +52,7 @@ fn cli_target_redacts_token_and_builds_client() {
         token: Some("super-secret-cli-token".to_owned()),
         machine_id: None,
         json: false,
+        allow_insecure_http: false,
     };
     let dbg = format!("{target:?}");
     assert!(dbg.contains("[REDACTED]"));
@@ -73,17 +74,31 @@ fn cli_target_redacts_token_and_builds_client() {
         token: Some("tok".to_owned()),
         machine_id: None,
         json: false,
+        allow_insecure_http: false,
     };
     let comma_client = comma_target
         .build_client()
         .unwrap_or_else(|e| panic!("expected comma-separated endpoints parsed: {e}"));
     assert_eq!(comma_client.endpoints().len(), 2);
 
+    // Non-loopback plaintext HTTP is rejected unless `allow_insecure_http = true`.
+    let mut insecure_target = ExtensionCliTarget {
+        endpoints: vec!["http://203.0.113.10:8080".to_owned()],
+        token: Some("tok".to_owned()),
+        machine_id: None,
+        json: false,
+        allow_insecure_http: false,
+    };
+    assert!(insecure_target.build_client().is_err());
+    insecure_target.allow_insecure_http = true;
+    assert!(insecure_target.build_client().is_ok());
+
     let missing_tok = ExtensionCliTarget {
         endpoints: vec!["http://127.0.0.1:8080".to_owned()],
         token: None,
         machine_id: None,
         json: false,
+        allow_insecure_http: false,
     };
     assert!(missing_tok.build_client().is_err());
     assert!(ExtensionCliTarget::is_json_env_set_from(|k| {
