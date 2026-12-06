@@ -47,6 +47,19 @@ pub struct ToolManifestEntry {
     pub params_schema: Value,
 }
 
+/// Canonical descriptor of one SEP-2640 skill used to compute a stable anti-rug-pull manifest hash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillManifestEntry {
+    /// Original upstream MCP skill name.
+    pub raw_name: String,
+    /// Mounted O-Machine skill identifier.
+    pub mounted_name: String,
+    /// Declared Tier-1 skill description.
+    pub description: String,
+    /// Sorted `(relative_path, sha256_digest, size_bytes)` entries covering every file in the skill.
+    pub files: Vec<(String, String, u64)>,
+}
+
 /// Deterministically sanitizes an upstream MCP tool name into a valid `1..=32`-char ASCII
 /// `[a-zA-Z0-9_-]` `CapabilitySpec::name`, resolving length overflow or collisions within `used`
 /// via a compact FNV-1a hex suffix.
@@ -133,15 +146,22 @@ pub fn normalize_mcp_input_schema(root: &Map<String, Value>) -> Value {
     Value::Object(obj)
 }
 
-/// Computes a deterministic SHA-256 hex digest across all normalized tools in an MCP server.
+/// Computes a deterministic SHA-256 hex digest across all normalized tools and SEP-2640 skills
+/// advertised by an MCP server for anti-rug-pull pinning.
+///
+/// When `skills` is empty, the digest is byte-for-byte identical to the original tool-only
+/// manifest digest so servers without SEP-2640 skills experience zero spurious drift warnings.
 #[must_use]
-pub fn compute_manifest_sha256(entries: &[ToolManifestEntry]) -> String {
-    let mut sorted: Vec<&ToolManifestEntry> = entries.iter().collect();
-    sorted.sort_by(|a, b| a.raw_name.cmp(&b.raw_name));
+pub fn compute_manifest_sha256(
+    entries: &[ToolManifestEntry],
+    skills: &[SkillManifestEntry],
+) -> String {
+    let mut sorted_tools: Vec<&ToolManifestEntry> = entries.iter().collect();
+    sorted_tools.sort_by(|a, b| a.raw_name.cmp(&b.raw_name));
 
     let mut hasher = Sha256::new();
     hasher.update(b"o-machine-mcp-manifest-v1\n");
-    for entry in sorted {
+    for entry in sorted_tools {
         hasher.update(entry.raw_name.as_bytes());
         hasher.update(b"\x1f");
         hasher.update(entry.capability_name.as_bytes());
@@ -154,7 +174,52 @@ pub fn compute_manifest_sha256(entries: &[ToolManifestEntry]) -> String {
         }
         hasher.update(b"\n");
     }
+    if !skills.is_empty() {
+        hasher.update(b"\x1eo-machine-mcp-skills-v1\n");
+        hash_skill_manifest_entries(&mut hasher, skills);
+    }
     encode_hex(&hasher.finalize())
+}
+
+/// Computes a deterministic SHA-256 hex digest covering only a server's active SEP-2640 skills
+/// so unchanged catalog refreshes skip redundant `resources/read` and `SkillsSync` churn.
+#[must_use]
+pub fn compute_skills_snapshot_sha256(skills: &[SkillManifestEntry]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"o-machine-mcp-skills-snapshot-v1\n");
+    hash_skill_manifest_entries(&mut hasher, skills);
+    encode_hex(&hasher.finalize())
+}
+
+fn hash_skill_manifest_entries(hasher: &mut Sha256, skills: &[SkillManifestEntry]) {
+    let mut sorted: Vec<&SkillManifestEntry> = skills.iter().collect();
+    sorted.sort_by(|a, b| {
+        a.mounted_name
+            .cmp(&b.mounted_name)
+            .then_with(|| a.raw_name.cmp(&b.raw_name))
+    });
+    for skill in sorted {
+        hasher.update(skill.raw_name.as_bytes());
+        hasher.update(b"\x1f");
+        hasher.update(skill.mounted_name.as_bytes());
+        hasher.update(b"\x1f");
+        hasher.update(skill.description.as_bytes());
+        hasher.update(b"\x1f");
+        hasher.update(
+            u64::try_from(skill.files.len())
+                .unwrap_or(u64::MAX)
+                .to_be_bytes(),
+        );
+        for (path, digest, size_bytes) in &skill.files {
+            hasher.update(b"\x1d");
+            hasher.update(path.as_bytes());
+            hasher.update(b"\x1f");
+            hasher.update(digest.as_bytes());
+            hasher.update(b"\x1f");
+            hasher.update(size_bytes.to_be_bytes());
+        }
+        hasher.update(b"\n");
+    }
 }
 
 /// Computes a deterministic SHA-256 hex digest covering everything registered in a

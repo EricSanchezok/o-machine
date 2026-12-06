@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use om_ext_mcp::{McpError, McpHostPort, Result};
 use proto::capability::CapabilityGroup;
 use proto::event::BlobData;
+use proto::skill::RemoteSkillSpec;
 use proto::{BlobId, SourceId, Value};
 use sha2::{Digest as _, Sha256};
 
@@ -24,6 +25,7 @@ pub(crate) struct InMemoryMcpHostPort {
     secrets: RwLock<BTreeMap<String, String>>,
     blobs: RwLock<BTreeMap<BlobId, BlobData>>,
     groups: RwLock<Vec<CapabilityGroup>>,
+    skills: RwLock<Vec<RemoteSkillSpec>>,
 }
 
 impl fmt::Debug for InMemoryMcpHostPort {
@@ -58,6 +60,7 @@ impl InMemoryMcpHostPort {
             secrets: RwLock::new(BTreeMap::new()),
             blobs: RwLock::new(BTreeMap::new()),
             groups: RwLock::new(Vec::new()),
+            skills: RwLock::new(Vec::new()),
         }
     }
 
@@ -147,13 +150,21 @@ impl McpHostPort for InMemoryMcpHostPort {
             .is_some())
     }
 
+    async fn head_blob(&self, id: &BlobId) -> Result<bool> {
+        Ok(self
+            .blobs
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(id))
+    }
+
     async fn upload_blob(&self, blob: BlobData) -> Result<BlobId> {
         let digest = Sha256::digest(&blob.bytes);
-        let mut hex = String::with_capacity(32);
-        for b in digest.iter().take(16) {
+        let mut hex = String::with_capacity(64);
+        for b in digest {
             let _ = write!(&mut hex, "{b:02x}");
         }
-        let id = BlobId::new(format!("blob_{hex}"))
+        let id = BlobId::new(format!("sha256:{hex}"))
             .map_err(|err| McpError::Transport(err.to_string()))?;
         self.blobs
             .write()
@@ -167,6 +178,14 @@ impl McpHostPort for InMemoryMcpHostPort {
             .groups
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = groups;
+        Ok(())
+    }
+
+    async fn sync_skills(&self, skills: Vec<RemoteSkillSpec>) -> Result<()> {
+        *self
+            .skills
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = skills;
         Ok(())
     }
 }

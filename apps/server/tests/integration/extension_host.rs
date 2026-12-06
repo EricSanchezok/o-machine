@@ -357,6 +357,7 @@ async fn verify_ephemeral_token_scope_and_connection(
                 interrupt_policy: InterruptPolicy::default(),
             }],
         }],
+        skills: Vec::new(),
         hooks: Vec::new(),
         observe: None,
         control_namespaces: vec!["probe".to_owned()],

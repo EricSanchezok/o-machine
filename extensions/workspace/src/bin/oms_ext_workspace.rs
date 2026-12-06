@@ -262,6 +262,7 @@ async fn run_serve(args: ServeArgs, workdir_explicit_cli: bool) -> Result<()> {
         protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
         source: resolved.source.clone(),
         capability_groups: manager.capability_groups(),
+        skills: Vec::new(),
         hooks: Vec::new(),
         observe,
         control_namespaces,

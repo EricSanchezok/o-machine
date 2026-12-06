@@ -316,7 +316,9 @@ impl Gateway {
         let Some(token_id) = self.tokens.revoke_memory_token(token) else {
             return false;
         };
-        self.evict_sessions_for_token(&token_id);
+        for owner in self.evict_sessions_for_token_sync(&token_id) {
+            self.spawn_clear_remote_skill_pins(owner);
+        }
         true
     }
 
@@ -341,14 +343,16 @@ impl Gateway {
             .revoke_persisted_token(self.state.as_ref(), id)
             .await?;
         if revoked {
-            self.evict_sessions_for_token(id);
+            for owner in self.evict_sessions_for_token_sync(id) {
+                self.skills.clear_remote_skill_pins(&owner).await;
+            }
         }
         Ok(revoked)
     }
 
-    fn evict_sessions_for_token(&self, token_id: &str) {
+    fn evict_sessions_for_token_sync(&self, token_id: &str) -> Vec<String> {
         let data_evicted = self.disconnect_data_sessions_for_token(token_id);
-        let ext_evicted = self.disconnect_extension_sessions_for_token(token_id);
+        let (ext_evicted, pin_owners) = self.disconnect_extension_sessions_for_token(token_id);
         if data_evicted > 0 || ext_evicted > 0 {
             tracing::info!(
                 token_id,
@@ -357,6 +361,7 @@ impl Gateway {
                 "evicted active sessions for revoked bearer token"
             );
         }
+        pin_owners
     }
 
     /// Returns the total count of currently active bearer tokens (both persisted and in-memory).

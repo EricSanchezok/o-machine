@@ -251,10 +251,11 @@ impl ExtensionRuntimeSection {
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExtensionPermissionsSection {
-    /// Granted Extension Plane Upcall slots (`capability`, `hook`, `observe`, `control`).
+    /// Granted Extension Plane Upcall slots (`capability`, `skill`, `hook`, `observe`, `control`).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub upcalls: BTreeSet<UpcallKind>,
-    /// Granted host Syscall scopes (`storage`, `timeline_submit`, `timeline_read`, `prompt`, `inference`, `secrets`).
+    /// Granted host Syscall scopes (`storage`, `timeline_submit`, `timeline_read`, `bot_control`,
+    /// `prompt`, `inference`, `secrets`, `identity_sign`, `skills`).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub syscalls: BTreeSet<SyscallScope>,
     /// Explicit hook points allowed when `upcalls` contains `hook`.

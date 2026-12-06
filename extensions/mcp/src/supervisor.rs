@@ -18,6 +18,7 @@ use http::{HeaderName, HeaderValue};
 use process_wrap::tokio::{CommandWrap, KillOnDrop};
 use proto::SourceId;
 use proto::capability::{CapabilityGroup, CapabilitySpec, encode_remote_capability_name};
+use proto::skill::RemoteSkillSpec;
 use rmcp::model::Tool;
 use rmcp::service::{Peer, QuitReason, RoleClient, RunningServiceCancellationToken, serve_client};
 use rmcp::transport::TokioChildProcess;
@@ -35,14 +36,17 @@ use tracing::{info, warn};
 use crate::bridge::{McpClientHandler, McpLiveSlot, McpToolRuntime, ProgressHeartbeats};
 use crate::contract::{
     MAX_CLAIM_BYTES, MAX_INSTRUCTIONS_BYTES, MCP_STATE_PREFIX, McpError, McpPinPolicy,
-    McpPinStatus, McpServerDetail, McpServerSpec, McpServerState, McpServerSummary, McpToolSummary,
-    McpTransportSpec, Result,
+    McpPinStatus, McpServerDetail, McpServerSpec, McpServerState, McpServerSummary,
+    McpSkillMountStatus, McpSkillSummary, McpToolSummary, McpTransportSpec, Result,
 };
 use crate::host_port::McpHostPort;
 use crate::oauth::{build_auth_manager, restore_stored_oauth_credentials};
 use crate::schema::{
     ToolManifestEntry, compute_group_snapshot_sha256, compute_manifest_sha256,
-    normalize_mcp_input_schema, sanitize_mcp_tool_name,
+    compute_skills_snapshot_sha256, normalize_mcp_input_schema, sanitize_mcp_tool_name,
+};
+use crate::skills::{
+    VerifiedSkillBlobCache, materialize_server_skills, plan_server_skills, summaries_blocked_by_pin,
 };
 use crate::vault::{McpEnvSnapshot, McpSecretVault};
 
@@ -154,6 +158,104 @@ impl MountedGroupRegistry {
     }
 }
 
+/// Process-local registry aggregating every live MCP server's mounted SEP-2640 [`RemoteSkillSpec`]
+/// entries and synchronizing the merged list atomically over `WS /v1/extension` (`SkillsSync`).
+#[derive(Default)]
+pub(crate) struct MountedSkillRegistry {
+    by_server: RwLock<BTreeMap<String, Vec<RemoteSkillSpec>>>,
+    sync_lock: Mutex<()>,
+}
+
+impl MountedSkillRegistry {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) async fn upsert(
+        &self,
+        server_name: String,
+        skills: Vec<RemoteSkillSpec>,
+        host: &dyn McpHostPort,
+    ) -> Result<()> {
+        let _sync_guard = self.sync_lock.lock().await;
+        let merged = {
+            let mut map = self
+                .by_server
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if skills.is_empty() {
+                if map.remove(&server_name).is_none() {
+                    return Ok(());
+                }
+            } else {
+                map.insert(server_name, skills);
+            }
+            merge_server_skills(&map)
+        };
+        host.sync_skills(merged).await
+    }
+
+    pub(crate) async fn remove(&self, server_name: &str, host: &dyn McpHostPort) -> Result<()> {
+        let _sync_guard = self.sync_lock.lock().await;
+        let merged = {
+            let mut map = self
+                .by_server
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if map.remove(server_name).is_none() {
+                return Ok(());
+            }
+            merge_server_skills(&map)
+        };
+        host.sync_skills(merged).await
+    }
+
+    pub(crate) async fn clear_all(&self, host: &dyn McpHostPort) {
+        let _sync_guard = self.sync_lock.lock().await;
+        {
+            let mut map = self
+                .by_server
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if map.is_empty() {
+                return;
+            }
+            map.clear();
+        }
+        let _ = host.sync_skills(Vec::new()).await;
+    }
+
+    pub(crate) fn all_skills(&self) -> Vec<RemoteSkillSpec> {
+        let map = self
+            .by_server
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        merge_server_skills(&map)
+    }
+}
+
+fn merge_server_skills(by_server: &BTreeMap<String, Vec<RemoteSkillSpec>>) -> Vec<RemoteSkillSpec> {
+    let mut seen: HashMap<String, String> = HashMap::new();
+    let mut merged = Vec::new();
+    for (server_name, skills) in by_server {
+        for skill in skills {
+            if let Some(winner) = seen.get(&skill.name) {
+                warn!(
+                    server = %server_name,
+                    winner = %winner,
+                    skill = %skill.name,
+                    "skipping duplicate MCP skill name already mounted by another MCP server"
+                );
+                continue;
+            }
+            seen.insert(skill.name.clone(), server_name.clone());
+            merged.push(skill.clone());
+        }
+    }
+    merged.sort_by(|a, b| a.name.cmp(&b.name));
+    merged
+}
+
 /// Shared point-in-time operational snapshot updated by the supervisor and read lock-free by RPCs.
 pub(crate) struct ServerSnapshot {
     pub(crate) spec: McpServerSpec,
@@ -163,6 +265,7 @@ pub(crate) struct ServerSnapshot {
     pub(crate) current_manifest_sha256: Option<String>,
     pub(crate) server_info: Option<String>,
     pub(crate) tools: Vec<McpToolSummary>,
+    pub(crate) skills: Vec<McpSkillSummary>,
     pub(crate) last_error: Option<String>,
     pub(crate) cached_auth_challenge: Option<String>,
     pub(crate) stderr_tail: Arc<StdMutex<VecDeque<String>>>,
@@ -190,6 +293,7 @@ impl ServerSnapshot {
             current_manifest_sha256: None,
             server_info: None,
             tools: Vec::new(),
+            skills: Vec::new(),
             last_error: None,
             cached_auth_challenge: None,
             stderr_tail: Arc::new(StdMutex::new(VecDeque::with_capacity(MAX_STDERR_LINES))),
@@ -207,6 +311,15 @@ impl ServerSnapshot {
         } else {
             0
         };
+        let skills_count = if matches!(self.state, McpServerState::Ready | McpServerState::Degraded)
+        {
+            self.skills
+                .iter()
+                .filter(|s| s.status == McpSkillMountStatus::Mounted)
+                .count()
+        } else {
+            0
+        };
         McpServerSummary {
             name: self.spec.name.clone(),
             enabled: self.spec.enabled,
@@ -215,6 +328,7 @@ impl ServerSnapshot {
             exposure: self.spec.exposure,
             state: self.state,
             tools_count,
+            skills_count,
             pin_policy: self.spec.pin_policy,
             pin_status: self.pin_status,
             has_oauth_tokens,
@@ -239,6 +353,7 @@ impl ServerSnapshot {
             pinned_manifest_sha256: self.pinned_manifest_sha256.clone(),
             server_info: self.server_info.clone(),
             tools: self.tools.clone(),
+            skills: self.skills.clone(),
             stderr_tail: self
                 .stderr_tail
                 .lock()
@@ -271,6 +386,7 @@ pub(crate) enum SupervisorCommand {
     AuthRevoked {
         ack: oneshot::Sender<()>,
     },
+    ResyncSkills,
     Shutdown,
 }
 
@@ -284,6 +400,7 @@ pub(crate) struct ServerHandle {
 pub(crate) struct SupervisorDeps {
     pub(crate) host: Arc<dyn McpHostPort>,
     pub(crate) mounted: Arc<MountedGroupRegistry>,
+    pub(crate) mounted_skills: Arc<MountedSkillRegistry>,
     pub(crate) vault: Arc<McpSecretVault>,
     pub(crate) env: Arc<McpEnvSnapshot>,
     pub(crate) workspace_dir: PathBuf,
@@ -308,9 +425,11 @@ pub(crate) fn spawn_server_supervisor(
         progress: Arc::new(ProgressHeartbeats::new()),
         invalid_grant_tx: invalid_grant_tx.clone(),
         last_group_hash: None,
+        last_skills_hash: None,
+        verified_skill_blobs: VerifiedSkillBlobCache::default(),
         consecutive_failures: 0,
         active: None,
-        tools_changed_rx: None,
+        catalog_changed_rx: None,
         pending_stderr_task: None,
     };
 
@@ -340,9 +459,11 @@ struct ServerActor {
     progress: Arc<ProgressHeartbeats>,
     invalid_grant_tx: mpsc::UnboundedSender<String>,
     last_group_hash: Option<String>,
+    last_skills_hash: Option<String>,
+    verified_skill_blobs: VerifiedSkillBlobCache,
     consecutive_failures: u32,
     active: Option<ActiveSession>,
-    tools_changed_rx: Option<mpsc::UnboundedReceiver<()>>,
+    catalog_changed_rx: Option<mpsc::UnboundedReceiver<()>>,
     pending_stderr_task: Option<JoinHandle<()>>,
 }
 
@@ -413,12 +534,12 @@ impl ServerActor {
                 }
 
                 notif = async {
-                    if let Some(rx) = self.tools_changed_rx.as_mut() {
+                    if let Some(rx) = self.catalog_changed_rx.as_mut() {
                         rx.recv().await
                     } else {
                         std::future::pending().await
                     }
-                }, if self.tools_changed_rx.is_some() => {
+                }, if self.catalog_changed_rx.is_some() => {
                     if notif.is_some() {
                         debounce_deadline = Some(Instant::now() + TOOLS_CHANGED_DEBOUNCE);
                     }
@@ -428,7 +549,7 @@ impl ServerActor {
                     let now = Instant::now();
                     if let Some(dl) = debounce_deadline && now >= dl {
                         debounce_deadline = None;
-                        self.refresh_active_tools().await;
+                        self.refresh_active_catalog().await;
                     }
                     if let Some(rt) = retry_at && now >= rt {
                         retry_at = None;
@@ -528,6 +649,13 @@ impl ServerActor {
                 let _ = ack.send(());
                 false
             }
+            SupervisorCommand::ResyncSkills => {
+                if self.active.is_some() {
+                    self.last_skills_hash = None;
+                    self.refresh_active_catalog().await;
+                }
+                false
+            }
             SupervisorCommand::Shutdown => true,
         }
     }
@@ -546,7 +674,7 @@ impl ServerActor {
             .as_ref()
             .map_or(Duration::ZERO, |a| a.connected_at.elapsed());
         self.active = None;
-        self.tools_changed_rx = None;
+        self.catalog_changed_rx = None;
         self.live_slot.set(None);
         *debounce_deadline = None;
         if let Some(handle) = self.pending_stderr_task.take() {
@@ -561,11 +689,11 @@ impl ServerActor {
 
     async fn attempt_connect(&mut self) -> Option<Instant> {
         self.set_state(McpServerState::Connecting, None);
-        let (tools_changed_tx, tools_changed_rx) = mpsc::unbounded_channel();
+        let (catalog_changed_tx, catalog_changed_rx) = mpsc::unbounded_channel();
         let handler = McpClientHandler::new(
             self.name.clone(),
             Arc::clone(&self.progress),
-            tools_changed_tx,
+            catalog_changed_tx,
         );
 
         let connect_result = match &self.spec.transport {
@@ -576,7 +704,7 @@ impl ServerActor {
         let (peer, cancel_token, exit_task) = match connect_result {
             Ok(session) => session,
             Err(ConnectOutcome::NeedsAuth { challenge, message }) => {
-                self.unregister_group().await;
+                self.unregister_catalog().await;
                 {
                     let mut snap = self
                         .snapshot
@@ -596,7 +724,7 @@ impl ServerActor {
         };
 
         self.live_slot.set(Some(peer.clone()));
-        self.tools_changed_rx = Some(tools_changed_rx);
+        self.catalog_changed_rx = Some(catalog_changed_rx);
         self.active = Some(ActiveSession {
             peer,
             cancel_token,
@@ -604,8 +732,8 @@ impl ServerActor {
             connected_at: Instant::now(),
         });
 
-        if let Err(err) = self.sync_tools_from_active().await {
-            warn!(server = %self.name, error = %err, "initial tools/list failed after connect");
+        if let Err(err) = self.sync_catalog_from_active().await {
+            warn!(server = %self.name, error = %err, "initial catalog discovery failed after connect");
             self.disconnect_active(false).await;
             return Some(self.record_connect_failure(&err.to_string()).await);
         }
@@ -827,25 +955,44 @@ impl ServerActor {
         Ok((peer, cancel_token, exit_task))
     }
 
-    async fn refresh_active_tools(&mut self) {
-        if let Err(err) = self.sync_tools_from_active().await {
-            warn!(server = %self.name, error = %err, "tools/list refresh failed");
+    async fn refresh_active_catalog(&mut self) {
+        if let Err(err) = self.sync_catalog_from_active().await {
+            warn!(server = %self.name, error = %err, "MCP catalog refresh failed");
         }
     }
 
-    async fn sync_tools_from_active(&mut self) -> Result<()> {
+    async fn sync_catalog_from_active(&mut self) -> Result<()> {
         let Some(active) = self.active.as_ref() else {
             return Ok(());
         };
         let peer = active.peer.clone();
-        let raw_tools = peer
-            .list_all_tools()
-            .await
-            .map_err(|err| McpError::Transport(format!("tools/list failed: {err}")))?;
+        let supports_skills = peer
+            .peer_info()
+            .is_some_and(|info| info.capabilities.supports_skills());
+        let supports_tools = peer
+            .peer_info()
+            .is_none_or(|info| info.capabilities.tools.is_some() || !supports_skills);
+
+        let raw_tools = if supports_tools {
+            peer.list_all_tools()
+                .await
+                .map_err(|err| McpError::Transport(format!("tools/list failed: {err}")))?
+        } else {
+            Vec::new()
+        };
+        let raw_skills = if self.spec.mount_skills && supports_skills {
+            peer.list_all_skills()
+                .await
+                .map_err(|err| McpError::Transport(format!("skills/list failed: {err}")))?
+        } else {
+            Vec::new()
+        };
 
         let (server_info_label, server_desc, server_instructions) = extract_peer_metadata(&peer);
         let prepared = build_tool_bundle(self.deps.host.source_id(), &self.spec, &raw_tools);
-        let manifest_sha = compute_manifest_sha256(&prepared.manifest_entries);
+        let planned_skills = plan_server_skills(&self.spec, &raw_skills);
+        let manifest_sha =
+            compute_manifest_sha256(&prepared.manifest_entries, &planned_skills.manifest_entries);
         let pin_outcome = self.evaluate_manifest_pin(&manifest_sha).await;
 
         let effective_claim = Some(resolve_group_claim(
@@ -856,56 +1003,25 @@ impl ServerActor {
         let effective_instructions =
             resolve_group_instructions(&self.spec, server_instructions.as_deref());
 
-        let (state, pin_status, last_error) = match pin_outcome {
+        let (state, pin_status, last_error, next_skills_snapshot) = match pin_outcome {
             PinEvaluation::Mount(status, warn_msg) => {
-                let exposure_tag = format!("{:?}", self.spec.exposure);
-                let group_hash = compute_group_snapshot_sha256(
-                    &exposure_tag,
-                    effective_claim.as_deref(),
-                    effective_instructions.as_deref(),
+                self.mount_prepared_tools(
+                    &prepared,
+                    effective_claim,
+                    effective_instructions,
                     &manifest_sha,
-                );
-                if self.last_group_hash.as_deref() != Some(group_hash.as_str()) {
-                    let tools = build_tool_runtimes(
-                        &self.name,
-                        &prepared.specs,
-                        &self.live_slot,
-                        &self.progress,
-                        self.spec.request_timeout_secs.map(Duration::from_secs),
-                    );
-                    let entries: Vec<CapabilitySpec> =
-                        prepared.specs.iter().map(|(_, s)| s.clone()).collect();
-                    let group = CapabilityGroup {
-                        name: self.name.clone(),
-                        exposure: self.spec.exposure,
-                        claim: effective_claim,
-                        instructions: effective_instructions,
-                        entries,
-                    };
-                    self.deps
-                        .mounted
-                        .upsert(
-                            self.name.clone(),
-                            MountedMcpGroup { group, tools },
-                            self.deps.host.as_ref(),
-                        )
-                        .await?;
-                    self.last_group_hash = Some(group_hash);
-                    info!(
-                        server = %self.name,
-                        tools = prepared.summaries.len(),
-                        manifest = %&manifest_sha[..12.min(manifest_sha.len())],
-                        "mounted MCP capability group via ExtensionPlane"
-                    );
-                }
-                (McpServerState::Ready, status, warn_msg)
+                )
+                .await?;
+                let updated_skills = self.mount_planned_skills(&peer, planned_skills).await?;
+                (McpServerState::Ready, status, warn_msg, updated_skills)
             }
             PinEvaluation::Block(msg) => {
-                self.unregister_group().await;
+                self.unregister_catalog().await;
                 (
                     McpServerState::PinMismatch,
                     McpPinStatus::DriftBlocked,
                     Some(msg),
+                    Some(summaries_blocked_by_pin(&planned_skills)),
                 )
             }
         };
@@ -922,9 +1038,116 @@ impl ServerActor {
             snap.current_manifest_sha256 = Some(manifest_sha);
             snap.server_info = server_info_label;
             snap.tools = prepared.summaries;
+            if let Some(skills) = next_skills_snapshot {
+                snap.skills = skills;
+            }
             snap.last_error = last_error;
         }
         Ok(())
+    }
+
+    async fn mount_prepared_tools(
+        &mut self,
+        prepared: &PreparedToolBundle,
+        effective_claim: Option<String>,
+        effective_instructions: Option<String>,
+        manifest_sha: &str,
+    ) -> Result<()> {
+        let exposure_tag = format!("{:?}", self.spec.exposure);
+        let group_hash = compute_group_snapshot_sha256(
+            &exposure_tag,
+            effective_claim.as_deref(),
+            effective_instructions.as_deref(),
+            manifest_sha,
+        );
+        if self.last_group_hash.as_deref() == Some(group_hash.as_str()) {
+            return Ok(());
+        }
+        if prepared.specs.is_empty() {
+            self.deps
+                .mounted
+                .remove(&self.name, self.deps.host.as_ref())
+                .await?;
+        } else {
+            let tools = build_tool_runtimes(
+                &self.name,
+                &prepared.specs,
+                &self.live_slot,
+                &self.progress,
+                self.spec.request_timeout_secs.map(Duration::from_secs),
+            );
+            let entries: Vec<CapabilitySpec> =
+                prepared.specs.iter().map(|(_, s)| s.clone()).collect();
+            let group = CapabilityGroup {
+                name: self.name.clone(),
+                exposure: self.spec.exposure,
+                claim: effective_claim,
+                instructions: effective_instructions,
+                entries,
+            };
+            self.deps
+                .mounted
+                .upsert(
+                    self.name.clone(),
+                    MountedMcpGroup { group, tools },
+                    self.deps.host.as_ref(),
+                )
+                .await?;
+            info!(
+                server = %self.name,
+                tools = prepared.summaries.len(),
+                manifest = %&manifest_sha[..12.min(manifest_sha.len())],
+                "mounted MCP capability group via ExtensionPlane"
+            );
+        }
+        self.last_group_hash = Some(group_hash);
+        Ok(())
+    }
+
+    async fn mount_planned_skills(
+        &mut self,
+        peer: &Peer<RoleClient>,
+        planned_skills: crate::skills::PlannedSkillBundle,
+    ) -> Result<Option<Vec<McpSkillSummary>>> {
+        let skills_hash = compute_skills_snapshot_sha256(&planned_skills.manifest_entries);
+        if self.last_skills_hash.as_deref() == Some(skills_hash.as_str()) {
+            return Ok(None);
+        }
+        let summaries = if planned_skills.candidates.is_empty() {
+            self.deps
+                .mounted_skills
+                .remove(&self.name, self.deps.host.as_ref())
+                .await?;
+            planned_skills.skipped
+        } else {
+            let materialized = materialize_server_skills(
+                &self.name,
+                peer,
+                &self.deps.host,
+                &planned_skills,
+                &mut self.verified_skill_blobs,
+            )
+            .await;
+            let mounted_count = materialized.specs.len();
+            self.deps
+                .mounted_skills
+                .upsert(
+                    self.name.clone(),
+                    materialized.specs,
+                    self.deps.host.as_ref(),
+                )
+                .await?;
+            if mounted_count > 0 {
+                info!(
+                    server = %self.name,
+                    skills = mounted_count,
+                    "mounted MCP SEP-2640 skills via ExtensionPlane"
+                );
+            }
+            materialized.summaries
+        };
+        self.last_skills_hash = Some(skills_hash);
+        Ok(Some(summaries))
     }
 
     async fn evaluate_manifest_pin(&mut self, current_sha: &str) -> PinEvaluation {
@@ -979,8 +1202,9 @@ impl ServerActor {
         self.pinned_manifest_sha256 = Some(current);
         self.persist_record().await?;
         self.last_group_hash = None;
+        self.last_skills_hash = None;
         if self.active.is_some() {
-            self.sync_tools_from_active().await?;
+            self.sync_catalog_from_active().await?;
         } else {
             let mut snap = self
                 .snapshot
@@ -1013,9 +1237,9 @@ impl ServerActor {
                 server = %self.name,
                 failures = self.consecutive_failures,
                 error = %reason,
-                "MCP circuit breaker tripped; unregistering capability group"
+                "MCP circuit breaker tripped; unregistering capability group and skills"
             );
-            self.unregister_group().await;
+            self.unregister_catalog().await;
             self.set_state(McpServerState::CircuitOpen, Some(reason.to_owned()));
             Instant::now() + Duration::from_millis(MAX_BACKOFF_MS)
         } else {
@@ -1033,7 +1257,7 @@ impl ServerActor {
 
     async fn disconnect_active(&mut self, unregister: bool) {
         self.live_slot.set(None);
-        self.tools_changed_rx = None;
+        self.catalog_changed_rx = None;
         if let Some(active) = self.active.take() {
             active.cancel_token.cancel();
             let _ = tokio::time::timeout(SHUTDOWN_WAIT_TIMEOUT, active.exit_task).await;
@@ -1042,22 +1266,29 @@ impl ServerActor {
             handle.abort();
         }
         if unregister {
-            self.unregister_group().await;
+            self.unregister_catalog().await;
         }
     }
 
-    async fn unregister_group(&mut self) {
+    async fn unregister_catalog(&mut self) {
         let _ = self
             .deps
             .mounted
             .remove(&self.name, self.deps.host.as_ref())
             .await;
+        let _ = self
+            .deps
+            .mounted_skills
+            .remove(&self.name, self.deps.host.as_ref())
+            .await;
         self.last_group_hash = None;
-        self.snapshot
+        self.last_skills_hash = None;
+        let mut snap = self
+            .snapshot
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .tools
-            .clear();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        snap.tools.clear();
+        snap.skills.clear();
     }
 
     fn set_state(&self, state: McpServerState, last_error: Option<String>) {

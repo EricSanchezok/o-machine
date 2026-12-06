@@ -14,6 +14,6 @@ cli_command = "bin/om-mcp"
 pass_env = []
 
 [permissions]
-upcalls = ["capability", "control"]
+upcalls = ["capability", "skill", "control"]
 control_namespaces = ["mcp"]
 syscalls = ["storage", "secrets"]

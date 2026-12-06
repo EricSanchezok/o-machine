@@ -206,6 +206,40 @@ impl BlobStore for TestBlobStore {
         Ok(removed)
     }
 
+    async fn clear_pins_by_prefix(&self, owner_prefix: &str) -> kernel::Result<u64> {
+        let prefix = owner_prefix.trim();
+        if prefix.is_empty() {
+            return Err(KernelError::InvalidArgument(
+                "blob pin owner prefix must not be empty".to_owned(),
+            ));
+        }
+        let now_ms = self.clock.now_ms();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut removed = 0_u64;
+        let mut became_unpinned = Vec::new();
+        for (id, owners) in &mut state.pin_owners {
+            let before = owners.len();
+            owners.retain(|o| !o.starts_with(prefix));
+            let delta = before.saturating_sub(owners.len());
+            if delta > 0 {
+                removed = removed.saturating_add(u64::try_from(delta).unwrap_or(u64::MAX));
+                if owners.is_empty() {
+                    became_unpinned.push(id.clone());
+                }
+            }
+        }
+        for id in became_unpinned {
+            state.pin_owners.remove(&id);
+            if let Some(entry) = state.blobs.get_mut(&id) {
+                entry.last_touched_at = entry.last_touched_at.max(now_ms);
+            }
+        }
+        Ok(removed)
+    }
+
     async fn delete_unpinned(&self, id: &BlobId) -> kernel::Result<bool> {
         let mut state = self
             .state

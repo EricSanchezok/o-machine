@@ -7,7 +7,7 @@
 //! trees pinned per skill (`kernel:skill:<name>`) + lock-free `Arc<[SkillSummary]>` snapshots and
 //! `ObserveEvent::SkillsChanged` invalidation notices.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::sync::{Arc, RwLock};
 
@@ -15,9 +15,10 @@ use proto::event::BlobData;
 use proto::observe::ObserveEvent;
 use proto::policy::BotPolicy;
 use proto::skill::{
-    MAX_SKILL_DESCRIPTION_CHARS, MAX_SKILL_FILES, MAX_SKILL_TOTAL_BYTES, SKILL_DIGEST_PREFIX,
-    SKILL_ENTRY_FILE, SkillFile, SkillListResponse, SkillPutFile, SkillPutRequest, SkillRecord,
-    SkillSummary, is_valid_skill_file_path, is_valid_skill_name,
+    MAX_REMOTE_SKILLS_PER_EXTENSION, MAX_SKILL_DESCRIPTION_CHARS, MAX_SKILL_FILES,
+    MAX_SKILL_TOTAL_BYTES, RemoteSkillSpec, SKILL_DIGEST_PREFIX, SKILL_ENTRY_FILE, SkillFile,
+    SkillListResponse, SkillPutFile, SkillPutRequest, SkillRecord, SkillSummary,
+    is_valid_skill_file_path, is_valid_skill_name,
 };
 use proto::{BlobId, SourceId};
 use sha2::{Digest as _, Sha256};
@@ -25,7 +26,9 @@ use sha2::{Digest as _, Sha256};
 use crate::clock::Clock;
 use crate::error::{KernelError, Result};
 use crate::observe::ObserveBus;
-use crate::store::{BLOB_PIN_OWNER_SKILL_PREFIX, BlobStore, StateStore};
+use crate::store::{
+    BLOB_PIN_OWNER_REMOTE_SKILL_PREFIX, BLOB_PIN_OWNER_SKILL_PREFIX, BlobStore, StateStore,
+};
 
 const SKILL_STATE_PREFIX: &str = "kernel:skill:";
 const DOMAIN_SKILL_TREE: &[u8] = b"omachine.skill.tree.v1\0";
@@ -50,8 +53,27 @@ pub struct SkillFileContent {
     pub files: Vec<SkillFile>,
 }
 
+/// Validated remote skill prepared off-lock for atomic [`SkillRegistry::replace_remote_skills`].
+#[derive(Debug, Clone)]
+pub struct ResolvedRemoteSkill {
+    name: String,
+    description: String,
+    tree_sha256: String,
+    files: Vec<SkillFile>,
+}
+
+/// Summary returned by [`SkillRegistry::replace_remote_skills`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteSkillSyncOutcome {
+    /// Number of ephemeral remote skills mounted for this `(source_id, epoch)`.
+    pub mounted: usize,
+    /// Skill names skipped because they collided with an existing cloud or peer-extension skill.
+    pub skipped_conflicts: Vec<String>,
+}
+
 struct SkillCache {
     by_name: BTreeMap<String, SkillRecord>,
+    remote_epochs: HashMap<String, u64>,
     summaries: Arc<[SkillSummary]>,
     root_sha256: String,
 }
@@ -62,6 +84,7 @@ impl SkillCache {
         let root_sha256 = compute_skill_root_sha256(&by_name);
         Self {
             by_name,
+            remote_epochs: HashMap::new(),
             summaries: Arc::from([]),
             root_sha256,
         }
@@ -195,10 +218,39 @@ impl SkillRegistry {
             .cloned()
     }
 
-    /// Reloads all durable cloud skills from `StateStore["kernel:skill:*"]` into memory and
-    /// reconciles their `"kernel:skill:<name>"` `BlobStore` pins on startup recovery.
+    /// Reloads all durable cloud skills from `StateStore["kernel:skill:*"]` into memory,
+    /// clears any orphaned `"kernel:remote_skill:*"` pins leaked by a prior hard crash on cold
+    /// boot, and reconciles durable `"kernel:skill:<name>"` `BlobStore` pins on startup recovery.
     pub async fn reload_from_state(&self) -> Result<usize> {
         let _guard = self.write_lock.lock().await;
+        let has_live_remote = !self
+            .cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remote_epochs
+            .is_empty();
+        if !has_live_remote {
+            match self
+                .blobs
+                .clear_pins_by_prefix(BLOB_PIN_OWNER_REMOTE_SKILL_PREFIX)
+                .await
+            {
+                Ok(cleared) if cleared > 0 => {
+                    tracing::info!(
+                        cleared,
+                        "reclaimed stale remote skill blob pins from previous crash"
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed to reclaim stale remote skill blob pins during startup recovery"
+                    );
+                }
+            }
+        }
+
         let rows = self.state.scan_all(SKILL_STATE_PREFIX).await?;
         let mut loaded = Vec::with_capacity(rows.len());
 
@@ -423,7 +475,7 @@ impl SkillRegistry {
         })
     }
 
-    /// Checks whether `source_id` owns any skill (reserved helper for Layer 3 remote skill lifecycle).
+    /// Checks whether `source_id` owns any mounted remote skill.
     #[must_use]
     pub fn count_by_source(&self, source_id: &SourceId) -> usize {
         self.cache
@@ -433,6 +485,269 @@ impl SkillRegistry {
             .values()
             .filter(|rec| rec.source.as_ref() == Some(source_id))
             .count()
+    }
+
+    /// Validates a batch of [`RemoteSkillSpec`] entries off-lock (names, descriptions, duplicate
+    /// batch names, file manifests, `BlobStore::head` existence, and size bounds) prior to
+    /// [`Self::replace_remote_skills`].
+    pub async fn prepare_remote_skills(
+        &self,
+        specs: Vec<RemoteSkillSpec>,
+    ) -> Result<Vec<ResolvedRemoteSkill>> {
+        if specs.len() > MAX_REMOTE_SKILLS_PER_EXTENSION {
+            return Err(KernelError::InvalidArgument(format!(
+                "extension declared {} remote skills (maximum is {MAX_REMOTE_SKILLS_PER_EXTENSION})",
+                specs.len()
+            )));
+        }
+        let mut seen_names = BTreeSet::new();
+        let mut prepared = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let name = validate_skill_name(&spec.name)?;
+            if !seen_names.insert(name.clone()) {
+                return Err(KernelError::InvalidArgument(format!(
+                    "duplicate remote skill name '{name}' in skills_sync payload"
+                )));
+            }
+            let description = validate_skill_description(&spec.description)?;
+            if spec.files.is_empty() {
+                return Err(KernelError::InvalidArgument(format!(
+                    "remote skill '{name}' must provide a non-empty 'files' manifest"
+                )));
+            }
+            let files = self.resolve_multifile_tree(spec.files).await?;
+            let tree_sha256 = compute_skill_tree_sha256(&name, &description, &files);
+            prepared.push(ResolvedRemoteSkill {
+                name,
+                description,
+                tree_sha256,
+                files,
+            });
+        }
+        Ok(prepared)
+    }
+
+    /// Atomically replaces all ephemeral remote skills mounted by `(source_id, epoch)`.
+    ///
+    /// - Enforces cloud-authoritative and first-owner precedence: any remote skill colliding with
+    ///   a durable cloud skill (`source: None`) or another extension's active skill is skipped
+    ///   with a warning instead of tearing down the caller's session.
+    /// - Pins new blobs under `"kernel:remote_skill:<source_id>:<epoch>"` before publishing, and
+    ///   re-verifies `is_epoch_active()` after pinning to eliminate disconnect races.
+    /// - Emits [`ObserveEvent::SkillsChanged`] only when `root_sha256` actually changes.
+    pub async fn replace_remote_skills<F>(
+        &self,
+        source_id: &SourceId,
+        epoch: u64,
+        prepared: Vec<ResolvedRemoteSkill>,
+        is_epoch_active: F,
+    ) -> Result<RemoteSkillSyncOutcome>
+    where
+        F: Fn() -> bool,
+    {
+        let _guard = self.write_lock.lock().await;
+        if !is_epoch_active() {
+            return Ok(RemoteSkillSyncOutcome {
+                mounted: 0,
+                skipped_conflicts: Vec::new(),
+            });
+        }
+
+        let (old_blob_ids, accepted, skipped_conflicts) =
+            self.partition_remote_skills(source_id, epoch, prepared);
+        let owner = remote_skill_pin_owner(source_id, epoch);
+        let new_blob_ids: BTreeSet<BlobId> = accepted
+            .iter()
+            .flat_map(|item| item.files.iter().map(|f| f.blob_id.clone()))
+            .collect();
+
+        if !new_blob_ids.is_empty() {
+            let new_ids: Vec<BlobId> = new_blob_ids.iter().cloned().collect();
+            self.blobs.pin(&owner, &new_ids).await?;
+        }
+
+        if !is_epoch_active() {
+            if !new_blob_ids.is_empty() {
+                self.clear_remote_skill_pins(&owner).await;
+            }
+            return Ok(RemoteSkillSyncOutcome {
+                mounted: 0,
+                skipped_conflicts,
+            });
+        }
+
+        let mounted = accepted.len();
+        let changed_root = self.swap_remote_skills_cache(source_id, epoch, accepted);
+        self.reconcile_remote_skill_pins(source_id, epoch, &owner, &old_blob_ids, &new_blob_ids)
+            .await;
+
+        if let Some(root_sha256) = changed_root {
+            self.observe
+                .publish_fact_with(|| ObserveEvent::SkillsChanged {
+                    root_sha256: root_sha256.clone(),
+                });
+        }
+
+        Ok(RemoteSkillSyncOutcome {
+            mounted,
+            skipped_conflicts,
+        })
+    }
+
+    fn partition_remote_skills(
+        &self,
+        source_id: &SourceId,
+        epoch: u64,
+        prepared: Vec<ResolvedRemoteSkill>,
+    ) -> (BTreeSet<BlobId>, Vec<ResolvedRemoteSkill>, Vec<String>) {
+        let cache = self
+            .cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let old_blob_ids: BTreeSet<BlobId> = cache
+            .by_name
+            .iter()
+            .filter(|(name, rec)| {
+                rec.source.as_ref() == Some(source_id)
+                    && cache.remote_epochs.get(*name) == Some(&epoch)
+            })
+            .flat_map(|(_, rec)| rec.files.iter().map(|f| f.blob_id.clone()))
+            .collect();
+
+        let mut accepted = Vec::with_capacity(prepared.len());
+        let mut skipped = Vec::new();
+        for item in prepared {
+            if let Some(existing) = cache.by_name.get(&item.name)
+                && existing.source.as_ref() != Some(source_id)
+            {
+                tracing::warn!(
+                    source_id = %source_id,
+                    epoch,
+                    skill = %item.name,
+                    existing_owner = ?existing.source,
+                    "skipping remote skill due to name collision with existing skill"
+                );
+                skipped.push(item.name);
+                continue;
+            }
+            accepted.push(item);
+        }
+        (old_blob_ids, accepted, skipped)
+    }
+
+    fn swap_remote_skills_cache(
+        &self,
+        source_id: &SourceId,
+        epoch: u64,
+        accepted: Vec<ResolvedRemoteSkill>,
+    ) -> Option<String> {
+        let now_ms = self.clock.now_ms();
+        let mut cache = self
+            .cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev_root = cache.root_sha256.clone();
+
+        let existing_keys: Vec<String> = cache
+            .by_name
+            .iter()
+            .filter(|(_, rec)| rec.source.as_ref() == Some(source_id))
+            .map(|(name, _)| name.clone())
+            .collect();
+        for key in existing_keys {
+            cache.by_name.remove(&key);
+            cache.remote_epochs.remove(&key);
+        }
+
+        for item in accepted {
+            let record = SkillRecord {
+                name: item.name.clone(),
+                description: item.description,
+                source: Some(source_id.clone()),
+                tree_sha256: item.tree_sha256,
+                files: item.files,
+                updated_at: now_ms,
+            };
+            cache.remote_epochs.insert(item.name.clone(), epoch);
+            cache.by_name.insert(item.name, record);
+        }
+        cache.rebuild();
+        (cache.root_sha256 != prev_root).then(|| cache.root_sha256.clone())
+    }
+
+    async fn reconcile_remote_skill_pins(
+        &self,
+        source_id: &SourceId,
+        epoch: u64,
+        owner: &str,
+        old_blob_ids: &BTreeSet<BlobId>,
+        new_blob_ids: &BTreeSet<BlobId>,
+    ) {
+        if new_blob_ids.is_empty() {
+            if !old_blob_ids.is_empty() {
+                self.clear_remote_skill_pins(owner).await;
+            }
+            return;
+        }
+        let removed: Vec<BlobId> = old_blob_ids.difference(new_blob_ids).cloned().collect();
+        if !removed.is_empty()
+            && let Err(err) = self.blobs.unpin(owner, &removed).await
+        {
+            tracing::warn!(
+                source_id = %source_id,
+                epoch,
+                error = %err,
+                "failed to unpin superseded remote skill blobs"
+            );
+        }
+    }
+
+    /// Synchronously unmounts every remote skill belonging to `(source_id, epoch)` from the live
+    /// snapshot, emits [`ObserveEvent::SkillsChanged`] if anything was removed, and returns the
+    /// epoch's pin owner key for asynchronous `BlobStore` pin cleanup.
+    #[must_use]
+    pub fn unregister_remote_epoch_sync(&self, source_id: &SourceId, epoch: u64) -> Option<String> {
+        let changed_root = {
+            let mut cache = self
+                .cache
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let stale_keys: Vec<String> = cache
+                .by_name
+                .iter()
+                .filter(|(name, rec)| {
+                    rec.source.as_ref() == Some(source_id)
+                        && cache.remote_epochs.get(*name) == Some(&epoch)
+                })
+                .map(|(name, _)| name.clone())
+                .collect();
+            if stale_keys.is_empty() {
+                return None;
+            }
+            for key in stale_keys {
+                cache.by_name.remove(&key);
+                cache.remote_epochs.remove(&key);
+            }
+            cache.rebuild();
+            cache.root_sha256.clone()
+        };
+
+        self.observe
+            .publish_fact_with(|| ObserveEvent::SkillsChanged {
+                root_sha256: changed_root.clone(),
+            });
+        Some(remote_skill_pin_owner(source_id, epoch))
+    }
+
+    /// Asynchronously releases all `BlobStore` pins held under a remote skill epoch `owner`.
+    pub async fn clear_remote_skill_pins(&self, owner: &str) {
+        if let Err(err) = self.blobs.clear_pins(owner).await {
+            tracing::warn!(
+                owner,
+                error = %err,
+                "failed to clear remote skill blob pins after disconnect"
+            );
+        }
     }
 
     async fn resolve_put_files(
@@ -561,6 +876,10 @@ fn skill_state_key(name: &str) -> String {
 
 fn skill_pin_owner(name: &str) -> String {
     format!("{BLOB_PIN_OWNER_SKILL_PREFIX}{name}")
+}
+
+fn remote_skill_pin_owner(source_id: &SourceId, epoch: u64) -> String {
+    format!("{BLOB_PIN_OWNER_REMOTE_SKILL_PREFIX}{source_id}:{epoch}")
 }
 
 /// Computes the deterministic `"sha256:<64-hex>"` tree digest over a skill's metadata and sorted files.

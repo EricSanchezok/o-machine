@@ -237,5 +237,59 @@ async fn verify_owner_scoped_pins_and_grace_unpin(
         store.head(&shared).await,
         Err(KernelError::BlobNotFound(_))
     ));
+    verify_prefix_pin_cleanup(store, clock).await
+}
+
+async fn verify_prefix_pin_cleanup(
+    store: &Arc<dyn BlobStore>,
+    clock: &Arc<ManualClock>,
+) -> TestResult {
+    // Prefix pin cleanup (`clear_pins_by_prefix`) reclaims remote-skill epoch pins while preserving
+    // durable cloud pins and refreshing grace timestamps on blobs dropping to zero pins.
+    assert!(matches!(
+        store.clear_pins_by_prefix("  ").await,
+        Err(KernelError::InvalidArgument(_))
+    ));
+    let durable_blob = store
+        .put(BlobData::new(
+            "text/plain",
+            None,
+            b"durable-shared".as_slice(),
+        ))
+        .await?;
+    let remote_only = store
+        .put(BlobData::new("text/plain", None, b"remote-only".as_slice()))
+        .await?;
+    store
+        .pin("kernel:skill:keep", std::slice::from_ref(&durable_blob))
+        .await?;
+    store
+        .pin(
+            "kernel:remote_skill:ext:mcp:1",
+            &[durable_blob.clone(), remote_only.clone()],
+        )
+        .await?;
+    store
+        .pin(
+            "kernel:remote_skill:ext:mcp:2",
+            std::slice::from_ref(&remote_only),
+        )
+        .await?;
+
+    clock.advance_ms(8_000);
+    let prefix_unpin_ts = clock.now_ms();
+    let cleared = store.clear_pins_by_prefix("kernel:remote_skill:").await?;
+    assert_eq!(cleared, 3);
+    assert!(store.head(&durable_blob).await?.pinned);
+    assert!(!store.head(&remote_only).await?.pinned);
+
+    let _ = store.sweep_expired(prefix_unpin_ts).await?;
+    assert!(store.head(&remote_only).await.is_ok());
+    let _ = store.sweep_expired(prefix_unpin_ts + 1).await?;
+    assert!(matches!(
+        store.head(&remote_only).await,
+        Err(KernelError::BlobNotFound(_))
+    ));
+    assert!(store.head(&durable_blob).await?.pinned);
     Ok(())
 }

@@ -353,6 +353,10 @@ pub const BLOB_PIN_OWNER_EVENTS: &str = "kernel:events";
 /// Canonical pin owner prefix for durable cloud `Skill` files (`"kernel:skill:<name>"`).
 pub const BLOB_PIN_OWNER_SKILL_PREFIX: &str = "kernel:skill:";
 
+/// Canonical pin owner prefix for ephemeral extension-mounted remote `Skill` files
+/// (`"kernel:remote_skill:<source_id>:<epoch>"`), cleared on disconnect and startup recovery.
+pub const BLOB_PIN_OWNER_REMOTE_SKILL_PREFIX: &str = "kernel:remote_skill:";
+
 /// Content-addressed multimodal asset and offloaded tool-output store boundary.
 // Source: containerd Content Store GC & Lease Grace Periods — https://github.com/containerd/containerd/blob/main/docs/garbage-collection.md
 // Derived: owner-scoped pins (`blob_pins(blob_id, owner)`) + refreshing ephemeral touch timestamps
@@ -393,6 +397,13 @@ pub trait BlobStore: Send + Sync {
     /// Blobs whose remaining pin count drops to zero return to ephemeral TTL retention with a
     /// refreshed `last_touched_at` grace timestamp.
     async fn clear_pins(&self, owner: &str) -> Result<u64>;
+
+    /// Releases every pin whose owner begins with `owner_prefix`, returning the number of pin
+    /// associations removed.
+    ///
+    /// Blobs whose remaining pin count drops to zero return to ephemeral TTL retention with a
+    /// refreshed `last_touched_at` grace timestamp.
+    async fn clear_pins_by_prefix(&self, owner_prefix: &str) -> Result<u64>;
 
     /// Atomically removes a single blob if and only if it holds zero active pins (`pinned == 0`).
     ///

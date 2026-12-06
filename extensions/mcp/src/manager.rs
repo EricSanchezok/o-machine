@@ -29,8 +29,8 @@ use crate::contract::{
 use crate::host_port::McpHostPort;
 use crate::oauth::PendingAuthRegistry;
 use crate::supervisor::{
-    MountedGroupRegistry, ServerHandle, StoredServerRecord, SupervisorCommand, SupervisorDeps,
-    spawn_server_supervisor,
+    MountedGroupRegistry, MountedSkillRegistry, ServerHandle, StoredServerRecord,
+    SupervisorCommand, SupervisorDeps, spawn_server_supervisor,
 };
 use crate::vault::{McpEnvSnapshot, McpSecretVault};
 
@@ -51,6 +51,7 @@ pub struct McpManagerConfig {
 pub struct McpManager {
     host: Arc<dyn McpHostPort>,
     mounted: Arc<MountedGroupRegistry>,
+    mounted_skills: Arc<MountedSkillRegistry>,
     vault: Arc<McpSecretVault>,
     env: Arc<McpEnvSnapshot>,
     workspace_dir: PathBuf,
@@ -82,6 +83,7 @@ impl McpManager {
         Self {
             host,
             mounted: Arc::new(MountedGroupRegistry::new()),
+            mounted_skills: Arc::new(MountedSkillRegistry::new()),
             vault,
             env: Arc::new(config.env),
             workspace_dir: config.workspace_dir,
@@ -95,6 +97,7 @@ impl McpManager {
         SupervisorDeps {
             host: Arc::clone(&self.host),
             mounted: Arc::clone(&self.mounted),
+            mounted_skills: Arc::clone(&self.mounted_skills),
             vault: Arc::clone(&self.vault),
             env: Arc::clone(&self.env),
             workspace_dir: self.workspace_dir.clone(),
@@ -149,6 +152,7 @@ impl McpManager {
             let _ = tokio::time::timeout(SHUTDOWN_JOIN_TIMEOUT, handle.task).await;
         }
         self.mounted.clear_all(self.host.as_ref()).await;
+        self.mounted_skills.clear_all(self.host.as_ref()).await;
     }
 
     /// Lists live operational summaries for all configured MCP servers sorted by name.
@@ -457,6 +461,25 @@ impl ExtensionHandler for McpManager {
             && let Err(err) = self.host.sync_capability_groups(groups).await
         {
             warn!(epoch, reconnected, error = %err, "failed to re-sync MCP capability groups after registration");
+        }
+        if reconnected {
+            let senders: Vec<tokio::sync::mpsc::UnboundedSender<SupervisorCommand>> = self
+                .servers
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .values()
+                .map(|handle| handle.cmd_tx.clone())
+                .collect();
+            for tx in senders {
+                let _ = tx.send(SupervisorCommand::ResyncSkills);
+            }
+        } else {
+            let skills = self.mounted_skills.all_skills();
+            if !skills.is_empty()
+                && let Err(err) = self.host.sync_skills(skills).await
+            {
+                warn!(epoch, reconnected, error = %err, "failed to sync MCP skills after registration");
+            }
         }
     }
 

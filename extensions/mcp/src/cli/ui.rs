@@ -9,7 +9,7 @@ use proto::capability::CapabilityExposure;
 
 use crate::contract::{
     McpError, McpPinPolicy, McpPinStatus, McpServerDetail, McpServerState, McpServerSummary,
-    McpTransportSpec, Result,
+    McpSkillMountStatus, McpTransportSpec, Result,
 };
 use crate::env::detect_color_mode;
 
@@ -77,6 +77,7 @@ pub fn print_mcp_servers_table(servers: &[McpServerSummary]) {
                 format_mcp_state(s.state).to_owned(),
                 format_exposure(s.exposure).to_owned(),
                 s.tools_count.to_string(),
+                s.skills_count.to_string(),
                 format!(
                     "{} ({})",
                     format_mcp_pin_status(s.pin_status),
@@ -95,10 +96,10 @@ pub fn print_mcp_servers_table(servers: &[McpServerSummary]) {
         "{}",
         render_table(
             &[
-                "Name", "Type", "State", "Tier", "Tools", "Pin", "OAuth", "Target"
+                "Name", "Type", "State", "Tier", "Tools", "Skills", "Pin", "OAuth", "Target"
             ],
             &rows,
-            &[0, 1, 2, 3, 4, 6],
+            &[0, 1, 2, 3, 4, 5, 7],
             mode,
         )
     );
@@ -148,6 +149,47 @@ pub fn print_mcp_server_detail(detail: &McpServerDetail) {
         );
     }
 
+    if !detail.skills.is_empty() {
+        let skill_rows: Vec<Vec<String>> = detail
+            .skills
+            .iter()
+            .map(|sk| {
+                let status_label = match sk.status {
+                    McpSkillMountStatus::Mounted => "mounted".to_owned(),
+                    McpSkillMountStatus::BlockedByPin => "blocked_by_pin".to_owned(),
+                    McpSkillMountStatus::Skipped => sk.skip_reason.as_deref().map_or_else(
+                        || "skipped".to_owned(),
+                        |reason| format!("skipped: {}", truncate_single_line(reason, 40)),
+                    ),
+                };
+                vec![
+                    sk.mounted_name.clone(),
+                    sk.file_count.to_string(),
+                    status_label,
+                    truncate_single_line(&sk.description, 52),
+                ]
+            })
+            .collect();
+        let skills_heading = match s.state {
+            McpServerState::PinMismatch => "Discovered Skills (Blocked by Pin)",
+            McpServerState::Degraded => "Retained Skills (Reconnecting)",
+            _ => "MCP Skills",
+        };
+        println!(
+            "\n{}",
+            render_header(&format!("{skills_heading} ({})", detail.skills.len()), mode)
+        );
+        println!(
+            "{}",
+            render_table(
+                &["Skill", "Files", "Status", "Description"],
+                &skill_rows,
+                &[0, 1, 2],
+                mode,
+            )
+        );
+    }
+
     if !detail.stderr_tail.is_empty() {
         println!("\n{}", render_header("Recent stderr", mode));
         for line in &detail.stderr_tail {
@@ -162,6 +204,7 @@ fn build_mcp_detail_rows(detail: &McpServerDetail) -> Vec<(&'static str, String)
         ("Name", s.name.clone()),
         ("State", format_mcp_state(s.state).to_owned()),
         ("Enabled", s.enabled.to_string()),
+        ("Mount Skills", detail.spec.mount_skills.to_string()),
         ("Transport", format!("{} ({})", s.transport_kind, s.target)),
         ("Exposure", format_exposure(s.exposure).to_owned()),
         (

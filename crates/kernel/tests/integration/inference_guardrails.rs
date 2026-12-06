@@ -429,10 +429,12 @@ async fn inference_generate_propagates_request_token_and_session_cancellation_an
     // 3. Extension session disconnect cancels in-flight call immediately.
     oracle.saw_cancel.store(false, Ordering::SeqCst);
     gw.set_memory_token("tok-2", ext_infer_policy("worker", &[])?)?;
-    let (session, _rx, _obs) = gw.connect_extension(
-        "tok-2",
-        ExtensionRegistration::new(Source::new(SourceId::new("ext:worker")?, "extension")),
-    )?;
+    let (session, _rx, _obs) = gw
+        .connect_extension(
+            "tok-2",
+            ExtensionRegistration::new(Source::new(SourceId::new("ext:worker")?, "extension")),
+        )
+        .await?;
     let gw_bg3 = Arc::clone(gw);
     let entered_fut3 = oracle.entered.notified();
     let task3 = tokio::spawn(async move {

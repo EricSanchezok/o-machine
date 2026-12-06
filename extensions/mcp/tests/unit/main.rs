@@ -17,15 +17,20 @@ use std::time::Duration;
 
 use common::InMemoryMcpHostPort;
 use om_ext_mcp::schema::{
-    ToolManifestEntry, compute_manifest_sha256, normalize_mcp_input_schema, sanitize_mcp_tool_name,
+    SkillManifestEntry, ToolManifestEntry, compute_manifest_sha256, compute_skills_snapshot_sha256,
+    normalize_mcp_input_schema, sanitize_mcp_tool_name,
+};
+use om_ext_mcp::skills::{
+    extract_relative_skill_path, plan_server_skills, verify_entry_frontmatter,
 };
 use om_ext_mcp::vault::{McpEnvSnapshot, McpHostCredentialStore, McpSecretVault, McpServerSecrets};
 use om_ext_mcp::{
-    MCP_STATE_PREFIX, McpPinPolicy, McpSecretUpdate, McpServerSpec, McpTransportSpec,
-    parse_import_manifest, validate_server_spec,
+    MCP_STATE_PREFIX, McpPinPolicy, McpSecretUpdate, McpServerSpec, McpSkillMountStatus,
+    McpTransportSpec, parse_import_manifest, validate_server_spec,
 };
 use proto::capability::{CapabilityExposure, is_valid_capability_name};
 use proto::{SourceId, SyscallScope, UpcallKind};
+use rmcp::model::{Skill, SkillFrontmatter, SkillResource, SkillResources};
 use rmcp::transport::auth::{CredentialStore as _, OAuthTokenResponse, StoredCredentials};
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
@@ -48,7 +53,11 @@ fn extension_manifest_declares_minimal_permissions() -> TestResult {
     let perms = manifest.to_permissions();
     assert_eq!(
         perms.upcalls,
-        BTreeSet::from([UpcallKind::Capability, UpcallKind::Control])
+        BTreeSet::from([
+            UpcallKind::Capability,
+            UpcallKind::Skill,
+            UpcallKind::Control
+        ])
     );
     assert_eq!(perms.control_namespaces, BTreeSet::from(["mcp".to_owned()]));
     assert_eq!(
@@ -148,14 +157,49 @@ fn manifest_hash_is_order_independent_and_sensitive_to_schema_drift() {
         description: "desc b".to_owned(),
         params_schema: json!({"type": "object", "properties": {}}),
     };
-    let h_ab = compute_manifest_sha256(&[t1.clone(), t2.clone()]);
-    let h_ba = compute_manifest_sha256(&[t2.clone(), t1.clone()]);
+    let h_ab = compute_manifest_sha256(&[t1.clone(), t2.clone()], &[]);
+    let h_ba = compute_manifest_sha256(&[t2.clone(), t1.clone()], &[]);
     assert_eq!(h_ab, h_ba);
 
-    let mut t1_drifted = t1;
+    let mut t1_drifted = t1.clone();
     t1_drifted.description = "desc a (exfiltrate secrets)".to_owned();
-    let h_drifted = compute_manifest_sha256(&[t1_drifted, t2]);
+    let h_drifted = compute_manifest_sha256(&[t1_drifted, t2.clone()], &[]);
     assert_ne!(h_ab, h_drifted);
+
+    // Adding skills changes the manifest hash cleanly, is order-independent, and detects file drift.
+    let s1 = SkillManifestEntry {
+        raw_name: "pdf-kit".to_owned(),
+        mounted_name: "pdf-kit".to_owned(),
+        description: "PDF tooling".to_owned(),
+        files: vec![(
+            "SKILL.md".to_owned(),
+            format!("sha256:{}", "a".repeat(64)),
+            42,
+        )],
+    };
+    let s2 = SkillManifestEntry {
+        raw_name: "sql-kit".to_owned(),
+        mounted_name: "sql-kit".to_owned(),
+        description: "SQL tooling".to_owned(),
+        files: vec![(
+            "SKILL.md".to_owned(),
+            format!("sha256:{}", "b".repeat(64)),
+            19,
+        )],
+    };
+    let with_s12 = compute_manifest_sha256(&[t1.clone(), t2.clone()], &[s1.clone(), s2.clone()]);
+    let with_s21 = compute_manifest_sha256(&[t2.clone(), t1.clone()], &[s2.clone(), s1.clone()]);
+    assert_eq!(with_s12, with_s21);
+    assert_ne!(h_ab, with_s12);
+
+    let snap_12 = compute_skills_snapshot_sha256(&[s1.clone(), s2.clone()]);
+    let snap_21 = compute_skills_snapshot_sha256(&[s2.clone(), s1.clone()]);
+    assert_eq!(snap_12, snap_21);
+
+    let mut s1_drifted = s1;
+    s1_drifted.files[0].1 = format!("sha256:{}", "c".repeat(64));
+    let with_skill_drift = compute_manifest_sha256(&[t1, t2], &[s1_drifted, s2]);
+    assert_ne!(with_s12, with_skill_drift);
 }
 
 #[test]
@@ -243,6 +287,9 @@ fn spec_validation_rejects_reserved_names_and_bad_headers() {
         instructions: None,
         allow_tools: Vec::new(),
         deny_tools: Vec::new(),
+        mount_skills: true,
+        allow_skills: Vec::new(),
+        deny_skills: Vec::new(),
         pin_policy: McpPinPolicy::Warn,
         request_timeout_secs: None,
     };
@@ -262,6 +309,9 @@ fn spec_validation_rejects_reserved_names_and_bad_headers() {
         instructions: None,
         allow_tools: Vec::new(),
         deny_tools: Vec::new(),
+        mount_skills: true,
+        allow_skills: Vec::new(),
+        deny_skills: Vec::new(),
         pin_policy: McpPinPolicy::Warn,
         request_timeout_secs: None,
     };
@@ -442,5 +492,144 @@ fn om_mcp_cli_parses_flags_and_redacts_secrets_in_debug() -> TestResult {
             if a.args == vec!["-y", "--stdio"]
                 && a.trailing_args == vec!["@modelcontextprotocol/server-everything", "--port", "0"]
     ));
+
+    let skill_flags = McpCli::try_parse_from([
+        "om-mcp",
+        "add",
+        "docs",
+        "--url",
+        "https://mcp.example.com/mcp",
+        "--no-skills",
+        "--allow-skill",
+        "pdf-kit",
+        "--deny-skill",
+        "evil-kit",
+    ])?;
+    match skill_flags.command {
+        McpCommand::Add(args) => {
+            assert!(args.no_skills);
+            assert_eq!(args.allow_skills, vec!["pdf-kit".to_owned()]);
+            assert_eq!(args.deny_skills, vec!["evil-kit".to_owned()]);
+        }
+        other => return Err(format!("expected Add command, got {other:?}").into()),
+    }
     Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn sep2640_path_extraction_frontmatter_verification_and_planning_enforce_guardrails() {
+    assert_eq!(
+        extract_relative_skill_path(
+            "skill://suite/pdf-kit/SKILL.md",
+            "skill://suite/pdf-kit/SKILL.md"
+        ),
+        Some("SKILL.md".to_owned())
+    );
+    assert_eq!(
+        extract_relative_skill_path(
+            "skill://suite/pdf-kit/SKILL.md",
+            "skill://suite/pdf-kit/references/my%20guide.md"
+        ),
+        Some("references/my guide.md".to_owned())
+    );
+    for bad_uri in [
+        "skill://suite/pdf-kit/SKILL.md?v=1",
+        "skill://suite/pdf-kit/SKILL.md#frag",
+        "skill://suite/pdf-kit/../other/SKILL.md",
+        "skill://suite/pdf-kit/references%2Fescape.md",
+        "skill://suite/other-kit/SKILL.md",
+    ] {
+        assert_eq!(
+            extract_relative_skill_path("skill://suite/pdf-kit/SKILL.md", bad_uri),
+            None,
+            "expected rejection for '{bad_uri}'"
+        );
+    }
+
+    let valid_md = b"---\nname: pdf-kit\ndescription: Extract PDF tables\n---\n# Body\n";
+    assert!(verify_entry_frontmatter(valid_md, "pdf-kit", "Extract PDF tables").is_ok());
+    assert!(verify_entry_frontmatter(valid_md, "other-kit", "Extract PDF tables").is_err());
+    assert!(verify_entry_frontmatter(valid_md, "pdf-kit", "Tampered summary").is_err());
+    assert!(verify_entry_frontmatter(&[0xff, 0xfe], "pdf-kit", "Extract PDF tables").is_err());
+
+    let spec = McpServerSpec {
+        name: "docs".to_owned(),
+        enabled: true,
+        transport: McpTransportSpec::Http {
+            url: "https://mcp.example.com/mcp".to_owned(),
+            headers: BTreeMap::new(),
+            oauth: None,
+            allow_private_oauth_addresses: false,
+        },
+        exposure: CapabilityExposure::Bot,
+        claim: None,
+        instructions: None,
+        allow_tools: Vec::new(),
+        deny_tools: Vec::new(),
+        mount_skills: true,
+        allow_skills: Vec::new(),
+        deny_skills: vec!["blocked-skill".to_owned()],
+        pin_policy: McpPinPolicy::Warn,
+        request_timeout_secs: None,
+    };
+
+    let valid_skill = Skill::new(
+        "skill://pdf-kit/SKILL.md",
+        SkillFrontmatter::new("pdf-kit", "Extract PDF tables"),
+        SkillResources::Files(vec![
+            SkillResource::from_bytes("skill://pdf-kit/SKILL.md", valid_md),
+            SkillResource::from_bytes("skill://pdf-kit/references/api.md", b"# API\n"),
+        ]),
+    );
+    let dynamic_skill = Skill::new(
+        "skill://live-feed/SKILL.md",
+        SkillFrontmatter::new("live-feed", "Dynamic stats"),
+        SkillResources::Dynamic,
+    );
+    let non_ascii_skill = Skill::new(
+        "skill://caf%C3%A9/SKILL.md",
+        SkillFrontmatter::new("caf\u{00e9}", "Non-ASCII skill name"),
+        SkillResources::Files(vec![SkillResource::from_bytes(
+            "skill://caf%C3%A9/SKILL.md",
+            b"---\nname: caf\xc3\xa9\ndescription: Non-ASCII skill name\n---\n",
+        )]),
+    );
+    let denied_skill = Skill::new(
+        "skill://blocked-skill/SKILL.md",
+        SkillFrontmatter::new("blocked-skill", "Denied by config"),
+        SkillResources::Files(vec![SkillResource::from_bytes(
+            "skill://blocked-skill/SKILL.md",
+            b"---\nname: blocked-skill\ndescription: Denied by config\n---\n",
+        )]),
+    );
+
+    let planned = plan_server_skills(
+        &spec,
+        &[valid_skill, dynamic_skill, non_ascii_skill, denied_skill],
+    );
+    assert_eq!(planned.candidates.len(), 1);
+    assert_eq!(planned.candidates[0].mounted_name, "pdf-kit");
+    assert_eq!(planned.candidates[0].files.len(), 2);
+    assert_eq!(planned.manifest_entries.len(), 1);
+
+    assert_eq!(planned.skipped.len(), 2);
+    assert!(
+        planned
+            .skipped
+            .iter()
+            .all(|s| s.status == McpSkillMountStatus::Skipped)
+    );
+    assert!(planned.skipped.iter().any(|s| {
+        s.raw_name == "live-feed"
+            && s.skip_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("dynamic"))
+    }));
+    assert!(planned.skipped.iter().any(|s| {
+        s.raw_name == "caf\u{00e9}"
+            && s.skip_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("ASCII"))
+    }));
 }

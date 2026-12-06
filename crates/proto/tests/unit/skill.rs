@@ -9,12 +9,14 @@ use proto::permissions::{
     RESERVED_CLI_COMMANDS, RESERVED_CONTROL_NAMESPACES, is_valid_control_namespace,
 };
 use proto::skill::{
-    IGNORED_SKILL_ENTRIES, MAX_SKILL_DESCRIPTION_CHARS, MAX_SKILL_FILES, MAX_SKILL_TOTAL_BYTES,
-    ResolvedSkillMetadata, SKILL_ENTRY_FILE, SkillFile, SkillFrontmatter, SkillListResponse,
-    SkillPutFile, SkillPutRequest, SkillRecord, infer_skill_name_from_path, is_valid_sha256_digest,
+    IGNORED_SKILL_ENTRIES, MAX_REMOTE_SKILLS_PER_EXTENSION, MAX_SKILL_DESCRIPTION_CHARS,
+    MAX_SKILL_FILES, MAX_SKILL_TOTAL_BYTES, RemoteSkillSpec, ResolvedSkillMetadata,
+    SKILL_ENTRY_FILE, SkillFile, SkillFrontmatter, SkillListResponse, SkillPutFile,
+    SkillPutRequest, SkillRecord, infer_skill_name_from_path, is_valid_sha256_digest,
     is_valid_skill_file_path, is_valid_skill_name, parse_skill_frontmatter, resolve_skill_metadata,
 };
-use proto::{BlobId, BotId, ExtensionId, SourceId};
+use proto::wire::{ExtensionClientFrame, ExtensionRegistration};
+use proto::{BlobId, BotId, ExtensionId, SourceId, UpcallKind};
 use serde_json::json;
 
 use crate::TestResult;
@@ -334,4 +336,48 @@ fn resolve_skill_metadata_and_path_inference_enforce_canonical_precedence() {
     .unwrap_or_default();
     assert!(err.contains("[a-z0-9-]"));
     assert!(!err.contains("[a-z0-9._-]"));
+}
+
+#[test]
+fn upcall_kind_skill_and_remote_skill_wire_frames_round_trip() -> TestResult {
+    assert_eq!(UpcallKind::ALL.len(), 5);
+    assert_eq!(UpcallKind::Skill.as_str(), "skill");
+    assert_eq!(serde_json::to_string(&UpcallKind::Skill)?, "\"skill\"");
+    assert_eq!(MAX_REMOTE_SKILLS_PER_EXTENSION, 256);
+
+    let spec = RemoteSkillSpec {
+        name: "pdf-processing".to_owned(),
+        description: "Extract and assemble PDFs".to_owned(),
+        files: vec![SkillPutFile {
+            path: SKILL_ENTRY_FILE.to_owned(),
+            blob_id: BlobId::new(sample_digest('a'))?,
+            executable: false,
+        }],
+    };
+    let spec_rt: RemoteSkillSpec = serde_json::from_str(&serde_json::to_string(&spec)?)?;
+    assert_eq!(spec_rt, spec);
+    assert!(
+        serde_json::from_value::<RemoteSkillSpec>(json!({
+            "name": "a",
+            "description": "b",
+            "files": [],
+            "unknown": 1
+        }))
+        .is_err()
+    );
+
+    let reg = ExtensionRegistration::new(proto::event::Source::new(
+        SourceId::new("ext:mcp")?,
+        "extension",
+    ))
+    .with_skills(vec![spec.clone()]);
+    let reg_rt: ExtensionRegistration = serde_json::from_str(&serde_json::to_string(&reg)?)?;
+    assert_eq!(reg_rt, reg);
+
+    let sync_frame = ExtensionClientFrame::SkillsSync { skills: vec![spec] };
+    let val = serde_json::to_value(&sync_frame)?;
+    assert_eq!(val["type"], "skills_sync");
+    let sync_rt: ExtensionClientFrame = serde_json::from_value(val)?;
+    assert_eq!(sync_rt, sync_frame);
+    Ok(())
 }

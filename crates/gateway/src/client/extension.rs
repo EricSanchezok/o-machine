@@ -15,6 +15,7 @@ use proto::capability::CapabilityGroup;
 use proto::event::Part;
 use proto::hook::HookOutput;
 use proto::observe::ObserveFilter;
+use proto::skill::RemoteSkillSpec;
 use proto::wire::{ExtensionClientFrame, ExtensionRegistration, ExtensionServerFrame};
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -69,6 +70,16 @@ impl ExtensionSender {
             guard.generation = guard.generation.wrapping_add(1);
         }
         self.send_frame(ExtensionClientFrame::CapabilitiesSync { groups })
+            .await
+    }
+
+    /// Atomically replaces this extension's mounted ephemeral remote skills (`SkillsSync`).
+    ///
+    /// Deliberately does not persist ephemeral `BlobId` references into resilient reconnect
+    /// `Register` snapshots so long outages past `ephemeral_blob_ttl` cannot wedge reconnection;
+    /// resilient extensions reconcile and re-publish remote skills inside `on_registered`.
+    pub async fn sync_skills(&self, skills: Vec<RemoteSkillSpec>) -> Result<()> {
+        self.send_frame(ExtensionClientFrame::SkillsSync { skills })
             .await
     }
 

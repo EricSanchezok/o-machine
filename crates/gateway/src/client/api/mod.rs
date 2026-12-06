@@ -42,9 +42,9 @@ pub use proto::policy::{
     MOUNT_POLICY_LAYER, PolicyRule, SkillSelector, SlotSelector,
 };
 pub use proto::skill::{
-    IGNORED_SKILL_ENTRIES, ResolvedSkillMetadata, SkillFile, SkillFrontmatter, SkillListResponse,
-    SkillPutFile, SkillPutRequest, SkillRecord, SkillSummary, infer_skill_name_from_path,
-    parse_skill_frontmatter, resolve_skill_metadata,
+    IGNORED_SKILL_ENTRIES, RemoteSkillSpec, ResolvedSkillMetadata, SkillFile, SkillFrontmatter,
+    SkillListResponse, SkillPutFile, SkillPutRequest, SkillRecord, SkillSummary,
+    infer_skill_name_from_path, parse_skill_frontmatter, resolve_skill_metadata,
 };
 pub use proto::store::BotPatch;
 pub use runtime::{ConfigApi, RuntimeApi};

@@ -186,6 +186,25 @@ impl BlobStore for InMemoryBlobStore {
         Ok(removed)
     }
 
+    async fn clear_pins_by_prefix(&self, owner_prefix: &str) -> kernel::Result<u64> {
+        let prefix = validate_pin_owner(owner_prefix)?;
+        let now_ms = self.clock.now_ms();
+        let mut map = write_lock(&self.blobs);
+        let mut removed = 0_u64;
+        for entry in map.values_mut() {
+            let before = entry.pin_owners.len();
+            entry.pin_owners.retain(|o| !o.starts_with(prefix));
+            let delta = before.saturating_sub(entry.pin_owners.len());
+            if delta > 0 {
+                removed = removed.saturating_add(u64::try_from(delta).unwrap_or(u64::MAX));
+                if !entry.is_pinned() {
+                    entry.last_touched_at = entry.last_touched_at.max(now_ms);
+                }
+            }
+        }
+        Ok(removed)
+    }
+
     async fn delete_unpinned(&self, id: &BlobId) -> kernel::Result<bool> {
         let mut map = write_lock(&self.blobs);
         if map.get(id).is_some_and(|entry| !entry.is_pinned()) {

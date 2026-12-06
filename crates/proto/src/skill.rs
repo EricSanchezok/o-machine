@@ -35,6 +35,9 @@ pub const MAX_SKILL_FILES: usize = 256;
 /// Maximum aggregate raw byte size across all files inside a single [`SkillRecord`] (`64 MiB`).
 pub const MAX_SKILL_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Maximum number of ephemeral remote skills a single extension session may mount simultaneously.
+pub const MAX_REMOTE_SKILLS_PER_EXTENSION: usize = 256;
+
 /// Canonical SHA-256 prefix required by [`SkillRecord::tree_sha256`] and `root_sha256`.
 pub const SKILL_DIGEST_PREFIX: &str = "sha256:";
 
@@ -312,6 +315,23 @@ pub struct SkillPutRequest {
     /// Single-file shorthand writing UTF-8 text directly as `"SKILL.md"`.
     #[serde(default)]
     pub content: Option<String>,
+}
+
+/// Ephemeral remote Skill declaration mounted by an extension over `WS /v1/extension`
+/// (`ExtensionRegistration::skills` / `ExtensionClientFrame::SkillsSync`).
+///
+/// Remote skills always reference pre-uploaded `BlobStore` files (keeping WebSocket frames compact),
+/// live strictly in kernel memory for the lifetime of the extension's monotonic `epoch`, and are
+/// pinned under `"kernel:remote_skill:<source_id>:<epoch>"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteSkillSpec {
+    /// Unique `agentskills.io`-aligned skill identifier (`1..=64` `[a-z0-9-]`).
+    pub name: String,
+    /// High-level Tier-1 description (`1..=1024` chars).
+    pub description: String,
+    /// Multi-file tree referencing pre-uploaded [`BlobId`]s (must include `"SKILL.md"`).
+    pub files: Vec<SkillPutFile>,
 }
 
 /// Optional `agentskills.io` metadata extracted from leading `--- ... ---` YAML frontmatter in `SKILL.md`.

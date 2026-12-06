@@ -78,23 +78,27 @@ fn spawn_remote_shell_worker(
         if let Some(ExtensionServerFrame::CapabilityInvoke { call_id, .. }) = live_rx.recv().await {
             for _ in 0..3 {
                 tokio::time::sleep(Duration::from_millis(30)).await;
-                let _ = gw.handle_extension_frame(
-                    &live_sess,
-                    ExtensionClientFrame::CapabilityProgress {
-                        call_id: call_id.clone(),
-                        message: Some("compiling...".to_owned()),
-                    },
-                );
+                let _ = gw
+                    .handle_extension_frame(
+                        &live_sess,
+                        ExtensionClientFrame::CapabilityProgress {
+                            call_id: call_id.clone(),
+                            message: Some("compiling...".to_owned()),
+                        },
+                    )
+                    .await;
             }
             let big = "LINE_DATA_0123456789\n".repeat(10);
-            let _ = gw.handle_extension_frame(
-                &live_sess,
-                ExtensionClientFrame::CapabilityResult {
-                    call_id,
-                    parts: vec![Part::text(big)],
-                    is_error: false,
-                },
-            );
+            let _ = gw
+                .handle_extension_frame(
+                    &live_sess,
+                    ExtensionClientFrame::CapabilityResult {
+                        call_id,
+                        parts: vec![Part::text(big)],
+                        is_error: false,
+                    },
+                )
+                .await;
         }
     })
 }
@@ -214,14 +218,23 @@ async fn remote_epoch_superseding_heartbeat_progress_and_blob_offload_work() -> 
         instructions: None,
         entries: vec![simple_spec("exec")],
     };
-    let (stale_sess, _stale_rx, _) = h.kernel.gateway().connect_extension(
-        "tok-node",
-        ExtensionRegistration::new(node_src.clone()).with_capability_groups(vec![group.clone()]),
-    )?;
-    let (live_sess, live_rx, _) = h.kernel.gateway().connect_extension(
-        "tok-node",
-        ExtensionRegistration::new(node_src).with_capability_groups(vec![group]),
-    )?;
+    let (stale_sess, _stale_rx, _) = h
+        .kernel
+        .gateway()
+        .connect_extension(
+            "tok-node",
+            ExtensionRegistration::new(node_src.clone())
+                .with_capability_groups(vec![group.clone()]),
+        )
+        .await?;
+    let (live_sess, live_rx, _) = h
+        .kernel
+        .gateway()
+        .connect_extension(
+            "tok-node",
+            ExtensionRegistration::new(node_src).with_capability_groups(vec![group]),
+        )
+        .await?;
     // Dropping stale epoch session must NOT unregister `node_lab_shell__exec` owned by `live_sess`.
     stale_sess.disconnect();
     assert!(
@@ -377,10 +390,14 @@ async fn remote_detach_waits_normally_and_skips_cancel_on_preempt() -> TestResul
         instructions: None,
         entries: vec![detach_spec],
     };
-    let (cap_sess, mut cap_rx, _) = h.kernel.gateway().connect_extension(
-        "tok-ci",
-        ExtensionRegistration::new(node_src).with_capability_groups(vec![group]),
-    )?;
+    let (cap_sess, mut cap_rx, _) = h
+        .kernel
+        .gateway()
+        .connect_extension(
+            "tok-ci",
+            ExtensionRegistration::new(node_src).with_capability_groups(vec![group]),
+        )
+        .await?;
     let Some(ExtensionServerFrame::Registered { .. }) = cap_rx.recv().await else {
         return Err("expected Registered handshake frame".into());
     };
@@ -409,7 +426,8 @@ async fn remote_detach_waits_normally_and_skips_cancel_on_preempt() -> TestResul
             parts: vec![Part::text("deploy-v1-ok")],
             is_error: false,
         },
-    )?;
+    )
+    .await?;
     step1.await??;
 
     let step2_req = h
@@ -691,16 +709,24 @@ async fn registry_prevents_namespace_truncation_collision_and_cross_owner_overwr
         instructions: None,
         entries: vec![simple_spec("exec")],
     };
-    let (_sa, _rxa, _) = h.kernel.gateway().connect_extension(
-        "tok-a",
-        ExtensionRegistration::new(Source::new(long_a, "node"))
-            .with_capability_groups(vec![shell_group.clone()]),
-    )?;
-    let (_sb, _rxb, _) = h.kernel.gateway().connect_extension(
-        "tok-b",
-        ExtensionRegistration::new(Source::new(long_b, "node"))
-            .with_capability_groups(vec![shell_group.clone()]),
-    )?;
+    let (_sa, _rxa, _) = h
+        .kernel
+        .gateway()
+        .connect_extension(
+            "tok-a",
+            ExtensionRegistration::new(Source::new(long_a, "node"))
+                .with_capability_groups(vec![shell_group.clone()]),
+        )
+        .await?;
+    let (_sb, _rxb, _) = h
+        .kernel
+        .gateway()
+        .connect_extension(
+            "tok-b",
+            ExtensionRegistration::new(Source::new(long_b, "node"))
+                .with_capability_groups(vec![shell_group.clone()]),
+        )
+        .await?;
 
     let exec_names: Vec<String> = h
         .kernel
@@ -724,11 +750,15 @@ async fn registry_prevents_namespace_truncation_collision_and_cross_owner_overwr
         "tok-lab",
         kernel::gateway::TokenPolicy::extension_only(lab_id.clone()),
     )?;
-    let remote_collision = h.kernel.gateway().connect_extension(
-        "tok-lab",
-        ExtensionRegistration::new(Source::new(lab_id, "node"))
-            .with_capability_groups(vec![shell_group]),
-    );
+    let remote_collision = h
+        .kernel
+        .gateway()
+        .connect_extension(
+            "tok-lab",
+            ExtensionRegistration::new(Source::new(lab_id, "node"))
+                .with_capability_groups(vec![shell_group]),
+        )
+        .await;
     assert!(matches!(
         remote_collision,
         Err(KernelError::InvalidArgument(_))
@@ -931,6 +961,7 @@ async fn read_blob_at_or_past_eof_returns_clean_eof_without_panicking() -> TestR
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
 async fn remote_reconnect_disconnect_of_old_epoch_never_releases_new_epoch_lease() -> TestResult {
     let h = Arc::new(TestHarness::new());
     let node_id = SourceId::new("node:lease-race")?;
@@ -951,16 +982,25 @@ async fn remote_reconnect_disconnect_of_old_epoch_never_releases_new_epoch_lease
     };
 
     // Epoch 1 connects and registers.
-    let (sess1, _rx1, _) = h.kernel.gateway().connect_extension(
-        "tok-lease-node",
-        ExtensionRegistration::new(node_src.clone()).with_capability_groups(vec![group.clone()]),
-    )?;
+    let (sess1, _rx1, _) = h
+        .kernel
+        .gateway()
+        .connect_extension(
+            "tok-lease-node",
+            ExtensionRegistration::new(node_src.clone())
+                .with_capability_groups(vec![group.clone()]),
+        )
+        .await?;
 
     // Epoch 2 supersedes Epoch 1 BEFORE Epoch 1 drops.
-    let (sess2, mut rx2, _) = h.kernel.gateway().connect_extension(
-        "tok-lease-node",
-        ExtensionRegistration::new(node_src).with_capability_groups(vec![group]),
-    )?;
+    let (sess2, mut rx2, _) = h
+        .kernel
+        .gateway()
+        .connect_extension(
+            "tok-lease-node",
+            ExtensionRegistration::new(node_src).with_capability_groups(vec![group]),
+        )
+        .await?;
     let Some(ExtensionServerFrame::Registered { .. }) = rx2.recv().await else {
         return Err("expected Registered on epoch 2".into());
     };
@@ -1020,14 +1060,17 @@ async fn remote_reconnect_disconnect_of_old_epoch_never_releases_new_epoch_lease
     );
 
     // Finish Epoch 2's first invocation -> releases lease cleanly so the queued Bot call runs next.
-    h.kernel.gateway().handle_extension_frame(
-        &sess2,
-        ExtensionClientFrame::CapabilityResult {
-            call_id,
-            parts: vec![Part::text("ok-first")],
-            is_error: false,
-        },
-    )?;
+    h.kernel
+        .gateway()
+        .handle_extension_frame(
+            &sess2,
+            ExtensionClientFrame::CapabilityResult {
+                call_id,
+                parts: vec![Part::text("ok-first")],
+                is_error: false,
+            },
+        )
+        .await?;
 
     let Some(ExtensionServerFrame::CapabilityInvoke {
         call_id: bot_call_id,
@@ -1036,14 +1079,17 @@ async fn remote_reconnect_disconnect_of_old_epoch_never_releases_new_epoch_lease
     else {
         return Err("expected queued Bot CapabilityInvoke after Epoch 2 released lease".into());
     };
-    h.kernel.gateway().handle_extension_frame(
-        &sess2,
-        ExtensionClientFrame::CapabilityResult {
-            call_id: bot_call_id,
-            parts: vec![Part::text("ok-second")],
-            is_error: false,
-        },
-    )?;
+    h.kernel
+        .gateway()
+        .handle_extension_frame(
+            &sess2,
+            ExtensionClientFrame::CapabilityResult {
+                call_id: bot_call_id,
+                parts: vec![Part::text("ok-second")],
+                is_error: false,
+            },
+        )
+        .await?;
 
     step_task.await??;
     h.wait_until_bots_idle().await;

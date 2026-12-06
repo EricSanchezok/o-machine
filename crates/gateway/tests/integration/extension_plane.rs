@@ -14,9 +14,10 @@ use std::time::Duration;
 use gateway::{GatewayError, InferenceGenerateRequest};
 use kernel::gateway::TokenPolicy;
 use proto::capability::{CapabilityExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy};
-use proto::event::{EventKind, Part, Priority, Source};
+use proto::event::{BlobData, EventKind, Part, Priority, Source};
 use proto::hook::{HookMeta, HookPoint};
 use proto::observe::ObserveFilter;
+use proto::skill::{RemoteSkillSpec, SkillPutFile};
 use proto::wire::{
     DataServerFrame, EXTENSION_PROTOCOL_VERSION, ExtensionRegistration, ExtensionServerFrame,
     StreamFrame,
@@ -270,6 +271,32 @@ async fn extension_plane_enforces_least_privilege_upcall_gates() -> TestResult {
         .await;
     assert!(ctrl_err.is_err());
 
+    // Undeclared Skill Upcall rejected on initial Register.
+    let skill_blob = rig
+        .client(TOKEN_CONTROL)?
+        .blobs()
+        .upload(BlobData::new(
+            "text/markdown",
+            Some("SKILL.md".to_owned()),
+            b"# Ephemeral Skill\n".as_slice(),
+        ))
+        .await?;
+    let sample_skill = RemoteSkillSpec {
+        name: "live-ext-skill".to_owned(),
+        description: "Mounted over WS /v1/extension".to_owned(),
+        files: vec![SkillPutFile {
+            path: "SKILL.md".to_owned(),
+            blob_id: skill_blob.id,
+            executable: false,
+        }],
+    };
+    let skill_err = client
+        .connect_extension(
+            ExtensionRegistration::new(src.clone()).with_skills(vec![sample_skill.clone()]),
+        )
+        .await;
+    assert!(skill_err.is_err());
+
     // Undeclared protocol version rejected.
     let mut bad_proto = ExtensionRegistration::new(src.clone());
     bad_proto.protocol_version = "om-ext/999".to_owned();
@@ -283,6 +310,41 @@ async fn extension_plane_enforces_least_privilege_upcall_gates() -> TestResult {
         )
         .await?;
     conn.close().await;
+
+    // Authorized Skill Upcall extension mounts via `ExtensionSender::sync_skills` and unmounts on close.
+    let skill_ext_id = ExtensionId::new("skillpub")?;
+    let skill_src_id = skill_ext_id.source_id();
+    let mut skill_perms = ExtensionPermissions::minimal(skill_ext_id);
+    skill_perms.upcalls.insert(UpcallKind::Skill);
+    rig.kernel
+        .gateway()
+        .set_memory_token("tok-skillpub", TokenPolicy::extension(skill_perms))?;
+    let skill_client = rig.client("tok-skillpub")?;
+    let admin = rig.client(TOKEN_CONTROL)?;
+
+    let skill_conn = skill_client
+        .connect_extension(ExtensionRegistration::new(Source::new(
+            skill_src_id.clone(),
+            "extension",
+        )))
+        .await?;
+    skill_conn.sender().sync_skills(vec![sample_skill]).await?;
+    wait_for_condition("remote skill mounted via WS", || async {
+        Ok(admin.skills().get("live-ext-skill").await?.is_some())
+    })
+    .await?;
+    let mounted = admin
+        .skills()
+        .get("live-ext-skill")
+        .await?
+        .ok_or("expected live-ext-skill")?;
+    assert_eq!(mounted.source, Some(skill_src_id));
+
+    skill_conn.close().await;
+    wait_for_condition("remote skill unmounted after close", || async {
+        Ok(admin.skills().get("live-ext-skill").await?.is_none())
+    })
+    .await?;
     Ok(())
 }
 

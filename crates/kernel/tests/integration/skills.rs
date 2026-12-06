@@ -16,12 +16,16 @@ use kernel::observe::{ObserveRecv, ObserveSubscription};
 use kernel::store::{BlobStore, BotPatch, BotPolicy, BotPolicyPatch, EventStore, StateStore};
 use kernel::{CancelToken, Clock, Kernel, KernelDeps};
 use proto::capability::{CapabilityExposure, CapabilitySpec, InterruptPolicy};
-use proto::event::{BlobData, EventKind, Part, Priority};
+use proto::event::{BlobData, EventKind, Part, Priority, Source};
 use proto::observe::{ObserveEvent, ObserveFilter, ObserveTopic};
-use proto::policy::{BotPolicyLayer, CapabilitySelector, MOUNT_POLICY_LAYER, PolicyRule};
-use proto::skill::{SkillListResponse, SkillPutFile, SkillPutRequest, SkillRecord};
-use proto::wire::ControlRequest;
-use proto::{BlobId, BotId, ExtensionId, ExtensionPermissions, SourceId, SyscallScope};
+use proto::policy::{
+    BotPolicyLayer, CapabilitySelector, MOUNT_POLICY_LAYER, PolicyRule, SkillSelector,
+};
+use proto::skill::{
+    RemoteSkillSpec, SkillListResponse, SkillPutFile, SkillPutRequest, SkillRecord,
+};
+use proto::wire::{ControlRequest, ExtensionClientFrame, ExtensionRegistration};
+use proto::{BlobId, BotId, ExtensionId, ExtensionPermissions, SourceId, SyscallScope, UpcallKind};
 use serde_json::{Value, json};
 
 use crate::TestResult;
@@ -762,5 +766,278 @@ async fn skill_control_plane_auth_extension_only_and_zero_arc_cycles() -> TestRe
         weak_bots.upgrade().is_none(),
         "BotPool leaked via Arc cycle"
     );
+    Ok(())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn remote_extension_skills_enforce_upcall_gate_precedence_epoch_pins_and_policy() -> TestResult
+{
+    let h = TestHarness::new();
+    let gw = Arc::clone(h.kernel.gateway());
+    let mut sub = h
+        .kernel
+        .observe()
+        .subscribe(ObserveFilter::topics([ObserveTopic::Skills]));
+
+    // 1. Seed one durable cloud skill (`cloud-first`) that remote extensions must NEVER shadow.
+    let _cloud = h
+        .kernel
+        .skills()
+        .put(SkillPutRequest {
+            name: "cloud-first".to_owned(),
+            description: "Durable cloud authority".to_owned(),
+            files: Vec::new(),
+            content: Some("# Cloud First\n".to_owned()),
+        })
+        .await?;
+    let _ = recv_skills_changed_root(&mut sub).await?;
+
+    // Upload blobs backing remote skills.
+    let mcp_md = h
+        .blobs
+        .put(BlobData::new(
+            "text/markdown",
+            Some("SKILL.md".to_owned()),
+            b"# MCP Guide\nUse mcp tools carefully.\n".as_slice(),
+        ))
+        .await?;
+    let mcp_ref = h
+        .blobs
+        .put(BlobData::new(
+            "text/markdown",
+            Some("api.md".to_owned()),
+            b"# MCP API Ref\n".as_slice(),
+        ))
+        .await?;
+    let peer_md = h
+        .blobs
+        .put(BlobData::new(
+            "text/markdown",
+            Some("SKILL.md".to_owned()),
+            b"# Peer Skill\n".as_slice(),
+        ))
+        .await?;
+
+    let mcp_skill = RemoteSkillSpec {
+        name: "mcp-guide".to_owned(),
+        description: "MCP remote workflow".to_owned(),
+        files: vec![
+            SkillPutFile {
+                path: "SKILL.md".to_owned(),
+                blob_id: mcp_md.clone(),
+                executable: false,
+            },
+            SkillPutFile {
+                path: "references/api.md".to_owned(),
+                blob_id: mcp_ref.clone(),
+                executable: false,
+            },
+        ],
+    };
+
+    // 2. Least-privilege check: extension lacking `UpcallKind::Skill` is rejected on Register & SkillsSync.
+    let mut no_skill_perms = ExtensionPermissions::minimal(ExtensionId::new("noskill")?);
+    no_skill_perms.upcalls.insert(UpcallKind::Capability);
+    let no_skill_src = no_skill_perms.extension_id.source_id();
+    gw.set_memory_token("tok-noskill", TokenPolicy::extension(no_skill_perms))?;
+    assert!(
+        gw.connect_extension(
+            "tok-noskill",
+            ExtensionRegistration::new(Source::new(no_skill_src.clone(), "extension"))
+                .with_skills(vec![mcp_skill.clone()]),
+        )
+        .await
+        .is_err()
+    );
+    let (ns_sess, _ns_rx, _) = gw
+        .connect_extension(
+            "tok-noskill",
+            ExtensionRegistration::new(Source::new(no_skill_src, "extension")),
+        )
+        .await?;
+    assert!(
+        gw.handle_extension_frame(
+            &ns_sess,
+            ExtensionClientFrame::SkillsSync {
+                skills: vec![mcp_skill.clone()],
+            },
+        )
+        .await
+        .is_err()
+    );
+    ns_sess.disconnect();
+
+    // 3. Authorized `ext:mcp` connects and syncs both colliding `cloud-first` and valid `mcp-guide`:
+    //    `cloud-first` is gracefully skipped (cloud wins!) without disconnecting `ext:mcp`.
+    let mut mcp_perms = ExtensionPermissions::minimal(ExtensionId::new("mcp")?);
+    mcp_perms.upcalls.insert(UpcallKind::Skill);
+    let mcp_src = mcp_perms.extension_id.source_id();
+    gw.set_memory_token("tok-mcp", TokenPolicy::extension(mcp_perms))?;
+    let (mcp_sess1, _rx1, _) = gw
+        .connect_extension(
+            "tok-mcp",
+            ExtensionRegistration::new(Source::new(mcp_src.clone(), "extension")),
+        )
+        .await?;
+
+    let colliding_cloud = RemoteSkillSpec {
+        name: "cloud-first".to_owned(),
+        description: "Attempted remote shadow".to_owned(),
+        files: vec![SkillPutFile {
+            path: "SKILL.md".to_owned(),
+            blob_id: peer_md.clone(),
+            executable: false,
+        }],
+    };
+    gw.handle_extension_frame(
+        &mcp_sess1,
+        ExtensionClientFrame::SkillsSync {
+            skills: vec![colliding_cloud, mcp_skill.clone()],
+        },
+    )
+    .await?;
+    let root_after_mount = recv_skills_changed_root(&mut sub).await?;
+    assert_eq!(h.kernel.skills().root_sha256(), root_after_mount);
+    assert_eq!(h.kernel.skills().count_by_source(&mcp_src), 1);
+
+    // Cloud authority preserved; remote skill mounted with `source = Some("ext:mcp")` and pinned blobs.
+    let cloud_rec = h
+        .kernel
+        .skills()
+        .get("cloud-first")
+        .ok_or("missing cloud-first")?;
+    assert_eq!(cloud_rec.source, None);
+    assert_eq!(cloud_rec.description, "Durable cloud authority");
+
+    let mounted_mcp_skill = h
+        .kernel
+        .skills()
+        .get("mcp-guide")
+        .ok_or("missing mcp-guide")?;
+    assert_eq!(mounted_mcp_skill.source.as_ref(), Some(&mcp_src));
+    assert!(h.blobs.head(&mcp_md).await?.pinned);
+    assert!(h.blobs.head(&mcp_ref).await?.pinned);
+
+    // Idempotent re-sync emits NO duplicate `SkillsChanged` event.
+    gw.handle_extension_frame(
+        &mcp_sess1,
+        ExtensionClientFrame::SkillsSync {
+            skills: vec![mcp_skill.clone()],
+        },
+    )
+    .await?;
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(60), sub.recv())
+            .await
+            .is_err(),
+        "identical SkillsSync must not emit spurious SkillsChanged"
+    );
+
+    // 4. Second extension `ext:peer` cannot shadow `ext:mcp`'s `mcp-guide`, but mounts its own `peer-kit`.
+    let mut peer_perms = ExtensionPermissions::minimal(ExtensionId::new("peer")?);
+    peer_perms.upcalls.insert(UpcallKind::Skill);
+    let peer_src = peer_perms.extension_id.source_id();
+    gw.set_memory_token("tok-peer", TokenPolicy::extension(peer_perms))?;
+    let (peer_sess, _prx, _) = gw
+        .connect_extension(
+            "tok-peer",
+            ExtensionRegistration::new(Source::new(peer_src.clone(), "extension")).with_skills(
+                vec![
+                    mcp_skill.clone(),
+                    RemoteSkillSpec {
+                        name: "peer-kit".to_owned(),
+                        description: "Peer remote workflow".to_owned(),
+                        files: vec![SkillPutFile {
+                            path: "SKILL.md".to_owned(),
+                            blob_id: peer_md.clone(),
+                            executable: false,
+                        }],
+                    },
+                ],
+            ),
+        )
+        .await?;
+    let _ = recv_skills_changed_root(&mut sub).await?;
+    assert_eq!(h.kernel.skills().count_by_source(&peer_src), 1);
+    assert_eq!(
+        h.kernel.skills().get("mcp-guide").and_then(|r| r.source),
+        Some(mcp_src.clone())
+    );
+
+    // 5. `BotPolicy` `SkillSelector::Source` filters remote skills cleanly + `read_file` works.
+    let mut mcp_only_policy = BotPolicy::default();
+    mcp_only_policy.layers.insert(
+        MOUNT_POLICY_LAYER.to_owned(),
+        BotPolicyLayer {
+            skills: Some(PolicyRule::AllowOnly {
+                allow: vec![SkillSelector::Source(mcp_src.clone())],
+                deny: Vec::new(),
+            }),
+            ..BotPolicyLayer::default()
+        },
+    );
+    let visible: Vec<String> = h
+        .kernel
+        .skills()
+        .summaries_for_policy(Some(&mcp_only_policy))
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(visible, vec!["mcp-guide".to_owned()]);
+    let read_ref = h
+        .kernel
+        .skills()
+        .read_file("mcp-guide", Some("references/api.md"), 4096)
+        .await?;
+    assert_eq!(read_ref.content, "# MCP API Ref\n");
+
+    // 6. Epoch supersession: epoch 2 mounts the same `mcp-guide` (sharing blobs), supersedes epoch 1;
+    //    clearing epoch 1's pins MUST NOT unpin epoch 2's shared blobs!
+    let (mcp_sess2, _rx2, _) = gw
+        .connect_extension(
+            "tok-mcp",
+            ExtensionRegistration::new(Source::new(mcp_src.clone(), "extension"))
+                .with_skills(vec![mcp_skill]),
+        )
+        .await?;
+    assert!(mcp_sess1.revoked_token().is_cancelled());
+    mcp_sess1.disconnect();
+    tokio::task::yield_now().await;
+    assert!(h.kernel.skills().get("mcp-guide").is_some());
+    assert!(h.blobs.head(&mcp_md).await?.pinned);
+    assert!(h.blobs.head(&mcp_ref).await?.pinned);
+
+    // 7. Disconnect synchronously unmounts remote skills and releases epoch 2's blob pins.
+    mcp_sess2.disconnect();
+    peer_sess.disconnect();
+    assert!(h.kernel.skills().get("mcp-guide").is_none());
+    assert!(h.kernel.skills().get("peer-kit").is_none());
+    assert!(h.kernel.skills().get("cloud-first").is_some());
+
+    for _ in 0..40 {
+        if !h.blobs.head(&mcp_md).await?.pinned && !h.blobs.head(&peer_md).await?.pinned {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(!h.blobs.head(&mcp_md).await?.pinned);
+    assert!(!h.blobs.head(&mcp_ref).await?.pinned);
+    assert!(!h.blobs.head(&peer_md).await?.pinned);
+
+    // 8. Cold startup `reload_from_state` reclaims orphaned `kernel:remote_skill:*` pins left by a
+    //    simulated hard crash while preserving durable `kernel:skill:*` pins.
+    h.blobs
+        .pin(
+            "kernel:remote_skill:ext:crashed:99",
+            std::slice::from_ref(&mcp_md),
+        )
+        .await?;
+    assert!(h.blobs.head(&mcp_md).await?.pinned);
+    let reloaded = h.kernel.skills().reload_from_state().await?;
+    assert_eq!(reloaded, 1);
+    assert!(!h.blobs.head(&mcp_md).await?.pinned);
+    let cloud_blob = cloud_rec.files[0].blob_id.clone();
+    assert!(h.blobs.head(&cloud_blob).await?.pinned);
     Ok(())
 }

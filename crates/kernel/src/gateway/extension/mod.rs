@@ -19,10 +19,11 @@ use std::time::Duration;
 use proto::capability::CapabilityGroup;
 use proto::event::Part;
 use proto::hook::{HookMeta, HookOutput};
+use proto::skill::RemoteSkillSpec;
 use proto::wire::{
     EXTENSION_PROTOCOL_VERSION, ExtensionClientFrame, ExtensionRegistration, ExtensionServerFrame,
 };
-use proto::{ExtensionPermissions, SourceId, UpcallKind, Value};
+use proto::{ExtensionPermissions, SourceId, TokenPolicy, UpcallKind, Value};
 use tokio::sync::{mpsc, watch};
 
 use self::capability::build_remote_capability_groups;
@@ -129,19 +130,26 @@ impl ExtensionSession {
         &self.revoked
     }
 
-    /// Explicitly disconnects this session and atomically cleans up all four Upcall registries.
+    /// Explicitly disconnects this session and atomically cleans up all Upcall registries.
     pub fn disconnect(mut self) {
         self.closed = true;
-        self.gateway
-            .disconnect_extension_epoch(&self.source_id, self.epoch);
+        if let Some(owner) = self
+            .gateway
+            .disconnect_extension_epoch(&self.source_id, self.epoch)
+        {
+            self.gateway.spawn_clear_remote_skill_pins(owner);
+        }
     }
 }
 
 impl Drop for ExtensionSession {
     fn drop(&mut self) {
-        if !self.closed {
-            self.gateway
-                .disconnect_extension_epoch(&self.source_id, self.epoch);
+        if !self.closed
+            && let Some(owner) = self
+                .gateway
+                .disconnect_extension_epoch(&self.source_id, self.epoch)
+        {
+            self.gateway.spawn_clear_remote_skill_pins(owner);
         }
     }
 }
@@ -176,10 +184,10 @@ impl Gateway {
     }
 
     /// Authenticates an Extension Plane connection, enforces least-privilege [`ExtensionPermissions`],
-    /// transactionally validates and mounts all declared Upcalls across the four kernel registries,
+    /// transactionally validates and mounts all declared Upcalls across the kernel registries,
     /// and returns the session handle, outbound receiver (seeded with `Registered`), and optional
     /// `Observe` subscription.
-    pub fn connect_extension(
+    pub async fn connect_extension(
         self: &Arc<Self>,
         token: &str,
         registration: ExtensionRegistration,
@@ -188,35 +196,17 @@ impl Gateway {
         mpsc::Receiver<ExtensionServerFrame>,
         Option<ObserveSubscription>,
     )> {
-        let (token_id, policy) = self.tokens.authenticate_with_id(token)?;
-        if !policy.planes.extension {
-            return Err(KernelError::Unauthorized(format!(
-                "token for '{}' lacks extension-plane permission",
-                policy.source_id
-            )));
-        }
-        if policy.source_id != registration.source.id {
-            return Err(KernelError::Unauthorized(format!(
-                "token bound to '{}' cannot register extension as '{}'",
-                policy.source_id, registration.source.id
-            )));
-        }
-        if let Some(perms) = &policy.extension {
-            let expected = perms.extension_id.source_id();
-            if policy.source_id != expected {
-                return Err(KernelError::Unauthorized(format!(
-                    "extension token source_id '{}' does not match canonical '{expected}'",
-                    policy.source_id
-                )));
-            }
-        }
-        if registration.protocol_version != EXTENSION_PROTOCOL_VERSION {
-            return Err(KernelError::InvalidArgument(format!(
-                "unsupported extension protocol_version '{}' (expected '{EXTENSION_PROTOCOL_VERSION}')",
-                registration.protocol_version
-            )));
-        }
-        authorize_registration(policy.extension.as_ref(), &registration)?;
+        let (token_id, policy) = self.authenticate_extension_registration(token, &registration)?;
+
+        // Validate remote skill manifests and check BlobStore existence off-lock before acquiring
+        // the Extension Plane session write lock.
+        let prepared_skills = if registration.skills.is_empty() {
+            Vec::new()
+        } else {
+            self.skills
+                .prepare_remote_skills(registration.skills)
+                .await?
+        };
 
         let source_id = registration.source.id.clone();
         let (outbound_tx, outbound_rx) = mpsc::channel(EXTENSION_CHANNEL_CAPACITY);
@@ -275,6 +265,26 @@ impl Gateway {
             pending.fail_epoch(&source_id, old.epoch);
             self.capabilities
                 .release_remote_epoch_leases(&source_id, old.epoch);
+            if let Some(old_owner) = self
+                .skills
+                .unregister_remote_epoch_sync(&source_id, old.epoch)
+            {
+                self.skills.clear_remote_skill_pins(&old_owner).await;
+            }
+        }
+
+        if !prepared_skills.is_empty()
+            && let Err(err) = self
+                .skills
+                .replace_remote_skills(&source_id, epoch, prepared_skills, || {
+                    self.extension_session_epoch(&source_id) == Some(epoch)
+                })
+                .await
+        {
+            if let Some(owner) = self.disconnect_extension_epoch(&source_id, epoch) {
+                self.skills.clear_remote_skill_pins(&owner).await;
+            }
+            return Err(err);
         }
 
         let observe_sub = registration.observe.map(|f| self.observe.subscribe(f));
@@ -292,6 +302,43 @@ impl Gateway {
             closed: false,
         };
         Ok((session, outbound_rx, observe_sub))
+    }
+
+    fn authenticate_extension_registration(
+        &self,
+        token: &str,
+        registration: &ExtensionRegistration,
+    ) -> Result<(String, TokenPolicy)> {
+        let (token_id, policy) = self.tokens.authenticate_with_id(token)?;
+        if !policy.planes.extension {
+            return Err(KernelError::Unauthorized(format!(
+                "token for '{}' lacks extension-plane permission",
+                policy.source_id
+            )));
+        }
+        if policy.source_id != registration.source.id {
+            return Err(KernelError::Unauthorized(format!(
+                "token bound to '{}' cannot register extension as '{}'",
+                policy.source_id, registration.source.id
+            )));
+        }
+        if let Some(perms) = &policy.extension {
+            let expected = perms.extension_id.source_id();
+            if policy.source_id != expected {
+                return Err(KernelError::Unauthorized(format!(
+                    "extension token source_id '{}' does not match canonical '{expected}'",
+                    policy.source_id
+                )));
+            }
+        }
+        if registration.protocol_version != EXTENSION_PROTOCOL_VERSION {
+            return Err(KernelError::InvalidArgument(format!(
+                "unsupported extension protocol_version '{}' (expected '{EXTENSION_PROTOCOL_VERSION}')",
+                registration.protocol_version
+            )));
+        }
+        authorize_registration(policy.extension.as_ref(), registration)?;
+        Ok((token_id, policy))
     }
 
     fn mount_extension_upcalls(&self, req: MountUpcallRequest<'_>) -> Result<()> {
@@ -329,7 +376,7 @@ impl Gateway {
     }
 
     /// Processes an inbound client frame from an authenticated [`ExtensionSession`].
-    pub fn handle_extension_frame(
+    pub async fn handle_extension_frame(
         &self,
         session: &ExtensionSession,
         frame: ExtensionClientFrame,
@@ -338,7 +385,7 @@ impl Gateway {
         let epoch = session.epoch();
         match frame {
             ExtensionClientFrame::Register(_) => Err(KernelError::InvalidArgument(
-                "initial registration already completed; reconnect or use capabilities_sync / observe_subscribe"
+                "initial registration already completed; reconnect or use capabilities_sync / skills_sync / observe_subscribe"
                     .to_owned(),
             )),
             ExtensionClientFrame::CapabilitiesSync { groups } => {
@@ -352,6 +399,18 @@ impl Gateway {
                 }
                 self.sync_extension_capabilities(src, epoch, groups)?;
                 Ok(ExtensionFrameAction::Handled(true))
+            }
+            ExtensionClientFrame::SkillsSync { skills } => {
+                if let Some(perms) = session.permissions()
+                    && !perms.allows_upcall(UpcallKind::Skill)
+                {
+                    return Err(KernelError::Unauthorized(format!(
+                        "extension '{}' lacks 'skill' upcall permission",
+                        perms.extension_id
+                    )));
+                }
+                let updated = self.sync_extension_skills(src, epoch, skills).await?;
+                Ok(ExtensionFrameAction::Handled(updated))
             }
             ExtensionClientFrame::CapabilityProgress { call_id, .. } => {
                 let touched = self
@@ -503,6 +562,32 @@ impl Gateway {
             .replace_remote_groups(source_id, epoch, built)
     }
 
+    async fn sync_extension_skills(
+        &self,
+        source_id: &SourceId,
+        epoch: u64,
+        skills: Vec<RemoteSkillSpec>,
+    ) -> Result<bool> {
+        match self.extension_session_epoch(source_id) {
+            None => {
+                return Err(KernelError::ExtensionDisconnected {
+                    source_id: source_id.clone(),
+                    call_id: "skills_sync".to_owned(),
+                });
+            }
+            Some(active_epoch) if active_epoch != epoch => return Ok(false),
+            Some(_) => {}
+        }
+        let prepared = self.skills.prepare_remote_skills(skills).await?;
+        let _ = self
+            .skills
+            .replace_remote_skills(source_id, epoch, prepared, || {
+                self.extension_session_epoch(source_id) == Some(epoch)
+            })
+            .await?;
+        Ok(true)
+    }
+
     fn complete_capability_call(
         &self,
         source_id: &SourceId,
@@ -593,7 +678,11 @@ impl Gateway {
         true
     }
 
-    pub(super) fn disconnect_extension_epoch(&self, source_id: &SourceId, epoch: u64) {
+    pub(super) fn disconnect_extension_epoch(
+        &self,
+        source_id: &SourceId,
+        epoch: u64,
+    ) -> Option<String> {
         let pending = {
             let mut plane = self
                 .extension_plane
@@ -617,10 +706,24 @@ impl Gateway {
         self.capabilities.unregister_remote_epoch(source_id, epoch);
         let _ = self.hooks.unregister_remote_epoch(source_id, epoch);
         let _ = self.unregister_remote_control_namespaces(source_id, epoch);
+        let pin_owner = self.skills.unregister_remote_epoch_sync(source_id, epoch);
         pending.fail_epoch(source_id, epoch);
+        pin_owner
     }
 
-    pub(super) fn disconnect_extension_sessions_for_token(&self, token_id: &str) -> usize {
+    pub(super) fn spawn_clear_remote_skill_pins(&self, owner: String) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let skills = Arc::clone(&self.skills);
+            handle.spawn(async move {
+                skills.clear_remote_skill_pins(&owner).await;
+            });
+        }
+    }
+
+    pub(super) fn disconnect_extension_sessions_for_token(
+        &self,
+        token_id: &str,
+    ) -> (usize, Vec<String>) {
         let (evicted, pending) = {
             let mut plane = self
                 .extension_plane
@@ -644,14 +747,18 @@ impl Gateway {
         };
 
         let count = evicted.len();
+        let mut pin_owners = Vec::new();
         for (src, epoch, revoked) in evicted {
             revoked.cancel();
             self.capabilities.unregister_remote_epoch(&src, epoch);
             let _ = self.hooks.unregister_remote_epoch(&src, epoch);
             let _ = self.unregister_remote_control_namespaces(&src, epoch);
+            if let Some(owner) = self.skills.unregister_remote_epoch_sync(&src, epoch) {
+                pin_owners.push(owner);
+            }
             pending.fail_epoch(&src, epoch);
         }
-        count
+        (count, pin_owners)
     }
 
     fn pending_calls(&self) -> Arc<PendingExtensionCalls> {
@@ -676,6 +783,11 @@ fn authorize_registration(
     if !reg.capability_groups.is_empty() && !perms.allows_upcall(UpcallKind::Capability) {
         return Err(KernelError::Unauthorized(format!(
             "extension '{ext_id}' lacks 'capability' upcall permission"
+        )));
+    }
+    if !reg.skills.is_empty() && !perms.allows_upcall(UpcallKind::Skill) {
+        return Err(KernelError::Unauthorized(format!(
+            "extension '{ext_id}' lacks 'skill' upcall permission"
         )));
     }
     if !reg.hooks.is_empty() {

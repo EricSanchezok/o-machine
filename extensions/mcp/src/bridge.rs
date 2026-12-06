@@ -129,24 +129,25 @@ impl McpLiveSlot {
 ///
 /// Advertises zero `sampling`, `roots`, or `elicitation` client capabilities, rejects server-initiated
 /// sampling/roots requests, declines elicitation, bridges `notifications/progress` to Extension Plane
-/// `CapabilityProgress` heartbeats, and signals `notifications/tools/list_changed` to the supervisor.
+/// `CapabilityProgress` heartbeats, and signals `notifications/{tools,resources}/list_changed` to
+/// the supervisor.
 #[derive(Clone)]
 pub(crate) struct McpClientHandler {
     server_name: String,
     progress: Arc<ProgressHeartbeats>,
-    tools_changed_tx: mpsc::UnboundedSender<()>,
+    catalog_changed_tx: mpsc::UnboundedSender<()>,
 }
 
 impl McpClientHandler {
     pub(crate) fn new(
         server_name: String,
         progress: Arc<ProgressHeartbeats>,
-        tools_changed_tx: mpsc::UnboundedSender<()>,
+        catalog_changed_tx: mpsc::UnboundedSender<()>,
     ) -> Self {
         Self {
             server_name,
             progress,
-            tools_changed_tx,
+            catalog_changed_tx,
         }
     }
 }
@@ -202,7 +203,15 @@ impl ClientHandler for McpClientHandler {
         &self,
         _context: NotificationContext<RoleClient>,
     ) -> impl Future<Output = ()> + Send + '_ {
-        let _ = self.tools_changed_tx.send(());
+        let _ = self.catalog_changed_tx.send(());
+        std::future::ready(())
+    }
+
+    fn on_resource_list_changed(
+        &self,
+        _context: NotificationContext<RoleClient>,
+    ) -> impl Future<Output = ()> + Send + '_ {
+        let _ = self.catalog_changed_tx.send(());
         std::future::ready(())
     }
 

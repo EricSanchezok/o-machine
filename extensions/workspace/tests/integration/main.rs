@@ -626,6 +626,7 @@ impl SidecarE2eHarness {
             protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
             source: Source::new(sidecar_source.clone(), "extension"),
             capability_groups: manager.capability_groups(),
+            skills: Vec::new(),
             hooks: Vec::new(),
             observe: Some(ObserveFilter::topics([ObserveTopic::Bots])),
             control_namespaces: vec![WORKSPACE_CONTROL_NAMESPACE.to_owned()],
@@ -1002,6 +1003,7 @@ impl SkillWorkspaceNode {
             protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
             source: Source::new(spec.source_id.clone(), "extension"),
             capability_groups: manager.capability_groups(),
+            skills: Vec::new(),
             hooks: Vec::new(),
             observe: Some(ObserveFilter::topics([
                 ObserveTopic::Skills,
@@ -1333,6 +1335,9 @@ async fn extension_plane_e2e_skill_sync_install_delete_and_remote_readonly() -> 
     )
     .await?;
 
+    verify_remote_extension_skill_auto_sync(&kernel, &endpoint, &admin, &local_node, &remote_node)
+        .await?;
+
     local_node.shutdown().await;
     remote_node.shutdown().await;
     server.shutdown();
@@ -1440,5 +1445,80 @@ async fn verify_workspace_skill_roundtrip(
     let final_root = kernel.skills().root_sha256();
     remote_node.wait_for_root(&final_root).await?;
     assert!(!remote_node.skills_dir.join("live-tool").exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn verify_remote_extension_skill_auto_sync(
+    kernel: &Kernel,
+    endpoint: &str,
+    admin: &OMachineClient,
+    local_node: &SkillWorkspaceNode,
+    remote_node: &SkillWorkspaceNode,
+) -> TestResult {
+    let mut mcp_perms = ExtensionPermissions::minimal(ExtensionId::new("mcp")?);
+    mcp_perms.upcalls.insert(UpcallKind::Skill);
+    let mcp_src = mcp_perms.extension_id.source_id();
+    kernel
+        .gateway()
+        .set_memory_token("tok_mcp_ws_sync", TokenPolicy::extension(mcp_perms))?;
+
+    let blob = admin
+        .blobs()
+        .upload(BlobData::new(
+            "text/markdown",
+            Some("SKILL.md".to_owned()),
+            b"---\nname: mcp-remote-kit\ndescription: Remote MCP skill\n---\n# MCP Remote Kit\n"
+                .as_slice(),
+        ))
+        .await?;
+    let mcp_client = OMachineClient::new(ClientConfig::new(endpoint, "tok_mcp_ws_sync"))?;
+    let mcp_conn = mcp_client
+        .connect_extension(ExtensionRegistration::new(Source::new(
+            mcp_src,
+            "extension",
+        )))
+        .await?;
+    mcp_conn
+        .sender()
+        .sync_skills(vec![sdk::RemoteSkillSpec {
+            name: "mcp-remote-kit".to_owned(),
+            description: "Remote MCP skill".to_owned(),
+            files: vec![sdk::SkillPutFile {
+                path: "SKILL.md".to_owned(),
+                blob_id: blob.id,
+                executable: false,
+            }],
+        }])
+        .await?;
+
+    for _ in 0..80 {
+        if kernel.skills().get("mcp-remote-kit").is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mounted_root = kernel.skills().root_sha256();
+    local_node.wait_for_root(&mounted_root).await?;
+    remote_node.wait_for_root(&mounted_root).await?;
+
+    for dir in [&local_node.skills_dir, &remote_node.skills_dir] {
+        let content = std::fs::read_to_string(dir.join("mcp-remote-kit/SKILL.md"))?;
+        assert!(content.contains("# MCP Remote Kit"));
+    }
+
+    // Closing the publisher extension automatically unmounts & removes the mirrored skill everywhere.
+    mcp_conn.close().await;
+    for _ in 0..80 {
+        if kernel.skills().get("mcp-remote-kit").is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let unmounted_root = kernel.skills().root_sha256();
+    local_node.wait_for_root(&unmounted_root).await?;
+    remote_node.wait_for_root(&unmounted_root).await?;
+    assert!(!local_node.skills_dir.join("mcp-remote-kit").exists());
+    assert!(!remote_node.skills_dir.join("mcp-remote-kit").exists());
     Ok(())
 }

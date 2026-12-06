@@ -29,7 +29,7 @@ use rusqlite::{OptionalExtension as _, TransactionBehavior, params};
 
 use crate::digest::content_blob_id;
 use crate::fs::FsBlobCas;
-use crate::sqlite::codec::{i64_to_u64_sat, map_sqlite_err, u64_to_i64_sat};
+use crate::sqlite::codec::{i64_to_u64_sat, map_sqlite_err, prefix_upper_bound, u64_to_i64_sat};
 use crate::sqlite::db::SqliteDb;
 
 /// Durable `sqlite + fs` implementation of [`BlobStore`].
@@ -301,6 +301,48 @@ impl BlobStore for SqliteFsBlobStore {
             .await
     }
 
+    async fn clear_pins_by_prefix(&self, owner_prefix: &str) -> Result<u64> {
+        let prefix = validate_pin_owner(owner_prefix)?;
+        let upper = prefix_upper_bound(&prefix);
+        let now_ms = self.clock.now_ms();
+
+        self.db
+            .write_tx(move |tx| {
+                let affected = select_prefix_pinned_blobs(tx, &prefix, upper.as_deref())?;
+                if affected.is_empty() {
+                    return Ok(0);
+                }
+                let removed = if let Some(upper_bound) = upper.as_deref() {
+                    tx.execute(
+                        "DELETE FROM blob_pins WHERE owner >= ?1 AND owner < ?2",
+                        params![prefix.as_str(), upper_bound],
+                    )
+                    .map_err(|err| map_sqlite_err("delete prefix blob_pins", &err))?
+                } else {
+                    tx.execute(
+                        "DELETE FROM blob_pins WHERE owner >= ?1",
+                        params![prefix.as_str()],
+                    )
+                    .map_err(|err| map_sqlite_err("delete prefix blob_pins", &err))?
+                };
+                let mut refresh = tx
+                    .prepare_cached(
+                        "UPDATE blobs
+                         SET pinned = 0, last_touched_at = MAX(last_touched_at, ?2)
+                         WHERE id = ?1
+                           AND NOT EXISTS (SELECT 1 FROM blob_pins WHERE blob_id = ?1)",
+                    )
+                    .map_err(|err| map_sqlite_err("prepare clear_pins_by_prefix refresh", &err))?;
+                for id in &affected {
+                    refresh
+                        .execute(params![id.as_str(), now_ms])
+                        .map_err(|err| map_sqlite_err("refresh prefix cleared blob pin", &err))?;
+                }
+                Ok(u64::try_from(removed).unwrap_or(u64::MAX))
+            })
+            .await
+    }
+
     async fn delete_unpinned(&self, id: &BlobId) -> Result<bool> {
         let target = id.clone();
         let cas = self.cas.clone();
@@ -385,4 +427,36 @@ impl BlobStore for SqliteFsBlobStore {
             })
             .await
     }
+}
+
+fn select_prefix_pinned_blobs(
+    tx: &rusqlite::Transaction<'_>,
+    prefix: &str,
+    upper: Option<&str>,
+) -> Result<Vec<String>> {
+    let mut ids = Vec::new();
+    if let Some(upper_bound) = upper {
+        let mut select = tx
+            .prepare_cached(
+                "SELECT DISTINCT blob_id FROM blob_pins WHERE owner >= ?1 AND owner < ?2",
+            )
+            .map_err(|err| map_sqlite_err("prepare clear_pins_by_prefix select", &err))?;
+        let rows = select
+            .query_map(params![prefix, upper_bound], |row| row.get::<_, String>(0))
+            .map_err(|err| map_sqlite_err("select prefix owner blob pins", &err))?;
+        for item in rows {
+            ids.push(item.map_err(|err| map_sqlite_err("read prefix owner blob pin", &err))?);
+        }
+    } else {
+        let mut select = tx
+            .prepare_cached("SELECT DISTINCT blob_id FROM blob_pins WHERE owner >= ?1")
+            .map_err(|err| map_sqlite_err("prepare clear_pins_by_prefix select", &err))?;
+        let rows = select
+            .query_map(params![prefix], |row| row.get::<_, String>(0))
+            .map_err(|err| map_sqlite_err("select prefix owner blob pins", &err))?;
+        for item in rows {
+            ids.push(item.map_err(|err| map_sqlite_err("read prefix owner blob pin", &err))?);
+        }
+    }
+    Ok(ids)
 }

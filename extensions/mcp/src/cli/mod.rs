@@ -133,6 +133,7 @@ impl From<PinPolicyArg> for McpPinPolicy {
 
 /// Arguments for `om mcp add`.
 #[derive(Args)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct McpAddArgs {
     /// Unique server and `CapabilityGroup` name (`1..=30` ASCII `[a-zA-Z0-9_-]`, no `"__"`).
     pub name: String,
@@ -178,6 +179,15 @@ pub struct McpAddArgs {
     /// Exclude specific raw MCP tool name(s) (repeatable; overrides `--allow-tool`).
     #[arg(long = "deny-tool")]
     pub deny_tools: Vec<String>,
+    /// Disable automatic mounting of SEP-2640 skills advertised by this server.
+    #[arg(long = "no-skills")]
+    pub no_skills: bool,
+    /// Allow only specific raw SEP-2640 skill name(s) (repeatable).
+    #[arg(long = "allow-skill")]
+    pub allow_skills: Vec<String>,
+    /// Exclude specific raw SEP-2640 skill name(s) (repeatable; overrides `--allow-skill`).
+    #[arg(long = "deny-skill")]
+    pub deny_skills: Vec<String>,
     /// Anti-rug-pull manifest pinning policy (`warn`, `strict`, or `off`; defaults to `warn`).
     #[arg(long, value_enum, default_value_t = PinPolicyArg::Warn)]
     pub pin_policy: PinPolicyArg,
@@ -626,6 +636,9 @@ fn build_spec_and_secrets_from_add(args: &McpAddArgs) -> Result<(McpServerSpec, 
         instructions: args.instructions.clone(),
         allow_tools: args.allow_tools.clone(),
         deny_tools: args.deny_tools.clone(),
+        mount_skills: !args.no_skills,
+        allow_skills: args.allow_skills.clone(),
+        deny_skills: args.deny_skills.clone(),
         pin_policy: args.pin_policy.into(),
         request_timeout_secs: args.request_timeout_secs,
     };

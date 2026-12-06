@@ -869,11 +869,12 @@ async fn c4_before_input_reentrancy_is_rejected_without_deadlock() -> TestResult
         protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
         source: proto::event::Source::new(ext_src, "extension"),
         capability_groups: Vec::new(),
+        skills: Vec::new(),
         hooks: vec![HookMeta::new("reenter", HookPoint::BeforeInput).with_timeout_ms(2_000)],
         control_namespaces: Vec::new(),
         observe: None,
     };
-    let (session, mut out_rx, _) = gw.connect_extension("tok-ext", reg)?;
+    let (session, mut out_rx, _) = gw.connect_extension("tok-ext", reg).await?;
     let _ = out_rx.recv().await;
 
     let gw_hook = Arc::clone(&gw);
@@ -900,6 +901,7 @@ async fn c4_before_input_reentrancy_is_rejected_without_deadlock() -> TestResult
                     error: None,
                 },
             )
+            .await
             .map_err(|e| e.to_string())?;
         Ok::<_, String>(session)
     });
@@ -1028,13 +1030,16 @@ async fn h7_transactional_takeover_preserves_old_epoch_on_conflict_and_rejects_s
                 interrupt_policy: InterruptPolicy::Cancel,
             }],
         }],
+        skills: Vec::new(),
         hooks: Vec::new(),
         control_namespaces: namespaces,
         observe: None,
     };
 
     // Connect epoch 1 cleanly.
-    let (sess1, mut rx1, _) = gw.connect_extension("tok-ext", make_reg(vec!["demo".to_owned()]))?;
+    let (sess1, mut rx1, _) = gw
+        .connect_extension("tok-ext", make_reg(vec!["demo".to_owned()]))
+        .await?;
     assert_eq!(sess1.epoch(), 1);
     let _ = rx1.recv().await;
 
@@ -1043,13 +1048,16 @@ async fn h7_transactional_takeover_preserves_old_epoch_on_conflict_and_rejects_s
     gw.set_memory_token("tok-admin-ext", TokenPolicy::full(ext_src.clone()))?;
     assert!(
         gw.connect_extension("tok-admin-ext", make_reg(vec!["other-ns".to_owned()]))
+            .await
             .is_err()
     );
     assert_eq!(gw.extension_session_epoch(&ext_src), Some(1));
     assert!(!sess1.revoked_token().is_cancelled());
 
     // Now take over cleanly with epoch 2; epoch 1 is revoked and cannot spoof epoch 2 calls.
-    let (sess2, mut rx2, _) = gw.connect_extension("tok-ext", make_reg(vec!["demo".to_owned()]))?;
+    let (sess2, mut rx2, _) = gw
+        .connect_extension("tok-ext", make_reg(vec!["demo".to_owned()]))
+        .await?;
     assert_eq!(sess2.epoch(), 2);
     assert!(sess1.revoked_token().is_cancelled());
     let _ = rx2.recv().await;
@@ -1071,28 +1079,32 @@ async fn h7_transactional_takeover_preserves_old_epoch_on_conflict_and_rejects_s
     };
 
     // Stale epoch 1 attempts to spoof a result for epoch 2's call_id -> ignored (Handled(false))!
-    let spoof = gw.handle_extension_frame(
-        &sess1,
-        ExtensionClientFrame::CapabilityResult {
-            call_id: call_id.clone(),
-            parts: vec![Part::text("SPOOFED")],
-            is_error: false,
-        },
-    )?;
+    let spoof = gw
+        .handle_extension_frame(
+            &sess1,
+            ExtensionClientFrame::CapabilityResult {
+                call_id: call_id.clone(),
+                parts: vec![Part::text("SPOOFED")],
+                is_error: false,
+            },
+        )
+        .await?;
     assert!(matches!(
         spoof,
         kernel::gateway::ExtensionFrameAction::Handled(false)
     ));
 
     // Genuine epoch 2 completes the call cleanly.
-    let legit = gw.handle_extension_frame(
-        &sess2,
-        ExtensionClientFrame::CapabilityResult {
-            call_id,
-            parts: vec![Part::text("REAL_PONG")],
-            is_error: false,
-        },
-    )?;
+    let legit = gw
+        .handle_extension_frame(
+            &sess2,
+            ExtensionClientFrame::CapabilityResult {
+                call_id,
+                parts: vec![Part::text("REAL_PONG")],
+                is_error: false,
+            },
+        )
+        .await?;
     assert!(matches!(
         legit,
         kernel::gateway::ExtensionFrameAction::Handled(true)
@@ -1128,11 +1140,12 @@ async fn remote_control_namespace_propagates_actor_and_live_cancel() -> TestResu
         protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
         source: proto::event::Source::new(ext_src, "extension"),
         capability_groups: Vec::new(),
+        skills: Vec::new(),
         hooks: Vec::new(),
         control_namespaces: vec!["demo".to_owned()],
         observe: None,
     };
-    let (sess, mut out_rx, _) = gw.connect_extension("tok-ext", reg)?;
+    let (sess, mut out_rx, _) = gw.connect_extension("tok-ext", reg).await?;
     let _ = out_rx.recv().await;
 
     let cancel = kernel::CancelToken::new();

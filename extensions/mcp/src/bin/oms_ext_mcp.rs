@@ -38,6 +38,7 @@ async fn run() -> om_ext_mcp::Result<()> {
         protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
         source: env.runtime.source(),
         capability_groups: Vec::new(),
+        skills: Vec::new(),
         hooks: Vec::new(),
         observe: None,
         control_namespaces: vec![MCP_CONTROL_NAMESPACE.to_owned()],

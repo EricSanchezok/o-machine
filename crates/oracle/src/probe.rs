@@ -148,6 +148,10 @@ impl BlobStore for NullBlobStore {
         Ok(0)
     }
 
+    async fn clear_pins_by_prefix(&self, _owner_prefix: &str) -> kernel::Result<u64> {
+        Ok(0)
+    }
+
     async fn delete_unpinned(&self, _id: &BlobId) -> kernel::Result<bool> {
         Ok(false)
     }

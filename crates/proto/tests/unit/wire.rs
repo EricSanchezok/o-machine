@@ -137,6 +137,7 @@ fn extension_register_frame_round_trip() -> TestResult {
         protocol_version,
         source,
         capability_groups,
+        skills,
         hooks,
         observe,
         control_namespaces,
@@ -144,6 +145,7 @@ fn extension_register_frame_round_trip() -> TestResult {
     else {
         return Err("expected Register variant".into());
     };
+    assert_eq!(skills, Vec::new());
 
     assert_eq!(protocol_version, EXTENSION_PROTOCOL_VERSION);
     assert_eq!(source.id.as_str(), "node:macbook");

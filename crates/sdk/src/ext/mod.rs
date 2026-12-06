@@ -22,6 +22,7 @@ use proto::capability::CapabilityGroup;
 use proto::event::Part;
 use proto::hook::{HookInput, HookOutput};
 use proto::observe::{ObserveChannel, ObserveEvent, ObserveFilter};
+use proto::skill::RemoteSkillSpec;
 use proto::wire::{ExtensionRegistration, ExtensionServerFrame};
 use proto::{Actor, BotId, Value};
 use tokio::sync::Semaphore;
@@ -268,6 +269,11 @@ impl ExtensionClient {
     /// Atomically replaces this extension's exposed [`CapabilityGroup`]s without reconnecting.
     pub async fn sync_capabilities(&self, groups: Vec<CapabilityGroup>) -> Result<()> {
         self.conn.sender().sync_capabilities(groups).await
+    }
+
+    /// Atomically replaces this extension's mounted ephemeral [`RemoteSkillSpec`] trees without reconnecting.
+    pub async fn sync_skills(&self, skills: Vec<RemoteSkillSpec>) -> Result<()> {
+        self.conn.sender().sync_skills(skills).await
     }
 
     /// Dynamically updates or disables (`None`) this extension's live `ObserveFilter`.

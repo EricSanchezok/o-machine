@@ -7,8 +7,8 @@
 //! Delivered as two decoupled out-of-process binaries built on top of O-Machine's public
 //! Extension Plane (`WS /v1/extension`) and Control Plane Syscall boundaries (zero direct
 //! `kernel` dependency):
-//! - `oms-ext-mcp` (`host` feature): supervised extension runtime serving Upcall #1 (`Capability`)
-//!   and Upcall #4 (`Control` `"mcp.*"`) backed by `state.*`, `secret.*`, and `/v1/blobs`.
+//! - `oms-ext-mcp` (`host` feature): supervised extension runtime serving Upcalls (`Capability`,
+//!   `Skill`, and `Control` `"mcp.*"`) backed by `state.*`, `secret.*`, and `/v1/blobs`.
 //! - `om-mcp` (`client` feature): companion CLI automatically dispatched by `om mcp ...`.
 
 pub mod contract;
@@ -30,6 +30,8 @@ mod oauth;
 #[cfg(feature = "host")]
 pub mod schema;
 #[cfg(feature = "host")]
+pub mod skills;
+#[cfg(feature = "host")]
 mod supervisor;
 #[cfg(feature = "host")]
 pub mod vault;
@@ -40,8 +42,9 @@ pub use contract::{
     MCP_CONTROL_NAMESPACE, MCP_STATE_PREFIX, McpAuthBeginRequest, McpAuthBeginResult,
     McpAuthCompleteRequest, McpAuthCompleteResult, McpDeleteResult, McpError, McpImportEntry,
     McpOAuthSpec, McpPinPolicy, McpPinStatus, McpPutResult, McpRevokeAuthResult, McpSecretUpdate,
-    McpServerDetail, McpServerSpec, McpServerState, McpServerSummary, McpToolSummary,
-    McpTransportSpec, Result, parse_import_manifest, validate_server_spec,
+    McpServerDetail, McpServerSpec, McpServerState, McpServerSummary, McpSkillMountStatus,
+    McpSkillSummary, McpToolSummary, McpTransportSpec, Result, parse_import_manifest,
+    validate_server_spec,
 };
 #[cfg(feature = "host")]
 pub use host_port::{GatewayMcpHostPort, McpHostPort};

@@ -170,6 +170,15 @@ pub struct McpServerSpec {
     /// Optional raw MCP tool name denylist (takes precedence over `allow_tools`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deny_tools: Vec<String>,
+    /// Whether SEP-2640 skills advertised by this server are mounted as ephemeral remote skills (default `true`).
+    #[serde(default = "default_true")]
+    pub mount_skills: bool,
+    /// Optional raw MCP skill name allowlist (empty = allow all non-denied skills).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_skills: Vec<String>,
+    /// Optional raw MCP skill name denylist (takes precedence over `allow_skills`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny_skills: Vec<String>,
     /// Anti-rug-pull manifest pinning policy (defaults to [`McpPinPolicy::Warn`]).
     #[serde(default)]
     pub pin_policy: McpPinPolicy,
@@ -264,6 +273,40 @@ pub struct McpToolSummary {
     pub description: String,
 }
 
+/// Mount state of one SEP-2640 skill discovered on an MCP server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpSkillMountStatus {
+    /// Integrity-verified, uploaded to `BlobStore`, and published via `SkillsSync`.
+    Mounted,
+    /// Discovered on the MCP server but blocked by `Strict` anti-rug-pull pinning.
+    BlockedByPin,
+    /// Skipped due to policy filtering, dynamic manifest, invalid metadata, or integrity failure.
+    Skipped,
+}
+
+/// Summary of one SEP-2640 skill discovered on an MCP server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSkillSummary {
+    /// Original skill name advertised in `skills/list`.
+    pub raw_name: String,
+    /// Mounted O-Machine skill identifier (equals `raw_name` under clean naming).
+    pub mounted_name: String,
+    /// Upstream `skill://.../SKILL.md` resource URI.
+    pub uri: String,
+    /// High-level Tier-1 description.
+    pub description: String,
+    /// Number of content-addressed files declared in this skill.
+    pub file_count: usize,
+    /// Aggregate raw byte size across all files in this skill.
+    pub total_bytes: u64,
+    /// Current mount state of this skill.
+    pub status: McpSkillMountStatus,
+    /// Diagnostic reason when `status == McpSkillMountStatus::Skipped`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_reason: Option<String>,
+}
+
 /// Compact operational overview returned by `mcp.list` and mutations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServerSummary {
@@ -281,6 +324,9 @@ pub struct McpServerSummary {
     pub state: McpServerState,
     /// Number of currently discovered/mounted tools.
     pub tools_count: usize,
+    /// Number of currently mounted SEP-2640 skills.
+    #[serde(default)]
+    pub skills_count: usize,
     /// Anti-rug-pull policy.
     pub pin_policy: McpPinPolicy,
     /// Current manifest verification state.
@@ -319,6 +365,9 @@ pub struct McpServerDetail {
     /// Currently discovered/mounted tools.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<McpToolSummary>,
+    /// Currently discovered/mounted SEP-2640 skills.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<McpSkillSummary>,
     /// Rolling diagnostic tail of `stdio` child `stderr` lines (bounded, never secrets).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stderr_tail: Vec<String>,
@@ -625,6 +674,9 @@ fn parse_standard_mcp_server_entry(raw_name: &str, item: &Value) -> Result<McpIm
         instructions: None,
         allow_tools: Vec::new(),
         deny_tools: Vec::new(),
+        mount_skills: true,
+        allow_skills: Vec::new(),
+        deny_skills: Vec::new(),
         pin_policy: McpPinPolicy::Warn,
         request_timeout_secs: None,
     };

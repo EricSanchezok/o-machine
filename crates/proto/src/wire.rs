@@ -11,6 +11,7 @@ use crate::capability::CapabilityGroup;
 use crate::event::{Event, Part, Priority, Source};
 use crate::hook::{HookInput, HookMeta, HookOutput};
 use crate::observe::{ObserveChannel, ObserveEvent, ObserveFilter};
+use crate::skill::RemoteSkillSpec;
 use crate::{Map, Value};
 
 /// Negotiated Extension Plane protocol version during the `v0.x` stabilization phase.
@@ -122,13 +123,16 @@ pub struct ExtensionRegistration {
     /// Upcall #1: initial capability groups exposed by this extension.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capability_groups: Vec<CapabilityGroup>,
-    /// Upcall #2: synchronous boundary hooks mounted by this extension.
+    /// Upcall #2: initial ephemeral remote skills mounted by this extension.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<RemoteSkillSpec>,
+    /// Upcall #3: synchronous boundary hooks mounted by this extension.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hooks: Vec<HookMeta>,
-    /// Upcall #3: optional asynchronous read-only `Observe` event subscription filter.
+    /// Upcall #4: optional asynchronous read-only `Observe` event subscription filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observe: Option<ObserveFilter>,
-    /// Upcall #4: non-reserved Control Plane `<namespace>.*` prefixes claimed by this extension.
+    /// Upcall #5: non-reserved Control Plane `<namespace>.*` prefixes claimed by this extension.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub control_namespaces: Vec<String>,
 }
@@ -141,6 +145,7 @@ impl ExtensionRegistration {
             protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
             source,
             capability_groups: Vec::new(),
+            skills: Vec::new(),
             hooks: Vec::new(),
             observe: None,
             control_namespaces: Vec::new(),
@@ -151,6 +156,13 @@ impl ExtensionRegistration {
     #[must_use]
     pub fn with_capability_groups(mut self, groups: Vec<CapabilityGroup>) -> Self {
         self.capability_groups = groups;
+        self
+    }
+
+    /// Declares initial ephemeral [`RemoteSkillSpec`] trees mounted by this extension.
+    #[must_use]
+    pub fn with_skills(mut self, skills: Vec<RemoteSkillSpec>) -> Self {
+        self.skills = skills;
         self
     }
 
@@ -189,6 +201,8 @@ pub enum ExtensionClientFrame {
 
     /// Upcall #1: atomically replaces this session's registered capability groups without reconnecting.
     CapabilitiesSync { groups: Vec<CapabilityGroup> },
+    /// Upcall #2: atomically replaces this session's mounted ephemeral remote skills without reconnecting.
+    SkillsSync { skills: Vec<RemoteSkillSpec> },
     /// Upcall #1: liveness heartbeat resetting the sliding `capability_idle_timeout` watchdog.
     CapabilityProgress {
         call_id: String,

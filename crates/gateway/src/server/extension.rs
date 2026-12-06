@@ -122,7 +122,11 @@ async fn serve_extension_socket(
                         return false;
                     }
                 };
-                match kernel.gateway().handle_extension_frame(session, frame) {
+                match kernel
+                    .gateway()
+                    .handle_extension_frame(session, frame)
+                    .await
+                {
                     Ok(ExtensionFrameAction::Handled(_)) => true,
                     Ok(ExtensionFrameAction::SetObserve(sub)) => {
                         let _ = observe_ctrl_tx.send(sub);
@@ -278,7 +282,7 @@ async fn await_initial_register(
         };
 
         if let ExtensionClientFrame::Register(reg) = frame {
-            match state.kernel.gateway().connect_extension(token, reg) {
+            match state.kernel.gateway().connect_extension(token, reg).await {
                 Ok(triple) => return Some(triple),
                 Err(err) => {
                     close_with_reason(state, socket, 1008, &err.to_string()).await;

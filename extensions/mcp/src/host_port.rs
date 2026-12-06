@@ -12,8 +12,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use proto::capability::CapabilityGroup;
 use proto::event::BlobData;
+use proto::skill::RemoteSkillSpec;
 use proto::{BlobId, SourceId, Value};
-use sdk::{ExtensionSender, OMachineClient};
+use sdk::{ExtensionSender, GatewayError, OMachineClient};
 use zeroize::Zeroize as _;
 
 use crate::contract::{McpError, Result};
@@ -48,12 +49,19 @@ pub trait McpHostPort: Send + Sync + 'static {
     /// Deletes one host `SecretStore` key from the extension's isolated namespace (`"mcp"`).
     async fn secret_delete(&self, key: &str) -> Result<bool>;
 
+    /// Checks whether a content-addressed blob already exists in the host `BlobStore` (`HEAD /v1/blobs/{id}`).
+    async fn head_blob(&self, id: &BlobId) -> Result<bool>;
+
     /// Uploads a raw binary attachment to the host `BlobStore` and returns its [`BlobId`].
     async fn upload_blob(&self, blob: BlobData) -> Result<BlobId>;
 
     /// Atomically publishes the full list of currently active MCP [`CapabilityGroup`]s over
     /// `WS /v1/extension` (`CapabilitiesSync`).
     async fn sync_capability_groups(&self, groups: Vec<CapabilityGroup>) -> Result<()>;
+
+    /// Atomically publishes the full list of currently active MCP [`RemoteSkillSpec`] trees over
+    /// `WS /v1/extension` (`SkillsSync`).
+    async fn sync_skills(&self, skills: Vec<RemoteSkillSpec>) -> Result<()>;
 }
 
 /// Production [`McpHostPort`] backed by [`OMachineClient`] (Syscalls + `/v1/blobs`) and
@@ -163,6 +171,16 @@ impl McpHostPort for GatewayMcpHostPort {
             .map_err(|err| McpError::Vault(format!("secret.delete '{key}' failed: {err}")))
     }
 
+    async fn head_blob(&self, id: &BlobId) -> Result<bool> {
+        match self.omachine.blobs().head(id).await {
+            Ok(_) => Ok(true),
+            Err(GatewayError::NotFound(_)) => Ok(false),
+            Err(err) => Err(McpError::Transport(format!(
+                "blob head '{id}' failed: {err}"
+            ))),
+        }
+    }
+
     async fn upload_blob(&self, blob: BlobData) -> Result<BlobId> {
         let receipt = self
             .omachine
@@ -178,6 +196,13 @@ impl McpHostPort for GatewayMcpHostPort {
             .sync_capabilities(groups)
             .await
             .map_err(|err| McpError::Transport(format!("capabilities_sync failed: {err}")))
+    }
+
+    async fn sync_skills(&self, skills: Vec<RemoteSkillSpec>) -> Result<()> {
+        self.sender
+            .sync_skills(skills)
+            .await
+            .map_err(|err| McpError::Transport(format!("skills_sync failed: {err}")))
     }
 }
 

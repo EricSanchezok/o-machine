@@ -185,6 +185,7 @@ fn connect_mcp_extension(
         protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
         source: Source::new(source.clone(), "extension"),
         capability_groups: Vec::new(),
+        skills: Vec::new(),
         hooks: Vec::new(),
         observe: None,
         control_namespaces: vec![MCP_CONTROL_NAMESPACE.to_owned()],
@@ -239,7 +240,11 @@ async fn start_stdio_gateway(
         ext_token,
         TokenPolicy::extension(ExtensionPermissions {
             extension_id: ExtensionId::new("mcp")?,
-            upcalls: BTreeSet::from([UpcallKind::Capability, UpcallKind::Control]),
+            upcalls: BTreeSet::from([
+                UpcallKind::Capability,
+                UpcallKind::Skill,
+                UpcallKind::Control,
+            ]),
             syscalls: BTreeSet::from([SyscallScope::Storage, SyscallScope::Secrets]),
             hook_points: BTreeSet::new(),
             control_namespaces: BTreeSet::from([MCP_CONTROL_NAMESPACE.to_owned()]),
@@ -309,6 +314,9 @@ async fn run_stdio_e2e_test() -> Result<(), Box<dyn Error>> {
         instructions: None,
         allow_tools: Vec::new(),
         deny_tools: Vec::new(),
+        mount_skills: true,
+        allow_skills: Vec::new(),
+        deny_skills: Vec::new(),
         pin_policy: McpPinPolicy::Warn,
         request_timeout_secs: Some(15),
     };

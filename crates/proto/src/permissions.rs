@@ -228,6 +228,8 @@ impl fmt::Display for PlaneAccess {
 pub enum UpcallKind {
     /// Register [`crate::capability::CapabilityGroup`] tools.
     Capability,
+    /// Mount ephemeral session-scoped remote [`crate::skill::RemoteSkillSpec`] trees.
+    Skill,
     /// Register synchronous boundary hooks on allowed [`HookPoint`]s.
     Hook,
     /// Subscribe to asynchronous read-only [`crate::observe::ObserveEvent`] streams.
@@ -238,7 +240,13 @@ pub enum UpcallKind {
 
 impl UpcallKind {
     /// All canonical Upcall slots in deterministic display order.
-    pub const ALL: [Self; 4] = [Self::Capability, Self::Hook, Self::Observe, Self::Control];
+    pub const ALL: [Self; 5] = [
+        Self::Capability,
+        Self::Skill,
+        Self::Hook,
+        Self::Observe,
+        Self::Control,
+    ];
 
     /// Stable lowercase label matching serde and `extension.toml`.
     #[inline]
@@ -246,6 +254,7 @@ impl UpcallKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Capability => "capability",
+            Self::Skill => "skill",
             Self::Hook => "hook",
             Self::Observe => "observe",
             Self::Control => "control",
