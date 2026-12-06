@@ -222,7 +222,9 @@ impl Gateway {
         token: &str,
         mut source: Source,
     ) -> Result<(DataSession, mpsc::Receiver<DataServerFrame>)> {
-        let (token_id, policy) = self.tokens.authenticate_with_id(token)?;
+        let (token_id, policy) = self
+            .tokens
+            .authenticate_with_id(token, self.clock.now_ms())?;
         if !policy.planes.data {
             return Err(KernelError::Unauthorized(format!(
                 "token for '{}' lacks data-plane permission",

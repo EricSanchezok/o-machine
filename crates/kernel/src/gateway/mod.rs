@@ -182,7 +182,10 @@ impl Gateway {
     /// Reloads persisted bearer tokens, active pairing tickets, runtime config & static slot
     /// overrides, and crash-interrupted `Channel` inputs.
     pub(crate) async fn reload_and_recover(&self) -> Result<usize> {
-        let token_count = self.tokens.reload_from_state(self.state.as_ref()).await?;
+        let token_count = self
+            .tokens
+            .reload_from_state(self.state.as_ref(), self.clock.now_ms())
+            .await?;
         let _ = self
             .pairings
             .reload_from_state(self.state.as_ref(), self.clock.now_ms())
@@ -475,7 +478,9 @@ impl Gateway {
         token: &str,
         filter: ObserveFilter,
     ) -> Result<(ObserveSubscription, CancelToken, SourceId)> {
-        let (_, policy, revoked) = self.tokens.authenticate_with_revocation(token)?;
+        let (_, policy, revoked) = self
+            .tokens
+            .authenticate_with_revocation(token, self.clock.now_ms())?;
         if !policy.planes.control || policy.extension.is_some() {
             return Err(KernelError::Unauthorized(format!(
                 "token for '{}' lacks read-only control observe permission",
@@ -631,9 +636,9 @@ impl Gateway {
         req: ControlRequest,
         cancel: &CancelToken,
     ) -> ControlResponse {
-        let (policy, token_revoked) =
+        let (caller_token_id, policy, token_revoked) =
             match self.require_control_permission_with_revocation(token, &req.op) {
-                Ok(pair) => pair,
+                Ok(triple) => triple,
                 Err(err) => {
                     return ControlResponse {
                         ok: false,
@@ -646,7 +651,16 @@ impl Gateway {
                 }
             };
 
-        match dispatch_control_op(self, &policy, &token_revoked, cancel, &req.op, req.payload).await
+        match dispatch_control_op(
+            self,
+            &caller_token_id,
+            &policy,
+            &token_revoked,
+            cancel,
+            &req.op,
+            req.payload,
+        )
+        .await
         {
             Ok(payload) => ControlResponse { ok: true, payload },
             Err(err) => ControlResponse {
@@ -664,13 +678,15 @@ impl Gateway {
         &self,
         token: &str,
         op: &str,
-    ) -> Result<(TokenPolicy, CancelToken)> {
-        let (_id, policy, revoked) = self.tokens.authenticate_with_revocation(token)?;
+    ) -> Result<(String, TokenPolicy, CancelToken)> {
+        let (id, policy, revoked) = self
+            .tokens
+            .authenticate_with_revocation(token, self.clock.now_ms())?;
         if policy.planes.control {
-            return Ok((policy, revoked));
+            return Ok((id, policy, revoked));
         }
         if policy.planes.extension && is_public_readonly_control_op(op) {
-            return Ok((policy, revoked));
+            return Ok((id, policy, revoked));
         }
         Err(KernelError::Unauthorized(format!(
             "token for '{}' lacks control-plane permission for '{op}'",

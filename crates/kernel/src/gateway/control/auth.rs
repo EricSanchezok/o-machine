@@ -9,6 +9,7 @@ use std::time::Duration;
 use proto::Value;
 use proto::identity::{IdentityProfilePatch, IdentitySignRequest};
 use proto::pairing::CreatePairingRequest;
+use proto::permissions::{CreateTokenRequest, RotateTokenRequest};
 use serde_json::json;
 
 use super::required_str;
@@ -19,12 +20,15 @@ use crate::gateway::pairing::PairingPolicy;
 
 pub(super) async fn dispatch(
     gw: &Gateway,
+    caller_token_id: &str,
     policy: &TokenPolicy,
     op: &str,
     payload: Value,
 ) -> Result<Value> {
     match op {
-        "token.list" => Ok(json!({ "tokens": gw.tokens.list_summaries() })),
+        "token.list" => Ok(json!({ "tokens": gw.list_token_summaries() })),
+        "token.create" => handle_token_create(gw, payload).await,
+        "token.rotate" => handle_token_rotate(gw, caller_token_id, payload).await,
         "token.put" => handle_token_put(gw, &payload).await,
         "token.revoke" => {
             let id = required_str(&payload, "id")?;
@@ -64,6 +68,27 @@ pub(super) async fn dispatch(
     }
 }
 
+async fn handle_token_create(gw: &Gateway, payload: Value) -> Result<Value> {
+    let req: CreateTokenRequest = serde_json::from_value(payload)
+        .map_err(|e| KernelError::InvalidArgument(format!("invalid token.create payload: {e}")))?;
+    let created = gw.create_token(req).await?;
+    serde_json::to_value(&created)
+        .map_err(|e| KernelError::InvalidArgument(format!("serialize token.create failed: {e}")))
+}
+
+async fn handle_token_rotate(gw: &Gateway, caller_token_id: &str, payload: Value) -> Result<Value> {
+    let req: RotateTokenRequest = if payload.is_null() {
+        RotateTokenRequest::default()
+    } else {
+        serde_json::from_value(payload).map_err(|e| {
+            KernelError::InvalidArgument(format!("invalid token.rotate payload: {e}"))
+        })?
+    };
+    let rotated = gw.rotate_token(caller_token_id, req).await?;
+    serde_json::to_value(&rotated)
+        .map_err(|e| KernelError::InvalidArgument(format!("serialize token.rotate failed: {e}")))
+}
+
 async fn handle_token_put(gw: &Gateway, payload: &Value) -> Result<Value> {
     let id = required_str(payload, "id")?;
     let policy_val = payload
@@ -89,7 +114,14 @@ async fn handle_token_put(gw: &Gateway, payload: &Value) -> Result<Value> {
     };
 
     gw.tokens
-        .put_persisted_token(gw.state.as_ref(), id, digest, policy.clone())
+        .put_persisted_token(
+            gw.state.as_ref(),
+            id,
+            digest,
+            policy.clone(),
+            gw.clock.now_ms(),
+            None,
+        )
         .await?;
     Ok(json!({ "id": id, "policy": policy, "persisted": true }))
 }

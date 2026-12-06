@@ -46,7 +46,9 @@ pub use extension::{
 pub use id::{BlobId, BotId, ExtensionId, IdError, MACHINE_ID_PREFIX, MachineId, SourceId};
 pub use oracle::ORACLE_CONTROL_NAMESPACE;
 pub use permissions::{
-    ExtensionPermissions, PlaneAccess, SyscallScope, TokenPolicy, TokenSummary, UpcallKind,
+    CreateTokenRequest, CreatedToken, ExtensionPermissions, MAX_TOKEN_ROTATE_GRACE_SECS,
+    MAX_TOKEN_TTL_SECS, PlaneAccess, RotateTokenRequest, RotatedToken, SyscallScope, TokenPolicy,
+    TokenSummary, UpcallKind,
 };
 
 /// Dynamic JSON value shared across structured payloads and arguments.

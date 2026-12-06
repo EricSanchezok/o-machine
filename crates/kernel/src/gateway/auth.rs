@@ -6,9 +6,14 @@
 //! and `StateStore`-backed hot-reloadable `TokenStore`.
 
 use std::fmt::Write as _;
-use std::sync::RwLock;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, RwLock};
 
 use proto::SourceId;
+use proto::permissions::{
+    CreateTokenRequest, CreatedToken, MAX_TOKEN_ROTATE_GRACE_SECS, MAX_TOKEN_TTL_SECS,
+    RotateTokenRequest, RotatedToken,
+};
 pub use proto::permissions::{TokenPolicy, TokenSummary};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -16,16 +21,24 @@ use sha2::{Digest as _, Sha256};
 use crate::cancel::CancelToken;
 use crate::error::{KernelError, Result};
 use crate::gateway::Gateway;
+use crate::identity::generate_random_secret;
 use crate::store::StateStore;
 
 /// `StateStore` key prefix storing hashed [`PersistedTokenRecord`] entries (`kernel:auth:token:<id>`).
 pub(super) const TOKEN_STATE_PREFIX: &str = "kernel:auth:token:";
+const UNSET_TIMESTAMP: i64 = i64::MIN;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedTokenRecord {
     id: String,
     sha256_hex: String,
     policy: TokenPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    created_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_used_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires_at: Option<i64>,
 }
 
 #[derive(Clone)]
@@ -34,7 +47,33 @@ struct TokenRecord {
     digest: [u8; 32],
     policy: TokenPolicy,
     persisted: bool,
+    created_at: Option<i64>,
+    last_used_at: Arc<AtomicI64>,
+    last_persisted_used_at: Arc<AtomicI64>,
+    expires_at: Option<i64>,
     revoked: CancelToken,
+}
+
+impl TokenRecord {
+    fn is_expired(&self, now_ms: i64) -> bool {
+        self.expires_at.is_some_and(|exp| now_ms >= exp)
+    }
+
+    fn current_last_used_at(&self) -> Option<i64> {
+        let raw = self.last_used_at.load(Ordering::Relaxed);
+        (raw != UNSET_TIMESTAMP).then_some(raw)
+    }
+
+    fn summary(&self) -> TokenSummary {
+        TokenSummary {
+            id: self.id.clone(),
+            persisted: self.persisted,
+            policy: self.policy.clone(),
+            created_at: self.created_at,
+            last_used_at: self.current_last_used_at(),
+            expires_at: self.expires_at,
+        }
+    }
 }
 
 /// Thread-safe bearer-token directory storing only 32-byte SHA-256 digests and verifying
@@ -62,7 +101,12 @@ impl TokenStore {
         Self::default()
     }
 
-    pub(super) fn set_memory_token(&self, raw_token: &str, policy: TokenPolicy) -> Result<()> {
+    pub(super) fn set_memory_token(
+        &self,
+        raw_token: &str,
+        policy: TokenPolicy,
+        now_ms: i64,
+    ) -> Result<()> {
         if raw_token.is_empty() {
             return Err(KernelError::InvalidArgument(
                 "bearer 'token' must not be empty".to_owned(),
@@ -95,6 +139,10 @@ impl TokenStore {
                 digest,
                 policy,
                 persisted: false,
+                created_at: Some(now_ms),
+                last_used_at: Arc::new(AtomicI64::new(UNSET_TIMESTAMP)),
+                last_persisted_used_at: Arc::new(AtomicI64::new(UNSET_TIMESTAMP)),
+                expires_at: None,
                 revoked: CancelToken::new(),
             });
         }
@@ -131,6 +179,7 @@ impl TokenStore {
     pub(super) fn authenticate_with_revocation(
         &self,
         raw_token: &str,
+        now_ms: i64,
     ) -> Result<(String, TokenPolicy, CancelToken)> {
         let candidate = sha256_digest(raw_token.as_bytes());
         let records = self
@@ -138,26 +187,45 @@ impl TokenStore {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        let mut matched: Option<(String, TokenPolicy, CancelToken)> = None;
+        let mut matched: Option<(String, TokenPolicy, CancelToken, bool, Arc<AtomicI64>)> = None;
         for rec in records.iter() {
             if ct_eq_32(&candidate, &rec.digest) {
-                matched = Some((rec.id.clone(), rec.policy.clone(), rec.revoked.clone()));
+                matched = Some((
+                    rec.id.clone(),
+                    rec.policy.clone(),
+                    rec.revoked.clone(),
+                    rec.is_expired(now_ms),
+                    Arc::clone(&rec.last_used_at),
+                ));
             }
         }
 
         if raw_token.is_empty() {
             return Err(KernelError::Unauthorized("missing bearer token".to_owned()));
         }
-        matched.ok_or_else(|| KernelError::Unauthorized("invalid bearer token".to_owned()))
+        let Some((id, policy, revoked, expired, last_used_at)) = matched else {
+            return Err(KernelError::Unauthorized("invalid bearer token".to_owned()));
+        };
+        if expired {
+            return Err(KernelError::Unauthorized(
+                "bearer token has expired".to_owned(),
+            ));
+        }
+        last_used_at.fetch_max(now_ms, Ordering::Relaxed);
+        Ok((id, policy, revoked))
     }
 
-    pub(super) fn authenticate_with_id(&self, raw_token: &str) -> Result<(String, TokenPolicy)> {
-        self.authenticate_with_revocation(raw_token)
+    pub(super) fn authenticate_with_id(
+        &self,
+        raw_token: &str,
+        now_ms: i64,
+    ) -> Result<(String, TokenPolicy)> {
+        self.authenticate_with_revocation(raw_token, now_ms)
             .map(|(id, policy, _)| (id, policy))
     }
 
-    pub(super) fn authenticate(&self, raw_token: &str) -> Result<TokenPolicy> {
-        self.authenticate_with_id(raw_token)
+    pub(super) fn authenticate(&self, raw_token: &str, now_ms: i64) -> Result<TokenPolicy> {
+        self.authenticate_with_id(raw_token, now_ms)
             .map(|(_, policy)| policy)
     }
 
@@ -167,7 +235,9 @@ impl TokenStore {
         id: &str,
         digest: [u8; 32],
         policy: TokenPolicy,
-    ) -> Result<()> {
+        created_at: i64,
+        expires_at: Option<i64>,
+    ) -> Result<TokenSummary> {
         validate_token_id(id)?;
         {
             let records = self
@@ -189,24 +259,192 @@ impl TokenStore {
             id: id.to_owned(),
             sha256_hex: hex_encode(&digest),
             policy: policy.clone(),
+            created_at: Some(created_at),
+            last_used_at: None,
+            expires_at,
         };
         let key = format!("{TOKEN_STATE_PREFIX}{id}");
         state.set_typed(&key, &record).await?;
 
+        let new_rec = TokenRecord {
+            id: id.to_owned(),
+            digest,
+            policy,
+            persisted: true,
+            created_at: Some(created_at),
+            last_used_at: Arc::new(AtomicI64::new(UNSET_TIMESTAMP)),
+            last_persisted_used_at: Arc::new(AtomicI64::new(UNSET_TIMESTAMP)),
+            expires_at,
+            revoked: CancelToken::new(),
+        };
+        let summary = new_rec.summary();
         let mut records = self
             .records
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Replace any previous record for `id` and drop any in-memory shadow sharing `digest`.
         records.retain(|rec| rec.id != id && (rec.persisted || !ct_eq_32(&rec.digest, &digest)));
-        records.push(TokenRecord {
-            id: id.to_owned(),
-            digest,
-            policy,
-            persisted: true,
-            revoked: CancelToken::new(),
-        });
-        Ok(())
+        records.push(new_rec);
+        Ok(summary)
+    }
+
+    pub(super) async fn tighten_persisted_expiry(
+        &self,
+        state: &dyn StateStore,
+        id: &str,
+        new_expires_at: i64,
+    ) -> Result<Option<i64>> {
+        let snapshot = {
+            let records = self
+                .records
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            records
+                .iter()
+                .find(|rec| rec.persisted && rec.id == id)
+                .cloned()
+        };
+        let Some(rec) = snapshot else {
+            return Ok(None);
+        };
+        let effective = rec
+            .expires_at
+            .map_or(new_expires_at, |cur| cur.min(new_expires_at));
+        let persisted = PersistedTokenRecord {
+            id: rec.id.clone(),
+            sha256_hex: hex_encode(&rec.digest),
+            policy: rec.policy.clone(),
+            created_at: rec.created_at,
+            last_used_at: rec.current_last_used_at(),
+            expires_at: Some(effective),
+        };
+        let key = format!("{TOKEN_STATE_PREFIX}{id}");
+        state.set_typed(&key, &persisted).await?;
+
+        let mut records = self
+            .records
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(live) = records
+            .iter_mut()
+            .find(|r| r.persisted && r.id == id && ct_eq_32(&r.digest, &rec.digest))
+        {
+            live.expires_at = Some(effective);
+            if let Some(used) = persisted.last_used_at {
+                live.last_persisted_used_at
+                    .fetch_max(used, Ordering::Relaxed);
+            }
+        }
+        Ok(Some(effective))
+    }
+
+    pub(super) fn get_persisted_snapshot(
+        &self,
+        id: &str,
+        now_ms: i64,
+    ) -> Result<Option<(TokenPolicy, Option<i64>, bool)>> {
+        let records = self
+            .records
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(rec) = records.iter().find(|rec| rec.id == id) else {
+            return Ok(None);
+        };
+        if !rec.persisted {
+            return Err(KernelError::InvalidArgument(format!(
+                "in-memory token '{id}' cannot be rotated"
+            )));
+        }
+        Ok(Some((
+            rec.policy.clone(),
+            rec.expires_at,
+            rec.is_expired(now_ms),
+        )))
+    }
+
+    pub(super) async fn flush_last_used(
+        &self,
+        state: &dyn StateStore,
+        min_interval_ms: i64,
+    ) -> Result<usize> {
+        let dirty: Vec<(TokenRecord, i64)> = {
+            let records = self
+                .records
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            records
+                .iter()
+                .filter(|rec| rec.persisted)
+                .filter_map(|rec| {
+                    let live = rec.last_used_at.load(Ordering::Relaxed);
+                    if live == UNSET_TIMESTAMP {
+                        return None;
+                    }
+                    let persisted = rec.last_persisted_used_at.load(Ordering::Relaxed);
+                    let needs_flush = persisted == UNSET_TIMESTAMP
+                        || live.saturating_sub(persisted) >= min_interval_ms;
+                    needs_flush.then(|| (rec.clone(), live))
+                })
+                .collect()
+        };
+
+        let mut flushed = 0_usize;
+        for (rec, used_ms) in dirty {
+            let key = format!("{TOKEN_STATE_PREFIX}{}", rec.id);
+            let Some(mut stored) = state.get_typed::<PersistedTokenRecord>(&key).await? else {
+                continue;
+            };
+            if stored.sha256_hex != hex_encode(&rec.digest) {
+                continue;
+            }
+            if stored.last_used_at.is_some_and(|prev| prev >= used_ms) {
+                rec.last_persisted_used_at
+                    .fetch_max(used_ms, Ordering::Relaxed);
+                continue;
+            }
+            stored.last_used_at = Some(used_ms);
+            state.set_typed(&key, &stored).await?;
+            rec.last_persisted_used_at
+                .fetch_max(used_ms, Ordering::Relaxed);
+            flushed += 1;
+        }
+        Ok(flushed)
+    }
+
+    pub(super) async fn purge_expired(
+        &self,
+        state: &dyn StateStore,
+        now_ms: i64,
+    ) -> Result<Vec<(String, CancelToken)>> {
+        let expired: Vec<(String, bool, CancelToken)> = {
+            let mut records = self
+                .records
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut removed = Vec::new();
+            records.retain(|rec| {
+                if rec.is_expired(now_ms) {
+                    removed.push((rec.id.clone(), rec.persisted, rec.revoked.clone()));
+                    false
+                } else {
+                    true
+                }
+            });
+            removed
+        };
+
+        let mut out = Vec::with_capacity(expired.len());
+        for (id, persisted, revoked) in expired {
+            if persisted {
+                let key = format!("{TOKEN_STATE_PREFIX}{id}");
+                if let Err(err) = state.delete(&key).await {
+                    tracing::warn!(token_id = %id, error = %err, "failed to prune expired token from state store");
+                }
+            }
+            revoked.cancel();
+            out.push((id, revoked));
+        }
+        Ok(out)
     }
 
     pub(super) async fn revoke_persisted_token(
@@ -240,23 +478,40 @@ impl TokenStore {
         Ok(!removed.is_empty())
     }
 
-    pub(super) async fn reload_from_state(&self, state: &dyn StateStore) -> Result<usize> {
+    pub(super) async fn reload_from_state(
+        &self,
+        state: &dyn StateStore,
+        now_ms: i64,
+    ) -> Result<usize> {
         let rows = state.scan_all(TOKEN_STATE_PREFIX).await?;
         let mut loaded = Vec::with_capacity(rows.len());
-        for (_key, val) in rows {
+        let mut expired_keys = Vec::new();
+        for (key, val) in rows {
             let parsed: PersistedTokenRecord =
                 serde_json::from_value(val).map_err(|err| KernelError::Store {
                     kind: crate::error::StoreErrorKind::Serialization,
                     message: format!("corrupt persisted token record: {err}"),
                 })?;
+            if parsed.expires_at.is_some_and(|exp| now_ms >= exp) {
+                expired_keys.push(key);
+                continue;
+            }
             let digest = parse_sha256_hex(&parsed.sha256_hex)?;
+            let last_used = parsed.last_used_at.unwrap_or(UNSET_TIMESTAMP);
             loaded.push(TokenRecord {
                 id: parsed.id,
                 digest,
                 policy: parsed.policy,
                 persisted: true,
+                created_at: parsed.created_at,
+                last_used_at: Arc::new(AtomicI64::new(last_used)),
+                last_persisted_used_at: Arc::new(AtomicI64::new(last_used)),
+                expires_at: parsed.expires_at,
                 revoked: CancelToken::new(),
             });
+        }
+        for key in expired_keys {
+            let _ = state.delete(&key).await;
         }
 
         let count = loaded.len();
@@ -272,11 +527,13 @@ impl TokenStore {
         Ok(count)
     }
 
-    pub(super) fn len(&self) -> usize {
+    pub(super) fn len(&self, now_ms: i64) -> usize {
         self.records
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
+            .iter()
+            .filter(|rec| !rec.is_expired(now_ms))
+            .count()
     }
 
     pub(super) fn has_source_id(&self, source_id: &SourceId) -> bool {
@@ -287,31 +544,29 @@ impl TokenStore {
             .any(|rec| &rec.policy.source_id == source_id)
     }
 
-    pub(super) fn list_summaries(&self) -> Vec<TokenSummary> {
+    pub(super) fn list_summaries(&self, now_ms: i64) -> Vec<TokenSummary> {
         let mut list: Vec<TokenRecord> = self
             .records
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+            .iter()
+            .filter(|rec| !rec.is_expired(now_ms))
+            .cloned()
+            .collect();
         list.sort_by(|a, b| a.id.cmp(&b.id));
-        list.into_iter()
-            .map(|rec| TokenSummary {
-                id: rec.id,
-                persisted: rec.persisted,
-                policy: rec.policy,
-            })
-            .collect()
+        list.into_iter().map(|rec| rec.summary()).collect()
     }
 }
 
 impl Gateway {
     /// Installs or updates an in-memory bearer token hashed via SHA-256 (handy for embedders and tests).
     pub fn set_memory_token(&self, token: impl AsRef<str>, policy: TokenPolicy) -> Result<()> {
-        self.tokens.set_memory_token(token.as_ref(), policy)
+        self.tokens
+            .set_memory_token(token.as_ref(), policy, self.clock.now_ms())
     }
 
     /// Revokes an in-memory bearer token if present (never removes persisted tokens) and
-    /// immediately evicts any live Data/Capability sessions bound to that token.
+    /// immediately evicts any live Data/Extension sessions bound to that token.
     pub fn revoke_memory_token(&self, token: &str) -> bool {
         let Some(token_id) = self.tokens.revoke_memory_token(token) else {
             return false;
@@ -330,13 +585,183 @@ impl Gateway {
             ));
         }
         let digest = sha256_digest(token.as_bytes());
+        let _ = self
+            .tokens
+            .put_persisted_token(
+                self.state.as_ref(),
+                id,
+                digest,
+                policy,
+                self.clock.now_ms(),
+                None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Mints and persists a brand-new 256-bit scoped bearer token directly without a pairing ticket.
+    pub async fn create_token(&self, req: CreateTokenRequest) -> Result<CreatedToken> {
+        if req.planes.is_empty() {
+            return Err(KernelError::InvalidArgument(
+                "token policy must grant at least one plane permission".to_owned(),
+            ));
+        }
+        if let Some(perms) = &req.extension {
+            let expected = perms.extension_id.source_id();
+            if req.source_id != expected {
+                return Err(KernelError::InvalidArgument(format!(
+                    "extension token source_id '{}' must match canonical '{expected}'",
+                    req.source_id
+                )));
+            }
+        }
+        let now_ms = self.clock.now_ms();
+        let expires_at = compute_expires_at(now_ms, req.ttl_secs)?;
+        let label = req
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let policy = TokenPolicy {
+            source_id: req.source_id,
+            planes: req.planes,
+            label,
+            extension: req.extension,
+        };
+        let id = generate_random_secret("tok_", 12);
+        let secret = generate_random_secret("om_tok_", 32);
+        let digest = sha256_digest(secret.as_bytes());
+        let summary = self
+            .tokens
+            .put_persisted_token(self.state.as_ref(), &id, digest, policy, now_ms, expires_at)
+            .await?;
+        tracing::info!(
+            token_id = %summary.id,
+            source_id = %summary.policy.source_id,
+            planes = %summary.policy.planes,
+            expires_at = ?summary.expires_at,
+            "persisted bearer token created"
+        );
+        Ok(CreatedToken {
+            token: secret,
+            summary,
+        })
+    }
+
+    /// Atomically rotates a persisted bearer token (or the caller's own token when `req.id` is `None`).
+    ///
+    /// Persists the replacement token before revoking or tightening the previous token so storage
+    /// failures never lock the operator out. When `grace_secs` is `None` or `Some(0)`, the previous
+    /// token is revoked immediately and its active sessions are evicted; when `grace_secs` is
+    /// `1..=MAX_TOKEN_ROTATE_GRACE_SECS`, the previous token's `expires_at` is tightened so in-flight
+    /// services can cut over with zero downtime.
+    pub async fn rotate_token(
+        &self,
+        caller_token_id: &str,
+        req: RotateTokenRequest,
+    ) -> Result<RotatedToken> {
+        let now_ms = self.clock.now_ms();
+        let new_expires_at = compute_expires_at(now_ms, req.ttl_secs)?;
+        let grace_secs = req.grace_secs.unwrap_or(0);
+        if grace_secs > MAX_TOKEN_ROTATE_GRACE_SECS {
+            return Err(KernelError::InvalidArgument(format!(
+                "grace_secs ({grace_secs}) must not exceed {MAX_TOKEN_ROTATE_GRACE_SECS}"
+            )));
+        }
+
+        let target_id = req
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(caller_token_id);
+        let Some((policy, _existing_exp, expired)) =
+            self.tokens.get_persisted_snapshot(target_id, now_ms)?
+        else {
+            return Err(KernelError::NotFound(format!(
+                "persisted bearer token '{target_id}' not found"
+            )));
+        };
+        if expired {
+            return Err(KernelError::Unauthorized(format!(
+                "bearer token '{target_id}' has already expired"
+            )));
+        }
+
+        let new_id = generate_random_secret("tok_", 12);
+        let new_secret = generate_random_secret("om_tok_", 32);
+        let new_digest = sha256_digest(new_secret.as_bytes());
+        let summary = self
+            .tokens
+            .put_persisted_token(
+                self.state.as_ref(),
+                &new_id,
+                new_digest,
+                policy,
+                now_ms,
+                new_expires_at,
+            )
+            .await?;
+
+        let previous_expires_at = if grace_secs == 0 {
+            let _ = self.revoke_token(target_id).await?;
+            None
+        } else {
+            let grace_ms = i64::try_from(grace_secs.saturating_mul(1000)).unwrap_or(i64::MAX);
+            let grace_deadline = now_ms.saturating_add(grace_ms);
+            self.tokens
+                .tighten_persisted_expiry(self.state.as_ref(), target_id, grace_deadline)
+                .await?
+        };
+
+        tracing::info!(
+            previous_id = %target_id,
+            new_id = %summary.id,
+            source_id = %summary.policy.source_id,
+            grace_secs,
+            "persisted bearer token rotated"
+        );
+        Ok(RotatedToken {
+            token: new_secret,
+            summary,
+            previous_id: target_id.to_owned(),
+            previous_expires_at,
+        })
+    }
+
+    /// Returns non-secret summaries of all currently active, unexpired bearer tokens.
+    #[must_use]
+    pub fn list_token_summaries(&self) -> Vec<TokenSummary> {
+        self.tokens.list_summaries(self.clock.now_ms())
+    }
+
+    /// Persists dirty `last_used_at` timestamps to [`StateStore`] for tokens whose in-memory
+    /// activity advanced by at least `min_interval_ms` since the last flush.
+    pub async fn flush_token_usage(&self, min_interval_ms: i64) -> Result<usize> {
         self.tokens
-            .put_persisted_token(self.state.as_ref(), id, digest, policy)
+            .flush_last_used(self.state.as_ref(), min_interval_ms)
             .await
     }
 
+    /// Purges expired bearer tokens from [`StateStore`] and live memory, evicting any lingering
+    /// sessions authenticated by those tokens.
+    pub async fn purge_expired_tokens(&self) -> Result<usize> {
+        let expired = self
+            .tokens
+            .purge_expired(self.state.as_ref(), self.clock.now_ms())
+            .await?;
+        let count = expired.len();
+        for (token_id, _) in expired {
+            for owner in self.evict_sessions_for_token_sync(&token_id) {
+                self.skills.clear_remote_skill_pins(&owner).await;
+            }
+        }
+        Ok(count)
+    }
+
     /// Revokes a persisted bearer token by `id` from [`StateStore`] and live memory, and
-    /// immediately evicts any active Data/Capability sessions authenticated by that token.
+    /// immediately evicts any active Data/Extension sessions authenticated by that token.
     pub async fn revoke_token(&self, id: &str) -> Result<bool> {
         let revoked = self
             .tokens
@@ -364,16 +789,29 @@ impl Gateway {
         pin_owners
     }
 
-    /// Returns the total count of currently active bearer tokens (both persisted and in-memory).
+    /// Returns the total count of currently active unexpired bearer tokens (persisted + in-memory).
     #[inline]
     pub fn token_count(&self) -> usize {
-        self.tokens.len()
+        self.tokens.len(self.clock.now_ms())
     }
 
     /// Validates `token` in constant time per stored digest and returns its [`TokenPolicy`].
     pub fn authenticate(&self, token: &str) -> Result<TokenPolicy> {
-        self.tokens.authenticate(token)
+        self.tokens.authenticate(token, self.clock.now_ms())
     }
+}
+
+fn compute_expires_at(now_ms: i64, ttl_secs: Option<u64>) -> Result<Option<i64>> {
+    let Some(secs) = ttl_secs else {
+        return Ok(None);
+    };
+    if secs == 0 || secs > MAX_TOKEN_TTL_SECS {
+        return Err(KernelError::InvalidArgument(format!(
+            "ttl_secs ({secs}) must be within 1..={MAX_TOKEN_TTL_SECS}"
+        )));
+    }
+    let delta_ms = i64::try_from(secs.saturating_mul(1000)).unwrap_or(i64::MAX);
+    Ok(Some(now_ms.saturating_add(delta_ms)))
 }
 
 fn validate_token_id(id: &str) -> Result<()> {

@@ -275,3 +275,55 @@ fn extension_upcall_frames_round_trip() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn token_lifecycle_dtos_round_trip_and_redact_secrets_in_debug() -> TestResult {
+    let summary = proto::TokenSummary {
+        id: "tok_abc123".to_owned(),
+        persisted: true,
+        policy: proto::TokenPolicy::control_only(proto::SourceId::new("ci:deploy")?)
+            .with_label("CI runner"),
+        created_at: Some(1_700_000_000_000),
+        last_used_at: Some(1_700_000_005_000),
+        expires_at: Some(1_700_003_600_000),
+    };
+    let created = proto::CreatedToken {
+        token: "om_tok_super_secret_value".to_owned(),
+        summary: summary.clone(),
+    };
+    let dbg_created = format!("{created:?}");
+    assert!(!dbg_created.contains("om_tok_super_secret_value"));
+    assert!(dbg_created.contains("[REDACTED]"));
+    assert_eq!(
+        serde_json::from_value::<proto::CreatedToken>(serde_json::to_value(&created)?)?,
+        created
+    );
+
+    let rotated = proto::RotatedToken {
+        token: "om_tok_rotated_secret_value".to_owned(),
+        summary,
+        previous_id: "tok_old".to_owned(),
+        previous_expires_at: Some(1_700_000_060_000),
+    };
+    let dbg_rotated = format!("{rotated:?}");
+    assert!(!dbg_rotated.contains("om_tok_rotated_secret_value"));
+    assert!(dbg_rotated.contains("[REDACTED]"));
+    assert_eq!(
+        serde_json::from_value::<proto::RotatedToken>(serde_json::to_value(&rotated)?)?,
+        rotated
+    );
+
+    // Older TokenSummary JSON without timestamp fields deserializes cleanly.
+    let legacy: proto::TokenSummary = serde_json::from_value(json!({
+        "id": "tok_legacy",
+        "persisted": true,
+        "policy": {
+            "source_id": "cli:old",
+            "planes": { "data": true, "control": true, "extension": false }
+        }
+    }))?;
+    assert_eq!(legacy.created_at, None);
+    assert_eq!(legacy.last_used_at, None);
+    assert_eq!(legacy.expires_at, None);
+    Ok(())
+}

@@ -30,6 +30,9 @@ pub struct ControlNamespaceSummary {
 pub struct StatusSnapshot {
     /// Point-in-time kernel gauges and monotonic counters.
     pub metrics: MetricsSnapshot,
+    /// Optional server host platform target (`<os>-<arch>`, e.g. `"linux-x86_64"`, `"macos-aarch64"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
     /// Currently connected Data Plane sources.
     pub active_sources: Vec<Source>,
     /// Active specialist `Bot` roster snapshot.

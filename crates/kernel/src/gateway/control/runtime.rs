@@ -17,6 +17,7 @@ pub(super) async fn dispatch(gw: &Gateway, op: &str, payload: Value) -> Result<V
     match op {
         "status" => Ok(json!({
             "metrics": gw.metrics.snapshot(),
+            "platform": proto::current_platform_target(),
             "active_sources": gw.active_sources().as_ref(),
             "bots": gw.bots.roster_snapshot().as_ref(),
             "capabilities": gw.capabilities.online_capabilities().as_ref(),

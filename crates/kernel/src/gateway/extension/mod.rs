@@ -309,7 +309,9 @@ impl Gateway {
         token: &str,
         registration: &ExtensionRegistration,
     ) -> Result<(String, TokenPolicy)> {
-        let (token_id, policy) = self.tokens.authenticate_with_id(token)?;
+        let (token_id, policy) = self
+            .tokens
+            .authenticate_with_id(token, self.clock.now_ms())?;
         if !policy.planes.extension {
             return Err(KernelError::Unauthorized(format!(
                 "token for '{}' lacks extension-plane permission",

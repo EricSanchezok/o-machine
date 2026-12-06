@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize as _;
 
 use crate::actor::Actor;
 use crate::hook::HookPoint;
@@ -540,6 +541,12 @@ impl TokenPolicy {
     }
 }
 
+/// Maximum grace window in seconds when rotating a bearer token (`1 hour`).
+pub const MAX_TOKEN_ROTATE_GRACE_SECS: u64 = 3600;
+
+/// Maximum bearer token TTL in seconds (`10 years`).
+pub const MAX_TOKEN_TTL_SECS: u64 = 10 * 365 * 24 * 3600;
+
 /// Non-secret summary of an active bearer token returned by Control Plane `"token.list"`.
 // hygiene: allow-debug-secret
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -550,4 +557,104 @@ pub struct TokenSummary {
     pub persisted: bool,
     /// Authorization policy (`source_id`, `planes`, and `label`) bound to this token.
     pub policy: TokenPolicy,
+    /// Optional creation timestamp in Unix epoch milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
+    /// Optional most recent successful authentication timestamp in Unix epoch milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<i64>,
+    /// Optional expiration timestamp in Unix epoch milliseconds (`None` = non-expiring).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+}
+
+/// Request payload for Control Plane `"token.create"` (direct scoped bearer token issuance).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateTokenRequest {
+    /// Authoritative [`SourceId`] bound to the newly minted token.
+    pub source_id: SourceId,
+    /// Three-plane authorization mask granted to the newly minted token.
+    #[serde(default = "PlaneAccess::full")]
+    pub planes: PlaneAccess,
+    /// Optional human-readable label identifying the client, script, or sidecar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Optional time-to-live in seconds (`1..=MAX_TOKEN_TTL_SECS`; `None` = non-expiring).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+    /// Optional least-privilege extension permission scope (`None` = standard device/operator token).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension: Option<ExtensionPermissions>,
+}
+
+/// Response payload returned once by Control Plane `"token.create"` carrying the freshly minted secret.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatedToken {
+    /// Newly minted 256-bit bearer secret (zeroized on drop; redacted in `Debug`).
+    pub token: String,
+    /// Non-secret summary of the newly created token.
+    pub summary: TokenSummary,
+}
+
+impl Drop for CreatedToken {
+    fn drop(&mut self) {
+        self.token.zeroize();
+    }
+}
+
+impl fmt::Debug for CreatedToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreatedToken")
+            .field("token", &"[REDACTED]")
+            .field("summary", &self.summary)
+            .finish()
+    }
+}
+
+/// Request payload for Control Plane `"token.rotate"` (atomic bearer secret rotation).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RotateTokenRequest {
+    /// Optional target persisted token ID (`None` rotates the caller's own authenticated token).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Optional replacement time-to-live in seconds (`1..=MAX_TOKEN_TTL_SECS`; `None` = non-expiring).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+    /// Optional grace window in seconds (`0..=MAX_TOKEN_ROTATE_GRACE_SECS`) during which the previous
+    /// secret remains valid before auto-expiring (`None` or `Some(0)` revokes immediately).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grace_secs: Option<u64>,
+}
+
+/// Response payload returned once by Control Plane `"token.rotate"`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RotatedToken {
+    /// Newly minted replacement 256-bit bearer secret (zeroized on drop; redacted in `Debug`).
+    pub token: String,
+    /// Non-secret summary of the newly created replacement token.
+    pub summary: TokenSummary,
+    /// Identifier of the rotated previous token.
+    pub previous_id: String,
+    /// Optional grace-window expiration timestamp for `previous_id` (`None` = revoked immediately).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_expires_at: Option<i64>,
+}
+
+impl Drop for RotatedToken {
+    fn drop(&mut self) {
+        self.token.zeroize();
+    }
+}
+
+impl fmt::Debug for RotatedToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RotatedToken")
+            .field("token", &"[REDACTED]")
+            .field("summary", &self.summary)
+            .field("previous_id", &self.previous_id)
+            .field("previous_expires_at", &self.previous_expires_at)
+            .finish()
+    }
 }

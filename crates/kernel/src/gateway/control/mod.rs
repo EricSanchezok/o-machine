@@ -73,6 +73,7 @@ pub trait ControlNamespace: Send + Sync {
 
 pub(super) async fn dispatch_control_op(
     gw: &Gateway,
+    caller_token_id: &str,
     policy: &TokenPolicy,
     token_revoked: &CancelToken,
     cancel: &CancelToken,
@@ -112,6 +113,8 @@ pub(super) async fn dispatch_control_op(
         }
 
         "token.list"
+        | "token.create"
+        | "token.rotate"
         | "token.put"
         | "token.revoke"
         | "identity.get"
@@ -119,7 +122,7 @@ pub(super) async fn dispatch_control_op(
         | "identity.update_profile"
         | "pair.create"
         | "pair.list"
-        | "pair.revoke" => auth::dispatch(gw, policy, op, payload).await,
+        | "pair.revoke" => auth::dispatch(gw, caller_token_id, policy, op, payload).await,
 
         other => {
             if let Some((namespace, action)) = other.split_once('.')

@@ -1740,3 +1740,111 @@ async fn status_namespaces_capability_groups_runtime_events_and_readonly_observe
     assert!(revoked_b.is_cancelled());
     Ok(())
 }
+
+#[tokio::test]
+async fn token_create_rotate_expiry_last_used_and_status_platform() -> TestResult {
+    let h = TestHarness::new();
+    let gw = h.kernel.gateway();
+    let _mid = gw
+        .init_ephemeral_identity(
+            Some("Node".to_owned()),
+            None,
+            vec!["https://a.example.com".to_owned()],
+        )
+        .await?;
+    assert_eq!(gw.identity_profile_version(), Some(1));
+
+    let admin_sid = SourceId::new("cli:admin")?;
+    gw.put_token("admin-1", "tok-admin", TokenPolicy::full(admin_sid))
+        .await?;
+
+    // Status exposes server host platform cleanly for authenticated callers.
+    let status_resp = ctl(&h, "tok-admin", "status", json!({})).await;
+    assert!(status_resp.ok);
+    let snap: proto::control::StatusSnapshot = serde_json::from_value(status_resp.payload)?;
+    assert_eq!(
+        snap.platform.as_deref(),
+        Some(proto::current_platform_target().as_str())
+    );
+
+    // `token.create` mints a scoped bearer token with deterministic `created_at` and `expires_at`.
+    let created_resp = ctl(
+        &h,
+        "tok-admin",
+        "token.create",
+        json!({
+            "source_id": "ci:bot",
+            "planes": { "data": false, "control": true, "extension": false },
+            "label": "CI Runner",
+            "ttl_secs": 60
+        }),
+    )
+    .await;
+    assert!(created_resp.ok, "{:?}", created_resp.payload);
+    let created: proto::CreatedToken = serde_json::from_value(created_resp.payload)?;
+    assert!(created.token.starts_with("om_tok_"));
+    assert_eq!(created.summary.created_at, Some(h.clock.now_ms()));
+    assert_eq!(created.summary.last_used_at, None);
+    assert_eq!(created.summary.expires_at, Some(h.clock.now_ms() + 60_000));
+
+    // Authenticating updates `last_used_at` lock-free and flushes durably to StateStore.
+    h.clock.advance_ms(5_000);
+    let check_resp = ctl(&h, &created.token, "status", json!({})).await;
+    assert!(check_resp.ok);
+    let list_before_flush = gw.list_token_summaries();
+    let found = list_before_flush
+        .iter()
+        .find(|t| t.id == created.summary.id)
+        .ok_or("created token missing from list")?;
+    assert_eq!(found.last_used_at, Some(h.clock.now_ms()));
+    assert!(gw.flush_token_usage(0).await? >= 1);
+
+    // `token.rotate` with a grace window issues a replacement secret while keeping the old one
+    // valid until the grace deadline, then rejecting it deterministically once the clock advances.
+    let grace_resp = ctl(
+        &h,
+        &created.token,
+        "token.rotate",
+        json!({ "grace_secs": 10, "ttl_secs": 120 }),
+    )
+    .await;
+    assert!(grace_resp.ok, "{:?}", grace_resp.payload);
+    let rotated_grace: proto::RotatedToken = serde_json::from_value(grace_resp.payload)?;
+    assert_eq!(rotated_grace.previous_id, created.summary.id);
+    assert_eq!(
+        rotated_grace.previous_expires_at,
+        Some(h.clock.now_ms() + 10_000)
+    );
+    assert!(gw.authenticate(&created.token).is_ok());
+    assert!(gw.authenticate(&rotated_grace.token).is_ok());
+
+    h.clock.advance_ms(10_000);
+    let exp_err = gw
+        .authenticate(&created.token)
+        .err()
+        .ok_or("expected old grace token to expire")?;
+    assert_eq!(exp_err.code(), "unauthorized");
+    assert!(gw.authenticate(&rotated_grace.token).is_ok());
+    assert_eq!(gw.purge_expired_tokens().await?, 1);
+
+    // `token.rotate` with default `grace_secs = 0` immediately revokes the previous secret and
+    // cancels any open observe stream bound to it.
+    let (_sub, obs_revoked, _) = gw.open_observe_stream(
+        &rotated_grace.token,
+        proto::observe::ObserveFilter::default(),
+    )?;
+    assert!(!obs_revoked.is_cancelled());
+    let immediate_resp = ctl(&h, &rotated_grace.token, "token.rotate", json!({})).await;
+    assert!(immediate_resp.ok, "{:?}", immediate_resp.payload);
+    let rotated_now: proto::RotatedToken = serde_json::from_value(immediate_resp.payload)?;
+    assert_eq!(rotated_now.previous_expires_at, None);
+    assert!(obs_revoked.is_cancelled());
+    assert!(gw.authenticate(&rotated_grace.token).is_err());
+    assert!(gw.authenticate(&rotated_now.token).is_ok());
+
+    // Ephemeral in-memory tokens cannot be rotated.
+    gw.set_memory_token("mem-secret", TokenPolicy::full(SourceId::new("cli:mem")?))?;
+    let mem_rot = ctl(&h, "mem-secret", "token.rotate", json!({})).await;
+    assert!(!mem_rot.ok);
+    Ok(())
+}

@@ -478,6 +478,9 @@ impl Kernel {
         self.shutdown.cancel();
         self.bots.drain().await;
         self.foreground.drain_compactor().await;
+        if let Err(err) = self.gateway.flush_token_usage(0).await {
+            tracing::warn!(error = %err, "final token last_used_at flush failed during shutdown");
+        }
         let flush_res = self.telemetry.flush().await;
         res.and(flush_res)
     }
@@ -532,6 +535,12 @@ impl Kernel {
             }
             if let Err(err) = self.gateway.purge_expired_pairings().await {
                 tracing::warn!(error = %err, "periodic pairing ticket sweep failed");
+            }
+            if let Err(err) = self.gateway.purge_expired_tokens().await {
+                tracing::warn!(error = %err, "periodic expired token sweep failed");
+            }
+            if let Err(err) = self.gateway.flush_token_usage(300_000).await {
+                tracing::warn!(error = %err, "periodic token last_used_at flush failed");
             }
         }
     }
