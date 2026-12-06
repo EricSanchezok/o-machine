@@ -80,6 +80,8 @@ pub struct InvokeContext {
     pub cancel: CancelToken,
     /// Liveness handle resetting the sliding `capability_idle_timeout` watchdog via [`Heartbeat::touch`].
     pub heartbeat: Heartbeat,
+    /// Optional active [`BotPolicy`] when invoked by a specialist `Bot` (`None` for Foreground).
+    pub bot_policy: Option<Arc<BotPolicy>>,
 }
 
 impl InvokeContext {
@@ -91,7 +93,15 @@ impl InvokeContext {
             blobs,
             cancel,
             heartbeat: Heartbeat::new(),
+            bot_policy: None,
         }
+    }
+
+    /// Attaches the calling specialist `Bot`'s active [`BotPolicy`] for runtime enforcement.
+    #[must_use]
+    pub fn with_bot_policy(mut self, policy: Option<Arc<BotPolicy>>) -> Self {
+        self.bot_policy = policy;
+        self
     }
 }
 

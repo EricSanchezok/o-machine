@@ -80,6 +80,7 @@ pub(crate) async fn execute_batch(
     let mut outcomes: Vec<Option<CallOutcome>> = vec![None; calls.len()];
     let mut task_indices: HashMap<tokio::task::Id, usize> = HashMap::with_capacity(calls.len());
     let mut set = JoinSet::new();
+    let shared_policy = deps.bot_policy.map(|p| Arc::new(p.clone()));
 
     for (idx, call) in calls.iter().enumerate() {
         match deps
@@ -98,7 +99,8 @@ pub(crate) async fn execute_batch(
                 let call_name = call.name.clone();
                 let args = call.args.clone();
                 let invoke_ctx =
-                    InvokeContext::new(caller.clone(), Arc::clone(deps.blobs), cancel.child());
+                    InvokeContext::new(caller.clone(), Arc::clone(deps.blobs), cancel.child())
+                        .with_bot_policy(shared_policy.clone());
 
                 let abort_handle = set.spawn(async move {
                     let outcome = execute_call(

@@ -178,6 +178,7 @@ fn scoped_avatar_record(owner: &SourceId) -> Result<BotRecord, proto::IdError> {
                 allow: vec![SlotSelector::Slot("public_bio".to_owned())],
                 deny: Vec::new(),
             }),
+            skills: Some(PolicyRule::allow_skills(["public-skill"])),
         },
     );
     Ok(rec)
@@ -249,6 +250,8 @@ async fn verify_patch_and_roster_policy(store: &Arc<dyn BotStore>) -> TestResult
     assert!(!patched.policy.allows_before_infer_hook("ext:diary", "rag"));
     assert!(patched.policy.allows_static_slot("public_bio"));
     assert!(!patched.policy.allows_static_slot("persona"));
+    assert!(patched.policy.allows_skill("public-skill", None));
+    assert!(!patched.policy.allows_skill("private-skill", None));
     assert_eq!(patched.updated_at, 460);
 
     // Now visible in roster after patching `in_roster = true`; remove `mount` layer and restore `in_roster = false`.

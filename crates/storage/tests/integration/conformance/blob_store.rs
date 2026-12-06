@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use kernel::store::BlobStore;
+use kernel::store::{BLOB_PIN_OWNER_EVENTS, BlobStore};
 use kernel::{KernelError, ManualClock};
 use proto::BlobId;
 use proto::event::BlobData;
@@ -17,6 +17,7 @@ use crate::TestResult;
 pub(crate) async fn run(store: Arc<dyn BlobStore>, clock: Arc<ManualClock>) -> TestResult {
     verify_put_head_get_and_range(&store).await?;
     verify_atomic_pin_and_toctou_sweep(&store, &clock).await?;
+    verify_owner_scoped_pins_and_grace_unpin(&store, &clock).await?;
     Ok(())
 }
 
@@ -98,18 +99,23 @@ async fn verify_atomic_pin_and_toctou_sweep(
         .await?;
 
     // Empty pin is a no-op; missing ID inside a batch fails atomically without pinning earlier IDs.
-    store.pin(&[]).await?;
+    store.pin(BLOB_PIN_OWNER_EVENTS, &[]).await?;
     let missing =
         BlobId::new("sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")?;
     assert!(matches!(
-        store.pin(&[keep_pinned.clone(), missing]).await,
+        store
+            .pin(BLOB_PIN_OWNER_EVENTS, &[keep_pinned.clone(), missing])
+            .await,
         Err(KernelError::BlobNotFound(_))
     ));
     assert!(!store.head(&keep_pinned).await?.pinned);
 
     // Pinning succeeds and survives deduplicated re-`put`.
     store
-        .pin(&[keep_pinned.clone(), keep_pinned.clone()])
+        .pin(
+            BLOB_PIN_OWNER_EVENTS,
+            &[keep_pinned.clone(), keep_pinned.clone()],
+        )
         .await?;
     assert!(store.head(&keep_pinned).await?.pinned);
     let _ = store
@@ -152,5 +158,84 @@ async fn verify_atomic_pin_and_toctou_sweep(
         Err(KernelError::BlobNotFound(_))
     ));
     assert!(!store.delete_unpinned(&touched).await?);
+    Ok(())
+}
+
+async fn verify_owner_scoped_pins_and_grace_unpin(
+    store: &Arc<dyn BlobStore>,
+    clock: &Arc<ManualClock>,
+) -> TestResult {
+    // Reject empty/whitespace-only owner names across all owner-scoped pin operations.
+    assert!(matches!(
+        store.pin("  ", &[]).await,
+        Err(KernelError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        store.unpin("", &[]).await,
+        Err(KernelError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        store.clear_pins(" ").await,
+        Err(KernelError::InvalidArgument(_))
+    ));
+
+    let shared = store
+        .put(BlobData::new(
+            "text/plain",
+            None,
+            b"shared-skill-file".as_slice(),
+        ))
+        .await?;
+    let exclusive = store
+        .put(BlobData::new(
+            "text/plain",
+            None,
+            b"exclusive-skill-file".as_slice(),
+        ))
+        .await?;
+
+    let owner_a = "kernel:skill:alpha";
+    let owner_b = "kernel:skill:beta";
+    store
+        .pin(owner_a, &[shared.clone(), exclusive.clone()])
+        .await?;
+    store.pin(owner_b, std::slice::from_ref(&shared)).await?;
+    assert!(store.head(&shared).await?.pinned);
+    assert!(store.head(&exclusive).await?.pinned);
+
+    // Advance time well past initial upload so unpinned blobs would expire immediately unless touched.
+    clock.advance_ms(10_000);
+    let unpin_ts = clock.now_ms();
+
+    // Unpinning `owner_a` releases `exclusive` (refreshing grace timestamp) while preserving `shared`.
+    store.clear_pins(owner_a).await?;
+    assert!(store.head(&shared).await?.pinned);
+    assert!(!store.head(&exclusive).await?.pinned);
+
+    // Grace-window protection: sweeping at `unpin_ts` (strict `< cutoff_ms`) keeps `exclusive` alive!
+    let _ = store.sweep_expired(unpin_ts).await?;
+    assert!(store.head(&exclusive).await.is_ok());
+    assert!(store.head(&shared).await.is_ok());
+
+    // Advancing past grace cutoff reclaims `exclusive` while `shared` stays protected by `owner_b`.
+    let _ = store.sweep_expired(unpin_ts + 1).await?;
+    assert!(matches!(
+        store.head(&exclusive).await,
+        Err(KernelError::BlobNotFound(_))
+    ));
+    assert!(store.head(&shared).await?.pinned);
+
+    // Releasing final owner (`owner_b`) flips `pinned` to false and refreshes `last_touched_at`.
+    clock.advance_ms(5_000);
+    let final_unpin_ts = clock.now_ms();
+    store.unpin(owner_b, std::slice::from_ref(&shared)).await?;
+    assert!(!store.head(&shared).await?.pinned);
+    let _ = store.sweep_expired(final_unpin_ts).await?;
+    assert!(store.head(&shared).await.is_ok());
+    let _ = store.sweep_expired(final_unpin_ts + 1).await?;
+    assert!(matches!(
+        store.head(&shared).await,
+        Err(KernelError::BlobNotFound(_))
+    ));
     Ok(())
 }

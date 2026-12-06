@@ -16,4 +16,5 @@ mod gateway;
 pub(crate) mod harness;
 mod inference_guardrails;
 mod observability;
+mod skills;
 mod turn_loop;

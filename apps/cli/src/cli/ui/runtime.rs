@@ -149,6 +149,9 @@ pub fn print_bot_inspect(bot: &BotRecord, events: &[Event]) {
                 if layer.static_slots.is_some() {
                     dims.push("slots");
                 }
+                if layer.skills.is_some() {
+                    dims.push("skills");
+                }
                 format!("{name}({})", dims.join(","))
             })
             .collect::<Vec<_>>()

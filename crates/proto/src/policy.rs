@@ -4,7 +4,7 @@
 
 //! Pure, semantic-free declarative policy algebra ([`PolicyRule`], [`BotPolicyLayer`],
 //! [`BotPolicy`], [`BotPolicyPatch`]) governing a specialist Bot's capability, `BeforeInfer` hook,
-//! and `StaticSlot` visibility via strict multi-layer logical `AND` intersections.
+//! `StaticSlot`, and `Skill` visibility via strict multi-layer logical `AND` intersections.
 
 use std::collections::BTreeMap;
 
@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::capability::{KERNEL_GROUP_NAME, is_valid_encoded_capability_name, is_valid_group_name};
 use crate::hook::is_valid_hook_id;
 use crate::id::SourceId;
+use crate::skill::is_valid_skill_name;
 
 /// Maximum ASCII length of a [`BotPolicy`] layer key (`1..=64` ASCII `[a-z0-9_.-]`).
 pub const MAX_POLICY_LAYER_NAME_LEN: usize = 64;
@@ -312,6 +313,70 @@ impl SlotSelector {
     }
 }
 
+/// Pure, semantic-free coordinate matching a [`crate::skill::SkillRecord`] by exact skill name
+/// or owning [`SourceId`] (e.g. `"ext:mcp"` for remote MCP SEP-2640 skills).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "value",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum SkillSelector {
+    /// Matches one exact skill identifier (e.g. `"pdf-report"`, `"aws-cdk"`).
+    Skill(String),
+    /// Matches every skill registered by one owning [`SourceId`] (e.g. `"ext:mcp"`).
+    Source(SourceId),
+}
+
+impl SkillSelector {
+    /// Returns `true` when this selector matches `(name, source_id)`.
+    #[inline]
+    #[must_use]
+    pub fn matches(&self, name: &str, source_id: Option<&SourceId>) -> bool {
+        match self {
+            Self::Skill(expected) => name == expected,
+            Self::Source(source) => source_id == Some(source),
+        }
+    }
+
+    /// Validates and trims this selector into canonical form.
+    pub fn normalize(&self) -> Result<Self, String> {
+        match self {
+            Self::Skill(raw) => {
+                let trimmed = raw.trim();
+                if !is_valid_skill_name(trimmed) {
+                    return Err(format!("invalid skill selector name '{raw}'"));
+                }
+                Ok(Self::Skill(trimmed.to_owned()))
+            }
+            Self::Source(source) => Ok(Self::Source(source.clone())),
+        }
+    }
+}
+
+impl PolicyRule<SkillSelector> {
+    /// Builds an `AllowOnly` rule permitting the specified deduplicated skill names.
+    #[must_use]
+    pub fn allow_skills<I, S>(skills: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut allow = Vec::new();
+        for skill in skills {
+            let candidate = SkillSelector::Skill(skill.into());
+            if !allow.contains(&candidate) {
+                allow.push(candidate);
+            }
+        }
+        Self::AllowOnly {
+            allow,
+            deny: Vec::new(),
+        }
+    }
+}
+
 /// Single named policy layer inside [`BotPolicy::layers`].
 ///
 /// Any omitted (`None`) dimension applies no restriction from this layer (logical `AND` identity).
@@ -327,11 +392,14 @@ pub struct BotPolicyLayer {
     /// Optional `Zone B0D` [`crate::runtime::StaticSlot`] filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub static_slots: Option<PolicyRule<SlotSelector>>,
+    /// Optional `Zone B0C` and runtime [`crate::skill::SkillRecord`] filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skills: Option<PolicyRule<SkillSelector>>,
 }
 
 impl BotPolicyLayer {
     /// Constructs a canonical `"mount"` layer permitting `"kernel"` built-ins plus `groups`,
-    /// leaving `before_infer_hooks` and `static_slots` unrestricted by this layer.
+    /// leaving `before_infer_hooks`, `static_slots`, and `skills` unrestricted by this layer.
     #[must_use]
     pub fn mount_groups<I, S>(groups: I) -> Self
     where
@@ -342,16 +410,18 @@ impl BotPolicyLayer {
             capabilities: Some(PolicyRule::allow_groups_with_kernel(groups)),
             before_infer_hooks: None,
             static_slots: None,
+            skills: None,
         }
     }
 
-    /// Returns `true` when all three filter dimensions are unrestricted (`None`).
+    /// Returns `true` when all four filter dimensions are unrestricted (`None`).
     #[inline]
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.capabilities.is_none()
             && self.before_infer_hooks.is_none()
             && self.static_slots.is_none()
+            && self.skills.is_none()
     }
 
     /// Validates and normalizes every present rule inside this layer.
@@ -371,6 +441,11 @@ impl BotPolicyLayer {
                 .static_slots
                 .as_ref()
                 .map(|r| r.normalize(SlotSelector::normalize))
+                .transpose()?,
+            skills: self
+                .skills
+                .as_ref()
+                .map(|r| r.normalize(SkillSelector::normalize))
                 .transpose()?,
         })
     }
@@ -435,6 +510,13 @@ impl BotPolicy {
             .all(|layer| layer.static_slots.is_none())
     }
 
+    /// Returns `true` when no layer restricts `Skill` visibility.
+    #[inline]
+    #[must_use]
+    pub fn is_unrestricted_skills(&self) -> bool {
+        self.layers.values().all(|layer| layer.skills.is_none())
+    }
+
     /// Returns `true` when every configured layer permits capability `(encoded_name, group_name, source_id)`.
     #[must_use]
     pub fn allows_capability(
@@ -469,6 +551,17 @@ impl BotPolicy {
                 .static_slots
                 .as_ref()
                 .is_none_or(|rule| rule.allows(|sel| sel.matches(slot_id)))
+        })
+    }
+
+    /// Returns `true` when every configured layer permits skill `(name, source_id)`.
+    #[must_use]
+    pub fn allows_skill(&self, name: &str, source_id: Option<&SourceId>) -> bool {
+        self.layers.values().all(|layer| {
+            layer
+                .skills
+                .as_ref()
+                .is_none_or(|rule| rule.allows(|sel| sel.matches(name, source_id)))
         })
     }
 

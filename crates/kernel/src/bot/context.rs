@@ -5,6 +5,7 @@
 //! Specialist `Bot` 4-zone physical `Context` projection and expired ephemeral `Blob` fallback.
 
 use proto::event::{Event, EventKind, Part};
+use proto::skill::SkillSummary;
 
 use crate::cancel::CancelToken;
 use crate::capability::GroupInstructions;
@@ -27,6 +28,7 @@ pub(crate) struct BotContextBuild<'a> {
     pub(crate) record: &'a BotRecord,
     pub(crate) model: &'a ModelSpec,
     pub(crate) group_instructions: &'a [GroupInstructions],
+    pub(crate) skills: &'a [SkillSummary],
     pub(crate) static_slots: &'a [StaticSlot],
     pub(crate) max_static_bytes: usize,
     pub(crate) hooks: &'a HookRegistry,
@@ -58,6 +60,7 @@ pub(crate) async fn build_bot_context(params: BotContextBuild<'_>) -> Result<Con
     let system = build_bot_system_zone(
         params.record,
         params.group_instructions,
+        params.skills,
         static_slots,
         params.max_static_bytes,
     );
@@ -149,6 +152,7 @@ fn push_bot_zone_b1(items: &mut Vec<EventKind>, record: &BotRecord) {
 fn build_bot_system_zone(
     record: &BotRecord,
     group_instructions: &[GroupInstructions],
+    skills: &[SkillSummary],
     static_slots: &[StaticSlot],
     max_static_bytes: usize,
 ) -> Vec<Part> {
@@ -178,6 +182,19 @@ fn build_bot_system_zone(
             manual.push_str(&item.instructions);
         }
         system.push(Part::text(manual));
+    }
+
+    if !skills.is_empty() {
+        let mut block = String::from(
+            "# Available Skills\nWhen workspace is available, synced skill files live under `$OM_SKILLS_DIR/<name>/`; otherwise call `read_skill` to inspect `SKILL.md` or nested files.",
+        );
+        for item in skills {
+            block.push_str("\n- ");
+            block.push_str(&item.name);
+            block.push_str(": ");
+            block.push_str(&item.description);
+        }
+        system.push(Part::text(block));
     }
 
     append_static_slots(&mut system, static_slots, max_static_bytes);

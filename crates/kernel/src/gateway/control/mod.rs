@@ -3,9 +3,9 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Modular Control Plane RPC router (`status`, `config.*`, `slot.*`, `state.*`, `secret.*`,
-//! `timeline.*`, `inference.*`, `bot.*`, `event.*`, `blob.*`, `metrics.*`, `usage.*`, `trace.*`,
-//! `capability.*`, `hook.*`, `model.*`, `token.*`, `identity.*`, `pair.*`) plus reserved-safe
-//! [`ControlNamespace`] extension dispatch.
+//! `timeline.*`, `inference.*`, `bot.*`, `skill.*`, `event.*`, `blob.*`, `metrics.*`, `usage.*`,
+//! `trace.*`, `capability.*`, `hook.*`, `model.*`, `token.*`, `identity.*`, `pair.*`) plus
+//! reserved-safe [`ControlNamespace`] extension dispatch.
 
 mod auth;
 mod authorize;
@@ -14,6 +14,7 @@ mod inference;
 mod inference_limiter;
 mod runtime;
 mod secret;
+mod skill;
 mod slot;
 mod state;
 mod timeline;
@@ -27,6 +28,7 @@ use crate::error::{KernelError, Result};
 use crate::gateway::Gateway;
 use crate::gateway::auth::TokenPolicy;
 
+pub(super) use self::authorize::is_public_readonly_control_op;
 pub(super) use self::inference_limiter::ExtensionInferenceLimiter;
 
 /// Execution context passed to [`ControlNamespace::handle`], mirroring
@@ -104,6 +106,10 @@ pub(super) async fn dispatch_control_op(
 
         "bot.roster" | "bot.get" | "bot.query" | "bot.spawn" | "bot.patch" | "bot.talk"
         | "bot.stop" | "bot.close" => bot::dispatch(gw, policy, op, payload).await,
+
+        "skill.list" | "skill.get" | "skill.put" | "skill.delete" => {
+            skill::dispatch(gw, op, payload).await
+        }
 
         "token.list"
         | "token.put"

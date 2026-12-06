@@ -34,6 +34,7 @@ use crate::runtime::{
     Envelope, LiveConfig, LiveConfigSnapshot, PriorityInbox, TurnDeps, TurnHost, TurnOutcome,
     format_source_header, prepend_attribution, run_turn, validate_non_empty_parts,
 };
+use crate::skill::SkillRegistry;
 use crate::store::{
     BlobStore, BotAnchor, BotPage, BotPatch, BotPolicy, BotQuery, BotRecord, BotStatus, BotStore,
     BotSummary, EventStore, NewEvent,
@@ -99,6 +100,7 @@ pub(crate) struct BotPoolInit {
     pub(crate) telemetry: Arc<dyn Telemetry>,
     pub(crate) metrics: Arc<RuntimeMetrics>,
     pub(crate) capabilities: Arc<CapabilityRegistry>,
+    pub(crate) skills: Arc<SkillRegistry>,
     pub(crate) foreground_inbox: Arc<PriorityInbox>,
     pub(crate) shutdown: CancelToken,
 }
@@ -154,6 +156,7 @@ pub struct BotPool {
     telemetry: Arc<dyn Telemetry>,
     metrics: Arc<RuntimeMetrics>,
     capabilities: Arc<CapabilityRegistry>,
+    skills: Arc<SkillRegistry>,
     foreground_inbox: Arc<PriorityInbox>,
     shutdown: CancelToken,
     semaphore: Arc<Semaphore>,
@@ -189,6 +192,7 @@ impl BotPool {
             telemetry: init.telemetry,
             metrics: init.metrics,
             capabilities: init.capabilities,
+            skills: init.skills,
             foreground_inbox: init.foreground_inbox,
             shutdown: init.shutdown,
             semaphore: Arc::new(Semaphore::new(permits)),
@@ -844,11 +848,13 @@ impl BotPool {
         let group_instructions = self
             .capabilities
             .bot_group_instructions_for(&host.record.policy);
+        let skills = self.skills.summaries_for_policy(Some(&host.record.policy));
 
         let mut ctx = build_bot_context(BotContextBuild {
             record: &host.record,
             model: &model_spec,
             group_instructions: &group_instructions,
+            skills: &skills,
             static_slots: &cfg.static_slots,
             max_static_bytes: cfg.max_static_slot_bytes,
             hooks: self.hooks.as_ref(),

@@ -347,10 +347,17 @@ impl dyn StateStore + '_ {
     }
 }
 
+/// Canonical pin owner for permanent `Foreground` and `Channel` tape attachments.
+pub const BLOB_PIN_OWNER_EVENTS: &str = "kernel:events";
+
+/// Canonical pin owner prefix for durable cloud `Skill` files (`"kernel:skill:<name>"`).
+pub const BLOB_PIN_OWNER_SKILL_PREFIX: &str = "kernel:skill:";
+
 /// Content-addressed multimodal asset and offloaded tool-output store boundary.
 // Source: containerd Content Store GC & Lease Grace Periods — https://github.com/containerd/containerd/blob/main/docs/garbage-collection.md
-// Derived: refreshing ephemeral touch timestamps on deduplicated `put` + cutoff-based `sweep_expired`
-// prevents TOCTOU races between concurrent blob upload/dedup and `pin`-before-`append`.
+// Derived: owner-scoped pins (`blob_pins(blob_id, owner)`) + refreshing ephemeral touch timestamps
+// on deduplicated `put` and final `unpin` prevents cross-owner unpin leaks and TOCTOU races between
+// concurrent blob reads/uploads and `sweep_expired`.
 #[async_trait]
 pub trait BlobStore: Send + Sync {
     /// Stores binary data deduplicated by content digest, defaulting to ephemeral TTL state.
@@ -371,10 +378,23 @@ pub trait BlobStore: Send + Sync {
         Ok(blob.bytes.slice(start..end))
     }
 
-    /// Promotes the given [`BlobId`]s from ephemeral TTL state to permanent retention.
-    async fn pin(&self, ids: &[BlobId]) -> Result<()>;
+    /// Atomically pins `ids` under `owner` (all-or-nothing; fails with [`KernelError::BlobNotFound`]
+    /// if any ID is missing, or [`KernelError::InvalidArgument`] when `owner` is blank).
+    async fn pin(&self, owner: &str, ids: &[BlobId]) -> Result<()>;
 
-    /// Atomically removes a single blob if and only if it is NOT pinned (`pinned == 0`).
+    /// Releases `owner`'s pins on `ids`, returning the number of pin associations removed.
+    ///
+    /// Blobs whose remaining pin count drops to zero return to ephemeral TTL retention with a
+    /// refreshed `last_touched_at` grace timestamp so concurrent downloads never fail mid-transfer.
+    async fn unpin(&self, owner: &str, ids: &[BlobId]) -> Result<u64>;
+
+    /// Releases every pin held by `owner`, returning the number of pin associations removed.
+    ///
+    /// Blobs whose remaining pin count drops to zero return to ephemeral TTL retention with a
+    /// refreshed `last_touched_at` grace timestamp.
+    async fn clear_pins(&self, owner: &str) -> Result<u64>;
+
+    /// Atomically removes a single blob if and only if it holds zero active pins (`pinned == 0`).
     ///
     /// Returns `Ok(true)` if the unpinned blob was deleted, or `Ok(false)` when absent or pinned.
     async fn delete_unpinned(&self, id: &BlobId) -> Result<bool>;
@@ -507,5 +527,5 @@ pub(crate) async fn pin_event_blobs(blobs: &dyn BlobStore, kind: &EventKind) -> 
     if ids.is_empty() {
         return Ok(());
     }
-    blobs.pin(&ids).await
+    blobs.pin(BLOB_PIN_OWNER_EVENTS, &ids).await
 }

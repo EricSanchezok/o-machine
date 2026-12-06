@@ -3,7 +3,8 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Pure declarative policy algebra tests: `PolicyRule<S>`, `CapabilitySelector`, `HookSelector`,
-//! `SlotSelector`, `BotPolicyLayer`, `BotPolicy`, `BotPolicyPatch`, `BotPatch`, and strict JSON checks.
+//! `SlotSelector`, `SkillSelector`, `BotPolicyLayer`, `BotPolicy`, `BotPolicyPatch`, `BotPatch`,
+//! and strict JSON checks.
 
 use std::collections::BTreeMap;
 
@@ -12,7 +13,8 @@ use proto::capability::KERNEL_GROUP_NAME;
 use proto::identity::FieldPatch;
 use proto::policy::{
     BotPolicy, BotPolicyLayer, BotPolicyPatch, CapabilitySelector, HookSelector, MAX_POLICY_LAYERS,
-    MAX_POLICY_SELECTORS, MOUNT_POLICY_LAYER, PolicyRule, SlotSelector, is_valid_policy_layer_name,
+    MAX_POLICY_SELECTORS, MOUNT_POLICY_LAYER, PolicyRule, SkillSelector, SlotSelector,
+    is_valid_policy_layer_name,
 };
 use proto::store::BotPatch;
 use serde_json::json;
@@ -20,7 +22,7 @@ use serde_json::json;
 use crate::TestResult;
 
 #[test]
-fn bot_policy_three_way_layers_intersect_across_capabilities_hooks_and_slots() -> TestResult {
+fn bot_policy_four_way_layers_intersect_across_capabilities_hooks_slots_and_skills() -> TestResult {
     assert!(is_valid_policy_layer_name("mount"));
     assert!(is_valid_policy_layer_name("privacy.v2-strict_1"));
     assert!(!is_valid_policy_layer_name(""));
@@ -34,9 +36,10 @@ fn bot_policy_three_way_layers_intersect_across_capabilities_hooks_and_slots() -
     assert!(policy.is_unrestricted_capabilities());
     assert!(policy.is_unrestricted_before_infer_hooks());
     assert!(policy.is_unrestricted_static_slots());
+    assert!(policy.is_unrestricted_skills());
     assert!(policy.in_roster);
 
-    // Mount layer constrains capabilities only; privacy layer constrains all three dimensions.
+    // Mount layer constrains capabilities and skills; privacy layer constrains all four dimensions.
     policy.layers.insert(
         MOUNT_POLICY_LAYER.to_owned(),
         BotPolicyLayer {
@@ -45,6 +48,14 @@ fn bot_policy_three_way_layers_intersect_across_capabilities_hooks_and_slots() -
                     CapabilitySelector::Group(KERNEL_GROUP_NAME.to_owned()),
                     CapabilitySelector::Source(cloud.clone()),
                     CapabilitySelector::Group("ext_mcp_cal".to_owned()),
+                ],
+                deny: Vec::new(),
+            }),
+            skills: Some(PolicyRule::AllowOnly {
+                allow: vec![
+                    SkillSelector::Skill("pdf-report".to_owned()),
+                    SkillSelector::Skill("internal-audit".to_owned()),
+                    SkillSelector::Source(mcp.clone()),
                 ],
                 deny: Vec::new(),
             }),
@@ -75,8 +86,15 @@ fn bot_policy_three_way_layers_intersect_across_capabilities_hooks_and_slots() -
                 ],
                 deny: vec![SlotSelector::Slot("ext:memory:secret".to_owned())],
             }),
+            skills: Some(PolicyRule::All {
+                deny: vec![
+                    SkillSelector::Skill("internal-audit".to_owned()),
+                    SkillSelector::Source(mcp.clone()),
+                ],
+            }),
         },
     );
+    assert!(!policy.is_unrestricted_skills());
 
     // Capabilities intersection.
     assert!(policy.allows_capability("talk", KERNEL_GROUP_NAME, None));
@@ -96,6 +114,12 @@ fn bot_policy_three_way_layers_intersect_across_capabilities_hooks_and_slots() -
     assert!(policy.allows_static_slot("ext:memory:profile"));
     assert!(!policy.allows_static_slot("ext:memory:secret"));
     assert!(!policy.allows_static_slot("persona"));
+
+    // Skills intersection (`pdf-report` allowed by mount & not denied by privacy; others denied).
+    assert!(policy.allows_skill("pdf-report", None));
+    assert!(!policy.allows_skill("internal-audit", None));
+    assert!(!policy.allows_skill("mcp-remote", Some(&mcp)));
+    assert!(!policy.allows_skill("unmounted-skill", None));
     Ok(())
 }
 
@@ -241,5 +265,18 @@ fn bot_policy_and_patch_reject_unknown_fields_and_legacy_shapes() {
             "value": { "owner": "ext:memory", "hook_id": "rag", "typo": 1 }
         }))
         .is_err()
+    );
+    assert!(
+        serde_json::from_value::<SkillSelector>(json!({
+            "kind": "skill",
+            "value": "pdf-report",
+            "extra": 1
+        }))
+        .is_err()
+    );
+    assert!(
+        PolicyRule::allow_skills(["Invalid_Skill"])
+            .normalize(SkillSelector::normalize)
+            .is_err()
     );
 }

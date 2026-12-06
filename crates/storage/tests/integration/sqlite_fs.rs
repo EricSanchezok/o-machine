@@ -122,6 +122,7 @@ async fn seed_durable_fixture(
                 deny: Vec::new(),
             }),
             static_slots: Some(proto::policy::PolicyRule::deny_all()),
+            skills: Some(proto::policy::PolicyRule::allow_skills(["durable-skill"])),
         },
     );
     bundle
@@ -157,7 +158,14 @@ async fn seed_durable_fixture(
             b"durable-blob-payload".as_slice(),
         ))
         .await?;
-    bundle.blobs.pin(std::slice::from_ref(&bid)).await?;
+    bundle
+        .blobs
+        .pin("kernel:skill:alpha", std::slice::from_ref(&bid))
+        .await?;
+    bundle
+        .blobs
+        .pin("kernel:skill:beta", std::slice::from_ref(&bid))
+        .await?;
 
     bundle.telemetry.record(TelemetryEntry::Usage {
         caller: "foreground".to_owned(),
@@ -249,6 +257,8 @@ async fn sqlite_fs_persists_all_stores_across_close_reopen_and_hot_backup() -> T
             .policy
             .allows_before_infer_hook("ext:diary", "rag")
     );
+    assert!(reloaded_bot.policy.allows_skill("durable-skill", None));
+    assert!(!reloaded_bot.policy.allows_skill("other-skill", None));
     assert!(reloaded_bot.policy.in_roster);
 
     // JSON structural CAS ignores object key ordering (`{"b":2,"a":1}` == `{"a":1,"b":2}`).
@@ -264,12 +274,7 @@ async fn sqlite_fs_persists_all_stores_across_close_reopen_and_hot_backup() -> T
             .await?
     );
 
-    let restored_blob = bundle.blobs.get(&blob_id).await?;
-    assert_eq!(restored_blob.bytes.as_ref(), b"durable-blob-payload");
-    assert_eq!(
-        bundle.blobs.get_range(&blob_id, 8, 4).await?.as_ref(),
-        b"blob"
-    );
+    verify_reopened_blob_and_pins(&bundle.blobs, &blob_id).await?;
 
     let summary = bundle.telemetry.summarize_usage(0, 1_000, None).await?;
     assert_eq!(summary.calls, 1);
@@ -285,6 +290,30 @@ async fn sqlite_fs_persists_all_stores_across_close_reopen_and_hot_backup() -> T
         .await?;
     assert_eq!(backed_events.len(), 1);
     backup_store.shutdown().await?;
+    Ok(())
+}
+
+async fn verify_reopened_blob_and_pins(
+    blobs: &Arc<dyn kernel::store::BlobStore>,
+    blob_id: &proto::BlobId,
+) -> TestResult {
+    let restored_blob = blobs.get(blob_id).await?;
+    assert_eq!(restored_blob.bytes.as_ref(), b"durable-blob-payload");
+    assert_eq!(blobs.get_range(blob_id, 8, 4).await?.as_ref(), b"blob");
+
+    // Multi-owner `blob_pins` survive SQLite close & reopen cleanly.
+    blobs
+        .unpin("kernel:skill:alpha", std::slice::from_ref(blob_id))
+        .await?;
+    assert!(
+        blobs.head(blob_id).await?.pinned,
+        "blob must remain pinned while second owner persists across reopen"
+    );
+    blobs.clear_pins("kernel:skill:beta").await?;
+    assert!(
+        !blobs.head(blob_id).await?.pinned,
+        "blob must become unpinned after final persisted owner clears"
+    );
     Ok(())
 }
 
@@ -347,7 +376,12 @@ async fn sqlite_fs_edge_cases_wildcards_u64_max_and_concurrent_blob_sweep_toctou
                     .await?;
                 if worker == 14 {
                     // Best-effort pin on one racing writer; may succeed or see BlobNotFound if swept.
-                    let _ = blobs.pin(std::slice::from_ref(&id)).await;
+                    let _ = blobs
+                        .pin(
+                            kernel::store::BLOB_PIN_OWNER_EVENTS,
+                            std::slice::from_ref(&id),
+                        )
+                        .await;
                 }
             } else {
                 clk.advance_ms(1);

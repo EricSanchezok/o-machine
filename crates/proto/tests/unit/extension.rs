@@ -172,7 +172,7 @@ fn observe_filter_and_extension_permissions_enforce_boundaries() -> TestResult {
     assert!(!is_valid_extension_id("bad--ext"));
     assert!(!is_valid_extension_id("bad-"));
     for reserved in [
-        "chat", "events", "status", "ext", "kernel", "secret", "machine",
+        "chat", "events", "status", "ext", "kernel", "secret", "skill", "machine",
     ] {
         assert!(
             ExtensionId::new(reserved).is_err(),
@@ -491,6 +491,7 @@ fn observe_channel_routing_and_inference_policy_contracts() -> TestResult {
     assert_eq!(ObserveTopic::Turns.channel(), ObserveChannel::Fact);
     assert_eq!(ObserveTopic::Bots.channel(), ObserveChannel::Fact);
     assert_eq!(ObserveTopic::Usage.channel(), ObserveChannel::Fact);
+    assert_eq!(ObserveTopic::Skills.channel(), ObserveChannel::Fact);
     assert_eq!(ObserveTopic::Stream.channel(), ObserveChannel::Stream);
 
     let all = ObserveFilter::all();

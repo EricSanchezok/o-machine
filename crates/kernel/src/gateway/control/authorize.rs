@@ -10,6 +10,24 @@ use proto::SyscallScope;
 use crate::error::{KernelError, Result};
 use crate::gateway::auth::TokenPolicy;
 
+/// Returns `true` for non-sensitive read-only Control Plane metadata queries accessible to every
+/// authenticated extension and remote `PlaneAccess::EXTENSION_ONLY` node.
+#[inline]
+#[must_use]
+pub(crate) fn is_public_readonly_control_op(op: &str) -> bool {
+    matches!(
+        op,
+        "status"
+            | "model.list"
+            | "capability.list"
+            | "hook.list"
+            | "usage.summary"
+            | "identity.get"
+            | "skill.list"
+            | "skill.get"
+    )
+}
+
 /// Enforces [`proto::ExtensionPermissions`] on Control Plane RPCs (`extension: None` = full operator access).
 pub(super) fn authorize_control_op(policy: &TokenPolicy, op: &str) -> Result<()> {
     let Some(perms) = &policy.extension else {
@@ -17,10 +35,11 @@ pub(super) fn authorize_control_op(policy: &TokenPolicy, op: &str) -> Result<()>
     };
     let ext_id = &perms.extension_id;
 
+    if is_public_readonly_control_op(op) {
+        return Ok(());
+    }
+
     match op {
-        // Non-sensitive read-only runtime metadata available to any authenticated extension.
-        "status" | "model.list" | "capability.list" | "hook.list" | "usage.summary"
-        | "identity.get" => Ok(()),
         "state.get" | "state.set" | "state.cas" | "state.delete" | "state.scan" | "blob.head" => {
             require_syscall(
                 perms.allows_syscall(SyscallScope::Storage),

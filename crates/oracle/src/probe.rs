@@ -136,8 +136,16 @@ impl BlobStore for NullBlobStore {
         Err(KernelError::BlobNotFound(id.clone()))
     }
 
-    async fn pin(&self, _ids: &[BlobId]) -> kernel::Result<()> {
+    async fn pin(&self, _owner: &str, _ids: &[BlobId]) -> kernel::Result<()> {
         Ok(())
+    }
+
+    async fn unpin(&self, _owner: &str, _ids: &[BlobId]) -> kernel::Result<u64> {
+        Ok(0)
+    }
+
+    async fn clear_pins(&self, _owner: &str) -> kernel::Result<u64> {
+        Ok(0)
     }
 
     async fn delete_unpinned(&self, _id: &BlobId) -> kernel::Result<bool> {

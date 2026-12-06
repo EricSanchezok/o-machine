@@ -2,12 +2,13 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Kernel built-in orchestration and communication capabilities:
+//! Kernel built-in orchestration, skill, and communication capabilities:
 //! - `Foreground`-exclusive: `spawn`, `patch_bot`, `stop`, `close`, `send`
-//! - `Both` (Foreground + Bots): `talk`, `query_bots` (paired with `read_blob` from `capability/`).
+//! - `Bot`-exclusive: `read_skill`, `install_skill`, `delete_skill`
+//! - `Both` (Foreground + Bots): `talk`, `query_bots`, `read_blob`.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
@@ -16,7 +17,8 @@ use proto::capability::{
 };
 use proto::event::{AssistantTurn, EventKind, Part, Priority, Source};
 use proto::identity::FieldPatch;
-use proto::policy::{BotPolicyLayer, MOUNT_POLICY_LAYER};
+use proto::policy::{BotPolicyLayer, MOUNT_POLICY_LAYER, PolicyRule};
+use proto::skill::{SkillPutRequest, is_valid_skill_name};
 use proto::{SourceId, Value};
 use serde_json::json;
 
@@ -25,17 +27,20 @@ use crate::capability::{Caller, Capability, InvokeContext, ReadBlobCapability};
 use crate::error::{KernelError, Result};
 use crate::gateway::Gateway;
 use crate::runtime::{Envelope, PriorityInbox, prepend_attribution, validate_non_empty_parts};
+use crate::skill::SkillRegistry;
 use crate::store::{
     BotCursor, BotPatch, BotPolicy, BotPolicyPatch, BotQuery, BotStatus, EventStore, NewEvent,
     pin_event_blobs,
 };
 
-/// Assembles all 8 `"kernel"` built-in `(CapabilityExposure, Arc<dyn Capability>)` pairs.
+/// Assembles all 11 `"kernel"` built-in `(CapabilityExposure, Arc<dyn Capability>)` pairs.
 ///
-/// Built-ins hold [`Weak`] references back to [`BotPool`] and [`Gateway`] so `CapabilityRegistry`
-/// never forms strong `Arc` reference cycles with the kernel subsystems that own it.
+/// Built-ins hold [`Weak`] references back to [`BotPool`], [`SkillRegistry`], and [`Gateway`] so
+/// `CapabilityRegistry` never forms strong `Arc` reference cycles with the kernel subsystems that
+/// own it.
 pub(crate) fn build_kernel_builtins(
     bots: &Arc<BotPool>,
+    skills: &Arc<SkillRegistry>,
     foreground_inbox: &Arc<PriorityInbox>,
     events: &Arc<dyn EventStore>,
     gateway: &Arc<Gateway>,
@@ -66,6 +71,21 @@ pub(crate) fn build_kernel_builtins(
             )),
         ),
         (
+            CapabilityExposure::Bot,
+            Arc::new(ReadSkillCapability::new(
+                Arc::downgrade(skills),
+                Arc::clone(&max_inline_bytes),
+            )),
+        ),
+        (
+            CapabilityExposure::Bot,
+            Arc::new(InstallSkillCapability::new(Arc::downgrade(skills))),
+        ),
+        (
+            CapabilityExposure::Bot,
+            Arc::new(DeleteSkillCapability::new(Arc::downgrade(skills))),
+        ),
+        (
             CapabilityExposure::Both,
             Arc::new(TalkCapability::new(
                 Arc::downgrade(bots),
@@ -87,6 +107,10 @@ fn upgrade_bots(weak: &Weak<BotPool>) -> Result<Arc<BotPool>> {
     weak.upgrade().ok_or(KernelError::ShuttingDown)
 }
 
+fn upgrade_skills(weak: &Weak<SkillRegistry>) -> Result<Arc<SkillRegistry>> {
+    weak.upgrade().ok_or(KernelError::ShuttingDown)
+}
+
 fn upgrade_gateway(weak: &Weak<Gateway>) -> Result<Arc<Gateway>> {
     weak.upgrade().ok_or(KernelError::ShuttingDown)
 }
@@ -103,7 +127,7 @@ impl SpawnCapability {
         Self {
             spec: CapabilitySpec {
                 name: Self::NAME.to_owned(),
-                description: "Create a persistent specialist Bot with role and optional instructions, mounted capability groups, or initial multimodal parts".to_owned(),
+                description: "Create a persistent specialist Bot with role and optional instructions, mounted capability groups, mounted skills, or initial multimodal parts".to_owned(),
                 params_schema: json!({
                     "type": "object",
                     "required": ["name", "role"],
@@ -114,7 +138,12 @@ impl SpawnCapability {
                         "groups": {
                             "type": "array",
                             "items": { "type": "string" },
-                            "description": "Optional Zone 0B capability group names to mount in the 'mount' policy layer (kernel built-ins talk/query_bots/read_blob are included automatically; omit to inherit all Bot capabilities)"
+                            "description": "Optional Zone 0B capability group names to mount in the 'mount' policy layer (kernel built-ins are included automatically; omit to inherit all Bot capabilities)"
+                        },
+                        "skills": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Optional Zone 0B skill names to mount in the 'mount' policy layer (omit to inherit all Skills)"
                         },
                         "parts": multimodal_parts_schema("Optional initial multimodal task parts delivered immediately")
                     }
@@ -141,17 +170,25 @@ impl Capability for SpawnCapability {
             .and_then(Value::as_str)
             .map(str::to_owned);
         let initial_parts = parse_optional_parts(&args)?;
-        let policy = parse_optional_mount_groups(&args)?.map(|groups| {
+        let mount_groups = parse_optional_mount_groups(&args)?;
+        let mount_skills = parse_optional_mount_skills(&args)?;
+        let policy = if mount_groups.is_some() || mount_skills.is_some() {
+            let mut layer = BotPolicyLayer::default();
+            if let Some(groups) = mount_groups {
+                layer.capabilities = Some(PolicyRule::allow_groups_with_kernel(groups));
+            }
+            if let Some(skills) = mount_skills {
+                layer.skills = Some(PolicyRule::allow_skills(skills));
+            }
             let mut layers = BTreeMap::new();
-            layers.insert(
-                MOUNT_POLICY_LAYER.to_owned(),
-                BotPolicyLayer::mount_groups(groups),
-            );
-            BotPolicy {
+            layers.insert(MOUNT_POLICY_LAYER.to_owned(), layer);
+            Some(BotPolicy {
                 layers,
                 ..BotPolicy::default()
-            }
-        });
+            })
+        } else {
+            None
+        };
 
         let bots = upgrade_bots(&self.bots)?;
         let sender = BotSender::Agent(ctx.caller);
@@ -183,7 +220,7 @@ impl PatchBotCapability {
         Self {
             spec: CapabilitySpec {
                 name: Self::NAME.to_owned(),
-                description: "Partially update an existing Bot's name, role, instructions, or mounted capability groups (changes persist immediately and apply on its next run)".to_owned(),
+                description: "Partially update an existing Bot's name, role, instructions, mounted capability groups, or mounted skills (changes persist immediately and apply on its next run)".to_owned(),
                 params_schema: json!({
                     "type": "object",
                     "required": ["bot_id"],
@@ -198,7 +235,12 @@ impl PatchBotCapability {
                         "groups": {
                             "type": ["array", "null"],
                             "items": { "type": "string" },
-                            "description": "Replacement Zone 0B capability group names for the 'mount' policy layer (includes kernel built-ins automatically), or null to clear the 'mount' layer"
+                            "description": "Replacement Zone 0B capability group names for the 'mount' policy layer (includes kernel built-ins automatically), or null to clear the capability mount restriction"
+                        },
+                        "skills": {
+                            "type": ["array", "null"],
+                            "items": { "type": "string" },
+                            "description": "Replacement Zone 0B skill names for the 'mount' policy layer, or null to clear the skill mount restriction"
                         }
                     }
                 }),
@@ -246,29 +288,10 @@ impl Capability for PatchBotCapability {
                 ));
             }
         };
-        let policy = match args.get("groups") {
-            None => None,
-            Some(Value::Null) => {
-                let mut layers = BTreeMap::new();
-                layers.insert(MOUNT_POLICY_LAYER.to_owned(), None);
-                Some(BotPolicyPatch {
-                    layers,
-                    ..BotPolicyPatch::default()
-                })
-            }
-            Some(val) => {
-                let groups = parse_group_name_list(val)?;
-                let mut layers = BTreeMap::new();
-                layers.insert(
-                    MOUNT_POLICY_LAYER.to_owned(),
-                    Some(BotPolicyLayer::mount_groups(groups)),
-                );
-                Some(BotPolicyPatch {
-                    layers,
-                    ..BotPolicyPatch::default()
-                })
-            }
-        };
+        let groups_patch = parse_mount_field_patch(args.get("groups"), parse_group_name_list)?;
+        let skills_patch = parse_mount_field_patch(args.get("skills"), parse_skill_name_list)?;
+        let bots = upgrade_bots(&self.bots)?;
+        let policy = build_mount_policy_patch(&bots, &bot_id, groups_patch, skills_patch).await?;
 
         let patch = BotPatch {
             name,
@@ -276,7 +299,7 @@ impl Capability for PatchBotCapability {
             instructions,
             policy,
         };
-        let updated = upgrade_bots(&self.bots)?.patch(&bot_id, patch).await?;
+        let updated = bots.patch(&bot_id, patch).await?;
         Ok(vec![Part::text(
             json!({
                 "bot_id": updated.id,
@@ -671,6 +694,214 @@ impl Capability for QueryBotsCapability {
     }
 }
 
+struct ReadSkillCapability {
+    spec: CapabilitySpec,
+    skills: Weak<SkillRegistry>,
+    max_inline_bytes: Arc<AtomicUsize>,
+}
+
+impl ReadSkillCapability {
+    const NAME: &'static str = "read_skill";
+
+    fn new(skills: Weak<SkillRegistry>, max_inline_bytes: Arc<AtomicUsize>) -> Self {
+        Self {
+            spec: CapabilitySpec {
+                name: Self::NAME.to_owned(),
+                description: "Read SKILL.md (default) or a relative UTF-8 file from an allowed Skill along with its file manifest".to_owned(),
+                params_schema: json!({
+                    "type": "object",
+                    "required": ["name"],
+                    "properties": {
+                        "name": { "type": "string", "description": "Skill name from Available Skills" },
+                        "path": { "type": "string", "description": "Optional POSIX relative file path inside the skill (defaults to 'SKILL.md')" }
+                    }
+                }),
+                locks: Vec::new(),
+                interrupt_policy: InterruptPolicy::Cancel,
+            },
+            skills,
+            max_inline_bytes,
+        }
+    }
+}
+
+#[async_trait]
+impl Capability for ReadSkillCapability {
+    fn spec(&self) -> &CapabilitySpec {
+        &self.spec
+    }
+
+    async fn invoke(&self, args: Value, ctx: InvokeContext) -> Result<Vec<Part>> {
+        let raw_name = required_str(&args, "name")?;
+        let clean_name = validate_builtin_skill_name(raw_name)?;
+        let path = match args.get("path") {
+            Some(Value::Null) | None => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(_) => {
+                return Err(KernelError::InvalidArgument(
+                    "invalid 'path': expected string".to_owned(),
+                ));
+            }
+        };
+
+        let skills = upgrade_skills(&self.skills)?;
+        ensure_bot_skill_allowed(&ctx, &skills, clean_name)?;
+
+        let max_inline = self.max_inline_bytes.load(Ordering::Acquire).max(256);
+        let read_budget = max_inline.saturating_sub(2048).max(max_inline / 2).max(256);
+        let loaded = skills.read_file(clean_name, path, read_budget).await?;
+
+        Ok(vec![Part::text(
+            json!({
+                "skill": loaded.skill,
+                "path": loaded.path,
+                "blob_id": loaded.blob_id,
+                "size_bytes": loaded.size_bytes,
+                "truncated": loaded.truncated,
+                "content": loaded.content,
+                "files": loaded.files,
+            })
+            .to_string(),
+        )])
+    }
+}
+
+struct InstallSkillCapability {
+    spec: CapabilitySpec,
+    skills: Weak<SkillRegistry>,
+}
+
+impl InstallSkillCapability {
+    const NAME: &'static str = "install_skill";
+
+    fn new(skills: Weak<SkillRegistry>) -> Self {
+        Self {
+            spec: CapabilitySpec {
+                name: Self::NAME.to_owned(),
+                description: "Create or update a cloud-authoritative Skill in OMS using either single-file 'content' (SKILL.md) or a multi-file 'files' manifest of pre-uploaded BlobIds".to_owned(),
+                params_schema: json!({
+                    "type": "object",
+                    "required": ["name", "description"],
+                    "properties": {
+                        "name": { "type": "string", "description": "Unique skill identifier (1..=64 lowercase ASCII [a-z0-9-])" },
+                        "description": { "type": "string", "description": "Concise Tier-1 summary (1..=1024 chars)" },
+                        "content": { "type": "string", "description": "Single-file SKILL.md UTF-8 text shorthand (mutually exclusive with 'files')" },
+                        "files": {
+                            "type": "array",
+                            "description": "Multi-file tree referencing pre-uploaded BlobIds (must include 'SKILL.md'; mutually exclusive with 'content')",
+                            "items": {
+                                "type": "object",
+                                "required": ["path", "blob_id"],
+                                "properties": {
+                                    "path": { "type": "string" },
+                                    "blob_id": { "type": "string" },
+                                    "executable": { "type": "boolean" }
+                                }
+                            }
+                        }
+                    }
+                }),
+                locks: Vec::new(),
+                interrupt_policy: InterruptPolicy::Cancel,
+            },
+            skills,
+        }
+    }
+}
+
+#[async_trait]
+impl Capability for InstallSkillCapability {
+    fn spec(&self) -> &CapabilitySpec {
+        &self.spec
+    }
+
+    async fn invoke(&self, args: Value, ctx: InvokeContext) -> Result<Vec<Part>> {
+        let req: SkillPutRequest = serde_json::from_value(args).map_err(|e| {
+            KernelError::InvalidArgument(format!("invalid skill install args: {e}"))
+        })?;
+        let clean_name = validate_builtin_skill_name(&req.name)?;
+        let skills = upgrade_skills(&self.skills)?;
+        ensure_bot_skill_allowed(&ctx, &skills, clean_name)?;
+
+        let record = skills.put(req).await?;
+        Ok(vec![Part::text(json!({ "skill": record }).to_string())])
+    }
+}
+
+struct DeleteSkillCapability {
+    spec: CapabilitySpec,
+    skills: Weak<SkillRegistry>,
+}
+
+impl DeleteSkillCapability {
+    const NAME: &'static str = "delete_skill";
+
+    fn new(skills: Weak<SkillRegistry>) -> Self {
+        Self {
+            spec: CapabilitySpec {
+                name: Self::NAME.to_owned(),
+                description: "Remove a cloud-authoritative Skill from OMS by name".to_owned(),
+                params_schema: json!({
+                    "type": "object",
+                    "required": ["name"],
+                    "properties": {
+                        "name": { "type": "string", "description": "Target skill name to delete" }
+                    }
+                }),
+                locks: Vec::new(),
+                interrupt_policy: InterruptPolicy::Cancel,
+            },
+            skills,
+        }
+    }
+}
+
+#[async_trait]
+impl Capability for DeleteSkillCapability {
+    fn spec(&self) -> &CapabilitySpec {
+        &self.spec
+    }
+
+    async fn invoke(&self, args: Value, ctx: InvokeContext) -> Result<Vec<Part>> {
+        let clean_name = validate_builtin_skill_name(required_str(&args, "name")?)?;
+        let skills = upgrade_skills(&self.skills)?;
+        ensure_bot_skill_allowed(&ctx, &skills, clean_name)?;
+
+        let deleted = skills.delete(clean_name).await?;
+        Ok(vec![Part::text(
+            json!({ "name": clean_name, "deleted": deleted }).to_string(),
+        )])
+    }
+}
+
+fn validate_builtin_skill_name(raw: &str) -> Result<&str> {
+    let trimmed = raw.trim();
+    if !is_valid_skill_name(trimmed) {
+        return Err(KernelError::InvalidArgument(format!(
+            "invalid skill name '{raw}'"
+        )));
+    }
+    Ok(trimmed)
+}
+
+fn ensure_bot_skill_allowed(
+    ctx: &InvokeContext,
+    skills: &SkillRegistry,
+    skill_name: &str,
+) -> Result<()> {
+    let Some(policy) = ctx.bot_policy.as_deref() else {
+        return Ok(());
+    };
+    let source = skills.get(skill_name).and_then(|rec| rec.source);
+    if policy.allows_skill(skill_name, source.as_ref()) {
+        Ok(())
+    } else {
+        Err(KernelError::Unauthorized(format!(
+            "skill '{skill_name}' is not permitted by this bot's policy"
+        )))
+    }
+}
+
 fn multimodal_parts_schema(description: &str) -> Value {
     json!({
         "type": "array",
@@ -733,10 +964,82 @@ fn parse_optional_parts(args: &Value) -> Result<Option<Vec<Part>>> {
     }
 }
 
+enum MountFieldPatch {
+    Keep,
+    Clear,
+    Set(Vec<String>),
+}
+
+fn parse_mount_field_patch(
+    raw: Option<&Value>,
+    parser: fn(&Value) -> Result<Vec<String>>,
+) -> Result<MountFieldPatch> {
+    match raw {
+        None => Ok(MountFieldPatch::Keep),
+        Some(Value::Null) => Ok(MountFieldPatch::Clear),
+        Some(val) => parser(val).map(MountFieldPatch::Set),
+    }
+}
+
+async fn build_mount_policy_patch(
+    bots: &BotPool,
+    bot_id: &proto::BotId,
+    groups_patch: MountFieldPatch,
+    skills_patch: MountFieldPatch,
+) -> Result<Option<BotPolicyPatch>> {
+    if matches!(groups_patch, MountFieldPatch::Keep)
+        && matches!(skills_patch, MountFieldPatch::Keep)
+    {
+        return Ok(None);
+    }
+    let existing = bots
+        .get(bot_id)
+        .await?
+        .ok_or_else(|| KernelError::BotNotFound(bot_id.clone()))?;
+    let mut layer = existing
+        .policy
+        .layers
+        .get(MOUNT_POLICY_LAYER)
+        .cloned()
+        .unwrap_or_default();
+
+    match groups_patch {
+        MountFieldPatch::Keep => {}
+        MountFieldPatch::Clear => layer.capabilities = None,
+        MountFieldPatch::Set(groups) => {
+            layer.capabilities = Some(PolicyRule::allow_groups_with_kernel(groups));
+        }
+    }
+    match skills_patch {
+        MountFieldPatch::Keep => {}
+        MountFieldPatch::Clear => layer.skills = None,
+        MountFieldPatch::Set(skills) => {
+            layer.skills = Some(PolicyRule::allow_skills(skills));
+        }
+    }
+
+    let mut layers = BTreeMap::new();
+    layers.insert(
+        MOUNT_POLICY_LAYER.to_owned(),
+        (!layer.is_empty()).then_some(layer),
+    );
+    Ok(Some(BotPolicyPatch {
+        layers,
+        ..BotPolicyPatch::default()
+    }))
+}
+
 fn parse_optional_mount_groups(args: &Value) -> Result<Option<Vec<String>>> {
     match args.get("groups") {
         Some(Value::Null) | None => Ok(None),
         Some(val) => parse_group_name_list(val).map(Some),
+    }
+}
+
+fn parse_optional_mount_skills(args: &Value) -> Result<Option<Vec<String>>> {
+    match args.get("skills") {
+        Some(Value::Null) | None => Ok(None),
+        Some(val) => parse_skill_name_list(val).map(Some),
     }
 }
 
@@ -750,6 +1053,25 @@ fn parse_group_name_list(val: &Value) -> Result<Vec<String>> {
         if trimmed != KERNEL_GROUP_NAME && !is_valid_group_name(trimmed) {
             return Err(KernelError::InvalidArgument(format!(
                 "invalid capability group name '{entry}' in 'groups'"
+            )));
+        }
+        if !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    Ok(out)
+}
+
+fn parse_skill_name_list(val: &Value) -> Result<Vec<String>> {
+    let raw: Vec<String> = serde_json::from_value(val.clone()).map_err(|e| {
+        KernelError::InvalidArgument(format!("invalid 'skills': expected string array ({e})"))
+    })?;
+    let mut out = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let trimmed = entry.trim();
+        if !is_valid_skill_name(trimmed) {
+            return Err(KernelError::InvalidArgument(format!(
+                "invalid skill name '{entry}' in 'skills'"
             )));
         }
         if !out.iter().any(|existing| existing == trimmed) {

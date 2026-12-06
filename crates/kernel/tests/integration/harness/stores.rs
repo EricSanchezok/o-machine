@@ -30,7 +30,7 @@ struct StoredBlob {
 #[derive(Default)]
 struct BlobState {
     blobs: HashMap<BlobId, StoredBlob>,
-    pinned: HashSet<BlobId>,
+    pin_owners: HashMap<BlobId, BTreeSet<String>>,
 }
 
 pub(crate) struct TestBlobStore {
@@ -50,8 +50,9 @@ impl TestBlobStore {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pinned
-            .contains(id)
+            .pin_owners
+            .get(id)
+            .is_some_and(|owners| !owners.is_empty())
     }
 }
 
@@ -107,11 +108,20 @@ impl BlobStore for TestBlobStore {
             mime: entry.data.mime.clone(),
             name: entry.data.name.clone(),
             size_bytes: u64::try_from(entry.data.bytes.len()).unwrap_or(u64::MAX),
-            pinned: state.pinned.contains(id),
+            pinned: state
+                .pin_owners
+                .get(id)
+                .is_some_and(|owners| !owners.is_empty()),
         })
     }
 
-    async fn pin(&self, ids: &[BlobId]) -> kernel::Result<()> {
+    async fn pin(&self, owner: &str, ids: &[BlobId]) -> kernel::Result<()> {
+        let owner = owner.trim();
+        if owner.is_empty() {
+            return Err(KernelError::InvalidArgument(
+                "blob pin owner must not be empty".to_owned(),
+            ));
+        }
         let mut state = self
             .state
             .lock()
@@ -122,9 +132,78 @@ impl BlobStore for TestBlobStore {
             }
         }
         for id in ids {
-            state.pinned.insert(id.clone());
+            state
+                .pin_owners
+                .entry(id.clone())
+                .or_default()
+                .insert(owner.to_owned());
         }
         Ok(())
+    }
+
+    async fn unpin(&self, owner: &str, ids: &[BlobId]) -> kernel::Result<u64> {
+        let owner = owner.trim();
+        if owner.is_empty() {
+            return Err(KernelError::InvalidArgument(
+                "blob pin owner must not be empty".to_owned(),
+            ));
+        }
+        let now_ms = self.clock.now_ms();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut removed = 0_u64;
+        for id in ids {
+            let became_unpinned = if let Some(owners) = state.pin_owners.get_mut(id)
+                && owners.remove(owner)
+            {
+                removed = removed.saturating_add(1);
+                if owners.is_empty() {
+                    state.pin_owners.remove(id);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if became_unpinned && let Some(entry) = state.blobs.get_mut(id) {
+                entry.last_touched_at = entry.last_touched_at.max(now_ms);
+            }
+        }
+        Ok(removed)
+    }
+
+    async fn clear_pins(&self, owner: &str) -> kernel::Result<u64> {
+        let owner = owner.trim();
+        if owner.is_empty() {
+            return Err(KernelError::InvalidArgument(
+                "blob pin owner must not be empty".to_owned(),
+            ));
+        }
+        let now_ms = self.clock.now_ms();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut removed = 0_u64;
+        let mut became_unpinned = Vec::new();
+        for (id, owners) in &mut state.pin_owners {
+            if owners.remove(owner) {
+                removed = removed.saturating_add(1);
+                if owners.is_empty() {
+                    became_unpinned.push(id.clone());
+                }
+            }
+        }
+        for id in became_unpinned {
+            state.pin_owners.remove(&id);
+            if let Some(entry) = state.blobs.get_mut(&id) {
+                entry.last_touched_at = entry.last_touched_at.max(now_ms);
+            }
+        }
+        Ok(removed)
     }
 
     async fn delete_unpinned(&self, id: &BlobId) -> kernel::Result<bool> {
@@ -132,7 +211,11 @@ impl BlobStore for TestBlobStore {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.pinned.contains(id) {
+        if state
+            .pin_owners
+            .get(id)
+            .is_some_and(|owners| !owners.is_empty())
+        {
             return Ok(false);
         }
         Ok(state.blobs.remove(id).is_some())
@@ -143,7 +226,12 @@ impl BlobStore for TestBlobStore {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let pinned = state.pinned.clone();
+        let pinned: HashSet<BlobId> = state
+            .pin_owners
+            .iter()
+            .filter(|(_, owners)| !owners.is_empty())
+            .map(|(id, _)| id.clone())
+            .collect();
         let before = state.blobs.len();
         state
             .blobs

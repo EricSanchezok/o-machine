@@ -1,0 +1,240 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Unit contract tests for `proto::skill`, `ObserveTopic::Skills`, and reserved `"skill"` namespaces.
+
+use proto::observe::{ObserveChannel, ObserveEvent, ObserveFilter, ObserveTopic};
+use proto::permissions::{
+    RESERVED_CLI_COMMANDS, RESERVED_CONTROL_NAMESPACES, is_valid_control_namespace,
+};
+use proto::skill::{
+    MAX_SKILL_DESCRIPTION_CHARS, MAX_SKILL_FILES, MAX_SKILL_TOTAL_BYTES, SKILL_ENTRY_FILE,
+    SkillFile, SkillListResponse, SkillPutFile, SkillPutRequest, SkillRecord,
+    is_valid_sha256_digest, is_valid_skill_file_path, is_valid_skill_name,
+};
+use proto::{BlobId, BotId, ExtensionId, SourceId};
+use serde_json::json;
+
+use crate::TestResult;
+
+fn sample_digest(ch: char) -> String {
+    format!("sha256:{}", ch.to_string().repeat(64))
+}
+
+#[test]
+fn skill_names_paths_and_digests_validate_strictly() {
+    for valid in ["a", "pdf-report", "aws-cdk-v2", "0-9", &"a".repeat(64)] {
+        assert!(
+            is_valid_skill_name(valid),
+            "expected valid skill name '{valid}'"
+        );
+    }
+    for invalid in [
+        "",
+        "-lead",
+        "trail-",
+        "double--dash",
+        "Upper",
+        "under_score",
+        "space name",
+        "slash/name",
+        &"a".repeat(65),
+    ] {
+        assert!(
+            !is_valid_skill_name(invalid),
+            "expected invalid skill name '{invalid}' rejected"
+        );
+    }
+
+    for valid in [
+        "SKILL.md",
+        "references/api.md",
+        "scripts/render.py",
+        "assets/logo-v2.png",
+        "a/b/c/file.txt",
+    ] {
+        assert!(
+            is_valid_skill_file_path(valid),
+            "expected valid skill path '{valid}'"
+        );
+    }
+    for invalid in [
+        "",
+        "/SKILL.md",
+        "references/",
+        "a//b.md",
+        ".",
+        "..",
+        "references/../secret.txt",
+        "references\\api.md",
+        "bad\0null.md",
+        "bad:colon.md",
+        "bad*star.md",
+        "CON",
+        "references/nul.txt",
+        "COM1.sh",
+        "trailing ",
+        "trailing.",
+    ] {
+        assert!(
+            !is_valid_skill_file_path(invalid),
+            "expected invalid skill path '{invalid}' rejected"
+        );
+    }
+
+    assert!(is_valid_sha256_digest(&sample_digest('a')));
+    assert!(!is_valid_sha256_digest("sha256:abc"));
+    assert!(!is_valid_sha256_digest(&sample_digest('A')));
+    assert!(!is_valid_sha256_digest(&"a".repeat(64)));
+}
+
+#[test]
+fn skill_record_validates_invariants_summarizes_and_rejects_unknown_fields() -> TestResult {
+    let b1 = BlobId::new(sample_digest('1'))?;
+    let b2 = BlobId::new(sample_digest('2'))?;
+    let record = SkillRecord {
+        name: "pdf-report".to_owned(),
+        description: "Generate structured PDF reports".to_owned(),
+        source: Some(SourceId::new("ext:mcp")?),
+        tree_sha256: sample_digest('9'),
+        files: vec![
+            SkillFile {
+                path: SKILL_ENTRY_FILE.to_owned(),
+                blob_id: b1.clone(),
+                size_bytes: 512,
+                executable: false,
+            },
+            SkillFile {
+                path: "scripts/render.py".to_owned(),
+                blob_id: b2.clone(),
+                size_bytes: 1024,
+                executable: true,
+            },
+        ],
+        updated_at: 1_700_000_000_000,
+    };
+    record.validate().map_err(std::io::Error::other)?;
+
+    let summary = record.to_summary();
+    assert_eq!(summary.name, "pdf-report");
+    assert_eq!(summary.description, "Generate structured PDF reports");
+    assert_eq!(summary.source, record.source);
+    assert_eq!(summary.tree_sha256, record.tree_sha256);
+    assert_eq!(summary.file_count, 2);
+    assert_eq!(summary.total_bytes, 1536);
+
+    let rt: SkillRecord = serde_json::from_str(&serde_json::to_string(&record)?)?;
+    assert_eq!(rt, record);
+
+    // Reject missing SKILL.md.
+    let mut no_entry = record.clone();
+    no_entry.files.retain(|f| f.path != SKILL_ENTRY_FILE);
+    assert!(no_entry.validate().is_err());
+
+    // Reject unsorted / duplicate file paths.
+    let mut unsorted = record.clone();
+    unsorted.files.reverse();
+    assert!(unsorted.validate().is_err());
+
+    let mut duplicate = record.clone();
+    duplicate.files.push(duplicate.files[1].clone());
+    assert!(duplicate.validate().is_err());
+
+    // Reject oversized description, too many files, and total byte overflow.
+    let mut long_desc = record.clone();
+    long_desc.description = "x".repeat(MAX_SKILL_DESCRIPTION_CHARS + 1);
+    assert!(long_desc.validate().is_err());
+
+    let mut too_many = record.clone();
+    too_many.files = (0..=MAX_SKILL_FILES)
+        .map(|idx| SkillFile {
+            path: if idx == 0 {
+                SKILL_ENTRY_FILE.to_owned()
+            } else {
+                format!("f_{idx:04}.txt")
+            },
+            blob_id: b1.clone(),
+            size_bytes: 1,
+            executable: false,
+        })
+        .collect();
+    too_many.files.sort_by(|a, b| a.path.cmp(&b.path));
+    assert!(too_many.validate().is_err());
+
+    let mut too_big = record;
+    too_big.files[0].size_bytes = MAX_SKILL_TOTAL_BYTES + 1;
+    assert!(too_big.validate().is_err());
+
+    // Serde round-trip for SkillPutRequest & SkillListResponse + strict deny_unknown_fields.
+    let put = SkillPutRequest {
+        name: "pdf-report".to_owned(),
+        description: "Generate PDFs".to_owned(),
+        files: vec![SkillPutFile {
+            path: SKILL_ENTRY_FILE.to_owned(),
+            blob_id: b1,
+            executable: false,
+        }],
+        content: None,
+    };
+    let put_rt: SkillPutRequest = serde_json::from_str(&serde_json::to_string(&put)?)?;
+    assert_eq!(put_rt, put);
+
+    let list_unchanged = SkillListResponse {
+        root_sha256: sample_digest('f'),
+        unchanged: true,
+        skills: Vec::new(),
+    };
+    let list_json = serde_json::to_value(&list_unchanged)?;
+    assert_eq!(list_json.get("unchanged"), Some(&json!(true)));
+    assert!(list_json.get("skills").is_none());
+    let list_rt: SkillListResponse = serde_json::from_value(list_json)?;
+    assert_eq!(list_rt, list_unchanged);
+
+    assert!(
+        serde_json::from_value::<SkillPutRequest>(json!({
+            "name": "a",
+            "description": "b",
+            "content": "hi",
+            "extra": true
+        }))
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn observe_topic_skills_and_reserved_skill_namespace_contracts() -> TestResult {
+    assert!(RESERVED_CONTROL_NAMESPACES.contains(&"skill"));
+    assert!(RESERVED_CLI_COMMANDS.contains(&"skill"));
+    assert!(!is_valid_control_namespace("skill"));
+    assert!(ExtensionId::new("skill").is_err());
+
+    assert_eq!(ObserveTopic::Skills.channel(), ObserveChannel::Fact);
+    let ev = ObserveEvent::SkillsChanged {
+        root_sha256: sample_digest('c'),
+    };
+    assert_eq!(ev.topic(), ObserveTopic::Skills);
+    assert_eq!(ev.bot_id(), None);
+
+    let skills_filter = ObserveFilter::topics([ObserveTopic::Skills]);
+    assert!(skills_filter.wants_facts());
+    assert!(!skills_filter.wants_stream());
+    assert!(skills_filter.matches(&ev));
+    assert!(ObserveFilter::all().matches(&ev));
+    assert!(!ObserveFilter::topics([ObserveTopic::Events]).matches(&ev));
+    assert!(
+        !ObserveFilter::all()
+            .with_channel_prefix("feishu:")
+            .matches(&ev)
+    );
+    assert!(
+        !ObserveFilter::all()
+            .with_bot_ids([BotId::new("bot_1")?])
+            .matches(&ev)
+    );
+
+    let rt: ObserveEvent = serde_json::from_str(&serde_json::to_string(&ev)?)?;
+    assert_eq!(rt, ev);
+    Ok(())
+}

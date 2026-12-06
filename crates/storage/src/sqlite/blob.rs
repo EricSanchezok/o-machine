@@ -57,6 +57,16 @@ impl SqliteFsBlobStore {
     }
 }
 
+fn validate_pin_owner(owner: &str) -> Result<String> {
+    let trimmed = owner.trim();
+    if trimmed.is_empty() {
+        return Err(KernelError::InvalidArgument(
+            "blob pin owner must not be empty".to_owned(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
 #[async_trait]
 impl BlobStore for SqliteFsBlobStore {
     async fn put(&self, data: BlobData) -> Result<BlobId> {
@@ -150,7 +160,8 @@ impl BlobStore for SqliteFsBlobStore {
         self.cas.read_range(id.clone(), offset, limit).await
     }
 
-    async fn pin(&self, ids: &[BlobId]) -> Result<()> {
+    async fn pin(&self, owner: &str, ids: &[BlobId]) -> Result<()> {
+        let owner = validate_pin_owner(owner)?;
         if ids.is_empty() {
             return Ok(());
         }
@@ -179,16 +190,113 @@ impl BlobStore for SqliteFsBlobStore {
                     }
                 }
                 {
+                    let mut insert_pin = tx
+                        .prepare_cached(
+                            "INSERT OR IGNORE INTO blob_pins (blob_id, owner) VALUES (?1, ?2)",
+                        )
+                        .map_err(|err| map_sqlite_err("prepare blob_pins insert", &err))?;
                     let mut update = tx
                         .prepare_cached("UPDATE blobs SET pinned = 1 WHERE id = ?1")
                         .map_err(|err| map_sqlite_err("prepare blob pin update", &err))?;
                     for id in &unique {
+                        insert_pin
+                            .execute(params![id.as_str(), owner.as_str()])
+                            .map_err(|err| map_sqlite_err("insert blob_pins row", &err))?;
                         update
                             .execute(params![id.as_str()])
                             .map_err(|err| map_sqlite_err("pin blob", &err))?;
                     }
                 }
                 Ok(())
+            })
+            .await
+    }
+
+    async fn unpin(&self, owner: &str, ids: &[BlobId]) -> Result<u64> {
+        let owner = validate_pin_owner(owner)?;
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let unique: Vec<BlobId> = ids
+            .iter()
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let now_ms = self.clock.now_ms();
+
+        self.db
+            .write_tx(move |tx| {
+                let mut del_pin = tx
+                    .prepare_cached("DELETE FROM blob_pins WHERE blob_id = ?1 AND owner = ?2")
+                    .map_err(|err| map_sqlite_err("prepare blob_pins delete", &err))?;
+                let mut refresh = tx
+                    .prepare_cached(
+                        "UPDATE blobs
+                         SET pinned = 0, last_touched_at = MAX(last_touched_at, ?2)
+                         WHERE id = ?1
+                           AND NOT EXISTS (SELECT 1 FROM blob_pins WHERE blob_id = ?1)",
+                    )
+                    .map_err(|err| map_sqlite_err("prepare blob unpin refresh", &err))?;
+                let mut removed = 0_u64;
+                for id in &unique {
+                    let count = del_pin
+                        .execute(params![id.as_str(), owner.as_str()])
+                        .map_err(|err| map_sqlite_err("delete blob_pins row", &err))?;
+                    if count > 0 {
+                        removed = removed.saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
+                        refresh
+                            .execute(params![id.as_str(), now_ms])
+                            .map_err(|err| map_sqlite_err("refresh unpinned blob", &err))?;
+                    }
+                }
+                Ok(removed)
+            })
+            .await
+    }
+
+    async fn clear_pins(&self, owner: &str) -> Result<u64> {
+        let owner = validate_pin_owner(owner)?;
+        let now_ms = self.clock.now_ms();
+
+        self.db
+            .write_tx(move |tx| {
+                let affected: Vec<String> = {
+                    let mut select = tx
+                        .prepare_cached("SELECT blob_id FROM blob_pins WHERE owner = ?1")
+                        .map_err(|err| map_sqlite_err("prepare clear_pins select", &err))?;
+                    let rows = select
+                        .query_map(params![owner.as_str()], |row| row.get::<_, String>(0))
+                        .map_err(|err| map_sqlite_err("select owner blob pins", &err))?;
+                    let mut ids = Vec::new();
+                    for item in rows {
+                        ids.push(item.map_err(|err| map_sqlite_err("read owner blob pin", &err))?);
+                    }
+                    ids
+                };
+                if affected.is_empty() {
+                    return Ok(0);
+                }
+                let removed = tx
+                    .execute(
+                        "DELETE FROM blob_pins WHERE owner = ?1",
+                        params![owner.as_str()],
+                    )
+                    .map_err(|err| map_sqlite_err("delete owner blob_pins", &err))?;
+                let mut refresh = tx
+                    .prepare_cached(
+                        "UPDATE blobs
+                         SET pinned = 0, last_touched_at = MAX(last_touched_at, ?2)
+                         WHERE id = ?1
+                           AND NOT EXISTS (SELECT 1 FROM blob_pins WHERE blob_id = ?1)",
+                    )
+                    .map_err(|err| map_sqlite_err("prepare clear_pins refresh", &err))?;
+                for id in &affected {
+                    refresh
+                        .execute(params![id.as_str(), now_ms])
+                        .map_err(|err| map_sqlite_err("refresh cleared blob pin", &err))?;
+                }
+                Ok(u64::try_from(removed).unwrap_or(u64::MAX))
             })
             .await
     }

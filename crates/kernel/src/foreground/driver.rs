@@ -32,6 +32,7 @@ use crate::runtime::{
     Envelope, LiveConfig, LiveConfigSnapshot, PriorityInbox, TurnDeps, TurnHost, TurnOutcome,
     run_turn,
 };
+use crate::skill::SkillRegistry;
 use crate::store::{BlobStore, EventStore, NewEvent, StateStore, pin_event_blobs};
 use crate::telemetry::{RuntimeMetrics, Telemetry, TelemetryEntry, Usage};
 use serde_json::json;
@@ -60,6 +61,7 @@ pub(crate) struct ForegroundDriverInit {
     pub(crate) gateway: Arc<Gateway>,
     pub(crate) bots: Arc<BotPool>,
     pub(crate) capabilities: Arc<CapabilityRegistry>,
+    pub(crate) skills: Arc<SkillRegistry>,
     pub(crate) events: Arc<dyn EventStore>,
     pub(crate) state: Arc<dyn StateStore>,
     pub(crate) blobs: Arc<dyn BlobStore>,
@@ -81,6 +83,7 @@ pub(crate) struct ForegroundDriver {
     gateway: Arc<Gateway>,
     bots: Arc<BotPool>,
     capabilities: Arc<CapabilityRegistry>,
+    skills: Arc<SkillRegistry>,
     events: Arc<dyn EventStore>,
     state: Arc<dyn StateStore>,
     blobs: Arc<dyn BlobStore>,
@@ -104,6 +107,7 @@ impl ForegroundDriver {
             gateway: init.gateway,
             bots: init.bots,
             capabilities: init.capabilities,
+            skills: init.skills,
             events: init.events,
             state: init.state,
             blobs: init.blobs,
@@ -222,12 +226,14 @@ impl ForegroundDriver {
         let turn_start_id = initial_events.first().map_or(u64::MAX, |e| e.id);
         let compaction = self.compactor.load().await?;
         let bot_claims = self.capabilities.bot_group_claims();
+        let skills = self.skills.list_summaries();
         let active_sources = self.gateway.active_sources();
         let bots_roster = self.bots.roster_snapshot();
 
         let mut ctx = build_foreground_context(ForegroundContextBuild {
             model: &model_spec,
             bot_claims: &bot_claims,
+            skills: &skills,
             static_slots: &cfg.static_slots,
             max_static_bytes: cfg.max_static_slot_bytes,
             compaction: compaction.as_ref(),

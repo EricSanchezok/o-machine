@@ -5,7 +5,7 @@
 //! Pure-RAM [`BlobStore`] with canonical SHA-256 content addressing, zero-copy range slices,
 //! atomic all-or-nothing `pin`, and TOCTOU-safe ephemeral TTL sweeping.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::sync::{Arc, RwLock};
 
@@ -21,7 +21,23 @@ use crate::digest::content_blob_id;
 struct StoredBlob {
     data: BlobData,
     last_touched_at: i64,
-    pinned: bool,
+    pin_owners: BTreeSet<String>,
+}
+
+impl StoredBlob {
+    fn is_pinned(&self) -> bool {
+        !self.pin_owners.is_empty()
+    }
+}
+
+fn validate_pin_owner(owner: &str) -> kernel::Result<&str> {
+    let trimmed = owner.trim();
+    if trimmed.is_empty() {
+        return Err(KernelError::InvalidArgument(
+            "blob pin owner must not be empty".to_owned(),
+        ));
+    }
+    Ok(trimmed)
 }
 
 /// Pure-RAM, concurrency-safe implementation of [`BlobStore`].
@@ -74,7 +90,7 @@ impl BlobStore for InMemoryBlobStore {
             .or_insert(StoredBlob {
                 data,
                 last_touched_at: now_ms,
-                pinned: false,
+                pin_owners: BTreeSet::new(),
             });
         Ok(id)
     }
@@ -96,7 +112,7 @@ impl BlobStore for InMemoryBlobStore {
             mime: entry.data.mime.clone(),
             name: entry.data.name.clone(),
             size_bytes: u64::try_from(entry.data.bytes.len()).unwrap_or(u64::MAX),
-            pinned: entry.pinned,
+            pinned: entry.is_pinned(),
         })
     }
 
@@ -114,7 +130,8 @@ impl BlobStore for InMemoryBlobStore {
         Ok(entry.data.bytes.slice(start..end))
     }
 
-    async fn pin(&self, ids: &[BlobId]) -> kernel::Result<()> {
+    async fn pin(&self, owner: &str, ids: &[BlobId]) -> kernel::Result<()> {
+        let owner = validate_pin_owner(owner)?;
         if ids.is_empty() {
             return Ok(());
         }
@@ -126,15 +143,52 @@ impl BlobStore for InMemoryBlobStore {
         }
         for id in ids {
             if let Some(entry) = map.get_mut(id) {
-                entry.pinned = true;
+                entry.pin_owners.insert(owner.to_owned());
             }
         }
         Ok(())
     }
 
+    async fn unpin(&self, owner: &str, ids: &[BlobId]) -> kernel::Result<u64> {
+        let owner = validate_pin_owner(owner)?;
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let now_ms = self.clock.now_ms();
+        let mut map = write_lock(&self.blobs);
+        let mut removed = 0_u64;
+        for id in ids {
+            if let Some(entry) = map.get_mut(id)
+                && entry.pin_owners.remove(owner)
+            {
+                removed = removed.saturating_add(1);
+                if !entry.is_pinned() {
+                    entry.last_touched_at = entry.last_touched_at.max(now_ms);
+                }
+            }
+        }
+        Ok(removed)
+    }
+
+    async fn clear_pins(&self, owner: &str) -> kernel::Result<u64> {
+        let owner = validate_pin_owner(owner)?;
+        let now_ms = self.clock.now_ms();
+        let mut map = write_lock(&self.blobs);
+        let mut removed = 0_u64;
+        for entry in map.values_mut() {
+            if entry.pin_owners.remove(owner) {
+                removed = removed.saturating_add(1);
+                if !entry.is_pinned() {
+                    entry.last_touched_at = entry.last_touched_at.max(now_ms);
+                }
+            }
+        }
+        Ok(removed)
+    }
+
     async fn delete_unpinned(&self, id: &BlobId) -> kernel::Result<bool> {
         let mut map = write_lock(&self.blobs);
-        if map.get(id).is_some_and(|entry| !entry.pinned) {
+        if map.get(id).is_some_and(|entry| !entry.is_pinned()) {
             map.remove(id);
             return Ok(true);
         }
@@ -144,7 +198,7 @@ impl BlobStore for InMemoryBlobStore {
     async fn sweep_expired(&self, cutoff_ms: i64) -> kernel::Result<u64> {
         let mut map = write_lock(&self.blobs);
         let before = map.len();
-        map.retain(|_, entry| entry.pinned || entry.last_touched_at >= cutoff_ms);
+        map.retain(|_, entry| entry.is_pinned() || entry.last_touched_at >= cutoff_ms);
         let removed = before.saturating_sub(map.len());
         Ok(u64::try_from(removed).unwrap_or(u64::MAX))
     }

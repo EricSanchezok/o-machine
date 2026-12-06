@@ -6,6 +6,7 @@
 //! `Zone 1` summary, `Zone 2` `Timeline::Foreground` history, and `Zone 3` dynamic/live tail).
 
 use proto::event::{Event, EventKind, Part, Source};
+use proto::skill::SkillSummary;
 use serde_json::json;
 
 use crate::cancel::CancelToken;
@@ -29,6 +30,7 @@ pub(crate) const FOREGROUND_KERNEL_PROTOCOL: &str =
 pub(crate) struct ForegroundContextBuild<'a> {
     pub(crate) model: &'a ModelSpec,
     pub(crate) bot_claims: &'a [GroupClaim],
+    pub(crate) skills: &'a [SkillSummary],
     pub(crate) static_slots: &'a [StaticSlot],
     pub(crate) max_static_bytes: usize,
     pub(crate) compaction: Option<&'a ForegroundCompaction>,
@@ -51,6 +53,7 @@ pub(crate) async fn build_foreground_context(
 ) -> Result<Context> {
     let system = build_foreground_system_zone(
         params.bot_claims,
+        params.skills,
         params.static_slots,
         params.max_static_bytes,
     );
@@ -141,6 +144,7 @@ pub(crate) async fn rebuild_foreground_items_after_compaction(
 
 fn build_foreground_system_zone(
     bot_claims: &[GroupClaim],
+    skills: &[SkillSummary],
     static_slots: &[StaticSlot],
     max_static_bytes: usize,
 ) -> Vec<Part> {
@@ -155,6 +159,17 @@ fn build_foreground_system_zone(
             claims_block.push_str(&item.claim);
         }
         system.push(Part::text(claims_block));
+    }
+
+    if !skills.is_empty() {
+        let mut skills_block = String::from("# Delegatable Bot Skills");
+        for item in skills {
+            skills_block.push_str("\n- ");
+            skills_block.push_str(&item.name);
+            skills_block.push_str(": ");
+            skills_block.push_str(&item.description);
+        }
+        system.push(Part::text(skills_block));
     }
 
     append_static_slots(&mut system, static_slots, max_static_bytes);

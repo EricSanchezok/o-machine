@@ -27,7 +27,9 @@ use crate::capability::CapabilityRegistry;
 use crate::clock::Clock;
 use crate::error::{KernelError, Result};
 use crate::gateway::auth::{TOKEN_STATE_PREFIX, TokenStore};
-use crate::gateway::control::{ExtensionInferenceLimiter, dispatch_control_op};
+use crate::gateway::control::{
+    ExtensionInferenceLimiter, dispatch_control_op, is_public_readonly_control_op,
+};
 use crate::gateway::data::{ActiveForegroundTurn, DataPlaneState};
 use crate::gateway::extension::ExtensionPlaneState;
 use crate::gateway::identity::{IDENTITY_LOG_STATE_KEY, IDENTITY_PROFILE_STATE_KEY, LiveIdentity};
@@ -38,6 +40,7 @@ use crate::oracle::{InferCaller, Oracle};
 use crate::runtime::{
     LiveConfig, PriorityInbox, RuntimeConfigPatch, RuntimeConfigView, StaticSlot,
 };
+use crate::skill::SkillRegistry;
 use crate::store::{BlobMeta, BlobStore, EventStore, SecretStore, StateStore};
 use crate::telemetry::{RuntimeMetrics, Telemetry};
 
@@ -69,6 +72,7 @@ pub(crate) struct GatewayInit {
     pub(crate) capabilities: Arc<CapabilityRegistry>,
     pub(crate) hooks: Arc<HookRegistry>,
     pub(crate) observe: Arc<ObserveBus>,
+    pub(crate) skills: Arc<SkillRegistry>,
     pub(crate) bots: Arc<BotPool>,
     pub(crate) foreground_inbox: Arc<PriorityInbox>,
     pub(crate) session_stream_capacity: usize,
@@ -95,6 +99,7 @@ pub struct Gateway {
     capabilities: Arc<CapabilityRegistry>,
     hooks: Arc<HookRegistry>,
     observe: Arc<ObserveBus>,
+    skills: Arc<SkillRegistry>,
     bots: Arc<BotPool>,
     foreground_inbox: Arc<PriorityInbox>,
     tokens: TokenStore,
@@ -150,6 +155,7 @@ impl Gateway {
             capabilities: init.capabilities,
             hooks: init.hooks,
             observe: init.observe,
+            skills: init.skills,
             bots: init.bots,
             foreground_inbox: init.foreground_inbox,
             tokens: TokenStore::new(),
@@ -186,6 +192,7 @@ impl Gateway {
         {
             let _ = self.live_config.apply_patch(&overrides)?;
         }
+        let _ = self.skills.reload_from_state().await?;
         self.recover_pending_channel_inputs().await?;
         Ok(token_count)
     }
@@ -549,19 +556,20 @@ impl Gateway {
         req: ControlRequest,
         cancel: &CancelToken,
     ) -> ControlResponse {
-        let (policy, token_revoked) = match self.require_control_permission_with_revocation(token) {
-            Ok(pair) => pair,
-            Err(err) => {
-                return ControlResponse {
-                    ok: false,
-                    payload: json!({
-                        "code": err.code(),
-                        "retryable": err.is_retryable(),
-                        "error": err.to_string(),
-                    }),
-                };
-            }
-        };
+        let (policy, token_revoked) =
+            match self.require_control_permission_with_revocation(token, &req.op) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    return ControlResponse {
+                        ok: false,
+                        payload: json!({
+                            "code": err.code(),
+                            "retryable": err.is_retryable(),
+                            "error": err.to_string(),
+                        }),
+                    };
+                }
+            };
 
         match dispatch_control_op(self, &policy, &token_revoked, cancel, &req.op, req.payload).await
         {
@@ -580,14 +588,18 @@ impl Gateway {
     fn require_control_permission_with_revocation(
         &self,
         token: &str,
+        op: &str,
     ) -> Result<(TokenPolicy, CancelToken)> {
         let (_id, policy, revoked) = self.tokens.authenticate_with_revocation(token)?;
-        if !policy.planes.control {
-            return Err(KernelError::Unauthorized(format!(
-                "token for '{}' lacks control-plane permission",
-                policy.source_id
-            )));
+        if policy.planes.control {
+            return Ok((policy, revoked));
         }
-        Ok((policy, revoked))
+        if policy.planes.extension && is_public_readonly_control_op(op) {
+            return Ok((policy, revoked));
+        }
+        Err(KernelError::Unauthorized(format!(
+            "token for '{}' lacks control-plane permission for '{op}'",
+            policy.source_id
+        )))
     }
 }

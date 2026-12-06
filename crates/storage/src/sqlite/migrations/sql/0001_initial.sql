@@ -77,6 +77,15 @@ CREATE INDEX idx_blobs_ephemeral_touched
     ON blobs (last_touched_at)
     WHERE pinned = 0;
 
+CREATE TABLE blob_pins (
+    blob_id TEXT NOT NULL REFERENCES blobs(id) ON DELETE CASCADE,
+    owner   TEXT NOT NULL,
+    PRIMARY KEY (blob_id, owner)
+) STRICT;
+
+CREATE INDEX idx_blob_pins_owner
+    ON blob_pins (owner);
+
 CREATE TABLE telemetry_metrics (
     seq           INTEGER PRIMARY KEY,
     created_at    INTEGER NOT NULL,

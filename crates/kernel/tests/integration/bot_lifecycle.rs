@@ -1274,6 +1274,7 @@ fn make_scoped_avatar_policy() -> Result<kernel::store::BotPolicy, proto::IdErro
                 ],
                 deny: Vec::new(),
             }),
+            skills: None,
         },
     );
     layers.insert(
@@ -1295,6 +1296,7 @@ fn make_scoped_avatar_policy() -> Result<kernel::store::BotPolicy, proto::IdErro
             static_slots: Some(PolicyRule::All {
                 deny: vec![SlotSelector::Slot("ext:memory:secret".to_owned())],
             }),
+            skills: None,
         },
     );
     Ok(BotPolicy {
@@ -1474,7 +1476,14 @@ async fn bot_policy_enforces_layered_and_capabilities_context_isolation_and_runt
         .ok_or("missing scoped bot inference request")?;
     assert_eq!(
         bot_req.capability_names,
-        vec!["cal__free_slots", "read_blob", "talk"]
+        vec![
+            "cal__free_slots",
+            "delete_skill",
+            "install_skill",
+            "read_blob",
+            "read_skill",
+            "talk"
+        ]
     );
     let sys_text = concat_parts_text(&bot_req.system);
     assert!(sys_text.contains("CALENDAR_MANUAL"));

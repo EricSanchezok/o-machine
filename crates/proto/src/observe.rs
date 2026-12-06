@@ -55,6 +55,8 @@ pub enum ObserveTopic {
     Bots,
     /// Metered LLM inference usage and cost records.
     Usage,
+    /// Cloud or remote `Skill` catalog mutations (`SkillsChanged`).
+    Skills,
     /// Ephemeral live agent mind-telemetry stream frames (`Foreground` and specialist `Bot`s).
     Stream,
 }
@@ -66,7 +68,9 @@ impl ObserveTopic {
     pub const fn channel(self) -> ObserveChannel {
         match self {
             Self::Stream => ObserveChannel::Stream,
-            Self::Events | Self::Turns | Self::Bots | Self::Usage => ObserveChannel::Fact,
+            Self::Events | Self::Turns | Self::Bots | Self::Usage | Self::Skills => {
+                ObserveChannel::Fact
+            }
         }
     }
 
@@ -241,6 +245,11 @@ pub enum ObserveEvent {
         /// End-to-end latency in milliseconds.
         latency_ms: u64,
     },
+    /// Cloud or remote `Skill` catalog changed (add, update, delete, or remote mount/unmount).
+    SkillsChanged {
+        /// Canonical `"sha256:<64-hex>"` digest over the sorted `(name, tree_sha256)` skill catalog.
+        root_sha256: String,
+    },
     /// Ephemeral live agent mind-telemetry slice (`Foreground` or specialist `Bot`).
     Stream {
         /// Agent emitting this live stream slice (`Actor::Foreground` or `Actor::Bot`).
@@ -262,6 +271,7 @@ impl ObserveEvent {
             Self::TurnFinished { .. } => ObserveTopic::Turns,
             Self::BotStatusChanged { .. } => ObserveTopic::Bots,
             Self::UsageRecorded { .. } => ObserveTopic::Usage,
+            Self::SkillsChanged { .. } => ObserveTopic::Skills,
             Self::Stream { .. } => ObserveTopic::Stream,
         }
     }
@@ -280,6 +290,7 @@ impl ObserveEvent {
             },
             Self::BotStatusChanged { bot_id, .. } => Some(bot_id.as_str()),
             Self::UsageRecorded { actor, .. } => actor.strip_prefix("bot:"),
+            Self::SkillsChanged { .. } => None,
         }
     }
 }

@@ -15,4 +15,5 @@ mod extension;
 mod id;
 mod identity;
 mod policy;
+mod skill;
 mod wire;
