@@ -20,9 +20,9 @@ use proto::wire::{ExtensionClientFrame, ExtensionRegistration, ExtensionServerFr
 use serde_json::json;
 use tokio::sync::mpsc;
 
-use super::ClientConfig;
 use super::endpoints::EndpointPool;
 use super::ws::{ClientWsSender, ClientWsSession};
+use super::{ClientConfig, OMachineClient};
 use crate::codec::CodecKind;
 use crate::error::{GatewayError, Result};
 use crate::protocol::PATH_EXTENSION;
@@ -322,11 +322,7 @@ pub struct ResilientExtensionConnection {
 }
 
 impl ResilientExtensionConnection {
-    pub(super) fn spawn(
-        config: Arc<ClientConfig>,
-        endpoints: Arc<EndpointPool>,
-        registration: ExtensionRegistration,
-    ) -> Self {
+    pub(super) fn spawn(client: OMachineClient, registration: ExtensionRegistration) -> Self {
         let (outbound_tx, outbound_rx) = mpsc::channel::<ExtensionClientFrame>(256);
         let (events_tx, events_rx) = mpsc::channel::<ExtensionEvent>(256);
         let registration = Arc::new(RwLock::new(TrackedRegistration {
@@ -336,8 +332,7 @@ impl ResilientExtensionConnection {
         let shutdown = CancelToken::new();
 
         tokio::spawn(run_extension_reconnect_loop(
-            config,
-            endpoints,
+            client,
             Arc::clone(&registration),
             outbound_rx,
             events_tx,
@@ -380,13 +375,14 @@ impl Drop for ResilientExtensionConnection {
 }
 
 async fn run_extension_reconnect_loop(
-    config: Arc<ClientConfig>,
-    endpoints: Arc<EndpointPool>,
+    client: OMachineClient,
     registration: Arc<RwLock<TrackedRegistration>>,
     mut outbound_rx: mpsc::Receiver<ExtensionClientFrame>,
     events_tx: mpsc::Sender<ExtensionEvent>,
     shutdown: CancelToken,
 ) {
+    let config = Arc::clone(&client.config);
+    let endpoints = Arc::clone(&client.endpoints);
     let mut attempt: u32 = 0;
     let mut ever_connected = false;
 
@@ -409,10 +405,7 @@ async fn run_extension_reconnect_loop(
         let mut conn = match conn_res {
             Ok(conn) => conn,
             Err(err) => {
-                let delay = err
-                    .is_retryable()
-                    .then(|| config.reconnect.next_delay(attempt))
-                    .flatten();
+                let delay = config.reconnect.delay_for_error(attempt, &err);
                 tracing::warn!(
                     plane = "extension",
                     attempt,
@@ -428,6 +421,10 @@ async fn run_extension_reconnect_loop(
                 continue;
             }
         };
+
+        client
+            .sync_identity_if_stale(conn.server_profile_version())
+            .await;
 
         let reconnected = ever_connected;
         ever_connected = true;

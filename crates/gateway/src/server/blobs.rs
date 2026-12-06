@@ -13,13 +13,14 @@ use axum::Json;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::header::{
-    ACCEPT_RANGES, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_NONE_MATCH,
-    RANGE,
+    ACCEPT_RANGES, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_SECURITY_POLICY,
+    CONTENT_TYPE, ETAG, IF_NONE_MATCH, RANGE, VARY, X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::stream;
 use kernel::Kernel;
+use kernel::gateway::BlobAccessGrant;
 use kernel::store::BlobMeta;
 use proto::BlobId;
 use proto::event::BlobData;
@@ -32,12 +33,43 @@ use crate::error::GatewayError;
 use crate::protocol::{ByteRange, HEADER_BLOB_NAME, HEADER_BLOB_PINNED, sanitize_header_filename};
 
 const IMMUTABLE_CACHE_CONTROL: &str = "private, max-age=31536000, immutable";
+const BLOB_SANDBOX_CSP: &str = "default-src 'none'; sandbox";
 const BLOB_STREAM_CHUNK_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct UploadQuery {
     #[serde(default)]
     name: Option<String>,
+}
+
+fn authenticate_and_authorize_blob(
+    state: &ServerState,
+    peer_ip: Option<std::net::IpAddr>,
+    headers: &HeaderMap,
+) -> std::result::Result<BlobAccessGrant, Response> {
+    let client_ip = state.resolve_client_ip(peer_ip, headers);
+    if let Err(err) = state.check_auth_allowed(client_ip) {
+        return Err(error_response(&err));
+    }
+    let token = match extract_http_bearer(headers) {
+        Ok(token) => token,
+        Err(err) => {
+            state.record_auth_failure(client_ip);
+            return Err(error_response(&err));
+        }
+    };
+    let auth = match state.kernel.gateway().authenticate_with_revocation(&token) {
+        Ok(auth) => auth,
+        Err(err) => {
+            state.record_auth_failure(client_ip);
+            return Err(error_response(&map_kernel_error(&err)));
+        }
+    };
+    state
+        .kernel
+        .gateway()
+        .authorize_blob(&auth)
+        .map_err(|err| error_response(&GatewayError::Forbidden(err.to_string())))
 }
 
 pub(super) async fn handle_upload(
@@ -47,29 +79,10 @@ pub(super) async fn handle_upload(
     Query(query): Query<UploadQuery>,
     body: Body,
 ) -> Response {
-    let client_ip = state.resolve_client_ip(peer_ip, &headers);
-    if let Err(err) = state.check_auth_allowed(client_ip) {
-        return error_response(&err);
-    }
-    let token = match extract_http_bearer(&headers) {
-        Ok(token) => token,
-        Err(err) => {
-            state.record_auth_failure(client_ip);
-            return error_response(&err);
-        }
+    let grant = match authenticate_and_authorize_blob(&state, peer_ip, &headers) {
+        Ok(grant) => grant,
+        Err(resp) => return resp,
     };
-    let policy = match state.kernel.gateway().authenticate(&token) {
-        Ok(policy) => policy,
-        Err(err) => {
-            state.record_auth_failure(client_ip);
-            return error_response(&map_kernel_error(&err));
-        }
-    };
-    if policy.planes.is_empty() {
-        return error_response(&GatewayError::Unauthorized(
-            "token has no plane permissions for blob access".to_owned(),
-        ));
-    }
     let body = match read_bounded_body(&headers, body, state.config.max_blob_upload_bytes).await {
         Ok(bytes) => bytes,
         Err(err) => return error_response(&err),
@@ -90,17 +103,27 @@ pub(super) async fn handle_upload(
     let size_bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
 
     let data = BlobData::new(mime.clone(), name.clone(), body);
-    match state.kernel.gateway().upload_blob(&token, data).await {
-        Ok(id) => (
-            StatusCode::CREATED,
-            Json(json!({
-                "id": id,
-                "mime": mime,
-                "name": name,
-                "size_bytes": size_bytes,
-            })),
-        )
-            .into_response(),
+    match state
+        .kernel
+        .gateway()
+        .upload_blob_granted(&grant, data)
+        .await
+    {
+        Ok(id) => {
+            let mut resp = (
+                StatusCode::CREATED,
+                Json(json!({
+                    "id": id,
+                    "mime": mime,
+                    "name": name,
+                    "size_bytes": size_bytes,
+                })),
+            )
+                .into_response();
+            resp.headers_mut()
+                .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            resp
+        }
         Err(err) => error_response(&map_kernel_error(&err)),
     }
 }
@@ -111,30 +134,18 @@ pub(super) async fn handle_head(
     headers: HeaderMap,
     Path(raw_id): Path<String>,
 ) -> Response {
-    let client_ip = state.resolve_client_ip(peer_ip, &headers);
-    if let Err(err) = state.check_auth_allowed(client_ip) {
-        return error_response(&err);
-    }
-    let token = match extract_http_bearer(&headers) {
-        Ok(token) => token,
-        Err(err) => {
-            state.record_auth_failure(client_ip);
-            return error_response(&err);
-        }
+    let grant = match authenticate_and_authorize_blob(&state, peer_ip, &headers) {
+        Ok(grant) => grant,
+        Err(resp) => return resp,
     };
     let id = match BlobId::new(&raw_id) {
         Ok(id) => id,
         Err(err) => return error_response(&GatewayError::InvalidArgument(err.to_string())),
     };
 
-    let meta = match state.kernel.gateway().head_blob(&token, &id).await {
+    let meta = match state.kernel.gateway().head_blob_granted(&grant, &id).await {
         Ok(meta) => meta,
-        Err(err) => {
-            if matches!(err, kernel::KernelError::Unauthorized(_)) {
-                state.record_auth_failure(client_ip);
-            }
-            return error_response(&map_kernel_error(&err));
-        }
+        Err(err) => return error_response(&map_kernel_error(&err)),
     };
 
     let mut resp = StatusCode::OK.into_response();
@@ -148,30 +159,18 @@ pub(super) async fn handle_download(
     headers: HeaderMap,
     Path(raw_id): Path<String>,
 ) -> Response {
-    let client_ip = state.resolve_client_ip(peer_ip, &headers);
-    if let Err(err) = state.check_auth_allowed(client_ip) {
-        return error_response(&err);
-    }
-    let token = match extract_http_bearer(&headers) {
-        Ok(token) => token,
-        Err(err) => {
-            state.record_auth_failure(client_ip);
-            return error_response(&err);
-        }
+    let grant = match authenticate_and_authorize_blob(&state, peer_ip, &headers) {
+        Ok(grant) => grant,
+        Err(resp) => return resp,
     };
     let id = match BlobId::new(&raw_id) {
         Ok(id) => id,
         Err(err) => return error_response(&GatewayError::InvalidArgument(err.to_string())),
     };
 
-    let meta = match state.kernel.gateway().head_blob(&token, &id).await {
+    let meta = match state.kernel.gateway().head_blob_granted(&grant, &id).await {
         Ok(meta) => meta,
-        Err(err) => {
-            if matches!(err, kernel::KernelError::Unauthorized(_)) {
-                state.record_auth_failure(client_ip);
-            }
-            return error_response(&map_kernel_error(&err));
-        }
+        Err(err) => return error_response(&map_kernel_error(&err)),
     };
 
     let etag = format!("\"{}\"", meta.id);
@@ -193,7 +192,7 @@ pub(super) async fn handle_download(
         let content_len = range.len();
         let body = stream_blob_range(
             Arc::clone(&state.kernel),
-            token,
+            grant,
             id,
             range.start,
             content_len,
@@ -209,7 +208,7 @@ pub(super) async fn handle_download(
         return resp;
     }
 
-    let body = stream_blob_range(Arc::clone(&state.kernel), token, id, 0, meta.size_bytes);
+    let body = stream_blob_range(Arc::clone(&state.kernel), grant, id, 0, meta.size_bytes);
     let mut resp = (StatusCode::OK, body).into_response();
     apply_blob_headers(resp.headers_mut(), &meta, meta.size_bytes);
     resp
@@ -217,14 +216,14 @@ pub(super) async fn handle_download(
 
 fn stream_blob_range(
     kernel: Arc<Kernel>,
-    token: String,
+    grant: BlobAccessGrant,
     id: BlobId,
     start: u64,
     total_len: u64,
 ) -> Body {
     let s = stream::unfold(
-        (kernel, token, id, start, total_len),
-        |(kernel, token, id, offset, remaining)| async move {
+        (kernel, grant, id, start, total_len),
+        |(kernel, grant, id, offset, remaining)| async move {
             if remaining == 0 {
                 return None;
             }
@@ -233,7 +232,7 @@ fn stream_blob_range(
                 .min(BLOB_STREAM_CHUNK_BYTES);
             match kernel
                 .gateway()
-                .download_blob_range(&token, &id, offset, to_read)
+                .download_blob_range_granted(&grant, &id, offset, to_read)
                 .await
             {
                 Ok(chunk) if chunk.is_empty() => None,
@@ -243,12 +242,12 @@ fn stream_blob_range(
                     let next_rem = remaining.saturating_sub(read_len);
                     Some((
                         Ok::<_, io::Error>(chunk),
-                        (kernel, token, id, next_offset, next_rem),
+                        (kernel, grant, id, next_offset, next_rem),
                     ))
                 }
                 Err(err) => Some((
                     Err(io::Error::other(err.to_string())),
-                    (kernel, token, id, offset, 0),
+                    (kernel, grant, id, offset, 0),
                 )),
             }
         },
@@ -280,6 +279,12 @@ fn apply_cache_headers(headers: &mut HeaderMap, etag: &str, pinned: bool) {
     headers.insert(
         CACHE_CONTROL,
         HeaderValue::from_static(IMMUTABLE_CACHE_CONTROL),
+    );
+    headers.insert(VARY, HeaderValue::from_static("Authorization"));
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(
+        CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(BLOB_SANDBOX_CSP),
     );
     headers.insert(
         HeaderName::from_static(HEADER_BLOB_PINNED),

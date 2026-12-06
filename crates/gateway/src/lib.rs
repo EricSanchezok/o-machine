@@ -25,15 +25,19 @@ pub mod client;
 
 pub use codec::{CodecKind, GzipJsonCodec, JsonCodec, WireCodec, WirePayload};
 pub use error::{GatewayError, Result};
-pub use protocol::{IpNet, is_secure_or_loopback_endpoint, parse_ip_net};
+pub use protocol::{
+    IpNet, is_secure_or_loopback_endpoint, parse_ip_net, resolve_client_ip_from_xff,
+    resolve_client_ip_from_xff_bytes,
+};
 
 #[cfg(any(feature = "server", feature = "client"))]
 pub use proto::cancel::CancelToken;
 
 #[cfg(feature = "server")]
 pub use server::{
-    DEFAULT_AUTH_FAILURES_PER_MIN, DEFAULT_IDENTITY_PER_MIN, DEFAULT_PAIR_REDEEM_PER_MIN,
-    GatewayServer, RateLimitBucket, RateLimitConfig, RateLimiter, ServerConfig,
+    DEFAULT_AUTH_FAILURES_PER_MIN, DEFAULT_GLOBAL_MULTIPLIER, DEFAULT_IDENTITY_PER_MIN,
+    DEFAULT_MAX_WS_CONNECTIONS, DEFAULT_PAIR_REDEEM_PER_MIN, GatewayServer, RateLimitBucket,
+    RateLimitConfig, RateLimiter, ServerConfig,
 };
 
 #[cfg(feature = "client")]

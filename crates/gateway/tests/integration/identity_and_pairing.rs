@@ -15,13 +15,14 @@ use serde_json::json;
 
 use crate::TestResult;
 use crate::harness::{
-    GatewayTestRig, ScriptedStep, TOKEN_CONTROL, TOKEN_DATA, call_turn, text_turn, timeout_op,
+    GatewayTestRig, ScriptedStep, TOKEN_CONTROL, TOKEN_DATA, TOKEN_FULL, call_turn, text_turn,
+    timeout_op,
 };
 
 #[tokio::test]
 async fn device_a_issues_qr_ticket_and_device_b_pairs_verifies_and_chats() -> TestResult {
     let rig = GatewayTestRig::start().await?;
-    let device_a = rig.client(TOKEN_CONTROL)?;
+    let device_a = rig.client(TOKEN_FULL)?;
 
     // 1. Device A creates a pinned Data-Plane-only pairing ticket for a restricted phone bridge.
     let mut req = CreatePairingRequest::data_only(Some(SourceId::new("mobile:iphone16")?));
@@ -129,7 +130,7 @@ async fn device_a_issues_qr_ticket_and_device_b_pairs_verifies_and_chats() -> Te
 #[tokio::test]
 async fn pairing_blocks_concurrent_double_redeem_revocation_and_mitm_id_mismatch() -> TestResult {
     let rig = GatewayTestRig::start().await?;
-    let admin = rig.client(TOKEN_CONTROL)?;
+    let admin = rig.client(TOKEN_FULL)?;
 
     // 1. Concurrent double-redeem of identical single-use ticket: strictly 1 succeeds, 1 fails 401.
     let created = admin
@@ -456,7 +457,7 @@ async fn client_blocks_non_loopback_plaintext_http_by_default_and_auto_syncs_pro
     assert!(OMachineClient::new(allowed_cfg).is_ok());
 
     let rig = GatewayTestRig::start().await?;
-    let admin = rig.client(TOKEN_CONTROL)?;
+    let admin = rig.client(TOKEN_FULL)?;
     let initial = admin.identity().fetch(false).await?;
     assert_eq!(initial.profile.profile.version, 1);
 
@@ -474,7 +475,8 @@ async fn client_blocks_non_loopback_plaintext_http_by_default_and_auto_syncs_pro
     assert!(matches!(pair_err, GatewayError::InsecureEndpoint(_)));
 
     // 2. Zero-RTT profile version auto-sync: bumping profile v1 -> v2 triggers verified refresh
-    //    on the next normal RPC, updates EndpointPool, and invokes `on_identity_updated` once.
+    //    on the next normal RPC, updates EndpointPool, and invokes `on_identity_updated` once
+    //    with the effective transport-policy-filtered endpoint list.
     let hook_calls = Arc::new(AtomicUsize::new(0));
     let observed_endpoints = Arc::new(Mutex::new(Vec::<String>::new()));
     let hook_calls_clone = Arc::clone(&hook_calls);
@@ -483,10 +485,10 @@ async fn client_blocks_non_loopback_plaintext_http_by_default_and_auto_syncs_pro
     let mut watcher_cfg = ClientConfig::new(&rig.base_url, TOKEN_CONTROL);
     watcher_cfg.expected_machine_id = Some(initial.machine_id);
     watcher_cfg.known_profile_version = 1;
-    watcher_cfg.on_identity_updated = Some(Arc::new(move |signed| {
+    watcher_cfg.on_identity_updated = Some(Arc::new(move |_signed, effective_eps| {
         hook_calls_clone.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut guard) = observed_clone.lock() {
-            *guard = signed.profile.endpoints.clone();
+            *guard = effective_eps.to_vec();
         }
     }));
     let watcher = OMachineClient::new(watcher_cfg)?;

@@ -501,6 +501,7 @@ async fn rate_limiting_and_trusted_proxies_enforce_429_and_block_spoofing() -> T
             identity_per_min: 3,
             pair_redeem_per_min: 2,
             auth_failures_per_min: 2,
+            ..RateLimitConfig::default()
         },
         ..ServerConfig::default()
     })
@@ -589,6 +590,7 @@ async fn trusted_proxies_isolate_clients_by_rightmost_untrusted_xff_hop() -> Tes
             identity_per_min: 2,
             pair_redeem_per_min: 10,
             auth_failures_per_min: 20,
+            ..RateLimitConfig::default()
         },
         ..ServerConfig::default()
     })
@@ -683,5 +685,117 @@ async fn tokens_api_create_and_rotate_work_over_http() -> TestResult {
     let _ = rotated_client.status().await?;
     let newest_client = rig.client(&grace_rotated.token)?;
     let _ = newest_client.status().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn security_headers_probes_and_blob_403_and_ws_cap_are_enforced() -> TestResult {
+    let rig = GatewayTestRig::start_with_config(ServerConfig {
+        max_ws_connections: 1,
+        cors_allowed_origins: Some(vec!["https://app.example.com".to_owned()]),
+        ..ServerConfig::default()
+    })
+    .await?;
+    let http = reqwest::Client::builder().no_proxy().build()?;
+    let hdr = |r: &reqwest::Response, name: &str| {
+        r.headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    };
+
+    // 1. /livez & /readyz return 200 with Cache-Control: no-store while healthy.
+    let live = http.get(format!("{}/livez", rig.base_url)).send().await?;
+    assert_eq!(live.status().as_u16(), 200);
+    assert_eq!(hdr(&live, "cache-control").as_deref(), Some("no-store"));
+    let ready = http.get(format!("{}/readyz", rig.base_url)).send().await?;
+    assert_eq!(ready.status().as_u16(), 200);
+
+    // 2. 401 responses carry WWW-Authenticate: Bearer + Cache-Control: no-store.
+    let unauth = http
+        .post(format!("{}/v1/control", rig.base_url))
+        .header("content-type", "application/json")
+        .body(r#"{"op":"status","payload":{}}"#)
+        .send()
+        .await?;
+    assert_eq!(unauth.status().as_u16(), 401);
+    assert_eq!(hdr(&unauth, "www-authenticate").as_deref(), Some("Bearer"));
+    assert_eq!(hdr(&unauth, "cache-control").as_deref(), Some("no-store"));
+
+    // 3. Extension token without Storage scope gets 403 Forbidden (not 401) on blob upload.
+    let no_storage_perms = proto::ExtensionPermissions::minimal(proto::ExtensionId::new("nostor")?);
+    rig.kernel.gateway().set_memory_token(
+        "tok-nostor",
+        kernel::gateway::TokenPolicy::extension(no_storage_perms),
+    )?;
+    let forbidden_up = http
+        .post(format!("{}/v1/blobs", rig.base_url))
+        .header("authorization", "Bearer tok-nostor")
+        .body("hello")
+        .send()
+        .await?;
+    assert_eq!(forbidden_up.status().as_u16(), 403);
+
+    // 4. Blob download sets Vary: Authorization, X-Content-Type-Options: nosniff, and sandbox CSP.
+    let admin = rig.client(TOKEN_CONTROL)?;
+    let receipt = admin
+        .blobs()
+        .upload(proto::event::BlobData::new(
+            "text/html",
+            Some("note.html".to_owned()),
+            bytes::Bytes::from_static(b"<script>alert(1)</script>"),
+        ))
+        .await?;
+    let dl = http
+        .get(format!("{}/v1/blobs/{}", rig.base_url, receipt.id))
+        .header("authorization", format!("Bearer {TOKEN_CONTROL}"))
+        .send()
+        .await?;
+    assert_eq!(dl.status().as_u16(), 200);
+    assert_eq!(hdr(&dl, "vary").as_deref(), Some("Authorization"));
+    assert_eq!(
+        hdr(&dl, "x-content-type-options").as_deref(),
+        Some("nosniff")
+    );
+    assert_eq!(
+        hdr(&dl, "content-security-policy").as_deref(),
+        Some("default-src 'none'; sandbox")
+    );
+
+    // 5. CORS preflight explicitly allows Authorization header (WHATWG Fetch compliant).
+    let preflight = http
+        .request(
+            reqwest::Method::OPTIONS,
+            format!("{}/v1/control", rig.base_url),
+        )
+        .header("origin", "https://app.example.com")
+        .header("access-control-request-method", "POST")
+        .header(
+            "access-control-request-headers",
+            "authorization, content-type",
+        )
+        .send()
+        .await?;
+    let allow_hdrs = hdr(&preflight, "access-control-allow-headers")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    assert!(allow_hdrs.contains("authorization"), "got '{allow_hdrs}'");
+
+    // 6. max_ws_connections = 1 sheds 2nd concurrent WS with 429 + Retry-After.
+    let conn1 = rig.client(TOKEN_DATA)?.connect_data("cli").await?;
+    let Err(conn2_err) = admin
+        .connect_observe(proto::observe::ObserveFilter::default())
+        .await
+    else {
+        return Err("expected 2nd concurrent WS to fail with 429".into());
+    };
+    assert!(matches!(
+        conn2_err,
+        GatewayError::RateLimited {
+            retry_after_secs: Some(s),
+            ..
+        } if s >= 1
+    ));
+    conn1.close().await;
     Ok(())
 }

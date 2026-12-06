@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use proto::{MachineId, SourceId};
-use sdk::{ClientConfig, OMachineClient};
+use sdk::{ClientConfig, GatewayError, OMachineClient, is_secure_or_loopback_endpoint};
 use zeroize::Zeroizing;
 
 use crate::env::{OMACHINE_SOURCE_ID, process_var};
@@ -105,6 +105,7 @@ impl ConnectionTarget {
         match (endpoint, token) {
             (Some(ep), Some(tok)) => {
                 let endpoints = split_endpoints(ep)?;
+                validate_credentials_endpoints(&endpoints, opts.allow_insecure_http)?;
                 Ok(ResolvedCredentials {
                     endpoints,
                     token: Zeroizing::new(tok.to_owned()),
@@ -128,13 +129,14 @@ impl ConnectionTarget {
                         loaded.name
                     )));
                 }
+                let allow_insecure = opts.allow_insecure_http || loaded.profile.allow_insecure_http;
+                validate_credentials_endpoints(&loaded.profile.endpoints, allow_insecure)?;
                 Ok(ResolvedCredentials {
                     endpoints: loaded.profile.endpoints,
                     token: Zeroizing::new(loaded.token.as_str().to_owned()),
                     machine_id: Some(loaded.profile.machine_id),
                     machine_name: Some(loaded.name),
-                    allow_insecure_http: opts.allow_insecure_http
-                        || loaded.profile.allow_insecure_http,
+                    allow_insecure_http: allow_insecure,
                 })
             }
         }
@@ -188,12 +190,12 @@ impl ConnectionTarget {
                 cfg.known_profile_version = loaded.profile.profile_version;
                 let hook_store = store.clone();
                 let hook_alias = loaded.name.clone();
-                cfg.on_identity_updated = Some(Arc::new(move |signed| {
+                cfg.on_identity_updated = Some(Arc::new(move |signed, effective_endpoints| {
                     let _ = hook_store.refresh_identity_metadata(
                         &hook_alias,
                         signed.profile.display_name.clone(),
                         signed.profile.handle.clone(),
-                        &signed.profile.endpoints,
+                        effective_endpoints,
                         Some(signed.profile.version),
                     );
                 }));
@@ -223,6 +225,21 @@ impl ConnectionTarget {
 
 fn normalize_opt(raw: Option<&str>) -> Option<&str> {
     raw.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn validate_credentials_endpoints(endpoints: &[String], allow_insecure_http: bool) -> Result<()> {
+    if allow_insecure_http
+        || endpoints
+            .iter()
+            .any(|ep| is_secure_or_loopback_endpoint(ep))
+    {
+        return Ok(());
+    }
+    let sample = endpoints.first().map_or("<empty>", String::as_str);
+    Err(CliError::Gateway(GatewayError::InsecureEndpoint(format!(
+        "refusing to pass credentials to companion CLI over non-loopback plaintext endpoint '{sample}'; \
+         use HTTPS/WSS or pass --allow-insecure-http"
+    ))))
 }
 
 fn split_endpoints(raw: &str) -> Result<Vec<String>> {

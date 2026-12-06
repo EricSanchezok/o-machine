@@ -56,11 +56,12 @@ pub async fn run_identity(
             let snapshot = target.client.identity().fetch(true).await?;
             if let Some(alias) = target.machine_name.as_deref() {
                 let store = ConnectionTarget::store_for(target_opts);
+                let effective_endpoints = target.client.endpoints();
                 let _ = store.refresh_identity_metadata(
                     alias,
                     snapshot.profile.profile.display_name.clone(),
                     snapshot.profile.profile.handle.clone(),
-                    &snapshot.profile.profile.endpoints,
+                    &effective_endpoints,
                     Some(snapshot.profile.profile.version),
                 );
             }
@@ -73,20 +74,21 @@ pub async fn run_identity(
         IdentityCommand::Update(args) => {
             let patch = build_identity_patch(&args)?;
             let updated = target.client.identity().update_profile(&patch).await?;
-            let snapshot = target.client.identity().fetch(true).await?;
             if let Some(alias) = target.machine_name.as_deref() {
                 let store = ConnectionTarget::store_for(target_opts);
+                let effective_endpoints = target.client.endpoints();
                 let _ = store.refresh_identity_metadata(
                     alias,
                     updated.profile.display_name.clone(),
                     updated.profile.handle.clone(),
-                    &updated.profile.endpoints,
+                    &effective_endpoints,
                     Some(updated.profile.version),
                 );
             }
             if json_out {
                 print_json(&updated)?;
             } else {
+                let snapshot = target.client.identity().fetch(false).await?;
                 let mode = detect_color_mode();
                 println!(
                     "{}",

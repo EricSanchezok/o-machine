@@ -52,6 +52,7 @@ impl EndpointPool {
             .connect_timeout(connect_timeout)
             .timeout(request_timeout)
             .tcp_nodelay(true)
+            .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .build()
             .map_err(|err| GatewayError::Http {
@@ -62,6 +63,7 @@ impl EndpointPool {
             .connect_timeout(connect_timeout)
             .timeout(request_timeout)
             .tcp_nodelay(true)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|err| GatewayError::Http {
                 status: 0,
@@ -143,12 +145,13 @@ impl EndpointPool {
     }
 
     /// Promotes newly verified signed endpoints during domain migration while retaining the
-    /// currently working active endpoint as a trailing fallback if it is not yet listed.
+    /// currently working active endpoint as a trailing fallback if it is not yet listed, returning
+    /// the effective transport-policy-filtered endpoint list.
     pub(super) fn apply_verified_endpoints(
         &self,
         advertised: &[String],
         allow_insecure_http: bool,
-    ) {
+    ) -> Vec<String> {
         let mut promoted = Vec::new();
         for raw in advertised {
             if let Ok(norm) = normalize_endpoint_url(raw)
@@ -158,13 +161,13 @@ impl EndpointPool {
                 promoted.push(norm);
             }
         }
-        if promoted.is_empty() {
-            return;
-        }
         let mut list = self
             .endpoints
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if promoted.is_empty() {
+            return list.clone();
+        }
         let current_idx = self.active_idx.load(Ordering::Acquire);
         let current_active = list.get(current_idx).cloned();
         if let Some(active) = current_active.as_ref()
@@ -176,8 +179,9 @@ impl EndpointPool {
             .as_deref()
             .and_then(|active| promoted.iter().position(|ep| ep == active))
             .unwrap_or(0);
-        *list = promoted;
+        list.clone_from(&promoted);
         self.active_idx.store(next_idx, Ordering::Release);
+        promoted
     }
 
     /// Clears the sticky verified endpoint marker so the next authenticated request re-verifies
@@ -262,7 +266,7 @@ impl EndpointPool {
         }
 
         let mut set = JoinSet::new();
-        for (idx, ep) in candidates.iter().enumerate() {
+        for ep in &candidates {
             let http = self.http_for(ep).clone();
             let ep_url = ep.clone();
             let expected = expected_machine_id.cloned();
@@ -273,7 +277,7 @@ impl EndpointPool {
                 )
                 .await;
                 match res {
-                    Ok(Ok(())) => Ok((idx, ep_url)),
+                    Ok(Ok(())) => Ok(ep_url),
                     Ok(Err(err)) => Err(err),
                     Err(_) => Err(GatewayError::Timeout(format!(
                         "endpoint health probe timed out for '{ep_url}'"
@@ -286,17 +290,28 @@ impl EndpointPool {
         let mut last_err: Option<GatewayError> = None;
         while let Some(joined) = set.join_next().await {
             match joined {
-                Ok(Ok((idx, ep_url))) => {
-                    let prev = self.active_idx.swap(idx, Ordering::AcqRel);
+                Ok(Ok(ep_url)) => {
+                    // Re-resolve the winning endpoint's index against the live list in case a
+                    // concurrent `apply_verified_endpoints` reordered endpoints mid-probe.
+                    let live_idx = {
+                        let list = self
+                            .endpoints
+                            .read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        list.iter().position(|ep| ep == &ep_url)
+                    };
+                    if let Some(idx) = live_idx {
+                        let prev = self.active_idx.swap(idx, Ordering::AcqRel);
+                        if prev != idx {
+                            tracing::warn!(endpoint = %ep_url, "client failed over to healthy endpoint");
+                        }
+                    }
                     if expected_machine_id.is_some() {
                         *self
                             .verified_endpoint
                             .write()
                             .unwrap_or_else(std::sync::PoisonError::into_inner) =
                             Some(ep_url.clone());
-                    }
-                    if prev != idx {
-                        tracing::warn!(endpoint = %ep_url, "client failed over to healthy endpoint");
                     }
                     set.abort_all();
                     return Ok(ep_url);

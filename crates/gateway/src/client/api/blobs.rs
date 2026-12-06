@@ -15,7 +15,7 @@ use serde_json::json;
 use super::decode_value;
 use crate::client::{
     BlobUploadReceipt, OMachineClient, check_http_status, header_str, map_reqwest_err,
-    parse_content_range_total, verify_response_machine_id,
+    parse_content_range_total, parse_profile_version_header, verify_response_machine_id,
 };
 use crate::error::{GatewayError, Result};
 use crate::protocol::{HEADER_BLOB_NAME, HEADER_BLOB_PINNED, PATH_BLOBS, sanitize_header_filename};
@@ -33,7 +33,7 @@ impl BlobsApi<'_> {
         let name = data.name.as_deref().and_then(sanitize_header_filename);
         let raw_bytes = data.bytes;
 
-        let bytes = self
+        let (bytes, advertised_ver) = self
             .0
             .run_authenticated_http(true, move |http, base| {
                 let token = token.clone();
@@ -56,11 +56,14 @@ impl BlobsApi<'_> {
                         .await
                         .map_err(|e| map_reqwest_err(&e))?;
                     verify_response_machine_id(resp.headers(), expected_mid.as_ref())?;
+                    let ver = parse_profile_version_header(resp.headers());
                     let resp = check_http_status(resp).await?;
-                    resp.bytes().await.map_err(|e| map_reqwest_err(&e))
+                    let raw = resp.bytes().await.map_err(|e| map_reqwest_err(&e))?;
+                    Ok((raw, ver))
                 }
             })
             .await?;
+        self.0.sync_identity_if_stale(advertised_ver).await;
         serde_json::from_slice(&bytes)
             .map_err(|err| GatewayError::Codec(format!("decode BlobUploadReceipt failed: {err}")))
     }
@@ -70,7 +73,8 @@ impl BlobsApi<'_> {
         let id_owned = id.clone();
         let token = self.0.config.token.clone();
         let expected_mid = self.0.config.expected_machine_id.clone();
-        self.0
+        let (meta, advertised_ver) = self
+            .0
             .run_authenticated_http(true, move |http, base| {
                 let id_owned = id_owned.clone();
                 let token = token.clone();
@@ -84,11 +88,14 @@ impl BlobsApi<'_> {
                         .await
                         .map_err(|e| map_reqwest_err(&e))?;
                     verify_response_machine_id(resp.headers(), expected_mid.as_ref())?;
+                    let ver = parse_profile_version_header(resp.headers());
                     let resp = check_http_status(resp).await?;
-                    Ok(parse_blob_meta_headers(&id_owned, resp.headers()))
+                    Ok((parse_blob_meta_headers(&id_owned, resp.headers()), ver))
                 }
             })
-            .await
+            .await?;
+        self.0.sync_identity_if_stale(advertised_ver).await;
+        Ok(meta)
     }
 
     /// Downloads an entire binary asset (`GET /v1/blobs/{id}`).
@@ -96,7 +103,8 @@ impl BlobsApi<'_> {
         let id_owned = id.clone();
         let token = self.0.config.token.clone();
         let expected_mid = self.0.config.expected_machine_id.clone();
-        self.0
+        let (blob, advertised_ver) = self
+            .0
             .run_authenticated_http(true, move |http, base| {
                 let id_owned = id_owned.clone();
                 let token = token.clone();
@@ -110,16 +118,19 @@ impl BlobsApi<'_> {
                         .await
                         .map_err(|e| map_reqwest_err(&e))?;
                     verify_response_machine_id(resp.headers(), expected_mid.as_ref())?;
+                    let ver = parse_profile_version_header(resp.headers());
                     let resp = check_http_status(resp).await?;
                     let mime = header_str(resp.headers(), CONTENT_TYPE)
                         .unwrap_or("application/octet-stream")
                         .to_owned();
                     let name = header_str(resp.headers(), HEADER_BLOB_NAME).map(str::to_owned);
                     let bytes = resp.bytes().await.map_err(|e| map_reqwest_err(&e))?;
-                    Ok(BlobData::new(mime, name, bytes))
+                    Ok((BlobData::new(mime, name, bytes), ver))
                 }
             })
-            .await
+            .await?;
+        self.0.sync_identity_if_stale(advertised_ver).await;
+        Ok(blob)
     }
 
     /// Downloads an inclusive byte range `[start, end]` (`GET /v1/blobs/{id}` with `Range`),
@@ -128,7 +139,8 @@ impl BlobsApi<'_> {
         let id_owned = id.clone();
         let token = self.0.config.token.clone();
         let expected_mid = self.0.config.expected_machine_id.clone();
-        self.0
+        let (result, advertised_ver) = self
+            .0
             .run_authenticated_http(true, move |http, base| {
                 let id_owned = id_owned.clone();
                 let token = token.clone();
@@ -143,16 +155,19 @@ impl BlobsApi<'_> {
                         .await
                         .map_err(|e| map_reqwest_err(&e))?;
                     verify_response_machine_id(resp.headers(), expected_mid.as_ref())?;
+                    let ver = parse_profile_version_header(resp.headers());
                     let resp = check_http_status(resp).await?;
                     let total = header_str(resp.headers(), CONTENT_RANGE)
                         .and_then(parse_content_range_total);
                     let bytes = resp.bytes().await.map_err(|e| map_reqwest_err(&e))?;
                     let resolved_total =
                         total.unwrap_or_else(|| u64::try_from(bytes.len()).unwrap_or(u64::MAX));
-                    Ok((bytes, resolved_total))
+                    Ok(((bytes, resolved_total), ver))
                 }
             })
-            .await
+            .await?;
+        self.0.sync_identity_if_stale(advertised_ver).await;
+        Ok(result)
     }
 
     /// Sweeps expired unpinned ephemeral blobs (`"blob.sweep"`).

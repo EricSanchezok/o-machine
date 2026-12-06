@@ -144,32 +144,44 @@ fn recovery_key_file_rejects_workspace_overlap_and_writes_0600_atomically() -> T
     let layout = ServerLayout::new(tmp.0.join("srv"));
     layout.ensure_directories(false)?;
 
-    // Reject empty path, existing directory, and any path inside/overlapping workspace/.
+    // Reject empty path, existing directory, and any path inside/overlapping any server layout dir.
     assert!(matches!(
         validate_recovery_key_file_path(std::path::Path::new(""), &layout),
         Err(ServerError::Validation(_))
     ));
-    assert!(matches!(
-        validate_recovery_key_file_path(layout.workspace_dir(), &layout),
-        Err(ServerError::Validation(_))
-    ));
-    assert!(matches!(
-        validate_recovery_key_file_path(&layout.workspace_dir().join("recovery.key"), &layout),
-        Err(ServerError::Validation(_))
-    ));
-    assert!(matches!(
-        validate_recovery_key_file_path(
-            &layout.workspace_dir().join("sub/../recovery.key"),
-            &layout
-        ),
-        Err(ServerError::Validation(_))
-    ));
+    for forbidden in [
+        layout.workspace_dir().to_path_buf(),
+        layout.workspace_dir().join("recovery.key"),
+        layout.workspace_dir().join("sub/../recovery.key"),
+        layout.identity_dir().join("recovery.key"),
+        layout.storage_dir().join("recovery.key"),
+        layout.secrets_dir().join("recovery.key"),
+        layout.extensions_dir().join("recovery.key"),
+        layout.backups_dir().join("recovery.key"),
+        layout.logs_dir().join("recovery.key"),
+    ] {
+        assert!(
+            matches!(
+                validate_recovery_key_file_path(&forbidden, &layout),
+                Err(ServerError::Validation(_))
+            ),
+            "expected '{}' to be rejected",
+            forbidden.display()
+        );
+    }
 
-    // Safe path outside workspace succeeds with strict 0600 permissions and valid key content.
+    // Safe path outside server directories succeeds with strict 0600 permissions, and refuses overwrite.
     let generated = kernel::identity::generate_identity(1_700_000_000_000, None, None, Vec::new());
     let dest = tmp.0.join("handoff/recovery.key");
     let written = write_recovery_key_file_0600(&dest, &layout, &generated.recovery_key)?;
     assert_eq!(written, dest);
+    assert!(
+        matches!(
+            validate_recovery_key_file_path(&dest, &layout),
+            Err(ServerError::Validation(_))
+        ),
+        "must refuse pre-existing recovery key file"
+    );
     host::verify_secret_file_permissions(&written)?;
     #[cfg(unix)]
     {

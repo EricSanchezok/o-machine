@@ -198,6 +198,11 @@ impl MachineStore {
         if endpoints.is_empty() {
             endpoints.clone_from(&paired.identity.profile.profile.endpoints);
         }
+        // Only persist `allow_insecure_http = true` when at least one saved endpoint actually
+        // requires non-loopback plaintext HTTP so HTTPS/loopback pairings stay hardened by default.
+        let needs_insecure_http = endpoints
+            .iter()
+            .any(|ep| !sdk::is_secure_or_loopback_endpoint(ep));
         let profile = MachineProfile {
             machine_id: paired.machine_id.clone(),
             endpoints,
@@ -209,7 +214,7 @@ impl MachineStore {
             planes: paired.planes,
             paired_at: now_ms,
             profile_version: paired.identity.profile.profile.version,
-            allow_insecure_http,
+            allow_insecure_http: allow_insecure_http && needs_insecure_http,
         };
 
         let token_path = self.layout.token_path(&alias)?;
@@ -305,7 +310,8 @@ impl MachineStore {
     }
 
     /// Refreshes cached profile metadata (`display_name`, `handle`, `endpoints`, `profile_version`)
-    /// for a stored alias after cryptographic verification.
+    /// for a stored alias after cryptographic verification, rejecting profile version downgrades
+    /// and automatically clearing `allow_insecure_http` once all endpoints are HTTPS or loopback.
     pub fn refresh_identity_metadata(
         &self,
         name: &str,
@@ -319,10 +325,23 @@ impl MachineStore {
         let Some(entry) = cfg.machines.get_mut(clean) else {
             return Ok(());
         };
+        if let Some(version) = profile_version
+            && version < entry.profile_version
+        {
+            return Ok(());
+        }
         entry.display_name = display_name;
         entry.handle = handle;
         if !endpoints.is_empty() {
             entry.endpoints = endpoints.to_vec();
+            if entry.allow_insecure_http
+                && entry
+                    .endpoints
+                    .iter()
+                    .all(|ep| sdk::is_secure_or_loopback_endpoint(ep))
+            {
+                entry.allow_insecure_http = false;
+            }
         }
         if let Some(version) = profile_version {
             entry.profile_version = entry.profile_version.max(version);

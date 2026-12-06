@@ -73,10 +73,7 @@ impl OMachineClient {
     /// Invokes a Control Plane RPC and maps `ok == false` payloads to structured [`GatewayError`].
     pub async fn control_ok(&self, op: &str, payload: Value) -> Result<Value> {
         let resp = self.control(op, payload).await?;
-        if !resp.ok {
-            return Err(control_failure_error(op, &resp.payload));
-        }
-        Ok(resp.payload)
+        unwrap_control_response(op, resp)
     }
 
     /// Fetches a full runtime status snapshot (`"status"`).
@@ -180,6 +177,16 @@ impl OMachineClient {
     pub const fn telemetry(&self) -> TelemetryApi<'_> {
         TelemetryApi(self)
     }
+}
+
+pub(super) fn unwrap_control_response(
+    op: &str,
+    resp: proto::wire::ControlResponse,
+) -> Result<Value> {
+    if !resp.ok {
+        return Err(control_failure_error(op, &resp.payload));
+    }
+    Ok(resp.payload)
 }
 
 pub(super) fn control_failure_error(op: &str, payload: &Value) -> GatewayError {

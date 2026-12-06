@@ -2,12 +2,14 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Control Plane JSON RPC endpoint (`POST /v1/control`) and unauthenticated health probe (`GET /healthz`).
+//! Control Plane JSON RPC endpoint (`POST /v1/control`) and unauthenticated health/liveness/readiness
+//! probes (`GET /healthz`, `GET /livez`, `GET /readyz`).
 
 use axum::Json;
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::HeaderMap;
+use axum::http::header::CACHE_CONTROL;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use proto::wire::ControlRequest;
 use serde_json::json;
@@ -16,12 +18,58 @@ use super::auth::{error_response, extract_http_bearer, map_kernel_error, read_bo
 use super::{MaybePeerIp, ServerState};
 use crate::error::GatewayError;
 
-pub(super) async fn handle_healthz(State(state): State<ServerState>) -> impl IntoResponse {
+fn no_store_json(status: StatusCode, value: serde_json::Value) -> Response {
+    let mut resp = (status, Json(value)).into_response();
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+pub(super) async fn handle_livez() -> Response {
+    no_store_json(StatusCode::OK, json!({ "status": "live" }))
+}
+
+pub(super) async fn handle_readyz(State(state): State<ServerState>) -> Response {
+    let draining = state.shutdown.is_cancelled();
     let machine_id = state.kernel.gateway().machine_id();
-    Json(json!({
-        "status": "ok",
-        "machine_id": machine_id,
-    }))
+    if !draining && machine_id.is_some() {
+        no_store_json(
+            StatusCode::OK,
+            json!({
+                "status": "ready",
+                "machine_id": machine_id,
+            }),
+        )
+    } else {
+        no_store_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({
+                "status": "not_ready",
+                "draining": draining,
+                "machine_id": machine_id,
+            }),
+        )
+    }
+}
+
+pub(super) async fn handle_healthz(State(state): State<ServerState>) -> Response {
+    let machine_id = state.kernel.gateway().machine_id();
+    if state.shutdown.is_cancelled() {
+        return no_store_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({
+                "status": "draining",
+                "machine_id": machine_id,
+            }),
+        );
+    }
+    no_store_json(
+        StatusCode::OK,
+        json!({
+            "status": "ok",
+            "machine_id": machine_id,
+        }),
+    )
 }
 
 pub(super) async fn handle_control(
@@ -78,5 +126,9 @@ pub(super) async fn handle_control(
         .gateway()
         .handle_control(&token, req, &req_cancel)
         .await;
-    Json(resp).into_response()
+    let mut http_resp = Json(resp).into_response();
+    http_resp
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    http_resp
 }

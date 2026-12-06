@@ -15,9 +15,9 @@ mod observe;
 mod ws;
 
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use proto::identity::SignedIdentityProfile;
@@ -32,9 +32,12 @@ use crate::error::{GatewayError, Result};
 use crate::protocol::{HEADER_MACHINE_ID, HEADER_PROFILE_VERSION, PATH_CONTROL, PATH_HEALTHZ};
 use endpoints::{EndpointPool, ensure_endpoint_transport_allowed};
 
-/// Callback invoked whenever [`OMachineClient`] verifies a newer [`SignedIdentityProfile`]
-/// (allowing CLI/desktop/mobile clients to persist migrated server endpoints durably).
-pub type IdentityUpdateHook = Arc<dyn Fn(&SignedIdentityProfile) + Send + Sync>;
+/// Callback invoked whenever [`OMachineClient`] verifies a newer [`SignedIdentityProfile`],
+/// receiving both the intact signed profile and the client's effective transport-policy-filtered
+/// endpoint list (including any retained active fallback endpoint).
+pub type IdentityUpdateHook = Arc<dyn Fn(&SignedIdentityProfile, &[String]) + Send + Sync>;
+
+const IDENTITY_SYNC_FAILURE_COOLDOWN: Duration = Duration::from_secs(30);
 
 pub use api::{
     BlobSweepReport, BlobsApi, BotPatch, BotPolicy, BotPolicyLayer, BotPolicyPatch,
@@ -110,6 +113,23 @@ impl ReconnectPolicy {
     pub fn next_delay(&self, attempt: u32) -> Option<Duration> {
         let jitter: f64 = rand::random();
         self.compute_delay(attempt, jitter)
+    }
+
+    /// Computes the next backoff delay honoring any server-supplied `Retry-After` hint on `429`.
+    pub(super) fn delay_for_error(&self, attempt: u32, err: &GatewayError) -> Option<Duration> {
+        if !err.is_retryable() {
+            return None;
+        }
+        let base = self.next_delay(attempt)?;
+        if let GatewayError::RateLimited {
+            retry_after_secs: Some(secs),
+            ..
+        } = err
+        {
+            Some(base.max(Duration::from_secs(*secs)))
+        } else {
+            Some(base)
+        }
     }
 }
 
@@ -230,6 +250,7 @@ pub struct OMachineClient {
     config: Arc<ClientConfig>,
     known_profile_version: Arc<AtomicU64>,
     identity_sync_lock: Arc<tokio::sync::Mutex<()>>,
+    last_failed_sync: Arc<Mutex<Option<(u64, Instant)>>>,
 }
 
 impl fmt::Debug for OMachineClient {
@@ -261,6 +282,7 @@ impl OMachineClient {
             config: Arc::new(config),
             known_profile_version: Arc::new(AtomicU64::new(initial_ver)),
             identity_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
+            last_failed_sync: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -282,6 +304,7 @@ impl OMachineClient {
             config: Arc::new(config),
             known_profile_version: Arc::new(AtomicU64::new(initial_ver)),
             identity_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
+            last_failed_sync: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -292,20 +315,36 @@ impl OMachineClient {
     }
 
     pub(super) fn record_verified_profile(&self, profile: &SignedIdentityProfile) {
-        self.endpoints
+        let next_ver = profile.profile.version;
+        let prev = self.known_profile_version.load(Ordering::Acquire);
+        if next_ver < prev {
+            tracing::warn!(
+                known_version = prev,
+                received_version = next_ver,
+                "ignoring signed identity profile downgrade"
+            );
+            return;
+        }
+        let effective_endpoints = self
+            .endpoints
             .apply_verified_endpoints(&profile.profile.endpoints, self.config.allow_insecure_http);
-        let prev = self
+        let prev_before_update = self
             .known_profile_version
-            .fetch_max(profile.profile.version, Ordering::AcqRel);
-        if profile.profile.version > prev
-            && let Some(hook) = &self.config.on_identity_updated
-        {
-            hook(profile);
+            .fetch_max(next_ver, Ordering::AcqRel);
+        if next_ver > prev_before_update {
+            *self
+                .last_failed_sync
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            if let Some(hook) = &self.config.on_identity_updated {
+                hook(profile, &effective_endpoints);
+            }
         }
     }
 
     /// Single-flight cryptographic refresh triggered strictly when the server advertises a newer
-    /// `x-o-machine-profile-version` header than `known_profile_version`.
+    /// `x-o-machine-profile-version` header than `known_profile_version`, with a 30s per-version
+    /// failure cooldown to avoid retry storms when `/v1/identity` is temporarily unreachable.
     pub(super) async fn sync_identity_if_stale(&self, advertised_version: Option<u64>) {
         let Some(ver) = advertised_version else {
             return;
@@ -315,17 +354,36 @@ impl OMachineClient {
         {
             return;
         }
+        if self.is_sync_version_cooling_down(ver) {
+            return;
+        }
         let _guard = self.identity_sync_lock.lock().await;
-        if ver <= self.known_profile_version.load(Ordering::Acquire) {
+        if ver <= self.known_profile_version.load(Ordering::Acquire)
+            || self.is_sync_version_cooling_down(ver)
+        {
             return;
         }
         if let Err(err) = self.identity().fetch(false).await {
+            *self
+                .last_failed_sync
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((ver, Instant::now()));
             tracing::warn!(
                 advertised_version = ver,
                 error = %err,
                 "failed to auto-refresh updated server identity profile"
             );
         }
+    }
+
+    fn is_sync_version_cooling_down(&self, version: u64) -> bool {
+        let guard = self
+            .last_failed_sync
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.is_some_and(|(failed_ver, failed_at)| {
+            failed_ver == version && failed_at.elapsed() < IDENTITY_SYNC_FAILURE_COOLDOWN
+        })
     }
 
     /// Returns the currently sticky active HTTP(S) endpoint URL.
@@ -357,6 +415,15 @@ impl OMachineClient {
 
     /// Invokes a Control Plane structured RPC (`POST /v1/control`) with automatic endpoint failover.
     pub async fn control(&self, op: impl Into<String>, payload: Value) -> Result<ControlResponse> {
+        self.control_inner(op, payload, true).await
+    }
+
+    pub(super) async fn control_inner(
+        &self,
+        op: impl Into<String>,
+        payload: Value,
+        auto_sync_identity: bool,
+    ) -> Result<ControlResponse> {
         let body = serde_json::to_vec(&ControlRequest {
             op: op.into(),
             payload,
@@ -388,7 +455,9 @@ impl OMachineClient {
                 }
             })
             .await?;
-        self.sync_identity_if_stale(advertised_ver).await;
+        if auto_sync_identity {
+            self.sync_identity_if_stale(advertised_ver).await;
+        }
         serde_json::from_slice(&bytes)
             .map_err(|err| GatewayError::Codec(format!("decode ControlResponse failed: {err}")))
     }
@@ -460,11 +529,7 @@ impl OMachineClient {
         &self,
         registration: ExtensionRegistration,
     ) -> ResilientExtensionConnection {
-        ResilientExtensionConnection::spawn(
-            Arc::clone(&self.config),
-            Arc::clone(&self.endpoints),
-            registration,
-        )
+        ResilientExtensionConnection::spawn(self.clone(), registration)
     }
 
     pub(super) async fn get_public_bytes(&self, path: &str) -> Result<Bytes> {

@@ -51,6 +51,15 @@ pub const OMACHINE_BIND: &str = "OMACHINE_BIND";
 pub const OMACHINE_ADVERTISED_ENDPOINTS: &str = "OMACHINE_ADVERTISED_ENDPOINTS";
 /// Overrides `[server].trusted_proxies` (comma-separated IP addresses or CIDRs).
 pub const OMACHINE_TRUSTED_PROXIES: &str = "OMACHINE_TRUSTED_PROXIES";
+/// Overrides `[server.rate_limit].enabled` (`true`/`false`/`1`/`0`).
+pub const OMACHINE_RATE_LIMIT_ENABLED: &str = "OMACHINE_RATE_LIMIT_ENABLED";
+/// Overrides `[server.rate_limit].identity_per_min`.
+pub const OMACHINE_RATE_LIMIT_IDENTITY_PER_MIN: &str = "OMACHINE_RATE_LIMIT_IDENTITY_PER_MIN";
+/// Overrides `[server.rate_limit].pair_redeem_per_min`.
+pub const OMACHINE_RATE_LIMIT_PAIR_REDEEM_PER_MIN: &str = "OMACHINE_RATE_LIMIT_PAIR_REDEEM_PER_MIN";
+/// Overrides `[server.rate_limit].auth_failures_per_min`.
+pub const OMACHINE_RATE_LIMIT_AUTH_FAILURES_PER_MIN: &str =
+    "OMACHINE_RATE_LIMIT_AUTH_FAILURES_PER_MIN";
 /// Overrides `[storage].backend`.
 pub const OMACHINE_STORAGE_BACKEND: &str = "OMACHINE_STORAGE_BACKEND";
 /// Overrides `[workspace].dir`.
@@ -116,6 +125,34 @@ pub const ENV_SPECS: &[EnvVarSpec] = &[
         default_hint: "<empty>",
         sensitive: false,
         description: "Comma-separated trusted reverse-proxy IPs/CIDRs permitted to supply X-Forwarded-For",
+    },
+    EnvVarSpec {
+        name: OMACHINE_RATE_LIMIT_ENABLED,
+        scope: "[server.rate_limit]",
+        default_hint: "true",
+        sensitive: false,
+        description: "Enable or disable gateway token-bucket rate limiting (true | false)",
+    },
+    EnvVarSpec {
+        name: OMACHINE_RATE_LIMIT_IDENTITY_PER_MIN,
+        scope: "[server.rate_limit]",
+        default_hint: "30",
+        sensitive: false,
+        description: "Per-IP/subnet GET /v1/identity requests per minute (0 disables)",
+    },
+    EnvVarSpec {
+        name: OMACHINE_RATE_LIMIT_PAIR_REDEEM_PER_MIN,
+        scope: "[server.rate_limit]",
+        default_hint: "10",
+        sensitive: false,
+        description: "Per-IP/subnet POST /v1/pair/redeem requests per minute (0 disables)",
+    },
+    EnvVarSpec {
+        name: OMACHINE_RATE_LIMIT_AUTH_FAILURES_PER_MIN,
+        scope: "[server.rate_limit]",
+        default_hint: "20",
+        sensitive: false,
+        description: "Per-IP/subnet 401 failures per minute before early 429 shedding (0 disables)",
     },
     EnvVarSpec {
         name: OMACHINE_STORAGE_BACKEND,
@@ -300,6 +337,21 @@ pub fn apply_env_overrides_from(
             .map(str::to_owned)
             .collect();
     }
+    if let Some(raw_rl) = lookup(OMACHINE_RATE_LIMIT_ENABLED) {
+        cfg.server.rate_limit.enabled = parse_env_bool(OMACHINE_RATE_LIMIT_ENABLED, &raw_rl)?;
+    }
+    if let Some(raw_id) = lookup(OMACHINE_RATE_LIMIT_IDENTITY_PER_MIN) {
+        cfg.server.rate_limit.identity_per_min =
+            parse_env_u32(OMACHINE_RATE_LIMIT_IDENTITY_PER_MIN, &raw_id)?;
+    }
+    if let Some(raw_pair) = lookup(OMACHINE_RATE_LIMIT_PAIR_REDEEM_PER_MIN) {
+        cfg.server.rate_limit.pair_redeem_per_min =
+            parse_env_u32(OMACHINE_RATE_LIMIT_PAIR_REDEEM_PER_MIN, &raw_pair)?;
+    }
+    if let Some(raw_auth) = lookup(OMACHINE_RATE_LIMIT_AUTH_FAILURES_PER_MIN) {
+        cfg.server.rate_limit.auth_failures_per_min =
+            parse_env_u32(OMACHINE_RATE_LIMIT_AUTH_FAILURES_PER_MIN, &raw_auth)?;
+    }
     if let Some(backend) = lookup(OMACHINE_STORAGE_BACKEND) {
         cfg.storage = StorageSection::from_backend_name(&backend)
             .map_err(|msg| ServerError::Config(format!("{OMACHINE_STORAGE_BACKEND}: {msg}")))?;
@@ -373,6 +425,12 @@ fn parse_env_bool(key: &str, raw: &str) -> Result<bool> {
             "invalid boolean '{other}' for {key} (expected true/false/1/0)"
         ))),
     }
+}
+
+fn parse_env_u32(key: &str, raw: &str) -> Result<u32> {
+    raw.trim().parse::<u32>().map_err(|err| {
+        ServerError::Config(format!("invalid integer '{}' for {key}: {err}", raw.trim()))
+    })
 }
 
 /// Redacted live status of one detected LLM provider credential.

@@ -111,57 +111,105 @@ pub async fn run_token(
             }
         }
         TokenCommand::Rotate(args) => {
-            let rotated = target
-                .client
-                .tokens()
-                .rotate(&RotateTokenRequest {
-                    id: args.id.clone(),
-                    ttl_secs: args.ttl_secs,
-                    grace_secs: args.grace_secs,
-                })
-                .await?;
-            let rotated_own_profile = target.machine_name.as_deref().filter(|_| {
-                args.id.is_none()
-                    || target.token_id.as_deref() == Some(rotated.previous_id.as_str())
-            });
-            let local_updated = if let Some(alias) = rotated_own_profile {
-                let store = ConnectionTarget::store_for(target_opts);
-                store.replace_machine_token(alias, &rotated.summary.id, &rotated.token)?;
-                Some(alias.to_owned())
-            } else {
-                None
-            };
-            if json_out {
-                print_json(&json!({
-                    "summary": rotated.summary,
-                    "token": rotated.token,
-                    "previous_id": rotated.previous_id,
-                    "previous_expires_at": rotated.previous_expires_at,
-                    "local_profile_updated": local_updated,
-                }))?;
-            } else {
-                print_rotated_token_card(&rotated, local_updated.as_deref());
-            }
+            run_token_rotate(target_opts, &target, &args, json_out).await?;
         }
         TokenCommand::Revoke(args) => {
-            let revoked = target.client.tokens().revoke(&args.id).await?;
+            let id = args.id.trim();
+            let revoked = target.client.tokens().revoke(id).await?;
             if json_out {
-                print_json(&json!({ "id": args.id, "revoked": revoked }))?;
+                print_json(&json!({ "id": id, "revoked": revoked }))?;
             } else {
                 let mode = detect_color_mode();
                 if revoked {
                     println!(
                         "{}",
-                        success_badge(&format!("Revoked bearer token '{}'.", args.id), mode)
+                        success_badge(&format!("Revoked bearer token '{id}'."), mode)
                     );
                 } else {
                     println!(
                         "{}",
-                        warning_badge(&format!("Token '{}' was not found.", args.id), mode)
+                        warning_badge(&format!("Token '{id}' was not found."), mode)
                     );
                 }
             }
         }
+    }
+    Ok(())
+}
+
+async fn run_token_rotate(
+    target_opts: &TargetOptions,
+    target: &ConnectionTarget,
+    args: &TokenRotateArgs,
+    json_out: bool,
+) -> Result<()> {
+    const SELF_ROTATE_SAFETY_GRACE_SECS: u64 = 60;
+
+    let target_id = args
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let rotating_own_profile = target.machine_name.is_some()
+        && (target_id.is_none() || target.token_id.as_deref() == target_id.as_deref());
+    let use_two_phase_cutover = rotating_own_profile && args.grace_secs.is_none();
+    let request_grace_secs = if use_two_phase_cutover {
+        Some(SELF_ROTATE_SAFETY_GRACE_SECS)
+    } else {
+        args.grace_secs
+    };
+
+    let mut rotated = target
+        .client
+        .tokens()
+        .rotate(&RotateTokenRequest {
+            id: target_id,
+            ttl_secs: args.ttl_secs,
+            grace_secs: request_grace_secs,
+        })
+        .await?;
+    let rotated_own_profile = target.machine_name.as_deref().filter(|_| {
+        rotating_own_profile || target.token_id.as_deref() == Some(rotated.previous_id.as_str())
+    });
+    let local_updated = if let Some(alias) = rotated_own_profile {
+        let store = ConnectionTarget::store_for(target_opts);
+        if let Err(err) = store.replace_machine_token(alias, &rotated.summary.id, &rotated.token) {
+            eprintln!(
+                "CRITICAL: server rotated token '{}' -> '{}', but persisting locally for machine '{alias}' failed: {err}\n\
+                 Save the replacement secret below manually (previous token expires at {:?}):\n\
+                 {}\n",
+                rotated.previous_id, rotated.summary.id, rotated.previous_expires_at, rotated.token
+            );
+            return Err(err);
+        }
+        if use_two_phase_cutover {
+            // Local credential is safely persisted on disk; best-effort revoke the old
+            // safety-grace token immediately so default rotation remains immediate.
+            if target
+                .client
+                .tokens()
+                .revoke(&rotated.previous_id)
+                .await
+                .is_ok()
+            {
+                rotated.previous_expires_at = None;
+            }
+        }
+        Some(alias.to_owned())
+    } else {
+        None
+    };
+    if json_out {
+        print_json(&json!({
+            "summary": rotated.summary,
+            "token": rotated.token,
+            "previous_id": rotated.previous_id,
+            "previous_expires_at": rotated.previous_expires_at,
+            "local_profile_updated": local_updated,
+        }))?;
+    } else {
+        print_rotated_token_card(&rotated, local_updated.as_deref());
     }
     Ok(())
 }

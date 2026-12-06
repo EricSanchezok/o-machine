@@ -331,7 +331,7 @@ async fn server_evicts_unresponsive_peer_on_pong_timeout_and_drains_on_shutdown(
 async fn token_revocation_disconnects_active_sessions_with_policy_close_and_halts_reconnect()
 -> TestResult {
     let rig = GatewayTestRig::start().await?;
-    let admin = rig.client(crate::harness::TOKEN_CONTROL)?;
+    let admin = rig.client(crate::harness::TOKEN_FULL)?;
 
     // Mint a dedicated persisted peer token so we can revoke it while both Data and Capability
     // resilient sessions are live.

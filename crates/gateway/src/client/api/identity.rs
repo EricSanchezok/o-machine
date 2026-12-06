@@ -7,8 +7,8 @@
 //! built directly on stateless `proto::identity::verify` with zero `kernel` dependency.
 
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -153,22 +153,41 @@ impl IdentityApi<'_> {
         let payload = serde_json::to_value(patch).map_err(|err| {
             GatewayError::Codec(format!("serialize IdentityProfilePatch failed: {err}"))
         })?;
-        let payload = self
+        // Suppress automatic post-RPC `/v1/identity` sync because we fetch once immediately below
+        // to obtain the verified KERI `IdentityLog` for offline profile signature verification.
+        let resp = self
             .0
-            .control_ok("identity.update_profile", payload)
+            .control_inner("identity.update_profile", payload, false)
             .await?;
+        let payload = super::unwrap_control_response("identity.update_profile", resp)?;
         let signed: SignedIdentityProfile =
             decode_field("identity.update_profile", payload, "profile")?;
 
-        // Verify the returned SignedIdentityProfile offline against the verified KERI identity log
-        // before trusting or merging any updated endpoints.
-        let snapshot = self.fetch(false).await?;
+        let snapshot = self.fetch_snapshot_unrecorded(false).await?;
         let verified_log = verify_identity_log(&snapshot.log)
             .map_err(|err| GatewayError::IdentityVerification(err.to_string()))?;
         verify_signed_profile(&verified_log, &signed)
             .map_err(|err| GatewayError::IdentityVerification(err.to_string()))?;
         self.0.record_verified_profile(&signed);
         Ok(signed)
+    }
+
+    async fn fetch_snapshot_unrecorded(&self, verify_challenge: bool) -> Result<IdentitySnapshot> {
+        let nonce = verify_challenge.then(generate_random_nonce);
+        let path = nonce.as_deref().map_or_else(
+            || PATH_IDENTITY.to_owned(),
+            |n| format!("{PATH_IDENTITY}?nonce={n}"),
+        );
+        let bytes = self.0.get_public_bytes(&path).await?;
+        let snapshot: IdentitySnapshot = serde_json::from_slice(&bytes).map_err(|err| {
+            GatewayError::Codec(format!("decode /v1/identity response failed: {err}"))
+        })?;
+        verify_snapshot_or_mismatch(
+            &snapshot,
+            self.0.config.expected_machine_id.as_ref(),
+            nonce.as_deref(),
+        )?;
+        Ok(snapshot)
     }
 
     /// Produces a domain-separated HSM Ed25519 signature over `req` bound to the caller's
@@ -236,12 +255,11 @@ impl OMachineClient {
             allow_insecure_http,
         )?);
 
-        let target_endpoint = if pool.len() > 1 {
-            pool.probe_and_select(Some(&ticket.machine_id), connect_timeout)
-                .await?
-        } else {
-            pool.active_endpoint()
-        };
+        // Always verify `ticket.machine_id` via unauthenticated `/healthz` BEFORE transmitting the
+        // secret single-use pairing code (even for single-endpoint tickets).
+        let target_endpoint = pool
+            .ensure_verified_active(Some(&ticket.machine_id), connect_timeout)
+            .await?;
         ensure_endpoint_transport_allowed(&target_endpoint, allow_insecure_http)?;
 
         let client_nonce = generate_random_nonce();
@@ -293,6 +311,7 @@ impl OMachineClient {
             config: Arc::new(cfg),
             known_profile_version: Arc::new(AtomicU64::new(profile_ver)),
             identity_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
+            last_failed_sync: Arc::new(Mutex::new(None)),
         };
         Ok(PairedClient {
             client,

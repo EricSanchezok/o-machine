@@ -158,16 +158,23 @@ async fn run_install(
 
     let target = ConnectionTarget::resolve(target_opts)?;
     // Fail fast before uploading potentially large bundle bytes if the remote server's platform
-    // target has no matching `runtime.command` declared in `extension.toml`.
-    if let Ok(status) = target.client.status().await
-        && let Some(server_platform) = status.platform.as_deref()
-        && let Err(reason) = manifest.runtime.resolve_server_command(server_platform)
-    {
-        return Err(CliError::InvalidArgument(format!(
-            "extension '{}' bundle does not support target server platform '{server_platform}': {reason}",
-            manifest.extension.id
-        )));
+    // target has no matching `runtime.command` declared in `extension.toml`. Only ignore `Codec`
+    // errors (e.g. older servers omitting newer status fields); propagate auth/MITM/network errors.
+    match target.client.status().await {
+        Ok(status) => {
+            if let Some(server_platform) = status.platform.as_deref()
+                && let Err(reason) = manifest.runtime.resolve_server_command(server_platform)
+            {
+                return Err(CliError::InvalidArgument(format!(
+                    "extension '{}' bundle does not support target server platform '{server_platform}': {reason}",
+                    manifest.extension.id
+                )));
+            }
+        }
+        Err(sdk::GatewayError::Codec(_)) => {}
+        Err(err) => return Err(err.into()),
     }
+    let archive_bytes = Bytes::from(archive_bytes);
     let archive_name = format!("{}.tar.gz", manifest.extension.id);
     let receipt = target
         .client
@@ -175,7 +182,7 @@ async fn run_install(
         .upload(BlobData::new(
             "application/gzip",
             Some(archive_name),
-            Bytes::from(archive_bytes.clone()),
+            archive_bytes.clone(),
         ))
         .await?;
     let outcome = target

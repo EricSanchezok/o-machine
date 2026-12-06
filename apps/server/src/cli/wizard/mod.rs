@@ -80,7 +80,8 @@ pub(super) async fn run_interactive_init(args: &InitArgs, mut config: DaemonConf
     }
 
     let pre_layout = ServerLayout::from_config(&data_dir, &config)?;
-    if let Some(rec_path) = args.recovery_key_file.as_deref() {
+    let recovery_key_file = args.resolved_recovery_key_file();
+    if let Some(rec_path) = recovery_key_file.as_deref() {
         validate_recovery_key_file_path(rec_path, &pre_layout)?;
     }
 
@@ -95,7 +96,7 @@ pub(super) async fn run_interactive_init(args: &InitArgs, mut config: DaemonConf
     };
 
     let result = run_provision_with_spinner(params)?;
-    render_post_provision_summary(&result, args.recovery_key_file.as_deref(), mode)?;
+    render_post_provision_summary(&result, recovery_key_file.as_deref(), mode)?;
     Ok(())
 }
 
@@ -366,14 +367,31 @@ fn render_post_provision_summary(
     }
 
     if let Some(rec_path) = recovery_key_file {
-        let written = write_recovery_key_file_0600(rec_path, &result.layout, &result.recovery_key)?;
-        cliclack::note(
-            "CRITICAL · Offline Recovery Key File",
-            format!(
-                "Written with 0600 permissions to:\n\n  {}\n\nStore it in a password manager and delete this handoff file once retrieved.",
-                accent(&written.display().to_string(), mode)
-            ),
-        )?;
+        match write_recovery_key_file_0600(rec_path, &result.layout, &result.recovery_key) {
+            Ok(written) => {
+                cliclack::note(
+                    "CRITICAL · Offline Recovery Key File",
+                    format!(
+                        "Written with 0600 permissions to:\n\n  {}\n\nStore it in a password manager and delete this handoff file once retrieved.",
+                        accent(&written.display().to_string(), mode)
+                    ),
+                )?;
+            }
+            Err(err) => {
+                cliclack::log::error(format!(
+                    "Failed to write recovery key file '{}': {err}. Record the key below so it is not lost:",
+                    rec_path.display()
+                ))?;
+                cliclack::note(
+                    "CRITICAL · Offline Recovery Key (Fallback)",
+                    format!(
+                        "Shown ONCE and never saved to disk:\n\n  {}",
+                        accent(&result.recovery_key.to_recovery_string(), mode)
+                    ),
+                )?;
+                return Err(err);
+            }
+        }
     } else {
         cliclack::note(
             "CRITICAL · Offline Recovery Key",

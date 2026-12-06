@@ -250,10 +250,7 @@ async fn run_observe_reconnect_loop(
         let mut conn = match conn_res {
             Ok(conn) => conn,
             Err(err) => {
-                let delay = err
-                    .is_retryable()
-                    .then(|| config.reconnect.next_delay(attempt))
-                    .flatten();
+                let delay = config.reconnect.delay_for_error(attempt, &err);
                 tracing::warn!(
                     plane = "observe",
                     attempt,

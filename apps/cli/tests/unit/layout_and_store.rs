@@ -53,6 +53,7 @@ fn synthetic_paired_client(
     let machine_id = generated.log.machine_id.clone();
     let mut cfg = ClientConfig::new(endpoint, token);
     cfg.expected_machine_id = Some(machine_id.clone());
+    cfg.allow_insecure_http = !sdk::is_secure_or_loopback_endpoint(endpoint);
     let client = OMachineClient::new(cfg)?;
     Ok(PairedClient {
         client,
@@ -181,7 +182,7 @@ fn machine_store_persists_isolated_0600_tokens_and_manages_multiple_profiles() -
 
     // Second distinct machine with explicit alias becomes active; switching back works cleanly.
     let paired_b = synthetic_paired_client(
-        "http://127.0.0.1:9090",
+        "http://203.0.113.99:9090",
         "om_tok_beta_secret",
         Some("Cloud VPS"),
         None,
@@ -212,6 +213,55 @@ fn machine_store_persists_isolated_0600_tokens_and_manages_multiple_profiles() -
     store.remove_machine("studio.dev")?;
     assert!(!token_path_a.exists());
     assert_eq!(store.load_machine(None)?.name, "vps");
+    Ok(())
+}
+
+#[test]
+fn machine_store_auto_clears_allow_insecure_http_and_blocks_profile_downgrades() -> TestResult {
+    let tmp = TempDir::new("store-upgrade");
+    let layout = ClientLayout::new(&tmp.0);
+    let store = MachineStore::from_layout(&layout);
+
+    // Loopback pairing with `allow_insecure_http = true` does not stick `allow_insecure_http`.
+    let loopback =
+        synthetic_paired_client("http://127.0.0.1:9090", "om_tok_loop", Some("Local"), None)?;
+    let (_, loop_prof) = store.save_paired_machine(&loopback, Some("local"), true, 1_000)?;
+    assert!(!loop_prof.allow_insecure_http);
+
+    // Plaintext remote pairing persists opt-in, then clears on HTTPS migration & rejects downgrade.
+    let vps = synthetic_paired_client(
+        "http://203.0.113.99:9090",
+        "om_tok_vps",
+        Some("Cloud VPS"),
+        None,
+    )?;
+    let (_, vps_prof) = store.save_paired_machine(&vps, Some("vps"), true, 2_000)?;
+    assert!(vps_prof.allow_insecure_http);
+
+    store.refresh_identity_metadata(
+        "vps",
+        Some("Cloud VPS v2".to_owned()),
+        None,
+        &["https://vps.example.com".to_owned()],
+        Some(2),
+    )?;
+    let upgraded = store.load_machine(Some("vps"))?;
+    assert!(!upgraded.profile.allow_insecure_http);
+    assert_eq!(upgraded.profile.profile_version, 2);
+
+    store.refresh_identity_metadata(
+        "vps",
+        Some("Downgraded".to_owned()),
+        None,
+        &["http://203.0.113.99:9090".to_owned()],
+        Some(1),
+    )?;
+    let after_downgrade = store.load_machine(Some("vps"))?;
+    assert_eq!(after_downgrade.profile.profile_version, 2);
+    assert_eq!(
+        after_downgrade.profile.endpoints,
+        vec!["https://vps.example.com".to_owned()]
+    );
     Ok(())
 }
 
@@ -264,6 +314,16 @@ fn connection_target_validates_stateless_endpoint_token_pairing() {
         allow_insecure_http: true,
     });
     assert!(insecure_allowed.is_ok());
+
+    // `resolve_credentials` (for companion `om-<name>` CLIs) enforces the same plaintext guardrail.
+    let creds_blocked = ConnectionTarget::resolve_credentials(&TargetOptions {
+        cli_dir: tmp.0.clone(),
+        machine: None,
+        endpoint: Some("http://203.0.113.10:8080".to_owned()),
+        token: Some("om_tok_test".to_owned()),
+        allow_insecure_http: false,
+    });
+    assert!(creds_blocked.is_err());
 }
 
 #[test]

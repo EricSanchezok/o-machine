@@ -156,6 +156,13 @@ impl ServerLayout {
         &self.identity
     }
 
+    /// Persistent storage directory (`<root_dir>/data`).
+    #[inline]
+    #[must_use]
+    pub fn storage_dir(&self) -> &Path {
+        &self.storage
+    }
+
     /// Independent `0600` 256-bit master key file protecting `FsSecretStore` (`<root_dir>/identity/vault.key`).
     #[must_use]
     pub fn vault_key_path(&self) -> PathBuf {

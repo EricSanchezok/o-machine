@@ -56,6 +56,11 @@ pub(super) async fn handle_ws_upgrade(
         )));
     }
 
+    let ws_permit = match state.try_acquire_ws_permit() {
+        Ok(permit) => permit,
+        Err(err) => return error_response(&err),
+    };
+
     let max_frame = state.config.max_ws_frame_bytes;
     let mut upgrade = ws.max_frame_size(max_frame).max_message_size(max_frame);
     if let Some(proto) = auth.echo_subprotocol {
@@ -66,6 +71,7 @@ pub(super) async fn handle_ws_upgrade(
     let token = auth.token;
     let source_id = policy.source_id;
     upgrade.on_upgrade(move |socket| async move {
+        let _ws_permit = ws_permit;
         serve_extension_socket(state, socket, token, source_id, codec).await;
     })
 }

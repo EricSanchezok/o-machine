@@ -10,10 +10,9 @@ use std::path::PathBuf;
 
 use clap::Args;
 
-use crate::cli::init::{validate_recovery_key_file_path, write_recovery_key_file_0600};
+use crate::cli::init::{deliver_recovery_key_or_fallback, validate_recovery_key_file_path};
 use crate::cli::ui::{
-    print_recovery_key_banner, print_recovery_key_file_banner, print_running_footer,
-    print_serve_dashboard, print_serve_warnings, print_startup_pairing_banner,
+    print_running_footer, print_serve_dashboard, print_serve_warnings, print_startup_pairing_banner,
 };
 use crate::config::{CliConfigOverrides, DaemonConfig, LogFormat, StorageSection};
 use crate::env::{
@@ -130,12 +129,11 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
     print_serve_warnings(daemon.preflight());
 
     if let Some(recovery_key) = daemon.take_generated_recovery_key() {
-        if let Some(rec_path) = args.recovery_key_file.as_deref() {
-            let written = write_recovery_key_file_0600(rec_path, &layout, &recovery_key)?;
-            print_recovery_key_file_banner(&written);
-        } else {
-            print_recovery_key_banner(&recovery_key);
-        }
+        deliver_recovery_key_or_fallback(
+            args.recovery_key_file.as_deref(),
+            &layout,
+            &recovery_key,
+        )?;
     }
     if let Some(pairing) = daemon.startup_pairing() {
         print_startup_pairing_banner(pairing);

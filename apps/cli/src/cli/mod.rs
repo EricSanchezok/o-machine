@@ -189,7 +189,7 @@ pub enum Command {
         #[command(subcommand)]
         command: IdentityCommand,
     },
-    /// Audit or revoke active server bearer tokens (`list`, `revoke`).
+    /// Manage active server bearer tokens (`list`, `create`, `rotate`, `revoke`).
     Token {
         /// Token action to execute.
         #[command(subcommand)]

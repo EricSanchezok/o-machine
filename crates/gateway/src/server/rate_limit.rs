@@ -7,32 +7,38 @@
 //! repeated `401 Unauthorized` bursts before bearer digest scanning.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Mutex;
 use std::time::Instant;
 
-/// Default `GET /v1/identity` requests per minute per client IP (`30/min`).
+/// Default `GET /v1/identity` requests per minute per client IP/subnet (`30/min`).
 pub const DEFAULT_IDENTITY_PER_MIN: u32 = 30;
-/// Default `POST /v1/pair/redeem` requests per minute per client IP (`10/min`).
+/// Default `POST /v1/pair/redeem` requests per minute per client IP/subnet (`10/min`).
 pub const DEFAULT_PAIR_REDEEM_PER_MIN: u32 = 10;
-/// Default `401 Unauthorized` failures per minute per client IP before shedding (`20/min`).
+/// Default `401 Unauthorized` failures per minute per client IP/subnet before shedding (`20/min`).
 pub const DEFAULT_AUTH_FAILURES_PER_MIN: u32 = 20;
+/// Default global multiplier applied on top of per-IP buckets (`10x`; `0` disables global caps).
+pub const DEFAULT_GLOBAL_MULTIPLIER: u32 = 10;
 
 const MAX_TRACKED_IPS: usize = 4096;
-const MILLIS_PER_MIN: u64 = 60_000;
-const TOKEN_SCALE: u64 = 1_000;
+/// Exact fixed-point scale matching `60_000 ms/min` so `1 ms` refills exactly `rate_per_min`
+/// scaled units with zero division and zero truncation drift.
+const TOKEN_SCALE: u64 = 60_000;
+const UNITS_PER_SEC_SCALE: u64 = 1_000;
 
 /// Rate-limiting thresholds configured on [`crate::ServerConfig`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RateLimitConfig {
     /// Master switch (`true` by default; `false` bypasses all buckets).
     pub enabled: bool,
-    /// Per-IP requests per minute for `GET /v1/identity` (`0` disables this bucket).
+    /// Per-IP (`/32` IPv4 or `/64` IPv6) requests per minute for `GET /v1/identity` (`0` disables).
     pub identity_per_min: u32,
-    /// Per-IP requests per minute for `POST /v1/pair/redeem` (`0` disables this bucket).
+    /// Per-IP (`/32` IPv4 or `/64` IPv6) requests per minute for `POST /v1/pair/redeem` (`0` disables).
     pub pair_redeem_per_min: u32,
-    /// Per-IP `401 Unauthorized` failures per minute before early `429` shedding (`0` disables).
+    /// Per-IP (`/32` IPv4 or `/64` IPv6) `401 Unauthorized` failures per minute before shedding (`0` disables).
     pub auth_failures_per_min: u32,
+    /// Global aggregate bucket multiplier for unauthenticated public endpoints (`10` default; `0` disables global caps).
+    pub global_multiplier: u32,
 }
 
 impl Default for RateLimitConfig {
@@ -42,6 +48,7 @@ impl Default for RateLimitConfig {
             identity_per_min: DEFAULT_IDENTITY_PER_MIN,
             pair_redeem_per_min: DEFAULT_PAIR_REDEEM_PER_MIN,
             auth_failures_per_min: DEFAULT_AUTH_FAILURES_PER_MIN,
+            global_multiplier: DEFAULT_GLOBAL_MULTIPLIER,
         }
     }
 }
@@ -55,6 +62,7 @@ impl RateLimitConfig {
             identity_per_min: 0,
             pair_redeem_per_min: 0,
             auth_failures_per_min: 0,
+            global_multiplier: 0,
         }
     }
 }
@@ -82,46 +90,48 @@ impl BucketSpec {
         }
     }
 
-    const fn capacity_milli(self) -> u64 {
+    const fn capacity_scaled(self) -> u64 {
         (self.burst as u64).saturating_mul(TOKEN_SCALE)
     }
 
-    /// Computes added millitokens over `elapsed_ms` using exact `u128` arithmetic.
-    fn refill_milli(self, elapsed_ms: u64) -> u64 {
+    /// Computes exact added scaled tokens over `elapsed_ms` (`elapsed_ms * rate_per_min`, zero drift).
+    fn refill_scaled(self, elapsed_ms: u64) -> u64 {
         if self.rate_per_min == 0 || elapsed_ms == 0 {
             return 0;
         }
-        let added = u128::from(elapsed_ms)
-            .saturating_mul(u128::from(self.rate_per_min))
-            .saturating_mul(u128::from(TOKEN_SCALE))
-            / u128::from(MILLIS_PER_MIN);
-        u64::try_from(added).unwrap_or(u64::MAX)
+        elapsed_ms.saturating_mul(u64::from(self.rate_per_min))
     }
 
-    /// Computes whole seconds (`>= 1`) required to accumulate `deficit_milli` millitokens.
-    fn retry_after_secs(self, deficit_milli: u64) -> u64 {
-        if self.rate_per_min == 0 || deficit_milli == 0 {
+    /// Computes whole seconds (`>= 1`) required to accumulate `deficit_scaled` units.
+    fn retry_after_secs(self, deficit_scaled: u64) -> u64 {
+        if self.rate_per_min == 0 || deficit_scaled == 0 {
             return 1;
         }
-        let denom = u128::from(self.rate_per_min).saturating_mul(u128::from(TOKEN_SCALE));
-        let num = u128::from(deficit_milli).saturating_mul(60);
-        let secs = num.div_ceil(denom);
+        let per_sec = u128::from(self.rate_per_min).saturating_mul(u128::from(UNITS_PER_SEC_SCALE));
+        let secs = u128::from(deficit_scaled).div_ceil(per_sec);
         u64::try_from(secs).unwrap_or(60).max(1)
     }
 }
 
 #[derive(Debug, Clone, Copy)]
 struct TokenBucket {
-    tokens_milli: u64,
+    tokens_scaled: u64,
     last_refill_ms: u64,
 }
 
 impl TokenBucket {
     const fn new_full(spec: BucketSpec, now_ms: u64) -> Self {
         Self {
-            tokens_milli: spec.capacity_milli(),
+            tokens_scaled: spec.capacity_scaled(),
             last_refill_ms: now_ms,
         }
+    }
+
+    fn effective_tokens_at(&self, spec: BucketSpec, now_ms: u64) -> u64 {
+        let elapsed = now_ms.saturating_sub(self.last_refill_ms);
+        self.tokens_scaled
+            .saturating_add(spec.refill_scaled(elapsed))
+            .min(spec.capacity_scaled())
     }
 
     fn refill(&mut self, spec: BucketSpec, now_ms: u64) {
@@ -129,43 +139,36 @@ impl TokenBucket {
         if elapsed == 0 {
             return;
         }
-        let added = spec.refill_milli(elapsed);
-        if added > 0 {
-            self.tokens_milli = self
-                .tokens_milli
-                .saturating_add(added)
-                .min(spec.capacity_milli());
-            self.last_refill_ms = now_ms;
-        }
+        self.tokens_scaled = self.effective_tokens_at(spec, now_ms);
+        self.last_refill_ms = now_ms;
     }
 
     fn check_available(&mut self, spec: BucketSpec, now_ms: u64) -> std::result::Result<(), u64> {
         self.refill(spec, now_ms);
-        if self.tokens_milli >= TOKEN_SCALE {
+        if self.tokens_scaled >= TOKEN_SCALE {
             Ok(())
         } else {
-            Err(spec.retry_after_secs(TOKEN_SCALE.saturating_sub(self.tokens_milli)))
+            Err(spec.retry_after_secs(TOKEN_SCALE.saturating_sub(self.tokens_scaled)))
         }
     }
 
     fn try_consume(&mut self, spec: BucketSpec, now_ms: u64) -> std::result::Result<(), u64> {
         self.refill(spec, now_ms);
-        if self.tokens_milli >= TOKEN_SCALE {
-            self.tokens_milli -= TOKEN_SCALE;
+        if self.tokens_scaled >= TOKEN_SCALE {
+            self.tokens_scaled -= TOKEN_SCALE;
             Ok(())
         } else {
-            Err(spec.retry_after_secs(TOKEN_SCALE.saturating_sub(self.tokens_milli)))
+            Err(spec.retry_after_secs(TOKEN_SCALE.saturating_sub(self.tokens_scaled)))
         }
     }
 
     fn consume_saturating(&mut self, spec: BucketSpec, now_ms: u64) {
         self.refill(spec, now_ms);
-        self.tokens_milli = self.tokens_milli.saturating_sub(TOKEN_SCALE);
+        self.tokens_scaled = self.tokens_scaled.saturating_sub(TOKEN_SCALE);
     }
 
     fn is_full_at(&self, spec: BucketSpec, now_ms: u64) -> bool {
-        let elapsed = now_ms.saturating_sub(self.last_refill_ms);
-        self.tokens_milli.saturating_add(spec.refill_milli(elapsed)) >= spec.capacity_milli()
+        self.effective_tokens_at(spec, now_ms) >= spec.capacity_scaled()
     }
 }
 
@@ -179,6 +182,9 @@ struct IpTable {
 impl IpTable {
     fn new(per_ip_spec: BucketSpec, global_multiplier: Option<u32>) -> Self {
         let global_spec = global_multiplier.and_then(|mult| {
+            if mult == 0 {
+                return None;
+            }
             let rate = per_ip_spec.rate_per_min.saturating_mul(mult);
             let burst = per_ip_spec.burst.saturating_mul(mult);
             (rate > 0).then_some(BucketSpec {
@@ -201,14 +207,23 @@ impl IpTable {
         }
         let spec = self.per_ip_spec;
         self.entries.retain(|_, b| !b.is_full_at(spec, now_ms));
-        if self.entries.len() >= MAX_TRACKED_IPS
-            && let Some(oldest_ip) = self
+        if self.entries.len() >= MAX_TRACKED_IPS {
+            // Evict the least-penalized (highest current token level) entry first, breaking ties
+            // by oldest `last_refill_ms`, so actively penalized 0-token attackers are never evicted
+            // by fresh spoofed IPs.
+            if let Some(evict_ip) = self
                 .entries
                 .iter()
-                .min_by_key(|(_, b)| b.last_refill_ms)
+                .max_by_key(|(_, b)| {
+                    (
+                        b.effective_tokens_at(spec, now_ms),
+                        std::cmp::Reverse(b.last_refill_ms),
+                    )
+                })
                 .map(|(k, _)| *k)
-        {
-            self.entries.remove(&oldest_ip);
+            {
+                self.entries.remove(&evict_ip);
+            }
         }
     }
 
@@ -256,17 +271,23 @@ impl IpTable {
     }
 }
 
-struct LimiterTables {
-    identity: IpTable,
-    pair_redeem: IpTable,
-    auth_failure: IpTable,
+/// Canonicalizes an IP address into its rate-limiting key: exact `/32` for IPv4 (and IPv4-mapped
+/// IPv6) and `/64` subnet prefix for IPv6 per RFC 6177 to prevent trivial `/64` address rotation.
+#[inline]
+fn rate_limit_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & (!0_u128 << 64))),
+    }
 }
 
 /// Bounded-memory concurrent rate limiter mounted on [`crate::GatewayServer`].
 pub struct RateLimiter {
     enabled: bool,
     origin: Instant,
-    tables: Mutex<LimiterTables>,
+    identity: Mutex<IpTable>,
+    pair_redeem: Mutex<IpTable>,
+    auth_failure: Mutex<IpTable>,
 }
 
 impl std::fmt::Debug for RateLimiter {
@@ -284,14 +305,20 @@ impl RateLimiter {
         let identity_spec = BucketSpec::from_per_min(config.identity_per_min);
         let pair_spec = BucketSpec::from_per_min(config.pair_redeem_per_min);
         let auth_spec = BucketSpec::from_per_min(config.auth_failures_per_min);
+        let identity_mult = (config.global_multiplier > 0).then_some(config.global_multiplier);
+        let pair_mult = (config.global_multiplier > 0).then_some(
+            config
+                .global_multiplier
+                .saturating_mul(6)
+                .div_ceil(10)
+                .max(1),
+        );
         Self {
             enabled: config.enabled,
             origin: Instant::now(),
-            tables: Mutex::new(LimiterTables {
-                identity: IpTable::new(identity_spec, Some(10)),
-                pair_redeem: IpTable::new(pair_spec, Some(6)),
-                auth_failure: IpTable::new(auth_spec, None),
-            }),
+            identity: Mutex::new(IpTable::new(identity_spec, identity_mult)),
+            pair_redeem: Mutex::new(IpTable::new(pair_spec, pair_mult)),
+            auth_failure: Mutex::new(IpTable::new(auth_spec, None)),
         }
     }
 
@@ -324,15 +351,15 @@ impl RateLimiter {
         if !self.enabled {
             return Ok(());
         }
-        let canonical = ip.to_canonical();
-        let mut tables = self
-            .tables
+        let key = rate_limit_key(ip);
+        let table = match bucket {
+            RateLimitBucket::Identity => &self.identity,
+            RateLimitBucket::PairRedeem => &self.pair_redeem,
+        };
+        table
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match bucket {
-            RateLimitBucket::Identity => tables.identity.check_and_consume(canonical, now_ms),
-            RateLimitBucket::PairRedeem => tables.pair_redeem.check_and_consume(canonical, now_ms),
-        }
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .check_and_consume(key, now_ms)
     }
 
     /// Deterministic clock-injected variant of [`Self::check_auth_allowed`].
@@ -340,12 +367,11 @@ impl RateLimiter {
         if !self.enabled {
             return Ok(());
         }
-        let canonical = ip.to_canonical();
-        let mut tables = self
-            .tables
+        let key = rate_limit_key(ip);
+        self.auth_failure
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        tables.auth_failure.check_available_only(canonical, now_ms)
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .check_available_only(key, now_ms)
     }
 
     /// Deterministic clock-injected variant of [`Self::record_auth_failure`].
@@ -353,12 +379,11 @@ impl RateLimiter {
         if !self.enabled {
             return;
         }
-        let canonical = ip.to_canonical();
-        let mut tables = self
-            .tables
+        let key = rate_limit_key(ip);
+        self.auth_failure
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        tables.auth_failure.record_penalty(canonical, now_ms);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record_penalty(key, now_ms);
     }
 
     fn elapsed_ms(&self) -> u64 {

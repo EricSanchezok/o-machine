@@ -11,7 +11,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use clap::{Args, ValueEnum};
-use host::fs::{normalize_lexical, write_secret_0600_atomic};
+use host::fs::{normalize_lexical, write_secret_0600_create_new};
 use host::theme::{render_kv_table, success_badge};
 use kernel::SystemClock;
 use kernel::identity::RecoveryKey;
@@ -119,8 +119,9 @@ pub struct InitArgs {
     /// Overwrite an existing identity keystore and starter `config.toml` if present.
     #[arg(long)]
     pub force: bool,
-    /// Optional `0600` file path receiving the one-time Recovery Key instead of printing it to stdout.
-    #[arg(long, env = OMACHINE_RECOVERY_KEY_FILE)]
+    /// Optional `0600` file path receiving the one-time Recovery Key instead of printing it to stdout
+    /// (also reads `OMACHINE_RECOVERY_KEY_FILE` without suppressing the interactive wizard).
+    #[arg(long)]
     pub recovery_key_file: Option<PathBuf>,
 }
 
@@ -140,6 +141,26 @@ impl InitArgs {
             || self.log_format.is_some()
             || self.default_model.is_some()
             || self.recovery_key_file.is_some()
+    }
+
+    /// Resolves the effective recovery-key handoff file (`--recovery-key-file` > `OMACHINE_RECOVERY_KEY_FILE`).
+    #[must_use]
+    pub fn resolved_recovery_key_file(&self) -> Option<PathBuf> {
+        self.resolved_recovery_key_file_with(process_var)
+    }
+
+    /// Pure testable variant of [`Self::resolved_recovery_key_file`].
+    #[must_use]
+    pub fn resolved_recovery_key_file_with(
+        &self,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Option<PathBuf> {
+        self.recovery_key_file.clone().or_else(|| {
+            lookup(OMACHINE_RECOVERY_KEY_FILE)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
     }
 }
 
@@ -317,20 +338,34 @@ pub fn execute_init(mut params: InitParams, now_ms: i64) -> Result<InitResult> {
 }
 
 /// Validates a `--recovery-key-file` destination path against `layout`, rejecting empty paths,
-/// existing directories, and any location overlapping `layout.workspace_dir()` (lexically or via
-/// symlinks) so the cloud agent workspace can never read the offline Recovery Key.
+/// existing files/symlinks/directories, and any location overlapping any server layout directory
+/// (`workspace`, `identity`, `data`, `secrets`, `extensions`, `backups`, `logs`) both lexically
+/// and via canonicalized deepest-existing-ancestor symlink resolution.
 pub fn validate_recovery_key_file_path(path: &Path, layout: &ServerLayout) -> Result<PathBuf> {
     if path.as_os_str().is_empty() {
         return Err(ServerError::Validation(
             "--recovery-key-file path must not be empty".to_owned(),
         ));
     }
-    if path.is_dir() {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(ServerError::Validation(format!(
+                "--recovery-key-file '{}' must not be a symbolic link",
+                path.display()
+            )));
+        }
+        if meta.is_dir() {
+            return Err(ServerError::Validation(format!(
+                "--recovery-key-file '{}' must be a file path, not an existing directory",
+                path.display()
+            )));
+        }
         return Err(ServerError::Validation(format!(
-            "--recovery-key-file '{}' must be a file path, not an existing directory",
+            "--recovery-key-file '{}' already exists; choose a fresh path or remove it first",
             path.display()
         )));
     }
+
     let cwd = current_working_dir();
     let resolve_abs = |p: &Path| -> PathBuf {
         if p.is_absolute() {
@@ -342,33 +377,39 @@ pub fn validate_recovery_key_file_path(path: &Path, layout: &ServerLayout) -> Re
         }
     };
     let abs_target = resolve_abs(path);
-    let abs_ws = resolve_abs(layout.workspace_dir());
-    if paths_overlap(&abs_target, &abs_ws) {
-        return Err(ServerError::Validation(format!(
-            "--recovery-key-file '{}' must never reside inside or overlap agent workspace '{}'",
-            path.display(),
-            layout.workspace_dir().display()
-        )));
-    }
-    if let (Ok(canon_ws), Some(parent)) = (std::fs::canonicalize(&abs_ws), abs_target.parent())
-        && let Ok(canon_parent) = std::fs::canonicalize(parent)
-    {
-        let canon_target = abs_target
-            .file_name()
-            .map_or_else(|| canon_parent.clone(), |name| canon_parent.join(name));
-        if paths_overlap(&canon_target, &canon_ws) {
+    let canon_target = canonicalize_via_deepest_ancestor(&abs_target);
+    let forbidden_dirs: [(&str, &Path); 7] = [
+        ("agent workspace", layout.workspace_dir()),
+        ("identity keystore", layout.identity_dir()),
+        ("storage data", layout.storage_dir()),
+        ("secrets vault", layout.secrets_dir()),
+        ("extensions", layout.extensions_dir()),
+        ("backups", layout.backups_dir()),
+        ("logs", layout.logs_dir()),
+    ];
+    for (label, dir) in forbidden_dirs {
+        let abs_dir = resolve_abs(dir);
+        if paths_overlap(&abs_target, &abs_dir) {
             return Err(ServerError::Validation(format!(
-                "--recovery-key-file '{}' resolves inside agent workspace '{}'",
+                "--recovery-key-file '{}' must never reside inside or overlap server {label} directory '{}'",
                 path.display(),
-                layout.workspace_dir().display()
+                dir.display()
+            )));
+        }
+        let canon_dir = canonicalize_via_deepest_ancestor(&abs_dir);
+        if paths_overlap(&canon_target, &canon_dir) {
+            return Err(ServerError::Validation(format!(
+                "--recovery-key-file '{}' resolves inside server {label} directory '{}'",
+                path.display(),
+                dir.display()
             )));
         }
     }
     Ok(abs_target)
 }
 
-/// Validates `path` against `layout` and atomically writes the one-time offline [`RecoveryKey`]
-/// with strict `0600` permissions (zeroizing the staging buffer immediately).
+/// Validates `path` against `layout` and writes the one-time offline [`RecoveryKey`] strictly to a
+/// brand-new `0600` regular file (refusing symlinks and pre-existing files; zeroizing the buffer).
 pub fn write_recovery_key_file_0600(
     path: &Path,
     layout: &ServerLayout,
@@ -376,10 +417,62 @@ pub fn write_recovery_key_file_0600(
 ) -> Result<PathBuf> {
     let validated = validate_recovery_key_file_path(path, layout)?;
     let mut body = format!("{}\n", recovery_key.to_recovery_string());
-    let write_res = write_secret_0600_atomic(&validated, body.as_bytes());
+    let write_res = write_secret_0600_create_new(&validated, body.as_bytes());
     body.zeroize();
     write_res?;
     Ok(validated)
+}
+
+/// Delivers a newly generated one-time offline [`RecoveryKey`] to `rec_path` (if provided) or
+/// stdout; if writing `rec_path` fails *after* keystore creation, prints the key as an emergency
+/// fallback so the operator is never permanently locked out of key rotation.
+pub fn deliver_recovery_key_or_fallback(
+    rec_path: Option<&Path>,
+    layout: &ServerLayout,
+    recovery_key: &RecoveryKey,
+) -> Result<()> {
+    if let Some(path) = rec_path {
+        match write_recovery_key_file_0600(path, layout, recovery_key) {
+            Ok(written) => {
+                print_recovery_key_file_banner(&written);
+                Ok(())
+            }
+            Err(err) => {
+                eprintln!(
+                    "CRITICAL: failed to write --recovery-key-file '{}': {err}\n\
+                     Printing the one-time offline Recovery Key below so it is not lost:",
+                    path.display()
+                );
+                print_recovery_key_banner(recovery_key);
+                Err(err)
+            }
+        }
+    } else {
+        print_recovery_key_banner(recovery_key);
+        Ok(())
+    }
+}
+
+fn canonicalize_via_deepest_ancestor(abs_path: &Path) -> PathBuf {
+    let mut suffix = Vec::new();
+    let mut cur = abs_path;
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(cur) {
+            let mut out = canon;
+            for seg in suffix.into_iter().rev() {
+                out.push(seg);
+            }
+            return out;
+        }
+        let Some(name) = cur.file_name() else {
+            return abs_path.to_path_buf();
+        };
+        suffix.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return abs_path.to_path_buf();
+        };
+        cur = parent;
+    }
 }
 
 fn paths_overlap(a: &Path, b: &Path) -> bool {
@@ -412,11 +505,12 @@ pub(super) async fn run_init(args: InitArgs) -> Result<()> {
         return run_interactive_init(&args, base_config).await;
     }
 
+    let recovery_key_file = args.resolved_recovery_key_file();
     let config_path = args
         .config
         .unwrap_or_else(|| ServerLayout::new(&args.data_dir).default_config_path());
     let pre_layout = ServerLayout::from_config(&args.data_dir, &base_config)?;
-    if let Some(rec_path) = args.recovery_key_file.as_deref() {
+    if let Some(rec_path) = recovery_key_file.as_deref() {
         validate_recovery_key_file_path(rec_path, &pre_layout)?;
     }
 
@@ -457,12 +551,11 @@ pub(super) async fn run_init(args: InitArgs) -> Result<()> {
     ];
     println!("{}", success_badge("Initialized O-Machine server.", color));
     println!("{}", render_kv_table(&rows, color));
-    if let Some(rec_path) = args.recovery_key_file.as_deref() {
-        let written = write_recovery_key_file_0600(rec_path, &result.layout, &result.recovery_key)?;
-        print_recovery_key_file_banner(&written);
-    } else {
-        print_recovery_key_banner(&result.recovery_key);
-    }
+    deliver_recovery_key_or_fallback(
+        recovery_key_file.as_deref(),
+        &result.layout,
+        &result.recovery_key,
+    )?;
     Ok(())
 }
 

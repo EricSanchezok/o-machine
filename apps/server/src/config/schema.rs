@@ -87,6 +87,9 @@ pub struct RateLimitSection {
     /// Per-IP `401 Unauthorized` failures per minute before early `429` shedding (`20` default; `0` disables).
     #[serde(default = "default_auth_failures_per_min")]
     pub auth_failures_per_min: u32,
+    /// Global aggregate bucket multiplier for unauthenticated public endpoints (`10` default; `0` disables global caps).
+    #[serde(default = "default_global_multiplier")]
+    pub global_multiplier: u32,
 }
 
 impl Default for RateLimitSection {
@@ -96,6 +99,7 @@ impl Default for RateLimitSection {
             identity_per_min: default_identity_per_min(),
             pair_redeem_per_min: default_pair_redeem_per_min(),
             auth_failures_per_min: default_auth_failures_per_min(),
+            global_multiplier: default_global_multiplier(),
         }
     }
 }
@@ -133,6 +137,9 @@ pub struct ServerSection {
     /// Maximum raw binary blob upload size in MiB (`50` default).
     #[serde(default = "default_max_blob_mb")]
     pub max_blob_upload_mb: usize,
+    /// Maximum concurrent WebSocket connections across all planes (`512` default; `0` disables).
+    #[serde(default = "default_max_ws_connections")]
+    pub max_ws_connections: usize,
     /// Maximum graceful shutdown drain timeout in seconds (`5` default).
     #[serde(default = "default_shutdown_timeout_secs")]
     pub shutdown_timeout_secs: u64,
@@ -149,6 +156,7 @@ impl Default for ServerSection {
             ping_interval_secs: default_ping_secs(),
             pong_timeout_secs: default_pong_secs(),
             max_blob_upload_mb: default_max_blob_mb(),
+            max_ws_connections: default_max_ws_connections(),
             shutdown_timeout_secs: default_shutdown_timeout_secs(),
         }
     }
@@ -548,4 +556,12 @@ const fn default_pair_redeem_per_min() -> u32 {
 
 const fn default_auth_failures_per_min() -> u32 {
     gateway::DEFAULT_AUTH_FAILURES_PER_MIN
+}
+
+const fn default_global_multiplier() -> u32 {
+    gateway::DEFAULT_GLOBAL_MULTIPLIER
+}
+
+const fn default_max_ws_connections() -> usize {
+    gateway::DEFAULT_MAX_WS_CONNECTIONS
 }

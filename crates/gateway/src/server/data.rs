@@ -71,6 +71,11 @@ pub(super) async fn handle_ws_upgrade(
         .to_owned();
     let source = Source::new(policy.source_id, kind);
 
+    let ws_permit = match state.try_acquire_ws_permit() {
+        Ok(permit) => permit,
+        Err(err) => return error_response(&err),
+    };
+
     let (session, server_rx) = match state.kernel.gateway().connect_data(&auth.token, source) {
         Ok(pair) => pair,
         Err(err) => return error_response(&map_kernel_error(&err)),
@@ -83,7 +88,10 @@ pub(super) async fn handle_ws_upgrade(
     }
 
     let codec = auth.codec;
-    upgrade.on_upgrade(move |socket| run_data_socket(state, session, server_rx, codec, socket))
+    upgrade.on_upgrade(move |socket| async move {
+        let _ws_permit = ws_permit;
+        run_data_socket(state, session, server_rx, codec, socket).await;
+    })
 }
 
 async fn run_data_socket(

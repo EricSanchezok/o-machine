@@ -496,19 +496,27 @@ auth_failures_per_min = 15
             identity_per_min: 45,
             pair_redeem_per_min: 12,
             auth_failures_per_min: 15,
+            ..RateLimitSection::default()
         }
     );
 
-    // Env override for `OMACHINE_TRUSTED_PROXIES`.
+    // Env overrides for `OMACHINE_TRUSTED_PROXIES` and `OMACHINE_RATE_LIMIT_*`.
     let resolved = DaemonConfig::resolve_with_env(
         DaemonConfig::default(),
-        |k| (k == OMACHINE_TRUSTED_PROXIES).then(|| "127.0.0.1, 172.16.0.0/12".to_owned()),
+        |k| match k {
+            OMACHINE_TRUSTED_PROXIES => Some("127.0.0.1, 172.16.0.0/12".to_owned()),
+            o_machine_server::env::OMACHINE_RATE_LIMIT_ENABLED => Some("false".to_owned()),
+            o_machine_server::env::OMACHINE_RATE_LIMIT_IDENTITY_PER_MIN => Some("99".to_owned()),
+            _ => None,
+        },
         &CliConfigOverrides::default(),
     )?;
     assert_eq!(
         resolved.server.trusted_proxies,
         vec!["127.0.0.1".to_owned(), "172.16.0.0/12".to_owned()]
     );
+    assert!(!resolved.server.rate_limit.enabled);
+    assert_eq!(resolved.server.rate_limit.identity_per_min, 99);
 
     // Invalid CIDR fails fast.
     let mut bad_proxy = DaemonConfig::default();
@@ -517,31 +525,6 @@ auth_failures_per_min = 15
         bad_proxy.validate(),
         Err(ServerError::Validation(_))
     ));
-
-    // Preflight warns on non-loopback plaintext advertised endpoint OR non-loopback bind without https://.
-    let mut plaintext_ep = DaemonConfig::default();
-    plaintext_ep.server.advertised_endpoints = vec!["http://203.0.113.5:8080".to_owned()];
-    let report = run_preflight_with_env(&plaintext_ep, |_| None)?;
-    assert!(
-        report
-            .warnings
-            .iter()
-            .any(|w| w.contains("non-loopback plaintext endpoint")),
-        "expected plaintext endpoint warning: {:?}",
-        report.warnings
-    );
-
-    let mut public_bind = DaemonConfig::default();
-    public_bind.server.bind = "0.0.0.0:8080".to_owned();
-    let bind_report = run_preflight_with_env(&public_bind, |_| None)?;
-    assert!(
-        bind_report
-            .warnings
-            .iter()
-            .any(|w| w.contains("non-loopback address without server.advertised_endpoints")),
-        "expected non-loopback bind warning: {:?}",
-        bind_report.warnings
-    );
 
     // Properly fronted HTTPS endpoint produces zero plaintext HTTP warnings.
     let secure_report = run_preflight_with_env(&cfg, |_| None)?;
@@ -552,6 +535,59 @@ auth_failures_per_min = 15
             .any(|w| w.contains("plaintext") || w.contains("non-loopback")),
         "unexpected network warning for HTTPS config: {:?}",
         secure_report.warnings
+    );
+    Ok(())
+}
+
+#[test]
+fn preflight_warns_on_plaintext_wildcard_proxy_and_disabled_public_rate_limits() -> TestResult {
+    let mut plaintext_ep = DaemonConfig::default();
+    plaintext_ep.server.advertised_endpoints = vec!["http://203.0.113.5:8080".to_owned()];
+    let report = run_preflight_with_env(&plaintext_ep, |_| None)?;
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("non-loopback plaintext endpoint"))
+    );
+
+    let mut public_bind = DaemonConfig::default();
+    public_bind.server.bind = "0.0.0.0:8080".to_owned();
+    let bind_report = run_preflight_with_env(&public_bind, |_| None)?;
+    assert!(
+        bind_report
+            .warnings
+            .iter()
+            .any(|w| w.contains("non-loopback address without server.advertised_endpoints"))
+    );
+
+    let mut dangerous = DaemonConfig::default();
+    dangerous.server.bind = "0.0.0.0:8080".to_owned();
+    dangerous.server.advertised_endpoints = vec!["https://om.example.com".to_owned()];
+    dangerous.server.trusted_proxies = vec!["0.0.0.0/0".to_owned()];
+    dangerous.server.rate_limit.enabled = false;
+    let danger_report = run_preflight_with_env(&dangerous, |_| None)?;
+    assert!(
+        danger_report
+            .warnings
+            .iter()
+            .any(|w| w.contains("wildcard CIDR"))
+    );
+    assert!(
+        danger_report
+            .warnings
+            .iter()
+            .any(|w| w.contains("server.rate_limit is partially or fully disabled"))
+    );
+
+    let mut https_no_proxy = DaemonConfig::default();
+    https_no_proxy.server.advertised_endpoints = vec!["https://om.example.com".to_owned()];
+    let proxy_warn_report = run_preflight_with_env(&https_no_proxy, |_| None)?;
+    assert!(
+        proxy_warn_report
+            .warnings
+            .iter()
+            .any(|w| w.contains("without server.trusted_proxies"))
     );
     Ok(())
 }

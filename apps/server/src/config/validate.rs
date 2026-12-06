@@ -275,6 +275,7 @@ impl DaemonConfig {
             ping_interval: Duration::from_secs(self.server.ping_interval_secs),
             pong_timeout: Duration::from_secs(self.server.pong_timeout_secs),
             max_blob_upload_bytes: self.server.max_blob_upload_mb.saturating_mul(1024 * 1024),
+            max_ws_connections: self.server.max_ws_connections,
             cors_allowed_origins: self.server.cors_allowed_origins.clone(),
             trusted_proxies,
             rate_limit: RateLimitConfig {
@@ -282,6 +283,7 @@ impl DaemonConfig {
                 identity_per_min: self.server.rate_limit.identity_per_min,
                 pair_redeem_per_min: self.server.rate_limit.pair_redeem_per_min,
                 auth_failures_per_min: self.server.rate_limit.auth_failures_per_min,
+                global_multiplier: self.server.rate_limit.global_multiplier,
             },
             ..ServerConfig::default()
         }

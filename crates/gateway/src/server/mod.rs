@@ -17,18 +17,23 @@ mod rate_limit;
 mod ws;
 
 pub use rate_limit::{
-    DEFAULT_AUTH_FAILURES_PER_MIN, DEFAULT_IDENTITY_PER_MIN, DEFAULT_PAIR_REDEEM_PER_MIN,
-    RateLimitBucket, RateLimitConfig, RateLimiter,
+    DEFAULT_AUTH_FAILURES_PER_MIN, DEFAULT_GLOBAL_MULTIPLIER, DEFAULT_IDENTITY_PER_MIN,
+    DEFAULT_PAIR_REDEEM_PER_MIN, RateLimitBucket, RateLimitConfig, RateLimiter,
 };
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use axum::Router;
 use axum::extract::connect_info::{ConnectInfo, Connected};
 use axum::extract::{DefaultBodyLimit, FromRequestParts, Request, State};
+use axum::http::header::{
+    ACCEPT_RANGES, AUTHORIZATION, CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_NONE_MATCH, RANGE,
+    RETRY_AFTER,
+};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method};
 use axum::middleware::{self, Next};
@@ -36,13 +41,14 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use kernel::{CancelToken, Kernel};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tower_http::cors::{Any, CorsLayer};
 
-use crate::error::Result;
+use crate::error::{GatewayError, Result};
 use crate::protocol::{
-    HEADER_MACHINE_ID, HEADER_PROFILE_VERSION, IpNet, PATH_BLOBS, PATH_CONTROL, PATH_DATA,
-    PATH_EXTENSION, PATH_HEALTHZ, PATH_IDENTITY, PATH_OBSERVE, PATH_PAIR_REDEEM,
-    resolve_client_ip_from_xff,
+    HEADER_BLOB_NAME, HEADER_BLOB_PINNED, HEADER_MACHINE_ID, HEADER_PROFILE_VERSION, IpNet,
+    PATH_BLOBS, PATH_CONTROL, PATH_DATA, PATH_EXTENSION, PATH_HEALTHZ, PATH_IDENTITY, PATH_LIVEZ,
+    PATH_OBSERVE, PATH_PAIR_REDEEM, PATH_READYZ, resolve_client_ip_from_xff_bytes,
 };
 
 /// Default WebSocket Ping heartbeat interval (`20s`).
@@ -59,6 +65,8 @@ pub const DEFAULT_MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_MAX_CONTROL_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// Default maximum raw binary blob upload size (`50 MiB`).
 pub const DEFAULT_MAX_BLOB_UPLOAD_BYTES: usize = 50 * 1024 * 1024;
+/// Default maximum concurrent WebSocket sessions across Data, Observe, and Extension planes (`512`).
+pub const DEFAULT_MAX_WS_CONNECTIONS: usize = 512;
 
 /// Operational limits, timeouts, and CORS policy for [`GatewayServer`].
 #[derive(Debug, Clone)]
@@ -77,6 +85,8 @@ pub struct ServerConfig {
     pub max_control_body_bytes: usize,
     /// Maximum raw binary blob upload body size in bytes.
     pub max_blob_upload_bytes: usize,
+    /// Maximum concurrent WebSocket connections across all planes (`512` default; `0` disables).
+    pub max_ws_connections: usize,
     /// Optional explicit CORS allowed origins (`None` disables permissive wildcard CORS; `Some(vec!["*"])` allows all).
     pub cors_allowed_origins: Option<Vec<String>>,
     /// Trusted reverse-proxy IP/CIDR blocks allowed to supply `X-Forwarded-For` client IPs.
@@ -95,6 +105,7 @@ impl Default for ServerConfig {
             max_ws_frame_bytes: DEFAULT_MAX_WS_FRAME_BYTES,
             max_control_body_bytes: DEFAULT_MAX_CONTROL_BODY_BYTES,
             max_blob_upload_bytes: DEFAULT_MAX_BLOB_UPLOAD_BYTES,
+            max_ws_connections: DEFAULT_MAX_WS_CONNECTIONS,
             cors_allowed_origins: None,
             trusted_proxies: Vec::new(),
             rate_limit: RateLimitConfig::default(),
@@ -102,14 +113,16 @@ impl Default for ServerConfig {
     }
 }
 
+static WARNED_MISSING_PEER_IP: AtomicBool = AtomicBool::new(false);
+
 /// Local `ConnectInfo` newtype carrying the accepted TCP peer [`SocketAddr`].
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PeerSocketAddr(pub(super) SocketAddr);
 
-/// Infallible Axum extractor yielding the TCP peer IP (falling back to `127.0.0.1` in `oneshot`
-/// router tests without a bound socket).
+/// Infallible Axum extractor yielding the TCP peer IP (`None` in `oneshot` router tests without a
+/// bound socket, causing proxy trust to fail closed rather than spoofing `127.0.0.1`).
 #[derive(Debug, Clone, Copy)]
-pub(super) struct MaybePeerIp(pub(super) IpAddr);
+pub(super) struct MaybePeerIp(pub(super) Option<IpAddr>);
 
 impl<S: Send + Sync> FromRequestParts<S> for MaybePeerIp {
     type Rejection = std::convert::Infallible;
@@ -121,7 +134,7 @@ impl<S: Send + Sync> FromRequestParts<S> for MaybePeerIp {
         let ip = parts
             .extensions
             .get::<ConnectInfo<PeerSocketAddr>>()
-            .map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |ci| ci.0.0.ip());
+            .map(|ci| ci.0.0.ip());
         std::future::ready(Ok(Self(ip)))
     }
 }
@@ -131,17 +144,42 @@ pub(super) struct ServerState {
     pub(super) kernel: Arc<Kernel>,
     pub(super) config: Arc<ServerConfig>,
     pub(super) limiter: Arc<RateLimiter>,
+    pub(super) ws_permits: Option<Arc<Semaphore>>,
     pub(super) shutdown: CancelToken,
 }
 
 impl ServerState {
-    pub(super) fn resolve_client_ip(&self, peer_ip: IpAddr, headers: &HeaderMap) -> IpAddr {
-        let xff_values: Vec<&str> = headers
+    pub(super) fn resolve_client_ip(&self, peer_ip: Option<IpAddr>, headers: &HeaderMap) -> IpAddr {
+        let Some(peer_ip) = peer_ip else {
+            if !WARNED_MISSING_PEER_IP.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    "gateway request missing TCP ConnectInfo peer IP; ignoring X-Forwarded-For headers (fail-closed)"
+                );
+            }
+            return IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        };
+        let xff_bytes: Vec<&[u8]> = headers
             .get_all("x-forwarded-for")
             .iter()
-            .filter_map(|v| v.to_str().ok())
+            .map(HeaderValue::as_bytes)
             .collect();
-        resolve_client_ip_from_xff(peer_ip, &xff_values, &self.config.trusted_proxies)
+        resolve_client_ip_from_xff_bytes(peer_ip, &xff_bytes, &self.config.trusted_proxies)
+    }
+
+    pub(super) fn try_acquire_ws_permit(&self) -> Result<Option<OwnedSemaphorePermit>> {
+        let Some(sem) = &self.ws_permits else {
+            return Ok(None);
+        };
+        Arc::clone(sem)
+            .try_acquire_owned()
+            .map(Some)
+            .map_err(|_| GatewayError::RateLimited {
+                retry_after_secs: Some(5),
+                message: format!(
+                    "maximum concurrent WebSocket connections ({}) reached",
+                    self.config.max_ws_connections
+                ),
+            })
     }
 
     pub(super) fn check_rate_limit(
@@ -190,11 +228,14 @@ impl GatewayServer {
     /// Constructs a [`GatewayServer`] wired to an external [`CancelToken`] for coordinated shutdown.
     pub fn with_shutdown(kernel: Arc<Kernel>, config: ServerConfig, shutdown: CancelToken) -> Self {
         let limiter = Arc::new(RateLimiter::new(&config.rate_limit));
+        let ws_permits = (config.max_ws_connections > 0)
+            .then(|| Arc::new(Semaphore::new(config.max_ws_connections)));
         Self {
             state: ServerState {
                 kernel,
                 config: Arc::new(config),
                 limiter,
+                ws_permits,
                 shutdown,
             },
         }
@@ -224,6 +265,8 @@ impl GatewayServer {
         let pair_limit = identity::MAX_PAIR_REDEEM_BODY_BYTES.saturating_add(1024);
         let mut router = Router::new()
             .route(PATH_HEALTHZ, get(control::handle_healthz))
+            .route(PATH_LIVEZ, get(control::handle_livez))
+            .route(PATH_READYZ, get(control::handle_readyz))
             .route(PATH_IDENTITY, get(identity::handle_identity))
             .route(
                 PATH_PAIR_REDEEM,
@@ -316,18 +359,15 @@ async fn attach_machine_id_header(
     next: Next,
 ) -> Response {
     let mut resp = next.run(req).await;
-    let gw = state.kernel.gateway();
-    if let Some(mid) = gw.machine_id()
-        && let Ok(val) = HeaderValue::from_str(mid.as_str())
-    {
-        resp.headers_mut()
-            .insert(HeaderName::from_static(HEADER_MACHINE_ID), val);
-    }
-    if let Some(version) = gw.identity_profile_version()
-        && let Ok(val) = HeaderValue::from_str(&version.to_string())
-    {
-        resp.headers_mut()
-            .insert(HeaderName::from_static(HEADER_PROFILE_VERSION), val);
+    if let Some((mid, version)) = state.kernel.gateway().machine_id_and_profile_version() {
+        if let Ok(val) = HeaderValue::from_str(mid.as_str()) {
+            resp.headers_mut()
+                .insert(HeaderName::from_static(HEADER_MACHINE_ID), val);
+        }
+        if let Ok(val) = HeaderValue::from_str(&version.to_string()) {
+            resp.headers_mut()
+                .insert(HeaderName::from_static(HEADER_PROFILE_VERSION), val);
+        }
     }
     resp
 }
@@ -337,12 +377,26 @@ fn build_cors_layer(origins: Option<&[String]>) -> Option<CorsLayer> {
     if list.is_empty() {
         return None;
     }
+    // Explicit allow-headers (WHATWG Fetch excludes `Authorization` from wildcard `*`) and
+    // explicit expose-headers so browser/WebView clients can read identity, rate-limit, and blob metadata.
     let base = CorsLayer::new()
         .allow_methods([Method::GET, Method::HEAD, Method::POST, Method::OPTIONS])
-        .allow_headers(Any)
+        .allow_headers([
+            AUTHORIZATION,
+            CONTENT_TYPE,
+            RANGE,
+            IF_NONE_MATCH,
+            HeaderName::from_static(HEADER_BLOB_NAME),
+        ])
         .expose_headers([
             HeaderName::from_static(HEADER_MACHINE_ID),
             HeaderName::from_static(HEADER_PROFILE_VERSION),
+            RETRY_AFTER,
+            ETAG,
+            CONTENT_RANGE,
+            ACCEPT_RANGES,
+            HeaderName::from_static(HEADER_BLOB_NAME),
+            HeaderName::from_static(HEADER_BLOB_PINNED),
         ]);
     if list.iter().any(|o| o.trim() == "*") {
         return Some(base.allow_origin(Any));

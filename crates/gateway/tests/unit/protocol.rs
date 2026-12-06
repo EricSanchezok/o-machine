@@ -138,10 +138,19 @@ fn url_normalization_and_header_filename_sanitization() -> TestResult {
     assert!(normalize_endpoint_url("ftp://example.com").is_err());
 
     assert!(is_loopback_endpoint("http://127.0.0.1:8080"));
-    assert!(is_loopback_endpoint("http://localhost:3000/api"));
+    assert!(is_loopback_endpoint("HTTP://LOCALHOST:3000/api"));
+    assert!(is_loopback_endpoint("http://localhost.:3000/api"));
     assert!(is_loopback_endpoint("ws://[::1]:9000"));
+    assert!(is_loopback_endpoint("http://[0:0:0:0:0:0:0:1]:8080"));
+    assert!(is_loopback_endpoint("http://[::ffff:127.0.0.1]:8080"));
+    assert!(!is_loopback_endpoint("http://127.0.0.1.evil.com"));
+    assert!(!is_loopback_endpoint("http://127.0.0.1.evil.com:8080/v1"));
+    assert!(!is_loopback_endpoint("http://[::1]evil.com"));
+    assert!(!is_loopback_endpoint("http://127.0.0.1@evil.com"));
     assert!(!is_loopback_endpoint("https://gateway.example.com"));
     assert!(!is_loopback_endpoint("https://10.0.0.5:8080"));
+    assert!(is_secure_or_loopback_endpoint("HTTPS://om.example.com"));
+    assert!(!is_secure_or_loopback_endpoint("http://127.0.0.1.evil.com"));
 
     assert_eq!(
         sanitize_header_filename("report\r\nX-Injected: 1.pdf").as_deref(),
@@ -191,6 +200,7 @@ fn ip_net_parsing_and_xff_resolution_prevent_spoofing() -> TestResult {
 
     assert!(parse_ip_net("").is_err());
     assert!(parse_ip_net("10.0.0.0/33").is_err());
+    assert!(parse_ip_net("::ffff:10.0.0.0/24").is_err());
     assert!(parse_ip_net("fc00::/129").is_err());
     assert!(parse_ip_net("not-an-ip/24").is_err());
 
@@ -227,6 +237,23 @@ fn ip_net_parsing_and_xff_resolution_prevent_spoofing() -> TestResult {
         resolve_client_ip_from_xff(peer_proxy, &["not-an-ip, 10.0.0.9"], &trusted),
         "10.0.0.9".parse::<IpAddr>()?
     );
+    // Byte-level XFF parsing resists non-UTF-8 obs-text injection on the left AND supports ip:port hops.
+    assert_eq!(
+        gateway::resolve_client_ip_from_xff_bytes(
+            peer_proxy,
+            &[b"\xff\xfe, 203.0.113.42:54321, 10.0.0.5"],
+            &trusted
+        ),
+        "203.0.113.42".parse::<IpAddr>()?
+    );
+    assert_eq!(
+        gateway::resolve_client_ip_from_xff_bytes(
+            peer_proxy,
+            &[b"[2001:db8::5]:443, 127.0.0.1:8080"],
+            &trusted
+        ),
+        "2001:db8::5".parse::<IpAddr>()?
+    );
     Ok(())
 }
 
@@ -240,6 +267,7 @@ fn rate_limiter_enforces_token_bucket_refill_auth_shedding_and_bounded_memory() 
         identity_per_min: 3,
         pair_redeem_per_min: 2,
         auth_failures_per_min: 2,
+        ..RateLimitConfig::default()
     };
     let limiter = RateLimiter::new(&cfg);
     let ip_a: IpAddr = "198.51.100.1".parse()?;
@@ -297,7 +325,7 @@ fn rate_limiter_enforces_token_bucket_refill_auth_shedding_and_bounded_memory() 
     }
 
     // Bounded memory eviction: inserting > 4096 distinct active IPs triggers both stale pruning
-    // and oldest-entry hard eviction without unbounded growth or panics.
+    // and least-penalized eviction without unbounded growth or panics.
     let bounded = RateLimiter::new(&RateLimitConfig::default());
     for idx in 0_u32..4_200 {
         let oct2 = u8::try_from((idx >> 8) & 0xFF).unwrap_or(0);
@@ -310,5 +338,61 @@ fn rate_limiter_enforces_token_bucket_refill_auth_shedding_and_bounded_memory() 
                 .is_ok()
         );
     }
+    Ok(())
+}
+
+#[cfg(feature = "server")]
+#[test]
+fn rate_limiter_keys_ipv6_by_64_and_refills_without_drift() -> TestResult {
+    use gateway::{RateLimitBucket, RateLimitConfig, RateLimiter};
+
+    let limiter = RateLimiter::new(&RateLimitConfig {
+        enabled: true,
+        identity_per_min: 3,
+        pair_redeem_per_min: 2,
+        auth_failures_per_min: 2,
+        ..RateLimitConfig::default()
+    });
+    let v6_a: IpAddr = "2001:db8:abcd:1234::1".parse()?;
+    let v6_b: IpAddr = "2001:db8:abcd:1234::dead:beef".parse()?;
+    let v6_other_64: IpAddr = "2001:db8:abcd:5678::1".parse()?;
+    for _ in 0..2 {
+        assert!(
+            limiter
+                .check_and_consume_at(RateLimitBucket::PairRedeem, v6_a, 0)
+                .is_ok()
+        );
+    }
+    assert!(
+        limiter
+            .check_and_consume_at(RateLimitBucket::PairRedeem, v6_b, 0)
+            .is_err(),
+        "sibling IPv6 address in same /64 must share rate-limit budget"
+    );
+    assert!(
+        limiter
+            .check_and_consume_at(RateLimitBucket::PairRedeem, v6_other_64, 0)
+            .is_ok()
+    );
+
+    // Exact refill without integer truncation drift: 20_000 ms at 3/min = 1 full token (60_000 units).
+    let drift_ip: IpAddr = "198.51.100.77".parse()?;
+    for _ in 0..3 {
+        assert!(
+            limiter
+                .check_and_consume_at(RateLimitBucket::Identity, drift_ip, 0)
+                .is_ok()
+        );
+    }
+    assert!(
+        limiter
+            .check_and_consume_at(RateLimitBucket::Identity, drift_ip, 19_999)
+            .is_err()
+    );
+    assert!(
+        limiter
+            .check_and_consume_at(RateLimitBucket::Identity, drift_ip, 20_000)
+            .is_ok()
+    );
     Ok(())
 }

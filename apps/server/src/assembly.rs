@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use gateway::is_secure_or_loopback_endpoint;
+use gateway::{IpNet, is_secure_or_loopback_endpoint, parse_ip_net};
 use kernel::Clock;
 use oracle::{ModelCatalog, OracleConfig, OracleRouter, ProviderConfig, RouteConfig};
 use proto::oracle::ProviderOrigin;
@@ -278,10 +278,44 @@ fn volatile_storage_warning(backend: &str) -> String {
 }
 
 fn append_network_security_warnings(config: &DaemonConfig, warnings: &mut Vec<String>) {
+    let bind_non_loopback = config
+        .server
+        .bind
+        .parse::<SocketAddr>()
+        .is_ok_and(|addr| !addr.ip().is_loopback());
+
+    for raw_cidr in &config.server.trusted_proxies {
+        if let Ok(net) = parse_ip_net(raw_cidr) {
+            let is_wildcard = matches!(
+                net,
+                IpNet::V4 { prefix: 0, .. } | IpNet::V6 { prefix: 0, .. }
+            );
+            if is_wildcard {
+                warnings.push(format!(
+                    "server.trusted_proxies contains wildcard CIDR '{raw_cidr}'; any remote client can spoof \
+                     X-Forwarded-For and bypass per-IP rate limiting — restrict trusted_proxies to your \
+                     reverse proxy IP/subnet"
+                ));
+            }
+        }
+    }
+
+    let rl = &config.server.rate_limit;
+    if bind_non_loopback
+        && (!rl.enabled
+            || rl.identity_per_min == 0
+            || rl.pair_redeem_per_min == 0
+            || rl.auth_failures_per_min == 0)
+    {
+        warnings.push(format!(
+            "server.bind '{}' listens on a non-loopback interface while server.rate_limit is partially or \
+             fully disabled; keep rate limiting enabled when exposed beyond loopback",
+            config.server.bind
+        ));
+    }
+
     if config.server.advertised_endpoints.is_empty() {
-        if let Ok(addr) = config.server.bind.parse::<SocketAddr>()
-            && !addr.ip().is_loopback()
-        {
+        if bind_non_loopback {
             warnings.push(format!(
                 "server.bind '{}' listens on a non-loopback address without server.advertised_endpoints \
                  configured to an https:// URL; place oms behind a TLS reverse proxy (Caddy/Nginx/ALB), \
@@ -293,7 +327,12 @@ fn append_network_security_warnings(config: &DaemonConfig, warnings: &mut Vec<St
         return;
     }
 
+    let mut has_https_endpoint = false;
     for ep in &config.server.advertised_endpoints {
+        let lower = ep.trim().to_ascii_lowercase();
+        if lower.starts_with("https://") || lower.starts_with("wss://") {
+            has_https_endpoint = true;
+        }
         if !is_secure_or_loopback_endpoint(ep) {
             warnings.push(format!(
                 "server.advertised_endpoints contains non-loopback plaintext endpoint '{ep}'; \
@@ -302,5 +341,14 @@ fn append_network_security_warnings(config: &DaemonConfig, warnings: &mut Vec<St
                  reverse proxy and advertise https:// instead"
             ));
         }
+    }
+
+    if has_https_endpoint && config.server.trusted_proxies.is_empty() {
+        warnings.push(
+            "server.advertised_endpoints includes https:// without server.trusted_proxies configured; \
+             if oms runs behind a TLS reverse proxy (Caddy/Nginx/ALB), set server.trusted_proxies \
+             (e.g. [\"127.0.0.1/32\"]) so per-IP rate limiting keys on client IPs instead of the proxy IP"
+                .to_owned(),
+        );
     }
 }

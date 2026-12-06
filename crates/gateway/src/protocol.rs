@@ -6,7 +6,7 @@
 //! RFC 9110 `Range` byte-range parsing used identically by server and client.
 
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 pub use proto::wire::EXTENSION_PROTOCOL_VERSION;
 
@@ -23,8 +23,12 @@ pub const PATH_BLOBS: &str = "/v1/blobs";
 pub const PATH_OBSERVE: &str = "/v1/observe";
 /// Extension Plane unified WebSocket endpoint for local extensions and remote device nodes.
 pub const PATH_EXTENSION: &str = "/v1/extension";
-/// Unauthenticated health & lock-free metrics probe endpoint (`GET`).
+/// Unauthenticated health & drain-aware probe endpoint (`GET`).
 pub const PATH_HEALTHZ: &str = "/healthz";
+/// Unauthenticated process liveness probe endpoint (`GET`, always `200 OK` while serving).
+pub const PATH_LIVEZ: &str = "/livez";
+/// Unauthenticated readiness probe endpoint (`GET`, `200 OK` iff initialized and not draining, else `503`).
+pub const PATH_READYZ: &str = "/readyz";
 /// Unauthenticated cryptographic identity & live challenge endpoint (`GET`).
 pub const PATH_IDENTITY: &str = "/v1/identity";
 /// Single-use pairing ticket redemption endpoint (`POST`).
@@ -239,53 +243,127 @@ pub fn sanitize_header_filename(raw: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
+/// Parses an endpoint URL's scheme (`http`/`https`/`ws`/`wss`, case-insensitive) and validates its
+/// RFC 3986 authority (`[userinfo@]host[:port]`) without external URL crates.
+fn parse_endpoint_parts(raw: &str) -> Option<(&'static str, &str, &str)> {
+    let trimmed = raw.trim();
+    let (raw_scheme, after_scheme) = trimmed.split_once("://")?;
+    let canonical_scheme = if raw_scheme.eq_ignore_ascii_case("http")
+        || raw_scheme.eq_ignore_ascii_case("ws")
+    {
+        "http"
+    } else if raw_scheme.eq_ignore_ascii_case("https") || raw_scheme.eq_ignore_ascii_case("wss") {
+        "https"
+    } else {
+        return None;
+    };
+
+    let auth_end = after_scheme
+        .find(['/', '?', '#', '\\'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..auth_end];
+    let rest = &after_scheme[auth_end..];
+    if authority.is_empty()
+        || rest.starts_with('\\')
+        || authority
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return None;
+    }
+
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if !is_valid_host_port(host_port) {
+        return None;
+    }
+    Some((canonical_scheme, authority, rest))
+}
+
+fn is_valid_host_port(host_port: &str) -> bool {
+    if host_port.is_empty() {
+        return false;
+    }
+    if let Some(bracketed) = host_port.strip_prefix('[') {
+        let Some((addr, after_bracket)) = bracketed.split_once(']') else {
+            return false;
+        };
+        if addr.parse::<Ipv6Addr>().is_err() {
+            return false;
+        }
+        return after_bracket.is_empty()
+            || after_bracket
+                .strip_prefix(':')
+                .is_some_and(|port| !port.is_empty() && port.parse::<u16>().is_ok());
+    }
+    match host_port.split_once(':') {
+        Some((host, port)) => {
+            !host.is_empty()
+                && !port.is_empty()
+                && !port.contains(':')
+                && port.parse::<u16>().is_ok()
+        }
+        None => true,
+    }
+}
+
 /// Normalizes an HTTP/HTTPS/WS/WSS base URL into an HTTP(S) base URL without trailing slash.
 pub fn normalize_endpoint_url(raw: &str) -> Result<String> {
     let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        return Ok(trimmed.to_owned());
-    }
-    if let Some(rest) = trimmed.strip_prefix("ws://") {
-        return Ok(format!("http://{rest}"));
-    }
-    if let Some(rest) = trimmed.strip_prefix("wss://") {
-        return Ok(format!("https://{rest}"));
-    }
-    Err(GatewayError::InvalidArgument(format!(
-        "base_url must begin with http://, https://, ws://, or wss:// (got '{raw}')"
-    )))
+    let Some((scheme, authority, rest)) = parse_endpoint_parts(trimmed) else {
+        return Err(GatewayError::InvalidArgument(format!(
+            "base_url must be a valid http://, https://, ws://, or wss:// URL with host (got '{raw}')"
+        )));
+    };
+    Ok(format!("{scheme}://{authority}{rest}"))
 }
 
-/// Returns `true` when `http_base_url` targets the local loopback interface (`localhost`,
-/// `127.0.0.0/8`, or `[::1]`), allowing clients to bypass OS HTTP/SOCKS proxies cleanly.
+/// Returns `true` when `http_base_url` strictly targets the local loopback interface (`localhost`,
+/// `127.0.0.0/8`, `[::1]`, or IPv4-mapped `[::ffff:127.0.0.0/8]`), allowing clients to bypass OS
+/// HTTP/SOCKS proxies and permit local plaintext HTTP cleanly without matching spoofed hostnames
+/// such as `127.0.0.1.evil.com` or `[::1]evil.com`.
 pub fn is_loopback_endpoint(http_base_url: &str) -> bool {
-    let rest = http_base_url
-        .strip_prefix("http://")
-        .or_else(|| http_base_url.strip_prefix("https://"))
-        .or_else(|| http_base_url.strip_prefix("ws://"))
-        .or_else(|| http_base_url.strip_prefix("wss://"))
-        .unwrap_or(http_base_url);
-    let authority = rest.split('/').next().unwrap_or("");
+    let Some((_, authority, _)) = parse_endpoint_parts(http_base_url) else {
+        return false;
+    };
     let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
     if let Some(bracketed) = host_port.strip_prefix('[') {
-        return bracketed.starts_with("::1]");
+        let Some((addr, after_bracket)) = bracketed.split_once(']') else {
+            return false;
+        };
+        let port_ok = after_bracket.is_empty()
+            || after_bracket
+                .strip_prefix(':')
+                .is_some_and(|port| !port.is_empty() && port.parse::<u16>().is_ok());
+        if !port_ok {
+            return false;
+        }
+        return addr
+            .parse::<Ipv6Addr>()
+            .is_ok_and(|v6| IpAddr::V6(v6).to_canonical().is_loopback());
     }
-    let host = host_port.split(':').next().unwrap_or("");
-    host.eq_ignore_ascii_case("localhost") || host.starts_with("127.")
+    let host = match host_port.split_once(':') {
+        Some((h, port)) => {
+            if port.is_empty() || port.contains(':') || port.parse::<u16>().is_err() {
+                return false;
+            }
+            h
+        }
+        None => host_port,
+    };
+    if host.eq_ignore_ascii_case("localhost") || host.eq_ignore_ascii_case("localhost.") {
+        return true;
+    }
+    host.parse::<Ipv4Addr>().is_ok_and(|v4| v4.is_loopback())
 }
 
 /// Returns `true` when `url` uses encrypted `https://`/`wss://` transport OR targets a local
 /// loopback interface (`localhost`, `127.0.0.0/8`, `[::1]`).
 #[must_use]
 pub fn is_secure_or_loopback_endpoint(url: &str) -> bool {
-    let trimmed = url.trim();
-    if trimmed.starts_with("https://") || trimmed.starts_with("wss://") {
-        return true;
-    }
-    if trimmed.starts_with("http://") || trimmed.starts_with("ws://") {
-        return is_loopback_endpoint(trimmed);
-    }
-    false
+    let Some((scheme, _, _)) = parse_endpoint_parts(url) else {
+        return false;
+    };
+    scheme == "https" || is_loopback_endpoint(url)
 }
 
 /// Zero-dependency IPv4/IPv6 CIDR network block used for `server.trusted_proxies` matching.
@@ -377,9 +455,15 @@ pub fn parse_ip_net(raw: &str) -> Result<IpNet> {
                             "invalid IPv4 CIDR prefix '{p}' in '{raw}': {err}"
                         ))
                     })?;
-                    // If the caller wrote an IPv4-mapped IPv6 CIDR (::ffff:10.0.0.0/104), map /96..=/128 to /0..=/32.
-                    if matches!(parsed_ip, IpAddr::V6(_)) && (96..=128).contains(&parsed) {
-                        parsed - 96
+                    // IPv4-mapped IPv6 CIDRs (`::ffff:10.0.0.0/104`) must strictly specify `/96..=/128`.
+                    if matches!(parsed_ip, IpAddr::V6(_)) {
+                        if (96..=128).contains(&parsed) {
+                            parsed - 96
+                        } else {
+                            return Err(GatewayError::InvalidArgument(format!(
+                                "IPv4-mapped IPv6 CIDR prefix '{p}' in '{raw}' must be 96..=128"
+                            )));
+                        }
                     } else if parsed <= 32 {
                         parsed
                     } else {
@@ -432,17 +516,18 @@ pub fn parse_ip_net(raw: &str) -> Result<IpNet> {
     }
 }
 
-/// Resolves the authoritative client [`IpAddr`] from TCP `peer_ip` and optional `X-Forwarded-For`
-/// header values using `trusted_proxies`.
+/// Resolves the authoritative client [`IpAddr`] from TCP `peer_ip` and raw `X-Forwarded-For`
+/// header byte slices using `trusted_proxies`.
 ///
-/// - When `peer_ip` is NOT inside `trusted_proxies`, all forwarding headers are ignored outright to
-///   prevent client IP spoofing.
-/// - When `peer_ip` IS inside `trusted_proxies`, walks `X-Forwarded-For` right-to-left skipping
-///   trusted proxy hops and returns the first untrusted client IP.
+/// - When `peer_ip` is NOT inside `trusted_proxies`, all forwarding headers are ignored outright.
+/// - When `peer_ip` IS inside `trusted_proxies`, walks raw header bytes right-to-left splitting on
+///   `b','` so an attacker-injected non-UTF-8 (`obs-text`) prefix can never cause the proxy-appended
+///   rightmost hops to be dropped via `HeaderValue::to_str()`.
+/// - Accepts plain IPv4/IPv6, `ip:port` / `[ipv6]:port`, and bracketed `[ipv6]` proxy hops.
 #[must_use]
-pub fn resolve_client_ip_from_xff(
+pub fn resolve_client_ip_from_xff_bytes(
     peer_ip: IpAddr,
-    xff_values: &[&str],
+    xff_headers: &[&[u8]],
     trusted_proxies: &[IpNet],
 ) -> IpAddr {
     let canonical_peer = peer_ip.to_canonical();
@@ -454,25 +539,72 @@ pub fn resolve_client_ip_from_xff(
         return canonical_peer;
     }
 
-    let hops: Vec<&str> = xff_values
-        .iter()
-        .flat_map(|header| header.split(','))
-        .map(str::trim)
-        .filter(|entry| !entry.is_empty())
-        .collect();
-
     let mut fallback = canonical_peer;
-    for raw_hop in hops.into_iter().rev() {
-        let Ok(hop_ip) = raw_hop.parse::<IpAddr>() else {
-            return fallback;
-        };
-        let canonical = hop_ip.to_canonical();
-        if !trusted_proxies.iter().any(|net| net.contains(canonical)) {
-            return canonical;
+    for header in xff_headers.iter().rev() {
+        for raw_hop in header.rsplit(|b| *b == b',') {
+            let trimmed = trim_ascii_ws(raw_hop);
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(hop_str) = std::str::from_utf8(trimmed) else {
+                return fallback;
+            };
+            let Some(hop_ip) = parse_xff_hop_ip(hop_str) else {
+                return fallback;
+            };
+            let canonical = hop_ip.to_canonical();
+            if !trusted_proxies.iter().any(|net| net.contains(canonical)) {
+                return canonical;
+            }
+            fallback = canonical;
         }
-        fallback = canonical;
     }
     fallback
+}
+
+/// Resolves the authoritative client [`IpAddr`] from TCP `peer_ip` and UTF-8 `X-Forwarded-For`
+/// header values using `trusted_proxies`.
+#[must_use]
+pub fn resolve_client_ip_from_xff(
+    peer_ip: IpAddr,
+    xff_values: &[&str],
+    trusted_proxies: &[IpNet],
+) -> IpAddr {
+    let byte_slices: Vec<&[u8]> = xff_values.iter().map(|s| s.as_bytes()).collect();
+    resolve_client_ip_from_xff_bytes(peer_ip, &byte_slices, trusted_proxies)
+}
+
+fn trim_ascii_ws(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = bytes.split_first() {
+        if first == b' ' || first == b'\t' {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = bytes.split_last() {
+        if last == b' ' || last == b'\t' {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn parse_xff_hop_ip(raw: &str) -> Option<IpAddr> {
+    if let Ok(ip) = raw.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    if let Ok(sa) = raw.parse::<SocketAddr>() {
+        return Some(sa.ip());
+    }
+    if let Some(inner) = raw.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+        && let Ok(v6) = inner.parse::<Ipv6Addr>()
+    {
+        return Some(IpAddr::V6(v6));
+    }
+    None
 }
 
 /// Converts an HTTP(S) or WS(S) base URL plus path suffix into a WebSocket URL (`ws://` or `wss://`).

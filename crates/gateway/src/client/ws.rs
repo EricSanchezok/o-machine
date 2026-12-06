@@ -480,6 +480,11 @@ where
 fn map_tungstenite_error(err: tungstenite::Error) -> GatewayError {
     if let tungstenite::Error::Http(resp) = err {
         let status = resp.status().as_u16();
+        let retry_after_secs = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok());
         let msg = resp.body().as_deref().map_or_else(
             || format!("HTTP {status} during WebSocket handshake"),
             |b| String::from_utf8_lossy(b).into_owned(),
@@ -488,6 +493,10 @@ fn map_tungstenite_error(err: tungstenite::Error) -> GatewayError {
             401 => GatewayError::Unauthorized(msg),
             403 => GatewayError::Forbidden(msg),
             400 => GatewayError::InvalidArgument(msg),
+            429 => GatewayError::RateLimited {
+                retry_after_secs,
+                message: msg,
+            },
             _ => GatewayError::Http {
                 status,
                 message: msg,

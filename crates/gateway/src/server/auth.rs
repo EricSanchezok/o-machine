@@ -7,7 +7,8 @@
 use axum::Json;
 use axum::body::{Body, Bytes, to_bytes};
 use axum::http::header::{
-    AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, RETRY_AFTER, SEC_WEBSOCKET_PROTOCOL,
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, RETRY_AFTER,
+    SEC_WEBSOCKET_PROTOCOL, WWW_AUTHENTICATE,
 };
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -102,7 +103,7 @@ pub(super) fn map_kernel_error(err: &KernelError) -> GatewayError {
     }
 }
 
-/// Renders a [`GatewayError`] into a consistent JSON HTTP error response.
+/// Renders a [`GatewayError`] into a consistent JSON HTTP error response with RFC 9110/6750 headers.
 pub(super) fn error_response(err: &GatewayError) -> Response {
     let status = match err {
         GatewayError::Unauthorized(_)
@@ -139,6 +140,8 @@ pub(super) fn error_response(err: &GatewayError) -> Response {
                 })),
             )
                 .into_response();
+            resp.headers_mut()
+                .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
             if let Some(secs) = retry_after_secs
                 && let Ok(val) = HeaderValue::from_str(&secs.to_string())
             {
@@ -156,6 +159,8 @@ pub(super) fn error_response(err: &GatewayError) -> Response {
                 })),
             )
                 .into_response();
+            resp.headers_mut()
+                .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
             if let Ok(val) = HeaderValue::from_str(&format!("bytes */{total_bytes}")) {
                 resp.headers_mut().insert(CONTENT_RANGE, val);
             }
@@ -170,7 +175,7 @@ pub(super) fn error_response(err: &GatewayError) -> Response {
         }
     };
 
-    (
+    let mut resp = (
         status,
         Json(json!({
             "code": err.code(),
@@ -178,5 +183,12 @@ pub(super) fn error_response(err: &GatewayError) -> Response {
             "retryable": err.is_retryable(),
         })),
     )
-        .into_response()
+        .into_response();
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if status == StatusCode::UNAUTHORIZED {
+        resp.headers_mut()
+            .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    }
+    resp
 }
