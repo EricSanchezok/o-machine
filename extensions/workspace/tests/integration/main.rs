@@ -1361,7 +1361,7 @@ async fn verify_workspace_skill_roundtrip(
         let out = bot
             .call_json(
                 cap,
-                json!({ "cmd": "\"$OM_SKILLS_DIR/pre-seeded/scripts/greet.sh\" world" }),
+                json!({ "cmd": "\"$OMACHINE_SKILLS_DIR/pre-seeded/scripts/greet.sh\" world" }),
             )
             .await?;
         assert_eq!(out["exit_code"], 0);
@@ -1381,7 +1381,7 @@ async fn verify_workspace_skill_roundtrip(
     )?;
 
     let installed_v1 = bot
-        .call_json(&local_install, json!({ "dir": "drafts/live-tool" }))
+        .call_json(&local_install, json!({ "path": "drafts/live-tool" }))
         .await?;
     assert_eq!(installed_v1["skill"]["name"], "live-tool");
     assert_eq!(installed_v1["uploaded_files"], 2);
@@ -1392,7 +1392,7 @@ async fn verify_workspace_skill_roundtrip(
     let local_v1 = bot
         .call_json(
             &local_exec,
-            json!({ "cmd": "\"$OM_SKILLS_DIR/live-tool/scripts/calc.sh\"" }),
+            json!({ "cmd": "\"$OMACHINE_SKILLS_DIR/live-tool/scripts/calc.sh\"" }),
         )
         .await?;
     assert_eq!(local_v1["output"].as_str().map(str::trim), Some("V1"));
@@ -1403,7 +1403,7 @@ async fn verify_workspace_skill_roundtrip(
     let remote_v1 = bot
         .call_json(
             &remote_exec,
-            json!({ "cmd": "\"$OM_SKILLS_DIR/live-tool/scripts/calc.sh\"" }),
+            json!({ "cmd": "\"$OMACHINE_SKILLS_DIR/live-tool/scripts/calc.sh\"" }),
         )
         .await?;
     assert_eq!(remote_v1["output"].as_str().map(str::trim), Some("V1"));
@@ -1411,7 +1411,7 @@ async fn verify_workspace_skill_roundtrip(
     // Incremental edit: only 1 file uploaded, 1 reused.
     std::fs::write(authored.join("scripts/calc.sh"), "#!/bin/sh\necho V2\n")?;
     let installed_v2 = bot
-        .call_json(&local_install, json!({ "dir": "drafts/live-tool" }))
+        .call_json(&local_install, json!({ "path": "drafts/live-tool" }))
         .await?;
     assert_eq!(installed_v2["uploaded_files"], 1);
     assert_eq!(installed_v2["reused_files"], 1);
@@ -1421,7 +1421,7 @@ async fn verify_workspace_skill_roundtrip(
     let remote_v2 = bot
         .call_json(
             &remote_exec,
-            json!({ "cmd": "\"$OM_SKILLS_DIR/live-tool/scripts/calc.sh\"" }),
+            json!({ "cmd": "\"$OMACHINE_SKILLS_DIR/live-tool/scripts/calc.sh\"" }),
         )
         .await?;
     assert_eq!(remote_v2["output"].as_str().map(str::trim), Some("V2"));

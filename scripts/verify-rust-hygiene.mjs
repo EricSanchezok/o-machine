@@ -19,6 +19,8 @@
 //    - `crates/sdk` must not depend on `kernel` or `axum`.
 //    - `apps/cli` and `extensions/*` must not depend directly on `gateway` or `kernel`
 //      (all client apps and extensions consume O-Machine through `crates/sdk`).
+// 8. O-Machine environment variables declared in production `src/` must use the full `OMACHINE_*`
+//    prefix (never abbreviated `OM_*` env constants or literals).
 import { readdir, readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import process from 'node:process';
@@ -37,6 +39,8 @@ const ALLOWED_STD_ENV_SRC_RE =
   /^(?:apps\/[^/]+\/src\/env\.rs|extensions\/(?:[^/]+\/)*src\/env\.rs|crates\/oracle\/src\/catalog\.rs)$/;
 const IN_MEMORY_STRUCT_RE = /\bpub(?:\s*\([^)]*\))?\s+struct\s+InMemory\w*\b/;
 const ENV_SPECS_EXPORT_RE = /\bpub\s+const\s+ENV_SPECS\b/;
+const ABBREVIATED_OM_ENV_RE =
+  /(?:\bconst\s+OM_[A-Z0-9_]+\s*:\s*&str\b|["`$]OM_[A-Z0-9_]+\b)/;
 
 // Secret-bearing field names that must not appear inside `#[derive(...Debug...)]` structs.
 const SENSITIVE_FIELD_NAME_RE =
@@ -289,6 +293,11 @@ export async function verifyRustHygiene(repoRoot) {
       if (!rel.startsWith('crates/storage/src/') && IN_MEMORY_STRUCT_RE.test(normalized)) {
         errors.push(
           `${rel}: production src/ outside crates/storage must not define \`InMemory*\` test doubles (move into tests/common/)`
+        );
+      }
+      if (ABBREVIATED_OM_ENV_RE.test(normalized)) {
+        errors.push(
+          `${rel}: abbreviated \`OM_*\` environment variable name forbidden; use the canonical full \`OMACHINE_*\` prefix`
         );
       }
       errors.push(...checkDerivedDebugSecrets(rel, normalized));

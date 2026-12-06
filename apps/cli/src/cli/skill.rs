@@ -4,16 +4,17 @@
 
 //! Cloud-authoritative Skill catalog management: `om skill { list | inspect | install | delete }`.
 
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
 use clap::{Args, Subcommand};
 use host::theme::{success_badge, warning_badge};
 use proto::skill::{
-    MAX_SKILL_FILES, MAX_SKILL_TOTAL_BYTES, SKILL_ENTRY_FILE, is_valid_skill_file_path,
-    is_valid_skill_name,
+    IGNORED_SKILL_ENTRIES, MAX_SKILL_FILES, MAX_SKILL_TOTAL_BYTES, SKILL_ENTRY_FILE,
+    is_valid_skill_file_path,
 };
-use sdk::{CancelToken, LocalSkillFile, OMachineClient, parse_skill_frontmatter};
+use sdk::{CancelToken, LocalSkillFile, OMachineClient, resolve_skill_metadata};
 use serde_json::json;
 
 use crate::cli::attach::infer_mime_type;
@@ -21,8 +22,6 @@ use crate::cli::ui::{print_json, print_skill_inspect, print_skills_table};
 use crate::env::detect_color_mode;
 use crate::error::{CliError, Result};
 use crate::target::{ConnectionTarget, TargetOptions};
-
-const IGNORED_SKILL_ENTRIES: &[&str] = &[".git", ".DS_Store", "Thumbs.db"];
 
 /// Subcommands under `om skill`.
 #[derive(Debug, Subcommand)]
@@ -75,14 +74,14 @@ pub async fn run_skill(
 ) -> Result<()> {
     let target = ConnectionTarget::resolve(target_opts)?;
     match cmd {
-        SkillCommand::List => handle_list(&target.client, json_out).await,
-        SkillCommand::Inspect(args) => handle_inspect(&target.client, args, json_out).await,
-        SkillCommand::Install(args) => handle_install(&target.client, args, json_out).await,
-        SkillCommand::Delete(args) => handle_delete(&target.client, args, json_out).await,
+        SkillCommand::List => run_list(&target.client, json_out).await,
+        SkillCommand::Inspect(args) => run_inspect(&target.client, args, json_out).await,
+        SkillCommand::Install(args) => run_install(&target.client, args, json_out).await,
+        SkillCommand::Delete(args) => run_delete(&target.client, args, json_out).await,
     }
 }
 
-async fn handle_list(client: &OMachineClient, json_out: bool) -> Result<()> {
+async fn run_list(client: &OMachineClient, json_out: bool) -> Result<()> {
     let resp = client.skills().list(None).await?;
     if json_out {
         print_json(&resp)?;
@@ -92,7 +91,7 @@ async fn handle_list(client: &OMachineClient, json_out: bool) -> Result<()> {
     Ok(())
 }
 
-async fn handle_inspect(
+async fn run_inspect(
     client: &OMachineClient,
     args: SkillInspectArgs,
     json_out: bool,
@@ -143,7 +142,7 @@ async fn handle_inspect(
     Ok(())
 }
 
-async fn handle_install(
+async fn run_install(
     client: &OMachineClient,
     args: SkillInstallArgs,
     json_out: bool,
@@ -168,52 +167,23 @@ async fn handle_install(
             args.path.display()
         ))
     })?;
-    let fm = parse_skill_frontmatter(entry_text);
-
-    let fallback_name = args
-        .path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase);
-    let name = args
-        .name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or(fm.name)
-        .or(fallback_name)
-        .ok_or_else(|| {
-            CliError::InvalidArgument(
-                "cannot infer skill name; pass --name or declare 'name:' in SKILL.md frontmatter"
-                    .to_owned(),
-            )
-        })?;
-    if !is_valid_skill_name(&name) {
-        return Err(CliError::InvalidArgument(format!(
-            "invalid skill name '{name}' (must be 1..=64 lowercase ASCII [a-z0-9-])"
-        )));
-    }
-
-    let description = args
-        .description
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or(fm.description)
-        .ok_or_else(|| {
-            CliError::InvalidArgument(
-                "missing skill description; pass --description or declare 'description:' in SKILL.md frontmatter"
-                    .to_owned(),
-            )
-        })?;
+    let fallback_path = args.path.to_string_lossy();
+    let resolved = resolve_skill_metadata(
+        entry_text,
+        args.name.as_deref(),
+        args.description.as_deref(),
+        Some(fallback_path.as_ref()),
+    )
+    .map_err(CliError::InvalidArgument)?;
 
     let outcome = client
         .skills()
-        .put_tree(&name, &description, files, &CancelToken::new())
+        .put_tree(
+            &resolved.name,
+            &resolved.description,
+            files,
+            &CancelToken::new(),
+        )
         .await?;
 
     if json_out {
@@ -241,11 +211,7 @@ async fn handle_install(
     Ok(())
 }
 
-async fn handle_delete(
-    client: &OMachineClient,
-    args: SkillDeleteArgs,
-    json_out: bool,
-) -> Result<()> {
+async fn run_delete(client: &OMachineClient, args: SkillDeleteArgs, json_out: bool) -> Result<()> {
     let deleted = client.skills().delete(&args.name).await?;
     if json_out {
         print_json(&json!({ "name": args.name, "deleted": deleted }))?;
@@ -277,18 +243,10 @@ fn collect_local_skill_files(root: &Path) -> Result<Vec<LocalSkillFile>> {
         )));
     }
     if meta.is_file() {
-        let bytes = std::fs::read(root).map_err(|err| {
-            CliError::InvalidArgument(format!("cannot read '{}': {err}", root.display()))
-        })?;
-        let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        if size > MAX_SKILL_TOTAL_BYTES {
-            return Err(CliError::InvalidArgument(format!(
-                "skill file exceeds maximum size of {MAX_SKILL_TOTAL_BYTES} bytes"
-            )));
-        }
+        let bytes = read_bounded_regular_file(root, meta.len(), MAX_SKILL_TOTAL_BYTES)?;
         return Ok(vec![LocalSkillFile {
             path: SKILL_ENTRY_FILE.to_owned(),
-            mime: "text/markdown".to_owned(),
+            mime: "text/markdown; charset=utf-8".to_owned(),
             bytes: Bytes::from(bytes),
             executable: false,
         }]);
@@ -366,9 +324,8 @@ fn walk_skill_dir(
                 "skill directory exceeds maximum of {MAX_SKILL_FILES} files"
             )));
         }
-        let bytes = std::fs::read(&path).map_err(|err| {
-            CliError::InvalidArgument(format!("cannot read '{}': {err}", path.display()))
-        })?;
+        let remaining = MAX_SKILL_TOTAL_BYTES.saturating_sub(*total_bytes);
+        let bytes = read_bounded_regular_file(&path, meta.len(), remaining)?;
         *total_bytes = total_bytes.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
         if *total_bytes > MAX_SKILL_TOTAL_BYTES {
             return Err(CliError::InvalidArgument(format!(
@@ -383,6 +340,30 @@ fn walk_skill_dir(
         });
     }
     Ok(())
+}
+
+fn read_bounded_regular_file(path: &Path, reported_len: u64, max_bytes: u64) -> Result<Vec<u8>> {
+    if reported_len > max_bytes {
+        return Err(CliError::InvalidArgument(format!(
+            "skill total size exceeds maximum of {MAX_SKILL_TOTAL_BYTES} bytes"
+        )));
+    }
+    let mut file = std::fs::File::open(path).map_err(|err| {
+        CliError::InvalidArgument(format!("cannot open '{}': {err}", path.display()))
+    })?;
+    let mut bytes = Vec::new();
+    std::io::Read::by_ref(&mut file)
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| {
+            CliError::InvalidArgument(format!("cannot read '{}': {err}", path.display()))
+        })?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
+        return Err(CliError::InvalidArgument(format!(
+            "skill total size exceeds maximum of {MAX_SKILL_TOTAL_BYTES} bytes"
+        )));
+    }
+    Ok(bytes)
 }
 
 fn is_executable(meta: &std::fs::Metadata) -> bool {

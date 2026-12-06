@@ -114,7 +114,7 @@ struct ServeArgs {
     /// Private temporary directory for process log spools (never inside user workdirs).
     #[arg(long, env = OMACHINE_WORKSPACE_SPOOL_DIR)]
     spool_dir: Option<PathBuf>,
-    /// Read-only directory where OMS cloud skills are synced and exposed as `$OM_SKILLS_DIR`.
+    /// Read-only directory where OMS cloud skills are synced and exposed as `$OMACHINE_SKILLS_DIR`.
     #[arg(long, env = OMACHINE_WORKSPACE_SKILLS_DIR)]
     skills_dir: Option<PathBuf>,
     /// Expose `install_skill` and `delete_skill` workspace tools (default `true` in `oms`-supervised

@@ -49,7 +49,7 @@ pub fn spawn_child(spec: &LaunchSpec) -> Result<SpawnedChild> {
     cmd.env("HOME", &child_home);
     cmd.env("TMPDIR", &spec.temp_dir);
     if let Some(skills_dir) = &spec.skills_dir {
-        cmd.env(crate::env::OM_SKILLS_DIR, skills_dir);
+        cmd.env(crate::env::OMACHINE_SKILLS_DIR, skills_dir);
     }
 
     cmd.stdin(if spec.pipe_stdin {

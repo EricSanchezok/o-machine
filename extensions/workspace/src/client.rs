@@ -11,7 +11,7 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 
 use crate::contract::{
-    CTRL_KILL, CTRL_PROCS, CTRL_STATUS, WORKSPACE_CONTROL_NAMESPACE, WorkspaceKillReport,
+    CONTROL_KILL, CONTROL_PROCS, CONTROL_STATUS, WORKSPACE_CONTROL_NAMESPACE, WorkspaceKillReport,
     WorkspaceKillRequest, WorkspaceProcsReport, WorkspaceProcsRequest, WorkspaceStatusReport,
 };
 
@@ -33,7 +33,7 @@ pub trait WorkspaceControlClient {
 
 impl WorkspaceControlClient for OMachineClient {
     async fn workspace_status(&self) -> sdk::Result<WorkspaceStatusReport> {
-        let op = format!("{WORKSPACE_CONTROL_NAMESPACE}.{CTRL_STATUS}");
+        let op = format!("{WORKSPACE_CONTROL_NAMESPACE}.{CONTROL_STATUS}");
         let payload = self.control_ok(&op, json!({})).await?;
         decode_value(&op, payload)
     }
@@ -42,7 +42,7 @@ impl WorkspaceControlClient for OMachineClient {
         &self,
         req: &WorkspaceProcsRequest,
     ) -> sdk::Result<WorkspaceProcsReport> {
-        let op = format!("{WORKSPACE_CONTROL_NAMESPACE}.{CTRL_PROCS}");
+        let op = format!("{WORKSPACE_CONTROL_NAMESPACE}.{CONTROL_PROCS}");
         let body = serde_json::to_value(req).map_err(|err| {
             GatewayError::Codec(format!("serialize '{op}' request failed: {err}"))
         })?;
@@ -51,7 +51,7 @@ impl WorkspaceControlClient for OMachineClient {
     }
 
     async fn workspace_kill(&self, req: &WorkspaceKillRequest) -> sdk::Result<WorkspaceKillReport> {
-        let op = format!("{WORKSPACE_CONTROL_NAMESPACE}.{CTRL_KILL}");
+        let op = format!("{WORKSPACE_CONTROL_NAMESPACE}.{CONTROL_KILL}");
         let body = serde_json::to_value(req).map_err(|err| {
             GatewayError::Codec(format!("serialize '{op}' request failed: {err}"))
         })?;

@@ -4,4 +4,4 @@
 3. For tasks delegated from `[from: foreground]` or `[from: bot:<id>]`, explicitly invoke `talk` (`to: "foreground"` or `to: "<bot_id>"`, with `parts`) when you finish, reach a milestone, hit a blocker, or need substantive action; do not send polite acknowledgments via `talk` when no further action is needed—simply end the step to return to `Idle`.
 4. For direct messages from `[source: <id> ...]` (external operator consoles or authorized extensions), your final response on your timeline is directly visible to the sender; do not invoke `talk(foreground)` unless global coordination is genuinely required.
 5. Use `query_bots` to inspect active or historical peer Bots when cross-bot collaboration is needed.
-6. Available Skills listed in your system context carry workflow instructions and optional supporting files: read them on demand via `$OM_SKILLS_DIR/<name>/` (when a workspace is mounted) or `read_skill`.
+6. Available Skills listed in your system context carry workflow instructions and optional supporting files: read them on demand via `$OMACHINE_SKILLS_DIR/<name>/` (when a workspace is mounted) or `read_skill`.

@@ -17,6 +17,9 @@ use crate::id::{BlobId, SourceId};
 /// Required entry filename inside every valid [`SkillRecord`].
 pub const SKILL_ENTRY_FILE: &str = "SKILL.md";
 
+/// VCS and OS metadata entry names ignored when collecting a local Skill directory tree.
+pub const IGNORED_SKILL_ENTRIES: &[&str] = &[".git", ".DS_Store", "Thumbs.db"];
+
 /// Maximum ASCII length of a [`SkillRecord::name`] (`1..=64` ASCII `[a-z0-9-]`).
 pub const MAX_SKILL_NAME_LEN: usize = 64;
 
@@ -318,6 +321,93 @@ pub struct SkillFrontmatter {
     pub name: Option<String>,
     /// Optional Tier-1 summary declared in frontmatter `description:`.
     pub description: Option<String>,
+}
+
+/// Validated `(name, description)` pair resolved from explicit overrides, `SKILL.md` frontmatter,
+/// and an optional source path fallback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedSkillMetadata {
+    /// Validated lowercase skill identifier (`is_valid_skill_name`).
+    pub name: String,
+    /// Validated non-empty Tier-1 description (`1..=MAX_SKILL_DESCRIPTION_CHARS` chars).
+    pub description: String,
+}
+
+/// Infers a lowercase candidate skill name from a directory or Markdown file path (returning `None`
+/// for empty, `.`, or `..` inputs).
+#[must_use]
+pub fn infer_skill_name_from_path(raw_path: &str) -> Option<String> {
+    let trimmed = raw_path.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() || trimmed == "." {
+        return None;
+    }
+    let last = trimmed.rsplit(['/', '\\']).next()?;
+    if last.is_empty() || last == "." || last == ".." {
+        return None;
+    }
+    let candidate = strip_markdown_extension(last).unwrap_or(last);
+    let clean = candidate.trim();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean.to_ascii_lowercase())
+    }
+}
+
+/// Resolves and validates a skill's `(name, description)` using one canonical precedence shared by
+/// CLI (`om skill install`) and extensions (`workspace__install_skill`):
+/// - `name`: explicit override > `SKILL.md` frontmatter `name:` > `infer_skill_name_from_path(fallback_path)`
+/// - `description`: explicit override > `SKILL.md` frontmatter `description:`
+pub fn resolve_skill_metadata(
+    entry_markdown: &str,
+    explicit_name: Option<&str>,
+    explicit_description: Option<&str>,
+    fallback_path: Option<&str>,
+) -> Result<ResolvedSkillMetadata, String> {
+    let frontmatter = parse_skill_frontmatter(entry_markdown);
+
+    let name = explicit_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or(frontmatter.name)
+        .or_else(|| fallback_path.and_then(infer_skill_name_from_path))
+        .ok_or_else(|| {
+            "skill name is required (declare 'name:' in SKILL.md frontmatter or pass 'name')"
+                .to_owned()
+        })?;
+    if !is_valid_skill_name(&name) {
+        return Err(format!(
+            "invalid skill name '{name}' (must be 1..={MAX_SKILL_NAME_LEN} lowercase ASCII [a-z0-9-], starting and ending with [a-z0-9], without '--')"
+        ));
+    }
+
+    let description = explicit_description
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or(frontmatter.description)
+        .ok_or_else(|| {
+            "skill description is required (declare 'description:' in SKILL.md frontmatter or pass 'description')"
+                .to_owned()
+        })?;
+    if description.chars().count() > MAX_SKILL_DESCRIPTION_CHARS {
+        return Err(format!(
+            "skill description must be 1..={MAX_SKILL_DESCRIPTION_CHARS} characters"
+        ));
+    }
+
+    Ok(ResolvedSkillMetadata { name, description })
+}
+
+fn strip_markdown_extension(file_name: &str) -> Option<&str> {
+    let (stem, ext) = file_name.rsplit_once('.')?;
+    if !stem.is_empty() && (ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
+    {
+        Some(stem)
+    } else {
+        None
+    }
 }
 
 /// Parses leading `--- ... ---` YAML frontmatter (`name`, `description`) from a `SKILL.md` document.

@@ -45,12 +45,12 @@ pub const OMACHINE_WORKSPACE_GROUP: &str = "OMACHINE_WORKSPACE_GROUP";
 pub const OMACHINE_WORKSPACE_CLAIM: &str = "OMACHINE_WORKSPACE_CLAIM";
 /// Optional private spool/tmp directory outside user workdirs.
 pub const OMACHINE_WORKSPACE_SPOOL_DIR: &str = "OMACHINE_WORKSPACE_SPOOL_DIR";
-/// Optional read-only local directory where OMS skills are synced (`$OM_SKILLS_DIR`).
+/// Optional read-only local directory where OMS skills are synced (`$OMACHINE_SKILLS_DIR`).
 pub const OMACHINE_WORKSPACE_SKILLS_DIR: &str = "OMACHINE_WORKSPACE_SKILLS_DIR";
 /// Optional boolean toggle exposing `install_skill` / `delete_skill` tools in standalone sidecar mode.
 pub const OMACHINE_WORKSPACE_ALLOW_SKILL_WRITE: &str = "OMACHINE_WORKSPACE_ALLOW_SKILL_WRITE";
 /// Child process environment variable pointing to the synced read-only skills directory.
-pub const OM_SKILLS_DIR: &str = "OM_SKILLS_DIR";
+pub const OMACHINE_SKILLS_DIR: &str = "OMACHINE_SKILLS_DIR";
 /// Optional OS sandbox mode (`auto`, `strict`, `none`; default `auto`).
 pub const OMACHINE_WORKSPACE_SANDBOX: &str = "OMACHINE_WORKSPACE_SANDBOX";
 /// Optional comma-separated non-secret environment variable names passed through to child commands.
@@ -119,7 +119,7 @@ pub const WORKSPACE_ENV_SPECS: &[EnvVarSpec] = &[
         scope: "workspace.sidecar",
         default_hint: "<XDG state/cache or HOME/.cache>/om-ext-workspace/skills",
         sensitive: false,
-        description: "Read-only directory where OMS skills are synced and exposed as $OM_SKILLS_DIR",
+        description: "Read-only directory where OMS skills are synced and exposed as $OMACHINE_SKILLS_DIR",
     },
     EnvVarSpec {
         name: OMACHINE_WORKSPACE_ALLOW_SKILL_WRITE,
@@ -260,30 +260,39 @@ pub fn current_exe_path() -> Option<PathBuf> {
     std::env::current_exe().ok()
 }
 
-/// Pure resolver for the default private spool directory, placing spools outside `/tmp`
-/// (under `XDG_STATE_HOME`, `XDG_CACHE_HOME`, or `HOME/.cache`) whenever available so Linux
-/// Landlock RW access to `/tmp` never exposes other processes' spool logs.
 #[cfg(feature = "host")]
-#[must_use]
-pub fn resolve_default_spool_dir_from<F>(
+fn resolve_default_subdir_from<F>(
     mut lookup: F,
     fallback_temp_dir: &std::path::Path,
+    subdir: &str,
 ) -> PathBuf
 where
     F: FnMut(&str) -> Option<String>,
 {
     for var in ["XDG_STATE_HOME", "XDG_CACHE_HOME"] {
         if let Some(dir) = lookup(var).filter(|v| !v.trim().is_empty()) {
-            return PathBuf::from(dir).join("om-ext-workspace").join("spools");
+            return PathBuf::from(dir).join("om-ext-workspace").join(subdir);
         }
     }
     if let Some(home) = lookup("HOME").filter(|v| !v.trim().is_empty()) {
         return PathBuf::from(home)
             .join(".cache")
             .join("om-ext-workspace")
-            .join("spools");
+            .join(subdir);
     }
-    fallback_temp_dir.join("om-ext-workspace").join("spools")
+    fallback_temp_dir.join("om-ext-workspace").join(subdir)
+}
+
+/// Pure resolver for the default private spool directory, placing spools outside `/tmp`
+/// (under `XDG_STATE_HOME`, `XDG_CACHE_HOME`, or `HOME/.cache`) whenever available so Linux
+/// Landlock RW access to `/tmp` never exposes other processes' spool logs.
+#[cfg(feature = "host")]
+#[must_use]
+pub fn resolve_default_spool_dir_from<F>(lookup: F, fallback_temp_dir: &std::path::Path) -> PathBuf
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    resolve_default_subdir_from(lookup, fallback_temp_dir, "spools")
 }
 
 /// Resolves the default private spool directory outside shared `/tmp` when XDG/HOME is set.
@@ -293,32 +302,18 @@ pub fn default_spool_dir() -> PathBuf {
     resolve_default_spool_dir_from(|key| std::env::var(key).ok(), &std::env::temp_dir())
 }
 
-/// Pure resolver for the default synced skills directory (`$OM_SKILLS_DIR`), placed outside user
-/// workdirs as a sibling to the private spool directory.
+/// Pure resolver for the default synced skills directory (`$OMACHINE_SKILLS_DIR`), placed outside
+/// user workdirs as a sibling to the private spool directory.
 #[cfg(feature = "host")]
 #[must_use]
-pub fn resolve_default_skills_dir_from<F>(
-    mut lookup: F,
-    fallback_temp_dir: &std::path::Path,
-) -> PathBuf
+pub fn resolve_default_skills_dir_from<F>(lookup: F, fallback_temp_dir: &std::path::Path) -> PathBuf
 where
     F: FnMut(&str) -> Option<String>,
 {
-    for var in ["XDG_STATE_HOME", "XDG_CACHE_HOME"] {
-        if let Some(dir) = lookup(var).filter(|v| !v.trim().is_empty()) {
-            return PathBuf::from(dir).join("om-ext-workspace").join("skills");
-        }
-    }
-    if let Some(home) = lookup("HOME").filter(|v| !v.trim().is_empty()) {
-        return PathBuf::from(home)
-            .join(".cache")
-            .join("om-ext-workspace")
-            .join("skills");
-    }
-    fallback_temp_dir.join("om-ext-workspace").join("skills")
+    resolve_default_subdir_from(lookup, fallback_temp_dir, "skills")
 }
 
-/// Resolves the default read-only skills sync directory (`$OM_SKILLS_DIR`).
+/// Resolves the default read-only skills sync directory (`$OMACHINE_SKILLS_DIR`).
 #[cfg(feature = "host")]
 #[must_use]
 pub fn default_skills_dir() -> PathBuf {

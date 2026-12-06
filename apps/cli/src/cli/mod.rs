@@ -138,7 +138,7 @@ pub enum Command {
         #[command(subcommand)]
         command: MachineCommand,
     },
-    /// Inspect and control specialist Bots (`list`, `inspect`, `stop`, `close`).
+    /// Inspect and control specialist Bots (`list`, `inspect`, `spawn`, `patch`, `talk`, `stop`, `close`).
     Bot {
         /// Bot action to execute.
         #[command(subcommand)]

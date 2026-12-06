@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Event-driven, zero-polling, single-flight incremental cloud-skill mirror (`$OM_SKILLS_DIR`).
+//! Event-driven, zero-polling, single-flight incremental cloud-skill mirror (`$OMACHINE_SKILLS_DIR`).
 //!
 //! Synchronizes the OMS skill catalog into a dedicated read-only skills directory strictly
 //! outside user workdirs:
@@ -13,7 +13,7 @@
 //!   only a subset of files within a skill changed, downloads only missing blobs with bounded
 //!   8-way concurrency, and atomically swaps staged directories on the same filesystem.
 //! - Keeps sync metadata (`.om-skills-state-<slug>.json`) and staging directories
-//!   (`.om-skills-staging-<slug>/`) in the **parent** directory of `skills_dir` so `$OM_SKILLS_DIR`
+//!   (`.om-skills-staging-<slug>/`) in the **parent** directory of `skills_dir` so `$OMACHINE_SKILLS_DIR`
 //!   contains exclusively `<skill-name>/` directories with zero hidden files.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -45,7 +45,7 @@ const RETRY_BACKOFFS: &[Duration] = &[
 /// Immutable point-in-time snapshot of [`SkillSyncer`] state surfaced by `workspace.status`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillSyncSnapshot {
-    /// Canonical directory exposed to child processes as `$OM_SKILLS_DIR`.
+    /// Canonical directory exposed to child processes as `$OMACHINE_SKILLS_DIR`.
     pub skills_dir: PathBuf,
     /// Last fully reconciled cloud catalog `root_sha256`, if any.
     pub root_sha256: Option<String>,
@@ -70,7 +70,7 @@ struct LocalSkillState {
     files: BTreeMap<String, String>,
 }
 
-/// Event-driven, single-flight incremental mirror of OMS skills to `$OM_SKILLS_DIR`.
+/// Event-driven, single-flight incremental mirror of OMS skills to `$OMACHINE_SKILLS_DIR`.
 pub struct SkillSyncer {
     skills_dir: PathBuf,
     state_path: PathBuf,
@@ -153,7 +153,7 @@ impl SkillSyncer {
         Ok(syncer)
     }
 
-    /// Returns the canonical directory path exposed as `$OM_SKILLS_DIR`.
+    /// Returns the canonical directory path exposed as `$OMACHINE_SKILLS_DIR`.
     #[inline]
     #[must_use]
     pub fn skills_dir(&self) -> &Path {

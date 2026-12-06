@@ -9,9 +9,10 @@ use proto::permissions::{
     RESERVED_CLI_COMMANDS, RESERVED_CONTROL_NAMESPACES, is_valid_control_namespace,
 };
 use proto::skill::{
-    MAX_SKILL_DESCRIPTION_CHARS, MAX_SKILL_FILES, MAX_SKILL_TOTAL_BYTES, SKILL_ENTRY_FILE,
-    SkillFile, SkillFrontmatter, SkillListResponse, SkillPutFile, SkillPutRequest, SkillRecord,
-    is_valid_sha256_digest, is_valid_skill_file_path, is_valid_skill_name, parse_skill_frontmatter,
+    IGNORED_SKILL_ENTRIES, MAX_SKILL_DESCRIPTION_CHARS, MAX_SKILL_FILES, MAX_SKILL_TOTAL_BYTES,
+    ResolvedSkillMetadata, SKILL_ENTRY_FILE, SkillFile, SkillFrontmatter, SkillListResponse,
+    SkillPutFile, SkillPutRequest, SkillRecord, infer_skill_name_from_path, is_valid_sha256_digest,
+    is_valid_skill_file_path, is_valid_skill_name, parse_skill_frontmatter, resolve_skill_metadata,
 };
 use proto::{BlobId, BotId, ExtensionId, SourceId};
 use serde_json::json;
@@ -287,4 +288,50 @@ fn parse_skill_frontmatter_handles_single_quoted_multiline_bom_and_edge_cases() 
         parse_skill_frontmatter("---\nname: unclosed\ndescription: oops\n"),
         SkillFrontmatter::default()
     );
+}
+
+#[test]
+fn resolve_skill_metadata_and_path_inference_enforce_canonical_precedence() {
+    assert!(IGNORED_SKILL_ENTRIES.contains(&".git"));
+    assert_eq!(
+        infer_skill_name_from_path("drafts/PDF-Editor/"),
+        Some("pdf-editor".to_owned())
+    );
+    assert_eq!(
+        infer_skill_name_from_path("notes\\Quick-Note.MD"),
+        Some("quick-note".to_owned())
+    );
+    assert_eq!(infer_skill_name_from_path("."), None);
+    assert_eq!(infer_skill_name_from_path(".."), None);
+
+    let md = "---\nname: fm-name\ndescription: Frontmatter summary\n---\n# Body\n";
+    assert_eq!(
+        resolve_skill_metadata(md, Some("override-name"), None, Some("dir/fallback")),
+        Ok(ResolvedSkillMetadata {
+            name: "override-name".to_owned(),
+            description: "Frontmatter summary".to_owned(),
+        })
+    );
+    assert_eq!(
+        resolve_skill_metadata(
+            "---\ndescription: Path fallback\n---\n# Body\n",
+            None,
+            None,
+            Some("skills/My-Tool.md"),
+        ),
+        Ok(ResolvedSkillMetadata {
+            name: "my-tool".to_owned(),
+            description: "Path fallback".to_owned(),
+        })
+    );
+    let err = resolve_skill_metadata(
+        "---\ndescription: Bad name\n---\n",
+        Some("bad_underscore"),
+        None,
+        None,
+    )
+    .err()
+    .unwrap_or_default();
+    assert!(err.contains("[a-z0-9-]"));
+    assert!(!err.contains("[a-z0-9._-]"));
 }

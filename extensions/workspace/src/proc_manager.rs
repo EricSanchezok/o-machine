@@ -46,7 +46,7 @@ pub struct ProcessManagerConfig {
     pub workspace_dir: Arc<WorkspaceDir>,
     /// Private root directory for process log spools and child `TMPDIR` (outside user workdirs).
     pub spool_dir: PathBuf,
-    /// Optional read-only synced skills directory exposed as `$OM_SKILLS_DIR`.
+    /// Optional read-only synced skills directory exposed as `$OMACHINE_SKILLS_DIR`.
     pub skills_dir: Option<PathBuf>,
     /// Sanitized baseline environment variables inherited by spawned child commands.
     pub child_env: BTreeMap<String, String>,

@@ -23,10 +23,11 @@ use tracing::info;
 
 use crate::blob_bridge::{PullBlobRequest, PushBlobRequest, pull_blob, push_blob};
 use crate::contract::{
-    CTRL_KILL, CTRL_PROCS, CTRL_STATUS, Result, SandboxReport, TOOL_DELETE_SKILL, TOOL_EXEC,
-    TOOL_INSTALL_SKILL, TOOL_PROC, TOOL_PULL_BLOB, TOOL_PUSH_BLOB, WORKSPACE_CONTROL_NAMESPACE,
-    WorkspaceConfig, WorkspaceError, WorkspaceKillReport, WorkspaceKillRequest, WorkspaceLimits,
-    WorkspaceMountStatus, WorkspaceProcsReport, WorkspaceProcsRequest, WorkspaceStatusReport,
+    CONTROL_KILL, CONTROL_PROCS, CONTROL_STATUS, Result, SandboxReport, TOOL_DELETE_SKILL,
+    TOOL_EXEC, TOOL_INSTALL_SKILL, TOOL_PROC, TOOL_PULL_BLOB, TOOL_PUSH_BLOB,
+    WORKSPACE_CONTROL_NAMESPACE, WorkspaceConfig, WorkspaceError, WorkspaceKillReport,
+    WorkspaceKillRequest, WorkspaceLimits, WorkspaceMountStatus, WorkspaceProcsReport,
+    WorkspaceProcsRequest, WorkspaceStatusReport,
 };
 use crate::path::WorkspaceDir;
 use crate::platform::probe_sandbox;
@@ -73,7 +74,7 @@ impl std::fmt::Debug for WorkspaceManager {
 
 impl WorkspaceManager {
     /// Initializes every configured workspace mount, probes the OS sandbox posture (failing fast
-    /// if `SandboxMode::Strict` cannot be satisfied), starts optional incremental `$OM_SKILLS_DIR`
+    /// if `SandboxMode::Strict` cannot be satisfied), starts optional incremental `$OMACHINE_SKILLS_DIR`
     /// syncing, and constructs a [`WorkspaceManager`].
     pub fn new(config: WorkspaceConfig) -> Result<Self> {
         if config.mounts.is_empty() {
@@ -464,15 +465,15 @@ impl ExtensionHandler for WorkspaceManager {
         }
 
         match action {
-            CTRL_STATUS => serde_json::to_value(self.workspace_status())
+            CONTROL_STATUS => serde_json::to_value(self.workspace_status())
                 .map_err(|err| ExtensionHandlerError::internal(err.to_string())),
-            CTRL_PROCS => {
+            CONTROL_PROCS => {
                 let req: WorkspaceProcsRequest =
                     serde_json::from_value(payload).unwrap_or_default();
                 serde_json::to_value(self.workspace_procs(&req))
                     .map_err(|err| ExtensionHandlerError::internal(err.to_string()))
             }
-            CTRL_KILL => {
+            CONTROL_KILL => {
                 let req: WorkspaceKillRequest = serde_json::from_value(payload).map_err(|err| {
                     ExtensionHandlerError::invalid_argument(format!(
                         "invalid workspace.kill payload: {err}"
@@ -524,7 +525,7 @@ fn build_capability_group(
     );
     if skills_dir.is_some() {
         instructions.push_str(
-            "\n- Synced OMS skills are mounted read-only at `$OM_SKILLS_DIR/<skill-name>/`; execute bundled scripts directly via `$OM_SKILLS_DIR/<skill-name>/...`.",
+            "\n- Synced OMS skills are mounted read-only at `$OMACHINE_SKILLS_DIR/<skill-name>/`; execute bundled scripts directly via `$OMACHINE_SKILLS_DIR/<skill-name>/...`.",
         );
     }
     if allow_skill_write {

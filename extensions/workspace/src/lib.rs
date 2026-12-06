@@ -45,14 +45,15 @@ pub use blob_bridge::{
 #[cfg(feature = "client")]
 pub use client::WorkspaceControlClient;
 pub use contract::{
-    CTRL_KILL, CTRL_PROCS, CTRL_STATUS, DEFAULT_EXITED_TTL_SECS, DEFAULT_INLINE_OUTPUT_BYTES,
-    DEFAULT_KILL_GRACE_MS, DEFAULT_MAX_EXITED_RETAINED, DEFAULT_MAX_SPOOL_FILE_BYTES,
-    DEFAULT_PIPE_DRAIN_GRACE_MS, DEFAULT_PROGRESS_HEARTBEAT_MS, DEFAULT_RAM_RING_BYTES,
-    DEFAULT_WORKSPACE_GROUP, DEFAULT_YIELD_MS, ProcessCounts, ProcessState, ProcessSummary, Result,
-    SandboxLevel, SandboxMode, SandboxReport, TOOL_DELETE_SKILL, TOOL_EXEC, TOOL_INSTALL_SKILL,
-    TOOL_PROC, TOOL_PULL_BLOB, TOOL_PUSH_BLOB, WORKSPACE_CONTROL_NAMESPACE, WorkspaceConfig,
-    WorkspaceError, WorkspaceKillReport, WorkspaceKillRequest, WorkspaceLimits, WorkspaceMount,
-    WorkspaceMountStatus, WorkspaceProcsReport, WorkspaceProcsRequest, WorkspaceStatusReport,
+    CONTROL_KILL, CONTROL_PROCS, CONTROL_STATUS, DEFAULT_EXITED_TTL_SECS,
+    DEFAULT_INLINE_OUTPUT_BYTES, DEFAULT_KILL_GRACE_MS, DEFAULT_MAX_EXITED_RETAINED,
+    DEFAULT_MAX_SPOOL_FILE_BYTES, DEFAULT_PIPE_DRAIN_GRACE_MS, DEFAULT_PROGRESS_HEARTBEAT_MS,
+    DEFAULT_RAM_RING_BYTES, DEFAULT_WORKSPACE_GROUP, DEFAULT_YIELD_MS, ProcessCounts, ProcessState,
+    ProcessSummary, Result, SandboxLevel, SandboxMode, SandboxReport, TOOL_DELETE_SKILL, TOOL_EXEC,
+    TOOL_INSTALL_SKILL, TOOL_PROC, TOOL_PULL_BLOB, TOOL_PUSH_BLOB, WORKSPACE_CONTROL_NAMESPACE,
+    WorkspaceConfig, WorkspaceError, WorkspaceKillReport, WorkspaceKillRequest, WorkspaceLimits,
+    WorkspaceMount, WorkspaceMountStatus, WorkspaceProcsReport, WorkspaceProcsRequest,
+    WorkspaceStatusReport,
 };
 #[cfg(feature = "host")]
 pub use handler::WorkspaceManager;

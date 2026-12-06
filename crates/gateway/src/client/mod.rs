@@ -32,13 +32,14 @@ pub use api::{
     BlobSweepReport, BlobsApi, BotPatch, BotPolicy, BotPolicyLayer, BotPolicyPatch,
     BotSpawnRequest, BotTalkRequest, BotsApi, CapabilitySelector, CapabilitySnapshot, ConfigApi,
     CreatePairingRequest, CreatedPairingTicket, EventPage, ExtensionsApi, HookSelector,
-    IdentityApi, IdentitySignRequest, IdentitySignature, InferenceApi, InferenceGenerateRequest,
-    InferenceGenerateResult, LocalSkillFile, MOUNT_POLICY_LAYER, PairOptions, PairedClient,
-    PairingApi, PolicyRule, RuntimeApi, SecretsApi, SkillFile, SkillFrontmatter, SkillListResponse,
-    SkillPutFile, SkillPutRequest, SkillPutTreeOutcome, SkillRecord, SkillSelector, SkillSummary,
-    SkillsApi, SlotSelector, SlotsApi, StateApi, StateEntry, StateScanPage, StatusSnapshot,
-    TelemetryApi, TimelineApi, TimelineSubmitReceipt, TimelineSubmitRequest, TokensApi,
-    parse_skill_frontmatter,
+    IGNORED_SKILL_ENTRIES, IdentityApi, IdentitySignRequest, IdentitySignature, InferenceApi,
+    InferenceGenerateRequest, InferenceGenerateResult, LocalSkillFile, MOUNT_POLICY_LAYER,
+    PairOptions, PairedClient, PairingApi, PolicyRule, ResolvedSkillMetadata, RuntimeApi,
+    SecretsApi, SkillFile, SkillFrontmatter, SkillListResponse, SkillPutFile, SkillPutRequest,
+    SkillPutTreeOutcome, SkillRecord, SkillSelector, SkillSummary, SkillsApi, SlotSelector,
+    SlotsApi, StateApi, StateEntry, StateScanPage, StatusSnapshot, TelemetryApi, TimelineApi,
+    TimelineSubmitReceipt, TimelineSubmitRequest, TokensApi, infer_skill_name_from_path,
+    parse_skill_frontmatter, resolve_skill_metadata,
 };
 pub use data::{DataConnection, DataEvent, ResilientDataConnection};
 pub use extension::{

@@ -6,9 +6,10 @@
 //!
 //! Exposed on workspace capability groups only when `allow_skill_write = true` (default in
 //! `oms`-supervised mode; opt-in in standalone/remote sidecar mode). Walks the target workspace
-//! directory strictly through `cap-std`, auto-extracts `SKILL.md` YAML frontmatter, uploads only
-//! new/changed blobs via [`sdk::SkillsApi::put_tree`], and immediately reconciles `$OM_SKILLS_DIR`
-//! for strong read-your-own-writes consistency.
+//! path strictly through `cap-std`, auto-extracts `SKILL.md` YAML frontmatter via
+//! [`proto::skill::resolve_skill_metadata`], uploads only new/changed blobs via
+//! [`sdk::SkillsApi::put_tree`], and immediately reconciles `$OMACHINE_SKILLS_DIR` for strong
+//! read-your-own-writes consistency.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -17,7 +18,7 @@ use bytes::Bytes;
 use proto::capability::{CapabilitySpec, InterruptPolicy};
 use proto::skill::{
     MAX_SKILL_FILES, MAX_SKILL_TOTAL_BYTES, SKILL_ENTRY_FILE, SkillRecord, is_valid_skill_name,
-    parse_skill_frontmatter,
+    resolve_skill_metadata,
 };
 use sdk::{CancelToken, GatewayError, LocalSkillFile, OMachineClient};
 use serde::{Deserialize, Serialize};
@@ -33,9 +34,9 @@ use crate::skill_sync::SkillSyncer;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InstallSkillRequest {
-    /// Workspace-relative directory containing `SKILL.md` (or a single `.md` file path).
-    pub dir: String,
-    /// Optional explicit skill name override (defaults to `SKILL.md` frontmatter `name`, then `dir` stem).
+    /// Workspace-relative directory containing `SKILL.md` or a single Markdown file path.
+    pub path: String,
+    /// Optional explicit skill name override (defaults to `SKILL.md` frontmatter `name`, then path stem).
     #[serde(default)]
     pub name: Option<String>,
     /// Optional explicit one-line description override (defaults to `SKILL.md` frontmatter `description`).
@@ -52,7 +53,7 @@ pub struct InstallSkillResponse {
     pub uploaded_files: usize,
     /// Number of unchanged files reused without re-uploading.
     pub reused_files: usize,
-    /// Absolute local path inside `$OM_SKILLS_DIR` when immediately synchronized.
+    /// Absolute local path inside `$OMACHINE_SKILLS_DIR` when immediately synchronized.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub synced_path: Option<String>,
 }
@@ -80,13 +81,13 @@ pub fn skill_write_capability_specs() -> [CapabilitySpec; 2] {
     [
         CapabilitySpec {
             name: TOOL_INSTALL_SKILL.to_owned(),
-            description: "Publish or update an OMS cloud Skill directly from a workspace directory (containing SKILL.md) or a single markdown file; auto-extracts YAML frontmatter name/description, skips unchanged blobs, and immediately syncs $OM_SKILLS_DIR.".to_owned(),
+            description: "Publish or update an OMS cloud Skill directly from a workspace directory (containing SKILL.md) or a single markdown file; auto-extracts YAML frontmatter name/description, skips unchanged blobs, and immediately syncs $OMACHINE_SKILLS_DIR.".to_owned(),
             params_schema: json!({
                 "type": "object",
-                "required": ["dir"],
+                "required": ["path"],
                 "properties": {
-                    "dir": { "type": "string", "description": "Workspace-relative skill directory (containing SKILL.md) or single markdown file" },
-                    "name": { "type": "string", "description": "Optional skill name override (defaults to SKILL.md frontmatter name, then dir basename)" },
+                    "path": { "type": "string", "description": "Workspace-relative skill directory (containing SKILL.md) or single markdown file" },
+                    "name": { "type": "string", "description": "Optional skill name override (defaults to SKILL.md frontmatter name, then path basename)" },
                     "description": { "type": "string", "description": "Optional one-line description override (defaults to SKILL.md frontmatter description)" }
                 }
             }),
@@ -95,7 +96,7 @@ pub fn skill_write_capability_specs() -> [CapabilitySpec; 2] {
         },
         CapabilitySpec {
             name: TOOL_DELETE_SKILL.to_owned(),
-            description: "Delete a cloud-authoritative Skill from OMS by exact name and immediately remove it from $OM_SKILLS_DIR.".to_owned(),
+            description: "Delete a cloud-authoritative Skill from OMS by exact name and immediately remove it from $OMACHINE_SKILLS_DIR.".to_owned(),
             params_schema: json!({
                 "type": "object",
                 "required": ["name"],
@@ -109,7 +110,7 @@ pub fn skill_write_capability_specs() -> [CapabilitySpec; 2] {
     ]
 }
 
-/// Walks `req.dir` inside `workspace_dir`, auto-parses `SKILL.md` frontmatter, incrementally
+/// Walks `req.path` inside `workspace_dir`, resolves canonical `SKILL.md` metadata, incrementally
 /// publishes the skill to OMS via [`sdk::SkillsApi::put_tree`], and immediately reconciles
 /// `skill_sync` for read-your-own-writes consistency.
 pub async fn install_skill(
@@ -123,16 +124,16 @@ pub async fn install_skill(
         return Err(WorkspaceError::Cancelled);
     }
 
-    let raw_dir = req.dir.trim().to_owned();
-    if raw_dir.is_empty() {
+    let raw_path = req.path.trim().to_owned();
+    if raw_path.is_empty() {
         return Err(WorkspaceError::InvalidArgument(
-            "install_skill requires a non-empty workspace-relative 'dir'".to_owned(),
+            "install_skill requires a non-empty workspace-relative 'path'".to_owned(),
         ));
     }
 
-    let dir_for_walk = raw_dir.clone();
+    let path_for_walk = raw_path.clone();
     let collected = tokio::task::spawn_blocking(move || {
-        workspace_dir.collect_skill_tree(&dir_for_walk, MAX_SKILL_FILES, MAX_SKILL_TOTAL_BYTES)
+        workspace_dir.collect_skill_tree(&path_for_walk, MAX_SKILL_FILES, MAX_SKILL_TOTAL_BYTES)
     })
     .await
     .map_err(|err| WorkspaceError::Process(format!("skill directory walk panicked: {err}")))??;
@@ -146,21 +147,21 @@ pub async fn install_skill(
         .find(|f| f.path == SKILL_ENTRY_FILE)
         .ok_or_else(|| {
             WorkspaceError::InvalidArgument(format!(
-                "skill directory '{raw_dir}' must contain required entry file '{SKILL_ENTRY_FILE}'"
+                "skill path '{raw_path}' must contain required entry file '{SKILL_ENTRY_FILE}'"
             ))
         })?;
     let entry_text = std::str::from_utf8(&entry.bytes).map_err(|_| {
         WorkspaceError::InvalidArgument(format!(
-            "'{SKILL_ENTRY_FILE}' in '{raw_dir}' must be valid UTF-8"
+            "'{SKILL_ENTRY_FILE}' in '{raw_path}' must be valid UTF-8"
         ))
     })?;
-    let frontmatter = parse_skill_frontmatter(entry_text);
-
-    let name = resolve_skill_name(req.name.as_deref(), frontmatter.name.as_deref(), &raw_dir)?;
-    let description = resolve_skill_description(
+    let resolved = resolve_skill_metadata(
+        entry_text,
+        req.name.as_deref(),
         req.description.as_deref(),
-        frontmatter.description.as_deref(),
-    )?;
+        Some(&raw_path),
+    )
+    .map_err(WorkspaceError::InvalidArgument)?;
 
     let local_files: Vec<LocalSkillFile> = collected
         .into_iter()
@@ -177,7 +178,7 @@ pub async fn install_skill(
 
     let outcome = omachine
         .skills()
-        .put_tree(&name, &description, local_files, cancel)
+        .put_tree(&resolved.name, &resolved.description, local_files, cancel)
         .await
         .map_err(|err| map_gateway_err("skill.put", err))?;
 
@@ -241,63 +242,6 @@ async fn sync_after_mutation(
             Ok(None)
         }
     }
-}
-
-fn resolve_skill_name(
-    explicit: Option<&str>,
-    frontmatter: Option<&str>,
-    raw_dir: &str,
-) -> Result<String> {
-    let candidate = explicit
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| frontmatter.map(str::trim).filter(|s| !s.is_empty()))
-        .or_else(|| infer_name_from_dir(raw_dir))
-        .ok_or_else(|| {
-            WorkspaceError::InvalidArgument(
-                "skill name is required (set YAML frontmatter 'name' in SKILL.md or pass 'name')"
-                    .to_owned(),
-            )
-        })?;
-    if !is_valid_skill_name(candidate) {
-        return Err(WorkspaceError::InvalidArgument(format!(
-            "invalid skill name '{candidate}' (must be 1..=64 ASCII [a-z0-9._-], starting with [a-z0-9])"
-        )));
-    }
-    Ok(candidate.to_owned())
-}
-
-fn infer_name_from_dir(raw_dir: &str) -> Option<&str> {
-    let trimmed = raw_dir.trim().trim_end_matches(['/', '\\']);
-    if trimmed.is_empty() || trimmed == "." {
-        return None;
-    }
-    let last = trimmed.rsplit(['/', '\\']).next()?;
-    if last.is_empty() || last == "." || last == ".." {
-        return None;
-    }
-    let is_markdown = Path::new(last)
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"));
-    if is_markdown {
-        Path::new(last).file_stem().and_then(|s| s.to_str())
-    } else {
-        Some(last)
-    }
-}
-
-fn resolve_skill_description(explicit: Option<&str>, frontmatter: Option<&str>) -> Result<String> {
-    explicit
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| frontmatter.map(str::trim).filter(|s| !s.is_empty()))
-        .map(ToOwned::to_owned)
-        .ok_or_else(|| {
-            WorkspaceError::InvalidArgument(
-                "skill description is required (set YAML frontmatter 'description' in SKILL.md or pass 'description')"
-                    .to_owned(),
-            )
-        })
 }
 
 fn map_gateway_err(op: &str, err: GatewayError) -> WorkspaceError {

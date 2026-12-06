@@ -34,11 +34,11 @@ pub const TOOL_INSTALL_SKILL: &str = "install_skill";
 pub const TOOL_DELETE_SKILL: &str = "delete_skill";
 
 /// Control Plane action returning live workspace mounts, sandbox status, and process totals.
-pub const CTRL_STATUS: &str = "status";
+pub const CONTROL_STATUS: &str = "status";
 /// Control Plane action listing active and recently exited processes across mounts.
-pub const CTRL_PROCS: &str = "procs";
+pub const CONTROL_PROCS: &str = "procs";
 /// Control Plane action terminating a specific process or all active processes.
-pub const CTRL_KILL: &str = "kill";
+pub const CONTROL_KILL: &str = "kill";
 
 /// Default synchronous wait window (`20` seconds) when `exec` omits `yield_ms`.
 pub const DEFAULT_YIELD_MS: u64 = 20_000;
@@ -321,9 +321,9 @@ pub struct WorkspaceConfig {
     /// Private directory for process log spools and child `TMPDIR` (strictly outside user workdirs).
     pub spool_dir: PathBuf,
     /// Optional read-only directory where cloud skills are incrementally synced and injected as
-    /// `$OM_SKILLS_DIR` into every spawned child process (`None` disables skill syncing).
+    /// `$OMACHINE_SKILLS_DIR` into every spawned child process (`None` disables skill syncing).
     pub skills_dir: Option<PathBuf>,
-    /// Optional authenticated [`sdk::OMachineClient`] backing background `$OM_SKILLS_DIR` sync.
+    /// Optional authenticated [`sdk::OMachineClient`] backing background `$OMACHINE_SKILLS_DIR` sync.
     pub omachine: Option<sdk::OMachineClient>,
     /// When `true`, exposes one-step `install_skill` and `delete_skill` tools on each mount
     /// (defaults to `true` in `oms`-supervised mode, `false` in standalone/remote sidecar mode).
@@ -412,7 +412,7 @@ pub struct WorkspaceStatusReport {
     pub sandbox: SandboxReport,
     /// Private spool root directory.
     pub spool_dir: String,
-    /// Optional read-only `$OM_SKILLS_DIR` sync root.
+    /// Optional read-only `$OMACHINE_SKILLS_DIR` sync root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skills_dir: Option<String>,
     /// Last reconciled cloud skill catalog `root_sha256` (when skill sync is active).

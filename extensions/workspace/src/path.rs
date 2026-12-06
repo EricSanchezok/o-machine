@@ -12,12 +12,10 @@ use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 
 use cap_std::fs::{Dir, Metadata, OpenOptions};
-use proto::skill::{SKILL_ENTRY_FILE, is_valid_skill_file_path};
+use proto::skill::{IGNORED_SKILL_ENTRIES, SKILL_ENTRY_FILE, is_valid_skill_file_path};
 use rand::RngExt as _;
 
 use crate::contract::{Result, WorkspaceError};
-
-const IGNORED_SKILL_ENTRIES: &[&str] = &[".git", ".DS_Store", "Thumbs.db"];
 
 /// One regular file collected securely through `cap-std` for skill installation.
 #[derive(Debug, Clone)]

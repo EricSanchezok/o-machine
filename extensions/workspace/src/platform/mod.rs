@@ -34,7 +34,7 @@ pub struct LaunchSpec {
     pub workspace_root: PathBuf,
     /// Private per-process temporary directory (`TMPDIR` + isolated child `HOME` at `<temp_dir>/home`, strictly outside user workdirs).
     pub temp_dir: PathBuf,
-    /// Optional read-only synced skills root exposed as `$OM_SKILLS_DIR` and confined RO in Landlock.
+    /// Optional read-only synced skills root exposed as `$OMACHINE_SKILLS_DIR` and confined RO in Landlock.
     pub skills_dir: Option<PathBuf>,
     /// Sanitized environment variables (already stripped of `OMACHINE_*` and secrets).
     pub env: BTreeMap<String, String>,

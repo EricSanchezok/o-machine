@@ -4,7 +4,7 @@ schema_version = 1
 id = "workspace"
 version = "0.1.0"
 name = "Workspace Executor"
-description = "Hot-pluggable workspace command execution (exec/proc), binary blob transfer (pull_blob/push_blob), event-driven $OM_SKILLS_DIR sync, and one-step skill management (install_skill/delete_skill)"
+description = "Hot-pluggable workspace command execution (exec/proc), binary blob transfer (pull_blob/push_blob), event-driven $OMACHINE_SKILLS_DIR sync, and one-step skill management (install_skill/delete_skill)"
 protocol = "om-ext/0-alpha"
 
 [runtime]

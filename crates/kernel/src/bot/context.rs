@@ -186,7 +186,7 @@ fn build_bot_system_zone(
 
     if !skills.is_empty() {
         let mut block = String::from(
-            "# Available Skills\nWhen workspace is available, synced skill files live under `$OM_SKILLS_DIR/<name>/`; otherwise call `read_skill` to inspect `SKILL.md` or nested files.",
+            "# Available Skills\nWhen workspace is available, synced skill files live under `$OMACHINE_SKILLS_DIR/<name>/`; otherwise call `read_skill` to inspect `SKILL.md` or nested files.",
         );
         for item in skills {
             block.push_str("\n- ");

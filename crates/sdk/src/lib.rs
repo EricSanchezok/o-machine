@@ -29,14 +29,15 @@ pub use gateway::{
     BotPolicyPatch, BotSpawnRequest, BotTalkRequest, BotsApi, CancelToken, CapabilitySelector,
     CapabilitySnapshot, ClientConfig, CodecKind, ConfigApi, CreatePairingRequest,
     CreatedPairingTicket, DataConnection, DataEvent, EventPage, ExtensionsApi, GatewayError,
-    HealthStatus, HookSelector, IdentityApi, IdentitySignRequest, IdentitySignature, InferenceApi,
-    InferenceGenerateRequest, InferenceGenerateResult, LocalSkillFile, MOUNT_POLICY_LAYER,
-    OMachineClient, PairOptions, PairedClient, PairingApi, PolicyRule, ReconnectPolicy,
-    ResilientDataConnection, Result, RuntimeApi, SecretsApi, SkillFile, SkillFrontmatter,
-    SkillListResponse, SkillPutFile, SkillPutRequest, SkillPutTreeOutcome, SkillRecord,
-    SkillSelector, SkillSummary, SkillsApi, SlotSelector, SlotsApi, StateApi, StateEntry,
-    StateScanPage, StatusSnapshot, TelemetryApi, TimelineApi, TimelineSubmitReceipt,
-    TimelineSubmitRequest, TokensApi, parse_skill_frontmatter,
+    HealthStatus, HookSelector, IGNORED_SKILL_ENTRIES, IdentityApi, IdentitySignRequest,
+    IdentitySignature, InferenceApi, InferenceGenerateRequest, InferenceGenerateResult,
+    LocalSkillFile, MOUNT_POLICY_LAYER, OMachineClient, PairOptions, PairedClient, PairingApi,
+    PolicyRule, ReconnectPolicy, ResilientDataConnection, ResolvedSkillMetadata, Result,
+    RuntimeApi, SecretsApi, SkillFile, SkillFrontmatter, SkillListResponse, SkillPutFile,
+    SkillPutRequest, SkillPutTreeOutcome, SkillRecord, SkillSelector, SkillSummary, SkillsApi,
+    SlotSelector, SlotsApi, StateApi, StateEntry, StateScanPage, StatusSnapshot, TelemetryApi,
+    TimelineApi, TimelineSubmitReceipt, TimelineSubmitRequest, TokensApi,
+    infer_skill_name_from_path, parse_skill_frontmatter, resolve_skill_metadata,
 };
 
 #[cfg(feature = "ext")]
