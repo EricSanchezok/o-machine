@@ -2,9 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! End-to-end integration tests for Layer 1 cloud-authoritative `Skill` storage, owner-pinned
-//! incremental GC, `ObserveTopic::Skills`, `Zone 0B` / `Zone B0C` awareness, Bot built-ins
-//! (`read_skill`, `install_skill`, `delete_skill`), and `EXTENSION_ONLY` readonly auth.
+//! End-to-end integration tests for cloud-authoritative `Skill` storage, owner-pinned
+//! incremental GC, `ObserveTopic::Skills`, `Zone 0B` / `Zone B0C` awareness, read-only Bot
+//! built-in (`read_skill`), `SyscallScope::Skills` write scoping, and `EXTENSION_ONLY` readonly auth.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -21,7 +21,7 @@ use proto::observe::{ObserveEvent, ObserveFilter, ObserveTopic};
 use proto::policy::{BotPolicyLayer, CapabilitySelector, MOUNT_POLICY_LAYER, PolicyRule};
 use proto::skill::{SkillListResponse, SkillPutFile, SkillPutRequest, SkillRecord};
 use proto::wire::ControlRequest;
-use proto::{BlobId, BotId, ExtensionId, ExtensionPermissions, SourceId};
+use proto::{BlobId, BotId, ExtensionId, ExtensionPermissions, SourceId, SyscallScope};
 use serde_json::{Value, json};
 
 use crate::TestResult;
@@ -442,14 +442,18 @@ async fn verify_bot_zone_b0c_projection(h: &TestHarness, bot_id: &BotId) -> Test
     assert!(bot_sys.contains("- pdf-report: Generate PDF reports"));
     assert!(!bot_sys.contains("internal-audit"));
     assert!(!bot_sys.contains("sha256:"));
-    for expected in ["read_skill", "install_skill", "delete_skill"] {
-        assert!(bot_req.capability_names.iter().any(|n| n == expected));
+    assert!(bot_req.capability_names.iter().any(|n| n == "read_skill"));
+    for removed in ["install_skill", "delete_skill"] {
+        assert!(
+            !bot_req.capability_names.iter().any(|n| n == removed),
+            "kernel must not expose removed write built-in '{removed}' to Bots"
+        );
     }
     Ok(())
 }
 
 #[tokio::test]
-async fn skill_bot_builtins_enforce_policy_hard_gates() -> TestResult {
+async fn skill_bot_read_skill_enforces_policy_hard_gates() -> TestResult {
     let h = TestHarness::new();
     let doc_md = put_blob_str(&h, "text/markdown", "SKILL.md", "# Public Doc\nMain guide").await?;
     let api_md = put_blob_str(
@@ -515,12 +519,6 @@ async fn skill_bot_builtins_enforce_policy_hard_gates() -> TestResult {
             json!({ "name": "public-doc", "path": "references/api.md" }),
         ),
         ("c3", "read_skill", json!({ "name": "secret-ops" })),
-        (
-            "c4",
-            "install_skill",
-            json!({ "name": "secret-ops", "description": "hijack", "content": "evil" }),
-        ),
-        ("c5", "delete_skill", json!({ "name": "secret-ops" })),
     ] {
         h.oracle
             .push_step("bot", ScriptedStep::turn(call_turn(cid, name, args)));
@@ -540,7 +538,7 @@ async fn skill_bot_builtins_enforce_policy_hard_gates() -> TestResult {
     h.wait_until_bots_idle().await;
 
     let results = collect_bot_cap_results(&h, &restricted.id).await?;
-    assert_eq!(results.len(), 5);
+    assert_eq!(results.len(), 3);
     assert!(
         !results[0].1
             && results[0].2.contains("Main guide")
@@ -548,85 +546,112 @@ async fn skill_bot_builtins_enforce_policy_hard_gates() -> TestResult {
     );
     assert!(!results[1].1 && results[1].2.contains("GET /health"));
     assert!(results[2].1 && results[2].2.contains("not permitted"));
-    assert!(results[3].1 && results[3].2.contains("not permitted"));
-    assert!(results[4].1 && results[4].2.contains("not permitted"));
     assert!(h.kernel.skills().get("secret-ops").is_some());
     Ok(())
 }
 
 #[tokio::test]
-async fn skill_unrestricted_bot_authors_updates_reads_and_deletes_skills() -> TestResult {
+async fn skill_syscall_scope_grants_supervised_extension_write_without_opening_remote_nodes()
+-> TestResult {
     let h = TestHarness::new();
     let script_blob = put_blob_str(
         &h,
         "text/x-shellscript",
         "run.sh",
-        "#!/bin/sh\necho bot-ok\n",
+        "#!/bin/sh\necho ext-ok\n",
     )
     .await?;
-    let entry_blob = put_blob_str(&h, "text/markdown", "SKILL.md", "# Bot Authored v2").await?;
+    let entry_blob = put_blob_str(&h, "text/markdown", "SKILL.md", "# Ext Authored").await?;
 
-    let author = h
+    let mut skills_perms = ExtensionPermissions::minimal(ExtensionId::new("workspace")?);
+    skills_perms.syscalls.insert(SyscallScope::Skills);
+    let skills_ext_tok = "tok-ext-with-skills-scope";
+    h.kernel
+        .gateway()
+        .set_memory_token(skills_ext_tok, TokenPolicy::extension(skills_perms))?;
+
+    // Extension with `SyscallScope::Skills` can create, update, and delete cloud skills.
+    let put_v1 = control_rpc(
+        &h.kernel,
+        skills_ext_tok,
+        "skill.put",
+        json!({
+            "name": "ext-authored",
+            "description": "Created by scoped extension",
+            "content": "# v1"
+        }),
+    )
+    .await;
+    assert!(
+        put_v1.ok,
+        "expected SyscallScope::Skills put ok: {put_v1:?}"
+    );
+
+    let put_v2 = control_rpc(
+        &h.kernel,
+        skills_ext_tok,
+        "skill.put",
+        json!({
+            "name": "ext-authored",
+            "description": "Updated by scoped extension",
+            "files": [
+                { "path": "SKILL.md", "blob_id": entry_blob.as_str() },
+                { "path": "scripts/run.sh", "blob_id": script_blob.as_str(), "executable": true }
+            ]
+        }),
+    )
+    .await;
+    assert!(
+        put_v2.ok,
+        "expected SyscallScope::Skills update ok: {put_v2:?}"
+    );
+
+    // Unrestricted Bot reads the skill via kernel read-only `read_skill`.
+    let reader = h
         .kernel
         .bots()
         .spawn(
             &BotSender::foreground(),
-            "author".to_owned(),
-            "Skill maintainer".to_owned(),
+            "reader".to_owned(),
+            "Skill reader".to_owned(),
             None,
             None,
             None,
         )
         .await?;
-
-    for (cid, name, args) in [
-        (
-            "a1",
-            "install_skill",
-            json!({ "name": "bot-authored", "description": "Created by bot", "content": "# v1" }),
-        ),
-        (
-            "a2",
-            "install_skill",
-            json!({
-                "name": "bot-authored",
-                "description": "Updated by bot",
-                "files": [
-                    { "path": "SKILL.md", "blob_id": entry_blob.as_str() },
-                    { "path": "scripts/run.sh", "blob_id": script_blob.as_str(), "executable": true }
-                ]
-            }),
-        ),
-        (
-            "a3",
+    h.oracle.push_step(
+        "bot",
+        ScriptedStep::turn(call_turn(
+            "r1",
             "read_skill",
-            json!({ "name": "bot-authored", "path": "scripts/run.sh" }),
-        ),
-        ("a4", "delete_skill", json!({ "name": "bot-authored" })),
-    ] {
-        h.oracle
-            .push_step("bot", ScriptedStep::turn(call_turn(cid, name, args)));
-    }
+            json!({ "name": "ext-authored", "path": "scripts/run.sh" }),
+        )),
+    );
     h.oracle
-        .push_step("bot", ScriptedStep::turn(text_turn("maintained")));
-
+        .push_step("bot", ScriptedStep::turn(text_turn("read")));
     h.kernel
         .bots()
         .talk(
             &BotSender::foreground(),
-            &author.id,
-            vec![Part::text("maintain")],
+            &reader.id,
+            vec![Part::text("read script")],
             Priority::Normal,
         )
         .await?;
     h.wait_until_bots_idle().await;
+    let results = collect_bot_cap_results(&h, &reader.id).await?;
+    assert_eq!(results.len(), 1);
+    assert!(!results[0].1 && results[0].2.contains("echo ext-ok"));
 
-    let results = collect_bot_cap_results(&h, &author.id).await?;
-    assert_eq!(results.len(), 4);
-    assert!(results.iter().all(|(_, is_err, _)| !*is_err));
-    assert!(results[2].2.contains("echo bot-ok"));
-    assert!(results[3].2.contains("\"deleted\":true"));
-    assert!(h.kernel.skills().get("bot-authored").is_none());
+    let del = control_rpc(
+        &h.kernel,
+        skills_ext_tok,
+        "skill.delete",
+        json!({ "name": "ext-authored" }),
+    )
+    .await;
+    assert!(del.ok && del.payload["deleted"] == true);
+    assert!(h.kernel.skills().get("ext-authored").is_none());
     Ok(())
 }
 

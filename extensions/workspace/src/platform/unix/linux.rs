@@ -100,6 +100,7 @@ pub fn build_self_reexec_command(spec: &LaunchSpec) -> Result<Option<Command>> {
         spec.cwd.clone(),
         &spec.workspace_root,
         &spec.temp_dir,
+        spec.skills_dir.as_deref(),
         spec.sandbox_mode,
     );
     let encoded = serde_json::to_string(&plan).map_err(|err| {

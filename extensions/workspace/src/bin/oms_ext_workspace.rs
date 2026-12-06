@@ -18,10 +18,11 @@ use std::sync::Arc;
 use clap::parser::ValueSource;
 use clap::{Args, CommandFactory as _, FromArgMatches as _, Parser, Subcommand, ValueEnum};
 use om_ext_workspace::env::{
-    OMACHINE_WORKSPACE_CLAIM, OMACHINE_WORKSPACE_DIR, OMACHINE_WORKSPACE_ENDPOINT,
-    OMACHINE_WORKSPACE_GROUP, OMACHINE_WORKSPACE_MOUNTS, OMACHINE_WORKSPACE_PASS_ENV,
-    OMACHINE_WORKSPACE_SANDBOX, OMACHINE_WORKSPACE_SOURCE_ID, OMACHINE_WORKSPACE_SPOOL_DIR,
-    OMACHINE_WORKSPACE_TOKEN, capture_sanitized_child_env, current_exe_path, default_spool_dir,
+    OMACHINE_WORKSPACE_ALLOW_SKILL_WRITE, OMACHINE_WORKSPACE_CLAIM, OMACHINE_WORKSPACE_DIR,
+    OMACHINE_WORKSPACE_ENDPOINT, OMACHINE_WORKSPACE_GROUP, OMACHINE_WORKSPACE_MOUNTS,
+    OMACHINE_WORKSPACE_PASS_ENV, OMACHINE_WORKSPACE_SANDBOX, OMACHINE_WORKSPACE_SKILLS_DIR,
+    OMACHINE_WORKSPACE_SOURCE_ID, OMACHINE_WORKSPACE_SPOOL_DIR, OMACHINE_WORKSPACE_TOKEN,
+    capture_sanitized_child_env, current_exe_path, default_skills_dir, default_spool_dir,
     has_supervised_env, init_daemon_tracing, try_load_supervised_env,
 };
 use om_ext_workspace::{
@@ -113,6 +114,18 @@ struct ServeArgs {
     /// Private temporary directory for process log spools (never inside user workdirs).
     #[arg(long, env = OMACHINE_WORKSPACE_SPOOL_DIR)]
     spool_dir: Option<PathBuf>,
+    /// Read-only directory where OMS cloud skills are synced and exposed as `$OM_SKILLS_DIR`.
+    #[arg(long, env = OMACHINE_WORKSPACE_SKILLS_DIR)]
+    skills_dir: Option<PathBuf>,
+    /// Expose `install_skill` and `delete_skill` workspace tools (default `true` in `oms`-supervised
+    /// mode, `false` in standalone/remote sidecar mode).
+    #[arg(
+        long,
+        env = OMACHINE_WORKSPACE_ALLOW_SKILL_WRITE,
+        num_args = 0..=1,
+        default_missing_value = "true"
+    )]
+    allow_skill_write: Option<bool>,
     /// OS sandbox mode (`auto`, `strict`, `none`).
     #[arg(long, value_enum, env = OMACHINE_WORKSPACE_SANDBOX, default_value_t = SandboxArg::Auto)]
     sandbox: SandboxArg,
@@ -217,6 +230,9 @@ async fn run_serve(args: ServeArgs, workdir_explicit_cli: bool) -> Result<()> {
     let config = WorkspaceConfig {
         mounts: resolved.mounts,
         spool_dir: resolved.spool_dir,
+        skills_dir: Some(resolved.skills_dir.clone()),
+        omachine: Some(resolved.omachine.clone()),
+        allow_skill_write: resolved.allow_skill_write,
         child_env: capture_sanitized_child_env(&args.pass_env),
         sandbox_mode: args.sandbox.into(),
         self_exe: current_exe_path(),
@@ -236,9 +252,11 @@ async fn run_serve(args: ServeArgs, workdir_explicit_cli: bool) -> Result<()> {
     } else {
         Vec::new()
     };
-    let observe = args
-        .reap_on_bot_close
-        .then(|| ObserveFilter::topics([ObserveTopic::Bots]));
+    let mut observe_topics = vec![ObserveTopic::Skills];
+    if args.reap_on_bot_close {
+        observe_topics.push(ObserveTopic::Bots);
+    }
+    let observe = Some(ObserveFilter::topics(observe_topics));
 
     let registration = ExtensionRegistration {
         protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
@@ -260,6 +278,8 @@ async fn run_serve(args: ServeArgs, workdir_explicit_cli: bool) -> Result<()> {
 
     info!(
         source_id = %resolved.source.id,
+        skills_dir = %resolved.skills_dir.display(),
+        allow_skill_write = resolved.allow_skill_write,
         sandbox_level = ?sandbox.effective_level,
         landlock_active = sandbox.landlock_active,
         oom_score_adj_active = sandbox.oom_score_adj_active,
@@ -279,6 +299,8 @@ struct ResolvedDaemonConfig {
     source: Source,
     mounts: Vec<WorkspaceMount>,
     spool_dir: PathBuf,
+    skills_dir: PathBuf,
+    allow_skill_write: bool,
     register_control_namespace: bool,
 }
 
@@ -302,11 +324,17 @@ fn resolve_connection_and_mounts(
             .spool_dir
             .clone()
             .unwrap_or_else(|| supervised.data_dir.join("spools"));
+        let skills_dir = args
+            .skills_dir
+            .clone()
+            .unwrap_or_else(|| supervised.data_dir.join("skills"));
         return Ok(ResolvedDaemonConfig {
             omachine,
             source: supervised.source(),
             mounts,
             spool_dir,
+            skills_dir,
+            allow_skill_write: args.allow_skill_write.unwrap_or(true),
             register_control_namespace: args.control_namespace,
         });
     }
@@ -349,12 +377,15 @@ fn resolve_connection_and_mounts(
 
     let mounts = resolve_mounts(args, workdir_explicit_cli, None)?;
     let spool_dir = args.spool_dir.clone().unwrap_or_else(default_spool_dir);
+    let skills_dir = args.skills_dir.clone().unwrap_or_else(default_skills_dir);
 
     Ok(ResolvedDaemonConfig {
         omachine,
         source: Source::new(source_id, "extension"),
         mounts,
         spool_dir,
+        skills_dir,
+        allow_skill_write: args.allow_skill_write.unwrap_or(false),
         register_control_namespace: args.control_namespace,
     })
 }

@@ -12,6 +12,7 @@ mod identity;
 mod inference;
 mod runtime;
 mod secrets;
+mod skills;
 mod slots;
 mod state;
 mod telemetry;
@@ -38,11 +39,16 @@ pub use proto::oracle::{InferenceGenerateRequest, InferenceGenerateResult};
 pub use proto::pairing::CreatePairingRequest;
 pub use proto::policy::{
     BotPolicy, BotPolicyLayer, BotPolicyPatch, CapabilitySelector, HookSelector,
-    MOUNT_POLICY_LAYER, PolicyRule, SlotSelector,
+    MOUNT_POLICY_LAYER, PolicyRule, SkillSelector, SlotSelector,
+};
+pub use proto::skill::{
+    SkillFile, SkillFrontmatter, SkillListResponse, SkillPutFile, SkillPutRequest, SkillRecord,
+    SkillSummary, parse_skill_frontmatter,
 };
 pub use proto::store::BotPatch;
 pub use runtime::{ConfigApi, RuntimeApi};
 pub use secrets::SecretsApi;
+pub use skills::{LocalSkillFile, SkillPutTreeOutcome, SkillsApi};
 pub use slots::SlotsApi;
 pub use state::StateApi;
 pub use telemetry::TelemetryApi;
@@ -75,6 +81,12 @@ impl OMachineClient {
     #[inline]
     pub const fn slots(&self) -> SlotsApi<'_> {
         SlotsApi(self)
+    }
+
+    /// Returns the cloud-authoritative Skill catalog sub-client (`skill.*`).
+    #[inline]
+    pub const fn skills(&self) -> SkillsApi<'_> {
+        SkillsApi(self)
     }
 
     /// Returns the key-value state store sub-client (`state.*`).

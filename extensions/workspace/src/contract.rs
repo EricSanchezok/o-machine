@@ -28,6 +28,10 @@ pub const TOOL_PROC: &str = "proc";
 pub const TOOL_PULL_BLOB: &str = "pull_blob";
 /// Capability name for uploading a workspace file into `BlobStore`.
 pub const TOOL_PUSH_BLOB: &str = "push_blob";
+/// Capability name for publishing or updating a cloud Skill directly from a workspace directory/file.
+pub const TOOL_INSTALL_SKILL: &str = "install_skill";
+/// Capability name for deleting a cloud Skill from OMS by name.
+pub const TOOL_DELETE_SKILL: &str = "delete_skill";
 
 /// Control Plane action returning live workspace mounts, sandbox status, and process totals.
 pub const CTRL_STATUS: &str = "status";
@@ -82,6 +86,9 @@ pub enum WorkspaceError {
     /// Network, SDK, or Control/Blob transport failure.
     #[error("transport error: {0}")]
     Transport(String),
+    /// Invocation was denied due to disabled write posture or insufficient token scope.
+    #[error("unauthorized: {0}")]
+    Unauthorized(String),
     /// Invocation was cooperatively cancelled before completion.
     #[error("cancelled")]
     Cancelled,
@@ -99,6 +106,7 @@ impl WorkspaceError {
             Self::SandboxUnavailable(_) => "sandbox_unavailable",
             Self::Process(_) | Self::Io(_) => "process_failed",
             Self::Transport(_) => "transport_failed",
+            Self::Unauthorized(_) => "unauthorized",
             Self::Cancelled => "cancelled",
         }
     }
@@ -312,6 +320,14 @@ pub struct WorkspaceConfig {
     pub mounts: Vec<WorkspaceMount>,
     /// Private directory for process log spools and child `TMPDIR` (strictly outside user workdirs).
     pub spool_dir: PathBuf,
+    /// Optional read-only directory where cloud skills are incrementally synced and injected as
+    /// `$OM_SKILLS_DIR` into every spawned child process (`None` disables skill syncing).
+    pub skills_dir: Option<PathBuf>,
+    /// Optional authenticated [`sdk::OMachineClient`] backing background `$OM_SKILLS_DIR` sync.
+    pub omachine: Option<sdk::OMachineClient>,
+    /// When `true`, exposes one-step `install_skill` and `delete_skill` tools on each mount
+    /// (defaults to `true` in `oms`-supervised mode, `false` in standalone/remote sidecar mode).
+    pub allow_skill_write: bool,
     /// Sanitized baseline environment variables inherited by spawned child commands.
     pub child_env: BTreeMap<String, String>,
     /// Desired OS sandbox posture (`Auto` by default).
@@ -396,6 +412,21 @@ pub struct WorkspaceStatusReport {
     pub sandbox: SandboxReport,
     /// Private spool root directory.
     pub spool_dir: String,
+    /// Optional read-only `$OM_SKILLS_DIR` sync root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skills_dir: Option<String>,
+    /// Last reconciled cloud skill catalog `root_sha256` (when skill sync is active).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synced_root_sha256: Option<String>,
+    /// Number of skills currently materialized under `skills_dir`.
+    #[serde(default)]
+    pub synced_skills: usize,
+    /// Whether `install_skill` / `delete_skill` write tools are exposed on this node.
+    #[serde(default)]
+    pub allow_skill_write: bool,
+    /// Most recent background skill sync error, if any (cleared on next successful sync).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_skill_sync_error: Option<String>,
     /// Active mounts and per-mount process counts.
     pub mounts: Vec<WorkspaceMountStatus>,
     /// Total currently running processes across all mounts.

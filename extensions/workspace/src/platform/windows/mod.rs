@@ -63,6 +63,9 @@ pub fn spawn_child(spec: &LaunchSpec) -> Result<SpawnedChild> {
     }
     cmd.env("TEMP", &spec.temp_dir);
     cmd.env("TMP", &spec.temp_dir);
+    if let Some(skills_dir) = &spec.skills_dir {
+        cmd.env(crate::env::OM_SKILLS_DIR, skills_dir);
+    }
 
     cmd.stdin(if spec.pipe_stdin {
         Stdio::piped()

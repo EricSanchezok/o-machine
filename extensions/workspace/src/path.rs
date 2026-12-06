@@ -11,10 +11,24 @@ use std::io::Read as _;
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 
-use cap_std::fs::{Dir, OpenOptions};
+use cap_std::fs::{Dir, Metadata, OpenOptions};
+use proto::skill::{SKILL_ENTRY_FILE, is_valid_skill_file_path};
 use rand::RngExt as _;
 
 use crate::contract::{Result, WorkspaceError};
+
+const IGNORED_SKILL_ENTRIES: &[&str] = &[".git", ".DS_Store", "Thumbs.db"];
+
+/// One regular file collected securely through `cap-std` for skill installation.
+#[derive(Debug, Clone)]
+pub struct CollectedWorkspaceFile {
+    /// Normalized `POSIX` relative path inside the skill root (e.g. `"SKILL.md"`).
+    pub path: String,
+    /// Raw file bytes.
+    pub bytes: Vec<u8>,
+    /// Whether Unix executable bits (`0o111`) were set on the source file.
+    pub executable: bool,
+}
 
 /// Windows reserved DOS device names rejected on every platform for portable workspace paths.
 const WINDOWS_RESERVED_NAMES: &[&str] = &[
@@ -247,6 +261,168 @@ impl WorkspaceDir {
         }
 
         Ok(clean)
+    }
+
+    /// Walks a confined workspace directory (or single regular file) strictly via `cap-std`
+    /// directory handles, rejecting symlinks/FIFOs/devices/traversals and skipping `.git` /
+    /// `.DS_Store` / `Thumbs.db`.
+    pub fn collect_skill_tree(
+        &self,
+        raw_path: &str,
+        max_files: usize,
+        max_total_bytes: u64,
+    ) -> Result<Vec<CollectedWorkspaceFile>> {
+        let clean = sanitize_relative_path(raw_path, true)?;
+        let meta = if clean.as_os_str().is_empty() {
+            self.dir.dir_metadata().map_err(|err| {
+                map_cap_err(&err, raw_path, "cannot stat workspace root directory")
+            })?
+        } else {
+            self.dir
+                .symlink_metadata(&clean)
+                .map_err(|err| map_cap_err(&err, raw_path, "cannot inspect skill path"))?
+        };
+        if meta.file_type().is_symlink() {
+            return Err(WorkspaceError::PathViolation(format!(
+                "skill path '{raw_path}' must not be a symlink"
+            )));
+        }
+        if meta.is_file() {
+            let bytes = self.read_regular_file(raw_path, max_total_bytes)?;
+            return Ok(vec![CollectedWorkspaceFile {
+                path: SKILL_ENTRY_FILE.to_owned(),
+                bytes,
+                executable: false,
+            }]);
+        }
+        if !meta.is_dir() {
+            return Err(WorkspaceError::PathViolation(format!(
+                "skill path '{raw_path}' must be a directory or regular file"
+            )));
+        }
+
+        let start_dir = if clean.as_os_str().is_empty() {
+            self.dir.try_clone()?
+        } else {
+            self.dir
+                .open_dir(&clean)
+                .map_err(|err| map_cap_err(&err, raw_path, "cannot open skill directory"))?
+        };
+        let mut out = Vec::new();
+        let mut total_bytes = 0_u64;
+        walk_cap_skill_dir(
+            &start_dir,
+            "",
+            max_files,
+            max_total_bytes,
+            &mut out,
+            &mut total_bytes,
+        )?;
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(out)
+    }
+}
+
+fn walk_cap_skill_dir(
+    dir: &Dir,
+    prefix: &str,
+    max_files: usize,
+    max_total_bytes: u64,
+    out: &mut Vec<CollectedWorkspaceFile>,
+    total_bytes: &mut u64,
+) -> Result<()> {
+    let entries = dir.entries()?;
+    for entry in entries {
+        let entry = entry?;
+        let os_name = entry.file_name();
+        let Some(name_str) = os_name.to_str() else {
+            return Err(WorkspaceError::PathViolation(
+                "skill directory contains a non-UTF-8 entry name".to_owned(),
+            ));
+        };
+        if IGNORED_SKILL_ENTRIES.contains(&name_str) {
+            continue;
+        }
+        let rel = if prefix.is_empty() {
+            name_str.to_owned()
+        } else {
+            format!("{prefix}/{name_str}")
+        };
+        let meta = dir
+            .symlink_metadata(&os_name)
+            .map_err(|err| map_cap_err(&err, &rel, "cannot stat skill entry"))?;
+        if meta.file_type().is_symlink() {
+            return Err(WorkspaceError::PathViolation(format!(
+                "skill entry '{rel}' must not be a symlink"
+            )));
+        }
+        if meta.is_dir() {
+            let sub = dir
+                .open_dir(&os_name)
+                .map_err(|err| map_cap_err(&err, &rel, "cannot open skill subdirectory"))?;
+            walk_cap_skill_dir(&sub, &rel, max_files, max_total_bytes, out, total_bytes)?;
+            continue;
+        }
+        if !meta.is_file() {
+            return Err(WorkspaceError::PathViolation(format!(
+                "skill entry '{rel}' is not a regular file"
+            )));
+        }
+        if !is_valid_skill_file_path(&rel) {
+            return Err(WorkspaceError::InvalidArgument(format!(
+                "invalid skill file path '{rel}'"
+            )));
+        }
+        if out.len() >= max_files {
+            return Err(WorkspaceError::LimitExceeded(format!(
+                "skill directory exceeds maximum of {max_files} files"
+            )));
+        }
+        let remaining = max_total_bytes.saturating_sub(*total_bytes);
+        if meta.len() > remaining {
+            return Err(WorkspaceError::LimitExceeded(format!(
+                "skill total size exceeds maximum of {max_total_bytes} bytes"
+            )));
+        }
+        let mut file = dir
+            .open(&os_name)
+            .map_err(|err| map_cap_err(&err, &rel, "cannot open skill file"))?;
+        let post_meta = file.metadata()?;
+        if !post_meta.is_file() {
+            return Err(WorkspaceError::PathViolation(format!(
+                "skill entry '{rel}' changed to a non-regular file"
+            )));
+        }
+        let mut bytes = Vec::new();
+        std::io::Read::by_ref(&mut file)
+            .take(remaining.saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        let actual_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        *total_bytes = total_bytes.saturating_add(actual_len);
+        if *total_bytes > max_total_bytes {
+            return Err(WorkspaceError::LimitExceeded(format!(
+                "skill total size exceeds maximum of {max_total_bytes} bytes"
+            )));
+        }
+        out.push(CollectedWorkspaceFile {
+            path: rel,
+            bytes,
+            executable: is_cap_executable(&post_meta),
+        });
+    }
+    Ok(())
+}
+
+fn is_cap_executable(meta: &Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use cap_std::fs::PermissionsExt as _;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        false
     }
 }
 

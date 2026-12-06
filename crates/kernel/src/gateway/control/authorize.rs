@@ -102,6 +102,12 @@ pub(super) fn authorize_control_op(policy: &TokenPolicy, op: &str) -> Result<()>
             SyscallScope::IdentitySign,
             op,
         ),
+        "skill.put" | "skill.delete" => require_syscall(
+            perms.allows_syscall(SyscallScope::Skills),
+            ext_id,
+            SyscallScope::Skills,
+            op,
+        ),
         other => {
             if let Some((namespace, action)) = other.split_once('.')
                 && !action.is_empty()

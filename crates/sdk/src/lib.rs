@@ -8,7 +8,7 @@
 //! Composable orthogonal features:
 //! - Always available: [`proto`] re-export.
 //! - `client` (default): [`OMachineClient`], [`DataConnection`], [`ResilientDataConnection`],
-//!   all 14 typed Control Plane API sub-clients, [`GatewayError`], [`Result`], [`CancelToken`],
+//!   all 15 typed Control Plane API sub-clients, [`GatewayError`], [`Result`], [`CancelToken`],
 //!   and [`normalize_endpoint_url`] — suitable for `om`, desktop/mobile apps, scripts, and FFI.
 //! - `ext` (implies `client`): [`ext`] module plus [`ExtensionClient`], [`ExtensionHandler`],
 //!   [`ExtensionCallContext`], [`ExtensionHandlerError`], [`ExtensionClientConfig`], and low-level
@@ -30,11 +30,13 @@ pub use gateway::{
     CapabilitySnapshot, ClientConfig, CodecKind, ConfigApi, CreatePairingRequest,
     CreatedPairingTicket, DataConnection, DataEvent, EventPage, ExtensionsApi, GatewayError,
     HealthStatus, HookSelector, IdentityApi, IdentitySignRequest, IdentitySignature, InferenceApi,
-    InferenceGenerateRequest, InferenceGenerateResult, MOUNT_POLICY_LAYER, OMachineClient,
-    PairOptions, PairedClient, PairingApi, PolicyRule, ReconnectPolicy, ResilientDataConnection,
-    Result, RuntimeApi, SecretsApi, SlotSelector, SlotsApi, StateApi, StateEntry, StateScanPage,
-    StatusSnapshot, TelemetryApi, TimelineApi, TimelineSubmitReceipt, TimelineSubmitRequest,
-    TokensApi,
+    InferenceGenerateRequest, InferenceGenerateResult, LocalSkillFile, MOUNT_POLICY_LAYER,
+    OMachineClient, PairOptions, PairedClient, PairingApi, PolicyRule, ReconnectPolicy,
+    ResilientDataConnection, Result, RuntimeApi, SecretsApi, SkillFile, SkillFrontmatter,
+    SkillListResponse, SkillPutFile, SkillPutRequest, SkillPutTreeOutcome, SkillRecord,
+    SkillSelector, SkillSummary, SkillsApi, SlotSelector, SlotsApi, StateApi, StateEntry,
+    StateScanPage, StatusSnapshot, TelemetryApi, TimelineApi, TimelineSubmitReceipt,
+    TimelineSubmitRequest, TokensApi, parse_skill_frontmatter,
 };
 
 #[cfg(feature = "ext")]

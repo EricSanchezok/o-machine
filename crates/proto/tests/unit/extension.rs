@@ -267,9 +267,11 @@ fn observe_filter_bot_ids_and_bot_control_scope_enforce_boundaries() -> TestResu
 
     assert_eq!(SyscallScope::BotControl.as_str(), "bot_control");
     assert_eq!(SyscallScope::IdentitySign.as_str(), "identity_sign");
-    assert_eq!(SyscallScope::ALL.len(), 8);
+    assert_eq!(SyscallScope::Skills.as_str(), "skills");
+    assert_eq!(SyscallScope::ALL.len(), 9);
     assert!(SyscallScope::ALL.contains(&SyscallScope::BotControl));
     assert!(SyscallScope::ALL.contains(&SyscallScope::IdentitySign));
+    assert!(SyscallScope::ALL.contains(&SyscallScope::Skills));
     Ok(())
 }
 

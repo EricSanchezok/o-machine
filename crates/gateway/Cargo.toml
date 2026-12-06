@@ -26,6 +26,7 @@ client = [
     "proto/verify",
     "dep:base64",
     "dep:reqwest",
+    "dep:sha2",
     "dep:tokio-tungstenite",
     "dep:futures-util",
     "dep:rand",
@@ -49,6 +50,7 @@ base64 = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
 tokio-tungstenite = { workspace = true, optional = true }
 tower-http = { workspace = true, optional = true }
 

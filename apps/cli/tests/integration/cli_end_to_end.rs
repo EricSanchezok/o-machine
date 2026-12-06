@@ -712,3 +712,207 @@ async fn ask_fails_with_error_when_server_closes_before_turn_end() -> TestResult
     );
     Ok(())
 }
+
+fn write_sample_skill_fixtures(
+    root: &std::path::Path,
+) -> Result<(PathBuf, PathBuf), std::io::Error> {
+    let skill_dir = root.join("pdf-editor");
+    fs::create_dir_all(skill_dir.join("scripts"))?;
+    fs::create_dir_all(skill_dir.join("references"))?;
+    fs::create_dir_all(skill_dir.join(".git"))?;
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: pdf-editor\ndescription: Build and audit PDFs\n---\n# PDF Editor v1\n",
+    )?;
+    fs::write(skill_dir.join("scripts/render.sh"), "#!/bin/sh\necho ok\n")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(
+            skill_dir.join("scripts/render.sh"),
+            fs::Permissions::from_mode(0o755),
+        )?;
+    }
+    fs::write(skill_dir.join("references/guide.md"), "# Guide\n")?;
+    fs::write(skill_dir.join(".git/HEAD"), "ref: refs/heads/main\n")?;
+
+    let single_md = root.join("quick-note.md");
+    fs::write(
+        &single_md,
+        "---\ndescription: Quick note template\n---\n# Quick Note\n",
+    )?;
+    Ok((skill_dir, single_md))
+}
+
+async fn run_cli(cli_dir_str: &str, subcmd: &[&str]) -> TestResult {
+    let mut cmd = vec!["om", "--cli-dir", cli_dir_str];
+    cmd.extend_from_slice(subcmd);
+    dispatch(Cli::try_parse_from(cmd)?).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cli_skill_lifecycle_and_bot_skill_mount_dimension_preservation() -> TestResult {
+    let server_dir = TempDir::new("skill-srv")?;
+    let cli_dir = TempDir::new("skill-cli")?;
+    let (skill_dir, single_md) = write_sample_skill_fixtures(&cli_dir.0)?;
+
+    let mut srv_cfg = DaemonConfig::default();
+    "127.0.0.1:0".clone_into(&mut srv_cfg.server.bind);
+    let daemon = ServerDaemon::start(DaemonStartOptions {
+        data_dir: server_dir.0.clone(),
+        config: srv_cfg,
+        startup_pairing: StartupPairingPolicy::AutoIfNoTokens,
+        oracle_override: Some(Arc::new(ScriptedCliOracle)),
+    })
+    .await?;
+
+    let pair_uri = daemon
+        .startup_pairing()
+        .ok_or("expected startup pairing ticket")?
+        .uri
+        .clone();
+    let target_opts = TargetOptions {
+        cli_dir: cli_dir.0.clone(),
+        machine: None,
+        endpoint: None,
+        token: None,
+    };
+    let _ = execute_pair_join(&target_opts, &pair_uri, Some("local"), None, None).await?;
+    let target = ConnectionTarget::resolve(&target_opts)?;
+    let cli_dir_str = cli_dir.0.to_string_lossy().to_string();
+    let skill_dir_str = skill_dir.to_string_lossy().to_string();
+    let single_md_str = single_md.to_string_lossy().to_string();
+
+    run_cli(&cli_dir_str, &["skill", "install", &skill_dir_str]).await?;
+    run_cli(&cli_dir_str, &["skill", "install", &single_md_str]).await?;
+    run_cli(&cli_dir_str, &["skill", "list"]).await?;
+    run_cli(&cli_dir_str, &["skill", "list", "--json"]).await?;
+    run_cli(
+        &cli_dir_str,
+        &["skill", "inspect", "pdf-editor", "--content"],
+    )
+    .await?;
+    run_cli(
+        &cli_dir_str,
+        &[
+            "skill",
+            "inspect",
+            "pdf-editor",
+            "--content",
+            "references/guide.md",
+        ],
+    )
+    .await?;
+
+    let pdf_rec = target
+        .client
+        .skills()
+        .get("pdf-editor")
+        .await?
+        .ok_or("expected pdf-editor installed")?;
+    assert_eq!(pdf_rec.description, "Build and audit PDFs");
+    assert_eq!(pdf_rec.files.len(), 3);
+    assert!(pdf_rec.files.iter().all(|f| !f.path.starts_with(".git")));
+    #[cfg(unix)]
+    assert!(
+        pdf_rec
+            .files
+            .iter()
+            .any(|f| f.path == "scripts/render.sh" && f.executable)
+    );
+    let note_rec = target
+        .client
+        .skills()
+        .get("quick-note")
+        .await?
+        .ok_or("expected quick-note installed")?;
+    assert_eq!(note_rec.description, "Quick note template");
+
+    verify_cli_bot_skill_mount_merge(&target, &cli_dir_str).await?;
+
+    run_cli(&cli_dir_str, &["skill", "delete", "pdf-editor"]).await?;
+    run_cli(&cli_dir_str, &["skill", "delete", "quick-note"]).await?;
+    let after_del = target.client.skills().list(None).await?;
+    assert!(
+        after_del.skills.is_empty(),
+        "expected empty skills after delete: {:?}",
+        after_del.skills
+    );
+    daemon.shutdown().await?;
+    Ok(())
+}
+
+async fn fetch_bot_policy(
+    target: &ConnectionTarget,
+    bot_id: &proto::BotId,
+) -> Result<sdk::BotPolicy, Box<dyn std::error::Error>> {
+    Ok(target
+        .client
+        .bots()
+        .get(bot_id)
+        .await?
+        .ok_or("missing bot")?
+        .policy)
+}
+
+async fn verify_cli_bot_skill_mount_merge(
+    target: &ConnectionTarget,
+    cli_dir_str: &str,
+) -> TestResult {
+    let spawn_args = [
+        "bot",
+        "spawn",
+        "skill-bot",
+        "--role",
+        "PDF bot",
+        "--group",
+        "ws",
+        "--skill",
+        "pdf-editor",
+    ];
+    run_cli(cli_dir_str, &spawn_args).await?;
+
+    let bots = target.client.bots().roster().await?;
+    let bot_id = bots
+        .iter()
+        .find(|b| b.name == "skill-bot")
+        .ok_or("expected spawned skill-bot")?
+        .id
+        .clone();
+    let id_str = bot_id.to_string();
+
+    let p0 = fetch_bot_policy(target, &bot_id).await?;
+    assert!(p0.allows_capability("ws__exec", "ws", None));
+    assert!(!p0.allows_capability("other__exec", "other", None));
+    assert!(p0.allows_skill("pdf-editor", None) && !p0.allows_skill("quick-note", None));
+
+    // Patching `--skill` alone preserves `--group ws` in `"mount"`.
+    let patch_skills = [
+        "bot",
+        "patch",
+        &id_str,
+        "--skill",
+        "pdf-editor",
+        "--skill",
+        "quick-note",
+    ];
+    run_cli(cli_dir_str, &patch_skills).await?;
+    let p1 = fetch_bot_policy(target, &bot_id).await?;
+    assert!(p1.allows_capability("ws__exec", "ws", None));
+    assert!(!p1.allows_capability("other__exec", "other", None));
+    assert!(p1.allows_skill("pdf-editor", None) && p1.allows_skill("quick-note", None));
+
+    // `--clear-groups` clears capability restriction while preserving `skills`.
+    run_cli(cli_dir_str, &["bot", "patch", &id_str, "--clear-groups"]).await?;
+    let p2 = fetch_bot_policy(target, &bot_id).await?;
+    assert!(p2.allows_capability("other__exec", "other", None));
+    assert!(p2.allows_skill("pdf-editor", None) && !p2.allows_skill("unmounted", None));
+
+    // `--clear-skills` removes the now-empty `"mount"` layer completely.
+    run_cli(cli_dir_str, &["bot", "patch", &id_str, "--clear-skills"]).await?;
+    let p3 = fetch_bot_policy(target, &bot_id).await?;
+    assert!(!p3.layers.contains_key(sdk::MOUNT_POLICY_LAYER));
+    assert!(p3.allows_skill("unmounted", None));
+    Ok(())
+}

@@ -292,7 +292,7 @@ pub struct SkillPutFile {
     pub executable: bool,
 }
 
-/// Upsert payload for Control Plane `"skill.put"` and Bot built-in `install_skill`.
+/// Upsert payload for Control Plane `"skill.put"`.
 ///
 /// Exactly one of `content` (single-file `SKILL.md` text shorthand) or non-empty `files`
 /// (multi-file Git-style content-addressed tree) must be provided.
@@ -309,4 +309,162 @@ pub struct SkillPutRequest {
     /// Single-file shorthand writing UTF-8 text directly as `"SKILL.md"`.
     #[serde(default)]
     pub content: Option<String>,
+}
+
+/// Optional `agentskills.io` metadata extracted from leading `--- ... ---` YAML frontmatter in `SKILL.md`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SkillFrontmatter {
+    /// Optional skill identifier declared in frontmatter `name:`.
+    pub name: Option<String>,
+    /// Optional Tier-1 summary declared in frontmatter `description:`.
+    pub description: Option<String>,
+}
+
+/// Parses leading `--- ... ---` YAML frontmatter (`name`, `description`) from a `SKILL.md` document.
+///
+/// Handles UTF-8 BOM, `\r\n` / `\n` line endings, single/double quoted strings, and YAML folded
+/// (`>`, `>-`, `>+`) or literal (`|`, `|-`, `|+`) multi-line block scalars with zero external YAML
+/// dependencies. Returns empty fields when no valid closing frontmatter fence is found.
+#[must_use]
+pub fn parse_skill_frontmatter(markdown: &str) -> SkillFrontmatter {
+    let body = markdown.strip_prefix('\u{feff}').unwrap_or(markdown);
+    let mut lines = body.lines();
+    let Some(first) = lines.next() else {
+        return SkillFrontmatter::default();
+    };
+    if first.trim() != "---" {
+        return SkillFrontmatter::default();
+    }
+
+    let mut fm_lines = Vec::new();
+    let mut closed = false;
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed == "---" || trimmed == "..." {
+            closed = true;
+            break;
+        }
+        fm_lines.push(line);
+    }
+    if !closed {
+        return SkillFrontmatter::default();
+    }
+
+    let mut out = SkillFrontmatter::default();
+    let mut idx = 0_usize;
+    while idx < fm_lines.len() {
+        let line = fm_lines[idx];
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('#')
+            || line.starts_with(' ')
+            || line.starts_with('\t')
+        {
+            idx += 1;
+            continue;
+        }
+        let Some((raw_key, raw_val)) = line.split_once(':') else {
+            idx += 1;
+            continue;
+        };
+        let key = raw_key.trim();
+        let val_trimmed = raw_val.trim();
+        let (parsed, next_idx) = if matches!(val_trimmed, ">" | ">-" | ">+" | "|" | "|-" | "|+") {
+            let folded = val_trimmed.starts_with('>');
+            parse_yaml_block_scalar(&fm_lines, idx + 1, folded)
+        } else {
+            (unquote_yaml_scalar(val_trimmed), idx + 1)
+        };
+        idx = next_idx;
+
+        let clean = parsed.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        match key {
+            "name" => out.name = Some(clean.to_owned()),
+            "description" => out.description = Some(clean.to_owned()),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn parse_yaml_block_scalar(lines: &[&str], start: usize, folded: bool) -> (String, usize) {
+    let mut collected = Vec::new();
+    let mut block_indent: Option<usize> = None;
+    let mut idx = start;
+    while idx < lines.len() {
+        let line = lines[idx];
+        if line.trim().is_empty() {
+            collected.push("");
+            idx += 1;
+            continue;
+        }
+        let indent = line
+            .bytes()
+            .take_while(|b| *b == b' ' || *b == b'\t')
+            .count();
+        if indent == 0 {
+            break;
+        }
+        let base = *block_indent.get_or_insert(indent);
+        let strip = indent.min(base);
+        collected.push(&line[strip..]);
+        idx += 1;
+    }
+
+    while collected.last().is_some_and(|s| s.is_empty()) {
+        collected.pop();
+    }
+
+    if !folded {
+        return (collected.join("\n"), idx);
+    }
+
+    let mut out = String::new();
+    let mut pending_blank = false;
+    for seg in collected {
+        let trimmed = seg.trim();
+        if trimmed.is_empty() {
+            pending_blank = !out.is_empty();
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(if pending_blank { '\n' } else { ' ' });
+        }
+        pending_blank = false;
+        out.push_str(trimmed);
+    }
+    (out, idx)
+}
+
+fn unquote_yaml_scalar(raw: &str) -> String {
+    if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
+        let inner = &raw[1..raw.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some('r') => out.push('\r'),
+                    Some('"') => out.push('"'),
+                    Some('\\') | None => out.push('\\'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        return out;
+    }
+    if raw.len() >= 2 && raw.starts_with('\'') && raw.ends_with('\'') {
+        return raw[1..raw.len() - 1].replace("''", "'");
+    }
+    raw.to_owned()
 }

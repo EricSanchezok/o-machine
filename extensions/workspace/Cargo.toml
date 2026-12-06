@@ -46,6 +46,7 @@ host = [
     "dep:bytes",
     "dep:cap-std",
     "dep:clap",
+    "dep:futures-util",
     "sdk/ext-daemon",
     "host/process",
     "dep:infer",
@@ -72,6 +73,7 @@ clap = { workspace = true, optional = true }
 async-trait = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 cap-std = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
 infer = { workspace = true, optional = true }
 process-wrap = { workspace = true, optional = true, features = ["tokio1", "process-group", "job-object", "kill-on-drop"] }
 rand = { workspace = true, optional = true }

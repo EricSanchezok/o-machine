@@ -10,8 +10,8 @@ use proto::permissions::{
 };
 use proto::skill::{
     MAX_SKILL_DESCRIPTION_CHARS, MAX_SKILL_FILES, MAX_SKILL_TOTAL_BYTES, SKILL_ENTRY_FILE,
-    SkillFile, SkillListResponse, SkillPutFile, SkillPutRequest, SkillRecord,
-    is_valid_sha256_digest, is_valid_skill_file_path, is_valid_skill_name,
+    SkillFile, SkillFrontmatter, SkillListResponse, SkillPutFile, SkillPutRequest, SkillRecord,
+    is_valid_sha256_digest, is_valid_skill_file_path, is_valid_skill_name, parse_skill_frontmatter,
 };
 use proto::{BlobId, BotId, ExtensionId, SourceId};
 use serde_json::json;
@@ -237,4 +237,54 @@ fn observe_topic_skills_and_reserved_skill_namespace_contracts() -> TestResult {
     let rt: ObserveEvent = serde_json::from_str(&serde_json::to_string(&ev)?)?;
     assert_eq!(rt, ev);
     Ok(())
+}
+
+#[test]
+fn parse_skill_frontmatter_handles_single_quoted_multiline_bom_and_edge_cases() {
+    let basic =
+        "---\nname: pdf-report\ndescription: Generate structured PDF reports\n---\n# Body\n";
+    assert_eq!(
+        parse_skill_frontmatter(basic),
+        SkillFrontmatter {
+            name: Some("pdf-report".to_owned()),
+            description: Some("Generate structured PDF reports".to_owned()),
+        }
+    );
+
+    let bom_crlf_quoted = "\u{feff}---\r\n# comment\r\nname: \"aws-cdk\"\r\ndescription: 'Deploy \"L2\" stacks'\r\nunknown: ignored\r\n---\r\nBody";
+    assert_eq!(
+        parse_skill_frontmatter(bom_crlf_quoted),
+        SkillFrontmatter {
+            name: Some("aws-cdk".to_owned()),
+            description: Some("Deploy \"L2\" stacks".to_owned()),
+        }
+    );
+
+    let folded = "---\nname: data-ops\ndescription: >-\n  Run nightly ETL checks\n  and publish audit summaries.\n...\n# Docs";
+    assert_eq!(
+        parse_skill_frontmatter(folded),
+        SkillFrontmatter {
+            name: Some("data-ops".to_owned()),
+            description: Some("Run nightly ETL checks and publish audit summaries.".to_owned()),
+        }
+    );
+
+    let literal = "---\nname: code-review\ndescription: |\n  Line one\n  Line two\n---\n";
+    assert_eq!(
+        parse_skill_frontmatter(literal),
+        SkillFrontmatter {
+            name: Some("code-review".to_owned()),
+            description: Some("Line one\nLine two".to_owned()),
+        }
+    );
+
+    // Missing or unclosed frontmatter gracefully returns empty fields.
+    assert_eq!(
+        parse_skill_frontmatter("# Plain markdown without frontmatter"),
+        SkillFrontmatter::default()
+    );
+    assert_eq!(
+        parse_skill_frontmatter("---\nname: unclosed\ndescription: oops\n"),
+        SkillFrontmatter::default()
+    );
 }

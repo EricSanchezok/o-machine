@@ -31,6 +31,10 @@ pub mod platform;
 #[cfg(feature = "host")]
 pub mod proc_manager;
 #[cfg(feature = "host")]
+pub mod skill_sync;
+#[cfg(feature = "host")]
+pub mod skill_tools;
+#[cfg(feature = "host")]
 pub mod spool;
 
 #[cfg(feature = "host")]
@@ -45,18 +49,25 @@ pub use contract::{
     DEFAULT_KILL_GRACE_MS, DEFAULT_MAX_EXITED_RETAINED, DEFAULT_MAX_SPOOL_FILE_BYTES,
     DEFAULT_PIPE_DRAIN_GRACE_MS, DEFAULT_PROGRESS_HEARTBEAT_MS, DEFAULT_RAM_RING_BYTES,
     DEFAULT_WORKSPACE_GROUP, DEFAULT_YIELD_MS, ProcessCounts, ProcessState, ProcessSummary, Result,
-    SandboxLevel, SandboxMode, SandboxReport, TOOL_EXEC, TOOL_PROC, TOOL_PULL_BLOB, TOOL_PUSH_BLOB,
-    WORKSPACE_CONTROL_NAMESPACE, WorkspaceConfig, WorkspaceError, WorkspaceKillReport,
-    WorkspaceKillRequest, WorkspaceLimits, WorkspaceMount, WorkspaceMountStatus,
-    WorkspaceProcsReport, WorkspaceProcsRequest, WorkspaceStatusReport,
+    SandboxLevel, SandboxMode, SandboxReport, TOOL_DELETE_SKILL, TOOL_EXEC, TOOL_INSTALL_SKILL,
+    TOOL_PROC, TOOL_PULL_BLOB, TOOL_PUSH_BLOB, WORKSPACE_CONTROL_NAMESPACE, WorkspaceConfig,
+    WorkspaceError, WorkspaceKillReport, WorkspaceKillRequest, WorkspaceLimits, WorkspaceMount,
+    WorkspaceMountStatus, WorkspaceProcsReport, WorkspaceProcsRequest, WorkspaceStatusReport,
 };
 #[cfg(feature = "host")]
 pub use handler::WorkspaceManager;
 #[cfg(feature = "host")]
-pub use path::WorkspaceDir;
+pub use path::{CollectedWorkspaceFile, WorkspaceDir};
 #[cfg(feature = "host")]
 pub use proc_manager::{
     ExecRequest, ExecResponse, ProcRequest, ProcResponse, ProcessManager, ProcessManagerConfig,
+};
+#[cfg(feature = "host")]
+pub use skill_sync::{SkillSyncSnapshot, SkillSyncer};
+#[cfg(feature = "host")]
+pub use skill_tools::{
+    DeleteSkillRequest, DeleteSkillResponse, InstallSkillRequest, InstallSkillResponse,
+    delete_skill, install_skill,
 };
 #[cfg(feature = "host")]
 pub use spool::{CrFolder, IncrementalOutputSlice, InlineOutputSnapshot, OutputSpool, SpoolConfig};

@@ -280,11 +280,13 @@ pub enum SyscallScope {
     Secrets,
     /// Domain-separated HSM signing (`identity.sign`) under the host's active Ed25519 identity key.
     IdentitySign,
+    /// Cloud-authoritative Skill catalog mutations (`skill.{put,delete}`).
+    Skills,
 }
 
 impl SyscallScope {
     /// All canonical Syscall scopes in deterministic display order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Storage,
         Self::TimelineSubmit,
         Self::TimelineRead,
@@ -293,6 +295,7 @@ impl SyscallScope {
         Self::Inference,
         Self::Secrets,
         Self::IdentitySign,
+        Self::Skills,
     ];
 
     /// Stable lowercase label matching serde and `extension.toml`.
@@ -308,6 +311,7 @@ impl SyscallScope {
             Self::Inference => "inference",
             Self::Secrets => "secrets",
             Self::IdentitySign => "identity_sign",
+            Self::Skills => "skills",
         }
     }
 }

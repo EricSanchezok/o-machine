@@ -11,7 +11,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use om_ext_workspace::env::{build_sanitized_child_env, resolve_default_spool_dir_from};
+use om_ext_workspace::env::{
+    build_sanitized_child_env, resolve_default_skills_dir_from, resolve_default_spool_dir_from,
+};
 use om_ext_workspace::path::sanitize_relative_path;
 use om_ext_workspace::platform::{
     LandlockRuleKind, build_linux_sandbox_plan, classify_landlock_rule, parse_cgroup_oom_kill_count,
@@ -322,6 +324,7 @@ fn linux_sandbox_plan_landlock_rule_classification_and_cgroup_parser() {
         Path::new("/workspace/sub").to_path_buf(),
         Path::new("/workspace"),
         Path::new("/tmp/om-spool/p1"),
+        Some(Path::new("/var/lib/om-skills")),
         SandboxMode::Auto,
     );
     assert!(plan.enable_landlock);
@@ -334,6 +337,17 @@ fn linux_sandbox_plan_landlock_rule_classification_and_cgroup_parser() {
     assert!(
         plan.read_write_paths
             .contains(&Path::new("/tmp/om-spool/p1").to_path_buf())
+    );
+    assert!(
+        !plan
+            .read_write_paths
+            .contains(&Path::new("/var/lib/om-skills").to_path_buf()),
+        "skills_dir must NEVER be mounted read-write in Linux Landlock"
+    );
+    assert!(
+        plan.read_only_paths
+            .contains(&Path::new("/var/lib/om-skills").to_path_buf()),
+        "skills_dir must be explicitly mounted read-only in Linux Landlock"
     );
     assert!(
         plan.read_only_paths
@@ -351,6 +365,7 @@ fn linux_sandbox_plan_landlock_rule_classification_and_cgroup_parser() {
         Path::new("/workspace").to_path_buf(),
         Path::new("/workspace"),
         Path::new("/tmp/om-spool/p2"),
+        None,
         SandboxMode::None,
     );
     assert!(!disabled.enable_landlock);
@@ -422,6 +437,67 @@ fn default_spool_dir_prefers_xdg_or_home_outside_shared_tmp() {
 
     let from_fallback = resolve_default_spool_dir_from(|_| None, fallback);
     assert_eq!(from_fallback, Path::new("/tmp/om-ext-workspace/spools"));
+
+    let skills_from_state = resolve_default_skills_dir_from(
+        |k| (k == "XDG_STATE_HOME").then(|| "/home/ws/.local/state".to_owned()),
+        fallback,
+    );
+    assert_eq!(
+        skills_from_state,
+        Path::new("/home/ws/.local/state/om-ext-workspace/skills")
+    );
+    assert_eq!(
+        resolve_default_skills_dir_from(|_| None, fallback),
+        Path::new("/tmp/om-ext-workspace/skills")
+    );
+}
+
+#[test]
+fn workspace_dir_collect_skill_tree_filters_git_preserves_exec_and_rejects_symlinks() -> TestResult
+{
+    let tmp = tempfile::tempdir()?;
+    let ws_root = tmp.path().join("ws");
+    let skill = ws_root.join("my-skill");
+    std::fs::create_dir_all(skill.join("scripts"))?;
+    std::fs::create_dir_all(skill.join(".git"))?;
+    std::fs::write(skill.join("SKILL.md"), "# My Skill\n")?;
+    std::fs::write(skill.join("scripts/run.sh"), "#!/bin/sh\necho hi\n")?;
+    std::fs::write(skill.join(".git/HEAD"), "ref: refs/heads/main\n")?;
+    std::fs::write(skill.join(".DS_Store"), b"junk")?;
+    std::fs::write(ws_root.join("single.md"), "# Single\n")?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(
+            skill.join("scripts/run.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )?;
+    }
+
+    let dir = WorkspaceDir::open(&ws_root)?;
+    let files = dir.collect_skill_tree("my-skill", 64, 1024 * 1024)?;
+    let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, vec!["SKILL.md", "scripts/run.sh"]);
+    #[cfg(unix)]
+    assert!(files[1].executable);
+    assert!(!files[0].executable);
+
+    let single = dir.collect_skill_tree("single.md", 64, 1024 * 1024)?;
+    assert_eq!(single.len(), 1);
+    assert_eq!(single[0].path, "SKILL.md");
+
+    #[cfg(unix)]
+    {
+        let outside = tmp.path().join("secret.txt");
+        std::fs::write(&outside, b"secret")?;
+        std::os::unix::fs::symlink(&outside, skill.join("leak.txt"))?;
+        assert!(matches!(
+            dir.collect_skill_tree("my-skill", 64, 1024 * 1024),
+            Err(WorkspaceError::PathViolation(_))
+        ));
+    }
+    Ok(())
 }
 
 #[test]

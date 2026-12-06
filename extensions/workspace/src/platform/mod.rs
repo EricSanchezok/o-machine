@@ -34,6 +34,8 @@ pub struct LaunchSpec {
     pub workspace_root: PathBuf,
     /// Private per-process temporary directory (`TMPDIR` + isolated child `HOME` at `<temp_dir>/home`, strictly outside user workdirs).
     pub temp_dir: PathBuf,
+    /// Optional read-only synced skills root exposed as `$OM_SKILLS_DIR` and confined RO in Landlock.
+    pub skills_dir: Option<PathBuf>,
     /// Sanitized environment variables (already stripped of `OMACHINE_*` and secrets).
     pub env: BTreeMap<String, String>,
     /// When `true`, keeps `stdin` piped for `proc(input=...)`; otherwise binds `Stdio::null()`.
@@ -152,12 +154,16 @@ pub fn build_linux_sandbox_plan(
     cwd: PathBuf,
     workspace_root: &Path,
     temp_dir: &Path,
+    skills_dir: Option<&Path>,
     sandbox_mode: SandboxMode,
 ) -> LinuxSandboxPlan {
-    let read_only_paths = LINUX_LANDLOCK_RO_DEFAULTS
+    let mut read_only_paths: Vec<PathBuf> = LINUX_LANDLOCK_RO_DEFAULTS
         .iter()
         .map(PathBuf::from)
         .collect();
+    if let Some(dir) = skills_dir {
+        push_unique_path(&mut read_only_paths, dir.to_path_buf());
+    }
     let mut read_write_paths: Vec<PathBuf> = LINUX_LANDLOCK_RW_DEFAULTS
         .iter()
         .map(PathBuf::from)

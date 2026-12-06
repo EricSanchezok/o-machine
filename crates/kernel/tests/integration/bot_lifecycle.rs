@@ -1476,14 +1476,7 @@ async fn bot_policy_enforces_layered_and_capabilities_context_isolation_and_runt
         .ok_or("missing scoped bot inference request")?;
     assert_eq!(
         bot_req.capability_names,
-        vec![
-            "cal__free_slots",
-            "delete_skill",
-            "install_skill",
-            "read_blob",
-            "read_skill",
-            "talk"
-        ]
+        vec!["cal__free_slots", "read_blob", "read_skill", "talk"]
     );
     let sys_text = concat_parts_text(&bot_req.system);
     assert!(sys_text.contains("CALENDAR_MANUAL"));

@@ -43,7 +43,10 @@ pub(super) async fn handle_control(
         Ok(policy) => policy,
         Err(err) => return error_response(&map_kernel_error(&err)),
     };
-    if !policy.planes.control {
+    // Tokens with `planes.extension` (e.g. remote `PlaneAccess::EXTENSION_ONLY` nodes) may invoke
+    // non-sensitive read-only introspection ops (`skill.list`, `skill.get`, `status`, etc.);
+    // `kernel::gateway::Gateway::handle_control` enforces per-op authorization strictly.
+    if !policy.planes.control && !policy.planes.extension {
         return error_response(&GatewayError::Forbidden(format!(
             "token for '{}' lacks control-plane permission",
             policy.source_id

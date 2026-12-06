@@ -33,10 +33,12 @@ pub use api::{
     BotSpawnRequest, BotTalkRequest, BotsApi, CapabilitySelector, CapabilitySnapshot, ConfigApi,
     CreatePairingRequest, CreatedPairingTicket, EventPage, ExtensionsApi, HookSelector,
     IdentityApi, IdentitySignRequest, IdentitySignature, InferenceApi, InferenceGenerateRequest,
-    InferenceGenerateResult, MOUNT_POLICY_LAYER, PairOptions, PairedClient, PairingApi, PolicyRule,
-    RuntimeApi, SecretsApi, SlotSelector, SlotsApi, StateApi, StateEntry, StateScanPage,
-    StatusSnapshot, TelemetryApi, TimelineApi, TimelineSubmitReceipt, TimelineSubmitRequest,
-    TokensApi,
+    InferenceGenerateResult, LocalSkillFile, MOUNT_POLICY_LAYER, PairOptions, PairedClient,
+    PairingApi, PolicyRule, RuntimeApi, SecretsApi, SkillFile, SkillFrontmatter, SkillListResponse,
+    SkillPutFile, SkillPutRequest, SkillPutTreeOutcome, SkillRecord, SkillSelector, SkillSummary,
+    SkillsApi, SlotSelector, SlotsApi, StateApi, StateEntry, StateScanPage, StatusSnapshot,
+    TelemetryApi, TimelineApi, TimelineSubmitReceipt, TimelineSubmitRequest, TokensApi,
+    parse_skill_frontmatter,
 };
 pub use data::{DataConnection, DataEvent, ResilientDataConnection};
 pub use extension::{

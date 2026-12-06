@@ -101,7 +101,7 @@ async fn run_status(client: &OMachineClient, json_mode: bool, color: ColorMode) 
 
     println!("{}", render_header("Workspace Status", color));
     let level = format!("{:?}", report.sandbox.effective_level);
-    let rows = vec![
+    let mut rows = vec![
         (
             "Host",
             format!("{}/{}", report.sandbox.os, report.sandbox.arch),
@@ -114,14 +114,29 @@ async fn run_status(client: &OMachineClient, json_mode: bool, color: ColorMode) 
         ),
         ("Note", report.sandbox.note),
         ("Spool Dir", report.spool_dir),
-        (
-            "Processes",
-            format!(
-                "{} running, {} exited retained",
-                report.running_procs, report.exited_procs
-            ),
-        ),
     ];
+    if let Some(skills_dir) = report.skills_dir {
+        rows.push(("Skills Dir", skills_dir));
+        let root_short = report
+            .synced_root_sha256
+            .as_deref()
+            .map_or("unsynced", |d| d.get(..19).unwrap_or(d));
+        rows.push((
+            "Synced Skills",
+            format!("{} ({root_short})", report.synced_skills),
+        ));
+    }
+    rows.push(("Skill Write", report.allow_skill_write.to_string()));
+    if let Some(err) = report.last_skill_sync_error {
+        rows.push(("Skill Sync Error", err));
+    }
+    rows.push((
+        "Processes",
+        format!(
+            "{} running, {} exited retained",
+            report.running_procs, report.exited_procs
+        ),
+    ));
     println!("{}", render_kv_borderless(&rows, color, terminal_width()));
     if !report.mounts.is_empty() {
         let mount_rows: Vec<Vec<String>> = report

@@ -12,6 +12,7 @@ use host::theme::{ColorMode, muted, render_header, render_kv_table, render_table
 use proto::event::{Event, EventKind};
 use proto::oracle::ModelSpec;
 use proto::runtime::{RuntimeConfigView, StaticSlot};
+use proto::skill::{SkillRecord, SkillSummary};
 use proto::store::{BlobMeta, BotRecord, BotSummary};
 use proto::telemetry::{UsageRecord, UsageSummary};
 use proto::{
@@ -217,6 +218,99 @@ pub fn print_slots_table(slots: &[StaticSlot]) {
         "{}",
         render_table(&["Slot ID", "Size", "Preview"], &rows, &[1, 0], mode)
     );
+}
+
+/// Prints the cloud-authoritative Skill catalog table (`om skill list`).
+pub fn print_skills_table(skills: &[SkillSummary], root_sha256: &str) {
+    let mode = detect_color_mode();
+    let short_root = root_sha256.get(..19).unwrap_or(root_sha256);
+    println!("{}", render_header(&format!("Skills ({short_root})"), mode));
+    if skills.is_empty() {
+        println!("{}", muted("No skills installed.", mode));
+        return;
+    }
+    let rows: Vec<Vec<String>> = skills
+        .iter()
+        .map(|s| {
+            let source = s
+                .source
+                .as_ref()
+                .map_or_else(|| "cloud".to_owned(), ToString::to_string);
+            let digest = s.tree_sha256.get(..19).unwrap_or(&s.tree_sha256).to_owned();
+            vec![
+                s.name.clone(),
+                s.file_count.to_string(),
+                format_bytes(s.total_bytes),
+                source,
+                digest,
+                truncate_single_line(&s.description, 64),
+            ]
+        })
+        .collect();
+    println!(
+        "{}",
+        render_table(
+            &["Name", "Files", "Size", "Source", "Tree", "Description"],
+            &rows,
+            &[1, 2, 3, 4, 0],
+            mode
+        )
+    );
+}
+
+/// Prints detailed metadata, file manifest, and optional UTF-8 content for one [`SkillRecord`].
+pub fn print_skill_inspect(skill: &SkillRecord, content: Option<(&str, &str)>) {
+    let mode = detect_color_mode();
+    let total_bytes: u64 = skill.files.iter().map(|f| f.size_bytes).sum();
+    let source = skill
+        .source
+        .as_ref()
+        .map_or_else(|| "cloud".to_owned(), ToString::to_string);
+    let rows = vec![
+        ("Name", skill.name.clone()),
+        ("Description", skill.description.clone()),
+        ("Source", source),
+        ("Tree SHA-256", skill.tree_sha256.clone()),
+        (
+            "Files",
+            format!("{} ({})", skill.files.len(), format_bytes(total_bytes)),
+        ),
+    ];
+    println!("{}", render_header("Skill Inspect", mode));
+    println!("{}", render_kv_table(&rows, mode));
+
+    let file_rows: Vec<Vec<String>> = skill
+        .files
+        .iter()
+        .map(|f| {
+            let mode_str = if f.executable { "0755" } else { "0644" };
+            vec![
+                f.path.clone(),
+                format_bytes(f.size_bytes),
+                mode_str.to_owned(),
+                f.blob_id
+                    .as_str()
+                    .get(..19)
+                    .unwrap_or(f.blob_id.as_str())
+                    .to_owned(),
+            ]
+        })
+        .collect();
+    println!("\n{}", render_header("Manifest Files", mode));
+    println!(
+        "{}",
+        render_table(
+            &["Path", "Size", "Mode", "Blob"],
+            &file_rows,
+            &[1, 2, 3],
+            mode
+        )
+    );
+
+    if let Some((path, text)) = content {
+        println!("\n{}", render_header(&format!("File: {path}"), mode));
+        println!("{text}");
+    }
 }
 
 /// Prints configured models exposed by the server's `Oracle`.

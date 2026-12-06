@@ -16,7 +16,7 @@ use proto::store::{BotQuery, BotStatus};
 use proto::{BotId, SourceId};
 use sdk::{
     BotPatch, BotPolicy, BotPolicyLayer, BotPolicyPatch, BotSpawnRequest, BotTalkRequest,
-    MOUNT_POLICY_LAYER, OMachineClient,
+    MOUNT_POLICY_LAYER, OMachineClient, PolicyRule,
 };
 use serde_json::json;
 
@@ -147,6 +147,9 @@ pub struct BotSpawnArgs {
     /// Optional capability group(s) mounted in the `"mount"` policy layer (repeatable; always keeps kernel built-ins).
     #[arg(long = "group")]
     pub groups: Vec<String>,
+    /// Optional skill name(s) mounted in the `"mount"` policy layer (repeatable; omit to inherit all skills).
+    #[arg(long = "skill")]
+    pub skills: Vec<String>,
     /// Named policy layer specification `<name>=<json>` (repeatable; full `BotPolicyLayer` JSON).
     #[arg(long = "layer")]
     pub layers: Vec<String>,
@@ -175,9 +178,15 @@ pub struct BotPatchArgs {
     /// Replace the `"mount"` capability layer with these group(s) (repeatable; keeps kernel built-ins).
     #[arg(long = "group", conflicts_with = "clear_groups")]
     pub groups: Vec<String>,
-    /// Remove the `"mount"` capability layer (restores unrestricted mounting unless another layer restricts).
+    /// Remove the `"mount"` capability restriction (preserves mounted skills if any).
     #[arg(long, conflicts_with = "groups")]
     pub clear_groups: bool,
+    /// Replace the `"mount"` skill allowlist with these skill(s) (repeatable).
+    #[arg(long = "skill", conflicts_with = "clear_skills")]
+    pub skills: Vec<String>,
+    /// Remove the `"mount"` skill restriction (preserves mounted capability groups if any).
+    #[arg(long, conflicts_with = "skills")]
+    pub clear_skills: bool,
     /// Upsert a named policy layer `<name>=<json>` (repeatable; replaces that layer atomically).
     #[arg(long = "layer")]
     pub layers: Vec<String>,
@@ -284,16 +293,20 @@ async fn handle_bot_spawn(
 ) -> Result<()> {
     let parts = collect_message_parts(client, args.prompt.as_deref(), &args.attachments).await?;
     let mut layers = parse_policy_layers(&args.layers)?;
-    if !args.groups.is_empty() {
+    if !args.groups.is_empty() || !args.skills.is_empty() {
         if layers.contains_key(MOUNT_POLICY_LAYER) {
             return Err(CliError::InvalidArgument(
-                "cannot specify both --group and --layer mount=...".to_owned(),
+                "cannot combine --group/--skill with --layer mount=...".to_owned(),
             ));
         }
-        layers.insert(
-            MOUNT_POLICY_LAYER.to_owned(),
-            BotPolicyLayer::mount_groups(args.groups),
-        );
+        let mut mount = BotPolicyLayer::default();
+        if !args.groups.is_empty() {
+            mount.capabilities = Some(PolicyRule::allow_groups_with_kernel(args.groups));
+        }
+        if !args.skills.is_empty() {
+            mount.skills = Some(PolicyRule::allow_skills(args.skills));
+        }
+        layers.insert(MOUNT_POLICY_LAYER.to_owned(), mount);
     }
     let has_custom_policy = !layers.is_empty() || args.no_roster;
     let policy = has_custom_policy.then_some(BotPolicy {
@@ -351,20 +364,42 @@ async fn handle_bot_patch(
         }
         layers.insert(name.to_owned(), None);
     }
-    if args.clear_groups || !args.groups.is_empty() {
+    let touches_mount = args.clear_groups
+        || !args.groups.is_empty()
+        || args.clear_skills
+        || !args.skills.is_empty();
+    if touches_mount {
         if layers.contains_key(MOUNT_POLICY_LAYER) {
             return Err(CliError::InvalidArgument(
-                "cannot combine --group/--clear-groups with --layer/--clear-layer mount".to_owned(),
+                "cannot combine --group/--clear-groups/--skill/--clear-skills with --layer/--clear-layer mount"
+                    .to_owned(),
             ));
         }
+        let existing = client.bots().get(&bot_id).await?.ok_or_else(|| {
+            CliError::Gateway(sdk::GatewayError::NotFound(format!(
+                "bot '{bot_id}' not found"
+            )))
+        })?;
+        let mut mount = existing
+            .policy
+            .layers
+            .get(MOUNT_POLICY_LAYER)
+            .cloned()
+            .unwrap_or_default();
         if args.clear_groups {
-            layers.insert(MOUNT_POLICY_LAYER.to_owned(), None);
-        } else {
-            layers.insert(
-                MOUNT_POLICY_LAYER.to_owned(),
-                Some(BotPolicyLayer::mount_groups(args.groups)),
-            );
+            mount.capabilities = None;
+        } else if !args.groups.is_empty() {
+            mount.capabilities = Some(PolicyRule::allow_groups_with_kernel(args.groups));
         }
+        if args.clear_skills {
+            mount.skills = None;
+        } else if !args.skills.is_empty() {
+            mount.skills = Some(PolicyRule::allow_skills(args.skills));
+        }
+        layers.insert(
+            MOUNT_POLICY_LAYER.to_owned(),
+            (!mount.is_empty()).then_some(mount),
+        );
     }
     let policy_patch = BotPolicyPatch {
         layers,

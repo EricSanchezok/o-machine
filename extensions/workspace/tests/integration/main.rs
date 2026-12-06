@@ -34,15 +34,20 @@ use kernel::{Kernel, KernelConfig, SystemClock};
 use om_ext_workspace::env::capture_sanitized_child_env;
 use om_ext_workspace::{
     ExecRequest, ProcRequest, ProcessManager, ProcessManagerConfig, ProcessState, PullBlobRequest,
-    PushBlobRequest, SandboxMode, WORKSPACE_CONTROL_NAMESPACE, WorkspaceConfig,
-    WorkspaceControlClient as _, WorkspaceDir, WorkspaceError, WorkspaceKillRequest,
-    WorkspaceLimits, WorkspaceManager, WorkspaceMount, WorkspaceProcsRequest, pull_blob, push_blob,
+    PushBlobRequest, SandboxMode, TOOL_DELETE_SKILL, TOOL_INSTALL_SKILL,
+    WORKSPACE_CONTROL_NAMESPACE, WorkspaceConfig, WorkspaceControlClient as _, WorkspaceDir,
+    WorkspaceError, WorkspaceKillRequest, WorkspaceLimits, WorkspaceManager, WorkspaceMount,
+    WorkspaceProcsRequest, pull_blob, push_blob,
 };
 use proto::capability::{CapabilityCall, encode_remote_capability_name};
-use proto::event::{AssistantTurn, BlobData, EventKind, Part, Source};
+use proto::event::{AssistantTurn, BlobData, EventKind, Part, Priority, Source};
 use proto::observe::{ObserveFilter, ObserveTopic};
+use proto::skill::{SkillPutFile, SkillPutRequest};
 use proto::wire::{EXTENSION_PROTOCOL_VERSION, ExtensionRegistration};
-use proto::{Actor, BlobId, BotId, PlaneAccess, SourceId};
+use proto::{
+    Actor, BlobId, BotId, ExtensionId, ExtensionPermissions, PlaneAccess, SourceId, SyscallScope,
+    UpcallKind,
+};
 use sdk::{CancelToken, ClientConfig, ExtensionClient, OMachineClient};
 use serde_json::{Value, json};
 use storage::StorageBundle;
@@ -71,6 +76,7 @@ fn make_local_manager(
         group: "ws".to_owned(),
         workspace_dir,
         spool_dir,
+        skills_dir: None,
         child_env: capture_sanitized_child_env(&[]),
         sandbox_mode: SandboxMode::None,
         self_exe: None,
@@ -606,6 +612,9 @@ impl SidecarE2eHarness {
                 WorkspaceMount::new("work_b", &ws_b, Some("Secondary sandbox B".to_owned()))?,
             ],
             spool_dir,
+            skills_dir: None,
+            omachine: None,
+            allow_skill_write: false,
             child_env: capture_sanitized_child_env(&[]),
             sandbox_mode: SandboxMode::Auto,
             self_exe: None,
@@ -950,5 +959,486 @@ async fn child_home_is_isolated_outside_workspace_root() -> TestResult {
     );
 
     pm.shutdown().await;
+    Ok(())
+}
+
+#[cfg(unix)]
+struct SkillWorkspaceNode {
+    manager: Arc<WorkspaceManager>,
+    skills_dir: std::path::PathBuf,
+    shutdown: CancelToken,
+    task: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(unix)]
+struct SkillNodeSpec<'a> {
+    endpoint: &'a str,
+    token: &'a str,
+    source_id: SourceId,
+    workdir: &'a std::path::Path,
+    spool_dir: &'a std::path::Path,
+    skills_dir: &'a std::path::Path,
+    allow_skill_write: bool,
+    control_namespace: bool,
+}
+
+#[cfg(unix)]
+impl SkillWorkspaceNode {
+    async fn start(kernel: &Kernel, spec: SkillNodeSpec<'_>) -> Result<Self, Box<dyn Error>> {
+        let client = OMachineClient::new(ClientConfig::new(spec.endpoint, spec.token))?;
+        let manager = Arc::new(WorkspaceManager::new(WorkspaceConfig {
+            mounts: vec![WorkspaceMount::new("ws", spec.workdir, None)?],
+            spool_dir: spec.spool_dir.to_path_buf(),
+            skills_dir: Some(spec.skills_dir.to_path_buf()),
+            omachine: Some(client.clone()),
+            allow_skill_write: spec.allow_skill_write,
+            child_env: capture_sanitized_child_env(&[]),
+            sandbox_mode: SandboxMode::None,
+            self_exe: None,
+            reap_on_bot_close: true,
+            limits: WorkspaceLimits::default(),
+        })?);
+        let registration = ExtensionRegistration {
+            protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
+            source: Source::new(spec.source_id.clone(), "extension"),
+            capability_groups: manager.capability_groups(),
+            hooks: Vec::new(),
+            observe: Some(ObserveFilter::topics([
+                ObserveTopic::Skills,
+                ObserveTopic::Bots,
+            ])),
+            control_namespaces: if spec.control_namespace {
+                vec![WORKSPACE_CONTROL_NAMESPACE.to_owned()]
+            } else {
+                Vec::new()
+            },
+        };
+        let ext_client = ExtensionClient::connect(client, registration);
+        let shutdown = CancelToken::new();
+        let shutdown_bg = shutdown.clone();
+        let mgr_bg = Arc::clone(&manager);
+        let task = tokio::spawn(async move {
+            ext_client.run(mgr_bg, shutdown_bg).await;
+        });
+
+        for _ in 0..80 {
+            if kernel
+                .gateway()
+                .extension_session_epoch(&spec.source_id)
+                .is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            kernel
+                .gateway()
+                .extension_session_epoch(&spec.source_id)
+                .is_some(),
+            "workspace node '{}' failed to register",
+            spec.source_id
+        );
+        Ok(Self {
+            manager,
+            skills_dir: spec.skills_dir.to_path_buf(),
+            shutdown,
+            task,
+        })
+    }
+
+    async fn wait_for_root(&self, expected_root: &str) -> TestResult {
+        for _ in 0..120 {
+            let snap = self
+                .manager
+                .skill_sync()
+                .ok_or("expected SkillSyncer")?
+                .snapshot();
+            if snap.root_sha256.as_deref() == Some(expected_root) && snap.last_error.is_none() {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        Err(format!(
+            "timed out waiting for skills_dir '{}' to sync root '{expected_root}'",
+            self.skills_dir.display()
+        )
+        .into())
+    }
+
+    async fn shutdown(self) {
+        self.shutdown.cancel();
+        let _ = self.task.await;
+        self.manager.shutdown().await;
+    }
+}
+
+#[cfg(unix)]
+struct BotToolDriver {
+    kernel: Arc<Kernel>,
+    bundle: StorageBundle,
+    oracle: Arc<ScriptedOracle>,
+    bot_id: BotId,
+    next_call: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(unix)]
+impl BotToolDriver {
+    async fn spawn(
+        kernel: Arc<Kernel>,
+        bundle: StorageBundle,
+        oracle: Arc<ScriptedOracle>,
+    ) -> Result<Self, Box<dyn Error>> {
+        let bot = kernel
+            .bots()
+            .spawn(
+                &BotSender::Agent(Caller::Foreground),
+                "skill-e2e-bot".to_owned(),
+                "Workspace skill E2E runner".to_owned(),
+                None,
+                None,
+                None,
+            )
+            .await?;
+        Ok(Self {
+            kernel,
+            bundle,
+            oracle,
+            bot_id: bot.id,
+            next_call: std::sync::atomic::AtomicU64::new(1),
+        })
+    }
+
+    async fn call_json(&self, cap_name: &str, args: Value) -> Result<Value, Box<dyn Error>> {
+        let seq = self
+            .next_call
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let call_id = format!("skill_e2e_{seq}");
+        {
+            let mut turns = self
+                .oracle
+                .turns
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            turns.push_back(vec![CapabilityCall {
+                call_id: call_id.clone(),
+                name: cap_name.to_owned(),
+                args,
+            }]);
+            turns.push_back(Vec::new());
+        }
+        self.kernel
+            .bots()
+            .talk(
+                &BotSender::Agent(Caller::Foreground),
+                &self.bot_id,
+                vec![Part::text(format!("run {call_id}"))],
+                Priority::Normal,
+            )
+            .await?;
+
+        for _ in 0..160 {
+            let events = self
+                .bundle
+                .events
+                .list_since(Timeline::Bot(self.bot_id.as_str()), 0, 200)
+                .await?;
+            let found = events.iter().find_map(|ev| match &ev.kind {
+                EventKind::CapabilityResult {
+                    call_id: cid,
+                    parts,
+                    is_error,
+                } if cid == &call_id => Some((*is_error, parts.clone())),
+                _ => None,
+            });
+            if let Some((is_error, parts)) = found
+                && let Some(rec) = self.kernel.bots().get(&self.bot_id).await?
+                && rec.status == BotStatus::Idle
+            {
+                assert!(
+                    !is_error,
+                    "capability '{cap_name}' failed in Bot turn: {parts:?}"
+                );
+                let text = parts
+                    .iter()
+                    .find_map(|p| match p {
+                        Part::Text { text } => Some(text.as_str()),
+                        Part::Blob { .. } | Part::Data { .. } => None,
+                    })
+                    .ok_or("expected JSON text response")?;
+                return Ok(serde_json::from_str(text)?);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        Err(format!("timed out waiting for Bot capability '{cap_name}'").into())
+    }
+}
+
+#[cfg(unix)]
+async fn seed_pre_seeded_skill(
+    kernel: &Kernel,
+    bundle: &StorageBundle,
+) -> Result<String, Box<dyn Error>> {
+    let seed_md = bundle
+        .blobs
+        .put(BlobData::new(
+            "text/markdown; charset=utf-8",
+            Some("SKILL.md".to_owned()),
+            Bytes::from_static(b"# Pre-seeded\n"),
+        ))
+        .await?;
+    let seed_sh = bundle
+        .blobs
+        .put(BlobData::new(
+            "text/x-shellscript; charset=utf-8",
+            Some("greet.sh".to_owned()),
+            Bytes::from_static(b"#!/bin/sh\necho \"GREET:$1\"\n"),
+        ))
+        .await?;
+    let _ = kernel
+        .skills()
+        .put(SkillPutRequest {
+            name: "pre-seeded".to_owned(),
+            description: "Pre-seeded greeting skill".to_owned(),
+            files: vec![
+                SkillPutFile {
+                    path: "SKILL.md".to_owned(),
+                    blob_id: seed_md,
+                    executable: false,
+                },
+                SkillPutFile {
+                    path: "scripts/greet.sh".to_owned(),
+                    blob_id: seed_sh,
+                    executable: true,
+                },
+            ],
+            content: None,
+        })
+        .await?;
+    Ok(kernel.skills().root_sha256())
+}
+
+#[cfg(unix)]
+fn register_skill_e2e_tokens(kernel: &Kernel) -> Result<(SourceId, SourceId), Box<dyn Error>> {
+    kernel.gateway().set_memory_token(
+        "tok_admin_skills_ws",
+        TokenPolicy::full(SourceId::new("cli:admin")?),
+    )?;
+
+    let local_ext_id = ExtensionId::new("workspace")?;
+    let mut local_perms = ExtensionPermissions::minimal(local_ext_id.clone());
+    local_perms.upcalls.insert(UpcallKind::Capability);
+    local_perms.upcalls.insert(UpcallKind::Observe);
+    local_perms.upcalls.insert(UpcallKind::Control);
+    local_perms.syscalls.insert(SyscallScope::Storage);
+    local_perms.syscalls.insert(SyscallScope::Skills);
+    local_perms
+        .control_namespaces
+        .insert(WORKSPACE_CONTROL_NAMESPACE.to_owned());
+    kernel
+        .gateway()
+        .set_memory_token("tok_local_ws_skills", TokenPolicy::extension(local_perms))?;
+
+    let remote_source = SourceId::new("node:remote")?;
+    kernel.gateway().set_memory_token(
+        "tok_remote_readonly_ws",
+        TokenPolicy::extension_only(remote_source.clone()),
+    )?;
+    Ok((local_ext_id.source_id(), remote_source))
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn extension_plane_e2e_skill_sync_install_delete_and_remote_readonly() -> TestResult {
+    let tmp = tempdir()?;
+    let bundle = StorageBundle::in_memory();
+    let oracle = Arc::new(ScriptedOracle::new(Vec::new()));
+    let kernel = Arc::new(Kernel::with_clock(
+        KernelConfig::default(),
+        SystemClock::shared(),
+        bundle
+            .clone()
+            .into_kernel_deps(Arc::clone(&oracle) as Arc<dyn Oracle>),
+    ));
+    let initial_root = seed_pre_seeded_skill(&kernel, &bundle).await?;
+    let (local_source, remote_source) = register_skill_e2e_tokens(&kernel)?;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let server = GatewayServer::new(Arc::clone(&kernel), ServerConfig::default());
+    let server_handle = server.clone();
+    let server_task = tokio::spawn(async move { server_handle.serve_listener(listener).await });
+
+    let local_work = tmp.path().join("local/work");
+    let local_skills = tmp.path().join("local/skills");
+    let remote_work = tmp.path().join("remote/work");
+    let remote_skills = tmp.path().join("remote/skills");
+
+    let local_node = SkillWorkspaceNode::start(
+        &kernel,
+        SkillNodeSpec {
+            endpoint: &endpoint,
+            token: "tok_local_ws_skills",
+            source_id: local_source.clone(),
+            workdir: &local_work,
+            spool_dir: &tmp.path().join("local/spools"),
+            skills_dir: &local_skills,
+            allow_skill_write: true,
+            control_namespace: true,
+        },
+    )
+    .await?;
+    let remote_node = SkillWorkspaceNode::start(
+        &kernel,
+        SkillNodeSpec {
+            endpoint: &endpoint,
+            token: "tok_remote_readonly_ws",
+            source_id: remote_source.clone(),
+            workdir: &remote_work,
+            spool_dir: &tmp.path().join("remote/spools"),
+            skills_dir: &remote_skills,
+            allow_skill_write: false,
+            control_namespace: false,
+        },
+    )
+    .await?;
+
+    local_node.wait_for_root(&initial_root).await?;
+    remote_node.wait_for_root(&initial_root).await?;
+    for dir in [&local_skills, &remote_skills] {
+        let entries: Vec<String> = std::fs::read_dir(dir)?
+            .map(|e| Ok::<String, std::io::Error>(e?.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<_, _>>()?;
+        assert_eq!(entries, vec!["pre-seeded"]);
+    }
+
+    let remote_entries: Vec<String> = remote_node.manager.capability_groups()[0]
+        .entries
+        .iter()
+        .map(|e| e.name.clone())
+        .collect();
+    assert!(!remote_entries.iter().any(|n| n == TOOL_INSTALL_SKILL));
+    assert!(!remote_entries.iter().any(|n| n == TOOL_DELETE_SKILL));
+
+    let admin = OMachineClient::new(ClientConfig::new(&endpoint, "tok_admin_skills_ws"))?;
+    let bot = BotToolDriver::spawn(Arc::clone(&kernel), bundle, oracle).await?;
+    verify_workspace_skill_roundtrip(
+        &kernel,
+        &bot,
+        &admin,
+        &local_source,
+        &remote_source,
+        (&local_work, &local_skills),
+        &remote_node,
+    )
+    .await?;
+
+    local_node.shutdown().await;
+    remote_node.shutdown().await;
+    server.shutdown();
+    let _ = server_task.await;
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn verify_workspace_skill_roundtrip(
+    kernel: &Kernel,
+    bot: &BotToolDriver,
+    admin: &OMachineClient,
+    local_source: &SourceId,
+    remote_source: &SourceId,
+    (local_work, local_skills): (&std::path::Path, &std::path::Path),
+    remote_node: &SkillWorkspaceNode,
+) -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let local_exec = encode_remote_capability_name(local_source, "ws", "exec");
+    let local_install = encode_remote_capability_name(local_source, "ws", TOOL_INSTALL_SKILL);
+    let local_delete = encode_remote_capability_name(local_source, "ws", TOOL_DELETE_SKILL);
+    let remote_exec = encode_remote_capability_name(remote_source, "ws", "exec");
+
+    for cap in [&local_exec, &remote_exec] {
+        let out = bot
+            .call_json(
+                cap,
+                json!({ "cmd": "\"$OM_SKILLS_DIR/pre-seeded/scripts/greet.sh\" world" }),
+            )
+            .await?;
+        assert_eq!(out["exit_code"], 0);
+        assert_eq!(out["output"].as_str().map(str::trim), Some("GREET:world"));
+    }
+
+    let authored = local_work.join("drafts/live-tool");
+    std::fs::create_dir_all(authored.join("scripts"))?;
+    std::fs::write(
+        authored.join("SKILL.md"),
+        "---\nname: live-tool\ndescription: Live workspace skill\n---\n# Live Tool\n",
+    )?;
+    std::fs::write(authored.join("scripts/calc.sh"), "#!/bin/sh\necho V1\n")?;
+    std::fs::set_permissions(
+        authored.join("scripts/calc.sh"),
+        std::fs::Permissions::from_mode(0o755),
+    )?;
+
+    let installed_v1 = bot
+        .call_json(&local_install, json!({ "dir": "drafts/live-tool" }))
+        .await?;
+    assert_eq!(installed_v1["skill"]["name"], "live-tool");
+    assert_eq!(installed_v1["uploaded_files"], 2);
+    assert_eq!(installed_v1["reused_files"], 0);
+    assert!(installed_v1["synced_path"].as_str().is_some());
+
+    // Immediate read-your-own-writes on local node (zero sleep).
+    let local_v1 = bot
+        .call_json(
+            &local_exec,
+            json!({ "cmd": "\"$OM_SKILLS_DIR/live-tool/scripts/calc.sh\"" }),
+        )
+        .await?;
+    assert_eq!(local_v1["output"].as_str().map(str::trim), Some("V1"));
+
+    // Remote `EXTENSION_ONLY` node receives `ObserveEvent::SkillsChanged` and syncs live.
+    let v1_root = kernel.skills().root_sha256();
+    remote_node.wait_for_root(&v1_root).await?;
+    let remote_v1 = bot
+        .call_json(
+            &remote_exec,
+            json!({ "cmd": "\"$OM_SKILLS_DIR/live-tool/scripts/calc.sh\"" }),
+        )
+        .await?;
+    assert_eq!(remote_v1["output"].as_str().map(str::trim), Some("V1"));
+
+    // Incremental edit: only 1 file uploaded, 1 reused.
+    std::fs::write(authored.join("scripts/calc.sh"), "#!/bin/sh\necho V2\n")?;
+    let installed_v2 = bot
+        .call_json(&local_install, json!({ "dir": "drafts/live-tool" }))
+        .await?;
+    assert_eq!(installed_v2["uploaded_files"], 1);
+    assert_eq!(installed_v2["reused_files"], 1);
+
+    let v2_root = kernel.skills().root_sha256();
+    remote_node.wait_for_root(&v2_root).await?;
+    let remote_v2 = bot
+        .call_json(
+            &remote_exec,
+            json!({ "cmd": "\"$OM_SKILLS_DIR/live-tool/scripts/calc.sh\"" }),
+        )
+        .await?;
+    assert_eq!(remote_v2["output"].as_str().map(str::trim), Some("V2"));
+
+    let status = admin.workspace_status().await?;
+    assert_eq!(status.synced_skills, 2);
+    assert_eq!(status.synced_root_sha256.as_deref(), Some(v2_root.as_str()));
+    assert!(status.allow_skill_write);
+    assert_eq!(status.last_skill_sync_error, None);
+
+    let deleted = bot
+        .call_json(&local_delete, json!({ "name": "live-tool" }))
+        .await?;
+    assert_eq!(deleted["deleted"], true);
+    assert!(!local_skills.join("live-tool").exists());
+    let final_root = kernel.skills().root_sha256();
+    remote_node.wait_for_root(&final_root).await?;
+    assert!(!remote_node.skills_dir.join("live-tool").exists());
     Ok(())
 }

@@ -2,9 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Kernel built-in orchestration, skill, and communication capabilities:
+//! Kernel built-in orchestration, skill-read, and communication capabilities:
 //! - `Foreground`-exclusive: `spawn`, `patch_bot`, `stop`, `close`, `send`
-//! - `Bot`-exclusive: `read_skill`, `install_skill`, `delete_skill`
+//! - `Bot`-exclusive: `read_skill` (read-only fallback symmetric with `read_blob`)
 //! - `Both` (Foreground + Bots): `talk`, `query_bots`, `read_blob`.
 
 use std::collections::BTreeMap;
@@ -18,7 +18,7 @@ use proto::capability::{
 use proto::event::{AssistantTurn, EventKind, Part, Priority, Source};
 use proto::identity::FieldPatch;
 use proto::policy::{BotPolicyLayer, MOUNT_POLICY_LAYER, PolicyRule};
-use proto::skill::{SkillPutRequest, is_valid_skill_name};
+use proto::skill::is_valid_skill_name;
 use proto::{SourceId, Value};
 use serde_json::json;
 
@@ -33,7 +33,7 @@ use crate::store::{
     pin_event_blobs,
 };
 
-/// Assembles all 11 `"kernel"` built-in `(CapabilityExposure, Arc<dyn Capability>)` pairs.
+/// Assembles all 9 `"kernel"` built-in `(CapabilityExposure, Arc<dyn Capability>)` pairs.
 ///
 /// Built-ins hold [`Weak`] references back to [`BotPool`], [`SkillRegistry`], and [`Gateway`] so
 /// `CapabilityRegistry` never forms strong `Arc` reference cycles with the kernel subsystems that
@@ -76,14 +76,6 @@ pub(crate) fn build_kernel_builtins(
                 Arc::downgrade(skills),
                 Arc::clone(&max_inline_bytes),
             )),
-        ),
-        (
-            CapabilityExposure::Bot,
-            Arc::new(InstallSkillCapability::new(Arc::downgrade(skills))),
-        ),
-        (
-            CapabilityExposure::Bot,
-            Arc::new(DeleteSkillCapability::new(Arc::downgrade(skills))),
         ),
         (
             CapabilityExposure::Both,
@@ -762,114 +754,6 @@ impl Capability for ReadSkillCapability {
                 "files": loaded.files,
             })
             .to_string(),
-        )])
-    }
-}
-
-struct InstallSkillCapability {
-    spec: CapabilitySpec,
-    skills: Weak<SkillRegistry>,
-}
-
-impl InstallSkillCapability {
-    const NAME: &'static str = "install_skill";
-
-    fn new(skills: Weak<SkillRegistry>) -> Self {
-        Self {
-            spec: CapabilitySpec {
-                name: Self::NAME.to_owned(),
-                description: "Create or update a cloud-authoritative Skill in OMS using either single-file 'content' (SKILL.md) or a multi-file 'files' manifest of pre-uploaded BlobIds".to_owned(),
-                params_schema: json!({
-                    "type": "object",
-                    "required": ["name", "description"],
-                    "properties": {
-                        "name": { "type": "string", "description": "Unique skill identifier (1..=64 lowercase ASCII [a-z0-9-])" },
-                        "description": { "type": "string", "description": "Concise Tier-1 summary (1..=1024 chars)" },
-                        "content": { "type": "string", "description": "Single-file SKILL.md UTF-8 text shorthand (mutually exclusive with 'files')" },
-                        "files": {
-                            "type": "array",
-                            "description": "Multi-file tree referencing pre-uploaded BlobIds (must include 'SKILL.md'; mutually exclusive with 'content')",
-                            "items": {
-                                "type": "object",
-                                "required": ["path", "blob_id"],
-                                "properties": {
-                                    "path": { "type": "string" },
-                                    "blob_id": { "type": "string" },
-                                    "executable": { "type": "boolean" }
-                                }
-                            }
-                        }
-                    }
-                }),
-                locks: Vec::new(),
-                interrupt_policy: InterruptPolicy::Cancel,
-            },
-            skills,
-        }
-    }
-}
-
-#[async_trait]
-impl Capability for InstallSkillCapability {
-    fn spec(&self) -> &CapabilitySpec {
-        &self.spec
-    }
-
-    async fn invoke(&self, args: Value, ctx: InvokeContext) -> Result<Vec<Part>> {
-        let req: SkillPutRequest = serde_json::from_value(args).map_err(|e| {
-            KernelError::InvalidArgument(format!("invalid skill install args: {e}"))
-        })?;
-        let clean_name = validate_builtin_skill_name(&req.name)?;
-        let skills = upgrade_skills(&self.skills)?;
-        ensure_bot_skill_allowed(&ctx, &skills, clean_name)?;
-
-        let record = skills.put(req).await?;
-        Ok(vec![Part::text(json!({ "skill": record }).to_string())])
-    }
-}
-
-struct DeleteSkillCapability {
-    spec: CapabilitySpec,
-    skills: Weak<SkillRegistry>,
-}
-
-impl DeleteSkillCapability {
-    const NAME: &'static str = "delete_skill";
-
-    fn new(skills: Weak<SkillRegistry>) -> Self {
-        Self {
-            spec: CapabilitySpec {
-                name: Self::NAME.to_owned(),
-                description: "Remove a cloud-authoritative Skill from OMS by name".to_owned(),
-                params_schema: json!({
-                    "type": "object",
-                    "required": ["name"],
-                    "properties": {
-                        "name": { "type": "string", "description": "Target skill name to delete" }
-                    }
-                }),
-                locks: Vec::new(),
-                interrupt_policy: InterruptPolicy::Cancel,
-            },
-            skills,
-        }
-    }
-}
-
-#[async_trait]
-impl Capability for DeleteSkillCapability {
-    fn spec(&self) -> &CapabilitySpec {
-        &self.spec
-    }
-
-    async fn invoke(&self, args: Value, ctx: InvokeContext) -> Result<Vec<Part>> {
-        let clean_name = validate_builtin_skill_name(required_str(&args, "name")?)?;
-        let skills = upgrade_skills(&self.skills)?;
-        ensure_bot_skill_allowed(&ctx, &skills, clean_name)?;
-
-        let deleted = skills.delete(clean_name).await?;
-        Ok(vec![Part::text(
-            json!({ "name": clean_name, "deleted": deleted }).to_string(),
         )])
     }
 }

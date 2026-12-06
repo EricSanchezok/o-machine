@@ -21,9 +21,9 @@ pub use identity::{
 pub use runtime::{
     print_blob_meta_card, print_blob_sweep_report, print_bot_inspect, print_events_list,
     print_extension_detail, print_extension_permissions_card, print_extensions_table,
-    print_models_table, print_runtime_config_card, print_slots_table, print_status_card,
-    print_usage_records_table, render_bots_table_string, render_extension_permissions_card,
-    render_status_string, render_usage_summary_string,
+    print_models_table, print_runtime_config_card, print_skill_inspect, print_skills_table,
+    print_slots_table, print_status_card, print_usage_records_table, render_bots_table_string,
+    render_extension_permissions_card, render_status_string, render_usage_summary_string,
 };
 
 /// Prints `val` as pretty-printed JSON to `stdout`.

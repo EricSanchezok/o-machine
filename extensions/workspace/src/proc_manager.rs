@@ -46,6 +46,8 @@ pub struct ProcessManagerConfig {
     pub workspace_dir: Arc<WorkspaceDir>,
     /// Private root directory for process log spools and child `TMPDIR` (outside user workdirs).
     pub spool_dir: PathBuf,
+    /// Optional read-only synced skills directory exposed as `$OM_SKILLS_DIR`.
+    pub skills_dir: Option<PathBuf>,
     /// Sanitized baseline environment variables inherited by spawned child commands.
     pub child_env: BTreeMap<String, String>,
     /// Desired OS sandbox posture.
@@ -261,6 +263,7 @@ pub struct ProcessManager {
     group: String,
     workspace_dir: Arc<WorkspaceDir>,
     spool_dir: PathBuf,
+    skills_dir: Option<PathBuf>,
     child_env: BTreeMap<String, String>,
     sandbox_mode: SandboxMode,
     self_exe: Option<PathBuf>,
@@ -288,6 +291,7 @@ impl ProcessManager {
             group: config.group,
             workspace_dir: config.workspace_dir,
             spool_dir: config.spool_dir,
+            skills_dir: config.skills_dir,
             child_env: config.child_env,
             sandbox_mode: config.sandbox_mode,
             self_exe: config.self_exe,
@@ -549,6 +553,7 @@ impl ProcessManager {
             cwd: resolved_cwd,
             workspace_root: self.workspace_dir.canonical_root().to_path_buf(),
             temp_dir: temp_dir.clone(),
+            skills_dir: self.skills_dir.clone(),
             env: self.child_env.clone(),
             pipe_stdin,
             sandbox_mode: self.sandbox_mode,

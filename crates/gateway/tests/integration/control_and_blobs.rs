@@ -11,7 +11,7 @@ use proto::event::BlobData;
 use serde_json::json;
 
 use crate::TestResult;
-use crate::harness::{GatewayTestRig, TOKEN_CONTROL, TOKEN_DATA};
+use crate::harness::{GatewayTestRig, TOKEN_CONTROL, TOKEN_DATA, TOKEN_EXTENSION};
 
 #[tokio::test]
 async fn healthz_and_control_rpcs_enforce_auth_and_plane_permissions() -> TestResult {
@@ -301,5 +301,162 @@ async fn unauthenticated_endpoints_reject_before_body_and_multi_chunk_blob_strea
         .send()
         .await?;
     assert_eq!(not_modified.status().as_u16(), 304);
+    Ok(())
+}
+
+fn sample_skill_file(
+    path: &str,
+    mime: &str,
+    bytes: &'static [u8],
+    executable: bool,
+) -> gateway::LocalSkillFile {
+    gateway::LocalSkillFile {
+        path: path.to_owned(),
+        mime: mime.to_owned(),
+        bytes: Bytes::from_static(bytes),
+        executable,
+    }
+}
+
+#[tokio::test]
+async fn skills_api_round_trips_put_tree_incremental_diff_etag_and_delete() -> TestResult {
+    use gateway::CancelToken;
+
+    let rig = GatewayTestRig::start().await?;
+    let admin = rig.client(TOKEN_CONTROL)?;
+    let cancel = CancelToken::new();
+
+    let empty = admin.skills().list(None).await?;
+    assert!(!empty.unchanged);
+    assert!(
+        empty.skills.is_empty(),
+        "expected empty skills list: {:?}",
+        empty.skills
+    );
+
+    let render_sh = sample_skill_file(
+        "scripts/render.sh",
+        "text/x-shellscript; charset=utf-8",
+        b"#!/bin/sh\necho ok\n",
+        true,
+    );
+    let spec_md = sample_skill_file(
+        "references/spec.md",
+        "text/markdown; charset=utf-8",
+        b"# Spec\n",
+        false,
+    );
+
+    let first = admin
+        .skills()
+        .put_tree(
+            "pdf-editor",
+            "Edit PDFs safely",
+            vec![
+                sample_skill_file(
+                    "SKILL.md",
+                    "text/markdown; charset=utf-8",
+                    b"# PDF Editor v1\n",
+                    false,
+                ),
+                render_sh.clone(),
+                spec_md.clone(),
+            ],
+            &cancel,
+        )
+        .await?;
+    assert_eq!(first.uploaded_files, 3);
+    assert_eq!(first.reused_files, 0);
+    assert_eq!(first.skill.files.len(), 3);
+    assert!(
+        first
+            .skill
+            .files
+            .iter()
+            .any(|f| f.path == "scripts/render.sh" && f.executable)
+    );
+
+    let listed = admin.skills().list(None).await?;
+    assert!(!listed.unchanged && listed.skills.len() == 1 && listed.skills[0].name == "pdf-editor");
+
+    let hit = admin.skills().list(Some(&listed.root_sha256)).await?;
+    assert!(hit.unchanged);
+    assert!(
+        hit.skills.is_empty(),
+        "expected empty skills on unchanged ETag hit: {:?}",
+        hit.skills
+    );
+
+    // Modify only SKILL.md -> incremental diff reuses 2 unchanged blobs and uploads only 1.
+    let updated = admin
+        .skills()
+        .put_tree(
+            "pdf-editor",
+            "Edit PDFs safely v2",
+            vec![
+                sample_skill_file(
+                    "SKILL.md",
+                    "text/markdown; charset=utf-8",
+                    b"# PDF Editor v2\n",
+                    false,
+                ),
+                render_sh,
+                spec_md,
+            ],
+            &cancel,
+        )
+        .await?;
+    assert_eq!(updated.uploaded_files, 1);
+    assert_eq!(updated.reused_files, 2);
+    assert_ne!(updated.skill.tree_sha256, first.skill.tree_sha256);
+
+    let fetched = admin
+        .skills()
+        .get("pdf-editor")
+        .await?
+        .ok_or("expected pdf-editor record")?;
+    assert_eq!(fetched.description, "Edit PDFs safely v2");
+    assert_eq!(fetched.tree_sha256, updated.skill.tree_sha256);
+
+    // Remote `PlaneAccess::EXTENSION_ONLY` node can read skill metadata over live HTTP,
+    // while write operations (`skill.put` / `skill.delete`) are strictly rejected.
+    assert_remote_extension_only_readonly_skills(&rig, &updated.skill.tree_sha256).await?;
+
+    assert!(admin.skills().delete("pdf-editor").await?);
+    assert!(!admin.skills().delete("pdf-editor").await?);
+    assert!(admin.skills().get("pdf-editor").await?.is_none());
+    Ok(())
+}
+
+async fn assert_remote_extension_only_readonly_skills(
+    rig: &GatewayTestRig,
+    expected_tree_sha256: &str,
+) -> TestResult {
+    let remote = rig.client(TOKEN_EXTENSION)?;
+    let remote_list = remote.skills().list(None).await?;
+    assert_eq!(remote_list.skills.len(), 1);
+    assert_eq!(remote_list.skills[0].name, "pdf-editor");
+    let remote_get = remote
+        .skills()
+        .get("pdf-editor")
+        .await?
+        .ok_or("expected remote skill.get")?;
+    assert_eq!(remote_get.tree_sha256, expected_tree_sha256);
+    assert!(matches!(
+        remote.skills().delete("pdf-editor").await,
+        Err(GatewayError::Unauthorized(_))
+    ));
+    assert!(matches!(
+        remote
+            .skills()
+            .put(&proto::skill::SkillPutRequest {
+                name: "hijack".to_owned(),
+                description: "denied".to_owned(),
+                files: Vec::new(),
+                content: Some("# denied".to_owned()),
+            })
+            .await,
+        Err(GatewayError::Unauthorized(_))
+    ));
     Ok(())
 }

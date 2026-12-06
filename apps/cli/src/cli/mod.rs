@@ -19,6 +19,7 @@ pub mod identity;
 pub mod machine;
 pub mod model;
 pub mod pair;
+pub mod skill;
 pub mod slot;
 pub mod status;
 pub mod token;
@@ -43,6 +44,7 @@ use crate::cli::identity::{IdentityCommand, run_identity};
 use crate::cli::machine::{MachineCommand, run_machine};
 use crate::cli::model::{ModelCommand, run_model};
 use crate::cli::pair::{PairCommand, run_pair};
+use crate::cli::skill::{SkillCommand, run_skill};
 use crate::cli::slot::{SlotCommand, run_slot};
 use crate::cli::status::run_status;
 use crate::cli::token::{TokenCommand, run_token};
@@ -148,6 +150,12 @@ pub enum Command {
         #[command(subcommand)]
         command: SlotCommand,
     },
+    /// Manage cloud-authoritative skills (`list`, `inspect`, `install`, `delete`).
+    Skill {
+        /// Skill action to execute.
+        #[command(subcommand)]
+        command: SkillCommand,
+    },
     /// Inspect configured models on the connected server (`list`).
     Model {
         /// Model action to execute.
@@ -212,6 +220,7 @@ pub async fn dispatch(cli: Cli) -> Result<()> {
         Command::Machine { command } => run_machine(&target_opts, command, json_out),
         Command::Bot { command } => run_bot(&target_opts, command, json_out).await,
         Command::Slot { command } => run_slot(&target_opts, command, json_out).await,
+        Command::Skill { command } => run_skill(&target_opts, command, json_out).await,
         Command::Model { command } => run_model(&target_opts, command, json_out).await,
         Command::Config { command } => run_config(&target_opts, command, json_out).await,
         Command::Identity { command } => run_identity(&target_opts, command, json_out).await,

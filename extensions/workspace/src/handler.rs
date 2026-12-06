@@ -7,13 +7,14 @@
 //! process reaping), and Control Upcalls (`workspace.*`).
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use proto::capability::{CapabilityExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy};
 use proto::event::Part;
-use proto::observe::ObserveEvent;
+use proto::observe::{ObserveChannel, ObserveEvent};
 use proto::store::BotStatus;
 use proto::{Actor, BotId, Value};
 use sdk::{ExtensionCallContext, ExtensionHandler, ExtensionHandlerError};
@@ -22,14 +23,19 @@ use tracing::info;
 
 use crate::blob_bridge::{PullBlobRequest, PushBlobRequest, pull_blob, push_blob};
 use crate::contract::{
-    CTRL_KILL, CTRL_PROCS, CTRL_STATUS, Result, SandboxReport, TOOL_EXEC, TOOL_PROC,
-    TOOL_PULL_BLOB, TOOL_PUSH_BLOB, WORKSPACE_CONTROL_NAMESPACE, WorkspaceConfig, WorkspaceError,
-    WorkspaceKillReport, WorkspaceKillRequest, WorkspaceLimits, WorkspaceMountStatus,
-    WorkspaceProcsReport, WorkspaceProcsRequest, WorkspaceStatusReport,
+    CTRL_KILL, CTRL_PROCS, CTRL_STATUS, Result, SandboxReport, TOOL_DELETE_SKILL, TOOL_EXEC,
+    TOOL_INSTALL_SKILL, TOOL_PROC, TOOL_PULL_BLOB, TOOL_PUSH_BLOB, WORKSPACE_CONTROL_NAMESPACE,
+    WorkspaceConfig, WorkspaceError, WorkspaceKillReport, WorkspaceKillRequest, WorkspaceLimits,
+    WorkspaceMountStatus, WorkspaceProcsReport, WorkspaceProcsRequest, WorkspaceStatusReport,
 };
 use crate::path::WorkspaceDir;
 use crate::platform::probe_sandbox;
 use crate::proc_manager::{ExecRequest, ProcRequest, ProcessManager, ProcessManagerConfig};
+use crate::skill_sync::SkillSyncer;
+use crate::skill_tools::{
+    DeleteSkillRequest, InstallSkillRequest, delete_skill, install_skill,
+    skill_write_capability_specs,
+};
 
 struct MountedWorkspace {
     group: String,
@@ -44,6 +50,9 @@ pub struct WorkspaceManager {
     mounts: BTreeMap<String, Arc<MountedWorkspace>>,
     sandbox: SandboxReport,
     spool_dir: PathBuf,
+    skills_dir: Option<PathBuf>,
+    skill_sync: Option<Arc<SkillSyncer>>,
+    allow_skill_write: bool,
     reap_on_bot_close: bool,
     limits: WorkspaceLimits,
 }
@@ -55,6 +64,8 @@ impl std::fmt::Debug for WorkspaceManager {
             .field("mounts", &mount_names)
             .field("sandbox", &self.sandbox)
             .field("spool_dir", &self.spool_dir)
+            .field("skills_dir", &self.skills_dir)
+            .field("allow_skill_write", &self.allow_skill_write)
             .field("reap_on_bot_close", &self.reap_on_bot_close)
             .finish_non_exhaustive()
     }
@@ -62,7 +73,8 @@ impl std::fmt::Debug for WorkspaceManager {
 
 impl WorkspaceManager {
     /// Initializes every configured workspace mount, probes the OS sandbox posture (failing fast
-    /// if `SandboxMode::Strict` cannot be satisfied), and constructs a [`WorkspaceManager`].
+    /// if `SandboxMode::Strict` cannot be satisfied), starts optional incremental `$OM_SKILLS_DIR`
+    /// syncing, and constructs a [`WorkspaceManager`].
     pub fn new(config: WorkspaceConfig) -> Result<Self> {
         if config.mounts.is_empty() {
             return Err(WorkspaceError::InvalidArgument(
@@ -72,6 +84,11 @@ impl WorkspaceManager {
 
         let sandbox = probe_sandbox(config.sandbox_mode, config.self_exe.is_some())?;
         std::fs::create_dir_all(&config.spool_dir)?;
+        let skills_dir = resolve_canonical_skills_dir(config.skills_dir)?;
+        let skill_sync = match (skills_dir.as_deref(), config.omachine) {
+            (Some(dir), Some(client)) => Some(SkillSyncer::start(dir, client)?),
+            _ => None,
+        };
 
         let mut mounts = BTreeMap::new();
         for mount in config.mounts {
@@ -83,8 +100,13 @@ impl WorkspaceManager {
             }
             let dir = Arc::new(WorkspaceDir::open(&mount.root)?);
             let claim = mount.claim.unwrap_or_else(|| {
+                let skill_note = if config.allow_skill_write {
+                    " & skill authoring"
+                } else {
+                    ""
+                };
                 format!(
-                    "Workspace '{}' ({}/{}): exec/proc shell execution & pull_blob/push_blob file transfer",
+                    "Workspace '{}' ({}/{}): exec/proc shell execution, pull_blob/push_blob file transfer{skill_note}",
                     mount.group, sandbox.os, sandbox.arch
                 )
             });
@@ -92,6 +114,7 @@ impl WorkspaceManager {
                 group: mount.group.clone(),
                 workspace_dir: Arc::clone(&dir),
                 spool_dir: config.spool_dir.clone(),
+                skills_dir: skills_dir.clone(),
                 child_env: config.child_env.clone(),
                 sandbox_mode: config.sandbox_mode,
                 self_exe: config.self_exe.clone(),
@@ -112,6 +135,9 @@ impl WorkspaceManager {
             mounts,
             sandbox,
             spool_dir: config.spool_dir,
+            skills_dir,
+            skill_sync,
+            allow_skill_write: config.allow_skill_write,
             reap_on_bot_close: config.reap_on_bot_close,
             limits: config.limits,
         })
@@ -124,12 +150,26 @@ impl WorkspaceManager {
         &self.sandbox
     }
 
+    /// Returns the active [`SkillSyncer`] handle when cloud skill syncing is enabled.
+    #[inline]
+    #[must_use]
+    pub const fn skill_sync(&self) -> Option<&Arc<SkillSyncer>> {
+        self.skill_sync.as_ref()
+    }
+
     /// Builds the [`CapabilityGroup`] definitions registered on `WS /v1/extension`.
     #[must_use]
     pub fn capability_groups(&self) -> Vec<CapabilityGroup> {
         self.mounts
             .values()
-            .map(|mount| build_capability_group(mount, &self.sandbox))
+            .map(|mount| {
+                build_capability_group(
+                    mount,
+                    &self.sandbox,
+                    self.skills_dir.as_deref(),
+                    self.allow_skill_write,
+                )
+            })
             .collect()
     }
 
@@ -152,9 +192,15 @@ impl WorkspaceManager {
             });
         }
 
+        let sync_snap = self.skill_sync.as_ref().map(|s| s.snapshot());
         WorkspaceStatusReport {
             sandbox: self.sandbox.clone(),
             spool_dir: self.spool_dir.display().to_string(),
+            skills_dir: self.skills_dir.as_ref().map(|p| p.display().to_string()),
+            synced_root_sha256: sync_snap.as_ref().and_then(|s| s.root_sha256.clone()),
+            synced_skills: sync_snap.as_ref().map_or(0, |s| s.synced_skills),
+            allow_skill_write: self.allow_skill_write,
+            last_skill_sync_error: sync_snap.and_then(|s| s.last_error),
             mounts: mount_statuses,
             running_procs: total_running,
             exited_procs: total_exited,
@@ -209,8 +255,11 @@ impl WorkspaceManager {
         killed
     }
 
-    /// Gracefully terminates all running processes and cleans up private spool files.
+    /// Gracefully terminates all running processes, stops skill syncing, and cleans up spool files.
     pub async fn shutdown(&self) {
+        if let Some(syncer) = &self.skill_sync {
+            syncer.shutdown().await;
+        }
         for mount in self.mounts.values() {
             mount.procs.shutdown().await;
         }
@@ -221,10 +270,63 @@ impl WorkspaceManager {
             .get(group)
             .ok_or_else(|| WorkspaceError::NotFound(format!("unknown workspace group '{group}'")))
     }
+
+    async fn invoke_skill_capability(
+        &self,
+        mount: &MountedWorkspace,
+        name: &str,
+        args: Value,
+        ctx: &ExtensionCallContext,
+    ) -> std::result::Result<Vec<Part>, ExtensionHandlerError> {
+        if !self.allow_skill_write {
+            return Err(ExtensionHandlerError::unauthorized(format!(
+                "{name} is disabled on this workspace node (allow_skill_write = false)"
+            )));
+        }
+        match name {
+            TOOL_INSTALL_SKILL => {
+                let req: InstallSkillRequest = serde_json::from_value(args).map_err(|err| {
+                    ExtensionHandlerError::invalid_argument(format!(
+                        "invalid install_skill args: {err}"
+                    ))
+                })?;
+                let res = install_skill(
+                    Arc::clone(&mount.dir),
+                    ctx.omachine(),
+                    self.skill_sync.as_ref(),
+                    req,
+                    ctx.cancel(),
+                )
+                .await
+                .map_err(|err| map_handler_err(&err))?;
+                Ok(vec![Part::text(serialize_json(&res)?)])
+            }
+            TOOL_DELETE_SKILL => {
+                let req: DeleteSkillRequest = serde_json::from_value(args).map_err(|err| {
+                    ExtensionHandlerError::invalid_argument(format!(
+                        "invalid delete_skill args: {err}"
+                    ))
+                })?;
+                let res = delete_skill(ctx.omachine(), self.skill_sync.as_ref(), req, ctx.cancel())
+                    .await
+                    .map_err(|err| map_handler_err(&err))?;
+                Ok(vec![Part::text(serialize_json(&res)?)])
+            }
+            other => Err(ExtensionHandlerError::not_found(format!(
+                "unknown workspace skill capability '{other}'"
+            ))),
+        }
+    }
 }
 
 #[async_trait]
 impl ExtensionHandler for WorkspaceManager {
+    async fn on_registered(&self, _epoch: u64, _reconnected: bool) {
+        if let Some(syncer) = &self.skill_sync {
+            syncer.request_sync(None);
+        }
+    }
+
     async fn invoke_capability(
         &self,
         group: &str,
@@ -302,6 +404,9 @@ impl ExtensionHandler for WorkspaceManager {
                 }
                 Ok(parts)
             }
+            TOOL_INSTALL_SKILL | TOOL_DELETE_SKILL => {
+                self.invoke_skill_capability(mount, name, args, &ctx).await
+            }
             other => Err(ExtensionHandlerError::not_found(format!(
                 "unknown workspace capability '{group}.{other}'"
             ))),
@@ -309,23 +414,39 @@ impl ExtensionHandler for WorkspaceManager {
     }
 
     async fn on_observe(&self, event: ObserveEvent) {
-        if !self.reap_on_bot_close {
-            return;
-        }
-        if let ObserveEvent::BotStatusChanged {
-            bot_id,
-            status: BotStatus::Closed,
-            ..
-        } = event
-        {
-            let killed = self.reap_bot_procs(&bot_id).await;
-            if !killed.is_empty() {
-                info!(
-                    bot_id = %bot_id,
-                    killed = ?killed,
-                    "reaped workspace processes owned by closed bot"
-                );
+        match event {
+            ObserveEvent::BotStatusChanged {
+                bot_id,
+                status: BotStatus::Closed,
+                ..
+            } if self.reap_on_bot_close => {
+                let killed = self.reap_bot_procs(&bot_id).await;
+                if !killed.is_empty() {
+                    info!(
+                        bot_id = %bot_id,
+                        killed = ?killed,
+                        "reaped workspace processes owned by closed bot"
+                    );
+                }
             }
+            ObserveEvent::SkillsChanged { root_sha256 } => {
+                if let Some(syncer) = &self.skill_sync {
+                    syncer.request_sync(Some(&root_sha256));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    async fn on_observe_lagged(&self, channel: ObserveChannel, skipped: u64) {
+        if channel == ObserveChannel::Fact
+            && let Some(syncer) = &self.skill_sync
+        {
+            info!(
+                skipped,
+                "observe fact channel lagged; triggering OMS skill catalog reconcile"
+            );
+            syncer.request_sync(None);
         }
     }
 
@@ -371,8 +492,28 @@ impl ExtensionHandler for WorkspaceManager {
     }
 }
 
-fn build_capability_group(mount: &MountedWorkspace, sandbox: &SandboxReport) -> CapabilityGroup {
-    let instructions = format!(
+fn resolve_canonical_skills_dir(raw: Option<PathBuf>) -> Result<Option<PathBuf>> {
+    let Some(dir) = raw else {
+        return Ok(None);
+    };
+    std::fs::create_dir_all(&dir)?;
+    let canonical = dir.canonicalize()?;
+    if !canonical.is_dir() {
+        return Err(WorkspaceError::InvalidArgument(format!(
+            "skills_dir '{}' is not a directory",
+            canonical.display()
+        )));
+    }
+    Ok(Some(canonical))
+}
+
+fn build_capability_group(
+    mount: &MountedWorkspace,
+    sandbox: &SandboxReport,
+    skills_dir: Option<&Path>,
+    allow_skill_write: bool,
+) -> CapabilityGroup {
+    let mut instructions = format!(
         "Workspace root: {} ({}/{}).\n\
          - Use `{TOOL_EXEC}` for shell commands. Fast commands return immediately; long-running commands auto-transition to background after `yield_ms` returning `proc_id`. Pass `background: true` for servers/daemons or `interactive: true` if you plan to send stdin.\n\
          - Use `{TOOL_PROC}` without `id` to list processes (each showing `owner`), or with `id` to read incremental output (`wait_ms` returns immediately if unread output is buffered, otherwise waits cleanly for new output/exit), write `input` (+ optional `eof`), or stop with `kill: true`.\n\
@@ -381,13 +522,19 @@ fn build_capability_group(mount: &MountedWorkspace, sandbox: &SandboxReport) -> 
         sandbox.os,
         sandbox.arch
     );
+    if skills_dir.is_some() {
+        instructions.push_str(
+            "\n- Synced OMS skills are mounted read-only at `$OM_SKILLS_DIR/<skill-name>/`; execute bundled scripts directly via `$OM_SKILLS_DIR/<skill-name>/...`.",
+        );
+    }
+    if allow_skill_write {
+        let _ = write!(
+            instructions,
+            "\n- Use `{TOOL_INSTALL_SKILL}` to publish or update a cloud skill directly from a workspace directory (with `SKILL.md`) or single markdown file, and `{TOOL_DELETE_SKILL}` to delete a cloud skill by name."
+        );
+    }
 
-    CapabilityGroup {
-        name: mount.group.clone(),
-        exposure: CapabilityExposure::Bot,
-        claim: Some(mount.claim.clone()),
-        instructions: Some(instructions),
-        entries: vec![
+    let mut entries = vec![
             CapabilitySpec {
                 name: TOOL_EXEC.to_owned(),
                 description: "Execute a shell command inside the workspace; returns immediately on exit or transitions to a managed background process after yield_ms.".to_owned(),
@@ -452,7 +599,17 @@ fn build_capability_group(mount: &MountedWorkspace, sandbox: &SandboxReport) -> 
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
             },
-        ],
+    ];
+    if allow_skill_write {
+        entries.extend(skill_write_capability_specs());
+    }
+
+    CapabilityGroup {
+        name: mount.group.clone(),
+        exposure: CapabilityExposure::Bot,
+        claim: Some(mount.claim.clone()),
+        instructions: Some(instructions),
+        entries,
     }
 }
 
