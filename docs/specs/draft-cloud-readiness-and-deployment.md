@@ -21,22 +21,12 @@ Non-goals for this master plan: multi-tenant SaaS user management inside a singl
 
 Implemented and verified in [0011 — Public-Internet Hardening, Domain-Migration Sync, and Token Lifecycle Hygiene](0011-public-hardening-and-token-hygiene.md).
 
-### Wave 2 — Multi-Client Extension Distribution, Sidecar Bootstrap, Packaging & Single-Host Ops (P1 + Single-Host P2)
+### Wave 2 — Multi-Client Extension Distribution, Sidecar Secret-File Auth, Packaging & Single-Host Ops (P1 + Single-Host P2)
 
-7. **Server-side remote extension installation & static `registry.json`**:
-   - Extend `ExtensionInstallRequest` (`ext.install`) to accept `source: Blob { blob_id } | Url { url, expected_archive_sha256 }` alongside `expected_manifest_sha256`, preserving local offline `.tar.gz` uploads while letting CLI, Desktop, and Mobile clients trigger zero-upload installs and hot-upgrades (`replace: true`).
-   - `oms` fetches the platform-matching `<os>-<arch>` archive directly over HTTPS with strict anti-SSRF DNS/IP filtering (blocking loopback, RFC 1918, link-local, and cloud metadata IPs such as `169.254.169.254` unless an operator explicitly allowlists a private registry), verifies both `archive_sha256` and `manifest_sha256`, and runs existing transactional stop-before-swap installation with `.rollback-*` rollback.
-   - Standardize a minimal static `registry.json` index schema (extension metadata, version, permission preview, and per-`<os>-<arch>` server bundle + optional companion CLI URLs & SHA-256 digests) plus optional server-side allowed registry policy.
-8. **Non-interactive Sidecar & automation bootstrap credentials**: Add a declarative least-privilege bootstrap credential mechanism (e.g., `0600` mounted token file or `OMACHINE_BOOTSTRAP_EXTENSION_TOKENS` strictly restricted to `PlaneAccess::EXTENSION_ONLY` and pinned `SourceId`) so `docker compose up -d` connects `oms-workspace` (and CI/Terraform deployments) automatically without manual `om pair create` copy-paste.
-9. **GUI self-describing extension control metadata**: Reserve an optional lightweight introspection seam (e.g., `<namespace>.schema` Control RPC or manifest-declared action schema descriptors) so Desktop and Mobile clients can discover and render settings/management UIs for installed extensions without running companion `om-<id>` CLI binaries.
-10. **Packaging, `deploy/` presets & multi-arch release automation**:
-    - Standardize Linux release binaries on a portable ABI (static `musl` or a single locked conservative `glibc` baseline) across `linux-x86_64` and `linux-aarch64` so hot-installed extension bundles never hit libc mismatch across Debian, Ubuntu, Alpine, Amazon Linux, and Alibaba Cloud Linux.
-    - Ship `deploy/` artifacts: `Dockerfile.oms` (with explicit guidance/variant for `stdio` MCP runtimes vs slim core), `Dockerfile.workspace`, `docker-compose.yml` (`minimal` and `standard` profiles mounting persistent `/var/lib/o-machine`, plus optional Caddy auto-TLS and Cloudflare Tunnel / Tailscale guides), and `systemd` / `launchd` units.
-    - Add a GitHub Actions release workflow building multi-arch `oms`, `om`, per-extension `.tar.gz` bundles, `registry.json`, and `linux/amd64` + `linux/arm64` OCI images.
-11. **Single-host long-horizon resource & ops hygiene**:
-    - Convert `POST /v1/blobs` ([crates/gateway/src/server/blobs.rs](../../crates/gateway/src/server/blobs.rs)) from full-in-RAM `to_bytes` buffering to chunked temp-file streaming with incremental SHA-256 hashing so 1–2 GB cloud VMs cannot OOM under concurrent large uploads.
-    - Add configurable `Telemetry` TTL retention pruning (or separate `data/telemetry.db`) so SQLite telemetry tables cannot grow unboundedly over months of continuous operation.
-    - Expose `oms backup`, `oms restore`, and `oms doctor` operator commands wrapping existing `SqliteDb::backup_to` for consistent `<data-dir>` disaster-recovery snapshots (ready for external S3/OSS/Restic upload).
+Promoted to Approved specification: [0012 — Wave 1 Audit Remediation, Single-Host Cloud Ops, Multi-Client Extension Distribution, and Packaging](0012-cloud-ops-extension-distribution-and-packaging.md).
+
+- Note: GUI control-schema self-description (`<namespace>.schema`) is intentionally deferred until Desktop/Mobile GUI development (YAGNI), where it will reuse standard JSON Schema symmetrical with `CapabilitySpec`.
+- Note: Sidecar bootstrap credentials standardized on Docker/Kubernetes/systemd read-only secret file mounts (`[[extensions.external_tokens]]` / `--extension-token-file` + `--token-file`) backed by `Gateway::set_memory_token`, avoiding plaintext secret env-var DSLs.
 
 ### Wave 3 — Cloud-Native Stateless Persistence & Mobile Push Seam (P2 Cloud-Native)
 
