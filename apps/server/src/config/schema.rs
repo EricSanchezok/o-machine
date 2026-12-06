@@ -418,6 +418,20 @@ fn is_default_ext_inference(g: &ExtensionInferenceGuardrails) -> bool {
     g == &ExtensionInferenceGuardrails::default()
 }
 
+/// External sidecar extension bearer token loaded from a non-world-readable secret file
+/// (`[[extensions.external_tokens]]` or `--extension-token-file <source_id>=<path>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalExtensionTokenEntry {
+    /// Authoritative `SourceId` bound to this least-privilege extension token (e.g. `"node:workspace"`).
+    pub source_id: String,
+    /// Path to a non-world-readable secret file (`0400`/`0600` or container `0440`/`0640` mount).
+    pub token_file: PathBuf,
+    /// Optional human-readable audit label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
 /// `[extensions]` section controlling server-side remote bundle installs and external sidecars.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -433,6 +447,10 @@ pub struct ExtensionsSection {
     /// Maximum remote `.tar.gz` bundle download size in MiB (`128` default; must be `>= 1`).
     #[serde(default = "default_max_remote_bundle_mb")]
     pub max_remote_bundle_mb: usize,
+    /// Pre-shared extension-only tokens loaded from Docker/Kubernetes/systemd secret files
+    /// (always scoped strictly to `TokenPolicy::extension_only(source_id)`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_tokens: Vec<ExternalExtensionTokenEntry>,
 }
 
 impl Default for ExtensionsSection {
@@ -441,6 +459,7 @@ impl Default for ExtensionsSection {
             allowed_install_hosts: Vec::new(),
             allow_private_registry_hosts: Vec::new(),
             max_remote_bundle_mb: default_max_remote_bundle_mb(),
+            external_tokens: Vec::new(),
         }
     }
 }

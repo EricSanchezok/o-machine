@@ -18,12 +18,13 @@ use std::sync::Arc;
 use clap::parser::ValueSource;
 use clap::{Args, CommandFactory as _, FromArgMatches as _, Parser, Subcommand, ValueEnum};
 use om_ext_workspace::env::{
-    OMACHINE_WORKSPACE_ALLOW_SKILL_WRITE, OMACHINE_WORKSPACE_CLAIM, OMACHINE_WORKSPACE_DIR,
-    OMACHINE_WORKSPACE_ENDPOINT, OMACHINE_WORKSPACE_GROUP, OMACHINE_WORKSPACE_MOUNTS,
-    OMACHINE_WORKSPACE_PASS_ENV, OMACHINE_WORKSPACE_SANDBOX, OMACHINE_WORKSPACE_SKILLS_DIR,
-    OMACHINE_WORKSPACE_SOURCE_ID, OMACHINE_WORKSPACE_SPOOL_DIR, OMACHINE_WORKSPACE_TOKEN,
-    capture_sanitized_child_env, current_exe_path, default_skills_dir, default_spool_dir,
-    has_supervised_env, init_daemon_tracing, try_load_supervised_env,
+    OMACHINE_ALLOW_INSECURE_HTTP, OMACHINE_WORKSPACE_ALLOW_SKILL_WRITE, OMACHINE_WORKSPACE_CLAIM,
+    OMACHINE_WORKSPACE_DIR, OMACHINE_WORKSPACE_ENDPOINT, OMACHINE_WORKSPACE_GROUP,
+    OMACHINE_WORKSPACE_MOUNTS, OMACHINE_WORKSPACE_PASS_ENV, OMACHINE_WORKSPACE_SANDBOX,
+    OMACHINE_WORKSPACE_SKILLS_DIR, OMACHINE_WORKSPACE_SOURCE_ID, OMACHINE_WORKSPACE_SPOOL_DIR,
+    OMACHINE_WORKSPACE_TOKEN, OMACHINE_WORKSPACE_TOKEN_FILE, capture_sanitized_child_env,
+    current_exe_path, default_skills_dir, default_spool_dir, has_supervised_env,
+    init_daemon_tracing, try_load_supervised_env,
 };
 use om_ext_workspace::{
     DEFAULT_WORKSPACE_GROUP, Result, SandboxMode, WORKSPACE_CONTROL_NAMESPACE, WorkspaceConfig,
@@ -94,8 +95,23 @@ struct ServeArgs {
     )]
     endpoints: Vec<String>,
     /// Authenticated bearer token with Extension Plane access (`planes.extension = true`).
-    #[arg(long, env = OMACHINE_WORKSPACE_TOKEN, hide_env_values = true)]
+    #[arg(
+        long,
+        env = OMACHINE_WORKSPACE_TOKEN,
+        hide_env_values = true,
+        conflicts_with = "token_file"
+    )]
     token: Option<String>,
+    /// Path to a non-world-readable file containing the bearer token (Docker/K8s/systemd secrets).
+    #[arg(
+        long,
+        env = OMACHINE_WORKSPACE_TOKEN_FILE,
+        conflicts_with = "token"
+    )]
+    token_file: Option<PathBuf>,
+    /// Explicitly allow non-loopback plaintext `http://`/`ws://` (e.g. internal Docker bridge `http://oms:8080`).
+    #[arg(long, env = OMACHINE_ALLOW_INSECURE_HTTP)]
+    allow_insecure_http: bool,
     /// Authoritative `SourceId` bound to `--token` (canonical `<kind>:<slug>`, e.g. `node:cloud` or `node:py`).
     #[arg(long, env = OMACHINE_WORKSPACE_SOURCE_ID)]
     source: Option<String>,
@@ -159,6 +175,8 @@ impl fmt::Debug for ServeArgs {
         f.debug_struct("ServeArgs")
             .field("endpoints", &self.endpoints)
             .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("token_file", &self.token_file)
+            .field("allow_insecure_http", &self.allow_insecure_http)
             .field("source", &self.source)
             .field("workdir", &self.workdir)
             .field("mounts", &self.mounts)
@@ -309,7 +327,8 @@ fn resolve_connection_and_mounts(
     args: &ServeArgs,
     workdir_explicit_cli: bool,
 ) -> Result<ResolvedDaemonConfig> {
-    let standalone_mode = !args.endpoints.is_empty() || args.token.is_some();
+    let standalone_mode =
+        !args.endpoints.is_empty() || args.token.is_some() || args.token_file.is_some();
 
     if !standalone_mode && has_supervised_env() {
         let supervised = try_load_supervised_env().map_err(WorkspaceError::InvalidArgument)?;
@@ -346,17 +365,7 @@ fn resolve_connection_and_mounts(
                 .to_owned(),
         ));
     }
-    let raw_token = args
-        .token
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            WorkspaceError::InvalidArgument(
-                "missing --token (or OMACHINE_WORKSPACE_TOKEN / OMACHINE_EXT_TOKEN)".to_owned(),
-            )
-        })?;
-    let token = Zeroizing::new(raw_token.to_owned());
+    let token = load_standalone_token(args)?;
 
     let raw_source = args
         .source
@@ -372,7 +381,8 @@ fn resolve_connection_and_mounts(
     let source_id = SourceId::new(raw_source)
         .map_err(|err| WorkspaceError::InvalidArgument(format!("invalid --source: {err}")))?;
 
-    let client_cfg = ClientConfig::with_endpoints(args.endpoints.clone(), token.as_str());
+    let mut client_cfg = ClientConfig::with_endpoints(args.endpoints.clone(), token.as_str());
+    client_cfg.allow_insecure_http = args.allow_insecure_http;
     let omachine = OMachineClient::new(client_cfg)
         .map_err(|err| WorkspaceError::Transport(format!("build OMachineClient failed: {err}")))?;
 
@@ -421,4 +431,58 @@ fn resolve_mounts(
         ));
     }
     Ok(mounts)
+}
+
+fn load_standalone_token(args: &ServeArgs) -> Result<Zeroizing<String>> {
+    use std::io::Read as _;
+
+    if let Some(path) = args.token_file.as_deref() {
+        let group_readable =
+            host::fs::verify_secret_file_not_world_readable(path).map_err(|err| {
+                WorkspaceError::InvalidArgument(format!(
+                    "invalid --token-file '{}': {err}",
+                    path.display()
+                ))
+            })?;
+        if group_readable {
+            info!(
+                path = %path.display(),
+                "loading group-readable workspace token file (container/fsGroup mount)"
+            );
+        }
+        let file = std::fs::File::open(path).map_err(|err| {
+            WorkspaceError::InvalidArgument(format!(
+                "failed to open --token-file '{}': {err}",
+                path.display()
+            ))
+        })?;
+        let mut raw = Zeroizing::new(String::new());
+        file.take(4097).read_to_string(&mut raw).map_err(|err| {
+            WorkspaceError::InvalidArgument(format!(
+                "failed to read --token-file '{}': {err}",
+                path.display()
+            ))
+        })?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+            return Err(WorkspaceError::InvalidArgument(format!(
+                "--token-file '{}' is empty or contains control characters",
+                path.display()
+            )));
+        }
+        return Ok(Zeroizing::new(trimmed.to_owned()));
+    }
+
+    let raw_token = args
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            WorkspaceError::InvalidArgument(
+                "missing --token / --token-file (or OMACHINE_WORKSPACE_TOKEN / OMACHINE_WORKSPACE_TOKEN_FILE)"
+                    .to_owned(),
+            )
+        })?;
+    Ok(Zeroizing::new(raw_token.to_owned()))
 }

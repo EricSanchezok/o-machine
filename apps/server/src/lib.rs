@@ -28,8 +28,9 @@ pub use assembly::{
 pub use config::{
     CONFIG_FILE_NAME, CONFIG_SCHEMA_VERSION, CliConfigOverrides, DEFAULT_BIND,
     DEFAULT_LOG_FILE_PREFIX, DEFAULT_LOG_LEVEL, DEFAULT_MODEL, DaemonConfig, ExtensionsSection,
-    FileLoggingSection, KernelSection, LogFormat, LogRotation, LoggingSection, OracleSection,
-    ProviderEntry, RouteEntry, ServerSection, StorageSection, WorkspaceSection,
+    ExternalExtensionTokenEntry, FileLoggingSection, KernelSection, LogFormat, LogRotation,
+    LoggingSection, OracleSection, ProviderEntry, RouteEntry, ServerSection, StorageSection,
+    WorkspaceSection,
 };
 pub use env::{
     ENV_SPECS, EnvSource, EnvVarSpec, EnvVarStatus, ExtensionHostEnv, ProviderEnvStatus,

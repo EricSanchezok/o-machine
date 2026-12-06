@@ -292,6 +292,35 @@ impl DaemonConfig {
                 }
             }
         }
+        let mut seen_sources = BTreeSet::new();
+        for entry in &self.extensions.external_tokens {
+            let trimmed_sid = entry.source_id.trim();
+            if trimmed_sid
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+            {
+                return Err(ServerError::Validation(format!(
+                    "invalid extensions.external_tokens.source_id '{}' (must not contain whitespace/control chars)",
+                    entry.source_id
+                )));
+            }
+            let sid = proto::SourceId::new(trimmed_sid).map_err(|err| {
+                ServerError::Validation(format!(
+                    "invalid extensions.external_tokens.source_id '{}': {err}",
+                    entry.source_id
+                ))
+            })?;
+            if entry.token_file.as_os_str().is_empty() {
+                return Err(ServerError::Validation(format!(
+                    "extensions.external_tokens entry for '{sid}' has empty token_file"
+                )));
+            }
+            if !seen_sources.insert(sid.as_str().to_owned()) {
+                return Err(ServerError::Validation(format!(
+                    "duplicate source_id '{sid}' in extensions.external_tokens"
+                )));
+            }
+        }
         Ok(())
     }
 

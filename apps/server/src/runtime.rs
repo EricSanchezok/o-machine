@@ -181,6 +181,18 @@ impl ServerDaemon {
         let startup_pairing =
             maybe_mint_startup_pairing(&kernel, opts.startup_pairing, advertised).await?;
 
+        // Load external sidecar secret-file tokens STRICTLY AFTER `maybe_mint_startup_pairing`
+        // so first-boot `AutoIfNoTokens` peer pairing QR is never suppressed by pre-wired sidecars,
+        // and BEFORE the TCP listener begins serving requests.
+        let external_token_count =
+            install_external_extension_tokens(&kernel, &opts.config.extensions.external_tokens)?;
+        if external_token_count > 0 {
+            info!(
+                count = external_token_count,
+                "loaded external secret-file sidecar extension tokens"
+            );
+        }
+
         let gateway_server =
             GatewayServer::new(Arc::clone(&kernel), opts.config.to_gateway_server_config());
         let kernel_runner = Arc::clone(&kernel);
@@ -526,4 +538,73 @@ fn mount_extension_host(
         .gateway()
         .register_host_control_namespace(EXT_CONTROL_NAMESPACE, ext_ctrl)?;
     Ok(extensions)
+}
+
+const MAX_EXTERNAL_TOKEN_FILE_BYTES: u64 = 4_096;
+
+fn install_external_extension_tokens(
+    kernel: &Kernel,
+    entries: &[crate::config::ExternalExtensionTokenEntry],
+) -> Result<usize> {
+    use std::io::Read as _;
+    use zeroize::Zeroizing;
+
+    for entry in entries {
+        let source_id = proto::SourceId::new(entry.source_id.trim()).map_err(|err| {
+            ServerError::Validation(format!(
+                "invalid external extension token source_id '{}': {err}",
+                entry.source_id
+            ))
+        })?;
+        let group_readable = host::fs::verify_secret_file_not_world_readable(&entry.token_file)?;
+        if group_readable {
+            info!(
+                source_id = %source_id,
+                path = %entry.token_file.display(),
+                "loading group-readable external extension token file (container/fsGroup mount)"
+            );
+        }
+        let file = std::fs::File::open(&entry.token_file).map_err(|err| {
+            ServerError::Config(format!(
+                "failed to open external extension token file '{}' for '{source_id}': {err}",
+                entry.token_file.display()
+            ))
+        })?;
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(ServerError::Config(format!(
+                "external extension token path '{}' for '{source_id}' is not a regular file",
+                entry.token_file.display()
+            )));
+        }
+        if meta.len() > MAX_EXTERNAL_TOKEN_FILE_BYTES {
+            return Err(ServerError::Config(format!(
+                "external extension token file '{}' exceeds {MAX_EXTERNAL_TOKEN_FILE_BYTES} bytes",
+                entry.token_file.display()
+            )));
+        }
+        let mut raw = Zeroizing::new(String::new());
+        file.take(MAX_EXTERNAL_TOKEN_FILE_BYTES.saturating_add(1))
+            .read_to_string(&mut raw)
+            .map_err(|err| {
+                ServerError::Config(format!(
+                    "failed to read UTF-8 external extension token file '{}': {err}",
+                    entry.token_file.display()
+                ))
+            })?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+            return Err(ServerError::Validation(format!(
+                "external extension token file '{}' for '{source_id}' is empty or contains control characters",
+                entry.token_file.display()
+            )));
+        }
+        let mut policy = kernel::gateway::TokenPolicy::extension_only(source_id);
+        policy.label = entry
+            .label
+            .clone()
+            .or_else(|| Some("external-sidecar".to_owned()));
+        kernel.gateway().set_memory_token(trimmed, policy)?;
+    }
+    Ok(entries.len())
 }

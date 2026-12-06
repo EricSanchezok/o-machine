@@ -336,6 +336,7 @@ api_key = "${ANTHROPIC_API_KEY}"
             workspace_dir: Some(PathBuf::from("cli-workspace")),
             log_format: Some(LogFormat::Compact),
             log_file_enabled: None,
+            external_extension_tokens: Vec::new(),
         },
     )?;
 

@@ -33,6 +33,11 @@ pub use sdk::daemon::{DAEMON_ENV_SPECS, ExtensionRuntimeEnv};
 pub const OMACHINE_WORKSPACE_ENDPOINT: &str = "OMACHINE_WORKSPACE_ENDPOINT";
 /// Standalone / Sidecar bearer token with `planes.extension = true`.
 pub const OMACHINE_WORKSPACE_TOKEN: &str = "OMACHINE_WORKSPACE_TOKEN";
+/// Standalone / Sidecar path to a non-world-readable bearer token secret file (Docker/K8s/systemd).
+pub const OMACHINE_WORKSPACE_TOKEN_FILE: &str = "OMACHINE_WORKSPACE_TOKEN_FILE";
+/// Explicitly permit connecting to non-loopback plaintext `http://`/`ws://` (e.g. private Docker bridge `http://oms:8080`).
+pub const OMACHINE_ALLOW_INSECURE_HTTP: &str =
+    host::extension::OMACHINE_CLI_ENV_ALLOW_INSECURE_HTTP;
 /// Standalone / Sidecar authoritative `SourceId` bound to the bearer token (e.g. `"cloud"`).
 pub const OMACHINE_WORKSPACE_SOURCE_ID: &str = "OMACHINE_WORKSPACE_SOURCE_ID";
 /// Standalone / Sidecar default workspace root directory (defaults to `"/workspace"` or cwd).
@@ -71,6 +76,20 @@ pub const WORKSPACE_ENV_SPECS: &[EnvVarSpec] = &[
         default_hint: "<unset; falls back to OMACHINE_EXT_TOKEN>",
         sensitive: true,
         description: "Bearer token with Extension Plane permission for standalone sidecar mode",
+    },
+    EnvVarSpec {
+        name: OMACHINE_WORKSPACE_TOKEN_FILE,
+        scope: "workspace.sidecar",
+        default_hint: "<unset>",
+        sensitive: false,
+        description: "Path to non-world-readable bearer token file (e.g. /run/secrets/workspace_token)",
+    },
+    EnvVarSpec {
+        name: OMACHINE_ALLOW_INSECURE_HTTP,
+        scope: "workspace.sidecar",
+        default_hint: "false",
+        sensitive: false,
+        description: "Permit plaintext http:// or ws:// to non-loopback endpoints (e.g. private Docker bridge)",
     },
     EnvVarSpec {
         name: OMACHINE_WORKSPACE_SOURCE_ID,

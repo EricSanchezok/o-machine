@@ -274,3 +274,113 @@ fn write_raw_tar_gz(dest: &Path, entries: &[(&str, &[u8])]) -> TestResult {
     let _ = enc.finish()?;
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn external_extension_token_file_enforces_perms_preserves_first_boot_qr_and_restricts_plane()
+-> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use o_machine_server::cli::serve::parse_extension_token_file_arg;
+    use o_machine_server::{ExternalExtensionTokenEntry, StorageSection};
+    use proto::SourceId;
+
+    // 1. CLI `--extension-token-file` parser validates `<source_id>=<path>`.
+    let parsed = parse_extension_token_file_arg("node:workspace=/run/secrets/workspace_token")?;
+    assert_eq!(parsed.source_id, "node:workspace");
+    assert_eq!(parsed.token_file, Path::new("/run/secrets/workspace_token"));
+    assert!(parse_extension_token_file_arg("missing-equals").is_err());
+    assert!(parse_extension_token_file_arg("invalid id=/tmp/tok").is_err());
+
+    let tmp = tempfile::tempdir()?;
+    let tok_file = tmp.path().join("workspace_token");
+    fs::write(&tok_file, "om_sidecar_secret_token_value_123456\n")?;
+
+    // 2. World-readable (0644) secret file MUST fail fast.
+    fs::set_permissions(&tok_file, fs::Permissions::from_mode(0o644))?;
+    let mut bad_cfg = local_sqlite_config();
+    bad_cfg.storage = StorageSection::InMemory {};
+    bad_cfg.extensions.external_tokens = vec![ExternalExtensionTokenEntry {
+        source_id: "node:workspace".to_owned(),
+        token_file: tok_file.clone(),
+        label: Some("Cloud Sidecar".to_owned()),
+    }];
+    assert!(
+        ServerDaemon::start(DaemonStartOptions {
+            data_dir: tmp.path().join("node-bad"),
+            config: bad_cfg,
+            startup_pairing: StartupPairingPolicy::AutoIfNoTokens,
+            oracle_override: None,
+        })
+        .await
+        .is_err(),
+        "world-readable 0644 external token file must be rejected"
+    );
+
+    // 3. Group-readable (0440 Docker/K8s fsGroup mount) succeeds AND preserves first-boot QR!
+    fs::set_permissions(&tok_file, fs::Permissions::from_mode(0o440))?;
+    let mut ok_cfg = local_sqlite_config();
+    ok_cfg.storage = StorageSection::InMemory {};
+    ok_cfg.extensions.external_tokens = vec![ExternalExtensionTokenEntry {
+        source_id: "node:workspace".to_owned(),
+        token_file: tok_file.clone(),
+        label: Some("Cloud Sidecar".to_owned()),
+    }];
+    let daemon = ServerDaemon::start(DaemonStartOptions {
+        data_dir: tmp.path().join("node-ok"),
+        config: ok_cfg,
+        startup_pairing: StartupPairingPolicy::AutoIfNoTokens,
+        oracle_override: None,
+    })
+    .await?;
+    assert!(
+        daemon.startup_pairing().is_some(),
+        "first-boot AutoIfNoTokens peer QR must still be minted when external_tokens are configured"
+    );
+
+    // 4. External sidecar token is strictly `extension_only`: privileged Control Plane RPCs,
+    //    Observe Plane, and Data Plane are rejected while Extension Plane authenticates cleanly.
+    let sidecar_client = OMachineClient::new(ClientConfig::new(
+        daemon.local_http_url(),
+        "om_sidecar_secret_token_value_123456",
+    ))?;
+    assert!(
+        matches!(
+            sidecar_client.tokens().list().await,
+            Err(gateway::GatewayError::Unauthorized(_) | gateway::GatewayError::Forbidden(_))
+        ),
+        "external extension token must not grant privileged control-plane access"
+    );
+    assert!(
+        matches!(
+            sidecar_client
+                .connect_observe(proto::observe::ObserveFilter::default())
+                .await,
+            Err(gateway::GatewayError::Forbidden(_))
+        ),
+        "external extension token must be forbidden from WS /v1/observe"
+    );
+    assert!(
+        matches!(
+            sidecar_client.connect_data("cli").await,
+            Err(gateway::GatewayError::Forbidden(_))
+        ),
+        "external extension token must be forbidden from WS /v1/data"
+    );
+    let source_id = SourceId::new("node:workspace")?;
+    let ext_conn = sidecar_client
+        .connect_extension(proto::wire::ExtensionRegistration::new(
+            proto::event::Source::new(source_id.clone(), "extension"),
+        ))
+        .await?;
+    assert!(
+        daemon
+            .kernel()
+            .gateway()
+            .extension_session_epoch(&source_id)
+            .is_some()
+    );
+    ext_conn.close().await;
+    daemon.shutdown().await?;
+    Ok(())
+}

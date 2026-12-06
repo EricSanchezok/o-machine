@@ -1539,3 +1539,105 @@ async fn verify_remote_extension_skill_auto_sync(
     assert!(!remote_node.skills_dir.join("mcp-remote-kit").exists());
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sidecar_binary_authenticates_with_token_file_and_rejects_world_readable() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempdir()?;
+    let ws_dir = tmp.path().join("workspace");
+    std::fs::create_dir_all(&ws_dir)?;
+    let tok_file = tmp.path().join("workspace.token");
+    std::fs::write(&tok_file, "tok_sidecar_file_auth_secret_999\n")?;
+
+    let bin = env!("CARGO_BIN_EXE_oms-ext-workspace");
+
+    // 1. World-readable (0644) token file MUST exit non-zero immediately.
+    std::fs::set_permissions(&tok_file, std::fs::Permissions::from_mode(0o644))?;
+    let bad_status = tokio::process::Command::new(bin)
+        .args([
+            "serve",
+            "--endpoint",
+            "http://127.0.0.1:9",
+            "--token-file",
+            &tok_file.to_string_lossy(),
+            "--source",
+            "node:workspace",
+            "--workdir",
+            &ws_dir.to_string_lossy(),
+            "--allow-insecure-http",
+        ])
+        .status()
+        .await?;
+    assert!(
+        !bad_status.success(),
+        "oms-ext-workspace must reject world-readable 0644 --token-file"
+    );
+
+    // 2. Group-readable (0440) secret file connects cleanly to live GatewayServer.
+    std::fs::set_permissions(&tok_file, std::fs::Permissions::from_mode(0o440))?;
+    let oracle: Arc<dyn Oracle> = Arc::new(ScriptedOracle::new(Vec::new()));
+    let bundle = StorageBundle::in_memory();
+    let kernel = Arc::new(Kernel::with_clock(
+        KernelConfig::default(),
+        SystemClock::shared(),
+        bundle.into_kernel_deps(oracle),
+    ));
+    let source_id = SourceId::new("node:workspace")?;
+    kernel.gateway().set_memory_token(
+        "tok_sidecar_file_auth_secret_999",
+        TokenPolicy::extension_only(source_id.clone()),
+    )?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let server = GatewayServer::new(Arc::clone(&kernel), ServerConfig::default());
+    let server_handle = server.clone();
+    let server_task = tokio::spawn(async move { server_handle.serve_listener(listener).await });
+
+    let mut child = tokio::process::Command::new(bin)
+        .args([
+            "serve",
+            "--endpoint",
+            &endpoint,
+            "--token-file",
+            &tok_file.to_string_lossy(),
+            "--source",
+            "node:workspace",
+            "--workdir",
+            &ws_dir.to_string_lossy(),
+            "--spool-dir",
+            &tmp.path().join("spools").to_string_lossy(),
+            "--skills-dir",
+            &tmp.path().join("skills").to_string_lossy(),
+            "--sandbox",
+            "none",
+            "--allow-insecure-http",
+        ])
+        .kill_on_drop(true)
+        .spawn()?;
+
+    for _ in 0..400 {
+        if kernel
+            .gateway()
+            .extension_session_epoch(&source_id)
+            .is_some()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        kernel
+            .gateway()
+            .extension_session_epoch(&source_id)
+            .is_some(),
+        "oms-ext-workspace --token-file --allow-insecure-http must connect to GatewayServer"
+    );
+
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    server.shutdown();
+    let _ = server_task.await;
+    Ok(())
+}

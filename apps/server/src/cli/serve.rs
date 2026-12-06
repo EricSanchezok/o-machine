@@ -14,7 +14,9 @@ use crate::cli::init::{deliver_recovery_key_or_fallback, validate_recovery_key_f
 use crate::cli::ui::{
     print_running_footer, print_serve_dashboard, print_serve_warnings, print_startup_pairing_banner,
 };
-use crate::config::{CliConfigOverrides, DaemonConfig, LogFormat, StorageSection};
+use crate::config::{
+    CliConfigOverrides, DaemonConfig, ExternalExtensionTokenEntry, LogFormat, StorageSection,
+};
 use crate::env::{
     OMACHINE_CONFIG, OMACHINE_DATA_DIR, OMACHINE_RECOVERY_KEY_FILE, default_data_dir,
 };
@@ -60,6 +62,40 @@ pub struct ServeArgs {
     /// Optional `0600` file path receiving the first-boot Recovery Key instead of stdout.
     #[arg(long, env = OMACHINE_RECOVERY_KEY_FILE)]
     pub recovery_key_file: Option<PathBuf>,
+    /// Pre-shared least-privilege extension token file (`<source_id>=<path>`, repeatable; e.g. `node:workspace=/run/secrets/workspace_token`).
+    #[arg(long = "extension-token-file", value_name = "SOURCE_ID=PATH")]
+    pub extension_token_files: Vec<String>,
+}
+
+/// Parses a `--extension-token-file <source_id>=<path>` CLI flag into [`ExternalExtensionTokenEntry`].
+pub fn parse_extension_token_file_arg(raw: &str) -> Result<ExternalExtensionTokenEntry> {
+    let Some((raw_source, raw_path)) = raw.split_once('=') else {
+        return Err(ServerError::InvalidArgument(format!(
+            "invalid --extension-token-file '{raw}' (expected '<source_id>=<path>')"
+        )));
+    };
+    let source_id = raw_source.trim();
+    let path = raw_path.trim();
+    if source_id.is_empty()
+        || path.is_empty()
+        || source_id
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(ServerError::InvalidArgument(format!(
+            "invalid --extension-token-file '{raw}' (source_id must not contain whitespace/control chars and path must be non-empty)"
+        )));
+    }
+    let _ = proto::SourceId::new(source_id).map_err(|err| {
+        ServerError::InvalidArgument(format!(
+            "invalid source_id '{source_id}' in --extension-token-file: {err}"
+        ))
+    })?;
+    Ok(ExternalExtensionTokenEntry {
+        source_id: source_id.to_owned(),
+        token_file: PathBuf::from(path),
+        label: Some("cli-extension-token-file".to_owned()),
+    })
 }
 
 pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
@@ -83,6 +119,12 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         None
     };
 
+    let external_extension_tokens: Vec<ExternalExtensionTokenEntry> = args
+        .extension_token_files
+        .iter()
+        .map(|raw| parse_extension_token_file_arg(raw))
+        .collect::<Result<Vec<_>>>()?;
+
     let default_cfg_path = ServerLayout::new(&args.data_dir).default_config_path();
     let config = DaemonConfig::load_resolved(
         args.config.as_deref(),
@@ -93,6 +135,7 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
             workspace_dir: args.workspace,
             log_format,
             log_file_enabled,
+            external_extension_tokens,
         },
     )?;
 

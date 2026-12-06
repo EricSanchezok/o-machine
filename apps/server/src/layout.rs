@@ -257,7 +257,7 @@ pub enum InstanceLockStatus {
 /// Released automatically when dropped or if the process terminates unexpectedly.
 #[derive(Debug)]
 pub struct InstanceLock {
-    _file: File,
+    file: File,
     path: PathBuf,
 }
 
@@ -318,7 +318,7 @@ impl InstanceLock {
         let _ = writeln!(file, "{}", std::process::id());
         let _ = file.flush();
         Ok(Self {
-            _file: file,
+            file,
             path: lock_path.to_path_buf(),
         })
     }
@@ -328,6 +328,15 @@ impl InstanceLock {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+}
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        // Explicitly issue `LOCK_UN` before closing the descriptor so the kernel lock on the open
+        // file description releases immediately even if a concurrently forked child process has not
+        // yet completed `exec()` (where `O_CLOEXEC` closes its inherited duplicate descriptor).
+        let _ = self.file.unlock();
     }
 }
 
