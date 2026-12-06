@@ -8,14 +8,15 @@ use std::sync::Arc;
 
 use kernel::store::{BLOB_PIN_OWNER_EVENTS, BlobStore};
 use kernel::{KernelError, ManualClock};
-use proto::BlobId;
 use proto::event::BlobData;
+use proto::{BlobId, Bytes};
 use storage::BLOB_ID_PREFIX;
 
 use crate::TestResult;
 
 pub(crate) async fn run(store: Arc<dyn BlobStore>, clock: Arc<ManualClock>) -> TestResult {
     verify_put_head_get_and_range(&store).await?;
+    verify_streaming_begin_put(&store).await?;
     verify_atomic_pin_and_toctou_sweep(&store, &clock).await?;
     verify_owner_scoped_pins_and_grace_unpin(&store, &clock).await?;
     Ok(())
@@ -70,6 +71,72 @@ async fn verify_put_head_get_and_range(store: &Arc<dyn BlobStore>) -> TestResult
     ));
     assert!(matches!(
         store.get_range(&missing, 0, 8).await,
+        Err(KernelError::BlobNotFound(_))
+    ));
+    Ok(())
+}
+
+async fn verify_streaming_begin_put(store: &Arc<dyn BlobStore>) -> TestResult {
+    // 1. Multi-chunk streaming upload matches one-shot `put` content digest & bytes.
+    let mut writer = store
+        .begin_put(
+            "application/octet-stream".to_owned(),
+            Some("streamed.bin".to_owned()),
+            128,
+        )
+        .await?;
+    writer.write_chunk(Bytes::from_static(b"hello ")).await?;
+    writer.write_chunk(Bytes::new()).await?;
+    writer
+        .write_chunk(Bytes::from_static(b"streaming "))
+        .await?;
+    writer.write_chunk(Bytes::from_static(b"blobs!")).await?;
+    let meta = writer.finish().await?;
+    assert_eq!(meta.size_bytes, 22);
+    assert_eq!(meta.mime, "application/octet-stream");
+    assert_eq!(meta.name.as_deref(), Some("streamed.bin"));
+    assert!(!meta.pinned);
+    assert_eq!(
+        store.get(&meta.id).await?.bytes.as_ref(),
+        b"hello streaming blobs!"
+    );
+
+    // 2. Deduplicating via `begin_put` preserves `pinned = true` on existing blobs.
+    store
+        .pin(BLOB_PIN_OWNER_EVENTS, std::slice::from_ref(&meta.id))
+        .await?;
+    let mut dup_writer = store
+        .begin_put("application/octet-stream".to_owned(), None, 128)
+        .await?;
+    dup_writer
+        .write_chunk(Bytes::from_static(b"hello streaming blobs!"))
+        .await?;
+    let dup_meta = dup_writer.finish().await?;
+    assert_eq!(dup_meta.id, meta.id);
+    assert!(dup_meta.pinned);
+
+    // 3. Exceeding `max_bytes` fails fast mid-stream and leaves nothing committed.
+    let mut bounded = store.begin_put("text/plain".to_owned(), None, 8).await?;
+    bounded.write_chunk(Bytes::from_static(b"12345")).await?;
+    let err = bounded.write_chunk(Bytes::from_static(b"6789")).await;
+    assert!(
+        matches!(err, Err(KernelError::InvalidArgument(_))),
+        "expected InvalidArgument on max_bytes overflow, got {err:?}"
+    );
+    drop(bounded);
+
+    // 4. Dropping an unfinished writer leaves no blob persisted.
+    let abandoned_payload = b"abandoned-stream-only-bytes";
+    let expected_absent = storage::content_blob_id(abandoned_payload);
+    let mut abandoned = store
+        .begin_put("application/octet-stream".to_owned(), None, 1024)
+        .await?;
+    abandoned
+        .write_chunk(Bytes::from_static(abandoned_payload))
+        .await?;
+    drop(abandoned);
+    assert!(matches!(
+        store.head(&expected_absent).await,
         Err(KernelError::BlobNotFound(_))
     ));
     Ok(())

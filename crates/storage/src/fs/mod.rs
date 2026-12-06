@@ -12,14 +12,15 @@ pub use secret::FsSecretStore;
 pub use secret_crypto::{MASTER_KEY_PREFIX, SecretMasterKey};
 
 use std::fs::{self, File};
-use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
+use std::io::{self, BufWriter, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 
 use kernel::{KernelError, Result, StoreErrorKind};
 use proto::{BlobId, Bytes};
+use sha2::{Digest as _, Sha256};
 use tempfile::NamedTempFile;
 
-use crate::digest::BLOB_ID_PREFIX;
+use crate::digest::{BLOB_ID_PREFIX, blob_id_from_sha256_bytes};
 
 const TMP_DIR_NAME: &str = ".tmp";
 
@@ -185,6 +186,48 @@ impl FsBlobCas {
             })?
     }
 
+    /// Opens a disk-backed incremental streaming staging handle under `<root>/.tmp` enforcing
+    /// `max_bytes` while computing the SHA-256 content digest incrementally in `O(1)` RAM.
+    pub fn begin_staged_write_sync(&self, max_bytes: u64) -> Result<StagedBlobWrite> {
+        let tmp = NamedTempFile::new_in(&self.tmp_dir)
+            .map_err(|err| io_err("create blob staging file", &err))?;
+        Ok(StagedBlobWrite {
+            writer: BufWriter::new(tmp),
+            hasher: Sha256::new(),
+            size_bytes: 0,
+            max_bytes,
+        })
+    }
+
+    /// Atomically commits a finalized, fsynced [`FinalizedStagedBlob`] into its sharded CAS path
+    /// via `persist_noclobber` (no-op if the identical immutable content digest already exists).
+    pub fn commit_staged_sync(&self, staged: FinalizedStagedBlob) -> Result<()> {
+        let target = self.blob_path(&staged.id)?;
+        if target.is_file() {
+            // `staged.tmp` auto-deletes on drop.
+            return Ok(());
+        }
+        let parent = target.parent().ok_or_else(|| {
+            KernelError::store(
+                StoreErrorKind::Internal,
+                format!("blob path '{}' missing parent directory", target.display()),
+            )
+        })?;
+        ensure_dir_0700(parent)?;
+
+        match staged.tmp.persist_noclobber(&target) {
+            Ok(_) => {
+                sync_dir_best_effort(parent);
+                Ok(())
+            }
+            Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            Err(err) => Err(io_err(
+                &format!("persist staged blob '{}'", target.display()),
+                &err.error,
+            )),
+        }
+    }
+
     /// Removes the payload file for `id` if present (ignoring `NotFound`).
     pub fn remove_if_exists_sync(&self, id: &BlobId) -> Result<()> {
         let path = self.blob_path(id)?;
@@ -193,6 +236,103 @@ impl FsBlobCas {
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(err) => Err(io_err(&format!("remove blob '{}'", path.display()), &err)),
         }
+    }
+}
+
+/// Incremental disk-backed blob staging writer under `<blobs>/.tmp`.
+///
+/// Dropping an unfinished [`StagedBlobWrite`] automatically unlinks the temporary file.
+pub struct StagedBlobWrite {
+    writer: BufWriter<NamedTempFile>,
+    hasher: Sha256,
+    size_bytes: u64,
+    max_bytes: u64,
+}
+
+impl std::fmt::Debug for StagedBlobWrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StagedBlobWrite")
+            .field("size_bytes", &self.size_bytes)
+            .field("max_bytes", &self.max_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl StagedBlobWrite {
+    /// Streams `chunk` into the buffered temporary file and updates the incremental SHA-256 digest.
+    pub fn write_chunk_sync(&mut self, chunk: &[u8]) -> Result<()> {
+        let chunk_len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+        let next_size = self.size_bytes.checked_add(chunk_len).ok_or_else(|| {
+            KernelError::InvalidArgument(format!(
+                "blob upload exceeds max size of {} bytes",
+                self.max_bytes
+            ))
+        })?;
+        if next_size > self.max_bytes {
+            return Err(KernelError::InvalidArgument(format!(
+                "blob upload exceeds max size of {} bytes",
+                self.max_bytes
+            )));
+        }
+        self.writer
+            .write_all(chunk)
+            .map_err(|err| io_err("write blob staging chunk", &err))?;
+        self.hasher.update(chunk);
+        self.size_bytes = next_size;
+        Ok(())
+    }
+
+    /// Flushes and fsyncs the temporary file off the SQLite writer thread and computes its [`BlobId`].
+    pub fn finalize_sync(mut self) -> Result<FinalizedStagedBlob> {
+        self.writer
+            .flush()
+            .map_err(|err| io_err("flush blob staging file", &err))?;
+        let tmp = self
+            .writer
+            .into_inner()
+            .map_err(|err| io_err("unwrap blob staging buffer", err.error()))?;
+        tmp.as_file()
+            .sync_all()
+            .map_err(|err| io_err("sync blob staging file", &err))?;
+        let digest: [u8; 32] = self.hasher.finalize().into();
+        let id = blob_id_from_sha256_bytes(digest);
+        Ok(FinalizedStagedBlob {
+            tmp,
+            id,
+            size_bytes: self.size_bytes,
+        })
+    }
+}
+
+/// Fsynced staged temporary blob payload ready for atomic CAS commit via [`FsBlobCas::commit_staged_sync`].
+pub struct FinalizedStagedBlob {
+    tmp: NamedTempFile,
+    id: BlobId,
+    size_bytes: u64,
+}
+
+impl std::fmt::Debug for FinalizedStagedBlob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FinalizedStagedBlob")
+            .field("id", &self.id)
+            .field("size_bytes", &self.size_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl FinalizedStagedBlob {
+    /// Content-addressed [`BlobId`] computed over every streamed byte.
+    #[inline]
+    #[must_use]
+    pub const fn id(&self) -> &BlobId {
+        &self.id
+    }
+
+    /// Total payload length in bytes.
+    #[inline]
+    #[must_use]
+    pub const fn size_bytes(&self) -> u64 {
+        self.size_bytes
     }
 }
 

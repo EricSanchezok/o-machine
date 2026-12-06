@@ -19,11 +19,11 @@ pub fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
-/// Computes the lowercase 64-character hexadecimal SHA-256 digest of `bytes`.
-pub fn sha256_hex(bytes: &[u8]) -> String {
+/// Formats a raw 32-byte SHA-256 digest as a 64-character lowercase hexadecimal string.
+#[must_use]
+pub fn format_sha256_hex(digest: [u8; 32]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
 
-    let digest = sha256_bytes(bytes);
     let mut out = String::with_capacity(64);
     for byte in digest {
         out.push(char::from(HEX[usize::from(byte >> 4)]));
@@ -32,9 +32,15 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Computes the canonical content-addressed [`BlobId`] (`"sha256:<64-hex>"`) for `bytes`.
-pub fn content_blob_id(bytes: &[u8]) -> BlobId {
-    let hex = sha256_hex(bytes);
+/// Computes the lowercase 64-character hexadecimal SHA-256 digest of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    format_sha256_hex(sha256_bytes(bytes))
+}
+
+/// Constructs a canonical content-addressed [`BlobId`] (`"sha256:<64-hex>"`) from a raw digest.
+#[must_use]
+pub fn blob_id_from_sha256_bytes(digest: [u8; 32]) -> BlobId {
+    let hex = format_sha256_hex(digest);
     let mut raw = String::with_capacity(BLOB_ID_PREFIX.len() + hex.len());
     raw.push_str(BLOB_ID_PREFIX);
     raw.push_str(&hex);
@@ -42,4 +48,9 @@ pub fn content_blob_id(bytes: &[u8]) -> BlobId {
         Ok(id) => id,
         Err(_) => unreachable!("'sha256:<64-hex>' is guaranteed non-empty"),
     }
+}
+
+/// Computes the canonical content-addressed [`BlobId`] (`"sha256:<64-hex>"`) for `bytes`.
+pub fn content_blob_id(bytes: &[u8]) -> BlobId {
+    blob_id_from_sha256_bytes(sha256_bytes(bytes))
 }

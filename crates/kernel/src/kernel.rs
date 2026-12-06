@@ -31,7 +31,7 @@ use crate::runtime::{
 };
 use crate::skill::SkillRegistry;
 use crate::store::{BlobStore, BotRecord, BotStore, EventStore, SecretStore, StateStore};
-use crate::telemetry::{RuntimeMetrics, Telemetry, TelemetryEntry};
+use crate::telemetry::{RuntimeMetrics, Telemetry, TelemetryEntry, TelemetryPruneReport};
 
 /// Top-level runtime configuration and operational guardrails for [`Kernel`].
 #[derive(Debug, Clone)]
@@ -81,6 +81,9 @@ pub struct KernelConfig {
     pub auth_maintenance_interval: Duration,
     /// Retention horizon for unpinned ephemeral blobs (`72 hours` default).
     pub ephemeral_blob_ttl: Duration,
+    /// Retention horizon in days for persisted telemetry (`metrics`, `usage`, `traces`);
+    /// defaults to `90` days (`0` disables automatic pruning).
+    pub telemetry_retention_days: u32,
     /// Specialist `BotPool` parameters.
     pub bot: BotConfig,
     /// Host-enforced guardrails for extension `inference.generate` Syscalls.
@@ -109,6 +112,7 @@ impl Default for KernelConfig {
             blob_sweep_interval: Duration::from_hours(1),
             auth_maintenance_interval: Duration::from_secs(15),
             ephemeral_blob_ttl: Duration::from_hours(72),
+            telemetry_retention_days: 90,
             bot: BotConfig::default(),
             extension_inference: ExtensionInferenceGuardrails::default(),
         }
@@ -193,6 +197,7 @@ pub struct Kernel {
     metrics_sample_interval: Duration,
     blob_sweep_interval: Duration,
     auth_maintenance_interval: Duration,
+    telemetry_retention_days: u32,
     shutdown: CancelToken,
 }
 
@@ -222,6 +227,7 @@ impl Kernel {
         let metrics_sample_interval = config.metrics_sample_interval;
         let blob_sweep_interval = config.blob_sweep_interval;
         let auth_maintenance_interval = config.auth_maintenance_interval;
+        let telemetry_retention_days = config.telemetry_retention_days;
 
         let core = CoreRegistries::new(&config, &deps, &clock);
         let live_config = Arc::new(LiveConfig::new(config.into_live_snapshot()));
@@ -285,6 +291,7 @@ impl Kernel {
             metrics_sample_interval,
             blob_sweep_interval,
             auth_maintenance_interval,
+            telemetry_retention_days,
             shutdown,
         }
     }
@@ -427,6 +434,17 @@ impl Kernel {
         self.blobs.sweep_expired(cutoff_ms).await
     }
 
+    /// Permanently prunes telemetry records (`metrics`, `usage`, `traces`) older than
+    /// `telemetry_retention_days` (returns an empty report when retention is `0`).
+    pub async fn prune_expired_telemetry(&self) -> Result<TelemetryPruneReport> {
+        if self.telemetry_retention_days == 0 {
+            return Ok(TelemetryPruneReport::default());
+        }
+        let retention_ms = i64::from(self.telemetry_retention_days).saturating_mul(86_400_000);
+        let cutoff_ms = self.clock.now_ms().saturating_sub(retention_ms);
+        self.telemetry.prune_before(cutoff_ms).await
+    }
+
     /// Initiates cooperative shutdown of Foreground, `BotPool`, and background samplers.
     pub fn shutdown(&self) {
         self.shutdown.cancel();
@@ -540,6 +558,23 @@ impl Kernel {
                     }),
                     created_at: self.clock.now_ms(),
                 });
+            }
+            if self.telemetry_retention_days > 0 {
+                match self.prune_expired_telemetry().await {
+                    Ok(report) if report.total_removed() > 0 => {
+                        tracing::info!(
+                            metrics_removed = report.metrics_removed,
+                            usage_removed = report.usage_removed,
+                            traces_removed = report.traces_removed,
+                            retention_days = self.telemetry_retention_days,
+                            "pruned expired telemetry records"
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::warn!(error = %err, "periodic telemetry retention prune failed");
+                    }
+                }
             }
         }
     }

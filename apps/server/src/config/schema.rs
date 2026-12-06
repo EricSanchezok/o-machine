@@ -388,6 +388,10 @@ pub struct KernelSection {
     /// Sliding capability liveness timeout in seconds (`180` default; `0` disables).
     #[serde(default = "default_cap_idle_secs")]
     pub capability_idle_timeout_secs: u64,
+    /// Retention horizon in days for persisted telemetry (`metrics`, `usage`, `traces`);
+    /// defaults to `90` days (`0` disables automatic pruning).
+    #[serde(default = "default_telemetry_retention_days")]
+    pub telemetry_retention_days: u32,
     /// Host-enforced guardrails for extension `inference.generate` Syscalls.
     #[serde(default, skip_serializing_if = "is_default_ext_inference")]
     pub extension_inference: ExtensionInferenceGuardrails,
@@ -400,6 +404,7 @@ impl Default for KernelSection {
             bot_model: None,
             utility_model: None,
             capability_idle_timeout_secs: default_cap_idle_secs(),
+            telemetry_retention_days: default_telemetry_retention_days(),
             extension_inference: ExtensionInferenceGuardrails::default(),
         }
     }
@@ -536,6 +541,10 @@ const fn default_shutdown_timeout_secs() -> u64 {
 
 const fn default_cap_idle_secs() -> u64 {
     180
+}
+
+const fn default_telemetry_retention_days() -> u32 {
+    90
 }
 
 const fn default_true() -> bool {

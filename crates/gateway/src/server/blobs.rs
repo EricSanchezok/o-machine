@@ -18,16 +18,15 @@ use axum::http::header::{
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use futures_util::stream;
+use futures_util::{StreamExt as _, stream};
 use kernel::Kernel;
 use kernel::gateway::BlobAccessGrant;
 use kernel::store::BlobMeta;
 use proto::BlobId;
-use proto::event::BlobData;
 use serde::Deserialize;
 use serde_json::json;
 
-use super::auth::{error_response, extract_http_bearer, map_kernel_error, read_bounded_body};
+use super::auth::{error_response, extract_http_bearer, map_kernel_error};
 use super::{MaybePeerIp, ServerState};
 use crate::error::GatewayError;
 use crate::protocol::{ByteRange, HEADER_BLOB_NAME, HEADER_BLOB_PINNED, sanitize_header_filename};
@@ -83,10 +82,15 @@ pub(super) async fn handle_upload(
         Ok(grant) => grant,
         Err(resp) => return resp,
     };
-    let body = match read_bounded_body(&headers, body, state.config.max_blob_upload_bytes).await {
-        Ok(bytes) => bytes,
-        Err(err) => return error_response(&err),
-    };
+    let max_bytes = state.config.max_blob_upload_bytes;
+    if let Some(cl) = headers
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        && cl > max_bytes
+    {
+        return error_response(&GatewayError::PayloadTooLarge { max_bytes });
+    }
 
     let mime = headers
         .get(CONTENT_TYPE)
@@ -100,23 +104,56 @@ pub(super) async fn handle_upload(
         .and_then(|v| v.to_str().ok())
         .or(query.name.as_deref())
         .and_then(sanitize_header_filename);
-    let size_bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
+    let max_bytes_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
 
-    let data = BlobData::new(mime.clone(), name.clone(), body);
-    match state
+    let mut writer = match state
         .kernel
         .gateway()
-        .upload_blob_granted(&grant, data)
+        .begin_upload_blob_granted(&grant, mime, name, max_bytes_u64)
         .await
     {
-        Ok(id) => {
+        Ok(writer) => writer,
+        Err(err) => return error_response(&map_kernel_error(&err)),
+    };
+
+    let mut data_stream = body.into_data_stream();
+    let mut written: usize = 0;
+    while let Some(next_chunk) = data_stream.next().await {
+        let chunk = match next_chunk {
+            Ok(chunk) => chunk,
+            Err(err) => {
+                return error_response(&GatewayError::Io(io::Error::other(format!(
+                    "failed to read blob upload stream: {err}"
+                ))));
+            }
+        };
+        let Some(next_total) = written.checked_add(chunk.len()) else {
+            return error_response(&GatewayError::PayloadTooLarge { max_bytes });
+        };
+        if next_total > max_bytes {
+            return error_response(&GatewayError::PayloadTooLarge { max_bytes });
+        }
+        if let Err(err) = state.kernel.gateway().check_blob_grant_active(&grant) {
+            return error_response(&map_kernel_error(&err));
+        }
+        if let Err(err) = writer.write_chunk(chunk).await {
+            return error_response(&map_kernel_error(&err));
+        }
+        written = next_total;
+    }
+
+    if let Err(err) = state.kernel.gateway().check_blob_grant_active(&grant) {
+        return error_response(&map_kernel_error(&err));
+    }
+    match writer.finish().await {
+        Ok(meta) => {
             let mut resp = (
                 StatusCode::CREATED,
                 Json(json!({
-                    "id": id,
-                    "mime": mime,
-                    "name": name,
-                    "size_bytes": size_bytes,
+                    "id": meta.id,
+                    "mime": meta.mime,
+                    "name": meta.name,
+                    "size_bytes": meta.size_bytes,
                 })),
             )
                 .into_response();

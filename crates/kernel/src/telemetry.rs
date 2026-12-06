@@ -181,6 +181,28 @@ fn usize_to_u64(n: usize) -> u64 {
     u64::try_from(n).unwrap_or(u64::MAX)
 }
 
+/// Row counts deleted across the three telemetry streams by [`Telemetry::prune_before`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TelemetryPruneReport {
+    /// Number of `metrics` samples permanently pruned.
+    pub metrics_removed: u64,
+    /// Number of `usage` records permanently pruned.
+    pub usage_removed: u64,
+    /// Number of `traces` records permanently pruned.
+    pub traces_removed: u64,
+}
+
+impl TelemetryPruneReport {
+    /// Total records removed across all three telemetry streams.
+    #[inline]
+    #[must_use]
+    pub const fn total_removed(&self) -> u64 {
+        self.metrics_removed
+            .saturating_add(self.usage_removed)
+            .saturating_add(self.traces_removed)
+    }
+}
+
 /// Non-blocking hot-path observability sink paired with cold-path historical series & trace queries.
 #[async_trait]
 pub trait Telemetry: Send + Sync {
@@ -222,6 +244,9 @@ pub trait Telemetry: Send + Sync {
         kind_prefix: Option<&str>,
         limit: usize,
     ) -> Result<Vec<TraceRecord>>;
+
+    /// Permanently prunes telemetry records strictly older than `cutoff_ms` (`created_at < cutoff_ms`).
+    async fn prune_before(&self, cutoff_ms: i64) -> Result<TelemetryPruneReport>;
 
     /// Flushes any buffered in-memory telemetry records to durable storage before graceful shutdown.
     async fn flush(&self) -> Result<()>;

@@ -43,7 +43,7 @@ use crate::runtime::{
     LiveConfig, PriorityInbox, RuntimeConfigPatch, RuntimeConfigView, StaticSlot,
 };
 use crate::skill::SkillRegistry;
-use crate::store::{BlobMeta, BlobStore, EventStore, SecretStore, StateStore};
+use crate::store::{BlobMeta, BlobStore, BlobWriter, EventStore, SecretStore, StateStore};
 use crate::telemetry::{RuntimeMetrics, Telemetry};
 
 pub use auth::{AuthenticatedToken, BlobAccessGrant, TokenPolicy, TokenSummary};
@@ -359,6 +359,37 @@ impl Gateway {
                 "bearer token has been revoked or expired".to_owned(),
             ))
         }
+    }
+
+    /// Verifies in `O(1)` that a pre-authorized [`BlobAccessGrant`] has not been revoked or expired.
+    pub fn check_blob_grant_active(&self, grant: &BlobAccessGrant) -> Result<()> {
+        self.ensure_blob_grant_active(grant)
+    }
+
+    /// Opens an incremental streaming blob upload writer over the Control Plane, enforcing
+    /// authentication and `SyscallScope::Storage` before allocating staging storage.
+    pub async fn begin_upload_blob(
+        &self,
+        token: &str,
+        mime: String,
+        name: Option<String>,
+        max_bytes: u64,
+    ) -> Result<Box<dyn BlobWriter>> {
+        let grant = self.require_blob_grant(token)?;
+        self.begin_upload_blob_granted(&grant, mime, name, max_bytes)
+            .await
+    }
+
+    /// Opens an incremental streaming blob upload writer using a pre-verified [`BlobAccessGrant`].
+    pub async fn begin_upload_blob_granted(
+        &self,
+        grant: &BlobAccessGrant,
+        mime: String,
+        name: Option<String>,
+        max_bytes: u64,
+    ) -> Result<Box<dyn BlobWriter>> {
+        self.ensure_blob_grant_active(grant)?;
+        self.blobs.begin_put(mime, name, max_bytes).await
     }
 
     /// Uploads a raw binary asset over the Control Plane into [`BlobStore`] (ephemeral until pinned).

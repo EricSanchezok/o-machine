@@ -297,6 +297,7 @@ impl DaemonConfig {
             bot_model: self.kernel.bot_model.clone(),
             utility_model: self.kernel.utility_model.clone(),
             capability_idle_timeout: Duration::from_secs(self.kernel.capability_idle_timeout_secs),
+            telemetry_retention_days: self.kernel.telemetry_retention_days,
             extension_inference: self.kernel.extension_inference.clone(),
             ..KernelConfig::default()
         }

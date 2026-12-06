@@ -12,15 +12,16 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use kernel::store::{
-    AppendOutcome, BlobMeta, BlobStore, BotAnchor, BotCursor, BotPage, BotQuery, BotRecord,
-    BotStatus, BotStore, BotSummary, EventStore, NewEvent, StateStore, Timeline,
+    AppendOutcome, BlobMeta, BlobStore, BlobWriter, BotAnchor, BotCursor, BotPage, BotQuery,
+    BotRecord, BotStatus, BotStore, BotSummary, EventStore, NewEvent, StateStore, Timeline,
 };
 use kernel::telemetry::{
-    MetricsPoint, Telemetry, TelemetryEntry, TraceRecord, Usage, UsageRecord, UsageSummary,
+    MetricsPoint, Telemetry, TelemetryEntry, TelemetryPruneReport, TraceRecord, Usage, UsageRecord,
+    UsageSummary,
 };
 use kernel::{Clock, KernelError, StoreErrorKind};
 use proto::event::{BlobData, Event, EventKind, EventStream, Part};
-use proto::{BlobId, BotId, Value};
+use proto::{BlobId, BotId, Bytes, Value};
 
 struct StoredBlob {
     data: BlobData,
@@ -35,14 +36,14 @@ struct BlobState {
 
 pub(crate) struct TestBlobStore {
     clock: Arc<dyn Clock>,
-    state: Mutex<BlobState>,
+    state: Arc<Mutex<BlobState>>,
 }
 
 impl TestBlobStore {
     pub(crate) fn new(clock: Arc<dyn Clock>) -> Self {
         Self {
             clock,
-            state: Mutex::new(BlobState::default()),
+            state: Arc::new(Mutex::new(BlobState::default())),
         }
     }
 
@@ -53,6 +54,68 @@ impl TestBlobStore {
             .pin_owners
             .get(id)
             .is_some_and(|owners| !owners.is_empty())
+    }
+}
+
+struct TestBlobWriter {
+    clock: Arc<dyn Clock>,
+    state: Arc<Mutex<BlobState>>,
+    mime: String,
+    name: Option<String>,
+    max_bytes: u64,
+    buf: Vec<u8>,
+}
+
+#[async_trait]
+impl BlobWriter for TestBlobWriter {
+    async fn write_chunk(&mut self, chunk: Bytes) -> kernel::Result<()> {
+        let next_len = u64::try_from(self.buf.len())
+            .unwrap_or(u64::MAX)
+            .saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+        if next_len > self.max_bytes {
+            return Err(KernelError::InvalidArgument(format!(
+                "blob upload exceeds max size of {} bytes",
+                self.max_bytes
+            )));
+        }
+        self.buf.extend_from_slice(&chunk);
+        Ok(())
+    }
+
+    async fn finish(self: Box<Self>) -> kernel::Result<BlobMeta> {
+        let bytes = Bytes::from(self.buf);
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in &bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        let id = BlobId::new(format!("fnv64:{hash:016x}:{}", bytes.len()))?;
+        let now_ms = self.clock.now_ms();
+        let data = BlobData::new(self.mime, self.name, bytes);
+
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pinned = state
+            .pin_owners
+            .get(&id)
+            .is_some_and(|owners| !owners.is_empty());
+        let entry = state
+            .blobs
+            .entry(id.clone())
+            .and_modify(|existing| existing.last_touched_at = now_ms)
+            .or_insert(StoredBlob {
+                data,
+                last_touched_at: now_ms,
+            });
+        Ok(BlobMeta {
+            id,
+            mime: entry.data.mime.clone(),
+            name: entry.data.name.clone(),
+            size_bytes: u64::try_from(entry.data.bytes.len()).unwrap_or(u64::MAX),
+            pinned,
+        })
     }
 }
 
@@ -80,6 +143,22 @@ impl BlobStore for TestBlobStore {
                 last_touched_at: now_ms,
             });
         Ok(id)
+    }
+
+    async fn begin_put(
+        &self,
+        mime: String,
+        name: Option<String>,
+        max_bytes: u64,
+    ) -> kernel::Result<Box<dyn BlobWriter>> {
+        Ok(Box::new(TestBlobWriter {
+            clock: Arc::clone(&self.clock),
+            state: Arc::clone(&self.state),
+            mime,
+            name,
+            max_bytes,
+            buf: Vec::new(),
+        }))
     }
 
     async fn get(&self, id: &BlobId) -> kernel::Result<BlobData> {
@@ -879,6 +958,34 @@ impl Telemetry for TestTelemetry {
             })
             .take(limit)
             .collect())
+    }
+
+    async fn prune_before(&self, cutoff_ms: i64) -> kernel::Result<TelemetryPruneReport> {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut report = TelemetryPruneReport::default();
+        entries.retain(|entry| {
+            let (ts, counter) = match entry {
+                TelemetryEntry::Metrics { created_at, .. } => {
+                    (*created_at, &mut report.metrics_removed)
+                }
+                TelemetryEntry::Usage { created_at, .. } => {
+                    (*created_at, &mut report.usage_removed)
+                }
+                TelemetryEntry::Trace { created_at, .. } => {
+                    (*created_at, &mut report.traces_removed)
+                }
+            };
+            if ts < cutoff_ms {
+                *counter = counter.saturating_add(1);
+                false
+            } else {
+                true
+            }
+        });
+        Ok(report)
     }
 
     async fn flush(&self) -> kernel::Result<()> {

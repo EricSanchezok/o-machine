@@ -141,6 +141,18 @@ impl BlobStore for NullBlobStore {
         ))
     }
 
+    async fn begin_put(
+        &self,
+        _mime: String,
+        _name: Option<String>,
+        _max_bytes: u64,
+    ) -> kernel::Result<Box<dyn kernel::store::BlobWriter>> {
+        Err(KernelError::store(
+            StoreErrorKind::Unavailable,
+            "blob storage is disabled during connectivity probes",
+        ))
+    }
+
     async fn get(&self, id: &BlobId) -> kernel::Result<BlobData> {
         Err(KernelError::BlobNotFound(id.clone()))
     }

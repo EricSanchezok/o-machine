@@ -14,6 +14,7 @@ use crate::TestResult;
 pub(crate) async fn run(telemetry: Arc<dyn Telemetry>) -> TestResult {
     verify_sorted_window_and_prefix_queries(&telemetry).await?;
     verify_usage_summary_and_flush(&telemetry).await?;
+    verify_prune_before(&telemetry).await?;
     Ok(())
 }
 
@@ -143,5 +144,56 @@ async fn verify_usage_summary_and_flush(telemetry: &Arc<dyn Telemetry>) -> TestR
     assert_eq!(inverted.calls, 0);
 
     telemetry.flush().await?;
+    Ok(())
+}
+
+async fn verify_prune_before(telemetry: &Arc<dyn Telemetry>) -> TestResult {
+    // Earlier steps populated:
+    // - metrics at 100, 200, 300
+    // - traces at 150, 250, 350
+    // - usage at 200, 400, 500, 600
+    // Record one more buffered metric at 50 without flushing first to verify `prune_before`
+    // flushes dirty records before deleting.
+    telemetry.record(TelemetryEntry::Metrics {
+        snapshot: MetricsSnapshot::default(),
+        created_at: 50,
+    });
+
+    // Strict `< cutoff_ms`: cutoff = 250 removes metrics(50,100,200), usage(200), traces(150),
+    // while preserving exact-boundary trace(250) and all newer rows.
+    let report = telemetry.prune_before(250).await?;
+    assert_eq!(report.metrics_removed, 3);
+    assert_eq!(report.usage_removed, 1);
+    assert_eq!(report.traces_removed, 1);
+    assert_eq!(report.total_removed(), 5);
+
+    let remaining_metrics = telemetry.query_metrics(0, 1000, 10).await?;
+    assert_eq!(
+        remaining_metrics
+            .iter()
+            .map(|p| p.created_at)
+            .collect::<Vec<_>>(),
+        vec![300]
+    );
+    let remaining_traces = telemetry.query_traces(0, 1000, None, 10).await?;
+    assert_eq!(
+        remaining_traces
+            .iter()
+            .map(|t| t.created_at)
+            .collect::<Vec<_>>(),
+        vec![250, 350]
+    );
+    let remaining_usage = telemetry.query_usage(0, 1000, None, 10).await?;
+    assert_eq!(
+        remaining_usage
+            .iter()
+            .map(|u| u.created_at)
+            .collect::<Vec<_>>(),
+        vec![400, 500, 600]
+    );
+
+    // Repeating prune at the same cutoff is an idempotent zero-row no-op.
+    let second = telemetry.prune_before(250).await?;
+    assert_eq!(second.total_removed(), 0);
     Ok(())
 }

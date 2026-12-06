@@ -799,3 +799,88 @@ async fn security_headers_probes_and_blob_403_and_ws_cap_are_enforced() -> TestR
     conn1.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn streaming_blob_upload_handles_chunked_bodies_and_rejects_oversize_midstream() -> TestResult
+{
+    let cfg = ServerConfig {
+        max_blob_upload_bytes: 16 * 1024,
+        ..ServerConfig::default()
+    };
+    let rig = GatewayTestRig::start_with_config(cfg).await?;
+    let addr = rig
+        .base_url
+        .strip_prefix("http://")
+        .ok_or("expected http:// base_url")?;
+
+    // 1. Chunked transfer-encoded multi-chunk stream (no Content-Length header) succeeds.
+    let chunks: Vec<Vec<u8>> = (0_u8..4)
+        .map(|idx| vec![idx.wrapping_add(1); 3 * 1024])
+        .collect();
+    let expected: Vec<u8> = chunks.iter().flatten().copied().collect();
+    let (status, body) = send_chunked_post(addr, "/v1/blobs?name=chunked.bin", &chunks).await?;
+    assert_eq!(status, 201);
+    let receipt: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(receipt["size_bytes"], json!(12 * 1024));
+    let id = proto::BlobId::new(
+        receipt["id"]
+            .as_str()
+            .ok_or("missing receipt id in streaming blob response")?,
+    )?;
+    let downloaded = rig.client(TOKEN_CONTROL)?.blobs().download(&id).await?;
+    assert_eq!(downloaded.bytes.as_ref(), expected.as_slice());
+
+    // 2. Chunked stream with no Content-Length exceeding max_blob_upload_bytes aborts with 413.
+    let oversize_chunks: Vec<Vec<u8>> = (0_u8..6).map(|_| vec![0xAA; 4 * 1024]).collect();
+    let (oversize_status, _) = send_chunked_post(addr, "/v1/blobs", &oversize_chunks).await?;
+    assert_eq!(oversize_status, 413);
+    Ok(())
+}
+
+async fn send_chunked_post(
+    addr: &str,
+    path: &str,
+    chunks: &[Vec<u8>],
+) -> Result<(u16, Vec<u8>), Box<dyn std::error::Error>> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let mut stream = tokio::net::TcpStream::connect(addr).await?;
+    let head = format!(
+        "POST {path} HTTP/1.1\r\n\
+         Host: {addr}\r\n\
+         Authorization: Bearer {TOKEN_CONTROL}\r\n\
+         Content-Type: application/octet-stream\r\n\
+         Transfer-Encoding: chunked\r\n\
+         Connection: close\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).await?;
+    for chunk in chunks {
+        let header = format!("{:x}\r\n", chunk.len());
+        if stream.write_all(header.as_bytes()).await.is_err()
+            || stream.write_all(chunk).await.is_err()
+            || stream.write_all(b"\r\n").await.is_err()
+        {
+            break;
+        }
+        let _ = stream.flush().await;
+    }
+    let _ = stream.write_all(b"0\r\n\r\n").await;
+    let _ = stream.flush().await;
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await?;
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or("malformed HTTP response")?;
+    let status_line = std::str::from_utf8(&raw[..split])?
+        .lines()
+        .next()
+        .ok_or("missing HTTP status line")?;
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .ok_or("missing HTTP status code")?
+        .parse()?;
+    Ok((status, raw[split + 4..].to_vec()))
+}

@@ -21,14 +21,14 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use kernel::Clock;
-use kernel::store::{BlobMeta, BlobStore};
-use kernel::{KernelError, Result};
+use kernel::store::{BlobMeta, BlobStore, BlobWriter};
+use kernel::{KernelError, Result, StoreErrorKind};
 use proto::event::BlobData;
 use proto::{BlobId, Bytes};
 use rusqlite::{OptionalExtension as _, TransactionBehavior, params};
 
 use crate::digest::content_blob_id;
-use crate::fs::FsBlobCas;
+use crate::fs::{FsBlobCas, StagedBlobWrite};
 use crate::sqlite::codec::{i64_to_u64_sat, map_sqlite_err, prefix_upper_bound, u64_to_i64_sat};
 use crate::sqlite::db::SqliteDb;
 
@@ -114,6 +114,31 @@ impl BlobStore for SqliteFsBlobStore {
             .await?;
 
         Ok(ret_id)
+    }
+
+    async fn begin_put(
+        &self,
+        mime: String,
+        name: Option<String>,
+        max_bytes: u64,
+    ) -> Result<Box<dyn BlobWriter>> {
+        let cas = self.cas.clone();
+        let staged = tokio::task::spawn_blocking(move || cas.begin_staged_write_sync(max_bytes))
+            .await
+            .map_err(|err| {
+                KernelError::store(
+                    StoreErrorKind::Internal,
+                    format!("blob staging open task panicked: {err}"),
+                )
+            })??;
+        Ok(Box::new(SqliteFsBlobWriter {
+            db: self.db.clone(),
+            cas: self.cas.clone(),
+            clock: Arc::clone(&self.clock),
+            mime,
+            name,
+            staged: Some(staged),
+        }))
     }
 
     async fn get(&self, id: &BlobId) -> Result<BlobData> {
@@ -459,4 +484,113 @@ fn select_prefix_pinned_blobs(
         }
     }
     Ok(ids)
+}
+
+struct SqliteFsBlobWriter {
+    db: SqliteDb,
+    cas: FsBlobCas,
+    clock: Arc<dyn Clock>,
+    mime: String,
+    name: Option<String>,
+    staged: Option<StagedBlobWrite>,
+}
+
+#[async_trait]
+impl BlobWriter for SqliteFsBlobWriter {
+    async fn write_chunk(&mut self, chunk: Bytes) -> Result<()> {
+        let Some(mut staged) = self.staged.take() else {
+            return Err(KernelError::store(
+                StoreErrorKind::Internal,
+                "blob writer is already aborted or finalized",
+            ));
+        };
+        if chunk.is_empty() {
+            self.staged = Some(staged);
+            return Ok(());
+        }
+        let (staged, res) = tokio::task::spawn_blocking(move || {
+            let res = staged.write_chunk_sync(&chunk);
+            (staged, res)
+        })
+        .await
+        .map_err(|err| {
+            KernelError::store(
+                StoreErrorKind::Internal,
+                format!("blob write chunk task panicked: {err}"),
+            )
+        })?;
+        match res {
+            Ok(()) => {
+                self.staged = Some(staged);
+                Ok(())
+            }
+            Err(err) => {
+                drop(staged);
+                Err(err)
+            }
+        }
+    }
+
+    async fn finish(mut self: Box<Self>) -> Result<BlobMeta> {
+        let Some(staged) = self.staged.take() else {
+            return Err(KernelError::store(
+                StoreErrorKind::Internal,
+                "blob writer is already aborted or finalized",
+            ));
+        };
+        let finalized = tokio::task::spawn_blocking(move || staged.finalize_sync())
+            .await
+            .map_err(|err| {
+                KernelError::store(
+                    StoreErrorKind::Internal,
+                    format!("blob finalize task panicked: {err}"),
+                )
+            })??;
+        let id = finalized.id().clone();
+        let size_bytes = finalized.size_bytes();
+        let now_ms = self.clock.now_ms();
+        let cas = self.cas.clone();
+        let mime = self.mime;
+        let name = self.name;
+
+        self.db
+            .write_conn(move |conn| {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|err| map_sqlite_err("begin blob stream commit transaction", &err))?;
+
+                // Commit the fsynced temp file into sharded CAS while serialized on the writer
+                // thread so `sweep_expired` can never unlink this digest before SQLite commits.
+                cas.commit_staged_sync(finalized)?;
+
+                let (stored_mime, stored_name, stored_size, stored_pinned): (
+                    String,
+                    Option<String>,
+                    i64,
+                    i64,
+                ) = tx
+                    .query_row(
+                        "INSERT INTO blobs (id, mime, name, size_bytes, pinned, last_touched_at)
+                         VALUES (?1, ?2, ?3, ?4, 0, ?5)
+                         ON CONFLICT(id) DO UPDATE SET
+                             last_touched_at = MAX(last_touched_at, excluded.last_touched_at)
+                         RETURNING mime, name, size_bytes, pinned",
+                        params![id.as_str(), mime, name, u64_to_i64_sat(size_bytes), now_ms,],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    )
+                    .map_err(|err| map_sqlite_err("upsert streamed blob metadata", &err))?;
+
+                tx.commit()
+                    .map_err(|err| map_sqlite_err("commit streamed blob put", &err))?;
+
+                Ok(BlobMeta {
+                    id,
+                    mime: stored_mime,
+                    name: stored_name,
+                    size_bytes: i64_to_u64_sat(stored_size),
+                    pinned: stored_pinned != 0,
+                })
+            })
+            .await
+    }
 }

@@ -357,6 +357,20 @@ pub const BLOB_PIN_OWNER_SKILL_PREFIX: &str = "kernel:skill:";
 /// (`"kernel:remote_skill:<source_id>:<epoch>"`), cleared on disconnect and startup recovery.
 pub const BLOB_PIN_OWNER_REMOTE_SKILL_PREFIX: &str = "kernel:remote_skill:";
 
+/// Incremental chunk-push streaming writer returned by [`BlobStore::begin_put`].
+///
+/// Dropping an unfinished [`BlobWriter`] aborts the staged upload and reclaims temporary staging
+/// resources without leaving dangling entries in storage.
+#[async_trait]
+pub trait BlobWriter: Send {
+    /// Appends `chunk` to the staged payload, failing fast if cumulative bytes exceed `max_bytes`.
+    async fn write_chunk(&mut self, chunk: Bytes) -> Result<()>;
+
+    /// Flushes staged bytes, computes the canonical content-addressed [`BlobId`], atomically
+    /// commits the blob, and returns its authoritative [`BlobMeta`].
+    async fn finish(self: Box<Self>) -> Result<BlobMeta>;
+}
+
 /// Content-addressed multimodal asset and offloaded tool-output store boundary.
 // Source: containerd Content Store GC & Lease Grace Periods — https://github.com/containerd/containerd/blob/main/docs/garbage-collection.md
 // Derived: owner-scoped pins (`blob_pins(blob_id, owner)`) + refreshing ephemeral touch timestamps
@@ -366,6 +380,15 @@ pub const BLOB_PIN_OWNER_REMOTE_SKILL_PREFIX: &str = "kernel:remote_skill:";
 pub trait BlobStore: Send + Sync {
     /// Stores binary data deduplicated by content digest, defaulting to ephemeral TTL state.
     async fn put(&self, data: BlobData) -> Result<BlobId>;
+
+    /// Opens an incremental streaming writer enforcing `max_bytes` so large uploads never buffer
+    /// entire payloads in RAM.
+    async fn begin_put(
+        &self,
+        mime: String,
+        name: Option<String>,
+        max_bytes: u64,
+    ) -> Result<Box<dyn BlobWriter>>;
 
     /// Retrieves full binary payload and metadata by [`BlobId`].
     async fn get(&self, id: &BlobId) -> Result<BlobData>;

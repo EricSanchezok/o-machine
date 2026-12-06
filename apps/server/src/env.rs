@@ -78,6 +78,8 @@ pub const OMACHINE_DEFAULT_MODEL: &str = "OMACHINE_DEFAULT_MODEL";
 pub const OMACHINE_BOT_MODEL: &str = "OMACHINE_BOT_MODEL";
 /// Overrides `[kernel].utility_model` (empty string clears override).
 pub const OMACHINE_UTILITY_MODEL: &str = "OMACHINE_UTILITY_MODEL";
+/// Overrides `[kernel].telemetry_retention_days` (`90` default; `0` disables pruning).
+pub const OMACHINE_TELEMETRY_RETENTION_DAYS: &str = "OMACHINE_TELEMETRY_RETENTION_DAYS";
 /// Overrides `[oracle].discover_from_env` (`true`/`false`/`1`/`0`).
 pub const OMACHINE_DISCOVER_FROM_ENV: &str = "OMACHINE_DISCOVER_FROM_ENV";
 /// Offline `om-rec-...` Recovery Key consumed by `identity rotate-key`.
@@ -216,6 +218,13 @@ pub const ENV_SPECS: &[EnvVarSpec] = &[
         default_hint: "<default_model>",
         sensitive: false,
         description: "Lightweight utility model route/ID (empty clears override)",
+    },
+    EnvVarSpec {
+        name: OMACHINE_TELEMETRY_RETENTION_DAYS,
+        scope: "[kernel]",
+        default_hint: "90",
+        sensitive: false,
+        description: "Days to retain telemetry metrics, usage, and traces (0 disables pruning)",
     },
     EnvVarSpec {
         name: OMACHINE_SECRET_MASTER_KEY,
@@ -385,6 +394,10 @@ pub fn apply_env_overrides_from(
     if let Some(utility_model) = lookup(OMACHINE_UTILITY_MODEL) {
         let trimmed = utility_model.trim();
         cfg.kernel.utility_model = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+    }
+    if let Some(raw_days) = lookup(OMACHINE_TELEMETRY_RETENTION_DAYS) {
+        cfg.kernel.telemetry_retention_days =
+            parse_env_u32(OMACHINE_TELEMETRY_RETENTION_DAYS, &raw_days)?;
     }
     if let Some(raw_bool) = lookup(OMACHINE_DISCOVER_FROM_ENV) {
         cfg.oracle.discover_from_env = parse_env_bool(OMACHINE_DISCOVER_FROM_ENV, &raw_bool)?;

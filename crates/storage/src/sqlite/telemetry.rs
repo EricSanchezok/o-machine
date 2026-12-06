@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use kernel::telemetry::{
-    MetricsPoint, MetricsSnapshot, Telemetry, TelemetryEntry, TraceRecord, Usage, UsageRecord,
-    UsageSummary,
+    MetricsPoint, MetricsSnapshot, Telemetry, TelemetryEntry, TelemetryPruneReport, TraceRecord,
+    Usage, UsageRecord, UsageSummary,
 };
 use kernel::{KernelError, Result, StoreErrorKind};
 use proto::Value;
@@ -32,6 +32,7 @@ use crate::sqlite::db::SqliteDb;
 const TELEMETRY_CHANNEL_CAPACITY: usize = 4_096;
 const TELEMETRY_BATCH_SIZE: usize = 64;
 const TELEMETRY_FLUSH_INTERVAL: Duration = Duration::from_millis(200);
+const TELEMETRY_PRUNE_BATCH_SIZE: usize = 2_000;
 
 enum TelemetryCmd {
     Record(TelemetryEntry),
@@ -337,6 +338,20 @@ impl Telemetry for SqliteTelemetry {
             .await
     }
 
+    async fn prune_before(&self, cutoff_ms: i64) -> Result<TelemetryPruneReport> {
+        self.flush_if_dirty().await?;
+        let metrics_removed =
+            prune_table_batched(&self.db, TelemetryTable::Metrics, cutoff_ms).await?;
+        let usage_removed = prune_table_batched(&self.db, TelemetryTable::Usage, cutoff_ms).await?;
+        let traces_removed =
+            prune_table_batched(&self.db, TelemetryTable::Traces, cutoff_ms).await?;
+        Ok(TelemetryPruneReport {
+            metrics_removed,
+            usage_removed,
+            traces_removed,
+        })
+    }
+
     async fn flush(&self) -> Result<()> {
         let target = self.enqueued_seq.load(Ordering::Acquire);
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -586,4 +601,74 @@ fn insert_telemetry_batch(tx: &Transaction<'_>, batch: &[TelemetryEntry]) -> Res
         }
     }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum TelemetryTable {
+    Metrics,
+    Usage,
+    Traces,
+}
+
+impl TelemetryTable {
+    const fn delete_batch_sql(self) -> &'static str {
+        match self {
+            Self::Metrics => {
+                "DELETE FROM telemetry_metrics
+                 WHERE seq IN (
+                     SELECT seq FROM telemetry_metrics
+                     WHERE created_at < ?1
+                     ORDER BY created_at ASC, seq ASC
+                     LIMIT ?2
+                 )"
+            }
+            Self::Usage => {
+                "DELETE FROM telemetry_usage
+                 WHERE seq IN (
+                     SELECT seq FROM telemetry_usage
+                     WHERE created_at < ?1
+                     ORDER BY created_at ASC, seq ASC
+                     LIMIT ?2
+                 )"
+            }
+            Self::Traces => {
+                "DELETE FROM telemetry_traces
+                 WHERE seq IN (
+                     SELECT seq FROM telemetry_traces
+                     WHERE created_at < ?1
+                     ORDER BY created_at ASC, seq ASC
+                     LIMIT ?2
+                 )"
+            }
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Metrics => "prune telemetry_metrics",
+            Self::Usage => "prune telemetry_usage",
+            Self::Traces => "prune telemetry_traces",
+        }
+    }
+}
+
+async fn prune_table_batched(db: &SqliteDb, table: TelemetryTable, cutoff_ms: i64) -> Result<u64> {
+    let batch_limit = usize_to_i64_sat(TELEMETRY_PRUNE_BATCH_SIZE);
+    let mut total_removed = 0_u64;
+    loop {
+        let removed = db
+            .write_tx(move |tx| {
+                let mut stmt = tx
+                    .prepare_cached(table.delete_batch_sql())
+                    .map_err(|err| map_sqlite_err(table.label(), &err))?;
+                stmt.execute(params![cutoff_ms, batch_limit])
+                    .map_err(|err| map_sqlite_err(table.label(), &err))
+            })
+            .await?;
+        total_removed = total_removed.saturating_add(u64::try_from(removed).unwrap_or(u64::MAX));
+        if removed < TELEMETRY_PRUNE_BATCH_SIZE {
+            return Ok(total_removed);
+        }
+        tokio::task::yield_now().await;
+    }
 }

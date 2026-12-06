@@ -261,7 +261,6 @@ impl GatewayServer {
             .config
             .max_control_body_bytes
             .saturating_add(1024);
-        let blob_limit = self.state.config.max_blob_upload_bytes.saturating_add(1024);
         let pair_limit = identity::MAX_PAIR_REDEEM_BODY_BYTES.saturating_add(1024);
         let mut router = Router::new()
             .route(PATH_HEALTHZ, get(control::handle_healthz))
@@ -278,7 +277,7 @@ impl GatewayServer {
             )
             .route(
                 PATH_BLOBS,
-                post(blobs::handle_upload).layer(DefaultBodyLimit::max(blob_limit)),
+                post(blobs::handle_upload).layer(DefaultBodyLimit::disable()),
             )
             .route(
                 &blob_item_path,

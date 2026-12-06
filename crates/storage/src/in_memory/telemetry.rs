@@ -10,7 +10,8 @@ use std::sync::RwLock;
 
 use async_trait::async_trait;
 use kernel::telemetry::{
-    MetricsPoint, Telemetry, TelemetryEntry, TraceRecord, UsageRecord, UsageSummary,
+    MetricsPoint, Telemetry, TelemetryEntry, TelemetryPruneReport, TraceRecord, UsageRecord,
+    UsageSummary,
 };
 
 use super::{read_lock, write_lock};
@@ -193,6 +194,27 @@ impl Telemetry for InMemoryTelemetry {
             .take(limit)
             .cloned()
             .collect())
+    }
+
+    async fn prune_before(&self, cutoff_ms: i64) -> kernel::Result<TelemetryPruneReport> {
+        let mut state = write_lock(&self.state);
+        let m_cut = state
+            .metrics
+            .partition_point(|point| point.created_at < cutoff_ms);
+        state.metrics.drain(..m_cut);
+        let u_cut = state
+            .usage
+            .partition_point(|record| record.created_at < cutoff_ms);
+        state.usage.drain(..u_cut);
+        let t_cut = state
+            .traces
+            .partition_point(|record| record.created_at < cutoff_ms);
+        state.traces.drain(..t_cut);
+        Ok(TelemetryPruneReport {
+            metrics_removed: u64::try_from(m_cut).unwrap_or(u64::MAX),
+            usage_removed: u64::try_from(u_cut).unwrap_or(u64::MAX),
+            traces_removed: u64::try_from(t_cut).unwrap_or(u64::MAX),
+        })
     }
 
     async fn flush(&self) -> kernel::Result<()> {

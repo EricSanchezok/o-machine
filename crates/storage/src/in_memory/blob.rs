@@ -10,7 +10,7 @@ use std::fmt;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use kernel::store::{BlobMeta, BlobStore};
+use kernel::store::{BlobMeta, BlobStore, BlobWriter};
 use kernel::{Clock, KernelError, SystemClock};
 use proto::event::BlobData;
 use proto::{BlobId, Bytes};
@@ -43,7 +43,7 @@ fn validate_pin_owner(owner: &str) -> kernel::Result<&str> {
 /// Pure-RAM, concurrency-safe implementation of [`BlobStore`].
 pub struct InMemoryBlobStore {
     clock: Arc<dyn Clock>,
-    blobs: RwLock<HashMap<BlobId, StoredBlob>>,
+    blobs: Arc<RwLock<HashMap<BlobId, StoredBlob>>>,
 }
 
 impl InMemoryBlobStore {
@@ -56,7 +56,7 @@ impl InMemoryBlobStore {
     pub fn with_clock(clock: Arc<dyn Clock>) -> Self {
         Self {
             clock,
-            blobs: RwLock::new(HashMap::new()),
+            blobs: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 }
@@ -93,6 +93,22 @@ impl BlobStore for InMemoryBlobStore {
                 pin_owners: BTreeSet::new(),
             });
         Ok(id)
+    }
+
+    async fn begin_put(
+        &self,
+        mime: String,
+        name: Option<String>,
+        max_bytes: u64,
+    ) -> kernel::Result<Box<dyn BlobWriter>> {
+        Ok(Box::new(InMemoryBlobWriter {
+            clock: Arc::clone(&self.clock),
+            blobs: Arc::clone(&self.blobs),
+            mime,
+            name,
+            max_bytes,
+            buf: Vec::new(),
+        }))
     }
 
     async fn get(&self, id: &BlobId) -> kernel::Result<BlobData> {
@@ -220,5 +236,63 @@ impl BlobStore for InMemoryBlobStore {
         map.retain(|_, entry| entry.is_pinned() || entry.last_touched_at >= cutoff_ms);
         let removed = before.saturating_sub(map.len());
         Ok(u64::try_from(removed).unwrap_or(u64::MAX))
+    }
+}
+
+struct InMemoryBlobWriter {
+    clock: Arc<dyn Clock>,
+    blobs: Arc<RwLock<HashMap<BlobId, StoredBlob>>>,
+    mime: String,
+    name: Option<String>,
+    max_bytes: u64,
+    buf: Vec<u8>,
+}
+
+#[async_trait]
+impl BlobWriter for InMemoryBlobWriter {
+    async fn write_chunk(&mut self, chunk: Bytes) -> kernel::Result<()> {
+        let next_len = u64::try_from(self.buf.len())
+            .unwrap_or(u64::MAX)
+            .checked_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX))
+            .ok_or_else(|| {
+                KernelError::InvalidArgument(format!(
+                    "blob upload exceeds max size of {} bytes",
+                    self.max_bytes
+                ))
+            })?;
+        if next_len > self.max_bytes {
+            return Err(KernelError::InvalidArgument(format!(
+                "blob upload exceeds max size of {} bytes",
+                self.max_bytes
+            )));
+        }
+        self.buf.extend_from_slice(&chunk);
+        Ok(())
+    }
+
+    async fn finish(self: Box<Self>) -> kernel::Result<BlobMeta> {
+        let bytes = Bytes::from(self.buf);
+        let id = content_blob_id(&bytes);
+        let now_ms = self.clock.now_ms();
+        let data = BlobData::new(self.mime, self.name, bytes);
+
+        let mut map = write_lock(&self.blobs);
+        let entry = map
+            .entry(id.clone())
+            .and_modify(|existing| {
+                existing.last_touched_at = existing.last_touched_at.max(now_ms);
+            })
+            .or_insert(StoredBlob {
+                data,
+                last_touched_at: now_ms,
+                pin_owners: BTreeSet::new(),
+            });
+        Ok(BlobMeta {
+            id,
+            mime: entry.data.mime.clone(),
+            name: entry.data.name.clone(),
+            size_bytes: u64::try_from(entry.data.bytes.len()).unwrap_or(u64::MAX),
+            pinned: entry.is_pinned(),
+        })
     }
 }
