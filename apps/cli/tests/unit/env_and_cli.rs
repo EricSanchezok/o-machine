@@ -9,6 +9,7 @@ use o_machine_cli::cli::attach::infer_mime_type;
 use o_machine_cli::cli::bot::BotCommand;
 use o_machine_cli::cli::capability::CapabilityCommand;
 use o_machine_cli::cli::machine::MachineCommand;
+use o_machine_cli::cli::token::TokenCommand;
 use o_machine_cli::cli::{Cli, Command};
 use o_machine_cli::{
     EnvVarStatus, OMACHINE_CLI_DIR, OMACHINE_DEVICE_LABEL, OMACHINE_TOKEN, env_status_snapshot_from,
@@ -140,6 +141,49 @@ fn cli_parser_enforces_conflicts_aliases_redaction_and_external_dispatch() -> Te
     assert!(matches!(
         ext_dispatch.command,
         Command::External(ref argv) if argv.len() == 2 && argv[0] == "mcp" && argv[1] == "list"
+    ));
+    Ok(())
+}
+
+#[test]
+fn cli_parser_supports_wave1_insecure_http_and_token_create_rotate() -> TestResult {
+    // Wave 1 global `--allow-insecure-http` flag and `token create` / `token rotate` subcommands.
+    let insecure_cli = Cli::try_parse_from(["om", "--allow-insecure-http", "status"])?;
+    assert!(insecure_cli.allow_insecure_http);
+    assert!(insecure_cli.target_options().allow_insecure_http);
+
+    let tok_create = Cli::try_parse_from([
+        "om",
+        "token",
+        "create",
+        "--source",
+        "cli:ci",
+        "--planes",
+        "control",
+        "--ttl-secs",
+        "3600",
+    ])?;
+    assert!(matches!(
+        tok_create.command,
+        Command::Token {
+            command: TokenCommand::Create(ref a)
+        } if a.source == "cli:ci" && a.ttl_secs == Some(3600)
+    ));
+
+    let tok_rotate = Cli::try_parse_from([
+        "om",
+        "token",
+        "rotate",
+        "--id",
+        "tok_123",
+        "--grace-secs",
+        "60",
+    ])?;
+    assert!(matches!(
+        tok_rotate.command,
+        Command::Token {
+            command: TokenCommand::Rotate(ref a)
+        } if a.id.as_deref() == Some("tok_123") && a.grace_secs == Some(60)
     ));
     Ok(())
 }

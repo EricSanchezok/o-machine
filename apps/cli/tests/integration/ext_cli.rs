@@ -254,6 +254,7 @@ async fn om_ext_install_dispatch_and_remove_end_to_end() -> TestResult {
         machine: None,
         endpoint: None,
         token: None,
+        allow_insecure_http: false,
     };
     let _ = execute_pair_join(
         &target_opts,
@@ -457,6 +458,7 @@ async fn multi_machine_cli_cache_isolation_gc_integrity_and_multi_endpoint_injec
         machine: None,
         endpoint: None,
         token: None,
+        allow_insecure_http: false,
     };
     let uri_a = daemon_a
         .startup_pairing()
@@ -487,6 +489,7 @@ async fn multi_machine_cli_cache_isolation_gc_integrity_and_multi_endpoint_injec
         None,
         None,
         &["http://127.0.0.1:1".to_owned(), beta_live.clone()],
+        None,
     )?;
 
     let cli_dir_str = cli_dir.to_string_lossy().into_owned();

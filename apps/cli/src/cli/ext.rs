@@ -159,8 +159,8 @@ async fn run_install(
     let target = ConnectionTarget::resolve(target_opts)?;
     // Fail fast before uploading potentially large bundle bytes if the remote server's platform
     // target has no matching `runtime.command` declared in `extension.toml`.
-    if let Ok(health) = target.client.healthz().await
-        && let Some(server_platform) = health.platform.as_deref()
+    if let Ok(status) = target.client.status().await
+        && let Some(server_platform) = status.platform.as_deref()
         && let Err(reason) = manifest.runtime.resolve_server_command(server_platform)
     {
         return Err(CliError::InvalidArgument(format!(

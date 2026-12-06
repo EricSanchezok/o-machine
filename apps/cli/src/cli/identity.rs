@@ -61,6 +61,7 @@ pub async fn run_identity(
                     snapshot.profile.profile.display_name.clone(),
                     snapshot.profile.profile.handle.clone(),
                     &snapshot.profile.profile.endpoints,
+                    Some(snapshot.profile.profile.version),
                 );
             }
             if json_out {
@@ -80,6 +81,7 @@ pub async fn run_identity(
                     updated.profile.display_name.clone(),
                     updated.profile.handle.clone(),
                     &updated.profile.endpoints,
+                    Some(updated.profile.version),
                 );
             }
             if json_out {

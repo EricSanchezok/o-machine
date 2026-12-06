@@ -79,6 +79,17 @@ pub struct MachineProfile {
     pub planes: PlaneAccess,
     /// Pairing timestamp in Unix epoch milliseconds.
     pub paired_at: i64,
+    /// Last cryptographically verified `SignedIdentityProfile` version (`0` when unknown).
+    #[serde(default)]
+    pub profile_version: u64,
+    /// Persisted opt-in allowing non-loopback plaintext `http://`/`ws://` for this paired server.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_insecure_http: bool,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Top-level `machines.toml` document.
@@ -172,6 +183,7 @@ impl MachineStore {
         &self,
         paired: &PairedClient,
         requested_name: Option<&str>,
+        allow_insecure_http: bool,
         now_ms: i64,
     ) -> Result<(String, MachineProfile)> {
         self.layout.ensure_directories()?;
@@ -196,6 +208,8 @@ impl MachineStore {
             handle: paired.identity.profile.profile.handle.clone(),
             planes: paired.planes,
             paired_at: now_ms,
+            profile_version: paired.identity.profile.profile.version,
+            allow_insecure_http,
         };
 
         let token_path = self.layout.token_path(&alias)?;
@@ -290,13 +304,15 @@ impl MachineStore {
         Ok(removed)
     }
 
-    /// Refreshes cached profile metadata (`display_name`, `handle`, `endpoints`) for a stored alias.
+    /// Refreshes cached profile metadata (`display_name`, `handle`, `endpoints`, `profile_version`)
+    /// for a stored alias after cryptographic verification.
     pub fn refresh_identity_metadata(
         &self,
         name: &str,
         display_name: Option<String>,
         handle: Option<String>,
         endpoints: &[String],
+        profile_version: Option<u64>,
     ) -> Result<()> {
         let clean = validate_machine_name(name)?;
         let mut cfg = self.load_config()?;
@@ -308,6 +324,40 @@ impl MachineStore {
         if !endpoints.is_empty() {
             entry.endpoints = endpoints.to_vec();
         }
+        if let Some(version) = profile_version {
+            entry.profile_version = entry.profile_version.max(version);
+        }
+        self.save_config_atomic(&cfg)
+    }
+
+    /// Atomically replaces a stored machine profile's `0600` bearer token secret and `token_id`
+    /// after a successful server-side `token.rotate`.
+    pub fn replace_machine_token(
+        &self,
+        name: &str,
+        new_token_id: &str,
+        new_token_secret: &str,
+    ) -> Result<()> {
+        let clean = validate_machine_name(name)?;
+        let mut cfg = self.load_config()?;
+        let Some(entry) = cfg.machines.get_mut(clean) else {
+            return Err(CliError::Store(format!(
+                "machine profile '{clean}' not found; run `om machine list`"
+            )));
+        };
+        let trimmed_secret = new_token_secret.trim();
+        if trimmed_secret.is_empty() {
+            return Err(CliError::Store(
+                "replacement bearer token secret is empty".to_owned(),
+            ));
+        }
+        let token_path = self.layout.token_path(clean)?;
+        let mut body = format!("{trimmed_secret}\n");
+        let write_res = write_secret_0600_atomic(&token_path, body.as_bytes());
+        body.zeroize();
+        write_res?;
+
+        new_token_id.clone_into(&mut entry.token_id);
         self.save_config_atomic(&cfg)
     }
 

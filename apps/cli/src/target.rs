@@ -9,6 +9,7 @@
 
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use proto::{MachineId, SourceId};
 use sdk::{ClientConfig, OMachineClient};
@@ -34,6 +35,8 @@ pub struct TargetOptions {
     pub endpoint: Option<String>,
     /// Optional stateless ad-hoc bearer token (`--token` / `OMACHINE_TOKEN`).
     pub token: Option<String>,
+    /// Explicitly permits transmitting bearer tokens over non-loopback plaintext `http://`/`ws://`.
+    pub allow_insecure_http: bool,
 }
 
 impl fmt::Debug for TargetOptions {
@@ -43,6 +46,7 @@ impl fmt::Debug for TargetOptions {
             .field("machine", &self.machine)
             .field("endpoint", &self.endpoint)
             .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("allow_insecure_http", &self.allow_insecure_http)
             .finish()
     }
 }
@@ -59,6 +63,8 @@ pub struct ResolvedCredentials {
     pub machine_id: Option<MachineId>,
     /// Optional local paired machine alias from `machines.toml`.
     pub machine_name: Option<String>,
+    /// Effective insecure plaintext HTTP opt-in inherited by companion `om-<name>` CLIs.
+    pub allow_insecure_http: bool,
 }
 
 impl fmt::Debug for ResolvedCredentials {
@@ -68,6 +74,7 @@ impl fmt::Debug for ResolvedCredentials {
             .field("token", &"[REDACTED]")
             .field("machine_id", &self.machine_id)
             .field("machine_name", &self.machine_name)
+            .field("allow_insecure_http", &self.allow_insecure_http)
             .finish()
     }
 }
@@ -85,6 +92,8 @@ pub struct ConnectionTarget {
     pub machine_name: Option<String>,
     /// Cryptographically pinned [`MachineId`] when loaded from [`MachineStore`].
     pub machine_id: Option<MachineId>,
+    /// Server-assigned token identifier recorded for the loaded profile (`None` in ad-hoc mode).
+    pub token_id: Option<String>,
 }
 
 impl ConnectionTarget {
@@ -101,6 +110,7 @@ impl ConnectionTarget {
                     token: Zeroizing::new(tok.to_owned()),
                     machine_id: None,
                     machine_name: None,
+                    allow_insecure_http: opts.allow_insecure_http,
                 })
             }
             (Some(_), None) => Err(CliError::InvalidArgument(
@@ -123,6 +133,8 @@ impl ConnectionTarget {
                     token: Zeroizing::new(loaded.token.as_str().to_owned()),
                     machine_id: Some(loaded.profile.machine_id),
                     machine_name: Some(loaded.name),
+                    allow_insecure_http: opts.allow_insecure_http
+                        || loaded.profile.allow_insecure_http,
                 })
             }
         }
@@ -144,7 +156,8 @@ impl ConnectionTarget {
                     .unwrap_or_else(|| DEFAULT_ADHOC_SOURCE_ID.to_owned());
                 let source_id = SourceId::new(raw_source)?;
                 let endpoints = split_endpoints(ep)?;
-                let cfg = ClientConfig::with_endpoints(endpoints, tok);
+                let mut cfg = ClientConfig::with_endpoints(endpoints, tok);
+                cfg.allow_insecure_http = opts.allow_insecure_http;
                 let client = OMachineClient::new(cfg)?;
                 let machine_label = client.active_endpoint();
                 Ok(Self {
@@ -153,6 +166,7 @@ impl ConnectionTarget {
                     machine_label,
                     machine_name: None,
                     machine_id: None,
+                    token_id: None,
                 })
             }
             (Some(_), None) => Err(CliError::InvalidArgument(
@@ -169,6 +183,20 @@ impl ConnectionTarget {
                     loaded.token.as_str(),
                 );
                 cfg.expected_machine_id = Some(loaded.profile.machine_id.clone());
+                cfg.allow_insecure_http =
+                    opts.allow_insecure_http || loaded.profile.allow_insecure_http;
+                cfg.known_profile_version = loaded.profile.profile_version;
+                let hook_store = store.clone();
+                let hook_alias = loaded.name.clone();
+                cfg.on_identity_updated = Some(Arc::new(move |signed| {
+                    let _ = hook_store.refresh_identity_metadata(
+                        &hook_alias,
+                        signed.profile.display_name.clone(),
+                        signed.profile.handle.clone(),
+                        &signed.profile.endpoints,
+                        Some(signed.profile.version),
+                    );
+                }));
                 let client = OMachineClient::new(cfg)?;
                 let machine_label = loaded.profile.display_name.as_deref().map_or_else(
                     || loaded.name.clone(),
@@ -180,6 +208,7 @@ impl ConnectionTarget {
                     machine_label,
                     machine_name: Some(loaded.name),
                     machine_id: Some(loaded.profile.machine_id),
+                    token_id: Some(loaded.profile.token_id),
                 })
             }
         }

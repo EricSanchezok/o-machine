@@ -23,8 +23,9 @@ use tokio::process::Command;
 
 use crate::cli::ext_cache::{ExtensionCliCache, binding_scope_key};
 use crate::env::{
-    OMACHINE_CLI_DIR, OMACHINE_ENDPOINT, OMACHINE_JSON, OMACHINE_MACHINE, OMACHINE_MACHINE_ID,
-    OMACHINE_TOKEN, current_exe_dir, find_executable_in_path, is_executable_file,
+    OMACHINE_ALLOW_INSECURE_HTTP, OMACHINE_CLI_DIR, OMACHINE_ENDPOINT, OMACHINE_JSON,
+    OMACHINE_MACHINE, OMACHINE_MACHINE_ID, OMACHINE_TOKEN, current_exe_dir,
+    find_executable_in_path, is_executable_file,
 };
 use crate::error::{CliError, Result};
 use crate::layout::{ClientLayout, companion_cli_filename};
@@ -78,6 +79,11 @@ pub async fn run_external_subcommand(
             cmd.env(OMACHINE_MACHINE, machine_name);
         } else {
             cmd.env_remove(OMACHINE_MACHINE);
+        }
+        if creds.allow_insecure_http {
+            cmd.env(OMACHINE_ALLOW_INSECURE_HTTP, "1");
+        } else {
+            cmd.env_remove(OMACHINE_ALLOW_INSECURE_HTTP);
         }
     }
 

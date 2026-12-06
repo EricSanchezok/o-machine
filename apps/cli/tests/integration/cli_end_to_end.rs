@@ -226,6 +226,7 @@ async fn cli_closed_loop_pairing_ask_blob_and_control_plane_against_live_server(
         machine: None,
         endpoint: None,
         token: None,
+        allow_insecure_http: false,
     };
 
     // 1. Pair CLI via `pair join` -> verifies MachineId, derives `cli:<slug>` SourceId, and saves 0600 token.
@@ -677,6 +678,7 @@ async fn ask_fails_with_error_when_server_closes_before_turn_end() -> TestResult
         machine: None,
         endpoint: None,
         token: None,
+        allow_insecure_http: false,
     };
     let _ = execute_pair_join(&target_opts, &pair_uri, Some("eof-test"), None, None).await?;
     let target = ConnectionTarget::resolve(&target_opts)?;
@@ -772,6 +774,7 @@ async fn cli_skill_lifecycle_and_bot_skill_mount_dimension_preservation() -> Tes
         machine: None,
         endpoint: None,
         token: None,
+        allow_insecure_http: false,
     };
     let _ = execute_pair_join(&target_opts, &pair_uri, Some("local"), None, None).await?;
     let target = ConnectionTarget::resolve(&target_opts)?;
@@ -1048,6 +1051,7 @@ async fn cli_oracle_management_capability_list_status_namespaces_and_bot_watch()
         machine: None,
         endpoint: None,
         token: None,
+        allow_insecure_http: false,
     };
     let _paired = execute_pair_join(
         &pair_opts,
@@ -1064,6 +1068,7 @@ async fn cli_oracle_management_capability_list_status_namespaces_and_bot_watch()
         machine: Some("oracle-box".to_owned()),
         endpoint: None,
         token: None,
+        allow_insecure_http: false,
     })?;
 
     let status = target.client.status().await?;
@@ -1117,5 +1122,151 @@ async fn cli_oracle_management_capability_list_status_namespaces_and_bot_watch()
 
     mock_task.abort();
     daemon.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn wave1_auto_sync_endpoints_and_token_create_rotate_update_local_store() -> TestResult {
+    let srv_dir = TempDir::new("w1-srv")?;
+    let cli_dir = TempDir::new("w1-cli")?;
+
+    let mut cfg = DaemonConfig::default();
+    cfg.server.bind = "127.0.0.1:0".to_owned();
+    cfg.storage = o_machine_server::StorageSection::InMemory {};
+    let daemon = ServerDaemon::start(DaemonStartOptions {
+        data_dir: srv_dir.0.clone(),
+        config: cfg,
+        startup_pairing: StartupPairingPolicy::Always,
+        oracle_override: Some(Arc::new(ScriptedCliOracle)),
+    })
+    .await?;
+
+    let pairing = daemon
+        .startup_pairing()
+        .ok_or("expected startup pairing ticket")?;
+    let pair_opts = TargetOptions {
+        cli_dir: cli_dir.0.clone(),
+        machine: None,
+        endpoint: None,
+        token: None,
+        allow_insecure_http: false,
+    };
+    let (alias, paired_profile) = execute_pair_join(
+        &pair_opts,
+        &pairing.uri,
+        Some("prod"),
+        Some("Wave1 Workstation".to_owned()),
+        None,
+    )
+    .await?;
+    assert_eq!(alias, "prod");
+    assert_eq!(paired_profile.profile_version, 1);
+
+    let cli_dir_str = cli_dir.0.to_string_lossy().into_owned();
+    let store = MachineStore::from_layout(&ClientLayout::new(&cli_dir.0));
+
+    // 1. Simulate remote server domain migration via an independent admin client (profile v1 -> v2).
+    let migrated_https = "https://migrated.om.example".to_owned();
+    let initial_loaded = store.load_machine(Some("prod"))?;
+    let admin_client = sdk::OMachineClient::new(sdk::ClientConfig::new(
+        daemon.local_http_url(),
+        initial_loaded.token.as_str(),
+    ))?;
+    let v2 = admin_client
+        .identity()
+        .update_profile(&proto::identity::IdentityProfilePatch {
+            display_name: proto::identity::FieldPatch::Set("Migrated Core".to_owned()),
+            handle: proto::identity::FieldPatch::Unchanged,
+            endpoints: Some(vec![daemon.local_http_url(), migrated_https.clone()]),
+        })
+        .await?;
+    assert_eq!(v2.profile.version, 2);
+
+    // Normal `om status` command observes `x-o-machine-profile-version: 2`, verifies `/v1/identity`,
+    // and automatically persists the migrated endpoint + version into `machines.toml`!
+    run_cli(&cli_dir_str, &["status"]).await?;
+    let synced = store.load_machine(Some("prod"))?;
+    assert_eq!(synced.profile.profile_version, 2);
+    assert_eq!(
+        synced.profile.display_name.as_deref(),
+        Some("Migrated Core")
+    );
+    assert!(
+        synced.profile.endpoints.contains(&migrated_https),
+        "expected migrated endpoint persisted in machines.toml: {:?}",
+        synced.profile.endpoints
+    );
+
+    verify_wave1_token_lifecycle_and_platform(
+        &cli_dir.0,
+        &cli_dir_str,
+        &store,
+        &daemon.local_http_url(),
+    )
+    .await?;
+
+    daemon.shutdown().await?;
+    Ok(())
+}
+
+async fn verify_wave1_token_lifecycle_and_platform(
+    cli_dir: &std::path::Path,
+    cli_dir_str: &str,
+    store: &MachineStore,
+    base_url: &str,
+) -> TestResult {
+    let synced = store.load_machine(Some("prod"))?;
+    // 2. `om token create` mints a scoped CI token directly.
+    run_cli(
+        cli_dir_str,
+        &[
+            "token",
+            "create",
+            "--source",
+            "cli:ci-runner",
+            "--planes",
+            "control",
+            "--label",
+            "CI Runner",
+            "--ttl-secs",
+            "3600",
+        ],
+    )
+    .await?;
+    run_cli(cli_dir_str, &["token", "list"]).await?;
+
+    // 3. `om token rotate` rotates the active paired profile's own token, updates `0600` token file
+    //    + `machines.toml`, immediately revokes the old secret, and keeps `om status` working!
+    let old_token_id = synced.profile.token_id.clone();
+    let old_secret = synced.token.as_str().to_owned();
+    run_cli(cli_dir_str, &["token", "rotate"]).await?;
+
+    let after_rotate = store.load_machine(Some("prod"))?;
+    assert_ne!(after_rotate.profile.token_id, old_token_id);
+    assert_ne!(after_rotate.token.as_str(), old_secret);
+
+    let old_client = sdk::OMachineClient::new(sdk::ClientConfig::new(base_url, &old_secret))?;
+    assert!(matches!(
+        old_client.status().await,
+        Err(sdk::GatewayError::Unauthorized(_))
+    ));
+    run_cli(cli_dir_str, &["status"]).await?;
+
+    // Platform is populated on authenticated status snapshot and rendered in UI card.
+    let target = ConnectionTarget::resolve(&TargetOptions {
+        cli_dir: cli_dir.to_path_buf(),
+        machine: Some("prod".to_owned()),
+        endpoint: None,
+        token: None,
+        allow_insecure_http: false,
+    })?;
+    let status = target.client.status().await?;
+    assert_eq!(
+        status.platform.as_deref(),
+        Some(proto::current_platform_target().as_str())
+    );
+    let rendered =
+        o_machine_cli::cli::ui::render_status_string("prod", base_url, &status, ColorMode::Plain);
+    assert!(rendered.contains("Platform"));
     Ok(())
 }

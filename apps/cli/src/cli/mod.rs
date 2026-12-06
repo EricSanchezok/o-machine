@@ -52,7 +52,8 @@ use crate::cli::status::run_status;
 use crate::cli::token::{TokenCommand, run_token};
 use crate::cli::usage::{UsageArgs, run_usage};
 use crate::env::{
-    OMACHINE_CLI_DIR, OMACHINE_ENDPOINT, OMACHINE_MACHINE, OMACHINE_TOKEN, default_cli_dir,
+    OMACHINE_ALLOW_INSECURE_HTTP, OMACHINE_CLI_DIR, OMACHINE_ENDPOINT, OMACHINE_MACHINE,
+    OMACHINE_TOKEN, default_cli_dir,
 };
 use crate::error::Result;
 use crate::target::TargetOptions;
@@ -87,6 +88,9 @@ pub struct Cli {
     /// Emit machine-readable JSON output for scripting and automation.
     #[arg(long, global = true)]
     pub json: bool,
+    /// Explicitly permit transmitting bearer tokens over non-loopback plaintext `http://`/`ws://`.
+    #[arg(long, global = true, env = OMACHINE_ALLOW_INSECURE_HTTP)]
+    pub allow_insecure_http: bool,
     /// Subcommand to execute.
     #[command(subcommand)]
     pub command: Command,
@@ -100,6 +104,7 @@ impl fmt::Debug for Cli {
             .field("endpoint", &self.endpoint)
             .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
             .field("json", &self.json)
+            .field("allow_insecure_http", &self.allow_insecure_http)
             .field("command", &self.command)
             .finish()
     }
@@ -114,6 +119,7 @@ impl Cli {
             machine: self.machine.clone(),
             endpoint: self.endpoint.clone(),
             token: self.token.clone(),
+            allow_insecure_http: self.allow_insecure_http,
         }
     }
 }

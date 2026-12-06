@@ -15,8 +15,9 @@ use proto::store::BotStatus;
 use crate::error::{CliError, Result};
 
 pub use identity::{
-    print_created_pairing_ticket, print_identity_card, print_machines_table, print_paired_card,
-    print_pairing_tickets_table, print_tokens_table,
+    print_created_pairing_ticket, print_created_token_card, print_identity_card,
+    print_machines_table, print_paired_card, print_pairing_tickets_table, print_rotated_token_card,
+    print_tokens_table,
 };
 pub use runtime::{
     print_blob_meta_card, print_blob_sweep_report, print_bot_inspect,

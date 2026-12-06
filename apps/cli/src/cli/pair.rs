@@ -127,10 +127,16 @@ pub async fn execute_pair_join(
             device_label: Some(resolved_label),
             device_kind: Some("cli".to_owned()),
             source_id,
+            allow_insecure_http: target_opts.allow_insecure_http,
         },
     )
     .await?;
-    store.save_paired_machine(&paired, name, now_unix_ms())
+    store.save_paired_machine(
+        &paired,
+        name,
+        target_opts.allow_insecure_http,
+        now_unix_ms(),
+    )
 }
 
 fn now_unix_ms() -> i64 {

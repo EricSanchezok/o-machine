@@ -126,7 +126,7 @@ fn machine_store_persists_isolated_0600_tokens_and_manages_multiple_profiles() -
         Some("Studio Core"),
         Some("studio.dev"),
     )?;
-    let (alias_a, _) = store.save_paired_machine(&paired_a, None, 1_700_000_000_000)?;
+    let (alias_a, _) = store.save_paired_machine(&paired_a, None, false, 1_700_000_000_000)?;
     assert_eq!(alias_a, "studio.dev");
 
     // Verify machines.toml never contains the bearer token secret and persists device_label.
@@ -149,7 +149,30 @@ fn machine_store_persists_isolated_0600_tokens_and_manages_multiple_profiles() -
     let loaded = store.load_machine(None)?;
     assert_eq!(loaded.name, "studio.dev");
     assert_eq!(loaded.profile.device_label.as_deref(), Some("MacBook"));
+    assert_eq!(loaded.profile.profile_version, 1);
+    assert!(!loaded.profile.allow_insecure_http);
     assert_eq!(loaded.token.as_str(), "om_tok_alpha_secret");
+
+    // Replacing a machine token atomically updates both 0600 file and machines.toml token_id.
+    store.replace_machine_token("studio.dev", "tok_test_2", "om_tok_alpha_rotated")?;
+    let reloaded = store.load_machine(Some("studio.dev"))?;
+    assert_eq!(reloaded.profile.token_id, "tok_test_2");
+    assert_eq!(reloaded.token.as_str(), "om_tok_alpha_rotated");
+
+    // Refreshing identity metadata advances profile_version and updates endpoints.
+    store.refresh_identity_metadata(
+        "studio.dev",
+        Some("Studio Core v2".to_owned()),
+        Some("studio.dev".to_owned()),
+        &["https://studio.example.com".to_owned()],
+        Some(2),
+    )?;
+    let refreshed = store.load_machine(Some("studio.dev"))?;
+    assert_eq!(refreshed.profile.profile_version, 2);
+    assert_eq!(
+        refreshed.profile.endpoints,
+        vec!["https://studio.example.com".to_owned()]
+    );
     assert!(!format!("{:?}", loaded.token).contains("om_tok_alpha_secret"));
     assert_eq!(
         format!("{:?}", StoredToken::new("secret")?),
@@ -163,9 +186,12 @@ fn machine_store_persists_isolated_0600_tokens_and_manages_multiple_profiles() -
         Some("Cloud VPS"),
         None,
     )?;
-    let (alias_b, _) = store.save_paired_machine(&paired_b, Some("vps"), 1_700_000_005_000)?;
+    let (alias_b, _) =
+        store.save_paired_machine(&paired_b, Some("vps"), true, 1_700_000_005_000)?;
     assert_eq!(alias_b, "vps");
-    assert_eq!(store.load_machine(None)?.name, "vps");
+    let loaded_b = store.load_machine(None)?;
+    assert_eq!(loaded_b.name, "vps");
+    assert!(loaded_b.profile.allow_insecure_http);
 
     store.set_active("studio.dev")?;
     assert_eq!(store.load_machine(None)?.name, "studio.dev");
@@ -198,6 +224,7 @@ fn connection_target_validates_stateless_endpoint_token_pairing() {
         machine: None,
         endpoint: Some("http://127.0.0.1:8080".to_owned()),
         token: None,
+        allow_insecure_http: false,
     });
     assert!(missing_tok.is_err());
 
@@ -206,6 +233,7 @@ fn connection_target_validates_stateless_endpoint_token_pairing() {
         machine: None,
         endpoint: None,
         token: Some("om_tok_test".to_owned()),
+        allow_insecure_http: false,
     });
     assert!(missing_ep.is_err());
 
@@ -214,8 +242,28 @@ fn connection_target_validates_stateless_endpoint_token_pairing() {
         machine: None,
         endpoint: Some("http://127.0.0.1:8080".to_owned()),
         token: Some("om_tok_test".to_owned()),
+        allow_insecure_http: false,
     });
     assert!(ok.is_ok());
+
+    // Non-loopback plaintext HTTP is rejected unless `--allow-insecure-http` is explicitly set.
+    let insecure_blocked = ConnectionTarget::resolve(&TargetOptions {
+        cli_dir: tmp.0.clone(),
+        machine: None,
+        endpoint: Some("http://203.0.113.10:8080".to_owned()),
+        token: Some("om_tok_test".to_owned()),
+        allow_insecure_http: false,
+    });
+    assert!(insecure_blocked.is_err());
+
+    let insecure_allowed = ConnectionTarget::resolve(&TargetOptions {
+        cli_dir: tmp.0.clone(),
+        machine: None,
+        endpoint: Some("http://203.0.113.10:8080".to_owned()),
+        token: Some("om_tok_test".to_owned()),
+        allow_insecure_http: true,
+    });
+    assert!(insecure_allowed.is_ok());
 }
 
 #[test]

@@ -59,9 +59,14 @@ pub fn render_status_string(
     } else {
         format!("idle (inbox: {})", m.foreground_inbox_depth)
     };
-    let rows = vec![
+    let mut rows = vec![
         ("Machine", machine_label.to_owned()),
         ("Endpoint", endpoint.to_owned()),
+    ];
+    if let Some(platform) = &snapshot.platform {
+        rows.push(("Platform", platform.clone()));
+    }
+    rows.extend([
         ("Foreground", state_str),
         ("Context", context_str),
         (
@@ -117,7 +122,7 @@ pub fn render_status_string(
                 m.output_tokens_total
             ),
         ),
-    ];
+    ]);
     format!(
         "{}\n{}",
         render_header("Status", mode),

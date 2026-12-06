@@ -18,8 +18,9 @@ use host::env::{
     env_status_snapshot_from as host_env_status_snapshot_from, resolve_home_subdir_from,
 };
 use host::extension::{
-    OMACHINE_CLI_ENV_DIR, OMACHINE_CLI_ENV_ENDPOINT, OMACHINE_CLI_ENV_JSON,
-    OMACHINE_CLI_ENV_MACHINE, OMACHINE_CLI_ENV_MACHINE_ID, OMACHINE_CLI_ENV_TOKEN,
+    OMACHINE_CLI_ENV_ALLOW_INSECURE_HTTP, OMACHINE_CLI_ENV_DIR, OMACHINE_CLI_ENV_ENDPOINT,
+    OMACHINE_CLI_ENV_JSON, OMACHINE_CLI_ENV_MACHINE, OMACHINE_CLI_ENV_MACHINE_ID,
+    OMACHINE_CLI_ENV_TOKEN,
 };
 use host::theme::{ColorMode, detect_color_mode_from};
 
@@ -39,6 +40,8 @@ pub const OMACHINE_SOURCE_ID: &str = "OMACHINE_SOURCE_ID";
 pub const OMACHINE_MACHINE_ID: &str = OMACHINE_CLI_ENV_MACHINE_ID;
 /// Propagated `"1"` JSON output flag for external `om-<name>` extension CLIs.
 pub const OMACHINE_JSON: &str = OMACHINE_CLI_ENV_JSON;
+/// Opt-in flag allowing bearer tokens over non-loopback plaintext `http://`/`ws://`.
+pub const OMACHINE_ALLOW_INSECURE_HTTP: &str = OMACHINE_CLI_ENV_ALLOW_INSECURE_HTTP;
 
 const ENV_HOSTNAME: &str = "HOSTNAME";
 const ENV_HOST: &str = "HOST";
@@ -87,6 +90,13 @@ pub const ENV_SPECS: &[EnvVarSpec] = &[
         default_hint: "cli",
         sensitive: false,
         description: "Optional SourceId bound to ad-hoc OMACHINE_TOKEN Data Plane sessions",
+    },
+    EnvVarSpec {
+        name: OMACHINE_ALLOW_INSECURE_HTTP,
+        scope: "security",
+        default_hint: "false",
+        sensitive: false,
+        description: "Explicitly permit transmitting bearer tokens over non-loopback plaintext http:// or ws://",
     },
     EnvVarSpec {
         name: NO_COLOR,
