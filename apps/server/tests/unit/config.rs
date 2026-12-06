@@ -9,14 +9,15 @@ use o_machine_server::ServerError;
 use o_machine_server::assembly::run_preflight_with_env;
 use o_machine_server::cli::init::{InitArgs, build_init_config_with_env};
 use o_machine_server::config::{
-    CliConfigOverrides, DaemonConfig, LogFormat, LogRotation, ProviderEntry, SqliteSyncMode,
-    StorageSection,
+    CliConfigOverrides, DaemonConfig, LogFormat, LogRotation, ProviderEntry, RateLimitSection,
+    SqliteSyncMode, StorageSection,
 };
 use o_machine_server::env::{
     EnvVarStatus, OMACHINE_ADVERTISED_ENDPOINTS, OMACHINE_BIND, OMACHINE_BOT_MODEL,
     OMACHINE_DEFAULT_MODEL, OMACHINE_DISCOVER_FROM_ENV, OMACHINE_LOG, OMACHINE_LOG_FILE_ENABLED,
-    OMACHINE_LOG_FORMAT, OMACHINE_RECOVERY_KEY, OMACHINE_STORAGE_BACKEND, OMACHINE_UTILITY_MODEL,
-    OMACHINE_WORKSPACE_DIR, RUST_LOG, env_status_snapshot_from, expand_env_placeholder_with,
+    OMACHINE_LOG_FORMAT, OMACHINE_RECOVERY_KEY, OMACHINE_STORAGE_BACKEND, OMACHINE_TRUSTED_PROXIES,
+    OMACHINE_UTILITY_MODEL, OMACHINE_WORKSPACE_DIR, RUST_LOG, env_status_snapshot_from,
+    expand_env_placeholder_with,
 };
 use oracle::{ModelCatalog, WireProtocol};
 
@@ -392,6 +393,7 @@ fn init_inherits_omachine_env_and_registry_redacts_sensitive_vars() -> TestResul
         interactive: false,
         flow: None,
         force: false,
+        recovery_key_file: None,
     };
     assert!(!args.has_explicit_automation_flags());
 
@@ -461,6 +463,95 @@ X-Env-Header = "${ENV_HEADER_SECRET}"
     assert_eq!(
         custom.headers.get("X-Env-Header").map(String::as_str),
         Some("${ENV_HEADER_SECRET}")
+    );
+    Ok(())
+}
+
+#[test]
+fn trusted_proxies_rate_limit_and_plaintext_http_preflight_warnings() -> TestResult {
+    let raw = r#"
+[server]
+bind = "0.0.0.0:8080"
+advertised_endpoints = ["https://om.example.com"]
+trusted_proxies = ["127.0.0.1/32", "10.0.0.0/8", "::1"]
+
+[server.rate_limit]
+enabled = true
+identity_per_min = 45
+pair_redeem_per_min = 12
+auth_failures_per_min = 15
+"#;
+    let cfg = DaemonConfig::parse_toml(raw)?;
+    cfg.validate()?;
+    let gw = cfg.to_gateway_server_config();
+    assert_eq!(gw.trusted_proxies.len(), 3);
+    assert!(gw.rate_limit.enabled);
+    assert_eq!(gw.rate_limit.identity_per_min, 45);
+    assert_eq!(gw.rate_limit.pair_redeem_per_min, 12);
+    assert_eq!(gw.rate_limit.auth_failures_per_min, 15);
+    assert_eq!(
+        cfg.server.rate_limit,
+        RateLimitSection {
+            enabled: true,
+            identity_per_min: 45,
+            pair_redeem_per_min: 12,
+            auth_failures_per_min: 15,
+        }
+    );
+
+    // Env override for `OMACHINE_TRUSTED_PROXIES`.
+    let resolved = DaemonConfig::resolve_with_env(
+        DaemonConfig::default(),
+        |k| (k == OMACHINE_TRUSTED_PROXIES).then(|| "127.0.0.1, 172.16.0.0/12".to_owned()),
+        &CliConfigOverrides::default(),
+    )?;
+    assert_eq!(
+        resolved.server.trusted_proxies,
+        vec!["127.0.0.1".to_owned(), "172.16.0.0/12".to_owned()]
+    );
+
+    // Invalid CIDR fails fast.
+    let mut bad_proxy = DaemonConfig::default();
+    bad_proxy.server.trusted_proxies = vec!["10.0.0.0/33".to_owned()];
+    assert!(matches!(
+        bad_proxy.validate(),
+        Err(ServerError::Validation(_))
+    ));
+
+    // Preflight warns on non-loopback plaintext advertised endpoint OR non-loopback bind without https://.
+    let mut plaintext_ep = DaemonConfig::default();
+    plaintext_ep.server.advertised_endpoints = vec!["http://203.0.113.5:8080".to_owned()];
+    let report = run_preflight_with_env(&plaintext_ep, |_| None)?;
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("non-loopback plaintext endpoint")),
+        "expected plaintext endpoint warning: {:?}",
+        report.warnings
+    );
+
+    let mut public_bind = DaemonConfig::default();
+    public_bind.server.bind = "0.0.0.0:8080".to_owned();
+    let bind_report = run_preflight_with_env(&public_bind, |_| None)?;
+    assert!(
+        bind_report
+            .warnings
+            .iter()
+            .any(|w| w.contains("non-loopback address without server.advertised_endpoints")),
+        "expected non-loopback bind warning: {:?}",
+        bind_report.warnings
+    );
+
+    // Properly fronted HTTPS endpoint produces zero plaintext HTTP warnings.
+    let secure_report = run_preflight_with_env(&cfg, |_| None)?;
+    assert!(
+        !secure_report
+            .warnings
+            .iter()
+            .any(|w| w.contains("plaintext") || w.contains("non-loopback")),
+        "unexpected network warning for HTTPS config: {:?}",
+        secure_report.warnings
     );
     Ok(())
 }

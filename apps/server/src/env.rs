@@ -49,6 +49,8 @@ pub const OMACHINE_CONFIG: &str = "OMACHINE_CONFIG";
 pub const OMACHINE_BIND: &str = "OMACHINE_BIND";
 /// Overrides `[server].advertised_endpoints` (comma-separated HTTP(S) URLs).
 pub const OMACHINE_ADVERTISED_ENDPOINTS: &str = "OMACHINE_ADVERTISED_ENDPOINTS";
+/// Overrides `[server].trusted_proxies` (comma-separated IP addresses or CIDRs).
+pub const OMACHINE_TRUSTED_PROXIES: &str = "OMACHINE_TRUSTED_PROXIES";
 /// Overrides `[storage].backend`.
 pub const OMACHINE_STORAGE_BACKEND: &str = "OMACHINE_STORAGE_BACKEND";
 /// Overrides `[workspace].dir`.
@@ -71,6 +73,9 @@ pub const OMACHINE_UTILITY_MODEL: &str = "OMACHINE_UTILITY_MODEL";
 pub const OMACHINE_DISCOVER_FROM_ENV: &str = "OMACHINE_DISCOVER_FROM_ENV";
 /// Offline `om-rec-...` Recovery Key consumed by `identity rotate-key`.
 pub const OMACHINE_RECOVERY_KEY: &str = "OMACHINE_RECOVERY_KEY";
+/// Optional `0600` file path where first-boot `oms init` / `oms serve` writes the one-time
+/// Recovery Key instead of printing it to stdout (ideal for containerized deployments).
+pub const OMACHINE_RECOVERY_KEY_FILE: &str = "OMACHINE_RECOVERY_KEY_FILE";
 /// Optional external `om-vk-...` 256-bit master key for encrypting `FsSecretStore` vaults without
 /// persisting `identity/vault.key` on disk.
 pub const OMACHINE_SECRET_MASTER_KEY: &str = "OMACHINE_SECRET_MASTER_KEY";
@@ -104,6 +109,13 @@ pub const ENV_SPECS: &[EnvVarSpec] = &[
         default_hint: "http://<bound-addr>",
         sensitive: false,
         description: "Comma-separated public/LAN HTTP(S) endpoints advertised in QR tickets",
+    },
+    EnvVarSpec {
+        name: OMACHINE_TRUSTED_PROXIES,
+        scope: "[server]",
+        default_hint: "<empty>",
+        sensitive: false,
+        description: "Comma-separated trusted reverse-proxy IPs/CIDRs permitted to supply X-Forwarded-For",
     },
     EnvVarSpec {
         name: OMACHINE_STORAGE_BACKEND,
@@ -190,6 +202,13 @@ pub const ENV_SPECS: &[EnvVarSpec] = &[
         description: "Offline cold Recovery Key (om-rec-...) used exclusively by identity rotate-key",
     },
     EnvVarSpec {
+        name: OMACHINE_RECOVERY_KEY_FILE,
+        scope: "identity",
+        default_hint: "<unset>",
+        sensitive: false,
+        description: "Optional 0600 file path receiving the first-boot Recovery Key instead of stdout",
+    },
+    EnvVarSpec {
         name: NO_COLOR,
         scope: "terminal",
         default_hint: "<unset>",
@@ -202,6 +221,12 @@ pub const ENV_SPECS: &[EnvVarSpec] = &[
 #[must_use]
 pub fn process_var(name: &str) -> Option<String> {
     std::env::var(name).ok()
+}
+
+/// Returns the current process working directory, if resolvable.
+#[must_use]
+pub fn current_working_dir() -> Option<PathBuf> {
+    std::env::current_dir().ok()
 }
 
 /// Returns `true` when `NO_COLOR` is present in the process environment.
@@ -261,6 +286,14 @@ pub fn apply_env_overrides_from(
     }
     if let Some(endpoints) = lookup(OMACHINE_ADVERTISED_ENDPOINTS) {
         cfg.server.advertised_endpoints = endpoints
+            .split(',')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .map(str::to_owned)
+            .collect();
+    }
+    if let Some(proxies) = lookup(OMACHINE_TRUSTED_PROXIES) {
+        cfg.server.trusted_proxies = proxies
             .split(',')
             .map(str::trim)
             .filter(|entry| !entry.is_empty())

@@ -21,7 +21,10 @@ use host::theme::{ColorMode, accent, render_header, render_kv_borderless, termin
 use indicatif::{ProgressBar, ProgressStyle};
 use kernel::SystemClock;
 
-use crate::cli::init::{InitArgs, InitFlow, InitParams, execute_init, format_serve_launch_command};
+use crate::cli::init::{
+    InitArgs, InitFlow, InitParams, execute_init, format_serve_launch_command,
+    validate_recovery_key_file_path, write_recovery_key_file_0600,
+};
 use crate::cli::wizard::model::{ModelSetupOutcome, run_model_setup};
 use crate::config::{DaemonConfig, LogFormat, StorageSection};
 use crate::env::{SecretEnvOverlay, default_data_dir, detect_color_mode};
@@ -76,6 +79,11 @@ pub(super) async fn run_interactive_init(args: &InitArgs, mut config: DaemonConf
         return Ok(());
     }
 
+    let pre_layout = ServerLayout::from_config(&data_dir, &config)?;
+    if let Some(rec_path) = args.recovery_key_file.as_deref() {
+        validate_recovery_key_file_path(rec_path, &pre_layout)?;
+    }
+
     let params = InitParams {
         data_dir: data_dir.clone(),
         config_path,
@@ -87,7 +95,7 @@ pub(super) async fn run_interactive_init(args: &InitArgs, mut config: DaemonConf
     };
 
     let result = run_provision_with_spinner(params)?;
-    render_post_provision_summary(&result, mode)?;
+    render_post_provision_summary(&result, args.recovery_key_file.as_deref(), mode)?;
     Ok(())
 }
 
@@ -334,6 +342,7 @@ fn run_provision_with_spinner(params: InitParams) -> Result<crate::cli::init::In
 
 fn render_post_provision_summary(
     result: &crate::cli::init::InitResult,
+    recovery_key_file: Option<&Path>,
     mode: ColorMode,
 ) -> Result<()> {
     cliclack::log::success(format!(
@@ -356,13 +365,24 @@ fn render_post_provision_summary(
         ))?;
     }
 
-    cliclack::note(
-        "CRITICAL · Offline Recovery Key",
-        format!(
-            "Shown ONCE and never saved to disk. Store this key in a password manager — it lets you rotate signing.key without losing your MachineId:\n\n  {}",
-            accent(&result.recovery_key.to_recovery_string(), mode)
-        ),
-    )?;
+    if let Some(rec_path) = recovery_key_file {
+        let written = write_recovery_key_file_0600(rec_path, &result.layout, &result.recovery_key)?;
+        cliclack::note(
+            "CRITICAL · Offline Recovery Key File",
+            format!(
+                "Written with 0600 permissions to:\n\n  {}\n\nStore it in a password manager and delete this handoff file once retrieved.",
+                accent(&written.display().to_string(), mode)
+            ),
+        )?;
+    } else {
+        cliclack::note(
+            "CRITICAL · Offline Recovery Key",
+            format!(
+                "Shown ONCE and never saved to disk. Store this key in a password manager — it lets you rotate signing.key without losing your MachineId:\n\n  {}",
+                accent(&result.recovery_key.to_recovery_string(), mode)
+            ),
+        )?;
+    }
 
     let _saved = cliclack::confirm("I have safely recorded my offline Recovery Key")
         .initial_value(true)

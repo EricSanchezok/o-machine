@@ -71,6 +71,39 @@ impl Default for DaemonConfig {
     }
 }
 
+/// `[server.rate_limit]` sub-section controlling public-endpoint and auth-failure rate limiting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RateLimitSection {
+    /// Master switch (`true` by default; `false` disables all gateway rate limits).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Per-IP requests per minute for `GET /v1/identity` (`30` default; `0` disables bucket).
+    #[serde(default = "default_identity_per_min")]
+    pub identity_per_min: u32,
+    /// Per-IP requests per minute for `POST /v1/pair/redeem` (`10` default; `0` disables bucket).
+    #[serde(default = "default_pair_redeem_per_min")]
+    pub pair_redeem_per_min: u32,
+    /// Per-IP `401 Unauthorized` failures per minute before early `429` shedding (`20` default; `0` disables).
+    #[serde(default = "default_auth_failures_per_min")]
+    pub auth_failures_per_min: u32,
+}
+
+impl Default for RateLimitSection {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            identity_per_min: default_identity_per_min(),
+            pair_redeem_per_min: default_pair_redeem_per_min(),
+            auth_failures_per_min: default_auth_failures_per_min(),
+        }
+    }
+}
+
+fn is_default_rate_limit(r: &RateLimitSection) -> bool {
+    r == &RateLimitSection::default()
+}
+
 /// `[server]` section in `config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -84,6 +117,13 @@ pub struct ServerSection {
     /// Optional explicit CORS allowed origins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cors_allowed_origins: Option<Vec<String>>,
+    /// Trusted reverse-proxy IPs or CIDRs (`"127.0.0.1/32"`, `"10.0.0.0/8"`, `"::1/128"`) allowed to
+    /// supply `X-Forwarded-For` client IPs (empty by default so spoofing is impossible).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_proxies: Vec<String>,
+    /// Public-endpoint and auth-failure token-bucket rate limiting thresholds.
+    #[serde(default, skip_serializing_if = "is_default_rate_limit")]
+    pub rate_limit: RateLimitSection,
     /// WebSocket Ping heartbeat interval in seconds (`20` default).
     #[serde(default = "default_ping_secs")]
     pub ping_interval_secs: u64,
@@ -104,6 +144,8 @@ impl Default for ServerSection {
             bind: default_bind(),
             advertised_endpoints: Vec::new(),
             cors_allowed_origins: None,
+            trusted_proxies: Vec::new(),
+            rate_limit: RateLimitSection::default(),
             ping_interval_secs: default_ping_secs(),
             pong_timeout_secs: default_pong_secs(),
             max_blob_upload_mb: default_max_blob_mb(),
@@ -494,4 +536,16 @@ const fn default_true() -> bool {
 
 const fn default_sqlite_read_pool_size() -> usize {
     storage::DEFAULT_READ_POOL_SIZE
+}
+
+const fn default_identity_per_min() -> u32 {
+    gateway::DEFAULT_IDENTITY_PER_MIN
+}
+
+const fn default_pair_redeem_per_min() -> u32 {
+    gateway::DEFAULT_PAIR_REDEEM_PER_MIN
+}
+
+const fn default_auth_failures_per_min() -> u32 {
+    gateway::DEFAULT_AUTH_FAILURES_PER_MIN
 }

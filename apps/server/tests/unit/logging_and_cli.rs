@@ -10,10 +10,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use clap::{CommandFactory as _, Parser as _};
 use o_machine_server::cli::init::{
     OnboardingMode, format_serve_launch_command, resolve_onboarding_mode,
+    validate_recovery_key_file_path, write_recovery_key_file_0600,
 };
 use o_machine_server::cli::{Cli, Command};
 use o_machine_server::config::{FileLoggingSection, LogRotation};
 use o_machine_server::logging::{build_rolling_appender, resolve_env_filter};
+use o_machine_server::{ServerError, ServerLayout};
 
 use crate::TestResult;
 
@@ -109,6 +111,73 @@ fn server_cli_parser_supports_pair_flags_and_rejects_conflicts() -> TestResult {
     assert!(matches!(parsed.command, Command::Serve(ref s) if !s.pair && s.no_pair));
 
     assert!(Cli::try_parse_from(["oms", "serve", "--pair", "--no-pair"]).is_err());
+
+    let serve_rec = Cli::try_parse_from([
+        "oms",
+        "serve",
+        "--recovery-key-file",
+        "/tmp/om-recovery.key",
+    ])?;
+    assert!(matches!(
+        serve_rec.command,
+        Command::Serve(ref s) if s.recovery_key_file == Some(PathBuf::from("/tmp/om-recovery.key"))
+    ));
+
+    let init_rec = Cli::try_parse_from([
+        "oms",
+        "init",
+        "--recovery-key-file",
+        "/tmp/om-init-recovery.key",
+    ])?;
+    assert!(matches!(
+        init_rec.command,
+        Command::Init(ref i)
+            if i.recovery_key_file == Some(PathBuf::from("/tmp/om-init-recovery.key"))
+                && i.has_explicit_automation_flags()
+    ));
+    Ok(())
+}
+
+#[test]
+fn recovery_key_file_rejects_workspace_overlap_and_writes_0600_atomically() -> TestResult {
+    let tmp = TempDir::new("recovery-handoff");
+    let layout = ServerLayout::new(tmp.0.join("srv"));
+    layout.ensure_directories(false)?;
+
+    // Reject empty path, existing directory, and any path inside/overlapping workspace/.
+    assert!(matches!(
+        validate_recovery_key_file_path(std::path::Path::new(""), &layout),
+        Err(ServerError::Validation(_))
+    ));
+    assert!(matches!(
+        validate_recovery_key_file_path(layout.workspace_dir(), &layout),
+        Err(ServerError::Validation(_))
+    ));
+    assert!(matches!(
+        validate_recovery_key_file_path(&layout.workspace_dir().join("recovery.key"), &layout),
+        Err(ServerError::Validation(_))
+    ));
+    assert!(matches!(
+        validate_recovery_key_file_path(
+            &layout.workspace_dir().join("sub/../recovery.key"),
+            &layout
+        ),
+        Err(ServerError::Validation(_))
+    ));
+
+    // Safe path outside workspace succeeds with strict 0600 permissions and valid key content.
+    let generated = kernel::identity::generate_identity(1_700_000_000_000, None, None, Vec::new());
+    let dest = tmp.0.join("handoff/recovery.key");
+    let written = write_recovery_key_file_0600(&dest, &layout, &generated.recovery_key)?;
+    assert_eq!(written, dest);
+    host::verify_secret_file_permissions(&written)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(fs::metadata(&written)?.permissions().mode() & 0o777, 0o600);
+    }
+    let stored = fs::read_to_string(&written)?;
+    assert_eq!(stored.trim(), generated.recovery_key.to_recovery_string());
     Ok(())
 }
 

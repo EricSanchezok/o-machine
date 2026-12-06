@@ -10,8 +10,8 @@ use std::net::SocketAddr;
 use std::path::Component;
 use std::time::Duration;
 
-use gateway::ServerConfig;
 use gateway::protocol::normalize_endpoint_url;
+use gateway::{RateLimitConfig, ServerConfig, parse_ip_net};
 use kernel::KernelConfig;
 use oracle::{
     ModelCatalog, OracleConfig, ProviderConfig, RouteConfig, RouteTarget,
@@ -71,6 +71,14 @@ impl DaemonConfig {
                     ));
                 }
             }
+        }
+
+        for raw_cidr in &self.server.trusted_proxies {
+            let _ = parse_ip_net(raw_cidr).map_err(|err| {
+                ServerError::Validation(format!(
+                    "invalid server.trusted_proxies entry '{raw_cidr}': {err}"
+                ))
+            })?;
         }
 
         if self.server.ping_interval_secs == 0 {
@@ -257,11 +265,24 @@ impl DaemonConfig {
     /// Converts `[server]` into [`gateway::ServerConfig`] after validation.
     #[must_use]
     pub fn to_gateway_server_config(&self) -> ServerConfig {
+        let trusted_proxies = self
+            .server
+            .trusted_proxies
+            .iter()
+            .filter_map(|raw| parse_ip_net(raw).ok())
+            .collect();
         ServerConfig {
             ping_interval: Duration::from_secs(self.server.ping_interval_secs),
             pong_timeout: Duration::from_secs(self.server.pong_timeout_secs),
             max_blob_upload_bytes: self.server.max_blob_upload_mb.saturating_mul(1024 * 1024),
             cors_allowed_origins: self.server.cors_allowed_origins.clone(),
+            trusted_proxies,
+            rate_limit: RateLimitConfig {
+                enabled: self.server.rate_limit.enabled,
+                identity_per_min: self.server.rate_limit.identity_per_min,
+                pair_redeem_per_min: self.server.rate_limit.pair_redeem_per_min,
+                auth_failures_per_min: self.server.rate_limit.auth_failures_per_min,
+            },
             ..ServerConfig::default()
         }
     }

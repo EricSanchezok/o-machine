@@ -26,8 +26,8 @@ use host::fs::write_bytes_atomic;
 pub use schema::{
     CONFIG_SCHEMA_VERSION, DEFAULT_BIND, DEFAULT_LOG_FILE_PREFIX, DEFAULT_LOG_LEVEL, DEFAULT_MODEL,
     DaemonConfig, FileLoggingSection, KernelSection, LogFormat, LogRotation, LoggingSection,
-    OracleSection, ProviderEntry, RouteEntry, ServerSection, SqliteSyncMode, StorageSection,
-    WorkspaceSection,
+    OracleSection, ProviderEntry, RateLimitSection, RouteEntry, ServerSection, SqliteSyncMode,
+    StorageSection, WorkspaceSection,
 };
 
 /// Default configuration filename inside `<data-dir>`.

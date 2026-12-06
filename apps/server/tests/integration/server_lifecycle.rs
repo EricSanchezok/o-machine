@@ -321,6 +321,7 @@ async fn durable_sqlite_fs_persists_tokens_slots_blobs_and_blocks_duplicate_daem
             device_label: Some("MacBook-Restart-Test".to_owned()),
             device_kind: Some("cli".to_owned()),
             source_id: None,
+            ..PairOptions::default()
         },
     )
     .await?;
@@ -503,6 +504,7 @@ async fn crash_after_identity_and_config_patch_preserves_both_and_blocks_offline
             device_label: Some("Crash-Test-Client".to_owned()),
             device_kind: Some("cli".to_owned()),
             source_id: None,
+            ..PairOptions::default()
         },
     )
     .await?;

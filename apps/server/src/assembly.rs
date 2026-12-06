@@ -6,8 +6,10 @@
 //! separated cleanly from process lifecycle management in [`crate::runtime`].
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
+use gateway::is_secure_or_loopback_endpoint;
 use kernel::Clock;
 use oracle::{ModelCatalog, OracleConfig, OracleRouter, ProviderConfig, RouteConfig};
 use proto::oracle::ProviderOrigin;
@@ -169,6 +171,7 @@ pub fn preflight_for_custom_oracle(config: &DaemonConfig) -> PreflightReport {
     if config.storage.is_volatile() {
         warnings.push(volatile_storage_warning(config.storage.backend_name()));
     }
+    append_network_security_warnings(config, &mut warnings);
     PreflightReport {
         storage_backend: config.storage.backend_name(),
         storage_volatile: config.storage.is_volatile(),
@@ -193,6 +196,7 @@ pub fn preflight_from_active_router(
     if config.storage.is_volatile() {
         warnings.push(volatile_storage_warning(config.storage.backend_name()));
     }
+    append_network_security_warnings(config, &mut warnings);
     if active_providers.is_empty() {
         warnings.push(
             "no LLM providers are currently configured; set provider API key env vars \
@@ -225,6 +229,7 @@ fn build_preflight_report(config: &DaemonConfig, oracle_cfg: &OracleConfig) -> P
     if config.storage.is_volatile() {
         warnings.push(volatile_storage_warning(config.storage.backend_name()));
     }
+    append_network_security_warnings(config, &mut warnings);
     if oracle_cfg.providers.is_empty() {
         warnings.push(
             "no LLM providers are currently configured; set provider API key env vars \
@@ -270,4 +275,32 @@ fn volatile_storage_warning(backend: &str) -> String {
         "storage backend '{backend}' is volatile: events, bots, tokens, pairings, and blobs \
          reset on restart (identity keystore and config.toml persist on disk)"
     )
+}
+
+fn append_network_security_warnings(config: &DaemonConfig, warnings: &mut Vec<String>) {
+    if config.server.advertised_endpoints.is_empty() {
+        if let Ok(addr) = config.server.bind.parse::<SocketAddr>()
+            && !addr.ip().is_loopback()
+        {
+            warnings.push(format!(
+                "server.bind '{}' listens on a non-loopback address without server.advertised_endpoints \
+                 configured to an https:// URL; place oms behind a TLS reverse proxy (Caddy/Nginx/ALB), \
+                 configure https:// in server.advertised_endpoints, and set server.trusted_proxies \
+                 (clients reject non-loopback plaintext http:// unless --allow-insecure-http is passed)",
+                config.server.bind
+            ));
+        }
+        return;
+    }
+
+    for ep in &config.server.advertised_endpoints {
+        if !is_secure_or_loopback_endpoint(ep) {
+            warnings.push(format!(
+                "server.advertised_endpoints contains non-loopback plaintext endpoint '{ep}'; \
+                 bearer tokens sent over unencrypted HTTP can be intercepted in transit and clients \
+                 reject it by default unless --allow-insecure-http is passed — terminate TLS at a \
+                 reverse proxy and advertise https:// instead"
+            ));
+        }
+    }
 }

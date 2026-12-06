@@ -92,7 +92,9 @@ fn write_atomic_impl(path: &Path, bytes: &[u8], unix_mode: Option<u32>) -> Resul
         && !parent.as_os_str().is_empty()
     {
         if unix_mode.is_some() {
-            ensure_secure_dir(parent)?;
+            if !parent.exists() {
+                ensure_secure_dir(parent)?;
+            }
         } else {
             fs::create_dir_all(parent)?;
         }

@@ -6,6 +6,8 @@
 //! dashboards, adaptive 1:1 pairing QR banners, one-time `RecoveryKey` callouts, and preflight notices.
 
 pub use host::qr::render_adaptive_terminal_qr;
+use std::path::Path;
+
 use host::qr::render_pairing_qr_block;
 pub use host::theme::is_interactive_tty;
 use host::theme::{
@@ -150,6 +152,23 @@ pub fn print_recovery_key_banner(recovery_key: &RecoveryKey) {
         )
     );
     println!("  {}", accent(&recovery_key.to_recovery_string(), mode));
+}
+
+/// Prints a non-secret confirmation banner after writing the first-boot `RecoveryKey` to a `0600`
+/// handoff file via `--recovery-key-file` / `OMACHINE_RECOVERY_KEY_FILE`.
+pub fn print_recovery_key_file_banner(path: &Path) {
+    let mode = detect_color_mode();
+    println!(
+        "\n{}",
+        warning_badge(
+            &format!(
+                "First-boot offline Recovery Key written with 0600 permissions to '{}'. \
+                 Store it safely in a password manager and delete this handoff file once retrieved.",
+                path.display()
+            ),
+            mode
+        )
+    );
 }
 
 /// Prints a single-use startup pairing QR code (native 1:1 inline PNG when supported, or
