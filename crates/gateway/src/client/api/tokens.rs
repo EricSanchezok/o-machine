@@ -2,14 +2,16 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! `token.{list,revoke}` bearer token management domain sub-client.
+//! `token.{list,create,rotate,revoke}` bearer token management domain sub-client.
 
-use proto::permissions::TokenSummary;
+use proto::permissions::{
+    CreateTokenRequest, CreatedToken, RotateTokenRequest, RotatedToken, TokenSummary,
+};
 use serde_json::json;
 
-use super::decode_field;
+use super::{decode_field, decode_value};
 use crate::client::OMachineClient;
-use crate::error::Result;
+use crate::error::{GatewayError, Result};
 
 /// Zero-cost borrowed sub-client for bearer token management RPCs (`token.*`).
 #[derive(Debug, Clone, Copy)]
@@ -20,6 +22,25 @@ impl TokensApi<'_> {
     pub async fn list(&self) -> Result<Vec<TokenSummary>> {
         let payload = self.0.control_ok("token.list", json!({})).await?;
         decode_field("token.list", payload, "tokens")
+    }
+
+    /// Mints and persists a brand-new scoped 256-bit bearer token directly (`"token.create"`).
+    pub async fn create(&self, req: &CreateTokenRequest) -> Result<CreatedToken> {
+        let body = serde_json::to_value(req).map_err(|err| {
+            GatewayError::Codec(format!("serialize CreateTokenRequest failed: {err}"))
+        })?;
+        let payload = self.0.control_ok("token.create", body).await?;
+        decode_value("token.create", payload)
+    }
+
+    /// Atomically rotates a persisted bearer token (or the caller's own token when `req.id` is `None`)
+    /// via Control Plane `"token.rotate"`.
+    pub async fn rotate(&self, req: &RotateTokenRequest) -> Result<RotatedToken> {
+        let body = serde_json::to_value(req).map_err(|err| {
+            GatewayError::Codec(format!("serialize RotateTokenRequest failed: {err}"))
+        })?;
+        let payload = self.0.control_ok("token.rotate", body).await?;
+        decode_value("token.rotate", payload)
     }
 
     /// Revokes a persisted bearer token by ID (`"token.revoke"`), returning `true` when revoked.

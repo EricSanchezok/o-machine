@@ -13,9 +13,9 @@ use proto::observe::ObserveFilter;
 use proto::wire::{ObserveClientFrame, ObserveServerFrame};
 use tokio::sync::mpsc;
 
-use super::ClientConfig;
 use super::endpoints::EndpointPool;
 use super::ws::ClientWsSession;
+use super::{ClientConfig, OMachineClient};
 use crate::codec::CodecKind;
 use crate::error::{GatewayError, Result};
 use crate::protocol::PATH_OBSERVE;
@@ -97,6 +97,11 @@ impl ObserveConnection {
         self.ws.codec()
     }
 
+    #[inline]
+    pub(super) const fn server_profile_version(&self) -> Option<u64> {
+        self.ws.server_profile_version()
+    }
+
     /// Returns the initial [`ObserveFilter`] confirmed by the server handshake.
     #[inline]
     pub const fn initial_filter(&self) -> &ObserveFilter {
@@ -156,11 +161,7 @@ pub struct ResilientObserveConnection {
 }
 
 impl ResilientObserveConnection {
-    pub(super) fn spawn(
-        config: Arc<ClientConfig>,
-        endpoints: Arc<EndpointPool>,
-        filter: ObserveFilter,
-    ) -> Self {
+    pub(super) fn spawn(client: OMachineClient, filter: ObserveFilter) -> Self {
         let (outbound_tx, outbound_rx) = mpsc::channel::<ObserveClientFrame>(64);
         let (events_tx, events_rx) = mpsc::channel::<ObserveStreamEvent>(256);
         let tracked = Arc::new(RwLock::new(TrackedFilter {
@@ -170,8 +171,7 @@ impl ResilientObserveConnection {
         let shutdown = CancelToken::new();
 
         tokio::spawn(run_observe_reconnect_loop(
-            config,
-            endpoints,
+            client,
             Arc::clone(&tracked),
             outbound_rx,
             events_tx,
@@ -220,13 +220,14 @@ impl Drop for ResilientObserveConnection {
 }
 
 async fn run_observe_reconnect_loop(
-    config: Arc<ClientConfig>,
-    endpoints: Arc<EndpointPool>,
+    client: OMachineClient,
     tracked_filter: Arc<RwLock<TrackedFilter>>,
     mut outbound_rx: mpsc::Receiver<ObserveClientFrame>,
     events_tx: mpsc::Sender<ObserveStreamEvent>,
     shutdown: CancelToken,
 ) {
+    let config = Arc::clone(&client.config);
+    let endpoints = Arc::clone(&client.endpoints);
     let mut attempt: u32 = 0;
     let mut ever_connected = false;
 
@@ -268,6 +269,10 @@ async fn run_observe_reconnect_loop(
                 continue;
             }
         };
+
+        client
+            .sync_identity_if_stale(conn.server_profile_version())
+            .await;
 
         let reconnected = ever_connected;
         ever_connected = true;

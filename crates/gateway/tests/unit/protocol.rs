@@ -4,12 +4,14 @@
 
 //! Unit tests for subprotocol negotiation, bearer parsing, RFC 9110 `Range`, and URL helpers.
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
 use gateway::codec::CodecKind;
 use gateway::error::GatewayError;
 use gateway::protocol::{
     ByteRange, SUBPROTOCOL_GZIP, SUBPROTOCOL_JSON, build_ws_url, is_loopback_endpoint,
-    normalize_endpoint_url, parse_bearer_authorization, parse_ws_subprotocols,
-    sanitize_header_filename,
+    is_secure_or_loopback_endpoint, normalize_endpoint_url, parse_bearer_authorization,
+    parse_ip_net, parse_ws_subprotocols, resolve_client_ip_from_xff, sanitize_header_filename,
 };
 
 use crate::TestResult;
@@ -146,5 +148,167 @@ fn url_normalization_and_header_filename_sanitization() -> TestResult {
         Some("reportX-Injected: 1.pdf")
     );
     assert_eq!(sanitize_header_filename("\r\n\t  "), None);
+    Ok(())
+}
+
+#[test]
+fn secure_or_loopback_endpoint_guardrail_distinguishes_tls_and_loopback() {
+    assert!(is_secure_or_loopback_endpoint(
+        "https://om.example.com:8443"
+    ));
+    assert!(is_secure_or_loopback_endpoint("wss://om.example.com/v1"));
+    assert!(is_secure_or_loopback_endpoint("http://127.0.0.1:8080"));
+    assert!(is_secure_or_loopback_endpoint("http://localhost:8080"));
+    assert!(is_secure_or_loopback_endpoint("ws://[::1]:8080"));
+    assert!(is_secure_or_loopback_endpoint("  https://a.test/api "));
+
+    assert!(!is_secure_or_loopback_endpoint("http://203.0.113.5:8080"));
+    assert!(!is_secure_or_loopback_endpoint("http://om.example.com"));
+    assert!(!is_secure_or_loopback_endpoint("ws://10.0.0.5:8080"));
+    assert!(!is_secure_or_loopback_endpoint("ftp://127.0.0.1:8080"));
+    assert!(!is_secure_or_loopback_endpoint(""));
+}
+
+#[test]
+fn ip_net_parsing_and_xff_resolution_prevent_spoofing() -> TestResult {
+    let v4_single = parse_ip_net("127.0.0.1")?;
+    assert_eq!(v4_single.to_string(), "127.0.0.1/32");
+    assert!(v4_single.contains(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    assert!(!v4_single.contains(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))));
+
+    let v4_cidr = parse_ip_net("10.0.0.0/8")?;
+    assert!(v4_cidr.contains(IpAddr::V4(Ipv4Addr::new(10, 42, 1, 9))));
+    assert!(!v4_cidr.contains(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
+    // IPv4-mapped IPv6 address canonicalizes cleanly to IPv4.
+    let mapped_v6: IpAddr = "::ffff:10.9.8.7".parse()?;
+    assert!(v4_cidr.contains(mapped_v6));
+    let mapped_cidr = parse_ip_net("::ffff:10.0.0.0/104")?;
+    assert_eq!(mapped_cidr, v4_cidr);
+
+    let v6_cidr = parse_ip_net("fc00::/7")?;
+    assert!(v6_cidr.contains("fd12:3456::1".parse()?));
+    assert!(!v6_cidr.contains(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+
+    assert!(parse_ip_net("").is_err());
+    assert!(parse_ip_net("10.0.0.0/33").is_err());
+    assert!(parse_ip_net("fc00::/129").is_err());
+    assert!(parse_ip_net("not-an-ip/24").is_err());
+
+    let peer_direct: IpAddr = "198.51.100.7".parse()?;
+    let peer_proxy: IpAddr = "10.0.0.2".parse()?;
+    let trusted = vec![parse_ip_net("10.0.0.0/8")?, parse_ip_net("127.0.0.1/32")?];
+
+    // No trusted proxies -> XFF ignored unconditionally.
+    assert_eq!(
+        resolve_client_ip_from_xff(peer_proxy, &["203.0.113.9"], &[]),
+        peer_proxy
+    );
+    // Untrusted peer attempting XFF spoofing -> XFF ignored unconditionally.
+    assert_eq!(
+        resolve_client_ip_from_xff(peer_direct, &["203.0.113.9"], &trusted),
+        peer_direct
+    );
+    // Trusted reverse proxy with attacker-spoofed left-most entry -> selects right-most untrusted hop.
+    assert_eq!(
+        resolve_client_ip_from_xff(peer_proxy, &["1.1.1.1, 203.0.113.9"], &trusted),
+        "203.0.113.9".parse::<IpAddr>()?
+    );
+    // Chained trusted proxies -> skips trusted intermediate hop and stops at real client IP.
+    assert_eq!(
+        resolve_client_ip_from_xff(
+            peer_proxy,
+            &["1.1.1.1, 203.0.113.9", "10.0.0.5, 127.0.0.1"],
+            &trusted
+        ),
+        "203.0.113.9".parse::<IpAddr>()?
+    );
+    // Malformed XFF hop stops safely at last trusted fallback without panicking.
+    assert_eq!(
+        resolve_client_ip_from_xff(peer_proxy, &["not-an-ip, 10.0.0.9"], &trusted),
+        "10.0.0.9".parse::<IpAddr>()?
+    );
+    Ok(())
+}
+
+#[cfg(feature = "server")]
+#[test]
+fn rate_limiter_enforces_token_bucket_refill_auth_shedding_and_bounded_memory() -> TestResult {
+    use gateway::{RateLimitBucket, RateLimitConfig, RateLimiter};
+
+    let cfg = RateLimitConfig {
+        enabled: true,
+        identity_per_min: 3,
+        pair_redeem_per_min: 2,
+        auth_failures_per_min: 2,
+    };
+    let limiter = RateLimiter::new(&cfg);
+    let ip_a: IpAddr = "198.51.100.1".parse()?;
+    let ip_b: IpAddr = "198.51.100.2".parse()?;
+
+    // Identity bucket: burst of 3 passes, 4th returns retry_after >= 1s, refills after 20s.
+    for _ in 0..3 {
+        assert!(
+            limiter
+                .check_and_consume_at(RateLimitBucket::Identity, ip_a, 0)
+                .is_ok()
+        );
+    }
+    let retry_secs = limiter
+        .check_and_consume_at(RateLimitBucket::Identity, ip_a, 0)
+        .err()
+        .ok_or("expected 4th identity request to be rate-limited")?;
+    assert!(retry_secs >= 1);
+
+    // Distinct IP is isolated.
+    assert!(
+        limiter
+            .check_and_consume_at(RateLimitBucket::Identity, ip_b, 0)
+            .is_ok()
+    );
+
+    // Advancing clock by 20_000ms refills 1 full token at 3/min.
+    assert!(
+        limiter
+            .check_and_consume_at(RateLimitBucket::Identity, ip_a, 20_000)
+            .is_ok()
+    );
+
+    // Auth failure shedding: valid checks never consume budget; 2 penalties shed 3rd attempt.
+    for _ in 0..10 {
+        assert!(limiter.check_auth_allowed_at(ip_a, 0).is_ok());
+    }
+    limiter.record_auth_failure_at(ip_a, 0);
+    assert!(limiter.check_auth_allowed_at(ip_a, 0).is_ok());
+    limiter.record_auth_failure_at(ip_a, 0);
+    assert!(limiter.check_auth_allowed_at(ip_a, 0).is_err());
+    // Refills after 30_000ms at 2/min.
+    assert!(limiter.check_auth_allowed_at(ip_a, 30_000).is_ok());
+
+    // Disabled config bypasses all limits.
+    let disabled = RateLimiter::new(&RateLimitConfig::disabled());
+    for _ in 0..100 {
+        assert!(
+            disabled
+                .check_and_consume_at(RateLimitBucket::PairRedeem, ip_a, 0)
+                .is_ok()
+        );
+        disabled.record_auth_failure_at(ip_a, 0);
+        assert!(disabled.check_auth_allowed_at(ip_a, 0).is_ok());
+    }
+
+    // Bounded memory eviction: inserting > 4096 distinct active IPs triggers both stale pruning
+    // and oldest-entry hard eviction without unbounded growth or panics.
+    let bounded = RateLimiter::new(&RateLimitConfig::default());
+    for idx in 0_u32..4_200 {
+        let oct2 = u8::try_from((idx >> 8) & 0xFF).unwrap_or(0);
+        let oct3 = u8::try_from(idx & 0xFF).unwrap_or(0);
+        let synthetic = IpAddr::V4(Ipv4Addr::new(100, 64, oct2, oct3));
+        bounded.record_auth_failure_at(synthetic, u64::from(idx));
+        assert!(
+            bounded
+                .check_and_consume_at(RateLimitBucket::Identity, synthetic, u64::from(idx) * 250)
+                .is_ok()
+        );
+    }
     Ok(())
 }

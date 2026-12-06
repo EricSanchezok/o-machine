@@ -14,9 +14,9 @@ use proto::event::{Part, Priority};
 use proto::wire::{DataClientFrame, DataServerFrame};
 use tokio::sync::mpsc;
 
-use super::ClientConfig;
 use super::endpoints::EndpointPool;
 use super::ws::ClientWsSession;
+use super::{ClientConfig, OMachineClient};
 use crate::codec::CodecKind;
 use crate::error::{GatewayError, Result};
 use crate::protocol::PATH_DATA;
@@ -71,6 +71,11 @@ impl DataConnection {
     #[inline]
     pub const fn codec(&self) -> CodecKind {
         self.ws.codec()
+    }
+
+    #[inline]
+    pub(super) const fn server_profile_version(&self) -> Option<u64> {
+        self.ws.server_profile_version()
     }
 
     /// Sends a raw [`DataClientFrame`].
@@ -140,8 +145,7 @@ pub struct ResilientDataConnection {
 
 impl ResilientDataConnection {
     pub(super) fn spawn(
-        config: Arc<ClientConfig>,
-        endpoints: Arc<EndpointPool>,
+        client: OMachineClient,
         source_kind: String,
         initial_since_id: u64,
     ) -> Self {
@@ -151,8 +155,7 @@ impl ResilientDataConnection {
         let shutdown = CancelToken::new();
 
         tokio::spawn(run_data_reconnect_loop(
-            config,
-            endpoints,
+            client,
             source_kind,
             outbound_rx,
             events_tx,
@@ -227,14 +230,15 @@ impl Drop for ResilientDataConnection {
 }
 
 async fn run_data_reconnect_loop(
-    config: Arc<ClientConfig>,
-    endpoints: Arc<EndpointPool>,
+    client: OMachineClient,
     source_kind: String,
     mut outbound_rx: mpsc::Receiver<DataClientFrame>,
     events_tx: mpsc::Sender<DataEvent>,
     cursor: Arc<AtomicU64>,
     shutdown: CancelToken,
 ) {
+    let config = Arc::clone(&client.config);
+    let endpoints = Arc::clone(&client.endpoints);
     let mut attempt: u32 = 0;
     let mut ever_connected = false;
 
@@ -274,6 +278,10 @@ async fn run_data_reconnect_loop(
                 continue;
             }
         };
+
+        client
+            .sync_identity_if_stale(conn.server_profile_version())
+            .await;
 
         let reconnected = ever_connected;
         ever_connected = true;

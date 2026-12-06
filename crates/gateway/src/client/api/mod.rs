@@ -49,6 +49,7 @@ pub use proto::oracle::{
     RouteSummary, RouteTarget, WireProtocol,
 };
 pub use proto::pairing::CreatePairingRequest;
+pub use proto::permissions::{CreateTokenRequest, CreatedToken, RotateTokenRequest, RotatedToken};
 pub use proto::policy::{
     BotPolicy, BotPolicyLayer, BotPolicyPatch, CapabilitySelector, HookSelector,
     MOUNT_POLICY_LAYER, PolicyRule, SkillSelector, SlotSelector,

@@ -16,36 +16,43 @@ mod ws;
 
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
+use proto::identity::SignedIdentityProfile;
 use proto::observe::ObserveFilter;
 use proto::wire::{ControlRequest, ControlResponse, ExtensionRegistration};
 use proto::{BlobId, MachineId, Value};
-use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, CONTENT_TYPE};
+use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, CONTENT_TYPE, RETRY_AFTER};
 use serde::{Deserialize, Serialize};
 
 use crate::codec::CodecKind;
 use crate::error::{GatewayError, Result};
-use crate::protocol::{HEADER_MACHINE_ID, PATH_CONTROL, PATH_HEALTHZ};
-use endpoints::EndpointPool;
+use crate::protocol::{HEADER_MACHINE_ID, HEADER_PROFILE_VERSION, PATH_CONTROL, PATH_HEALTHZ};
+use endpoints::{EndpointPool, ensure_endpoint_transport_allowed};
+
+/// Callback invoked whenever [`OMachineClient`] verifies a newer [`SignedIdentityProfile`]
+/// (allowing CLI/desktop/mobile clients to persist migrated server endpoints durably).
+pub type IdentityUpdateHook = Arc<dyn Fn(&SignedIdentityProfile) + Send + Sync>;
 
 pub use api::{
     BlobSweepReport, BlobsApi, BotPatch, BotPolicy, BotPolicyLayer, BotPolicyPatch,
     BotSpawnRequest, BotTalkRequest, BotsApi, CapabilityGroupSummary, CapabilitySelector,
     CapabilitySnapshot, CatalogModelSummary, CatalogProviderSummary, CatalogRefreshResult,
-    ConfigApi, ControlNamespaceSummary, CreatePairingRequest, CreatedPairingTicket,
-    DraftProviderProbe, EventPage, ExtensionsApi, HookSelector, IGNORED_SKILL_ENTRIES, IdentityApi,
-    IdentitySignRequest, IdentitySignature, InferenceApi, InferenceGenerateRequest,
-    InferenceGenerateResult, LocalSkillFile, MOUNT_POLICY_LAYER, ModelOverride, ModelPricing,
-    ORACLE_CONTROL_NAMESPACE, OracleApi, OracleProbeRequest, PairOptions, PairedClient, PairingApi,
-    PolicyRule, ProbeReport, ProviderDeleteResult, ProviderDetail, ProviderOrigin,
-    ProviderPutRequest, ProviderPutResult, ProviderResetResult, ProviderSummary, RemoteSkillSpec,
-    ResolvedSkillMetadata, RouteDeleteResult, RoutePutRequest, RoutePutResult, RouteResetResult,
-    RouteSummary, RouteTarget, RuntimeApi, RuntimeChangeKind, SecretsApi, SkillFile,
-    SkillFrontmatter, SkillListResponse, SkillPutFile, SkillPutRequest, SkillPutTreeOutcome,
-    SkillRecord, SkillSelector, SkillSummary, SkillsApi, SlotSelector, SlotsApi, StateApi,
-    StateEntry, StateScanPage, StatusSnapshot, TelemetryApi, TimelineApi, TimelineSubmitReceipt,
+    ConfigApi, ControlNamespaceSummary, CreatePairingRequest, CreateTokenRequest,
+    CreatedPairingTicket, CreatedToken, DraftProviderProbe, EventPage, ExtensionsApi, HookSelector,
+    IGNORED_SKILL_ENTRIES, IdentityApi, IdentitySignRequest, IdentitySignature, InferenceApi,
+    InferenceGenerateRequest, InferenceGenerateResult, LocalSkillFile, MOUNT_POLICY_LAYER,
+    ModelOverride, ModelPricing, ORACLE_CONTROL_NAMESPACE, OracleApi, OracleProbeRequest,
+    PairOptions, PairedClient, PairingApi, PolicyRule, ProbeReport, ProviderDeleteResult,
+    ProviderDetail, ProviderOrigin, ProviderPutRequest, ProviderPutResult, ProviderResetResult,
+    ProviderSummary, RemoteSkillSpec, ResolvedSkillMetadata, RotateTokenRequest, RotatedToken,
+    RouteDeleteResult, RoutePutRequest, RoutePutResult, RouteResetResult, RouteSummary,
+    RouteTarget, RuntimeApi, RuntimeChangeKind, SecretsApi, SkillFile, SkillFrontmatter,
+    SkillListResponse, SkillPutFile, SkillPutRequest, SkillPutTreeOutcome, SkillRecord,
+    SkillSelector, SkillSummary, SkillsApi, SlotSelector, SlotsApi, StateApi, StateEntry,
+    StateScanPage, StatusSnapshot, TelemetryApi, TimelineApi, TimelineSubmitReceipt,
     TimelineSubmitRequest, TokensApi, WireProtocol, infer_skill_name_from_path,
     parse_skill_frontmatter, resolve_skill_metadata,
 };
@@ -119,6 +126,13 @@ pub struct ClientConfig {
     pub codec: CodecKind,
     /// When `true`, sends the bearer token via browser-style `Sec-WebSocket-Protocol: <codec>, bearer.<token>`.
     pub auth_via_subprotocol: bool,
+    /// Explicitly permits transmitting bearer tokens over non-loopback plaintext `http://`/`ws://`
+    /// endpoints (`false` by default; `localhost`/`127.0.0.0/8`/`[::1]` is always allowed).
+    pub allow_insecure_http: bool,
+    /// Last locally persisted [`SignedIdentityProfile`] version (`0` when unknown).
+    pub known_profile_version: u64,
+    /// Optional callback invoked after cryptographically verifying a newer [`SignedIdentityProfile`].
+    pub on_identity_updated: Option<IdentityUpdateHook>,
     /// TCP/TLS connect timeout (`15s` default).
     pub connect_timeout: Duration,
     /// HTTP RPC / blob request timeout (`60s` default).
@@ -151,6 +165,9 @@ impl ClientConfig {
             token: token.into(),
             codec: CodecKind::Json,
             auth_via_subprotocol: false,
+            allow_insecure_http: false,
+            known_profile_version: 0,
+            on_identity_updated: None,
             connect_timeout: Duration::from_secs(15),
             request_timeout: Duration::from_secs(60),
             ping_interval: Duration::from_secs(20),
@@ -171,6 +188,9 @@ impl fmt::Debug for ClientConfig {
             .field("token", &"[REDACTED]")
             .field("codec", &self.codec)
             .field("auth_via_subprotocol", &self.auth_via_subprotocol)
+            .field("allow_insecure_http", &self.allow_insecure_http)
+            .field("known_profile_version", &self.known_profile_version)
+            .field("has_identity_hook", &self.on_identity_updated.is_some())
             .field("ping_interval", &self.ping_interval)
             .field("pong_timeout", &self.pong_timeout)
             .field("reconnect", &self.reconnect)
@@ -178,7 +198,7 @@ impl fmt::Debug for ClientConfig {
     }
 }
 
-/// Snapshot returned by `GET /healthz`.
+/// Minimal unauthenticated liveness snapshot returned by `GET /healthz`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthStatus {
     /// Always `"ok"` when the gateway is alive.
@@ -186,17 +206,6 @@ pub struct HealthStatus {
     /// Optional immutable [`MachineId`] advertised by the server when identity is initialized.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_id: Option<MachineId>,
-    /// Optional server host platform target (`<os>-<arch>`, e.g. `"linux-x86_64"`, `"macos-aarch64"`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub platform: Option<String>,
-    /// Currently active Data Plane WebSocket sessions.
-    pub active_data_sessions: u64,
-    /// Currently active Extension Plane sessions (local extensions and remote device nodes).
-    pub active_extension_sessions: u64,
-    /// Currently running specialist Bots.
-    pub active_bots: u64,
-    /// Whether Foreground is actively running a turn.
-    pub foreground_busy: bool,
 }
 
 /// Receipt returned by `POST /v1/blobs`.
@@ -219,6 +228,8 @@ pub struct BlobUploadReceipt {
 pub struct OMachineClient {
     endpoints: Arc<EndpointPool>,
     config: Arc<ClientConfig>,
+    known_profile_version: Arc<AtomicU64>,
+    identity_sync_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl fmt::Debug for OMachineClient {
@@ -238,14 +249,18 @@ impl OMachineClient {
                 "ClientConfig.token must not be empty".to_owned(),
             ));
         }
-        let pool = EndpointPool::new(
+        let pool = EndpointPool::new_with_policy(
             &config.endpoints,
             config.connect_timeout,
             config.request_timeout,
+            config.allow_insecure_http,
         )?;
+        let initial_ver = config.known_profile_version;
         Ok(Self {
             endpoints: Arc::new(pool),
             config: Arc::new(config),
+            known_profile_version: Arc::new(AtomicU64::new(initial_ver)),
+            identity_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
@@ -256,11 +271,61 @@ impl OMachineClient {
                 "ClientConfig.token must not be empty".to_owned(),
             ));
         }
-        let pool = EndpointPool::with_http_client(&config.endpoints, http)?;
+        let pool = EndpointPool::with_http_client_policy(
+            &config.endpoints,
+            http,
+            config.allow_insecure_http,
+        )?;
+        let initial_ver = config.known_profile_version;
         Ok(Self {
             endpoints: Arc::new(pool),
             config: Arc::new(config),
+            known_profile_version: Arc::new(AtomicU64::new(initial_ver)),
+            identity_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
+    }
+
+    /// Returns the highest cryptographically verified [`SignedIdentityProfile`] version observed.
+    #[inline]
+    pub fn known_profile_version(&self) -> u64 {
+        self.known_profile_version.load(Ordering::Acquire)
+    }
+
+    pub(super) fn record_verified_profile(&self, profile: &SignedIdentityProfile) {
+        self.endpoints
+            .apply_verified_endpoints(&profile.profile.endpoints, self.config.allow_insecure_http);
+        let prev = self
+            .known_profile_version
+            .fetch_max(profile.profile.version, Ordering::AcqRel);
+        if profile.profile.version > prev
+            && let Some(hook) = &self.config.on_identity_updated
+        {
+            hook(profile);
+        }
+    }
+
+    /// Single-flight cryptographic refresh triggered strictly when the server advertises a newer
+    /// `x-o-machine-profile-version` header than `known_profile_version`.
+    pub(super) async fn sync_identity_if_stale(&self, advertised_version: Option<u64>) {
+        let Some(ver) = advertised_version else {
+            return;
+        };
+        if self.config.expected_machine_id.is_none()
+            || ver <= self.known_profile_version.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let _guard = self.identity_sync_lock.lock().await;
+        if ver <= self.known_profile_version.load(Ordering::Acquire) {
+            return;
+        }
+        if let Err(err) = self.identity().fetch(false).await {
+            tracing::warn!(
+                advertised_version = ver,
+                error = %err,
+                "failed to auto-refresh updated server identity profile"
+            );
+        }
     }
 
     /// Returns the currently sticky active HTTP(S) endpoint URL.
@@ -300,7 +365,7 @@ impl OMachineClient {
         let token = self.config.token.clone();
         let expected_mid = self.config.expected_machine_id.clone();
 
-        let bytes = self
+        let (bytes, advertised_ver) = self
             .run_authenticated_http(false, move |http, base| {
                 let body = body.clone();
                 let token = token.clone();
@@ -316,23 +381,29 @@ impl OMachineClient {
                         .await
                         .map_err(|e| map_reqwest_err(&e))?;
                     verify_response_machine_id(resp.headers(), expected_mid.as_ref())?;
+                    let ver = parse_profile_version_header(resp.headers());
                     let resp = check_http_status(resp).await?;
-                    resp.bytes().await.map_err(|e| map_reqwest_err(&e))
+                    let raw = resp.bytes().await.map_err(|e| map_reqwest_err(&e))?;
+                    Ok((raw, ver))
                 }
             })
             .await?;
+        self.sync_identity_if_stale(advertised_ver).await;
         serde_json::from_slice(&bytes)
             .map_err(|err| GatewayError::Codec(format!("decode ControlResponse failed: {err}")))
     }
 
     /// Opens a direct single-session Data Plane WebSocket connection (`WS /v1/data`).
     pub async fn connect_data(&self, source_kind: &str) -> Result<DataConnection> {
-        DataConnection::connect(
+        let conn = DataConnection::connect(
             Arc::clone(&self.config),
             Arc::clone(&self.endpoints),
             source_kind,
         )
-        .await
+        .await?;
+        self.sync_identity_if_stale(conn.server_profile_version())
+            .await;
+        Ok(conn)
     }
 
     /// Spawns a self-healing [`ResilientDataConnection`] with Exponential Backoff + Full Jitter
@@ -342,34 +413,28 @@ impl OMachineClient {
         source_kind: impl Into<String>,
         initial_since_id: u64,
     ) -> ResilientDataConnection {
-        ResilientDataConnection::spawn(
-            Arc::clone(&self.config),
-            Arc::clone(&self.endpoints),
-            source_kind.into(),
-            initial_since_id,
-        )
+        ResilientDataConnection::spawn(self.clone(), source_kind.into(), initial_since_id)
     }
 
     /// Opens a direct non-exclusive read-only observation WebSocket connection (`WS /v1/observe`),
     /// transmits the initial `Subscribe` filter, and awaits the server's `Subscribed` confirmation.
     pub async fn connect_observe(&self, filter: ObserveFilter) -> Result<ObserveConnection> {
-        ObserveConnection::connect(
+        let conn = ObserveConnection::connect(
             Arc::clone(&self.config),
             Arc::clone(&self.endpoints),
             filter,
         )
-        .await
+        .await?;
+        self.sync_identity_if_stale(conn.server_profile_version())
+            .await;
+        Ok(conn)
     }
 
     /// Spawns a self-healing [`ResilientObserveConnection`] that automatically reconnects,
     /// fails over across endpoints, resubscribes its latest [`ObserveFilter`], and stops on
     /// terminal `Close(1008)` token revocation.
     pub fn connect_observe_resilient(&self, filter: ObserveFilter) -> ResilientObserveConnection {
-        ResilientObserveConnection::spawn(
-            Arc::clone(&self.config),
-            Arc::clone(&self.endpoints),
-            filter,
-        )
+        ResilientObserveConnection::spawn(self.clone(), filter)
     }
 
     /// Opens a direct single-session Extension Plane WebSocket connection (`WS /v1/extension`),
@@ -378,12 +443,15 @@ impl OMachineClient {
         &self,
         registration: ExtensionRegistration,
     ) -> Result<ExtensionConnection> {
-        ExtensionConnection::connect(
+        let conn = ExtensionConnection::connect(
             Arc::clone(&self.config),
             Arc::clone(&self.endpoints),
             registration,
         )
-        .await
+        .await?;
+        self.sync_identity_if_stale(conn.server_profile_version())
+            .await;
+        Ok(conn)
     }
 
     /// Spawns a self-healing [`ResilientExtensionConnection`] that automatically reconnects,
@@ -449,12 +517,15 @@ impl OMachineClient {
         Fut: std::future::Future<Output = Result<T>>,
     {
         let active = if verify_before_send {
-            self.endpoints
+            let ep = self
+                .endpoints
                 .ensure_verified_active(
                     self.config.expected_machine_id.as_ref(),
                     self.config.connect_timeout,
                 )
-                .await?
+                .await?;
+            ensure_endpoint_transport_allowed(&ep, self.config.allow_insecure_http)?;
+            ep
         } else {
             self.endpoints.active_endpoint()
         };
@@ -481,6 +552,9 @@ impl OMachineClient {
                             self.config.connect_timeout,
                         )
                         .await?;
+                    if verify_before_send {
+                        ensure_endpoint_transport_allowed(&best, self.config.allow_insecure_http)?;
+                    }
                     let retry_http = self.endpoints.http_for(&best).clone();
                     op(retry_http, best).await
                 } else {
@@ -536,6 +610,10 @@ fn quantize_unit_ten_thousandths(unit: f64) -> u64 {
     u64::from(lo)
 }
 
+pub(super) fn parse_profile_version_header(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    header_str(headers, HEADER_PROFILE_VERSION).and_then(|raw| raw.trim().parse::<u64>().ok())
+}
+
 pub(super) fn header_str<K: reqwest::header::AsHeaderName>(
     headers: &reqwest::header::HeaderMap,
     key: K,
@@ -566,6 +644,8 @@ pub(super) async fn check_http_status(resp: reqwest::Response) -> Result<reqwest
     }
     let status = resp.status().as_u16();
     let total_range = header_str(resp.headers(), CONTENT_RANGE).and_then(parse_content_range_total);
+    let retry_after_secs =
+        header_str(resp.headers(), RETRY_AFTER).and_then(|v| v.trim().parse::<u64>().ok());
     let text = resp.text().await.unwrap_or_default();
     let err = match status {
         401 => GatewayError::Unauthorized(text),
@@ -575,6 +655,10 @@ pub(super) async fn check_http_status(resp: reqwest::Response) -> Result<reqwest
         413 => GatewayError::PayloadTooLarge { max_bytes: 0 },
         416 => GatewayError::RangeNotSatisfiable {
             total_bytes: total_range.unwrap_or(0),
+        },
+        429 => GatewayError::RateLimited {
+            retry_after_secs,
+            message: text,
         },
         _ => GatewayError::Http {
             status,

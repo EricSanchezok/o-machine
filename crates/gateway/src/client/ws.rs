@@ -22,9 +22,12 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message, WebSocketCon
 use tokio_tungstenite::{connect_async_with_config, tungstenite};
 
 use super::ClientConfig;
+use super::endpoints::ensure_endpoint_transport_allowed;
 use crate::codec::{CodecKind, WirePayload};
 use crate::error::{GatewayError, Result};
-use crate::protocol::{BEARER_SUBPROTOCOL_PREFIX, HEADER_MACHINE_ID, build_ws_url};
+use crate::protocol::{
+    BEARER_SUBPROTOCOL_PREFIX, HEADER_MACHINE_ID, HEADER_PROFILE_VERSION, build_ws_url,
+};
 
 pub(super) struct ClientWsSender<Out> {
     outbound_tx: mpsc::Sender<ClientOutCmd>,
@@ -58,6 +61,7 @@ pub(super) struct ClientWsSession<Out, In> {
     outbound_tx: mpsc::Sender<ClientOutCmd>,
     inbound_rx: mpsc::Receiver<Result<In>>,
     codec: CodecKind,
+    server_profile_version: Option<u64>,
     max_frame_bytes: usize,
     cancel: CancelToken,
     _marker: std::marker::PhantomData<fn(Out)>,
@@ -124,6 +128,11 @@ where
             .and_then(|v| v.to_str().ok())
             .and_then(CodecKind::from_subprotocol)
             .unwrap_or(config.codec);
+        let server_profile_version = resp
+            .headers()
+            .get(HEADER_PROFILE_VERSION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok());
 
         let (ws_tx, ws_rx) = ws_stream.split();
         let (out_tx, out_rx) = mpsc::channel::<ClientOutCmd>(256);
@@ -166,6 +175,7 @@ where
             outbound_tx: out_tx,
             inbound_rx: in_rx,
             codec: negotiated_codec,
+            server_profile_version,
             max_frame_bytes,
             cancel,
             _marker: std::marker::PhantomData,
@@ -175,6 +185,11 @@ where
     #[inline]
     pub(super) const fn codec(&self) -> CodecKind {
         self.codec
+    }
+
+    #[inline]
+    pub(super) const fn server_profile_version(&self) -> Option<u64> {
+        self.server_profile_version
     }
 
     pub(super) fn sender(&self) -> ClientWsSender<Out> {
@@ -232,6 +247,7 @@ fn build_ws_request(
     endpoint: &str,
     path_and_query: &str,
 ) -> Result<tungstenite::http::Request<()>> {
+    ensure_endpoint_transport_allowed(endpoint, config.allow_insecure_http)?;
     let ws_url = build_ws_url(endpoint, path_and_query)?;
     let mut req = ws_url
         .into_client_request()

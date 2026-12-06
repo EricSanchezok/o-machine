@@ -6,8 +6,12 @@
 //! raw binary Blob upload / `HEAD` / `GET` / `ETag` `304` / RFC 9110 `Range` `206` & `416` / `413`.
 
 use bytes::Bytes;
-use gateway::{GatewayError, ServerConfig};
+use gateway::{
+    CreateTokenRequest, GatewayError, RateLimitConfig, RotateTokenRequest, ServerConfig,
+    parse_ip_net,
+};
 use proto::event::BlobData;
+use proto::{PlaneAccess, SourceId};
 use serde_json::json;
 
 use crate::TestResult;
@@ -18,9 +22,41 @@ async fn healthz_and_control_rpcs_enforce_auth_and_plane_permissions() -> TestRe
     let rig = GatewayTestRig::start().await?;
     let admin = rig.client(TOKEN_CONTROL)?;
 
-    // Unauthenticated liveness probe succeeds.
+    // Unauthenticated liveness probe succeeds and leaks ONLY `status` + `machine_id`.
     let health = admin.healthz().await?;
     assert_eq!(health.status, "ok");
+    let http = reqwest::Client::builder().no_proxy().build()?;
+    let raw_bytes = http
+        .get(format!("{}/healthz", rig.base_url))
+        .send()
+        .await?
+        .bytes()
+        .await?;
+    let raw_health: serde_json::Value = serde_json::from_slice(&raw_bytes)?;
+    let health_obj = raw_health
+        .as_object()
+        .ok_or("expected JSON object from /healthz")?;
+    assert_eq!(health_obj.get("status"), Some(&json!("ok")));
+    assert!(health_obj.contains_key("machine_id"));
+    for forbidden_key in [
+        "platform",
+        "active_data_sessions",
+        "active_extension_sessions",
+        "active_bots",
+        "foreground_busy",
+    ] {
+        assert!(
+            !health_obj.contains_key(forbidden_key),
+            "unauthenticated /healthz must not expose '{forbidden_key}': {raw_health}"
+        );
+    }
+
+    // Authenticated status snapshot carries server platform target.
+    let typed_status = admin.status().await?;
+    assert_eq!(
+        typed_status.platform.as_deref(),
+        Some(proto::current_platform_target().as_str())
+    );
 
     // Wrong-plane token (`TOKEN_DATA`) is rejected with 403 Forbidden.
     let data_client = rig.client(TOKEN_DATA)?;
@@ -110,7 +146,8 @@ async fn blobs_support_raw_upload_head_get_etag_304_range_206_416_and_413() -> T
         .get("cache-control")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    assert!(cc.contains("immutable"));
+    assert_eq!(cc, "private, max-age=31536000, immutable");
+    assert!(!cc.contains("public"));
 
     let not_modified = http
         .get(&blob_url)
@@ -450,5 +487,201 @@ async fn assert_remote_extension_only_readonly_skills(
             .await,
         Err(GatewayError::Unauthorized(_))
     ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn rate_limiting_and_trusted_proxies_enforce_429_and_block_spoofing() -> TestResult {
+    let http = reqwest::Client::builder().no_proxy().build()?;
+
+    // 1. Default `trusted_proxies = []`: X-Forwarded-For spoofing is ignored completely.
+    let rig = GatewayTestRig::start_with_config(ServerConfig {
+        rate_limit: RateLimitConfig {
+            enabled: true,
+            identity_per_min: 3,
+            pair_redeem_per_min: 2,
+            auth_failures_per_min: 2,
+        },
+        ..ServerConfig::default()
+    })
+    .await?;
+
+    for idx in 0..3 {
+        let resp = http
+            .get(format!("{}/v1/identity", rig.base_url))
+            .header("x-forwarded-for", format!("198.51.100.{idx}"))
+            .send()
+            .await?;
+        assert_eq!(resp.status().as_u16(), 200);
+    }
+    let id_limited = http
+        .get(format!("{}/v1/identity", rig.base_url))
+        .header("x-forwarded-for", "198.51.100.99")
+        .send()
+        .await?;
+    assert_eq!(id_limited.status().as_u16(), 429);
+    let retry_after: u64 = id_limited
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .ok_or("missing Retry-After header on 429")?
+        .parse()?;
+    assert!(retry_after >= 1);
+
+    // Pair redeem bucket (2/min): 2 failures return 401, 3rd returns 429.
+    let bad_redeem_body = serde_json::to_vec(&json!({
+        "code": "invalid-ticket",
+        "client_nonce": "nonce-test-1"
+    }))?;
+    for _ in 0..2 {
+        let resp = http
+            .post(format!("{}/v1/pair/redeem", rig.base_url))
+            .header("content-type", "application/json")
+            .body(bad_redeem_body.clone())
+            .send()
+            .await?;
+        assert_eq!(resp.status().as_u16(), 401);
+    }
+    let redeem_limited = http
+        .post(format!("{}/v1/pair/redeem", rig.base_url))
+        .header("content-type", "application/json")
+        .body(bad_redeem_body)
+        .send()
+        .await?;
+    assert_eq!(redeem_limited.status().as_u16(), 429);
+    assert!(redeem_limited.headers().contains_key("retry-after"));
+
+    // Valid authenticated traffic never consumes auth-failure budget.
+    let admin = rig.client(TOKEN_CONTROL)?;
+    for _ in 0..5 {
+        let _ = admin.status().await?;
+    }
+
+    // Two 401 Unauthorized failures exhaust auth_failures_per_min=2 -> 3rd attempt sheds with 429!
+    let bad = rig.client("wrong-bearer-secret")?;
+    for _ in 0..2 {
+        assert!(matches!(
+            bad.status().await,
+            Err(GatewayError::Unauthorized(_))
+        ));
+    }
+    let shed = bad.status().await;
+    assert!(
+        matches!(
+            shed,
+            Err(GatewayError::RateLimited {
+                retry_after_secs: Some(s),
+                ..
+            }) if s >= 1
+        ),
+        "expected RateLimited on 3rd auth failure, got {shed:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn trusted_proxies_isolate_clients_by_rightmost_untrusted_xff_hop() -> TestResult {
+    let http = reqwest::Client::builder().no_proxy().build()?;
+    let proxied = GatewayTestRig::start_with_config(ServerConfig {
+        trusted_proxies: vec![parse_ip_net("127.0.0.1/32")?],
+        rate_limit: RateLimitConfig {
+            enabled: true,
+            identity_per_min: 2,
+            pair_redeem_per_min: 10,
+            auth_failures_per_min: 20,
+        },
+        ..ServerConfig::default()
+    })
+    .await?;
+
+    for spoof in ["1.1.1.1", "2.2.2.2"] {
+        let resp = http
+            .get(format!("{}/v1/identity", proxied.base_url))
+            .header("x-forwarded-for", format!("{spoof}, 198.51.100.10"))
+            .send()
+            .await?;
+        assert_eq!(resp.status().as_u16(), 200);
+    }
+    // Same right-most client IP (`198.51.100.10`) with another spoofed left-hand IP still hits 429!
+    let blocked_a = http
+        .get(format!("{}/v1/identity", proxied.base_url))
+        .header("x-forwarded-for", "9.9.9.9, 198.51.100.10")
+        .send()
+        .await?;
+    assert_eq!(blocked_a.status().as_u16(), 429);
+
+    // Independent client IP (`198.51.100.20`) behind the same reverse proxy is unaffected.
+    let allowed_b = http
+        .get(format!("{}/v1/identity", proxied.base_url))
+        .header("x-forwarded-for", "198.51.100.20")
+        .send()
+        .await?;
+    assert_eq!(allowed_b.status().as_u16(), 200);
+    Ok(())
+}
+
+#[tokio::test]
+async fn tokens_api_create_and_rotate_work_over_http() -> TestResult {
+    let rig = GatewayTestRig::start().await?;
+    let admin = rig.client(TOKEN_CONTROL)?;
+
+    let created = admin
+        .tokens()
+        .create(&CreateTokenRequest {
+            source_id: SourceId::new("cli:ci-bot")?,
+            planes: PlaneAccess::CONTROL_ONLY,
+            label: Some("CI Deployer".to_owned()),
+            ttl_secs: Some(3600),
+            extension: None,
+        })
+        .await?;
+    assert!(created.summary.created_at.is_some());
+    assert!(created.summary.expires_at.is_some());
+    assert_eq!(created.summary.policy.label.as_deref(), Some("CI Deployer"));
+
+    // Newly minted token authenticates cleanly and updates `last_used_at`.
+    let minted_client = rig.client(&created.token)?;
+    let _ = minted_client.status().await?;
+
+    let summaries = admin.tokens().list().await?;
+    let entry = summaries
+        .iter()
+        .find(|t| t.id == created.summary.id)
+        .ok_or("created token missing from token.list")?;
+    assert_eq!(entry.created_at, created.summary.created_at);
+    assert_eq!(entry.expires_at, created.summary.expires_at);
+    assert!(entry.last_used_at.is_some());
+
+    // Self-rotation with default immediate revocation (`grace_secs: None` -> 0).
+    let rotated = minted_client
+        .tokens()
+        .rotate(&RotateTokenRequest {
+            id: None,
+            ttl_secs: None,
+            grace_secs: None,
+        })
+        .await?;
+    assert_eq!(rotated.previous_id, created.summary.id);
+    assert_eq!(rotated.previous_expires_at, None);
+    assert!(matches!(
+        minted_client.status().await,
+        Err(GatewayError::Unauthorized(_))
+    ));
+    let rotated_client = rig.client(&rotated.token)?;
+    let _ = rotated_client.status().await?;
+
+    // Admin rotation with grace window keeps previous token temporarily valid.
+    let grace_rotated = admin
+        .tokens()
+        .rotate(&RotateTokenRequest {
+            id: Some(rotated.summary.id.clone()),
+            ttl_secs: Some(7200),
+            grace_secs: Some(60),
+        })
+        .await?;
+    assert!(grace_rotated.previous_expires_at.is_some());
+    let _ = rotated_client.status().await?;
+    let newest_client = rig.client(&grace_rotated.token)?;
+    let _ = newest_client.status().await?;
     Ok(())
 }

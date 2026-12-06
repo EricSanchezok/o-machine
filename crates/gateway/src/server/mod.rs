@@ -13,16 +13,24 @@ mod data;
 mod extension;
 mod identity;
 mod observe;
+mod rate_limit;
 mod ws;
 
+pub use rate_limit::{
+    DEFAULT_AUTH_FAILURES_PER_MIN, DEFAULT_IDENTITY_PER_MIN, DEFAULT_PAIR_REDEEM_PER_MIN,
+    RateLimitBucket, RateLimitConfig, RateLimiter,
+};
+
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::{DefaultBodyLimit, Request, State};
-use axum::http::{HeaderName, HeaderValue, Method};
+use axum::extract::connect_info::{ConnectInfo, Connected};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Request, State};
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{get, post};
@@ -32,8 +40,9 @@ use tower_http::cors::{Any, CorsLayer};
 
 use crate::error::Result;
 use crate::protocol::{
-    HEADER_MACHINE_ID, PATH_BLOBS, PATH_CONTROL, PATH_DATA, PATH_EXTENSION, PATH_HEALTHZ,
-    PATH_IDENTITY, PATH_OBSERVE, PATH_PAIR_REDEEM,
+    HEADER_MACHINE_ID, HEADER_PROFILE_VERSION, IpNet, PATH_BLOBS, PATH_CONTROL, PATH_DATA,
+    PATH_EXTENSION, PATH_HEALTHZ, PATH_IDENTITY, PATH_OBSERVE, PATH_PAIR_REDEEM,
+    resolve_client_ip_from_xff,
 };
 
 /// Default WebSocket Ping heartbeat interval (`20s`).
@@ -70,6 +79,10 @@ pub struct ServerConfig {
     pub max_blob_upload_bytes: usize,
     /// Optional explicit CORS allowed origins (`None` disables permissive wildcard CORS; `Some(vec!["*"])` allows all).
     pub cors_allowed_origins: Option<Vec<String>>,
+    /// Trusted reverse-proxy IP/CIDR blocks allowed to supply `X-Forwarded-For` client IPs.
+    pub trusted_proxies: Vec<IpNet>,
+    /// Per-IP and global rate-limiting configuration for public endpoints and auth failures.
+    pub rate_limit: RateLimitConfig,
 }
 
 impl Default for ServerConfig {
@@ -83,7 +96,33 @@ impl Default for ServerConfig {
             max_control_body_bytes: DEFAULT_MAX_CONTROL_BODY_BYTES,
             max_blob_upload_bytes: DEFAULT_MAX_BLOB_UPLOAD_BYTES,
             cors_allowed_origins: None,
+            trusted_proxies: Vec::new(),
+            rate_limit: RateLimitConfig::default(),
         }
+    }
+}
+
+/// Local `ConnectInfo` newtype carrying the accepted TCP peer [`SocketAddr`].
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PeerSocketAddr(pub(super) SocketAddr);
+
+/// Infallible Axum extractor yielding the TCP peer IP (falling back to `127.0.0.1` in `oneshot`
+/// router tests without a bound socket).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct MaybePeerIp(pub(super) IpAddr);
+
+impl<S: Send + Sync> FromRequestParts<S> for MaybePeerIp {
+    type Rejection = std::convert::Infallible;
+
+    fn from_request_parts(
+        parts: &mut Parts,
+        _state: &S,
+    ) -> impl std::future::Future<Output = std::result::Result<Self, Self::Rejection>> + Send {
+        let ip = parts
+            .extensions
+            .get::<ConnectInfo<PeerSocketAddr>>()
+            .map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |ci| ci.0.0.ip());
+        std::future::ready(Ok(Self(ip)))
     }
 }
 
@@ -91,7 +130,49 @@ impl Default for ServerConfig {
 pub(super) struct ServerState {
     pub(super) kernel: Arc<Kernel>,
     pub(super) config: Arc<ServerConfig>,
+    pub(super) limiter: Arc<RateLimiter>,
     pub(super) shutdown: CancelToken,
+}
+
+impl ServerState {
+    pub(super) fn resolve_client_ip(&self, peer_ip: IpAddr, headers: &HeaderMap) -> IpAddr {
+        let xff_values: Vec<&str> = headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        resolve_client_ip_from_xff(peer_ip, &xff_values, &self.config.trusted_proxies)
+    }
+
+    pub(super) fn check_rate_limit(
+        &self,
+        bucket: RateLimitBucket,
+        client_ip: IpAddr,
+    ) -> Result<()> {
+        self.limiter
+            .check_and_consume(bucket, client_ip)
+            .map_err(|retry_after_secs| crate::error::GatewayError::RateLimited {
+                retry_after_secs: Some(retry_after_secs),
+                message: format!(
+                    "too many requests for {bucket:?}; retry after {retry_after_secs}s"
+                ),
+            })
+    }
+
+    pub(super) fn check_auth_allowed(&self, client_ip: IpAddr) -> Result<()> {
+        self.limiter
+            .check_auth_allowed(client_ip)
+            .map_err(|retry_after_secs| crate::error::GatewayError::RateLimited {
+                retry_after_secs: Some(retry_after_secs),
+                message: format!(
+                    "too many failed authentication attempts; retry after {retry_after_secs}s"
+                ),
+            })
+    }
+
+    pub(super) fn record_auth_failure(&self, client_ip: IpAddr) {
+        self.limiter.record_auth_failure(client_ip);
+    }
 }
 
 /// Transport server exposing O-Machine's Data, Control (RPC + Blobs), and Extension planes.
@@ -108,10 +189,12 @@ impl GatewayServer {
 
     /// Constructs a [`GatewayServer`] wired to an external [`CancelToken`] for coordinated shutdown.
     pub fn with_shutdown(kernel: Arc<Kernel>, config: ServerConfig, shutdown: CancelToken) -> Self {
+        let limiter = Arc::new(RateLimiter::new(&config.rate_limit));
         Self {
             state: ServerState {
                 kernel,
                 config: Arc::new(config),
+                limiter,
                 shutdown,
             },
         }
@@ -184,16 +267,25 @@ impl GatewayServer {
     pub async fn serve_listener(&self, listener: TcpListener) -> Result<()> {
         let shutdown = self.state.shutdown.clone();
         let router = self.router();
-        axum::serve(NoDelayListener(listener), router)
-            .with_graceful_shutdown(async move {
-                shutdown.cancelled().await;
-            })
-            .await?;
+        axum::serve(
+            NoDelayListener(listener),
+            router.into_make_service_with_connect_info::<PeerSocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            shutdown.cancelled().await;
+        })
+        .await?;
         Ok(())
     }
 }
 
 struct NoDelayListener(TcpListener);
+
+impl Connected<axum::serve::IncomingStream<'_, NoDelayListener>> for PeerSocketAddr {
+    fn connect_info(target: axum::serve::IncomingStream<'_, NoDelayListener>) -> Self {
+        Self(*target.remote_addr())
+    }
+}
 
 impl axum::serve::Listener for NoDelayListener {
     type Io = TcpStream;
@@ -224,11 +316,18 @@ async fn attach_machine_id_header(
     next: Next,
 ) -> Response {
     let mut resp = next.run(req).await;
-    if let Some(mid) = state.kernel.gateway().machine_id()
+    let gw = state.kernel.gateway();
+    if let Some(mid) = gw.machine_id()
         && let Ok(val) = HeaderValue::from_str(mid.as_str())
     {
         resp.headers_mut()
             .insert(HeaderName::from_static(HEADER_MACHINE_ID), val);
+    }
+    if let Some(version) = gw.identity_profile_version()
+        && let Ok(val) = HeaderValue::from_str(&version.to_string())
+    {
+        resp.headers_mut()
+            .insert(HeaderName::from_static(HEADER_PROFILE_VERSION), val);
     }
     resp
 }
@@ -241,7 +340,10 @@ fn build_cors_layer(origins: Option<&[String]>) -> Option<CorsLayer> {
     let base = CorsLayer::new()
         .allow_methods([Method::GET, Method::HEAD, Method::POST, Method::OPTIONS])
         .allow_headers(Any)
-        .expose_headers([HeaderName::from_static(HEADER_MACHINE_ID)]);
+        .expose_headers([
+            HeaderName::from_static(HEADER_MACHINE_ID),
+            HeaderName::from_static(HEADER_PROFILE_VERSION),
+        ]);
     if list.iter().any(|o| o.trim() == "*") {
         return Some(base.allow_origin(Any));
     }

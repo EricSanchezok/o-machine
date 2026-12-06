@@ -14,7 +14,23 @@ use tokio::task::JoinSet;
 
 use super::{HealthStatus, map_reqwest_err};
 use crate::error::{GatewayError, Result};
-use crate::protocol::{PATH_HEALTHZ, is_loopback_endpoint, normalize_endpoint_url};
+use crate::protocol::{
+    PATH_HEALTHZ, is_loopback_endpoint, is_secure_or_loopback_endpoint, normalize_endpoint_url,
+};
+
+/// Enforces the client plaintext-HTTP guardrail before transmitting bearer tokens or pairing codes.
+pub(super) fn ensure_endpoint_transport_allowed(
+    endpoint: &str,
+    allow_insecure_http: bool,
+) -> Result<()> {
+    if allow_insecure_http || is_secure_or_loopback_endpoint(endpoint) {
+        return Ok(());
+    }
+    Err(GatewayError::InsecureEndpoint(format!(
+        "refusing to transmit credentials over non-loopback plaintext endpoint '{endpoint}'; \
+         use HTTPS/WSS or explicitly opt in via allow_insecure_http / --allow-insecure-http"
+    )))
+}
 
 pub(super) struct EndpointPool {
     endpoints: RwLock<Vec<String>>,
@@ -25,12 +41,13 @@ pub(super) struct EndpointPool {
 }
 
 impl EndpointPool {
-    pub(super) fn new(
+    pub(super) fn new_with_policy(
         raw_endpoints: &[String],
         connect_timeout: Duration,
         request_timeout: Duration,
+        allow_insecure_http: bool,
     ) -> Result<Self> {
-        let normalized = normalize_list(raw_endpoints)?;
+        let normalized = normalize_allowed_list(raw_endpoints, allow_insecure_http)?;
         let loopback_http = reqwest::Client::builder()
             .connect_timeout(connect_timeout)
             .timeout(request_timeout)
@@ -59,11 +76,12 @@ impl EndpointPool {
         })
     }
 
-    pub(super) fn with_http_client(
+    pub(super) fn with_http_client_policy(
         raw_endpoints: &[String],
         http: reqwest::Client,
+        allow_insecure_http: bool,
     ) -> Result<Self> {
-        let normalized = normalize_list(raw_endpoints)?;
+        let normalized = normalize_allowed_list(raw_endpoints, allow_insecure_http)?;
         Ok(Self {
             endpoints: RwLock::new(normalized),
             active_idx: AtomicUsize::new(0),
@@ -107,19 +125,59 @@ impl EndpointPool {
         }
     }
 
-    /// Merges newly advertised valid endpoints from a verified `SignedIdentityProfile` without duplicates.
-    pub(super) fn merge_endpoints(&self, advertised: &[String]) {
+    /// Merges newly advertised valid endpoints from a verified `SignedIdentityProfile` without duplicates,
+    /// skipping non-loopback plaintext HTTP entries unless `allow_insecure_http` is enabled.
+    pub(super) fn merge_endpoints(&self, advertised: &[String], allow_insecure_http: bool) {
         let mut list = self
             .endpoints
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for raw in advertised {
             if let Ok(norm) = normalize_endpoint_url(raw)
+                && (allow_insecure_http || is_secure_or_loopback_endpoint(&norm))
                 && !list.iter().any(|existing| existing == &norm)
             {
                 list.push(norm);
             }
         }
+    }
+
+    /// Promotes newly verified signed endpoints during domain migration while retaining the
+    /// currently working active endpoint as a trailing fallback if it is not yet listed.
+    pub(super) fn apply_verified_endpoints(
+        &self,
+        advertised: &[String],
+        allow_insecure_http: bool,
+    ) {
+        let mut promoted = Vec::new();
+        for raw in advertised {
+            if let Ok(norm) = normalize_endpoint_url(raw)
+                && (allow_insecure_http || is_secure_or_loopback_endpoint(&norm))
+                && !promoted.iter().any(|existing| existing == &norm)
+            {
+                promoted.push(norm);
+            }
+        }
+        if promoted.is_empty() {
+            return;
+        }
+        let mut list = self
+            .endpoints
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current_idx = self.active_idx.load(Ordering::Acquire);
+        let current_active = list.get(current_idx).cloned();
+        if let Some(active) = current_active.as_ref()
+            && !promoted.iter().any(|ep| ep == active)
+        {
+            promoted.push(active.clone());
+        }
+        let next_idx = current_active
+            .as_deref()
+            .and_then(|active| promoted.iter().position(|ep| ep == active))
+            .unwrap_or(0);
+        *list = promoted;
+        self.active_idx.store(next_idx, Ordering::Release);
     }
 
     /// Clears the sticky verified endpoint marker so the next authenticated request re-verifies
@@ -304,18 +362,32 @@ async fn probe_single_endpoint(
     Ok(())
 }
 
-fn normalize_list(raw_endpoints: &[String]) -> Result<Vec<String>> {
-    let mut out = Vec::new();
+fn normalize_allowed_list(
+    raw_endpoints: &[String],
+    allow_insecure_http: bool,
+) -> Result<Vec<String>> {
+    let mut normalized = Vec::new();
     for raw in raw_endpoints {
         let norm = normalize_endpoint_url(raw)?;
-        if !out.iter().any(|existing| existing == &norm) {
-            out.push(norm);
+        if !normalized.iter().any(|existing| existing == &norm) {
+            normalized.push(norm);
         }
     }
-    if out.is_empty() {
+    if normalized.is_empty() {
         return Err(GatewayError::InvalidArgument(
             "ClientConfig.endpoints must contain at least one valid URL".to_owned(),
         ));
     }
-    Ok(out)
+    if allow_insecure_http {
+        return Ok(normalized);
+    }
+    let allowed: Vec<String> = normalized
+        .iter()
+        .filter(|ep| is_secure_or_loopback_endpoint(ep))
+        .cloned()
+        .collect();
+    if allowed.is_empty() {
+        ensure_endpoint_transport_allowed(&normalized[0], false)?;
+    }
+    Ok(allowed)
 }

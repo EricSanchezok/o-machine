@@ -50,6 +50,19 @@ pub enum GatewayError {
         max_bytes: usize,
     },
 
+    /// Request was rejected by the gateway's rate limiter (`HTTP 429`).
+    #[error("rate limited: {message}")]
+    RateLimited {
+        /// Optional server-advised retry delay in seconds (`Retry-After` header).
+        retry_after_secs: Option<u64>,
+        /// Diagnostic detail.
+        message: String,
+    },
+
+    /// Client refused to transmit credentials over a non-loopback plaintext HTTP/WS endpoint.
+    #[error("insecure endpoint: {0}")]
+    InsecureEndpoint(String),
+
     /// Wire codec serialization, compression, or decompression failure (`WS 1007`).
     #[error("wire codec error: {0}")]
     Codec(String),
@@ -105,6 +118,8 @@ impl GatewayError {
             Self::RangeNotSatisfiable { .. } => "range_not_satisfiable",
             Self::FrameTooLarge { .. } => "frame_too_large",
             Self::PayloadTooLarge { .. } => "payload_too_large",
+            Self::RateLimited { .. } => "rate_limited",
+            Self::InsecureEndpoint(_) => "insecure_endpoint",
             Self::Codec(_) => "codec_error",
             Self::Http { .. } => "http_error",
             Self::WebSocket(_) => "websocket_error",
@@ -120,7 +135,7 @@ impl GatewayError {
     #[inline]
     pub const fn is_retryable(&self) -> bool {
         match self {
-            Self::WebSocket(_) | Self::Timeout(_) | Self::Io(_) => true,
+            Self::WebSocket(_) | Self::Timeout(_) | Self::Io(_) | Self::RateLimited { .. } => true,
             Self::Http { status, .. } => *status == 0 || *status == 429 || *status >= 500,
             Self::Unauthorized(_)
             | Self::Forbidden(_)
@@ -129,6 +144,7 @@ impl GatewayError {
             | Self::RangeNotSatisfiable { .. }
             | Self::FrameTooLarge { .. }
             | Self::PayloadTooLarge { .. }
+            | Self::InsecureEndpoint(_)
             | Self::Codec(_)
             | Self::IdentityMismatch { .. }
             | Self::IdentityVerification(_)

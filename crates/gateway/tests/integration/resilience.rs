@@ -20,7 +20,8 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 
 use crate::TestResult;
 use crate::harness::{
-    GatewayTestRig, ScriptedStep, TOKEN_DATA, TOKEN_EXTENSION, call_turn, text_turn, timeout_op,
+    GatewayTestRig, ScriptedStep, TOKEN_CONTROL, TOKEN_DATA, TOKEN_EXTENSION, call_turn, text_turn,
+    timeout_op,
 };
 
 fn fast_reconnect() -> ReconnectPolicy {
@@ -279,6 +280,7 @@ async fn server_evicts_unresponsive_peer_on_pong_timeout_and_drains_on_shutdown(
     };
     let mut rig = GatewayTestRig::start_with_config(server_cfg).await?;
     let probe = rig.client(TOKEN_DATA)?;
+    let status_probe = rig.client(TOKEN_CONTROL)?;
 
     // Connect a raw WebSocket and intentionally stop polling it so it NEVER sends Pong frames!
     let ws_url = format!("ws://{}/v1/data?kind=zombie", rig.addr);
@@ -292,18 +294,18 @@ async fn server_evicts_unresponsive_peer_on_pong_timeout_and_drains_on_shutdown(
     // Confirm server registered the zombie session.
     let mut saw_active = false;
     for _ in 0..30 {
-        if probe.healthz().await?.active_data_sessions >= 1 {
+        if status_probe.status().await?.metrics.active_data_sessions >= 1 {
             saw_active = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(saw_active, "expected zombie session to appear in /healthz");
+    assert!(saw_active, "expected zombie session to appear in status");
 
     // Wait for Ping/Pong dead-peer watchdog to evict the silent socket automatically.
     let mut evicted = false;
     for _ in 0..60 {
-        if probe.healthz().await?.active_data_sessions == 0 {
+        if status_probe.status().await?.metrics.active_data_sessions == 0 {
             evicted = true;
             break;
         }
@@ -343,6 +345,7 @@ async fn token_revocation_disconnects_active_sessions_with_policy_close_and_halt
             device_label: Some("Revoke-Target".to_owned()),
             device_kind: Some("cli".to_owned()),
             source_id: None,
+            ..gateway::PairOptions::default()
         },
     )
     .await?;

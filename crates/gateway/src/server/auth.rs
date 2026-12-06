@@ -6,7 +6,9 @@
 
 use axum::Json;
 use axum::body::{Body, Bytes, to_bytes};
-use axum::http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, SEC_WEBSOCKET_PROTOCOL};
+use axum::http::header::{
+    AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, RETRY_AFTER, SEC_WEBSOCKET_PROTOCOL,
+};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use kernel::KernelError;
@@ -113,10 +115,36 @@ pub(super) fn error_response(err: &GatewayError) -> Response {
             tracing::warn!(code = err.code(), error = %err, "gateway request forbidden");
             StatusCode::FORBIDDEN
         }
-        GatewayError::InvalidArgument(_) | GatewayError::Codec(_) => StatusCode::BAD_REQUEST,
+        GatewayError::InvalidArgument(_)
+        | GatewayError::Codec(_)
+        | GatewayError::InsecureEndpoint(_) => StatusCode::BAD_REQUEST,
         GatewayError::NotFound(_) => StatusCode::NOT_FOUND,
         GatewayError::PayloadTooLarge { .. } | GatewayError::FrameTooLarge { .. } => {
             StatusCode::PAYLOAD_TOO_LARGE
+        }
+        GatewayError::RateLimited {
+            retry_after_secs, ..
+        } => {
+            tracing::warn!(
+                code = err.code(),
+                retry_after_secs = ?retry_after_secs,
+                "gateway request rate limited"
+            );
+            let mut resp = (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({
+                    "code": err.code(),
+                    "error": err.to_string(),
+                    "retryable": true,
+                })),
+            )
+                .into_response();
+            if let Some(secs) = retry_after_secs
+                && let Ok(val) = HeaderValue::from_str(&secs.to_string())
+            {
+                resp.headers_mut().insert(RETRY_AFTER, val);
+            }
+            return resp;
         }
         GatewayError::RangeNotSatisfiable { total_bytes } => {
             let mut resp = (

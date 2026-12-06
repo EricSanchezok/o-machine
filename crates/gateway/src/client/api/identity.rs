@@ -8,6 +8,7 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -30,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::{decode_field, decode_value};
-use crate::client::endpoints::EndpointPool;
+use crate::client::endpoints::{EndpointPool, ensure_endpoint_transport_allowed};
 use crate::client::{ClientConfig, OMachineClient, check_http_status, map_reqwest_err};
 use crate::error::{GatewayError, Result};
 use crate::protocol::{PATH_IDENTITY, PATH_PAIR_REDEEM};
@@ -45,6 +46,9 @@ pub struct PairOptions {
     pub device_kind: Option<String>,
     /// Explicit `SourceId` requested by the joining device (honored strictly on open tickets).
     pub source_id: Option<SourceId>,
+    /// Explicitly permits redeeming a pairing ticket over non-loopback plaintext `http://` endpoints
+    /// (`false` by default; `localhost`/`127.0.0.0/8`/`[::1]` is always allowed).
+    pub allow_insecure_http: bool,
 }
 
 impl PairOptions {
@@ -65,6 +69,7 @@ impl PairOptions {
             device_label: label,
             device_kind: Some(kind.into()),
             source_id: None,
+            allow_insecure_http: false,
         }
     }
 }
@@ -135,9 +140,7 @@ impl IdentityApi<'_> {
             self.0.config.expected_machine_id.as_ref(),
             nonce.as_deref(),
         )?;
-        self.0
-            .endpoints
-            .merge_endpoints(&snapshot.profile.profile.endpoints);
+        self.0.record_verified_profile(&snapshot.profile);
         Ok(snapshot)
     }
 
@@ -164,7 +167,7 @@ impl IdentityApi<'_> {
             .map_err(|err| GatewayError::IdentityVerification(err.to_string()))?;
         verify_signed_profile(&verified_log, &signed)
             .map_err(|err| GatewayError::IdentityVerification(err.to_string()))?;
-        self.0.endpoints.merge_endpoints(&signed.profile.endpoints);
+        self.0.record_verified_profile(&signed);
         Ok(signed)
     }
 
@@ -225,10 +228,12 @@ impl OMachineClient {
     pub async fn pair(ticket: &PairingTicket, options: PairOptions) -> Result<PairedClient> {
         let connect_timeout = Duration::from_secs(15);
         let request_timeout = Duration::from_secs(60);
-        let pool = Arc::new(EndpointPool::new(
+        let allow_insecure_http = options.allow_insecure_http;
+        let pool = Arc::new(EndpointPool::new_with_policy(
             &ticket.endpoints,
             connect_timeout,
             request_timeout,
+            allow_insecure_http,
         )?);
 
         let target_endpoint = if pool.len() > 1 {
@@ -237,6 +242,7 @@ impl OMachineClient {
         } else {
             pool.active_endpoint()
         };
+        ensure_endpoint_transport_allowed(&target_endpoint, allow_insecure_http)?;
 
         let client_nonce = generate_random_nonce();
         let req_body = serde_json::to_vec(&PairingRedeemRequest {
@@ -271,14 +277,22 @@ impl OMachineClient {
             Some(&client_nonce),
         )?;
 
-        pool.merge_endpoints(&redeemed.identity.profile.profile.endpoints);
+        pool.merge_endpoints(
+            &redeemed.identity.profile.profile.endpoints,
+            allow_insecure_http,
+        );
         let merged_endpoints = pool.endpoints_snapshot();
+        let profile_ver = redeemed.identity.profile.profile.version;
         let mut cfg = ClientConfig::with_endpoints(merged_endpoints, redeemed.token.clone());
         cfg.expected_machine_id = Some(redeemed.identity.machine_id.clone());
+        cfg.allow_insecure_http = allow_insecure_http;
+        cfg.known_profile_version = profile_ver;
 
         let client = Self {
             endpoints: pool,
             config: Arc::new(cfg),
+            known_profile_version: Arc::new(AtomicU64::new(profile_ver)),
+            identity_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
         Ok(PairedClient {
             client,

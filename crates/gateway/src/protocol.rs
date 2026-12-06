@@ -5,6 +5,9 @@
 //! Shared HTTP/WebSocket route paths, subprotocol negotiation, bearer-token extraction, and
 //! RFC 9110 `Range` byte-range parsing used identically by server and client.
 
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
 pub use proto::wire::EXTENSION_PROTOCOL_VERSION;
 
 use crate::codec::CodecKind;
@@ -44,6 +47,9 @@ pub const HEADER_BLOB_PINNED: &str = "x-blob-pinned";
 /// Response header advertising the server's immutable [`proto::MachineId`] on every HTTP and WS
 /// `101` response once identity is initialized.
 pub const HEADER_MACHINE_ID: &str = "x-o-machine-id";
+/// Response header advertising the monotonically increasing version number of the server's active
+/// [`proto::identity::SignedIdentityProfile`] as a zero-RTT cache-invalidation hint.
+pub const HEADER_PROFILE_VERSION: &str = "x-o-machine-profile-version";
 
 /// Parsed result of inspecting client `Sec-WebSocket-Protocol` offer headers.
 #[derive(Clone, PartialEq, Eq)]
@@ -266,6 +272,207 @@ pub fn is_loopback_endpoint(http_base_url: &str) -> bool {
     }
     let host = host_port.split(':').next().unwrap_or("");
     host.eq_ignore_ascii_case("localhost") || host.starts_with("127.")
+}
+
+/// Returns `true` when `url` uses encrypted `https://`/`wss://` transport OR targets a local
+/// loopback interface (`localhost`, `127.0.0.0/8`, `[::1]`).
+#[must_use]
+pub fn is_secure_or_loopback_endpoint(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.starts_with("https://") || trimmed.starts_with("wss://") {
+        return true;
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("ws://") {
+        return is_loopback_endpoint(trimmed);
+    }
+    false
+}
+
+/// Zero-dependency IPv4/IPv6 CIDR network block used for `server.trusted_proxies` matching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IpNet {
+    /// IPv4 network (`addr` masked to `prefix` high bits, `0..=32`).
+    V4 {
+        /// Masked network address in host byte order.
+        network: u32,
+        /// Subnet bitmask in host byte order.
+        mask: u32,
+        /// CIDR prefix length (`0..=32`).
+        prefix: u8,
+    },
+    /// IPv6 network (`addr` masked to `prefix` high bits, `0..=128`).
+    V6 {
+        /// Masked network address in host byte order.
+        network: u128,
+        /// Subnet bitmask in host byte order.
+        mask: u128,
+        /// CIDR prefix length (`0..=128`).
+        prefix: u8,
+    },
+}
+
+impl IpNet {
+    /// Returns `true` when `ip` (canonicalized so IPv4-mapped IPv6 matches IPv4) belongs to this CIDR.
+    #[inline]
+    #[must_use]
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (self, ip.to_canonical()) {
+            (
+                Self::V4 {
+                    network,
+                    mask,
+                    prefix: _,
+                },
+                IpAddr::V4(v4),
+            ) => (u32::from(v4) & *mask) == *network,
+            (
+                Self::V6 {
+                    network,
+                    mask,
+                    prefix: _,
+                },
+                IpAddr::V6(v6),
+            ) => (u128::from(v6) & *mask) == *network,
+            _ => false,
+        }
+    }
+}
+
+impl fmt::Display for IpNet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::V4 {
+                network, prefix, ..
+            } => write!(f, "{}/{prefix}", Ipv4Addr::from(network)),
+            Self::V6 {
+                network, prefix, ..
+            } => write!(f, "{}/{prefix}", Ipv6Addr::from(network)),
+        }
+    }
+}
+
+/// Parses a single IP address (`"127.0.0.1"`, `"::1"`) or CIDR block (`"10.0.0.0/8"`, `"fc00::/7"`)
+/// into a canonical [`IpNet`].
+pub fn parse_ip_net(raw: &str) -> Result<IpNet> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(GatewayError::InvalidArgument(
+            "trusted proxy IP/CIDR entry must not be empty".to_owned(),
+        ));
+    }
+    let (ip_str, prefix_opt) = match trimmed.split_once('/') {
+        Some((ip_part, prefix_part)) => (ip_part.trim(), Some(prefix_part.trim())),
+        None => (trimmed, None),
+    };
+    let parsed_ip: IpAddr = ip_str.parse().map_err(|err| {
+        GatewayError::InvalidArgument(format!("invalid IP address '{ip_str}' in '{raw}': {err}"))
+    })?;
+    let canonical = parsed_ip.to_canonical();
+    match canonical {
+        IpAddr::V4(v4) => {
+            let prefix: u8 = match prefix_opt {
+                Some(p) => {
+                    let parsed = p.parse::<u8>().map_err(|err| {
+                        GatewayError::InvalidArgument(format!(
+                            "invalid IPv4 CIDR prefix '{p}' in '{raw}': {err}"
+                        ))
+                    })?;
+                    // If the caller wrote an IPv4-mapped IPv6 CIDR (::ffff:10.0.0.0/104), map /96..=/128 to /0..=/32.
+                    if matches!(parsed_ip, IpAddr::V6(_)) && (96..=128).contains(&parsed) {
+                        parsed - 96
+                    } else if parsed <= 32 {
+                        parsed
+                    } else {
+                        return Err(GatewayError::InvalidArgument(format!(
+                            "IPv4 CIDR prefix '{p}' in '{raw}' must be 0..=32"
+                        )));
+                    }
+                }
+                None => 32,
+            };
+            let mask = if prefix == 0 {
+                0
+            } else {
+                !0_u32 << (32 - prefix)
+            };
+            Ok(IpNet::V4 {
+                network: u32::from(v4) & mask,
+                mask,
+                prefix,
+            })
+        }
+        IpAddr::V6(v6) => {
+            let prefix: u8 = match prefix_opt {
+                Some(p) => {
+                    let parsed = p.parse::<u8>().map_err(|err| {
+                        GatewayError::InvalidArgument(format!(
+                            "invalid IPv6 CIDR prefix '{p}' in '{raw}': {err}"
+                        ))
+                    })?;
+                    if parsed > 128 {
+                        return Err(GatewayError::InvalidArgument(format!(
+                            "IPv6 CIDR prefix '{p}' in '{raw}' must be 0..=128"
+                        )));
+                    }
+                    parsed
+                }
+                None => 128,
+            };
+            let mask = if prefix == 0 {
+                0
+            } else {
+                !0_u128 << (128 - prefix)
+            };
+            Ok(IpNet::V6 {
+                network: u128::from(v6) & mask,
+                mask,
+                prefix,
+            })
+        }
+    }
+}
+
+/// Resolves the authoritative client [`IpAddr`] from TCP `peer_ip` and optional `X-Forwarded-For`
+/// header values using `trusted_proxies`.
+///
+/// - When `peer_ip` is NOT inside `trusted_proxies`, all forwarding headers are ignored outright to
+///   prevent client IP spoofing.
+/// - When `peer_ip` IS inside `trusted_proxies`, walks `X-Forwarded-For` right-to-left skipping
+///   trusted proxy hops and returns the first untrusted client IP.
+#[must_use]
+pub fn resolve_client_ip_from_xff(
+    peer_ip: IpAddr,
+    xff_values: &[&str],
+    trusted_proxies: &[IpNet],
+) -> IpAddr {
+    let canonical_peer = peer_ip.to_canonical();
+    if trusted_proxies.is_empty()
+        || !trusted_proxies
+            .iter()
+            .any(|net| net.contains(canonical_peer))
+    {
+        return canonical_peer;
+    }
+
+    let hops: Vec<&str> = xff_values
+        .iter()
+        .flat_map(|header| header.split(','))
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .collect();
+
+    let mut fallback = canonical_peer;
+    for raw_hop in hops.into_iter().rev() {
+        let Ok(hop_ip) = raw_hop.parse::<IpAddr>() else {
+            return fallback;
+        };
+        let canonical = hop_ip.to_canonical();
+        if !trusted_proxies.iter().any(|net| net.contains(canonical)) {
+            return canonical;
+        }
+        fallback = canonical;
+    }
+    fallback
 }
 
 /// Converts an HTTP(S) or WS(S) base URL plus path suffix into a WebSocket URL (`ws://` or `wss://`).

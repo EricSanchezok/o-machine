@@ -25,12 +25,16 @@ pub mod client;
 
 pub use codec::{CodecKind, GzipJsonCodec, JsonCodec, WireCodec, WirePayload};
 pub use error::{GatewayError, Result};
+pub use protocol::{IpNet, is_secure_or_loopback_endpoint, parse_ip_net};
 
 #[cfg(any(feature = "server", feature = "client"))]
 pub use proto::cancel::CancelToken;
 
 #[cfg(feature = "server")]
-pub use server::{GatewayServer, ServerConfig};
+pub use server::{
+    DEFAULT_AUTH_FAILURES_PER_MIN, DEFAULT_IDENTITY_PER_MIN, DEFAULT_PAIR_REDEEM_PER_MIN,
+    GatewayServer, RateLimitBucket, RateLimitConfig, RateLimiter, ServerConfig,
+};
 
 #[cfg(feature = "client")]
 pub use client::{
@@ -38,20 +42,22 @@ pub use client::{
     BotPolicyPatch, BotSpawnRequest, BotTalkRequest, BotsApi, CapabilityGroupSummary,
     CapabilitySelector, CapabilitySnapshot, CatalogModelSummary, CatalogProviderSummary,
     CatalogRefreshResult, ClientConfig, ConfigApi, ControlNamespaceSummary, CreatePairingRequest,
-    CreatedPairingTicket, DataConnection, DataEvent, DraftProviderProbe, EventPage,
-    ExtensionConnection, ExtensionEvent, ExtensionSender, ExtensionsApi, HealthStatus,
-    HookSelector, IGNORED_SKILL_ENTRIES, IdentityApi, IdentitySignRequest, IdentitySignature,
-    InferenceApi, InferenceGenerateRequest, InferenceGenerateResult, LocalSkillFile,
-    MOUNT_POLICY_LAYER, ModelOverride, ModelPricing, OMachineClient, ORACLE_CONTROL_NAMESPACE,
-    ObserveConnection, ObserveStreamEvent, OracleApi, OracleProbeRequest, PairOptions,
-    PairedClient, PairingApi, PolicyRule, ProbeReport, ProviderDeleteResult, ProviderDetail,
-    ProviderOrigin, ProviderPutRequest, ProviderPutResult, ProviderResetResult, ProviderSummary,
-    ReconnectPolicy, RemoteSkillSpec, ResilientDataConnection, ResilientExtensionConnection,
-    ResilientObserveConnection, ResolvedSkillMetadata, RouteDeleteResult, RoutePutRequest,
-    RoutePutResult, RouteResetResult, RouteSummary, RouteTarget, RuntimeApi, RuntimeChangeKind,
-    SecretsApi, SkillFile, SkillFrontmatter, SkillListResponse, SkillPutFile, SkillPutRequest,
-    SkillPutTreeOutcome, SkillRecord, SkillSelector, SkillSummary, SkillsApi, SlotSelector,
-    SlotsApi, StateApi, StateEntry, StateScanPage, StatusSnapshot, TelemetryApi, TimelineApi,
-    TimelineSubmitReceipt, TimelineSubmitRequest, TokensApi, WireProtocol,
-    infer_skill_name_from_path, parse_skill_frontmatter, resolve_skill_metadata,
+    CreateTokenRequest, CreatedPairingTicket, CreatedToken, DataConnection, DataEvent,
+    DraftProviderProbe, EventPage, ExtensionConnection, ExtensionEvent, ExtensionSender,
+    ExtensionsApi, HealthStatus, HookSelector, IGNORED_SKILL_ENTRIES, IdentityApi,
+    IdentitySignRequest, IdentitySignature, IdentityUpdateHook, InferenceApi,
+    InferenceGenerateRequest, InferenceGenerateResult, LocalSkillFile, MOUNT_POLICY_LAYER,
+    ModelOverride, ModelPricing, OMachineClient, ORACLE_CONTROL_NAMESPACE, ObserveConnection,
+    ObserveStreamEvent, OracleApi, OracleProbeRequest, PairOptions, PairedClient, PairingApi,
+    PolicyRule, ProbeReport, ProviderDeleteResult, ProviderDetail, ProviderOrigin,
+    ProviderPutRequest, ProviderPutResult, ProviderResetResult, ProviderSummary, ReconnectPolicy,
+    RemoteSkillSpec, ResilientDataConnection, ResilientExtensionConnection,
+    ResilientObserveConnection, ResolvedSkillMetadata, RotateTokenRequest, RotatedToken,
+    RouteDeleteResult, RoutePutRequest, RoutePutResult, RouteResetResult, RouteSummary,
+    RouteTarget, RuntimeApi, RuntimeChangeKind, SecretsApi, SkillFile, SkillFrontmatter,
+    SkillListResponse, SkillPutFile, SkillPutRequest, SkillPutTreeOutcome, SkillRecord,
+    SkillSelector, SkillSummary, SkillsApi, SlotSelector, SlotsApi, StateApi, StateEntry,
+    StateScanPage, StatusSnapshot, TelemetryApi, TimelineApi, TimelineSubmitReceipt,
+    TimelineSubmitRequest, TokensApi, WireProtocol, infer_skill_name_from_path,
+    parse_skill_frontmatter, resolve_skill_metadata,
 };

@@ -45,6 +45,7 @@ async fn device_a_issues_qr_ticket_and_device_b_pairs_verifies_and_chats() -> Te
             device_label: Some("iPhone 16".to_owned()),
             device_kind: Some("ios".to_owned()),
             source_id: Some(SourceId::new("ios:attempt-override")?),
+            ..PairOptions::default()
         },
     )
     .await?;
@@ -254,7 +255,7 @@ async fn mutable_signed_profile_and_multi_endpoint_failover_work_end_to_end() ->
     assert_eq!(health.status, "ok");
     assert_eq!(health.machine_id, Some(initial.machine_id));
     assert_eq!(
-        health.platform.as_deref(),
+        multi.status().await?.platform.as_deref(),
         Some(proto::current_platform_target().as_str())
     );
     assert_eq!(multi.active_endpoint(), rig.base_url);
@@ -279,11 +280,6 @@ async fn pinned_machine_id_blocks_imposter_before_token_send_and_fails_over() ->
     let imposter_health = serde_json::json!({
         "status": "ok",
         "machine_id": imposter.log.machine_id,
-        "platform": proto::current_platform_target(),
-        "active_data_sessions": 0,
-        "active_extension_sessions": 0,
-        "active_bots": 0,
-        "foreground_busy": false,
     })
     .to_string();
     let imposter_mid = imposter.log.machine_id.to_string();
@@ -388,11 +384,6 @@ async fn update_identity_profile_rejects_tampered_profile_before_merging_endpoin
     let health_resp = serde_json::json!({
         "status": "ok",
         "machine_id": generated.log.machine_id,
-        "platform": proto::current_platform_target(),
-        "active_data_sessions": 0,
-        "active_extension_sessions": 0,
-        "active_bots": 0,
-        "foreground_busy": false,
     })
     .to_string();
     let expected_mid_hdr = generated.log.machine_id.to_string();
@@ -439,5 +430,101 @@ async fn update_identity_profile_rejects_tampered_profile_before_merging_endpoin
             .any(|ep| ep.contains("evil.attacker.invalid")),
         "tampered endpoints must never be merged into client EndpointPool"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn client_blocks_non_loopback_plaintext_http_by_default_and_auto_syncs_profile_version()
+-> TestResult {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    // 1. Non-loopback plaintext HTTP/WS rejected by default on client creation and pairing.
+    let insecure_err = OMachineClient::new(ClientConfig::new("http://203.0.113.10:8080", "tok"))
+        .err()
+        .ok_or("expected InsecureEndpoint for non-loopback http://")?;
+    assert!(matches!(insecure_err, GatewayError::InsecureEndpoint(_)));
+
+    let insecure_ws = OMachineClient::new(ClientConfig::new("ws://example.com:8080", "tok"))
+        .err()
+        .ok_or("expected InsecureEndpoint for non-loopback ws://")?;
+    assert!(matches!(insecure_ws, GatewayError::InsecureEndpoint(_)));
+
+    // Explicit opt-in succeeds cleanly.
+    let mut allowed_cfg = ClientConfig::new("http://203.0.113.10:8080", "tok");
+    allowed_cfg.allow_insecure_http = true;
+    assert!(OMachineClient::new(allowed_cfg).is_ok());
+
+    let rig = GatewayTestRig::start().await?;
+    let admin = rig.client(TOKEN_CONTROL)?;
+    let initial = admin.identity().fetch(false).await?;
+    assert_eq!(initial.profile.profile.version, 1);
+
+    // Pairing over non-loopback plaintext http:// is also rejected unless explicitly allowed.
+    let created = admin
+        .pairing()
+        .create(&CreatePairingRequest::full_peer())
+        .await?;
+    let mut insecure_ticket = created.ticket.clone();
+    insecure_ticket.endpoints = vec!["http://203.0.113.10:8080".to_owned()];
+    let pair_err = OMachineClient::pair(&insecure_ticket, PairOptions::default())
+        .await
+        .err()
+        .ok_or("expected InsecureEndpoint during pairing over non-loopback http://")?;
+    assert!(matches!(pair_err, GatewayError::InsecureEndpoint(_)));
+
+    // 2. Zero-RTT profile version auto-sync: bumping profile v1 -> v2 triggers verified refresh
+    //    on the next normal RPC, updates EndpointPool, and invokes `on_identity_updated` once.
+    let hook_calls = Arc::new(AtomicUsize::new(0));
+    let observed_endpoints = Arc::new(Mutex::new(Vec::<String>::new()));
+    let hook_calls_clone = Arc::clone(&hook_calls);
+    let observed_clone = Arc::clone(&observed_endpoints);
+
+    let mut watcher_cfg = ClientConfig::new(&rig.base_url, TOKEN_CONTROL);
+    watcher_cfg.expected_machine_id = Some(initial.machine_id);
+    watcher_cfg.known_profile_version = 1;
+    watcher_cfg.on_identity_updated = Some(Arc::new(move |signed| {
+        hook_calls_clone.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut guard) = observed_clone.lock() {
+            *guard = signed.profile.endpoints.clone();
+        }
+    }));
+    let watcher = OMachineClient::new(watcher_cfg)?;
+
+    // No profile change yet -> no refresh hook fired.
+    let _ = watcher.status().await?;
+    assert_eq!(hook_calls.load(Ordering::SeqCst), 0);
+
+    // Admin migrates advertised endpoints -> profile version advances 1 -> 2.
+    let migrated_url = "https://migrated.example.com".to_owned();
+    let v2 = admin
+        .identity()
+        .update_profile(&IdentityProfilePatch {
+            display_name: FieldPatch::Unchanged,
+            handle: FieldPatch::Unchanged,
+            endpoints: Some(vec![rig.base_url.clone(), migrated_url.clone()]),
+        })
+        .await?;
+    assert_eq!(v2.profile.version, 2);
+
+    // Next normal authenticated call sees `x-o-machine-profile-version: 2`, verifies
+    // `/v1/identity`, updates EndpointPool, and fires `on_identity_updated` exactly once.
+    let _ = watcher.status().await?;
+    assert_eq!(watcher.known_profile_version(), 2);
+    assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
+    assert!(
+        watcher.endpoints().iter().any(|ep| ep == &migrated_url),
+        "expected migrated endpoint in pool: {:?}",
+        watcher.endpoints()
+    );
+    let recorded = observed_endpoints
+        .lock()
+        .map_err(|_| "mutex poisoned")?
+        .clone();
+    assert!(recorded.contains(&migrated_url));
+
+    // Subsequent call at version 2 is zero-RTT (no extra refresh).
+    let _ = watcher.status().await?;
+    assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
     Ok(())
 }

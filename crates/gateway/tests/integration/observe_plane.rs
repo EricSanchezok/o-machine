@@ -53,7 +53,11 @@ async fn observe_plane_multi_window_non_exclusive_filter_hotswap_and_runtime_eve
 
     // Extension session must remain undisturbed (non-exclusive).
     assert_eq!(
-        full_client.healthz().await?.active_extension_sessions,
+        full_client
+            .status()
+            .await?
+            .metrics
+            .active_extension_sessions,
         1,
         "WS /v1/observe must never displace WS /v1/extension"
     );
@@ -123,7 +127,14 @@ async fn observe_plane_multi_window_non_exclusive_filter_hotswap_and_runtime_eve
     assert_eq!(streamed_text, "hello-from-bot");
     assert!(saw_bot_status, "expected BotStatusChanged for watched bot");
 
-    assert_eq!(full_client.healthz().await?.active_extension_sessions, 1);
+    assert_eq!(
+        full_client
+            .status()
+            .await?
+            .metrics
+            .active_extension_sessions,
+        1
+    );
     ext_conn.close().await;
     obs_runtime.close().await;
     obs_bot.close().await;

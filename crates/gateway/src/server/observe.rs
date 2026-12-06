@@ -17,27 +17,40 @@ use proto::observe::ObserveFilter;
 use proto::wire::{ObserveClientFrame, ObserveServerFrame};
 use tokio::sync::mpsc;
 
-use super::ServerState;
 use super::auth::{error_response, extract_ws_upgrade_auth, map_kernel_error};
 use super::ws::{
     OutboundWs, WsLoopConfig, payload_to_ws_message, run_full_duplex_ws, ws_message_to_payload,
 };
+use super::{MaybePeerIp, ServerState};
 use crate::codec::CodecKind;
 use crate::error::GatewayError;
 
 pub(super) async fn handle_ws_upgrade(
     State(state): State<ServerState>,
+    MaybePeerIp(peer_ip): MaybePeerIp,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
+    let client_ip = state.resolve_client_ip(peer_ip, &headers);
+    if let Err(err) = state.check_auth_allowed(client_ip) {
+        return error_response(&err);
+    }
     let auth = match extract_ws_upgrade_auth(&headers) {
         Ok(auth) => auth,
-        Err(err) => return error_response(&err),
+        Err(err) => {
+            if matches!(err, GatewayError::Unauthorized(_)) {
+                state.record_auth_failure(client_ip);
+            }
+            return error_response(&err);
+        }
     };
 
     let policy = match state.kernel.gateway().authenticate(&auth.token) {
         Ok(policy) => policy,
-        Err(err) => return error_response(&map_kernel_error(&err)),
+        Err(err) => {
+            state.record_auth_failure(client_ip);
+            return error_response(&map_kernel_error(&err));
+        }
     };
     if !policy.planes.control {
         return error_response(&GatewayError::Forbidden(format!(

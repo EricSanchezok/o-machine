@@ -26,12 +26,12 @@ use proto::event::BlobData;
 use serde::Deserialize;
 use serde_json::json;
 
-use super::ServerState;
 use super::auth::{error_response, extract_http_bearer, map_kernel_error, read_bounded_body};
+use super::{MaybePeerIp, ServerState};
 use crate::error::GatewayError;
 use crate::protocol::{ByteRange, HEADER_BLOB_NAME, HEADER_BLOB_PINNED, sanitize_header_filename};
 
-const IMMUTABLE_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
+const IMMUTABLE_CACHE_CONTROL: &str = "private, max-age=31536000, immutable";
 const BLOB_STREAM_CHUNK_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Default, Deserialize)]
@@ -42,17 +42,28 @@ pub(super) struct UploadQuery {
 
 pub(super) async fn handle_upload(
     State(state): State<ServerState>,
+    MaybePeerIp(peer_ip): MaybePeerIp,
     headers: HeaderMap,
     Query(query): Query<UploadQuery>,
     body: Body,
 ) -> Response {
+    let client_ip = state.resolve_client_ip(peer_ip, &headers);
+    if let Err(err) = state.check_auth_allowed(client_ip) {
+        return error_response(&err);
+    }
     let token = match extract_http_bearer(&headers) {
         Ok(token) => token,
-        Err(err) => return error_response(&err),
+        Err(err) => {
+            state.record_auth_failure(client_ip);
+            return error_response(&err);
+        }
     };
     let policy = match state.kernel.gateway().authenticate(&token) {
         Ok(policy) => policy,
-        Err(err) => return error_response(&map_kernel_error(&err)),
+        Err(err) => {
+            state.record_auth_failure(client_ip);
+            return error_response(&map_kernel_error(&err));
+        }
     };
     if policy.planes.is_empty() {
         return error_response(&GatewayError::Unauthorized(
@@ -96,12 +107,20 @@ pub(super) async fn handle_upload(
 
 pub(super) async fn handle_head(
     State(state): State<ServerState>,
+    MaybePeerIp(peer_ip): MaybePeerIp,
     headers: HeaderMap,
     Path(raw_id): Path<String>,
 ) -> Response {
+    let client_ip = state.resolve_client_ip(peer_ip, &headers);
+    if let Err(err) = state.check_auth_allowed(client_ip) {
+        return error_response(&err);
+    }
     let token = match extract_http_bearer(&headers) {
         Ok(token) => token,
-        Err(err) => return error_response(&err),
+        Err(err) => {
+            state.record_auth_failure(client_ip);
+            return error_response(&err);
+        }
     };
     let id = match BlobId::new(&raw_id) {
         Ok(id) => id,
@@ -110,7 +129,12 @@ pub(super) async fn handle_head(
 
     let meta = match state.kernel.gateway().head_blob(&token, &id).await {
         Ok(meta) => meta,
-        Err(err) => return error_response(&map_kernel_error(&err)),
+        Err(err) => {
+            if matches!(err, kernel::KernelError::Unauthorized(_)) {
+                state.record_auth_failure(client_ip);
+            }
+            return error_response(&map_kernel_error(&err));
+        }
     };
 
     let mut resp = StatusCode::OK.into_response();
@@ -120,12 +144,20 @@ pub(super) async fn handle_head(
 
 pub(super) async fn handle_download(
     State(state): State<ServerState>,
+    MaybePeerIp(peer_ip): MaybePeerIp,
     headers: HeaderMap,
     Path(raw_id): Path<String>,
 ) -> Response {
+    let client_ip = state.resolve_client_ip(peer_ip, &headers);
+    if let Err(err) = state.check_auth_allowed(client_ip) {
+        return error_response(&err);
+    }
     let token = match extract_http_bearer(&headers) {
         Ok(token) => token,
-        Err(err) => return error_response(&err),
+        Err(err) => {
+            state.record_auth_failure(client_ip);
+            return error_response(&err);
+        }
     };
     let id = match BlobId::new(&raw_id) {
         Ok(id) => id,
@@ -134,7 +166,12 @@ pub(super) async fn handle_download(
 
     let meta = match state.kernel.gateway().head_blob(&token, &id).await {
         Ok(meta) => meta,
-        Err(err) => return error_response(&map_kernel_error(&err)),
+        Err(err) => {
+            if matches!(err, kernel::KernelError::Unauthorized(_)) {
+                state.record_auth_failure(client_ip);
+            }
+            return error_response(&map_kernel_error(&err));
+        }
     };
 
     let etag = format!("\"{}\"", meta.id);

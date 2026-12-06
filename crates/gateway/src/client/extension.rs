@@ -260,6 +260,11 @@ impl ExtensionConnection {
         self.ws.codec()
     }
 
+    #[inline]
+    pub(super) const fn server_profile_version(&self) -> Option<u64> {
+        self.ws.server_profile_version()
+    }
+
     /// Returns the negotiated Extension Plane protocol version confirmed by the server.
     #[inline]
     pub fn protocol_version(&self) -> &str {

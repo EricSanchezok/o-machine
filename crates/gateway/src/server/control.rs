@@ -12,36 +12,41 @@ use axum::response::{IntoResponse, Response};
 use proto::wire::ControlRequest;
 use serde_json::json;
 
-use super::ServerState;
 use super::auth::{error_response, extract_http_bearer, map_kernel_error, read_bounded_body};
+use super::{MaybePeerIp, ServerState};
 use crate::error::GatewayError;
 
 pub(super) async fn handle_healthz(State(state): State<ServerState>) -> impl IntoResponse {
-    let snap = state.kernel.metrics().snapshot();
     let machine_id = state.kernel.gateway().machine_id();
     Json(json!({
         "status": "ok",
         "machine_id": machine_id,
-        "platform": proto::current_platform_target(),
-        "active_data_sessions": snap.active_data_sessions,
-        "active_extension_sessions": snap.active_extension_sessions,
-        "active_bots": snap.active_bots,
-        "foreground_busy": snap.foreground_busy,
     }))
 }
 
 pub(super) async fn handle_control(
     State(state): State<ServerState>,
+    MaybePeerIp(peer_ip): MaybePeerIp,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
+    let client_ip = state.resolve_client_ip(peer_ip, &headers);
+    if let Err(err) = state.check_auth_allowed(client_ip) {
+        return error_response(&err);
+    }
     let token = match extract_http_bearer(&headers) {
         Ok(token) => token,
-        Err(err) => return error_response(&err),
+        Err(err) => {
+            state.record_auth_failure(client_ip);
+            return error_response(&err);
+        }
     };
     let policy = match state.kernel.gateway().authenticate(&token) {
         Ok(policy) => policy,
-        Err(err) => return error_response(&map_kernel_error(&err)),
+        Err(err) => {
+            state.record_auth_failure(client_ip);
+            return error_response(&map_kernel_error(&err));
+        }
     };
     // Tokens with `planes.extension` (e.g. remote `PlaneAccess::EXTENSION_ONLY` nodes) may invoke
     // non-sensitive read-only introspection ops (`skill.list`, `skill.get`, `status`, etc.);

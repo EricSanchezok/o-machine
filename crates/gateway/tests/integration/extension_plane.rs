@@ -65,9 +65,10 @@ async fn extension_plane_capability_invoke_heartbeat_and_dynamic_sync() -> TestR
     assert_eq!(node_conn.protocol_version(), EXTENSION_PROTOCOL_VERSION);
     assert!(node_conn.epoch() >= 1);
     assert_eq!(
-        rig.client(TOKEN_DATA)?
-            .healthz()
+        rig.client(TOKEN_CONTROL)?
+            .status()
             .await?
+            .metrics
             .active_extension_sessions,
         1
     );

@@ -8,12 +8,13 @@
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Query, State};
+use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use proto::pairing::PairingRedeemRequest;
 use serde::Deserialize;
 
-use super::ServerState;
 use super::auth::{error_response, map_kernel_error};
+use super::{MaybePeerIp, RateLimitBucket, ServerState};
 use crate::error::GatewayError;
 
 /// Maximum request body size accepted by `POST /v1/pair/redeem` (`16 KiB`).
@@ -27,8 +28,14 @@ pub(super) struct IdentityQuery {
 
 pub(super) async fn handle_identity(
     State(state): State<ServerState>,
+    MaybePeerIp(peer_ip): MaybePeerIp,
+    headers: HeaderMap,
     Query(query): Query<IdentityQuery>,
 ) -> Response {
+    let client_ip = state.resolve_client_ip(peer_ip, &headers);
+    if let Err(err) = state.check_rate_limit(RateLimitBucket::Identity, client_ip) {
+        return error_response(&err);
+    }
     match state
         .kernel
         .gateway()
@@ -39,7 +46,16 @@ pub(super) async fn handle_identity(
     }
 }
 
-pub(super) async fn handle_pair_redeem(State(state): State<ServerState>, body: Bytes) -> Response {
+pub(super) async fn handle_pair_redeem(
+    State(state): State<ServerState>,
+    MaybePeerIp(peer_ip): MaybePeerIp,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let client_ip = state.resolve_client_ip(peer_ip, &headers);
+    if let Err(err) = state.check_rate_limit(RateLimitBucket::PairRedeem, client_ip) {
+        return error_response(&err);
+    }
     if body.len() > MAX_PAIR_REDEEM_BODY_BYTES {
         return error_response(&GatewayError::PayloadTooLarge {
             max_bytes: MAX_PAIR_REDEEM_BODY_BYTES,
