@@ -1,4 +1,4 @@
-# 0008 — Unified `ExtensionPlane`, `4 Upcalls × 5 Syscalls` Contract, and Hot-Pluggable Out-of-Process Extensions
+# 0008 — Unified `ExtensionPlane`, `5 Upcalls × 9 Syscalls` Contract, and Hot-Pluggable Out-of-Process Extensions
 
 ## Status
 
@@ -22,41 +22,44 @@ O-Machine's microkernel (`crates/kernel`) already isolates domain logic behind a
 
 ## Considered Options
 
-1. **Single-track `ExtensionPlane` (`/v1/extension` over WebSocket), `4 Upcalls × 5 Syscalls` microkernel contract, `oms` `ExtensionHost` with `extension.toml` least-privilege tokens, `om ext` + `om-<name>` CLI dispatch, and migrating `extensions/mcp` out of `oms`/`om`** (Chosen)
+1. **Single-track `ExtensionPlane` (`/v1/extension` over WebSocket), `5 Upcalls × 9 Syscalls` microkernel contract, `oms` `ExtensionHost` with `extension.toml` least-privilege tokens, `om ext` + `om-<name>` CLI dispatch, and migrating `extensions/mcp` out of `oms`/`om`** (Chosen)
 2. **Keep `/v1/capability` and add a separate 4th `/v1/extension` plane (or separate UDS listener for local extensions)**
 3. **In-process WebAssembly Component Model (`wasmtime` + WIT) as the sole extension runtime**
 4. **Keep compile-time Cargo feature assembly (`oms` + `extensions/*` compiled together) without runtime hot-plugging**
 
 ## Decision Outcome
 
-Chosen option: **Option 1** — establish a clean, symmetric **`4 Upcalls × 5 Syscalls`** out-of-process extension architecture over a single unified **`ExtensionPlane` (`/v1/extension`)**, turning `oms` and `om` into minimal cores and migrating `extensions/mcp` into the first standalone hot-pluggable extension.
+Chosen option: **Option 1** — establish a clean, symmetric **`5 Upcalls × 9 Syscalls`** out-of-process extension architecture over a single unified **`ExtensionPlane` (`/v1/extension`)**, turning `oms` and `om` into minimal cores and migrating `extensions/mcp` into the first standalone hot-pluggable extension.
 
-### 1. Symmetric `4 Upcalls × 5 Syscalls` Microkernel Contract
+### 1. Symmetric `5 Upcalls × 9 Syscalls` Microkernel Contract
 
 **Upcalls (Extension -> Kernel slots; zero domain terms in `proto`)**:
 
 1. **`Capability`** (on-demand actuation): Model-invoked tools registered in `CapabilityRegistry` (long-running, cancellable, `Heartbeat`-monitored, total-order `Resource` leases, Stage-1 `Foreground | Bot | Both` exposure).
-2. **`Hook`** (synchronous in-path boundary interception): Replaces startup-frozen `ContextHook` with a hot-reloadable `HookRegistry` anchored strictly to the **4 immutable topological crossings** of the Oracle Machine — never internal kernel mechanics:
+2. **`Skill`** (ephemeral remote skill catalog): Session-scoped `agentskills.io`-aligned skills registered via `ExtensionRegistration.skills` / `ExtensionClientFrame::SkillsSync` into `SkillRegistry` with epoch-scoped `BlobStore` pins (`kernel:remote_skill:<source_id>:<epoch>`) and cloud-authoritative precedence, automatically reclaimed on disconnect.
+3. **`Hook`** (synchronous in-path boundary interception): Replaces startup-frozen `ContextHook` with a hot-reloadable `HookRegistry` anchored strictly to the **4 immutable topological crossings** of the Oracle Machine — never internal kernel mechanics:
    - `BeforeInput`: filter, normalize, or intercept external input prior to tape ingestion.
    - `BeforeInfer`: strictly additive, quota-bounded `Zone 3A` dynamic context enrichment prior to LLM inference (mandatory `fail_open`; physically unable to mutate `Zone 0..2`).
    - `BeforeCapability`: allow, deny, normalize arguments, short-circuit, or pause with `Heartbeat` + `CancelToken` (e.g., human-in-the-loop approval) prior to any external side-effect — covering tools, `send`, `spawn`, and `talk` uniformly through one seam (supports `fail_closed`).
    - `AfterCapability`: synchronous sanitization / DLP redaction of capability results prior to tape persistence and LLM ingestion (supports `fail_closed`).
    Hooks execute deterministically in `(priority, ext_id)` order with explicit timeouts and `on_error` policy.
-3. **`Observe`** (asynchronous out-of-path read-only stream): Dual-channel cursor-resumable subscription (`ObserveBus` separating durable `Fact` ring from ephemeral `Stream` ring + `EventStore` bidirectional `list_since`/`list_before` pagination + dual-channel client `ObserveQueue`) to committed facts (`EventAppended`, `TurnFinished`, `BotStatusChanged`, `UsageRecorded`) and live agent `Stream { actor, turn_id, frame }` frames (covering Foreground and on-demand zero-alloc specialist `Bot` streams) with topic, `channel_prefix`, and `bot_ids` filtering plus channel-attributed `ObserveLagged { channel, skipped }`. Strictly non-blocking so slow or crashed observers never stall agent turns and token-streaming bursts never evict committed facts.
-4. **`Control`** (operator-facing service surface): Isolated `<namespace>.*` RPC surface routed centrally through `Gateway` (`RemoteControlNamespace`), eliminating ad-hoc per-extension HTTP ports.
+4. **`Observe`** (asynchronous out-of-path read-only stream): Dual-channel cursor-resumable subscription (`ObserveBus` separating durable `Fact` ring from ephemeral `Stream` ring + `EventStore` bidirectional `list_since`/`list_before` pagination + dual-channel client `ObserveQueue`) to committed facts (`EventAppended`, `TurnFinished`, `BotStatusChanged`, `UsageRecorded`, `SkillsChanged`, `RuntimeChanged`) and live agent `Stream { actor, turn_id, frame }` frames (covering Foreground and on-demand zero-alloc specialist `Bot` streams) with topic, `channel_prefix`, and `bot_ids` filtering plus channel-attributed `ObserveLagged { channel, skipped }`. Strictly non-blocking so slow or crashed observers never stall agent turns and token-streaming bursts never evict committed facts.
+5. **`Control`** (operator-facing service surface): Isolated `<namespace>.*` RPC surface routed centrally through `Gateway` (`RemoteControlNamespace`), eliminating ad-hoc per-extension HTTP ports.
 
 **Syscalls (Kernel -> Extension permission-gated host services via Control Plane; declarative `BTreeSet<SyscallScope>` with transparent server-side `ext:<id>:` scoping)**:
 
 1. **`storage`**: Transparently scoped KV (`state.*` with relative keys mapped server-side to `ext:<id>:*` and true keyset cursor pagination) plus content-addressed `BlobStore`.
-2. **`timeline_submit`, `timeline_read` & `bot_control`**: Fine-grained split between priority input submission / owned-turn cancellation (`timeline.submit` scoped to `ext:<id>` and `ext:<id>:*` sub-channels with `BeforeInput` re-entrancy guards; `timeline.cancel` scoped strictly to extension-owned channels/turns), read-only event/bot queries (`event.list` with bidirectional `since_id` / `before_id` + `has_more`, `bot.{roster,get,query}`), and opt-in specialist Bot orchestration (`bot_control`: `bot.{spawn,talk,stop,close}` attributed via authentic `BotSender::Source` with `[source: ext:<id> (extension)]`). Non-sensitive read-only introspection (`status`, `model.list`, `capability.list`, `usage.summary`) is open to any authenticated extension.
+2. **`timeline_submit`, `timeline_read` & `bot_control`**: Fine-grained split between priority input submission / owned-turn cancellation (`timeline.submit` scoped to `ext:<id>` and `ext:<id>:*` sub-channels with `BeforeInput` re-entrancy guards; `timeline.cancel` scoped strictly to extension-owned channels/turns), read-only event/bot queries (`event.list` with bidirectional `since_id` / `before_id` + `has_more`, `bot.{roster,get,query}`), and opt-in specialist Bot orchestration (`bot_control`: `bot.{spawn,patch,talk,stop,close}` attributed via authentic `BotSender::Source` with `[source: ext:<id> (extension)]` and per-extension `BotRecord.owner` isolation). Non-sensitive read-only introspection (`status`, `model.list`, `capability.list`, `hook.list`, `identity.get`, `usage.summary`, `skill.list`, `skill.get`) is open to any authenticated extension.
 3. **`prompt`**: Extension-scoped `StaticSlot` updates (`Zone 0C` / `Zone B0D`, transparently scoped to `ext:<id>:*`, with operator writes to `ext:*` slots rejected) preserving prefix KV-caching.
 4. **`inference`**: Controlled invocation of kernel-configured models (omitting `model` defaults to `utility_model`; empty `permissions.inference_models` permits any configured model while a non-empty list acts as an opt-in allowlist) routed through `Oracle` with unified failover, `Telemetry` billing, end-to-end cancellation propagation (HTTP disconnect, server shutdown, token revocation, active session disconnect), and host-owned hot-reloadable `ExtensionInferenceGuardrails` (default concurrency cap `4`, opt-in `max_output_tokens` / RPM / TPM where `0` = unlimited, and optional cold-start `Telemetry`-seeded 24h token/USD budgets).
 5. **`secrets`**: Host-managed encrypted `0600` per-namespace credential vault (`XChaCha20-Poly1305` + `HKDF-SHA256` + AAD in `<data-dir>/secrets/<id>.vault`, `O_NOFOLLOW`/`fstat`/`fchmod`, `secret.{get,set,cas,delete,list_keys}`, uniform quotas), deterministically wiped on extension removal.
+6. **`identity_sign`**: Domain-separated Ed25519 HSM signing (`identity.sign`) under the machine's active signing key without exposing private key material.
+7. **`skills`**: Cloud-authoritative skill write access (`skill.put`, `skill.delete`) for explicitly trusted extensions such as `extensions/workspace`, while read-only `skill.{list,get}` stays open to all authenticated extensions.
 
 ### 2. Single-Track Three-Plane Topology & Transport Unification
 
 - O-Machine retains **exactly three planes**: **`Data`**, **`Control`**, and **`Extension`** (deleting the legacy `/v1/capability` endpoint in-place).
-- Inside `crates/kernel`, the four Upcall responsibilities remain cleanly separated into four peer registries (`CapabilityRegistry`, `HookRegistry`, `Control` namespace table, `ObserveBus`), connected to external processes via symmetric thin bridges (`RemoteCapability`, `RemoteHook`, `RemoteControlNamespace`, and `Observe` streaming) and atomically torn down by `(owner_id, epoch)` on disconnect.
+- Inside `crates/kernel`, the five Upcall responsibilities remain cleanly separated into peer registries (`CapabilityRegistry`, `SkillRegistry`, `HookRegistry`, `Control` namespace table, `ObserveBus`), connected to external processes via symmetric thin bridges (`RemoteCapability`, `RemoteHook`, `RemoteControlNamespace`, epoch-scoped `RemoteSkillSpec` mounting, and `Observe` streaming) and atomically torn down by `(owner_id, epoch)` on disconnect.
 - **Both** server-supervised local extensions (`ws://127.0.0.1:<port>/v1/extension` using ephemeral in-memory least-privilege tokens minted by `ExtensionHost` and revoked immediately on process exit) **and** remote device extensions such as `omn` (`wss://<host>/v1/extension` using paired tokens) share the exact same WebSocket protocol and `ExtensionClient` SDK across macOS, Linux, and Windows.
 
 ### 3. Minimal `oms` / `om`, Least-Privilege Manifests, and Anti-Rot Evolution
@@ -69,7 +72,7 @@ Chosen option: **Option 1** — establish a clean, symmetric **`4 Upcalls × 5 S
 ### Positive Consequences
 
 - **True hot-plug ecosystem**: Any language (Rust, TypeScript, Python, Go) can implement an extension and hot-reload in milliseconds without recompiling or restarting `oms`.
-- **Zero kernel bloat**: High-risk features such as human-in-the-loop approval, DLP redaction, long-term memory, cron scheduling, IM channels, and MCP all compose cleanly from the same `4 × 5` primitives with zero kernel special cases.
+- **Zero kernel bloat**: High-risk features such as human-in-the-loop approval, DLP redaction, long-term memory, cron scheduling, IM channels, and MCP all compose cleanly from the same `5 × 9` primitives with zero kernel special cases.
 - **Fault & security isolation**: A crashing or misbehaving extension terminates only its own OS process, triggers atomic registry cleanup, and cannot access undeclared Syscalls or internal kernel memory.
 - **Uniform local and remote model**: Remote `omn` device nodes inherit `Hook`, `Observe`, and `Control` capabilities automatically on the same plane as local extensions.
 
@@ -81,7 +84,7 @@ Chosen option: **Option 1** — establish a clean, symmetric **`4 Upcalls × 5 S
 
 ## Pros and Cons of the Options
 
-### Option 1: Single-Track `ExtensionPlane` (WS) + `4 × 5` Out-of-Process Contract + Minimal `oms`/`om`
+### Option 1: Single-Track `ExtensionPlane` (WS) + `5 × 9` Out-of-Process Contract + Minimal `oms`/`om`
 
 - Good, because it achieves true runtime hot-plug/hot-reload across all languages, supports OS-level child processes (`stdio` MCP, shell/device nodes), eliminates dual-plane/dual-transport maintenance, and protects kernel evolution via pure data contracts.
 - Bad, because it introduces an explicit multi-layer migration across `proto`, `kernel`, `gateway`, `server`, `cli`, and `extensions/mcp`.
@@ -94,7 +97,7 @@ Chosen option: **Option 1** — establish a clean, symmetric **`4 Upcalls × 5 S
 ### Option 3: WebAssembly Component Model (`wasmtime` + WIT) Only
 
 - Good, because it offers deterministic sandboxing and single-artifact cross-platform `.wasm` binaries.
-- Bad, because WASI cannot natively supervise host OS child-process trees (`npx`/`uvx` `stdio` MCP servers, device shells), adds ~15–25 MB VM overhead to minimal `oms`, and imposes heavy WIT boilerplate. (WASM remains an optional future *execution wrapper* for pure-compute extensions behind the same `4 × 5` contract.)
+- Bad, because WASI cannot natively supervise host OS child-process trees (`npx`/`uvx` `stdio` MCP servers, device shells), adds ~15–25 MB VM overhead to minimal `oms`, and imposes heavy WIT boilerplate. (WASM remains an optional future *execution wrapper* for pure-compute extensions behind the same `5 × 9` contract.)
 
 ### Option 4: Compile-Time Cargo Features Only
 
@@ -106,6 +109,7 @@ Chosen option: **Option 1** — establish a clean, symmetric **`4 Upcalls × 5 S
 - Related ADR: [0004 — O-Machine v1.0 microkernel baseline](0004-microkernel-v1-baseline.md)
 - Related ADR: [0005 — Unified `run_turn` runtime, three-timeline isolation, and stateful `Bot` architecture](0005-unified-runtime-and-bot-architecture.md)
 - Related ADR: [0007 — First-party MCP adapter (`rmcp 3.12`), single-track dynamic config, and `ControlNamespace` seam](0007-mcp-adapter-and-control-namespaces.md)
+- Related ADR: [0010 — Per-device channel isolation, dedicated read-only `WS /v1/observe`, and host `OracleHost` overlays](0010-remote-oracle-readonly-observe-and-channel-isolation.md)
 - Architecture overview: [Architecture](../architecture.md)
 - Linux Netfilter hook architecture (fixed topological boundary model): https://www.netfilter.org/documentation/HOWTO/netfilter-hacking-HOWTO-3.html
 - Language Server Protocol capability negotiation model: https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#initialize

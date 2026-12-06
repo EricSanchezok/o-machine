@@ -67,7 +67,7 @@ Chosen option: **Option 1** — implement `extensions/workspace` (`om-ext-worksp
 ## Links
 
 - Spec: [0010 — First-Party Hot-Pluggable Workspace Execution Extension](../specs/0010-workspace-extension.md)
-- Related ADR: [0008 — Unified `ExtensionPlane`, `4 Upcalls × 5 Syscalls` contract, and hot-pluggable out-of-process extensions](0008-extension-plane-and-hot-plug-architecture.md)
+- Related ADR: [0008 — Unified `ExtensionPlane`, `5 Upcalls × 9 Syscalls` contract, and hot-pluggable out-of-process extensions](0008-extension-plane-and-hot-plug-architecture.md)
 - `cap-std` (Bytecode Alliance capability-based filesystem): https://github.com/bytecodealliance/cap-std
 - `landlock` (Official Linux Landlock Rust crate): https://github.com/landlock-lsm/rust-landlock
 - `process-wrap` (Cross-platform process groups and Job Objects): https://github.com/watchexec/process-wrap
