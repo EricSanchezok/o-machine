@@ -23,11 +23,12 @@ use tokio_rusqlite::Connection as AsyncWriterConnection;
 
 use crate::backend::cache::VectorCache;
 use crate::backend::graph::{DEFAULT_SPREAD_HOPS, GraphCache};
-use crate::backend::migrations::{TARGET_SCHEMA_VERSION, apply_migrations};
+use crate::backend::migrations::apply_migrations;
 use crate::backend::tokenize::{normalize_alias, normalize_content, tokenize_for_fts};
 use crate::backend::{
-    BackendHealth, BackendStats, Bm25Hit, CandidateQueryOpts, ForgetMemoryInput,
-    ForgetMemoryOutcome, GraphHit, MemoryBackend, WriteMemoryInput, WriteMemoryOutcome,
+    BackendHealth, BackendStats, Bm25Hit, CandidateQueryOpts, EmbeddingBackfillItem,
+    EmbeddingBackfillReport, ForgetMemoryInput, ForgetMemoryOutcome, GraphHit, MemoryBackend,
+    UnembeddedMemory, WriteMemoryInput, WriteMemoryOutcome,
 };
 use crate::bank::{bank_pattern_matches, validate_bank_path, validate_bank_pattern};
 use crate::contract::{
@@ -35,7 +36,7 @@ use crate::contract::{
     MAX_MEMORY_CONTENT_BYTES, MemoryAclSetRequest, MemoryDetail, MemoryEdgeRecord, MemoryError,
     MemoryKind, MemoryListRequest, MemoryListResponse, MemoryOrigin, MemoryRecord, Result,
 };
-use crate::embed::{decode_f32_le, encode_f32_le, l2_normalize};
+use crate::embed::{EmbeddingCalibration, decode_f32_le, dot_product, encode_f32_le, l2_normalize};
 
 const DEFAULT_READ_POOL_SIZE: usize = 4;
 const DEFAULT_BUSY_TIMEOUT_MS: u32 = 5_000;
@@ -44,6 +45,8 @@ const READER_CACHE_KB: i64 = -8_000;
 const TEMPORAL_PROXIMITY_MS: i64 = 10 * 60 * 1_000;
 const MAX_ENTITY_COOCCURRENCE_EDGES: usize = 5;
 const MAX_SEMANTIC_EDGES_PER_WRITE: usize = 3;
+const META_KEY_EMBEDDING_MODEL: &str = "embedding_model";
+const META_KEY_EMBEDDING_DIM: &str = "embedding_dim";
 
 /// SWMR WAL SQLite backend with synchronized pure safe-Rust [`VectorCache`] and [`GraphCache`].
 #[derive(Clone)]
@@ -708,6 +711,328 @@ impl MemoryBackend for SqliteBackend {
         self.read_with(move |conn| load_episode_by_id_sync(conn, &id))
             .await
     }
+
+    async fn get_meta(&self, key: &str) -> Result<Option<String>> {
+        let key_owned = key.to_owned();
+        self.read_with(move |conn| {
+            conn.query_row(
+                "SELECT value FROM memory_meta WHERE key = ?1",
+                params![key_owned],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|err| MemoryError::Storage(format!("get memory_meta '{key_owned}': {err}")))
+        })
+        .await
+    }
+
+    async fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        let key_owned = key.to_owned();
+        let value_owned = value.to_owned();
+        self.writer
+            .call(move |conn| -> Result<()> { upsert_meta_conn(conn, &key_owned, &value_owned) })
+            .await
+            .map_err(map_writer_err)
+    }
+
+    async fn reconcile_embedding_space(&self, model_id: &str, dim: usize) -> Result<u64> {
+        let model_trimmed = model_id.trim();
+        if model_trimmed.is_empty() || dim == 0 {
+            return Err(MemoryError::InvalidArgument(
+                "reconcile_embedding_space requires non-empty model_id and dim > 0".to_owned(),
+            ));
+        }
+        let model_owned = model_trimmed.to_owned();
+        let dim_str = dim.to_string();
+
+        let (space_changed, cleared) = self
+            .writer
+            .call(move |conn| -> Result<(bool, u64)> {
+                reconcile_embedding_space_tx(conn, &model_owned, &dim_str)
+            })
+            .await
+            .map_err(map_writer_err)?;
+
+        if space_changed {
+            self.vector_cache
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+            if cleared > 0 {
+                self.graph_cache
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove_edges_of_kind(EdgeKind::Semantic);
+            }
+        }
+        Ok(cleared)
+    }
+
+    async fn list_unembedded_memories(&self, limit: usize) -> Result<Vec<UnembeddedMemory>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let cap = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.read_with(move |conn| list_unembedded_memories_sync(conn, cap))
+            .await
+    }
+
+    async fn store_memory_embeddings(
+        &self,
+        items: Vec<EmbeddingBackfillItem>,
+        calibration: EmbeddingCalibration,
+    ) -> Result<EmbeddingBackfillReport> {
+        let staged = self.stage_backfill_items(items, calibration);
+        if staged.is_empty() {
+            return Ok(EmbeddingBackfillReport {
+                embeddings_stored: 0,
+                semantic_edges_created: 0,
+            });
+        }
+
+        let commit = self
+            .writer
+            .call(move |conn| -> Result<BackfillTxCommit> {
+                execute_backfill_embeddings_tx(conn, staged)
+            })
+            .await
+            .map_err(map_writer_err)?;
+
+        if !commit.stored_vectors.is_empty() {
+            let mut vcache = self
+                .vector_cache
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (memory_id, bank, vec) in commit.stored_vectors {
+                vcache.upsert(memory_id, bank, vec);
+            }
+        }
+        if !commit.woven_edges.is_empty() {
+            let mut gcache = self
+                .graph_cache
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for edge in &commit.woven_edges {
+                gcache.add_edge(&edge.src_id, &edge.dst_id, edge.edge_kind, edge.weight);
+            }
+        }
+
+        Ok(EmbeddingBackfillReport {
+            embeddings_stored: commit.embeddings_stored,
+            semantic_edges_created: commit.woven_edges.len(),
+        })
+    }
+}
+
+impl SqliteBackend {
+    fn stage_backfill_items(
+        &self,
+        items: Vec<EmbeddingBackfillItem>,
+        calibration: EmbeddingCalibration,
+    ) -> Vec<StagedBackfillItem> {
+        let mut normalized: Vec<(String, String, Vec<f32>, i64)> = Vec::with_capacity(items.len());
+        for item in items {
+            if let Some(unit_vec) = normalize_optional_vec(item.embedding) {
+                normalized.push((item.memory_id, item.bank, unit_vec, item.now_ms));
+            }
+        }
+        if normalized.is_empty() {
+            return Vec::new();
+        }
+
+        let vcache = self
+            .vector_cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut staged: Vec<StagedBackfillItem> = Vec::with_capacity(normalized.len());
+
+        for (idx, (memory_id, bank, unit_vec, now_ms)) in normalized.iter().enumerate() {
+            let mut candidates: HashMap<String, f32> = vcache
+                .find_semantic_neighbors(
+                    bank,
+                    memory_id,
+                    unit_vec,
+                    calibration.semantic_edge_sim,
+                    MAX_SEMANTIC_EDGES_PER_WRITE,
+                )
+                .into_iter()
+                .collect();
+
+            // Also discover same-bank semantic bridges among earlier items in this backfill batch.
+            for (prev_id, prev_bank, prev_vec, _) in &normalized[..idx] {
+                if prev_bank != bank || prev_id == memory_id {
+                    continue;
+                }
+                let sim = dot_product(unit_vec, prev_vec);
+                if sim >= calibration.semantic_edge_sim {
+                    let entry = candidates.entry(prev_id.clone()).or_insert(0.0);
+                    *entry = entry.max(sim);
+                }
+            }
+
+            let mut neighbors: Vec<(String, f32)> = candidates.into_iter().collect();
+            neighbors.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            neighbors.truncate(MAX_SEMANTIC_EDGES_PER_WRITE);
+
+            staged.push(StagedBackfillItem {
+                memory_id: memory_id.clone(),
+                bank: bank.clone(),
+                unit_vec: unit_vec.clone(),
+                now_ms: *now_ms,
+                semantic_neighbors: neighbors,
+            });
+        }
+        staged
+    }
+}
+
+struct StagedBackfillItem {
+    memory_id: String,
+    bank: String,
+    unit_vec: Vec<f32>,
+    now_ms: i64,
+    semantic_neighbors: Vec<(String, f32)>,
+}
+
+struct BackfillTxCommit {
+    embeddings_stored: usize,
+    stored_vectors: Vec<(String, String, Vec<f32>)>,
+    woven_edges: Vec<MemoryEdgeRecord>,
+}
+
+fn upsert_meta_conn(conn: &Connection, key: &str, value: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO memory_meta(key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )
+    .map_err(|err| MemoryError::Storage(format!("upsert memory_meta '{key}': {err}")))?;
+    Ok(())
+}
+
+fn reconcile_embedding_space_tx(
+    conn: &mut Connection,
+    model_id: &str,
+    dim_str: &str,
+) -> Result<(bool, u64)> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| {
+            MemoryError::Storage(format!("begin reconcile_embedding_space tx: {err}"))
+        })?;
+
+    let existing_model: Option<String> = tx
+        .query_row(
+            "SELECT value FROM memory_meta WHERE key = ?1",
+            params![META_KEY_EMBEDDING_MODEL],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|err| MemoryError::Storage(format!("read embedding_model meta: {err}")))?;
+    let existing_dim: Option<String> = tx
+        .query_row(
+            "SELECT value FROM memory_meta WHERE key = ?1",
+            params![META_KEY_EMBEDDING_DIM],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|err| MemoryError::Storage(format!("read embedding_dim meta: {err}")))?;
+
+    if existing_model.as_deref() == Some(model_id) && existing_dim.as_deref() == Some(dim_str) {
+        return Ok((false, 0));
+    }
+
+    upsert_meta_conn(&tx, META_KEY_EMBEDDING_MODEL, model_id)?;
+    upsert_meta_conn(&tx, META_KEY_EMBEDDING_DIM, dim_str)?;
+
+    let cleared_rows = tx
+        .execute(
+            "UPDATE memories SET embedding = NULL WHERE embedding IS NOT NULL",
+            [],
+        )
+        .map_err(|err| MemoryError::Storage(format!("clear incompatible embeddings: {err}")))?;
+    let cleared = u64::try_from(cleared_rows).unwrap_or(0);
+    if cleared > 0 {
+        tx.execute(
+            "DELETE FROM memory_edges WHERE edge_kind = ?1",
+            params![EdgeKind::Semantic.as_str()],
+        )
+        .map_err(|err| MemoryError::Storage(format!("clear stale semantic edges: {err}")))?;
+    }
+
+    tx.commit().map_err(|err| {
+        MemoryError::Storage(format!("commit reconcile_embedding_space tx: {err}"))
+    })?;
+    Ok((true, cleared))
+}
+
+fn list_unembedded_memories_sync(conn: &mut Connection, cap: i64) -> Result<Vec<UnembeddedMemory>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, bank, content, ingested_at_ms
+             FROM memories
+             WHERE valid_to_ms IS NULL AND embedding IS NULL
+             ORDER BY ingested_at_ms DESC, id DESC
+             LIMIT ?1",
+        )
+        .map_err(|err| MemoryError::Storage(format!("prepare list_unembedded_memories: {err}")))?;
+    let rows = stmt
+        .query_map(params![cap], |r| {
+            Ok(UnembeddedMemory {
+                id: r.get(0)?,
+                bank: r.get(1)?,
+                content: r.get(2)?,
+                ingested_at_ms: r.get(3)?,
+            })
+        })
+        .map_err(|err| MemoryError::Storage(format!("query list_unembedded_memories: {err}")))?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|err| MemoryError::Storage(format!("collect list_unembedded_memories: {err}")))?;
+    Ok(rows)
+}
+
+fn execute_backfill_embeddings_tx(
+    conn: &mut Connection,
+    staged: Vec<StagedBackfillItem>,
+) -> Result<BackfillTxCommit> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| MemoryError::Storage(format!("begin backfill_embeddings tx: {err}")))?;
+
+    let mut stored_vectors = Vec::with_capacity(staged.len());
+    let mut woven_edges = Vec::new();
+
+    for item in staged {
+        let blob = encode_f32_le(&item.unit_vec);
+        let updated = tx
+            .execute(
+                "UPDATE memories SET embedding = ?1 WHERE id = ?2 AND valid_to_ms IS NULL",
+                params![blob, item.memory_id],
+            )
+            .map_err(|err| {
+                MemoryError::Storage(format!("update embedding '{}': {err}", item.memory_id))
+            })?;
+        if updated == 0 {
+            continue;
+        }
+        weave_semantic_edges_tx(
+            &tx,
+            &item.memory_id,
+            item.now_ms,
+            &item.semantic_neighbors,
+            &mut woven_edges,
+        )?;
+        stored_vectors.push((item.memory_id, item.bank, item.unit_vec));
+    }
+
+    tx.commit()
+        .map_err(|err| MemoryError::Storage(format!("commit backfill_embeddings tx: {err}")))?;
+
+    Ok(BackfillTxCommit {
+        embeddings_stored: stored_vectors.len(),
+        stored_vectors,
+        woven_edges,
+    })
 }
 
 type LinkedEntityAliases = Vec<(String, Vec<String>)>;
@@ -1796,6 +2121,3 @@ fn enforce_file_0600(path: &Path) {
         let _ = path;
     }
 }
-
-/// Active schema version exposed for diagnostics and tests.
-pub const MEMORY_SCHEMA_VERSION: u32 = TARGET_SCHEMA_VERSION;

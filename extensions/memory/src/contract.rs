@@ -97,20 +97,6 @@ pub const BANK_BOT_PREFIX: &str = "bot/";
 pub const MAX_BANK_PATH_LEN: usize = 128;
 /// Maximum UTF-8 byte length of a single memory content payload (`16 KiB`).
 pub const MAX_MEMORY_CONTENT_BYTES: usize = 16 * 1024;
-/// Default `Zone 3A` UTF-8 injection byte budget (`4_096` bytes).
-pub const DEFAULT_MAX_INJECT_BYTES: usize = 4_096;
-/// Minimum permitted `Zone 3A` injection byte budget (`512` bytes).
-pub const MIN_MAX_INJECT_BYTES: usize = 512;
-/// Maximum permitted `Zone 3A` injection byte budget (`16_384` bytes).
-pub const MAX_MAX_INJECT_BYTES: usize = 16_384;
-/// Default gentle recency tie-break weight (`0.1`).
-pub const DEFAULT_RECENCY_ALPHA: f64 = 0.1;
-/// Default Warm Observer quiet debounce window (`20` seconds).
-pub const DEFAULT_WARM_DEBOUNCE_SECS: u64 = 20;
-/// Default Dreamer idle threshold (`20` minutes).
-pub const DEFAULT_DREAM_IDLE_MINS: u64 = 20;
-/// Default minimum active cluster size for observation synthesis (`5`).
-pub const DEFAULT_CLUSTER_MIN_ITEMS: usize = 5;
 
 /// Typed errors produced by `om-ext-memory`.
 #[derive(Debug, Error)]
@@ -761,10 +747,17 @@ pub struct MemoryStatusReport {
     pub embeddings_ready: u64,
     /// Active memories still missing dense vectors (pending backfill).
     pub embeddings_pending: u64,
+    /// Active embedding model identifier (e.g. `"intfloat/multilingual-e5-small:int8"` or `"none"`).
+    pub embedder_model: String,
     /// Live status of the embedding provider.
     pub embedder_status: ProviderStatus,
+    /// Active cross-encoder reranker identifier (e.g. `"cross-encoder/mmarco-mMiniLMv2-L12-H384-v1:int8"` or `"none"`).
+    pub reranker_model: String,
     /// Live status of the cross-encoder reranker provider.
     pub reranker_status: ProviderStatus,
+    /// Resolved Hugging Face base URL used for local ONNX downloads, if probed or configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hf_endpoint_resolved: Option<String>,
     /// Latest applied host declarative configuration revision (`0` when unmanaged).
     pub config_revision: u64,
     /// Effective active runtime configuration snapshot.
@@ -774,7 +767,7 @@ pub struct MemoryStatusReport {
 /// Health and configuration probe report returned by `"memory.test_config"` (`ext.config.test`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemoryConfigTestReport {
-    /// `true` when SQLite storage and active configuration passed validation.
+    /// `true` when SQLite storage, configuration, and enabled providers passed health checks.
     pub ok: bool,
     /// Concise human-readable probe summary consumed by `ext.config.test`.
     pub message: String,
@@ -786,8 +779,12 @@ pub struct MemoryConfigTestReport {
     pub schema_version: u32,
     /// Active memory row count.
     pub active_memories: u64,
+    /// Active embedding model identifier.
+    pub embedder_model: String,
     /// Live embedding provider status.
     pub embedder_status: ProviderStatus,
+    /// Active reranker model identifier.
+    pub reranker_model: String,
     /// Live reranker provider status.
     pub reranker_status: ProviderStatus,
 }

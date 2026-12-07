@@ -16,7 +16,7 @@ use crate::client::MemoryControlClient as _;
 use crate::contract::{
     BankAclGrantInput, BankPermission, MemoryAclGetRequest, MemoryAclSetRequest, MemoryError,
     MemoryForgetRequest, MemoryInspectRequest, MemoryKind, MemoryListRequest,
-    MemoryRememberRequest, MemorySearchRequest, Result,
+    MemoryRememberRequest, MemorySearchRequest, ProviderStatus, Result,
 };
 use crate::env::{detect_color_mode, is_json_env_set};
 
@@ -244,13 +244,28 @@ async fn run_status(client: &OMachineClient, json_mode: bool, color: ColorMode) 
         (
             "Embeddings",
             format!(
-                "{} ready, {} pending ({})",
+                "{} ready, {} pending ({}; model={})",
                 report.embeddings_ready,
                 report.embeddings_pending,
-                report.embedder_status.label()
+                fmt_provider_status(&report.embedder_status),
+                report.embedder_model,
             ),
         ),
-        ("Reranker", report.reranker_status.label().to_owned()),
+        (
+            "Reranker",
+            format!(
+                "{} (model={})",
+                fmt_provider_status(&report.reranker_status),
+                report.reranker_model,
+            ),
+        ),
+        (
+            "HF Endpoint",
+            report
+                .hf_endpoint_resolved
+                .clone()
+                .unwrap_or_else(|| "auto".to_owned()),
+        ),
         ("Mode", report.config.mode.to_string()),
         (
             "Config Revision",
@@ -677,6 +692,13 @@ async fn run_banks(client: &OMachineClient, json_mode: bool, color: ColorMode) -
         .collect();
     println!("{}", render_table(&headers, &rows, &[0, 1, 2], color));
     Ok(())
+}
+
+fn fmt_provider_status(status: &ProviderStatus) -> String {
+    match status {
+        ProviderStatus::Unavailable { reason } => format!("unavailable: {reason}"),
+        other => other.label().to_owned(),
+    }
 }
 
 fn fmt_opt_f32(val: Option<f32>) -> String {

@@ -10,9 +10,9 @@ use om_ext_memory::backend::graph::GraphCache;
 use om_ext_memory::{
     CandidateQueryOpts, EdgeKind, Embedder, EmbeddingCalibration, FallbackReranker,
     MemoryBackend as _, MemoryHit, MemoryKind, MemoryOrigin, MemoryRecord, ProviderStatus,
-    RecallEngine, RecallQuery, Reranker, Result as MemoryResult, SqliteBackend, WriteMemoryInput,
-    format_utc_date, is_short_or_anaphoric, is_trivial_ack, pack_recalled_memory_xml,
-    parse_temporal_cue,
+    RecallEngine, RecallQuery, Reranker, Result as MemoryResult, SqliteBackend, TurnEmbedCache,
+    WriteMemoryInput, format_utc_date, is_short_or_anaphoric, is_trivial_ack,
+    pack_recalled_memory_xml, parse_temporal_cue,
 };
 use tempfile::tempdir;
 
@@ -360,4 +360,19 @@ fn temporal_cues_coreference_helpers_and_utf8_xml_budget_behave_accurately() -> 
     assert!(packed.starts_with("<recalled_memory>\n"));
     assert!(packed.ends_with("</recalled_memory>"));
     Ok(())
+}
+
+#[test]
+fn turn_embed_cache_keys_on_model_id_and_ignores_empty_vectors() {
+    let cache = TurnEmbedCache::new();
+    cache.insert("foreground", "model-a", "espresso", Vec::new());
+    assert!(cache.get("foreground", "model-a", "espresso").is_none());
+
+    cache.insert("foreground", "model-a", "espresso", vec![0.8, 0.6]);
+    assert_eq!(
+        cache.get("foreground", "model-a", "  espresso  "),
+        Some(vec![0.8, 0.6])
+    );
+    assert!(cache.get("foreground", "model-b", "espresso").is_none());
+    assert!(cache.get("bot:b_1", "model-a", "espresso").is_none());
 }

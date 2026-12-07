@@ -102,11 +102,11 @@ impl Embedder for CountingTestEmbedder {
         }
     }
 
-    fn set_mode(&self, mode: EmbedderMode) {
+    fn apply_config(&self, config: &MemoryRuntimeConfig) {
         *self
             .mode
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = mode;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = config.embedder;
     }
 
     async fn embed_query(&self, text: &str) -> MemoryResult<Option<Vec<f32>>> {
@@ -319,7 +319,10 @@ impl MemoryE2eHarness {
             embedder: Arc::clone(&embedder) as Arc<dyn Embedder>,
             reranker,
             bot_meta_provider,
-            fallback_config: MemoryRuntimeConfig::default(),
+            fallback_config: MemoryRuntimeConfig {
+                reranker: RerankerMode::Disabled,
+                ..MemoryRuntimeConfig::default()
+            },
         }));
 
         let registration =
@@ -421,6 +424,7 @@ impl MemoryE2eHarness {
     async fn shutdown(self) {
         self.ext_shutdown.cancel();
         let _ = self.ext_task.await;
+        self.manager.shutdown().await;
         self.server.shutdown();
         let _ = self.server_task.await;
         self.kernel.shutdown();

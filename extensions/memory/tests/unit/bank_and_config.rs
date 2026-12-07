@@ -187,7 +187,10 @@ async fn fallback_providers_and_vector_codec_behave_cleanly() -> TestResult {
         ProviderStatus::Unavailable { .. }
     ));
     assert!(embedder.embed_query("hello").await?.is_none());
-    embedder.set_mode(EmbedderMode::Disabled);
+    embedder.apply_config(&MemoryRuntimeConfig {
+        embedder: EmbedderMode::Disabled,
+        ..MemoryRuntimeConfig::default()
+    });
     assert_eq!(embedder.status(), ProviderStatus::Disabled);
 
     let reranker = FallbackReranker::new(RerankerMode::LocalOnnx);
@@ -196,7 +199,10 @@ async fn fallback_providers_and_vector_codec_behave_cleanly() -> TestResult {
         ProviderStatus::Unavailable { .. }
     ));
     assert!(reranker.score_pairs("q", &["p1"]).await?.is_none());
-    reranker.set_mode(RerankerMode::Disabled);
+    reranker.apply_config(&MemoryRuntimeConfig {
+        reranker: RerankerMode::Disabled,
+        ..MemoryRuntimeConfig::default()
+    });
     assert_eq!(reranker.status(), ProviderStatus::Disabled);
 
     let mut v = vec![3.0_f32, 4.0_f32];

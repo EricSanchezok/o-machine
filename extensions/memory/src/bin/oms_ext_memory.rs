@@ -139,6 +139,7 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
 
     run_extension_daemon(ext_client, Arc::clone(&manager)).await;
 
+    manager.shutdown().await;
     // Release Arc<MemoryManager> so backend can close cleanly when last owner drops.
     drop(manager);
     if let Ok(owned) = Arc::try_unwrap(backend)

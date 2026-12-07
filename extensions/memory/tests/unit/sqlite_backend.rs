@@ -4,9 +4,9 @@
 
 use om_ext_memory::backend::tokenize::build_fts_match_query;
 use om_ext_memory::{
-    BankAclGrantInput, BankPermission, CandidateQueryOpts, EdgeKind, EmbeddingCalibration,
-    ForgetMemoryInput, MemoryAclSetRequest, MemoryBackend as _, MemoryKind, MemoryListRequest,
-    MemoryOrigin, SqliteBackend, WriteMemoryInput,
+    BankAclGrantInput, BankPermission, CandidateQueryOpts, EdgeKind, EmbeddingBackfillItem,
+    EmbeddingCalibration, ForgetMemoryInput, MemoryAclSetRequest, MemoryBackend as _, MemoryKind,
+    MemoryListRequest, MemoryOrigin, SqliteBackend, WriteMemoryInput,
 };
 use proto::BotId;
 use tempfile::tempdir;
@@ -208,4 +208,141 @@ async fn sqlite_backend_bot_acl_crud_is_atomic_and_persistent() -> TestResult {
 
     backend.close().await?;
     Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_backend_embedding_meta_backfill_and_model_upgrade_reconcile() -> TestResult {
+    let dir = tempdir()?;
+    let backend = SqliteBackend::open(dir.path().join("backfill.db")).await?;
+
+    assert_eq!(backend.get_meta("embedding_model").await?, None);
+    backend.set_meta("custom_key", "v1").await?;
+    assert_eq!(backend.get_meta("custom_key").await?, Some("v1".to_owned()));
+
+    let (m1, m2, m_dead) = seed_unembedded_trio(&backend).await?;
+    let unembedded = backend.list_unembedded_memories(10).await?;
+    assert_eq!(unembedded.len(), 2);
+    assert_eq!(unembedded[0].id, m2.id);
+    assert_eq!(unembedded[1].id, m1.id);
+
+    // Reconcile initial model space records metadata cleanly with 0 cleared vectors.
+    assert_eq!(backend.reconcile_embedding_space("model-v1", 4).await?, 0);
+    assert_eq!(
+        backend.get_meta("embedding_model").await?,
+        Some("model-v1".to_owned())
+    );
+    assert_eq!(
+        backend.get_meta("embedding_dim").await?,
+        Some("4".to_owned())
+    );
+
+    // Backfill m1 + m2 (cosine 0.90 >= 0.84 weaves semantic edge) plus forgotten m_dead (ignored).
+    let report = backend
+        .store_memory_embeddings(
+            vec![
+                EmbeddingBackfillItem {
+                    memory_id: m1.id.clone(),
+                    bank: m1.bank.clone(),
+                    embedding: vec![1.0, 0.0, 0.0, 0.0],
+                    now_ms: 1_700_000_010_000,
+                },
+                EmbeddingBackfillItem {
+                    memory_id: m2.id.clone(),
+                    bank: m2.bank.clone(),
+                    embedding: vec![0.90, 0.4359, 0.0, 0.0],
+                    now_ms: 1_700_000_010_000,
+                },
+                EmbeddingBackfillItem {
+                    memory_id: m_dead.id.clone(),
+                    bank: m_dead.bank.clone(),
+                    embedding: vec![0.0, 1.0, 0.0, 0.0],
+                    now_ms: 1_700_000_010_000,
+                },
+            ],
+            EmbeddingCalibration::default(),
+        )
+        .await?;
+    assert_eq!(report.embeddings_stored, 2);
+    assert_eq!(report.semantic_edges_created, 1);
+    assert!(backend.list_unembedded_memories(10).await?.is_empty());
+
+    let detail2 = backend
+        .get_memory(&m2.id)
+        .await?
+        .ok_or("m2 detail missing")?;
+    assert!(detail2.memory.has_embedding);
+    assert!(
+        detail2
+            .edges
+            .iter()
+            .any(|e| e.edge_kind == EdgeKind::Semantic)
+    );
+
+    // Same model+dim reconcile is a no-op; upgrading model clears incompatible embeddings & edges.
+    assert_eq!(backend.reconcile_embedding_space("model-v1", 4).await?, 0);
+    assert_eq!(backend.stats().await?.embeddings_ready, 2);
+    assert_eq!(backend.reconcile_embedding_space("model-v2", 8).await?, 2);
+
+    let stats_after = backend.stats().await?;
+    assert_eq!(stats_after.embeddings_ready, 0);
+    assert_eq!(stats_after.embeddings_pending, 2);
+    assert_eq!(backend.list_unembedded_memories(10).await?.len(), 2);
+
+    let detail2_after = backend
+        .get_memory(&m2.id)
+        .await?
+        .ok_or("m2 detail missing")?;
+    assert!(
+        !detail2_after
+            .edges
+            .iter()
+            .any(|e| e.edge_kind == EdgeKind::Semantic)
+    );
+
+    backend.close().await?;
+    Ok(())
+}
+
+async fn seed_unembedded_trio(
+    backend: &SqliteBackend,
+) -> Result<
+    (
+        om_ext_memory::MemoryRecord,
+        om_ext_memory::MemoryRecord,
+        om_ext_memory::MemoryRecord,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    let m1 = backend
+        .remember(make_write(
+            "self/prefs",
+            "User prefers dark mode editors",
+            1_700_000_000_000,
+        ))
+        .await?
+        .memory;
+    let m2 = backend
+        .remember(make_write(
+            "self/prefs",
+            "Night coding uses high contrast dark theme",
+            1_700_000_005_000,
+        ))
+        .await?
+        .memory;
+    let m_dead = backend
+        .remember(make_write(
+            "self/prefs",
+            "Temporary memory that gets forgotten before backfill",
+            1_700_000_006_000,
+        ))
+        .await?
+        .memory;
+    backend
+        .forget(ForgetMemoryInput {
+            memory_id: m_dead.id.clone(),
+            now_ms: 1_700_000_007_000,
+            superseded_by: None,
+        })
+        .await?;
+    Ok((m1, m2, m_dead))
 }

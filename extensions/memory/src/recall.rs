@@ -165,11 +165,14 @@ impl CoreferenceWindow {
 struct CachedQueryEmbed {
     key: [u8; 32],
     inserted_at: Instant,
-    vector: Option<Vec<f32>>,
+    vector: Vec<f32>,
 }
 
 /// Short-lived memoized query embedding cache shared across sibling `BeforeInfer` hooks
 /// (`recall_self`, `recall_shared`, `recall_bot`) within the same inference turn.
+///
+/// Only successful `Some(Vec<f32>)` vectors are cached and keys include `model_id`, preventing
+/// stale `None` hits or cross-model vector leaks across `PendingDownload -> Ready` transitions.
 #[derive(Debug, Default)]
 pub struct TurnEmbedCache {
     entries: RwLock<VecDeque<CachedQueryEmbed>>,
@@ -182,10 +185,10 @@ impl TurnEmbedCache {
         Self::default()
     }
 
-    /// Looks up a fresh cached query embedding for `(actor_key, normalized_query)`.
+    /// Looks up a fresh cached query embedding for `(actor_key, model_id, normalized_query)`.
     #[must_use]
-    pub fn get(&self, actor_key: &str, text: &str) -> Option<Option<Vec<f32>>> {
-        let key = embed_cache_key(actor_key, text);
+    pub fn get(&self, actor_key: &str, model_id: &str, text: &str) -> Option<Vec<f32>> {
+        let key = embed_cache_key(actor_key, model_id, text);
         let now = Instant::now();
         let guard = self
             .entries
@@ -200,9 +203,12 @@ impl TurnEmbedCache {
             .map(|e| e.vector.clone())
     }
 
-    /// Stores a query embedding result in the bounded cache.
-    pub fn insert(&self, actor_key: &str, text: &str, vector: Option<Vec<f32>>) {
-        let key = embed_cache_key(actor_key, text);
+    /// Stores a non-empty query embedding vector in the bounded cache.
+    pub fn insert(&self, actor_key: &str, model_id: &str, text: &str, vector: Vec<f32>) {
+        if vector.is_empty() {
+            return;
+        }
+        let key = embed_cache_key(actor_key, model_id, text);
         let now = Instant::now();
         let mut guard = self
             .entries
@@ -222,9 +228,11 @@ impl TurnEmbedCache {
     }
 }
 
-fn embed_cache_key(actor_key: &str, text: &str) -> [u8; 32] {
+fn embed_cache_key(actor_key: &str, model_id: &str, text: &str) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(actor_key.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(model_id.as_bytes());
     hasher.update(b"\0");
     hasher.update(text.trim().as_bytes());
     hasher.finalize().into()
@@ -738,11 +746,15 @@ impl RecallEngine {
     }
 
     async fn embed_query_cached(&self, actor_key: &str, text: &str) -> Result<Option<Vec<f32>>> {
-        if let Some(hit) = self.embed_cache.get(actor_key, text) {
-            return Ok(hit);
+        let model_id = self.embedder.model_id();
+        if let Some(hit) = self.embed_cache.get(actor_key, model_id, text) {
+            return Ok(Some(hit));
         }
         let computed = self.embedder.embed_query(text).await?;
-        self.embed_cache.insert(actor_key, text, computed.clone());
+        if let Some(ref vec) = computed {
+            self.embed_cache
+                .insert(actor_key, model_id, text, vec.clone());
+        }
         Ok(computed)
     }
 }

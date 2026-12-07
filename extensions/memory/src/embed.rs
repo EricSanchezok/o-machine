@@ -14,6 +14,7 @@ use std::sync::RwLock;
 
 use async_trait::async_trait;
 
+use crate::config::MemoryRuntimeConfig;
 use crate::contract::{EmbedderMode, ProviderStatus, RerankerMode, Result};
 
 /// E5-calibrated minimum cosine similarity required for vector-arm candidate admission.
@@ -69,8 +70,8 @@ pub trait Embedder: Send + Sync {
         EmbeddingCalibration::default()
     }
 
-    /// Reconciles live mode updates triggered by `ExtensionHandler::on_config_changed`.
-    fn set_mode(&self, _mode: EmbedderMode) {}
+    /// Reconciles live configuration updates triggered by `ExtensionHandler::on_config_changed`.
+    fn apply_config(&self, _config: &MemoryRuntimeConfig) {}
 
     /// Embeds a search query (applying model-specific prefixes such as `"query: "` for E5).
     async fn embed_query(&self, text: &str) -> Result<Option<Vec<f32>>>;
@@ -95,8 +96,8 @@ pub trait Reranker: Send + Sync {
         DEFAULT_RERANKER_MIN_SCORE
     }
 
-    /// Reconciles live mode updates triggered by `ExtensionHandler::on_config_changed`.
-    fn set_mode(&self, _mode: RerankerMode) {}
+    /// Reconciles live configuration updates triggered by `ExtensionHandler::on_config_changed`.
+    fn apply_config(&self, _config: &MemoryRuntimeConfig) {}
 
     /// Scores `(query, passage)` pairs, returning one `[0.0, 1.0]` probability per passage.
     async fn score_pairs(&self, query: &str, passages: &[&str]) -> Result<Option<Vec<f32>>>;
@@ -145,12 +146,12 @@ impl Embedder for FallbackEmbedder {
         }
     }
 
-    fn set_mode(&self, mode: EmbedderMode) {
+    fn apply_config(&self, config: &MemoryRuntimeConfig) {
         let mut guard = self
             .mode
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = mode;
+        *guard = config.embedder;
     }
 
     async fn embed_query(&self, _text: &str) -> Result<Option<Vec<f32>>> {
@@ -201,12 +202,12 @@ impl Reranker for FallbackReranker {
         }
     }
 
-    fn set_mode(&self, mode: RerankerMode) {
+    fn apply_config(&self, config: &MemoryRuntimeConfig) {
         let mut guard = self
             .mode
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = mode;
+        *guard = config.reranker;
     }
 
     async fn score_pairs(&self, _query: &str, _passages: &[&str]) -> Result<Option<Vec<f32>>> {

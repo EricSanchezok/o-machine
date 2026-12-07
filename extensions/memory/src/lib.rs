@@ -39,9 +39,9 @@ pub use acl::{
 };
 #[cfg(feature = "host")]
 pub use backend::{
-    BackendHealth, BackendStats, Bm25Hit, CandidateQueryOpts, ForgetMemoryInput,
-    ForgetMemoryOutcome, GraphHit, MemoryBackend, SqliteBackend, WriteMemoryInput,
-    WriteMemoryOutcome,
+    BackendHealth, BackendStats, Bm25Hit, CandidateQueryOpts, EmbeddingBackfillItem,
+    EmbeddingBackfillReport, ForgetMemoryInput, ForgetMemoryOutcome, GraphHit, MemoryBackend,
+    SqliteBackend, UnembeddedMemory, WriteMemoryInput, WriteMemoryOutcome,
 };
 pub use bank::{
     bank_pattern_matches, bot_private_bank, is_bot_bank, is_self_bank, is_shared_bank,
@@ -49,7 +49,13 @@ pub use bank::{
 };
 #[cfg(feature = "client")]
 pub use client::MemoryControlClient;
-pub use config::MemoryRuntimeConfig;
+pub use config::{
+    DEFAULT_CLUSTER_MIN_ITEMS, DEFAULT_DREAM_IDLE_MINS, DEFAULT_MAX_INJECT_BYTES,
+    DEFAULT_RECENCY_ALPHA, DEFAULT_WARM_DEBOUNCE_SECS, MAX_CLUSTER_MIN_ITEMS, MAX_DREAM_IDLE_MINS,
+    MAX_MAX_INJECT_BYTES, MAX_RECENCY_ALPHA, MAX_WARM_DEBOUNCE_SECS, MIN_CLUSTER_MIN_ITEMS,
+    MIN_DREAM_IDLE_MINS, MIN_MAX_INJECT_BYTES, MIN_RECENCY_ALPHA, MIN_WARM_DEBOUNCE_SECS,
+    MemoryRuntimeConfig,
+};
 pub use contract::{
     BANK_BOT_PREFIX, BANK_SELF_PREFS, BANK_SELF_PRIVATE, BANK_WORK_PREFIX, BankAclGrantInput,
     BankAclRule, BankPermission, BankSummary, CONFIG_KEY_CLUSTER_MIN_ITEMS,
@@ -57,10 +63,8 @@ pub use contract::{
     CONFIG_KEY_MAX_INJECT_BYTES, CONFIG_KEY_MODE, CONFIG_KEY_MODEL, CONFIG_KEY_RECENCY_ALPHA,
     CONFIG_KEY_RERANKER, CONFIG_KEY_WARM_DEBOUNCE_SECS, CONTROL_ACL_GET, CONTROL_ACL_SET,
     CONTROL_BANK_LIST, CONTROL_FORGET, CONTROL_INSPECT, CONTROL_LIST, CONTROL_REMEMBER,
-    CONTROL_SEARCH, CONTROL_STATUS, CONTROL_TEST_CONFIG, DEFAULT_CLUSTER_MIN_ITEMS,
-    DEFAULT_DREAM_IDLE_MINS, DEFAULT_MAX_INJECT_BYTES, DEFAULT_RECENCY_ALPHA,
-    DEFAULT_WARM_DEBOUNCE_SECS, EdgeKind, EmbedderMode, EntitySummary, EpisodeRecord,
-    HOOK_RECALL_BOT, HOOK_RECALL_SELF, HOOK_RECALL_SHARED, MAX_BANK_PATH_LEN,
+    CONTROL_SEARCH, CONTROL_STATUS, CONTROL_TEST_CONFIG, EdgeKind, EmbedderMode, EntitySummary,
+    EpisodeRecord, HOOK_RECALL_BOT, HOOK_RECALL_SELF, HOOK_RECALL_SHARED, MAX_BANK_PATH_LEN,
     MAX_MEMORY_CONTENT_BYTES, MEMORY_CAPABILITY_GROUP, MEMORY_CONTROL_NAMESPACE,
     MEMORY_EXTENSION_ID, MemoryAclGetRequest, MemoryAclGetResponse, MemoryAclSetRequest,
     MemoryAclSetResponse, MemoryBankListResponse, MemoryConfigTestReport, MemoryDetail,

@@ -38,13 +38,14 @@ use crate::config::MemoryRuntimeConfig;
 use crate::contract::{
     BANK_SELF_PRIVATE, CONTROL_ACL_GET, CONTROL_ACL_SET, CONTROL_BANK_LIST, CONTROL_FORGET,
     CONTROL_INSPECT, CONTROL_LIST, CONTROL_REMEMBER, CONTROL_SEARCH, CONTROL_STATUS,
-    CONTROL_TEST_CONFIG, HOOK_RECALL_BOT, HOOK_RECALL_SELF, HOOK_RECALL_SHARED,
+    CONTROL_TEST_CONFIG, EmbedderMode, HOOK_RECALL_BOT, HOOK_RECALL_SELF, HOOK_RECALL_SHARED,
     MEMORY_CAPABILITY_GROUP, MEMORY_CONTROL_NAMESPACE, MemoryAclGetRequest, MemoryAclGetResponse,
     MemoryAclSetRequest, MemoryAclSetResponse, MemoryBankListResponse, MemoryConfigTestReport,
     MemoryError, MemoryForgetRequest, MemoryForgetResponse, MemoryInspectRequest,
     MemoryInspectResponse, MemoryKind, MemoryListRequest, MemoryOrigin, MemoryRememberRequest,
-    MemoryRememberResponse, MemorySearchRequest, MemoryStatusReport, Result, SIGNAL_FORGOTTEN,
-    SIGNAL_UPDATED, TOOL_DRILL_DOWN, TOOL_FORGET, TOOL_RECALL, TOOL_REMEMBER,
+    MemoryRememberResponse, MemorySearchRequest, MemoryStatusReport, ProviderStatus, RerankerMode,
+    Result, SIGNAL_FORGOTTEN, SIGNAL_UPDATED, TOOL_DRILL_DOWN, TOOL_FORGET, TOOL_RECALL,
+    TOOL_REMEMBER,
 };
 use crate::embed::{Embedder, FallbackEmbedder, FallbackReranker, Reranker};
 use crate::recall::{RecallEngine, RecallQuery, pack_recalled_memory_xml};
@@ -159,6 +160,10 @@ impl MemoryManager {
     pub fn config_revision(&self) -> u64 {
         self.config_revision.load(Ordering::Relaxed)
     }
+
+    /// Gracefully stops any background runtime workers before closing [`SqliteBackend`].
+    #[allow(clippy::unused_async)]
+    pub async fn shutdown(&self) {}
 
     /// Builds the complete [`ExtensionRegistration`] handshake for `WS /v1/extension`.
     #[must_use]
@@ -717,6 +722,7 @@ impl MemoryManager {
 
     async fn handle_control_status(&self) -> Result<Value> {
         let stats = self.backend.stats().await?;
+        let cfg = self.current_config();
         let report = MemoryStatusReport {
             backend: stats.backend,
             db_path: self.db_path.display().to_string(),
@@ -729,10 +735,13 @@ impl MemoryManager {
             banks: stats.banks,
             embeddings_ready: stats.embeddings_ready,
             embeddings_pending: stats.embeddings_pending,
+            embedder_model: self.embedder.model_id().to_owned(),
             embedder_status: self.embedder.status(),
+            reranker_model: self.reranker.model_id().to_owned(),
             reranker_status: self.reranker.status(),
+            hf_endpoint_resolved: cfg.hf_endpoint.clone(),
             config_revision: self.config_revision(),
-            config: self.current_config(),
+            config: cfg,
         };
         encode_json(&report)
     }
@@ -741,22 +750,84 @@ impl MemoryManager {
         let health = self.backend.health_check().await?;
         let cfg = self.current_config();
         cfg.validate()?;
+
+        let emb_model = self.embedder.model_id().to_owned();
         let emb_status = self.embedder.status();
+        let rerank_model = self.reranker.model_id().to_owned();
         let rerank_status = self.reranker.status();
-        let report = MemoryConfigTestReport {
-            ok: true,
-            message: format!(
-                "sqlite v{} healthy ({} active memories; embedder={}, reranker={})",
+
+        let mut failures: Vec<String> = Vec::new();
+        if cfg.embedder == EmbedderMode::LocalOnnx {
+            match &emb_status {
+                ProviderStatus::Ready => match self.embedder.embed_query("healthcheck").await {
+                    Ok(Some(vec)) if !vec.is_empty() => {}
+                    Ok(_) => failures.push("embedder returned empty healthcheck vector".to_owned()),
+                    Err(err) => failures.push(format!("embedder healthcheck failed: {err}")),
+                },
+                ProviderStatus::Unavailable { reason } => {
+                    failures.push(format!("embedder unavailable: {reason}"));
+                }
+                ProviderStatus::PendingDownload
+                | ProviderStatus::Loading
+                | ProviderStatus::Disabled => {}
+            }
+        }
+        if cfg.embedder == EmbedderMode::LocalOnnx && cfg.reranker == RerankerMode::LocalOnnx {
+            match &rerank_status {
+                ProviderStatus::Ready => {
+                    match self
+                        .reranker
+                        .score_pairs("healthcheck", &["healthcheck"])
+                        .await
+                    {
+                        Ok(Some(scores))
+                            if scores.len() == 1
+                                && scores[0].is_finite()
+                                && (0.0..=1.0).contains(&scores[0]) => {}
+                        Ok(_) => {
+                            failures.push("reranker returned invalid healthcheck score".to_owned());
+                        }
+                        Err(err) => failures.push(format!("reranker healthcheck failed: {err}")),
+                    }
+                }
+                ProviderStatus::Unavailable { reason } => {
+                    failures.push(format!("reranker unavailable: {reason}"));
+                }
+                ProviderStatus::PendingDownload
+                | ProviderStatus::Loading
+                | ProviderStatus::Disabled => {}
+            }
+        }
+
+        let ok = failures.is_empty();
+        let message = if ok {
+            format!(
+                "sqlite v{} healthy ({} active memories; embedder={} [{}], reranker={} [{}])",
                 health.schema_version,
                 health.active_memories,
                 emb_status.label(),
+                emb_model,
                 rerank_status.label(),
-            ),
+                rerank_model,
+            )
+        } else {
+            format!(
+                "sqlite v{} healthy, provider check failed: {}",
+                health.schema_version,
+                failures.join("; "),
+            )
+        };
+
+        let report = MemoryConfigTestReport {
+            ok,
+            message,
             config_revision: self.config_revision(),
             backend: health.backend,
             schema_version: health.schema_version,
             active_memories: health.active_memories,
+            embedder_model: emb_model,
             embedder_status: emb_status,
+            reranker_model: rerank_model,
             reranker_status: rerank_status,
         };
         encode_json(&report)
@@ -836,8 +907,8 @@ impl MemoryManager {
 impl ExtensionHandler for MemoryManager {
     async fn on_config_changed(&self, snapshot: Arc<ExtensionConfigSnapshot>) {
         let resolved = MemoryRuntimeConfig::resolve(&snapshot, &self.fallback_config);
-        self.embedder.set_mode(resolved.embedder);
-        self.reranker.set_mode(resolved.reranker);
+        self.embedder.apply_config(&resolved);
+        self.reranker.apply_config(&resolved);
         {
             let mut guard = self
                 .live_config

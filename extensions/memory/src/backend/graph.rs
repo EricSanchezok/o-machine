@@ -100,6 +100,15 @@ impl GraphCache {
         );
     }
 
+    /// Removes all cached edges matching `edge_kind` (used when clearing stale `Semantic` bridges
+    /// across an embedding model upgrade).
+    pub fn remove_edges_of_kind(&mut self, edge_kind: EdgeKind) {
+        for neighbors in self.adj.values_mut() {
+            neighbors.retain(|e| e.edge_kind != edge_kind);
+        }
+        self.adj.retain(|_, neighbors| !neighbors.is_empty());
+    }
+
     /// Evicts a forgotten or superseded memory from active traversal and entity indices.
     pub fn evict_memory(&mut self, memory_id: &str) {
         self.active_bank.remove(memory_id);

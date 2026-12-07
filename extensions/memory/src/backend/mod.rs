@@ -190,6 +190,43 @@ pub struct GraphHit {
     pub entity_matched: bool,
 }
 
+/// Active memory record currently missing a dense embedding vector (returned by
+/// [`MemoryBackend::list_unembedded_memories`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnembeddedMemory {
+    /// Target memory ID.
+    pub id: String,
+    /// Owning hierarchical bank path.
+    pub bank: String,
+    /// Self-contained narrative content to embed.
+    pub content: String,
+    /// Original ingestion timestamp in Unix epoch ms.
+    pub ingested_at_ms: i64,
+}
+
+/// One computed dense embedding scheduled for batch persistence via
+/// [`MemoryBackend::store_memory_embeddings`].
+#[derive(Debug, Clone)]
+pub struct EmbeddingBackfillItem {
+    /// Target memory ID.
+    pub memory_id: String,
+    /// Owning hierarchical bank path (used for same-bank `semantic` edge weaving).
+    pub bank: String,
+    /// Computed dense embedding vector (normalized before persistence).
+    pub embedding: Vec<f32>,
+    /// Timestamp recorded on newly woven `EdgeKind::Semantic` edges.
+    pub now_ms: i64,
+}
+
+/// Summary returned by [`MemoryBackend::store_memory_embeddings`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EmbeddingBackfillReport {
+    /// Number of active memories whose embedding BLOB and `VectorCache` entry were updated.
+    pub embeddings_stored: usize,
+    /// Number of new same-bank `EdgeKind::Semantic` edges woven during this batch.
+    pub semantic_edges_created: usize,
+}
+
 /// Async storage and indexing abstraction isolating `extensions/memory` from concrete persistence
 /// backends (built-in [`SqliteBackend`] by default; optional external sidecars pluggable later).
 #[async_trait]
@@ -264,4 +301,30 @@ pub trait MemoryBackend: Send + Sync {
 
     /// Loads one L2 episode by ID (used by `memory__drill_down`).
     async fn get_episode(&self, episode_id: &str) -> Result<Option<EpisodeRecord>>;
+
+    /// Reads one key-value metadata entry from `memory_meta`.
+    async fn get_meta(&self, key: &str) -> Result<Option<String>>;
+
+    /// Upserts one key-value metadata entry into `memory_meta`.
+    async fn set_meta(&self, key: &str, value: &str) -> Result<()>;
+
+    /// Ensures `memory_meta(embedding_model, embedding_dim)` matches `(model_id, dim)`.
+    ///
+    /// When an incompatible vector space is detected, clears all stored `memories.embedding` BLOBs,
+    /// drops stale `EdgeKind::Semantic` edges, clears `VectorCache`, and returns the count of
+    /// invalidated memory rows now queued for background re-embedding.
+    async fn reconcile_embedding_space(&self, model_id: &str, dim: usize) -> Result<u64>;
+
+    /// Lists up to `limit` active memories (`valid_to_ms IS NULL`) currently missing embeddings,
+    /// ordered most-recent first for responsive background backfill.
+    async fn list_unembedded_memories(&self, limit: usize) -> Result<Vec<UnembeddedMemory>>;
+
+    /// Persists a batch of normalized embeddings transactionally for still-active memories,
+    /// updates `VectorCache`, and weaves Top-3 same-bank `EdgeKind::Semantic` edges into SQLite
+    /// and `GraphCache`.
+    async fn store_memory_embeddings(
+        &self,
+        items: Vec<EmbeddingBackfillItem>,
+        calibration: EmbeddingCalibration,
+    ) -> Result<EmbeddingBackfillReport>;
 }

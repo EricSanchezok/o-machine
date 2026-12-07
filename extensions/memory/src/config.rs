@@ -16,20 +16,36 @@ use serde::{Deserialize, Serialize};
 use crate::contract::{
     CONFIG_KEY_CLUSTER_MIN_ITEMS, CONFIG_KEY_DREAM_IDLE_MINS, CONFIG_KEY_EMBEDDER,
     CONFIG_KEY_HF_ENDPOINT, CONFIG_KEY_MAX_INJECT_BYTES, CONFIG_KEY_MODE, CONFIG_KEY_MODEL,
-    CONFIG_KEY_RECENCY_ALPHA, CONFIG_KEY_RERANKER, CONFIG_KEY_WARM_DEBOUNCE_SECS,
-    DEFAULT_CLUSTER_MIN_ITEMS, DEFAULT_DREAM_IDLE_MINS, DEFAULT_MAX_INJECT_BYTES,
-    DEFAULT_RECENCY_ALPHA, DEFAULT_WARM_DEBOUNCE_SECS, EmbedderMode, MAX_MAX_INJECT_BYTES,
-    MIN_MAX_INJECT_BYTES, MemoryError, MemoryMode, RerankerMode, Result,
+    CONFIG_KEY_RECENCY_ALPHA, CONFIG_KEY_RERANKER, CONFIG_KEY_WARM_DEBOUNCE_SECS, EmbedderMode,
+    MemoryError, MemoryMode, RerankerMode, Result,
 };
 
+/// Default `Zone 3A` UTF-8 injection byte budget (`4_096` bytes).
+pub const DEFAULT_MAX_INJECT_BYTES: usize = 4_096;
+/// Minimum permitted `Zone 3A` injection byte budget (`512` bytes).
+pub const MIN_MAX_INJECT_BYTES: usize = 512;
+/// Maximum permitted `Zone 3A` injection byte budget (`16_384` bytes).
+pub const MAX_MAX_INJECT_BYTES: usize = 16_384;
+/// Default gentle recency tie-break weight (`0.1`).
+pub const DEFAULT_RECENCY_ALPHA: f64 = 0.1;
+/// Minimum permitted gentle recency tie-break weight (`0.0`).
+pub const MIN_RECENCY_ALPHA: f64 = 0.0;
+/// Maximum permitted gentle recency tie-break weight (`1.0`).
+pub const MAX_RECENCY_ALPHA: f64 = 1.0;
+/// Default Warm Observer quiet debounce window (`20` seconds).
+pub const DEFAULT_WARM_DEBOUNCE_SECS: u64 = 20;
 /// Minimum permitted Warm Observer debounce window in seconds (`5`).
 pub const MIN_WARM_DEBOUNCE_SECS: u64 = 5;
 /// Maximum permitted Warm Observer debounce window in seconds (`3_600`).
 pub const MAX_WARM_DEBOUNCE_SECS: u64 = 3_600;
+/// Default Dreamer idle threshold (`20` minutes).
+pub const DEFAULT_DREAM_IDLE_MINS: u64 = 20;
 /// Minimum permitted Dreamer idle interval in minutes (`5`).
 pub const MIN_DREAM_IDLE_MINS: u64 = 5;
 /// Maximum permitted Dreamer idle interval in minutes (`1_440`).
 pub const MAX_DREAM_IDLE_MINS: u64 = 1_440;
+/// Default minimum active cluster size for observation synthesis (`5`).
+pub const DEFAULT_CLUSTER_MIN_ITEMS: usize = 5;
 /// Minimum permitted observation clustering threshold (`2`).
 pub const MIN_CLUSTER_MIN_ITEMS: usize = 2;
 /// Maximum permitted observation clustering threshold (`50`).
@@ -89,9 +105,11 @@ impl MemoryRuntimeConfig {
                 self.max_inject_bytes
             )));
         }
-        if !self.recency_alpha.is_finite() || !(0.0..=1.0).contains(&self.recency_alpha) {
+        if !self.recency_alpha.is_finite()
+            || !(MIN_RECENCY_ALPHA..=MAX_RECENCY_ALPHA).contains(&self.recency_alpha)
+        {
             return Err(MemoryError::InvalidArgument(format!(
-                "{CONFIG_KEY_RECENCY_ALPHA} {} out of bounds (0.0..=1.0)",
+                "{CONFIG_KEY_RECENCY_ALPHA} {} out of bounds ({MIN_RECENCY_ALPHA}..={MAX_RECENCY_ALPHA})",
                 self.recency_alpha
             )));
         }
@@ -169,7 +187,9 @@ impl MemoryRuntimeConfig {
         let recency_alpha = snapshot
             .f64(CONFIG_KEY_RECENCY_ALPHA)
             .filter(|v| v.is_finite())
-            .map_or(defaults.recency_alpha, |v| v.clamp(0.0, 1.0));
+            .map_or(defaults.recency_alpha, |v| {
+                v.clamp(MIN_RECENCY_ALPHA, MAX_RECENCY_ALPHA)
+            });
         let warm_debounce_secs = snapshot
             .i64(CONFIG_KEY_WARM_DEBOUNCE_SECS)
             .and_then(|v| u64::try_from(v).ok())
