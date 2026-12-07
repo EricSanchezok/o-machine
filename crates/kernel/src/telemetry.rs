@@ -156,11 +156,18 @@ impl RuntimeMetrics {
 
     #[inline]
     pub(crate) fn dec_active_signal_sessions(&self) {
-        let _ =
-            self.active_signal_sessions
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                    Some(cur.saturating_sub(1))
-                });
+        let mut cur = self.active_signal_sessions.load(Ordering::Relaxed);
+        while cur > 0 {
+            match self.active_signal_sessions.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(next) => cur = next,
+            }
+        }
     }
 
     #[inline]
