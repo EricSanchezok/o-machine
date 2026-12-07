@@ -87,11 +87,13 @@ pub use embed::{
 pub use handler::{MemoryManager, MemoryManagerInit};
 #[cfg(feature = "host")]
 pub use model::{
-    CachedModelPaths, E5_SMALL_DIM, E5_SMALL_INT8_BUNDLE, E5_SMALL_MODEL_ID,
-    HF_CHINA_MIRROR_ENDPOINT, HF_GLOBAL_ENDPOINT, LocalOnnxEmbedder, LocalOnnxReranker,
-    MMARCO_MINILM_INT8_BUNDLE, MMARCO_MINILM_MODEL_ID, ModelArtifactSpec, ModelBundleSpec,
+    BackfillRunSummary, CachedModelPaths, DEFAULT_BACKFILL_BATCH_SIZE, DEFAULT_BACKFILL_YIELD,
+    E5_SMALL_DIM, E5_SMALL_INT8_BUNDLE, E5_SMALL_MODEL_ID, HF_CHINA_MIRROR_ENDPOINT,
+    HF_GLOBAL_ENDPOINT, LocalOnnxEmbedder, LocalOnnxReranker, MMARCO_MINILM_INT8_BUNDLE,
+    MMARCO_MINILM_MODEL_ID, ModelArtifactSpec, ModelBundleSpec, ModelRuntimeCoordinator,
     build_artifact_url, ensure_model_bundle, extract_reranker_logits, mean_pool_and_normalize,
-    normalize_hf_endpoint, resolve_hf_endpoint, select_hf_endpoint, sigmoid_score,
+    normalize_hf_endpoint, resolve_hf_endpoint, run_embedding_backfill, select_hf_endpoint,
+    sigmoid_score,
 };
 #[cfg(feature = "host")]
 pub use recall::{

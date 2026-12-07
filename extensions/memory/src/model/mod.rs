@@ -5,9 +5,14 @@
 //! Local CPU ONNX Runtime inference providers, pinned multilingual INT8 model registries, and
 //! zero-config Hugging Face mirror probing + atomic SHA-256 weight downloading.
 
+pub mod backfill;
 pub mod hub;
 pub mod onnx;
 
+pub use backfill::{
+    BackfillRunSummary, DEFAULT_BACKFILL_BATCH_SIZE, DEFAULT_BACKFILL_YIELD,
+    ModelRuntimeCoordinator, run_embedding_backfill,
+};
 pub use hub::{
     CachedModelPaths, HF_CHINA_MIRROR_ENDPOINT, HF_GLOBAL_ENDPOINT, HF_PROBE_DEGRADED_THRESHOLD_MS,
     HF_PROBE_FAST_THRESHOLD_MS, HF_PROBE_TIMEOUT_MS, build_artifact_url, ensure_model_bundle,

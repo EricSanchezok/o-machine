@@ -30,12 +30,15 @@ use kernel::store::{BlobStore, BotStatus, Timeline};
 use kernel::telemetry::Usage;
 use kernel::{Kernel, KernelConfig, SystemClock};
 use om_ext_memory::{
-    BankAclGrantInput, BankPermission, Embedder, EmbedderMode, FallbackReranker,
-    GatewayBotMetaProvider, MEMORY_CAPABILITY_GROUP, MemoryAclGetRequest, MemoryAclSetRequest,
-    MemoryControlClient as _, MemoryForgetRequest, MemoryInspectRequest, MemoryKind,
-    MemoryListRequest, MemoryManager, MemoryManagerInit, MemoryRememberRequest,
-    MemoryRuntimeConfig, MemorySearchRequest, ProviderStatus, RerankerMode, Result as MemoryResult,
-    SqliteBackend, TOOL_DRILL_DOWN, TOOL_FORGET, TOOL_RECALL, TOOL_REMEMBER,
+    BankAclGrantInput, BankPermission, CandidateQueryOpts, E5_SMALL_INT8_BUNDLE, Embedder,
+    EmbedderMode, EmbeddingCalibration, FallbackReranker, GatewayBotMetaProvider,
+    LocalOnnxEmbedder, LocalOnnxReranker, MEMORY_CAPABILITY_GROUP, MMARCO_MINILM_INT8_BUNDLE,
+    MemoryAclGetRequest, MemoryAclSetRequest, MemoryBackend as _, MemoryControlClient as _,
+    MemoryForgetRequest, MemoryInspectRequest, MemoryKind, MemoryListRequest, MemoryManager,
+    MemoryManagerInit, MemoryOrigin, MemoryRememberRequest, MemoryRuntimeConfig,
+    MemorySearchRequest, ProviderStatus, RecallEngine, RecallQuery, Reranker as _, RerankerMode,
+    Result as MemoryResult, SqliteBackend, TOOL_DRILL_DOWN, TOOL_FORGET, TOOL_RECALL,
+    TOOL_REMEMBER, WriteMemoryInput, dot_product, ensure_model_bundle, resolve_hf_endpoint,
 };
 use proto::capability::{CapabilityCall, encode_remote_capability_name};
 use proto::control::TimelineSubmitRequest;
@@ -52,6 +55,7 @@ type TestResult = Result<(), Box<dyn Error>>;
 /// Deterministic counting embedder proving per-turn memoization across sibling `BeforeInfer` hooks.
 struct CountingTestEmbedder {
     mode: RwLock<EmbedderMode>,
+    status_override: RwLock<Option<ProviderStatus>>,
     query_calls: AtomicUsize,
 }
 
@@ -59,8 +63,16 @@ impl CountingTestEmbedder {
     fn new() -> Self {
         Self {
             mode: RwLock::new(EmbedderMode::LocalOnnx),
+            status_override: RwLock::new(None),
             query_calls: AtomicUsize::new(0),
         }
+    }
+
+    fn set_status_override(&self, override_status: Option<ProviderStatus>) {
+        *self
+            .status_override
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = override_status;
     }
 
     fn query_calls(&self) -> usize {
@@ -92,6 +104,13 @@ impl Embedder for CountingTestEmbedder {
     }
 
     fn status(&self) -> ProviderStatus {
+        if let Some(ref forced) = *self
+            .status_override
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            return forced.clone();
+        }
         match *self
             .mode
             .read()
@@ -107,15 +126,13 @@ impl Embedder for CountingTestEmbedder {
             .mode
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = config.embedder;
+        if config.embedder == EmbedderMode::Disabled {
+            self.set_status_override(None);
+        }
     }
 
     async fn embed_query(&self, text: &str) -> MemoryResult<Option<Vec<f32>>> {
-        if *self
-            .mode
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            == EmbedderMode::Disabled
-        {
+        if self.status() != ProviderStatus::Ready {
             return Ok(None);
         }
         self.query_calls.fetch_add(1, Ordering::SeqCst);
@@ -123,12 +140,7 @@ impl Embedder for CountingTestEmbedder {
     }
 
     async fn embed_passages(&self, texts: &[String]) -> MemoryResult<Vec<Option<Vec<f32>>>> {
-        if *self
-            .mode
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            == EmbedderMode::Disabled
-        {
+        if self.status() != ProviderStatus::Ready {
             return Ok(vec![None; texts.len()]);
         }
         Ok(texts.iter().map(|t| Some(Self::vec_for(t))).collect())
@@ -318,6 +330,7 @@ impl MemoryE2eHarness {
             backend,
             embedder: Arc::clone(&embedder) as Arc<dyn Embedder>,
             reranker,
+            coordinator: None,
             bot_meta_provider,
             fallback_config: MemoryRuntimeConfig {
                 reranker: RerankerMode::Disabled,
@@ -334,24 +347,7 @@ impl MemoryE2eHarness {
         let ext_task = tokio::spawn(async move {
             ext_client.run(mgr_bg, shutdown_bg).await;
         });
-
-        for _ in 0..400 {
-            if kernel
-                .gateway()
-                .extension_session_epoch(&ext_source)
-                .is_some()
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        assert!(
-            kernel
-                .gateway()
-                .extension_session_epoch(&ext_source)
-                .is_some(),
-            "memory extension failed to register on WS /v1/extension"
-        );
+        wait_for_extension_registration(&kernel, &ext_source).await?;
 
         Ok(Self {
             kernel,
@@ -922,4 +918,304 @@ async fn verify_hot_config_reload(h: &MemoryE2eHarness) -> TestResult {
     assert!(probe_hot.ok);
     assert_eq!(probe_hot.config_revision, 2);
     Ok(())
+}
+
+#[tokio::test]
+async fn extension_plane_e2e_test_config_diagnostics_and_pending_to_ready_cache_transition()
+-> TestResult {
+    let dir = tempdir()?;
+    let h = MemoryE2eHarness::start(dir.path()).await?;
+
+    // Seed an espresso memory with a dense vector while embedder is Ready.
+    let seeded = h
+        .admin
+        .memory_remember(&MemoryRememberRequest {
+            content: "Morning ritual strictly prefers double shot espresso".to_owned(),
+            bank: Some("self/prefs".to_owned()),
+            kind: MemoryKind::World,
+            tags: Vec::new(),
+            entities: Vec::new(),
+            valid_from_ms: None,
+            stream_key: None,
+            start_event_id: None,
+            end_event_id: None,
+        })
+        .await?;
+    assert!(seeded.memory.has_embedding);
+
+    // 1. Simulate PendingDownload: test_config stays healthy (non-blocking startup),
+    //    and paraphrase search abstains WITHOUT poisoning TurnEmbedCache with None.
+    h.embedder
+        .set_status_override(Some(ProviderStatus::PendingDownload));
+    let pending_probe = h.admin.memory_test_config().await?;
+    assert!(pending_probe.ok);
+    assert_eq!(
+        pending_probe.embedder_status,
+        ProviderStatus::PendingDownload
+    );
+
+    let before_ready = h
+        .admin
+        .memory_search(&MemorySearchRequest {
+            query: "我早上喝什么咖啡".to_owned(),
+            bank: None,
+            kind: None,
+            tags: Vec::new(),
+            since_ms: None,
+            until_ms: None,
+            include_historical: false,
+            limit: Some(5),
+            explain: false,
+            as_bot: None,
+        })
+        .await?;
+    assert!(before_ready.abstained);
+
+    // 2. Immediately flip to Ready (well within 5s cache TTL) -> search hits vector cleanly!
+    h.embedder.set_status_override(None);
+    let after_ready = h
+        .admin
+        .memory_search(&MemorySearchRequest {
+            query: "我早上喝什么咖啡".to_owned(),
+            bank: None,
+            kind: None,
+            tags: Vec::new(),
+            since_ms: None,
+            until_ms: None,
+            include_historical: false,
+            limit: Some(5),
+            explain: true,
+            as_bot: None,
+        })
+        .await?;
+    assert!(!after_ready.abstained);
+    assert_eq!(after_ready.hits.len(), 1);
+
+    // 3. Simulate Unavailable (e.g. broken mirror / SHA-256 failure) -> test_config surfaces ok=false!
+    h.embedder
+        .set_status_override(Some(ProviderStatus::Unavailable {
+            reason: "SHA-256 checksum mismatch".to_owned(),
+        }));
+    let failing_probe = h.admin.memory_test_config().await?;
+    assert!(!failing_probe.ok);
+    assert!(failing_probe.message.contains("SHA-256 checksum mismatch"));
+
+    // 4. Hot-reloading embedder = disabled recovers test_config to ok = true cleanly.
+    h.manager
+        .on_config_changed(Arc::new(ExtensionConfigSnapshot {
+            extension_id: "memory".to_owned(),
+            schema_version: 1,
+            revision: 3,
+            values: BTreeMap::from([("embedder".to_owned(), json!("disabled"))]),
+            secrets: BTreeMap::new(),
+        }))
+        .await;
+    let recovered_probe = h.admin.memory_test_config().await?;
+    assert!(recovered_probe.ok);
+    assert_eq!(recovered_probe.embedder_status, ProviderStatus::Disabled);
+
+    h.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "downloads ~258 MiB INT8 ONNX weights from Hugging Face to verify real local CPU inference"]
+async fn real_onnx_multilingual_e5_and_mmarco_smoke() -> TestResult {
+    let models_dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("onnx-smoke-cache");
+    let cancel = CancelToken::new();
+
+    let probe_start = std::time::Instant::now();
+    let hf_endpoint = resolve_hf_endpoint(None).await;
+    eprintln!(
+        "[onnx-smoke] resolved HF endpoint: {hf_endpoint} ({} ms)",
+        probe_start.elapsed().as_millis()
+    );
+
+    let e5_paths =
+        ensure_model_bundle(&models_dir, &E5_SMALL_INT8_BUNDLE, &hf_endpoint, &cancel).await?;
+    let mmarco_paths = ensure_model_bundle(
+        &models_dir,
+        &MMARCO_MINILM_INT8_BUNDLE,
+        &hf_endpoint,
+        &cancel,
+    )
+    .await?;
+
+    let embedder = Arc::new(LocalOnnxEmbedder::new(EmbedderMode::LocalOnnx));
+    embedder.load_from_paths(e5_paths).await?;
+    assert_eq!(embedder.status(), ProviderStatus::Ready);
+
+    let reranker = Arc::new(LocalOnnxReranker::new(RerankerMode::LocalOnnx));
+    reranker.load_from_paths(mmarco_paths).await?;
+    assert_eq!(reranker.status(), ProviderStatus::Ready);
+
+    let passage = "Morning ritual: double-shot espresso";
+    let paraphrase_q = "我早上习惯喝双份浓缩咖啡";
+    let unrelated_q = "明天上海会下雨吗";
+
+    let t_pass = std::time::Instant::now();
+    let passage_vecs = embedder
+        .embed_passages(&[
+            passage.to_owned(),
+            "The Rust workspace uses SQLite WAL with bundled FTS5 for local storage".to_owned(),
+        ])
+        .await?;
+    let passage_ms = t_pass.elapsed().as_millis();
+    let p_vec = passage_vecs[0]
+        .as_ref()
+        .ok_or("missing real E5 passage embedding")?;
+    assert_eq!(p_vec.len(), 384);
+
+    let t_q = std::time::Instant::now();
+    let q_para = embedder
+        .embed_query(paraphrase_q)
+        .await?
+        .ok_or("missing paraphrase embedding")?;
+    let q_ms = t_q.elapsed().as_millis();
+    let q_unrel = embedder
+        .embed_query(unrelated_q)
+        .await?
+        .ok_or("missing unrelated embedding")?;
+
+    let sim_para = dot_product(&q_para, p_vec);
+    let sim_unrel = dot_product(&q_unrel, p_vec);
+
+    let t_rerank = std::time::Instant::now();
+    let para_scores = reranker
+        .score_pairs(paraphrase_q, &[passage])
+        .await?
+        .ok_or("missing rerank scores for paraphrase")?;
+    let unrel_scores = reranker
+        .score_pairs(unrelated_q, &[passage])
+        .await?
+        .ok_or("missing rerank scores for unrelated")?;
+    let rerank_ms = t_rerank.elapsed().as_millis();
+
+    eprintln!(
+        "[onnx-smoke] E5 cosine: paraphrase={sim_para:.4}, unrelated={sim_unrel:.4} | \
+         mmarco prob: paraphrase={:.4}, unrelated={:.4} | \
+         latency: embed_query={q_ms}ms, embed_2_passages={passage_ms}ms, rerank_2_calls={rerank_ms}ms",
+        para_scores[0], unrel_scores[0]
+    );
+
+    assert!(
+        sim_para >= 0.82,
+        "expected cross-lingual E5 cosine >= 0.82, got {sim_para:.4}"
+    );
+    assert!(
+        sim_unrel < 0.78,
+        "expected unrelated E5 cosine < 0.78, got {sim_unrel:.4}"
+    );
+    assert!(
+        para_scores[0] >= 0.55,
+        "expected cross-lingual mmarco prob >= 0.55, got {:.4}",
+        para_scores[0]
+    );
+    assert!(
+        unrel_scores[0] < 0.15,
+        "expected unrelated mmarco prob < 0.15, got {:.4}",
+        unrel_scores[0]
+    );
+
+    verify_real_onnx_recall_engine(
+        embedder,
+        reranker,
+        passage,
+        p_vec,
+        paraphrase_q,
+        unrelated_q,
+    )
+    .await
+}
+
+async fn verify_real_onnx_recall_engine(
+    embedder: Arc<LocalOnnxEmbedder>,
+    reranker: Arc<LocalOnnxReranker>,
+    passage: &str,
+    p_vec: &[f32],
+    paraphrase_q: &str,
+    unrelated_q: &str,
+) -> TestResult {
+    let db_dir = tempdir()?;
+    let backend = Arc::new(SqliteBackend::open(db_dir.path().join("real_onnx.db")).await?);
+    let now_ms = 1_733_529_600_000_i64;
+    backend
+        .remember(WriteMemoryInput {
+            bank: "self/prefs".to_owned(),
+            kind: MemoryKind::World,
+            content: passage.to_owned(),
+            tags: vec!["preference".to_owned()],
+            entities: vec!["Espresso".to_owned()],
+            origin: MemoryOrigin::Explicit,
+            source_actor: "foreground".to_owned(),
+            confidence: 1.0,
+            valid_from_ms: Some(now_ms),
+            ingested_at_ms: now_ms,
+            episode_id: None,
+            stream_key: None,
+            start_event_id: None,
+            end_event_id: None,
+            embedding: Some(p_vec.to_vec()),
+            calibration: EmbeddingCalibration::default(),
+        })
+        .await?;
+
+    let engine = RecallEngine::new(backend, embedder, reranker);
+    let base_opts = CandidateQueryOpts {
+        allowed_bank_patterns: vec!["self/*".to_owned()],
+        requested_bank_pattern: None,
+        kind: None,
+        tags: Vec::new(),
+        since_ms: None,
+        until_ms: None,
+        include_historical: false,
+        limit: 5,
+    };
+
+    let hit_resp = engine
+        .search(&RecallQuery {
+            query: paraphrase_q.to_owned(),
+            actor_key: Some("foreground".to_owned()),
+            opts: base_opts.clone(),
+            now_ms,
+            recency_alpha: 0.1,
+            allow_fast_skip: false,
+            use_coreference: false,
+            explain: true,
+            limit: 5,
+        })
+        .await?;
+    assert!(!hit_resp.abstained);
+    assert_eq!(hit_resp.hits.len(), 1);
+
+    let miss_resp = engine
+        .search(&RecallQuery {
+            query: unrelated_q.to_owned(),
+            actor_key: Some("foreground".to_owned()),
+            opts: base_opts,
+            now_ms,
+            recency_alpha: 0.1,
+            allow_fast_skip: false,
+            use_coreference: false,
+            explain: true,
+            limit: 5,
+        })
+        .await?;
+    assert!(miss_resp.abstained);
+    assert!(miss_resp.hits.is_empty());
+    Ok(())
+}
+
+async fn wait_for_extension_registration(kernel: &Kernel, ext_source: &SourceId) -> TestResult {
+    for _ in 0..400 {
+        if kernel
+            .gateway()
+            .extension_session_epoch(ext_source)
+            .is_some()
+        {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    Err("memory extension failed to register on WS /v1/extension".into())
 }

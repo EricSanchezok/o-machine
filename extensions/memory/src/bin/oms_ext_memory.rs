@@ -115,6 +115,7 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     let launch = resolve_launch(&args)?;
     let fallback_config = load_fallback_config()?;
     let db_path = launch.data_dir.join("memory.db");
+    let models_dir = launch.data_dir.join("models");
     let backend = Arc::new(SqliteBackend::open(&db_path).await?);
 
     let registration = MemoryManager::registration(launch.source.clone());
@@ -123,8 +124,9 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         registration,
         ExtensionClientConfig::default(),
     );
-    let manager = Arc::new(MemoryManager::with_defaults(
+    let manager = Arc::new(MemoryManager::with_local_onnx(
         db_path.clone(),
+        models_dir.clone(),
         Arc::clone(&backend) as Arc<dyn om_ext_memory::MemoryBackend>,
         launch.omachine,
         fallback_config,
@@ -134,6 +136,7 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         source_id = %launch.source.id,
         supervised = launch.supervised,
         db_path = %db_path.display(),
+        models_dir = %models_dir.display(),
         "oms-ext-memory initialized"
     );
 

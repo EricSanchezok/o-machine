@@ -260,11 +260,15 @@ async fn download_and_verify_artifact(
     artifact: &ModelArtifactSpec,
     cancel: &CancelToken,
 ) -> Result<()> {
-    let client = reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(DOWNLOAD_CONNECT_TIMEOUT_SECS))
         .read_timeout(Duration::from_secs(DOWNLOAD_READ_TIMEOUT_SECS))
         .redirect(reqwest::redirect::Policy::limited(10))
-        .user_agent(concat!("oms-ext-memory/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("oms-ext-memory/", env!("CARGO_PKG_VERSION")));
+    if is_loopback_url(url) {
+        builder = builder.no_proxy();
+    }
+    let client = builder
         .build()
         .map_err(|err| MemoryError::Embedder(format!("build download HTTP client: {err}")))?;
 
@@ -373,6 +377,23 @@ async fn probe_single_endpoint(client: &reqwest::Client, base_url: &str) -> Opti
     let resp = client.head(base_url).send().await.ok()?;
     let status = resp.status();
     (status.is_success() || status.is_redirection()).then(|| started.elapsed())
+}
+
+fn is_loopback_url(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 fn partial_download_path(dest_path: &Path) -> PathBuf {

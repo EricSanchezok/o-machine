@@ -47,7 +47,8 @@ use crate::contract::{
     Result, SIGNAL_FORGOTTEN, SIGNAL_UPDATED, TOOL_DRILL_DOWN, TOOL_FORGET, TOOL_RECALL,
     TOOL_REMEMBER,
 };
-use crate::embed::{Embedder, FallbackEmbedder, FallbackReranker, Reranker};
+use crate::embed::{Embedder, Reranker};
+use crate::model::{LocalOnnxEmbedder, LocalOnnxReranker, ModelRuntimeCoordinator};
 use crate::recall::{RecallEngine, RecallQuery, pack_recalled_memory_xml};
 
 const BEFORE_INFER_HOOK_TIMEOUT_MS: u64 = 2_000;
@@ -60,10 +61,12 @@ pub struct MemoryManagerInit {
     pub db_path: PathBuf,
     /// Persistence and search backend (`SqliteBackend` by default).
     pub backend: Arc<dyn MemoryBackend>,
-    /// Dense embedding provider (`FallbackEmbedder` in Phase 1A, `LocalOnnxEmbedder` in Phase 1B).
+    /// Dense embedding provider (`LocalOnnxEmbedder` in production, deterministic mocks in tests).
     pub embedder: Arc<dyn Embedder>,
-    /// Cross-encoder reranker (`FallbackReranker` in Phase 1A, `LocalOnnxReranker` in Phase 1B).
+    /// Cross-encoder reranker (`LocalOnnxReranker` in production, deterministic mocks in tests).
     pub reranker: Arc<dyn Reranker>,
+    /// Optional non-blocking ONNX download & async backfill coordinator (`Some` in production).
+    pub coordinator: Option<Arc<ModelRuntimeCoordinator>>,
     /// Metadata source fetching immutable `BotRecord.owner` on first sighting.
     pub bot_meta_provider: Arc<dyn BotMetaProvider>,
     /// Standalone fallback configuration used only when host declarative config is unavailable.
@@ -76,6 +79,7 @@ pub struct MemoryManager {
     backend: Arc<dyn MemoryBackend>,
     embedder: Arc<dyn Embedder>,
     reranker: Arc<dyn Reranker>,
+    coordinator: Option<Arc<ModelRuntimeCoordinator>>,
     acl: Arc<BankAclResolver>,
     recall: Arc<RecallEngine>,
     fallback_config: MemoryRuntimeConfig,
@@ -115,6 +119,7 @@ impl MemoryManager {
             backend: init.backend,
             embedder: init.embedder,
             reranker: init.reranker,
+            coordinator: init.coordinator,
             acl,
             recall,
             fallback_config: init.fallback_config,
@@ -123,23 +128,32 @@ impl MemoryManager {
         }
     }
 
-    /// Convenience constructor wiring production defaults ([`GatewayBotMetaProvider`],
-    /// [`FallbackEmbedder`], and [`FallbackReranker`]).
+    /// Production constructor wiring [`LocalOnnxEmbedder`], [`LocalOnnxReranker`],
+    /// non-blocking [`ModelRuntimeCoordinator`], and [`GatewayBotMetaProvider`].
     #[must_use]
-    pub fn with_defaults(
+    pub fn with_local_onnx(
         db_path: PathBuf,
+        models_dir: PathBuf,
         backend: Arc<dyn MemoryBackend>,
         omachine: sdk::OMachineClient,
         fallback_config: MemoryRuntimeConfig,
     ) -> Self {
-        let embedder = Arc::new(FallbackEmbedder::new(fallback_config.embedder));
-        let reranker = Arc::new(FallbackReranker::new(fallback_config.reranker));
+        let embedder = Arc::new(LocalOnnxEmbedder::new(fallback_config.embedder));
+        let reranker = Arc::new(LocalOnnxReranker::new(fallback_config.reranker));
+        let coordinator = Arc::new(ModelRuntimeCoordinator::spawn(
+            models_dir,
+            Arc::clone(&backend),
+            Arc::clone(&embedder),
+            Arc::clone(&reranker),
+            fallback_config.clone(),
+        ));
         let bot_meta_provider = Arc::new(GatewayBotMetaProvider::new(omachine));
         Self::new(MemoryManagerInit {
             db_path,
             backend,
             embedder,
             reranker,
+            coordinator: Some(coordinator),
             bot_meta_provider,
             fallback_config,
         })
@@ -162,8 +176,11 @@ impl MemoryManager {
     }
 
     /// Gracefully stops any background runtime workers before closing [`SqliteBackend`].
-    #[allow(clippy::unused_async)]
-    pub async fn shutdown(&self) {}
+    pub async fn shutdown(&self) {
+        if let Some(ref coordinator) = self.coordinator {
+            coordinator.shutdown().await;
+        }
+    }
 
     /// Builds the complete [`ExtensionRegistration`] handshake for `WS /v1/extension`.
     #[must_use]
@@ -620,6 +637,12 @@ impl MemoryManager {
             })
             .await?;
 
+        if !outcome.memory.has_embedding
+            && let Some(ref coordinator) = self.coordinator
+        {
+            coordinator.notify_backfill();
+        }
+
         if let Some(call_ctx) = ctx {
             let signal_payload = json!({
                 "memory_id": outcome.memory.id,
@@ -739,7 +762,11 @@ impl MemoryManager {
             embedder_status: self.embedder.status(),
             reranker_model: self.reranker.model_id().to_owned(),
             reranker_status: self.reranker.status(),
-            hf_endpoint_resolved: cfg.hf_endpoint.clone(),
+            hf_endpoint_resolved: self
+                .coordinator
+                .as_ref()
+                .and_then(|c| c.resolved_hf_endpoint())
+                .or_else(|| cfg.hf_endpoint.clone()),
             config_revision: self.config_revision(),
             config: cfg,
         };
@@ -909,6 +936,9 @@ impl ExtensionHandler for MemoryManager {
         let resolved = MemoryRuntimeConfig::resolve(&snapshot, &self.fallback_config);
         self.embedder.apply_config(&resolved);
         self.reranker.apply_config(&resolved);
+        if let Some(ref coordinator) = self.coordinator {
+            coordinator.notify_config_changed(resolved.clone());
+        }
         {
             let mut guard = self
                 .live_config

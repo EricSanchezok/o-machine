@@ -5,6 +5,7 @@
 //! Modular unit test harness for `om-ext-memory`.
 
 mod acl_resolver;
+mod backfill;
 mod bank_and_config;
 mod model_hub;
 mod recall_engine;
