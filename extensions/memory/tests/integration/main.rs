@@ -14,6 +14,7 @@
 //! 3. Live hot configuration reload via `ExtensionHandler::on_config_changed` and full typed
 //!    `MemoryControlClient` roundtrips.
 
+mod cold_path;
 mod warm_path;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -32,16 +33,17 @@ use kernel::store::{BlobStore, BotStatus, Timeline};
 use kernel::telemetry::Usage;
 use kernel::{Kernel, KernelConfig, KernelError, OracleErrorKind, SystemClock};
 use om_ext_memory::{
-    BankAclGrantInput, BankAclResolver, BankPermission, CandidateQueryOpts, E5_SMALL_INT8_BUNDLE,
-    Embedder, EmbedderMode, EmbeddingCalibration, FallbackReranker, GatewayBotMetaProvider,
-    GatewayTextGenerator, LocalOnnxEmbedder, LocalOnnxReranker, MEMORY_CAPABILITY_GROUP,
-    MMARCO_MINILM_INT8_BUNDLE, MemoryAclGetRequest, MemoryAclSetRequest, MemoryBackend as _,
-    MemoryControlClient as _, MemoryForgetRequest, MemoryInspectRequest, MemoryKind,
-    MemoryListRequest, MemoryManager, MemoryManagerInit, MemoryOrigin, MemoryRememberRequest,
-    MemoryRuntimeConfig, MemorySearchRequest, ProviderStatus, RecallEngine, RecallQuery,
-    Reranker as _, RerankerMode, Result as MemoryResult, SqliteBackend, TOOL_DRILL_DOWN,
-    TOOL_FORGET, TOOL_RECALL, TOOL_REMEMBER, WarmObserver, WarmObserverInit, WriteMemoryInput,
-    dot_product, ensure_model_bundle, resolve_hf_endpoint,
+    BankAclGrantInput, BankAclResolver, BankPermission, CandidateQueryOpts, Dreamer, DreamerInit,
+    E5_SMALL_INT8_BUNDLE, Embedder, EmbedderMode, EmbeddingCalibration, FallbackReranker,
+    GatewayBotMetaProvider, GatewaySlotPublisher, GatewayTextGenerator, LocalOnnxEmbedder,
+    LocalOnnxReranker, MEMORY_CAPABILITY_GROUP, MMARCO_MINILM_INT8_BUNDLE, MemoryAclGetRequest,
+    MemoryAclSetRequest, MemoryBackend as _, MemoryControlClient as _, MemoryForgetRequest,
+    MemoryInspectRequest, MemoryKind, MemoryListRequest, MemoryManager, MemoryManagerInit,
+    MemoryOrigin, MemoryRememberRequest, MemoryRuntimeConfig, MemorySearchRequest, ProviderStatus,
+    RecallEngine, RecallQuery, Reranker as _, RerankerMode, Result as MemoryResult, SlotPublisher,
+    SqliteBackend, TOOL_DRILL_DOWN, TOOL_FORGET, TOOL_RECALL, TOOL_REMEMBER, TextGenerator,
+    WarmObserver, WarmObserverInit, WriteMemoryInput, dot_product, ensure_model_bundle,
+    resolve_hf_endpoint,
 };
 use proto::capability::{CapabilityCall, encode_remote_capability_name};
 use proto::control::TimelineSubmitRequest;
@@ -163,11 +165,14 @@ impl Embedder for CountingTestEmbedder {
     }
 }
 
+pub(crate) type ColdPromptRouter = Arc<dyn Fn(&str, &str) -> Result<String, String> + Send + Sync>;
+
 pub(crate) struct ScriptedOracle {
     turns: RwLock<VecDeque<Vec<CapabilityCall>>>,
     seen_contexts: RwLock<Vec<String>>,
     extraction_responses: RwLock<VecDeque<Result<String, String>>>,
     seen_extraction_prompts: RwLock<Vec<String>>,
+    cold_router: RwLock<Option<ColdPromptRouter>>,
 }
 
 impl ScriptedOracle {
@@ -177,7 +182,15 @@ impl ScriptedOracle {
             seen_contexts: RwLock::new(Vec::new()),
             extraction_responses: RwLock::new(VecDeque::new()),
             seen_extraction_prompts: RwLock::new(Vec::new()),
+            cold_router: RwLock::new(None),
         }
+    }
+
+    pub(crate) fn set_cold_router(&self, router: ColdPromptRouter) {
+        *self
+            .cold_router
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(router);
     }
 
     pub(crate) fn push_turn(&self, calls: Vec<CapabilityCall>) {
@@ -194,7 +207,7 @@ impl ScriptedOracle {
             .push_back(resp);
     }
 
-    fn take_seen_contexts(&self) -> Vec<String> {
+    pub(crate) fn take_seen_contexts(&self) -> Vec<String> {
         std::mem::take(
             &mut *self
                 .seen_contexts
@@ -247,6 +260,32 @@ impl Oracle for ScriptedOracle {
             }
         }
         let rendered = format!("{system_rendered}{user_rendered}");
+
+        if is_cold_dream_system(&system_rendered) {
+            let router = self
+                .cold_router
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let text = match router {
+                Some(f) => f(&system_rendered, &user_rendered).map_err(|message| {
+                    KernelError::Oracle {
+                        kind: OracleErrorKind::Unavailable,
+                        message,
+                    }
+                })?,
+                None => r#"{"reasoning":"default","is_hypothetical_or_question":false,"relation":"unrelated","same_entity":false}"#.to_owned(),
+            };
+            return Ok(InferOutcome {
+                turn: AssistantTurn {
+                    parts: vec![Part::text(text)],
+                    calls: Vec::new(),
+                    reasoning: Vec::new(),
+                },
+                usage: mock_usage(),
+                finish_reason: FinishReason::Stop,
+            });
+        }
 
         if system_rendered.contains("extracting long-term memories") {
             self.seen_extraction_prompts
@@ -308,6 +347,73 @@ impl Oracle for ScriptedOracle {
     }
 }
 
+fn is_cold_dream_system(system: &str) -> bool {
+    system.contains("evaluating bi-temporal memory conflicts")
+        || system.contains("consolidating canonical memory entities")
+        || system.contains("synthesizing higher-order memory observations")
+        || system.contains("compiling a standing mental model")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_test_manager(
+    db_path: std::path::PathBuf,
+    backend: Arc<SqliteBackend>,
+    embedder: Arc<CountingTestEmbedder>,
+    ext_omachine: &OMachineClient,
+    ext_source: &SourceId,
+    fallback_config: MemoryRuntimeConfig,
+    enable_observer: bool,
+    enable_dreamer: bool,
+    debounce_override: Option<Duration>,
+) -> Arc<MemoryManager> {
+    let reranker = Arc::new(FallbackReranker::new(RerankerMode::Disabled));
+    let acl = Arc::new(BankAclResolver::new(
+        Arc::clone(&backend) as Arc<dyn om_ext_memory::MemoryBackend>,
+        Arc::new(GatewayBotMetaProvider::new(ext_omachine.clone())),
+    ));
+    let generator: Arc<dyn TextGenerator> =
+        Arc::new(GatewayTextGenerator::new(ext_omachine.clone()));
+    let observer = enable_observer.then(|| {
+        Arc::new(WarmObserver::spawn(WarmObserverInit {
+            omachine: ext_omachine.clone(),
+            own_source_id: ext_source.clone(),
+            backend: Arc::clone(&backend) as Arc<dyn om_ext_memory::MemoryBackend>,
+            acl: Arc::clone(&acl),
+            embedder: Arc::clone(&embedder) as Arc<dyn Embedder>,
+            generator: Arc::clone(&generator),
+            coordinator: None,
+            initial_config: fallback_config.clone(),
+            debounce_override,
+        }))
+    });
+    let dreamer = enable_dreamer.then(|| {
+        let slots: Arc<dyn SlotPublisher> =
+            Arc::new(GatewaySlotPublisher::new(ext_omachine.clone()));
+        Arc::new(Dreamer::spawn(DreamerInit {
+            omachine: Some(ext_omachine.clone()),
+            backend: Arc::clone(&backend) as Arc<dyn om_ext_memory::MemoryBackend>,
+            embedder: Arc::clone(&embedder) as Arc<dyn Embedder>,
+            generator,
+            slots,
+            observer: observer.clone(),
+            coordinator: None,
+            initial_config: fallback_config.clone(),
+            tick_override: None,
+        }))
+    });
+    Arc::new(MemoryManager::new(MemoryManagerInit {
+        db_path,
+        backend: backend as Arc<dyn om_ext_memory::MemoryBackend>,
+        embedder: embedder as Arc<dyn Embedder>,
+        reranker,
+        coordinator: None,
+        acl,
+        observer,
+        dreamer,
+        fallback_config,
+    }))
+}
+
 fn mock_usage() -> Usage {
     Usage {
         model: "mock/default".to_owned(),
@@ -348,6 +454,7 @@ impl MemoryE2eHarness {
                 ..MemoryRuntimeConfig::default()
             },
             false,
+            false,
             None,
         )
         .await
@@ -358,23 +465,38 @@ impl MemoryE2eHarness {
         fallback_config: MemoryRuntimeConfig,
         debounce_override: Option<Duration>,
     ) -> Result<Self, Box<dyn Error>> {
-        let h = Self::start_inner(root, fallback_config, true, debounce_override).await?;
+        let h = Self::start_inner(root, fallback_config, true, false, debounce_override).await?;
+        h.await_registered_and_flush().await;
+        Ok(h)
+    }
+
+    pub(crate) async fn start_with_full_pipeline(
+        root: &std::path::Path,
+        fallback_config: MemoryRuntimeConfig,
+        debounce_override: Option<Duration>,
+    ) -> Result<Self, Box<dyn Error>> {
+        let h = Self::start_inner(root, fallback_config, true, true, debounce_override).await?;
+        h.await_registered_and_flush().await;
+        Ok(h)
+    }
+
+    async fn await_registered_and_flush(&self) {
         for _ in 0..400 {
-            if h.manager.registered_epoch() > 0 {
+            if self.manager.registered_epoch() > 0 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        if let Some(obs) = h.manager.observer() {
+        if let Some(obs) = self.manager.observer() {
             let _ = obs.flush_now().await;
         }
-        Ok(h)
     }
 
     async fn start_inner(
         root: &std::path::Path,
         fallback_config: MemoryRuntimeConfig,
         enable_observer: bool,
+        enable_dreamer: bool,
         debounce_override: Option<Duration>,
     ) -> Result<Self, Box<dyn Error>> {
         let manifest: ExtensionManifest = toml::from_str(include_str!("../../extension.toml"))?;
@@ -429,34 +551,17 @@ impl MemoryE2eHarness {
         let db_path = root.join("memory.db");
         let backend = Arc::new(SqliteBackend::open(&db_path).await?);
         let embedder = Arc::new(CountingTestEmbedder::new());
-        let reranker = Arc::new(FallbackReranker::new(RerankerMode::Disabled));
-        let acl = Arc::new(BankAclResolver::new(
-            Arc::clone(&backend) as Arc<dyn om_ext_memory::MemoryBackend>,
-            Arc::new(GatewayBotMetaProvider::new(ext_omachine.clone())),
-        ));
-        let observer = enable_observer.then(|| {
-            Arc::new(WarmObserver::spawn(WarmObserverInit {
-                omachine: ext_omachine.clone(),
-                own_source_id: ext_source.clone(),
-                backend: Arc::clone(&backend) as Arc<dyn om_ext_memory::MemoryBackend>,
-                acl: Arc::clone(&acl),
-                embedder: Arc::clone(&embedder) as Arc<dyn Embedder>,
-                generator: Arc::new(GatewayTextGenerator::new(ext_omachine.clone())),
-                coordinator: None,
-                initial_config: fallback_config.clone(),
-                debounce_override,
-            }))
-        });
-        let manager = Arc::new(MemoryManager::new(MemoryManagerInit {
+        let manager = build_test_manager(
             db_path,
-            backend: Arc::clone(&backend) as Arc<dyn om_ext_memory::MemoryBackend>,
-            embedder: Arc::clone(&embedder) as Arc<dyn Embedder>,
-            reranker,
-            coordinator: None,
-            acl,
-            observer,
+            Arc::clone(&backend),
+            Arc::clone(&embedder),
+            &ext_omachine,
+            &ext_source,
             fallback_config,
-        }));
+            enable_observer,
+            enable_dreamer,
+            debounce_override,
+        );
 
         let registration =
             MemoryManager::registration(Source::new(ext_source.clone(), "extension"));

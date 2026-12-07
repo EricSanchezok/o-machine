@@ -22,6 +22,7 @@ use proto::hook::{
     BeforeInferOutput, BeforeInferPayload, HookFailurePolicy, HookInput, HookMeta, HookOutput,
     HookPoint,
 };
+use proto::runtime::MAX_SLOT_BYTES_PER_EXTENSION;
 use proto::signal::{Signal, SignalChannel, SignalFilter, SignalSpec, SignalTopic};
 use proto::store::BotStatus;
 use proto::wire::{EXTENSION_PROTOCOL_VERSION, ExtensionRegistration};
@@ -39,20 +40,24 @@ use crate::backend::{CandidateQueryOpts, ForgetMemoryInput, MemoryBackend, Write
 use crate::bank::{bot_private_bank, validate_bank_pattern};
 use crate::config::MemoryRuntimeConfig;
 use crate::contract::{
-    BANK_SELF_PRIVATE, CONTROL_ACL_GET, CONTROL_ACL_SET, CONTROL_BANK_LIST, CONTROL_FORGET,
-    CONTROL_INSPECT, CONTROL_LIST, CONTROL_REMEMBER, CONTROL_SEARCH, CONTROL_STATUS,
-    CONTROL_TEST_CONFIG, EmbedderMode, HOOK_RECALL_BOT, HOOK_RECALL_SELF, HOOK_RECALL_SHARED,
-    MEMORY_CAPABILITY_GROUP, MEMORY_CONTROL_NAMESPACE, MemoryAclGetRequest, MemoryAclGetResponse,
-    MemoryAclSetRequest, MemoryAclSetResponse, MemoryBankListResponse, MemoryConfigTestReport,
-    MemoryError, MemoryForgetRequest, MemoryForgetResponse, MemoryInspectRequest,
-    MemoryInspectResponse, MemoryKind, MemoryListRequest, MemoryOrigin, MemoryRememberRequest,
-    MemoryRememberResponse, MemorySearchRequest, MemoryStatusReport, ProviderStatus, RerankerMode,
-    Result, SIGNAL_FORGOTTEN, SIGNAL_INGESTED, SIGNAL_UPDATED, TOOL_DRILL_DOWN, TOOL_FORGET,
-    TOOL_RECALL, TOOL_REMEMBER,
+    BANK_SELF_PRIVATE, CONTROL_ACL_GET, CONTROL_ACL_SET, CONTROL_BANK_LIST, CONTROL_DREAM,
+    CONTROL_EXPORT, CONTROL_FORGET, CONTROL_INSPECT, CONTROL_LIST, CONTROL_MODELS,
+    CONTROL_REMEMBER, CONTROL_SEARCH, CONTROL_STATUS, CONTROL_TEST_CONFIG, EmbedderMode,
+    HOOK_RECALL_BOT, HOOK_RECALL_SELF, HOOK_RECALL_SHARED, MEMORY_CAPABILITY_GROUP,
+    MEMORY_CONTROL_NAMESPACE, MemoryAclGetRequest, MemoryAclGetResponse, MemoryAclSetRequest,
+    MemoryAclSetResponse, MemoryBankListResponse, MemoryConfigTestReport, MemoryDreamRequest,
+    MemoryError, MemoryExportRequest, MemoryForgetRequest, MemoryForgetResponse,
+    MemoryInspectRequest, MemoryInspectResponse, MemoryKind, MemoryListRequest,
+    MemoryModelsResponse, MemoryOrigin, MemoryRememberRequest, MemoryRememberResponse,
+    MemorySearchRequest, MemoryStatusReport, ProviderStatus, RerankerMode, Result,
+    SIGNAL_DREAM_COMPLETED, SIGNAL_FORGOTTEN, SIGNAL_INGESTED, SIGNAL_UPDATED, TOOL_DRILL_DOWN,
+    TOOL_FORGET, TOOL_RECALL, TOOL_REMEMBER,
 };
+use crate::dream::{Dreamer, DreamerInit, GatewaySlotPublisher, SlotPublisher};
 use crate::embed::{Embedder, Reranker};
+use crate::export::export_memory_markdown;
 use crate::model::{LocalOnnxEmbedder, LocalOnnxReranker, ModelRuntimeCoordinator};
-use crate::observer::{GatewayTextGenerator, WarmObserver, WarmObserverInit};
+use crate::observer::{GatewayTextGenerator, TextGenerator, WarmObserver, WarmObserverInit};
 use crate::recall::{RecallEngine, RecallQuery, pack_recalled_memory_xml};
 use crate::util::current_unix_ms;
 
@@ -76,6 +81,8 @@ pub struct MemoryManagerInit {
     pub acl: Arc<BankAclResolver>,
     /// Optional non-blocking Warm Path `SignalBus` observer (`Some` in production).
     pub observer: Option<Arc<WarmObserver>>,
+    /// Optional non-blocking Cold Path sleep-time `Dreamer` (`Some` in production).
+    pub dreamer: Option<Arc<Dreamer>>,
     /// Standalone fallback configuration used only when host declarative config is unavailable.
     pub fallback_config: MemoryRuntimeConfig,
 }
@@ -88,6 +95,7 @@ pub struct MemoryManager {
     reranker: Arc<dyn Reranker>,
     coordinator: Option<Arc<ModelRuntimeCoordinator>>,
     observer: Option<Arc<WarmObserver>>,
+    dreamer: Option<Arc<Dreamer>>,
     acl: Arc<BankAclResolver>,
     recall: Arc<RecallEngine>,
     fallback_config: MemoryRuntimeConfig,
@@ -126,6 +134,7 @@ impl MemoryManager {
             reranker: init.reranker,
             coordinator: init.coordinator,
             observer: init.observer,
+            dreamer: init.dreamer,
             acl: init.acl,
             recall,
             fallback_config: init.fallback_config,
@@ -159,16 +168,30 @@ impl MemoryManager {
             Arc::clone(&backend),
             Arc::new(GatewayBotMetaProvider::new(omachine.clone())),
         ));
+        let generator: Arc<dyn TextGenerator> =
+            Arc::new(GatewayTextGenerator::new(omachine.clone()));
+        let slots: Arc<dyn SlotPublisher> = Arc::new(GatewaySlotPublisher::new(omachine.clone()));
         let observer = Arc::new(WarmObserver::spawn(WarmObserverInit {
             omachine: omachine.clone(),
             own_source_id,
             backend: Arc::clone(&backend),
             acl: Arc::clone(&acl),
             embedder: Arc::clone(&embedder) as Arc<dyn Embedder>,
-            generator: Arc::new(GatewayTextGenerator::new(omachine)),
+            generator: Arc::clone(&generator),
             coordinator: Some(Arc::clone(&coordinator)),
             initial_config: fallback_config.clone(),
             debounce_override: None,
+        }));
+        let dreamer = Arc::new(Dreamer::spawn(DreamerInit {
+            omachine: Some(omachine),
+            backend: Arc::clone(&backend),
+            embedder: Arc::clone(&embedder) as Arc<dyn Embedder>,
+            generator,
+            slots,
+            observer: Some(Arc::clone(&observer)),
+            coordinator: Some(Arc::clone(&coordinator)),
+            initial_config: fallback_config.clone(),
+            tick_override: None,
         }));
         Self::new(MemoryManagerInit {
             db_path,
@@ -178,6 +201,7 @@ impl MemoryManager {
             coordinator: Some(coordinator),
             acl,
             observer: Some(observer),
+            dreamer: Some(dreamer),
             fallback_config,
         })
     }
@@ -186,6 +210,12 @@ impl MemoryManager {
     #[must_use]
     pub const fn observer(&self) -> Option<&Arc<WarmObserver>> {
         self.observer.as_ref()
+    }
+
+    /// Returns the attached [`Dreamer`] handle when enabled.
+    #[must_use]
+    pub const fn dreamer(&self) -> Option<&Arc<Dreamer>> {
+        self.dreamer.as_ref()
     }
 
     /// Returns the currently active validated [`MemoryRuntimeConfig`].
@@ -213,6 +243,9 @@ impl MemoryManager {
 
     /// Gracefully stops any background runtime workers before closing [`SqliteBackend`].
     pub async fn shutdown(&self) {
+        if let Some(ref dreamer) = self.dreamer {
+            dreamer.shutdown().await;
+        }
         if let Some(ref observer) = self.observer {
             observer.shutdown().await;
         }
@@ -351,7 +384,7 @@ impl MemoryManager {
     }
 
     /// Declares the live custom `SignalSpec` catalog (`memory.ingested`, `memory.updated`,
-    /// `memory.forgotten`).
+    /// `memory.forgotten`, `memory.dream.completed`).
     #[must_use]
     pub fn signal_specs() -> Vec<SignalSpec> {
         vec![
@@ -362,10 +395,13 @@ impl MemoryManager {
                 .with_description("Emitted when an explicit memory is created or reinforced"),
             SignalSpec::new(SIGNAL_FORGOTTEN)
                 .with_description("Emitted when an active memory is bi-temporally invalidated"),
+            SignalSpec::new(SIGNAL_DREAM_COMPLETED).with_description(
+                "Emitted when Cold Path Dreamer finishes conflict resolution, consolidation, and StaticSlot compilation",
+            ),
         ]
     }
 
-    /// Declares the self-described `memory.*` Control Plane service (`10` live actions).
+    /// Declares the self-described `memory.*` Control Plane service (`13` live actions).
     #[must_use]
     pub fn control_services() -> Vec<ControlServiceSpec> {
         vec![
@@ -413,6 +449,18 @@ impl MemoryManager {
                     ControlActionSpec::new(
                         CONTROL_BANK_LIST,
                         "List all distinct hierarchical memory banks with active and historical counts",
+                    ),
+                    ControlActionSpec::new(
+                        CONTROL_DREAM,
+                        "Run immediate Cold Path sleep-time consolidation and diff-gated StaticSlot compilation",
+                    ),
+                    ControlActionSpec::new(
+                        CONTROL_MODELS,
+                        "List standing compiled mental models, dirty flags, and StaticSlot byte utilization",
+                    ),
+                    ControlActionSpec::new(
+                        CONTROL_EXPORT,
+                        "Export standing mental models and memories into deterministic Markdown",
                     ),
                 ]),
         ]
@@ -686,6 +734,9 @@ impl MemoryManager {
         {
             coordinator.notify_backfill();
         }
+        if let Some(ref dreamer) = self.dreamer {
+            dreamer.record_activity();
+        }
 
         if let Some(call_ctx) = ctx {
             let signal_payload = json!({
@@ -765,17 +816,20 @@ impl MemoryManager {
             })
             .await?;
 
-        if outcome.invalidated
-            && let Some(call_ctx) = ctx
-        {
-            let payload = json!({
-                "memory_id": outcome.memory_id,
-                "bank": outcome.bank,
-                "valid_to_ms": outcome.valid_to_ms,
-                "reason": req.reason,
-            });
-            if let Err(err) = call_ctx.emit_signal(SIGNAL_FORGOTTEN, payload).await {
-                debug!(error = %err, "non-fatal: failed to emit memory.forgotten signal");
+        if outcome.invalidated {
+            if let Some(ref dreamer) = self.dreamer {
+                dreamer.record_activity();
+            }
+            if let Some(call_ctx) = ctx {
+                let payload = json!({
+                    "memory_id": outcome.memory_id,
+                    "bank": outcome.bank,
+                    "valid_to_ms": outcome.valid_to_ms,
+                    "reason": req.reason,
+                });
+                if let Err(err) = call_ctx.emit_signal(SIGNAL_FORGOTTEN, payload).await {
+                    debug!(error = %err, "non-fatal: failed to emit memory.forgotten signal");
+                }
             }
         }
 
@@ -977,6 +1031,31 @@ impl MemoryManager {
             explicit_rules: rules,
         })
     }
+
+    async fn handle_control_dream(&self, payload: Value) -> Result<Value> {
+        let req: MemoryDreamRequest = decode_args(CONTROL_DREAM, payload)?;
+        let dreamer = self.dreamer.as_ref().ok_or_else(|| {
+            MemoryError::InvalidArgument("cold path dreamer is not enabled".to_owned())
+        })?;
+        let report = dreamer.dream_now(req).await?;
+        encode_json(&report)
+    }
+
+    async fn handle_control_models(&self) -> Result<Value> {
+        let models = self.backend.list_mental_models().await?;
+        let total_slot_bytes: usize = models.iter().map(|m| m.compiled_md.len()).sum();
+        encode_json(&MemoryModelsResponse {
+            models,
+            total_slot_bytes,
+            max_slot_bytes: MAX_SLOT_BYTES_PER_EXTENSION,
+        })
+    }
+
+    async fn handle_control_export(&self, payload: Value) -> Result<Value> {
+        let req: MemoryExportRequest = decode_args(CONTROL_EXPORT, payload)?;
+        let resp = export_memory_markdown(self.backend.as_ref(), &req).await?;
+        encode_json(&resp)
+    }
 }
 
 #[async_trait]
@@ -1001,6 +1080,9 @@ impl ExtensionHandler for MemoryManager {
         }
         if let Some(ref observer) = self.observer {
             observer.notify_config_changed(resolved.clone());
+        }
+        if let Some(ref dreamer) = self.dreamer {
+            dreamer.notify_config_changed(resolved.clone());
         }
         {
             let mut guard = self
@@ -1068,6 +1150,16 @@ impl ExtensionHandler for MemoryManager {
     }
 
     async fn on_signal(&self, signal: Signal, _ctx: ExtensionSignalContext) {
+        if let Some(ref dreamer) = self.dreamer
+            && matches!(
+                signal,
+                Signal::EventAppended { .. }
+                    | Signal::TurnFinished { .. }
+                    | Signal::BotStatusChanged { .. }
+            )
+        {
+            dreamer.record_activity();
+        }
         match signal {
             Signal::EventAppended { event } => {
                 if let EventKind::User { parts } = &event.kind {
@@ -1186,6 +1278,9 @@ impl ExtensionHandler for MemoryManager {
                 let banks = self.backend.list_banks().await?;
                 encode_json(&MemoryBankListResponse { banks })
             }
+            CONTROL_DREAM => self.handle_control_dream(payload).await,
+            CONTROL_MODELS => self.handle_control_models().await,
+            CONTROL_EXPORT => self.handle_control_export(payload).await,
             _ => {
                 return Err(ExtensionHandlerError::not_found(format!(
                     "unhandled control action '{namespace}.{action}'"

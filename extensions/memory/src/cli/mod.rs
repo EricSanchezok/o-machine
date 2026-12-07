@@ -4,6 +4,8 @@
 
 //! Companion CLI (`om-memory`) automatically dispatched by `om memory ...`.
 
+use std::path::PathBuf;
+
 use clap::{Args, Parser, Subcommand};
 use host::theme::{
     ColorMode, print_json, render_header, render_kv_borderless, render_table, terminal_width,
@@ -14,9 +16,10 @@ use sdk::cli::ExtensionCliTarget;
 
 use crate::client::MemoryControlClient as _;
 use crate::contract::{
-    BankAclGrantInput, BankPermission, MemoryAclGetRequest, MemoryAclSetRequest, MemoryError,
-    MemoryForgetRequest, MemoryInspectRequest, MemoryKind, MemoryListRequest,
-    MemoryRememberRequest, MemorySearchRequest, ProviderStatus, Result,
+    BankAclGrantInput, BankPermission, MemoryAclGetRequest, MemoryAclSetRequest,
+    MemoryDreamRequest, MemoryError, MemoryExportRequest, MemoryForgetRequest,
+    MemoryInspectRequest, MemoryKind, MemoryListRequest, MemoryRememberRequest,
+    MemorySearchRequest, ProviderStatus, Result,
 };
 use crate::env::{detect_color_mode, is_json_env_set};
 
@@ -61,6 +64,40 @@ pub enum MemoryCommand {
     },
     /// List all distinct hierarchical memory banks and active/historical counts.
     Banks,
+    /// Run immediate Cold Path sleep-time consolidation (`memory.dream`).
+    Dream(DreamArgs),
+    /// Inspect standing compiled mental models and `StaticSlot` byte utilization.
+    Models,
+    /// Export standing mental models and memories as Markdown.
+    Export(ExportArgs),
+}
+
+/// Arguments for `om memory dream`.
+#[derive(Debug, Args)]
+pub struct DreamArgs {
+    /// Also ingest unprocessed tape spans even when `mode = explicit_only`.
+    #[arg(long)]
+    pub ingest: bool,
+    /// Recompile all standing mental models even if not marked dirty.
+    #[arg(long)]
+    pub force_compile: bool,
+}
+
+/// Arguments for `om memory export`.
+#[derive(Debug, Args)]
+pub struct ExportArgs {
+    /// Optional bank path or `<prefix>/*` pattern restricting exported memories.
+    #[arg(long)]
+    pub bank: Option<String>,
+    /// Include superseded/forgotten historical memories.
+    #[arg(long)]
+    pub historical: bool,
+    /// Omit compiled mental models section from the Markdown output.
+    #[arg(long)]
+    pub no_models: bool,
+    /// Optional output file path (writes to stdout when omitted).
+    #[arg(short = 'o', long)]
+    pub output: Option<PathBuf>,
 }
 
 /// Shared search arguments for `om memory search` and `om memory explain`.
@@ -207,6 +244,9 @@ pub async fn dispatch(cli: MemoryCli) -> Result<()> {
         MemoryCommand::Forget(args) => run_forget(&client, &args, json_mode, color).await,
         MemoryCommand::Acl { action } => run_acl(&client, action, json_mode, color).await,
         MemoryCommand::Banks => run_banks(&client, json_mode, color).await,
+        MemoryCommand::Dream(args) => run_dream(&client, &args, json_mode, color).await,
+        MemoryCommand::Models => run_models(&client, json_mode, color).await,
+        MemoryCommand::Export(args) => run_export(&client, &args, json_mode).await,
     }
 }
 
@@ -679,6 +719,138 @@ fn print_acl_set_result(
         })
         .collect();
     println!("{}", render_table(&headers, &rows, &[0, 1, 2], color));
+    Ok(())
+}
+
+async fn run_dream(
+    client: &OMachineClient,
+    args: &DreamArgs,
+    json_mode: bool,
+    color: ColorMode,
+) -> Result<()> {
+    let report = client
+        .memory_dream(&MemoryDreamRequest {
+            ingest: args.ingest,
+            force_compile: args.force_compile,
+        })
+        .await
+        .map_err(|err| MemoryError::Transport(err.to_string()))?;
+    if json_mode {
+        print_json(&report).map_err(|err| MemoryError::Transport(err.to_string()))?;
+        return Ok(());
+    }
+    println!("{}", render_header("Memory Dream Completed", color));
+    let rows = vec![
+        ("Warm Ingested", report.ingested_warm.to_string()),
+        (
+            "Conflicts",
+            format!(
+                "{} evaluated, {} superseded",
+                report.conflicts_evaluated, report.memories_superseded
+            ),
+        ),
+        (
+            "Consolidation",
+            format!(
+                "{} entities merged, {} observations created",
+                report.entities_consolidated, report.observations_created
+            ),
+        ),
+        (
+            "Mental Models",
+            format!(
+                "{} compiled ({} slots updated, {} deleted)",
+                report.models_recompiled, report.slots_updated, report.slots_deleted
+            ),
+        ),
+        ("Elapsed", format!("{} ms", report.elapsed_ms)),
+    ];
+    println!("{}", render_kv_borderless(&rows, color, terminal_width()));
+    Ok(())
+}
+
+async fn run_models(client: &OMachineClient, json_mode: bool, color: ColorMode) -> Result<()> {
+    let resp = client
+        .memory_models()
+        .await
+        .map_err(|err| MemoryError::Transport(err.to_string()))?;
+    if json_mode {
+        print_json(&resp).map_err(|err| MemoryError::Transport(err.to_string()))?;
+        return Ok(());
+    }
+    println!(
+        "{}",
+        render_header(
+            &format!(
+                "Mental Models ({} / {} B)",
+                resp.total_slot_bytes, resp.max_slot_bytes
+            ),
+            color
+        )
+    );
+    let headers = [
+        "Slot",
+        "Bank Pattern",
+        "Exposure",
+        "Dirty",
+        "Bytes",
+        "SHA-256",
+    ];
+    let rows: Vec<Vec<String>> = resp
+        .models
+        .iter()
+        .map(|m| {
+            let short_sha = if m.content_sha256.len() >= 12 {
+                m.content_sha256[..12].to_owned()
+            } else if m.content_sha256.is_empty() {
+                "-".to_owned()
+            } else {
+                m.content_sha256.clone()
+            };
+            vec![
+                format!("ext:memory:{}", m.slug),
+                m.bank_pattern.clone(),
+                format!("{:?}", m.exposure).to_ascii_lowercase(),
+                if m.dirty { "yes" } else { "no" }.to_owned(),
+                m.compiled_md.len().to_string(),
+                short_sha,
+            ]
+        })
+        .collect();
+    println!("{}", render_table(&headers, &rows, &[0, 1, 2, 3, 4], color));
+    for model in &resp.models {
+        if !model.compiled_md.is_empty() {
+            println!("\n--- ext:memory:{} ---\n{}", model.slug, model.compiled_md);
+        }
+    }
+    Ok(())
+}
+
+async fn run_export(client: &OMachineClient, args: &ExportArgs, json_mode: bool) -> Result<()> {
+    let resp = client
+        .memory_export(&MemoryExportRequest {
+            bank: args.bank.clone(),
+            include_historical: args.historical,
+            include_models: !args.no_models,
+        })
+        .await
+        .map_err(|err| MemoryError::Transport(err.to_string()))?;
+    if json_mode {
+        print_json(&resp).map_err(|err| MemoryError::Transport(err.to_string()))?;
+        return Ok(());
+    }
+    if let Some(ref path) = args.output {
+        std::fs::write(path, &resp.markdown)?;
+        println!(
+            "Exported {} active, {} historical memories and {} mental models to {}",
+            resp.active_count,
+            resp.historical_count,
+            resp.models_count,
+            path.display()
+        );
+    } else {
+        print!("{}", resp.markdown);
+    }
     Ok(())
 }
 

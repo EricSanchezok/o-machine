@@ -12,12 +12,14 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 
 use crate::contract::{
-    CONTROL_ACL_GET, CONTROL_ACL_SET, CONTROL_BANK_LIST, CONTROL_FORGET, CONTROL_INSPECT,
-    CONTROL_LIST, CONTROL_REMEMBER, CONTROL_SEARCH, CONTROL_STATUS, CONTROL_TEST_CONFIG,
-    MEMORY_CONTROL_NAMESPACE, MemoryAclGetRequest, MemoryAclGetResponse, MemoryAclSetRequest,
-    MemoryAclSetResponse, MemoryBankListResponse, MemoryConfigTestReport, MemoryForgetRequest,
-    MemoryForgetResponse, MemoryInspectRequest, MemoryInspectResponse, MemoryListRequest,
-    MemoryListResponse, MemoryRememberRequest, MemoryRememberResponse, MemorySearchRequest,
+    CONTROL_ACL_GET, CONTROL_ACL_SET, CONTROL_BANK_LIST, CONTROL_DREAM, CONTROL_EXPORT,
+    CONTROL_FORGET, CONTROL_INSPECT, CONTROL_LIST, CONTROL_MODELS, CONTROL_REMEMBER,
+    CONTROL_SEARCH, CONTROL_STATUS, CONTROL_TEST_CONFIG, MEMORY_CONTROL_NAMESPACE,
+    MemoryAclGetRequest, MemoryAclGetResponse, MemoryAclSetRequest, MemoryAclSetResponse,
+    MemoryBankListResponse, MemoryConfigTestReport, MemoryDreamReport, MemoryDreamRequest,
+    MemoryExportRequest, MemoryExportResponse, MemoryForgetRequest, MemoryForgetResponse,
+    MemoryInspectRequest, MemoryInspectResponse, MemoryListRequest, MemoryListResponse,
+    MemoryModelsResponse, MemoryRememberRequest, MemoryRememberResponse, MemorySearchRequest,
     MemorySearchResponse, MemoryStatusReport,
 };
 
@@ -59,6 +61,15 @@ pub trait MemoryControlClient {
 
     /// Lists all distinct memory banks with active and historical counts (`"memory.bank.list"`).
     async fn memory_bank_list(&self) -> sdk::Result<MemoryBankListResponse>;
+
+    /// Triggers an immediate Cold Path sleep-time consolidation cycle (`"memory.dream"`).
+    async fn memory_dream(&self, req: &MemoryDreamRequest) -> sdk::Result<MemoryDreamReport>;
+
+    /// Lists standing compiled mental models and `StaticSlot` byte usage (`"memory.models"`).
+    async fn memory_models(&self) -> sdk::Result<MemoryModelsResponse>;
+
+    /// Exports mental models and matching memories as Markdown (`"memory.export"`).
+    async fn memory_export(&self, req: &MemoryExportRequest) -> sdk::Result<MemoryExportResponse>;
 }
 
 impl MemoryControlClient for OMachineClient {
@@ -106,6 +117,18 @@ impl MemoryControlClient for OMachineClient {
 
     async fn memory_bank_list(&self) -> sdk::Result<MemoryBankListResponse> {
         call_empty(self, CONTROL_BANK_LIST).await
+    }
+
+    async fn memory_dream(&self, req: &MemoryDreamRequest) -> sdk::Result<MemoryDreamReport> {
+        call_typed(self, CONTROL_DREAM, req).await
+    }
+
+    async fn memory_models(&self) -> sdk::Result<MemoryModelsResponse> {
+        call_empty(self, CONTROL_MODELS).await
+    }
+
+    async fn memory_export(&self, req: &MemoryExportRequest) -> sdk::Result<MemoryExportResponse> {
+        call_typed(self, CONTROL_EXPORT, req).await
     }
 }
 
