@@ -602,3 +602,46 @@ async fn sqlite_backend_cold_entity_merge_and_observation_clusters() -> TestResu
     backend.close().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn sqlite_backend_state_change_bypasses_semantic_near_dup_reinforcement() -> TestResult {
+    let dir = tempdir()?;
+    let backend = SqliteBackend::open(dir.path().join("state_change.db")).await?;
+    let now_ms = 1_733_529_600_000_i64;
+    let shared_vec = vec![1.0, 0.0, 0.0, 0.0];
+
+    let mut original = make_write(
+        "self/prefs",
+        "Afternoon beverage preference: Japanese sencha green tea around 3pm.",
+        now_ms,
+    );
+    original.embedding = Some(shared_vec.clone());
+    let orig_res = backend.remember(original).await?;
+    assert!(orig_res.created);
+
+    // An identical semantic vector WITHOUT state-change phrasing still reinforces cleanly.
+    let mut repeat = make_write(
+        "self/prefs",
+        "Afternoon beverage: Japanese sencha green tea at 3pm.",
+        now_ms + 1_000,
+    );
+    repeat.embedding = Some(shared_vec.clone());
+    let repeat_res = backend.remember(repeat).await?;
+    assert!(!repeat_res.created);
+    assert_eq!(repeat_res.memory.id, orig_res.memory.id);
+
+    // An update expressing a state reversal must NOT collapse onto the old record even at cosine 1.0,
+    // so Cold Path conflict resolution can properly supersede the older memory.
+    let mut update = make_write(
+        "self/prefs",
+        "Switched afternoon drink from green tea to Taiwanese roasted oolong tea.",
+        now_ms + 2_000,
+    );
+    update.embedding = Some(shared_vec);
+    let update_res = backend.remember(update).await?;
+    assert!(update_res.created);
+    assert_ne!(update_res.memory.id, orig_res.memory.id);
+
+    backend.close().await?;
+    Ok(())
+}

@@ -25,7 +25,12 @@ pub const DEFAULT_E5_MIN_ADMIT_SIM: f32 = 0.82;
 /// E5-calibrated minimum cosine similarity for automatic same-bank `semantic` graph bridges.
 pub const DEFAULT_E5_SEMANTIC_EDGE_SIM: f32 = 0.84;
 /// E5-calibrated cosine similarity threshold for write-time near-duplicate reinforcement.
-pub const DEFAULT_E5_NEAR_DUP_SIM: f32 = 0.94;
+///
+/// Empirically calibrated on `Xenova/multilingual-e5-small` INT8: true cross-phrasing repeats
+/// score `>= 0.965`, while preference updates / opposing statements on the same subject can
+/// cluster at `0.90..0.96` and must reach the Cold Path conflict resolver rather than being
+/// silently merged as reinforcements.
+pub const DEFAULT_E5_NEAR_DUP_SIM: f32 = 0.965;
 /// Default calibrated cross-encoder relevance probability floor for precision abstention.
 ///
 /// Empirically calibrated against `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1` INT8 on ORT 1.22

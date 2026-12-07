@@ -20,7 +20,9 @@ use crate::backend::tokenize::{
     build_fts_match_query, extract_query_tokens, lexical_term_coverage, normalize_content,
 };
 use crate::backend::{CandidateQueryOpts, MemoryBackend};
-use crate::contract::{MemoryHit, MemoryRecord, MemorySearchResponse, RecallExplain, Result};
+use crate::contract::{
+    MemoryHit, MemoryRecord, MemorySearchResponse, ProviderStatus, RecallExplain, Result,
+};
 use crate::embed::{Embedder, Reranker, l2_normalize};
 use crate::util::{
     MS_PER_DAY, days_from_civil, format_utc_date as util_format_utc_date, is_valid_civil_date,
@@ -33,6 +35,10 @@ const PER_ARM_LIMIT: usize = 24;
 const GRAPH_SEED_CAP: usize = 6;
 const MIN_LEXICAL_COVERAGE_FLOOR: f32 = 0.34;
 const MIN_GRAPH_ACTIVATION_FLOOR: f32 = 0.25;
+/// Stage-1 bi-encoder cosine relaxation when a live cross-encoder reranker (`Ready`) performs
+/// high-precision Stage-2 verification (lets borderline cross-lingual questions reach reranking).
+const RERANKED_STAGE1_RELAX: f32 = 0.04;
+const MIN_RERANKED_STAGE1_SIM: f32 = 0.75;
 const COREFERENCE_WINDOW_TURNS: usize = 3;
 const COREFERENCE_MAX_ACTORS: usize = 64;
 const COREFERENCE_MAX_ENTRY_CHARS: usize = 512;
@@ -521,9 +527,14 @@ impl RecallEngine {
         effective_opts: &CandidateQueryOpts,
     ) -> Result<(Vec<String>, HashMap<String, CandidateSignals>)> {
         let cal = self.embedder.calibration();
+        let effective_min_sim = if self.reranker.status() == ProviderStatus::Ready {
+            (cal.min_admit_sim - RERANKED_STAGE1_RELAX).max(MIN_RERANKED_STAGE1_SIM)
+        } else {
+            cal.min_admit_sim
+        };
         let vector_hits = if let Some(vec) = query_vec {
             self.backend
-                .vector_search(vec, effective_opts, cal.min_admit_sim)
+                .vector_search(vec, effective_opts, effective_min_sim)
                 .await?
         } else {
             Vec::new()

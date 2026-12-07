@@ -158,7 +158,7 @@ pub const MEMORY_ENV_SPECS: &[EnvVarSpec] = &[
         scope: "memory.fallback",
         default_hint: "4096",
         sensitive: false,
-        description: "Fallback Zone 3A UTF-8 injection budget in bytes (512..=16384)",
+        description: "Fallback Zone 3A UTF-8 injection budget in bytes (512..=32768)",
     },
     EnvVarSpec {
         name: OMACHINE_MEMORY_RECENCY_ALPHA,
@@ -338,7 +338,12 @@ pub fn load_fallback_config() -> Result<MemoryRuntimeConfig> {
 /// Initializes `RUST_LOG`-aware stderr tracing for `oms-ext-memory` via [`sdk::daemon`].
 #[cfg(feature = "host")]
 pub fn init_daemon_tracing() {
-    sdk::daemon::init_extension_tracing_from(|key| std::env::var(key).ok());
+    sdk::daemon::init_extension_tracing_from(|key| {
+        std::env::var(key)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| (key == "RUST_LOG").then(|| "info,ort=warn".to_owned()))
+    });
 }
 
 /// Loads `oms ExtensionHost`-injected `OMACHINE_EXT_*` variables when running in supervised mode.

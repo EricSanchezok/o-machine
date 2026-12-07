@@ -195,7 +195,7 @@ impl MemoryBackend for SqliteBackend {
     }
 
     async fn stats(&self) -> Result<BackendStats> {
-        let db_bytes = fs::metadata(&self.db_path).map_or(0, |m| m.len());
+        let db_bytes = db_file_size_bytes(&self.db_path);
         let schema_version = self.schema_version;
         let embeddings_ready = u64::try_from(
             self.vector_cache
@@ -297,15 +297,23 @@ impl MemoryBackend for SqliteBackend {
         let normalized_embedding = input.embedding.take().and_then(normalize_optional_vec);
 
         // Pre-query vector cache for near-duplicate and same-bank semantic neighbors.
+        // Skip semantic near-duplicate reinforcement when the new statement expresses an
+        // explicit state change or reversal so genuine preference updates reach the Cold Path
+        // conflict resolver instead of being silently collapsed onto the superseded record.
+        let suppress_semantic_dup = looks_like_state_change(&input.content);
         let (vec_near_dup, semantic_neighbors) = if let Some(vec) = normalized_embedding.as_deref()
         {
             let guard = self
                 .vector_cache
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let near_dup = guard
-                .find_near_duplicate(&input.bank, vec, input.calibration.near_dup_sim)
-                .map(|(id, _)| id);
+            let near_dup = if suppress_semantic_dup {
+                None
+            } else {
+                guard
+                    .find_near_duplicate(&input.bank, vec, input.calibration.near_dup_sim)
+                    .map(|(id, _)| id)
+            };
             let neighbors = guard.find_semantic_neighbors(
                 &input.bank,
                 "",
@@ -2543,4 +2551,37 @@ fn find_relevant_entities_sync(
         });
     }
     Ok(out)
+}
+
+fn db_file_size_bytes(db_path: &Path) -> u64 {
+    let mut total = fs::metadata(db_path).map_or(0, |m| m.len());
+    let base = db_path.as_os_str();
+    for suffix in ["-wal", "-shm"] {
+        let mut side = std::ffi::OsString::from(base);
+        side.push(suffix);
+        total = total.saturating_add(fs::metadata(Path::new(&side)).map_or(0, |m| m.len()));
+    }
+    total
+}
+
+fn looks_like_state_change(content: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "switched",
+        "no longer",
+        "stopped",
+        "instead of",
+        "changed from",
+        "changed to",
+        "quit ",
+        "replaced",
+        "supersedes",
+        "used to",
+        "不再",
+        "换成",
+        "改为",
+        "改用",
+        "放弃",
+    ];
+    let lower = content.to_ascii_lowercase();
+    MARKERS.iter().any(|m| lower.contains(m))
 }

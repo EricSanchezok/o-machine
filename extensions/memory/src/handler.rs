@@ -332,7 +332,7 @@ impl MemoryManager {
                         "type": "object",
                         "properties": {
                             "content": { "type": "string", "description": "Self-contained narrative statement to remember" },
-                            "bank": { "type": "string", "description": "Optional target hierarchical bank path (e.g. 'self/private', 'self/prefs', 'work/project')" },
+                            "bank": { "type": "string", "description": "Optional target hierarchical bank path (e.g. 'self/private', 'self/prefs', 'self/projects/<name>', 'work/<team>', 'shared/<topic>')" },
                             "kind": { "type": "string", "enum": ["world", "experience", "observation"], "default": "world" },
                             "tags": { "type": "array", "items": { "type": "string" } },
                             "entities": { "type": "array", "items": { "type": "string" } },
