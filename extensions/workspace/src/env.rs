@@ -253,6 +253,13 @@ pub fn capture_sanitized_child_env(pass_env: &[String]) -> BTreeMap<String, Stri
     build_sanitized_child_env(std::env::vars(), pass_env)
 }
 
+/// Splits a `PATH` environment string into search directories using the platform separator.
+#[cfg(feature = "host")]
+#[must_use]
+pub fn split_path_list(raw_path: &str) -> Vec<PathBuf> {
+    std::env::split_paths(raw_path).collect()
+}
+
 /// Initializes `RUST_LOG`-aware stderr tracing for `oms-ext-workspace` via [`sdk::daemon`].
 #[cfg(feature = "host")]
 pub fn init_daemon_tracing() {

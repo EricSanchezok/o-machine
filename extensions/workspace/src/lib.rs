@@ -29,6 +29,8 @@ pub mod path;
 #[cfg(feature = "host")]
 pub mod platform;
 #[cfg(feature = "host")]
+pub mod probe;
+#[cfg(feature = "host")]
 pub mod proc_manager;
 #[cfg(feature = "host")]
 pub mod skill_sync;
@@ -59,6 +61,8 @@ pub use contract::{
 pub use handler::WorkspaceManager;
 #[cfg(feature = "host")]
 pub use path::{CollectedWorkspaceFile, WorkspaceDir};
+#[cfg(feature = "host")]
+pub use probe::{WorkspaceProbe, probe_workspace};
 #[cfg(feature = "host")]
 pub use proc_manager::{
     ExecRequest, ExecResponse, ProcRequest, ProcResponse, ProcessManager, ProcessManagerConfig,

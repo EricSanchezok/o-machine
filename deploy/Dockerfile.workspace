@@ -28,7 +28,8 @@ LABEL org.opencontainers.image.title="o-machine-workspace" \
       org.opencontainers.image.licenses="MPL-2.0"
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates tzdata git bash curl \
+    && apt-get install -y --no-install-recommends ca-certificates tzdata git bash curl ripgrep jq fd-find \
+    && ln -sf /usr/bin/fdfind /usr/local/bin/fd \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 omachine \
     && useradd --uid 10001 --gid 10001 --home-dir /home/omachine --shell /bin/bash --create-home omachine \

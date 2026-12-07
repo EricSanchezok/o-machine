@@ -136,6 +136,7 @@ async fn fast_exec_returns_immediately_and_exited_kill_returns_false() -> TestRe
         .await?;
 
     assert_eq!(res.state, ProcessState::Exited);
+    assert_eq!(res.cwd, ".");
     assert_eq!(res.exit_code, Some(0));
     assert_eq!(res.output.trim(), "hello-workspace");
     assert!(
@@ -144,9 +145,28 @@ async fn fast_exec_returns_immediately_and_exited_kill_returns_false() -> TestRe
         started.elapsed()
     );
 
+    std::fs::create_dir_all(tmp.path().join("workspace/nested"))?;
+    let sub_res = pm
+        .exec(
+            ExecRequest {
+                cmd: "echo in-nested".to_owned(),
+                cwd: Some("nested".to_owned()),
+                yield_ms: Some(15_000),
+                background: false,
+                interactive: false,
+            },
+            Actor::Foreground,
+            &cancel,
+            None,
+        )
+        .await?;
+    assert_eq!(sub_res.state, ProcessState::Exited);
+    assert_eq!(sub_res.cwd, "nested");
+    assert_eq!(sub_res.output.trim(), "in-nested");
+
     // Already-exited process must NOT be reported as newly killed.
     let listed = pm.list_procs(None);
-    assert_eq!(listed.len(), 1);
+    assert_eq!(listed.len(), 2);
     assert!(!pm.kill_proc(&listed[0].proc_id).await);
 
     pm.shutdown().await;
@@ -945,15 +965,15 @@ fn assert_pipeline_results(
 
 #[cfg(unix)]
 #[tokio::test]
-async fn child_home_is_isolated_outside_workspace_root() -> TestResult {
+async fn child_home_persists_per_mount_outside_workspace_while_tmpdir_is_ephemeral() -> TestResult {
     let tmp = tempdir()?;
     let pm = make_local_manager(tmp.path(), test_limits())?;
     let cancel = CancelToken::new();
 
-    let res = pm
+    let first = pm
         .exec(
             ExecRequest {
-                cmd: "touch \"$HOME/.tool-cache-marker\" && printf '%s' \"$HOME\"".to_owned(),
+                cmd: "printf 'persisted' > \"$HOME/.tool-cache-marker\" && touch \"$TMPDIR/ephemeral.txt\" && printf '%s\\n%s' \"$HOME\" \"$TMPDIR\"".to_owned(),
                 cwd: None,
                 yield_ms: Some(5_000),
                 background: false,
@@ -965,18 +985,145 @@ async fn child_home_is_isolated_outside_workspace_root() -> TestResult {
         )
         .await?;
 
-    assert_eq!(res.state, ProcessState::Exited);
-    assert_eq!(res.exit_code, Some(0));
+    assert_eq!(first.state, ProcessState::Exited);
+    assert_eq!(first.exit_code, Some(0));
+    let mut lines_1 = first.output.lines();
+    let home_1 = lines_1.next().ok_or("missing HOME line in first exec")?;
+    let tmp_1 = lines_1.next().ok_or("missing TMPDIR line in first exec")?;
 
     let ws_canon = std::fs::canonicalize(tmp.path().join("workspace"))?;
-    let reported_home = std::path::Path::new(res.output.trim());
     assert_ne!(
-        reported_home, ws_canon,
-        "child HOME must not overwrite or point to workspace_root"
+        std::path::Path::new(home_1),
+        ws_canon,
+        "child HOME must not point to workspace_root"
     );
     assert!(
         !ws_canon.join(".tool-cache-marker").exists(),
         "child HOME dotfiles must never pollute workspace_root"
+    );
+    assert!(
+        !std::path::Path::new(tmp_1).exists(),
+        "per-process TMPDIR '{tmp_1}' should be cleaned up on process exit"
+    );
+
+    let second = pm
+        .exec(
+            ExecRequest {
+                cmd:
+                    "cat \"$HOME/.tool-cache-marker\" && printf '\\n%s\\n%s' \"$HOME\" \"$TMPDIR\""
+                        .to_owned(),
+                cwd: None,
+                yield_ms: Some(5_000),
+                background: false,
+                interactive: false,
+            },
+            Actor::Foreground,
+            &cancel,
+            None,
+        )
+        .await?;
+
+    assert_eq!(second.state, ProcessState::Exited);
+    assert_eq!(second.exit_code, Some(0));
+    let mut lines_2 = second.output.lines();
+    let marker = lines_2.next().ok_or("missing persisted marker line")?;
+    let home_2 = lines_2.next().ok_or("missing HOME line in second exec")?;
+    let tmp_2 = lines_2.next().ok_or("missing TMPDIR line in second exec")?;
+    assert_eq!(marker, "persisted");
+    assert_eq!(
+        home_1, home_2,
+        "mount-scoped $HOME must persist across exec calls"
+    );
+    assert_ne!(
+        tmp_1, tmp_2,
+        "per-command $TMPDIR must remain distinct across exec calls"
+    );
+
+    pm.shutdown().await;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn truncated_spool_path_lives_under_logs_dir_and_survives_gc() -> TestResult {
+    let tmp = tempdir()?;
+    let limits = WorkspaceLimits {
+        ram_ring_bytes: 8 * 1024,
+        inline_output_bytes: 1024,
+        max_exited_retained: 1,
+        ..test_limits()
+    };
+    let pm = make_local_manager(tmp.path(), limits)?;
+    let cancel = CancelToken::new();
+
+    let flood = pm
+        .exec(
+            ExecRequest {
+                cmd: "awk 'BEGIN{for(i=1;i<=120;i++) printf \"row-%03d-0123456789abcdef\\n\", i}'"
+                    .to_owned(),
+                cwd: None,
+                yield_ms: Some(10_000),
+                background: false,
+                interactive: false,
+            },
+            Actor::Foreground,
+            &cancel,
+            None,
+        )
+        .await?;
+    assert_eq!(flood.state, ProcessState::Exited);
+    assert!(flood.truncated_bytes > 0);
+    let spool_path = flood
+        .spool_path
+        .ok_or("expected spool_path when output is truncated")?;
+    let logs_dir = tmp.path().join("spools/ws/logs");
+    assert!(
+        std::path::Path::new(&spool_path).starts_with(&logs_dir),
+        "spool_path '{spool_path}' must live under mount logs dir '{}'",
+        logs_dir.display()
+    );
+
+    // Follow-up exec reads the truncated log via spool_path (simulating Bot inspection).
+    let inspect = pm
+        .exec(
+            ExecRequest {
+                cmd: format!("wc -l < \"{spool_path}\""),
+                cwd: None,
+                yield_ms: Some(5_000),
+                background: false,
+                interactive: false,
+            },
+            Actor::Foreground,
+            &cancel,
+            None,
+        )
+        .await?;
+    assert_eq!(inspect.state, ProcessState::Exited);
+    assert_eq!(inspect.exit_code, Some(0));
+    assert_eq!(inspect.output.trim(), "120");
+
+    // Triggering GC (`max_exited_retained = 1`) evicts p1.log without deleting the shared `logs/` directory.
+    let _third = pm
+        .exec(
+            ExecRequest {
+                cmd: "echo gc-trigger".to_owned(),
+                cwd: None,
+                yield_ms: Some(5_000),
+                background: false,
+                interactive: false,
+            },
+            Actor::Foreground,
+            &cancel,
+            None,
+        )
+        .await?;
+    assert!(
+        !std::path::Path::new(&spool_path).exists(),
+        "evicted spool log file should be deleted on GC"
+    );
+    assert!(
+        logs_dir.is_dir(),
+        "shared mount logs/ directory must survive process GC"
     );
 
     pm.shutdown().await;

@@ -82,6 +82,8 @@ pub struct ExecRequest {
 pub struct ExecResponse {
     /// Lifecycle state when `exec` returned (`Exited`, `Killed`, or `Running` on handoff).
     pub state: ProcessState,
+    /// Workspace-relative working directory where the command ran (e.g. `"."` or `"crates/kernel"`).
+    pub cwd: String,
     /// Assigned process identifier (always present when `state == ProcessState::Running`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proc_id: Option<String>,
@@ -258,11 +260,48 @@ impl ProcessEntry {
     }
 }
 
+/// Canonical per-mount runtime layout under `<spool_dir>/<group>/`:
+/// - `home/`: mount-scoped persistent `$HOME` (Landlock RW, outside user workdirs)
+/// - `logs/`: mount-scoped spool log directory (Landlock RO for this mount's children only)
+/// - `tmp/<proc_id>/`: per-process scratch directory (`TMPDIR`, Landlock RW per process)
+#[derive(Debug, Clone)]
+struct MountRuntimeDirs {
+    home_dir: PathBuf,
+    logs_dir: PathBuf,
+    tmp_root: PathBuf,
+}
+
+impl MountRuntimeDirs {
+    fn new(spool_dir: &Path, group: &str) -> Self {
+        let base = spool_dir.join(group);
+        Self {
+            home_dir: base.join("home"),
+            logs_dir: base.join("logs"),
+            tmp_root: base.join("tmp"),
+        }
+    }
+
+    fn ensure_mount_dirs(&self) -> Result<()> {
+        std::fs::create_dir_all(&self.home_dir)?;
+        std::fs::create_dir_all(&self.logs_dir)?;
+        std::fs::create_dir_all(&self.tmp_root)?;
+        Ok(())
+    }
+
+    fn proc_temp_dir(&self, proc_id: &str) -> PathBuf {
+        self.tmp_root.join(proc_id)
+    }
+
+    fn proc_log_path(&self, proc_id: &str) -> PathBuf {
+        self.logs_dir.join(format!("{proc_id}.log"))
+    }
+}
+
 /// Per-mount process supervisor owning all active and retained workspace child processes.
 pub struct ProcessManager {
     group: String,
     workspace_dir: Arc<WorkspaceDir>,
-    spool_dir: PathBuf,
+    runtime_dirs: MountRuntimeDirs,
     skills_dir: Option<PathBuf>,
     child_env: BTreeMap<String, String>,
     sandbox_mode: SandboxMode,
@@ -277,7 +316,7 @@ impl std::fmt::Debug for ProcessManager {
         f.debug_struct("ProcessManager")
             .field("group", &self.group)
             .field("workspace_root", &self.workspace_dir.canonical_root())
-            .field("spool_dir", &self.spool_dir)
+            .field("runtime_dirs", &self.runtime_dirs)
             .field("sandbox_mode", &self.sandbox_mode)
             .finish_non_exhaustive()
     }
@@ -287,10 +326,11 @@ impl ProcessManager {
     /// Creates a [`ProcessManager`] bound to one mounted workspace directory.
     #[must_use]
     pub fn new(config: ProcessManagerConfig) -> Self {
+        let runtime_dirs = MountRuntimeDirs::new(&config.spool_dir, &config.group);
         Self {
             group: config.group,
             workspace_dir: config.workspace_dir,
-            spool_dir: config.spool_dir,
+            runtime_dirs,
             skills_dir: config.skills_dir,
             child_env: config.child_env,
             sandbox_mode: config.sandbox_mode,
@@ -540,19 +580,21 @@ impl ProcessManager {
         owner: Actor,
     ) -> Result<(Arc<ProcessEntry>, PathBuf)> {
         let (resolved_cwd, cwd_display) = self.validate_exec_request(req)?;
+        self.runtime_dirs.ensure_mount_dirs()?;
 
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let proc_id = format!("p{seq}");
-        let proc_spool_root = self.spool_dir.join(&self.group).join(&proc_id);
-        let temp_dir = proc_spool_root.join("tmp");
-        let spool_path = proc_spool_root.join("output.log");
+        let temp_dir = self.runtime_dirs.proc_temp_dir(&proc_id);
+        let spool_path = self.runtime_dirs.proc_log_path(&proc_id);
 
         let pipe_stdin = req.interactive || req.background;
         let spawned = spawn_child(&LaunchSpec {
             command: req.cmd.clone(),
             cwd: resolved_cwd,
             workspace_root: self.workspace_dir.canonical_root().to_path_buf(),
+            home_dir: self.runtime_dirs.home_dir.clone(),
             temp_dir: temp_dir.clone(),
+            spool_logs_dir: Some(self.runtime_dirs.logs_dir.clone()),
             skills_dir: self.skills_dir.clone(),
             env: self.child_env.clone(),
             pipe_stdin,
@@ -648,6 +690,7 @@ impl ProcessManager {
             .snapshot_inline(self.limits.effective_inline_output_bytes());
         ExecResponse {
             state: snap.state,
+            cwd: entry.cwd_display.clone(),
             proc_id: None,
             exit_code: snap.exit_code,
             signal: snap.signal,
@@ -673,6 +716,7 @@ impl ProcessManager {
             .snapshot_inline_and_advance_cursor(self.limits.effective_inline_output_bytes());
         ExecResponse {
             state: ProcessState::Running,
+            cwd: entry.cwd_display.clone(),
             proc_id: Some(entry.proc_id.clone()),
             exit_code: None,
             signal: None,
@@ -1008,9 +1052,6 @@ fn cleanup_entry_files(entry: &ProcessEntry) {
     let _ = std::fs::remove_dir_all(&entry.temp_dir);
     if let Some(spool_path) = entry.spool.spool_path() {
         let _ = std::fs::remove_file(spool_path);
-        if let Some(parent) = spool_path.parent() {
-            let _ = std::fs::remove_dir(parent);
-        }
     }
 }
 

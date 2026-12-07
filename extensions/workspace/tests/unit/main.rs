@@ -7,6 +7,7 @@
 //! interactive prompt idle-flushing, limits/contract invariants, environment sanitization,
 //! and Linux Landlock file-vs-dir / cgroup pure logic.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,10 +16,13 @@ use om_ext_workspace::env::{
     build_sanitized_child_env, resolve_default_skills_dir_from, resolve_default_spool_dir_from,
 };
 use om_ext_workspace::path::sanitize_relative_path;
-use om_ext_workspace::platform::{build_linux_sandbox_plan, parse_cgroup_oom_kill_count};
+use om_ext_workspace::platform::{
+    LaunchSpec, active_shell, build_linux_sandbox_plan, parse_cgroup_oom_kill_count,
+};
 use om_ext_workspace::{
-    CrFolder, OutputSpool, SandboxMode, SpoolConfig, WorkspaceDir, WorkspaceError, WorkspaceLimits,
-    WorkspaceMount, detect_mime,
+    CrFolder, OutputSpool, SandboxMode, SpoolConfig, TOOL_EXEC, TOOL_PROC, WorkspaceConfig,
+    WorkspaceDir, WorkspaceError, WorkspaceLimits, WorkspaceManager, WorkspaceMount, detect_mime,
+    probe_workspace,
 };
 use tokio::io::AsyncWriteExt as _;
 
@@ -298,14 +302,20 @@ fn output_spool_stays_bounded_under_large_flood_and_tracks_incremental_cursor() 
 
 #[test]
 fn linux_sandbox_plan_and_cgroup_parser() {
-    let plan = build_linux_sandbox_plan(
-        "python3 app.py".to_owned(),
-        Path::new("/workspace/sub").to_path_buf(),
-        Path::new("/workspace"),
-        Path::new("/tmp/om-spool/p1"),
-        Some(Path::new("/var/lib/om-skills")),
-        SandboxMode::Auto,
-    );
+    let spec = LaunchSpec {
+        command: "python3 app.py".to_owned(),
+        cwd: Path::new("/workspace/sub").to_path_buf(),
+        workspace_root: Path::new("/workspace").to_path_buf(),
+        home_dir: Path::new("/var/tmp/om-spool/ws/home").to_path_buf(),
+        temp_dir: Path::new("/var/tmp/om-spool/ws/tmp/p1").to_path_buf(),
+        spool_logs_dir: Some(Path::new("/var/tmp/om-spool/ws/logs").to_path_buf()),
+        skills_dir: Some(Path::new("/var/lib/om-skills").to_path_buf()),
+        env: BTreeMap::new(),
+        pipe_stdin: false,
+        sandbox_mode: SandboxMode::Auto,
+        self_exe: None,
+    };
+    let plan = build_linux_sandbox_plan(&spec);
     assert!(plan.enable_landlock);
     assert!(!plan.strict_landlock);
     assert!(plan.raise_oom_score_adj);
@@ -315,7 +325,23 @@ fn linux_sandbox_plan_and_cgroup_parser() {
     );
     assert!(
         plan.read_write_paths
-            .contains(&Path::new("/tmp/om-spool/p1").to_path_buf())
+            .contains(&Path::new("/var/tmp/om-spool/ws/home").to_path_buf()),
+        "mount-scoped persistent home_dir must be read-write in Linux Landlock"
+    );
+    assert!(
+        plan.read_write_paths
+            .contains(&Path::new("/var/tmp/om-spool/ws/tmp/p1").to_path_buf())
+    );
+    assert!(
+        plan.read_only_paths
+            .contains(&Path::new("/var/tmp/om-spool/ws/logs").to_path_buf()),
+        "mount-scoped spool_logs_dir must be mounted read-only so truncated spool_path is readable"
+    );
+    assert!(
+        !plan
+            .read_write_paths
+            .contains(&Path::new("/var/tmp/om-spool/ws/logs").to_path_buf()),
+        "spool_logs_dir must NEVER be writable by child commands"
     );
     assert!(
         !plan
@@ -332,21 +358,27 @@ fn linux_sandbox_plan_and_cgroup_parser() {
         plan.read_only_paths
             .contains(&Path::new("/usr").to_path_buf())
     );
-    assert!(
-        !plan
-            .read_only_paths
-            .contains(&Path::new("/var/lib").to_path_buf()),
-        "/var/lib must not be blanket-exposed read-only to sandboxed children"
-    );
+    for forbidden_broad_dir in ["/var/lib", "/var/tmp", "/var/tmp/om-spool"] {
+        let path = Path::new(forbidden_broad_dir).to_path_buf();
+        assert!(
+            !plan.read_only_paths.contains(&path) && !plan.read_write_paths.contains(&path),
+            "{forbidden_broad_dir} must not be blanket-exposed to sandboxed children"
+        );
+    }
 
-    let disabled = build_linux_sandbox_plan(
-        "echo hi".to_owned(),
-        Path::new("/workspace").to_path_buf(),
-        Path::new("/workspace"),
-        Path::new("/tmp/om-spool/p2"),
-        None,
-        SandboxMode::None,
-    );
+    let disabled = build_linux_sandbox_plan(&LaunchSpec {
+        command: "echo hi".to_owned(),
+        cwd: Path::new("/workspace").to_path_buf(),
+        workspace_root: Path::new("/workspace").to_path_buf(),
+        home_dir: Path::new("/var/tmp/om-spool/ws/home").to_path_buf(),
+        temp_dir: Path::new("/var/tmp/om-spool/ws/tmp/p2").to_path_buf(),
+        spool_logs_dir: None,
+        skills_dir: None,
+        env: BTreeMap::new(),
+        pipe_stdin: false,
+        sandbox_mode: SandboxMode::None,
+        self_exe: None,
+    });
     assert!(!disabled.enable_landlock);
     assert!(disabled.raise_oom_score_adj);
 
@@ -498,4 +530,140 @@ fn snapshot_inline_and_advance_cursor_hands_off_cleanly() {
     let next = spool.read_incremental(1024);
     assert_eq!(next.text, "phase-2\n");
     assert!(!spool.has_unread());
+}
+
+fn create_fake_tool(dir: &Path, name: &str, executable: bool) -> TestResult {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = dir.join(name);
+        std::fs::write(&path, "#!/bin/sh\n")?;
+        let mode = if executable { 0o755 } else { 0o644 };
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(windows)]
+    {
+        let filename = if executable {
+            format!("{name}.exe")
+        } else {
+            format!("{name}.txt")
+        };
+        std::fs::write(dir.join(filename), b"")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn probe_workspace_detects_git_manifests_guidance_and_path_tools() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let ws = tmp.path().join("my-rust-app");
+    let fake_bin = tmp.path().join("bin");
+    std::fs::create_dir_all(ws.join(".git"))?;
+    std::fs::create_dir_all(&fake_bin)?;
+    std::fs::write(ws.join("AGENTS.md"), "# Agents\n")?;
+    std::fs::write(ws.join("README.md"), "# Readme\n")?;
+    std::fs::write(ws.join("Cargo.toml"), "[package]\nname = \"demo\"\n")?;
+    std::fs::write(ws.join("Makefile"), "all:\n")?;
+
+    create_fake_tool(&fake_bin, "rg", true)?;
+    create_fake_tool(&fake_bin, "fd", false)?;
+    create_fake_tool(&fake_bin, "fdfind", true)?;
+    create_fake_tool(&fake_bin, "jq", true)?;
+
+    let mut env = BTreeMap::new();
+    env.insert("PATH".to_owned(), fake_bin.display().to_string());
+
+    let probe = probe_workspace(&ws, &env);
+    assert_eq!(probe.root_name, "my-rust-app");
+    assert_eq!(probe.shell, active_shell());
+    assert!(probe.is_git_repo);
+    assert_eq!(probe.guidance_files, vec!["AGENTS.md", "README.md"]);
+    assert_eq!(probe.agent_guidance_files(), vec!["AGENTS.md"]);
+    assert_eq!(probe.manifests, vec!["Cargo.toml", "Makefile"]);
+    assert_eq!(probe.project_tags(), vec!["git", "rust"]);
+    assert_eq!(probe.available_tools, vec!["rg", "fdfind", "jq"]);
+    Ok(())
+}
+
+#[test]
+fn capability_groups_surface_workspace_probe_and_frontier_contracts() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let ws = tmp.path().join("o-machine-demo");
+    let spool_dir = tmp.path().join("spools");
+    let fake_bin = tmp.path().join("bin");
+    std::fs::create_dir_all(ws.join(".git"))?;
+    std::fs::create_dir_all(&fake_bin)?;
+    std::fs::write(ws.join("AGENTS.md"), "# Instructions\n")?;
+    std::fs::write(ws.join("Cargo.toml"), "[workspace]\n")?;
+    create_fake_tool(&fake_bin, "rg", true)?;
+    create_fake_tool(&fake_bin, "jq", true)?;
+
+    let mut child_env = BTreeMap::new();
+    child_env.insert("PATH".to_owned(), fake_bin.display().to_string());
+
+    let manager = WorkspaceManager::new(WorkspaceConfig {
+        mounts: vec![WorkspaceMount::new("repo", &ws, None)?],
+        spool_dir,
+        skills_dir: None,
+        omachine: None,
+        allow_skill_write: false,
+        child_env,
+        sandbox_mode: SandboxMode::None,
+        self_exe: None,
+        reap_on_bot_close: true,
+        limits: WorkspaceLimits::default(),
+    })?;
+
+    let groups = manager.capability_groups();
+    assert_eq!(groups.len(), 1);
+    let group = &groups[0];
+    assert_eq!(group.name, "repo");
+
+    let claim = group.claim.as_deref().unwrap_or("");
+    assert!(
+        claim.contains("o-machine-demo [git, rust]"),
+        "default Zone 0B claim should identify root basename and project tags: {claim}"
+    );
+
+    let instructions = group.instructions.as_deref().unwrap_or("");
+    assert!(
+        instructions.contains(active_shell()),
+        "Zone B0C instructions must disclose active shell: {instructions}"
+    );
+    assert!(
+        instructions.contains("read AGENTS.md before modifying code"),
+        "Zone B0C instructions must remind Bots to read AGENTS.md when present: {instructions}"
+    );
+    assert!(
+        instructions.contains("Available CLI tools on PATH: rg, jq"),
+        "Zone B0C instructions must surface detected PATH tools: {instructions}"
+    );
+    assert!(
+        instructions.contains("Persistent `$HOME`"),
+        "Zone B0C instructions must document persistent mount $HOME: {instructions}"
+    );
+
+    let exec_spec = group
+        .entries
+        .iter()
+        .find(|spec| spec.name == TOOL_EXEC)
+        .ok_or("missing exec capability")?;
+    assert!(
+        exec_spec
+            .description
+            .contains("do NOT persist across calls")
+    );
+    assert!(exec_spec.description.contains("64 KiB"));
+    assert!(exec_spec.description.contains("spool_path"));
+    assert!(exec_spec.description.contains("follow up via `proc`"));
+
+    let proc_spec = group
+        .entries
+        .iter()
+        .find(|spec| spec.name == TOOL_PROC)
+        .ok_or("missing proc capability")?;
+    assert!(proc_spec.description.contains("`owner`"));
+    assert!(proc_spec.description.contains("`wait_ms`"));
+    assert!(proc_spec.description.contains("`kill: true`"));
+    Ok(())
 }

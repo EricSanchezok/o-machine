@@ -95,14 +95,7 @@ pub fn build_self_reexec_command(spec: &LaunchSpec) -> Result<Option<Command>> {
     let Some(self_exe) = &spec.self_exe else {
         return Ok(None);
     };
-    let plan = build_linux_sandbox_plan(
-        spec.command.clone(),
-        spec.cwd.clone(),
-        &spec.workspace_root,
-        &spec.temp_dir,
-        spec.skills_dir.as_deref(),
-        spec.sandbox_mode,
-    );
+    let plan = build_linux_sandbox_plan(spec);
     let encoded = serde_json::to_string(&plan).map_err(|err| {
         WorkspaceError::Process(format!("failed to serialize Linux sandbox plan: {err}"))
     })?;
