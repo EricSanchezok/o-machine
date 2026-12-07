@@ -657,7 +657,7 @@ fn select_mirror_profile_handles_global_cn_degraded_and_offline_cases() {
 fn apply_mirror_defaults_respects_explicit_operator_overrides() {
     let mut global_env = BTreeMap::new();
     apply_mirror_defaults(&mut global_env, MirrorProfile::Global);
-    assert!(global_env.is_empty());
+    assert_eq!(global_env, BTreeMap::new());
 
     let mut cn_env = BTreeMap::new();
     cn_env.insert(

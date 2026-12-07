@@ -53,7 +53,6 @@ const CURATED_TOOL_SLOTS: &[&[&str]] = &[
     &["tmux"],
     &["ps"],
     &["ss"],
-    &["semble"],
 ];
 
 /// Static read-only startup snapshot of a mounted workspace and its available CLI environment.
