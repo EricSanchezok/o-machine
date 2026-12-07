@@ -4,4 +4,7 @@
 
 //! Modular unit test harness for `om-ext-memory`.
 
+mod acl_resolver;
 mod bank_and_config;
+mod recall_engine;
+mod sqlite_backend;

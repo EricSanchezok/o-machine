@@ -18,8 +18,24 @@ pub mod contract;
 pub mod env;
 
 #[cfg(feature = "host")]
+pub mod acl;
+#[cfg(feature = "host")]
+pub mod backend;
+#[cfg(feature = "host")]
 pub mod embed;
+#[cfg(feature = "host")]
+pub mod recall;
 
+#[cfg(feature = "host")]
+pub use acl::{
+    BankAclResolver, BotMeta, BotMetaProvider, EffectiveBankAccess, GatewayBotMetaProvider,
+};
+#[cfg(feature = "host")]
+pub use backend::{
+    BackendHealth, BackendStats, Bm25Hit, CandidateQueryOpts, ForgetMemoryInput,
+    ForgetMemoryOutcome, GraphHit, MemoryBackend, SqliteBackend, WriteMemoryInput,
+    WriteMemoryOutcome,
+};
 pub use bank::{
     bank_pattern_matches, bot_private_bank, is_bot_bank, is_self_bank, is_shared_bank,
     validate_bank_path, validate_bank_pattern,
@@ -51,4 +67,9 @@ pub use embed::{
     DEFAULT_E5_MIN_ADMIT_SIM, DEFAULT_E5_NEAR_DUP_SIM, DEFAULT_E5_SEMANTIC_EDGE_SIM,
     DEFAULT_RERANKER_MIN_SCORE, Embedder, EmbeddingCalibration, FallbackEmbedder, FallbackReranker,
     Reranker, decode_f32_le, dot_product, encode_f32_le, l2_normalize,
+};
+#[cfg(feature = "host")]
+pub use recall::{
+    CoreferenceWindow, RecallEngine, RecallQuery, TemporalWindow, TurnEmbedCache, format_utc_date,
+    is_short_or_anaphoric, is_trivial_ack, pack_recalled_memory_xml, parse_temporal_cue,
 };

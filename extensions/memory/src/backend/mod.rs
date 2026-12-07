@@ -1,0 +1,267 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Pluggable storage and retrieval backend seam ([`MemoryBackend`]) with built-in SWMR WAL
+//! SQLite implementation ([`SqliteBackend`]).
+
+pub mod cache;
+pub mod graph;
+pub mod migrations;
+pub mod sqlite;
+pub mod tokenize;
+
+use async_trait::async_trait;
+use proto::BotId;
+
+use crate::contract::{
+    BankAclRule, BankSummary, EpisodeRecord, MemoryAclSetRequest, MemoryDetail, MemoryKind,
+    MemoryListRequest, MemoryListResponse, MemoryOrigin, MemoryRecord, Result,
+};
+use crate::embed::EmbeddingCalibration;
+
+pub use sqlite::SqliteBackend;
+
+/// Storage health check result backing `memory.test_config`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackendHealth {
+    /// Backend name (`"sqlite"`).
+    pub backend: String,
+    /// Active schema version (`PRAGMA user_version`).
+    pub schema_version: u32,
+    /// Number of currently active (`valid_to_ms IS NULL`) memories.
+    pub active_memories: u64,
+}
+
+/// Live storage and cache metrics backing `memory.status`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackendStats {
+    /// Backend name (`"sqlite"`).
+    pub backend: String,
+    /// On-disk database file size in bytes.
+    pub db_bytes: u64,
+    /// Active schema version (`PRAGMA user_version`).
+    pub schema_version: u32,
+    /// Count of active memories.
+    pub active_memories: u64,
+    /// Count of historical (superseded or forgotten) memories.
+    pub historical_memories: u64,
+    /// Count of canonical entities.
+    pub entities: u64,
+    /// Count of graph edges.
+    pub edges: u64,
+    /// Count of distinct banks.
+    pub banks: u64,
+    /// Count of active memories with embeddings loaded in [`cache::VectorCache`].
+    pub embeddings_ready: u64,
+    /// Count of active memories missing embeddings.
+    pub embeddings_pending: u64,
+}
+
+/// Structured write request accepted by [`MemoryBackend::remember`].
+#[derive(Debug, Clone)]
+pub struct WriteMemoryInput {
+    /// Target validated hierarchical bank path.
+    pub bank: String,
+    /// Epistemic kind (`world`, `experience`, `observation`).
+    pub kind: MemoryKind,
+    /// Self-contained narrative content.
+    pub content: String,
+    /// Free-form tags.
+    pub tags: Vec<String>,
+    /// Entity display names to link in `entities`, `entity_aliases`, and `memory_edges`.
+    pub entities: Vec<String>,
+    /// Provenance (`explicit` or `extracted`).
+    pub origin: MemoryOrigin,
+    /// Originating actor tag (`"foreground"`, `"bot:<id>"`, `"control:<id>"`).
+    pub source_actor: String,
+    /// Confidence in `(0.0, 1.0]`.
+    pub confidence: f32,
+    /// Optional start of validity interval in Unix epoch ms.
+    pub valid_from_ms: Option<i64>,
+    /// Authoritative ingestion timestamp in Unix epoch ms.
+    pub ingested_at_ms: i64,
+    /// Optional L2 episode ID.
+    pub episode_id: Option<String>,
+    /// Optional lossless kernel stream key (`"foreground"` or `"bot:<id>"`).
+    pub stream_key: Option<String>,
+    /// Optional inclusive start `Event::id`.
+    pub start_event_id: Option<u64>,
+    /// Optional inclusive end `Event::id`.
+    pub end_event_id: Option<u64>,
+    /// Optional pre-computed dense embedding vector.
+    pub embedding: Option<Vec<f32>>,
+    /// Model calibration used for write-time near-dup reinforcement and semantic edge weaving.
+    pub calibration: EmbeddingCalibration,
+}
+
+/// Outcome returned by [`MemoryBackend::remember`].
+#[derive(Debug, Clone)]
+pub struct WriteMemoryOutcome {
+    /// Created or reinforced memory record.
+    pub memory: MemoryRecord,
+    /// `true` when newly inserted, `false` when write-time dedup reinforced an existing record.
+    pub created: bool,
+    /// Number of graph edges woven during this write.
+    pub edges_created: usize,
+}
+
+/// Soft-invalidation request accepted by [`MemoryBackend::forget`].
+#[derive(Debug, Clone)]
+pub struct ForgetMemoryInput {
+    /// Target memory ID.
+    pub memory_id: String,
+    /// Bi-temporal invalidation timestamp (`valid_to_ms`).
+    pub now_ms: i64,
+    /// Optional newer superseding memory ID.
+    pub superseded_by: Option<String>,
+}
+
+/// Outcome returned by [`MemoryBackend::forget`].
+#[derive(Debug, Clone)]
+pub struct ForgetMemoryOutcome {
+    /// Invalidated memory ID.
+    pub memory_id: String,
+    /// Bank owning the memory.
+    pub bank: String,
+    /// Effective `valid_to_ms` timestamp.
+    pub valid_to_ms: i64,
+    /// `true` when transitioned from active to historical, `false` if already historical.
+    pub invalidated: bool,
+}
+
+/// Candidate filtering options shared across BM25, Vector, and Graph retrieval arms.
+#[derive(Debug, Clone)]
+pub struct CandidateQueryOpts {
+    /// Allowed bank patterns (`"*"`, exact path, or `"<prefix>/*"`). Empty matches nothing.
+    pub allowed_bank_patterns: Vec<String>,
+    /// Optional additional bank pattern narrowing requested by the caller/hook.
+    pub requested_bank_pattern: Option<String>,
+    /// Optional epistemic kind filter.
+    pub kind: Option<MemoryKind>,
+    /// Optional tag filters (empty = any).
+    pub tags: Vec<String>,
+    /// Optional inclusive lower temporal bound in Unix epoch ms.
+    pub since_ms: Option<i64>,
+    /// Optional inclusive upper temporal bound in Unix epoch ms.
+    pub until_ms: Option<i64>,
+    /// Include historical (`valid_to_ms IS NOT NULL`) records when `true`.
+    pub include_historical: bool,
+    /// Maximum candidates to return from a single retrieval arm.
+    pub limit: usize,
+}
+
+impl CandidateQueryOpts {
+    /// Evaluates whether `bank` is permitted by both `allowed_bank_patterns` and optional
+    /// `requested_bank_pattern`.
+    #[must_use]
+    pub fn allows_bank(&self, bank: &str) -> bool {
+        let acl_ok = self
+            .allowed_bank_patterns
+            .iter()
+            .any(|pat| crate::bank::bank_pattern_matches(pat, bank));
+        if !acl_ok {
+            return false;
+        }
+        match self.requested_bank_pattern.as_deref() {
+            Some(req) => crate::bank::bank_pattern_matches(req, bank),
+            None => true,
+        }
+    }
+}
+
+/// Lexical retrieval hit returned by [`MemoryBackend::bm25_search`].
+#[derive(Debug, Clone)]
+pub struct Bm25Hit {
+    /// Matched memory ID.
+    pub memory_id: String,
+    /// Positive normalized BM25 relevance score (`-raw_sqlite_bm25`).
+    pub score: f32,
+}
+
+/// Graph retrieval hit returned by [`MemoryBackend::graph_search`].
+#[derive(Debug, Clone)]
+pub struct GraphHit {
+    /// Reached active memory ID.
+    pub memory_id: String,
+    /// Spreading activation score.
+    pub activation: f32,
+    /// `true` when at least one entity alias matched in the query directly seeded activation.
+    pub entity_matched: bool,
+}
+
+/// Async storage and indexing abstraction isolating `extensions/memory` from concrete persistence
+/// backends (built-in [`SqliteBackend`] by default; optional external sidecars pluggable later).
+#[async_trait]
+pub trait MemoryBackend: Send + Sync {
+    /// Verifies storage health and returns active schema metadata.
+    async fn health_check(&self) -> Result<BackendHealth>;
+
+    /// Collects live storage and cache counters for `memory.status`.
+    async fn stats(&self) -> Result<BackendStats>;
+
+    /// Writes a new memory or reinforces a same-bank exact/near-duplicate, weaving graph edges
+    /// and updating `VectorCache` + `GraphCache` atomically.
+    async fn remember(&self, input: WriteMemoryInput) -> Result<WriteMemoryOutcome>;
+
+    /// Soft-invalidates a memory (`valid_to_ms = now_ms`) and evicts it from active caches.
+    async fn forget(&self, input: ForgetMemoryInput) -> Result<ForgetMemoryOutcome>;
+
+    /// Loads one memory along with its linked entities, edges, and supporting episodes.
+    async fn get_memory(&self, memory_id: &str) -> Result<Option<MemoryDetail>>;
+
+    /// Loads a batch of memory records by ID.
+    async fn load_memories_by_ids(&self, ids: &[String]) -> Result<Vec<MemoryRecord>>;
+
+    /// Lists memories matching optional bank, kind, tag, and history filters.
+    async fn list_memories(&self, req: &MemoryListRequest) -> Result<MemoryListResponse>;
+
+    /// Enumerates all distinct banks with active and historical counts.
+    async fn list_banks(&self) -> Result<Vec<BankSummary>>;
+
+    /// Executes `FTS5` BM25 lexical search over CJK-bigram + Latin tokens.
+    async fn bm25_search(
+        &self,
+        fts_match_query: &str,
+        opts: &CandidateQueryOpts,
+    ) -> Result<Vec<Bm25Hit>>;
+
+    /// Executes pre-gated pure safe-Rust dense cosine similarity search over active vectors.
+    async fn vector_search(
+        &self,
+        query_vec: &[f32],
+        opts: &CandidateQueryOpts,
+        min_sim: f32,
+    ) -> Result<Vec<(String, f32)>>;
+
+    /// Executes dual-seeded, hub-damped spreading activation strictly within allowed banks.
+    async fn graph_search(
+        &self,
+        query_text: &str,
+        seed_memories: &[(String, f32)],
+        opts: &CandidateQueryOpts,
+    ) -> Result<Vec<GraphHit>>;
+
+    /// Returns `true` when `query_text` matches any known entity alias in `GraphCache`.
+    async fn matches_any_entity(&self, query_text: &str) -> bool;
+
+    /// Increments `access_count` and sets `last_accessed_ms` for recalled memory IDs.
+    async fn touch_accessed(&self, memory_ids: &[String], now_ms: i64) -> Result<()>;
+
+    /// Reads all explicit `bot_bank_acl` grants for `bot_id`.
+    async fn get_bot_acl(&self, bot_id: &BotId) -> Result<Vec<BankAclRule>>;
+
+    /// Atomically applies grants/revocations to `bot_bank_acl` and returns the resulting rules.
+    async fn set_bot_acl(
+        &self,
+        req: &MemoryAclSetRequest,
+        default_source: &str,
+        now_ms: i64,
+    ) -> Result<Vec<BankAclRule>>;
+
+    /// Persists an idempotent L2 episode pointer anchored to kernel `EventStore`.
+    async fn upsert_episode(&self, episode: &EpisodeRecord) -> Result<()>;
+
+    /// Loads one L2 episode by ID (used by `memory__drill_down`).
+    async fn get_episode(&self, episode_id: &str) -> Result<Option<EpisodeRecord>>;
+}
