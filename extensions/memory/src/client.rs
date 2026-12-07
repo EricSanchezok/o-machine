@@ -1,0 +1,136 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Strongly typed `memory.*` Control Plane extension trait for [`sdk::OMachineClient`], sharing
+//! exact [`crate::contract`] DTOs with [`crate::MemoryManager`].
+
+use proto::Value;
+use sdk::{GatewayError, OMachineClient};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::json;
+
+use crate::contract::{
+    CONTROL_ACL_GET, CONTROL_ACL_SET, CONTROL_BANK_LIST, CONTROL_FORGET, CONTROL_INSPECT,
+    CONTROL_LIST, CONTROL_REMEMBER, CONTROL_SEARCH, CONTROL_STATUS, CONTROL_TEST_CONFIG,
+    MEMORY_CONTROL_NAMESPACE, MemoryAclGetRequest, MemoryAclGetResponse, MemoryAclSetRequest,
+    MemoryAclSetResponse, MemoryBankListResponse, MemoryConfigTestReport, MemoryForgetRequest,
+    MemoryForgetResponse, MemoryInspectRequest, MemoryInspectResponse, MemoryListRequest,
+    MemoryListResponse, MemoryRememberRequest, MemoryRememberResponse, MemorySearchRequest,
+    MemorySearchResponse, MemoryStatusReport,
+};
+
+/// Typed `memory.*` Control Plane operations mounted on [`OMachineClient`].
+#[allow(async_fn_in_trait)]
+pub trait MemoryControlClient {
+    /// Fetches live storage counts, cache metrics, provider readiness, and active config (`"memory.status"`).
+    async fn memory_status(&self) -> sdk::Result<MemoryStatusReport>;
+
+    /// Invokes the configuration health probe directly (`"memory.test_config"`).
+    async fn memory_test_config(&self) -> sdk::Result<MemoryConfigTestReport>;
+
+    /// Executes hybrid cognitive recall with optional per-channel `explain` diagnostics (`"memory.search"`).
+    async fn memory_search(&self, req: &MemorySearchRequest) -> sdk::Result<MemorySearchResponse>;
+
+    /// Lists stored memories matching optional filters (`"memory.list"`).
+    async fn memory_list(&self, req: &MemoryListRequest) -> sdk::Result<MemoryListResponse>;
+
+    /// Fetches full details, linked entities, graph edges, and evidence for one memory (`"memory.inspect"`).
+    async fn memory_inspect(
+        &self,
+        req: &MemoryInspectRequest,
+    ) -> sdk::Result<MemoryInspectResponse>;
+
+    /// Writes an explicit operator memory (`"memory.remember"`).
+    async fn memory_remember(
+        &self,
+        req: &MemoryRememberRequest,
+    ) -> sdk::Result<MemoryRememberResponse>;
+
+    /// Soft-invalidates an active memory by ID or query (`"memory.forget"`).
+    async fn memory_forget(&self, req: &MemoryForgetRequest) -> sdk::Result<MemoryForgetResponse>;
+
+    /// Reads explicit and effective bank ACL rules for a specialist Bot (`"memory.acl.get"`).
+    async fn memory_acl_get(&self, req: &MemoryAclGetRequest) -> sdk::Result<MemoryAclGetResponse>;
+
+    /// Atomically updates bank ACL grants/revocations for a specialist Bot (`"memory.acl.set"`).
+    async fn memory_acl_set(&self, req: &MemoryAclSetRequest) -> sdk::Result<MemoryAclSetResponse>;
+
+    /// Lists all distinct memory banks with active and historical counts (`"memory.bank.list"`).
+    async fn memory_bank_list(&self) -> sdk::Result<MemoryBankListResponse>;
+}
+
+impl MemoryControlClient for OMachineClient {
+    async fn memory_status(&self) -> sdk::Result<MemoryStatusReport> {
+        call_empty(self, CONTROL_STATUS).await
+    }
+
+    async fn memory_test_config(&self) -> sdk::Result<MemoryConfigTestReport> {
+        call_empty(self, CONTROL_TEST_CONFIG).await
+    }
+
+    async fn memory_search(&self, req: &MemorySearchRequest) -> sdk::Result<MemorySearchResponse> {
+        call_typed(self, CONTROL_SEARCH, req).await
+    }
+
+    async fn memory_list(&self, req: &MemoryListRequest) -> sdk::Result<MemoryListResponse> {
+        call_typed(self, CONTROL_LIST, req).await
+    }
+
+    async fn memory_inspect(
+        &self,
+        req: &MemoryInspectRequest,
+    ) -> sdk::Result<MemoryInspectResponse> {
+        call_typed(self, CONTROL_INSPECT, req).await
+    }
+
+    async fn memory_remember(
+        &self,
+        req: &MemoryRememberRequest,
+    ) -> sdk::Result<MemoryRememberResponse> {
+        call_typed(self, CONTROL_REMEMBER, req).await
+    }
+
+    async fn memory_forget(&self, req: &MemoryForgetRequest) -> sdk::Result<MemoryForgetResponse> {
+        call_typed(self, CONTROL_FORGET, req).await
+    }
+
+    async fn memory_acl_get(&self, req: &MemoryAclGetRequest) -> sdk::Result<MemoryAclGetResponse> {
+        call_typed(self, CONTROL_ACL_GET, req).await
+    }
+
+    async fn memory_acl_set(&self, req: &MemoryAclSetRequest) -> sdk::Result<MemoryAclSetResponse> {
+        call_typed(self, CONTROL_ACL_SET, req).await
+    }
+
+    async fn memory_bank_list(&self) -> sdk::Result<MemoryBankListResponse> {
+        call_empty(self, CONTROL_BANK_LIST).await
+    }
+}
+
+async fn call_empty<Resp: DeserializeOwned>(
+    client: &OMachineClient,
+    action: &str,
+) -> sdk::Result<Resp> {
+    let op = format!("{MEMORY_CONTROL_NAMESPACE}.{action}");
+    let payload = client.control_ok(&op, json!({})).await?;
+    decode_value(&op, payload)
+}
+
+async fn call_typed<Req: Serialize, Resp: DeserializeOwned>(
+    client: &OMachineClient,
+    action: &str,
+    req: &Req,
+) -> sdk::Result<Resp> {
+    let op = format!("{MEMORY_CONTROL_NAMESPACE}.{action}");
+    let body = serde_json::to_value(req)
+        .map_err(|err| GatewayError::Codec(format!("serialize '{op}' request failed: {err}")))?;
+    let payload = client.control_ok(&op, body).await?;
+    decode_value(&op, payload)
+}
+
+fn decode_value<T: DeserializeOwned>(op: &str, value: Value) -> sdk::Result<T> {
+    serde_json::from_value(value)
+        .map_err(|err| GatewayError::Codec(format!("decode '{op}' response failed: {err}")))
+}

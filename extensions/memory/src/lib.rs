@@ -17,12 +17,19 @@ pub mod config;
 pub mod contract;
 pub mod env;
 
+#[cfg(feature = "client")]
+pub mod cli;
+#[cfg(feature = "client")]
+pub mod client;
+
 #[cfg(feature = "host")]
 pub mod acl;
 #[cfg(feature = "host")]
 pub mod backend;
 #[cfg(feature = "host")]
 pub mod embed;
+#[cfg(feature = "host")]
+mod handler;
 #[cfg(feature = "host")]
 pub mod recall;
 
@@ -40,6 +47,8 @@ pub use bank::{
     bank_pattern_matches, bot_private_bank, is_bot_bank, is_self_bank, is_shared_bank,
     validate_bank_path, validate_bank_pattern,
 };
+#[cfg(feature = "client")]
+pub use client::MemoryControlClient;
 pub use config::MemoryRuntimeConfig;
 pub use contract::{
     BANK_BOT_PREFIX, BANK_SELF_PREFS, BANK_SELF_PRIVATE, BANK_WORK_PREFIX, BankAclGrantInput,
@@ -68,6 +77,8 @@ pub use embed::{
     DEFAULT_RERANKER_MIN_SCORE, Embedder, EmbeddingCalibration, FallbackEmbedder, FallbackReranker,
     Reranker, decode_f32_le, dot_product, encode_f32_le, l2_normalize,
 };
+#[cfg(feature = "host")]
+pub use handler::{MemoryManager, MemoryManagerInit};
 #[cfg(feature = "host")]
 pub use recall::{
     CoreferenceWindow, RecallEngine, RecallQuery, TemporalWindow, TurnEmbedCache, format_utc_date,

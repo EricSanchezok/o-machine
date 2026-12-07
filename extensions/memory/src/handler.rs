@@ -1,0 +1,1077 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Top-level [`MemoryManager`] implementing [`sdk::ExtensionHandler`] across:
+//! - Upcall #1 (`Capability`): `memory__recall`, `memory__drill_down`, `memory__remember`, `memory__forget`
+//! - Upcall #3 (`Hook`): `BeforeInfer` named hooks `recall_self`, `recall_shared`, `recall_bot`
+//! - Upcall #4 (`Signal`): `Events` (3-turn coreference window) & `Bots` (`BotMetaCache` invalidation)
+//! - Upcall #5 (`Control`): 10 live `memory.*` RPCs including `test_config`, `search(explain)`, and `acl.*`
+//! - Live hot configuration reconciliation via `on_config_changed`.
+
+use std::fmt::Write as _;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use proto::capability::{AgentExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy};
+use proto::event::{Event, EventKind, EventStream, Part, Source};
+use proto::hook::{
+    BeforeInferOutput, BeforeInferPayload, HookFailurePolicy, HookInput, HookMeta, HookOutput,
+    HookPoint,
+};
+use proto::signal::{Signal, SignalFilter, SignalSpec, SignalTopic};
+use proto::wire::{EXTENSION_PROTOCOL_VERSION, ExtensionRegistration};
+use proto::{Actor, ControlActionSpec, ControlServiceSpec, ExtensionConfigSnapshot, Value};
+use sdk::{ExtensionCallContext, ExtensionHandler, ExtensionHandlerError, ExtensionSignalContext};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::json;
+use tracing::{debug, info, warn};
+
+use crate::acl::{BankAclResolver, BotMetaProvider, GatewayBotMetaProvider};
+use crate::backend::{CandidateQueryOpts, ForgetMemoryInput, MemoryBackend, WriteMemoryInput};
+use crate::bank::{bot_private_bank, validate_bank_pattern};
+use crate::config::MemoryRuntimeConfig;
+use crate::contract::{
+    BANK_SELF_PRIVATE, CONTROL_ACL_GET, CONTROL_ACL_SET, CONTROL_BANK_LIST, CONTROL_FORGET,
+    CONTROL_INSPECT, CONTROL_LIST, CONTROL_REMEMBER, CONTROL_SEARCH, CONTROL_STATUS,
+    CONTROL_TEST_CONFIG, HOOK_RECALL_BOT, HOOK_RECALL_SELF, HOOK_RECALL_SHARED,
+    MEMORY_CAPABILITY_GROUP, MEMORY_CONTROL_NAMESPACE, MemoryAclGetRequest, MemoryAclGetResponse,
+    MemoryAclSetRequest, MemoryAclSetResponse, MemoryBankListResponse, MemoryConfigTestReport,
+    MemoryError, MemoryForgetRequest, MemoryForgetResponse, MemoryInspectRequest,
+    MemoryInspectResponse, MemoryKind, MemoryListRequest, MemoryOrigin, MemoryRememberRequest,
+    MemoryRememberResponse, MemorySearchRequest, MemoryStatusReport, Result, SIGNAL_FORGOTTEN,
+    SIGNAL_UPDATED, TOOL_DRILL_DOWN, TOOL_FORGET, TOOL_RECALL, TOOL_REMEMBER,
+};
+use crate::embed::{Embedder, FallbackEmbedder, FallbackReranker, Reranker};
+use crate::recall::{RecallEngine, RecallQuery, pack_recalled_memory_xml};
+
+const BEFORE_INFER_HOOK_TIMEOUT_MS: u64 = 2_000;
+const DEFAULT_DRILL_DOWN_MAX_EVENTS: usize = 20;
+const MAX_DRILL_DOWN_EVENTS: usize = 100;
+
+/// Construction parameters for [`MemoryManager`].
+pub struct MemoryManagerInit {
+    /// Path to `memory.db` surfaced in `memory.status`.
+    pub db_path: PathBuf,
+    /// Persistence and search backend (`SqliteBackend` by default).
+    pub backend: Arc<dyn MemoryBackend>,
+    /// Dense embedding provider (`FallbackEmbedder` in Phase 1A, `LocalOnnxEmbedder` in Phase 1B).
+    pub embedder: Arc<dyn Embedder>,
+    /// Cross-encoder reranker (`FallbackReranker` in Phase 1A, `LocalOnnxReranker` in Phase 1B).
+    pub reranker: Arc<dyn Reranker>,
+    /// Metadata source fetching immutable `BotRecord.owner` on first sighting.
+    pub bot_meta_provider: Arc<dyn BotMetaProvider>,
+    /// Standalone fallback configuration used only when host declarative config is unavailable.
+    pub fallback_config: MemoryRuntimeConfig,
+}
+
+/// Top-level cognitive memory extension runtime implementing [`sdk::ExtensionHandler`].
+pub struct MemoryManager {
+    db_path: PathBuf,
+    backend: Arc<dyn MemoryBackend>,
+    embedder: Arc<dyn Embedder>,
+    reranker: Arc<dyn Reranker>,
+    acl: Arc<BankAclResolver>,
+    recall: Arc<RecallEngine>,
+    fallback_config: MemoryRuntimeConfig,
+    live_config: RwLock<MemoryRuntimeConfig>,
+    config_revision: AtomicU64,
+}
+
+impl std::fmt::Debug for MemoryManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemoryManager")
+            .field("db_path", &self.db_path)
+            .field(
+                "config_revision",
+                &self.config_revision.load(Ordering::Relaxed),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl MemoryManager {
+    /// Constructs a [`MemoryManager`] with explicit backend, embedder, reranker, and Bot metadata
+    /// providers (ideal for both production startup and deterministic tests).
+    #[must_use]
+    pub fn new(init: MemoryManagerInit) -> Self {
+        let acl = Arc::new(BankAclResolver::new(
+            Arc::clone(&init.backend),
+            init.bot_meta_provider,
+        ));
+        let recall = Arc::new(RecallEngine::new(
+            Arc::clone(&init.backend),
+            Arc::clone(&init.embedder),
+            Arc::clone(&init.reranker),
+        ));
+        let live_config = init.fallback_config.clone();
+        Self {
+            db_path: init.db_path,
+            backend: init.backend,
+            embedder: init.embedder,
+            reranker: init.reranker,
+            acl,
+            recall,
+            fallback_config: init.fallback_config,
+            live_config: RwLock::new(live_config),
+            config_revision: AtomicU64::new(0),
+        }
+    }
+
+    /// Convenience constructor wiring production defaults ([`GatewayBotMetaProvider`],
+    /// [`FallbackEmbedder`], and [`FallbackReranker`]).
+    #[must_use]
+    pub fn with_defaults(
+        db_path: PathBuf,
+        backend: Arc<dyn MemoryBackend>,
+        omachine: sdk::OMachineClient,
+        fallback_config: MemoryRuntimeConfig,
+    ) -> Self {
+        let embedder = Arc::new(FallbackEmbedder::new(fallback_config.embedder));
+        let reranker = Arc::new(FallbackReranker::new(fallback_config.reranker));
+        let bot_meta_provider = Arc::new(GatewayBotMetaProvider::new(omachine));
+        Self::new(MemoryManagerInit {
+            db_path,
+            backend,
+            embedder,
+            reranker,
+            bot_meta_provider,
+            fallback_config,
+        })
+    }
+
+    /// Returns the currently active validated [`MemoryRuntimeConfig`].
+    #[must_use]
+    pub fn current_config(&self) -> MemoryRuntimeConfig {
+        self.live_config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Returns the latest applied host declarative configuration revision (`0` if unmanaged).
+    #[inline]
+    #[must_use]
+    pub fn config_revision(&self) -> u64 {
+        self.config_revision.load(Ordering::Relaxed)
+    }
+
+    /// Builds the complete [`ExtensionRegistration`] handshake for `WS /v1/extension`.
+    #[must_use]
+    pub fn registration(source: Source) -> ExtensionRegistration {
+        ExtensionRegistration {
+            protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
+            source,
+            capability_groups: Self::capability_groups(),
+            skills: Vec::new(),
+            hooks: Self::hooks(),
+            signal_filter: Some(SignalFilter::topics([
+                SignalTopic::Events,
+                SignalTopic::Bots,
+            ])),
+            signal_specs: Self::signal_specs(),
+            control_services: Self::control_services(),
+        }
+    }
+
+    /// Declares the single symmetric `memory` capability group (`AgentExposure::Both`, with
+    /// `memory__forget` hard-guarded to `Actor::Foreground` via `ctx.actor()`).
+    #[must_use]
+    pub fn capability_groups() -> Vec<CapabilityGroup> {
+        vec![CapabilityGroup {
+            name: MEMORY_CAPABILITY_GROUP.to_owned(),
+            exposure: AgentExposure::Both,
+            claim: Some(
+                "Long-term cognitive memory: recall facts/decisions/preferences, drill down into exact tape events, record explicit memories, and (Foreground only) forget stale memories."
+                    .to_owned(),
+            ),
+            instructions: Some(
+                "Use memory__recall for deeper search beyond automatic recalled_memory snippets, memory__drill_down(memory_id) to inspect exact original transcript events, and memory__remember to persist durable facts into an allowed bank. Note: memory__forget is restricted strictly to Foreground."
+                    .to_owned(),
+            ),
+            entries: vec![
+                CapabilitySpec {
+                    name: TOOL_RECALL.to_owned(),
+                    description: "Search long-term memory across your permitted banks using hybrid semantic, lexical, graph, and temporal recall.".to_owned(),
+                    params_schema: json!({
+                        "type": "object",
+                        "properties": {
+                            "query": { "type": "string", "description": "Natural-language search query" },
+                            "bank": { "type": "string", "description": "Optional bank path or '<prefix>/*' pattern" },
+                            "kind": { "type": "string", "enum": ["world", "experience", "observation"] },
+                            "tags": { "type": "array", "items": { "type": "string" } },
+                            "since_ms": { "type": "integer", "description": "Optional inclusive lower Unix epoch ms bound" },
+                            "until_ms": { "type": "integer", "description": "Optional inclusive upper Unix epoch ms bound" },
+                            "include_historical": { "type": "boolean", "default": false },
+                            "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 8 }
+                        },
+                        "required": ["query"],
+                        "additionalProperties": false
+                    }),
+                    locks: Vec::new(),
+                    interrupt_policy: InterruptPolicy::Cancel,
+                },
+                CapabilitySpec {
+                    name: TOOL_DRILL_DOWN.to_owned(),
+                    description: "Fetch the exact lossless EventStore transcript slice backing a recalled memory_id or episode_id.".to_owned(),
+                    params_schema: json!({
+                        "type": "object",
+                        "properties": {
+                            "memory_id": { "type": "string", "description": "Target memory ID (e.g. mem_...)" },
+                            "episode_id": { "type": "string", "description": "Target episode ID (e.g. ep_...)" },
+                            "max_events": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 }
+                        },
+                        "additionalProperties": false
+                    }),
+                    locks: Vec::new(),
+                    interrupt_policy: InterruptPolicy::Cancel,
+                },
+                CapabilitySpec {
+                    name: TOOL_REMEMBER.to_owned(),
+                    description: "Explicitly store a durable self-contained fact, preference, or finding into an ACL-permitted memory bank (Foreground defaults to 'self/private'; specialist Bots default to 'bot/<self>').".to_owned(),
+                    params_schema: json!({
+                        "type": "object",
+                        "properties": {
+                            "content": { "type": "string", "description": "Self-contained narrative statement to remember" },
+                            "bank": { "type": "string", "description": "Optional target hierarchical bank path (e.g. 'self/private', 'self/prefs', 'work/project')" },
+                            "kind": { "type": "string", "enum": ["world", "experience", "observation"], "default": "world" },
+                            "tags": { "type": "array", "items": { "type": "string" } },
+                            "entities": { "type": "array", "items": { "type": "string" } },
+                            "valid_from_ms": { "type": "integer", "description": "Optional Unix epoch ms when this fact became valid" }
+                        },
+                        "required": ["content"],
+                        "additionalProperties": false
+                    }),
+                    locks: Vec::new(),
+                    interrupt_policy: InterruptPolicy::Atomic,
+                },
+                CapabilitySpec {
+                    name: TOOL_FORGET.to_owned(),
+                    description: "Foreground only: soft-invalidate an active memory by memory_id or search query (rejected for specialist Bots).".to_owned(),
+                    params_schema: json!({
+                        "type": "object",
+                        "properties": {
+                            "memory_id": { "type": "string", "description": "Exact memory ID to invalidate" },
+                            "query": { "type": "string", "description": "Search query identifying the memory to invalidate when memory_id is omitted" },
+                            "bank": { "type": "string", "description": "Optional bank scope when locating by query" },
+                            "reason": { "type": "string", "description": "Optional note explaining why this memory is forgotten" }
+                        },
+                        "additionalProperties": false
+                    }),
+                    locks: Vec::new(),
+                    interrupt_policy: InterruptPolicy::Atomic,
+                },
+            ],
+        }]
+    }
+
+    /// Declares the 3 named `BotPolicy`-filterable `BeforeInfer` hooks (`FailOpen`).
+    #[must_use]
+    pub fn hooks() -> Vec<HookMeta> {
+        vec![
+            HookMeta::new(HOOK_RECALL_SELF, HookPoint::BeforeInfer)
+                .with_priority(10)
+                .with_timeout_ms(BEFORE_INFER_HOOK_TIMEOUT_MS)
+                .with_on_error(HookFailurePolicy::FailOpen),
+            HookMeta::new(HOOK_RECALL_SHARED, HookPoint::BeforeInfer)
+                .with_priority(20)
+                .with_timeout_ms(BEFORE_INFER_HOOK_TIMEOUT_MS)
+                .with_on_error(HookFailurePolicy::FailOpen),
+            HookMeta::new(HOOK_RECALL_BOT, HookPoint::BeforeInfer)
+                .with_priority(30)
+                .with_timeout_ms(BEFORE_INFER_HOOK_TIMEOUT_MS)
+                .with_on_error(HookFailurePolicy::FailOpen),
+        ]
+    }
+
+    /// Declares the Phase 1A live custom `SignalSpec` catalog (`memory.updated`, `memory.forgotten`).
+    #[must_use]
+    pub fn signal_specs() -> Vec<SignalSpec> {
+        vec![
+            SignalSpec::new(SIGNAL_UPDATED)
+                .with_description("Emitted when an explicit memory is created or reinforced"),
+            SignalSpec::new(SIGNAL_FORGOTTEN)
+                .with_description("Emitted when an active memory is bi-temporally invalidated"),
+        ]
+    }
+
+    /// Declares the self-described Phase 1A `memory.*` Control Plane service (10 live actions).
+    #[must_use]
+    pub fn control_services() -> Vec<ControlServiceSpec> {
+        vec![
+            ControlServiceSpec::new(MEMORY_CONTROL_NAMESPACE)
+                .with_description(
+                    "Cognitive long-term memory inspection, search/explain diagnostics, explicit writes, and semantic-free Bot bank ACL management",
+                )
+                .with_actions(vec![
+                    ControlActionSpec::new(
+                        CONTROL_STATUS,
+                        "Return live SQLite counts, cache readiness, provider status, and active config",
+                    ),
+                    ControlActionSpec::new(
+                        CONTROL_TEST_CONFIG,
+                        "Health probe backing ext.config.test (SQLite integrity + provider readiness)",
+                    ),
+                    ControlActionSpec::new(
+                        CONTROL_SEARCH,
+                        "Run hybrid cognitive recall with optional per-channel explain diagnostics",
+                    ),
+                    ControlActionSpec::new(
+                        CONTROL_LIST,
+                        "List stored memories filtered by bank, kind, tag, and active/historical status",
+                    ),
+                    ControlActionSpec::new(
+                        CONTROL_INSPECT,
+                        "Inspect one memory record with linked entities, graph edges, and episode evidence",
+                    ),
+                    ControlActionSpec::new(
+                        CONTROL_REMEMBER,
+                        "Write an explicit operator memory with write-time deduplication",
+                    ),
+                    ControlActionSpec::new(
+                        CONTROL_FORGET,
+                        "Bi-temporally soft-invalidate a memory by ID or query",
+                    ),
+                    ControlActionSpec::new(
+                        CONTROL_ACL_GET,
+                        "Read explicit bot_bank_acl rules and resolved effective read/write banks for a Bot",
+                    ),
+                    ControlActionSpec::new(
+                        CONTROL_ACL_SET,
+                        "Atomically grant, revoke, or replace bank ACL patterns for a specialist Bot",
+                    ),
+                    ControlActionSpec::new(
+                        CONTROL_BANK_LIST,
+                        "List all distinct hierarchical memory banks with active and historical counts",
+                    ),
+                ]),
+        ]
+    }
+
+    async fn handle_before_infer(
+        &self,
+        hook_id: &str,
+        payload: BeforeInferPayload,
+    ) -> Result<HookOutput> {
+        let query_text = extract_parts_text(&payload.trigger_parts);
+        if query_text.trim().is_empty() || payload.remaining_bytes == 0 {
+            return Ok(HookOutput::BeforeInfer(BeforeInferOutput::default()));
+        }
+
+        let access = self.acl.resolve_actor(&payload.actor).await?;
+        let known_banks: Vec<String> = self
+            .backend
+            .list_banks()
+            .await?
+            .into_iter()
+            .map(|b| b.bank)
+            .collect();
+        let allowed_patterns = access.hook_read_patterns(hook_id, &payload.actor, &known_banks);
+        if allowed_patterns.is_empty() {
+            return Ok(HookOutput::BeforeInfer(BeforeInferOutput::default()));
+        }
+
+        let cfg = self.current_config();
+        let budget = payload.remaining_bytes.min(cfg.max_inject_bytes);
+        let resp = self
+            .recall
+            .search(&RecallQuery {
+                query: query_text,
+                actor_key: Some(actor_key(&payload.actor)),
+                opts: CandidateQueryOpts {
+                    allowed_bank_patterns: allowed_patterns,
+                    requested_bank_pattern: None,
+                    kind: None,
+                    tags: Vec::new(),
+                    since_ms: None,
+                    until_ms: None,
+                    include_historical: false,
+                    limit: 6,
+                },
+                now_ms: payload.now_ms,
+                recency_alpha: cfg.recency_alpha,
+                allow_fast_skip: true,
+                use_coreference: true,
+                explain: false,
+                limit: 6,
+            })
+            .await?;
+
+        let inject_texts = if resp.abstained || resp.hits.is_empty() {
+            Vec::new()
+        } else {
+            pack_recalled_memory_xml(&resp.hits, budget)
+                .into_iter()
+                .collect()
+        };
+
+        Ok(HookOutput::BeforeInfer(BeforeInferOutput { inject_texts }))
+    }
+
+    async fn handle_cap_recall(
+        &self,
+        args: Value,
+        ctx: &ExtensionCallContext,
+    ) -> Result<Vec<Part>> {
+        let req: CapRecallArgs = decode_args(TOOL_RECALL, args)?;
+        let actor = require_actor(ctx)?;
+        if let Some(ref bank_pat) = req.bank {
+            validate_bank_pattern(bank_pat)?;
+        }
+
+        let access = self.acl.resolve_actor(actor).await?;
+        let cfg = self.current_config();
+        let now_ms = current_unix_ms();
+        let limit = req.limit.unwrap_or(8).clamp(1, 50);
+
+        let resp = self
+            .recall
+            .search(&RecallQuery {
+                query: req.query,
+                actor_key: Some(actor_key(actor)),
+                opts: CandidateQueryOpts {
+                    allowed_bank_patterns: access.read_patterns,
+                    requested_bank_pattern: req.bank,
+                    kind: req.kind,
+                    tags: req.tags,
+                    since_ms: req.since_ms,
+                    until_ms: req.until_ms,
+                    include_historical: req.include_historical,
+                    limit,
+                },
+                now_ms,
+                recency_alpha: cfg.recency_alpha,
+                allow_fast_skip: false,
+                use_coreference: false,
+                explain: false,
+                limit,
+            })
+            .await?;
+
+        if !resp.hits.is_empty() {
+            let hit_ids: Vec<String> = resp.hits.iter().map(|h| h.memory.id.clone()).collect();
+            let _ = self.backend.touch_accessed(&hit_ids, now_ms).await;
+        }
+
+        let encoded = serde_json::to_string_pretty(&resp)
+            .map_err(|err| MemoryError::Storage(format!("serialize recall response: {err}")))?;
+        Ok(vec![Part::text(encoded)])
+    }
+
+    async fn handle_cap_drill_down(
+        &self,
+        args: Value,
+        ctx: &ExtensionCallContext,
+    ) -> Result<Vec<Part>> {
+        let req: CapDrillDownArgs = decode_args(TOOL_DRILL_DOWN, args)?;
+        let actor = require_actor(ctx)?;
+        let max_events = req
+            .max_events
+            .unwrap_or(DEFAULT_DRILL_DOWN_MAX_EVENTS)
+            .clamp(1, MAX_DRILL_DOWN_EVENTS);
+
+        let (stream_key, start_event_id, end_event_id, bank_for_acl) =
+            if let Some(ref memory_id) = req.memory_id {
+                let detail = self.backend.get_memory(memory_id).await?.ok_or_else(|| {
+                    MemoryError::NotFound(format!("memory '{memory_id}' not found"))
+                })?;
+                let stream = detail.memory.stream_key.clone().ok_or_else(|| {
+                    MemoryError::NotFound(format!("memory '{memory_id}' has no tape event pointer"))
+                })?;
+                let start = detail.memory.start_event_id.ok_or_else(|| {
+                    MemoryError::NotFound(format!(
+                        "memory '{memory_id}' has no start_event_id pointer"
+                    ))
+                })?;
+                let end = detail.memory.end_event_id.unwrap_or(start);
+                (stream, start, end, Some(detail.memory.bank))
+            } else if let Some(ref episode_id) = req.episode_id {
+                let ep = self.backend.get_episode(episode_id).await?.ok_or_else(|| {
+                    MemoryError::NotFound(format!("episode '{episode_id}' not found"))
+                })?;
+                // Episodes without a specific memory bank require Foreground or matching Bot stream.
+                let bank_hint = ep
+                    .bot_id
+                    .as_ref()
+                    .map_or_else(|| BANK_SELF_PRIVATE.to_owned(), bot_private_bank);
+                (
+                    ep.stream_key,
+                    ep.start_event_id,
+                    ep.end_event_id,
+                    Some(bank_hint),
+                )
+            } else {
+                return Err(MemoryError::InvalidArgument(
+                    "drill_down requires either 'memory_id' or 'episode_id'".to_owned(),
+                ));
+            };
+
+        if let Some(ref bank) = bank_for_acl {
+            self.acl.require_read(actor, bank).await?;
+        }
+
+        let since_id = start_event_id.saturating_sub(1);
+        let page = ctx
+            .omachine()
+            .timeline()
+            .events_since(&stream_key, since_id, Some(max_events))
+            .await
+            .map_err(|err| MemoryError::Transport(format!("event.list '{stream_key}': {err}")))?;
+
+        let slice: Vec<&Event> = page
+            .events
+            .iter()
+            .filter(|ev| ev.id >= start_event_id && ev.id <= end_event_id)
+            .collect();
+
+        let payload = json!({
+            "stream_key": stream_key,
+            "start_event_id": start_event_id,
+            "end_event_id": end_event_id,
+            "count": slice.len(),
+            "events": slice,
+        });
+        let text = serde_json::to_string_pretty(&payload)
+            .map_err(|err| MemoryError::Storage(format!("serialize drill_down response: {err}")))?;
+        Ok(vec![Part::text(text)])
+    }
+
+    async fn handle_cap_remember(
+        &self,
+        args: Value,
+        ctx: &ExtensionCallContext,
+    ) -> Result<Vec<Part>> {
+        let req: MemoryRememberRequest = decode_args(TOOL_REMEMBER, args)?;
+        let actor = require_actor(ctx)?;
+        let target_bank = req.bank.clone().unwrap_or_else(|| match actor {
+            Actor::Bot { id, .. } => bot_private_bank(id),
+            Actor::Foreground | Actor::Control { .. } | Actor::Extension { .. } => {
+                BANK_SELF_PRIVATE.to_owned()
+            }
+        });
+        self.acl.require_write(actor, &target_bank).await?;
+
+        let response = self
+            .write_explicit_memory(req, target_bank, actor_key(actor), Some(ctx))
+            .await?;
+        let text = serde_json::to_string_pretty(&response)
+            .map_err(|err| MemoryError::Storage(format!("serialize remember response: {err}")))?;
+        Ok(vec![Part::text(text)])
+    }
+
+    async fn handle_cap_forget(
+        &self,
+        args: Value,
+        ctx: &ExtensionCallContext,
+    ) -> Result<Vec<Part>> {
+        let actor = require_actor(ctx)?;
+        if !matches!(actor, Actor::Foreground) {
+            return Err(MemoryError::Unauthorized(
+                "memory__forget is restricted strictly to Foreground".to_owned(),
+            ));
+        }
+        let req: MemoryForgetRequest = decode_args(TOOL_FORGET, args)?;
+        let response = self.execute_forget(req, Some(ctx)).await?;
+        let text = serde_json::to_string_pretty(&response)
+            .map_err(|err| MemoryError::Storage(format!("serialize forget response: {err}")))?;
+        Ok(vec![Part::text(text)])
+    }
+
+    async fn write_explicit_memory(
+        &self,
+        req: MemoryRememberRequest,
+        bank: String,
+        source_actor: String,
+        ctx: Option<&ExtensionCallContext>,
+    ) -> Result<MemoryRememberResponse> {
+        let now_ms = current_unix_ms();
+        let passages = [req.content.clone()];
+        let embeddings = self.embedder.embed_passages(&passages).await?;
+        let embedding = embeddings.into_iter().next().flatten();
+
+        let outcome = self
+            .backend
+            .remember(WriteMemoryInput {
+                bank,
+                kind: req.kind,
+                content: req.content,
+                tags: req.tags,
+                entities: req.entities,
+                origin: MemoryOrigin::Explicit,
+                source_actor,
+                confidence: 1.0,
+                valid_from_ms: req.valid_from_ms.or(Some(now_ms)),
+                ingested_at_ms: now_ms,
+                episode_id: None,
+                stream_key: req.stream_key,
+                start_event_id: req.start_event_id,
+                end_event_id: req.end_event_id,
+                embedding,
+                calibration: self.embedder.calibration(),
+            })
+            .await?;
+
+        if let Some(call_ctx) = ctx {
+            let signal_payload = json!({
+                "memory_id": outcome.memory.id,
+                "bank": outcome.memory.bank,
+                "kind": outcome.memory.kind,
+                "created": outcome.created,
+            });
+            if let Err(err) = call_ctx.emit_signal(SIGNAL_UPDATED, signal_payload).await {
+                debug!(error = %err, "non-fatal: failed to emit memory.updated signal");
+            }
+        }
+
+        Ok(MemoryRememberResponse {
+            memory: outcome.memory,
+            created: outcome.created,
+            edges_created: outcome.edges_created,
+        })
+    }
+
+    async fn execute_forget(
+        &self,
+        req: MemoryForgetRequest,
+        ctx: Option<&ExtensionCallContext>,
+    ) -> Result<MemoryForgetResponse> {
+        let now_ms = current_unix_ms();
+        let target_id = if let Some(id) = req.memory_id {
+            id
+        } else if let Some(query) = req.query {
+            if let Some(ref bank_pat) = req.bank {
+                validate_bank_pattern(bank_pat)?;
+            }
+            let cfg = self.current_config();
+            let search = self
+                .recall
+                .search(&RecallQuery {
+                    query,
+                    actor_key: None,
+                    opts: CandidateQueryOpts {
+                        allowed_bank_patterns: vec!["*".to_owned()],
+                        requested_bank_pattern: req.bank,
+                        kind: None,
+                        tags: Vec::new(),
+                        since_ms: None,
+                        until_ms: None,
+                        include_historical: false,
+                        limit: 1,
+                    },
+                    now_ms,
+                    recency_alpha: cfg.recency_alpha,
+                    allow_fast_skip: false,
+                    use_coreference: false,
+                    explain: false,
+                    limit: 1,
+                })
+                .await?;
+            search
+                .hits
+                .into_iter()
+                .next()
+                .map(|h| h.memory.id)
+                .ok_or_else(|| {
+                    MemoryError::NotFound("no active memory matched forget query".to_owned())
+                })?
+        } else {
+            return Err(MemoryError::InvalidArgument(
+                "forget requires either 'memory_id' or 'query'".to_owned(),
+            ));
+        };
+
+        let outcome = self
+            .backend
+            .forget(ForgetMemoryInput {
+                memory_id: target_id,
+                now_ms,
+                superseded_by: None,
+            })
+            .await?;
+
+        if outcome.invalidated
+            && let Some(call_ctx) = ctx
+        {
+            let payload = json!({
+                "memory_id": outcome.memory_id,
+                "bank": outcome.bank,
+                "valid_to_ms": outcome.valid_to_ms,
+                "reason": req.reason,
+            });
+            if let Err(err) = call_ctx.emit_signal(SIGNAL_FORGOTTEN, payload).await {
+                debug!(error = %err, "non-fatal: failed to emit memory.forgotten signal");
+            }
+        }
+
+        Ok(MemoryForgetResponse {
+            memory_id: outcome.memory_id,
+            bank: outcome.bank,
+            valid_to_ms: outcome.valid_to_ms,
+            invalidated: outcome.invalidated,
+        })
+    }
+
+    async fn handle_control_status(&self) -> Result<Value> {
+        let stats = self.backend.stats().await?;
+        let report = MemoryStatusReport {
+            backend: stats.backend,
+            db_path: self.db_path.display().to_string(),
+            db_bytes: stats.db_bytes,
+            schema_version: stats.schema_version,
+            active_memories: stats.active_memories,
+            historical_memories: stats.historical_memories,
+            entities: stats.entities,
+            edges: stats.edges,
+            banks: stats.banks,
+            embeddings_ready: stats.embeddings_ready,
+            embeddings_pending: stats.embeddings_pending,
+            embedder_status: self.embedder.status(),
+            reranker_status: self.reranker.status(),
+            config_revision: self.config_revision(),
+            config: self.current_config(),
+        };
+        encode_json(&report)
+    }
+
+    async fn handle_control_test_config(&self) -> Result<Value> {
+        let health = self.backend.health_check().await?;
+        let cfg = self.current_config();
+        cfg.validate()?;
+        let emb_status = self.embedder.status();
+        let rerank_status = self.reranker.status();
+        let report = MemoryConfigTestReport {
+            ok: true,
+            message: format!(
+                "sqlite v{} healthy ({} active memories; embedder={}, reranker={})",
+                health.schema_version,
+                health.active_memories,
+                emb_status.label(),
+                rerank_status.label(),
+            ),
+            config_revision: self.config_revision(),
+            backend: health.backend,
+            schema_version: health.schema_version,
+            active_memories: health.active_memories,
+            embedder_status: emb_status,
+            reranker_status: rerank_status,
+        };
+        encode_json(&report)
+    }
+
+    async fn handle_control_search(&self, payload: Value) -> Result<Value> {
+        let req: MemorySearchRequest = decode_args(CONTROL_SEARCH, payload)?;
+        if let Some(ref bank_pat) = req.bank {
+            validate_bank_pattern(bank_pat)?;
+        }
+        let allowed_patterns = if let Some(ref bot_id) = req.as_bot {
+            self.acl.resolve_bot(bot_id).await?.read_patterns
+        } else {
+            vec!["*".to_owned()]
+        };
+        let cfg = self.current_config();
+        let limit = req.limit.unwrap_or(8).clamp(1, 50);
+        let resp = self
+            .recall
+            .search(&RecallQuery {
+                query: req.query,
+                actor_key: req.as_bot.as_ref().map(|id| format!("bot:{id}")),
+                opts: CandidateQueryOpts {
+                    allowed_bank_patterns: allowed_patterns,
+                    requested_bank_pattern: req.bank,
+                    kind: req.kind,
+                    tags: req.tags,
+                    since_ms: req.since_ms,
+                    until_ms: req.until_ms,
+                    include_historical: req.include_historical,
+                    limit,
+                },
+                now_ms: current_unix_ms(),
+                recency_alpha: cfg.recency_alpha,
+                allow_fast_skip: false,
+                use_coreference: false,
+                explain: req.explain,
+                limit,
+            })
+            .await?;
+        encode_json(&resp)
+    }
+
+    async fn handle_control_acl_get(&self, payload: Value) -> Result<Value> {
+        let req: MemoryAclGetRequest = decode_args(CONTROL_ACL_GET, payload)?;
+        let access = self.acl.resolve_bot(&req.bot_id).await?;
+        let resp = MemoryAclGetResponse {
+            bot_id: req.bot_id,
+            bot_owner: access.bot_owner,
+            default_deny: access.default_deny,
+            explicit_rules: access.explicit_rules,
+            effective_read_patterns: access.read_patterns,
+            effective_write_patterns: access.write_patterns,
+        };
+        encode_json(&resp)
+    }
+
+    async fn handle_control_acl_set(
+        &self,
+        payload: Value,
+        ctx: &ExtensionCallContext,
+    ) -> Result<Value> {
+        let req: MemoryAclSetRequest = decode_args(CONTROL_ACL_SET, payload)?;
+        let default_source = ctx.actor().map_or_else(|| "operator".to_owned(), actor_key);
+        let rules = self
+            .backend
+            .set_bot_acl(&req, &default_source, current_unix_ms())
+            .await?;
+        encode_json(&MemoryAclSetResponse {
+            bot_id: req.bot_id,
+            explicit_rules: rules,
+        })
+    }
+}
+
+#[async_trait]
+impl ExtensionHandler for MemoryManager {
+    async fn on_config_changed(&self, snapshot: Arc<ExtensionConfigSnapshot>) {
+        let resolved = MemoryRuntimeConfig::resolve(&snapshot, &self.fallback_config);
+        self.embedder.set_mode(resolved.embedder);
+        self.reranker.set_mode(resolved.reranker);
+        {
+            let mut guard = self
+                .live_config
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = resolved.clone();
+        }
+        self.config_revision
+            .store(snapshot.revision, Ordering::Relaxed);
+        info!(
+            revision = snapshot.revision,
+            mode = %resolved.mode,
+            embedder = %resolved.embedder,
+            reranker = %resolved.reranker,
+            max_inject_bytes = resolved.max_inject_bytes,
+            "applied hot memory configuration snapshot"
+        );
+    }
+
+    async fn invoke_hook(
+        &self,
+        hook_id: &str,
+        input: HookInput,
+        _ctx: ExtensionCallContext,
+    ) -> std::result::Result<HookOutput, ExtensionHandlerError> {
+        match (hook_id, input) {
+            (
+                HOOK_RECALL_SELF | HOOK_RECALL_SHARED | HOOK_RECALL_BOT,
+                HookInput::BeforeInfer(payload),
+            ) => self
+                .handle_before_infer(hook_id, payload)
+                .await
+                .map_err(ExtensionHandlerError::from),
+            _ => Err(ExtensionHandlerError::not_found(format!(
+                "unhandled memory hook '{hook_id}'"
+            ))),
+        }
+    }
+
+    async fn invoke_capability(
+        &self,
+        group: &str,
+        name: &str,
+        args: Value,
+        ctx: ExtensionCallContext,
+    ) -> std::result::Result<Vec<Part>, ExtensionHandlerError> {
+        if group != MEMORY_CAPABILITY_GROUP {
+            return Err(ExtensionHandlerError::not_found(format!(
+                "unknown memory capability group '{group}'"
+            )));
+        }
+        let res = match name {
+            TOOL_RECALL => self.handle_cap_recall(args, &ctx).await,
+            TOOL_DRILL_DOWN => self.handle_cap_drill_down(args, &ctx).await,
+            TOOL_REMEMBER => self.handle_cap_remember(args, &ctx).await,
+            TOOL_FORGET => self.handle_cap_forget(args, &ctx).await,
+            _ => {
+                return Err(ExtensionHandlerError::not_found(format!(
+                    "unknown memory capability '{group}.{name}'"
+                )));
+            }
+        };
+        res.map_err(ExtensionHandlerError::from)
+    }
+
+    async fn on_signal(&self, signal: Signal, _ctx: ExtensionSignalContext) {
+        match signal {
+            Signal::EventAppended { event } => {
+                if let EventKind::User { parts } = &event.kind {
+                    let key = match &event.stream {
+                        EventStream::Foreground | EventStream::Channel(_) => {
+                            "foreground".to_owned()
+                        }
+                        EventStream::Bot(bot_id) => format!("bot:{bot_id}"),
+                    };
+                    let text = extract_parts_text(parts);
+                    if !text.is_empty() {
+                        self.recall.coreference_window().record_turn(&key, &text);
+                    }
+                }
+            }
+            Signal::BotStatusChanged { bot_id, .. } => {
+                self.acl.invalidate_bot(&bot_id);
+            }
+            _ => {}
+        }
+    }
+
+    async fn invoke_control(
+        &self,
+        namespace: &str,
+        action: &str,
+        payload: Value,
+        ctx: ExtensionCallContext,
+    ) -> std::result::Result<Value, ExtensionHandlerError> {
+        if namespace != MEMORY_CONTROL_NAMESPACE {
+            return Err(ExtensionHandlerError::not_found(format!(
+                "unknown control namespace '{namespace}'"
+            )));
+        }
+        let res = match action {
+            CONTROL_STATUS => self.handle_control_status().await,
+            CONTROL_TEST_CONFIG => self.handle_control_test_config().await,
+            CONTROL_SEARCH => self.handle_control_search(payload).await,
+            CONTROL_LIST => {
+                let req: MemoryListRequest = decode_args(CONTROL_LIST, payload)?;
+                let resp = self.backend.list_memories(&req).await?;
+                encode_json(&resp)
+            }
+            CONTROL_INSPECT => {
+                let req: MemoryInspectRequest = decode_args(CONTROL_INSPECT, payload)?;
+                let detail = self
+                    .backend
+                    .get_memory(&req.memory_id)
+                    .await?
+                    .ok_or_else(|| {
+                        MemoryError::NotFound(format!("memory '{}' not found", req.memory_id))
+                    })?;
+                encode_json(&MemoryInspectResponse { detail })
+            }
+            CONTROL_REMEMBER => {
+                let req: MemoryRememberRequest = decode_args(CONTROL_REMEMBER, payload)?;
+                let bank = req
+                    .bank
+                    .clone()
+                    .unwrap_or_else(|| BANK_SELF_PRIVATE.to_owned());
+                let source = ctx
+                    .actor()
+                    .map_or_else(|| "control:operator".to_owned(), actor_key);
+                let resp = self
+                    .write_explicit_memory(req, bank, source, Some(&ctx))
+                    .await?;
+                encode_json(&resp)
+            }
+            CONTROL_FORGET => {
+                let req: MemoryForgetRequest = decode_args(CONTROL_FORGET, payload)?;
+                let resp = self.execute_forget(req, Some(&ctx)).await?;
+                encode_json(&resp)
+            }
+            CONTROL_ACL_GET => self.handle_control_acl_get(payload).await,
+            CONTROL_ACL_SET => self.handle_control_acl_set(payload, &ctx).await,
+            CONTROL_BANK_LIST => {
+                let banks = self.backend.list_banks().await?;
+                encode_json(&MemoryBankListResponse { banks })
+            }
+            _ => {
+                return Err(ExtensionHandlerError::not_found(format!(
+                    "unhandled control action '{namespace}.{action}'"
+                )));
+            }
+        };
+        if let Err(ref err) = res {
+            warn!(action = action, error = %err, "memory control action failed");
+        }
+        res.map_err(ExtensionHandlerError::from)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CapRecallArgs {
+    query: String,
+    #[serde(default)]
+    bank: Option<String>,
+    #[serde(default)]
+    kind: Option<MemoryKind>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    since_ms: Option<i64>,
+    #[serde(default)]
+    until_ms: Option<i64>,
+    #[serde(default)]
+    include_historical: bool,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CapDrillDownArgs {
+    #[serde(default)]
+    memory_id: Option<String>,
+    #[serde(default)]
+    episode_id: Option<String>,
+    #[serde(default)]
+    max_events: Option<usize>,
+}
+
+fn decode_args<T: DeserializeOwned>(op: &str, value: Value) -> Result<T> {
+    let normalized = if value.is_null() { json!({}) } else { value };
+    serde_json::from_value(normalized)
+        .map_err(|err| MemoryError::InvalidArgument(format!("invalid '{op}' arguments: {err}")))
+}
+
+fn encode_json<T: serde::Serialize>(val: &T) -> Result<Value> {
+    serde_json::to_value(val)
+        .map_err(|err| MemoryError::Storage(format!("encode response JSON: {err}")))
+}
+
+fn require_actor(ctx: &ExtensionCallContext) -> Result<&Actor> {
+    ctx.actor().ok_or_else(|| {
+        MemoryError::Unauthorized("missing kernel-injected actor identity".to_owned())
+    })
+}
+
+fn actor_key(actor: &Actor) -> String {
+    match actor {
+        Actor::Foreground => "foreground".to_owned(),
+        Actor::Bot { id, .. } => format!("bot:{id}"),
+        Actor::Control { source_id, .. } => format!("control:{source_id}"),
+        Actor::Extension { id } => format!("ext:{id}"),
+    }
+}
+
+fn extract_parts_text(parts: &[Part]) -> String {
+    let mut out = String::new();
+    for part in parts {
+        if let Part::Text { text } = part {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                let _ = write!(&mut out, "{trimmed}");
+            }
+        }
+    }
+    out
+}
+
+fn current_unix_ms() -> i64 {
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    i64::try_from(dur.as_millis()).unwrap_or(i64::MAX)
+}
