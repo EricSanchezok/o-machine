@@ -104,6 +104,10 @@ enum ObserverCommand {
     },
     ConfigUpdated(MemoryRuntimeConfig),
     Flush(oneshot::Sender<Result<()>>),
+    FlushForDream {
+        allow_in_explicit: bool,
+        reply: oneshot::Sender<Result<bool>>,
+    },
 }
 
 impl WarmObserver {
@@ -186,6 +190,22 @@ impl WarmObserver {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(ObserverCommand::Flush(reply_tx))
+            .map_err(|_| MemoryError::Transport("warm observer worker stopped".to_owned()))?;
+        reply_rx
+            .await
+            .map_err(|_| MemoryError::Transport("warm observer flush channel closed".to_owned()))?
+    }
+
+    /// Invoked by Cold Path `Dreamer` before sleep-time consolidation to ingest any pending tape
+    /// backlog under `auto` and `sleep_only` modes (no-ops with `Ok(false)` under `explicit_only`
+    /// unless `allow_in_explicit` is explicitly requested).
+    pub async fn flush_for_dream(&self, allow_in_explicit: bool) -> Result<bool> {
+        let (reply, reply_rx) = oneshot::channel();
+        self.tx
+            .send(ObserverCommand::FlushForDream {
+                allow_in_explicit,
+                reply,
+            })
             .map_err(|_| MemoryError::Transport("warm observer worker stopped".to_owned()))?;
         reply_rx
             .await
@@ -340,6 +360,26 @@ impl ObserverWorker {
                     self.bot_queue.clear();
                     self.bot_notes.clear();
                     Ok(())
+                };
+                if res.is_err() {
+                    self.schedule_retry();
+                } else {
+                    self.clear_retry();
+                }
+                let _ = reply.send(res);
+            }
+            ObserverCommand::FlushForDream {
+                allow_in_explicit,
+                reply,
+            } => {
+                let should_ingest =
+                    self.config.mode != MemoryMode::ExplicitOnly || allow_in_explicit;
+                let res = if should_ingest {
+                    self.fg_deadline = None;
+                    self.retry_deadline = None;
+                    self.flush_all_streams_now().await.map(|()| true)
+                } else {
+                    Ok(false)
                 };
                 if res.is_err() {
                     self.schedule_retry();

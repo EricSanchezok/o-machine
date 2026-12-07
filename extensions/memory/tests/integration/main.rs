@@ -358,7 +358,17 @@ impl MemoryE2eHarness {
         fallback_config: MemoryRuntimeConfig,
         debounce_override: Option<Duration>,
     ) -> Result<Self, Box<dyn Error>> {
-        Self::start_inner(root, fallback_config, true, debounce_override).await
+        let h = Self::start_inner(root, fallback_config, true, debounce_override).await?;
+        for _ in 0..400 {
+            if h.manager.registered_epoch() > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        if let Some(obs) = h.manager.observer() {
+            let _ = obs.flush_now().await;
+        }
+        Ok(h)
     }
 
     async fn start_inner(

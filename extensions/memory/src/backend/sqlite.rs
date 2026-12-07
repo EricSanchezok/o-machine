@@ -24,17 +24,24 @@ use tokio_rusqlite::Connection as AsyncWriterConnection;
 use crate::backend::cache::VectorCache;
 use crate::backend::graph::{DEFAULT_SPREAD_HOPS, GraphCache};
 use crate::backend::migrations::apply_migrations;
+use crate::backend::sqlite_cold::{
+    find_conflict_candidates_sync, find_observation_clusters_sync,
+    list_entity_alias_candidates_sync, list_memories_for_bank_pattern_sync,
+    list_mental_models_sync, list_recent_memories_since_sync, merge_entity_into_tx,
+    propagate_observation_provenance_tx, save_mental_model_tx, seed_default_mental_models,
+};
 use crate::backend::tokenize::{normalize_alias, normalize_content, tokenize_for_fts};
 use crate::backend::{
     BackendHealth, BackendStats, Bm25Hit, CandidateQueryOpts, EmbeddingBackfillItem,
     EmbeddingBackfillReport, ForgetMemoryInput, ForgetMemoryOutcome, GraphHit, MemoryBackend,
-    StreamCursor, UnembeddedMemory, WriteMemoryInput, WriteMemoryOutcome,
+    ObservationCluster, StreamCursor, UnembeddedMemory, WriteMemoryInput, WriteMemoryOutcome,
 };
 use crate::bank::{bank_pattern_matches, validate_bank_path, validate_bank_pattern};
 use crate::contract::{
     BankAclRule, BankPermission, BankSummary, EdgeKind, EntitySummary, EpisodeRecord,
     MAX_MEMORY_CONTENT_BYTES, MemoryAclSetRequest, MemoryDetail, MemoryEdgeRecord, MemoryError,
-    MemoryKind, MemoryListRequest, MemoryListResponse, MemoryOrigin, MemoryRecord, Result,
+    MemoryKind, MemoryListRequest, MemoryListResponse, MemoryOrigin, MemoryRecord,
+    MentalModelRecord, Result,
 };
 use crate::embed::{EmbeddingCalibration, decode_f32_le, dot_product, encode_f32_le, l2_normalize};
 use crate::util::{enforce_file_0600, ensure_dir_0700};
@@ -48,6 +55,7 @@ const MAX_ENTITY_COOCCURRENCE_EDGES: usize = 5;
 const MAX_SEMANTIC_EDGES_PER_WRITE: usize = 3;
 const META_KEY_EMBEDDING_MODEL: &str = "embedding_model";
 const META_KEY_EMBEDDING_DIM: &str = "embedding_dim";
+const META_KEY_LAST_DREAM_MS: &str = "dream_last_run_ms";
 
 /// SWMR WAL SQLite backend with synchronized pure safe-Rust [`VectorCache`] and [`GraphCache`].
 #[derive(Clone)]
@@ -89,6 +97,7 @@ impl SqliteBackend {
             .call(move |conn| -> Result<(u32, VectorCache, GraphCache)> {
                 configure_writer_connection(conn)?;
                 let version = apply_migrations(conn)?;
+                seed_default_mental_models(conn)?;
                 let (vcache, gcache) = hydrate_caches(conn)?;
                 Ok((version, vcache, gcache))
             })
@@ -204,6 +213,9 @@ impl MemoryBackend for SqliteBackend {
             banks,
             episodes,
             cursors_tracked,
+            mental_models,
+            mental_models_dirty,
+            last_dream_ms,
         ) = self
             .read_with(|conn| {
                 let active = query_count(
@@ -219,8 +231,29 @@ impl MemoryBackend for SqliteBackend {
                 let banks = query_count(conn, "SELECT COUNT(DISTINCT bank) FROM memories")?;
                 let episodes = query_count(conn, "SELECT COUNT(*) FROM episodes")?;
                 let cursors = query_count(conn, "SELECT COUNT(*) FROM stream_cursors")?;
+                let models = query_count(conn, "SELECT COUNT(*) FROM mental_models")?;
+                let models_dirty =
+                    query_count(conn, "SELECT COUNT(*) FROM mental_models WHERE dirty != 0")?;
+                let last_dream_ms: Option<i64> = conn
+                    .query_row(
+                        "SELECT value FROM memory_meta WHERE key = ?1",
+                        params![META_KEY_LAST_DREAM_MS],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                    .map_err(|err| MemoryError::Storage(format!("query last_dream_ms: {err}")))?
+                    .and_then(|s| s.parse::<i64>().ok());
                 Ok((
-                    active, historical, entities, edges, banks, episodes, cursors,
+                    active,
+                    historical,
+                    entities,
+                    edges,
+                    banks,
+                    episodes,
+                    cursors,
+                    models,
+                    models_dirty,
+                    last_dream_ms,
                 ))
             })
             .await?;
@@ -236,6 +269,9 @@ impl MemoryBackend for SqliteBackend {
             banks,
             episodes,
             cursors_tracked,
+            mental_models,
+            mental_models_dirty,
+            last_dream_ms,
             embeddings_ready,
             embeddings_pending: active_memories.saturating_sub(embeddings_ready),
         })
@@ -984,6 +1020,142 @@ impl MemoryBackend for SqliteBackend {
             embeddings_stored: commit.embeddings_stored,
             semantic_edges_created: commit.woven_edges.len(),
         })
+    }
+
+    async fn list_mental_models(&self) -> Result<Vec<MentalModelRecord>> {
+        self.read_with(|conn| list_mental_models_sync(conn)).await
+    }
+
+    async fn save_mental_model(&self, model: &MentalModelRecord) -> Result<()> {
+        let model = model.clone();
+        self.writer
+            .call(move |conn| -> Result<()> {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|err| {
+                        MemoryError::Storage(format!("begin save_mental_model tx: {err}"))
+                    })?;
+                save_mental_model_tx(&tx, &model)?;
+                tx.commit()
+                    .map_err(|err| MemoryError::Storage(format!("commit save_mental_model: {err}")))
+            })
+            .await
+            .map_err(map_writer_err)
+    }
+
+    async fn list_recent_memories_since(
+        &self,
+        since_ingested_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<MemoryRecord>> {
+        self.read_with(move |conn| list_recent_memories_since_sync(conn, since_ingested_ms, limit))
+            .await
+    }
+
+    async fn find_conflict_candidates(
+        &self,
+        target: &MemoryRecord,
+        limit: usize,
+    ) -> Result<Vec<MemoryRecord>> {
+        let target = target.clone();
+        self.read_with(move |conn| find_conflict_candidates_sync(conn, &target, limit))
+            .await
+    }
+
+    async fn list_entity_alias_candidates(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<(EntitySummary, EntitySummary)>> {
+        self.read_with(move |conn| list_entity_alias_candidates_sync(conn, limit))
+            .await
+    }
+
+    async fn merge_entity_into(&self, canonical_id: &str, duplicate_id: &str) -> Result<bool> {
+        let canonical = canonical_id.to_owned();
+        let duplicate = duplicate_id.to_owned();
+        let merged = self
+            .writer
+            .call(move |conn| -> Result<bool> {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|err| {
+                        MemoryError::Storage(format!("begin merge_entity_into tx: {err}"))
+                    })?;
+                let ok = merge_entity_into_tx(&tx, &canonical, &duplicate)?;
+                tx.commit().map_err(|err| {
+                    MemoryError::Storage(format!("commit merge_entity_into tx: {err}"))
+                })?;
+                Ok(ok)
+            })
+            .await
+            .map_err(map_writer_err)?;
+
+        if merged {
+            self.graph_cache
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .merge_entity(canonical_id, duplicate_id);
+        }
+        Ok(merged)
+    }
+
+    async fn find_observation_clusters(
+        &self,
+        min_items: usize,
+        max_clusters: usize,
+    ) -> Result<Vec<ObservationCluster>> {
+        self.read_with(move |conn| find_observation_clusters_sync(conn, min_items, max_clusters))
+            .await
+    }
+
+    async fn propagate_observation_provenance(
+        &self,
+        obs_id: &str,
+        source_memory_ids: &[String],
+        now_ms: i64,
+    ) -> Result<usize> {
+        let obs = obs_id.to_owned();
+        let sources = source_memory_ids.to_vec();
+        let linked = self
+            .writer
+            .call(move |conn| -> Result<Vec<(String, String)>> {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|err| {
+                        MemoryError::Storage(format!("begin observation provenance tx: {err}"))
+                    })?;
+                let edges = propagate_observation_provenance_tx(&tx, &obs, &sources, now_ms)?;
+                tx.commit().map_err(|err| {
+                    MemoryError::Storage(format!("commit observation provenance tx: {err}"))
+                })?;
+                Ok(edges)
+            })
+            .await
+            .map_err(map_writer_err)?;
+
+        if !linked.is_empty() {
+            let mut gcache = self
+                .graph_cache
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (src, dst) in &linked {
+                gcache.add_edge(src, dst, EdgeKind::Semantic, 0.90);
+            }
+        }
+        Ok(linked.len())
+    }
+
+    async fn list_memories_for_bank_pattern(
+        &self,
+        bank_pattern: &str,
+        include_historical: bool,
+        limit: usize,
+    ) -> Result<Vec<MemoryRecord>> {
+        let pattern = bank_pattern.to_owned();
+        self.read_with(move |conn| {
+            list_memories_for_bank_pattern_sync(conn, &pattern, include_historical, limit)
+        })
+        .await
     }
 }
 
@@ -1771,13 +1943,13 @@ fn hydrate_active_edges(conn: &Connection, gcache: &mut GraphCache) -> Result<()
     Ok(())
 }
 
-const MEMORY_SELECT_COLS: &str =
+pub(super) const MEMORY_SELECT_COLS: &str =
     "m.id, m.bank, m.kind, m.content, m.tags_json, m.origin, m.source_actor,
     m.confidence, m.access_count, m.last_accessed_ms, m.valid_from_ms, m.valid_to_ms,
     m.superseded_by, m.ingested_at_ms, m.episode_id, m.stream_key, m.start_event_id,
     m.end_event_id, (m.embedding IS NOT NULL)";
 
-fn decode_memory_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRecord> {
+pub(super) fn decode_memory_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRecord> {
     let kind_str: String = row.get(2)?;
     let tags_json: String = row.get(4)?;
     let origin_str: String = row.get(5)?;

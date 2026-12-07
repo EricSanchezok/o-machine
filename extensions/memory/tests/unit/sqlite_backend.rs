@@ -459,3 +459,146 @@ async fn sqlite_backend_warm_seams_episode_conflict_cursors_entities_and_causal_
     backend.close().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn sqlite_backend_cold_seams_models_conflicts_alias_merge_and_clusters() -> TestResult {
+    let dir = tempdir()?;
+    let backend = SqliteBackend::open(dir.path().join("cold.db")).await?;
+    let now_ms = 1_733_529_600_000_i64;
+
+    // 1. Standing mental_models seeded on open and marked dirty on bank writes.
+    let models = backend.list_mental_models().await?;
+    assert_eq!(models.len(), 2);
+    assert_eq!(models[0].slug, "self_prefs");
+    assert_eq!(models[1].slug, "self_private");
+    let mut clean_prefs = models[0].clone();
+    clean_prefs.dirty = false;
+    clean_prefs.compiled_md = "- Prefers espresso".to_owned();
+    backend.save_mental_model(&clean_prefs).await?;
+    assert_eq!(backend.stats().await?.mental_models_dirty, 1);
+
+    let mut explicit_pref = make_write("self/prefs", "User strictly prefers espresso", now_ms);
+    explicit_pref.origin = MemoryOrigin::Explicit;
+    explicit_pref.entities = vec!["Espresso".to_owned()];
+    let m_explicit = backend.remember(explicit_pref).await?.memory;
+    assert_eq!(backend.stats().await?.mental_models_dirty, 2);
+
+    // 2. Extracted memory must NOT get `origin = explicit` as a conflict supersession candidate.
+    let mut extracted_pref = make_write(
+        "self/prefs",
+        "User switched from espresso to tea",
+        now_ms + 1_000,
+    );
+    extracted_pref.origin = MemoryOrigin::Extracted;
+    extracted_pref.entities = vec!["Espresso".to_owned()];
+    let m_extracted = backend.remember(extracted_pref).await?.memory;
+    let cands_for_extracted = backend.find_conflict_candidates(&m_extracted, 5).await?;
+    assert!(cands_for_extracted.iter().all(|c| c.id != m_explicit.id));
+
+    let mut explicit_update = make_write(
+        "self/prefs",
+        "User explicitly switched from espresso to pour-over coffee",
+        now_ms + 2_000,
+    );
+    explicit_update.origin = MemoryOrigin::Explicit;
+    explicit_update.entities = vec!["Espresso".to_owned()];
+    let m_explicit_new = backend.remember(explicit_update).await?.memory;
+    let cands_for_explicit = backend.find_conflict_candidates(&m_explicit_new, 5).await?;
+    assert!(cands_for_explicit.iter().any(|c| c.id == m_explicit.id));
+
+    backend.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_backend_cold_entity_merge_and_observation_clusters() -> TestResult {
+    let dir = tempdir()?;
+    let backend = SqliteBackend::open(dir.path().join("cold_clusters.db")).await?;
+    let now_ms = 1_733_529_600_000_i64;
+
+    // Reversible same-kind entity alias consolidation keeps GraphCache synchronized.
+    let mut e1 = make_write("work/o-machine", "O-Machine kernel uses SQLite", now_ms);
+    e1.entities = vec!["O-Machine".to_owned()];
+    backend.remember(e1).await?;
+    let mut e2 = make_write(
+        "work/o-machine",
+        "O-Machine core runs headless",
+        now_ms + 1_000,
+    );
+    e2.entities = vec!["O-Machine core".to_owned()];
+    backend.remember(e2).await?;
+
+    let alias_pairs = backend.list_entity_alias_candidates(10).await?;
+    let pair = alias_pairs
+        .iter()
+        .find(|(a, b)| {
+            (a.canonical_name == "O-Machine" && b.canonical_name == "O-Machine core")
+                || (b.canonical_name == "O-Machine" && a.canonical_name == "O-Machine core")
+        })
+        .ok_or("expected O-Machine alias candidate pair")?;
+    assert!(backend.merge_entity_into(&pair.0.id, &pair.1.id).await?);
+    assert!(backend.matches_any_entity("O-Machine core").await);
+
+    // Observation clustering + evidence propagation + anti-recluster exclusion.
+    let ep = backend
+        .upsert_episode(&EpisodeRecord {
+            id: "ep_cluster_1".to_owned(),
+            stream_key: "foreground".to_owned(),
+            bot_id: None,
+            channel_id: None,
+            start_event_id: 1,
+            end_event_id: 3,
+            started_at_ms: now_ms,
+            ended_at_ms: now_ms + 500,
+            summary: "Cluster episode".to_owned(),
+            tags: vec![],
+            status: "active".to_owned(),
+        })
+        .await?;
+    let mut src_ids = Vec::new();
+    for i in 0..3_i64 {
+        let mut w = make_write(
+            "work/rust",
+            &format!("Rust workspace rule #{i}: zero unwrap in production"),
+            now_ms + 10_000 + i * 1_000,
+        );
+        w.tags = vec!["rust-style".to_owned()];
+        w.episode_id = Some(ep.id.clone());
+        src_ids.push(backend.remember(w).await?.memory.id);
+    }
+    let clusters = backend.find_observation_clusters(3, 4).await?;
+    let rust_cluster = clusters
+        .iter()
+        .find(|c| c.bank == "work/rust")
+        .ok_or("expected work/rust observation cluster")?;
+    assert_eq!(rust_cluster.memories.len(), 3);
+
+    let mut obs = make_write(
+        "work/rust",
+        "Observation: Rust workspace enforces strict unwrap-free hygiene.",
+        now_ms + 20_000,
+    );
+    obs.kind = MemoryKind::Observation;
+    let obs_mem = backend.remember(obs).await?.memory;
+    assert_eq!(
+        backend
+            .propagate_observation_provenance(&obs_mem.id, &src_ids, now_ms + 20_000)
+            .await?,
+        3
+    );
+    let obs_detail = backend
+        .get_memory(&obs_mem.id)
+        .await?
+        .ok_or("missing observation detail")?;
+    assert_eq!(obs_detail.evidence.len(), 1);
+    assert!(
+        backend
+            .find_observation_clusters(3, 4)
+            .await?
+            .iter()
+            .all(|c| c.bank != "work/rust")
+    );
+
+    backend.close().await?;
+    Ok(())
+}

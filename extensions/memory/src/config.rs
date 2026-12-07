@@ -24,8 +24,8 @@ use crate::contract::{
 pub const DEFAULT_MAX_INJECT_BYTES: usize = 4_096;
 /// Minimum permitted `Zone 3A` injection byte budget (`512` bytes).
 pub const MIN_MAX_INJECT_BYTES: usize = 512;
-/// Maximum permitted `Zone 3A` injection byte budget (`16_384` bytes).
-pub const MAX_MAX_INJECT_BYTES: usize = 16_384;
+/// Maximum permitted `Zone 3A` injection byte budget (`32_768` bytes).
+pub const MAX_MAX_INJECT_BYTES: usize = 32_768;
 /// Default gentle recency tie-break weight (`0.1`).
 pub const DEFAULT_RECENCY_ALPHA: f64 = 0.1;
 /// Minimum permitted gentle recency tie-break weight (`0.0`).

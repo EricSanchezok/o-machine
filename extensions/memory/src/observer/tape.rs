@@ -16,8 +16,8 @@ use crate::contract::MEMORY_CAPABILITY_GROUP;
 use crate::recall::is_trivial_ack;
 use crate::util::{format_utc_datetime, truncate_chars_ellipsis};
 
-/// Default maximum rendered character budget per extraction chunk (`<= 8,000` chars).
-pub const DEFAULT_MAX_CHUNK_CHARS: usize = 8_000;
+/// Default maximum rendered character budget per extraction chunk (`<= 12,000` chars).
+pub const DEFAULT_MAX_CHUNK_CHARS: usize = 12_000;
 /// Maximum preceding tape events included strictly as read-only coreference context.
 pub const PRIOR_CONTEXT_EVENTS: usize = 3;
 

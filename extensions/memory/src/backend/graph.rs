@@ -109,6 +109,32 @@ impl GraphCache {
         self.adj.retain(|_, neighbors| !neighbors.is_empty());
     }
 
+    /// Rebinds all cached aliases and memory memberships from `duplicate_id` into `canonical_id`
+    /// after reversible entity alias consolidation in SQLite.
+    pub fn merge_entity(&mut self, canonical_id: &str, duplicate_id: &str) {
+        if canonical_id == duplicate_id {
+            return;
+        }
+        for target in self.alias_to_entity.values_mut() {
+            if target == duplicate_id {
+                canonical_id.clone_into(target);
+            }
+        }
+        if let Some(moved_mems) = self.entity_to_memories.remove(duplicate_id) {
+            let dest = self
+                .entity_to_memories
+                .entry(canonical_id.to_owned())
+                .or_default();
+            for mem_id in moved_mems {
+                dest.insert(mem_id.clone());
+                if let Some(ents) = self.memory_to_entities.get_mut(&mem_id) {
+                    ents.remove(duplicate_id);
+                    ents.insert(canonical_id.to_owned());
+                }
+            }
+        }
+    }
+
     /// Evicts a forgotten or superseded memory from active traversal and entity indices.
     pub fn evict_memory(&mut self, memory_id: &str) {
         self.active_bank.remove(memory_id);

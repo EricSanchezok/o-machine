@@ -245,6 +245,17 @@ async fn run_status(client: &OMachineClient, json_mode: bool, color: ColorMode) 
             ),
         ),
         (
+            "Mental Models",
+            format!(
+                "{} standing ({} dirty; last_dream_ms={})",
+                report.mental_models,
+                report.mental_models_dirty,
+                report
+                    .last_dream_ms
+                    .map_or_else(|| "never".to_owned(), |ts| ts.to_string()),
+            ),
+        ),
+        (
             "Embeddings",
             format!(
                 "{} ready, {} pending ({}; model={})",

@@ -354,6 +354,7 @@ async fn extension_plane_e2e_warm_bot_milestone_hard_acl_clamping_and_dynamic_gr
         )
         .await?;
 
+    let _ = h.wait_bot_idle(&bot.id, 1).await?;
     let sig1 = next_ingested_signal(&mut sig_sub, &bot_stream).await?;
     assert_eq!(sig1.payload["created"].as_u64(), Some(2));
     assert_bank_count(&h, "self/*", 0).await?;

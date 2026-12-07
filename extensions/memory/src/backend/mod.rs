@@ -9,6 +9,7 @@ pub mod cache;
 pub mod graph;
 pub mod migrations;
 pub mod sqlite;
+mod sqlite_cold;
 pub mod tokenize;
 
 use async_trait::async_trait;
@@ -18,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::contract::{
     BankAclRule, BankSummary, EdgeKind, EntitySummary, EpisodeRecord, MemoryAclSetRequest,
     MemoryDetail, MemoryKind, MemoryListRequest, MemoryListResponse, MemoryOrigin, MemoryRecord,
-    Result,
+    MentalModelRecord, Result,
 };
 use crate::embed::EmbeddingCalibration;
 
@@ -58,6 +59,12 @@ pub struct BackendStats {
     pub episodes: u64,
     /// Count of tracked stream ingestion cursors.
     pub cursors_tracked: u64,
+    /// Count of standing compiled mental models in `mental_models`.
+    pub mental_models: u64,
+    /// Count of mental models currently marked `dirty`.
+    pub mental_models_dirty: u64,
+    /// Timestamp of the last completed Cold Path `Dreamer` run in Unix epoch ms, if any.
+    pub last_dream_ms: Option<i64>,
     /// Count of active memories with embeddings loaded in [`cache::VectorCache`].
     pub embeddings_ready: u64,
     /// Count of active memories missing embeddings.
@@ -244,6 +251,20 @@ pub struct StreamCursor {
     pub last_processed_ms: i64,
 }
 
+/// Cluster of un-consolidated active memories sharing a bank and entity or tag, ready for
+/// Cold Path `Dreamer` synthesis into a concise `kind = observation` memory.
+#[derive(Debug, Clone)]
+pub struct ObservationCluster {
+    /// Owning hierarchical bank path.
+    pub bank: String,
+    /// Grouping dimension (`"entity"` or `"tag"`).
+    pub cluster_kind: String,
+    /// Canonical entity display name or lowercase tag grouping the cluster.
+    pub cluster_key: String,
+    /// Active non-`Observation` memories belonging to this cluster.
+    pub memories: Vec<MemoryRecord>,
+}
+
 /// Async storage and indexing abstraction isolating `extensions/memory` from concrete persistence
 /// backends (built-in [`SqliteBackend`] by default; optional external sidecars pluggable later).
 #[async_trait]
@@ -374,4 +395,65 @@ pub trait MemoryBackend: Send + Sync {
         items: Vec<EmbeddingBackfillItem>,
         calibration: EmbeddingCalibration,
     ) -> Result<EmbeddingBackfillReport>;
+
+    /// Lists all standing mental models ordered lexicographically by `slug`.
+    async fn list_mental_models(&self) -> Result<Vec<MentalModelRecord>>;
+
+    /// Persists an updated [`MentalModelRecord`] (compiled Markdown, SHA-256, `source_ids`, `dirty`).
+    async fn save_mental_model(&self, model: &MentalModelRecord) -> Result<()>;
+
+    /// Lists active non-`Observation` memories ingested strictly after `since_ingested_ms`,
+    /// ordered chronologically (`ingested_at_ms ASC`) for deterministic conflict checking.
+    async fn list_recent_memories_since(
+        &self,
+        since_ingested_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<MemoryRecord>>;
+
+    /// Finds up to `limit` older active same-bank memories that may conflict with `target` via
+    /// shared entities, high dense vector similarity, or lexical overlap.
+    ///
+    /// Hard-excludes `origin = explicit` candidates whenever `target.origin == Extracted`.
+    async fn find_conflict_candidates(
+        &self,
+        target: &MemoryRecord,
+        limit: usize,
+    ) -> Result<Vec<MemoryRecord>>;
+
+    /// Finds up to `limit` pairs of distinct entities sharing the same `kind` with strong lexical
+    /// token overlap or `name_embedding` similarity for reversible alias consolidation.
+    async fn list_entity_alias_candidates(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<(EntitySummary, EntitySummary)>>;
+
+    /// Reversibly merges `duplicate_id` into `canonical_id` by rebinding `entity_aliases` and
+    /// `memory_entities`, summing `mention_count`, and synchronizing `GraphCache`.
+    async fn merge_entity_into(&self, canonical_id: &str, duplicate_id: &str) -> Result<bool>;
+
+    /// Discovers up to `max_clusters` groups of at least `min_items` active non-`Observation`
+    /// memories in the same bank sharing an entity or tag that have not yet been synthesized into
+    /// an active `Observation`.
+    async fn find_observation_clusters(
+        &self,
+        min_items: usize,
+        max_clusters: usize,
+    ) -> Result<Vec<ObservationCluster>>;
+
+    /// Propagates backing `episode_id`s from `source_memory_ids` into `memory_evidence(obs_id, ep)`
+    /// and weaves `EdgeKind::Semantic` edges `(obs_id -> src)` in SQLite and `GraphCache`.
+    async fn propagate_observation_provenance(
+        &self,
+        obs_id: &str,
+        source_memory_ids: &[String],
+        now_ms: i64,
+    ) -> Result<usize>;
+
+    /// Lists memories matching `bank_pattern` (used by Mental Model compilation and Markdown export).
+    async fn list_memories_for_bank_pattern(
+        &self,
+        bank_pattern: &str,
+        include_historical: bool,
+        limit: usize,
+    ) -> Result<Vec<MemoryRecord>>;
 }

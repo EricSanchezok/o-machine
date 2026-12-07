@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-use proto::{BotId, SourceId};
+use proto::{AgentExposure, BotId, SourceId};
 #[cfg(feature = "host")]
 use sdk::ExtensionHandlerError;
 use serde::{Deserialize, Serialize};
@@ -55,6 +55,12 @@ pub const CONTROL_ACL_GET: &str = "acl.get";
 pub const CONTROL_ACL_SET: &str = "acl.set";
 /// Control Plane action enumerating distinct memory banks and counts.
 pub const CONTROL_BANK_LIST: &str = "bank.list";
+/// Control Plane action triggering immediate Cold Path sleep-time consolidation (`memory.dream`).
+pub const CONTROL_DREAM: &str = "dream";
+/// Control Plane action listing standing compiled mental models (`memory.models`).
+pub const CONTROL_MODELS: &str = "models";
+/// Control Plane action exporting memories and mental models to Markdown (`memory.export`).
+pub const CONTROL_EXPORT: &str = "export";
 
 /// Custom signal emitted when background Warm Path extraction ingests a tape chunk.
 pub const SIGNAL_INGESTED: &str = "memory.ingested";
@@ -62,6 +68,17 @@ pub const SIGNAL_INGESTED: &str = "memory.ingested";
 pub const SIGNAL_UPDATED: &str = "memory.updated";
 /// Custom signal emitted when a memory is soft-invalidated via `forget`.
 pub const SIGNAL_FORGOTTEN: &str = "memory.forgotten";
+/// Custom signal emitted when Cold Path `Dreamer` finishes a consolidation cycle.
+pub const SIGNAL_DREAM_COMPLETED: &str = "memory.dream.completed";
+
+/// Relative `StaticSlot` slug for private personal mental model (`ext:memory:self_private`, Foreground).
+pub const SLOT_SELF_PRIVATE: &str = "self_private";
+/// Relative `StaticSlot` slug for shared preference mental model (`ext:memory:self_prefs`, Both).
+pub const SLOT_SELF_PREFS: &str = "self_prefs";
+/// UTF-8 byte ceiling for `ext:memory:self_private` (`6 KiB`; combined with `self_prefs` <= `8 KiB`).
+pub const MAX_SELF_PRIVATE_SLOT_BYTES: usize = 6_144;
+/// UTF-8 byte ceiling for `ext:memory:self_prefs` (`2 KiB`; combined with `self_private` <= `8 KiB`).
+pub const MAX_SELF_PREFS_SLOT_BYTES: usize = 2_048;
 
 /// Declarative config field key for ingestion mode.
 pub const CONFIG_KEY_MODE: &str = "mode";
@@ -751,6 +768,15 @@ pub struct MemoryStatusReport {
     /// Count of tracked per-stream watermarks stored in `stream_cursors`.
     #[serde(default)]
     pub cursors_tracked: u64,
+    /// Count of standing compiled mental models stored in `mental_models`.
+    #[serde(default)]
+    pub mental_models: u64,
+    /// Count of mental models currently marked `dirty` awaiting recompilation.
+    #[serde(default)]
+    pub mental_models_dirty: u64,
+    /// Timestamp of the last completed Cold Path `Dreamer` cycle in Unix epoch ms, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_dream_ms: Option<i64>,
     /// Active memories with dense vectors loaded in `VectorCache`.
     pub embeddings_ready: u64,
     /// Active memories still missing dense vectors (pending backfill).
@@ -1042,4 +1068,108 @@ pub struct MemoryAclSetResponse {
 pub struct MemoryBankListResponse {
     /// Distinct banks ordered lexicographically.
     pub banks: Vec<BankSummary>,
+}
+
+/// Persistent L0 standing mental model compiled by `Dreamer` and projected into a `StaticSlot`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MentalModelRecord {
+    /// Relative `StaticSlot` slug (`"self_private"`, `"self_prefs"`, mapped by kernel to `"ext:memory:<slug>"`).
+    pub slug: String,
+    /// Bank path or `<prefix>/*` pattern feeding this mental model.
+    pub bank_pattern: String,
+    /// Stage-1 `StaticSlot` exposure (`Foreground`, `Bot`, or `Both`).
+    pub exposure: AgentExposure,
+    /// Standing compilation instructions guiding the model summary.
+    pub query_prompt: String,
+    /// Latest compiled Markdown body (`""` when no active memories match).
+    #[serde(default)]
+    pub compiled_md: String,
+    /// Canonical lowercase hex SHA-256 of `compiled_md` used for KV-cache diff gating.
+    #[serde(default)]
+    pub content_sha256: String,
+    /// Ordered IDs of active memories incorporated into `compiled_md`.
+    #[serde(default)]
+    pub source_ids: Vec<String>,
+    /// `true` when underlying bank memories changed since last compilation.
+    pub dirty: bool,
+    /// Last compilation or update timestamp in Unix epoch ms.
+    pub updated_at_ms: i64,
+}
+
+/// Request payload for Control Plane `"memory.dream"` and `om memory dream`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryDreamRequest {
+    /// When `true`, forces Warm Path tape ingestion before consolidation even under `explicit_only`.
+    #[serde(default)]
+    pub ingest: bool,
+    /// When `true`, recompiles all standing mental models regardless of their `dirty` flag.
+    #[serde(default)]
+    pub force_compile: bool,
+}
+
+/// Summary report returned by `"memory.dream"` and broadcast via `memory.dream.completed`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryDreamReport {
+    /// `true` when Warm Path tape backlog flush executed before consolidation.
+    pub ingested_warm: bool,
+    /// Number of candidate conflict pairs evaluated by reasoning-first resolution.
+    pub conflicts_evaluated: u64,
+    /// Number of older active memories bi-temporally superseded (`valid_to_ms` set).
+    pub memories_superseded: u64,
+    /// Number of duplicate same-kind entities reversibly consolidated into `entity_aliases`.
+    pub entities_consolidated: u64,
+    /// Number of higher-order `kind = observation` syntheses created from fragmented clusters.
+    pub observations_created: u64,
+    /// Number of mental models evaluated/recompiled during this cycle.
+    pub models_recompiled: u64,
+    /// Number of `StaticSlot` updates pushed via `slot.put` (strictly diff-gated by SHA-256).
+    pub slots_updated: u64,
+    /// Number of empty `StaticSlot`s removed via `slot.delete`.
+    pub slots_deleted: u64,
+    /// Total Cold Path run latency in milliseconds.
+    pub elapsed_ms: u64,
+}
+
+/// Response payload for Control Plane `"memory.models"` and `om memory models`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryModelsResponse {
+    /// Standing compiled mental models ordered lexicographically by `slug`.
+    pub models: Vec<MentalModelRecord>,
+    /// Aggregate UTF-8 bytes currently occupied across all non-empty compiled models.
+    pub total_slot_bytes: usize,
+    /// Kernel-enforced aggregate per-extension `StaticSlot` byte quota (`8_192`).
+    pub max_slot_bytes: usize,
+}
+
+/// Request payload for Control Plane `"memory.export"` and `om memory export`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryExportRequest {
+    /// Optional bank path or `<prefix>/*` pattern restricting exported memories.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bank: Option<String>,
+    /// Include superseded/forgotten historical memories when `true`.
+    #[serde(default)]
+    pub include_historical: bool,
+    /// Include compiled standing mental models section when `true` (default `true`).
+    #[serde(default = "default_true")]
+    pub include_models: bool,
+}
+
+/// Response payload for Control Plane `"memory.export"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryExportResponse {
+    /// Deterministic Markdown document containing mental models and memories.
+    pub markdown: String,
+    /// Count of active memories included in `markdown`.
+    pub active_count: u64,
+    /// Count of historical memories included in `markdown`.
+    pub historical_count: u64,
+    /// Count of compiled mental models included in `markdown`.
+    pub models_count: u64,
+}
+
+const fn default_true() -> bool {
+    true
 }

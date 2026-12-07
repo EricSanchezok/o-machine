@@ -75,7 +75,7 @@ type = "integer"
 title = "Max Zone 3A Recall Budget (Bytes)"
 description = "Maximum UTF-8 bytes injected per BeforeInfer recall hook into Zone 3A"
 min = 512
-max = 16384
+max = 32768
 default = 4096
 
 [[config.fields]]

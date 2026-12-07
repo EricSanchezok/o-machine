@@ -47,7 +47,8 @@ pub use acl::{
 pub use backend::{
     BackendHealth, BackendStats, Bm25Hit, CandidateQueryOpts, EmbeddingBackfillItem,
     EmbeddingBackfillReport, ForgetMemoryInput, ForgetMemoryOutcome, GraphHit, MemoryBackend,
-    SqliteBackend, StreamCursor, UnembeddedMemory, WriteMemoryInput, WriteMemoryOutcome,
+    ObservationCluster, SqliteBackend, StreamCursor, UnembeddedMemory, WriteMemoryInput,
+    WriteMemoryOutcome,
 };
 pub use bank::{
     bank_pattern_matches, bot_private_bank, is_bot_bank, is_self_bank, is_shared_bank,
@@ -68,18 +69,21 @@ pub use contract::{
     CONFIG_KEY_DREAM_IDLE_MINS, CONFIG_KEY_EMBEDDER, CONFIG_KEY_HF_ENDPOINT,
     CONFIG_KEY_MAX_INJECT_BYTES, CONFIG_KEY_MODE, CONFIG_KEY_MODEL, CONFIG_KEY_RECENCY_ALPHA,
     CONFIG_KEY_RERANKER, CONFIG_KEY_WARM_DEBOUNCE_SECS, CONTROL_ACL_GET, CONTROL_ACL_SET,
-    CONTROL_BANK_LIST, CONTROL_FORGET, CONTROL_INSPECT, CONTROL_LIST, CONTROL_REMEMBER,
-    CONTROL_SEARCH, CONTROL_STATUS, CONTROL_TEST_CONFIG, EdgeKind, EmbedderMode, EntitySummary,
-    EpisodeRecord, HOOK_RECALL_BOT, HOOK_RECALL_SELF, HOOK_RECALL_SHARED, MAX_BANK_PATH_LEN,
-    MAX_MEMORY_CONTENT_BYTES, MEMORY_CAPABILITY_GROUP, MEMORY_CONTROL_NAMESPACE,
-    MEMORY_EXTENSION_ID, MemoryAclGetRequest, MemoryAclGetResponse, MemoryAclSetRequest,
-    MemoryAclSetResponse, MemoryBankListResponse, MemoryConfigTestReport, MemoryDetail,
-    MemoryEdgeRecord, MemoryError, MemoryForgetRequest, MemoryForgetResponse, MemoryHit,
-    MemoryInspectRequest, MemoryInspectResponse, MemoryKind, MemoryListRequest, MemoryListResponse,
-    MemoryMode, MemoryOrigin, MemoryRecord, MemoryRememberRequest, MemoryRememberResponse,
-    MemorySearchRequest, MemorySearchResponse, MemoryStatusReport, ProviderStatus, RecallExplain,
-    RerankerMode, Result, SIGNAL_FORGOTTEN, SIGNAL_INGESTED, SIGNAL_UPDATED, TOOL_DRILL_DOWN,
-    TOOL_FORGET, TOOL_RECALL, TOOL_REMEMBER,
+    CONTROL_BANK_LIST, CONTROL_DREAM, CONTROL_EXPORT, CONTROL_FORGET, CONTROL_INSPECT,
+    CONTROL_LIST, CONTROL_MODELS, CONTROL_REMEMBER, CONTROL_SEARCH, CONTROL_STATUS,
+    CONTROL_TEST_CONFIG, EdgeKind, EmbedderMode, EntitySummary, EpisodeRecord, HOOK_RECALL_BOT,
+    HOOK_RECALL_SELF, HOOK_RECALL_SHARED, MAX_BANK_PATH_LEN, MAX_MEMORY_CONTENT_BYTES,
+    MAX_SELF_PREFS_SLOT_BYTES, MAX_SELF_PRIVATE_SLOT_BYTES, MEMORY_CAPABILITY_GROUP,
+    MEMORY_CONTROL_NAMESPACE, MEMORY_EXTENSION_ID, MemoryAclGetRequest, MemoryAclGetResponse,
+    MemoryAclSetRequest, MemoryAclSetResponse, MemoryBankListResponse, MemoryConfigTestReport,
+    MemoryDetail, MemoryDreamReport, MemoryDreamRequest, MemoryEdgeRecord, MemoryError,
+    MemoryExportRequest, MemoryExportResponse, MemoryForgetRequest, MemoryForgetResponse,
+    MemoryHit, MemoryInspectRequest, MemoryInspectResponse, MemoryKind, MemoryListRequest,
+    MemoryListResponse, MemoryMode, MemoryModelsResponse, MemoryOrigin, MemoryRecord,
+    MemoryRememberRequest, MemoryRememberResponse, MemorySearchRequest, MemorySearchResponse,
+    MemoryStatusReport, MentalModelRecord, ProviderStatus, RecallExplain, RerankerMode, Result,
+    SIGNAL_DREAM_COMPLETED, SIGNAL_FORGOTTEN, SIGNAL_INGESTED, SIGNAL_UPDATED, SLOT_SELF_PREFS,
+    SLOT_SELF_PRIVATE, TOOL_DRILL_DOWN, TOOL_FORGET, TOOL_RECALL, TOOL_REMEMBER,
 };
 #[cfg(feature = "host")]
 pub use embed::{
