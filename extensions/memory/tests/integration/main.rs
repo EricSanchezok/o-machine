@@ -14,6 +14,8 @@
 //! 3. Live hot configuration reload via `ExtensionHandler::on_config_changed` and full typed
 //!    `MemoryControlClient` roundtrips.
 
+mod warm_path;
+
 use std::collections::{BTreeMap, VecDeque};
 use std::error::Error;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -28,17 +30,18 @@ use kernel::gateway::TokenPolicy;
 use kernel::oracle::{FinishReason, InferDelta, InferOutcome, InferRequest, ModelSpec, Oracle};
 use kernel::store::{BlobStore, BotStatus, Timeline};
 use kernel::telemetry::Usage;
-use kernel::{Kernel, KernelConfig, SystemClock};
+use kernel::{Kernel, KernelConfig, KernelError, OracleErrorKind, SystemClock};
 use om_ext_memory::{
-    BankAclGrantInput, BankPermission, CandidateQueryOpts, E5_SMALL_INT8_BUNDLE, Embedder,
-    EmbedderMode, EmbeddingCalibration, FallbackReranker, GatewayBotMetaProvider,
-    LocalOnnxEmbedder, LocalOnnxReranker, MEMORY_CAPABILITY_GROUP, MMARCO_MINILM_INT8_BUNDLE,
-    MemoryAclGetRequest, MemoryAclSetRequest, MemoryBackend as _, MemoryControlClient as _,
-    MemoryForgetRequest, MemoryInspectRequest, MemoryKind, MemoryListRequest, MemoryManager,
-    MemoryManagerInit, MemoryOrigin, MemoryRememberRequest, MemoryRuntimeConfig,
-    MemorySearchRequest, ProviderStatus, RecallEngine, RecallQuery, Reranker as _, RerankerMode,
-    Result as MemoryResult, SqliteBackend, TOOL_DRILL_DOWN, TOOL_FORGET, TOOL_RECALL,
-    TOOL_REMEMBER, WriteMemoryInput, dot_product, ensure_model_bundle, resolve_hf_endpoint,
+    BankAclGrantInput, BankAclResolver, BankPermission, CandidateQueryOpts, E5_SMALL_INT8_BUNDLE,
+    Embedder, EmbedderMode, EmbeddingCalibration, FallbackReranker, GatewayBotMetaProvider,
+    GatewayTextGenerator, LocalOnnxEmbedder, LocalOnnxReranker, MEMORY_CAPABILITY_GROUP,
+    MMARCO_MINILM_INT8_BUNDLE, MemoryAclGetRequest, MemoryAclSetRequest, MemoryBackend as _,
+    MemoryControlClient as _, MemoryForgetRequest, MemoryInspectRequest, MemoryKind,
+    MemoryListRequest, MemoryManager, MemoryManagerInit, MemoryOrigin, MemoryRememberRequest,
+    MemoryRuntimeConfig, MemorySearchRequest, ProviderStatus, RecallEngine, RecallQuery,
+    Reranker as _, RerankerMode, Result as MemoryResult, SqliteBackend, TOOL_DRILL_DOWN,
+    TOOL_FORGET, TOOL_RECALL, TOOL_REMEMBER, WarmObserver, WarmObserverInit, WriteMemoryInput,
+    dot_product, ensure_model_bundle, resolve_hf_endpoint,
 };
 use proto::capability::{CapabilityCall, encode_remote_capability_name};
 use proto::control::TimelineSubmitRequest;
@@ -81,15 +84,28 @@ impl CountingTestEmbedder {
 
     fn vec_for(text: &str) -> Vec<f32> {
         let lower = text.to_lowercase();
-        if lower.contains("espresso") || lower.contains("咖啡") || lower.contains("coffee") {
-            vec![0.85, 0.5268, 0.0, 0.0]
+        let mut v = vec![0.85, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        if lower.contains("stalls") || lower.contains("eliminated") {
+            v[5] = 0.5268;
+        } else if lower.contains("wal") {
+            v[4] = 0.5268;
+        } else if lower.contains("forbidden") {
+            v[6] = 0.5268;
+        } else if lower.contains("read-only") {
+            v[7] = 0.5268;
+        } else if lower.contains("espresso") || lower.contains("咖啡") || lower.contains("coffee")
+        {
+            v[1] = 0.5268;
         } else if lower.contains("helios") || lower.contains("roadmap") {
-            vec![0.85, 0.0, 0.5268, 0.0]
+            v[2] = 0.5268;
         } else if lower.contains("alice") || lower.contains("garden") || lower.contains("tea") {
-            vec![0.85, 0.0, 0.0, 0.5268]
+            v[3] = 0.5268;
         } else {
-            vec![0.85, -0.3, -0.3, -0.3]
+            v[1] = -0.3;
+            v[2] = -0.3;
+            v[3] = -0.3;
         }
+        v
     }
 }
 
@@ -100,7 +116,7 @@ impl Embedder for CountingTestEmbedder {
     }
 
     fn dim(&self) -> usize {
-        4
+        8
     }
 
     fn status(&self) -> ProviderStatus {
@@ -147,9 +163,11 @@ impl Embedder for CountingTestEmbedder {
     }
 }
 
-struct ScriptedOracle {
+pub(crate) struct ScriptedOracle {
     turns: RwLock<VecDeque<Vec<CapabilityCall>>>,
     seen_contexts: RwLock<Vec<String>>,
+    extraction_responses: RwLock<VecDeque<Result<String, String>>>,
+    seen_extraction_prompts: RwLock<Vec<String>>,
 }
 
 impl ScriptedOracle {
@@ -157,14 +175,23 @@ impl ScriptedOracle {
         Self {
             turns: RwLock::new(turns.into()),
             seen_contexts: RwLock::new(Vec::new()),
+            extraction_responses: RwLock::new(VecDeque::new()),
+            seen_extraction_prompts: RwLock::new(Vec::new()),
         }
     }
 
-    fn push_turn(&self, calls: Vec<CapabilityCall>) {
+    pub(crate) fn push_turn(&self, calls: Vec<CapabilityCall>) {
         self.turns
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push_back(calls);
+    }
+
+    pub(crate) fn push_extraction_response(&self, resp: Result<String, String>) {
+        self.extraction_responses
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back(resp);
     }
 
     fn take_seen_contexts(&self) -> Vec<String> {
@@ -174,6 +201,13 @@ impl ScriptedOracle {
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         )
+    }
+
+    pub(crate) fn seen_extraction_prompts(&self) -> Vec<String> {
+        self.seen_extraction_prompts
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -194,23 +228,54 @@ impl Oracle for ScriptedOracle {
         _cancel: &CancelToken,
         _on_delta: &(dyn for<'d> Fn(InferDelta<'d>) + Send + Sync),
     ) -> kernel::Result<InferOutcome> {
-        let mut rendered = String::new();
+        let mut system_rendered = String::new();
         for part in &req.context.system {
             if let Part::Text { text } = part {
-                rendered.push_str(text);
-                rendered.push('\n');
+                system_rendered.push_str(text);
+                system_rendered.push('\n');
             }
         }
+        let mut user_rendered = String::new();
         for item in &req.context.items {
             if let EventKind::User { parts } = item {
                 for part in parts {
                     if let Part::Text { text } = part {
-                        rendered.push_str(text);
-                        rendered.push('\n');
+                        user_rendered.push_str(text);
+                        user_rendered.push('\n');
                     }
                 }
             }
         }
+        let rendered = format!("{system_rendered}{user_rendered}");
+
+        if system_rendered.contains("extracting long-term memories") {
+            self.seen_extraction_prompts
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(rendered);
+            let scripted = self
+                .extraction_responses
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pop_front()
+                .unwrap_or_else(|| {
+                    Ok(r#"{"episode_summary":"","episode_tags":[],"memories":[]}"#.to_owned())
+                });
+            let text = scripted.map_err(|message| KernelError::Oracle {
+                kind: OracleErrorKind::Unavailable,
+                message,
+            })?;
+            return Ok(InferOutcome {
+                turn: AssistantTurn {
+                    parts: vec![Part::text(text)],
+                    calls: Vec::new(),
+                    reasoning: Vec::new(),
+                },
+                usage: mock_usage(),
+                finish_reason: FinishReason::Stop,
+            });
+        }
+
         self.seen_contexts
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -237,31 +302,36 @@ impl Oracle for ScriptedOracle {
                 calls: next,
                 reasoning: Vec::new(),
             },
-            usage: Usage {
-                model: "mock/default".to_owned(),
-                vendor: "mock".to_owned(),
-                input_tokens: 100,
-                cached_read_tokens: 0,
-                cached_write_tokens: 0,
-                output_tokens: 20,
-                reasoning_tokens: 0,
-                cost_usd: None,
-                ttft_ms: None,
-                latency_ms: 1,
-            },
+            usage: mock_usage(),
             finish_reason,
         })
     }
 }
 
-struct MemoryE2eHarness {
-    kernel: Arc<Kernel>,
+fn mock_usage() -> Usage {
+    Usage {
+        model: "mock/default".to_owned(),
+        vendor: "mock".to_owned(),
+        input_tokens: 100,
+        cached_read_tokens: 0,
+        cached_write_tokens: 0,
+        output_tokens: 20,
+        reasoning_tokens: 0,
+        cost_usd: None,
+        ttft_ms: None,
+        latency_ms: 1,
+    }
+}
+
+pub(crate) struct MemoryE2eHarness {
+    pub(crate) kernel: Arc<Kernel>,
     kernel_task: tokio::task::JoinHandle<()>,
     bundle: StorageBundle,
-    oracle: Arc<ScriptedOracle>,
-    admin: OMachineClient,
+    pub(crate) oracle: Arc<ScriptedOracle>,
+    pub(crate) admin: OMachineClient,
     embedder: Arc<CountingTestEmbedder>,
-    manager: Arc<MemoryManager>,
+    pub(crate) backend: Arc<SqliteBackend>,
+    pub(crate) manager: Arc<MemoryManager>,
     ext_source: SourceId,
     ext_shutdown: CancelToken,
     ext_task: tokio::task::JoinHandle<()>,
@@ -271,6 +341,32 @@ struct MemoryE2eHarness {
 
 impl MemoryE2eHarness {
     async fn start(root: &std::path::Path) -> Result<Self, Box<dyn Error>> {
+        Self::start_inner(
+            root,
+            MemoryRuntimeConfig {
+                reranker: RerankerMode::Disabled,
+                ..MemoryRuntimeConfig::default()
+            },
+            false,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn start_with_warm_observer(
+        root: &std::path::Path,
+        fallback_config: MemoryRuntimeConfig,
+        debounce_override: Option<Duration>,
+    ) -> Result<Self, Box<dyn Error>> {
+        Self::start_inner(root, fallback_config, true, debounce_override).await
+    }
+
+    async fn start_inner(
+        root: &std::path::Path,
+        fallback_config: MemoryRuntimeConfig,
+        enable_observer: bool,
+        debounce_override: Option<Duration>,
+    ) -> Result<Self, Box<dyn Error>> {
         let manifest: ExtensionManifest = toml::from_str(include_str!("../../extension.toml"))?;
         manifest.validate()?;
         let ext_perms = manifest.to_permissions();
@@ -324,18 +420,32 @@ impl MemoryE2eHarness {
         let backend = Arc::new(SqliteBackend::open(&db_path).await?);
         let embedder = Arc::new(CountingTestEmbedder::new());
         let reranker = Arc::new(FallbackReranker::new(RerankerMode::Disabled));
-        let bot_meta_provider = Arc::new(GatewayBotMetaProvider::new(ext_omachine.clone()));
+        let acl = Arc::new(BankAclResolver::new(
+            Arc::clone(&backend) as Arc<dyn om_ext_memory::MemoryBackend>,
+            Arc::new(GatewayBotMetaProvider::new(ext_omachine.clone())),
+        ));
+        let observer = enable_observer.then(|| {
+            Arc::new(WarmObserver::spawn(WarmObserverInit {
+                omachine: ext_omachine.clone(),
+                own_source_id: ext_source.clone(),
+                backend: Arc::clone(&backend) as Arc<dyn om_ext_memory::MemoryBackend>,
+                acl: Arc::clone(&acl),
+                embedder: Arc::clone(&embedder) as Arc<dyn Embedder>,
+                generator: Arc::new(GatewayTextGenerator::new(ext_omachine.clone())),
+                coordinator: None,
+                initial_config: fallback_config.clone(),
+                debounce_override,
+            }))
+        });
         let manager = Arc::new(MemoryManager::new(MemoryManagerInit {
             db_path,
-            backend,
+            backend: Arc::clone(&backend) as Arc<dyn om_ext_memory::MemoryBackend>,
             embedder: Arc::clone(&embedder) as Arc<dyn Embedder>,
             reranker,
             coordinator: None,
-            bot_meta_provider,
-            fallback_config: MemoryRuntimeConfig {
-                reranker: RerankerMode::Disabled,
-                ..MemoryRuntimeConfig::default()
-            },
+            acl,
+            observer,
+            fallback_config,
         }));
 
         let registration =
@@ -356,6 +466,7 @@ impl MemoryE2eHarness {
             oracle,
             admin,
             embedder,
+            backend,
             manager,
             ext_source,
             ext_shutdown,
@@ -365,11 +476,11 @@ impl MemoryE2eHarness {
         })
     }
 
-    fn tool_name(&self, tool: &str) -> String {
+    pub(crate) fn tool_name(&self, tool: &str) -> String {
         encode_remote_capability_name(&self.ext_source, MEMORY_CAPABILITY_GROUP, tool)
     }
 
-    async fn wait_bot_idle(
+    pub(crate) async fn wait_bot_idle(
         &self,
         bot_id: &BotId,
         min_assistant_turns: usize,
@@ -395,7 +506,7 @@ impl MemoryE2eHarness {
         Err("bot did not finish turn in time".into())
     }
 
-    async fn wait_foreground_turns(
+    pub(crate) async fn wait_foreground_turns(
         &self,
         min_assistant_turns: usize,
     ) -> Result<Vec<Event>, Box<dyn Error>> {
@@ -417,7 +528,7 @@ impl MemoryE2eHarness {
         Err("foreground turn did not finish in time".into())
     }
 
-    async fn shutdown(self) {
+    pub(crate) async fn shutdown(self) {
         self.ext_shutdown.cancel();
         let _ = self.ext_task.await;
         self.manager.shutdown().await;

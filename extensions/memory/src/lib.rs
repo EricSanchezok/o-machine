@@ -103,9 +103,10 @@ pub use model::{
 pub use observer::{
     DEFAULT_MAX_CHUNK_CHARS, ExtractedMemoryCandidate, ExtractionOutput, ExtractionTarget,
     FormattedTapeChunk, GatewayTextGenerator, PRIOR_CONTEXT_EVENTS, RenderedEventLine,
-    TapeRenderMode, TextGenerator, build_extraction_request, chunk_events_for_extraction,
-    clamp_extracted_bank, format_event_line, is_memory_capability_name, parse_extraction_response,
-    prompt_allowed_write_banks, strip_recalled_memory_blocks,
+    TapeRenderMode, TextGenerator, WarmObserver, WarmObserverInit, build_extraction_request,
+    chunk_events_for_extraction, clamp_extracted_bank, format_event_line,
+    is_memory_capability_name, parse_extraction_response, prompt_allowed_write_banks,
+    strip_recalled_memory_blocks,
 };
 #[cfg(feature = "host")]
 pub use recall::{

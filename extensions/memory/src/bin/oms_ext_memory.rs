@@ -127,6 +127,7 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     let manager = Arc::new(MemoryManager::with_local_onnx(
         db_path.clone(),
         models_dir.clone(),
+        launch.source.id.clone(),
         Arc::clone(&backend) as Arc<dyn om_ext_memory::MemoryBackend>,
         launch.omachine,
         fallback_config,

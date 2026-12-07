@@ -1,0 +1,484 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Live loopback `GatewayServer` end-to-end tests for the Phase 2 Warm Path `SignalBus` Observer:
+//! 1. Foreground `send` + anti-echo (`ext_memory_memory__recall` stripped) + `EdgeKind::Causal`
+//!    edge weaving + write-time dedup reinforcement + live `memory.ingested` `SignalBus` broadcast.
+//! 2. Extension-owned Bot (`ext:social`) milestone hard ACL bank clamping + dynamic `memory.acl.set`.
+//! 3. `explicit_only` / `sleep_only` zero-LLM guarantees, transient Oracle failure cursor
+//!    preservation, and `on_signal_lagged(SignalChannel::Fact, _)` backlog catch-up.
+
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::sync::Arc;
+use std::time::Duration;
+
+use kernel::bot::BotSender;
+use kernel::signal::{SignalRecv, SignalSubscription};
+use om_ext_memory::{
+    BankAclGrantInput, BankPermission, EdgeKind, MemoryAclSetRequest, MemoryBackend as _,
+    MemoryControlClient as _, MemoryInspectRequest, MemoryKind, MemoryListRequest, MemoryMode,
+    MemoryRememberRequest, MemoryRuntimeConfig, RerankerMode, SIGNAL_INGESTED, TOOL_RECALL,
+};
+use proto::capability::CapabilityCall;
+use proto::control::TimelineSubmitRequest;
+use proto::event::{Part, Priority, Source};
+use proto::signal::{CustomSignal, Signal, SignalChannel, SignalFilter};
+use proto::{BotId, ExtensionConfigSnapshot, SourceId};
+use sdk::ExtensionHandler as _;
+use serde_json::{Value, json};
+use tempfile::tempdir;
+
+use crate::MemoryE2eHarness;
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+async fn next_ingested_signal(
+    sub: &mut SignalSubscription,
+    expected_stream: &str,
+) -> Result<CustomSignal, Box<dyn Error>> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(
+                format!("timed out waiting for memory.ingested ({expected_stream})").into(),
+            );
+        }
+        match tokio::time::timeout(remaining, sub.recv()).await? {
+            SignalRecv::Signal(sig) => {
+                if let Signal::Custom(custom) = sig.as_ref()
+                    && custom.name == SIGNAL_INGESTED
+                    && custom.payload["stream_key"].as_str() == Some(expected_stream)
+                {
+                    return Ok((**custom).clone());
+                }
+            }
+            SignalRecv::Lagged { .. } => {}
+            SignalRecv::Closed => return Err("signal bus closed unexpectedly".into()),
+        }
+    }
+}
+
+fn auto_runtime_config() -> MemoryRuntimeConfig {
+    MemoryRuntimeConfig {
+        mode: MemoryMode::Auto,
+        reranker: RerankerMode::Disabled,
+        ..MemoryRuntimeConfig::default()
+    }
+}
+
+async fn submit_fg_text(h: &MemoryE2eHarness, text: &str, key: &str) -> TestResult {
+    h.admin
+        .timeline()
+        .submit(&TimelineSubmitRequest {
+            parts: vec![Part::text(text)],
+            priority: Priority::High,
+            source_kind: Some("cli".to_owned()),
+            source_id: None,
+            idempotency_key: Some(key.to_owned()),
+            meta: serde_json::Map::new(),
+        })
+        .await?;
+    Ok(())
+}
+
+async fn assert_bank_count(h: &MemoryE2eHarness, bank: &str, expected: u64) -> TestResult {
+    let total = h
+        .admin
+        .memory_list(&MemoryListRequest {
+            bank: Some(bank.to_owned()),
+            ..MemoryListRequest::default()
+        })
+        .await?
+        .total;
+    assert_eq!(total, expected, "unexpected memory count for bank '{bank}'");
+    Ok(())
+}
+
+async fn grant_bot_bank(
+    h: &MemoryE2eHarness,
+    bot_id: &BotId,
+    bank_pattern: &str,
+    permission: BankPermission,
+) -> TestResult {
+    h.admin
+        .memory_acl_set(&MemoryAclSetRequest {
+            bot_id: bot_id.clone(),
+            grant: vec![BankAclGrantInput {
+                bank_pattern: bank_pattern.to_owned(),
+                permission,
+            }],
+            revoke: Vec::new(),
+            replace_all: false,
+            source: Some("e2e-test".to_owned()),
+        })
+        .await?;
+    Ok(())
+}
+
+async fn patch_mode(h: &MemoryE2eHarness, revision: u64, mode: &str) {
+    h.manager
+        .on_config_changed(Arc::new(ExtensionConfigSnapshot {
+            extension_id: "memory".to_owned(),
+            schema_version: 1,
+            revision,
+            values: BTreeMap::from([("mode".to_owned(), Value::String(mode.to_owned()))]),
+            secrets: BTreeMap::new(),
+        }))
+        .await;
+}
+
+#[tokio::test]
+async fn extension_plane_e2e_warm_foreground_send_anti_echo_causal_dedup_and_signal() -> TestResult
+{
+    let dir = tempdir()?;
+    let h = MemoryE2eHarness::start_with_warm_observer(
+        dir.path(),
+        auto_runtime_config(),
+        Some(Duration::from_millis(60)),
+    )
+    .await?;
+
+    let signals = h.admin.signals().list().await?;
+    assert!(signals.iter().any(|s| s.name == SIGNAL_INGESTED));
+    let mut sig_sub = h
+        .kernel
+        .signals()
+        .subscribe(SignalFilter::custom(["memory.*"]));
+
+    h.admin
+        .memory_remember(&MemoryRememberRequest {
+            content: "Helios roadmap baseline: storage uses bundled SQLite.".to_owned(),
+            bank: Some("work/o-machine".to_owned()),
+            kind: MemoryKind::World,
+            tags: vec!["helios".to_owned()],
+            entities: vec!["Helios".to_owned()],
+            valid_from_ms: None,
+            stream_key: None,
+            start_event_id: None,
+            end_event_id: None,
+        })
+        .await?;
+
+    run_foreground_anti_echo_and_causal_turn(&h, &mut sig_sub).await?;
+    verify_foreground_dedup_reinforcement(&h, &mut sig_sub).await?;
+
+    h.shutdown().await;
+    Ok(())
+}
+
+async fn run_foreground_anti_echo_and_causal_turn(
+    h: &MemoryE2eHarness,
+    sig_sub: &mut SignalSubscription,
+) -> TestResult {
+    h.oracle.push_turn(vec![
+        CapabilityCall {
+            call_id: "warm_fg_recall".to_owned(),
+            name: h.tool_name(TOOL_RECALL),
+            args: json!({ "query": "Helios roadmap" }),
+        },
+        CapabilityCall {
+            call_id: "warm_fg_send".to_owned(),
+            name: "send".to_owned(),
+            args: json!({
+                "target": "cli:admin",
+                "parts": [{"type": "text", "text": "Confirmed: enabling SQLite WAL mode for Helios."}]
+            }),
+        },
+    ]);
+    h.oracle.push_turn(Vec::new());
+    h.oracle.push_extraction_response(Ok(json!({
+        "episode_summary": "Confirmed enabling SQLite WAL mode for Helios.",
+        "episode_tags": ["helios", "sqlite"],
+        "memories": [
+            {
+                "content": "Helios enabled SQLite WAL mode for concurrent reads.",
+                "kind": "world",
+                "bank": "work/o-machine",
+                "tags": ["sqlite", "wal"],
+                "entities": ["Helios", "SQLite"],
+                "confidence": 0.95,
+                "causal_links": []
+            },
+            {
+                "content": "Enabling SQLite WAL mode eliminated read-write stalls during Warm Observer ingestion.",
+                "kind": "experience",
+                "bank": "work/o-machine",
+                "tags": ["performance"],
+                "entities": ["Helios"],
+                "confidence": 0.9,
+                "causal_links": [0]
+            }
+        ]
+    })
+    .to_string()));
+
+    submit_fg_text(
+        h,
+        "Please enable SQLite WAL mode on Helios so warm extraction never blocks reads.",
+        "warm_fg_turn_1",
+    )
+    .await?;
+
+    let first_sig = next_ingested_signal(sig_sub, "foreground").await?;
+    assert_eq!(first_sig.payload["created"].as_u64(), Some(2));
+    assert_eq!(first_sig.payload["reinforced"].as_u64(), Some(0));
+    let mem_ids: Vec<String> = serde_json::from_value(first_sig.payload["memory_ids"].clone())?;
+    assert_eq!(mem_ids.len(), 2);
+
+    let prompts = h.oracle.seen_extraction_prompts();
+    assert_eq!(prompts.len(), 1);
+    assert!(
+        prompts[0]
+            .contains("Assistant -> [target: cli:admin]: Confirmed: enabling SQLite WAL mode")
+    );
+    for forbidden in [
+        "ext_memory_memory__recall",
+        "Helios roadmap baseline: storage uses bundled SQLite.",
+        "<recalled_memory",
+    ] {
+        assert!(!prompts[0].contains(forbidden));
+    }
+
+    let inspected = h
+        .admin
+        .memory_inspect(&MemoryInspectRequest {
+            memory_id: mem_ids[0].clone(),
+        })
+        .await?;
+    assert!(
+        inspected
+            .detail
+            .edges
+            .iter()
+            .any(|e| e.edge_kind == EdgeKind::Causal && e.dst_id == mem_ids[1])
+    );
+    let status = h.admin.memory_status().await?;
+    assert_eq!(
+        (
+            status.episodes,
+            status.cursors_tracked,
+            status.active_memories
+        ),
+        (1, 1, 3)
+    );
+    Ok(())
+}
+
+async fn verify_foreground_dedup_reinforcement(
+    h: &MemoryE2eHarness,
+    sig_sub: &mut SignalSubscription,
+) -> TestResult {
+    h.oracle.push_turn(Vec::new());
+    h.oracle.push_extraction_response(Ok(json!({
+        "episode_summary": "Reaffirmed SQLite WAL choice.",
+        "episode_tags": ["helios"],
+        "memories": [
+            {
+                "content": "Helios enabled SQLite WAL mode for concurrent reads.",
+                "kind": "world",
+                "bank": "work/o-machine",
+                "tags": ["sqlite"],
+                "entities": ["Helios"],
+                "confidence": 0.95
+            }
+        ]
+    })
+    .to_string()));
+    submit_fg_text(
+        h,
+        "Just reiterating that Helios enabled SQLite WAL mode.",
+        "warm_fg_turn_2",
+    )
+    .await?;
+
+    let second_sig = next_ingested_signal(sig_sub, "foreground").await?;
+    assert_eq!(second_sig.payload["created"].as_u64(), Some(0));
+    assert_eq!(second_sig.payload["reinforced"].as_u64(), Some(1));
+    assert_eq!(h.admin.memory_status().await?.active_memories, 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn extension_plane_e2e_warm_bot_milestone_hard_acl_clamping_and_dynamic_grant() -> TestResult
+{
+    let dir = tempdir()?;
+    let h = MemoryE2eHarness::start_with_warm_observer(
+        dir.path(),
+        auto_runtime_config(),
+        Some(Duration::from_millis(40)),
+    )
+    .await?;
+    let mut sig_sub = h
+        .kernel
+        .signals()
+        .subscribe(SignalFilter::custom(["memory.*"]));
+
+    let ext_social = BotSender::Extension(Source::new(SourceId::new("ext:social")?, "extension"));
+    let bot = h
+        .kernel
+        .bots()
+        .spawn(
+            &ext_social,
+            "social_warm_bot".to_owned(),
+            "Handles external Alice community threads".to_owned(),
+            None,
+            None,
+            None,
+        )
+        .await?;
+    let bot_stream = format!("bot:{}", bot.id);
+    let bot_bank = format!("bot/{}", bot.id);
+    grant_bot_bank(&h, &bot.id, "share/public", BankPermission::Read).await?;
+
+    h.oracle.push_turn(Vec::new());
+    h.oracle.push_extraction_response(Ok(json!({
+        "episode_summary": "Bot replied to Alice thread.",
+        "episode_tags": ["alice"],
+        "memories": [
+            {"content": "Attempted write into forbidden self/private bank.", "kind": "world", "bank": "self/private"},
+            {"content": "Attempted write into read-only share/public bank.", "kind": "experience", "bank": "share/public"}
+        ]
+    })
+    .to_string()));
+    h.kernel
+        .bots()
+        .talk(
+            &ext_social,
+            &bot.id,
+            vec![Part::text("Alice asked about O-Machine release notes.")],
+            Priority::Normal,
+            None,
+        )
+        .await?;
+
+    let sig1 = next_ingested_signal(&mut sig_sub, &bot_stream).await?;
+    assert_eq!(sig1.payload["created"].as_u64(), Some(2));
+    assert_bank_count(&h, "self/*", 0).await?;
+    assert_bank_count(&h, "share/public", 0).await?;
+    assert_bank_count(&h, &bot_bank, 2).await?;
+
+    grant_bot_bank(&h, &bot.id, "peer/alice", BankPermission::ReadWrite).await?;
+    h.oracle.push_turn(Vec::new());
+    h.oracle.push_extraction_response(Ok(json!({
+        "episode_summary": "Recorded Alice preference into granted peer bank.",
+        "episode_tags": ["alice"],
+        "memories": [
+            {"content": "Alice prefers concise technical changelog summaries.", "kind": "experience", "bank": "peer/alice"}
+        ]
+    })
+    .to_string()));
+    h.kernel
+        .bots()
+        .talk(
+            &ext_social,
+            &bot.id,
+            vec![Part::text(
+                "Alice said she prefers short technical bullet points.",
+            )],
+            Priority::Normal,
+            None,
+        )
+        .await?;
+
+    let sig2 = next_ingested_signal(&mut sig_sub, &bot_stream).await?;
+    assert_eq!(sig2.payload["created"].as_u64(), Some(1));
+    assert_bank_count(&h, "peer/alice", 1).await?;
+
+    h.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn extension_plane_e2e_warm_modes_transient_failure_cursor_and_signal_lagged() -> TestResult {
+    let dir = tempdir()?;
+    let explicit_cfg = MemoryRuntimeConfig {
+        mode: MemoryMode::ExplicitOnly,
+        reranker: RerankerMode::Disabled,
+        ..MemoryRuntimeConfig::default()
+    };
+    let h = MemoryE2eHarness::start_with_warm_observer(
+        dir.path(),
+        explicit_cfg,
+        Some(Duration::from_millis(40)),
+    )
+    .await?;
+    let observer = Arc::clone(h.manager.observer().ok_or("missing warm observer")?);
+
+    h.oracle.push_turn(Vec::new());
+    submit_fg_text(
+        &h,
+        "Remember that I use Neovim for Rust editing.",
+        "warm_mode_1",
+    )
+    .await?;
+    let _ = h.wait_foreground_turns(1).await?;
+    observer.flush_now().await?;
+    assert!(h.oracle.seen_extraction_prompts().is_empty());
+    assert!(h.backend.get_stream_cursor("foreground").await?.is_none());
+
+    patch_mode(&h, 1, "sleep_only").await;
+    h.oracle.push_turn(Vec::new());
+    submit_fg_text(
+        &h,
+        "I also use Cargo nextest on large Rust workspaces.",
+        "warm_mode_2",
+    )
+    .await?;
+    let _ = h.wait_foreground_turns(2).await?;
+    observer.flush_now().await?;
+    assert!(h.oracle.seen_extraction_prompts().is_empty());
+
+    // Transient Oracle failure under `auto` MUST preserve `stream_cursors`.
+    h.oracle
+        .push_extraction_response(Err("simulated transient upstream 503".to_owned()));
+    h.oracle
+        .push_extraction_response(Err("simulated transient upstream 503".to_owned()));
+    patch_mode(&h, 2, "auto").await;
+    assert!(observer.flush_now().await.is_err());
+    assert!(h.backend.get_stream_cursor("foreground").await?.is_none());
+    assert_eq!(h.admin.memory_status().await?.active_memories, 0);
+
+    // Recover Oracle & simulate Fact SignalLagged -> catches up both missed turns via `event.list`.
+    h.oracle.push_extraction_response(Ok(json!({
+        "episode_summary": "Caught up editor and Rust testing preferences after lag.",
+        "episode_tags": ["rust", "tooling"],
+        "memories": [
+            {
+                "content": "User edits Rust with Neovim and runs Cargo nextest on large workspaces.",
+                "kind": "experience",
+                "bank": "self/prefs",
+                "tags": ["rust", "neovim"]
+            }
+        ]
+    })
+    .to_string()));
+    h.manager.on_signal_lagged(SignalChannel::Fact, 5).await;
+
+    for _ in 0..200 {
+        if h.backend.get_stream_cursor("foreground").await?.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let cursor = h
+        .backend
+        .get_stream_cursor("foreground")
+        .await?
+        .ok_or("expected foreground cursor to advance after SignalLagged catch-up")?;
+    assert!(cursor.last_event_id >= 4);
+    assert_eq!(h.admin.memory_status().await?.active_memories, 1);
+    let last_prompt = h
+        .oracle
+        .seen_extraction_prompts()
+        .last()
+        .cloned()
+        .unwrap_or_default();
+    assert!(last_prompt.contains("Neovim") && last_prompt.contains("Cargo nextest"));
+
+    h.shutdown().await;
+    Ok(())
+}

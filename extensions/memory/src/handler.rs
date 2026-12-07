@@ -5,7 +5,8 @@
 //! Top-level [`MemoryManager`] implementing [`sdk::ExtensionHandler`] across:
 //! - Upcall #1 (`Capability`): `memory__recall`, `memory__drill_down`, `memory__remember`, `memory__forget`
 //! - Upcall #3 (`Hook`): `BeforeInfer` named hooks `recall_self`, `recall_shared`, `recall_bot`
-//! - Upcall #4 (`Signal`): `Events` (3-turn coreference window) & `Bots` (`BotMetaCache` invalidation)
+//! - Upcall #4 (`Signal`): `Events` (coreference + debounce extension), `Turns` (Foreground Warm
+//!   Path debounce), & `Bots` (`BotMetaCache` invalidation + milestone ingestion)
 //! - Upcall #5 (`Control`): 10 live `memory.*` RPCs including `test_config`, `search(explain)`, and `acl.*`
 //! - Live hot configuration reconciliation via `on_config_changed`.
 
@@ -21,16 +22,19 @@ use proto::hook::{
     BeforeInferOutput, BeforeInferPayload, HookFailurePolicy, HookInput, HookMeta, HookOutput,
     HookPoint,
 };
-use proto::signal::{Signal, SignalFilter, SignalSpec, SignalTopic};
+use proto::signal::{Signal, SignalChannel, SignalFilter, SignalSpec, SignalTopic};
+use proto::store::BotStatus;
 use proto::wire::{EXTENSION_PROTOCOL_VERSION, ExtensionRegistration};
-use proto::{Actor, ControlActionSpec, ControlServiceSpec, ExtensionConfigSnapshot, Value};
+use proto::{
+    Actor, ControlActionSpec, ControlServiceSpec, ExtensionConfigSnapshot, SourceId, Value,
+};
 use sdk::{ExtensionCallContext, ExtensionHandler, ExtensionHandlerError, ExtensionSignalContext};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use tracing::{debug, info, warn};
 
-use crate::acl::{BankAclResolver, BotMetaProvider, GatewayBotMetaProvider};
+use crate::acl::{BankAclResolver, GatewayBotMetaProvider};
 use crate::backend::{CandidateQueryOpts, ForgetMemoryInput, MemoryBackend, WriteMemoryInput};
 use crate::bank::{bot_private_bank, validate_bank_pattern};
 use crate::config::MemoryRuntimeConfig;
@@ -43,11 +47,12 @@ use crate::contract::{
     MemoryError, MemoryForgetRequest, MemoryForgetResponse, MemoryInspectRequest,
     MemoryInspectResponse, MemoryKind, MemoryListRequest, MemoryOrigin, MemoryRememberRequest,
     MemoryRememberResponse, MemorySearchRequest, MemoryStatusReport, ProviderStatus, RerankerMode,
-    Result, SIGNAL_FORGOTTEN, SIGNAL_UPDATED, TOOL_DRILL_DOWN, TOOL_FORGET, TOOL_RECALL,
-    TOOL_REMEMBER,
+    Result, SIGNAL_FORGOTTEN, SIGNAL_INGESTED, SIGNAL_UPDATED, TOOL_DRILL_DOWN, TOOL_FORGET,
+    TOOL_RECALL, TOOL_REMEMBER,
 };
 use crate::embed::{Embedder, Reranker};
 use crate::model::{LocalOnnxEmbedder, LocalOnnxReranker, ModelRuntimeCoordinator};
+use crate::observer::{GatewayTextGenerator, WarmObserver, WarmObserverInit};
 use crate::recall::{RecallEngine, RecallQuery, pack_recalled_memory_xml};
 use crate::util::current_unix_ms;
 
@@ -67,8 +72,10 @@ pub struct MemoryManagerInit {
     pub reranker: Arc<dyn Reranker>,
     /// Optional non-blocking ONNX download & async backfill coordinator (`Some` in production).
     pub coordinator: Option<Arc<ModelRuntimeCoordinator>>,
-    /// Metadata source fetching immutable `BotRecord.owner` on first sighting.
-    pub bot_meta_provider: Arc<dyn BotMetaProvider>,
+    /// Shared hierarchical bank ACL resolver (shared between hot hooks/capabilities and Warm Path).
+    pub acl: Arc<BankAclResolver>,
+    /// Optional non-blocking Warm Path `SignalBus` observer (`Some` in production).
+    pub observer: Option<Arc<WarmObserver>>,
     /// Standalone fallback configuration used only when host declarative config is unavailable.
     pub fallback_config: MemoryRuntimeConfig,
 }
@@ -80,6 +87,7 @@ pub struct MemoryManager {
     embedder: Arc<dyn Embedder>,
     reranker: Arc<dyn Reranker>,
     coordinator: Option<Arc<ModelRuntimeCoordinator>>,
+    observer: Option<Arc<WarmObserver>>,
     acl: Arc<BankAclResolver>,
     recall: Arc<RecallEngine>,
     fallback_config: MemoryRuntimeConfig,
@@ -104,10 +112,6 @@ impl MemoryManager {
     /// providers (ideal for both production startup and deterministic tests).
     #[must_use]
     pub fn new(init: MemoryManagerInit) -> Self {
-        let acl = Arc::new(BankAclResolver::new(
-            Arc::clone(&init.backend),
-            init.bot_meta_provider,
-        ));
         let recall = Arc::new(RecallEngine::new(
             Arc::clone(&init.backend),
             Arc::clone(&init.embedder),
@@ -120,7 +124,8 @@ impl MemoryManager {
             embedder: init.embedder,
             reranker: init.reranker,
             coordinator: init.coordinator,
-            acl,
+            observer: init.observer,
+            acl: init.acl,
             recall,
             fallback_config: init.fallback_config,
             live_config: RwLock::new(live_config),
@@ -129,11 +134,12 @@ impl MemoryManager {
     }
 
     /// Production constructor wiring [`LocalOnnxEmbedder`], [`LocalOnnxReranker`],
-    /// non-blocking [`ModelRuntimeCoordinator`], and [`GatewayBotMetaProvider`].
+    /// non-blocking [`ModelRuntimeCoordinator`], [`WarmObserver`], and [`GatewayBotMetaProvider`].
     #[must_use]
     pub fn with_local_onnx(
         db_path: PathBuf,
         models_dir: PathBuf,
+        own_source_id: SourceId,
         backend: Arc<dyn MemoryBackend>,
         omachine: sdk::OMachineClient,
         fallback_config: MemoryRuntimeConfig,
@@ -147,16 +153,37 @@ impl MemoryManager {
             Arc::clone(&reranker),
             fallback_config.clone(),
         ));
-        let bot_meta_provider = Arc::new(GatewayBotMetaProvider::new(omachine));
+        let acl = Arc::new(BankAclResolver::new(
+            Arc::clone(&backend),
+            Arc::new(GatewayBotMetaProvider::new(omachine.clone())),
+        ));
+        let observer = Arc::new(WarmObserver::spawn(WarmObserverInit {
+            omachine: omachine.clone(),
+            own_source_id,
+            backend: Arc::clone(&backend),
+            acl: Arc::clone(&acl),
+            embedder: Arc::clone(&embedder) as Arc<dyn Embedder>,
+            generator: Arc::new(GatewayTextGenerator::new(omachine)),
+            coordinator: Some(Arc::clone(&coordinator)),
+            initial_config: fallback_config.clone(),
+            debounce_override: None,
+        }));
         Self::new(MemoryManagerInit {
             db_path,
             backend,
             embedder,
             reranker,
             coordinator: Some(coordinator),
-            bot_meta_provider,
+            acl,
+            observer: Some(observer),
             fallback_config,
         })
+    }
+
+    /// Returns the attached [`WarmObserver`] handle when enabled.
+    #[must_use]
+    pub const fn observer(&self) -> Option<&Arc<WarmObserver>> {
+        self.observer.as_ref()
     }
 
     /// Returns the currently active validated [`MemoryRuntimeConfig`].
@@ -177,6 +204,9 @@ impl MemoryManager {
 
     /// Gracefully stops any background runtime workers before closing [`SqliteBackend`].
     pub async fn shutdown(&self) {
+        if let Some(ref observer) = self.observer {
+            observer.shutdown().await;
+        }
         if let Some(ref coordinator) = self.coordinator {
             coordinator.shutdown().await;
         }
@@ -193,6 +223,7 @@ impl MemoryManager {
             hooks: Self::hooks(),
             signal_filter: Some(SignalFilter::topics([
                 SignalTopic::Events,
+                SignalTopic::Turns,
                 SignalTopic::Bots,
             ])),
             signal_specs: Self::signal_specs(),
@@ -310,10 +341,14 @@ impl MemoryManager {
         ]
     }
 
-    /// Declares the live custom `SignalSpec` catalog (`memory.updated`, `memory.forgotten`).
+    /// Declares the live custom `SignalSpec` catalog (`memory.ingested`, `memory.updated`,
+    /// `memory.forgotten`).
     #[must_use]
     pub fn signal_specs() -> Vec<SignalSpec> {
         vec![
+            SignalSpec::new(SIGNAL_INGESTED).with_description(
+                "Emitted when the Warm Path Observer ingests new or reinforced memories from a tape span",
+            ),
             SignalSpec::new(SIGNAL_UPDATED)
                 .with_description("Emitted when an explicit memory is created or reinforced"),
             SignalSpec::new(SIGNAL_FORGOTTEN)
@@ -934,12 +969,25 @@ impl MemoryManager {
 
 #[async_trait]
 impl ExtensionHandler for MemoryManager {
+    async fn on_registered(&self, epoch: u64, reconnected: bool) {
+        debug!(
+            epoch,
+            reconnected, "memory extension registered on ExtensionPlane"
+        );
+        if let Some(ref observer) = self.observer {
+            observer.notify_registered();
+        }
+    }
+
     async fn on_config_changed(&self, snapshot: Arc<ExtensionConfigSnapshot>) {
         let resolved = MemoryRuntimeConfig::resolve(&snapshot, &self.fallback_config);
         self.embedder.apply_config(&resolved);
         self.reranker.apply_config(&resolved);
         if let Some(ref coordinator) = self.coordinator {
             coordinator.notify_config_changed(resolved.clone());
+        }
+        if let Some(ref observer) = self.observer {
+            observer.notify_config_changed(resolved.clone());
         }
         {
             let mut guard = self
@@ -1021,11 +1069,50 @@ impl ExtensionHandler for MemoryManager {
                         self.recall.coreference_window().record_turn(&key, &text);
                     }
                 }
+                if matches!(event.stream, EventStream::Foreground)
+                    && let Some(ref observer) = self.observer
+                {
+                    observer.notify_foreground_event(event.id);
+                }
             }
-            Signal::BotStatusChanged { bot_id, .. } => {
+            Signal::TurnFinished {
+                actor: Actor::Foreground,
+                aborted: false,
+                final_event_id,
+                ..
+            } => {
+                if let Some(ref observer) = self.observer {
+                    observer.notify_foreground_turn_finished(final_event_id);
+                }
+            }
+            Signal::BotStatusChanged {
+                bot_id,
+                status,
+                status_note,
+                ..
+            } => {
                 self.acl.invalidate_bot(&bot_id);
+                if matches!(
+                    status,
+                    BotStatus::Idle | BotStatus::Closed | BotStatus::Failed
+                ) && let Some(ref observer) = self.observer
+                {
+                    observer.notify_bot_milestone(bot_id, status, status_note);
+                }
             }
             _ => {}
+        }
+    }
+
+    async fn on_signal_lagged(&self, channel: SignalChannel, skipped: u64) {
+        if channel == SignalChannel::Fact {
+            warn!(
+                skipped,
+                "Fact SignalChannel lagged; scheduling WarmObserver backlog reconciliation"
+            );
+            if let Some(ref observer) = self.observer {
+                observer.notify_fact_lagged();
+            }
         }
     }
 
