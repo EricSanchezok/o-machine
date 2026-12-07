@@ -95,4 +95,5 @@ Chosen option: **Option 1** — lock in three orthogonal multi-surface boundarie
 - Architecture overview: [Architecture](../architecture.md)
 - Related ADR: [0005 — Unified `run_turn` runtime, three-timeline isolation, and stateful `Bot` architecture](0005-unified-runtime-and-bot-architecture.md)
 - Related ADR: [0008 — Unified `ExtensionPlane`, `5 Upcalls × 9 Syscalls` contract, and hot-pluggable out-of-process extensions](0008-extension-plane-and-hot-plug-architecture.md)
+- Related ADR: [0011 — Unified `Signal` bus (`Observe` → `Signal`), tri-channel blast-radius isolation, and asynchronous inter-extension Pub/Sub](0011-unified-signal-bus-and-inter-extension-pubsub.md) (unifies `WS /v1/observe` / `ObserveBus` into `WS /v1/signal` / tri-channel `SignalBus`)
 - Owning specs: [0001 — Proto Contracts](../specs/0001-proto-contracts.md), [0002 — Kernel Core](../specs/0002-kernel-core.md), [0004 — Oracle Providers](../specs/0004-oracle-providers.md), [0005 — Gateway Transport](../specs/0005-gateway-transport.md), [0006 — Identity, Pairing, and Headless Server](../specs/0006-identity-pairing-server.md), [0007 — Shared Host, SDK, and CLI](../specs/0007-cli-client.md)

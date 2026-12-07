@@ -78,3 +78,4 @@ A decision starts `Proposed`. Once implemented, its status becomes `Accepted` an
 - [0008 — Unified `ExtensionPlane`, `5 Upcalls × 9 Syscalls` contract, and hot-pluggable out-of-process extensions](0008-extension-plane-and-hot-plug-architecture.md)
 - [0009 — Standalone `extensions/workspace` execution extension, Cloud Linux Sidecar first, and non-blocking limits](0009-workspace-extension-architecture.md)
 - [0010 — Per-device channel isolation, dedicated read-only `WS /v1/observe`, and host `OracleHost` overlays](0010-remote-oracle-readonly-observe-and-channel-isolation.md)
+- [0011 — Unified `Signal` bus (`Observe` → `Signal`), tri-channel blast-radius isolation, and asynchronous inter-extension Pub/Sub](0011-unified-signal-bus-and-inter-extension-pubsub.md)

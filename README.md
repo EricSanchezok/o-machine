@@ -31,7 +31,7 @@ Unlike session-scoped local coding harnesses or frontend-heavy avatar frameworks
 3. **Stateful Specialist `Bot`s, Unified `BotPolicy` Scoping & Non-Blocking `talk` Mesh**
    Domain-specific and multi-step execution lives in persistent `Bot`s (`BotStore`, `BotPool`) that sleep at zero RAM cost while `Idle`, wake in `0ms` on incoming `talk(to, message, priority?)` (`EventKind::User` role, zero auto-echo loops), mount capabilities, `BeforeInfer` hooks, static slots, and `Skill`s through declarative four-way `BotPolicy` layers (`patch_bot` / `bot.patch`), and maintain KV-cache-aligned 4-zone contexts with deterministic `BotRecord.anchor` compaction.
 4. **Three-Plane Gateway, Unified `ExtensionPlane` & Cloud-Authoritative `Skill`s**
-   `Gateway` enforces constant-time SHA-256 token authentication across **Data**, **Control** (stateless RPCs including host `oracle.*`, raw zero-Base64 `BlobData`, and non-exclusive read-only `WS /v1/observe` multi-window streaming), and **Extension** (`WS /v1/extension` serving `5 Upcalls × 9 Syscalls`) planes. Hot-pluggable out-of-process extensions (`extensions/mcp`, `extensions/workspace`) and remote device nodes register `CapabilityGroup`s (`Foreground | Bot | Both`, `<group>__<tool>` encoding) under deadlock-free lexicographical `Resource` leases alongside Git-style content-addressed `Skill`s (`SkillRegistry`).
+   `Gateway` enforces constant-time SHA-256 token authentication across **Data**, **Control** (stateless RPCs including host `oracle.*`, inter-extension `<namespace>.*` RPCs, `signal.{emit,list}`, raw zero-Base64 `BlobData`, and non-exclusive `WS /v1/signal` multi-window streaming), and **Extension** (`WS /v1/extension` serving `5 Upcalls × 9 Syscalls`) planes. Hot-pluggable out-of-process extensions (`extensions/mcp`, `extensions/workspace`) and remote device nodes register `CapabilityGroup`s (`Foreground | Bot | Both`, `<group>__<tool>` encoding) under deadlock-free lexicographical `Resource` leases alongside Git-style content-addressed `Skill`s (`SkillRegistry`).
 
 ---
 
@@ -51,7 +51,7 @@ flowchart TB
 
     subgraph L2["Cloud Microkernel (Single Authoritative Instance)"]
         direction TB
-        GW["Gateway · SHA-256 Auth ｜ Data Plane ｜ Control Plane (+ WS /v1/observe) ｜ Extension Plane"]
+        GW["Gateway · SHA-256 Auth ｜ Data Plane ｜ Control Plane (+ WS /v1/signal) ｜ Extension Plane"]
         subgraph CORE["Unified PriorityInbox + run_turn Core"]
             direction LR
             FG["Foreground · Singleton Mind · spawn / patch_bot / talk / stop / close / query_bots / send / read_blob"]
@@ -61,12 +61,12 @@ flowchart TB
         subgraph INFRA["Orthogonal Persistence, Registries & Observability"]
             direction LR
             ST[("EventStore · BotStore · StateStore · BlobStore · SecretStore")]
-            RG["CapabilityRegistry · SkillRegistry · HookRegistry · ObserveBus"]
+            RG["CapabilityRegistry · SkillRegistry · HookRegistry · SignalBus"]
             TL["Telemetry · Lock-Free RuntimeMetrics & Disjoint Usage"]
         end
 
         GW <== "Channel Send / Sync / Stream" ==> FG
-        GW -. "Control RPC, Raw BlobData & WS /v1/observe" .-> INFRA
+        GW -. "Control RPC, Raw BlobData & WS /v1/signal" .-> INFRA
         GW <== "WS /v1/extension (5 Upcalls × 9 Syscalls)" ==> RG
         FG <--> ST
         BP <--> ST
@@ -90,11 +90,11 @@ flowchart TB
 ```text
 o-machine/
 ├── crates/                 # Pure Rust core libraries & feature-gated backend adapters
-│   ├── proto/              # Zero-dependency serializable contracts (id, permissions, identity, pairing, capability, policy, skill, event, hook, observe, extension, oracle, control, wire)
-│   ├── kernel/             # Pure microkernel (store/telemetry/oracle <- hook/observe/skill <- capability <- runtime <- bot <- gateway <- foreground)
+│   ├── proto/              # Zero-dependency serializable contracts (id, permissions, identity, pairing, capability, policy, skill, event, hook, signal, extension, oracle, control, wire)
+│   ├── kernel/             # Pure microkernel (store/telemetry/oracle <- hook/signal/skill <- capability <- runtime <- bot <- gateway <- foreground)
 │   ├── storage/            # Feature-gated persistence backends (in_memory, sqlite, fs, sqlite-fs) & AEAD FsSecretStore
 │   ├── oracle/             # Multi-vendor LLM routing, SSE streaming, models.dev catalog & deterministic failover
-│   ├── gateway/            # Pure symmetric HTTP/WS transport server & low-level zero-kernel client (`WireCodec`, Data / Control / Observe / Extension)
+│   ├── gateway/            # Pure symmetric HTTP/WS transport server & low-level zero-kernel client (`WireCodec`, Data / Control / Signal / Extension)
 │   ├── host/               # Feature-split leaf host-OS primitives (atomic 0600 fs, env descriptors, TUI/QR, bundles, process draining)
 │   └── sdk/                # Unified official zero-kernel SDK (`client`, `ext`, `ext-daemon`, `ext-cli`)
 ├── extensions/             # Hot-pluggable out-of-process extensions (`mcp`, `workspace`, future `memory` / `scheduler` / `channels` / `device`)
@@ -112,7 +112,7 @@ Every architectural contract, risk-boundary specification, and durable decision 
 
 - **[docs/architecture.md](docs/architecture.md)** — Authoritative module map, communication planes, engineering invariants, and extension seams.
 - **[docs/roadmap.md](docs/roadmap.md)** — Phased release milestones and four-layer zero-downtime migration ownership.
-- **[docs/decisions/](docs/decisions/README.md)** — MADR architectural and process decision log (see [0005 — Unified `run_turn` runtime](docs/decisions/0005-unified-runtime-and-bot-architecture.md), [0008 — Unified `ExtensionPlane`](docs/decisions/0008-extension-plane-and-hot-plug-architecture.md), and [0010 — Per-device channels, `WS /v1/observe`, and `OracleHost`](docs/decisions/0010-remote-oracle-readonly-observe-and-channel-isolation.md)).
+- **[docs/decisions/](docs/decisions/README.md)** — MADR architectural and process decision log (see [0005 — Unified `run_turn` runtime](docs/decisions/0005-unified-runtime-and-bot-architecture.md), [0008 — Unified `ExtensionPlane`](docs/decisions/0008-extension-plane-and-hot-plug-architecture.md), [0010 — Per-device channels and `OracleHost`](docs/decisions/0010-remote-oracle-readonly-observe-and-channel-isolation.md), and [0011 — Unified `Signal` Bus and Inter-Extension Pub/Sub](docs/decisions/0011-unified-signal-bus-and-inter-extension-pubsub.md)).
 - **[docs/testing.md](docs/testing.md)** — Risk-driven testing policy, evidence rules, and Rust test topology.
 - **[docs/development.md](docs/development.md)** — Contributor prerequisites, daily workflow, naming alignment, and source-attribution rules.
 - **[AGENTS.md](AGENTS.md)** — Standing repository instructions and resident governance skill router.

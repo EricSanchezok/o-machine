@@ -82,7 +82,7 @@ docker compose \
   up -d
 ```
 
-Caddy automatically obtains and renews TLS certificates, enables HTTP/2 + WebSockets (`/v1/data`, `/v1/observe`, `/v1/extension`), streams large blobs unbuffered (`flush_interval -1`), and forwards client IPs cleanly to `oms`'s rate limiter.
+Caddy automatically obtains and renews TLS certificates, enables HTTP/2 + WebSockets (`/v1/data`, `/v1/signal`, `/v1/extension`), streams large blobs unbuffered (`flush_interval -1`), and forwards client IPs cleanly to `oms`'s rate limiter.
 
 ---
 

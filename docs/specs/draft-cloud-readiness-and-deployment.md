@@ -36,7 +36,7 @@ Implemented and verified in [0012 — Wave 1 Audit Remediation, Single-Host Clou
     - Add `PgSecretStore` (envelope-encrypted at the application layer with `SecretMasterKey` + `XChaCha20-Poly1305` so database administrators never observe plaintext credentials).
     - Support external `OMACHINE_SIGNING_KEY` injection (mirroring existing `OMACHINE_SECRET_MASTER_KEY` in [apps/server/src/env.rs](../../apps/server/src/env.rs)) or encrypted PG keystore persistence so `identity/` requires no local block volume.
     - Add declarative `ExtensionHost` reconciliation from `StateStore` (persisting `{ id, version, source_url, archive_sha256, manifest_sha256, enabled }`) so stateless containers automatically re-fetch and verify installed extensions on cold restart.
-15. **Mobile background push notification seam (out-of-kernel)**: Keep offline mobile wake-up strictly outside `crates/kernel` as a future `extensions/push` extension subscribing to `ObserveBus` (`ObserveEvent::EventAppended` on `Timeline::Channel`) and forwarding via APNs / FCM / WebPush, storing device push tokens in its own `ext:push:*` `StateStore` namespace.
+15. **Mobile background push notification seam (out-of-kernel)**: Keep offline mobile wake-up strictly outside `crates/kernel` as a future `extensions/push` extension subscribing to `SignalBus` (`Signal::EventAppended` on `Timeline::Channel`) and forwarding via APNs / FCM / WebPush, storing device push tokens in its own `ext:push:*` `StateStore` namespace.
 
 ## Plan
 

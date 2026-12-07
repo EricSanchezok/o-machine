@@ -110,6 +110,7 @@ Chosen option: **Option 1** — establish a clean, symmetric **`5 Upcalls × 9 S
 - Related ADR: [0005 — Unified `run_turn` runtime, three-timeline isolation, and stateful `Bot` architecture](0005-unified-runtime-and-bot-architecture.md)
 - Related ADR: [0007 — First-party MCP adapter (`rmcp 3.12`), single-track dynamic config, and `ControlNamespace` seam](0007-mcp-adapter-and-control-namespaces.md)
 - Related ADR: [0010 — Per-device channel isolation, dedicated read-only `WS /v1/observe`, and host `OracleHost` overlays](0010-remote-oracle-readonly-observe-and-channel-isolation.md)
+- Related ADR: [0011 — Unified `Signal` bus (`Observe` → `Signal`), tri-channel blast-radius isolation, and asynchronous inter-extension Pub/Sub](0011-unified-signal-bus-and-inter-extension-pubsub.md) (renames Upcall `Observe` to `Signal` and adds `signal_emit` + Channel 2 custom signals)
 - Architecture overview: [Architecture](../architecture.md)
 - Linux Netfilter hook architecture (fixed topological boundary model): https://www.netfilter.org/documentation/HOWTO/netfilter-hacking-HOWTO-3.html
 - Language Server Protocol capability negotiation model: https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#initialize
