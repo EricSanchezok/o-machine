@@ -54,6 +54,11 @@ services:
       - node:workspace
       - --workdir
       - /workspace
+    environment:
+      - OMACHINE_WORKSPACE_MIRROR=${OMACHINE_WORKSPACE_MIRROR:-auto}
+      - HTTP_PROXY
+      - HTTPS_PROXY
+      - NO_PROXY
     secrets:
       - source: workspace_token
         target: workspace_token
@@ -62,6 +67,7 @@ services:
         mode: 0400
     volumes:
       - oms_workspace:/workspace
+      - oms_workspace_spool:/var/tmp/om-spool
     cap_drop:
       - ALL
     security_opt:
@@ -75,3 +81,4 @@ secrets:
 
 volumes:
   oms_workspace:
+  oms_workspace_spool:

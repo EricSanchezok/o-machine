@@ -1,10 +1,24 @@
 # syntax=docker/dockerfile:1.7
-# Isolated O-Machine Workspace Sidecar (`oms-ext-workspace`) image.
+# Isolated O-Machine Workspace Sidecar (`oms-ext-workspace`) multi-target image.
+#
+# Targets:
+#   - `runtime` (default `:latest`): standard dev & personal-agent workspace (~400 MB disk / ~160 MB pull)
+#     with Linux troubleshooting/search CLIs, `python3` + `uv`/`uvx`, and `node` 22 LTS + `npm`/`npx`.
+#   - `slim` (`:slim`): minimal shell + search sidecar (~150 MB disk / ~60 MB pull).
+#
 # Connects to `oms` over Extension Plane (`WS /v1/extension`) using a least-privilege
 # file-mounted secret (`--token-file /run/secrets/workspace_token`).
+#
+# Optional build-time mirror overrides (defaults stay global upstream for CI):
+#   docker build -f deploy/Dockerfile.workspace --build-arg APT_MIRROR=mirrors.aliyun.com .
 
 ARG RUST_VERSION=1.98
-FROM rust:${RUST_VERSION}-bookworm AS builder
+ARG RUST_IMAGE=rust:${RUST_VERSION}-bookworm
+ARG DEBIAN_IMAGE=debian:bookworm-slim
+ARG UV_IMAGE=ghcr.io/astral-sh/uv:latest
+ARG NODE_IMAGE=node:22-bookworm-slim
+
+FROM ${RUST_IMAGE} AS builder
 
 ARG TARGETARCH
 WORKDIR /src
@@ -20,28 +34,42 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
     cargo build --release --locked --package om-ext-workspace --bin oms-ext-workspace \
     && cp /src/target/release/oms-ext-workspace /usr/local/bin/oms-ext-workspace
 
-FROM debian:bookworm-slim AS runtime
+FROM ${UV_IMAGE} AS uv-bin
+FROM ${NODE_IMAGE} AS node-bin
+
+# ── Target `slim`: minimal shell & search sidecar ──────────────────────────
+FROM ${DEBIAN_IMAGE} AS slim
+
+ARG APT_MIRROR=
 
 LABEL org.opencontainers.image.title="o-machine-workspace" \
       org.opencontainers.image.description="Isolated O-Machine workspace executor sidecar (oms-ext-workspace)" \
       org.opencontainers.image.source="https://github.com/EricSanchezok/o-machine" \
       org.opencontainers.image.licenses="MPL-2.0"
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates tzdata git bash curl \
+RUN if [ -n "${APT_MIRROR}" ]; then \
+      for f in /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources; do \
+        [ -f "$f" ] && sed -i "s|deb.debian.org|${APT_MIRROR}|g; s|security.debian.org|${APT_MIRROR}|g" "$f"; \
+      done; \
+    fi \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates tzdata git bash curl ripgrep jq fd-find \
+    && ln -sf /usr/bin/fdfind /usr/local/bin/fd \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 omachine \
     && useradd --uid 10001 --gid 10001 --home-dir /home/omachine --shell /bin/bash --create-home omachine \
     && install -d -m 0750 -o 10001 -g 10001 /workspace \
-    && install -d -m 0700 -o 10001 -g 10001 /var/tmp/om-spool /var/lib/om-skills
+    && install -d -m 0700 -o 10001 -g 10001 /var/tmp/om-spool /var/lib/om-workspace /var/lib/om-workspace/skills
 
 COPY --from=builder /usr/local/bin/oms-ext-workspace /usr/local/bin/oms-ext-workspace
 
 ENV OMACHINE_WORKSPACE_DIR=/workspace \
     OMACHINE_WORKSPACE_SPOOL_DIR=/var/tmp/om-spool \
-    OMACHINE_WORKSPACE_SKILLS_DIR=/var/lib/om-skills \
+    OMACHINE_WORKSPACE_SKILLS_DIR=/var/lib/om-workspace/skills \
     OMACHINE_WORKSPACE_SOURCE_ID=node:workspace \
-    OMACHINE_WORKSPACE_SANDBOX=auto
+    OMACHINE_WORKSPACE_SANDBOX=auto \
+    OMACHINE_WORKSPACE_MIRROR=auto
 
 USER 10001:10001
 WORKDIR /workspace
@@ -50,3 +78,31 @@ STOPSIGNAL SIGTERM
 
 ENTRYPOINT ["/usr/local/bin/oms-ext-workspace"]
 CMD ["serve"]
+
+# ── Target `runtime` (default): standard developer & personal-agent image ──
+FROM slim AS runtime
+
+USER root
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        procps iproute2 dnsutils unzip zip xz-utils patch file tree less \
+        sqlite3 openssh-client tmux python3 python3-venv libatomic1 libstdc++6 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=uv-bin /uv /uvx /usr/local/bin/
+COPY --from=node-bin /usr/local/bin/node /usr/local/bin/node
+COPY --from=node-bin /usr/local/lib/node_modules /usr/local/lib/node_modules
+
+RUN ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -sf ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
+
+ENV UV_PYTHON_PREFERENCE=system
+
+USER 10001:10001
+
+# Build-time ABI & non-root smoke check across amd64/arm64.
+RUN node --version && npm --version && npx --version \
+    && uv --version && uvx --version && python3 --version \
+    && rg --version && fd --version && jq --version \
+    && sqlite3 --version && tmux -V

@@ -23,14 +23,15 @@ use tracing::info;
 
 use crate::blob_bridge::{PullBlobRequest, PushBlobRequest, pull_blob, push_blob};
 use crate::contract::{
-    CONTROL_KILL, CONTROL_PROCS, CONTROL_STATUS, Result, SandboxReport, TOOL_DELETE_SKILL,
-    TOOL_EXEC, TOOL_INSTALL_SKILL, TOOL_PROC, TOOL_PULL_BLOB, TOOL_PUSH_BLOB,
-    WORKSPACE_CONTROL_NAMESPACE, WorkspaceConfig, WorkspaceError, WorkspaceKillReport,
-    WorkspaceKillRequest, WorkspaceLimits, WorkspaceMountStatus, WorkspaceProcsReport,
-    WorkspaceProcsRequest, WorkspaceStatusReport,
+    CONTROL_KILL, CONTROL_PROCS, CONTROL_STATUS, MirrorProfile, Result, SandboxLevel,
+    SandboxReport, TOOL_DELETE_SKILL, TOOL_EXEC, TOOL_INSTALL_SKILL, TOOL_PROC, TOOL_PULL_BLOB,
+    TOOL_PUSH_BLOB, WORKSPACE_CONTROL_NAMESPACE, WorkspaceConfig, WorkspaceError,
+    WorkspaceKillReport, WorkspaceKillRequest, WorkspaceLimits, WorkspaceMountStatus,
+    WorkspaceProcsReport, WorkspaceProcsRequest, WorkspaceStatusReport,
 };
 use crate::path::WorkspaceDir;
 use crate::platform::probe_sandbox;
+use crate::probe::{WorkspaceProbe, probe_workspace};
 use crate::proc_manager::{ExecRequest, ProcRequest, ProcessManager, ProcessManagerConfig};
 use crate::skill_sync::SkillSyncer;
 use crate::skill_tools::{
@@ -42,6 +43,7 @@ struct MountedWorkspace {
     group: String,
     claim: String,
     dir: Arc<WorkspaceDir>,
+    probe: WorkspaceProbe,
     procs: ProcessManager,
 }
 
@@ -50,6 +52,7 @@ struct MountedWorkspace {
 pub struct WorkspaceManager {
     mounts: BTreeMap<String, Arc<MountedWorkspace>>,
     sandbox: SandboxReport,
+    mirror_profile: MirrorProfile,
     spool_dir: PathBuf,
     skills_dir: Option<PathBuf>,
     skill_sync: Option<Arc<SkillSyncer>>,
@@ -64,6 +67,7 @@ impl std::fmt::Debug for WorkspaceManager {
         f.debug_struct("WorkspaceManager")
             .field("mounts", &mount_names)
             .field("sandbox", &self.sandbox)
+            .field("mirror_profile", &self.mirror_profile)
             .field("spool_dir", &self.spool_dir)
             .field("skills_dir", &self.skills_dir)
             .field("allow_skill_write", &self.allow_skill_write)
@@ -84,8 +88,12 @@ impl WorkspaceManager {
         }
 
         let sandbox = probe_sandbox(config.sandbox_mode, config.self_exe.is_some())?;
-        std::fs::create_dir_all(&config.spool_dir)?;
-        let skills_dir = resolve_canonical_skills_dir(config.skills_dir)?;
+        let spool_dir = resolve_canonical_dir(&config.spool_dir, "spool_dir")?;
+        let skills_dir = config
+            .skills_dir
+            .as_deref()
+            .map(|dir| resolve_canonical_dir(dir, "skills_dir"))
+            .transpose()?;
         let skill_sync = match (skills_dir.as_deref(), config.omachine) {
             (Some(dir), Some(client)) => Some(SkillSyncer::start(dir, client)?),
             _ => None,
@@ -100,21 +108,14 @@ impl WorkspaceManager {
                 )));
             }
             let dir = Arc::new(WorkspaceDir::open(&mount.root)?);
+            let probe = probe_workspace(dir.canonical_root(), &config.child_env);
             let claim = mount.claim.unwrap_or_else(|| {
-                let skill_note = if config.allow_skill_write {
-                    " & skill authoring"
-                } else {
-                    ""
-                };
-                format!(
-                    "Workspace '{}' ({}/{}): exec/proc shell execution, pull_blob/push_blob file transfer{skill_note}",
-                    mount.group, sandbox.os, sandbox.arch
-                )
+                render_default_claim(&mount.group, &probe, &sandbox, config.allow_skill_write)
             });
             let procs = ProcessManager::new(ProcessManagerConfig {
                 group: mount.group.clone(),
                 workspace_dir: Arc::clone(&dir),
-                spool_dir: config.spool_dir.clone(),
+                spool_dir: spool_dir.clone(),
                 skills_dir: skills_dir.clone(),
                 child_env: config.child_env.clone(),
                 sandbox_mode: config.sandbox_mode,
@@ -127,6 +128,7 @@ impl WorkspaceManager {
                     group: mount.group,
                     claim,
                     dir,
+                    probe,
                     procs,
                 }),
             );
@@ -135,7 +137,8 @@ impl WorkspaceManager {
         Ok(Self {
             mounts,
             sandbox,
-            spool_dir: config.spool_dir,
+            mirror_profile: config.mirror_profile,
+            spool_dir,
             skills_dir,
             skill_sync,
             allow_skill_write: config.allow_skill_write,
@@ -160,8 +163,10 @@ impl WorkspaceManager {
                 build_capability_group(
                     mount,
                     &self.sandbox,
+                    self.mirror_profile,
                     self.skills_dir.as_deref(),
                     self.allow_skill_write,
+                    &self.limits,
                 )
             })
             .collect()
@@ -189,6 +194,7 @@ impl WorkspaceManager {
         let sync_snap = self.skill_sync.as_ref().map(|s| s.snapshot());
         WorkspaceStatusReport {
             sandbox: self.sandbox.clone(),
+            mirror_profile: self.mirror_profile,
             spool_dir: self.spool_dir.display().to_string(),
             skills_dir: self.skills_dir.as_ref().map(|p| p.display().to_string()),
             synced_root_sha256: sync_snap.as_ref().and_then(|s| s.root_sha256.clone()),
@@ -486,114 +492,335 @@ impl ExtensionHandler for WorkspaceManager {
     }
 }
 
-fn resolve_canonical_skills_dir(raw: Option<PathBuf>) -> Result<Option<PathBuf>> {
-    let Some(dir) = raw else {
-        return Ok(None);
-    };
-    std::fs::create_dir_all(&dir)?;
-    let canonical = dir.canonicalize()?;
+fn resolve_canonical_dir(raw: &Path, label: &str) -> Result<PathBuf> {
+    std::fs::create_dir_all(raw)?;
+    let canonical = raw.canonicalize()?;
     if !canonical.is_dir() {
         return Err(WorkspaceError::InvalidArgument(format!(
-            "skills_dir '{}' is not a directory",
+            "{label} '{}' is not a directory",
             canonical.display()
         )));
     }
-    Ok(Some(canonical))
+    Ok(canonical)
+}
+
+fn render_default_claim(
+    group: &str,
+    probe: &WorkspaceProbe,
+    sandbox: &SandboxReport,
+    allow_skill_write: bool,
+) -> String {
+    let tags = probe.project_tags();
+    let project_label = if tags.is_empty() {
+        probe.root_name.clone()
+    } else {
+        format!("{} [{}]", probe.root_name, tags.join(", "))
+    };
+    let skill_note = if allow_skill_write {
+        " & skill authoring"
+    } else {
+        ""
+    };
+    format!(
+        "Workspace '{group}' ({project_label}, {}/{}): exec/proc shell execution, pull_blob/push_blob file transfer{skill_note}",
+        sandbox.os, sandbox.arch
+    )
+}
+
+fn format_sandbox_summary(sandbox: &SandboxReport, has_skills_dir: bool) -> String {
+    match sandbox.effective_level {
+        SandboxLevel::LinuxLandlock => {
+            let skills_ro = if has_skills_dir {
+                ", $OMACHINE_SKILLS_DIR"
+            } else {
+                ""
+            };
+            format!(
+                "linux_landlock (rw: workspace root, persistent mount $HOME, per-command $TMPDIR, /tmp; ro: system paths, mount spool logs{skills_ro})"
+            )
+        }
+        SandboxLevel::LinuxProcessGroup => {
+            "linux_process_group (process-tree isolation + oom_score_adj=+1000; OS filesystem confinement inactive)".to_owned()
+        }
+        SandboxLevel::ProcessGroupOnly => {
+            "process_group_only (process-tree isolation + cap-std blob confinement; OS filesystem confinement inactive)".to_owned()
+        }
+        SandboxLevel::JobObjectOnly => {
+            "job_object_only (Windows JobObject process-tree isolation + cap-std blob confinement)"
+                .to_owned()
+        }
+    }
+}
+
+fn format_byte_budget(bytes: usize) -> String {
+    const MIB: usize = 1024 * 1024;
+    const KIB: usize = 1024;
+    if bytes.is_multiple_of(MIB) && bytes >= MIB {
+        format!("{} MiB", bytes / MIB)
+    } else if bytes.is_multiple_of(KIB) && bytes >= KIB {
+        format!("{} KiB", bytes / KIB)
+    } else {
+        format!("{bytes} bytes")
+    }
+}
+
+fn render_mount_instructions(
+    mount: &MountedWorkspace,
+    sandbox: &SandboxReport,
+    mirror_profile: MirrorProfile,
+    skills_dir: Option<&Path>,
+    allow_skill_write: bool,
+) -> String {
+    let mut out = format!(
+        "Workspace mount `{}`: `{}` ({}/{}, shell: `{}`).\n\
+         - Sandbox: {}",
+        mount.group,
+        mount.dir.canonical_root().display(),
+        sandbox.os,
+        sandbox.arch,
+        mount.probe.shell,
+        format_sandbox_summary(sandbox, skills_dir.is_some()),
+    );
+
+    let mut project_parts = Vec::new();
+    if mount.probe.is_git_repo {
+        project_parts.push("git repository".to_owned());
+    }
+    if !mount.probe.manifests.is_empty() {
+        project_parts.push(format!("manifests: {}", mount.probe.manifests.join(", ")));
+    }
+    if !mount.probe.guidance_files.is_empty() {
+        let agent_docs = mount.probe.agent_guidance_files();
+        if agent_docs.is_empty() {
+            project_parts.push(format!("docs: {}", mount.probe.guidance_files.join(", ")));
+        } else {
+            project_parts.push(format!(
+                "guidance: {} (read {} before modifying code)",
+                mount.probe.guidance_files.join(", "),
+                agent_docs.join("/")
+            ));
+        }
+    }
+    if !project_parts.is_empty() {
+        let _ = write!(out, "\n- Project: {}", project_parts.join("; "));
+    }
+
+    if !mount.probe.available_tools.is_empty() {
+        let _ = write!(
+            out,
+            "\n- Available CLI tools on PATH: {}",
+            mount.probe.available_tools.join(", ")
+        );
+    }
+
+    out.push_str(
+        "\n- Persistent `$HOME` is isolated per mount (outside the workspace root) and survives across `exec` calls for caches/configs; `$TMPDIR` is per-command ephemeral.",
+    );
+
+    if mirror_profile == MirrorProfile::Cn {
+        out.push_str(
+            "\n- Package mirrors: Mainland China mirror profile active (uv/pip/npm/go/rustup/hf auto-configured).",
+        );
+    }
+
+    if skills_dir.is_some() {
+        out.push_str(
+            "\n- Synced OMS skills are mounted read-only at `$OMACHINE_SKILLS_DIR/<skill-name>/`; run bundled scripts directly via `$OMACHINE_SKILLS_DIR/<skill-name>/...`.",
+        );
+    }
+
+    let _ = write!(
+        out,
+        "\n- Workflow: `{TOOL_EXEC}` spawns a fresh shell per call (`cwd` does not persist); fast commands return immediately, while long commands hand off to background returning `proc_id` (follow up via `{TOOL_PROC}`, never re-run). Use `{TOOL_PULL_BLOB}` / `{TOOL_PUSH_BLOB}` to transfer binary files between `BlobStore` and the workspace."
+    );
+
+    if allow_skill_write {
+        let _ = write!(
+            out,
+            "\n- Skill authoring: use `{TOOL_INSTALL_SKILL}` to publish or update a cloud skill from a workspace directory (containing `SKILL.md`) or single markdown file, and `{TOOL_DELETE_SKILL}` to delete a cloud skill by name."
+        );
+    }
+
+    out
+}
+
+fn exec_capability_spec(sandbox: &SandboxReport, limits: &WorkspaceLimits) -> CapabilitySpec {
+    let inline_budget = format_byte_budget(limits.effective_inline_output_bytes());
+    let default_yield_ms = limits.default_yield_ms;
+
+    let mut description = format!(
+        "Execute a shell command inside the mounted workspace. Each call spawns a fresh shell process \
+         (working directory and shell variables do NOT persist across calls — pass relative `cwd` or chain `cd ... && ...`). \
+         Stdout and stderr are merged; output exceeding {inline_budget} is head+tail truncated with the full log saved to `spool_path` \
+         (readable via `rg`, `sed`, or `tail`). Stdin defaults to `/dev/null` with non-interactive defaults (`CI=true`, `PAGER=cat`, `GIT_TERMINAL_PROMPT=0`); \
+         pass `interactive: true` only when sending stdin via `{TOOL_PROC}`. Fast commands return immediately on exit; \
+         commands still running past `yield_ms` (default {default_yield_ms} ms) or with `background: true` return `state: \"running\"` and `proc_id` — \
+         follow up via `{TOOL_PROC}` instead of re-running."
+    );
+    if sandbox.os == "windows" {
+        description.push_str(
+            " Runs under PowerShell with UTF-8 console output; avoid POSIX-only syntax (use `;` instead of `&&` on Windows PowerShell 5.1, and quote paths containing spaces).",
+        );
+    }
+
+    CapabilitySpec {
+        name: TOOL_EXEC.to_owned(),
+        description,
+        params_schema: json!({
+            "type": "object",
+            "required": ["cmd"],
+            "properties": {
+                "cmd": {
+                    "type": "string",
+                    "description": "Shell command string to execute."
+                },
+                "cwd": {
+                    "type": "string",
+                    "description": "Optional workspace-relative working directory (defaults to workspace root; does not persist to later calls)."
+                },
+                "yield_ms": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": format!("Milliseconds to wait synchronously before handing off to background (default {default_yield_ms}; 0 hands off immediately unless the command already exited).")
+                },
+                "background": {
+                    "type": "boolean",
+                    "description": "Start immediately in background with stdin piped and return proc_id."
+                },
+                "interactive": {
+                    "type": "boolean",
+                    "description": format!("Keep stdin pipe open so subsequent {TOOL_PROC}(id=..., input=...) calls can write to the process.")
+                }
+            }
+        }),
+        locks: Vec::new(),
+        interrupt_policy: InterruptPolicy::Cancel,
+    }
+}
+
+fn proc_capability_spec() -> CapabilitySpec {
+    CapabilitySpec {
+        name: TOOL_PROC.to_owned(),
+        description: "Inspect, interact with, or terminate managed workspace processes. \
+                      Omit `id` to list active and recently exited processes (each showing `owner` and `cwd`). \
+                      With `id`, reads incremental output past the last cursor: omitting `wait_ms` (or `0`) polls immediately; \
+                      `wait_ms > 0` returns immediately if unread output is already buffered, otherwise waits cleanly for new output or process exit. \
+                      Combine `input` (and optional `eof: true`) with `wait_ms` for interactive commands, or pass `kill: true` to terminate the entire process tree."
+            .to_owned(),
+        params_schema: json!({
+            "type": "object",
+            "properties": {
+                "id": {
+                    "type": "string",
+                    "description": "Target proc_id (omit to list all active and retained processes for this workspace mount)."
+                },
+                "input": {
+                    "type": "string",
+                    "description": "UTF-8 text to write to the process stdin pipe (requires interactive=true or background=true at launch)."
+                },
+                "eof": {
+                    "type": "boolean",
+                    "description": "Close the stdin pipe after writing `input` (or immediately if `input` is omitted)."
+                },
+                "wait_ms": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Wait up to wait_ms for new output or exit (0 or omitted polls immediately; returns immediately if unread output is already buffered)."
+                },
+                "kill": {
+                    "type": "boolean",
+                    "description": "Gracefully terminate the entire process tree (SIGTERM -> SIGKILL / JobObject)."
+                }
+            }
+        }),
+        locks: Vec::new(),
+        interrupt_policy: InterruptPolicy::Cancel,
+    }
+}
+
+fn blob_capability_specs() -> [CapabilitySpec; 2] {
+    [
+        CapabilitySpec {
+            name: TOOL_PULL_BLOB.to_owned(),
+            description: "Download a BlobStore asset into a workspace-relative file path \
+                          (rejects absolute paths, `..`, symlink escapes, and special files). \
+                          Creates missing parent directories automatically and writes atomically."
+                .to_owned(),
+            params_schema: json!({
+                "type": "object",
+                "required": ["blob_id", "path"],
+                "properties": {
+                    "blob_id": {
+                        "type": "string",
+                        "description": "Source BlobId in BlobStore."
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Workspace-relative destination path (no leading slash or `..`)."
+                    },
+                    "overwrite": {
+                        "type": "boolean",
+                        "description": "Replace destination if it already exists (default false)."
+                    }
+                }
+            }),
+            locks: Vec::new(),
+            interrupt_policy: InterruptPolicy::Cancel,
+        },
+        CapabilitySpec {
+            name: TOOL_PUSH_BLOB.to_owned(),
+            description: "Upload a regular file from a workspace-relative path into BlobStore \
+                          (rejects absolute paths, `..`, symlink escapes, FIFOs, and device nodes). \
+                          Auto-detects MIME type and attaches images as multimodal Part::Blob by default."
+                .to_owned(),
+            params_schema: json!({
+                "type": "object",
+                "required": ["path"],
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Workspace-relative source file path (must be a regular file inside the mount)."
+                    },
+                    "mime": {
+                        "type": "string",
+                        "description": "Optional explicit MIME type override."
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "Optional filename metadata stored with the blob."
+                    },
+                    "attach": {
+                        "type": "boolean",
+                        "description": "Attach multimodal Part::Blob in the tool result (default true for image/*)."
+                    }
+                }
+            }),
+            locks: Vec::new(),
+            interrupt_policy: InterruptPolicy::Cancel,
+        },
+    ]
 }
 
 fn build_capability_group(
     mount: &MountedWorkspace,
     sandbox: &SandboxReport,
+    mirror_profile: MirrorProfile,
     skills_dir: Option<&Path>,
     allow_skill_write: bool,
+    limits: &WorkspaceLimits,
 ) -> CapabilityGroup {
-    let mut instructions = format!(
-        "Workspace root: {} ({}/{}).\n\
-         - Use `{TOOL_EXEC}` for shell commands. Fast commands return immediately; long-running commands auto-transition to background after `yield_ms` returning `proc_id`. Pass `background: true` for servers/daemons or `interactive: true` if you plan to send stdin.\n\
-         - Use `{TOOL_PROC}` without `id` to list processes (each showing `owner`), or with `id` to read incremental output (`wait_ms` returns immediately if unread output is buffered, otherwise waits cleanly for new output/exit), write `input` (+ optional `eof`), or stop with `kill: true`.\n\
-         - Use `{TOOL_PULL_BLOB}` to materialize a `BlobId` onto disk before processing it with scripts, and `{TOOL_PUSH_BLOB}` to upload generated charts/files back into `BlobStore`.",
-        mount.dir.canonical_root().display(),
-        sandbox.os,
-        sandbox.arch
+    let instructions = render_mount_instructions(
+        mount,
+        sandbox,
+        mirror_profile,
+        skills_dir,
+        allow_skill_write,
     );
-    if skills_dir.is_some() {
-        instructions.push_str(
-            "\n- Synced OMS skills are mounted read-only at `$OMACHINE_SKILLS_DIR/<skill-name>/`; execute bundled scripts directly via `$OMACHINE_SKILLS_DIR/<skill-name>/...`.",
-        );
-    }
-    if allow_skill_write {
-        let _ = write!(
-            instructions,
-            "\n- Use `{TOOL_INSTALL_SKILL}` to publish or update a cloud skill directly from a workspace directory (with `SKILL.md`) or single markdown file, and `{TOOL_DELETE_SKILL}` to delete a cloud skill by name."
-        );
-    }
 
-    let mut entries = vec![
-            CapabilitySpec {
-                name: TOOL_EXEC.to_owned(),
-                description: "Execute a shell command inside the workspace; returns immediately on exit or transitions to a managed background process after yield_ms.".to_owned(),
-                params_schema: json!({
-                    "type": "object",
-                    "required": ["cmd"],
-                    "properties": {
-                        "cmd": { "type": "string", "description": "Shell command to execute" },
-                        "cwd": { "type": "string", "description": "Optional workspace-relative working directory" },
-                        "yield_ms": { "type": "integer", "minimum": 0, "description": "Max milliseconds to wait synchronously before handing off to background (default 20000)" },
-                        "background": { "type": "boolean", "description": "Start immediately in background and return proc_id" },
-                        "interactive": { "type": "boolean", "description": "Keep stdin pipe open for subsequent proc(input=...) writes" }
-                    }
-                }),
-                locks: Vec::new(),
-                interrupt_policy: InterruptPolicy::Cancel,
-            },
-            CapabilitySpec {
-                name: TOOL_PROC.to_owned(),
-                description: "List, read incremental output from, send stdin to, or kill managed workspace processes.".to_owned(),
-                params_schema: json!({
-                    "type": "object",
-                    "properties": {
-                        "id": { "type": "string", "description": "Target proc_id (omit to list all processes)" },
-                        "input": { "type": "string", "description": "Text written to stdin when interactive/background" },
-                        "eof": { "type": "boolean", "description": "Close stdin after writing input" },
-                        "wait_ms": { "type": "integer", "minimum": 0, "description": "Wait up to wait_ms for fresh output or process exit" },
-                        "kill": { "type": "boolean", "description": "Terminate the entire process tree" }
-                    }
-                }),
-                locks: Vec::new(),
-                interrupt_policy: InterruptPolicy::Cancel,
-            },
-            CapabilitySpec {
-                name: TOOL_PULL_BLOB.to_owned(),
-                description: "Download a BlobStore asset into a workspace-relative file path.".to_owned(),
-                params_schema: json!({
-                    "type": "object",
-                    "required": ["blob_id", "path"],
-                    "properties": {
-                        "blob_id": { "type": "string", "description": "Source BlobId in BlobStore" },
-                        "path": { "type": "string", "description": "Workspace-relative destination path" },
-                        "overwrite": { "type": "boolean", "description": "Replace destination if it already exists (default false)" }
-                    }
-                }),
-                locks: Vec::new(),
-                interrupt_policy: InterruptPolicy::Cancel,
-            },
-            CapabilitySpec {
-                name: TOOL_PUSH_BLOB.to_owned(),
-                description: "Upload a regular file from the workspace into BlobStore (images attach as Part::Blob by default).".to_owned(),
-                params_schema: json!({
-                    "type": "object",
-                    "required": ["path"],
-                    "properties": {
-                        "path": { "type": "string", "description": "Workspace-relative source file path" },
-                        "mime": { "type": "string", "description": "Optional explicit MIME type" },
-                        "name": { "type": "string", "description": "Optional filename metadata" },
-                        "attach": { "type": "boolean", "description": "Attach multimodal Part::Blob in result (default true for image/*)" }
-                    }
-                }),
-                locks: Vec::new(),
-                interrupt_policy: InterruptPolicy::Cancel,
-            },
-    ];
+    let mut entries = Vec::with_capacity(if allow_skill_write { 6 } else { 4 });
+    entries.push(exec_capability_spec(sandbox, limits));
+    entries.push(proc_capability_spec());
+    entries.extend(blob_capability_specs());
     if allow_skill_write {
         entries.extend(skill_write_capability_specs());
     }

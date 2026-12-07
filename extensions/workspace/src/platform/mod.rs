@@ -15,7 +15,7 @@ pub mod unix;
 pub mod windows;
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use process_wrap::tokio::ChildWrapper;
@@ -32,8 +32,12 @@ pub struct LaunchSpec {
     pub cwd: PathBuf,
     /// Canonical root of the mounted workspace (used as Landlock RW boundary).
     pub workspace_root: PathBuf,
-    /// Private per-process temporary directory (`TMPDIR` + isolated child `HOME` at `<temp_dir>/home`, strictly outside user workdirs).
+    /// Mount-scoped isolated child `$HOME` directory outside user workdirs (Landlock RW).
+    pub home_dir: PathBuf,
+    /// Private per-process temporary directory (`TMPDIR` / `TEMP` / `TMP`; Landlock RW for this process only).
     pub temp_dir: PathBuf,
+    /// Optional mount-scoped spool log directory (`<spool_dir>/<group>/logs`; Landlock RO for this mount only).
+    pub spool_logs_dir: Option<PathBuf>,
     /// Optional read-only synced skills root exposed as `$OMACHINE_SKILLS_DIR` and confined RO in Landlock.
     pub skills_dir: Option<PathBuf>,
     /// Sanitized environment variables (already stripped of `OMACHINE_*` and secrets).
@@ -144,41 +148,53 @@ pub const fn classify_landlock_rule(is_dir: bool, writable: bool) -> LandlockRul
     }
 }
 
-/// Standard Linux scratch paths granted read-write access alongside `workspace_root` and `temp_dir`.
+/// Standard Linux scratch paths granted read-write access alongside `workspace_root`, `home_dir`,
+/// and `temp_dir`.
 pub const LINUX_LANDLOCK_RW_DEFAULTS: &[&str] = &["/tmp", "/dev/null", "/dev/shm"];
 
-/// Builds a deterministic [`LinuxSandboxPlan`] for a workspace command invocation.
+/// Builds a deterministic [`LinuxSandboxPlan`] directly from a [`LaunchSpec`].
 #[must_use]
-pub fn build_linux_sandbox_plan(
-    command: String,
-    cwd: PathBuf,
-    workspace_root: &Path,
-    temp_dir: &Path,
-    skills_dir: Option<&Path>,
-    sandbox_mode: SandboxMode,
-) -> LinuxSandboxPlan {
+pub fn build_linux_sandbox_plan(spec: &LaunchSpec) -> LinuxSandboxPlan {
     let mut read_only_paths: Vec<PathBuf> = LINUX_LANDLOCK_RO_DEFAULTS
         .iter()
         .map(PathBuf::from)
         .collect();
-    if let Some(dir) = skills_dir {
-        push_unique_path(&mut read_only_paths, dir.to_path_buf());
+    if let Some(dir) = &spec.skills_dir {
+        push_unique_path(&mut read_only_paths, dir.clone());
     }
+    if let Some(dir) = &spec.spool_logs_dir {
+        push_unique_path(&mut read_only_paths, dir.clone());
+    }
+
     let mut read_write_paths: Vec<PathBuf> = LINUX_LANDLOCK_RW_DEFAULTS
         .iter()
         .map(PathBuf::from)
         .collect();
-    push_unique_path(&mut read_write_paths, workspace_root.to_path_buf());
-    push_unique_path(&mut read_write_paths, temp_dir.to_path_buf());
+    push_unique_path(&mut read_write_paths, spec.workspace_root.clone());
+    push_unique_path(&mut read_write_paths, spec.home_dir.clone());
+    push_unique_path(&mut read_write_paths, spec.temp_dir.clone());
 
     LinuxSandboxPlan {
-        command,
-        cwd,
+        command: spec.command.clone(),
+        cwd: spec.cwd.clone(),
         read_only_paths,
         read_write_paths,
-        enable_landlock: sandbox_mode != SandboxMode::None,
-        strict_landlock: sandbox_mode == SandboxMode::Strict,
+        enable_landlock: spec.sandbox_mode != SandboxMode::None,
+        strict_landlock: spec.sandbox_mode == SandboxMode::Strict,
         raise_oom_score_adj: true,
+    }
+}
+
+/// Returns the active host shell executable invoked by [`spawn_child`] on the current platform.
+#[must_use]
+pub fn active_shell() -> &'static str {
+    #[cfg(unix)]
+    {
+        unix::select_posix_shell()
+    }
+    #[cfg(windows)]
+    {
+        "powershell.exe"
     }
 }
 

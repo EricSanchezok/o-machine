@@ -38,6 +38,12 @@ pub fn probe_sandbox(mode: SandboxMode) -> Result<SandboxReport> {
 
 /// Spawns a Windows command under a `JobObject` (`KillOnDrop`) enforcing UTF-8 console output.
 pub fn spawn_child(spec: &LaunchSpec) -> Result<SpawnedChild> {
+    std::fs::create_dir_all(&spec.home_dir).map_err(|err| {
+        WorkspaceError::Process(format!(
+            "failed to create child home dir '{}': {err}",
+            spec.home_dir.display()
+        ))
+    })?;
     std::fs::create_dir_all(&spec.temp_dir).map_err(|err| {
         WorkspaceError::Process(format!(
             "failed to create child temp dir '{}': {err}",
@@ -61,6 +67,8 @@ pub fn spawn_child(spec: &LaunchSpec) -> Result<SpawnedChild> {
     for (k, v) in NON_INTERACTIVE_ENV_DEFAULTS {
         cmd.env(k, v);
     }
+    cmd.env("USERPROFILE", &spec.home_dir);
+    cmd.env("HOME", &spec.home_dir);
     cmd.env("TEMP", &spec.temp_dir);
     cmd.env("TMP", &spec.temp_dir);
     if let Some(skills_dir) = &spec.skills_dir {

@@ -159,7 +159,7 @@ jobs:
           fi
 
   publish-containers:
-    name: Build & Push Multi-Arch Containers (${{ matrix.name }})
+    name: Build & Push Multi-Arch Containers (${{ matrix.name }}${{ matrix.tag_suffix }})
     needs: build-artifacts
     runs-on: ubuntu-latest
     permissions:
@@ -171,8 +171,16 @@ jobs:
         include:
           - name: o-machine-server
             dockerfile: deploy/Dockerfile.oms
+            target: runtime
+            tag_suffix: ""
           - name: o-machine-workspace
             dockerfile: deploy/Dockerfile.workspace
+            target: runtime
+            tag_suffix: ""
+          - name: o-machine-workspace
+            dockerfile: deploy/Dockerfile.workspace
+            target: slim
+            tag_suffix: "-slim"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -183,14 +191,20 @@ jobs:
         run: |
           OWNER_LOWER="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
           IMAGE="ghcr.io/${OWNER_LOWER}/${{ matrix.name }}"
+          SUFFIX="${{ matrix.tag_suffix }}"
           echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             VER="${GITHUB_REF_NAME#v}"
             echo "push=true" >> "$GITHUB_OUTPUT"
-            echo "tags=${IMAGE}:${VER},${IMAGE}:latest" >> "$GITHUB_OUTPUT"
+            if [[ -n "${SUFFIX}" ]]; then
+              ALIAS="${SUFFIX#-}"
+              echo "tags=${IMAGE}:${VER}${SUFFIX},${IMAGE}:${ALIAS}" >> "$GITHUB_OUTPUT"
+            else
+              echo "tags=${IMAGE}:${VER},${IMAGE}:latest" >> "$GITHUB_OUTPUT"
+            fi
           else
             echo "push=false" >> "$GITHUB_OUTPUT"
-            echo "tags=${IMAGE}:dev" >> "$GITHUB_OUTPUT"
+            echo "tags=${IMAGE}:dev${SUFFIX}" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Set up QEMU
@@ -212,8 +226,9 @@ jobs:
         with:
           context: .
           file: ${{ matrix.dockerfile }}
+          target: ${{ matrix.target }}
           platforms: linux/amd64,linux/arm64
           push: ${{ steps.meta.outputs.push == 'true' }}
           tags: ${{ steps.meta.outputs.tags }}
-          cache-from: type=gha,scope=${{ matrix.name }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.name }}
+          cache-from: type=gha,scope=${{ matrix.name }}${{ matrix.tag_suffix }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}${{ matrix.tag_suffix }}

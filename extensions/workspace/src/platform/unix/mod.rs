@@ -24,11 +24,16 @@ const SIGTERM: i32 = 15;
 
 /// Spawns a POSIX child command inside its own process group (`ProcessGroup::leader()` + `KillOnDrop`).
 pub fn spawn_child(spec: &LaunchSpec) -> Result<SpawnedChild> {
-    let child_home = spec.temp_dir.join("home");
-    std::fs::create_dir_all(&child_home).map_err(|err| {
+    std::fs::create_dir_all(&spec.home_dir).map_err(|err| {
         WorkspaceError::Process(format!(
             "failed to create child home dir '{}': {err}",
-            child_home.display()
+            spec.home_dir.display()
+        ))
+    })?;
+    std::fs::create_dir_all(&spec.temp_dir).map_err(|err| {
+        WorkspaceError::Process(format!(
+            "failed to create child temp dir '{}': {err}",
+            spec.temp_dir.display()
         ))
     })?;
 
@@ -46,7 +51,7 @@ pub fn spawn_child(spec: &LaunchSpec) -> Result<SpawnedChild> {
     for (k, v) in NON_INTERACTIVE_ENV_DEFAULTS {
         cmd.env(k, v);
     }
-    cmd.env("HOME", &child_home);
+    cmd.env("HOME", &spec.home_dir);
     cmd.env("TMPDIR", &spec.temp_dir);
     if let Some(skills_dir) = &spec.skills_dir {
         cmd.env(crate::env::OMACHINE_SKILLS_DIR, skills_dir);

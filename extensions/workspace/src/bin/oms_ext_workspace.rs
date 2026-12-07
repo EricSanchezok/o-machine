@@ -20,15 +20,16 @@ use clap::{Args, CommandFactory as _, FromArgMatches as _, Parser, Subcommand, V
 use om_ext_workspace::env::{
     OMACHINE_ALLOW_INSECURE_HTTP, OMACHINE_WORKSPACE_ALLOW_SKILL_WRITE, OMACHINE_WORKSPACE_CLAIM,
     OMACHINE_WORKSPACE_DIR, OMACHINE_WORKSPACE_ENDPOINT, OMACHINE_WORKSPACE_GROUP,
-    OMACHINE_WORKSPACE_MOUNTS, OMACHINE_WORKSPACE_PASS_ENV, OMACHINE_WORKSPACE_SANDBOX,
-    OMACHINE_WORKSPACE_SKILLS_DIR, OMACHINE_WORKSPACE_SOURCE_ID, OMACHINE_WORKSPACE_SPOOL_DIR,
-    OMACHINE_WORKSPACE_TOKEN, OMACHINE_WORKSPACE_TOKEN_FILE, capture_sanitized_child_env,
-    current_exe_path, default_skills_dir, default_spool_dir, has_supervised_env,
-    init_daemon_tracing, try_load_supervised_env,
+    OMACHINE_WORKSPACE_MIRROR, OMACHINE_WORKSPACE_MOUNTS, OMACHINE_WORKSPACE_PASS_ENV,
+    OMACHINE_WORKSPACE_SANDBOX, OMACHINE_WORKSPACE_SKILLS_DIR, OMACHINE_WORKSPACE_SOURCE_ID,
+    OMACHINE_WORKSPACE_SPOOL_DIR, OMACHINE_WORKSPACE_TOKEN, OMACHINE_WORKSPACE_TOKEN_FILE,
+    capture_sanitized_child_env, current_exe_path, default_skills_dir, default_spool_dir,
+    has_supervised_env, init_daemon_tracing, try_load_supervised_env,
 };
 use om_ext_workspace::{
-    DEFAULT_WORKSPACE_GROUP, Result, SandboxMode, WORKSPACE_CONTROL_NAMESPACE, WorkspaceConfig,
-    WorkspaceError, WorkspaceLimits, WorkspaceManager, WorkspaceMount,
+    DEFAULT_WORKSPACE_GROUP, MirrorMode, Result, SandboxMode, WORKSPACE_CONTROL_NAMESPACE,
+    WorkspaceConfig, WorkspaceError, WorkspaceLimits, WorkspaceManager, WorkspaceMount,
+    apply_mirror_defaults, resolve_mirror_profile,
 };
 use proto::SourceId;
 use proto::event::Source;
@@ -81,6 +82,24 @@ impl From<SandboxArg> for SandboxMode {
             SandboxArg::Auto => Self::Auto,
             SandboxArg::Strict => Self::Strict,
             SandboxArg::None => Self::None,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, ValueEnum)]
+enum MirrorArg {
+    #[default]
+    Auto,
+    Global,
+    Cn,
+}
+
+impl From<MirrorArg> for MirrorMode {
+    fn from(value: MirrorArg) -> Self {
+        match value {
+            MirrorArg::Auto => Self::Auto,
+            MirrorArg::Global => Self::Global,
+            MirrorArg::Cn => Self::Cn,
         }
     }
 }
@@ -145,6 +164,9 @@ struct ServeArgs {
     /// OS sandbox mode (`auto`, `strict`, `none`).
     #[arg(long, value_enum, env = OMACHINE_WORKSPACE_SANDBOX, default_value_t = SandboxArg::Auto)]
     sandbox: SandboxArg,
+    /// Package-registry mirror selection policy (`auto`, `global`, `cn`).
+    #[arg(long, value_enum, env = OMACHINE_WORKSPACE_MIRROR, default_value_t = MirrorArg::Auto)]
+    mirror_mode: MirrorArg,
     /// Additional non-secret env var names forwarded to child commands (repeatable or comma-separated).
     #[arg(long = "pass-env", value_delimiter = ',', env = OMACHINE_WORKSPACE_PASS_ENV)]
     pass_env: Vec<String>,
@@ -182,6 +204,7 @@ impl fmt::Debug for ServeArgs {
             .field("mounts", &self.mounts)
             .field("group", &self.group)
             .field("sandbox", &self.sandbox)
+            .field("mirror_mode", &self.mirror_mode)
             .field("control_namespace", &self.control_namespace)
             .finish_non_exhaustive()
     }
@@ -245,13 +268,19 @@ async fn run_serve(args: ServeArgs, workdir_explicit_cli: bool) -> Result<()> {
     let non_dumpable = om_ext_workspace::platform::harden_daemon_process();
     let resolved = resolve_connection_and_mounts(&args, workdir_explicit_cli)?;
 
+    let mirror_mode: MirrorMode = args.mirror_mode.into();
+    let mirror_profile = resolve_mirror_profile(mirror_mode).await;
+    let mut child_env = capture_sanitized_child_env(&args.pass_env);
+    apply_mirror_defaults(&mut child_env, mirror_profile);
+
     let config = WorkspaceConfig {
         mounts: resolved.mounts,
         spool_dir: resolved.spool_dir,
         skills_dir: Some(resolved.skills_dir.clone()),
         omachine: Some(resolved.omachine.clone()),
         allow_skill_write: resolved.allow_skill_write,
-        child_env: capture_sanitized_child_env(&args.pass_env),
+        child_env,
+        mirror_profile,
         sandbox_mode: args.sandbox.into(),
         self_exe: current_exe_path(),
         reap_on_bot_close: args.reap_on_bot_close,
@@ -320,6 +349,8 @@ async fn run_serve(args: ServeArgs, workdir_explicit_cli: bool) -> Result<()> {
         sandbox_level = ?sandbox.effective_level,
         landlock_active = sandbox.landlock_active,
         oom_score_adj_active = sandbox.oom_score_adj_active,
+        mirror_mode = ?mirror_mode,
+        mirror_profile = %mirror_profile,
         non_dumpable,
         sandbox_note = %sandbox.note,
         "oms-ext-workspace initialized"
