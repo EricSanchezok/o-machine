@@ -115,6 +115,48 @@ impl WorkspaceError {
 /// Convenience result alias for `om-ext-workspace`.
 pub type Result<T> = std::result::Result<T, WorkspaceError>;
 
+/// Desired package-registry mirror selection policy for child workspace commands.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MirrorMode {
+    /// Probe global upstream vs Mainland China mirrors once at startup and select automatically.
+    #[default]
+    Auto,
+    /// Use default upstream package registries without injecting mirror overrides.
+    Global,
+    /// Inject Mainland China package registry mirrors for unset environment variables.
+    Cn,
+}
+
+/// Resolved effective package-registry mirror profile applied to child workspace commands.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MirrorProfile {
+    /// Default global upstream registries.
+    #[default]
+    Global,
+    /// Mainland China mirror defaults (`mirrors.aliyun.com`, `registry.npmmirror.com`, `goproxy.cn`, `rsproxy.cn`, `hf-mirror.com`).
+    Cn,
+}
+
+impl MirrorProfile {
+    /// Stable lowercase wire label matching serde serialization.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Global => "global",
+            Self::Cn => "cn",
+        }
+    }
+}
+
+impl std::fmt::Display for MirrorProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Desired OS-level sandbox enforcement posture for spawned workspace commands.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -330,6 +372,8 @@ pub struct WorkspaceConfig {
     pub allow_skill_write: bool,
     /// Sanitized baseline environment variables inherited by spawned child commands.
     pub child_env: BTreeMap<String, String>,
+    /// Resolved package-registry mirror profile applied to child commands (`Global` by default).
+    pub mirror_profile: MirrorProfile,
     /// Desired OS sandbox posture (`Auto` by default).
     pub sandbox_mode: SandboxMode,
     /// Optional path to the current executable used by Linux self-reexec (`_exec-child`).
@@ -410,6 +454,9 @@ pub struct ProcessSummary {
 pub struct WorkspaceStatusReport {
     /// Active OS isolation self-check report.
     pub sandbox: SandboxReport,
+    /// Effective package-registry mirror profile (`global` or `cn`).
+    #[serde(default)]
+    pub mirror_profile: MirrorProfile,
     /// Private spool root directory.
     pub spool_dir: String,
     /// Optional read-only `$OMACHINE_SKILLS_DIR` sync root.

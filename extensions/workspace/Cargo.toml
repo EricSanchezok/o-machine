@@ -53,6 +53,7 @@ host = [
     "dep:landlock",
     "dep:process-wrap",
     "dep:rand",
+    "dep:reqwest",
     "dep:rustix",
     "dep:strip-ansi-escapes",
     "dep:tokio",
@@ -77,6 +78,7 @@ futures-util = { workspace = true, optional = true }
 infer = { workspace = true, optional = true }
 process-wrap = { workspace = true, optional = true, features = ["tokio1", "process-group", "job-object", "kill-on-drop"] }
 rand = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
 strip-ansi-escapes = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = ["fs", "io-util", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = { workspace = true, optional = true }

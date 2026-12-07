@@ -20,9 +20,9 @@ use om_ext_workspace::platform::{
     LaunchSpec, active_shell, build_linux_sandbox_plan, parse_cgroup_oom_kill_count,
 };
 use om_ext_workspace::{
-    CrFolder, OutputSpool, SandboxMode, SpoolConfig, TOOL_EXEC, TOOL_PROC, WorkspaceConfig,
-    WorkspaceDir, WorkspaceError, WorkspaceLimits, WorkspaceManager, WorkspaceMount, detect_mime,
-    probe_workspace,
+    CrFolder, MirrorProfile, OutputSpool, SandboxMode, SpoolConfig, TOOL_EXEC, TOOL_PROC,
+    WorkspaceConfig, WorkspaceDir, WorkspaceError, WorkspaceLimits, WorkspaceManager,
+    WorkspaceMount, apply_mirror_defaults, detect_mime, probe_workspace, select_mirror_profile,
 };
 use tokio::io::AsyncWriteExt as _;
 
@@ -86,6 +86,16 @@ fn child_env_sanitization_strips_secrets_and_preserves_safe_non_secret_pass_env(
         ),
         ("AWS_REGION".to_owned(), "us-east-1".to_owned()),
         (
+            "UV_DEFAULT_INDEX".to_owned(),
+            "https://mirrors.aliyun.com/pypi/simple/".to_owned(),
+        ),
+        ("UV_PYTHON_PREFERENCE".to_owned(), "system".to_owned()),
+        (
+            "NPM_CONFIG_REGISTRY".to_owned(),
+            "https://registry.npmmirror.com".to_owned(),
+        ),
+        ("HF_ENDPOINT".to_owned(), "https://hf-mirror.com".to_owned()),
+        (
             "PIP_INDEX_URL".to_owned(),
             "https://pypi.internal/simple".to_owned(),
         ),
@@ -94,7 +104,6 @@ fn child_env_sanitization_strips_secrets_and_preserves_safe_non_secret_pass_env(
 
     let pass = vec![
         "AWS_REGION".to_owned(),
-        "PIP_INDEX_URL".to_owned(),
         "OPENAI_API_KEY".to_owned(),
         "OMACHINE_TOKEN".to_owned(),
         "LD_PRELOAD".to_owned(),
@@ -108,6 +117,22 @@ fn child_env_sanitization_strips_secrets_and_preserves_safe_non_secret_pass_env(
     assert_eq!(
         sanitized.get("AWS_REGION").map(String::as_str),
         Some("us-east-1")
+    );
+    assert_eq!(
+        sanitized.get("UV_DEFAULT_INDEX").map(String::as_str),
+        Some("https://mirrors.aliyun.com/pypi/simple/")
+    );
+    assert_eq!(
+        sanitized.get("UV_PYTHON_PREFERENCE").map(String::as_str),
+        Some("system")
+    );
+    assert_eq!(
+        sanitized.get("NPM_CONFIG_REGISTRY").map(String::as_str),
+        Some("https://registry.npmmirror.com")
+    );
+    assert_eq!(
+        sanitized.get("HF_ENDPOINT").map(String::as_str),
+        Some("https://hf-mirror.com")
     );
     assert_eq!(
         sanitized.get("PIP_INDEX_URL").map(String::as_str),
@@ -569,6 +594,10 @@ fn probe_workspace_detects_git_manifests_guidance_and_path_tools() -> TestResult
     create_fake_tool(&fake_bin, "fd", false)?;
     create_fake_tool(&fake_bin, "fdfind", true)?;
     create_fake_tool(&fake_bin, "jq", true)?;
+    create_fake_tool(&fake_bin, "sqlite3", true)?;
+    create_fake_tool(&fake_bin, "uvx", true)?;
+    create_fake_tool(&fake_bin, "npx", true)?;
+    create_fake_tool(&fake_bin, "tmux", true)?;
 
     let mut env = BTreeMap::new();
     env.insert("PATH".to_owned(), fake_bin.display().to_string());
@@ -581,8 +610,96 @@ fn probe_workspace_detects_git_manifests_guidance_and_path_tools() -> TestResult
     assert_eq!(probe.agent_guidance_files(), vec!["AGENTS.md"]);
     assert_eq!(probe.manifests, vec!["Cargo.toml", "Makefile"]);
     assert_eq!(probe.project_tags(), vec!["git", "rust"]);
-    assert_eq!(probe.available_tools, vec!["rg", "fdfind", "jq"]);
+    assert_eq!(
+        probe.available_tools,
+        vec!["rg", "fdfind", "jq", "sqlite3", "uvx", "npx", "tmux"]
+    );
     Ok(())
+}
+
+#[test]
+fn select_mirror_profile_handles_global_cn_degraded_and_offline_cases() {
+    // Fast global upstream always stays Global.
+    assert_eq!(
+        select_mirror_profile(
+            Some(Duration::from_millis(80)),
+            Some(Duration::from_millis(20))
+        ),
+        MirrorProfile::Global
+    );
+    // Global blocked/timed out while CN is reachable selects Cn.
+    assert_eq!(
+        select_mirror_profile(None, Some(Duration::from_millis(45))),
+        MirrorProfile::Cn
+    );
+    // Global severely degraded (>600ms and >3x slower than CN) selects Cn.
+    assert_eq!(
+        select_mirror_profile(
+            Some(Duration::from_millis(1_200)),
+            Some(Duration::from_millis(40))
+        ),
+        MirrorProfile::Cn
+    );
+    // Moderately slow global (not 3x slower than CN) stays Global.
+    assert_eq!(
+        select_mirror_profile(
+            Some(Duration::from_millis(700)),
+            Some(Duration::from_millis(300))
+        ),
+        MirrorProfile::Global
+    );
+    // Completely offline / air-gapped defaults safely to Global.
+    assert_eq!(select_mirror_profile(None, None), MirrorProfile::Global);
+}
+
+#[test]
+fn apply_mirror_defaults_respects_explicit_operator_overrides() {
+    let mut global_env = BTreeMap::new();
+    apply_mirror_defaults(&mut global_env, MirrorProfile::Global);
+    assert!(global_env.is_empty());
+
+    let mut cn_env = BTreeMap::new();
+    cn_env.insert(
+        "NPM_CONFIG_REGISTRY".to_owned(),
+        "https://npm.corp.internal".to_owned(),
+    );
+    cn_env.insert(
+        "UV_INDEX_URL".to_owned(),
+        "https://pypi.corp.internal/simple".to_owned(),
+    );
+    apply_mirror_defaults(&mut cn_env, MirrorProfile::Cn);
+
+    // Explicit overrides win and UV_INDEX_URL suppresses conflicting UV_DEFAULT_INDEX injection.
+    assert_eq!(
+        cn_env.get("NPM_CONFIG_REGISTRY").map(String::as_str),
+        Some("https://npm.corp.internal")
+    );
+    assert!(!cn_env.contains_key("UV_DEFAULT_INDEX"));
+    // Unset keys get China mirror defaults.
+    assert_eq!(
+        cn_env.get("UV_PYTHON_INSTALL_MIRROR").map(String::as_str),
+        Some("https://registry.npmmirror.com/-/binary/python-build-standalone/")
+    );
+    assert_eq!(
+        cn_env.get("PIP_INDEX_URL").map(String::as_str),
+        Some("https://mirrors.aliyun.com/pypi/simple/")
+    );
+    assert_eq!(
+        cn_env.get("GOPROXY").map(String::as_str),
+        Some("https://goproxy.cn,direct")
+    );
+    assert_eq!(
+        cn_env.get("HF_ENDPOINT").map(String::as_str),
+        Some("https://hf-mirror.com")
+    );
+
+    // Fresh map without UV_INDEX_URL receives UV_DEFAULT_INDEX too.
+    let mut fresh_cn = BTreeMap::new();
+    apply_mirror_defaults(&mut fresh_cn, MirrorProfile::Cn);
+    assert_eq!(
+        fresh_cn.get("UV_DEFAULT_INDEX").map(String::as_str),
+        Some("https://mirrors.aliyun.com/pypi/simple/")
+    );
 }
 
 #[test]
@@ -608,12 +725,17 @@ fn capability_groups_surface_workspace_probe_and_frontier_contracts() -> TestRes
         omachine: None,
         allow_skill_write: false,
         child_env,
+        mirror_profile: MirrorProfile::Global,
         sandbox_mode: SandboxMode::None,
         self_exe: None,
         reap_on_bot_close: true,
         limits: WorkspaceLimits::default(),
     })?;
 
+    assert_eq!(
+        manager.workspace_status().mirror_profile,
+        MirrorProfile::Global
+    );
     let groups = manager.capability_groups();
     assert_eq!(groups.len(), 1);
     let group = &groups[0];
@@ -642,6 +764,10 @@ fn capability_groups_surface_workspace_probe_and_frontier_contracts() -> TestRes
         instructions.contains("Persistent `$HOME`"),
         "Zone B0C instructions must document persistent mount $HOME: {instructions}"
     );
+    assert!(
+        !instructions.contains("Mainland China mirror profile"),
+        "Global mirror profile should not emit CN mirror note: {instructions}"
+    );
 
     let exec_spec = group
         .entries
@@ -665,5 +791,35 @@ fn capability_groups_surface_workspace_probe_and_frontier_contracts() -> TestRes
     assert!(proc_spec.description.contains("`owner`"));
     assert!(proc_spec.description.contains("`wait_ms`"));
     assert!(proc_spec.description.contains("`kill: true`"));
+    Ok(())
+}
+
+#[test]
+fn capability_groups_surface_cn_mirror_profile_in_status_and_instructions() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let ws = tmp.path().join("cn-workspace");
+    std::fs::create_dir_all(&ws)?;
+
+    let manager = WorkspaceManager::new(WorkspaceConfig {
+        mounts: vec![WorkspaceMount::new("ws", &ws, None)?],
+        spool_dir: tmp.path().join("spools"),
+        skills_dir: None,
+        omachine: None,
+        allow_skill_write: false,
+        child_env: BTreeMap::new(),
+        mirror_profile: MirrorProfile::Cn,
+        sandbox_mode: SandboxMode::None,
+        self_exe: None,
+        reap_on_bot_close: true,
+        limits: WorkspaceLimits::default(),
+    })?;
+
+    assert_eq!(manager.workspace_status().mirror_profile, MirrorProfile::Cn);
+    let groups = manager.capability_groups();
+    let instructions = groups[0].instructions.as_deref().unwrap_or("");
+    assert!(
+        instructions.contains("Mainland China mirror profile active"),
+        "Cn mirror profile should disclose auto-configured mirrors in Zone B0C: {instructions}"
+    );
     Ok(())
 }

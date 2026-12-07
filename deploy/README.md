@@ -5,7 +5,7 @@ This directory contains production-ready container images, Docker Compose preset
 ## Architecture at a Glance
 
 - **Minimal Core Image (`deploy/Dockerfile.oms`)**: ships only `oms` (`debian:bookworm-slim`, non-root UID `10001`, zero pre-bundled extensions). Persistent state lives strictly inside `/var/lib/o-machine` (SQLite WAL + content-addressed blob CAS + `0600` identity keystore + encrypted secret vault).
-- **Isolated Workspace Sidecar (`deploy/Dockerfile.workspace`)**: ships `oms-ext-workspace` in its own unprivileged container (`cap_drop: [ALL]`, `no-new-privileges: true`) sharing a single file-mounted least-privilege secret (`/run/secrets/workspace_token`) with `oms`.
+- **Isolated Workspace Sidecar (`deploy/Dockerfile.workspace`)**: ships `oms-ext-workspace` in its own unprivileged container (`cap_drop: [ALL]`, `no-new-privileges: true`) sharing a single file-mounted least-privilege secret (`/run/secrets/workspace_token`) with `oms`. Published in two tags: default `:latest` (standard dev & personal-agent environment with `git`, `rg`, `fd`, `jq`, `sqlite3`, `tmux`, `procps`, `python3` + `uv`/`uvx`, `node` 22 + `npm`/`npx`) and `:slim` (minimal shell + search base). Includes zero-config startup mirror detection (`OMACHINE_WORKSPACE_MIRROR=auto`) that automatically switches `uv`/`pip`/`npm`/`go`/`rustup`/`hf` to Mainland China mirrors when global registries are blocked or severely degraded.
 - **Dynamic Extension Distribution**: install or hot-upgrade extensions at runtime from any paired device with `om ext search` and `om ext install <id>` — `oms` downloads and SHA-256-verifies bundles directly over HTTPS (anti-SSRF hardened) and performs transactional stop-before-swap upgrades with automatic rollback.
 
 ---
@@ -54,6 +54,8 @@ docker compose \
 Security invariants enforced automatically:
 - `workspace_token` is never passed in CLI flags, environment variables, or `docker inspect`.
 - `oms` binds `node:workspace` strictly to `PlaneAccess::EXTENSION_ONLY` **after** evaluating first-boot `AutoIfNoTokens`, so your initial peer pairing QR is never suppressed and the sidecar can never call privileged Control Plane or Data Plane endpoints.
+- Package caches and isolated mount `$HOME` persist across container upgrades via `oms_workspace_spool` (`/var/tmp/om-spool`) while keeping `/workspace` free of dotfiles and host `/home` unreachable under Linux Landlock.
+- In Mainland China or degraded networks, `oms-workspace` auto-detects mirror reachability on startup (`OMACHINE_WORKSPACE_MIRROR=auto`; override with `global` or `cn`, or pass `--build-arg APT_MIRROR=mirrors.aliyun.com` when building locally). To use the minimal image instead of the standard dev image, set `OMS_WORKSPACE_IMAGE=ghcr.io/ericsanchezok/o-machine-workspace:slim`.
 
 ---
 

@@ -113,6 +113,7 @@ async fn run_status(client: &OMachineClient, json_mode: bool, color: ColorMode) 
             report.sandbox.oom_score_adj_active.to_string(),
         ),
         ("Note", report.sandbox.note),
+        ("Mirror Profile", report.mirror_profile.to_string()),
         ("Spool Dir", report.spool_dir),
     ];
     if let Some(skills_dir) = report.skills_dir {

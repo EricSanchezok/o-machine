@@ -33,8 +33,8 @@ use kernel::telemetry::Usage;
 use kernel::{Kernel, KernelConfig, SystemClock};
 use om_ext_workspace::env::capture_sanitized_child_env;
 use om_ext_workspace::{
-    ExecRequest, ProcRequest, ProcessManager, ProcessManagerConfig, ProcessState, PullBlobRequest,
-    PushBlobRequest, SandboxMode, TOOL_DELETE_SKILL, TOOL_INSTALL_SKILL,
+    ExecRequest, MirrorProfile, ProcRequest, ProcessManager, ProcessManagerConfig, ProcessState,
+    PullBlobRequest, PushBlobRequest, SandboxMode, TOOL_DELETE_SKILL, TOOL_INSTALL_SKILL,
     WORKSPACE_CONTROL_NAMESPACE, WorkspaceConfig, WorkspaceControlClient as _, WorkspaceDir,
     WorkspaceError, WorkspaceKillRequest, WorkspaceLimits, WorkspaceManager, WorkspaceMount,
     WorkspaceProcsRequest, pull_blob, push_blob,
@@ -656,6 +656,7 @@ impl SidecarE2eHarness {
             omachine: None,
             allow_skill_write: false,
             child_env: capture_sanitized_child_env(&[]),
+            mirror_profile: MirrorProfile::Global,
             sandbox_mode: SandboxMode::Auto,
             self_exe: None,
             reap_on_bot_close: true,
@@ -1161,6 +1162,7 @@ impl SkillWorkspaceNode {
             omachine: Some(client.clone()),
             allow_skill_write: spec.allow_skill_write,
             child_env: capture_sanitized_child_env(&[]),
+            mirror_profile: MirrorProfile::Global,
             sandbox_mode: SandboxMode::None,
             self_exe: None,
             reap_on_bot_close: true,
@@ -1762,6 +1764,8 @@ async fn sidecar_binary_authenticates_with_token_file_and_rejects_world_readable
             &tmp.path().join("skills").to_string_lossy(),
             "--sandbox",
             "none",
+            "--mirror-mode",
+            "global",
             "--allow-insecure-http",
         ])
         .kill_on_drop(true)

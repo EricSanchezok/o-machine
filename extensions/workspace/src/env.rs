@@ -58,8 +58,30 @@ pub const OMACHINE_WORKSPACE_ALLOW_SKILL_WRITE: &str = "OMACHINE_WORKSPACE_ALLOW
 pub const OMACHINE_SKILLS_DIR: &str = "OMACHINE_SKILLS_DIR";
 /// Optional OS sandbox mode (`auto`, `strict`, `none`; default `auto`).
 pub const OMACHINE_WORKSPACE_SANDBOX: &str = "OMACHINE_WORKSPACE_SANDBOX";
+/// Optional package-registry mirror policy (`auto`, `global`, `cn`; default `auto`).
+pub const OMACHINE_WORKSPACE_MIRROR: &str = "OMACHINE_WORKSPACE_MIRROR";
 /// Optional comma-separated non-secret environment variable names passed through to child commands.
 pub const OMACHINE_WORKSPACE_PASS_ENV: &str = "OMACHINE_WORKSPACE_PASS_ENV";
+
+/// Non-secret package registry and mirror environment variables forwarded automatically to child
+/// workspace commands alongside [`SAFE_CHILD_BASELINE_ENV_KEYS`] (subject to the same secret and
+/// linker denylist checks).
+#[cfg(feature = "host")]
+pub const SAFE_WORKSPACE_PACKAGE_ENV_KEYS: &[&str] = &[
+    "UV_DEFAULT_INDEX",
+    "UV_INDEX_URL",
+    "UV_EXTRA_INDEX_URL",
+    "UV_PYTHON_PREFERENCE",
+    "UV_PYTHON_INSTALL_MIRROR",
+    "PIP_INDEX_URL",
+    "PIP_TRUSTED_HOST",
+    "NPM_CONFIG_REGISTRY",
+    "GOPROXY",
+    "RUSTUP_DIST_SERVER",
+    "RUSTUP_UPDATE_ROOT",
+    "CARGO_REGISTRIES_CRATES_IO_PROTOCOL",
+    "HF_ENDPOINT",
+];
 
 /// Standalone workspace sidecar environment variable descriptors.
 pub const WORKSPACE_ENV_SPECS: &[EnvVarSpec] = &[
@@ -155,6 +177,13 @@ pub const WORKSPACE_ENV_SPECS: &[EnvVarSpec] = &[
         description: "OS sandbox mode ('auto', 'strict', or 'none')",
     },
     EnvVarSpec {
+        name: OMACHINE_WORKSPACE_MIRROR,
+        scope: "workspace.sidecar",
+        default_hint: "auto",
+        sensitive: false,
+        description: "Package registry mirror policy ('auto', 'global', or 'cn')",
+    },
+    EnvVarSpec {
         name: OMACHINE_WORKSPACE_PASS_ENV,
         scope: "workspace.sidecar",
         default_hint: "<unset>",
@@ -238,6 +267,7 @@ where
             continue;
         }
         let allowed = SAFE_CHILD_BASELINE_ENV_KEYS.contains(&key.as_str())
+            || SAFE_WORKSPACE_PACKAGE_ENV_KEYS.contains(&key.as_str())
             || pass_env.iter().any(|wanted| wanted == &key);
         if allowed {
             out.insert(key, value);

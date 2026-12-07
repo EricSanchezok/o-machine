@@ -25,6 +25,8 @@ pub mod blob_bridge;
 #[cfg(feature = "host")]
 mod handler;
 #[cfg(feature = "host")]
+pub mod network;
+#[cfg(feature = "host")]
 pub mod path;
 #[cfg(feature = "host")]
 pub mod platform;
@@ -50,15 +52,19 @@ pub use contract::{
     CONTROL_KILL, CONTROL_PROCS, CONTROL_STATUS, DEFAULT_EXITED_TTL_SECS,
     DEFAULT_INLINE_OUTPUT_BYTES, DEFAULT_KILL_GRACE_MS, DEFAULT_MAX_EXITED_RETAINED,
     DEFAULT_MAX_SPOOL_FILE_BYTES, DEFAULT_PIPE_DRAIN_GRACE_MS, DEFAULT_PROGRESS_HEARTBEAT_MS,
-    DEFAULT_RAM_RING_BYTES, DEFAULT_WORKSPACE_GROUP, DEFAULT_YIELD_MS, ProcessCounts, ProcessState,
-    ProcessSummary, Result, SandboxLevel, SandboxMode, SandboxReport, TOOL_DELETE_SKILL, TOOL_EXEC,
-    TOOL_INSTALL_SKILL, TOOL_PROC, TOOL_PULL_BLOB, TOOL_PUSH_BLOB, WORKSPACE_CONTROL_NAMESPACE,
-    WorkspaceConfig, WorkspaceError, WorkspaceKillReport, WorkspaceKillRequest, WorkspaceLimits,
-    WorkspaceMount, WorkspaceMountStatus, WorkspaceProcsReport, WorkspaceProcsRequest,
-    WorkspaceStatusReport,
+    DEFAULT_RAM_RING_BYTES, DEFAULT_WORKSPACE_GROUP, DEFAULT_YIELD_MS, MirrorMode, MirrorProfile,
+    ProcessCounts, ProcessState, ProcessSummary, Result, SandboxLevel, SandboxMode, SandboxReport,
+    TOOL_DELETE_SKILL, TOOL_EXEC, TOOL_INSTALL_SKILL, TOOL_PROC, TOOL_PULL_BLOB, TOOL_PUSH_BLOB,
+    WORKSPACE_CONTROL_NAMESPACE, WorkspaceConfig, WorkspaceError, WorkspaceKillReport,
+    WorkspaceKillRequest, WorkspaceLimits, WorkspaceMount, WorkspaceMountStatus,
+    WorkspaceProcsReport, WorkspaceProcsRequest, WorkspaceStatusReport,
 };
 #[cfg(feature = "host")]
 pub use handler::WorkspaceManager;
+#[cfg(feature = "host")]
+pub use network::{
+    CHINA_MIRROR_ENV_DEFAULTS, apply_mirror_defaults, resolve_mirror_profile, select_mirror_profile,
+};
 #[cfg(feature = "host")]
 pub use path::{CollectedWorkspaceFile, WorkspaceDir};
 #[cfg(feature = "host")]

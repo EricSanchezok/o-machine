@@ -23,11 +23,11 @@ use tracing::info;
 
 use crate::blob_bridge::{PullBlobRequest, PushBlobRequest, pull_blob, push_blob};
 use crate::contract::{
-    CONTROL_KILL, CONTROL_PROCS, CONTROL_STATUS, Result, SandboxLevel, SandboxReport,
-    TOOL_DELETE_SKILL, TOOL_EXEC, TOOL_INSTALL_SKILL, TOOL_PROC, TOOL_PULL_BLOB, TOOL_PUSH_BLOB,
-    WORKSPACE_CONTROL_NAMESPACE, WorkspaceConfig, WorkspaceError, WorkspaceKillReport,
-    WorkspaceKillRequest, WorkspaceLimits, WorkspaceMountStatus, WorkspaceProcsReport,
-    WorkspaceProcsRequest, WorkspaceStatusReport,
+    CONTROL_KILL, CONTROL_PROCS, CONTROL_STATUS, MirrorProfile, Result, SandboxLevel,
+    SandboxReport, TOOL_DELETE_SKILL, TOOL_EXEC, TOOL_INSTALL_SKILL, TOOL_PROC, TOOL_PULL_BLOB,
+    TOOL_PUSH_BLOB, WORKSPACE_CONTROL_NAMESPACE, WorkspaceConfig, WorkspaceError,
+    WorkspaceKillReport, WorkspaceKillRequest, WorkspaceLimits, WorkspaceMountStatus,
+    WorkspaceProcsReport, WorkspaceProcsRequest, WorkspaceStatusReport,
 };
 use crate::path::WorkspaceDir;
 use crate::platform::probe_sandbox;
@@ -52,6 +52,7 @@ struct MountedWorkspace {
 pub struct WorkspaceManager {
     mounts: BTreeMap<String, Arc<MountedWorkspace>>,
     sandbox: SandboxReport,
+    mirror_profile: MirrorProfile,
     spool_dir: PathBuf,
     skills_dir: Option<PathBuf>,
     skill_sync: Option<Arc<SkillSyncer>>,
@@ -66,6 +67,7 @@ impl std::fmt::Debug for WorkspaceManager {
         f.debug_struct("WorkspaceManager")
             .field("mounts", &mount_names)
             .field("sandbox", &self.sandbox)
+            .field("mirror_profile", &self.mirror_profile)
             .field("spool_dir", &self.spool_dir)
             .field("skills_dir", &self.skills_dir)
             .field("allow_skill_write", &self.allow_skill_write)
@@ -135,6 +137,7 @@ impl WorkspaceManager {
         Ok(Self {
             mounts,
             sandbox,
+            mirror_profile: config.mirror_profile,
             spool_dir,
             skills_dir,
             skill_sync,
@@ -160,6 +163,7 @@ impl WorkspaceManager {
                 build_capability_group(
                     mount,
                     &self.sandbox,
+                    self.mirror_profile,
                     self.skills_dir.as_deref(),
                     self.allow_skill_write,
                     &self.limits,
@@ -190,6 +194,7 @@ impl WorkspaceManager {
         let sync_snap = self.skill_sync.as_ref().map(|s| s.snapshot());
         WorkspaceStatusReport {
             sandbox: self.sandbox.clone(),
+            mirror_profile: self.mirror_profile,
             spool_dir: self.spool_dir.display().to_string(),
             skills_dir: self.skills_dir.as_ref().map(|p| p.display().to_string()),
             synced_root_sha256: sync_snap.as_ref().and_then(|s| s.root_sha256.clone()),
@@ -562,6 +567,7 @@ fn format_byte_budget(bytes: usize) -> String {
 fn render_mount_instructions(
     mount: &MountedWorkspace,
     sandbox: &SandboxReport,
+    mirror_profile: MirrorProfile,
     skills_dir: Option<&Path>,
     allow_skill_write: bool,
 ) -> String {
@@ -610,6 +616,12 @@ fn render_mount_instructions(
     out.push_str(
         "\n- Persistent `$HOME` is isolated per mount (outside the workspace root) and survives across `exec` calls for caches/configs; `$TMPDIR` is per-command ephemeral.",
     );
+
+    if mirror_profile == MirrorProfile::Cn {
+        out.push_str(
+            "\n- Package mirrors: Mainland China mirror profile active (uv/pip/npm/go/rustup/hf auto-configured).",
+        );
+    }
 
     if skills_dir.is_some() {
         out.push_str(
@@ -792,11 +804,18 @@ fn blob_capability_specs() -> [CapabilitySpec; 2] {
 fn build_capability_group(
     mount: &MountedWorkspace,
     sandbox: &SandboxReport,
+    mirror_profile: MirrorProfile,
     skills_dir: Option<&Path>,
     allow_skill_write: bool,
     limits: &WorkspaceLimits,
 ) -> CapabilityGroup {
-    let instructions = render_mount_instructions(mount, sandbox, skills_dir, allow_skill_write);
+    let instructions = render_mount_instructions(
+        mount,
+        sandbox,
+        mirror_profile,
+        skills_dir,
+        allow_skill_write,
+    );
 
     let mut entries = Vec::with_capacity(if allow_skill_write { 6 } else { 4 });
     entries.push(exec_capability_spec(sandbox, limits));
