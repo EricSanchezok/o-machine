@@ -11,9 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use async_trait::async_trait;
 use proto::Actor;
 use proto::capability::CapabilityCall;
-use proto::event::{Event, EventKind, Part};
+use proto::event::{Event, EventKind, Part, StreamFrame};
 use proto::signal::Signal;
-use proto::wire::StreamFrame;
 
 use crate::bot::BotPool;
 use crate::cancel::CancelToken;

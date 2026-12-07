@@ -176,12 +176,9 @@ impl ServerDaemon {
             host.attach_signals(Arc::downgrade(kernel.signals()));
             let oracle_ctrl: Arc<dyn ControlNamespace> =
                 Arc::clone(host) as Arc<dyn ControlNamespace>;
-            kernel.gateway().register_host_control_service(
-                proto::ControlServiceSpec::new(ORACLE_CONTROL_NAMESPACE).with_description(
-                    "Host LLM provider, failover route, catalog, and probe control",
-                ),
-                oracle_ctrl,
-            )?;
+            kernel
+                .gateway()
+                .register_host_control_service(OracleHost::control_service_spec(), oracle_ctrl)?;
         }
 
         let extensions =
@@ -300,11 +297,11 @@ impl ServerDaemon {
         let _ = self
             .kernel
             .gateway()
-            .unregister_control_namespace(ORACLE_CONTROL_NAMESPACE);
+            .unregister_control_service(ORACLE_CONTROL_NAMESPACE);
         let _ = self
             .kernel
             .gateway()
-            .unregister_control_namespace(EXT_CONTROL_NAMESPACE);
+            .unregister_control_service(EXT_CONTROL_NAMESPACE);
         self.extensions.shutdown().await;
 
         self.gateway_server.shutdown();
@@ -417,11 +414,11 @@ impl Drop for ServerDaemon {
         let _ = self
             .kernel
             .gateway()
-            .unregister_control_namespace(ORACLE_CONTROL_NAMESPACE);
+            .unregister_control_service(ORACLE_CONTROL_NAMESPACE);
         let _ = self
             .kernel
             .gateway()
-            .unregister_control_namespace(EXT_CONTROL_NAMESPACE);
+            .unregister_control_service(EXT_CONTROL_NAMESPACE);
         self.extensions.abort_all();
 
         self.gateway_server.shutdown();
@@ -536,11 +533,9 @@ fn mount_extension_host(
         },
     )?);
     let ext_ctrl: Arc<dyn ControlNamespace> = Arc::clone(&extensions) as Arc<dyn ControlNamespace>;
-    kernel.gateway().register_host_control_service(
-        proto::ControlServiceSpec::new(EXT_CONTROL_NAMESPACE)
-            .with_description("Host extension lifecycle, install, reload, and supervision control"),
-        ext_ctrl,
-    )?;
+    kernel
+        .gateway()
+        .register_host_control_service(ExtensionHost::control_service_spec(), ext_ctrl)?;
     Ok(extensions)
 }
 

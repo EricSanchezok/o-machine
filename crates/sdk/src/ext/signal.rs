@@ -2,8 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Tri-channel (`Fact` > `Custom` > `Stream`) bounded FIFO `SignalQueue` with per-channel
-//! overflow folding into `on_signal_lagged` and panic isolation per signal delivery.
+//! Three-worker isolated tri-channel (`Fact`, `Custom`, `Stream`) bounded FIFO `SignalDispatcher`
+//! with per-channel overflow folding into `on_signal_lagged`, cooperative shutdown cancellation,
+//! and panic isolation per signal delivery.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -113,104 +114,47 @@ impl ChannelReader {
     }
 }
 
-pub(super) struct SignalQueue {
+/// Three-worker tri-channel signal dispatcher (`Fact`, `Custom`, `Stream`).
+///
+/// Each channel owns an independent FIFO worker task so slow `Custom` or `Stream` handlers can
+/// never head-of-line block high-priority `Fact` delivery (`BotStatusChanged`, `SkillsChanged`,
+/// `RuntimeChanged`), while preserving strict per-channel FIFO ordering.
+pub(super) struct SignalDispatcher {
     fact: ChannelPipe,
     custom: ChannelPipe,
     stream: ChannelPipe,
-    worker: tokio::task::JoinHandle<()>,
+    fact_worker: tokio::task::JoinHandle<()>,
+    custom_worker: tokio::task::JoinHandle<()>,
+    stream_worker: tokio::task::JoinHandle<()>,
 }
 
-impl SignalQueue {
+impl SignalDispatcher {
     pub(super) fn spawn<H: ExtensionHandler>(
-        handler: Arc<H>,
-        omachine: OMachineClient,
+        handler: &Arc<H>,
+        omachine: &OMachineClient,
         capacity: usize,
-        shutdown: CancelToken,
+        cancel: &CancelToken,
     ) -> Self {
         let depth = capacity.max(16);
-        let (fact_tx, fact_rx) = mpsc::channel::<SignalItem>(depth);
-        let (custom_tx, custom_rx) = mpsc::channel::<SignalItem>(depth);
-        let (stream_tx, stream_rx) = mpsc::channel::<SignalItem>(depth);
-
-        let fact_dropped = Arc::new(AtomicU64::new(0));
-        let custom_dropped = Arc::new(AtomicU64::new(0));
-        let stream_dropped = Arc::new(AtomicU64::new(0));
-
-        let mut fact_reader = ChannelReader {
-            rx: fact_rx,
-            open: true,
-            dropped: Arc::clone(&fact_dropped),
-            channel: SignalChannel::Fact,
-        };
-        let mut custom_reader = ChannelReader {
-            rx: custom_rx,
-            open: true,
-            dropped: Arc::clone(&custom_dropped),
-            channel: SignalChannel::Custom,
-        };
-        let mut stream_reader = ChannelReader {
-            rx: stream_rx,
-            open: true,
-            dropped: Arc::clone(&stream_dropped),
-            channel: SignalChannel::Stream,
-        };
-
-        let worker = tokio::spawn(async move {
-            while fact_reader.open || custom_reader.open || stream_reader.open {
-                let Some(item) = next_signal_item(
-                    &mut fact_reader,
-                    &mut custom_reader,
-                    &mut stream_reader,
-                    &shutdown,
-                )
-                .await
-                else {
-                    break;
-                };
-                // Isolate handler panics while preserving strict sequential FIFO delivery.
-                let h = Arc::clone(&handler);
-                let client = omachine.clone();
-                if let Err(err) = tokio::spawn(async move {
-                    match item {
-                        SignalItem::Signal(sig) => {
-                            let parent_id = sig.custom_id().map(str::to_owned);
-                            let ctx = ExtensionSignalContext::new(client, parent_id);
-                            h.on_signal(sig, ctx).await;
-                        }
-                        SignalItem::Lagged { channel, skipped } => {
-                            h.on_signal_lagged(channel, skipped).await;
-                        }
-                    }
-                })
-                .await
-                {
-                    tracing::error!(error = %err, "extension signal handler panicked");
-                }
-            }
-        });
+        let (fact, fact_worker) =
+            spawn_channel_worker(SignalChannel::Fact, depth, handler, omachine, cancel);
+        let (custom, custom_worker) =
+            spawn_channel_worker(SignalChannel::Custom, depth, handler, omachine, cancel);
+        let (stream, stream_worker) =
+            spawn_channel_worker(SignalChannel::Stream, depth, handler, omachine, cancel);
 
         Self {
-            fact: ChannelPipe {
-                tx: Some(fact_tx),
-                dropped: fact_dropped,
-                channel: SignalChannel::Fact,
-            },
-            custom: ChannelPipe {
-                tx: Some(custom_tx),
-                dropped: custom_dropped,
-                channel: SignalChannel::Custom,
-            },
-            stream: ChannelPipe {
-                tx: Some(stream_tx),
-                dropped: stream_dropped,
-                channel: SignalChannel::Stream,
-            },
-            worker,
+            fact,
+            custom,
+            stream,
+            fact_worker,
+            custom_worker,
+            stream_worker,
         }
     }
 
     pub(super) fn enqueue_signal(&self, signal: Signal) {
-        match signal.topic().channel() {
+        match signal.channel() {
             SignalChannel::Fact => self.fact.enqueue_signal(signal),
             SignalChannel::Custom => self.custom.enqueue_signal(signal),
             SignalChannel::Stream => self.stream.enqueue_signal(signal),
@@ -229,46 +173,90 @@ impl SignalQueue {
         drop(self.fact.tx.take());
         drop(self.custom.tx.take());
         drop(self.stream.tx.take());
-        let _ = self.worker.await;
+        let _ = tokio::join!(self.fact_worker, self.custom_worker, self.stream_worker);
     }
 }
 
-async fn next_signal_item(
-    fact: &mut ChannelReader,
-    custom: &mut ChannelReader,
-    stream: &mut ChannelReader,
-    shutdown: &CancelToken,
-) -> Option<SignalItem> {
-    loop {
-        // Strict biased priority: Fact > Custom > Stream.
-        if let Some(item) = fact.try_pop() {
-            return Some(item);
+fn spawn_channel_worker<H: ExtensionHandler>(
+    channel: SignalChannel,
+    depth: usize,
+    handler: &Arc<H>,
+    omachine: &OMachineClient,
+    cancel: &CancelToken,
+) -> (ChannelPipe, tokio::task::JoinHandle<()>) {
+    let (tx, rx) = mpsc::channel::<SignalItem>(depth);
+    let dropped = Arc::new(AtomicU64::new(0));
+    let reader = ChannelReader {
+        rx,
+        open: true,
+        dropped: Arc::clone(&dropped),
+        channel,
+    };
+    let worker = tokio::spawn(run_channel_worker(
+        reader,
+        Arc::clone(handler),
+        omachine.clone(),
+        cancel.clone(),
+    ));
+    (
+        ChannelPipe {
+            tx: Some(tx),
+            dropped,
+            channel,
+        },
+        worker,
+    )
+}
+
+async fn run_channel_worker<H: ExtensionHandler>(
+    mut reader: ChannelReader,
+    handler: Arc<H>,
+    omachine: OMachineClient,
+    cancel: CancelToken,
+) {
+    while reader.open {
+        // Always check cancellation BEFORE draining queued items so graceful shutdown exits
+        // promptly instead of draining up to 3 * 512 queued signals past `GRACEFUL_STOP_TIMEOUT`.
+        if cancel.is_cancelled() {
+            break;
         }
-        if let Some(item) = custom.try_pop() {
-            return Some(item);
-        }
-        if let Some(item) = stream.try_pop() {
-            return Some(item);
-        }
-        if !fact.open && !custom.open && !stream.open {
-            return None;
-        }
-        let recv_fut = async {
-            tokio::select! {
-                biased;
-                res = fact.rx.recv(), if fact.open => (SignalChannel::Fact, res),
-                res = custom.rx.recv(), if custom.open => (SignalChannel::Custom, res),
-                res = stream.rx.recv(), if stream.open => (SignalChannel::Stream, res),
+        let item = if let Some(item) = reader.try_pop() {
+            item
+        } else {
+            if !reader.open {
+                break;
+            }
+            let Some(next) = cancel.run_until_cancelled(reader.rx.recv()).await else {
+                break;
+            };
+            if let Some(item) = next {
+                item
+            } else {
+                reader.open = false;
+                break;
             }
         };
-        let (ch, maybe_item) = shutdown.run_until_cancelled(recv_fut).await?;
-        match maybe_item {
-            Some(item) => return Some(item),
-            None => match ch {
-                SignalChannel::Fact => fact.open = false,
-                SignalChannel::Custom => custom.open = false,
-                SignalChannel::Stream => stream.open = false,
-            },
+        if cancel.is_cancelled() {
+            break;
+        }
+        let h = Arc::clone(&handler);
+        let client = omachine.clone();
+        let item_cancel = cancel.clone();
+        if let Err(err) = tokio::spawn(async move {
+            match item {
+                SignalItem::Signal(sig) => {
+                    let parent_id = sig.custom_id().map(str::to_owned);
+                    let ctx = ExtensionSignalContext::new(client, item_cancel, parent_id);
+                    h.on_signal(sig, ctx).await;
+                }
+                SignalItem::Lagged { channel, skipped } => {
+                    h.on_signal_lagged(channel, skipped).await;
+                }
+            }
+        })
+        .await
+        {
+            tracing::error!(error = %err, "extension signal handler panicked");
         }
     }
 }

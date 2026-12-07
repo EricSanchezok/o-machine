@@ -29,6 +29,10 @@ pub struct RuntimeMetrics {
     cancelled_bot_runs_total: AtomicU64,
     active_data_sessions: AtomicU64,
     active_extension_sessions: AtomicU64,
+    active_signal_sessions: AtomicU64,
+    custom_signals_emitted_total: AtomicU64,
+    signal_rate_limited_total: AtomicU64,
+    signal_hop_rejected_total: AtomicU64,
     dropped_stream_frames_total: AtomicU64,
     infer_calls_total: AtomicU64,
     infer_errors_total: AtomicU64,
@@ -63,6 +67,10 @@ impl RuntimeMetrics {
             cancelled_bot_runs_total: self.cancelled_bot_runs_total.load(Ordering::Relaxed),
             active_data_sessions: self.active_data_sessions.load(Ordering::Relaxed),
             active_extension_sessions: self.active_extension_sessions.load(Ordering::Relaxed),
+            active_signal_sessions: self.active_signal_sessions.load(Ordering::Relaxed),
+            custom_signals_emitted_total: self.custom_signals_emitted_total.load(Ordering::Relaxed),
+            signal_rate_limited_total: self.signal_rate_limited_total.load(Ordering::Relaxed),
+            signal_hop_rejected_total: self.signal_hop_rejected_total.load(Ordering::Relaxed),
             dropped_stream_frames_total: self.dropped_stream_frames_total.load(Ordering::Relaxed),
             infer_calls_total: self.infer_calls_total.load(Ordering::Relaxed),
             infer_errors_total: self.infer_errors_total.load(Ordering::Relaxed),
@@ -139,6 +147,38 @@ impl RuntimeMetrics {
     pub(crate) fn set_active_extension_sessions(&self, count: usize) {
         self.active_extension_sessions
             .store(usize_to_u64(count), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn inc_active_signal_sessions(&self) {
+        self.active_signal_sessions.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn dec_active_signal_sessions(&self) {
+        let _ =
+            self.active_signal_sessions
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                    Some(cur.saturating_sub(1))
+                });
+    }
+
+    #[inline]
+    pub(crate) fn inc_custom_signals_emitted(&self) {
+        self.custom_signals_emitted_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn inc_signal_rate_limited(&self) {
+        self.signal_rate_limited_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn inc_signal_hop_rejected(&self) {
+        self.signal_hop_rejected_total
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]

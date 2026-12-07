@@ -191,6 +191,18 @@ impl DaemonConfig {
                 "kernel.utility_model must not be empty when set".to_owned(),
             ));
         }
+        if !(1..=32).contains(&self.kernel.control_max_hops) {
+            return Err(ServerError::Validation(format!(
+                "kernel.control_max_hops ({}) must be within 1..=32",
+                self.kernel.control_max_hops
+            )));
+        }
+        if !(1..=32).contains(&self.kernel.signal_max_hops) {
+            return Err(ServerError::Validation(format!(
+                "kernel.signal_max_hops ({}) must be within 1..=32",
+                self.kernel.signal_max_hops
+            )));
+        }
         if let Some(max_cost) = self.kernel.extension_inference.max_daily_cost_usd
             && (!max_cost.is_finite() || max_cost < 0.0)
         {
@@ -389,6 +401,9 @@ impl DaemonConfig {
             utility_model: self.kernel.utility_model.clone(),
             capability_idle_timeout: Duration::from_secs(self.kernel.capability_idle_timeout_secs),
             telemetry_retention_days: self.kernel.telemetry_retention_days,
+            control_max_hops: self.kernel.control_max_hops,
+            signal_max_hops: self.kernel.signal_max_hops,
+            signal_max_emits_per_minute: self.kernel.signal_max_emits_per_minute,
             extension_inference: self.kernel.extension_inference.clone(),
             ..KernelConfig::default()
         }

@@ -586,7 +586,7 @@ impl ExtensionHost {
         }
         let wiped_slots = match self.gateway.upgrade() {
             Some(gw) => {
-                gw.clear_extension_inference_state(&ext_id);
+                gw.clear_extension_runtime_state(&ext_id);
                 gw.delete_static_slots_with_prefix(&slot_prefix).await?
             }
             None => 0,
@@ -863,6 +863,41 @@ fn parse_extension_id(raw: &str) -> Result<ExtensionId> {
 #[derive(Deserialize)]
 struct IdPayload {
     id: String,
+}
+
+impl ExtensionHost {
+    /// Returns the declarative [`proto::ControlServiceSpec`] describing all 7 `ext.*` actions
+    /// for public `control.list` introspection.
+    #[must_use]
+    pub fn control_service_spec() -> proto::ControlServiceSpec {
+        use proto::ControlActionSpec;
+        proto::ControlServiceSpec::new(proto::EXT_CONTROL_NAMESPACE)
+            .with_description("Host extension lifecycle, install, reload, and supervision control")
+            .with_actions(vec![
+                ControlActionSpec::new("list", "List all installed server-supervised extensions"),
+                ControlActionSpec::new(
+                    "get",
+                    "Inspect manifest, permissions, and runtime status of one extension",
+                ),
+                ControlActionSpec::new(
+                    "install",
+                    "Install or upgrade an extension bundle from blob or HTTPS URL",
+                ),
+                ControlActionSpec::new(
+                    "remove",
+                    "Stop, uninstall, and wipe state/slots/secrets of an extension",
+                ),
+                ControlActionSpec::new("enable", "Enable and start an installed extension daemon"),
+                ControlActionSpec::new(
+                    "disable",
+                    "Gracefully stop and disable an installed extension daemon",
+                ),
+                ControlActionSpec::new(
+                    "reload",
+                    "Restart an installed extension daemon with a fresh bearer token",
+                ),
+            ])
+    }
 }
 
 #[async_trait]

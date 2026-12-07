@@ -592,3 +592,31 @@ fn preflight_warns_on_plaintext_wildcard_proxy_and_disabled_public_rate_limits()
     );
     Ok(())
 }
+
+#[test]
+fn kernel_section_parses_validates_and_converts_control_and_signal_guardrails() -> TestResult {
+    let parsed = DaemonConfig::parse_toml(
+        r"
+[kernel]
+control_max_hops = 12
+signal_max_hops = 5
+signal_max_emits_per_minute = 240
+",
+    )?;
+    parsed.validate()?;
+    let kcfg = parsed.to_kernel_config();
+    assert_eq!(kcfg.control_max_hops, 12);
+    assert_eq!(kcfg.signal_max_hops, 5);
+    assert_eq!(kcfg.signal_max_emits_per_minute, 240);
+
+    for bad_toml in [
+        "[kernel]\ncontrol_max_hops = 0\n",
+        "[kernel]\ncontrol_max_hops = 33\n",
+        "[kernel]\nsignal_max_hops = 0\n",
+        "[kernel]\nsignal_max_hops = 33\n",
+    ] {
+        let cfg = DaemonConfig::parse_toml(bad_toml)?;
+        assert!(matches!(cfg.validate(), Err(ServerError::Validation(_))));
+    }
+    Ok(())
+}

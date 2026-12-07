@@ -7,11 +7,16 @@
 //!
 //! Durable kernel facts (`Events`, `Turns`, `Bots`, `Usage`, `Skills`, `Runtime`), custom
 //! extension/operator signals (`Custom`), and high-frequency ephemeral stream slices (`Stream`)
-//! flow through three physically isolated bounded broadcast rings (`Fact > Custom > Stream`) so
-//! neither custom signal floods nor token-streaming bursts can ever evict kernel facts.
+//! flow through three physically isolated bounded `Arc<Signal>` broadcast rings
+//! (`Fact > Custom > Stream`) so neither custom signal floods nor token-streaming bursts can ever
+//! evict kernel facts, and non-matching subscribers perform zero JSON AST clones.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
 use proto::Actor;
-use proto::signal::{Signal, SignalChannel, SignalFilter};
+use proto::signal::{CustomSignal, Signal, SignalChannel, SignalFilter};
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 
@@ -24,11 +29,52 @@ pub const DEFAULT_CUSTOM_SIGNAL_CAPACITY: usize = 2_048;
 /// Default ring capacity for ephemeral live `Stream` deltas.
 pub const DEFAULT_STREAM_SIGNAL_CAPACITY: usize = 512;
 
+struct CustomSubscriberEntry {
+    filter: SignalFilter,
+    subscriber: Option<Actor>,
+}
+
+/// Lightweight registry of active `Custom`-ring subscribers enabling exact post-filter delivery
+/// counting in [`SignalBus::publish_custom`] without holding any back-reference to [`SignalBus`].
+#[derive(Default)]
+struct CustomSubscriberRegistry {
+    next_id: AtomicU64,
+    entries: RwLock<HashMap<u64, CustomSubscriberEntry>>,
+}
+
+impl CustomSubscriberRegistry {
+    fn register(&self, filter: SignalFilter, subscriber: Option<Actor>) -> u64 {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.entries
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, CustomSubscriberEntry { filter, subscriber });
+        id
+    }
+
+    fn unregister(&self, id: u64) {
+        self.entries
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id);
+    }
+
+    fn count_matching(&self, signal: &Signal) -> usize {
+        self.entries
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter(|entry| entry.filter.matches_for(signal, entry.subscriber.as_ref()))
+            .count()
+    }
+}
+
 /// Non-blocking three-channel broadcast bus isolating kernel facts, custom signals, and live streams.
 pub struct SignalBus {
-    fact: broadcast::Sender<Signal>,
-    custom: broadcast::Sender<Signal>,
-    stream: broadcast::Sender<Signal>,
+    fact: broadcast::Sender<Arc<Signal>>,
+    custom: broadcast::Sender<Arc<Signal>>,
+    stream: broadcast::Sender<Arc<Signal>>,
+    custom_registry: Arc<CustomSubscriberRegistry>,
 }
 
 impl std::fmt::Debug for SignalBus {
@@ -37,7 +83,7 @@ impl std::fmt::Debug for SignalBus {
             .field("fact_subscribers", &self.fact.receiver_count())
             .field("custom_subscribers", &self.custom.receiver_count())
             .field("stream_subscribers", &self.stream.receiver_count())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -62,6 +108,7 @@ impl SignalBus {
             fact,
             custom,
             stream,
+            custom_registry: Arc::new(CustomSubscriberRegistry::default()),
         }
     }
 
@@ -70,13 +117,6 @@ impl SignalBus {
     #[must_use]
     pub fn stream_subscriber_count(&self) -> usize {
         self.stream.receiver_count()
-    }
-
-    /// Number of active subscriptions listening to the `Custom` signal ring.
-    #[inline]
-    #[must_use]
-    pub fn custom_subscriber_count(&self) -> usize {
-        self.custom.receiver_count()
     }
 
     /// Publishes a [`Signal`] to its owning channel (`Fact`, `Custom`, or `Stream`) without blocking.
@@ -88,18 +128,23 @@ impl SignalBus {
             SignalChannel::Stream => &self.stream,
         };
         if tx.receiver_count() > 0 {
-            let _ = tx.send(signal);
+            let _ = tx.send(Arc::new(signal));
         }
     }
 
-    /// Publishes a [`Signal::Custom`] onto the dedicated `Custom` ring and returns the number of
-    /// active `Custom` ring receivers that accepted the signal.
+    /// Publishes a [`CustomSignal`] onto the dedicated `Custom` ring and returns the exact count
+    /// of active subscribers whose filter (including `custom_patterns` and `exclude_self`) matches.
     #[inline]
-    pub fn publish_custom(&self, signal: Signal) -> usize {
+    pub fn publish_custom(&self, signal: CustomSignal) -> usize {
         if self.custom.receiver_count() == 0 {
             return 0;
         }
-        self.custom.send(signal).unwrap_or(0)
+        let wrapped = Arc::new(Signal::Custom(Box::new(signal)));
+        let matched = self.custom_registry.count_matching(&wrapped);
+        if self.custom.send(wrapped).is_err() {
+            return 0;
+        }
+        matched
     }
 
     /// Evaluates `build` and publishes to the durable `Fact` channel only when at least one fact
@@ -107,7 +152,7 @@ impl SignalBus {
     #[inline]
     pub fn publish_fact_with(&self, build: impl FnOnce() -> Signal) {
         if self.fact.receiver_count() > 0 {
-            let _ = self.fact.send(build());
+            let _ = self.fact.send(Arc::new(build()));
         }
     }
 
@@ -116,7 +161,7 @@ impl SignalBus {
     #[inline]
     pub fn publish_stream_with(&self, build: impl FnOnce() -> Signal) {
         if self.stream.receiver_count() > 0 {
-            let _ = self.stream.send(build());
+            let _ = self.stream.send(Arc::new(build()));
         }
     }
 
@@ -136,12 +181,23 @@ impl SignalBus {
         subscriber: Option<Actor>,
     ) -> SignalSubscription {
         let fact_rx = filter.wants_facts().then(|| self.fact.subscribe());
-        let custom_rx = filter.wants_custom().then(|| self.custom.subscribe());
+        let (custom_rx, custom_registration) = if filter.wants_custom() {
+            let id = self
+                .custom_registry
+                .register(filter.clone(), subscriber.clone());
+            (
+                Some(self.custom.subscribe()),
+                Some((Arc::clone(&self.custom_registry), id)),
+            )
+        } else {
+            (None, None)
+        };
         let stream_rx = filter.wants_stream().then(|| self.stream.subscribe());
         SignalSubscription {
             fact_rx,
             custom_rx,
             stream_rx,
+            custom_registration,
             filter,
             subscriber,
         }
@@ -151,8 +207,8 @@ impl SignalBus {
 /// Outcome returned by [`SignalSubscription::recv`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum SignalRecv {
-    /// Next signal matching the subscription's [`SignalFilter`].
-    Signal(Signal),
+    /// Next reference-counted signal matching the subscription's [`SignalFilter`].
+    Signal(Arc<Signal>),
     /// Subscriber fell behind the bounded ring on `channel` and skipped `skipped` entries.
     Lagged {
         /// Which ring (`Fact`, `Custom`, or `Stream`) experienced overflow.
@@ -166,11 +222,20 @@ pub enum SignalRecv {
 
 /// Filtered three-channel async receiver for [`Signal`]s. Unsubscribes automatically on `Drop`.
 pub struct SignalSubscription {
-    fact_rx: Option<broadcast::Receiver<Signal>>,
-    custom_rx: Option<broadcast::Receiver<Signal>>,
-    stream_rx: Option<broadcast::Receiver<Signal>>,
+    fact_rx: Option<broadcast::Receiver<Arc<Signal>>>,
+    custom_rx: Option<broadcast::Receiver<Arc<Signal>>>,
+    stream_rx: Option<broadcast::Receiver<Arc<Signal>>>,
+    custom_registration: Option<(Arc<CustomSubscriberRegistry>, u64)>,
     filter: SignalFilter,
     subscriber: Option<Actor>,
+}
+
+impl Drop for SignalSubscription {
+    fn drop(&mut self) {
+        if let Some((registry, id)) = self.custom_registration.take() {
+            registry.unregister(id);
+        }
+    }
 }
 
 impl std::fmt::Debug for SignalSubscription {
@@ -268,10 +333,10 @@ impl SignalSubscription {
 }
 
 async fn select_next_channel(
-    fact_rx: &mut Option<broadcast::Receiver<Signal>>,
-    custom_rx: &mut Option<broadcast::Receiver<Signal>>,
-    stream_rx: &mut Option<broadcast::Receiver<Signal>>,
-) -> Option<(SignalChannel, std::result::Result<Signal, RecvError>)> {
+    fact_rx: &mut Option<broadcast::Receiver<Arc<Signal>>>,
+    custom_rx: &mut Option<broadcast::Receiver<Arc<Signal>>>,
+    stream_rx: &mut Option<broadcast::Receiver<Arc<Signal>>>,
+) -> Option<(SignalChannel, std::result::Result<Arc<Signal>, RecvError>)> {
     if fact_rx.is_none() && custom_rx.is_none() && stream_rx.is_none() {
         return None;
     }
@@ -284,8 +349,8 @@ async fn select_next_channel(
 }
 
 async fn recv_opt(
-    slot: &mut Option<broadcast::Receiver<Signal>>,
-) -> std::result::Result<Signal, RecvError> {
+    slot: &mut Option<broadcast::Receiver<Arc<Signal>>>,
+) -> std::result::Result<Arc<Signal>, RecvError> {
     match slot.as_mut() {
         Some(rx) => rx.recv().await,
         None => std::future::pending().await,
@@ -293,7 +358,7 @@ async fn recv_opt(
 }
 
 fn try_recv_channel(
-    slot: &mut Option<broadcast::Receiver<Signal>>,
+    slot: &mut Option<broadcast::Receiver<Arc<Signal>>>,
     channel: SignalChannel,
     filter: &SignalFilter,
     subscriber: Option<&Actor>,

@@ -1460,7 +1460,7 @@ async fn non_roster_bot_failure_suppresses_foreground_alert() -> TestResult {
         tokio::time::timeout(std::time::Duration::from_millis(20), sub.recv()).await
     {
         if matches!(
-            ev,
+            *ev,
             Signal::BotStatusChanged {
                 ref bot_id,
                 status: BotStatus::Failed,
@@ -1788,5 +1788,140 @@ async fn bot_talk_idempotency_key_deduplicates_in_flight_and_committed_turns() -
     assert!(second);
     h.wait_until_bots_idle().await;
     assert_eq!(h.oracle.recorded_requests().len(), 2);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn operator_static_slots_take_priority_over_extension_slots() -> TestResult {
+    let mut cfg = TestHarness::default_config();
+    cfg.max_static_slot_bytes = 128;
+    let h = TestHarness::with_config(cfg);
+
+    // P1-6: Extension slots (even lexicographically earlier `ext:aaa`) must never evict operator slots.
+    h.kernel
+        .gateway()
+        .put_static_slot(proto::runtime::StaticSlot::new(
+            "ext:aaa:spam",
+            "x".repeat(96),
+        ))
+        .await?;
+    h.kernel
+        .gateway()
+        .put_static_slot(proto::runtime::StaticSlot::new(
+            "zeta_rules",
+            "OPERATOR-PRIORITY-MARKER",
+        ))
+        .await?;
+
+    let sender = BotSender::foreground();
+    let bot = h
+        .kernel
+        .bots()
+        .spawn(
+            &sender,
+            "slot-priority-bot".to_owned(),
+            "Checks operator slot priority".to_owned(),
+            None,
+            None,
+            None,
+        )
+        .await?;
+    h.oracle
+        .push_step("bot", ScriptedStep::turn(text_turn("seen")));
+    h.kernel
+        .bots()
+        .talk(
+            &sender,
+            &bot.id,
+            vec![Part::text("check prompt")],
+            Priority::Normal,
+            None,
+        )
+        .await?;
+    h.wait_until_bots_idle().await;
+    let recorded = h.oracle.recorded_requests();
+    assert_eq!(recorded.len(), 1);
+    let system_text = concat_parts_text(&recorded[0].system);
+    assert!(
+        system_text.contains("OPERATOR-PRIORITY-MARKER"),
+        "operator slot must be rendered before ext:* slots under tight budget: {system_text}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_talk_concurrent_same_key_failure_does_not_return_false_dedup() -> TestResult {
+    let h = TestHarness::new();
+    let sender = BotSender::foreground();
+    let closed_bot = h
+        .kernel
+        .bots()
+        .spawn(
+            &sender,
+            "closed-idem".to_owned(),
+            "Closed worker".to_owned(),
+            None,
+            None,
+            None,
+        )
+        .await?;
+    // P0-3: Concurrent same-key callers against a closed Bot must both receive BotClosed errors
+    // (never a false `Ok(false)` deduplicated success) and must not leak pending keys.
+    h.kernel.bots().close(&closed_bot.id).await?;
+    let (r1, r2) = tokio::join!(
+        h.kernel.bots().talk(
+            &sender,
+            &closed_bot.id,
+            vec![Part::text("late-1")],
+            Priority::Normal,
+            Some("closed-key".to_owned()),
+        ),
+        h.kernel.bots().talk(
+            &sender,
+            &closed_bot.id,
+            vec![Part::text("late-2")],
+            Priority::Normal,
+            Some("closed-key".to_owned()),
+        ),
+    );
+    assert!(matches!(r1, Err(KernelError::BotClosed(_))));
+    assert!(matches!(r2, Err(KernelError::BotClosed(_))));
+
+    // Concurrent same-key callers against a live idle Bot must execute exactly once.
+    let live_bot = h
+        .kernel
+        .bots()
+        .spawn(
+            &sender,
+            "concurrent-idem".to_owned(),
+            "Singleflight idempotency worker".to_owned(),
+            None,
+            None,
+            None,
+        )
+        .await?;
+    h.oracle
+        .push_step("bot", ScriptedStep::turn(text_turn("single-run")));
+    let (c1, c2) = tokio::join!(
+        h.kernel.bots().talk(
+            &sender,
+            &live_bot.id,
+            vec![Part::text("race-msg")],
+            Priority::Normal,
+            Some("race-key".to_owned()),
+        ),
+        h.kernel.bots().talk(
+            &sender,
+            &live_bot.id,
+            vec![Part::text("race-msg")],
+            Priority::Normal,
+            Some("race-key".to_owned()),
+        ),
+    );
+    let results = [c1?, c2?];
+    assert_eq!(results.iter().filter(|&&created| created).count(), 1);
+    assert_eq!(results.iter().filter(|&&created| !created).count(), 1);
+    h.wait_until_bots_idle().await;
+    assert_eq!(h.oracle.recorded_requests().len(), 1);
     Ok(())
 }

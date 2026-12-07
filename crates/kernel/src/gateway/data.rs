@@ -10,10 +10,10 @@ use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
-use proto::event::{Event, EventKind, Part, Priority, Source};
+use proto::event::{Event, EventKind, Part, Priority, Source, StreamFrame};
 use proto::hook::BeforeInputPayload;
 use proto::signal::Signal;
-use proto::wire::{DataClientFrame, DataServerFrame, StreamFrame};
+use proto::wire::{DataClientFrame, DataServerFrame};
 use proto::{Actor, SourceId, Value};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;

@@ -14,13 +14,12 @@ use std::time::Duration;
 use gateway::{GatewayError, InferenceGenerateRequest};
 use kernel::gateway::TokenPolicy;
 use proto::capability::{AgentExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy};
-use proto::event::{BlobData, EventKind, Part, Priority, Source};
+use proto::event::{BlobData, EventKind, Part, Priority, Source, StreamFrame};
 use proto::hook::{HookMeta, HookPoint};
 use proto::signal::SignalFilter;
 use proto::skill::{RemoteSkillSpec, SkillPutFile};
 use proto::wire::{
     DataServerFrame, EXTENSION_PROTOCOL_VERSION, ExtensionRegistration, ExtensionServerFrame,
-    StreamFrame,
 };
 use proto::{ExtensionId, ExtensionPermissions, SourceId, SyscallScope, UpcallKind};
 use serde_json::json;
@@ -253,11 +252,10 @@ async fn extension_plane_enforces_least_privilege_upcall_gates() -> TestResult {
         .await;
     assert!(sig_err.is_err());
 
-    // Undeclared ControlNamespace rejected.
+    // Undeclared ControlService rejected.
     let ctrl_err = client
         .connect_extension(
-            ExtensionRegistration::new(src.clone())
-                .with_control_namespaces(vec!["caponly".to_owned()]),
+            ExtensionRegistration::new(src.clone()).with_control_services(["caponly"]),
         )
         .await;
     assert!(ctrl_err.is_err());

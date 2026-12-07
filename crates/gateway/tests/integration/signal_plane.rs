@@ -10,15 +10,16 @@
 use std::time::Duration;
 
 use gateway::{
-    BotSpawnRequest, BotTalkRequest, ClientConfig, CodecKind, GatewayError, OMachineClient,
-    ReconnectPolicy, RuntimeChangeKind, SignalEmitRequest, SignalSpec, SignalStreamEvent,
+    BotSpawnRequest, BotTalkRequest, ClientConfig, CodecKind, ExtensionEvent, GatewayError,
+    OMachineClient, ReconnectPolicy, RuntimeChangeKind, ServerConfig, SignalEmitRequest,
+    SignalSpec, SignalStreamEvent,
 };
 use kernel::gateway::TokenPolicy;
-use proto::event::{Part, Priority, Source};
+use proto::event::{Part, Priority, Source, StreamFrame};
 use proto::runtime::RuntimeConfigPatch;
-use proto::signal::{Signal, SignalFilter, SignalTopic};
-use proto::wire::{ExtensionRegistration, SignalServerFrame, StreamFrame};
-use proto::{Actor, ExtensionId, ExtensionPermissions, SourceId};
+use proto::signal::{Signal, SignalChannel, SignalFilter, SignalTopic};
+use proto::wire::{ExtensionRegistration, ExtensionServerFrame, SignalServerFrame};
+use proto::{Actor, ExtensionId, ExtensionPermissions, SourceId, UpcallKind};
 use serde_json::json;
 
 use crate::TestResult;
@@ -393,5 +394,215 @@ async fn signal_plane_enforces_permissions_and_stops_resilient_client_on_token_r
     assert!(saw_terminal_disconnect);
     assert!(saw_closed);
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn signal_hardening_mid_handshake_non_capability_extension_and_oversized_lag_degradation()
+-> TestResult {
+    let rig = GatewayTestRig::start_with_config(ServerConfig {
+        max_ws_frame_bytes: 2_048,
+        ..ServerConfig::default()
+    })
+    .await?;
+
+    // P0-2: Signal-only extension (NO UpcallKind::Capability) calling subscribe_signals()
+    // immediately during initial handshake must NOT emit CapabilitiesSync or die with Close(1008).
+    let mut perms = ExtensionPermissions::minimal(ExtensionId::new("sigonly")?);
+    perms.upcalls.insert(UpcallKind::Signal);
+    rig.kernel
+        .gateway()
+        .set_memory_token("tok-sigonly", TokenPolicy::extension(perms))?;
+    let ext_client = rig.client("tok-sigonly")?;
+    let mut ext_conn = ext_client.connect_extension_resilient(ExtensionRegistration::new(
+        Source::new(SourceId::new("ext:sigonly")?, "extension"),
+    ));
+    ext_conn
+        .sender()
+        .subscribe_signals(Some(SignalFilter::custom(["ops.*"])))
+        .await?;
+
+    let first_ev = timeout_op("sigonly registered", ext_conn.recv())
+        .await?
+        .ok_or("sigonly closed prematurely")?;
+    assert!(matches!(first_ev, ExtensionEvent::Registered { .. }));
+
+    // P1-4: Oversized custom signal (> 2 KiB max_ws_frame_bytes) degrades to Lagged / SignalLagged
+    // without terminating either WS /v1/signal or WS /v1/extension with Close(1009).
+    let admin = rig.client(TOKEN_FULL)?;
+    let mut watcher = admin
+        .connect_signals(SignalFilter::custom(["ops.*"]))
+        .await?;
+    let _ = admin
+        .signals()
+        .emit(&SignalEmitRequest::new(
+            "ops.huge",
+            json!({ "blob": "x".repeat(4_096) }),
+        ))
+        .await?;
+    let _ = admin
+        .signals()
+        .emit(&SignalEmitRequest::new("ops.small", json!({ "ok": true })))
+        .await?;
+
+    let mut watcher_saw_lagged = false;
+    let mut watcher_saw_small = false;
+    for _ in 0..4 {
+        let frame = timeout_op("watcher post-oversized frame", watcher.recv())
+            .await?
+            .ok_or("watcher closed after oversized signal")??;
+        match frame {
+            SignalServerFrame::Lagged {
+                channel: SignalChannel::Custom,
+                skipped: 1,
+            } => watcher_saw_lagged = true,
+            SignalServerFrame::Signal {
+                signal: Signal::Custom(sig),
+            } if sig.name == "ops.small" => {
+                watcher_saw_small = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        watcher_saw_lagged,
+        "WS /v1/signal must degrade oversized signal to Lagged"
+    );
+    assert!(
+        watcher_saw_small,
+        "WS /v1/signal must stay alive after oversized signal"
+    );
+
+    let mut ext_saw_lagged = false;
+    let mut ext_saw_small = false;
+    for _ in 0..4 {
+        let ev = timeout_op("sigonly post-oversized event", ext_conn.recv())
+            .await?
+            .ok_or("sigonly closed after oversized signal")?;
+        match ev {
+            ExtensionEvent::Frame(ExtensionServerFrame::SignalLagged {
+                channel: SignalChannel::Custom,
+                skipped: 1,
+            }) => ext_saw_lagged = true,
+            ExtensionEvent::Frame(ExtensionServerFrame::Signal {
+                signal: Signal::Custom(sig),
+            }) if sig.name == "ops.small" => {
+                ext_saw_small = true;
+                break;
+            }
+            ExtensionEvent::Disconnected { error, .. } => {
+                return Err(format!("sigonly unexpectedly disconnected: {error}").into());
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        ext_saw_lagged,
+        "WS /v1/extension must degrade oversized signal to SignalLagged"
+    );
+    assert!(
+        ext_saw_small,
+        "WS /v1/extension must survive mid-handshake update and oversized signal"
+    );
+    ext_conn.close();
+    watcher.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn signal_invalid_hotswap_returns_invalid_argument_and_control_error_preserves_code()
+-> TestResult {
+    let rig = GatewayTestRig::start().await?;
+    let admin = rig.client(TOKEN_FULL)?;
+
+    // P2-1: Invalid hot-swap Subscribe closes with Close(1007) -> InvalidArgument (NOT Unauthorized).
+    let mut conn = admin
+        .connect_signals(SignalFilter::topics([SignalTopic::Runtime]))
+        .await?;
+    conn.subscribe(SignalFilter {
+        topics: vec![SignalTopic::Bots],
+        custom_patterns: vec!["demo.*".to_owned()],
+        bot_ids: Vec::new(),
+        channel_prefix: None,
+        exclude_self: false,
+    })
+    .await?;
+    let err_frame = timeout_op("invalid hotswap error frame", conn.recv())
+        .await?
+        .ok_or("expected error frame before close")??;
+    assert!(matches!(
+        err_frame,
+        SignalServerFrame::Error { ref code, .. } if code == "invalid_argument"
+    ));
+    let close_err = timeout_op("invalid hotswap close err", conn.recv())
+        .await?
+        .ok_or("expected Close(1007) error")?;
+    assert!(
+        matches!(close_err, Err(GatewayError::InvalidArgument(_))),
+        "invalid hot-swap must map to InvalidArgument, got {close_err:?}"
+    );
+
+    // P2-1: GatewayError::Control preserves exact kernel code & retryability, and rate limit
+    // preserves retry_after_secs.
+    let _ = admin
+        .config()
+        .patch(&RuntimeConfigPatch {
+            signal_max_hops: Some(1),
+            signal_max_emits_per_minute: Some(1),
+            ..RuntimeConfigPatch::default()
+        })
+        .await?;
+    let mut ext_perms = ExtensionPermissions::minimal(ExtensionId::new("emitter")?);
+    ext_perms.signal_emit.insert("emitter".to_owned());
+    let mut ext_policy = TokenPolicy::extension(ext_perms);
+    ext_policy.planes.control = true;
+    rig.kernel
+        .gateway()
+        .set_memory_token("tok-emitter", ext_policy)?;
+    let ext_client = rig.client("tok-emitter")?;
+    let root = ext_client
+        .signals()
+        .emit(&SignalEmitRequest::new("emitter.root", json!({})))
+        .await?;
+    let Err(rate_err) = ext_client
+        .signals()
+        .emit(&SignalEmitRequest::new("emitter.second", json!({})))
+        .await
+    else {
+        return Err("second emit must hit signal_rate_limited".into());
+    };
+    assert!(
+        matches!(
+            rate_err,
+            GatewayError::RateLimited {
+                retry_after_secs: Some(secs),
+                ..
+            } if (1..=60).contains(&secs)
+        ),
+        "expected RateLimited with retry_after_secs, got {rate_err:?}"
+    );
+    // Raise rate limit so we can verify lossless GatewayError::Control on signal_hop_limit_exceeded.
+    let _ = admin
+        .config()
+        .patch(&RuntimeConfigPatch {
+            signal_max_emits_per_minute: Some(100),
+            ..RuntimeConfigPatch::default()
+        })
+        .await?;
+    let hop1 = admin
+        .signals()
+        .emit(&SignalEmitRequest::new("ops.hop1", json!({})).with_parent_signal_id(root.id))
+        .await?;
+    let Err(hop2_err) = admin
+        .signals()
+        .emit(&SignalEmitRequest::new("ops.hop2", json!({})).with_parent_signal_id(hop1.id))
+        .await
+    else {
+        return Err("hop 2 must fail with signal_hop_limit_exceeded".into());
+    };
+    assert_eq!(hop2_err.code(), "signal_hop_limit_exceeded");
+    assert!(!hop2_err.is_retryable());
+    assert!(matches!(hop2_err, GatewayError::Control { .. }));
     Ok(())
 }

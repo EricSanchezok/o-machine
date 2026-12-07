@@ -294,6 +294,8 @@ syscalls = ["storage", "timeline_submit", "timeline_read", "bot_control", "ident
     assert!(card.contains("storage"));
     assert!(card.contains("secrets"));
     assert!(card.contains("HTTPS_PROXY"));
+    assert!(card.contains("Risk Notice"));
+    assert!(card.contains("HIGH PRIVILEGE"));
     Ok(())
 }
 

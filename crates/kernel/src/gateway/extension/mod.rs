@@ -29,7 +29,7 @@ use proto::{ExtensionPermissions, SourceId, UpcallKind, Value};
 use tokio::sync::{mpsc, watch};
 
 use self::capability::build_remote_capability_groups;
-use self::control::{build_remote_control_namespaces, decode_remote_control_error};
+use self::control::build_remote_control_services;
 use self::hook::build_remote_hooks;
 use self::pending::PendingExtensionCalls;
 use crate::cancel::CancelToken;
@@ -378,6 +378,12 @@ impl Gateway {
                 registration.protocol_version
             )));
         }
+        if !registration.signal_specs.is_empty() && !policy.planes.control {
+            return Err(KernelError::Unauthorized(format!(
+                "token for '{}' lacks control-plane permission to emit declared signal_specs",
+                policy.source_id
+            )));
+        }
         authorize_registration(policy.extension.as_ref(), registration)?;
         Ok(auth)
     }
@@ -400,7 +406,7 @@ impl Gateway {
             req.active_before_input,
             req.call_seq,
         );
-        let control_entries = build_remote_control_namespaces(
+        let control_entries = build_remote_control_services(
             req.source_id,
             req.epoch,
             req.control_services,
@@ -411,9 +417,24 @@ impl Gateway {
         let caps_changed =
             self.capabilities
                 .replace_remote_groups(req.source_id, req.epoch, cap_groups)?;
-        self.hooks
-            .replace_remote_hooks(req.source_id, req.epoch, hook_entries)?;
-        self.replace_remote_control_namespaces(req.source_id, req.epoch, control_entries)?;
+        if let Err(err) = self
+            .hooks
+            .replace_remote_hooks(req.source_id, req.epoch, hook_entries)
+        {
+            let _ = self
+                .capabilities
+                .unregister_remote_epoch(req.source_id, req.epoch);
+            return Err(err);
+        }
+        if let Err(err) =
+            self.replace_remote_control_services(req.source_id, req.epoch, control_entries)
+        {
+            let _ = self
+                .capabilities
+                .unregister_remote_epoch(req.source_id, req.epoch);
+            let _ = self.hooks.unregister_remote_epoch(req.source_id, req.epoch);
+            return Err(err);
+        }
         self.replace_remote_signal_specs(req.source_id, req.epoch, req.signal_specs);
         if caps_changed {
             self.notify_runtime_changed(RuntimeChangeKind::Capabilities);
@@ -490,15 +511,11 @@ impl Gateway {
             }
             ExtensionClientFrame::SignalSubscribe { filter } => {
                 if let Some(f) = &filter {
-                    if let Some(perms) = session.permissions()
-                        && !perms.allows_upcall(UpcallKind::Signal)
-                    {
-                        return Err(KernelError::Unauthorized(format!(
-                            "extension '{}' lacks 'signal' upcall permission",
-                            perms.extension_id
-                        )));
-                    }
                     f.validate().map_err(KernelError::InvalidArgument)?;
+                    if let Some(perms) = session.permissions() {
+                        f.authorize_for_extension(perms)
+                            .map_err(KernelError::Unauthorized)?;
+                    }
                 }
                 let subscriber_actor = match session.permissions() {
                     Some(perms) => proto::Actor::Extension {
@@ -731,12 +748,7 @@ impl Gateway {
         else {
             return false;
         };
-        let outcome = if ok {
-            Ok(payload)
-        } else {
-            Err(decode_remote_control_error(&payload))
-        };
-        let _ = entry.tx.send(outcome);
+        let _ = entry.tx.send(Ok((ok, payload)));
         true
     }
 
@@ -767,7 +779,7 @@ impl Gateway {
 
         let caps_removed = self.capabilities.unregister_remote_epoch(source_id, epoch);
         let _ = self.hooks.unregister_remote_epoch(source_id, epoch);
-        let _ = self.unregister_remote_control_namespaces(source_id, epoch);
+        let _ = self.unregister_remote_control_services(source_id, epoch);
         let _ = self.unregister_remote_signal_specs(source_id, epoch);
         if caps_removed {
             self.notify_runtime_changed(RuntimeChangeKind::Capabilities);
@@ -820,7 +832,7 @@ impl Gateway {
                 self.notify_runtime_changed(RuntimeChangeKind::Capabilities);
             }
             let _ = self.hooks.unregister_remote_epoch(&src, epoch);
-            let _ = self.unregister_remote_control_namespaces(&src, epoch);
+            let _ = self.unregister_remote_control_services(&src, epoch);
             let _ = self.unregister_remote_signal_specs(&src, epoch);
             if let Some(owner) = self.skills.unregister_remote_epoch_sync(&src, epoch) {
                 pin_owners.push(owner);
@@ -874,10 +886,10 @@ fn authorize_registration(
             }
         }
     }
-    if reg.signal_filter.is_some() && !perms.allows_upcall(UpcallKind::Signal) {
-        return Err(KernelError::Unauthorized(format!(
-            "extension '{ext_id}' lacks 'signal' upcall permission"
-        )));
+    if let Some(filter) = &reg.signal_filter {
+        filter
+            .authorize_for_extension(perms)
+            .map_err(KernelError::Unauthorized)?;
     }
     for spec in &reg.signal_specs {
         if !perms.allows_signal_emit(&spec.name) {

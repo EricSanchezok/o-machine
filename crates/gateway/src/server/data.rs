@@ -10,8 +10,8 @@ use axum::http::HeaderMap;
 use axum::response::Response;
 use kernel::KernelError;
 use kernel::gateway::DataSession;
-use proto::event::Source;
-use proto::wire::{DataClientFrame, DataServerFrame, StreamFrame};
+use proto::event::{Source, StreamFrame};
+use proto::wire::{DataClientFrame, DataServerFrame};
 use serde::Deserialize;
 use tokio::sync::mpsc;
 
@@ -161,6 +161,7 @@ async fn run_data_socket(
     run_full_duplex_ws(
         socket,
         out_rx,
+        None,
         loop_cfg,
         state.shutdown.clone(),
         |payload| handle_inbound_payload(&state, &session, &out_tx, codec, max_frame, payload),

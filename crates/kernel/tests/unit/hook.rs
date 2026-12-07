@@ -163,7 +163,7 @@ fn signal_bus_filters_topics_reports_lag_and_never_blocks() {
     });
     assert!(matches!(
         sub.try_recv(),
-        Some(SignalRecv::Signal(Signal::TurnFinished { turn_id: 7, .. }))
+        Some(SignalRecv::Signal(sig)) if matches!(*sig, Signal::TurnFinished { turn_id: 7, .. })
     ));
 
     // Overflowing the bounded ring never blocks publisher and surfaces Lagged to slow subscriber.
@@ -186,11 +186,12 @@ fn signal_bus_filters_topics_reports_lag_and_never_blocks() {
 
 #[test]
 fn signal_bus_three_channels_isolate_facts_custom_and_stream_bursts() {
-    use proto::wire::StreamFrame;
+    use proto::event::StreamFrame;
 
     let bus = SignalBus::new(32, 16, 16);
     let mut fact_sub = bus.subscribe(SignalFilter::topics([SignalTopic::Turns]));
     let mut custom_sub = bus.subscribe(SignalFilter::custom(["memory.*"]));
+    let other_custom_sub = bus.subscribe(SignalFilter::custom(["scheduler.*"]));
     let mut stream_sub = bus.subscribe(SignalFilter::topics([SignalTopic::Stream]));
 
     for turn_id in 1..=3_u64 {
@@ -203,7 +204,7 @@ fn signal_bus_three_channels_isolate_facts_custom_and_stream_bursts() {
     }
     // Flood Custom ring (200 signals) and Stream ring (2_000 frames) without draining fact_sub.
     for i in 0..200_u64 {
-        let _ = bus.publish_custom(Signal::Custom(Box::new(CustomSignal {
+        let matched = bus.publish_custom(CustomSignal {
             id: format!("sig_{i}"),
             name: "memory.entry.created".to_owned(),
             source: Actor::Foreground,
@@ -212,8 +213,11 @@ fn signal_bus_three_channels_isolate_facts_custom_and_stream_bursts() {
             hop: 0,
             parent_signal_id: None,
             correlation_id: Some(format!("sig_{i}")),
-        })));
+        });
+        // P2-2: Exact post-filter subscriber count (only `memory.*` matches, not `scheduler.*`).
+        assert_eq!(matched, 1);
     }
+    drop(other_custom_sub);
     for i in 0..2_000_u64 {
         bus.publish_stream_with(|| Signal::Stream {
             actor: Actor::Foreground,
@@ -228,10 +232,8 @@ fn signal_bus_three_channels_isolate_facts_custom_and_stream_bursts() {
     for expected in 1..=3_u64 {
         assert!(matches!(
             fact_sub.try_recv(),
-            Some(SignalRecv::Signal(Signal::TurnFinished {
-                turn_id,
-                ..
-            })) if turn_id == expected
+            Some(SignalRecv::Signal(sig))
+                if matches!(*sig, Signal::TurnFinished { turn_id, .. } if turn_id == expected)
         ));
     }
     assert!(fact_sub.try_recv().is_none());

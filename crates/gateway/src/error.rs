@@ -67,6 +67,19 @@ pub enum GatewayError {
     #[error("wire codec error: {0}")]
     Codec(String),
 
+    /// Structured Control Plane RPC failure returned by the kernel or a remote extension (`ok == false`).
+    #[error("{op} failed ({code}): {message}")]
+    Control {
+        /// Invoked Control Plane operation (`"<namespace>.<action>"`).
+        op: String,
+        /// Stable `snake_case` error code reported by the kernel or extension.
+        code: String,
+        /// Human-readable diagnostic detail.
+        message: String,
+        /// Whether retrying the operation may succeed.
+        retryable: bool,
+    },
+
     /// Upstream HTTP endpoint returned an unexpected status code or transport error.
     #[error("http error ({status}): {message}")]
     Http {
@@ -109,7 +122,7 @@ pub enum GatewayError {
 impl GatewayError {
     /// Stable `snake_case` error code suitable for telemetry and client branching.
     #[inline]
-    pub const fn code(&self) -> &'static str {
+    pub fn code(&self) -> &str {
         match self {
             Self::Unauthorized(_) => "unauthorized",
             Self::Forbidden(_) => "forbidden",
@@ -121,6 +134,7 @@ impl GatewayError {
             Self::RateLimited { .. } => "rate_limited",
             Self::InsecureEndpoint(_) => "insecure_endpoint",
             Self::Codec(_) => "codec_error",
+            Self::Control { code, .. } => code.as_str(),
             Self::Http { .. } => "http_error",
             Self::WebSocket(_) => "websocket_error",
             Self::Timeout(_) => "timeout",
@@ -136,6 +150,7 @@ impl GatewayError {
     pub const fn is_retryable(&self) -> bool {
         match self {
             Self::WebSocket(_) | Self::Timeout(_) | Self::Io(_) | Self::RateLimited { .. } => true,
+            Self::Control { retryable, .. } => *retryable,
             Self::Http { status, .. } => *status == 0 || *status == 429 || *status >= 500,
             Self::Unauthorized(_)
             | Self::Forbidden(_)

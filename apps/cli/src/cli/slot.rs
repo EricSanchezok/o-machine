@@ -20,7 +20,7 @@ use crate::target::{ConnectionTarget, TargetOptions};
 /// Subcommands under `om slot`.
 #[derive(Debug, Subcommand)]
 pub enum SlotCommand {
-    /// List active `Zone 0C` static prompt slots.
+    /// List active `Zone 0C / Zone B0D` static prompt slots.
     List,
     /// Create or update a static prompt slot from inline text or `--file`.
     Set(SlotSetArgs),
@@ -60,9 +60,9 @@ pub struct SlotSetArgs {
     /// Read UTF-8 slot content from a local file (conflicts with positional content).
     #[arg(long, conflicts_with = "content")]
     pub file: Option<PathBuf>,
-    /// Target agent exposure tier (`foreground`, `bot`, or `both`; defaults to `both`).
-    #[arg(long, value_enum, default_value_t = SlotExposureArg::Both)]
-    pub exposure: SlotExposureArg,
+    /// Target agent exposure tier (`foreground`, `bot`, or `both`; omit to preserve existing exposure on update, defaulting to `both` for new slots).
+    #[arg(long, value_enum)]
+    pub exposure: Option<SlotExposureArg>,
 }
 
 /// CLI arguments for `om slot delete`.
@@ -99,22 +99,34 @@ pub async fn run_slot(target_opts: &TargetOptions, cmd: SlotCommand, json_out: b
                     "slot set requires either inline <content> or --file <path>".to_owned(),
                 ));
             };
-            let exposure = AgentExposure::from(args.exposure);
-            let slot = StaticSlot::new(&args.slot_id, content).with_exposure(exposure);
-            let count = target.client.slots().put_slot(&slot).await?;
+            let (count, exposure_opt) = if let Some(exp_arg) = args.exposure {
+                let exposure = AgentExposure::from(exp_arg);
+                let slot = StaticSlot::new(&args.slot_id, content).with_exposure(exposure);
+                (target.client.slots().put_slot(&slot).await?, Some(exposure))
+            } else {
+                (
+                    target.client.slots().put(&args.slot_id, &content).await?,
+                    None,
+                )
+            };
             if json_out {
-                print_json(&json!({
+                let mut out = json!({
                     "slot_id": args.slot_id,
-                    "exposure": exposure,
                     "slots_count": count
-                }))?;
+                });
+                if let Some(exposure) = exposure_opt {
+                    out["exposure"] = json!(exposure);
+                }
+                print_json(&out)?;
             } else {
                 let mode = detect_color_mode();
+                let exposure_label =
+                    exposure_opt.map_or_else(|| "preserved".to_owned(), |exp| exp.to_string());
                 println!(
                     "{}",
                     success_badge(
                         &format!(
-                            "Updated static slot '{}' ({exposure}, {count} active slot(s)).",
+                            "Updated static slot '{}' ({exposure_label}, {count} active slot(s)).",
                             args.slot_id
                         ),
                         mode

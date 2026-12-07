@@ -24,7 +24,7 @@ mod tokens;
 use proto::Value;
 use serde_json::json;
 
-use super::OMachineClient;
+use super::{ControlCallMeta, OMachineClient};
 use crate::error::{GatewayError, Result};
 
 pub use blobs::BlobsApi;
@@ -36,9 +36,8 @@ pub use oracle::OracleApi;
 pub use proto::capability::{AgentExposure, CapabilityGroupSummary};
 pub use proto::control::{
     BlobSweepReport, BotSpawnRequest, BotTalkReceipt, BotTalkRequest, CapabilitySnapshot,
-    ControlActionSpec, ControlNamespaceSummary, ControlServiceSpec, ControlServiceSummary,
-    EventPage, StateEntry, StateScanPage, StatusSnapshot, TimelineSubmitReceipt,
-    TimelineSubmitRequest,
+    ControlActionSpec, ControlServiceSpec, ControlServiceSummary, EventPage, StateEntry,
+    StateScanPage, StatusSnapshot, TimelineSubmitReceipt, TimelineSubmitRequest,
 };
 pub use proto::identity::{IdentitySignRequest, IdentitySignature};
 pub use proto::oracle::{
@@ -88,9 +87,25 @@ impl OMachineClient {
         payload: Value,
         parent_call_id: Option<String>,
     ) -> Result<Value> {
-        let resp = self
-            .control_with_parent(op, payload, parent_call_id)
-            .await?;
+        self.control_ok_with_meta(
+            op,
+            payload,
+            ControlCallMeta {
+                parent_call_id,
+                parent_signal_id: None,
+            },
+        )
+        .await
+    }
+
+    /// Invokes a Control Plane RPC with explicit causal metadata and unwraps the JSON payload.
+    pub async fn control_ok_with_meta(
+        &self,
+        op: &str,
+        payload: Value,
+        meta: ControlCallMeta,
+    ) -> Result<Value> {
+        let resp = self.control_with_meta(op, payload, meta).await?;
         unwrap_control_response(op, resp)
     }
 
@@ -218,20 +233,36 @@ pub(super) fn control_failure_error(op: &str, payload: &Value) -> GatewayError {
         .get("error")
         .and_then(Value::as_str)
         .unwrap_or("control operation failed");
+    let retryable = payload
+        .get("retryable")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     match payload.get("code").and_then(Value::as_str) {
         Some("unauthorized") => GatewayError::Unauthorized(msg.to_owned()),
-        Some("invalid_argument") => GatewayError::InvalidArgument(msg.to_owned()),
-        Some("not_found" | "capability_not_found" | "bot_not_found" | "blob_not_found") => {
-            GatewayError::NotFound(msg.to_owned())
-        }
+        Some("invalid_argument" | "invalid_id") => GatewayError::InvalidArgument(msg.to_owned()),
+        Some(
+            "not_found"
+            | "capability_not_found"
+            | "bot_not_found"
+            | "blob_not_found"
+            | "model_not_found",
+        ) => GatewayError::NotFound(msg.to_owned()),
         Some("control_timeout" | "capability_timeout") => GatewayError::Timeout(msg.to_owned()),
         Some("signal_rate_limited") => GatewayError::RateLimited {
-            retry_after_secs: None,
+            retry_after_secs: payload.get("retry_after_secs").and_then(Value::as_u64),
             message: msg.to_owned(),
         },
-        _ => GatewayError::Http {
-            status: 400,
-            message: format!("{op}: {msg}"),
+        Some(code) => GatewayError::Control {
+            op: op.to_owned(),
+            code: code.to_owned(),
+            message: msg.to_owned(),
+            retryable,
+        },
+        None => GatewayError::Control {
+            op: op.to_owned(),
+            code: "control_error".to_owned(),
+            message: msg.to_owned(),
+            retryable,
         },
     }
 }

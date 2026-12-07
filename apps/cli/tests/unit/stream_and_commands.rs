@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use host::theme::ColorMode;
 use o_machine_cli::cli::chat::commands::{SlashCommand, parse_slash_command, slash_help_text};
 use o_machine_cli::cli::chat::stream::{StreamOutput, StreamRenderer};
-use proto::event::{AssistantTurn, Event, EventKind, EventStream, Part};
-use proto::wire::{DataServerFrame, StreamFrame};
+use proto::event::{AssistantTurn, Event, EventKind, EventStream, Part, StreamFrame};
+use proto::wire::DataServerFrame;
 use proto::{BlobId, SourceId};
 use serde_json::json;
 

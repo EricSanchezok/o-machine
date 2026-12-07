@@ -96,10 +96,6 @@ pub(super) fn map_kernel_error(err: &KernelError) -> GatewayError {
         KernelError::InvalidId(id_err) => GatewayError::InvalidArgument(id_err.to_string()),
         KernelError::BlobNotFound(id) => GatewayError::NotFound(format!("blob '{id}' not found")),
         KernelError::BotNotFound(id) => GatewayError::NotFound(format!("bot '{id}' not found")),
-        KernelError::SignalRateLimited { .. } => GatewayError::RateLimited {
-            retry_after_secs: None,
-            message: err.to_string(),
-        },
         other => GatewayError::Http {
             status: 500,
             message: other.to_string(),
@@ -171,6 +167,13 @@ pub(super) fn error_response(err: &GatewayError) -> Response {
             return resp;
         }
         GatewayError::Timeout(_) => StatusCode::REQUEST_TIMEOUT,
+        GatewayError::Control { retryable, .. } => {
+            if *retryable {
+                StatusCode::BAD_GATEWAY
+            } else {
+                StatusCode::BAD_REQUEST
+            }
+        }
         GatewayError::Http { status, .. } => {
             StatusCode::from_u16(*status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
         }

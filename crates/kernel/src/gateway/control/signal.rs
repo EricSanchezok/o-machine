@@ -2,179 +2,46 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Control Plane handlers and runtime guardrails for Channel 2 (`signal.emit` & `signal.list`):
-//! bounded causal hop tracking ([`SignalCausalTracker`]) and deterministic per-extension sliding
-//! rate limiting ([`SignalEmitLimiter`]).
+//! Control Plane handlers for Channel 2 (`signal.emit` & `signal.list`).
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
-
+use proto::Value;
 use proto::permissions::is_valid_signal_name;
 use proto::signal::{
-    CustomSignal, DEFAULT_MAX_SIGNAL_PAYLOAD_BYTES, Signal, SignalEmitReceipt, SignalEmitRequest,
+    CustomSignal, DEFAULT_MAX_SIGNAL_PAYLOAD_BYTES, SignalEmitReceipt, SignalEmitRequest,
 };
-use proto::{ExtensionId, Value};
 use serde_json::json;
 
+use super::signal_guard::json_serialized_len_bounded;
 use crate::error::{KernelError, Result};
 use crate::gateway::Gateway;
 use crate::gateway::auth::TokenPolicy;
 
-const MAX_TRACKED_SIGNALS: usize = 4_096;
-const MINUTE_WINDOW_MS: i64 = 60_000;
-
-#[derive(Clone)]
-struct TrackedSignal {
-    hop: u8,
-    correlation_id: String,
-}
-
-#[derive(Default)]
-struct CausalTrackerState {
-    order: VecDeque<String>,
-    entries: HashMap<String, TrackedSignal>,
-}
-
-/// Bounded in-memory causal chain tracker assigning monotonic `sig_<n>` IDs, propagating
-/// `correlation_id`, and enforcing hot-reloadable `signal_max_hops` across asynchronous reactions.
-#[derive(Default)]
-pub(crate) struct SignalCausalTracker {
-    seq: AtomicU64,
-    state: Mutex<CausalTrackerState>,
-}
-
-impl std::fmt::Debug for SignalCausalTracker {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let tracked = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entries
-            .len();
-        f.debug_struct("SignalCausalTracker")
-            .field("seq", &self.seq.load(Ordering::Relaxed))
-            .field("tracked_signals", &tracked)
-            .finish()
-    }
-}
-
-impl SignalCausalTracker {
-    /// Allocates a new `sig_<n>` ID, resolves optional `parent_signal_id` against `max_hops`,
-    /// records the new entry in the bounded ring, and returns `(id, hop, parent_id, correlation_id)`.
-    pub(crate) fn allocate_and_record(
-        &self,
-        parent_signal_id: Option<&str>,
-        max_hops: u8,
-    ) -> Result<(String, u8, Option<String>, String)> {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        let (hop, normalized_parent, parent_corr) = if let Some(raw_pid) = parent_signal_id {
-            let pid = raw_pid.trim();
-            if pid.is_empty() {
-                return Err(KernelError::InvalidArgument(
-                    "'parent_signal_id' must not be empty".to_owned(),
-                ));
-            }
-            let parent = guard.entries.get(pid).cloned().ok_or_else(|| {
-                KernelError::InvalidArgument(format!("unknown or expired parent_signal_id '{pid}'"))
-            })?;
-            let next_hop = parent.hop.saturating_add(1);
-            if next_hop > max_hops {
-                return Err(KernelError::SignalHopLimitExceeded { max_hops });
-            }
-            (next_hop, Some(pid.to_owned()), Some(parent.correlation_id))
-        } else {
-            (0, None, None)
-        };
-
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed).saturating_add(1);
-        let id = format!("sig_{seq}");
-        let correlation_id = parent_corr.unwrap_or_else(|| id.clone());
-
-        if guard.entries.len() >= MAX_TRACKED_SIGNALS
-            && let Some(oldest) = guard.order.pop_front()
-        {
-            guard.entries.remove(&oldest);
-        }
-        guard.order.push_back(id.clone());
-        guard.entries.insert(
-            id.clone(),
-            TrackedSignal {
-                hop,
-                correlation_id: correlation_id.clone(),
-            },
-        );
-        Ok((id, hop, normalized_parent, correlation_id))
-    }
-}
-
-/// Deterministic `Clock`-backed per-extension sliding 60-second rate limiter for `"signal.emit"`.
-#[derive(Default)]
-pub(crate) struct SignalEmitLimiter {
-    windows: Mutex<HashMap<ExtensionId, VecDeque<i64>>>,
-}
-
-impl std::fmt::Debug for SignalEmitLimiter {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let count = self
-            .windows
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len();
-        f.debug_struct("SignalEmitLimiter")
-            .field("tracked_extensions", &count)
-            .finish()
-    }
-}
-
-impl SignalEmitLimiter {
-    /// Checks and records one emit attempt for `ext_id` against `max_per_minute` (`0` disables).
-    pub(crate) fn check_and_record(
-        &self,
-        ext_id: &ExtensionId,
-        max_per_minute: u32,
-        now_ms: i64,
-    ) -> Result<()> {
-        if max_per_minute == 0 {
-            return Ok(());
-        }
-        let cutoff = now_ms.saturating_sub(MINUTE_WINDOW_MS);
-        let mut guard = self
-            .windows
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let window = guard.entry(ext_id.clone()).or_default();
-        while window.front().is_some_and(|&ts| ts <= cutoff) {
-            window.pop_front();
-        }
-        if window.len() >= max_per_minute as usize {
-            return Err(KernelError::SignalRateLimited { max_per_minute });
-        }
-        window.push_back(now_ms);
-        Ok(())
-    }
-}
+/// Multiplier applied to `signal_max_emits_per_minute` for non-extension operator/script tokens,
+/// preventing accidental runaway scripts from evicting the causal tracker ring.
+const OPERATOR_SIGNAL_LIMIT_MULTIPLIER: u32 = 10;
 
 pub(super) fn dispatch(
     gw: &Gateway,
     policy: &TokenPolicy,
     op: &str,
     payload: Value,
+    inherited_parent_signal_id: Option<&str>,
 ) -> Result<Value> {
     match op {
         "signal.list" => Ok(json!({ "signals": gw.list_signal_specs() })),
-        "signal.emit" => handle_emit(gw, policy, payload),
+        "signal.emit" => handle_emit(gw, policy, payload, inherited_parent_signal_id),
         _ => Err(KernelError::InvalidArgument(format!(
             "unknown signal control operation '{op}'"
         ))),
     }
 }
 
-fn handle_emit(gw: &Gateway, policy: &TokenPolicy, payload: Value) -> Result<Value> {
+fn handle_emit(
+    gw: &Gateway,
+    policy: &TokenPolicy,
+    payload: Value,
+    inherited_parent_signal_id: Option<&str>,
+) -> Result<Value> {
     let req: SignalEmitRequest = serde_json::from_value(payload).map_err(|err| {
         KernelError::InvalidArgument(format!("invalid signal.emit payload: {err}"))
     })?;
@@ -195,30 +62,47 @@ fn handle_emit(gw: &Gateway, policy: &TokenPolicy, payload: Value) -> Result<Val
         )));
     }
 
-    let payload_bytes = serde_json::to_vec(&req.payload)
-        .map_err(|err| {
-            KernelError::InvalidArgument(format!("cannot serialize signal payload: {err}"))
-        })?
-        .len();
-    if payload_bytes > DEFAULT_MAX_SIGNAL_PAYLOAD_BYTES {
+    if json_serialized_len_bounded(&req.payload, DEFAULT_MAX_SIGNAL_PAYLOAD_BYTES).is_err() {
         return Err(KernelError::InvalidArgument(format!(
-            "signal payload ({payload_bytes} bytes) exceeds max {DEFAULT_MAX_SIGNAL_PAYLOAD_BYTES} bytes; store large binaries in BlobStore"
+            "signal payload exceeds max {DEFAULT_MAX_SIGNAL_PAYLOAD_BYTES} bytes; store large binaries in BlobStore"
         )));
     }
 
+    let effective_parent = resolve_effective_parent_signal_id(
+        req.parent_signal_id.as_deref(),
+        inherited_parent_signal_id,
+    )?;
+
     let cfg = gw.live_config.snapshot();
     let now_ms = gw.clock.now_ms();
-    if let Some(perms) = &policy.extension {
-        gw.signal_emit_limiter.check_and_record(
-            &perms.extension_id,
-            cfg.signal_max_emits_per_minute,
-            now_ms,
-        )?;
+    let max_per_minute = if policy.extension.is_some() {
+        cfg.signal_max_emits_per_minute
+    } else {
+        cfg.signal_max_emits_per_minute
+            .saturating_mul(OPERATOR_SIGNAL_LIMIT_MULTIPLIER)
+    };
+    if let Err(err) =
+        gw.signal_emit_limiter
+            .check_and_record(&policy.source_id, max_per_minute, now_ms)
+    {
+        if matches!(err, KernelError::SignalRateLimited { .. }) {
+            gw.metrics.inc_signal_rate_limited();
+        }
+        return Err(err);
     }
 
-    let (id, hop, parent_signal_id, correlation_id) = gw
+    let (id, hop, parent_signal_id, correlation_id) = match gw
         .signal_causal
-        .allocate_and_record(req.parent_signal_id.as_deref(), cfg.signal_max_hops)?;
+        .allocate_and_record(effective_parent, cfg.signal_max_hops)
+    {
+        Ok(tuple) => tuple,
+        Err(err) => {
+            if matches!(err, KernelError::SignalHopLimitExceeded { .. }) {
+                gw.metrics.inc_signal_hop_rejected();
+            }
+            return Err(err);
+        }
+    };
 
     let source = policy.to_actor();
     tracing::debug!(
@@ -230,18 +114,17 @@ fn handle_emit(gw: &Gateway, policy: &TokenPolicy, payload: Value) -> Result<Val
         "emitting custom signal"
     );
 
-    let delivered_subscribers = gw
-        .signals
-        .publish_custom(Signal::Custom(Box::new(CustomSignal {
-            id: id.clone(),
-            name: req.name.clone(),
-            source,
-            ts_ms: now_ms,
-            payload: req.payload,
-            hop,
-            parent_signal_id,
-            correlation_id: Some(correlation_id.clone()),
-        })));
+    let delivered_subscribers = gw.signals.publish_custom(CustomSignal {
+        id: id.clone(),
+        name: req.name.clone(),
+        source,
+        ts_ms: now_ms,
+        payload: req.payload,
+        hop,
+        parent_signal_id,
+        correlation_id: Some(correlation_id.clone()),
+    });
+    gw.metrics.inc_custom_signals_emitted();
 
     let receipt = SignalEmitReceipt {
         id,
@@ -253,4 +136,30 @@ fn handle_emit(gw: &Gateway, policy: &TokenPolicy, payload: Value) -> Result<Val
     };
     serde_json::to_value(receipt)
         .map_err(|err| KernelError::InvalidArgument(format!("encode signal.emit receipt: {err}")))
+}
+
+fn resolve_effective_parent_signal_id<'a>(
+    payload_parent: Option<&'a str>,
+    inherited_parent: Option<&'a str>,
+) -> Result<Option<&'a str>> {
+    match (payload_parent, inherited_parent) {
+        (Some(explicit), Some(inherited)) => {
+            let e = explicit.trim();
+            let i = inherited.trim();
+            if e.is_empty() {
+                return Err(KernelError::InvalidArgument(
+                    "'parent_signal_id' must not be empty".to_owned(),
+                ));
+            }
+            if e != i {
+                return Err(KernelError::InvalidArgument(format!(
+                    "conflicting parent_signal_id '{e}' does not match inherited causal signal '{i}'"
+                )));
+            }
+            Ok(Some(e))
+        }
+        (Some(explicit), None) => Ok(Some(explicit)),
+        (None, Some(inherited)) => Ok(Some(inherited)),
+        (None, None) => Ok(None),
+    }
 }

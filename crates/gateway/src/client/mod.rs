@@ -11,6 +11,7 @@ mod api;
 mod data;
 mod endpoints;
 mod extension;
+mod resilient;
 mod signal;
 mod ws;
 
@@ -43,22 +44,22 @@ pub use api::{
     AgentExposure, BlobSweepReport, BlobsApi, BotPatch, BotPolicy, BotPolicyLayer, BotPolicyPatch,
     BotSpawnRequest, BotTalkReceipt, BotTalkRequest, BotsApi, CapabilityGroupSummary,
     CapabilitySelector, CapabilitySnapshot, CatalogModelSummary, CatalogProviderSummary,
-    CatalogRefreshResult, ConfigApi, ControlActionSpec, ControlNamespaceSummary,
-    ControlServiceSpec, ControlServiceSummary, CreatePairingRequest, CreateTokenRequest,
-    CreatedPairingTicket, CreatedToken, DraftProviderProbe, EventPage, ExtensionsApi, HookSelector,
-    IGNORED_SKILL_ENTRIES, IdentityApi, IdentitySignRequest, IdentitySignature, InferenceApi,
-    InferenceGenerateRequest, InferenceGenerateResult, LocalSkillFile, MOUNT_POLICY_LAYER,
-    ModelOverride, ModelPricing, ORACLE_CONTROL_NAMESPACE, OracleApi, OracleProbeRequest,
-    PairOptions, PairedClient, PairingApi, PolicyRule, ProbeReport, ProviderDeleteResult,
-    ProviderDetail, ProviderOrigin, ProviderPutRequest, ProviderPutResult, ProviderResetResult,
-    ProviderSummary, RemoteSkillSpec, ResolvedSkillMetadata, RotateTokenRequest, RotatedToken,
-    RouteDeleteResult, RoutePutRequest, RoutePutResult, RouteResetResult, RouteSummary,
-    RouteTarget, RuntimeApi, RuntimeChangeKind, SecretsApi, SignalEmitReceipt, SignalEmitRequest,
-    SignalSpec, SignalSummary, SignalsApi, SkillFile, SkillFrontmatter, SkillListResponse,
-    SkillPutFile, SkillPutRequest, SkillPutTreeOutcome, SkillRecord, SkillSelector, SkillSummary,
-    SkillsApi, SlotSelector, SlotsApi, StateApi, StateEntry, StateScanPage, StatusSnapshot,
-    TelemetryApi, TimelineApi, TimelineSubmitReceipt, TimelineSubmitRequest, TokensApi,
-    WireProtocol, infer_skill_name_from_path, parse_skill_frontmatter, resolve_skill_metadata,
+    CatalogRefreshResult, ConfigApi, ControlActionSpec, ControlServiceSpec, ControlServiceSummary,
+    CreatePairingRequest, CreateTokenRequest, CreatedPairingTicket, CreatedToken,
+    DraftProviderProbe, EventPage, ExtensionsApi, HookSelector, IGNORED_SKILL_ENTRIES, IdentityApi,
+    IdentitySignRequest, IdentitySignature, InferenceApi, InferenceGenerateRequest,
+    InferenceGenerateResult, LocalSkillFile, MOUNT_POLICY_LAYER, ModelOverride, ModelPricing,
+    ORACLE_CONTROL_NAMESPACE, OracleApi, OracleProbeRequest, PairOptions, PairedClient, PairingApi,
+    PolicyRule, ProbeReport, ProviderDeleteResult, ProviderDetail, ProviderOrigin,
+    ProviderPutRequest, ProviderPutResult, ProviderResetResult, ProviderSummary, RemoteSkillSpec,
+    ResolvedSkillMetadata, RotateTokenRequest, RotatedToken, RouteDeleteResult, RoutePutRequest,
+    RoutePutResult, RouteResetResult, RouteSummary, RouteTarget, RuntimeApi, RuntimeChangeKind,
+    SecretsApi, SignalEmitReceipt, SignalEmitRequest, SignalSpec, SignalSummary, SignalsApi,
+    SkillFile, SkillFrontmatter, SkillListResponse, SkillPutFile, SkillPutRequest,
+    SkillPutTreeOutcome, SkillRecord, SkillSelector, SkillSummary, SkillsApi, SlotSelector,
+    SlotsApi, StateApi, StateEntry, StateScanPage, StatusSnapshot, TelemetryApi, TimelineApi,
+    TimelineSubmitReceipt, TimelineSubmitRequest, TokensApi, WireProtocol,
+    infer_skill_name_from_path, parse_skill_frontmatter, resolve_skill_metadata,
 };
 pub use data::{DataConnection, DataEvent, ResilientDataConnection};
 pub use extension::{
@@ -156,7 +157,8 @@ pub struct ClientConfig {
     pub on_identity_updated: Option<IdentityUpdateHook>,
     /// TCP/TLS connect timeout (`15s` default).
     pub connect_timeout: Duration,
-    /// HTTP RPC / blob request timeout (`60s` default).
+    /// HTTP RPC / blob request timeout (`75s` default, comfortably above the kernel's `60s`
+    /// remote control deadline so structured timeout errors arrive cleanly).
     pub request_timeout: Duration,
     /// Client-side WebSocket Ping interval (`20s` default).
     pub ping_interval: Duration,
@@ -190,7 +192,7 @@ impl ClientConfig {
             known_profile_version: 0,
             on_identity_updated: None,
             connect_timeout: Duration::from_secs(15),
-            request_timeout: Duration::from_secs(60),
+            request_timeout: Duration::from_secs(75),
             ping_interval: Duration::from_secs(20),
             pong_timeout: Duration::from_secs(45),
             write_timeout: Duration::from_secs(15),
@@ -227,6 +229,15 @@ pub struct HealthStatus {
     /// Optional immutable [`MachineId`] advertised by the server when identity is initialized.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_id: Option<MachineId>,
+}
+
+/// Optional causal metadata propagated across Control Plane RPC hops (`POST /v1/control`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ControlCallMeta {
+    /// Active parent Control RPC `call_id` for cross-extension hop, deadline, and cancel cascades.
+    pub parent_call_id: Option<String>,
+    /// Active causal `Signal::Custom` identifier for cross-channel `Signal -> Control -> Signal` hop tracking.
+    pub parent_signal_id: Option<String>,
 }
 
 /// Receipt returned by `POST /v1/blobs`.
@@ -430,7 +441,8 @@ impl OMachineClient {
 
     /// Invokes a Control Plane structured RPC (`POST /v1/control`) with automatic endpoint failover.
     pub async fn control(&self, op: impl Into<String>, payload: Value) -> Result<ControlResponse> {
-        self.control_inner(op, payload, None, true).await
+        self.control_inner(op, payload, ControlCallMeta::default(), true)
+            .await
     }
 
     /// Invokes a Control Plane structured RPC while propagating an active `parent_call_id` for
@@ -441,20 +453,40 @@ impl OMachineClient {
         payload: Value,
         parent_call_id: Option<String>,
     ) -> Result<ControlResponse> {
-        self.control_inner(op, payload, parent_call_id, true).await
+        self.control_with_meta(
+            op,
+            payload,
+            ControlCallMeta {
+                parent_call_id,
+                parent_signal_id: None,
+            },
+        )
+        .await
+    }
+
+    /// Invokes a Control Plane structured RPC with explicit causal metadata (`parent_call_id` and
+    /// `parent_signal_id`) for multi-hop cancel/deadline cascades and cross-channel signal hop tracking.
+    pub async fn control_with_meta(
+        &self,
+        op: impl Into<String>,
+        payload: Value,
+        meta: ControlCallMeta,
+    ) -> Result<ControlResponse> {
+        self.control_inner(op, payload, meta, true).await
     }
 
     pub(super) async fn control_inner(
         &self,
         op: impl Into<String>,
         payload: Value,
-        parent_call_id: Option<String>,
+        meta: ControlCallMeta,
         auto_sync_identity: bool,
     ) -> Result<ControlResponse> {
         let body = serde_json::to_vec(&ControlRequest {
             op: op.into(),
             payload,
-            parent_call_id,
+            parent_call_id: meta.parent_call_id,
+            parent_signal_id: meta.parent_signal_id,
         })
         .map_err(|err| GatewayError::Codec(format!("serialize ControlRequest failed: {err}")))?;
         let token = self.config.token.clone();

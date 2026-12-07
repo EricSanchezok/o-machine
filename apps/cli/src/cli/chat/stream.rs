@@ -10,8 +10,8 @@ use std::collections::HashSet;
 use std::io::Write;
 
 use host::theme::{ColorMode, accent, error_badge, muted};
-use proto::event::{Event, EventKind};
-use proto::wire::{DataServerFrame, StreamFrame};
+use proto::event::{Event, EventKind, StreamFrame};
+use proto::wire::DataServerFrame;
 
 use crate::cli::ui::{format_parts_text, truncate_single_line};
 

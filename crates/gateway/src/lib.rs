@@ -46,7 +46,7 @@ pub use client::{
     BotPolicyLayer, BotPolicyPatch, BotSpawnRequest, BotTalkReceipt, BotTalkRequest, BotsApi,
     CapabilityGroupSummary, CapabilitySelector, CapabilitySnapshot, CatalogModelSummary,
     CatalogProviderSummary, CatalogRefreshResult, ClientConfig, ConfigApi, ControlActionSpec,
-    ControlNamespaceSummary, ControlServiceSpec, ControlServiceSummary, CreatePairingRequest,
+    ControlCallMeta, ControlServiceSpec, ControlServiceSummary, CreatePairingRequest,
     CreateTokenRequest, CreatedPairingTicket, CreatedToken, DataConnection, DataEvent,
     DraftProviderProbe, EventPage, ExtensionConnection, ExtensionEvent, ExtensionSender,
     ExtensionsApi, HealthStatus, HookSelector, IGNORED_SKILL_ENTRIES, IdentityApi,

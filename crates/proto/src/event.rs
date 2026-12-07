@@ -214,3 +214,38 @@ pub struct Event {
     /// Creation timestamp in Unix epoch milliseconds.
     pub created_at: i64,
 }
+
+/// Transient incremental mind-telemetry frame emitted during live Foreground or Bot turns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum StreamFrame {
+    /// Incremental monologue text slice.
+    Text { text: String },
+    /// Incremental reasoning slice.
+    Reasoning { text: String },
+    /// Live notification that the agent initiated a capability call.
+    CapabilityCall {
+        call_id: String,
+        name: String,
+        args: Value,
+    },
+    /// Live notification carrying the completed output of a capability call.
+    CapabilityResult {
+        call_id: String,
+        name: String,
+        parts: Vec<Part>,
+        #[serde(default)]
+        is_error: bool,
+    },
+    /// Turn-scoped failure notification emitted prior to `StreamFrame::End { event_id: None }`.
+    Error {
+        code: String,
+        message: String,
+        retryable: bool,
+    },
+    /// Stream termination marker (`Some(id)` anchors a persisted `Event`; `None` closes uncommitted).
+    End {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        event_id: Option<u64>,
+    },
+}

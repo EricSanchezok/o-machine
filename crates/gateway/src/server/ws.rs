@@ -15,7 +15,14 @@ use futures_util::{SinkExt, StreamExt};
 use kernel::CancelToken;
 use tokio::sync::mpsc;
 
-use crate::codec::WirePayload;
+use crate::codec::{CodecKind, WirePayload};
+use crate::error::GatewayError;
+
+#[derive(serde::Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum BorrowedSignalFrame<'a> {
+    Signal { signal: &'a proto::signal::Signal },
+}
 
 /// Control command sent from application handlers to the WebSocket writer task.
 pub(super) enum OutboundWs {
@@ -48,14 +55,95 @@ pub(super) fn payload_to_ws_message(payload: WirePayload) -> Message {
     }
 }
 
+/// Cleanly closes a raw `axum` WebSocket with `code` and `reason` prior to entering the
+/// full-duplex loop, bounded by `write_timeout` and `shutdown`.
+pub(super) async fn close_ws_with_reason(
+    shutdown: &CancelToken,
+    write_timeout: Duration,
+    socket: &mut WebSocket,
+    code: u16,
+    reason: &str,
+) {
+    let close_fut = async {
+        let _ = socket
+            .send(Message::Close(Some(CloseFrame {
+                code,
+                reason: reason.to_owned().into(),
+            })))
+            .await;
+        let _ = socket.close().await;
+    };
+    let _ = shutdown
+        .run_until_cancelled(tokio::time::timeout(write_timeout, close_fut))
+        .await;
+}
+
+/// Encodes `frame` and enqueues it onto `out_tx`, sending `Close(1009)` if encoding fails.
+pub(super) async fn encode_and_send_frame<T: serde::Serialize>(
+    frame: &T,
+    out_tx: &mpsc::Sender<OutboundWs>,
+    codec: CodecKind,
+    max_frame: usize,
+) -> bool {
+    match codec.encode_frame(frame, max_frame) {
+        Ok(payload) => out_tx.send(OutboundWs::Payload(payload)).await.is_ok(),
+        Err(err) => {
+            let code = match err {
+                GatewayError::FrameTooLarge { .. } => 1009,
+                _ => 1007,
+            };
+            let _ = out_tx.send(OutboundWs::Close(code, err.to_string())).await;
+            false
+        }
+    }
+}
+
+/// Encodes a borrowed [`proto::signal::Signal`] frame (`{"type":"signal","signal":...}`) with
+/// zero deep cloning. When the encoded signal exceeds `max_frame`, degrades gracefully into a
+/// lag marker (`make_lagged`) instead of killing the WebSocket connection with `Close(1009)`.
+pub(super) async fn encode_and_send_signal_frame<L, F>(
+    signal: &proto::signal::Signal,
+    make_lagged: F,
+    out_tx: &mpsc::Sender<OutboundWs>,
+    codec: CodecKind,
+    max_frame: usize,
+) -> bool
+where
+    L: serde::Serialize,
+    F: FnOnce() -> L,
+{
+    let wire = BorrowedSignalFrame::Signal { signal };
+    match codec.encode_frame(&wire, max_frame) {
+        Ok(payload) => out_tx.send(OutboundWs::Payload(payload)).await.is_ok(),
+        Err(GatewayError::FrameTooLarge { max_bytes }) => {
+            tracing::warn!(
+                channel = ?signal.channel(),
+                max_bytes,
+                "dropping oversized signal frame and emitting lag marker"
+            );
+            let lagged = make_lagged();
+            match codec.encode_frame(&lagged, max_frame) {
+                Ok(payload) => out_tx.send(OutboundWs::Payload(payload)).await.is_ok(),
+                Err(_) => true,
+            }
+        }
+        Err(err) => {
+            let _ = out_tx.send(OutboundWs::Close(1007, err.to_string())).await;
+            false
+        }
+    }
+}
+
 /// Runs a split full-duplex WebSocket loop with periodic Ping/Pong dead-peer eviction,
-/// per-frame `write_timeout`, and coordinated `shutdown` graceful closing.
+/// per-frame `write_timeout`, optional strict-priority `low_outbound_rx` lane (polled only when
+/// `outbound_rx` has no ready items), and coordinated `shutdown` graceful closing.
 ///
 /// Calls `on_inbound` for each decoded text/binary [`WirePayload`]. Returning `false` from
 /// `on_inbound` terminates the session cleanly.
 pub(super) async fn run_full_duplex_ws<F, Fut>(
     socket: WebSocket,
-    mut outbound_rx: mpsc::Receiver<OutboundWs>,
+    outbound_rx: mpsc::Receiver<OutboundWs>,
+    low_outbound_rx: Option<mpsc::Receiver<OutboundWs>>,
     cfg: WsLoopConfig,
     shutdown: CancelToken,
     mut on_inbound: F,
@@ -63,79 +151,23 @@ pub(super) async fn run_full_duplex_ws<F, Fut>(
     F: FnMut(WirePayload) -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
-    let (mut ws_tx, mut ws_rx) = socket.split();
+    let (ws_tx, mut ws_rx) = socket.split();
     let origin = Instant::now();
     let last_activity_ms = Arc::new(AtomicU64::new(0));
     let conn_cancel = shutdown.child();
 
-    let writer_cancel = conn_cancel.clone();
-    let writer_activity = Arc::clone(&last_activity_ms);
-    let writer_shutdown = shutdown.clone();
-    let writer_task = tokio::spawn(async move {
-        let mut ping_tick = tokio::time::interval(cfg.ping_interval);
-        ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let _ = ping_tick.tick().await;
-        let pong_limit_ms = u64::try_from(cfg.pong_timeout.as_millis()).unwrap_or(u64::MAX);
-
-        loop {
-            tokio::select! {
-                biased;
-                () = writer_shutdown.cancelled() => {
-                    send_close_frame(&mut ws_tx, 1001, "server shutting down", cfg.write_timeout).await;
-                    let _ = tokio::time::timeout(cfg.write_timeout, ws_tx.close()).await;
-                    break;
-                }
-                () = writer_cancel.cancelled() => {
-                    drain_pending_outbound(&mut ws_tx, &mut outbound_rx, cfg.write_timeout).await;
-                    let _ = tokio::time::timeout(cfg.write_timeout, ws_tx.close()).await;
-                    break;
-                }
-                maybe_out = outbound_rx.recv() => {
-                    match maybe_out {
-                        Some(OutboundWs::Payload(payload)) => {
-                            let msg = payload_to_ws_message(payload);
-                            if send_with_timeout(&mut ws_tx, msg, cfg.write_timeout).await.is_err() {
-                                tracing::warn!("websocket outbound write timed out or failed; closing session");
-                                writer_cancel.cancel();
-                                break;
-                            }
-                        }
-                        Some(OutboundWs::Close(code, reason)) => {
-                            send_close_frame(&mut ws_tx, code, reason, cfg.write_timeout).await;
-                            let _ = tokio::time::timeout(cfg.write_timeout, ws_tx.close()).await;
-                            writer_cancel.cancel();
-                            break;
-                        }
-                        None => {
-                            let _ = tokio::time::timeout(cfg.write_timeout, ws_tx.close()).await;
-                            break;
-                        }
-                    }
-                }
-                _ = ping_tick.tick() => {
-                    let now_ms = elapsed_ms(origin);
-                    let last = writer_activity.load(Ordering::Acquire);
-                    if now_ms.saturating_sub(last) > pong_limit_ms {
-                        tracing::warn!(
-                            idle_ms = now_ms.saturating_sub(last),
-                            "websocket peer missed heartbeat pong deadline; evicting"
-                        );
-                        send_close_frame(&mut ws_tx, 1001, "heartbeat pong timeout", cfg.write_timeout).await;
-                        writer_cancel.cancel();
-                        break;
-                    }
-                    let ping_bytes = Bytes::copy_from_slice(&now_ms.to_be_bytes());
-                    if send_with_timeout(&mut ws_tx, Message::Ping(ping_bytes), cfg.write_timeout)
-                        .await
-                        .is_err()
-                    {
-                        writer_cancel.cancel();
-                        break;
-                    }
-                }
-            }
-        }
-    });
+    let writer_task = tokio::spawn(run_ws_writer(
+        ws_tx,
+        outbound_rx,
+        low_outbound_rx,
+        WsWriterCtx {
+            cfg,
+            origin,
+            last_activity_ms: Arc::clone(&last_activity_ms),
+            cancel: conn_cancel.clone(),
+            shutdown,
+        },
+    ));
 
     while let Some(next_res) = conn_cancel.run_until_cancelled(ws_rx.next()).await {
         let Some(Ok(msg)) = next_res else {
@@ -154,6 +186,120 @@ pub(super) async fn run_full_duplex_ws<F, Fut>(
 
     conn_cancel.cancel();
     let _ = writer_task.await;
+}
+
+struct WsWriterCtx {
+    cfg: WsLoopConfig,
+    origin: Instant,
+    last_activity_ms: Arc<AtomicU64>,
+    cancel: CancelToken,
+    shutdown: CancelToken,
+}
+
+async fn run_ws_writer<S>(
+    mut ws_tx: S,
+    mut outbound_rx: mpsc::Receiver<OutboundWs>,
+    mut low_outbound_rx: Option<mpsc::Receiver<OutboundWs>>,
+    ctx: WsWriterCtx,
+) where
+    S: SinkExt<Message> + Unpin,
+{
+    let mut ping_tick = tokio::time::interval(ctx.cfg.ping_interval);
+    ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let _ = ping_tick.tick().await;
+    let pong_limit_ms = u64::try_from(ctx.cfg.pong_timeout.as_millis()).unwrap_or(u64::MAX);
+
+    loop {
+        tokio::select! {
+            biased;
+            () = ctx.shutdown.cancelled() => {
+                send_close_frame(&mut ws_tx, 1001, "server shutting down", ctx.cfg.write_timeout).await;
+                let _ = tokio::time::timeout(ctx.cfg.write_timeout, ws_tx.close()).await;
+                break;
+            }
+            () = ctx.cancel.cancelled() => {
+                drain_pending_outbound(&mut ws_tx, &mut outbound_rx, ctx.cfg.write_timeout).await;
+                let _ = tokio::time::timeout(ctx.cfg.write_timeout, ws_tx.close()).await;
+                break;
+            }
+            maybe_out = outbound_rx.recv() => {
+                if !handle_outbound_cmd(&mut ws_tx, maybe_out, ctx.cfg.write_timeout, &ctx.cancel, true).await {
+                    break;
+                }
+            }
+            maybe_low = recv_optional_outbound(&mut low_outbound_rx), if low_outbound_rx.is_some() => {
+                if maybe_low.is_none() {
+                    low_outbound_rx = None;
+                } else if !handle_outbound_cmd(&mut ws_tx, maybe_low, ctx.cfg.write_timeout, &ctx.cancel, false).await {
+                    break;
+                }
+            }
+            _ = ping_tick.tick() => {
+                let now_ms = elapsed_ms(ctx.origin);
+                let last = ctx.last_activity_ms.load(Ordering::Acquire);
+                if now_ms.saturating_sub(last) > pong_limit_ms {
+                    tracing::warn!(
+                        idle_ms = now_ms.saturating_sub(last),
+                        "websocket peer missed heartbeat pong deadline; evicting"
+                    );
+                    send_close_frame(&mut ws_tx, 1001, "heartbeat pong timeout", ctx.cfg.write_timeout).await;
+                    ctx.cancel.cancel();
+                    break;
+                }
+                let ping_bytes = Bytes::copy_from_slice(&now_ms.to_be_bytes());
+                if send_with_timeout(&mut ws_tx, Message::Ping(ping_bytes), ctx.cfg.write_timeout)
+                    .await
+                    .is_err()
+                {
+                    ctx.cancel.cancel();
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn recv_optional_outbound(rx: &mut Option<mpsc::Receiver<OutboundWs>>) -> Option<OutboundWs> {
+    match rx.as_mut() {
+        Some(ch) => ch.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn handle_outbound_cmd<S>(
+    ws_tx: &mut S,
+    maybe_cmd: Option<OutboundWs>,
+    write_timeout: Duration,
+    cancel: &CancelToken,
+    close_on_none: bool,
+) -> bool
+where
+    S: SinkExt<Message> + Unpin,
+{
+    match maybe_cmd {
+        Some(OutboundWs::Payload(payload)) => {
+            let msg = payload_to_ws_message(payload);
+            if send_with_timeout(ws_tx, msg, write_timeout).await.is_err() {
+                tracing::warn!("websocket outbound write timed out or failed; closing session");
+                cancel.cancel();
+                return false;
+            }
+            true
+        }
+        Some(OutboundWs::Close(code, reason)) => {
+            send_close_frame(ws_tx, code, reason, write_timeout).await;
+            let _ = tokio::time::timeout(write_timeout, ws_tx.close()).await;
+            cancel.cancel();
+            false
+        }
+        None => {
+            if close_on_none {
+                let _ = tokio::time::timeout(write_timeout, ws_tx.close()).await;
+                return false;
+            }
+            true
+        }
+    }
 }
 
 async fn drain_pending_outbound<S>(

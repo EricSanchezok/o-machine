@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 
 use proto::capability::namespace_remote_group;
-use proto::event::{Event, EventKind, EventStream, Part, Priority, Source};
+use proto::event::{Event, EventKind, EventStream, Part, Priority, Source, StreamFrame};
 use proto::extension::{
     EXTENSION_MANIFEST_SCHEMA_VERSION, ExtensionManifest, ExtensionMetaSection,
     ExtensionPermissionsSection, ExtensionRuntimeSection, ExtensionRuntimeTarget,
@@ -21,12 +21,15 @@ use proto::hook::{
     is_valid_hook_id,
 };
 use proto::permissions::{
-    is_valid_extension_id, is_valid_signal_name, is_valid_signal_namespace,
-    is_valid_signal_pattern, signal_pattern_matches,
+    is_valid_control_call_pattern, is_valid_control_namespace, is_valid_extension_id,
+    is_valid_signal_name, is_valid_signal_namespace, is_valid_signal_pattern,
+    signal_pattern_matches,
 };
 use proto::runtime::{ExtensionInferenceGuardrails, RuntimeConfigPatch};
-use proto::signal::{CustomSignal, Signal, SignalChannel, SignalFilter, SignalTopic};
-use proto::wire::StreamFrame;
+use proto::signal::{
+    CustomSignal, MAX_SIGNAL_FILTER_BOT_IDS, MAX_SIGNAL_FILTER_PATTERNS, Signal, SignalChannel,
+    SignalEmitRequest, SignalFilter, SignalTopic,
+};
 use proto::{Actor, ExtensionId, ExtensionPermissions, Map, SourceId, SyscallScope, UpcallKind};
 use serde_json::json;
 
@@ -851,5 +854,101 @@ fn oracle_control_contracts_redact_secrets_and_signal_runtime_frames_round_trip(
     let srv = SignalServerFrame::Signal { signal: ev };
     let srv_back: SignalServerFrame = serde_json::from_str(&serde_json::to_string(&srv)?)?;
     assert_eq!(srv, srv_back);
+    Ok(())
+}
+
+#[test]
+fn hardening_reserved_control_namespace_filter_satisfiability_and_strict_serde() -> TestResult {
+    // P0-1: "control" must be reserved across Control RPCs and Custom Signals.
+    assert!(!is_valid_control_namespace("control"));
+    assert!(!is_valid_control_call_pattern("control.list"));
+    assert!(!is_valid_control_call_pattern("control.*"));
+    assert!(!is_valid_signal_namespace("control"));
+    assert!(!is_valid_signal_name("control.changed"));
+
+    // P0-4 & P1-5: Contradictory / unsatisfiable / oversized SignalFilters are rejected.
+    let bot_1 = proto::BotId::new("bot_1")?;
+    let invalid_filters = [
+        SignalFilter::custom(["demo.*"]).with_bot_ids([bot_1.clone()]),
+        SignalFilter::custom(["demo.*"]).with_channel_prefix("feishu:"),
+        SignalFilter::topics([SignalTopic::Custom]).with_channel_prefix("feishu:"),
+        SignalFilter::topics([SignalTopic::Turns]).with_custom_patterns(["demo.*"]),
+        SignalFilter::topics([SignalTopic::Skills]).with_bot_ids([bot_1.clone()]),
+        SignalFilter::all()
+            .with_channel_prefix("feishu:")
+            .with_bot_ids([bot_1]),
+        SignalFilter::all().with_channel_prefix("   "),
+        SignalFilter::custom((0..=MAX_SIGNAL_FILTER_PATTERNS).map(|i| format!("demo.sig_{i}"))),
+        SignalFilter::all().with_bot_ids(
+            (0..=MAX_SIGNAL_FILTER_BOT_IDS)
+                .map(|i| proto::BotId::new(format!("bot_{i}")))
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+    ];
+    for f in invalid_filters {
+        assert!(
+            f.validate().is_err(),
+            "expected invalid filter rejected: {f:?}"
+        );
+    }
+    assert!(SignalFilter::custom_all().validate().is_ok());
+
+    // P1-9: Transcript-carrying topics (Events/Stream/all) require SyscallScope::TimelineRead.
+    let mut sig_only = ExtensionPermissions::minimal(ExtensionId::new("watcher")?);
+    sig_only.upcalls.insert(UpcallKind::Signal);
+    assert!(
+        SignalFilter::topics([SignalTopic::Bots, SignalTopic::Turns, SignalTopic::Custom])
+            .authorize_for_extension(&sig_only)
+            .is_ok()
+    );
+    assert!(
+        SignalFilter::custom(["demo.*"])
+            .authorize_for_extension(&sig_only)
+            .is_ok()
+    );
+    for transcript_filter in [
+        SignalFilter::all(),
+        SignalFilter::topics([SignalTopic::Events]),
+        SignalFilter::topics([SignalTopic::Stream]),
+        SignalFilter::all().with_channel_prefix("feishu:"),
+    ] {
+        assert!(
+            transcript_filter
+                .authorize_for_extension(&sig_only)
+                .is_err(),
+            "transcript filter must require TimelineRead: {transcript_filter:?}"
+        );
+    }
+    sig_only.syscalls.insert(SyscallScope::TimelineRead);
+    assert!(
+        SignalFilter::all()
+            .authorize_for_extension(&sig_only)
+            .is_ok()
+    );
+
+    // P1-8: control_provide does NOT implicitly grant self-call via allows_control_call.
+    let mut self_ext = ExtensionPermissions::minimal(ExtensionId::new("worker")?);
+    self_ext.upcalls.insert(UpcallKind::Control);
+    self_ext.control_provide.insert("worker".to_owned());
+    assert!(self_ext.allows_control_provide("worker"));
+    assert!(!self_ext.allows_control_call("worker.ping"));
+
+    // P2-5: ExtensionPermissions::validate enforces single-source ownership & consistency.
+    assert!(self_ext.validate().is_ok());
+    let mut foreign = ExtensionPermissions::minimal(ExtensionId::new("worker")?);
+    foreign.upcalls.insert(UpcallKind::Control);
+    foreign.control_provide.insert("other".to_owned());
+    assert!(foreign.validate().is_err());
+
+    // P2-3: Strict deny_unknown_fields catches typos on SignalFilter & SignalEmitRequest.
+    assert!(serde_json::from_value::<SignalFilter>(json!({ "patterns": ["demo.*"] })).is_err());
+    assert!(
+        serde_json::from_value::<SignalEmitRequest>(json!({
+            "name": "demo.ping",
+            "payload": {},
+            "parent_id": "sig_1"
+        }))
+        .is_err()
+    );
     Ok(())
 }

@@ -157,7 +157,12 @@ impl IdentityApi<'_> {
         // to obtain the verified KERI `IdentityLog` for offline profile signature verification.
         let resp = self
             .0
-            .control_inner("identity.update_profile", payload, None, false)
+            .control_inner(
+                "identity.update_profile",
+                payload,
+                crate::client::ControlCallMeta::default(),
+                false,
+            )
             .await?;
         let payload = super::unwrap_control_response("identity.update_profile", resp)?;
         let signed: SignedIdentityProfile =

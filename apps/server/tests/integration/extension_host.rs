@@ -707,7 +707,7 @@ async fn extension_host_graceful_shutdown_transactional_rollback_and_pinned_blob
 
     let worker_reg =
         ExtensionRegistration::new(Source::new(SourceId::new("ext:worker")?, "extension"))
-            .with_control_namespaces(vec!["worker".to_owned()]);
+            .with_control_services(["worker"]);
     let worker_connector = AutoExtConnector::spawn(
         daemon.layout().extensions_dir().join("worker/data"),
         worker_reg,

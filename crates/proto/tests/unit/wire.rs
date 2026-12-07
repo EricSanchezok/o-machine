@@ -6,7 +6,7 @@
 
 use proto::capability::{AgentExposure, InterruptPolicy};
 use proto::control::{ControlActionSpec, ControlServiceSpec};
-use proto::event::{Part, Priority};
+use proto::event::{Part, Priority, StreamFrame};
 use proto::hook::{
     BeforeCapabilityPayload, BeforeCapabilityVerdict, HookInput, HookMeta, HookOutput, HookPoint,
 };
@@ -14,7 +14,7 @@ use proto::runtime::StaticSlot;
 use proto::signal::{Signal, SignalChannel, SignalFilter, SignalSpec, SignalTopic};
 use proto::wire::{
     ControlRequest, DataClientFrame, DataServerFrame, EXTENSION_PROTOCOL_VERSION,
-    ExtensionClientFrame, ExtensionRegistration, ExtensionServerFrame, StreamFrame,
+    ExtensionClientFrame, ExtensionRegistration, ExtensionServerFrame,
 };
 use proto::{Actor, Map, Value};
 use serde_json::json;
@@ -224,16 +224,23 @@ fn static_slot_exposure_and_control_request_parent_call_id_round_trip() -> TestR
     let fg_rt: StaticSlot = serde_json::from_value(serde_json::to_value(&fg_slot)?)?;
     assert_eq!(fg_rt, fg_slot);
 
-    // ControlRequest optional parent_call_id omits when None and round-trips when present.
+    // ControlRequest optional parent_call_id & parent_signal_id omit when None and round-trip when present.
     let plain_req: ControlRequest = serde_json::from_value(json!({ "op": "status" }))?;
     assert_eq!(plain_req.parent_call_id, None);
+    assert_eq!(plain_req.parent_signal_id, None);
     let chained = ControlRequest {
         op: "scheduler.upsert".to_owned(),
         payload: json!({ "id": "job-1" }),
         parent_call_id: Some("ctrl_1_9".to_owned()),
+        parent_signal_id: Some("sig_abcd1234_7".to_owned()),
     };
     let chained_rt: ControlRequest = serde_json::from_value(serde_json::to_value(&chained)?)?;
     assert_eq!(chained_rt, chained);
+    assert!(
+        serde_json::from_value::<ControlRequest>(json!({ "op": "status", "unknown_field": 1 }))
+            .is_err(),
+        "ControlRequest must reject unknown fields"
+    );
     Ok(())
 }
 
@@ -305,6 +312,7 @@ fn extension_upcall_frames_round_trip() -> TestResult {
             namespace: "desktop".to_owned(),
             action: "ping".to_owned(),
             payload: json!({}),
+            parent_signal_id: Some("sig_1".to_owned()),
         },
     ];
     for frame in server_frames {

@@ -7,7 +7,6 @@
 //! re-registration, stale-epoch outbound queue draining on reconnect, and monotonic `epoch` takeover.
 
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
 
 use proto::Value;
 use proto::cancel::CancelToken;
@@ -21,6 +20,9 @@ use serde_json::json;
 use tokio::sync::mpsc;
 
 use super::endpoints::EndpointPool;
+use super::resilient::{
+    SessionOutcome, connect_ws_with_failover, notify_disconnect_and_wait, send_event_cancellable,
+};
 use super::ws::{ClientWsSender, ClientWsSession};
 use super::{ClientConfig, OMachineClient};
 use crate::codec::CodecKind;
@@ -29,7 +31,8 @@ use crate::protocol::PATH_EXTENSION;
 
 struct TrackedRegistration {
     inner: ExtensionRegistration,
-    generation: u64,
+    capabilities_gen: u64,
+    signal_gen: u64,
 }
 
 #[derive(Clone)]
@@ -67,7 +70,7 @@ impl ExtensionSender {
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.inner.capability_groups.clone_from(&groups);
-            guard.generation = guard.generation.wrapping_add(1);
+            guard.capabilities_gen = guard.capabilities_gen.wrapping_add(1);
         }
         self.send_frame(ExtensionClientFrame::CapabilitiesSync { groups })
             .await
@@ -146,7 +149,7 @@ impl ExtensionSender {
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.inner.signal_filter.clone_from(&filter);
-            guard.generation = guard.generation.wrapping_add(1);
+            guard.signal_gen = guard.signal_gen.wrapping_add(1);
         }
         self.send_frame(ExtensionClientFrame::SignalSubscribe { filter })
             .await
@@ -195,32 +198,7 @@ impl ExtensionConnection {
         endpoints: Arc<EndpointPool>,
         registration: ExtensionRegistration,
     ) -> Result<Self> {
-        let active = endpoints
-            .ensure_verified_active(config.expected_machine_id.as_ref(), config.connect_timeout)
-            .await?;
-        let mut ws = match ClientWsSession::connect(&config, &active, PATH_EXTENSION).await {
-            Ok(ws) => ws,
-            Err(err) => {
-                let is_identity_err = matches!(
-                    err,
-                    GatewayError::IdentityMismatch { .. } | GatewayError::IdentityVerification(_)
-                );
-                if is_identity_err {
-                    endpoints.invalidate_verified();
-                }
-                if endpoints.len() > 1 && (is_identity_err || err.is_retryable()) {
-                    let best = endpoints
-                        .probe_and_select(
-                            config.expected_machine_id.as_ref(),
-                            config.connect_timeout,
-                        )
-                        .await?;
-                    ClientWsSession::connect(&config, &best, PATH_EXTENSION).await?
-                } else {
-                    return Err(err);
-                }
-            }
-        };
+        let mut ws = connect_ws_with_failover(&config, &endpoints, PATH_EXTENSION).await?;
         ws.send(&ExtensionClientFrame::Register(registration))
             .await?;
 
@@ -327,7 +305,8 @@ impl ResilientExtensionConnection {
         let (events_tx, events_rx) = mpsc::channel::<ExtensionEvent>(256);
         let registration = Arc::new(RwLock::new(TrackedRegistration {
             inner: registration,
-            generation: 0,
+            capabilities_gen: 0,
+            signal_gen: 0,
         }));
         let shutdown = CancelToken::new();
 
@@ -395,7 +374,6 @@ async fn run_extension_reconnect_loop(
             &endpoints,
             &registration,
             &mut outbound_rx,
-            ever_connected,
         )))
         .await
         else {
@@ -413,7 +391,14 @@ async fn run_extension_reconnect_loop(
                     error = %err,
                     "extension connection failed; scheduling reconnect"
                 );
-                if !notify_disconnect_and_wait(&events_tx, err.to_string(), delay, &shutdown).await
+                if !notify_disconnect_and_wait(
+                    &events_tx,
+                    err.to_string(),
+                    delay,
+                    &shutdown,
+                    |error, will_retry| ExtensionEvent::Disconnected { error, will_retry },
+                )
+                .await
                 {
                     break;
                 }
@@ -465,7 +450,15 @@ async fn run_extension_reconnect_loop(
         } else {
             None
         };
-        if !notify_disconnect_and_wait(&events_tx, outcome.reason, delay, &shutdown).await {
+        if !notify_disconnect_and_wait(
+            &events_tx,
+            outcome.reason,
+            delay,
+            &shutdown,
+            |error, will_retry| ExtensionEvent::Disconnected { error, will_retry },
+        )
+        .await
+        {
             break;
         }
         attempt = attempt.saturating_add(1);
@@ -479,31 +472,35 @@ async fn connect_and_prepare(
     endpoints: &Arc<EndpointPool>,
     registration: &Arc<RwLock<TrackedRegistration>>,
     outbound_rx: &mut mpsc::Receiver<ExtensionClientFrame>,
-    ever_connected: bool,
 ) -> Result<ExtensionConnection> {
-    let (reg_snapshot, snap_gen) = {
+    let (reg_snapshot, snap_caps_gen, snap_signal_gen) = {
         let guard = registration
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (guard.inner.clone(), guard.generation)
+        (
+            guard.inner.clone(),
+            guard.capabilities_gen,
+            guard.signal_gen,
+        )
     };
     let conn =
         ExtensionConnection::connect(Arc::clone(config), Arc::clone(endpoints), reg_snapshot)
             .await?;
 
-    // H7: Discard any stale result/progress frames queued during the previous dead epoch
-    // before entering the new epoch's dispatch loop, and reconcile concurrent state updates.
-    if ever_connected {
-        let dropped = drain_stale_outbound(outbound_rx);
-        if dropped > 0 {
-            tracing::debug!(
-                epoch = conn.epoch(),
-                dropped,
-                "drained stale outbound frames from prior extension epoch on reconnect"
-            );
-        }
+    // Drain any frames queued during the handshake (both initial connect and reconnect) before
+    // reconciling authoritative per-upcall state deltas below, preventing duplicate or stale
+    // epoch frames from overwriting newer state.
+    let dropped = drain_stale_outbound(outbound_rx);
+    if dropped > 0 {
+        tracing::debug!(
+            epoch = conn.epoch(),
+            dropped,
+            "drained queued pre-registration outbound frames before entering extension epoch"
+        );
     }
-    if let Err(err) = reconcile_mid_handshake_updates(&conn, registration, snap_gen).await {
+    if let Err(err) =
+        reconcile_mid_handshake_updates(&conn, registration, snap_caps_gen, snap_signal_gen).await
+    {
         conn.close().await;
         return Err(err);
     }
@@ -521,71 +518,28 @@ fn drain_stale_outbound(outbound_rx: &mut mpsc::Receiver<ExtensionClientFrame>) 
 async fn reconcile_mid_handshake_updates(
     conn: &ExtensionConnection,
     registration: &Arc<RwLock<TrackedRegistration>>,
-    snap_gen: u64,
+    snap_caps_gen: u64,
+    snap_signal_gen: u64,
 ) -> Result<()> {
-    let maybe_latest = {
+    let (caps_update, signal_update) = {
         let guard = registration
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (guard.generation != snap_gen).then(|| {
-            (
-                guard.inner.capability_groups.clone(),
-                guard.inner.signal_filter.clone(),
-            )
-        })
+        let caps = (guard.capabilities_gen != snap_caps_gen)
+            .then(|| guard.inner.capability_groups.clone());
+        let signal =
+            (guard.signal_gen != snap_signal_gen).then(|| guard.inner.signal_filter.clone());
+        (caps, signal)
     };
-    if let Some((groups, filter)) = maybe_latest {
+    if let Some(groups) = caps_update {
         conn.send_frame(&ExtensionClientFrame::CapabilitiesSync { groups })
             .await?;
+    }
+    if let Some(filter) = signal_update {
         conn.send_frame(&ExtensionClientFrame::SignalSubscribe { filter })
             .await?;
     }
     Ok(())
-}
-
-const HEALTHY_SESSION_MIN_DURATION: Duration = Duration::from_secs(5);
-
-struct SessionOutcome {
-    reason: String,
-    retryable: bool,
-    healthy: bool,
-}
-
-async fn send_event_cancellable(
-    events_tx: &mpsc::Sender<ExtensionEvent>,
-    event: ExtensionEvent,
-    shutdown: &CancelToken,
-) -> std::result::Result<(), ()> {
-    match shutdown.run_until_cancelled(events_tx.send(event)).await {
-        Some(Ok(())) => Ok(()),
-        Some(Err(_)) | None => Err(()),
-    }
-}
-
-async fn notify_disconnect_and_wait(
-    events_tx: &mpsc::Sender<ExtensionEvent>,
-    error: String,
-    delay: Option<Duration>,
-    shutdown: &CancelToken,
-) -> bool {
-    let will_retry = delay.is_some();
-    if send_event_cancellable(
-        events_tx,
-        ExtensionEvent::Disconnected { error, will_retry },
-        shutdown,
-    )
-    .await
-    .is_err()
-    {
-        return false;
-    }
-    let Some(wait) = delay else {
-        return false;
-    };
-    shutdown
-        .run_until_cancelled(tokio::time::sleep(wait))
-        .await
-        .is_some()
 }
 
 async fn drive_extension_session(
@@ -600,38 +554,21 @@ async fn drive_extension_session(
         tokio::select! {
             biased;
             () = shutdown.cancelled() => {
-                return SessionOutcome {
-                    reason: "client shutting down".to_owned(),
-                    retryable: false,
-                    healthy: false,
-                };
+                return SessionOutcome::shutdown("client shutting down", false);
             }
             maybe_out = outbound_rx.recv() => {
                 let Some(frame) = maybe_out else {
                     shutdown.cancel();
-                    return SessionOutcome {
-                        reason: "outbound handle dropped".to_owned(),
-                        retryable: false,
-                        healthy: false,
-                    };
+                    return SessionOutcome::shutdown("outbound handle dropped", false);
                 };
                 if let Err(err) = conn.ws.send(&frame).await {
-                    return SessionOutcome {
-                        reason: err.to_string(),
-                        retryable: err.is_retryable(),
-                        healthy: received_any_cmd
-                            || connected_at.elapsed() >= HEALTHY_SESSION_MIN_DURATION,
-                    };
+                    return SessionOutcome::from_error(&err, received_any_cmd, connected_at);
                 }
             }
             maybe_in = conn.recv() => {
                 match maybe_in {
                     Some(Ok(ExtensionServerFrame::Shutdown { reason })) => {
-                        return SessionOutcome {
-                            reason,
-                            retryable: false,
-                            healthy: true,
-                        };
+                        return SessionOutcome::shutdown(reason, true);
                     }
                     Some(Ok(cmd)) => {
                         received_any_cmd = true;
@@ -640,28 +577,14 @@ async fn drive_extension_session(
                             .is_err()
                         {
                             shutdown.cancel();
-                            return SessionOutcome {
-                                reason: "event receiver dropped".to_owned(),
-                                retryable: false,
-                                healthy: true,
-                            };
+                            return SessionOutcome::shutdown("event receiver dropped", true);
                         }
                     }
                     Some(Err(err)) => {
-                        return SessionOutcome {
-                            reason: err.to_string(),
-                            retryable: err.is_retryable(),
-                            healthy: received_any_cmd
-                                || connected_at.elapsed() >= HEALTHY_SESSION_MIN_DURATION,
-                        };
+                        return SessionOutcome::from_error(&err, received_any_cmd, connected_at);
                     }
                     None => {
-                        return SessionOutcome {
-                            reason: "connection ended".to_owned(),
-                            retryable: true,
-                            healthy: received_any_cmd
-                                || connected_at.elapsed() >= HEALTHY_SESSION_MIN_DURATION,
-                        };
+                        return SessionOutcome::ended(received_any_cmd, connected_at);
                     }
                 }
             }

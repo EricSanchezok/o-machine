@@ -15,13 +15,13 @@ use std::time::Duration;
 use async_trait::async_trait;
 use kernel::gateway::TokenPolicy;
 use proto::capability::{AgentExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy};
-use proto::event::{BlobData, EventKind, Part, Priority, Source};
+use proto::event::{BlobData, EventKind, Part, Priority, Source, StreamFrame};
 use proto::hook::{
     AfterCapabilityOutput, BeforeCapabilityVerdict, HookInput, HookMeta, HookOutput, HookPoint,
 };
 use proto::runtime::RuntimeConfigPatch;
 use proto::signal::{Signal, SignalChannel, SignalFilter, SignalSpec, SignalTopic};
-use proto::wire::{DataServerFrame, ExtensionRegistration, StreamFrame};
+use proto::wire::{DataServerFrame, ExtensionRegistration};
 use proto::{
     Actor, ExtensionId, ExtensionPermissions, Map, SourceId, SyscallScope, UpcallKind, Value,
 };
@@ -162,7 +162,7 @@ fn build_demo_registration(ext_source_id: SourceId) -> ExtensionRegistration {
             SignalTopic::Turns,
             SignalTopic::Usage,
         ]))
-        .with_control_namespaces(vec!["demo".to_owned()])
+        .with_control_services(["demo"])
 }
 
 #[tokio::test]
@@ -406,7 +406,7 @@ async fn c6_extension_client_preserves_fifo_signal_order_and_isolates_handler_pa
 
     let reg = ExtensionRegistration::new(Source::new(ext_src, "extension"))
         .with_signal_filter(SignalFilter::topics([SignalTopic::Turns]))
-        .with_control_namespaces(vec!["c6demo".to_owned()]);
+        .with_control_services(["c6demo"]);
     let handler = Arc::new(FifoAndPanicHandler {
         turn_ids: Mutex::new(Vec::new()),
     });
@@ -510,6 +510,7 @@ async fn extension_client_exits_cleanly_on_shutdown_frame_and_isolates_tri_chann
     let mut perms = ExtensionPermissions::minimal(ext_id.clone());
     perms.upcalls.insert(UpcallKind::Signal);
     perms.syscalls.insert(SyscallScope::Storage);
+    perms.syscalls.insert(SyscallScope::TimelineRead);
     rig.kernel
         .gateway()
         .set_memory_token("tok-sig-guard", TokenPolicy::extension(perms))?;
@@ -553,20 +554,19 @@ async fn extension_client_exits_cleanly_on_shutdown_frame_and_isolates_tri_chann
     })
     .await?;
 
-    // Saturate the 16-slot Stream channel while the sequential worker is paused on the first
-    // Stream frame, THEN publish 2 durable Facts and release the worker: a single shared FIFO
-    // queue would have dropped the trailing Facts behind the 1,000-frame Stream burst.
+    // Because Fact and Stream now run on isolated channel workers (P0-5), the 2 Facts arrive
+    // IMMEDIATELY even while the Stream worker is still blocked on the first Stream frame!
     let stream_blocked = stream_entered.notified();
     publish_stream_burst_then_facts(&rig, stream_blocked).await?;
-    // Allow WS transport a brief moment to enqueue the burst before releasing the worker.
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    wait_for_condition(
+        "2 facts received while stream worker is blocked",
+        || async { Ok(received_facts.lock().is_ok_and(|g| g.len() >= 2)) },
+    )
+    .await?;
+
+    // Release the Stream worker briefly, then test immediate graceful exit on server Shutdown.
     stream_released.store(true, std::sync::atomic::Ordering::Release);
     release_stream.notify_waiters();
-
-    wait_for_condition("2 facts received after saturated stream burst", || async {
-        Ok(received_facts.lock().is_ok_and(|g| g.len() >= 2))
-    })
-    .await?;
 
     if let Ok(lags) = lagged_channels.lock() {
         assert!(
@@ -964,5 +964,341 @@ async fn extension_client_custom_signal_relay_propagates_parent_enforces_hops_an
     shutdown.cancel();
     task_a.await?;
     task_b.await?;
+    Ok(())
+}
+
+struct BlockingCustomShutdownHandler {
+    custom_started: Arc<tokio::sync::Notify>,
+    custom_cancelled: Arc<std::sync::atomic::AtomicBool>,
+    facts_seen: Arc<Mutex<Vec<u64>>>,
+}
+
+#[async_trait]
+impl ExtensionHandler for BlockingCustomShutdownHandler {
+    async fn on_signal(&self, signal: Signal, ctx: ExtensionSignalContext) {
+        match signal {
+            Signal::Custom(_) => {
+                self.custom_started.notify_waiters();
+                ctx.cancel().cancelled().await;
+                self.custom_cancelled
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            Signal::TurnFinished { turn_id, .. } => {
+                if let Ok(mut guard) = self.facts_seen.lock() {
+                    guard.push(turn_id);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sdk_three_worker_signal_dispatcher_isolates_custom_block_and_cancels_on_shutdown()
+-> TestResult {
+    let rig = SdkTestRig::start().await?;
+    let admin = rig.client(TOKEN_CONTROL)?;
+    let ext_id = ExtensionId::new("iso-sig")?;
+    let mut perms = ExtensionPermissions::minimal(ext_id.clone());
+    perms.upcalls.insert(UpcallKind::Signal);
+    rig.kernel
+        .gateway()
+        .set_memory_token("tok-iso-sig", TokenPolicy::extension(perms))?;
+
+    let reg = ExtensionRegistration::new(Source::new(ext_id.source_id(), "extension"))
+        .with_signal_filter(SignalFilter::topics([
+            SignalTopic::Turns,
+            SignalTopic::Custom,
+        ]));
+    let custom_started = Arc::new(tokio::sync::Notify::new());
+    let custom_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let facts_seen = Arc::new(Mutex::new(Vec::new()));
+    let handler = Arc::new(BlockingCustomShutdownHandler {
+        custom_started: Arc::clone(&custom_started),
+        custom_cancelled: Arc::clone(&custom_cancelled),
+        facts_seen: Arc::clone(&facts_seen),
+    });
+
+    let shutdown = CancelToken::new();
+    let mut rev_rx = rig.kernel.gateway().subscribe_extension_sessions();
+    let sdk_task = tokio::spawn(
+        ExtensionClient::connect(rig.client("tok-iso-sig")?, reg).run(handler, shutdown.clone()),
+    );
+    timeout_op("iso-sig connect", async {
+        while rig
+            .kernel
+            .gateway()
+            .extension_session_epoch(&ext_id.source_id())
+            .is_none()
+            && rev_rx.changed().await.is_ok()
+        {}
+    })
+    .await?;
+
+    // 1. Block the Custom worker indefinitely on `ctx.cancel()`, enqueue 300 more custom signals,
+    //    and verify that Fact signals still deliver immediately with zero HoL blocking!
+    let custom_wait = custom_started.notified();
+    let _ = admin
+        .signals()
+        .emit_simple("ops.block", json!({ "idx": 0 }))
+        .await?;
+    timeout_op("custom handler entered", custom_wait).await?;
+    for idx in 1..=300_u64 {
+        rig.kernel
+            .signals()
+            .publish_custom(proto::signal::CustomSignal {
+                id: format!("sig_flood_{idx}"),
+                name: "ops.flood".to_owned(),
+                source: Actor::Control {
+                    source_id: SourceId::new("admin:ctrl")?,
+                },
+                ts_ms: 1,
+                payload: json!({ "idx": idx }),
+                hop: 0,
+                parent_signal_id: None,
+                correlation_id: Some(format!("sig_flood_{idx}")),
+            });
+    }
+    rig.kernel.signals().publish(Signal::TurnFinished {
+        actor: Actor::Foreground,
+        turn_id: 77,
+        aborted: false,
+        final_event_id: None,
+    });
+    wait_for_condition("fact delivered while custom worker blocked", || async {
+        Ok(facts_seen.lock().is_ok_and(|g| g.contains(&77)))
+    })
+    .await?;
+
+    // 2. Server Shutdown frame immediately fires `ctx.cancel()` and exits well under 1s without
+    //    draining the 300 queued custom signals.
+    assert!(
+        rig.kernel
+            .gateway()
+            .notify_extension_shutdown(&ext_id.source_id(), "graceful stop")
+    );
+    timeout_op("fast shutdown exit", sdk_task).await??;
+    assert!(custom_cancelled.load(std::sync::atomic::Ordering::Acquire));
+    Ok(())
+}
+
+struct CrossChannelSignalControlHandler {
+    role: &'static str,
+    hop_error_code: Arc<Mutex<Option<String>>>,
+}
+
+#[async_trait]
+impl ExtensionHandler for CrossChannelSignalControlHandler {
+    async fn on_signal(&self, signal: Signal, ctx: ExtensionSignalContext) {
+        if self.role == "listener"
+            && let Signal::Custom(sig) = signal
+            && sig.name == "listener.seed"
+        {
+            // Bridge Channel 2 -> Channel 1 via ctx.call_control (propagating parent_signal_id).
+            let _ = ctx.call_control("worker.emit_reply", json!({})).await;
+        }
+    }
+
+    async fn invoke_control(
+        &self,
+        _namespace: &str,
+        action: &str,
+        _payload: Value,
+        ctx: ExtensionCallContext,
+    ) -> std::result::Result<Value, ExtensionHandlerError> {
+        if self.role == "worker" && action == "emit_reply" {
+            // Hop 1 succeeds, then hop 2 fails with lossless code == "signal_hop_limit_exceeded".
+            let hop1 = ctx
+                .emit_signal("worker.hop1", json!({}))
+                .await
+                .map_err(|err| ExtensionHandlerError::new(err.code(), err.to_string()))?;
+            let hop2_res = ctx
+                .omachine()
+                .signals()
+                .emit(
+                    &sdk::SignalEmitRequest::new("worker.hop2", json!({}))
+                        .with_parent_signal_id(hop1.id),
+                )
+                .await;
+            if let Err(err) = hop2_res
+                && let Ok(mut guard) = self.hop_error_code.lock()
+            {
+                *guard = Some(err.code().to_owned());
+            }
+            return Ok(json!({ "ok": true }));
+        }
+        Err(ExtensionHandlerError::not_found(action))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sdk_cross_channel_signal_control_signal_propagates_parent_and_hits_hop_limit() -> TestResult
+{
+    let rig = SdkTestRig::start().await?;
+    let admin = rig.client(TOKEN_CONTROL)?;
+    let _ = admin
+        .config()
+        .patch(&RuntimeConfigPatch {
+            signal_max_hops: Some(1),
+            ..Default::default()
+        })
+        .await?;
+
+    let mut listener_perms = ExtensionPermissions::minimal(ExtensionId::new("listener")?);
+    listener_perms.upcalls.insert(UpcallKind::Signal);
+    listener_perms.signal_emit.insert("listener".to_owned());
+    listener_perms.control_call.insert("worker.*".to_owned());
+    rig.kernel
+        .gateway()
+        .set_memory_token("tok-listener", TokenPolicy::extension(listener_perms))?;
+
+    let mut worker_perms = ExtensionPermissions::minimal(ExtensionId::new("worker")?);
+    worker_perms.upcalls.insert(UpcallKind::Control);
+    worker_perms.control_provide.insert("worker".to_owned());
+    worker_perms.signal_emit.insert("worker".to_owned());
+    rig.kernel
+        .gateway()
+        .set_memory_token("tok-worker", TokenPolicy::extension(worker_perms))?;
+
+    let hop_error_code = Arc::new(Mutex::new(None));
+    let shutdown = CancelToken::new();
+    let listener_client = rig.client("tok-listener")?;
+    let listener_task = tokio::spawn(
+        ExtensionClient::connect(
+            listener_client.clone(),
+            ExtensionRegistration::new(Source::new(SourceId::new("ext:listener")?, "extension"))
+                .with_signal_filter(SignalFilter::custom(["listener.*"])),
+        )
+        .run(
+            Arc::new(CrossChannelSignalControlHandler {
+                role: "listener",
+                hop_error_code: Arc::clone(&hop_error_code),
+            }),
+            shutdown.clone(),
+        ),
+    );
+    let worker_task = tokio::spawn(
+        ExtensionClient::connect(
+            rig.client("tok-worker")?,
+            ExtensionRegistration::new(Source::new(SourceId::new("ext:worker")?, "extension"))
+                .with_control_services(["worker"]),
+        )
+        .run(
+            Arc::new(CrossChannelSignalControlHandler {
+                role: "worker",
+                hop_error_code: Arc::clone(&hop_error_code),
+            }),
+            shutdown.clone(),
+        ),
+    );
+
+    wait_for_condition("worker service mounted", || async {
+        let services = admin.runtime().controls().await?;
+        Ok(services.iter().any(|s| s.namespace == "worker"))
+    })
+    .await?;
+
+    let _ = listener_client
+        .signals()
+        .emit_simple("listener.seed", json!({}))
+        .await?;
+    wait_for_condition("cross-channel hop limit hit", || async {
+        Ok(hop_error_code
+            .lock()
+            .is_ok_and(|g| g.as_deref() == Some("signal_hop_limit_exceeded")))
+    })
+    .await?;
+
+    shutdown.cancel();
+    listener_task.await?;
+    worker_task.await?;
+    Ok(())
+}
+
+struct SlowControlHandler {
+    release_tx: tokio::sync::watch::Sender<bool>,
+}
+
+#[async_trait]
+impl ExtensionHandler for SlowControlHandler {
+    async fn invoke_control(
+        &self,
+        _namespace: &str,
+        _action: &str,
+        _payload: Value,
+        ctx: ExtensionCallContext,
+    ) -> std::result::Result<Value, ExtensionHandlerError> {
+        let mut rx = self.release_tx.subscribe();
+        tokio::select! {
+            () = ctx.cancel().cancelled() => Err(ExtensionHandlerError::cancelled("cancelled")),
+            _ = rx.wait_for(|&done| done) => Ok(json!({ "done": true })),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sdk_upcall_dispatcher_sheds_overload_fast_without_blocking_cancel() -> TestResult {
+    let rig = SdkTestRig::start().await?;
+    let mut perms = ExtensionPermissions::minimal(ExtensionId::new("slowsvc")?);
+    perms.upcalls.insert(UpcallKind::Control);
+    perms.control_provide.insert("slowsvc".to_owned());
+    rig.kernel
+        .gateway()
+        .set_memory_token("tok-slowsvc", TokenPolicy::extension(perms))?;
+
+    let (release_tx, _release_rx) = tokio::sync::watch::channel(false);
+    let shutdown = CancelToken::new();
+    let sdk_task = tokio::spawn(
+        ExtensionClient::connect_with_config(
+            rig.client("tok-slowsvc")?,
+            ExtensionRegistration::new(Source::new(SourceId::new("ext:slowsvc")?, "extension"))
+                .with_control_services(["slowsvc"]),
+            ExtensionClientConfig {
+                max_concurrency: 1,
+                signal_queue_capacity: 16,
+            },
+        )
+        .run(
+            Arc::new(SlowControlHandler {
+                release_tx: release_tx.clone(),
+            }),
+            shutdown.clone(),
+        ),
+    );
+
+    let admin = rig.client(TOKEN_CONTROL)?;
+    wait_for_condition("slowsvc mounted", || async {
+        let services = admin.runtime().controls().await?;
+        Ok(services.iter().any(|s| s.namespace == "slowsvc"))
+    })
+    .await?;
+
+    // Admission ceiling for max_concurrency=1 is 1 + max(2, 16) = 17. Launch 22 concurrent calls
+    // so excess calls immediately shed with code == "overloaded" without blocking.
+    let mut handles = Vec::new();
+    for _ in 0..22 {
+        let client = admin.clone();
+        handles.push(tokio::spawn(async move {
+            client.control_ok("slowsvc.hold", json!({})).await
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let _ = release_tx.send(true);
+
+    let mut overloaded = 0_usize;
+    for handle in handles {
+        if let Err(err) = timeout_op("overload call result", handle).await??
+            && err.code() == "overloaded"
+        {
+            overloaded += 1;
+        }
+    }
+    assert!(
+        overloaded >= 1,
+        "expected excess concurrent calls beyond admission cap to shed with code='overloaded'"
+    );
+
+    shutdown.cancel();
+    sdk_task.await?;
     Ok(())
 }

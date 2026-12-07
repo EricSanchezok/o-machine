@@ -7,9 +7,9 @@
 //! MITM rejection, concurrent double-redeem defense, and multi-endpoint automatic failover.
 
 use gateway::{ClientConfig, CreatePairingRequest, GatewayError, OMachineClient, PairOptions};
-use proto::event::{EventKind, Part, Priority};
+use proto::event::{EventKind, Part, Priority, StreamFrame};
 use proto::identity::{FieldPatch, IdentityProfilePatch};
-use proto::wire::{DataServerFrame, StreamFrame};
+use proto::wire::DataServerFrame;
 use proto::{MachineId, PlaneAccess, SourceId};
 use serde_json::json;
 

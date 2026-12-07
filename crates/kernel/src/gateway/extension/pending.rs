@@ -14,8 +14,9 @@ use proto::hook::HookOutput;
 use proto::wire::ExtensionServerFrame;
 use proto::{SourceId, Value};
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
 
-use crate::cancel::Heartbeat;
+use crate::cancel::{CancelToken, Heartbeat};
 use crate::error::{KernelError, Result};
 
 /// Generic in-flight remote call entry bound strictly to `(source_id, epoch)`.
@@ -169,6 +170,9 @@ pub(crate) struct ActiveControlFrame {
     pub(crate) epoch: u64,
     pub(crate) hop: u8,
     pub(crate) chain: Vec<SourceId>,
+    pub(crate) cancel: CancelToken,
+    pub(crate) deadline: Instant,
+    pub(crate) parent_signal_id: Option<String>,
 }
 
 /// Shared bank of the three symmetric pending call tables plus active Control call-chain tracking
@@ -177,7 +181,7 @@ pub(crate) struct ActiveControlFrame {
 pub(super) struct PendingExtensionCalls {
     pub(super) capabilities: Arc<PendingCallTable<Vec<Part>>>,
     pub(super) hooks: Arc<PendingCallTable<HookOutput>>,
-    pub(super) controls: Arc<PendingCallTable<Value>>,
+    pub(super) controls: Arc<PendingCallTable<(bool, Value)>>,
     pub(super) control_frames: Arc<RwLock<HashMap<String, ActiveControlFrame>>>,
 }
 

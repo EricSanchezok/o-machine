@@ -10,16 +10,35 @@ use serde::{Deserialize, Serialize};
 
 use crate::Value;
 use crate::actor::Actor;
-use crate::event::{Event, EventStream};
+use crate::event::{Event, EventStream, StreamFrame};
 use crate::id::{BotId, SourceId};
-use crate::permissions::{is_valid_signal_pattern, signal_pattern_matches};
+use crate::permissions::{
+    ExtensionPermissions, UpcallKind, is_valid_signal_pattern, signal_pattern_matches,
+};
 use crate::store::BotStatus;
-use crate::wire::StreamFrame;
 
 /// Default maximum serialized JSON byte length for a single [`Signal::Custom`] payload (`64 KiB`).
 ///
 /// Larger binary payloads should be uploaded to `BlobStore` and referenced via `BlobId`.
 pub const DEFAULT_MAX_SIGNAL_PAYLOAD_BYTES: usize = 65_536;
+
+/// Maximum number of `custom_patterns` entries allowed in a single [`SignalFilter`].
+pub const MAX_SIGNAL_FILTER_PATTERNS: usize = 64;
+
+/// Maximum number of `bot_ids` entries allowed in a single [`SignalFilter`].
+pub const MAX_SIGNAL_FILTER_BOT_IDS: usize = 64;
+
+/// Maximum UTF-8 byte length of [`SignalFilter::channel_prefix`].
+pub const MAX_SIGNAL_CHANNEL_PREFIX_LEN: usize = 128;
+
+/// Maximum number of declarative [`SignalSpec`] entries one extension may register simultaneously.
+pub const MAX_SIGNAL_SPECS_PER_EXTENSION: usize = 128;
+
+/// Maximum UTF-8 byte length of [`SignalSpec::description`].
+pub const MAX_SIGNAL_DESCRIPTION_BYTES: usize = 512;
+
+/// Maximum serialized JSON byte length of [`SignalSpec::payload_schema`] (`16 KiB`).
+pub const MAX_SIGNAL_SCHEMA_BYTES: usize = 16_384;
 
 /// Logical delivery channel inside `SignalBus` physically isolating kernel facts, custom
 /// extension/operator signals, and high-frequency ephemeral streaming deltas (`Fact > Custom > Stream`).
@@ -124,11 +143,22 @@ impl SignalTopic {
     pub const fn is_custom(self) -> bool {
         matches!(self, Self::Custom)
     }
+
+    /// Returns `true` when signals of this topic can carry a specialist [`BotId`] for `bot_ids` filtering.
+    #[inline]
+    #[must_use]
+    pub const fn supports_bot_filter(self) -> bool {
+        matches!(
+            self,
+            Self::Events | Self::Turns | Self::Bots | Self::Usage | Self::Stream
+        )
+    }
 }
 
 /// Declarative custom signal descriptor registered by an extension on `WS /v1/extension`
 /// and surfaced via public read-only Control Plane `"signal.list"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SignalSpec {
     /// Non-reserved `<namespace>.<event>` signal name (e.g. `"memory.entry.created"`).
     pub name: String,
@@ -184,6 +214,7 @@ pub struct SignalSummary {
 
 /// Request payload for Control Plane `"signal.emit"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SignalEmitRequest {
     /// Non-reserved `<namespace>.<event>` custom signal name (e.g. `"memory.entry.created"`).
     pub name: String,
@@ -273,6 +304,7 @@ const fn is_false(v: &bool) -> bool {
 /// - When `exclude_self` is `true`, [`Signal::Custom`] entries whose `source` matches the
 ///   subscriber's authenticated [`Actor`] are suppressed to prevent self-echo loops.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SignalFilter {
     /// Allowed topics (`[]` matches all topics unless narrowed by `channel_prefix` or `custom_patterns`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -317,6 +349,8 @@ impl SignalFilter {
     }
 
     /// Matches strictly [`SignalTopic::Custom`] signals satisfying any pattern in `patterns`.
+    ///
+    /// Pass `["*"]` or use [`Self::custom_all`] to match every custom signal.
     #[must_use]
     pub fn custom<I, S>(patterns: I) -> Self
     where
@@ -330,6 +364,12 @@ impl SignalFilter {
             custom_patterns: patterns.into_iter().map(Into::into).collect(),
             exclude_self: false,
         }
+    }
+
+    /// Matches every [`SignalTopic::Custom`] signal across all namespaces (`"*"`).
+    #[must_use]
+    pub fn custom_all() -> Self {
+        Self::custom(["*"])
     }
 
     /// Restricts `EventAppended` delivery to `EventStream::Channel` entries matching `prefix`.
@@ -364,14 +404,85 @@ impl SignalFilter {
         self
     }
 
-    /// Validates all declarative pattern entries in this filter.
+    /// Validates syntax, cardinality limits, and logical satisfiability of this [`SignalFilter`].
     pub fn validate(&self) -> Result<(), String> {
+        if self.custom_patterns.len() > MAX_SIGNAL_FILTER_PATTERNS {
+            return Err(format!(
+                "signal filter custom_patterns exceeds maximum of {MAX_SIGNAL_FILTER_PATTERNS} entries"
+            ));
+        }
+        if self.bot_ids.len() > MAX_SIGNAL_FILTER_BOT_IDS {
+            return Err(format!(
+                "signal filter bot_ids exceeds maximum of {MAX_SIGNAL_FILTER_BOT_IDS} entries"
+            ));
+        }
+        if let Some(prefix) = &self.channel_prefix {
+            let trimmed = prefix.trim();
+            if trimmed.is_empty()
+                || trimmed != prefix
+                || prefix.len() > MAX_SIGNAL_CHANNEL_PREFIX_LEN
+            {
+                return Err(format!(
+                    "invalid signal filter channel_prefix '{prefix}' (must be 1..={MAX_SIGNAL_CHANNEL_PREFIX_LEN} trimmed bytes)"
+                ));
+            }
+        }
         for pattern in &self.custom_patterns {
             if !is_valid_signal_pattern(pattern) {
                 return Err(format!(
                     "invalid custom signal pattern '{pattern}' (expected '*', '<ns>.*', '<ns>.<prefix>.*', or '<ns>.<event>' on non-reserved namespaces)"
                 ));
             }
+        }
+        if self.channel_prefix.is_some() && !self.bot_ids.is_empty() {
+            return Err(
+                "signal filter cannot combine 'channel_prefix' with 'bot_ids' (channel events never carry a bot_id)"
+                    .to_owned(),
+            );
+        }
+        if self.channel_prefix.is_some() && !self.custom_patterns.is_empty() {
+            return Err(
+                "signal filter cannot combine 'channel_prefix' with 'custom_patterns' (custom signals never belong to a channel)"
+                    .to_owned(),
+            );
+        }
+        if self.channel_prefix.is_some()
+            && !self.topics.is_empty()
+            && !self.topics.contains(&SignalTopic::Events)
+        {
+            return Err(
+                "signal filter 'channel_prefix' requires topic 'events' (or empty 'topics')"
+                    .to_owned(),
+            );
+        }
+        if !self.custom_patterns.is_empty() && !self.bot_ids.is_empty() {
+            return Err(
+                "signal filter cannot combine 'custom_patterns' with 'bot_ids' (custom signals never carry a bot_id)"
+                    .to_owned(),
+            );
+        }
+        if !self.custom_patterns.is_empty()
+            && !self.topics.is_empty()
+            && !self.topics.contains(&SignalTopic::Custom)
+        {
+            return Err(
+                "signal filter 'custom_patterns' requires topic 'custom' (or empty 'topics')"
+                    .to_owned(),
+            );
+        }
+        if !self.bot_ids.is_empty()
+            && !self.topics.is_empty()
+            && !self.topics.iter().any(|t| t.supports_bot_filter())
+        {
+            return Err(
+                "signal filter 'bot_ids' matches none of the selected topics (bot_ids applies only to events, turns, bots, usage, or stream)"
+                    .to_owned(),
+            );
+        }
+        if !self.wants_facts() && !self.wants_custom() && !self.wants_stream() {
+            return Err(
+                "signal filter matches no topics (unsatisfiable filter combination)".to_owned(),
+            );
         }
         Ok(())
     }
@@ -391,9 +502,22 @@ impl SignalFilter {
         if self.topics.is_empty() {
             return self.custom_patterns.is_empty();
         }
-        self.topics
-            .iter()
-            .any(|t| t.channel() == SignalChannel::Fact)
+        self.topics.iter().any(|t| {
+            t.channel() == SignalChannel::Fact
+                && (self.bot_ids.is_empty() || t.supports_bot_filter())
+        })
+    }
+
+    /// Returns `true` when this filter can match [`SignalTopic::Events`] signals.
+    #[must_use]
+    pub fn wants_events(&self) -> bool {
+        if self.channel_prefix.is_some() && !self.bot_ids.is_empty() {
+            return false;
+        }
+        if self.topics.is_empty() {
+            return self.custom_patterns.is_empty();
+        }
+        self.topics.contains(&SignalTopic::Events)
     }
 
     /// Returns `true` when this filter can match [`SignalChannel::Custom`] signals.
@@ -415,6 +539,34 @@ impl SignalFilter {
             return self.custom_patterns.is_empty();
         }
         self.topics.contains(&SignalTopic::Stream)
+    }
+
+    /// Returns `true` when this filter can deliver raw conversation transcript content
+    /// ([`SignalTopic::Events`] or [`SignalTopic::Stream`]).
+    #[must_use]
+    pub fn wants_transcript_content(&self) -> bool {
+        self.wants_events() || self.wants_stream()
+    }
+
+    /// Authorizes this [`SignalFilter`] against a least-privilege extension's permissions.
+    ///
+    /// - Always requires [`UpcallKind::Signal`].
+    /// - Subscribing to transcript-carrying topics (`Events`, `Stream`, or wildcard `SignalFilter::all()`)
+    ///   additionally requires [`crate::SyscallScope::TimelineRead`].
+    pub fn authorize_for_extension(&self, perms: &ExtensionPermissions) -> Result<(), String> {
+        if !perms.allows_upcall(UpcallKind::Signal) {
+            return Err(format!(
+                "extension '{}' lacks 'signal' upcall permission",
+                perms.extension_id
+            ));
+        }
+        if self.wants_transcript_content() && !perms.allows_signal_transcript() {
+            return Err(format!(
+                "extension '{}' requires 'timeline_read' syscall permission to subscribe to 'events' or 'stream' signal topics (narrow 'topics' or grant 'timeline_read')",
+                perms.extension_id
+            ));
+        }
+        Ok(())
     }
 
     /// Returns `true` if `signal` satisfies this subscription filter (without subscriber identity).
@@ -566,6 +718,13 @@ impl Signal {
             Self::Custom(_) => SignalTopic::Custom,
             Self::Stream { .. } => SignalTopic::Stream,
         }
+    }
+
+    /// Returns the [`SignalChannel`] carrying this signal.
+    #[inline]
+    #[must_use]
+    pub const fn channel(&self) -> SignalChannel {
+        self.topic().channel()
     }
 
     /// Returns the server-assigned `id` when this signal is [`Signal::Custom`].

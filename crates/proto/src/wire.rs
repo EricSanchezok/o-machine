@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::actor::Actor;
 use crate::capability::CapabilityGroup;
 use crate::control::ControlServiceSpec;
-use crate::event::{Event, Part, Priority, Source};
+use crate::event::{Event, Part, Priority, Source, StreamFrame};
 use crate::hook::{HookInput, HookMeta, HookOutput};
 use crate::signal::{Signal, SignalChannel, SignalFilter, SignalSpec};
 use crate::skill::RemoteSkillSpec;
@@ -41,41 +41,6 @@ pub enum DataClientFrame {
     Cancel,
 }
 
-/// Transient incremental mind-telemetry frame within a `DataServerFrame::Stream`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum StreamFrame {
-    /// Incremental Foreground monologue text slice.
-    Text { text: String },
-    /// Incremental Foreground reasoning slice.
-    Reasoning { text: String },
-    /// Live notification that Foreground initiated a capability call.
-    CapabilityCall {
-        call_id: String,
-        name: String,
-        args: Value,
-    },
-    /// Live notification carrying the completed output of a Foreground capability call.
-    CapabilityResult {
-        call_id: String,
-        name: String,
-        parts: Vec<Part>,
-        #[serde(default)]
-        is_error: bool,
-    },
-    /// Turn-scoped failure notification emitted prior to `StreamFrame::End { event_id: None }`.
-    Error {
-        code: String,
-        message: String,
-        retryable: bool,
-    },
-    /// Stream termination marker (`Some(id)` anchors a persisted `Event`; `None` closes uncommitted).
-    End {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        event_id: Option<u64>,
-    },
-}
-
 /// Data Plane cloud-to-client frame.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -95,6 +60,7 @@ pub enum DataServerFrame {
 
 /// Control Plane structured RPC request (binary uploads/downloads stream raw `BlobData` directly).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ControlRequest {
     /// Operation name (e.g. `"state.set"`, `"bot.spawn"`, `"usage.summary"`).
     pub op: String,
@@ -105,6 +71,10 @@ pub struct ControlRequest {
     /// RPC hops for instant cycle detection, hop enforcement, and distributed call tracing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_call_id: Option<String>,
+    /// Optional parent custom signal ID propagated across `Signal -> Control -> Signal` hops so
+    /// causal `signal_max_hops` limits cannot be bypassed via synchronous Control RPC bridges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_signal_id: Option<String>,
 }
 
 /// Control Plane structured RPC response.
@@ -199,18 +169,12 @@ impl ExtensionRegistration {
 
     /// Declares Control Plane `<namespace>.*` services (with optional action specs) served by this extension.
     #[must_use]
-    pub fn with_control_services(mut self, services: Vec<ControlServiceSpec>) -> Self {
-        self.control_services = services;
-        self
-    }
-
-    /// Shorthand declaring minimal Control Plane `<namespace>.*` prefixes without action schemas.
-    #[must_use]
-    pub fn with_control_namespaces(mut self, namespaces: Vec<String>) -> Self {
-        self.control_services = namespaces
-            .into_iter()
-            .map(ControlServiceSpec::new)
-            .collect();
+    pub fn with_control_services<I, S>(mut self, services: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<ControlServiceSpec>,
+    {
+        self.control_services = services.into_iter().map(Into::into).collect();
         self
     }
 }
@@ -244,13 +208,13 @@ pub enum ExtensionClientFrame {
         is_error: bool,
     },
 
-    /// Upcall #2: liveness heartbeat extending a `BeforeCapability` hook with `allow_heartbeat == true`.
+    /// Upcall #3: liveness heartbeat extending a `BeforeCapability` hook with `allow_heartbeat == true`.
     HookProgress {
         call_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<String>,
     },
-    /// Upcall #2: synchronous outcome for a previously dispatched `ExtensionServerFrame::HookInvoke`.
+    /// Upcall #3: synchronous outcome for a previously dispatched `ExtensionServerFrame::HookInvoke`.
     HookResult {
         call_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -265,7 +229,7 @@ pub enum ExtensionClientFrame {
         filter: Option<SignalFilter>,
     },
 
-    /// Upcall #4: structured JSON response for a previously dispatched `ExtensionServerFrame::ControlInvoke`.
+    /// Upcall #5: structured JSON response for a previously dispatched `ExtensionServerFrame::ControlInvoke`.
     ControlResult {
         call_id: String,
         ok: bool,
@@ -298,13 +262,13 @@ pub enum ExtensionServerFrame {
     /// Upcall #1: cancels an in-flight capability `call_id` according to its `InterruptPolicy`.
     CapabilityCancel { call_id: String },
 
-    /// Upcall #2: dispatches a synchronous boundary hook invocation to the extension.
+    /// Upcall #3: dispatches a synchronous boundary hook invocation to the extension.
     HookInvoke {
         call_id: String,
         hook_id: String,
         input: HookInput,
     },
-    /// Upcall #2: cancels an in-flight hook `call_id` on turn abort, preemption, or timeout.
+    /// Upcall #3: cancels an in-flight hook `call_id` on turn abort, preemption, or timeout.
     HookCancel { call_id: String },
 
     /// Upcall #4: delivers an asynchronous [`Signal`] matching this session's [`SignalFilter`].
@@ -315,15 +279,18 @@ pub enum ExtensionServerFrame {
         skipped: u64,
     },
 
-    /// Upcall #4: dispatches an authenticated `<namespace>.<action>` Control Plane RPC to the extension.
+    /// Upcall #5: dispatches an authenticated `<namespace>.<action>` Control Plane RPC to the extension.
     ControlInvoke {
         call_id: String,
         actor: Actor,
         namespace: String,
         action: String,
         payload: Value,
+        /// Optional parent custom signal ID propagated across `Signal -> Control -> Signal` chains.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_signal_id: Option<String>,
     },
-    /// Upcall #4: cancels an in-flight Control Plane RPC `call_id`.
+    /// Upcall #5: cancels an in-flight Control Plane RPC `call_id`.
     ControlCancel { call_id: String },
 }
 

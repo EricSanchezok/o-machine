@@ -153,6 +153,7 @@ async fn before_input_rewrites_protects_label_and_rejects_on_data_and_timeline_s
                 op: "timeline.submit".to_owned(),
                 payload: json!({ "parts": [{ "type": "text", "text": "FORBIDDEN" }] }),
                 parent_call_id: None,
+                parent_signal_id: None,
             },
             &kernel::CancelToken::new(),
         )
@@ -414,6 +415,7 @@ async fn before_capability_heartbeat_approval_extends_timeout_and_honors_cancel(
                 op: "timeline.cancel".to_owned(),
                 payload: json!({}),
                 parent_call_id: None,
+                parent_signal_id: None,
             },
             &kernel::CancelToken::new(),
         )
@@ -449,7 +451,7 @@ async fn signal_bus_emits_events_turns_usage_and_stream_without_blocking() -> Te
     let mut saw_turn_finished = false;
 
     while let Some(SignalRecv::Signal(ev)) = sub.try_recv() {
-        match ev {
+        match ev.as_ref() {
             Signal::EventAppended { .. } => saw_event = true,
             Signal::UsageRecorded { actor, .. } if actor == "foreground" => saw_usage = true,
             Signal::Stream { .. } => saw_stream = true,
@@ -475,6 +477,7 @@ async fn signal_bus_emits_events_turns_usage_and_stream_without_blocking() -> Te
                 op: "inference.generate".to_owned(),
                 payload: json!({ "prompt": "summarize" }),
                 parent_call_id: None,
+                parent_signal_id: None,
             },
             &kernel::CancelToken::new(),
         )
@@ -482,7 +485,7 @@ async fn signal_bus_emits_events_turns_usage_and_stream_without_blocking() -> Te
     assert!(infer_resp.ok);
     assert!(matches!(
         usage_only.try_recv(),
-        Some(SignalRecv::Signal(Signal::UsageRecorded { .. }))
+        Some(SignalRecv::Signal(sig)) if matches!(*sig, Signal::UsageRecorded { .. })
     ));
     Ok(())
 }
@@ -513,6 +516,7 @@ async fn ctrl(
             op: op.to_owned(),
             payload,
             parent_call_id: None,
+            parent_signal_id: None,
         },
         &kernel::CancelToken::new(),
     )
@@ -1001,7 +1005,7 @@ async fn h7_transactional_takeover_preserves_old_epoch_on_conflict_and_rejects_s
     let ext_src = SourceId::new("ext:demo")?;
 
     // Another provider owns `other-ns`; a local hook owns `("node:box", "shared")`.
-    gw.register_control_namespace("other-ns", Arc::new(DummyControlNs))?;
+    gw.register_control_service("other-ns", Arc::new(DummyControlNs))?;
     h.kernel.hooks().register(
         "node:box",
         HookMeta::new("shared", HookPoint::BeforeCapability),
@@ -1175,6 +1179,7 @@ async fn remote_control_namespace_propagates_actor_and_live_cancel() -> TestResu
                     op: "demo.slow".to_owned(),
                     payload: json!({ "step": 1 }),
                     parent_call_id: None,
+                    parent_signal_id: None,
                 },
                 &cancel_call,
             )
@@ -1310,6 +1315,7 @@ async fn ctrl_chained(
             op: op.to_owned(),
             payload,
             parent_call_id: Some(parent_call_id.to_owned()),
+            parent_signal_id: None,
         },
         &kernel::CancelToken::new(),
     )
@@ -1362,6 +1368,7 @@ async fn cross_extension_control_rpc_enforces_grants_introspection_and_cycles() 
         namespace,
         action,
         payload,
+        ..
     }) = mesh.rx_b.recv().await
     else {
         return Err("expected beta ControlInvoke".into());
@@ -1530,9 +1537,8 @@ async fn signal_emit_enforces_namespace_ownership_payload_cap_exclude_self_and_c
     assert_eq!(specs[0].owner, Some(SourceId::new("ext:memory")?));
     assert!(matches!(
         rt_sub.try_recv(),
-        Some(SignalRecv::Signal(Signal::RuntimeChanged {
-            kind: RuntimeChangeKind::Signals
-        }))
+        Some(SignalRecv::Signal(sig))
+            if matches!(*sig, Signal::RuntimeChanged { kind: RuntimeChangeKind::Signals })
     ));
 
     // Memory emits its own signal -> scheduler receives it, memory suppresses self-echo.
@@ -1547,23 +1553,27 @@ async fn signal_emit_enforces_namespace_ownership_payload_cap_exclude_self_and_c
     let receipt: proto::SignalEmitReceipt = serde_json::from_value(emit_resp.payload)?;
     assert_eq!(receipt.hop, 0);
     assert_eq!(receipt.correlation_id, receipt.id);
-    assert!(receipt.delivered_subscribers >= 2);
+    // P2-2: Exact post-filter subscriber count (memory suppressed via exclude_self -> only scheduler = 1).
+    assert_eq!(receipt.delivered_subscribers, 1);
     assert!(
         mem_sub.try_recv().is_none(),
         "exclude_self must drop self-echo"
     );
     match sched_sub.try_recv() {
-        Some(SignalRecv::Signal(Signal::Custom(sig))) => {
-            assert_eq!(sig.id, receipt.id);
-            assert_eq!(sig.name, "memory.entry.created");
-            assert_eq!(
-                sig.source,
-                proto::Actor::Extension {
-                    id: ExtensionId::new("memory")?
-                }
-            );
-            assert_eq!(sig.payload, json!({ "fact": "likes rust" }));
-        }
+        Some(SignalRecv::Signal(raw)) => match raw.as_ref() {
+            Signal::Custom(sig) => {
+                assert_eq!(sig.id, receipt.id);
+                assert_eq!(sig.name, "memory.entry.created");
+                assert_eq!(
+                    sig.source,
+                    proto::Actor::Extension {
+                        id: ExtensionId::new("memory")?
+                    }
+                );
+                assert_eq!(sig.payload, json!({ "fact": "likes rust" }));
+            }
+            other => return Err(format!("expected custom signal, got {other:?}").into()),
+        },
         other => return Err(format!("expected custom signal, got {other:?}").into()),
     }
 
@@ -1647,7 +1657,7 @@ async fn signal_emit_enforces_causal_hop_limit_and_sliding_rate_limit() -> TestR
     assert_eq!(r1.correlation_id, r0.id);
     assert_eq!(r2.correlation_id, r0.id);
 
-    // 4th emit within same minute trips deterministic rate limiter (`signal_rate_limited`).
+    // 4th emit within same minute trips deterministic rate limiter (`signal_rate_limited`) with exact retry_after_secs.
     let limited = ctrl(
         &gw,
         "tok-ext",
@@ -1656,8 +1666,25 @@ async fn signal_emit_enforces_causal_hop_limit_and_sliding_rate_limit() -> TestR
     )
     .await;
     assert!(!limited.ok && limited.payload["code"] == "signal_rate_limited");
+    assert!(limited.payload["retry_after_secs"].as_u64().unwrap_or(0) >= 1);
+    assert_eq!(h.kernel.metrics().snapshot().signal_rate_limited_total, 1);
+    assert_eq!(
+        h.kernel.metrics().snapshot().custom_signals_emitted_total,
+        3
+    );
 
-    // Advance ManualClock past 60s window -> rate limit recovers, now Hop 3 trips `signal_hop_limit_exceeded`.
+    // Clearing extension runtime state resets the signal rate-limit window immediately (P1-7).
+    gw.clear_extension_runtime_state(&ExtensionId::new("reactor")?);
+    let after_clear = ctrl(
+        &gw,
+        "tok-ext",
+        "signal.emit",
+        json!({ "name": "reactor.step", "payload": { "after_clear": true } }),
+    )
+    .await;
+    assert!(after_clear.ok, "{:?}", after_clear.payload);
+
+    // Advance ManualClock past 60s window -> now Hop 3 trips `signal_hop_limit_exceeded`.
     h.clock.advance_ms(61_000);
     let hop_err = ctrl(
         &gw,
@@ -1667,6 +1694,7 @@ async fn signal_emit_enforces_causal_hop_limit_and_sliding_rate_limit() -> TestR
     )
     .await;
     assert!(!hop_err.ok && hop_err.payload["code"] == "signal_hop_limit_exceeded");
+    assert_eq!(h.kernel.metrics().snapshot().signal_hop_rejected_total, 1);
 
     // Unknown parent_signal_id is rejected cleanly.
     let bogus = ctrl(
@@ -1677,5 +1705,290 @@ async fn signal_emit_enforces_causal_hop_limit_and_sliding_rate_limit() -> TestR
     )
     .await;
     assert!(!bogus.ok && bogus.payload["code"] == "invalid_argument");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hardening_transcript_gating_and_static_slot_quotas() -> TestResult {
+    let h = TestHarness::new();
+    let gw = h.kernel.gateway();
+    gw.set_memory_token("tok-op", TokenPolicy::full(SourceId::new("cli:op")?))?;
+
+    // P1-9: Signal-only extension without TimelineRead is denied Events/Stream/all but allowed Bots.
+    let mut watcher_perms = ExtensionPermissions::minimal(ExtensionId::new("watcher")?);
+    watcher_perms.upcalls.insert(UpcallKind::Signal);
+    gw.set_memory_token("tok-watch", TokenPolicy::extension(watcher_perms))?;
+    let watch_src = proto::event::Source::new(SourceId::new("ext:watcher")?, "extension");
+    assert!(
+        gw.connect_extension(
+            "tok-watch",
+            ExtensionRegistration::new(watch_src.clone()).with_signal_filter(SignalFilter::all()),
+        )
+        .await
+        .is_err()
+    );
+    let (w_sess, _w_rx, _) = gw
+        .connect_extension(
+            "tok-watch",
+            ExtensionRegistration::new(watch_src)
+                .with_signal_filter(SignalFilter::topics([SignalTopic::Bots])),
+        )
+        .await?;
+    assert!(
+        gw.handle_extension_frame(
+            &w_sess,
+            ExtensionClientFrame::SignalSubscribe {
+                filter: Some(SignalFilter::topics([SignalTopic::Events])),
+            },
+        )
+        .await
+        .is_err()
+    );
+    w_sess.disconnect();
+
+    // P1-6 & P2-3 & P2-6: StaticSlot preserves exposure on content-only update, enforces ext quota,
+    // and returns extension-scoped slots_count.
+    let op_put = ctrl(
+        gw,
+        "tok-op",
+        "slot.put",
+        json!({ "slot_id": "persona", "content": "v1", "exposure": "foreground" }),
+    )
+    .await;
+    assert!(op_put.ok);
+    let op_update = ctrl(
+        gw,
+        "tok-op",
+        "slot.put",
+        json!({ "slot_id": "persona", "content": "v2" }),
+    )
+    .await;
+    assert!(op_update.ok && op_update.payload["exposure"] == "foreground");
+
+    let mut prompt_perms = ExtensionPermissions::minimal(ExtensionId::new("prompter")?);
+    prompt_perms.syscalls.insert(SyscallScope::Prompt);
+    gw.set_memory_token("tok-prompt", TokenPolicy::extension(prompt_perms))?;
+    let ext_put = ctrl(
+        gw,
+        "tok-prompt",
+        "slot.put",
+        json!({ "slot_id": "notes", "content": "hi" }),
+    )
+    .await;
+    assert!(ext_put.ok);
+    assert_eq!(ext_put.payload["slots_count"], 1);
+    let too_big = ctrl(
+        gw,
+        "tok-prompt",
+        "slot.put",
+        json!({ "slot_id": "huge", "content": "x".repeat(9_000) }),
+    )
+    .await;
+    assert!(!too_big.ok && too_big.payload["code"] == "invalid_argument");
+    Ok(())
+}
+
+async fn setup_alpha_beta_extensions(
+    gw: &Arc<kernel::gateway::Gateway>,
+) -> std::result::Result<
+    (
+        kernel::gateway::ExtensionSession,
+        tokio::sync::mpsc::Receiver<ExtensionServerFrame>,
+        kernel::gateway::ExtensionSession,
+        tokio::sync::mpsc::Receiver<ExtensionServerFrame>,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    gw.set_memory_token("tok-op", TokenPolicy::full(SourceId::new("cli:op")?))?;
+    for (ext, tok) in [("alpha", "tok-a"), ("beta", "tok-b")] {
+        let mut perms = ExtensionPermissions::minimal(ExtensionId::new(ext)?);
+        perms.upcalls = [UpcallKind::Control, UpcallKind::Signal]
+            .into_iter()
+            .collect();
+        perms.control_provide.insert(ext.to_owned());
+        perms.control_call.insert("*".to_owned());
+        perms.signal_emit.insert(ext.to_owned());
+        gw.set_memory_token(tok, TokenPolicy::extension(perms))?;
+    }
+    let (sess_a, mut rx_a, _) = gw
+        .connect_extension(
+            "tok-a",
+            ExtensionRegistration::new(proto::event::Source::new(
+                SourceId::new("ext:alpha")?,
+                "extension",
+            ))
+            .with_control_services(["alpha"]),
+        )
+        .await?;
+    let (sess_b, mut rx_b, _) = gw
+        .connect_extension(
+            "tok-b",
+            ExtensionRegistration::new(proto::event::Source::new(
+                SourceId::new("ext:beta")?,
+                "extension",
+            ))
+            .with_control_services(["beta"]),
+        )
+        .await?;
+    let _ = rx_a.recv().await;
+    let _ = rx_b.recv().await;
+    Ok((sess_a, rx_a, sess_b, rx_b))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hardening_cross_channel_causal_hops_and_self_call_guard() -> TestResult {
+    let h = Arc::new(TestHarness::new());
+    let gw = Arc::clone(h.kernel.gateway());
+    let (sess_a, _rx_a, sess_b, mut rx_b) = setup_alpha_beta_extensions(&gw).await?;
+    let _ = ctrl(
+        &gw,
+        "tok-op",
+        "config.patch",
+        json!({ "signal_max_hops": 1 }),
+    )
+    .await;
+
+    // P1-8: Self-call without parent_call_id returns ControlCycleDetected immediately.
+    let self_call = ctrl(&gw, "tok-a", "alpha.ping", json!({})).await;
+    assert!(!self_call.ok && self_call.payload["code"] == "control_cycle_detected");
+
+    // P1-2: Root signal -> ControlInvoke carries parent_signal_id -> beta emits hop 1.
+    let root_sig: proto::SignalEmitReceipt = serde_json::from_value(
+        ctrl(
+            &gw,
+            "tok-a",
+            "signal.emit",
+            json!({ "name": "alpha.start", "payload": {} }),
+        )
+        .await
+        .payload,
+    )?;
+    let gw_call = Arc::clone(&gw);
+    let root_sig_id = root_sig.id.clone();
+    let hop_task = tokio::spawn(async move {
+        gw_call
+            .handle_control(
+                "tok-a",
+                ControlRequest {
+                    op: "beta.relay".to_owned(),
+                    payload: json!({}),
+                    parent_call_id: None,
+                    parent_signal_id: Some(root_sig_id),
+                },
+                &kernel::CancelToken::new(),
+            )
+            .await
+    });
+    let Some(ExtensionServerFrame::ControlInvoke {
+        call_id: b_cid,
+        parent_signal_id: got_psid,
+        ..
+    }) = rx_b.recv().await
+    else {
+        return Err("expected beta ControlInvoke".into());
+    };
+    assert_eq!(got_psid.as_deref(), Some(root_sig.id.as_str()));
+
+    let hop1_resp = gw
+        .handle_control(
+            "tok-b",
+            ControlRequest {
+                op: "signal.emit".to_owned(),
+                payload: json!({ "name": "beta.relayed", "payload": {} }),
+                parent_call_id: Some(b_cid.clone()),
+                parent_signal_id: None,
+            },
+            &kernel::CancelToken::new(),
+        )
+        .await;
+    assert!(hop1_resp.ok, "{:?}", hop1_resp.payload);
+    let hop1: proto::SignalEmitReceipt = serde_json::from_value(hop1_resp.payload)?;
+    assert_eq!(hop1.hop, 1);
+    assert_eq!(hop1.correlation_id, root_sig.id);
+
+    // P2-1: Returning error preserves real "beta.relay" (not "extension.remote").
+    gw.handle_extension_frame(
+        &sess_b,
+        ExtensionClientFrame::ControlResult {
+            call_id: b_cid,
+            ok: false,
+            payload: json!({ "code": "control_failed", "error": "boom" }),
+        },
+    )
+    .await?;
+    let relay_res = hop_task.await?;
+    assert!(!relay_res.ok);
+    assert!(
+        relay_res.payload["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("beta.relay")
+    );
+    sess_b.disconnect();
+    sess_a.disconnect();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hardening_multihop_control_cancel_cascade() -> TestResult {
+    let h = Arc::new(TestHarness::new());
+    let gw = Arc::clone(h.kernel.gateway());
+    let (sess_a, mut rx_a, sess_b, mut rx_b) = setup_alpha_beta_extensions(&gw).await?;
+
+    let outer_gw = Arc::clone(&gw);
+    let cascade_cancel = kernel::CancelToken::new();
+    let outer_cancel = cascade_cancel.clone();
+    let outer_call = tokio::spawn(async move {
+        outer_gw
+            .handle_control(
+                "tok-op",
+                ControlRequest {
+                    op: "alpha.outer".to_owned(),
+                    payload: json!({}),
+                    parent_call_id: None,
+                    parent_signal_id: None,
+                },
+                &outer_cancel,
+            )
+            .await
+    });
+    let Some(ExtensionServerFrame::ControlInvoke {
+        call_id: alpha_cid, ..
+    }) = rx_a.recv().await
+    else {
+        return Err("expected alpha ControlInvoke".into());
+    };
+    let inner_gw = Arc::clone(&gw);
+    let inner_call = tokio::spawn(async move {
+        inner_gw
+            .handle_control(
+                "tok-a",
+                ControlRequest {
+                    op: "beta.inner".to_owned(),
+                    payload: json!({}),
+                    parent_call_id: Some(alpha_cid),
+                    parent_signal_id: None,
+                },
+                &kernel::CancelToken::new(),
+            )
+            .await
+    });
+    let Some(ExtensionServerFrame::ControlInvoke {
+        call_id: beta_cid, ..
+    }) = rx_b.recv().await
+    else {
+        return Err("expected beta inner ControlInvoke".into());
+    };
+    cascade_cancel.cancel();
+    let beta_cancel_frame = tokio::time::timeout(Duration::from_secs(2), rx_b.recv()).await?;
+    assert_eq!(
+        beta_cancel_frame,
+        Some(ExtensionServerFrame::ControlCancel { call_id: beta_cid })
+    );
+    let _ = outer_call.await?;
+    let inner_res = inner_call.await?;
+    assert!(!inner_res.ok && inner_res.payload["code"] == "cancelled");
+    sess_b.disconnect();
+    sess_a.disconnect();
     Ok(())
 }

@@ -51,6 +51,7 @@ async fn call_infer(
             op: "inference.generate".to_owned(),
             payload,
             parent_call_id: None,
+            parent_signal_id: None,
         },
         cancel,
     )

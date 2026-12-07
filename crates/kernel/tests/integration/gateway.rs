@@ -18,9 +18,9 @@ use kernel::store::{
 };
 use kernel::telemetry::Telemetry;
 use kernel::{Clock, Kernel, KernelDeps, KernelError, ManualClock, StoreErrorKind};
-use proto::event::{Event, EventKind, EventStream, Part, Priority, Source};
+use proto::event::{Event, EventKind, EventStream, Part, Priority, Source, StreamFrame};
 use proto::signal::{Signal, SignalFilter, SignalTopic};
-use proto::wire::{ControlRequest, DataClientFrame, DataServerFrame, StreamFrame};
+use proto::wire::{ControlRequest, DataClientFrame, DataServerFrame};
 use proto::{Actor, BotId, ExtensionId, ExtensionPermissions, SourceId, SyscallScope};
 use serde_json::json;
 
@@ -173,6 +173,7 @@ async fn ctl(
                 op: op.to_owned(),
                 payload,
                 parent_call_id: None,
+                parent_signal_id: None,
             },
             &kernel::CancelToken::new(),
         )
@@ -907,6 +908,7 @@ fn ctrl_req(op: &str, payload: proto::Value) -> ControlRequest {
         op: op.to_owned(),
         payload,
         parent_call_id: None,
+        parent_signal_id: None,
     }
 }
 
@@ -948,7 +950,7 @@ async fn control_namespace_routes_enforces_reserved_and_drops_cleanly() -> TestR
         let handler = Arc::new(EchoControlNamespace {
             registry: Arc::clone(h.kernel.capabilities()),
         });
-        assert!(gw.register_control_namespace(bad, handler).is_err());
+        assert!(gw.register_control_service(bad, handler).is_err());
     }
 
     let ext = Arc::new(EchoControlNamespace {
@@ -956,11 +958,8 @@ async fn control_namespace_routes_enforces_reserved_and_drops_cleanly() -> TestR
     });
     let ext_weak = Arc::downgrade(&ext);
     let ext_dyn: Arc<dyn ControlNamespace> = ext;
-    gw.register_control_namespace("custom-ext", Arc::clone(&ext_dyn))?;
-    assert!(
-        gw.register_control_namespace("custom-ext", ext_dyn)
-            .is_err()
-    );
+    gw.register_control_service("custom-ext", Arc::clone(&ext_dyn))?;
+    assert!(gw.register_control_service("custom-ext", ext_dyn).is_err());
 
     let no_cancel = kernel::CancelToken::new();
     let unauth = gw
@@ -992,8 +991,8 @@ async fn control_namespace_routes_enforces_reserved_and_drops_cleanly() -> TestR
         .await;
     assert!(!bad_action.ok && bad_action.payload["code"] == "invalid_argument");
 
-    assert!(gw.unregister_control_namespace("custom-ext"));
-    assert!(!gw.unregister_control_namespace("custom-ext"));
+    assert!(gw.unregister_control_service("custom-ext"));
+    assert!(!gw.unregister_control_service("custom-ext"));
     assert!(
         ext_weak.upgrade().is_none(),
         "handler must drop on unregister"
@@ -1237,19 +1236,19 @@ async fn assert_bot_attribution_and_stream_isolation(
     let mut finished_turn = None;
     while let Some(SignalRecv::Signal(ev)) = sub_op.try_recv() {
         assert_eq!(ev.bot_id(), Some(op_bot_id.as_str()));
-        match ev {
+        match ev.as_ref() {
             Signal::Stream {
                 actor: Actor::Bot { id, .. },
                 turn_id,
                 frame,
             } => {
-                assert_eq!(id, *op_bot_id);
-                assert!(turn_id >= 1);
+                assert_eq!(id, op_bot_id);
+                assert!(*turn_id >= 1);
                 match frame {
-                    StreamFrame::Text { text } => streamed_text.push_str(&text),
+                    StreamFrame::Text { text } => streamed_text.push_str(text),
                     StreamFrame::End { event_id } => {
                         assert!(event_id.is_some());
-                        stream_end_turn = Some(turn_id);
+                        stream_end_turn = Some(*turn_id);
                     }
                     _ => {}
                 }
@@ -1260,9 +1259,9 @@ async fn assert_bot_attribution_and_stream_isolation(
                 aborted,
                 ..
             } => {
-                assert_eq!(id, *op_bot_id);
+                assert_eq!(id, op_bot_id);
                 assert!(!aborted);
-                finished_turn = Some(turn_id);
+                finished_turn = Some(*turn_id);
             }
             other => return Err(format!("unexpected filtered signal: {other:?}").into()),
         }
@@ -1601,11 +1600,10 @@ fn drain_runtime_kinds(
     sub: &mut kernel::signal::SignalSubscription,
 ) -> std::collections::BTreeSet<proto::signal::RuntimeChangeKind> {
     let mut seen = std::collections::BTreeSet::new();
-    while let Some(kernel::signal::SignalRecv::Signal(proto::signal::Signal::RuntimeChanged {
-        kind,
-    })) = sub.try_recv()
-    {
-        seen.insert(kind);
+    while let Some(kernel::signal::SignalRecv::Signal(sig)) = sub.try_recv() {
+        if let proto::signal::Signal::RuntimeChanged { kind } = *sig {
+            seen.insert(kind);
+        }
     }
     seen
 }
@@ -1614,7 +1612,7 @@ fn demo_remote_registration() -> Result<proto::wire::ExtensionRegistration, prot
     use proto::capability::{AgentExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy};
     use proto::wire::ExtensionRegistration;
     let mut reg = ExtensionRegistration::new(Source::new(SourceId::new("ext:demo")?, "extension"))
-        .with_control_namespaces(vec!["demo".to_owned()]);
+        .with_control_services(["demo"]);
     reg.capability_groups = vec![CapabilityGroup {
         name: "tools".to_owned(),
         exposure: AgentExposure::Bot,
@@ -1662,7 +1660,7 @@ async fn status_namespaces_capability_groups_runtime_signals_and_signal_stream()
     use proto::ORACLE_CONTROL_NAMESPACE;
     use proto::capability::AgentExposure;
     use proto::control::{CapabilitySnapshot, StatusSnapshot};
-    use proto::signal::{RuntimeChangeKind, SignalFilter, SignalTopic};
+    use proto::signal::{SignalFilter, SignalTopic};
 
     let h = TestHarness::new();
     setup_introspection_tokens(&h).await?;
@@ -1676,14 +1674,19 @@ async fn status_namespaces_capability_groups_runtime_signals_and_signal_stream()
         gw.open_signal_stream("tok-ext", SignalFilter::all())
             .is_err()
     );
-    let (mut obs_a, revoked_a, src_a) =
+    let (sig_sess_a, mut obs_a) =
         gw.open_signal_stream("tok-admin", SignalFilter::topics([SignalTopic::Runtime]))?;
-    let (mut obs_b, revoked_b, src_b) =
+    let (sig_sess_b, mut obs_b) =
         gw.open_signal_stream("tok-admin", SignalFilter::topics([SignalTopic::Runtime]))?;
-    assert_eq!(src_a, SourceId::new("desktop:mac")?);
-    assert_eq!(src_a, src_b);
+    let (revoked_a, revoked_b) = (
+        sig_sess_a.revoked_token().clone(),
+        sig_sess_b.revoked_token().clone(),
+    );
+    assert_eq!(sig_sess_a.source_id(), &SourceId::new("desktop:mac")?);
+    assert_eq!(sig_sess_a.source_id(), sig_sess_b.source_id());
+    assert_eq!(h.kernel.metrics().snapshot().active_signal_sessions, 2);
 
-    gw.register_host_control_namespace(
+    gw.register_host_control_service(
         ORACLE_CONTROL_NAMESPACE,
         Arc::new(EchoControlNamespace {
             registry: Arc::clone(h.kernel.capabilities()),
@@ -1696,11 +1699,14 @@ async fn status_namespaces_capability_groups_runtime_signals_and_signal_stream()
     let status: StatusSnapshot =
         serde_json::from_value(ctl(&h, "tok-admin", "status", json!({})).await.payload)?;
     let ns_pairs: Vec<(&str, Option<&str>)> = status
-        .control_namespaces
+        .control_services
         .iter()
         .map(|n| (n.namespace.as_str(), n.owner.as_ref().map(SourceId::as_str)))
         .collect();
     assert_eq!(ns_pairs, vec![("demo", Some("ext:demo")), ("oracle", None)]);
+    assert_eq!(status.metrics.active_signal_sessions, 2);
+    drop((sig_sess_a, sig_sess_b));
+    assert_eq!(h.kernel.metrics().snapshot().active_signal_sessions, 0);
 
     let caps: CapabilitySnapshot = serde_json::from_value(
         ctl(&h, "tok-admin", "capability.list", json!({}))
@@ -1737,10 +1743,19 @@ async fn status_namespaces_capability_groups_runtime_signals_and_signal_stream()
     .await;
     drop(ext_session);
 
-    let (seen_a, seen_b) = (
-        drain_runtime_kinds(&mut obs_a),
-        drain_runtime_kinds(&mut obs_b),
-    );
+    verify_runtime_signals_and_revocation(&h, &mut obs_a, &mut obs_b, &revoked_a, &revoked_b).await
+}
+
+async fn verify_runtime_signals_and_revocation(
+    h: &TestHarness,
+    obs_a: &mut kernel::signal::SignalSubscription,
+    obs_b: &mut kernel::signal::SignalSubscription,
+    revoked_a: &kernel::CancelToken,
+    revoked_b: &kernel::CancelToken,
+) -> TestResult {
+    use proto::signal::RuntimeChangeKind;
+
+    let (seen_a, seen_b) = (drain_runtime_kinds(obs_a), drain_runtime_kinds(obs_b));
     for expected in [
         RuntimeChangeKind::ControlNamespaces,
         RuntimeChangeKind::Capabilities,
@@ -1750,22 +1765,17 @@ async fn status_namespaces_capability_groups_runtime_signals_and_signal_stream()
         assert!(seen_a.contains(&expected), "obs_a missed {expected:?}");
         assert!(seen_b.contains(&expected), "obs_b missed {expected:?}");
     }
-
     let secret_denied = ctl(
-        &h,
+        h,
         "tok-admin",
         "secret.get",
         json!({ "namespace": "oracle", "key": "provider:openai" }),
     )
     .await;
     assert!(!secret_denied.ok);
-
-    // Revoking token immediately fires cancellation tokens on every open signal stream.
-    assert!(!revoked_a.is_cancelled());
-    assert!(!revoked_b.is_cancelled());
-    assert!(gw.revoke_token("admin-1").await?);
-    assert!(revoked_a.is_cancelled());
-    assert!(revoked_b.is_cancelled());
+    assert!(!revoked_a.is_cancelled() && !revoked_b.is_cancelled());
+    assert!(h.kernel.gateway().revoke_token("admin-1").await?);
+    assert!(revoked_a.is_cancelled() && revoked_b.is_cancelled());
     Ok(())
 }
 
@@ -1865,8 +1875,9 @@ async fn token_create_rotate_expiry_last_used_and_status_platform() -> TestResul
     assert_eq!(gw.purge_expired_tokens().await?, 1);
 
     // Default `grace_secs = 0` immediately revokes the previous secret and cancels signal streams.
-    let (_sub, obs_revoked, _) =
+    let (sig_sess, _sub) =
         gw.open_signal_stream(&rotated_grace.token, proto::signal::SignalFilter::default())?;
+    let obs_revoked = sig_sess.revoked_token().clone();
     assert!(!obs_revoked.is_cancelled());
     let immediate_resp = ctl(&h, &rotated_grace.token, "token.rotate", json!({})).await;
     assert!(immediate_resp.ok, "{:?}", immediate_resp.payload);
@@ -2018,8 +2029,9 @@ async fn token_put_eviction_and_dedicated_auth_maintenance_work() -> TestResult 
     )
     .await?;
 
-    let (_sub, obs_revoked, _) =
+    let (sig_sess, _sub) =
         gw.open_signal_stream("tok-ctl-only", proto::signal::SignalFilter::default())?;
+    let obs_revoked = sig_sess.revoked_token().clone();
     assert!(!obs_revoked.is_cancelled());
     let replace_resp = ctl(
         &h,
@@ -2048,8 +2060,9 @@ async fn token_put_eviction_and_dedicated_auth_maintenance_work() -> TestResult 
             ttl_secs: Some(30),
         })
         .await?;
-    let (_sub2, exp_obs_revoked, _) =
+    let (exp_sig_sess, _sub2) =
         gw.open_signal_stream(&exp_full.token, proto::signal::SignalFilter::default())?;
+    let exp_obs_revoked = exp_sig_sess.revoked_token().clone();
     let kernel_task = {
         let kernel = Arc::clone(&h.kernel);
         tokio::spawn(async move { kernel.run().await })

@@ -18,6 +18,12 @@ pub const DEFAULT_SIGNAL_MAX_HOPS: u8 = 4;
 /// Default sliding 60-second custom `signal.emit` cap per extension (`600` = 10/sec; `0` disables).
 pub const DEFAULT_SIGNAL_MAX_EMITS_PER_MINUTE: u32 = 600;
 
+/// Maximum number of `ext:<id>:*` static prompt slots a single extension may maintain.
+pub const MAX_SLOTS_PER_EXTENSION: usize = 16;
+
+/// Maximum aggregate UTF-8 byte length across all `ext:<id>:*` static prompt slots of one extension (`8 KiB`).
+pub const MAX_SLOT_BYTES_PER_EXTENSION: usize = 8_192;
+
 const fn default_control_max_hops() -> u8 {
     DEFAULT_CONTROL_MAX_HOPS
 }

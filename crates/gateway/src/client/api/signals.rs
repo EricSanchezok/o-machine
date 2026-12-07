@@ -8,7 +8,7 @@ use proto::Value;
 use proto::signal::{SignalEmitReceipt, SignalEmitRequest, SignalSummary};
 use serde_json::json;
 
-use super::{OMachineClient, decode_field, decode_value};
+use super::{ControlCallMeta, OMachineClient, decode_field, decode_value};
 use crate::error::{GatewayError, Result};
 
 /// Typed Signal Bus Control Plane operations (`signal.list`, `signal.emit`).
@@ -24,9 +24,22 @@ impl SignalsApi<'_> {
 
     /// Emits a custom [`proto::signal::Signal::Custom`] onto the unified Signal Bus (`"signal.emit"`).
     pub async fn emit(&self, req: &SignalEmitRequest) -> Result<SignalEmitReceipt> {
+        self.emit_with_meta(req, ControlCallMeta::default()).await
+    }
+
+    /// Emits a custom [`proto::signal::Signal::Custom`] while propagating explicit causal metadata
+    /// (`parent_call_id` / `parent_signal_id`) across `Signal -> Control -> Signal` chains.
+    pub async fn emit_with_meta(
+        &self,
+        req: &SignalEmitRequest,
+        meta: ControlCallMeta,
+    ) -> Result<SignalEmitReceipt> {
         let body = serde_json::to_value(req)
             .map_err(|err| GatewayError::Codec(format!("encode signal.emit request: {err}")))?;
-        let payload = self.0.control_ok("signal.emit", body).await?;
+        let payload = self
+            .0
+            .control_ok_with_meta("signal.emit", body, meta)
+            .await?;
         decode_value("signal.emit", payload)
     }
 

@@ -61,6 +61,7 @@ async fn control_rpc(
                 op: op.to_owned(),
                 payload,
                 parent_call_id: None,
+                parent_signal_id: None,
             },
             &CancelToken::new(),
         )
@@ -71,7 +72,10 @@ async fn recv_skills_changed_root(
     sub: &mut SignalSubscription,
 ) -> Result<String, Box<dyn std::error::Error>> {
     match sub.recv().await {
-        SignalRecv::Signal(Signal::SkillsChanged { root_sha256 }) => Ok(root_sha256),
+        SignalRecv::Signal(sig) => match sig.as_ref() {
+            Signal::SkillsChanged { root_sha256 } => Ok(root_sha256.clone()),
+            other => Err(format!("expected SkillsChanged signal, got {other:?}").into()),
+        },
         other => Err(format!("expected SkillsChanged signal, got {other:?}").into()),
     }
 }

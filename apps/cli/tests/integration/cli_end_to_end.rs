@@ -1105,7 +1105,8 @@ async fn cli_oracle_management_capability_list_status_namespaces_and_bot_watch()
         &status,
         ColorMode::Plain,
     );
-    assert!(status_text.contains("Control Namespaces"));
+    assert!(status_text.contains("Control Services"));
+    assert!(status_text.contains("signals"));
     assert!(status_text.contains("oracle") && status_text.contains("ext"));
     run_cli(&cli_dir_str, &["status"]).await?;
     run_cli(&cli_dir_str, &["capability", "list"]).await?;
@@ -1343,5 +1344,66 @@ async fn verify_wave1_token_lifecycle_and_platform(
     .await?;
     watch_res?;
     emit_res?;
+
+    verify_cli_hardening_slots_signal_file_and_idle_watch(cli_dir, cli_dir_str, &target).await
+}
+
+async fn verify_cli_hardening_slots_signal_file_and_idle_watch(
+    cli_dir: &std::path::Path,
+    cli_dir_str: &str,
+    target: &ConnectionTarget,
+) -> TestResult {
+    // P2-3 CLI hardening: `om slot set` preserves exposure when `--exposure` is omitted,
+    // `om signal emit --file <path>` loads JSON from disk, and `om bot watch --until-idle`
+    // exits immediately on an already-Idle Bot without TOCTOU hang.
+    run_cli(
+        cli_dir_str,
+        &["slot", "set", "style", "v1", "--exposure", "foreground"],
+    )
+    .await?;
+    run_cli(cli_dir_str, &["slot", "set", "style", "v2"]).await?;
+    let slots = target.client.slots().list().await?;
+    let style_slot = slots
+        .iter()
+        .find(|s| s.slot_id == "style")
+        .ok_or("missing style slot")?;
+    assert_eq!(style_slot.content, "v2");
+    assert_eq!(style_slot.exposure, proto::AgentExposure::Foreground);
+
+    let payload_file = cli_dir.join("signal_payload.json");
+    tokio::fs::write(&payload_file, r#"{"source":"file"}"#).await?;
+    let payload_file_str = payload_file.to_string_lossy().into_owned();
+    run_cli(
+        cli_dir_str,
+        &[
+            "signal",
+            "emit",
+            "cli-e2e.from-file",
+            "--file",
+            &payload_file_str,
+            "--json",
+        ],
+    )
+    .await?;
+
+    let idle_bot = target
+        .client
+        .bots()
+        .spawn(&sdk::BotSpawnRequest {
+            name: "idle-watch-bot".to_owned(),
+            role: "Already idle bot".to_owned(),
+            instructions: None,
+            parts: None,
+            policy: None,
+        })
+        .await?;
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        run_cli(
+            cli_dir_str,
+            &["bot", "watch", idle_bot.id.as_str(), "--until-idle"],
+        ),
+    )
+    .await??;
     Ok(())
 }

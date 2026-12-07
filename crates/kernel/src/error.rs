@@ -186,6 +186,17 @@ pub enum KernelError {
         message: String,
     },
 
+    /// Remote Control Plane handler shed load because its admission queue was saturated.
+    #[error("control '{namespace}.{action}' overloaded: {message}")]
+    ControlOverloaded {
+        /// Control Plane namespace.
+        namespace: String,
+        /// Action suffix within `namespace`.
+        action: String,
+        /// Diagnostic overload detail.
+        message: String,
+    },
+
     /// Remote Control Plane handler exceeded its execution timeout.
     #[error("control '{namespace}.{action}' timed out after {timeout_ms}ms")]
     ControlTimeout {
@@ -218,11 +229,15 @@ pub enum KernelError {
         max_hops: u8,
     },
 
-    /// Extension exceeded configured sliding 60-second custom `signal.emit` rate limit.
-    #[error("extension exceeded signal_max_emits_per_minute ({max_per_minute}); retry shortly")]
+    /// Extension or operator exceeded configured sliding 60-second custom `signal.emit` rate limit.
+    #[error(
+        "exceeded signal_max_emits_per_minute ({max_per_minute}); retry after {retry_after_secs}s"
+    )]
     SignalRateLimited {
         /// Configured sliding-window custom emit limit per minute.
         max_per_minute: u32,
+        /// Exact minimum seconds until the oldest in-window emit expires (`>= 1`).
+        retry_after_secs: u64,
     },
 
     /// Referenced specialist `Bot` does not exist in `BotStore`.
@@ -305,6 +320,7 @@ impl KernelError {
             Self::CapabilityFailed(_) => "capability_failed",
             Self::HookFailed { .. } => "hook_failed",
             Self::ControlFailed { .. } => "control_failed",
+            Self::ControlOverloaded { .. } => "overloaded",
             Self::ControlTimeout { .. } => "control_timeout",
             Self::ControlHopLimitExceeded { .. } => "control_hop_limit_exceeded",
             Self::ControlCycleDetected { .. } => "control_cycle_detected",
@@ -328,6 +344,7 @@ impl KernelError {
             Self::Oracle { kind, .. } => kind.is_retryable(),
             Self::ExtensionDisconnected { .. }
             | Self::CapabilityTimeout { .. }
+            | Self::ControlOverloaded { .. }
             | Self::ControlTimeout { .. }
             | Self::SignalRateLimited { .. }
             | Self::InboxSaturated { .. } => true,

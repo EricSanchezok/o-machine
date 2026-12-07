@@ -32,6 +32,7 @@ pub const RESERVED_CONTROL_NAMESPACES: &[&str] = &[
     "slot",
     "skill",
     "signal",
+    "control",
     "model",
     "capability",
     "hook",
@@ -540,8 +541,11 @@ impl ExtensionPermissions {
     }
 
     /// Returns `true` when this extension is authorized to call non-reserved Control Plane `op`
-    /// (`"<namespace>.<action>"`), matching either its own `control_provide` namespace or an
-    /// explicit `control_call` grant (`"*"`, `"<ns>.*"`, or `"<ns>.<action>"`).
+    /// (`"<namespace>.<action>"`) via an explicit `control_call` grant (`"*"`, `"<ns>.*"`, or
+    /// `"<ns>.<action>"`).
+    ///
+    /// Self-calls into an extension's own `control_provide` namespace are intentionally never
+    /// implicitly granted; an extension invokes its own handlers in-process rather than over HTTP.
     #[inline]
     #[must_use]
     pub fn allows_control_call(&self, op: &str) -> bool {
@@ -551,12 +555,101 @@ impl ExtensionPermissions {
         if !is_valid_control_namespace(namespace) || !is_valid_control_action(action) {
             return false;
         }
-        if self.allows_control_provide(namespace) {
-            return true;
-        }
         self.control_call.contains("*")
             || self.control_call.contains(op)
             || self.control_call.contains(&format!("{namespace}.*"))
+    }
+
+    /// Returns `true` when this extension is authorized to subscribe to transcript-carrying
+    /// Signal Bus topics (`SignalTopic::Events` or `SignalTopic::Stream`).
+    #[inline]
+    #[must_use]
+    pub fn allows_signal_transcript(&self) -> bool {
+        self.allows_upcall(UpcallKind::Signal) && self.allows_syscall(SyscallScope::TimelineRead)
+    }
+
+    /// Validates all semantic invariants of this permission boundary (single source of truth shared
+    /// by `extension.toml` manifest parsing and Control Plane `token.create` / `TokenStore` loading).
+    pub fn validate(&self) -> Result<(), String> {
+        let ext_id = &self.extension_id;
+        let has_hook = self.upcalls.contains(&UpcallKind::Hook);
+        if has_hook && self.hook_points.is_empty() {
+            return Err(
+                "permissions.upcalls containing 'hook' requires at least one entry in hook_points"
+                    .to_owned(),
+            );
+        }
+        if !has_hook && !self.hook_points.is_empty() {
+            return Err(
+                "permissions.hook_points must be empty unless 'hook' is listed in upcalls"
+                    .to_owned(),
+            );
+        }
+        let has_control = self.upcalls.contains(&UpcallKind::Control);
+        if has_control && self.control_provide.is_empty() {
+            return Err(
+                "permissions.upcalls containing 'control' requires at least one entry in control_provide"
+                    .to_owned(),
+            );
+        }
+        if !has_control && !self.control_provide.is_empty() {
+            return Err(
+                "permissions.control_provide must be empty unless 'control' is listed in upcalls"
+                    .to_owned(),
+            );
+        }
+        let prefix = format!("{ext_id}-");
+        for ns in &self.control_provide {
+            if !is_valid_control_namespace(ns) {
+                return Err(format!(
+                    "invalid or reserved control namespace '{ns}' in permissions.control_provide"
+                ));
+            }
+            if ns != ext_id.as_str() && !ns.starts_with(&prefix) {
+                return Err(format!(
+                    "control namespace '{ns}' must equal extension.id '{ext_id}' or start with '{prefix}'"
+                ));
+            }
+        }
+        for pattern in &self.control_call {
+            if !is_valid_control_call_pattern(pattern) {
+                return Err(format!(
+                    "invalid or reserved control call pattern '{pattern}' in permissions.control_call (expected '*', '<ns>.*', or '<ns>.<action>' on non-reserved namespaces)"
+                ));
+            }
+        }
+        for ns in &self.signal_emit {
+            if !is_valid_signal_namespace(ns) {
+                return Err(format!(
+                    "invalid or reserved signal namespace '{ns}' in permissions.signal_emit"
+                ));
+            }
+            if ns != ext_id.as_str() && !ns.starts_with(&prefix) {
+                return Err(format!(
+                    "signal namespace '{ns}' must equal extension.id '{ext_id}' or start with '{prefix}'"
+                ));
+            }
+        }
+        let has_inference = self.syscalls.contains(&SyscallScope::Inference);
+        if !has_inference && !self.inference_models.is_empty() {
+            return Err(
+                "permissions.inference_models must be empty unless 'inference' is listed in syscalls"
+                    .to_owned(),
+            );
+        }
+        for model in &self.inference_models {
+            let trimmed = model.trim();
+            if trimmed.is_empty()
+                || trimmed != model
+                || trimmed.len() > 128
+                || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+            {
+                return Err(format!(
+                    "invalid model identifier '{model}' in permissions.inference_models"
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Returns `true` when this extension is authorized to emit custom signal `name`

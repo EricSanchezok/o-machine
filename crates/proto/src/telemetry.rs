@@ -101,6 +101,18 @@ pub struct MetricsSnapshot {
     pub active_data_sessions: u64,
     /// Currently connected Extension Plane sessions (local extensions and remote device nodes).
     pub active_extension_sessions: u64,
+    /// Currently connected non-exclusive Signal Bus sessions (`WS /v1/signal`).
+    #[serde(default)]
+    pub active_signal_sessions: u64,
+    /// Cumulative custom signals successfully emitted via `"signal.emit"` since boot.
+    #[serde(default)]
+    pub custom_signals_emitted_total: u64,
+    /// Cumulative `"signal.emit"` calls rejected by `signal_max_emits_per_minute` since boot.
+    #[serde(default)]
+    pub signal_rate_limited_total: u64,
+    /// Cumulative `"signal.emit"` calls rejected by `signal_max_hops` since boot.
+    #[serde(default)]
+    pub signal_hop_rejected_total: u64,
     /// Cumulative transient `DataServerFrame::Stream` frames dropped due to slow client buffers.
     pub dropped_stream_frames_total: u64,
     /// Cumulative `Oracle` inference calls completed since boot.

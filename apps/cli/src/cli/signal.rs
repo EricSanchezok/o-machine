@@ -4,13 +4,17 @@
 
 //! Unified Signal Bus subcommands: `om signal { list | emit | watch }`.
 
+use std::path::PathBuf;
+
 use clap::{Args, Subcommand, ValueEnum};
 use host::theme::{ColorMode, muted, render_header, render_kv_table, success_badge, warning_badge};
 use proto::BotId;
+use proto::event::StreamFrame;
 use proto::signal::{Signal, SignalFilter, SignalTopic};
-use proto::wire::{SignalServerFrame, StreamFrame};
+use proto::wire::SignalServerFrame;
 use sdk::{OMachineClient, SignalEmitRequest};
 use serde_json::{Value, json};
+use tokio::io::AsyncReadExt as _;
 
 use crate::cli::ui::{print_json, print_signal_specs_table, truncate_single_line};
 use crate::env::detect_color_mode;
@@ -33,9 +37,13 @@ pub enum SignalCommand {
 pub struct SignalEmitArgs {
     /// Hierarchical custom signal name (`<namespace>.<event>`, e.g. `demo.ping`).
     pub name: String,
-    /// Optional JSON payload (defaults to `{}`).
+    /// Optional inline JSON payload (conflicts with `--file`; defaults to `{}`).
+    #[arg(conflicts_with = "file")]
     pub payload: Option<String>,
-    /// Optional parent custom signal ID (`sig_<n>`) for causal chain propagation.
+    /// Read JSON payload from a local file or `-` for `stdin` (conflicts with positional payload).
+    #[arg(long, conflicts_with = "payload")]
+    pub file: Option<PathBuf>,
+    /// Optional parent custom signal ID (`sig_<boot>_<n>`) for causal chain propagation.
     #[arg(long)]
     pub parent: Option<String>,
 }
@@ -128,7 +136,29 @@ async fn handle_signal_emit(
     args: SignalEmitArgs,
     json_out: bool,
 ) -> Result<()> {
-    let payload: Value = match args.payload {
+    let raw_payload = if let Some(path) = &args.file {
+        if path.as_os_str() == "-" {
+            let mut buf = String::new();
+            tokio::io::stdin()
+                .read_to_string(&mut buf)
+                .await
+                .map_err(|err| {
+                    CliError::InvalidArgument(format!("cannot read payload from stdin: {err}"))
+                })?;
+            Some(buf)
+        } else {
+            let text = tokio::fs::read_to_string(path).await.map_err(|err| {
+                CliError::InvalidArgument(format!(
+                    "cannot read payload file '{}': {err}",
+                    path.display()
+                ))
+            })?;
+            Some(text)
+        }
+    } else {
+        args.payload
+    };
+    let payload: Value = match raw_payload {
         Some(raw) => serde_json::from_str(&raw)
             .map_err(|err| CliError::InvalidArgument(format!("invalid JSON payload: {err}")))?,
         None => json!({}),

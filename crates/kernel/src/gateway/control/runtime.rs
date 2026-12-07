@@ -23,7 +23,7 @@ pub(super) async fn dispatch(gw: &Gateway, op: &str, payload: Value) -> Result<V
             "capabilities": gw.capabilities.online_capabilities().as_ref(),
             "bot_claims": gw.capabilities.bot_group_claims().as_ref(),
             "models": gw.oracle.models(),
-            "control_namespaces": gw.list_control_namespaces(),
+            "control_services": gw.list_control_services(),
         })),
         "config.get" => Ok(json!({ "config": gw.live_config.view() })),
         "config.patch" => handle_config_patch(gw, payload).await,

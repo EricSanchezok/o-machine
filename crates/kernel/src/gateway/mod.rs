@@ -11,19 +11,21 @@ mod data;
 mod extension;
 mod identity;
 mod pairing;
+mod signal;
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, RwLock};
 
 use proto::control::{
-    ControlActionSpec, ControlNamespaceSummary, ControlServiceSpec, ControlServiceSummary,
+    ControlActionSpec, ControlServiceSpec, ControlServiceSummary, MAX_CONTROL_ACTIONS_PER_SERVICE,
+    MAX_CONTROL_DESCRIPTION_BYTES, MAX_CONTROL_SCHEMA_BYTES, MAX_CONTROL_SERVICES_PER_EXTENSION,
 };
 use proto::event::BlobData;
-use proto::permissions::{is_valid_control_action, is_valid_signal_name};
-use proto::signal::{RuntimeChangeKind, Signal, SignalFilter, SignalSpec, SignalSummary};
+use proto::permissions::is_valid_control_action;
+use proto::signal::{RuntimeChangeKind, Signal};
 use proto::wire::{ControlRequest, ControlResponse};
-use proto::{BlobId, Bytes, ExtensionId, SourceId, SyscallScope};
+use proto::{AgentExposure, BlobId, Bytes, ExtensionId, SourceId, SyscallScope};
 use serde_json::json;
 
 use crate::bot::BotPool;
@@ -34,18 +36,19 @@ use crate::error::{KernelError, Result};
 use crate::gateway::auth::{TOKEN_STATE_PREFIX, TokenStore};
 use crate::gateway::control::{
     ExtensionInferenceLimiter, SignalCausalTracker, SignalEmitLimiter, dispatch_control_op,
-    is_public_readonly_control_op,
+    is_public_readonly_control_op, json_serialized_len_bounded,
 };
 use crate::gateway::data::{ActiveForegroundTurn, DataPlaneState};
 use crate::gateway::extension::ExtensionPlaneState;
 use crate::gateway::identity::{IDENTITY_LOG_STATE_KEY, IDENTITY_PROFILE_STATE_KEY, LiveIdentity};
 use crate::gateway::pairing::{PAIRING_STATE_PREFIX, PairingStore};
+use crate::gateway::signal::SignalCatalog;
 use crate::hook::HookRegistry;
 use crate::oracle::{InferCaller, Oracle};
 use crate::runtime::{
     LiveConfig, PriorityInbox, RuntimeConfigPatch, RuntimeConfigView, StaticSlot,
 };
-use crate::signal::{SignalBus, SignalSubscription};
+use crate::signal::SignalBus;
 use crate::skill::SkillRegistry;
 use crate::store::{BlobMeta, BlobStore, BlobWriter, EventStore, SecretStore, StateStore};
 use crate::telemetry::{RuntimeMetrics, Telemetry};
@@ -58,6 +61,7 @@ pub use data::DataSession;
 pub use extension::{ExtensionFrameAction, ExtensionSession};
 pub use identity::IdentitySink;
 pub use pairing::{DEFAULT_PAIRING_TTL, MAX_PAIRING_TTL, MIN_PAIRING_TTL, PairingPolicy};
+pub use signal::SignalSession;
 
 pub(crate) use data::pending_channel_key;
 
@@ -86,17 +90,11 @@ pub(crate) struct GatewayInit {
     pub(crate) live_config: Arc<LiveConfig>,
 }
 
-struct ControlNamespaceEntry {
+struct ControlServiceEntry {
     handler: Arc<dyn ControlNamespace>,
     owner_node: Option<(SourceId, u64)>,
     description: Option<String>,
     actions: Vec<ControlActionSpec>,
-}
-
-struct SignalSpecEntry {
-    owner_node: Option<(SourceId, u64)>,
-    description: String,
-    payload_schema: Option<proto::Value>,
 }
 
 /// Pure-Rust transport-agnostic gateway routing Data, Control, and Extension planes.
@@ -120,8 +118,8 @@ pub struct Gateway {
     pairings: PairingStore,
     identity: RwLock<Option<LiveIdentity>>,
     identity_sink: RwLock<Option<Arc<dyn IdentitySink>>>,
-    control_namespaces: RwLock<HashMap<String, ControlNamespaceEntry>>,
-    signal_specs: RwLock<HashMap<String, SignalSpecEntry>>,
+    control_services: RwLock<HashMap<String, ControlServiceEntry>>,
+    signal_catalog: SignalCatalog,
     identity_op_lock: tokio::sync::Mutex<()>,
     config_op_lock: tokio::sync::Mutex<()>,
     data_plane: RwLock<DataPlaneState>,
@@ -179,8 +177,8 @@ impl Gateway {
             pairings: PairingStore::new(),
             identity: RwLock::new(None),
             identity_sink: RwLock::new(None),
-            control_namespaces: RwLock::new(HashMap::new()),
-            signal_specs: RwLock::new(HashMap::new()),
+            control_services: RwLock::new(HashMap::new()),
+            signal_catalog: SignalCatalog::default(),
             identity_op_lock: tokio::sync::Mutex::new(()),
             config_op_lock: tokio::sync::Mutex::new(()),
             data_plane: RwLock::new(DataPlaneState::default()),
@@ -253,13 +251,35 @@ impl Gateway {
 
     /// Durably upserts a single `Zone 0C` / `Zone B0D` [`StaticSlot`] by `slot_id`.
     pub async fn put_static_slot(&self, slot: StaticSlot) -> Result<usize> {
-        let id = slot.slot_id.trim();
-        if id.is_empty() {
-            return Err(KernelError::InvalidArgument(
-                "static slot 'slot_id' must not be empty".to_owned(),
-            ));
+        let (_, count) = self
+            .upsert_static_slot_scoped(
+                slot.slot_id,
+                slot.content,
+                Some(slot.exposure),
+                None,
+                usize::MAX,
+                usize::MAX,
+            )
+            .await?;
+        Ok(count)
+    }
+
+    pub(super) async fn upsert_static_slot_scoped(
+        &self,
+        slot_id: String,
+        content: String,
+        explicit_exposure: Option<AgentExposure>,
+        ext_prefix: Option<&str>,
+        max_ext_slots: usize,
+        max_ext_bytes: usize,
+    ) -> Result<(AgentExposure, usize)> {
+        let id = slot_id.trim();
+        if id.is_empty() || id.len() > proto::policy::MAX_SLOT_ID_LEN {
+            return Err(KernelError::InvalidArgument(format!(
+                "static slot 'slot_id' must be 1..={} bytes",
+                proto::policy::MAX_SLOT_ID_LEN
+            )));
         }
-        let clean = StaticSlot::new(id, slot.content).with_exposure(slot.exposure);
         let _guard = self.config_op_lock.lock().await;
         let mut by_id: std::collections::BTreeMap<String, StaticSlot> = self
             .live_config
@@ -269,11 +289,37 @@ impl Gateway {
             .cloned()
             .map(|s| (s.slot_id.clone(), s))
             .collect();
+        let exposure = explicit_exposure
+            .or_else(|| by_id.get(id).map(|existing| existing.exposure))
+            .unwrap_or(AgentExposure::Both);
+        let clean = StaticSlot::new(id, content).with_exposure(exposure);
         by_id.insert(clean.slot_id.clone(), clean);
+
+        let scoped_count = if let Some(prefix) = ext_prefix {
+            let mut ext_slots = 0_usize;
+            let mut ext_bytes = 0_usize;
+            for slot in by_id.values().filter(|s| s.slot_id.starts_with(prefix)) {
+                ext_slots = ext_slots.saturating_add(1);
+                ext_bytes = ext_bytes.saturating_add(slot.content.trim().len());
+            }
+            if ext_slots > max_ext_slots {
+                return Err(KernelError::InvalidArgument(format!(
+                    "extension static slots exceed quota of {max_ext_slots} slots"
+                )));
+            }
+            if ext_bytes > max_ext_bytes {
+                return Err(KernelError::InvalidArgument(format!(
+                    "extension static slots ({ext_bytes} bytes) exceed quota of {max_ext_bytes} bytes"
+                )));
+            }
+            ext_slots
+        } else {
+            by_id.len()
+        };
+
         let next_slots: Vec<StaticSlot> = by_id.into_values().collect();
-        let count = next_slots.len();
         self.persist_and_replace_slots_locked(next_slots).await?;
-        Ok(count)
+        Ok((exposure, scoped_count))
     }
 
     /// Durably removes a [`StaticSlot`] by `slot_id`, returning `true` if one existed.
@@ -475,45 +521,27 @@ impl Gateway {
         self.blobs.get_range(id, offset, limit).await
     }
 
-    /// Registers an extension [`ControlNamespace`] under `<namespace>.*` (rejecting invalid,
-    /// reserved built-in, or already-registered namespaces).
-    pub fn register_control_namespace(
-        &self,
-        namespace: impl Into<String>,
-        handler: Arc<dyn ControlNamespace>,
-    ) -> Result<()> {
-        self.insert_control_namespace(ControlServiceSpec::new(namespace), handler, None, false)
-    }
-
-    /// Registers an extension [`ControlNamespace`] with declarative description and action metadata.
+    /// Registers a non-reserved extension Control Plane service under `<namespace>.*`
+    /// (accepting either a namespace `&str`/`String` or a rich [`ControlServiceSpec`]).
     pub fn register_control_service(
         &self,
-        spec: ControlServiceSpec,
+        spec: impl Into<ControlServiceSpec>,
         handler: Arc<dyn ControlNamespace>,
     ) -> Result<()> {
-        self.insert_control_namespace(spec, handler, None, false)
+        self.insert_control_service(spec.into(), handler, None, false)
     }
 
-    /// Registers a trusted host-owned [`ControlNamespace`] (such as `"ext"` for `oms ExtensionHost`),
+    /// Registers a trusted host-owned Control Plane service (such as `"ext"` or `"oracle"`),
     /// permitting reserved host namespaces while keeping them unreachable to extension registration.
-    pub fn register_host_control_namespace(
-        &self,
-        namespace: impl Into<String>,
-        handler: Arc<dyn ControlNamespace>,
-    ) -> Result<()> {
-        self.insert_control_namespace(ControlServiceSpec::new(namespace), handler, None, true)
-    }
-
-    /// Registers a trusted host-owned [`ControlNamespace`] with declarative metadata for `control.list`.
     pub fn register_host_control_service(
         &self,
-        spec: ControlServiceSpec,
+        spec: impl Into<ControlServiceSpec>,
         handler: Arc<dyn ControlNamespace>,
     ) -> Result<()> {
-        self.insert_control_namespace(spec, handler, None, true)
+        self.insert_control_service(spec.into(), handler, None, true)
     }
 
-    fn insert_control_namespace(
+    fn insert_control_service(
         &self,
         spec: ControlServiceSpec,
         handler: Arc<dyn ControlNamespace>,
@@ -535,10 +563,10 @@ impl Gateway {
                 "invalid or reserved control namespace '{namespace}'"
             )));
         }
-        validate_control_actions(&namespace, &spec.actions)?;
+        validate_control_service_metadata(&namespace, spec.description.as_deref(), &spec.actions)?;
         {
             let mut map = self
-                .control_namespaces
+                .control_services
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if map.contains_key(&namespace) {
@@ -548,7 +576,7 @@ impl Gateway {
             }
             map.insert(
                 namespace,
-                ControlNamespaceEntry {
+                ControlServiceEntry {
                     handler,
                     owner_node,
                     description: normalize_opt_desc(spec.description),
@@ -560,10 +588,10 @@ impl Gateway {
         Ok(())
     }
 
-    /// Unregisters a previously mounted extension [`ControlNamespace`], returning `true` if present.
-    pub fn unregister_control_namespace(&self, namespace: &str) -> bool {
+    /// Unregisters a previously mounted Control Plane service, returning `true` if present.
+    pub fn unregister_control_service(&self, namespace: &str) -> bool {
         let removed = self
-            .control_namespaces
+            .control_services
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(namespace)
@@ -574,29 +602,12 @@ impl Gateway {
         removed
     }
 
-    /// Lists all currently online Control Plane namespaces sorted deterministically by name.
-    #[must_use]
-    pub fn list_control_namespaces(&self) -> Vec<ControlNamespaceSummary> {
-        let mut out: Vec<ControlNamespaceSummary> = self
-            .control_namespaces
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .map(|(namespace, entry)| ControlNamespaceSummary {
-                namespace: namespace.clone(),
-                owner: entry.owner_node.as_ref().map(|(src, _)| src.clone()),
-                description: entry.description.clone(),
-            })
-            .collect();
-        out.sort_by(|a, b| a.namespace.cmp(&b.namespace));
-        out
-    }
-
-    /// Lists all online Control Plane services with declared actions and JSON Schemas (`"control.list"`).
+    /// Lists all online Control Plane services with declared actions and JSON Schemas
+    /// (`"status"` and `"control.list"`), sorted deterministically by namespace.
     #[must_use]
     pub fn list_control_services(&self) -> Vec<ControlServiceSummary> {
         let mut out: Vec<ControlServiceSummary> = self
-            .control_namespaces
+            .control_services
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
@@ -611,174 +622,20 @@ impl Gateway {
         out
     }
 
-    /// Lists all online declared custom signal specs (`"signal.list"`), sorted by signal name.
-    #[must_use]
-    pub fn list_signal_specs(&self) -> Vec<SignalSummary> {
-        let mut out: Vec<SignalSummary> = self
-            .signal_specs
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .map(|(name, entry)| SignalSummary {
-                name: name.clone(),
-                owner: entry.owner_node.as_ref().map(|(src, _)| src.clone()),
-                description: entry.description.clone(),
-                payload_schema: entry.payload_schema.clone(),
-            })
-            .collect();
-        out.sort_by(|a, b| a.name.cmp(&b.name));
-        out
-    }
-
-    /// Opens a non-exclusive Control Plane signal stream (`WS /v1/signal`).
-    ///
-    /// Requires an operator or paired-device token with `planes.control == true` and rejects
-    /// extension tokens (extensions continue using least-privilege `WS /v1/extension`).
-    pub fn open_signal_stream(
-        &self,
-        token: &str,
-        filter: SignalFilter,
-    ) -> Result<(SignalSubscription, CancelToken, SourceId)> {
-        let auth = self
-            .tokens
-            .authenticate_with_revocation(token, self.clock.now_ms())?;
-        if !auth.policy.planes.control || auth.policy.extension.is_some() {
-            return Err(KernelError::Unauthorized(format!(
-                "token for '{}' lacks control signal stream permission",
-                auth.policy.source_id
-            )));
-        }
-        filter.validate().map_err(KernelError::InvalidArgument)?;
-        let actor = auth.policy.to_actor();
-        Ok((
-            self.signals.subscribe_for(filter, Some(actor)),
-            auth.revoked,
-            auth.policy.source_id,
-        ))
-    }
-
-    /// Replaces the [`SignalFilter`] on an already-authenticated Control Plane signal stream.
-    pub fn resubscribe_signals(
-        &self,
-        source_id: &SourceId,
-        filter: SignalFilter,
-    ) -> Result<SignalSubscription> {
-        filter.validate().map_err(KernelError::InvalidArgument)?;
-        Ok(self.signals.subscribe_for(
-            filter,
-            Some(proto::Actor::Control {
-                source_id: source_id.clone(),
-            }),
-        ))
-    }
-
     pub(super) fn notify_runtime_changed(&self, kind: RuntimeChangeKind) {
         self.signals
             .publish_fact_with(|| Signal::RuntimeChanged { kind });
     }
 
-    pub(super) fn validate_remote_signal_specs(
-        &self,
-        source_id: &SourceId,
-        specs: &[SignalSpec],
-    ) -> Result<()> {
-        let mut seen = std::collections::HashSet::with_capacity(specs.len());
-        let map = self
-            .signal_specs
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for spec in specs {
-            if !is_valid_signal_name(&spec.name) {
-                return Err(KernelError::InvalidArgument(format!(
-                    "invalid or reserved signal name '{}' in registration",
-                    spec.name
-                )));
-            }
-            if !seen.insert(spec.name.as_str()) {
-                return Err(KernelError::InvalidArgument(format!(
-                    "duplicate signal spec '{}' in registration",
-                    spec.name
-                )));
-            }
-            if let Some(existing) = map.get(&spec.name) {
-                let owned_by_same =
-                    matches!(&existing.owner_node, Some((owner, _)) if owner == source_id);
-                if !owned_by_same {
-                    return Err(KernelError::InvalidArgument(format!(
-                        "signal '{}' is already declared by another provider",
-                        spec.name
-                    )));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn replace_remote_signal_specs(
-        &self,
-        source_id: &SourceId,
-        epoch: u64,
-        specs: Vec<SignalSpec>,
-    ) {
-        let changed = {
-            let mut map = self
-                .signal_specs
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let had_existing = map
-                .values()
-                .any(|entry| matches!(&entry.owner_node, Some((owner, _)) if owner == source_id));
-            let has_new = !specs.is_empty();
-            map.retain(
-                |_, entry| !matches!(&entry.owner_node, Some((owner, _)) if owner == source_id),
-            );
-            for spec in specs {
-                map.insert(
-                    spec.name,
-                    SignalSpecEntry {
-                        owner_node: Some((source_id.clone(), epoch)),
-                        description: spec.description.trim().to_owned(),
-                        payload_schema: spec.payload_schema,
-                    },
-                );
-            }
-            had_existing || has_new
-        };
-        if changed {
-            self.notify_runtime_changed(RuntimeChangeKind::Signals);
-        }
-    }
-
-    pub(super) fn unregister_remote_signal_specs(&self, source_id: &SourceId, epoch: u64) -> usize {
-        let removed = {
-            let mut map = self
-                .signal_specs
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let before = map.len();
-            map.retain(|_, entry| {
-                !matches!(
-                    &entry.owner_node,
-                    Some((owner, ep)) if owner == source_id && *ep == epoch
-                )
-            });
-            before.saturating_sub(map.len())
-        };
-        if removed > 0 {
-            self.notify_runtime_changed(RuntimeChangeKind::Signals);
-        }
-        removed
-    }
-
-    /// Atomically removes every remote [`ControlNamespace`] owned by `(source_id, epoch)`.
-    pub(super) fn unregister_remote_control_namespaces(
+    /// Atomically removes every remote Control Plane service owned by `(source_id, epoch)`.
+    pub(super) fn unregister_remote_control_services(
         &self,
         source_id: &SourceId,
         epoch: u64,
     ) -> usize {
         let removed = {
             let mut map = self
-                .control_namespaces
+                .control_services
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let before = map.len();
@@ -801,9 +658,14 @@ impl Gateway {
         source_id: &SourceId,
         services: &[ControlServiceSpec],
     ) -> Result<()> {
+        if services.len() > MAX_CONTROL_SERVICES_PER_EXTENSION {
+            return Err(KernelError::InvalidArgument(format!(
+                "control_services exceeds maximum of {MAX_CONTROL_SERVICES_PER_EXTENSION} entries per extension"
+            )));
+        }
         let mut seen = std::collections::HashSet::with_capacity(services.len());
         let map = self
-            .control_namespaces
+            .control_services
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for svc in services {
@@ -818,7 +680,7 @@ impl Gateway {
                     "duplicate control namespace '{ns}' in registration"
                 )));
             }
-            validate_control_actions(ns, &svc.actions)?;
+            validate_control_service_metadata(ns, svc.description.as_deref(), &svc.actions)?;
             if let Some(existing) = map.get(ns) {
                 let owned_by_same =
                     matches!(&existing.owner_node, Some((owner, _)) if owner == source_id);
@@ -832,7 +694,7 @@ impl Gateway {
         Ok(())
     }
 
-    pub(super) fn replace_remote_control_namespaces(
+    pub(super) fn replace_remote_control_services(
         &self,
         source_id: &SourceId,
         epoch: u64,
@@ -840,7 +702,7 @@ impl Gateway {
     ) -> Result<()> {
         let changed = {
             let mut map = self
-                .control_namespaces
+                .control_services
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for (spec, _) in &entries {
@@ -850,7 +712,7 @@ impl Gateway {
                         "invalid or reserved control namespace '{ns}'"
                     )));
                 }
-                validate_control_actions(ns, &spec.actions)?;
+                validate_control_service_metadata(ns, spec.description.as_deref(), &spec.actions)?;
                 if let Some(existing) = map.get(ns) {
                     let owned_by_same =
                         matches!(&existing.owner_node, Some((owner, _)) if owner == source_id);
@@ -871,7 +733,7 @@ impl Gateway {
             for (spec, handler) in entries {
                 map.insert(
                     spec.namespace,
-                    ControlNamespaceEntry {
+                    ControlServiceEntry {
                         handler,
                         owner_node: Some((source_id.clone(), epoch)),
                         description: normalize_opt_desc(spec.description),
@@ -887,11 +749,11 @@ impl Gateway {
         Ok(())
     }
 
-    pub(super) fn resolve_control_namespace_entry(
+    pub(super) fn resolve_control_service_entry(
         &self,
         namespace: &str,
     ) -> Option<(Arc<dyn ControlNamespace>, Option<SourceId>)> {
-        self.control_namespaces
+        self.control_services
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(namespace)
@@ -903,13 +765,15 @@ impl Gateway {
             })
     }
 
-    /// Clears in-memory `inference.generate` rate/budget tracking state for an uninstalled extension.
-    pub fn clear_extension_inference_state(&self, id: &ExtensionId) {
+    /// Clears all in-memory per-extension guardrail state (both `inference.generate` and
+    /// `signal.emit` rate/budget windows) when an extension is uninstalled.
+    pub fn clear_extension_runtime_state(&self, id: &ExtensionId) {
         self.inference_limiter.clear_extension(id);
+        self.signal_emit_limiter.clear_source(&id.source_id());
     }
 
     /// Executes an authenticated Control Plane structured RPC request, propagating `cancel` and
-    /// bearer-token / extension-session revocation into long-running handlers such as `inference.generate`.
+    /// bearer-token / extension-session revocation into long-running handlers.
     pub async fn handle_control(
         &self,
         token: &str,
@@ -918,16 +782,7 @@ impl Gateway {
     ) -> ControlResponse {
         let caller = match self.require_control_permission_with_revocation(token, &req.op) {
             Ok(auth) => auth,
-            Err(err) => {
-                return ControlResponse {
-                    ok: false,
-                    payload: json!({
-                        "code": err.code(),
-                        "retryable": err.is_retryable(),
-                        "error": err.to_string(),
-                    }),
-                };
-            }
+            Err(err) => return control_error_response(&err),
         };
 
         match dispatch_control_op(
@@ -937,18 +792,12 @@ impl Gateway {
             &req.op,
             req.payload,
             req.parent_call_id.as_deref(),
+            req.parent_signal_id.as_deref(),
         )
         .await
         {
             Ok(payload) => ControlResponse { ok: true, payload },
-            Err(err) => ControlResponse {
-                ok: false,
-                payload: json!({
-                    "code": err.code(),
-                    "retryable": err.is_retryable(),
-                    "error": err.to_string(),
-                }),
-            },
+            Err(err) => control_error_response(&err),
         }
     }
 
@@ -973,6 +822,22 @@ impl Gateway {
     }
 }
 
+fn control_error_response(err: &KernelError) -> ControlResponse {
+    let mut payload = json!({
+        "code": err.code(),
+        "retryable": err.is_retryable(),
+        "error": err.to_string(),
+    });
+    if let KernelError::SignalRateLimited {
+        retry_after_secs, ..
+    } = err
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("retry_after_secs".to_owned(), json!(retry_after_secs));
+    }
+    ControlResponse { ok: false, payload }
+}
+
 fn normalize_opt_desc(raw: Option<String>) -> Option<String> {
     raw.and_then(|s| {
         let trimmed = s.trim();
@@ -980,12 +845,42 @@ fn normalize_opt_desc(raw: Option<String>) -> Option<String> {
     })
 }
 
-fn validate_control_actions(namespace: &str, actions: &[ControlActionSpec]) -> Result<()> {
+fn validate_control_service_metadata(
+    namespace: &str,
+    description: Option<&str>,
+    actions: &[ControlActionSpec],
+) -> Result<()> {
+    if let Some(desc) = description
+        && desc.trim().len() > MAX_CONTROL_DESCRIPTION_BYTES
+    {
+        return Err(KernelError::InvalidArgument(format!(
+            "control service '{namespace}' description exceeds maximum of {MAX_CONTROL_DESCRIPTION_BYTES} bytes"
+        )));
+    }
+    if actions.len() > MAX_CONTROL_ACTIONS_PER_SERVICE {
+        return Err(KernelError::InvalidArgument(format!(
+            "control service '{namespace}' exceeds maximum of {MAX_CONTROL_ACTIONS_PER_SERVICE} actions"
+        )));
+    }
     let mut seen = std::collections::HashSet::with_capacity(actions.len());
     for action in actions {
         if !is_valid_control_action(&action.name) {
             return Err(KernelError::InvalidArgument(format!(
                 "invalid control action '{}' in service '{namespace}'",
+                action.name
+            )));
+        }
+        if action.description.trim().len() > MAX_CONTROL_DESCRIPTION_BYTES {
+            return Err(KernelError::InvalidArgument(format!(
+                "control action '{namespace}.{}' description exceeds maximum of {MAX_CONTROL_DESCRIPTION_BYTES} bytes",
+                action.name
+            )));
+        }
+        if let Some(schema) = &action.input_schema
+            && json_serialized_len_bounded(schema, MAX_CONTROL_SCHEMA_BYTES).is_err()
+        {
+            return Err(KernelError::InvalidArgument(format!(
+                "control action '{namespace}.{}' input_schema exceeds maximum of {MAX_CONTROL_SCHEMA_BYTES} bytes",
                 action.name
             )));
         }

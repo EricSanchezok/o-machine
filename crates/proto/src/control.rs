@@ -15,8 +15,21 @@ use crate::store::BotSummary;
 use crate::telemetry::MetricsSnapshot;
 use crate::{Map, Value};
 
+/// Maximum number of Control Plane services one extension may register simultaneously.
+pub const MAX_CONTROL_SERVICES_PER_EXTENSION: usize = 16;
+
+/// Maximum number of introspectable actions one [`ControlServiceSpec`] may declare.
+pub const MAX_CONTROL_ACTIONS_PER_SERVICE: usize = 64;
+
+/// Maximum UTF-8 byte length of a [`ControlServiceSpec`] or [`ControlActionSpec`] description.
+pub const MAX_CONTROL_DESCRIPTION_BYTES: usize = 512;
+
+/// Maximum serialized JSON byte length of a [`ControlActionSpec::input_schema`] (`16 KiB`).
+pub const MAX_CONTROL_SCHEMA_BYTES: usize = 16_384;
+
 /// Machine-readable contract describing a single `<namespace>.<action>` Control Plane RPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ControlActionSpec {
     /// Action suffix after `<namespace>.` (e.g. `"upsert"`, `"delete"`, `"list_servers"`).
     pub name: String,
@@ -49,6 +62,7 @@ impl ControlActionSpec {
 
 /// Declarative registration contract for a Control Plane namespace exposed by an extension.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ControlServiceSpec {
     /// Non-reserved Control Plane namespace prefix (e.g. `"mcp"`, `"workspace"`).
     pub namespace: String,
@@ -86,20 +100,19 @@ impl ControlServiceSpec {
     }
 }
 
-/// Compact summary of one online Control Plane `<namespace>.*` handler returned inside `"status"`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ControlNamespaceSummary {
-    /// Registered Control Plane namespace prefix (e.g. `"ext"`, `"oracle"`, `"mcp"`, `"workspace"`).
-    pub namespace: String,
-    /// Owning extension or remote node [`SourceId`] (`None` for built-in host namespaces such as `"ext"` or `"oracle"`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub owner: Option<SourceId>,
-    /// Optional concise service description.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
+impl From<&str> for ControlServiceSpec {
+    fn from(namespace: &str) -> Self {
+        Self::new(namespace)
+    }
 }
 
-/// Detailed live service contract returned by Control Plane `"control.list"`.
+impl From<String> for ControlServiceSpec {
+    fn from(namespace: String) -> Self {
+        Self::new(namespace)
+    }
+}
+
+/// Detailed live service contract returned by `"status"` and Control Plane `"control.list"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlServiceSummary {
     /// Registered Control Plane namespace prefix (e.g. `"ext"`, `"oracle"`, `"mcp"`, `"workspace"`).
@@ -133,9 +146,9 @@ pub struct StatusSnapshot {
     pub bot_claims: Vec<GroupClaim>,
     /// Configured/discovered model specs exposed by the server's `Oracle`.
     pub models: Vec<ModelSpec>,
-    /// Sorted list of online host and extension Control Plane namespaces.
+    /// Sorted list of online host and extension Control Plane services.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub control_namespaces: Vec<ControlNamespaceSummary>,
+    pub control_services: Vec<ControlServiceSummary>,
 }
 
 /// Typed capability inventory returned by Control Plane `"capability.list"`.
@@ -226,6 +239,7 @@ pub struct EventPage {
 
 /// Request payload for Control Plane `"bot.spawn"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BotSpawnRequest {
     /// Short human-readable bot handle (e.g. `"code-auth"`).
     pub name: String,
@@ -244,6 +258,7 @@ pub struct BotSpawnRequest {
 
 /// Request payload for Control Plane `"bot.talk"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BotTalkRequest {
     /// Target persistent specialist [`BotId`].
     pub bot_id: BotId,

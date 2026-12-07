@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use clap::Args;
 use host::theme::{ColorMode, error_badge};
-use proto::event::{Event, EventKind, Part, Priority};
-use proto::wire::{DataServerFrame, StreamFrame};
+use proto::event::{Event, EventKind, Part, Priority, StreamFrame};
+use proto::wire::DataServerFrame;
 use serde::Serialize;
 use tokio::io::AsyncReadExt as _;
 

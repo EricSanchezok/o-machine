@@ -72,8 +72,8 @@ pub fn render_status_string(
         (
             "Sessions",
             format!(
-                "{} data · {} extensions",
-                m.active_data_sessions, m.active_extension_sessions
+                "{} data · {} extensions · {} signals",
+                m.active_data_sessions, m.active_extension_sessions, m.active_signal_sessions
             ),
         ),
         (
@@ -95,16 +95,16 @@ pub fn render_status_string(
             ),
         ),
         (
-            "Control Namespaces",
-            if snapshot.control_namespaces.is_empty() {
+            "Control Services",
+            if snapshot.control_services.is_empty() {
                 "<none>".to_owned()
             } else {
                 snapshot
-                    .control_namespaces
+                    .control_services
                     .iter()
-                    .map(|ns| match &ns.owner {
-                        Some(owner) => format!("{} ({owner})", ns.namespace),
-                        None => ns.namespace.clone(),
+                    .map(|svc| match &svc.owner {
+                        Some(owner) => format!("{} ({owner})", svc.namespace),
+                        None => svc.namespace.clone(),
                     })
                     .collect::<Vec<_>>()
                     .join(", ")
@@ -1200,16 +1200,7 @@ pub fn print_registry_permissions_card(
     bundle_url: &str,
 ) {
     let mode = detect_color_mode();
-    let perms = ExtensionPermissions {
-        extension_id: entry.id.clone(),
-        upcalls: entry.permissions.upcalls.clone(),
-        syscalls: entry.permissions.syscalls.clone(),
-        hook_points: entry.permissions.hook_points.clone(),
-        control_provide: entry.permissions.control_provide.clone(),
-        control_call: entry.permissions.control_call.clone(),
-        signal_emit: entry.permissions.signal_emit.clone(),
-        inference_models: entry.permissions.inference_models.clone(),
-    };
+    let perms = entry.permissions.to_permissions(entry.id.clone());
     let mut rows = vec![
         ("Extension ID", entry.id.to_string()),
         ("Version", entry.version.clone()),
@@ -1286,6 +1277,25 @@ fn append_permission_rows(
     }
     if !pass_env.is_empty() {
         rows.push(("Pass Env", pass_env.join(", ")));
+    }
+    let mut risks = Vec::new();
+    if perms.allows_syscall(SyscallScope::BotControl) {
+        risks.push("bot_control (spawn/message/stop/close any Bot)");
+    }
+    if perms.allows_syscall(SyscallScope::TimelineRead) {
+        risks.push("timeline_read (read private transcripts & live stream deltas)");
+    }
+    if perms.allows_syscall(SyscallScope::IdentitySign) {
+        risks.push("identity_sign (sign payloads with MachineId Ed25519 key)");
+    }
+    if perms.control_call.iter().any(|p| p == "*") {
+        risks.push("control_call=* (invoke any mounted extension Control RPC)");
+    }
+    if !risks.is_empty() {
+        rows.push((
+            "Risk Notice",
+            format!("HIGH PRIVILEGE: {}", risks.join("; ")),
+        ));
     }
 }
 

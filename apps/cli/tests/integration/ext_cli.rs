@@ -186,7 +186,7 @@ struct AutoDemoConnector {
 impl AutoDemoConnector {
     fn spawn(ext_data_dir: PathBuf) -> Result<Self, Box<dyn std::error::Error>> {
         let reg = ExtensionRegistration::new(Source::new(SourceId::new("ext:demo")?, "extension"))
-            .with_control_namespaces(vec!["demo".to_owned()]);
+            .with_control_services(["demo"]);
         let task = tokio::spawn(async move {
             let mut last_token = String::new();
             let mut active_conn = None;

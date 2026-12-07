@@ -12,8 +12,7 @@ use std::sync::{Arc, RwLock};
 use proto::SourceId;
 use proto::permissions::{
     CreateTokenRequest, CreatedToken, MAX_TOKEN_ROTATE_GRACE_SECS, MAX_TOKEN_TTL_SECS,
-    RotateTokenRequest, RotatedToken, is_valid_control_call_pattern, is_valid_control_namespace,
-    is_valid_signal_namespace,
+    RotateTokenRequest, RotatedToken,
 };
 pub use proto::permissions::{TokenPolicy, TokenSummary};
 use serde::{Deserialize, Serialize};
@@ -1153,27 +1152,7 @@ fn validate_token_policy(policy: &TokenPolicy) -> Result<()> {
                 policy.source_id
             )));
         }
-        for ns in &perms.control_provide {
-            if !is_valid_control_namespace(ns) {
-                return Err(KernelError::InvalidArgument(format!(
-                    "invalid or reserved extension control_provide namespace '{ns}'"
-                )));
-            }
-        }
-        for pattern in &perms.control_call {
-            if !is_valid_control_call_pattern(pattern) {
-                return Err(KernelError::InvalidArgument(format!(
-                    "invalid or reserved extension control_call pattern '{pattern}'"
-                )));
-            }
-        }
-        for ns in &perms.signal_emit {
-            if !is_valid_signal_namespace(ns) {
-                return Err(KernelError::InvalidArgument(format!(
-                    "invalid or reserved extension signal_emit namespace '{ns}'"
-                )));
-            }
-        }
+        perms.validate().map_err(KernelError::InvalidArgument)?;
     }
     Ok(())
 }

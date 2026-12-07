@@ -325,10 +325,11 @@ fn validate_and_sort_slots(slots: Vec<StaticSlot>) -> Result<Arc<[StaticSlot]>> 
     let mut by_id = BTreeMap::new();
     for slot in slots {
         let id = slot.slot_id.trim();
-        if id.is_empty() {
-            return Err(KernelError::InvalidArgument(
-                "static slot 'slot_id' must not be empty".to_owned(),
-            ));
+        if id.is_empty() || id.len() > proto::policy::MAX_SLOT_ID_LEN {
+            return Err(KernelError::InvalidArgument(format!(
+                "static slot 'slot_id' must be 1..={} bytes",
+                proto::policy::MAX_SLOT_ID_LEN
+            )));
         }
         by_id.insert(
             id.to_owned(),

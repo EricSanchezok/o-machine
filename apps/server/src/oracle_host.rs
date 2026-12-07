@@ -1222,6 +1222,60 @@ impl OracleHost {
         provider.models = reused_models;
         Ok((provider, target_provider_id))
     }
+
+    /// Returns the declarative [`proto::ControlServiceSpec`] describing all 13 `oracle.*` actions
+    /// for public `control.list` introspection.
+    #[must_use]
+    pub fn control_service_spec() -> proto::ControlServiceSpec {
+        use proto::ControlActionSpec;
+        proto::ControlServiceSpec::new(ORACLE_CONTROL_NAMESPACE)
+            .with_description("Host LLM provider, failover route, catalog, and probe control")
+            .with_actions(vec![
+                ControlActionSpec::new(
+                    "provider.list",
+                    "List configured and discovered LLM providers",
+                ),
+                ControlActionSpec::new(
+                    "provider.get",
+                    "Inspect a single provider including non-secret headers and models",
+                ),
+                ControlActionSpec::new(
+                    "provider.put",
+                    "Create or update a provider and its AEAD-encrypted credentials",
+                ),
+                ControlActionSpec::new(
+                    "provider.delete",
+                    "Delete or disable a configured LLM provider",
+                ),
+                ControlActionSpec::new(
+                    "provider.reset",
+                    "Reset a provider overlay back to config/env baseline",
+                ),
+                ControlActionSpec::new("route.list", "List configured failover model routes"),
+                ControlActionSpec::new("route.put", "Create or update a failover route alias"),
+                ControlActionSpec::new("route.delete", "Delete or disable a model route alias"),
+                ControlActionSpec::new(
+                    "route.reset",
+                    "Reset a route overlay back to config baseline",
+                ),
+                ControlActionSpec::new(
+                    "catalog.providers",
+                    "Search known provider entries in the models.dev catalog",
+                ),
+                ControlActionSpec::new(
+                    "catalog.models",
+                    "List catalog models for a given provider",
+                ),
+                ControlActionSpec::new(
+                    "catalog.refresh",
+                    "Conditionally refresh the cached models.dev catalog via ETag",
+                ),
+                ControlActionSpec::new(
+                    "probe",
+                    "Run a live cancellable inference probe against a saved or draft provider",
+                ),
+            ])
+    }
 }
 
 #[derive(Deserialize)]

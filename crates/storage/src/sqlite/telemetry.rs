@@ -35,7 +35,7 @@ const TELEMETRY_FLUSH_INTERVAL: Duration = Duration::from_millis(200);
 const TELEMETRY_PRUNE_BATCH_SIZE: usize = 2_000;
 
 enum TelemetryCmd {
-    Record(TelemetryEntry),
+    Record(Box<TelemetryEntry>),
     Flush(oneshot::Sender<Result<()>>),
     Shutdown(oneshot::Sender<Result<()>>),
 }
@@ -122,7 +122,11 @@ impl SqliteTelemetry {
 impl Telemetry for SqliteTelemetry {
     fn record(&self, entry: TelemetryEntry) {
         self.enqueued_seq.fetch_add(1, Ordering::AcqRel);
-        if self.tx.try_send(TelemetryCmd::Record(entry)).is_err() {
+        if self
+            .tx
+            .try_send(TelemetryCmd::Record(Box::new(entry)))
+            .is_err()
+        {
             let count = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
             if count == 1 || count.is_multiple_of(256) {
                 warn!(
@@ -417,7 +421,7 @@ async fn run_batcher_loop(
             maybe_cmd = rx.recv() => {
                 match maybe_cmd {
                     Some(TelemetryCmd::Record(entry)) => {
-                        pending.push(entry);
+                        pending.push(*entry);
                         let shutdown = drain_ready_commands(&mut rx, &mut pending, &mut waiters);
                         if shutdown || pending.len() >= TELEMETRY_BATCH_SIZE || !waiters.is_empty() {
                             commit_batch(&db, &mut pending, &mut waiters, &dropped).await;
@@ -463,7 +467,7 @@ fn drain_ready_commands(
     let mut shutdown = false;
     while pending.len() < TELEMETRY_BATCH_SIZE {
         match rx.try_recv() {
-            Ok(TelemetryCmd::Record(entry)) => pending.push(entry),
+            Ok(TelemetryCmd::Record(entry)) => pending.push(*entry),
             Ok(TelemetryCmd::Flush(reply)) => waiters.push(reply),
             Ok(TelemetryCmd::Shutdown(reply)) => {
                 waiters.push(reply);
@@ -486,7 +490,7 @@ fn drain_all_on_shutdown(
 ) {
     while let Ok(cmd) = rx.try_recv() {
         match cmd {
-            TelemetryCmd::Record(entry) => pending.push(entry),
+            TelemetryCmd::Record(entry) => pending.push(*entry),
             TelemetryCmd::Flush(reply) | TelemetryCmd::Shutdown(reply) => waiters.push(reply),
         }
     }

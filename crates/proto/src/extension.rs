@@ -11,10 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::hook::HookPoint;
 use crate::id::{BlobId, ExtensionId};
-use crate::permissions::{
-    ExtensionPermissions, SyscallScope, UpcallKind, is_valid_control_call_pattern,
-    is_valid_control_namespace, is_valid_signal_namespace,
-};
+use crate::permissions::{ExtensionPermissions, SyscallScope, UpcallKind};
 use crate::wire::EXTENSION_PROTOCOL_VERSION;
 
 /// Canonical manifest filename at the root of every extension bundle (`extension.toml`).
@@ -280,6 +277,24 @@ pub struct ExtensionPermissionsSection {
     pub inference_models: BTreeSet<String>,
 }
 
+impl ExtensionPermissionsSection {
+    /// Projects this declarative manifest/registry permissions section into [`ExtensionPermissions`]
+    /// bound to `extension_id`.
+    #[must_use]
+    pub fn to_permissions(&self, extension_id: ExtensionId) -> ExtensionPermissions {
+        ExtensionPermissions {
+            extension_id,
+            upcalls: self.upcalls.clone(),
+            syscalls: self.syscalls.clone(),
+            hook_points: self.hook_points.clone(),
+            control_provide: self.control_provide.clone(),
+            control_call: self.control_call.clone(),
+            signal_emit: self.signal_emit.clone(),
+            inference_models: self.inference_models.clone(),
+        }
+    }
+}
+
 impl ExtensionManifest {
     /// Validates manifest schema version, identifiers, relative entrypoint paths, and permissions.
     pub fn validate(&self) -> Result<(), String> {
@@ -299,23 +314,14 @@ impl ExtensionManifest {
             ));
         }
         validate_runtime(&self.runtime)?;
-        validate_permissions(&self.extension.id, &self.permissions)?;
+        self.to_permissions().validate()?;
         Ok(())
     }
 
     /// Converts the manifest's declarative `[permissions]` into the kernel's [`ExtensionPermissions`].
     #[must_use]
     pub fn to_permissions(&self) -> ExtensionPermissions {
-        ExtensionPermissions {
-            extension_id: self.extension.id.clone(),
-            upcalls: self.permissions.upcalls.clone(),
-            syscalls: self.permissions.syscalls.clone(),
-            hook_points: self.permissions.hook_points.clone(),
-            control_provide: self.permissions.control_provide.clone(),
-            control_call: self.permissions.control_call.clone(),
-            signal_emit: self.permissions.signal_emit.clone(),
-            inference_models: self.permissions.inference_models.clone(),
-        }
+        self.permissions.to_permissions(self.extension.id.clone())
     }
 }
 
@@ -395,89 +401,6 @@ fn validate_pass_env(vars: &[String]) -> Result<(), String> {
         }
         if !seen.insert(key.as_str()) {
             return Err(format!("duplicate runtime.pass_env variable '{key}'"));
-        }
-    }
-    Ok(())
-}
-
-fn validate_permissions(
-    ext_id: &ExtensionId,
-    perms: &ExtensionPermissionsSection,
-) -> Result<(), String> {
-    let has_hook = perms.upcalls.contains(&UpcallKind::Hook);
-    if has_hook && perms.hook_points.is_empty() {
-        return Err(
-            "permissions.upcalls containing 'hook' requires at least one entry in hook_points"
-                .to_owned(),
-        );
-    }
-    if !has_hook && !perms.hook_points.is_empty() {
-        return Err(
-            "permissions.hook_points must be empty unless 'hook' is listed in upcalls".to_owned(),
-        );
-    }
-    let has_control = perms.upcalls.contains(&UpcallKind::Control);
-    if has_control && perms.control_provide.is_empty() {
-        return Err(
-            "permissions.upcalls containing 'control' requires at least one entry in control_provide"
-                .to_owned(),
-        );
-    }
-    if !has_control && !perms.control_provide.is_empty() {
-        return Err(
-            "permissions.control_provide must be empty unless 'control' is listed in upcalls"
-                .to_owned(),
-        );
-    }
-    let prefix = format!("{ext_id}-");
-    for ns in &perms.control_provide {
-        if !is_valid_control_namespace(ns) {
-            return Err(format!(
-                "invalid or reserved control namespace '{ns}' in permissions.control_provide"
-            ));
-        }
-        if ns != ext_id.as_str() && !ns.starts_with(&prefix) {
-            return Err(format!(
-                "control namespace '{ns}' must equal extension.id '{ext_id}' or start with '{prefix}'"
-            ));
-        }
-    }
-    for pattern in &perms.control_call {
-        if !is_valid_control_call_pattern(pattern) {
-            return Err(format!(
-                "invalid or reserved control call pattern '{pattern}' in permissions.control_call (expected '*', '<ns>.*', or '<ns>.<action>' on non-reserved namespaces)"
-            ));
-        }
-    }
-    for ns in &perms.signal_emit {
-        if !is_valid_signal_namespace(ns) {
-            return Err(format!(
-                "invalid or reserved signal namespace '{ns}' in permissions.signal_emit"
-            ));
-        }
-        if ns != ext_id.as_str() && !ns.starts_with(&prefix) {
-            return Err(format!(
-                "signal namespace '{ns}' must equal extension.id '{ext_id}' or start with '{prefix}'"
-            ));
-        }
-    }
-    let has_inference = perms.syscalls.contains(&SyscallScope::Inference);
-    if !has_inference && !perms.inference_models.is_empty() {
-        return Err(
-            "permissions.inference_models must be empty unless 'inference' is listed in syscalls"
-                .to_owned(),
-        );
-    }
-    for model in &perms.inference_models {
-        let trimmed = model.trim();
-        if trimmed.is_empty()
-            || trimmed != model
-            || trimmed.len() > 128
-            || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
-        {
-            return Err(format!(
-                "invalid model identifier '{model}' in permissions.inference_models"
-            ));
         }
     }
     Ok(())
@@ -614,7 +537,9 @@ impl RegistryExtensionEntry {
                 self.id, self.version, self.protocol
             ));
         }
-        validate_permissions(&self.id, &self.permissions)?;
+        self.permissions
+            .to_permissions(self.id.clone())
+            .validate()?;
         if self.bundles.is_empty() {
             return Err(format!(
                 "registry entry '{}@{}' must declare at least one platform bundle",

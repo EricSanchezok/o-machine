@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use gateway::codec::CodecKind;
 use gateway::protocol::{BEARER_SUBPROTOCOL_PREFIX, SUBPROTOCOL_GZIP};
-use proto::event::{EventKind, Part, Priority, Source};
-use proto::wire::{DataClientFrame, DataServerFrame, StreamFrame};
+use proto::event::{EventKind, Part, Priority, Source, StreamFrame};
+use proto::wire::{DataClientFrame, DataServerFrame};
 use proto::{Map, SourceId};
 use serde_json::json;
 use tokio::sync::Notify;

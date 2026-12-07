@@ -396,6 +396,24 @@ pub struct KernelSection {
     /// defaults to `90` days (`0` disables automatic pruning).
     #[serde(default = "default_telemetry_retention_days")]
     pub telemetry_retention_days: u32,
+    /// Maximum cross-extension Control Plane RPC relay hops (`8` default; `1..=32`).
+    #[serde(
+        default = "default_control_max_hops",
+        skip_serializing_if = "is_default_control_max_hops"
+    )]
+    pub control_max_hops: u8,
+    /// Maximum causal relay hops for asynchronous custom signals (`8` default; `1..=32`).
+    #[serde(
+        default = "default_signal_max_hops",
+        skip_serializing_if = "is_default_signal_max_hops"
+    )]
+    pub signal_max_hops: u8,
+    /// Sliding 60-second custom `signal.emit` rate limit per extension (`120` default; `0` disables).
+    #[serde(
+        default = "default_signal_max_emits_per_minute",
+        skip_serializing_if = "is_default_signal_max_emits_per_minute"
+    )]
+    pub signal_max_emits_per_minute: u32,
     /// Host-enforced guardrails for extension `inference.generate` Syscalls.
     #[serde(default, skip_serializing_if = "is_default_ext_inference")]
     pub extension_inference: ExtensionInferenceGuardrails,
@@ -409,6 +427,9 @@ impl Default for KernelSection {
             utility_model: None,
             capability_idle_timeout_secs: default_cap_idle_secs(),
             telemetry_retention_days: default_telemetry_retention_days(),
+            control_max_hops: default_control_max_hops(),
+            signal_max_hops: default_signal_max_hops(),
+            signal_max_emits_per_minute: default_signal_max_emits_per_minute(),
             extension_inference: ExtensionInferenceGuardrails::default(),
         }
     }
@@ -416,6 +437,33 @@ impl Default for KernelSection {
 
 fn is_default_ext_inference(g: &ExtensionInferenceGuardrails) -> bool {
     g == &ExtensionInferenceGuardrails::default()
+}
+
+const fn default_control_max_hops() -> u8 {
+    proto::runtime::DEFAULT_CONTROL_MAX_HOPS
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_default_control_max_hops(v: &u8) -> bool {
+    *v == proto::runtime::DEFAULT_CONTROL_MAX_HOPS
+}
+
+const fn default_signal_max_hops() -> u8 {
+    proto::runtime::DEFAULT_SIGNAL_MAX_HOPS
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_default_signal_max_hops(v: &u8) -> bool {
+    *v == proto::runtime::DEFAULT_SIGNAL_MAX_HOPS
+}
+
+const fn default_signal_max_emits_per_minute() -> u32 {
+    proto::runtime::DEFAULT_SIGNAL_MAX_EMITS_PER_MINUTE
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_default_signal_max_emits_per_minute(v: &u32) -> bool {
+    *v == proto::runtime::DEFAULT_SIGNAL_MAX_EMITS_PER_MINUTE
 }
 
 /// External sidecar extension bearer token loaded from a non-world-readable secret file

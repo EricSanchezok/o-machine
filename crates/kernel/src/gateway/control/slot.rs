@@ -3,8 +3,10 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! `slot.{list,put,delete}` Control Plane & Prompt Syscall handlers with transparent extension
-//! scoping (`ext:<id>:*`) symmetrical with `state.*` and `secret.*`.
+//! scoping (`ext:<id>:*`), per-extension slot quotas, and preservation of existing `AgentExposure`
+//! when omitted on content-only updates.
 
+use proto::runtime::{MAX_SLOT_BYTES_PER_EXTENSION, MAX_SLOTS_PER_EXTENSION};
 use proto::{AgentExposure, Value};
 use serde_json::json;
 
@@ -61,13 +63,28 @@ async fn handle_put(gw: &Gateway, policy: &TokenPolicy, payload: &Value) -> Resu
         .and_then(Value::as_str)
         .ok_or_else(|| KernelError::InvalidArgument("missing string field 'content'".to_owned()))?
         .to_owned();
-    let exposure = match payload.get("exposure") {
-        Some(Value::Null) | None => AgentExposure::Both,
-        Some(v) => serde_json::from_value::<AgentExposure>(v.clone())
-            .map_err(|e| KernelError::InvalidArgument(format!("invalid 'exposure': {e}")))?,
+    let explicit_exposure = match payload.get("exposure") {
+        Some(Value::Null) | None => None,
+        Some(v) => Some(
+            serde_json::from_value::<AgentExposure>(v.clone())
+                .map_err(|e| KernelError::InvalidArgument(format!("invalid 'exposure': {e}")))?,
+        ),
     };
-    let slots_count = gw
-        .put_static_slot(StaticSlot::new(scoped_id, content).with_exposure(exposure))
+
+    let ext_prefix = policy
+        .extension
+        .as_ref()
+        .map(|perms| perms.extension_id.slot_prefix());
+
+    let (exposure, slots_count) = gw
+        .upsert_static_slot_scoped(
+            scoped_id,
+            content,
+            explicit_exposure,
+            ext_prefix.as_deref(),
+            MAX_SLOTS_PER_EXTENSION,
+            MAX_SLOT_BYTES_PER_EXTENSION,
+        )
         .await?;
     Ok(json!({ "slot_id": raw_id, "exposure": exposure, "slots_count": slots_count }))
 }

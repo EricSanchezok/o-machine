@@ -235,12 +235,23 @@ async fn verify_boot_introspection_and_draft_probe(
 ) -> TestResult {
     let status = client.status().await?;
     let ns_names: Vec<&str> = status
-        .control_namespaces
+        .control_services
         .iter()
         .map(|n| n.namespace.as_str())
         .collect();
     assert!(ns_names.contains(&"ext"));
     assert!(ns_names.contains(&"oracle"));
+    let controls = client.runtime().controls().await?;
+    let oracle_svc = controls
+        .iter()
+        .find(|s| s.namespace == "oracle")
+        .ok_or("missing oracle control service")?;
+    assert_eq!(oracle_svc.actions.len(), 13);
+    let ext_svc = controls
+        .iter()
+        .find(|s| s.namespace == "ext")
+        .ok_or("missing ext control service")?;
+    assert_eq!(ext_svc.actions.len(), 7);
 
     let boot_detail = client.oracle().provider("bootmock").await?;
     assert_eq!(boot_detail.summary.origin, ProviderOrigin::Config);

@@ -11,11 +11,11 @@ use std::path::PathBuf;
 
 use clap::{Args, Subcommand, ValueEnum};
 use host::theme::{muted, render_header, success_badge, warning_badge};
-use proto::event::{Part, Priority};
+use proto::event::{Part, Priority, StreamFrame};
 use proto::identity::FieldPatch;
 use proto::signal::{Signal, SignalFilter, SignalTopic};
 use proto::store::{BotQuery, BotStatus};
-use proto::wire::{SignalServerFrame, StreamFrame};
+use proto::wire::SignalServerFrame;
 use proto::{BotId, SourceId};
 use sdk::{
     BotPatch, BotPolicy, BotPolicyLayer, BotPolicyPatch, BotSpawnRequest, BotTalkRequest,
@@ -518,15 +518,47 @@ async fn handle_bot_watch(
     json_out: bool,
 ) -> Result<()> {
     let bot_id = BotId::new(&args.bot_id)?;
-    let Some(bot) = client.bots().get(&bot_id).await? else {
-        return Err(CliError::InvalidArgument(format!(
-            "specialist bot '{bot_id}' not found"
-        )));
-    };
     let mode = detect_color_mode();
+    // Subscribe BEFORE checking current Bot status to eliminate the TOCTOU window where a Bot
+    // finishes between `bots().get()` and `WS /v1/signal` handshake, causing `--until-idle` to hang.
     let filter = SignalFilter::topics([SignalTopic::Stream, SignalTopic::Bots, SignalTopic::Turns])
         .with_bot_ids([bot_id.clone()]);
     let mut sig_stream = client.connect_signals(filter).await?;
+
+    let bot = match client.bots().get(&bot_id).await {
+        Ok(Some(bot)) => bot,
+        Ok(None) => {
+            sig_stream.close().await;
+            return Err(CliError::InvalidArgument(format!(
+                "specialist bot '{bot_id}' not found"
+            )));
+        }
+        Err(err) => {
+            sig_stream.close().await;
+            return Err(err.into());
+        }
+    };
+
+    if args.until_idle && is_resting_status(bot.status) {
+        if !json_out {
+            println!(
+                "{}",
+                render_header(&format!("Watching Bot: {} ({})", bot.name, bot.id), mode)
+            );
+            println!(
+                "{}",
+                muted(
+                    &format!(
+                        "Bot is already {}; exiting.",
+                        crate::cli::ui::format_bot_status(bot.status)
+                    ),
+                    mode
+                )
+            );
+        }
+        sig_stream.close().await;
+        return Ok(());
+    }
 
     if !json_out {
         println!(
@@ -556,57 +588,18 @@ async fn handle_bot_watch(
                     }
                     break;
                 };
-                let frame = frame_res?;
-                match frame {
-                    SignalServerFrame::Signal { signal } => {
-                        let should_exit = args.until_idle && is_resting_bot_status(&signal);
-                        if json_out {
-                            let line = serde_json::to_string(&signal).map_err(|err| {
-                                CliError::InvalidArgument(format!("serialize signal failed: {err}"))
-                            })?;
-                            println!("{line}");
-                        } else {
-                            render_bot_signal(&signal, &mut need_newline, mode);
-                        }
-                        if should_exit {
-                            if need_newline && !json_out {
-                                println!();
-                            }
-                            sig_stream.close().await;
-                            break;
-                        }
+                if render_bot_watch_frame(
+                    frame_res?,
+                    args.until_idle,
+                    json_out,
+                    &mut need_newline,
+                    mode,
+                )? {
+                    if need_newline && !json_out {
+                        println!();
                     }
-                    SignalServerFrame::Lagged { channel, skipped } => {
-                        if json_out {
-                            let line = serde_json::to_string(&json!({
-                                "type": "lagged",
-                                "channel": channel,
-                                "skipped": skipped,
-                            }))
-                            .map_err(|err| {
-                                CliError::InvalidArgument(format!("serialize lagged signal failed: {err}"))
-                            })?;
-                            println!("{line}");
-                        } else {
-                            if need_newline {
-                                println!();
-                                need_newline = false;
-                            }
-                            println!(
-                                "{}",
-                                warning_badge(
-                                    &format!("Signal stream lagged ({channel:?}): skipped {skipped} signals."),
-                                    mode
-                                )
-                            );
-                        }
-                    }
-                    SignalServerFrame::Subscribed { .. } => {}
-                    SignalServerFrame::Error { code, message } => {
-                        return Err(CliError::InvalidArgument(format!(
-                            "signal stream error ({code}): {message}"
-                        )));
-                    }
+                    sig_stream.close().await;
+                    break;
                 }
             }
         }
@@ -614,13 +607,70 @@ async fn handle_bot_watch(
     Ok(())
 }
 
+fn render_bot_watch_frame(
+    frame: SignalServerFrame,
+    until_idle: bool,
+    json_out: bool,
+    need_newline: &mut bool,
+    mode: host::theme::ColorMode,
+) -> Result<bool> {
+    match frame {
+        SignalServerFrame::Signal { signal } => {
+            let should_exit = until_idle && is_resting_bot_status(&signal);
+            if json_out {
+                let line = serde_json::to_string(&signal).map_err(|err| {
+                    CliError::InvalidArgument(format!("serialize signal failed: {err}"))
+                })?;
+                println!("{line}");
+            } else {
+                render_bot_signal(&signal, need_newline, mode);
+            }
+            Ok(should_exit)
+        }
+        SignalServerFrame::Lagged { channel, skipped } => {
+            if json_out {
+                let line = serde_json::to_string(&json!({
+                    "type": "lagged",
+                    "channel": channel,
+                    "skipped": skipped,
+                }))
+                .map_err(|err| {
+                    CliError::InvalidArgument(format!("serialize lagged signal failed: {err}"))
+                })?;
+                println!("{line}");
+            } else {
+                if *need_newline {
+                    println!();
+                    *need_newline = false;
+                }
+                println!(
+                    "{}",
+                    warning_badge(
+                        &format!("Signal stream lagged ({channel:?}): skipped {skipped} signals."),
+                        mode
+                    )
+                );
+            }
+            Ok(false)
+        }
+        SignalServerFrame::Subscribed { .. } => Ok(false),
+        SignalServerFrame::Error { code, message } => Err(CliError::InvalidArgument(format!(
+            "signal stream error ({code}): {message}"
+        ))),
+    }
+}
+
+const fn is_resting_status(status: BotStatus) -> bool {
+    matches!(
+        status,
+        BotStatus::Idle | BotStatus::Failed | BotStatus::Cancelled | BotStatus::Closed
+    )
+}
+
 const fn is_resting_bot_status(signal: &Signal) -> bool {
     matches!(
         signal,
-        Signal::BotStatusChanged {
-            status: BotStatus::Idle | BotStatus::Failed | BotStatus::Cancelled | BotStatus::Closed,
-            ..
-        }
+        Signal::BotStatusChanged { status, .. } if is_resting_status(*status)
     )
 }
 

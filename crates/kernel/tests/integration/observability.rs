@@ -134,6 +134,7 @@ async fn ctl(
                 op: op.to_owned(),
                 payload,
                 parent_call_id: None,
+                parent_signal_id: None,
             },
             &kernel::CancelToken::new(),
         )

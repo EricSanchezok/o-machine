@@ -7,11 +7,13 @@
 //! Multiple concurrent UI windows or CLI watchers authenticating under the same `SourceId`
 //! may subscribe simultaneously without displacing one another or any `WS /v1/extension` node.
 
-use axum::extract::ws::{CloseFrame, Message, WebSocket};
+use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{State, WebSocketUpgrade};
 use axum::http::HeaderMap;
 use axum::response::Response;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::StreamExt;
+use kernel::KernelError;
+use kernel::gateway::SignalSession;
 use kernel::signal::{SignalRecv, SignalSubscription};
 use proto::signal::SignalFilter;
 use proto::wire::{SignalClientFrame, SignalServerFrame};
@@ -19,7 +21,8 @@ use tokio::sync::mpsc;
 
 use super::auth::{error_response, extract_ws_upgrade_auth, map_kernel_error};
 use super::ws::{
-    OutboundWs, WsLoopConfig, payload_to_ws_message, run_full_duplex_ws, ws_message_to_payload,
+    OutboundWs, WsLoopConfig, close_ws_with_reason, encode_and_send_frame,
+    encode_and_send_signal_frame, payload_to_ws_message, run_full_duplex_ws, ws_message_to_payload,
 };
 use super::{MaybePeerIp, ServerState};
 use crate::codec::CodecKind;
@@ -93,11 +96,12 @@ async fn serve_signal_socket(
     codec: CodecKind,
 ) {
     let max_frame = state.config.max_ws_frame_bytes;
-    let Some((initial_sub, token_revoked)) =
+    let Some((session, initial_sub)) =
         await_initial_subscribe(&state, &mut socket, &token, codec, max_frame).await
     else {
         return;
     };
+    let token_revoked = session.revoked_token().clone();
     tracing::info!(
         plane = "signal",
         source_id = %source_id,
@@ -106,7 +110,7 @@ async fn serve_signal_socket(
     );
 
     let (out_tx, out_rx) = mpsc::channel::<OutboundWs>(256);
-    let (resub_tx, resub_rx) = mpsc::unbounded_channel::<(SignalSubscription, SignalFilter)>();
+    let (resub_tx, resub_rx) = mpsc::channel::<(SignalSubscription, SignalFilter)>(16);
     let forward_task = tokio::spawn(run_signal_forwarder(SignalForwardCtx {
         signal_sub: initial_sub,
         resub_rx,
@@ -126,11 +130,11 @@ async fn serve_signal_socket(
     run_full_duplex_ws(
         socket,
         out_rx,
+        None,
         loop_cfg,
         state.shutdown.clone(),
         |payload| {
-            let kernel = &state.kernel;
-            let source_id = &source_id;
+            let session = &session;
             let out_tx = &out_tx;
             let resub_tx = &resub_tx;
             let token_revoked = &token_revoked;
@@ -151,19 +155,19 @@ async fn serve_signal_socket(
                 };
                 match frame {
                     SignalClientFrame::Subscribe { filter } => {
-                        match kernel
-                            .gateway()
-                            .resubscribe_signals(source_id, filter.clone())
-                        {
-                            Ok(next_sub) => resub_tx.send((next_sub, filter)).is_ok(),
+                        match session.resubscribe(filter.clone()) {
+                            Ok(next_sub) => resub_tx.send((next_sub, filter)).await.is_ok(),
                             Err(err) => {
                                 let err_frame = SignalServerFrame::Error {
                                     code: err.code().to_owned(),
                                     message: err.to_string(),
                                 };
-                                let _ =
-                                    encode_and_forward(&err_frame, out_tx, codec, max_frame).await;
-                                let _ = out_tx.send(OutboundWs::Close(1008, err.to_string())).await;
+                                let _ = encode_and_send_frame(&err_frame, out_tx, codec, max_frame)
+                                    .await;
+                                let close_code = signal_error_close_code(&err);
+                                let _ = out_tx
+                                    .send(OutboundWs::Close(close_code, err.to_string()))
+                                    .await;
                                 false
                             }
                         }
@@ -175,6 +179,7 @@ async fn serve_signal_socket(
     .await;
 
     forward_task.abort();
+    session.disconnect();
     tracing::info!(
         plane = "signal",
         source_id = %source_id,
@@ -182,9 +187,16 @@ async fn serve_signal_socket(
     );
 }
 
+const fn signal_error_close_code(err: &KernelError) -> u16 {
+    match err {
+        KernelError::InvalidArgument(_) | KernelError::InvalidId(_) => 1007,
+        _ => 1008,
+    }
+}
+
 struct SignalForwardCtx {
     signal_sub: SignalSubscription,
-    resub_rx: mpsc::UnboundedReceiver<(SignalSubscription, SignalFilter)>,
+    resub_rx: mpsc::Receiver<(SignalSubscription, SignalFilter)>,
     forward_tx: mpsc::Sender<OutboundWs>,
     token_revoked: kernel::CancelToken,
     shutdown: kernel::CancelToken,
@@ -204,42 +216,48 @@ async fn run_signal_forwarder(mut ctx: SignalForwardCtx) {
                 break;
             }
             () = ctx.shutdown.cancelled() => break,
-            Some((next_sub, filter)) = ctx.resub_rx.recv() => {
+            maybe_resub = ctx.resub_rx.recv() => {
+                let Some((next_sub, filter)) = maybe_resub else {
+                    break;
+                };
                 ctx.signal_sub = next_sub;
                 let ack = SignalServerFrame::Subscribed { filter };
-                if !encode_and_forward(&ack, &ctx.forward_tx, ctx.codec, ctx.max_frame).await {
+                if !encode_and_send_frame(&ack, &ctx.forward_tx, ctx.codec, ctx.max_frame).await {
                     break;
                 }
             }
             sig = ctx.signal_sub.recv() => {
-                let frame = match sig {
-                    SignalRecv::Signal(signal) => SignalServerFrame::Signal { signal },
-                    SignalRecv::Lagged { channel, skipped } => {
-                        SignalServerFrame::Lagged { channel, skipped }
+                let ok = match sig {
+                    SignalRecv::Signal(signal) => {
+                        encode_and_send_signal_frame(
+                            &signal,
+                            || SignalServerFrame::Lagged {
+                                channel: signal.channel(),
+                                skipped: 1,
+                            },
+                            &ctx.forward_tx,
+                            ctx.codec,
+                            ctx.max_frame,
+                        )
+                        .await
                     }
-                    SignalRecv::Closed => break,
+                    SignalRecv::Lagged { channel, skipped } => {
+                        let frame = SignalServerFrame::Lagged { channel, skipped };
+                        encode_and_send_frame(&frame, &ctx.forward_tx, ctx.codec, ctx.max_frame)
+                            .await
+                    }
+                    SignalRecv::Closed => {
+                        let _ = ctx
+                            .forward_tx
+                            .send(OutboundWs::Close(1001, "signal bus closed".to_owned()))
+                            .await;
+                        break;
+                    }
                 };
-                if !encode_and_forward(&frame, &ctx.forward_tx, ctx.codec, ctx.max_frame).await {
+                if !ok {
                     break;
                 }
             }
-        }
-    }
-}
-
-async fn encode_and_forward(
-    frame: &SignalServerFrame,
-    forward_tx: &mpsc::Sender<OutboundWs>,
-    codec: CodecKind,
-    max_frame: usize,
-) -> bool {
-    match codec.encode_frame(frame, max_frame) {
-        Ok(payload) => forward_tx.send(OutboundWs::Payload(payload)).await.is_ok(),
-        Err(err) => {
-            let _ = forward_tx
-                .send(OutboundWs::Close(1009, err.to_string()))
-                .await;
-            false
         }
     }
 }
@@ -250,12 +268,19 @@ async fn await_initial_subscribe(
     token: &str,
     codec: CodecKind,
     max_frame: usize,
-) -> Option<(SignalSubscription, kernel::CancelToken)> {
+) -> Option<(SignalSession, SignalSubscription)> {
     let deadline = tokio::time::Instant::now() + state.config.register_timeout;
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            close_with_reason(state, socket, 1008, "signal subscribe timeout").await;
+            close_ws_with_reason(
+                &state.shutdown,
+                state.config.write_timeout,
+                socket,
+                1008,
+                "signal subscribe timeout",
+            )
+            .await;
             return None;
         }
         let next = match tokio::time::timeout(
@@ -267,7 +292,14 @@ async fn await_initial_subscribe(
             Ok(Some(Some(Ok(msg)))) => msg,
             Ok(Some(Some(Err(_)) | None) | None) => return None,
             Err(_) => {
-                close_with_reason(state, socket, 1008, "signal subscribe timeout").await;
+                close_ws_with_reason(
+                    &state.shutdown,
+                    state.config.write_timeout,
+                    socket,
+                    1008,
+                    "signal subscribe timeout",
+                )
+                .await;
                 return None;
             }
         };
@@ -286,68 +318,91 @@ async fn await_initial_subscribe(
                     GatewayError::FrameTooLarge { .. } => 1009,
                     _ => 1007,
                 };
-                close_with_reason(state, socket, code, &err.to_string()).await;
+                close_ws_with_reason(
+                    &state.shutdown,
+                    state.config.write_timeout,
+                    socket,
+                    code,
+                    &err.to_string(),
+                )
+                .await;
                 return None;
             }
         };
 
         match frame {
             SignalClientFrame::Subscribe { filter } => {
-                let (sub, token_revoked, _source_id) = match state
-                    .kernel
-                    .gateway()
-                    .open_signal_stream(token, filter.clone())
-                {
-                    Ok(opened) => opened,
-                    Err(err) => {
-                        let err_frame = SignalServerFrame::Error {
-                            code: err.code().to_owned(),
-                            message: err.to_string(),
-                        };
-                        if let Ok(encoded) = codec.encode_frame(&err_frame, max_frame) {
-                            let _ = socket.send(payload_to_ws_message(encoded)).await;
-                        }
-                        close_with_reason(state, socket, 1008, &err.to_string()).await;
-                        return None;
-                    }
-                };
-                let ack = SignalServerFrame::Subscribed { filter };
-                let ack_payload = match codec.encode_frame(&ack, max_frame) {
-                    Ok(payload) => payload,
-                    Err(err) => {
-                        close_with_reason(state, socket, 1009, &err.to_string()).await;
-                        return None;
-                    }
-                };
-                let ack_msg = payload_to_ws_message(ack_payload);
-                match state
-                    .shutdown
-                    .run_until_cancelled(tokio::time::timeout(
-                        state.config.write_timeout,
-                        socket.send(ack_msg),
-                    ))
-                    .await
-                {
-                    Some(Ok(Ok(()))) => return Some((sub, token_revoked)),
-                    _ => return None,
-                }
+                return complete_initial_subscribe(state, socket, token, filter, codec, max_frame)
+                    .await;
             }
         }
     }
 }
 
-async fn close_with_reason(state: &ServerState, socket: &mut WebSocket, code: u16, reason: &str) {
-    let close_fut = async {
-        let _ = socket
-            .send(Message::Close(Some(CloseFrame {
-                code,
-                reason: reason.to_owned().into(),
-            })))
+async fn complete_initial_subscribe(
+    state: &ServerState,
+    socket: &mut WebSocket,
+    token: &str,
+    filter: SignalFilter,
+    codec: CodecKind,
+    max_frame: usize,
+) -> Option<(SignalSession, SignalSubscription)> {
+    let (session, sub) = match state
+        .kernel
+        .gateway()
+        .open_signal_stream(token, filter.clone())
+    {
+        Ok(opened) => opened,
+        Err(err) => {
+            let err_frame = SignalServerFrame::Error {
+                code: err.code().to_owned(),
+                message: err.to_string(),
+            };
+            if let Ok(encoded) = codec.encode_frame(&err_frame, max_frame) {
+                let _ = state
+                    .shutdown
+                    .run_until_cancelled(tokio::time::timeout(
+                        state.config.write_timeout,
+                        socket.send(payload_to_ws_message(encoded)),
+                    ))
+                    .await;
+            }
+            close_ws_with_reason(
+                &state.shutdown,
+                state.config.write_timeout,
+                socket,
+                signal_error_close_code(&err),
+                &err.to_string(),
+            )
             .await;
-        let _ = socket.close().await;
+            return None;
+        }
     };
-    let _ = state
+    let ack = SignalServerFrame::Subscribed { filter };
+    let ack_payload = match codec.encode_frame(&ack, max_frame) {
+        Ok(payload) => payload,
+        Err(err) => {
+            close_ws_with_reason(
+                &state.shutdown,
+                state.config.write_timeout,
+                socket,
+                1009,
+                &err.to_string(),
+            )
+            .await;
+            return None;
+        }
+    };
+    let ack_msg = payload_to_ws_message(ack_payload);
+    match state
         .shutdown
-        .run_until_cancelled(tokio::time::timeout(state.config.write_timeout, close_fut))
-        .await;
+        .run_until_cancelled(tokio::time::timeout(
+            state.config.write_timeout,
+            socket.send(ack_msg),
+        ))
+        .await
+    {
+        Some(Ok(Ok(()))) => Some((session, sub)),
+        _ => None,
+    }
 }

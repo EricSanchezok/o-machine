@@ -7,7 +7,7 @@
 //! Module dependency order inside `proto` is strictly acyclic:
 //! `id` / `permissions` <- `actor` <- `capability` <- `event` <- `hook` <- `skill` <- `policy`
 //! <- `identity` <- `pairing` <- `telemetry` <- `oracle` <- `store` <- `runtime` <- `control`
-//! <- `wire` <- `signal` <- `extension` <- `compat`.
+//! <- `signal` <- `wire` <- `extension` <- `compat`.
 
 pub mod actor;
 #[cfg(feature = "cancel")]
@@ -37,11 +37,8 @@ pub use bytes::Bytes;
 pub use cancel::{CancelGuard, CancelToken};
 pub use capability::AgentExposure;
 pub use compat::{Upcast, WIRE_SCHEMA_VERSION};
-pub use control::{
-    BotTalkReceipt, ControlActionSpec, ControlNamespaceSummary, ControlServiceSpec,
-    ControlServiceSummary,
-};
-pub use event::Priority;
+pub use control::{BotTalkReceipt, ControlActionSpec, ControlServiceSpec, ControlServiceSummary};
+pub use event::{Priority, StreamFrame};
 pub use extension::{
     EXT_CONTROL_NAMESPACE, EXTENSION_MANIFEST_FILE, EXTENSION_MANIFEST_SCHEMA_VERSION,
     ExtensionDetail, ExtensionInstallRequest, ExtensionInstallResult, ExtensionInstallSource,

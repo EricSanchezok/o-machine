@@ -6,18 +6,21 @@
 //! local extensions and remote device nodes across all Upcalls (`Capability`, `Skill`, `Hook`,
 //! `Signal`, `Control`).
 
-use axum::extract::ws::{CloseFrame, Message, WebSocket};
+use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{State, WebSocketUpgrade};
 use axum::http::HeaderMap;
 use axum::response::Response;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::StreamExt;
 use kernel::gateway::{ExtensionFrameAction, ExtensionSession};
 use kernel::signal::{SignalRecv, SignalSubscription};
 use proto::wire::{ExtensionClientFrame, ExtensionServerFrame};
 use tokio::sync::mpsc;
 
 use super::auth::{error_response, extract_ws_upgrade_auth, map_kernel_error};
-use super::ws::{OutboundWs, WsLoopConfig, run_full_duplex_ws, ws_message_to_payload};
+use super::ws::{
+    OutboundWs, WsLoopConfig, close_ws_with_reason, encode_and_send_frame,
+    encode_and_send_signal_frame, run_full_duplex_ws, ws_message_to_payload,
+};
 use super::{MaybePeerIp, ServerState};
 use crate::codec::CodecKind;
 use crate::error::GatewayError;
@@ -97,20 +100,27 @@ async fn serve_extension_socket(
         "gateway session connected"
     );
 
-    let (out_tx, out_rx) = mpsc::channel::<OutboundWs>(256);
-    let (signal_ctrl_tx, signal_ctrl_rx) = mpsc::unbounded_channel::<Option<SignalSubscription>>();
-    let forward_task = tokio::spawn(run_outbound_forwarder(
+    let (high_tx, high_rx) = mpsc::channel::<OutboundWs>(256);
+    let (low_tx, low_rx) = mpsc::channel::<OutboundWs>(128);
+    let (signal_ctrl_tx, signal_ctrl_rx) = mpsc::channel::<Option<SignalSubscription>>(16);
+
+    let upcall_task = tokio::spawn(forward_upcall_frames(
         server_rx,
-        OutboundForwardCtx {
-            signal_sub: initial_signal,
-            signal_ctrl_rx,
-            forward_tx: out_tx.clone(),
-            session_revoked: session.revoked_token().clone(),
-            shutdown: state.shutdown.clone(),
-            codec,
-            max_frame,
-        },
+        high_tx.clone(),
+        session.revoked_token().clone(),
+        state.shutdown.clone(),
+        codec,
+        max_frame,
     ));
+    let signal_task = tokio::spawn(forward_signal_frames(SignalForwardCtx {
+        signal_sub: initial_signal,
+        signal_ctrl_rx,
+        low_tx,
+        session_revoked: session.revoked_token().clone(),
+        shutdown: state.shutdown.clone(),
+        codec,
+        max_frame,
+    }));
 
     let loop_cfg = WsLoopConfig {
         ping_interval: state.config.ping_interval,
@@ -120,13 +130,14 @@ async fn serve_extension_socket(
 
     run_full_duplex_ws(
         socket,
-        out_rx,
+        high_rx,
+        Some(low_rx),
         loop_cfg,
         state.shutdown.clone(),
         |payload| {
             let kernel = &state.kernel;
             let session = &session;
-            let out_tx = &out_tx;
+            let high_tx = &high_tx;
             let signal_ctrl_tx = &signal_ctrl_tx;
             async move {
                 let frame: ExtensionClientFrame = match codec.decode_frame(&payload, max_frame) {
@@ -136,7 +147,7 @@ async fn serve_extension_socket(
                             GatewayError::FrameTooLarge { .. } => 1009,
                             _ => 1007,
                         };
-                        let _ = out_tx.send(OutboundWs::Close(code, err.to_string())).await;
+                        let _ = high_tx.send(OutboundWs::Close(code, err.to_string())).await;
                         return false;
                     }
                 };
@@ -147,11 +158,10 @@ async fn serve_extension_socket(
                 {
                     Ok(ExtensionFrameAction::Handled(_)) => true,
                     Ok(ExtensionFrameAction::SetSignal(sub)) => {
-                        let _ = signal_ctrl_tx.send(sub.map(|boxed| *boxed));
-                        true
+                        signal_ctrl_tx.send(sub.map(|boxed| *boxed)).await.is_ok()
                     }
                     Err(err) => {
-                        let _ = out_tx.send(OutboundWs::Close(1008, err.to_string())).await;
+                        let _ = high_tx.send(OutboundWs::Close(1008, err.to_string())).await;
                         false
                     }
                 }
@@ -160,7 +170,8 @@ async fn serve_extension_socket(
     )
     .await;
 
-    forward_task.abort();
+    upcall_task.abort();
+    signal_task.abort();
     session.disconnect();
     tracing::info!(
         plane = "extension",
@@ -169,54 +180,83 @@ async fn serve_extension_socket(
     );
 }
 
-struct OutboundForwardCtx {
+struct SignalForwardCtx {
     signal_sub: Option<SignalSubscription>,
-    signal_ctrl_rx: mpsc::UnboundedReceiver<Option<SignalSubscription>>,
-    forward_tx: mpsc::Sender<OutboundWs>,
+    signal_ctrl_rx: mpsc::Receiver<Option<SignalSubscription>>,
+    low_tx: mpsc::Sender<OutboundWs>,
     session_revoked: kernel::CancelToken,
     shutdown: kernel::CancelToken,
     codec: CodecKind,
     max_frame: usize,
 }
 
-async fn run_outbound_forwarder(
+async fn forward_upcall_frames(
     mut server_rx: mpsc::Receiver<ExtensionServerFrame>,
-    mut ctx: OutboundForwardCtx,
+    high_tx: mpsc::Sender<OutboundWs>,
+    session_revoked: kernel::CancelToken,
+    shutdown: kernel::CancelToken,
+    codec: CodecKind,
+    max_frame: usize,
 ) {
     loop {
         tokio::select! {
             biased;
-            () = ctx.session_revoked.cancelled() => {
-                let _ = ctx
-                    .forward_tx
+            () = session_revoked.cancelled() => {
+                let _ = high_tx
                     .send(OutboundWs::Close(1008, "session revoked or superseded".to_owned()))
                     .await;
                 break;
             }
-            () = ctx.shutdown.cancelled() => break,
-            Some(next_sub) = ctx.signal_ctrl_rx.recv() => {
-                ctx.signal_sub = next_sub;
-            }
+            () = shutdown.cancelled() => break,
             maybe_cmd = server_rx.recv() => {
                 let Some(cmd) = maybe_cmd else {
                     break;
                 };
-                if !encode_and_forward(&cmd, &ctx.forward_tx, ctx.codec, ctx.max_frame).await {
+                if !encode_and_send_frame(&cmd, &high_tx, codec, max_frame).await {
                     break;
                 }
             }
+        }
+    }
+}
+
+async fn forward_signal_frames(mut ctx: SignalForwardCtx) {
+    loop {
+        tokio::select! {
+            biased;
+            () = ctx.session_revoked.cancelled() => break,
+            () = ctx.shutdown.cancelled() => break,
+            maybe_next = ctx.signal_ctrl_rx.recv() => {
+                let Some(next_sub) = maybe_next else {
+                    break;
+                };
+                ctx.signal_sub = next_sub;
+            }
             sig = recv_optional_signal(&mut ctx.signal_sub) => {
-                let frame = match sig {
-                    SignalRecv::Signal(signal) => ExtensionServerFrame::Signal { signal },
+                let ok = match sig {
+                    SignalRecv::Signal(signal) => {
+                        encode_and_send_signal_frame(
+                            &signal,
+                            || ExtensionServerFrame::SignalLagged {
+                                channel: signal.channel(),
+                                skipped: 1,
+                            },
+                            &ctx.low_tx,
+                            ctx.codec,
+                            ctx.max_frame,
+                        )
+                        .await
+                    }
                     SignalRecv::Lagged { channel, skipped } => {
-                        ExtensionServerFrame::SignalLagged { channel, skipped }
+                        let frame = ExtensionServerFrame::SignalLagged { channel, skipped };
+                        encode_and_send_frame(&frame, &ctx.low_tx, ctx.codec, ctx.max_frame).await
                     }
                     SignalRecv::Closed => {
                         ctx.signal_sub = None;
                         continue;
                     }
                 };
-                if !encode_and_forward(&frame, &ctx.forward_tx, ctx.codec, ctx.max_frame).await {
+                if !ok {
                     break;
                 }
             }
@@ -228,23 +268,6 @@ async fn recv_optional_signal(slot: &mut Option<SignalSubscription>) -> SignalRe
     match slot.as_mut() {
         Some(sub) => sub.recv().await,
         None => std::future::pending().await,
-    }
-}
-
-async fn encode_and_forward(
-    frame: &ExtensionServerFrame,
-    forward_tx: &mpsc::Sender<OutboundWs>,
-    codec: CodecKind,
-    max_frame: usize,
-) -> bool {
-    match codec.encode_frame(frame, max_frame) {
-        Ok(payload) => forward_tx.send(OutboundWs::Payload(payload)).await.is_ok(),
-        Err(err) => {
-            let _ = forward_tx
-                .send(OutboundWs::Close(1009, err.to_string()))
-                .await;
-            false
-        }
     }
 }
 
@@ -263,7 +286,14 @@ async fn await_initial_register(
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            close_with_reason(state, socket, 1008, "registration timeout").await;
+            close_ws_with_reason(
+                &state.shutdown,
+                state.config.write_timeout,
+                socket,
+                1008,
+                "registration timeout",
+            )
+            .await;
             return None;
         }
         let next = match tokio::time::timeout(
@@ -275,7 +305,14 @@ async fn await_initial_register(
             Ok(Some(Some(Ok(msg)))) => msg,
             Ok(Some(Some(Err(_)) | None) | None) => return None,
             Err(_) => {
-                close_with_reason(state, socket, 1008, "registration timeout").await;
+                close_ws_with_reason(
+                    &state.shutdown,
+                    state.config.write_timeout,
+                    socket,
+                    1008,
+                    "registration timeout",
+                )
+                .await;
                 return None;
             }
         };
@@ -294,7 +331,14 @@ async fn await_initial_register(
                     GatewayError::FrameTooLarge { .. } => 1009,
                     _ => 1007,
                 };
-                close_with_reason(state, socket, code, &err.to_string()).await;
+                close_ws_with_reason(
+                    &state.shutdown,
+                    state.config.write_timeout,
+                    socket,
+                    code,
+                    &err.to_string(),
+                )
+                .await;
                 return None;
             }
         };
@@ -303,13 +347,21 @@ async fn await_initial_register(
             match state.kernel.gateway().connect_extension(token, reg).await {
                 Ok(triple) => return Some(triple),
                 Err(err) => {
-                    close_with_reason(state, socket, 1008, &err.to_string()).await;
+                    close_ws_with_reason(
+                        &state.shutdown,
+                        state.config.write_timeout,
+                        socket,
+                        1008,
+                        &err.to_string(),
+                    )
+                    .await;
                     return None;
                 }
             }
         }
-        close_with_reason(
-            state,
+        close_ws_with_reason(
+            &state.shutdown,
+            state.config.write_timeout,
             socket,
             1008,
             "first extension frame must be 'register'",
@@ -317,20 +369,4 @@ async fn await_initial_register(
         .await;
         return None;
     }
-}
-
-async fn close_with_reason(state: &ServerState, socket: &mut WebSocket, code: u16, reason: &str) {
-    let close_fut = async {
-        let _ = socket
-            .send(Message::Close(Some(CloseFrame {
-                code,
-                reason: reason.to_owned().into(),
-            })))
-            .await;
-        let _ = socket.close().await;
-    };
-    let _ = state
-        .shutdown
-        .run_until_cancelled(tokio::time::timeout(state.config.write_timeout, close_fut))
-        .await;
 }
