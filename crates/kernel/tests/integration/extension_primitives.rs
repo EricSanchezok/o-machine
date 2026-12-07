@@ -1597,7 +1597,7 @@ async fn signal_emit_enforces_namespace_ownership_payload_cap_exclude_self_and_c
 
     sched_sess.disconnect();
     mem_sess.disconnect();
-    assert!(gw.list_signal_specs().is_empty());
+    assert_eq!(gw.list_signal_specs(), [] as [proto::SignalSummary; 0]);
     Ok(())
 }
 
