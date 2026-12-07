@@ -40,12 +40,16 @@ pub use compat::{Upcast, WIRE_SCHEMA_VERSION};
 pub use control::{BotTalkReceipt, ControlActionSpec, ControlServiceSpec, ControlServiceSummary};
 pub use event::{Priority, StreamFrame};
 pub use extension::{
-    EXT_CONTROL_NAMESPACE, EXTENSION_MANIFEST_FILE, EXTENSION_MANIFEST_SCHEMA_VERSION,
-    ExtensionDetail, ExtensionInstallRequest, ExtensionInstallResult, ExtensionInstallSource,
-    ExtensionManifest, ExtensionPermissionsSection, ExtensionRegistryIndex, ExtensionRemoveResult,
-    ExtensionRuntimeState, ExtensionRuntimeTarget, ExtensionSummary, REGISTRY_SCHEMA_VERSION,
-    RegistryArtifact, RegistryExtensionEntry, current_platform_target, is_forbidden_pass_env_key,
-    is_valid_platform_target, is_valid_sha256_hex,
+    ConfigApplyAction, ConfigCondition, ConfigEvaluation, ConfigFieldSpec, ConfigFieldType,
+    ConfigReloadMode, ConfigSuggestionSource, EXT_CONTROL_NAMESPACE, EXTENSION_MANIFEST_FILE,
+    EXTENSION_MANIFEST_SCHEMA_VERSION, ExtensionConfigPatchRequest, ExtensionConfigPatchResult,
+    ExtensionConfigSchema, ExtensionConfigSnapshot, ExtensionConfigTestRequest,
+    ExtensionConfigTestResult, ExtensionConfigView, ExtensionDetail, ExtensionInstallRequest,
+    ExtensionInstallResult, ExtensionInstallSource, ExtensionManifest, ExtensionPermissionsSection,
+    ExtensionRegistryIndex, ExtensionRemoveResult, ExtensionRuntimeState, ExtensionRuntimeTarget,
+    ExtensionSummary, REGISTRY_SCHEMA_VERSION, RegistryArtifact, RegistryExtensionEntry,
+    SecretFieldStatus, ValidatedConfigPatch, current_platform_target, is_forbidden_pass_env_key,
+    is_valid_config_field_key, is_valid_platform_target, is_valid_sha256_hex,
 };
 pub use id::{BlobId, BotId, ExtensionId, IdError, MACHINE_ID_PREFIX, MachineId, SourceId};
 pub use oracle::ORACLE_CONTROL_NAMESPACE;

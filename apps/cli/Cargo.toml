@@ -25,6 +25,7 @@ sdk = { workspace = true, features = ["client"] }
 
 bytes.workspace = true
 clap.workspace = true
+cliclack.workspace = true
 rand.workspace = true
 rustyline.workspace = true
 serde.workspace = true

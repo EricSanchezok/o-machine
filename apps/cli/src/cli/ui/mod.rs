@@ -22,13 +22,14 @@ pub use identity::{
 pub use runtime::{
     print_blob_meta_card, print_blob_sweep_report, print_bot_inspect,
     print_capability_groups_table, print_catalog_models_table, print_catalog_providers_table,
-    print_control_services_table, print_events_list, print_extension_detail,
-    print_extension_permissions_card, print_extensions_table, print_models_table,
-    print_probe_report, print_provider_detail, print_providers_table,
-    print_registry_permissions_card, print_registry_search_table, print_routes_table,
-    print_runtime_config_card, print_signal_specs_table, print_skill_inspect, print_skills_table,
-    print_slots_table, print_status_card, print_usage_records_table, render_bots_table_string,
-    render_extension_permissions_card, render_status_string, render_usage_summary_string,
+    print_control_services_table, print_events_list, print_extension_config_test_result,
+    print_extension_config_view, print_extension_detail, print_extension_permissions_card,
+    print_extensions_table, print_models_table, print_probe_report, print_provider_detail,
+    print_providers_table, print_registry_permissions_card, print_registry_search_table,
+    print_routes_table, print_runtime_config_card, print_signal_specs_table, print_skill_inspect,
+    print_skills_table, print_slots_table, print_status_card, print_usage_records_table,
+    render_bots_table_string, render_extension_permissions_card, render_status_string,
+    render_usage_summary_string,
 };
 
 /// Prints `val` as pretty-printed JSON to `stdout`.

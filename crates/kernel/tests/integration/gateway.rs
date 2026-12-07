@@ -2098,3 +2098,75 @@ async fn token_put_eviction_and_dedicated_auth_maintenance_work() -> TestResult 
     let _ = kernel_task.await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn extension_config_self_auth_and_config_changed_frame_delivery() -> TestResult {
+    use kernel::gateway::{ControlContext, ControlNamespace};
+    use proto::Value;
+
+    struct MockExtHost;
+
+    #[async_trait::async_trait]
+    impl ControlNamespace for MockExtHost {
+        async fn handle(
+            &self,
+            action: &str,
+            _payload: Value,
+            ctx: ControlContext,
+        ) -> kernel::Result<Value> {
+            match action {
+                "config.self" => match ctx.actor {
+                    Actor::Extension { id } => Ok(json!({ "extension_id": id.as_str() })),
+                    Actor::Control { .. } | Actor::Foreground | Actor::Bot { .. } => {
+                        Err(KernelError::Unauthorized("extensions only".to_owned()))
+                    }
+                },
+                "config.get" | "config.patch" | "config.test" => Ok(json!({ "action": action })),
+                _ => Err(KernelError::InvalidArgument(format!("unknown {action}"))),
+            }
+        }
+    }
+
+    let h = TestHarness::new();
+    let gw = h.kernel.gateway();
+    gw.register_host_control_service(proto::EXT_CONTROL_NAMESPACE, Arc::new(MockExtHost))?;
+
+    let ext_id = proto::ExtensionId::new("image")?;
+    let mut perms = proto::ExtensionPermissions::minimal(ext_id.clone());
+    perms.upcalls.insert(proto::UpcallKind::Capability);
+    gw.set_memory_token("tok-ext", TokenPolicy::extension(perms))?;
+    gw.set_memory_token("tok-op", TokenPolicy::full(SourceId::new("cli:op")?))?;
+
+    // Minimal extension (zero Syscalls) CAN read `ext.config.self`, CANNOT call operator config ops.
+    let self_resp = ctl(&h, "tok-ext", "ext.config.self", json!({})).await;
+    assert!(self_resp.ok, "{:?}", self_resp.payload);
+    assert_eq!(self_resp.payload["extension_id"], "image");
+
+    for op in ["ext.config.get", "ext.config.patch", "ext.config.test"] {
+        let denied = ctl(&h, "tok-ext", op, json!({})).await;
+        assert!(
+            !denied.ok && denied.payload["code"] == "unauthorized",
+            "{op}"
+        );
+        let op_ok = ctl(&h, "tok-op", op, json!({})).await;
+        assert!(op_ok.ok, "operator should call {op}: {:?}", op_ok.payload);
+    }
+
+    // Operator calling `ext.config.self` reaches host and is rejected by `Actor::Extension` guard.
+    let op_self_denied = ctl(&h, "tok-op", "ext.config.self", json!({})).await;
+    assert!(!op_self_denied.ok && op_self_denied.payload["code"] == "unauthorized");
+
+    // `notify_extension_config_changed` pushes `ConfigChanged { revision }` to the connected session.
+    let src = Source::new(ext_id.source_id(), "extension");
+    let (_sess, mut out_rx, _) = gw
+        .connect_extension("tok-ext", proto::wire::ExtensionRegistration::new(src))
+        .await?;
+    let _registered = out_rx.recv().await;
+    assert!(gw.notify_extension_config_changed(&ext_id.source_id(), 9));
+    assert_eq!(
+        out_rx.recv().await,
+        Some(proto::wire::ExtensionServerFrame::ConfigChanged { revision: 9 })
+    );
+    assert!(!gw.list_model_ids().is_empty());
+    Ok(())
+}

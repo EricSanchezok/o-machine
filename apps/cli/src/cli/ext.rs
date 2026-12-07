@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! `om ext` hot-pluggable extension lifecycle console (`list`, `search`, `inspect`, `install`,
-//! `remove`, `enable`, `disable`, `reload`, `call`).
+//! `config`, `remove`, `enable`, `disable`, `reload`, `call`).
 
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -21,12 +21,14 @@ use proto::extension::{
     RegistryExtensionEntry, is_valid_sha256_hex,
 };
 use proto::{
-    ExtensionId, ExtensionInstallResult, ExtensionManifest, MachineId, current_platform_target,
+    ExtensionId, ExtensionInstallResult, ExtensionManifest, ExtensionRuntimeState, MachineId,
+    current_platform_target,
 };
 use sdk::{DEFAULT_REGISTRY_URL, RegistryClient};
 use serde_json::{Value, json};
 
 use crate::cli::ext_cache::{ExtensionCliCache, binding_scope_key};
+use crate::cli::ext_config::{ExtConfigArgs, run_config_wizard, run_ext_config};
 use crate::cli::ui::{
     print_extension_detail, print_extension_permissions_card, print_extensions_table, print_json,
     print_registry_permissions_card, print_registry_search_table,
@@ -91,6 +93,8 @@ pub enum ExtCommand {
     },
     /// Audit permissions and hot-install an extension from a registry ID, HTTPS URL, or local bundle.
     Install(ExtInstallArgs),
+    /// Inspect, interactively configure, update, or test an extension's declarative `[config]` settings.
+    Config(ExtConfigArgs),
     /// Stop, uninstall, and wipe an extension's server bundle, state, slots, secrets, and local CLI.
     Remove {
         /// Extension identifier to remove.
@@ -134,6 +138,7 @@ pub async fn run_ext(
         ExtCommand::Search(args) => run_search(target_opts, &args, json_out).await,
         ExtCommand::Inspect { id } => run_inspect(target_opts, &id, json_out).await,
         ExtCommand::Install(args) => run_install(target_opts, &args, json_out).await,
+        ExtCommand::Config(args) => run_ext_config(target_opts, args, json_out).await,
         ExtCommand::Remove { id, keep_cli } => {
             run_remove(target_opts, &id, keep_cli, json_out).await
         }
@@ -323,7 +328,14 @@ async fn install_from_local_path(
         .await?
     };
 
-    render_install_outcome(&outcome, cli_installed_path.as_deref(), json_out)
+    finalize_install_outcome(
+        &target,
+        args,
+        &outcome,
+        cli_installed_path.as_deref(),
+        json_out,
+    )
+    .await
 }
 
 async fn install_from_direct_url(
@@ -365,7 +377,7 @@ async fn install_from_direct_url(
             replace: args.replace,
         })
         .await?;
-    render_install_outcome(&outcome, None, json_out)
+    finalize_install_outcome(&target, args, &outcome, None, json_out).await
 }
 
 async fn install_from_registry(
@@ -460,7 +472,14 @@ async fn install_from_registry(
         .await?
     };
 
-    render_install_outcome(&outcome, cli_installed_path.as_deref(), json_out)
+    finalize_install_outcome(
+        &target,
+        args,
+        &outcome,
+        cli_installed_path.as_deref(),
+        json_out,
+    )
+    .await
 }
 
 async fn resolve_registry_install_source(
@@ -508,6 +527,68 @@ fn parse_optional_sha256(raw: Option<&str>, flag: &str) -> Result<Option<String>
     Ok(Some(val.to_ascii_lowercase()))
 }
 
+async fn finalize_install_outcome(
+    target: &ConnectionTarget,
+    args: &ExtInstallArgs,
+    outcome: &ExtensionInstallResult,
+    cli_installed_path: Option<&Path>,
+    json_out: bool,
+) -> Result<()> {
+    if outcome.extension.state == ExtensionRuntimeState::NeedsConfig
+        && !json_out
+        && !args.yes
+        && !args.disabled
+        && is_interactive_tty()
+    {
+        let mode = detect_color_mode();
+        let verb = if outcome.replaced {
+            "Replaced"
+        } else {
+            "Installed"
+        };
+        println!(
+            "{}",
+            success_badge(
+                &format!(
+                    "{verb} extension '{}' v{} — configuration required before startup.",
+                    outcome.extension.id, outcome.extension.version
+                ),
+                mode
+            )
+        );
+        if let Some(cli_path) = cli_installed_path {
+            println!(
+                "{}",
+                success_badge(
+                    &format!(
+                        "Installed companion CLI 'om-{}' -> {}",
+                        outcome.extension.id,
+                        cli_path.display()
+                    ),
+                    mode
+                )
+            );
+        }
+        if run_config_wizard(&target.client, outcome.extension.id.as_str())
+            .await?
+            .is_none()
+        {
+            println!(
+                "{}",
+                warning_badge(
+                    &format!(
+                        "Extension '{}' remains in needs_config. Run `om ext config {}` to finish setup.",
+                        outcome.extension.id, outcome.extension.id
+                    ),
+                    mode
+                )
+            );
+        }
+        return Ok(());
+    }
+    render_install_outcome(outcome, cli_installed_path, json_out)
+}
+
 fn render_install_outcome(
     outcome: &ExtensionInstallResult,
     cli_installed_path: Option<&Path>,
@@ -547,6 +628,23 @@ fn render_install_outcome(
                     "Installed companion CLI 'om-{}' -> {}",
                     outcome.extension.id,
                     cli_path.display()
+                ),
+                mode
+            )
+        );
+    }
+    if outcome.extension.state == ExtensionRuntimeState::NeedsConfig {
+        let missing = if outcome.extension.missing_config.is_empty() {
+            "required fields".to_owned()
+        } else {
+            outcome.extension.missing_config.join(", ")
+        };
+        println!(
+            "{}",
+            warning_badge(
+                &format!(
+                    "Extension '{}' requires configuration ({missing}) before starting. Run `om ext config {}`.",
+                    outcome.extension.id, outcome.extension.id
                 ),
                 mode
             )
@@ -643,6 +741,23 @@ async fn run_toggle(
                 mode
             )
         );
+        if summary.state == ExtensionRuntimeState::NeedsConfig {
+            let missing = if summary.missing_config.is_empty() {
+                "required fields".to_owned()
+            } else {
+                summary.missing_config.join(", ")
+            };
+            println!(
+                "{}",
+                warning_badge(
+                    &format!(
+                        "Extension '{}' requires configuration ({missing}) before starting. Run `om ext config {}`.",
+                        summary.id, summary.id
+                    ),
+                    mode
+                )
+            );
+        }
         if let Some(err) = &summary.last_error {
             println!("{}", warning_badge(err, mode));
         }

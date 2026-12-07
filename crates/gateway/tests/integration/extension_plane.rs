@@ -464,3 +464,39 @@ async fn http_control_inference_propagates_client_disconnect_and_server_shutdown
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn resilient_extension_receives_config_changed_lifecycle_event() -> TestResult {
+    let rig = GatewayTestRig::start().await?;
+    let ext_id = ExtensionId::new("imgcfg")?;
+    let src_id = ext_id.source_id();
+    let mut perms = ExtensionPermissions::minimal(ext_id);
+    perms.upcalls.insert(UpcallKind::Capability);
+    rig.kernel
+        .gateway()
+        .set_memory_token("tok-imgcfg", TokenPolicy::extension(perms))?;
+
+    let client = rig.client("tok-imgcfg")?;
+    let mut conn = client.connect_extension_resilient(ExtensionRegistration::new(Source::new(
+        src_id.clone(),
+        "extension",
+    )));
+    let registered = timeout_op("registered", conn.recv()).await?;
+    assert!(matches!(
+        registered,
+        Some(gateway::ExtensionEvent::Registered { .. })
+    ));
+
+    assert!(
+        rig.kernel
+            .gateway()
+            .notify_extension_config_changed(&src_id, 42)
+    );
+    let ev = timeout_op("config changed", conn.recv()).await?;
+    assert_eq!(
+        ev,
+        Some(gateway::ExtensionEvent::ConfigChanged { revision: 42 })
+    );
+    conn.close();
+    Ok(())
+}

@@ -283,6 +283,8 @@ impl ExtensionConnection {
 pub enum ExtensionEvent {
     /// Connected and received server `Registered` confirmation with monotonic `epoch`.
     Registered { epoch: u64, reconnected: bool },
+    /// Host-managed declarative config advanced to `revision`; extension should pull `"ext.config.self"`.
+    ConfigChanged { revision: u64 },
     /// Server dispatched a `Capability*`, `Hook*`, `Signal*`, or `Control*` frame.
     Frame(ExtensionServerFrame),
     /// Connection dropped (with diagnostic reason and whether automatic reconnect will proceed).
@@ -569,6 +571,20 @@ async fn drive_extension_session(
                 match maybe_in {
                     Some(Ok(ExtensionServerFrame::Shutdown { reason })) => {
                         return SessionOutcome::shutdown(reason, true);
+                    }
+                    Some(Ok(ExtensionServerFrame::ConfigChanged { revision })) => {
+                        received_any_cmd = true;
+                        if send_event_cancellable(
+                            events_tx,
+                            ExtensionEvent::ConfigChanged { revision },
+                            shutdown,
+                        )
+                        .await
+                        .is_err()
+                        {
+                            shutdown.cancel();
+                            return SessionOutcome::shutdown("event receiver dropped", true);
+                        }
                     }
                     Some(Ok(cmd)) => {
                         received_any_cmd = true;

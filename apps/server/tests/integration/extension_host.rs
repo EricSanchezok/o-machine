@@ -1022,3 +1022,425 @@ async fn server_secret_vault_key_survives_offline_identity_rotation() -> TestRes
     daemon2.shutdown().await?;
     Ok(())
 }
+
+#[cfg(unix)]
+fn build_configurable_bundle(
+    bundle_dir: &Path,
+    id: &str,
+    version: &str,
+    reload_mode: &str,
+    with_control: bool,
+    include_extra_field: bool,
+    token_file: &Path,
+) -> Result<(Vec<u8>, String), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fs::create_dir_all(bundle_dir.join("bin"))?;
+    let perms_block = if with_control {
+        format!("upcalls = [\"control\"]\ncontrol_provide = [\"{id}\"]")
+    } else {
+        "upcalls = []".to_owned()
+    };
+    let test_action_line = if with_control {
+        format!("test_action = \"{id}.test_config\"\n")
+    } else {
+        String::new()
+    };
+    let extra = if include_extra_field {
+        "\n[[config.fields]]\nkey = \"legacy_tag\"\ntype = \"string\"\n"
+    } else {
+        ""
+    };
+    let manifest = format!(
+        r#"schema_version = 1
+
+[extension]
+id = "{id}"
+version = "{version}"
+name = "Image Generator"
+protocol = "{EXTENSION_PROTOCOL_VERSION}"
+
+[runtime]
+command = "bin/ext.sh"
+
+[permissions]
+{perms_block}
+
+[config]
+schema_version = 1
+reload = "{reload_mode}"
+{test_action_line}
+[[config.fields]]
+key = "provider"
+type = "enum"
+title = "Provider"
+options = ["openai", "fal", "comfyui"]
+default = "fal"
+required = true
+
+[[config.fields]]
+key = "model"
+type = "string"
+title = "Default Model"
+suggestions = ["flux-2-pro", "gpt-image-1"]
+suggestion_source = "oracle_models"
+default = "flux-2-pro"
+required = true
+
+[[config.fields]]
+key = "api_key"
+type = "string"
+title = "API Key"
+secret = true
+required = true
+visible_when = {{ field = "provider", in = ["openai", "fal"] }}
+
+[[config.fields]]
+key = "base_url"
+type = "string"
+title = "ComfyUI URL"
+required = true
+visible_when = {{ field = "provider", equals = "comfyui" }}
+{extra}"#
+    );
+    fs::write(bundle_dir.join("extension.toml"), manifest)?;
+    let script_path = bundle_dir.join("bin/ext.sh");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n%s\\n' \"$OMACHINE_EXT_ENDPOINT\" \"$OMACHINE_EXT_TOKEN\" > \"{}\"\ntrap 'exit 0' TERM INT\nwhile true; do sleep 0.05; done\n",
+        token_file.display()
+    );
+    fs::write(&script_path, script)?;
+    let mut perms = fs::metadata(&script_path)?.permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script_path, perms)?;
+
+    let (_, archive) = pack_extension_bundle_tar_gz(bundle_dir)?;
+    let (_, manifest_sha) = read_manifest_with_sha256_from_tar_gz(&archive)?;
+    Ok((archive, manifest_sha))
+}
+
+#[cfg(unix)]
+async fn read_ext_client_from_dump(
+    token_file: &Path,
+) -> Result<OMachineClient, Box<dyn std::error::Error + Send + Sync>> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(raw) = fs::read_to_string(token_file) {
+            let lines: Vec<&str> = raw.lines().collect();
+            if lines.len() >= 2 && !lines[0].is_empty() && !lines[1].is_empty() {
+                return Ok(OMachineClient::new(ClientConfig::new(lines[0], lines[1]))?);
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err("timed out waiting for extension token dump".into());
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[cfg(unix)]
+fn spawn_test_ext_connector(
+    token_file: &Path,
+    img_id: &proto::ExtensionId,
+) -> tokio::task::JoinHandle<
+    Result<
+        (OMachineClient, gateway::ResilientExtensionConnection),
+        Box<dyn std::error::Error + Send + Sync>,
+    >,
+> {
+    let tf = token_file.to_path_buf();
+    let src_id = img_id.source_id();
+    let ns = img_id.to_string();
+    tokio::spawn(async move {
+        let client = read_ext_client_from_dump(&tf).await?;
+        let mut conn = client.connect_extension_resilient(
+            ExtensionRegistration::new(Source::new(src_id, "extension"))
+                .with_control_services([ns]),
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(3), conn.recv()).await?;
+        Ok((client, conn))
+    })
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn declarative_extension_config_lifecycle_vault_hot_reload_and_wipe() -> TestResult {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use proto::signal::{SignalFilter, SignalTopic};
+    use proto::{
+        ConfigApplyAction, ConfigSuggestionSource, ExtensionConfigPatchRequest, ExtensionId,
+    };
+
+    let tmp = TempDir::new("decl-config")?;
+    let data_dir = tmp.0.join("srv");
+    let scratch = tmp.0.join("scratch");
+    let token_file = tmp.0.join("ext-token.txt");
+    fs::create_dir_all(&data_dir)?;
+    fs::create_dir_all(&scratch)?;
+
+    let mut cfg = DaemonConfig::default();
+    "127.0.0.1:0".clone_into(&mut cfg.server.bind);
+    let daemon = ServerDaemon::start(DaemonStartOptions {
+        data_dir,
+        config: cfg,
+        oracle_override: Some(Arc::new(DummyOracle)),
+        startup_pairing: StartupPairingPolicy::Always,
+    })
+    .await?;
+    let admin = OMachineClient::pair_from_uri(
+        &daemon.startup_pairing().ok_or("missing pairing")?.uri,
+        PairOptions::for_surface("cli", Some("cfg-admin".to_owned())),
+    )
+    .await?
+    .client;
+    let mut sig_sub = daemon
+        .kernel()
+        .signals()
+        .subscribe(SignalFilter::topics([SignalTopic::Runtime]));
+
+    // 1. Fresh install with missing required `api_key` enters `NeedsConfig` without spawning.
+    let (archive1, sha1) = build_configurable_bundle(
+        &scratch.join("v1"),
+        "img",
+        "0.1.0",
+        "hot",
+        true,
+        true,
+        &token_file,
+    )?;
+    let installed = upload_and_install(&admin, archive1, sha1, false).await?;
+    assert_eq!(
+        installed.extension.state,
+        ExtensionRuntimeState::NeedsConfig
+    );
+    assert_eq!(installed.extension.pid, None);
+    assert_eq!(installed.extension.missing_config, vec!["api_key"]);
+    assert!(!token_file.exists());
+
+    // 2. `ext.config.get` exposes redacted status, schema, and live `oracle_models`; `self_config` forbidden.
+    let view0 = admin.extensions().config_get("img").await?;
+    assert_eq!(view0.missing_required, vec!["api_key"]);
+    assert!(!view0.secrets["api_key"].is_set);
+    assert!(
+        view0
+            .resolved_sources
+            .get(&ConfigSuggestionSource::OracleModels)
+            .is_some_and(|m| m.contains(&"default".to_owned()))
+    );
+    assert!(admin.extensions().self_config().await.is_err());
+
+    // 3. Patching `api_key` + `legacy_tag` writes encrypted `ext.vault` and auto-starts `img`.
+    let img_id = ExtensionId::new("img")?;
+    let connector = spawn_test_ext_connector(&token_file, &img_id);
+    let patched1 = admin
+        .extensions()
+        .config_patch(&ExtensionConfigPatchRequest {
+            id: img_id.clone(),
+            set: BTreeMap::from([
+                ("api_key".to_owned(), json!("sk-super-secret-1")),
+                ("legacy_tag".to_owned(), json!("keep-me")),
+            ]),
+            unset: BTreeSet::new(),
+        })
+        .await?;
+    assert_eq!(patched1.applied, ConfigApplyAction::Started);
+    assert_eq!(patched1.config.revision, 1);
+    assert!(patched1.config.secrets["api_key"].is_set);
+    assert_eq!(patched1.extension.missing_config, [] as [String; 0]);
+    assert_eq!(patched1.extension.state, ExtensionRuntimeState::Running);
+    let pid1 = patched1.extension.pid.ok_or("expected spawned pid")?;
+    assert!(daemon.layout().secrets_dir().join("ext.vault").is_file());
+
+    assert_runtime_extensions_signal(&mut sig_sub).await;
+
+    let (ext_client, ext_conn) = connector
+        .await?
+        .map_err(|err| std::io::Error::other(err.to_string()))?;
+    let self_snap1 = ext_client.extensions().self_config().await?;
+    assert_eq!(self_snap1.revision, 1);
+    assert_eq!(self_snap1.str("model"), Some("flux-2-pro"));
+    assert_eq!(self_snap1.secret("api_key"), Some("sk-super-secret-1"));
+    assert_eq!(self_snap1.str("base_url"), None);
+    assert!(ext_client.extensions().config_get("img").await.is_err());
+
+    verify_hot_reload_and_provider_toggle(&admin, ext_conn, &img_id, pid1, &token_file).await?;
+    verify_upgrade_restart_and_wipe(&admin, &img_id, &scratch, &token_file).await?;
+    daemon.shutdown().await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn assert_runtime_extensions_signal(sig_sub: &mut kernel::signal::SignalSubscription) {
+    use proto::signal::{RuntimeChangeKind, Signal};
+
+    let mut saw_ext_signal = false;
+    while let Ok(kernel::signal::SignalRecv::Signal(sig)) =
+        tokio::time::timeout(Duration::from_millis(50), sig_sub.recv()).await
+    {
+        if matches!(
+            *sig,
+            Signal::RuntimeChanged {
+                kind: RuntimeChangeKind::Extensions
+            }
+        ) {
+            saw_ext_signal = true;
+            break;
+        }
+    }
+    assert!(
+        saw_ext_signal,
+        "expected RuntimeChangeKind::Extensions signal"
+    );
+}
+
+#[cfg(unix)]
+async fn verify_hot_reload_and_provider_toggle(
+    admin: &OMachineClient,
+    mut ext_conn: gateway::ResilientExtensionConnection,
+    img_id: &proto::ExtensionId,
+    pid1: u32,
+    token_file: &Path,
+) -> TestResult {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use proto::{ConfigApplyAction, ExtensionConfigPatchRequest};
+
+    // 5. `ext.config.test` invokes `img.test_config` on the connected session.
+    let test_task = {
+        let admin = admin.clone();
+        tokio::spawn(async move { admin.extensions().config_test("img").await })
+    };
+    let invoke = tokio::time::timeout(Duration::from_secs(3), ext_conn.recv()).await?;
+    let Some(gateway::ExtensionEvent::Frame(proto::wire::ExtensionServerFrame::ControlInvoke {
+        call_id,
+        action,
+        ..
+    })) = invoke
+    else {
+        return Err(format!("expected ControlInvoke for test_config, got {invoke:?}").into());
+    };
+    assert_eq!(action, "test_config");
+    ext_conn
+        .sender()
+        .send_control_result(&call_id, json!({ "ok": true, "message": "fal reachable" }))
+        .await?;
+    let probe = test_task.await??;
+    assert!(probe.ok && probe.message == "fal reachable");
+
+    // 6. Hot patch: PID unchanged, WS receives `ConfigChanged { revision: 2 }`.
+    let hot = admin
+        .extensions()
+        .config_patch(&ExtensionConfigPatchRequest {
+            id: img_id.clone(),
+            set: BTreeMap::from([("model".to_owned(), json!("gpt-image-2"))]),
+            unset: BTreeSet::new(),
+        })
+        .await?;
+    assert_eq!(hot.applied, ConfigApplyAction::HotNotified);
+    assert_eq!(hot.extension.pid, Some(pid1));
+    let push = tokio::time::timeout(Duration::from_secs(3), ext_conn.recv()).await?;
+    assert_eq!(
+        push,
+        Some(gateway::ExtensionEvent::ConfigChanged { revision: 2 })
+    );
+    ext_conn.close();
+
+    // 7. Two-step provider switch: Step 1 pauses to `NeedsConfig`, Step 2 auto-starts with hidden api_key preserved.
+    let step1 = admin
+        .extensions()
+        .config_patch(&ExtensionConfigPatchRequest {
+            id: img_id.clone(),
+            set: BTreeMap::from([("provider".to_owned(), json!("comfyui"))]),
+            unset: BTreeSet::new(),
+        })
+        .await?;
+    assert_eq!(step1.applied, ConfigApplyAction::StoppedForConfig);
+    assert_eq!(step1.extension.state, ExtensionRuntimeState::NeedsConfig);
+    assert_eq!(step1.extension.missing_config, vec!["base_url"]);
+    assert!(step1.config.secrets["api_key"].is_set);
+
+    let _ = fs::remove_file(token_file);
+    let connector2 = spawn_test_ext_connector(token_file, img_id);
+    let step2 = admin
+        .extensions()
+        .config_patch(&ExtensionConfigPatchRequest {
+            id: img_id.clone(),
+            set: BTreeMap::from([("base_url".to_owned(), json!("http://127.0.0.1:8188"))]),
+            unset: BTreeSet::new(),
+        })
+        .await?;
+    assert_eq!(step2.applied, ConfigApplyAction::Started);
+    let (ext_client2, conn2) = connector2
+        .await?
+        .map_err(|err| std::io::Error::other(err.to_string()))?;
+    let snap_comfy = ext_client2.extensions().self_config().await?;
+    assert_eq!(snap_comfy.str("base_url"), Some("http://127.0.0.1:8188"));
+    assert_eq!(
+        snap_comfy.secret("api_key"),
+        None,
+        "hidden secret must be omitted from runtime snapshot"
+    );
+    conn2.close();
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn verify_upgrade_restart_and_wipe(
+    admin: &OMachineClient,
+    img_id: &proto::ExtensionId,
+    scratch: &Path,
+    token_file: &Path,
+) -> TestResult {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use proto::{ConfigApplyAction, ExtensionConfigPatchRequest};
+
+    // 8. Upgrade to zero-upcall v0.2.0 (`reload = "restart"`, removed `legacy_tag`):
+    //    preserves unknown key, restarts PID on patch, allows unsetting legacy key.
+    let (archive2, sha2) = build_configurable_bundle(
+        &scratch.join("v2"),
+        "img",
+        "0.2.0",
+        "restart",
+        false,
+        false,
+        token_file,
+    )?;
+    let _upgraded = upload_and_install(admin, archive2, sha2, true).await?;
+    let view_v2 = admin.extensions().config_get("img").await?;
+    assert_eq!(view_v2.unknown_stored_keys, vec!["legacy_tag"]);
+    let pid_before_restart = admin.extensions().get("img").await?.summary.pid;
+    let restarted = admin
+        .extensions()
+        .config_patch(&ExtensionConfigPatchRequest {
+            id: img_id.clone(),
+            set: BTreeMap::from([("model".to_owned(), json!("sdxl-local"))]),
+            unset: BTreeSet::from(["legacy_tag".to_owned()]),
+        })
+        .await?;
+    assert_eq!(restarted.applied, ConfigApplyAction::Restarted);
+    assert_ne!(restarted.extension.pid, pid_before_restart);
+    assert_eq!(restarted.config.unknown_stored_keys, [] as [String; 0]);
+
+    // 9. Remove deterministically wipes host:ext_config:img AND ext.vault["config:img"].
+    let removed = admin.extensions().remove("img").await?;
+    assert!(removed.removed && removed.wiped_state_keys >= 1 && removed.wiped_secrets >= 1);
+    let (archive3, sha3) = build_configurable_bundle(
+        &scratch.join("v3"),
+        "img",
+        "0.1.0",
+        "hot",
+        false,
+        false,
+        token_file,
+    )?;
+    let reinstalled = upload_and_install(admin, archive3, sha3, false).await?;
+    assert_eq!(
+        reinstalled.extension.state,
+        ExtensionRuntimeState::NeedsConfig
+    );
+    assert_eq!(reinstalled.extension.config_revision, 0);
+    assert!(!admin.extensions().config_get("img").await?.secrets["api_key"].is_set);
+    Ok(())
+}

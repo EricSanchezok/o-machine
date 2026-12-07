@@ -8,7 +8,9 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use host::theme::{ColorMode, muted, render_header, render_kv_table, render_table, success_badge};
+use host::theme::{
+    ColorMode, muted, render_header, render_kv_table, render_table, success_badge, warning_badge,
+};
 use proto::event::{Event, EventKind};
 use proto::oracle::ModelSpec;
 use proto::runtime::{RuntimeConfigView, StaticSlot};
@@ -16,7 +18,8 @@ use proto::skill::{SkillRecord, SkillSummary};
 use proto::store::{BlobMeta, BotRecord, BotSummary};
 use proto::telemetry::{UsageRecord, UsageSummary};
 use proto::{
-    ControlServiceSummary, ExtensionDetail, ExtensionManifest, ExtensionPermissions,
+    ControlServiceSummary, ExtensionConfigSchema, ExtensionConfigTestResult, ExtensionConfigView,
+    ExtensionDetail, ExtensionManifest, ExtensionPermissions, ExtensionRuntimeState,
     ExtensionSummary, SignalSummary, SyscallScope, UpcallKind,
 };
 use sdk::{
@@ -1028,10 +1031,20 @@ pub fn print_extensions_table(extensions: &[ExtensionSummary]) {
     let rows: Vec<Vec<String>> = extensions
         .iter()
         .map(|e| {
+            let state_label =
+                if e.state == ExtensionRuntimeState::NeedsConfig && !e.missing_config.is_empty() {
+                    format!(
+                        "{} ({})",
+                        e.state.as_str(),
+                        truncate_single_line(&e.missing_config.join(","), 24)
+                    )
+                } else {
+                    e.state.as_str().to_owned()
+                };
             vec![
                 e.id.to_string(),
                 e.version.clone(),
-                e.state.as_str().to_owned(),
+                state_label,
                 format_upcalls_brief(&e.permissions.upcalls),
                 format_syscalls_brief(&e.permissions.syscalls),
                 e.pid.map_or_else(|| "-".to_owned(), |p| p.to_string()),
@@ -1098,6 +1111,15 @@ pub fn print_extension_detail(detail: &ExtensionDetail) {
         let keys: Vec<&str> = m.runtime.targets.keys().map(String::as_str).collect();
         rows.push(("Targets", keys.join(", ")));
     }
+    if !m.config.fields.is_empty() || s.config_revision > 0 {
+        rows.push((
+            "Config",
+            format_config_schema_summary(&m.config, Some(s.config_revision)),
+        ));
+    }
+    if !s.missing_config.is_empty() {
+        rows.push(("Missing Config", s.missing_config.join(", ")));
+    }
     append_permission_rows(&mut rows, &s.permissions, &m.runtime.pass_env);
     if let Some(err) = &s.last_error {
         rows.push(("Last Error", err.clone()));
@@ -1150,6 +1172,12 @@ pub fn render_extension_permissions_card(manifest: &ExtensionManifest, mode: Col
         format_runtime_cli(&manifest.extension.id, &manifest.runtime)
             .unwrap_or_else(|| "none".to_owned()),
     ));
+    if !manifest.config.fields.is_empty() {
+        rows.push((
+            "Config",
+            format_config_schema_summary(&manifest.config, None),
+        ));
+    }
     append_permission_rows(&mut rows, &perms, &manifest.runtime.pass_env);
 
     format!(
@@ -1362,6 +1390,251 @@ fn format_command_line(command: &str, args: &[String]) -> String {
         command.to_owned()
     } else {
         format!("{command} {}", args.join(" "))
+    }
+}
+
+/// Prints the redacted declarative configuration table for `om ext config <id> show`.
+pub fn print_extension_config_view(view: &ExtensionConfigView) {
+    let mode = detect_color_mode();
+    let mut subtitle = format!(
+        "rev {} · schema v{} · reload={}",
+        view.revision,
+        view.schema_version,
+        view.schema.reload.as_str()
+    );
+    if let Some(action) = &view.schema.test_action {
+        let _ = write!(subtitle, " · test={action}");
+    }
+    println!(
+        "{}",
+        render_header(
+            &format!("Extension Config · {} ({subtitle})", view.extension_id),
+            mode
+        )
+    );
+
+    if view.schema.fields.is_empty() {
+        println!(
+            "{}",
+            muted("This extension does not declare any [config] fields.", mode)
+        );
+    } else {
+        let set_secret_keys: BTreeSet<String> = view
+            .secrets
+            .iter()
+            .filter(|(_, st)| st.is_set)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let eval = view.schema.evaluate(&view.values, &set_secret_keys);
+        let rows: Vec<Vec<String>> = view
+            .schema
+            .fields
+            .iter()
+            .map(|field| {
+                let visible = eval.visible_fields.contains(&field.key);
+                let key_label = if field.deprecated {
+                    format!("{} [deprecated]", field.key)
+                } else {
+                    field.key.clone()
+                };
+                let type_label = if field.secret {
+                    format!("{} (secret)", field.field_type.as_str())
+                } else {
+                    field.field_type.as_str().to_owned()
+                };
+                let value_label = format_config_field_value(field, view, visible);
+                let status_label = format_config_field_status(field, view, visible);
+                let desc_label = format_config_field_description(field);
+                vec![key_label, type_label, value_label, status_label, desc_label]
+            })
+            .collect();
+        println!(
+            "{}",
+            render_table(
+                &["Key", "Type", "Value", "Status", "Description"],
+                &rows,
+                &[0, 1, 3],
+                mode
+            )
+        );
+    }
+
+    if !view.missing_required.is_empty() {
+        println!(
+            "\n{}",
+            warning_badge(
+                &format!(
+                    "Missing required config field(s): {} — run `om ext config {}` to configure.",
+                    view.missing_required.join(", "),
+                    view.extension_id
+                ),
+                mode
+            )
+        );
+    }
+    if !view.unknown_stored_keys.is_empty() {
+        println!(
+            "{}",
+            warning_badge(
+                &format!(
+                    "Legacy unknown stored key(s): {} — prune with `om ext config {} unset {}`.",
+                    view.unknown_stored_keys.join(", "),
+                    view.extension_id,
+                    view.unknown_stored_keys.join(" ")
+                ),
+                mode
+            )
+        );
+    }
+}
+
+/// Prints the connectivity probe report for `om ext config <id> test`.
+pub fn print_extension_config_test_result(id: &str, report: &ExtensionConfigTestResult) {
+    let mode = detect_color_mode();
+    if report.ok {
+        println!(
+            "{}",
+            success_badge(
+                &format!("Extension '{id}' configuration test passed."),
+                mode
+            )
+        );
+    } else {
+        println!(
+            "{}",
+            warning_badge(
+                &format!("Extension '{id}' configuration test failed."),
+                mode
+            )
+        );
+    }
+    let mut rows = vec![
+        ("Extension", id.to_owned()),
+        ("Result", if report.ok { "ok" } else { "failed" }.to_owned()),
+        ("Latency", format!("{} ms", report.latency_ms)),
+        ("Message", report.message.clone()),
+    ];
+    if let Some(details) = &report.details {
+        rows.push(("Details", truncate_single_line(&details.to_string(), 120)));
+    }
+    println!("{}", render_kv_table(&rows, mode));
+}
+
+fn format_config_schema_summary(schema: &ExtensionConfigSchema, revision: Option<u64>) -> String {
+    let total = schema.fields.len();
+    let secrets = schema.fields.iter().filter(|f| f.secret).count();
+    let mut parts = vec![if secrets > 0 {
+        format!("{total} field(s) ({secrets} secret)")
+    } else {
+        format!("{total} field(s)")
+    }];
+    if let Some(rev) = revision {
+        parts.push(format!("rev {rev}"));
+    }
+    parts.push(format!("reload={}", schema.reload.as_str()));
+    if let Some(action) = &schema.test_action {
+        parts.push(format!("test={action}"));
+    }
+    parts.join(" · ")
+}
+
+fn format_config_field_value(
+    field: &proto::ConfigFieldSpec,
+    view: &ExtensionConfigView,
+    visible: bool,
+) -> String {
+    if !visible {
+        if field.secret {
+            let is_set = view.secrets.get(&field.key).is_some_and(|st| st.is_set);
+            return if is_set {
+                "(hidden · [set])".to_owned()
+            } else {
+                "(hidden)".to_owned()
+            };
+        }
+        return if view.values.contains_key(&field.key) {
+            "(hidden · stored)".to_owned()
+        } else {
+            "(hidden)".to_owned()
+        };
+    }
+    if field.secret {
+        return if view.secrets.get(&field.key).is_some_and(|st| st.is_set) {
+            "[set]".to_owned()
+        } else {
+            "[unset]".to_owned()
+        };
+    }
+    if let Some(val) = view.values.get(&field.key) {
+        return truncate_single_line(&format_json_scalar(val), 44);
+    }
+    if let Some(val) = view.effective_values.get(&field.key) {
+        return format!(
+            "{} (default)",
+            truncate_single_line(&format_json_scalar(val), 34)
+        );
+    }
+    "-".to_owned()
+}
+
+fn format_config_field_status(
+    field: &proto::ConfigFieldSpec,
+    view: &ExtensionConfigView,
+    visible: bool,
+) -> String {
+    if !visible {
+        return field.visible_when.as_ref().map_or_else(
+            || "hidden".to_owned(),
+            |cond| format!("hidden (when {})", format_condition_brief(cond)),
+        );
+    }
+    if view.missing_required.iter().any(|k| k == &field.key) {
+        return "MISSING (required)".to_owned();
+    }
+    if field.required {
+        "required · ok".to_owned()
+    } else {
+        "optional".to_owned()
+    }
+}
+
+fn format_config_field_description(field: &proto::ConfigFieldSpec) -> String {
+    if let Some(desc) = &field.description {
+        return truncate_single_line(desc, 56);
+    }
+    if !field.options.is_empty() {
+        return truncate_single_line(&format!("options: {}", field.options.join(", ")), 56);
+    }
+    if let Some(title) = &field.title {
+        return truncate_single_line(title, 56);
+    }
+    "-".to_owned()
+}
+
+fn format_condition_brief(cond: &proto::ConfigCondition) -> String {
+    if let Some(eq) = &cond.equals {
+        format!("{}={}", cond.field, format_json_scalar(eq))
+    } else if let Some(list) = &cond.in_values {
+        let joined = list
+            .iter()
+            .map(format_json_scalar)
+            .collect::<Vec<_>>()
+            .join("|");
+        format!("{} in [{joined}]", cond.field)
+    } else {
+        cond.field.clone()
+    }
+}
+
+fn format_json_scalar(val: &proto::Value) -> String {
+    match val {
+        proto::Value::String(s) => s.clone(),
+        proto::Value::Array(items) => items
+            .iter()
+            .map(format_json_scalar)
+            .collect::<Vec<_>>()
+            .join(", "),
+        other => other.to_string(),
     }
 }
 

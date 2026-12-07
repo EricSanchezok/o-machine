@@ -1302,3 +1302,161 @@ async fn sdk_upcall_dispatcher_sheds_overload_fast_without_blocking_cancel() -> 
     sdk_task.await?;
     Ok(())
 }
+
+struct MockConfigHost {
+    snap: Arc<Mutex<sdk::ExtensionConfigSnapshot>>,
+}
+
+#[async_trait]
+impl kernel::gateway::ControlNamespace for MockConfigHost {
+    async fn handle(
+        &self,
+        action: &str,
+        _payload: Value,
+        ctx: kernel::gateway::ControlContext,
+    ) -> kernel::Result<Value> {
+        if action != "config.self" {
+            return Err(kernel::KernelError::InvalidArgument(action.to_owned()));
+        }
+        let proto::Actor::Extension { id } = ctx.actor else {
+            return Err(kernel::KernelError::Unauthorized("ext only".to_owned()));
+        };
+        let mut snap = self
+            .snap
+            .lock()
+            .map_err(|_| kernel::KernelError::InvalidArgument("lock".to_owned()))?
+            .clone();
+        snap.extension_id = id.to_string();
+        serde_json::to_value(snap).map_err(|e| kernel::KernelError::InvalidArgument(e.to_string()))
+    }
+}
+
+struct ConfigObserverHandler {
+    seen_revs: Arc<Mutex<Vec<u64>>>,
+}
+
+#[async_trait]
+impl ExtensionHandler for ConfigObserverHandler {
+    async fn on_config_changed(&self, config: Arc<sdk::ExtensionConfigSnapshot>) {
+        if let Ok(mut guard) = self.seen_revs.lock() {
+            guard.push(config.revision);
+        }
+        assert_ne!(config.revision, 2, "simulated handler panic on revision 2");
+    }
+
+    async fn invoke_control(
+        &self,
+        _namespace: &str,
+        action: &str,
+        _payload: Value,
+        ctx: ExtensionCallContext,
+    ) -> std::result::Result<Value, ExtensionHandlerError> {
+        if action == "peek" {
+            let cfg = ctx.config();
+            return Ok(json!({
+                "rev": cfg.revision,
+                "model": cfg.str("model"),
+                "has_key": cfg.secret("api_key").is_some(),
+            }));
+        }
+        Err(ExtensionHandlerError::not_found(action))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sdk_live_config_sync_coalesces_revisions_and_isolates_panics() -> TestResult {
+    use std::collections::BTreeMap;
+
+    let rig = SdkTestRig::start().await?;
+    let host_snap = Arc::new(Mutex::new(sdk::ExtensionConfigSnapshot {
+        extension_id: "img".to_owned(),
+        schema_version: 1,
+        revision: 1,
+        values: BTreeMap::from([("model".to_owned(), json!("flux-1"))]),
+        secrets: BTreeMap::from([("api_key".to_owned(), "sk-v1".to_owned())]),
+    }));
+    rig.kernel.gateway().register_host_control_service(
+        proto::EXT_CONTROL_NAMESPACE,
+        Arc::new(MockConfigHost {
+            snap: Arc::clone(&host_snap),
+        }),
+    )?;
+
+    let ext_id = ExtensionId::new("img")?;
+    let mut perms = ExtensionPermissions::minimal(ext_id.clone());
+    perms.upcalls.insert(UpcallKind::Control);
+    perms.control_provide.insert("img".to_owned());
+    rig.kernel
+        .gateway()
+        .set_memory_token("tok-img", TokenPolicy::extension(perms))?;
+
+    let seen_revs = Arc::new(Mutex::new(Vec::new()));
+    let shutdown = CancelToken::new();
+    let ext_client = ExtensionClient::connect(
+        rig.client("tok-img")?,
+        ExtensionRegistration::new(Source::new(ext_id.source_id(), "extension"))
+            .with_control_services(["img"]),
+    );
+    let live = ext_client.config();
+    let sdk_task = tokio::spawn(ext_client.run(
+        Arc::new(ConfigObserverHandler {
+            seen_revs: Arc::clone(&seen_revs),
+        }),
+        shutdown.clone(),
+    ));
+
+    wait_for_condition("initial config rev 1 synced", || async {
+        Ok(live.revision() == 1)
+    })
+    .await?;
+
+    // Revision 2 triggers a handler panic — worker must survive and still process revision 4.
+    if let Ok(mut guard) = host_snap.lock() {
+        guard.revision = 2;
+        guard.values.insert("model".to_owned(), json!("flux-2"));
+    }
+    assert!(
+        rig.kernel
+            .gateway()
+            .notify_extension_config_changed(&ext_id.source_id(), 2)
+    );
+    wait_for_condition("rev 2 observed despite panic", || async {
+        Ok(live.revision() == 2)
+    })
+    .await?;
+
+    if let Ok(mut guard) = host_snap.lock() {
+        guard.revision = 4;
+        guard
+            .values
+            .insert("model".to_owned(), json!("gpt-image-2"));
+        guard
+            .secrets
+            .insert("api_key".to_owned(), "sk-v4".to_owned());
+    }
+    assert!(
+        rig.kernel
+            .gateway()
+            .notify_extension_config_changed(&ext_id.source_id(), 3)
+    );
+    assert!(
+        rig.kernel
+            .gateway()
+            .notify_extension_config_changed(&ext_id.source_id(), 4)
+    );
+    wait_for_condition("rev 4 synced after panic recovery", || async {
+        Ok(live.revision() == 4)
+    })
+    .await?;
+
+    let admin = rig.client(TOKEN_CONTROL)?;
+    let peek = admin.control_ok("img.peek", json!({})).await?;
+    assert_eq!(
+        peek,
+        json!({ "rev": 4, "model": "gpt-image-2", "has_key": true })
+    );
+
+    shutdown.cancel();
+    sdk_task.await?;
+    Ok(())
+}

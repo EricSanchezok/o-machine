@@ -2,11 +2,13 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! `ext.{list,get,install,remove,enable,disable,reload}` host extension lifecycle sub-client.
+//! `ext.{list,get,install,remove,enable,disable,reload,config.*}` host extension lifecycle and
+//! declarative configuration sub-client.
 
 use proto::{
-    ExtensionDetail, ExtensionInstallRequest, ExtensionInstallResult, ExtensionRemoveResult,
-    ExtensionSummary,
+    ExtensionConfigPatchRequest, ExtensionConfigPatchResult, ExtensionConfigSnapshot,
+    ExtensionConfigTestResult, ExtensionConfigView, ExtensionDetail, ExtensionInstallRequest,
+    ExtensionInstallResult, ExtensionRemoveResult, ExtensionSummary,
 };
 use serde_json::json;
 
@@ -65,5 +67,47 @@ impl ExtensionsApi<'_> {
     pub async fn reload(&self, id: &str) -> Result<ExtensionSummary> {
         let payload = self.0.control_ok("ext.reload", json!({ "id": id })).await?;
         decode_field("ext.reload", payload, "extension")
+    }
+
+    /// Fetches the schema, redacted secret status, stored values, missing required fields, and
+    /// live suggestion sources for an installed extension (`"ext.config.get"`).
+    pub async fn config_get(&self, id: &str) -> Result<ExtensionConfigView> {
+        let payload = self
+            .0
+            .control_ok("ext.config.get", json!({ "id": id }))
+            .await?;
+        decode_value("ext.config.get", payload)
+    }
+
+    /// Atomically applies a Delta Patch (`set` / `unset`) to an extension's host-managed config
+    /// and reconciles its runtime lifecycle (`"ext.config.patch"`).
+    pub async fn config_patch(
+        &self,
+        req: &ExtensionConfigPatchRequest,
+    ) -> Result<ExtensionConfigPatchResult> {
+        let body = serde_json::to_value(req).map_err(|err| {
+            GatewayError::Codec(format!(
+                "serialize ExtensionConfigPatchRequest failed: {err}"
+            ))
+        })?;
+        let payload = self.0.control_ok("ext.config.patch", body).await?;
+        decode_value("ext.config.patch", payload)
+    }
+
+    /// Invokes an extension's declared `config.test_action` connectivity probe (`"ext.config.test"`).
+    pub async fn config_test(&self, id: &str) -> Result<ExtensionConfigTestResult> {
+        let payload = self
+            .0
+            .control_ok("ext.config.test", json!({ "id": id }))
+            .await?;
+        decode_value("ext.config.test", payload)
+    }
+
+    /// Fetches the calling extension's own resolved config and decrypted secrets (`"ext.config.self"`).
+    ///
+    /// Strictly authorized for least-privilege extension tokens only; operator tokens are rejected.
+    pub async fn self_config(&self) -> Result<ExtensionConfigSnapshot> {
+        let payload = self.0.control_ok("ext.config.self", json!({})).await?;
+        decode_value("ext.config.self", payload)
     }
 }

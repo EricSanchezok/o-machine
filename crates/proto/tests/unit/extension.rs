@@ -499,6 +499,7 @@ fn sample_mcp_manifest() -> ExtensionManifest {
             signal_emit: BTreeSet::new(),
             inference_models: BTreeSet::new(),
         },
+        config: proto::ExtensionConfigSchema::default(),
     }
 }
 
@@ -951,4 +952,291 @@ fn hardening_reserved_control_namespace_filter_satisfiability_and_strict_serde()
         .is_err()
     );
     Ok(())
+}
+
+fn sample_image_config_schema() -> Result<proto::ExtensionConfigSchema, Box<dyn std::error::Error>>
+{
+    Ok(serde_json::from_value(json!({
+        "schema_version": 1,
+        "reload": "hot",
+        "test_action": "image.test_config",
+        "fields": [
+            {
+                "key": "provider",
+                "type": "enum",
+                "title": "Provider",
+                "options": ["openai", "fal", "comfyui"],
+                "default": "fal",
+                "required": true
+            },
+            {
+                "key": "model",
+                "type": "string",
+                "suggestions": ["flux-2-pro", "gpt-image-1"],
+                "suggestion_source": "oracle_models",
+                "default": "flux-2-pro",
+                "required": true
+            },
+            {
+                "key": "api_key",
+                "type": "string",
+                "secret": true,
+                "required": true,
+                "visible_when": { "field": "provider", "in": ["openai", "fal"] }
+            },
+            {
+                "key": "base_url",
+                "type": "string",
+                "required": true,
+                "visible_when": { "field": "provider", "equals": "comfyui" }
+            },
+            {
+                "key": "timeout_secs",
+                "type": "integer",
+                "min": 5,
+                "max": 300,
+                "default": 60
+            },
+            {
+                "key": "guidance_scale",
+                "type": "number",
+                "min": 0.5,
+                "max": 20.0,
+                "default": 7.5
+            },
+            {
+                "key": "watermark",
+                "type": "boolean",
+                "default": false
+            },
+            {
+                "key": "tags",
+                "type": "string_list",
+                "max_items": 4,
+                "default": ["draft"]
+            }
+        ]
+    }))?)
+}
+
+#[test]
+fn extension_config_schema_validates_and_evaluates_conditions() -> TestResult {
+    use std::collections::BTreeMap;
+
+    use proto::{
+        ConfigCondition, ConfigFieldSpec, ConfigFieldType, ConfigReloadMode,
+        ConfigSuggestionSource, is_valid_config_field_key,
+    };
+
+    assert!(is_valid_config_field_key("api_key"));
+    assert!(is_valid_config_field_key("model2"));
+    for bad in [
+        "",
+        "Api_Key",
+        "bad__key",
+        "_leading",
+        "trailing_",
+        "kebab-key",
+    ] {
+        assert!(!is_valid_config_field_key(bad), "key '{bad}'");
+    }
+
+    let schema = sample_image_config_schema()?;
+    let ctrl_provide = BTreeSet::from(["image".to_owned()]);
+    let upcalls = BTreeSet::from([UpcallKind::Capability, UpcallKind::Control]);
+    schema
+        .validate(&ctrl_provide, &upcalls)
+        .map_err(std::io::Error::other)?;
+    assert_eq!(schema.reload, ConfigReloadMode::Hot);
+    assert_eq!(
+        schema.field("model").and_then(|f| f.suggestion_source),
+        Some(ConfigSuggestionSource::OracleModels)
+    );
+
+    // Default provider = "fal" -> api_key visible & missing; base_url hidden & NOT missing.
+    let eval_initial = schema.evaluate(&BTreeMap::new(), &BTreeSet::new());
+    assert_eq!(eval_initial.missing_required, vec!["api_key"]);
+    assert!(eval_initial.visible_fields.contains("api_key"));
+    assert!(!eval_initial.visible_fields.contains("base_url"));
+    assert_eq!(
+        eval_initial.effective_values.get("model"),
+        Some(&json!("flux-2-pro"))
+    );
+
+    // Switch to comfyui + set base_url + preserve hidden api_key & unknown legacy key.
+    let stored = BTreeMap::from([
+        ("provider".to_owned(), json!("comfyui")),
+        ("base_url".to_owned(), json!("http://127.0.0.1:8188")),
+        ("legacy_opt".to_owned(), json!("old")),
+    ]);
+    let set_secrets = BTreeSet::from(["api_key".to_owned()]);
+    let eval_comfy = schema.evaluate(&stored, &set_secrets);
+    assert_eq!(eval_comfy.missing_required, [] as [String; 0]);
+    assert!(eval_comfy.visible_fields.contains("base_url"));
+    assert!(!eval_comfy.visible_fields.contains("api_key"));
+    assert_eq!(eval_comfy.unknown_stored_keys, vec!["legacy_opt"]);
+
+    // Invalid schema invariants: secret default, chained 2-level condition, foreign test_action.
+    let mut bad_secret_default = schema.clone();
+    bad_secret_default.fields[2].default = Some(json!("hardcoded"));
+    assert!(
+        bad_secret_default
+            .validate(&ctrl_provide, &upcalls)
+            .is_err()
+    );
+
+    let mut bad_chain = schema.clone();
+    bad_chain.fields.push(ConfigFieldSpec {
+        key: "chained".to_owned(),
+        field_type: ConfigFieldType::String,
+        title: None,
+        description: None,
+        default: None,
+        required: false,
+        secret: false,
+        deprecated: false,
+        options: Vec::new(),
+        suggestions: Vec::new(),
+        suggestion_source: None,
+        min: None,
+        max: None,
+        min_len: None,
+        max_len: None,
+        max_items: None,
+        visible_when: Some(ConfigCondition {
+            field: "base_url".to_owned(),
+            equals: Some(json!("http://127.0.0.1:8188")),
+            in_values: None,
+        }),
+    });
+    assert!(bad_chain.validate(&ctrl_provide, &upcalls).is_err());
+    assert!(
+        schema
+            .validate(&BTreeSet::from(["other".to_owned()]), &upcalls)
+            .is_err()
+    );
+    assert!(
+        schema
+            .validate(&ctrl_provide, &BTreeSet::from([UpcallKind::Capability]))
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn extension_config_patch_and_cli_parse() -> TestResult {
+    use std::collections::BTreeMap;
+
+    use proto::ExtensionConfigPatchRequest;
+
+    let schema = sample_image_config_schema()?;
+    let ext_id = ExtensionId::new("image")?;
+    let valid_patch_req = ExtensionConfigPatchRequest {
+        id: ext_id.clone(),
+        set: BTreeMap::from([
+            ("model".to_owned(), json!("gpt-image-2")),
+            ("api_key".to_owned(), json!("sk-top-secret-value")),
+        ]),
+        unset: BTreeSet::from(["legacy_opt".to_owned()]),
+    };
+    let debug_req = format!("{valid_patch_req:?}");
+    assert!(!debug_req.contains("sk-top-secret-value"));
+    assert!(debug_req.contains("api_key"));
+
+    let existing_non_secret = BTreeSet::from(["legacy_opt".to_owned()]);
+    let validated = schema
+        .validate_patch(&valid_patch_req, &existing_non_secret, &BTreeSet::new())
+        .map_err(std::io::Error::other)?;
+    assert_eq!(
+        validated.non_secret_set.get("model"),
+        Some(&json!("gpt-image-2"))
+    );
+    assert_eq!(
+        validated.secret_set.get("api_key").map(String::as_str),
+        Some("sk-top-secret-value")
+    );
+    assert!(validated.non_secret_unset.contains("legacy_opt"));
+
+    for bad_req in [
+        ExtensionConfigPatchRequest {
+            id: ext_id.clone(),
+            set: BTreeMap::from([("api_key".to_owned(), json!(""))]),
+            unset: BTreeSet::new(),
+        },
+        ExtensionConfigPatchRequest {
+            id: ext_id.clone(),
+            set: BTreeMap::from([("unknown_key".to_owned(), json!("x"))]),
+            unset: BTreeSet::new(),
+        },
+        ExtensionConfigPatchRequest {
+            id: ext_id.clone(),
+            set: BTreeMap::from([("model".to_owned(), json!("x"))]),
+            unset: BTreeSet::from(["model".to_owned()]),
+        },
+        ExtensionConfigPatchRequest {
+            id: ext_id,
+            set: BTreeMap::from([("timeout_secs".to_owned(), json!(999))]),
+            unset: BTreeSet::new(),
+        },
+    ] {
+        assert!(
+            schema
+                .validate_patch(&bad_req, &BTreeSet::new(), &BTreeSet::new())
+                .is_err()
+        );
+    }
+
+    assert_eq!(
+        schema
+            .field("timeout_secs")
+            .ok_or("missing timeout_secs")?
+            .parse_cli_value("120")
+            .map_err(std::io::Error::other)?,
+        json!(120)
+    );
+    assert_eq!(
+        schema
+            .field("watermark")
+            .ok_or("missing watermark")?
+            .parse_cli_value("yes")
+            .map_err(std::io::Error::other)?,
+        json!(true)
+    );
+    assert_eq!(
+        schema
+            .field("tags")
+            .ok_or("missing tags")?
+            .parse_cli_value("a, b, c")
+            .map_err(std::io::Error::other)?,
+        json!(["a", "b", "c"])
+    );
+    Ok(())
+}
+
+#[test]
+fn extension_config_snapshot_typed_getters_and_redaction() {
+    use std::collections::BTreeMap;
+
+    use proto::ExtensionConfigSnapshot;
+
+    let snap = ExtensionConfigSnapshot {
+        extension_id: "image".to_owned(),
+        schema_version: 1,
+        revision: 3,
+        values: BTreeMap::from([
+            ("model".to_owned(), json!("flux-2-pro")),
+            ("timeout_secs".to_owned(), json!(45)),
+            ("watermark".to_owned(), json!(true)),
+            ("tags".to_owned(), json!(["hd", "fast"])),
+        ]),
+        secrets: BTreeMap::from([("api_key".to_owned(), "sk-never-logged".to_owned())]),
+    };
+    let snap_dbg = format!("{snap:?}");
+    assert!(!snap_dbg.contains("sk-never-logged"));
+    assert!(snap_dbg.contains("api_key"));
+    assert_eq!(snap.str("model"), Some("flux-2-pro"));
+    assert_eq!(snap.i64("timeout_secs"), Some(45));
+    assert_eq!(snap.bool("watermark"), Some(true));
+    assert_eq!(snap.string_list("tags"), Some(vec!["hd", "fast"]));
+    assert_eq!(snap.secret("api_key"), Some("sk-never-logged"));
 }

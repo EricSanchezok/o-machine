@@ -532,6 +532,7 @@ fn mount_extension_host(
             fetch_policy: config.to_remote_bundle_fetch_policy(),
         },
     )?);
+    extensions.attach_signals(Arc::downgrade(kernel.signals()));
     let ext_ctrl: Arc<dyn ControlNamespace> = Arc::clone(&extensions) as Arc<dyn ControlNamespace>;
     kernel
         .gateway()

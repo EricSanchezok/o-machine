@@ -119,6 +119,9 @@ pub(super) fn authorize_control_op(policy: &TokenPolicy, op: &str) -> Result<()>
                 Ok(())
             }
         }
+        // Any authenticated extension may read its own host-managed declarative config (`ext.config.self`);
+        // `ExtensionHost` derives the target extension strictly from `Actor::Extension { id }`.
+        "ext.config.self" => Ok(()),
         other => {
             if perms.allows_control_call(other) {
                 return Ok(());

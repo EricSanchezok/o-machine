@@ -8,6 +8,7 @@
 //! with overflow folding, panic-isolated Upcall handlers, non-blocking `on_registered`,
 //! cooperative cancellation (`*Cancel` + signal shutdown), and liveness heartbeats (`*Progress`).
 
+mod config;
 mod context;
 mod dispatch;
 mod signal;
@@ -19,14 +20,16 @@ use gateway::{
     CancelToken, ExtensionEvent, ExtensionSender, OMachineClient, ResilientExtensionConnection,
     Result,
 };
-use proto::Value;
 use proto::capability::CapabilityGroup;
 use proto::event::Part;
 use proto::hook::{HookInput, HookOutput};
 use proto::signal::{Signal, SignalChannel, SignalFilter};
 use proto::skill::RemoteSkillSpec;
 use proto::wire::{ExtensionRegistration, ExtensionServerFrame};
+use proto::{ExtensionConfigSnapshot, Value};
 
+use config::ConfigSyncWorker;
+pub use config::LiveExtensionConfig;
 pub use context::{ExtensionCallContext, ExtensionSignalContext};
 use dispatch::UpcallDispatcher;
 use signal::SignalDispatcher;
@@ -110,6 +113,10 @@ pub trait ExtensionHandler: Send + Sync + 'static {
     /// (ideal for reconciling Upcall #2 ephemeral remote skills via `sync_skills`).
     async fn on_registered(&self, _epoch: u64, _reconnected: bool) {}
 
+    /// Called asynchronously off the transport receive loop whenever host-managed declarative
+    /// configuration is initially loaded or advances to a higher `revision`.
+    async fn on_config_changed(&self, _config: Arc<ExtensionConfigSnapshot>) {}
+
     /// Upcall #1: executes a model-invoked capability within `(group, name)`.
     async fn invoke_capability(
         &self,
@@ -163,6 +170,7 @@ pub struct ExtensionClient {
     omachine: OMachineClient,
     conn: ResilientExtensionConnection,
     config: ExtensionClientConfig,
+    live_config: LiveExtensionConfig,
 }
 
 impl ExtensionClient {
@@ -178,17 +186,36 @@ impl ExtensionClient {
         config: ExtensionClientConfig,
     ) -> Self {
         let conn = omachine.connect_extension_resilient(registration);
+        let live_config =
+            LiveExtensionConfig::new(omachine.clone(), ExtensionConfigSnapshot::default());
         Self {
             omachine,
             conn,
             config,
+            live_config,
         }
+    }
+
+    /// Seeds the cached [`LiveExtensionConfig`] with a snapshot pre-fetched prior to connecting,
+    /// avoiding redundant `on_config_changed` delivery for the already-applied revision.
+    #[must_use]
+    pub fn with_initial_config(self, snapshot: ExtensionConfigSnapshot) -> Self {
+        let _ = self.live_config.apply_if_newer(snapshot);
+        self
     }
 
     /// Returns the underlying [`OMachineClient`] for invoking host Syscalls and Control Plane APIs.
     #[inline]
     pub fn omachine(&self) -> &OMachineClient {
         &self.omachine
+    }
+
+    /// Returns a cloneable, lock-free [`LiveExtensionConfig`] handle updated automatically on
+    /// registration, reconnect reconciliation, and `ConfigChanged` pushes.
+    #[inline]
+    #[must_use]
+    pub fn config(&self) -> LiveExtensionConfig {
+        self.live_config.clone()
     }
 
     /// Returns a cloneable [`ExtensionSender`] for out-of-band `sync_capabilities` or `subscribe_signals`.
@@ -219,15 +246,19 @@ impl ExtensionClient {
             Arc::clone(&handler),
             self.omachine.clone(),
             self.conn.sender(),
+            self.live_config.clone(),
             self.config.max_concurrency,
         );
-        let signal_cancel = shutdown.child();
+        let worker_cancel = shutdown.child();
         let signal_dispatcher = SignalDispatcher::spawn(
             &handler,
             &self.omachine,
+            &self.live_config,
             self.config.signal_queue_capacity.max(1),
-            &signal_cancel,
+            &worker_cancel,
         );
+        let config_worker =
+            ConfigSyncWorker::spawn(&handler, &self.omachine, &self.live_config, &worker_cancel);
 
         loop {
             let Some(maybe_event) = shutdown.run_until_cancelled(self.conn.recv()).await else {
@@ -238,12 +269,21 @@ impl ExtensionClient {
             };
             match event {
                 ExtensionEvent::Registered { epoch, reconnected } => {
+                    // Reconcile host-managed config on initial connect and after every reconnect.
+                    config_worker.request_sync();
                     // Run `on_registered` off the transport recv loop so handlers invoking
                     // `sync_capabilities`, `sync_skills`, or `subscribe_signals` cannot deadlock.
                     let h = Arc::clone(&handler);
                     tokio::spawn(async move {
                         h.on_registered(epoch, reconnected).await;
                     });
+                }
+                ExtensionEvent::ConfigChanged { revision } => {
+                    if revision > self.live_config.revision()
+                        || self.live_config.current().extension_id.is_empty()
+                    {
+                        config_worker.request_sync();
+                    }
                 }
                 ExtensionEvent::Disconnected { will_retry, .. } => {
                     dispatcher.cancel_all();
@@ -267,11 +307,11 @@ impl ExtensionClient {
             }
         }
 
-        // Immediately cancel in-flight upcalls AND all 3 signal workers (including on server
-        // `Shutdown` frames where the caller's `shutdown` token has not yet been cancelled).
-        signal_cancel.cancel();
+        // Immediately cancel in-flight upcalls, config sync worker, and all 3 signal workers
+        // (including on server `Shutdown` frames where the caller's `shutdown` token is still live).
+        worker_cancel.cancel();
         dispatcher.cancel_all();
         self.conn.close();
-        signal_dispatcher.shutdown().await;
+        tokio::join!(signal_dispatcher.shutdown(), config_worker.shutdown());
     }
 }

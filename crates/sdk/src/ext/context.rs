@@ -5,11 +5,15 @@
 //! Symmetric handler execution contexts ([`ExtensionCallContext`] and [`ExtensionSignalContext`])
 //! supplied to [`super::ExtensionHandler`] callbacks.
 
+use std::sync::Arc;
+
 use gateway::{
     CancelToken, ControlCallMeta, ExtensionSender, OMachineClient, Result, SignalEmitReceipt,
     SignalEmitRequest,
 };
-use proto::{Actor, BotId, Value};
+use proto::{Actor, BotId, ExtensionConfigSnapshot, Value};
+
+use super::config::LiveExtensionConfig;
 
 #[derive(Clone, Copy)]
 pub(super) enum CallKind {
@@ -26,6 +30,7 @@ pub(super) struct CallContextInit {
     pub(super) cancel: CancelToken,
     pub(super) sender: ExtensionSender,
     pub(super) omachine: OMachineClient,
+    pub(super) config: LiveExtensionConfig,
 }
 
 /// Execution context supplied to [`super::ExtensionHandler`] callbacks for a single Upcall invocation.
@@ -38,6 +43,7 @@ pub struct ExtensionCallContext {
     cancel: CancelToken,
     sender: ExtensionSender,
     omachine: OMachineClient,
+    config: LiveExtensionConfig,
 }
 
 impl ExtensionCallContext {
@@ -50,6 +56,7 @@ impl ExtensionCallContext {
             cancel: init.cancel,
             sender: init.sender,
             omachine: init.omachine,
+            config: init.config,
         }
     }
 
@@ -98,6 +105,13 @@ impl ExtensionCallContext {
     #[inline]
     pub fn omachine(&self) -> &OMachineClient {
         &self.omachine
+    }
+
+    /// Returns the latest cached host-managed [`ExtensionConfigSnapshot`] in `O(1)`.
+    #[inline]
+    #[must_use]
+    pub fn config(&self) -> Arc<ExtensionConfigSnapshot> {
+        self.config.current()
     }
 
     /// Invokes a Control Plane RPC (including another extension's `<namespace>.<action>`),
@@ -167,6 +181,7 @@ pub struct ExtensionSignalContext {
     omachine: OMachineClient,
     cancel: CancelToken,
     parent_signal_id: Option<String>,
+    config: LiveExtensionConfig,
 }
 
 impl ExtensionSignalContext {
@@ -174,11 +189,13 @@ impl ExtensionSignalContext {
         omachine: OMachineClient,
         cancel: CancelToken,
         parent_signal_id: Option<String>,
+        config: LiveExtensionConfig,
     ) -> Self {
         Self {
             omachine,
             cancel,
             parent_signal_id,
+            config,
         }
     }
 
@@ -186,6 +203,13 @@ impl ExtensionSignalContext {
     #[inline]
     pub fn omachine(&self) -> &OMachineClient {
         &self.omachine
+    }
+
+    /// Returns the latest cached host-managed [`ExtensionConfigSnapshot`] in `O(1)`.
+    #[inline]
+    #[must_use]
+    pub fn config(&self) -> Arc<ExtensionConfigSnapshot> {
+        self.config.current()
     }
 
     /// Returns the cooperative [`CancelToken`] fired when the extension is shutting down or

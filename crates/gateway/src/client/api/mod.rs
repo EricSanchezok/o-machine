@@ -39,6 +39,12 @@ pub use proto::control::{
     ControlActionSpec, ControlServiceSpec, ControlServiceSummary, EventPage, StateEntry,
     StateScanPage, StatusSnapshot, TimelineSubmitReceipt, TimelineSubmitRequest,
 };
+pub use proto::extension::{
+    ConfigApplyAction, ConfigCondition, ConfigEvaluation, ConfigFieldSpec, ConfigFieldType,
+    ConfigReloadMode, ConfigSuggestionSource, ExtensionConfigPatchRequest,
+    ExtensionConfigPatchResult, ExtensionConfigSchema, ExtensionConfigSnapshot,
+    ExtensionConfigTestRequest, ExtensionConfigTestResult, ExtensionConfigView, SecretFieldStatus,
+};
 pub use proto::identity::{IdentitySignRequest, IdentitySignature};
 pub use proto::oracle::{
     CatalogModelSummary, CatalogProviderSummary, CatalogRefreshResult, DraftProviderProbe,

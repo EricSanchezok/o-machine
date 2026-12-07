@@ -2,8 +2,22 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Declarative out-of-process extension manifest (`extension.toml`), validation, and `ext.*`
-//! Control Plane runtime contracts shared across `host`, `gateway`, `oms`, and `om`.
+//! Declarative out-of-process extension manifest (`extension.toml`), managed configuration schema,
+//! validation, and `ext.*` Control Plane runtime contracts shared across `host`, `gateway`, `oms`,
+//! and `om`.
+
+pub mod config;
+
+pub use config::{
+    ConfigApplyAction, ConfigCondition, ConfigEvaluation, ConfigFieldSpec, ConfigFieldType,
+    ConfigReloadMode, ConfigSuggestionSource, DEFAULT_EXTENSION_CONFIG_SCHEMA_VERSION,
+    ExtensionConfigPatchRequest, ExtensionConfigPatchResult, ExtensionConfigSchema,
+    ExtensionConfigSnapshot, ExtensionConfigTestRequest, ExtensionConfigTestResult,
+    ExtensionConfigView, MAX_EXT_CONFIG_COND_IN, MAX_EXT_CONFIG_FIELDS, MAX_EXT_CONFIG_KEY_LEN,
+    MAX_EXT_CONFIG_LIST_ITEM_BYTES, MAX_EXT_CONFIG_LIST_ITEMS, MAX_EXT_CONFIG_META_BYTES,
+    MAX_EXT_CONFIG_OPTIONS, MAX_EXT_CONFIG_SECRET_BYTES, MAX_EXT_CONFIG_STRING_BYTES,
+    MAX_EXT_CONFIG_SUGGESTIONS, SecretFieldStatus, ValidatedConfigPatch, is_valid_config_field_key,
+};
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -119,6 +133,9 @@ pub struct ExtensionManifest {
     /// Least-privilege Upcall and Syscall permissions enforced by `oms` and `kernel`.
     #[serde(default)]
     pub permissions: ExtensionPermissionsSection,
+    /// Optional declarative host-managed configuration schema (`[config]` / `[[config.fields]]`).
+    #[serde(default, skip_serializing_if = "ExtensionConfigSchema::is_empty")]
+    pub config: ExtensionConfigSchema,
 }
 
 const fn default_manifest_schema_version() -> u32 {
@@ -315,6 +332,8 @@ impl ExtensionManifest {
         }
         validate_runtime(&self.runtime)?;
         self.to_permissions().validate()?;
+        self.config
+            .validate(&self.permissions.control_provide, &self.permissions.upcalls)?;
         Ok(())
     }
 
@@ -619,6 +638,8 @@ const fn default_true() -> bool {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExtensionRuntimeState {
+    /// Enabled and installed cleanly, awaiting required `[config]` fields before process launch.
+    NeedsConfig,
     /// Spawned and connecting to `WS /v1/extension`.
     Starting,
     /// Running and connected to `ExtensionPlane`.
@@ -640,6 +661,7 @@ impl ExtensionRuntimeState {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::NeedsConfig => "needs_config",
             Self::Starting => "starting",
             Self::Running => "running",
             Self::Degraded => "degraded",
@@ -679,6 +701,12 @@ pub struct ExtensionSummary {
     /// Most recent supervisor or launch failure message, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// Monotonic revision of the host-managed declarative config (`0` when unconfigured).
+    #[serde(default)]
+    pub config_revision: u64,
+    /// Currently visible required `[config]` field keys missing a value or secret.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_config: Vec<String>,
 }
 
 /// Detailed diagnostic view returned by Control Plane `"ext.get"`.

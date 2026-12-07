@@ -800,3 +800,295 @@ async fn spawn_mock_registry_server(
     });
     Ok((addr, handle))
 }
+
+#[cfg(unix)]
+fn write_configurable_bundle(bundle_dir: &Path) -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let platform = current_platform_target();
+    let plat_bin = bundle_dir.join("bin").join(&platform);
+    fs::create_dir_all(&plat_bin)?;
+    let manifest = format!(
+        r#"
+schema_version = 1
+
+[extension]
+id = "cfgdemo"
+version = "0.1.0"
+name = "Configurable Demo"
+protocol = "om-ext/0-alpha"
+
+[runtime.targets."{platform}"]
+command = "bin/{platform}/oms-ext-cfgdemo"
+
+[permissions]
+upcalls = ["control"]
+control_provide = ["cfgdemo"]
+
+[config]
+schema_version = 1
+reload = "hot"
+test_action = "cfgdemo.test_config"
+
+[[config.fields]]
+key = "provider"
+type = "enum"
+title = "Provider"
+options = ["openai", "local"]
+default = "openai"
+required = true
+
+[[config.fields]]
+key = "api_key"
+type = "string"
+title = "API Key"
+secret = true
+required = true
+visible_when = {{ field = "provider", equals = "openai" }}
+
+[[config.fields]]
+key = "quality"
+type = "integer"
+min = 1
+max = 100
+default = 80
+
+[[config.fields]]
+key = "tags"
+type = "string_list"
+
+[[config.fields]]
+key = "model"
+type = "string"
+suggestion_source = "oracle_models"
+"#
+    );
+    fs::write(bundle_dir.join("extension.toml"), manifest)?;
+    let ext_script = concat!(
+        "#!/bin/sh\n",
+        "set -eu\n",
+        "printf '%s' \"$OMACHINE_EXT_ENDPOINT\" > \"$OMACHINE_EXT_DATA_DIR/endpoint.txt.tmp\"\n",
+        "mv \"$OMACHINE_EXT_DATA_DIR/endpoint.txt.tmp\" \"$OMACHINE_EXT_DATA_DIR/endpoint.txt\"\n",
+        "printf '%s' \"$OMACHINE_EXT_TOKEN\" > \"$OMACHINE_EXT_DATA_DIR/token.txt.tmp\"\n",
+        "mv \"$OMACHINE_EXT_DATA_DIR/token.txt.tmp\" \"$OMACHINE_EXT_DATA_DIR/token.txt\"\n",
+        "trap 'exit 0' TERM INT\n",
+        "while true; do sleep 1; done\n",
+    );
+    let ext_bin = plat_bin.join("oms-ext-cfgdemo");
+    fs::write(&ext_bin, ext_script)?;
+    fs::set_permissions(&ext_bin, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+struct ConfigDemoConnector {
+    task: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(unix)]
+impl ConfigDemoConnector {
+    fn spawn(ext_data_dir: PathBuf) -> Result<Self, Box<dyn std::error::Error>> {
+        let reg =
+            ExtensionRegistration::new(Source::new(SourceId::new("ext:cfgdemo")?, "extension"))
+                .with_control_services(["cfgdemo"]);
+        let task = tokio::spawn(async move {
+            let mut last_token = String::new();
+            let mut active_task: Option<tokio::task::JoinHandle<()>> = None;
+            let token_path = ext_data_dir.join("token.txt");
+            let endpoint_path = ext_data_dir.join("endpoint.txt");
+            loop {
+                if let (Ok(token), Ok(endpoint)) = (
+                    fs::read_to_string(&token_path),
+                    fs::read_to_string(&endpoint_path),
+                ) && !token.is_empty()
+                    && !endpoint.is_empty()
+                    && token != last_token
+                {
+                    if let Some(prev) = active_task.take() {
+                        prev.abort();
+                    }
+                    if let Ok(client) = OMachineClient::new(ClientConfig::new(&endpoint, &token))
+                        && let Ok(mut conn) = client.connect_extension(reg.clone()).await
+                    {
+                        last_token = token;
+                        active_task = Some(tokio::spawn(async move {
+                            while let Some(Ok(frame)) = conn.recv().await {
+                                if let proto::wire::ExtensionServerFrame::ControlInvoke {
+                                    call_id,
+                                    action,
+                                    ..
+                                } = frame
+                                    && action == "test_config"
+                                {
+                                    let _ = conn
+                                        .sender()
+                                        .send_control_result(
+                                            call_id,
+                                            serde_json::json!({
+                                                "ok": true,
+                                                "message": "cli probe ok"
+                                            }),
+                                        )
+                                        .await;
+                                }
+                            }
+                        }));
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        });
+        Ok(Self { task })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ConfigDemoConnector {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn om_ext_config_show_set_secret_file_test_and_unset_end_to_end() -> TestResult {
+    let tmp = TempDir::new("ext-cfg")?;
+    let server_dir = tmp.0.join("server");
+    let cli_dir = tmp.0.join("cli");
+    let bundle_dir = tmp.0.join("cfgdemo-bundle");
+    write_configurable_bundle(&bundle_dir)?;
+
+    let manifest_raw = fs::read_to_string(bundle_dir.join("extension.toml"))?;
+    let manifest: proto::ExtensionManifest = toml::from_str(&manifest_raw)?;
+    let card = o_machine_cli::cli::ui::render_extension_permissions_card(
+        &manifest,
+        host::theme::ColorMode::Plain,
+    );
+    assert!(card.contains("Config"));
+    assert!(card.contains("5 field(s) (1 secret)"));
+    assert!(card.contains("test=cfgdemo.test_config"));
+
+    let mut cfg = DaemonConfig::default();
+    "127.0.0.1:0".clone_into(&mut cfg.server.bind);
+    cfg.storage = StorageSection::InMemory {};
+    let daemon = ServerDaemon::start(DaemonStartOptions {
+        data_dir: server_dir,
+        config: cfg,
+        oracle_override: Some(Arc::new(DummyOracle)),
+        startup_pairing: StartupPairingPolicy::Always,
+    })
+    .await?;
+    let _conn = ConfigDemoConnector::spawn(daemon.layout().extensions_dir().join("cfgdemo/data"))?;
+
+    let uri = daemon
+        .startup_pairing()
+        .ok_or("missing startup pairing")?
+        .uri
+        .clone();
+    let target_opts = TargetOptions {
+        cli_dir: cli_dir.clone(),
+        machine: None,
+        endpoint: None,
+        token: None,
+        allow_insecure_http: false,
+    };
+    let _ = execute_pair_join(&target_opts, &uri, Some("local"), None, None).await?;
+    let target = o_machine_cli::ConnectionTarget::resolve(&target_opts)?;
+
+    let cli_dir_str = cli_dir.to_string_lossy().into_owned();
+    let bundle_str = bundle_dir.to_string_lossy().into_owned();
+    let secret_file = tmp.0.join("api-key.txt");
+    fs::write(&secret_file, "sk-cli-secret-999\n")?;
+    let secret_file_spec = format!("api_key={}", secret_file.display());
+
+    verify_ext_config_cli_flow(&target, &cli_dir_str, &bundle_str, &secret_file_spec).await?;
+
+    daemon.shutdown().await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn run_ext_cli(cli_dir_str: &str, subcmd: &[&str]) -> TestResult {
+    let mut cmd = vec!["om", "--cli-dir", cli_dir_str];
+    cmd.extend_from_slice(subcmd);
+    dispatch(Cli::try_parse_from(cmd)?).await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn verify_ext_config_cli_flow(
+    target: &o_machine_cli::ConnectionTarget,
+    cli_dir_str: &str,
+    bundle_str: &str,
+    secret_file_spec: &str,
+) -> TestResult {
+    // 1. Install enters NeedsConfig cleanly with `--yes`.
+    run_ext_cli(cli_dir_str, &["ext", "install", bundle_str, "--yes"]).await?;
+    let detail = target.client.extensions().get("cfgdemo").await?;
+    assert_eq!(
+        detail.summary.state,
+        proto::ExtensionRuntimeState::NeedsConfig
+    );
+    assert_eq!(detail.summary.missing_config, vec!["api_key".to_owned()]);
+
+    // 2. Inspect, list, and config show (bare `om --json ext config cfgdemo` falls back to show).
+    for sub in [
+        &["ext", "list"][..],
+        &["ext", "inspect", "cfgdemo"],
+        &["ext", "config", "cfgdemo", "show"],
+        &["--json", "ext", "config", "cfgdemo"],
+        &["--json", "ext", "config", "cfgdemo", "show"],
+    ] {
+        run_ext_cli(cli_dir_str, sub).await?;
+    }
+
+    // 3. Atomic `set` with typed values + `--secret-file` satisfies config and auto-starts extension.
+    run_ext_cli(
+        cli_dir_str,
+        &[
+            "ext",
+            "config",
+            "cfgdemo",
+            "set",
+            "quality=95",
+            "tags=hero,thumb",
+            "--secret-file",
+            secret_file_spec,
+        ],
+    )
+    .await?;
+    let view = target.client.extensions().config_get("cfgdemo").await?;
+    assert_eq!(view.missing_required, Vec::<String>::new());
+    assert_eq!(
+        view.effective_values.get("quality"),
+        Some(&serde_json::json!(95))
+    );
+    assert_eq!(
+        view.effective_values.get("tags"),
+        Some(&serde_json::json!(["hero", "thumb"]))
+    );
+    assert!(view.secrets.get("api_key").is_some_and(|s| s.is_set));
+
+    // 4. `om ext config cfgdemo test` runs `cfgdemo.test_config` successfully.
+    run_ext_cli(cli_dir_str, &["ext", "config", "cfgdemo", "test"]).await?;
+    run_ext_cli(cli_dir_str, &["--json", "ext", "config", "cfgdemo", "test"]).await?;
+
+    // 5. `om ext config cfgdemo unset api_key` transitions cleanly back to NeedsConfig.
+    run_ext_cli(
+        cli_dir_str,
+        &["ext", "config", "cfgdemo", "unset", "api_key"],
+    )
+    .await?;
+    let after_unset = target.client.extensions().get("cfgdemo").await?;
+    assert_eq!(
+        after_unset.summary.state,
+        proto::ExtensionRuntimeState::NeedsConfig
+    );
+    assert_eq!(
+        after_unset.summary.missing_config,
+        vec!["api_key".to_owned()]
+    );
+
+    // 6. Remove wipes bundle + config + vault.
+    run_ext_cli(cli_dir_str, &["ext", "remove", "cfgdemo"]).await
+}

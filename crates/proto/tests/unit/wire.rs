@@ -302,6 +302,7 @@ fn extension_upcall_frames_round_trip() -> TestResult {
         ExtensionServerFrame::Shutdown {
             reason: "supervisor stopping".to_owned(),
         },
+        ExtensionServerFrame::ConfigChanged { revision: 7 },
         ExtensionServerFrame::SignalLagged {
             channel: SignalChannel::Stream,
             skipped: 4,

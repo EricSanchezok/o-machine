@@ -66,65 +66,280 @@ function requireFlag(flags, key) {
 }
 
 function stripTomlComment(line) {
-  let inQuotes = false;
+  let inDouble = false;
+  let inSingle = false;
   let escaped = false;
   for (let i = 0; i < line.length; i += 1) {
     const ch = line[i];
-    if (escaped) {
-      escaped = false;
+    if (inDouble) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inDouble = false;
+      }
       continue;
     }
-    if (ch === '\\' && inQuotes) {
-      escaped = true;
+    if (inSingle) {
+      if (ch === '\'') {
+        inSingle = false;
+      }
       continue;
     }
     if (ch === '"') {
-      inQuotes = !inQuotes;
-      continue;
-    }
-    if (ch === '#' && !inQuotes) {
+      inDouble = true;
+    } else if (ch === '\'') {
+      inSingle = true;
+    } else if (ch === '#') {
       return line.slice(0, i);
     }
   }
   return line;
 }
 
-function parseTomlValue(raw) {
-  const trimmed = raw.trim();
-  if (trimmed.startsWith('"')) {
-    return JSON.parse(trimmed);
-  }
-  if (trimmed.startsWith('[')) {
-    const normalized = trimmed.replace(/,\s*\]$/, ']');
-    const parsed = JSON.parse(normalized);
-    if (!Array.isArray(parsed)) {
-      throw new Error(`expected array value, got: ${raw}`);
+function unclosedContainerDepth(text) {
+  let depth = 0;
+  let inDouble = false;
+  let inSingle = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inDouble) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inDouble = false;
+      }
+      continue;
     }
-    return parsed;
+    if (inSingle) {
+      if (ch === '\'') {
+        inSingle = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+    } else if (ch === '\'') {
+      inSingle = true;
+    } else if (ch === '[' || ch === '{') {
+      depth += 1;
+    } else if (ch === ']' || ch === '}') {
+      depth -= 1;
+    }
   }
-  if (/^-?\d+$/.test(trimmed)) {
-    return Number.parseInt(trimmed, 10);
+  return depth;
+}
+
+function splitTomlPath(rawPath) {
+  const parts = [];
+  let pos = 0;
+  const len = rawPath.length;
+  while (pos < len) {
+    while (pos < len && /\s/.test(rawPath[pos])) pos += 1;
+    if (pos >= len) break;
+    if (rawPath[pos] === '"' || rawPath[pos] === '\'') {
+      const { value, next } = parseTomlStringAt(rawPath, pos);
+      parts.push(value);
+      pos = next;
+    } else {
+      const start = pos;
+      while (pos < len && rawPath[pos] !== '.' && !/\s/.test(rawPath[pos])) pos += 1;
+      parts.push(rawPath.slice(start, pos));
+    }
+    while (pos < len && /\s/.test(rawPath[pos])) pos += 1;
+    if (pos < len) {
+      if (rawPath[pos] !== '.') {
+        throw new Error(`invalid TOML path '${rawPath}'`);
+      }
+      pos += 1;
+    }
   }
-  if (trimmed === 'true') return true;
-  if (trimmed === 'false') return false;
-  throw new Error(`unsupported TOML value: ${raw}`);
+  if (parts.length === 0) {
+    throw new Error(`empty TOML path '${rawPath}'`);
+  }
+  return parts;
+}
+
+function parseTomlStringAt(src, start) {
+  const quote = src[start];
+  if (quote === '\'') {
+    const end = src.indexOf('\'', start + 1);
+    if (end === -1) {
+      throw new Error(`unterminated TOML literal string: ${src.slice(start)}`);
+    }
+    return { value: src.slice(start + 1, end), next: end + 1 };
+  }
+  let pos = start + 1;
+  let escaped = false;
+  while (pos < src.length) {
+    const ch = src[pos];
+    if (escaped) {
+      escaped = false;
+    } else if (ch === '\\') {
+      escaped = true;
+    } else if (ch === '"') {
+      return { value: JSON.parse(src.slice(start, pos + 1)), next: pos + 1 };
+    }
+    pos += 1;
+  }
+  throw new Error(`unterminated TOML string: ${src.slice(start)}`);
+}
+
+function parseTomlValueAt(src, start) {
+  let pos = start;
+  const skipWs = () => {
+    while (pos < src.length && /\s/.test(src[pos])) pos += 1;
+  };
+  skipWs();
+  if (pos >= src.length) {
+    throw new Error(`unexpected end of TOML value: ${src}`);
+  }
+  const ch = src[pos];
+  if (ch === '"' || ch === '\'') {
+    return parseTomlStringAt(src, pos);
+  }
+  if (ch === '[') {
+    pos += 1;
+    const items = [];
+    skipWs();
+    while (pos < src.length && src[pos] !== ']') {
+      const parsed = parseTomlValueAt(src, pos);
+      items.push(parsed.value);
+      pos = parsed.next;
+      skipWs();
+      if (src[pos] === ',') {
+        pos += 1;
+        skipWs();
+      } else if (src[pos] !== ']') {
+        throw new Error(`expected ',' or ']' in TOML array: ${src}`);
+      }
+    }
+    if (src[pos] !== ']') {
+      throw new Error(`unterminated TOML array: ${src}`);
+    }
+    return { value: items, next: pos + 1 };
+  }
+  if (ch === '{') {
+    pos += 1;
+    const obj = {};
+    skipWs();
+    while (pos < src.length && src[pos] !== '}') {
+      let key;
+      if (src[pos] === '"' || src[pos] === '\'') {
+        const parsedKey = parseTomlStringAt(src, pos);
+        key = parsedKey.value;
+        pos = parsedKey.next;
+      } else {
+        const keyStart = pos;
+        while (pos < src.length && !/[\s=}]/.test(src[pos])) pos += 1;
+        key = src.slice(keyStart, pos);
+      }
+      if (!key) {
+        throw new Error(`empty key in TOML inline table: ${src}`);
+      }
+      skipWs();
+      if (src[pos] !== '=') {
+        throw new Error(`expected '=' after '${key}' in TOML inline table: ${src}`);
+      }
+      pos += 1;
+      const parsedVal = parseTomlValueAt(src, pos);
+      obj[key] = parsedVal.value;
+      pos = parsedVal.next;
+      skipWs();
+      if (src[pos] === ',') {
+        pos += 1;
+        skipWs();
+      } else if (src[pos] !== '}') {
+        throw new Error(`expected ',' or '}' in TOML inline table: ${src}`);
+      }
+    }
+    if (src[pos] !== '}') {
+      throw new Error(`unterminated TOML inline table: ${src}`);
+    }
+    return { value: obj, next: pos + 1 };
+  }
+
+  const tokenStart = pos;
+  while (pos < src.length && !/[\s,\]}]/.test(src[pos])) pos += 1;
+  const token = src.slice(tokenStart, pos);
+  if (token === 'true') return { value: true, next: pos };
+  if (token === 'false') return { value: false, next: pos };
+  const cleanNum = token.replace(/_/g, '');
+  if (/^[+-]?\d+$/.test(cleanNum)) {
+    return { value: Number.parseInt(cleanNum, 10), next: pos };
+  }
+  if (/^[+-]?(?:\d+\.\d+|\d+(?:\.\d+)?[eE][+-]?\d+)$/.test(cleanNum)) {
+    const parsedNum = Number.parseFloat(cleanNum);
+    if (!Number.isFinite(parsedNum)) {
+      throw new Error(`non-finite TOML number: ${token}`);
+    }
+    return { value: parsedNum, next: pos };
+  }
+  throw new Error(`unsupported TOML value: ${token}`);
+}
+
+function parseTomlValue(raw) {
+  const { value, next } = parseTomlValueAt(raw, 0);
+  if (raw.slice(next).trim().length > 0) {
+    throw new Error(`trailing tokens in TOML value: ${raw}`);
+  }
+  return value;
+}
+
+function resolveTableTarget(doc, parts, isArrayTable) {
+  let current = doc;
+  for (let idx = 0; idx < parts.length - 1; idx += 1) {
+    const seg = parts[idx];
+    if (current[seg] === undefined) {
+      current[seg] = {};
+    } else if (Array.isArray(current[seg])) {
+      current = current[seg][current[seg].length - 1];
+      continue;
+    }
+    current = current[seg];
+  }
+  const leaf = parts[parts.length - 1];
+  if (isArrayTable) {
+    if (!Array.isArray(current[leaf])) {
+      current[leaf] = [];
+    }
+    const item = {};
+    current[leaf].push(item);
+    return item;
+  }
+  if (current[leaf] === undefined) {
+    current[leaf] = {};
+  }
+  return current[leaf];
 }
 
 /**
- * Parses O-Machine's canonical `extension.toml` structure without external dependencies.
+ * Parses O-Machine's canonical `extension.toml` structure without external dependencies,
+ * including `[table.subtable]`, `[[array.of.tables]]` (e.g. `[[config.fields]]`),
+ * floating-point numbers, and inline tables (`visible_when = { ... }`).
  */
 export function parseExtensionManifestToml(source) {
   const doc = {};
-  let section = null;
+  let currentTable = doc;
   const lines = source.replace(/\r\n/g, '\n').split('\n');
 
   for (let i = 0; i < lines.length; i += 1) {
     const line = stripTomlComment(lines[i]).trim();
     if (!line) continue;
 
+    if (line.startsWith('[[') && line.endsWith(']]')) {
+      const parts = splitTomlPath(line.slice(2, -2).trim());
+      currentTable = resolveTableTarget(doc, parts, true);
+      continue;
+    }
+
     if (line.startsWith('[') && line.endsWith(']')) {
-      section = line.slice(1, -1).trim();
-      if (!doc[section]) doc[section] = {};
+      const parts = splitTomlPath(line.slice(1, -1).trim());
+      currentTable = resolveTableTarget(doc, parts, false);
       continue;
     }
 
@@ -132,23 +347,30 @@ export function parseExtensionManifestToml(source) {
     if (eq === -1) {
       throw new Error(`invalid TOML line ${i + 1}: ${line}`);
     }
-    const key = line.slice(0, eq).trim();
+    const keyParts = splitTomlPath(line.slice(0, eq).trim());
     let rawVal = line.slice(eq + 1).trim();
 
-    while (rawVal.startsWith('[') && !rawVal.endsWith(']')) {
+    while (unclosedContainerDepth(rawVal) > 0) {
       i += 1;
       if (i >= lines.length) {
-        throw new Error(`unterminated TOML array for '${key}'`);
+        throw new Error(`unterminated TOML array or inline table for '${keyParts.join('.')}'`);
       }
-      rawVal += ' ' + stripTomlComment(lines[i]).trim();
+      const nextPart = stripTomlComment(lines[i]).trim();
+      if (nextPart) {
+        rawVal += ' ' + nextPart;
+      }
     }
 
     const val = parseTomlValue(rawVal);
-    if (section === null) {
-      doc[key] = val;
-    } else {
-      doc[section][key] = val;
+    let target = currentTable;
+    for (let idx = 0; idx < keyParts.length - 1; idx += 1) {
+      const seg = keyParts[idx];
+      if (target[seg] === undefined) {
+        target[seg] = {};
+      }
+      target = target[seg];
     }
+    target[keyParts[keyParts.length - 1]] = val;
   }
   return doc;
 }

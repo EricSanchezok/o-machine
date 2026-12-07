@@ -15,6 +15,7 @@ use proto::signal::{Signal, SignalChannel};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
 
+use super::config::LiveExtensionConfig;
 use super::{ExtensionHandler, ExtensionSignalContext};
 
 enum SignalItem {
@@ -132,16 +133,35 @@ impl SignalDispatcher {
     pub(super) fn spawn<H: ExtensionHandler>(
         handler: &Arc<H>,
         omachine: &OMachineClient,
+        config: &LiveExtensionConfig,
         capacity: usize,
         cancel: &CancelToken,
     ) -> Self {
         let depth = capacity.max(16);
-        let (fact, fact_worker) =
-            spawn_channel_worker(SignalChannel::Fact, depth, handler, omachine, cancel);
-        let (custom, custom_worker) =
-            spawn_channel_worker(SignalChannel::Custom, depth, handler, omachine, cancel);
-        let (stream, stream_worker) =
-            spawn_channel_worker(SignalChannel::Stream, depth, handler, omachine, cancel);
+        let (fact, fact_worker) = spawn_channel_worker(
+            SignalChannel::Fact,
+            depth,
+            handler,
+            omachine,
+            config,
+            cancel,
+        );
+        let (custom, custom_worker) = spawn_channel_worker(
+            SignalChannel::Custom,
+            depth,
+            handler,
+            omachine,
+            config,
+            cancel,
+        );
+        let (stream, stream_worker) = spawn_channel_worker(
+            SignalChannel::Stream,
+            depth,
+            handler,
+            omachine,
+            config,
+            cancel,
+        );
 
         Self {
             fact,
@@ -182,6 +202,7 @@ fn spawn_channel_worker<H: ExtensionHandler>(
     depth: usize,
     handler: &Arc<H>,
     omachine: &OMachineClient,
+    config: &LiveExtensionConfig,
     cancel: &CancelToken,
 ) -> (ChannelPipe, tokio::task::JoinHandle<()>) {
     let (tx, rx) = mpsc::channel::<SignalItem>(depth);
@@ -196,6 +217,7 @@ fn spawn_channel_worker<H: ExtensionHandler>(
         reader,
         Arc::clone(handler),
         omachine.clone(),
+        config.clone(),
         cancel.clone(),
     ));
     (
@@ -212,6 +234,7 @@ async fn run_channel_worker<H: ExtensionHandler>(
     mut reader: ChannelReader,
     handler: Arc<H>,
     omachine: OMachineClient,
+    config: LiveExtensionConfig,
     cancel: CancelToken,
 ) {
     while reader.open {
@@ -242,11 +265,13 @@ async fn run_channel_worker<H: ExtensionHandler>(
         let h = Arc::clone(&handler);
         let client = omachine.clone();
         let item_cancel = cancel.clone();
+        let item_config = config.clone();
         if let Err(err) = tokio::spawn(async move {
             match item {
                 SignalItem::Signal(sig) => {
                     let parent_id = sig.custom_id().map(str::to_owned);
-                    let ctx = ExtensionSignalContext::new(client, item_cancel, parent_id);
+                    let ctx =
+                        ExtensionSignalContext::new(client, item_cancel, parent_id, item_config);
                     h.on_signal(sig, ctx).await;
                 }
                 SignalItem::Lagged { channel, skipped } => {

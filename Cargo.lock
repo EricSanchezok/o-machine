@@ -1928,6 +1928,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "clap",
+ "cliclack",
  "host",
  "kernel",
  "o-machine-server",

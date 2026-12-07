@@ -250,6 +250,9 @@ pub enum ExtensionServerFrame {
     /// Graceful supervisor/server shutdown notice instructing the extension to exit cleanly
     /// without reconnecting (allowing final state/secret flushes before token revocation).
     Shutdown { reason: String },
+    /// Host-managed declarative configuration advanced to monotonic `revision`; extension should
+    /// pull the latest decrypted snapshot via `"ext.config.self"` (zero secrets on WS wire).
+    ConfigChanged { revision: u64 },
 
     /// Upcall #1: dispatches a capability invocation to the extension.
     CapabilityInvoke {

@@ -585,6 +585,26 @@ impl Gateway {
         })
     }
 
+    /// Sends a lightweight [`ExtensionServerFrame::ConfigChanged`] notification on the active
+    /// extension session's high-priority WS lane (zero secret payload on the wire).
+    ///
+    /// Returns `true` when an active session accepted the notice.
+    #[must_use]
+    pub fn notify_extension_config_changed(&self, source_id: &SourceId, revision: u64) -> bool {
+        let tx = self
+            .extension_plane
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sessions
+            .get(source_id)
+            .map(|s| s.outbound_tx.clone());
+        tx.is_some_and(|outbound| {
+            outbound
+                .try_send(ExtensionServerFrame::ConfigChanged { revision })
+                .is_ok()
+        })
+    }
+
     pub(super) fn extension_session_revoked(&self, source_id: &SourceId) -> Option<CancelToken> {
         self.extension_plane
             .read()

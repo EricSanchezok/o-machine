@@ -622,6 +622,45 @@ impl Gateway {
         out
     }
 
+    /// Returns deduplicated, deterministically sorted available Oracle model/route identifiers.
+    #[must_use]
+    pub fn list_model_ids(&self) -> Vec<String> {
+        let mut ids: std::collections::BTreeSet<String> =
+            self.oracle.models().into_iter().map(|m| m.id).collect();
+        let cfg = self.live_config.snapshot();
+        for model in [
+            Some(cfg.default_model.as_str()),
+            cfg.bot_model.as_deref(),
+            cfg.utility_model.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let trimmed = model.trim();
+            if !trimmed.is_empty() {
+                ids.insert(trimmed.to_owned());
+            }
+        }
+        ids.into_iter().collect()
+    }
+
+    /// Invokes a currently registered Control Plane service action directly on behalf of a trusted
+    /// host service (e.g. `ExtensionHost` forwarding `ext.config.test` to an extension's `test_action`).
+    pub async fn invoke_control_service(
+        &self,
+        namespace: &str,
+        action: &str,
+        payload: proto::Value,
+        ctx: ControlContext,
+    ) -> Result<proto::Value> {
+        let Some((handler, _)) = self.resolve_control_service_entry(namespace) else {
+            return Err(KernelError::InvalidArgument(format!(
+                "control service '{namespace}' is not currently connected"
+            )));
+        };
+        handler.handle(action, payload, ctx).await
+    }
+
     pub(super) fn notify_runtime_changed(&self, kind: RuntimeChangeKind) {
         self.signals
             .publish_fact_with(|| Signal::RuntimeChanged { kind });

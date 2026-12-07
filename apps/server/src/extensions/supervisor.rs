@@ -22,7 +22,10 @@ use host::extension::{
 use host::process::{compute_jittered_backoff, spawn_bounded_pipe_drain};
 use kernel::gateway::{Gateway, TokenPolicy};
 use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
-use proto::{ExtensionDetail, ExtensionManifest, ExtensionRuntimeState, ExtensionSummary};
+use proto::{
+    ConfigApplyAction, ConfigReloadMode, ExtensionDetail, ExtensionManifest, ExtensionRuntimeState,
+    ExtensionSummary,
+};
 use rand::RngExt as _;
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -32,6 +35,7 @@ use tracing::{info, warn};
 use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::env::ExtensionHostEnv;
+use crate::extensions::config_store::ConfigReadiness;
 use crate::extensions::registry::InstalledExtension;
 
 const BASE_BACKOFF_MS: u64 = 1_000;
@@ -58,22 +62,24 @@ pub(crate) struct ExtensionSnapshot {
     pub(crate) pid: Option<u32>,
     pub(crate) restarts: u64,
     pub(crate) last_error: Option<String>,
+    pub(crate) config_ready: bool,
+    pub(crate) config_revision: u64,
+    pub(crate) missing_config: Vec<String>,
     pub(crate) stderr_tail: Arc<StdMutex<VecDeque<String>>>,
 }
 
 impl ExtensionSnapshot {
-    fn new(installed: InstalledExtension) -> Self {
-        let state = if installed.state.enabled {
-            ExtensionRuntimeState::Starting
-        } else {
-            ExtensionRuntimeState::Disabled
-        };
+    fn new(installed: InstalledExtension, readiness: &ConfigReadiness) -> Self {
+        let state = initial_state_for(installed.state.enabled, readiness.ready);
         Self {
             installed,
             state,
             pid: None,
             restarts: 0,
             last_error: None,
+            config_ready: readiness.ready,
+            config_revision: readiness.revision,
+            missing_config: readiness.missing_required.clone(),
             stderr_tail: Arc::new(StdMutex::new(VecDeque::with_capacity(MAX_STDERR_LINES))),
         }
     }
@@ -99,6 +105,8 @@ impl ExtensionSnapshot {
             restarts: self.restarts,
             permissions: self.installed.manifest.to_permissions(),
             last_error: self.last_error.clone(),
+            config_revision: self.config_revision,
+            missing_config: self.missing_config.clone(),
         }
     }
 
@@ -119,9 +127,17 @@ impl ExtensionSnapshot {
     }
 }
 
+/// Reconciliation outcome reported back by [`SupervisorCommand::ConfigReconciled`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ConfigReconcileResult {
+    pub(crate) generation: u64,
+    pub(crate) applied: ConfigApplyAction,
+}
+
 pub(crate) enum SupervisorCommand {
     SetEnabled {
         enabled: bool,
+        readiness: ConfigReadiness,
         ack: oneshot::Sender<u64>,
     },
     /// Gracefully stops the active process and pauses restarts so `bundle/` can be swapped safely.
@@ -130,7 +146,13 @@ pub(crate) enum SupervisorCommand {
     },
     Reload {
         installed: Box<InstalledExtension>,
+        readiness: ConfigReadiness,
         ack: oneshot::Sender<u64>,
+    },
+    ConfigReconciled {
+        readiness: ConfigReadiness,
+        reload: ConfigReloadMode,
+        ack: oneshot::Sender<ConfigReconcileResult>,
     },
     Shutdown,
 }
@@ -152,14 +174,14 @@ pub(crate) struct SupervisorDeps {
 
 pub(crate) fn spawn_extension_supervisor(
     installed: InstalledExtension,
+    readiness: &ConfigReadiness,
     deps: SupervisorDeps,
 ) -> ExtensionHandle {
-    let initial_state = if installed.state.enabled {
-        ExtensionRuntimeState::Starting
-    } else {
-        ExtensionRuntimeState::Disabled
-    };
-    let snapshot = Arc::new(RwLock::new(ExtensionSnapshot::new(installed.clone())));
+    let initial_state = initial_state_for(installed.state.enabled, readiness.ready);
+    let snapshot = Arc::new(RwLock::new(ExtensionSnapshot::new(
+        installed.clone(),
+        readiness,
+    )));
     let (state_tx, state_rx) = watch::channel(SupervisorStatus {
         state: initial_state,
         generation: 0,
@@ -168,6 +190,7 @@ pub(crate) fn spawn_extension_supervisor(
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let actor = ExtensionActor {
         installed,
+        config_ready: readiness.ready,
         deps,
         snapshot: Arc::clone(&snapshot),
         state_tx,
@@ -181,6 +204,16 @@ pub(crate) fn spawn_extension_supervisor(
         state_rx,
         cmd_tx,
         task,
+    }
+}
+
+const fn initial_state_for(enabled: bool, config_ready: bool) -> ExtensionRuntimeState {
+    if !enabled {
+        ExtensionRuntimeState::Disabled
+    } else if !config_ready {
+        ExtensionRuntimeState::NeedsConfig
+    } else {
+        ExtensionRuntimeState::Starting
     }
 }
 
@@ -237,6 +270,7 @@ struct SpawnedChild {
 
 struct ExtensionActor {
     installed: InstalledExtension,
+    config_ready: bool,
     deps: SupervisorDeps,
     snapshot: Arc<RwLock<ExtensionSnapshot>>,
     state_tx: watch::Sender<SupervisorStatus>,
@@ -249,10 +283,12 @@ impl ExtensionActor {
     async fn run(mut self, mut cmd_rx: mpsc::UnboundedReceiver<SupervisorCommand>) {
         let mut retry_at: Option<Instant> = None;
 
-        if self.installed.state.enabled {
-            retry_at = self.try_spawn();
-        } else {
+        if !self.installed.state.enabled {
             self.set_state(ExtensionRuntimeState::Disabled, None, None);
+        } else if !self.config_ready {
+            self.set_state(ExtensionRuntimeState::NeedsConfig, None, None);
+        } else {
+            retry_at = self.try_spawn();
         }
 
         loop {
@@ -279,7 +315,7 @@ impl ExtensionActor {
 
                 exit_res = async {
                     match self.active.as_mut() {
-                        Some(proc) => proc.child.wait().await,
+                        Some(proc) => wait_child_exit(proc.child.as_mut()).await,
                         None => std::future::pending().await,
                     }
                 }, if has_active => {
@@ -288,7 +324,7 @@ impl ExtensionActor {
 
                 () = &mut timer, if retry_at.is_some() => {
                     retry_at = None;
-                    if self.installed.state.enabled && self.active.is_none() {
+                    if self.installed.state.enabled && self.config_ready && self.active.is_none() {
                         retry_at = self.try_spawn();
                     }
                 }
@@ -304,8 +340,13 @@ impl ExtensionActor {
         retry_at: &mut Option<Instant>,
     ) -> bool {
         match cmd {
-            SupervisorCommand::SetEnabled { enabled, ack } => {
+            SupervisorCommand::SetEnabled {
+                enabled,
+                readiness,
+                ack,
+            } => {
                 self.installed.state.enabled = enabled;
+                self.apply_readiness(&readiness);
                 self.consecutive_failures = 0;
                 *retry_at = None;
                 {
@@ -315,13 +356,14 @@ impl ExtensionActor {
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     snap.installed.state.enabled = enabled;
                 }
-                if enabled {
-                    if self.active.is_none() {
-                        *retry_at = self.try_spawn();
-                    }
-                } else {
+                if !enabled {
                     self.stop_active_process().await;
                     self.set_state(ExtensionRuntimeState::Disabled, None, None);
+                } else if !self.config_ready {
+                    self.stop_active_process().await;
+                    self.set_state(ExtensionRuntimeState::NeedsConfig, None, None);
+                } else if self.active.is_none() {
+                    *retry_at = self.try_spawn();
                 }
                 let _ = ack.send(self.generation);
                 false
@@ -333,9 +375,14 @@ impl ExtensionActor {
                 let _ = ack.send(());
                 false
             }
-            SupervisorCommand::Reload { installed, ack } => {
+            SupervisorCommand::Reload {
+                installed,
+                readiness,
+                ack,
+            } => {
                 self.stop_active_process().await;
                 self.installed = *installed;
+                self.apply_readiness(&readiness);
                 self.consecutive_failures = 0;
                 *retry_at = None;
                 {
@@ -348,12 +395,23 @@ impl ExtensionActor {
                         ring.clear();
                     }
                 }
-                if self.installed.state.enabled {
-                    *retry_at = self.try_spawn();
-                } else {
+                if !self.installed.state.enabled {
                     self.set_state(ExtensionRuntimeState::Disabled, None, None);
+                } else if !self.config_ready {
+                    self.set_state(ExtensionRuntimeState::NeedsConfig, None, None);
+                } else {
+                    *retry_at = self.try_spawn();
                 }
                 let _ = ack.send(self.generation);
+                false
+            }
+            SupervisorCommand::ConfigReconciled {
+                readiness,
+                reload,
+                ack,
+            } => {
+                let result = self.reconcile_config(readiness, reload, retry_at).await;
+                let _ = ack.send(result);
                 false
             }
             SupervisorCommand::Shutdown => {
@@ -362,6 +420,101 @@ impl ExtensionActor {
                 true
             }
         }
+    }
+
+    async fn reconcile_config(
+        &mut self,
+        readiness: ConfigReadiness,
+        reload: ConfigReloadMode,
+        retry_at: &mut Option<Instant>,
+    ) -> ConfigReconcileResult {
+        let prev_state = self
+            .snapshot
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .state;
+        let revision = readiness.revision;
+        self.apply_readiness(&readiness);
+
+        if !self.installed.state.enabled {
+            return ConfigReconcileResult {
+                generation: self.generation,
+                applied: ConfigApplyAction::SavedInactive,
+            };
+        }
+        if !self.config_ready {
+            let was_running_or_retrying = self.active.is_some()
+                || retry_at.is_some()
+                || matches!(
+                    prev_state,
+                    ExtensionRuntimeState::Starting
+                        | ExtensionRuntimeState::Running
+                        | ExtensionRuntimeState::Degraded
+                );
+            *retry_at = None;
+            self.consecutive_failures = 0;
+            self.stop_active_process().await;
+            self.set_state(ExtensionRuntimeState::NeedsConfig, None, None);
+            return ConfigReconcileResult {
+                generation: self.generation,
+                applied: if was_running_or_retrying {
+                    ConfigApplyAction::StoppedForConfig
+                } else {
+                    ConfigApplyAction::SavedInactive
+                },
+            };
+        }
+
+        if self.active.is_some() {
+            match reload {
+                ConfigReloadMode::Hot => {
+                    if let Some(gw) = self.deps.gateway.upgrade() {
+                        let _ = gw.notify_extension_config_changed(
+                            &self.installed.id.source_id(),
+                            revision,
+                        );
+                    }
+                    ConfigReconcileResult {
+                        generation: self.generation,
+                        applied: ConfigApplyAction::HotNotified,
+                    }
+                }
+                ConfigReloadMode::Restart => {
+                    *retry_at = None;
+                    self.consecutive_failures = 0;
+                    self.stop_active_process().await;
+                    *retry_at = self.try_spawn();
+                    ConfigReconcileResult {
+                        generation: self.generation,
+                        applied: ConfigApplyAction::Restarted,
+                    }
+                }
+            }
+        } else {
+            let was_degraded = prev_state == ExtensionRuntimeState::Degraded;
+            *retry_at = None;
+            self.consecutive_failures = 0;
+            *retry_at = self.try_spawn();
+            ConfigReconcileResult {
+                generation: self.generation,
+                applied: if was_degraded {
+                    ConfigApplyAction::Restarted
+                } else {
+                    ConfigApplyAction::Started
+                },
+            }
+        }
+    }
+
+    fn apply_readiness(&mut self, readiness: &ConfigReadiness) {
+        self.config_ready = readiness.ready;
+        let mut snap = self
+            .snapshot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        snap.config_ready = readiness.ready;
+        snap.config_revision = readiness.revision;
+        snap.missing_config.clone_from(&readiness.missing_required);
     }
 
     fn try_spawn(&mut self) -> Option<Instant> {
@@ -497,6 +650,10 @@ impl ExtensionActor {
             self.set_state(ExtensionRuntimeState::Disabled, None, None);
             return None;
         }
+        if !self.config_ready {
+            self.set_state(ExtensionRuntimeState::NeedsConfig, None, None);
+            return None;
+        }
         {
             let mut snap = self
                 .snapshot
@@ -563,12 +720,12 @@ impl ExtensionActor {
             }
         }
 
-        if tokio::time::timeout(GRACEFUL_STOP_TIMEOUT, proc.child.wait())
+        if tokio::time::timeout(GRACEFUL_STOP_TIMEOUT, wait_child_exit(proc.child.as_mut()))
             .await
             .is_err()
         {
             let _ = Box::into_pin(proc.child.kill()).await;
-            let _ = proc.child.wait().await;
+            let _ = wait_child_exit(proc.child.as_mut()).await;
         }
         proc.drain_pipes().await;
         proc.revoke_token();
@@ -594,6 +751,28 @@ impl ExtensionActor {
             generation: self.generation,
             last_error,
         });
+    }
+}
+
+/// Awaits child termination via event-driven OS wait (`SIGCHLD` / `WaitForSingleObject`),
+/// backed by a lightweight `try_wait()` fallback so a missed `SIGCHLD` edge (e.g. when multiple
+/// Tokio runtimes coexist in one process) can never strand a zombie or stall shutdown.
+async fn wait_child_exit(
+    child: &mut dyn ChildWrapper,
+) -> std::io::Result<std::process::ExitStatus> {
+    const REAP_FALLBACK_INTERVAL: Duration = Duration::from_millis(100);
+    if let Some(status) = child.try_wait()? {
+        return Ok(status);
+    }
+    loop {
+        match tokio::time::timeout(REAP_FALLBACK_INTERVAL, child.wait()).await {
+            Ok(res) => return res,
+            Err(_) => {
+                if let Some(status) = child.try_wait()? {
+                    return Ok(status);
+                }
+            }
+        }
     }
 }
 

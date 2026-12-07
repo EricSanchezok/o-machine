@@ -16,6 +16,7 @@ use proto::{Actor, Value};
 use tokio::sync::Semaphore;
 
 use super::ExtensionHandler;
+use super::config::LiveExtensionConfig;
 use super::context::{CallContextInit, CallKind, ExtensionCallContext};
 
 const MAX_CONCURRENT_SHED_REPLIES: usize = 64;
@@ -25,6 +26,7 @@ pub(super) struct UpcallDispatcher<H> {
     handler: Arc<H>,
     omachine: OMachineClient,
     sender: ExtensionSender,
+    config: LiveExtensionConfig,
     inflight: InflightRegistry,
     exec_semaphore: Arc<Semaphore>,
     admission: Arc<Semaphore>,
@@ -36,6 +38,7 @@ impl<H: ExtensionHandler> UpcallDispatcher<H> {
         handler: Arc<H>,
         omachine: OMachineClient,
         sender: ExtensionSender,
+        config: LiveExtensionConfig,
         max_concurrency: usize,
     ) -> Self {
         let exec_cap = max_concurrency.max(1);
@@ -45,6 +48,7 @@ impl<H: ExtensionHandler> UpcallDispatcher<H> {
             handler,
             omachine,
             sender,
+            config,
             inflight: InflightRegistry::default(),
             exec_semaphore: Arc::new(Semaphore::new(exec_cap)),
             admission: Arc::new(Semaphore::new(admission_cap)),
@@ -104,6 +108,7 @@ impl<H: ExtensionHandler> UpcallDispatcher<H> {
             }
             ExtensionServerFrame::Registered { .. }
             | ExtensionServerFrame::Shutdown { .. }
+            | ExtensionServerFrame::ConfigChanged { .. }
             | ExtensionServerFrame::Signal { .. }
             | ExtensionServerFrame::SignalLagged { .. } => {}
         }
@@ -132,6 +137,7 @@ impl<H: ExtensionHandler> UpcallDispatcher<H> {
             cancel: cancel.clone(),
             sender: self.sender.clone(),
             omachine: self.omachine.clone(),
+            config: self.config.clone(),
         });
         let handler = Arc::clone(&self.handler);
         let sender = self.sender.clone();

@@ -10,6 +10,7 @@
 //! Strictly preserves runtime `Arc` acyclicity: holds only [`Weak<Gateway>`], never a strong
 //! `Arc<Gateway>` or `Arc<Kernel>`.
 
+mod config_store;
 pub mod fetch;
 mod registry;
 mod supervisor;
@@ -19,16 +20,21 @@ pub use fetch::RemoteBundleFetchPolicy;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use kernel::Clock;
 use kernel::gateway::{ControlContext, ControlNamespace, Gateway};
+use kernel::signal::SignalBus;
 use kernel::store::{BlobStore, SecretStore, StateStore};
 use kernel::{KernelError, Result as KernelResult, StoreErrorKind};
+use proto::signal::{RuntimeChangeKind, Signal};
 use proto::{
-    BlobId, ExtensionDetail, ExtensionId, ExtensionInstallRequest, ExtensionInstallResult,
-    ExtensionInstallSource, ExtensionRemoveResult, ExtensionRuntimeState, ExtensionSummary, Value,
+    Actor, BlobId, ConfigApplyAction, ConfigSuggestionSource, ExtensionConfigPatchRequest,
+    ExtensionConfigPatchResult, ExtensionConfigSchema, ExtensionConfigSnapshot,
+    ExtensionConfigTestRequest, ExtensionConfigTestResult, ExtensionConfigView, ExtensionDetail,
+    ExtensionId, ExtensionInstallRequest, ExtensionInstallResult, ExtensionInstallSource,
+    ExtensionRemoveResult, ExtensionRuntimeState, ExtensionSummary, Value,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -37,6 +43,7 @@ use tracing::{info, warn};
 
 use crate::env::ExtensionHostEnv;
 use crate::error::{Result, ServerError};
+use crate::extensions::config_store::{ConfigReadiness, ExtensionConfigStore};
 use crate::extensions::registry::{
     ExtensionDiskRegistry, InstalledExtension, RollbackBackup, StagedBundle,
 };
@@ -47,7 +54,10 @@ use crate::extensions::supervisor::{
 
 const COMMAND_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_WAIT_TIMEOUT: Duration = Duration::from_secs(8);
-const ZERO_UPCALL_STABILITY_WAIT: Duration = Duration::from_secs(1);
+/// Stability grace window for zero-upcall extensions that never open `WS /v1/extension`.
+/// Sized above first-launch OS executable verification latency (e.g. macOS AMFI/XProtect scans
+/// on freshly extracted bundles) so immediate crashes are reliably caught and rolled back.
+const ZERO_UPCALL_STABILITY_WAIT: Duration = Duration::from_millis(2_500);
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// Wiring configuration for [`ExtensionHost`].
@@ -74,9 +84,11 @@ enum ReadinessOutcome {
 pub struct ExtensionHost {
     disk: ExtensionDiskRegistry,
     gateway: Weak<Gateway>,
+    signals: RwLock<Weak<SignalBus>>,
     state: Arc<dyn StateStore>,
     blobs: Arc<dyn BlobStore>,
     secrets: Option<Arc<dyn SecretStore>>,
+    config_store: ExtensionConfigStore,
     clock: Arc<dyn Clock>,
     deps: SupervisorDeps,
     fetch_policy: RemoteBundleFetchPolicy,
@@ -115,18 +127,44 @@ impl ExtensionHost {
             workspace_dir: config.workspace_dir,
             env: Arc::new(config.env),
         };
+        let config_store =
+            ExtensionConfigStore::new(Arc::clone(&state), secrets.clone(), Arc::clone(&clock));
         Ok(Self {
             disk,
             gateway,
+            signals: RwLock::new(Weak::new()),
             state,
             blobs,
             secrets,
+            config_store,
             clock,
             deps,
             fetch_policy: config.fetch_policy,
             op_lock: Mutex::new(()),
             handles: RwLock::new(BTreeMap::new()),
         })
+    }
+
+    /// Attaches a weak [`SignalBus`] handle so lifecycle & config changes emit
+    /// `Signal::RuntimeChanged { kind: RuntimeChangeKind::Extensions }` without `Arc` cycles.
+    pub fn attach_signals(&self, signals: Weak<SignalBus>) {
+        *self
+            .signals
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = signals;
+    }
+
+    fn emit_extensions_changed(&self) {
+        let bus = self
+            .signals
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .upgrade();
+        if let Some(bus) = bus {
+            bus.publish_fact_with(|| Signal::RuntimeChanged {
+                kind: RuntimeChangeKind::Extensions,
+            });
+        }
     }
 
     /// Loads all installed extensions from `<data-dir>/extensions/` off the Tokio worker pool and
@@ -143,7 +181,11 @@ impl ExtensionHost {
         let count = installed.len();
         for item in installed {
             let id = item.id.clone();
-            let handle = spawn_extension_supervisor(item, self.deps.clone());
+            let readiness = self
+                .config_store
+                .evaluate_readiness(&id, &item.manifest.config)
+                .await?;
+            let handle = spawn_extension_supervisor(item, &readiness, self.deps.clone());
             let prev = self
                 .handles
                 .write()
@@ -357,8 +399,14 @@ impl ExtensionHost {
             Ok(pair) => pair,
             Err(err) => {
                 if let Some((prev_installed, tx)) = prev_ctx {
+                    let prev_readiness = self
+                        .config_store
+                        .evaluate_readiness(&id, &prev_installed.manifest.config)
+                        .await
+                        .unwrap_or_default();
                     let _ = send_supervisor_command(&id, &tx, |ack| SupervisorCommand::Reload {
                         installed: Box::new(prev_installed),
+                        readiness: prev_readiness,
                         ack,
                     })
                     .await;
@@ -367,13 +415,20 @@ impl ExtensionHost {
             }
         };
 
+        let readiness = self
+            .config_store
+            .evaluate_readiness(&id, &installed.manifest.config)
+            .await?;
+        let config_ready = readiness.ready;
+
         // Phase 3: reload existing supervisor or spawn fresh supervisor.
         let target_generation = self
-            .activate_handle_locked(installed, prev_ctx.as_ref().map(|(_, tx)| tx))
+            .activate_handle_locked(installed, readiness, prev_ctx.as_ref().map(|(_, tx)| tx))
             .await?;
 
-        if !enable {
+        if !enable || !config_ready {
             commit_rollback_backup(rollback_backup).await;
+            self.emit_extensions_changed();
             return Ok(ExtensionInstallResult {
                 extension: self.summary_for(&id)?,
                 replaced,
@@ -387,6 +442,7 @@ impl ExtensionHost {
         {
             ReadinessOutcome::Ready => {
                 commit_rollback_backup(rollback_backup).await;
+                self.emit_extensions_changed();
                 Ok(ExtensionInstallResult {
                     extension: self.summary_for(&id)?,
                     replaced,
@@ -398,6 +454,7 @@ impl ExtensionHost {
                     let restored_version = self
                         .rollback_failed_upgrade(&id, backup, prev_ctx.as_ref().map(|(_, tx)| tx))
                         .await?;
+                    self.emit_extensions_changed();
                     return Err(ServerError::UpgradeRolledBack {
                         id: id.to_string(),
                         failed_version: new_version,
@@ -406,6 +463,7 @@ impl ExtensionHost {
                     });
                 }
                 commit_rollback_backup(rollback_backup).await;
+                self.emit_extensions_changed();
                 Ok(ExtensionInstallResult {
                     extension: self.summary_for(&id)?,
                     replaced,
@@ -444,23 +502,25 @@ impl ExtensionHost {
     async fn activate_handle_locked(
         &self,
         installed: InstalledExtension,
+        readiness: ConfigReadiness,
         existing_tx: Option<&mpsc::UnboundedSender<SupervisorCommand>>,
     ) -> Result<u64> {
         let id = installed.id.clone();
+        let will_spawn = installed.state.enabled && readiness.ready;
         if let Some(tx) = existing_tx {
             send_supervisor_command(&id, tx, |ack| SupervisorCommand::Reload {
                 installed: Box::new(installed),
+                readiness,
                 ack,
             })
             .await
         } else {
-            let enabled = installed.state.enabled;
-            let handle = spawn_extension_supervisor(installed, self.deps.clone());
+            let handle = spawn_extension_supervisor(installed, &readiness, self.deps.clone());
             self.handles
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(id, handle);
-            Ok(u64::from(enabled))
+            Ok(u64::from(will_spawn))
         }
     }
 
@@ -491,6 +551,11 @@ impl ExtensionHost {
         let restored_version = restored.manifest.extension.version.clone();
         let restored_enabled = restored.state.enabled;
         let restored_has_upcalls = !restored.manifest.permissions.upcalls.is_empty();
+        let restored_readiness = self
+            .config_store
+            .evaluate_readiness(id, &restored.manifest.config)
+            .await?;
+        let restored_ready = restored_readiness.ready;
         let prev_epoch = self
             .gateway
             .upgrade()
@@ -500,18 +565,20 @@ impl ExtensionHost {
         let generation = if let Some(tx) = &tx {
             send_supervisor_command(id, tx, |ack| SupervisorCommand::Reload {
                 installed: Box::new(restored),
+                readiness: restored_readiness,
                 ack,
             })
             .await?
         } else {
-            let handle = spawn_extension_supervisor(restored, self.deps.clone());
+            let handle =
+                spawn_extension_supervisor(restored, &restored_readiness, self.deps.clone());
             self.handles
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(id.clone(), handle);
-            u64::from(restored_enabled)
+            u64::from(restored_enabled && restored_ready)
         };
-        if restored_enabled {
+        if restored_enabled && restored_ready {
             let _ = self
                 .wait_for_readiness(id, prev_epoch, generation, restored_has_upcalls)
                 .await;
@@ -580,7 +647,7 @@ impl ExtensionHost {
         let state_prefix = ext_id.state_prefix();
         let slot_prefix = ext_id.slot_prefix();
         let state_entries = self.state.scan_all(&state_prefix).await?;
-        let wiped_state_keys = state_entries.len();
+        let mut wiped_state_keys = state_entries.len();
         for (key, _) in state_entries {
             self.state.delete(&key).await?;
         }
@@ -591,10 +658,16 @@ impl ExtensionHost {
             }
             None => 0,
         };
-        let wiped_secrets = match &self.secrets {
+        let mut wiped_secrets = match &self.secrets {
             Some(store) => store.clear_namespace(ext_id.secret_namespace()).await?,
             None => 0,
         };
+        let (wiped_cfg_state, wiped_cfg_secrets) = self.config_store.wipe(&ext_id).await?;
+        wiped_state_keys = wiped_state_keys.saturating_add(wiped_cfg_state);
+        wiped_secrets = wiped_secrets.saturating_add(wiped_cfg_secrets);
+        if had_live || removed_disk || wiped_cfg_state > 0 || wiped_cfg_secrets > 0 {
+            self.emit_extensions_changed();
+        }
 
         Ok(ExtensionRemoveResult {
             id: ext_id,
@@ -609,7 +682,7 @@ impl ExtensionHost {
     pub async fn set_enabled(&self, id: &str, enabled: bool) -> Result<ExtensionSummary> {
         let ext_id = parse_extension_id(id)?;
         let _guard = self.op_lock.lock().await;
-        let (tx, mut disk_state, has_upcalls) = {
+        let (tx, mut disk_state, config_schema, has_upcalls) = {
             let map = self
                 .handles
                 .read()
@@ -624,9 +697,15 @@ impl ExtensionHost {
             (
                 handle.cmd_tx.clone(),
                 snap.installed.state.clone(),
+                snap.installed.manifest.config.clone(),
                 !snap.installed.manifest.permissions.upcalls.is_empty(),
             )
         };
+        let readiness = self
+            .config_store
+            .evaluate_readiness(&ext_id, &config_schema)
+            .await?;
+        let config_ready = readiness.ready;
         let prev_epoch = self
             .gateway
             .upgrade()
@@ -641,15 +720,19 @@ impl ExtensionHost {
                 ServerError::Config(format!("extension save_state task panicked: {err}"))
             })??;
 
-        let generation = send_supervisor_command(&ext_id, &tx, |ack| {
-            SupervisorCommand::SetEnabled { enabled, ack }
-        })
-        .await?;
-        if enabled {
+        let generation =
+            send_supervisor_command(&ext_id, &tx, |ack| SupervisorCommand::SetEnabled {
+                enabled,
+                readiness,
+                ack,
+            })
+            .await?;
+        if enabled && config_ready {
             let _ = self
                 .wait_for_readiness(&ext_id, prev_epoch, generation, has_upcalls)
                 .await;
         }
+        self.emit_extensions_changed();
         self.summary_for(&ext_id)
     }
 
@@ -666,6 +749,11 @@ impl ExtensionHost {
             })??;
         let enabled = installed.state.enabled;
         let has_upcalls = !installed.manifest.permissions.upcalls.is_empty();
+        let readiness = self
+            .config_store
+            .evaluate_readiness(&ext_id, &installed.manifest.config)
+            .await?;
+        let config_ready = readiness.ready;
         let prev_epoch = self
             .gateway
             .upgrade()
@@ -682,15 +770,230 @@ impl ExtensionHost {
         };
         let generation = send_supervisor_command(&ext_id, &tx, |ack| SupervisorCommand::Reload {
             installed: Box::new(installed),
+            readiness,
             ack,
         })
         .await?;
-        if enabled {
+        if enabled && config_ready {
             let _ = self
                 .wait_for_readiness(&ext_id, prev_epoch, generation, has_upcalls)
                 .await;
         }
+        self.emit_extensions_changed();
         self.summary_for(&ext_id)
+    }
+
+    /// Returns the redacted operator configuration view for an installed extension (`"ext.config.get"`).
+    pub async fn get_extension_config(&self, id: &str) -> Result<ExtensionConfigView> {
+        let ext_id = parse_extension_id(id)?;
+        let schema = self.config_schema_for(&ext_id)?;
+        let sources = self.resolve_suggestion_sources(&schema);
+        self.config_store
+            .build_view(&ext_id, &schema, sources)
+            .await
+    }
+
+    /// Atomically applies a Delta Patch to an extension's host-managed configuration and
+    /// reconciles its runtime lifecycle (`NeedsConfig`, hot push, or restart).
+    pub async fn patch_extension_config(
+        &self,
+        req: ExtensionConfigPatchRequest,
+    ) -> Result<ExtensionConfigPatchResult> {
+        let ext_id = req.id.clone();
+        let _guard = self.op_lock.lock().await;
+        let (tx, schema, has_upcalls) = {
+            let map = self
+                .handles
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let handle = map.get(&ext_id).ok_or_else(|| {
+                ServerError::InvalidArgument(format!("extension '{ext_id}' not found"))
+            })?;
+            let snap = handle
+                .snapshot
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                handle.cmd_tx.clone(),
+                snap.installed.manifest.config.clone(),
+                !snap.installed.manifest.permissions.upcalls.is_empty(),
+            )
+        };
+        let sources = self.resolve_suggestion_sources(&schema);
+        let (view, readiness, changed) = self
+            .config_store
+            .apply_patch(&ext_id, &schema, &req, sources)
+            .await?;
+
+        if !changed {
+            return Ok(ExtensionConfigPatchResult {
+                config: view,
+                extension: self.summary_for(&ext_id)?,
+                applied: ConfigApplyAction::NoOp,
+            });
+        }
+
+        let prev_epoch = self
+            .gateway
+            .upgrade()
+            .and_then(|gw| gw.extension_session_epoch(&ext_id.source_id()))
+            .unwrap_or(0);
+        let reconcile =
+            send_supervisor_command(&ext_id, &tx, |ack| SupervisorCommand::ConfigReconciled {
+                readiness,
+                reload: schema.reload,
+                ack,
+            })
+            .await?;
+
+        if matches!(
+            reconcile.applied,
+            ConfigApplyAction::Started | ConfigApplyAction::Restarted
+        ) {
+            let _ = self
+                .wait_for_readiness(&ext_id, prev_epoch, reconcile.generation, has_upcalls)
+                .await;
+        }
+        self.emit_extensions_changed();
+        Ok(ExtensionConfigPatchResult {
+            config: view,
+            extension: self.summary_for(&ext_id)?,
+            applied: reconcile.applied,
+        })
+    }
+
+    /// Returns the decrypted runtime configuration snapshot exclusively for `id` (`"ext.config.self"`).
+    pub async fn self_extension_config(&self, id: &ExtensionId) -> Result<ExtensionConfigSnapshot> {
+        let schema = self.config_schema_for(id)?;
+        self.config_store.build_runtime_snapshot(id, &schema).await
+    }
+
+    /// Runs an extension's declared `config.test_action` outside `op_lock` (`"ext.config.test"`).
+    pub async fn test_extension_config(
+        &self,
+        id: &str,
+        ctx: ControlContext,
+    ) -> KernelResult<ExtensionConfigTestResult> {
+        let ext_id = parse_extension_id(id).map_err(|err| map_server_error("config.test", err))?;
+        let (test_action, summary) = {
+            let gw = self.gateway.upgrade();
+            let map = self
+                .handles
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let handle = map
+                .get(&ext_id)
+                .ok_or_else(|| KernelError::NotFound(format!("extension '{ext_id}' not found")))?;
+            let snap = handle
+                .snapshot
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                snap.installed.manifest.config.test_action.clone(),
+                snap.to_summary(gw.as_deref()),
+            )
+        };
+        let Some(action_op) = test_action else {
+            return Err(KernelError::InvalidArgument(format!(
+                "extension '{ext_id}' does not declare config.test_action"
+            )));
+        };
+        if !summary.connected {
+            return Err(KernelError::InvalidArgument(format!(
+                "extension '{ext_id}' is not connected (state: {})",
+                summary.state.as_str()
+            )));
+        }
+        let Some((namespace, action)) = action_op.split_once('.') else {
+            return Err(KernelError::InvalidArgument(format!(
+                "invalid config.test_action '{action_op}'"
+            )));
+        };
+        let Some(gw) = self.gateway.upgrade() else {
+            return Err(KernelError::InvalidArgument("gateway shut down".to_owned()));
+        };
+
+        let started = Instant::now();
+        let res = gw
+            .invoke_control_service(
+                namespace,
+                action,
+                json!({ "config_revision": summary.config_revision }),
+                ctx,
+            )
+            .await;
+        let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        match res {
+            Ok(details) => {
+                let message = details
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| "configuration probe succeeded".to_owned(), str::to_owned);
+                let ok = details.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                Ok(ExtensionConfigTestResult {
+                    ok,
+                    latency_ms,
+                    message,
+                    details: Some(details),
+                })
+            }
+            Err(KernelError::Cancelled) => Err(KernelError::Cancelled),
+            Err(err) => Ok(ExtensionConfigTestResult {
+                ok: false,
+                latency_ms,
+                message: err.to_string(),
+                details: None,
+            }),
+        }
+    }
+
+    fn config_schema_for(&self, id: &ExtensionId) -> Result<ExtensionConfigSchema> {
+        let map = self
+            .handles
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let handle = map
+            .get(id)
+            .ok_or_else(|| ServerError::InvalidArgument(format!("extension '{id}' not found")))?;
+        let schema = handle
+            .snapshot
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .installed
+            .manifest
+            .config
+            .clone();
+        Ok(schema)
+    }
+
+    fn resolve_suggestion_sources(
+        &self,
+        schema: &ExtensionConfigSchema,
+    ) -> BTreeMap<ConfigSuggestionSource, Vec<String>> {
+        let mut out = BTreeMap::new();
+        for field in &schema.fields {
+            let Some(source) = field.suggestion_source else {
+                continue;
+            };
+            if out.contains_key(&source) {
+                continue;
+            }
+            let values = match source {
+                ConfigSuggestionSource::OracleModels => self
+                    .gateway
+                    .upgrade()
+                    .map_or_else(Vec::new, |gw| gw.list_model_ids()),
+                ConfigSuggestionSource::Extensions => self
+                    .handles
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .keys()
+                    .map(ToString::to_string)
+                    .collect(),
+            };
+            out.insert(source, values);
+        }
+        out
     }
 
     /// Event-driven readiness probe backed by `Gateway::subscribe_extension_sessions` and the
@@ -820,7 +1123,8 @@ fn inspect_supervisor_failure(
         ExtensionRuntimeState::Disabled => {
             Some(ReadinessOutcome::Failed("extension is disabled".to_owned()))
         }
-        ExtensionRuntimeState::Starting
+        ExtensionRuntimeState::NeedsConfig
+        | ExtensionRuntimeState::Starting
         | ExtensionRuntimeState::Running
         | ExtensionRuntimeState::Stopped => None,
     }
@@ -866,13 +1170,15 @@ struct IdPayload {
 }
 
 impl ExtensionHost {
-    /// Returns the declarative [`proto::ControlServiceSpec`] describing all 7 `ext.*` actions
+    /// Returns the declarative [`proto::ControlServiceSpec`] describing all 11 `ext.*` actions
     /// for public `control.list` introspection.
     #[must_use]
     pub fn control_service_spec() -> proto::ControlServiceSpec {
         use proto::ControlActionSpec;
         proto::ControlServiceSpec::new(proto::EXT_CONTROL_NAMESPACE)
-            .with_description("Host extension lifecycle, install, reload, and supervision control")
+            .with_description(
+                "Host extension lifecycle, declarative configuration, install, reload, and supervision control",
+            )
             .with_actions(vec![
                 ControlActionSpec::new("list", "List all installed server-supervised extensions"),
                 ControlActionSpec::new(
@@ -885,7 +1191,7 @@ impl ExtensionHost {
                 ),
                 ControlActionSpec::new(
                     "remove",
-                    "Stop, uninstall, and wipe state/slots/secrets of an extension",
+                    "Stop, uninstall, and wipe state/slots/secrets/config of an extension",
                 ),
                 ControlActionSpec::new("enable", "Enable and start an installed extension daemon"),
                 ControlActionSpec::new(
@@ -895,6 +1201,22 @@ impl ExtensionHost {
                 ControlActionSpec::new(
                     "reload",
                     "Restart an installed extension daemon with a fresh bearer token",
+                ),
+                ControlActionSpec::new(
+                    "config.get",
+                    "Inspect an extension's config schema, stored values, redacted secret status, and suggestions",
+                ),
+                ControlActionSpec::new(
+                    "config.patch",
+                    "Atomically set or unset an extension's managed configuration and secrets",
+                ),
+                ControlActionSpec::new(
+                    "config.self",
+                    "Read the calling extension's own resolved configuration and decrypted secrets",
+                ),
+                ControlActionSpec::new(
+                    "config.test",
+                    "Invoke an extension's declared config.test_action connectivity probe",
                 ),
             ])
     }
@@ -906,7 +1228,7 @@ impl ControlNamespace for ExtensionHost {
         &self,
         action: &str,
         payload: Value,
-        _ctx: ControlContext,
+        ctx: ControlContext,
     ) -> KernelResult<Value> {
         match action {
             "list" => Ok(json!({ "extensions": self.list_extensions() })),
@@ -956,6 +1278,47 @@ impl ControlNamespace for ExtensionHost {
                     .await
                     .map_err(|err| map_server_error(action, err))?;
                 Ok(json!({ "extension": ext }))
+            }
+            "config.get" => {
+                let req: IdPayload = decode_payload(action, payload)?;
+                let view = self
+                    .get_extension_config(&req.id)
+                    .await
+                    .map_err(|err| map_server_error(action, err))?;
+                to_json_value(view)
+            }
+            "config.patch" => {
+                let req: ExtensionConfigPatchRequest = decode_payload(action, payload)?;
+                let res = self
+                    .patch_extension_config(req)
+                    .await
+                    .map_err(|err| map_server_error(action, err))?;
+                to_json_value(res)
+            }
+            "config.self" => {
+                let is_empty =
+                    payload.is_null() || payload.as_object().is_some_and(serde_json::Map::is_empty);
+                if !is_empty {
+                    return Err(KernelError::InvalidArgument(
+                        "ext.config.self accepts an empty object '{}' only".to_owned(),
+                    ));
+                }
+                let Actor::Extension { id } = ctx.actor else {
+                    return Err(KernelError::Unauthorized(
+                        "ext.config.self is strictly restricted to extension tokens; operators must use ext.config.get"
+                            .to_owned(),
+                    ));
+                };
+                let snap = self
+                    .self_extension_config(&id)
+                    .await
+                    .map_err(|err| map_server_error(action, err))?;
+                to_json_value(snap)
+            }
+            "config.test" => {
+                let req: ExtensionConfigTestRequest = decode_payload(action, payload)?;
+                let res = self.test_extension_config(req.id.as_str(), ctx).await?;
+                to_json_value(res)
             }
             other => Err(KernelError::InvalidArgument(format!(
                 "unknown ext control action '{other}'"

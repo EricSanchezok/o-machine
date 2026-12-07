@@ -111,6 +111,8 @@ pub enum RuntimeChangeKind {
     Oracle,
     /// `Zone 0C` / `Zone B0D` static prompt slots changed (`slot.*`).
     Slots,
+    /// Installed host-supervised extensions or their managed configuration changed (`ext.*`).
+    Extensions,
 }
 
 impl SignalTopic {
