@@ -34,7 +34,7 @@ const MANIFEST_CANDIDATES: &[&str] = &[
 const CURATED_TOOL_SLOTS: &[&[&str]] = &[
     &["rg"],
     &["fd", "fdfind"],
-    &["sg", "ast-grep"],
+    &["ast-grep"],
     &["git"],
     &["gh"],
     &["jq"],

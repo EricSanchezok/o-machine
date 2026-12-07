@@ -593,6 +593,7 @@ fn probe_workspace_detects_git_manifests_guidance_and_path_tools() -> TestResult
     create_fake_tool(&fake_bin, "rg", true)?;
     create_fake_tool(&fake_bin, "fd", false)?;
     create_fake_tool(&fake_bin, "fdfind", true)?;
+    create_fake_tool(&fake_bin, "sg", true)?;
     create_fake_tool(&fake_bin, "jq", true)?;
     create_fake_tool(&fake_bin, "sqlite3", true)?;
     create_fake_tool(&fake_bin, "uvx", true)?;
