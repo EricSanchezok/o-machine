@@ -16,7 +16,7 @@ use kernel::gateway::TokenPolicy;
 use proto::capability::{AgentExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy};
 use proto::event::{BlobData, EventKind, Part, Priority, Source};
 use proto::hook::{HookMeta, HookPoint};
-use proto::observe::ObserveFilter;
+use proto::signal::SignalFilter;
 use proto::skill::{RemoteSkillSpec, SkillPutFile};
 use proto::wire::{
     DataServerFrame, EXTENSION_PROTOCOL_VERSION, ExtensionRegistration, ExtensionServerFrame,
@@ -245,13 +245,13 @@ async fn extension_plane_enforces_least_privilege_upcall_gates() -> TestResult {
         .await;
     assert!(hook_err.is_err());
 
-    // Undeclared Observe rejected.
-    let obs_err = client
+    // Undeclared Signal upcall rejected.
+    let sig_err = client
         .connect_extension(
-            ExtensionRegistration::new(src.clone()).with_observe(ObserveFilter::all()),
+            ExtensionRegistration::new(src.clone()).with_signal_filter(SignalFilter::all()),
         )
         .await;
-    assert!(obs_err.is_err());
+    assert!(sig_err.is_err());
 
     // Undeclared ControlNamespace rejected.
     let ctrl_err = client

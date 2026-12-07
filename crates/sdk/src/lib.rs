@@ -8,13 +8,13 @@
 //! Composable orthogonal features:
 //! - Always available: [`proto`] re-export.
 //! - `client` (default): [`OMachineClient`], [`DataConnection`], [`ResilientDataConnection`],
-//!   [`ObserveConnection`], [`ResilientObserveConnection`], all 16 typed Control Plane API
+//!   [`SignalConnection`], [`ResilientSignalConnection`], all 17 typed Control Plane API
 //!   sub-clients, [`GatewayError`], [`Result`], [`CancelToken`], and [`normalize_endpoint_url`] —
 //!   suitable for `om`, desktop/mobile apps, scripts, and FFI.
 //! - `ext` (implies `client`): [`ext`] module plus [`ExtensionClient`], [`ExtensionHandler`],
-//!   [`ExtensionCallContext`], [`ExtensionHandlerError`], [`ExtensionClientConfig`], and low-level
-//!   [`ExtensionConnection`] / [`ResilientExtensionConnection`] — zero `clap`, zero
-//!   `tracing-subscriber`, zero `host`.
+//!   [`ExtensionCallContext`], [`ExtensionSignalContext`], [`ExtensionHandlerError`],
+//!   [`ExtensionClientConfig`], and low-level [`ExtensionConnection`] /
+//!   [`ResilientExtensionConnection`] — zero `clap`, zero `tracing-subscriber`, zero `host`.
 //! - `ext-daemon` (implies `ext`): [`daemon`] bootstrap for `oms`-supervised extension daemons
 //!   (`OMACHINE_EXT_*` loading, `RUST_LOG` stderr tracing, `SIGINT`/`SIGTERM` lifecycle).
 //! - `ext-cli` (implies `client`): [`cli`] companion CLI helpers (`ExtensionCliTarget`,
@@ -36,17 +36,18 @@ pub use gateway::{
     GatewayError, HealthStatus, HookSelector, IGNORED_SKILL_ENTRIES, IdentityApi,
     IdentitySignRequest, IdentitySignature, IdentityUpdateHook, InferenceApi,
     InferenceGenerateRequest, InferenceGenerateResult, LocalSkillFile, MOUNT_POLICY_LAYER,
-    ModelOverride, ModelPricing, OMachineClient, ORACLE_CONTROL_NAMESPACE, ObserveConnection,
-    ObserveStreamEvent, OracleApi, OracleProbeRequest, PairOptions, PairedClient, PairingApi,
-    PolicyRule, ProbeReport, ProviderDeleteResult, ProviderDetail, ProviderOrigin,
-    ProviderPutRequest, ProviderPutResult, ProviderResetResult, ProviderSummary, ReconnectPolicy,
-    RemoteSkillSpec, ResilientDataConnection, ResilientObserveConnection, ResolvedSkillMetadata,
-    Result, RotateTokenRequest, RotatedToken, RouteDeleteResult, RoutePutRequest, RoutePutResult,
+    ModelOverride, ModelPricing, OMachineClient, ORACLE_CONTROL_NAMESPACE, OracleApi,
+    OracleProbeRequest, PairOptions, PairedClient, PairingApi, PolicyRule, ProbeReport,
+    ProviderDeleteResult, ProviderDetail, ProviderOrigin, ProviderPutRequest, ProviderPutResult,
+    ProviderResetResult, ProviderSummary, ReconnectPolicy, RemoteSkillSpec,
+    ResilientDataConnection, ResilientSignalConnection, ResolvedSkillMetadata, Result,
+    RotateTokenRequest, RotatedToken, RouteDeleteResult, RoutePutRequest, RoutePutResult,
     RouteResetResult, RouteSummary, RouteTarget, RuntimeApi, RuntimeChangeKind, SecretsApi,
-    SkillFile, SkillFrontmatter, SkillListResponse, SkillPutFile, SkillPutRequest,
-    SkillPutTreeOutcome, SkillRecord, SkillSelector, SkillSummary, SkillsApi, SlotSelector,
-    SlotsApi, StateApi, StateEntry, StateScanPage, StatusSnapshot, TelemetryApi, TimelineApi,
-    TimelineSubmitReceipt, TimelineSubmitRequest, TokensApi, WireProtocol,
+    SignalConnection, SignalEmitReceipt, SignalEmitRequest, SignalSpec, SignalStreamEvent,
+    SignalSummary, SignalsApi, SkillFile, SkillFrontmatter, SkillListResponse, SkillPutFile,
+    SkillPutRequest, SkillPutTreeOutcome, SkillRecord, SkillSelector, SkillSummary, SkillsApi,
+    SlotSelector, SlotsApi, StateApi, StateEntry, StateScanPage, StatusSnapshot, TelemetryApi,
+    TimelineApi, TimelineSubmitReceipt, TimelineSubmitRequest, TokensApi, WireProtocol,
     infer_skill_name_from_path, is_secure_or_loopback_endpoint, parse_skill_frontmatter,
     resolve_skill_metadata,
 };
@@ -63,7 +64,7 @@ pub mod ext;
 #[cfg(feature = "ext")]
 pub use ext::{
     ExtensionCallContext, ExtensionClient, ExtensionClientConfig, ExtensionHandler,
-    ExtensionHandlerError,
+    ExtensionHandlerError, ExtensionSignalContext,
 };
 #[cfg(feature = "ext")]
 pub use gateway::{

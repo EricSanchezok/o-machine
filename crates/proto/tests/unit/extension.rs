@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Pure contract round-trip tests for `proto::hook`, `proto::observe`, `ExtensionId`,
+//! Pure contract round-trip tests for `proto::hook`, `proto::signal`, `ExtensionId`,
 //! `namespace_remote_group`, `ExtensionPermissions`, and `ExtensionManifest`.
 
 use std::collections::BTreeSet;
@@ -20,9 +20,12 @@ use proto::hook::{
     BeforeInputVerdict, HookFailurePolicy, HookInput, HookMeta, HookOutput, HookPoint,
     is_valid_hook_id,
 };
-use proto::observe::{ObserveChannel, ObserveEvent, ObserveFilter, ObserveTopic};
-use proto::permissions::is_valid_extension_id;
+use proto::permissions::{
+    is_valid_extension_id, is_valid_signal_name, is_valid_signal_namespace,
+    is_valid_signal_pattern, signal_pattern_matches,
+};
 use proto::runtime::{ExtensionInferenceGuardrails, RuntimeConfigPatch};
+use proto::signal::{CustomSignal, Signal, SignalChannel, SignalFilter, SignalTopic};
 use proto::wire::StreamFrame;
 use proto::{Actor, ExtensionId, ExtensionPermissions, Map, SourceId, SyscallScope, UpcallKind};
 use serde_json::json;
@@ -107,8 +110,8 @@ fn hook_contracts_round_trip_and_validate_identifiers() -> TestResult {
 }
 
 #[test]
-fn observe_filter_and_extension_permissions_enforce_boundaries() -> TestResult {
-    let feishu_ev = ObserveEvent::EventAppended {
+fn signal_filter_and_extension_permissions_enforce_boundaries() -> TestResult {
+    let feishu_ev = Signal::EventAppended {
         event: Event {
             id: 1,
             stream: EventStream::Channel(SourceId::new("feishu:oc_123")?),
@@ -120,7 +123,7 @@ fn observe_filter_and_extension_permissions_enforce_boundaries() -> TestResult {
             interrupted: false,
         },
     };
-    let cli_ev = ObserveEvent::EventAppended {
+    let cli_ev = Signal::EventAppended {
         event: Event {
             id: 2,
             stream: EventStream::Channel(SourceId::new("cli:mac")?),
@@ -132,33 +135,33 @@ fn observe_filter_and_extension_permissions_enforce_boundaries() -> TestResult {
             interrupted: false,
         },
     };
-    let stream_ev = ObserveEvent::Stream {
+    let stream_ev = Signal::Stream {
         actor: Actor::Foreground,
         turn_id: 1,
         frame: StreamFrame::Text {
             text: "hi".to_owned(),
         },
     };
-    let turn_ev = ObserveEvent::TurnFinished {
+    let turn_ev = Signal::TurnFinished {
         actor: Actor::Foreground,
         turn_id: 1,
         aborted: false,
         final_event_id: Some(1),
     };
 
-    let feishu_only = ObserveFilter::topics([ObserveTopic::Events]).with_channel_prefix("feishu:");
+    let feishu_only = SignalFilter::topics([SignalTopic::Events]).with_channel_prefix("feishu:");
     assert!(feishu_only.matches(&feishu_ev));
     assert!(!feishu_only.matches(&cli_ev));
     assert!(!feishu_only.matches(&stream_ev));
 
-    // channel_prefix excludes non-EventAppended events even when `topics` is empty.
-    let prefix_all_topics = ObserveFilter::all().with_channel_prefix("feishu:");
+    // channel_prefix excludes non-EventAppended signals even when `topics` is empty.
+    let prefix_all_topics = SignalFilter::all().with_channel_prefix("feishu:");
     assert!(prefix_all_topics.matches(&feishu_ev));
     assert!(!prefix_all_topics.matches(&cli_ev));
     assert!(!prefix_all_topics.matches(&turn_ev));
     assert!(!prefix_all_topics.matches(&stream_ev));
 
-    let ev_rt: ObserveEvent = serde_json::from_str(&serde_json::to_string(&feishu_ev)?)?;
+    let ev_rt: Signal = serde_json::from_str(&serde_json::to_string(&feishu_ev)?)?;
     assert_eq!(ev_rt, feishu_ev);
 
     // ExtensionId enforces strict kebab-case [a-z0-9-] and rejects underscores & reserved names.
@@ -171,7 +174,7 @@ fn observe_filter_and_extension_permissions_enforce_boundaries() -> TestResult {
     assert!(!is_valid_extension_id("bad--ext"));
     assert!(!is_valid_extension_id("bad-"));
     for reserved in [
-        "chat", "events", "status", "ext", "kernel", "secret", "skill", "machine",
+        "chat", "events", "status", "ext", "kernel", "secret", "skill", "signal", "machine",
     ] {
         assert!(
             ExtensionId::new(reserved).is_err(),
@@ -188,11 +191,12 @@ fn observe_filter_and_extension_permissions_enforce_boundaries() -> TestResult {
     assert_eq!(mem_id.daemon_binary_name(), "oms-ext-memory");
 
     let mut perms = ExtensionPermissions::minimal(mem_id);
-    perms.upcalls = BTreeSet::from([UpcallKind::Hook, UpcallKind::Observe]);
+    perms.upcalls = BTreeSet::from([UpcallKind::Hook, UpcallKind::Signal]);
     perms.syscalls = BTreeSet::from([SyscallScope::Storage, SyscallScope::Inference]);
     perms.hook_points = BTreeSet::from([HookPoint::BeforeInfer]);
     perms.control_provide = BTreeSet::from(["memory".to_owned()]);
     perms.control_call = BTreeSet::from(["scheduler.upsert".to_owned(), "workspace.*".to_owned()]);
+    perms.signal_emit = BTreeSet::from(["memory".to_owned()]);
 
     assert_eq!(perms.key_prefix(), "ext:memory:");
     assert!(perms.allows_hook_point(HookPoint::BeforeInfer));
@@ -203,6 +207,9 @@ fn observe_filter_and_extension_permissions_enforce_boundaries() -> TestResult {
     assert!(perms.allows_control_call("workspace.status"));
     assert!(!perms.allows_control_call("bot.spawn"));
     assert!(!perms.allows_control_call("secret.get"));
+    assert!(perms.allows_signal_emit("memory.entry.created"));
+    assert!(!perms.allows_signal_emit("scheduler.job.fired"));
+    assert!(!perms.allows_signal_emit("signal.emit"));
 
     let perms_rt: ExtensionPermissions = serde_json::from_str(&serde_json::to_string(&perms)?)?;
     assert_eq!(perms_rt, perms);
@@ -266,8 +273,101 @@ fn control_call_patterns_and_wildcard_enforce_single_track_isolation() -> TestRe
 }
 
 #[test]
-fn observe_filter_bot_ids_and_bot_control_scope_enforce_boundaries() -> TestResult {
-    let fg_stream = ObserveEvent::Stream {
+fn custom_signal_patterns_filter_and_manifest_emit_enforce_boundaries() -> TestResult {
+    assert!(is_valid_signal_namespace("memory"));
+    assert!(is_valid_signal_namespace("memory-v2"));
+    for bad_ns in ["bot", "signal", "event", "kernel", "system", "secret"] {
+        assert!(!is_valid_signal_namespace(bad_ns), "ns '{bad_ns}'");
+    }
+    assert!(is_valid_signal_name("memory.entry.created"));
+    assert!(!is_valid_signal_name("memory"));
+    assert!(!is_valid_signal_name("memory.*"));
+    assert!(!is_valid_signal_name("signal.emit"));
+    assert!(!is_valid_signal_name("kernel.turn.finished"));
+
+    for ok_pat in ["*", "memory.*", "memory.entry.*", "memory.entry.created"] {
+        assert!(is_valid_signal_pattern(ok_pat), "pat '{ok_pat}'");
+    }
+    for bad_pat in [
+        "",
+        "bot.*",
+        "signal.*",
+        "kernel.*",
+        "memory.",
+        "memory..a",
+        "*.x",
+    ] {
+        assert!(!is_valid_signal_pattern(bad_pat), "bad pat '{bad_pat}'");
+    }
+    assert!(signal_pattern_matches("*", "memory.entry.created"));
+    assert!(signal_pattern_matches("memory.*", "memory.entry.created"));
+    assert!(!signal_pattern_matches("memory.*", "memory-v2.created"));
+    assert!(signal_pattern_matches(
+        "memory.entry.*",
+        "memory.entry.created"
+    ));
+    assert!(!signal_pattern_matches(
+        "memory.entry.*",
+        "memory.entries.created"
+    ));
+
+    let ext_a = Actor::Extension {
+        id: ExtensionId::new("memory")?,
+    };
+    let ext_b = Actor::Extension {
+        id: ExtensionId::new("scheduler")?,
+    };
+    let custom_sig = Signal::Custom(Box::new(CustomSignal {
+        id: "sig_1".to_owned(),
+        name: "memory.entry.created".to_owned(),
+        source: ext_a.clone(),
+        ts_ms: 1_700_000_000_000,
+        payload: json!({ "key": "city" }),
+        hop: 0,
+        parent_signal_id: None,
+        correlation_id: Some("sig_1".to_owned()),
+    }));
+    let custom_json = serde_json::to_value(&custom_sig)?;
+    assert_eq!(custom_json["type"], "custom");
+    assert_eq!(custom_json["name"], "memory.entry.created");
+    assert_eq!(serde_json::from_value::<Signal>(custom_json)?, custom_sig);
+    let turn_sig = Signal::TurnFinished {
+        actor: Actor::Foreground,
+        turn_id: 1,
+        aborted: false,
+        final_event_id: None,
+    };
+
+    let custom_only = SignalFilter::custom(["memory.*"]).with_exclude_self(true);
+    assert!(!custom_only.wants_facts());
+    assert!(custom_only.wants_custom());
+    assert!(!custom_only.wants_stream());
+    assert!(custom_only.matches_for(&custom_sig, Some(&ext_b)));
+    assert!(!custom_only.matches_for(&custom_sig, Some(&ext_a)));
+    assert!(!custom_only.matches_for(&turn_sig, Some(&ext_b)));
+
+    // Combined topics (`Turns` + `Custom`) apply `custom_patterns` only to `Custom` signals.
+    let combined = SignalFilter::topics([SignalTopic::Turns, SignalTopic::Custom])
+        .with_custom_patterns(["memory.*"]);
+    assert!(combined.wants_facts());
+    assert!(combined.wants_custom());
+    assert!(!combined.wants_stream());
+    assert!(combined.matches(&turn_sig));
+    assert!(combined.matches(&custom_sig));
+
+    // Manifest `signal_emit` works without requiring `UpcallKind::Signal` (emit-only extensions).
+    let mut emit_only = sample_mcp_manifest();
+    emit_only.permissions.signal_emit = BTreeSet::from(["mcp".to_owned(), "mcp-events".to_owned()]);
+    emit_only.validate().map_err(std::io::Error::other)?;
+    let mut bad_emit = sample_mcp_manifest();
+    bad_emit.permissions.signal_emit = BTreeSet::from(["memory".to_owned()]);
+    assert!(bad_emit.validate().is_err());
+    Ok(())
+}
+
+#[test]
+fn signal_filter_bot_ids_and_bot_control_scope_enforce_boundaries() -> TestResult {
+    let fg_stream = Signal::Stream {
         actor: Actor::Foreground,
         turn_id: 1,
         frame: StreamFrame::Text {
@@ -276,7 +376,7 @@ fn observe_filter_bot_ids_and_bot_control_scope_enforce_boundaries() -> TestResu
     };
     let bot_a = proto::BotId::new("bot_alpha")?;
     let bot_b = proto::BotId::new("bot_beta")?;
-    let bot_a_stream = ObserveEvent::Stream {
+    let bot_a_stream = Signal::Stream {
         actor: Actor::Bot {
             id: bot_a.clone(),
             name: "alpha".to_owned(),
@@ -288,13 +388,13 @@ fn observe_filter_bot_ids_and_bot_control_scope_enforce_boundaries() -> TestResu
             text: "patch".to_owned(),
         },
     };
-    let bot_b_status = ObserveEvent::BotStatusChanged {
+    let bot_b_status = Signal::BotStatusChanged {
         bot_id: bot_b.clone(),
         name: "beta".to_owned(),
         status: proto::store::BotStatus::Running,
         status_note: None,
     };
-    let bot_a_usage = ObserveEvent::UsageRecorded {
+    let bot_a_usage = Signal::UsageRecorded {
         actor: format!("bot:{bot_a}"),
         model: "m".to_owned(),
         vendor: "v".to_owned(),
@@ -311,18 +411,20 @@ fn observe_filter_bot_ids_and_bot_control_scope_enforce_boundaries() -> TestResu
     assert_eq!(bot_b_status.bot_id(), Some("bot_beta"));
     assert_eq!(bot_a_usage.bot_id(), Some("bot_alpha"));
 
-    let bot_a_filter = ObserveFilter::all().with_bot_ids([bot_a]);
+    let bot_a_filter = SignalFilter::all().with_bot_ids([bot_a]);
     assert!(bot_a_filter.wants_facts());
+    assert!(!bot_a_filter.wants_custom());
     assert!(bot_a_filter.wants_stream());
     assert!(bot_a_filter.matches(&bot_a_stream));
     assert!(bot_a_filter.matches(&bot_a_usage));
     assert!(!bot_a_filter.matches(&bot_b_status));
     assert!(!bot_a_filter.matches(&fg_stream));
 
-    let impossible = ObserveFilter::all()
+    let impossible = SignalFilter::all()
         .with_channel_prefix("feishu:")
         .with_bot_ids([bot_b]);
     assert!(!impossible.wants_facts());
+    assert!(!impossible.wants_custom());
     assert!(!impossible.wants_stream());
     assert!(!impossible.matches(&bot_b_status));
 
@@ -391,6 +493,7 @@ fn sample_mcp_manifest() -> ExtensionManifest {
             hook_points: BTreeSet::new(),
             control_provide: BTreeSet::from(["mcp".to_owned()]),
             control_call: BTreeSet::new(),
+            signal_emit: BTreeSet::new(),
             inference_models: BTreeSet::new(),
         },
     }
@@ -501,29 +604,39 @@ fn extension_manifest_validates_strict_boundaries_and_maps_permissions() -> Test
 }
 
 #[test]
-fn observe_channel_routing_and_inference_policy_contracts() -> TestResult {
-    assert_eq!(ObserveTopic::Events.channel(), ObserveChannel::Fact);
-    assert_eq!(ObserveTopic::Turns.channel(), ObserveChannel::Fact);
-    assert_eq!(ObserveTopic::Bots.channel(), ObserveChannel::Fact);
-    assert_eq!(ObserveTopic::Usage.channel(), ObserveChannel::Fact);
-    assert_eq!(ObserveTopic::Skills.channel(), ObserveChannel::Fact);
-    assert_eq!(ObserveTopic::Runtime.channel(), ObserveChannel::Fact);
-    assert_eq!(ObserveTopic::Stream.channel(), ObserveChannel::Stream);
+fn signal_channel_routing_and_inference_policy_contracts() -> TestResult {
+    assert_eq!(SignalTopic::Events.channel(), SignalChannel::Fact);
+    assert_eq!(SignalTopic::Turns.channel(), SignalChannel::Fact);
+    assert_eq!(SignalTopic::Bots.channel(), SignalChannel::Fact);
+    assert_eq!(SignalTopic::Usage.channel(), SignalChannel::Fact);
+    assert_eq!(SignalTopic::Skills.channel(), SignalChannel::Fact);
+    assert_eq!(SignalTopic::Runtime.channel(), SignalChannel::Fact);
+    assert_eq!(SignalTopic::Custom.channel(), SignalChannel::Custom);
+    assert_eq!(SignalTopic::Stream.channel(), SignalChannel::Stream);
 
-    let all = ObserveFilter::all();
+    let all = SignalFilter::all();
     assert!(all.wants_facts());
+    assert!(all.wants_custom());
     assert!(all.wants_stream());
 
-    let fact_only = ObserveFilter::topics([ObserveTopic::Turns, ObserveTopic::Usage]);
+    let fact_only = SignalFilter::topics([SignalTopic::Turns, SignalTopic::Usage]);
     assert!(fact_only.wants_facts());
+    assert!(!fact_only.wants_custom());
     assert!(!fact_only.wants_stream());
 
-    let stream_only = ObserveFilter::topics([ObserveTopic::Stream]);
+    let custom_only = SignalFilter::topics([SignalTopic::Custom]);
+    assert!(!custom_only.wants_facts());
+    assert!(custom_only.wants_custom());
+    assert!(!custom_only.wants_stream());
+
+    let stream_only = SignalFilter::topics([SignalTopic::Stream]);
     assert!(!stream_only.wants_facts());
+    assert!(!stream_only.wants_custom());
     assert!(stream_only.wants_stream());
 
-    let prefixed = ObserveFilter::all().with_channel_prefix("feishu:");
+    let prefixed = SignalFilter::all().with_channel_prefix("feishu:");
     assert!(prefixed.wants_facts());
+    assert!(!prefixed.wants_custom());
     assert!(!prefixed.wants_stream());
 
     let mut manifest = sample_mcp_manifest();
@@ -666,16 +779,16 @@ fn multi_arch_runtime_targets_resolve_and_validate() -> TestResult {
 }
 
 #[test]
-fn oracle_control_contracts_redact_secrets_and_observe_runtime_frames_round_trip() -> TestResult {
+fn oracle_control_contracts_redact_secrets_and_signal_runtime_frames_round_trip() -> TestResult {
     use std::collections::BTreeMap;
 
     use proto::identity::FieldPatch;
-    use proto::observe::{ObserveEvent, RuntimeChangeKind};
     use proto::oracle::{
         DraftProviderProbe, ProviderPutRequest, WireProtocol, is_valid_oracle_identifier,
     };
     use proto::permissions::{is_valid_extension_id, is_valid_secret_namespace};
-    use proto::wire::{ObserveClientFrame, ObserveServerFrame};
+    use proto::signal::{RuntimeChangeKind, Signal};
+    use proto::wire::{SignalClientFrame, SignalServerFrame};
 
     // Host secret namespace `"oracle"` is allowed in FsSecretStore but reserved against extension IDs.
     assert!(is_valid_secret_namespace("oracle"));
@@ -716,31 +829,27 @@ fn oracle_control_contracts_redact_secrets_and_observe_runtime_frames_round_trip
     assert!(!dbg_draft.contains("tok_secret"));
 
     // RuntimeChanged matches Runtime topic / wildcard, but not bot-scoped or channel-scoped filters.
-    let ev = ObserveEvent::RuntimeChanged {
+    let ev = Signal::RuntimeChanged {
         kind: RuntimeChangeKind::Oracle,
     };
-    assert!(ObserveFilter::all().matches(&ev));
-    assert!(ObserveFilter::topics([ObserveTopic::Runtime]).matches(&ev));
-    assert!(!ObserveFilter::topics([ObserveTopic::Bots]).matches(&ev));
+    assert!(SignalFilter::all().matches(&ev));
+    assert!(SignalFilter::topics([SignalTopic::Runtime]).matches(&ev));
+    assert!(!SignalFilter::topics([SignalTopic::Bots]).matches(&ev));
     assert!(
-        !ObserveFilter::all()
+        !SignalFilter::all()
             .with_bot_ids([proto::BotId::new("bot_1")?])
             .matches(&ev)
     );
-    assert!(
-        !ObserveFilter::all()
-            .with_channel_prefix("cli:")
-            .matches(&ev)
-    );
+    assert!(!SignalFilter::all().with_channel_prefix("cli:").matches(&ev));
 
-    let sub = ObserveClientFrame::Subscribe {
-        filter: ObserveFilter::topics([ObserveTopic::Runtime, ObserveTopic::Bots]),
+    let sub = SignalClientFrame::Subscribe {
+        filter: SignalFilter::topics([SignalTopic::Runtime, SignalTopic::Bots]),
     };
-    let sub_back: ObserveClientFrame = serde_json::from_str(&serde_json::to_string(&sub)?)?;
+    let sub_back: SignalClientFrame = serde_json::from_str(&serde_json::to_string(&sub)?)?;
     assert_eq!(sub, sub_back);
 
-    let srv = ObserveServerFrame::Event { event: ev };
-    let srv_back: ObserveServerFrame = serde_json::from_str(&serde_json::to_string(&srv)?)?;
+    let srv = SignalServerFrame::Signal { signal: ev };
+    let srv_back: SignalServerFrame = serde_json::from_str(&serde_json::to_string(&srv)?)?;
     assert_eq!(srv, srv_back);
     Ok(())
 }

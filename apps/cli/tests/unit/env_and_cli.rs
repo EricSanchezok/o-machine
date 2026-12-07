@@ -265,10 +265,11 @@ cli_command = "bin/om-feishu"
 pass_env = ["HTTPS_PROXY"]
 
 [permissions]
-upcalls = ["capability", "hook", "observe", "control"]
+upcalls = ["capability", "hook", "signal", "control"]
 hook_points = ["before_input"]
 control_provide = ["channel-feishu"]
 control_call = ["memory.search", "*"]
+signal_emit = ["channel-feishu"]
 syscalls = ["storage", "timeline_submit", "timeline_read", "bot_control", "identity_sign", "secrets"]
 "#,
     )?;
@@ -279,10 +280,11 @@ syscalls = ["storage", "timeline_submit", "timeline_read", "bot_control", "ident
         host::theme::ColorMode::Plain,
     );
     assert!(card.contains("channel-feishu"));
-    assert!(card.contains("capability,hook,observe,control"));
+    assert!(card.contains("capability,hook,signal,control"));
     assert!(card.contains("before_input"));
     assert!(card.contains("Control Provide"));
     assert!(card.contains("Control Call"));
+    assert!(card.contains("Signal Emit"));
     assert!(card.contains("memory.search"));
     assert!(card.contains("* (ALL non-core extension RPCs)"));
     assert!(card.contains("timeline_submit"));

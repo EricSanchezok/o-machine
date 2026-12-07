@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use proto::Actor;
 use proto::capability::CapabilityCall;
 use proto::event::{Event, EventKind, Part};
-use proto::observe::ObserveEvent;
+use proto::signal::Signal;
 use proto::wire::StreamFrame;
 
 use crate::bot::BotPool;
@@ -26,12 +26,12 @@ use crate::foreground::context::{
 };
 use crate::gateway::{Gateway, pending_channel_key};
 use crate::hook::HookRegistry;
-use crate::observe::ObserveBus;
 use crate::oracle::{Context, InferCaller, InferDelta, ModelSpec, Oracle};
 use crate::runtime::{
     Envelope, LiveConfig, LiveConfigSnapshot, PriorityInbox, TurnDeps, TurnHost, TurnOutcome,
     run_turn,
 };
+use crate::signal::SignalBus;
 use crate::skill::SkillRegistry;
 use crate::store::{BlobStore, EventStore, NewEvent, StateStore, pin_event_blobs};
 use crate::telemetry::{RuntimeMetrics, Telemetry, TelemetryEntry, Usage};
@@ -55,7 +55,7 @@ impl Drop for ForegroundBusyGuard<'_> {
 pub(crate) struct ForegroundDriverInit {
     pub(crate) live_config: Arc<LiveConfig>,
     pub(crate) hooks: Arc<HookRegistry>,
-    pub(crate) observe: Arc<ObserveBus>,
+    pub(crate) signals: Arc<SignalBus>,
     pub(crate) inbox: Arc<PriorityInbox>,
     pub(crate) compactor: Arc<ForegroundCompactor>,
     pub(crate) gateway: Arc<Gateway>,
@@ -77,7 +77,7 @@ pub(crate) struct ForegroundDriverInit {
 pub(crate) struct ForegroundDriver {
     live_config: Arc<LiveConfig>,
     hooks: Arc<HookRegistry>,
-    observe: Arc<ObserveBus>,
+    signals: Arc<SignalBus>,
     inbox: Arc<PriorityInbox>,
     compactor: Arc<ForegroundCompactor>,
     gateway: Arc<Gateway>,
@@ -101,7 +101,7 @@ impl ForegroundDriver {
         Self {
             live_config: init.live_config,
             hooks: init.hooks,
-            observe: init.observe,
+            signals: init.signals,
             inbox: init.inbox,
             compactor: init.compactor,
             gateway: init.gateway,
@@ -148,7 +148,7 @@ impl ForegroundDriver {
                         event_id: Some(final_event.id),
                     },
                 );
-                self.observe.publish(ObserveEvent::TurnFinished {
+                self.signals.publish(Signal::TurnFinished {
                     actor: Actor::Foreground,
                     turn_id,
                     aborted: false,
@@ -166,7 +166,7 @@ impl ForegroundDriver {
                         event_id: final_event_id,
                     },
                 );
-                self.observe.publish(ObserveEvent::TurnFinished {
+                self.signals.publish(Signal::TurnFinished {
                     actor: Actor::Foreground,
                     turn_id,
                     aborted: true,
@@ -177,7 +177,7 @@ impl ForegroundDriver {
             Err(KernelError::Cancelled) => {
                 self.gateway
                     .broadcast_stream(turn_id, &StreamFrame::End { event_id: None });
-                self.observe.publish(ObserveEvent::TurnFinished {
+                self.signals.publish(Signal::TurnFinished {
                     actor: Actor::Foreground,
                     turn_id,
                     aborted: true,
@@ -308,8 +308,8 @@ impl ForegroundTurnHost<'_> {
                 let _ = self.driver.state.delete(&pending_channel_key(ch_id)).await;
             }
             self.driver
-                .observe
-                .publish_fact_with(|| ObserveEvent::EventAppended { event: ev.clone() });
+                .signals
+                .publish_fact_with(|| Signal::EventAppended { event: ev.clone() });
             committed.push(ev);
         }
         Ok(committed)
@@ -376,8 +376,8 @@ impl TurnHost for ForegroundTurnHost<'_> {
             .await?
             .into_event();
         self.driver
-            .observe
-            .publish_fact_with(|| ObserveEvent::EventAppended { event: ev.clone() });
+            .signals
+            .publish_fact_with(|| Signal::EventAppended { event: ev.clone() });
         Ok(ev)
     }
 

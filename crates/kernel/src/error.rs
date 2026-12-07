@@ -211,6 +211,20 @@ pub enum KernelError {
         chain: String,
     },
 
+    /// Asynchronous custom signal reaction chain exceeded configured `signal_max_hops`.
+    #[error("custom signal chain exceeded signal_max_hops ({max_hops})")]
+    SignalHopLimitExceeded {
+        /// Configured causal relay hop ceiling for custom signals.
+        max_hops: u8,
+    },
+
+    /// Extension exceeded configured sliding 60-second custom `signal.emit` rate limit.
+    #[error("extension exceeded signal_max_emits_per_minute ({max_per_minute}); retry shortly")]
+    SignalRateLimited {
+        /// Configured sliding-window custom emit limit per minute.
+        max_per_minute: u32,
+    },
+
     /// Referenced specialist `Bot` does not exist in `BotStore`.
     #[error("bot not found: {0}")]
     BotNotFound(BotId),
@@ -294,6 +308,8 @@ impl KernelError {
             Self::ControlTimeout { .. } => "control_timeout",
             Self::ControlHopLimitExceeded { .. } => "control_hop_limit_exceeded",
             Self::ControlCycleDetected { .. } => "control_cycle_detected",
+            Self::SignalHopLimitExceeded { .. } => "signal_hop_limit_exceeded",
+            Self::SignalRateLimited { .. } => "signal_rate_limited",
             Self::BotNotFound(_) => "bot_not_found",
             Self::BotClosed(_) => "bot_closed",
             Self::BotHopLimitExceeded { .. } => "bot_hop_limit_exceeded",
@@ -313,6 +329,7 @@ impl KernelError {
             Self::ExtensionDisconnected { .. }
             | Self::CapabilityTimeout { .. }
             | Self::ControlTimeout { .. }
+            | Self::SignalRateLimited { .. }
             | Self::InboxSaturated { .. } => true,
             Self::InvalidId(_)
             | Self::InvalidArgument(_)
@@ -326,6 +343,7 @@ impl KernelError {
             | Self::ControlFailed { .. }
             | Self::ControlHopLimitExceeded { .. }
             | Self::ControlCycleDetected { .. }
+            | Self::SignalHopLimitExceeded { .. }
             | Self::BotNotFound(_)
             | Self::BotClosed(_)
             | Self::BotHopLimitExceeded { .. }

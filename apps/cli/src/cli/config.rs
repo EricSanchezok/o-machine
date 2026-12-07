@@ -57,6 +57,12 @@ pub struct ConfigPatchArgs {
     /// Override cross-extension Control Plane RPC max hop limit (`1..=32`, default `4`).
     #[arg(long)]
     pub control_max_hops: Option<u8>,
+    /// Override custom signal causal relay max hop limit (`1..=32`, default `4`).
+    #[arg(long)]
+    pub signal_max_hops: Option<u8>,
+    /// Override per-extension custom signal emit rate limit per 60s window (`0` disables, default `600`).
+    #[arg(long)]
+    pub signal_max_emits_per_minute: Option<u32>,
 }
 
 /// Executes a `config` subcommand.
@@ -144,7 +150,9 @@ fn build_config_patch(args: &ConfigPatchArgs) -> Result<RuntimeConfigPatch> {
         || args.capability_idle_timeout_ms.is_some()
         || args.foreground_compaction_watermark_pct.is_some()
         || args.bot_compaction_watermark_pct.is_some()
-        || args.control_max_hops.is_some();
+        || args.control_max_hops.is_some()
+        || args.signal_max_hops.is_some()
+        || args.signal_max_emits_per_minute.is_some();
     if !any_set {
         return Err(CliError::InvalidArgument(
             "config patch requires at least one flag (e.g. --default-model, --bot-model, or --utility-model)"
@@ -160,6 +168,8 @@ fn build_config_patch(args: &ConfigPatchArgs) -> Result<RuntimeConfigPatch> {
         foreground_compaction_watermark_pct: args.foreground_compaction_watermark_pct,
         bot_compaction_watermark_pct: args.bot_compaction_watermark_pct,
         control_max_hops: args.control_max_hops,
+        signal_max_hops: args.signal_max_hops,
+        signal_max_emits_per_minute: args.signal_max_emits_per_minute,
         ..RuntimeConfigPatch::default()
     })
 }

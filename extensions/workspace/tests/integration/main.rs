@@ -41,7 +41,7 @@ use om_ext_workspace::{
 };
 use proto::capability::{CapabilityCall, encode_remote_capability_name};
 use proto::event::{AssistantTurn, BlobData, EventKind, Part, Priority, Source};
-use proto::observe::{ObserveFilter, ObserveTopic};
+use proto::signal::{SignalFilter, SignalTopic};
 use proto::skill::{SkillPutFile, SkillPutRequest};
 use proto::wire::{EXTENSION_PROTOCOL_VERSION, ExtensionRegistration};
 use proto::{
@@ -648,7 +648,8 @@ impl SidecarE2eHarness {
             capability_groups: manager.capability_groups(),
             skills: Vec::new(),
             hooks: Vec::new(),
-            observe: Some(ObserveFilter::topics([ObserveTopic::Bots])),
+            signal_filter: Some(SignalFilter::topics([SignalTopic::Bots])),
+            signal_specs: Vec::new(),
             control_services: vec![proto::ControlServiceSpec::new(WORKSPACE_CONTROL_NAMESPACE)],
         };
         let ext_client = ExtensionClient::connect(sidecar_client, registration);
@@ -1024,10 +1025,11 @@ impl SkillWorkspaceNode {
             capability_groups: manager.capability_groups(),
             skills: Vec::new(),
             hooks: Vec::new(),
-            observe: Some(ObserveFilter::topics([
-                ObserveTopic::Skills,
-                ObserveTopic::Bots,
+            signal_filter: Some(SignalFilter::topics([
+                SignalTopic::Skills,
+                SignalTopic::Bots,
             ])),
+            signal_specs: Vec::new(),
             control_services: if spec.control_namespace {
                 vec![proto::ControlServiceSpec::new(WORKSPACE_CONTROL_NAMESPACE)]
             } else {
@@ -1248,7 +1250,7 @@ fn register_skill_e2e_tokens(kernel: &Kernel) -> Result<(SourceId, SourceId), Bo
     let local_ext_id = ExtensionId::new("workspace")?;
     let mut local_perms = ExtensionPermissions::minimal(local_ext_id.clone());
     local_perms.upcalls.insert(UpcallKind::Capability);
-    local_perms.upcalls.insert(UpcallKind::Observe);
+    local_perms.upcalls.insert(UpcallKind::Signal);
     local_perms.upcalls.insert(UpcallKind::Control);
     local_perms.syscalls.insert(SyscallScope::Storage);
     local_perms.syscalls.insert(SyscallScope::Skills);
@@ -1420,7 +1422,7 @@ async fn verify_workspace_skill_roundtrip(
         .await?;
     assert_eq!(local_v1["output"].as_str().map(str::trim), Some("V1"));
 
-    // Remote `EXTENSION_ONLY` node receives `ObserveEvent::SkillsChanged` and syncs live.
+    // Remote `EXTENSION_ONLY` node receives `Signal::SkillsChanged` and syncs live.
     let v1_root = kernel.skills().root_sha256();
     remote_node.wait_for_root(&v1_root).await?;
     let remote_v1 = bot

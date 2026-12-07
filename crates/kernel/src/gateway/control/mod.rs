@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Modular Control Plane RPC router (`status`, `config.*`, `slot.*`, `state.*`, `secret.*`,
-//! `timeline.*`, `inference.*`, `bot.*`, `skill.*`, `event.*`, `blob.*`, `metrics.*`, `usage.*`,
+//! `timeline.*`, `inference.*`, `bot.*`, `skill.*`, `signal.*`, `event.*`, `blob.*`, `metrics.*`, `usage.*`,
 //! `trace.*`, `capability.*`, `hook.*`, `model.*`, `token.*`, `identity.*`, `pair.*`) plus
 //! reserved-safe [`ControlNamespace`] extension dispatch.
 
@@ -14,6 +14,7 @@ mod inference;
 mod inference_limiter;
 mod runtime;
 mod secret;
+mod signal;
 mod skill;
 mod slot;
 mod state;
@@ -30,6 +31,7 @@ use crate::gateway::auth::AuthenticatedToken;
 
 pub(super) use self::authorize::is_public_readonly_control_op;
 pub(super) use self::inference_limiter::ExtensionInferenceLimiter;
+pub(super) use self::signal::{SignalCausalTracker, SignalEmitLimiter};
 
 /// Execution context passed to [`ControlNamespace::handle`], mirroring
 /// [`crate::capability::InvokeContext`] and [`crate::hook::HookContext`].
@@ -128,6 +130,8 @@ pub(super) async fn dispatch_control_op(
         "skill.list" | "skill.get" | "skill.put" | "skill.delete" => {
             skill::dispatch(gw, op, payload).await
         }
+
+        "signal.list" | "signal.emit" => signal::dispatch(gw, policy, op, payload),
 
         "token.list"
         | "token.create"

@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! `HookRegistry` validation/ordering and `ObserveBus` unit tests.
+//! `HookRegistry` validation/ordering and `SignalBus` unit tests.
 
 use std::sync::Arc;
 
@@ -10,10 +10,10 @@ use async_trait::async_trait;
 use kernel::hook::{
     BeforeInferOutput, Hook, HookContext, HookFailurePolicy, HookMeta, HookPoint, HookRegistry,
 };
-use kernel::observe::{ObserveBus, ObserveRecv};
+use kernel::signal::{SignalBus, SignalRecv};
 use proto::Actor;
 use proto::hook::{HookInput, HookOutput};
-use proto::observe::{ObserveEvent, ObserveFilter, ObserveTopic};
+use proto::signal::{CustomSignal, Signal, SignalChannel, SignalFilter, SignalTopic};
 
 struct NoopHook;
 
@@ -135,12 +135,12 @@ fn hook_registry_forbids_local_ext_prefix() {
 }
 
 #[test]
-fn observe_bus_filters_topics_reports_lag_and_never_blocks() {
-    let bus = ObserveBus::new(16, 16);
-    let mut sub = bus.subscribe(ObserveFilter::topics([ObserveTopic::Turns]));
+fn signal_bus_filters_topics_reports_lag_and_never_blocks() {
+    let bus = SignalBus::new(16, 16, 16);
+    let mut sub = bus.subscribe(SignalFilter::topics([SignalTopic::Turns]));
 
     // Non-matching topic is skipped transparently.
-    bus.publish(ObserveEvent::UsageRecorded {
+    bus.publish(Signal::UsageRecorded {
         actor: "foreground".to_owned(),
         model: "m".to_owned(),
         vendor: "v".to_owned(),
@@ -155,7 +155,7 @@ fn observe_bus_filters_topics_reports_lag_and_never_blocks() {
     assert!(sub.try_recv().is_none());
 
     // Matching topic arrives cleanly.
-    bus.publish(ObserveEvent::TurnFinished {
+    bus.publish(Signal::TurnFinished {
         actor: Actor::Foreground,
         turn_id: 7,
         aborted: false,
@@ -163,15 +163,12 @@ fn observe_bus_filters_topics_reports_lag_and_never_blocks() {
     });
     assert!(matches!(
         sub.try_recv(),
-        Some(ObserveRecv::Event(ObserveEvent::TurnFinished {
-            turn_id: 7,
-            ..
-        }))
+        Some(SignalRecv::Signal(Signal::TurnFinished { turn_id: 7, .. }))
     ));
 
     // Overflowing the bounded ring never blocks publisher and surfaces Lagged to slow subscriber.
     for i in 0..32_u64 {
-        bus.publish(ObserveEvent::TurnFinished {
+        bus.publish(Signal::TurnFinished {
             actor: Actor::Foreground,
             turn_id: i,
             aborted: false,
@@ -180,33 +177,45 @@ fn observe_bus_filters_topics_reports_lag_and_never_blocks() {
     }
     assert!(matches!(
         sub.try_recv(),
-        Some(ObserveRecv::Lagged {
-            channel: proto::observe::ObserveChannel::Fact,
+        Some(SignalRecv::Lagged {
+            channel: SignalChannel::Fact,
             ..
         })
     ));
 }
 
 #[test]
-fn observe_bus_dual_channel_isolates_facts_from_stream_bursts() {
-    use proto::observe::ObserveChannel;
+fn signal_bus_three_channels_isolate_facts_custom_and_stream_bursts() {
     use proto::wire::StreamFrame;
 
-    let bus = ObserveBus::new(32, 16);
-    let mut fact_sub = bus.subscribe(ObserveFilter::topics([ObserveTopic::Turns]));
-    let mut stream_sub = bus.subscribe(ObserveFilter::topics([ObserveTopic::Stream]));
+    let bus = SignalBus::new(32, 16, 16);
+    let mut fact_sub = bus.subscribe(SignalFilter::topics([SignalTopic::Turns]));
+    let mut custom_sub = bus.subscribe(SignalFilter::custom(["memory.*"]));
+    let mut stream_sub = bus.subscribe(SignalFilter::topics([SignalTopic::Stream]));
 
-    // Publish 3 facts, then flood stream channel with 2_000 deltas without draining fact_sub.
     for turn_id in 1..=3_u64 {
-        bus.publish_fact_with(|| ObserveEvent::TurnFinished {
+        bus.publish_fact_with(|| Signal::TurnFinished {
             actor: Actor::Foreground,
             turn_id,
             aborted: false,
             final_event_id: Some(turn_id),
         });
     }
+    // Flood Custom ring (200 signals) and Stream ring (2_000 frames) without draining fact_sub.
+    for i in 0..200_u64 {
+        let _ = bus.publish_custom(Signal::Custom(Box::new(CustomSignal {
+            id: format!("sig_{i}"),
+            name: "memory.entry.created".to_owned(),
+            source: Actor::Foreground,
+            ts_ms: 1_000,
+            payload: serde_json::json!({ "i": i }),
+            hop: 0,
+            parent_signal_id: None,
+            correlation_id: Some(format!("sig_{i}")),
+        })));
+    }
     for i in 0..2_000_u64 {
-        bus.publish_stream_with(|| ObserveEvent::Stream {
+        bus.publish_stream_with(|| Signal::Stream {
             actor: Actor::Foreground,
             turn_id: 1,
             frame: StreamFrame::Text {
@@ -215,11 +224,11 @@ fn observe_bus_dual_channel_isolates_facts_from_stream_bursts() {
         });
     }
 
-    // Fact-only subscriber receives 100% of facts with ZERO lag.
+    // Fact-only subscriber receives 100% of facts with ZERO lag despite Custom + Stream floods.
     for expected in 1..=3_u64 {
         assert!(matches!(
             fact_sub.try_recv(),
-            Some(ObserveRecv::Event(ObserveEvent::TurnFinished {
+            Some(SignalRecv::Signal(Signal::TurnFinished {
                 turn_id,
                 ..
             })) if turn_id == expected
@@ -227,11 +236,18 @@ fn observe_bus_dual_channel_isolates_facts_from_stream_bursts() {
     }
     assert!(fact_sub.try_recv().is_none());
 
-    // Stream subscriber sees Stream-channel lag explicitly.
+    // Custom subscriber reports lag strictly on SignalChannel::Custom; Stream strictly on Stream.
+    assert!(matches!(
+        custom_sub.try_recv(),
+        Some(SignalRecv::Lagged {
+            channel: SignalChannel::Custom,
+            skipped,
+        }) if skipped > 0
+    ));
     assert!(matches!(
         stream_sub.try_recv(),
-        Some(ObserveRecv::Lagged {
-            channel: ObserveChannel::Stream,
+        Some(SignalRecv::Lagged {
+            channel: SignalChannel::Stream,
             skipped,
         }) if skipped > 0
     ));
@@ -241,7 +257,7 @@ fn observe_bus_dual_channel_isolates_facts_from_stream_bursts() {
     let mut evaluated = false;
     bus.publish_stream_with(|| {
         evaluated = true;
-        ObserveEvent::Stream {
+        Signal::Stream {
             actor: Actor::Foreground,
             turn_id: 99,
             frame: StreamFrame::End { event_id: None },

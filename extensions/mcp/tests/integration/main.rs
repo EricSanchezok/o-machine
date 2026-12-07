@@ -325,6 +325,7 @@ impl ExtensionHarness {
             hook_points: BTreeSet::new(),
             control_provide: BTreeSet::from([MCP_CONTROL_NAMESPACE.to_owned()]),
             control_call: BTreeSet::new(),
+            signal_emit: BTreeSet::new(),
             inference_models: BTreeSet::new(),
         };
         let ext_token = "tok_ext_mcp_e2e";
@@ -347,7 +348,8 @@ impl ExtensionHarness {
             capability_groups: Vec::new(),
             skills: Vec::new(),
             hooks: Vec::new(),
-            observe: None,
+            signal_filter: None,
+            signal_specs: Vec::new(),
             control_services: vec![proto::ControlServiceSpec::new(MCP_CONTROL_NAMESPACE)],
         };
         let ext_client = ExtensionClient::connect(ext_om.clone(), registration);

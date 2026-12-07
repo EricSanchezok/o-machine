@@ -6,7 +6,7 @@
 //!
 //! Synchronizes the OMS skill catalog into a dedicated read-only skills directory strictly
 //! outside user workdirs:
-//! - Triggered by `on_registered`, `ObserveEvent::SkillsChanged`, `ObserveLagged(Fact)`, and
+//! - Triggered by `on_registered`, `Signal::SkillsChanged`, `SignalLagged(Fact)`, and
 //!   direct `sync_now()` calls after local `install_skill` / `delete_skill` mutations.
 //! - Uses `skill.list(if_none_match = root_sha256)` for `O(1)` unchanged short-circuits,
 //!   skips unchanged `tree_sha256` skill directories, reuses unchanged file blobs locally when

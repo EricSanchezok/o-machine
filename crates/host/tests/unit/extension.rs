@@ -71,9 +71,10 @@ protocol = "om-ext/0-alpha"
 command = "bin/oms-ext-demo"
 
 [permissions]
-upcalls = ["capability", "hook", "observe", "control"]
+upcalls = ["capability", "hook", "signal", "control"]
 hook_points = ["before_capability"]
 control_provide = ["demo"]
+signal_emit = ["demo"]
 syscalls = ["storage", "timeline_submit", "timeline_read", "prompt", "inference", "secrets"]
 "#;
 

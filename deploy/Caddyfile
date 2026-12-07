@@ -15,7 +15,7 @@
 		-Server
 	}
 
-	# Reverse proxy HTTP/1.1, HTTP/2, and WebSockets (/v1/data, /v1/observe, /v1/extension)
+	# Reverse proxy HTTP/1.1, HTTP/2, and WebSockets (/v1/data, /v1/signal, /v1/extension)
 	# with unbuffered streaming for large blob uploads/downloads (`POST/GET /v1/blobs`).
 	reverse_proxy oms:8080 {
 		flush_interval -1

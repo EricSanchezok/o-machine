@@ -7,7 +7,7 @@
 //! isolation, failover route management, `models.dev` catalog browsing & conditional refresh, and
 //! cancellable connectivity probing for both saved and unsaved draft provider configurations.
 //!
-//! Strictly preserves runtime `Arc` acyclicity: holds only [`Weak<ObserveBus>`], never a strong
+//! Strictly preserves runtime `Arc` acyclicity: holds only [`Weak<SignalBus>`], never a strong
 //! `Arc<Gateway>` or `Arc<Kernel>`.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,7 +24,7 @@ use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use gateway::protocol::normalize_endpoint_url;
 use kernel::gateway::{ControlContext, ControlNamespace};
-use kernel::observe::ObserveBus;
+use kernel::signal::SignalBus;
 use kernel::store::{SecretStore, StateStore};
 use kernel::{KernelError, Result as KernelResult, StoreErrorKind};
 use oracle::{
@@ -33,7 +33,6 @@ use oracle::{
 };
 use proto::Value;
 use proto::identity::FieldPatch;
-use proto::observe::{ObserveEvent, RuntimeChangeKind};
 use proto::oracle::{
     CatalogModelSummary, CatalogProviderSummary, CatalogRefreshResult, DraftProviderProbe,
     ModelOverride, ModelPricing, ORACLE_CONTROL_NAMESPACE, OracleProbeRequest, ProbeReport,
@@ -41,6 +40,7 @@ use proto::oracle::{
     ProviderResetResult, ProviderSummary, RouteDeleteResult, RoutePutRequest, RoutePutResult,
     RouteResetResult, RouteSummary, RouteTarget, WireProtocol, is_valid_oracle_identifier,
 };
+use proto::signal::{RuntimeChangeKind, Signal};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::Mutex;
@@ -154,7 +154,7 @@ pub struct OracleHost {
     baseline: OracleBaseline,
     state: Arc<dyn StateStore>,
     secrets: Arc<dyn SecretStore>,
-    observe: RwLock<Option<Weak<ObserveBus>>>,
+    signals: RwLock<Option<Weak<SignalBus>>>,
     op_lock: Mutex<()>,
     catalog_url: String,
     cache: RwLock<OracleHostCache>,
@@ -198,17 +198,17 @@ impl OracleHost {
             baseline,
             state,
             secrets,
-            observe: RwLock::new(None),
+            signals: RwLock::new(None),
             op_lock: Mutex::new(()),
             catalog_url: catalog_url.into(),
             cache: RwLock::new(OracleHostCache::default()),
         }
     }
 
-    /// Attaches a weak [`ObserveBus`] handle so mutations emit `RuntimeChanged(Oracle)` without
+    /// Attaches a weak [`SignalBus`] handle so mutations emit `RuntimeChanged(Oracle)` without
     /// introducing any `Arc` cycle with `Kernel` or `Gateway`.
-    pub fn attach_observe(&self, observe: Weak<ObserveBus>) {
-        *self.observe.write().unwrap_or_else(PoisonError::into_inner) = Some(observe);
+    pub fn attach_signals(&self, signals: Weak<SignalBus>) {
+        *self.signals.write().unwrap_or_else(PoisonError::into_inner) = Some(signals);
     }
 
     /// Recovers persisted catalog cache, provider/route overlays, and encrypted vault credentials
@@ -260,12 +260,12 @@ impl OracleHost {
 
     fn notify_oracle_changed(&self) {
         let weak = self
-            .observe
+            .signals
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         if let Some(bus) = weak.and_then(|w| w.upgrade()) {
-            bus.publish_fact_with(|| ObserveEvent::RuntimeChanged {
+            bus.publish_fact_with(|| Signal::RuntimeChanged {
                 kind: RuntimeChangeKind::Oracle,
             });
         }

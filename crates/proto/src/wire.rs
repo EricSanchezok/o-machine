@@ -11,7 +11,7 @@ use crate::capability::CapabilityGroup;
 use crate::control::ControlServiceSpec;
 use crate::event::{Event, Part, Priority, Source};
 use crate::hook::{HookInput, HookMeta, HookOutput};
-use crate::observe::{ObserveChannel, ObserveEvent, ObserveFilter};
+use crate::signal::{Signal, SignalChannel, SignalFilter, SignalSpec};
 use crate::skill::RemoteSkillSpec;
 use crate::{Map, Value};
 
@@ -134,9 +134,12 @@ pub struct ExtensionRegistration {
     /// Upcall #3: synchronous boundary hooks mounted by this extension.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hooks: Vec<HookMeta>,
-    /// Upcall #4: optional asynchronous read-only `Observe` event subscription filter.
+    /// Upcall #4: optional asynchronous [`SignalFilter`] subscription on the unified Signal Bus.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub observe: Option<ObserveFilter>,
+    pub signal_filter: Option<SignalFilter>,
+    /// Optional declarative custom signal specs emitted by this extension (`signal.list`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signal_specs: Vec<SignalSpec>,
     /// Upcall #5: non-reserved Control Plane `<namespace>.*` services (with optional action schemas)
     /// provided by this extension.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -153,7 +156,8 @@ impl ExtensionRegistration {
             capability_groups: Vec::new(),
             skills: Vec::new(),
             hooks: Vec::new(),
-            observe: None,
+            signal_filter: None,
+            signal_specs: Vec::new(),
             control_services: Vec::new(),
         }
     }
@@ -179,10 +183,17 @@ impl ExtensionRegistration {
         self
     }
 
-    /// Declares an initial asynchronous [`ObserveFilter`] subscription.
+    /// Declares an initial asynchronous [`SignalFilter`] subscription.
     #[must_use]
-    pub fn with_observe(mut self, filter: ObserveFilter) -> Self {
-        self.observe = Some(filter);
+    pub fn with_signal_filter(mut self, filter: SignalFilter) -> Self {
+        self.signal_filter = Some(filter);
+        self
+    }
+
+    /// Declares custom [`SignalSpec`] descriptors emitted by this extension (`signal.list`).
+    #[must_use]
+    pub fn with_signal_specs(mut self, specs: Vec<SignalSpec>) -> Self {
+        self.signal_specs = specs;
         self
     }
 
@@ -248,10 +259,10 @@ pub enum ExtensionClientFrame {
         error: Option<String>,
     },
 
-    /// Upcall #3: dynamically updates or clears (`None`) this session's `Observe` filter.
-    ObserveSubscribe {
+    /// Upcall #4: dynamically updates or clears (`None`) this session's [`SignalFilter`].
+    SignalSubscribe {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        filter: Option<ObserveFilter>,
+        filter: Option<SignalFilter>,
     },
 
     /// Upcall #4: structured JSON response for a previously dispatched `ExtensionServerFrame::ControlInvoke`.
@@ -296,11 +307,11 @@ pub enum ExtensionServerFrame {
     /// Upcall #2: cancels an in-flight hook `call_id` on turn abort, preemption, or timeout.
     HookCancel { call_id: String },
 
-    /// Upcall #3: delivers an asynchronous read-only event matching this session's `ObserveFilter`.
-    ObserveEvent { event: ObserveEvent },
-    /// Upcall #3: notifies the subscriber that `skipped` ring entries on `channel` were dropped due to slow consumption.
-    ObserveLagged {
-        channel: ObserveChannel,
+    /// Upcall #4: delivers an asynchronous [`Signal`] matching this session's [`SignalFilter`].
+    Signal { signal: Signal },
+    /// Upcall #4: notifies the subscriber that `skipped` ring entries on `channel` were dropped due to slow consumption.
+    SignalLagged {
+        channel: SignalChannel,
         skipped: u64,
     },
 
@@ -316,25 +327,25 @@ pub enum ExtensionServerFrame {
     ControlCancel { call_id: String },
 }
 
-/// Control Plane read-only observe client-to-server frame (`WS /v1/observe`).
+/// Control Plane non-exclusive signal stream client-to-server frame (`WS /v1/signal`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum ObserveClientFrame {
-    /// Starts or replaces the live [`ObserveFilter`] on this non-exclusive read-only stream.
-    Subscribe { filter: ObserveFilter },
+pub enum SignalClientFrame {
+    /// Starts or replaces the live [`SignalFilter`] on this non-exclusive stream.
+    Subscribe { filter: SignalFilter },
 }
 
-/// Control Plane read-only observe server-to-client frame (`WS /v1/observe`).
+/// Control Plane non-exclusive signal stream server-to-client frame (`WS /v1/signal`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum ObserveServerFrame {
+pub enum SignalServerFrame {
     /// Confirms that `filter` is now active on this stream.
-    Subscribed { filter: ObserveFilter },
-    /// Delivers a post-commit fact or ephemeral agent stream event matching the active filter.
-    Event { event: ObserveEvent },
+    Subscribed { filter: SignalFilter },
+    /// Delivers a kernel fact, custom signal, or ephemeral stream frame matching the active filter.
+    Signal { signal: Signal },
     /// Notifies the client that `skipped` ring entries on `channel` were overwritten due to slow reads.
     Lagged {
-        channel: ObserveChannel,
+        channel: SignalChannel,
         skipped: u64,
     },
     /// Structured protocol or authorization error emitted prior to closing the socket.

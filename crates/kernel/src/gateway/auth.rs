@@ -13,6 +13,7 @@ use proto::SourceId;
 use proto::permissions::{
     CreateTokenRequest, CreatedToken, MAX_TOKEN_ROTATE_GRACE_SECS, MAX_TOKEN_TTL_SECS,
     RotateTokenRequest, RotatedToken, is_valid_control_call_pattern, is_valid_control_namespace,
+    is_valid_signal_namespace,
 };
 pub use proto::permissions::{TokenPolicy, TokenSummary};
 use serde::{Deserialize, Serialize};
@@ -1163,6 +1164,13 @@ fn validate_token_policy(policy: &TokenPolicy) -> Result<()> {
             if !is_valid_control_call_pattern(pattern) {
                 return Err(KernelError::InvalidArgument(format!(
                     "invalid or reserved extension control_call pattern '{pattern}'"
+                )));
+            }
+        }
+        for ns in &perms.signal_emit {
+            if !is_valid_signal_namespace(ns) {
+                return Err(KernelError::InvalidArgument(format!(
+                    "invalid or reserved extension signal_emit namespace '{ns}'"
                 )));
             }
         }

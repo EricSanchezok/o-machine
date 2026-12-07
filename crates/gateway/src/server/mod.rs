@@ -12,8 +12,8 @@ mod control;
 mod data;
 mod extension;
 mod identity;
-mod observe;
 mod rate_limit;
+mod signal;
 mod ws;
 
 pub use rate_limit::{
@@ -48,7 +48,7 @@ use crate::error::{GatewayError, Result};
 use crate::protocol::{
     HEADER_BLOB_NAME, HEADER_BLOB_PINNED, HEADER_MACHINE_ID, HEADER_PROFILE_VERSION, IpNet,
     PATH_BLOBS, PATH_CONTROL, PATH_DATA, PATH_EXTENSION, PATH_HEALTHZ, PATH_IDENTITY, PATH_LIVEZ,
-    PATH_OBSERVE, PATH_PAIR_REDEEM, PATH_READYZ, resolve_client_ip_from_xff_bytes,
+    PATH_PAIR_REDEEM, PATH_READYZ, PATH_SIGNAL, resolve_client_ip_from_xff_bytes,
 };
 
 /// Default WebSocket Ping heartbeat interval (`20s`).
@@ -65,7 +65,7 @@ pub const DEFAULT_MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_MAX_CONTROL_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// Default maximum raw binary blob upload size (`50 MiB`).
 pub const DEFAULT_MAX_BLOB_UPLOAD_BYTES: usize = 50 * 1024 * 1024;
-/// Default maximum concurrent WebSocket sessions across Data, Observe, and Extension planes (`512`).
+/// Default maximum concurrent WebSocket sessions across Data, Signal, and Extension planes (`512`).
 pub const DEFAULT_MAX_WS_CONNECTIONS: usize = 512;
 
 /// Operational limits, timeouts, and CORS policy for [`GatewayServer`].
@@ -284,7 +284,7 @@ impl GatewayServer {
                 get(blobs::handle_download).head(blobs::handle_head),
             )
             .route(PATH_DATA, get(data::handle_ws_upgrade))
-            .route(PATH_OBSERVE, get(observe::handle_ws_upgrade))
+            .route(PATH_SIGNAL, get(signal::handle_ws_upgrade))
             .route(PATH_EXTENSION, get(extension::handle_ws_upgrade))
             .layer(middleware::from_fn_with_state(
                 self.state.clone(),

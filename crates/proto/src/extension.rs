@@ -13,7 +13,7 @@ use crate::hook::HookPoint;
 use crate::id::{BlobId, ExtensionId};
 use crate::permissions::{
     ExtensionPermissions, SyscallScope, UpcallKind, is_valid_control_call_pattern,
-    is_valid_control_namespace,
+    is_valid_control_namespace, is_valid_signal_namespace,
 };
 use crate::wire::EXTENSION_PROTOCOL_VERSION;
 
@@ -252,7 +252,7 @@ impl ExtensionRuntimeSection {
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExtensionPermissionsSection {
-    /// Granted Extension Plane Upcall slots (`capability`, `skill`, `hook`, `observe`, `control`).
+    /// Granted Extension Plane Upcall slots (`capability`, `skill`, `hook`, `signal`, `control`).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub upcalls: BTreeSet<UpcallKind>,
     /// Granted host Syscall scopes (`storage`, `timeline_submit`, `timeline_read`, `bot_control`,
@@ -270,6 +270,10 @@ pub struct ExtensionPermissionsSection {
     /// (`"*"`, `"<ns>.*"`, or `"<ns>.<action>"`). Kernel reserved namespaces are strictly forbidden.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub control_call: BTreeSet<String>,
+    /// Explicit non-reserved custom Signal Bus namespaces this extension may emit via `"signal.emit"`.
+    /// Every declared namespace must equal `extension.id` or begin with `<extension.id>-`.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub signal_emit: BTreeSet<String>,
     /// Optional model allowlist for `inference.generate` when `syscalls` contains `inference`
     /// (empty = any configured model allowed, defaulting to `utility_model` when omitted).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -309,6 +313,7 @@ impl ExtensionManifest {
             hook_points: self.permissions.hook_points.clone(),
             control_provide: self.permissions.control_provide.clone(),
             control_call: self.permissions.control_call.clone(),
+            signal_emit: self.permissions.signal_emit.clone(),
             inference_models: self.permissions.inference_models.clone(),
         }
     }
@@ -441,6 +446,18 @@ fn validate_permissions(
         if !is_valid_control_call_pattern(pattern) {
             return Err(format!(
                 "invalid or reserved control call pattern '{pattern}' in permissions.control_call (expected '*', '<ns>.*', or '<ns>.<action>' on non-reserved namespaces)"
+            ));
+        }
+    }
+    for ns in &perms.signal_emit {
+        if !is_valid_signal_namespace(ns) {
+            return Err(format!(
+                "invalid or reserved signal namespace '{ns}' in permissions.signal_emit"
+            ));
+        }
+        if ns != ext_id.as_str() && !ns.starts_with(&prefix) {
+            return Err(format!(
+                "signal namespace '{ns}' must equal extension.id '{ext_id}' or start with '{prefix}'"
             ));
         }
     }

@@ -23,12 +23,12 @@ use crate::foreground::{
 };
 use crate::gateway::{Gateway, GatewayInit};
 use crate::hook::HookRegistry;
-use crate::observe::ObserveBus;
 use crate::oracle::{GenerateRequest, InferCaller, InferOutcome, Oracle};
 use crate::runtime::{
     LiveConfig, LiveConfigSnapshot, PriorityInbox, RuntimeConfigPatch, RuntimeConfigView,
     StaticSlot,
 };
+use crate::signal::SignalBus;
 use crate::skill::SkillRegistry;
 use crate::store::{BlobStore, BotRecord, BotStore, EventStore, SecretStore, StateStore};
 use crate::telemetry::{RuntimeMetrics, Telemetry, TelemetryEntry, TelemetryPruneReport};
@@ -88,6 +88,10 @@ pub struct KernelConfig {
     pub bot: BotConfig,
     /// Maximum cross-extension Control Plane RPC relay hops (`4` default; clamped `1..=32`).
     pub control_max_hops: u8,
+    /// Maximum causal relay hops across custom `signal.emit` chains (`4` default; clamped `1..=32`).
+    pub signal_max_hops: u8,
+    /// Maximum custom `signal.emit` calls per sliding 60-second window per extension (`600` default; `0` disables).
+    pub signal_max_emits_per_minute: u32,
     /// Host-enforced guardrails for extension `inference.generate` Syscalls.
     pub extension_inference: ExtensionInferenceGuardrails,
 }
@@ -117,6 +121,8 @@ impl Default for KernelConfig {
             telemetry_retention_days: 90,
             bot: BotConfig::default(),
             control_max_hops: proto::runtime::DEFAULT_CONTROL_MAX_HOPS,
+            signal_max_hops: proto::runtime::DEFAULT_SIGNAL_MAX_HOPS,
+            signal_max_emits_per_minute: proto::runtime::DEFAULT_SIGNAL_MAX_EMITS_PER_MINUTE,
             extension_inference: ExtensionInferenceGuardrails::default(),
         }
     }
@@ -154,6 +160,8 @@ impl KernelConfig {
             bot_inbox_capacity: self.bot.inbox_capacity,
             bot_max_hops: self.bot.max_bot_hops,
             control_max_hops: self.control_max_hops.clamp(1, 32),
+            signal_max_hops: self.signal_max_hops.clamp(1, 32),
+            signal_max_emits_per_minute: self.signal_max_emits_per_minute,
             bot_default_budget: self.bot.default_budget,
             bot_compaction_watermark_pct: self.bot.compaction_watermark_pct,
             bot_min_recent_steps: self.bot.min_recent_steps,
@@ -182,7 +190,7 @@ pub struct KernelDeps {
 }
 
 /// Complete cloud-authoritative microkernel assembling `Gateway`, `PriorityInbox`, `BotPool`,
-/// `ForegroundDriver`, `CapabilityRegistry`, `HookRegistry`, `ObserveBus`, and `SkillRegistry`.
+/// `ForegroundDriver`, `CapabilityRegistry`, `HookRegistry`, `SignalBus`, and `SkillRegistry`.
 pub struct Kernel {
     clock: Arc<dyn Clock>,
     blobs: Arc<dyn BlobStore>,
@@ -190,7 +198,7 @@ pub struct Kernel {
     metrics: Arc<RuntimeMetrics>,
     capabilities: Arc<CapabilityRegistry>,
     hooks: Arc<HookRegistry>,
-    observe: Arc<ObserveBus>,
+    signals: Arc<SignalBus>,
     skills: Arc<SkillRegistry>,
     foreground_inbox: Arc<PriorityInbox>,
     bots: Arc<BotPool>,
@@ -284,7 +292,7 @@ impl Kernel {
             metrics: core.metrics,
             capabilities: core.capabilities,
             hooks: core.hooks,
-            observe: core.observe,
+            signals: core.signals,
             skills: core.skills,
             foreground_inbox: core.foreground_inbox,
             bots,
@@ -324,10 +332,10 @@ impl Kernel {
         &self.hooks
     }
 
-    /// Returns the asynchronous post-commit [`ObserveBus`].
+    /// Returns the unified asynchronous [`SignalBus`].
     #[inline]
-    pub fn observe(&self) -> &Arc<ObserveBus> {
-        &self.observe
+    pub fn signals(&self) -> &Arc<SignalBus> {
+        &self.signals
     }
 
     /// Returns the cloud-authoritative [`SkillRegistry`].
@@ -653,7 +661,7 @@ struct CoreRegistries {
     metrics: Arc<RuntimeMetrics>,
     capabilities: Arc<CapabilityRegistry>,
     hooks: Arc<HookRegistry>,
-    observe: Arc<ObserveBus>,
+    signals: Arc<SignalBus>,
     skills: Arc<SkillRegistry>,
     foreground_inbox: Arc<PriorityInbox>,
     infer: InferCaller,
@@ -664,7 +672,7 @@ impl CoreRegistries {
         let metrics = Arc::new(RuntimeMetrics::new());
         let capabilities = Arc::new(CapabilityRegistry::with_metrics(Arc::clone(&metrics)));
         let hooks = Arc::new(HookRegistry::new());
-        let observe = Arc::new(ObserveBus::default());
+        let signals = Arc::new(SignalBus::default());
         let foreground_inbox = Arc::new(PriorityInbox::with_metrics(
             config.foreground_inbox_capacity,
             Arc::clone(&metrics),
@@ -672,7 +680,7 @@ impl CoreRegistries {
         let skills = Arc::new(SkillRegistry::new(
             Arc::clone(&deps.state),
             Arc::clone(&deps.blobs),
-            Arc::clone(&observe),
+            Arc::clone(&signals),
             Arc::clone(clock),
         ));
         let infer = InferCaller::new(
@@ -681,13 +689,13 @@ impl CoreRegistries {
             Arc::clone(&deps.blobs),
             Arc::clone(&deps.telemetry),
             Arc::clone(&metrics),
-            Arc::clone(&observe),
+            Arc::clone(&signals),
         );
         Self {
             metrics,
             capabilities,
             hooks,
-            observe,
+            signals,
             skills,
             foreground_inbox,
             infer,
@@ -717,7 +725,7 @@ fn assemble_bots_and_gateway(params: BotsGatewayAssembly<'_>) -> (Arc<BotPool>, 
         max_concurrent_bots: params.max_concurrent_bots,
         live_config: Arc::clone(params.live_config),
         hooks: Arc::clone(&params.core.hooks),
-        observe: Arc::clone(&params.core.observe),
+        signals: Arc::clone(&params.core.signals),
         clock: Arc::clone(params.clock),
         events: Arc::clone(params.events),
         bots: params.bots_store,
@@ -744,7 +752,7 @@ fn assemble_bots_and_gateway(params: BotsGatewayAssembly<'_>) -> (Arc<BotPool>, 
         metrics: Arc::clone(&params.core.metrics),
         capabilities: Arc::clone(&params.core.capabilities),
         hooks: Arc::clone(&params.core.hooks),
-        observe: Arc::clone(&params.core.observe),
+        signals: Arc::clone(&params.core.signals),
         skills: Arc::clone(&params.core.skills),
         bots: Arc::clone(&bots),
         foreground_inbox: Arc::clone(&params.core.foreground_inbox),
@@ -783,7 +791,7 @@ fn assemble_foreground_driver(params: ForegroundAssembly<'_>) -> ForegroundDrive
     ForegroundDriver::new(ForegroundDriverInit {
         live_config: Arc::clone(params.live_config),
         hooks: Arc::clone(&params.core.hooks),
-        observe: Arc::clone(&params.core.observe),
+        signals: Arc::clone(&params.core.signals),
         inbox: Arc::clone(&params.core.foreground_inbox),
         compactor,
         gateway: Arc::clone(params.gateway),

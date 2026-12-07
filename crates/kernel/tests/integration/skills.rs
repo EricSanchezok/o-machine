@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! End-to-end integration tests for cloud-authoritative `Skill` storage, owner-pinned
-//! incremental GC, `ObserveTopic::Skills`, `Zone 0B` / `Zone B0C` awareness, read-only Bot
+//! incremental GC, `SignalTopic::Skills`, `Zone 0B` / `Zone B0C` awareness, read-only Bot
 //! built-in (`read_skill`), `SyscallScope::Skills` write scoping, and `EXTENSION_ONLY` readonly auth.
 
 use std::collections::BTreeMap;
@@ -12,15 +12,15 @@ use std::sync::Arc;
 use kernel::bot::BotSender;
 use kernel::capability::{Capability, CapabilityGroupMeta};
 use kernel::gateway::TokenPolicy;
-use kernel::observe::{ObserveRecv, ObserveSubscription};
+use kernel::signal::{SignalRecv, SignalSubscription};
 use kernel::store::{BlobStore, BotPatch, BotPolicy, BotPolicyPatch, EventStore, StateStore};
 use kernel::{CancelToken, Clock, Kernel, KernelDeps};
 use proto::capability::{AgentExposure, CapabilitySpec, InterruptPolicy};
 use proto::event::{BlobData, EventKind, Part, Priority, Source};
-use proto::observe::{ObserveEvent, ObserveFilter, ObserveTopic};
 use proto::policy::{
     BotPolicyLayer, CapabilitySelector, MOUNT_POLICY_LAYER, PolicyRule, SkillSelector,
 };
+use proto::signal::{Signal, SignalFilter, SignalTopic};
 use proto::skill::{
     RemoteSkillSpec, SkillListResponse, SkillPutFile, SkillPutRequest, SkillRecord,
 };
@@ -68,11 +68,11 @@ async fn control_rpc(
 }
 
 async fn recv_skills_changed_root(
-    sub: &mut ObserveSubscription,
+    sub: &mut SignalSubscription,
 ) -> Result<String, Box<dyn std::error::Error>> {
     match sub.recv().await {
-        ObserveRecv::Event(ObserveEvent::SkillsChanged { root_sha256 }) => Ok(root_sha256),
-        other => Err(format!("expected SkillsChanged event, got {other:?}").into()),
+        SignalRecv::Signal(Signal::SkillsChanged { root_sha256 }) => Ok(root_sha256),
+        other => Err(format!("expected SkillsChanged signal, got {other:?}").into()),
     }
 }
 
@@ -129,8 +129,8 @@ async fn skill_storage_incremental_tree_shared_pins_gc_and_recovery() -> TestRes
         .set_memory_token(admin, TokenPolicy::full(SourceId::new("cli:admin")?))?;
     let mut obs = h
         .kernel
-        .observe()
-        .subscribe(ObserveFilter::topics([ObserveTopic::Skills]));
+        .signals()
+        .subscribe(SignalFilter::topics([SignalTopic::Skills]));
 
     let md_v1 = put_blob_str(&h, "text/markdown", "SKILL.md", "# PDF v1").await?;
     let shared_ref = put_blob_str(&h, "text/markdown", "guide.md", "# Shared Guide").await?;
@@ -760,8 +760,8 @@ async fn remote_extension_skills_enforce_upcall_gate_precedence_epoch_pins_and_p
     let gw = Arc::clone(h.kernel.gateway());
     let mut sub = h
         .kernel
-        .observe()
-        .subscribe(ObserveFilter::topics([ObserveTopic::Skills]));
+        .signals()
+        .subscribe(SignalFilter::topics([SignalTopic::Skills]));
 
     // 1. Seed one durable cloud skill (`cloud-first`) that remote extensions must NEVER shadow.
     let _cloud = h

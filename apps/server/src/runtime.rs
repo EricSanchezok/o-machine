@@ -173,7 +173,7 @@ impl ServerDaemon {
         let _ = kernel.recover().await?;
 
         if let Some(host) = oracle_host.as_ref() {
-            host.attach_observe(Arc::downgrade(kernel.observe()));
+            host.attach_signals(Arc::downgrade(kernel.signals()));
             let oracle_ctrl: Arc<dyn ControlNamespace> =
                 Arc::clone(host) as Arc<dyn ControlNamespace>;
             kernel.gateway().register_host_control_service(

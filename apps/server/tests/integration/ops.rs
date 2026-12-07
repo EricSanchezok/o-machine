@@ -344,7 +344,7 @@ async fn external_extension_token_file_enforces_perms_preserves_first_boot_qr_an
     );
 
     // 4. External sidecar token is strictly `extension_only`: privileged Control Plane RPCs,
-    //    Observe Plane, and Data Plane are rejected while Extension Plane authenticates cleanly.
+    //    Signal stream, and Data Plane are rejected while Extension Plane authenticates cleanly.
     let sidecar_client = OMachineClient::new(ClientConfig::new(
         daemon.local_http_url(),
         "om_sidecar_secret_token_value_123456",
@@ -359,11 +359,11 @@ async fn external_extension_token_file_enforces_perms_preserves_first_boot_qr_an
     assert!(
         matches!(
             sidecar_client
-                .connect_observe(proto::observe::ObserveFilter::default())
+                .connect_signals(proto::signal::SignalFilter::default())
                 .await,
             Err(gateway::GatewayError::Forbidden(_))
         ),
-        "external extension token must be forbidden from WS /v1/observe"
+        "external extension token must be forbidden from WS /v1/signal"
     );
     assert!(
         matches!(

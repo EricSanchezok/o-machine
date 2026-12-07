@@ -382,7 +382,16 @@ impl ExtensionActor {
         match self.spawn_child_process(raw_token.as_str(), source_id.as_str()) {
             Ok(spawned) => {
                 let pid = spawned.child.id();
-                self.set_state(ExtensionRuntimeState::Starting, pid, None);
+                let preserved_error = (self.consecutive_failures > 0)
+                    .then(|| {
+                        self.snapshot
+                            .read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .last_error
+                            .clone()
+                    })
+                    .flatten();
+                self.set_state(ExtensionRuntimeState::Starting, pid, preserved_error);
                 info!(
                     extension_id = %self.installed.id,
                     pid = ?pid,

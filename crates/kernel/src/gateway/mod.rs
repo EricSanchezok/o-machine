@@ -20,8 +20,8 @@ use proto::control::{
     ControlActionSpec, ControlNamespaceSummary, ControlServiceSpec, ControlServiceSummary,
 };
 use proto::event::BlobData;
-use proto::observe::{ObserveEvent, ObserveFilter, RuntimeChangeKind};
-use proto::permissions::is_valid_control_action;
+use proto::permissions::{is_valid_control_action, is_valid_signal_name};
+use proto::signal::{RuntimeChangeKind, Signal, SignalFilter, SignalSpec, SignalSummary};
 use proto::wire::{ControlRequest, ControlResponse};
 use proto::{BlobId, Bytes, ExtensionId, SourceId, SyscallScope};
 use serde_json::json;
@@ -33,18 +33,19 @@ use crate::clock::Clock;
 use crate::error::{KernelError, Result};
 use crate::gateway::auth::{TOKEN_STATE_PREFIX, TokenStore};
 use crate::gateway::control::{
-    ExtensionInferenceLimiter, dispatch_control_op, is_public_readonly_control_op,
+    ExtensionInferenceLimiter, SignalCausalTracker, SignalEmitLimiter, dispatch_control_op,
+    is_public_readonly_control_op,
 };
 use crate::gateway::data::{ActiveForegroundTurn, DataPlaneState};
 use crate::gateway::extension::ExtensionPlaneState;
 use crate::gateway::identity::{IDENTITY_LOG_STATE_KEY, IDENTITY_PROFILE_STATE_KEY, LiveIdentity};
 use crate::gateway::pairing::{PAIRING_STATE_PREFIX, PairingStore};
 use crate::hook::HookRegistry;
-use crate::observe::{ObserveBus, ObserveSubscription};
 use crate::oracle::{InferCaller, Oracle};
 use crate::runtime::{
     LiveConfig, PriorityInbox, RuntimeConfigPatch, RuntimeConfigView, StaticSlot,
 };
+use crate::signal::{SignalBus, SignalSubscription};
 use crate::skill::SkillRegistry;
 use crate::store::{BlobMeta, BlobStore, BlobWriter, EventStore, SecretStore, StateStore};
 use crate::telemetry::{RuntimeMetrics, Telemetry};
@@ -76,7 +77,7 @@ pub(crate) struct GatewayInit {
     pub(crate) metrics: Arc<RuntimeMetrics>,
     pub(crate) capabilities: Arc<CapabilityRegistry>,
     pub(crate) hooks: Arc<HookRegistry>,
-    pub(crate) observe: Arc<ObserveBus>,
+    pub(crate) signals: Arc<SignalBus>,
     pub(crate) skills: Arc<SkillRegistry>,
     pub(crate) bots: Arc<BotPool>,
     pub(crate) foreground_inbox: Arc<PriorityInbox>,
@@ -92,6 +93,12 @@ struct ControlNamespaceEntry {
     actions: Vec<ControlActionSpec>,
 }
 
+struct SignalSpecEntry {
+    owner_node: Option<(SourceId, u64)>,
+    description: String,
+    payload_schema: Option<proto::Value>,
+}
+
 /// Pure-Rust transport-agnostic gateway routing Data, Control, and Extension planes.
 pub struct Gateway {
     clock: Arc<dyn Clock>,
@@ -105,7 +112,7 @@ pub struct Gateway {
     metrics: Arc<RuntimeMetrics>,
     capabilities: Arc<CapabilityRegistry>,
     hooks: Arc<HookRegistry>,
-    observe: Arc<ObserveBus>,
+    signals: Arc<SignalBus>,
     skills: Arc<SkillRegistry>,
     bots: Arc<BotPool>,
     foreground_inbox: Arc<PriorityInbox>,
@@ -114,11 +121,14 @@ pub struct Gateway {
     identity: RwLock<Option<LiveIdentity>>,
     identity_sink: RwLock<Option<Arc<dyn IdentitySink>>>,
     control_namespaces: RwLock<HashMap<String, ControlNamespaceEntry>>,
+    signal_specs: RwLock<HashMap<String, SignalSpecEntry>>,
     identity_op_lock: tokio::sync::Mutex<()>,
     config_op_lock: tokio::sync::Mutex<()>,
     data_plane: RwLock<DataPlaneState>,
     extension_plane: RwLock<ExtensionPlaneState>,
     inference_limiter: ExtensionInferenceLimiter,
+    signal_causal: SignalCausalTracker,
+    signal_emit_limiter: SignalEmitLimiter,
     active_foreground_abort: Arc<Mutex<Option<ActiveForegroundTurn>>>,
     session_stream_capacity: usize,
     max_sync_batch: usize,
@@ -161,7 +171,7 @@ impl Gateway {
             metrics: init.metrics,
             capabilities: init.capabilities,
             hooks: init.hooks,
-            observe: init.observe,
+            signals: init.signals,
             skills: init.skills,
             bots: init.bots,
             foreground_inbox: init.foreground_inbox,
@@ -170,11 +180,14 @@ impl Gateway {
             identity: RwLock::new(None),
             identity_sink: RwLock::new(None),
             control_namespaces: RwLock::new(HashMap::new()),
+            signal_specs: RwLock::new(HashMap::new()),
             identity_op_lock: tokio::sync::Mutex::new(()),
             config_op_lock: tokio::sync::Mutex::new(()),
             data_plane: RwLock::new(DataPlaneState::default()),
             extension_plane: RwLock::new(ExtensionPlaneState::default()),
             inference_limiter: ExtensionInferenceLimiter::default(),
+            signal_causal: SignalCausalTracker::default(),
+            signal_emit_limiter: SignalEmitLimiter::default(),
             active_foreground_abort: Arc::new(Mutex::new(None)),
             session_stream_capacity: init.session_stream_capacity.max(1),
             max_sync_batch: init.max_sync_batch.max(1),
@@ -598,40 +611,163 @@ impl Gateway {
         out
     }
 
-    /// Opens a non-exclusive read-only Control Plane observation stream (`WS /v1/observe`).
+    /// Lists all online declared custom signal specs (`"signal.list"`), sorted by signal name.
+    #[must_use]
+    pub fn list_signal_specs(&self) -> Vec<SignalSummary> {
+        let mut out: Vec<SignalSummary> = self
+            .signal_specs
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|(name, entry)| SignalSummary {
+                name: name.clone(),
+                owner: entry.owner_node.as_ref().map(|(src, _)| src.clone()),
+                description: entry.description.clone(),
+                payload_schema: entry.payload_schema.clone(),
+            })
+            .collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
+    /// Opens a non-exclusive Control Plane signal stream (`WS /v1/signal`).
     ///
     /// Requires an operator or paired-device token with `planes.control == true` and rejects
     /// extension tokens (extensions continue using least-privilege `WS /v1/extension`).
-    pub fn open_observe_stream(
+    pub fn open_signal_stream(
         &self,
         token: &str,
-        filter: ObserveFilter,
-    ) -> Result<(ObserveSubscription, CancelToken, SourceId)> {
+        filter: SignalFilter,
+    ) -> Result<(SignalSubscription, CancelToken, SourceId)> {
         let auth = self
             .tokens
             .authenticate_with_revocation(token, self.clock.now_ms())?;
         if !auth.policy.planes.control || auth.policy.extension.is_some() {
             return Err(KernelError::Unauthorized(format!(
-                "token for '{}' lacks read-only control observe permission",
+                "token for '{}' lacks control signal stream permission",
                 auth.policy.source_id
             )));
         }
+        filter.validate().map_err(KernelError::InvalidArgument)?;
+        let actor = auth.policy.to_actor();
         Ok((
-            self.observe.subscribe(filter),
+            self.signals.subscribe_for(filter, Some(actor)),
             auth.revoked,
             auth.policy.source_id,
         ))
     }
 
-    /// Replaces the [`ObserveFilter`] on an already-authenticated read-only observe stream.
-    #[must_use]
-    pub fn resubscribe_observe(&self, filter: ObserveFilter) -> ObserveSubscription {
-        self.observe.subscribe(filter)
+    /// Replaces the [`SignalFilter`] on an already-authenticated Control Plane signal stream.
+    pub fn resubscribe_signals(
+        &self,
+        source_id: &SourceId,
+        filter: SignalFilter,
+    ) -> Result<SignalSubscription> {
+        filter.validate().map_err(KernelError::InvalidArgument)?;
+        Ok(self.signals.subscribe_for(
+            filter,
+            Some(proto::Actor::Control {
+                source_id: source_id.clone(),
+            }),
+        ))
     }
 
     pub(super) fn notify_runtime_changed(&self, kind: RuntimeChangeKind) {
-        self.observe
-            .publish_fact_with(|| ObserveEvent::RuntimeChanged { kind });
+        self.signals
+            .publish_fact_with(|| Signal::RuntimeChanged { kind });
+    }
+
+    pub(super) fn validate_remote_signal_specs(
+        &self,
+        source_id: &SourceId,
+        specs: &[SignalSpec],
+    ) -> Result<()> {
+        let mut seen = std::collections::HashSet::with_capacity(specs.len());
+        let map = self
+            .signal_specs
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for spec in specs {
+            if !is_valid_signal_name(&spec.name) {
+                return Err(KernelError::InvalidArgument(format!(
+                    "invalid or reserved signal name '{}' in registration",
+                    spec.name
+                )));
+            }
+            if !seen.insert(spec.name.as_str()) {
+                return Err(KernelError::InvalidArgument(format!(
+                    "duplicate signal spec '{}' in registration",
+                    spec.name
+                )));
+            }
+            if let Some(existing) = map.get(&spec.name) {
+                let owned_by_same =
+                    matches!(&existing.owner_node, Some((owner, _)) if owner == source_id);
+                if !owned_by_same {
+                    return Err(KernelError::InvalidArgument(format!(
+                        "signal '{}' is already declared by another provider",
+                        spec.name
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn replace_remote_signal_specs(
+        &self,
+        source_id: &SourceId,
+        epoch: u64,
+        specs: Vec<SignalSpec>,
+    ) {
+        let changed = {
+            let mut map = self
+                .signal_specs
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let had_existing = map
+                .values()
+                .any(|entry| matches!(&entry.owner_node, Some((owner, _)) if owner == source_id));
+            let has_new = !specs.is_empty();
+            map.retain(
+                |_, entry| !matches!(&entry.owner_node, Some((owner, _)) if owner == source_id),
+            );
+            for spec in specs {
+                map.insert(
+                    spec.name,
+                    SignalSpecEntry {
+                        owner_node: Some((source_id.clone(), epoch)),
+                        description: spec.description.trim().to_owned(),
+                        payload_schema: spec.payload_schema,
+                    },
+                );
+            }
+            had_existing || has_new
+        };
+        if changed {
+            self.notify_runtime_changed(RuntimeChangeKind::Signals);
+        }
+    }
+
+    pub(super) fn unregister_remote_signal_specs(&self, source_id: &SourceId, epoch: u64) -> usize {
+        let removed = {
+            let mut map = self
+                .signal_specs
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let before = map.len();
+            map.retain(|_, entry| {
+                !matches!(
+                    &entry.owner_node,
+                    Some((owner, ep)) if owner == source_id && *ep == epoch
+                )
+            });
+            before.saturating_sub(map.len())
+        };
+        if removed > 0 {
+            self.notify_runtime_changed(RuntimeChangeKind::Signals);
+        }
+        removed
     }
 
     /// Atomically removes every remote [`ControlNamespace`] owned by `(source_id, epoch)`.

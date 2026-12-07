@@ -12,8 +12,22 @@ use crate::identity::FieldPatch;
 /// Default maximum cross-extension Control Plane RPC relay hops (`4`).
 pub const DEFAULT_CONTROL_MAX_HOPS: u8 = 4;
 
+/// Default maximum causal relay hops across custom `signal.emit` chains (`4`).
+pub const DEFAULT_SIGNAL_MAX_HOPS: u8 = 4;
+
+/// Default sliding 60-second custom `signal.emit` cap per extension (`600` = 10/sec; `0` disables).
+pub const DEFAULT_SIGNAL_MAX_EMITS_PER_MINUTE: u32 = 600;
+
 const fn default_control_max_hops() -> u8 {
     DEFAULT_CONTROL_MAX_HOPS
+}
+
+const fn default_signal_max_hops() -> u8 {
+    DEFAULT_SIGNAL_MAX_HOPS
+}
+
+const fn default_signal_max_emits_per_minute() -> u32 {
+    DEFAULT_SIGNAL_MAX_EMITS_PER_MINUTE
 }
 
 /// Host- or extension-configured static system-prompt block rendered in `Zone 0C` / `Zone B0D`
@@ -166,6 +180,12 @@ pub struct RuntimeConfigView {
     /// Maximum cross-extension Control Plane RPC relay hops.
     #[serde(default = "default_control_max_hops")]
     pub control_max_hops: u8,
+    /// Maximum causal relay hops across custom `signal.emit` chains.
+    #[serde(default = "default_signal_max_hops")]
+    pub signal_max_hops: u8,
+    /// Maximum custom `signal.emit` calls per sliding 60-second window per extension (`0` disables).
+    #[serde(default = "default_signal_max_emits_per_minute")]
+    pub signal_max_emits_per_minute: u32,
     /// Optional per-run duration/token/cost guardrails for specialist `Bot`s.
     pub bot_default_budget: RunBudget,
     /// Context window percentage triggering step-synchronous Bot compaction (`0` disables).
@@ -222,6 +242,12 @@ pub struct RuntimeConfigPatch {
     /// Updates maximum cross-extension Control Plane RPC relay hop count (`1..=32`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_max_hops: Option<u8>,
+    /// Updates maximum causal relay hop count across custom `signal.emit` chains (`1..=32`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_max_hops: Option<u8>,
+    /// Updates sliding 60-second custom `signal.emit` cap per extension (`0` disables).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_max_emits_per_minute: Option<u32>,
     /// Replaces default per-run `Bot` budget guardrails.
     pub bot_default_budget: Option<RunBudget>,
     /// Updates `Bot` compaction watermark percentage (`0..=100`).
@@ -294,6 +320,12 @@ impl RuntimeConfigPatch {
         }
         if let Some(v) = next.control_max_hops {
             self.control_max_hops = Some(v);
+        }
+        if let Some(v) = next.signal_max_hops {
+            self.signal_max_hops = Some(v);
+        }
+        if let Some(v) = next.signal_max_emits_per_minute {
+            self.signal_max_emits_per_minute = Some(v);
         }
         if let Some(v) = &next.bot_default_budget {
             self.bot_default_budget = Some(v.clone());

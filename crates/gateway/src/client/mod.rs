@@ -11,7 +11,7 @@ mod api;
 mod data;
 mod endpoints;
 mod extension;
-mod observe;
+mod signal;
 mod ws;
 
 use std::fmt;
@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use proto::identity::SignedIdentityProfile;
-use proto::observe::ObserveFilter;
+use proto::signal::SignalFilter;
 use proto::wire::{ControlRequest, ControlResponse, ExtensionRegistration};
 use proto::{BlobId, MachineId, Value};
 use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, CONTENT_TYPE, RETRY_AFTER};
@@ -53,18 +53,18 @@ pub use api::{
     ProviderDetail, ProviderOrigin, ProviderPutRequest, ProviderPutResult, ProviderResetResult,
     ProviderSummary, RemoteSkillSpec, ResolvedSkillMetadata, RotateTokenRequest, RotatedToken,
     RouteDeleteResult, RoutePutRequest, RoutePutResult, RouteResetResult, RouteSummary,
-    RouteTarget, RuntimeApi, RuntimeChangeKind, SecretsApi, SkillFile, SkillFrontmatter,
-    SkillListResponse, SkillPutFile, SkillPutRequest, SkillPutTreeOutcome, SkillRecord,
-    SkillSelector, SkillSummary, SkillsApi, SlotSelector, SlotsApi, StateApi, StateEntry,
-    StateScanPage, StatusSnapshot, TelemetryApi, TimelineApi, TimelineSubmitReceipt,
-    TimelineSubmitRequest, TokensApi, WireProtocol, infer_skill_name_from_path,
-    parse_skill_frontmatter, resolve_skill_metadata,
+    RouteTarget, RuntimeApi, RuntimeChangeKind, SecretsApi, SignalEmitReceipt, SignalEmitRequest,
+    SignalSpec, SignalSummary, SignalsApi, SkillFile, SkillFrontmatter, SkillListResponse,
+    SkillPutFile, SkillPutRequest, SkillPutTreeOutcome, SkillRecord, SkillSelector, SkillSummary,
+    SkillsApi, SlotSelector, SlotsApi, StateApi, StateEntry, StateScanPage, StatusSnapshot,
+    TelemetryApi, TimelineApi, TimelineSubmitReceipt, TimelineSubmitRequest, TokensApi,
+    WireProtocol, infer_skill_name_from_path, parse_skill_frontmatter, resolve_skill_metadata,
 };
 pub use data::{DataConnection, DataEvent, ResilientDataConnection};
 pub use extension::{
     ExtensionConnection, ExtensionEvent, ExtensionSender, ResilientExtensionConnection,
 };
-pub use observe::{ObserveConnection, ObserveStreamEvent, ResilientObserveConnection};
+pub use signal::{ResilientSignalConnection, SignalConnection, SignalStreamEvent};
 
 /// Exponential Backoff with Full Jitter reconnection policy for resilient WebSocket clients.
 // Source: "Exponential Backoff and Jitter" — https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/
@@ -513,10 +513,10 @@ impl OMachineClient {
         ResilientDataConnection::spawn(self.clone(), source_kind.into(), initial_since_id)
     }
 
-    /// Opens a direct non-exclusive read-only observation WebSocket connection (`WS /v1/observe`),
+    /// Opens a direct non-exclusive Signal Bus WebSocket connection (`WS /v1/signal`),
     /// transmits the initial `Subscribe` filter, and awaits the server's `Subscribed` confirmation.
-    pub async fn connect_observe(&self, filter: ObserveFilter) -> Result<ObserveConnection> {
-        let conn = ObserveConnection::connect(
+    pub async fn connect_signals(&self, filter: SignalFilter) -> Result<SignalConnection> {
+        let conn = SignalConnection::connect(
             Arc::clone(&self.config),
             Arc::clone(&self.endpoints),
             filter,
@@ -527,11 +527,11 @@ impl OMachineClient {
         Ok(conn)
     }
 
-    /// Spawns a self-healing [`ResilientObserveConnection`] that automatically reconnects,
-    /// fails over across endpoints, resubscribes its latest [`ObserveFilter`], and stops on
+    /// Spawns a self-healing [`ResilientSignalConnection`] that automatically reconnects,
+    /// fails over across endpoints, resubscribes its latest [`SignalFilter`], and stops on
     /// terminal `Close(1008)` token revocation.
-    pub fn connect_observe_resilient(&self, filter: ObserveFilter) -> ResilientObserveConnection {
-        ResilientObserveConnection::spawn(self.clone(), filter)
+    pub fn connect_signals_resilient(&self, filter: SignalFilter) -> ResilientSignalConnection {
+        ResilientSignalConnection::spawn(self.clone(), filter)
     }
 
     /// Opens a direct single-session Extension Plane WebSocket connection (`WS /v1/extension`),

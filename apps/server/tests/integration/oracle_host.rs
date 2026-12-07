@@ -16,8 +16,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gateway::{
     ClientConfig, DraftProviderProbe, GatewayError, InferenceGenerateRequest, ModelOverride,
-    OMachineClient, ObserveConnection, OracleProbeRequest, ProviderOrigin, ProviderPutRequest,
-    RoutePutRequest, RouteTarget, RuntimeChangeKind, WireProtocol,
+    OMachineClient, OracleProbeRequest, ProviderOrigin, ProviderPutRequest, RoutePutRequest,
+    RouteTarget, RuntimeChangeKind, SignalConnection, WireProtocol,
 };
 use kernel::gateway::TokenPolicy;
 use o_machine_server::{
@@ -27,9 +27,9 @@ use o_machine_server::{
 use proto::SourceId;
 use proto::event::Part;
 use proto::identity::FieldPatch;
-use proto::observe::{ObserveEvent, ObserveFilter, ObserveTopic};
 use proto::runtime::RuntimeConfigPatch;
-use proto::wire::ObserveServerFrame;
+use proto::signal::{Signal, SignalFilter, SignalTopic};
+use proto::wire::SignalServerFrame;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -200,14 +200,14 @@ async fn oracle_host_remote_crud_draft_probe_vault_isolation_restart_and_tombsto
         .await?;
     let client = OMachineClient::new(ClientConfig::new(daemon.local_http_url(), token))?;
 
-    let mut obs = client
-        .connect_observe(ObserveFilter::topics([ObserveTopic::Runtime]))
+    let mut sig = client
+        .connect_signals(SignalFilter::topics([SignalTopic::Runtime]))
         .await?;
     verify_boot_introspection_and_draft_probe(&client, &mock).await?;
-    verify_remote_put_vault_isolation_and_inference(&client, &mock, &layout, &mut obs).await?;
+    verify_remote_put_vault_isolation_and_inference(&client, &mock, &layout, &mut sig).await?;
     verify_security_rejections(&client, &mock.base_url).await?;
 
-    obs.close().await;
+    sig.close().await;
     daemon.shutdown().await?;
 
     // Assert config.toml and secrets.env were NEVER modified by remote RPCs.
@@ -287,7 +287,7 @@ async fn verify_remote_put_vault_isolation_and_inference(
     client: &OMachineClient,
     mock: &MockLlmServer,
     layout: &ServerLayout,
-    obs: &mut ObserveConnection,
+    sig: &mut SignalConnection,
 ) -> TestResult {
     let put_res = client
         .oracle()
@@ -319,13 +319,13 @@ async fn verify_remote_put_vault_isolation_and_inference(
     );
     assert!(!put_res.provider.headers.contains_key("X-Secret-Token"));
 
-    let obs_frame = tokio::time::timeout(Duration::from_secs(3), obs.recv())
+    let sig_frame = tokio::time::timeout(Duration::from_secs(3), sig.recv())
         .await?
-        .ok_or("observe stream closed unexpectedly")??;
+        .ok_or("signal stream closed unexpectedly")??;
     assert_eq!(
-        obs_frame,
-        ObserveServerFrame::Event {
-            event: ObserveEvent::RuntimeChanged {
+        sig_frame,
+        SignalServerFrame::Signal {
+            signal: Signal::RuntimeChanged {
                 kind: RuntimeChangeKind::Oracle,
             },
         }

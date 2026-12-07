@@ -5,7 +5,7 @@
 //! Transactional on-disk extension registry under `<data-dir>/extensions/<id>/` (`extension.toml`,
 //! `state.json`, `bundle/`, `data/`): two-phase staging (`StagedBundle`), rollback-preserving
 //! bundle swaps (`RollbackBackup`), manifest SHA-256 verification (`C1`), install-time
-//! `control_provide` conflict detection, and startup crash recovery.
+//! `control_provide` and `signal_emit` conflict detection, and startup crash recovery.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -289,7 +289,7 @@ impl ExtensionDiskRegistry {
         }
 
         let id = manifest.extension.id.clone();
-        if let Err(err) = self.check_control_namespace_conflicts(&id, &manifest) {
+        if let Err(err) = self.check_namespace_conflicts(&id, &manifest) {
             let _ = fs::remove_dir_all(&staging_dir);
             return Err(err);
         }
@@ -383,12 +383,14 @@ impl ExtensionDiskRegistry {
         ))
     }
 
-    fn check_control_namespace_conflicts(
+    fn check_namespace_conflicts(
         &self,
         installing_id: &ExtensionId,
         manifest: &ExtensionManifest,
     ) -> Result<()> {
-        if manifest.permissions.control_provide.is_empty() {
+        if manifest.permissions.control_provide.is_empty()
+            && manifest.permissions.signal_emit.is_empty()
+        {
             return Ok(());
         }
         let installed = self.load_all()?;
@@ -400,6 +402,14 @@ impl ExtensionDiskRegistry {
                 if existing.manifest.permissions.control_provide.contains(ns) {
                     return Err(ServerError::InvalidArgument(format!(
                         "control namespace '{ns}' conflicts with already-installed extension '{}'",
+                        existing.id
+                    )));
+                }
+            }
+            for ns in &manifest.permissions.signal_emit {
+                if existing.manifest.permissions.signal_emit.contains(ns) {
+                    return Err(ServerError::InvalidArgument(format!(
+                        "signal emit namespace '{ns}' conflicts with already-installed extension '{}'",
                         existing.id
                     )));
                 }

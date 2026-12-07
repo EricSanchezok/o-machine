@@ -1295,5 +1295,53 @@ async fn verify_wave1_token_lifecycle_and_platform(
     let rendered =
         o_machine_cli::cli::ui::render_status_string("prod", base_url, &status, ColorMode::Plain);
     assert!(rendered.contains("Platform"));
+
+    // 4. Unified Signal Bus CLI (`config patch --signal-*`, `signal list`, `signal emit`, `signal watch --limit 1`).
+    run_cli(
+        cli_dir_str,
+        &[
+            "config",
+            "patch",
+            "--signal-max-hops",
+            "6",
+            "--signal-max-emits-per-minute",
+            "300",
+        ],
+    )
+    .await?;
+    let cfg = target.client.config().get().await?;
+    assert_eq!(cfg.signal_max_hops, 6);
+    assert_eq!(cfg.signal_max_emits_per_minute, 300);
+    run_cli(cli_dir_str, &["config", "show"]).await?;
+    run_cli(cli_dir_str, &["signal", "list"]).await?;
+
+    let watch_fut = Box::pin(run_cli(
+        cli_dir_str,
+        &[
+            "signal",
+            "watch",
+            "--topic",
+            "custom",
+            "--pattern",
+            "cli-e2e.*",
+            "--limit",
+            "1",
+            "--json",
+        ],
+    ));
+    let emit_fut = Box::pin(async {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        run_cli(
+            cli_dir_str,
+            &["signal", "emit", "cli-e2e.ping", r#"{"ok":true}"#, "--json"],
+        )
+        .await
+    });
+    let (watch_res, emit_res) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(watch_fut, emit_fut)
+    })
+    .await?;
+    watch_res?;
+    emit_res?;
     Ok(())
 }

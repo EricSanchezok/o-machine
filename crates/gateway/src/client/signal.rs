@@ -2,15 +2,15 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Read-only Control Plane observation WebSocket client ([`ObserveConnection`]) and self-healing
-//! reconnecting client ([`ResilientObserveConnection`]) with live filter hot-swapping.
+//! Non-exclusive Control Plane Signal Bus WebSocket client ([`SignalConnection`]) and self-healing
+//! reconnecting client ([`ResilientSignalConnection`]) with live filter hot-swapping.
 
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use proto::cancel::CancelToken;
-use proto::observe::ObserveFilter;
-use proto::wire::{ObserveClientFrame, ObserveServerFrame};
+use proto::signal::SignalFilter;
+use proto::wire::{SignalClientFrame, SignalServerFrame};
 use tokio::sync::mpsc;
 
 use super::endpoints::EndpointPool;
@@ -18,24 +18,24 @@ use super::ws::ClientWsSession;
 use super::{ClientConfig, OMachineClient};
 use crate::codec::CodecKind;
 use crate::error::{GatewayError, Result};
-use crate::protocol::PATH_OBSERVE;
+use crate::protocol::PATH_SIGNAL;
 
-/// Direct single-session read-only observation WebSocket connection (`WS /v1/observe`).
-pub struct ObserveConnection {
-    ws: ClientWsSession<ObserveClientFrame, ObserveServerFrame>,
-    initial_filter: ObserveFilter,
+/// Direct single-session non-exclusive Signal Bus WebSocket connection (`WS /v1/signal`).
+pub struct SignalConnection {
+    ws: ClientWsSession<SignalClientFrame, SignalServerFrame>,
+    initial_filter: SignalFilter,
 }
 
-impl ObserveConnection {
+impl SignalConnection {
     pub(super) async fn connect(
         config: Arc<ClientConfig>,
         endpoints: Arc<EndpointPool>,
-        filter: ObserveFilter,
+        filter: SignalFilter,
     ) -> Result<Self> {
         let active = endpoints
             .ensure_verified_active(config.expected_machine_id.as_ref(), config.connect_timeout)
             .await?;
-        let mut ws = match ClientWsSession::connect(&config, &active, PATH_OBSERVE).await {
+        let mut ws = match ClientWsSession::connect(&config, &active, PATH_SIGNAL).await {
             Ok(ws) => ws,
             Err(err) => {
                 let is_identity_err = matches!(
@@ -52,28 +52,28 @@ impl ObserveConnection {
                             config.connect_timeout,
                         )
                         .await?;
-                    ClientWsSession::connect(&config, &best, PATH_OBSERVE).await?
+                    ClientWsSession::connect(&config, &best, PATH_SIGNAL).await?
                 } else {
                     return Err(err);
                 }
             }
         };
 
-        ws.send(&ObserveClientFrame::Subscribe { filter }).await?;
+        ws.send(&SignalClientFrame::Subscribe { filter }).await?;
 
         let first = tokio::time::timeout(config.request_timeout, ws.recv())
             .await
             .map_err(|_| {
-                GatewayError::Timeout("timed out awaiting observe subscription ack".to_owned())
+                GatewayError::Timeout("timed out awaiting signal subscription ack".to_owned())
             })?;
         match first {
-            Some(Ok(ObserveServerFrame::Subscribed { filter })) => Ok(Self {
+            Some(Ok(SignalServerFrame::Subscribed { filter })) => Ok(Self {
                 ws,
                 initial_filter: filter,
             }),
-            Some(Ok(ObserveServerFrame::Error { code, message })) => {
+            Some(Ok(SignalServerFrame::Error { code, message })) => {
                 ws.close().await;
-                Err(map_observe_server_error(&code, message))
+                Err(map_signal_server_error(&code, message))
             }
             Some(Ok(other)) => {
                 ws.close().await;
@@ -86,12 +86,12 @@ impl ObserveConnection {
                 Err(err)
             }
             None => Err(GatewayError::Closed(
-                "server closed observe connection during subscription".to_owned(),
+                "server closed signal connection during subscription".to_owned(),
             )),
         }
     }
 
-    /// Returns the negotiated [`CodecKind`] active on this observation connection.
+    /// Returns the negotiated [`CodecKind`] active on this signal connection.
     #[inline]
     pub const fn codec(&self) -> CodecKind {
         self.ws.codec()
@@ -102,75 +102,75 @@ impl ObserveConnection {
         self.ws.server_profile_version()
     }
 
-    /// Returns the initial [`ObserveFilter`] confirmed by the server handshake.
+    /// Returns the initial [`SignalFilter`] confirmed by the server handshake.
     #[inline]
-    pub const fn initial_filter(&self) -> &ObserveFilter {
+    pub const fn initial_filter(&self) -> &SignalFilter {
         &self.initial_filter
     }
 
-    /// Sends a raw [`ObserveClientFrame`] over the active connection.
-    pub async fn send_frame(&self, frame: &ObserveClientFrame) -> Result<()> {
+    /// Sends a raw [`SignalClientFrame`] over the active connection.
+    pub async fn send_frame(&self, frame: &SignalClientFrame) -> Result<()> {
         self.ws.send(frame).await
     }
 
-    /// Atomically replaces the active [`ObserveFilter`] on this live stream without disconnecting.
-    pub async fn subscribe(&self, filter: ObserveFilter) -> Result<()> {
-        self.send_frame(&ObserveClientFrame::Subscribe { filter })
+    /// Atomically replaces the active [`SignalFilter`] on this live stream without disconnecting.
+    pub async fn subscribe(&self, filter: SignalFilter) -> Result<()> {
+        self.send_frame(&SignalClientFrame::Subscribe { filter })
             .await
     }
 
-    /// Receives the next [`ObserveServerFrame`] (or transport error / `None` on close).
-    pub async fn recv(&mut self) -> Option<Result<ObserveServerFrame>> {
+    /// Receives the next [`SignalServerFrame`] (or transport error / `None` on close).
+    pub async fn recv(&mut self) -> Option<Result<SignalServerFrame>> {
         self.ws.recv().await
     }
 
-    /// Cleanly closes this observation connection.
+    /// Cleanly closes this signal connection.
     pub async fn close(&self) {
         self.ws.close().await;
     }
 }
 
-/// Lifecycle and pushed event frames emitted by [`ResilientObserveConnection`].
+/// Lifecycle and pushed signal frames emitted by [`ResilientSignalConnection`].
 #[derive(Debug, Clone, PartialEq)]
-pub enum ObserveStreamEvent {
+pub enum SignalStreamEvent {
     /// Connected and received server `Subscribed` confirmation with the active filter.
     Subscribed {
-        filter: ObserveFilter,
+        filter: SignalFilter,
         reconnected: bool,
     },
-    /// Server pushed a live `Event`, `Lagged`, post-hot-swap `Subscribed`, or `Error` frame.
-    Frame(ObserveServerFrame),
+    /// Server pushed a live `Signal`, `Lagged`, post-hot-swap `Subscribed`, or `Error` frame.
+    Frame(SignalServerFrame),
     /// Connection dropped (with diagnostic reason and whether automatic reconnect will proceed).
     Disconnected { error: String, will_retry: bool },
-    /// Client permanently closed (either via [`ResilientObserveConnection::close`] or non-retryable error).
+    /// Client permanently closed (either via [`ResilientSignalConnection::close`] or non-retryable error).
     Closed,
 }
 
 struct TrackedFilter {
-    inner: ObserveFilter,
+    inner: SignalFilter,
     generation: u64,
 }
 
-/// Self-healing read-only observation client with Exponential Backoff + Full Jitter reconnection,
+/// Self-healing Signal Bus client with Exponential Backoff + Full Jitter reconnection,
 /// multi-endpoint failover, automatic latest-filter resubscription, and immediate stop on `Close(1008)`.
-pub struct ResilientObserveConnection {
-    outbound_tx: mpsc::Sender<ObserveClientFrame>,
+pub struct ResilientSignalConnection {
+    outbound_tx: mpsc::Sender<SignalClientFrame>,
     filter: Arc<RwLock<TrackedFilter>>,
-    events_rx: mpsc::Receiver<ObserveStreamEvent>,
+    events_rx: mpsc::Receiver<SignalStreamEvent>,
     shutdown: CancelToken,
 }
 
-impl ResilientObserveConnection {
-    pub(super) fn spawn(client: OMachineClient, filter: ObserveFilter) -> Self {
-        let (outbound_tx, outbound_rx) = mpsc::channel::<ObserveClientFrame>(64);
-        let (events_tx, events_rx) = mpsc::channel::<ObserveStreamEvent>(256);
+impl ResilientSignalConnection {
+    pub(super) fn spawn(client: OMachineClient, filter: SignalFilter) -> Self {
+        let (outbound_tx, outbound_rx) = mpsc::channel::<SignalClientFrame>(64);
+        let (events_tx, events_rx) = mpsc::channel::<SignalStreamEvent>(256);
         let tracked = Arc::new(RwLock::new(TrackedFilter {
             inner: filter,
             generation: 0,
         }));
         let shutdown = CancelToken::new();
 
-        tokio::spawn(run_observe_reconnect_loop(
+        tokio::spawn(run_signal_reconnect_loop(
             client,
             Arc::clone(&tracked),
             outbound_rx,
@@ -186,8 +186,8 @@ impl ResilientObserveConnection {
         }
     }
 
-    /// Hot-swaps the active [`ObserveFilter`] and persists it across future reconnects.
-    pub async fn subscribe(&self, filter: ObserveFilter) -> Result<()> {
+    /// Hot-swaps the active [`SignalFilter`] and persists it across future reconnects.
+    pub async fn subscribe(&self, filter: SignalFilter) -> Result<()> {
         {
             let mut guard = self
                 .filter
@@ -197,13 +197,13 @@ impl ResilientObserveConnection {
             guard.generation = guard.generation.wrapping_add(1);
         }
         self.outbound_tx
-            .send(ObserveClientFrame::Subscribe { filter })
+            .send(SignalClientFrame::Subscribe { filter })
             .await
-            .map_err(|_| GatewayError::Closed("ResilientObserveConnection is closed".to_owned()))
+            .map_err(|_| GatewayError::Closed("ResilientSignalConnection is closed".to_owned()))
     }
 
-    /// Receives the next lifecycle or server-pushed [`ObserveStreamEvent`].
-    pub async fn recv(&mut self) -> Option<ObserveStreamEvent> {
+    /// Receives the next lifecycle or server-pushed [`SignalStreamEvent`].
+    pub async fn recv(&mut self) -> Option<SignalStreamEvent> {
         self.events_rx.recv().await
     }
 
@@ -213,17 +213,17 @@ impl ResilientObserveConnection {
     }
 }
 
-impl Drop for ResilientObserveConnection {
+impl Drop for ResilientSignalConnection {
     fn drop(&mut self) {
         self.shutdown.cancel();
     }
 }
 
-async fn run_observe_reconnect_loop(
+async fn run_signal_reconnect_loop(
     client: OMachineClient,
     tracked_filter: Arc<RwLock<TrackedFilter>>,
-    mut outbound_rx: mpsc::Receiver<ObserveClientFrame>,
-    events_tx: mpsc::Sender<ObserveStreamEvent>,
+    mut outbound_rx: mpsc::Receiver<SignalClientFrame>,
+    events_tx: mpsc::Sender<SignalStreamEvent>,
     shutdown: CancelToken,
 ) {
     let config = Arc::clone(&client.config);
@@ -252,11 +252,11 @@ async fn run_observe_reconnect_loop(
             Err(err) => {
                 let delay = config.reconnect.delay_for_error(attempt, &err);
                 tracing::warn!(
-                    plane = "observe",
+                    plane = "signal",
                     attempt,
                     delay_ms = delay.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
                     error = %err,
-                    "observe connection failed; scheduling reconnect"
+                    "signal connection failed; scheduling reconnect"
                 );
                 if !notify_disconnect_and_wait(&events_tx, err.to_string(), delay, &shutdown).await
                 {
@@ -276,7 +276,7 @@ async fn run_observe_reconnect_loop(
         let connected_at = tokio::time::Instant::now();
         if send_event_cancellable(
             &events_tx,
-            ObserveStreamEvent::Subscribed {
+            SignalStreamEvent::Subscribed {
                 filter: conn.initial_filter().clone(),
                 reconnected,
             },
@@ -289,7 +289,7 @@ async fn run_observe_reconnect_loop(
             break;
         }
 
-        let outcome = drive_observe_session(
+        let outcome = drive_signal_session(
             &mut conn,
             &mut outbound_rx,
             &events_tx,
@@ -316,16 +316,16 @@ async fn run_observe_reconnect_loop(
         attempt = attempt.saturating_add(1);
     }
 
-    let _ = events_tx.try_send(ObserveStreamEvent::Closed);
+    let _ = events_tx.try_send(SignalStreamEvent::Closed);
 }
 
 async fn connect_and_reconcile(
     config: &Arc<ClientConfig>,
     endpoints: &Arc<EndpointPool>,
     tracked_filter: &Arc<RwLock<TrackedFilter>>,
-    outbound_rx: &mut mpsc::Receiver<ObserveClientFrame>,
+    outbound_rx: &mut mpsc::Receiver<SignalClientFrame>,
     ever_connected: bool,
-) -> Result<ObserveConnection> {
+) -> Result<SignalConnection> {
     let (filter_snapshot, snap_gen) = {
         let guard = tracked_filter
             .read()
@@ -333,7 +333,7 @@ async fn connect_and_reconcile(
         (guard.inner.clone(), guard.generation)
     };
     let conn =
-        ObserveConnection::connect(Arc::clone(config), Arc::clone(endpoints), filter_snapshot)
+        SignalConnection::connect(Arc::clone(config), Arc::clone(endpoints), filter_snapshot)
             .await?;
 
     if ever_connected {
@@ -359,10 +359,10 @@ struct SessionOutcome {
     healthy: bool,
 }
 
-async fn drive_observe_session(
-    conn: &mut ObserveConnection,
-    outbound_rx: &mut mpsc::Receiver<ObserveClientFrame>,
-    events_tx: &mpsc::Sender<ObserveStreamEvent>,
+async fn drive_signal_session(
+    conn: &mut SignalConnection,
+    outbound_rx: &mut mpsc::Receiver<SignalClientFrame>,
+    events_tx: &mpsc::Sender<SignalStreamEvent>,
     shutdown: &CancelToken,
     connected_at: tokio::time::Instant,
 ) -> SessionOutcome {
@@ -401,7 +401,7 @@ async fn drive_observe_session(
                         received_any_frame = true;
                         if send_event_cancellable(
                             events_tx,
-                            ObserveStreamEvent::Frame(frame),
+                            SignalStreamEvent::Frame(frame),
                             shutdown,
                         )
                         .await
@@ -438,8 +438,8 @@ async fn drive_observe_session(
 }
 
 async fn send_event_cancellable(
-    events_tx: &mpsc::Sender<ObserveStreamEvent>,
-    event: ObserveStreamEvent,
+    events_tx: &mpsc::Sender<SignalStreamEvent>,
+    event: SignalStreamEvent,
     shutdown: &CancelToken,
 ) -> std::result::Result<(), ()> {
     match shutdown.run_until_cancelled(events_tx.send(event)).await {
@@ -449,7 +449,7 @@ async fn send_event_cancellable(
 }
 
 async fn notify_disconnect_and_wait(
-    events_tx: &mpsc::Sender<ObserveStreamEvent>,
+    events_tx: &mpsc::Sender<SignalStreamEvent>,
     error: String,
     delay: Option<Duration>,
     shutdown: &CancelToken,
@@ -457,7 +457,7 @@ async fn notify_disconnect_and_wait(
     let will_retry = delay.is_some();
     if send_event_cancellable(
         events_tx,
-        ObserveStreamEvent::Disconnected { error, will_retry },
+        SignalStreamEvent::Disconnected { error, will_retry },
         shutdown,
     )
     .await
@@ -474,7 +474,7 @@ async fn notify_disconnect_and_wait(
         .is_some()
 }
 
-fn map_observe_server_error(code: &str, message: String) -> GatewayError {
+fn map_signal_server_error(code: &str, message: String) -> GatewayError {
     match code {
         "unauthorized" => GatewayError::Unauthorized(message),
         "forbidden" => GatewayError::Forbidden(message),

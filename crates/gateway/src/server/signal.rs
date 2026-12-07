@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Non-exclusive Control Plane read-only observation WebSocket handler (`WS /v1/observe`).
+//! Non-exclusive Control Plane Signal Bus WebSocket handler (`WS /v1/signal`).
 //!
 //! Multiple concurrent UI windows or CLI watchers authenticating under the same `SourceId`
 //! may subscribe simultaneously without displacing one another or any `WS /v1/extension` node.
@@ -12,9 +12,9 @@ use axum::extract::{State, WebSocketUpgrade};
 use axum::http::HeaderMap;
 use axum::response::Response;
 use futures_util::{SinkExt, StreamExt};
-use kernel::observe::{ObserveRecv, ObserveSubscription};
-use proto::observe::ObserveFilter;
-use proto::wire::{ObserveClientFrame, ObserveServerFrame};
+use kernel::signal::{SignalRecv, SignalSubscription};
+use proto::signal::SignalFilter;
+use proto::wire::{SignalClientFrame, SignalServerFrame};
 use tokio::sync::mpsc;
 
 use super::auth::{error_response, extract_ws_upgrade_auth, map_kernel_error};
@@ -60,7 +60,7 @@ pub(super) async fn handle_ws_upgrade(
     }
     if policy.extension.is_some() {
         return error_response(&GatewayError::Forbidden(format!(
-            "extension token for '{}' must use WS /v1/extension rather than WS /v1/observe",
+            "extension token for '{}' must use WS /v1/extension rather than WS /v1/signal",
             policy.source_id
         )));
     }
@@ -81,11 +81,11 @@ pub(super) async fn handle_ws_upgrade(
     let source_id = policy.source_id;
     upgrade.on_upgrade(move |socket| async move {
         let _ws_permit = ws_permit;
-        serve_observe_socket(state, socket, token, source_id, codec).await;
+        serve_signal_socket(state, socket, token, source_id, codec).await;
     })
 }
 
-async fn serve_observe_socket(
+async fn serve_signal_socket(
     state: ServerState,
     mut socket: WebSocket,
     token: String,
@@ -99,16 +99,16 @@ async fn serve_observe_socket(
         return;
     };
     tracing::info!(
-        plane = "observe",
+        plane = "signal",
         source_id = %source_id,
         codec = codec.subprotocol(),
-        "gateway observe session connected"
+        "gateway signal session connected"
     );
 
     let (out_tx, out_rx) = mpsc::channel::<OutboundWs>(256);
-    let (resub_tx, resub_rx) = mpsc::unbounded_channel::<(ObserveSubscription, ObserveFilter)>();
-    let forward_task = tokio::spawn(run_observe_forwarder(ObserveForwardCtx {
-        observe_sub: initial_sub,
+    let (resub_tx, resub_rx) = mpsc::unbounded_channel::<(SignalSubscription, SignalFilter)>();
+    let forward_task = tokio::spawn(run_signal_forwarder(SignalForwardCtx {
+        signal_sub: initial_sub,
         resub_rx,
         forward_tx: out_tx.clone(),
         token_revoked: token_revoked.clone(),
@@ -130,6 +130,7 @@ async fn serve_observe_socket(
         state.shutdown.clone(),
         |payload| {
             let kernel = &state.kernel;
+            let source_id = &source_id;
             let out_tx = &out_tx;
             let resub_tx = &resub_tx;
             let token_revoked = &token_revoked;
@@ -137,7 +138,7 @@ async fn serve_observe_socket(
                 if token_revoked.is_cancelled() {
                     return false;
                 }
-                let frame: ObserveClientFrame = match codec.decode_frame(&payload, max_frame) {
+                let frame: SignalClientFrame = match codec.decode_frame(&payload, max_frame) {
                     Ok(frame) => frame,
                     Err(err) => {
                         let code = match err {
@@ -149,9 +150,23 @@ async fn serve_observe_socket(
                     }
                 };
                 match frame {
-                    ObserveClientFrame::Subscribe { filter } => {
-                        let next_sub = kernel.gateway().resubscribe_observe(filter.clone());
-                        resub_tx.send((next_sub, filter)).is_ok()
+                    SignalClientFrame::Subscribe { filter } => {
+                        match kernel
+                            .gateway()
+                            .resubscribe_signals(source_id, filter.clone())
+                        {
+                            Ok(next_sub) => resub_tx.send((next_sub, filter)).is_ok(),
+                            Err(err) => {
+                                let err_frame = SignalServerFrame::Error {
+                                    code: err.code().to_owned(),
+                                    message: err.to_string(),
+                                };
+                                let _ =
+                                    encode_and_forward(&err_frame, out_tx, codec, max_frame).await;
+                                let _ = out_tx.send(OutboundWs::Close(1008, err.to_string())).await;
+                                false
+                            }
+                        }
                     }
                 }
             }
@@ -161,15 +176,15 @@ async fn serve_observe_socket(
 
     forward_task.abort();
     tracing::info!(
-        plane = "observe",
+        plane = "signal",
         source_id = %source_id,
-        "gateway observe session disconnected"
+        "gateway signal session disconnected"
     );
 }
 
-struct ObserveForwardCtx {
-    observe_sub: ObserveSubscription,
-    resub_rx: mpsc::UnboundedReceiver<(ObserveSubscription, ObserveFilter)>,
+struct SignalForwardCtx {
+    signal_sub: SignalSubscription,
+    resub_rx: mpsc::UnboundedReceiver<(SignalSubscription, SignalFilter)>,
     forward_tx: mpsc::Sender<OutboundWs>,
     token_revoked: kernel::CancelToken,
     shutdown: kernel::CancelToken,
@@ -177,7 +192,7 @@ struct ObserveForwardCtx {
     max_frame: usize,
 }
 
-async fn run_observe_forwarder(mut ctx: ObserveForwardCtx) {
+async fn run_signal_forwarder(mut ctx: SignalForwardCtx) {
     loop {
         tokio::select! {
             biased;
@@ -190,19 +205,19 @@ async fn run_observe_forwarder(mut ctx: ObserveForwardCtx) {
             }
             () = ctx.shutdown.cancelled() => break,
             Some((next_sub, filter)) = ctx.resub_rx.recv() => {
-                ctx.observe_sub = next_sub;
-                let ack = ObserveServerFrame::Subscribed { filter };
+                ctx.signal_sub = next_sub;
+                let ack = SignalServerFrame::Subscribed { filter };
                 if !encode_and_forward(&ack, &ctx.forward_tx, ctx.codec, ctx.max_frame).await {
                     break;
                 }
             }
-            obs = ctx.observe_sub.recv() => {
-                let frame = match obs {
-                    ObserveRecv::Event(event) => ObserveServerFrame::Event { event },
-                    ObserveRecv::Lagged { channel, skipped } => {
-                        ObserveServerFrame::Lagged { channel, skipped }
+            sig = ctx.signal_sub.recv() => {
+                let frame = match sig {
+                    SignalRecv::Signal(signal) => SignalServerFrame::Signal { signal },
+                    SignalRecv::Lagged { channel, skipped } => {
+                        SignalServerFrame::Lagged { channel, skipped }
                     }
-                    ObserveRecv::Closed => break,
+                    SignalRecv::Closed => break,
                 };
                 if !encode_and_forward(&frame, &ctx.forward_tx, ctx.codec, ctx.max_frame).await {
                     break;
@@ -213,7 +228,7 @@ async fn run_observe_forwarder(mut ctx: ObserveForwardCtx) {
 }
 
 async fn encode_and_forward(
-    frame: &ObserveServerFrame,
+    frame: &SignalServerFrame,
     forward_tx: &mpsc::Sender<OutboundWs>,
     codec: CodecKind,
     max_frame: usize,
@@ -235,12 +250,12 @@ async fn await_initial_subscribe(
     token: &str,
     codec: CodecKind,
     max_frame: usize,
-) -> Option<(ObserveSubscription, kernel::CancelToken)> {
+) -> Option<(SignalSubscription, kernel::CancelToken)> {
     let deadline = tokio::time::Instant::now() + state.config.register_timeout;
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            close_with_reason(state, socket, 1008, "observe subscribe timeout").await;
+            close_with_reason(state, socket, 1008, "signal subscribe timeout").await;
             return None;
         }
         let next = match tokio::time::timeout(
@@ -252,7 +267,7 @@ async fn await_initial_subscribe(
             Ok(Some(Some(Ok(msg)))) => msg,
             Ok(Some(Some(Err(_)) | None) | None) => return None,
             Err(_) => {
-                close_with_reason(state, socket, 1008, "observe subscribe timeout").await;
+                close_with_reason(state, socket, 1008, "signal subscribe timeout").await;
                 return None;
             }
         };
@@ -264,7 +279,7 @@ async fn await_initial_subscribe(
             continue;
         };
 
-        let frame: ObserveClientFrame = match codec.decode_frame(&payload, max_frame) {
+        let frame: SignalClientFrame = match codec.decode_frame(&payload, max_frame) {
             Ok(frame) => frame,
             Err(err) => {
                 let code = match err {
@@ -277,19 +292,26 @@ async fn await_initial_subscribe(
         };
 
         match frame {
-            ObserveClientFrame::Subscribe { filter } => {
+            SignalClientFrame::Subscribe { filter } => {
                 let (sub, token_revoked, _source_id) = match state
                     .kernel
                     .gateway()
-                    .open_observe_stream(token, filter.clone())
+                    .open_signal_stream(token, filter.clone())
                 {
                     Ok(opened) => opened,
                     Err(err) => {
+                        let err_frame = SignalServerFrame::Error {
+                            code: err.code().to_owned(),
+                            message: err.to_string(),
+                        };
+                        if let Ok(encoded) = codec.encode_frame(&err_frame, max_frame) {
+                            let _ = socket.send(payload_to_ws_message(encoded)).await;
+                        }
                         close_with_reason(state, socket, 1008, &err.to_string()).await;
                         return None;
                     }
                 };
-                let ack = ObserveServerFrame::Subscribed { filter };
+                let ack = SignalServerFrame::Subscribed { filter };
                 let ack_payload = match codec.encode_frame(&ack, max_frame) {
                     Ok(payload) => payload,
                     Err(err) => {

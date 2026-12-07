@@ -41,7 +41,8 @@ async fn run() -> om_ext_mcp::Result<()> {
         capability_groups: Vec::new(),
         skills: Vec::new(),
         hooks: Vec::new(),
-        observe: None,
+        signal_filter: None,
+        signal_specs: Vec::new(),
         control_services: vec![
             ControlServiceSpec::new(MCP_CONTROL_NAMESPACE)
                 .with_description("MCP server lifecycle, tool-pinning, and OAuth 2.1 management")

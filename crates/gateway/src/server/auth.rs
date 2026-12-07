@@ -96,6 +96,10 @@ pub(super) fn map_kernel_error(err: &KernelError) -> GatewayError {
         KernelError::InvalidId(id_err) => GatewayError::InvalidArgument(id_err.to_string()),
         KernelError::BlobNotFound(id) => GatewayError::NotFound(format!("blob '{id}' not found")),
         KernelError::BotNotFound(id) => GatewayError::NotFound(format!("bot '{id}' not found")),
+        KernelError::SignalRateLimited { .. } => GatewayError::RateLimited {
+            retry_after_secs: None,
+            message: err.to_string(),
+        },
         other => GatewayError::Http {
             status: 500,
             message: other.to_string(),

@@ -2,12 +2,12 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Unit contract tests for `proto::skill`, `ObserveTopic::Skills`, and reserved `"skill"` namespaces.
+//! Unit contract tests for `proto::skill`, `SignalTopic::Skills`, and reserved `"skill"` namespaces.
 
-use proto::observe::{ObserveEvent, ObserveFilter, ObserveTopic};
 use proto::permissions::{
     RESERVED_CLI_COMMANDS, RESERVED_CONTROL_NAMESPACES, is_valid_control_namespace,
 };
+use proto::signal::{Signal, SignalFilter, SignalTopic};
 use proto::skill::{
     MAX_SKILL_DESCRIPTION_CHARS, MAX_SKILL_FILES, MAX_SKILL_TOTAL_BYTES, RemoteSkillSpec,
     ResolvedSkillMetadata, SKILL_ENTRY_FILE, SkillFile, SkillFrontmatter, SkillListResponse,
@@ -206,35 +206,36 @@ fn skill_record_validates_invariants_summarizes_and_rejects_unknown_fields() -> 
 }
 
 #[test]
-fn observe_topic_skills_and_reserved_skill_namespace_contracts() -> TestResult {
+fn signal_topic_skills_and_reserved_skill_namespace_contracts() -> TestResult {
     assert!(RESERVED_CONTROL_NAMESPACES.contains(&"skill"));
     assert!(RESERVED_CLI_COMMANDS.contains(&"skill"));
     assert!(!is_valid_control_namespace("skill"));
 
-    let ev = ObserveEvent::SkillsChanged {
+    let ev = Signal::SkillsChanged {
         root_sha256: sample_digest('c'),
     };
-    assert_eq!(ev.topic(), ObserveTopic::Skills);
+    assert_eq!(ev.topic(), SignalTopic::Skills);
     assert_eq!(ev.bot_id(), None);
 
-    let skills_filter = ObserveFilter::topics([ObserveTopic::Skills]);
+    let skills_filter = SignalFilter::topics([SignalTopic::Skills]);
     assert!(skills_filter.wants_facts());
+    assert!(!skills_filter.wants_custom());
     assert!(!skills_filter.wants_stream());
     assert!(skills_filter.matches(&ev));
-    assert!(ObserveFilter::all().matches(&ev));
-    assert!(!ObserveFilter::topics([ObserveTopic::Events]).matches(&ev));
+    assert!(SignalFilter::all().matches(&ev));
+    assert!(!SignalFilter::topics([SignalTopic::Events]).matches(&ev));
     assert!(
-        !ObserveFilter::all()
+        !SignalFilter::all()
             .with_channel_prefix("feishu:")
             .matches(&ev)
     );
     assert!(
-        !ObserveFilter::all()
+        !SignalFilter::all()
             .with_bot_ids([BotId::new("bot_1")?])
             .matches(&ev)
     );
 
-    let rt: ObserveEvent = serde_json::from_str(&serde_json::to_string(&ev)?)?;
+    let rt: Signal = serde_json::from_str(&serde_json::to_string(&ev)?)?;
     assert_eq!(rt, ev);
     Ok(())
 }

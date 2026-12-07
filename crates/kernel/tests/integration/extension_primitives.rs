@@ -4,7 +4,7 @@
 
 //! End-to-end verification of Layer 1's symmetric `4 Upcalls x 5 Syscalls` microkernel primitives:
 //! `HookRegistry` (all 4 boundaries, `Heartbeat` HITL approval, `FailClosed`, DLP redaction),
-//! `ObserveBus`, least-privilege `ExtensionPermissions` Syscalls, remote namespace ownership, and
+//! `SignalBus`, least-privilege `ExtensionPermissions` Syscalls, remote namespace ownership, and
 //! zero `Arc` reference cycles on `Kernel` drop.
 
 use std::sync::Arc;
@@ -19,13 +19,13 @@ use kernel::hook::{
     AfterCapabilityOutput, BeforeCapabilityVerdict, BeforeInputVerdict, Hook, HookContext,
     HookFailurePolicy, HookMeta, HookPoint,
 };
-use kernel::observe::ObserveRecv;
+use kernel::signal::SignalRecv;
 use kernel::store::{EventStore, SecretStore as _, StateStore as _, Timeline};
 use kernel::telemetry::Telemetry;
 use proto::capability::{AgentExposure, CapabilitySpec, InterruptPolicy};
 use proto::event::{BlobData, EventKind, Part};
 use proto::hook::{HookInput, HookOutput};
-use proto::observe::{ObserveEvent, ObserveFilter, ObserveTopic};
+use proto::signal::{RuntimeChangeKind, Signal, SignalFilter, SignalSpec, SignalTopic};
 use proto::wire::{
     ControlRequest, EXTENSION_PROTOCOL_VERSION, ExtensionClientFrame, ExtensionRegistration,
     ExtensionServerFrame,
@@ -426,9 +426,9 @@ async fn before_capability_heartbeat_approval_extends_timeout_and_honors_cancel(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn observe_bus_emits_events_turns_usage_and_stream_without_blocking() -> TestResult {
+async fn signal_bus_emits_events_turns_usage_and_stream_without_blocking() -> TestResult {
     let h = TestHarness::new();
-    let mut sub = h.kernel.observe().subscribe(ObserveFilter::all());
+    let mut sub = h.kernel.signals().subscribe(SignalFilter::all());
 
     let sid = SourceId::new("cli:obs2")?;
     h.kernel
@@ -448,12 +448,12 @@ async fn observe_bus_emits_events_turns_usage_and_stream_without_blocking() -> T
     let mut saw_stream = false;
     let mut saw_turn_finished = false;
 
-    while let Some(ObserveRecv::Event(ev)) = sub.try_recv() {
+    while let Some(SignalRecv::Signal(ev)) = sub.try_recv() {
         match ev {
-            ObserveEvent::EventAppended { .. } => saw_event = true,
-            ObserveEvent::UsageRecorded { actor, .. } if actor == "foreground" => saw_usage = true,
-            ObserveEvent::Stream { .. } => saw_stream = true,
-            ObserveEvent::TurnFinished { aborted: false, .. } => saw_turn_finished = true,
+            Signal::EventAppended { .. } => saw_event = true,
+            Signal::UsageRecorded { actor, .. } if actor == "foreground" => saw_usage = true,
+            Signal::Stream { .. } => saw_stream = true,
+            Signal::TurnFinished { aborted: false, .. } => saw_turn_finished = true,
             _ => {}
         }
     }
@@ -462,8 +462,8 @@ async fn observe_bus_emits_events_turns_usage_and_stream_without_blocking() -> T
     // Verify topic-only subscription skips unrelated topics cleanly.
     let mut usage_only = h
         .kernel
-        .observe()
-        .subscribe(ObserveFilter::topics([ObserveTopic::Usage]));
+        .signals()
+        .subscribe(SignalFilter::topics([SignalTopic::Usage]));
     h.oracle
         .push_step("utility", ScriptedStep::turn(text_turn("summary")));
     let infer_resp = h
@@ -482,7 +482,7 @@ async fn observe_bus_emits_events_turns_usage_and_stream_without_blocking() -> T
     assert!(infer_resp.ok);
     assert!(matches!(
         usage_only.try_recv(),
-        Some(ObserveRecv::Event(ObserveEvent::UsageRecorded { .. }))
+        Some(SignalRecv::Signal(Signal::UsageRecorded { .. }))
     ));
     Ok(())
 }
@@ -859,7 +859,8 @@ async fn c4_before_input_reentrancy_is_rejected_without_deadlock() -> TestResult
         skills: Vec::new(),
         hooks: vec![HookMeta::new("reenter", HookPoint::BeforeInput).with_timeout_ms(2_000)],
         control_services: Vec::new(),
-        observe: None,
+        signal_filter: None,
+        signal_specs: Vec::new(),
     };
     let (session, mut out_rx, _) = gw.connect_extension("tok-ext", reg).await?;
     let _ = out_rx.recv().await;
@@ -1043,7 +1044,8 @@ async fn h7_transactional_takeover_preserves_old_epoch_on_conflict_and_rejects_s
             .into_iter()
             .map(proto::ControlServiceSpec::new)
             .collect(),
-        observe: None,
+        signal_filter: None,
+        signal_specs: Vec::new(),
     };
 
     // Connect epoch 1 cleanly.
@@ -1156,7 +1158,8 @@ async fn remote_control_namespace_propagates_actor_and_live_cancel() -> TestResu
         skills: Vec::new(),
         hooks: Vec::new(),
         control_services: vec![proto::ControlServiceSpec::new("demo")],
-        observe: None,
+        signal_filter: None,
+        signal_specs: Vec::new(),
     };
     let (sess, mut out_rx, _) = gw.connect_extension("tok-ext", reg).await?;
     let _ = out_rx.recv().await;
@@ -1465,5 +1468,214 @@ async fn cross_extension_control_rpc_enforces_hot_reloaded_max_hops() -> TestRes
     mesh.sess_c.disconnect();
     mesh.sess_b.disconnect();
     mesh.sess_a.disconnect();
+    Ok(())
+}
+
+fn register_signal_ext_token(gw: &kernel::gateway::Gateway, token: &str, id: &str) -> TestResult {
+    let mut perms = ExtensionPermissions::minimal(ExtensionId::new(id)?);
+    perms.upcalls.insert(UpcallKind::Signal);
+    perms.signal_emit.insert(id.to_owned());
+    gw.set_memory_token(token, TokenPolicy::extension(perms))?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signal_emit_enforces_namespace_ownership_payload_cap_exclude_self_and_catalog()
+-> TestResult {
+    let h = Arc::new(TestHarness::new());
+    let gw = Arc::clone(h.kernel.gateway());
+    gw.set_memory_token("tok-op", TokenPolicy::full(SourceId::new("cli:op")?))?;
+    register_signal_ext_token(&gw, "tok-mem", "memory")?;
+    register_signal_ext_token(&gw, "tok-sched", "scheduler")?;
+
+    let mut rt_sub = h
+        .kernel
+        .signals()
+        .subscribe(SignalFilter::topics([SignalTopic::Runtime]));
+
+    // Connect memory with `exclude_self = true` on `*` and declared `signal_specs`.
+    let mem_reg = ExtensionRegistration::new(proto::event::Source::new(
+        SourceId::new("ext:memory")?,
+        "extension",
+    ))
+    .with_signal_filter(SignalFilter::custom(["*"]).with_exclude_self(true))
+    .with_signal_specs(vec![
+        SignalSpec::new("memory.entry.created")
+            .with_description("New durable memory entry stored")
+            .with_payload_schema(json!({ "type": "object" })),
+    ]);
+    let (mem_sess, _mem_rx, Some(mut mem_sub)) = gw.connect_extension("tok-mem", mem_reg).await?
+    else {
+        return Err("expected memory signal subscription".into());
+    };
+
+    let sched_reg = ExtensionRegistration::new(proto::event::Source::new(
+        SourceId::new("ext:scheduler")?,
+        "extension",
+    ))
+    .with_signal_filter(SignalFilter::custom(["memory.*"]));
+    let (sched_sess, _sched_rx, Some(mut sched_sub)) =
+        gw.connect_extension("tok-sched", sched_reg).await?
+    else {
+        return Err("expected scheduler signal subscription".into());
+    };
+
+    // Public `signal.list` exposes registered signal specs and emits RuntimeChangeKind::Signals.
+    let list_resp = ctrl(&gw, "tok-sched", "signal.list", json!({})).await;
+    assert!(list_resp.ok, "{:?}", list_resp.payload);
+    let specs: Vec<proto::SignalSummary> =
+        serde_json::from_value(list_resp.payload["signals"].clone())?;
+    assert_eq!(specs.len(), 1);
+    assert_eq!(specs[0].name, "memory.entry.created");
+    assert_eq!(specs[0].owner, Some(SourceId::new("ext:memory")?));
+    assert!(matches!(
+        rt_sub.try_recv(),
+        Some(SignalRecv::Signal(Signal::RuntimeChanged {
+            kind: RuntimeChangeKind::Signals
+        }))
+    ));
+
+    // Memory emits its own signal -> scheduler receives it, memory suppresses self-echo.
+    let emit_resp = ctrl(
+        &gw,
+        "tok-mem",
+        "signal.emit",
+        json!({ "name": "memory.entry.created", "payload": { "fact": "likes rust" } }),
+    )
+    .await;
+    assert!(emit_resp.ok, "{:?}", emit_resp.payload);
+    let receipt: proto::SignalEmitReceipt = serde_json::from_value(emit_resp.payload)?;
+    assert_eq!(receipt.hop, 0);
+    assert_eq!(receipt.correlation_id, receipt.id);
+    assert!(receipt.delivered_subscribers >= 2);
+    assert!(
+        mem_sub.try_recv().is_none(),
+        "exclude_self must drop self-echo"
+    );
+    match sched_sub.try_recv() {
+        Some(SignalRecv::Signal(Signal::Custom(sig))) => {
+            assert_eq!(sig.id, receipt.id);
+            assert_eq!(sig.name, "memory.entry.created");
+            assert_eq!(
+                sig.source,
+                proto::Actor::Extension {
+                    id: ExtensionId::new("memory")?
+                }
+            );
+            assert_eq!(sig.payload, json!({ "fact": "likes rust" }));
+        }
+        other => return Err(format!("expected custom signal, got {other:?}").into()),
+    }
+
+    // Anti-spoofing & 64 KiB payload cap.
+    let spoof = ctrl(
+        &gw,
+        "tok-sched",
+        "signal.emit",
+        json!({ "name": "memory.entry.created", "payload": {} }),
+    )
+    .await;
+    assert!(!spoof.ok && spoof.payload["code"] == "unauthorized");
+    let oversized = ctrl(
+        &gw,
+        "tok-mem",
+        "signal.emit",
+        json!({ "name": "memory.big", "payload": { "blob": "x".repeat(70_000) } }),
+    )
+    .await;
+    assert!(!oversized.ok && oversized.payload["code"] == "invalid_argument");
+
+    sched_sess.disconnect();
+    mem_sess.disconnect();
+    assert!(gw.list_signal_specs().is_empty());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signal_emit_enforces_causal_hop_limit_and_sliding_rate_limit() -> TestResult {
+    let h = Arc::new(TestHarness::new());
+    let gw = Arc::clone(h.kernel.gateway());
+    gw.set_memory_token("tok-op", TokenPolicy::full(SourceId::new("cli:op")?))?;
+
+    let mut perms = ExtensionPermissions::minimal(ExtensionId::new("reactor")?);
+    perms.signal_emit.insert("reactor".to_owned());
+    gw.set_memory_token("tok-ext", TokenPolicy::extension(perms))?;
+
+    let patch = ctrl(
+        &gw,
+        "tok-op",
+        "config.patch",
+        json!({ "signal_max_hops": 2, "signal_max_emits_per_minute": 3 }),
+    )
+    .await;
+    assert!(patch.ok, "{:?}", patch.payload);
+    assert_eq!(patch.payload["config"]["signal_max_hops"], 2);
+    assert_eq!(patch.payload["config"]["signal_max_emits_per_minute"], 3);
+
+    // Hop 0 -> Hop 1 -> Hop 2 succeed and preserve correlation_id.
+    let r0: proto::SignalEmitReceipt = serde_json::from_value(
+        ctrl(
+            &gw,
+            "tok-ext",
+            "signal.emit",
+            json!({ "name": "reactor.step", "payload": { "n": 0 } }),
+        )
+        .await
+        .payload,
+    )?;
+    let r1: proto::SignalEmitReceipt = serde_json::from_value(
+        ctrl(
+            &gw,
+            "tok-ext",
+            "signal.emit",
+            json!({ "name": "reactor.step", "payload": { "n": 1 }, "parent_signal_id": r0.id }),
+        )
+        .await
+        .payload,
+    )?;
+    let r2: proto::SignalEmitReceipt = serde_json::from_value(
+        ctrl(
+            &gw,
+            "tok-ext",
+            "signal.emit",
+            json!({ "name": "reactor.step", "payload": { "n": 2 }, "parent_signal_id": r1.id }),
+        )
+        .await
+        .payload,
+    )?;
+    assert_eq!((r0.hop, r1.hop, r2.hop), (0, 1, 2));
+    assert_eq!(r1.correlation_id, r0.id);
+    assert_eq!(r2.correlation_id, r0.id);
+
+    // 4th emit within same minute trips deterministic rate limiter (`signal_rate_limited`).
+    let limited = ctrl(
+        &gw,
+        "tok-ext",
+        "signal.emit",
+        json!({ "name": "reactor.step", "payload": {} }),
+    )
+    .await;
+    assert!(!limited.ok && limited.payload["code"] == "signal_rate_limited");
+
+    // Advance ManualClock past 60s window -> rate limit recovers, now Hop 3 trips `signal_hop_limit_exceeded`.
+    h.clock.advance_ms(61_000);
+    let hop_err = ctrl(
+        &gw,
+        "tok-ext",
+        "signal.emit",
+        json!({ "name": "reactor.step", "payload": {}, "parent_signal_id": r2.id }),
+    )
+    .await;
+    assert!(!hop_err.ok && hop_err.payload["code"] == "signal_hop_limit_exceeded");
+
+    // Unknown parent_signal_id is rejected cleanly.
+    let bogus = ctrl(
+        &gw,
+        "tok-ext",
+        "signal.emit",
+        json!({ "name": "reactor.step", "payload": {}, "parent_signal_id": "sig_nonexistent" }),
+    )
+    .await;
+    assert!(!bogus.ok && bogus.payload["code"] == "invalid_argument");
     Ok(())
 }

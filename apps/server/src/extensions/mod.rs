@@ -800,6 +800,14 @@ fn inspect_supervisor_failure(
     if status.generation < target_generation {
         return None;
     }
+    if status.generation > target_generation {
+        return Some(ReadinessOutcome::Failed(
+            status
+                .last_error
+                .clone()
+                .unwrap_or_else(|| "extension process exited prematurely".to_owned()),
+        ));
+    }
     match status.state {
         ExtensionRuntimeState::Degraded | ExtensionRuntimeState::Failed => {
             Some(ReadinessOutcome::Failed(

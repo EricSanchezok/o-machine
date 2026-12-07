@@ -14,6 +14,6 @@ cli_command = "bin/om-workspace"
 pass_env = []
 
 [permissions]
-upcalls = ["capability", "control", "observe"]
+upcalls = ["capability", "control", "signal"]
 control_provide = ["workspace"]
 syscalls = ["storage", "skills"]

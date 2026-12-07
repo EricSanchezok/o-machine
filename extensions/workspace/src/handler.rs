@@ -3,8 +3,8 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Multi-mount [`WorkspaceManager`] implementing [`sdk::ExtensionHandler`] across Capability
-//! Upcalls (`exec`, `proc`, `pull_blob`, `push_blob`), Observe Upcalls (`BotStatus::Closed`
-//! process reaping), and Control Upcalls (`workspace.*`).
+//! Upcalls (`exec`, `proc`, `pull_blob`, `push_blob`), Signal Upcalls (`BotStatus::Closed`
+//! process reaping & `SkillsChanged` sync), and Control Upcalls (`workspace.*`).
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -14,10 +14,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use proto::capability::{AgentExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy};
 use proto::event::Part;
-use proto::observe::{ObserveChannel, ObserveEvent};
+use proto::signal::{Signal, SignalChannel};
 use proto::store::BotStatus;
 use proto::{Actor, BotId, Value};
-use sdk::{ExtensionCallContext, ExtensionHandler, ExtensionHandlerError};
+use sdk::{ExtensionCallContext, ExtensionHandler, ExtensionHandlerError, ExtensionSignalContext};
 use serde_json::json;
 use tracing::info;
 
@@ -407,9 +407,9 @@ impl ExtensionHandler for WorkspaceManager {
         }
     }
 
-    async fn on_observe(&self, event: ObserveEvent) {
-        match event {
-            ObserveEvent::BotStatusChanged {
+    async fn on_signal(&self, signal: Signal, _ctx: ExtensionSignalContext) {
+        match signal {
+            Signal::BotStatusChanged {
                 bot_id,
                 status: BotStatus::Closed,
                 ..
@@ -423,7 +423,7 @@ impl ExtensionHandler for WorkspaceManager {
                     );
                 }
             }
-            ObserveEvent::SkillsChanged { root_sha256 } => {
+            Signal::SkillsChanged { root_sha256 } => {
                 if let Some(syncer) = &self.skill_sync {
                     syncer.request_sync(Some(&root_sha256));
                 }
@@ -432,13 +432,13 @@ impl ExtensionHandler for WorkspaceManager {
         }
     }
 
-    async fn on_observe_lagged(&self, channel: ObserveChannel, skipped: u64) {
-        if channel == ObserveChannel::Fact
+    async fn on_signal_lagged(&self, channel: SignalChannel, skipped: u64) {
+        if channel == SignalChannel::Fact
             && let Some(syncer) = &self.skill_sync
         {
             info!(
                 skipped,
-                "observe fact channel lagged; triggering OMS skill catalog reconcile"
+                "signal fact channel lagged; triggering OMS skill catalog reconcile"
             );
             syncer.request_sync(None);
         }

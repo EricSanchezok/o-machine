@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use proto::event::{Event, EventKind, Part, Priority, Source};
 use proto::hook::BeforeInputPayload;
-use proto::observe::ObserveEvent;
+use proto::signal::Signal;
 use proto::wire::{DataClientFrame, DataServerFrame, StreamFrame};
 use proto::{Actor, SourceId, Value};
 use serde::{Deserialize, Serialize};
@@ -335,9 +335,9 @@ impl Gateway {
         }
     }
 
-    /// Broadcasts an ephemeral [`StreamFrame`] live-mind telemetry slice to connected UI observers.
+    /// Broadcasts an ephemeral [`StreamFrame`] live-mind telemetry slice to connected subscribers.
     pub(crate) fn broadcast_stream(&self, turn_id: u64, frame: &StreamFrame) {
-        self.observe.publish_stream_with(|| ObserveEvent::Stream {
+        self.signals.publish_stream_with(|| Signal::Stream {
             actor: Actor::Foreground,
             turn_id,
             frame: frame.clone(),
@@ -371,10 +371,9 @@ impl Gateway {
 
     /// Delivers a persisted `Timeline::Channel` event point-to-point to all sessions matching its channel `SourceId`.
     pub(crate) fn push_channel_event(&self, event: &Event) -> usize {
-        self.observe
-            .publish_fact_with(|| ObserveEvent::EventAppended {
-                event: event.clone(),
-            });
+        self.signals.publish_fact_with(|| Signal::EventAppended {
+            event: event.clone(),
+        });
         let proto::event::EventStream::Channel(ref target_id) = event.stream else {
             return 0;
         };

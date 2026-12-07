@@ -13,9 +13,9 @@ use clap::{Args, Subcommand, ValueEnum};
 use host::theme::{muted, render_header, success_badge, warning_badge};
 use proto::event::{Part, Priority};
 use proto::identity::FieldPatch;
-use proto::observe::{ObserveEvent, ObserveFilter, ObserveTopic};
+use proto::signal::{Signal, SignalFilter, SignalTopic};
 use proto::store::{BotQuery, BotStatus};
-use proto::wire::{ObserveServerFrame, StreamFrame};
+use proto::wire::{SignalServerFrame, StreamFrame};
 use proto::{BotId, SourceId};
 use sdk::{
     BotPatch, BotPolicy, BotPolicyLayer, BotPolicyPatch, BotSpawnRequest, BotTalkRequest,
@@ -42,7 +42,7 @@ pub enum BotCommand {
     Patch(BotPatchArgs),
     /// Send a direct multimodal message (`0ms` non-blocking) to a specialist bot.
     Talk(BotTalkArgs),
-    /// Watch live reasoning, output, tool calls, and status changes for a specialist bot (`WS /v1/observe`).
+    /// Watch live reasoning, output, tool calls, and status changes for a specialist bot (`WS /v1/signal`).
     Watch(BotWatchArgs),
     /// Stop an actively running specialist bot (remains addressable for future work).
     Stop(BotIdArgs),
@@ -524,13 +524,9 @@ async fn handle_bot_watch(
         )));
     };
     let mode = detect_color_mode();
-    let filter = ObserveFilter::topics([
-        ObserveTopic::Stream,
-        ObserveTopic::Bots,
-        ObserveTopic::Turns,
-    ])
-    .with_bot_ids([bot_id.clone()]);
-    let mut obs = client.connect_observe(filter).await?;
+    let filter = SignalFilter::topics([SignalTopic::Stream, SignalTopic::Bots, SignalTopic::Turns])
+        .with_bot_ids([bot_id.clone()]);
+    let mut sig_stream = client.connect_signals(filter).await?;
 
     if !json_out {
         println!(
@@ -539,7 +535,7 @@ async fn handle_bot_watch(
         );
         println!(
             "{}",
-            muted("Connected to WS /v1/observe (Ctrl-C to stop).", mode)
+            muted("Connected to WS /v1/signal (Ctrl-C to stop).", mode)
         );
     }
 
@@ -550,10 +546,10 @@ async fn handle_bot_watch(
                 if need_newline && !json_out {
                     println!();
                 }
-                obs.close().await;
+                sig_stream.close().await;
                 break;
             }
-            maybe_frame = obs.recv() => {
+            maybe_frame = sig_stream.recv() => {
                 let Some(frame_res) = maybe_frame else {
                     if need_newline && !json_out {
                         println!();
@@ -562,25 +558,25 @@ async fn handle_bot_watch(
                 };
                 let frame = frame_res?;
                 match frame {
-                    ObserveServerFrame::Event { event } => {
-                        let should_exit = args.until_idle && is_resting_bot_status(&event);
+                    SignalServerFrame::Signal { signal } => {
+                        let should_exit = args.until_idle && is_resting_bot_status(&signal);
                         if json_out {
-                            let line = serde_json::to_string(&event).map_err(|err| {
-                                CliError::InvalidArgument(format!("serialize observe event failed: {err}"))
+                            let line = serde_json::to_string(&signal).map_err(|err| {
+                                CliError::InvalidArgument(format!("serialize signal failed: {err}"))
                             })?;
                             println!("{line}");
                         } else {
-                            render_bot_observe_event(&event, &mut need_newline, mode);
+                            render_bot_signal(&signal, &mut need_newline, mode);
                         }
                         if should_exit {
                             if need_newline && !json_out {
                                 println!();
                             }
-                            obs.close().await;
+                            sig_stream.close().await;
                             break;
                         }
                     }
-                    ObserveServerFrame::Lagged { channel, skipped } => {
+                    SignalServerFrame::Lagged { channel, skipped } => {
                         if json_out {
                             let line = serde_json::to_string(&json!({
                                 "type": "lagged",
@@ -588,7 +584,7 @@ async fn handle_bot_watch(
                                 "skipped": skipped,
                             }))
                             .map_err(|err| {
-                                CliError::InvalidArgument(format!("serialize lagged event failed: {err}"))
+                                CliError::InvalidArgument(format!("serialize lagged signal failed: {err}"))
                             })?;
                             println!("{line}");
                         } else {
@@ -599,16 +595,16 @@ async fn handle_bot_watch(
                             println!(
                                 "{}",
                                 warning_badge(
-                                    &format!("Observe stream lagged ({channel:?}): skipped {skipped} events."),
+                                    &format!("Signal stream lagged ({channel:?}): skipped {skipped} signals."),
                                     mode
                                 )
                             );
                         }
                     }
-                    ObserveServerFrame::Subscribed { .. } => {}
-                    ObserveServerFrame::Error { code, message } => {
+                    SignalServerFrame::Subscribed { .. } => {}
+                    SignalServerFrame::Error { code, message } => {
                         return Err(CliError::InvalidArgument(format!(
-                            "observe stream error ({code}): {message}"
+                            "signal stream error ({code}): {message}"
                         )));
                     }
                 }
@@ -618,23 +614,19 @@ async fn handle_bot_watch(
     Ok(())
 }
 
-const fn is_resting_bot_status(event: &ObserveEvent) -> bool {
+const fn is_resting_bot_status(signal: &Signal) -> bool {
     matches!(
-        event,
-        ObserveEvent::BotStatusChanged {
+        signal,
+        Signal::BotStatusChanged {
             status: BotStatus::Idle | BotStatus::Failed | BotStatus::Cancelled | BotStatus::Closed,
             ..
         }
     )
 }
 
-fn render_bot_observe_event(
-    event: &ObserveEvent,
-    need_newline: &mut bool,
-    mode: host::theme::ColorMode,
-) {
-    match event {
-        ObserveEvent::Stream { frame, .. } => match frame {
+fn render_bot_signal(signal: &Signal, need_newline: &mut bool, mode: host::theme::ColorMode) {
+    match signal {
+        Signal::Stream { frame, .. } => match frame {
             StreamFrame::Text { text } => {
                 print!("{text}");
                 let _ = io::stdout().flush();
@@ -677,7 +669,7 @@ fn render_bot_observe_event(
                 }
             }
         },
-        ObserveEvent::BotStatusChanged {
+        Signal::BotStatusChanged {
             status,
             status_note,
             ..
@@ -700,7 +692,7 @@ fn render_bot_observe_event(
                 )
             );
         }
-        ObserveEvent::TurnFinished {
+        Signal::TurnFinished {
             turn_id,
             aborted,
             final_event_id,

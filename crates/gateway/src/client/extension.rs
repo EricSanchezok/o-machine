@@ -14,7 +14,7 @@ use proto::cancel::CancelToken;
 use proto::capability::CapabilityGroup;
 use proto::event::Part;
 use proto::hook::HookOutput;
-use proto::observe::ObserveFilter;
+use proto::signal::SignalFilter;
 use proto::skill::RemoteSkillSpec;
 use proto::wire::{ExtensionClientFrame, ExtensionRegistration, ExtensionServerFrame};
 use serde_json::json;
@@ -139,16 +139,16 @@ impl ExtensionSender {
         .await
     }
 
-    /// Dynamically updates or clears (`None`) the live `ObserveFilter` (persisted across reconnects).
-    pub async fn subscribe_observe(&self, filter: Option<ObserveFilter>) -> Result<()> {
+    /// Dynamically updates or clears (`None`) the live `SignalFilter` (persisted across reconnects).
+    pub async fn subscribe_signals(&self, filter: Option<SignalFilter>) -> Result<()> {
         if let ExtensionSenderInner::Resilient { registration, .. } = &self.inner {
             let mut guard = registration
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.inner.observe.clone_from(&filter);
+            guard.inner.signal_filter.clone_from(&filter);
             guard.generation = guard.generation.wrapping_add(1);
         }
-        self.send_frame(ExtensionClientFrame::ObserveSubscribe { filter })
+        self.send_frame(ExtensionClientFrame::SignalSubscribe { filter })
             .await
     }
 
@@ -305,7 +305,7 @@ impl ExtensionConnection {
 pub enum ExtensionEvent {
     /// Connected and received server `Registered` confirmation with monotonic `epoch`.
     Registered { epoch: u64, reconnected: bool },
-    /// Server dispatched a `Capability*`, `Hook*`, `Observe*`, or `Control*` frame.
+    /// Server dispatched a `Capability*`, `Hook*`, `Signal*`, or `Control*` frame.
     Frame(ExtensionServerFrame),
     /// Connection dropped (with diagnostic reason and whether automatic reconnect will proceed).
     Disconnected { error: String, will_retry: bool },
@@ -314,7 +314,7 @@ pub enum ExtensionEvent {
 }
 
 /// Self-healing Extension Plane client that automatically reconnects with Exponential Backoff +
-/// Full Jitter and re-registers its latest capability groups, hooks, observe filter, and control namespaces.
+/// Full Jitter and re-registers its latest capability groups, hooks, signal filter, and control namespaces.
 pub struct ResilientExtensionConnection {
     sender: ExtensionSender,
     events_rx: mpsc::Receiver<ExtensionEvent>,
@@ -530,14 +530,14 @@ async fn reconcile_mid_handshake_updates(
         (guard.generation != snap_gen).then(|| {
             (
                 guard.inner.capability_groups.clone(),
-                guard.inner.observe.clone(),
+                guard.inner.signal_filter.clone(),
             )
         })
     };
     if let Some((groups, filter)) = maybe_latest {
         conn.send_frame(&ExtensionClientFrame::CapabilitiesSync { groups })
             .await?;
-        conn.send_frame(&ExtensionClientFrame::ObserveSubscribe { filter })
+        conn.send_frame(&ExtensionClientFrame::SignalSubscribe { filter })
             .await?;
     }
     Ok(())

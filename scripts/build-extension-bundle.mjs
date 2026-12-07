@@ -278,6 +278,7 @@ function buildPermissionsObject(perms = {}) {
     'hook_points',
     'control_provide',
     'control_call',
+    'signal_emit',
     'inference_models',
   ]) {
     if (Array.isArray(perms[field]) && perms[field].length > 0) {

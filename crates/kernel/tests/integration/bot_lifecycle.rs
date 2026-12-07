@@ -1413,13 +1413,13 @@ async fn bot_policy_enforces_layered_and_capabilities_context_isolation_and_runt
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn non_roster_bot_failure_suppresses_foreground_alert() -> TestResult {
     use kernel::store::BotPolicy;
-    use proto::observe::{ObserveEvent, ObserveFilter, ObserveTopic};
+    use proto::signal::{Signal, SignalFilter, SignalTopic};
 
     let h = TestHarness::new();
     let mut sub = h
         .kernel
-        .observe()
-        .subscribe(ObserveFilter::topics([ObserveTopic::Bots]));
+        .signals()
+        .subscribe(SignalFilter::topics([SignalTopic::Bots]));
 
     h.oracle.push_step(
         "bot",
@@ -1454,14 +1454,14 @@ async fn non_roster_bot_failure_suppresses_foreground_alert() -> TestResult {
         .ok_or("missing failed bot")?;
     assert_eq!(saved.status, BotStatus::Failed);
 
-    // ObserveBus still broadcasts BotStatus::Failed...
+    // SignalBus still broadcasts BotStatus::Failed...
     let mut saw_failed_event = false;
-    while let Ok(kernel::observe::ObserveRecv::Event(ev)) =
+    while let Ok(kernel::signal::SignalRecv::Signal(ev)) =
         tokio::time::timeout(std::time::Duration::from_millis(20), sub.recv()).await
     {
         if matches!(
             ev,
-            ObserveEvent::BotStatusChanged {
+            Signal::BotStatusChanged {
                 ref bot_id,
                 status: BotStatus::Failed,
                 ..

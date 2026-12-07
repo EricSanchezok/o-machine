@@ -784,7 +784,7 @@ async fn security_headers_probes_and_blob_403_and_ws_cap_are_enforced() -> TestR
     // 6. max_ws_connections = 1 sheds 2nd concurrent WS with 429 + Retry-After.
     let conn1 = rig.client(TOKEN_DATA)?.connect_data("cli").await?;
     let Err(conn2_err) = admin
-        .connect_observe(proto::observe::ObserveFilter::default())
+        .connect_signals(proto::signal::SignalFilter::default())
         .await
     else {
         return Err("expected 2nd concurrent WS to fail with 429".into());

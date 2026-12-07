@@ -14,7 +14,7 @@ use proto::Actor;
 use proto::capability::CapabilityCall;
 use proto::event::{Event, EventKind, Part, Priority, Source};
 use proto::identity::FieldPatch;
-use proto::observe::ObserveEvent;
+use proto::signal::Signal;
 use proto::wire::StreamFrame;
 use proto::{BotId, SourceId};
 use serde_json::json;
@@ -28,12 +28,12 @@ use crate::capability::{Caller, CapabilityRegistry, RunBudget};
 use crate::clock::Clock;
 use crate::error::{KernelError, Result};
 use crate::hook::HookRegistry;
-use crate::observe::ObserveBus;
 use crate::oracle::{Context, GenerateRequest, InferCaller, InferDelta, ModelSpec, Oracle};
 use crate::runtime::{
     Envelope, LiveConfig, LiveConfigSnapshot, PriorityInbox, TurnDeps, TurnHost, TurnOutcome,
     format_source_header, prepend_attribution, run_turn, validate_non_empty_parts,
 };
+use crate::signal::SignalBus;
 use crate::skill::SkillRegistry;
 use crate::store::{
     AppendOutcome, BlobStore, BotAnchor, BotPage, BotPatch, BotPolicy, BotQuery, BotRecord,
@@ -91,7 +91,7 @@ pub(crate) struct BotPoolInit {
     pub(crate) max_concurrent_bots: usize,
     pub(crate) live_config: Arc<LiveConfig>,
     pub(crate) hooks: Arc<HookRegistry>,
-    pub(crate) observe: Arc<ObserveBus>,
+    pub(crate) signals: Arc<SignalBus>,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) events: Arc<dyn EventStore>,
     pub(crate) bots: Arc<dyn BotStore>,
@@ -147,7 +147,7 @@ struct ActiveBotHandle {
 pub struct BotPool {
     live_config: Arc<LiveConfig>,
     hooks: Arc<HookRegistry>,
-    observe: Arc<ObserveBus>,
+    signals: Arc<SignalBus>,
     clock: Arc<dyn Clock>,
     events: Arc<dyn EventStore>,
     bots: Arc<dyn BotStore>,
@@ -184,7 +184,7 @@ impl BotPool {
         Self {
             live_config: init.live_config,
             hooks: init.hooks,
-            observe: init.observe,
+            signals: init.signals,
             clock: init.clock,
             events: init.events,
             bots: init.bots,
@@ -1059,13 +1059,12 @@ impl BotPool {
     }
 
     fn publish_bot_status(&self, record: &BotRecord, status: BotStatus, note: Option<&str>) {
-        self.observe
-            .publish_fact_with(|| ObserveEvent::BotStatusChanged {
-                bot_id: record.id.clone(),
-                name: record.name.clone(),
-                status,
-                status_note: note.map(str::to_owned),
-            });
+        self.signals.publish_fact_with(|| Signal::BotStatusChanged {
+            bot_id: record.id.clone(),
+            name: record.name.clone(),
+            status,
+            status_note: note.map(str::to_owned),
+        });
     }
 
     fn bot_actor(record: &BotRecord) -> Actor {
@@ -1083,7 +1082,7 @@ impl BotPool {
         turn_id: u64,
         build: impl FnOnce() -> StreamFrame,
     ) {
-        self.observe.publish_stream_with(|| ObserveEvent::Stream {
+        self.signals.publish_stream_with(|| Signal::Stream {
             actor: Self::bot_actor(record),
             turn_id,
             frame: build(),
@@ -1097,13 +1096,12 @@ impl BotPool {
         aborted: bool,
         final_event_id: Option<u64>,
     ) {
-        self.observe
-            .publish_fact_with(|| ObserveEvent::TurnFinished {
-                actor: Self::bot_actor(record),
-                turn_id,
-                aborted,
-                final_event_id,
-            });
+        self.signals.publish_fact_with(|| Signal::TurnFinished {
+            actor: Self::bot_actor(record),
+            turn_id,
+            aborted,
+            final_event_id,
+        });
     }
 
     async fn finalize_bot_run(
@@ -1301,13 +1299,11 @@ impl BotTurnHost<'_> {
     }
 
     fn publish_stream(&self, build: impl FnOnce() -> StreamFrame) {
-        self.pool
-            .observe
-            .publish_stream_with(|| ObserveEvent::Stream {
-                actor: self.actor(),
-                turn_id: self.turn_id,
-                frame: build(),
-            });
+        self.pool.signals.publish_stream_with(|| Signal::Stream {
+            actor: self.actor(),
+            turn_id: self.turn_id,
+            frame: build(),
+        });
     }
     async fn persist_envelopes(&mut self, envelopes: Vec<Envelope>) -> Result<Vec<Event>> {
         let mut committed = Vec::with_capacity(envelopes.len());
@@ -1329,8 +1325,8 @@ impl BotTurnHost<'_> {
                 parts: env.parts,
             });
             self.pool
-                .observe
-                .publish_fact_with(|| ObserveEvent::EventAppended { event: ev.clone() });
+                .signals
+                .publish_fact_with(|| Signal::EventAppended { event: ev.clone() });
             committed.push(ev);
         }
         if let Some(anchor) = &self.record.anchor {
@@ -1372,7 +1368,7 @@ impl TurnHost for BotTurnHost<'_> {
     }
 
     fn on_capability_calls(&self, calls: &[CapabilityCall]) {
-        if self.pool.observe.stream_subscriber_count() == 0 {
+        if self.pool.signals.stream_subscriber_count() == 0 {
             return;
         }
         for call in calls {
@@ -1406,8 +1402,8 @@ impl TurnHost for BotTurnHost<'_> {
             .await?
             .into_event();
         self.pool
-            .observe
-            .publish_fact_with(|| ObserveEvent::EventAppended { event: ev.clone() });
+            .signals
+            .publish_fact_with(|| Signal::EventAppended { event: ev.clone() });
         Ok(ev)
     }
 

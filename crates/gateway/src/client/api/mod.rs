@@ -13,6 +13,7 @@ mod inference;
 mod oracle;
 mod runtime;
 mod secrets;
+mod signals;
 mod skills;
 mod slots;
 mod state;
@@ -40,7 +41,6 @@ pub use proto::control::{
     TimelineSubmitRequest,
 };
 pub use proto::identity::{IdentitySignRequest, IdentitySignature};
-pub use proto::observe::RuntimeChangeKind;
 pub use proto::oracle::{
     CatalogModelSummary, CatalogProviderSummary, CatalogRefreshResult, DraftProviderProbe,
     InferenceGenerateRequest, InferenceGenerateResult, ModelOverride, ModelPricing,
@@ -55,6 +55,9 @@ pub use proto::policy::{
     BotPolicy, BotPolicyLayer, BotPolicyPatch, CapabilitySelector, HookSelector,
     MOUNT_POLICY_LAYER, PolicyRule, SkillSelector, SlotSelector,
 };
+pub use proto::signal::{
+    RuntimeChangeKind, SignalEmitReceipt, SignalEmitRequest, SignalSpec, SignalSummary,
+};
 pub use proto::skill::{
     IGNORED_SKILL_ENTRIES, RemoteSkillSpec, ResolvedSkillMetadata, SkillFile, SkillFrontmatter,
     SkillListResponse, SkillPutFile, SkillPutRequest, SkillRecord, SkillSummary,
@@ -63,6 +66,7 @@ pub use proto::skill::{
 pub use proto::store::BotPatch;
 pub use runtime::{ConfigApi, RuntimeApi};
 pub use secrets::SecretsApi;
+pub use signals::SignalsApi;
 pub use skills::{LocalSkillFile, SkillPutTreeOutcome, SkillsApi};
 pub use slots::SlotsApi;
 pub use state::StateApi;
@@ -106,6 +110,12 @@ impl OMachineClient {
     #[inline]
     pub const fn slots(&self) -> SlotsApi<'_> {
         SlotsApi(self)
+    }
+
+    /// Returns the Signal Bus Control Plane sub-client (`signal.list`, `signal.emit`).
+    #[inline]
+    pub const fn signals(&self) -> SignalsApi<'_> {
+        SignalsApi(self)
     }
 
     /// Returns the cloud-authoritative Skill catalog sub-client (`skill.*`).
@@ -215,6 +225,10 @@ pub(super) fn control_failure_error(op: &str, payload: &Value) -> GatewayError {
             GatewayError::NotFound(msg.to_owned())
         }
         Some("control_timeout" | "capability_timeout") => GatewayError::Timeout(msg.to_owned()),
+        Some("signal_rate_limited") => GatewayError::RateLimited {
+            retry_after_secs: None,
+            message: msg.to_owned(),
+        },
         _ => GatewayError::Http {
             status: 400,
             message: format!("{op}: {msg}"),

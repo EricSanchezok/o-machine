@@ -32,7 +32,7 @@ use om_ext_workspace::{
 };
 use proto::SourceId;
 use proto::event::Source;
-use proto::observe::{ObserveFilter, ObserveTopic};
+use proto::signal::{SignalFilter, SignalTopic};
 use proto::wire::{EXTENSION_PROTOCOL_VERSION, ExtensionRegistration};
 use sdk::daemon::run_extension_daemon;
 use sdk::{ClientConfig, ExtensionClient, ExtensionClientConfig, OMachineClient};
@@ -287,11 +287,11 @@ async fn run_serve(args: ServeArgs, workdir_explicit_cli: bool) -> Result<()> {
     } else {
         Vec::new()
     };
-    let mut observe_topics = vec![ObserveTopic::Skills];
+    let mut signal_topics = vec![SignalTopic::Skills];
     if args.reap_on_bot_close {
-        observe_topics.push(ObserveTopic::Bots);
+        signal_topics.push(SignalTopic::Bots);
     }
-    let observe = Some(ObserveFilter::topics(observe_topics));
+    let signal_filter = Some(SignalFilter::topics(signal_topics));
 
     let registration = ExtensionRegistration {
         protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
@@ -299,7 +299,8 @@ async fn run_serve(args: ServeArgs, workdir_explicit_cli: bool) -> Result<()> {
         capability_groups: manager.capability_groups(),
         skills: Vec::new(),
         hooks: Vec::new(),
-        observe,
+        signal_filter,
+        signal_specs: Vec::new(),
         control_services,
     };
 

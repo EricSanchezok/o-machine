@@ -4,11 +4,11 @@
 
 //! High-level ergonomic [`ExtensionClient`] runtime built on [`OMachineClient`] and
 //! [`ResilientExtensionConnection`], featuring bounded concurrency, strict FIFO single-consumer
-//! dual-channel `Observe` delivery with overflow folding, panic-isolated Upcall handlers,
-//! non-blocking `on_registered`, cooperative cancellation (`*Cancel`), and liveness heartbeats
-//! (`*Progress`).
+//! tri-channel `Signal` delivery (`Fact > Custom > Stream`) with overflow folding,
+//! panic-isolated Upcall handlers, non-blocking `on_registered`, cooperative cancellation
+//! (`*Cancel`), and liveness heartbeats (`*Progress`).
 
-mod observe;
+mod signal;
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -16,33 +16,33 @@ use std::sync::{Arc, RwLock};
 use async_trait::async_trait;
 use gateway::{
     CancelToken, ExtensionEvent, ExtensionSender, OMachineClient, ResilientExtensionConnection,
-    Result,
+    Result, SignalEmitReceipt, SignalEmitRequest,
 };
 use proto::capability::CapabilityGroup;
 use proto::event::Part;
 use proto::hook::{HookInput, HookOutput};
-use proto::observe::{ObserveChannel, ObserveEvent, ObserveFilter};
+use proto::signal::{Signal, SignalChannel, SignalFilter};
 use proto::skill::RemoteSkillSpec;
 use proto::wire::{ExtensionRegistration, ExtensionServerFrame};
 use proto::{Actor, BotId, Value};
 use tokio::sync::Semaphore;
 
-use observe::ObserveQueue;
+use signal::SignalQueue;
 
 /// Operational backpressure and concurrency limits for [`ExtensionClient`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExtensionClientConfig {
     /// Maximum concurrent in-flight Upcall invocations (`Capability` + `Hook` + `Control`; default `64`).
     pub max_concurrency: usize,
-    /// Bounded FIFO queue depth for `Observe` events before folding overflow into `ObserveLagged` (default `512`).
-    pub observe_queue_capacity: usize,
+    /// Bounded FIFO queue depth per `SignalChannel` before folding overflow into `SignalLagged` (default `512`).
+    pub signal_queue_capacity: usize,
 }
 
 impl Default for ExtensionClientConfig {
     fn default() -> Self {
         Self {
             max_concurrency: 64,
-            observe_queue_capacity: 512,
+            signal_queue_capacity: 512,
         }
     }
 }
@@ -167,6 +167,17 @@ impl ExtensionCallContext {
             .await
     }
 
+    /// Emits a custom broadcast signal on the unified `SignalBus` via Control Plane `signal.emit`.
+    ///
+    /// Requires the extension's `signal_emit` manifest permission to authorize the signal namespace.
+    pub async fn emit_signal(
+        &self,
+        name: impl Into<String>,
+        payload: Value,
+    ) -> Result<SignalEmitReceipt> {
+        self.omachine.signals().emit_simple(name, payload).await
+    }
+
     /// Emits a liveness heartbeat resetting the server's sliding idle timeout for this invocation.
     pub async fn progress(&self, message: Option<String>) -> Result<()> {
         match self.kind {
@@ -182,6 +193,61 @@ impl ExtensionCallContext {
             }
             CallKind::Control => Ok(()),
         }
+    }
+}
+
+/// Execution context supplied to [`ExtensionHandler::on_signal`] callbacks.
+///
+/// Automatically tracks the triggering [`Signal::Custom`] ID so calling
+/// [`Self::emit_signal`] propagates `parent_signal_id` for hop-limit and causal-chain tracking.
+#[derive(Clone)]
+pub struct ExtensionSignalContext {
+    omachine: OMachineClient,
+    parent_signal_id: Option<String>,
+}
+
+impl ExtensionSignalContext {
+    pub(super) const fn new(omachine: OMachineClient, parent_signal_id: Option<String>) -> Self {
+        Self {
+            omachine,
+            parent_signal_id,
+        }
+    }
+
+    /// Returns the authenticated [`OMachineClient`] for host Syscalls and Control Plane APIs.
+    #[inline]
+    pub fn omachine(&self) -> &OMachineClient {
+        &self.omachine
+    }
+
+    /// Returns the triggering custom signal's server-assigned ID when reacting to [`Signal::Custom`].
+    #[inline]
+    #[must_use]
+    pub fn parent_signal_id(&self) -> Option<&str> {
+        self.parent_signal_id.as_deref()
+    }
+
+    /// Emits a custom signal, automatically propagating `parent_signal_id` when reacting to
+    /// [`Signal::Custom`].
+    pub async fn emit_signal(
+        &self,
+        name: impl Into<String>,
+        payload: Value,
+    ) -> Result<SignalEmitReceipt> {
+        self.omachine
+            .signals()
+            .emit(&SignalEmitRequest {
+                name: name.into(),
+                payload,
+                parent_signal_id: self.parent_signal_id.clone(),
+            })
+            .await
+    }
+
+    /// Invokes any Control Plane RPC (including another extension's `<namespace>.<action>`)
+    /// from within a signal handler.
+    pub async fn call_control(&self, op: &str, payload: Value) -> Result<Value> {
+        self.omachine.control_ok(op, payload).await
     }
 }
 
@@ -216,11 +282,12 @@ pub trait ExtensionHandler: Send + Sync + 'static {
         )))
     }
 
-    /// Upcall #3: receives an asynchronous post-commit or live-stream [`ObserveEvent`] in strict FIFO order.
-    async fn on_observe(&self, _event: ObserveEvent) {}
+    /// Upcall #3: receives a post-commit fact, custom broadcast, or live-stream [`Signal`]
+    /// in strict per-channel FIFO order (`Fact > Custom > Stream`).
+    async fn on_signal(&self, _signal: Signal, _ctx: ExtensionSignalContext) {}
 
-    /// Upcall #3: notified when the server ring or client observe queue on `channel` skipped `skipped` events.
-    async fn on_observe_lagged(&self, _channel: ObserveChannel, _skipped: u64) {}
+    /// Upcall #3: notified when the server ring or client signal queue on `channel` skipped `skipped` signals.
+    async fn on_signal_lagged(&self, _channel: SignalChannel, _skipped: u64) {}
 
     /// Upcall #4: handles an authenticated `<namespace>.<action>` Control Plane RPC.
     async fn invoke_control(
@@ -270,7 +337,7 @@ impl ExtensionClient {
         &self.omachine
     }
 
-    /// Returns a cloneable [`ExtensionSender`] for out-of-band `sync_capabilities` or `subscribe_observe`.
+    /// Returns a cloneable [`ExtensionSender`] for out-of-band `sync_capabilities` or `subscribe_signals`.
     #[inline]
     pub fn sender(&self) -> ExtensionSender {
         self.conn.sender()
@@ -286,12 +353,12 @@ impl ExtensionClient {
         self.conn.sender().sync_skills(skills).await
     }
 
-    /// Dynamically updates or disables (`None`) this extension's live `ObserveFilter`.
-    pub async fn subscribe_observe(&self, filter: Option<ObserveFilter>) -> Result<()> {
-        self.conn.sender().subscribe_observe(filter).await
+    /// Dynamically updates or disables (`None`) this extension's live [`SignalFilter`].
+    pub async fn subscribe_signals(&self, filter: Option<SignalFilter>) -> Result<()> {
+        self.conn.sender().subscribe_signals(filter).await
     }
 
-    /// Runs the bounded Upcall dispatch loop and sequential FIFO `Observe` worker against `handler`
+    /// Runs the bounded Upcall dispatch loop and sequential FIFO `Signal` worker against `handler`
     /// until `shutdown` fires or the connection permanently closes.
     pub async fn run<H: ExtensionHandler>(mut self, handler: Arc<H>, shutdown: CancelToken) {
         let inflight: Arc<RwLock<HashMap<String, CancelToken>>> =
@@ -304,9 +371,10 @@ impl ExtensionClient {
             inflight: Arc::clone(&inflight),
             semaphore: Arc::new(Semaphore::new(self.config.max_concurrency.max(1))),
         };
-        let observe_queue = ObserveQueue::spawn(
+        let signal_queue = SignalQueue::spawn(
             Arc::clone(&handler),
-            self.config.observe_queue_capacity.max(1),
+            self.omachine.clone(),
+            self.config.signal_queue_capacity.max(1),
             shutdown.clone(),
         );
 
@@ -320,7 +388,7 @@ impl ExtensionClient {
             match event {
                 ExtensionEvent::Registered { epoch, reconnected } => {
                     // H7: Run `on_registered` off the transport recv loop so handlers invoking
-                    // `sync_capabilities` or `subscribe_observe` cannot deadlock the socket pump.
+                    // `sync_capabilities` or `subscribe_signals` cannot deadlock the socket pump.
                     let h = Arc::clone(&handler);
                     tokio::spawn(async move {
                         h.on_registered(epoch, reconnected).await;
@@ -337,14 +405,14 @@ impl ExtensionClient {
                     break;
                 }
                 ExtensionEvent::Frame(frame) => {
-                    dispatch_inbound_frame(frame, &dispatch_ctx, &observe_queue);
+                    dispatch_inbound_frame(frame, &dispatch_ctx, &signal_queue);
                 }
             }
         }
 
         cancel_all_inflight(&inflight);
         self.conn.close();
-        observe_queue.shutdown().await;
+        signal_queue.shutdown().await;
     }
 }
 
@@ -420,7 +488,7 @@ impl Drop for InflightGuard {
 fn dispatch_inbound_frame<H: ExtensionHandler>(
     frame: ExtensionServerFrame,
     ctx: &UpcallDispatchCtx<H>,
-    observe: &ObserveQueue,
+    signals: &SignalQueue,
 ) {
     match frame {
         ExtensionServerFrame::Registered { .. } | ExtensionServerFrame::Shutdown { .. } => {}
@@ -486,9 +554,9 @@ fn dispatch_inbound_frame<H: ExtensionHandler>(
                 tok.cancel();
             }
         }
-        ExtensionServerFrame::ObserveEvent { event } => observe.enqueue_event(event),
-        ExtensionServerFrame::ObserveLagged { channel, skipped } => {
-            observe.enqueue_lagged(channel, skipped);
+        ExtensionServerFrame::Signal { signal } => signals.enqueue_signal(signal),
+        ExtensionServerFrame::SignalLagged { channel, skipped } => {
+            signals.enqueue_lagged(channel, skipped);
         }
     }
 }

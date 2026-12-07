@@ -10,16 +10,16 @@ use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use kernel::gateway::{Gateway, TokenPolicy};
-use kernel::observe::ObserveRecv;
 use kernel::oracle::Oracle;
 use kernel::runtime::{Envelope, PriorityInbox};
+use kernel::signal::SignalRecv;
 use kernel::store::{
     AppendOutcome, BlobStore, BotStore, EventStore, NewEvent, StateStore, Timeline,
 };
 use kernel::telemetry::Telemetry;
 use kernel::{Clock, Kernel, KernelDeps, KernelError, ManualClock, StoreErrorKind};
 use proto::event::{Event, EventKind, EventStream, Part, Priority, Source};
-use proto::observe::{ObserveEvent, ObserveFilter, ObserveTopic};
+use proto::signal::{Signal, SignalFilter, SignalTopic};
 use proto::wire::{ControlRequest, DataClientFrame, DataServerFrame, StreamFrame};
 use proto::{Actor, BotId, ExtensionId, ExtensionPermissions, SourceId, SyscallScope};
 use serde_json::json;
@@ -1147,8 +1147,8 @@ async fn bot_control_enforces_source_attribution_syscall_scope_and_isolated_live
     let op_bot_id = ctl_spawn_bot(&h, "tok-op", "coder-a", "Auth specialist").await?;
     let ext_bot_id = ctl_spawn_bot(&h, "tok-orch", "coder-b", "Docs specialist").await?;
 
-    let mut sub_op = h.kernel.observe().subscribe(
-        ObserveFilter::topics([ObserveTopic::Stream, ObserveTopic::Turns])
+    let mut sub_op = h.kernel.signals().subscribe(
+        SignalFilter::topics([SignalTopic::Stream, SignalTopic::Turns])
             .with_bot_ids([op_bot_id.clone()]),
     );
     h.oracle.push_step(
@@ -1207,7 +1207,7 @@ async fn assert_bot_attribution_and_stream_isolation(
     h: &TestHarness,
     op_bot_id: &BotId,
     ext_bot_id: &BotId,
-    sub_op: &mut kernel::observe::ObserveSubscription,
+    sub_op: &mut kernel::signal::SignalSubscription,
     data_rx: &mut tokio::sync::mpsc::Receiver<DataServerFrame>,
 ) -> TestResult {
     // Verify authentic Source headers on both bot timelines (never forged `[from: foreground]`).
@@ -1231,14 +1231,14 @@ async fn assert_bot_attribution_and_stream_isolation(
     let ext_text = ext_parts[0].as_text().unwrap_or("");
     assert!(ext_text.starts_with("[source: ext:orch (extension)]"));
 
-    // Drain filtered Observe subscription for op_bot: sees op_bot chunks + End + TurnFinished (matching non-zero turn_id) and ZERO ext_bot events.
+    // Drain filtered Signal subscription for op_bot: sees op_bot chunks + End + TurnFinished (matching non-zero turn_id) and ZERO ext_bot signals.
     let mut streamed_text = String::new();
     let mut stream_end_turn = None;
     let mut finished_turn = None;
-    while let Some(ObserveRecv::Event(ev)) = sub_op.try_recv() {
+    while let Some(SignalRecv::Signal(ev)) = sub_op.try_recv() {
         assert_eq!(ev.bot_id(), Some(op_bot_id.as_str()));
         match ev {
-            ObserveEvent::Stream {
+            Signal::Stream {
                 actor: Actor::Bot { id, .. },
                 turn_id,
                 frame,
@@ -1254,7 +1254,7 @@ async fn assert_bot_attribution_and_stream_isolation(
                     _ => {}
                 }
             }
-            ObserveEvent::TurnFinished {
+            Signal::TurnFinished {
                 actor: Actor::Bot { id, .. },
                 turn_id,
                 aborted,
@@ -1264,7 +1264,7 @@ async fn assert_bot_attribution_and_stream_isolation(
                 assert!(!aborted);
                 finished_turn = Some(turn_id);
             }
-            other => return Err(format!("unexpected filtered observe event: {other:?}").into()),
+            other => return Err(format!("unexpected filtered signal: {other:?}").into()),
         }
     }
     assert_eq!(streamed_text, "chunk-1 chunk-2");
@@ -1598,12 +1598,12 @@ async fn identity_sign_enforces_scope_pins_source_and_verifies_offline() -> Test
 }
 
 fn drain_runtime_kinds(
-    sub: &mut kernel::observe::ObserveSubscription,
-) -> std::collections::BTreeSet<proto::observe::RuntimeChangeKind> {
+    sub: &mut kernel::signal::SignalSubscription,
+) -> std::collections::BTreeSet<proto::signal::RuntimeChangeKind> {
     let mut seen = std::collections::BTreeSet::new();
-    while let Some(kernel::observe::ObserveRecv::Event(
-        proto::observe::ObserveEvent::RuntimeChanged { kind },
-    )) = sub.try_recv()
+    while let Some(kernel::signal::SignalRecv::Signal(proto::signal::Signal::RuntimeChanged {
+        kind,
+    })) = sub.try_recv()
     {
         seen.insert(kind);
     }
@@ -1658,29 +1658,28 @@ async fn setup_introspection_tokens(h: &TestHarness) -> TestResult {
 }
 
 #[tokio::test]
-async fn status_namespaces_capability_groups_runtime_events_and_readonly_observe_stream()
--> TestResult {
+async fn status_namespaces_capability_groups_runtime_signals_and_signal_stream() -> TestResult {
     use proto::ORACLE_CONTROL_NAMESPACE;
     use proto::capability::AgentExposure;
     use proto::control::{CapabilitySnapshot, StatusSnapshot};
-    use proto::observe::{ObserveFilter, ObserveTopic, RuntimeChangeKind};
+    use proto::signal::{RuntimeChangeKind, SignalFilter, SignalTopic};
 
     let h = TestHarness::new();
     setup_introspection_tokens(&h).await?;
     let gw = h.kernel.gateway();
 
     assert!(
-        gw.open_observe_stream("tok-data", ObserveFilter::all())
+        gw.open_signal_stream("tok-data", SignalFilter::all())
             .is_err()
     );
     assert!(
-        gw.open_observe_stream("tok-ext", ObserveFilter::all())
+        gw.open_signal_stream("tok-ext", SignalFilter::all())
             .is_err()
     );
     let (mut obs_a, revoked_a, src_a) =
-        gw.open_observe_stream("tok-admin", ObserveFilter::topics([ObserveTopic::Runtime]))?;
+        gw.open_signal_stream("tok-admin", SignalFilter::topics([SignalTopic::Runtime]))?;
     let (mut obs_b, revoked_b, src_b) =
-        gw.open_observe_stream("tok-admin", ObserveFilter::topics([ObserveTopic::Runtime]))?;
+        gw.open_signal_stream("tok-admin", SignalFilter::topics([SignalTopic::Runtime]))?;
     assert_eq!(src_a, SourceId::new("desktop:mac")?);
     assert_eq!(src_a, src_b);
 
@@ -1761,7 +1760,7 @@ async fn status_namespaces_capability_groups_runtime_events_and_readonly_observe
     .await;
     assert!(!secret_denied.ok);
 
-    // Revoking token immediately fires cancellation tokens on every open observe stream.
+    // Revoking token immediately fires cancellation tokens on every open signal stream.
     assert!(!revoked_a.is_cancelled());
     assert!(!revoked_b.is_cancelled());
     assert!(gw.revoke_token("admin-1").await?);
@@ -1865,11 +1864,9 @@ async fn token_create_rotate_expiry_last_used_and_status_platform() -> TestResul
     assert!(gw.authenticate(&rotated_grace.token).is_ok());
     assert_eq!(gw.purge_expired_tokens().await?, 1);
 
-    // Default `grace_secs = 0` immediately revokes the previous secret and cancels observe streams.
-    let (_sub, obs_revoked, _) = gw.open_observe_stream(
-        &rotated_grace.token,
-        proto::observe::ObserveFilter::default(),
-    )?;
+    // Default `grace_secs = 0` immediately revokes the previous secret and cancels signal streams.
+    let (_sub, obs_revoked, _) =
+        gw.open_signal_stream(&rotated_grace.token, proto::signal::SignalFilter::default())?;
     assert!(!obs_revoked.is_cancelled());
     let immediate_resp = ctl(&h, &rotated_grace.token, "token.rotate", json!({})).await;
     assert!(immediate_resp.ok, "{:?}", immediate_resp.payload);
@@ -2022,7 +2019,7 @@ async fn token_put_eviction_and_dedicated_auth_maintenance_work() -> TestResult 
     .await?;
 
     let (_sub, obs_revoked, _) =
-        gw.open_observe_stream("tok-ctl-only", proto::observe::ObserveFilter::default())?;
+        gw.open_signal_stream("tok-ctl-only", proto::signal::SignalFilter::default())?;
     assert!(!obs_revoked.is_cancelled());
     let replace_resp = ctl(
         &h,
@@ -2052,7 +2049,7 @@ async fn token_put_eviction_and_dedicated_auth_maintenance_work() -> TestResult 
         })
         .await?;
     let (_sub2, exp_obs_revoked, _) =
-        gw.open_observe_stream(&exp_full.token, proto::observe::ObserveFilter::default())?;
+        gw.open_signal_stream(&exp_full.token, proto::signal::SignalFilter::default())?;
     let kernel_task = {
         let kernel = Arc::clone(&h.kernel);
         tokio::spawn(async move { kernel.run().await })

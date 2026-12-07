@@ -21,6 +21,7 @@ pub(crate) fn is_public_readonly_control_op(op: &str) -> bool {
             | "model.list"
             | "capability.list"
             | "control.list"
+            | "signal.list"
             | "hook.list"
             | "usage.summary"
             | "identity.get"
@@ -109,6 +110,15 @@ pub(super) fn authorize_control_op(policy: &TokenPolicy, op: &str) -> Result<()>
             SyscallScope::Skills,
             op,
         ),
+        "signal.emit" => {
+            if perms.signal_emit.is_empty() {
+                Err(KernelError::Unauthorized(format!(
+                    "extension '{ext_id}' lacks 'signal_emit' permission for 'signal.emit'"
+                )))
+            } else {
+                Ok(())
+            }
+        }
         other => {
             if perms.allows_control_call(other) {
                 return Ok(());

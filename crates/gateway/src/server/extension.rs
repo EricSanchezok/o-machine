@@ -3,8 +3,8 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Unified Extension Plane WebSocket handler (`WS /v1/extension`) serving both server-supervised
-//! local extensions and remote device nodes across all four Upcalls (`Capability`, `Hook`,
-//! `Observe`, `Control`).
+//! local extensions and remote device nodes across all Upcalls (`Capability`, `Skill`, `Hook`,
+//! `Signal`, `Control`).
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use axum::extract::{State, WebSocketUpgrade};
@@ -12,7 +12,7 @@ use axum::http::HeaderMap;
 use axum::response::Response;
 use futures_util::{SinkExt, StreamExt};
 use kernel::gateway::{ExtensionFrameAction, ExtensionSession};
-use kernel::observe::{ObserveRecv, ObserveSubscription};
+use kernel::signal::{SignalRecv, SignalSubscription};
 use proto::wire::{ExtensionClientFrame, ExtensionServerFrame};
 use tokio::sync::mpsc;
 
@@ -84,7 +84,7 @@ async fn serve_extension_socket(
     codec: CodecKind,
 ) {
     let max_frame = state.config.max_ws_frame_bytes;
-    let Some((session, server_rx, initial_observe)) =
+    let Some((session, server_rx, initial_signal)) =
         await_initial_register(&state, &mut socket, &token, codec, max_frame).await
     else {
         return;
@@ -98,13 +98,12 @@ async fn serve_extension_socket(
     );
 
     let (out_tx, out_rx) = mpsc::channel::<OutboundWs>(256);
-    let (observe_ctrl_tx, observe_ctrl_rx) =
-        mpsc::unbounded_channel::<Option<ObserveSubscription>>();
+    let (signal_ctrl_tx, signal_ctrl_rx) = mpsc::unbounded_channel::<Option<SignalSubscription>>();
     let forward_task = tokio::spawn(run_outbound_forwarder(
         server_rx,
         OutboundForwardCtx {
-            observe_sub: initial_observe,
-            observe_ctrl_rx,
+            signal_sub: initial_signal,
+            signal_ctrl_rx,
             forward_tx: out_tx.clone(),
             session_revoked: session.revoked_token().clone(),
             shutdown: state.shutdown.clone(),
@@ -128,7 +127,7 @@ async fn serve_extension_socket(
             let kernel = &state.kernel;
             let session = &session;
             let out_tx = &out_tx;
-            let observe_ctrl_tx = &observe_ctrl_tx;
+            let signal_ctrl_tx = &signal_ctrl_tx;
             async move {
                 let frame: ExtensionClientFrame = match codec.decode_frame(&payload, max_frame) {
                     Ok(frame) => frame,
@@ -147,8 +146,8 @@ async fn serve_extension_socket(
                     .await
                 {
                     Ok(ExtensionFrameAction::Handled(_)) => true,
-                    Ok(ExtensionFrameAction::SetObserve(sub)) => {
-                        let _ = observe_ctrl_tx.send(sub);
+                    Ok(ExtensionFrameAction::SetSignal(sub)) => {
+                        let _ = signal_ctrl_tx.send(sub.map(|boxed| *boxed));
                         true
                     }
                     Err(err) => {
@@ -171,8 +170,8 @@ async fn serve_extension_socket(
 }
 
 struct OutboundForwardCtx {
-    observe_sub: Option<ObserveSubscription>,
-    observe_ctrl_rx: mpsc::UnboundedReceiver<Option<ObserveSubscription>>,
+    signal_sub: Option<SignalSubscription>,
+    signal_ctrl_rx: mpsc::UnboundedReceiver<Option<SignalSubscription>>,
     forward_tx: mpsc::Sender<OutboundWs>,
     session_revoked: kernel::CancelToken,
     shutdown: kernel::CancelToken,
@@ -195,8 +194,8 @@ async fn run_outbound_forwarder(
                 break;
             }
             () = ctx.shutdown.cancelled() => break,
-            Some(next_sub) = ctx.observe_ctrl_rx.recv() => {
-                ctx.observe_sub = next_sub;
+            Some(next_sub) = ctx.signal_ctrl_rx.recv() => {
+                ctx.signal_sub = next_sub;
             }
             maybe_cmd = server_rx.recv() => {
                 let Some(cmd) = maybe_cmd else {
@@ -206,14 +205,14 @@ async fn run_outbound_forwarder(
                     break;
                 }
             }
-            obs = recv_optional_observe(&mut ctx.observe_sub) => {
-                let frame = match obs {
-                    ObserveRecv::Event(event) => ExtensionServerFrame::ObserveEvent { event },
-                    ObserveRecv::Lagged { channel, skipped } => {
-                        ExtensionServerFrame::ObserveLagged { channel, skipped }
+            sig = recv_optional_signal(&mut ctx.signal_sub) => {
+                let frame = match sig {
+                    SignalRecv::Signal(signal) => ExtensionServerFrame::Signal { signal },
+                    SignalRecv::Lagged { channel, skipped } => {
+                        ExtensionServerFrame::SignalLagged { channel, skipped }
                     }
-                    ObserveRecv::Closed => {
-                        ctx.observe_sub = None;
+                    SignalRecv::Closed => {
+                        ctx.signal_sub = None;
                         continue;
                     }
                 };
@@ -225,7 +224,7 @@ async fn run_outbound_forwarder(
     }
 }
 
-async fn recv_optional_observe(slot: &mut Option<ObserveSubscription>) -> ObserveRecv {
+async fn recv_optional_signal(slot: &mut Option<SignalSubscription>) -> SignalRecv {
     match slot.as_mut() {
         Some(sub) => sub.recv().await,
         None => std::future::pending().await,
@@ -258,7 +257,7 @@ async fn await_initial_register(
 ) -> Option<(
     ExtensionSession,
     mpsc::Receiver<ExtensionServerFrame>,
-    Option<ObserveSubscription>,
+    Option<SignalSubscription>,
 )> {
     let deadline = tokio::time::Instant::now() + state.config.register_timeout;
     loop {

@@ -102,12 +102,31 @@ fn build_test_bundle(
     id: &str,
     control_namespaces: &[&str],
 ) -> Result<(Vec<u8>, String), Box<dyn std::error::Error>> {
+    build_test_bundle_with_signals(bundle_dir, id, control_namespaces, &[])
+}
+
+fn build_test_bundle_with_signals(
+    bundle_dir: &Path,
+    id: &str,
+    control_namespaces: &[&str],
+    signal_emit: &[&str],
+) -> Result<(Vec<u8>, String), Box<dyn std::error::Error>> {
     fs::create_dir_all(bundle_dir.join("bin"))?;
     let ns_list = control_namespaces
         .iter()
         .map(|ns| format!("\"{ns}\""))
         .collect::<Vec<_>>()
         .join(", ");
+    let sig_list = signal_emit
+        .iter()
+        .map(|ns| format!("\"{ns}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let upcalls = if control_namespaces.is_empty() {
+        "[\"capability\"]"
+    } else {
+        "[\"capability\", \"control\"]"
+    };
     let manifest = format!(
         r#"
 schema_version = 1
@@ -122,8 +141,9 @@ protocol = "om-ext/0-alpha"
 command = "bin/run-probe"
 
 [permissions]
-upcalls = ["capability", "control"]
+upcalls = {upcalls}
 control_provide = [{ns_list}]
+signal_emit = [{sig_list}]
 syscalls = ["storage", "prompt", "secrets"]
 "#
     );
@@ -268,7 +288,8 @@ async fn extension_host_enforces_sandbox_ephemeral_tokens_and_deterministic_wipe
         }],
         skills: Vec::new(),
         hooks: Vec::new(),
-        observe: None,
+        signal_filter: None,
+        signal_specs: Vec::new(),
         control_services: vec![proto::ControlServiceSpec::new("probe")],
     };
     let probe_connector = AutoExtConnector::spawn(ext_data_dir.clone(), probe_reg);
@@ -312,8 +333,12 @@ async fn verify_install_guards_and_install(
     daemon: &ServerDaemon,
 ) -> TestResult {
     let bundle_dir = scratch_root.join("probe-bundle");
-    let (archive, manifest_sha256) =
-        build_test_bundle(&bundle_dir, "probe", &["probe", "probe-shared"])?;
+    let (archive, manifest_sha256) = build_test_bundle_with_signals(
+        &bundle_dir,
+        "probe",
+        &["probe", "probe-shared"],
+        &["probe", "probe-events"],
+    )?;
     let blob = admin
         .blobs()
         .upload(BlobData::new(
@@ -373,7 +398,16 @@ async fn verify_install_guards_and_install(
         "temporary unpinned install blob must be deleted after successful install"
     );
 
-    // Cross-extension control_namespaces conflict must be rejected at install time.
+    verify_namespace_install_conflicts(admin, scratch_root, daemon).await
+}
+
+#[cfg(unix)]
+async fn verify_namespace_install_conflicts(
+    admin: &OMachineClient,
+    scratch_root: &Path,
+    daemon: &ServerDaemon,
+) -> TestResult {
+    // Cross-extension control_provide conflict must be rejected at install time.
     let conflict_dir = scratch_root.join("conflict-bundle");
     let (conflict_archive, conflict_sha) =
         build_test_bundle(&conflict_dir, "probe-shared", &["probe-shared"])?;
@@ -405,6 +439,41 @@ async fn verify_install_guards_and_install(
             .layout()
             .extensions_dir()
             .join("probe-shared")
+            .exists()
+    );
+
+    // Cross-extension signal_emit conflict must also be rejected at install time.
+    let sig_conflict_dir = scratch_root.join("sig-conflict-bundle");
+    let (sig_archive, sig_sha) =
+        build_test_bundle_with_signals(&sig_conflict_dir, "probe-events", &[], &["probe-events"])?;
+    let sig_blob = admin
+        .blobs()
+        .upload(BlobData::new(
+            "application/gzip",
+            Some("probe-events.tar.gz".to_owned()),
+            sig_archive,
+        ))
+        .await?;
+    let sig_conflict_res = admin
+        .extensions()
+        .install(&ExtensionInstallRequest {
+            source: ExtensionInstallSource::Blob {
+                blob_id: sig_blob.id,
+            },
+            expected_manifest_sha256: Some(sig_sha),
+            enable: true,
+            replace: false,
+        })
+        .await;
+    assert!(
+        sig_conflict_res.is_err(),
+        "ext.install must reject cross-extension signal_emit namespace conflict"
+    );
+    assert!(
+        !daemon
+            .layout()
+            .extensions_dir()
+            .join("probe-events")
             .exists()
     );
     Ok(())
@@ -727,7 +796,9 @@ async fn verify_upgrade_rollback_and_pinned_blob(
     )?;
     let bad_res = upload_and_install(admin, bad_archive, bad_sha, true).await;
     let Err(bad_err) = bad_res else {
-        return Err("broken v0.2.0-bad upgrade must fail and roll back".into());
+        return Err(
+            format!("broken v0.2.0-bad upgrade must fail and roll back, got {bad_res:?}").into(),
+        );
     };
     let msg = bad_err.to_string();
     assert!(

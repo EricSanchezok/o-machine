@@ -1,0 +1,318 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Unified three-channel asynchronous, non-blocking Signal Bus ([`SignalBus`]) and filtered
+//! subscription stream ([`SignalSubscription`]).
+//!
+//! Durable kernel facts (`Events`, `Turns`, `Bots`, `Usage`, `Skills`, `Runtime`), custom
+//! extension/operator signals (`Custom`), and high-frequency ephemeral stream slices (`Stream`)
+//! flow through three physically isolated bounded broadcast rings (`Fact > Custom > Stream`) so
+//! neither custom signal floods nor token-streaming bursts can ever evict kernel facts.
+
+use proto::Actor;
+use proto::signal::{Signal, SignalChannel, SignalFilter};
+use tokio::sync::broadcast;
+use tokio::sync::broadcast::error::{RecvError, TryRecvError};
+
+/// Default ring capacity for durable kernel fact topics (`Events`, `Turns`, `Bots`, `Usage`, `Skills`, `Runtime`).
+pub const DEFAULT_FACT_SIGNAL_CAPACITY: usize = 2_048;
+
+/// Default ring capacity for custom extension/operator signals (`Custom`).
+pub const DEFAULT_CUSTOM_SIGNAL_CAPACITY: usize = 2_048;
+
+/// Default ring capacity for ephemeral live `Stream` deltas.
+pub const DEFAULT_STREAM_SIGNAL_CAPACITY: usize = 512;
+
+/// Non-blocking three-channel broadcast bus isolating kernel facts, custom signals, and live streams.
+pub struct SignalBus {
+    fact: broadcast::Sender<Signal>,
+    custom: broadcast::Sender<Signal>,
+    stream: broadcast::Sender<Signal>,
+}
+
+impl std::fmt::Debug for SignalBus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SignalBus")
+            .field("fact_subscribers", &self.fact.receiver_count())
+            .field("custom_subscribers", &self.custom.receiver_count())
+            .field("stream_subscribers", &self.stream.receiver_count())
+            .finish()
+    }
+}
+
+impl Default for SignalBus {
+    fn default() -> Self {
+        Self::new(
+            DEFAULT_FACT_SIGNAL_CAPACITY,
+            DEFAULT_CUSTOM_SIGNAL_CAPACITY,
+            DEFAULT_STREAM_SIGNAL_CAPACITY,
+        )
+    }
+}
+
+impl SignalBus {
+    /// Creates a three-channel [`SignalBus`] backed by independent bounded rings (each `>= 16`).
+    #[must_use]
+    pub fn new(fact_capacity: usize, custom_capacity: usize, stream_capacity: usize) -> Self {
+        let (fact, _fact_rx) = broadcast::channel(fact_capacity.max(16));
+        let (custom, _custom_rx) = broadcast::channel(custom_capacity.max(16));
+        let (stream, _stream_rx) = broadcast::channel(stream_capacity.max(16));
+        Self {
+            fact,
+            custom,
+            stream,
+        }
+    }
+
+    /// Number of active subscriptions listening to ephemeral `Stream` frames.
+    #[inline]
+    #[must_use]
+    pub fn stream_subscriber_count(&self) -> usize {
+        self.stream.receiver_count()
+    }
+
+    /// Number of active subscriptions listening to the `Custom` signal ring.
+    #[inline]
+    #[must_use]
+    pub fn custom_subscriber_count(&self) -> usize {
+        self.custom.receiver_count()
+    }
+
+    /// Publishes a [`Signal`] to its owning channel (`Fact`, `Custom`, or `Stream`) without blocking.
+    #[inline]
+    pub fn publish(&self, signal: Signal) {
+        let tx = match signal.topic().channel() {
+            SignalChannel::Fact => &self.fact,
+            SignalChannel::Custom => &self.custom,
+            SignalChannel::Stream => &self.stream,
+        };
+        if tx.receiver_count() > 0 {
+            let _ = tx.send(signal);
+        }
+    }
+
+    /// Publishes a [`Signal::Custom`] onto the dedicated `Custom` ring and returns the number of
+    /// active `Custom` ring receivers that accepted the signal.
+    #[inline]
+    pub fn publish_custom(&self, signal: Signal) -> usize {
+        if self.custom.receiver_count() == 0 {
+            return 0;
+        }
+        self.custom.send(signal).unwrap_or(0)
+    }
+
+    /// Evaluates `build` and publishes to the durable `Fact` channel only when at least one fact
+    /// subscriber is active (zero-allocation fast path).
+    #[inline]
+    pub fn publish_fact_with(&self, build: impl FnOnce() -> Signal) {
+        if self.fact.receiver_count() > 0 {
+            let _ = self.fact.send(build());
+        }
+    }
+
+    /// Evaluates `build` and publishes to the ephemeral `Stream` channel only when at least one
+    /// stream subscriber is active (zero-allocation fast path even when fact subscribers exist).
+    #[inline]
+    pub fn publish_stream_with(&self, build: impl FnOnce() -> Signal) {
+        if self.stream.receiver_count() > 0 {
+            let _ = self.stream.send(build());
+        }
+    }
+
+    /// Subscribes only to the underlying channel(s) required by `filter` without subscriber identity.
+    /// Dropping the returned handle automatically unsubscribes.
+    #[must_use]
+    pub fn subscribe(&self, filter: SignalFilter) -> SignalSubscription {
+        self.subscribe_for(filter, None)
+    }
+
+    /// Subscribes only to the underlying channel(s) required by `filter`, binding `subscriber`
+    /// for authoritative `exclude_self` echo suppression on [`Signal::Custom`].
+    #[must_use]
+    pub fn subscribe_for(
+        &self,
+        filter: SignalFilter,
+        subscriber: Option<Actor>,
+    ) -> SignalSubscription {
+        let fact_rx = filter.wants_facts().then(|| self.fact.subscribe());
+        let custom_rx = filter.wants_custom().then(|| self.custom.subscribe());
+        let stream_rx = filter.wants_stream().then(|| self.stream.subscribe());
+        SignalSubscription {
+            fact_rx,
+            custom_rx,
+            stream_rx,
+            filter,
+            subscriber,
+        }
+    }
+}
+
+/// Outcome returned by [`SignalSubscription::recv`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum SignalRecv {
+    /// Next signal matching the subscription's [`SignalFilter`].
+    Signal(Signal),
+    /// Subscriber fell behind the bounded ring on `channel` and skipped `skipped` entries.
+    Lagged {
+        /// Which ring (`Fact`, `Custom`, or `Stream`) experienced overflow.
+        channel: SignalChannel,
+        /// Number of ring entries overwritten before the subscriber caught up.
+        skipped: u64,
+    },
+    /// Bus closed (owning `Kernel` dropped).
+    Closed,
+}
+
+/// Filtered three-channel async receiver for [`Signal`]s. Unsubscribes automatically on `Drop`.
+pub struct SignalSubscription {
+    fact_rx: Option<broadcast::Receiver<Signal>>,
+    custom_rx: Option<broadcast::Receiver<Signal>>,
+    stream_rx: Option<broadcast::Receiver<Signal>>,
+    filter: SignalFilter,
+    subscriber: Option<Actor>,
+}
+
+impl std::fmt::Debug for SignalSubscription {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SignalSubscription")
+            .field("filter", &self.filter)
+            .field("subscriber", &self.subscriber)
+            .field("has_fact_rx", &self.fact_rx.is_some())
+            .field("has_custom_rx", &self.custom_rx.is_some())
+            .field("has_stream_rx", &self.stream_rx.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SignalSubscription {
+    /// Returns the active [`SignalFilter`] for this subscription.
+    #[inline]
+    #[must_use]
+    pub fn filter(&self) -> &SignalFilter {
+        &self.filter
+    }
+
+    /// Awaits the next matching [`Signal`], enforcing strict `Fact > Custom > Stream` priority
+    /// when multiple channels are subscribed and reporting ring lag per channel explicitly.
+    pub async fn recv(&mut self) -> SignalRecv {
+        loop {
+            let outcome =
+                select_next_channel(&mut self.fact_rx, &mut self.custom_rx, &mut self.stream_rx)
+                    .await;
+            let Some((channel, res)) = outcome else {
+                return SignalRecv::Closed;
+            };
+            match res {
+                Ok(signal) if self.filter.matches_for(&signal, self.subscriber.as_ref()) => {
+                    return SignalRecv::Signal(signal);
+                }
+                Ok(_) => {}
+                Err(RecvError::Lagged(skipped)) => {
+                    return SignalRecv::Lagged { channel, skipped };
+                }
+                Err(RecvError::Closed) => {
+                    match channel {
+                        SignalChannel::Fact => self.fact_rx = None,
+                        SignalChannel::Custom => self.custom_rx = None,
+                        SignalChannel::Stream => self.stream_rx = None,
+                    }
+                    if self.fact_rx.is_none()
+                        && self.custom_rx.is_none()
+                        && self.stream_rx.is_none()
+                    {
+                        return SignalRecv::Closed;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Non-blocking poll for the next matching signal already queued (`Fact > Custom > Stream`).
+    pub fn try_recv(&mut self) -> Option<SignalRecv> {
+        let has_others_after_fact = self.custom_rx.is_some() || self.stream_rx.is_some();
+        if let Some(res) = try_recv_channel(
+            &mut self.fact_rx,
+            SignalChannel::Fact,
+            &self.filter,
+            self.subscriber.as_ref(),
+        ) && (!matches!(res, SignalRecv::Closed) || !has_others_after_fact)
+        {
+            return Some(res);
+        }
+        let has_others_after_custom = self.fact_rx.is_some() || self.stream_rx.is_some();
+        if let Some(res) = try_recv_channel(
+            &mut self.custom_rx,
+            SignalChannel::Custom,
+            &self.filter,
+            self.subscriber.as_ref(),
+        ) && (!matches!(res, SignalRecv::Closed) || !has_others_after_custom)
+        {
+            return Some(res);
+        }
+        let has_others_after_stream = self.fact_rx.is_some() || self.custom_rx.is_some();
+        if let Some(res) = try_recv_channel(
+            &mut self.stream_rx,
+            SignalChannel::Stream,
+            &self.filter,
+            self.subscriber.as_ref(),
+        ) && (!matches!(res, SignalRecv::Closed) || !has_others_after_stream)
+        {
+            return Some(res);
+        }
+        if self.fact_rx.is_none() && self.custom_rx.is_none() && self.stream_rx.is_none() {
+            return Some(SignalRecv::Closed);
+        }
+        None
+    }
+}
+
+async fn select_next_channel(
+    fact_rx: &mut Option<broadcast::Receiver<Signal>>,
+    custom_rx: &mut Option<broadcast::Receiver<Signal>>,
+    stream_rx: &mut Option<broadcast::Receiver<Signal>>,
+) -> Option<(SignalChannel, std::result::Result<Signal, RecvError>)> {
+    if fact_rx.is_none() && custom_rx.is_none() && stream_rx.is_none() {
+        return None;
+    }
+    Some(tokio::select! {
+        biased;
+        res = recv_opt(fact_rx), if fact_rx.is_some() => (SignalChannel::Fact, res),
+        res = recv_opt(custom_rx), if custom_rx.is_some() => (SignalChannel::Custom, res),
+        res = recv_opt(stream_rx), if stream_rx.is_some() => (SignalChannel::Stream, res),
+    })
+}
+
+async fn recv_opt(
+    slot: &mut Option<broadcast::Receiver<Signal>>,
+) -> std::result::Result<Signal, RecvError> {
+    match slot.as_mut() {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn try_recv_channel(
+    slot: &mut Option<broadcast::Receiver<Signal>>,
+    channel: SignalChannel,
+    filter: &SignalFilter,
+    subscriber: Option<&Actor>,
+) -> Option<SignalRecv> {
+    loop {
+        let rx = slot.as_mut()?;
+        match rx.try_recv() {
+            Ok(signal) if filter.matches_for(&signal, subscriber) => {
+                return Some(SignalRecv::Signal(signal));
+            }
+            Ok(_) => {}
+            Err(TryRecvError::Lagged(skipped)) => {
+                return Some(SignalRecv::Lagged { channel, skipped });
+            }
+            Err(TryRecvError::Closed) => {
+                *slot = None;
+                return Some(SignalRecv::Closed);
+            }
+            Err(TryRecvError::Empty) => return None,
+        }
+    }
+}

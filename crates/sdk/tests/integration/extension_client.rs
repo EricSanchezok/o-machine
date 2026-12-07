@@ -3,10 +3,11 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! End-to-end tests for [`sdk::ExtensionClient`] and [`sdk::ExtensionHandler`]:
-//! all four Upcalls (`Capability`, `Hook`, `Observe`, `Control`), all five Syscalls
-//! (`storage`, `timeline`, `prompt`, `inference`, `secrets`), strict FIFO observe ordering,
-//! panic-isolated handler dispatch, dual-channel `Fact`/`Stream` burst isolation, and
-//! clean exit on server `Shutdown` frames.
+//! all four Upcalls (`Capability`, `Hook`, `Signal`, `Control`), all five Syscalls
+//! (`storage`, `timeline`, `prompt`, `inference`, `secrets`), strict FIFO signal ordering,
+//! panic-isolated handler dispatch, tri-channel `Fact`/`Custom`/`Stream` burst isolation,
+//! Channel 2 custom signal Pub/Sub with causal hop protection, and clean exit on server
+//! `Shutdown` frames.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -18,15 +19,16 @@ use proto::event::{BlobData, EventKind, Part, Priority, Source};
 use proto::hook::{
     AfterCapabilityOutput, BeforeCapabilityVerdict, HookInput, HookMeta, HookOutput, HookPoint,
 };
-use proto::observe::{ObserveChannel, ObserveEvent, ObserveFilter, ObserveTopic};
+use proto::runtime::RuntimeConfigPatch;
+use proto::signal::{Signal, SignalChannel, SignalFilter, SignalSpec, SignalTopic};
 use proto::wire::{DataServerFrame, ExtensionRegistration, StreamFrame};
 use proto::{
     Actor, ExtensionId, ExtensionPermissions, Map, SourceId, SyscallScope, UpcallKind, Value,
 };
 use sdk::{
     CancelToken, DataConnection, ExtensionCallContext, ExtensionClient, ExtensionClientConfig,
-    ExtensionHandler, ExtensionHandlerError, GatewayError, InferenceGenerateRequest,
-    OMachineClient, TimelineSubmitRequest,
+    ExtensionHandler, ExtensionHandlerError, ExtensionSignalContext, GatewayError,
+    InferenceGenerateRequest, OMachineClient, TimelineSubmitRequest,
 };
 use serde_json::json;
 
@@ -36,18 +38,18 @@ use crate::harness::{
 };
 
 struct FullDemoExtension {
-    observed: Mutex<Vec<ObserveEvent>>,
+    signals: Mutex<Vec<Signal>>,
 }
 
 impl FullDemoExtension {
     fn new() -> Self {
         Self {
-            observed: Mutex::new(Vec::new()),
+            signals: Mutex::new(Vec::new()),
         }
     }
 
-    fn observed_count(&self) -> usize {
-        self.observed.lock().map_or(0, |guard| guard.len())
+    fn signal_count(&self) -> usize {
+        self.signals.lock().map_or(0, |guard| guard.len())
     }
 }
 
@@ -109,9 +111,9 @@ impl ExtensionHandler for FullDemoExtension {
         }
     }
 
-    async fn on_observe(&self, event: ObserveEvent) {
-        if let Ok(mut guard) = self.observed.lock() {
-            guard.push(event);
+    async fn on_signal(&self, signal: Signal, _ctx: ExtensionSignalContext) {
+        if let Ok(mut guard) = self.signals.lock() {
+            guard.push(signal);
         }
     }
 
@@ -155,10 +157,10 @@ fn build_demo_registration(ext_source_id: SourceId) -> ExtensionRegistration {
             HookMeta::new("rewrite_args", HookPoint::BeforeCapability),
             HookMeta::new("redact_dlp", HookPoint::AfterCapability),
         ])
-        .with_observe(ObserveFilter::topics([
-            ObserveTopic::Events,
-            ObserveTopic::Turns,
-            ObserveTopic::Usage,
+        .with_signal_filter(SignalFilter::topics([
+            SignalTopic::Events,
+            SignalTopic::Turns,
+            SignalTopic::Usage,
         ]))
         .with_control_namespaces(vec!["demo".to_owned()])
 }
@@ -211,7 +213,7 @@ async fn extension_client_sdk_covers_all_four_upcalls_and_five_syscalls() -> Tes
     ));
 
     // Upcall #1 + #2 + #3: Foreground invokes `ext_demo_search__find` -> BeforeCapability rewrites
-    // args -> capability runs -> AfterCapability redacts secret -> Observe records turn & usage.
+    // args -> capability runs -> AfterCapability redacts secret -> Signal records turn & usage.
     rig.oracle.push(ScriptedStep::turn(call_turn(
         "c-demo-1",
         "ext_demo_search__find",
@@ -233,8 +235,8 @@ async fn extension_client_sdk_covers_all_four_upcalls_and_five_syscalls() -> Tes
         None,
     )
     .await?;
-    wait_for_condition("observe events received", || async {
-        Ok(handler.observed_count() >= 2)
+    wait_for_condition("signals received", || async {
+        Ok(handler.signal_count() >= 2)
     })
     .await?;
 
@@ -364,9 +366,9 @@ struct FifoAndPanicHandler {
 
 #[async_trait]
 impl ExtensionHandler for FifoAndPanicHandler {
-    async fn on_observe(&self, event: ObserveEvent) {
+    async fn on_signal(&self, signal: Signal, _ctx: ExtensionSignalContext) {
         tokio::task::yield_now().await;
-        if let ObserveEvent::TurnFinished { turn_id, .. } = event
+        if let Signal::TurnFinished { turn_id, .. } = signal
             && let Ok(mut guard) = self.turn_ids.lock()
         {
             guard.push(turn_id);
@@ -389,13 +391,13 @@ impl ExtensionHandler for FifoAndPanicHandler {
 }
 
 #[tokio::test]
-async fn c6_extension_client_preserves_fifo_observe_order_and_isolates_handler_panics() -> TestResult
+async fn c6_extension_client_preserves_fifo_signal_order_and_isolates_handler_panics() -> TestResult
 {
     let rig = SdkTestRig::start().await?;
     let ext_id = ExtensionId::new("c6demo")?;
     let ext_src = ext_id.source_id();
     let mut perms = ExtensionPermissions::minimal(ext_id);
-    perms.upcalls.insert(UpcallKind::Observe);
+    perms.upcalls.insert(UpcallKind::Signal);
     perms.upcalls.insert(UpcallKind::Control);
     perms.control_provide.insert("c6demo".to_owned());
     rig.kernel
@@ -403,7 +405,7 @@ async fn c6_extension_client_preserves_fifo_observe_order_and_isolates_handler_p
         .set_memory_token("tok-c6", TokenPolicy::extension(perms))?;
 
     let reg = ExtensionRegistration::new(Source::new(ext_src, "extension"))
-        .with_observe(ObserveFilter::topics([ObserveTopic::Turns]))
+        .with_signal_filter(SignalFilter::topics([SignalTopic::Turns]))
         .with_control_namespaces(vec!["c6demo".to_owned()]);
     let handler = Arc::new(FifoAndPanicHandler {
         turn_ids: Mutex::new(Vec::new()),
@@ -414,7 +416,7 @@ async fn c6_extension_client_preserves_fifo_observe_order_and_isolates_handler_p
         reg,
         ExtensionClientConfig {
             max_concurrency: 8,
-            observe_queue_capacity: 512,
+            signal_queue_capacity: 512,
         },
     );
     let sdk_task = tokio::spawn(ext_client.run(Arc::clone(&handler), shutdown.clone()));
@@ -426,14 +428,14 @@ async fn c6_extension_client_preserves_fifo_observe_order_and_isolates_handler_p
     .await?;
 
     for id in 1_u64..=200 {
-        rig.kernel.observe().publish(ObserveEvent::TurnFinished {
+        rig.kernel.signals().publish(Signal::TurnFinished {
             actor: Actor::Foreground,
             turn_id: id,
             aborted: false,
             final_event_id: None,
         });
     }
-    wait_for_condition("200 FIFO observe events", || async {
+    wait_for_condition("200 FIFO signals", || async {
         Ok(handler.turn_ids.lock().map_or(0, |g| g.len()) == 200)
     })
     .await?;
@@ -460,18 +462,18 @@ async fn c6_extension_client_preserves_fifo_observe_order_and_isolates_handler_p
     Ok(())
 }
 
-struct DualChannelHandler {
-    observed_facts: Arc<Mutex<Vec<ObserveEvent>>>,
-    lagged_channels: Arc<Mutex<Vec<(ObserveChannel, u64)>>>,
+struct TriChannelHandler {
+    received_facts: Arc<Mutex<Vec<Signal>>>,
+    lagged_channels: Arc<Mutex<Vec<(SignalChannel, u64)>>>,
     stream_entered: Arc<tokio::sync::Notify>,
     stream_released: Arc<std::sync::atomic::AtomicBool>,
     release_stream: Arc<tokio::sync::Notify>,
 }
 
 #[async_trait]
-impl ExtensionHandler for DualChannelHandler {
-    async fn on_observe(&self, event: ObserveEvent) {
-        if event.topic().channel() == ObserveChannel::Stream {
+impl ExtensionHandler for TriChannelHandler {
+    async fn on_signal(&self, signal: Signal, _ctx: ExtensionSignalContext) {
+        if signal.topic().channel() == SignalChannel::Stream {
             if !self
                 .stream_released
                 .load(std::sync::atomic::Ordering::Acquire)
@@ -486,14 +488,14 @@ impl ExtensionHandler for DualChannelHandler {
             }
             return;
         }
-        if event.topic().channel() == ObserveChannel::Fact
-            && let Ok(mut guard) = self.observed_facts.lock()
+        if signal.topic().channel() == SignalChannel::Fact
+            && let Ok(mut guard) = self.received_facts.lock()
         {
-            guard.push(event);
+            guard.push(signal);
         }
     }
 
-    async fn on_observe_lagged(&self, channel: ObserveChannel, skipped: u64) {
+    async fn on_signal_lagged(&self, channel: SignalChannel, skipped: u64) {
         if let Ok(mut guard) = self.lagged_channels.lock() {
             guard.push((channel, skipped));
         }
@@ -501,35 +503,35 @@ impl ExtensionHandler for DualChannelHandler {
 }
 
 #[tokio::test]
-async fn extension_client_exits_cleanly_on_shutdown_frame_and_isolates_dual_channel_observe()
+async fn extension_client_exits_cleanly_on_shutdown_frame_and_isolates_tri_channel_signals()
 -> TestResult {
     let rig = SdkTestRig::start().await?;
-    let ext_id = ExtensionId::new("obs-guard")?;
+    let ext_id = ExtensionId::new("sig-guard")?;
     let mut perms = ExtensionPermissions::minimal(ext_id.clone());
-    perms.upcalls.insert(UpcallKind::Observe);
+    perms.upcalls.insert(UpcallKind::Signal);
     perms.syscalls.insert(SyscallScope::Storage);
     rig.kernel
         .gateway()
-        .set_memory_token("tok-obs-guard", TokenPolicy::extension(perms))?;
+        .set_memory_token("tok-sig-guard", TokenPolicy::extension(perms))?;
 
-    let client = rig.client("tok-obs-guard")?;
+    let client = rig.client("tok-sig-guard")?;
     let reg = ExtensionRegistration::new(Source::new(ext_id.source_id(), "extension"))
-        .with_observe(ObserveFilter::all());
+        .with_signal_filter(SignalFilter::all());
     let ext_client = ExtensionClient::connect_with_config(
         client.clone(),
         reg,
         ExtensionClientConfig {
             max_concurrency: 4,
-            observe_queue_capacity: 16,
+            signal_queue_capacity: 16,
         },
     );
-    let observed_facts = Arc::new(Mutex::new(Vec::new()));
+    let received_facts = Arc::new(Mutex::new(Vec::new()));
     let lagged_channels = Arc::new(Mutex::new(Vec::new()));
     let stream_entered = Arc::new(tokio::sync::Notify::new());
     let stream_released = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let release_stream = Arc::new(tokio::sync::Notify::new());
-    let handler = Arc::new(DualChannelHandler {
-        observed_facts: Arc::clone(&observed_facts),
+    let handler = Arc::new(TriChannelHandler {
+        received_facts: Arc::clone(&received_facts),
         lagged_channels: Arc::clone(&lagged_channels),
         stream_entered: Arc::clone(&stream_entered),
         stream_released: Arc::clone(&stream_released),
@@ -562,13 +564,13 @@ async fn extension_client_exits_cleanly_on_shutdown_frame_and_isolates_dual_chan
     release_stream.notify_waiters();
 
     wait_for_condition("2 facts received after saturated stream burst", || async {
-        Ok(observed_facts.lock().is_ok_and(|g| g.len() >= 2))
+        Ok(received_facts.lock().is_ok_and(|g| g.len() >= 2))
     })
     .await?;
 
     if let Ok(lags) = lagged_channels.lock() {
         assert!(
-            !lags.iter().any(|(ch, _)| *ch == ObserveChannel::Fact),
+            !lags.iter().any(|(ch, _)| *ch == SignalChannel::Fact),
             "fact channel must never lag under stream burst: {lags:?}"
         );
     }
@@ -597,31 +599,27 @@ async fn publish_stream_burst_then_facts(
     stream_blocked: impl std::future::Future<Output = ()>,
 ) -> TestResult {
     // Emit one Stream frame first to pin the Stream worker at `release_stream`, then flood 1,000 more.
-    rig.kernel
-        .observe()
-        .publish_stream_with(|| ObserveEvent::Stream {
+    rig.kernel.signals().publish_stream_with(|| Signal::Stream {
+        actor: Actor::Foreground,
+        turn_id: 1,
+        frame: StreamFrame::Text {
+            text: "blocker".to_owned(),
+        },
+    });
+    timeout_op("stream worker blocked", stream_blocked).await?;
+    for i in 0..1_000_u64 {
+        rig.kernel.signals().publish_stream_with(|| Signal::Stream {
             actor: Actor::Foreground,
             turn_id: 1,
             frame: StreamFrame::Text {
-                text: "blocker".to_owned(),
+                text: format!("d-{i}"),
             },
         });
-    timeout_op("stream worker blocked", stream_blocked).await?;
-    for i in 0..1_000_u64 {
-        rig.kernel
-            .observe()
-            .publish_stream_with(|| ObserveEvent::Stream {
-                actor: Actor::Foreground,
-                turn_id: 1,
-                frame: StreamFrame::Text {
-                    text: format!("d-{i}"),
-                },
-            });
     }
     for turn_id in 1..=2_u64 {
         rig.kernel
-            .observe()
-            .publish_fact_with(|| ObserveEvent::TurnFinished {
+            .signals()
+            .publish_fact_with(|| Signal::TurnFinished {
                 actor: Actor::Foreground,
                 turn_id,
                 aborted: false,
@@ -824,6 +822,144 @@ async fn extension_client_cross_extension_call_control_propagates_parent_and_bre
         "expected cycle error, got {:?}",
         cycle_resp.payload
     );
+
+    shutdown.cancel();
+    task_a.await?;
+    task_b.await?;
+    Ok(())
+}
+
+type SignalLog = Arc<Mutex<Vec<(String, u8, Option<String>)>>>;
+
+struct RelaySignalHandler {
+    emit_name: &'static str,
+    received: SignalLog,
+    hop_limit_hit: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait]
+impl ExtensionHandler for RelaySignalHandler {
+    async fn on_signal(&self, signal: Signal, ctx: ExtensionSignalContext) {
+        let Signal::Custom(sig) = signal else {
+            return;
+        };
+        if let Ok(mut guard) = self.received.lock() {
+            guard.push((sig.name.clone(), sig.hop, sig.correlation_id.clone()));
+        }
+        // Automatically propagates `parent_signal_id` via `ctx.emit_signal` until `signal_max_hops` stops the loop.
+        if let Err(err) = ctx
+            .emit_signal(self.emit_name, json!({ "from": sig.name, "hop": sig.hop }))
+            .await
+            && err.to_string().contains("hop")
+        {
+            self.hop_limit_hit
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn extension_client_custom_signal_relay_propagates_parent_enforces_hops_and_exclude_self()
+-> TestResult {
+    let rig = SdkTestRig::start().await?;
+    let admin = rig.client(TOKEN_CONTROL)?;
+    // Cap causal relay hops to 2 so the ping-pong relay terminates predictably.
+    let _ = admin
+        .config()
+        .patch(&RuntimeConfigPatch {
+            signal_max_hops: Some(2),
+            ..Default::default()
+        })
+        .await?;
+
+    let mut perms_a = ExtensionPermissions::minimal(ExtensionId::new("pub-a")?);
+    perms_a.upcalls.insert(UpcallKind::Signal);
+    perms_a.signal_emit.insert("pub-a".to_owned());
+    rig.kernel
+        .gateway()
+        .set_memory_token("tok-pub-a", TokenPolicy::extension(perms_a))?;
+
+    let mut perms_b = ExtensionPermissions::minimal(ExtensionId::new("pub-b")?);
+    perms_b.upcalls.insert(UpcallKind::Signal);
+    perms_b.signal_emit.insert("pub-b".to_owned());
+    rig.kernel
+        .gateway()
+        .set_memory_token("tok-pub-b", TokenPolicy::extension(perms_b))?;
+
+    // Both subscribe to `["*"]` with `exclude_self = true`: each ignores its own echoes and reacts to the peer.
+    let reg_a = ExtensionRegistration::new(Source::new(SourceId::new("ext:pub-a")?, "extension"))
+        .with_signal_filter(SignalFilter::custom(["*"]).with_exclude_self(true))
+        .with_signal_specs(vec![
+            SignalSpec::new("pub-a.ping").with_description("Ping from A"),
+        ]);
+    let reg_b = ExtensionRegistration::new(Source::new(SourceId::new("ext:pub-b")?, "extension"))
+        .with_signal_filter(SignalFilter::custom(["*"]).with_exclude_self(true))
+        .with_signal_specs(vec![
+            SignalSpec::new("pub-b.pong").with_description("Pong from B"),
+        ]);
+
+    let recv_a = Arc::new(Mutex::new(Vec::new()));
+    let recv_b = Arc::new(Mutex::new(Vec::new()));
+    let hit_a = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hit_b = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let shutdown = CancelToken::new();
+    let client_a = rig.client("tok-pub-a")?;
+    let task_a = tokio::spawn(ExtensionClient::connect(client_a.clone(), reg_a).run(
+        Arc::new(RelaySignalHandler {
+            emit_name: "pub-a.ping",
+            received: Arc::clone(&recv_a),
+            hop_limit_hit: Arc::clone(&hit_a),
+        }),
+        shutdown.clone(),
+    ));
+    let task_b = tokio::spawn(
+        ExtensionClient::connect(rig.client("tok-pub-b")?, reg_b).run(
+            Arc::new(RelaySignalHandler {
+                emit_name: "pub-b.pong",
+                received: Arc::clone(&recv_b),
+                hop_limit_hit: Arc::clone(&hit_b),
+            }),
+            shutdown.clone(),
+        ),
+    );
+
+    wait_for_condition("both signal specs mounted", || async {
+        let specs = admin.signals().list().await?;
+        Ok(specs.iter().any(|s| s.name == "pub-a.ping")
+            && specs.iter().any(|s| s.name == "pub-b.pong"))
+    })
+    .await?;
+
+    // Kick off root signal (hop 0):
+    //   pub-a emits `pub-a.ping` (hop 0) -> pub-b receives hop 0, emits `pub-b.pong` (hop 1)
+    //   -> pub-a receives hop 1, emits `pub-a.ping` (hop 2) -> pub-b receives hop 2, tries hop 3 -> REJECTED!
+    let root = client_a
+        .signals()
+        .emit_simple("pub-a.ping", json!({ "seed": 1 }))
+        .await?;
+    assert_eq!(root.hop, 0);
+
+    wait_for_condition("relay hit signal_max_hops=2", || async {
+        Ok(hit_b.load(std::sync::atomic::Ordering::Acquire))
+    })
+    .await?;
+
+    let a_log = recv_a.lock().map_or_else(|_| Vec::new(), |g| g.clone());
+    let b_log = recv_b.lock().map_or_else(|_| Vec::new(), |g| g.clone());
+    // exclude_self verified: pub-a only saw pub-b.pong (hop 1), never its own pub-a.ping.
+    assert_eq!(
+        a_log,
+        vec![("pub-b.pong".to_owned(), 1, Some(root.id.clone()))]
+    );
+    assert_eq!(
+        b_log,
+        vec![
+            ("pub-a.ping".to_owned(), 0, Some(root.id.clone())),
+            ("pub-a.ping".to_owned(), 2, Some(root.id)),
+        ]
+    );
+    assert!(!hit_a.load(std::sync::atomic::Ordering::Acquire));
 
     shutdown.cancel();
     task_a.await?;

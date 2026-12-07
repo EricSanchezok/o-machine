@@ -21,6 +21,7 @@ pub mod identity;
 pub mod machine;
 pub mod model;
 pub mod pair;
+pub mod signal;
 pub mod skill;
 pub mod slot;
 pub mod status;
@@ -48,6 +49,7 @@ use crate::cli::identity::{IdentityCommand, run_identity};
 use crate::cli::machine::{MachineCommand, run_machine};
 use crate::cli::model::{ModelCommand, run_model};
 use crate::cli::pair::{PairCommand, run_pair};
+use crate::cli::signal::{SignalCommand, run_signal};
 use crate::cli::skill::{SkillCommand, run_skill};
 use crate::cli::slot::{SlotCommand, run_slot};
 use crate::cli::status::run_status;
@@ -167,6 +169,12 @@ pub enum Command {
         #[command(subcommand)]
         command: ControlCommand,
     },
+    /// Inspect, emit, or watch live signals on the unified `SignalBus` (`list`, `emit`, `watch`).
+    Signal {
+        /// Signal action to execute.
+        #[command(subcommand)]
+        command: SignalCommand,
+    },
     /// Manage live `Zone 0C` / `Zone B0D` static prompt slots (`list`, `set`, `delete`).
     Slot {
         /// Slot action to execute.
@@ -244,6 +252,7 @@ pub async fn dispatch(cli: Cli) -> Result<()> {
         Command::Bot { command } => run_bot(&target_opts, command, json_out).await,
         Command::Capability { command } => run_capability(&target_opts, command, json_out).await,
         Command::Control { command } => run_control(&target_opts, command, json_out).await,
+        Command::Signal { command } => run_signal(&target_opts, command, json_out).await,
         Command::Slot { command } => run_slot(&target_opts, command, json_out).await,
         Command::Skill { command } => run_skill(&target_opts, command, json_out).await,
         Command::Model { command } => run_model(&target_opts, command, json_out).await,

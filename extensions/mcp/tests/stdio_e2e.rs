@@ -188,7 +188,8 @@ fn connect_mcp_extension(
         capability_groups: Vec::new(),
         skills: Vec::new(),
         hooks: Vec::new(),
-        observe: None,
+        signal_filter: None,
+        signal_specs: Vec::new(),
         control_services: vec![proto::ControlServiceSpec::new(MCP_CONTROL_NAMESPACE)],
     };
     let client = ExtensionClient::connect(om.clone(), reg);
@@ -250,6 +251,7 @@ async fn start_stdio_gateway(
             hook_points: BTreeSet::new(),
             control_provide: BTreeSet::from([MCP_CONTROL_NAMESPACE.to_owned()]),
             control_call: BTreeSet::new(),
+            signal_emit: BTreeSet::new(),
             inference_models: BTreeSet::new(),
         }),
     )?;

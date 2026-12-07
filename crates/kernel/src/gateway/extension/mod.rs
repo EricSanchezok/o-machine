@@ -4,7 +4,7 @@
 
 //! Unified Extension Plane session lifecycle ([`ExtensionSession`]), least-privilege Upcall
 //! authorization, transactional monotonic `epoch` takeover, and coordination across the three
-//! symmetric remote bridges (`capability`, `hook`, `control`) plus `Observe` streaming.
+//! symmetric remote bridges (`capability`, `hook`, `control`) plus unified `Signal` streaming.
 
 mod capability;
 mod control;
@@ -20,6 +20,7 @@ use proto::capability::CapabilityGroup;
 use proto::control::ControlServiceSpec;
 use proto::event::Part;
 use proto::hook::{HookMeta, HookOutput};
+use proto::signal::{RuntimeChangeKind, SignalSpec};
 use proto::skill::RemoteSkillSpec;
 use proto::wire::{
     EXTENSION_PROTOCOL_VERSION, ExtensionClientFrame, ExtensionRegistration, ExtensionServerFrame,
@@ -34,7 +35,7 @@ use self::pending::PendingExtensionCalls;
 use crate::cancel::CancelToken;
 use crate::error::{KernelError, Result};
 use crate::gateway::Gateway;
-use crate::observe::ObserveSubscription;
+use crate::signal::SignalSubscription;
 
 const EXTENSION_CHANNEL_CAPACITY: usize = 256;
 pub(super) const REMOTE_CANCEL_SEND_TIMEOUT: Duration = Duration::from_millis(50);
@@ -82,8 +83,8 @@ impl ExtensionPlaneState {
 pub enum ExtensionFrameAction {
     /// Normal frame handled (`true` when a pending call or capability state was updated).
     Handled(bool),
-    /// Extension updated its live `Observe` subscription (`None` unsubscribes).
-    SetObserve(Option<ObserveSubscription>),
+    /// Extension updated its live `Signal` subscription (`None` unsubscribes).
+    SetSignal(Option<Box<SignalSubscription>>),
 }
 
 /// Active Extension Plane session handle returned when a local extension or remote node connects.
@@ -161,6 +162,7 @@ struct MountUpcallRequest<'a> {
     prepared_groups: Vec<(String, CapabilityGroup)>,
     hooks: Vec<HookMeta>,
     control_services: Vec<ControlServiceSpec>,
+    signal_specs: Vec<SignalSpec>,
     outbound_tx: &'a mpsc::Sender<ExtensionServerFrame>,
     pending: &'a PendingExtensionCalls,
     active_before_input: &'a Arc<RwLock<HashMap<SourceId, usize>>>,
@@ -195,7 +197,7 @@ impl Gateway {
     /// Authenticates an Extension Plane connection, enforces least-privilege [`ExtensionPermissions`],
     /// transactionally validates and mounts all declared Upcalls across the kernel registries,
     /// and returns the session handle, outbound receiver (seeded with `Registered`), and optional
-    /// `Observe` subscription.
+    /// `Signal` subscription.
     pub async fn connect_extension(
         self: &Arc<Self>,
         token: &str,
@@ -203,7 +205,7 @@ impl Gateway {
     ) -> Result<(
         ExtensionSession,
         mpsc::Receiver<ExtensionServerFrame>,
-        Option<ObserveSubscription>,
+        Option<SignalSubscription>,
     )> {
         let auth = self.authenticate_extension_registration(token, &registration)?;
         let (token_id, policy, token_revoked) = (auth.id, auth.policy, auth.revoked);
@@ -244,6 +246,10 @@ impl Gateway {
             self.hooks
                 .validate_remote_hooks(&source_id, &registration.hooks)?;
             self.validate_remote_control_services(&source_id, &registration.control_services)?;
+            self.validate_remote_signal_specs(&source_id, &registration.signal_specs)?;
+            if let Some(filter) = &registration.signal_filter {
+                filter.validate().map_err(KernelError::InvalidArgument)?;
+            }
 
             plane.next_epoch += 1;
             let epoch = plane.next_epoch;
@@ -257,6 +263,7 @@ impl Gateway {
                 prepared_groups,
                 hooks: registration.hooks,
                 control_services: registration.control_services,
+                signal_specs: registration.signal_specs,
                 outbound_tx: &outbound_tx,
                 pending: &pending,
                 active_before_input: &active_before_input,
@@ -279,16 +286,8 @@ impl Gateway {
         };
 
         if let Some(old) = superseded {
-            old.revoked.cancel();
-            pending.fail_epoch(&source_id, old.epoch);
-            self.capabilities
-                .release_remote_epoch_leases(&source_id, old.epoch);
-            if let Some(old_owner) = self
-                .skills
-                .unregister_remote_epoch_sync(&source_id, old.epoch)
-            {
-                self.skills.clear_remote_skill_pins(&old_owner).await;
-            }
+            self.teardown_superseded_extension(&source_id, old, &pending)
+                .await;
         }
 
         if !prepared_skills.is_empty()
@@ -305,7 +304,10 @@ impl Gateway {
             return Err(err);
         }
 
-        let observe_sub = registration.observe.map(|f| self.observe.subscribe(f));
+        let subscriber_actor = policy.to_actor();
+        let signal_sub = registration
+            .signal_filter
+            .map(|f| self.signals.subscribe_for(f, Some(subscriber_actor)));
         let _ = outbound_tx.try_send(ExtensionServerFrame::Registered {
             protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
             epoch,
@@ -319,7 +321,25 @@ impl Gateway {
             revoked,
             closed: false,
         };
-        Ok((session, outbound_rx, observe_sub))
+        Ok((session, outbound_rx, signal_sub))
+    }
+
+    async fn teardown_superseded_extension(
+        &self,
+        source_id: &SourceId,
+        old: ActiveExtensionSession,
+        pending: &PendingExtensionCalls,
+    ) {
+        old.revoked.cancel();
+        pending.fail_epoch(source_id, old.epoch);
+        self.capabilities
+            .release_remote_epoch_leases(source_id, old.epoch);
+        if let Some(old_owner) = self
+            .skills
+            .unregister_remote_epoch_sync(source_id, old.epoch)
+        {
+            self.skills.clear_remote_skill_pins(&old_owner).await;
+        }
     }
 
     fn authenticate_extension_registration(
@@ -394,8 +414,9 @@ impl Gateway {
         self.hooks
             .replace_remote_hooks(req.source_id, req.epoch, hook_entries)?;
         self.replace_remote_control_namespaces(req.source_id, req.epoch, control_entries)?;
+        self.replace_remote_signal_specs(req.source_id, req.epoch, req.signal_specs);
         if caps_changed {
-            self.notify_runtime_changed(proto::observe::RuntimeChangeKind::Capabilities);
+            self.notify_runtime_changed(RuntimeChangeKind::Capabilities);
         }
         Ok(())
     }
@@ -410,7 +431,7 @@ impl Gateway {
         let epoch = session.epoch();
         match frame {
             ExtensionClientFrame::Register(_) => Err(KernelError::InvalidArgument(
-                "initial registration already completed; reconnect or use capabilities_sync / skills_sync / observe_subscribe"
+                "initial registration already completed; reconnect or use capabilities_sync / skills_sync / signal_subscribe"
                     .to_owned(),
             )),
             ExtensionClientFrame::CapabilitiesSync { groups } => {
@@ -467,18 +488,29 @@ impl Gateway {
                 let done = self.complete_hook_call(src, epoch, &call_id, output, error);
                 Ok(ExtensionFrameAction::Handled(done))
             }
-            ExtensionClientFrame::ObserveSubscribe { filter } => {
-                if filter.is_some()
-                    && let Some(perms) = session.permissions()
-                    && !perms.allows_upcall(UpcallKind::Observe)
-                {
-                    return Err(KernelError::Unauthorized(format!(
-                        "extension '{}' lacks 'observe' upcall permission",
-                        perms.extension_id
-                    )));
+            ExtensionClientFrame::SignalSubscribe { filter } => {
+                if let Some(f) = &filter {
+                    if let Some(perms) = session.permissions()
+                        && !perms.allows_upcall(UpcallKind::Signal)
+                    {
+                        return Err(KernelError::Unauthorized(format!(
+                            "extension '{}' lacks 'signal' upcall permission",
+                            perms.extension_id
+                        )));
+                    }
+                    f.validate().map_err(KernelError::InvalidArgument)?;
                 }
-                let next_sub = filter.map(|f| self.observe.subscribe(f));
-                Ok(ExtensionFrameAction::SetObserve(next_sub))
+                let subscriber_actor = match session.permissions() {
+                    Some(perms) => proto::Actor::Extension {
+                        id: perms.extension_id.clone(),
+                    },
+                    None => proto::Actor::Control {
+                        source_id: src.clone(),
+                    },
+                };
+                let next_sub = filter
+                    .map(|f| Box::new(self.signals.subscribe_for(f, Some(subscriber_actor))));
+                Ok(ExtensionFrameAction::SetSignal(next_sub))
             }
             ExtensionClientFrame::ControlResult {
                 call_id,
@@ -587,7 +619,7 @@ impl Gateway {
             .capabilities
             .replace_remote_groups(source_id, epoch, built)?;
         if changed {
-            self.notify_runtime_changed(proto::observe::RuntimeChangeKind::Capabilities);
+            self.notify_runtime_changed(RuntimeChangeKind::Capabilities);
         }
         Ok(())
     }
@@ -736,8 +768,9 @@ impl Gateway {
         let caps_removed = self.capabilities.unregister_remote_epoch(source_id, epoch);
         let _ = self.hooks.unregister_remote_epoch(source_id, epoch);
         let _ = self.unregister_remote_control_namespaces(source_id, epoch);
+        let _ = self.unregister_remote_signal_specs(source_id, epoch);
         if caps_removed {
-            self.notify_runtime_changed(proto::observe::RuntimeChangeKind::Capabilities);
+            self.notify_runtime_changed(RuntimeChangeKind::Capabilities);
         }
         let pin_owner = self.skills.unregister_remote_epoch_sync(source_id, epoch);
         pending.fail_epoch(source_id, epoch);
@@ -784,10 +817,11 @@ impl Gateway {
         for (src, epoch, revoked) in evicted {
             revoked.cancel();
             if self.capabilities.unregister_remote_epoch(&src, epoch) {
-                self.notify_runtime_changed(proto::observe::RuntimeChangeKind::Capabilities);
+                self.notify_runtime_changed(RuntimeChangeKind::Capabilities);
             }
             let _ = self.hooks.unregister_remote_epoch(&src, epoch);
             let _ = self.unregister_remote_control_namespaces(&src, epoch);
+            let _ = self.unregister_remote_signal_specs(&src, epoch);
             if let Some(owner) = self.skills.unregister_remote_epoch_sync(&src, epoch) {
                 pin_owners.push(owner);
             }
@@ -840,10 +874,18 @@ fn authorize_registration(
             }
         }
     }
-    if reg.observe.is_some() && !perms.allows_upcall(UpcallKind::Observe) {
+    if reg.signal_filter.is_some() && !perms.allows_upcall(UpcallKind::Signal) {
         return Err(KernelError::Unauthorized(format!(
-            "extension '{ext_id}' lacks 'observe' upcall permission"
+            "extension '{ext_id}' lacks 'signal' upcall permission"
         )));
+    }
+    for spec in &reg.signal_specs {
+        if !perms.allows_signal_emit(&spec.name) {
+            return Err(KernelError::Unauthorized(format!(
+                "extension '{ext_id}' is not authorized to declare signal '{}'",
+                spec.name
+            )));
+        }
     }
     if !reg.control_services.is_empty() {
         if !perms.allows_upcall(UpcallKind::Control) {

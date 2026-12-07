@@ -10,8 +10,8 @@ use proto::event::{Part, Priority};
 use proto::hook::{
     BeforeCapabilityPayload, BeforeCapabilityVerdict, HookInput, HookMeta, HookOutput, HookPoint,
 };
-use proto::observe::{ObserveChannel, ObserveFilter, ObserveTopic};
 use proto::runtime::StaticSlot;
+use proto::signal::{Signal, SignalChannel, SignalFilter, SignalSpec, SignalTopic};
 use proto::wire::{
     ControlRequest, DataClientFrame, DataServerFrame, EXTENSION_PROTOCOL_VERSION,
     ExtensionClientFrame, ExtensionRegistration, ExtensionServerFrame, StreamFrame,
@@ -130,7 +130,12 @@ fn extension_register_frame_round_trip() -> TestResult {
             "priority": 10,
             "allow_heartbeat": true
         }],
-        "observe": { "topics": ["events", "turns"] },
+        "signal_filter": { "topics": ["events", "turns"] },
+        "signal_specs": [{
+            "name": "desktop.display.changed",
+            "description": "Emitted when active display geometry changes",
+            "payload_schema": { "type": "object" }
+        }],
         "control_services": [{
             "namespace": "desktop",
             "description": "Local display control",
@@ -149,7 +154,8 @@ fn extension_register_frame_round_trip() -> TestResult {
         capability_groups,
         skills,
         hooks,
-        observe,
+        signal_filter,
+        signal_specs,
         control_services,
     }) = decoded
     else {
@@ -178,11 +184,19 @@ fn extension_register_frame_round_trip() -> TestResult {
         ]
     );
     assert_eq!(
-        observe,
-        Some(ObserveFilter::topics([
-            ObserveTopic::Events,
-            ObserveTopic::Turns
+        signal_filter,
+        Some(SignalFilter::topics([
+            SignalTopic::Events,
+            SignalTopic::Turns
         ]))
+    );
+    assert_eq!(
+        signal_specs,
+        vec![
+            SignalSpec::new("desktop.display.changed")
+                .with_description("Emitted when active display geometry changes")
+                .with_payload_schema(json!({ "type": "object" }))
+        ]
     );
     assert_eq!(
         control_services,
@@ -195,7 +209,11 @@ fn extension_register_frame_round_trip() -> TestResult {
                 ])
         ]
     );
+    Ok(())
+}
 
+#[test]
+fn static_slot_exposure_and_control_request_parent_call_id_round_trip() -> TestResult {
     // StaticSlot defaults to `AgentExposure::Both` when omitted and round-trips explicit exposure.
     let legacy_slot: StaticSlot = serde_json::from_value(json!({
         "slot_id": "global",
@@ -266,8 +284,8 @@ fn extension_upcall_frames_round_trip() -> TestResult {
             hook_id: "approval_gate".to_owned(),
             input: hook_input,
         },
-        ExtensionServerFrame::ObserveEvent {
-            event: proto::observe::ObserveEvent::BotStatusChanged {
+        ExtensionServerFrame::Signal {
+            signal: Signal::BotStatusChanged {
                 bot_id: proto::BotId::new("bot_coder")?,
                 name: "coder".to_owned(),
                 status: proto::store::BotStatus::Closed,
@@ -277,8 +295,8 @@ fn extension_upcall_frames_round_trip() -> TestResult {
         ExtensionServerFrame::Shutdown {
             reason: "supervisor stopping".to_owned(),
         },
-        ExtensionServerFrame::ObserveLagged {
-            channel: ObserveChannel::Stream,
+        ExtensionServerFrame::SignalLagged {
+            channel: SignalChannel::Stream,
             skipped: 4,
         },
         ExtensionServerFrame::ControlInvoke {

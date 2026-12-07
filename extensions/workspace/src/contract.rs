@@ -335,7 +335,7 @@ pub struct WorkspaceConfig {
     /// Optional path to the current executable used by Linux self-reexec (`_exec-child`).
     pub self_exe: Option<PathBuf>,
     /// When `true` (default), automatically kills running processes owned by a `Bot` upon
-    /// `ObserveEvent::BotStatusChanged { status: BotStatus::Closed, .. }` (never on `Idle`).
+    /// `Signal::BotStatusChanged { status: BotStatus::Closed, .. }` (never on `Idle`).
     pub reap_on_bot_close: bool,
     /// Operational limits (`0` / `None` = unlimited by default).
     pub limits: WorkspaceLimits,

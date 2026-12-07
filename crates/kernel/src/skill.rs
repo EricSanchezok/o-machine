@@ -5,15 +5,15 @@
 //! Cloud-authoritative `SkillRegistry` backing O-Machine's flat `Skill` primitive:
 //! `StateStore` (`kernel:skill:<name>`) metadata + Git-style content-addressed `BlobStore` file
 //! trees pinned per skill (`kernel:skill:<name>`) + lock-free `Arc<[SkillSummary]>` snapshots and
-//! `ObserveEvent::SkillsChanged` invalidation notices.
+//! `Signal::SkillsChanged` invalidation notices.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::sync::{Arc, RwLock};
 
 use proto::event::BlobData;
-use proto::observe::ObserveEvent;
 use proto::policy::BotPolicy;
+use proto::signal::Signal;
 use proto::skill::{
     MAX_REMOTE_SKILLS_PER_EXTENSION, MAX_SKILL_DESCRIPTION_CHARS, MAX_SKILL_FILES,
     MAX_SKILL_TOTAL_BYTES, RemoteSkillSpec, SKILL_DIGEST_PREFIX, SKILL_ENTRY_FILE, SkillFile,
@@ -25,7 +25,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::clock::Clock;
 use crate::error::{KernelError, Result};
-use crate::observe::ObserveBus;
+use crate::signal::SignalBus;
 use crate::store::{
     BLOB_PIN_OWNER_REMOTE_SKILL_PREFIX, BLOB_PIN_OWNER_SKILL_PREFIX, BlobStore, StateStore,
 };
@@ -103,11 +103,11 @@ impl SkillCache {
 /// Persists durable cloud skills under `StateStore["kernel:skill:<name>"]` with per-skill
 /// `BlobStore` ownership pins (`"kernel:skill:<name>"`), keeps a lock-free `Arc<[SkillSummary]>`
 /// snapshot for zero-I/O `Zone 0B` / `Zone B0C` / `skill.list` reads, and publishes
-/// [`ObserveEvent::SkillsChanged`] on every mutation.
+/// [`Signal::SkillsChanged`] on every mutation.
 pub struct SkillRegistry {
     state: Arc<dyn StateStore>,
     blobs: Arc<dyn BlobStore>,
-    observe: Arc<ObserveBus>,
+    signals: Arc<SignalBus>,
     clock: Arc<dyn Clock>,
     write_lock: tokio::sync::Mutex<()>,
     cache: RwLock<SkillCache>,
@@ -127,18 +127,18 @@ impl std::fmt::Debug for SkillRegistry {
 }
 
 impl SkillRegistry {
-    /// Creates an empty [`SkillRegistry`] backed by `(state, blobs, observe, clock)`.
+    /// Creates an empty [`SkillRegistry`] backed by `(state, blobs, signals, clock)`.
     #[must_use]
     pub fn new(
         state: Arc<dyn StateStore>,
         blobs: Arc<dyn BlobStore>,
-        observe: Arc<ObserveBus>,
+        signals: Arc<SignalBus>,
         clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
             state,
             blobs,
-            observe,
+            signals,
             clock,
             write_lock: tokio::sync::Mutex::new(()),
             cache: RwLock::new(SkillCache::empty()),
@@ -296,7 +296,7 @@ impl SkillRegistry {
     }
 
     /// Validates, pins, persists, and publishes a durable cloud skill upsert (`put`), emitting
-    /// [`ObserveEvent::SkillsChanged`] and unpinning obsolete blobs from any superseded version.
+    /// [`Signal::SkillsChanged`] and unpinning obsolete blobs from any superseded version.
     pub async fn put(&self, req: SkillPutRequest) -> Result<SkillRecord> {
         let name = validate_skill_name(&req.name)?;
         let description = validate_skill_description(&req.description)?;
@@ -367,15 +367,14 @@ impl SkillRegistry {
             }
         }
 
-        self.observe
-            .publish_fact_with(|| ObserveEvent::SkillsChanged {
-                root_sha256: root_sha256.clone(),
-            });
+        self.signals.publish_fact_with(|| Signal::SkillsChanged {
+            root_sha256: root_sha256.clone(),
+        });
         Ok(record)
     }
 
     /// Removes a durable cloud skill by `name`, clearing its `BlobStore` pins and emitting
-    /// [`ObserveEvent::SkillsChanged`]. Returns `Ok(false)` when absent.
+    /// [`Signal::SkillsChanged`]. Returns `Ok(false)` when absent.
     pub async fn delete(&self, name: &str) -> Result<bool> {
         let name = validate_skill_name(name)?;
         let _guard = self.write_lock.lock().await;
@@ -414,10 +413,9 @@ impl SkillRegistry {
             );
         }
 
-        self.observe
-            .publish_fact_with(|| ObserveEvent::SkillsChanged {
-                root_sha256: root_sha256.clone(),
-            });
+        self.signals.publish_fact_with(|| Signal::SkillsChanged {
+            root_sha256: root_sha256.clone(),
+        });
         Ok(true)
     }
 
@@ -522,7 +520,7 @@ impl SkillRegistry {
     ///   with a warning instead of tearing down the caller's session.
     /// - Pins new blobs under `"kernel:remote_skill:<source_id>:<epoch>"` before publishing, and
     ///   re-verifies `is_epoch_active()` after pinning to eliminate disconnect races.
-    /// - Emits [`ObserveEvent::SkillsChanged`] only when `root_sha256` actually changes.
+    /// - Emits [`Signal::SkillsChanged`] only when `root_sha256` actually changes.
     pub async fn replace_remote_skills<F>(
         &self,
         source_id: &SourceId,
@@ -570,10 +568,9 @@ impl SkillRegistry {
             .await;
 
         if let Some(root_sha256) = changed_root {
-            self.observe
-                .publish_fact_with(|| ObserveEvent::SkillsChanged {
-                    root_sha256: root_sha256.clone(),
-                });
+            self.signals.publish_fact_with(|| Signal::SkillsChanged {
+                root_sha256: root_sha256.clone(),
+            });
         }
 
         Ok(RemoteSkillSyncOutcome {
@@ -691,7 +688,7 @@ impl SkillRegistry {
     }
 
     /// Synchronously unmounts every remote skill belonging to `(source_id, epoch)` from the live
-    /// snapshot, emits [`ObserveEvent::SkillsChanged`] if anything was removed, and returns the
+    /// snapshot, emits [`Signal::SkillsChanged`] if anything was removed, and returns the
     /// epoch's pin owner key for asynchronous `BlobStore` pin cleanup.
     #[must_use]
     pub fn unregister_remote_epoch_sync(&self, source_id: &SourceId, epoch: u64) -> Option<String> {
@@ -720,10 +717,9 @@ impl SkillRegistry {
             cache.root_sha256.clone()
         };
 
-        self.observe
-            .publish_fact_with(|| ObserveEvent::SkillsChanged {
-                root_sha256: changed_root.clone(),
-            });
+        self.signals.publish_fact_with(|| Signal::SkillsChanged {
+            root_sha256: changed_root.clone(),
+        });
         Some(remote_skill_pin_owner(source_id, epoch))
     }
 

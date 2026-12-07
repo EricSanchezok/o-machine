@@ -31,6 +31,7 @@ pub const RESERVED_CONTROL_NAMESPACES: &[&str] = &[
     "config",
     "slot",
     "skill",
+    "signal",
     "model",
     "capability",
     "hook",
@@ -62,6 +63,7 @@ pub const RESERVED_CLI_COMMANDS: &[&str] = &[
     "bot",
     "slot",
     "skill",
+    "signal",
     "capability",
     "cap",
     "model",
@@ -199,6 +201,58 @@ pub fn is_valid_control_call_pattern(pattern: &str) -> bool {
     action == "*" || is_valid_control_action(action)
 }
 
+/// Returns `true` when `namespace` is a valid non-reserved custom Signal Bus namespace
+/// (same syntax as [`is_valid_control_namespace`] and never colliding with [`RESERVED_SYSTEM_IDS`]).
+#[inline]
+#[must_use]
+pub fn is_valid_signal_namespace(namespace: &str) -> bool {
+    is_valid_control_namespace(namespace) && !RESERVED_SYSTEM_IDS.contains(&namespace)
+}
+
+/// Returns `true` when `name` is a valid non-reserved custom signal name (`"<namespace>.<event>"`).
+#[inline]
+#[must_use]
+pub fn is_valid_signal_name(name: &str) -> bool {
+    let Some((ns, event)) = name.split_once('.') else {
+        return false;
+    };
+    is_valid_signal_namespace(ns) && is_valid_control_action(event)
+}
+
+/// Returns `true` when `pattern` is a valid custom signal subscription pattern:
+/// - `"*"` (matches all custom signals)
+/// - `"<namespace>.*"` or `"<namespace>.<subpath>.*"` (segment-boundary prefix match)
+/// - `"<namespace>.<event>"` (exact match)
+#[inline]
+#[must_use]
+pub fn is_valid_signal_pattern(pattern: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    if let Some(prefix) = pattern.strip_suffix(".*") {
+        if let Some((ns, subpath)) = prefix.split_once('.') {
+            return is_valid_signal_namespace(ns) && is_valid_control_action(subpath);
+        }
+        return is_valid_signal_namespace(prefix);
+    }
+    is_valid_signal_name(pattern)
+}
+
+/// Returns `true` when a validated custom signal `name` matches subscription `pattern`.
+#[inline]
+#[must_use]
+pub fn signal_pattern_matches(pattern: &str, name: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    if let Some(prefix) = pattern.strip_suffix(".*") {
+        return name
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('.') && rest.len() > 1);
+    }
+    pattern == name
+}
+
 /// Three-plane authorization mask shared across tokens, pairing policies, pairing tickets,
 /// and paired client machine profiles.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -302,8 +356,8 @@ pub enum UpcallKind {
     Skill,
     /// Register synchronous boundary hooks on allowed [`HookPoint`]s.
     Hook,
-    /// Subscribe to asynchronous read-only [`crate::observe::ObserveEvent`] streams.
-    Observe,
+    /// Subscribe to asynchronous [`crate::signal::Signal`] streams on the unified Signal Bus.
+    Signal,
     /// Register allowed Control Plane `<namespace>.*` handlers.
     Control,
 }
@@ -314,7 +368,7 @@ impl UpcallKind {
         Self::Capability,
         Self::Skill,
         Self::Hook,
-        Self::Observe,
+        Self::Signal,
         Self::Control,
     ];
 
@@ -326,7 +380,7 @@ impl UpcallKind {
             Self::Capability => "capability",
             Self::Skill => "skill",
             Self::Hook => "hook",
-            Self::Observe => "observe",
+            Self::Signal => "signal",
             Self::Control => "control",
         }
     }
@@ -426,6 +480,9 @@ pub struct ExtensionPermissions {
     /// (`"*"`, `"<ns>.*"`, or `"<ns>.<action>"`). Strictly disjoint from kernel reserved namespaces.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub control_call: BTreeSet<String>,
+    /// Allowed non-reserved custom signal namespaces this extension may emit via `"signal.emit"`.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub signal_emit: BTreeSet<String>,
     /// Optional `inference.generate` model allowlist when [`SyscallScope::Inference`] is granted
     /// (empty = any configured model route/ID permitted).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -443,6 +500,7 @@ impl ExtensionPermissions {
             hook_points: BTreeSet::new(),
             control_provide: BTreeSet::new(),
             control_call: BTreeSet::new(),
+            signal_emit: BTreeSet::new(),
             inference_models: BTreeSet::new(),
         }
     }
@@ -499,6 +557,17 @@ impl ExtensionPermissions {
         self.control_call.contains("*")
             || self.control_call.contains(op)
             || self.control_call.contains(&format!("{namespace}.*"))
+    }
+
+    /// Returns `true` when this extension is authorized to emit custom signal `name`
+    /// (`"<namespace>.<event>"`) under one of its granted [`Self::signal_emit`] namespaces.
+    #[inline]
+    #[must_use]
+    pub fn allows_signal_emit(&self, name: &str) -> bool {
+        let Some((namespace, _)) = name.split_once('.') else {
+            return false;
+        };
+        is_valid_signal_name(name) && self.signal_emit.contains(namespace)
     }
 
     /// Returns `true` when this extension is authorized to invoke `model` via `inference.generate`.

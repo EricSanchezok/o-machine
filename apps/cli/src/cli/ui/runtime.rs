@@ -17,7 +17,7 @@ use proto::store::{BlobMeta, BotRecord, BotSummary};
 use proto::telemetry::{UsageRecord, UsageSummary};
 use proto::{
     ControlServiceSummary, ExtensionDetail, ExtensionManifest, ExtensionPermissions,
-    ExtensionSummary, SyscallScope, UpcallKind,
+    ExtensionSummary, SignalSummary, SyscallScope, UpcallKind,
 };
 use sdk::{
     BlobSweepReport, CapabilityGroupSummary, CapabilitySnapshot, CatalogModelSummary,
@@ -257,6 +257,35 @@ pub fn print_control_services_table(services: &[ControlServiceSummary]) {
             &[0, 0, 0, 0],
             mode
         )
+    );
+}
+
+/// Prints online custom signal specifications (`om signal list`).
+pub fn print_signal_specs_table(signals: &[SignalSummary]) {
+    let mode = detect_color_mode();
+    println!("{}", render_header("Custom Signals", mode));
+    if signals.is_empty() {
+        println!("{}", muted("No custom signals registered.", mode));
+        return;
+    }
+    let rows: Vec<Vec<String>> = signals
+        .iter()
+        .map(|s| {
+            let owner = s
+                .owner
+                .as_ref()
+                .map_or_else(|| "host".to_owned(), ToString::to_string);
+            let desc = if s.description.is_empty() {
+                "-".to_owned()
+            } else {
+                truncate_single_line(&s.description, 64)
+            };
+            vec![s.name.clone(), owner, desc]
+        })
+        .collect();
+    println!(
+        "{}",
+        render_table(&["Name", "Owner", "Description"], &rows, &[0, 0, 0], mode)
     );
 }
 
@@ -832,6 +861,15 @@ pub fn print_runtime_config_card(cfg: &RuntimeConfigView) {
         ),
         ("Bot Max Hops", cfg.bot_max_hops.to_string()),
         ("Control Max Hops", cfg.control_max_hops.to_string()),
+        ("Signal Max Hops", cfg.signal_max_hops.to_string()),
+        (
+            "Signal Emit Rate",
+            if cfg.signal_max_emits_per_minute == 0 {
+                "unlimited".to_owned()
+            } else {
+                format!("{}/min", cfg.signal_max_emits_per_minute)
+            },
+        ),
         (
             "Ephemeral Blob TTL",
             format!("{} ms", cfg.ephemeral_blob_ttl_ms),
@@ -1169,6 +1207,7 @@ pub fn print_registry_permissions_card(
         hook_points: entry.permissions.hook_points.clone(),
         control_provide: entry.permissions.control_provide.clone(),
         control_call: entry.permissions.control_call.clone(),
+        signal_emit: entry.permissions.signal_emit.clone(),
         inference_models: entry.permissions.inference_models.clone(),
     };
     let mut rows = vec![
@@ -1220,6 +1259,10 @@ fn append_permission_rows(
             .collect();
         calls.sort();
         rows.push(("Control Call", calls.join(", ")));
+    }
+    if !perms.signal_emit.is_empty() {
+        let namespaces: Vec<&str> = perms.signal_emit.iter().map(String::as_str).collect();
+        rows.push(("Signal Emit", namespaces.join(", ")));
     }
     let syscalls = if perms.syscalls.is_empty() {
         "-".to_owned()

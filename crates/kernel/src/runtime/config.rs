@@ -38,6 +38,8 @@ pub(crate) struct LiveConfigSnapshot {
     pub(crate) bot_inbox_capacity: usize,
     pub(crate) bot_max_hops: u8,
     pub(crate) control_max_hops: u8,
+    pub(crate) signal_max_hops: u8,
+    pub(crate) signal_max_emits_per_minute: u32,
     pub(crate) bot_default_budget: RunBudget,
     pub(crate) bot_compaction_watermark_pct: u8,
     pub(crate) bot_min_recent_steps: usize,
@@ -80,6 +82,8 @@ impl LiveConfigSnapshot {
             bot_inbox_capacity: self.bot_inbox_capacity,
             bot_max_hops: self.bot_max_hops,
             control_max_hops: self.control_max_hops,
+            signal_max_hops: self.signal_max_hops,
+            signal_max_emits_per_minute: self.signal_max_emits_per_minute,
             bot_default_budget: self.bot_default_budget.clone(),
             bot_compaction_watermark_pct: self.bot_compaction_watermark_pct,
             bot_min_recent_steps: self.bot_min_recent_steps,
@@ -276,6 +280,17 @@ fn apply_guardrail_and_bot_patch(
             ));
         }
         next.control_max_hops = v;
+    }
+    if let Some(v) = patch.signal_max_hops {
+        if v == 0 || v > 32 {
+            return Err(KernelError::InvalidArgument(
+                "'signal_max_hops' must be within 1..=32".to_owned(),
+            ));
+        }
+        next.signal_max_hops = v;
+    }
+    if let Some(v) = patch.signal_max_emits_per_minute {
+        next.signal_max_emits_per_minute = v;
     }
     if let Some(budget) = &patch.bot_default_budget {
         if let Some(max_cost) = budget.max_cost_usd

@@ -7,7 +7,7 @@
 //! Module dependency order inside `proto` is strictly acyclic:
 //! `id` / `permissions` <- `actor` <- `capability` <- `event` <- `hook` <- `skill` <- `policy`
 //! <- `identity` <- `pairing` <- `telemetry` <- `oracle` <- `store` <- `runtime` <- `control`
-//! <- `wire` <- `observe` <- `extension` <- `compat`.
+//! <- `wire` <- `signal` <- `extension` <- `compat`.
 
 pub mod actor;
 #[cfg(feature = "cancel")]
@@ -20,12 +20,12 @@ pub mod extension;
 pub mod hook;
 pub mod id;
 pub mod identity;
-pub mod observe;
 pub mod oracle;
 pub mod pairing;
 pub mod permissions;
 pub mod policy;
 pub mod runtime;
+pub mod signal;
 pub mod skill;
 pub mod store;
 pub mod telemetry;
@@ -56,6 +56,10 @@ pub use permissions::{
     CreateTokenRequest, CreatedToken, ExtensionPermissions, MAX_TOKEN_ROTATE_GRACE_SECS,
     MAX_TOKEN_TTL_SECS, PlaneAccess, RotateTokenRequest, RotatedToken, SyscallScope, TokenPolicy,
     TokenSummary, UpcallKind,
+};
+pub use signal::{
+    CustomSignal, DEFAULT_MAX_SIGNAL_PAYLOAD_BYTES, Signal, SignalChannel, SignalEmitReceipt,
+    SignalEmitRequest, SignalFilter, SignalSpec, SignalSummary, SignalTopic,
 };
 
 /// Dynamic JSON value shared across structured payloads and arguments.

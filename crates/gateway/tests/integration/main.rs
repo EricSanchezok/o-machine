@@ -15,5 +15,5 @@ mod data_plane;
 mod extension_plane;
 pub(crate) mod harness;
 mod identity_and_pairing;
-mod observe_plane;
 mod resilience;
+mod signal_plane;
