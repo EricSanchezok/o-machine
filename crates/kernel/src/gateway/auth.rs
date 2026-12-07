@@ -12,7 +12,7 @@ use std::sync::{Arc, RwLock};
 use proto::SourceId;
 use proto::permissions::{
     CreateTokenRequest, CreatedToken, MAX_TOKEN_ROTATE_GRACE_SECS, MAX_TOKEN_TTL_SECS,
-    RotateTokenRequest, RotatedToken, is_valid_control_namespace,
+    RotateTokenRequest, RotatedToken, is_valid_control_call_pattern, is_valid_control_namespace,
 };
 pub use proto::permissions::{TokenPolicy, TokenSummary};
 use serde::{Deserialize, Serialize};
@@ -1152,10 +1152,17 @@ fn validate_token_policy(policy: &TokenPolicy) -> Result<()> {
                 policy.source_id
             )));
         }
-        for ns in &perms.control_namespaces {
+        for ns in &perms.control_provide {
             if !is_valid_control_namespace(ns) {
                 return Err(KernelError::InvalidArgument(format!(
-                    "invalid or reserved extension control namespace '{ns}'"
+                    "invalid or reserved extension control_provide namespace '{ns}'"
+                )));
+            }
+        }
+        for pattern in &perms.control_call {
+            if !is_valid_control_call_pattern(pattern) {
+                return Err(KernelError::InvalidArgument(format!(
+                    "invalid or reserved extension control_call pattern '{pattern}'"
                 )));
             }
         }

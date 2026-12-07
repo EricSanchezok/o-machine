@@ -42,10 +42,11 @@ pub use server::{
 
 #[cfg(feature = "client")]
 pub use client::{
-    BlobSweepReport, BlobUploadReceipt, BlobsApi, BotPatch, BotPolicy, BotPolicyLayer,
-    BotPolicyPatch, BotSpawnRequest, BotTalkRequest, BotsApi, CapabilityGroupSummary,
-    CapabilitySelector, CapabilitySnapshot, CatalogModelSummary, CatalogProviderSummary,
-    CatalogRefreshResult, ClientConfig, ConfigApi, ControlNamespaceSummary, CreatePairingRequest,
+    AgentExposure, BlobSweepReport, BlobUploadReceipt, BlobsApi, BotPatch, BotPolicy,
+    BotPolicyLayer, BotPolicyPatch, BotSpawnRequest, BotTalkReceipt, BotTalkRequest, BotsApi,
+    CapabilityGroupSummary, CapabilitySelector, CapabilitySnapshot, CatalogModelSummary,
+    CatalogProviderSummary, CatalogRefreshResult, ClientConfig, ConfigApi, ControlActionSpec,
+    ControlNamespaceSummary, ControlServiceSpec, ControlServiceSummary, CreatePairingRequest,
     CreateTokenRequest, CreatedPairingTicket, CreatedToken, DataConnection, DataEvent,
     DraftProviderProbe, EventPage, ExtensionConnection, ExtensionEvent, ExtensionSender,
     ExtensionsApi, HealthStatus, HookSelector, IGNORED_SKILL_ENTRIES, IdentityApi,

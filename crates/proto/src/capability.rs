@@ -19,30 +19,63 @@ pub const MAX_GROUP_NAME_LEN: usize = 30;
 /// Maximum length of a `CapabilitySpec::name` (`<= 32` so `<group>__<name>` never exceeds `64` chars).
 pub const MAX_CAPABILITY_NAME_LEN: usize = 32;
 
-/// Stage-1 kernel exposure gate declaring which agent tier may mount a [`CapabilityGroup`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Stage-1 kernel exposure gate declaring which agent tier may mount a [`CapabilityGroup`]
+/// or [`crate::runtime::StaticSlot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum CapabilityExposure {
+pub enum AgentExposure {
     /// Mounted exclusively on the singleton Foreground mind.
     Foreground,
-    /// Mounted exclusively on specialist Bots (default for external MCP servers, plugins, and nodes).
-    #[default]
+    /// Mounted exclusively on specialist Bots.
     Bot,
     /// Mounted on both Foreground and Bots.
     Both,
 }
 
-impl CapabilityExposure {
+impl AgentExposure {
+    /// Serde default helper returning [`AgentExposure::Bot`] (default for external [`CapabilityGroup`]s).
+    #[inline]
+    #[must_use]
+    pub const fn bot() -> Self {
+        Self::Bot
+    }
+
+    /// Serde default helper returning [`AgentExposure::Both`] (default for [`crate::runtime::StaticSlot`]s).
+    #[inline]
+    #[must_use]
+    pub const fn both() -> Self {
+        Self::Both
+    }
+
+    /// Stable lowercase label matching serde wire representation.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Foreground => "foreground",
+            Self::Bot => "bot",
+            Self::Both => "both",
+        }
+    }
+
     /// Returns `true` when this exposure permits mounting on Foreground.
     #[inline]
+    #[must_use]
     pub const fn allows_foreground(self) -> bool {
         matches!(self, Self::Foreground | Self::Both)
     }
 
     /// Returns `true` when this exposure permits mounting on a `Bot`.
     #[inline]
+    #[must_use]
     pub const fn allows_bot(self) -> bool {
         matches!(self, Self::Bot | Self::Both)
+    }
+}
+
+impl std::fmt::Display for AgentExposure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -81,9 +114,9 @@ pub struct CapabilitySpec {
 pub struct CapabilityGroup {
     /// Group identifier (`^[a-zA-Z0-9_-]{1,30}$`, without consecutive `"__"`).
     pub name: String,
-    /// Stage-1 mounting domain (`Foreground`, `Bot`, or `Both`).
-    #[serde(default)]
-    pub exposure: CapabilityExposure,
+    /// Stage-1 mounting domain (`Foreground`, `Bot`, or `Both`; defaults to `Bot`).
+    #[serde(default = "AgentExposure::bot")]
+    pub exposure: AgentExposure,
     /// Concise high-level capability declaration exposed to Foreground's `Zone 0B` (maps to MCP `serverInfo.description`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim: Option<String>,
@@ -112,7 +145,7 @@ pub struct CapabilityGroupSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<SourceId>,
     /// Stage-1 mounting domain (`Foreground`, `Bot`, or `Both`).
-    pub exposure: CapabilityExposure,
+    pub exposure: AgentExposure,
     /// Optional concise capability claim shown in Foreground's `Zone 0B`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim: Option<String>,

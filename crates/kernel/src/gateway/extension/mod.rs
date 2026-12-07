@@ -17,6 +17,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use proto::capability::CapabilityGroup;
+use proto::control::ControlServiceSpec;
 use proto::event::Part;
 use proto::hook::{HookMeta, HookOutput};
 use proto::skill::RemoteSkillSpec;
@@ -159,7 +160,7 @@ struct MountUpcallRequest<'a> {
     epoch: u64,
     prepared_groups: Vec<(String, CapabilityGroup)>,
     hooks: Vec<HookMeta>,
-    control_namespaces: Vec<String>,
+    control_services: Vec<ControlServiceSpec>,
     outbound_tx: &'a mpsc::Sender<ExtensionServerFrame>,
     pending: &'a PendingExtensionCalls,
     active_before_input: &'a Arc<RwLock<HashMap<SourceId, usize>>>,
@@ -181,6 +182,14 @@ impl Gateway {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.contains_key(source_id)
+    }
+
+    /// Looks up an active in-flight remote Control Plane call frame by `call_id`.
+    pub(super) fn lookup_active_control_frame(
+        &self,
+        call_id: &str,
+    ) -> Option<pending::ActiveControlFrame> {
+        self.pending_calls().lookup_control_frame(call_id)
     }
 
     /// Authenticates an Extension Plane connection, enforces least-privilege [`ExtensionPermissions`],
@@ -234,7 +243,7 @@ impl Gateway {
                 .validate_remote_groups(&source_id, registration.capability_groups)?;
             self.hooks
                 .validate_remote_hooks(&source_id, &registration.hooks)?;
-            self.validate_remote_control_namespaces(&source_id, &registration.control_namespaces)?;
+            self.validate_remote_control_services(&source_id, &registration.control_services)?;
 
             plane.next_epoch += 1;
             let epoch = plane.next_epoch;
@@ -247,7 +256,7 @@ impl Gateway {
                 epoch,
                 prepared_groups,
                 hooks: registration.hooks,
-                control_namespaces: registration.control_namespaces,
+                control_services: registration.control_services,
                 outbound_tx: &outbound_tx,
                 pending: &pending,
                 active_before_input: &active_before_input,
@@ -374,7 +383,7 @@ impl Gateway {
         let control_entries = build_remote_control_namespaces(
             req.source_id,
             req.epoch,
-            req.control_namespaces,
+            req.control_services,
             req.outbound_tx,
             req.pending,
             req.call_seq,
@@ -836,16 +845,17 @@ fn authorize_registration(
             "extension '{ext_id}' lacks 'observe' upcall permission"
         )));
     }
-    if !reg.control_namespaces.is_empty() {
+    if !reg.control_services.is_empty() {
         if !perms.allows_upcall(UpcallKind::Control) {
             return Err(KernelError::Unauthorized(format!(
                 "extension '{ext_id}' lacks 'control' upcall permission"
             )));
         }
-        for ns in &reg.control_namespaces {
-            if !perms.allows_control_namespace(ns) {
+        for svc in &reg.control_services {
+            if !perms.allows_control_provide(&svc.namespace) {
                 return Err(KernelError::Unauthorized(format!(
-                    "extension '{ext_id}' is not authorized to register control namespace '{ns}'"
+                    "extension '{ext_id}' is not authorized to provide control namespace '{}'",
+                    svc.namespace
                 )));
             }
         }

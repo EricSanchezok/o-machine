@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 use crate::hook::HookPoint;
 use crate::id::{BlobId, ExtensionId};
 use crate::permissions::{
-    ExtensionPermissions, SyscallScope, UpcallKind, is_valid_control_namespace,
+    ExtensionPermissions, SyscallScope, UpcallKind, is_valid_control_call_pattern,
+    is_valid_control_namespace,
 };
 use crate::wire::EXTENSION_PROTOCOL_VERSION;
 
@@ -261,10 +262,14 @@ pub struct ExtensionPermissionsSection {
     /// Explicit hook points allowed when `upcalls` contains `hook`.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub hook_points: BTreeSet<HookPoint>,
-    /// Explicit non-reserved Control Plane namespaces allowed when `upcalls` contains `control`.
-    /// Every declared namespace must equal `extension.id` or begin with `<extension.id>-`.
+    /// Explicit non-reserved Control Plane namespaces this extension provides when `upcalls`
+    /// contains `control`. Every declared namespace must equal `extension.id` or begin with `<extension.id>-`.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub control_namespaces: BTreeSet<String>,
+    pub control_provide: BTreeSet<String>,
+    /// Explicit non-reserved external Control Plane RPC patterns this extension may invoke
+    /// (`"*"`, `"<ns>.*"`, or `"<ns>.<action>"`). Kernel reserved namespaces are strictly forbidden.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub control_call: BTreeSet<String>,
     /// Optional model allowlist for `inference.generate` when `syscalls` contains `inference`
     /// (empty = any configured model allowed, defaulting to `utility_model` when omitted).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -302,7 +307,8 @@ impl ExtensionManifest {
             upcalls: self.permissions.upcalls.clone(),
             syscalls: self.permissions.syscalls.clone(),
             hook_points: self.permissions.hook_points.clone(),
-            control_namespaces: self.permissions.control_namespaces.clone(),
+            control_provide: self.permissions.control_provide.clone(),
+            control_call: self.permissions.control_call.clone(),
             inference_models: self.permissions.inference_models.clone(),
         }
     }
@@ -406,28 +412,35 @@ fn validate_permissions(
         );
     }
     let has_control = perms.upcalls.contains(&UpcallKind::Control);
-    if has_control && perms.control_namespaces.is_empty() {
+    if has_control && perms.control_provide.is_empty() {
         return Err(
-            "permissions.upcalls containing 'control' requires at least one entry in control_namespaces"
+            "permissions.upcalls containing 'control' requires at least one entry in control_provide"
                 .to_owned(),
         );
     }
-    if !has_control && !perms.control_namespaces.is_empty() {
+    if !has_control && !perms.control_provide.is_empty() {
         return Err(
-            "permissions.control_namespaces must be empty unless 'control' is listed in upcalls"
+            "permissions.control_provide must be empty unless 'control' is listed in upcalls"
                 .to_owned(),
         );
     }
     let prefix = format!("{ext_id}-");
-    for ns in &perms.control_namespaces {
+    for ns in &perms.control_provide {
         if !is_valid_control_namespace(ns) {
             return Err(format!(
-                "invalid or reserved control namespace '{ns}' in permissions.control_namespaces"
+                "invalid or reserved control namespace '{ns}' in permissions.control_provide"
             ));
         }
         if ns != ext_id.as_str() && !ns.starts_with(&prefix) {
             return Err(format!(
                 "control namespace '{ns}' must equal extension.id '{ext_id}' or start with '{prefix}'"
+            ));
+        }
+    }
+    for pattern in &perms.control_call {
+        if !is_valid_control_call_pattern(pattern) {
+            return Err(format!(
+                "invalid or reserved control call pattern '{pattern}' in permissions.control_call (expected '*', '<ns>.*', or '<ns>.<action>' on non-reserved namespaces)"
             ));
         }
     }

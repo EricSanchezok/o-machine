@@ -120,6 +120,7 @@ async fn observe_plane_multi_window_non_exclusive_filter_hotswap_and_runtime_eve
             bot_id: bot_id.clone(),
             parts: vec![Part::text("say hi")],
             priority: Priority::High,
+            idempotency_key: None,
         })
         .await?;
 

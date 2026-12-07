@@ -5,18 +5,22 @@
 //! Symmetric Remote Bridge #3: [`RemoteControlNamespace`] forwarding `<namespace>.*` Control Plane
 //! RPCs over `WS /v1/extension`.
 
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use proto::control::ControlServiceSpec;
 use proto::wire::ExtensionServerFrame;
 use proto::{SourceId, Value};
 use tokio::sync::{mpsc, oneshot};
 
 use super::REMOTE_CANCEL_SEND_TIMEOUT;
-use super::pending::{PendingCallGuard, PendingCallTable, PendingEntry, PendingExtensionCalls};
+use super::pending::{
+    ActiveControlFrame, ActiveControlFrameGuard, PendingCallGuard, PendingCallTable, PendingEntry,
+    PendingExtensionCalls,
+};
 use crate::error::{KernelError, Result};
 use crate::gateway::control::{ControlContext, ControlNamespace};
 
@@ -28,6 +32,7 @@ struct RemoteControlNamespace {
     epoch: u64,
     outbound_tx: mpsc::Sender<ExtensionServerFrame>,
     table: Arc<PendingCallTable<Value>>,
+    control_frames: Arc<RwLock<HashMap<String, ActiveControlFrame>>>,
     call_seq: Arc<AtomicU64>,
 }
 
@@ -37,6 +42,19 @@ impl ControlNamespace for RemoteControlNamespace {
         let seq = self.call_seq.fetch_add(1, Ordering::Relaxed);
         let call_id = format!("ctrl_{}_{}", self.epoch, seq);
         let (tx, rx) = oneshot::channel();
+
+        let mut chain = ctx.call_chain;
+        chain.push(self.source_id.clone());
+        let _frame_guard = ActiveControlFrameGuard::insert(
+            Arc::clone(&self.control_frames),
+            call_id.clone(),
+            ActiveControlFrame {
+                target_source: self.source_id.clone(),
+                epoch: self.epoch,
+                hop: ctx.hop,
+                chain,
+            },
+        );
 
         self.table.insert(
             call_id.clone(),
@@ -131,25 +149,26 @@ impl ControlNamespace for RemoteControlNamespace {
 pub(super) fn build_remote_control_namespaces(
     source_id: &SourceId,
     epoch: u64,
-    namespaces: Vec<String>,
+    services: Vec<ControlServiceSpec>,
     outbound_tx: &mpsc::Sender<ExtensionServerFrame>,
     pending: &PendingExtensionCalls,
     call_seq: &Arc<AtomicU64>,
-) -> Vec<(String, Arc<dyn ControlNamespace>)> {
-    let mut unique = HashSet::with_capacity(namespaces.len());
-    namespaces
+) -> Vec<(ControlServiceSpec, Arc<dyn ControlNamespace>)> {
+    let mut unique = HashSet::with_capacity(services.len());
+    services
         .into_iter()
-        .filter(|ns| unique.insert(ns.clone()))
-        .map(|namespace| {
+        .filter(|svc| unique.insert(svc.namespace.clone()))
+        .map(|spec| {
             let remote = Arc::new(RemoteControlNamespace {
-                namespace: namespace.clone(),
+                namespace: spec.namespace.clone(),
                 source_id: source_id.clone(),
                 epoch,
                 outbound_tx: outbound_tx.clone(),
                 table: Arc::clone(&pending.controls),
+                control_frames: Arc::clone(&pending.control_frames),
                 call_seq: Arc::clone(call_seq),
             }) as Arc<dyn ControlNamespace>;
-            (namespace, remote)
+            (spec, remote)
         })
         .collect()
 }

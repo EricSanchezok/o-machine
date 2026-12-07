@@ -45,23 +45,21 @@ pub(crate) struct BotContextBuild<'a> {
 
 /// Assembles a `Bot`'s 4-zone [`Context`] (`Zone B0` in `ctx.system`, `Zone B1..B3` in `ctx.items`).
 pub(crate) async fn build_bot_context(params: BotContextBuild<'_>) -> Result<Context> {
-    let filtered_slots: Vec<StaticSlot>;
-    let static_slots = if params.record.policy.is_unrestricted_static_slots() {
-        params.static_slots
-    } else {
-        filtered_slots = params
-            .static_slots
-            .iter()
-            .filter(|slot| params.record.policy.allows_static_slot(&slot.slot_id))
-            .cloned()
-            .collect();
-        filtered_slots.as_slice()
-    };
+    let unrestricted = params.record.policy.is_unrestricted_static_slots();
+    let filtered_slots: Vec<StaticSlot> = params
+        .static_slots
+        .iter()
+        .filter(|slot| {
+            slot.exposure.allows_bot()
+                && (unrestricted || params.record.policy.allows_static_slot(&slot.slot_id))
+        })
+        .cloned()
+        .collect();
     let system = build_bot_system_zone(
         params.record,
         params.group_instructions,
         params.skills,
-        static_slots,
+        &filtered_slots,
         params.max_static_bytes,
     );
 

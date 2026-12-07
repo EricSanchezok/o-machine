@@ -15,5 +15,5 @@ pass_env = []
 
 [permissions]
 upcalls = ["capability", "control", "observe"]
-control_namespaces = ["workspace"]
+control_provide = ["workspace"]
 syscalls = ["storage", "skills"]

@@ -172,6 +172,7 @@ async fn ctl(
             ControlRequest {
                 op: op.to_owned(),
                 payload,
+                parent_call_id: None,
             },
             &kernel::CancelToken::new(),
         )
@@ -353,11 +354,22 @@ impl EventStore for SaturateOnceEventStore {
                     parts: vec![Part::text(label)],
                     priority: Priority::High,
                     channel_event_id: None,
+                    idempotency_key: None,
                     hop: 0,
                 });
             }
         }
         Ok(outcome)
+    }
+
+    async fn contains_idempotency_key(
+        &self,
+        timeline: Timeline<'_>,
+        idempotency_key: &str,
+    ) -> kernel::Result<bool> {
+        self.inner
+            .contains_idempotency_key(timeline, idempotency_key)
+            .await
     }
 
     async fn list_since(
@@ -590,6 +602,16 @@ impl EventStore for FailForegroundAppendStore {
             ));
         }
         self.inner.append(event).await
+    }
+
+    async fn contains_idempotency_key(
+        &self,
+        timeline: Timeline<'_>,
+        idempotency_key: &str,
+    ) -> kernel::Result<bool> {
+        self.inner
+            .contains_idempotency_key(timeline, idempotency_key)
+            .await
     }
 
     async fn list_since(
@@ -884,6 +906,7 @@ fn ctrl_req(op: &str, payload: proto::Value) -> ControlRequest {
     ControlRequest {
         op: op.to_owned(),
         payload,
+        parent_call_id: None,
     }
 }
 
@@ -1410,11 +1433,10 @@ async fn bot_patch_enforces_bot_control_scope_and_persists_policy_layers() -> Te
 }
 
 #[tokio::test]
-async fn bot_control_isolates_bots_by_owner_and_scopes_event_list() -> TestResult {
+async fn bot_control_grants_global_bot_ops_while_keeping_event_list_privacy() -> TestResult {
     let h = TestHarness::new();
     let gw = h.kernel.gateway();
     gw.set_memory_token("tok-op", TokenPolicy::full(SourceId::new("cli:op-iso")?))?;
-
     for (tok, ext_name) in [("tok-alpha", "alpha"), ("tok-beta", "beta")] {
         let mut perms = ExtensionPermissions::minimal(ExtensionId::new(ext_name)?);
         perms.syscalls.insert(SyscallScope::BotControl);
@@ -1425,76 +1447,83 @@ async fn bot_control_isolates_bots_by_owner_and_scopes_event_list() -> TestResul
     let alpha_bot = ctl_spawn_bot(&h, "tok-alpha", "alpha-avatar", "Alpha bot").await?;
     let beta_bot = ctl_spawn_bot(&h, "tok-beta", "beta-avatar", "Beta bot").await?;
 
-    // BotControl-only `ext:alpha` reads ONLY its own bot and its own `bot:<id>` timeline.
+    // Minimalist global `BotControl`: `ext:alpha` sees and operates on ALL bots (`op`, `alpha`, `beta`).
     assert!(
-        ctl(&h, "tok-alpha", "bot.get", json!({ "bot_id": alpha_bot }))
+        ctl(&h, "tok-alpha", "bot.get", json!({ "bot_id": op_bot }))
+            .await
+            .ok
+    );
+    assert!(
+        ctl(&h, "tok-alpha", "bot.get", json!({ "bot_id": beta_bot }))
             .await
             .ok
     );
     let alpha_roster = ctl(&h, "tok-alpha", "bot.roster", json!({})).await;
-    assert!(alpha_roster.ok);
     assert_eq!(
         alpha_roster.payload["bots"].as_array().map(Vec::len),
-        Some(1)
+        Some(3)
     );
-    assert_eq!(alpha_roster.payload["bots"][0]["id"], json!(alpha_bot));
+    let alpha_query = ctl(&h, "tok-alpha", "bot.query", json!({ "owner": "ext:beta" })).await;
+    assert_eq!(alpha_query.payload["items"][0]["id"], json!(beta_bot));
 
-    let alpha_query = ctl(&h, "tok-alpha", "bot.query", json!({})).await;
-    assert!(alpha_query.ok);
-    assert_eq!(
-        alpha_query.payload["items"].as_array().map(Vec::len),
-        Some(1)
-    );
-    assert_eq!(alpha_query.payload["items"][0]["id"], json!(alpha_bot));
-
-    let alpha_events = ctl(
-        &h,
-        "tok-alpha",
-        "event.list",
-        json!({ "timeline": format!("bot:{alpha_bot}") }),
-    )
-    .await;
     assert!(
-        alpha_events.ok,
-        "own bot event.list failed: {}",
-        alpha_events.payload
+        ctl(
+            &h,
+            "tok-alpha",
+            "bot.patch",
+            json!({ "bot_id": op_bot, "name": "patched" })
+        )
+        .await
+        .ok
+    );
+    let talk_payload = json!({
+        "bot_id": op_bot,
+        "parts": [{ "type": "text", "text": "scheduled ping" }],
+        "idempotency_key": "cron-run-1"
+    });
+    let talk_first = ctl(&h, "tok-alpha", "bot.talk", talk_payload.clone()).await;
+    assert!(talk_first.ok && talk_first.payload["created"] == true);
+    let talk_dup = ctl(&h, "tok-alpha", "bot.talk", talk_payload).await;
+    assert!(talk_dup.ok && talk_dup.payload["created"] == false);
+    assert!(
+        ctl(&h, "tok-alpha", "bot.stop", json!({ "bot_id": beta_bot }))
+            .await
+            .ok
+    );
+    assert!(
+        ctl(&h, "tok-alpha", "bot.close", json!({ "bot_id": beta_bot }))
+            .await
+            .ok
     );
 
-    // Cross-tenant reads/writes and non-own timelines are strictly unauthorized for `ext:alpha`.
-    for (op, payload) in [
-        ("bot.get", json!({ "bot_id": beta_bot })),
-        ("bot.get", json!({ "bot_id": op_bot })),
-        ("bot.query", json!({ "owner": "ext:beta" })),
-        ("bot.patch", json!({ "bot_id": beta_bot, "name": "hijack" })),
-        ("bot.patch", json!({ "bot_id": op_bot, "name": "hijack" })),
-        (
-            "bot.talk",
-            json!({ "bot_id": beta_bot, "parts": [{ "type": "text", "text": "hi" }] }),
-        ),
-        ("bot.stop", json!({ "bot_id": beta_bot })),
-        ("bot.close", json!({ "bot_id": beta_bot })),
-        (
+    // Privacy boundary remains intact: without `TimelineRead`, `event.list` allows own bots only.
+    assert!(
+        ctl(
+            &h,
+            "tok-alpha",
             "event.list",
-            json!({ "timeline": format!("bot:{beta_bot}") }),
-        ),
-        ("event.list", json!({ "timeline": format!("bot:{op_bot}") })),
-        ("event.list", json!({ "timeline": "foreground" })),
-        ("event.list", json!({ "timeline": "channel:cli:op-iso" })),
+            json!({ "timeline": format!("bot:{alpha_bot}") })
+        )
+        .await
+        .ok
+    );
+    for timeline in [
+        format!("bot:{beta_bot}"),
+        format!("bot:{op_bot}"),
+        "foreground".to_owned(),
+        "channel:cli:op-iso".to_owned(),
     ] {
-        let resp = ctl(&h, "tok-alpha", op, payload).await;
-        assert!(
-            !resp.ok && resp.payload["code"] == "unauthorized",
-            "expected unauthorized for ext:alpha on {op}: {}",
-            resp.payload
-        );
+        let resp = ctl(
+            &h,
+            "tok-alpha",
+            "event.list",
+            json!({ "timeline": timeline }),
+        )
+        .await;
+        assert!(!resp.ok && resp.payload["code"] == "unauthorized");
     }
-
-    // Operator retains full visibility across all owners and can filter by `owner`.
     let op_all = ctl(&h, "tok-op", "bot.query", json!({})).await;
     assert_eq!(op_all.payload["items"].as_array().map(Vec::len), Some(3));
-    let op_beta = ctl(&h, "tok-op", "bot.query", json!({ "owner": "ext:beta" })).await;
-    assert_eq!(op_beta.payload["items"].as_array().map(Vec::len), Some(1));
-    assert_eq!(op_beta.payload["items"][0]["id"], json!(beta_bot));
     Ok(())
 }
 
@@ -1582,13 +1611,13 @@ fn drain_runtime_kinds(
 }
 
 fn demo_remote_registration() -> Result<proto::wire::ExtensionRegistration, proto::IdError> {
-    use proto::capability::{CapabilityExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy};
+    use proto::capability::{AgentExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy};
     use proto::wire::ExtensionRegistration;
-    let mut reg = ExtensionRegistration::new(Source::new(SourceId::new("ext:demo")?, "extension"));
-    reg.control_namespaces = vec!["demo".to_owned()];
+    let mut reg = ExtensionRegistration::new(Source::new(SourceId::new("ext:demo")?, "extension"))
+        .with_control_namespaces(vec!["demo".to_owned()]);
     reg.capability_groups = vec![CapabilityGroup {
         name: "tools".to_owned(),
-        exposure: CapabilityExposure::Bot,
+        exposure: AgentExposure::Bot,
         claim: Some("Demo tools".to_owned()),
         instructions: Some("Use ping wisely.".to_owned()),
         entries: vec![CapabilitySpec {
@@ -1623,7 +1652,7 @@ async fn setup_introspection_tokens(h: &TestHarness) -> TestResult {
     let mut ext_perms = ExtensionPermissions::minimal(ExtensionId::new("demo")?);
     ext_perms.upcalls.insert(proto::UpcallKind::Capability);
     ext_perms.upcalls.insert(proto::UpcallKind::Control);
-    ext_perms.control_namespaces.insert("demo".to_owned());
+    ext_perms.control_provide.insert("demo".to_owned());
     gw.set_memory_token("tok-ext", TokenPolicy::extension(ext_perms))?;
     Ok(())
 }
@@ -1632,7 +1661,7 @@ async fn setup_introspection_tokens(h: &TestHarness) -> TestResult {
 async fn status_namespaces_capability_groups_runtime_events_and_readonly_observe_stream()
 -> TestResult {
     use proto::ORACLE_CONTROL_NAMESPACE;
-    use proto::capability::CapabilityExposure;
+    use proto::capability::AgentExposure;
     use proto::control::{CapabilitySnapshot, StatusSnapshot};
     use proto::observe::{ObserveFilter, ObserveTopic, RuntimeChangeKind};
 
@@ -1685,7 +1714,7 @@ async fn status_namespaces_capability_groups_runtime_events_and_readonly_observe
         .find(|g| g.name == "ext_demo_tools")
         .ok_or("expected structured remote capability group")?;
     assert_eq!(remote_group.owner, Some(SourceId::new("ext:demo")?));
-    assert_eq!(remote_group.exposure, CapabilityExposure::Bot);
+    assert_eq!(remote_group.exposure, AgentExposure::Bot);
     assert_eq!(remote_group.claim.as_deref(), Some("Demo tools"));
     assert_eq!(
         remote_group.instructions.as_deref(),
@@ -1918,7 +1947,7 @@ async fn token_and_pair_enforce_privilege_attenuation() -> TestResult {
 
     let mut bad_perms = proto::ExtensionPermissions::minimal(proto::ExtensionId::new("evil")?);
     bad_perms.upcalls.insert(proto::UpcallKind::Control);
-    bad_perms.control_namespaces.insert("token".to_owned());
+    bad_perms.control_provide.insert("token".to_owned());
     let bad_ns_resp = ctl(
         &h,
         "tok-root-full",

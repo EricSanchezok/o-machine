@@ -16,9 +16,12 @@ use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, RwLock};
 
-use proto::control::ControlNamespaceSummary;
+use proto::control::{
+    ControlActionSpec, ControlNamespaceSummary, ControlServiceSpec, ControlServiceSummary,
+};
 use proto::event::BlobData;
 use proto::observe::{ObserveEvent, ObserveFilter, RuntimeChangeKind};
+use proto::permissions::is_valid_control_action;
 use proto::wire::{ControlRequest, ControlResponse};
 use proto::{BlobId, Bytes, ExtensionId, SourceId, SyscallScope};
 use serde_json::json;
@@ -85,6 +88,8 @@ pub(crate) struct GatewayInit {
 struct ControlNamespaceEntry {
     handler: Arc<dyn ControlNamespace>,
     owner_node: Option<(SourceId, u64)>,
+    description: Option<String>,
+    actions: Vec<ControlActionSpec>,
 }
 
 /// Pure-Rust transport-agnostic gateway routing Data, Control, and Extension planes.
@@ -241,7 +246,7 @@ impl Gateway {
                 "static slot 'slot_id' must not be empty".to_owned(),
             ));
         }
-        let clean = StaticSlot::new(id, slot.content);
+        let clean = StaticSlot::new(id, slot.content).with_exposure(slot.exposure);
         let _guard = self.config_op_lock.lock().await;
         let mut by_id: std::collections::BTreeMap<String, StaticSlot> = self
             .live_config
@@ -464,7 +469,16 @@ impl Gateway {
         namespace: impl Into<String>,
         handler: Arc<dyn ControlNamespace>,
     ) -> Result<()> {
-        self.insert_control_namespace(namespace.into(), handler, None, false)
+        self.insert_control_namespace(ControlServiceSpec::new(namespace), handler, None, false)
+    }
+
+    /// Registers an extension [`ControlNamespace`] with declarative description and action metadata.
+    pub fn register_control_service(
+        &self,
+        spec: ControlServiceSpec,
+        handler: Arc<dyn ControlNamespace>,
+    ) -> Result<()> {
+        self.insert_control_namespace(spec, handler, None, false)
     }
 
     /// Registers a trusted host-owned [`ControlNamespace`] (such as `"ext"` for `oms ExtensionHost`),
@@ -474,16 +488,26 @@ impl Gateway {
         namespace: impl Into<String>,
         handler: Arc<dyn ControlNamespace>,
     ) -> Result<()> {
-        self.insert_control_namespace(namespace.into(), handler, None, true)
+        self.insert_control_namespace(ControlServiceSpec::new(namespace), handler, None, true)
+    }
+
+    /// Registers a trusted host-owned [`ControlNamespace`] with declarative metadata for `control.list`.
+    pub fn register_host_control_service(
+        &self,
+        spec: ControlServiceSpec,
+        handler: Arc<dyn ControlNamespace>,
+    ) -> Result<()> {
+        self.insert_control_namespace(spec, handler, None, true)
     }
 
     fn insert_control_namespace(
         &self,
-        namespace: String,
+        spec: ControlServiceSpec,
         handler: Arc<dyn ControlNamespace>,
         owner_node: Option<(SourceId, u64)>,
         allow_reserved: bool,
     ) -> Result<()> {
+        let namespace = spec.namespace;
         let valid = if allow_reserved {
             !namespace.is_empty()
                 && namespace.len() <= MAX_CONTROL_NAMESPACE_LEN
@@ -498,6 +522,7 @@ impl Gateway {
                 "invalid or reserved control namespace '{namespace}'"
             )));
         }
+        validate_control_actions(&namespace, &spec.actions)?;
         {
             let mut map = self
                 .control_namespaces
@@ -513,6 +538,8 @@ impl Gateway {
                 ControlNamespaceEntry {
                     handler,
                     owner_node,
+                    description: normalize_opt_desc(spec.description),
+                    actions: spec.actions,
                 },
             );
         }
@@ -545,6 +572,26 @@ impl Gateway {
             .map(|(namespace, entry)| ControlNamespaceSummary {
                 namespace: namespace.clone(),
                 owner: entry.owner_node.as_ref().map(|(src, _)| src.clone()),
+                description: entry.description.clone(),
+            })
+            .collect();
+        out.sort_by(|a, b| a.namespace.cmp(&b.namespace));
+        out
+    }
+
+    /// Lists all online Control Plane services with declared actions and JSON Schemas (`"control.list"`).
+    #[must_use]
+    pub fn list_control_services(&self) -> Vec<ControlServiceSummary> {
+        let mut out: Vec<ControlServiceSummary> = self
+            .control_namespaces
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|(namespace, entry)| ControlServiceSummary {
+                namespace: namespace.clone(),
+                owner: entry.owner_node.as_ref().map(|(src, _)| src.clone()),
+                description: entry.description.clone(),
+                actions: entry.actions.clone(),
             })
             .collect();
         out.sort_by(|a, b| a.namespace.cmp(&b.namespace));
@@ -613,27 +660,29 @@ impl Gateway {
         removed
     }
 
-    pub(super) fn validate_remote_control_namespaces(
+    pub(super) fn validate_remote_control_services(
         &self,
         source_id: &SourceId,
-        namespaces: &[String],
+        services: &[ControlServiceSpec],
     ) -> Result<()> {
-        let mut seen = std::collections::HashSet::with_capacity(namespaces.len());
+        let mut seen = std::collections::HashSet::with_capacity(services.len());
         let map = self
             .control_namespaces
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for ns in namespaces {
+        for svc in services {
+            let ns = svc.namespace.as_str();
             if !is_valid_control_namespace(ns) {
                 return Err(KernelError::InvalidArgument(format!(
                     "invalid or reserved control namespace '{ns}'"
                 )));
             }
-            if !seen.insert(ns.as_str()) {
+            if !seen.insert(ns) {
                 return Err(KernelError::InvalidArgument(format!(
                     "duplicate control namespace '{ns}' in registration"
                 )));
             }
+            validate_control_actions(ns, &svc.actions)?;
             if let Some(existing) = map.get(ns) {
                 let owned_by_same =
                     matches!(&existing.owner_node, Some((owner, _)) if owner == source_id);
@@ -651,19 +700,21 @@ impl Gateway {
         &self,
         source_id: &SourceId,
         epoch: u64,
-        entries: Vec<(String, Arc<dyn ControlNamespace>)>,
+        entries: Vec<(ControlServiceSpec, Arc<dyn ControlNamespace>)>,
     ) -> Result<()> {
         let changed = {
             let mut map = self
                 .control_namespaces
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (ns, _) in &entries {
+            for (spec, _) in &entries {
+                let ns = spec.namespace.as_str();
                 if !is_valid_control_namespace(ns) {
                     return Err(KernelError::InvalidArgument(format!(
                         "invalid or reserved control namespace '{ns}'"
                     )));
                 }
+                validate_control_actions(ns, &spec.actions)?;
                 if let Some(existing) = map.get(ns) {
                     let owned_by_same =
                         matches!(&existing.owner_node, Some((owner, _)) if owner == source_id);
@@ -681,12 +732,14 @@ impl Gateway {
             map.retain(
                 |_, entry| !matches!(&entry.owner_node, Some((owner, _)) if owner == source_id),
             );
-            for (ns, handler) in entries {
+            for (spec, handler) in entries {
                 map.insert(
-                    ns,
+                    spec.namespace,
                     ControlNamespaceEntry {
                         handler,
                         owner_node: Some((source_id.clone(), epoch)),
+                        description: normalize_opt_desc(spec.description),
+                        actions: spec.actions,
                     },
                 );
             }
@@ -698,15 +751,20 @@ impl Gateway {
         Ok(())
     }
 
-    pub(super) fn resolve_control_namespace(
+    pub(super) fn resolve_control_namespace_entry(
         &self,
         namespace: &str,
-    ) -> Option<Arc<dyn ControlNamespace>> {
+    ) -> Option<(Arc<dyn ControlNamespace>, Option<SourceId>)> {
         self.control_namespaces
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(namespace)
-            .map(|entry| Arc::clone(&entry.handler))
+            .map(|entry| {
+                (
+                    Arc::clone(&entry.handler),
+                    entry.owner_node.as_ref().map(|(src, _)| src.clone()),
+                )
+            })
     }
 
     /// Clears in-memory `inference.generate` rate/budget tracking state for an uninstalled extension.
@@ -736,7 +794,16 @@ impl Gateway {
             }
         };
 
-        match dispatch_control_op(self, &caller, cancel, &req.op, req.payload).await {
+        match dispatch_control_op(
+            self,
+            &caller,
+            cancel,
+            &req.op,
+            req.payload,
+            req.parent_call_id.as_deref(),
+        )
+        .await
+        {
             Ok(payload) => ControlResponse { ok: true, payload },
             Err(err) => ControlResponse {
                 ok: false,
@@ -768,4 +835,30 @@ impl Gateway {
             auth.policy.source_id
         )))
     }
+}
+
+fn normalize_opt_desc(raw: Option<String>) -> Option<String> {
+    raw.and_then(|s| {
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
+}
+
+fn validate_control_actions(namespace: &str, actions: &[ControlActionSpec]) -> Result<()> {
+    let mut seen = std::collections::HashSet::with_capacity(actions.len());
+    for action in actions {
+        if !is_valid_control_action(&action.name) {
+            return Err(KernelError::InvalidArgument(format!(
+                "invalid control action '{}' in service '{namespace}'",
+                action.name
+            )));
+        }
+        if !seen.insert(action.name.as_str()) {
+            return Err(KernelError::InvalidArgument(format!(
+                "duplicate control action '{}' in service '{namespace}'",
+                action.name
+            )));
+        }
+    }
+    Ok(())
 }

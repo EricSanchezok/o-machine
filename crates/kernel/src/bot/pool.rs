@@ -5,7 +5,7 @@
 //! Stateful `BotPool` orchestrating `spawn`, `talk`, `stop`, `close`, `query`, `recover`,
 //! 64-slot `Running`-first roster caching, semaphore queuing, and `BotTurnHost`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -36,12 +36,13 @@ use crate::runtime::{
 };
 use crate::skill::SkillRegistry;
 use crate::store::{
-    BlobStore, BotAnchor, BotPage, BotPatch, BotPolicy, BotQuery, BotRecord, BotStatus, BotStore,
-    BotSummary, EventStore, NewEvent,
+    AppendOutcome, BlobStore, BotAnchor, BotPage, BotPatch, BotPolicy, BotQuery, BotRecord,
+    BotStatus, BotStore, BotSummary, EventStore, NewEvent, Timeline,
 };
 use crate::telemetry::{RuntimeMetrics, Telemetry, TelemetryEntry, Usage, UsageSummary};
 
 const DEFAULT_MAX_STATUS_NOTE_BYTES: usize = 240;
+const MAX_BOT_IDEMPOTENCY_KEY_LEN: usize = 128;
 const MAX_STATUS_NOTE_INPUT_BYTES: usize = 8 * 1024;
 const STATUS_NOTE_MAX_TOKENS: u32 = 128;
 const STATUS_NOTE_EXCERPT_MARKER: &str = "\n[...omitted...]\n";
@@ -161,6 +162,7 @@ pub struct BotPool {
     shutdown: CancelToken,
     semaphore: Arc<Semaphore>,
     active: Mutex<HashMap<BotId, ActiveBotHandle>>,
+    pending_idempotency: Mutex<HashSet<(BotId, String)>>,
     roster_cache: RwLock<Arc<[BotSummary]>>,
     tasks: Mutex<JoinSet<()>>,
     next_id_seq: AtomicU64,
@@ -197,6 +199,7 @@ impl BotPool {
             shutdown: init.shutdown,
             semaphore: Arc::new(Semaphore::new(permits)),
             active: Mutex::new(HashMap::new()),
+            pending_idempotency: Mutex::new(HashSet::new()),
             roster_cache: RwLock::new(Arc::from([])),
             tasks: Mutex::new(JoinSet::new()),
             next_id_seq: AtomicU64::new(1),
@@ -307,7 +310,9 @@ impl BotPool {
         );
 
         if let Some(parts) = initial_parts {
-            self.talk(sender, &id, parts, Priority::Normal).await?;
+            let _ = self
+                .talk(sender, &id, parts, Priority::Normal, None)
+                .await?;
             return self
                 .bots
                 .get(&id)
@@ -390,24 +395,54 @@ impl BotPool {
 
     /// Delivers multimodal `talk` `parts` (`0ms` non-blocking) attributed to `sender` to `bot_id`,
     /// waking it if `Idle` or queueing into its live `PriorityInbox` if `Running`.
+    ///
+    /// When `idempotency_key` is provided, deduplicates against both in-flight inbox entries and
+    /// committed `Timeline::Bot(bot_id)` records, returning `Ok(true)` if newly enqueued or
+    /// `Ok(false)` if deduplicated.
     pub async fn talk(
         self: &Arc<Self>,
         sender: &BotSender,
         bot_id: &BotId,
         parts: Vec<Part>,
         priority: Priority,
-    ) -> Result<()> {
+        idempotency_key: Option<String>,
+    ) -> Result<bool> {
         if self.shutdown.is_cancelled() {
             return Err(KernelError::ShuttingDown);
         }
         validate_non_empty_parts(&parts)?;
 
+        let normalized_key = normalize_bot_idempotency_key(idempotency_key)?;
         let (sender_header, sender_source, next_hop) = self.validate_sender(sender, bot_id)?;
+
+        // Double-checked idempotency claim: reserve in-flight key before checking durable tape so
+        // concurrent retries and in-flight -> committed handoffs have zero race window.
+        let mut idem_guard = PendingIdempotencyGuard::new(self, None);
+        if let Some(ref key) = normalized_key {
+            let inserted = self
+                .pending_idempotency
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert((bot_id.clone(), key.clone()));
+            if !inserted {
+                return Ok(false);
+            }
+            idem_guard.arm((bot_id.clone(), key.clone()));
+            if self
+                .events
+                .contains_idempotency_key(Timeline::Bot(bot_id.as_str()), key)
+                .await?
+            {
+                return Ok(false);
+            }
+        }
+
         let envelope = Envelope {
             source: Some(sender_source),
             parts: prepend_attribution(&sender_header, parts),
             priority,
             channel_event_id: None,
+            idempotency_key: normalized_key,
             hop: next_hop,
         };
 
@@ -424,7 +459,9 @@ impl BotPool {
                     return Err(KernelError::BotClosed(bot_id.clone()));
                 }
                 if let Some(env) = pending_envelope.take() {
-                    return handle.inbox.deliver(env);
+                    handle.inbox.deliver(env)?;
+                    idem_guard.disarm();
+                    return Ok(true);
                 }
             }
         }
@@ -440,8 +477,25 @@ impl BotPool {
 
         if let Some(env) = pending_envelope {
             self.activate_or_enqueue(&record.id, env).await?;
+            idem_guard.disarm();
         }
-        Ok(())
+        Ok(true)
+    }
+
+    fn release_pending_idempotency(&self, bot_id: &BotId, key: Option<&str>) {
+        if let Some(key) = key {
+            self.pending_idempotency
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&(bot_id.clone(), key.to_owned()));
+        }
+    }
+
+    fn release_pending_idempotency_for_bot(&self, bot_id: &BotId) {
+        self.pending_idempotency
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(id, _)| id != bot_id);
     }
 
     fn validate_sender(
@@ -593,6 +647,7 @@ impl BotPool {
         if let Some(cancel) = token {
             cancel.cancel();
         }
+        self.release_pending_idempotency_for_bot(bot_id);
 
         let now = self.clock.now_ms();
         self.bots
@@ -701,6 +756,7 @@ impl BotPool {
             parts: vec![Part::text(text)],
             priority: Priority::High,
             channel_event_id: None,
+            idempotency_key: None,
             hop: 0,
         });
     }
@@ -844,6 +900,11 @@ impl BotPool {
         };
 
         let initial_events = host.persist_envelopes(initial_envelopes).await?;
+        if initial_events.is_empty() {
+            return Ok(TurnOutcome::Aborted {
+                partial_event: None,
+            });
+        }
         let turn_start_id = initial_events.first().map_or(u64::MAX, |e| e.id);
         let group_instructions = self
             .capabilities
@@ -903,13 +964,13 @@ impl BotPool {
             let kind = EventKind::User {
                 parts: env.parts.clone(),
             };
-            if let Ok(appended) = self
-                .events
-                .append(NewEvent::bot(bot_id.clone(), env.source, kind, false))
-                .await
-            {
+            let draft = NewEvent::bot(bot_id.clone(), env.source, kind, false)
+                .with_idempotency_key(env.idempotency_key.clone());
+            let appended = self.events.append(draft).await;
+            self.release_pending_idempotency(bot_id, env.idempotency_key.as_deref());
+            if let Ok(AppendOutcome::Created(ev)) = appended {
                 latest_anchor = Some(BotAnchor {
-                    event_id: appended.event().id,
+                    event_id: ev.id,
                     parts: env.parts,
                 });
             }
@@ -1255,17 +1316,14 @@ impl BotTurnHost<'_> {
             let kind = EventKind::User {
                 parts: env.parts.clone(),
             };
-            let ev = self
-                .pool
-                .events
-                .append(NewEvent::bot(
-                    self.record.id.clone(),
-                    env.source,
-                    kind,
-                    false,
-                ))
-                .await?
-                .into_event();
+            let draft = NewEvent::bot(self.record.id.clone(), env.source, kind, false)
+                .with_idempotency_key(env.idempotency_key.clone());
+            let outcome = self.pool.events.append(draft).await;
+            self.pool
+                .release_pending_idempotency(&self.record.id, env.idempotency_key.as_deref());
+            let AppendOutcome::Created(ev) = outcome? else {
+                continue;
+            };
             self.record.anchor = Some(BotAnchor {
                 event_id: ev.id,
                 parts: env.parts,
@@ -1464,4 +1522,48 @@ fn extract_event_text(event: &Event) -> Option<String> {
 
 fn reap_finished_tasks(set: &mut JoinSet<()>) {
     while set.try_join_next().is_some() {}
+}
+
+struct PendingIdempotencyGuard<'a> {
+    pool: &'a BotPool,
+    entry: Option<(BotId, String)>,
+}
+
+impl<'a> PendingIdempotencyGuard<'a> {
+    const fn new(pool: &'a BotPool, entry: Option<(BotId, String)>) -> Self {
+        Self { pool, entry }
+    }
+
+    fn arm(&mut self, entry: (BotId, String)) {
+        self.entry = Some(entry);
+    }
+
+    fn disarm(&mut self) {
+        self.entry = None;
+    }
+}
+
+impl Drop for PendingIdempotencyGuard<'_> {
+    fn drop(&mut self) {
+        if let Some((bot_id, key)) = self.entry.take() {
+            self.pool.release_pending_idempotency(&bot_id, Some(&key));
+        }
+    }
+}
+
+fn normalize_bot_idempotency_key(raw: Option<String>) -> Result<Option<String>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed != raw
+        || trimmed.len() > MAX_BOT_IDEMPOTENCY_KEY_LEN
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(KernelError::InvalidArgument(format!(
+            "'idempotency_key' must be 1..={MAX_BOT_IDEMPOTENCY_KEY_LEN} trimmed non-control characters"
+        )));
+    }
+    Ok(Some(raw))
 }

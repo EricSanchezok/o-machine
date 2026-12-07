@@ -383,7 +383,7 @@ impl PolicyRule<SkillSelector> {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BotPolicyLayer {
-    /// Optional capability filter evaluated on top of `CapabilityExposure::allows_bot()`.
+    /// Optional capability filter evaluated on top of `AgentExposure::allows_bot()`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<PolicyRule<CapabilitySelector>>,
     /// Optional `Zone 3A` [`crate::hook::HookPoint::BeforeInfer`] hook filter.

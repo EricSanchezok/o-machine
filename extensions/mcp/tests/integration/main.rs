@@ -35,7 +35,7 @@ use om_ext_mcp::{
     McpPinStatus, McpSecretUpdate, McpServerSpec, McpServerState, McpSkillMountStatus,
     McpTransportSpec,
 };
-use proto::capability::{CapabilityCall, CapabilityExposure};
+use proto::capability::{AgentExposure, CapabilityCall};
 use proto::event::{AssistantTurn, EventKind, Part, Source};
 use proto::wire::{EXTENSION_PROTOCOL_VERSION, ExtensionRegistration};
 use proto::{ExtensionId, ExtensionPermissions, SourceId, SyscallScope, UpcallKind};
@@ -323,7 +323,8 @@ impl ExtensionHarness {
             ]),
             syscalls: BTreeSet::from([SyscallScope::Storage, SyscallScope::Secrets]),
             hook_points: BTreeSet::new(),
-            control_namespaces: BTreeSet::from([MCP_CONTROL_NAMESPACE.to_owned()]),
+            control_provide: BTreeSet::from([MCP_CONTROL_NAMESPACE.to_owned()]),
+            control_call: BTreeSet::new(),
             inference_models: BTreeSet::new(),
         };
         let ext_token = "tok_ext_mcp_e2e";
@@ -347,7 +348,7 @@ impl ExtensionHarness {
             skills: Vec::new(),
             hooks: Vec::new(),
             observe: None,
-            control_namespaces: vec![MCP_CONTROL_NAMESPACE.to_owned()],
+            control_services: vec![proto::ControlServiceSpec::new(MCP_CONTROL_NAMESPACE)],
         };
         let ext_client = ExtensionClient::connect(ext_om.clone(), registration);
         let host_port = Arc::new(GatewayMcpHostPort::new(
@@ -519,7 +520,7 @@ async fn streamable_http_hot_reload_multimodal_progress_cancel_and_pinning() -> 
             oauth: None,
             allow_private_oauth_addresses: false,
         },
-        exposure: CapabilityExposure::Bot,
+        exposure: AgentExposure::Bot,
         claim: None,
         instructions: None,
         allow_tools: Vec::new(),
@@ -858,7 +859,7 @@ async fn headless_oauth21_reactive_401_pkce_relay_and_revoke() -> TestResult {
             oauth: None,
             allow_private_oauth_addresses: false,
         },
-        exposure: CapabilityExposure::Bot,
+        exposure: AgentExposure::Bot,
         claim: None,
         instructions: None,
         allow_tools: Vec::new(),
@@ -1304,7 +1305,7 @@ async fn sep2640_mcp_skills_verify_frontmatter_cache_reads_pin_strict_and_unmoun
             oauth: None,
             allow_private_oauth_addresses: false,
         },
-        exposure: CapabilityExposure::Bot,
+        exposure: AgentExposure::Bot,
         claim: None,
         instructions: None,
         allow_tools: Vec::new(),

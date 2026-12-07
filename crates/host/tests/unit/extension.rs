@@ -55,7 +55,7 @@ cli_command = "bin/om-demo"
 
 [permissions]
 upcalls = ["capability", "control"]
-control_namespaces = ["demo"]
+control_provide = ["demo"]
 syscalls = ["storage", "secrets"]
 "#;
 
@@ -73,7 +73,7 @@ command = "bin/oms-ext-demo"
 [permissions]
 upcalls = ["capability", "hook", "observe", "control"]
 hook_points = ["before_capability"]
-control_namespaces = ["demo"]
+control_provide = ["demo"]
 syscalls = ["storage", "timeline_submit", "timeline_read", "prompt", "inference", "secrets"]
 "#;
 

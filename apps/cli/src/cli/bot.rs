@@ -216,6 +216,9 @@ pub struct BotTalkArgs {
     /// Scheduling priority (`low`, `normal`, `high`, `urgent`).
     #[arg(long, value_enum, default_value_t = BotPriorityArg::Normal)]
     pub priority: BotPriorityArg,
+    /// Optional idempotency key deduplicated per `(bot_id, idempotency_key)`.
+    #[arg(long)]
+    pub idempotency_key: Option<String>,
 }
 
 /// CLI arguments for `om bot watch`.
@@ -481,26 +484,30 @@ async fn handle_bot_talk(client: &OMachineClient, args: BotTalkArgs, json_out: b
         ));
     }
     let priority = Priority::from(args.priority);
-    client
+    let receipt = client
         .bots()
         .talk(&BotTalkRequest {
             bot_id: bot_id.clone(),
             parts,
             priority,
+            idempotency_key: args.idempotency_key,
         })
         .await?;
     if json_out {
         print_json(&json!({
-            "bot_id": bot_id,
-            "delivered": true,
+            "bot_id": receipt.bot_id,
+            "delivered": receipt.delivered,
+            "created": receipt.created,
             "priority": priority,
         }))?;
     } else {
         let mode = detect_color_mode();
-        println!(
-            "{}",
-            success_badge(&format!("Delivered message to bot '{bot_id}'."), mode)
-        );
+        let msg = if receipt.created {
+            format!("Delivered message to bot '{bot_id}'.")
+        } else {
+            format!("Deduplicated message to bot '{bot_id}' (already accepted).")
+        };
+        println!("{}", success_badge(&msg, mode));
     }
     Ok(())
 }

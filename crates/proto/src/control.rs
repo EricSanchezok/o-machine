@@ -15,7 +15,78 @@ use crate::store::BotSummary;
 use crate::telemetry::MetricsSnapshot;
 use crate::{Map, Value};
 
-/// Summary of one online Control Plane `<namespace>.*` handler registered on the server.
+/// Machine-readable contract describing a single `<namespace>.<action>` Control Plane RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlActionSpec {
+    /// Action suffix after `<namespace>.` (e.g. `"upsert"`, `"delete"`, `"list_servers"`).
+    pub name: String,
+    /// Concise summary explaining what this action performs.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// Optional JSON Schema describing the expected `payload` object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_schema: Option<Value>,
+}
+
+impl ControlActionSpec {
+    /// Constructs a [`ControlActionSpec`] with name and description.
+    #[must_use]
+    pub fn new(name: impl Into<String>, description: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            input_schema: None,
+        }
+    }
+
+    /// Attaches an optional JSON Schema describing `payload`.
+    #[must_use]
+    pub fn with_input_schema(mut self, schema: Value) -> Self {
+        self.input_schema = Some(schema);
+        self
+    }
+}
+
+/// Declarative registration contract for a Control Plane namespace exposed by an extension.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlServiceSpec {
+    /// Non-reserved Control Plane namespace prefix (e.g. `"mcp"`, `"workspace"`).
+    pub namespace: String,
+    /// Optional concise service summary shown in `status` and `control.list`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Optional self-described `<namespace>.<action>` specifications for live introspection (`control.list`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<ControlActionSpec>,
+}
+
+impl ControlServiceSpec {
+    /// Constructs a minimal [`ControlServiceSpec`] for `namespace` with no declared actions.
+    #[must_use]
+    pub fn new(namespace: impl Into<String>) -> Self {
+        Self {
+            namespace: namespace.into(),
+            description: None,
+            actions: Vec::new(),
+        }
+    }
+
+    /// Attaches a concise human-readable service description.
+    #[must_use]
+    pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+
+    /// Declares introspectable actions exposed under `<namespace>.*`.
+    #[must_use]
+    pub fn with_actions(mut self, actions: Vec<ControlActionSpec>) -> Self {
+        self.actions = actions;
+        self
+    }
+}
+
+/// Compact summary of one online Control Plane `<namespace>.*` handler returned inside `"status"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlNamespaceSummary {
     /// Registered Control Plane namespace prefix (e.g. `"ext"`, `"oracle"`, `"mcp"`, `"workspace"`).
@@ -23,6 +94,25 @@ pub struct ControlNamespaceSummary {
     /// Owning extension or remote node [`SourceId`] (`None` for built-in host namespaces such as `"ext"` or `"oracle"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<SourceId>,
+    /// Optional concise service description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Detailed live service contract returned by Control Plane `"control.list"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlServiceSummary {
+    /// Registered Control Plane namespace prefix (e.g. `"ext"`, `"oracle"`, `"mcp"`, `"workspace"`).
+    pub namespace: String,
+    /// Owning extension or remote node [`SourceId`] (`None` for built-in host namespaces).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<SourceId>,
+    /// Optional concise service description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Declared actions and optional JSON Schemas exposed under `<namespace>.*`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<ControlActionSpec>,
 }
 
 /// Typed point-in-time overview returned by Control Plane `"status"`.
@@ -162,4 +252,23 @@ pub struct BotTalkRequest {
     /// Scheduling priority (defaults to [`Priority::Normal`]).
     #[serde(default)]
     pub priority: Priority,
+    /// Optional caller-supplied idempotency key deduplicated per `(bot_id, idempotency_key)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+}
+
+/// Receipt returned by Control Plane `"bot.talk"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotTalkReceipt {
+    /// Target persistent specialist [`BotId`].
+    pub bot_id: BotId,
+    /// `true` when the request was accepted (newly delivered or idempotently deduplicated).
+    pub delivered: bool,
+    /// `true` when newly enqueued onto the Bot's inbox, `false` when deduplicated via `idempotency_key`.
+    #[serde(default = "default_true")]
+    pub created: bool,
+}
+
+const fn default_true() -> bool {
+    true
 }

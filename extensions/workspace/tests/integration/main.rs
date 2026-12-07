@@ -649,7 +649,7 @@ impl SidecarE2eHarness {
             skills: Vec::new(),
             hooks: Vec::new(),
             observe: Some(ObserveFilter::topics([ObserveTopic::Bots])),
-            control_namespaces: vec![WORKSPACE_CONTROL_NAMESPACE.to_owned()],
+            control_services: vec![proto::ControlServiceSpec::new(WORKSPACE_CONTROL_NAMESPACE)],
         };
         let ext_client = ExtensionClient::connect(sidecar_client, registration);
         let ext_shutdown = CancelToken::new();
@@ -1028,8 +1028,8 @@ impl SkillWorkspaceNode {
                 ObserveTopic::Skills,
                 ObserveTopic::Bots,
             ])),
-            control_namespaces: if spec.control_namespace {
-                vec![WORKSPACE_CONTROL_NAMESPACE.to_owned()]
+            control_services: if spec.control_namespace {
+                vec![proto::ControlServiceSpec::new(WORKSPACE_CONTROL_NAMESPACE)]
             } else {
                 Vec::new()
             },
@@ -1153,6 +1153,7 @@ impl BotToolDriver {
                 &self.bot_id,
                 vec![Part::text(format!("run {call_id}"))],
                 Priority::Normal,
+                None,
             )
             .await?;
 
@@ -1252,7 +1253,7 @@ fn register_skill_e2e_tokens(kernel: &Kernel) -> Result<(SourceId, SourceId), Bo
     local_perms.syscalls.insert(SyscallScope::Storage);
     local_perms.syscalls.insert(SyscallScope::Skills);
     local_perms
-        .control_namespaces
+        .control_provide
         .insert(WORKSPACE_CONTROL_NAMESPACE.to_owned());
     kernel
         .gateway()

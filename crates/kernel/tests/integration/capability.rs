@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use kernel::KernelError;
 use kernel::capability::{Capability, CapabilityGroupMeta, InvokeContext};
 use proto::capability::{
-    CapabilityCall, CapabilityExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy,
+    AgentExposure, CapabilityCall, CapabilityGroup, CapabilitySpec, InterruptPolicy,
     decode_capability_name, is_valid_group_name,
 };
 use proto::event::{AssistantTurn, EventKind, Part, Priority, Source};
@@ -43,7 +43,7 @@ fn register_test_exposure_groups(h: &TestHarness) -> TestResult {
     h.kernel.capabilities().register_group(
         CapabilityGroupMeta {
             name: "ui-prefs".to_owned(),
-            exposure: CapabilityExposure::Foreground,
+            exposure: AgentExposure::Foreground,
             claim: None,
             instructions: None,
         },
@@ -55,7 +55,7 @@ fn register_test_exposure_groups(h: &TestHarness) -> TestResult {
     h.kernel.capabilities().register_group(
         CapabilityGroupMeta {
             name: "minecraft".to_owned(),
-            exposure: CapabilityExposure::Bot,
+            exposure: AgentExposure::Bot,
             claim: Some("3D voxel building and mining".to_owned()),
             instructions: Some("Always check inventory before mining.".to_owned()),
         },
@@ -213,7 +213,7 @@ async fn remote_epoch_superseding_heartbeat_progress_and_blob_offload_work() -> 
 
     let group = CapabilityGroup {
         name: "shell".to_owned(),
-        exposure: CapabilityExposure::Both,
+        exposure: AgentExposure::Both,
         claim: Some("Remote lab shell".to_owned()),
         instructions: None,
         entries: vec![simple_spec("exec")],
@@ -385,7 +385,7 @@ async fn remote_detach_waits_normally_and_skips_cancel_on_preempt() -> TestResul
     detach_spec.interrupt_policy = InterruptPolicy::Detach;
     let group = CapabilityGroup {
         name: "build".to_owned(),
-        exposure: CapabilityExposure::Foreground,
+        exposure: AgentExposure::Foreground,
         claim: None,
         instructions: None,
         entries: vec![detach_spec],
@@ -496,7 +496,7 @@ async fn local_atomic_completes_and_detach_preserves_lease_on_preempt() -> TestR
     h.kernel.capabilities().register_group(
         CapabilityGroupMeta {
             name: "ops".to_owned(),
-            exposure: CapabilityExposure::Foreground,
+            exposure: AgentExposure::Foreground,
             claim: None,
             instructions: None,
         },
@@ -594,7 +594,7 @@ async fn execute_batch_maps_panicking_task_to_exact_call_id_slot() -> TestResult
     h.kernel.capabilities().register_group(
         CapabilityGroupMeta {
             name: "batch".to_owned(),
-            exposure: CapabilityExposure::Foreground,
+            exposure: AgentExposure::Foreground,
             claim: None,
             instructions: None,
         },
@@ -679,7 +679,7 @@ fn register_local_static_group(
     h.kernel.capabilities().register_group(
         CapabilityGroupMeta {
             name: group_name.to_owned(),
-            exposure: CapabilityExposure::Bot,
+            exposure: AgentExposure::Bot,
             claim: None,
             instructions: None,
         },
@@ -704,7 +704,7 @@ async fn registry_prevents_namespace_truncation_collision_and_cross_owner_overwr
 
     let shell_group = CapabilityGroup {
         name: "shell".to_owned(),
-        exposure: CapabilityExposure::Bot,
+        exposure: AgentExposure::Bot,
         claim: Some("Shell".to_owned()),
         instructions: None,
         entries: vec![simple_spec("exec")],
@@ -798,7 +798,7 @@ async fn oversized_part_data_offloads_to_json_blob_and_reads_via_read_blob() -> 
     h.kernel.capabilities().register_group(
         CapabilityGroupMeta {
             name: "jsonapi".to_owned(),
-            exposure: CapabilityExposure::Foreground,
+            exposure: AgentExposure::Foreground,
             claim: None,
             instructions: None,
         },
@@ -975,7 +975,7 @@ async fn remote_reconnect_disconnect_of_old_epoch_never_releases_new_epoch_lease
     locked_spec.locks = vec!["cargo_target".to_owned()];
     let group = CapabilityGroup {
         name: "ci".to_owned(),
-        exposure: CapabilityExposure::Both,
+        exposure: AgentExposure::Both,
         claim: None,
         instructions: None,
         entries: vec![locked_spec],

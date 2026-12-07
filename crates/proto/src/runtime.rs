@@ -6,7 +6,15 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::capability::AgentExposure;
 use crate::identity::FieldPatch;
+
+/// Default maximum cross-extension Control Plane RPC relay hops (`4`).
+pub const DEFAULT_CONTROL_MAX_HOPS: u8 = 4;
+
+const fn default_control_max_hops() -> u8 {
+    DEFAULT_CONTROL_MAX_HOPS
+}
 
 /// Host- or extension-configured static system-prompt block rendered in `Zone 0C` / `Zone B0D`
 /// in deterministic `slot_id` lexicographical order.
@@ -16,16 +24,27 @@ pub struct StaticSlot {
     pub slot_id: String,
     /// Static Markdown/text content.
     pub content: String,
+    /// Stage-1 mounting domain (`Foreground`, `Bot`, or `Both`; defaults to `Both`).
+    #[serde(default = "AgentExposure::both")]
+    pub exposure: AgentExposure,
 }
 
 impl StaticSlot {
-    /// Constructs a [`StaticSlot`].
+    /// Constructs a [`StaticSlot`] mounted on both Foreground and Bots (`AgentExposure::Both`).
     #[must_use]
     pub fn new(slot_id: impl Into<String>, content: impl Into<String>) -> Self {
         Self {
             slot_id: slot_id.into(),
             content: content.into(),
+            exposure: AgentExposure::Both,
         }
+    }
+
+    /// Sets the [`AgentExposure`] gate for this [`StaticSlot`].
+    #[must_use]
+    pub const fn with_exposure(mut self, exposure: AgentExposure) -> Self {
+        self.exposure = exposure;
+        self
     }
 }
 
@@ -144,6 +163,9 @@ pub struct RuntimeConfigView {
     pub bot_inbox_capacity: usize,
     /// Maximum peer-to-peer `Bot -> Bot` `talk` hops.
     pub bot_max_hops: u8,
+    /// Maximum cross-extension Control Plane RPC relay hops.
+    #[serde(default = "default_control_max_hops")]
+    pub control_max_hops: u8,
     /// Optional per-run duration/token/cost guardrails for specialist `Bot`s.
     pub bot_default_budget: RunBudget,
     /// Context window percentage triggering step-synchronous Bot compaction (`0` disables).
@@ -197,6 +219,9 @@ pub struct RuntimeConfigPatch {
     pub bot_inbox_capacity: Option<usize>,
     /// Updates maximum `Bot -> Bot` `talk` hop count.
     pub bot_max_hops: Option<u8>,
+    /// Updates maximum cross-extension Control Plane RPC relay hop count (`1..=32`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_max_hops: Option<u8>,
     /// Replaces default per-run `Bot` budget guardrails.
     pub bot_default_budget: Option<RunBudget>,
     /// Updates `Bot` compaction watermark percentage (`0..=100`).
@@ -266,6 +291,9 @@ impl RuntimeConfigPatch {
         }
         if let Some(v) = next.bot_max_hops {
             self.bot_max_hops = Some(v);
+        }
+        if let Some(v) = next.control_max_hops {
+            self.control_max_hops = Some(v);
         }
         if let Some(v) = &next.bot_default_budget {
             self.bot_default_budget = Some(v.clone());

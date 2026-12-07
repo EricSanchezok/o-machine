@@ -18,6 +18,7 @@ fn make_envelope(priority: Priority, sid: &str, text: &str) -> Result<Envelope, 
         parts: vec![Part::text(text)],
         priority,
         channel_event_id: None,
+        idempotency_key: None,
         hop: 0,
     })
 }

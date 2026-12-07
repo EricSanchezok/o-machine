@@ -545,6 +545,7 @@ impl Gateway {
             parts: prepend_attribution(&header, pending.parts.clone()),
             priority: pending.priority,
             channel_event_id: Some(event.id),
+            idempotency_key: None,
             hop: 0,
         };
         if let Err(err) = self.foreground_inbox.deliver(envelope) {
@@ -630,6 +631,7 @@ impl Gateway {
                     parts: prepend_attribution(&header, item.parts.clone()),
                     priority: item.priority,
                     channel_event_id: Some(item.event_id),
+                    idempotency_key: None,
                     hop: 0,
                 });
                 if delivered.is_ok() && !item.enqueued {

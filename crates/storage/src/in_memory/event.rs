@@ -134,6 +134,22 @@ impl EventStore for InMemoryEventStore {
         Ok(AppendOutcome::Created(created))
     }
 
+    async fn contains_idempotency_key(
+        &self,
+        timeline: Timeline<'_>,
+        idempotency_key: &str,
+    ) -> kernel::Result<bool> {
+        let stream = match timeline {
+            Timeline::Foreground => EventStream::Foreground,
+            Timeline::Bot(id) => EventStream::Bot(proto::BotId::new(id)?),
+            Timeline::Channel(id) => EventStream::Channel(proto::SourceId::new(id)?),
+        };
+        let state = read_lock(&self.state);
+        Ok(state
+            .idempotency
+            .contains_key(&(stream, idempotency_key.to_owned())))
+    }
+
     async fn list_since(
         &self,
         timeline: Timeline<'_>,

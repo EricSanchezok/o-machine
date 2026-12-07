@@ -12,6 +12,7 @@ use om_ext_mcp::{
     GatewayMcpHostPort, MCP_CONTROL_NAMESPACE, McpError, McpManager, McpManagerConfig,
 };
 use proto::wire::{EXTENSION_PROTOCOL_VERSION, ExtensionRegistration};
+use proto::{ControlActionSpec, ControlServiceSpec};
 use sdk::ExtensionClient;
 use sdk::daemon::run_extension_daemon;
 use tracing::{error, info};
@@ -41,7 +42,28 @@ async fn run() -> om_ext_mcp::Result<()> {
         skills: Vec::new(),
         hooks: Vec::new(),
         observe: None,
-        control_namespaces: vec![MCP_CONTROL_NAMESPACE.to_owned()],
+        control_services: vec![
+            ControlServiceSpec::new(MCP_CONTROL_NAMESPACE)
+                .with_description("MCP server lifecycle, tool-pinning, and OAuth 2.1 management")
+                .with_actions(vec![
+                    ControlActionSpec::new("list", "List configured MCP servers and live statuses"),
+                    ControlActionSpec::new("get", "Fetch full status and spec for one MCP server"),
+                    ControlActionSpec::new("put", "Create or update an MCP server configuration"),
+                    ControlActionSpec::new("delete", "Remove an MCP server and its secrets"),
+                    ControlActionSpec::new("set_enabled", "Enable or disable an MCP server"),
+                    ControlActionSpec::new("reconnect", "Force an immediate MCP server reconnect"),
+                    ControlActionSpec::new("pin_accept", "Accept updated tool schema pin digest"),
+                    ControlActionSpec::new("auth.begin", "Start headless OAuth 2.1 authorization"),
+                    ControlActionSpec::new(
+                        "auth.complete",
+                        "Complete OAuth 2.1 callback code exchange",
+                    ),
+                    ControlActionSpec::new(
+                        "auth.revoke",
+                        "Revoke stored OAuth tokens for a server",
+                    ),
+                ]),
+        ],
     };
     let ext_client = ExtensionClient::connect(omachine.clone(), registration);
     let host_port = Arc::new(GatewayMcpHostPort::new(

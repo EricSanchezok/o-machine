@@ -197,6 +197,20 @@ pub enum KernelError {
         timeout_ms: u64,
     },
 
+    /// Cross-extension Control Plane RPC chain exceeded configured `control_max_hops`.
+    #[error("cross-extension control call exceeded control_max_hops ({max_hops})")]
+    ControlHopLimitExceeded {
+        /// Configured cross-extension Control Plane relay hop limit.
+        max_hops: u8,
+    },
+
+    /// Cross-extension Control Plane RPC formed a synchronous re-entrant cycle (`A -> ... -> A`).
+    #[error("synchronous cross-extension control cycle detected: {chain}")]
+    ControlCycleDetected {
+        /// Human-readable cycle chain (e.g. `"ext:a -> ext:b -> ext:a"`).
+        chain: String,
+    },
+
     /// Referenced specialist `Bot` does not exist in `BotStore`.
     #[error("bot not found: {0}")]
     BotNotFound(BotId),
@@ -278,6 +292,8 @@ impl KernelError {
             Self::HookFailed { .. } => "hook_failed",
             Self::ControlFailed { .. } => "control_failed",
             Self::ControlTimeout { .. } => "control_timeout",
+            Self::ControlHopLimitExceeded { .. } => "control_hop_limit_exceeded",
+            Self::ControlCycleDetected { .. } => "control_cycle_detected",
             Self::BotNotFound(_) => "bot_not_found",
             Self::BotClosed(_) => "bot_closed",
             Self::BotHopLimitExceeded { .. } => "bot_hop_limit_exceeded",
@@ -308,6 +324,8 @@ impl KernelError {
             | Self::CapabilityFailed(_)
             | Self::HookFailed { .. }
             | Self::ControlFailed { .. }
+            | Self::ControlHopLimitExceeded { .. }
+            | Self::ControlCycleDetected { .. }
             | Self::BotNotFound(_)
             | Self::BotClosed(_)
             | Self::BotHopLimitExceeded { .. }

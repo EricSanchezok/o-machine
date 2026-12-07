@@ -276,7 +276,8 @@ function buildPermissionsObject(perms = {}) {
     'upcalls',
     'syscalls',
     'hook_points',
-    'control_namespaces',
+    'control_provide',
+    'control_call',
     'inference_models',
   ]) {
     if (Array.isArray(perms[field]) && perms[field].length > 0) {

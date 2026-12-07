@@ -24,7 +24,7 @@ use om_ext_mcp::{
     McpPinPolicy, McpSecretUpdate, McpServerSpec, McpSkillMountStatus, McpTransportSpec,
     SecretVaultStore, parse_import_manifest, validate_server_spec,
 };
-use proto::capability::{CapabilityExposure, is_valid_capability_name};
+use proto::capability::{AgentExposure, is_valid_capability_name};
 use proto::{SyscallScope, UpcallKind};
 use rmcp::model::{Skill, SkillFrontmatter, SkillResource, SkillResources};
 use rmcp::transport::auth::{CredentialStore as _, OAuthTokenResponse, StoredCredentials};
@@ -97,7 +97,7 @@ fn extension_manifest_declares_minimal_permissions() -> TestResult {
             UpcallKind::Control
         ])
     );
-    assert_eq!(perms.control_namespaces, BTreeSet::from(["mcp".to_owned()]));
+    assert_eq!(perms.control_provide, BTreeSet::from(["mcp".to_owned()]));
     assert_eq!(
         perms.syscalls,
         BTreeSet::from([SyscallScope::Storage, SyscallScope::Secrets])
@@ -316,7 +316,7 @@ fn spec_validation_rejects_reserved_names_and_bad_headers() {
             cwd: None,
             env: BTreeMap::new(),
         },
-        exposure: CapabilityExposure::Bot,
+        exposure: AgentExposure::Bot,
         claim: None,
         instructions: None,
         allow_tools: Vec::new(),
@@ -338,7 +338,7 @@ fn spec_validation_rejects_reserved_names_and_bad_headers() {
             oauth: None,
             allow_private_oauth_addresses: false,
         },
-        exposure: CapabilityExposure::Bot,
+        exposure: AgentExposure::Bot,
         claim: None,
         instructions: None,
         allow_tools: Vec::new(),
@@ -547,7 +547,7 @@ fn sep2640_path_extraction_frontmatter_verification_and_planning_enforce_guardra
             oauth: None,
             allow_private_oauth_addresses: false,
         },
-        exposure: CapabilityExposure::Bot,
+        exposure: AgentExposure::Bot,
         claim: None,
         instructions: None,
         allow_tools: Vec::new(),

@@ -191,15 +191,77 @@ fn observe_filter_and_extension_permissions_enforce_boundaries() -> TestResult {
     perms.upcalls = BTreeSet::from([UpcallKind::Hook, UpcallKind::Observe]);
     perms.syscalls = BTreeSet::from([SyscallScope::Storage, SyscallScope::Inference]);
     perms.hook_points = BTreeSet::from([HookPoint::BeforeInfer]);
-    perms.control_namespaces = BTreeSet::from(["memory".to_owned()]);
+    perms.control_provide = BTreeSet::from(["memory".to_owned()]);
+    perms.control_call = BTreeSet::from(["scheduler.upsert".to_owned(), "workspace.*".to_owned()]);
 
     assert_eq!(perms.key_prefix(), "ext:memory:");
     assert!(perms.allows_hook_point(HookPoint::BeforeInfer));
     assert!(!perms.allows_hook_point(HookPoint::BeforeCapability));
-    assert!(!perms.allows_control_namespace("memory"));
+    assert!(!perms.allows_control_provide("memory"));
+    assert!(perms.allows_control_call("scheduler.upsert"));
+    assert!(!perms.allows_control_call("scheduler.delete"));
+    assert!(perms.allows_control_call("workspace.status"));
+    assert!(!perms.allows_control_call("bot.spawn"));
+    assert!(!perms.allows_control_call("secret.get"));
 
     let perms_rt: ExtensionPermissions = serde_json::from_str(&serde_json::to_string(&perms)?)?;
     assert_eq!(perms_rt, perms);
+    Ok(())
+}
+
+#[test]
+fn control_call_patterns_and_wildcard_enforce_single_track_isolation() -> TestResult {
+    let mut wildcard_perms = ExtensionPermissions::minimal(ExtensionId::new("scheduler")?);
+    wildcard_perms.control_call.insert("*".to_owned());
+    assert!(wildcard_perms.allows_control_call("memory.consolidate"));
+    assert!(wildcard_perms.allows_control_call("backup.run_now"));
+    for reserved_op in [
+        "bot.spawn",
+        "secret.get",
+        "config.patch",
+        "ext.install",
+        "token.create",
+        "state.get",
+        "slot.put",
+        "status.get",
+    ] {
+        assert!(
+            !wildcard_perms.allows_control_call(reserved_op),
+            "wildcard control_call must never allow reserved kernel op '{reserved_op}'"
+        );
+    }
+
+    let valid = sample_mcp_manifest();
+    for ok_call in ["*", "scheduler.*", "scheduler.upsert", "foo-bar.run_v2.now"] {
+        let mut ok = valid.clone();
+        ok.permissions.control_call = BTreeSet::from([ok_call.to_owned()]);
+        ok.validate().map_err(std::io::Error::other)?;
+    }
+    for bad_call in [
+        "",
+        "**",
+        "bot.*",
+        "bot.spawn",
+        "secret.get",
+        "config.patch",
+        "ext.install",
+        "token.create",
+        "state.get",
+        "slot.put",
+        "scheduler",
+        "scheduler.",
+        "scheduler.a..b",
+        "scheduler.bad space",
+        "scheduler.BAD",
+        "*.upsert",
+    ] {
+        let mut bad = valid.clone();
+        bad.permissions.control_call = BTreeSet::from([bad_call.to_owned()]);
+        assert!(
+            bad.validate().is_err(),
+            "expected invalid or reserved control_call '{bad_call}' rejected"
+        );
+    }
     Ok(())
 }
 
@@ -327,7 +389,8 @@ fn sample_mcp_manifest() -> ExtensionManifest {
             upcalls: BTreeSet::from([UpcallKind::Capability, UpcallKind::Control]),
             syscalls: BTreeSet::from([SyscallScope::Storage, SyscallScope::Secrets]),
             hook_points: BTreeSet::new(),
-            control_namespaces: BTreeSet::from(["mcp".to_owned()]),
+            control_provide: BTreeSet::from(["mcp".to_owned()]),
+            control_call: BTreeSet::new(),
             inference_models: BTreeSet::new(),
         },
     }
@@ -345,10 +408,8 @@ fn extension_manifest_validates_strict_boundaries_and_maps_permissions() -> Test
     assert!(mapped.allows_syscall(SyscallScope::Storage));
     assert!(mapped.allows_syscall(SyscallScope::Secrets));
     assert!(!mapped.allows_syscall(SyscallScope::Inference));
-    assert_eq!(
-        mapped.control_namespaces,
-        BTreeSet::from(["mcp".to_owned()])
-    );
+    assert_eq!(mapped.control_provide, BTreeSet::from(["mcp".to_owned()]));
+    assert!(mapped.control_call.is_empty());
 
     let mut bad = valid.clone();
     bad.schema_version = 99;
@@ -424,18 +485,17 @@ fn extension_manifest_validates_strict_boundaries_and_maps_permissions() -> Test
     bad.permissions.hook_points.insert(HookPoint::BeforeInfer);
     assert!(bad.validate().is_err());
 
-    // Control namespaces must be non-reserved and bound to `extension.id` or `<id>-*`.
+    // Control provide namespaces must be non-reserved and bound to `extension.id` or `<id>-*`.
     for bad_ns in ["ext", "secret", "status", "capability", "memory", "mcp2"] {
         let mut bad = valid.clone();
-        bad.permissions.control_namespaces = BTreeSet::from([bad_ns.to_owned()]);
+        bad.permissions.control_provide = BTreeSet::from([bad_ns.to_owned()]);
         assert!(
             bad.validate().is_err(),
-            "expected control namespace '{bad_ns}' rejected for ext 'mcp'"
+            "expected control_provide '{bad_ns}' rejected for ext 'mcp'"
         );
     }
     let mut sub_ns = valid.clone();
-    sub_ns.permissions.control_namespaces =
-        BTreeSet::from(["mcp".to_owned(), "mcp-admin".to_owned()]);
+    sub_ns.permissions.control_provide = BTreeSet::from(["mcp".to_owned(), "mcp-admin".to_owned()]);
     sub_ns.validate().map_err(std::io::Error::other)?;
     Ok(())
 }

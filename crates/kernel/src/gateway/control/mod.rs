@@ -21,7 +21,7 @@ mod timeline;
 
 use async_trait::async_trait;
 pub use proto::permissions::{MAX_CONTROL_NAMESPACE_LEN, is_valid_control_namespace};
-use proto::{Actor, Value};
+use proto::{Actor, SourceId, Value};
 
 use crate::cancel::CancelToken;
 use crate::error::{KernelError, Result};
@@ -39,13 +39,28 @@ pub struct ControlContext {
     pub actor: Actor,
     /// Cooperative cancellation token fired when the HTTP caller disconnects or cancels.
     pub cancel: CancelToken,
+    /// Cross-extension Control Plane relay hop depth (`0` for top-level calls).
+    pub(crate) hop: u8,
+    /// Ordered call chain of active [`SourceId`]s leading into this invocation.
+    pub(crate) call_chain: Vec<SourceId>,
 }
 
 impl ControlContext {
     /// Creates a [`ControlContext`] from an authenticated caller [`Actor`] and [`CancelToken`].
     #[must_use]
     pub const fn new(actor: Actor, cancel: CancelToken) -> Self {
-        Self { actor, cancel }
+        Self {
+            actor,
+            cancel,
+            hop: 0,
+            call_chain: Vec::new(),
+        }
+    }
+
+    pub(crate) fn with_chain(mut self, hop: u8, call_chain: Vec<SourceId>) -> Self {
+        self.hop = hop;
+        self.call_chain = call_chain;
+        self
     }
 }
 
@@ -54,6 +69,8 @@ impl std::fmt::Debug for ControlContext {
         f.debug_struct("ControlContext")
             .field("actor", &self.actor)
             .field("cancelled", &self.cancel.is_cancelled())
+            .field("hop", &self.hop)
+            .field("call_chain", &self.call_chain)
             .finish()
     }
 }
@@ -77,14 +94,15 @@ pub(super) async fn dispatch_control_op(
     cancel: &CancelToken,
     op: &str,
     payload: Value,
+    parent_call_id: Option<&str>,
 ) -> Result<Value> {
     let policy = &caller.policy;
     authorize::authorize_control_op(policy, op)?;
 
     match op {
         "status" | "config.get" | "config.patch" | "model.list" | "capability.list"
-        | "hook.list" | "metrics.series" | "usage.list" | "usage.summary" | "trace.list"
-        | "blob.head" | "blob.sweep" => runtime::dispatch(gw, op, payload).await,
+        | "control.list" | "hook.list" | "metrics.series" | "usage.list" | "usage.summary"
+        | "trace.list" | "blob.head" | "blob.sweep" => runtime::dispatch(gw, op, payload).await,
 
         "slot.list" | "slot.put" | "slot.delete" => slot::dispatch(gw, policy, op, &payload).await,
 
@@ -126,9 +144,23 @@ pub(super) async fn dispatch_control_op(
         other => {
             if let Some((namespace, action)) = other.split_once('.')
                 && !action.is_empty()
-                && let Some(handler) = gw.resolve_control_namespace(namespace)
+                && let Some((handler, target_owner)) = gw.resolve_control_namespace_entry(namespace)
             {
-                let ctx = ControlContext::new(policy.to_actor(), cancel.clone());
+                let (hop, call_chain) = resolve_control_chain(
+                    gw,
+                    &policy.source_id,
+                    target_owner.as_ref(),
+                    parent_call_id,
+                )?;
+                tracing::debug!(
+                    caller = %policy.source_id,
+                    op = other,
+                    hop,
+                    parent_call_id = ?parent_call_id,
+                    "dispatching control namespace rpc"
+                );
+                let ctx = ControlContext::new(policy.to_actor(), cancel.clone())
+                    .with_chain(hop, call_chain);
                 return handler.handle(action, payload, ctx).await;
             }
             Err(KernelError::InvalidArgument(format!(
@@ -136,6 +168,58 @@ pub(super) async fn dispatch_control_op(
             )))
         }
     }
+}
+
+fn resolve_control_chain(
+    gw: &Gateway,
+    caller_source: &SourceId,
+    target_owner: Option<&SourceId>,
+    parent_call_id: Option<&str>,
+) -> Result<(u8, Vec<SourceId>)> {
+    let Some(raw_pid) = parent_call_id else {
+        return Ok((0, vec![caller_source.clone()]));
+    };
+    let pid = raw_pid.trim();
+    if pid.is_empty() {
+        return Err(KernelError::InvalidArgument(
+            "'parent_call_id' must not be empty".to_owned(),
+        ));
+    }
+    let frame = gw.lookup_active_control_frame(pid).ok_or_else(|| {
+        KernelError::InvalidArgument(format!("unknown or completed parent_call_id '{pid}'"))
+    })?;
+    if &frame.target_source != caller_source {
+        return Err(KernelError::Unauthorized(format!(
+            "caller '{caller_source}' is not authorized to propagate parent_call_id '{pid}'"
+        )));
+    }
+    let next_hop = frame.hop.saturating_add(1);
+    let max_hops = gw.live_config.snapshot().control_max_hops;
+    if next_hop > max_hops {
+        tracing::warn!(
+            caller = %caller_source,
+            parent_call_id = pid,
+            hop = next_hop,
+            max_hops,
+            "rejected cross-extension control call exceeding control_max_hops"
+        );
+        return Err(KernelError::ControlHopLimitExceeded { max_hops });
+    }
+    if let Some(target) = target_owner
+        && frame.chain.contains(target)
+    {
+        let mut display: Vec<&str> = frame.chain.iter().map(SourceId::as_str).collect();
+        display.push(target.as_str());
+        let chain = display.join(" -> ");
+        tracing::warn!(
+            caller = %caller_source,
+            parent_call_id = pid,
+            chain = %chain,
+            "rejected synchronous cross-extension control cycle"
+        );
+        return Err(KernelError::ControlCycleDetected { chain });
+    }
+    Ok((next_hop, frame.chain))
 }
 
 pub(super) fn parse_time_window(payload: &Value) -> (i64, i64) {

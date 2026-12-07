@@ -157,6 +157,16 @@ impl ExtensionCallContext {
         &self.omachine
     }
 
+    /// Invokes a Control Plane RPC (including another extension's `<namespace>.<action>`),
+    /// automatically propagating this invocation's `call_id` as `parent_call_id` when running
+    /// inside an active `Control` Upcall for `<1ms` cycle detection and hop enforcement.
+    pub async fn call_control(&self, op: &str, payload: Value) -> Result<Value> {
+        let parent_call_id = matches!(self.kind, CallKind::Control).then(|| self.call_id.clone());
+        self.omachine
+            .control_ok_with_parent(op, payload, parent_call_id)
+            .await
+    }
+
     /// Emits a liveness heartbeat resetting the server's sliding idle timeout for this invocation.
     pub async fn progress(&self, message: Option<String>) -> Result<()> {
         match self.kind {

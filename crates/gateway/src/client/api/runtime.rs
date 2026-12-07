@@ -5,7 +5,7 @@
 //! Hot configuration (`config.*`) and runtime inventory (`model.*`, `capability.*`, `hook.*`)
 //! domain sub-clients.
 
-use proto::control::CapabilitySnapshot;
+use proto::control::{CapabilitySnapshot, ControlServiceSummary};
 use proto::hook::HookSummary;
 use proto::oracle::ModelSpec;
 use proto::runtime::{RuntimeConfigPatch, RuntimeConfigView};
@@ -51,6 +51,12 @@ impl RuntimeApi<'_> {
     pub async fn capabilities(&self) -> Result<CapabilitySnapshot> {
         let payload = self.0.control_ok("capability.list", json!({})).await?;
         decode_value("capability.list", payload)
+    }
+
+    /// Lists mounted Control Plane services and declared action schemas (`"control.list"`).
+    pub async fn controls(&self) -> Result<Vec<ControlServiceSummary>> {
+        let payload = self.0.control_ok("control.list", json!({})).await?;
+        decode_field("control.list", payload, "services")
     }
 
     /// Lists mounted synchronous boundary hooks in deterministic execution order (`"hook.list"`).

@@ -265,8 +265,25 @@ async fn run_serve(args: ServeArgs, workdir_explicit_cli: bool) -> Result<()> {
 
     let manager = Arc::new(WorkspaceManager::new(config)?);
     let sandbox = manager.sandbox_report().clone();
-    let control_namespaces = if resolved.register_control_namespace {
-        vec![WORKSPACE_CONTROL_NAMESPACE.to_owned()]
+    let control_services = if resolved.register_control_namespace {
+        vec![
+            proto::ControlServiceSpec::new(WORKSPACE_CONTROL_NAMESPACE)
+                .with_description("Workspace execution sandbox, mounts, and background processes")
+                .with_actions(vec![
+                    proto::ControlActionSpec::new(
+                        "status",
+                        "Inspect mounted workspaces and sandbox status",
+                    ),
+                    proto::ControlActionSpec::new(
+                        "procs",
+                        "List active and recently exited workspace processes",
+                    ),
+                    proto::ControlActionSpec::new(
+                        "kill",
+                        "Terminate one or more background workspace processes",
+                    ),
+                ]),
+        ]
     } else {
         Vec::new()
     };
@@ -283,7 +300,7 @@ async fn run_serve(args: ServeArgs, workdir_explicit_cli: bool) -> Result<()> {
         skills: Vec::new(),
         hooks: Vec::new(),
         observe,
-        control_namespaces,
+        control_services,
     };
 
     let ext_client = ExtensionClient::connect_with_config(

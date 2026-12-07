@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use proto::capability::{
-    CapabilityExposure, KERNEL_GROUP_NAME, MAX_GROUP_NAME_LEN, is_valid_group_name,
+    AgentExposure, KERNEL_GROUP_NAME, MAX_GROUP_NAME_LEN, is_valid_group_name,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -155,9 +155,9 @@ pub struct McpServerSpec {
     pub enabled: bool,
     /// Transport configuration (`stdio` or Streamable `http`).
     pub transport: McpTransportSpec,
-    /// Stage-1 kernel exposure tier (defaults to [`CapabilityExposure::Bot`]).
-    #[serde(default)]
-    pub exposure: CapabilityExposure,
+    /// Stage-1 kernel exposure tier (defaults to [`AgentExposure::Bot`]).
+    #[serde(default = "AgentExposure::bot")]
+    pub exposure: AgentExposure,
     /// Optional explicit Foreground `Zone 0B` capability claim override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim: Option<String>,
@@ -319,7 +319,7 @@ pub struct McpServerSummary {
     /// Human-readable target (`command` or `url`, never including secrets).
     pub target: String,
     /// Stage-1 exposure tier.
-    pub exposure: CapabilityExposure,
+    pub exposure: AgentExposure,
     /// Current supervisor state.
     pub state: McpServerState,
     /// Number of currently discovered/mounted tools.
@@ -669,7 +669,7 @@ fn parse_standard_mcp_server_entry(raw_name: &str, item: &Value) -> Result<McpIm
         name: raw_name.to_owned(),
         enabled: !entry.disabled,
         transport,
-        exposure: CapabilityExposure::Bot,
+        exposure: AgentExposure::Bot,
         claim: None,
         instructions: None,
         allow_tools: Vec::new(),

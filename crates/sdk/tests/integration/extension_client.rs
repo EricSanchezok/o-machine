@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use kernel::gateway::TokenPolicy;
-use proto::capability::{CapabilityExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy};
+use proto::capability::{AgentExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy};
 use proto::event::{BlobData, EventKind, Part, Priority, Source};
 use proto::hook::{
     AfterCapabilityOutput, BeforeCapabilityVerdict, HookInput, HookMeta, HookOutput, HookPoint,
@@ -140,7 +140,7 @@ fn build_demo_registration(ext_source_id: SourceId) -> ExtensionRegistration {
     ExtensionRegistration::new(Source::new(ext_source_id, "extension"))
         .with_capability_groups(vec![CapabilityGroup {
             name: "search".to_owned(),
-            exposure: CapabilityExposure::Both,
+            exposure: AgentExposure::Both,
             claim: Some("Demo search".to_owned()),
             instructions: None,
             entries: vec![CapabilitySpec {
@@ -173,7 +173,7 @@ async fn extension_client_sdk_covers_all_four_upcalls_and_five_syscalls() -> Tes
     perms.syscalls = SyscallScope::ALL.into_iter().collect();
     perms.hook_points.insert(HookPoint::BeforeCapability);
     perms.hook_points.insert(HookPoint::AfterCapability);
-    perms.control_namespaces.insert("demo".to_owned());
+    perms.control_provide.insert("demo".to_owned());
     rig.kernel
         .gateway()
         .set_memory_token("tok-ext-demo", TokenPolicy::extension(perms))?;
@@ -397,7 +397,7 @@ async fn c6_extension_client_preserves_fifo_observe_order_and_isolates_handler_p
     let mut perms = ExtensionPermissions::minimal(ext_id);
     perms.upcalls.insert(UpcallKind::Observe);
     perms.upcalls.insert(UpcallKind::Control);
-    perms.control_namespaces.insert("c6demo".to_owned());
+    perms.control_provide.insert("c6demo".to_owned());
     rig.kernel
         .gateway()
         .set_memory_token("tok-c6", TokenPolicy::extension(perms))?;
@@ -694,5 +694,139 @@ async fn drain_until_turn_end(
         saw_outbound,
         "missing expected outbound event {expected_outbound_text:?}"
     );
+    Ok(())
+}
+
+struct PeerRpcHandler {
+    role: &'static str,
+}
+
+#[async_trait]
+impl ExtensionHandler for PeerRpcHandler {
+    async fn invoke_control(
+        &self,
+        _namespace: &str,
+        action: &str,
+        payload: Value,
+        ctx: ExtensionCallContext,
+    ) -> std::result::Result<Value, ExtensionHandlerError> {
+        match (self.role, action) {
+            ("svc-a", "delegate") => {
+                let res = ctx
+                    .call_control("svc-b.compute", payload)
+                    .await
+                    .map_err(|e| ExtensionHandlerError::internal(e.to_string()))?;
+                Ok(json!({ "via": "svc-a", "result": res }))
+            }
+            ("svc-a", "loop_start") => ctx
+                .call_control("svc-b.loop_back", payload)
+                .await
+                .map_err(|err| ExtensionHandlerError::internal(err.to_string())),
+            ("svc-b", "compute") => Ok(json!({
+                "caller": ctx.actor().map(Actor::label),
+                "doubled": payload["v"].as_i64().unwrap_or(0) * 2
+            })),
+            ("svc-b", "loop_back") => ctx
+                .call_control("svc-a.loop_start", payload)
+                .await
+                .map_err(|err| ExtensionHandlerError::internal(err.to_string())),
+            _ => Err(ExtensionHandlerError::not_found(format!(
+                "unknown action '{action}'"
+            ))),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn extension_client_cross_extension_call_control_propagates_parent_and_breaks_cycles()
+-> TestResult {
+    let rig = SdkTestRig::start().await?;
+    let mut perms_a = ExtensionPermissions::minimal(ExtensionId::new("svc-a")?);
+    perms_a.upcalls.insert(UpcallKind::Control);
+    perms_a.control_provide.insert("svc-a".to_owned());
+    perms_a.control_call.insert("svc-b.*".to_owned());
+    rig.kernel
+        .gateway()
+        .set_memory_token("tok-svc-a", TokenPolicy::extension(perms_a))?;
+
+    let mut perms_b = ExtensionPermissions::minimal(ExtensionId::new("svc-b")?);
+    perms_b.upcalls.insert(UpcallKind::Control);
+    perms_b.control_provide.insert("svc-b".to_owned());
+    perms_b.control_call.insert("svc-a.loop_start".to_owned());
+    rig.kernel
+        .gateway()
+        .set_memory_token("tok-svc-b", TokenPolicy::extension(perms_b))?;
+
+    let reg_a = ExtensionRegistration::new(Source::new(SourceId::new("ext:svc-a")?, "extension"))
+        .with_control_services(vec![
+            proto::ControlServiceSpec::new("svc-a")
+                .with_description("Service A")
+                .with_actions(vec![
+                    proto::ControlActionSpec::new("delegate", "Delegate compute to svc-b"),
+                    proto::ControlActionSpec::new("loop_start", "Trigger cycle check"),
+                ]),
+        ]);
+    let reg_b = ExtensionRegistration::new(Source::new(SourceId::new("ext:svc-b")?, "extension"))
+        .with_control_services(vec![
+            proto::ControlServiceSpec::new("svc-b")
+                .with_description("Service B")
+                .with_actions(vec![
+                    proto::ControlActionSpec::new("compute", "Double input value"),
+                    proto::ControlActionSpec::new("loop_back", "Call back into svc-a"),
+                ]),
+        ]);
+
+    let shutdown = CancelToken::new();
+    let task_a = tokio::spawn(
+        ExtensionClient::connect(rig.client("tok-svc-a")?, reg_a)
+            .run(Arc::new(PeerRpcHandler { role: "svc-a" }), shutdown.clone()),
+    );
+    let task_b = tokio::spawn(
+        ExtensionClient::connect(rig.client("tok-svc-b")?, reg_b)
+            .run(Arc::new(PeerRpcHandler { role: "svc-b" }), shutdown.clone()),
+    );
+
+    let admin = rig.client(TOKEN_CONTROL)?;
+    wait_for_condition("both peer services registered", || async {
+        let services = admin.runtime().controls().await?;
+        Ok(services.iter().any(|s| s.namespace == "svc-a")
+            && services.iter().any(|s| s.namespace == "svc-b"))
+    })
+    .await?;
+
+    // 1. Verify `runtime().controls()` exposes declared actions.
+    let services = admin.runtime().controls().await?;
+    let svc_b = services
+        .iter()
+        .find(|s| s.namespace == "svc-b")
+        .ok_or("missing svc-b")?;
+    assert_eq!(svc_b.actions.len(), 2);
+
+    // 2. End-to-end live cross-extension call: admin -> svc-a -> svc-b.compute.
+    let out = admin
+        .control_ok("svc-a.delegate", json!({ "v": 21 }))
+        .await?;
+    assert_eq!(out["via"], "svc-a");
+    assert_eq!(out["result"]["doubled"], 42);
+    assert_eq!(out["result"]["caller"], "ext:svc-a");
+
+    // 3. End-to-end live cycle detection over HTTP+WS: admin -> svc-a -> svc-b -> svc-a fails fast.
+    let cycle_resp = timeout_op(
+        "fast cycle abort",
+        admin.control("svc-a.loop_start", json!({})),
+    )
+    .await??;
+    assert!(!cycle_resp.ok);
+    assert!(
+        cycle_resp.payload["error"]
+            .as_str()
+            .is_some_and(|m| m.contains("cycle")),
+        "expected cycle error, got {:?}",
+        cycle_resp.payload
+    );
+
+    shutdown.cancel();
+    task_a.await?;
+    task_b.await?;
     Ok(())
 }

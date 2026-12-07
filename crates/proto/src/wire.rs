@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::actor::Actor;
 use crate::capability::CapabilityGroup;
+use crate::control::ControlServiceSpec;
 use crate::event::{Event, Part, Priority, Source};
 use crate::hook::{HookInput, HookMeta, HookOutput};
 use crate::observe::{ObserveChannel, ObserveEvent, ObserveFilter};
@@ -100,6 +101,10 @@ pub struct ControlRequest {
     /// Operation parameters.
     #[serde(default)]
     pub payload: Value,
+    /// Optional parent Extension Plane `ControlInvoke::call_id` propagated across cross-extension
+    /// RPC hops for instant cycle detection, hop enforcement, and distributed call tracing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_call_id: Option<String>,
 }
 
 /// Control Plane structured RPC response.
@@ -132,9 +137,10 @@ pub struct ExtensionRegistration {
     /// Upcall #4: optional asynchronous read-only `Observe` event subscription filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observe: Option<ObserveFilter>,
-    /// Upcall #5: non-reserved Control Plane `<namespace>.*` prefixes claimed by this extension.
+    /// Upcall #5: non-reserved Control Plane `<namespace>.*` services (with optional action schemas)
+    /// provided by this extension.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub control_namespaces: Vec<String>,
+    pub control_services: Vec<ControlServiceSpec>,
 }
 
 impl ExtensionRegistration {
@@ -148,7 +154,7 @@ impl ExtensionRegistration {
             skills: Vec::new(),
             hooks: Vec::new(),
             observe: None,
-            control_namespaces: Vec::new(),
+            control_services: Vec::new(),
         }
     }
 
@@ -180,10 +186,20 @@ impl ExtensionRegistration {
         self
     }
 
-    /// Declares Control Plane `<namespace>.*` prefixes served by this extension.
+    /// Declares Control Plane `<namespace>.*` services (with optional action specs) served by this extension.
+    #[must_use]
+    pub fn with_control_services(mut self, services: Vec<ControlServiceSpec>) -> Self {
+        self.control_services = services;
+        self
+    }
+
+    /// Shorthand declaring minimal Control Plane `<namespace>.*` prefixes without action schemas.
     #[must_use]
     pub fn with_control_namespaces(mut self, namespaces: Vec<String>) -> Self {
-        self.control_namespaces = namespaces;
+        self.control_services = namespaces
+            .into_iter()
+            .map(ControlServiceSpec::new)
+            .collect();
         self
     }
 }

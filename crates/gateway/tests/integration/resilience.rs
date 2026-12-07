@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use gateway::{DataEvent, ExtensionEvent, ReconnectPolicy, ServerConfig};
 use proto::SourceId;
-use proto::capability::{CapabilityExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy};
+use proto::capability::{AgentExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy};
 use proto::event::{EventKind, Part, Priority, Source};
 use proto::wire::{DataServerFrame, ExtensionRegistration, ExtensionServerFrame, StreamFrame};
 use serde_json::json;
@@ -168,7 +168,7 @@ async fn resilient_extension_client_re_registers_after_server_restart() -> TestR
     let source = Source::new(SourceId::new("node:macbook")?, "node");
     let groups = vec![CapabilityGroup {
         name: "edge".to_owned(),
-        exposure: CapabilityExposure::Both,
+        exposure: AgentExposure::Both,
         claim: Some("Edge node tools".to_owned()),
         instructions: None,
         entries: vec![CapabilitySpec {
@@ -358,7 +358,7 @@ async fn token_revocation_disconnects_active_sessions_with_policy_close_and_halt
         ExtensionRegistration::new(Source::new(paired.source_id.clone(), "node"))
             .with_capability_groups(vec![CapabilityGroup {
                 name: "rev".to_owned(),
-                exposure: CapabilityExposure::Foreground,
+                exposure: AgentExposure::Foreground,
                 claim: None,
                 instructions: None,
                 entries: vec![CapabilitySpec {

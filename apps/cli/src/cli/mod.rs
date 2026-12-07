@@ -12,6 +12,7 @@ pub mod bot;
 pub mod capability;
 pub mod chat;
 pub mod config;
+pub mod control;
 pub mod events;
 pub mod ext;
 pub mod ext_cache;
@@ -39,6 +40,7 @@ use crate::cli::bot::{BotCommand, run_bot};
 use crate::cli::capability::{CapabilityCommand, run_capability};
 use crate::cli::chat::{ChatArgs, run_chat};
 use crate::cli::config::{ConfigCommand, run_config};
+use crate::cli::control::{ControlCommand, run_control};
 use crate::cli::events::{EventsArgs, run_events};
 use crate::cli::ext::{ExtCommand, run_ext};
 use crate::cli::external::run_external_subcommand;
@@ -159,7 +161,13 @@ pub enum Command {
         #[command(subcommand)]
         command: CapabilityCommand,
     },
-    /// Manage live `Zone 0C` static prompt slots (`list`, `set`, `delete`).
+    /// Inspect online Control Plane services and declared actions (`list`).
+    Control {
+        /// Control Plane inspection action to execute.
+        #[command(subcommand)]
+        command: ControlCommand,
+    },
+    /// Manage live `Zone 0C` / `Zone B0D` static prompt slots (`list`, `set`, `delete`).
     Slot {
         /// Slot action to execute.
         #[command(subcommand)]
@@ -235,6 +243,7 @@ pub async fn dispatch(cli: Cli) -> Result<()> {
         Command::Machine { command } => run_machine(&target_opts, command, json_out),
         Command::Bot { command } => run_bot(&target_opts, command, json_out).await,
         Command::Capability { command } => run_capability(&target_opts, command, json_out).await,
+        Command::Control { command } => run_control(&target_opts, command, json_out).await,
         Command::Slot { command } => run_slot(&target_opts, command, json_out).await,
         Command::Skill { command } => run_skill(&target_opts, command, json_out).await,
         Command::Model { command } => run_model(&target_opts, command, json_out).await,

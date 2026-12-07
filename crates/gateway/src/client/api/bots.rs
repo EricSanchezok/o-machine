@@ -5,7 +5,7 @@
 //! `bot.{roster,get,query,spawn,patch,talk,stop,close}` specialist Bot domain sub-client.
 
 use proto::BotId;
-use proto::control::{BotSpawnRequest, BotTalkRequest};
+use proto::control::{BotSpawnRequest, BotTalkReceipt, BotTalkRequest};
 use proto::store::{BotPage, BotPatch, BotQuery, BotRecord, BotSummary};
 use serde_json::json;
 
@@ -63,13 +63,14 @@ impl BotsApi<'_> {
         decode_field("bot.patch", payload, "bot")
     }
 
-    /// Delivers multimodal message parts (`0ms` non-blocking) to a specialist Bot (`"bot.talk"`).
-    pub async fn talk(&self, req: &BotTalkRequest) -> Result<()> {
+    /// Delivers multimodal message parts (`0ms` non-blocking) to a specialist Bot (`"bot.talk"`),
+    /// returning its [`BotTalkReceipt`] (including idempotency `created` status).
+    pub async fn talk(&self, req: &BotTalkRequest) -> Result<BotTalkReceipt> {
         let body = serde_json::to_value(req).map_err(|err| {
             GatewayError::Codec(format!("serialize BotTalkRequest failed: {err}"))
         })?;
-        let _ = self.0.control_ok("bot.talk", body).await?;
-        Ok(())
+        let payload = self.0.control_ok("bot.talk", body).await?;
+        decode_value("bot.talk", payload)
     }
 
     /// Stops an actively running specialist Bot (`"bot.stop"`), returning `true` if a turn was aborted.

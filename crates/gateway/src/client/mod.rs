@@ -40,10 +40,11 @@ pub type IdentityUpdateHook = Arc<dyn Fn(&SignedIdentityProfile, &[String]) + Se
 const IDENTITY_SYNC_FAILURE_COOLDOWN: Duration = Duration::from_secs(30);
 
 pub use api::{
-    BlobSweepReport, BlobsApi, BotPatch, BotPolicy, BotPolicyLayer, BotPolicyPatch,
-    BotSpawnRequest, BotTalkRequest, BotsApi, CapabilityGroupSummary, CapabilitySelector,
-    CapabilitySnapshot, CatalogModelSummary, CatalogProviderSummary, CatalogRefreshResult,
-    ConfigApi, ControlNamespaceSummary, CreatePairingRequest, CreateTokenRequest,
+    AgentExposure, BlobSweepReport, BlobsApi, BotPatch, BotPolicy, BotPolicyLayer, BotPolicyPatch,
+    BotSpawnRequest, BotTalkReceipt, BotTalkRequest, BotsApi, CapabilityGroupSummary,
+    CapabilitySelector, CapabilitySnapshot, CatalogModelSummary, CatalogProviderSummary,
+    CatalogRefreshResult, ConfigApi, ControlActionSpec, ControlNamespaceSummary,
+    ControlServiceSpec, ControlServiceSummary, CreatePairingRequest, CreateTokenRequest,
     CreatedPairingTicket, CreatedToken, DraftProviderProbe, EventPage, ExtensionsApi, HookSelector,
     IGNORED_SKILL_ENTRIES, IdentityApi, IdentitySignRequest, IdentitySignature, InferenceApi,
     InferenceGenerateRequest, InferenceGenerateResult, LocalSkillFile, MOUNT_POLICY_LAYER,
@@ -429,18 +430,31 @@ impl OMachineClient {
 
     /// Invokes a Control Plane structured RPC (`POST /v1/control`) with automatic endpoint failover.
     pub async fn control(&self, op: impl Into<String>, payload: Value) -> Result<ControlResponse> {
-        self.control_inner(op, payload, true).await
+        self.control_inner(op, payload, None, true).await
+    }
+
+    /// Invokes a Control Plane structured RPC while propagating an active `parent_call_id` for
+    /// cross-extension cycle detection, hop enforcement, and distributed call tracing.
+    pub async fn control_with_parent(
+        &self,
+        op: impl Into<String>,
+        payload: Value,
+        parent_call_id: Option<String>,
+    ) -> Result<ControlResponse> {
+        self.control_inner(op, payload, parent_call_id, true).await
     }
 
     pub(super) async fn control_inner(
         &self,
         op: impl Into<String>,
         payload: Value,
+        parent_call_id: Option<String>,
         auto_sync_identity: bool,
     ) -> Result<ControlResponse> {
         let body = serde_json::to_vec(&ControlRequest {
             op: op.into(),
             payload,
+            parent_call_id,
         })
         .map_err(|err| GatewayError::Codec(format!("serialize ControlRequest failed: {err}")))?;
         let token = self.config.token.clone();

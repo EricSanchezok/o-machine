@@ -22,6 +22,9 @@ pub const MAX_EXTENSION_ID_LEN: usize = 30;
 /// Maximum ASCII length of a registered Control Plane namespace (`1..=30`).
 pub const MAX_CONTROL_NAMESPACE_LEN: usize = 30;
 
+/// Maximum ASCII length of a Control Plane action suffix (`1..=64`).
+pub const MAX_CONTROL_ACTION_LEN: usize = 64;
+
 /// Built-in kernel and host Control Plane namespaces that extensions may never claim or shadow.
 pub const RESERVED_CONTROL_NAMESPACES: &[&str] = &[
     "status",
@@ -63,6 +66,7 @@ pub const RESERVED_CLI_COMMANDS: &[&str] = &[
     "cap",
     "model",
     "config",
+    "control",
     "identity",
     "token",
     "usage",
@@ -150,6 +154,49 @@ pub fn is_valid_control_namespace(namespace: &str) -> bool {
         .iter()
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
         && !RESERVED_CONTROL_NAMESPACES.contains(&namespace)
+}
+
+/// Returns `true` when `action` is a valid Control Plane action suffix (`1..=64` ASCII
+/// `[a-z0-9._-]`, starting and ending with `[a-z0-9]`, containing no `".."`).
+#[inline]
+#[must_use]
+pub fn is_valid_control_action(action: &str) -> bool {
+    let bytes = action.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_CONTROL_ACTION_LEN {
+        return false;
+    }
+    let first = bytes[0];
+    let last = bytes[bytes.len() - 1];
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit())
+        || !(last.is_ascii_lowercase() || last.is_ascii_digit())
+    {
+        return false;
+    }
+    if action.contains("..") {
+        return false;
+    }
+    bytes.iter().all(|b| {
+        b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'.' || *b == b'_' || *b == b'-'
+    })
+}
+
+/// Returns `true` when `pattern` is a valid non-core cross-extension Control Plane call grant:
+/// - `"*"` (all non-reserved extension Control Plane namespaces; never matches kernel built-ins)
+/// - `"<namespace>.*"` (all actions on a single non-reserved extension namespace)
+/// - `"<namespace>.<action>"` (one exact action on a non-reserved extension namespace)
+#[inline]
+#[must_use]
+pub fn is_valid_control_call_pattern(pattern: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    let Some((ns, action)) = pattern.split_once('.') else {
+        return false;
+    };
+    if !is_valid_control_namespace(ns) {
+        return false;
+    }
+    action == "*" || is_valid_control_action(action)
 }
 
 /// Three-plane authorization mask shared across tokens, pairing policies, pairing tickets,
@@ -301,7 +348,7 @@ pub enum SyscallScope {
     TimelineSubmit,
     /// Read-only `event.list` and `bot.{roster,get,query}`.
     TimelineRead,
-    /// Specialist Bot lifecycle & messaging (`bot.{roster,get,query,spawn,patch,talk,stop,close}`)
+    /// Global specialist Bot lifecycle & messaging (`bot.{roster,get,query,spawn,patch,talk,stop,close}`)
     /// plus reading events on extension-owned Bot timelines (`event.list("bot:<own_id>")`).
     BotControl,
     /// Auto-scoped `slot.{list,put,delete}` (`ext:<id>:*`) prompt slot operations.
@@ -372,9 +419,13 @@ pub struct ExtensionPermissions {
     /// Allowed synchronous hook boundary points when [`UpcallKind::Hook`] is granted.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub hook_points: BTreeSet<HookPoint>,
-    /// Allowed Control Plane namespaces when [`UpcallKind::Control`] is granted.
+    /// Allowed Control Plane namespaces this extension may register when [`UpcallKind::Control`] is granted.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub control_namespaces: BTreeSet<String>,
+    pub control_provide: BTreeSet<String>,
+    /// Allowed external non-reserved Control Plane RPC patterns this extension may invoke
+    /// (`"*"`, `"<ns>.*"`, or `"<ns>.<action>"`). Strictly disjoint from kernel reserved namespaces.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub control_call: BTreeSet<String>,
     /// Optional `inference.generate` model allowlist when [`SyscallScope::Inference`] is granted
     /// (empty = any configured model route/ID permitted).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -390,7 +441,8 @@ impl ExtensionPermissions {
             upcalls: BTreeSet::new(),
             syscalls: BTreeSet::new(),
             hook_points: BTreeSet::new(),
-            control_namespaces: BTreeSet::new(),
+            control_provide: BTreeSet::new(),
+            control_call: BTreeSet::new(),
             inference_models: BTreeSet::new(),
         }
     }
@@ -422,11 +474,31 @@ impl ExtensionPermissions {
         self.allows_upcall(UpcallKind::Hook) && self.hook_points.contains(&point)
     }
 
-    /// Returns `true` when this extension is authorized to register Control Plane `namespace`.
+    /// Returns `true` when this extension is authorized to provide Control Plane `namespace`.
     #[inline]
     #[must_use]
-    pub fn allows_control_namespace(&self, namespace: &str) -> bool {
-        self.allows_upcall(UpcallKind::Control) && self.control_namespaces.contains(namespace)
+    pub fn allows_control_provide(&self, namespace: &str) -> bool {
+        self.allows_upcall(UpcallKind::Control) && self.control_provide.contains(namespace)
+    }
+
+    /// Returns `true` when this extension is authorized to call non-reserved Control Plane `op`
+    /// (`"<namespace>.<action>"`), matching either its own `control_provide` namespace or an
+    /// explicit `control_call` grant (`"*"`, `"<ns>.*"`, or `"<ns>.<action>"`).
+    #[inline]
+    #[must_use]
+    pub fn allows_control_call(&self, op: &str) -> bool {
+        let Some((namespace, action)) = op.split_once('.') else {
+            return false;
+        };
+        if !is_valid_control_namespace(namespace) || !is_valid_control_action(action) {
+            return false;
+        }
+        if self.allows_control_provide(namespace) {
+            return true;
+        }
+        self.control_call.contains("*")
+            || self.control_call.contains(op)
+            || self.control_call.contains(&format!("{namespace}.*"))
     }
 
     /// Returns `true` when this extension is authorized to invoke `model` via `inference.generate`.

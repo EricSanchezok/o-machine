@@ -244,6 +244,31 @@ async fn verify_idempotency_and_concurrency(store: &Arc<dyn EventStore>) -> Test
     assert!(matches!(other_stream, AppendOutcome::Created(_)));
     assert_ne!(first.event().id, other_stream.event().id);
 
+    // `contains_idempotency_key` verifies bot-timeline dedup without inserting a row.
+    let bot_idem = BotId::new("bot_idem_check")?;
+    assert!(
+        !store
+            .contains_idempotency_key(Timeline::Bot(bot_idem.as_str()), "run-42")
+            .await?
+    );
+    let bot_ev = store
+        .append(
+            NewEvent::bot(bot_idem.clone(), None, user_text("wake"), false)
+                .with_idempotency_key(Some("run-42".to_owned())),
+        )
+        .await?;
+    assert!(matches!(bot_ev, AppendOutcome::Created(_)));
+    assert!(
+        store
+            .contains_idempotency_key(Timeline::Bot(bot_idem.as_str()), "run-42")
+            .await?
+    );
+    assert!(
+        !store
+            .contains_idempotency_key(Timeline::Bot(bot_idem.as_str()), "run-other")
+            .await?
+    );
+
     // Concurrent idempotency race: 16 tasks racing on one key yield exactly 1 Created + 15 Duplicate.
     let mut set = JoinSet::new();
     for idx in 0..16_u32 {

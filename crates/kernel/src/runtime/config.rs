@@ -37,6 +37,7 @@ pub(crate) struct LiveConfigSnapshot {
     pub(crate) bot_roster_size: usize,
     pub(crate) bot_inbox_capacity: usize,
     pub(crate) bot_max_hops: u8,
+    pub(crate) control_max_hops: u8,
     pub(crate) bot_default_budget: RunBudget,
     pub(crate) bot_compaction_watermark_pct: u8,
     pub(crate) bot_min_recent_steps: usize,
@@ -78,6 +79,7 @@ impl LiveConfigSnapshot {
             bot_roster_size: self.bot_roster_size,
             bot_inbox_capacity: self.bot_inbox_capacity,
             bot_max_hops: self.bot_max_hops,
+            control_max_hops: self.control_max_hops,
             bot_default_budget: self.bot_default_budget.clone(),
             bot_compaction_watermark_pct: self.bot_compaction_watermark_pct,
             bot_min_recent_steps: self.bot_min_recent_steps,
@@ -267,6 +269,14 @@ fn apply_guardrail_and_bot_patch(
     if let Some(v) = patch.bot_max_hops {
         next.bot_max_hops = v;
     }
+    if let Some(v) = patch.control_max_hops {
+        if v == 0 || v > 32 {
+            return Err(KernelError::InvalidArgument(
+                "'control_max_hops' must be within 1..=32".to_owned(),
+            ));
+        }
+        next.control_max_hops = v;
+    }
     if let Some(budget) = &patch.bot_default_budget {
         if let Some(max_cost) = budget.max_cost_usd
             && (!max_cost.is_finite() || max_cost < 0.0)
@@ -305,7 +315,10 @@ fn validate_and_sort_slots(slots: Vec<StaticSlot>) -> Result<Arc<[StaticSlot]>> 
                 "static slot 'slot_id' must not be empty".to_owned(),
             ));
         }
-        by_id.insert(id.to_owned(), StaticSlot::new(id, slot.content));
+        by_id.insert(
+            id.to_owned(),
+            StaticSlot::new(id, slot.content).with_exposure(slot.exposure),
+        );
     }
     let sorted: Vec<StaticSlot> = by_id.into_values().collect();
     Ok(Arc::from(sorted))
@@ -316,7 +329,10 @@ fn sort_and_dedup_slots(slots: Vec<StaticSlot>) -> Arc<[StaticSlot]> {
     for slot in slots {
         let id = slot.slot_id.trim();
         if !id.is_empty() {
-            by_id.insert(id.to_owned(), StaticSlot::new(id, slot.content));
+            by_id.insert(
+                id.to_owned(),
+                StaticSlot::new(id, slot.content).with_exposure(slot.exposure),
+            );
         }
     }
     let sorted: Vec<StaticSlot> = by_id.into_values().collect();

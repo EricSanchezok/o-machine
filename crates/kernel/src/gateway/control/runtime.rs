@@ -33,6 +33,7 @@ pub(super) async fn dispatch(gw: &Gateway, op: &str, payload: Value) -> Result<V
             "bot_claims": gw.capabilities.bot_group_claims().as_ref(),
             "groups": gw.capabilities.online_groups().as_ref(),
         })),
+        "control.list" => Ok(json!({ "services": gw.list_control_services() })),
         "hook.list" => Ok(json!({ "hooks": gw.hooks.list() })),
         "metrics.series" => handle_metrics_series(gw, &payload).await,
         "usage.list" => handle_usage_list(gw, &payload).await,

@@ -262,7 +262,11 @@ async fn cli_closed_loop_pairing_ask_blob_and_control_plane_against_live_server(
             "patch",
             "--bot-model",
             "fast",
+            "--control-max-hops",
+            "6",
         ],
+        vec!["om", "--cli-dir", &cli_dir_str, "control", "list"],
+        vec!["om", "--cli-dir", &cli_dir_str, "control", "list", "--json"],
         vec![
             "om",
             "--cli-dir",
@@ -271,6 +275,8 @@ async fn cli_closed_loop_pairing_ask_blob_and_control_plane_against_live_server(
             "set",
             "persona",
             "Be crisp.",
+            "--exposure",
+            "foreground",
         ],
         vec!["om", "--cli-dir", &cli_dir_str, "slot", "list"],
         vec!["om", "--cli-dir", &cli_dir_str, "slot", "delete", "persona"],
@@ -475,9 +481,30 @@ async fn verify_bot_cli_and_bidirectional_events(
         "talk",
         &spawned_id,
         "second message",
+        "--idempotency-key",
+        "cli-e2e-idem-1",
     ])?)
     .await?;
     wait_for_bot_events(&target.client, &bot_timeline, 4).await?;
+    // Duplicate idempotency key must be a no-op (event count remains 4).
+    dispatch(Cli::try_parse_from([
+        "om",
+        "--cli-dir",
+        cli_dir_str,
+        "bot",
+        "talk",
+        &spawned_id,
+        "second message duplicate",
+        "--idempotency-key",
+        "cli-e2e-idem-1",
+    ])?)
+    .await?;
+    let after_dup = target
+        .client
+        .timeline()
+        .events_since(&bot_timeline, 0, Some(20))
+        .await?;
+    assert_eq!(after_dup.events.len(), 4);
 
     let bot_latest = target
         .client

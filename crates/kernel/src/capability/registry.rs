@@ -10,7 +10,7 @@ use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use proto::capability::{
-    CapabilityExposure, CapabilityGroup, CapabilityGroupSummary, CapabilitySpec, KERNEL_GROUP_NAME,
+    AgentExposure, CapabilityGroup, CapabilityGroupSummary, CapabilitySpec, KERNEL_GROUP_NAME,
     decode_capability_name, encode_capability_name, is_valid_capability_name, is_valid_group_name,
     namespace_remote_group,
 };
@@ -136,7 +136,7 @@ pub struct CapabilityGroupMeta {
     /// Group identifier (`1..=30` ASCII `[a-zA-Z0-9_-]`, no `"__"`, not `"kernel"`).
     pub name: String,
     /// Stage-1 exposure gate (`Foreground`, `Bot`, or `Both`).
-    pub exposure: CapabilityExposure,
+    pub exposure: AgentExposure,
     /// Concise capability claim surfaced in Foreground's `Zone 0B` when `exposure.allows_bot()`.
     pub claim: Option<String>,
     /// Operational instructions injected into Bot's `Zone B0C` when `exposure.allows_bot()`.
@@ -170,14 +170,14 @@ pub(super) struct ResolvedCapability {
 
 struct RegisteredCapability {
     encoded_spec: CapabilitySpec,
-    exposure: CapabilityExposure,
+    exposure: AgentExposure,
     scope: Option<SourceId>,
     epoch: Option<u64>,
     capability: Arc<dyn Capability>,
 }
 
 struct RegisteredGroupRecord {
-    exposure: CapabilityExposure,
+    exposure: AgentExposure,
     claim: Option<String>,
     instructions: Option<String>,
     owner_node: Option<(SourceId, u64)>,
@@ -186,7 +186,7 @@ struct RegisteredGroupRecord {
 
 struct RegistryState {
     groups: BTreeMap<String, RegisteredGroupRecord>,
-    by_encoded_name: HashMap<String, (CapabilityExposure, ResolvedCapability)>,
+    by_encoded_name: HashMap<String, (AgentExposure, ResolvedCapability)>,
     foreground_specs: Arc<[CapabilitySpec]>,
     bot_specs: Arc<[CapabilitySpec]>,
     all_specs: Arc<[CapabilitySpec]>,
@@ -383,7 +383,7 @@ impl CapabilityRegistry {
     }
 
     /// Returns the sorted `Bot | Both` [`CapabilitySpec`] set permitted by `policy`
-    /// (`CapabilityExposure::allows_bot()` intersected with every layer in `policy.layers`).
+    /// (`AgentExposure::allows_bot()` intersected with every layer in `policy.layers`).
     pub fn bot_capabilities_for(&self, policy: &BotPolicy) -> Arc<[CapabilitySpec]> {
         let state = self
             .state
@@ -476,7 +476,7 @@ impl CapabilityRegistry {
     /// Registers the reserved `"kernel"` built-in capabilities (`(exposure, capability)` pairs).
     pub(crate) fn register_kernel_builtins(
         &self,
-        builtins: Vec<(CapabilityExposure, Arc<dyn Capability>)>,
+        builtins: Vec<(AgentExposure, Arc<dyn Capability>)>,
     ) {
         let entries = builtins
             .into_iter()
@@ -496,7 +496,7 @@ impl CapabilityRegistry {
         state.groups.insert(
             KERNEL_GROUP_NAME.to_owned(),
             RegisteredGroupRecord {
-                exposure: CapabilityExposure::Both,
+                exposure: AgentExposure::Both,
                 claim: None,
                 instructions: None,
                 owner_node: None,

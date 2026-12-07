@@ -5,7 +5,7 @@
 //! Terminal cards, tables, and JSON emitters for `om-mcp`.
 
 use host::theme::{muted, render_header, render_kv_table, render_table, truncate_single_line};
-use proto::capability::CapabilityExposure;
+use proto::capability::AgentExposure;
 
 use crate::contract::{
     McpError, McpPinPolicy, McpPinStatus, McpServerDetail, McpServerState, McpServerSummary,
@@ -53,11 +53,11 @@ pub const fn format_mcp_pin_policy(policy: McpPinPolicy) -> &'static str {
     }
 }
 
-const fn format_exposure(exposure: CapabilityExposure) -> &'static str {
+const fn format_exposure(exposure: AgentExposure) -> &'static str {
     match exposure {
-        CapabilityExposure::Foreground => "foreground",
-        CapabilityExposure::Bot => "bot",
-        CapabilityExposure::Both => "both",
+        AgentExposure::Foreground => "foreground",
+        AgentExposure::Bot => "bot",
+        AgentExposure::Both => "both",
     }
 }
 

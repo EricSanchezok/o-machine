@@ -51,10 +51,16 @@ pub(crate) struct ForegroundContextBuild<'a> {
 pub(crate) async fn build_foreground_context(
     params: ForegroundContextBuild<'_>,
 ) -> Result<Context> {
+    let fg_slots: Vec<StaticSlot> = params
+        .static_slots
+        .iter()
+        .filter(|slot| slot.exposure.allows_foreground())
+        .cloned()
+        .collect();
     let system = build_foreground_system_zone(
         params.bot_claims,
         params.skills,
-        params.static_slots,
+        &fg_slots,
         params.max_static_bytes,
     );
 

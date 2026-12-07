@@ -16,8 +16,8 @@ use proto::skill::{SkillRecord, SkillSummary};
 use proto::store::{BlobMeta, BotRecord, BotSummary};
 use proto::telemetry::{UsageRecord, UsageSummary};
 use proto::{
-    ExtensionDetail, ExtensionManifest, ExtensionPermissions, ExtensionSummary, SyscallScope,
-    UpcallKind,
+    ControlServiceSummary, ExtensionDetail, ExtensionManifest, ExtensionPermissions,
+    ExtensionSummary, SyscallScope, UpcallKind,
 };
 use sdk::{
     BlobSweepReport, CapabilityGroupSummary, CapabilitySnapshot, CatalogModelSummary,
@@ -221,7 +221,46 @@ pub fn print_bot_inspect(bot: &BotRecord, events: &[Event]) {
     }
 }
 
-/// Prints static prompt slots (`Zone 0C`).
+/// Prints online Control Plane services and declared actions (`om control list`).
+pub fn print_control_services_table(services: &[ControlServiceSummary]) {
+    let mode = detect_color_mode();
+    println!("{}", render_header("Control Plane Services", mode));
+    if services.is_empty() {
+        println!("{}", muted("No Control Plane services registered.", mode));
+        return;
+    }
+    let rows: Vec<Vec<String>> = services
+        .iter()
+        .map(|s| {
+            let owner = s
+                .owner
+                .as_ref()
+                .map_or_else(|| "host".to_owned(), ToString::to_string);
+            let actions = if s.actions.is_empty() {
+                "-".to_owned()
+            } else {
+                let names: Vec<&str> = s.actions.iter().map(|a| a.name.as_str()).collect();
+                truncate_single_line(&names.join(", "), 48)
+            };
+            let desc = s
+                .description
+                .as_deref()
+                .map_or_else(|| "-".to_owned(), |d| truncate_single_line(d, 44));
+            vec![s.namespace.clone(), owner, actions, desc]
+        })
+        .collect();
+    println!(
+        "{}",
+        render_table(
+            &["Namespace", "Owner", "Actions", "Description"],
+            &rows,
+            &[0, 0, 0, 0],
+            mode
+        )
+    );
+}
+
+/// Prints static prompt slots (`Zone 0C` / `Zone B0D`).
 pub fn print_slots_table(slots: &[StaticSlot]) {
     let mode = detect_color_mode();
     println!("{}", render_header("Static Prompt Slots", mode));
@@ -234,14 +273,20 @@ pub fn print_slots_table(slots: &[StaticSlot]) {
         .map(|s| {
             vec![
                 s.slot_id.clone(),
+                s.exposure.as_str().to_owned(),
                 format!("{} B", s.content.len()),
-                truncate_single_line(&s.content, 80),
+                truncate_single_line(&s.content, 72),
             ]
         })
         .collect();
     println!(
         "{}",
-        render_table(&["Slot ID", "Size", "Preview"], &rows, &[1, 0], mode)
+        render_table(
+            &["Slot ID", "Exposure", "Size", "Preview"],
+            &rows,
+            &[0, 0, 1, 0],
+            mode
+        )
     );
 }
 
@@ -786,6 +831,7 @@ pub fn print_runtime_config_card(cfg: &RuntimeConfigView) {
             ),
         ),
         ("Bot Max Hops", cfg.bot_max_hops.to_string()),
+        ("Control Max Hops", cfg.control_max_hops.to_string()),
         (
             "Ephemeral Blob TTL",
             format!("{} ms", cfg.ephemeral_blob_ttl_ms),
@@ -1121,7 +1167,8 @@ pub fn print_registry_permissions_card(
         upcalls: entry.permissions.upcalls.clone(),
         syscalls: entry.permissions.syscalls.clone(),
         hook_points: entry.permissions.hook_points.clone(),
-        control_namespaces: entry.permissions.control_namespaces.clone(),
+        control_provide: entry.permissions.control_provide.clone(),
+        control_call: entry.permissions.control_call.clone(),
         inference_models: entry.permissions.inference_models.clone(),
     };
     let mut rows = vec![
@@ -1155,15 +1202,36 @@ fn append_permission_rows(
         let hooks: Vec<&str> = perms.hook_points.iter().map(|hp| hp.as_str()).collect();
         rows.push(("Hook Points", hooks.join(", ")));
     }
-    if !perms.control_namespaces.is_empty() {
-        let namespaces: Vec<&str> = perms
-            .control_namespaces
-            .iter()
-            .map(String::as_str)
-            .collect();
-        rows.push(("Control Namespaces", namespaces.join(", ")));
+    if !perms.control_provide.is_empty() {
+        let namespaces: Vec<&str> = perms.control_provide.iter().map(String::as_str).collect();
+        rows.push(("Control Provide", namespaces.join(", ")));
     }
-    rows.push(("Syscalls", format_syscalls_brief(&perms.syscalls)));
+    if !perms.control_call.is_empty() {
+        let mut calls: Vec<String> = perms
+            .control_call
+            .iter()
+            .map(|c| {
+                if c == "*" {
+                    "* (ALL non-core extension RPCs)".to_owned()
+                } else {
+                    c.clone()
+                }
+            })
+            .collect();
+        calls.sort();
+        rows.push(("Control Call", calls.join(", ")));
+    }
+    let syscalls = if perms.syscalls.is_empty() {
+        "-".to_owned()
+    } else {
+        perms
+            .syscalls
+            .iter()
+            .map(|scope| scope.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    rows.push(("Syscalls", syscalls));
     if perms.allows_syscall(SyscallScope::Inference) {
         let models = if perms.inference_models.is_empty() {
             "any (default: utility_model)".to_owned()

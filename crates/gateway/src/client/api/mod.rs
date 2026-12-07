@@ -32,9 +32,10 @@ pub use extensions::ExtensionsApi;
 pub use identity::{CreatedPairingTicket, IdentityApi, PairOptions, PairedClient, PairingApi};
 pub use inference::InferenceApi;
 pub use oracle::OracleApi;
-pub use proto::capability::CapabilityGroupSummary;
+pub use proto::capability::{AgentExposure, CapabilityGroupSummary};
 pub use proto::control::{
-    BlobSweepReport, BotSpawnRequest, BotTalkRequest, CapabilitySnapshot, ControlNamespaceSummary,
+    BlobSweepReport, BotSpawnRequest, BotTalkReceipt, BotTalkRequest, CapabilitySnapshot,
+    ControlActionSpec, ControlNamespaceSummary, ControlServiceSpec, ControlServiceSummary,
     EventPage, StateEntry, StateScanPage, StatusSnapshot, TimelineSubmitReceipt,
     TimelineSubmitRequest,
 };
@@ -73,6 +74,19 @@ impl OMachineClient {
     /// Invokes a Control Plane RPC and maps `ok == false` payloads to structured [`GatewayError`].
     pub async fn control_ok(&self, op: &str, payload: Value) -> Result<Value> {
         let resp = self.control(op, payload).await?;
+        unwrap_control_response(op, resp)
+    }
+
+    /// Invokes a Control Plane RPC with optional `parent_call_id` and unwraps the JSON payload.
+    pub async fn control_ok_with_parent(
+        &self,
+        op: &str,
+        payload: Value,
+        parent_call_id: Option<String>,
+    ) -> Result<Value> {
+        let resp = self
+            .control_with_parent(op, payload, parent_call_id)
+            .await?;
         unwrap_control_response(op, resp)
     }
 

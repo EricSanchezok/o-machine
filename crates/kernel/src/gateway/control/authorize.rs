@@ -20,6 +20,7 @@ pub(crate) fn is_public_readonly_control_op(op: &str) -> bool {
         "status"
             | "model.list"
             | "capability.list"
+            | "control.list"
             | "hook.list"
             | "usage.summary"
             | "identity.get"
@@ -109,10 +110,7 @@ pub(super) fn authorize_control_op(policy: &TokenPolicy, op: &str) -> Result<()>
             op,
         ),
         other => {
-            if let Some((namespace, action)) = other.split_once('.')
-                && !action.is_empty()
-                && perms.allows_control_namespace(namespace)
-            {
+            if perms.allows_control_call(other) {
                 return Ok(());
             }
             Err(KernelError::Unauthorized(format!(

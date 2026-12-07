@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use host::theme::{accent, muted, success_badge, warning_badge};
-use proto::capability::CapabilityExposure;
+use proto::capability::AgentExposure;
 use sdk::OMachineClient;
 use sdk::cli::ExtensionCliTarget;
 use serde_json::json;
@@ -99,7 +99,7 @@ pub enum ExposureArg {
     Both,
 }
 
-impl From<ExposureArg> for CapabilityExposure {
+impl From<ExposureArg> for AgentExposure {
     fn from(value: ExposureArg) -> Self {
         match value {
             ExposureArg::Bot => Self::Bot,

@@ -15,7 +15,7 @@ use kernel::gateway::TokenPolicy;
 use kernel::observe::{ObserveRecv, ObserveSubscription};
 use kernel::store::{BlobStore, BotPatch, BotPolicy, BotPolicyPatch, EventStore, StateStore};
 use kernel::{CancelToken, Clock, Kernel, KernelDeps};
-use proto::capability::{CapabilityExposure, CapabilitySpec, InterruptPolicy};
+use proto::capability::{AgentExposure, CapabilitySpec, InterruptPolicy};
 use proto::event::{BlobData, EventKind, Part, Priority, Source};
 use proto::observe::{ObserveEvent, ObserveFilter, ObserveTopic};
 use proto::policy::{
@@ -60,6 +60,7 @@ async fn control_rpc(
             ControlRequest {
                 op: op.to_owned(),
                 payload,
+                parent_call_id: None,
             },
             &CancelToken::new(),
         )
@@ -262,7 +263,7 @@ async fn seed_zone_awareness_fixture(h: &TestHarness) -> Result<SkillRecord, ker
     h.kernel.capabilities().register_group(
         CapabilityGroupMeta {
             name: "cal".to_owned(),
-            exposure: CapabilityExposure::Bot,
+            exposure: AgentExposure::Bot,
             claim: Some("Calendar tools".to_owned()),
             instructions: Some("CAL_MANUAL".to_owned()),
         },
@@ -271,7 +272,7 @@ async fn seed_zone_awareness_fixture(h: &TestHarness) -> Result<SkillRecord, ker
     h.kernel.capabilities().register_group(
         CapabilityGroupMeta {
             name: "repo_a".to_owned(),
-            exposure: CapabilityExposure::Bot,
+            exposure: AgentExposure::Bot,
             claim: Some("Repo A tools".to_owned()),
             instructions: Some("REPO_A_MANUAL".to_owned()),
         },
@@ -430,6 +431,7 @@ async fn verify_bot_zone_b0c_projection(h: &TestHarness, bot_id: &BotId) -> Test
             bot_id,
             vec![Part::text("check skills")],
             Priority::Normal,
+            None,
         )
         .await?;
     h.wait_until_bots_idle().await;
@@ -529,6 +531,7 @@ async fn skill_bot_read_skill_enforces_policy_hard_gates() -> TestResult {
             &restricted.id,
             vec![Part::text("exercise")],
             Priority::Normal,
+            None,
         )
         .await?;
     h.wait_until_bots_idle().await;
@@ -632,6 +635,7 @@ async fn skill_syscall_scope_grants_supervised_extension_write_without_opening_r
             &reader.id,
             vec![Part::text("read script")],
             Priority::Normal,
+            None,
         )
         .await?;
     h.wait_until_bots_idle().await;

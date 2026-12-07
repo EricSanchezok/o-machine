@@ -126,7 +126,7 @@ cli_command = "bin/{platform}/om-demo"
 
 [permissions]
 upcalls = ["control"]
-control_namespaces = ["demo"]
+control_provide = ["demo"]
 syscalls = ["storage"]
 "#
     );
@@ -744,7 +744,7 @@ async fn spawn_mock_registry_server(
             "protocol": proto::wire::EXTENSION_PROTOCOL_VERSION,
             "permissions": {
                 "upcalls": ["control"],
-                "control_namespaces": ["demo"]
+                "control_provide": ["demo"]
             },
             "bundles": {
                 platform.clone(): {

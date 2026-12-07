@@ -16,7 +16,7 @@ use kernel::store::{
 };
 use kernel::telemetry::{Telemetry, Usage, UsageSummary};
 use kernel::{KernelError, OracleErrorKind};
-use proto::capability::{CapabilityExposure, CapabilitySpec, InterruptPolicy};
+use proto::capability::{AgentExposure, CapabilitySpec, InterruptPolicy};
 use proto::event::{BlobData, EventKind, Part, Priority};
 use proto::{BlobId, BotId};
 use serde_json::json;
@@ -34,7 +34,7 @@ async fn spawn_talk_explicit_report_and_send_keep_three_timelines_disjoint() -> 
     h.kernel.capabilities().register_group(
         CapabilityGroupMeta {
             name: "db".to_owned(),
-            exposure: CapabilityExposure::Bot,
+            exposure: AgentExposure::Bot,
             claim: Some("SQLite query engine".to_owned()),
             instructions: Some("Run read-only SQL.".to_owned()),
         },
@@ -206,6 +206,7 @@ async fn mid_flight_talk_uses_user_role_peer_talk_avoids_echo_and_enforces_hops(
             &bot_a.id,
             vec![Part::text("start planning")],
             Priority::Normal,
+            None,
         )
         .await?;
     step1_started.notified().await;
@@ -216,6 +217,7 @@ async fn mid_flight_talk_uses_user_role_peer_talk_avoids_echo_and_enforces_hops(
             &bot_a.id,
             vec![Part::text("include security section")],
             Priority::Normal,
+            None,
         )
         .await?;
     step1_release.notify_one();
@@ -262,6 +264,7 @@ async fn mid_flight_talk_uses_user_role_peer_talk_avoids_echo_and_enforces_hops(
             &bot_b.id,
             vec![Part::text("loop")],
             Priority::Normal,
+            None,
         )
         .await
         .err()
@@ -321,6 +324,7 @@ async fn roster_prioritizes_running_soft_closes_archived_bots_and_recovers_crash
             &idle_bot.id,
             vec![Part::text("wake")],
             Priority::Normal,
+            None,
         )
         .await
         .err()
@@ -366,6 +370,7 @@ async fn talk_and_read_bot(
             bot_id,
             vec![Part::text(message)],
             Priority::Normal,
+            None,
         )
         .await?;
     h.wait_until_bots_idle().await;
@@ -558,6 +563,7 @@ async fn talk_arriving_during_finalize_status_note_restarts_and_executes_instead
             &worker.id,
             vec![Part::text("Run 2 follow-up task")],
             Priority::Normal,
+            None,
         )
         .await?;
     note_release.notify_one();
@@ -633,6 +639,7 @@ async fn talk_arriving_after_stop_mints_fresh_turn_abort_and_executes() -> TestR
             &worker.id,
             vec![Part::text("Fresh task after stop")],
             Priority::Normal,
+            None,
         )
         .await?;
     note_release.notify_one();
@@ -846,6 +853,7 @@ async fn multimodal_talk_and_spawn_propagate_blobs_and_pin_on_foreground_report(
             &spawned_id,
             vec![Part::text("  ")],
             Priority::Normal,
+            None,
         )
         .await
         .err()
@@ -1018,6 +1026,7 @@ async fn bot_pool_activation_failure_cleans_active_map_and_allows_retry() -> Tes
             &bot.id,
             vec![Part::text("first attempt")],
             Priority::Normal,
+            None,
         )
         .await
         .err()
@@ -1037,6 +1046,7 @@ async fn bot_pool_activation_failure_cleans_active_map_and_allows_retry() -> Tes
             &bot.id,
             vec![Part::text("retry attempt")],
             Priority::Normal,
+            None,
         )
         .await?;
     for _ in 0..100 {
@@ -1116,7 +1126,7 @@ fn register_scoped_test_groups(h: &TestHarness) -> TestResult {
     h.kernel.capabilities().register_group(
         CapabilityGroupMeta {
             name: "repo_a".to_owned(),
-            exposure: CapabilityExposure::Bot,
+            exposure: AgentExposure::Bot,
             claim: Some("Workspace repo A".to_owned()),
             instructions: Some("REPO_A_MANUAL".to_owned()),
         },
@@ -1125,7 +1135,7 @@ fn register_scoped_test_groups(h: &TestHarness) -> TestResult {
     h.kernel.capabilities().register_group(
         CapabilityGroupMeta {
             name: "cal".to_owned(),
-            exposure: CapabilityExposure::Bot,
+            exposure: AgentExposure::Bot,
             claim: Some("Calendar tools".to_owned()),
             instructions: Some("CALENDAR_MANUAL".to_owned()),
         },
@@ -1496,6 +1506,7 @@ async fn verify_patched_bot_next_run_and_fg_only_gate(
             spawned_id,
             vec![Part::text("verify next run")],
             Priority::Normal,
+            None,
         )
         .await?;
     h.wait_until_bots_idle().await;
@@ -1695,5 +1706,87 @@ async fn query_bots_builtin_filters_in_roster_cleanly() -> TestResult {
         .ok_or("missing query_bots result")?;
     assert!(result_text.contains(hidden_bot.id.as_str()));
     assert!(!result_text.contains(roster_bot.id.as_str()));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_talk_idempotency_key_deduplicates_in_flight_and_committed_turns() -> TestResult {
+    let h = TestHarness::new();
+    let bot = h
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::foreground(),
+            "idem-worker".to_owned(),
+            "Idempotency verification worker".to_owned(),
+            None,
+            None,
+            None,
+        )
+        .await?;
+
+    // Queue a turn and immediately send an identical in-flight retry with the same idempotency_key.
+    h.oracle
+        .push_step("bot", ScriptedStep::turn(text_turn("run-1 done")));
+    let first = h
+        .kernel
+        .bots()
+        .talk(
+            &BotSender::foreground(),
+            &bot.id,
+            vec![Part::text("trigger-1")],
+            Priority::Normal,
+            Some("run-key-1".to_owned()),
+        )
+        .await?;
+    let dup_in_flight = h
+        .kernel
+        .bots()
+        .talk(
+            &BotSender::foreground(),
+            &bot.id,
+            vec![Part::text("trigger-1")],
+            Priority::Normal,
+            Some("run-key-1".to_owned()),
+        )
+        .await?;
+    assert!(first);
+    assert!(!dup_in_flight);
+
+    h.wait_until_bots_idle().await;
+    assert_eq!(h.oracle.recorded_requests().len(), 1);
+
+    // Post-commit retry against durable EventStore is also deduplicated without waking the Bot.
+    let dup_committed = h
+        .kernel
+        .bots()
+        .talk(
+            &BotSender::foreground(),
+            &bot.id,
+            vec![Part::text("trigger-1")],
+            Priority::Normal,
+            Some("run-key-1".to_owned()),
+        )
+        .await?;
+    assert!(!dup_committed);
+    assert_eq!(h.oracle.recorded_requests().len(), 1);
+
+    // Distinct idempotency_key executes normally as Turn 2.
+    h.oracle
+        .push_step("bot", ScriptedStep::turn(text_turn("run-2 done")));
+    let second = h
+        .kernel
+        .bots()
+        .talk(
+            &BotSender::foreground(),
+            &bot.id,
+            vec![Part::text("trigger-2")],
+            Priority::Normal,
+            Some("run-key-2".to_owned()),
+        )
+        .await?;
+    assert!(second);
+    h.wait_until_bots_idle().await;
+    assert_eq!(h.oracle.recorded_requests().len(), 2);
     Ok(())
 }

@@ -86,6 +86,8 @@ pub struct KernelConfig {
     pub telemetry_retention_days: u32,
     /// Specialist `BotPool` parameters.
     pub bot: BotConfig,
+    /// Maximum cross-extension Control Plane RPC relay hops (`4` default; clamped `1..=32`).
+    pub control_max_hops: u8,
     /// Host-enforced guardrails for extension `inference.generate` Syscalls.
     pub extension_inference: ExtensionInferenceGuardrails,
 }
@@ -114,6 +116,7 @@ impl Default for KernelConfig {
             ephemeral_blob_ttl: Duration::from_hours(72),
             telemetry_retention_days: 90,
             bot: BotConfig::default(),
+            control_max_hops: proto::runtime::DEFAULT_CONTROL_MAX_HOPS,
             extension_inference: ExtensionInferenceGuardrails::default(),
         }
     }
@@ -150,6 +153,7 @@ impl KernelConfig {
             bot_roster_size: self.bot.roster_size,
             bot_inbox_capacity: self.bot.inbox_capacity,
             bot_max_hops: self.bot.max_bot_hops,
+            control_max_hops: self.control_max_hops.clamp(1, 32),
             bot_default_budget: self.bot.default_budget,
             bot_compaction_watermark_pct: self.bot.compaction_watermark_pct,
             bot_min_recent_steps: self.bot.min_recent_steps,

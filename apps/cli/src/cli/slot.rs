@@ -6,8 +6,10 @@
 
 use std::path::PathBuf;
 
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
 use host::theme::{success_badge, warning_badge};
+use proto::AgentExposure;
+use proto::runtime::StaticSlot;
 use serde_json::json;
 
 use crate::cli::ui::{print_json, print_slots_table};
@@ -26,6 +28,27 @@ pub enum SlotCommand {
     Delete(SlotDeleteArgs),
 }
 
+/// CLI exposure filter mapping 1:1 to [`AgentExposure`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SlotExposureArg {
+    /// Mounted exclusively on Foreground (`Zone 0C`).
+    Foreground,
+    /// Mounted exclusively on specialist Bots (`Zone B0D`).
+    Bot,
+    /// Mounted on both Foreground and Bots.
+    Both,
+}
+
+impl From<SlotExposureArg> for AgentExposure {
+    fn from(value: SlotExposureArg) -> Self {
+        match value {
+            SlotExposureArg::Foreground => Self::Foreground,
+            SlotExposureArg::Bot => Self::Bot,
+            SlotExposureArg::Both => Self::Both,
+        }
+    }
+}
+
 /// CLI arguments for `om slot set`.
 #[derive(Debug, Args)]
 pub struct SlotSetArgs {
@@ -37,6 +60,9 @@ pub struct SlotSetArgs {
     /// Read UTF-8 slot content from a local file (conflicts with positional content).
     #[arg(long, conflicts_with = "content")]
     pub file: Option<PathBuf>,
+    /// Target agent exposure tier (`foreground`, `bot`, or `both`; defaults to `both`).
+    #[arg(long, value_enum, default_value_t = SlotExposureArg::Both)]
+    pub exposure: SlotExposureArg,
 }
 
 /// CLI arguments for `om slot delete`.
@@ -73,16 +99,22 @@ pub async fn run_slot(target_opts: &TargetOptions, cmd: SlotCommand, json_out: b
                     "slot set requires either inline <content> or --file <path>".to_owned(),
                 ));
             };
-            let count = target.client.slots().put(&args.slot_id, &content).await?;
+            let exposure = AgentExposure::from(args.exposure);
+            let slot = StaticSlot::new(&args.slot_id, content).with_exposure(exposure);
+            let count = target.client.slots().put_slot(&slot).await?;
             if json_out {
-                print_json(&json!({ "slot_id": args.slot_id, "slots_count": count }))?;
+                print_json(&json!({
+                    "slot_id": args.slot_id,
+                    "exposure": exposure,
+                    "slots_count": count
+                }))?;
             } else {
                 let mode = detect_color_mode();
                 println!(
                     "{}",
                     success_badge(
                         &format!(
-                            "Updated static slot '{}' ({count} active slot(s)).",
+                            "Updated static slot '{}' ({exposure}, {count} active slot(s)).",
                             args.slot_id
                         ),
                         mode

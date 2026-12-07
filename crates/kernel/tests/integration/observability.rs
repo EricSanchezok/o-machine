@@ -133,6 +133,7 @@ async fn ctl(
             ControlRequest {
                 op: op.to_owned(),
                 payload,
+                parent_call_id: None,
             },
             &kernel::CancelToken::new(),
         )
@@ -369,4 +370,110 @@ fn dropping_kernel_releases_bots_gateway_and_registry_without_arc_cycles() {
         weak_skills.upgrade().is_none(),
         "SkillRegistry leaked after Kernel drop (Arc cycle)"
     );
+}
+
+fn last_system_prompt(h: &TestHarness) -> Result<String, &'static str> {
+    let reqs = h.oracle.recorded_requests();
+    let last = reqs.last().ok_or("missing recorded request")?;
+    Ok(last
+        .system
+        .iter()
+        .filter_map(|p| match p {
+            proto::event::Part::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn static_slot_exposure_isolates_foreground_bot_and_both_with_bot_policy() -> TestResult {
+    use proto::AgentExposure;
+    use proto::policy::{BotPolicy, BotPolicyLayer, PolicyRule, SlotSelector};
+
+    let h = TestHarness::new();
+    h.kernel
+        .gateway()
+        .set_memory_token("tok-op", TokenPolicy::full(SourceId::new("cli:slot-exp")?))?;
+
+    for payload in [
+        json!({ "slot_id": "s_fg", "content": "FG_ONLY_MARKER", "exposure": "foreground" }),
+        json!({ "slot_id": "s_bot", "content": "BOT_ONLY_MARKER", "exposure": "bot" }),
+        json!({ "slot_id": "s_both", "content": "BOTH_MARKER" }),
+    ] {
+        assert!(ctl(&h, "tok-op", "slot.put", payload).await.ok);
+    }
+    let listed: Vec<StaticSlot> = serde_json::from_value(
+        ctl(&h, "tok-op", "slot.list", json!({})).await.payload["slots"].clone(),
+    )?;
+    assert_eq!(
+        listed.iter().map(|s| s.exposure).collect::<Vec<_>>(),
+        vec![
+            AgentExposure::Bot,
+            AgentExposure::Both,
+            AgentExposure::Foreground
+        ]
+    );
+
+    // 1. Foreground sees FG_ONLY and BOTH, never BOT_ONLY.
+    let (session, _rx) = h.connect_channel("cli:slot-fg", "cli", "tok-slot-fg")?;
+    send_text_frame(&h, &session, "slot-1", "check slots").await?;
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("ok")));
+    h.kernel.step().await?;
+    let fg_sys = last_system_prompt(&h)?;
+    assert!(fg_sys.contains("FG_ONLY_MARKER") && fg_sys.contains("BOTH_MARKER"));
+    assert!(!fg_sys.contains("BOT_ONLY_MARKER"));
+
+    // 2. Default-policy Bot sees BOT_ONLY and BOTH, never FG_ONLY.
+    h.oracle
+        .push_step("bot", ScriptedStep::turn(text_turn("bot done")));
+    let _default_bot = h
+        .kernel
+        .bots()
+        .spawn(
+            &kernel::bot::BotSender::foreground(),
+            "slot-default-bot".to_owned(),
+            "tester".to_owned(),
+            None,
+            Some(vec![proto::event::Part::text("run")]),
+            None,
+        )
+        .await?;
+    h.wait_until_bots_idle().await;
+    let bot_sys = last_system_prompt(&h)?;
+    assert!(bot_sys.contains("BOT_ONLY_MARKER") && bot_sys.contains("BOTH_MARKER"));
+    assert!(!bot_sys.contains("FG_ONLY_MARKER"));
+
+    // 3. Stage-2 BotPolicy intersects cleanly on top of Stage-1 exposure.
+    h.oracle
+        .push_step("bot", ScriptedStep::turn(text_turn("scoped done")));
+    let mut restricted_policy = BotPolicy::default();
+    restricted_policy.layers.insert(
+        "scope".to_owned(),
+        BotPolicyLayer {
+            static_slots: Some(PolicyRule::AllowOnly {
+                allow: vec![SlotSelector::Slot("s_bot".to_owned())],
+                deny: Vec::new(),
+            }),
+            ..BotPolicyLayer::default()
+        },
+    );
+    let _scoped_bot = h
+        .kernel
+        .bots()
+        .spawn(
+            &kernel::bot::BotSender::foreground(),
+            "slot-scoped-bot".to_owned(),
+            "tester".to_owned(),
+            None,
+            Some(vec![proto::event::Part::text("run")]),
+            Some(restricted_policy),
+        )
+        .await?;
+    h.wait_until_bots_idle().await;
+    let scoped_sys = last_system_prompt(&h)?;
+    assert!(scoped_sys.contains("BOT_ONLY_MARKER"));
+    assert!(!scoped_sys.contains("BOTH_MARKER") && !scoped_sys.contains("FG_ONLY_MARKER"));
+    Ok(())
 }

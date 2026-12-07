@@ -22,7 +22,7 @@ use kernel::hook::{
 use kernel::observe::ObserveRecv;
 use kernel::store::{EventStore, SecretStore as _, StateStore as _, Timeline};
 use kernel::telemetry::Telemetry;
-use proto::capability::{CapabilityExposure, CapabilitySpec, InterruptPolicy};
+use proto::capability::{AgentExposure, CapabilitySpec, InterruptPolicy};
 use proto::event::{BlobData, EventKind, Part};
 use proto::hook::{HookInput, HookOutput};
 use proto::observe::{ObserveEvent, ObserveFilter, ObserveTopic};
@@ -152,6 +152,7 @@ async fn before_input_rewrites_protects_label_and_rejects_on_data_and_timeline_s
             ControlRequest {
                 op: "timeline.submit".to_owned(),
                 payload: json!({ "parts": [{ "type": "text", "text": "FORBIDDEN" }] }),
+                parent_call_id: None,
             },
             &kernel::CancelToken::new(),
         )
@@ -215,7 +216,7 @@ async fn before_and_after_capability_hooks_cover_rewrite_short_circuit_deny_and_
     h.kernel.capabilities().register_group(
         CapabilityGroupMeta {
             name: "tools".to_owned(),
-            exposure: CapabilityExposure::Foreground,
+            exposure: AgentExposure::Foreground,
             claim: None,
             instructions: None,
         },
@@ -341,7 +342,7 @@ async fn before_capability_heartbeat_approval_extends_timeout_and_honors_cancel(
     h.kernel.capabilities().register_group(
         CapabilityGroupMeta {
             name: "ops".to_owned(),
-            exposure: CapabilityExposure::Foreground,
+            exposure: AgentExposure::Foreground,
             claim: None,
             instructions: None,
         },
@@ -412,6 +413,7 @@ async fn before_capability_heartbeat_approval_extends_timeout_and_honors_cancel(
             ControlRequest {
                 op: "timeline.cancel".to_owned(),
                 payload: json!({}),
+                parent_call_id: None,
             },
             &kernel::CancelToken::new(),
         )
@@ -472,6 +474,7 @@ async fn observe_bus_emits_events_turns_usage_and_stream_without_blocking() -> T
             ControlRequest {
                 op: "inference.generate".to_owned(),
                 payload: json!({ "prompt": "summarize" }),
+                parent_call_id: None,
             },
             &kernel::CancelToken::new(),
         )
@@ -509,6 +512,7 @@ async fn ctrl(
         ControlRequest {
             op: op.to_owned(),
             payload,
+            parent_call_id: None,
         },
         &kernel::CancelToken::new(),
     )
@@ -521,7 +525,7 @@ fn demo_extension_policy() -> kernel::Result<TokenPolicy> {
     perms.upcalls = UpcallKind::ALL.into_iter().collect();
     perms.syscalls = SyscallScope::ALL.into_iter().collect();
     perms.hook_points.insert(HookPoint::BeforeInput);
-    perms.control_namespaces.insert("demo".to_owned());
+    perms.control_provide.insert("demo".to_owned());
     Ok(TokenPolicy::extension(perms))
 }
 
@@ -854,7 +858,7 @@ async fn c4_before_input_reentrancy_is_rejected_without_deadlock() -> TestResult
         capability_groups: Vec::new(),
         skills: Vec::new(),
         hooks: vec![HookMeta::new("reenter", HookPoint::BeforeInput).with_timeout_ms(2_000)],
-        control_namespaces: Vec::new(),
+        control_services: Vec::new(),
         observe: None,
     };
     let (session, mut out_rx, _) = gw.connect_extension("tok-ext", reg).await?;
@@ -929,7 +933,7 @@ async fn c4_extension_timeline_cancel_never_aborts_human_foreground_turn() -> Te
     h.kernel.capabilities().register_group(
         CapabilityGroupMeta {
             name: "ops".to_owned(),
-            exposure: CapabilityExposure::Foreground,
+            exposure: AgentExposure::Foreground,
             claim: None,
             instructions: None,
         },
@@ -1022,7 +1026,7 @@ async fn h7_transactional_takeover_preserves_old_epoch_on_conflict_and_rejects_s
         source: proto::event::Source::new(ext_src.clone(), "extension"),
         capability_groups: vec![proto::capability::CapabilityGroup {
             name: "tools".to_owned(),
-            exposure: CapabilityExposure::Foreground,
+            exposure: AgentExposure::Foreground,
             claim: None,
             instructions: None,
             entries: vec![CapabilitySpec {
@@ -1035,7 +1039,10 @@ async fn h7_transactional_takeover_preserves_old_epoch_on_conflict_and_rejects_s
         }],
         skills: Vec::new(),
         hooks: Vec::new(),
-        control_namespaces: namespaces,
+        control_services: namespaces
+            .into_iter()
+            .map(proto::ControlServiceSpec::new)
+            .collect(),
         observe: None,
     };
 
@@ -1148,7 +1155,7 @@ async fn remote_control_namespace_propagates_actor_and_live_cancel() -> TestResu
         capability_groups: Vec::new(),
         skills: Vec::new(),
         hooks: Vec::new(),
-        control_namespaces: vec!["demo".to_owned()],
+        control_services: vec![proto::ControlServiceSpec::new("demo")],
         observe: None,
     };
     let (sess, mut out_rx, _) = gw.connect_extension("tok-ext", reg).await?;
@@ -1164,6 +1171,7 @@ async fn remote_control_namespace_propagates_actor_and_live_cancel() -> TestResu
                 ControlRequest {
                     op: "demo.slow".to_owned(),
                     payload: json!({ "step": 1 }),
+                    parent_call_id: None,
                 },
                 &cancel_call,
             )
@@ -1201,5 +1209,261 @@ async fn remote_control_namespace_propagates_actor_and_live_cancel() -> TestResu
         Some(ExtensionServerFrame::ControlCancel { call_id })
     );
     sess.disconnect();
+    Ok(())
+}
+
+struct PeerControlMesh {
+    sess_a: kernel::gateway::ExtensionSession,
+    sess_b: kernel::gateway::ExtensionSession,
+    sess_c: kernel::gateway::ExtensionSession,
+    rx_a: tokio::sync::mpsc::Receiver<ExtensionServerFrame>,
+    rx_b: tokio::sync::mpsc::Receiver<ExtensionServerFrame>,
+}
+
+async fn mount_peer_control_mesh(
+    gw: &Arc<kernel::gateway::Gateway>,
+) -> kernel::Result<PeerControlMesh> {
+    use proto::{ControlActionSpec, ControlServiceSpec};
+
+    gw.set_memory_token("tok-op", TokenPolicy::full(SourceId::new("cli:op-rpc")?))?;
+
+    let mut perms_a = ExtensionPermissions::minimal(ExtensionId::new("alpha")?);
+    perms_a.upcalls.insert(UpcallKind::Control);
+    perms_a.control_provide.insert("alpha".to_owned());
+    perms_a.control_call.insert("beta.echo".to_owned());
+    perms_a.control_call.insert("beta.forward".to_owned());
+    gw.set_memory_token("tok-a", TokenPolicy::extension(perms_a))?;
+
+    let mut perms_b = ExtensionPermissions::minimal(ExtensionId::new("beta")?);
+    perms_b.upcalls.insert(UpcallKind::Control);
+    perms_b.control_provide.insert("beta".to_owned());
+    perms_b.control_call.insert("alpha.*".to_owned());
+    perms_b.control_call.insert("gamma.*".to_owned());
+    gw.set_memory_token("tok-b", TokenPolicy::extension(perms_b))?;
+
+    let mut perms_c = ExtensionPermissions::minimal(ExtensionId::new("gamma")?);
+    perms_c.upcalls.insert(UpcallKind::Control);
+    perms_c.control_provide.insert("gamma".to_owned());
+    perms_c.control_call.insert("*".to_owned());
+    gw.set_memory_token("tok-c", TokenPolicy::extension(perms_c))?;
+
+    let reg_a = ExtensionRegistration::new(proto::event::Source::new(
+        SourceId::new("ext:alpha")?,
+        "extension",
+    ))
+    .with_control_services(vec![
+        ControlServiceSpec::new("alpha")
+            .with_description("Alpha service")
+            .with_actions(vec![ControlActionSpec::new("ping", "Ping alpha")]),
+    ]);
+    let reg_b = ExtensionRegistration::new(proto::event::Source::new(
+        SourceId::new("ext:beta")?,
+        "extension",
+    ))
+    .with_control_services(vec![
+        ControlServiceSpec::new("beta")
+            .with_description("Beta service")
+            .with_actions(vec![
+                ControlActionSpec::new("echo", "Echo payload")
+                    .with_input_schema(json!({ "type": "object" })),
+                ControlActionSpec::new("forward", "Forward to gamma"),
+            ]),
+    ]);
+    let reg_c = ExtensionRegistration::new(proto::event::Source::new(
+        SourceId::new("ext:gamma")?,
+        "extension",
+    ))
+    .with_control_services(vec![
+        ControlServiceSpec::new("gamma")
+            .with_actions(vec![ControlActionSpec::new("leaf", "Leaf action")]),
+    ]);
+
+    let (sess_a, mut rx_a, _) = gw.connect_extension("tok-a", reg_a).await?;
+    let (sess_b, mut rx_b, _) = gw.connect_extension("tok-b", reg_b).await?;
+    let (sess_c, mut rx_c, _) = gw.connect_extension("tok-c", reg_c).await?;
+    let _ = rx_a.recv().await;
+    let _ = rx_b.recv().await;
+    let _ = rx_c.recv().await;
+
+    Ok(PeerControlMesh {
+        sess_a,
+        sess_b,
+        sess_c,
+        rx_a,
+        rx_b,
+    })
+}
+
+async fn ctrl_chained(
+    gw: &kernel::gateway::Gateway,
+    token: &str,
+    op: &str,
+    payload: Value,
+    parent_call_id: &str,
+) -> proto::wire::ControlResponse {
+    gw.handle_control(
+        token,
+        ControlRequest {
+            op: op.to_owned(),
+            payload,
+            parent_call_id: Some(parent_call_id.to_owned()),
+        },
+        &kernel::CancelToken::new(),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_extension_control_rpc_enforces_grants_introspection_and_cycles() -> TestResult {
+    use proto::ControlServiceSummary;
+
+    let h = TestHarness::new();
+    let gw = h.kernel.gateway();
+    let mut mesh = mount_peer_control_mesh(gw).await?;
+
+    // 1. Public `control.list` exposes all 3 services with action metadata & schemas.
+    let list_resp = ctrl(gw, "tok-a", "control.list", json!({})).await;
+    assert!(list_resp.ok, "{:?}", list_resp.payload);
+    let services: Vec<ControlServiceSummary> =
+        serde_json::from_value(list_resp.payload["services"].clone())?;
+    assert_eq!(services.len(), 3);
+    let beta_svc = services
+        .iter()
+        .find(|s| s.namespace == "beta")
+        .ok_or("missing beta service")?;
+    assert_eq!(beta_svc.description.as_deref(), Some("Beta service"));
+    assert_eq!(beta_svc.actions.len(), 2);
+    assert_eq!(
+        beta_svc.actions[0].input_schema,
+        Some(json!({ "type": "object" }))
+    );
+
+    // 2. Unauthorized cross-extension call and wildcard-vs-kernel single-track isolation.
+    let denied = ctrl(gw, "tok-a", "gamma.leaf", json!({})).await;
+    assert!(!denied.ok && denied.payload["code"] == "unauthorized");
+    for reserved_op in ["bot.spawn", "secret.get", "config.patch", "token.list"] {
+        let resp = ctrl(gw, "tok-c", reserved_op, json!({})).await;
+        assert!(
+            !resp.ok && resp.payload["code"] == "unauthorized",
+            "wildcard control_call must never bypass syscalls for '{reserved_op}'"
+        );
+    }
+
+    // 3. Authorized call propagates unforgeable Actor, blocks forged parent_call_id and cycles.
+    let gw_a = Arc::clone(gw);
+    let call_echo =
+        tokio::spawn(async move { ctrl(&gw_a, "tok-a", "beta.echo", json!({ "n": 42 })).await });
+    let Some(ExtensionServerFrame::ControlInvoke {
+        call_id: b_call_id,
+        actor,
+        namespace,
+        action,
+        payload,
+    }) = mesh.rx_b.recv().await
+    else {
+        return Err("expected beta ControlInvoke".into());
+    };
+    assert_eq!(
+        actor,
+        proto::Actor::Extension {
+            id: ExtensionId::new("alpha")?,
+        }
+    );
+    assert_eq!((namespace.as_str(), action.as_str()), ("beta", "echo"));
+    assert_eq!(payload, json!({ "n": 42 }));
+
+    let spoofed = ctrl_chained(gw, "tok-c", "alpha.ping", json!({}), &b_call_id).await;
+    assert!(!spoofed.ok && spoofed.payload["code"] == "unauthorized");
+
+    let cycle_resp = ctrl_chained(gw, "tok-b", "alpha.ping", json!({}), &b_call_id).await;
+    assert!(!cycle_resp.ok && cycle_resp.payload["code"] == "control_cycle_detected");
+
+    gw.handle_extension_frame(
+        &mesh.sess_b,
+        ExtensionClientFrame::ControlResult {
+            call_id: b_call_id,
+            ok: true,
+            payload: json!({ "echoed": 42 }),
+        },
+    )
+    .await?;
+    let echo_resp = call_echo.await?;
+    assert!(echo_resp.ok && echo_resp.payload == json!({ "echoed": 42 }));
+
+    // 4. Disconnecting `gamma` removes it from `control.list`.
+    mesh.sess_c.disconnect();
+    let after_list = ctrl(gw, "tok-a", "control.list", json!({})).await;
+    let remaining: Vec<ControlServiceSummary> =
+        serde_json::from_value(after_list.payload["services"].clone())?;
+    assert_eq!(remaining.len(), 2);
+    assert!(remaining.iter().all(|s| s.namespace != "gamma"));
+
+    mesh.sess_b.disconnect();
+    mesh.sess_a.disconnect();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_extension_control_rpc_enforces_hot_reloaded_max_hops() -> TestResult {
+    let h = TestHarness::new();
+    let gw = h.kernel.gateway();
+    let mut mesh = mount_peer_control_mesh(gw).await?;
+
+    let patch_resp = ctrl(
+        gw,
+        "tok-op",
+        "config.patch",
+        json!({ "control_max_hops": 1 }),
+    )
+    .await;
+    assert!(patch_resp.ok && patch_resp.payload["config"]["control_max_hops"] == 1);
+
+    let gw_op = Arc::clone(gw);
+    let op_to_a =
+        tokio::spawn(async move { ctrl(&gw_op, "tok-op", "alpha.ping", json!({})).await });
+    let Some(ExtensionServerFrame::ControlInvoke { call_id: a_cid, .. }) = mesh.rx_a.recv().await
+    else {
+        return Err("expected alpha ControlInvoke".into());
+    };
+    let gw_a2b = Arc::clone(gw);
+    let a_cid_clone = a_cid.clone();
+    let a_to_b = tokio::spawn(async move {
+        ctrl_chained(&gw_a2b, "tok-a", "beta.forward", json!({}), &a_cid_clone).await
+    });
+    let Some(ExtensionServerFrame::ControlInvoke { call_id: b_cid, .. }) = mesh.rx_b.recv().await
+    else {
+        return Err("expected beta forward ControlInvoke".into());
+    };
+    let hop_exceeded = ctrl_chained(gw, "tok-b", "gamma.leaf", json!({}), &b_cid).await;
+    assert!(
+        !hop_exceeded.ok && hop_exceeded.payload["code"] == "control_hop_limit_exceeded",
+        "expected hop limit exceeded: {:?}",
+        hop_exceeded.payload
+    );
+
+    gw.handle_extension_frame(
+        &mesh.sess_b,
+        ExtensionClientFrame::ControlResult {
+            call_id: b_cid,
+            ok: true,
+            payload: json!({ "hop_checked": true }),
+        },
+    )
+    .await?;
+    assert!(a_to_b.await?.ok);
+    gw.handle_extension_frame(
+        &mesh.sess_a,
+        ExtensionClientFrame::ControlResult {
+            call_id: a_cid,
+            ok: true,
+            payload: json!({ "done": true }),
+        },
+    )
+    .await?;
+    assert!(op_to_a.await?.ok);
+
+    mesh.sess_c.disconnect();
+    mesh.sess_b.disconnect();
+    mesh.sess_a.disconnect();
     Ok(())
 }

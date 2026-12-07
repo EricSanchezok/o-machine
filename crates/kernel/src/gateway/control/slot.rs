@@ -5,7 +5,7 @@
 //! `slot.{list,put,delete}` Control Plane & Prompt Syscall handlers with transparent extension
 //! scoping (`ext:<id>:*`) symmetrical with `state.*` and `secret.*`.
 
-use proto::Value;
+use proto::{AgentExposure, Value};
 use serde_json::json;
 
 use super::authorize::{expose_scoped_key, resolve_scoped_key};
@@ -41,6 +41,7 @@ fn handle_list(gw: &Gateway, policy: &TokenPolicy) -> Value {
             .map(|s| StaticSlot {
                 slot_id: expose_scoped_key(policy, &s.slot_id).to_owned(),
                 content: s.content.clone(),
+                exposure: s.exposure,
             })
             .collect();
         json!({ "slots": filtered })
@@ -60,10 +61,15 @@ async fn handle_put(gw: &Gateway, policy: &TokenPolicy, payload: &Value) -> Resu
         .and_then(Value::as_str)
         .ok_or_else(|| KernelError::InvalidArgument("missing string field 'content'".to_owned()))?
         .to_owned();
+    let exposure = match payload.get("exposure") {
+        Some(Value::Null) | None => AgentExposure::Both,
+        Some(v) => serde_json::from_value::<AgentExposure>(v.clone())
+            .map_err(|e| KernelError::InvalidArgument(format!("invalid 'exposure': {e}")))?,
+    };
     let slots_count = gw
-        .put_static_slot(StaticSlot::new(scoped_id, content))
+        .put_static_slot(StaticSlot::new(scoped_id, content).with_exposure(exposure))
         .await?;
-    Ok(json!({ "slot_id": raw_id, "slots_count": slots_count }))
+    Ok(json!({ "slot_id": raw_id, "exposure": exposure, "slots_count": slots_count }))
 }
 
 async fn handle_delete(gw: &Gateway, policy: &TokenPolicy, payload: &Value) -> Result<Value> {

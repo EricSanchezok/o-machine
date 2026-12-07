@@ -4,15 +4,17 @@
 
 //! Three-plane JSON wire framing contracts (`DataClientFrame`, `DataServerFrame`, `Extension*`).
 
-use proto::capability::{CapabilityExposure, InterruptPolicy};
+use proto::capability::{AgentExposure, InterruptPolicy};
+use proto::control::{ControlActionSpec, ControlServiceSpec};
 use proto::event::{Part, Priority};
 use proto::hook::{
     BeforeCapabilityPayload, BeforeCapabilityVerdict, HookInput, HookMeta, HookOutput, HookPoint,
 };
 use proto::observe::{ObserveChannel, ObserveFilter, ObserveTopic};
+use proto::runtime::StaticSlot;
 use proto::wire::{
-    DataClientFrame, DataServerFrame, EXTENSION_PROTOCOL_VERSION, ExtensionClientFrame,
-    ExtensionRegistration, ExtensionServerFrame, StreamFrame,
+    ControlRequest, DataClientFrame, DataServerFrame, EXTENSION_PROTOCOL_VERSION,
+    ExtensionClientFrame, ExtensionRegistration, ExtensionServerFrame, StreamFrame,
 };
 use proto::{Actor, Map, Value};
 use serde_json::json;
@@ -129,7 +131,15 @@ fn extension_register_frame_round_trip() -> TestResult {
             "allow_heartbeat": true
         }],
         "observe": { "topics": ["events", "turns"] },
-        "control_namespaces": ["desktop"]
+        "control_services": [{
+            "namespace": "desktop",
+            "description": "Local display control",
+            "actions": [{
+                "name": "ping",
+                "description": "Check desktop bridge health",
+                "input_schema": { "type": "object" }
+            }]
+        }]
     });
 
     let decoded: ExtensionClientFrame = serde_json::from_value(raw_register)?;
@@ -140,7 +150,7 @@ fn extension_register_frame_round_trip() -> TestResult {
         skills,
         hooks,
         observe,
-        control_namespaces,
+        control_services,
     }) = decoded
     else {
         return Err("expected Register variant".into());
@@ -150,7 +160,7 @@ fn extension_register_frame_round_trip() -> TestResult {
     assert_eq!(protocol_version, EXTENSION_PROTOCOL_VERSION);
     assert_eq!(source.id.as_str(), "node:macbook");
     assert_eq!(capability_groups.len(), 1);
-    assert_eq!(capability_groups[0].exposure, CapabilityExposure::Bot);
+    assert_eq!(capability_groups[0].exposure, AgentExposure::Bot);
     assert_eq!(
         capability_groups[0].claim.as_deref(),
         Some("Capture screenshots and inspect local display")
@@ -174,7 +184,38 @@ fn extension_register_frame_round_trip() -> TestResult {
             ObserveTopic::Turns
         ]))
     );
-    assert_eq!(control_namespaces, vec!["desktop".to_owned()]);
+    assert_eq!(
+        control_services,
+        vec![
+            ControlServiceSpec::new("desktop")
+                .with_description("Local display control")
+                .with_actions(vec![
+                    ControlActionSpec::new("ping", "Check desktop bridge health")
+                        .with_input_schema(json!({ "type": "object" }))
+                ])
+        ]
+    );
+
+    // StaticSlot defaults to `AgentExposure::Both` when omitted and round-trips explicit exposure.
+    let legacy_slot: StaticSlot = serde_json::from_value(json!({
+        "slot_id": "global",
+        "content": "UTC+8"
+    }))?;
+    assert_eq!(legacy_slot.exposure, AgentExposure::Both);
+    let fg_slot = StaticSlot::new("persona", "FG only").with_exposure(AgentExposure::Foreground);
+    let fg_rt: StaticSlot = serde_json::from_value(serde_json::to_value(&fg_slot)?)?;
+    assert_eq!(fg_rt, fg_slot);
+
+    // ControlRequest optional parent_call_id omits when None and round-trips when present.
+    let plain_req: ControlRequest = serde_json::from_value(json!({ "op": "status" }))?;
+    assert_eq!(plain_req.parent_call_id, None);
+    let chained = ControlRequest {
+        op: "scheduler.upsert".to_owned(),
+        payload: json!({ "id": "job-1" }),
+        parent_call_id: Some("ctrl_1_9".to_owned()),
+    };
+    let chained_rt: ControlRequest = serde_json::from_value(serde_json::to_value(&chained)?)?;
+    assert_eq!(chained_rt, chained);
     Ok(())
 }
 

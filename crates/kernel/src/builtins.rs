@@ -13,7 +13,7 @@ use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
 use proto::capability::{
-    CapabilityExposure, CapabilitySpec, InterruptPolicy, KERNEL_GROUP_NAME, is_valid_group_name,
+    AgentExposure, CapabilitySpec, InterruptPolicy, KERNEL_GROUP_NAME, is_valid_group_name,
 };
 use proto::event::{AssistantTurn, EventKind, Part, Priority, Source};
 use proto::identity::FieldPatch;
@@ -33,7 +33,7 @@ use crate::store::{
     pin_event_blobs,
 };
 
-/// Assembles all 9 `"kernel"` built-in `(CapabilityExposure, Arc<dyn Capability>)` pairs.
+/// Assembles all 9 `"kernel"` built-in `(AgentExposure, Arc<dyn Capability>)` pairs.
 ///
 /// Built-ins hold [`Weak`] references back to [`BotPool`], [`SkillRegistry`], and [`Gateway`] so
 /// `CapabilityRegistry` never forms strong `Arc` reference cycles with the kernel subsystems that
@@ -45,51 +45,51 @@ pub(crate) fn build_kernel_builtins(
     events: &Arc<dyn EventStore>,
     gateway: &Arc<Gateway>,
     max_inline_bytes: Arc<AtomicUsize>,
-) -> Vec<(CapabilityExposure, Arc<dyn Capability>)> {
+) -> Vec<(AgentExposure, Arc<dyn Capability>)> {
     vec![
         (
-            CapabilityExposure::Foreground,
+            AgentExposure::Foreground,
             Arc::new(SpawnCapability::new(Arc::downgrade(bots))),
         ),
         (
-            CapabilityExposure::Foreground,
+            AgentExposure::Foreground,
             Arc::new(PatchBotCapability::new(Arc::downgrade(bots))),
         ),
         (
-            CapabilityExposure::Foreground,
+            AgentExposure::Foreground,
             Arc::new(StopCapability::new(Arc::downgrade(bots))),
         ),
         (
-            CapabilityExposure::Foreground,
+            AgentExposure::Foreground,
             Arc::new(CloseCapability::new(Arc::downgrade(bots))),
         ),
         (
-            CapabilityExposure::Foreground,
+            AgentExposure::Foreground,
             Arc::new(SendCapability::new(
                 Arc::clone(events),
                 Arc::downgrade(gateway),
             )),
         ),
         (
-            CapabilityExposure::Bot,
+            AgentExposure::Bot,
             Arc::new(ReadSkillCapability::new(
                 Arc::downgrade(skills),
                 Arc::clone(&max_inline_bytes),
             )),
         ),
         (
-            CapabilityExposure::Both,
+            AgentExposure::Both,
             Arc::new(TalkCapability::new(
                 Arc::downgrade(bots),
                 Arc::clone(foreground_inbox),
             )),
         ),
         (
-            CapabilityExposure::Both,
+            AgentExposure::Both,
             Arc::new(QueryBotsCapability::new(Arc::downgrade(bots))),
         ),
         (
-            CapabilityExposure::Both,
+            AgentExposure::Both,
             Arc::new(ReadBlobCapability::new(max_inline_bytes)),
         ),
     ]
@@ -559,6 +559,7 @@ impl Capability for TalkCapability {
                 parts: prepend_attribution(&header, parts),
                 priority,
                 channel_event_id: None,
+                idempotency_key: None,
                 hop: 0,
             })?;
             return Ok(vec![Part::text(
@@ -569,8 +570,8 @@ impl Capability for TalkCapability {
 
         let bot_id = BotPool::parse_bot_id(to)?;
         let sender = BotSender::Agent(ctx.caller);
-        upgrade_bots(&self.bots)?
-            .talk(&sender, &bot_id, parts, priority)
+        let _ = upgrade_bots(&self.bots)?
+            .talk(&sender, &bot_id, parts, priority, None)
             .await?;
         Ok(vec![Part::text(
             json!({ "to": bot_id, "status": "delivered", "priority": priority }).to_string(),

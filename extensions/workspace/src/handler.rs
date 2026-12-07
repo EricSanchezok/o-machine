@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use proto::capability::{CapabilityExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy};
+use proto::capability::{AgentExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy};
 use proto::event::Part;
 use proto::observe::{ObserveChannel, ObserveEvent};
 use proto::store::BotStatus;
@@ -600,7 +600,7 @@ fn build_capability_group(
 
     CapabilityGroup {
         name: mount.group.clone(),
-        exposure: CapabilityExposure::Bot,
+        exposure: AgentExposure::Bot,
         claim: Some(mount.claim.clone()),
         instructions: Some(instructions),
         entries,

@@ -101,8 +101,8 @@ impl BotPatch {
 pub struct BotRecord {
     /// Unique persistent `Bot` identifier.
     pub id: BotId,
-    /// Immutable owning extension [`SourceId`] when spawned by an extension token (`None` for
-    /// Foreground / operator-owned Bots). Enforces per-extension `SyscallScope::BotControl` isolation.
+    /// Immutable originating extension [`SourceId`] when spawned by an extension token (`None` for
+    /// Foreground / operator-owned Bots). Used for attribution, filtering, and `event.list` privacy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<SourceId>,
     /// Short human- and model-readable handle (e.g. `"mc-companion"`, `"sqlite-dev"`).

@@ -79,6 +79,14 @@ impl NewEvent {
             idempotency_key,
         }
     }
+
+    /// Attaches an optional client idempotency key deduplicated under `(stream, idempotency_key)`.
+    #[inline]
+    #[must_use]
+    pub fn with_idempotency_key(mut self, idempotency_key: Option<String>) -> Self {
+        self.idempotency_key = idempotency_key;
+        self
+    }
 }
 
 /// Atomic deduplication result of [`EventStore::append`].
@@ -143,6 +151,13 @@ impl Timeline<'_> {
 pub trait EventStore: Send + Sync {
     /// Appends an event atomically, deduplicating external inputs when `idempotency_key` is set.
     async fn append(&self, event: NewEvent) -> Result<AppendOutcome>;
+
+    /// Returns `true` when an event with `(timeline, idempotency_key)` is already committed.
+    async fn contains_idempotency_key(
+        &self,
+        timeline: Timeline<'_>,
+        idempotency_key: &str,
+    ) -> Result<bool>;
 
     /// Lists up to `limit` events on `timeline` in ascending `id` order strictly after `since_id`.
     async fn list_since(

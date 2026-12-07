@@ -32,6 +32,8 @@ pub struct Envelope {
     pub priority: Priority,
     /// Optional `Timeline::Channel` event ID used to advance Foreground's crash-recovery ingestion cursor.
     pub channel_event_id: Option<u64>,
+    /// Optional client idempotency key deduplicated per `(bot_id, idempotency_key)` on `Timeline::Bot`.
+    pub idempotency_key: Option<String>,
     /// Peer-to-peer Bot `talk` relay hop count (`0` from Foreground/human/kernel).
     pub hop: u8,
 }

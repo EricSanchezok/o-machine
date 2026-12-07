@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use gateway::{GatewayError, InferenceGenerateRequest};
 use kernel::gateway::TokenPolicy;
-use proto::capability::{CapabilityExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy};
+use proto::capability::{AgentExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy};
 use proto::event::{BlobData, EventKind, Part, Priority, Source};
 use proto::hook::{HookMeta, HookPoint};
 use proto::observe::ObserveFilter;
@@ -34,7 +34,7 @@ use crate::harness::{
 fn mac_capability_groups(tool_name: &str) -> Vec<CapabilityGroup> {
     vec![CapabilityGroup {
         name: "mac_tools".to_owned(),
-        exposure: CapabilityExposure::Both,
+        exposure: AgentExposure::Both,
         claim: Some("Run local commands on MacBook".to_owned()),
         instructions: None,
         entries: vec![CapabilitySpec {

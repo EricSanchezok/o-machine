@@ -2,10 +2,10 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! `CapabilityGroup`, `CapabilityExposure`, `<group>__<tool>` bijection, and `CapabilityCall` contracts.
+//! `CapabilityGroup`, `AgentExposure`, `<group>__<tool>` bijection, and `CapabilityCall` contracts.
 
 use proto::capability::{
-    CapabilityCall, CapabilityExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy,
+    AgentExposure, CapabilityCall, CapabilityGroup, CapabilitySpec, InterruptPolicy,
     KERNEL_GROUP_NAME, decode_capability_name, encode_capability_name, is_valid_capability_name,
     is_valid_encoded_capability_name, is_valid_group_name, sanitize_group_segment,
 };
@@ -27,12 +27,12 @@ fn capability_group_and_exposure_round_trip_with_clean_defaults() -> TestResult 
         );
     }
 
-    assert!(CapabilityExposure::Foreground.allows_foreground());
-    assert!(!CapabilityExposure::Foreground.allows_bot());
-    assert!(!CapabilityExposure::Bot.allows_foreground());
-    assert!(CapabilityExposure::Bot.allows_bot());
-    assert!(CapabilityExposure::Both.allows_foreground());
-    assert!(CapabilityExposure::Both.allows_bot());
+    assert!(AgentExposure::Foreground.allows_foreground());
+    assert!(!AgentExposure::Foreground.allows_bot());
+    assert!(!AgentExposure::Bot.allows_foreground());
+    assert!(AgentExposure::Bot.allows_bot());
+    assert!(AgentExposure::Both.allows_foreground());
+    assert!(AgentExposure::Both.allows_bot());
 
     let group: CapabilityGroup = serde_json::from_value(json!({
         "name": "minecraft",
@@ -44,7 +44,7 @@ fn capability_group_and_exposure_round_trip_with_clean_defaults() -> TestResult 
             "params_schema": { "type": "object" }
         }]
     }))?;
-    assert_eq!(group.exposure, CapabilityExposure::Bot);
+    assert_eq!(group.exposure, AgentExposure::Bot);
     assert_eq!(group.entries.len(), 1);
     let spec: &CapabilitySpec = &group.entries[0];
     assert_eq!(spec.locks, Vec::<String>::new());

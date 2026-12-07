@@ -27,7 +27,7 @@ use om_ext_mcp::{
     McpManagerConfig, McpPinPolicy, McpSecretUpdate, McpServerSpec, McpServerState,
     McpTransportSpec,
 };
-use proto::capability::{CapabilityCall, CapabilityExposure};
+use proto::capability::{AgentExposure, CapabilityCall};
 use proto::event::{AssistantTurn, EventKind, Part, Source};
 use proto::wire::{EXTENSION_PROTOCOL_VERSION, ExtensionRegistration};
 use proto::{ExtensionId, ExtensionPermissions, SourceId, SyscallScope, UpcallKind};
@@ -189,7 +189,7 @@ fn connect_mcp_extension(
         skills: Vec::new(),
         hooks: Vec::new(),
         observe: None,
-        control_namespaces: vec![MCP_CONTROL_NAMESPACE.to_owned()],
+        control_services: vec![proto::ControlServiceSpec::new(MCP_CONTROL_NAMESPACE)],
     };
     let client = ExtensionClient::connect(om.clone(), reg);
     let host_port = Arc::new(GatewayMcpHostPort::new(source, om, client.sender()));
@@ -248,7 +248,8 @@ async fn start_stdio_gateway(
             ]),
             syscalls: BTreeSet::from([SyscallScope::Storage, SyscallScope::Secrets]),
             hook_points: BTreeSet::new(),
-            control_namespaces: BTreeSet::from([MCP_CONTROL_NAMESPACE.to_owned()]),
+            control_provide: BTreeSet::from([MCP_CONTROL_NAMESPACE.to_owned()]),
+            control_call: BTreeSet::new(),
             inference_models: BTreeSet::new(),
         }),
     )?;
@@ -331,7 +332,7 @@ async fn run_stdio_e2e_test() -> Result<(), Box<dyn Error>> {
             cwd: None,
             env: BTreeMap::from([("EXPANDED_TOKEN".to_owned(), "${REF_VAL}".to_owned())]),
         },
-        exposure: CapabilityExposure::Bot,
+        exposure: AgentExposure::Bot,
         claim: None,
         instructions: None,
         allow_tools: Vec::new(),

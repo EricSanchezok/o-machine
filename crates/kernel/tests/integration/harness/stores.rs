@@ -456,6 +456,25 @@ impl EventStore for TestEventStore {
         Ok(AppendOutcome::Created(created))
     }
 
+    async fn contains_idempotency_key(
+        &self,
+        timeline: Timeline<'_>,
+        idempotency_key: &str,
+    ) -> kernel::Result<bool> {
+        let scope = match timeline {
+            Timeline::Foreground => "foreground".to_owned(),
+            Timeline::Bot(id) => format!("bot:{id}"),
+            Timeline::Channel(id) => format!("channel:{id}"),
+        };
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(state
+            .idempotency
+            .contains_key(&(scope, idempotency_key.to_owned())))
+    }
+
     async fn list_since(
         &self,
         timeline: Timeline<'_>,

@@ -14,7 +14,7 @@ use kernel::capability::{Capability, CapabilityGroupMeta, InvokeContext, RunBudg
 use kernel::store::{BotStatus, EventStore, Timeline};
 use kernel::{KernelError, OracleErrorKind};
 use proto::Value;
-use proto::capability::{CapabilityCall, CapabilityExposure, CapabilitySpec, InterruptPolicy};
+use proto::capability::{AgentExposure, CapabilityCall, CapabilitySpec, InterruptPolicy};
 use proto::event::{EventKind, Part, Priority};
 use proto::wire::DataClientFrame;
 use serde_json::json;
@@ -75,7 +75,7 @@ async fn high_priority_bursts_queue_until_step_boundary_without_interrupting_too
     h.kernel.capabilities().register_group(
         CapabilityGroupMeta {
             name: "diag".to_owned(),
-            exposure: CapabilityExposure::Foreground,
+            exposure: AgentExposure::Foreground,
             claim: None,
             instructions: None,
         },
@@ -135,7 +135,7 @@ async fn urgent_barge_in_preempts_mid_tool_and_mid_stream_with_clean_pairing() -
     h.kernel.capabilities().register_group(
         CapabilityGroupMeta {
             name: "slow".to_owned(),
-            exposure: CapabilityExposure::Foreground,
+            exposure: AgentExposure::Foreground,
             claim: None,
             instructions: None,
         },
@@ -222,7 +222,7 @@ async fn client_cancel_aborts_turn_and_stuck_detector_plus_overflow_heal_work() 
     h.kernel.capabilities().register_group(
         CapabilityGroupMeta {
             name: "fs".to_owned(),
-            exposure: CapabilityExposure::Foreground,
+            exposure: AgentExposure::Foreground,
             claim: None,
             instructions: None,
         },
@@ -346,7 +346,7 @@ async fn max_duration_enforces_during_heartbeating_tool_and_aborted_step_records
     h.kernel.capabilities().register_group(
         CapabilityGroupMeta {
             name: "hb".to_owned(),
-            exposure: CapabilityExposure::Bot,
+            exposure: AgentExposure::Bot,
             claim: Some("Long heartbeating jobs".to_owned()),
             instructions: None,
         },
@@ -484,6 +484,7 @@ async fn late_arrivals_preserve_messages_and_enforce_token_budget() -> TestResul
             &bot.id,
             vec![Part::text("Follow-up task")],
             Priority::Normal,
+            None,
         )
         .await?;
     release.notify_one();
@@ -535,6 +536,7 @@ async fn late_arrivals_over_token_budget_preserve_mail_before_guardrail_halt() -
             &bot2.id,
             vec![Part::text("Late follow-up preserved")],
             Priority::Normal,
+            None,
         )
         .await?;
     release2.notify_one();

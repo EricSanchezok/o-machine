@@ -23,7 +23,7 @@ use o_machine_server::{
     DaemonConfig, DaemonStartOptions, SECRETS_ENV_FILE_NAME, ServerDaemon, StartupPairingPolicy,
     StorageSection,
 };
-use proto::capability::{CapabilityExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy};
+use proto::capability::{AgentExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy};
 use proto::event::{AssistantTurn, BlobData, Part, Source};
 use proto::extension::{ExtensionInstallRequest, ExtensionInstallSource};
 use proto::wire::{EXTENSION_PROTOCOL_VERSION, ExtensionRegistration};
@@ -123,7 +123,7 @@ command = "bin/run-probe"
 
 [permissions]
 upcalls = ["capability", "control"]
-control_namespaces = [{ns_list}]
+control_provide = [{ns_list}]
 syscalls = ["storage", "prompt", "secrets"]
 "#
     );
@@ -255,7 +255,7 @@ async fn extension_host_enforces_sandbox_ephemeral_tokens_and_deterministic_wipe
         source: Source::new(SourceId::new("ext:probe")?, "extension"),
         capability_groups: vec![CapabilityGroup {
             name: "tools".to_owned(),
-            exposure: CapabilityExposure::Both,
+            exposure: AgentExposure::Both,
             claim: None,
             instructions: None,
             entries: vec![CapabilitySpec {
@@ -269,7 +269,7 @@ async fn extension_host_enforces_sandbox_ephemeral_tokens_and_deterministic_wipe
         skills: Vec::new(),
         hooks: Vec::new(),
         observe: None,
-        control_namespaces: vec!["probe".to_owned()],
+        control_services: vec![proto::ControlServiceSpec::new("probe")],
     };
     let probe_connector = AutoExtConnector::spawn(ext_data_dir.clone(), probe_reg);
 
@@ -547,7 +547,7 @@ fn build_worker_bundle(
     let _ = fs::remove_dir_all(bundle_dir);
     fs::create_dir_all(bundle_dir.join("bin"))?;
     let upcalls_block = if with_control_upcall {
-        format!("upcalls = [\"control\"]\ncontrol_namespaces = [\"{id}\"]\n")
+        format!("upcalls = [\"control\"]\ncontrol_provide = [\"{id}\"]\n")
     } else {
         String::new()
     };

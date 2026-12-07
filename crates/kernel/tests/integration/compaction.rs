@@ -18,7 +18,7 @@ use kernel::telemetry::Telemetry;
 use kernel::{KernelError, OracleErrorKind};
 use proto::Bytes;
 use proto::Value;
-use proto::capability::{CapabilityExposure, CapabilitySpec, InterruptPolicy};
+use proto::capability::{AgentExposure, CapabilitySpec, InterruptPolicy};
 use proto::event::{BlobData, EventKind, Part, Priority};
 use serde_json::json;
 
@@ -130,7 +130,7 @@ fn register_bot_compaction_tools(h: &TestHarness) -> TestResult {
     h.kernel.capabilities().register_group(
         CapabilityGroupMeta {
             name: "work".to_owned(),
-            exposure: CapabilityExposure::Bot,
+            exposure: AgentExposure::Bot,
             claim: Some("Indexing & UI snapshots".to_owned()),
             instructions: None,
         },
@@ -257,6 +257,7 @@ async fn bot_step_compaction_reinserts_latest_user_anchor_and_handles_expired_bl
             &spawned.id,
             vec![Part::text("Now vacuum database")],
             Priority::Normal,
+            None,
         )
         .await?;
     h.wait_until_bots_idle().await;

@@ -22,13 +22,24 @@ impl SlotsApi<'_> {
         decode_field("slot.list", payload, "slots")
     }
 
-    /// Creates or updates a static prompt slot (`"slot.put"`), returning total active slot count.
+    /// Creates or updates a static prompt slot (`"slot.put"`, defaulting exposure to `Both`),
+    /// returning total active slot count.
     pub async fn put(&self, slot_id: &str, content: &str) -> Result<usize> {
+        self.put_slot(&StaticSlot::new(slot_id, content)).await
+    }
+
+    /// Creates or updates a [`StaticSlot`] including its [`proto::AgentExposure`] (`"slot.put"`),
+    /// returning total active slot count.
+    pub async fn put_slot(&self, slot: &StaticSlot) -> Result<usize> {
         let payload = self
             .0
             .control_ok(
                 "slot.put",
-                json!({ "slot_id": slot_id, "content": content }),
+                json!({
+                    "slot_id": slot.slot_id,
+                    "content": slot.content,
+                    "exposure": slot.exposure,
+                }),
             )
             .await?;
         decode_field("slot.put", payload, "slots_count")

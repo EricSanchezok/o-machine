@@ -15,5 +15,5 @@ pass_env = []
 
 [permissions]
 upcalls = ["capability", "skill", "control"]
-control_namespaces = ["mcp"]
+control_provide = ["mcp"]
 syscalls = ["storage", "secrets"]

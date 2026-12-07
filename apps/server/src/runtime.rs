@@ -176,9 +176,12 @@ impl ServerDaemon {
             host.attach_observe(Arc::downgrade(kernel.observe()));
             let oracle_ctrl: Arc<dyn ControlNamespace> =
                 Arc::clone(host) as Arc<dyn ControlNamespace>;
-            kernel
-                .gateway()
-                .register_host_control_namespace(ORACLE_CONTROL_NAMESPACE, oracle_ctrl)?;
+            kernel.gateway().register_host_control_service(
+                proto::ControlServiceSpec::new(ORACLE_CONTROL_NAMESPACE).with_description(
+                    "Host LLM provider, failover route, catalog, and probe control",
+                ),
+                oracle_ctrl,
+            )?;
         }
 
         let extensions =
@@ -533,9 +536,11 @@ fn mount_extension_host(
         },
     )?);
     let ext_ctrl: Arc<dyn ControlNamespace> = Arc::clone(&extensions) as Arc<dyn ControlNamespace>;
-    kernel
-        .gateway()
-        .register_host_control_namespace(EXT_CONTROL_NAMESPACE, ext_ctrl)?;
+    kernel.gateway().register_host_control_service(
+        proto::ControlServiceSpec::new(EXT_CONTROL_NAMESPACE)
+            .with_description("Host extension lifecycle, install, reload, and supervision control"),
+        ext_ctrl,
+    )?;
     Ok(extensions)
 }
 

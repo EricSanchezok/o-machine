@@ -162,12 +162,23 @@ impl<T> Drop for PendingCallGuard<T> {
     }
 }
 
-/// Shared bank of the three symmetric pending call tables for `ExtensionPlane`.
+/// Active in-flight remote Control Plane call chain metadata indexed by `call_id`.
+#[derive(Debug, Clone)]
+pub(crate) struct ActiveControlFrame {
+    pub(crate) target_source: SourceId,
+    pub(crate) epoch: u64,
+    pub(crate) hop: u8,
+    pub(crate) chain: Vec<SourceId>,
+}
+
+/// Shared bank of the three symmetric pending call tables plus active Control call-chain tracking
+/// for `ExtensionPlane`.
 #[derive(Default)]
 pub(super) struct PendingExtensionCalls {
     pub(super) capabilities: Arc<PendingCallTable<Vec<Part>>>,
     pub(super) hooks: Arc<PendingCallTable<HookOutput>>,
     pub(super) controls: Arc<PendingCallTable<Value>>,
+    pub(super) control_frames: Arc<RwLock<HashMap<String, ActiveControlFrame>>>,
 }
 
 impl PendingExtensionCalls {
@@ -175,5 +186,46 @@ impl PendingExtensionCalls {
         self.capabilities.fail_epoch(source_id, epoch);
         self.hooks.fail_epoch(source_id, epoch);
         self.controls.fail_epoch(source_id, epoch);
+        self.control_frames
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|_, f| !(&f.target_source == source_id && f.epoch == epoch));
+    }
+
+    pub(crate) fn lookup_control_frame(&self, call_id: &str) -> Option<ActiveControlFrame> {
+        self.control_frames
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(call_id)
+            .cloned()
+    }
+}
+
+/// RAII drop guard removing an [`ActiveControlFrame`] when a remote Control call finishes or aborts.
+pub(super) struct ActiveControlFrameGuard {
+    frames: Arc<RwLock<HashMap<String, ActiveControlFrame>>>,
+    call_id: String,
+}
+
+impl ActiveControlFrameGuard {
+    pub(super) fn insert(
+        frames: Arc<RwLock<HashMap<String, ActiveControlFrame>>>,
+        call_id: String,
+        frame: ActiveControlFrame,
+    ) -> Self {
+        frames
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(call_id.clone(), frame);
+        Self { frames, call_id }
+    }
+}
+
+impl Drop for ActiveControlFrameGuard {
+    fn drop(&mut self) {
+        self.frames
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.call_id);
     }
 }

@@ -31,7 +31,7 @@ use crate::harness::{
 fn ext_infer_policy(id: &str, models: &[&str]) -> kernel::Result<TokenPolicy> {
     let mut perms = ExtensionPermissions::minimal(ExtensionId::new(id)?);
     perms.upcalls.insert(UpcallKind::Control);
-    perms.control_namespaces.insert(id.to_owned());
+    perms.control_provide.insert(id.to_owned());
     perms.syscalls.insert(SyscallScope::Inference);
     for m in models {
         perms.inference_models.insert((*m).to_owned());
@@ -50,6 +50,7 @@ async fn call_infer(
         ControlRequest {
             op: "inference.generate".to_owned(),
             payload,
+            parent_call_id: None,
         },
         cancel,
     )

@@ -105,6 +105,31 @@ impl EventStore for SqliteEventStore {
             .await
     }
 
+    async fn contains_idempotency_key(
+        &self,
+        timeline: Timeline<'_>,
+        idempotency_key: &str,
+    ) -> Result<bool> {
+        let (stream_kind, stream_key) = encode_timeline(timeline);
+        let stream_key = stream_key.to_owned();
+        let key = idempotency_key.to_owned();
+        self.db
+            .read(move |conn| {
+                let exists: i64 = conn
+                    .query_row(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM events
+                            WHERE stream_kind = ?1 AND stream_key = ?2 AND idempotency_key = ?3
+                         )",
+                        params![stream_kind, stream_key, key],
+                        |row| row.get(0),
+                    )
+                    .map_err(|err| map_sqlite_err("check event idempotency key", &err))?;
+                Ok(exists != 0)
+            })
+            .await
+    }
+
     async fn list_since(
         &self,
         timeline: Timeline<'_>,

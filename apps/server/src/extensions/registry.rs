@@ -5,7 +5,7 @@
 //! Transactional on-disk extension registry under `<data-dir>/extensions/<id>/` (`extension.toml`,
 //! `state.json`, `bundle/`, `data/`): two-phase staging (`StagedBundle`), rollback-preserving
 //! bundle swaps (`RollbackBackup`), manifest SHA-256 verification (`C1`), install-time
-//! `control_namespaces` conflict detection, and startup crash recovery.
+//! `control_provide` conflict detection, and startup crash recovery.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -388,7 +388,7 @@ impl ExtensionDiskRegistry {
         installing_id: &ExtensionId,
         manifest: &ExtensionManifest,
     ) -> Result<()> {
-        if manifest.permissions.control_namespaces.is_empty() {
+        if manifest.permissions.control_provide.is_empty() {
             return Ok(());
         }
         let installed = self.load_all()?;
@@ -396,13 +396,8 @@ impl ExtensionDiskRegistry {
             if &existing.id == installing_id {
                 continue;
             }
-            for ns in &manifest.permissions.control_namespaces {
-                if existing
-                    .manifest
-                    .permissions
-                    .control_namespaces
-                    .contains(ns)
-                {
+            for ns in &manifest.permissions.control_provide {
+                if existing.manifest.permissions.control_provide.contains(ns) {
                     return Err(ServerError::InvalidArgument(format!(
                         "control namespace '{ns}' conflicts with already-installed extension '{}'",
                         existing.id
