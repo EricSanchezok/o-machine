@@ -2167,6 +2167,6 @@ async fn extension_config_self_auth_and_config_changed_frame_delivery() -> TestR
         out_rx.recv().await,
         Some(proto::wire::ExtensionServerFrame::ConfigChanged { revision: 9 })
     );
-    assert!(!gw.list_model_ids().is_empty());
+    assert_ne!(gw.list_model_ids(), [] as [String; 0]);
     Ok(())
 }
