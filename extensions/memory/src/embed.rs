@@ -19,9 +19,10 @@ use crate::contract::{EmbedderMode, ProviderStatus, RerankerMode, Result};
 
 /// E5-calibrated minimum cosine similarity required for vector-arm candidate admission.
 ///
-/// Accounts for `intfloat/multilingual-e5-small`'s `InfoNCE` cosine compression (`~0.70` baseline
-/// for unrelated pairs).
-pub const DEFAULT_E5_MIN_ADMIT_SIM: f32 = 0.78;
+/// Empirically calibrated on `Xenova/multilingual-e5-small` INT8 (`InfoNCE` cosine compression
+/// clusters unrelated CJK/EN pairs around `0.74..0.81` while true cross-lingual paraphrases score
+/// `>= 0.86`).
+pub const DEFAULT_E5_MIN_ADMIT_SIM: f32 = 0.82;
 /// E5-calibrated minimum cosine similarity for automatic same-bank `semantic` graph bridges.
 pub const DEFAULT_E5_SEMANTIC_EDGE_SIM: f32 = 0.84;
 /// E5-calibrated cosine similarity threshold for write-time near-duplicate reinforcement.

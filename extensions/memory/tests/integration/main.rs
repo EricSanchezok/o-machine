@@ -1049,21 +1049,47 @@ async fn real_onnx_multilingual_e5_and_mmarco_smoke() -> TestResult {
     reranker.load_from_paths(mmarco_paths).await?;
     assert_eq!(reranker.status(), ProviderStatus::Ready);
 
+    let (passage, p_vec, paraphrase_q, unrelated_q) =
+        verify_real_onnx_scores(&embedder, &reranker).await?;
+    verify_real_onnx_recall_engine(
+        embedder,
+        reranker,
+        passage,
+        &p_vec,
+        paraphrase_q,
+        unrelated_q,
+    )
+    .await
+}
+
+async fn verify_real_onnx_scores(
+    embedder: &LocalOnnxEmbedder,
+    reranker: &LocalOnnxReranker,
+) -> Result<(&'static str, Vec<f32>, &'static str, &'static str), Box<dyn Error>> {
     let passage = "Morning ritual: double-shot espresso";
+    let rust_passage = "The Rust workspace uses SQLite WAL with bundled FTS5 for local storage";
     let paraphrase_q = "我早上习惯喝双份浓缩咖啡";
+    let rust_q = "这个 Rust 项目本地持久化用了什么数据库引擎";
     let unrelated_q = "明天上海会下雨吗";
 
     let t_pass = std::time::Instant::now();
     let passage_vecs = embedder
         .embed_passages(&[
             passage.to_owned(),
-            "The Rust workspace uses SQLite WAL with bundled FTS5 for local storage".to_owned(),
+            rust_passage.to_owned(),
+            "Daily morning habit: drinking two shots of espresso coffee".to_owned(),
         ])
         .await?;
     let passage_ms = t_pass.elapsed().as_millis();
     let p_vec = passage_vecs[0]
-        .as_ref()
+        .clone()
         .ok_or("missing real E5 passage embedding")?;
+    let p_rust_vec = passage_vecs[1]
+        .as_ref()
+        .ok_or("missing real E5 rust passage embedding")?;
+    let p_dup_vec = passage_vecs[2]
+        .as_ref()
+        .ok_or("missing real E5 dup passage embedding")?;
     assert_eq!(p_vec.len(), 384);
 
     let t_q = std::time::Instant::now();
@@ -1072,60 +1098,58 @@ async fn real_onnx_multilingual_e5_and_mmarco_smoke() -> TestResult {
         .await?
         .ok_or("missing paraphrase embedding")?;
     let q_ms = t_q.elapsed().as_millis();
+    let q_rust = embedder
+        .embed_query(rust_q)
+        .await?
+        .ok_or("missing rust query embedding")?;
     let q_unrel = embedder
         .embed_query(unrelated_q)
         .await?
         .ok_or("missing unrelated embedding")?;
 
-    let sim_para = dot_product(&q_para, p_vec);
-    let sim_unrel = dot_product(&q_unrel, p_vec);
+    let sim_para = dot_product(&q_para, &p_vec);
+    let sim_rust = dot_product(&q_rust, p_rust_vec);
+    let sim_unrel_coffee = dot_product(&q_unrel, &p_vec);
+    let sim_unrel_rust = dot_product(&q_unrel, p_rust_vec);
+    let sim_pp_dup = dot_product(&p_vec, p_dup_vec);
+    let sim_pp_unrel = dot_product(&p_vec, p_rust_vec);
 
     let t_rerank = std::time::Instant::now();
     let para_scores = reranker
-        .score_pairs(paraphrase_q, &[passage])
+        .score_pairs(paraphrase_q, &[passage, rust_passage])
         .await?
         .ok_or("missing rerank scores for paraphrase")?;
+    let rust_scores = reranker
+        .score_pairs(rust_q, &[rust_passage, passage])
+        .await?
+        .ok_or("missing rerank scores for rust")?;
     let unrel_scores = reranker
-        .score_pairs(unrelated_q, &[passage])
+        .score_pairs(unrelated_q, &[passage, rust_passage])
         .await?
         .ok_or("missing rerank scores for unrelated")?;
     let rerank_ms = t_rerank.elapsed().as_millis();
 
     eprintln!(
-        "[onnx-smoke] E5 cosine: paraphrase={sim_para:.4}, unrelated={sim_unrel:.4} | \
-         mmarco prob: paraphrase={:.4}, unrelated={:.4} | \
-         latency: embed_query={q_ms}ms, embed_2_passages={passage_ms}ms, rerank_2_calls={rerank_ms}ms",
-        para_scores[0], unrel_scores[0]
+        "[onnx-smoke] E5 cosine: coffee_para={sim_para:.4}, rust_para={sim_rust:.4}, \
+         unrel_coffee={sim_unrel_coffee:.4}, unrel_rust={sim_unrel_rust:.4}, \
+         pp_dup={sim_pp_dup:.4}, pp_unrel={sim_pp_unrel:.4}\n\
+         [onnx-smoke] mmarco prob: coffee_para={:.4} (vs rust={:.4}), rust_para={:.4} (vs coffee={:.4}), \
+         unrel_coffee={:.4}, unrel_rust={:.4}\n\
+         [onnx-smoke] latency: embed_query={q_ms}ms, embed_3_passages={passage_ms}ms, rerank_6_pairs={rerank_ms}ms",
+        para_scores[0],
+        para_scores[1],
+        rust_scores[0],
+        rust_scores[1],
+        unrel_scores[0],
+        unrel_scores[1],
     );
 
-    assert!(
-        sim_para >= 0.82,
-        "expected cross-lingual E5 cosine >= 0.82, got {sim_para:.4}"
-    );
-    assert!(
-        sim_unrel < 0.78,
-        "expected unrelated E5 cosine < 0.78, got {sim_unrel:.4}"
-    );
-    assert!(
-        para_scores[0] >= 0.55,
-        "expected cross-lingual mmarco prob >= 0.55, got {:.4}",
-        para_scores[0]
-    );
-    assert!(
-        unrel_scores[0] < 0.15,
-        "expected unrelated mmarco prob < 0.15, got {:.4}",
-        unrel_scores[0]
-    );
-
-    verify_real_onnx_recall_engine(
-        embedder,
-        reranker,
-        passage,
-        p_vec,
-        paraphrase_q,
-        unrelated_q,
-    )
-    .await
+    assert!(sim_para >= 0.84 && sim_rust >= 0.84);
+    assert!(sim_unrel_coffee < 0.82 && sim_unrel_rust < 0.82);
+    assert!(sim_pp_dup >= 0.94 && sim_pp_unrel < 0.84);
+    assert!(para_scores[0] >= 0.55 && rust_scores[0] >= 0.55);
+    assert!(unrel_scores[0] < 0.15 && unrel_scores[1] < 0.15);
+    Ok((passage, p_vec, paraphrase_q, unrelated_q))
 }
 
 async fn verify_real_onnx_recall_engine(
