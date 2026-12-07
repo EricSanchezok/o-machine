@@ -51,6 +51,7 @@ indicatif = "0.18"
 infer = "0.22"
 landlock = "0.4"
 libc = "0.2"
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "tracing", "download-binaries", "tls-rustls"] }
 owo-colors = { version = "4", features = ["supports-colors"] }
 process-wrap = { version = "11", default-features = false }
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
@@ -72,6 +73,7 @@ tokio = { version = "1.54.1", default-features = false, features = ["rt", "sync"
 tokio-rusqlite = "0.10"
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 tokio-util = { version = "0.7.20", default-features = false }
+tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
 toml = "1.2"
 tower-http = { version = "0.6", features = ["cors", "limit"] }
 tracing = "0.1"

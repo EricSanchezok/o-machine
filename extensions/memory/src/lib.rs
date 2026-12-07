@@ -31,6 +31,8 @@ pub mod embed;
 #[cfg(feature = "host")]
 mod handler;
 #[cfg(feature = "host")]
+pub mod model;
+#[cfg(feature = "host")]
 pub mod recall;
 
 #[cfg(feature = "host")]
@@ -83,6 +85,14 @@ pub use embed::{
 };
 #[cfg(feature = "host")]
 pub use handler::{MemoryManager, MemoryManagerInit};
+#[cfg(feature = "host")]
+pub use model::{
+    CachedModelPaths, E5_SMALL_DIM, E5_SMALL_INT8_BUNDLE, E5_SMALL_MODEL_ID,
+    HF_CHINA_MIRROR_ENDPOINT, HF_GLOBAL_ENDPOINT, LocalOnnxEmbedder, LocalOnnxReranker,
+    MMARCO_MINILM_INT8_BUNDLE, MMARCO_MINILM_MODEL_ID, ModelArtifactSpec, ModelBundleSpec,
+    build_artifact_url, ensure_model_bundle, extract_reranker_logits, mean_pool_and_normalize,
+    normalize_hf_endpoint, resolve_hf_endpoint, select_hf_endpoint, sigmoid_score,
+};
 #[cfg(feature = "host")]
 pub use recall::{
     CoreferenceWindow, RecallEngine, RecallQuery, TemporalWindow, TurnEmbedCache, format_utc_date,
