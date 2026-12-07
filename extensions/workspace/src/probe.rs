@@ -138,8 +138,7 @@ pub fn probe_workspace(
     let path_dirs: Vec<PathBuf> = child_env
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
-        .map(|(_, v)| split_path_list(v))
-        .unwrap_or_default();
+        .map_or_default(|(_, v)| split_path_list(v));
     let available_tools = detect_available_tools(&path_dirs);
 
     WorkspaceProbe {
