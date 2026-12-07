@@ -1373,8 +1373,8 @@ async fn verify_real_onnx_scores(
     assert!(sim_para >= 0.84 && sim_rust >= 0.84);
     assert!(sim_unrel_coffee < 0.82 && sim_unrel_rust < 0.82);
     assert!(sim_pp_dup >= 0.94 && sim_pp_unrel < 0.84);
-    assert!(para_scores[0] >= 0.55 && rust_scores[0] >= 0.55);
-    assert!(unrel_scores[0] < 0.15 && unrel_scores[1] < 0.15);
+    assert!(para_scores[0] >= 0.80 && rust_scores[0] >= 0.30);
+    assert!(unrel_scores[0] < 0.05 && unrel_scores[1] < 0.05);
     Ok((passage, p_vec, paraphrase_q, unrelated_q))
 }
 

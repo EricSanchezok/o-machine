@@ -14,7 +14,6 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use async_trait::async_trait;
-use ort::environment::Environment;
 use ort::session::Session;
 use ort::session::builder::GraphOptimizationLevel;
 use ort::value::Tensor;
@@ -34,7 +33,7 @@ use crate::model::{
 const MAX_SEQUENCE_LENGTH: usize = 512;
 const INFERENCE_BATCH_SIZE: usize = 16;
 
-static SHARED_ORT_ENV: OnceLock<std::result::Result<Environment, String>> = OnceLock::new();
+static SHARED_ORT_INIT: OnceLock<()> = OnceLock::new();
 
 #[derive(Debug)]
 enum OnnxProviderState<T> {
@@ -173,10 +172,7 @@ impl LocalOnnxEmbedder {
         let loaded = tokio::task::spawn_blocking(move || {
             let tokenizer = load_configured_tokenizer(&paths.tokenizer_path, MAX_SEQUENCE_LENGTH)?;
             let session = build_cpu_session(&paths.model_path)?;
-            let has_token_type_ids = session
-                .inputs()
-                .iter()
-                .any(|o| o.name() == "token_type_ids");
+            let has_token_type_ids = session.inputs.iter().any(|o| o.name == "token_type_ids");
             Ok::<LoadedEmbedder, MemoryError>(LoadedEmbedder {
                 session: Mutex::new(session),
                 tokenizer,
@@ -366,10 +362,7 @@ impl LocalOnnxReranker {
         let loaded = tokio::task::spawn_blocking(move || {
             let tokenizer = load_configured_tokenizer(&paths.tokenizer_path, MAX_SEQUENCE_LENGTH)?;
             let session = build_cpu_session(&paths.model_path)?;
-            let has_token_type_ids = session
-                .inputs()
-                .iter()
-                .any(|o| o.name() == "token_type_ids");
+            let has_token_type_ids = session.inputs.iter().any(|o| o.name == "token_type_ids");
             Ok::<LoadedReranker, MemoryError>(LoadedReranker {
                 session: Mutex::new(session),
                 tokenizer,
@@ -556,23 +549,19 @@ pub fn extract_reranker_logits(shape: &[i64], data: &[f32], batch: usize) -> Res
     }
 }
 
-fn shared_ort_env() -> Result<Environment> {
-    SHARED_ORT_ENV
-        .get_or_init(|| {
-            ort::init()
-                .with_name("om-ext-memory")
-                .with_telemetry(false)
-                .build()
-                .map_err(|err| format!("initialize ONNX Runtime environment: {err}"))
-        })
-        .clone()
-        .map_err(MemoryError::Embedder)
+fn ensure_ort_initialized() {
+    SHARED_ORT_INIT.get_or_init(|| {
+        let _ = ort::init()
+            .with_name("om-ext-memory")
+            .with_telemetry(false)
+            .commit();
+    });
 }
 
 fn build_cpu_session(model_path: &Path) -> Result<Session> {
-    let env = shared_ort_env()?;
+    ensure_ort_initialized();
     let intra_threads = default_intra_threads();
-    let mut builder = Session::builder(&env)
+    let builder = Session::builder()
         .map_err(|err| MemoryError::Embedder(format!("create ORT session builder: {err}")))?
         .with_optimization_level(GraphOptimizationLevel::Level3)
         .map_err(|err| MemoryError::Embedder(format!("set ORT optimization level: {err}")))?

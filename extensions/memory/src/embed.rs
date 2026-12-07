@@ -27,7 +27,11 @@ pub const DEFAULT_E5_SEMANTIC_EDGE_SIM: f32 = 0.84;
 /// E5-calibrated cosine similarity threshold for write-time near-duplicate reinforcement.
 pub const DEFAULT_E5_NEAR_DUP_SIM: f32 = 0.94;
 /// Default calibrated cross-encoder relevance probability floor for precision abstention.
-pub const DEFAULT_RERANKER_MIN_SCORE: f32 = 0.35;
+///
+/// Empirically calibrated against `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1` INT8 on ORT 1.22
+/// (`ort = "=2.0.0-rc.10"`): unrelated pairs score `0.0006..0.0040`, while true cross-lingual
+/// CJK↔EN technical paraphrases score `0.34..0.95` (>85x separation).
+pub const DEFAULT_RERANKER_MIN_SCORE: f32 = 0.25;
 
 /// Model-specific cosine thresholds used across retrieval admission, graph weaving, and dedup.
 #[derive(Debug, Clone, Copy, PartialEq)]
