@@ -3,12 +3,11 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Permanent async [`Embedder`] and [`Reranker`] trait boundaries, model-calibrated cosine
-//! thresholds, pure safe-Rust vector math & serialization, and Phase 1A graceful-degradation
+//! thresholds, pure safe-Rust vector math & serialization, and lightweight disabled/unattached
 //! fallback providers.
 //!
-//! Phase 1B plugs `LocalOnnxEmbedder` (`intfloat/multilingual-e5-small` INT8) and
-//! `LocalOnnxReranker` (`mmarco-mMiniLMv2-L12-H384-v1` INT8) behind these exact traits without
-//! modifying retrieval, storage, or handler code.
+//! Production local CPU ONNX implementations (`LocalOnnxEmbedder` and `LocalOnnxReranker`) live in
+//! [`crate::model`] behind these exact traits without coupling retrieval, storage, or handlers.
 
 use std::sync::RwLock;
 
@@ -104,7 +103,7 @@ pub trait Reranker: Send + Sync {
     async fn score_pairs(&self, query: &str, passages: &[&str]) -> Result<Option<Vec<f32>>>;
 }
 
-/// Graceful-degradation [`Embedder`] used prior to Phase 1B ONNX runtime activation or when
+/// Lightweight graceful-degradation [`Embedder`] used when no ONNX provider is attached or when
 /// `embedder = "disabled"`.
 #[derive(Debug)]
 pub struct FallbackEmbedder {
@@ -142,7 +141,9 @@ impl Embedder for FallbackEmbedder {
         match self.current_mode() {
             EmbedderMode::Disabled => ProviderStatus::Disabled,
             EmbedderMode::LocalOnnx => ProviderStatus::Unavailable {
-                reason: "local_onnx embedder activates in Phase 1B; serving lexical + graph + temporal recall".to_owned(),
+                reason:
+                    "local_onnx embedder not attached; serving lexical + graph + temporal recall"
+                        .to_owned(),
             },
         }
     }
@@ -164,7 +165,7 @@ impl Embedder for FallbackEmbedder {
     }
 }
 
-/// Graceful-degradation [`Reranker`] used prior to Phase 1B ONNX runtime activation or when
+/// Lightweight graceful-degradation [`Reranker`] used when no ONNX provider is attached or when
 /// `reranker = "disabled"`.
 #[derive(Debug)]
 pub struct FallbackReranker {
@@ -198,7 +199,9 @@ impl Reranker for FallbackReranker {
         match self.current_mode() {
             RerankerMode::Disabled => ProviderStatus::Disabled,
             RerankerMode::LocalOnnx => ProviderStatus::Unavailable {
-                reason: "local_onnx reranker activates in Phase 1B; using calibrated multi-signal abstention".to_owned(),
+                reason:
+                    "local_onnx reranker not attached; using calibrated multi-signal abstention"
+                        .to_owned(),
             },
         }
     }

@@ -13,7 +13,6 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use proto::capability::{AgentExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy};
@@ -50,6 +49,7 @@ use crate::contract::{
 use crate::embed::{Embedder, Reranker};
 use crate::model::{LocalOnnxEmbedder, LocalOnnxReranker, ModelRuntimeCoordinator};
 use crate::recall::{RecallEngine, RecallQuery, pack_recalled_memory_xml};
+use crate::util::current_unix_ms;
 
 const BEFORE_INFER_HOOK_TIMEOUT_MS: u64 = 2_000;
 const DEFAULT_DRILL_DOWN_MAX_EVENTS: usize = 20;
@@ -310,7 +310,7 @@ impl MemoryManager {
         ]
     }
 
-    /// Declares the Phase 1A live custom `SignalSpec` catalog (`memory.updated`, `memory.forgotten`).
+    /// Declares the live custom `SignalSpec` catalog (`memory.updated`, `memory.forgotten`).
     #[must_use]
     pub fn signal_specs() -> Vec<SignalSpec> {
         vec![
@@ -321,7 +321,7 @@ impl MemoryManager {
         ]
     }
 
-    /// Declares the self-described Phase 1A `memory.*` Control Plane service (10 live actions).
+    /// Declares the self-described `memory.*` Control Plane service (`10` live actions).
     #[must_use]
     pub fn control_services() -> Vec<ControlServiceSpec> {
         vec![
@@ -756,6 +756,8 @@ impl MemoryManager {
             entities: stats.entities,
             edges: stats.edges,
             banks: stats.banks,
+            episodes: stats.episodes,
+            cursors_tracked: stats.cursors_tracked,
             embeddings_ready: stats.embeddings_ready,
             embeddings_pending: stats.embeddings_pending,
             embedder_model: self.embedder.model_id().to_owned(),
@@ -1168,11 +1170,4 @@ fn extract_parts_text(parts: &[Part]) -> String {
         }
     }
     out
-}
-
-fn current_unix_ms() -> i64 {
-    let dur = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    i64::try_from(dur.as_millis()).unwrap_or(i64::MAX)
 }

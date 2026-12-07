@@ -5,8 +5,9 @@
 use om_ext_memory::backend::tokenize::build_fts_match_query;
 use om_ext_memory::{
     BankAclGrantInput, BankPermission, CandidateQueryOpts, EdgeKind, EmbeddingBackfillItem,
-    EmbeddingCalibration, ForgetMemoryInput, MemoryAclSetRequest, MemoryBackend as _, MemoryKind,
-    MemoryListRequest, MemoryOrigin, SqliteBackend, WriteMemoryInput,
+    EmbeddingCalibration, EpisodeRecord, ForgetMemoryInput, MemoryAclSetRequest,
+    MemoryBackend as _, MemoryKind, MemoryListRequest, MemoryOrigin, SqliteBackend, StreamCursor,
+    WriteMemoryInput,
 };
 use proto::BotId;
 use tempfile::tempdir;
@@ -345,4 +346,116 @@ async fn seed_unembedded_trio(
         })
         .await?;
     Ok((m1, m2, m_dead))
+}
+
+#[tokio::test]
+async fn sqlite_backend_warm_seams_episode_conflict_cursors_entities_and_causal_edge() -> TestResult
+{
+    let dir = tempdir()?;
+    let backend = SqliteBackend::open(dir.path().join("warm.db")).await?;
+    let now_ms = 1_733_529_600_000_i64;
+
+    // 1. upsert_episode preserves original canonical ID on UNIQUE(stream_key, start, end) conflict.
+    let ep_first = backend
+        .upsert_episode(&EpisodeRecord {
+            id: "ep_first_001".to_owned(),
+            stream_key: "foreground".to_owned(),
+            bot_id: None,
+            channel_id: None,
+            start_event_id: 1,
+            end_event_id: 5,
+            started_at_ms: now_ms,
+            ended_at_ms: now_ms + 1_000,
+            summary: "Initial summary".to_owned(),
+            tags: vec!["sqlite".to_owned()],
+            status: "active".to_owned(),
+        })
+        .await?;
+    assert_eq!(ep_first.id, "ep_first_001");
+
+    let ep_conflict = backend
+        .upsert_episode(&EpisodeRecord {
+            id: "ep_second_should_not_replace_pk".to_owned(),
+            stream_key: "foreground".to_owned(),
+            bot_id: None,
+            channel_id: None,
+            start_event_id: 1,
+            end_event_id: 5,
+            started_at_ms: now_ms,
+            ended_at_ms: now_ms + 2_000,
+            summary: "Updated summary".to_owned(),
+            tags: vec!["sqlite".to_owned(), "wal".to_owned()],
+            status: "active".to_owned(),
+        })
+        .await?;
+    assert_eq!(ep_conflict.id, "ep_first_001");
+    assert_eq!(ep_conflict.summary, "Updated summary");
+
+    // 2. stream_cursors enforces monotonic last_event_id progression.
+    assert!(backend.get_stream_cursor("foreground").await?.is_none());
+    backend
+        .upsert_stream_cursor(&StreamCursor {
+            stream_key: "foreground".to_owned(),
+            last_event_id: 10,
+            last_processed_ms: now_ms,
+        })
+        .await?;
+    backend
+        .upsert_stream_cursor(&StreamCursor {
+            stream_key: "foreground".to_owned(),
+            last_event_id: 6,
+            last_processed_ms: now_ms + 100,
+        })
+        .await?;
+    let cur = backend
+        .get_stream_cursor("foreground")
+        .await?
+        .ok_or("missing cursor")?;
+    assert_eq!(cur.last_event_id, 10);
+    assert_eq!(backend.list_stream_cursors().await?.len(), 1);
+
+    // 3. Link memories to canonical episode, weave Causal edge, and verify entity pre-blocking + stats.
+    let mut w1 = make_write("work/o-machine", "SQLite readers blocked writers", now_ms);
+    w1.episode_id = Some(ep_conflict.id.clone());
+    w1.entities = vec!["SQLite".to_owned()];
+    let m1 = backend.remember(w1).await?.memory;
+
+    let mut w2 = make_write(
+        "work/o-machine",
+        "Switched SQLite to WAL mode to fix contention",
+        now_ms + 1_000,
+    );
+    w2.episode_id = Some(ep_conflict.id.clone());
+    w2.entities = vec!["WAL".to_owned()];
+    let m2 = backend.remember(w2).await?.memory;
+
+    assert!(
+        backend
+            .add_memory_edge(&m2.id, &m1.id, EdgeKind::Causal, 0.90, now_ms + 2_000)
+            .await?
+    );
+    let detail2 = backend
+        .get_memory(&m2.id)
+        .await?
+        .ok_or("m2 detail missing")?;
+    assert!(
+        detail2
+            .edges
+            .iter()
+            .any(|e| e.edge_kind == EdgeKind::Causal)
+    );
+    assert_eq!(detail2.evidence.len(), 1);
+
+    let relevant = backend
+        .find_relevant_entities("Discussing SQLite performance", None, 1)
+        .await?;
+    assert_eq!(relevant.len(), 1);
+    assert_eq!(relevant[0].canonical_name, "SQLite");
+
+    let stats = backend.stats().await?;
+    assert_eq!(stats.episodes, 1);
+    assert_eq!(stats.cursors_tracked, 1);
+
+    backend.close().await?;
+    Ok(())
 }

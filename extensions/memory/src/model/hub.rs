@@ -21,6 +21,7 @@ use tracing::{debug, info, warn};
 
 use crate::contract::{MemoryError, Result};
 use crate::model::{ModelArtifactSpec, ModelBundleSpec};
+use crate::util::{enforce_file_0600, ensure_dir_0700};
 
 /// Default global Hugging Face Hub origin.
 pub const HF_GLOBAL_ENDPOINT: &str = "https://huggingface.co";
@@ -447,28 +448,4 @@ fn encode_hex_lower(bytes: &[u8]) -> String {
         let _ = write!(&mut out, "{b:02x}");
     }
     out
-}
-
-fn ensure_dir_0700(dir: &Path) -> Result<()> {
-    fs::create_dir_all(dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-    }
-    Ok(())
-}
-
-fn enforce_file_0600(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        if path.exists() {
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-    }
 }

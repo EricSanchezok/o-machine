@@ -56,6 +56,8 @@ pub const CONTROL_ACL_SET: &str = "acl.set";
 /// Control Plane action enumerating distinct memory banks and counts.
 pub const CONTROL_BANK_LIST: &str = "bank.list";
 
+/// Custom signal emitted when background Warm Path extraction ingests a tape chunk.
+pub const SIGNAL_INGESTED: &str = "memory.ingested";
 /// Custom signal emitted when an explicit memory is written or reinforced.
 pub const SIGNAL_UPDATED: &str = "memory.updated";
 /// Custom signal emitted when a memory is soft-invalidated via `forget`.
@@ -743,6 +745,12 @@ pub struct MemoryStatusReport {
     pub edges: u64,
     /// Count of distinct banks.
     pub banks: u64,
+    /// Count of tape-anchored L2 episodes stored in `episodes`.
+    #[serde(default)]
+    pub episodes: u64,
+    /// Count of tracked per-stream watermarks stored in `stream_cursors`.
+    #[serde(default)]
+    pub cursors_tracked: u64,
     /// Active memories with dense vectors loaded in `VectorCache`.
     pub embeddings_ready: u64,
     /// Active memories still missing dense vectors (pending backfill).

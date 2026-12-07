@@ -239,7 +239,10 @@ async fn run_status(client: &OMachineClient, json_mode: bool, color: ColorMode) 
         ),
         (
             "Graph",
-            format!("{} entities, {} edges", report.entities, report.edges),
+            format!(
+                "{} entities, {} edges ({} episodes, {} cursors)",
+                report.entities, report.edges, report.episodes, report.cursors_tracked
+            ),
         ),
         (
             "Embeddings",

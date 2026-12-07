@@ -13,10 +13,12 @@ pub mod tokenize;
 
 use async_trait::async_trait;
 use proto::BotId;
+use serde::{Deserialize, Serialize};
 
 use crate::contract::{
-    BankAclRule, BankSummary, EpisodeRecord, MemoryAclSetRequest, MemoryDetail, MemoryKind,
-    MemoryListRequest, MemoryListResponse, MemoryOrigin, MemoryRecord, Result,
+    BankAclRule, BankSummary, EdgeKind, EntitySummary, EpisodeRecord, MemoryAclSetRequest,
+    MemoryDetail, MemoryKind, MemoryListRequest, MemoryListResponse, MemoryOrigin, MemoryRecord,
+    Result,
 };
 use crate::embed::EmbeddingCalibration;
 
@@ -52,6 +54,10 @@ pub struct BackendStats {
     pub edges: u64,
     /// Count of distinct banks.
     pub banks: u64,
+    /// Count of tape-anchored L2 episodes.
+    pub episodes: u64,
+    /// Count of tracked stream ingestion cursors.
+    pub cursors_tracked: u64,
     /// Count of active memories with embeddings loaded in [`cache::VectorCache`].
     pub embeddings_ready: u64,
     /// Count of active memories missing embeddings.
@@ -227,6 +233,17 @@ pub struct EmbeddingBackfillReport {
     pub semantic_edges_created: usize,
 }
 
+/// Durable per-timeline ingestion watermark persisted in `stream_cursors`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamCursor {
+    /// Kernel stream key (`"foreground"` or `"bot:<id>"`).
+    pub stream_key: String,
+    /// Highest committed `Event::id` already processed on `stream_key`.
+    pub last_event_id: u64,
+    /// Wall-clock Unix epoch ms when this cursor was last updated.
+    pub last_processed_ms: i64,
+}
+
 /// Async storage and indexing abstraction isolating `extensions/memory` from concrete persistence
 /// backends (built-in [`SqliteBackend`] by default; optional external sidecars pluggable later).
 #[async_trait]
@@ -296,11 +313,41 @@ pub trait MemoryBackend: Send + Sync {
         now_ms: i64,
     ) -> Result<Vec<BankAclRule>>;
 
-    /// Persists an idempotent L2 episode pointer anchored to kernel `EventStore`.
-    async fn upsert_episode(&self, episode: &EpisodeRecord) -> Result<()>;
+    /// Persists an idempotent L2 episode pointer anchored to kernel `EventStore`, returning the
+    /// authoritative canonical [`EpisodeRecord`] (preserving the original row ID on conflict).
+    async fn upsert_episode(&self, episode: &EpisodeRecord) -> Result<EpisodeRecord>;
 
     /// Loads one L2 episode by ID (used by `memory__drill_down`).
     async fn get_episode(&self, episode_id: &str) -> Result<Option<EpisodeRecord>>;
+
+    /// Reads the durable Warm Path ingestion cursor for `stream_key`, if any.
+    async fn get_stream_cursor(&self, stream_key: &str) -> Result<Option<StreamCursor>>;
+
+    /// Upserts a durable Warm Path ingestion cursor (`stream_cursors`).
+    async fn upsert_stream_cursor(&self, cursor: &StreamCursor) -> Result<()>;
+
+    /// Lists all tracked stream ingestion cursors ordered by `stream_key`.
+    async fn list_stream_cursors(&self) -> Result<Vec<StreamCursor>>;
+
+    /// Pre-blocks up to `limit` transcript-relevant existing canonical entities via alias matching,
+    /// optional dense `name_embedding` similarity, and high-mention fallback for prompt grounding.
+    async fn find_relevant_entities(
+        &self,
+        transcript: &str,
+        transcript_vec: Option<&[f32]>,
+        limit: usize,
+    ) -> Result<Vec<EntitySummary>>;
+
+    /// Persists a directed graph edge between two active memories and updates `GraphCache`
+    /// atomically. Returns `true` when newly inserted, `false` if already present or inactive.
+    async fn add_memory_edge(
+        &self,
+        src_id: &str,
+        dst_id: &str,
+        edge_kind: EdgeKind,
+        weight: f32,
+        created_at_ms: i64,
+    ) -> Result<bool>;
 
     /// Reads one key-value metadata entry from `memory_meta`.
     async fn get_meta(&self, key: &str) -> Result<Option<String>>;

@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use sdk::CancelToken;
 use tokio::sync::{Mutex, Notify, watch};
@@ -19,8 +19,9 @@ use crate::backend::{EmbeddingBackfillItem, MemoryBackend};
 use crate::config::MemoryRuntimeConfig;
 use crate::contract::{EmbedderMode, MemoryError, ProviderStatus, RerankerMode, Result};
 use crate::embed::{Embedder, Reranker};
-use crate::model::hub::{ensure_model_bundle, resolve_hf_endpoint};
+use crate::model::hub::{ensure_model_bundle, normalize_hf_endpoint, resolve_hf_endpoint};
 use crate::model::onnx::{LocalOnnxEmbedder, LocalOnnxReranker};
+use crate::util::current_unix_ms;
 
 /// Default number of unembedded memories processed per async backfill transaction.
 pub const DEFAULT_BACKFILL_BATCH_SIZE: usize = 16;
@@ -292,7 +293,7 @@ impl CoordinatorWorker {
         if endpoint_changed {
             self.cached_explicit_endpoint.clone_from(&cfg.hf_endpoint);
             self.cached_resolved_endpoint = None;
-            self.set_resolved_endpoint(cfg.hf_endpoint.clone());
+            self.set_resolved_endpoint(cfg.hf_endpoint.as_deref());
         }
         *last_embedder_mode = Some(cfg.embedder);
         *last_reranker_mode = Some(cfg.reranker);
@@ -429,16 +430,17 @@ impl CoordinatorWorker {
         let resolved = resolve_hf_endpoint(cfg.hf_endpoint.as_deref()).await;
         info!(hf_endpoint = %resolved, "resolved Hugging Face model endpoint");
         self.cached_resolved_endpoint = Some(resolved.clone());
-        self.set_resolved_endpoint(Some(resolved.clone()));
+        self.set_resolved_endpoint(Some(&resolved));
         resolved
     }
 
-    fn set_resolved_endpoint(&self, value: Option<String>) {
+    fn set_resolved_endpoint(&self, value: Option<&str>) {
+        let normalized = value.and_then(normalize_hf_endpoint);
         let mut guard = self
             .resolved_hf_endpoint
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = value;
+        *guard = normalized;
     }
 
     fn schedule_retry(&mut self) {
@@ -470,11 +472,4 @@ impl CoordinatorWorker {
             }
         }
     }
-}
-
-fn current_unix_ms() -> i64 {
-    let dur = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    i64::try_from(dur.as_millis()).unwrap_or(i64::MAX)
 }

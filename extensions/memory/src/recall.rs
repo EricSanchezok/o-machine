@@ -22,6 +22,10 @@ use crate::backend::tokenize::{
 use crate::backend::{CandidateQueryOpts, MemoryBackend};
 use crate::contract::{MemoryHit, MemoryRecord, MemorySearchResponse, RecallExplain, Result};
 use crate::embed::{Embedder, Reranker, l2_normalize};
+use crate::util::{
+    MS_PER_DAY, days_from_civil, format_utc_date as util_format_utc_date, is_valid_civil_date,
+    truncate_utf8_bytes,
+};
 
 const RRF_K: f32 = 60.0;
 const RERANK_POOL_SIZE: usize = 12;
@@ -34,7 +38,6 @@ const COREFERENCE_MAX_ACTORS: usize = 64;
 const COREFERENCE_MAX_ENTRY_CHARS: usize = 512;
 const TURN_EMBED_CACHE_CAPACITY: usize = 32;
 const TURN_EMBED_CACHE_TTL: Duration = Duration::from_secs(5);
-const MS_PER_DAY: i64 = 86_400_000;
 
 const TRIVIAL_ACKS: &[&str] = &[
     "ok",
@@ -355,9 +358,7 @@ pub fn parse_temporal_cue(query: &str, now_ms: i64) -> Option<TemporalWindow> {
 /// Formats a Unix epoch ms timestamp as `YYYY-MM-DD` (UTC).
 #[must_use]
 pub fn format_utc_date(epoch_ms: i64) -> String {
-    let days = epoch_ms.div_euclid(MS_PER_DAY);
-    let (year, month, day) = civil_from_days(days);
-    format!("{year:04}-{month:02}-{day:02}")
+    util_format_utc_date(epoch_ms)
 }
 
 /// Full query specification accepted by [`RecallEngine::search`].
@@ -856,17 +857,6 @@ fn empty_response(
     }
 }
 
-fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
-}
-
 fn contains_word(haystack_lower: &str, word: &str) -> bool {
     haystack_lower
         .split(|c: char| !c.is_ascii_alphanumeric())
@@ -948,48 +938,4 @@ fn parse_iso_date_cue(query: &str) -> Option<TemporalWindow> {
         }
     }
     None
-}
-
-const fn is_valid_civil_date(year: i32, month: u32, day: u32) -> bool {
-    if year < 1970 || year > 2100 || month < 1 || month > 12 || day < 1 {
-        return false;
-    }
-    let max_day = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 0,
-    };
-    day <= max_day
-}
-
-// Howard Hinnant's public-domain Gregorian calendar conversions (exact, zero external crate).
-fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
-    let y = i64::from(year) - i64::from(month <= 2);
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let m = i64::from(month);
-    let d = i64::from(day);
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-fn civil_from_days(days_since_epoch: i64) -> (i64, i64, i64) {
-    let z = days_since_epoch + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = mp + if mp < 10 { 3 } else { -9 };
-    (y + i64::from(m <= 2), m, d)
 }

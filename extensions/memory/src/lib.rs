@@ -34,6 +34,8 @@ mod handler;
 pub mod model;
 #[cfg(feature = "host")]
 pub mod recall;
+#[cfg(feature = "host")]
+pub(crate) mod util;
 
 #[cfg(feature = "host")]
 pub use acl::{
@@ -43,7 +45,7 @@ pub use acl::{
 pub use backend::{
     BackendHealth, BackendStats, Bm25Hit, CandidateQueryOpts, EmbeddingBackfillItem,
     EmbeddingBackfillReport, ForgetMemoryInput, ForgetMemoryOutcome, GraphHit, MemoryBackend,
-    SqliteBackend, UnembeddedMemory, WriteMemoryInput, WriteMemoryOutcome,
+    SqliteBackend, StreamCursor, UnembeddedMemory, WriteMemoryInput, WriteMemoryOutcome,
 };
 pub use bank::{
     bank_pattern_matches, bot_private_bank, is_bot_bank, is_self_bank, is_shared_bank,
@@ -74,8 +76,8 @@ pub use contract::{
     MemoryInspectRequest, MemoryInspectResponse, MemoryKind, MemoryListRequest, MemoryListResponse,
     MemoryMode, MemoryOrigin, MemoryRecord, MemoryRememberRequest, MemoryRememberResponse,
     MemorySearchRequest, MemorySearchResponse, MemoryStatusReport, ProviderStatus, RecallExplain,
-    RerankerMode, Result, SIGNAL_FORGOTTEN, SIGNAL_UPDATED, TOOL_DRILL_DOWN, TOOL_FORGET,
-    TOOL_RECALL, TOOL_REMEMBER,
+    RerankerMode, Result, SIGNAL_FORGOTTEN, SIGNAL_INGESTED, SIGNAL_UPDATED, TOOL_DRILL_DOWN,
+    TOOL_FORGET, TOOL_RECALL, TOOL_REMEMBER,
 };
 #[cfg(feature = "host")]
 pub use embed::{

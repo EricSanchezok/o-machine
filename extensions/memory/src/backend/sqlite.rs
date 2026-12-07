@@ -28,7 +28,7 @@ use crate::backend::tokenize::{normalize_alias, normalize_content, tokenize_for_
 use crate::backend::{
     BackendHealth, BackendStats, Bm25Hit, CandidateQueryOpts, EmbeddingBackfillItem,
     EmbeddingBackfillReport, ForgetMemoryInput, ForgetMemoryOutcome, GraphHit, MemoryBackend,
-    UnembeddedMemory, WriteMemoryInput, WriteMemoryOutcome,
+    StreamCursor, UnembeddedMemory, WriteMemoryInput, WriteMemoryOutcome,
 };
 use crate::bank::{bank_pattern_matches, validate_bank_path, validate_bank_pattern};
 use crate::contract::{
@@ -37,6 +37,7 @@ use crate::contract::{
     MemoryKind, MemoryListRequest, MemoryListResponse, MemoryOrigin, MemoryRecord, Result,
 };
 use crate::embed::{EmbeddingCalibration, decode_f32_le, dot_product, encode_f32_le, l2_normalize};
+use crate::util::{enforce_file_0600, ensure_dir_0700};
 
 const DEFAULT_READ_POOL_SIZE: usize = 4;
 const DEFAULT_BUSY_TIMEOUT_MS: u32 = 5_000;
@@ -195,7 +196,15 @@ impl MemoryBackend for SqliteBackend {
         )
         .unwrap_or(0);
 
-        let (active_memories, historical_memories, entities, edges, banks) = self
+        let (
+            active_memories,
+            historical_memories,
+            entities,
+            edges,
+            banks,
+            episodes,
+            cursors_tracked,
+        ) = self
             .read_with(|conn| {
                 let active = query_count(
                     conn,
@@ -208,7 +217,11 @@ impl MemoryBackend for SqliteBackend {
                 let entities = query_count(conn, "SELECT COUNT(*) FROM entities")?;
                 let edges = query_count(conn, "SELECT COUNT(*) FROM memory_edges")?;
                 let banks = query_count(conn, "SELECT COUNT(DISTINCT bank) FROM memories")?;
-                Ok((active, historical, entities, edges, banks))
+                let episodes = query_count(conn, "SELECT COUNT(*) FROM episodes")?;
+                let cursors = query_count(conn, "SELECT COUNT(*) FROM stream_cursors")?;
+                Ok((
+                    active, historical, entities, edges, banks, episodes, cursors,
+                ))
             })
             .await?;
 
@@ -221,6 +234,8 @@ impl MemoryBackend for SqliteBackend {
             entities,
             edges,
             banks,
+            episodes,
+            cursors_tracked,
             embeddings_ready,
             embeddings_pending: active_memories.saturating_sub(embeddings_ready),
         })
@@ -361,6 +376,8 @@ impl MemoryBackend for SqliteBackend {
                     )
                     .map_err(|err| MemoryError::Storage(format!("insert supersedes edge: {err}")))?;
                 }
+
+                mark_matching_mental_models_dirty_tx(&tx, &bank)?;
 
                 tx.commit()
                     .map_err(|err| MemoryError::Storage(format!("commit forget tx: {err}")))?;
@@ -668,15 +685,18 @@ impl MemoryBackend for SqliteBackend {
             .map_err(map_writer_err)
     }
 
-    async fn upsert_episode(&self, episode: &EpisodeRecord) -> Result<()> {
+    async fn upsert_episode(&self, episode: &EpisodeRecord) -> Result<EpisodeRecord> {
         let ep = episode.clone();
         self.writer
-            .call(move |conn| -> Result<()> {
+            .call(move |conn| -> Result<EpisodeRecord> {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|err| MemoryError::Storage(format!("begin upsert_episode tx: {err}")))?;
                 let tags_json = serde_json::to_string(&ep.tags)
                     .map_err(|err| MemoryError::Storage(format!("encode episode tags: {err}")))?;
                 let start_i64 = i64::try_from(ep.start_event_id).unwrap_or(i64::MAX);
                 let end_i64 = i64::try_from(ep.end_event_id).unwrap_or(i64::MAX);
-                conn.execute(
+                tx.execute(
                     "INSERT INTO episodes(id, stream_key, bot_id, channel_id, start_event_id, end_event_id,
                                           started_at_ms, ended_at_ms, summary, tags_json, status)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
@@ -700,7 +720,23 @@ impl MemoryBackend for SqliteBackend {
                     ],
                 )
                 .map_err(|err| MemoryError::Storage(format!("upsert episode: {err}")))?;
-                Ok(())
+
+                let canonical = tx
+                    .query_row(
+                        "SELECT id, stream_key, bot_id, channel_id, start_event_id, end_event_id,
+                                started_at_ms, ended_at_ms, summary, tags_json, status
+                         FROM episodes
+                         WHERE stream_key = ?1 AND start_event_id = ?2 AND end_event_id = ?3",
+                        params![ep.stream_key, start_i64, end_i64],
+                        decode_episode_row,
+                    )
+                    .map_err(|err| {
+                        MemoryError::Storage(format!("load canonical upserted episode: {err}"))
+                    })?;
+
+                tx.commit()
+                    .map_err(|err| MemoryError::Storage(format!("commit upsert_episode tx: {err}")))?;
+                Ok(canonical)
             })
             .await
             .map_err(map_writer_err)
@@ -710,6 +746,133 @@ impl MemoryBackend for SqliteBackend {
         let id = episode_id.to_owned();
         self.read_with(move |conn| load_episode_by_id_sync(conn, &id))
             .await
+    }
+
+    async fn get_stream_cursor(&self, stream_key: &str) -> Result<Option<StreamCursor>> {
+        let key = stream_key.to_owned();
+        self.read_with(move |conn| {
+            conn.query_row(
+                "SELECT stream_key, last_event_id, last_processed_ms
+                 FROM stream_cursors WHERE stream_key = ?1",
+                params![key],
+                decode_stream_cursor_row,
+            )
+            .optional()
+            .map_err(|err| MemoryError::Storage(format!("get stream_cursor '{key}': {err}")))
+        })
+        .await
+    }
+
+    async fn upsert_stream_cursor(&self, cursor: &StreamCursor) -> Result<()> {
+        let c = cursor.clone();
+        self.writer
+            .call(move |conn| -> Result<()> {
+                let last_id = i64::try_from(c.last_event_id).unwrap_or(i64::MAX);
+                conn.execute(
+                    "INSERT INTO stream_cursors(stream_key, last_event_id, last_processed_ms)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(stream_key) DO UPDATE SET
+                         last_event_id = MAX(stream_cursors.last_event_id, excluded.last_event_id),
+                         last_processed_ms = excluded.last_processed_ms",
+                    params![c.stream_key, last_id, c.last_processed_ms],
+                )
+                .map_err(|err| {
+                    MemoryError::Storage(format!("upsert stream_cursor '{}': {err}", c.stream_key))
+                })?;
+                Ok(())
+            })
+            .await
+            .map_err(map_writer_err)
+    }
+
+    async fn list_stream_cursors(&self) -> Result<Vec<StreamCursor>> {
+        self.read_with(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT stream_key, last_event_id, last_processed_ms
+                     FROM stream_cursors ORDER BY stream_key ASC",
+                )
+                .map_err(|err| {
+                    MemoryError::Storage(format!("prepare list_stream_cursors: {err}"))
+                })?;
+            stmt.query_map([], decode_stream_cursor_row)
+                .map_err(|err| MemoryError::Storage(format!("query list_stream_cursors: {err}")))?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|err| MemoryError::Storage(format!("collect list_stream_cursors: {err}")))
+        })
+        .await
+    }
+
+    async fn find_relevant_entities(
+        &self,
+        transcript: &str,
+        transcript_vec: Option<&[f32]>,
+        limit: usize,
+    ) -> Result<Vec<EntitySummary>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let matched_ids: BTreeSet<String> = self
+            .graph_cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .find_matched_entities(transcript);
+        let query_vec = transcript_vec.map(ToOwned::to_owned);
+        self.read_with(move |conn| {
+            find_relevant_entities_sync(conn, &matched_ids, query_vec.as_deref(), limit)
+        })
+        .await
+    }
+
+    async fn add_memory_edge(
+        &self,
+        src_id: &str,
+        dst_id: &str,
+        edge_kind: EdgeKind,
+        weight: f32,
+        created_at_ms: i64,
+    ) -> Result<bool> {
+        if src_id == dst_id {
+            return Ok(false);
+        }
+        let src = src_id.to_owned();
+        let dst = dst_id.to_owned();
+        let clamped = weight.clamp(0.05, 1.0);
+        let inserted = self
+            .writer
+            .call(move |conn| -> Result<bool> {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|err| {
+                        MemoryError::Storage(format!("begin add_memory_edge tx: {err}"))
+                    })?;
+                let active_count: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM memories WHERE id IN (?1, ?2) AND valid_to_ms IS NULL",
+                        params![src, dst],
+                        |r| r.get(0),
+                    )
+                    .map_err(|err| {
+                        MemoryError::Storage(format!("verify edge endpoints active: {err}"))
+                    })?;
+                if active_count < 2 {
+                    return Ok(false);
+                }
+                let ok = insert_edge_tx(&tx, &src, &dst, edge_kind, clamped, created_at_ms)?;
+                tx.commit()
+                    .map_err(|err| MemoryError::Storage(format!("commit add_memory_edge tx: {err}")))?;
+                Ok(ok)
+            })
+            .await
+            .map_err(map_writer_err)?;
+
+        if inserted {
+            self.graph_cache
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .add_edge(src_id, dst_id, edge_kind, clamped);
+        }
+        Ok(inserted)
     }
 
     async fn get_meta(&self, key: &str) -> Result<Option<String>> {
@@ -1075,6 +1238,8 @@ fn execute_remember_tx(
     let memory = load_memory_by_id_tx(&tx, &mem_id)?
         .ok_or_else(|| MemoryError::Storage(format!("inserted memory '{mem_id}' missing")))?;
 
+    mark_matching_mental_models_dirty_tx(&tx, &input.bank)?;
+
     tx.commit()
         .map_err(|err| MemoryError::Storage(format!("commit remember tx: {err}")))?;
 
@@ -1145,6 +1310,8 @@ fn reinforce_duplicate_tx(
 
     let memory = load_memory_by_id_tx(&tx, dup_id)?
         .ok_or_else(|| MemoryError::Storage(format!("reinforced memory '{dup_id}' missing")))?;
+
+    mark_matching_mental_models_dirty_tx(&tx, &input.bank)?;
 
     tx.commit()
         .map_err(|err| MemoryError::Storage(format!("commit reinforce tx: {err}")))?;
@@ -2098,26 +2265,110 @@ fn map_writer_err(err: tokio_rusqlite::Error<MemoryError>) -> MemoryError {
     }
 }
 
-fn ensure_dir_0700(dir: &Path) -> Result<()> {
-    fs::create_dir_all(dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+fn mark_matching_mental_models_dirty_tx(tx: &rusqlite::Transaction<'_>, bank: &str) -> Result<()> {
+    let mut stmt = tx
+        .prepare("SELECT slug, bank_pattern FROM mental_models WHERE dirty = 0")
+        .map_err(|err| MemoryError::Storage(format!("prepare dirty mental models scan: {err}")))?;
+    let candidates: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(|err| MemoryError::Storage(format!("query dirty mental models scan: {err}")))?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|err| MemoryError::Storage(format!("collect dirty mental models scan: {err}")))?;
+    drop(stmt);
+
+    for (slug, pattern) in candidates {
+        if bank_pattern_matches(&pattern, bank) {
+            tx.execute(
+                "UPDATE mental_models SET dirty = 1 WHERE slug = ?1",
+                params![slug],
+            )
+            .map_err(|err| {
+                MemoryError::Storage(format!("mark mental_model '{slug}' dirty: {err}"))
+            })?;
+        }
     }
     Ok(())
 }
 
-fn enforce_file_0600(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        if path.exists() {
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-        }
+fn decode_stream_cursor_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StreamCursor> {
+    let last_event_id: i64 = row.get(1)?;
+    Ok(StreamCursor {
+        stream_key: row.get(0)?,
+        last_event_id: u64::try_from(last_event_id).unwrap_or(0),
+        last_processed_ms: row.get(2)?,
+    })
+}
+
+fn find_relevant_entities_sync(
+    conn: &mut Connection,
+    matched_ids: &BTreeSet<String>,
+    transcript_vec: Option<&[f32]>,
+    limit: usize,
+) -> Result<Vec<EntitySummary>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, canonical_name, kind, name_embedding, mention_count
+             FROM entities
+             ORDER BY mention_count DESC, last_seen_ms DESC",
+        )
+        .map_err(|err| MemoryError::Storage(format!("prepare find_relevant_entities: {err}")))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<Vec<u8>>>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        })
+        .map_err(|err| MemoryError::Storage(format!("query find_relevant_entities: {err}")))?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|err| MemoryError::Storage(format!("collect find_relevant_entities: {err}")))?;
+    drop(stmt);
+
+    let mut ranked: Vec<(u8, f32, u64, String, String, String)> = Vec::with_capacity(rows.len());
+    for (id, canonical_name, kind, emb_blob, mention_count_raw) in rows {
+        let mention_count = u64::try_from(mention_count_raw).unwrap_or(0);
+        let alias_hit = matched_ids.contains(&id);
+        let vec_sim = transcript_vec
+            .zip(emb_blob.as_deref().and_then(decode_f32_le))
+            .map_or(0.0_f32, |(q, e)| dot_product(q, &e));
+        let tier = if alias_hit {
+            2
+        } else {
+            u8::from(vec_sim >= 0.80)
+        };
+        ranked.push((tier, vec_sim, mention_count, id, canonical_name, kind));
     }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
+
+    ranked.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.total_cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.4.cmp(&b.4))
+    });
+    ranked.truncate(limit);
+
+    let mut alias_stmt = conn
+        .prepare("SELECT raw_alias FROM entity_aliases WHERE entity_id = ?1 ORDER BY raw_alias ASC")
+        .map_err(|err| MemoryError::Storage(format!("prepare relevant entity aliases: {err}")))?;
+    let mut out = Vec::with_capacity(ranked.len());
+    for (_, _, mention_count, id, canonical_name, kind) in ranked {
+        let aliases = alias_stmt
+            .query_map(params![id], |r| r.get::<_, String>(0))
+            .map_err(|err| MemoryError::Storage(format!("query relevant entity aliases: {err}")))?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|err| {
+                MemoryError::Storage(format!("collect relevant entity aliases: {err}"))
+            })?;
+        out.push(EntitySummary {
+            id,
+            canonical_name,
+            kind,
+            aliases,
+            mention_count,
+        });
     }
+    Ok(out)
 }
