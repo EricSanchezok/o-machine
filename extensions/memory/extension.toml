@@ -1,0 +1,116 @@
+schema_version = 1
+
+[extension]
+id = "memory"
+version = "0.1.0"
+name = "Cognitive Long-Term Memory"
+description = "Tape-native bi-temporal cognitive long-term memory with semantic-free ACL banks, multi-channel hybrid recall, and declarative hot-reloadable configuration"
+protocol = "om-ext/0-alpha"
+
+[runtime]
+command = "bin/oms-ext-memory"
+args = []
+cli_command = "bin/om-memory"
+pass_env = []
+
+[permissions]
+upcalls = ["capability", "hook", "signal", "control"]
+hook_points = ["before_infer"]
+control_provide = ["memory"]
+signal_emit = ["memory"]
+syscalls = ["storage", "timeline_read", "prompt", "inference"]
+
+[config]
+schema_version = 1
+reload = "hot"
+test_action = "memory.test_config"
+
+[[config.fields]]
+key = "mode"
+type = "enum"
+title = "Ingestion Mode"
+description = "Controls when background extraction runs: auto (warm + sleep-time), sleep_only (cold consolidation only), or explicit_only (manual remember/add only)"
+options = ["auto", "sleep_only", "explicit_only"]
+default = "auto"
+
+[[config.fields]]
+key = "model"
+type = "string"
+title = "Extraction & Consolidation Model"
+description = "Optional Oracle model override for background memory tasks; leave empty to use the kernel utility_model"
+suggestion_source = "oracle_models"
+default = ""
+max_len = 256
+
+[[config.fields]]
+key = "embedder"
+type = "enum"
+title = "Local Embedding Provider"
+description = "Dense vector embedding runtime for multilingual semantic recall"
+options = ["local_onnx", "disabled"]
+default = "local_onnx"
+
+[[config.fields]]
+key = "reranker"
+type = "enum"
+title = "Local Cross-Encoder Reranker"
+description = "Optional multilingual cross-encoder for calibrated relevance scoring and abstention"
+options = ["local_onnx", "disabled"]
+default = "local_onnx"
+visible_when = { field = "embedder", equals = "local_onnx" }
+
+[[config.fields]]
+key = "hf_endpoint"
+type = "string"
+title = "Model Download Endpoint"
+description = "Optional Hugging Face mirror URL override; leave empty for automatic reachability probing"
+suggestions = ["https://huggingface.co", "https://hf-mirror.com"]
+default = ""
+max_len = 512
+visible_when = { field = "embedder", equals = "local_onnx" }
+
+[[config.fields]]
+key = "max_inject_bytes"
+type = "integer"
+title = "Max Zone 3A Recall Budget (Bytes)"
+description = "Maximum UTF-8 bytes injected per BeforeInfer recall hook into Zone 3A"
+min = 512
+max = 16384
+default = 4096
+
+[[config.fields]]
+key = "recency_alpha"
+type = "number"
+title = "Recency Modifier Weight"
+description = "Gentle tie-break boost for recent memories applied strictly to already-admitted candidates (0.0 disables recency boost)"
+min = 0.0
+max = 1.0
+default = 0.1
+
+[[config.fields]]
+key = "warm_debounce_secs"
+type = "integer"
+title = "Warm Observer Debounce (Seconds)"
+description = "Quiet window after Foreground turn completion before background extraction fires"
+min = 5
+max = 3600
+default = 20
+visible_when = { field = "mode", equals = "auto" }
+
+[[config.fields]]
+key = "dream_idle_mins"
+type = "integer"
+title = "Sleep-Time Consolidation Idle Threshold (Minutes)"
+description = "Idle interval with un-consolidated items before automatic Dreamer consolidation runs"
+min = 5
+max = 1440
+default = 20
+
+[[config.fields]]
+key = "cluster_min_items"
+type = "integer"
+title = "Observation Clustering Threshold"
+description = "Minimum active fragmented memories sharing a bank and entity/tag before Dreamer synthesizes an observation"
+min = 2
+max = 50
+default = 5

@@ -1,0 +1,54 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! First-party hot-pluggable cognitive long-term memory extension for O-Machine (`om-ext-memory`),
+//! built exclusively on [`sdk`], [`host`], and [`proto`] with zero direct production dependency on
+//! `kernel` or `gateway`.
+//!
+//! Delivered as two decoupled out-of-process binaries:
+//! - `oms-ext-memory` (`host` feature): supervised extension daemon serving bi-temporal SQLite
+//!   storage, semantic-free ACL banks, hybrid multi-channel `BeforeInfer` recall hooks, `memory__*`
+//!   capabilities, and `memory.*` Control Plane RPCs.
+//! - `om-memory` (`client` feature): companion CLI automatically dispatched by `om memory ...`.
+
+pub mod bank;
+pub mod config;
+pub mod contract;
+pub mod env;
+
+#[cfg(feature = "host")]
+pub mod embed;
+
+pub use bank::{
+    bank_pattern_matches, bot_private_bank, is_bot_bank, is_self_bank, is_shared_bank,
+    validate_bank_path, validate_bank_pattern,
+};
+pub use config::MemoryRuntimeConfig;
+pub use contract::{
+    BANK_BOT_PREFIX, BANK_SELF_PREFS, BANK_SELF_PRIVATE, BANK_WORK_PREFIX, BankAclGrantInput,
+    BankAclRule, BankPermission, BankSummary, CONFIG_KEY_CLUSTER_MIN_ITEMS,
+    CONFIG_KEY_DREAM_IDLE_MINS, CONFIG_KEY_EMBEDDER, CONFIG_KEY_HF_ENDPOINT,
+    CONFIG_KEY_MAX_INJECT_BYTES, CONFIG_KEY_MODE, CONFIG_KEY_MODEL, CONFIG_KEY_RECENCY_ALPHA,
+    CONFIG_KEY_RERANKER, CONFIG_KEY_WARM_DEBOUNCE_SECS, CONTROL_ACL_GET, CONTROL_ACL_SET,
+    CONTROL_BANK_LIST, CONTROL_FORGET, CONTROL_INSPECT, CONTROL_LIST, CONTROL_REMEMBER,
+    CONTROL_SEARCH, CONTROL_STATUS, CONTROL_TEST_CONFIG, DEFAULT_CLUSTER_MIN_ITEMS,
+    DEFAULT_DREAM_IDLE_MINS, DEFAULT_MAX_INJECT_BYTES, DEFAULT_RECENCY_ALPHA,
+    DEFAULT_WARM_DEBOUNCE_SECS, EdgeKind, EmbedderMode, EntitySummary, EpisodeRecord,
+    HOOK_RECALL_BOT, HOOK_RECALL_SELF, HOOK_RECALL_SHARED, MAX_BANK_PATH_LEN,
+    MAX_MEMORY_CONTENT_BYTES, MEMORY_CAPABILITY_GROUP, MEMORY_CONTROL_NAMESPACE,
+    MEMORY_EXTENSION_ID, MemoryAclGetRequest, MemoryAclGetResponse, MemoryAclSetRequest,
+    MemoryAclSetResponse, MemoryBankListResponse, MemoryConfigTestReport, MemoryDetail,
+    MemoryEdgeRecord, MemoryError, MemoryForgetRequest, MemoryForgetResponse, MemoryHit,
+    MemoryInspectRequest, MemoryInspectResponse, MemoryKind, MemoryListRequest, MemoryListResponse,
+    MemoryMode, MemoryOrigin, MemoryRecord, MemoryRememberRequest, MemoryRememberResponse,
+    MemorySearchRequest, MemorySearchResponse, MemoryStatusReport, ProviderStatus, RecallExplain,
+    RerankerMode, Result, SIGNAL_FORGOTTEN, SIGNAL_UPDATED, TOOL_DRILL_DOWN, TOOL_FORGET,
+    TOOL_RECALL, TOOL_REMEMBER,
+};
+#[cfg(feature = "host")]
+pub use embed::{
+    DEFAULT_E5_MIN_ADMIT_SIM, DEFAULT_E5_NEAR_DUP_SIM, DEFAULT_E5_SEMANTIC_EDGE_SIM,
+    DEFAULT_RERANKER_MIN_SCORE, Embedder, EmbeddingCalibration, FallbackEmbedder, FallbackReranker,
+    Reranker, decode_f32_le, dot_product, encode_f32_le, l2_normalize,
+};

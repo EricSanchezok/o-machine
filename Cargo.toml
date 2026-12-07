@@ -9,6 +9,7 @@ members = [
     "crates/host",
     "crates/sdk",
     "extensions/mcp",
+    "extensions/memory",
     "extensions/workspace",
     "apps/server",
     "apps/cli",
