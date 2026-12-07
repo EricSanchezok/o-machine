@@ -27,7 +27,11 @@ pub mod acl;
 #[cfg(feature = "host")]
 pub mod backend;
 #[cfg(feature = "host")]
+pub mod dream;
+#[cfg(feature = "host")]
 pub mod embed;
+#[cfg(feature = "host")]
+pub mod export;
 #[cfg(feature = "host")]
 mod handler;
 #[cfg(feature = "host")]
@@ -86,11 +90,23 @@ pub use contract::{
     SLOT_SELF_PRIVATE, TOOL_DRILL_DOWN, TOOL_FORGET, TOOL_RECALL, TOOL_REMEMBER,
 };
 #[cfg(feature = "host")]
+pub use dream::{
+    ConflictRelation, ConflictStageStats, ConflictVerdict, ConsolidateStageStats, Dreamer,
+    DreamerInit, EntityMergeVerdict, GatewaySlotPublisher, MentalModelStageStats,
+    ObservationSynthesis, SlotPublisher, build_conflict_request, build_entity_merge_request,
+    build_mental_model_request, build_observation_request, clamp_markdown_bytes,
+    parse_conflict_response, parse_entity_merge_response, parse_observation_response,
+    run_conflict_resolution, run_entity_and_observation_consolidation,
+    run_mental_model_compilation, slot_budget_for_slug,
+};
+#[cfg(feature = "host")]
 pub use embed::{
     DEFAULT_E5_MIN_ADMIT_SIM, DEFAULT_E5_NEAR_DUP_SIM, DEFAULT_E5_SEMANTIC_EDGE_SIM,
     DEFAULT_RERANKER_MIN_SCORE, Embedder, EmbeddingCalibration, FallbackEmbedder, FallbackReranker,
     Reranker, decode_f32_le, dot_product, encode_f32_le, l2_normalize,
 };
+#[cfg(feature = "host")]
+pub use export::{export_memory_markdown, render_export_markdown};
 #[cfg(feature = "host")]
 pub use handler::{MemoryManager, MemoryManagerInit};
 #[cfg(feature = "host")]

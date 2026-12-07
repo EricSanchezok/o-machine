@@ -7,6 +7,7 @@
 mod acl_resolver;
 mod backfill;
 mod bank_and_config;
+mod dreamer;
 mod model_hub;
 mod recall_engine;
 mod sqlite_backend;

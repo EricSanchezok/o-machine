@@ -5,9 +5,12 @@
 //! Shared internal time, UTC calendar formatting, UTF-8 byte truncation, and private `0700`/`0600`
 //! filesystem helpers used across storage, retrieval, ONNX model cache, and Warm Observer modules.
 
+use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use sha2::{Digest as _, Sha256};
 
 use crate::contract::Result;
 
@@ -102,6 +105,69 @@ pub(crate) fn truncate_chars_ellipsis(s: &str, max_chars: usize) -> String {
     let mut out: String = s.chars().take(max_chars - 3).collect();
     out.push_str("...");
     out
+}
+
+/// Computes canonical lowercase 64-character hex SHA-256 digest of `bytes`.
+#[must_use]
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Extracts the first balanced outermost `{ ... }` JSON object slice from `raw`, tolerating
+/// optional markdown code fences and escaped quotes inside JSON strings.
+#[must_use]
+pub(crate) fn extract_outermost_json_object(raw: &str) -> Option<&str> {
+    let trimmed = strip_markdown_fence(raw.trim());
+    let start = trimmed.find('{')?;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    for (offset, ch) in trimmed[start..].char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    let end = start + offset + ch.len_utf8();
+                    return Some(&trimmed[start..end]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Strips a single outer markdown code fence (` ```... `) when present.
+#[must_use]
+pub(crate) fn strip_markdown_fence(s: &str) -> &str {
+    if let Some(rest) = s.strip_prefix("```")
+        && let Some(newline_pos) = rest.find('\n')
+    {
+        let body = &rest[newline_pos + 1..];
+        if let Some(closing) = body.rfind("```") {
+            return body[..closing].trim();
+        }
+        return body.trim();
+    }
+    s
 }
 
 /// Truncates `s` to at most `max_bytes` UTF-8 bytes strictly on character boundaries.

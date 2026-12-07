@@ -20,7 +20,7 @@ use crate::contract::{
     BANK_SELF_PRIVATE, EntitySummary, MAX_MEMORY_CONTENT_BYTES, MemoryError, MemoryKind, Result,
 };
 use crate::observer::tape::{FormattedTapeChunk, TapeRenderMode};
-use crate::util::{parse_iso_date_to_ms, truncate_utf8_bytes};
+use crate::util::{extract_outermost_json_object, parse_iso_date_to_ms, truncate_utf8_bytes};
 
 const MAX_PREBLOCKED_ENTITIES: usize = 30;
 const MAX_TAGS_PER_ITEM: usize = 12;
@@ -397,53 +397,4 @@ fn sanitize_string_list(items: Vec<String>, limit: usize, lowercase: bool) -> Ve
         }
     }
     out
-}
-
-/// Extracts the first balanced outermost `{ ... }` JSON object slice from `raw`, handling
-/// markdown fences and escaped quotes inside JSON strings.
-fn extract_outermost_json_object(raw: &str) -> Option<&str> {
-    let trimmed = strip_markdown_fence(raw.trim());
-    let start = trimmed.find('{')?;
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-
-    for (offset, ch) in trimmed[start..].char_indices() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_string = true,
-            '{' => depth += 1,
-            '}' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    let end = start + offset + ch.len_utf8();
-                    return Some(&trimmed[start..end]);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn strip_markdown_fence(s: &str) -> &str {
-    if let Some(rest) = s.strip_prefix("```")
-        && let Some(newline_pos) = rest.find('\n')
-    {
-        let body = &rest[newline_pos + 1..];
-        if let Some(closing) = body.rfind("```") {
-            return body[..closing].trim();
-        }
-        return body.trim();
-    }
-    s
 }
