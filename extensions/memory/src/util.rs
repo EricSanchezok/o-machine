@@ -32,6 +32,78 @@ pub(crate) fn format_utc_date(epoch_ms: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
+/// Formats a Unix epoch ms timestamp as `YYYY-MM-DD Day HH:MM` (UTC), e.g. `2026-12-07 Mon 14:20`.
+#[must_use]
+pub(crate) fn format_utc_datetime(epoch_ms: i64) -> String {
+    let days = epoch_ms.div_euclid(MS_PER_DAY);
+    let rem_ms = epoch_ms.rem_euclid(MS_PER_DAY);
+    let hour = rem_ms / 3_600_000;
+    let minute = (rem_ms % 3_600_000) / 60_000;
+    let (year, month, day) = civil_from_days(days);
+    let dow = weekday_abbrev(days);
+    format!("{year:04}-{month:02}-{day:02} {dow} {hour:02}:{minute:02}")
+}
+
+/// Parses an ISO-8601 UTC date (`YYYY-MM-DD`) or datetime (`YYYY-MM-DDTHH:MM[:SS]...`) into
+/// Unix epoch milliseconds.
+#[must_use]
+pub(crate) fn parse_iso_date_to_ms(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 10 || !trimmed.is_char_boundary(10) {
+        return None;
+    }
+    let date_part = &trimmed[..10];
+    let bytes = date_part.as_bytes();
+    if bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let year: i32 = date_part[0..4].parse().ok()?;
+    let month: u32 = date_part[5..7].parse().ok()?;
+    let day: u32 = date_part[8..10].parse().ok()?;
+    if !is_valid_civil_date(year, month, day) {
+        return None;
+    }
+    let mut epoch_ms = days_from_civil(year, month, day) * MS_PER_DAY;
+
+    let rest = &trimmed[10..];
+    if let Some(time_part) = rest.strip_prefix('T').or_else(|| rest.strip_prefix(' '))
+        && time_part.len() >= 5
+        && time_part.is_char_boundary(5)
+        && time_part.as_bytes()[2] == b':'
+        && let (Ok(hour), Ok(minute)) = (
+            time_part[0..2].parse::<i64>(),
+            time_part[3..5].parse::<i64>(),
+        )
+        && (0..24).contains(&hour)
+        && (0..60).contains(&minute)
+    {
+        epoch_ms += hour * 3_600_000 + minute * 60_000;
+        if time_part.len() >= 8
+            && time_part.is_char_boundary(8)
+            && time_part.as_bytes()[5] == b':'
+            && let Ok(sec) = time_part[6..8].parse::<i64>()
+            && (0..60).contains(&sec)
+        {
+            epoch_ms += sec * 1_000;
+        }
+    }
+    Some(epoch_ms)
+}
+
+/// Truncates `s` to at most `max_chars` Unicode scalar values, appending `"..."` when truncated.
+#[must_use]
+pub(crate) fn truncate_chars_ellipsis(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_owned();
+    }
+    if max_chars <= 3 {
+        return s.chars().take(max_chars).collect();
+    }
+    let mut out: String = s.chars().take(max_chars - 3).collect();
+    out.push_str("...");
+    out
+}
+
 /// Truncates `s` to at most `max_bytes` UTF-8 bytes strictly on character boundaries.
 #[must_use]
 pub(crate) fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
@@ -114,4 +186,17 @@ pub(crate) fn civil_from_days(days_since_epoch: i64) -> (i64, i64, i64) {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = mp + if mp < 10 { 3 } else { -9 };
     (y + i64::from(m <= 2), m, d)
+}
+
+const fn weekday_abbrev(days_since_epoch: i64) -> &'static str {
+    // 1970-01-01 was Thursday (4).
+    match (days_since_epoch + 4).rem_euclid(7) {
+        0 => "Sun",
+        1 => "Mon",
+        2 => "Tue",
+        3 => "Wed",
+        4 => "Thu",
+        5 => "Fri",
+        _ => "Sat",
+    }
 }

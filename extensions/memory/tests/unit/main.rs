@@ -10,3 +10,4 @@ mod bank_and_config;
 mod model_hub;
 mod recall_engine;
 mod sqlite_backend;
+mod warm_observer;

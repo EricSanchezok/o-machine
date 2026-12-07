@@ -33,6 +33,8 @@ mod handler;
 #[cfg(feature = "host")]
 pub mod model;
 #[cfg(feature = "host")]
+pub mod observer;
+#[cfg(feature = "host")]
 pub mod recall;
 #[cfg(feature = "host")]
 pub(crate) mod util;
@@ -96,6 +98,14 @@ pub use model::{
     build_artifact_url, ensure_model_bundle, extract_reranker_logits, mean_pool_and_normalize,
     normalize_hf_endpoint, resolve_hf_endpoint, run_embedding_backfill, select_hf_endpoint,
     sigmoid_score,
+};
+#[cfg(feature = "host")]
+pub use observer::{
+    DEFAULT_MAX_CHUNK_CHARS, ExtractedMemoryCandidate, ExtractionOutput, ExtractionTarget,
+    FormattedTapeChunk, GatewayTextGenerator, PRIOR_CONTEXT_EVENTS, RenderedEventLine,
+    TapeRenderMode, TextGenerator, build_extraction_request, chunk_events_for_extraction,
+    clamp_extracted_bank, format_event_line, is_memory_capability_name, parse_extraction_response,
+    prompt_allowed_write_banks, strip_recalled_memory_blocks,
 };
 #[cfg(feature = "host")]
 pub use recall::{
