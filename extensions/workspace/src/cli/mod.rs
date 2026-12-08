@@ -4,19 +4,17 @@
 
 //! Thin companion CLI (`om-workspace`) automatically dispatched by `om workspace ...`.
 
+pub mod ui;
+
 use clap::{Args, Parser, Subcommand};
-use host::theme::{
-    ColorMode, print_json, render_header, render_kv_borderless, render_table, success_badge,
-    terminal_width, warning_badge,
-};
+use host::theme::{ColorMode, print_json, terminal_width};
 use proto::BotId;
 use sdk::OMachineClient;
 use sdk::cli::ExtensionCliTarget;
 
+use crate::cli::ui::{render_workspace_kill, render_workspace_procs, render_workspace_status};
 use crate::client::WorkspaceControlClient as _;
-use crate::contract::{
-    ProcessState, Result, WorkspaceError, WorkspaceKillRequest, WorkspaceProcsRequest,
-};
+use crate::contract::{Result, WorkspaceError, WorkspaceKillRequest, WorkspaceProcsRequest};
 use crate::env::{detect_color_mode, is_json_env_set};
 
 /// Top-level `om-workspace` companion CLI parser.
@@ -98,70 +96,10 @@ async fn run_status(client: &OMachineClient, json_mode: bool, color: ColorMode) 
         print_json(&report).map_err(|err| WorkspaceError::Transport(err.to_string()))?;
         return Ok(());
     }
-
-    println!("{}", render_header("Workspace Status", color));
-    let level = format!("{:?}", report.sandbox.effective_level);
-    let mut rows = vec![
-        (
-            "Host",
-            format!("{}/{}", report.sandbox.os, report.sandbox.arch),
-        ),
-        ("Sandbox Level", level),
-        ("Landlock", report.sandbox.landlock_active.to_string()),
-        (
-            "OOM Score Adj",
-            report.sandbox.oom_score_adj_active.to_string(),
-        ),
-        ("Note", report.sandbox.note),
-        ("Mirror Profile", report.mirror_profile.to_string()),
-        ("Spool Dir", report.spool_dir),
-    ];
-    if let Some(skills_dir) = report.skills_dir {
-        rows.push(("Skills Dir", skills_dir));
-        let root_short = report
-            .synced_root_sha256
-            .as_deref()
-            .map_or("unsynced", |d| d.get(..19).unwrap_or(d));
-        rows.push((
-            "Synced Skills",
-            format!("{} ({root_short})", report.synced_skills),
-        ));
-    }
-    rows.push(("Skill Write", report.allow_skill_write.to_string()));
-    if let Some(err) = report.last_skill_sync_error {
-        rows.push(("Skill Sync Error", err));
-    }
-    rows.push((
-        "Processes",
-        format!(
-            "{} running, {} exited retained",
-            report.running_procs, report.exited_procs
-        ),
-    ));
-    println!("{}", render_kv_borderless(&rows, color, terminal_width()));
-    if !report.mounts.is_empty() {
-        let mount_rows: Vec<Vec<String>> = report
-            .mounts
-            .iter()
-            .map(|m| {
-                vec![
-                    m.group.clone(),
-                    m.root.clone(),
-                    m.running_procs.to_string(),
-                    m.exited_procs.to_string(),
-                ]
-            })
-            .collect();
-        println!(
-            "\n{}",
-            render_table(
-                &["Group", "Root", "Running", "Exited"],
-                &mount_rows,
-                &[0, 2, 3],
-                color,
-            )
-        );
-    }
+    println!(
+        "{}",
+        render_workspace_status(&report, color, terminal_width())
+    );
     Ok(())
 }
 
@@ -184,43 +122,9 @@ async fn run_procs(
         print_json(&report).map_err(|err| WorkspaceError::Transport(err.to_string()))?;
         return Ok(());
     }
-    if report.procs.is_empty() {
-        println!("No active or retained workspace processes.");
-        return Ok(());
-    }
-    let rows: Vec<Vec<String>> = report
-        .procs
-        .iter()
-        .map(|p| {
-            let st = match p.state {
-                ProcessState::Running => "running",
-                ProcessState::Exited => "exited",
-                ProcessState::Killed => "killed",
-            };
-            let exit = p
-                .exit_code
-                .map_or_else(|| "-".to_owned(), |c| c.to_string());
-            vec![
-                p.group.clone(),
-                p.proc_id.clone(),
-                p.owner.label(),
-                st.to_owned(),
-                exit,
-                format!("{}ms", p.elapsed_ms),
-                p.command.clone(),
-            ]
-        })
-        .collect();
     println!(
         "{}",
-        render_table(
-            &[
-                "Group", "Proc", "Owner", "State", "Exit", "Elapsed", "Command"
-            ],
-            &rows,
-            &[0, 1, 2, 3, 4, 5],
-            color,
-        )
+        render_workspace_procs(&report.procs, color, terminal_width())
     );
     Ok(())
 }
@@ -251,19 +155,7 @@ async fn run_kill(
         print_json(&report).map_err(|err| WorkspaceError::Transport(err.to_string()))?;
         return Ok(());
     }
-    if report.killed.is_empty() {
-        println!(
-            "{} No matching running processes found.",
-            warning_badge("WARN", color)
-        );
-    } else {
-        println!(
-            "{} Terminated {} process(es): {}",
-            success_badge("OK", color),
-            report.killed.len(),
-            report.killed.join(", ")
-        );
-    }
+    println!("{}", render_workspace_kill(&report, color));
     Ok(())
 }
 
