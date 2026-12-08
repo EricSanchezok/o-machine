@@ -83,7 +83,7 @@ pub fn skill_write_capability_specs() -> [CapabilitySpec; 2] {
         CapabilitySpec {
             name: TOOL_INSTALL_SKILL.to_owned(),
             description: format!(
-                "Publish or update an OMS cloud Skill directly from a workspace directory (containing SKILL.md) or a single markdown file; auto-extracts YAML frontmatter name/description, skips unchanged blobs, and immediately syncs ${OMACHINE_SKILLS_DIR}."
+                "Publish or update a cloud Skill directly from a workspace directory (containing SKILL.md) or a single markdown file; auto-extracts YAML frontmatter name/description, skips unchanged files, and immediately syncs ${OMACHINE_SKILLS_DIR}."
             ),
             params_schema: json!({
                 "type": "object",
@@ -102,7 +102,7 @@ pub fn skill_write_capability_specs() -> [CapabilitySpec; 2] {
         CapabilitySpec {
             name: TOOL_DELETE_SKILL.to_owned(),
             description: format!(
-                "Delete a cloud-authoritative Skill from OMS by exact name and immediately remove it from ${OMACHINE_SKILLS_DIR}."
+                "Delete a cloud Skill by exact name and immediately remove it from ${OMACHINE_SKILLS_DIR}."
             ),
             params_schema: json!({
                 "type": "object",

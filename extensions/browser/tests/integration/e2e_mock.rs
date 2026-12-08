@@ -14,8 +14,8 @@ use om_ext_browser::BrowserControlClient;
 use om_ext_browser::contract::{
     BrowserHandoffControlRequest, BrowserProfileRequest, BrowserStateDeleteRequest,
     BrowserStateRequest, BrowserTabListRequest, CredentialDeleteRequest, CredentialSetRequest,
-    DEFAULT_BROWSER_CONTROL_NAMESPACE, DEFAULT_BROWSER_GROUP, SnapshotResponse, TOOL_ACT,
-    TOOL_DOWNLOAD, TOOL_HANDOFF, TOOL_OPEN, TOOL_SNAPSHOT,
+    DEFAULT_BROWSER_CONTROL_NAMESPACE, DEFAULT_BROWSER_GROUP, TOOL_ACT, TOOL_DOWNLOAD,
+    TOOL_HANDOFF, TOOL_OPEN, TOOL_SNAPSHOT,
 };
 use proto::BlobId;
 use proto::capability::{CapabilityCall, encode_remote_capability_name};
@@ -180,8 +180,19 @@ async fn extension_plane_e2e_capabilities_blobs_before_infer_control_and_reaping
                 for p in parts {
                     match p {
                         Part::Text { text } => {
-                            let snap: SnapshotResponse = serde_json::from_str(text)?;
-                            found_capture_blob = snap.blob_id;
+                            assert!(
+                                text.starts_with("tab_id=")
+                                    && text.contains("mode=capture")
+                                    && text.contains("<untrusted_web_content>"),
+                                "expected raw-body snapshot header + untrusted block: {text}"
+                            );
+                            found_capture_blob = text
+                                .lines()
+                                .next()
+                                .unwrap_or_default()
+                                .split_whitespace()
+                                .find_map(|tok| tok.strip_prefix("blob_id="))
+                                .map(str::to_owned);
                         }
                         Part::Blob { mime, .. } => {
                             assert_eq!(mime, "image/jpeg");

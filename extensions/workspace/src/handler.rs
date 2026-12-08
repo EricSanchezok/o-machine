@@ -25,16 +25,18 @@ use tracing::info;
 use crate::blob_bridge::{PullBlobRequest, PushBlobRequest, pull_blob, push_blob};
 use crate::contract::{
     CONTROL_KILL, CONTROL_PROCS, CONTROL_STATUS, DEFAULT_WORKSPACE_CONTROL_NAMESPACE,
-    MirrorProfile, Result, SandboxLevel, SandboxReport, TOOL_DELETE_SKILL, TOOL_EXEC,
-    TOOL_INSTALL_SKILL, TOOL_PROC, TOOL_PULL_BLOB, TOOL_PUSH_BLOB, WorkspaceConfig, WorkspaceError,
-    WorkspaceKillReport, WorkspaceKillRequest, WorkspaceLimits, WorkspaceMountStatus,
-    WorkspaceProcsReport, WorkspaceProcsRequest, WorkspaceStatusReport,
+    MirrorProfile, ProcessState, ProcessSummary, Result, SandboxLevel, SandboxReport,
+    TOOL_DELETE_SKILL, TOOL_EXEC, TOOL_INSTALL_SKILL, TOOL_PROC, TOOL_PULL_BLOB, TOOL_PUSH_BLOB,
+    WorkspaceConfig, WorkspaceError, WorkspaceKillReport, WorkspaceKillRequest, WorkspaceLimits,
+    WorkspaceMountStatus, WorkspaceProcsReport, WorkspaceProcsRequest, WorkspaceStatusReport,
 };
 use crate::env::OMACHINE_SKILLS_DIR;
 use crate::path::WorkspaceDir;
 use crate::platform::probe_sandbox;
 use crate::probe::{WorkspaceProbe, probe_workspace};
-use crate::proc_manager::{ExecRequest, ProcRequest, ProcessManager, ProcessManagerConfig};
+use crate::proc_manager::{
+    ExecRequest, ExecResponse, ProcRequest, ProcResponse, ProcessManager, ProcessManagerConfig,
+};
 use crate::skill_sync::SkillSyncer;
 use crate::skill_tools::{
     DeleteSkillRequest, InstallSkillRequest, delete_skill, install_skill,
@@ -403,7 +405,7 @@ impl ExtensionHandler for WorkspaceManager {
                     .exec(req, owner, ctx.cancel(), Some(&ctx))
                     .await
                     .map_err(|err| map_handler_err(&err))?;
-                Ok(CapabilityOutput::text(serialize_json(&res)?))
+                Ok(CapabilityOutput::text(format_exec_output(&res)))
             }
             TOOL_PROC => {
                 let req: ProcRequest = serde_json::from_value(args).map_err(|err| {
@@ -411,8 +413,9 @@ impl ExtensionHandler for WorkspaceManager {
                 })?;
                 if req.id.as_deref().map(str::trim).is_none_or(str::is_empty) {
                     let list = mount.procs.list_procs(None);
+                    let summaries: Vec<Value> = list.iter().map(project_proc_summary).collect();
                     return Ok(CapabilityOutput::text(serialize_json(
-                        &json!({ "procs": list }),
+                        &json!({ "procs": summaries }),
                     )?));
                 }
                 let res = mount
@@ -420,7 +423,7 @@ impl ExtensionHandler for WorkspaceManager {
                     .proc(req, ctx.cancel())
                     .await
                     .map_err(|err| map_handler_err(&err))?;
-                Ok(CapabilityOutput::text(serialize_json(&res)?))
+                Ok(CapabilityOutput::text(format_proc_output(&res)))
             }
             TOOL_PULL_BLOB => {
                 let req: PullBlobRequest = serde_json::from_value(args).map_err(|err| {
@@ -591,17 +594,13 @@ fn format_sandbox_summary(sandbox: &SandboxReport, has_skills_dir: bool) -> Stri
                 String::new()
             };
             format!(
-                "linux_landlock (rw: workspace root, persistent mount $HOME, per-command $TMPDIR, /tmp; ro: system paths, mount spool logs{skills_ro})"
+                "filesystem sandboxed (rw: workspace root, persistent mount $HOME, per-command $TMPDIR, /tmp; ro: system paths, spool logs{skills_ro})"
             )
         }
-        SandboxLevel::LinuxProcessGroup => {
-            "linux_process_group (process-tree isolation + oom_score_adj=+1000; OS filesystem confinement inactive)".to_owned()
-        }
-        SandboxLevel::ProcessGroupOnly => {
-            "process_group_only (process-tree isolation + cap-std blob confinement; OS filesystem confinement inactive)".to_owned()
-        }
-        SandboxLevel::JobObjectOnly => {
-            "job_object_only (Windows JobObject process-tree isolation + cap-std blob confinement)"
+        SandboxLevel::LinuxProcessGroup
+        | SandboxLevel::ProcessGroupOnly
+        | SandboxLevel::JobObjectOnly => {
+            "process-tree isolated (no OS filesystem confinement; blob file transfers stay confined to workspace root)"
                 .to_owned()
         }
     }
@@ -681,13 +680,13 @@ fn render_mount_instructions(
     if skills_dir.is_some() {
         let _ = write!(
             out,
-            "\n- Synced OMS skills are mounted read-only at `${OMACHINE_SKILLS_DIR}/<skill-name>/`; run bundled scripts directly via `${OMACHINE_SKILLS_DIR}/<skill-name>/...`."
+            "\n- Synced skills are mounted read-only at `${OMACHINE_SKILLS_DIR}/<skill-name>/`; run bundled scripts directly via `${OMACHINE_SKILLS_DIR}/<skill-name>/...`."
         );
     }
 
     let _ = write!(
         out,
-        "\n- Workflow: `{{{{tool:{TOOL_EXEC}}}}}` spawns a fresh shell per call (`cwd` does not persist); fast commands return immediately, while long commands hand off to background returning `proc_id` (follow up via `{{{{tool:{TOOL_PROC}}}}}`, never re-run). Use `{{{{tool:{TOOL_PULL_BLOB}}}}}` / `{{{{tool:{TOOL_PUSH_BLOB}}}}}` to transfer files between `BlobStore` and the workspace (pass `attach: true` on `{{{{tool:{TOOL_PUSH_BLOB}}}}}` to also inspect a workspace image, PDF, audio, or video directly in context)."
+        "\n- Workflow: `{{{{tool:{TOOL_EXEC}}}}}` spawns a fresh shell per call (`cwd` does not persist); fast commands return immediately, while long commands hand off to background returning `proc_id` (follow up via `{{{{tool:{TOOL_PROC}}}}}`, never re-run; for long jobs, pair with a scheduled wakeup when available instead of tight polling). Use `{{{{tool:{TOOL_PULL_BLOB}}}}}` / `{{{{tool:{TOOL_PUSH_BLOB}}}}}` to transfer files between stored blobs and the workspace (pass `attach: true` on `{{{{tool:{TOOL_PUSH_BLOB}}}}}` to also inspect a workspace image, PDF, audio, or video directly in context)."
     );
 
     if allow_skill_write {
@@ -802,7 +801,7 @@ fn blob_capability_specs() -> [CapabilitySpec; 2] {
     [
         CapabilitySpec {
             name: TOOL_PULL_BLOB.to_owned(),
-            description: "Download a BlobStore asset into a workspace-relative file path \
+            description: "Download a stored blob into a workspace-relative file path \
                           (rejects absolute paths, `..`, symlink escapes, and special files). \
                           Creates missing parent directories automatically and writes atomically."
                 .to_owned(),
@@ -812,7 +811,7 @@ fn blob_capability_specs() -> [CapabilitySpec; 2] {
                 "properties": {
                     "blob_id": {
                         "type": "string",
-                        "description": "Source BlobId in BlobStore."
+                        "description": "Source blob ID."
                     },
                     "path": {
                         "type": "string",
@@ -831,7 +830,7 @@ fn blob_capability_specs() -> [CapabilitySpec; 2] {
         },
         CapabilitySpec {
             name: TOOL_PUSH_BLOB.to_owned(),
-            description: "Upload a regular file from a workspace-relative path into BlobStore \
+            description: "Upload a regular file from a workspace-relative path as a stored blob \
                           (rejects absolute paths, `..`, symlink escapes, FIFOs, and device nodes). \
                           Auto-detects MIME type and returns only the `blob_id` receipt by default; \
                           pass `attach: true` to also inspect a workspace image, PDF, audio, or video directly in context."
@@ -854,7 +853,7 @@ fn blob_capability_specs() -> [CapabilitySpec; 2] {
                     },
                     "attach": {
                         "type": "boolean",
-                        "description": "Attach multimodal Part::Blob in the tool result for direct model inspection (default false)."
+                        "description": "Attach inline media in the tool result for direct visual/document inspection (default false)."
                     }
                 },
                 "additionalProperties": false
@@ -907,4 +906,123 @@ fn serialize_json<T: serde::Serialize>(
     value: &T,
 ) -> std::result::Result<String, ExtensionHandlerError> {
     serde_json::to_string(value).map_err(|err| ExtensionHandlerError::internal(err.to_string()))
+}
+
+const fn process_state_label(state: ProcessState) -> &'static str {
+    match state {
+        ProcessState::Running => "running",
+        ProcessState::Exited => "exited",
+        ProcessState::Killed => "killed",
+    }
+}
+
+fn actor_short_label(actor: &Actor) -> String {
+    match actor {
+        Actor::Foreground => "foreground".to_owned(),
+        Actor::Bot { id, .. } => format!("bot:{id}"),
+        Actor::Control { source_id, .. } => format!("control:{source_id}"),
+        Actor::Extension { id } => format!("ext:{id}"),
+    }
+}
+
+fn format_exec_output(res: &ExecResponse) -> String {
+    let mut header = format!("state={}", process_state_label(res.state));
+    if let Some(code) = res.exit_code {
+        let _ = write!(header, " exit_code={code}");
+    }
+    if let Some(sig) = res.signal {
+        let _ = write!(header, " signal={sig}");
+    }
+    if res.oom_killed {
+        header.push_str(" oom_killed=true");
+    }
+    if let Some(ref proc_id) = res.proc_id {
+        let _ = write!(header, " proc_id={proc_id}");
+    }
+    let _ = write!(header, " cwd={} elapsed_ms={}", res.cwd, res.elapsed_ms);
+    if res.silent_for_ms > 0 {
+        let _ = write!(header, " silent_for_ms={}", res.silent_for_ms);
+    }
+    if let Some(ref reason) = res.handoff_reason {
+        let _ = write!(header, " handoff={reason}");
+    }
+    if res.truncated_bytes > 0 {
+        let _ = write!(header, " truncated_bytes={}", res.truncated_bytes);
+    }
+    if res.dropped_bytes > 0 {
+        let _ = write!(header, " dropped_bytes={}", res.dropped_bytes);
+    }
+    if let Some(ref spool) = res.spool_path {
+        let _ = write!(header, " spool_path={spool}");
+    }
+    if res.output.is_empty() {
+        header
+    } else {
+        format!("{header}\n--- output ---\n{}", res.output)
+    }
+}
+
+fn format_proc_output(res: &ProcResponse) -> String {
+    let mut header = format!(
+        "proc_id={} state={} owner={}",
+        res.proc_id,
+        process_state_label(res.state),
+        actor_short_label(&res.owner)
+    );
+    if let Some(code) = res.exit_code {
+        let _ = write!(header, " exit_code={code}");
+    }
+    if let Some(sig) = res.signal {
+        let _ = write!(header, " signal={sig}");
+    }
+    if res.oom_killed {
+        header.push_str(" oom_killed=true");
+    }
+    let _ = write!(
+        header,
+        " elapsed_ms={} silent_for_ms={} stdin_open={}",
+        res.elapsed_ms, res.silent_for_ms, res.stdin_open
+    );
+    if res.skipped_bytes > 0 {
+        let _ = write!(header, " skipped_bytes={}", res.skipped_bytes);
+    }
+    if res.has_more {
+        header.push_str(" has_more=true");
+    }
+    if res.dropped_bytes > 0 {
+        let _ = write!(header, " dropped_bytes={}", res.dropped_bytes);
+    }
+    if let Some(ref spool) = res.spool_path {
+        let _ = write!(header, " spool_path={spool}");
+    }
+    if res.output.is_empty() {
+        header
+    } else {
+        format!("{header}\n--- output ---\n{}", res.output)
+    }
+}
+
+fn project_proc_summary(summary: &ProcessSummary) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("proc_id".to_owned(), json!(summary.proc_id));
+    obj.insert("owner".to_owned(), json!(actor_short_label(&summary.owner)));
+    obj.insert("command".to_owned(), json!(summary.command));
+    obj.insert("cwd".to_owned(), json!(summary.cwd));
+    obj.insert("state".to_owned(), json!(summary.state));
+    if let Some(code) = summary.exit_code {
+        obj.insert("exit_code".to_owned(), json!(code));
+    }
+    if let Some(sig) = summary.signal {
+        obj.insert("signal".to_owned(), json!(sig));
+    }
+    if summary.oom_killed {
+        obj.insert("oom_killed".to_owned(), json!(true));
+    }
+    obj.insert("elapsed_ms".to_owned(), json!(summary.elapsed_ms));
+    obj.insert("silent_for_ms".to_owned(), json!(summary.silent_for_ms));
+    obj.insert("stdin_open".to_owned(), json!(summary.stdin_open));
+    if let Some(ref spool) = summary.spool_path {
+        obj.insert("spool_path".to_owned(), json!(spool));
+    }
+    Value::Object(obj)
 }

@@ -1055,6 +1055,16 @@ fn browser_capability_groups_link_cleanly_across_multi_instance_sources() -> Tes
                 if entry.name == TOOL_DOWNLOAD {
                     assert!(desc.text.contains(KERNEL_CAPABILITY_READ_BLOB));
                 }
+                if entry.name == TOOL_INSPECT {
+                    let kinds = entry.params_schema["properties"]["kind"]["enum"]
+                        .as_array()
+                        .ok_or("missing inspect kind enum")?;
+                    assert!(!kinds.iter().any(|v| v == "eval"));
+                    assert!(entry.params_schema["properties"].get("expr").is_none());
+                }
+                if entry.name == TOOL_HANDOFF {
+                    assert!(!desc.text.contains("409"));
+                }
                 let mut schema = entry.params_schema.clone();
                 let schema_unresolved =
                     link_schema_descriptions(&mut schema, &namespaced, &raw_names);

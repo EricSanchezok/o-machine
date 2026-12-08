@@ -1300,7 +1300,7 @@ impl BotToolDriver {
         })
     }
 
-    async fn call_json(&self, cap_name: &str, args: Value) -> Result<Value, Box<dyn Error>> {
+    async fn call_text(&self, cap_name: &str, args: Value) -> Result<String, Box<dyn Error>> {
         let seq = self
             .next_call
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1353,12 +1353,17 @@ impl BotToolDriver {
                         Part::Text { text } => Some(text.as_str()),
                         Part::Blob { .. } | Part::Data { .. } => None,
                     })
-                    .ok_or("expected JSON text response")?;
-                return Ok(serde_json::from_str(text)?);
+                    .ok_or("expected text response")?;
+                return Ok(text.to_owned());
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         Err(format!("timed out waiting for Bot capability '{cap_name}'").into())
+    }
+
+    async fn call_json(&self, cap_name: &str, args: Value) -> Result<Value, Box<dyn Error>> {
+        let text = self.call_text(cap_name, args).await?;
+        Ok(serde_json::from_str(&text)?)
     }
 }
 
@@ -1596,13 +1601,13 @@ async fn verify_workspace_skill_roundtrip(
 
     for cap in [&local_exec, &remote_exec] {
         let out = bot
-            .call_json(
+            .call_text(
                 cap,
                 json!({ "cmd": "\"$OMACHINE_SKILLS_DIR/pre-seeded/scripts/greet.sh\" world" }),
             )
             .await?;
-        assert_eq!(out["exit_code"], 0);
-        assert_eq!(out["output"].as_str().map(str::trim), Some("GREET:world"));
+        assert!(out.starts_with("state=exited exit_code=0 "), "exec: {out}");
+        assert!(out.contains("\n--- output ---\nGREET:world"), "exec: {out}");
     }
 
     let authored = local_work.join("drafts/live-tool");
@@ -1627,23 +1632,29 @@ async fn verify_workspace_skill_roundtrip(
 
     // Immediate read-your-own-writes on local node (zero sleep).
     let local_v1 = bot
-        .call_json(
+        .call_text(
             &local_exec,
             json!({ "cmd": "\"$OMACHINE_SKILLS_DIR/live-tool/scripts/calc.sh\"" }),
         )
         .await?;
-    assert_eq!(local_v1["output"].as_str().map(str::trim), Some("V1"));
+    assert!(
+        local_v1.contains("\n--- output ---\nV1"),
+        "local_v1: {local_v1}"
+    );
 
     // Scoped remote extension (without `skills` syscall) receives `Signal::SkillsChanged` and syncs live.
     let v1_root = kernel.skills().root_sha256();
     remote_node.wait_for_root(&v1_root).await?;
     let remote_v1 = bot
-        .call_json(
+        .call_text(
             &remote_exec,
             json!({ "cmd": "\"$OMACHINE_SKILLS_DIR/live-tool/scripts/calc.sh\"" }),
         )
         .await?;
-    assert_eq!(remote_v1["output"].as_str().map(str::trim), Some("V1"));
+    assert!(
+        remote_v1.contains("\n--- output ---\nV1"),
+        "remote_v1: {remote_v1}"
+    );
 
     // Incremental edit: only 1 file uploaded, 1 reused.
     std::fs::write(authored.join("scripts/calc.sh"), "#!/bin/sh\necho V2\n")?;
@@ -1656,12 +1667,15 @@ async fn verify_workspace_skill_roundtrip(
     let v2_root = kernel.skills().root_sha256();
     remote_node.wait_for_root(&v2_root).await?;
     let remote_v2 = bot
-        .call_json(
+        .call_text(
             &remote_exec,
             json!({ "cmd": "\"$OMACHINE_SKILLS_DIR/live-tool/scripts/calc.sh\"" }),
         )
         .await?;
-    assert_eq!(remote_v2["output"].as_str().map(str::trim), Some("V2"));
+    assert!(
+        remote_v2.contains("\n--- output ---\nV2"),
+        "remote_v2: {remote_v2}"
+    );
 
     let status = WorkspaceControlClient::default_namespace(admin)
         .status()
@@ -1744,13 +1758,17 @@ async fn verify_multi_instance_workspace_control_plane(
     // Background process started on `remote-ws` is isolated from `workspace.*` and killed via `remote-ws.kill`.
     let remote_exec = encode_remote_capability_name(remote_source, "ws", "exec");
     let spawned = bot
-        .call_json(
+        .call_text(
             &remote_exec,
             json!({ "cmd": "sleep 60", "background": true }),
         )
         .await?;
-    let proc_id = spawned["proc_id"]
-        .as_str()
+    let proc_id = spawned
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("proc_id="))
         .ok_or("missing remote proc_id")?
         .to_owned();
 

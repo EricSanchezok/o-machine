@@ -325,7 +325,7 @@ impl BrowserManager {
         } else {
             let _ = write!(
                 out,
-                "\n- `{{{{tool:{TOOL_INSPECT}}}}}(kind: \"eval\")` is disabled; use `console`, `errors`, or `network`."
+                "\n- Use `{{{{tool:{TOOL_INSPECT}}}}}` for `console`, `errors`, or `network` diagnostics."
             );
         }
         out
@@ -379,7 +379,12 @@ impl ExtensionHandler for BrowserManager {
                     .snapshot(&actor, req, blobs, cancel)
                     .await
                     .map_err(|err| map_handler_err(&err))?;
-                let mut parts = vec![Part::text(serialize_json(&res)?)];
+                let rendered = if res.content.is_some() {
+                    format_snapshot_output(&res)
+                } else {
+                    serialize_json(&res)?
+                };
+                let mut parts = vec![Part::text(rendered)];
                 if let Some(part) = attachment {
                     parts.push(part);
                 }
@@ -833,6 +838,7 @@ fn act_capability_spec() -> CapabilitySpec {
                         "properties": {
                             "op": {
                                 "type": "string",
+                                "description": "Interaction operation to execute in this step",
                                 "enum": [
                                     "click", "dblclick", "hover", "focus", "fill", "type",
                                     "insert_text", "press", "select", "check", "uncheck",
@@ -840,26 +846,26 @@ fn act_capability_spec() -> CapabilitySpec {
                                     "upload_blob", "fill_secret"
                                 ]
                             },
-                            "ref": { "type": "string", "description": "ARIA element ref (e.g. 'e4')" },
-                            "selector": { "type": "string", "description": "CSS selector fallback" },
+                            "ref": { "type": "string", "description": "ARIA element ref from snapshot (e.g. 'e4'; not supported by upload_blob—use CSS selector instead)" },
+                            "selector": { "type": "string", "description": "CSS selector fallback (required for upload_blob file inputs)" },
                             "text": { "type": "string", "description": "Text for fill/type/insert_text/wait" },
                             "key": { "type": "string", "description": "Key name for press (e.g. 'Enter')" },
                             "value": { "type": "string", "description": "Option value for select" },
-                            "delta_x": { "type": "number" },
-                            "delta_y": { "type": "number" },
+                            "delta_x": { "type": "number", "description": "Horizontal scroll or wheel delta in pixels (for scroll / mouse wheel)" },
+                            "delta_y": { "type": "number", "description": "Vertical scroll or wheel delta in pixels (positive scrolls down)" },
                             "ms": { "type": "integer", "description": "Duration or condition timeout ms for wait" },
                             "url": { "type": "string", "description": "URL substring to match for wait" },
-                            "accept": { "type": "boolean", "description": "Accept or dismiss dialog" },
-                            "prompt_text": { "type": "string" },
-                            "action": { "type": "string", "enum": ["move", "down", "up", "wheel"] },
-                            "x": { "type": "number" },
-                            "y": { "type": "number" },
-                            "button": { "type": "string", "enum": ["left", "right", "middle"] },
-                            "blob_id": { "type": "string", "description": "O-Machine BlobId for upload_blob" },
-                            "filename": { "type": "string", "description": "Optional filename for upload_blob" },
-                            "preserve_name": { "type": "boolean" },
-                            "credential": { "type": "string", "description": "Vault credential handle for fill_secret" },
-                            "field": { "type": "string", "enum": ["username", "password", "totp"] }
+                            "accept": { "type": "boolean", "description": "Accept (true) or dismiss (false) browser alert/confirm/prompt dialog" },
+                            "prompt_text": { "type": "string", "description": "Optional text entered into a JavaScript prompt() dialog when accept=true" },
+                            "action": { "type": "string", "enum": ["move", "down", "up", "wheel"], "description": "Pointer action for op='mouse'" },
+                            "x": { "type": "number", "description": "Viewport X coordinate in CSS pixels for op='mouse'" },
+                            "y": { "type": "number", "description": "Viewport Y coordinate in CSS pixels for op='mouse'" },
+                            "button": { "type": "string", "enum": ["left", "right", "middle"], "description": "Mouse button for op='mouse' down/up (default 'left')" },
+                            "blob_id": { "type": "string", "description": "Stored blob ID to attach for op='upload_blob' (must pair with CSS selector)" },
+                            "filename": { "type": "string", "description": "Optional override filename for op='upload_blob'" },
+                            "preserve_name": { "type": "boolean", "description": "Keep original blob filename metadata on op='upload_blob' when filename is omitted" },
+                            "credential": { "type": "string", "description": "Vault credential handle for op='fill_secret'" },
+                            "field": { "type": "string", "enum": ["username", "password", "totp"], "description": "Credential field to inject host-side for op='fill_secret'" }
                         },
                         "additionalProperties": false
                     }
@@ -883,7 +889,7 @@ fn download_capability_spec() -> CapabilitySpec {
     CapabilitySpec {
         name: TOOL_DOWNLOAD.to_owned(),
         description: format!(
-            "Fetch a file URL using the tab's authenticated browser cookies and stream it directly into O-Machine BlobStore, returning its blob_id, MIME type, and byte size. Call `{{{{builtin:{KERNEL_CAPABILITY_READ_BLOB}}}}}` with the returned `blob_id` to inspect downloaded images, PDFs, or text directly."
+            "Fetch a file URL using the tab's authenticated browser cookies and store it as a blob, returning its blob_id, MIME type, and byte size. Call `{{{{builtin:{KERNEL_CAPABILITY_READ_BLOB}}}}}` with the returned `blob_id` to inspect downloaded images, PDFs, or text directly."
         ),
         params_schema: json!({
             "type": "object",
@@ -899,7 +905,7 @@ fn download_capability_spec() -> CapabilitySpec {
                 },
                 "name": {
                     "type": "string",
-                    "description": "Optional filename hint stored on the BlobStore object"
+                    "description": "Optional filename hint stored on the blob"
                 }
             },
             "additionalProperties": false
@@ -911,38 +917,63 @@ fn download_capability_spec() -> CapabilitySpec {
 }
 
 fn inspect_capability_spec(allow_eval: bool) -> CapabilitySpec {
-    let eval_desc = if allow_eval {
-        "Inspect runtime browser diagnostics: `console`, `errors`, `network`, or `eval` (JavaScript expression)."
+    let (description, params_schema) = if allow_eval {
+        (
+            "Inspect runtime browser diagnostics: `console`, `errors`, `network`, or `eval` (JavaScript expression).",
+            json!({
+                "type": "object",
+                "required": ["kind"],
+                "properties": {
+                    "tab": {
+                        "type": "string",
+                        "description": "Target tab ID (defaults to active tab)"
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["console", "errors", "network", "eval"],
+                        "description": "Diagnostic category"
+                    },
+                    "expr": {
+                        "type": "string",
+                        "description": "JavaScript expression (required when kind='eval')"
+                    },
+                    "filter": {
+                        "type": "string",
+                        "description": "Optional substring filter for network/console logs"
+                    }
+                },
+                "additionalProperties": false
+            }),
+        )
     } else {
-        "Inspect runtime browser diagnostics: `console`, `errors`, or `network` (`eval` is disabled by host policy)."
+        (
+            "Inspect runtime browser diagnostics: `console`, `errors`, or `network`.",
+            json!({
+                "type": "object",
+                "required": ["kind"],
+                "properties": {
+                    "tab": {
+                        "type": "string",
+                        "description": "Target tab ID (defaults to active tab)"
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["console", "errors", "network"],
+                        "description": "Diagnostic category"
+                    },
+                    "filter": {
+                        "type": "string",
+                        "description": "Optional substring filter for network/console logs"
+                    }
+                },
+                "additionalProperties": false
+            }),
+        )
     };
     CapabilitySpec {
         name: TOOL_INSPECT.to_owned(),
-        description: eval_desc.to_owned(),
-        params_schema: json!({
-            "type": "object",
-            "required": ["kind"],
-            "properties": {
-                "tab": {
-                    "type": "string",
-                    "description": "Target tab ID (defaults to active tab)"
-                },
-                "kind": {
-                    "type": "string",
-                    "enum": ["console", "errors", "network", "eval"],
-                    "description": "Diagnostic category"
-                },
-                "expr": {
-                    "type": "string",
-                    "description": "JavaScript expression (required when kind='eval')"
-                },
-                "filter": {
-                    "type": "string",
-                    "description": "Optional substring filter for network/console logs"
-                }
-            },
-            "additionalProperties": false
-        }),
+        description: description.to_owned(),
+        params_schema,
         exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
@@ -952,7 +983,7 @@ fn inspect_capability_spec(allow_eval: bool) -> CapabilitySpec {
 fn handoff_capability_spec() -> CapabilitySpec {
     CapabilitySpec {
         name: TOOL_HANDOFF.to_owned(),
-        description: "Coordinate human-in-the-loop browser takeover: `pause` blocks further agent actions (409 tab_paused_handoff) and attaches a preview screenshot while waiting for the user to solve login/2FA/CAPTCHA/payment; `status` checks whether the user resumed; `resume` releases the handoff lock.".to_owned(),
+        description: "Coordinate human-in-the-loop browser takeover: `pause` blocks further agent actions with `tab_paused_handoff` and attaches a preview screenshot while waiting for the user to solve login/2FA/CAPTCHA/payment; `status` checks whether the user resumed; `resume` releases the handoff lock.".to_owned(),
         params_schema: json!({
             "type": "object",
             "properties": {
@@ -986,4 +1017,42 @@ fn handoff_capability_spec() -> CapabilitySpec {
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
     }
+}
+
+fn format_snapshot_output(res: &crate::contract::SnapshotResponse) -> String {
+    let mode = match res.mode {
+        crate::contract::SnapshotMode::Interactive => "interactive",
+        crate::contract::SnapshotMode::Full => "full",
+        crate::contract::SnapshotMode::Text => "text",
+        crate::contract::SnapshotMode::Screenshot => "screenshot",
+        crate::contract::SnapshotMode::Capture => "capture",
+        crate::contract::SnapshotMode::Pdf => "pdf",
+    };
+    let mut out = format!(
+        "tab_id={} mode={mode} truncated={}",
+        res.tab_id, res.truncated
+    );
+    if let Some(ref blob_id) = res.blob_id {
+        let _ = write!(out, " blob_id={blob_id}");
+    }
+    if let Some(ref mime) = res.mime {
+        let _ = write!(out, " mime={mime}");
+    }
+    if let Some(size) = res.size_bytes {
+        let _ = write!(out, " size_bytes={size}");
+    }
+    if !res.url.is_empty() {
+        let _ = write!(out, "\nurl: {}", res.url);
+    }
+    if !res.title.is_empty() {
+        let _ = write!(out, "\ntitle: {}", res.title);
+    }
+    if let Some(ref notice) = res.idpi_warning {
+        let _ = write!(out, "\nidpi_warning: {}", notice.warning);
+    }
+    if let Some(ref content) = res.content {
+        out.push_str("\n\n");
+        out.push_str(content);
+    }
+    out
 }

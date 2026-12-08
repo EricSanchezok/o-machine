@@ -1554,6 +1554,18 @@ async fn mcp_tool_is_error_preserves_multimodal_parts_and_maps_invalid_params() 
     let put = h.admin.mcp_put(&spec, &McpSecretUpdate::default()).await?;
     assert_eq!(put.server.state, McpServerState::Ready);
     wait_for_capability(&h.kernel, "ext_mcp_errsrv__rich_err", true).await;
+    let errsrv_claim = h
+        .kernel
+        .capabilities()
+        .bot_group_claims()
+        .iter()
+        .find(|c| c.group == "ext_mcp_errsrv")
+        .map(|c| c.claim.clone())
+        .ok_or("missing synthesized claim for ext_mcp_errsrv")?;
+    assert!(
+        errsrv_claim.contains("rich_err") && errsrv_claim.contains("bad_params"),
+        "zero-config MCP claim should surface representative tool names: {errsrv_claim}"
+    );
 
     let spawn_payload = h
         .admin

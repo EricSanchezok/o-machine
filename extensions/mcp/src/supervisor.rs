@@ -8,6 +8,7 @@
 //! atomic `CapabilitiesSync` publishing over `WS /v1/extension`.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
@@ -998,7 +999,7 @@ impl ServerActor {
         let effective_claim = Some(resolve_group_claim(
             &self.spec,
             server_desc.as_deref(),
-            prepared.summaries.len(),
+            &prepared.summaries,
         ));
         let effective_instructions =
             resolve_group_instructions(&self.spec, server_instructions.as_deref());
@@ -1451,7 +1452,7 @@ fn build_tool_runtimes(
 fn resolve_group_claim(
     spec: &McpServerSpec,
     server_desc: Option<&str>,
-    tools_count: usize,
+    tools: &[McpToolSummary],
 ) -> String {
     if let Some(explicit) = spec
         .claim
@@ -1461,16 +1462,35 @@ fn resolve_group_claim(
     {
         return truncate_utf8(explicit, MAX_CLAIM_BYTES);
     }
-    let synthesized = server_desc.map_or_else(
-        || {
-            format!(
-                "MCP server '{}' providing {tools_count} tool(s).",
-                spec.name
-            )
-        },
-        ToOwned::to_owned,
-    );
-    truncate_utf8(&synthesized, MAX_CLAIM_BYTES)
+    if let Some(desc) = server_desc.map(str::trim).filter(|s| !s.is_empty()) {
+        return truncate_utf8(desc, MAX_CLAIM_BYTES);
+    }
+    if tools.is_empty() {
+        return truncate_utf8(
+            &format!("MCP server '{}' (0 tools).", spec.name),
+            MAX_CLAIM_BYTES,
+        );
+    }
+    let mut out = format!("MCP server '{}' ({} tools): ", spec.name, tools.len());
+    for (listed, tool) in tools.iter().enumerate() {
+        let sep = if listed == 0 { "" } else { ", " };
+        let remaining_after = tools.len().saturating_sub(listed + 1);
+        let tail_reserve = if remaining_after > 0 {
+            format!(", ... (+{remaining_after} more)").len()
+        } else {
+            0
+        };
+        if out.len() + sep.len() + tool.capability_name.len() + tail_reserve > MAX_CLAIM_BYTES {
+            let omitted = tools.len().saturating_sub(listed);
+            if listed > 0 {
+                let _ = write!(out, ", ... (+{omitted} more)");
+            }
+            break;
+        }
+        out.push_str(sep);
+        out.push_str(&tool.capability_name);
+    }
+    truncate_utf8(&out, MAX_CLAIM_BYTES)
 }
 
 fn resolve_group_instructions(

@@ -1138,10 +1138,18 @@ fn workspace_capability_groups_link_cleanly_across_multi_instance_sources() -> T
                 );
             }
 
+            assert!(
+                !linked_inst.text.contains("oom_score_adj")
+                    && !linked_inst.text.contains("cap-std")
+                    && !linked_inst.text.contains("OMS"),
+                "workspace instructions leaked internal jargon: {}",
+                linked_inst.text
+            );
             let proc_wire = encode_remote_capability_name(&source_id, "ws", TOOL_PROC);
             for entry in &group.entries {
                 let desc = link_capability_template(&entry.description, &namespaced, &raw_names);
                 assert!(desc.unresolved.is_empty());
+                assert!(!desc.text.contains("Part::Blob") && !desc.text.contains("OMS"));
                 let mut schema = entry.params_schema.clone();
                 let schema_unresolved =
                     link_schema_descriptions(&mut schema, &namespaced, &raw_names);

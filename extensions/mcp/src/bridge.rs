@@ -472,7 +472,10 @@ async fn convert_content_block(
                 );
                 store_base64_blob(&blob, &mime, Some(uri), host).await
             }
-            other => Ok(Part::text(format!("{other:?}"))),
+            other => {
+                tracing::debug!(variant = ?other, "ignoring unsupported MCP embedded resource variant");
+                Ok(Part::text("[unsupported MCP resource content]"))
+            }
         },
         ContentBlock::ResourceLink(res) => {
             let mut line = format!("[resource_link: {} ({})]", res.name, res.uri);
@@ -486,7 +489,10 @@ async fn convert_content_block(
             }
             Ok(Part::text(line))
         }
-        other => Ok(Part::text(format!("{other:?}"))),
+        other => {
+            tracing::debug!(variant = ?other, "ignoring unsupported MCP content block variant");
+            Ok(Part::text("[unsupported MCP content block]"))
+        }
     }
 }
 
