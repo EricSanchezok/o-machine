@@ -44,6 +44,7 @@ fn extension_manifest_is_valid_and_strictly_least_privilege() -> TestResult {
 
     // Strictly forbidden scopes per ADR 0019 & Spec 0020.
     assert!(!perms.allows_syscall(SyscallScope::TimelineRead));
+    assert!(!perms.allows_syscall(SyscallScope::TimelineAppend));
     assert!(!perms.allows_syscall(SyscallScope::Inference));
     assert!(!perms.allows_syscall(SyscallScope::Prompt));
     assert!(!perms.allows_syscall(SyscallScope::Secrets));
