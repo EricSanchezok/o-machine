@@ -10,7 +10,7 @@
 //! - Upcall #3 (`Hook`): `< 1 ms` KV-cache-safe `BeforeInfer` hook (`embodied_state`).
 //! - Upcall #4 (`Signal`): `Bots` (`BotStatus::Closed`), `Auth` (`TokenRevoked`), `Custom`
 //!   (`realtime` Floor Control), plus emitting `embodied.*`.
-//! - Upcall #5 (`Control`): 19 symmetrical `embodied.*` RPCs.
+//! - Upcall #5 (`Control`): 21 symmetrical `embodied.*` RPCs.
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -81,6 +81,7 @@ pub struct EmbodiedManager {
     sessions: Arc<SessionCoordinator>,
     runtime_config: Arc<RwLock<EmbodiedRuntimeConfig>>,
     fallback_config: EmbodiedRuntimeConfig,
+    event_tx: mpsc::Sender<BodyTransportEvent>,
     ws_listener: Mutex<Option<ReverseWsTransport>>,
     lifecycle_cancel: CancelToken,
     event_task: Mutex<Option<JoinHandle<()>>>,
@@ -158,7 +159,7 @@ impl EmbodiedManager {
                     addr,
                     Arc::clone(&vault),
                     Arc::clone(&runtime_config),
-                    event_tx,
+                    event_tx.clone(),
                     &lifecycle_cancel,
                 )
                 .await?;
@@ -176,6 +177,7 @@ impl EmbodiedManager {
             sessions,
             runtime_config,
             fallback_config,
+            event_tx,
             ws_listener: Mutex::new(ws_listener),
             lifecycle_cancel,
             event_task: Mutex::new(None),
@@ -200,6 +202,41 @@ impl EmbodiedManager {
             .await
             .as_ref()
             .map(ReverseWsTransport::bound_addr)
+    }
+
+    async fn rebind_ws_listener(&self, next_addr: Option<&str>) {
+        let mut slot = self.ws_listener.lock().await;
+        if let Some(old) = slot.take() {
+            old.shutdown().await;
+        }
+        let Some(trimmed) = next_addr.map(str::trim).filter(|s| !s.is_empty()) else {
+            info!("reverse-WS listener disabled by hot config reload");
+            return;
+        };
+        let addr: SocketAddr = match trimmed.parse() {
+            Ok(a) => a,
+            Err(err) => {
+                warn!(addr = %trimmed, error = %err, "ignoring unparseable ws_listen_addr on hot reload");
+                return;
+            }
+        };
+        match ReverseWsTransport::start(
+            addr,
+            Arc::clone(&self.vault),
+            Arc::clone(&self.runtime_config),
+            self.event_tx.clone(),
+            &self.lifecycle_cancel,
+        )
+        .await
+        {
+            Ok(listener) => {
+                info!(bound = %listener.bound_addr(), "reverse-WS listener rebound on hot reload");
+                *slot = Some(listener);
+            }
+            Err(err) => {
+                warn!(addr = %addr, error = %err, "failed to rebind reverse-WS listener on hot reload");
+            }
+        }
     }
 
     /// Returns the latest completed Extension Plane registration epoch (`0` before first handshake).
@@ -387,7 +424,7 @@ impl EmbodiedManager {
         ]
     }
 
-    /// Declares the 19 symmetrical `embodied.*` Control Plane actions.
+    /// Declares the 21 symmetrical `embodied.*` Control Plane actions.
     #[must_use]
     pub fn control_services() -> Vec<ControlServiceSpec> {
         vec![
@@ -911,10 +948,19 @@ impl ExtensionHandler for EmbodiedManager {
     async fn on_config_changed(&self, config: Arc<ExtensionConfigSnapshot>) {
         match EmbodiedRuntimeConfig::from_snapshot(&config, &self.fallback_config) {
             Ok(next) => {
-                *self
-                    .runtime_config
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+                let prev_ws_addr = {
+                    let mut guard = self
+                        .runtime_config
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let prev = guard.ws_listen_addr.clone();
+                    *guard = next.clone();
+                    prev
+                };
+                if prev_ws_addr != next.ws_listen_addr {
+                    self.rebind_ws_listener(next.ws_listen_addr.as_deref())
+                        .await;
+                }
                 self.sessions.on_config_reloaded();
                 info!(
                     revision = config.revision,

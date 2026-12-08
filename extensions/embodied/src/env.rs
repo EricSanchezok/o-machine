@@ -216,3 +216,20 @@ pub fn detect_cli_color_mode() -> ColorMode {
     let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
     detect_color_mode_from(no_color)
 }
+
+/// Reads an optional secret API key from a caller-specified environment variable name
+/// (`--api-key-env`), keeping process-env access centralized in `src/env.rs`.
+#[cfg(feature = "client")]
+pub fn read_env_secret(var_name: &str) -> crate::contract::Result<String> {
+    let val = std::env::var(var_name).map_err(|_| {
+        crate::contract::EmbodiedError::InvalidArgument(format!(
+            "environment variable '{var_name}' referenced by --api-key-env is not set"
+        ))
+    })?;
+    if val.trim().is_empty() {
+        return Err(crate::contract::EmbodiedError::InvalidArgument(format!(
+            "environment variable '{var_name}' referenced by --api-key-env is empty"
+        )));
+    }
+    Ok(val)
+}

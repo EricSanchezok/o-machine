@@ -1709,3 +1709,372 @@ async fn scenario_8_directive_schema_foreground_isolation_token_revoked_and_cli(
     harness.shutdown().await;
     Ok(())
 }
+
+/// Scenario 9:
+/// - Normal succeeding Body domain tool (`ping_sensor`) releases `BrainToolActive` cleanly via
+///   `ToolLeaseGuard` so an immediately following `set_directive` transitions into
+///   `CerebellumActive` and dispatches live `body.execute` commands.
+/// - Consecutive `ActionChunk` ticks transmit non-empty RTC `chunk_spec.rtc_frozen_prefix`
+///   derived from the previously dispatched trajectory.
+/// - `ForwardWsTransport` dials out to a LAN WebSocket Body server, completes `body.handshake`,
+///   and brings the Body online.
+#[allow(clippy::too_many_lines)]
+#[tokio::test]
+async fn scenario_9_normal_domain_tool_resumes_s1_action_chunk_rtc_and_forward_ws() -> TestResult {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use om_ext_embodied::contract::{BodyInboundEnvelope, BodyOutboundEnvelope};
+    use serde_json::Value;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::accept_async;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let tmp = tempdir()?;
+    let harness = EmbodiedHarness::start(tmp.path(), EmbodiedRuntimeConfig::default()).await?;
+
+    // 1. Register ActionChunk Cerebellum (for RTC frozen-prefix verification) + DJev Cerebellum.
+    let chunk_cfg = MockCerebellumConfig::default();
+    let chunk_server = MockCerebellumServer::start(chunk_cfg.clone()).await?;
+    let djev_cfg = MockCerebellumConfig::default();
+    let djev_server = MockCerebellumServer::start(djev_cfg.clone()).await?;
+
+    harness
+        .admin
+        .embodied_cerebellum_upsert(&CerebellumUpsertRequest {
+            id: "djev_tool_resume".to_owned(),
+            display_name: None,
+            protocol: CerebellumProtocol::DjevEvaluate,
+            endpoint: djev_server.base_url.clone(),
+            model: None,
+            supported_action_modes: vec![ActionMode::DiscreteChoice],
+            supports_vision: false,
+            action_space_id: None,
+            observation_space_id: None,
+            stateful_session: false,
+            timeout_ms: Some(2_000),
+            max_tokens: None,
+            reasoning_effort: None,
+            fallback_id: None,
+            api_key: None,
+            clear_api_key: false,
+            auth_header_name: None,
+            extra: serde_json::Map::new(),
+            set_default_for_mode: None,
+        })
+        .await?;
+
+    harness
+        .admin
+        .embodied_cerebellum_upsert(&CerebellumUpsertRequest {
+            id: "vla_rtc".to_owned(),
+            display_name: None,
+            protocol: CerebellumProtocol::ActionChunk,
+            endpoint: chunk_server.base_url.clone(),
+            model: None,
+            supported_action_modes: vec![ActionMode::ActionChunk],
+            supports_vision: false,
+            action_space_id: Some("arm_2dof".to_owned()),
+            observation_space_id: None,
+            stateful_session: false,
+            timeout_ms: Some(2_000),
+            max_tokens: None,
+            reasoning_effort: None,
+            fallback_id: None,
+            api_key: None,
+            clear_api_key: false,
+            auth_header_name: None,
+            extra: serde_json::Map::new(),
+            set_default_for_mode: None,
+        })
+        .await?;
+
+    // --- Part A: Normal domain tool completion must NOT wedge `BrainToolActive` ---
+    harness
+        .admin
+        .embodied_body_upsert(&BodyUpsertRequest {
+            body_id: "tool_resume_body".to_owned(),
+            display_name: Some("Tool Resume Body".to_owned()),
+            transport: BodyTransportSpec::ReverseWs,
+            default_cerebellum_id: Some("djev_tool_resume".to_owned()),
+            cerebellum_disabled: false,
+            force_require_safety_unlock: false,
+            hysteresis_override: None,
+            max_rate_hz_override: Some(20),
+        })
+        .await?;
+    let tok_a = harness
+        .admin
+        .embodied_body_token_create("tool_resume_body")
+        .await?;
+
+    let fast_tool = CapabilitySpec {
+        name: "ping_sensor".to_owned(),
+        description: "Fast sensor self-check".to_owned(),
+        params_schema: json!({
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+        }),
+        locks: Vec::new(),
+        interrupt_policy: InterruptPolicy::Cancel,
+    };
+    let hs_a = make_handshake(
+        "tool_resume_body",
+        false,
+        vec![ActionMode::DiscreteChoice],
+        vec![fast_tool],
+    );
+    let body_a = MockWsBody::connect(harness.ws_addr, &tok_a.bearer_token, hs_a).await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            harness
+                .admin
+                .embodied_body_get("tool_resume_body")
+                .await
+                .is_ok_and(|b| b.online && b.dynamic_group_name.is_some())
+        })
+        .await
+    );
+    let raw_group_a = harness
+        .admin
+        .embodied_body_get("tool_resume_body")
+        .await?
+        .dynamic_group_name
+        .ok_or("missing dynamic group for tool_resume_body")?;
+
+    body_a
+        .send_perception(simple_perception(1, "ready", None))
+        .await?;
+
+    let cap_attach =
+        encode_remote_capability_name(&harness.ext_source, DEFAULT_EMBODIED_GROUP, TOOL_ATTACH);
+    let cap_dir = encode_remote_capability_name(
+        &harness.ext_source,
+        DEFAULT_EMBODIED_GROUP,
+        TOOL_SET_DIRECTIVE,
+    );
+    let cap_ping = encode_remote_capability_name(&harness.ext_source, &raw_group_a, "ping_sensor");
+
+    // Attach + invoke normal succeeding domain tool + immediately call set_directive.
+    harness.oracle.push_turn(vec![
+        CapabilityCall::new(
+            "a1",
+            cap_attach.clone(),
+            json!({ "body_id": "tool_resume_body" }),
+        ),
+        CapabilityCall::new("a2", cap_ping, json!({})),
+        CapabilityCall::new(
+            "a3",
+            cap_dir.clone(),
+            json!({ "body_id": "tool_resume_body", "intent": "Advance immediately" }),
+        ),
+    ]);
+
+    let bot_a = harness
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::Agent(Caller::Foreground),
+            "tool-resume-bot".to_owned(),
+            "Run domain tool then directive".to_owned(),
+            None,
+            Some(vec![Part::text("Run ping_sensor then set_directive.")]),
+            None,
+        )
+        .await?;
+    let _ = harness.wait_bot_idle(&bot_a.id).await?;
+
+    let snap_a = harness
+        .admin
+        .embodied_session_inspect("tool_resume_body")
+        .await?;
+    assert_eq!(
+        snap_a.state,
+        SessionState::CerebellumActive,
+        "session must enter CerebellumActive after normal domain tool completes"
+    );
+
+    body_a
+        .send_perception(simple_perception(2, "moving", None))
+        .await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            !body_a.executes.lock().await.is_empty()
+        })
+        .await,
+        "remote Cerebellum must dispatch body.execute after normal domain tool completion"
+    );
+    body_a.disconnect().await;
+
+    // --- Part B: ActionChunk real RTC frozen-prefix handoff across consecutive ticks ---
+    harness
+        .admin
+        .embodied_body_upsert(&BodyUpsertRequest {
+            body_id: "rtc_arm".to_owned(),
+            display_name: Some("RTC Arm".to_owned()),
+            transport: BodyTransportSpec::ReverseWs,
+            default_cerebellum_id: Some("vla_rtc".to_owned()),
+            cerebellum_disabled: false,
+            force_require_safety_unlock: false,
+            hysteresis_override: None,
+            max_rate_hz_override: Some(20),
+        })
+        .await?;
+    let tok_b = harness.admin.embodied_body_token_create("rtc_arm").await?;
+    let mut hs_b = make_handshake("rtc_arm", false, vec![ActionMode::ActionChunk], Vec::new());
+    hs_b.action_space_spec = Some(ActionSpaceSpec {
+        action_space_id: "arm_2dof".to_owned(),
+        coordinate_frame: Some("base_link".to_owned()),
+        dt_ms: 200,
+        horizon: 4,
+        dimensions: vec![
+            ActionDimensionSpec {
+                name: "j0".to_owned(),
+                unit: "rad".to_owned(),
+                min: -3.0,
+                max: 3.0,
+            },
+            ActionDimensionSpec {
+                name: "j1".to_owned(),
+                unit: "rad".to_owned(),
+                min: -3.0,
+                max: 3.0,
+            },
+        ],
+    });
+    let body_b = MockWsBody::connect(harness.ws_addr, &tok_b.bearer_token, hs_b).await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            harness
+                .admin
+                .embodied_body_get("rtc_arm")
+                .await
+                .is_ok_and(|b| b.online)
+        })
+        .await
+    );
+
+    harness.oracle.push_turn(vec![
+        CapabilityCall::new("b1", cap_attach, json!({ "body_id": "rtc_arm" })),
+        CapabilityCall::new(
+            "b2",
+            cap_dir,
+            json!({ "body_id": "rtc_arm", "intent": "Smooth reach" }),
+        ),
+    ]);
+    let bot_b = harness
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::Agent(Caller::Foreground),
+            "rtc-bot".to_owned(),
+            "Run RTC ActionChunk".to_owned(),
+            None,
+            Some(vec![Part::text("Attach rtc_arm and start reach.")]),
+            None,
+        )
+        .await?;
+    let _ = harness.wait_bot_idle(&bot_b.id).await?;
+
+    body_b
+        .send_perception(simple_perception(1, "pose_1", None))
+        .await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            !body_b.executes.lock().await.is_empty()
+        })
+        .await
+    );
+    // Send tick #2 within the previous chunk's 4 * 200ms = 800ms horizon so RTC prefix is non-empty.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    body_b
+        .send_perception(simple_perception(2, "pose_2", None))
+        .await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            body_b.executes.lock().await.len() >= 2
+        })
+        .await
+    );
+    let rtc_reqs = chunk_cfg.step_requests.lock().await;
+    assert!(
+        rtc_reqs.len() >= 2,
+        "expected at least 2 ActionChunk requests"
+    );
+    let second_prefix = rtc_reqs[1]
+        .pointer("/chunk_spec/rtc_frozen_prefix")
+        .and_then(Value::as_array)
+        .ok_or("missing rtc_frozen_prefix on second ActionChunk step")?;
+    assert!(
+        !second_prefix.is_empty(),
+        "second ActionChunk step must include non-empty rtc_frozen_prefix from previous trajectory"
+    );
+    drop(rtc_reqs);
+    body_b.disconnect().await;
+
+    // --- Part C: Real `ForwardWsTransport` outbound connector ---
+    let fwd_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let fwd_addr = fwd_listener.local_addr()?;
+    let fwd_task = tokio::spawn(async move {
+        if let Ok((stream, _)) = fwd_listener.accept().await
+            && let Ok(ws) = accept_async(stream).await
+        {
+            let (mut sink, mut rx) = ws.split();
+            let hs = make_handshake(
+                "lan_fwd_body",
+                false,
+                vec![ActionMode::DiscreteChoice],
+                Vec::new(),
+            );
+            if let Ok(text) = serde_json::to_string(&BodyInboundEnvelope::Handshake(Box::new(hs))) {
+                let _ = sink.send(Message::Text(text.into())).await;
+            }
+            while let Some(Ok(msg)) = rx.next().await {
+                if let Message::Text(t) = msg
+                    && let Ok(BodyOutboundEnvelope::Ping { timestamp_ms }) =
+                        serde_json::from_str::<BodyOutboundEnvelope>(t.as_str())
+                    && let Ok(pong) =
+                        serde_json::to_string(&BodyInboundEnvelope::Pong { timestamp_ms })
+                {
+                    let _ = sink.send(Message::Text(pong.into())).await;
+                }
+            }
+        }
+    });
+
+    harness
+        .admin
+        .embodied_body_upsert(&BodyUpsertRequest {
+            body_id: "lan_fwd_body".to_owned(),
+            display_name: Some("LAN Forward WS Body".to_owned()),
+            transport: BodyTransportSpec::ForwardWs {
+                url: format!("ws://{fwd_addr}"),
+            },
+            default_cerebellum_id: None,
+            cerebellum_disabled: true,
+            force_require_safety_unlock: false,
+            hysteresis_override: None,
+            max_rate_hz_override: None,
+        })
+        .await?;
+
+    assert!(
+        wait_until(Duration::from_secs(4), || async {
+            harness
+                .admin
+                .embodied_body_get("lan_fwd_body")
+                .await
+                .is_ok_and(|b| b.online)
+        })
+        .await,
+        "ForwardWsTransport must connect to LAN Body WS server and bring Body online"
+    );
+
+    let rm_fwd = harness.admin.embodied_body_remove("lan_fwd_body").await?;
+    assert!(rm_fwd.removed);
+    fwd_task.abort();
+
+    chunk_server.shutdown().await;
+    djev_server.shutdown().await;
+    harness.shutdown().await;
+    Ok(())
+}

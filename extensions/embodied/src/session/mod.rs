@@ -61,6 +61,14 @@ pub(crate) struct ControlTickContext {
     pub(crate) step_sequence: u64,
     pub(crate) remote_session_id: String,
     pub(crate) step_cancel: CancelToken,
+    pub(crate) rtc_frozen_prefix: Vec<Vec<f32>>,
+}
+
+struct LastDispatchedChunk {
+    dispatched_at_ms: i64,
+    dt_ms: u32,
+    steps: Vec<Vec<f32>>,
+    last_latency_ms: u64,
 }
 
 struct BodySession {
@@ -82,7 +90,9 @@ struct BodySession {
     total_escalations: u64,
     hold_reason: Option<String>,
     active_step_cancel: CancelToken,
-    active_tool_cancels: Vec<CancelToken>,
+    next_tool_token_id: u64,
+    active_tool_cancels: BTreeMap<u64, CancelToken>,
+    last_action_chunk: Option<LastDispatchedChunk>,
     escalation_gate: EscalationGate,
     recorder: SessionRecorder,
     perception_slot: Arc<LatestPerceptionSlot>,
@@ -109,7 +119,9 @@ impl BodySession {
             total_escalations: 0,
             hold_reason: None,
             active_step_cancel: CancelToken::new(),
-            active_tool_cancels: Vec::new(),
+            next_tool_token_id: 1,
+            active_tool_cancels: BTreeMap::new(),
+            last_action_chunk: None,
             escalation_gate: EscalationGate::default(),
             recorder: SessionRecorder::new(trace_capacity),
             perception_slot: Arc::new(LatestPerceptionSlot::new()),
@@ -119,10 +131,28 @@ impl BodySession {
     fn cancel_in_flight_step(&mut self) {
         self.active_step_cancel.cancel();
         self.active_step_cancel = CancelToken::new();
+        self.last_action_chunk = None;
+    }
+
+    fn compute_rtc_frozen_prefix(&self, now_ms: i64) -> Vec<Vec<f32>> {
+        let Some(ref last) = self.last_action_chunk else {
+            return Vec::new();
+        };
+        let step_ms = u64::from(last.dt_ms.max(1));
+        let elapsed_ms = u64::try_from(now_ms.saturating_sub(last.dispatched_at_ms)).unwrap_or(0);
+        let executed = usize::try_from(elapsed_ms / step_ms).unwrap_or(usize::MAX);
+        if executed >= last.steps.len() {
+            return Vec::new();
+        }
+        let freeze_len =
+            usize::try_from(last.last_latency_ms.div_ceil(step_ms).max(1)).unwrap_or(1);
+        let end = executed.saturating_add(freeze_len).min(last.steps.len());
+        last.steps[executed..end].to_vec()
     }
 
     fn cancel_all_tools(&mut self) {
-        for tok in self.active_tool_cancels.drain(..) {
+        let cancels = std::mem::take(&mut self.active_tool_cancels);
+        for (_, tok) in cancels {
             tok.cancel();
         }
     }
@@ -131,6 +161,47 @@ impl BodySession {
 struct LoopTaskHandle {
     cancel: CancelToken,
     join: JoinHandle<()>,
+}
+
+/// RAII guard guaranteeing `active_tool_cancels` and `SessionState::BrainToolActive` are released
+/// on normal completion, error, or mid-flight future drop.
+struct ToolLeaseGuard<'a> {
+    sessions: &'a RwLock<BTreeMap<String, BodySession>>,
+    body_id: String,
+    tool_token_id: u64,
+    prev_state: SessionState,
+}
+
+impl Drop for ToolLeaseGuard<'_> {
+    fn drop(&mut self) {
+        let mut sessions = self
+            .sessions
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(session) = sessions.get_mut(&self.body_id) {
+            session.active_tool_cancels.remove(&self.tool_token_id);
+            session
+                .active_tool_cancels
+                .retain(|_, tok| !tok.is_cancelled());
+            if session.state == SessionState::BrainToolActive
+                && session.active_tool_cancels.is_empty()
+            {
+                let resume_cerebellum = session.directive.is_some()
+                    && (self.prev_state == SessionState::CerebellumActive
+                        || session.last_used_cerebellum_id.is_some());
+                session.state = if resume_cerebellum {
+                    SessionState::CerebellumActive
+                } else if session.safety_locked {
+                    SessionState::SafetyLocked
+                } else {
+                    SessionState::ReadyIdle
+                };
+                if session.state == SessionState::CerebellumActive {
+                    session.perception_slot.wake();
+                }
+            }
+        }
+    }
 }
 
 /// Coordinates all Body sessions, leases, safety locks, S1/S2 arbitration, and `BeforeInfer`
@@ -941,7 +1012,7 @@ impl SessionCoordinator {
         caller_cancel: &CancelToken,
     ) -> Result<CapabilityOutput> {
         let tool_cancel = caller_cancel.child();
-        let prev_state = {
+        let (tool_token_id, prev_state) = {
             let mut sessions = self
                 .sessions
                 .write()
@@ -971,46 +1042,25 @@ impl SessionCoordinator {
                 )));
             }
             let prev = session.state;
+            let token_id = session.next_tool_token_id;
+            session.next_tool_token_id = session.next_tool_token_id.saturating_add(1);
             session.state = SessionState::BrainToolActive;
-            session.active_tool_cancels.push(tool_cancel.clone());
-            prev
+            session
+                .active_tool_cancels
+                .insert(token_id, tool_cancel.clone());
+            (token_id, prev)
         };
 
-        let result = self
-            .bodies
+        let _guard = ToolLeaseGuard {
+            sessions: &self.sessions,
+            body_id: body_id.to_owned(),
+            tool_token_id,
+            prev_state,
+        };
+
+        self.bodies
             .invoke_domain_tool(body_id, tool_name, args, progress_tx, &tool_cancel)
-            .await;
-
-        // Restore S1 state cleanly unless interrupted by Emergency / PausedByHuman / Detach.
-        {
-            let mut sessions = self
-                .sessions
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(session) = sessions.get_mut(body_id) {
-                session
-                    .active_tool_cancels
-                    .retain(|tok| !tok.is_cancelled());
-                if session.state == SessionState::BrainToolActive
-                    && session.active_tool_cancels.is_empty()
-                {
-                    session.state = if session.directive.is_some()
-                        && prev_state == SessionState::CerebellumActive
-                    {
-                        SessionState::CerebellumActive
-                    } else if session.safety_locked {
-                        SessionState::SafetyLocked
-                    } else {
-                        SessionState::ReadyIdle
-                    };
-                    if session.state == SessionState::CerebellumActive {
-                        session.perception_slot.wake();
-                    }
-                }
-            }
-        }
-
-        result
+            .await
     }
 
     /// Processes an asynchronous hard `BodyEvent` (Gate 3, `HumanTakeover`, `SafetyLockChanged`).
@@ -1527,7 +1577,15 @@ impl SessionCoordinator {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
 
-        let (directive, session_override, step_sequence, remote_session_id, step_cancel) = {
+        let now_ms = self.now_ms();
+        let (
+            directive,
+            session_override,
+            step_sequence,
+            remote_session_id,
+            step_cancel,
+            rtc_frozen_prefix,
+        ) = {
             let mut sessions = self
                 .sessions
                 .write()
@@ -1539,12 +1597,14 @@ impl SessionCoordinator {
             let directive = session.directive.clone()?;
             session.step_sequence = session.step_sequence.saturating_add(1);
             session.total_steps = session.total_steps.saturating_add(1);
+            let rtc_prefix = session.compute_rtc_frozen_prefix(now_ms);
             (
                 directive,
                 session.session_cerebellum_override.clone(),
                 session.step_sequence,
                 session.remote_session_id.clone(),
                 session.active_step_cancel.clone(),
+                rtc_prefix,
             )
         };
 
@@ -1592,7 +1652,30 @@ impl SessionCoordinator {
             step_sequence,
             remote_session_id,
             step_cancel,
+            rtc_frozen_prefix,
         })
+    }
+
+    pub(crate) fn record_action_chunk_dispatch(
+        &self,
+        body_id: &str,
+        dt_ms: u32,
+        steps: Vec<Vec<f32>>,
+        last_latency_ms: u64,
+    ) {
+        let now_ms = self.now_ms();
+        let mut sessions = self
+            .sessions
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(session) = sessions.get_mut(body_id) {
+            session.last_action_chunk = Some(LastDispatchedChunk {
+                dispatched_at_ms: now_ms,
+                dt_ms,
+                steps,
+                last_latency_ms,
+            });
+        }
     }
 
     pub(crate) fn resolve_cerebellum_frames(

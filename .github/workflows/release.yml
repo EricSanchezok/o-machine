@@ -59,10 +59,11 @@ jobs:
       - name: Build release binaries
         run: |
           cargo build --release --locked --workspace --bins
-          # Rebuild the companion `om-memory`, `om-browser`, and `om-scheduler` CLIs client-only (zero host runtime bloat).
+          # Rebuild the companion `om-memory`, `om-browser`, `om-scheduler`, and `om-embodied` CLIs client-only (zero host runtime bloat).
           cargo build --release --locked --package om-ext-memory --no-default-features --features client --bin om-memory
           cargo build --release --locked --package om-ext-browser --no-default-features --features client --bin om-browser
           cargo build --release --locked --package om-ext-scheduler --no-default-features --features client --bin om-scheduler
+          cargo build --release --locked --package om-ext-embodied --no-default-features --features client --bin om-embodied
 
       - name: Package core binaries and official extensions
         shell: bash
@@ -87,7 +88,7 @@ jobs:
           rm -rf "${CORE_STAGE}"
 
           # 2. Official extension bundles + standalone companion CLIs + registry metadata
-          for ext in mcp workspace memory browser scheduler; do
+          for ext in mcp workspace memory browser scheduler embodied; do
             node scripts/build-extension-bundle.mjs pack \
               --ext-dir "extensions/${ext}" \
               --platform "${PLATFORM}" \

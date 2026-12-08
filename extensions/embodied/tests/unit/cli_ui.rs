@@ -6,14 +6,20 @@
 mod client_ui_tests {
     use std::collections::BTreeMap;
 
+    use clap::CommandFactory as _;
     use host::theme::ColorMode;
-    use om_ext_embodied::cli::ui;
+    use om_ext_embodied::cli::{EmbodiedCli, ui};
     use om_ext_embodied::{
         ActionMode, BodyListResponse, BodyTokenCreateResponse, CerebellumListResponse,
         CerebellumProtocol, CerebellumTestReport, EmbodiedStatusReport, HysteresisDecisionKind,
         SessionListResponse, SessionSnapshot, SessionState, SessionTraceEntry,
         SessionTraceResponse,
     };
+
+    #[test]
+    fn clap_cli_command_tree_has_no_flag_conflicts() {
+        EmbodiedCli::command().debug_assert();
+    }
 
     #[test]
     #[allow(clippy::too_many_lines)]

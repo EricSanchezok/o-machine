@@ -20,7 +20,7 @@ use crate::contract::{
     BodyUpsertRequest, CerebellumProtocol, CerebellumUpsertRequest, EmbodiedError, Result,
     SessionEmergencyStopRequest, SessionTraceRequest,
 };
-use crate::env::{detect_cli_color_mode, is_json_env_set};
+use crate::env::{detect_cli_color_mode, is_json_env_set, read_env_secret};
 
 /// Top-level `om-embodied` companion CLI parser.
 #[derive(Debug, Parser)]
@@ -231,7 +231,7 @@ pub struct CerebellumAddArgs {
     pub protocol: CliProtocol,
     /// Remote HTTP(S) endpoint URL.
     #[arg(long)]
-    pub endpoint: String,
+    pub url: String,
     /// Optional human display name.
     #[arg(long)]
     pub name: Option<String>,
@@ -266,8 +266,11 @@ pub struct CerebellumAddArgs {
     #[arg(long)]
     pub fallback: Option<String>,
     /// Optional remote API key (stored exclusively in `EmbodiedVault`).
-    #[arg(long, hide_env_values = true)]
+    #[arg(long, hide_env_values = true, conflicts_with = "api_key_env")]
     pub api_key: Option<String>,
+    /// Optional environment variable name supplying the remote API key (avoids passing secrets on `argv`).
+    #[arg(long, conflicts_with = "api_key")]
+    pub api_key_env: Option<String>,
     /// Optional custom auth header name (default `Authorization: Bearer`).
     #[arg(long)]
     pub auth_header: Option<String>,
@@ -281,9 +284,12 @@ impl fmt::Debug for CerebellumAddArgs {
         f.debug_struct("CerebellumAddArgs")
             .field("id", &self.id)
             .field("protocol", &self.protocol)
-            .field("endpoint", &self.endpoint)
+            .field("url", &self.url)
             .field("model", &self.model)
-            .field("has_api_key", &self.api_key.is_some())
+            .field(
+                "has_api_key",
+                &(self.api_key.is_some() || self.api_key_env.is_some()),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -380,11 +386,16 @@ async fn dispatch_cerebellum(
             })
         }
         CerebellumCommand::Add(args) => {
+            let resolved_api_key = if let Some(var_name) = args.api_key_env.as_deref() {
+                Some(read_env_secret(var_name)?)
+            } else {
+                args.api_key
+            };
             let req = CerebellumUpsertRequest {
                 id: args.id,
                 display_name: args.name,
                 protocol: args.protocol.into(),
-                endpoint: args.endpoint,
+                endpoint: args.url,
                 model: args.model,
                 supported_action_modes: args.modes.into_iter().map(Into::into).collect(),
                 supports_vision: args.vision,
@@ -395,7 +406,7 @@ async fn dispatch_cerebellum(
                 max_tokens: args.max_tokens,
                 reasoning_effort: args.reasoning_effort,
                 fallback_id: args.fallback,
-                api_key: args.api_key,
+                api_key: resolved_api_key,
                 clear_api_key: false,
                 auth_header_name: args.auth_header,
                 extra: serde_json::Map::new(),

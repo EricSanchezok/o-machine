@@ -20,7 +20,7 @@ use crate::contract::{
     EmbodiedError, EscalationUrgency, Result,
 };
 
-const DEFAULT_MAX_TOKENS: u32 = 128;
+const DEFAULT_MAX_TOKENS: u32 = 256;
 
 /// Remote driver for OpenAI-compatible structured JSON endpoints (`POST /chat/completions`).
 pub(crate) struct OpenAiStructuredDriver {

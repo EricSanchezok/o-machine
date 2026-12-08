@@ -544,6 +544,24 @@ async fn handle_action_chunk(
         .pointer("/chunk_spec/action_space_id")
         .and_then(Value::as_str)
         .unwrap_or("arm_7dof_v1");
+    let dt_ms = payload
+        .pointer("/chunk_spec/dt_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(50);
+    let horizon = usize::try_from(
+        payload
+            .pointer("/chunk_spec/horizon")
+            .and_then(Value::as_u64)
+            .unwrap_or(2)
+            .clamp(1, 16),
+    )
+    .unwrap_or(2);
+    let steps: Vec<Vec<f32>> = (0..horizon)
+        .map(|i| {
+            let step = f32::from(u16::try_from(i).unwrap_or(0));
+            vec![0.1 + step * 0.05, 0.2 + step * 0.05]
+        })
+        .collect();
     let stop_p = *cfg
         .stop_probability
         .read()
@@ -552,9 +570,9 @@ async fn handle_action_chunk(
         StatusCode::OK,
         Json(json!({
             "chunk_id": "chk_1",
-            "dt_ms": 50,
+            "dt_ms": dt_ms,
             "action_space_id": space_id,
-            "steps": [[0.1, 0.2], [0.15, 0.25]],
+            "steps": steps,
             "stop_probability": stop_p,
         })),
     )

@@ -183,7 +183,7 @@ async fn process_single_tick(
                 action_space_id: space.action_space_id.clone(),
                 dt_ms: space.dt_ms,
                 horizon: space.horizon,
-                rtc_frozen_prefix: Vec::new(),
+                rtc_frozen_prefix: ctx.rtc_frozen_prefix.clone(),
             })
     } else {
         None
@@ -423,6 +423,12 @@ async fn process_single_tick(
                     if let Err(err) = ctx.handle.execute(cmd).await {
                         warn!(body_id = %body_id, error = %err, "body.execute action_chunk failed");
                     } else {
+                        coordinator.record_action_chunk_dispatch(
+                            body_id,
+                            chunk.dt_ms,
+                            chunk.steps.clone(),
+                            response.latency_ms,
+                        );
                         execute_sequence = Some(exec_seq);
                     }
                 }

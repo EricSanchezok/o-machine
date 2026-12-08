@@ -8,8 +8,8 @@
 use std::fmt::Write as _;
 
 use host::theme::{
-    ColorMode, error_badge, muted, render_kv_table_for_width, render_table_for_width,
-    success_badge, terminal_width, warning_badge,
+    ColorMode, error_badge, muted, render_header, render_kv_table_for_width,
+    render_table_for_width, success_badge, terminal_width, warning_badge,
 };
 
 use crate::contract::{
@@ -53,9 +53,9 @@ pub fn render_status(report: &EmbodiedStatusReport, color: ColorMode) -> String 
         (
             "Safety Unlock Policy",
             if report.force_require_safety_unlock {
-                warning_badge("forced-on", color)
+                "forced-on".to_owned()
             } else {
-                muted("body-declared", color)
+                "body-declared".to_owned()
             },
         ),
     ];
@@ -67,7 +67,10 @@ pub fn render_status(report: &EmbodiedStatusReport, color: ColorMode) -> String 
             .collect();
         rows.push(("Mode Defaults", defaults.join(", ")));
     }
-    render_kv_table_for_width(&rows, color, terminal_width())
+    let mut out = render_header("Embodied Runtime", color);
+    out.push('\n');
+    out.push_str(&render_kv_table_for_width(&rows, color, terminal_width()));
+    out
 }
 
 /// Renders the `om embodied cerebellum list` table.
@@ -87,14 +90,11 @@ pub fn render_cerebellum_list(list: &CerebellumListResponse, color: ColorMode) -
                 .map(|m| m.as_str())
                 .collect();
             let health = if c.circuit_open {
-                error_badge(
-                    &format!("circuit_open ({} fails)", c.consecutive_failures),
-                    color,
-                )
+                format!("circuit_open ({} fails)", c.consecutive_failures)
             } else if let Some(ms) = c.last_latency_ms {
-                success_badge(&format!("ok ({ms}ms)"), color)
+                format!("ok ({ms}ms)")
             } else {
-                muted("ready", color)
+                "ready".to_owned()
             };
             vec![
                 c.spec.id.clone(),
@@ -128,9 +128,9 @@ pub fn render_cerebellum_detail(c: &CerebellumSummary, color: ColorMode) -> Stri
         .map(|m| m.as_str())
         .collect();
     let health = if c.circuit_open {
-        error_badge("circuit_open", color)
+        "circuit_open".to_owned()
     } else {
-        success_badge("healthy", color)
+        "healthy".to_owned()
     };
     let mut rows: Vec<(&str, String)> = vec![
         ("ID", c.spec.id.clone()),
@@ -186,16 +186,13 @@ pub fn render_body_list(list: &BodyListResponse, color: ColorMode) -> String {
         .bodies
         .iter()
         .map(|b| {
-            let online = if b.online {
-                success_badge("online", color)
-            } else {
-                muted("offline", color)
-            };
+            let online = if b.online { "online" } else { "offline" }.to_owned();
             let lock = if b.session.safety_locked {
-                warning_badge("locked", color)
+                "locked"
             } else {
-                success_badge("unlocked", color)
-            };
+                "unlocked"
+            }
+            .to_owned();
             vec![
                 b.spec.id.clone(),
                 online,
@@ -239,11 +236,7 @@ pub fn render_body_list(list: &BodyListResponse, color: ColorMode) -> String {
 /// Renders a single [`BodySummary`].
 #[must_use]
 pub fn render_body_detail(b: &BodySummary, color: ColorMode) -> String {
-    let online = if b.online {
-        success_badge("online", color)
-    } else {
-        muted("offline", color)
-    };
+    let online = if b.online { "online" } else { "offline" }.to_owned();
     let rows: Vec<(&str, String)> = vec![
         ("Body ID", b.spec.id.clone()),
         ("Display Name", b.session.display_name.clone()),
