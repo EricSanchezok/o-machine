@@ -1,0 +1,212 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Unit tests for `extension.toml` manifest permissions, declarative config snapshots, env fallback
+//! parsing, ownership scopes, and pure contract validators.
+
+use std::collections::BTreeMap;
+use std::error::Error;
+
+use om_ext_scheduler::env::{
+    ENV_SPECS, OMACHINE_SCHEDULER_CIRCUIT_BREAKER_THRESHOLD, OMACHINE_SCHEDULER_DEFAULT_TIMEZONE,
+    OMACHINE_SCHEDULER_HEARTBEAT_ENABLED, OMACHINE_SCHEDULER_QUIET_HOURS_ENABLED,
+    load_fallback_config_from,
+};
+use om_ext_scheduler::{
+    CONFIG_KEY_CIRCUIT_BREAKER_THRESHOLD, CONFIG_KEY_DEFAULT_TIMEZONE, CONFIG_KEY_HEARTBEAT_CRON,
+    CONFIG_KEY_HEARTBEAT_ENABLED, CONFIG_KEY_QUIET_HOURS_END, CONFIG_KEY_QUIET_HOURS_START,
+    OWNER_SCOPE_USER, SchedulerRuntimeConfig, TargetSpec, actor_owner_scope, is_admin_actor,
+    payload_matches, validate_key, validate_metadata, validate_signal_trigger_pattern,
+    validate_tags, validate_tick_slug, validate_title,
+};
+use proto::actor::Actor;
+use proto::permissions::{SyscallScope, UpcallKind};
+use proto::{BotId, ExtensionConfigSnapshot, ExtensionId, ExtensionManifest, SourceId};
+use serde_json::json;
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+#[test]
+fn extension_manifest_is_valid_and_strictly_least_privilege() -> TestResult {
+    let manifest: ExtensionManifest = toml::from_str(include_str!("../../extension.toml"))?;
+    manifest.validate()?;
+    assert_eq!(manifest.extension.id.as_str(), "scheduler");
+
+    let perms = manifest.to_permissions();
+    assert!(perms.allows_upcall(UpcallKind::Capability));
+    assert!(perms.allows_upcall(UpcallKind::Hook));
+    assert!(perms.allows_upcall(UpcallKind::Signal));
+    assert!(perms.allows_upcall(UpcallKind::Control));
+
+    assert!(perms.allows_syscall(SyscallScope::TimelineSubmit));
+    assert!(perms.allows_syscall(SyscallScope::BotControl));
+
+    // Strictly forbidden scopes per ADR 0020 & Spec 0021.
+    assert!(!perms.allows_syscall(SyscallScope::TimelineRead));
+    assert!(!perms.allows_syscall(SyscallScope::TimelineAppend));
+    assert!(!perms.allows_syscall(SyscallScope::Inference));
+    assert!(!perms.allows_syscall(SyscallScope::Prompt));
+    assert!(!perms.allows_syscall(SyscallScope::Secrets));
+    assert!(perms.control_call.is_empty());
+
+    // Zero unsatisfied required config fields so `om ext install scheduler` starts immediately.
+    let cfg = &manifest.config;
+    assert_eq!(cfg.test_action.as_deref(), Some("scheduler.test_config"));
+    assert!(cfg.fields.iter().all(|f| !f.required));
+    Ok(())
+}
+
+#[test]
+fn runtime_config_resolves_snapshots_and_rejects_invalid_values() -> TestResult {
+    let defaults = SchedulerRuntimeConfig::default();
+    assert!(defaults.heartbeat_enabled);
+    assert!(defaults.quiet_hours_enabled);
+    assert!(defaults.validate().is_ok());
+
+    let mut values = BTreeMap::new();
+    values.insert(CONFIG_KEY_DEFAULT_TIMEZONE.to_owned(), json!("Asia/Tokyo"));
+    values.insert(CONFIG_KEY_HEARTBEAT_ENABLED.to_owned(), json!(false));
+    values.insert(CONFIG_KEY_HEARTBEAT_CRON.to_owned(), json!("0 8 * * *"));
+    values.insert(CONFIG_KEY_QUIET_HOURS_START.to_owned(), json!("22:30"));
+    values.insert(CONFIG_KEY_QUIET_HOURS_END.to_owned(), json!("07:15"));
+    values.insert(CONFIG_KEY_CIRCUIT_BREAKER_THRESHOLD.to_owned(), json!(3));
+
+    let snap = ExtensionConfigSnapshot {
+        extension_id: "scheduler".to_owned(),
+        schema_version: 1,
+        revision: 4,
+        values,
+        secrets: BTreeMap::new(),
+    };
+    let resolved = SchedulerRuntimeConfig::from_snapshot(&snap, &defaults)?;
+    assert_eq!(resolved.default_timezone.as_deref(), Some("Asia/Tokyo"));
+    assert!(!resolved.heartbeat_enabled);
+    assert_eq!(resolved.quiet_hours_start, "22:30");
+    assert_eq!(resolved.quiet_hours_end, "07:15");
+    assert_eq!(resolved.circuit_breaker_threshold, 3);
+
+    // Invalid timezone rejected
+    let mut bad_tz = BTreeMap::new();
+    bad_tz.insert(
+        CONFIG_KEY_DEFAULT_TIMEZONE.to_owned(),
+        json!("Mars/Olympus"),
+    );
+    let bad_snap = ExtensionConfigSnapshot {
+        extension_id: "scheduler".to_owned(),
+        schema_version: 1,
+        revision: 5,
+        values: bad_tz,
+        secrets: BTreeMap::new(),
+    };
+    assert!(SchedulerRuntimeConfig::from_snapshot(&bad_snap, &defaults).is_err());
+
+    // Identical quiet start/end rejected when enabled
+    let bad_quiet = SchedulerRuntimeConfig {
+        quiet_hours_enabled: true,
+        quiet_hours_start: "23:00".to_owned(),
+        quiet_hours_end: "23:00".to_owned(),
+        ..SchedulerRuntimeConfig::default()
+    };
+    assert!(bad_quiet.validate().is_err());
+    Ok(())
+}
+
+#[test]
+fn env_fallback_loader_parses_all_override_vars() -> TestResult {
+    assert_ne!(ENV_SPECS, []);
+    let cfg = load_fallback_config_from(|k| match k {
+        OMACHINE_SCHEDULER_DEFAULT_TIMEZONE => Some("UTC".to_owned()),
+        OMACHINE_SCHEDULER_QUIET_HOURS_ENABLED | OMACHINE_SCHEDULER_HEARTBEAT_ENABLED => {
+            Some("false".to_owned())
+        }
+        OMACHINE_SCHEDULER_CIRCUIT_BREAKER_THRESHOLD => Some("7".to_owned()),
+        _ => None,
+    })?;
+    assert_eq!(cfg.default_timezone.as_deref(), Some("UTC"));
+    assert!(!cfg.quiet_hours_enabled);
+    assert!(!cfg.heartbeat_enabled);
+    assert_eq!(cfg.circuit_breaker_threshold, 7);
+    Ok(())
+}
+
+#[test]
+fn actor_owner_scope_unifies_foreground_and_control_and_isolates_bots_and_extensions() -> TestResult
+{
+    let fg = Actor::Foreground;
+    let ctrl = Actor::Control {
+        source_id: SourceId::new("cli:laptop")?,
+    };
+    let bot = Actor::Bot {
+        id: BotId::new("bot_abc")?,
+        name: "worker".to_owned(),
+        role: None,
+        hop: 0,
+    };
+    let ext = Actor::Extension {
+        id: ExtensionId::new("memory")?,
+    };
+
+    assert_eq!(actor_owner_scope(&fg), OWNER_SCOPE_USER);
+    assert_eq!(actor_owner_scope(&ctrl), OWNER_SCOPE_USER);
+    assert_eq!(actor_owner_scope(&bot), "bot:bot_abc");
+    assert_eq!(actor_owner_scope(&ext), "ext:memory");
+
+    assert!(is_admin_actor(&fg));
+    assert!(is_admin_actor(&ctrl));
+    assert!(!is_admin_actor(&bot));
+    assert!(!is_admin_actor(&ext));
+    Ok(())
+}
+
+#[test]
+fn pure_validators_and_payload_matcher_enforce_bounds() -> TestResult {
+    assert_eq!(validate_title("  Drink water\nnow  ")?, "Drink water now");
+    assert!(validate_title("   ").is_err());
+
+    assert_eq!(validate_key("daily:briefing", false)?, "daily:briefing");
+    assert!(validate_key("system:heartbeat", false).is_err());
+    assert!(validate_key("system:heartbeat", true).is_ok());
+    assert!(validate_key("bad key!", false).is_err());
+
+    assert!(validate_tick_slug("nightly_sync").is_ok());
+    assert!(validate_tick_slug("a.b").is_err());
+    assert!(validate_tick_slug("").is_err());
+
+    assert!(validate_signal_trigger_pattern("workspace.proc.exited").is_ok());
+    assert!(validate_signal_trigger_pattern("scheduler.run.fired").is_err());
+    assert!(validate_signal_trigger_pattern("scheduler.*").is_err());
+
+    assert_eq!(
+        validate_tags(&["work".to_owned(), "work".to_owned(), "urgent".to_owned()])?,
+        vec!["work".to_owned(), "urgent".to_owned()]
+    );
+    assert!(validate_tags(&(0..9).map(|i| format!("t{i}")).collect::<Vec<_>>()).is_err());
+
+    let mut big_meta = serde_json::Map::new();
+    big_meta.insert("blob".to_owned(), json!("x".repeat(5_000)));
+    assert!(validate_metadata(&big_meta).is_err());
+
+    assert!(
+        TargetSpec::Signal {
+            slug: "bad.slug".to_owned(),
+            data: json!({})
+        }
+        .validate()
+        .is_err()
+    );
+
+    let payload = json!({ "proc": { "id": "p1", "exit_code": 0 }, "tag": "train" });
+    let ok_filter = json!({ "proc.id": "p1", "proc.exit_code": 0 })
+        .as_object()
+        .ok_or("expected json object")?
+        .clone();
+    let bad_filter = json!({ "proc.exit_code": 1 })
+        .as_object()
+        .ok_or("expected json object")?
+        .clone();
+    assert!(payload_matches(&payload, Some(&ok_filter)));
+    assert!(!payload_matches(&payload, Some(&bad_filter)));
+    assert!(payload_matches(&payload, None));
+    Ok(())
+}

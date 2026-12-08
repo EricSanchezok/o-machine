@@ -87,3 +87,4 @@ A decision starts `Proposed`. Once implemented, its status becomes `Accepted` an
 - [0017 — Symmetric least-privilege extension authorization across supervised, sidecar, token, and pairing paths](0017-symmetric-extension-authorization-and-external-sidecars.md)
 - [0018 — Orthogonal `event.append` with Turn-boundary locking and first-class `Signal::TokenRevoked`](0018-passive-event-append-and-token-revocation-signals.md)
 - [0019 — Unified semantic capability error architecture](0019-semantic-capability-error-architecture.md)
+- [0020 — Standalone `extensions/scheduler` architecture: event-driven SQLite engine, exposure-split tools, default-ON proactive Heartbeat, and full-client Control API](0020-scheduler-extension-architecture.md)

@@ -1,0 +1,90 @@
+[package]
+name = "om-ext-scheduler"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "First-party persistent scheduler, adaptive Bot sleep/wake, and proactive Heartbeat extension for O-Machine (oms-ext-scheduler runtime + om-scheduler companion CLI)"
+
+[lib]
+test = false
+
+[[bin]]
+name = "oms-ext-scheduler"
+path = "src/bin/oms_ext_scheduler.rs"
+test = false
+required-features = ["host"]
+
+[[bin]]
+name = "om-scheduler"
+path = "src/bin/om_scheduler.rs"
+test = false
+required-features = ["client"]
+
+[[test]]
+name = "unit"
+path = "tests/unit/main.rs"
+required-features = ["host", "client"]
+
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"
+required-features = ["host", "client"]
+
+[features]
+default = ["host", "client"]
+client = [
+    "dep:clap",
+    "sdk/ext-cli",
+    "host/tui",
+    "dep:tokio",
+]
+host = [
+    "dep:async-trait",
+    "dep:clap",
+    "dep:deadpool-sqlite",
+    "dep:jiff",
+    "dep:rand",
+    "dep:rusqlite",
+    "dep:rusqlite_migration",
+    "sdk/ext-daemon",
+    "host/process",
+    "dep:tokio",
+    "dep:tokio-rusqlite",
+    "dep:tracing",
+    "dep:zeroize",
+]
+
+[dependencies]
+proto.workspace = true
+host.workspace = true
+sdk = { workspace = true, default-features = false, features = ["client"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+clap = { workspace = true, optional = true }
+
+async-trait = { workspace = true, optional = true }
+deadpool-sqlite = { workspace = true, optional = true }
+jiff = { workspace = true, optional = true }
+rand = { workspace = true, optional = true }
+rusqlite = { workspace = true, optional = true }
+rusqlite_migration = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["fs", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rusqlite = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
+
+[dev-dependencies]
+gateway = { workspace = true, features = ["server"] }
+kernel.workspace = true
+storage = { workspace = true, features = ["in-memory"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["full"] }
+toml.workspace = true
+
+[lints]
+workspace = true
