@@ -116,14 +116,14 @@ impl Oracle for ScriptedCliOracle {
             turn: AssistantTurn {
                 parts: Vec::new(),
                 reasoning: Vec::new(),
-                calls: vec![CapabilityCall {
-                    call_id: "call_send_1".to_owned(),
-                    name: "send".to_owned(),
-                    args: json!({
+                calls: vec![CapabilityCall::new(
+                    "call_send_1",
+                    "send",
+                    json!({
                         "target": target_source,
                         "parts": [{ "type": "text", "text": reply }],
                     }),
-                }],
+                )],
             },
             usage: fake_usage(req.model),
             finish_reason: FinishReason::ToolCalls,

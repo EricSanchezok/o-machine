@@ -443,14 +443,18 @@ impl SseAccumulator for OpenAiResponsesAccumulator {
             self.calls
                 .into_iter()
                 .filter(|(_, call)| !call.name.is_empty())
-                .map(|(idx, call)| CapabilityCall {
-                    call_id: if call.call_id.is_empty() {
-                        format!("resp_call_{idx}")
-                    } else {
-                        call.call_id
-                    },
-                    name: call.name,
-                    args: parse_tool_args(&call.args_buf),
+                .map(|(idx, call)| {
+                    let (args, args_parse_error) = parse_tool_args(&call.args_buf);
+                    CapabilityCall {
+                        call_id: if call.call_id.is_empty() {
+                            format!("resp_call_{idx}")
+                        } else {
+                            call.call_id
+                        },
+                        name: call.name,
+                        args,
+                        args_parse_error,
+                    }
                 })
                 .collect()
         };

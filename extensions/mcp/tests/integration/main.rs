@@ -480,29 +480,21 @@ async fn streamable_http_hot_reload_multimodal_progress_cancel_and_pinning() -> 
     let oracle = Arc::new(ScriptedOracle::new(vec![
         // Turn 1 (Bot 1): echo, multimodal PNG -> BlobStore, and slow_progress (360ms > 160ms idle timeout!)
         vec![
-            CapabilityCall {
-                call_id: "c_echo".to_owned(),
-                name: "ext_mcp_demo__mock_echo".to_owned(),
-                args: json!({ "msg": "hello" }),
-            },
-            CapabilityCall {
-                call_id: "c_media".to_owned(),
-                name: "ext_mcp_demo__media_png".to_owned(),
-                args: json!({}),
-            },
-            CapabilityCall {
-                call_id: "c_slow".to_owned(),
-                name: "ext_mcp_demo__slow_progress".to_owned(),
-                args: json!({}),
-            },
+            CapabilityCall::new(
+                "c_echo",
+                "ext_mcp_demo__mock_echo",
+                json!({ "msg": "hello" }),
+            ),
+            CapabilityCall::new("c_media", "ext_mcp_demo__media_png", json!({})),
+            CapabilityCall::new("c_slow", "ext_mcp_demo__slow_progress", json!({})),
         ],
         vec![],
         // Turn 2 (Bot 2): hang until cancelled by `bot.stop`
-        vec![CapabilityCall {
-            call_id: "c_hang".to_owned(),
-            name: "ext_mcp_demo__hang_cancellable".to_owned(),
-            args: json!({}),
-        }],
+        vec![CapabilityCall::new(
+            "c_hang",
+            "ext_mcp_demo__hang_cancellable",
+            json!({}),
+        )],
     ]));
 
     let cfg = KernelConfig {
@@ -1446,6 +1438,175 @@ async fn sep2640_mcp_skills_verify_frontmatter_cache_reads_pin_strict_and_unmoun
     assert_eq!(disabled.skills_count, 0);
     wait_for_skill(&h.kernel, "pdf-kit", false).await;
     assert!(h.admin.skills().get("pdf-kit").await?.is_none());
+
+    h.shutdown().await;
+    server_ct.cancel();
+    Ok(())
+}
+
+#[derive(Clone, Default)]
+struct MockErrorMcpServer;
+
+impl ServerHandler for MockErrorMcpServer {
+    fn get_info(&self) -> McpServerConfig {
+        McpServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("mock-err-mcp", "1.0.0"))
+    }
+
+    fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> impl std::future::Future<Output = Result<ListToolsResult, ErrorData>> + Send + '_ {
+        let schema: Arc<Map<String, Value>> = Arc::new(
+            json!({ "type": "object", "properties": {} })
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+        );
+        let tools = vec![
+            Tool::new(
+                "rich_err",
+                "Returns multimodal isError",
+                Arc::clone(&schema),
+            ),
+            Tool::new("bad_params", "Returns JSON-RPC -32602", schema),
+        ];
+        std::future::ready(Ok(ListToolsResult {
+            tools,
+            ..Default::default()
+        }))
+    }
+
+    fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> impl std::future::Future<Output = Result<CallToolResponse, ErrorData>> + Send + '_ {
+        let out = match request.name.as_ref() {
+            "rich_err" => {
+                let png_b64 = BASE64_STD.encode(b"\x89PNG\r\n\x1a\nERR_SHOT");
+                let mut res = CallToolResult::error(vec![
+                    ContentBlock::text("element #buy not visible"),
+                    ContentBlock::image(png_b64, "image/png"),
+                ]);
+                res.structured_content = Some(json!({ "selector": "#buy", "retryable": false }));
+                Ok(CallToolResponse::Complete(res))
+            }
+            "bad_params" => Err(ErrorData::invalid_params("range must be positive", None)),
+            other => Err(ErrorData::invalid_params(format!("unknown {other}"), None)),
+        };
+        std::future::ready(out)
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn mcp_tool_is_error_preserves_multimodal_parts_and_maps_invalid_params() -> TestResult {
+    let dir = tempdir()?;
+    let server_ct = CancelToken::new();
+    let service: StreamableHttpService<MockErrorMcpServer, LocalSessionManager> =
+        StreamableHttpService::new(
+            || Ok(MockErrorMcpServer),
+            Arc::new(LocalSessionManager::default()),
+            StreamableHttpServerConfig::default().with_json_response(true),
+        );
+    let router = Router::new().route_service("/mcp", service);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let shutdown_ct = server_ct.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async move { shutdown_ct.cancelled().await })
+            .await;
+    });
+    let url = format!("http://{addr}/mcp");
+
+    let oracle = Arc::new(ScriptedOracle::new(vec![
+        vec![
+            CapabilityCall::new("m_rich", "ext_mcp_errsrv__rich_err", json!({})),
+            CapabilityCall::new("m_bad", "ext_mcp_errsrv__bad_params", json!({})),
+        ],
+        vec![],
+    ]));
+    let h = ExtensionHarness::start(dir.path(), oracle, KernelConfig::default()).await?;
+
+    let spec = McpServerSpec {
+        name: "errsrv".to_owned(),
+        enabled: true,
+        transport: McpTransportSpec::Http {
+            url,
+            headers: BTreeMap::new(),
+            oauth: None,
+            allow_private_oauth_addresses: false,
+        },
+        exposure: AgentExposure::Bot,
+        claim: None,
+        instructions: None,
+        allow_tools: Vec::new(),
+        deny_tools: Vec::new(),
+        mount_skills: false,
+        allow_skills: Vec::new(),
+        deny_skills: Vec::new(),
+        pin_policy: McpPinPolicy::Off,
+        request_timeout_secs: None,
+    };
+    let put = h.admin.mcp_put(&spec, &McpSecretUpdate::default()).await?;
+    assert_eq!(put.server.state, McpServerState::Ready);
+    wait_for_capability(&h.kernel, "ext_mcp_errsrv__rich_err", true).await;
+
+    let spawn_payload = h
+        .admin
+        .control_ok(
+            "bot.spawn",
+            json!({
+                "name": "mcp-err-bot",
+                "role": "Verify MCP error pass-through",
+                "parts": [{ "type": "text", "text": "invoke error tools" }]
+            }),
+        )
+        .await?;
+    let bot_id = proto::BotId::new(
+        spawn_payload["bot"]["id"]
+            .as_str()
+            .ok_or("missing bot id")?,
+    )?;
+    assert_eq!(wait_bot_settled(&h.bundle, &bot_id).await?, BotStatus::Idle);
+
+    let events = h
+        .bundle
+        .events
+        .list_since(Timeline::Bot(bot_id.as_str()), 0, 32)
+        .await?;
+    let find_res = |cid: &str| {
+        events.iter().find_map(|ev| match &ev.kind {
+            EventKind::CapabilityResult {
+                call_id,
+                parts,
+                is_error,
+            } if call_id == cid => Some((*is_error, parts.clone())),
+            _ => None,
+        })
+    };
+
+    let (rich_err, rich_parts) = find_res("m_rich").ok_or("missing m_rich")?;
+    assert!(rich_err);
+    assert_eq!(
+        rich_parts.len(),
+        3,
+        "MCP isError must preserve text + image blob + structured JSON losslessly: {rich_parts:?}"
+    );
+    assert_eq!(rich_parts[0].as_text(), Some("element #buy not visible"));
+    assert!(matches!(&rich_parts[1], Part::Blob { mime, .. } if mime == "image/png"));
+    assert!(matches!(&rich_parts[2], Part::Data { kind, .. } if kind == "mcp_structured"));
+
+    let (bad_err, bad_parts) = find_res("m_bad").ok_or("missing m_bad")?;
+    assert!(bad_err);
+    let bad_text = bad_parts[0].as_text().unwrap_or_default();
+    assert!(
+        bad_text.starts_with("[invalid_argument]") && bad_text.contains("range must be positive"),
+        "expected [invalid_argument] from JSON-RPC -32602, got: {bad_text}"
+    );
 
     h.shutdown().await;
     server_ct.cancel();

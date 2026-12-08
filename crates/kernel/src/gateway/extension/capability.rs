@@ -10,9 +10,8 @@ use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use proto::capability::{CapabilityGroup, CapabilitySpec, InterruptPolicy};
-use proto::event::Part;
 use proto::wire::ExtensionServerFrame;
-use proto::{SourceId, Value};
+use proto::{CapabilityOutput, SourceId, Value};
 use tokio::sync::{mpsc, oneshot};
 
 use super::pending::{PendingCallGuard, PendingCallTable, PendingEntry, PendingExtensionCalls};
@@ -26,7 +25,7 @@ struct RemoteCapability {
     source_id: SourceId,
     epoch: u64,
     outbound_tx: mpsc::Sender<ExtensionServerFrame>,
-    table: Arc<PendingCallTable<Vec<Part>>>,
+    table: Arc<PendingCallTable<CapabilityOutput>>,
     active_foreground_upcalls: Arc<RwLock<HashMap<SourceId, usize>>>,
     call_seq: Arc<AtomicU64>,
 }
@@ -37,7 +36,7 @@ impl Capability for RemoteCapability {
         &self.spec
     }
 
-    async fn invoke(&self, args: Value, ctx: InvokeContext) -> Result<Vec<Part>> {
+    async fn invoke(&self, args: Value, ctx: InvokeContext) -> Result<CapabilityOutput> {
         let _foreground_upcall_guard = matches!(ctx.caller, crate::capability::Caller::Foreground)
             .then(|| {
                 ActiveSourceGuard::enter(
@@ -100,10 +99,10 @@ async fn await_capability_response(
     cap: &RemoteCapability,
     call_id: String,
     policy: InterruptPolicy,
-    rx: oneshot::Receiver<Result<Vec<Part>>>,
+    rx: oneshot::Receiver<Result<CapabilityOutput>>,
     ctx: &InvokeContext,
-    mut guard: PendingCallGuard<Vec<Part>>,
-) -> Result<Vec<Part>> {
+    mut guard: PendingCallGuard<CapabilityOutput>,
+) -> Result<CapabilityOutput> {
     if policy == InterruptPolicy::Atomic {
         let res = rx.await.unwrap_or_else(|_| {
             Err(KernelError::ExtensionDisconnected {

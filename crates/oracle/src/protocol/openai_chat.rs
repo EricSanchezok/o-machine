@@ -422,14 +422,18 @@ impl SseAccumulator for OpenAiChatAccumulator {
             self.tool_calls
                 .into_iter()
                 .filter(|(_, tc)| !tc.name.is_empty())
-                .map(|(idx, tc)| CapabilityCall {
-                    call_id: if tc.id.is_empty() {
-                        format!("chat_call_{idx}")
-                    } else {
-                        tc.id
-                    },
-                    name: tc.name,
-                    args: parse_tool_args(&tc.args_buf),
+                .map(|(idx, tc)| {
+                    let (args, args_parse_error) = parse_tool_args(&tc.args_buf);
+                    CapabilityCall {
+                        call_id: if tc.id.is_empty() {
+                            format!("chat_call_{idx}")
+                        } else {
+                            tc.id
+                        },
+                        name: tc.name,
+                        args,
+                        args_parse_error,
+                    }
                 })
                 .collect()
         };

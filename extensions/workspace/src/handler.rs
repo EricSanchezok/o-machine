@@ -16,7 +16,7 @@ use proto::capability::{AgentExposure, CapabilityGroup, CapabilitySpec, Interrup
 use proto::event::Part;
 use proto::signal::{Signal, SignalChannel};
 use proto::store::BotStatus;
-use proto::{Actor, BotId, Value};
+use proto::{Actor, BotId, CapabilityOutput, Value};
 use sdk::{ExtensionCallContext, ExtensionHandler, ExtensionHandlerError, ExtensionSignalContext};
 use serde_json::json;
 use tracing::info;
@@ -277,7 +277,7 @@ impl WorkspaceManager {
         name: &str,
         args: Value,
         ctx: &ExtensionCallContext,
-    ) -> std::result::Result<Vec<Part>, ExtensionHandlerError> {
+    ) -> std::result::Result<CapabilityOutput, ExtensionHandlerError> {
         if !self.allow_skill_write {
             return Err(ExtensionHandlerError::unauthorized(format!(
                 "{name} is disabled on this workspace node (allow_skill_write = false)"
@@ -299,7 +299,7 @@ impl WorkspaceManager {
                 )
                 .await
                 .map_err(|err| map_handler_err(&err))?;
-                Ok(vec![Part::text(serialize_json(&res)?)])
+                Ok(CapabilityOutput::text(serialize_json(&res)?))
             }
             TOOL_DELETE_SKILL => {
                 let req: DeleteSkillRequest = serde_json::from_value(args).map_err(|err| {
@@ -310,7 +310,7 @@ impl WorkspaceManager {
                 let res = delete_skill(ctx.omachine(), self.skill_sync.as_ref(), req, ctx.cancel())
                     .await
                     .map_err(|err| map_handler_err(&err))?;
-                Ok(vec![Part::text(serialize_json(&res)?)])
+                Ok(CapabilityOutput::text(serialize_json(&res)?))
             }
             other => Err(ExtensionHandlerError::not_found(format!(
                 "unknown workspace skill capability '{other}'"
@@ -333,7 +333,7 @@ impl ExtensionHandler for WorkspaceManager {
         name: &str,
         args: Value,
         ctx: ExtensionCallContext,
-    ) -> std::result::Result<Vec<Part>, ExtensionHandlerError> {
+    ) -> std::result::Result<CapabilityOutput, ExtensionHandlerError> {
         let mount = self
             .resolve_mount(group)
             .map_err(|err| map_handler_err(&err))?;
@@ -349,7 +349,7 @@ impl ExtensionHandler for WorkspaceManager {
                     .exec(req, owner, ctx.cancel(), Some(&ctx))
                     .await
                     .map_err(|err| map_handler_err(&err))?;
-                Ok(vec![Part::text(serialize_json(&res)?)])
+                Ok(CapabilityOutput::text(serialize_json(&res)?))
             }
             TOOL_PROC => {
                 let req: ProcRequest = serde_json::from_value(args).map_err(|err| {
@@ -357,14 +357,16 @@ impl ExtensionHandler for WorkspaceManager {
                 })?;
                 if req.id.as_deref().map(str::trim).is_none_or(str::is_empty) {
                     let list = mount.procs.list_procs(None);
-                    return Ok(vec![Part::text(serialize_json(&json!({ "procs": list }))?)]);
+                    return Ok(CapabilityOutput::text(serialize_json(
+                        &json!({ "procs": list }),
+                    )?));
                 }
                 let res = mount
                     .procs
                     .proc(req, ctx.cancel())
                     .await
                     .map_err(|err| map_handler_err(&err))?;
-                Ok(vec![Part::text(serialize_json(&res)?)])
+                Ok(CapabilityOutput::text(serialize_json(&res)?))
             }
             TOOL_PULL_BLOB => {
                 let req: PullBlobRequest = serde_json::from_value(args).map_err(|err| {
@@ -381,7 +383,7 @@ impl ExtensionHandler for WorkspaceManager {
                 )
                 .await
                 .map_err(|err| map_handler_err(&err))?;
-                Ok(vec![Part::text(serialize_json(&res)?)])
+                Ok(CapabilityOutput::text(serialize_json(&res)?))
             }
             TOOL_PUSH_BLOB => {
                 let req: PushBlobRequest = serde_json::from_value(args).map_err(|err| {
@@ -402,7 +404,7 @@ impl ExtensionHandler for WorkspaceManager {
                 if let Some(attachment) = out.attachment {
                     parts.push(attachment);
                 }
-                Ok(parts)
+                Ok(CapabilityOutput::ok(parts))
             }
             TOOL_INSTALL_SKILL | TOOL_DELETE_SKILL => {
                 self.invoke_skill_capability(mount, name, args, &ctx).await
@@ -691,7 +693,8 @@ fn exec_capability_spec(sandbox: &SandboxReport, limits: &WorkspaceLimits) -> Ca
                     "type": "boolean",
                     "description": format!("Keep stdin pipe open so subsequent {TOOL_PROC}(id=..., input=...) calls can write to the process.")
                 }
-            }
+            },
+            "additionalProperties": false
         }),
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
@@ -731,7 +734,8 @@ fn proc_capability_spec() -> CapabilitySpec {
                     "type": "boolean",
                     "description": "Gracefully terminate the entire process tree (SIGTERM -> SIGKILL / JobObject)."
                 }
-            }
+            },
+            "additionalProperties": false
         }),
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
@@ -762,7 +766,8 @@ fn blob_capability_specs() -> [CapabilitySpec; 2] {
                         "type": "boolean",
                         "description": "Replace destination if it already exists (default false)."
                     }
-                }
+                },
+                "additionalProperties": false
             }),
             locks: Vec::new(),
             interrupt_policy: InterruptPolicy::Cancel,
@@ -794,7 +799,8 @@ fn blob_capability_specs() -> [CapabilitySpec; 2] {
                         "type": "boolean",
                         "description": "Attach multimodal Part::Blob in the tool result for direct model inspection (default false)."
                     }
-                }
+                },
+                "additionalProperties": false
             }),
             locks: Vec::new(),
             interrupt_policy: InterruptPolicy::Cancel,

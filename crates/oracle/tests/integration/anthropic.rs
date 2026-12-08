@@ -320,3 +320,117 @@ async fn anthropic_live_media_policy_enforces_reverse_order_budget_across_user_a
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn anthropic_records_args_parse_error_and_replays_valid_empty_object_input() -> TestResult {
+    let server = MockServer::start(vec![
+        MockResponse::sse(&[
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_bad\",\"name\":\"send\",\"input\":{}}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"target\\\": \"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_str\",\"name\":\"send\",\"input\":{}}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"hello\\\"\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":8}}\n\n",
+        ]),
+        MockResponse::sse(&[
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":20,\"output_tokens\":0}}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+        ]),
+    ])
+    .await?;
+
+    let mut cfg = OracleConfig::default();
+    cfg.providers.insert(
+        "anthropic".to_owned(),
+        ProviderConfig::new(WireProtocol::Anthropic, server.url(), Some("k".to_owned())),
+    );
+    let router = OracleRouter::new(cfg)?;
+    let blobs = InMemoryBlobStore::new();
+    let cancel = CancelToken::new();
+
+    let ctx1 = Context {
+        system: Vec::new(),
+        items: vec![EventKind::User {
+            parts: vec![Part::text("hi")],
+        }],
+    };
+    let out1 = router
+        .infer(
+            InferRequest {
+                model: "anthropic/claude-sonnet-4-6",
+                context: &ctx1,
+                capabilities: &[],
+                temperature: None,
+                max_tokens: None,
+                reasoning_effort: None,
+                extra: None,
+            },
+            &blobs,
+            &cancel,
+            &|_| {},
+        )
+        .await?;
+
+    assert_eq!(out1.turn.calls.len(), 2);
+    assert_eq!(out1.turn.calls[0].args, json!({}));
+    assert!(
+        out1.turn.calls[0]
+            .args_parse_error
+            .as_deref()
+            .is_some_and(|e| e.contains("EOF") && e.contains("raw:"))
+    );
+    assert_eq!(out1.turn.calls[1].args, json!({}));
+    assert!(
+        out1.turn.calls[1]
+            .args_parse_error
+            .as_deref()
+            .is_some_and(|e| e.contains("expected a JSON object for arguments, got string"))
+    );
+
+    // Replaying `tool_use` on the follow-up turn MUST send JSON object `{}` for `input`.
+    let ctx2 = Context {
+        system: Vec::new(),
+        items: vec![
+            EventKind::User {
+                parts: vec![Part::text("hi")],
+            },
+            EventKind::Assistant(out1.turn),
+            EventKind::CapabilityResult {
+                call_id: "toolu_bad".to_owned(),
+                parts: vec![Part::text("[invalid_json_arguments] bad")],
+                is_error: true,
+            },
+            EventKind::CapabilityResult {
+                call_id: "toolu_str".to_owned(),
+                parts: vec![Part::text("[invalid_json_arguments] str")],
+                is_error: true,
+            },
+        ],
+    };
+    let _ = router
+        .infer(
+            InferRequest {
+                model: "anthropic/claude-sonnet-4-6",
+                context: &ctx2,
+                capabilities: &[],
+                temperature: None,
+                max_tokens: None,
+                reasoning_effort: None,
+                extra: None,
+            },
+            &blobs,
+            &cancel,
+            &|_| {},
+        )
+        .await?;
+
+    let replay = server.recorded()[1].json_body()?;
+    assert_eq!(replay["messages"][1]["content"][0]["input"], json!({}));
+    assert_eq!(replay["messages"][1]["content"][1]["input"], json!({}));
+    Ok(())
+}

@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use gateway::{CancelToken, ExtensionSender, OMachineClient, Result};
+use proto::capability::format_capability_error;
 use proto::event::Part;
 use proto::hook::HookInput;
 use proto::wire::ExtensionServerFrame;
@@ -186,7 +187,10 @@ impl<H: ExtensionHandler> UpcallDispatcher<H> {
                     sender
                         .send_capability_result(
                             call_id,
-                            vec![Part::text("extension overloaded; retry later")],
+                            vec![Part::text(format_capability_error(
+                                "overloaded",
+                                "extension overloaded; retry later",
+                            ))],
                             true,
                         )
                         .await
@@ -342,32 +346,7 @@ async fn execute_upcall_job<H: ExtensionHandler>(
             group,
             name,
             args,
-        } => {
-            let res = tokio::spawn(async move {
-                handler
-                    .invoke_capability(&group, &name, args, call_ctx)
-                    .await
-            })
-            .await;
-            match res {
-                Ok(Ok(parts)) => sender.send_capability_result(call_id, parts, false).await,
-                Ok(Err(err)) => {
-                    sender
-                        .send_capability_result(call_id, vec![Part::text(err.message)], true)
-                        .await
-                }
-                Err(join_err) => {
-                    tracing::error!(call_id = %call_id, error = %join_err, "capability handler panicked");
-                    sender
-                        .send_capability_result(
-                            call_id,
-                            vec![Part::text("extension capability handler panicked")],
-                            true,
-                        )
-                        .await
-                }
-            }
-        }
+        } => dispatch_capability_job(call_id, group, name, args, handler, call_ctx, sender).await,
         UpcallJob::Hook {
             call_id,
             hook_id,
@@ -427,6 +406,52 @@ async fn execute_upcall_job<H: ExtensionHandler>(
                         .await
                 }
             }
+        }
+    }
+}
+
+async fn dispatch_capability_job<H: ExtensionHandler>(
+    call_id: String,
+    group: String,
+    name: String,
+    args: proto::Value,
+    handler: Arc<H>,
+    call_ctx: ExtensionCallContext,
+    sender: &ExtensionSender,
+) -> Result<()> {
+    let res = tokio::spawn(async move {
+        handler
+            .invoke_capability(&group, &name, args, call_ctx)
+            .await
+    })
+    .await;
+    match res {
+        Ok(Ok(output)) => {
+            sender
+                .send_capability_result(call_id, output.parts, output.is_error)
+                .await
+        }
+        Ok(Err(err)) => {
+            sender
+                .send_capability_result(
+                    call_id,
+                    vec![Part::text(format_capability_error(&err.code, &err.message))],
+                    true,
+                )
+                .await
+        }
+        Err(join_err) => {
+            tracing::error!(call_id = %call_id, error = %join_err, "capability handler panicked");
+            sender
+                .send_capability_result(
+                    call_id,
+                    vec![Part::text(format_capability_error(
+                        "internal_error",
+                        "extension capability handler panicked",
+                    ))],
+                    true,
+                )
+                .await
         }
     }
 }

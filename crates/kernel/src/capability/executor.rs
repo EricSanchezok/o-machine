@@ -23,6 +23,11 @@ use crate::capability::offload::{ReadBlobCapability, offload_oversized_parts};
 use crate::capability::registry::{
     Caller, Capability, CapabilityRegistry, InvokeContext, ResolvedCapability,
 };
+use crate::capability::validate::{
+    format_cancelled, format_detached, format_hook_denied, format_hook_failed, format_kernel_error,
+    format_panic, format_parse_error, format_resolve_rejection, format_schema_errors,
+    format_timeout_error,
+};
 use crate::clock::Clock;
 use crate::error::KernelError;
 use crate::hook::{
@@ -83,66 +88,61 @@ pub(crate) async fn execute_batch(
     let shared_policy = deps.bot_policy.map(|p| Arc::new(p.clone()));
 
     for (idx, call) in calls.iter().enumerate() {
-        match deps
-            .registry
-            .resolve_for_caller(&call.name, caller, deps.bot_policy)
-        {
-            Ok(resolved) => {
-                let registry = Arc::clone(deps.registry);
-                let hooks = Arc::clone(deps.hooks);
-                let telemetry = Arc::clone(deps.telemetry);
-                let clock = Arc::clone(deps.clock);
-                let metrics = Arc::clone(deps.metrics);
-                let idle_timeout = deps.idle_timeout;
-                let max_inline_bytes = deps.max_inline_bytes;
-                let call_id = call.call_id.clone();
-                let call_name = call.name.clone();
-                let args = call.args.clone();
-                let invoke_ctx =
-                    InvokeContext::new(caller.clone(), Arc::clone(deps.blobs), cancel.child())
-                        .with_bot_policy(shared_policy.clone());
+        let resolved = match prevalidate_call(deps.registry, call, caller, deps.bot_policy) {
+            Ok(resolved) => resolved,
+            Err(diagnostic) => {
+                outcomes[idx] = Some(failed_outcome(deps.metrics, diagnostic));
+                continue;
+            }
+        };
 
-                let abort_handle = set.spawn(async move {
-                    let outcome = execute_call(
-                        CallDeps {
-                            registry: &registry,
-                            hooks: &hooks,
-                            telemetry: &telemetry,
-                            clock: &clock,
-                            metrics: &metrics,
-                            idle_timeout,
-                            max_inline_bytes,
-                        },
-                        &call_id,
-                        &call_name,
-                        resolved,
-                        args,
-                        invoke_ctx,
-                    )
-                    .await;
-                    (idx, outcome)
-                });
-                task_indices.insert(abort_handle.id(), idx);
-            }
-            Err(err) => {
-                outcomes[idx] = Some(failed_outcome(deps.metrics, err.to_string()));
-            }
-        }
+        let registry = Arc::clone(deps.registry);
+        let hooks = Arc::clone(deps.hooks);
+        let telemetry = Arc::clone(deps.telemetry);
+        let clock = Arc::clone(deps.clock);
+        let metrics = Arc::clone(deps.metrics);
+        let idle_timeout = deps.idle_timeout;
+        let max_inline_bytes = deps.max_inline_bytes;
+        let call_id = call.call_id.clone();
+        let call_name = call.name.clone();
+        let args = call.args.clone();
+        let invoke_ctx = InvokeContext::new(caller.clone(), Arc::clone(deps.blobs), cancel.child())
+            .with_bot_policy(shared_policy.clone());
+
+        let abort_handle = set.spawn(async move {
+            let outcome = execute_call(
+                CallDeps {
+                    registry: &registry,
+                    hooks: &hooks,
+                    telemetry: &telemetry,
+                    clock: &clock,
+                    metrics: &metrics,
+                    idle_timeout,
+                    max_inline_bytes,
+                },
+                &call_id,
+                &call_name,
+                resolved,
+                args,
+                invoke_ctx,
+            )
+            .await;
+            (idx, outcome)
+        });
+        task_indices.insert(abort_handle.id(), idx);
     }
 
     while let Some(joined) = set.join_next().await {
         match joined {
             Ok((idx, outcome)) => outcomes[idx] = Some(outcome),
             Err(join_err) => {
-                let fallback = if join_err.is_panic() {
-                    failed_outcome(
-                        deps.metrics,
-                        "capability task panicked unexpectedly".to_owned(),
-                    )
-                } else {
-                    cancelled_outcome()
-                };
                 if let Some(&idx) = task_indices.get(&join_err.id()) {
+                    let call_name = &calls[idx].name;
+                    let fallback = if join_err.is_panic() {
+                        failed_outcome(deps.metrics, format_panic(call_name))
+                    } else {
+                        cancelled_outcome(call_name)
+                    };
                     outcomes[idx] = Some(fallback);
                 }
             }
@@ -154,7 +154,9 @@ pub(crate) async fn execute_batch(
     let mut results = Vec::with_capacity(calls.len());
 
     for (idx, call) in calls.iter().enumerate() {
-        let single = outcomes[idx].take().unwrap_or_else(cancelled_outcome);
+        let single = outcomes[idx]
+            .take()
+            .unwrap_or_else(|| cancelled_outcome(&call.name));
         if !single.is_error {
             all_errored = false;
         }
@@ -173,6 +175,31 @@ pub(crate) async fn execute_batch(
         results,
         all_errored,
     }
+}
+
+/// Runs the single pre-execution choke point: caller resolution (exposure + `BotPolicy`),
+/// honest JSON-object parse error short-circuit, and precompiled JSON Schema validation.
+fn prevalidate_call(
+    registry: &CapabilityRegistry,
+    call: &CapabilityCall,
+    caller: &Caller,
+    bot_policy: Option<&BotPolicy>,
+) -> std::result::Result<ResolvedCapability, String> {
+    let resolved = registry
+        .resolve_for_caller(&call.name, caller, bot_policy)
+        .map_err(|rejection| format_resolve_rejection(&rejection))?;
+
+    if let Some(parse_err) = call.args_parse_error.as_deref() {
+        return Err(format_parse_error(&call.name, parse_err));
+    }
+
+    if let Some(schema) = resolved.schema.as_deref()
+        && let Err(issues) = schema.validate(&call.args)
+    {
+        return Err(format_schema_errors(&call.name, &issues));
+    }
+
+    Ok(resolved)
 }
 
 struct CallDeps<'a> {
@@ -222,8 +249,19 @@ async fn execute_call(
             )
             .await;
         }
-        BeforeCapabilityOutcome::Denied(reason) => return failed_outcome(deps.metrics, reason),
-        BeforeCapabilityOutcome::Cancelled => return cancelled_outcome(),
+        BeforeCapabilityOutcome::Denied { hook_id, reason } => {
+            return failed_outcome(
+                deps.metrics,
+                format_hook_denied(encoded_name, &hook_id, &reason),
+            );
+        }
+        BeforeCapabilityOutcome::Failed { hook_id, reason } => {
+            return failed_outcome(
+                deps.metrics,
+                format_hook_failed(encoded_name, &hook_id, &reason),
+            );
+        }
+        BeforeCapabilityOutcome::Cancelled => return cancelled_outcome(encoded_name),
     };
 
     let lock_keys = resolved.capability.locks(&effective_args);
@@ -238,8 +276,10 @@ async fn execute_call(
         .await
     {
         Ok(guard) => guard,
-        Err(KernelError::Cancelled) => return cancelled_outcome(),
-        Err(err) => return failed_outcome(deps.metrics, err.to_string()),
+        Err(KernelError::Cancelled) => return cancelled_outcome(encoded_name),
+        Err(err) => {
+            return failed_outcome(deps.metrics, format_kernel_error(encoded_name, &err));
+        }
     };
 
     let policy = resolved.capability.spec().interrupt_policy;
@@ -299,7 +339,7 @@ async fn await_capability_execution(
             ))
             .await
         else {
-            return detached_outcome();
+            return detached_outcome(encoded_name);
         };
         res
     } else {
@@ -307,27 +347,27 @@ async fn await_capability_execution(
     };
 
     match watched {
-        Ok(Ok(Ok(raw_parts))) => {
+        Ok(Ok(Ok(output))) => {
             finalize_call_outcome(
                 deps,
                 actor,
                 call_id,
                 encoded_name,
-                raw_parts,
-                false,
+                output.parts,
+                output.is_error,
                 blobs.as_ref(),
                 &caller_cancel,
             )
             .await
         }
-        Ok(Ok(Err(KernelError::Cancelled))) => cancelled_outcome(),
+        Ok(Ok(Err(KernelError::Cancelled))) => cancelled_outcome(encoded_name),
         Ok(Ok(Err(err))) => {
             finalize_call_outcome(
                 deps,
                 actor,
                 call_id,
                 encoded_name,
-                vec![Part::text(err.to_string())],
+                vec![Part::text(format_kernel_error(encoded_name, &err))],
                 true,
                 blobs.as_ref(),
                 &caller_cancel,
@@ -342,12 +382,9 @@ async fn await_capability_execution(
                     payload: json!({ "capability": encoded_name }),
                     created_at: deps.clock.now_ms(),
                 });
-                failed_outcome(
-                    deps.metrics,
-                    format!("capability '{encoded_name}' panicked during execution"),
-                )
+                failed_outcome(deps.metrics, format_panic(encoded_name))
             } else {
-                cancelled_outcome()
+                cancelled_outcome(encoded_name)
             }
         }
         Err(_idle_timed_out) => {
@@ -388,8 +425,13 @@ async fn finalize_call_outcome(
     .await
     {
         AfterCapabilityOutcome::Resolved { parts, is_error } => (parts, is_error),
-        AfterCapabilityOutcome::Failed(reason) => return failed_outcome(deps.metrics, reason),
-        AfterCapabilityOutcome::Cancelled => return cancelled_outcome(),
+        AfterCapabilityOutcome::Failed { hook_id, reason } => {
+            return failed_outcome(
+                deps.metrics,
+                format_hook_failed(encoded_name, &hook_id, &reason),
+            );
+        }
+        AfterCapabilityOutcome::Cancelled => return cancelled_outcome(encoded_name),
     };
 
     deps.metrics.record_capability_outcome(is_error);
@@ -414,10 +456,6 @@ async fn finalize_call_outcome(
 
 fn record_timeout_outcome(deps: &CallDeps<'_>, encoded_name: &str) -> CallOutcome {
     let timeout_ms = u64::try_from(deps.idle_timeout.as_millis()).unwrap_or(u64::MAX);
-    let err = KernelError::CapabilityTimeout {
-        name: encoded_name.to_owned(),
-        timeout_ms,
-    };
     deps.telemetry.record(TelemetryEntry::Trace {
         kind: "capability.timeout".to_owned(),
         payload: json!({
@@ -426,7 +464,7 @@ fn record_timeout_outcome(deps: &CallDeps<'_>, encoded_name: &str) -> CallOutcom
         }),
         created_at: deps.clock.now_ms(),
     });
-    failed_outcome(deps.metrics, err.to_string())
+    failed_outcome(deps.metrics, format_timeout_error(encoded_name, timeout_ms))
 }
 
 fn cancelled_batch(calls: &[CapabilityCall]) -> BatchOutcome {
@@ -436,7 +474,7 @@ fn cancelled_batch(calls: &[CapabilityCall]) -> BatchOutcome {
             (
                 EventKind::CapabilityResult {
                     call_id: call.call_id.clone(),
-                    parts: vec![Part::text("[cancelled]")],
+                    parts: vec![Part::text(format_cancelled(&call.name))],
                     is_error: true,
                 },
                 true,
@@ -449,17 +487,17 @@ fn cancelled_batch(calls: &[CapabilityCall]) -> BatchOutcome {
     }
 }
 
-fn detached_outcome() -> CallOutcome {
+fn detached_outcome(encoded_name: &str) -> CallOutcome {
     CallOutcome {
-        parts: vec![Part::text("[detached]")],
+        parts: vec![Part::text(format_detached(encoded_name))],
         is_error: true,
         was_cancelled: true,
     }
 }
 
-fn cancelled_outcome() -> CallOutcome {
+fn cancelled_outcome(encoded_name: &str) -> CallOutcome {
     CallOutcome {
-        parts: vec![Part::text("[cancelled]")],
+        parts: vec![Part::text(format_cancelled(encoded_name))],
         is_error: true,
         was_cancelled: true,
     }

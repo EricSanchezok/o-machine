@@ -35,11 +35,7 @@ fn assistant_calls(ids: &[&str]) -> EventKind {
         reasoning: Vec::new(),
         calls: ids
             .iter()
-            .map(|&cid| CapabilityCall {
-                call_id: cid.to_owned(),
-                name: "fs__read".to_owned(),
-                args: json!({}),
-            })
+            .map(|&cid| CapabilityCall::new(cid, "fs__read", json!({})))
             .collect(),
     })
 }

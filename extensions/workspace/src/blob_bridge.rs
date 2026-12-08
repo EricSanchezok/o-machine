@@ -12,11 +12,11 @@ use std::sync::Arc;
 use bytes::Bytes;
 use proto::BlobId;
 use proto::event::{BlobData, Part};
-use sdk::{CancelToken, OMachineClient};
+use sdk::{CancelToken, GatewayError, OMachineClient};
 use serde::{Deserialize, Serialize};
 
 use crate::contract::{Result, WorkspaceError};
-use crate::path::WorkspaceDir;
+use crate::path::{WorkspaceDir, sanitize_relative_path};
 
 /// Parsed input arguments for `pull_blob`.
 #[derive(Debug, Clone, Deserialize)]
@@ -103,12 +103,14 @@ pub async fn pull_blob(
 
     let blob_id = BlobId::new(req.blob_id.trim())
         .map_err(|err| WorkspaceError::InvalidArgument(format!("invalid blob_id: {err}")))?;
+    // Validate destination path before performing any network blob transfer.
+    let _ = sanitize_relative_path(&req.path, false)?;
 
     let meta = cancel
         .run_until_cancelled(omachine.blobs().head(&blob_id))
         .await
         .ok_or(WorkspaceError::Cancelled)?
-        .map_err(|err| WorkspaceError::Transport(format!("blob head failed: {err}")))?;
+        .map_err(|err| map_blob_gateway_error(&blob_id, "head", err))?;
 
     if max_transfer_bytes > 0 && meta.size_bytes > max_transfer_bytes {
         return Err(WorkspaceError::LimitExceeded(format!(
@@ -121,7 +123,7 @@ pub async fn pull_blob(
         .run_until_cancelled(omachine.blobs().download(&blob_id))
         .await
         .ok_or(WorkspaceError::Cancelled)?
-        .map_err(|err| WorkspaceError::Transport(format!("blob download failed: {err}")))?;
+        .map_err(|err| map_blob_gateway_error(&blob_id, "download", err))?;
 
     let actual_len = u64::try_from(downloaded.bytes.len()).unwrap_or(u64::MAX);
     if max_transfer_bytes > 0 && actual_len > max_transfer_bytes {
@@ -261,4 +263,15 @@ pub fn detect_mime(path: &Path, bytes: &[u8]) -> String {
         return "text/plain; charset=utf-8".to_owned();
     }
     "application/octet-stream".to_owned()
+}
+
+fn map_blob_gateway_error(blob_id: &BlobId, op: &str, err: GatewayError) -> WorkspaceError {
+    match err {
+        GatewayError::NotFound(_) => {
+            WorkspaceError::NotFound(format!("blob '{blob_id}' not found"))
+        }
+        GatewayError::Unauthorized(msg) => WorkspaceError::Unauthorized(msg),
+        GatewayError::InvalidArgument(msg) => WorkspaceError::InvalidArgument(msg),
+        other => WorkspaceError::Transport(format!("blob {op} failed: {other}")),
+    }
 }

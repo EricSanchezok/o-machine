@@ -62,10 +62,16 @@ impl Capability for EchoTool {
         &self.spec
     }
 
-    async fn invoke(&self, args: Value, _ctx: InvokeContext) -> kernel::Result<Vec<Part>> {
+    async fn invoke(
+        &self,
+        args: Value,
+        _ctx: InvokeContext,
+    ) -> kernel::Result<kernel::capability::CapabilityOutput> {
         self.invocations.fetch_add(1, Ordering::SeqCst);
         let msg = args.get("msg").and_then(Value::as_str).unwrap_or("default");
-        Ok(vec![Part::text(format!("TOOL_OUT:{msg}"))])
+        Ok(kernel::capability::CapabilityOutput::text(format!(
+            "TOOL_OUT:{msg}"
+        )))
     }
 }
 
@@ -248,21 +254,21 @@ async fn before_and_after_capability_hooks_cover_rewrite_short_circuit_deny_and_
             parts: Vec::new(),
             reasoning: Vec::new(),
             calls: vec![
-                proto::capability::CapabilityCall {
-                    call_id: "call_rw".to_owned(),
-                    name: "tools__run".to_owned(),
-                    args: json!({ "mode": "rewrite" }),
-                },
-                proto::capability::CapabilityCall {
-                    call_id: "call_cache".to_owned(),
-                    name: "tools__run".to_owned(),
-                    args: json!({ "mode": "cache" }),
-                },
-                proto::capability::CapabilityCall {
-                    call_id: "call_deny".to_owned(),
-                    name: "tools__run".to_owned(),
-                    args: json!({ "mode": "deny" }),
-                },
+                proto::capability::CapabilityCall::new(
+                    "call_rw",
+                    "tools__run",
+                    json!({ "mode": "rewrite" }),
+                ),
+                proto::capability::CapabilityCall::new(
+                    "call_cache",
+                    "tools__run",
+                    json!({ "mode": "cache" }),
+                ),
+                proto::capability::CapabilityCall::new(
+                    "call_deny",
+                    "tools__run",
+                    json!({ "mode": "deny" }),
+                ),
             ],
         }),
     );

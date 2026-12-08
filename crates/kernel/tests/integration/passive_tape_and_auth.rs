@@ -384,10 +384,14 @@ impl Capability for BarrierCapability {
         &self.spec
     }
 
-    async fn invoke(&self, _args: Value, _ctx: InvokeContext) -> kernel::Result<Vec<Part>> {
+    async fn invoke(
+        &self,
+        _args: Value,
+        _ctx: InvokeContext,
+    ) -> kernel::Result<kernel::capability::CapabilityOutput> {
         self.entered.notify_one();
         self.release.notified().await;
-        Ok(vec![Part::text("barrier-done")])
+        Ok(kernel::capability::CapabilityOutput::text("barrier-done"))
     }
 }
 

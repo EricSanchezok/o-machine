@@ -41,7 +41,7 @@ pub use control::{
     BotTalkReceipt, ControlActionSpec, ControlServiceSpec, ControlServiceSummary,
     EventAppendReceipt, EventAppendRequest, EventAppendRole,
 };
-pub use event::{Priority, StreamFrame};
+pub use event::{CapabilityOutput, Priority, StreamFrame};
 pub use extension::{
     ConfigApplyAction, ConfigCondition, ConfigEvaluation, ConfigFieldSpec, ConfigFieldType,
     ConfigReloadMode, ConfigSuggestionSource, EXT_CONTROL_NAMESPACE, EXTENSION_MANIFEST_FILE,

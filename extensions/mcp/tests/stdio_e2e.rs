@@ -151,11 +151,11 @@ impl Oracle for SingleCallOracle {
             Ok(InferOutcome {
                 turn: AssistantTurn {
                     parts: Vec::new(),
-                    calls: vec![CapabilityCall {
-                        call_id: "c_env".to_owned(),
-                        name: "ext_mcp_local_stdio__env_audit".to_owned(),
-                        args: json!({}),
-                    }],
+                    calls: vec![CapabilityCall::new(
+                        "c_env",
+                        "ext_mcp_local_stdio__env_audit",
+                        json!({}),
+                    )],
                     reasoning: Vec::new(),
                 },
                 usage: mock_usage(),

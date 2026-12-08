@@ -9,11 +9,7 @@ use proto::capability::CapabilityCall;
 use serde_json::json;
 
 fn make_call(name: &str, arg: &str) -> CapabilityCall {
-    CapabilityCall {
-        call_id: "c_1".to_owned(),
-        name: name.to_owned(),
-        args: json!({ "q": arg }),
-    }
+    CapabilityCall::new("c_1", name, json!({ "q": arg }))
 }
 
 #[test]

@@ -12,8 +12,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use proto::Value;
-use proto::event::Part;
+use proto::{CapabilityOutput, Value};
 use sdk::{ExtensionCallContext, ExtensionHandler, ExtensionHandlerError};
 use serde::Deserialize;
 use serde_json::json;
@@ -490,7 +489,7 @@ impl ExtensionHandler for McpManager {
         name: &str,
         args: Value,
         ctx: ExtensionCallContext,
-    ) -> std::result::Result<Vec<Part>, ExtensionHandlerError> {
+    ) -> std::result::Result<CapabilityOutput, ExtensionHandlerError> {
         let tool = self.mounted.lookup_tool(group, name).ok_or_else(|| {
             ExtensionHandlerError::not_found(format!(
                 "MCP capability '{group}.{name}' is not mounted"

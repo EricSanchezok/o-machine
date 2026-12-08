@@ -14,14 +14,14 @@ use proto::capability::{
     decode_capability_name, encode_capability_name, is_valid_capability_name, is_valid_group_name,
     namespace_remote_group,
 };
-use proto::event::Part;
 use proto::policy::BotPolicy;
-use proto::{Actor, BotId, SourceId, Value};
+use proto::{Actor, BotId, CapabilityOutput, SourceId, Value};
 use serde::{Deserialize, Serialize};
 
 use crate::cancel::CancelToken;
 use crate::capability::guard::Heartbeat;
 use crate::capability::lease::{LeaseManager, ResourceLease, interpolate_locks};
+use crate::capability::validate::{CapabilityRejection, CompiledSchema, build_not_found_rejection};
 use crate::error::{KernelError, Result};
 use crate::store::BlobStore;
 use crate::telemetry::RuntimeMetrics;
@@ -126,8 +126,9 @@ pub trait Capability: Send + Sync {
         interpolate_locks(&self.spec().locks, args)
     }
 
-    /// Executes the capability with JSON arguments and runtime context.
-    async fn invoke(&self, args: Value, ctx: InvokeContext) -> Result<Vec<Part>>;
+    /// Executes the capability with JSON arguments and runtime context, returning multimodal
+    /// [`CapabilityOutput`] (`parts` + domain `is_error` flag) or a kernel/transport [`KernelError`].
+    async fn invoke(&self, args: Value, ctx: InvokeContext) -> Result<CapabilityOutput>;
 }
 
 /// Metadata header when registering a local [`CapabilityGroup`] into [`CapabilityRegistry`].
@@ -165,6 +166,7 @@ pub(crate) struct RemoteCapabilityGroup {
 pub(super) struct ResolvedCapability {
     pub(super) scope: Option<SourceId>,
     pub(super) epoch: Option<u64>,
+    pub(super) schema: Option<Arc<CompiledSchema>>,
     pub(super) capability: Arc<dyn Capability>,
 }
 
@@ -173,6 +175,7 @@ struct RegisteredCapability {
     exposure: AgentExposure,
     scope: Option<SourceId>,
     epoch: Option<u64>,
+    schema: Option<Arc<CompiledSchema>>,
     capability: Arc<dyn Capability>,
 }
 
@@ -258,6 +261,7 @@ impl RegistryState {
                         ResolvedCapability {
                             scope: entry.scope.clone(),
                             epoch: entry.epoch,
+                            schema: entry.schema.clone(),
                             capability: Arc::clone(&entry.capability),
                         },
                     ),
@@ -480,12 +484,19 @@ impl CapabilityRegistry {
     ) {
         let entries = builtins
             .into_iter()
-            .map(|(exposure, capability)| RegisteredCapability {
-                encoded_spec: capability.spec().clone(),
-                exposure,
-                scope: None,
-                epoch: None,
-                capability,
+            .map(|(exposure, capability)| {
+                let encoded_spec = capability.spec().clone();
+                let schema =
+                    CompiledSchema::compile(&encoded_spec.name, &encoded_spec.params_schema)
+                        .map(Arc::new);
+                RegisteredCapability {
+                    encoded_spec,
+                    exposure,
+                    scope: None,
+                    epoch: None,
+                    schema,
+                    capability,
+                }
             })
             .collect();
 
@@ -537,11 +548,14 @@ impl CapabilityRegistry {
             }
             let mut encoded_spec = raw_spec.clone();
             encoded_spec.name = encode_capability_name(&meta.name, &raw_spec.name);
+            let schema = CompiledSchema::compile(&encoded_spec.name, &encoded_spec.params_schema)
+                .map(Arc::new);
             registered.push(RegisteredCapability {
                 encoded_spec,
                 exposure: meta.exposure,
                 scope: None,
                 epoch: None,
+                schema,
                 capability,
             });
         }
@@ -653,11 +667,15 @@ impl CapabilityRegistry {
             for capability in handlers {
                 let mut encoded_spec = capability.spec().clone();
                 encoded_spec.name = encode_capability_name(&namespaced_name, &encoded_spec.name);
+                let schema =
+                    CompiledSchema::compile(&encoded_spec.name, &encoded_spec.params_schema)
+                        .map(Arc::new);
                 entries.push(RegisteredCapability {
                     encoded_spec,
                     exposure: raw_group.exposure,
                     scope: Some(source_id.clone()),
                     epoch: Some(epoch),
+                    schema,
                     capability,
                 });
             }
@@ -705,41 +723,45 @@ impl CapabilityRegistry {
     }
 
     /// Resolves `encoded_name` while strictly enforcing Stage-1 exposure isolation and any
-    /// active per-Bot [`BotPolicy`] capability filter layers for `caller`.
+    /// active per-Bot [`BotPolicy`] capability filter layers for `caller`, returning visibility-safe
+    /// semantic rejection details on mismatch.
     pub(super) fn resolve_for_caller(
         &self,
         encoded_name: &str,
         caller: &Caller,
         policy: Option<&BotPolicy>,
-    ) -> Result<ResolvedCapability> {
+    ) -> std::result::Result<ResolvedCapability, CapabilityRejection> {
         let state = self
             .state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some((exposure, resolved)) = state.by_encoded_name.get(encoded_name) else {
-            return Err(KernelError::CapabilityNotFound {
-                name: encoded_name.to_owned(),
-            });
+            let visible_names = collect_visible_names(&state, caller, policy);
+            return Err(build_not_found_rejection(encoded_name, &visible_names));
         };
 
-        let allowed = match caller {
-            Caller::Foreground => exposure.allows_foreground(),
-            Caller::Bot { .. } => exposure.allows_bot(),
-        };
-        if !allowed {
-            return Err(KernelError::Unauthorized(format!(
-                "capability '{encoded_name}' is not exposed to this caller tier"
-            )));
+        let (group_name, _) = decode_capability_name(encoded_name);
+        match caller {
+            Caller::Foreground if !exposure.allows_foreground() => {
+                return Err(CapabilityRejection::NotExposedToForeground {
+                    name: encoded_name.to_owned(),
+                    group: group_name.to_owned(),
+                });
+            }
+            Caller::Bot { .. } if !exposure.allows_bot() => {
+                return Err(CapabilityRejection::NotExposedToBot {
+                    name: encoded_name.to_owned(),
+                });
+            }
+            _ => {}
         }
         if caller.is_bot()
             && let Some(bot_policy) = policy
+            && !bot_policy.allows_capability(encoded_name, group_name, resolved.scope.as_ref())
         {
-            let (group_name, _) = decode_capability_name(encoded_name);
-            if !bot_policy.allows_capability(encoded_name, group_name, resolved.scope.as_ref()) {
-                return Err(KernelError::Unauthorized(format!(
-                    "capability '{encoded_name}' is not permitted by this bot's policy"
-                )));
-            }
+            return Err(CapabilityRejection::DeniedByBotPolicy {
+                name: encoded_name.to_owned(),
+            });
         }
 
         Ok(resolved.clone())
@@ -824,4 +846,45 @@ fn check_remote_group_conflicts(
         }
     }
     Ok(())
+}
+
+fn collect_visible_names<'a>(
+    state: &'a RegistryState,
+    caller: &Caller,
+    policy: Option<&BotPolicy>,
+) -> Vec<&'a str> {
+    match caller {
+        Caller::Foreground => state
+            .foreground_specs
+            .iter()
+            .map(|spec| spec.name.as_str())
+            .collect(),
+        Caller::Bot { .. } => {
+            if policy.is_none_or(BotPolicy::is_unrestricted_capabilities) {
+                return state
+                    .bot_specs
+                    .iter()
+                    .map(|spec| spec.name.as_str())
+                    .collect();
+            }
+            let mut names = Vec::new();
+            if let Some(bot_policy) = policy {
+                for (group_name, group) in &state.groups {
+                    for entry in &group.entries {
+                        if entry.exposure.allows_bot()
+                            && bot_policy.allows_capability(
+                                &entry.encoded_spec.name,
+                                group_name,
+                                entry.scope.as_ref(),
+                            )
+                        {
+                            names.push(entry.encoded_spec.name.as_str());
+                        }
+                    }
+                }
+            }
+            names.sort_unstable();
+            names
+        }
+    }
 }

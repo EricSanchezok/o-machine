@@ -496,12 +496,69 @@ pub(crate) fn concat_system_text(parts: &[Part]) -> String {
     sections.join("\n\n")
 }
 
-pub(crate) fn parse_tool_args(raw: &str) -> Value {
+const MAX_RAW_ARGS_PREVIEW_CHARS: usize = 256;
+
+/// Parses raw JSON tool-argument text emitted by an upstream streaming provider into a
+/// replay-safe JSON object paired with an optional syntax/type diagnostic.
+///
+/// Always returns a JSON object (`{}` on error) so Anthropic (`tool_use.input`) and Gemini
+/// (`functionCall.args`) history replay never rejects subsequent turns with HTTP 400.
+pub(crate) fn parse_tool_args(raw: &str) -> (Value, Option<String>) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return json!({});
+        return (json!({}), None);
     }
-    serde_json::from_str::<Value>(trimmed).unwrap_or_else(|_| json!({ "_raw": raw }))
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(obj @ Value::Object(_)) => (obj, None),
+        Ok(other) => (
+            json!({}),
+            Some(format!(
+                "expected a JSON object for arguments, got {}",
+                json_value_type_name(&other)
+            )),
+        ),
+        Err(err) => {
+            let preview = truncate_utf8_preview(trimmed, MAX_RAW_ARGS_PREVIEW_CHARS);
+            (json!({}), Some(format!("{err} (raw: {preview})")))
+        }
+    }
+}
+
+/// Validates a provider-decoded JSON tool-argument value (e.g. Gemini `functionCall.args`)
+/// into a replay-safe JSON object paired with an optional diagnostic.
+pub(crate) fn normalize_tool_args(raw: Option<Value>) -> (Value, Option<String>) {
+    match raw {
+        None => (json!({}), None),
+        Some(obj @ Value::Object(_)) => (obj, None),
+        Some(other) => (
+            json!({}),
+            Some(format!(
+                "expected a JSON object for arguments, got {}",
+                json_value_type_name(&other)
+            )),
+        ),
+    }
+}
+
+const fn json_value_type_name(val: &Value) -> &'static str {
+    match val {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn truncate_utf8_preview(input: &str, max_chars: usize) -> String {
+    let mut iter = input.chars();
+    let head: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_some() {
+        format!("{head}...")
+    } else {
+        head
+    }
 }
 
 pub(crate) fn build_call_name_index(items: &[EventKind]) -> HashMap<&str, &str> {
