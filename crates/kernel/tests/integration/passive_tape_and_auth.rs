@@ -25,8 +25,8 @@ use proto::permissions::{
 };
 use proto::signal::{Signal, SignalFilter, SignalTopic, TokenRevocationReason};
 use proto::wire::{
-    ControlRequest, ControlResponse, DataServerFrame, EXTENSION_PROTOCOL_VERSION,
-    ExtensionClientFrame, ExtensionRegistration, ExtensionServerFrame,
+    ControlRequest, ControlResponse, DataServerFrame, ExtensionClientFrame, ExtensionRegistration,
+    ExtensionServerFrame,
 };
 use proto::{ExtensionId, Map, SourceId, Value};
 use serde_json::json;
@@ -519,16 +519,11 @@ async fn event_append_foreground_rejects_reentrant_hook_call_immediately() -> Te
             &[HookPoint::BeforeInfer],
         )?,
     )?;
-    let reg = ExtensionRegistration {
-        protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
-        source: Source::new(SourceId::new("ext:reentrant")?, "extension"),
-        capability_groups: Vec::new(),
-        skills: Vec::new(),
-        hooks: vec![HookMeta::new("reentrant_hook", HookPoint::BeforeInfer)],
-        control_services: Vec::new(),
-        signal_specs: Vec::new(),
-        signal_filter: None,
-    };
+    let reg = ExtensionRegistration::new(Source::new(SourceId::new("ext:reentrant")?, "extension"))
+        .with_hooks(vec![HookMeta::new(
+            "reentrant_hook",
+            HookPoint::BeforeInfer,
+        )]);
     let (ext_session, mut ext_rx, _) = gw.connect_extension("tok-reentrant", reg).await?;
     let _registered = ext_rx.recv().await;
 
@@ -630,16 +625,8 @@ async fn connect_auth_watcher(
         "tok-realtime-ext",
         scoped_ext_policy("realtime", None, &[UpcallKind::Signal], &[], &[])?,
     )?;
-    let reg = ExtensionRegistration {
-        protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
-        source: Source::new(SourceId::new("ext:realtime")?, "extension"),
-        capability_groups: Vec::new(),
-        skills: Vec::new(),
-        hooks: Vec::new(),
-        control_services: Vec::new(),
-        signal_specs: Vec::new(),
-        signal_filter: Some(SignalFilter::topics([SignalTopic::Auth])),
-    };
+    let reg = ExtensionRegistration::new(Source::new(SourceId::new("ext:realtime")?, "extension"))
+        .with_signal_filter(SignalFilter::topics([SignalTopic::Auth]));
     let (session, mut rx, sig_sub) = gw.connect_extension("tok-realtime-ext", reg).await?;
     let _registered = rx.recv().await;
     Ok((session, sig_sub.ok_or("expected Auth signal subscription")?))

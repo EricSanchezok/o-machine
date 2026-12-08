@@ -48,18 +48,19 @@ pub use extension::{
     EXTENSION_MANIFEST_SCHEMA_VERSION, ExtensionConfigPatchRequest, ExtensionConfigPatchResult,
     ExtensionConfigSchema, ExtensionConfigSnapshot, ExtensionConfigTestRequest,
     ExtensionConfigTestResult, ExtensionConfigView, ExtensionDetail, ExtensionInstallRequest,
-    ExtensionInstallResult, ExtensionInstallSource, ExtensionManifest, ExtensionPermissionsSection,
-    ExtensionRegistryIndex, ExtensionRemoveResult, ExtensionRuntimeState, ExtensionRuntimeTarget,
-    ExtensionSummary, REGISTRY_SCHEMA_VERSION, RegistryArtifact, RegistryExtensionEntry,
-    SecretFieldStatus, ValidatedConfigPatch, current_platform_target, is_forbidden_pass_env_key,
-    is_valid_config_field_key, is_valid_platform_target, is_valid_sha256_hex,
+    ExtensionInstallResult, ExtensionInstallSource, ExtensionManagement, ExtensionManifest,
+    ExtensionPermissionsSection, ExtensionRegistryIndex, ExtensionRemoveResult,
+    ExtensionRuntimeState, ExtensionRuntimeTarget, ExtensionSummary, REGISTRY_SCHEMA_VERSION,
+    RegistryArtifact, RegistryExtensionEntry, SecretFieldStatus, ValidatedConfigPatch,
+    current_platform_target, is_forbidden_pass_env_key, is_valid_config_field_key,
+    is_valid_platform_target, is_valid_sha256_hex,
 };
 pub use id::{BlobId, BotId, ExtensionId, IdError, MACHINE_ID_PREFIX, MachineId, SourceId};
 pub use oracle::ORACLE_CONTROL_NAMESPACE;
 pub use permissions::{
     CreateTokenRequest, CreatedToken, ExtensionPermissions, MAX_TOKEN_ROTATE_GRACE_SECS,
     MAX_TOKEN_TTL_SECS, PlaneAccess, RotateTokenRequest, RotatedToken, SyscallScope, TokenPolicy,
-    TokenSummary, UpcallKind, resolve_extension_control_namespace,
+    TokenSummary, UpcallKind, is_valid_control_interface, resolve_extension_control_namespace,
 };
 pub use signal::{
     CustomSignal, DEFAULT_MAX_SIGNAL_PAYLOAD_BYTES, Signal, SignalChannel, SignalEmitReceipt,

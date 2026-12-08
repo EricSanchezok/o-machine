@@ -199,7 +199,7 @@ impl ExtensionConnection {
         registration: ExtensionRegistration,
     ) -> Result<Self> {
         let mut ws = connect_ws_with_failover(&config, &endpoints, PATH_EXTENSION).await?;
-        ws.send(&ExtensionClientFrame::Register(registration))
+        ws.send(&ExtensionClientFrame::Register(Box::new(registration)))
             .await?;
 
         let first = tokio::time::timeout(config.request_timeout, ws.recv())

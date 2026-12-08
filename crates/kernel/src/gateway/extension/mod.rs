@@ -10,8 +10,9 @@ mod capability;
 mod control;
 mod hook;
 mod pending;
+mod supervisor;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -25,8 +26,13 @@ use proto::skill::RemoteSkillSpec;
 use proto::wire::{
     EXTENSION_PROTOCOL_VERSION, ExtensionClientFrame, ExtensionRegistration, ExtensionServerFrame,
 };
-use proto::{CapabilityOutput, ExtensionPermissions, SourceId, UpcallKind, Value};
+use proto::{CapabilityOutput, ExtensionId, ExtensionPermissions, SourceId, UpcallKind, Value};
 use tokio::sync::{mpsc, watch};
+
+pub use supervisor::ExtensionSupervisor;
+pub(crate) use supervisor::{
+    EXTENSION_PEER_STATE_PREFIX, StoredExtensionPeer, extension_peer_state_key,
+};
 
 use self::capability::build_remote_capability_groups;
 use self::control::build_remote_control_services;
@@ -51,6 +57,7 @@ struct ActiveExtensionSession {
 pub(super) struct ExtensionPlaneState {
     next_epoch: u64,
     sessions: HashMap<SourceId, ActiveExtensionSession>,
+    peers: HashMap<ExtensionId, StoredExtensionPeer>,
     pending: Arc<PendingExtensionCalls>,
     active_before_input: Arc<RwLock<HashMap<SourceId, usize>>>,
     active_foreground_upcalls: Arc<RwLock<HashMap<SourceId, usize>>>,
@@ -64,6 +71,7 @@ impl Default for ExtensionPlaneState {
         Self {
             next_epoch: 0,
             sessions: HashMap::new(),
+            peers: HashMap::new(),
             pending: Arc::new(PendingExtensionCalls::default()),
             active_before_input: Arc::new(RwLock::new(HashMap::new())),
             active_foreground_upcalls: Arc::new(RwLock::new(HashMap::new())),
@@ -261,7 +269,7 @@ impl Gateway {
     pub async fn connect_extension(
         self: &Arc<Self>,
         token: &str,
-        registration: ExtensionRegistration,
+        mut registration: ExtensionRegistration,
     ) -> Result<(
         ExtensionSession,
         mpsc::Receiver<ExtensionServerFrame>,
@@ -270,86 +278,43 @@ impl Gateway {
         let auth = self.authenticate_extension_registration(token, &registration)?;
         let (token_id, policy, token_revoked) = (auth.id, auth.policy, auth.revoked);
 
+        let source_id = registration.source.id.clone();
+        let peer_meta = build_stored_peer_from_registration(
+            policy.extension.as_ref().map(|p| &p.extension_id),
+            &registration,
+            self.clock.now_ms(),
+        )?;
+
         // Validate remote skill manifests and check BlobStore existence off-lock before acquiring
         // the Extension Plane session write lock.
-        let prepared_skills = if registration.skills.is_empty() {
+        let skills = std::mem::take(&mut registration.skills);
+        let prepared_skills = if skills.is_empty() {
             Vec::new()
         } else {
-            self.skills
-                .prepare_remote_skills(registration.skills)
-                .await?
+            self.skills.prepare_remote_skills(skills).await?
         };
-
-        let source_id = registration.source.id.clone();
         let (outbound_tx, outbound_rx) = mpsc::channel(EXTENSION_CHANNEL_CAPACITY);
         // Derive from the backing token's live revocation handle so a token revoked/replaced
         // during the async `prepare_remote_skills` window can never establish a zombie session.
         let revoked = token_revoked.child();
+        let signal_filter = registration.signal_filter.clone();
 
-        // Serialize registration validation + registry swap under `extension_plane` write lock so
-        // concurrent reconnects cannot race between pre-validation and registry replacement.
-        let (epoch, pending, superseded) = {
-            let mut plane = self
-                .extension_plane
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (epoch, pending, superseded) = self.commit_extension_session_locked(
+            &source_id,
+            token_id,
+            &token_revoked,
+            &revoked,
+            registration,
+            peer_meta.as_ref(),
+            &outbound_tx,
+        )?;
 
-            if token_revoked.is_cancelled() {
-                return Err(KernelError::Unauthorized(
-                    "bearer token has been revoked or expired".to_owned(),
-                ));
-            }
-
-            let prepared_groups = self
-                .capabilities
-                .validate_remote_groups(&source_id, registration.capability_groups)?;
-            self.hooks
-                .validate_remote_hooks(&source_id, &registration.hooks)?;
-            self.validate_remote_control_services(&source_id, &registration.control_services)?;
-            self.validate_remote_signal_specs(&source_id, &registration.signal_specs)?;
-            if let Some(filter) = &registration.signal_filter {
-                filter.validate().map_err(KernelError::InvalidArgument)?;
-            }
-
-            plane.next_epoch += 1;
-            let epoch = plane.next_epoch;
-            let pending = Arc::clone(&plane.pending);
-
-            // Enqueue the handshake ack as frame #0 BEFORE mounting upcalls or publishing the
-            // session so no concurrent Capability/Hook/Control invocation can overtake `Registered`.
-            let _ = outbound_tx.try_send(ExtensionServerFrame::Registered {
-                protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
-                epoch,
-            });
-
-            self.mount_extension_upcalls(MountUpcallRequest {
-                source_id: &source_id,
-                epoch,
-                prepared_groups,
-                hooks: registration.hooks,
-                control_services: registration.control_services,
-                signal_specs: registration.signal_specs,
-                outbound_tx: &outbound_tx,
-                pending: &pending,
-                active_before_input: &plane.active_before_input,
-                active_foreground_upcalls: &plane.active_foreground_upcalls,
-                call_seq: &plane.call_seq,
-            })?;
-
-            let prev = plane.sessions.insert(
-                source_id.clone(),
-                ActiveExtensionSession {
-                    epoch,
-                    token_id,
-                    outbound_tx: outbound_tx.clone(),
-                    revoked: revoked.clone(),
-                },
-            );
-            self.metrics
-                .set_active_extension_sessions(plane.sessions.len());
-            plane.bump_session_revision();
-            (epoch, pending, prev)
-        };
+        if let Some(peer) = peer_meta {
+            self.persist_extension_peer(&peer).await;
+        }
+        if source_id.extension_id().is_some() {
+            self.notify_runtime_changed(RuntimeChangeKind::Extensions);
+        }
 
         if let Some(old) = superseded {
             self.teardown_superseded_extension(&source_id, old, &pending)
@@ -371,9 +336,8 @@ impl Gateway {
         }
 
         let subscriber_actor = policy.to_actor();
-        let signal_sub = registration
-            .signal_filter
-            .map(|f| self.signals.subscribe_for(f, Some(subscriber_actor)));
+        let signal_sub =
+            signal_filter.map(|f| self.signals.subscribe_for(f, Some(subscriber_actor)));
 
         let session = ExtensionSession {
             gateway: Arc::clone(self),
@@ -384,6 +348,99 @@ impl Gateway {
             closed: false,
         };
         Ok((session, outbound_rx, signal_sub))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_extension_session_locked(
+        &self,
+        source_id: &SourceId,
+        token_id: String,
+        token_revoked: &CancelToken,
+        revoked: &CancelToken,
+        registration: ExtensionRegistration,
+        peer_meta: Option<&StoredExtensionPeer>,
+        outbound_tx: &mpsc::Sender<ExtensionServerFrame>,
+    ) -> Result<(
+        u64,
+        Arc<PendingExtensionCalls>,
+        Option<ActiveExtensionSession>,
+    )> {
+        // Serialize registration validation + registry swap under `extension_plane` write lock so
+        // concurrent reconnects cannot race between pre-validation and registry replacement.
+        let mut plane = self
+            .extension_plane
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        if token_revoked.is_cancelled() {
+            return Err(KernelError::Unauthorized(
+                "bearer token has been revoked or expired".to_owned(),
+            ));
+        }
+
+        let prepared_groups = self
+            .capabilities
+            .validate_remote_groups(source_id, registration.capability_groups)?;
+        self.hooks
+            .validate_remote_hooks(source_id, &registration.hooks)?;
+        self.validate_remote_control_services(source_id, &registration.control_services)?;
+        self.validate_remote_signal_specs(source_id, &registration.signal_specs)?;
+        if let Some(filter) = &registration.signal_filter {
+            filter.validate().map_err(KernelError::InvalidArgument)?;
+        }
+
+        plane.next_epoch += 1;
+        let epoch = plane.next_epoch;
+        let pending = Arc::clone(&plane.pending);
+
+        // Enqueue the handshake ack as frame #0 BEFORE mounting upcalls or publishing the
+        // session so no concurrent Capability/Hook/Control invocation can overtake `Registered`.
+        let _ = outbound_tx.try_send(ExtensionServerFrame::Registered {
+            protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
+            epoch,
+        });
+
+        self.mount_extension_upcalls(MountUpcallRequest {
+            source_id,
+            epoch,
+            prepared_groups,
+            hooks: registration.hooks,
+            control_services: registration.control_services,
+            signal_specs: registration.signal_specs,
+            outbound_tx,
+            pending: &pending,
+            active_before_input: &plane.active_before_input,
+            active_foreground_upcalls: &plane.active_foreground_upcalls,
+            call_seq: &plane.call_seq,
+        })?;
+
+        let prev = plane.sessions.insert(
+            source_id.clone(),
+            ActiveExtensionSession {
+                epoch,
+                token_id,
+                outbound_tx: outbound_tx.clone(),
+                revoked: revoked.clone(),
+            },
+        );
+        if let Some(peer) = peer_meta {
+            plane.peers.insert(peer.id.clone(), peer.clone());
+        }
+        self.metrics
+            .set_active_extension_sessions(plane.sessions.len());
+        plane.bump_session_revision();
+        Ok((epoch, pending, prev))
+    }
+
+    async fn persist_extension_peer(&self, peer: &StoredExtensionPeer) {
+        let key = extension_peer_state_key(&peer.id);
+        if let Err(err) = self.state.set_typed(&key, peer).await {
+            tracing::warn!(
+                extension_id = %peer.id,
+                error = %err,
+                "failed to persist extension peer handshake metadata"
+            );
+        }
     }
 
     async fn teardown_superseded_extension(
@@ -599,6 +656,98 @@ impl Gateway {
             .sessions
             .get(source_id)
             .map(|s| s.epoch)
+    }
+
+    pub(super) fn extension_session_and_peer(
+        &self,
+        id: &ExtensionId,
+        source_id: &SourceId,
+    ) -> (Option<u64>, Option<StoredExtensionPeer>) {
+        let plane = self
+            .extension_plane
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (
+            plane.sessions.get(source_id).map(|s| s.epoch),
+            plane.peers.get(id).cloned(),
+        )
+    }
+
+    pub(super) async fn reload_extension_peers(
+        &self,
+        expired_ext_ids: &[ExtensionId],
+    ) -> Result<usize> {
+        let mut cursor: Option<String> = None;
+        let mut kept: HashMap<ExtensionId, StoredExtensionPeer> = HashMap::new();
+        let mut stale_keys: Vec<String> = Vec::new();
+        let now_ms = self.clock.now_ms();
+        let active_tokens = self.tokens.list_extension_tokens(now_ms);
+        let sup = self.extension_supervisor();
+
+        loop {
+            let rows = self
+                .state
+                .scan_after(EXTENSION_PEER_STATE_PREFIX, cursor.as_deref(), 128)
+                .await?;
+            if rows.is_empty() {
+                break;
+            }
+            cursor = rows.last().map(|(k, _)| k.clone());
+            for (key, value) in rows {
+                let Ok(peer) = serde_json::from_value::<StoredExtensionPeer>(value) else {
+                    stale_keys.push(key);
+                    continue;
+                };
+                let expired_without_replacement = expired_ext_ids.contains(&peer.id)
+                    && !active_tokens.contains_key(&peer.id)
+                    && !sup.as_ref().is_some_and(|s| s.is_supervised(&peer.id));
+                if expired_without_replacement {
+                    stale_keys.push(key);
+                } else {
+                    kept.insert(peer.id.clone(), peer);
+                }
+            }
+        }
+        let count = kept.len();
+        self.extension_plane
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .peers = kept;
+        for key in stale_keys {
+            let _ = self.state.delete(&key).await;
+        }
+        Ok(count)
+    }
+
+    pub(super) fn remove_extension_peer_from_memory(&self, id: &ExtensionId) -> bool {
+        self.extension_plane
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .peers
+            .remove(id)
+            .is_some()
+    }
+
+    pub(super) async fn clear_extension_peer_state(&self, id: &ExtensionId) {
+        let _ = self.remove_extension_peer_from_memory(id);
+        let key = extension_peer_state_key(id);
+        if let Err(err) = self.state.delete(&key).await {
+            tracing::warn!(
+                extension_id = %id,
+                error = %err,
+                "failed to remove persisted extension peer metadata"
+            );
+        }
+    }
+
+    pub(super) fn spawn_clear_extension_peer_state(&self, id: ExtensionId) {
+        let _ = self.remove_extension_peer_from_memory(&id);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let state = Arc::clone(&self.state);
+            handle.spawn(async move {
+                let _ = state.delete(&extension_peer_state_key(&id)).await;
+            });
+        }
     }
 
     /// Subscribes to monotonic Extension Plane session-revision changes (`connect`, `supersede`,
@@ -820,11 +969,12 @@ impl Gateway {
         source_id: &SourceId,
         epoch: u64,
     ) -> Option<String> {
-        let pending = {
+        let (removed_active, pending) = {
             let mut plane = self
                 .extension_plane
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut removed_active = false;
             if plane
                 .sessions
                 .get(source_id)
@@ -832,12 +982,13 @@ impl Gateway {
             {
                 if let Some(removed) = plane.sessions.remove(source_id) {
                     removed.revoked.cancel();
+                    removed_active = true;
                 }
                 self.metrics
                     .set_active_extension_sessions(plane.sessions.len());
                 plane.bump_session_revision();
             }
-            Arc::clone(&plane.pending)
+            (removed_active, Arc::clone(&plane.pending))
         };
 
         let caps_removed = self.capabilities.unregister_remote_epoch(source_id, epoch);
@@ -846,6 +997,9 @@ impl Gateway {
         let _ = self.unregister_remote_signal_specs(source_id, epoch);
         if caps_removed {
             self.notify_runtime_changed(RuntimeChangeKind::Capabilities);
+        }
+        if removed_active && source_id.extension_id().is_some() {
+            self.notify_runtime_changed(RuntimeChangeKind::Extensions);
         }
         let pin_owner = self.skills.unregister_remote_epoch_sync(source_id, epoch);
         pending.fail_epoch(source_id, epoch);
@@ -897,6 +1051,9 @@ impl Gateway {
             let _ = self.hooks.unregister_remote_epoch(&src, epoch);
             let _ = self.unregister_remote_control_services(&src, epoch);
             let _ = self.unregister_remote_signal_specs(&src, epoch);
+            if src.extension_id().is_some() {
+                self.notify_runtime_changed(RuntimeChangeKind::Extensions);
+            }
             if let Some(owner) = self.skills.unregister_remote_epoch_sync(&src, epoch) {
                 pin_owners.push(owner);
             }
@@ -978,4 +1135,64 @@ fn authorize_registration(
         }
     }
     Ok(())
+}
+
+const MAX_EXTENSION_PEER_METADATA_BYTES: usize = 64;
+
+fn normalize_peer_metadata_field(field: &str, raw: Option<&str>) -> Result<Option<String>> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > MAX_EXTENSION_PEER_METADATA_BYTES {
+        return Err(KernelError::InvalidArgument(format!(
+            "extension registration '{field}' exceeds maximum of {MAX_EXTENSION_PEER_METADATA_BYTES} bytes"
+        )));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(KernelError::InvalidArgument(format!(
+            "extension registration '{field}' must not contain control characters"
+        )));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn build_stored_peer_from_registration(
+    policy_ext_id: Option<&ExtensionId>,
+    reg: &ExtensionRegistration,
+    now_ms: i64,
+) -> Result<Option<StoredExtensionPeer>> {
+    let id = policy_ext_id
+        .cloned()
+        .or_else(|| reg.source.id.extension_id());
+    let Some(id) = id else {
+        return Ok(None);
+    };
+    let name = normalize_peer_metadata_field("name", reg.name.as_deref())?;
+    let version = normalize_peer_metadata_field("version", reg.version.as_deref())?;
+    let platform = normalize_peer_metadata_field("platform", reg.platform.as_deref())?;
+
+    let mut namespaces = BTreeSet::new();
+    let mut interfaces = BTreeSet::new();
+    for svc in &reg.control_services {
+        namespaces.insert(svc.namespace.clone());
+        if let Some(raw_iface) = svc.interface.as_deref() {
+            let trimmed = raw_iface.trim();
+            if !trimmed.is_empty() {
+                interfaces.insert(trimmed.to_owned());
+            }
+        }
+    }
+    Ok(Some(StoredExtensionPeer {
+        id,
+        name,
+        version,
+        platform,
+        last_seen_at: now_ms,
+        control_namespaces: namespaces.into_iter().collect(),
+        interfaces: interfaces.into_iter().collect(),
+    }))
 }

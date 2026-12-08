@@ -24,19 +24,18 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use kernel::Clock;
-use kernel::gateway::{ControlContext, ControlNamespace, Gateway};
+use kernel::gateway::{ControlContext, ExtensionSupervisor, Gateway};
 use kernel::signal::SignalBus;
 use kernel::store::{BlobStore, SecretStore, StateStore};
-use kernel::{KernelError, Result as KernelResult, StoreErrorKind};
+use kernel::{KernelError, Result as KernelResult};
 use proto::signal::{RuntimeChangeKind, Signal};
 use proto::{
-    Actor, BlobId, ConfigApplyAction, ConfigSuggestionSource, ExtensionConfigPatchRequest,
+    BlobId, ConfigApplyAction, ConfigSuggestionSource, ExtensionConfigPatchRequest,
     ExtensionConfigPatchResult, ExtensionConfigSchema, ExtensionConfigSnapshot,
-    ExtensionConfigTestRequest, ExtensionConfigTestResult, ExtensionConfigView, ExtensionDetail,
-    ExtensionId, ExtensionInstallRequest, ExtensionInstallResult, ExtensionInstallSource,
-    ExtensionRemoveResult, ExtensionRuntimeState, ExtensionSummary, Value,
+    ExtensionConfigTestResult, ExtensionConfigView, ExtensionDetail, ExtensionId,
+    ExtensionInstallRequest, ExtensionInstallResult, ExtensionInstallSource, ExtensionRemoveResult,
+    ExtensionRuntimeState, ExtensionSummary, Value,
 };
-use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tracing::{info, warn};
@@ -885,7 +884,7 @@ impl ExtensionHost {
         ctx: ControlContext,
     ) -> KernelResult<ExtensionConfigTestResult> {
         let ext_id = parse_extension_id(id).map_err(|err| map_server_error("config.test", err))?;
-        let (test_action, summary) = {
+        let (test_action, config_revision, state, connected) = {
             let gw = self.gateway.upgrade();
             let map = self
                 .handles
@@ -898,9 +897,16 @@ impl ExtensionHost {
                 .snapshot
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let summary = snap.to_summary(gw.as_deref());
+            let state = match summary.management {
+                proto::ExtensionManagement::Supervised { state, .. } => state,
+                proto::ExtensionManagement::External { .. } => ExtensionRuntimeState::Running,
+            };
             (
                 snap.installed.manifest.config.test_action.clone(),
-                snap.to_summary(gw.as_deref()),
+                snap.config_revision,
+                state,
+                summary.connected,
             )
         };
         let Some(action_op) = test_action else {
@@ -908,10 +914,10 @@ impl ExtensionHost {
                 "extension '{ext_id}' does not declare config.test_action"
             )));
         };
-        if !summary.connected {
+        if !connected {
             return Err(KernelError::InvalidArgument(format!(
                 "extension '{ext_id}' is not connected (state: {})",
-                summary.state.as_str()
+                state.as_str()
             )));
         }
         let Some((namespace, action)) = action_op.split_once('.') else {
@@ -928,7 +934,7 @@ impl ExtensionHost {
             .invoke_control_service(
                 namespace,
                 action,
-                json!({ "config_revision": summary.config_revision }),
+                json!({ "config_revision": config_revision }),
                 ctx,
             )
             .await;
@@ -1174,182 +1180,87 @@ fn parse_extension_id(raw: &str) -> Result<ExtensionId> {
         .map_err(|err| ServerError::InvalidArgument(format!("invalid extension id '{raw}': {err}")))
 }
 
-#[derive(Deserialize)]
-struct IdPayload {
-    id: String,
-}
-
-impl ExtensionHost {
-    /// Returns the declarative [`proto::ControlServiceSpec`] describing all 11 `ext.*` actions
-    /// for public `control.list` introspection.
-    #[must_use]
-    pub fn control_service_spec() -> proto::ControlServiceSpec {
-        use proto::ControlActionSpec;
-        proto::ControlServiceSpec::new(proto::EXT_CONTROL_NAMESPACE)
-            .with_description(
-                "Host extension lifecycle, declarative configuration, install, reload, and supervision control",
-            )
-            .with_actions(vec![
-                ControlActionSpec::new("list", "List all installed server-supervised extensions"),
-                ControlActionSpec::new(
-                    "get",
-                    "Inspect manifest, permissions, and runtime status of one extension",
-                ),
-                ControlActionSpec::new(
-                    "install",
-                    "Install or upgrade an extension bundle from blob or HTTPS URL",
-                ),
-                ControlActionSpec::new(
-                    "remove",
-                    "Stop, uninstall, and wipe state/slots/secrets/config of an extension",
-                ),
-                ControlActionSpec::new("enable", "Enable and start an installed extension daemon"),
-                ControlActionSpec::new(
-                    "disable",
-                    "Gracefully stop and disable an installed extension daemon",
-                ),
-                ControlActionSpec::new(
-                    "reload",
-                    "Restart an installed extension daemon with a fresh bearer token",
-                ),
-                ControlActionSpec::new(
-                    "config.get",
-                    "Inspect an extension's config schema, stored values, redacted secret status, and suggestions",
-                ),
-                ControlActionSpec::new(
-                    "config.patch",
-                    "Atomically set or unset an extension's managed configuration and secrets",
-                ),
-                ControlActionSpec::new(
-                    "config.self",
-                    "Read the calling extension's own resolved configuration and decrypted secrets",
-                ),
-                ControlActionSpec::new(
-                    "config.test",
-                    "Invoke an extension's declared config.test_action connectivity probe",
-                ),
-            ])
-    }
-}
-
 #[async_trait]
-impl ControlNamespace for ExtensionHost {
-    async fn handle(
-        &self,
-        action: &str,
-        payload: Value,
-        ctx: ControlContext,
-    ) -> KernelResult<Value> {
-        match action {
-            "list" => Ok(json!({ "extensions": self.list_extensions() })),
-            "get" => {
-                let req: IdPayload = decode_payload(action, payload)?;
-                let ext = self
-                    .get_extension(&req.id)
-                    .map_err(|err| map_server_error(action, err))?;
-                Ok(json!({ "extension": ext }))
-            }
-            "install" => {
-                let req: ExtensionInstallRequest = decode_payload(action, payload)?;
-                let res = self
-                    .install(req)
-                    .await
-                    .map_err(|err| map_server_error(action, err))?;
-                to_json_value(res)
-            }
-            "remove" => {
-                let req: IdPayload = decode_payload(action, payload)?;
-                let res = self
-                    .remove_extension(&req.id)
-                    .await
-                    .map_err(|err| map_server_error(action, err))?;
-                to_json_value(res)
-            }
-            "enable" => {
-                let req: IdPayload = decode_payload(action, payload)?;
-                let ext = self
-                    .set_enabled(&req.id, true)
-                    .await
-                    .map_err(|err| map_server_error(action, err))?;
-                Ok(json!({ "extension": ext }))
-            }
-            "disable" => {
-                let req: IdPayload = decode_payload(action, payload)?;
-                let ext = self
-                    .set_enabled(&req.id, false)
-                    .await
-                    .map_err(|err| map_server_error(action, err))?;
-                Ok(json!({ "extension": ext }))
-            }
-            "reload" => {
-                let req: IdPayload = decode_payload(action, payload)?;
-                let ext = self
-                    .reload_extension(&req.id)
-                    .await
-                    .map_err(|err| map_server_error(action, err))?;
-                Ok(json!({ "extension": ext }))
-            }
-            "config.get" => {
-                let req: IdPayload = decode_payload(action, payload)?;
-                let view = self
-                    .get_extension_config(&req.id)
-                    .await
-                    .map_err(|err| map_server_error(action, err))?;
-                to_json_value(view)
-            }
-            "config.patch" => {
-                let req: ExtensionConfigPatchRequest = decode_payload(action, payload)?;
-                let res = self
-                    .patch_extension_config(req)
-                    .await
-                    .map_err(|err| map_server_error(action, err))?;
-                to_json_value(res)
-            }
-            "config.self" => {
-                let is_empty =
-                    payload.is_null() || payload.as_object().is_some_and(serde_json::Map::is_empty);
-                if !is_empty {
-                    return Err(KernelError::InvalidArgument(
-                        "ext.config.self accepts an empty object '{}' only".to_owned(),
-                    ));
-                }
-                let Actor::Extension { id } = ctx.actor else {
-                    return Err(KernelError::Unauthorized(
-                        "ext.config.self is strictly restricted to extension tokens; operators must use ext.config.get"
-                            .to_owned(),
-                    ));
-                };
-                let snap = self
-                    .self_extension_config(&id)
-                    .await
-                    .map_err(|err| map_server_error(action, err))?;
-                to_json_value(snap)
-            }
-            "config.test" => {
-                let req: ExtensionConfigTestRequest = decode_payload(action, payload)?;
-                let res = self.test_extension_config(req.id.as_str(), ctx).await?;
-                to_json_value(res)
-            }
-            other => Err(KernelError::InvalidArgument(format!(
-                "unknown ext control action '{other}'"
-            ))),
-        }
+impl ExtensionSupervisor for ExtensionHost {
+    fn list_supervised(&self) -> Vec<ExtensionSummary> {
+        self.list_extensions()
     }
-}
 
-fn decode_payload<T: serde::de::DeserializeOwned>(action: &str, payload: Value) -> KernelResult<T> {
-    serde_json::from_value(payload).map_err(|err| {
-        KernelError::InvalidArgument(format!("invalid 'ext.{action}' payload: {err}"))
-    })
-}
+    fn get_supervised(&self, id: &ExtensionId) -> Option<ExtensionDetail> {
+        let gw = self.gateway.upgrade();
+        let map = self
+            .handles
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.get(id).map(|handle| {
+            handle
+                .snapshot
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .to_detail(gw.as_deref())
+        })
+    }
 
-fn to_json_value<T: serde::Serialize>(val: T) -> KernelResult<Value> {
-    serde_json::to_value(val).map_err(|err| {
-        KernelError::store(
-            StoreErrorKind::Serialization,
-            format!("serialize ext response failed: {err}"),
-        )
-    })
+    fn is_supervised(&self, id: &ExtensionId) -> bool {
+        self.handles
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(id)
+    }
+
+    async fn install(&self, req: ExtensionInstallRequest) -> KernelResult<ExtensionInstallResult> {
+        Self::install(self, req)
+            .await
+            .map_err(|err| map_server_error("install", err))
+    }
+
+    async fn remove(&self, id: &ExtensionId) -> KernelResult<ExtensionRemoveResult> {
+        self.remove_extension(id.as_str())
+            .await
+            .map_err(|err| map_server_error("remove", err))
+    }
+
+    async fn set_enabled(&self, id: &ExtensionId, enabled: bool) -> KernelResult<ExtensionSummary> {
+        let action = if enabled { "enable" } else { "disable" };
+        Self::set_enabled(self, id.as_str(), enabled)
+            .await
+            .map_err(|err| map_server_error(action, err))
+    }
+
+    async fn reload(&self, id: &ExtensionId) -> KernelResult<ExtensionSummary> {
+        self.reload_extension(id.as_str())
+            .await
+            .map_err(|err| map_server_error("reload", err))
+    }
+
+    async fn config_get(&self, id: &ExtensionId) -> KernelResult<ExtensionConfigView> {
+        self.get_extension_config(id.as_str())
+            .await
+            .map_err(|err| map_server_error("config.get", err))
+    }
+
+    async fn config_patch(
+        &self,
+        req: ExtensionConfigPatchRequest,
+    ) -> KernelResult<ExtensionConfigPatchResult> {
+        self.patch_extension_config(req)
+            .await
+            .map_err(|err| map_server_error("config.patch", err))
+    }
+
+    async fn config_self(&self, id: &ExtensionId) -> KernelResult<ExtensionConfigSnapshot> {
+        self.self_extension_config(id)
+            .await
+            .map_err(|err| map_server_error("config.self", err))
+    }
+
+    async fn config_test(
+        &self,
+        id: &ExtensionId,
+        ctx: ControlContext,
+    ) -> KernelResult<ExtensionConfigTestResult> {
+        self.test_extension_config(id.as_str(), ctx).await
+    }
 }
 
 fn map_server_error(action: &str, err: ServerError) -> KernelError {

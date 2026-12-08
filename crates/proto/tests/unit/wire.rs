@@ -45,9 +45,8 @@ fn data_plane_frames_apply_high_default_priority_and_golden_tags() -> TestResult
     Ok(())
 }
 
-#[test]
-fn extension_register_frame_round_trip() -> TestResult {
-    let raw_register = json!({
+fn sample_register_json() -> serde_json::Value {
+    json!({
         "type": "register",
         "protocol_version": EXTENSION_PROTOCOL_VERSION,
         "source": { "id": "node:macbook", "kind": "node" },
@@ -74,33 +73,45 @@ fn extension_register_frame_round_trip() -> TestResult {
         }],
         "control_services": [{
             "namespace": "desktop",
+            "interface": "workspace",
             "description": "Local display control",
             "actions": [{
                 "name": "ping",
                 "description": "Check desktop bridge health",
                 "input_schema": { "type": "object" }
             }]
-        }]
-    });
+        }],
+        "name": "MacBook Node",
+        "version": "1.2.3",
+        "platform": "macos-aarch64"
+    })
+}
 
-    let decoded: ExtensionClientFrame = serde_json::from_value(raw_register)?;
-    let ExtensionClientFrame::Register(ExtensionRegistration {
+#[test]
+fn extension_register_frame_round_trip() -> TestResult {
+    let decoded: ExtensionClientFrame = serde_json::from_value(sample_register_json())?;
+    let ExtensionClientFrame::Register(reg) = decoded else {
+        return Err("expected Register variant".into());
+    };
+    let ExtensionRegistration {
         protocol_version,
         source,
+        name,
+        version,
+        platform,
         capability_groups,
         skills,
         hooks,
         signal_filter,
         signal_specs,
         control_services,
-    }) = decoded
-    else {
-        return Err("expected Register variant".into());
-    };
-    assert_eq!(skills, Vec::new());
-
+    } = *reg;
     assert_eq!(protocol_version, EXTENSION_PROTOCOL_VERSION);
     assert_eq!(source.id.as_str(), "node:macbook");
+    assert_eq!(name.as_deref(), Some("MacBook Node"));
+    assert_eq!(version.as_deref(), Some("1.2.3"));
+    assert_eq!(platform.as_deref(), Some("macos-aarch64"));
+    assert_eq!(skills, Vec::new());
     assert_eq!(capability_groups.len(), 1);
     assert_eq!(capability_groups[0].exposure, AgentExposure::Bot);
     assert_eq!(
@@ -138,6 +149,7 @@ fn extension_register_frame_round_trip() -> TestResult {
         control_services,
         vec![
             ControlServiceSpec::new("desktop")
+                .with_interface("workspace")
                 .with_description("Local display control")
                 .with_actions(vec![
                     ControlActionSpec::new("ping", "Check desktop bridge health")

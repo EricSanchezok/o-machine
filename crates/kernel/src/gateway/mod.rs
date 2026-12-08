@@ -15,14 +15,14 @@ mod signal;
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use proto::control::{
     ControlActionSpec, ControlServiceSpec, ControlServiceSummary, MAX_CONTROL_ACTIONS_PER_SERVICE,
     MAX_CONTROL_DESCRIPTION_BYTES, MAX_CONTROL_SCHEMA_BYTES, MAX_CONTROL_SERVICES_PER_EXTENSION,
 };
 use proto::event::BlobData;
-use proto::permissions::is_valid_control_action;
+use proto::permissions::{is_valid_control_action, is_valid_control_interface};
 use proto::signal::{RuntimeChangeKind, Signal};
 use proto::wire::{ControlRequest, ControlResponse};
 use proto::{AgentExposure, BlobId, Bytes, ExtensionId, SourceId, SyscallScope};
@@ -58,7 +58,7 @@ pub use control::{
     ControlContext, ControlNamespace, MAX_CONTROL_NAMESPACE_LEN, is_valid_control_namespace,
 };
 pub use data::DataSession;
-pub use extension::{ExtensionFrameAction, ExtensionSession};
+pub use extension::{ExtensionFrameAction, ExtensionSession, ExtensionSupervisor};
 pub use identity::IdentitySink;
 pub use pairing::{DEFAULT_PAIRING_TTL, MAX_PAIRING_TTL, MIN_PAIRING_TTL, PairingPolicy};
 pub use signal::SignalSession;
@@ -94,6 +94,7 @@ pub(crate) struct GatewayInit {
 struct ControlServiceEntry {
     handler: Arc<dyn ControlNamespace>,
     owner_node: Option<(SourceId, u64)>,
+    interface: Option<String>,
     description: Option<String>,
     actions: Vec<ControlActionSpec>,
 }
@@ -126,6 +127,7 @@ pub struct Gateway {
     config_op_lock: tokio::sync::Mutex<()>,
     data_plane: RwLock<DataPlaneState>,
     extension_plane: RwLock<ExtensionPlaneState>,
+    extension_supervisor: RwLock<Option<Weak<dyn ExtensionSupervisor>>>,
     inference_limiter: ExtensionInferenceLimiter,
     signal_causal: SignalCausalTracker,
     signal_emit_limiter: SignalEmitLimiter,
@@ -186,6 +188,7 @@ impl Gateway {
             config_op_lock: tokio::sync::Mutex::new(()),
             data_plane: RwLock::new(DataPlaneState::default()),
             extension_plane: RwLock::new(ExtensionPlaneState::default()),
+            extension_supervisor: RwLock::new(None),
             inference_limiter: ExtensionInferenceLimiter::default(),
             signal_causal: SignalCausalTracker::default(),
             signal_emit_limiter: SignalEmitLimiter::default(),
@@ -201,10 +204,11 @@ impl Gateway {
     /// Reloads persisted bearer tokens, active pairing tickets, runtime config & static slot
     /// overrides, and crash-interrupted `Channel` inputs.
     pub(crate) async fn reload_and_recover(&self) -> Result<usize> {
-        let token_count = self
+        let (token_count, expired_ext_ids) = self
             .tokens
             .reload_from_state(self.state.as_ref(), self.clock.now_ms())
             .await?;
+        let _ = self.reload_extension_peers(&expired_ext_ids).await?;
         let _ = self
             .pairings
             .reload_from_state(self.state.as_ref(), self.clock.now_ms())
@@ -524,6 +528,32 @@ impl Gateway {
         self.blobs.get_range(id, offset, limit).await
     }
 
+    /// Attaches an optional host-level [`ExtensionSupervisor`] (such as `apps/server::ExtensionHost`)
+    /// via `Weak` to serve local install/lifecycle/config actions under the kernel-owned `ext.*`
+    /// namespace without forming `Arc` cycles.
+    pub fn attach_extension_supervisor(&self, supervisor: Weak<dyn ExtensionSupervisor>) {
+        *self
+            .extension_supervisor
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(supervisor);
+    }
+
+    /// Detaches any currently attached [`ExtensionSupervisor`], e.g. during graceful host shutdown.
+    pub fn detach_extension_supervisor(&self) {
+        *self
+            .extension_supervisor
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    pub(super) fn extension_supervisor(&self) -> Option<Arc<dyn ExtensionSupervisor>> {
+        self.extension_supervisor
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(Weak::upgrade)
+    }
+
     /// Registers a non-reserved extension Control Plane service under `<namespace>.*`
     /// (accepting either a namespace `&str`/`String` or a rich [`ControlServiceSpec`]).
     pub fn register_control_service(
@@ -534,8 +564,10 @@ impl Gateway {
         self.insert_control_service(spec.into(), handler, None, false)
     }
 
-    /// Registers a trusted host-owned Control Plane service (such as `"ext"` or `"oracle"`),
-    /// permitting reserved host namespaces while keeping them unreachable to extension registration.
+    /// Registers a trusted host-owned Control Plane service (such as `"oracle"`), permitting
+    /// reserved host namespaces while keeping them unreachable to extension registration.
+    ///
+    /// Note: `"ext"` is natively owned by `Gateway` and wired via [`Self::attach_extension_supervisor`].
     pub fn register_host_control_service(
         &self,
         spec: impl Into<ControlServiceSpec>,
@@ -552,6 +584,12 @@ impl Gateway {
         allow_reserved: bool,
     ) -> Result<()> {
         let namespace = spec.namespace;
+        if namespace == proto::EXT_CONTROL_NAMESPACE {
+            return Err(KernelError::InvalidArgument(
+                "control namespace 'ext' is natively owned by Gateway; attach a host ExtensionSupervisor instead"
+                    .to_owned(),
+            ));
+        }
         let valid = if allow_reserved {
             !namespace.is_empty()
                 && namespace.len() <= MAX_CONTROL_NAMESPACE_LEN
@@ -566,7 +604,12 @@ impl Gateway {
                 "invalid or reserved control namespace '{namespace}'"
             )));
         }
-        validate_control_service_metadata(&namespace, spec.description.as_deref(), &spec.actions)?;
+        validate_control_service_metadata(
+            &namespace,
+            spec.interface.as_deref(),
+            spec.description.as_deref(),
+            &spec.actions,
+        )?;
         {
             let mut map = self
                 .control_services
@@ -582,6 +625,7 @@ impl Gateway {
                 ControlServiceEntry {
                     handler,
                     owner_node,
+                    interface: normalize_opt_desc(spec.interface),
                     description: normalize_opt_desc(spec.description),
                     actions: spec.actions,
                 },
@@ -616,11 +660,13 @@ impl Gateway {
             .iter()
             .map(|(namespace, entry)| ControlServiceSummary {
                 namespace: namespace.clone(),
+                interface: entry.interface.clone(),
                 owner: entry.owner_node.as_ref().map(|(src, _)| src.clone()),
                 description: entry.description.clone(),
                 actions: entry.actions.clone(),
             })
             .collect();
+        out.push(control::ext::ext_control_service_summary());
         out.sort_by(|a, b| a.namespace.cmp(&b.namespace));
         out
     }
@@ -722,7 +768,12 @@ impl Gateway {
                     "duplicate control namespace '{ns}' in registration"
                 )));
             }
-            validate_control_service_metadata(ns, svc.description.as_deref(), &svc.actions)?;
+            validate_control_service_metadata(
+                ns,
+                svc.interface.as_deref(),
+                svc.description.as_deref(),
+                &svc.actions,
+            )?;
             if let Some(existing) = map.get(ns) {
                 let owned_by_same =
                     matches!(&existing.owner_node, Some((owner, _)) if owner == source_id);
@@ -754,7 +805,12 @@ impl Gateway {
                         "invalid or reserved control namespace '{ns}'"
                     )));
                 }
-                validate_control_service_metadata(ns, spec.description.as_deref(), &spec.actions)?;
+                validate_control_service_metadata(
+                    ns,
+                    spec.interface.as_deref(),
+                    spec.description.as_deref(),
+                    &spec.actions,
+                )?;
                 if let Some(existing) = map.get(ns) {
                     let owned_by_same =
                         matches!(&existing.owner_node, Some((owner, _)) if owner == source_id);
@@ -778,6 +834,7 @@ impl Gateway {
                     ControlServiceEntry {
                         handler,
                         owner_node: Some((source_id.clone(), epoch)),
+                        interface: normalize_opt_desc(spec.interface),
                         description: normalize_opt_desc(spec.description),
                         actions: spec.actions,
                     },
@@ -886,9 +943,18 @@ fn normalize_opt_desc(raw: Option<String>) -> Option<String> {
 
 fn validate_control_service_metadata(
     namespace: &str,
+    interface: Option<&str>,
     description: Option<&str>,
     actions: &[ControlActionSpec],
 ) -> Result<()> {
+    if let Some(raw_iface) = interface {
+        let trimmed = raw_iface.trim();
+        if !is_valid_control_interface(trimmed) {
+            return Err(KernelError::InvalidArgument(format!(
+                "invalid control service interface '{raw_iface}' in service '{namespace}' (must be 1..=30 lowercase ASCII [a-z0-9-] without '--')"
+            )));
+        }
+    }
     if let Some(desc) = description
         && desc.trim().len() > MAX_CONTROL_DESCRIPTION_BYTES
     {

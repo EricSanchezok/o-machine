@@ -31,7 +31,7 @@ use om_ext_browser::vault::{BrowserCredentialVault, BrowserMasterKey};
 use proto::capability::CapabilityCall;
 use proto::event::{AssistantTurn, Event, EventKind, Part, Source};
 use proto::signal::{SignalFilter, SignalTopic};
-use proto::wire::{EXTENSION_PROTOCOL_VERSION, ExtensionRegistration};
+use proto::wire::ExtensionRegistration;
 use proto::{BotId, SourceId, Value};
 use sdk::{CancelToken, ClientConfig, ExtensionClient, OMachineClient};
 use serde_json::json;
@@ -296,16 +296,11 @@ pub(crate) async fn mount_browser_node(
     token: &str,
     manager: Arc<BrowserManager>,
 ) -> std::result::Result<(CancelToken, tokio::task::JoinHandle<()>), Box<dyn Error>> {
-    let registration = ExtensionRegistration {
-        protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
-        source: Source::new(source_id.clone(), "extension"),
-        capability_groups: manager.capability_groups(),
-        skills: Vec::new(),
-        hooks: manager.hook_specs(),
-        signal_filter: Some(SignalFilter::topics(vec![SignalTopic::Bots])),
-        signal_specs: Vec::new(),
-        control_services: manager.control_services(),
-    };
+    let registration = ExtensionRegistration::new(Source::new(source_id.clone(), "extension"))
+        .with_capability_groups(manager.capability_groups())
+        .with_hooks(manager.hook_specs())
+        .with_signal_filter(SignalFilter::topics(vec![SignalTopic::Bots]))
+        .with_control_services(manager.control_services());
     let ext_client = ExtensionClient::connect(gw.build_omachine_with_token(token)?, registration);
     let shutdown = CancelToken::new();
     let shutdown_bg = shutdown.clone();

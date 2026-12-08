@@ -95,6 +95,15 @@ pub struct ExtensionRegistration {
     pub protocol_version: String,
     /// Authoritative [`Source`] identity (must match the bearer token's bound `source_id`).
     pub source: Source,
+    /// Optional human-readable display name reported by the connecting extension/node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional `SemVer` or build version string reported by the connecting extension/node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Optional host platform target (`<os>-<arch>`, e.g. `"macos-aarch64"`, `"linux-x86_64"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
     /// Upcall #1: initial capability groups exposed by this extension.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capability_groups: Vec<CapabilityGroup>,
@@ -123,6 +132,9 @@ impl ExtensionRegistration {
         Self {
             protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
             source,
+            name: None,
+            version: None,
+            platform: None,
             capability_groups: Vec::new(),
             skills: Vec::new(),
             hooks: Vec::new(),
@@ -130,6 +142,27 @@ impl ExtensionRegistration {
             signal_specs: Vec::new(),
             control_services: Vec::new(),
         }
+    }
+
+    /// Declares an optional human-readable display name for this extension/node.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    /// Declares an optional version string for this extension/node.
+    #[must_use]
+    pub fn with_version(mut self, version: impl Into<String>) -> Self {
+        self.version = Some(version.into());
+        self
+    }
+
+    /// Declares an optional `<os>-<arch>` host platform target for this extension/node.
+    #[must_use]
+    pub fn with_platform(mut self, platform: impl Into<String>) -> Self {
+        self.platform = Some(platform.into());
+        self
     }
 
     /// Declares initial [`CapabilityGroup`]s exposed by this extension.
@@ -188,7 +221,7 @@ fn default_extension_protocol_version() -> String {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ExtensionClientFrame {
     /// Initial registration handshake declaring protocol version, identity, and Upcall slots.
-    Register(ExtensionRegistration),
+    Register(Box<ExtensionRegistration>),
 
     /// Upcall #1: atomically replaces this session's registered capability groups without reconnecting.
     CapabilitiesSync { groups: Vec<CapabilityGroup> },

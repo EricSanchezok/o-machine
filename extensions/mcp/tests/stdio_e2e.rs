@@ -29,7 +29,7 @@ use om_ext_mcp::{
 };
 use proto::capability::{AgentExposure, CapabilityCall};
 use proto::event::{AssistantTurn, EventKind, Part, Source};
-use proto::wire::{EXTENSION_PROTOCOL_VERSION, ExtensionRegistration};
+use proto::wire::ExtensionRegistration;
 use proto::{ExtensionId, ExtensionPermissions, SourceId, SyscallScope, UpcallKind};
 use rmcp::ServerHandler;
 use rmcp::model::{
@@ -182,16 +182,9 @@ fn connect_mcp_extension(
 ) -> Result<ConnectedExtension, Box<dyn Error>> {
     let source = SourceId::new("ext:mcp")?;
     let om = OMachineClient::new(ClientConfig::new(endpoint, ext_token))?;
-    let reg = ExtensionRegistration {
-        protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
-        source: Source::new(source.clone(), "extension"),
-        capability_groups: Vec::new(),
-        skills: Vec::new(),
-        hooks: Vec::new(),
-        signal_filter: None,
-        signal_specs: Vec::new(),
-        control_services: vec![proto::ControlServiceSpec::new(MCP_CONTROL_NAMESPACE)],
-    };
+    let reg = ExtensionRegistration::new(Source::new(source.clone(), "extension"))
+        .with_control_services([proto::ControlServiceSpec::new(MCP_CONTROL_NAMESPACE)
+            .with_interface(MCP_CONTROL_NAMESPACE)]);
     let client = ExtensionClient::connect(om.clone(), reg);
     let host_port = Arc::new(GatewayMcpHostPort::new(source, om, client.sender()));
     let mgr = Arc::new(McpManager::new(

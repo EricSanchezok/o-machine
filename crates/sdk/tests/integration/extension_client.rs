@@ -1211,26 +1211,72 @@ struct MockConfigHost {
 }
 
 #[async_trait]
-impl kernel::gateway::ControlNamespace for MockConfigHost {
-    async fn handle(
+impl kernel::gateway::ExtensionSupervisor for MockConfigHost {
+    fn list_supervised(&self) -> Vec<proto::ExtensionSummary> {
+        Vec::new()
+    }
+
+    fn get_supervised(&self, _: &ExtensionId) -> Option<proto::ExtensionDetail> {
+        None
+    }
+
+    fn is_supervised(&self, _: &ExtensionId) -> bool {
+        true
+    }
+
+    async fn install(
         &self,
-        action: &str,
-        _payload: Value,
-        ctx: kernel::gateway::ControlContext,
-    ) -> kernel::Result<Value> {
-        if action != "config.self" {
-            return Err(kernel::KernelError::InvalidArgument(action.to_owned()));
-        }
-        let proto::Actor::Extension { id } = ctx.actor else {
-            return Err(kernel::KernelError::Unauthorized("ext only".to_owned()));
-        };
+        _: proto::ExtensionInstallRequest,
+    ) -> kernel::Result<proto::ExtensionInstallResult> {
+        Err(kernel::KernelError::InvalidArgument("mock".to_owned()))
+    }
+
+    async fn remove(&self, _: &ExtensionId) -> kernel::Result<proto::ExtensionRemoveResult> {
+        Err(kernel::KernelError::InvalidArgument("mock".to_owned()))
+    }
+
+    async fn set_enabled(
+        &self,
+        _: &ExtensionId,
+        _: bool,
+    ) -> kernel::Result<proto::ExtensionSummary> {
+        Err(kernel::KernelError::InvalidArgument("mock".to_owned()))
+    }
+
+    async fn reload(&self, _: &ExtensionId) -> kernel::Result<proto::ExtensionSummary> {
+        Err(kernel::KernelError::InvalidArgument("mock".to_owned()))
+    }
+
+    async fn config_get(&self, _: &ExtensionId) -> kernel::Result<proto::ExtensionConfigView> {
+        Err(kernel::KernelError::InvalidArgument("mock".to_owned()))
+    }
+
+    async fn config_patch(
+        &self,
+        _: proto::ExtensionConfigPatchRequest,
+    ) -> kernel::Result<proto::ExtensionConfigPatchResult> {
+        Err(kernel::KernelError::InvalidArgument("mock".to_owned()))
+    }
+
+    async fn config_self(
+        &self,
+        id: &ExtensionId,
+    ) -> kernel::Result<proto::ExtensionConfigSnapshot> {
         let mut snap = self
             .snap
             .lock()
             .map_err(|_| kernel::KernelError::InvalidArgument("lock".to_owned()))?
             .clone();
         snap.extension_id = id.to_string();
-        serde_json::to_value(snap).map_err(|e| kernel::KernelError::InvalidArgument(e.to_string()))
+        Ok(snap)
+    }
+
+    async fn config_test(
+        &self,
+        _: &ExtensionId,
+        _: kernel::gateway::ControlContext,
+    ) -> kernel::Result<proto::ExtensionConfigTestResult> {
+        Err(kernel::KernelError::InvalidArgument("mock".to_owned()))
     }
 }
 
@@ -1278,12 +1324,12 @@ async fn sdk_live_config_sync_coalesces_revisions_and_isolates_panics() -> TestR
         values: BTreeMap::from([("model".to_owned(), json!("flux-1"))]),
         secrets: BTreeMap::from([("api_key".to_owned(), "sk-v1".to_owned())]),
     }));
-    rig.kernel.gateway().register_host_control_service(
-        proto::EXT_CONTROL_NAMESPACE,
-        Arc::new(MockConfigHost {
-            snap: Arc::clone(&host_snap),
-        }),
-    )?;
+    let mock_host: Arc<dyn kernel::gateway::ExtensionSupervisor> = Arc::new(MockConfigHost {
+        snap: Arc::clone(&host_snap),
+    });
+    rig.kernel
+        .gateway()
+        .attach_extension_supervisor(Arc::downgrade(&mock_host));
 
     let ext_id = ExtensionId::new("img")?;
     let mut perms = ExtensionPermissions::minimal(ext_id.clone());

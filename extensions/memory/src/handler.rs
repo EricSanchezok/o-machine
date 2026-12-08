@@ -25,7 +25,7 @@ use proto::hook::{
 use proto::runtime::MAX_SLOT_BYTES_PER_EXTENSION;
 use proto::signal::{Signal, SignalChannel, SignalFilter, SignalSpec, SignalTopic};
 use proto::store::BotStatus;
-use proto::wire::{EXTENSION_PROTOCOL_VERSION, ExtensionRegistration};
+use proto::wire::ExtensionRegistration;
 use proto::{
     Actor, CapabilityOutput, ControlActionSpec, ControlServiceSpec, ExtensionConfigSnapshot,
     SourceId, Value,
@@ -255,20 +255,19 @@ impl MemoryManager {
     /// Builds the complete [`ExtensionRegistration`] handshake for `WS /v1/extension`.
     #[must_use]
     pub fn registration(source: Source) -> ExtensionRegistration {
-        ExtensionRegistration {
-            protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
-            source,
-            capability_groups: Self::capability_groups(),
-            skills: Vec::new(),
-            hooks: Self::hooks(),
-            signal_filter: Some(SignalFilter::topics([
+        ExtensionRegistration::new(source)
+            .with_name("Cognitive Memory")
+            .with_version(env!("CARGO_PKG_VERSION"))
+            .with_platform(proto::current_platform_target())
+            .with_capability_groups(Self::capability_groups())
+            .with_hooks(Self::hooks())
+            .with_signal_filter(SignalFilter::topics([
                 SignalTopic::Events,
                 SignalTopic::Turns,
                 SignalTopic::Bots,
-            ])),
-            signal_specs: Self::signal_specs(),
-            control_services: Self::control_services(),
-        }
+            ]))
+            .with_signal_specs(Self::signal_specs())
+            .with_control_services(Self::control_services())
     }
 
     /// Declares the single symmetric `memory` capability group (`AgentExposure::Both`, with
@@ -404,6 +403,7 @@ impl MemoryManager {
     pub fn control_services() -> Vec<ControlServiceSpec> {
         vec![
             ControlServiceSpec::new(MEMORY_CONTROL_NAMESPACE)
+                .with_interface(MEMORY_CONTROL_NAMESPACE)
                 .with_description(
                     "Cognitive long-term memory inspection, graph/entity/episode visualization, search/explain diagnostics, explicit writes, and semantic-free Bot bank ACL management",
                 )

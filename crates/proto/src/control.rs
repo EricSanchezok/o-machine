@@ -64,8 +64,12 @@ impl ControlActionSpec {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ControlServiceSpec {
-    /// Non-reserved Control Plane namespace prefix (e.g. `"mcp"`, `"workspace"`).
+    /// Non-reserved Control Plane namespace prefix (e.g. `"mcp"`, `"workspace"`, `"my-mac"`).
     pub namespace: String,
+    /// Optional protocol interface family orthogonal to instance routing `namespace`
+    /// (e.g. `"workspace"`, `"browser"`, `"mcp"`, `"memory"`, `"scheduler"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface: Option<String>,
     /// Optional concise service summary shown in `status` and `control.list`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
@@ -80,9 +84,17 @@ impl ControlServiceSpec {
     pub fn new(namespace: impl Into<String>) -> Self {
         Self {
             namespace: namespace.into(),
+            interface: None,
             description: None,
             actions: Vec::new(),
         }
+    }
+
+    /// Declares the orthogonal protocol interface family served under `namespace`.
+    #[must_use]
+    pub fn with_interface(mut self, interface: impl Into<String>) -> Self {
+        self.interface = Some(interface.into());
+        self
     }
 
     /// Attaches a concise human-readable service description.
@@ -117,6 +129,9 @@ impl From<String> for ControlServiceSpec {
 pub struct ControlServiceSummary {
     /// Registered Control Plane namespace prefix (e.g. `"ext"`, `"oracle"`, `"mcp"`, `"workspace"`).
     pub namespace: String,
+    /// Optional protocol interface family orthogonal to instance routing `namespace`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface: Option<String>,
     /// Owning extension or remote node [`SourceId`] (`None` for built-in host namespaces).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<SourceId>,

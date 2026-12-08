@@ -21,9 +21,29 @@ use crate::error::{GatewayError, Result};
 pub struct ExtensionsApi<'a>(pub(super) &'a OMachineClient);
 
 impl ExtensionsApi<'_> {
-    /// Lists all installed host-supervised extensions (`"ext.list"`).
+    /// Lists all supervised and external/remote extensions (`"ext.list"`).
     pub async fn list(&self) -> Result<Vec<ExtensionSummary>> {
-        let payload = self.0.control_ok("ext.list", json!({})).await?;
+        self.list_filtered(None, None).await
+    }
+
+    /// Lists extensions optionally filtered by declared Control Plane `interface` family and/or
+    /// live `connected` status (`"ext.list"`).
+    pub async fn list_filtered(
+        &self,
+        interface: Option<&str>,
+        connected: Option<bool>,
+    ) -> Result<Vec<ExtensionSummary>> {
+        let mut body = serde_json::Map::new();
+        if let Some(iface) = interface {
+            body.insert("interface".to_owned(), json!(iface));
+        }
+        if let Some(conn) = connected {
+            body.insert("connected".to_owned(), json!(conn));
+        }
+        let payload = self
+            .0
+            .control_ok("ext.list", proto::Value::Object(body))
+            .await?;
         decode_field("ext.list", payload, "extensions")
     }
 

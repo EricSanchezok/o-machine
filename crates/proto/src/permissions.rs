@@ -139,24 +139,18 @@ pub fn is_valid_extension_id(id: &str) -> bool {
 #[inline]
 #[must_use]
 pub fn is_valid_control_namespace(namespace: &str) -> bool {
-    let bytes = namespace.as_bytes();
-    if bytes.is_empty() || bytes.len() > MAX_CONTROL_NAMESPACE_LEN {
-        return false;
-    }
-    if !bytes[0].is_ascii_lowercase() {
-        return false;
-    }
-    let last = bytes[bytes.len() - 1];
-    if !(last.is_ascii_lowercase() || last.is_ascii_digit()) {
-        return false;
-    }
-    if namespace.contains("--") {
-        return false;
-    }
-    bytes
-        .iter()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
-        && !RESERVED_CONTROL_NAMESPACES.contains(&namespace)
+    is_valid_secret_namespace(namespace) && !RESERVED_CONTROL_NAMESPACES.contains(&namespace)
+}
+
+/// Returns `true` when `interface` is a valid Control Plane service interface family identifier
+/// (`1..=30` lowercase ASCII `[a-z0-9-]`, starting with `[a-z]`, ending with `[a-z0-9]`, no `--`).
+///
+/// Unlike [`is_valid_control_namespace`], interface names are orthogonal to routing namespaces and
+/// describe protocol families such as `"workspace"`, `"browser"`, `"mcp"`, `"memory"`, or `"scheduler"`.
+#[inline]
+#[must_use]
+pub fn is_valid_control_interface(interface: &str) -> bool {
+    is_valid_secret_namespace(interface)
 }
 
 /// Resolves the canonical Control Plane namespace for an extension instance from its authenticated

@@ -11,6 +11,7 @@
 mod auth;
 mod authorize;
 mod bot;
+pub(super) mod ext;
 mod inference;
 mod inference_limiter;
 mod runtime;
@@ -176,6 +177,33 @@ pub(super) async fn dispatch_control_op(
         | "pair.create"
         | "pair.list"
         | "pair.revoke" => auth::dispatch(gw, caller, op, payload).await,
+
+        "ext.list" | "ext.get" | "ext.install" | "ext.remove" | "ext.enable" | "ext.disable"
+        | "ext.reload" | "ext.config.get" | "ext.config.patch" | "ext.config.self"
+        | "ext.config.test" => {
+            let effective_cancel = cancel.child();
+            let session_revoked = policy
+                .extension
+                .as_ref()
+                .and_then(|_| gw.extension_session_revoked(&policy.source_id));
+            if caller.revoked.is_cancelled()
+                || session_revoked
+                    .as_ref()
+                    .is_some_and(CancelToken::is_cancelled)
+            {
+                effective_cancel.cancel();
+                return Err(KernelError::Cancelled);
+            }
+            let ctx = ControlContext::new(policy.to_actor(), effective_cancel.clone());
+            run_with_linked_cancel(
+                &effective_cancel,
+                &caller.revoked,
+                session_revoked.as_ref(),
+                None,
+                ext::dispatch(gw, policy, op, payload, ctx),
+            )
+            .await
+        }
 
         other => {
             dispatch_control_service_op(

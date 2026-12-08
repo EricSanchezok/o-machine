@@ -612,7 +612,7 @@ async fn live_event_append_and_token_revoked_signal_flow_end_to_end() -> TestRes
     use gateway::{EventAppendRequest, EventAppendRole, TokenRevocationReason};
     use proto::event::Part;
     use proto::permissions::{CreateTokenRequest, PlaneAccess, SyscallScope, UpcallKind};
-    use proto::wire::{EXTENSION_PROTOCOL_VERSION, ExtensionRegistration, ExtensionServerFrame};
+    use proto::wire::{ExtensionRegistration, ExtensionServerFrame};
     use proto::{Map, SourceId};
 
     let rig = GatewayTestRig::start().await?;
@@ -625,16 +625,13 @@ async fn live_event_append_and_token_revoked_signal_flow_end_to_end() -> TestRes
         .set_memory_token("tok-realtime", TokenPolicy::extension(rt_perms))?;
     let mut ext_conn = rig
         .client("tok-realtime")?
-        .connect_extension(ExtensionRegistration {
-            protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
-            source: proto::event::Source::new(SourceId::new("ext:realtime")?, "extension"),
-            capability_groups: Vec::new(),
-            skills: Vec::new(),
-            hooks: Vec::new(),
-            control_services: Vec::new(),
-            signal_specs: Vec::new(),
-            signal_filter: Some(SignalFilter::topics([SignalTopic::Auth])),
-        })
+        .connect_extension(
+            ExtensionRegistration::new(proto::event::Source::new(
+                SourceId::new("ext:realtime")?,
+                "extension",
+            ))
+            .with_signal_filter(SignalFilter::topics([SignalTopic::Auth])),
+        )
         .await?;
 
     let phone = SourceId::new("dev:iphone")?;

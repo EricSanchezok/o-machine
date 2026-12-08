@@ -1698,7 +1698,10 @@ async fn status_namespaces_capability_groups_runtime_signals_and_signal_stream()
         .iter()
         .map(|n| (n.namespace.as_str(), n.owner.as_ref().map(SourceId::as_str)))
         .collect();
-    assert_eq!(ns_pairs, vec![("demo", Some("ext:demo")), ("oracle", None)]);
+    assert_eq!(
+        ns_pairs,
+        vec![("demo", Some("ext:demo")), ("ext", None), ("oracle", None)]
+    );
     assert_eq!(status.metrics.active_signal_sessions, 2);
     drop((sig_sess_a, sig_sess_b));
     assert_eq!(h.kernel.metrics().snapshot().active_signal_sessions, 0);
@@ -2089,37 +2092,129 @@ async fn token_put_eviction_and_dedicated_auth_maintenance_work() -> TestResult 
     Ok(())
 }
 
-#[tokio::test]
-async fn extension_config_self_auth_and_config_changed_frame_delivery() -> TestResult {
-    use kernel::gateway::{ControlContext, ControlNamespace};
-    use proto::Value;
+struct MockExtHost;
 
-    struct MockExtHost;
-
-    #[async_trait::async_trait]
-    impl ControlNamespace for MockExtHost {
-        async fn handle(
-            &self,
-            action: &str,
-            _payload: Value,
-            ctx: ControlContext,
-        ) -> kernel::Result<Value> {
-            match action {
-                "config.self" => match ctx.actor {
-                    Actor::Extension { id } => Ok(json!({ "extension_id": id.as_str() })),
-                    Actor::Control { .. } | Actor::Foreground | Actor::Bot { .. } => {
-                        Err(KernelError::Unauthorized("extensions only".to_owned()))
-                    }
-                },
-                "config.get" | "config.patch" | "config.test" => Ok(json!({ "action": action })),
-                _ => Err(KernelError::InvalidArgument(format!("unknown {action}"))),
-            }
-        }
+#[async_trait::async_trait]
+impl kernel::gateway::ExtensionSupervisor for MockExtHost {
+    fn list_supervised(&self) -> Vec<proto::ExtensionSummary> {
+        Vec::new()
     }
 
+    fn get_supervised(&self, _: &proto::ExtensionId) -> Option<proto::ExtensionDetail> {
+        None
+    }
+
+    fn is_supervised(&self, id: &proto::ExtensionId) -> bool {
+        id.as_str() == "image"
+    }
+
+    async fn install(
+        &self,
+        _: proto::ExtensionInstallRequest,
+    ) -> kernel::Result<proto::ExtensionInstallResult> {
+        Err(KernelError::InvalidArgument("mock".to_owned()))
+    }
+
+    async fn remove(&self, _: &proto::ExtensionId) -> kernel::Result<proto::ExtensionRemoveResult> {
+        Err(KernelError::InvalidArgument("mock".to_owned()))
+    }
+
+    async fn set_enabled(
+        &self,
+        _: &proto::ExtensionId,
+        _: bool,
+    ) -> kernel::Result<proto::ExtensionSummary> {
+        Err(KernelError::InvalidArgument("mock".to_owned()))
+    }
+
+    async fn reload(&self, _: &proto::ExtensionId) -> kernel::Result<proto::ExtensionSummary> {
+        Err(KernelError::InvalidArgument("mock".to_owned()))
+    }
+
+    async fn config_get(
+        &self,
+        id: &proto::ExtensionId,
+    ) -> kernel::Result<proto::ExtensionConfigView> {
+        Ok(proto::ExtensionConfigView {
+            extension_id: id.clone(),
+            schema_version: 1,
+            revision: 1,
+            updated_at_ms: None,
+            schema: proto::ExtensionConfigSchema::default(),
+            values: std::collections::BTreeMap::new(),
+            effective_values: std::collections::BTreeMap::new(),
+            secrets: std::collections::BTreeMap::new(),
+            missing_required: Vec::new(),
+            unknown_stored_keys: Vec::new(),
+            resolved_sources: std::collections::BTreeMap::new(),
+        })
+    }
+
+    async fn config_patch(
+        &self,
+        req: proto::ExtensionConfigPatchRequest,
+    ) -> kernel::Result<proto::ExtensionConfigPatchResult> {
+        let view = self.config_get(&req.id).await?;
+        Ok(proto::ExtensionConfigPatchResult {
+            config: view,
+            applied: proto::ConfigApplyAction::NoOp,
+            extension: proto::ExtensionSummary {
+                id: req.id.clone(),
+                name: None,
+                version: Some("0.1.0".to_owned()),
+                platform: None,
+                connected: false,
+                epoch: None,
+                last_seen_at: None,
+                control_namespaces: Vec::new(),
+                interfaces: Vec::new(),
+                permissions: proto::ExtensionPermissions::minimal(req.id),
+                management: proto::ExtensionManagement::Supervised {
+                    enabled: true,
+                    state: proto::ExtensionRuntimeState::Running,
+                    pid: None,
+                    restarts: 0,
+                    config_revision: 1,
+                    missing_config: Vec::new(),
+                    last_error: None,
+                },
+            },
+        })
+    }
+
+    async fn config_self(
+        &self,
+        id: &proto::ExtensionId,
+    ) -> kernel::Result<proto::ExtensionConfigSnapshot> {
+        Ok(proto::ExtensionConfigSnapshot {
+            extension_id: id.to_string(),
+            schema_version: 1,
+            revision: 1,
+            values: std::collections::BTreeMap::new(),
+            secrets: std::collections::BTreeMap::new(),
+        })
+    }
+
+    async fn config_test(
+        &self,
+        _: &proto::ExtensionId,
+        _: kernel::gateway::ControlContext,
+    ) -> kernel::Result<proto::ExtensionConfigTestResult> {
+        Ok(proto::ExtensionConfigTestResult {
+            ok: true,
+            latency_ms: 1,
+            message: "ok".to_owned(),
+            details: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn extension_config_self_auth_and_config_changed_frame_delivery() -> TestResult {
     let h = TestHarness::new();
     let gw = h.kernel.gateway();
-    gw.register_host_control_service(proto::EXT_CONTROL_NAMESPACE, Arc::new(MockExtHost))?;
+    let host: Arc<dyn kernel::gateway::ExtensionSupervisor> = Arc::new(MockExtHost);
+    gw.attach_extension_supervisor(Arc::downgrade(&host));
 
     let ext_id = proto::ExtensionId::new("image")?;
     let mut perms = proto::ExtensionPermissions::minimal(ext_id.clone());
@@ -2132,17 +2227,21 @@ async fn extension_config_self_auth_and_config_changed_frame_delivery() -> TestR
     assert!(self_resp.ok, "{:?}", self_resp.payload);
     assert_eq!(self_resp.payload["extension_id"], "image");
 
-    for op in ["ext.config.get", "ext.config.patch", "ext.config.test"] {
-        let denied = h.control("tok-ext", op, json!({})).await;
+    for (op, body) in [
+        ("ext.config.get", json!({ "id": "image" })),
+        ("ext.config.patch", json!({ "id": "image" })),
+        ("ext.config.test", json!({ "id": "image" })),
+    ] {
+        let denied = h.control("tok-ext", op, body.clone()).await;
         assert!(
             !denied.ok && denied.payload["code"] == "unauthorized",
             "{op}"
         );
-        let op_ok = h.control("tok-op", op, json!({})).await;
+        let op_ok = h.control("tok-op", op, body).await;
         assert!(op_ok.ok, "operator should call {op}: {:?}", op_ok.payload);
     }
 
-    // Operator calling `ext.config.self` reaches host and is rejected by `Actor::Extension` guard.
+    // Operator calling `ext.config.self` is rejected by `Actor::Extension` guard in kernel ext router.
     let op_self_denied = h.control("tok-op", "ext.config.self", json!({})).await;
     assert!(!op_self_denied.ok && op_self_denied.payload["code"] == "unauthorized");
 
@@ -2157,6 +2256,7 @@ async fn extension_config_self_auth_and_config_changed_frame_delivery() -> TestR
         out_rx.recv().await,
         Some(proto::wire::ExtensionServerFrame::ConfigChanged { revision: 9 })
     );
+    drop(host);
     Ok(())
 }
 

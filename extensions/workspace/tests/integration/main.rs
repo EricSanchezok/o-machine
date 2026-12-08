@@ -43,7 +43,7 @@ use proto::capability::{CapabilityCall, encode_remote_capability_name};
 use proto::event::{AssistantTurn, BlobData, EventKind, Part, Priority, Source};
 use proto::signal::{SignalFilter, SignalTopic};
 use proto::skill::{SkillPutFile, SkillPutRequest};
-use proto::wire::{EXTENSION_PROTOCOL_VERSION, ExtensionRegistration};
+use proto::wire::ExtensionRegistration;
 use proto::{
     Actor, BlobId, BotId, ExtensionId, ExtensionPermissions, SourceId, SyscallScope, UpcallKind,
 };
@@ -663,16 +663,11 @@ impl SidecarE2eHarness {
             limits: test_limits(),
         })?);
 
-        let registration = ExtensionRegistration {
-            protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
-            source: Source::new(sidecar_source.clone(), "extension"),
-            capability_groups: manager.capability_groups(),
-            skills: Vec::new(),
-            hooks: Vec::new(),
-            signal_filter: Some(SignalFilter::topics([SignalTopic::Bots])),
-            signal_specs: Vec::new(),
-            control_services: manager.control_services(),
-        };
+        let registration =
+            ExtensionRegistration::new(Source::new(sidecar_source.clone(), "extension"))
+                .with_capability_groups(manager.capability_groups())
+                .with_signal_filter(SignalFilter::topics([SignalTopic::Bots]))
+                .with_control_services(manager.control_services());
         let ext_client = ExtensionClient::connect(sidecar_client, registration);
         let ext_shutdown = CancelToken::new();
         let ext_shutdown_bg = ext_shutdown.clone();
@@ -1193,19 +1188,14 @@ impl SkillWorkspaceNode {
             control_namespace: spec.control_namespace,
             limits: test_limits(),
         })?);
-        let registration = ExtensionRegistration {
-            protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
-            source: Source::new(spec.source_id.clone(), "extension"),
-            capability_groups: manager.capability_groups(),
-            skills: Vec::new(),
-            hooks: Vec::new(),
-            signal_filter: Some(SignalFilter::topics([
-                SignalTopic::Skills,
-                SignalTopic::Bots,
-            ])),
-            signal_specs: Vec::new(),
-            control_services: manager.control_services(),
-        };
+        let registration =
+            ExtensionRegistration::new(Source::new(spec.source_id.clone(), "extension"))
+                .with_capability_groups(manager.capability_groups())
+                .with_signal_filter(SignalFilter::topics([
+                    SignalTopic::Skills,
+                    SignalTopic::Bots,
+                ]))
+                .with_control_services(manager.control_services());
         let ext_client = ExtensionClient::connect(client, registration);
         let shutdown = CancelToken::new();
         let shutdown_bg = shutdown.clone();

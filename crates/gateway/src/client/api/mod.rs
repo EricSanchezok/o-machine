@@ -44,7 +44,8 @@ pub use proto::extension::{
     ConfigApplyAction, ConfigCondition, ConfigEvaluation, ConfigFieldSpec, ConfigFieldType,
     ConfigReloadMode, ConfigSuggestionSource, ExtensionConfigPatchRequest,
     ExtensionConfigPatchResult, ExtensionConfigSchema, ExtensionConfigSnapshot,
-    ExtensionConfigTestRequest, ExtensionConfigTestResult, ExtensionConfigView, SecretFieldStatus,
+    ExtensionConfigTestRequest, ExtensionConfigTestResult, ExtensionConfigView,
+    ExtensionManagement, SecretFieldStatus,
 };
 pub use proto::identity::{IdentitySignRequest, IdentitySignature};
 pub use proto::oracle::{
