@@ -18,8 +18,10 @@ use kernel::{CancelToken, KernelError, OracleErrorKind, RecoveryClass};
 
 use crate::catalog::{CatalogModel, ModelCatalog};
 use crate::config::{
-    ModelOverride, ModelPricing, OracleConfig, ProviderConfig, RetryPolicy, RouteConfig,
+    MediaPolicy, ModelOverride, ModelPricing, OracleConfig, ProviderConfig, RetryPolicy,
+    RouteConfig,
 };
+use crate::media::CompiledMediaCache;
 use crate::protocol::{DispatchTarget, execute_protocol_stream};
 use crate::retry::{CandidateSchedule, NextDispatch};
 
@@ -28,7 +30,7 @@ struct RouterState {
     routes: BTreeMap<String, RouteConfig>,
     catalog: ModelCatalog,
     request_timeout: Duration,
-    max_inline_blob_bytes: usize,
+    media_policy: MediaPolicy,
     retry_policy: RetryPolicy,
 }
 
@@ -49,6 +51,7 @@ struct ResolvedCandidate {
 pub struct OracleRouter {
     client: reqwest::Client,
     state: RwLock<RouterState>,
+    media_cache: CompiledMediaCache,
 }
 
 impl OracleRouter {
@@ -61,6 +64,10 @@ impl OracleRouter {
     pub fn with_catalog(config: OracleConfig, catalog: ModelCatalog) -> kernel::Result<Self> {
         config
             .retry_policy
+            .validate()
+            .map_err(KernelError::InvalidArgument)?;
+        config
+            .media_policy
             .validate()
             .map_err(KernelError::InvalidArgument)?;
         let client = reqwest::Client::builder()
@@ -90,9 +97,10 @@ impl OracleRouter {
                 routes: config.routes,
                 catalog,
                 request_timeout: config.request_timeout,
-                max_inline_blob_bytes: config.max_inline_blob_bytes,
+                media_policy: config.media_policy,
                 retry_policy: config.retry_policy,
             }),
+            media_cache: CompiledMediaCache::default(),
         }
     }
 
@@ -165,10 +173,22 @@ impl OracleRouter {
         Ok(())
     }
 
+    /// Returns the active cross-provider [`MediaPolicy`].
+    pub fn media_policy(&self) -> MediaPolicy {
+        read_lock(&self.state).media_policy
+    }
+
+    /// Updates the active cross-provider [`MediaPolicy`] live after validating its bounds.
+    pub fn set_media_policy(&self, policy: MediaPolicy) -> kernel::Result<()> {
+        policy.validate().map_err(KernelError::InvalidArgument)?;
+        write_lock(&self.state).media_policy = policy;
+        Ok(())
+    }
+
     fn resolve_for_infer(
         &self,
         requested: &str,
-    ) -> kernel::Result<(Vec<ResolvedCandidate>, usize, Duration, RetryPolicy)> {
+    ) -> kernel::Result<(Vec<ResolvedCandidate>, MediaPolicy, Duration, RetryPolicy)> {
         let state = read_lock(&self.state);
         let candidates = resolve_candidates(&state, requested);
         if candidates.is_empty() {
@@ -176,7 +196,7 @@ impl OracleRouter {
         }
         Ok((
             candidates,
-            state.max_inline_blob_bytes,
+            state.media_policy,
             state.request_timeout,
             state.retry_policy,
         ))
@@ -190,7 +210,7 @@ impl OracleRouter {
         on_delta: &(dyn for<'d> Fn(InferDelta<'d>) + Send + Sync),
         policy_override: Option<RetryPolicy>,
     ) -> kernel::Result<InferOutcome> {
-        let (candidates, max_inline_blob_bytes, request_timeout, configured_policy) =
+        let (candidates, media_policy, request_timeout, configured_policy) =
             self.resolve_for_infer(req.model)?;
         let retry_policy = policy_override.unwrap_or(configured_policy);
 
@@ -240,7 +260,8 @@ impl OracleRouter {
                 model_spec: &candidate.model_spec,
                 pricing: candidate.pricing,
                 interleaved_reasoning_field: candidate.interleaved_reasoning_field.as_deref(),
-                max_inline_blob_bytes,
+                media_policy,
+                media_cache: &self.media_cache,
                 request_timeout,
             };
 

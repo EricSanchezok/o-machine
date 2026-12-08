@@ -8,7 +8,6 @@
 use std::collections::BTreeMap;
 
 use kernel::oracle::{FinishReason, InferDelta, InferOutcome, InferRequest};
-use kernel::store::BlobStore;
 use kernel::{KernelError, OracleErrorKind};
 use proto::Value;
 use proto::capability::CapabilityCall;
@@ -19,18 +18,16 @@ use serde_json::json;
 
 use super::{
     DispatchTarget, PreparedHttpRequest, SseAccumulator, TokenCounts, build_endpoint_url,
-    concat_system_text, deep_merge_extra, format_tool_result_text, insert_header,
-    normalize_finish_reason, parse_tool_args,
+    concat_system_text, deep_merge_extra, insert_header, normalize_finish_reason, parse_tool_args,
 };
-use crate::config::WireProtocol;
 use crate::error::{StreamErrorPayload, classify_stream_error};
-use crate::media::{ResolvedPart, encode_base64, materialize_parts};
+use crate::media::{RequestMediaPlan, ResolvedPart, encode_base64};
 use crate::sse::SseEvent;
 
-pub(crate) async fn build_request(
+pub(crate) fn build_request(
     target: &DispatchTarget<'_>,
     req: InferRequest<'_>,
-    blobs: &dyn BlobStore,
+    media: &RequestMediaPlan,
 ) -> kernel::Result<PreparedHttpRequest> {
     let url = build_endpoint_url(&target.provider.base_url, "/chat/completions")?;
     let mut headers = HeaderMap::new();
@@ -44,20 +41,20 @@ pub(crate) async fn build_request(
         messages.push(json!({ "role": "system", "content": system_text }));
     }
 
-    for item in &req.context.items {
+    // OpenAI Chat Completions restricts `role: "tool"` to text and requires every tool reply for
+    // an assistant batch to appear contiguously. Queue binary attachments across contiguous
+    // `CapabilityResult` items, then flush them once (coalescing into an immediately following
+    // `User` turn to prevent adjacent `user` -> `user` messages on strict gateways).
+    let mut pending_tool_attachments: Vec<ResolvedPart> = Vec::new();
+    for (item_idx, item) in req.context.items.iter().enumerate() {
         match item {
             EventKind::User { parts } => {
-                let resolved = materialize_parts(
-                    parts,
-                    blobs,
-                    target.model_spec,
-                    WireProtocol::OpenAiChat,
-                    target.max_inline_blob_bytes,
-                )
-                .await?;
-                messages.push(json!({ "role": "user", "content": encode_user_content(&resolved) }));
+                let mut combined = std::mem::take(&mut pending_tool_attachments);
+                combined.extend(media.resolve_parts(item_idx, parts));
+                messages.push(json!({ "role": "user", "content": encode_user_content(&combined) }));
             }
             EventKind::Assistant(turn) => {
+                flush_tool_attachments(&mut messages, &mut pending_tool_attachments);
                 messages.push(encode_assistant_turn(
                     turn,
                     target.interleaved_reasoning_field,
@@ -68,7 +65,13 @@ pub(crate) async fn build_request(
                 parts,
                 is_error,
             } => {
-                let content = format_tool_result_text(parts, *is_error);
+                let resolved = media.resolve_parts(item_idx, parts);
+                let content = encode_chat_tool_result(
+                    call_id,
+                    resolved,
+                    *is_error,
+                    &mut pending_tool_attachments,
+                );
                 messages.push(json!({
                     "role": "tool",
                     "tool_call_id": call_id,
@@ -77,6 +80,7 @@ pub(crate) async fn build_request(
             }
         }
     }
+    flush_tool_attachments(&mut messages, &mut pending_tool_attachments);
 
     let mut body = json!({
         "model": target.model_id,
@@ -116,6 +120,47 @@ pub(crate) async fn build_request(
     deep_merge_extra(&mut body, req.extra);
 
     Ok(PreparedHttpRequest { url, headers, body })
+}
+
+fn flush_tool_attachments(messages: &mut Vec<Value>, pending: &mut Vec<ResolvedPart>) {
+    if !pending.is_empty() {
+        let parts = std::mem::take(pending);
+        messages.push(json!({ "role": "user", "content": encode_user_content(&parts) }));
+    }
+}
+
+fn encode_chat_tool_result(
+    call_id: &str,
+    resolved: Vec<ResolvedPart>,
+    is_error: bool,
+    pending_attachments: &mut Vec<ResolvedPart>,
+) -> String {
+    let mut text_lines = Vec::new();
+    for part in resolved {
+        match part {
+            ResolvedPart::Text(text) => text_lines.push(text),
+            ResolvedPart::Binary { mime, name, bytes } => {
+                let label = name.as_deref().unwrap_or("attachment");
+                text_lines.push(format!(
+                    "[binary attachment '{label}' ({mime}) attached in following user message]"
+                ));
+                pending_attachments.push(ResolvedPart::Text(format!(
+                    "[tool attachment from call_id={call_id} ({label}, {mime})]"
+                )));
+                pending_attachments.push(ResolvedPart::Binary { mime, name, bytes });
+            }
+        }
+    }
+    let body = text_lines.join("\n");
+    if is_error {
+        if body.is_empty() {
+            "[tool_error]".to_owned()
+        } else {
+            format!("[tool_error]\n{body}")
+        }
+    } else {
+        body
+    }
 }
 
 fn encode_user_content(parts: &[ResolvedPart]) -> Value {

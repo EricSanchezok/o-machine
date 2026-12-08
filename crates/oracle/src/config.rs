@@ -9,11 +9,10 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 
-pub use proto::oracle::{ModelOverride, ModelPricing, RetryPolicy, RouteTarget, WireProtocol};
+pub use proto::oracle::{
+    MediaPolicy, ModelOverride, ModelPricing, RetryPolicy, RouteTarget, WireProtocol,
+};
 use serde::{Deserialize, Serialize};
-
-/// Default ceiling for inlining a single `Part::Blob` payload into a provider request (`20 MiB`).
-pub const DEFAULT_MAX_INLINE_BLOB_BYTES: usize = 20 * 1024 * 1024;
 
 /// Default TCP + TLS connect timeout for upstream provider calls (`15s`).
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -97,9 +96,9 @@ pub struct OracleConfig {
     /// Per-attempt HTTP response/read idle timeout.
     #[serde(default = "default_request_timeout")]
     pub request_timeout: Duration,
-    /// Maximum byte size of a single `Part::Blob` inlined as Base64 before graceful text fallback.
-    #[serde(default = "default_max_inline_blob_bytes")]
-    pub max_inline_blob_bytes: usize,
+    /// Cross-provider multimodal compression, pre-flight validation, and request-budget policy.
+    #[serde(default)]
+    pub media_policy: MediaPolicy,
     /// Pre-first-delta transient retry and backoff bounds for [`crate::OracleRouter`].
     #[serde(default)]
     pub retry_policy: RetryPolicy,
@@ -113,10 +112,6 @@ const fn default_request_timeout() -> Duration {
     DEFAULT_REQUEST_TIMEOUT
 }
 
-const fn default_max_inline_blob_bytes() -> usize {
-    DEFAULT_MAX_INLINE_BLOB_BYTES
-}
-
 impl Default for OracleConfig {
     fn default() -> Self {
         Self {
@@ -124,7 +119,7 @@ impl Default for OracleConfig {
             routes: BTreeMap::new(),
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
-            max_inline_blob_bytes: DEFAULT_MAX_INLINE_BLOB_BYTES,
+            media_policy: MediaPolicy::default(),
             retry_policy: RetryPolicy::default(),
         }
     }

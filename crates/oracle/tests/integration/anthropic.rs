@@ -15,7 +15,7 @@ use serde_json::json;
 use storage::in_memory::InMemoryBlobStore;
 
 use crate::TestResult;
-use crate::mock_server::{MockResponse, MockServer};
+use crate::mock_server::{MockResponse, MockServer, sample_pdf_bytes};
 
 fn sample_anthropic_context(pdf_id: proto::BlobId) -> Context {
     Context {
@@ -79,7 +79,7 @@ async fn anthropic_injects_cache_breakpoints_materializes_pdf_and_preserves_thin
         .put(BlobData::new(
             "application/pdf",
             Some("q4.pdf".to_owned()),
-            b"%PDF-mock".as_slice(),
+            sample_pdf_bytes(1),
         ))
         .await?;
 

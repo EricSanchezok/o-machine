@@ -46,10 +46,12 @@ futures-util = "0.3"
 hkdf = "0.13"
 http = "1"
 httpdate = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 indicatif = "0.18"
 infer = "0.22"
 landlock = "0.4"
 libc = "0.2"
+lopdf = { version = "0.48", default-features = false }
 owo-colors = { version = "4", features = ["supports-colors"] }
 process-wrap = { version = "11", default-features = false }
 qrcode = { version = "0.15", default-features = false, features = ["std"] }

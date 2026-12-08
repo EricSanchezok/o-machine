@@ -23,8 +23,9 @@ use reqwest::Url;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde_json::json;
 
-use crate::config::{ModelPricing, ProviderConfig, WireProtocol};
+use crate::config::{MediaPolicy, ModelPricing, ProviderConfig, WireProtocol};
 use crate::error::{classify_http_error, classify_reqwest_error};
+use crate::media::{CompiledMediaCache, compile_request_media};
 use crate::sse::{SseDecoder, SseEvent};
 
 pub(crate) struct DispatchTarget<'a> {
@@ -34,7 +35,8 @@ pub(crate) struct DispatchTarget<'a> {
     pub model_spec: &'a ModelSpec,
     pub pricing: Option<ModelPricing>,
     pub interleaved_reasoning_field: Option<&'a str>,
-    pub max_inline_blob_bytes: usize,
+    pub media_policy: MediaPolicy,
+    pub media_cache: &'a CompiledMediaCache,
     pub request_timeout: Duration,
 }
 
@@ -63,9 +65,19 @@ pub(crate) async fn execute_protocol_stream(
     on_delta: &(dyn for<'d> Fn(InferDelta<'d>) + Send + Sync),
     emitted_any_delta: &AtomicBool,
 ) -> kernel::Result<InferOutcome> {
+    let media = compile_request_media(
+        &req.context.items,
+        blobs,
+        target.model_spec,
+        target.provider.protocol,
+        &target.media_policy,
+        target.media_cache,
+    )
+    .await?;
+
     match target.provider.protocol {
         WireProtocol::OpenAiChat => {
-            let prepared = openai_chat::build_request(target, req, blobs).await?;
+            let prepared = openai_chat::build_request(target, req, &media)?;
             let acc = openai_chat::OpenAiChatAccumulator::new(target.model_id, target.provider_id);
             run_sse_request(
                 client,
@@ -79,7 +91,7 @@ pub(crate) async fn execute_protocol_stream(
             .await
         }
         WireProtocol::OpenAiResponses => {
-            let prepared = openai_responses::build_request(target, req, blobs).await?;
+            let prepared = openai_responses::build_request(target, req, &media)?;
             let acc = openai_responses::OpenAiResponsesAccumulator::new(
                 target.model_id,
                 target.provider_id,
@@ -96,7 +108,7 @@ pub(crate) async fn execute_protocol_stream(
             .await
         }
         WireProtocol::Anthropic => {
-            let prepared = anthropic::build_request(target, req, blobs).await?;
+            let prepared = anthropic::build_request(target, req, &media)?;
             let acc = anthropic::AnthropicAccumulator::new(target.model_id, target.provider_id);
             run_sse_request(
                 client,
@@ -110,7 +122,7 @@ pub(crate) async fn execute_protocol_stream(
             .await
         }
         WireProtocol::Gemini => {
-            let prepared = gemini::build_request(target, req, blobs).await?;
+            let prepared = gemini::build_request(target, req, &media)?;
             let acc = gemini::GeminiAccumulator::new(target.model_id, target.provider_id);
             run_sse_request(
                 client,
@@ -470,35 +482,6 @@ fn map_sse_decode_error(
         OracleErrorKind::Unavailable
     };
     KernelError::oracle(kind, format!("provider '{provider_id}': {err}"))
-}
-
-/// Formats text-only `CapabilityResult` payloads without fetching multi-MiB binary blobs into RAM,
-/// preserving `is_error` signals cleanly for `OpenAI` wire protocols.
-pub(crate) fn format_tool_result_text(parts: &[Part], is_error: bool) -> String {
-    let mut lines = Vec::new();
-    for part in parts {
-        match part {
-            Part::Text { text } => lines.push(text.clone()),
-            Part::Data { kind, payload } => {
-                let encoded = serde_json::to_string(payload).unwrap_or_else(|_| "null".to_owned());
-                lines.push(format!("[data:{kind}]\n{encoded}"));
-            }
-            Part::Blob { id, mime, name, .. } => {
-                let label = name.as_deref().unwrap_or("unnamed");
-                lines.push(format!("[binary attachment {label} id={id} ({mime})]"));
-            }
-        }
-    }
-    let body = lines.join("\n");
-    if is_error {
-        if body.is_empty() {
-            "[tool_error]".to_owned()
-        } else {
-            format!("[tool_error]\n{body}")
-        }
-    } else {
-        body
-    }
 }
 
 pub(crate) fn concat_system_text(parts: &[Part]) -> String {

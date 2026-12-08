@@ -15,7 +15,7 @@ use serde_json::json;
 use storage::in_memory::InMemoryBlobStore;
 
 use crate::TestResult;
-use crate::mock_server::{MockResponse, MockServer};
+use crate::mock_server::{MockResponse, MockServer, sample_png_bytes};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gemini_uses_header_auth_resolves_function_names_and_separates_cached_and_thought_tokens()
@@ -42,7 +42,7 @@ async fn gemini_uses_header_auth_resolves_function_names_and_separates_cached_an
         .put(BlobData::new(
             "image/png",
             Some("chart.png".to_owned()),
-            b"\x89PNG-gem".as_slice(),
+            sample_png_bytes(8, 8),
         ))
         .await?;
 

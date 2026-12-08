@@ -2,41 +2,30 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Unit tests for multimodal `Part::Blob` materialization, size ceilings, and graceful degradation.
+//! Unit tests for whole-request multimodal compilation (`compile_request_media`): lossless
+//! fast-path, EXIF orientation normalization, resizing & alpha-safe compression, `lopdf` PDF
+//! pre-flight validation, reverse-order global budgets, and deterministic LRU caching.
 
+use std::io::Cursor;
+
+use image::codecs::jpeg::JpegEncoder;
+use image::codecs::png::PngEncoder;
+use image::{ImageEncoder as _, ImageReader, Rgb, RgbImage, Rgba, RgbaImage};
 use kernel::oracle::ModelSpec;
 use kernel::store::BlobStore;
-use oracle::WireProtocol;
-use oracle::media::{ResolvedPart, materialize_parts};
+use lopdf::encryption::{EncryptionState, EncryptionVersion, Permissions};
+use lopdf::{Dictionary, Document, Object, Stream};
+use oracle::media::{CompiledMediaCache, ResolvedPart, compile_request_media};
+use oracle::{MediaPolicy, WireProtocol};
 use proto::BlobId;
-use proto::event::{BlobData, Part};
+use proto::event::{BlobData, EventKind, Part};
 use serde_json::json;
 use storage::in_memory::InMemoryBlobStore;
 
 use crate::TestResult;
 
-#[tokio::test]
-async fn materializes_supported_blobs_and_degrades_missing_unsupported_or_oversized() -> TestResult
-{
-    let blobs = InMemoryBlobStore::new();
-    let img_id = blobs
-        .put(BlobData::new(
-            "image/png",
-            Some("screen.png".to_owned()),
-            b"\x89PNG-demo".as_slice(),
-        ))
-        .await?;
-    let big_id = blobs
-        .put(BlobData::new(
-            "application/pdf",
-            Some("huge.pdf".to_owned()),
-            vec![b'P'; 256],
-        ))
-        .await?;
-    let missing_id =
-        BlobId::new("sha256:0000000000000000000000000000000000000000000000000000000000000000")?;
-
-    let spec = ModelSpec {
+fn vision_pdf_spec() -> ModelSpec {
+    ModelSpec {
         id: "claude-sonnet-4-6".to_owned(),
         vendor: "anthropic".to_owned(),
         supported_mimes: vec![
@@ -46,31 +35,196 @@ async fn materializes_supported_blobs_and_degrades_missing_unsupported_or_oversi
         ],
         max_context_tokens: 200_000,
         max_output_tokens: 8_192,
-    };
+    }
+}
 
-    let parts = vec![
-        Part::text("inspect these"),
-        Part::blob(img_id.clone(), "image/png", Some("screen.png".to_owned())),
-        Part::blob(
-            big_id.clone(),
-            "application/pdf",
-            Some("huge.pdf".to_owned()),
-        ),
-        Part::blob(missing_id.clone(), "image/png", Some("gone.png".to_owned())),
-        Part::blob(img_id, "video/mp4", Some("clip.mp4".to_owned())),
-        Part::data("card", json!({ "ok": true })),
+fn make_rgba_png(width: u32, height: u32, has_alpha: bool) -> Result<Vec<u8>, image::ImageError> {
+    let mut img = RgbaImage::from_fn(width, height, |x, y| {
+        let r = u8::try_from((x.wrapping_mul(37) ^ y.wrapping_mul(17)) & 0xFF).unwrap_or(0);
+        let g =
+            u8::try_from((x.wrapping_mul(13).wrapping_add(y.wrapping_mul(53))) & 0xFF).unwrap_or(0);
+        let b = u8::try_from((x.wrapping_mul(97) ^ y.wrapping_mul(71)) & 0xFF).unwrap_or(0);
+        Rgba([r, g, b, 255])
+    });
+    if has_alpha && width > 0 && height > 0 {
+        img.put_pixel(0, 0, Rgba([255, 0, 0, 64]));
+    }
+    let mut out = Vec::new();
+    PngEncoder::new(&mut out).write_image(
+        img.as_raw(),
+        width,
+        height,
+        image::ExtendedColorType::Rgba8,
+    )?;
+    Ok(out)
+}
+
+fn make_exif_rotated_jpeg(width: u32, height: u32) -> Result<Vec<u8>, image::ImageError> {
+    let rgb = RgbImage::from_fn(width, height, |x, y| {
+        Rgb([
+            u8::try_from(x % 256).unwrap_or(0),
+            u8::try_from(y % 256).unwrap_or(0),
+            128,
+        ])
+    });
+    let mut raw = Vec::new();
+    JpegEncoder::new_with_quality(&mut raw, 90).write_image(
+        rgb.as_raw(),
+        width,
+        height,
+        image::ExtendedColorType::Rgb8,
+    )?;
+
+    // Inject a minimal valid little-endian EXIF APP1 segment with Orientation = 6 (90° CW)
+    // right after the JPEG SOI marker (`FF D8`).
+    let tiff_exif: [u8; 32] = [
+        b'E', b'x', b'i', b'f', 0x00, 0x00, // Exif\0\0
+        b'I', b'I', 0x2A, 0x00, // Little-endian TIFF header
+        0x08, 0x00, 0x00, 0x00, // IFD0 offset = 8
+        0x01, 0x00, // 1 IFD entry
+        0x12, 0x01, // Tag 0x0112 (Orientation)
+        0x03, 0x00, // Type SHORT (3)
+        0x01, 0x00, 0x00, 0x00, // Count = 1
+        0x06, 0x00, 0x00, 0x00, // Value = 6 (Rotate 90 CW)
+        0x00, 0x00, 0x00, 0x00, // Next IFD offset = 0
     ];
+    let seg_len = u16::try_from(tiff_exif.len() + 2).unwrap_or(0);
+    let mut with_exif = Vec::with_capacity(raw.len() + tiff_exif.len() + 4);
+    with_exif.extend_from_slice(&raw[..2]); // FF D8
+    with_exif.extend_from_slice(&[0xFF, 0xE1]); // APP1
+    with_exif.extend_from_slice(&seg_len.to_be_bytes());
+    with_exif.extend_from_slice(&tiff_exif);
+    with_exif.extend_from_slice(&raw[2..]);
+    Ok(with_exif)
+}
 
-    let resolved = materialize_parts(&parts, &blobs, &spec, WireProtocol::Anthropic, 64).await?;
+fn make_valid_pdf(page_count: usize) -> Result<Vec<u8>, lopdf::Error> {
+    let mut doc = Document::with_version("1.5");
+    let tree_id = doc.new_object_id();
+    let mut kids = Vec::with_capacity(page_count);
+    for _ in 0..page_count {
+        let content_id = doc.add_object(Stream::new(Dictionary::new(), b"BT ET".to_vec()));
+        let mut page = Dictionary::new();
+        page.set("Type", "Page");
+        page.set("Parent", tree_id);
+        page.set("Contents", content_id);
+        kids.push(Object::Reference(doc.add_object(page)));
+    }
+    let mut pages = Dictionary::new();
+    pages.set("Type", "Pages");
+    pages.set("Kids", kids);
+    pages.set("Count", i64::try_from(page_count).unwrap_or(0));
+    doc.objects.insert(tree_id, Object::Dictionary(pages));
+
+    let mut catalog = Dictionary::new();
+    catalog.set("Type", "Catalog");
+    catalog.set("Pages", tree_id);
+    let catalog_id = doc.add_object(catalog);
+    doc.trailer.set("Root", catalog_id);
+
+    let mut out = Vec::new();
+    doc.save_to(&mut out)?;
+    Ok(out)
+}
+
+fn make_encrypted_pdf(user_password: &str) -> Result<Vec<u8>, lopdf::Error> {
+    let mut doc = Document::with_version("1.5");
+    let tree_id = doc.new_object_id();
+    let content_id = doc.add_object(Stream::new(Dictionary::new(), b"BT ET".to_vec()));
+    let mut page = Dictionary::new();
+    page.set("Type", "Page");
+    page.set("Parent", tree_id);
+    page.set("Contents", content_id);
+    let leaf_id = doc.add_object(page);
+
+    let mut pages = Dictionary::new();
+    pages.set("Type", "Pages");
+    pages.set("Kids", vec![Object::Reference(leaf_id)]);
+    pages.set("Count", 1);
+    doc.objects.insert(tree_id, Object::Dictionary(pages));
+
+    let mut catalog = Dictionary::new();
+    catalog.set("Type", "Catalog");
+    catalog.set("Pages", tree_id);
+    let catalog_id = doc.add_object(catalog);
+    doc.trailer.set("Root", catalog_id);
+    doc.trailer.set(
+        "ID",
+        Object::Array(vec![
+            Object::string_literal("0123456789abcdef"),
+            Object::string_literal("0123456789abcdef"),
+        ]),
+    );
+
+    let state = EncryptionState::try_from(EncryptionVersion::V2 {
+        document: &doc,
+        owner_password: "owner-secret",
+        user_password,
+        key_length: 16,
+        permissions: Permissions::PRINTABLE,
+    })?;
+    doc.encrypt(&state)?;
+
+    let mut out = Vec::new();
+    doc.save_to(&mut out)?;
+    Ok(out)
+}
+
+#[tokio::test]
+async fn fast_paths_valid_png_and_degrades_missing_unsupported_or_corrupt_assets() -> TestResult {
+    let blobs = InMemoryBlobStore::new();
+    let valid_png = make_rgba_png(16, 16, false)?;
+    let img_id = blobs
+        .put(BlobData::new(
+            "image/png",
+            Some("screen.png".to_owned()),
+            valid_png.clone(),
+        ))
+        .await?;
+    let corrupt_id = blobs
+        .put(BlobData::new(
+            "image/png",
+            Some("broken.png".to_owned()),
+            b"\x89PNG-not-real-image".as_slice(),
+        ))
+        .await?;
+    let missing_id =
+        BlobId::new("sha256:0000000000000000000000000000000000000000000000000000000000000000")?;
+
+    let items = vec![EventKind::User {
+        parts: vec![
+            Part::text("inspect these"),
+            Part::blob(img_id.clone(), "image/png", Some("screen.png".to_owned())),
+            Part::blob(corrupt_id, "image/png", Some("broken.png".to_owned())),
+            Part::blob(missing_id, "image/png", Some("gone.png".to_owned())),
+            Part::blob(img_id, "video/mp4", Some("clip.mp4".to_owned())),
+            Part::data("card", json!({ "ok": true })),
+        ],
+    }];
+    let cache = CompiledMediaCache::default();
+    let plan = compile_request_media(
+        &items,
+        &blobs,
+        &vision_pdf_spec(),
+        WireProtocol::Anthropic,
+        &MediaPolicy::default(),
+        &cache,
+    )
+    .await?;
+
+    let EventKind::User { parts } = &items[0] else {
+        return Err("expected User".into());
+    };
+    let resolved = plan.resolve_parts(0, parts);
     assert_eq!(resolved.len(), 6);
     assert_eq!(resolved[0], ResolvedPart::Text("inspect these".to_owned()));
     assert!(matches!(
         &resolved[1],
-        ResolvedPart::Binary { mime, bytes, .. } if mime == "image/png" && bytes.as_ref() == b"\x89PNG-demo"
+        ResolvedPart::Binary { mime, bytes, .. } if mime == "image/png" && bytes.as_ref() == valid_png.as_slice()
     ));
     assert!(matches!(
         &resolved[2],
-        ResolvedPart::Text(msg) if msg.contains("huge.pdf") && msg.contains("exceeds inline limit")
+        ResolvedPart::Text(msg) if msg.contains("broken.png") && msg.contains("corrupted")
     ));
     assert!(matches!(
         &resolved[3],
@@ -84,5 +238,203 @@ async fn materializes_supported_blobs_and_degrades_missing_unsupported_or_oversi
         &resolved[5],
         ResolvedPart::Text(msg) if msg.contains("[data:card]") && msg.contains("\"ok\":true")
     ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn compresses_large_opaque_png_preserves_alpha_and_applies_exif_orientation() -> TestResult {
+    let blobs = InMemoryBlobStore::new();
+    let large_opaque_png = make_rgba_png(2_000, 1_200, false)?;
+    let transparent_png = make_rgba_png(300, 300, true)?;
+    let exif_jpeg = make_exif_rotated_jpeg(60, 20)?;
+
+    let opaque_id = blobs
+        .put(BlobData::new(
+            "image/png",
+            Some("4k.png".to_owned()),
+            large_opaque_png,
+        ))
+        .await?;
+    let alpha_id = blobs
+        .put(BlobData::new(
+            "image/png",
+            Some("logo.png".to_owned()),
+            transparent_png,
+        ))
+        .await?;
+    let exif_id = blobs
+        .put(BlobData::new(
+            "image/jpeg",
+            Some("photo.jpg".to_owned()),
+            exif_jpeg,
+        ))
+        .await?;
+
+    let policy = MediaPolicy {
+        target_image_bytes: 256 * 1024,
+        ..MediaPolicy::default()
+    };
+    let items = vec![EventKind::User {
+        parts: vec![
+            Part::blob(opaque_id, "image/png", Some("4k.png".to_owned())),
+            Part::blob(alpha_id, "image/png", Some("logo.png".to_owned())),
+            Part::blob(exif_id, "image/jpeg", Some("photo.jpg".to_owned())),
+        ],
+    }];
+    let cache = CompiledMediaCache::default();
+    let plan = compile_request_media(
+        &items,
+        &blobs,
+        &vision_pdf_spec(),
+        WireProtocol::Anthropic,
+        &policy,
+        &cache,
+    )
+    .await?;
+
+    let EventKind::User { parts } = &items[0] else {
+        return Err("expected User".into());
+    };
+    let resolved = plan.resolve_parts(0, parts);
+
+    // 1. Opaque 2000x1200 RGBA PNG resized to Anthropic 1568px and compressed to JPEG.
+    let ResolvedPart::Binary { mime, bytes, .. } = &resolved[0] else {
+        return Err(format!("expected Binary for opaque PNG, got {:?}", resolved[0]).into());
+    };
+    assert_eq!(mime, "image/jpeg");
+    assert!(bytes.len() <= policy.max_image_bytes);
+    let decoded_opaque = ImageReader::new(Cursor::new(bytes.as_ref()))
+        .with_guessed_format()?
+        .decode()?;
+    assert!(decoded_opaque.width().max(decoded_opaque.height()) <= 1_568);
+
+    // 2. Non-opaque transparent PNG stays PNG to preserve alpha transparency.
+    assert!(matches!(
+        &resolved[1],
+        ResolvedPart::Binary { mime, .. } if mime == "image/png"
+    ));
+
+    // 3. EXIF Orientation=6 (60x20 rotated 90° CW) becomes upright 20x60!
+    let ResolvedPart::Binary { mime, bytes, .. } = &resolved[2] else {
+        return Err(format!("expected Binary for EXIF JPEG, got {:?}", resolved[2]).into());
+    };
+    assert_eq!(mime, "image/jpeg");
+    let decoded_exif = ImageReader::new(Cursor::new(bytes.as_ref()))
+        .with_guessed_format()?
+        .decode()?;
+    assert_eq!((decoded_exif.width(), decoded_exif.height()), (20, 60));
+
+    // 4. Repeated call hits deterministic LRU cache and produces byte-identical output.
+    assert_eq!(cache.len(), 3);
+    let plan_repeat = compile_request_media(
+        &items,
+        &blobs,
+        &vision_pdf_spec(),
+        WireProtocol::Anthropic,
+        &policy,
+        &cache,
+    )
+    .await?;
+    assert_eq!(plan_repeat.resolve_parts(0, parts), resolved);
+    Ok(())
+}
+
+async fn store_blob(
+    blobs: &InMemoryBlobStore,
+    mime: &str,
+    name: &str,
+    bytes: Vec<u8>,
+) -> Result<BlobId, Box<dyn std::error::Error + Send + Sync>> {
+    Ok(blobs
+        .put(BlobData::new(mime, Some(name.to_owned()), bytes))
+        .await?)
+}
+
+#[tokio::test]
+async fn validates_pdf_pages_encryption_and_enforces_reverse_order_request_budget() -> TestResult {
+    let blobs = InMemoryBlobStore::new();
+    let ok_pdf = store_blob(&blobs, "application/pdf", "ok.pdf", make_valid_pdf(2)?).await?;
+    let big_pdf = store_blob(&blobs, "application/pdf", "book.pdf", make_valid_pdf(5)?).await?;
+    let enc_pdf = store_blob(
+        &blobs,
+        "application/pdf",
+        "sec.pdf",
+        make_encrypted_pdf("secret-pass")?,
+    )
+    .await?;
+    let locked_pdf = store_blob(
+        &blobs,
+        "application/pdf",
+        "locked.pdf",
+        make_encrypted_pdf("")?,
+    )
+    .await?;
+    let old_png = store_blob(&blobs, "image/png", "old.png", make_rgba_png(8, 8, false)?).await?;
+    let new_png = store_blob(
+        &blobs,
+        "image/png",
+        "new.png",
+        make_rgba_png(12, 12, false)?,
+    )
+    .await?;
+
+    let policy = MediaPolicy {
+        max_pdf_pages: 3,
+        max_inline_blobs_per_request: 2,
+        ..MediaPolicy::default()
+    };
+    let p0 = vec![Part::blob(old_png, "image/png", Some("old.png".to_owned()))];
+    let p1 = vec![
+        Part::blob(ok_pdf, "application/pdf", Some("ok.pdf".to_owned())),
+        Part::blob(big_pdf, "application/pdf", Some("book.pdf".to_owned())),
+        Part::blob(enc_pdf, "application/pdf", Some("sec.pdf".to_owned())),
+        Part::blob(locked_pdf, "application/pdf", Some("locked.pdf".to_owned())),
+    ];
+    let p2 = vec![Part::blob(new_png, "image/png", Some("new.png".to_owned()))];
+    let items = vec![
+        EventKind::User { parts: p0.clone() },
+        EventKind::CapabilityResult {
+            call_id: "c1".to_owned(),
+            parts: p1.clone(),
+            is_error: false,
+        },
+        EventKind::CapabilityResult {
+            call_id: "c2".to_owned(),
+            parts: p2.clone(),
+            is_error: false,
+        },
+    ];
+
+    let plan = compile_request_media(
+        &items,
+        &blobs,
+        &vision_pdf_spec(),
+        WireProtocol::OpenAiResponses,
+        &policy,
+        &CompiledMediaCache::default(),
+    )
+    .await?;
+
+    let (r0, r1, r2) = (
+        plan.resolve_parts(0, &p0),
+        plan.resolve_parts(1, &p1),
+        plan.resolve_parts(2, &p2),
+    );
+    // Reverse order: new.png (slot 1) -> locked.pdf (rejected, 0 slots) -> sec.pdf (rejected) ->
+    // book.pdf (rejected) -> ok.pdf (slot 2) -> old.png (count limit reached!).
+    assert!(matches!(&r2[0], ResolvedPart::Binary { mime, .. } if mime == "image/png"));
+    assert!(
+        matches!(&r1[3], ResolvedPart::Text(m) if m.contains("locked.pdf") && m.contains("encrypted"))
+    );
+    assert!(
+        matches!(&r1[2], ResolvedPart::Text(m) if m.contains("sec.pdf") && m.contains("encrypted"))
+    );
+    assert!(
+        matches!(&r1[1], ResolvedPart::Text(m) if m.contains("book.pdf") && m.contains("5 pages"))
+    );
+    assert!(matches!(&r1[0], ResolvedPart::Binary { mime, .. } if mime == "application/pdf"));
+    assert!(
+        matches!(&r0[0], ResolvedPart::Text(m) if m.contains("old.png") && m.contains("count limit (2)"))
+    );
     Ok(())
 }
