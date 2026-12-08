@@ -1,7 +1,7 @@
 # Core Microkernel Primitives: `Bot.labels`, Single-Track `ext.*` Directory & `interface` Reflection, `ReasoningEffort` + Per-Bot Models, and `Event.idempotency_key`
 
 Artifact-Version: 1
-Status: Approved
+Status: Implemented
 
 ## Intent
 
@@ -60,4 +60,19 @@ Execute in four atomic verified commits on `main` followed by full-chain reconci
 
 ## Evidence
 
-Pending until implementation completes.
+- Decision record: [ADR 0021](../decisions/0021-core-primitives-labels-ext-directory-and-reasoning.md)
+- K4 (`Event.idempotency_key` & `expose_event_idempotency_key`):
+  - Contract & unit tests: [crates/proto/src/event.rs](../../crates/proto/src/event.rs), [crates/proto/tests/unit/event.rs](../../crates/proto/tests/unit/event.rs)
+  - SQLite & in-memory parity + conformance: [crates/storage/src/sqlite/event.rs](../../crates/storage/src/sqlite/event.rs), [crates/storage/src/in_memory/event.rs](../../crates/storage/src/in_memory/event.rs), [crates/storage/tests/integration/conformance/event_store.rs](../../crates/storage/tests/integration/conformance/event_store.rs)
+- K2 (Single-track `ext.*`, `ExtensionSupervisor`, `ExtensionManagement`, & `ControlServiceSpec.interface`):
+  - Protocol & validators: [crates/proto/src/control.rs](../../crates/proto/src/control.rs), [crates/proto/src/extension/mod.rs](../../crates/proto/src/extension/mod.rs), [crates/proto/src/wire.rs](../../crates/proto/src/wire.rs)
+  - Kernel-owned `ext.*` router, 3-source merge, `TokenRevoked` GC & `ExtensionSupervisor` port: [crates/kernel/src/gateway/control/ext.rs](../../crates/kernel/src/gateway/control/ext.rs), [crates/kernel/src/gateway/extension/supervisor.rs](../../crates/kernel/src/gateway/extension/supervisor.rs), [crates/kernel/tests/integration/gateway.rs](../../crates/kernel/tests/integration/gateway.rs)
+  - Host adapter & first-party `.with_interface(...)`: [apps/server/src/extensions/mod.rs](../../apps/server/src/extensions/mod.rs), [apps/server/src/oracle_host.rs](../../apps/server/src/oracle_host.rs), [apps/cli/src/cli/ext.rs](../../apps/cli/src/cli/ext.rs)
+- K3 (`ReasoningEffort`, `ModelSpec.supports_reasoning`, `Oracle::route_aliases`, per-Bot overrides, & SQLite `v2` migration):
+  - Enum & protocol adapters (4 vendors): [crates/proto/src/oracle.rs](../../crates/proto/src/oracle.rs), [crates/oracle/src/router.rs](../../crates/oracle/src/router.rs), [crates/oracle/tests/integration/anthropic.rs](../../crates/oracle/tests/integration/anthropic.rs), [crates/oracle/tests/integration/gemini.rs](../../crates/oracle/tests/integration/gemini.rs), [crates/oracle/tests/integration/openai_chat.rs](../../crates/oracle/tests/integration/openai_chat.rs), [crates/oracle/tests/integration/openai_responses.rs](../../crates/oracle/tests/integration/openai_responses.rs), [crates/oracle/tests/integration/router.rs](../../crates/oracle/tests/integration/router.rs)
+  - SQLite Migration `0002` & backup upgrade test: [crates/storage/src/sqlite/migrations/sql/0002_bot_labels_and_model.sql](../../crates/storage/src/sqlite/migrations/sql/0002_bot_labels_and_model.sql), [crates/storage/tests/integration/sqlite_fs.rs](../../crates/storage/tests/integration/sqlite_fs.rs)
+  - Kernel validation, Foreground `Zone 0B`, Bot overrides & compaction isolation: [crates/kernel/src/oracle.rs](../../crates/kernel/src/oracle.rs), [crates/kernel/src/bot/pool.rs](../../crates/kernel/src/bot/pool.rs), [crates/kernel/tests/integration/bot_lifecycle.rs](../../crates/kernel/tests/integration/bot_lifecycle.rs)
+- K1 (`Bot.labels`, `bot_labels` index, `ctx.bot_labels()`, & `Signal::BotUpdated`):
+  - Validators, `ExtensionId::label_prefix()`, & `Signal::BotUpdated`: [crates/proto/src/store.rs](../../crates/proto/src/store.rs), [crates/proto/src/id.rs](../../crates/proto/src/id.rs), [crates/proto/src/signal.rs](../../crates/proto/src/signal.rs), [crates/proto/tests/unit/id.rs](../../crates/proto/tests/unit/id.rs)
+  - Dual-write storage & `AND` query conformance: [crates/storage/src/sqlite/bot.rs](../../crates/storage/src/sqlite/bot.rs), [crates/storage/src/in_memory/bot.rs](../../crates/storage/src/in_memory/bot.rs), [crates/storage/tests/integration/conformance/bot_store.rs](../../crates/storage/tests/integration/conformance/bot_store.rs)
+  - Kernel guards, zero-copy `Arc` propagation, builtins, prompts, SDK `ctx.bot_labels()`, & CLI: [crates/kernel/src/bot/pool.rs](../../crates/kernel/src/bot/pool.rs), [crates/kernel/src/builtins.rs](../../crates/kernel/src/builtins.rs), [crates/sdk/src/ext/context.rs](../../crates/sdk/src/ext/context.rs), [crates/sdk/tests/integration/extension_client.rs](../../crates/sdk/tests/integration/extension_client.rs), [apps/cli/src/cli/bot.rs](../../apps/cli/src/cli/bot.rs)

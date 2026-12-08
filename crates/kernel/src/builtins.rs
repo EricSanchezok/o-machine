@@ -120,7 +120,7 @@ impl SpawnCapability {
         Self {
             spec: CapabilitySpec {
                 name: Self::NAME.to_owned(),
-                description: "Create a persistent specialist Bot with role and optional instructions, mounted capability groups, mounted skills, or initial multimodal parts".to_owned(),
+                description: "Create a persistent specialist Bot with role and optional instructions, mounted capability groups, mounted skills, model route, reasoning_effort, coordinate labels, or initial multimodal parts".to_owned(),
                 params_schema: json!({
                     "type": "object",
                     "required": ["name", "role"],
@@ -261,7 +261,7 @@ impl PatchBotCapability {
         Self {
             spec: CapabilitySpec {
                 name: Self::NAME.to_owned(),
-                description: "Partially update an existing Bot's name, role, instructions, mounted capability groups, or mounted skills (changes persist immediately and apply on its next run)".to_owned(),
+                description: "Partially update an existing Bot's name, role, instructions, model, reasoning_effort, labels, mounted capability groups, or mounted skills (changes persist immediately and apply on its next run)".to_owned(),
                 params_schema: json!({
                     "type": "object",
                     "required": ["bot_id"],
@@ -653,7 +653,7 @@ impl QueryBotsCapability {
             spec: CapabilitySpec {
                 name: Self::NAME.to_owned(),
                 description:
-                    "Inspect a specific Bot by bot_id or search/paginate Bots by status and keyword"
+                    "Inspect a specific Bot by bot_id or search/paginate Bots by status, in_roster, labels, and keyword"
                         .to_owned(),
                 params_schema: json!({
                     "type": "object",

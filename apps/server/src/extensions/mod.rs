@@ -5,7 +5,8 @@
 //! Host-side [`ExtensionHost`] supervising `<data-dir>/extensions/<id>/` processes, minting
 //! ephemeral in-memory least-privilege tokens, enforcing transactional stop-before-swap upgrades
 //! with automatic rollback, event-driven `watch` readiness probing, immediate cleanup of temporary
-//! upload blobs, deterministic uninstall wipes, and the reserved `"ext"` Control Plane namespace.
+//! upload blobs, deterministic uninstall wipes, and the [`ExtensionSupervisor`] host port
+//! attached to `kernel::gateway::Gateway`'s unified `"ext"` directory.
 //!
 //! Strictly preserves runtime `Arc` acyclicity: holds only [`Weak<Gateway>`], never a strong
 //! `Arc<Gateway>` or `Arc<Kernel>`.
@@ -82,7 +83,7 @@ enum ReadinessOutcome {
     TimedOut,
 }
 
-/// Host supervisor managing installed out-of-process extensions and serving `ext.*` RPCs.
+/// Host supervisor managing installed out-of-process extensions behind [`ExtensionSupervisor`].
 pub struct ExtensionHost {
     disk: ExtensionDiskRegistry,
     gateway: Weak<Gateway>,
