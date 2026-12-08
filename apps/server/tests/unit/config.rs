@@ -620,3 +620,82 @@ signal_max_emits_per_minute = 240
     }
     Ok(())
 }
+
+#[test]
+fn oracle_retry_section_parses_validates_and_propagates_to_oracle_config() -> TestResult {
+    let parsed = DaemonConfig::parse_toml(
+        r"
+[oracle.retry]
+max_retries_per_target = 4
+initial_delay_ms = 250
+max_delay_ms = 4000
+max_retry_after_ms = 15000
+",
+    )?;
+    parsed.validate()?;
+    let catalog = oracle::ModelCatalog::builtin();
+    let oracle_cfg = parsed.to_oracle_config_with_env(&catalog, |_| None)?;
+    assert_eq!(oracle_cfg.retry_policy.max_retries_per_target, 4);
+    assert_eq!(oracle_cfg.retry_policy.initial_delay_ms, 250);
+    assert_eq!(oracle_cfg.retry_policy.max_delay_ms, 4_000);
+    assert_eq!(oracle_cfg.retry_policy.max_retry_after_ms, 15_000);
+
+    for bad_toml in [
+        "[oracle.retry]\nmax_retries_per_target = 11\n",
+        "[oracle.retry]\ninitial_delay_ms = 5000\nmax_delay_ms = 1000\n",
+        "[oracle.retry]\nmax_retry_after_ms = 999999\n",
+    ] {
+        let cfg = DaemonConfig::parse_toml(bad_toml)?;
+        assert!(matches!(cfg.validate(), Err(ServerError::Validation(_))));
+    }
+    Ok(())
+}
+
+#[test]
+fn oracle_media_and_kernel_media_pruning_sections_parse_validate_and_propagate() -> TestResult {
+    let parsed = DaemonConfig::parse_toml(
+        r"
+[kernel]
+media_cache_ttl_secs = 600
+media_keep_recent_turns = 3
+
+[oracle.media]
+target_image_bytes = 524288
+max_image_bytes = 2097152
+max_image_edge_px = 1568
+max_pdf_bytes = 8388608
+max_pdf_pages = 50
+max_inline_blobs_per_request = 6
+max_inline_total_bytes = 8388608
+",
+    )?;
+    parsed.validate()?;
+
+    let kcfg = parsed.to_kernel_config();
+    assert_eq!(kcfg.media_cache_ttl, std::time::Duration::from_secs(600));
+    assert_eq!(kcfg.media_keep_recent_turns, 3);
+
+    let catalog = oracle::ModelCatalog::builtin();
+    let oracle_cfg = parsed.to_oracle_config_with_env(&catalog, |_| None)?;
+    assert_eq!(oracle_cfg.media_policy.target_image_bytes, 524_288);
+    assert_eq!(oracle_cfg.media_policy.max_image_bytes, 2_097_152);
+    assert_eq!(oracle_cfg.media_policy.max_image_edge_px, Some(1_568));
+    assert_eq!(oracle_cfg.media_policy.max_pdf_pages, 50);
+    assert_eq!(oracle_cfg.media_policy.max_inline_blobs_per_request, 6);
+
+    // Defaults remain omitted when rendering TOML cleanly.
+    let rendered_default = DaemonConfig::default().render_redacted_toml()?;
+    assert!(!rendered_default.contains("[oracle.media]"));
+    assert!(!rendered_default.contains("media_cache_ttl_secs"));
+
+    for bad_toml in [
+        "[oracle.media]\ntarget_image_bytes = 4000000\nmax_image_bytes = 2000000\n",
+        "[oracle.media]\nmax_image_edge_px = 16\n",
+        "[oracle.media]\nmax_pdf_pages = 0\n",
+        "[oracle.media]\nmax_inline_blobs_per_request = 500\n",
+    ] {
+        let cfg = DaemonConfig::parse_toml(bad_toml)?;
+        assert!(matches!(cfg.validate(), Err(ServerError::Validation(_))));
+    }
+    Ok(())
+}

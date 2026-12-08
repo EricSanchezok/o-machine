@@ -1,4 +1,4 @@
-# 0013 — Tape-Native, Sleep-Time Consolidated, Dual-Tier `extensions/memory` Architecture
+# 0015 — Tape-Native, Sleep-Time Consolidated, Dual-Tier `extensions/memory` Architecture
 
 ## Status
 

@@ -5,7 +5,7 @@ Status: Implemented
 
 ## Intent
 
-Deliver O-Machine's first-party hot-pluggable cognitive long-term memory extension (`extensions/memory`, package `om-ext-memory`: `extension.toml` + `oms-ext-memory` + `om-memory`) on top of `crates/sdk` and the `om-ext/0-alpha` `ExtensionPlane` ([ADR 0013](../decisions/0013-memory-extension-architecture.md), [Spec 0015](0015-declarative-extension-configuration.md)). The extension provides lifelong cross-channel personal continuity for `Foreground` and semantic-free, ACL-isolated memory banks for internal and future external/peer specialist `Bot`s while preserving prefix KV-caching, tape-native lossless provenance, declarative hot-reloadable configuration, and out-of-the-box local CPU semantic recall with zero external database or embedding API key setup.
+Deliver O-Machine's first-party hot-pluggable cognitive long-term memory extension (`extensions/memory`, package `om-ext-memory`: `extension.toml` + `oms-ext-memory` + `om-memory`) on top of `crates/sdk` and the `om-ext/0-alpha` `ExtensionPlane` ([ADR 0015](../decisions/0015-memory-extension-architecture.md), [Spec 0015](0015-declarative-extension-configuration.md)). The extension provides lifelong cross-channel personal continuity for `Foreground` and semantic-free, ACL-isolated memory banks for internal and future external/peer specialist `Bot`s while preserving prefix KV-caching, tape-native lossless provenance, declarative hot-reloadable configuration, and out-of-the-box local CPU semantic recall with zero external database or embedding API key setup.
 
 Non-goals for this milestone:
 - Adding memory logic or embedding Syscalls into `crates/kernel` or `oms`.

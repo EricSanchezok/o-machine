@@ -1096,3 +1096,296 @@ async fn remote_reconnect_disconnect_of_old_epoch_never_releases_new_epoch_lease
     drop(sess2);
     Ok(())
 }
+
+#[tokio::test]
+async fn read_blob_reloads_multimodal_media_and_keeps_opaque_binary_as_text() -> TestResult {
+    use kernel::store::BlobStore as _;
+    use proto::event::BlobData;
+
+    let h = TestHarness::new();
+    let img_id = h
+        .blobs
+        .put(BlobData::new(
+            "image/png",
+            Some("screen.png".to_owned()),
+            b"fake-png-bytes".as_slice(),
+        ))
+        .await?;
+    let zip_id = h
+        .blobs
+        .put(BlobData::new(
+            "application/zip",
+            Some("archive.zip".to_owned()),
+            b"PK\x03\x04".as_slice(),
+        ))
+        .await?;
+
+    let (session, _rx) = h.connect_channel("cli:rb-media", "cli", "tok-rb-media")?;
+    send_text_frame(&h, &session, "rb-1", "inspect both blobs").await?;
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(AssistantTurn {
+            parts: Vec::new(),
+            reasoning: Vec::new(),
+            calls: vec![
+                CapabilityCall {
+                    call_id: "img_call".to_owned(),
+                    name: "read_blob".to_owned(),
+                    args: json!({ "id": img_id.as_ref() }),
+                },
+                CapabilityCall {
+                    call_id: "zip_call".to_owned(),
+                    name: "read_blob".to_owned(),
+                    args: json!({ "id": zip_id.as_ref() }),
+                },
+            ],
+        }),
+    );
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("done")));
+    h.kernel.step().await?;
+
+    let final_req = h
+        .oracle
+        .recorded_requests()
+        .into_iter()
+        .last()
+        .ok_or("missing final request")?;
+
+    let img_parts = final_req
+        .items
+        .iter()
+        .find_map(|item| match item {
+            EventKind::CapabilityResult {
+                call_id,
+                parts,
+                is_error: false,
+            } if call_id == "img_call" => Some(parts),
+            _ => None,
+        })
+        .ok_or("missing img_call result")?;
+    assert_eq!(img_parts.len(), 2);
+    assert!(
+        img_parts[0]
+            .as_text()
+            .is_some_and(|t| t.contains("loaded media blob") && t.contains("name=screen.png"))
+    );
+    assert!(matches!(
+        &img_parts[1],
+        Part::Blob { id, mime, name }
+            if id == &img_id && mime == "image/png" && name.as_deref() == Some("screen.png")
+    ));
+
+    let zip_parts = final_req
+        .items
+        .iter()
+        .find_map(|item| match item {
+            EventKind::CapabilityResult {
+                call_id,
+                parts,
+                is_error: false,
+            } if call_id == "zip_call" => Some(parts),
+            _ => None,
+        })
+        .ok_or("missing zip_call result")?;
+    assert_eq!(zip_parts.len(), 1);
+    assert!(
+        zip_parts[0]
+            .as_text()
+            .is_some_and(|t| t.contains("[binary blob") && t.contains("application/zip"))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cold_cache_pruning_stays_monotonic_and_restores_via_read_blob() -> TestResult {
+    use kernel::store::BlobStore as _;
+    use proto::event::BlobData;
+    use proto::wire::DataClientFrame;
+
+    let mut cfg = TestHarness::default_config();
+    cfg.media_cache_ttl = Duration::from_secs(60);
+    cfg.media_keep_recent_turns = 1;
+    let h = TestHarness::with_config(cfg);
+
+    let img_id = h
+        .blobs
+        .put(BlobData::new(
+            "image/png",
+            Some("hero.png".to_owned()),
+            b"png-bytes".as_slice(),
+        ))
+        .await?;
+
+    let (session, _rx) = h.connect_channel("cli:prune", "cli", "tok-prune")?;
+
+    // Turn 1: user uploads hero.png.
+    h.kernel
+        .gateway()
+        .handle_data_frame(
+            &session,
+            DataClientFrame::Send {
+                idempotency_key: "t1".to_owned(),
+                parts: vec![
+                    Part::text("look at hero"),
+                    Part::blob(img_id.clone(), "image/png", Some("hero.png".to_owned())),
+                ],
+                priority: Priority::Normal,
+                meta: proto::Map::default(),
+            },
+        )
+        .await?;
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("looks good")));
+    h.kernel.step().await?;
+
+    // Turn 2 (warm, +10s): Turn 1's hero.png MUST remain inline to preserve Prompt Cache.
+    h.clock.advance_ms(10_000);
+    send_text_frame(&h, &session, "t2", "follow up warm").await?;
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("still cached")));
+    h.kernel.step().await?;
+
+    let req2 = h.oracle.recorded_requests().pop().ok_or("missing req 2")?;
+    assert!(
+        req2.items.iter().any(|item| matches!(
+            item,
+            EventKind::User { parts }
+                if parts.iter().any(|p| matches!(p, Part::Blob { id, .. } if id == &img_id))
+        )),
+        "warm follow-up must keep historical blob inline"
+    );
+
+    // Turn 3 (cold, +120s > 60s): Turn 1 pruned (keep_recent_turns=1 keeps Turn 2).
+    h.clock.advance_ms(120_000);
+    send_text_frame(&h, &session, "t3", "re-check hero later").await?;
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(call_turn(
+            "reload_1",
+            "read_blob",
+            json!({ "id": img_id.as_ref() }),
+        )),
+    );
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("reloaded ok")));
+    h.kernel.step().await?;
+
+    let recorded = h.oracle.recorded_requests();
+    let req3_step1 = &recorded[recorded.len() - 2];
+    let req3_step2 = &recorded[recorded.len() - 1];
+    // Step 1 of Turn 3 sees pruned placeholder instead of raw Part::Blob in Turn 1.
+    assert!(!req3_step1.items.iter().any(|item| matches!(
+        item,
+        EventKind::User { parts }
+            if parts.iter().any(|p| matches!(p, Part::Blob { .. }))
+    )));
+    assert!(req3_step1.items.iter().any(|item| matches!(
+        item,
+        EventKind::User { parts }
+            if concat_parts_text(parts).contains(img_id.as_ref())
+                && concat_parts_text(parts).contains("read_blob")
+    )));
+    // Step 2 of Turn 3 receives Part::Blob back via read_blob CapabilityResult!
+    assert!(req3_step2.items.iter().any(|item| matches!(
+        item,
+        EventKind::CapabilityResult { call_id, parts, is_error: false }
+            if call_id == "reload_1"
+                && parts.iter().any(|p| matches!(p, Part::Blob { id, .. } if id == &img_id))
+    )));
+
+    // Turn 4 (warm, +5s): monotonic watermark keeps Turn 1 pruned (no cache oscillation!).
+    h.clock.advance_ms(5_000);
+    send_text_frame(&h, &session, "t4", "another quick question").await?;
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("fast reply")));
+    h.kernel.step().await?;
+    let req4 = h.oracle.recorded_requests().pop().ok_or("missing req 4")?;
+    assert!(
+        !req4.items.iter().any(|item| matches!(
+            item,
+            EventKind::User { parts }
+                if parts.iter().any(|p| matches!(p, Part::Blob { id, .. } if id == &img_id))
+        )),
+        "warm turn after cold prune must NOT un-prune previously collapsed media"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn context_overflow_triggers_stage0_media_pruning_before_compaction() -> TestResult {
+    use kernel::OracleErrorKind;
+    use kernel::store::BlobStore as _;
+    use kernel::telemetry::Telemetry as _;
+    use proto::event::BlobData;
+    use proto::wire::DataClientFrame;
+
+    let h = TestHarness::new();
+    let img_id = h
+        .blobs
+        .put(BlobData::new(
+            "image/png",
+            Some("heavy.png".to_owned()),
+            b"heavy-img".as_slice(),
+        ))
+        .await?;
+
+    let (session, _rx) = h.connect_channel("cli:ovf-media", "cli", "tok-ovf-media")?;
+    h.kernel
+        .gateway()
+        .handle_data_frame(
+            &session,
+            DataClientFrame::Send {
+                idempotency_key: "m1".to_owned(),
+                parts: vec![
+                    Part::text("turn 1 with image"),
+                    Part::blob(img_id.clone(), "image/png", Some("heavy.png".to_owned())),
+                ],
+                priority: Priority::Normal,
+                meta: proto::Map::default(),
+            },
+        )
+        .await?;
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("ok 1")));
+    h.kernel.step().await?;
+
+    // Turn 2 hits ContextOverflow on first attempt -> Stage-0 prunes Turn 1's image and retries
+    // immediately without invoking emergency compaction!
+    send_text_frame(&h, &session, "m2", "turn 2 overflows").await?;
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::Fail(KernelError::oracle(
+            OracleErrorKind::ContextOverflow,
+            "prompt exceeds context window",
+        )),
+    );
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(text_turn("recovered via stage 0")),
+    );
+    h.kernel.step().await?;
+
+    let recorded = h.oracle.recorded_requests();
+    let retry_req = recorded.last().ok_or("missing retried request")?;
+    assert!(
+        !retry_req.items.iter().any(|item| matches!(
+            item,
+            EventKind::User { parts }
+                if parts.iter().any(|p| matches!(p, Part::Blob { id, .. } if id == &img_id))
+        )),
+        "Stage-0 overflow recovery must prune Turn 1 image before retrying"
+    );
+
+    let traces = h
+        .telemetry
+        .query_traces(0, i64::MAX, Some("runtime.recovery"), 10)
+        .await?;
+    assert!(
+        traces
+            .iter()
+            .any(|entry| entry.payload["stage"] == "prune_historical_media"),
+        "expected runtime.recovery trace with stage=prune_historical_media, got {traces:?}"
+    );
+    Ok(())
+}

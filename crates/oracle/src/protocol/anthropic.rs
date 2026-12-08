@@ -8,7 +8,6 @@
 use std::collections::BTreeMap;
 
 use kernel::oracle::{FinishReason, InferDelta, InferOutcome, InferRequest};
-use kernel::store::BlobStore;
 use kernel::{KernelError, OracleErrorKind};
 use proto::Value;
 use proto::capability::CapabilityCall;
@@ -19,32 +18,21 @@ use serde_json::json;
 
 use super::{
     DispatchTarget, PreparedHttpRequest, SseAccumulator, TokenCounts, build_endpoint_url,
-    classify_sse_stream_error, concat_system_text, deep_merge_extra, insert_header,
-    normalize_finish_reason, parse_tool_args, push_coalesced_role_parts,
+    concat_system_text, deep_merge_extra, insert_header, normalize_finish_reason, parse_tool_args,
+    push_coalesced_role_parts,
 };
-use crate::config::WireProtocol;
-use crate::media::{ResolvedPart, encode_base64, materialize_parts};
+use crate::error::{StreamErrorPayload, classify_stream_error};
+use crate::media::{RequestMediaPlan, ResolvedPart, encode_base64};
 use crate::sse::SseEvent;
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
-async fn build_anthropic_messages(
-    target: &DispatchTarget<'_>,
-    items: &[EventKind],
-    blobs: &dyn BlobStore,
-) -> kernel::Result<Vec<Value>> {
+fn build_anthropic_messages(items: &[EventKind], media: &RequestMediaPlan) -> Vec<Value> {
     let mut messages: Vec<(String, Vec<Value>)> = Vec::new();
-    for item in items {
+    for (item_idx, item) in items.iter().enumerate() {
         match item {
             EventKind::User { parts } => {
-                let resolved = materialize_parts(
-                    parts,
-                    blobs,
-                    target.model_spec,
-                    WireProtocol::Anthropic,
-                    target.max_inline_blob_bytes,
-                )
-                .await?;
+                let resolved = media.resolve_parts(item_idx, parts);
                 push_coalesced_role_parts(&mut messages, "user", encode_user_blocks(&resolved));
             }
             EventKind::Assistant(turn) => {
@@ -58,14 +46,7 @@ async fn build_anthropic_messages(
                 parts,
                 is_error,
             } => {
-                let resolved = materialize_parts(
-                    parts,
-                    blobs,
-                    target.model_spec,
-                    WireProtocol::Anthropic,
-                    target.max_inline_blob_bytes,
-                )
-                .await?;
+                let resolved = media.resolve_parts(item_idx, parts);
                 let tool_block = json!({
                     "type": "tool_result",
                     "tool_use_id": call_id,
@@ -76,16 +57,16 @@ async fn build_anthropic_messages(
             }
         }
     }
-    Ok(messages
+    messages
         .into_iter()
         .map(|(role, content)| json!({ "role": role, "content": content }))
-        .collect())
+        .collect()
 }
 
-pub(crate) async fn build_request(
+pub(crate) fn build_request(
     target: &DispatchTarget<'_>,
     req: InferRequest<'_>,
-    blobs: &dyn BlobStore,
+    media: &RequestMediaPlan,
 ) -> kernel::Result<PreparedHttpRequest> {
     let url = build_endpoint_url(&target.provider.base_url, "/messages")?;
     let mut headers = HeaderMap::new();
@@ -94,7 +75,7 @@ pub(crate) async fn build_request(
     }
     insert_header(&mut headers, "anthropic-version", ANTHROPIC_VERSION)?;
 
-    let wire_messages = build_anthropic_messages(target, &req.context.items, blobs).await?;
+    let wire_messages = build_anthropic_messages(&req.context.items, media);
 
     let model_max_output =
         u32::try_from(target.model_spec.max_output_tokens.max(1024)).unwrap_or(u32::MAX);
@@ -387,11 +368,22 @@ impl SseAccumulator for AnthropicAccumulator {
                 }
             }
             "error" => {
-                let msg = parsed
-                    .error
-                    .and_then(|e| e.message)
-                    .unwrap_or_else(|| trimmed.to_owned());
-                return Err(classify_sse_stream_error(msg));
+                let (kind, msg) = match parsed.error.as_ref() {
+                    Some(err) => (
+                        err.kind.as_deref(),
+                        err.message.as_deref().unwrap_or(trimmed),
+                    ),
+                    None => (None, trimmed),
+                };
+                return Err(classify_stream_error(
+                    &self.vendor,
+                    StreamErrorPayload {
+                        status: None,
+                        code: None,
+                        kind,
+                        message: msg,
+                    },
+                ));
             }
             _ => {}
         }
@@ -534,6 +526,8 @@ struct AnthropicUsage {
 
 #[derive(Deserialize)]
 struct AnthropicError {
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
     #[serde(default)]
     message: Option<String>,
 }

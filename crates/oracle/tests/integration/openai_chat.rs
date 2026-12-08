@@ -9,14 +9,15 @@ use std::sync::Mutex;
 
 use kernel::CancelToken;
 use kernel::oracle::{Context, FinishReason, InferDelta, InferRequest, Oracle};
+use kernel::store::BlobStore;
 use oracle::{ModelOverride, OracleConfig, OracleRouter, ProviderConfig, WireProtocol};
 use proto::capability::{CapabilityCall, CapabilitySpec, InterruptPolicy};
-use proto::event::{AssistantTurn, EventKind, Part, ReasoningBlock};
+use proto::event::{AssistantTurn, BlobData, EventKind, Part, ReasoningBlock};
 use serde_json::json;
 use storage::in_memory::InMemoryBlobStore;
 
 use crate::TestResult;
-use crate::mock_server::{MockResponse, MockServer};
+use crate::mock_server::{MockResponse, MockServer, sample_pdf_bytes, sample_png_bytes};
 
 fn sample_chat_context() -> Context {
     Context {
@@ -218,5 +219,148 @@ async fn openai_chat_preserves_tool_error_flag_and_dedups_repeated_function_name
     );
     assert_eq!(outcome.turn.calls[0].name, "get_weather");
     assert_eq!(outcome.turn.calls[0].args, json!({ "city": "Tokyo" }));
+    Ok(())
+}
+
+fn sample_tool_media_chat_context(img_id: proto::BlobId, pdf_id: proto::BlobId) -> Context {
+    let call = |id: &str, name: &str| CapabilityCall {
+        call_id: id.to_owned(),
+        name: name.to_owned(),
+        args: json!({}),
+    };
+    Context {
+        system: Vec::new(),
+        items: vec![
+            EventKind::User {
+                parts: vec![Part::text("start")],
+            },
+            EventKind::Assistant(AssistantTurn {
+                parts: Vec::new(),
+                reasoning: Vec::new(),
+                calls: vec![call("c1", "snap"), call("c2", "fetch_pdf")],
+            }),
+            EventKind::CapabilityResult {
+                call_id: "c1".to_owned(),
+                parts: vec![Part::blob(
+                    img_id.clone(),
+                    "image/png",
+                    Some("chart.png".to_owned()),
+                )],
+                is_error: false,
+            },
+            EventKind::CapabilityResult {
+                call_id: "c2".to_owned(),
+                parts: vec![Part::blob(
+                    pdf_id,
+                    "application/pdf",
+                    Some("spec.pdf".to_owned()),
+                )],
+                is_error: false,
+            },
+            EventKind::User {
+                parts: vec![Part::text("also check footer")],
+            },
+            EventKind::Assistant(AssistantTurn {
+                parts: Vec::new(),
+                reasoning: Vec::new(),
+                calls: vec![call("c3", "snap_tail")],
+            }),
+            EventKind::CapabilityResult {
+                call_id: "c3".to_owned(),
+                parts: vec![Part::blob(img_id, "image/png", Some("tail.png".to_owned()))],
+                is_error: false,
+            },
+        ],
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn openai_chat_bridges_parallel_tool_media_and_coalesces_following_user_turns() -> TestResult
+{
+    let server = MockServer::start(vec![MockResponse::sse(&[
+        "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    ])])
+    .await?;
+
+    let mut cfg = OracleConfig::default();
+    cfg.providers.insert(
+        "openai".to_owned(),
+        ProviderConfig::new(
+            WireProtocol::OpenAiChat,
+            server.url(),
+            Some("sk".to_owned()),
+        ),
+    );
+    let router = OracleRouter::new(cfg)?;
+    let blobs = InMemoryBlobStore::new();
+    let img_id = blobs
+        .put(BlobData::new(
+            "image/png",
+            Some("chart.png".to_owned()),
+            sample_png_bytes(8, 8),
+        ))
+        .await?;
+    let pdf_id = blobs
+        .put(BlobData::new(
+            "application/pdf",
+            Some("spec.pdf".to_owned()),
+            sample_pdf_bytes(1),
+        ))
+        .await?;
+    let ctx = sample_tool_media_chat_context(img_id, pdf_id);
+    let cancel = CancelToken::new();
+    let _ = router
+        .infer(
+            InferRequest {
+                model: "openai/gpt-5.6",
+                context: &ctx,
+                capabilities: &[],
+                temperature: None,
+                max_tokens: None,
+                reasoning_effort: None,
+                extra: None,
+            },
+            &blobs,
+            &cancel,
+            &|_| {},
+        )
+        .await?;
+
+    let body = server.recorded()[0].json_body()?;
+    let msgs = body["messages"].as_array().ok_or("missing messages")?;
+    let roles: Vec<&str> = msgs.iter().filter_map(|m| m["role"].as_str()).collect();
+    assert_eq!(
+        roles,
+        vec![
+            "user",
+            "assistant",
+            "tool",
+            "tool",
+            "user",
+            "assistant",
+            "tool",
+            "user"
+        ]
+    );
+
+    let coalesced = msgs[4]["content"]
+        .as_array()
+        .ok_or("expected array content in coalesced user msg")?;
+    assert_eq!(coalesced.len(), 5);
+    assert!(
+        coalesced[0]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("call_id=c1"))
+    );
+    assert_eq!(coalesced[1]["type"], "image_url");
+    assert!(
+        coalesced[2]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("call_id=c2"))
+    );
+    assert_eq!(coalesced[3]["type"], "file");
+    assert_eq!(coalesced[4]["text"], "also check footer");
+    assert_eq!(msgs[7]["content"][1]["type"], "image_url");
     Ok(())
 }

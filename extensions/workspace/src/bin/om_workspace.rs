@@ -16,12 +16,7 @@ async fn main() -> ExitCode {
     let cli = WorkspaceCli::parse();
     let json_mode = cli.target.is_json(is_json_env_set());
     if let Err(err) = dispatch(cli).await {
-        print_cli_error(
-            json_mode,
-            "workspace_error",
-            &err.to_string(),
-            detect_color_mode(),
-        );
+        print_cli_error(json_mode, err.code(), &err.to_string(), detect_color_mode());
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS

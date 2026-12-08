@@ -8,14 +8,14 @@
 use kernel::CancelToken;
 use kernel::oracle::{Context, FinishReason, InferRequest, Oracle};
 use kernel::store::BlobStore;
-use oracle::{OracleConfig, OracleRouter, ProviderConfig, WireProtocol};
+use oracle::{MediaPolicy, OracleConfig, OracleRouter, ProviderConfig, WireProtocol};
 use proto::capability::{CapabilitySpec, InterruptPolicy};
 use proto::event::{AssistantTurn, BlobData, EventKind, Part, ReasoningBlock};
 use serde_json::json;
 use storage::in_memory::InMemoryBlobStore;
 
 use crate::TestResult;
-use crate::mock_server::{MockResponse, MockServer};
+use crate::mock_server::{MockResponse, MockServer, sample_pdf_bytes, sample_png_bytes};
 
 fn sample_anthropic_context(pdf_id: proto::BlobId) -> Context {
     Context {
@@ -79,7 +79,7 @@ async fn anthropic_injects_cache_breakpoints_materializes_pdf_and_preserves_thin
         .put(BlobData::new(
             "application/pdf",
             Some("q4.pdf".to_owned()),
-            b"%PDF-mock".as_slice(),
+            sample_pdf_bytes(1),
         ))
         .await?;
 
@@ -217,6 +217,106 @@ async fn anthropic_respects_model_max_output_tokens_and_emits_initial_thinking()
     assert_eq!(
         outcome.turn.reasoning[0].text.as_deref(),
         Some("seed thought + more")
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn anthropic_live_media_policy_enforces_reverse_order_budget_across_user_and_tool_results()
+-> TestResult {
+    let server = MockServer::start(vec![MockResponse::sse(&[
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":20}}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"ok\"}}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}\n\n",
+    ])])
+    .await?;
+
+    let mut cfg = OracleConfig::default();
+    cfg.providers.insert(
+        "anthropic".to_owned(),
+        ProviderConfig::new(
+            WireProtocol::Anthropic,
+            server.url(),
+            Some("sk-ant".to_owned()),
+        ),
+    );
+    let router = OracleRouter::new(cfg)?;
+    router.set_media_policy(MediaPolicy {
+        max_inline_blobs_per_request: 1,
+        ..MediaPolicy::default()
+    })?;
+
+    let blobs = InMemoryBlobStore::new();
+    let old_pdf = blobs
+        .put(BlobData::new(
+            "application/pdf",
+            Some("old.pdf".to_owned()),
+            sample_pdf_bytes(1),
+        ))
+        .await?;
+    let new_img = blobs
+        .put(BlobData::new(
+            "image/png",
+            Some("latest.png".to_owned()),
+            sample_png_bytes(8, 8),
+        ))
+        .await?;
+
+    let ctx = Context {
+        system: Vec::new(),
+        items: vec![
+            EventKind::User {
+                parts: vec![Part::blob(
+                    old_pdf,
+                    "application/pdf",
+                    Some("old.pdf".to_owned()),
+                )],
+            },
+            EventKind::Assistant(AssistantTurn {
+                parts: vec![Part::text("calling")],
+                reasoning: Vec::new(),
+                calls: Vec::new(),
+            }),
+            EventKind::CapabilityResult {
+                call_id: "t1".to_owned(),
+                parts: vec![Part::blob(
+                    new_img,
+                    "image/png",
+                    Some("latest.png".to_owned()),
+                )],
+                is_error: false,
+            },
+        ],
+    };
+    let cancel = CancelToken::new();
+    let _ = router
+        .infer(
+            InferRequest {
+                model: "anthropic/claude-sonnet-4-6",
+                context: &ctx,
+                capabilities: &[],
+                temperature: None,
+                max_tokens: None,
+                reasoning_effort: None,
+                extra: None,
+            },
+            &blobs,
+            &cancel,
+            &|_| {},
+        )
+        .await?;
+
+    let body = server.recorded()[0].json_body()?;
+    // Older User PDF degraded to text placeholder; newer tool_result image won the 1-blob budget!
+    assert_eq!(body["messages"][0]["content"][0]["type"], "text");
+    assert!(
+        body["messages"][0]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("old.pdf") && t.contains("count limit (1)"))
+    );
+    assert_eq!(
+        body["messages"][2]["content"][0]["content"][0]["type"],
+        "image"
     );
     Ok(())
 }

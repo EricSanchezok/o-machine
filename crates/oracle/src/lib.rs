@@ -11,6 +11,7 @@ pub mod error;
 pub mod media;
 pub mod probe;
 mod protocol;
+pub mod retry;
 pub mod router;
 pub mod sse;
 
@@ -19,8 +20,8 @@ pub use catalog::{
     discover_providers_from_env, discover_providers_from_process_env,
 };
 pub use config::{
-    DEFAULT_CONNECT_TIMEOUT, DEFAULT_MAX_INLINE_BLOB_BYTES, DEFAULT_REQUEST_TIMEOUT, ModelOverride,
-    ModelPricing, OracleConfig, ProviderConfig, RouteConfig, RouteTarget, WireProtocol,
+    DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, MediaPolicy, ModelOverride, ModelPricing,
+    OracleConfig, ProviderConfig, RetryPolicy, RouteConfig, RouteTarget, WireProtocol,
 };
 pub use probe::{DEFAULT_PROBE_TIMEOUT, ProbeReport};
 pub use router::OracleRouter;
