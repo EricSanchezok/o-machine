@@ -1,0 +1,91 @@
+# syntax=docker/dockerfile:1.7
+# Isolated O-Machine Browser Automation Sidecar (`oms-ext-browser`) multi-stage image.
+#
+# Bundles:
+#   - Pure-Rust `oms-ext-browser` Extension Plane daemon (`host` feature only)
+#   - Pinned, SHA-256-verified `pinchtab` (`v0.15.2`, MIT) headless browser control server
+#   - System Debian `chromium` + CJK (`fonts-noto-cjk`) and Liberation fonts
+#
+# Connects to `oms` over Extension Plane (`WS /v1/extension`) using a least-privilege
+# file-mounted secret (`--token-file /run/secrets/browser_token`) and derives vault &
+# state encryption keys from `--master-key-file /run/secrets/browser_master_key`.
+#
+# Optional build-time mirror overrides (defaults stay global upstream for CI):
+#   docker build -f deploy/Dockerfile.browser --build-arg APT_MIRROR=mirrors.aliyun.com .
+
+ARG RUST_VERSION=1.98
+ARG RUST_IMAGE=rust:${RUST_VERSION}-bookworm
+ARG DEBIAN_IMAGE=debian:bookworm-slim
+
+FROM ${RUST_IMAGE} AS builder
+
+ARG TARGETARCH
+WORKDIR /src
+
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY apps ./apps
+COPY extensions ./extensions
+
+RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git \
+    --mount=type=cache,id=cargo-target-browser-${TARGETARCH},target=/src/target,sharing=locked \
+    cargo build --release --locked --package om-ext-browser --bin oms-ext-browser --no-default-features --features host \
+    && cp /src/target/release/oms-ext-browser /usr/local/bin/oms-ext-browser
+
+FROM ${DEBIAN_IMAGE} AS runtime
+
+ARG TARGETARCH
+ARG APT_MIRROR=
+ARG PINCHTAB_VERSION=0.15.2
+ARG PINCHTAB_BASE_URL=https://github.com/pinchtab/pinchtab/releases/download/v${PINCHTAB_VERSION}
+ARG PINCHTAB_SHA256_AMD64=0bb4f97a1c92f94bcdbadffc39dc6985a4757c88a77876bbcb42142191e8202d
+ARG PINCHTAB_SHA256_ARM64=e3343f84d1fffd430821eaa5d509ad454418a09b516b07eff81f6bb5266052ff
+
+LABEL org.opencontainers.image.title="o-machine-browser" \
+      org.opencontainers.image.description="Isolated O-Machine headless Chromium automation sidecar (oms-ext-browser + PinchTab)" \
+      org.opencontainers.image.source="https://github.com/EricSanchezok/o-machine" \
+      org.opencontainers.image.licenses="MPL-2.0"
+
+RUN if [ -n "${APT_MIRROR}" ]; then \
+      for f in /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources; do \
+        [ -f "$f" ] && sed -i "s|deb.debian.org|${APT_MIRROR}|g; s|security.debian.org|${APT_MIRROR}|g" "$f"; \
+      done; \
+    fi \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates tzdata curl procps \
+        chromium fonts-noto-cjk fonts-liberation \
+    && rm -rf /var/lib/apt/lists/* \
+    && case "${TARGETARCH}" in \
+        amd64) PT_ARCH="amd64"; PT_SHA="${PINCHTAB_SHA256_AMD64}" ;; \
+        arm64) PT_ARCH="arm64"; PT_SHA="${PINCHTAB_SHA256_ARM64}" ;; \
+        *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+       esac \
+    && curl -fsSL "${PINCHTAB_BASE_URL}/pinchtab-linux-${PT_ARCH}" -o /usr/local/bin/pinchtab \
+    && echo "${PT_SHA}  /usr/local/bin/pinchtab" | sha256sum -c - \
+    && chmod 0755 /usr/local/bin/pinchtab \
+    && groupadd --gid 10001 omachine \
+    && useradd --uid 10001 --gid 10001 --home-dir /home/omachine --shell /bin/sh --create-home omachine \
+    && install -d -m 0700 -o 10001 -g 10001 /var/lib/om-browser /var/lib/om-browser/profiles /var/lib/om-browser/states /var/lib/om-browser/pinchtab
+
+COPY --from=builder /usr/local/bin/oms-ext-browser /usr/local/bin/oms-ext-browser
+
+ENV OMACHINE_BROWSER_DATA_DIR=/var/lib/om-browser \
+    OMACHINE_BROWSER_SOURCE_ID=node:browser \
+    OMACHINE_BROWSER_PINCHTAB_BIN=/usr/local/bin/pinchtab \
+    OMACHINE_BROWSER_CHROME_BIN=/usr/bin/chromium \
+    OMACHINE_BROWSER_CHROMIUM_NO_SANDBOX=true
+
+USER 10001:10001
+WORKDIR /var/lib/om-browser
+VOLUME ["/var/lib/om-browser"]
+STOPSIGNAL SIGTERM
+
+# Build-time ABI & non-root smoke check across amd64/arm64.
+RUN /usr/local/bin/oms-ext-browser --version \
+    && /usr/local/bin/pinchtab --version \
+    && /usr/bin/chromium --version
+
+ENTRYPOINT ["/usr/local/bin/oms-ext-browser"]
+CMD ["serve"]

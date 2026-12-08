@@ -32,6 +32,7 @@ o-machine/
 │   ├── scheduler/          # Persistent cron & reminder component (schedule capabilities + StateStore)
 │   ├── mcp/                # First-party hot-pluggable MCP 2025-11-25/2026 adapter extension (package `om-ext-mcp`, `extension.toml` + `oms-ext-mcp` + `om-mcp`, tools + SEP-2640 skills + headless OAuth 2.1, zero compile-time coupling to `oms`/`om`/`kernel`)
 │   ├── workspace/          # First-party hot-pluggable workspace execution & binary blob-bridging extension (package `om-ext-workspace`, `extension.toml` + `oms-ext-workspace` + `om-workspace`, 4-tool Bot surface `exec`/`proc`/`pull_blob`/`push_blob`, Cloud Linux Sidecar Landlock + `oom_score_adj` hardening, zero compile-time coupling to `oms`/`om`/`kernel`)
+│   ├── browser/            # First-party hot-pluggable headless Chromium automation extension (package `om-ext-browser`, `extension.toml` + `oms-ext-browser` + `om-browser`, 6-tool Bot surface `open`/`snapshot`/`act`/`download`/`inspect`/`handoff`, `BeforeInfer` `Zone 3A` live tab awareness, HKDF + `XChaCha20-Poly1305` credential vault & state snapshots, supervised `PinchTab` backend behind `BrowserBackend`, zero compile-time coupling to `oms`/`om`/`kernel`)
 │   ├── channels/           # Messaging channel bridges (Feishu, Telegram, webhooks, etc.)
 │   └── device/             # Standard device node capabilities (shell, fs, screen, CUA)
 ├── apps/                   # Shippable multi-platform executables and client surfaces (multi-language)
@@ -40,7 +41,7 @@ o-machine/
 │   ├── node/               # Cross-platform lightweight device node daemon (binary `omn`, outbound Extension Plane)
 │   ├── voice/              # Full-duplex realtime voice bridge (e.g. LiveKit / Pipecat)
 │   └── web · desktop · mobile  # Multi-platform visual & companion surfaces
-├── deploy/                 # Production multi-stage Dockerfiles (`Dockerfile.oms`, `Dockerfile.workspace`), Compose presets (`docker-compose.yml`, `docker-compose.standard.yml`), `Caddyfile`, `systemd`/`launchd` units, and cloud quickstart guide
+├── deploy/                 # Production multi-stage Dockerfiles (`Dockerfile.oms`, `Dockerfile.workspace`, `Dockerfile.browser`), Compose presets (`docker-compose.yml`, `docker-compose.standard.yml`, `docker-compose.browser.yml`), `Caddyfile`, `systemd`/`launchd` units, and cloud quickstart guide
 ├── docs/                   # Architecture map, testing policy, specs, MADR decisions, postmortems
 └── scripts/                # Deterministic repository governance gates and pure-Node extension packager (`build-extension-bundle.mjs`)
 ```
