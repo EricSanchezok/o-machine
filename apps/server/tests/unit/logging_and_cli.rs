@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use clap::{CommandFactory as _, Parser as _};
 use o_machine_server::cli::init::{
-    OnboardingMode, format_serve_launch_command, resolve_onboarding_mode,
+    InitFlow, OnboardingMode, format_serve_launch_command, resolve_onboarding_mode,
     validate_recovery_key_file_path, write_recovery_key_file_0600,
 };
 use o_machine_server::cli::{Cli, Command};
@@ -101,26 +101,18 @@ fn resolve_onboarding_mode_covers_tty_and_flag_precedence() -> TestResult {
 }
 
 #[test]
-fn server_cli_parser_supports_pair_flags_and_rejects_conflicts() -> TestResult {
+fn server_cli_parser_enforces_conflicts_and_automation_flags() -> TestResult {
     Cli::command().debug_assert();
 
-    let parsed = Cli::try_parse_from(["oms", "serve", "--pair"])?;
-    assert!(matches!(parsed.command, Command::Serve(ref s) if s.pair && !s.no_pair));
-
-    let parsed = Cli::try_parse_from(["oms", "serve", "--no-pair"])?;
-    assert!(matches!(parsed.command, Command::Serve(ref s) if !s.pair && s.no_pair));
-
     assert!(Cli::try_parse_from(["oms", "serve", "--pair", "--no-pair"]).is_err());
+    assert!(
+        Cli::try_parse_from(["oms", "init", "--flow", "quickstart", "--non-interactive"]).is_err()
+    );
 
-    let serve_rec = Cli::try_parse_from([
-        "oms",
-        "serve",
-        "--recovery-key-file",
-        "/tmp/om-recovery.key",
-    ])?;
+    let quick = Cli::try_parse_from(["oms", "init", "--flow", "quickstart"])?;
     assert!(matches!(
-        serve_rec.command,
-        Command::Serve(ref s) if s.recovery_key_file == Some(PathBuf::from("/tmp/om-recovery.key"))
+        quick.command,
+        Command::Init(ref i) if i.flow == Some(InitFlow::Quickstart) && !i.has_explicit_automation_flags()
     ));
 
     let init_rec = Cli::try_parse_from([

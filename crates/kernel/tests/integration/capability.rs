@@ -881,27 +881,6 @@ async fn oversized_part_data_offloads_to_json_blob_and_reads_via_read_blob() -> 
 }
 
 #[tokio::test]
-async fn send_talk_and_spawn_schemas_share_multimodal_part_variants() -> TestResult {
-    let h = TestHarness::new();
-    let specs = h.kernel.capabilities().foreground_capabilities();
-    for name in ["send", "talk", "spawn"] {
-        let spec = specs
-            .iter()
-            .find(|s| s.name == name)
-            .ok_or_else(|| format!("missing '{name}' builtin spec"))?;
-        let variants = spec.params_schema["properties"]["parts"]["items"]["oneOf"]
-            .as_array()
-            .ok_or_else(|| format!("'{name}' params_schema missing parts.items.oneOf"))?;
-        let consts: Vec<&str> = variants
-            .iter()
-            .filter_map(|v| v["properties"]["type"]["const"].as_str())
-            .collect();
-        assert_eq!(consts, vec!["text", "blob", "data"]);
-    }
-    Ok(())
-}
-
-#[tokio::test]
 async fn read_blob_at_or_past_eof_returns_clean_eof_without_panicking() -> TestResult {
     use kernel::store::BlobStore as _;
     use proto::event::BlobData;

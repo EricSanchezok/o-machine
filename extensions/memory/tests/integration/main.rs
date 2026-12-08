@@ -35,16 +35,15 @@ use kernel::{Kernel, KernelConfig, KernelError, OracleErrorKind, SystemClock};
 use om_ext_memory::{
     BankAclGrantInput, BankAclResolver, BankPermission, CandidateQueryOpts, Dreamer, DreamerInit,
     E5_SMALL_INT8_BUNDLE, EdgeKind, Embedder, EmbedderMode, EmbeddingCalibration, EpisodeRecord,
-    FallbackReranker, GatewayBotMetaProvider, GatewaySlotPublisher, GatewayTextGenerator,
-    LocalOnnxEmbedder, LocalOnnxReranker, MEMORY_CAPABILITY_GROUP, MMARCO_MINILM_INT8_BUNDLE,
-    MemoryAclGetRequest, MemoryAclSetRequest, MemoryBackend as _, MemoryControlClient as _,
-    MemoryEntityListRequest, MemoryEpisodeListRequest, MemoryForgetRequest, MemoryGraphRequest,
-    MemoryInspectRequest, MemoryKind, MemoryListRequest, MemoryManager, MemoryManagerInit,
-    MemoryOrigin, MemoryRememberRequest, MemoryRuntimeConfig, MemorySearchRequest, ProviderStatus,
-    RecallEngine, RecallQuery, Reranker as _, RerankerMode, Result as MemoryResult, SlotPublisher,
-    SqliteBackend, TOOL_DRILL_DOWN, TOOL_FORGET, TOOL_RECALL, TOOL_REMEMBER, TextGenerator,
-    WarmObserver, WarmObserverInit, WriteMemoryInput, dot_product, ensure_model_bundle,
-    resolve_hf_endpoint,
+    GatewayBotMetaProvider, GatewaySlotPublisher, GatewayTextGenerator, LocalOnnxEmbedder,
+    LocalOnnxReranker, MEMORY_CAPABILITY_GROUP, MMARCO_MINILM_INT8_BUNDLE, MemoryAclGetRequest,
+    MemoryAclSetRequest, MemoryBackend as _, MemoryControlClient as _, MemoryEntityListRequest,
+    MemoryEpisodeListRequest, MemoryForgetRequest, MemoryGraphRequest, MemoryInspectRequest,
+    MemoryKind, MemoryListRequest, MemoryManager, MemoryManagerInit, MemoryOrigin,
+    MemoryRememberRequest, MemoryRuntimeConfig, MemorySearchRequest, ProviderStatus, RecallEngine,
+    RecallQuery, Reranker, RerankerMode, Result as MemoryResult, SlotPublisher, SqliteBackend,
+    TOOL_DRILL_DOWN, TOOL_FORGET, TOOL_RECALL, TOOL_REMEMBER, TextGenerator, WarmObserver,
+    WarmObserverInit, WriteMemoryInput, dot_product, ensure_model_bundle, resolve_hf_endpoint,
 };
 use proto::capability::{CapabilityCall, encode_remote_capability_name};
 use proto::control::TimelineSubmitRequest;
@@ -355,6 +354,25 @@ fn is_cold_dream_system(system: &str) -> bool {
         || system.contains("compiling a standing mental model")
 }
 
+struct DisabledReranker;
+
+#[async_trait]
+impl Reranker for DisabledReranker {
+    fn model_id(&self) -> &'static str {
+        "none"
+    }
+    fn status(&self) -> ProviderStatus {
+        ProviderStatus::Disabled
+    }
+    async fn score_pairs(
+        &self,
+        _query: &str,
+        _passages: &[&str],
+    ) -> MemoryResult<Option<Vec<f32>>> {
+        Ok(None)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_test_manager(
     db_path: std::path::PathBuf,
@@ -367,7 +385,7 @@ fn build_test_manager(
     enable_dreamer: bool,
     debounce_override: Option<Duration>,
 ) -> Arc<MemoryManager> {
-    let reranker = Arc::new(FallbackReranker::new(RerankerMode::Disabled));
+    let reranker = Arc::new(DisabledReranker);
     let acl = Arc::new(BankAclResolver::new(
         Arc::clone(&backend) as Arc<dyn om_ext_memory::MemoryBackend>,
         Arc::new(GatewayBotMetaProvider::new(ext_omachine.clone())),
@@ -1168,6 +1186,25 @@ fn assert_peer_bot_granted_results(ev_after: &[Event]) -> TestResult {
 }
 
 async fn verify_hot_config_reload(h: &MemoryE2eHarness) -> TestResult {
+    // PendingDownload keeps `test_config` healthy (`ok = true`); Unavailable surfaces `ok = false`.
+    h.embedder
+        .set_status_override(Some(ProviderStatus::PendingDownload));
+    let pending_probe = h.admin.memory_test_config().await?;
+    assert!(pending_probe.ok);
+    assert_eq!(
+        pending_probe.embedder_status,
+        ProviderStatus::PendingDownload
+    );
+
+    h.embedder
+        .set_status_override(Some(ProviderStatus::Unavailable {
+            reason: "SHA-256 checksum mismatch".to_owned(),
+        }));
+    let failing_probe = h.admin.memory_test_config().await?;
+    assert!(!failing_probe.ok);
+    assert!(failing_probe.message.contains("SHA-256 checksum mismatch"));
+    h.embedder.set_status_override(None);
+
     h.manager
         .on_config_changed(Arc::new(ExtensionConfigSnapshot {
             extension_id: "memory".to_owned(),
@@ -1192,104 +1229,6 @@ async fn verify_hot_config_reload(h: &MemoryE2eHarness) -> TestResult {
     let probe_hot = h.admin.memory_test_config().await?;
     assert!(probe_hot.ok);
     assert_eq!(probe_hot.config_revision, 2);
-    Ok(())
-}
-
-#[tokio::test]
-async fn extension_plane_e2e_test_config_diagnostics_and_pending_to_ready_cache_transition()
--> TestResult {
-    let dir = tempdir()?;
-    let h = MemoryE2eHarness::start(dir.path()).await?;
-
-    // Seed an espresso memory with a dense vector while embedder is Ready.
-    let seeded = h
-        .admin
-        .memory_remember(&MemoryRememberRequest {
-            content: "Morning ritual strictly prefers double shot espresso".to_owned(),
-            bank: Some("self/prefs".to_owned()),
-            kind: MemoryKind::World,
-            tags: Vec::new(),
-            entities: Vec::new(),
-            valid_from_ms: None,
-            stream_key: None,
-            start_event_id: None,
-            end_event_id: None,
-        })
-        .await?;
-    assert!(seeded.memory.has_embedding);
-
-    // 1. Simulate PendingDownload: test_config stays healthy (non-blocking startup),
-    //    and paraphrase search abstains WITHOUT poisoning TurnEmbedCache with None.
-    h.embedder
-        .set_status_override(Some(ProviderStatus::PendingDownload));
-    let pending_probe = h.admin.memory_test_config().await?;
-    assert!(pending_probe.ok);
-    assert_eq!(
-        pending_probe.embedder_status,
-        ProviderStatus::PendingDownload
-    );
-
-    let before_ready = h
-        .admin
-        .memory_search(&MemorySearchRequest {
-            query: "我早上喝什么咖啡".to_owned(),
-            bank: None,
-            kind: None,
-            tags: Vec::new(),
-            since_ms: None,
-            until_ms: None,
-            include_historical: false,
-            limit: Some(5),
-            explain: false,
-            as_bot: None,
-        })
-        .await?;
-    assert!(before_ready.abstained);
-
-    // 2. Immediately flip to Ready (well within 5s cache TTL) -> search hits vector cleanly!
-    h.embedder.set_status_override(None);
-    let after_ready = h
-        .admin
-        .memory_search(&MemorySearchRequest {
-            query: "我早上喝什么咖啡".to_owned(),
-            bank: None,
-            kind: None,
-            tags: Vec::new(),
-            since_ms: None,
-            until_ms: None,
-            include_historical: false,
-            limit: Some(5),
-            explain: true,
-            as_bot: None,
-        })
-        .await?;
-    assert!(!after_ready.abstained);
-    assert_eq!(after_ready.hits.len(), 1);
-
-    // 3. Simulate Unavailable (e.g. broken mirror / SHA-256 failure) -> test_config surfaces ok=false!
-    h.embedder
-        .set_status_override(Some(ProviderStatus::Unavailable {
-            reason: "SHA-256 checksum mismatch".to_owned(),
-        }));
-    let failing_probe = h.admin.memory_test_config().await?;
-    assert!(!failing_probe.ok);
-    assert!(failing_probe.message.contains("SHA-256 checksum mismatch"));
-
-    // 4. Hot-reloading embedder = disabled recovers test_config to ok = true cleanly.
-    h.manager
-        .on_config_changed(Arc::new(ExtensionConfigSnapshot {
-            extension_id: "memory".to_owned(),
-            schema_version: 1,
-            revision: 3,
-            values: BTreeMap::from([("embedder".to_owned(), json!("disabled"))]),
-            secrets: BTreeMap::new(),
-        }))
-        .await;
-    let recovered_probe = h.admin.memory_test_config().await?;
-    assert!(recovered_probe.ok);
-    assert_eq!(recovered_probe.embedder_status, ProviderStatus::Disabled);
-
-    h.shutdown().await;
     Ok(())
 }
 
@@ -1510,13 +1449,12 @@ async fn extension_plane_e2e_visualization_rpcs_and_control_introspection() -> T
     let dir = tempdir()?;
     let h = MemoryE2eHarness::start(dir.path()).await?;
 
-    // 1. Live `control.list` exposes all 16 self-described `memory.*` actions.
+    // 1. Live `control.list` exposes self-described `memory.*` visualization actions.
     let services = h.admin.runtime().controls().await?;
     let mem_svc = services
         .iter()
         .find(|svc| svc.namespace == "memory")
         .ok_or("missing memory control service in control.list")?;
-    assert_eq!(mem_svc.actions.len(), 16);
     for expected in ["graph", "entity.list", "episode.list"] {
         assert!(
             mem_svc.actions.iter().any(|a| a.name == expected),

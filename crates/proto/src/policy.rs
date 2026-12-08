@@ -57,13 +57,6 @@ pub enum PolicyRule<S> {
 }
 
 impl<S> PolicyRule<S> {
-    /// Constructs a rule permitting every eligible item (`All { deny: [] }`).
-    #[inline]
-    #[must_use]
-    pub const fn allow_all() -> Self {
-        Self::All { deny: Vec::new() }
-    }
-
     /// Constructs a least-privilege rule permitting zero items (`AllowOnly { allow: [], deny: [] }`).
     #[inline]
     #[must_use]
@@ -490,15 +483,6 @@ impl BotPolicy {
         self.layers
             .values()
             .all(|layer| layer.capabilities.is_none())
-    }
-
-    /// Returns `true` when no layer restricts `HookPoint::BeforeInfer` hooks.
-    #[inline]
-    #[must_use]
-    pub fn is_unrestricted_before_infer_hooks(&self) -> bool {
-        self.layers
-            .values()
-            .all(|layer| layer.before_infer_hooks.is_none())
     }
 
     /// Returns `true` when no layer restricts `StaticSlot` inheritance.

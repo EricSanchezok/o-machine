@@ -184,9 +184,7 @@ impl OracleHost {
         Self::with_catalog_url(router, baseline, state, secrets, MODELS_DEV_API_URL)
     }
 
-    /// Creates an [`OracleHost`] using an explicit `models.dev`-compatible catalog URL (e.g.
-    /// private mirror or local loopback mock in tests).
-    pub fn with_catalog_url(
+    fn with_catalog_url(
         router: Arc<OracleRouter>,
         baseline: OracleBaseline,
         state: Arc<dyn StateStore>,

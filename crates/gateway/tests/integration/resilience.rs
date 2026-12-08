@@ -141,7 +141,7 @@ async fn inject_offline_outbound_reply(rig: &GatewayTestRig, reply_text: &str) -
     )));
     rig.oracle.push(ScriptedStep::turn(text_turn("done-2")));
 
-    let (offline_session, _rx) = rig.kernel.gateway().connect_data(
+    let (offline_session, mut offline_rx) = rig.kernel.gateway().connect_data(
         TOKEN_DATA,
         Source::new(SourceId::new("cli:alice")?, "cli-other"),
     )?;
@@ -157,8 +157,37 @@ async fn inject_offline_outbound_reply(rig: &GatewayTestRig, reply_text: &str) -
             },
         )
         .await?;
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    timeout_op("offline turn finished", async {
+        while let Some(frame) = offline_rx.recv().await {
+            if matches!(
+                frame,
+                DataServerFrame::Stream {
+                    frame: proto::event::StreamFrame::End { .. },
+                    ..
+                }
+            ) {
+                break;
+            }
+        }
+    })
+    .await?;
     offline_session.disconnect();
+    Ok(())
+}
+
+async fn wait_for_capability(rig: &GatewayTestRig, name: &str) -> TestResult {
+    timeout_op("capability mounted after reconnect", async {
+        while !rig
+            .kernel
+            .capabilities()
+            .online_capabilities()
+            .iter()
+            .any(|c| c.name == name)
+        {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await?;
     Ok(())
 }
 
@@ -218,7 +247,8 @@ async fn resilient_extension_client_re_registers_after_server_restart() -> TestR
             break;
         }
     }
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    // Confirm re-registered capability is live in the registry before triggering Foreground.
+    wait_for_capability(&rig, "ext_macbook_edge__ping_edge").await?;
 
     // Dispatch a Foreground turn calling the re-registered `ext_macbook_edge__ping_edge` capability.
     rig.oracle.push(ScriptedStep::turn(call_turn(

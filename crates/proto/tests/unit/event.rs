@@ -44,9 +44,14 @@ fn part_golden_wire_shapes_round_trip() -> TestResult {
     );
 
     let data = Part::data("approval_request", json!({ "call_id": "c_1" }));
-    let encoded = serde_json::to_string(&data)?;
-    let decoded: Part = serde_json::from_str(&encoded)?;
-    assert_eq!(decoded, data);
+    assert_eq!(
+        serde_json::to_value(&data)?,
+        json!({
+            "type": "data",
+            "kind": "approval_request",
+            "payload": { "call_id": "c_1" }
+        })
+    );
     Ok(())
 }
 

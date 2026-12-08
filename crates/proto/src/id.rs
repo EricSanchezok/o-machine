@@ -440,18 +440,6 @@ impl ExtensionId {
     pub fn secret_namespace(&self) -> &str {
         &self.0
     }
-
-    /// Derives the companion CLI executable filename (`"om-<id>"`).
-    #[must_use]
-    pub fn cli_binary_name(&self) -> String {
-        format!("om-{}", self.0)
-    }
-
-    /// Derives the conventional server-side extension executable filename (`"oms-ext-<id>"`).
-    #[must_use]
-    pub fn daemon_binary_name(&self) -> String {
-        format!("oms-ext-{}", self.0)
-    }
 }
 
 impl fmt::Debug for ExtensionId {

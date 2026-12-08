@@ -368,12 +368,21 @@ fn referenced_blob_ids(kind: &EventKind) -> BTreeSet<BlobId> {
         .collect()
 }
 
-fn stream_dedup_scope(stream: &EventStream) -> String {
-    match stream {
-        EventStream::Foreground => "fg".to_owned(),
-        EventStream::Bot(id) => format!("bot:{id}"),
-        EventStream::Channel(id) => format!("ch:{id}"),
+fn timeline_dedup_scope(timeline: Timeline<'_>) -> String {
+    match timeline {
+        Timeline::Foreground => "fg".to_owned(),
+        Timeline::Bot(id) => format!("bot:{id}"),
+        Timeline::Channel(id) => format!("ch:{id}"),
     }
+}
+
+fn stream_dedup_scope(stream: &EventStream) -> String {
+    let timeline = match stream {
+        EventStream::Foreground => Timeline::Foreground,
+        EventStream::Bot(id) => Timeline::Bot(id.as_str()),
+        EventStream::Channel(id) => Timeline::Channel(id.as_str()),
+    };
+    timeline_dedup_scope(timeline)
 }
 
 #[derive(Default)]
@@ -461,11 +470,7 @@ impl EventStore for TestEventStore {
         timeline: Timeline<'_>,
         idempotency_key: &str,
     ) -> kernel::Result<bool> {
-        let scope = match timeline {
-            Timeline::Foreground => "foreground".to_owned(),
-            Timeline::Bot(id) => format!("bot:{id}"),
-            Timeline::Channel(id) => format!("channel:{id}"),
-        };
+        let scope = timeline_dedup_scope(timeline);
         let state = self
             .state
             .lock()

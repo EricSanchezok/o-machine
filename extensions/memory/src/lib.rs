@@ -104,8 +104,8 @@ pub use dream::{
 #[cfg(feature = "host")]
 pub use embed::{
     DEFAULT_E5_MIN_ADMIT_SIM, DEFAULT_E5_NEAR_DUP_SIM, DEFAULT_E5_SEMANTIC_EDGE_SIM,
-    DEFAULT_RERANKER_MIN_SCORE, Embedder, EmbeddingCalibration, FallbackEmbedder, FallbackReranker,
-    Reranker, decode_f32_le, dot_product, encode_f32_le, l2_normalize,
+    DEFAULT_RERANKER_MIN_SCORE, Embedder, EmbeddingCalibration, Reranker, decode_f32_le,
+    dot_product, encode_f32_le, l2_normalize,
 };
 #[cfg(feature = "host")]
 pub use export::{export_memory_markdown, render_export_markdown};
@@ -132,6 +132,6 @@ pub use observer::{
 };
 #[cfg(feature = "host")]
 pub use recall::{
-    CoreferenceWindow, RecallEngine, RecallQuery, TemporalWindow, TurnEmbedCache, format_utc_date,
+    CoreferenceWindow, RecallEngine, RecallQuery, TemporalWindow, format_utc_date,
     is_short_or_anaphoric, is_trivial_ack, pack_recalled_memory_xml, parse_temporal_cue,
 };

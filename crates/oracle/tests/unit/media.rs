@@ -8,11 +8,13 @@
 
 use std::io::Cursor;
 
+use async_trait::async_trait;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::{ImageEncoder as _, ImageReader, Rgb, RgbImage, Rgba, RgbaImage};
 use kernel::oracle::ModelSpec;
-use kernel::store::BlobStore;
+use kernel::store::{BlobMeta, BlobStore, BlobWriter};
+use kernel::{KernelError, StoreErrorKind};
 use lopdf::encryption::{EncryptionState, EncryptionVersion, Permissions};
 use lopdf::{Dictionary, Document, Object, Stream};
 use oracle::media::{CompiledMediaCache, ResolvedPart, compile_request_media};
@@ -23,6 +25,50 @@ use serde_json::json;
 use storage::in_memory::InMemoryBlobStore;
 
 use crate::TestResult;
+
+struct HeadOnlyBlobStore<'a>(&'a InMemoryBlobStore);
+
+#[async_trait]
+impl BlobStore for HeadOnlyBlobStore<'_> {
+    async fn put(&self, data: BlobData) -> kernel::Result<BlobId> {
+        self.0.put(data).await
+    }
+    async fn begin_put(
+        &self,
+        mime: String,
+        name: Option<String>,
+        max_bytes: u64,
+    ) -> kernel::Result<Box<dyn BlobWriter>> {
+        self.0.begin_put(mime, name, max_bytes).await
+    }
+    async fn get(&self, id: &BlobId) -> kernel::Result<BlobData> {
+        Err(KernelError::store(
+            StoreErrorKind::Internal,
+            format!("unexpected BlobStore::get({id}) on warm CompiledMediaCache"),
+        ))
+    }
+    async fn head(&self, id: &BlobId) -> kernel::Result<BlobMeta> {
+        self.0.head(id).await
+    }
+    async fn pin(&self, owner: &str, ids: &[BlobId]) -> kernel::Result<()> {
+        self.0.pin(owner, ids).await
+    }
+    async fn unpin(&self, owner: &str, ids: &[BlobId]) -> kernel::Result<u64> {
+        self.0.unpin(owner, ids).await
+    }
+    async fn clear_pins(&self, owner: &str) -> kernel::Result<u64> {
+        self.0.clear_pins(owner).await
+    }
+    async fn clear_pins_by_prefix(&self, owner_prefix: &str) -> kernel::Result<u64> {
+        self.0.clear_pins_by_prefix(owner_prefix).await
+    }
+    async fn delete_unpinned(&self, id: &BlobId) -> kernel::Result<bool> {
+        self.0.delete_unpinned(id).await
+    }
+    async fn sweep_expired(&self, cutoff_ms: i64) -> kernel::Result<u64> {
+        self.0.sweep_expired(cutoff_ms).await
+    }
+}
 
 fn vision_pdf_spec() -> ModelSpec {
     ModelSpec {
@@ -324,11 +370,12 @@ async fn compresses_large_opaque_png_preserves_alpha_and_applies_exif_orientatio
         .decode()?;
     assert_eq!((decoded_exif.width(), decoded_exif.height()), (20, 60));
 
-    // 4. Repeated call hits deterministic LRU cache and produces byte-identical output.
-    assert_eq!(cache.len(), 3);
+    // 4. Repeated call hits deterministic LRU cache (zero BlobStore::get calls) and produces
+    //    byte-identical output.
+    let head_only = HeadOnlyBlobStore(&blobs);
     let plan_repeat = compile_request_media(
         &items,
-        &blobs,
+        &head_only,
         &vision_pdf_spec(),
         WireProtocol::Anthropic,
         &policy,

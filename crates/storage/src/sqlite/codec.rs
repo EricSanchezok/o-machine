@@ -19,7 +19,7 @@ pub(crate) const STREAM_CHANNEL: i64 = 2;
 /// Prevents `u64::MAX` bounds from wrapping to `-1` in SQL comparisons.
 #[inline]
 #[must_use]
-pub fn u64_to_i64_sat(val: u64) -> i64 {
+pub(crate) fn u64_to_i64_sat(val: u64) -> i64 {
     i64::try_from(val).unwrap_or(i64::MAX)
 }
 
@@ -28,14 +28,14 @@ pub fn u64_to_i64_sat(val: u64) -> i64 {
 /// Prevents `usize::MAX` from wrapping to `-1` (which SQLite interprets as unlimited rows!).
 #[inline]
 #[must_use]
-pub fn usize_to_i64_sat(val: usize) -> i64 {
+pub(crate) fn usize_to_i64_sat(val: usize) -> i64 {
     i64::try_from(val).unwrap_or(i64::MAX)
 }
 
 /// Safe `i64 -> u64` conversion clamping negative corruption to `0`.
 #[inline]
 #[must_use]
-pub fn i64_to_u64_sat(val: i64) -> u64 {
+pub(crate) fn i64_to_u64_sat(val: i64) -> u64 {
     u64::try_from(val).unwrap_or(0)
 }
 
@@ -44,7 +44,7 @@ pub fn i64_to_u64_sat(val: i64) -> u64 {
 ///
 /// Returns `None` for an empty prefix or a prefix composed exclusively of `char::MAX`.
 #[must_use]
-pub fn prefix_upper_bound(prefix: &str) -> Option<String> {
+pub(crate) fn prefix_upper_bound(prefix: &str) -> Option<String> {
     if prefix.is_empty() {
         return None;
     }

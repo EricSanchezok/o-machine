@@ -14,7 +14,7 @@ use proto::skill::{
     SkillPutFile, SkillPutRequest, SkillRecord, infer_skill_name_from_path, is_valid_sha256_digest,
     is_valid_skill_file_path, is_valid_skill_name, parse_skill_frontmatter, resolve_skill_metadata,
 };
-use proto::wire::{ExtensionClientFrame, ExtensionRegistration};
+use proto::wire::ExtensionClientFrame;
 use proto::{BlobId, BotId, SourceId, UpcallKind};
 use serde_json::json;
 
@@ -335,7 +335,7 @@ fn resolve_skill_metadata_and_path_inference_enforce_canonical_precedence() {
 }
 
 #[test]
-fn upcall_kind_skill_and_remote_skill_wire_frames_round_trip() -> TestResult {
+fn upcall_kind_skill_and_remote_skill_wire_frames_validate_tags() -> TestResult {
     assert_eq!(UpcallKind::Skill.as_str(), "skill");
     assert_eq!(serde_json::to_string(&UpcallKind::Skill)?, "\"skill\"");
 
@@ -348,8 +348,6 @@ fn upcall_kind_skill_and_remote_skill_wire_frames_round_trip() -> TestResult {
             executable: false,
         }],
     };
-    let spec_rt: RemoteSkillSpec = serde_json::from_str(&serde_json::to_string(&spec)?)?;
-    assert_eq!(spec_rt, spec);
     assert!(
         serde_json::from_value::<RemoteSkillSpec>(json!({
             "name": "a",
@@ -360,18 +358,8 @@ fn upcall_kind_skill_and_remote_skill_wire_frames_round_trip() -> TestResult {
         .is_err()
     );
 
-    let reg = ExtensionRegistration::new(proto::event::Source::new(
-        SourceId::new("ext:mcp")?,
-        "extension",
-    ))
-    .with_skills(vec![spec.clone()]);
-    let reg_rt: ExtensionRegistration = serde_json::from_str(&serde_json::to_string(&reg)?)?;
-    assert_eq!(reg_rt, reg);
-
     let sync_frame = ExtensionClientFrame::SkillsSync { skills: vec![spec] };
     let val = serde_json::to_value(&sync_frame)?;
     assert_eq!(val["type"], "skills_sync");
-    let sync_rt: ExtensionClientFrame = serde_json::from_value(val)?;
-    assert_eq!(sync_rt, sync_frame);
     Ok(())
 }

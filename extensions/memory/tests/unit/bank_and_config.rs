@@ -5,13 +5,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use om_ext_memory::env::{
-    ENV_SPECS, OMACHINE_MEMORY_EMBEDDER, OMACHINE_MEMORY_HF_ENDPOINT,
-    OMACHINE_MEMORY_MAX_INJECT_BYTES, OMACHINE_MEMORY_MODE, OMACHINE_MEMORY_RECENCY_ALPHA,
-    OMACHINE_MEMORY_RERANKER, load_fallback_config_from,
+    OMACHINE_MEMORY_EMBEDDER, OMACHINE_MEMORY_HF_ENDPOINT, OMACHINE_MEMORY_MAX_INJECT_BYTES,
+    OMACHINE_MEMORY_MODE, OMACHINE_MEMORY_RECENCY_ALPHA, OMACHINE_MEMORY_RERANKER,
+    load_fallback_config_from,
 };
 use om_ext_memory::{
-    Embedder as _, EmbedderMode, FallbackEmbedder, FallbackReranker, MemoryMode,
-    MemoryRuntimeConfig, ProviderStatus, Reranker as _, RerankerMode, bank_pattern_matches,
+    EmbedderMode, MemoryMode, MemoryRuntimeConfig, RerankerMode, bank_pattern_matches,
     bot_private_bank, decode_f32_le, dot_product, encode_f32_le, is_bot_bank, is_self_bank,
     is_shared_bank, l2_normalize, validate_bank_path, validate_bank_pattern,
 };
@@ -168,43 +167,7 @@ fn single_track_config_prefers_host_snapshot_over_env_fallback() -> TestResult {
 }
 
 #[test]
-fn env_specs_follow_omachine_prefix_convention() {
-    assert_ne!(ENV_SPECS, []);
-    for spec in ENV_SPECS {
-        assert!(
-            !spec.name.starts_with("OM_"),
-            "forbidden OM_* prefix in ENV_SPECS: {}",
-            spec.name
-        );
-    }
-}
-
-#[tokio::test]
-async fn fallback_providers_and_vector_codec_behave_cleanly() -> TestResult {
-    let embedder = FallbackEmbedder::new(EmbedderMode::LocalOnnx);
-    assert!(matches!(
-        embedder.status(),
-        ProviderStatus::Unavailable { .. }
-    ));
-    assert!(embedder.embed_query("hello").await?.is_none());
-    embedder.apply_config(&MemoryRuntimeConfig {
-        embedder: EmbedderMode::Disabled,
-        ..MemoryRuntimeConfig::default()
-    });
-    assert_eq!(embedder.status(), ProviderStatus::Disabled);
-
-    let reranker = FallbackReranker::new(RerankerMode::LocalOnnx);
-    assert!(matches!(
-        reranker.status(),
-        ProviderStatus::Unavailable { .. }
-    ));
-    assert!(reranker.score_pairs("q", &["p1"]).await?.is_none());
-    reranker.apply_config(&MemoryRuntimeConfig {
-        reranker: RerankerMode::Disabled,
-        ..MemoryRuntimeConfig::default()
-    });
-    assert_eq!(reranker.status(), ProviderStatus::Disabled);
-
+fn vector_codec_normalizes_and_round_trips_f32_le() -> TestResult {
     let mut v = vec![3.0_f32, 4.0_f32];
     assert!(l2_normalize(&mut v));
     assert!((dot_product(&v, &v) - 1.0).abs() < 1e-6);

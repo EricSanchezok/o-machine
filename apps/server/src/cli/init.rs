@@ -149,9 +149,8 @@ impl InitArgs {
         self.resolved_recovery_key_file_with(process_var)
     }
 
-    /// Pure testable variant of [`Self::resolved_recovery_key_file`].
     #[must_use]
-    pub fn resolved_recovery_key_file_with(
+    fn resolved_recovery_key_file_with(
         &self,
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Option<PathBuf> {

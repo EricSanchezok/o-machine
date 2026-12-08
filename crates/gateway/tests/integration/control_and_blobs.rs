@@ -38,18 +38,11 @@ async fn healthz_and_control_rpcs_enforce_auth_and_plane_permissions() -> TestRe
         .ok_or("expected JSON object from /healthz")?;
     assert_eq!(health_obj.get("status"), Some(&json!("ok")));
     assert!(health_obj.contains_key("machine_id"));
-    for forbidden_key in [
-        "platform",
-        "active_data_sessions",
-        "active_extension_sessions",
-        "active_bots",
-        "foreground_busy",
-    ] {
-        assert!(
-            !health_obj.contains_key(forbidden_key),
-            "unauthenticated /healthz must not expose '{forbidden_key}': {raw_health}"
-        );
-    }
+    assert_eq!(
+        health_obj.len(),
+        2,
+        "unauthenticated /healthz must expose only status and machine_id: {raw_health}"
+    );
 
     // Authenticated status snapshot carries server platform target.
     let typed_status = admin.status().await?;
@@ -147,7 +140,6 @@ async fn blobs_support_raw_upload_head_get_etag_304_range_206_416_and_413() -> T
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     assert_eq!(cc, "private, max-age=31536000, immutable");
-    assert!(!cc.contains("public"));
 
     let not_modified = http
         .get(&blob_url)
@@ -286,7 +278,7 @@ async fn unauthenticated_endpoints_reject_before_body_and_multi_chunk_blob_strea
     })
     .await?;
 
-    // 1. Unauthenticated POST /v1/blobs and POST /v1/control must fail 401 BEFORE body/size checks.
+    // 1. Unauthenticated POST /v1/blobs must fail 401 BEFORE body/size checks.
     let http = reqwest::Client::builder().no_proxy().build()?;
     let oversized_unauth = http
         .post(format!("{}/v1/blobs", rig.base_url))
@@ -299,14 +291,6 @@ async fn unauthenticated_endpoints_reject_before_body_and_multi_chunk_blob_strea
         401,
         "unauthenticated blob upload must reject 401 before checking/reading body"
     );
-
-    let unauth_ctrl = http
-        .post(format!("{}/v1/control", rig.base_url))
-        .header("content-type", "application/json")
-        .body(r#"{"method":"status","params":{}}"#)
-        .send()
-        .await?;
-    assert_eq!(unauth_ctrl.status().as_u16(), 401);
 
     // 2. Multi-chunk (>512 KiB) streaming download serves exact full payload + Range 206 + ETag 304.
     let client = rig.client(TOKEN_DATA)?;

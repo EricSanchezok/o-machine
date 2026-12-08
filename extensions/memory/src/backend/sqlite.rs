@@ -134,13 +134,6 @@ impl SqliteBackend {
         })
     }
 
-    /// Returns the filesystem path to the underlying `memory.db` file.
-    #[inline]
-    #[must_use]
-    pub fn db_path(&self) -> &Path {
-        &self.db_path
-    }
-
     /// Gracefully closes the dedicated SQLite writer connection.
     pub async fn close(self) -> Result<()> {
         self.writer

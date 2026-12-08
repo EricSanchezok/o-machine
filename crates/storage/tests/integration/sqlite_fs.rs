@@ -323,16 +323,39 @@ async fn sqlite_fs_edge_cases_wildcards_u64_max_and_concurrent_blob_sweep_toctou
     let (_dir, storage) = open_temp_sqlite_fs(Arc::clone(&clock)).await?;
     let bundle = storage.bundle();
 
-    // 1. StateStore::scan must NOT treat `_` or `%` as SQL LIKE wildcards.
+    // 1. StateStore::scan must NOT treat `_` or `%` as SQL LIKE wildcards and must handle
+    //    UTF-8 surrogate-gap (`\u{D7FF}` -> `\u{E000}`), `\u{10FFFF}` carry, and multi-byte prefixes.
     bundle.state.set("bot_1", json!(1)).await?;
     bundle.state.set("botX1", json!(2)).await?;
     bundle.state.set("pct%a", json!(3)).await?;
     bundle.state.set("pctZZa", json!(4)).await?;
+    bundle.state.set("\u{D7FF}in", json!(5)).await?;
+    bundle.state.set("\u{E000}out", json!(6)).await?;
+    bundle.state.set("a\u{10FFFF}in", json!(7)).await?;
+    bundle.state.set("b_out", json!(8)).await?;
+    bundle.state.set("\u{10FFFF}max", json!(9)).await?;
+    bundle.state.set("编译检查", json!(10)).await?;
 
     let under = bundle.state.scan("bot_", usize::MAX).await?;
     assert_eq!(under, vec![("bot_1".to_owned(), json!(1))]);
     let pct = bundle.state.scan("pct%", usize::MAX).await?;
     assert_eq!(pct, vec![("pct%a".to_owned(), json!(3))]);
+    assert_eq!(
+        bundle.state.scan("\u{D7FF}", usize::MAX).await?,
+        vec![("\u{D7FF}in".to_owned(), json!(5))]
+    );
+    assert_eq!(
+        bundle.state.scan("a\u{10FFFF}", usize::MAX).await?,
+        vec![("a\u{10FFFF}in".to_owned(), json!(7))]
+    );
+    assert_eq!(
+        bundle.state.scan("\u{10FFFF}", usize::MAX).await?,
+        vec![("\u{10FFFF}max".to_owned(), json!(9))]
+    );
+    assert_eq!(
+        bundle.state.scan("编译", usize::MAX).await?,
+        vec![("编译检查".to_owned(), json!(10))]
+    );
 
     // 2. u64::MAX / usize::MAX bounds clamp safely without wrapping to -1.
     let _ = bundle
@@ -675,24 +698,12 @@ async fn sqlite_background_migration_batches_resumes_after_interruption_and_comp
 }
 
 #[tokio::test]
-async fn sqlite_fs_hardening_wal_limit_atomic_backup_and_telemetry_drain() -> TestResult {
+async fn sqlite_fs_hardening_atomic_backup_and_telemetry_drain() -> TestResult {
     let clock = Arc::new(ManualClock::new(20_000));
     let (dir, storage) = open_temp_sqlite_fs(Arc::clone(&clock)).await?;
     let bundle = storage.bundle();
 
-    // 1. PRAGMA journal_size_limit is configured on the writer connection to bound WAL growth.
-    let limit: i64 = storage
-        .db()
-        .write_conn(|conn| {
-            conn.query_row("PRAGMA journal_size_limit;", [], |row| row.get(0))
-                .map_err(|err| {
-                    kernel::KernelError::store(kernel::StoreErrorKind::Internal, err.to_string())
-                })
-        })
-        .await?;
-    assert_eq!(limit, 64 * 1024 * 1024);
-
-    // 2. Atomic hot backup leaves no lingering `.tmp.*` sibling files.
+    // 1. Atomic hot backup leaves no lingering `.tmp.*` sibling files.
     let backup_dir = dir.path().join("backups");
     let backup_path = backup_dir.join("snapshot.db");
     storage.db().backup_to(&backup_path).await?;

@@ -7,15 +7,16 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use om_ext_memory::{
-    CandidateQueryOpts, EdgeKind, Embedder, EmbedderMode, EmbeddingCalibration, FallbackReranker,
-    LocalOnnxEmbedder, LocalOnnxReranker, MemoryBackend as _, MemoryKind, MemoryOrigin,
-    MemoryRuntimeConfig, ModelRuntimeCoordinator, ProviderStatus, RecallEngine, RecallQuery,
-    Reranker as _, RerankerMode, Result as MemoryResult, SqliteBackend, WriteMemoryInput,
-    run_embedding_backfill,
+    CandidateQueryOpts, EdgeKind, Embedder, EmbedderMode, EmbeddingCalibration, LocalOnnxEmbedder,
+    LocalOnnxReranker, MemoryBackend as _, MemoryKind, MemoryOrigin, MemoryRuntimeConfig,
+    ModelRuntimeCoordinator, ProviderStatus, RecallEngine, RecallQuery, Reranker as _,
+    RerankerMode, Result as MemoryResult, SqliteBackend, WriteMemoryInput, run_embedding_backfill,
 };
 use sdk::CancelToken;
 use tempfile::tempdir;
 use tokio::net::TcpListener;
+
+use crate::DisabledReranker;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -176,7 +177,7 @@ async fn async_backfill_hydrates_unembedded_rows_weaves_edges_and_enables_paraph
         4,
         ProviderStatus::PendingDownload,
     ));
-    let reranker = Arc::new(FallbackReranker::new(RerankerMode::Disabled));
+    let reranker = Arc::new(DisabledReranker);
     let engine = RecallEngine::new(backend.clone(), embedder.clone(), reranker);
     let now_ms = 1_733_529_600_000_i64;
 

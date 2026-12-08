@@ -80,13 +80,6 @@ impl CandidateSchedule {
         }
     }
 
-    /// Returns `true` when at least one candidate is immediately ready at `now`.
-    #[inline]
-    #[must_use]
-    pub fn has_ready_candidate(&self, now: Instant) -> bool {
-        matches!(self.next_dispatch(now), NextDispatch::Ready(_))
-    }
-
     /// Returns the number of completed attempts recorded for candidate `idx`.
     #[inline]
     #[must_use]

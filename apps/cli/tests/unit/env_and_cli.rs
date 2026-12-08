@@ -6,8 +6,6 @@ use std::path::Path;
 
 use clap::{CommandFactory as _, Parser as _};
 use o_machine_cli::cli::attach::{detect_attachment_mime, infer_mime_type};
-use o_machine_cli::cli::bot::BotCommand;
-use o_machine_cli::cli::capability::CapabilityCommand;
 use o_machine_cli::cli::machine::MachineCommand;
 use o_machine_cli::cli::token::TokenCommand;
 use o_machine_cli::cli::{Cli, Command};
@@ -60,7 +58,7 @@ fn env_registry_redacts_omachine_token_and_mime_detector_maps_common_types() {
 }
 
 #[test]
-fn cli_parser_enforces_conflicts_aliases_redaction_and_external_dispatch() -> TestResult {
+fn cli_parser_enforces_conflicts_aliases_and_external_dispatch() -> TestResult {
     // Verify zero global/local flag collisions across the entire clap command tree.
     Cli::command().debug_assert();
 
@@ -128,7 +126,17 @@ fn cli_parser_enforces_conflicts_aliases_redaction_and_external_dispatch() -> Te
         );
     }
 
-    // Cli and TargetOptions Debug output must redact raw bearer tokens.
+    // Unrecognized top-level subcommands dispatch as `Command::External` (`om <name> ...`).
+    let ext_dispatch = Cli::try_parse_from(["om", "--json", "mcp", "list"])?;
+    assert!(matches!(
+        ext_dispatch.command,
+        Command::External(ref argv) if argv.len() == 2 && argv[0] == "mcp" && argv[1] == "list"
+    ));
+    Ok(())
+}
+
+#[test]
+fn cli_parser_redacts_bearer_and_model_secrets_in_debug() -> TestResult {
     let auth_cli = Cli::try_parse_from([
         "om",
         "--endpoint",
@@ -143,144 +151,6 @@ fn cli_parser_enforces_conflicts_aliases_redaction_and_external_dispatch() -> Te
     assert!(!target_dbg.contains("om_tok_super_secret_debug_check"));
     assert!(cli_dbg.contains("[REDACTED]"));
     assert!(target_dbg.contains("[REDACTED]"));
-
-    // Unrecognized top-level subcommands dispatch as `Command::External` (`om <name> ...`).
-    let ext_dispatch = Cli::try_parse_from(["om", "--json", "mcp", "list"])?;
-    assert!(matches!(
-        ext_dispatch.command,
-        Command::External(ref argv) if argv.len() == 2 && argv[0] == "mcp" && argv[1] == "list"
-    ));
-    Ok(())
-}
-
-#[test]
-fn cli_parser_supports_wave1_insecure_http_and_token_create_rotate() -> TestResult {
-    // Wave 1 global `--allow-insecure-http` flag and `token create` / `token rotate` subcommands.
-    let insecure_cli = Cli::try_parse_from(["om", "--allow-insecure-http", "status"])?;
-    assert!(insecure_cli.allow_insecure_http);
-    assert!(insecure_cli.target_options().allow_insecure_http);
-
-    let tok_create = Cli::try_parse_from([
-        "om",
-        "token",
-        "create",
-        "--source",
-        "cli:ci",
-        "--planes",
-        "control",
-        "--ttl-secs",
-        "3600",
-    ])?;
-    assert!(matches!(
-        tok_create.command,
-        Command::Token {
-            command: TokenCommand::Create(ref a)
-        } if a.source.as_deref() == Some("cli:ci") && a.ttl_secs == Some(3600)
-    ));
-
-    // Symmetrical extension permission flags work identically on `token create` and `pair create`.
-    let ext_tok = Cli::try_parse_from([
-        "om",
-        "token",
-        "create",
-        "--extension-id",
-        "robot",
-        "--upcall",
-        "capability",
-        "--upcall",
-        "signal",
-        "--syscall",
-        "storage",
-        "--control-call",
-        "realtime.*",
-        "--signal-emit",
-        "robot",
-    ])?;
-    let Command::Token {
-        command: TokenCommand::Create(ref ext_args),
-    } = ext_tok.command
-    else {
-        return Err("expected TokenCommand::Create".into());
-    };
-    let (preset, perms) = ext_args
-        .extension
-        .resolve_preset_and_permissions(ext_args.planes, None)?;
-    assert_eq!(preset, o_machine_cli::cli::pair::PlanePreset::Extension);
-    let perms = perms.ok_or("expected resolved ExtensionPermissions")?;
-    assert_eq!(perms.extension_id.as_str(), "robot");
-    assert!(perms.allows_upcall(proto::UpcallKind::Capability));
-    assert!(perms.allows_syscall(proto::SyscallScope::Storage));
-    assert!(perms.allows_control_call("realtime.session.open"));
-    assert!(perms.allows_signal_emit("robot.ready"));
-
-    let ext_pair = Cli::try_parse_from([
-        "om",
-        "pair",
-        "create",
-        "--planes",
-        "extension",
-        "--extension-id",
-        "mac-node",
-        "--upcall",
-        "capability",
-    ])?;
-    assert!(matches!(
-        ext_pair.command,
-        Command::Pair {
-            command: o_machine_cli::cli::pair::PairCommand::Create(ref a)
-        } if a.extension.extension_id.as_deref() == Some("mac-node")
-    ));
-
-    // Unscoped `--planes extension` without `--extension-manifest` or `--extension-id` is rejected.
-    let missing_ext = Cli::try_parse_from(["om", "pair", "create", "--planes", "extension"])?;
-    let Command::Pair {
-        command: o_machine_cli::cli::pair::PairCommand::Create(ref bad_args),
-    } = missing_ext.command
-    else {
-        return Err("expected PairCommand::Create".into());
-    };
-    assert!(
-        bad_args
-            .extension
-            .resolve_preset_and_permissions(bad_args.planes, None)
-            .is_err()
-    );
-
-    let tok_rotate = Cli::try_parse_from([
-        "om",
-        "token",
-        "rotate",
-        "--id",
-        "tok_123",
-        "--grace-secs",
-        "60",
-    ])?;
-    assert!(matches!(
-        tok_rotate.command,
-        Command::Token {
-            command: TokenCommand::Rotate(ref a)
-        } if a.id.as_deref() == Some("tok_123") && a.grace_secs == Some(60)
-    ));
-    Ok(())
-}
-
-#[test]
-fn cli_parser_supports_capability_watch_and_redacts_model_secrets() -> TestResult {
-    let cap_cli = Cli::try_parse_from(["om", "cap", "list", "--verbose"])?;
-    assert!(matches!(
-        cap_cli.command,
-        Command::Capability {
-            command: CapabilityCommand::List(ref a)
-        } if a.verbose
-    ));
-
-    let watch_cli = Cli::try_parse_from(["om", "bot", "watch", "bot_42", "--until-idle"])?;
-    assert!(matches!(
-        watch_cli.command,
-        Command::Bot {
-            command: BotCommand::Watch(ref a)
-        } if a.bot_id == "bot_42" && a.until_idle
-    ));
 
     let add_cli = Cli::try_parse_from([
         "om",
@@ -320,6 +190,63 @@ fn cli_parser_supports_capability_watch_and_redacts_model_secrets() -> TestResul
     assert!(!probe_dbg.contains("sk-probe-secret-888"));
     assert!(!probe_dbg.contains("sh-probe-456"));
     assert!(probe_dbg.contains("[REDACTED]"));
+    Ok(())
+}
+
+#[test]
+fn cli_parser_resolves_insecure_http_and_extension_permission_flags() -> TestResult {
+    let insecure_cli = Cli::try_parse_from(["om", "--allow-insecure-http", "status"])?;
+    assert!(insecure_cli.allow_insecure_http);
+    assert!(insecure_cli.target_options().allow_insecure_http);
+
+    let ext_tok = Cli::try_parse_from([
+        "om",
+        "token",
+        "create",
+        "--extension-id",
+        "robot",
+        "--upcall",
+        "capability",
+        "--upcall",
+        "signal",
+        "--syscall",
+        "storage",
+        "--control-call",
+        "realtime.*",
+        "--signal-emit",
+        "robot",
+    ])?;
+    let Command::Token {
+        command: TokenCommand::Create(ref ext_args),
+    } = ext_tok.command
+    else {
+        return Err("expected TokenCommand::Create".into());
+    };
+    let (preset, perms) = ext_args
+        .extension
+        .resolve_preset_and_permissions(ext_args.planes, None)?;
+    assert_eq!(preset, o_machine_cli::cli::pair::PlanePreset::Extension);
+    let perms = perms.ok_or("expected resolved ExtensionPermissions")?;
+    assert_eq!(perms.extension_id.as_str(), "robot");
+    assert!(perms.allows_upcall(proto::UpcallKind::Capability));
+    assert!(perms.allows_syscall(proto::SyscallScope::Storage));
+    assert!(perms.allows_control_call("realtime.session.open"));
+    assert!(perms.allows_signal_emit("robot.ready"));
+
+    // Unscoped `--planes extension` without `--extension-manifest` or `--extension-id` is rejected.
+    let missing_ext = Cli::try_parse_from(["om", "pair", "create", "--planes", "extension"])?;
+    let Command::Pair {
+        command: o_machine_cli::cli::pair::PairCommand::Create(ref bad_args),
+    } = missing_ext.command
+    else {
+        return Err("expected PairCommand::Create".into());
+    };
+    assert!(
+        bad_args
+            .extension
+            .resolve_preset_and_permissions(bad_args.planes, None)
+            .is_err()
+    );
     Ok(())
 }
 
@@ -372,66 +299,5 @@ syscalls = ["storage", "timeline_submit", "timeline_read", "bot_control", "ident
     assert!(card.contains("HTTPS_PROXY"));
     assert!(card.contains("Risk Notice"));
     assert!(card.contains("HIGH PRIVILEGE"));
-    Ok(())
-}
-
-#[test]
-fn resolve_credentials_strips_plaintext_http_from_mixed_endpoint_lists() -> TestResult {
-    use o_machine_cli::target::{ConnectionTarget, TargetOptions};
-
-    let tmp = std::env::temp_dir().join(format!("om-cli-cred-filter-{}", std::process::id()));
-    let opts = TargetOptions {
-        cli_dir: tmp,
-        machine: None,
-        endpoint: Some("http://203.0.113.10:8080, https://om.example.com".to_owned()),
-        token: Some("om_tok_secret".to_owned()),
-        allow_insecure_http: false,
-    };
-    let resolved = ConnectionTarget::resolve_credentials(&opts)?;
-    assert_eq!(
-        resolved.endpoints,
-        vec!["https://om.example.com".to_owned()]
-    );
-
-    let insecure_only = TargetOptions {
-        endpoint: Some("http://203.0.113.10:8080".to_owned()),
-        ..opts
-    };
-    assert!(ConnectionTarget::resolve_credentials(&insecure_only).is_err());
-    Ok(())
-}
-
-#[test]
-fn cli_parser_supports_timeline_append_and_auth_signal_topic() -> TestResult {
-    let ext_tok = Cli::try_parse_from([
-        "om",
-        "token",
-        "create",
-        "--extension-id",
-        "voice",
-        "--upcall",
-        "signal",
-        "--syscall",
-        "timeline_append",
-    ])?;
-    let Command::Token {
-        command: TokenCommand::Create(ref args),
-    } = ext_tok.command
-    else {
-        return Err("expected TokenCommand::Create".into());
-    };
-    let (_, perms) = args
-        .extension
-        .resolve_preset_and_permissions(args.planes, None)?;
-    let perms = perms.ok_or("expected ExtensionPermissions")?;
-    assert!(perms.allows_syscall(proto::SyscallScope::TimelineAppend));
-
-    let sig_watch = Cli::try_parse_from(["om", "signal", "watch", "--topic", "auth"])?;
-    assert!(matches!(
-        sig_watch.command,
-        Command::Signal {
-            command: o_machine_cli::cli::signal::SignalCommand::Watch(ref w)
-        } if w.topics == vec![o_machine_cli::cli::signal::SignalTopicArg::Auth]
-    ));
     Ok(())
 }

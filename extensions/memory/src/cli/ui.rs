@@ -10,8 +10,8 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use host::theme::{
-    ColorMode, accent, error_badge, muted, render_header, render_kv_table_for_width,
-    render_table_for_width, success_badge, truncate_single_line, warning_badge,
+    ColorMode, accent, muted, render_header, render_kv_table_for_width, render_table_for_width,
+    success_badge, truncate_single_line, warning_badge,
 };
 use proto::AgentExposure;
 
@@ -88,21 +88,6 @@ pub fn render_progress_bar(used: u64, total: u64, width: usize, mode: ColorMode)
             format!("{filled_seg}{empty_seg} {pct}%")
         }
         ColorMode::Plain => format!("[{}{}] {pct}%", "#".repeat(filled), ".".repeat(empty)),
-    }
-}
-
-/// Renders a provider readiness indicator badge for standalone lines.
-#[must_use]
-pub fn render_provider_badge(status: &ProviderStatus, mode: ColorMode) -> String {
-    match status {
-        ProviderStatus::Ready => success_badge("ready", mode),
-        ProviderStatus::PendingDownload => warning_badge("pending_download", mode),
-        ProviderStatus::Loading => warning_badge("loading", mode),
-        ProviderStatus::Unavailable { reason } => error_badge(
-            &format!("unavailable: {}", truncate_single_line(reason, 64)),
-            mode,
-        ),
-        ProviderStatus::Disabled => muted("disabled", mode),
     }
 }
 

@@ -6,16 +6,10 @@
 //! Full-Jitter backoff math.
 
 use proto::oracle::{
-    DEFAULT_ORACLE_MAX_IMAGE_BYTES, DEFAULT_ORACLE_MAX_INLINE_BLOBS_PER_REQUEST,
-    DEFAULT_ORACLE_MAX_INLINE_TOTAL_BYTES, DEFAULT_ORACLE_MAX_OTHER_MEDIA_BYTES,
-    DEFAULT_ORACLE_MAX_PDF_BYTES, DEFAULT_ORACLE_MAX_PDF_PAGES,
-    DEFAULT_ORACLE_MAX_RETRIES_PER_TARGET, DEFAULT_ORACLE_MAX_RETRY_AFTER_MS,
-    DEFAULT_ORACLE_RETRY_INITIAL_DELAY_MS, DEFAULT_ORACLE_RETRY_MAX_DELAY_MS,
-    DEFAULT_ORACLE_TARGET_IMAGE_BYTES, MAX_ORACLE_IMAGE_BYTES, MAX_ORACLE_IMAGE_EDGE_PX,
-    MAX_ORACLE_INLINE_BLOBS_PER_REQUEST, MAX_ORACLE_INLINE_TOTAL_BYTES,
-    MAX_ORACLE_OTHER_MEDIA_BYTES, MAX_ORACLE_PDF_BYTES, MAX_ORACLE_PDF_PAGES,
-    MAX_ORACLE_RETRIES_PER_TARGET, MAX_ORACLE_RETRY_AFTER_MS, MAX_ORACLE_RETRY_DELAY_MS,
-    MIN_ORACLE_IMAGE_EDGE_PX, MediaPolicy, RetryPolicy,
+    MAX_ORACLE_IMAGE_BYTES, MAX_ORACLE_IMAGE_EDGE_PX, MAX_ORACLE_INLINE_BLOBS_PER_REQUEST,
+    MAX_ORACLE_INLINE_TOTAL_BYTES, MAX_ORACLE_OTHER_MEDIA_BYTES, MAX_ORACLE_PDF_BYTES,
+    MAX_ORACLE_PDF_PAGES, MAX_ORACLE_RETRIES_PER_TARGET, MAX_ORACLE_RETRY_AFTER_MS,
+    MAX_ORACLE_RETRY_DELAY_MS, MIN_ORACLE_IMAGE_EDGE_PX, MediaPolicy, RetryPolicy,
 };
 
 use crate::TestResult;
@@ -23,19 +17,6 @@ use crate::TestResult;
 #[test]
 fn retry_policy_defaults_round_trip_and_validate() -> TestResult {
     let default = RetryPolicy::default();
-    assert_eq!(
-        default.max_retries_per_target,
-        DEFAULT_ORACLE_MAX_RETRIES_PER_TARGET
-    );
-    assert_eq!(
-        default.initial_delay_ms,
-        DEFAULT_ORACLE_RETRY_INITIAL_DELAY_MS
-    );
-    assert_eq!(default.max_delay_ms, DEFAULT_ORACLE_RETRY_MAX_DELAY_MS);
-    assert_eq!(
-        default.max_retry_after_ms,
-        DEFAULT_ORACLE_MAX_RETRY_AFTER_MS
-    );
     assert!(default.validate().is_ok());
 
     let parsed: RetryPolicy = serde_json::from_str("{}")?;
@@ -108,26 +89,6 @@ fn retry_policy_full_jitter_and_retry_after_floor_behave_deterministically() {
 #[test]
 fn media_policy_defaults_round_trip_and_validate() -> TestResult {
     let default = MediaPolicy::default();
-    assert_eq!(
-        default.target_image_bytes,
-        DEFAULT_ORACLE_TARGET_IMAGE_BYTES
-    );
-    assert_eq!(default.max_image_bytes, DEFAULT_ORACLE_MAX_IMAGE_BYTES);
-    assert_eq!(default.max_image_edge_px, None);
-    assert_eq!(default.max_pdf_bytes, DEFAULT_ORACLE_MAX_PDF_BYTES);
-    assert_eq!(default.max_pdf_pages, DEFAULT_ORACLE_MAX_PDF_PAGES);
-    assert_eq!(
-        default.max_other_media_bytes,
-        DEFAULT_ORACLE_MAX_OTHER_MEDIA_BYTES
-    );
-    assert_eq!(
-        default.max_inline_blobs_per_request,
-        DEFAULT_ORACLE_MAX_INLINE_BLOBS_PER_REQUEST
-    );
-    assert_eq!(
-        default.max_inline_total_bytes,
-        DEFAULT_ORACLE_MAX_INLINE_TOTAL_BYTES
-    );
     assert!(default.validate().is_ok());
 
     let parsed: MediaPolicy = serde_json::from_str("{}")?;

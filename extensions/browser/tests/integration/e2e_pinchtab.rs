@@ -83,11 +83,8 @@ async fn start_fixture_server()
 
 #[allow(clippy::too_many_lines)]
 #[tokio::test]
+#[ignore = "requires live PinchTab + Chromium (run with --ignored)"]
 async fn live_pinchtab_e2e_full_lifecycle() -> TestResult {
-    if std::env::var("OMACHINE_BROWSER_LIVE_TEST").ok().as_deref() != Some("1") {
-        return Ok(());
-    }
-
     let tmp = tempdir()?;
     let (fixture_url, fixture_task) = start_fixture_server().await?;
     let oracle = RecordingOracle::new(Vec::new());
@@ -261,15 +258,15 @@ async fn live_pinchtab_e2e_full_lifecycle() -> TestResult {
     );
 
     // 4. Act: zero-plaintext fill_secret (username, password, TOTP) + CJK insert_text + upload_blob + submit!
-    let expected_totp = generate_totp_sha1_base32(
-        totp_seed,
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs(),
-        30,
-        6,
-    )?;
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let expected_totps = [
+        generate_totp_sha1_base32(totp_seed, now_secs.saturating_sub(30), 30, 6)?,
+        generate_totp_sha1_base32(totp_seed, now_secs, 30, 6)?,
+        generate_totp_sha1_base32(totp_seed, now_secs.saturating_add(30), 30, 6)?,
+    ];
     let act_res = sessions
         .act(
             &bot,
@@ -356,8 +353,8 @@ async fn live_pinchtab_e2e_full_lifecycle() -> TestResult {
         "upload_blob missing: {dom_text}"
     );
     assert!(
-        dom_text.contains(&expected_totp) || dom_text.contains('|'),
-        "TOTP missing: {dom_text}"
+        expected_totps.iter().any(|code| dom_text.contains(code)),
+        "expected 6-digit TOTP in DOM ({expected_totps:?}), got: {dom_text}"
     );
 
     // 5. Inspect console, errors, network.

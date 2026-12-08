@@ -257,8 +257,7 @@ async fn inference_generate_enforces_model_allowlist_and_max_output_tokens() -> 
 }
 
 #[tokio::test]
-async fn inference_generate_enforces_rpm_tpm_and_daily_budget_with_cold_start_seeding() -> TestResult
-{
+async fn inference_generate_enforces_rpm_and_daily_budget_with_cold_start_seeding() -> TestResult {
     let mut cfg = TestHarness::default_config();
     cfg.extension_inference = ExtensionInferenceGuardrails {
         max_output_tokens: 4096,

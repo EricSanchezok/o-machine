@@ -183,20 +183,18 @@ struct CachedQueryEmbed {
 /// Only successful `Some(Vec<f32>)` vectors are cached and keys include `model_id`, preventing
 /// stale `None` hits or cross-model vector leaks across `PendingDownload -> Ready` transitions.
 #[derive(Debug, Default)]
-pub struct TurnEmbedCache {
+struct TurnEmbedCache {
     entries: RwLock<VecDeque<CachedQueryEmbed>>,
 }
 
 impl TurnEmbedCache {
-    /// Constructs an empty [`TurnEmbedCache`].
     #[must_use]
-    pub fn new() -> Self {
+    fn new() -> Self {
         Self::default()
     }
 
-    /// Looks up a fresh cached query embedding for `(actor_key, model_id, normalized_query)`.
     #[must_use]
-    pub fn get(&self, actor_key: &str, model_id: &str, text: &str) -> Option<Vec<f32>> {
+    fn get(&self, actor_key: &str, model_id: &str, text: &str) -> Option<Vec<f32>> {
         let key = embed_cache_key(actor_key, model_id, text);
         let now = Instant::now();
         let guard = self
@@ -212,8 +210,7 @@ impl TurnEmbedCache {
             .map(|e| e.vector.clone())
     }
 
-    /// Stores a non-empty query embedding vector in the bounded cache.
-    pub fn insert(&self, actor_key: &str, model_id: &str, text: &str, vector: Vec<f32>) {
+    fn insert(&self, actor_key: &str, model_id: &str, text: &str, vector: Vec<f32>) {
         if vector.is_empty() {
             return;
         }

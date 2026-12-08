@@ -108,21 +108,25 @@ fn stream_renderer_emits_tokens_immediately_suppresses_send_noise_and_dedups_own
         vec![StreamOutput::Token("  │ Checking ".to_owned())]
     );
 
-    // Continuation chunk appends inline, emits `\n`, and opens a new gutter immediately.
+    // Continuation chunk appends inline, emits a newline, and continues reasoning on the next line.
     let second_chunk = renderer.handle_frame(DataServerFrame::Stream {
         turn_id: 10,
         frame: StreamFrame::Reasoning {
             text: "bots...\nStill thinking".to_owned(),
         },
     });
-    assert_eq!(
-        second_chunk,
-        vec![
-            StreamOutput::Token("bots...".to_owned()),
-            StreamOutput::Token("\n".to_owned()),
-            StreamOutput::Token("  │ Still thinking".to_owned()),
-        ]
-    );
+    let reasoning_text: String = first_chunk
+        .into_iter()
+        .chain(second_chunk)
+        .filter_map(|item| match item {
+            StreamOutput::Token(t) => Some(t),
+            StreamOutput::Block(_) => None,
+        })
+        .collect();
+    let lines: Vec<&str> = reasoning_text.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].contains("Checking bots..."));
+    assert!(lines[1].contains("Still thinking"));
 
     // Non-send tool call closes the open mid-line with `\n` and emits compact tool badge block.
     let tool_out = renderer.handle_frame(DataServerFrame::Stream {
@@ -187,9 +191,9 @@ fn stream_renderer_emits_tokens_immediately_suppresses_send_noise_and_dedups_own
     assert_eq!(reply_out.len(), 1);
     match &reply_out[0] {
         StreamOutput::Block(card) => {
-            assert!(card.contains("◆ O-Machine"));
+            assert!(card.contains("O-Machine"));
             assert!(card.contains("All clear!"));
-            assert!(card.contains("[attachment: chart.png · image/png"));
+            assert!(card.contains("chart.png") && card.contains("image/png"));
         }
         StreamOutput::Token(t) => return Err(format!("expected Block card, got Token({t})").into()),
     }

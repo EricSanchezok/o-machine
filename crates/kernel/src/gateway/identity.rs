@@ -130,16 +130,6 @@ impl Gateway {
             .map(|id| (id.log.machine_id.clone(), id.profile.profile.version))
     }
 
-    /// Returns the monotonically increasing version number of the active signed identity profile,
-    /// or `None` if no identity has been installed.
-    pub fn identity_profile_version(&self) -> Option<u64> {
-        self.identity
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .map(|id| id.profile.profile.version)
-    }
-
     /// Builds a public verifiable [`IdentitySnapshot`], optionally signing `nonce` with the active
     /// Ed25519 hot key to prove real-time private-key possession.
     pub fn identity_snapshot(&self, nonce: Option<&str>) -> Result<IdentitySnapshot> {

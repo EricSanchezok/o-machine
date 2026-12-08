@@ -49,6 +49,10 @@ async fn route_fails_over_before_first_delta_but_never_splices_after_first_delta
             ),
             StreamPiece::DropConnection,
         ]),
+        MockResponse::sse(&[
+            "data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\n",
+            "data: {\"error\":{\"message\":\"upstream overloaded mid-stream\"}}\n\n",
+        ]),
     ])
     .await?;
     let backup = MockServer::start(vec![MockResponse::sse(&[
@@ -77,10 +81,8 @@ async fn route_fails_over_before_first_delta_but_never_splices_after_first_delta
     let blobs = InMemoryBlobStore::new();
     let cancel = CancelToken::new();
     let ctx = simple_ctx("hi");
-
-    // Attempt 1: primary fails 429 pre-first-delta -> seamlessly fails over to backup!
-    let ok_outcome = router
-        .infer(
+    let infer_smart = || {
+        router.infer(
             InferRequest {
                 model: "smart",
                 context: &ctx,
@@ -94,105 +96,29 @@ async fn route_fails_over_before_first_delta_but_never_splices_after_first_delta
             &cancel,
             &|_| {},
         )
-        .await?;
+    };
+
+    // Attempt 1: primary fails 429 pre-first-delta -> seamlessly fails over to backup!
+    let ok_outcome = infer_smart().await?;
     assert_eq!(ok_outcome.turn.parts, vec![Part::text("backup ok")]);
     assert_eq!(backup.recorded().len(), 1);
 
-    // Attempt 2: primary emits first delta then drops TCP mid-chunk -> StreamInterrupted, NO backup call!
-    let err = router
-        .infer(
-            InferRequest {
-                model: "smart",
-                context: &ctx,
-                capabilities: &[],
-                temperature: None,
-                max_tokens: None,
-                reasoning_effort: None,
-                extra: None,
-            },
-            &blobs,
-            &cancel,
-            &|_| {},
-        )
-        .await
-        .err()
-        .ok_or("expected StreamInterrupted")?;
-    assert!(matches!(
-        err,
-        KernelError::Oracle {
-            kind: OracleErrorKind::StreamInterrupted,
-            ..
-        }
-    ));
-    assert_eq!(backup.recorded().len(), 1);
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn post_delta_sse_error_event_upgrades_to_stream_interrupted_without_failover() -> TestResult
-{
-    let primary = MockServer::start(vec![MockResponse::sse(&[
-        "data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\n",
-        "data: {\"error\":{\"message\":\"upstream overloaded mid-stream\"}}\n\n",
-    ])])
-    .await?;
-    let backup = MockServer::start(vec![MockResponse::sse(&[
-        "data: {\"choices\":[{\"delta\":{\"content\":\"must not run\"},\"finish_reason\":\"stop\"}]}\n\n",
-        "data: [DONE]\n\n",
-    ])])
-    .await?;
-
-    let mut cfg = OracleConfig::default();
-    cfg.providers.insert(
-        "p1".to_owned(),
-        ProviderConfig::new(WireProtocol::OpenAiChat, primary.url(), None),
-    );
-    cfg.providers.insert(
-        "p2".to_owned(),
-        ProviderConfig::new(WireProtocol::OpenAiChat, backup.url(), None),
-    );
-    cfg.routes.insert(
-        "smart".to_owned(),
-        RouteConfig::new(vec![
-            RouteTarget::new("p1", "m1"),
-            RouteTarget::new("p2", "m2"),
-        ]),
-    );
-    let router = OracleRouter::new(cfg)?;
-    let blobs = InMemoryBlobStore::new();
-    let cancel = CancelToken::new();
-    let ctx = simple_ctx("hi");
-
-    let err = router
-        .infer(
-            InferRequest {
-                model: "smart",
-                context: &ctx,
-                capabilities: &[],
-                temperature: None,
-                max_tokens: None,
-                reasoning_effort: None,
-                extra: None,
-            },
-            &blobs,
-            &cancel,
-            &|_| {},
-        )
-        .await
-        .err()
-        .ok_or("expected StreamInterrupted on mid-stream SSE error frame")?;
-    assert!(matches!(
-        err,
-        KernelError::Oracle {
-            kind: OracleErrorKind::StreamInterrupted,
-            ..
-        }
-    ));
-    assert_eq!(
-        backup.recorded().len(),
-        0,
-        "post-delta SSE error must never silently fail over to backup target"
-    );
+    // Attempt 2 (TCP drop after delta) and Attempt 3 (in-band SSE error after delta) BOTH upgrade
+    // to StreamInterrupted and never silently fail over to backup!
+    for label in ["tcp drop", "sse error frame"] {
+        let err = infer_smart()
+            .await
+            .err()
+            .ok_or_else(|| format!("expected StreamInterrupted on mid-stream {label}"))?;
+        assert!(matches!(
+            err,
+            KernelError::Oracle {
+                kind: OracleErrorKind::StreamInterrupted,
+                ..
+            }
+        ));
+        assert_eq!(backup.recorded().len(), 1);
+    }
     Ok(())
 }
 
@@ -222,10 +148,14 @@ async fn mid_stream_cancel_returns_partial_outcome_and_strips_incomplete_tool_ca
     let router = Arc::new(OracleRouter::new(cfg)?);
     let cancel = CancelToken::new();
 
+    let first_delta = Arc::new(Notify::new());
     let cancel_bg = cancel.clone();
+    let delta_wait = Arc::clone(&first_delta);
     tokio::spawn(async move {
+        // Wait for BOTH the server to flush the partial tool_call chunk (`started`) AND the client
+        // to receive at least one text delta before firing `CancelToken` deterministically.
         started.notified().await;
-        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        delta_wait.notified().await;
         cancel_bg.cancel();
     });
 
@@ -244,7 +174,11 @@ async fn mid_stream_cancel_returns_partial_outcome_and_strips_incomplete_tool_ca
             },
             &blobs,
             &cancel,
-            &|_| {},
+            &|delta| {
+                if matches!(delta, kernel::oracle::InferDelta::Text(_)) {
+                    first_delta.notify_one();
+                }
+            },
         )
         .await?;
     release.notify_one();
@@ -439,12 +373,14 @@ async fn single_target_retries_transient_429_and_503_and_fails_fast_on_oversized
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn backoff_sleep_aborts_immediately_when_cancel_token_fires() -> TestResult {
-    let slow_retry = MockServer::start(vec![MockResponse::json(
-        429,
-        r#"{"error":{"message":"wait"}}"#,
-        vec![("retry-after".to_owned(), "5".to_owned())],
-    )])
-    .await?;
+    let slow_retry = Arc::new(
+        MockServer::start(vec![MockResponse::json(
+            429,
+            r#"{"error":{"message":"wait"}}"#,
+            vec![("retry-after".to_owned(), "5".to_owned())],
+        )])
+        .await?,
+    );
     let mut cfg = OracleConfig {
         retry_policy: RetryPolicy {
             max_retries_per_target: 2,
@@ -463,8 +399,12 @@ async fn backoff_sleep_aborts_immediately_when_cancel_token_fires() -> TestResul
     let ctx = simple_ctx("cancel during sleep");
     let cancel_sleep = CancelToken::new();
     let cancel_bg = cancel_sleep.clone();
+    let retry_probe = Arc::clone(&slow_retry);
     tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        while retry_probe.recorded().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         cancel_bg.cancel();
     });
     let started = std::time::Instant::now();

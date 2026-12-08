@@ -462,173 +462,6 @@ async fn c6_extension_client_preserves_fifo_signal_order_and_isolates_handler_pa
     Ok(())
 }
 
-struct TriChannelHandler {
-    received_facts: Arc<Mutex<Vec<Signal>>>,
-    lagged_channels: Arc<Mutex<Vec<(SignalChannel, u64)>>>,
-    stream_entered: Arc<tokio::sync::Notify>,
-    stream_released: Arc<std::sync::atomic::AtomicBool>,
-    release_stream: Arc<tokio::sync::Notify>,
-}
-
-#[async_trait]
-impl ExtensionHandler for TriChannelHandler {
-    async fn on_signal(&self, signal: Signal, _ctx: ExtensionSignalContext) {
-        if signal.topic().channel() == SignalChannel::Stream {
-            if !self
-                .stream_released
-                .load(std::sync::atomic::Ordering::Acquire)
-            {
-                self.stream_entered.notify_waiters();
-                while !self
-                    .stream_released
-                    .load(std::sync::atomic::Ordering::Acquire)
-                {
-                    self.release_stream.notified().await;
-                }
-            }
-            return;
-        }
-        if signal.topic().channel() == SignalChannel::Fact
-            && let Ok(mut guard) = self.received_facts.lock()
-        {
-            guard.push(signal);
-        }
-    }
-
-    async fn on_signal_lagged(&self, channel: SignalChannel, skipped: u64) {
-        if let Ok(mut guard) = self.lagged_channels.lock() {
-            guard.push((channel, skipped));
-        }
-    }
-}
-
-#[tokio::test]
-async fn extension_client_exits_cleanly_on_shutdown_frame_and_isolates_tri_channel_signals()
--> TestResult {
-    let rig = SdkTestRig::start().await?;
-    let ext_id = ExtensionId::new("sig-guard")?;
-    let mut perms = ExtensionPermissions::minimal(ext_id.clone());
-    perms.upcalls.insert(UpcallKind::Signal);
-    perms.syscalls.insert(SyscallScope::Storage);
-    perms.syscalls.insert(SyscallScope::TimelineRead);
-    rig.kernel
-        .gateway()
-        .set_memory_token("tok-sig-guard", TokenPolicy::extension(perms))?;
-
-    let client = rig.client("tok-sig-guard")?;
-    let reg = ExtensionRegistration::new(Source::new(ext_id.source_id(), "extension"))
-        .with_signal_filter(SignalFilter::all());
-    let ext_client = ExtensionClient::connect_with_config(
-        client.clone(),
-        reg,
-        ExtensionClientConfig {
-            max_concurrency: 4,
-            signal_queue_capacity: 16,
-        },
-    );
-    let received_facts = Arc::new(Mutex::new(Vec::new()));
-    let lagged_channels = Arc::new(Mutex::new(Vec::new()));
-    let stream_entered = Arc::new(tokio::sync::Notify::new());
-    let stream_released = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let release_stream = Arc::new(tokio::sync::Notify::new());
-    let handler = Arc::new(TriChannelHandler {
-        received_facts: Arc::clone(&received_facts),
-        lagged_channels: Arc::clone(&lagged_channels),
-        stream_entered: Arc::clone(&stream_entered),
-        stream_released: Arc::clone(&stream_released),
-        release_stream: Arc::clone(&release_stream),
-    });
-
-    let shutdown = CancelToken::new();
-    let mut rev_rx = rig.kernel.gateway().subscribe_extension_sessions();
-    let sdk_task = tokio::spawn(ext_client.run(handler, shutdown.clone()));
-
-    timeout_op("extension connect watch", async {
-        while rig
-            .kernel
-            .gateway()
-            .extension_session_epoch(&ext_id.source_id())
-            .is_none()
-            && rev_rx.changed().await.is_ok()
-        {}
-    })
-    .await?;
-
-    // Because Fact and Stream now run on isolated channel workers (P0-5), the 2 Facts arrive
-    // IMMEDIATELY even while the Stream worker is still blocked on the first Stream frame!
-    let stream_blocked = stream_entered.notified();
-    publish_stream_burst_then_facts(&rig, stream_blocked).await?;
-    wait_for_condition(
-        "2 facts received while stream worker is blocked",
-        || async { Ok(received_facts.lock().is_ok_and(|g| g.len() >= 2)) },
-    )
-    .await?;
-
-    // Release the Stream worker briefly, then test immediate graceful exit on server Shutdown.
-    stream_released.store(true, std::sync::atomic::Ordering::Release);
-    release_stream.notify_waiters();
-
-    if let Ok(lags) = lagged_channels.lock() {
-        assert!(
-            !lags.iter().any(|(ch, _)| *ch == SignalChannel::Fact),
-            "fact channel must never lag under stream burst: {lags:?}"
-        );
-    }
-
-    assert!(
-        rig.kernel
-            .gateway()
-            .notify_extension_shutdown(&ext_id.source_id(), "supervisor stopping")
-    );
-    timeout_op("sdk graceful exit on Shutdown frame", sdk_task).await??;
-
-    // Token remains valid until OS process exit so extension can flush final state.
-    client
-        .state()
-        .set("graceful_flush", Value::String("saved".to_owned()))
-        .await?;
-    assert_eq!(
-        client.state().get("graceful_flush").await?,
-        Some(Value::String("saved".to_owned()))
-    );
-    Ok(())
-}
-
-async fn publish_stream_burst_then_facts(
-    rig: &SdkTestRig,
-    stream_blocked: impl std::future::Future<Output = ()>,
-) -> TestResult {
-    // Emit one Stream frame first to pin the Stream worker at `release_stream`, then flood 1,000 more.
-    rig.kernel.signals().publish_stream_with(|| Signal::Stream {
-        actor: Actor::Foreground,
-        turn_id: 1,
-        frame: StreamFrame::Text {
-            text: "blocker".to_owned(),
-        },
-    });
-    timeout_op("stream worker blocked", stream_blocked).await?;
-    for i in 0..1_000_u64 {
-        rig.kernel.signals().publish_stream_with(|| Signal::Stream {
-            actor: Actor::Foreground,
-            turn_id: 1,
-            frame: StreamFrame::Text {
-                text: format!("d-{i}"),
-            },
-        });
-    }
-    for turn_id in 1..=2_u64 {
-        rig.kernel
-            .signals()
-            .publish_fact_with(|| Signal::TurnFinished {
-                actor: Actor::Foreground,
-                turn_id,
-                aborted: false,
-                final_event_id: Some(turn_id),
-            });
-    }
-    Ok(())
-}
-
 async fn wait_for_condition<F, Fut>(label: &str, mut check: F) -> TestResult
 where
     F: FnMut() -> Fut,
@@ -971,6 +804,7 @@ struct BlockingCustomShutdownHandler {
     custom_started: Arc<tokio::sync::Notify>,
     custom_cancelled: Arc<std::sync::atomic::AtomicBool>,
     facts_seen: Arc<Mutex<Vec<u64>>>,
+    lagged_channels: Arc<Mutex<Vec<(SignalChannel, u64)>>>,
 }
 
 #[async_trait]
@@ -991,6 +825,33 @@ impl ExtensionHandler for BlockingCustomShutdownHandler {
             _ => {}
         }
     }
+
+    async fn on_signal_lagged(&self, channel: SignalChannel, skipped: u64) {
+        if let Ok(mut guard) = self.lagged_channels.lock() {
+            guard.push((channel, skipped));
+        }
+    }
+}
+
+fn flood_custom_signals(rig: &SdkTestRig, count: u64) -> TestResult {
+    let ctrl_src = Actor::Control {
+        source_id: SourceId::new("admin:ctrl")?,
+    };
+    for idx in 1..=count {
+        rig.kernel
+            .signals()
+            .publish_custom(proto::signal::CustomSignal {
+                id: format!("sig_flood_{idx}"),
+                name: "ops.flood".to_owned(),
+                source: ctrl_src.clone(),
+                ts_ms: 1,
+                payload: json!({ "idx": idx }),
+                hop: 0,
+                parent_signal_id: None,
+                correlation_id: Some(format!("sig_flood_{idx}")),
+            });
+    }
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1001,10 +862,12 @@ async fn sdk_three_worker_signal_dispatcher_isolates_custom_block_and_cancels_on
     let ext_id = ExtensionId::new("iso-sig")?;
     let mut perms = ExtensionPermissions::minimal(ext_id.clone());
     perms.upcalls.insert(UpcallKind::Signal);
+    perms.syscalls.insert(SyscallScope::Storage);
     rig.kernel
         .gateway()
         .set_memory_token("tok-iso-sig", TokenPolicy::extension(perms))?;
 
+    let client = rig.client("tok-iso-sig")?;
     let reg = ExtensionRegistration::new(Source::new(ext_id.source_id(), "extension"))
         .with_signal_filter(SignalFilter::topics([
             SignalTopic::Turns,
@@ -1013,16 +876,26 @@ async fn sdk_three_worker_signal_dispatcher_isolates_custom_block_and_cancels_on
     let custom_started = Arc::new(tokio::sync::Notify::new());
     let custom_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let facts_seen = Arc::new(Mutex::new(Vec::new()));
+    let lagged_channels = Arc::new(Mutex::new(Vec::new()));
     let handler = Arc::new(BlockingCustomShutdownHandler {
         custom_started: Arc::clone(&custom_started),
         custom_cancelled: Arc::clone(&custom_cancelled),
         facts_seen: Arc::clone(&facts_seen),
+        lagged_channels: Arc::clone(&lagged_channels),
     });
 
     let shutdown = CancelToken::new();
     let mut rev_rx = rig.kernel.gateway().subscribe_extension_sessions();
     let sdk_task = tokio::spawn(
-        ExtensionClient::connect(rig.client("tok-iso-sig")?, reg).run(handler, shutdown.clone()),
+        ExtensionClient::connect_with_config(
+            client.clone(),
+            reg,
+            ExtensionClientConfig {
+                max_concurrency: 4,
+                signal_queue_capacity: 16,
+            },
+        )
+        .run(handler, shutdown.clone()),
     );
     timeout_op("iso-sig connect", async {
         while rig
@@ -1036,29 +909,14 @@ async fn sdk_three_worker_signal_dispatcher_isolates_custom_block_and_cancels_on
     .await?;
 
     // 1. Block the Custom worker indefinitely on `ctx.cancel()`, enqueue 300 more custom signals,
-    //    and verify that Fact signals still deliver immediately with zero HoL blocking!
+    //    and verify that Fact signals still deliver immediately with zero HoL blocking or Fact lag!
     let custom_wait = custom_started.notified();
     let _ = admin
         .signals()
         .emit_simple("ops.block", json!({ "idx": 0 }))
         .await?;
     timeout_op("custom handler entered", custom_wait).await?;
-    for idx in 1..=300_u64 {
-        rig.kernel
-            .signals()
-            .publish_custom(proto::signal::CustomSignal {
-                id: format!("sig_flood_{idx}"),
-                name: "ops.flood".to_owned(),
-                source: Actor::Control {
-                    source_id: SourceId::new("admin:ctrl")?,
-                },
-                ts_ms: 1,
-                payload: json!({ "idx": idx }),
-                hop: 0,
-                parent_signal_id: None,
-                correlation_id: Some(format!("sig_flood_{idx}")),
-            });
-    }
+    flood_custom_signals(&rig, 300)?;
     rig.kernel.signals().publish(Signal::TurnFinished {
         actor: Actor::Foreground,
         turn_id: 77,
@@ -1069,9 +927,15 @@ async fn sdk_three_worker_signal_dispatcher_isolates_custom_block_and_cancels_on
         Ok(facts_seen.lock().is_ok_and(|g| g.contains(&77)))
     })
     .await?;
+    if let Ok(lags) = lagged_channels.lock() {
+        assert!(
+            !lags.iter().any(|(ch, _)| *ch == SignalChannel::Fact),
+            "fact channel must never lag under custom burst: {lags:?}"
+        );
+    }
 
-    // 2. Server Shutdown frame immediately fires `ctx.cancel()` and exits well under 1s without
-    //    draining the 300 queued custom signals.
+    // 2. Server Shutdown frame immediately fires `ctx.cancel()` and exits cleanly without draining
+    //    the 300 queued custom signals, while keeping token valid for final state flush.
     assert!(
         rig.kernel
             .gateway()
@@ -1079,6 +943,15 @@ async fn sdk_three_worker_signal_dispatcher_isolates_custom_block_and_cancels_on
     );
     timeout_op("fast shutdown exit", sdk_task).await??;
     assert!(custom_cancelled.load(std::sync::atomic::Ordering::Acquire));
+
+    client
+        .state()
+        .set("graceful_flush", Value::String("saved".to_owned()))
+        .await?;
+    assert_eq!(
+        client.state().get("graceful_flush").await?,
+        Some(Value::String("saved".to_owned()))
+    );
     Ok(())
 }
 
@@ -1216,6 +1089,8 @@ async fn sdk_cross_channel_signal_control_signal_propagates_parent_and_hits_hop_
 }
 
 struct SlowControlHandler {
+    first_entered: Arc<tokio::sync::Notify>,
+    cancelled_seen: Arc<std::sync::atomic::AtomicBool>,
     release_tx: tokio::sync::watch::Sender<bool>,
 }
 
@@ -1228,9 +1103,14 @@ impl ExtensionHandler for SlowControlHandler {
         _payload: Value,
         ctx: ExtensionCallContext,
     ) -> std::result::Result<Value, ExtensionHandlerError> {
+        self.first_entered.notify_waiters();
         let mut rx = self.release_tx.subscribe();
         tokio::select! {
-            () = ctx.cancel().cancelled() => Err(ExtensionHandlerError::cancelled("cancelled")),
+            () = ctx.cancel().cancelled() => {
+                self.cancelled_seen
+                    .store(true, std::sync::atomic::Ordering::Release);
+                Err(ExtensionHandlerError::cancelled("cancelled"))
+            }
             _ = rx.wait_for(|&done| done) => Ok(json!({ "done": true })),
         }
     }
@@ -1246,6 +1126,8 @@ async fn sdk_upcall_dispatcher_sheds_overload_fast_without_blocking_cancel() -> 
         .gateway()
         .set_memory_token("tok-slowsvc", TokenPolicy::extension(perms))?;
 
+    let first_entered = Arc::new(tokio::sync::Notify::new());
+    let cancelled_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (release_tx, _release_rx) = tokio::sync::watch::channel(false);
     let shutdown = CancelToken::new();
     let sdk_task = tokio::spawn(
@@ -1260,6 +1142,8 @@ async fn sdk_upcall_dispatcher_sheds_overload_fast_without_blocking_cancel() -> 
         )
         .run(
             Arc::new(SlowControlHandler {
+                first_entered: Arc::clone(&first_entered),
+                cancelled_seen: Arc::clone(&cancelled_seen),
                 release_tx: release_tx.clone(),
             }),
             shutdown.clone(),
@@ -1273,30 +1157,49 @@ async fn sdk_upcall_dispatcher_sheds_overload_fast_without_blocking_cancel() -> 
     })
     .await?;
 
-    // Admission ceiling for max_concurrency=1 is 1 + max(2, 16) = 17. Launch 22 concurrent calls
-    // so excess calls immediately shed with code == "overloaded" without blocking.
-    let mut handles = Vec::new();
-    for _ in 0..22 {
-        let client = admin.clone();
-        handles.push(tokio::spawn(async move {
-            client.control_ok("slowsvc.hold", json!({})).await
-        }));
-    }
-    tokio::time::sleep(Duration::from_millis(120)).await;
-    let _ = release_tx.send(true);
+    // Occupy the single execution slot and wait deterministically for entry.
+    let entered_wait = first_entered.notified();
+    let blocker_client = admin.clone();
+    let blocker =
+        tokio::spawn(async move { blocker_client.control_ok("slowsvc.hold", json!({})).await });
+    timeout_op("first slowsvc call entered", entered_wait).await?;
 
-    let mut overloaded = 0_usize;
-    for handle in handles {
-        if let Err(err) = timeout_op("overload call result", handle).await??
-            && err.code() == "overloaded"
-        {
-            overloaded += 1;
-        }
+    // Saturate the dispatcher admission queue with concurrent calls until at least one sheds
+    // immediately with `overloaded`, then cancel the in-flight blocker while still saturated.
+    let mut flood = tokio::task::JoinSet::new();
+    for _ in 0..32 {
+        let client = admin.clone();
+        flood.spawn(async move { client.control_ok("slowsvc.hold", json!({})).await });
     }
+    let mut overloaded = 0_usize;
+    timeout_op("wait for first overloaded shed", async {
+        while let Some(res) = flood.join_next().await {
+            if let Ok(Err(err)) = res
+                && err.code() == "overloaded"
+            {
+                overloaded += 1;
+                break;
+            }
+        }
+    })
+    .await?;
     assert!(
         overloaded >= 1,
         "expected excess concurrent calls beyond admission cap to shed with code='overloaded'"
     );
+
+    // Abort the active HTTP request while saturated; cancellation must propagate promptly.
+    blocker.abort();
+    wait_for_condition("in-flight blocker cancelled under overload", || async {
+        Ok(cancelled_seen.load(std::sync::atomic::Ordering::Acquire))
+    })
+    .await?;
+
+    let _ = release_tx.send(true);
+    while timeout_op("drain flood task", flood.join_next())
+        .await?
+        .is_some()
+    {}
 
     shutdown.cancel();
     sdk_task.await?;
@@ -1458,6 +1361,15 @@ async fn sdk_live_config_sync_coalesces_revisions_and_isolates_panics() -> TestR
 
     shutdown.cancel();
     sdk_task.await?;
+    let revs = seen_revs
+        .lock()
+        .map_err(|_| "seen_revs lock poisoned")?
+        .clone();
+    assert_eq!(
+        revs,
+        vec![1, 2, 4],
+        "expected rev 3 to coalesce into rev 4 and rev 2 panic to stay isolated"
+    );
     Ok(())
 }
 

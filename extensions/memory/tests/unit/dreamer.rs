@@ -13,19 +13,21 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use om_ext_memory::{
-    ConflictRelation, Dreamer, DreamerInit, EdgeKind, EmbedderMode, EmbeddingCalibration,
-    EpisodeRecord, FallbackEmbedder, MAX_SELF_PREFS_SLOT_BYTES, MAX_SELF_PRIVATE_SLOT_BYTES,
-    MemoryBackend as _, MemoryDreamRequest, MemoryError, MemoryExportRequest, MemoryKind,
-    MemoryMode, MemoryOrigin, MemoryRuntimeConfig, Result as MemoryResult, SLOT_SELF_PREFS,
-    SLOT_SELF_PRIVATE, SlotPublisher, SqliteBackend, TextGenerator, WriteMemoryInput,
-    clamp_markdown_bytes, export_memory_markdown, parse_conflict_response, run_conflict_resolution,
-    run_entity_and_observation_consolidation, run_mental_model_compilation, slot_budget_for_slug,
+    ConflictRelation, Dreamer, DreamerInit, EdgeKind, EmbeddingCalibration, EpisodeRecord,
+    MAX_SELF_PREFS_SLOT_BYTES, MAX_SELF_PRIVATE_SLOT_BYTES, MemoryBackend as _, MemoryDreamRequest,
+    MemoryError, MemoryExportRequest, MemoryKind, MemoryMode, MemoryOrigin, MemoryRuntimeConfig,
+    Result as MemoryResult, SLOT_SELF_PREFS, SLOT_SELF_PRIVATE, SlotPublisher, SqliteBackend,
+    TextGenerator, WriteMemoryInput, clamp_markdown_bytes, export_memory_markdown,
+    parse_conflict_response, run_conflict_resolution, run_entity_and_observation_consolidation,
+    run_mental_model_compilation, slot_budget_for_slug,
 };
 use proto::AgentExposure;
 use proto::oracle::InferenceGenerateRequest;
 use proto::runtime::{MAX_SLOT_BYTES_PER_EXTENSION, StaticSlot};
 use sdk::CancelToken;
 use tempfile::tempdir;
+
+use crate::DisabledEmbedder;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -289,7 +291,7 @@ async fn consolidation_merges_same_kind_aliases_synthesizes_observations_and_is_
 -> TestResult {
     let dir = tempdir()?;
     let backend = SqliteBackend::open(dir.path().join("consolidate.db")).await?;
-    let embedder = FallbackEmbedder::new(EmbedderMode::Disabled);
+    let embedder = DisabledEmbedder;
     let t0 = 1_796_600_000_000_i64;
 
     let ep = backend
@@ -527,7 +529,7 @@ async fn verify_export_and_slot_deletion(
     let dreamer = Dreamer::spawn(DreamerInit {
         omachine: None,
         backend: Arc::clone(&backend) as Arc<dyn om_ext_memory::MemoryBackend>,
-        embedder: Arc::new(FallbackEmbedder::new(EmbedderMode::Disabled)),
+        embedder: Arc::new(DisabledEmbedder),
         generator: Arc::clone(&generator) as Arc<dyn TextGenerator>,
         slots: Arc::clone(&slots) as Arc<dyn SlotPublisher>,
         observer: None,
@@ -557,7 +559,7 @@ async fn sleep_only_dreamer_does_not_retrigger_repeatedly_while_idle() -> TestRe
     let dreamer = Dreamer::spawn(DreamerInit {
         omachine: None,
         backend: Arc::clone(&backend) as Arc<dyn om_ext_memory::MemoryBackend>,
-        embedder: Arc::new(FallbackEmbedder::new(EmbedderMode::Disabled)),
+        embedder: Arc::new(DisabledEmbedder),
         generator: Arc::clone(&generator) as Arc<dyn TextGenerator>,
         slots: Arc::clone(&slots) as Arc<dyn SlotPublisher>,
         observer: None,

@@ -94,19 +94,6 @@ impl SchedulerManager {
         self.engine.shutdown().await;
     }
 
-    /// Returns the currently active validated [`SchedulerRuntimeConfig`].
-    #[must_use]
-    pub fn current_config(&self) -> SchedulerRuntimeConfig {
-        self.engine.current_config()
-    }
-
-    /// Returns the latest applied host config revision (`0` when unmanaged/standalone).
-    #[inline]
-    #[must_use]
-    pub fn config_revision(&self) -> u64 {
-        self.engine.config_revision()
-    }
-
     /// Returns the latest completed Extension Plane registration epoch (`0` before first handshake).
     #[inline]
     #[must_use]

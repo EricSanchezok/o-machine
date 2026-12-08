@@ -120,16 +120,6 @@ impl ManualClock {
             }
         }
     }
-
-    /// Advances the clock to at least `target_ms` (never moving backward),
-    /// returning the resulting Unix millisecond timestamp.
-    #[inline]
-    pub fn set_ms(&self, target_ms: i64) -> i64 {
-        let clamped = target_ms.max(0);
-        self.now_ms
-            .fetch_max(clamped, Ordering::AcqRel)
-            .max(clamped)
-    }
 }
 
 impl Default for ManualClock {

@@ -229,7 +229,7 @@ impl SqliteDb {
     /// Executes a closure directly on the dedicated writer connection without an automatic
     /// transaction wrapper (used when post-commit filesystem cleanup must remain serialized with
     /// subsequent writers, e.g. `SqliteFsBlobStore::sweep_expired`).
-    pub async fn write_conn<F, R>(&self, f: F) -> Result<R>
+    pub(crate) async fn write_conn<F, R>(&self, f: F) -> Result<R>
     where
         F: FnOnce(&mut Connection) -> Result<R> + Send + 'static,
         R: Send + 'static,

@@ -34,7 +34,6 @@ fn bot_policy_four_way_layers_intersect_across_capabilities_hooks_slots_and_skil
 
     let mut policy = BotPolicy::default();
     assert!(policy.is_unrestricted_capabilities());
-    assert!(policy.is_unrestricted_before_infer_hooks());
     assert!(policy.is_unrestricted_static_slots());
     assert!(policy.is_unrestricted_skills());
     assert!(policy.in_roster);
@@ -189,7 +188,7 @@ fn bot_policy_patch_merges_layers_folds_empty_layers_and_enforces_limits() -> Te
         oversized_layers.layers.insert(
             format!("layer_{idx}"),
             BotPolicyLayer {
-                capabilities: Some(PolicyRule::allow_all()),
+                capabilities: Some(PolicyRule::All { deny: Vec::new() }),
                 ..BotPolicyLayer::default()
             },
         );
@@ -225,26 +224,10 @@ fn bot_policy_patch_merges_layers_folds_empty_layers_and_enforces_limits() -> Te
 }
 
 #[test]
-fn bot_policy_and_patch_reject_unknown_fields_and_legacy_shapes() {
-    assert!(
-        serde_json::from_value::<BotPolicy>(json!({
-            "capability_layers": {},
-            "inherit_static_slots": false
-        }))
-        .is_err()
-    );
-    assert!(
-        serde_json::from_value::<BotPolicyLayer>(json!({
-            "hooks": { "mode": "all" }
-        }))
-        .is_err()
-    );
-    assert!(
-        serde_json::from_value::<BotPolicyPatch>(json!({
-            "inherit_before_infer_hooks": false
-        }))
-        .is_err()
-    );
+fn bot_policy_and_patch_reject_unknown_fields_and_invalid_selectors() {
+    assert!(serde_json::from_value::<BotPolicy>(json!({ "unknown_field": true })).is_err());
+    assert!(serde_json::from_value::<BotPolicyLayer>(json!({ "unknown_field": true })).is_err());
+    assert!(serde_json::from_value::<BotPolicyPatch>(json!({ "unknown_field": true })).is_err());
     assert!(
         serde_json::from_value::<BotPatch>(json!({
             "polcy": { "in_roster": false }

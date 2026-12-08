@@ -51,22 +51,6 @@ fn scoped_ext_policy(
     Ok(policy)
 }
 
-async fn call_control(h: &TestHarness, token: &str, op: &str, payload: Value) -> ControlResponse {
-    h.kernel
-        .gateway()
-        .handle_control(
-            token,
-            ControlRequest {
-                op: op.to_owned(),
-                payload,
-                parent_call_id: None,
-                parent_signal_id: None,
-            },
-            &CancelToken::new(),
-        )
-        .await
-}
-
 fn err_code(resp: &ControlResponse) -> Option<&str> {
     resp.payload.get("code").and_then(Value::as_str)
 }
@@ -89,7 +73,7 @@ async fn append_ok(
     token: &str,
     payload: Value,
 ) -> Result<EventAppendReceipt, Box<dyn std::error::Error>> {
-    let resp = call_control(h, token, "event.append", payload).await;
+    let resp = h.control(token, "event.append", payload).await;
     assert!(resp.ok, "unexpected error: {:?}", resp.payload);
     Ok(serde_json::from_value(resp.payload)?)
 }
@@ -225,18 +209,14 @@ async fn event_append_enforces_scope_ownership_and_payload_invariants() -> TestR
         scoped_ext_policy("cron", None, &[], &[SyscallScope::TimelineSubmit], &[])?,
     )?;
 
-    let denied = call_control(
-        &h,
-        "tok-submit-only",
+    let denied = h.control("tok-submit-only",
         "event.append",
         json!({ "timeline": "channel:ext:cron", "role": "user", "parts": [{ "type": "text", "text": "x" }] }),
     )
     .await;
     assert_eq!(err_code(&denied), Some("unauthorized"));
 
-    let foreign = call_control(
-        &h,
-        "tok-voice",
+    let foreign = h.control("tok-voice",
         "event.append",
         json!({ "timeline": "channel:cli:mac", "role": "user", "parts": [{ "type": "text", "text": "x" }] }),
     )
@@ -251,7 +231,7 @@ async fn event_append_enforces_scope_ownership_and_payload_invariants() -> TestR
         json!({ "timeline": "foreground", "role": "assistant", "parts": [{ "type": "text", "text": "forged" }] }),
         json!({ "timeline": "foreground", "role": "user", "interrupted": true, "parts": [{ "type": "text", "text": "x" }] }),
     ] {
-        let r = call_control(&h, "tok-voice", "event.append", bad).await;
+        let r = h.control("tok-voice", "event.append", bad).await;
         assert_eq!(err_code(&r), Some("invalid_argument"));
     }
     Ok(())
@@ -349,13 +329,13 @@ async fn event_append_foreground_records_attributed_context_and_isolates_idempot
 
     h.oracle
         .push_step("foreground", ScriptedStep::turn(text_turn("Noted.")));
-    let _ = call_control(
-        &h,
-        "tok-cli",
-        "timeline.submit",
-        json!({ "parts": [{ "type": "text", "text": "What seat do I prefer?" }] }),
-    )
-    .await;
+    let _ = h
+        .control(
+            "tok-cli",
+            "timeline.submit",
+            json!({ "parts": [{ "type": "text", "text": "What seat do I prefer?" }] }),
+        )
+        .await;
     let _ = h.kernel.step().await?;
 
     let rendered = recorded_user_texts(&h);
@@ -442,13 +422,13 @@ async fn event_append_foreground_serializes_at_turn_boundary_and_cancels_cleanly
     h.oracle
         .push_step("foreground", ScriptedStep::turn(text_turn("turn finished")));
 
-    let _ = call_control(
-        &h,
-        "tok-cli",
-        "timeline.submit",
-        json!({ "parts": [{ "type": "text", "text": "run barrier" }] }),
-    )
-    .await;
+    let _ = h
+        .control(
+            "tok-cli",
+            "timeline.submit",
+            json!({ "parts": [{ "type": "text", "text": "run barrier" }] }),
+        )
+        .await;
     let kernel_bg = Arc::clone(&h.kernel);
     let turn_task = tokio::spawn(async move { kernel_bg.step().await });
     entered.notified().await;
@@ -595,13 +575,13 @@ async fn event_append_foreground_rejects_reentrant_hook_call_immediately() -> Te
 
     h.oracle
         .push_step("foreground", ScriptedStep::turn(text_turn("hook done")));
-    let _ = call_control(
-        &h,
-        "tok-cli",
-        "timeline.submit",
-        json!({ "parts": [{ "type": "text", "text": "trigger hook" }] }),
-    )
-    .await;
+    let _ = h
+        .control(
+            "tok-cli",
+            "timeline.submit",
+            json!({ "parts": [{ "type": "text", "text": "trigger hook" }] }),
+        )
+        .await;
     let _ = tokio::time::timeout(Duration::from_secs(3), h.kernel.step()).await??;
     ext_driver.await?;
     let captured = captured_err.lock().await.clone();

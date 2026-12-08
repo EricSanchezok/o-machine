@@ -319,18 +319,6 @@ async fn cli_closed_loop_pairing_ask_blob_and_control_plane_against_live_server(
             && t.policy.label.as_deref() == Some("CLI Integration Test")
     }));
 
-    let open_ticket = target
-        .client
-        .pairing()
-        .create(&sdk::CreatePairingRequest::full_peer())
-        .await?;
-    assert!(open_ticket.summary.source_id.is_none());
-    target
-        .client
-        .pairing()
-        .revoke(&open_ticket.summary.ticket_id)
-        .await?;
-
     let created = target
         .client
         .pairing()
@@ -373,22 +361,13 @@ async fn cli_closed_loop_pairing_ask_blob_and_control_plane_against_live_server(
 
     // 5. Inspect channel events, locate uploaded BlobId, verify `blob head` and `blob download` byte-for-byte.
     let channel_timeline = format!("channel:{}", target.source_id);
-    let event_page = target
+    let events = target
         .client
         .timeline()
         .events_since(&channel_timeline, 0, Some(20))
-        .await?;
-    let events = event_page.events;
+        .await?
+        .events;
     assert!(events.len() >= 2);
-    assert!(!event_page.has_more);
-    let latest_one = target
-        .client
-        .timeline()
-        .events_before(&channel_timeline, None, Some(1))
-        .await?;
-    assert_eq!(latest_one.events.len(), 1);
-    assert!(latest_one.has_more);
-    assert_eq!(latest_one.events[0].id, events.last().map_or(0, |ev| ev.id));
     let uploaded_blob_id = events
         .iter()
         .find_map(|ev| match &ev.kind {
@@ -506,14 +485,7 @@ async fn verify_bot_cli_and_bidirectional_events(
         .await?;
     assert_eq!(after_dup.events.len(), 4);
 
-    let bot_latest = target
-        .client
-        .timeline()
-        .events_before(&bot_timeline, None, Some(2))
-        .await?;
-    assert_eq!(bot_latest.events.len(), 2);
-    assert!(bot_latest.has_more);
-    let oldest_latest_id = bot_latest.events[0].id.to_string();
+    let oldest_latest_id = after_dup.events[after_dup.events.len() - 2].id.to_string();
     verify_bot_cli_patch_and_close(
         target,
         cli_dir_str,

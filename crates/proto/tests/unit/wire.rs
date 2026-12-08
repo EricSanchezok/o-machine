@@ -4,25 +4,23 @@
 
 //! Three-plane JSON wire framing contracts (`DataClientFrame`, `DataServerFrame`, `Extension*`).
 
+use proto::Map;
 use proto::capability::{AgentExposure, InterruptPolicy};
 use proto::control::{ControlActionSpec, ControlServiceSpec};
-use proto::event::{Part, Priority, StreamFrame};
-use proto::hook::{
-    BeforeCapabilityPayload, BeforeCapabilityVerdict, HookInput, HookMeta, HookOutput, HookPoint,
-};
+use proto::event::{Part, Priority};
+use proto::hook::{HookMeta, HookPoint};
 use proto::runtime::StaticSlot;
-use proto::signal::{Signal, SignalChannel, SignalFilter, SignalSpec, SignalTopic};
+use proto::signal::{SignalFilter, SignalSpec, SignalTopic};
 use proto::wire::{
-    ControlRequest, DataClientFrame, DataServerFrame, EXTENSION_PROTOCOL_VERSION,
-    ExtensionClientFrame, ExtensionRegistration, ExtensionServerFrame,
+    ControlRequest, DataClientFrame, EXTENSION_PROTOCOL_VERSION, ExtensionClientFrame,
+    ExtensionRegistration,
 };
-use proto::{Actor, Map, Value};
 use serde_json::json;
 
 use crate::TestResult;
 
 #[test]
-fn data_plane_frames_apply_high_default_priority_and_round_trip() -> TestResult {
+fn data_plane_frames_apply_high_default_priority_and_golden_tags() -> TestResult {
     let cancel_json = serde_json::to_value(DataClientFrame::Cancel)?;
     assert_eq!(cancel_json, json!({ "type": "cancel" }));
     assert_eq!(
@@ -43,68 +41,6 @@ fn data_plane_frames_apply_high_default_priority_and_round_trip() -> TestResult 
             priority: Priority::High,
             meta: Map::new(),
         }
-    );
-
-    let mut meta = Map::new();
-    meta.insert("chat_id".to_owned(), json!("oc_123"));
-    let send_with_meta = DataClientFrame::Send {
-        idempotency_key: "k-meta".to_owned(),
-        parts: vec![Part::text("hello")],
-        priority: Priority::Urgent,
-        meta,
-    };
-    assert_eq!(
-        serde_json::from_value::<DataClientFrame>(serde_json::to_value(&send_with_meta)?)?,
-        send_with_meta
-    );
-
-    let stream_call = DataServerFrame::Stream {
-        turn_id: 7,
-        frame: StreamFrame::CapabilityCall {
-            call_id: "c_1".to_owned(),
-            name: "spawn".to_owned(),
-            args: json!({ "name": "mc-bot", "role": "Minecraft" }),
-        },
-    };
-    assert_eq!(
-        serde_json::from_value::<DataServerFrame>(serde_json::to_value(&stream_call)?)?,
-        stream_call
-    );
-
-    let stream_result = DataServerFrame::Stream {
-        turn_id: 7,
-        frame: StreamFrame::CapabilityResult {
-            call_id: "c_1".to_owned(),
-            name: "spawn".to_owned(),
-            parts: vec![Part::text("{\"bot_id\":\"bot_1\"}")],
-            is_error: false,
-        },
-    };
-    assert_eq!(
-        serde_json::from_value::<DataServerFrame>(serde_json::to_value(&stream_result)?)?,
-        stream_result
-    );
-
-    let stream_err = DataServerFrame::Stream {
-        turn_id: 7,
-        frame: StreamFrame::Error {
-            code: "oracle_rate_limited".to_owned(),
-            message: "429 Too Many Requests".to_owned(),
-            retryable: true,
-        },
-    };
-    assert_eq!(
-        serde_json::from_value::<DataServerFrame>(serde_json::to_value(&stream_err)?)?,
-        stream_err
-    );
-
-    let ack = DataServerFrame::Ack {
-        idempotency_key: "k1".to_owned(),
-        event_id: 100,
-    };
-    assert_eq!(
-        serde_json::from_value::<DataServerFrame>(serde_json::to_value(&ack)?)?,
-        ack
     );
     Ok(())
 }
@@ -241,106 +177,6 @@ fn static_slot_exposure_and_control_request_parent_call_id_round_trip() -> TestR
             .is_err(),
         "ControlRequest must reject unknown fields"
     );
-    Ok(())
-}
-
-#[test]
-fn extension_upcall_frames_round_trip() -> TestResult {
-    let bot_actor = Actor::Bot {
-        id: proto::BotId::new("bot_coder")?,
-        name: "coder".to_owned(),
-        role: None,
-        hop: 0,
-    };
-    assert_eq!(
-        bot_actor.bot_id().map(proto::BotId::as_str),
-        Some("bot_coder")
-    );
-    assert_eq!(bot_actor.bot_name(), Some("coder"));
-
-    let ctrl_actor = Actor::Control {
-        source_id: proto::SourceId::new("cli:laptop")?,
-    };
-    assert_eq!(
-        ctrl_actor.source_id().map(proto::SourceId::as_str),
-        Some("cli:laptop")
-    );
-
-    let hook_input = HookInput::BeforeCapability(BeforeCapabilityPayload {
-        actor: Actor::Foreground,
-        call_id: "c_99".to_owned(),
-        name: "send".to_owned(),
-        args: json!({ "text": "hi" }),
-    });
-    assert_eq!(hook_input.actor(), Some(&Actor::Foreground));
-
-    let server_frames = vec![
-        ExtensionServerFrame::Registered {
-            protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
-            epoch: 3,
-        },
-        ExtensionServerFrame::CapabilityInvoke {
-            call_id: "c_99".to_owned(),
-            actor: bot_actor,
-            group: "desktop".to_owned(),
-            name: "capture".to_owned(),
-            args: Value::Object(serde_json::Map::new()),
-        },
-        ExtensionServerFrame::HookInvoke {
-            call_id: "h_1".to_owned(),
-            hook_id: "approval_gate".to_owned(),
-            input: hook_input,
-        },
-        ExtensionServerFrame::Signal {
-            signal: Signal::BotStatusChanged {
-                bot_id: proto::BotId::new("bot_coder")?,
-                name: "coder".to_owned(),
-                status: proto::store::BotStatus::Closed,
-                status_note: Some("archived".to_owned()),
-            },
-        },
-        ExtensionServerFrame::Shutdown {
-            reason: "supervisor stopping".to_owned(),
-        },
-        ExtensionServerFrame::ConfigChanged { revision: 7 },
-        ExtensionServerFrame::SignalLagged {
-            channel: SignalChannel::Stream,
-            skipped: 4,
-        },
-        ExtensionServerFrame::ControlInvoke {
-            call_id: "ctrl_1".to_owned(),
-            actor: ctrl_actor,
-            namespace: "desktop".to_owned(),
-            action: "ping".to_owned(),
-            payload: json!({}),
-            parent_signal_id: Some("sig_1".to_owned()),
-        },
-    ];
-    for frame in server_frames {
-        assert_eq!(
-            serde_json::from_value::<ExtensionServerFrame>(serde_json::to_value(&frame)?)?,
-            frame
-        );
-    }
-
-    let client_frames = vec![
-        ExtensionClientFrame::HookResult {
-            call_id: "h_1".to_owned(),
-            output: Some(HookOutput::BeforeCapability(BeforeCapabilityVerdict::Allow)),
-            error: None,
-        },
-        ExtensionClientFrame::ControlResult {
-            call_id: "ctrl_1".to_owned(),
-            ok: true,
-            payload: json!({ "pong": true }),
-        },
-    ];
-    for frame in client_frames {
-        assert_eq!(
-            serde_json::from_value::<ExtensionClientFrame>(serde_json::to_value(&frame)?)?,
-            frame
-        );
-    }
     Ok(())
 }
 

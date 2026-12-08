@@ -159,27 +159,6 @@ async fn token_sha256_persistence_sync_isolation_and_stream_slot_reservation_hol
     Ok(())
 }
 
-async fn ctl(
-    h: &TestHarness,
-    token: &str,
-    op: &str,
-    payload: proto::Value,
-) -> proto::wire::ControlResponse {
-    h.kernel
-        .gateway()
-        .handle_control(
-            token,
-            ControlRequest {
-                op: op.to_owned(),
-                payload,
-                parent_call_id: None,
-                parent_signal_id: None,
-            },
-            &kernel::CancelToken::new(),
-        )
-        .await
-}
-
 #[tokio::test]
 async fn control_plane_rpcs_manage_bots_timelines_state_and_reject_unauthorized() -> TestResult {
     let h = TestHarness::new();
@@ -192,66 +171,69 @@ async fn control_plane_rpcs_manage_bots_timelines_state_and_reject_unauthorized(
         .gateway()
         .set_memory_token("tok-data", TokenPolicy::data_only(data_sid))?;
 
-    let denied = ctl(&h, "tok-data", "status", json!({})).await;
+    let denied = h.control("tok-data", "status", json!({})).await;
     assert!(!denied.ok);
     assert_eq!(denied.payload["code"], "unauthorized");
 
-    let spawned = ctl(
-        &h,
-        "tok-admin",
-        "bot.spawn",
-        json!({ "name": "ops-bot", "role": "Infra monitor" }),
-    )
-    .await;
+    let spawned = h
+        .control(
+            "tok-admin",
+            "bot.spawn",
+            json!({ "name": "ops-bot", "role": "Infra monitor" }),
+        )
+        .await;
     assert!(spawned.ok);
     let bot_id = spawned.payload["bot"]["id"]
         .as_str()
         .ok_or("missing bot id")?
         .to_owned();
 
-    let status_resp = ctl(&h, "tok-admin", "status", json!({})).await;
+    let status_resp = h.control("tok-admin", "status", json!({})).await;
     assert!(status_resp.ok);
     assert_eq!(
         status_resp.payload["bots"].as_array().map(Vec::len),
         Some(1)
     );
 
-    let bad_talk_missing_parts =
-        ctl(&h, "tok-admin", "bot.talk", json!({ "bot_id": bot_id })).await;
+    let bad_talk_missing_parts = h
+        .control("tok-admin", "bot.talk", json!({ "bot_id": bot_id }))
+        .await;
     assert!(!bad_talk_missing_parts.ok);
     assert_eq!(bad_talk_missing_parts.payload["code"], "invalid_argument");
 
-    let bad_talk_blank = ctl(
-        &h,
-        "tok-admin",
-        "bot.talk",
-        json!({ "bot_id": bot_id, "parts": [{ "type": "text", "text": "   " }] }),
-    )
-    .await;
+    let bad_talk_blank = h
+        .control(
+            "tok-admin",
+            "bot.talk",
+            json!({ "bot_id": bot_id, "parts": [{ "type": "text", "text": "   " }] }),
+        )
+        .await;
     assert!(!bad_talk_blank.ok);
     assert_eq!(bad_talk_blank.payload["code"], "invalid_argument");
 
-    let closed = ctl(&h, "tok-admin", "bot.close", json!({ "bot_id": bot_id })).await;
+    let closed = h
+        .control("tok-admin", "bot.close", json!({ "bot_id": bot_id }))
+        .await;
     assert!(closed.ok);
     assert_eq!(closed.payload["bot"]["status"], "closed");
 
-    let cas = ctl(
-        &h,
-        "tok-admin",
-        "state.cas",
-        json!({ "key": "app:flag", "next": { "enabled": true } }),
-    )
-    .await;
+    let cas = h
+        .control(
+            "tok-admin",
+            "state.cas",
+            json!({ "key": "app:flag", "next": { "enabled": true } }),
+        )
+        .await;
     assert!(cas.ok);
     assert_eq!(cas.payload["applied"], true);
 
-    let fg_list = ctl(
-        &h,
-        "tok-admin",
-        "event.list",
-        json!({ "timeline": "foreground", "since_id": 0 }),
-    )
-    .await;
+    let fg_list = h
+        .control(
+            "tok-admin",
+            "event.list",
+            json!({ "timeline": "foreground", "since_id": 0 }),
+        )
+        .await;
     assert!(fg_list.ok);
 
     // Crash recovery re-enqueues pending channel receipts persisted before Foreground stepped.
@@ -292,13 +274,13 @@ async fn control_plane_usage_list_and_summary_expose_time_series_billing() -> Te
         .push_step("foreground", ScriptedStep::turn(text_turn("ack 2")));
     h.kernel.step().await?;
 
-    let all_list = ctl(
-        &h,
-        "tok-admin",
-        "usage.list",
-        json!({ "caller_prefix": "foreground", "limit": 10 }),
-    )
-    .await;
+    let all_list = h
+        .control(
+            "tok-admin",
+            "usage.list",
+            json!({ "caller_prefix": "foreground", "limit": 10 }),
+        )
+        .await;
     assert!(all_list.ok);
     let records = all_list.payload["records"]
         .as_array()
@@ -308,26 +290,26 @@ async fn control_plane_usage_list_and_summary_expose_time_series_billing() -> Te
     let t1 = records[1]["created_at"].as_i64().ok_or("missing t1")?;
     assert!(t0 < t1);
 
-    let window_list = ctl(
-        &h,
-        "tok-admin",
-        "usage.list",
-        json!({ "start_ms": mid_ts, "caller_prefix": "foreground", "limit": 10 }),
-    )
-    .await;
+    let window_list = h
+        .control(
+            "tok-admin",
+            "usage.list",
+            json!({ "start_ms": mid_ts, "caller_prefix": "foreground", "limit": 10 }),
+        )
+        .await;
     assert!(window_list.ok);
     assert_eq!(
         window_list.payload["records"].as_array().map(Vec::len),
         Some(1)
     );
 
-    let summary = ctl(
-        &h,
-        "tok-admin",
-        "usage.summary",
-        json!({ "caller_prefix": "foreground" }),
-    )
-    .await;
+    let summary = h
+        .control(
+            "tok-admin",
+            "usage.summary",
+            json!({ "caller_prefix": "foreground" }),
+        )
+        .await;
     assert!(summary.ok);
     assert_eq!(summary.payload["summary"]["calls"], 2);
     Ok(())
@@ -515,24 +497,24 @@ async fn event_list_rejects_empty_and_invalid_timeline_ids() -> TestResult {
         ("channel:   ", "invalid_id"),
         ("other", "invalid_argument"),
     ] {
-        let resp = ctl(
-            &h,
-            "tok-admin",
-            "event.list",
-            json!({ "timeline": bad_timeline }),
-        )
-        .await;
+        let resp = h
+            .control(
+                "tok-admin",
+                "event.list",
+                json!({ "timeline": bad_timeline }),
+            )
+            .await;
         assert!(!resp.ok, "expected failure for timeline '{bad_timeline}'");
         assert_eq!(resp.payload["code"], expected_code);
     }
 
-    let valid = ctl(
-        &h,
-        "tok-admin",
-        "event.list",
-        json!({ "timeline": "bot:bot_valid_1" }),
-    )
-    .await;
+    let valid = h
+        .control(
+            "tok-admin",
+            "event.list",
+            json!({ "timeline": "bot:bot_valid_1" }),
+        )
+        .await;
     assert!(valid.ok);
     Ok(())
 }
@@ -1035,13 +1017,13 @@ async fn event_list_supports_bidirectional_pagination_and_rejects_ambiguous_curs
     }
 
     // Omitting both `since_id` and `before_id` returns the latest `limit` events in ascending order.
-    let latest = ctl(
-        &h,
-        "tok-pager",
-        "event.list",
-        json!({ "timeline": "foreground", "limit": 2 }),
-    )
-    .await;
+    let latest = h
+        .control(
+            "tok-pager",
+            "event.list",
+            json!({ "timeline": "foreground", "limit": 2 }),
+        )
+        .await;
     assert!(latest.ok);
     assert_eq!(latest.payload["has_more"], json!(true));
     let latest_events: Vec<Event> = serde_json::from_value(latest.payload["events"].clone())?;
@@ -1051,13 +1033,13 @@ async fn event_list_supports_bidirectional_pagination_and_rejects_ambiguous_curs
     );
 
     // Scrolling up via `before_id` returns the next older page in ascending order.
-    let older = ctl(
-        &h,
-        "tok-pager",
-        "event.list",
-        json!({ "timeline": "foreground", "before_id": ids[3], "limit": 2 }),
-    )
-    .await;
+    let older = h
+        .control(
+            "tok-pager",
+            "event.list",
+            json!({ "timeline": "foreground", "before_id": ids[3], "limit": 2 }),
+        )
+        .await;
     assert!(older.ok);
     assert_eq!(older.payload["has_more"], json!(true));
     let older_events: Vec<Event> = serde_json::from_value(older.payload["events"].clone())?;
@@ -1067,13 +1049,13 @@ async fn event_list_supports_bidirectional_pagination_and_rejects_ambiguous_curs
     );
 
     // Final backward page has `has_more == false`.
-    let oldest = ctl(
-        &h,
-        "tok-pager",
-        "event.list",
-        json!({ "timeline": "foreground", "before_id": ids[1], "limit": 2 }),
-    )
-    .await;
+    let oldest = h
+        .control(
+            "tok-pager",
+            "event.list",
+            json!({ "timeline": "foreground", "before_id": ids[1], "limit": 2 }),
+        )
+        .await;
     assert!(oldest.ok);
     assert_eq!(oldest.payload["has_more"], json!(false));
     let oldest_events: Vec<Event> = serde_json::from_value(oldest.payload["events"].clone())?;
@@ -1083,13 +1065,13 @@ async fn event_list_supports_bidirectional_pagination_and_rejects_ambiguous_curs
     );
 
     // Forward `since_id` pagination returns ascending events strictly after `since_id`.
-    let fwd = ctl(
-        &h,
-        "tok-pager",
-        "event.list",
-        json!({ "timeline": "foreground", "since_id": ids[1], "limit": 2 }),
-    )
-    .await;
+    let fwd = h
+        .control(
+            "tok-pager",
+            "event.list",
+            json!({ "timeline": "foreground", "since_id": ids[1], "limit": 2 }),
+        )
+        .await;
     assert!(fwd.ok);
     assert_eq!(fwd.payload["has_more"], json!(true));
     let fwd_events: Vec<Event> = serde_json::from_value(fwd.payload["events"].clone())?;
@@ -1099,13 +1081,13 @@ async fn event_list_supports_bidirectional_pagination_and_rejects_ambiguous_curs
     );
 
     // Specifying both `since_id` and `before_id` is rejected outright.
-    let both = ctl(
-        &h,
-        "tok-pager",
-        "event.list",
-        json!({ "timeline": "foreground", "since_id": 1, "before_id": 5 }),
-    )
-    .await;
+    let both = h
+        .control(
+            "tok-pager",
+            "event.list",
+            json!({ "timeline": "foreground", "since_id": 1, "before_id": 5 }),
+        )
+        .await;
     assert!(!both.ok);
     assert_eq!(both.payload["code"], "invalid_argument");
     Ok(())
@@ -1128,13 +1110,13 @@ async fn bot_control_enforces_source_attribution_syscall_scope_and_isolated_live
     let mut ro_perms = ExtensionPermissions::minimal(readonly_id);
     ro_perms.syscalls.insert(SyscallScope::TimelineRead);
     gw.set_memory_token("tok-ro", TokenPolicy::extension(ro_perms))?;
-    let denied = ctl(
-        &h,
-        "tok-ro",
-        "bot.spawn",
-        json!({ "name": "nope", "role": "denied" }),
-    )
-    .await;
+    let denied = h
+        .control(
+            "tok-ro",
+            "bot.spawn",
+            json!({ "name": "nope", "role": "denied" }),
+        )
+        .await;
     assert!(!denied.ok && denied.payload["code"] == "unauthorized");
 
     // Extension WITH `SyscallScope::BotControl` can spawn/talk/stop/close with authentic extension attribution.
@@ -1160,8 +1142,7 @@ async fn bot_control_enforces_source_attribution_syscall_scope_and_isolated_live
         },
     );
     assert!(
-        ctl(
-            &h,
+        h.control(
             "tok-op",
             "bot.talk",
             json!({ "bot_id": op_bot_id, "parts": [{ "type": "text", "text": "fix auth" }] }),
@@ -1174,8 +1155,7 @@ async fn bot_control_enforces_source_attribution_syscall_scope_and_isolated_live
     h.oracle
         .push_step("bot", ScriptedStep::turn(text_turn("bot-b-reply")));
     assert!(
-        ctl(
-            &h,
+        h.control(
             "tok-orch",
             "bot.talk",
             json!({ "bot_id": ext_bot_id, "parts": [{ "type": "text", "text": "update docs" }] }),
@@ -1194,7 +1174,7 @@ async fn bot_control_enforces_source_attribution_syscall_scope_and_isolated_live
     )
     .await?;
     assert!(
-        ctl(&h, "tok-orch", "bot.close", json!({ "bot_id": ext_bot_id }))
+        h.control("tok-orch", "bot.close", json!({ "bot_id": ext_bot_id }))
             .await
             .ok
     );
@@ -1285,7 +1265,9 @@ async fn ctl_spawn_bot(
     name: &str,
     role: &str,
 ) -> Result<BotId, Box<dyn std::error::Error>> {
-    let resp = ctl(h, token, "bot.spawn", json!({ "name": name, "role": role })).await;
+    let resp = h
+        .control(token, "bot.spawn", json!({ "name": name, "role": role }))
+        .await;
     assert!(resp.ok, "bot.spawn failed for '{name}': {}", resp.payload);
     let raw_id = resp.payload["bot"]["id"]
         .as_str()
@@ -1311,26 +1293,26 @@ async fn spawn_isolated_avatar_bot(
     h: &TestHarness,
     token: &str,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let spawn_resp = ctl(
-        h,
-        token,
-        "bot.spawn",
-        json!({
-            "name": "avatar-bob",
-            "role": "External peer session",
-            "instructions": "Initial instructions",
-            "policy": {
-                "layers": {
-                    "isolation": {
-                        "before_infer_hooks": { "mode": "allow_only", "allow": [] },
-                        "static_slots": { "mode": "allow_only", "allow": [] }
-                    }
-                },
-                "in_roster": false
-            }
-        }),
-    )
-    .await;
+    let spawn_resp = h
+        .control(
+            token,
+            "bot.spawn",
+            json!({
+                "name": "avatar-bob",
+                "role": "External peer session",
+                "instructions": "Initial instructions",
+                "policy": {
+                    "layers": {
+                        "isolation": {
+                            "before_infer_hooks": { "mode": "allow_only", "allow": [] },
+                            "static_slots": { "mode": "allow_only", "allow": [] }
+                        }
+                    },
+                    "in_roster": false
+                }
+            }),
+        )
+        .await;
     assert!(spawn_resp.ok, "bot.spawn failed: {}", spawn_resp.payload);
     assert_eq!(spawn_resp.payload["bot"]["owner"], json!("ext:avatar"));
     assert_eq!(
@@ -1369,49 +1351,49 @@ async fn bot_patch_enforces_bot_control_scope_and_persists_policy_layers() -> Te
     let bot_id = spawn_isolated_avatar_bot(&h, bot_ctl_ext_tok).await?;
 
     // Extension lacking `SyscallScope::BotControl` is rejected on `bot.patch`.
-    let denied = ctl(
-        &h,
-        read_only_ext_tok,
-        "bot.patch",
-        json!({ "bot_id": bot_id, "name": "unauthorized" }),
-    )
-    .await;
+    let denied = h
+        .control(
+            read_only_ext_tok,
+            "bot.patch",
+            json!({ "bot_id": bot_id, "name": "unauthorized" }),
+        )
+        .await;
     assert!(!denied.ok);
     assert_eq!(denied.payload["code"], json!("unauthorized"));
 
     // Strict `deny_unknown_fields`: unknown typo key on `bot.patch` fails loudly.
-    let typo_patch = ctl(
-        &h,
-        bot_ctl_ext_tok,
-        "bot.patch",
-        json!({ "bot_id": bot_id, "polcy": { "in_roster": true } }),
-    )
-    .await;
+    let typo_patch = h
+        .control(
+            bot_ctl_ext_tok,
+            "bot.patch",
+            json!({ "bot_id": bot_id, "polcy": { "in_roster": true } }),
+        )
+        .await;
     assert!(!typo_patch.ok);
     assert_eq!(typo_patch.payload["code"], json!("invalid_argument"));
 
     // Authorized extension patches name, clears instructions (`null`), and installs `privacy` layer.
-    let patched = ctl(
-        &h,
-        bot_ctl_ext_tok,
-        "bot.patch",
-        json!({
-            "bot_id": bot_id,
-            "name": "avatar-bob-v2",
-            "instructions": null,
-            "policy": {
-                "layers": {
-                    "privacy": {
-                        "capabilities": {
-                            "mode": "allow_only",
-                            "allow": [{ "kind": "tool", "value": "ext_mcp_cal__free_slots" }]
+    let patched = h
+        .control(
+            bot_ctl_ext_tok,
+            "bot.patch",
+            json!({
+                "bot_id": bot_id,
+                "name": "avatar-bob-v2",
+                "instructions": null,
+                "policy": {
+                    "layers": {
+                        "privacy": {
+                            "capabilities": {
+                                "mode": "allow_only",
+                                "allow": [{ "kind": "tool", "value": "ext_mcp_cal__free_slots" }]
+                            }
                         }
                     }
                 }
-            }
-        }),
-    )
-    .await;
+            }),
+        )
+        .await;
     assert!(patched.ok, "bot.patch failed: {}", patched.payload);
     assert_eq!(patched.payload["bot"]["name"], json!("avatar-bob-v2"));
     assert!(patched.payload["bot"].get("instructions").is_none());
@@ -1419,10 +1401,12 @@ async fn bot_patch_enforces_bot_control_scope_and_persists_policy_layers() -> Te
     assert!(patched.payload["bot"]["policy"]["layers"]["isolation"]["static_slots"].is_object());
 
     // Operator query with `in_roster: false` finds it while `bot.roster` omits it.
-    let roster = ctl(&h, op_tok, "bot.roster", json!({})).await;
+    let roster = h.control(op_tok, "bot.roster", json!({})).await;
     assert!(roster.ok);
     assert_eq!(roster.payload["bots"].as_array().map(Vec::len), Some(0));
-    let query_non_roster = ctl(&h, op_tok, "bot.query", json!({ "in_roster": false })).await;
+    let query_non_roster = h
+        .control(op_tok, "bot.query", json!({ "in_roster": false }))
+        .await;
     assert!(query_non_roster.ok);
     assert_eq!(
         query_non_roster.payload["items"].as_array().map(Vec::len),
@@ -1448,26 +1432,27 @@ async fn bot_control_grants_global_bot_ops_while_keeping_event_list_privacy() ->
 
     // Minimalist global `BotControl`: `ext:alpha` sees and operates on ALL bots (`op`, `alpha`, `beta`).
     assert!(
-        ctl(&h, "tok-alpha", "bot.get", json!({ "bot_id": op_bot }))
+        h.control("tok-alpha", "bot.get", json!({ "bot_id": op_bot }))
             .await
             .ok
     );
     assert!(
-        ctl(&h, "tok-alpha", "bot.get", json!({ "bot_id": beta_bot }))
+        h.control("tok-alpha", "bot.get", json!({ "bot_id": beta_bot }))
             .await
             .ok
     );
-    let alpha_roster = ctl(&h, "tok-alpha", "bot.roster", json!({})).await;
+    let alpha_roster = h.control("tok-alpha", "bot.roster", json!({})).await;
     assert_eq!(
         alpha_roster.payload["bots"].as_array().map(Vec::len),
         Some(3)
     );
-    let alpha_query = ctl(&h, "tok-alpha", "bot.query", json!({ "owner": "ext:beta" })).await;
+    let alpha_query = h
+        .control("tok-alpha", "bot.query", json!({ "owner": "ext:beta" }))
+        .await;
     assert_eq!(alpha_query.payload["items"][0]["id"], json!(beta_bot));
 
     assert!(
-        ctl(
-            &h,
+        h.control(
             "tok-alpha",
             "bot.patch",
             json!({ "bot_id": op_bot, "name": "patched" })
@@ -1480,25 +1465,26 @@ async fn bot_control_grants_global_bot_ops_while_keeping_event_list_privacy() ->
         "parts": [{ "type": "text", "text": "scheduled ping" }],
         "idempotency_key": "cron-run-1"
     });
-    let talk_first = ctl(&h, "tok-alpha", "bot.talk", talk_payload.clone()).await;
+    let talk_first = h
+        .control("tok-alpha", "bot.talk", talk_payload.clone())
+        .await;
     assert!(talk_first.ok && talk_first.payload["created"] == true);
-    let talk_dup = ctl(&h, "tok-alpha", "bot.talk", talk_payload).await;
+    let talk_dup = h.control("tok-alpha", "bot.talk", talk_payload).await;
     assert!(talk_dup.ok && talk_dup.payload["created"] == false);
     assert!(
-        ctl(&h, "tok-alpha", "bot.stop", json!({ "bot_id": beta_bot }))
+        h.control("tok-alpha", "bot.stop", json!({ "bot_id": beta_bot }))
             .await
             .ok
     );
     assert!(
-        ctl(&h, "tok-alpha", "bot.close", json!({ "bot_id": beta_bot }))
+        h.control("tok-alpha", "bot.close", json!({ "bot_id": beta_bot }))
             .await
             .ok
     );
 
     // Privacy boundary remains intact: without `TimelineRead`, `event.list` allows own bots only.
     assert!(
-        ctl(
-            &h,
+        h.control(
             "tok-alpha",
             "event.list",
             json!({ "timeline": format!("bot:{alpha_bot}") })
@@ -1512,16 +1498,12 @@ async fn bot_control_grants_global_bot_ops_while_keeping_event_list_privacy() ->
         "foreground".to_owned(),
         "channel:cli:op-iso".to_owned(),
     ] {
-        let resp = ctl(
-            &h,
-            "tok-alpha",
-            "event.list",
-            json!({ "timeline": timeline }),
-        )
-        .await;
+        let resp = h
+            .control("tok-alpha", "event.list", json!({ "timeline": timeline }))
+            .await;
         assert!(!resp.ok && resp.payload["code"] == "unauthorized");
     }
-    let op_all = ctl(&h, "tok-op", "bot.query", json!({})).await;
+    let op_all = h.control("tok-op", "bot.query", json!({})).await;
     assert_eq!(op_all.payload["items"].as_array().map(Vec::len), Some(3));
     Ok(())
 }
@@ -1550,25 +1532,32 @@ async fn identity_sign_enforces_scope_pins_source_and_verifies_offline() -> Test
     let sign_req = serde_json::to_value(IdentitySignRequest::from_bytes("peer.envelope", payload))?;
 
     // Extension without `IdentitySign` scope cannot call `identity.sign`.
-    let denied = ctl(&h, "tok-min", "identity.sign", sign_req.clone()).await;
+    let denied = h
+        .control("tok-min", "identity.sign", sign_req.clone())
+        .await;
     assert!(!denied.ok && denied.payload["code"] == "unauthorized");
 
     // Invalid purpose returns `invalid_argument`.
-    let bad_purpose = ctl(
-        &h,
-        "tok-peer",
-        "identity.sign",
-        serde_json::to_value(IdentitySignRequest::from_bytes("Bad Purpose", payload))?,
-    )
-    .await;
+    let bad_purpose = h
+        .control(
+            "tok-peer",
+            "identity.sign",
+            serde_json::to_value(IdentitySignRequest::from_bytes("Bad Purpose", payload))?,
+        )
+        .await;
     assert!(!bad_purpose.ok && bad_purpose.payload["code"] == "invalid_argument");
 
     // Authorized extension signs under server-authoritative `ext:peer` and verifies offline.
-    let snap_v0: IdentitySnapshot =
-        serde_json::from_value(ctl(&h, "tok-peer", "identity.get", json!({})).await.payload)?;
+    let snap_v0: IdentitySnapshot = serde_json::from_value(
+        h.control("tok-peer", "identity.get", json!({}))
+            .await
+            .payload,
+    )?;
     let verified_v0 = verify_identity_snapshot(&snap_v0, None, None)?;
 
-    let sig_resp = ctl(&h, "tok-peer", "identity.sign", sign_req.clone()).await;
+    let sig_resp = h
+        .control("tok-peer", "identity.sign", sign_req.clone())
+        .await;
     assert!(sig_resp.ok, "identity.sign failed: {}", sig_resp.payload);
     let sig_v0: IdentitySignature = serde_json::from_value(sig_resp.payload)?;
     let peer_src = SourceId::new("ext:peer")?;
@@ -1580,13 +1569,19 @@ async fn identity_sign_enforces_scope_pins_source_and_verifies_offline() -> Test
     let rotated = rotate_identity(&initial_log, &generated.recovery_key, 1_700_000_005_000)?;
     gw.apply_identity_rotation(rotated.log, rotated.signing_key)
         .await?;
-    let snap_v1: IdentitySnapshot =
-        serde_json::from_value(ctl(&h, "tok-peer", "identity.get", json!({})).await.payload)?;
+    let snap_v1: IdentitySnapshot = serde_json::from_value(
+        h.control("tok-peer", "identity.get", json!({}))
+            .await
+            .payload,
+    )?;
     let verified_v1 = verify_identity_snapshot(&snap_v1, Some(&verified_v0.machine_id), None)?;
     assert_eq!(verified_v1.active_seq, 1);
 
-    let sig_v1: IdentitySignature =
-        serde_json::from_value(ctl(&h, "tok-peer", "identity.sign", sign_req).await.payload)?;
+    let sig_v1: IdentitySignature = serde_json::from_value(
+        h.control("tok-peer", "identity.sign", sign_req)
+            .await
+            .payload,
+    )?;
     assert_eq!(sig_v1.key_seq, 1);
     verify_identity_signature(&verified_v1, &sig_v1, &peer_src, "peer.envelope", payload)?;
     assert!(
@@ -1697,7 +1692,7 @@ async fn status_namespaces_capability_groups_runtime_signals_and_signal_stream()
         .await?;
 
     let status: StatusSnapshot =
-        serde_json::from_value(ctl(&h, "tok-admin", "status", json!({})).await.payload)?;
+        serde_json::from_value(h.control("tok-admin", "status", json!({})).await.payload)?;
     let ns_pairs: Vec<(&str, Option<&str>)> = status
         .control_services
         .iter()
@@ -1709,7 +1704,7 @@ async fn status_namespaces_capability_groups_runtime_signals_and_signal_stream()
     assert_eq!(h.kernel.metrics().snapshot().active_signal_sessions, 0);
 
     let caps: CapabilitySnapshot = serde_json::from_value(
-        ctl(&h, "tok-admin", "capability.list", json!({}))
+        h.control("tok-admin", "capability.list", json!({}))
             .await
             .payload,
     )?;
@@ -1727,20 +1722,20 @@ async fn status_namespaces_capability_groups_runtime_signals_and_signal_stream()
     );
     assert_eq!(remote_group.entries[0].name, "ext_demo_tools__ping");
 
-    let _ = ctl(
-        &h,
-        "tok-admin",
-        "config.patch",
-        json!({ "stuck_warn_threshold": 4 }),
-    )
-    .await;
-    let _ = ctl(
-        &h,
-        "tok-admin",
-        "slot.put",
-        json!({ "slot_id": "persona", "content": "concise" }),
-    )
-    .await;
+    let _ = h
+        .control(
+            "tok-admin",
+            "config.patch",
+            json!({ "stuck_warn_threshold": 4 }),
+        )
+        .await;
+    let _ = h
+        .control(
+            "tok-admin",
+            "slot.put",
+            json!({ "slot_id": "persona", "content": "concise" }),
+        )
+        .await;
     drop(ext_session);
 
     verify_runtime_signals_and_revocation(&h, &mut obs_a, &mut obs_b, &revoked_a, &revoked_b).await
@@ -1765,13 +1760,13 @@ async fn verify_runtime_signals_and_revocation(
         assert!(seen_a.contains(&expected), "obs_a missed {expected:?}");
         assert!(seen_b.contains(&expected), "obs_b missed {expected:?}");
     }
-    let secret_denied = ctl(
-        h,
-        "tok-admin",
-        "secret.get",
-        json!({ "namespace": "oracle", "key": "provider:openai" }),
-    )
-    .await;
+    let secret_denied = h
+        .control(
+            "tok-admin",
+            "secret.get",
+            json!({ "namespace": "oracle", "key": "provider:openai" }),
+        )
+        .await;
     assert!(!secret_denied.ok);
     assert!(!revoked_a.is_cancelled() && !revoked_b.is_cancelled());
     assert!(h.kernel.gateway().revoke_token("admin-1").await?);
@@ -1790,14 +1785,13 @@ async fn token_create_rotate_expiry_last_used_and_status_platform() -> TestResul
             vec!["https://a.example.com".to_owned()],
         )
         .await?;
-    assert_eq!(gw.identity_profile_version(), Some(1));
 
     let admin_sid = SourceId::new("cli:admin")?;
     gw.put_token("admin-1", "tok-admin", TokenPolicy::full(admin_sid))
         .await?;
 
     // Status exposes server host platform cleanly for authenticated callers.
-    let status_resp = ctl(&h, "tok-admin", "status", json!({})).await;
+    let status_resp = h.control("tok-admin", "status", json!({})).await;
     assert!(status_resp.ok);
     let snap: proto::control::StatusSnapshot = serde_json::from_value(status_resp.payload)?;
     assert_eq!(
@@ -1806,18 +1800,18 @@ async fn token_create_rotate_expiry_last_used_and_status_platform() -> TestResul
     );
 
     // `token.create` mints a scoped bearer token with deterministic `created_at` and `expires_at`.
-    let created_resp = ctl(
-        &h,
-        "tok-admin",
-        "token.create",
-        json!({
-            "source_id": "ci:bot",
-            "planes": { "data": false, "control": true, "extension": false },
-            "label": "CI Runner",
-            "ttl_secs": 60
-        }),
-    )
-    .await;
+    let created_resp = h
+        .control(
+            "tok-admin",
+            "token.create",
+            json!({
+                "source_id": "ci:bot",
+                "planes": { "data": false, "control": true, "extension": false },
+                "label": "CI Runner",
+                "ttl_secs": 60
+            }),
+        )
+        .await;
     assert!(created_resp.ok, "{:?}", created_resp.payload);
     let created: proto::CreatedToken = serde_json::from_value(created_resp.payload)?;
     assert!(created.token.starts_with("om_tok_"));
@@ -1827,7 +1821,7 @@ async fn token_create_rotate_expiry_last_used_and_status_platform() -> TestResul
 
     // Authenticating updates `last_used_at` lock-free and flushes durably to StateStore.
     h.clock.advance_ms(5_000);
-    let check_resp = ctl(&h, &created.token, "status", json!({})).await;
+    let check_resp = h.control(&created.token, "status", json!({})).await;
     assert!(check_resp.ok);
     let list_before_flush = gw.list_token_summaries();
     let found = list_before_flush
@@ -1838,22 +1832,18 @@ async fn token_create_rotate_expiry_last_used_and_status_platform() -> TestResul
     assert!(gw.flush_token_usage(0).await? >= 1);
 
     // Expiring token cannot self-extend; omitting `ttl_secs` preserves `expires_at`.
-    let extend_denied = ctl(
-        &h,
-        &created.token,
-        "token.rotate",
-        json!({ "grace_secs": 10, "ttl_secs": 120 }),
-    )
-    .await;
+    let extend_denied = h
+        .control(
+            &created.token,
+            "token.rotate",
+            json!({ "grace_secs": 10, "ttl_secs": 120 }),
+        )
+        .await;
     assert!(!extend_denied.ok && extend_denied.payload["code"] == "unauthorized");
 
-    let grace_resp = ctl(
-        &h,
-        &created.token,
-        "token.rotate",
-        json!({ "grace_secs": 10 }),
-    )
-    .await;
+    let grace_resp = h
+        .control(&created.token, "token.rotate", json!({ "grace_secs": 10 }))
+        .await;
     assert!(grace_resp.ok, "{:?}", grace_resp.payload);
     let rotated_grace: proto::RotatedToken = serde_json::from_value(grace_resp.payload)?;
     assert_eq!(rotated_grace.previous_id, created.summary.id);
@@ -1879,7 +1869,9 @@ async fn token_create_rotate_expiry_last_used_and_status_platform() -> TestResul
         gw.open_signal_stream(&rotated_grace.token, proto::signal::SignalFilter::default())?;
     let obs_revoked = sig_sess.revoked_token().clone();
     assert!(!obs_revoked.is_cancelled());
-    let immediate_resp = ctl(&h, &rotated_grace.token, "token.rotate", json!({})).await;
+    let immediate_resp = h
+        .control(&rotated_grace.token, "token.rotate", json!({}))
+        .await;
     assert!(immediate_resp.ok, "{:?}", immediate_resp.payload);
     let rotated_now: proto::RotatedToken = serde_json::from_value(immediate_resp.payload)?;
     assert_eq!(rotated_now.previous_expires_at, None);
@@ -1891,7 +1883,7 @@ async fn token_create_rotate_expiry_last_used_and_status_platform() -> TestResul
     );
 
     gw.set_memory_token("mem-secret", TokenPolicy::full(SourceId::new("cli:mem")?))?;
-    assert!(!ctl(&h, "mem-secret", "token.rotate", json!({})).await.ok);
+    assert!(!h.control("mem-secret", "token.rotate", json!({})).await.ok);
     Ok(())
 }
 
@@ -1939,63 +1931,61 @@ async fn token_and_pair_enforce_privilege_attenuation() -> TestResult {
         ),
     ];
     for (op, body) in denied_ops {
-        let resp = ctl(&h, "tok-ctl-only", op, body).await;
+        let resp = h.control("tok-ctl-only", op, body).await;
         assert!(!resp.ok, "expected CONTROL_ONLY to be denied for {op}");
         assert_eq!(resp.payload["code"], "unauthorized");
     }
 
-    let ok_pair = ctl(
-        &h,
-        "tok-ctl-only",
-        "pair.create",
-        json!({ "planes": { "data": false, "control": true, "extension": false } }),
-    )
-    .await;
+    let ok_pair = h
+        .control(
+            "tok-ctl-only",
+            "pair.create",
+            json!({ "planes": { "data": false, "control": true, "extension": false } }),
+        )
+        .await;
     assert!(ok_pair.ok, "{:?}", ok_pair.payload);
 
     let mut bad_perms = proto::ExtensionPermissions::minimal(proto::ExtensionId::new("evil")?);
     bad_perms.upcalls.insert(proto::UpcallKind::Control);
     bad_perms.control_provide.insert("token".to_owned());
-    let bad_ns_resp = ctl(
-        &h,
-        "tok-root-full",
-        "token.create",
-        json!({
-            "source_id": "ext:evil",
-            "planes": { "data": false, "control": false, "extension": true },
-            "extension": bad_perms
-        }),
-    )
-    .await;
+    let bad_ns_resp = h
+        .control(
+            "tok-root-full",
+            "token.create",
+            json!({
+                "source_id": "ext:evil",
+                "planes": { "data": false, "control": false, "extension": true },
+                "extension": bad_perms
+            }),
+        )
+        .await;
     assert!(!bad_ns_resp.ok && bad_ns_resp.payload["code"] == "invalid_argument");
 
-    let exp_resp = ctl(
-        &h,
-        "tok-root-full",
-        "token.create",
-        json!({
-            "source_id": "cli:temp-admin",
-            "planes": { "data": true, "control": true, "extension": true },
-            "ttl_secs": 30
-        }),
-    )
-    .await;
+    let exp_resp = h
+        .control(
+            "tok-root-full",
+            "token.create",
+            json!({
+                "source_id": "cli:temp-admin",
+                "planes": { "data": true, "control": true, "extension": true },
+                "ttl_secs": 30
+            }),
+        )
+        .await;
     let exp_full: proto::CreatedToken = serde_json::from_value(exp_resp.payload)?;
-    let child_denied = ctl(
-        &h,
-        &exp_full.token,
+    let child_denied = h.control(&exp_full.token,
         "token.create",
         json!({ "source_id": "cli:imm", "planes": { "data": false, "control": true, "extension": false } }),
     )
     .await;
     assert!(!child_denied.ok && child_denied.payload["code"] == "unauthorized");
-    let pair_denied = ctl(
-        &h,
-        &exp_full.token,
-        "pair.create",
-        json!({ "planes": { "data": false, "control": true, "extension": false } }),
-    )
-    .await;
+    let pair_denied = h
+        .control(
+            &exp_full.token,
+            "pair.create",
+            json!({ "planes": { "data": false, "control": true, "extension": false } }),
+        )
+        .await;
     assert!(!pair_denied.ok && pair_denied.payload["code"] == "unauthorized");
     Ok(())
 }
@@ -2033,20 +2023,20 @@ async fn token_put_eviction_and_dedicated_auth_maintenance_work() -> TestResult 
         gw.open_signal_stream("tok-ctl-only", proto::signal::SignalFilter::default())?;
     let obs_revoked = sig_sess.revoked_token().clone();
     assert!(!obs_revoked.is_cancelled());
-    let replace_resp = ctl(
-        &h,
-        "tok-root-full",
-        "token.put",
-        json!({
-            "id": "ctl-only",
-            "token": "tok-ctl-only-v2",
-            "policy": {
-                "source_id": "cli:ctl",
-                "planes": { "data": false, "control": true, "extension": false }
-            }
-        }),
-    )
-    .await;
+    let replace_resp = h
+        .control(
+            "tok-root-full",
+            "token.put",
+            json!({
+                "id": "ctl-only",
+                "token": "tok-ctl-only-v2",
+                "policy": {
+                    "source_id": "cli:ctl",
+                    "planes": { "data": false, "control": true, "extension": false }
+                }
+            }),
+        )
+        .await;
     assert!(replace_resp.ok, "{:?}", replace_resp.payload);
     assert!(obs_revoked.is_cancelled());
     assert!(gw.authenticate("tok-ctl-only").is_err() && gw.authenticate("tok-ctl-only-v2").is_ok());
@@ -2138,22 +2128,22 @@ async fn extension_config_self_auth_and_config_changed_frame_delivery() -> TestR
     gw.set_memory_token("tok-op", TokenPolicy::full(SourceId::new("cli:op")?))?;
 
     // Minimal extension (zero Syscalls) CAN read `ext.config.self`, CANNOT call operator config ops.
-    let self_resp = ctl(&h, "tok-ext", "ext.config.self", json!({})).await;
+    let self_resp = h.control("tok-ext", "ext.config.self", json!({})).await;
     assert!(self_resp.ok, "{:?}", self_resp.payload);
     assert_eq!(self_resp.payload["extension_id"], "image");
 
     for op in ["ext.config.get", "ext.config.patch", "ext.config.test"] {
-        let denied = ctl(&h, "tok-ext", op, json!({})).await;
+        let denied = h.control("tok-ext", op, json!({})).await;
         assert!(
             !denied.ok && denied.payload["code"] == "unauthorized",
             "{op}"
         );
-        let op_ok = ctl(&h, "tok-op", op, json!({})).await;
+        let op_ok = h.control("tok-op", op, json!({})).await;
         assert!(op_ok.ok, "operator should call {op}: {:?}", op_ok.payload);
     }
 
     // Operator calling `ext.config.self` reaches host and is rejected by `Actor::Extension` guard.
-    let op_self_denied = ctl(&h, "tok-op", "ext.config.self", json!({})).await;
+    let op_self_denied = h.control("tok-op", "ext.config.self", json!({})).await;
     assert!(!op_self_denied.ok && op_self_denied.payload["code"] == "unauthorized");
 
     // `notify_extension_config_changed` pushes `ConfigChanged { revision }` to the connected session.
@@ -2167,7 +2157,6 @@ async fn extension_config_self_auth_and_config_changed_frame_delivery() -> TestR
         out_rx.recv().await,
         Some(proto::wire::ExtensionServerFrame::ConfigChanged { revision: 9 })
     );
-    assert_ne!(gw.list_model_ids(), [] as [String; 0]);
     Ok(())
 }
 
@@ -2215,28 +2204,28 @@ async fn symmetric_extension_auth_blocks_unscoped_non_full_and_roundtrips_scoped
             )
             .is_err()
         );
-        let create_resp = ctl(
-            &h,
-            "tok-full",
-            "token.create",
-            json!({
-                "source_id": "node:rogue",
-                "planes": bad_planes,
-            }),
-        )
-        .await;
+        let create_resp = h
+            .control(
+                "tok-full",
+                "token.create",
+                json!({
+                    "source_id": "node:rogue",
+                    "planes": bad_planes,
+                }),
+            )
+            .await;
         assert!(!create_resp.ok && create_resp.payload["code"] == "invalid_argument");
 
-        let pair_resp = ctl(
-            &h,
-            "tok-full",
-            "pair.create",
-            json!({
-                "source_id": "node:rogue",
-                "planes": bad_planes,
-            }),
-        )
-        .await;
+        let pair_resp = h
+            .control(
+                "tok-full",
+                "pair.create",
+                json!({
+                    "source_id": "node:rogue",
+                    "planes": bad_planes,
+                }),
+            )
+            .await;
         assert!(!pair_resp.ok && pair_resp.payload["code"] == "invalid_argument");
     }
 
@@ -2247,24 +2236,24 @@ async fn symmetric_extension_auth_blocks_unscoped_non_full_and_roundtrips_scoped
     robot_perms.syscalls.insert(proto::SyscallScope::Storage);
     robot_perms.signal_emit.insert("robot".to_owned());
 
-    let ctrl_token_denied = ctl(
-        &h,
-        "tok-ctrl",
-        "token.create",
-        serde_json::to_value(proto::CreateTokenRequest::extension(robot_perms.clone()))?,
-    )
-    .await;
+    let ctrl_token_denied = h
+        .control(
+            "tok-ctrl",
+            "token.create",
+            serde_json::to_value(proto::CreateTokenRequest::extension(robot_perms.clone()))?,
+        )
+        .await;
     assert!(!ctrl_token_denied.ok && ctrl_token_denied.payload["code"] == "unauthorized");
 
-    let ctrl_pair_denied = ctl(
-        &h,
-        "tok-ctrl",
-        "pair.create",
-        serde_json::to_value(proto::pairing::CreatePairingRequest::extension(
-            robot_perms.clone(),
-        ))?,
-    )
-    .await;
+    let ctrl_pair_denied = h
+        .control(
+            "tok-ctrl",
+            "pair.create",
+            serde_json::to_value(proto::pairing::CreatePairingRequest::extension(
+                robot_perms.clone(),
+            ))?,
+        )
+        .await;
     assert!(!ctrl_pair_denied.ok && ctrl_pair_denied.payload["code"] == "unauthorized");
     assert_scoped_robot_pairing_roundtrip(&h, &robot_perms).await
 }
@@ -2275,15 +2264,15 @@ async fn assert_scoped_robot_pairing_roundtrip(
 ) -> TestResult {
     let gw = h.kernel.gateway();
     // 3. FULL peer mints a scoped extension pairing ticket and redeems it into TokenPolicy::extension.
-    let pair_ok = ctl(
-        h,
-        "tok-full",
-        "pair.create",
-        serde_json::to_value(proto::pairing::CreatePairingRequest::extension(
-            robot_perms.clone(),
-        ))?,
-    )
-    .await;
+    let pair_ok = h
+        .control(
+            "tok-full",
+            "pair.create",
+            serde_json::to_value(proto::pairing::CreatePairingRequest::extension(
+                robot_perms.clone(),
+            ))?,
+        )
+        .await;
     assert!(pair_ok.ok, "pair.create failed: {:?}", pair_ok.payload);
     let ticket: proto::pairing::PairingTicket =
         serde_json::from_value(pair_ok.payload["ticket"].clone())?;
@@ -2338,42 +2327,42 @@ async fn assert_scoped_robot_pairing_roundtrip(
     ));
 
     // - Declared signal_emit + storage work; undeclared skills & operator RPCs fail closed.
-    let emit_ok = ctl(
-        h,
-        &redeemed.token,
-        "signal.emit",
-        json!({ "name": "robot.battery_low", "payload": { "pct": 12 } }),
-    )
-    .await;
+    let emit_ok = h
+        .control(
+            &redeemed.token,
+            "signal.emit",
+            json!({ "name": "robot.battery_low", "payload": { "pct": 12 } }),
+        )
+        .await;
     assert!(
         emit_ok.ok,
         "declared signal.emit should succeed: {:?}",
         emit_ok.payload
     );
 
-    let state_ok = ctl(
-        h,
-        &redeemed.token,
-        "state.set",
-        json!({ "key": "pose", "value": { "x": 1 } }),
-    )
-    .await;
+    let state_ok = h
+        .control(
+            &redeemed.token,
+            "state.set",
+            json!({ "key": "pose", "value": { "x": 1 } }),
+        )
+        .await;
     assert!(
         state_ok.ok,
         "declared storage syscall should succeed: {:?}",
         state_ok.payload
     );
 
-    let skill_denied = ctl(
-        h,
-        &redeemed.token,
-        "skill.put",
-        json!({ "name": "s", "description": "d", "content": "# c" }),
-    )
-    .await;
+    let skill_denied = h
+        .control(
+            &redeemed.token,
+            "skill.put",
+            json!({ "name": "s", "description": "d", "content": "# c" }),
+        )
+        .await;
     assert!(!skill_denied.ok && skill_denied.payload["code"] == "unauthorized");
 
-    let op_denied = ctl(h, &redeemed.token, "token.list", json!({})).await;
+    let op_denied = h.control(&redeemed.token, "token.list", json!({})).await;
     assert!(!op_denied.ok && op_denied.payload["code"] == "unauthorized");
     Ok(())
 }

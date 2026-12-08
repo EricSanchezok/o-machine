@@ -316,7 +316,20 @@ fn connection_target_validates_stateless_endpoint_token_pairing() {
     });
     assert!(insecure_allowed.is_ok());
 
-    // `resolve_credentials` (for companion `om-<name>` CLIs) enforces the same plaintext guardrail.
+    // `resolve_credentials` (for companion `om-<name>` CLIs) strips plaintext HTTP from mixed lists
+    // and rejects plaintext-only endpoints unless `--allow-insecure-http` is explicitly set.
+    let creds_mixed = ConnectionTarget::resolve_credentials(&TargetOptions {
+        cli_dir: tmp.0.clone(),
+        machine: None,
+        endpoint: Some("http://203.0.113.10:8080, https://om.example.com".to_owned()),
+        token: Some("om_tok_test".to_owned()),
+        allow_insecure_http: false,
+    });
+    assert_eq!(
+        creds_mixed.ok().map(|c| c.endpoints),
+        Some(vec!["https://om.example.com".to_owned()])
+    );
+
     let creds_blocked = ConnectionTarget::resolve_credentials(&TargetOptions {
         cli_dir: tmp.0.clone(),
         machine: None,

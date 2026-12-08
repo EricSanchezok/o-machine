@@ -216,12 +216,6 @@ impl MemoryManager {
         self.observer.as_ref()
     }
 
-    /// Returns the attached [`Dreamer`] handle when enabled.
-    #[must_use]
-    pub const fn dreamer(&self) -> Option<&Arc<Dreamer>> {
-        self.dreamer.as_ref()
-    }
-
     /// Returns the currently active validated [`MemoryRuntimeConfig`].
     #[must_use]
     pub fn current_config(&self) -> MemoryRuntimeConfig {

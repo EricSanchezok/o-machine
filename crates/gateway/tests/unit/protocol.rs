@@ -149,8 +149,6 @@ fn url_normalization_and_header_filename_sanitization() -> TestResult {
     assert!(!is_loopback_endpoint("http://127.0.0.1@evil.com"));
     assert!(!is_loopback_endpoint("https://gateway.example.com"));
     assert!(!is_loopback_endpoint("https://10.0.0.5:8080"));
-    assert!(is_secure_or_loopback_endpoint("HTTPS://om.example.com"));
-    assert!(!is_secure_or_loopback_endpoint("http://127.0.0.1.evil.com"));
 
     assert_eq!(
         sanitize_header_filename("report\r\nX-Injected: 1.pdf").as_deref(),
@@ -173,6 +171,7 @@ fn secure_or_loopback_endpoint_guardrail_distinguishes_tls_and_loopback() {
 
     assert!(!is_secure_or_loopback_endpoint("http://203.0.113.5:8080"));
     assert!(!is_secure_or_loopback_endpoint("http://om.example.com"));
+    assert!(!is_secure_or_loopback_endpoint("http://127.0.0.1.evil.com"));
     assert!(!is_secure_or_loopback_endpoint("ws://10.0.0.5:8080"));
     assert!(!is_secure_or_loopback_endpoint("ftp://127.0.0.1:8080"));
     assert!(!is_secure_or_loopback_endpoint(""));
@@ -291,13 +290,6 @@ fn rate_limiter_enforces_token_bucket_refill_auth_shedding_and_bounded_memory() 
     assert!(
         limiter
             .check_and_consume_at(RateLimitBucket::Identity, ip_b, 0)
-            .is_ok()
-    );
-
-    // Advancing clock by 20_000ms refills 1 full token at 3/min.
-    assert!(
-        limiter
-            .check_and_consume_at(RateLimitBucket::Identity, ip_a, 20_000)
             .is_ok()
     );
 

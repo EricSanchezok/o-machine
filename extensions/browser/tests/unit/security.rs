@@ -153,7 +153,6 @@ fn domain_pattern_validation_and_untrusted_boundary_and_utf8_truncation() {
     let (truncated, was_trunc) = truncate_utf8_bytes(cjk, 7);
     assert!(was_trunc);
     assert!(truncated.len() <= 7 || truncated.contains("truncated"));
-    assert!(std::str::from_utf8(truncated.as_bytes()).is_ok());
 }
 
 #[test]

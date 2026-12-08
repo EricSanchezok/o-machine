@@ -123,6 +123,7 @@ fn duration_parser_handles_compound_and_rejects_invalid() -> TestResult {
     assert_eq!(parse_duration_secs("5m")?, 300);
     assert_eq!(parse_duration_secs("1h30m")?, 5_400);
     assert_eq!(parse_duration_secs("2d")?, 172_800);
+    assert_eq!(parse_duration_secs("1w")?, 604_800);
     assert_eq!(parse_duration_secs("120")?, 120);
     assert!(parse_duration_secs("").is_err());
     assert!(parse_duration_secs("10x").is_err());

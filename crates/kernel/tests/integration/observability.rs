@@ -17,7 +17,6 @@ use kernel::store::BlobStore;
 use kernel::telemetry::Telemetry;
 use proto::event::{BlobData, EventKind, Part};
 use proto::hook::{HookInput, HookOutput};
-use proto::wire::ControlRequest;
 use proto::{Actor, SourceId};
 use serde_json::json;
 
@@ -120,27 +119,6 @@ async fn static_slots_sort_deterministically_hooks_target_zone_3a_and_kernel_shu
     Ok(())
 }
 
-async fn ctl(
-    h: &TestHarness,
-    token: &str,
-    op: &str,
-    payload: proto::Value,
-) -> proto::wire::ControlResponse {
-    h.kernel
-        .gateway()
-        .handle_control(
-            token,
-            ControlRequest {
-                op: op.to_owned(),
-                payload,
-                parent_call_id: None,
-                parent_signal_id: None,
-            },
-            &kernel::CancelToken::new(),
-        )
-        .await
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hot_reload_static_slots_and_runtime_config_apply_on_next_turn_without_restart()
 -> TestResult {
@@ -152,25 +130,25 @@ async fn hot_reload_static_slots_and_runtime_config_apply_on_next_turn_without_r
     let (session, _rx) = h.connect_channel("cli:hot", "cli", "tok-cli")?;
 
     // 1. Hot-add persona via Control Plane `slot.put` and switch models + `max_inline_result_bytes` via `config.patch`.
-    let put = ctl(
-        &h,
-        "tok-hot",
-        "slot.put",
-        json!({ "slot_id": "10-persona", "content": "You are Nova v2." }),
-    )
-    .await;
+    let put = h
+        .control(
+            "tok-hot",
+            "slot.put",
+            json!({ "slot_id": "10-persona", "content": "You are Nova v2." }),
+        )
+        .await;
     assert!(put.ok);
-    let patched = ctl(
-        &h,
-        "tok-hot",
-        "config.patch",
-        json!({
-            "default_model": "fg-v2",
-            "bot_model": "bot-v2",
-            "max_inline_result_bytes": 300
-        }),
-    )
-    .await;
+    let patched = h
+        .control(
+            "tok-hot",
+            "config.patch",
+            json!({
+                "default_model": "fg-v2",
+                "bot_model": "bot-v2",
+                "max_inline_result_bytes": 300
+            }),
+        )
+        .await;
     assert!(patched.ok);
     assert_eq!(h.kernel.default_model(), "fg-v2");
     assert_eq!(h.kernel.bot_model(), "bot-v2");
@@ -212,17 +190,12 @@ async fn hot_reload_static_slots_and_runtime_config_apply_on_next_turn_without_r
     // 3. Hot-delete persona and clear `bot_model` back to fallback `default_model` (`null` merge patch),
     // then verify a spawned Bot immediately inherits the cleared slot and fallback `fg-v2` model.
     assert!(
-        ctl(
-            &h,
-            "tok-hot",
-            "slot.delete",
-            json!({ "slot_id": "10-persona" })
-        )
-        .await
-        .ok
+        h.control("tok-hot", "slot.delete", json!({ "slot_id": "10-persona" }))
+            .await
+            .ok
     );
     assert!(
-        ctl(&h, "tok-hot", "config.patch", json!({ "bot_model": null }))
+        h.control("tok-hot", "config.patch", json!({ "bot_model": null }))
             .await
             .ok
     );
@@ -402,10 +375,10 @@ async fn static_slot_exposure_isolates_foreground_bot_and_both_with_bot_policy()
         json!({ "slot_id": "s_bot", "content": "BOT_ONLY_MARKER", "exposure": "bot" }),
         json!({ "slot_id": "s_both", "content": "BOTH_MARKER" }),
     ] {
-        assert!(ctl(&h, "tok-op", "slot.put", payload).await.ok);
+        assert!(h.control("tok-op", "slot.put", payload).await.ok);
     }
     let listed: Vec<StaticSlot> = serde_json::from_value(
-        ctl(&h, "tok-op", "slot.list", json!({})).await.payload["slots"].clone(),
+        h.control("tok-op", "slot.list", json!({})).await.payload["slots"].clone(),
     )?;
     assert_eq!(
         listed.iter().map(|s| s.exposure).collect::<Vec<_>>(),

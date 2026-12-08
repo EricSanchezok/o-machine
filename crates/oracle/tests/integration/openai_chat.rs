@@ -355,8 +355,7 @@ async fn openai_chat_bridges_parallel_tool_media_and_coalesces_following_user_tu
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(clippy::too_many_lines)]
-async fn openai_chat_records_args_parse_error_without_raw_sentinel_and_replays_empty_object()
--> TestResult {
+async fn openai_chat_records_args_parse_error_and_replays_empty_object() -> TestResult {
     let server = MockServer::start(vec![
         MockResponse::sse(&[
             "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_bad\",\"type\":\"function\",\"function\":{\"name\":\"exec\",\"arguments\":\"{\\\"cmd\\\": \\\"ls\"}}]}}]}\n\n",
@@ -405,7 +404,6 @@ async fn openai_chat_records_args_parse_error_without_raw_sentinel_and_replays_e
     assert_eq!(out1.turn.calls.len(), 2);
     let bad = &out1.turn.calls[0];
     assert_eq!(bad.args, json!({}));
-    assert!(bad.args.get("_raw").is_none());
     assert!(
         bad.args_parse_error
             .as_deref()

@@ -8,13 +8,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use async_trait::async_trait;
 use om_ext_memory::backend::graph::GraphCache;
 use om_ext_memory::{
-    CandidateQueryOpts, EdgeKind, Embedder, EmbedderMode, EmbeddingCalibration, FallbackEmbedder,
-    FallbackReranker, MemoryBackend as _, MemoryHit, MemoryKind, MemoryOrigin, MemoryRecord,
-    ProviderStatus, RecallEngine, RecallQuery, Reranker, RerankerMode, Result as MemoryResult,
-    SqliteBackend, TurnEmbedCache, WriteMemoryInput, format_utc_date, is_short_or_anaphoric,
-    is_trivial_ack, pack_recalled_memory_xml, parse_temporal_cue,
+    CandidateQueryOpts, EdgeKind, Embedder, EmbeddingCalibration, MemoryBackend as _, MemoryHit,
+    MemoryKind, MemoryOrigin, MemoryRecord, ProviderStatus, RecallEngine, RecallQuery, Reranker,
+    Result as MemoryResult, SqliteBackend, WriteMemoryInput, format_utc_date,
+    is_short_or_anaphoric, is_trivial_ack, pack_recalled_memory_xml, parse_temporal_cue,
 };
 use tempfile::tempdir;
+
+use crate::{DisabledEmbedder, DisabledReranker};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -100,7 +101,7 @@ async fn e5_baseline_cosine_abstains_while_paraphrase_admits_and_memoizes() -> T
     let dir = tempdir()?;
     let backend = Arc::new(SqliteBackend::open(dir.path().join("recall.db")).await?);
     let embedder = Arc::new(DeterministicEmbedder::new());
-    let reranker = Arc::new(FallbackReranker::new(om_ext_memory::RerankerMode::Disabled));
+    let reranker = Arc::new(DisabledReranker);
     let engine = RecallEngine::new(backend.clone(), embedder.clone(), reranker);
 
     let now_ms = 1_733_529_600_000_i64; // 2024-12-07T00:00:00Z
@@ -339,8 +340,8 @@ async fn isolated_bm25_seed_does_not_bypass_fallback_lexical_floor() -> TestResu
 
     let engine = RecallEngine::new(
         backend,
-        Arc::new(FallbackEmbedder::new(EmbedderMode::Disabled)),
-        Arc::new(FallbackReranker::new(RerankerMode::Disabled)),
+        Arc::new(DisabledEmbedder),
+        Arc::new(DisabledReranker),
     );
     let resp = engine
         .search(&RecallQuery {
@@ -435,19 +436,4 @@ fn temporal_cues_coreference_helpers_and_utf8_xml_budget_behave_accurately() -> 
     assert!(packed.starts_with("<recalled_memory>\n"));
     assert!(packed.ends_with("</recalled_memory>"));
     Ok(())
-}
-
-#[test]
-fn turn_embed_cache_keys_on_model_id_and_ignores_empty_vectors() {
-    let cache = TurnEmbedCache::new();
-    cache.insert("foreground", "model-a", "espresso", Vec::new());
-    assert!(cache.get("foreground", "model-a", "espresso").is_none());
-
-    cache.insert("foreground", "model-a", "espresso", vec![0.8, 0.6]);
-    assert_eq!(
-        cache.get("foreground", "model-a", "  espresso  "),
-        Some(vec![0.8, 0.6])
-    );
-    assert!(cache.get("foreground", "model-b", "espresso").is_none());
-    assert!(cache.get("bot:b_1", "model-a", "espresso").is_none());
 }

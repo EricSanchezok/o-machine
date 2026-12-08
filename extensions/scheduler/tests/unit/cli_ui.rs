@@ -2,75 +2,18 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Unit tests for `om-scheduler` CLI parsing and pure width-injectable terminal UI formatters.
+//! Unit tests for pure width-injectable `om-scheduler` terminal UI formatters.
 
-use std::error::Error;
-
-use clap::Parser as _;
 use host::theme::ColorMode;
-use om_ext_scheduler::cli::{HeartbeatCommand, SchedulerCli, SchedulerCommand, ui};
+use om_ext_scheduler::cli::ui;
 use om_ext_scheduler::{
     CalendarOccurrence, CalendarResponse, FiredReason, HeartbeatStatusView, JobGetResponse,
     JobListResponse, JobPreviewResponse, JobRecord, JobRunRecord, JobStatus, JobStatusCounts,
     MisfirePolicy, OverlapPolicy, PreviewFire, QuietPolicy, RunOutcome, RunOutcomeCounts,
-    SchedulerStatsReport, SchedulerStatusReport, TargetSpec, TriggerSpec, parse_duration_secs,
+    SchedulerStatsReport, SchedulerStatusReport, TargetSpec, TriggerSpec,
 };
 use proto::Map;
 use proto::event::Priority;
-
-type TestResult = Result<(), Box<dyn Error>>;
-
-#[test]
-fn cli_parses_all_core_subcommands_and_durations() -> TestResult {
-    assert_eq!(parse_duration_secs("45s")?, 45);
-    assert_eq!(parse_duration_secs("15m")?, 900);
-    assert_eq!(parse_duration_secs("2h10m")?, 7_800);
-    assert_eq!(parse_duration_secs("1w")?, 604_800);
-    assert!(parse_duration_secs("bad").is_err());
-
-    let parsed_add = SchedulerCli::try_parse_from([
-        "om-scheduler",
-        "add",
-        "--title",
-        "Daily standup",
-        "--key",
-        "standup",
-        "--cron",
-        "0 9 * * 1-5",
-        "--prompt",
-        "Review today's schedule",
-        "--tag",
-        "work",
-    ])?;
-    assert!(matches!(parsed_add.command, SchedulerCommand::Add(_)));
-
-    let parsed_hb =
-        SchedulerCli::try_parse_from(["om-scheduler", "heartbeat", "trigger", "--dry-run"])?;
-    assert!(matches!(
-        parsed_hb.command,
-        SchedulerCommand::Heartbeat {
-            action: HeartbeatCommand::Trigger { dry_run: true, .. }
-        }
-    ));
-
-    let parsed_cal = SchedulerCli::try_parse_from([
-        "om-scheduler",
-        "calendar",
-        "--days",
-        "14",
-        "--tz",
-        "Asia/Shanghai",
-    ])?;
-    assert!(matches!(parsed_cal.command, SchedulerCommand::Calendar(_)));
-
-    let parsed_batch =
-        SchedulerCli::try_parse_from(["om-scheduler", "cancel-batch", "--tag", "temp"])?;
-    assert!(matches!(
-        parsed_batch.command,
-        SchedulerCommand::CancelBatch(_)
-    ));
-    Ok(())
-}
 
 #[test]
 fn ui_renderers_status_stats_and_calendar_work_in_color_and_plain_modes() {

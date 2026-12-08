@@ -10,7 +10,7 @@ pub mod background;
 #[cfg(feature = "fs")]
 pub mod blob;
 pub mod bot;
-pub mod codec;
+pub(crate) mod codec;
 pub mod db;
 pub mod event;
 pub mod migrations;

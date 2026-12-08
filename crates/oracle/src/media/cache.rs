@@ -120,22 +120,6 @@ impl CompiledMediaCache {
         }
     }
 
-    /// Returns the number of cached compiled media entries currently resident in memory.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entries
-            .len()
-    }
-
-    /// Returns `true` when no compiled media entries are currently cached.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
     pub(crate) fn get(&self, key: &CompiledBlobKey) -> Option<CompiledAsset> {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         guard.seq = guard.seq.wrapping_add(1);

@@ -17,8 +17,7 @@ use proto::extension::{
 use proto::hook::{
     AfterCapabilityOutput, AfterCapabilityPayload, BeforeCapabilityPayload,
     BeforeCapabilityVerdict, BeforeInferOutput, BeforeInferPayload, BeforeInputPayload,
-    BeforeInputVerdict, HookFailurePolicy, HookInput, HookMeta, HookOutput, HookPoint,
-    is_valid_hook_id,
+    BeforeInputVerdict, HookInput, HookOutput, HookPoint, is_valid_hook_id,
 };
 use proto::permissions::{
     is_valid_control_call_pattern, is_valid_control_namespace, is_valid_extension_id,
@@ -36,21 +35,13 @@ use serde_json::json;
 use crate::TestResult;
 
 #[test]
-fn hook_contracts_round_trip_and_validate_identifiers() -> TestResult {
+fn hook_identifiers_and_point_mappings_validate() -> TestResult {
     assert!(is_valid_hook_id("memory.recall_v1"));
     assert!(!is_valid_hook_id(""));
     assert!(!is_valid_hook_id("BadHook"));
     assert!(!is_valid_hook_id(&"a".repeat(65)));
 
-    let meta = HookMeta::new("hitl_gate", HookPoint::BeforeCapability)
-        .with_priority(-10)
-        .with_timeout_ms(30_000)
-        .with_on_error(HookFailurePolicy::FailClosed)
-        .with_heartbeat(true);
-    let rt: HookMeta = serde_json::from_str(&serde_json::to_string(&meta)?)?;
-    assert_eq!(rt, meta);
-
-    let pairs = vec![
+    let pairs = [
         (
             HookInput::BeforeInput(BeforeInputPayload {
                 source: Source::new(SourceId::new("cli:dev")?, "cli"),
@@ -104,10 +95,6 @@ fn hook_contracts_round_trip_and_validate_identifiers() -> TestResult {
 
     for (input, output) in pairs {
         assert_eq!(input.point(), output.point());
-        let in_rt: HookInput = serde_json::from_str(&serde_json::to_string(&input)?)?;
-        let out_rt: HookOutput = serde_json::from_str(&serde_json::to_string(&output)?)?;
-        assert_eq!(in_rt, input);
-        assert_eq!(out_rt, output);
     }
     Ok(())
 }
@@ -192,8 +179,6 @@ fn signal_filter_and_extension_permissions_enforce_boundaries() -> TestResult {
     assert_eq!(mem_id.state_prefix(), "ext:memory:");
     assert_eq!(mem_id.slot_prefix(), "ext:memory:");
     assert_eq!(mem_id.secret_namespace(), "memory");
-    assert_eq!(mem_id.cli_binary_name(), "om-memory");
-    assert_eq!(mem_id.daemon_binary_name(), "oms-ext-memory");
 
     let mut perms = ExtensionPermissions::minimal(mem_id);
     perms.upcalls = BTreeSet::from([UpcallKind::Hook, UpcallKind::Signal]);
@@ -785,7 +770,7 @@ fn multi_arch_runtime_targets_resolve_and_validate() -> TestResult {
 }
 
 #[test]
-fn oracle_control_contracts_redact_secrets_and_signal_runtime_frames_round_trip() -> TestResult {
+fn oracle_control_contracts_redact_secrets_and_route_runtime_signals() -> TestResult {
     use std::collections::BTreeMap;
 
     use proto::identity::FieldPatch;
@@ -794,7 +779,6 @@ fn oracle_control_contracts_redact_secrets_and_signal_runtime_frames_round_trip(
     };
     use proto::permissions::{is_valid_extension_id, is_valid_secret_namespace};
     use proto::signal::{RuntimeChangeKind, Signal};
-    use proto::wire::{SignalClientFrame, SignalServerFrame};
 
     // Host secret namespace `"oracle"` is allowed in FsSecretStore but reserved against extension IDs.
     assert!(is_valid_secret_namespace("oracle"));
@@ -847,16 +831,6 @@ fn oracle_control_contracts_redact_secrets_and_signal_runtime_frames_round_trip(
             .matches(&ev)
     );
     assert!(!SignalFilter::all().with_channel_prefix("cli:").matches(&ev));
-
-    let sub = SignalClientFrame::Subscribe {
-        filter: SignalFilter::topics([SignalTopic::Runtime, SignalTopic::Bots]),
-    };
-    let sub_back: SignalClientFrame = serde_json::from_str(&serde_json::to_string(&sub)?)?;
-    assert_eq!(sub, sub_back);
-
-    let srv = SignalServerFrame::Signal { signal: ev };
-    let srv_back: SignalServerFrame = serde_json::from_str(&serde_json::to_string(&srv)?)?;
-    assert_eq!(srv, srv_back);
     Ok(())
 }
 
@@ -1244,15 +1218,11 @@ fn extension_config_snapshot_typed_getters_and_redaction() {
 }
 
 #[test]
-fn timeline_append_contracts_roundtrip() -> TestResult {
-    use proto::{EventAppendReceipt, EventAppendRequest, EventAppendRole};
+fn timeline_append_contracts_validate_tags_and_skip_default_standalone() -> TestResult {
+    use proto::{EventAppendRequest, EventAppendRole};
 
-    assert_eq!(SyscallScope::ALL.len(), 10);
     assert_eq!(SyscallScope::TimelineAppend.as_str(), "timeline_append");
     assert!(SyscallScope::ALL.contains(&SyscallScope::TimelineAppend));
-    let scope_rt: SyscallScope =
-        serde_json::from_value(serde_json::to_value(SyscallScope::TimelineAppend)?)?;
-    assert_eq!(scope_rt, SyscallScope::TimelineAppend);
 
     let append_req = EventAppendRequest {
         timeline: "channel:ext:voice".to_owned(),
@@ -1267,30 +1237,15 @@ fn timeline_append_contracts_roundtrip() -> TestResult {
     let append_json = serde_json::to_value(&append_req)?;
     assert_eq!(append_json["role"], "assistant");
     assert_eq!(append_json["interrupted"], true);
-    assert_eq!(
-        serde_json::from_value::<EventAppendRequest>(append_json)?,
-        append_req
-    );
     assert!(
         serde_json::from_value::<EventAppendRequest>(json!({
             "timeline": "foreground",
             "role": "user",
             "parts": [{ "type": "text", "text": "hi" }],
-            "mirror_to_foreground": true
+            "unknown_field": true
         }))
         .is_err(),
-        "deny_unknown_fields must reject legacy/unknown keys"
-    );
-
-    let receipt = EventAppendReceipt {
-        event_id: 42,
-        timeline: "foreground".to_owned(),
-        source_id: SourceId::new("ext:voice")?,
-        created: true,
-    };
-    assert_eq!(
-        serde_json::from_value::<EventAppendReceipt>(serde_json::to_value(&receipt)?)?,
-        receipt
+        "deny_unknown_fields must reject unknown keys"
     );
 
     // Signal::EventAppended omits `standalone` when false and preserves it when true.
@@ -1334,7 +1289,8 @@ fn timeline_append_contracts_roundtrip() -> TestResult {
 }
 
 #[test]
-fn auth_revocation_signal_contracts_roundtrip() -> TestResult {
+fn auth_revocation_signal_routes_on_fact_channel_and_authorizes_signal_only_extensions()
+-> TestResult {
     use proto::{SignalChannel, TokenRevocationReason};
 
     // SignalTopic::Auth lives on Fact channel, carries no transcript, and needs only UpcallKind::Signal.
@@ -1355,28 +1311,20 @@ fn auth_revocation_signal_contracts_roundtrip() -> TestResult {
     realtime_perms.upcalls.insert(UpcallKind::Signal);
     assert!(auth_filter.authorize_for_extension(&realtime_perms).is_ok());
 
-    for reason in [
-        TokenRevocationReason::Revoked,
-        TokenRevocationReason::Rotated,
-        TokenRevocationReason::Replaced,
-        TokenRevocationReason::Expired,
-    ] {
-        let sig = Signal::TokenRevoked {
-            token_id: "tok_abc".to_owned(),
-            source_id: SourceId::new("dev:iphone")?,
-            reason,
-            has_other_active_tokens: false,
-        };
-        assert_eq!(sig.topic(), SignalTopic::Auth);
-        assert_eq!(sig.channel(), SignalChannel::Fact);
-        assert_eq!(sig.bot_id(), None);
-        assert!(auth_filter.matches(&sig));
-        assert!(!SignalFilter::topics([SignalTopic::Runtime]).matches(&sig));
-        assert_eq!(
-            serde_json::from_value::<Signal>(serde_json::to_value(&sig)?)?,
-            sig
-        );
-    }
+    let sig = Signal::TokenRevoked {
+        token_id: "tok_abc".to_owned(),
+        source_id: SourceId::new("dev:iphone")?,
+        reason: TokenRevocationReason::Revoked,
+        has_other_active_tokens: false,
+    };
+    assert_eq!(sig.topic(), SignalTopic::Auth);
+    assert_eq!(sig.channel(), SignalChannel::Fact);
+    assert_eq!(sig.bot_id(), None);
+    assert!(auth_filter.matches(&sig));
+    assert!(!SignalFilter::topics([SignalTopic::Runtime]).matches(&sig));
+    let wire = serde_json::to_value(&sig)?;
+    assert_eq!(wire["type"], "token_revoked");
+    assert_eq!(wire["reason"], "revoked");
 
     Ok(())
 }

@@ -84,7 +84,6 @@ pub struct ServerDaemon {
     shutdown_timeout: Duration,
     preflight: PreflightReport,
     kernel: Arc<Kernel>,
-    oracle_host: Option<Arc<OracleHost>>,
     extensions: Arc<ExtensionHost>,
     gateway_server: GatewayServer,
     startup_pairing: Option<StartupPairing>,
@@ -216,7 +215,6 @@ impl ServerDaemon {
             shutdown_timeout,
             preflight,
             kernel,
-            oracle_host,
             extensions,
             gateway_server,
             startup_pairing,
@@ -258,13 +256,6 @@ impl ServerDaemon {
     #[must_use]
     pub fn kernel(&self) -> &Arc<Kernel> {
         &self.kernel
-    }
-
-    /// Returns the mounted host [`OracleHost`] when running with the built-in `OracleRouter`.
-    #[inline]
-    #[must_use]
-    pub fn oracle_host(&self) -> Option<&Arc<OracleHost>> {
-        self.oracle_host.as_ref()
     }
 
     /// Returns the open peer startup pairing ticket if one was minted during startup.

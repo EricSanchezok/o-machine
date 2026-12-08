@@ -274,8 +274,8 @@ async fn mid_flight_talk_uses_user_role_peer_talk_avoids_echo_and_enforces_hops(
 }
 
 #[tokio::test]
-async fn roster_prioritizes_running_soft_closes_archived_bots_and_recovers_crash_state()
--> TestResult {
+async fn soft_closing_bot_evicts_from_live_roster_and_recover_converges_stale_running() -> TestResult
+{
     let h = TestHarness::new();
     let idle_bot = h
         .kernel

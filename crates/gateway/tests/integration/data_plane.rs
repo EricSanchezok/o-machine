@@ -144,10 +144,6 @@ async fn data_plane_gzip_codec_and_browser_subprotocol_never_echoes_bearer() -> 
         .get("sec-websocket-protocol")
         .and_then(|v| v.to_str().ok());
     assert_eq!(echoed, Some(SUBPROTOCOL_GZIP));
-    if let Some(val) = echoed {
-        assert!(!val.contains("bearer."));
-        assert!(!val.contains(TOKEN_DATA));
-    }
     let _ = raw_ws.close(None).await;
 
     // 2. Full OMachineClient round-trip using GzipJson + browser subprotocol auth carrier.

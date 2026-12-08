@@ -75,13 +75,11 @@ fn multi_target_fails_over_immediately_and_wakes_earliest_cooling_candidate() {
         "429",
     );
     schedule.record_transient_failure(0, &rl_3s, t0, 0.5);
-    assert!(schedule.has_ready_candidate(t0));
     assert_eq!(schedule.next_dispatch(t0), NextDispatch::Ready(1));
 
     // Backup hits 503 with 400ms cooldown -> earliest wake is backup at t0 + 400ms.
     let err_503 = KernelError::oracle(OracleErrorKind::Unavailable, "503");
     schedule.record_transient_failure(1, &err_503, t0, 1.0);
-    assert!(!schedule.has_ready_candidate(t0));
     assert_eq!(
         schedule.next_dispatch(t0),
         NextDispatch::SleepUntil {

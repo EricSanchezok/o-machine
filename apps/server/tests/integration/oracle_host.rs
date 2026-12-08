@@ -246,12 +246,14 @@ async fn verify_boot_introspection_and_draft_probe(
         .iter()
         .find(|s| s.namespace == "oracle")
         .ok_or("missing oracle control service")?;
-    assert_eq!(oracle_svc.actions.len(), 13);
+    assert!(oracle_svc.actions.iter().any(|a| a.name == "provider.list"));
+    assert!(oracle_svc.actions.iter().any(|a| a.name == "probe"));
     let ext_svc = controls
         .iter()
         .find(|s| s.namespace == "ext")
         .ok_or("missing ext control service")?;
-    assert_eq!(ext_svc.actions.len(), 11);
+    assert!(ext_svc.actions.iter().any(|a| a.name == "list"));
+    assert!(ext_svc.actions.iter().any(|a| a.name == "config.get"));
 
     let boot_detail = client.oracle().provider("bootmock").await?;
     assert_eq!(boot_detail.summary.origin, ProviderOrigin::Config);

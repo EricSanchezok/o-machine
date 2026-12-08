@@ -34,7 +34,9 @@ use proto::{ExtensionId, ExtensionPermissions, SourceId, SyscallScope, UpcallKin
 use serde_json::json;
 
 use crate::TestResult;
-use crate::harness::{ScriptedStep, TestHarness, call_turn, send_text_frame, text_turn};
+use crate::harness::{
+    ScriptedStep, TestHarness, call_turn, control_on, send_text_frame, text_turn,
+};
 
 struct EchoTool {
     spec: CapabilitySpec,
@@ -510,25 +512,6 @@ impl ControlNamespace for DummyControlNs {
     }
 }
 
-async fn ctrl(
-    gw: &kernel::gateway::Gateway,
-    token: &str,
-    op: &str,
-    payload: Value,
-) -> proto::wire::ControlResponse {
-    gw.handle_control(
-        token,
-        ControlRequest {
-            op: op.to_owned(),
-            payload,
-            parent_call_id: None,
-            parent_signal_id: None,
-        },
-        &kernel::CancelToken::new(),
-    )
-    .await
-}
-
 fn demo_extension_policy() -> kernel::Result<TokenPolicy> {
     let ext_id = ExtensionId::new("demo")?;
     let mut perms = ExtensionPermissions::minimal(ext_id);
@@ -540,7 +523,7 @@ fn demo_extension_policy() -> kernel::Result<TokenPolicy> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn syscalls_enforce_least_privilege_storage_prompt_secrets_and_inference() -> TestResult {
+async fn syscalls_enforce_least_privilege_storage_prompt_and_secrets() -> TestResult {
     let h = TestHarness::new();
     let gw = h.kernel.gateway();
     gw.set_memory_token("tok-ext", demo_extension_policy()?)?;
@@ -549,7 +532,7 @@ async fn syscalls_enforce_least_privilege_storage_prompt_secrets_and_inference()
     // 1. Storage Syscall: transparent auto-scoping (`k1` -> stored under `ext:demo:k1`, exposed as `k1`)
     //    and strict whitespace rejection (H3).
     assert!(
-        ctrl(
+        control_on(
             gw,
             "tok-ext",
             "state.set",
@@ -559,13 +542,13 @@ async fn syscalls_enforce_least_privilege_storage_prompt_secrets_and_inference()
         .ok
     );
     assert_eq!(h.state.get("ext:demo:k1").await?, Some(json!("v1")));
-    let got = ctrl(gw, "tok-ext", "state.get", json!({ "key": "k1" })).await;
+    let got = control_on(gw, "tok-ext", "state.get", json!({ "key": "k1" })).await;
     assert!(got.ok);
     assert_eq!(got.payload["key"], "k1");
     assert_eq!(got.payload["value"], "v1");
 
     // Leading/trailing whitespace is rejected outright.
-    let ws_err = ctrl(
+    let ws_err = control_on(
         gw,
         "tok-ext",
         "state.set",
@@ -578,7 +561,7 @@ async fn syscalls_enforce_least_privilege_storage_prompt_secrets_and_inference()
     // 2. Prompt Syscall: transparent auto-scoping (`rules` -> stored as `ext:demo:rules`, listed as `rules`)
     //    and operator cannot write into `ext:*` slots.
     assert!(
-        ctrl(
+        control_on(
             gw,
             "tok-ext",
             "slot.put",
@@ -587,12 +570,12 @@ async fn syscalls_enforce_least_privilege_storage_prompt_secrets_and_inference()
         .await
         .ok
     );
-    let listed_ext = ctrl(gw, "tok-ext", "slot.list", json!({})).await;
+    let listed_ext = control_on(gw, "tok-ext", "slot.list", json!({})).await;
     assert!(listed_ext.ok);
     assert_eq!(listed_ext.payload["slots"][0]["slot_id"], "rules");
-    let listed_op = ctrl(gw, "tok-op", "slot.list", json!({})).await;
+    let listed_op = control_on(gw, "tok-op", "slot.list", json!({})).await;
     assert_eq!(listed_op.payload["slots"][0]["slot_id"], "ext:demo:rules");
-    let op_write_ext = ctrl(
+    let op_write_ext = control_on(
         gw,
         "tok-op",
         "slot.put",
@@ -604,7 +587,7 @@ async fn syscalls_enforce_least_privilege_storage_prompt_secrets_and_inference()
 
     // 3. Secrets Syscall: isolated to namespace `demo` and denied cross-namespace.
     assert!(
-        ctrl(
+        control_on(
             gw,
             "tok-ext",
             "secret.set",
@@ -613,13 +596,13 @@ async fn syscalls_enforce_least_privilege_storage_prompt_secrets_and_inference()
         .await
         .ok
     );
-    let got_secret = ctrl(gw, "tok-ext", "secret.get", json!({ "key": "api_key" })).await;
+    let got_secret = control_on(gw, "tok-ext", "secret.get", json!({ "key": "api_key" })).await;
     assert!(got_secret.ok);
     assert_eq!(got_secret.payload["value"], "s3cr3t");
     assert_eq!(h.secrets.list_keys("demo").await?, vec!["api_key"]);
     verify_secret_cas_syscall(gw, &h).await?;
     assert!(
-        !ctrl(
+        !control_on(
             gw,
             "tok-ext",
             "secret.get",
@@ -632,7 +615,7 @@ async fn syscalls_enforce_least_privilege_storage_prompt_secrets_and_inference()
 }
 
 async fn verify_secret_cas_syscall(gw: &kernel::gateway::Gateway, h: &TestHarness) -> TestResult {
-    let cas_stale = ctrl(
+    let cas_stale = control_on(
         gw,
         "tok-ext",
         "secret.cas",
@@ -640,7 +623,7 @@ async fn verify_secret_cas_syscall(gw: &kernel::gateway::Gateway, h: &TestHarnes
     )
     .await;
     assert!(cas_stale.ok && cas_stale.payload["swapped"] == false);
-    let cas_swap = ctrl(
+    let cas_swap = control_on(
         gw,
         "tok-ext",
         "secret.cas",
@@ -648,7 +631,7 @@ async fn verify_secret_cas_syscall(gw: &kernel::gateway::Gateway, h: &TestHarnes
     )
     .await;
     assert!(cas_swap.ok && cas_swap.payload["swapped"] == true);
-    let cas_del = ctrl(
+    let cas_del = control_on(
         gw,
         "tok-ext",
         "secret.cas",
@@ -658,7 +641,7 @@ async fn verify_secret_cas_syscall(gw: &kernel::gateway::Gateway, h: &TestHarnes
     assert!(cas_del.ok && cas_del.payload["swapped"] == true);
     assert!(h.secrets.get("demo", "api_key").await?.is_none());
     assert!(
-        !ctrl(
+        !control_on(
             gw,
             "tok-ext",
             "secret.cas",
@@ -679,7 +662,7 @@ async fn syscalls_enforce_inference_attribution_and_timeline_scope_separation() 
     // Inference Syscall: defaults to `utility_model` and attributes Telemetry to `ext:demo`.
     h.oracle
         .push_step("utility", ScriptedStep::turn(text_turn("distilled")));
-    let infer_res = ctrl(
+    let infer_res = control_on(
         gw,
         "tok-ext",
         "inference.generate",
@@ -699,12 +682,12 @@ async fn syscalls_enforce_inference_attribution_and_timeline_scope_separation() 
     submit_only.syscalls.insert(SyscallScope::TimelineSubmit);
     gw.set_memory_token("tok-submit-only", TokenPolicy::extension(submit_only))?;
     assert!(
-        !ctrl(gw, "tok-submit-only", "event.list", json!({}))
+        !control_on(gw, "tok-submit-only", "event.list", json!({}))
             .await
             .ok
     );
     assert!(
-        !ctrl(gw, "tok-submit-only", "bot.roster", json!({}))
+        !control_on(gw, "tok-submit-only", "bot.roster", json!({}))
             .await
             .ok
     );
@@ -723,7 +706,7 @@ async fn syscalls_protect_timeline_blobs_and_public_readonly_ops() -> TestResult
     // allows owned sub-channels + `Priority::Urgent`, and blocks admin-only ops.
     for spoof in ["cli:victim", "ext:other", "ext:demo2", "ext:demo:"] {
         assert!(
-            !ctrl(
+            !control_on(
                 gw,
                 "tok-ext",
                 "timeline.submit",
@@ -737,7 +720,7 @@ async fn syscalls_protect_timeline_blobs_and_public_readonly_ops() -> TestResult
             "expected spoofed source_id '{spoof}' rejected"
         );
     }
-    let subchannel_urgent = ctrl(
+    let subchannel_urgent = control_on(
         gw,
         "tok-ext",
         "timeline.submit",
@@ -755,7 +738,7 @@ async fn syscalls_protect_timeline_blobs_and_public_readonly_ops() -> TestResult
     );
     assert_eq!(subchannel_urgent.payload["source_id"], "ext:demo:chat_42");
     assert!(
-        ctrl(
+        control_on(
             gw,
             "tok-ext",
             "timeline.cancel",
@@ -765,7 +748,7 @@ async fn syscalls_protect_timeline_blobs_and_public_readonly_ops() -> TestResult
         .ok
     );
     assert!(
-        !ctrl(
+        !control_on(
             gw,
             "tok-ext",
             "timeline.cancel",
@@ -775,7 +758,7 @@ async fn syscalls_protect_timeline_blobs_and_public_readonly_ops() -> TestResult
         .ok
     );
 
-    assert!(!ctrl(gw, "tok-ext", "token.list", json!({})).await.ok);
+    assert!(!control_on(gw, "tok-ext", "token.list", json!({})).await.ok);
 
     // Extension without `storage` scope cannot upload blobs, yet any authenticated extension
     // can inspect non-sensitive read-only runtime metadata (`status`, `identity.get`, `hook.list`, etc.).
@@ -793,14 +776,18 @@ async fn syscalls_protect_timeline_blobs_and_public_readonly_ops() -> TestResult
         "identity.get",
         "usage.summary",
     ] {
-        let resp = ctrl(gw, "tok-locked", readonly_op, json!({})).await;
+        let resp = control_on(gw, "tok-locked", readonly_op, json!({})).await;
         assert!(
             resp.ok,
             "expected read-only op '{readonly_op}' allowed for minimal extension: {}",
             resp.payload
         );
     }
-    assert!(!ctrl(gw, "tok-locked", "config.patch", json!({})).await.ok);
+    assert!(
+        !control_on(gw, "tok-locked", "config.patch", json!({}))
+            .await
+            .ok
+    );
     assert!(
         gw.upload_blob("tok-locked", BlobData::new("text/plain", None, "x"))
             .await
@@ -832,7 +819,7 @@ async fn state_scan_paginates_over_1500_extension_keys_without_truncation() -> T
         if let Some(after) = &cursor {
             payload["after_key"] = json!(after);
         }
-        let resp = ctrl(gw, "tok-ext", "state.scan", payload).await;
+        let resp = control_on(gw, "tok-ext", "state.scan", payload).await;
         assert!(resp.ok, "scan failed: {:?}", resp.payload);
         let page: proto::control::StateScanPage = serde_json::from_value(resp.payload)?;
         for entry in page.entries {
@@ -880,7 +867,7 @@ async fn c4_before_input_reentrancy_is_rejected_without_deadlock() -> TestResult
         let Some(ExtensionServerFrame::HookInvoke { call_id, .. }) = out_rx.recv().await else {
             return Err("expected HookInvoke".to_owned());
         };
-        let reenter = ctrl(
+        let reenter = control_on(
             &gw_hook,
             "tok-ext",
             "timeline.submit",
@@ -904,7 +891,7 @@ async fn c4_before_input_reentrancy_is_rejected_without_deadlock() -> TestResult
         Ok::<_, String>(session)
     });
 
-    let submit_res = ctrl(
+    let submit_res = control_on(
         &gw,
         "tok-ext",
         "timeline.submit",
@@ -965,7 +952,11 @@ async fn c4_extension_timeline_cancel_never_aborts_human_foreground_turn() -> Te
     let h_run = Arc::clone(&h);
     let step_handle = tokio::spawn(async move { h_run.kernel.step().await });
     tokio::time::sleep(Duration::from_millis(45)).await;
-    assert!(ctrl(&gw, "tok-ext", "timeline.cancel", json!({})).await.ok);
+    assert!(
+        control_on(&gw, "tok-ext", "timeline.cancel", json!({}))
+            .await
+            .ok
+    );
     let final_ev = step_handle.await??;
     assert!(final_ev.is_some());
     assert!(
@@ -976,7 +967,7 @@ async fn c4_extension_timeline_cancel_never_aborts_human_foreground_turn() -> Te
 
     // 2. When `ext:demo` itself exclusively triggers a Foreground turn, its `timeline.cancel` DOES abort it.
     assert!(
-        ctrl(
+        control_on(
             &gw,
             "tok-ext",
             "timeline.submit",
@@ -992,7 +983,11 @@ async fn c4_extension_timeline_cancel_never_aborts_human_foreground_turn() -> Te
     let h_run2 = Arc::clone(&h);
     let step_handle2 = tokio::spawn(async move { h_run2.kernel.step().await });
     tokio::time::sleep(Duration::from_millis(45)).await;
-    assert!(ctrl(&gw, "tok-ext", "timeline.cancel", json!({})).await.ok);
+    assert!(
+        control_on(&gw, "tok-ext", "timeline.cancel", json!({}))
+            .await
+            .ok
+    );
     let _ = step_handle2.await??;
     assert!(
         cancelled_seen.load(Ordering::SeqCst),
@@ -1337,7 +1332,7 @@ async fn cross_extension_control_rpc_enforces_grants_introspection_and_cycles() 
     let mut mesh = mount_peer_control_mesh(gw).await?;
 
     // 1. Public `control.list` exposes all 3 services with action metadata & schemas.
-    let list_resp = ctrl(gw, "tok-a", "control.list", json!({})).await;
+    let list_resp = control_on(gw, "tok-a", "control.list", json!({})).await;
     assert!(list_resp.ok, "{:?}", list_resp.payload);
     let services: Vec<ControlServiceSummary> =
         serde_json::from_value(list_resp.payload["services"].clone())?;
@@ -1354,10 +1349,10 @@ async fn cross_extension_control_rpc_enforces_grants_introspection_and_cycles() 
     );
 
     // 2. Unauthorized cross-extension call and wildcard-vs-kernel single-track isolation.
-    let denied = ctrl(gw, "tok-a", "gamma.leaf", json!({})).await;
+    let denied = control_on(gw, "tok-a", "gamma.leaf", json!({})).await;
     assert!(!denied.ok && denied.payload["code"] == "unauthorized");
     for reserved_op in ["bot.spawn", "secret.get", "config.patch", "token.list"] {
-        let resp = ctrl(gw, "tok-c", reserved_op, json!({})).await;
+        let resp = control_on(gw, "tok-c", reserved_op, json!({})).await;
         assert!(
             !resp.ok && resp.payload["code"] == "unauthorized",
             "wildcard control_call must never bypass syscalls for '{reserved_op}'"
@@ -1367,7 +1362,9 @@ async fn cross_extension_control_rpc_enforces_grants_introspection_and_cycles() 
     // 3. Authorized call propagates unforgeable Actor, blocks forged parent_call_id and cycles.
     let gw_a = Arc::clone(gw);
     let call_echo =
-        tokio::spawn(async move { ctrl(&gw_a, "tok-a", "beta.echo", json!({ "n": 42 })).await });
+        tokio::spawn(
+            async move { control_on(&gw_a, "tok-a", "beta.echo", json!({ "n": 42 })).await },
+        );
     let Some(ExtensionServerFrame::ControlInvoke {
         call_id: b_call_id,
         actor,
@@ -1408,7 +1405,7 @@ async fn cross_extension_control_rpc_enforces_grants_introspection_and_cycles() 
 
     // 4. Disconnecting `gamma` removes it from `control.list`.
     mesh.sess_c.disconnect();
-    let after_list = ctrl(gw, "tok-a", "control.list", json!({})).await;
+    let after_list = control_on(gw, "tok-a", "control.list", json!({})).await;
     let remaining: Vec<ControlServiceSummary> =
         serde_json::from_value(after_list.payload["services"].clone())?;
     assert_eq!(remaining.len(), 2);
@@ -1425,7 +1422,7 @@ async fn cross_extension_control_rpc_enforces_hot_reloaded_max_hops() -> TestRes
     let gw = h.kernel.gateway();
     let mut mesh = mount_peer_control_mesh(gw).await?;
 
-    let patch_resp = ctrl(
+    let patch_resp = control_on(
         gw,
         "tok-op",
         "config.patch",
@@ -1436,7 +1433,7 @@ async fn cross_extension_control_rpc_enforces_hot_reloaded_max_hops() -> TestRes
 
     let gw_op = Arc::clone(gw);
     let op_to_a =
-        tokio::spawn(async move { ctrl(&gw_op, "tok-op", "alpha.ping", json!({})).await });
+        tokio::spawn(async move { control_on(&gw_op, "tok-op", "alpha.ping", json!({})).await });
     let Some(ExtensionServerFrame::ControlInvoke { call_id: a_cid, .. }) = mesh.rx_a.recv().await
     else {
         return Err("expected alpha ControlInvoke".into());
@@ -1534,7 +1531,7 @@ async fn signal_emit_enforces_namespace_ownership_payload_cap_exclude_self_and_c
     };
 
     // Public `signal.list` exposes registered signal specs and emits RuntimeChangeKind::Signals.
-    let list_resp = ctrl(&gw, "tok-sched", "signal.list", json!({})).await;
+    let list_resp = control_on(&gw, "tok-sched", "signal.list", json!({})).await;
     assert!(list_resp.ok, "{:?}", list_resp.payload);
     let specs: Vec<proto::SignalSummary> =
         serde_json::from_value(list_resp.payload["signals"].clone())?;
@@ -1548,7 +1545,7 @@ async fn signal_emit_enforces_namespace_ownership_payload_cap_exclude_self_and_c
     ));
 
     // Memory emits its own signal -> scheduler receives it, memory suppresses self-echo.
-    let emit_resp = ctrl(
+    let emit_resp = control_on(
         &gw,
         "tok-mem",
         "signal.emit",
@@ -1584,7 +1581,7 @@ async fn signal_emit_enforces_namespace_ownership_payload_cap_exclude_self_and_c
     }
 
     // Anti-spoofing & 64 KiB payload cap.
-    let spoof = ctrl(
+    let spoof = control_on(
         &gw,
         "tok-sched",
         "signal.emit",
@@ -1592,7 +1589,7 @@ async fn signal_emit_enforces_namespace_ownership_payload_cap_exclude_self_and_c
     )
     .await;
     assert!(!spoof.ok && spoof.payload["code"] == "unauthorized");
-    let oversized = ctrl(
+    let oversized = control_on(
         &gw,
         "tok-mem",
         "signal.emit",
@@ -1617,7 +1614,7 @@ async fn signal_emit_enforces_causal_hop_limit_and_sliding_rate_limit() -> TestR
     perms.signal_emit.insert("reactor".to_owned());
     gw.set_memory_token("tok-ext", TokenPolicy::extension(perms))?;
 
-    let patch = ctrl(
+    let patch = control_on(
         &gw,
         "tok-op",
         "config.patch",
@@ -1630,7 +1627,7 @@ async fn signal_emit_enforces_causal_hop_limit_and_sliding_rate_limit() -> TestR
 
     // Hop 0 -> Hop 1 -> Hop 2 succeed and preserve correlation_id.
     let r0: proto::SignalEmitReceipt = serde_json::from_value(
-        ctrl(
+        control_on(
             &gw,
             "tok-ext",
             "signal.emit",
@@ -1640,7 +1637,7 @@ async fn signal_emit_enforces_causal_hop_limit_and_sliding_rate_limit() -> TestR
         .payload,
     )?;
     let r1: proto::SignalEmitReceipt = serde_json::from_value(
-        ctrl(
+        control_on(
             &gw,
             "tok-ext",
             "signal.emit",
@@ -1650,7 +1647,7 @@ async fn signal_emit_enforces_causal_hop_limit_and_sliding_rate_limit() -> TestR
         .payload,
     )?;
     let r2: proto::SignalEmitReceipt = serde_json::from_value(
-        ctrl(
+        control_on(
             &gw,
             "tok-ext",
             "signal.emit",
@@ -1664,7 +1661,7 @@ async fn signal_emit_enforces_causal_hop_limit_and_sliding_rate_limit() -> TestR
     assert_eq!(r2.correlation_id, r0.id);
 
     // 4th emit within same minute trips deterministic rate limiter (`signal_rate_limited`) with exact retry_after_secs.
-    let limited = ctrl(
+    let limited = control_on(
         &gw,
         "tok-ext",
         "signal.emit",
@@ -1681,7 +1678,7 @@ async fn signal_emit_enforces_causal_hop_limit_and_sliding_rate_limit() -> TestR
 
     // Clearing extension runtime state resets the signal rate-limit window immediately (P1-7).
     gw.clear_extension_runtime_state(&ExtensionId::new("reactor")?);
-    let after_clear = ctrl(
+    let after_clear = control_on(
         &gw,
         "tok-ext",
         "signal.emit",
@@ -1692,7 +1689,7 @@ async fn signal_emit_enforces_causal_hop_limit_and_sliding_rate_limit() -> TestR
 
     // Advance ManualClock past 60s window -> now Hop 3 trips `signal_hop_limit_exceeded`.
     h.clock.advance_ms(61_000);
-    let hop_err = ctrl(
+    let hop_err = control_on(
         &gw,
         "tok-ext",
         "signal.emit",
@@ -1703,7 +1700,7 @@ async fn signal_emit_enforces_causal_hop_limit_and_sliding_rate_limit() -> TestR
     assert_eq!(h.kernel.metrics().snapshot().signal_hop_rejected_total, 1);
 
     // Unknown parent_signal_id is rejected cleanly.
-    let bogus = ctrl(
+    let bogus = control_on(
         &gw,
         "tok-ext",
         "signal.emit",
@@ -1754,7 +1751,7 @@ async fn hardening_transcript_gating_and_static_slot_quotas() -> TestResult {
 
     // P1-6 & P2-3 & P2-6: StaticSlot preserves exposure on content-only update, enforces ext quota,
     // and returns extension-scoped slots_count.
-    let op_put = ctrl(
+    let op_put = control_on(
         gw,
         "tok-op",
         "slot.put",
@@ -1762,7 +1759,7 @@ async fn hardening_transcript_gating_and_static_slot_quotas() -> TestResult {
     )
     .await;
     assert!(op_put.ok);
-    let op_update = ctrl(
+    let op_update = control_on(
         gw,
         "tok-op",
         "slot.put",
@@ -1774,7 +1771,7 @@ async fn hardening_transcript_gating_and_static_slot_quotas() -> TestResult {
     let mut prompt_perms = ExtensionPermissions::minimal(ExtensionId::new("prompter")?);
     prompt_perms.syscalls.insert(SyscallScope::Prompt);
     gw.set_memory_token("tok-prompt", TokenPolicy::extension(prompt_perms))?;
-    let ext_put = ctrl(
+    let ext_put = control_on(
         gw,
         "tok-prompt",
         "slot.put",
@@ -1783,7 +1780,7 @@ async fn hardening_transcript_gating_and_static_slot_quotas() -> TestResult {
     .await;
     assert!(ext_put.ok);
     assert_eq!(ext_put.payload["slots_count"], 1);
-    let too_big = ctrl(
+    let too_big = control_on(
         gw,
         "tok-prompt",
         "slot.put",
@@ -1846,7 +1843,7 @@ async fn hardening_cross_channel_causal_hops_and_self_call_guard() -> TestResult
     let h = Arc::new(TestHarness::new());
     let gw = Arc::clone(h.kernel.gateway());
     let (sess_a, _rx_a, sess_b, mut rx_b) = setup_alpha_beta_extensions(&gw).await?;
-    let _ = ctrl(
+    let _ = control_on(
         &gw,
         "tok-op",
         "config.patch",
@@ -1855,12 +1852,12 @@ async fn hardening_cross_channel_causal_hops_and_self_call_guard() -> TestResult
     .await;
 
     // P1-8: Self-call without parent_call_id returns ControlCycleDetected immediately.
-    let self_call = ctrl(&gw, "tok-a", "alpha.ping", json!({})).await;
+    let self_call = control_on(&gw, "tok-a", "alpha.ping", json!({})).await;
     assert!(!self_call.ok && self_call.payload["code"] == "control_cycle_detected");
 
     // P1-2: Root signal -> ControlInvoke carries parent_signal_id -> beta emits hop 1.
     let root_sig: proto::SignalEmitReceipt = serde_json::from_value(
-        ctrl(
+        control_on(
             &gw,
             "tok-a",
             "signal.emit",

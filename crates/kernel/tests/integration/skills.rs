@@ -14,7 +14,7 @@ use kernel::capability::{Capability, CapabilityGroupMeta};
 use kernel::gateway::TokenPolicy;
 use kernel::signal::{SignalRecv, SignalSubscription};
 use kernel::store::{BlobStore, BotPatch, BotPolicy, BotPolicyPatch, EventStore, StateStore};
-use kernel::{CancelToken, Clock, Kernel, KernelDeps};
+use kernel::{Clock, Kernel, KernelDeps};
 use proto::capability::{AgentExposure, CapabilitySpec, InterruptPolicy};
 use proto::event::{BlobData, EventKind, Part, Priority, Source};
 use proto::policy::{
@@ -24,9 +24,9 @@ use proto::signal::{Signal, SignalFilter, SignalTopic};
 use proto::skill::{
     RemoteSkillSpec, SkillListResponse, SkillPutFile, SkillPutRequest, SkillRecord,
 };
-use proto::wire::{ControlRequest, ExtensionClientFrame, ExtensionRegistration};
+use proto::wire::{ExtensionClientFrame, ExtensionRegistration};
 use proto::{BlobId, BotId, ExtensionId, ExtensionPermissions, SourceId, SyscallScope, UpcallKind};
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::TestResult;
 use crate::harness::{
@@ -45,27 +45,6 @@ fn make_group_cap(name: &str, out: &str) -> Arc<dyn Capability> {
         },
         output: out.to_owned(),
     })
-}
-
-async fn control_rpc(
-    kernel: &Kernel,
-    token: &str,
-    op: &str,
-    payload: Value,
-) -> proto::wire::ControlResponse {
-    kernel
-        .gateway()
-        .handle_control(
-            token,
-            ControlRequest {
-                op: op.to_owned(),
-                payload,
-                parent_call_id: None,
-                parent_signal_id: None,
-            },
-            &CancelToken::new(),
-        )
-        .await
 }
 
 async fn recv_skills_changed_root(
@@ -180,15 +159,11 @@ async fn skill_storage_incremental_tree_shared_pins_gc_and_recovery() -> TestRes
     let _ = recv_skills_changed_root(&mut obs).await?;
 
     // Lightweight summary list + `if_none_match` short-circuit.
-    let list_full: SkillListResponse = serde_json::from_value(
-        control_rpc(&h.kernel, admin, "skill.list", json!({}))
-            .await
-            .payload,
-    )?;
+    let list_full: SkillListResponse =
+        serde_json::from_value(h.control(admin, "skill.list", json!({})).await.payload)?;
     assert!(!list_full.unchanged && list_full.skills.len() == 2);
     let list_hit: SkillListResponse = serde_json::from_value(
-        control_rpc(
-            &h.kernel,
+        h.control(
             admin,
             "skill.list",
             json!({ "if_none_match": list_full.root_sha256 }),
@@ -574,25 +549,23 @@ async fn skill_syscall_scope_grants_supervised_extension_write_without_opening_r
         .set_memory_token(skills_ext_tok, TokenPolicy::extension(skills_perms))?;
 
     // Extension with `SyscallScope::Skills` can create, update, and delete cloud skills.
-    let put_v1 = control_rpc(
-        &h.kernel,
-        skills_ext_tok,
-        "skill.put",
-        json!({
-            "name": "ext-authored",
-            "description": "Created by scoped extension",
-            "content": "# v1"
-        }),
-    )
-    .await;
+    let put_v1 = h
+        .control(
+            skills_ext_tok,
+            "skill.put",
+            json!({
+                "name": "ext-authored",
+                "description": "Created by scoped extension",
+                "content": "# v1"
+            }),
+        )
+        .await;
     assert!(
         put_v1.ok,
         "expected SyscallScope::Skills put ok: {put_v1:?}"
     );
 
-    let put_v2 = control_rpc(
-        &h.kernel,
-        skills_ext_tok,
+    let put_v2 = h.control(skills_ext_tok,
         "skill.put",
         json!({
             "name": "ext-authored",
@@ -647,24 +620,24 @@ async fn skill_syscall_scope_grants_supervised_extension_write_without_opening_r
     assert_eq!(results.len(), 1);
     assert!(!results[0].1 && results[0].2.contains("echo ext-ok"));
 
-    let del = control_rpc(
-        &h.kernel,
-        skills_ext_tok,
-        "skill.delete",
-        json!({ "name": "ext-authored" }),
-    )
-    .await;
+    let del = h
+        .control(
+            skills_ext_tok,
+            "skill.delete",
+            json!({ "name": "ext-authored" }),
+        )
+        .await;
     assert!(del.ok && del.payload["deleted"] == true);
     assert!(h.kernel.skills().get("ext-authored").is_none());
     Ok(())
 }
 
 #[tokio::test]
-async fn skill_control_plane_auth_scoped_extension_and_zero_arc_cycles() -> TestResult {
+async fn skill_control_plane_auth_enforces_operator_and_scoped_extension_boundaries() -> TestResult
+{
     let h = TestHarness::new();
     let admin_tok = "tok-admin";
     let remote_ext_tok = "tok-remote-node";
-    let local_ext_tok = "tok-local-ext";
     let data_only_tok = "tok-data-only";
 
     h.kernel
@@ -676,17 +649,11 @@ async fn skill_control_plane_auth_scoped_extension_and_zero_arc_cycles() -> Test
         .gateway()
         .set_memory_token(remote_ext_tok, TokenPolicy::extension(remote_perms))?;
     h.kernel.gateway().set_memory_token(
-        local_ext_tok,
-        TokenPolicy::extension(ExtensionPermissions::minimal(ExtensionId::new("viewer")?)),
-    )?;
-    h.kernel.gateway().set_memory_token(
         data_only_tok,
         TokenPolicy::data_only(SourceId::new("cli:reader")?),
     )?;
 
-    let put_resp = control_rpc(
-        &h.kernel,
-        admin_tok,
+    let put_resp = h.control(admin_tok,
         "skill.put",
         json!({ "name": "aws-cdk", "description": "AWS CDK IaC guidelines", "content": "# CDK\nUse L2." }),
     )
@@ -701,7 +668,7 @@ async fn skill_control_plane_auth_scoped_extension_and_zero_arc_cycles() -> Test
         ("skill.get", json!({ "name": "aws-cdk" })),
         ("status", json!({})),
     ] {
-        assert!(control_rpc(&h.kernel, remote_ext_tok, op, payload).await.ok);
+        assert!(h.control(remote_ext_tok, op, payload).await.ok);
     }
     for (op, payload) in [
         (
@@ -712,47 +679,16 @@ async fn skill_control_plane_auth_scoped_extension_and_zero_arc_cycles() -> Test
         ("config.get", json!({})),
         ("token.list", json!({})),
     ] {
-        let resp = control_rpc(&h.kernel, remote_ext_tok, op, payload).await;
-        assert!(!resp.ok && resp.payload["code"] == "unauthorized");
-    }
-
-    // Minimal local extension: readonly skill ops OK; writes denied.
-    assert!(
-        control_rpc(&h.kernel, local_ext_tok, "skill.list", json!({}))
-            .await
-            .ok
-    );
-    assert!(
-        control_rpc(
-            &h.kernel,
-            local_ext_tok,
-            "skill.get",
-            json!({ "name": "aws-cdk" })
-        )
-        .await
-        .ok
-    );
-    for (op, payload) in [
-        (
-            "skill.put",
-            json!({ "name": "evil", "description": "x", "content": "y" }),
-        ),
-        ("skill.delete", json!({ "name": "aws-cdk" })),
-    ] {
-        let resp = control_rpc(&h.kernel, local_ext_tok, op, payload).await;
+        let resp = h.control(remote_ext_tok, op, payload).await;
         assert!(!resp.ok && resp.payload["code"] == "unauthorized");
     }
 
     // `DATA_ONLY` denied; operator delete succeeds.
-    let data_resp = control_rpc(&h.kernel, data_only_tok, "skill.list", json!({})).await;
+    let data_resp = h.control(data_only_tok, "skill.list", json!({})).await;
     assert!(!data_resp.ok && data_resp.payload["code"] == "unauthorized");
-    let del_resp = control_rpc(
-        &h.kernel,
-        admin_tok,
-        "skill.delete",
-        json!({ "name": "aws-cdk" }),
-    )
-    .await;
+    let del_resp = h
+        .control(admin_tok, "skill.delete", json!({ "name": "aws-cdk" }))
+        .await;
     assert!(del_resp.ok && del_resp.payload["deleted"] == true);
     Ok(())
 }

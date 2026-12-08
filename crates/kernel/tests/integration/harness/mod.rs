@@ -18,7 +18,7 @@ use kernel::telemetry::Telemetry;
 use kernel::{Clock, Kernel, KernelConfig, KernelDeps, ManualClock};
 use proto::capability::{CapabilityCall, CapabilitySpec};
 use proto::event::{AssistantTurn, Part, Priority, Source};
-use proto::wire::{DataClientFrame, DataServerFrame};
+use proto::wire::{ControlRequest, ControlResponse, DataClientFrame, DataServerFrame};
 use proto::{SourceId, Value};
 use tokio::sync::mpsc;
 
@@ -115,6 +115,29 @@ impl TestHarness {
             tokio::task::yield_now().await;
         }
     }
+
+    pub(crate) async fn control(&self, token: &str, op: &str, payload: Value) -> ControlResponse {
+        control_on(self.kernel.gateway(), token, op, payload).await
+    }
+}
+
+pub(crate) async fn control_on(
+    gw: &kernel::gateway::Gateway,
+    token: &str,
+    op: &str,
+    payload: Value,
+) -> ControlResponse {
+    gw.handle_control(
+        token,
+        ControlRequest {
+            op: op.to_owned(),
+            payload,
+            parent_call_id: None,
+            parent_signal_id: None,
+        },
+        &kernel::CancelToken::new(),
+    )
+    .await
 }
 
 pub(crate) struct StaticCapability {

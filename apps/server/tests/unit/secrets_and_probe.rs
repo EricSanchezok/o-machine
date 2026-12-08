@@ -10,12 +10,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use clap::Parser as _;
 use host::theme::ColorMode;
-use o_machine_server::cli::config::ConfigCommand;
-use o_machine_server::cli::init::InitFlow;
 use o_machine_server::cli::ui::render_provider_env_table;
-use o_machine_server::cli::{Cli, Command};
 use o_machine_server::env::OMACHINE_RECOVERY_KEY;
 use o_machine_server::{
     DaemonConfig, EnvSource, SecretEnvOverlay, ServerLayout, assemble_oracle,
@@ -257,53 +253,6 @@ fn upsert_secrets_env_preserves_comments_enforces_0600_and_blocks_recovery_key()
         custom_provider_env_var("___"),
         "OMACHINE_PROVIDER_CUSTOM_API_KEY"
     );
-    Ok(())
-}
-
-#[test]
-fn cli_parses_init_flow_and_config_probe_and_rejects_conflicts() -> TestResult {
-    let quick = Cli::try_parse_from(["oms", "init", "--flow", "quickstart"])?;
-    match quick.command {
-        Command::Init(args) => {
-            assert_eq!(args.flow, Some(InitFlow::Quickstart));
-            assert!(!args.has_explicit_automation_flags());
-        }
-        other => return Err(format!("unexpected command: {other:?}").into()),
-    }
-
-    let custom = Cli::try_parse_from(["oms", "init", "--flow", "custom"])?;
-    match custom.command {
-        Command::Init(args) => assert_eq!(args.flow, Some(InitFlow::Custom)),
-        other => return Err(format!("unexpected command: {other:?}").into()),
-    }
-
-    // --flow conflicts with --non-interactive.
-    assert!(
-        Cli::try_parse_from(["oms", "init", "--flow", "quickstart", "--non-interactive",]).is_err()
-    );
-
-    // config probe parses cleanly with explicit model and timeout.
-    let probe = Cli::try_parse_from([
-        "oms",
-        "config",
-        "probe",
-        "--data-dir",
-        "/tmp/demo",
-        "--model",
-        "openai/gpt-5.2",
-        "--timeout-secs",
-        "20",
-    ])?;
-    match probe.command {
-        Command::Config {
-            command: ConfigCommand::Probe(args),
-        } => {
-            assert_eq!(args.data_dir, PathBuf::from("/tmp/demo"));
-            assert_eq!(args.model.as_deref(), Some("openai/gpt-5.2"));
-            assert_eq!(args.timeout_secs, 20);
-        }
-        other => return Err(format!("unexpected command: {other:?}").into()),
-    }
     Ok(())
 }
 

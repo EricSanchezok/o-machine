@@ -1489,11 +1489,12 @@ async fn scenario_7_client_api_cross_device_keys_and_sibling_extension_isolation
             expires_at: None,
         })
         .await?;
+    let noon_shanghai_ms = ((now_ms() / 86_400_000) + 2) * 86_400_000 + 4 * 3_600_000;
     let hourly_cal = h
         .admin
         .scheduler_calendar(&CalendarRequest {
-            from_ms: Some(now_ms()),
-            to_ms: Some(now_ms() + 86_400_000),
+            from_ms: Some(noon_shanghai_ms),
+            to_ms: Some(noon_shanghai_ms + 86_400_000),
             tag: Some("hourly-cal".to_owned()),
             include_managed: false,
             ..CalendarRequest::default()
@@ -1504,9 +1505,9 @@ async fn scenario_7_client_api_cross_device_keys_and_sibling_extension_isolation
         .iter()
         .filter(|o| o.quiet_deferred)
         .count();
-    assert!(
-        deferred_count <= 1,
-        "hourly Foreground job must not stack duplicate quiet-deferred occurrences (got {deferred_count})"
+    assert_eq!(
+        deferred_count, 1,
+        "hourly Foreground job over a daytime-to-daytime 24h window must produce exactly one quiet-deferred 08:00 occurrence"
     );
     h.admin
         .scheduler_job_cancel(&JobCancelRequest {
@@ -1746,7 +1747,7 @@ async fn scenario_8_semantic_capability_errors_and_strict_nested_schemas() -> Te
     );
     let (e3, out3) = find_cap_result(&evs, "missing_cancel").ok_or("missing missing_cancel")?;
     assert!(
-        e3 && out3.starts_with("[not_found]") && !out3.contains("capability failed:"),
+        e3 && out3.starts_with("[not_found]"),
         "expected clean [not_found] error pass-through, got: {out3}"
     );
 

@@ -147,20 +147,6 @@ impl VectorCache {
         scored
     }
 
-    /// Finds the highest-similarity active memory inside `bank` meeting `threshold` for write-time
-    /// near-duplicate reinforcement.
-    #[must_use]
-    pub fn find_near_duplicate(
-        &self,
-        bank: &str,
-        vec: &[f32],
-        threshold: f32,
-    ) -> Option<(String, f32)> {
-        self.search(vec, |b| b == bank, threshold, 1)
-            .into_iter()
-            .next()
-    }
-
     /// Finds up to `top_k` same-bank semantic neighbors (excluding `exclude_id`) whose cosine
     /// similarity meets `threshold` for automatic `EdgeKind::Semantic` edge weaving.
     #[must_use]

@@ -3,18 +3,15 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Permanent async [`Embedder`] and [`Reranker`] trait boundaries, model-calibrated cosine
-//! thresholds, pure safe-Rust vector math & serialization, and lightweight disabled/unattached
-//! fallback providers.
+//! thresholds, and pure safe-Rust vector math & serialization.
 //!
 //! Production local CPU ONNX implementations (`LocalOnnxEmbedder` and `LocalOnnxReranker`) live in
 //! [`crate::model`] behind these exact traits without coupling retrieval, storage, or handlers.
 
-use std::sync::RwLock;
-
 use async_trait::async_trait;
 
 use crate::config::MemoryRuntimeConfig;
-use crate::contract::{EmbedderMode, ProviderStatus, RerankerMode, Result};
+use crate::contract::{ProviderStatus, Result};
 
 /// E5-calibrated minimum cosine similarity required for vector-arm candidate admission.
 ///
@@ -110,122 +107,6 @@ pub trait Reranker: Send + Sync {
 
     /// Scores `(query, passage)` pairs, returning one `[0.0, 1.0]` probability per passage.
     async fn score_pairs(&self, query: &str, passages: &[&str]) -> Result<Option<Vec<f32>>>;
-}
-
-/// Lightweight graceful-degradation [`Embedder`] used when no ONNX provider is attached or when
-/// `embedder = "disabled"`.
-#[derive(Debug)]
-pub struct FallbackEmbedder {
-    mode: RwLock<EmbedderMode>,
-}
-
-impl FallbackEmbedder {
-    /// Constructs a [`FallbackEmbedder`] initialized to `mode`.
-    #[must_use]
-    pub const fn new(mode: EmbedderMode) -> Self {
-        Self {
-            mode: RwLock::new(mode),
-        }
-    }
-
-    fn current_mode(&self) -> EmbedderMode {
-        *self
-            .mode
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-}
-
-#[async_trait]
-impl Embedder for FallbackEmbedder {
-    fn model_id(&self) -> &'static str {
-        "none"
-    }
-
-    fn dim(&self) -> usize {
-        0
-    }
-
-    fn status(&self) -> ProviderStatus {
-        match self.current_mode() {
-            EmbedderMode::Disabled => ProviderStatus::Disabled,
-            EmbedderMode::LocalOnnx => ProviderStatus::Unavailable {
-                reason:
-                    "local_onnx embedder not attached; serving lexical + graph + temporal recall"
-                        .to_owned(),
-            },
-        }
-    }
-
-    fn apply_config(&self, config: &MemoryRuntimeConfig) {
-        let mut guard = self
-            .mode
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = config.embedder;
-    }
-
-    async fn embed_query(&self, _text: &str) -> Result<Option<Vec<f32>>> {
-        Ok(None)
-    }
-
-    async fn embed_passages(&self, texts: &[String]) -> Result<Vec<Option<Vec<f32>>>> {
-        Ok(vec![None; texts.len()])
-    }
-}
-
-/// Lightweight graceful-degradation [`Reranker`] used when no ONNX provider is attached or when
-/// `reranker = "disabled"`.
-#[derive(Debug)]
-pub struct FallbackReranker {
-    mode: RwLock<RerankerMode>,
-}
-
-impl FallbackReranker {
-    /// Constructs a [`FallbackReranker`] initialized to `mode`.
-    #[must_use]
-    pub const fn new(mode: RerankerMode) -> Self {
-        Self {
-            mode: RwLock::new(mode),
-        }
-    }
-
-    fn current_mode(&self) -> RerankerMode {
-        *self
-            .mode
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-}
-
-#[async_trait]
-impl Reranker for FallbackReranker {
-    fn model_id(&self) -> &'static str {
-        "none"
-    }
-
-    fn status(&self) -> ProviderStatus {
-        match self.current_mode() {
-            RerankerMode::Disabled => ProviderStatus::Disabled,
-            RerankerMode::LocalOnnx => ProviderStatus::Unavailable {
-                reason:
-                    "local_onnx reranker not attached; using calibrated multi-signal abstention"
-                        .to_owned(),
-            },
-        }
-    }
-
-    fn apply_config(&self, config: &MemoryRuntimeConfig) {
-        let mut guard = self
-            .mode
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = config.reranker;
-    }
-
-    async fn score_pairs(&self, _query: &str, _passages: &[&str]) -> Result<Option<Vec<f32>>> {
-        Ok(None)
-    }
 }
 
 /// Normalizes `vec` in-place to unit L2 length. Returns `false` if empty or near-zero/non-finite.

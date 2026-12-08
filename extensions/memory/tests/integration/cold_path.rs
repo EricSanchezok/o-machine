@@ -58,9 +58,7 @@ async fn next_dream_signal(sub: &mut SignalSubscription) -> Result<CustomSignal,
 fn cold_router() -> ColdPromptRouter {
     Arc::new(|system: &str, user: &str| {
         if system.contains("evaluating bi-temporal memory conflicts") {
-            if user.contains("Joked:") {
-                Ok(r#"{"reasoning":"Joke statement","is_hypothetical_or_question":true,"relation":"supersede"}"#.to_owned())
-            } else if user.contains("espresso every morning") && user.contains("pour-over") {
+            if user.contains("espresso every morning") && user.contains("pour-over") {
                 Ok(r#"{"reasoning":"Switched beverage preference","is_hypothetical_or_question":false,"relation":"supersede"}"#.to_owned())
             } else {
                 Ok(r#"{"reasoning":"Compatible facts","is_hypothetical_or_question":false,"relation":"unrelated"}"#.to_owned())
@@ -125,40 +123,10 @@ async fn seed_cold_path_memories(h: &MemoryE2eHarness, t0: i64) -> TestResult {
         .await?;
     h.backend
         .remember(seed_write(
-            "self/private",
-            "Emergency contact is Mom.",
-            MemoryOrigin::Explicit,
-            t0 + 1_000,
-            &["Emergency Contact"],
-            &["family"],
-        ))
-        .await?;
-    h.backend
-        .remember(seed_write(
-            "self/private",
-            "Casual rumor about listing a coworker as emergency contact.",
-            MemoryOrigin::Extracted,
-            t0 + 2_000,
-            &["Emergency Contact"],
-            &["family"],
-        ))
-        .await?;
-    h.backend
-        .remember(seed_write(
             "self/prefs",
             "User drinks espresso every morning.",
             MemoryOrigin::Extracted,
             t0 + 3_000,
-            &["Coffee"],
-            &["preference"],
-        ))
-        .await?;
-    h.backend
-        .remember(seed_write(
-            "self/prefs",
-            "Joked: what if I only drank iced coffee in Antarctica?",
-            MemoryOrigin::Extracted,
-            t0 + 4_000,
             &["Coffee"],
             &["preference"],
         ))
