@@ -83,8 +83,7 @@ impl Capability for ReadBlobCapability {
                 .as_deref()
                 .map(str::trim)
                 .filter(|n| !n.is_empty())
-                .map(|n| format!(" name={n}"))
-                .unwrap_or_default();
+                .map_or_default(|n| format!(" name={n}"));
             return Ok(vec![
                 Part::text(format!(
                     "[loaded media blob id={id}{name_suffix} mime={} total_bytes={}]",
