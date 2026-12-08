@@ -13,6 +13,7 @@ members = [
     "extensions/scheduler",
     "extensions/workspace",
     "extensions/browser",
+    "extensions/embodied",
     "apps/server",
     "apps/cli",
 ]
