@@ -35,7 +35,7 @@ impl ReadBlobCapability {
         Self {
             spec: CapabilitySpec {
                 name: Self::NAME.to_owned(),
-                description: "Read a byte-bounded UTF-8 slice or metadata summary from BlobStore"
+                description: "Read a byte-bounded UTF-8 slice or reload a multimodal media asset (image/PDF/audio/video) from BlobStore"
                     .to_owned(),
                 params_schema: json!({
                     "type": "object",
@@ -77,7 +77,23 @@ impl Capability for ReadBlobCapability {
         let limit = requested_limit.clamp(1, max_slice);
 
         let meta = ctx.blobs.head(&id).await?;
-        if is_known_binary_mime(&meta.mime) {
+        if is_inline_multimodal_mime(&meta.mime) {
+            let name_suffix = meta
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .map(|n| format!(" name={n}"))
+                .unwrap_or_default();
+            return Ok(vec![
+                Part::text(format!(
+                    "[loaded media blob id={id}{name_suffix} mime={} total_bytes={}]",
+                    meta.mime, meta.size_bytes
+                )),
+                Part::blob(id, meta.mime, meta.name),
+            ]);
+        }
+        if is_opaque_binary_mime(&meta.mime) {
             return Ok(vec![Part::text(format!(
                 "[binary blob id={id} mime={} total_bytes={}]",
                 meta.mime, meta.size_bytes
@@ -96,20 +112,35 @@ impl Capability for ReadBlobCapability {
     }
 }
 
-fn is_known_binary_mime(mime: &str) -> bool {
-    let essence = mime.split(';').next().unwrap_or("").trim();
-    let lower = essence.to_ascii_lowercase();
+fn is_inline_multimodal_mime(mime: &str) -> bool {
+    let lower = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
     lower.starts_with("image/")
         || lower.starts_with("audio/")
         || lower.starts_with("video/")
-        || matches!(
-            lower.as_str(),
-            "application/pdf"
-                | "application/octet-stream"
-                | "application/zip"
-                | "application/gzip"
-                | "application/wasm"
-        )
+        || lower == "application/pdf"
+}
+
+fn is_opaque_binary_mime(mime: &str) -> bool {
+    let lower = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "application/octet-stream"
+            | "application/zip"
+            | "application/gzip"
+            | "application/wasm"
+            | "application/x-tar"
+            | "application/zstd"
+    )
 }
 
 async fn read_utf8_blob_slice(

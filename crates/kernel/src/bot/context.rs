@@ -14,7 +14,8 @@ use crate::error::Result;
 use crate::hook::{Actor, BeforeInferParams, HookRegistry, run_before_infer};
 use crate::oracle::{Context, ModelSpec};
 use crate::runtime::{
-    StaticSlot, align_context_items, append_static_slots, archived_summary_event,
+    StaticSlot, advance_cold_media_watermark, align_context_items, append_static_slots,
+    archived_summary_event, prune_event_media,
 };
 use crate::store::{BlobStore, BotRecord, EventStore, Timeline, load_uncompacted_events};
 use crate::telemetry::Telemetry;
@@ -33,6 +34,9 @@ pub(crate) struct BotContextBuild<'a> {
     pub(crate) max_static_bytes: usize,
     pub(crate) hooks: &'a HookRegistry,
     pub(crate) max_dynamic_bytes: usize,
+    pub(crate) media_pruned_through_id: u64,
+    pub(crate) media_cache_ttl_ms: i64,
+    pub(crate) media_keep_recent_turns: usize,
     pub(crate) turn_start_id: u64,
     pub(crate) initial_events: &'a [Event],
     pub(crate) now_ms: i64,
@@ -43,8 +47,9 @@ pub(crate) struct BotContextBuild<'a> {
     pub(crate) clock: &'a dyn Clock,
 }
 
-/// Assembles a `Bot`'s 4-zone [`Context`] (`Zone B0` in `ctx.system`, `Zone B1..B3` in `ctx.items`).
-pub(crate) async fn build_bot_context(params: BotContextBuild<'_>) -> Result<Context> {
+/// Assembles a `Bot`'s 4-zone [`Context`] (`Zone B0` in `ctx.system`, `Zone B1..B3` in `ctx.items`)
+/// and returns the updated monotonic `media_pruned_through_id` watermark.
+pub(crate) async fn build_bot_context(params: BotContextBuild<'_>) -> Result<(Context, u64)> {
     let unrestricted = params.record.policy.is_unrestricted_static_slots();
     let filtered_slots: Vec<StaticSlot> = params
         .static_slots
@@ -66,18 +71,30 @@ pub(crate) async fn build_bot_context(params: BotContextBuild<'_>) -> Result<Con
     let mut items = Vec::new();
     push_bot_zone_b1(&mut items, params.record);
 
-    let raw_history = load_uncompacted_events(
+    let raw_history: Vec<Event> = load_uncompacted_events(
         params.events,
         Timeline::Bot(params.record.id.as_str()),
         params.record.compacted_through_id,
     )
-    .await?;
+    .await?
+    .into_iter()
+    .take_while(|ev| ev.id < params.turn_start_id)
+    .collect();
+
+    let next_watermark = advance_cold_media_watermark(
+        &raw_history,
+        params.media_pruned_through_id,
+        params.now_ms,
+        params.media_cache_ttl_ms,
+        params.media_keep_recent_turns,
+        true,
+    );
+    let protected_anchor_id = params.record.anchor.as_ref().map(|a| a.event_id);
 
     for ev in raw_history {
-        if ev.id >= params.turn_start_id {
-            break;
-        }
-        items.push(project_bot_event(ev, params.blobs).await);
+        let prune =
+            next_watermark > 0 && ev.id <= next_watermark && protected_anchor_id != Some(ev.id);
+        items.push(project_bot_event(ev, prune, params.blobs).await);
     }
 
     let dynamic_parts = run_before_infer(
@@ -107,11 +124,11 @@ pub(crate) async fn build_bot_context(params: BotContextBuild<'_>) -> Result<Con
     }
 
     for ev in params.initial_events {
-        items.push(project_bot_event(ev.clone(), params.blobs).await);
+        items.push(project_bot_event(ev.clone(), false, params.blobs).await);
     }
 
     align_context_items(&mut items);
-    Ok(Context { system, items })
+    Ok((Context { system, items }, next_watermark))
 }
 
 /// Rebuilds `ctx.items` in-place after step-synchronous compaction updates `record`.
@@ -119,12 +136,17 @@ pub(crate) async fn rebuild_bot_items_after_compaction(
     items: &mut Vec<EventKind>,
     record: &BotRecord,
     remaining_events: &[Event],
+    media_pruned_through_id: u64,
     blobs: &dyn BlobStore,
 ) {
     items.clear();
     push_bot_zone_b1(items, record);
+    let protected_anchor_id = record.anchor.as_ref().map(|a| a.event_id);
     for ev in remaining_events {
-        items.push(project_bot_event(ev.clone(), blobs).await);
+        let prune = media_pruned_through_id > 0
+            && ev.id <= media_pruned_through_id
+            && protected_anchor_id != Some(ev.id);
+        items.push(project_bot_event(ev.clone(), prune, blobs).await);
     }
     align_context_items(items);
 }
@@ -200,8 +222,13 @@ fn build_bot_system_zone(
     system
 }
 
-async fn project_bot_event(ev: Event, blobs: &dyn BlobStore) -> EventKind {
-    match ev.kind {
+async fn project_bot_event(ev: Event, prune_media: bool, blobs: &dyn BlobStore) -> EventKind {
+    let kind = if prune_media {
+        prune_event_media(ev.kind)
+    } else {
+        ev.kind
+    };
+    match kind {
         EventKind::User { parts } => EventKind::User {
             parts: sanitize_ephemeral_blobs(parts, blobs).await,
         },

@@ -334,6 +334,190 @@ const fn default_oracle_max_retry_after_ms() -> u64 {
     DEFAULT_ORACLE_MAX_RETRY_AFTER_MS
 }
 
+/// Default target raw byte size when compressing/normalizing images (`1 MiB`).
+pub const DEFAULT_ORACLE_TARGET_IMAGE_BYTES: usize = 1024 * 1024;
+
+/// Default hard raw byte ceiling for a single inlined image (`3 MiB`, <= `4 MiB` Base64).
+///
+/// Matches the weakest-link cross-provider inline image ceiling (Groq `4 MiB` Base64 / AWS Bedrock
+/// `5 MiB` Base64) so compiled images succeed uniformly across every upstream vendor.
+pub const DEFAULT_ORACLE_MAX_IMAGE_BYTES: usize = 3 * 1024 * 1024;
+
+/// Default hard raw byte ceiling for a single inlined PDF (`10 MiB`).
+pub const DEFAULT_ORACLE_MAX_PDF_BYTES: usize = 10 * 1024 * 1024;
+
+/// Default maximum page count for an inlined PDF (`100` pages — matches Anthropic & `OpenAI` ceilings).
+pub const DEFAULT_ORACLE_MAX_PDF_PAGES: usize = 100;
+
+/// Default hard raw byte ceiling for other inlined media such as audio/video (`10 MiB`).
+pub const DEFAULT_ORACLE_MAX_OTHER_MEDIA_BYTES: usize = 10 * 1024 * 1024;
+
+/// Default maximum number of inline binary attachments per single inference request (`10`).
+pub const DEFAULT_ORACLE_MAX_INLINE_BLOBS_PER_REQUEST: usize = 10;
+
+/// Default aggregate raw binary byte budget across all inline attachments in one request (`12 MiB`).
+pub const DEFAULT_ORACLE_MAX_INLINE_TOTAL_BYTES: usize = 12 * 1024 * 1024;
+
+/// Minimum allowed explicit override for [`MediaPolicy::max_image_edge_px`] (`64` px).
+pub const MIN_ORACLE_IMAGE_EDGE_PX: u32 = 64;
+
+/// Maximum allowed explicit override for [`MediaPolicy::max_image_edge_px`] (`8_192` px).
+pub const MAX_ORACLE_IMAGE_EDGE_PX: u32 = 8_192;
+
+/// Hard upper bound for [`MediaPolicy::max_image_bytes`] (`20 MiB`).
+pub const MAX_ORACLE_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+
+/// Hard upper bound for [`MediaPolicy::max_pdf_bytes`] (`50 MiB`).
+pub const MAX_ORACLE_PDF_BYTES: usize = 50 * 1024 * 1024;
+
+/// Hard upper bound for [`MediaPolicy::max_pdf_pages`] (`1_000` pages).
+pub const MAX_ORACLE_PDF_PAGES: usize = 1_000;
+
+/// Hard upper bound for [`MediaPolicy::max_other_media_bytes`] (`50 MiB`).
+pub const MAX_ORACLE_OTHER_MEDIA_BYTES: usize = 50 * 1024 * 1024;
+
+/// Hard upper bound for [`MediaPolicy::max_inline_blobs_per_request`] (`100`).
+pub const MAX_ORACLE_INLINE_BLOBS_PER_REQUEST: usize = 100;
+
+/// Hard upper bound for [`MediaPolicy::max_inline_total_bytes`] (`64 MiB`).
+pub const MAX_ORACLE_INLINE_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+
+/// Cross-provider multimodal compilation, compression, and request-budget policy shared by
+/// `OracleRouter` and `[oracle.media]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaPolicy {
+    /// Target raw byte size when compressing/normalizing images (`1 MiB` default).
+    #[serde(default = "default_oracle_target_image_bytes")]
+    pub target_image_bytes: usize,
+    /// Hard raw byte ceiling for any single inlined image (`3 MiB` default).
+    #[serde(default = "default_oracle_max_image_bytes")]
+    pub max_image_bytes: usize,
+    /// Optional explicit long-edge pixel cap overriding per-protocol sweet spots
+    /// (`None` default: Anthropic `1568px`, `OpenAI` / Gemini `2048px`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_image_edge_px: Option<u32>,
+    /// Hard raw byte ceiling for any single inlined PDF (`10 MiB` default).
+    #[serde(default = "default_oracle_max_pdf_bytes")]
+    pub max_pdf_bytes: usize,
+    /// Maximum page count for an inlined PDF (`100` default).
+    #[serde(default = "default_oracle_max_pdf_pages")]
+    pub max_pdf_pages: usize,
+    /// Hard raw byte ceiling for non-image, non-PDF inline media such as audio/video (`10 MiB` default).
+    #[serde(default = "default_oracle_max_other_media_bytes")]
+    pub max_other_media_bytes: usize,
+    /// Maximum inline binary attachments per single inference request (`10` default; `0` disables inline media).
+    #[serde(default = "default_oracle_max_inline_blobs_per_request")]
+    pub max_inline_blobs_per_request: usize,
+    /// Aggregate raw binary byte budget across all inline attachments in one request (`12 MiB` default).
+    #[serde(default = "default_oracle_max_inline_total_bytes")]
+    pub max_inline_total_bytes: usize,
+}
+
+impl Default for MediaPolicy {
+    fn default() -> Self {
+        Self {
+            target_image_bytes: DEFAULT_ORACLE_TARGET_IMAGE_BYTES,
+            max_image_bytes: DEFAULT_ORACLE_MAX_IMAGE_BYTES,
+            max_image_edge_px: None,
+            max_pdf_bytes: DEFAULT_ORACLE_MAX_PDF_BYTES,
+            max_pdf_pages: DEFAULT_ORACLE_MAX_PDF_PAGES,
+            max_other_media_bytes: DEFAULT_ORACLE_MAX_OTHER_MEDIA_BYTES,
+            max_inline_blobs_per_request: DEFAULT_ORACLE_MAX_INLINE_BLOBS_PER_REQUEST,
+            max_inline_total_bytes: DEFAULT_ORACLE_MAX_INLINE_TOTAL_BYTES,
+        }
+    }
+}
+
+impl MediaPolicy {
+    /// Validates all configured media compression and request-budget bounds.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.target_image_bytes == 0 {
+            return Err("target_image_bytes must be >= 1".to_owned());
+        }
+        if self.max_image_bytes == 0 || self.max_image_bytes > MAX_ORACLE_IMAGE_BYTES {
+            return Err(format!(
+                "max_image_bytes ({}) must be within 1..={MAX_ORACLE_IMAGE_BYTES}",
+                self.max_image_bytes
+            ));
+        }
+        if self.target_image_bytes > self.max_image_bytes {
+            return Err(format!(
+                "target_image_bytes ({}) must be <= max_image_bytes ({})",
+                self.target_image_bytes, self.max_image_bytes
+            ));
+        }
+        if let Some(edge) = self.max_image_edge_px
+            && !(MIN_ORACLE_IMAGE_EDGE_PX..=MAX_ORACLE_IMAGE_EDGE_PX).contains(&edge)
+        {
+            return Err(format!(
+                "max_image_edge_px ({edge}) must be within {MIN_ORACLE_IMAGE_EDGE_PX}..={MAX_ORACLE_IMAGE_EDGE_PX}"
+            ));
+        }
+        if self.max_pdf_bytes == 0 || self.max_pdf_bytes > MAX_ORACLE_PDF_BYTES {
+            return Err(format!(
+                "max_pdf_bytes ({}) must be within 1..={MAX_ORACLE_PDF_BYTES}",
+                self.max_pdf_bytes
+            ));
+        }
+        if self.max_pdf_pages == 0 || self.max_pdf_pages > MAX_ORACLE_PDF_PAGES {
+            return Err(format!(
+                "max_pdf_pages ({}) must be within 1..={MAX_ORACLE_PDF_PAGES}",
+                self.max_pdf_pages
+            ));
+        }
+        if self.max_other_media_bytes == 0
+            || self.max_other_media_bytes > MAX_ORACLE_OTHER_MEDIA_BYTES
+        {
+            return Err(format!(
+                "max_other_media_bytes ({}) must be within 1..={MAX_ORACLE_OTHER_MEDIA_BYTES}",
+                self.max_other_media_bytes
+            ));
+        }
+        if self.max_inline_blobs_per_request > MAX_ORACLE_INLINE_BLOBS_PER_REQUEST {
+            return Err(format!(
+                "max_inline_blobs_per_request ({}) exceeds maximum ({MAX_ORACLE_INLINE_BLOBS_PER_REQUEST})",
+                self.max_inline_blobs_per_request
+            ));
+        }
+        if self.max_inline_total_bytes > MAX_ORACLE_INLINE_TOTAL_BYTES {
+            return Err(format!(
+                "max_inline_total_bytes ({}) exceeds maximum ({MAX_ORACLE_INLINE_TOTAL_BYTES})",
+                self.max_inline_total_bytes
+            ));
+        }
+        Ok(())
+    }
+}
+
+const fn default_oracle_target_image_bytes() -> usize {
+    DEFAULT_ORACLE_TARGET_IMAGE_BYTES
+}
+
+const fn default_oracle_max_image_bytes() -> usize {
+    DEFAULT_ORACLE_MAX_IMAGE_BYTES
+}
+
+const fn default_oracle_max_pdf_bytes() -> usize {
+    DEFAULT_ORACLE_MAX_PDF_BYTES
+}
+
+const fn default_oracle_max_pdf_pages() -> usize {
+    DEFAULT_ORACLE_MAX_PDF_PAGES
+}
+
+const fn default_oracle_max_other_media_bytes() -> usize {
+    DEFAULT_ORACLE_MAX_OTHER_MEDIA_BYTES
+}
+
+const fn default_oracle_max_inline_blobs_per_request() -> usize {
+    DEFAULT_ORACLE_MAX_INLINE_BLOBS_PER_REQUEST
+}
+
+const fn default_oracle_max_inline_total_bytes() -> usize {
+    DEFAULT_ORACLE_MAX_INLINE_TOTAL_BYTES
+}
+
 fn quantize_unit_ten_thousandths(unit: f64) -> u16 {
     if !unit.is_finite() || unit <= 0.0 {
         return 0;

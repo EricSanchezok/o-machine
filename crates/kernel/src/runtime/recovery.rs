@@ -18,6 +18,7 @@ use crate::capability::BudgetTracker;
 use crate::error::{KernelError, RecoveryClass, Result};
 use crate::oracle::{Context, InferDelta, InferOutcome, InferRequest};
 use crate::runtime::align::trim_context_for_overflow;
+use crate::runtime::media_prune::prune_historical_media_for_overflow;
 use crate::runtime::turn::{TurnDeps, TurnHost};
 use crate::telemetry::TelemetryEntry;
 
@@ -27,6 +28,8 @@ const MAX_CONTEXT_TRIM_ATTEMPTS: usize = 2;
 /// [`RecoveryClass::ContextHealing`] before any output delta was emitted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ContextHealingStage {
+    /// Stage 0: Zero-LLM-cost pruning of older `Part::Blob` references (`prune_historical_media_for_overflow`).
+    PruneHistoricalMedia,
     /// Stage 1: Same-model emergency compaction (`TurnHost::emergency_compact`).
     EmergencyCompact,
     /// Stage 2: Deterministic atomic step/group trimming (`trim_context_for_overflow`).
@@ -37,6 +40,7 @@ impl ContextHealingStage {
     #[inline]
     const fn as_str(self) -> &'static str {
         match self {
+            Self::PruneHistoricalMedia => "prune_historical_media",
             Self::EmergencyCompact => "emergency_compact",
             Self::DeterministicTrim => "deterministic_trim",
         }
@@ -45,6 +49,7 @@ impl ContextHealingStage {
 
 #[derive(Default)]
 struct ContextHealingState {
+    pruned_media: bool,
     compacted: bool,
     trim_attempts: usize,
 }
@@ -56,6 +61,13 @@ impl ContextHealingState {
         ctx: &mut Context,
         step_cancel: &CancelToken,
     ) -> Result<Option<(ContextHealingStage, usize)>> {
+        if !self.pruned_media {
+            self.pruned_media = true;
+            if prune_historical_media_for_overflow(ctx) {
+                return Ok(Some((ContextHealingStage::PruneHistoricalMedia, 1)));
+            }
+        }
+
         if !self.compacted {
             self.compacted = true;
             match host.emergency_compact(ctx, step_cancel).await {

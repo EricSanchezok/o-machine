@@ -17,7 +17,8 @@ use crate::foreground::compactor::ForegroundCompaction;
 use crate::hook::{Actor, BeforeInferParams, HookRegistry, run_before_infer};
 use crate::oracle::{Context, ModelSpec};
 use crate::runtime::{
-    StaticSlot, align_context_items, append_static_slots, archived_summary_event,
+    StaticSlot, advance_cold_media_watermark, align_context_items, append_static_slots,
+    archived_summary_event, prune_event_media,
 };
 use crate::store::{BotSummary, EventStore, Timeline, load_uncompacted_events};
 use crate::telemetry::Telemetry;
@@ -34,6 +35,9 @@ pub(crate) struct ForegroundContextBuild<'a> {
     pub(crate) static_slots: &'a [StaticSlot],
     pub(crate) max_static_bytes: usize,
     pub(crate) compaction: Option<&'a ForegroundCompaction>,
+    pub(crate) media_pruned_through_id: u64,
+    pub(crate) media_cache_ttl_ms: i64,
+    pub(crate) media_keep_recent_turns: usize,
     pub(crate) turn_start_id: u64,
     pub(crate) initial_events: &'a [Event],
     pub(crate) hooks: &'a HookRegistry,
@@ -47,10 +51,11 @@ pub(crate) struct ForegroundContextBuild<'a> {
     pub(crate) clock: &'a dyn Clock,
 }
 
-/// Projects Foreground's 4-zone, 7-slot [`Context`].
+/// Projects Foreground's 4-zone, 7-slot [`Context`] and returns the updated monotonic
+/// `media_pruned_through_id` watermark.
 pub(crate) async fn build_foreground_context(
     params: ForegroundContextBuild<'_>,
-) -> Result<Context> {
+) -> Result<(Context, u64)> {
     let fg_slots: Vec<StaticSlot> = params
         .static_slots
         .iter()
@@ -74,13 +79,24 @@ pub(crate) async fn build_foreground_context(
     }
 
     let since_id = params.compaction.map_or(0, |c| c.compacted_through_id);
-    let history = load_uncompacted_events(params.events, Timeline::Foreground, since_id).await?;
+    let history: Vec<Event> =
+        load_uncompacted_events(params.events, Timeline::Foreground, since_id)
+            .await?
+            .into_iter()
+            .take_while(|ev| ev.id < params.turn_start_id)
+            .collect();
+
+    let next_watermark = advance_cold_media_watermark(
+        &history,
+        params.media_pruned_through_id,
+        params.now_ms,
+        params.media_cache_ttl_ms,
+        params.media_keep_recent_turns,
+        false,
+    );
 
     for ev in history {
-        if ev.id >= params.turn_start_id {
-            break;
-        }
-        items.push(project_foreground_event(ev));
+        items.push(project_foreground_event(ev, next_watermark));
     }
 
     let dynamic_parts = run_before_infer(
@@ -116,17 +132,18 @@ pub(crate) async fn build_foreground_context(
     });
 
     for ev in params.initial_events {
-        items.push(project_foreground_event(ev.clone()));
+        items.push(project_foreground_event(ev.clone(), 0));
     }
 
     align_context_items(&mut items);
-    Ok(Context { system, items })
+    Ok((Context { system, items }, next_watermark))
 }
 
 /// Rebuilds Foreground `ctx.items` in-place after synchronous emergency compaction updates `compaction`.
 pub(crate) async fn rebuild_foreground_items_after_compaction(
     items: &mut Vec<EventKind>,
     compaction: &ForegroundCompaction,
+    media_pruned_through_id: u64,
     events: &dyn EventStore,
 ) -> Result<()> {
     let remaining = load_uncompacted_events(
@@ -142,7 +159,7 @@ pub(crate) async fn rebuild_foreground_items_after_compaction(
         items.push(summary_item);
     }
     for ev in remaining {
-        items.push(project_foreground_event(ev));
+        items.push(project_foreground_event(ev, media_pruned_through_id));
     }
     align_context_items(items);
     Ok(())
@@ -183,12 +200,18 @@ fn build_foreground_system_zone(
     system
 }
 
-fn project_foreground_event(ev: Event) -> EventKind {
-    match ev.kind {
+fn project_foreground_event(ev: Event, media_pruned_through_id: u64) -> EventKind {
+    let id = ev.id;
+    let kind = match ev.kind {
         EventKind::Assistant(mut turn) if ev.interrupted => {
             turn.parts.push(Part::text("[interrupted]"));
             EventKind::Assistant(turn)
         }
         other => other,
+    };
+    if media_pruned_through_id > 0 && id <= media_pruned_through_id {
+        prune_event_media(kind)
+    } else {
+        kind
     }
 }
