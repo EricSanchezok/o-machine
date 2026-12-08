@@ -1,0 +1,884 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use om_ext_browser::backend::{
+    BackendActionResult, BackendDownload, BackendHealth, BackendInstance, BackendProfile,
+    BackendSnapshot, BackendTab, BackendUploadSource, BrowserBackend, LiveTabOrigin,
+};
+use om_ext_browser::blob_bridge::{BlobBridge, FetchedBlob, UploadedBlob};
+use om_ext_browser::contract::{
+    ActRequest, ActStep, BrowserConfig, BrowserError, BrowserLimits, BrowserStateSummary,
+    BrowserTabInputRequest, CredentialSetRequest, DownloadRequest, HandoffAction, HandoffRequest,
+    IdpiNotice, InspectKind, InspectRequest, OpenRequest, Result, SecretField, SnapAfter,
+    SnapshotMode, SnapshotRequest, TabStatus,
+};
+use om_ext_browser::layout::BrowserLayout;
+use om_ext_browser::session::SessionManager;
+use om_ext_browser::vault::{BrowserCredentialVault, BrowserMasterKey};
+use proto::event::Part;
+use proto::{Actor, BlobId, BotId, Value};
+use sdk::CancelToken;
+use serde_json::json;
+use tempfile::tempdir;
+
+type TestResult = std::result::Result<(), Box<dyn Error>>;
+type BlobEntry = (Bytes, String, Option<String>);
+
+#[derive(Default)]
+struct MockState {
+    next_id: usize,
+    profiles: BTreeMap<String, BackendProfile>,
+    instances: BTreeMap<String, BackendInstance>,
+    tabs: BTreeMap<String, (String, BackendTab)>,
+    paused_tabs: BTreeMap<String, String>,
+    frame_override: BTreeMap<String, String>,
+    recorded_actions: Vec<(String, Value)>,
+    recorded_macros: Vec<(String, Vec<Value>)>,
+    recorded_uploads: Vec<(String, String, String)>,
+    cleared_cookies_count: usize,
+    spawn_popup_on_click: bool,
+    redirect_to_phishing_on_click: bool,
+}
+
+struct MockBackend {
+    state: Mutex<MockState>,
+}
+
+impl MockBackend {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(MockState::default()),
+        })
+    }
+
+    fn lock_state(&self) -> MutexGuard<'_, MockState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[async_trait]
+impl BrowserBackend for MockBackend {
+    fn kind(&self) -> &'static str {
+        "mock"
+    }
+
+    async fn health(&self, _cancel: &CancelToken) -> Result<BackendHealth> {
+        Ok(BackendHealth {
+            backend: "mock".to_owned(),
+            healthy: true,
+            version: Some("0.15.2-mock".to_owned()),
+        })
+    }
+
+    async fn list_profiles(&self, _cancel: &CancelToken) -> Result<Vec<BackendProfile>> {
+        Ok(self.lock_state().profiles.values().cloned().collect())
+    }
+
+    async fn create_profile(&self, name: &str, _cancel: &CancelToken) -> Result<BackendProfile> {
+        let mut st = self.lock_state();
+        st.next_id += 1;
+        let prof = BackendProfile {
+            id: format!("prof_{}", st.next_id),
+            name: name.to_owned(),
+        };
+        st.profiles.insert(name.to_owned(), prof.clone());
+        Ok(prof)
+    }
+
+    async fn delete_profile(&self, name: &str, _cancel: &CancelToken) -> Result<()> {
+        self.lock_state().profiles.remove(name);
+        Ok(())
+    }
+
+    async fn start_instance(
+        &self,
+        profile: Option<&str>,
+        _cancel: &CancelToken,
+    ) -> Result<BackendInstance> {
+        let mut st = self.lock_state();
+        st.next_id += 1;
+        let inst = BackendInstance {
+            id: format!("inst_{}", st.next_id),
+            profile: profile.map(str::to_owned),
+            status: "running".to_owned(),
+        };
+        st.instances.insert(inst.id.clone(), inst.clone());
+        Ok(inst)
+    }
+
+    async fn attach_cdp(&self, _cdp_url: &str, cancel: &CancelToken) -> Result<BackendInstance> {
+        self.start_instance(None, cancel).await
+    }
+
+    async fn stop_instance(&self, instance_id: &str, _cancel: &CancelToken) -> Result<()> {
+        let mut st = self.lock_state();
+        st.instances.remove(instance_id);
+        st.tabs.retain(|_, (inst, _)| inst != instance_id);
+        Ok(())
+    }
+
+    async fn list_instances(&self, _cancel: &CancelToken) -> Result<Vec<BackendInstance>> {
+        Ok(self.lock_state().instances.values().cloned().collect())
+    }
+
+    async fn open_tab(
+        &self,
+        instance_id: &str,
+        url: Option<&str>,
+        _cancel: &CancelToken,
+    ) -> Result<BackendTab> {
+        let mut st = self.lock_state();
+        st.next_id += 1;
+        let tab = BackendTab {
+            tab_id: format!("tab_{}", st.next_id),
+            url: url.unwrap_or("about:blank").to_owned(),
+            title: format!("Title {}", st.next_id),
+        };
+        st.tabs
+            .insert(tab.tab_id.clone(), (instance_id.to_owned(), tab.clone()));
+        Ok(tab)
+    }
+
+    async fn close_tab(&self, tab_id: &str, _cancel: &CancelToken) -> Result<()> {
+        let mut st = self.lock_state();
+        st.tabs.remove(tab_id);
+        st.paused_tabs.remove(tab_id);
+        Ok(())
+    }
+
+    async fn list_tabs(&self, instance_id: &str, _cancel: &CancelToken) -> Result<Vec<BackendTab>> {
+        let st = self.lock_state();
+        Ok(st
+            .tabs
+            .values()
+            .filter(|(inst, _)| inst == instance_id)
+            .map(|(_, t)| t.clone())
+            .collect())
+    }
+
+    async fn navigate(&self, tab_id: &str, url: &str, _cancel: &CancelToken) -> Result<BackendTab> {
+        let mut st = self.lock_state();
+        let (_, tab) = st
+            .tabs
+            .get_mut(tab_id)
+            .ok_or_else(|| BrowserError::NotFound(tab_id.to_owned()))?;
+        url.clone_into(&mut tab.url);
+        tab.title = format!("Loaded {url}");
+        Ok(tab.clone())
+    }
+
+    async fn live_origin(&self, tab_id: &str, _cancel: &CancelToken) -> Result<LiveTabOrigin> {
+        let st = self.lock_state();
+        let (_, tab) = st
+            .tabs
+            .get(tab_id)
+            .ok_or_else(|| BrowserError::NotFound(tab_id.to_owned()))?;
+        Ok(LiveTabOrigin {
+            tab_url: tab.url.clone(),
+            frame_url: st.frame_override.get(tab_id).cloned(),
+        })
+    }
+
+    async fn snapshot(
+        &self,
+        tab_id: &str,
+        mode: SnapshotMode,
+        _diff: bool,
+        _selector: Option<&str>,
+        _full_page: bool,
+        _quality: Option<u8>,
+        _cancel: &CancelToken,
+    ) -> Result<BackendSnapshot> {
+        let st = self.lock_state();
+        let (_, tab) = st
+            .tabs
+            .get(tab_id)
+            .ok_or_else(|| BrowserError::NotFound(tab_id.to_owned()))?;
+        match mode {
+            SnapshotMode::Screenshot => Ok(BackendSnapshot {
+                url: tab.url.clone(),
+                title: tab.title.clone(),
+                content: None,
+                binary: Some((
+                    Bytes::from_static(b"\xff\xd8\xff\xe0MOCKJPEG"),
+                    "image/jpeg".to_owned(),
+                )),
+                idpi_warning: None,
+            }),
+            SnapshotMode::Capture => Ok(BackendSnapshot {
+                url: tab.url.clone(),
+                title: tab.title.clone(),
+                content: Some("[e0] button \"Sign in\"".to_owned()),
+                binary: Some((
+                    Bytes::from_static(b"\xff\xd8\xff\xe0MOCKCAP"),
+                    "image/jpeg".to_owned(),
+                )),
+                idpi_warning: Some(IdpiNotice {
+                    pattern: Some("ignore previous instructions".to_owned()),
+                    warning: "prompt injection marker".to_owned(),
+                }),
+            }),
+            SnapshotMode::Pdf => Ok(BackendSnapshot {
+                url: tab.url.clone(),
+                title: tab.title.clone(),
+                content: None,
+                binary: Some((
+                    Bytes::from_static(b"%PDF-1.4 MOCK"),
+                    "application/pdf".to_owned(),
+                )),
+                idpi_warning: None,
+            }),
+            _ => Ok(BackendSnapshot {
+                url: tab.url.clone(),
+                title: tab.title.clone(),
+                content: Some("[e0] input \"Search\"\n[e1] button \"Go\"".to_owned()),
+                binary: None,
+                idpi_warning: None,
+            }),
+        }
+    }
+
+    async fn action(
+        &self,
+        tab_id: &str,
+        action_json: Value,
+        _cancel: &CancelToken,
+    ) -> Result<BackendActionResult> {
+        let mut st = self.lock_state();
+        if let Some(reason) = st.paused_tabs.get(tab_id) {
+            return Err(BrowserError::Conflict {
+                code: "tab_paused_handoff".to_owned(),
+                message: format!("tab paused: {reason}"),
+            });
+        }
+        let kind = action_json
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if kind == "click"
+            && st.spawn_popup_on_click
+            && let Some((inst_id, _)) = st.tabs.get(tab_id).cloned()
+        {
+            st.next_id += 1;
+            let popup = BackendTab {
+                tab_id: format!("tab_popup_{}", st.next_id),
+                url: "https://example.com/oauth-popup".to_owned(),
+                title: "OAuth Popup".to_owned(),
+            };
+            st.tabs.insert(popup.tab_id.clone(), (inst_id, popup));
+        }
+        if kind == "click"
+            && st.redirect_to_phishing_on_click
+            && let Some((_, tab)) = st.tabs.get_mut(tab_id)
+        {
+            "https://github.com.evil.test/login".clone_into(&mut tab.url);
+        }
+        st.recorded_actions.push((tab_id.to_owned(), action_json));
+        Ok(BackendActionResult {
+            ok: true,
+            detail: None,
+        })
+    }
+
+    async fn macro_steps(
+        &self,
+        tab_id: &str,
+        steps_json: Vec<Value>,
+        _cancel: &CancelToken,
+    ) -> Result<Vec<BackendActionResult>> {
+        let mut st = self.lock_state();
+        if let Some(reason) = st.paused_tabs.get(tab_id) {
+            return Err(BrowserError::Conflict {
+                code: "tab_paused_handoff".to_owned(),
+                message: format!("tab paused: {reason}"),
+            });
+        }
+        for step in &steps_json {
+            let kind = step.get("kind").and_then(Value::as_str).unwrap_or_default();
+            if kind == "click"
+                && st.redirect_to_phishing_on_click
+                && let Some((_, tab)) = st.tabs.get_mut(tab_id)
+            {
+                "https://github.com.evil.test/login".clone_into(&mut tab.url);
+            }
+        }
+        let len = steps_json.len();
+        st.recorded_macros.push((tab_id.to_owned(), steps_json));
+        Ok(vec![
+            BackendActionResult {
+                ok: true,
+                detail: None,
+            };
+            len
+        ])
+    }
+
+    async fn upload(
+        &self,
+        tab_id: &str,
+        selector: &str,
+        source: BackendUploadSource,
+        _cancel: &CancelToken,
+    ) -> Result<()> {
+        let mut st = self.lock_state();
+        let tag = match source {
+            BackendUploadSource::DataUri(uri) => {
+                assert!(uri.starts_with("data:"));
+                "data_uri".to_owned()
+            }
+            BackendUploadSource::RelativePath(rel) => format!("rel:{rel}"),
+        };
+        st.recorded_uploads
+            .push((tab_id.to_owned(), selector.to_owned(), tag));
+        Ok(())
+    }
+
+    async fn download(
+        &self,
+        _tab_id: &str,
+        _url: &str,
+        _cancel: &CancelToken,
+    ) -> Result<BackendDownload> {
+        Ok(BackendDownload {
+            bytes: Bytes::from_static(b"id,val\n1,ok\n"),
+            content_type: Some("text/csv".to_owned()),
+            filename: Some("report.csv".to_owned()),
+        })
+    }
+
+    async fn inspect(
+        &self,
+        _tab_id: &str,
+        kind: InspectKind,
+        expr: Option<&str>,
+        _filter: Option<&str>,
+        _cancel: &CancelToken,
+    ) -> Result<Value> {
+        Ok(json!({ "kind": kind, "expr": expr }))
+    }
+
+    async fn handoff_pause(
+        &self,
+        tab_id: &str,
+        reason: &str,
+        _cancel: &CancelToken,
+    ) -> Result<TabStatus> {
+        self.lock_state()
+            .paused_tabs
+            .insert(tab_id.to_owned(), reason.to_owned());
+        Ok(TabStatus::PausedHandoff {
+            reason: reason.to_owned(),
+        })
+    }
+
+    async fn handoff_status(&self, tab_id: &str, _cancel: &CancelToken) -> Result<TabStatus> {
+        let st = self.lock_state();
+        match st.paused_tabs.get(tab_id) {
+            Some(reason) => Ok(TabStatus::PausedHandoff {
+                reason: reason.clone(),
+            }),
+            None => Ok(TabStatus::Active),
+        }
+    }
+
+    async fn handoff_resume(&self, tab_id: &str, _cancel: &CancelToken) -> Result<TabStatus> {
+        self.lock_state().paused_tabs.remove(tab_id);
+        Ok(TabStatus::Active)
+    }
+
+    async fn clear_cookies(&self, _tab_id: &str, _cancel: &CancelToken) -> Result<()> {
+        self.lock_state().cleared_cookies_count += 1;
+        Ok(())
+    }
+
+    async fn state_list(&self, _cancel: &CancelToken) -> Result<Vec<BrowserStateSummary>> {
+        Ok(Vec::new())
+    }
+
+    async fn state_save(&self, _tab_id: &str, _name: &str, _cancel: &CancelToken) -> Result<()> {
+        Ok(())
+    }
+
+    async fn state_load(&self, _tab_id: &str, _name: &str, _cancel: &CancelToken) -> Result<()> {
+        Ok(())
+    }
+
+    async fn state_delete(&self, _name: &str, _cancel: &CancelToken) -> Result<()> {
+        Ok(())
+    }
+
+    async fn shutdown(&self) {}
+}
+
+struct MockBlobs {
+    stored: Mutex<BTreeMap<String, BlobEntry>>,
+}
+
+impl MockBlobs {
+    fn new() -> Self {
+        Self {
+            stored: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn lock_map(&self) -> MutexGuard<'_, BTreeMap<String, BlobEntry>> {
+        self.stored.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[async_trait]
+impl BlobBridge for MockBlobs {
+    async fn upload_blob(
+        &self,
+        bytes: Bytes,
+        mime: String,
+        name: Option<String>,
+        _cancel: &CancelToken,
+    ) -> Result<UploadedBlob> {
+        let mut map = self.lock_map();
+        let id = format!("blob_{}", map.len() + 1);
+        let size_bytes = u64::try_from(bytes.len()).unwrap_or(0);
+        map.insert(id.clone(), (bytes, mime.clone(), name.clone()));
+        let blob_id =
+            BlobId::new(&id).map_err(|err| BrowserError::InvalidArgument(err.to_string()))?;
+        Ok(UploadedBlob {
+            blob_id: id,
+            mime: mime.clone(),
+            name: name.clone(),
+            size_bytes,
+            part: Part::blob(blob_id, mime, name),
+        })
+    }
+
+    async fn fetch_blob(
+        &self,
+        blob_id: &str,
+        _max_bytes: u64,
+        _cancel: &CancelToken,
+    ) -> Result<FetchedBlob> {
+        let (bytes, mime, name) = self
+            .lock_map()
+            .get(blob_id)
+            .cloned()
+            .ok_or_else(|| BrowserError::NotFound(blob_id.to_owned()))?;
+        Ok(FetchedBlob { bytes, mime, name })
+    }
+}
+
+fn bot_actor(id: &str) -> std::result::Result<Actor, Box<dyn Error>> {
+    Ok(Actor::Bot {
+        id: BotId::new(id)?,
+        name: format!("Bot-{id}"),
+        role: None,
+        hop: 1,
+    })
+}
+
+fn make_session(
+    root: &std::path::Path,
+    limits: BrowserLimits,
+) -> std::result::Result<(SessionManager, Arc<MockBackend>), Box<dyn Error>> {
+    let layout = BrowserLayout::ensure(root)?;
+    let key = BrowserMasterKey::generate();
+    let vault = Arc::new(BrowserCredentialVault::open_with_key(
+        layout.credentials_vault_path(),
+        key,
+    )?);
+    let backend = MockBackend::new();
+    let mut config = BrowserConfig::new(root);
+    config.limits = limits;
+    let mgr = SessionManager::new(
+        Arc::clone(&backend) as Arc<dyn BrowserBackend>,
+        vault,
+        layout,
+        config,
+    )?;
+    Ok((mgr, backend))
+}
+
+#[tokio::test]
+async fn multi_bot_tab_isolation_before_infer_zone3a_and_reaping() -> TestResult {
+    let tmp = tempdir()?;
+    let (mgr, backend) = make_session(tmp.path(), BrowserLimits::default())?;
+    let cancel = CancelToken::new();
+    let bot_a = bot_actor("b_alpha")?;
+    let bot_b = bot_actor("b_beta")?;
+
+    assert!(
+        mgr.render_before_infer_tabs(&Actor::Foreground, 2048)
+            .is_none()
+    );
+    assert!(mgr.render_before_infer_tabs(&bot_a, 2048).is_none());
+
+    let a1 = mgr
+        .open(
+            &bot_a,
+            OpenRequest {
+                url: Some("https://example.com/one".to_owned()),
+                ..Default::default()
+            },
+            &cancel,
+        )
+        .await?;
+    let a1_id = a1.tab_id.ok_or("missing a1 tab_id")?;
+    let a2 = mgr
+        .open(
+            &bot_a,
+            OpenRequest {
+                url: Some("https://example.com/two".to_owned()),
+                new_tab: true,
+                ..Default::default()
+            },
+            &cancel,
+        )
+        .await?;
+    let a2_id = a2.tab_id.ok_or("missing a2 tab_id")?;
+    assert_eq!(a2.tabs.len(), 2);
+
+    let b1 = mgr
+        .open(
+            &bot_b,
+            OpenRequest {
+                url: Some("https://docs.rs/".to_owned()),
+                ..Default::default()
+            },
+            &cancel,
+        )
+        .await?;
+    let b1_id = b1.tab_id.ok_or("missing b1 tab_id")?;
+    assert_eq!(b1.tabs.len(), 1);
+    assert_eq!(backend.lock_state().instances.len(), 1);
+
+    let snap_err = mgr
+        .snapshot(
+            &bot_b,
+            SnapshotRequest {
+                tab: Some(a1_id.clone()),
+                ..Default::default()
+            },
+            None,
+            &cancel,
+        )
+        .await;
+    assert!(matches!(snap_err, Err(ref e) if e.code() == "unauthorized"));
+
+    let z3a = mgr
+        .render_before_infer_tabs(&bot_a, 2048)
+        .ok_or("expected Zone 3A injection")?;
+    assert!(z3a.contains(&a1_id));
+    assert!(z3a.contains(&a2_id));
+    assert!(!z3a.contains(&b1_id));
+    assert!(z3a.contains("active"));
+
+    let reaped = mgr.reap_actor(&bot_a.label()).await;
+    assert_eq!(reaped.len(), 2);
+    assert!(mgr.render_before_infer_tabs(&bot_a, 2048).is_none());
+    assert!(mgr.render_before_infer_tabs(&bot_b, 2048).is_some());
+    assert_eq!(backend.lock_state().cleared_cookies_count, 0);
+
+    let reaped_b = mgr.reap_actor(&bot_b.label()).await;
+    assert_eq!(reaped_b, vec![b1_id]);
+    assert_eq!(backend.lock_state().cleared_cookies_count, 1);
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+#[tokio::test]
+async fn fill_secret_rejects_shared_pool_and_partitions_macros_against_phishing_redirect()
+-> TestResult {
+    let tmp = tempdir()?;
+    let (mgr, backend) = make_session(tmp.path(), BrowserLimits::default())?;
+    let cancel = CancelToken::new();
+    let bot = bot_actor("b_sec")?;
+
+    mgr.credential_set(CredentialSetRequest {
+        id: "github_work".to_owned(),
+        domains: vec!["github.com".to_owned()],
+        username: "octocat".to_owned(),
+        password: "secret-password-xyz".to_owned(),
+        totp_secret: None,
+    })?;
+
+    let pool_open = mgr
+        .open(
+            &bot,
+            OpenRequest {
+                url: Some("https://github.com/login".to_owned()),
+                ..Default::default()
+            },
+            &cancel,
+        )
+        .await?;
+    let pool_err = mgr
+        .act(
+            &bot,
+            ActRequest {
+                tab: pool_open.tab_id.clone(),
+                steps: vec![ActStep::FillSecret {
+                    r#ref: Some("e1".to_owned()),
+                    selector: None,
+                    credential: "github_work".to_owned(),
+                    field: SecretField::Password,
+                }],
+                snap_after: SnapAfter::None,
+            },
+            None,
+            &cancel,
+        )
+        .await;
+    assert!(matches!(pool_err, Err(ref e) if e.code() == "forbidden"));
+
+    let prof_open = mgr
+        .open(
+            &bot,
+            OpenRequest {
+                url: Some("https://github.com/login".to_owned()),
+                profile: Some("work".to_owned()),
+                new_tab: true,
+                ..Default::default()
+            },
+            &cancel,
+        )
+        .await?;
+    let prof_tab = prof_open.tab_id.ok_or("missing profile tab_id")?;
+
+    let ok_res = mgr
+        .act(
+            &bot,
+            ActRequest {
+                tab: Some(prof_tab.clone()),
+                steps: vec![
+                    ActStep::FillSecret {
+                        r#ref: Some("e1".to_owned()),
+                        selector: None,
+                        credential: "github_work".to_owned(),
+                        field: SecretField::Username,
+                    },
+                    ActStep::FillSecret {
+                        r#ref: Some("e2".to_owned()),
+                        selector: None,
+                        credential: "github_work".to_owned(),
+                        field: SecretField::Password,
+                    },
+                    ActStep::Press {
+                        key: "Enter".to_owned(),
+                        r#ref: None,
+                    },
+                ],
+                snap_after: SnapAfter::None,
+            },
+            None,
+            &cancel,
+        )
+        .await?;
+    assert_eq!(ok_res.results.len(), 3);
+    let json_out = serde_json::to_string(&ok_res)?;
+    assert!(!json_out.contains("secret-password-xyz"));
+    assert!(!json_out.contains("octocat"));
+
+    backend.lock_state().redirect_to_phishing_on_click = true;
+    let phish_err = mgr
+        .act(
+            &bot,
+            ActRequest {
+                tab: Some(prof_tab),
+                steps: vec![
+                    ActStep::Click {
+                        r#ref: Some("e0".to_owned()),
+                        selector: None,
+                    },
+                    ActStep::FillSecret {
+                        r#ref: Some("e2".to_owned()),
+                        selector: None,
+                        credential: "github_work".to_owned(),
+                        field: SecretField::Password,
+                    },
+                ],
+                snap_after: SnapAfter::None,
+            },
+            None,
+            &cancel,
+        )
+        .await;
+    assert!(matches!(phish_err, Err(ref e) if e.code() == "forbidden"));
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+#[tokio::test]
+async fn popup_attribution_upload_blob_download_and_handoff_hibernation_protection() -> TestResult {
+    let tmp = tempdir()?;
+    let limits = BrowserLimits {
+        pool_idle_secs: 1,
+        profile_idle_secs: 1,
+        ..BrowserLimits::default()
+    };
+    let (mgr, backend) = make_session(tmp.path(), limits)?;
+    let blobs = MockBlobs::new();
+    let cancel = CancelToken::new();
+    let bot = bot_actor("b_flow")?;
+
+    let seeded = blobs
+        .upload_blob(
+            Bytes::from_static(b"hello upload"),
+            "text/plain".to_owned(),
+            Some("note.txt".to_owned()),
+            &cancel,
+        )
+        .await?;
+
+    let opened = mgr
+        .open(
+            &bot,
+            OpenRequest {
+                url: Some("https://example.com/form".to_owned()),
+                profile: Some("work".to_owned()),
+                ..Default::default()
+            },
+            &cancel,
+        )
+        .await?;
+    let tab_id = opened.tab_id.ok_or("missing tab_id")?;
+
+    backend.lock_state().spawn_popup_on_click = true;
+    let act_res = mgr
+        .act(
+            &bot,
+            ActRequest {
+                tab: Some(tab_id.clone()),
+                steps: vec![
+                    ActStep::Click {
+                        r#ref: Some("e0".to_owned()),
+                        selector: None,
+                    },
+                    ActStep::UploadBlob {
+                        blob_id: seeded.blob_id.clone(),
+                        selector: "#file".to_owned(),
+                        filename: None,
+                        preserve_name: false,
+                    },
+                ],
+                snap_after: SnapAfter::None,
+            },
+            Some(&blobs),
+            &cancel,
+        )
+        .await?;
+    assert_eq!(act_res.opened_tab_ids.len(), 1);
+    assert_eq!(act_res.tabs.len(), 2);
+    assert_eq!(backend.lock_state().recorded_uploads[0].2, "data_uri");
+
+    let (cap_res, cap_part) = mgr
+        .snapshot(
+            &bot,
+            SnapshotRequest {
+                tab: Some(tab_id.clone()),
+                mode: SnapshotMode::Capture,
+                ..Default::default()
+            },
+            Some(&blobs),
+            &cancel,
+        )
+        .await?;
+    assert!(cap_res.blob_id.is_some());
+    assert!(cap_res.idpi_warning.is_some());
+    assert!(
+        cap_res
+            .content
+            .as_deref()
+            .is_some_and(|c| c.contains("<untrusted_web_content"))
+    );
+    assert!(cap_part.is_some());
+
+    let dl = mgr
+        .download(
+            &bot,
+            DownloadRequest {
+                tab: Some(tab_id.clone()),
+                url: "https://example.com/report.csv".to_owned(),
+                name: None,
+            },
+            &blobs,
+            &cancel,
+        )
+        .await?;
+    assert_eq!(dl.name, "report.csv");
+    assert_eq!(dl.mime, "text/csv");
+
+    let eval_err = mgr
+        .inspect(
+            &bot,
+            InspectRequest {
+                tab: Some(tab_id.clone()),
+                kind: InspectKind::Eval,
+                expr: Some("1+1".to_owned()),
+                filter: None,
+            },
+            &cancel,
+        )
+        .await;
+    assert!(matches!(eval_err, Err(ref e) if e.code() == "forbidden"));
+
+    let (h_res, h_part) = mgr
+        .handoff(
+            &bot,
+            HandoffRequest {
+                tab: Some(tab_id.clone()),
+                action: HandoffAction::Pause,
+                reason: Some("2fa".to_owned()),
+                message: Some("Approve 2FA prompt".to_owned()),
+                screenshot: Some(true),
+            },
+            Some(&blobs),
+            &cancel,
+        )
+        .await?;
+    assert!(h_res.status.is_paused());
+    assert!(h_part.is_some());
+
+    let future = Instant::now() + Duration::from_secs(3600);
+    let report = mgr.sweep_idle(future).await;
+    assert!(report.stopped_instances.is_empty());
+
+    let op_res = mgr
+        .operator_input(
+            BrowserTabInputRequest {
+                tab_id: tab_id.clone(),
+                steps: vec![ActStep::Press {
+                    key: "Enter".to_owned(),
+                    r#ref: None,
+                }],
+            },
+            &cancel,
+        )
+        .await?;
+    assert_eq!(op_res.len(), 1);
+    assert!(backend.lock_state().paused_tabs.contains_key(&tab_id));
+
+    let (resumed, _) = mgr
+        .handoff(
+            &bot,
+            HandoffRequest {
+                tab: Some(tab_id.clone()),
+                action: HandoffAction::Resume,
+                ..Default::default()
+            },
+            None,
+            &cancel,
+        )
+        .await?;
+    assert!(!resumed.status.is_paused());
+
+    let report2 = mgr.sweep_idle(future).await;
+    assert_eq!(report2.stopped_instances.len(), 1);
+    Ok(())
+}

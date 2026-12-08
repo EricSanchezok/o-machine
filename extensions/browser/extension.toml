@@ -1,0 +1,19 @@
+schema_version = 1
+
+[extension]
+id = "browser"
+version = "0.1.0"
+name = "Browser Automation"
+description = "Hot-pluggable headless Chromium automation extension with multi-tab scheduling, KV-cache-safe tab awareness, domain-locked encrypted credentials, human handoff, and BlobStore media offload"
+protocol = "om-ext/0-alpha"
+
+[runtime]
+command = "bin/oms-ext-browser"
+args = []
+cli_command = "bin/om-browser"
+pass_env = ["DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"]
+
+[permissions]
+upcalls = ["capability", "hook", "control", "signal"]
+control_provide = ["browser"]
+syscalls = ["storage"]

@@ -1,0 +1,157 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+use std::error::Error;
+
+use om_ext_browser::security::{
+    SecurityPolicy, ensure_untrusted_boundary, truncate_utf8_bytes, validate_domain_pattern,
+};
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+#[test]
+fn url_guard_blocks_unsafe_schemes_imds_loopback_private_and_oms_endpoints() -> TestResult {
+    let policy = SecurityPolicy::new(
+        &["oms-workspace:3000-3999".to_owned()],
+        &[
+            "http://oms:8080".to_owned(),
+            "https://oms.internal:8443".to_owned(),
+        ],
+        false,
+    )?;
+
+    assert!(policy.validate_url("https://example.com/docs").is_ok());
+    assert!(policy.validate_url("http://example.org:8080/").is_ok());
+
+    for bad in [
+        "file:///etc/passwd",
+        "chrome://settings",
+        "chrome-extension://abcdef/index.html",
+        "javascript:alert(1)",
+        "data:text/html,<h1>x</h1>",
+        "ftp://example.com/a",
+    ] {
+        assert!(
+            policy.validate_url(bad).is_err(),
+            "expected '{bad}' blocked"
+        );
+    }
+
+    for ssrf in [
+        "http://169.254.169.254/latest/meta-data/",
+        "http://metadata.google.internal/computeMetadata/v1/",
+        "http://127.0.0.1:8080/",
+        "http://localhost:3000/",
+        "http://[::1]:8080/",
+        "http://10.0.0.5/",
+        "http://172.16.0.1/",
+        "http://192.168.1.1/",
+        "http://[fe80::1]/",
+        "http://[fd00::1]/",
+    ] {
+        assert!(
+            policy.validate_url(ssrf).is_err(),
+            "expected '{ssrf}' blocked"
+        );
+    }
+
+    assert!(policy.validate_url("http://oms-workspace:3000/").is_ok());
+    assert!(policy.validate_url("http://oms-workspace:3999/app").is_ok());
+    assert!(policy.validate_url("http://oms-workspace:4000/").is_err());
+
+    let policy_with_oms_attempt = SecurityPolicy::new(
+        &["oms:8080".to_owned(), "oms.internal:8443".to_owned()],
+        &[
+            "http://oms:8080".to_owned(),
+            "https://oms.internal:8443".to_owned(),
+        ],
+        false,
+    )?;
+    assert!(
+        policy_with_oms_attempt
+            .validate_url("http://oms:8080/v1/health")
+            .is_err()
+    );
+    assert!(
+        policy_with_oms_attempt
+            .validate_url("https://oms.internal:8443/")
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn secret_origin_guard_enforces_https_domain_match_and_iframe_safety() -> TestResult {
+    let policy = SecurityPolicy::new(&[], &[], false)?;
+    let domains = vec!["github.com".to_owned(), "*.corp.example".to_owned()];
+
+    assert!(
+        policy
+            .validate_secret_origin("https://github.com/login", None, &domains)
+            .is_ok()
+    );
+    assert!(
+        policy
+            .validate_secret_origin("https://sso.corp.example/auth", None, &domains)
+            .is_ok()
+    );
+    assert!(
+        policy
+            .validate_secret_origin("https://evil.github.com/login", None, &domains)
+            .is_err()
+    );
+    assert!(
+        policy
+            .validate_secret_origin("https://github.com.evil.test/login", None, &domains)
+            .is_err()
+    );
+    assert!(
+        policy
+            .validate_secret_origin("http://github.com/login", None, &domains)
+            .is_err()
+    );
+    assert!(
+        policy
+            .validate_secret_origin(
+                "https://github.com/login",
+                Some("https://evil-embed.test/form"),
+                &domains,
+            )
+            .is_err()
+    );
+    assert!(
+        policy
+            .validate_secret_origin(
+                "https://sso.corp.example/login",
+                Some("https://id.corp.example/widget"),
+                &domains,
+            )
+            .is_ok()
+    );
+    Ok(())
+}
+
+#[test]
+fn domain_pattern_validation_and_untrusted_boundary_and_utf8_truncation() {
+    assert!(validate_domain_pattern("github.com").is_ok());
+    assert!(validate_domain_pattern("*.github.com").is_ok());
+    assert!(validate_domain_pattern("*").is_err());
+    assert!(validate_domain_pattern("*.com").is_err());
+    assert!(validate_domain_pattern("https://github.com").is_err());
+
+    let wrapped = ensure_untrusted_boundary("https://example.com", "hello");
+    assert!(wrapped.contains("<untrusted_web_content url=\"https://example.com\">"));
+    assert!(wrapped.contains("hello"));
+
+    assert_eq!(
+        ensure_untrusted_boundary("https://example.com", &wrapped),
+        wrapped
+    );
+
+    let cjk = "你好世界测试文本";
+    let (truncated, was_trunc) = truncate_utf8_bytes(cjk, 7);
+    assert!(was_trunc);
+    assert!(truncated.len() <= 7 || truncated.contains("truncated"));
+    assert!(std::str::from_utf8(truncated.as_bytes()).is_ok());
+}
