@@ -30,6 +30,7 @@ use crate::contract::{
     WorkspaceKillReport, WorkspaceKillRequest, WorkspaceLimits, WorkspaceMountStatus,
     WorkspaceProcsReport, WorkspaceProcsRequest, WorkspaceStatusReport,
 };
+use crate::env::OMACHINE_SKILLS_DIR;
 use crate::path::WorkspaceDir;
 use crate::platform::probe_sandbox;
 use crate::probe::{WorkspaceProbe, probe_workspace};
@@ -125,7 +126,7 @@ impl WorkspaceManager {
             let dir = Arc::new(WorkspaceDir::open(&mount.root)?);
             let probe = probe_workspace(dir.canonical_root(), &config.child_env);
             let claim = mount.claim.unwrap_or_else(|| {
-                render_default_claim(&mount.group, &probe, &sandbox, config.allow_skill_write)
+                render_default_claim(&probe, &sandbox, config.allow_skill_write)
             });
             let procs = ProcessManager::new(ProcessManagerConfig {
                 group: mount.group.clone(),
@@ -560,7 +561,6 @@ fn resolve_canonical_dir(raw: &Path, label: &str) -> Result<PathBuf> {
 }
 
 fn render_default_claim(
-    group: &str,
     probe: &WorkspaceProbe,
     sandbox: &SandboxReport,
     allow_skill_write: bool,
@@ -577,7 +577,7 @@ fn render_default_claim(
         ""
     };
     format!(
-        "Workspace '{group}' ({project_label}, {}/{}): exec/proc shell execution, pull_blob/push_blob file transfer{skill_note}",
+        "Workspace '{{{{group}}}}' ({project_label}, {}/{}): shell execution, file blob transfer{skill_note}",
         sandbox.os, sandbox.arch
     )
 }
@@ -586,9 +586,9 @@ fn format_sandbox_summary(sandbox: &SandboxReport, has_skills_dir: bool) -> Stri
     match sandbox.effective_level {
         SandboxLevel::LinuxLandlock => {
             let skills_ro = if has_skills_dir {
-                ", $OMACHINE_SKILLS_DIR"
+                format!(", ${OMACHINE_SKILLS_DIR}")
             } else {
-                ""
+                String::new()
             };
             format!(
                 "linux_landlock (rw: workspace root, persistent mount $HOME, per-command $TMPDIR, /tmp; ro: system paths, mount spool logs{skills_ro})"
@@ -627,9 +627,8 @@ fn render_mount_instructions(
     allow_skill_write: bool,
 ) -> String {
     let mut out = format!(
-        "Workspace mount `{}`: `{}` ({}/{}, shell: `{}`).\n\
+        "Workspace mount `{{{{group}}}}`: `{}` ({}/{}, shell: `{}`).\n\
          - Sandbox: {}",
-        mount.group,
         mount.dir.canonical_root().display(),
         sandbox.os,
         sandbox.arch,
@@ -668,8 +667,9 @@ fn render_mount_instructions(
         );
     }
 
-    out.push_str(
-        "\n- Persistent `$HOME` is isolated per mount (outside the workspace root) and survives across `exec` calls for caches/configs; `$TMPDIR` is per-command ephemeral.",
+    let _ = write!(
+        out,
+        "\n- Persistent `$HOME` is isolated per mount (outside the workspace root) and survives across `{{{{tool:{TOOL_EXEC}}}}}` calls for caches/configs; `$TMPDIR` is per-command ephemeral."
     );
 
     if mirror_profile == MirrorProfile::Cn {
@@ -679,20 +679,21 @@ fn render_mount_instructions(
     }
 
     if skills_dir.is_some() {
-        out.push_str(
-            "\n- Synced OMS skills are mounted read-only at `$OMACHINE_SKILLS_DIR/<skill-name>/`; run bundled scripts directly via `$OMACHINE_SKILLS_DIR/<skill-name>/...`.",
+        let _ = write!(
+            out,
+            "\n- Synced OMS skills are mounted read-only at `${OMACHINE_SKILLS_DIR}/<skill-name>/`; run bundled scripts directly via `${OMACHINE_SKILLS_DIR}/<skill-name>/...`."
         );
     }
 
     let _ = write!(
         out,
-        "\n- Workflow: `{TOOL_EXEC}` spawns a fresh shell per call (`cwd` does not persist); fast commands return immediately, while long commands hand off to background returning `proc_id` (follow up via `{TOOL_PROC}`, never re-run). Use `{TOOL_PULL_BLOB}` / `{TOOL_PUSH_BLOB}` to transfer files between `BlobStore` and the workspace (pass `attach: true` on `{TOOL_PUSH_BLOB}` to also inspect a workspace image, PDF, audio, or video directly in context)."
+        "\n- Workflow: `{{{{tool:{TOOL_EXEC}}}}}` spawns a fresh shell per call (`cwd` does not persist); fast commands return immediately, while long commands hand off to background returning `proc_id` (follow up via `{{{{tool:{TOOL_PROC}}}}}`, never re-run). Use `{{{{tool:{TOOL_PULL_BLOB}}}}}` / `{{{{tool:{TOOL_PUSH_BLOB}}}}}` to transfer files between `BlobStore` and the workspace (pass `attach: true` on `{{{{tool:{TOOL_PUSH_BLOB}}}}}` to also inspect a workspace image, PDF, audio, or video directly in context)."
     );
 
     if allow_skill_write {
         let _ = write!(
             out,
-            "\n- Skill authoring: use `{TOOL_INSTALL_SKILL}` to publish or update a cloud skill from a workspace directory (containing `SKILL.md`) or single markdown file, and `{TOOL_DELETE_SKILL}` to delete a cloud skill by name."
+            "\n- Skill authoring: use `{{{{tool:{TOOL_INSTALL_SKILL}}}}}` to publish or update a cloud skill from a workspace directory (containing `SKILL.md`) or single markdown file, and `{{{{tool:{TOOL_DELETE_SKILL}}}}}` to delete a cloud skill by name."
         );
     }
 
@@ -708,9 +709,9 @@ fn exec_capability_spec(sandbox: &SandboxReport, limits: &WorkspaceLimits) -> Ca
          (working directory and shell variables do NOT persist across calls — pass relative `cwd` or chain `cd ... && ...`). \
          Stdout and stderr are merged; output exceeding {inline_budget} is head+tail truncated with the full log saved to `spool_path` \
          (readable via `rg`, `sed`, or `tail`). Stdin defaults to `/dev/null` with non-interactive defaults (`CI=true`, `PAGER=cat`, `GIT_TERMINAL_PROMPT=0`); \
-         pass `interactive: true` only when sending stdin via `{TOOL_PROC}`. Fast commands return immediately on exit; \
+         pass `interactive: true` only when sending stdin via `{{{{tool:{TOOL_PROC}}}}}`. Fast commands return immediately on exit; \
          commands still running past `yield_ms` (default {default_yield_ms} ms) or with `background: true` return `state: \"running\"` and `proc_id` — \
-         follow up via `{TOOL_PROC}` instead of re-running."
+         follow up via `{{{{tool:{TOOL_PROC}}}}}` instead of re-running."
     );
     if sandbox.os == "windows" {
         description.push_str(
@@ -744,7 +745,7 @@ fn exec_capability_spec(sandbox: &SandboxReport, limits: &WorkspaceLimits) -> Ca
                 },
                 "interactive": {
                     "type": "boolean",
-                    "description": format!("Keep stdin pipe open so subsequent {TOOL_PROC}(id=..., input=...) calls can write to the process.")
+                    "description": format!("Keep stdin pipe open so subsequent {{{{tool:{TOOL_PROC}}}}}(id=..., input=...) calls can write to the process.")
                 }
             },
             "additionalProperties": false

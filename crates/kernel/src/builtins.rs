@@ -13,7 +13,10 @@ use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
 use proto::capability::{
-    AgentExposure, CapabilitySpec, InterruptPolicy, KERNEL_GROUP_NAME, is_valid_group_name,
+    AgentExposure, CapabilitySpec, InterruptPolicy, KERNEL_CAPABILITY_CLOSE,
+    KERNEL_CAPABILITY_PATCH_BOT, KERNEL_CAPABILITY_QUERY_BOTS, KERNEL_CAPABILITY_READ_SKILL,
+    KERNEL_CAPABILITY_SEND, KERNEL_CAPABILITY_SPAWN, KERNEL_CAPABILITY_STOP,
+    KERNEL_CAPABILITY_TALK, KERNEL_GROUP_NAME, is_valid_group_name,
 };
 use proto::event::{AssistantTurn, EventKind, Part, Priority, Source};
 use proto::identity::FieldPatch;
@@ -113,12 +116,10 @@ struct SpawnCapability {
 }
 
 impl SpawnCapability {
-    const NAME: &'static str = "spawn";
-
     fn new(bots: Weak<BotPool>) -> Self {
         Self {
             spec: CapabilitySpec {
-                name: Self::NAME.to_owned(),
+                name: KERNEL_CAPABILITY_SPAWN.to_owned(),
                 description: "Create a persistent specialist Bot with role and optional instructions, mounted capability groups, mounted skills, or initial multimodal parts".to_owned(),
                 params_schema: json!({
                     "type": "object",
@@ -130,12 +131,12 @@ impl SpawnCapability {
                         "groups": {
                             "type": "array",
                             "items": { "type": "string" },
-                            "description": "Optional Zone 0B capability group names to mount in the 'mount' policy layer (kernel built-ins are included automatically; omit to inherit all Bot capabilities)"
+                            "description": "Optional exact capability group names from `# Delegatable Bot Capability Groups` to mount on the Bot (built-in capabilities are included automatically; omit to allow all Bot capabilities)"
                         },
                         "skills": {
                             "type": "array",
                             "items": { "type": "string" },
-                            "description": "Optional Zone 0B skill names to mount in the 'mount' policy layer (omit to inherit all Skills)"
+                            "description": "Optional exact skill names from `# Delegatable Bot Skills` to mount on the Bot (omit to allow all Skills)"
                         },
                         "parts": multimodal_parts_schema("Optional initial multimodal task parts delivered immediately")
                     },
@@ -207,12 +208,10 @@ struct PatchBotCapability {
 }
 
 impl PatchBotCapability {
-    const NAME: &'static str = "patch_bot";
-
     fn new(bots: Weak<BotPool>) -> Self {
         Self {
             spec: CapabilitySpec {
-                name: Self::NAME.to_owned(),
+                name: KERNEL_CAPABILITY_PATCH_BOT.to_owned(),
                 description: "Partially update an existing Bot's name, role, instructions, mounted capability groups, or mounted skills (changes persist immediately and apply on its next run)".to_owned(),
                 params_schema: json!({
                     "type": "object",
@@ -228,12 +227,12 @@ impl PatchBotCapability {
                         "groups": {
                             "type": ["array", "null"],
                             "items": { "type": "string" },
-                            "description": "Replacement Zone 0B capability group names for the 'mount' policy layer (includes kernel built-ins automatically), or null to clear the capability mount restriction"
+                            "description": "Replacement exact capability group names from `# Delegatable Bot Capability Groups` (built-in capabilities are included automatically), or null to clear the capability mount restriction"
                         },
                         "skills": {
                             "type": ["array", "null"],
                             "items": { "type": "string" },
-                            "description": "Replacement Zone 0B skill names for the 'mount' policy layer, or null to clear the skill mount restriction"
+                            "description": "Replacement exact skill names from `# Delegatable Bot Skills`, or null to clear the skill mount restriction"
                         }
                     },
                     "additionalProperties": false
@@ -314,12 +313,10 @@ struct StopCapability {
 }
 
 impl StopCapability {
-    const NAME: &'static str = "stop";
-
     fn new(bots: Weak<BotPool>) -> Self {
         Self {
             spec: CapabilitySpec {
-                name: Self::NAME.to_owned(),
+                name: KERNEL_CAPABILITY_STOP.to_owned(),
                 description:
                     "Interrupt a Bot's currently active run while preserving its identity and memory"
                         .to_owned(),
@@ -358,12 +355,10 @@ struct CloseCapability {
 }
 
 impl CloseCapability {
-    const NAME: &'static str = "close";
-
     fn new(bots: Weak<BotPool>) -> Self {
         Self {
             spec: CapabilitySpec {
-                name: Self::NAME.to_owned(),
+                name: KERNEL_CAPABILITY_CLOSE.to_owned(),
                 description:
                     "Retire a Bot, stopping any active run and soft-archiving it out of the live roster"
                         .to_owned(),
@@ -403,12 +398,10 @@ struct SendCapability {
 }
 
 impl SendCapability {
-    const NAME: &'static str = "send";
-
     fn new(events: Arc<dyn EventStore>, gateway: Weak<Gateway>) -> Self {
         Self {
             spec: CapabilitySpec {
-                name: Self::NAME.to_owned(),
+                name: KERNEL_CAPABILITY_SEND.to_owned(),
                 description:
                     "Deliver an authoritative outbound message to an external human channel Source"
                         .to_owned(),
@@ -508,22 +501,24 @@ struct TalkCapability {
 }
 
 impl TalkCapability {
-    const NAME: &'static str = "talk";
-
     fn new(bots: Weak<BotPool>, foreground_inbox: Arc<PriorityInbox>) -> Self {
         Self {
             spec: CapabilitySpec {
-                name: Self::NAME.to_owned(),
+                name: KERNEL_CAPABILITY_TALK.to_owned(),
                 description:
-                    "Send an asynchronous multimodal message to a Bot ('<bot_id>' or 'bot:<bot_id>') or to 'foreground'"
+                    "Send an asynchronous multimodal message to a Bot ('<bot_id>' or 'bot:<bot_id>') or, when called by a Bot, to 'foreground'"
                         .to_owned(),
                 params_schema: json!({
                     "type": "object",
                     "required": ["to", "parts"],
                     "properties": {
-                        "to": { "type": "string", "description": "'foreground' or target '<bot_id>'" },
+                        "to": { "type": "string", "description": "Target '<bot_id>' (or 'foreground' when called by a Bot)" },
                         "parts": multimodal_parts_schema("Non-empty array of multimodal message Part objects"),
-                        "priority": { "type": "string", "enum": ["low", "normal", "high", "urgent"] }
+                        "priority": {
+                            "type": "string",
+                            "enum": ["low", "normal", "high", "urgent"],
+                            "description": "Delivery priority (default 'normal'; 'urgent' preempts and interrupts the recipient's active step—use sparingly)"
+                        }
                     },
                     "additionalProperties": false
                 }),
@@ -591,12 +586,10 @@ struct QueryBotsCapability {
 }
 
 impl QueryBotsCapability {
-    const NAME: &'static str = "query_bots";
-
     fn new(bots: Weak<BotPool>) -> Self {
         Self {
             spec: CapabilitySpec {
-                name: Self::NAME.to_owned(),
+                name: KERNEL_CAPABILITY_QUERY_BOTS.to_owned(),
                 description:
                     "Inspect a specific Bot by bot_id or search/paginate Bots by status and keyword"
                         .to_owned(),
@@ -703,12 +696,10 @@ struct ReadSkillCapability {
 }
 
 impl ReadSkillCapability {
-    const NAME: &'static str = "read_skill";
-
     fn new(skills: Weak<SkillRegistry>, max_inline_bytes: Arc<AtomicUsize>) -> Self {
         Self {
             spec: CapabilitySpec {
-                name: Self::NAME.to_owned(),
+                name: KERNEL_CAPABILITY_READ_SKILL.to_owned(),
                 description: "Read SKILL.md (default) or a relative UTF-8 file from an allowed Skill along with its file manifest".to_owned(),
                 params_schema: json!({
                     "type": "object",

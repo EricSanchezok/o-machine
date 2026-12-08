@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use proto::capability::{CapabilitySpec, InterruptPolicy};
+use proto::capability::{CapabilitySpec, InterruptPolicy, KERNEL_CAPABILITY_READ_BLOB};
 use proto::event::{BlobData, Part};
 use proto::{BlobId, CapabilityOutput, Value};
 use serde_json::json;
@@ -27,14 +27,11 @@ pub(crate) struct ReadBlobCapability {
 }
 
 impl ReadBlobCapability {
-    /// Canonical capability name.
-    pub(crate) const NAME: &'static str = "read_blob";
-
     /// Constructs a [`ReadBlobCapability`] capping single-read slices via a hot-reloadable atomic ceiling.
     pub(crate) fn new(max_slice_bytes: Arc<AtomicUsize>) -> Self {
         Self {
             spec: CapabilitySpec {
-                name: Self::NAME.to_owned(),
+                name: KERNEL_CAPABILITY_READ_BLOB.to_owned(),
                 description: "Read a byte-bounded UTF-8 slice or reload a multimodal media asset (image/PDF/audio/video) from BlobStore"
                     .to_owned(),
                 params_schema: json!({
@@ -42,8 +39,8 @@ impl ReadBlobCapability {
                     "required": ["id"],
                     "properties": {
                         "id": { "type": "string", "description": "Target BlobId" },
-                        "offset": { "type": "integer", "minimum": 0 },
-                        "limit": { "type": "integer", "minimum": 1 }
+                        "offset": { "type": "integer", "minimum": 0, "description": "UTF-8 byte offset to start reading from (ignored for multimodal media assets)" },
+                        "limit": { "type": "integer", "minimum": 1, "description": "Maximum UTF-8 bytes to return in this slice (ignored for multimodal media assets)" }
                     },
                     "additionalProperties": false
                 }),
@@ -284,7 +281,7 @@ async fn offload_utf8_payload(
         .await
     {
         Ok(blob_id) => Part::text(format!(
-            "[oversized output offloaded to ephemeral blob id={blob_id} mime={mime} total_bytes={total_bytes}; call read_blob to inspect slices]\n--- head (0..{head_end}) ---\n{head}\n--- tail ({tail_start}..{total_bytes}) ---\n{tail}"
+            "[oversized output offloaded to ephemeral blob id={blob_id} mime={mime} total_bytes={total_bytes}; call {KERNEL_CAPABILITY_READ_BLOB} to inspect slices]\n--- head (0..{head_end}) ---\n{head}\n--- tail ({tail_start}..{total_bytes}) ---\n{tail}"
         )),
         Err(err) => {
             telemetry.record(TelemetryEntry::Trace {

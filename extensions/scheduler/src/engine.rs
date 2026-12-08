@@ -14,6 +14,10 @@ use std::time::Duration;
 
 use jiff::tz::TimeZone;
 use proto::actor::Actor;
+use proto::capability::{
+    KERNEL_CAPABILITY_SEND, KERNEL_CAPABILITY_TALK, encode_remote_capability_name,
+    link_capability_template, namespace_remote_group,
+};
 use proto::control::{BotSpawnRequest, BotTalkRequest, TimelineSubmitRequest};
 use proto::event::{Part, Priority};
 use proto::permissions::signal_pattern_matches;
@@ -39,10 +43,11 @@ use crate::contract::{
     MAX_ACTIVE_JOBS_USER, MAX_AWARENESS_BYTES, MAX_CALENDAR_SPAN_DAYS, MAX_PREVIEW_COUNT,
     MAX_TRIGGER_SIGNAL_PAYLOAD_BYTES, MisfirePolicy, NextJobBrief, OWNER_SCOPE_SYSTEM, OnBotClose,
     OverlapPolicy, PreviewFire, QuietPolicy, RETENTION_DAYS, Result, RunGetRequest, RunGetResponse,
-    RunListRequest, RunListResponse, RunOutcome, SIGNAL_JOB_CHANGED, SIGNAL_RUN_FAILED,
-    SIGNAL_RUN_FIRED, SIGNAL_RUN_SKIPPED, SIGNAL_TICK_PREFIX, SchedulerConfigTestReport,
-    SchedulerError, SchedulerExportRequest, SchedulerExportResponse, SchedulerStatsReport,
-    SchedulerStatsRequest, SchedulerStatusReport, TargetSpec, TriggerSpec, actor_owner_scope,
+    RunListRequest, RunListResponse, RunOutcome, SCHEDULER_JOBS_GROUP, SIGNAL_JOB_CHANGED,
+    SIGNAL_RUN_FAILED, SIGNAL_RUN_FIRED, SIGNAL_RUN_SKIPPED, SIGNAL_TICK_PREFIX,
+    SchedulerConfigTestReport, SchedulerError, SchedulerExportRequest, SchedulerExportResponse,
+    SchedulerStatsReport, SchedulerStatsRequest, SchedulerStatusReport, TOOL_JOBS_CANCEL,
+    TOOL_JOBS_CREATE, TOOL_JOBS_LIST, TOOL_JOBS_UPDATE, TargetSpec, TriggerSpec, actor_owner_scope,
     format_duration_compact, format_relative_secs, is_admin_actor, payload_matches, validate_key,
     validate_metadata, validate_prompt, validate_tags, validate_title,
 };
@@ -86,7 +91,13 @@ impl AwarenessSnapshot {
     /// Renders a strictly read-only, title-only `<scheduler_context>` snippet bounded to
     /// `budget_bytes.min(MAX_AWARENESS_BYTES)` UTF-8 bytes.
     #[allow(clippy::too_many_lines)]
-    pub(crate) fn render(&self, actor: &Actor, now: i64, budget_bytes: usize) -> Option<String> {
+    pub(crate) fn render(
+        &self,
+        actor: &Actor,
+        now: i64,
+        budget_bytes: usize,
+        own_source_id: &SourceId,
+    ) -> Option<String> {
         let cap = budget_bytes.min(MAX_AWARENESS_BYTES);
         if cap < 64 {
             return None;
@@ -157,9 +168,14 @@ impl AwarenessSnapshot {
                         );
                     }
                     if pending.len() > MAX_AWARENESS_JOBS {
+                        let list_cap = encode_remote_capability_name(
+                            own_source_id,
+                            SCHEDULER_JOBS_GROUP,
+                            TOOL_JOBS_LIST,
+                        );
                         let _ = writeln!(
                             out,
-                            "- ... and {} more active schedules (call ext_scheduler_jobs__list to inspect)",
+                            "- ... and {} more active schedules (call {list_cap} to inspect)",
                             pending.len() - MAX_AWARENESS_JOBS
                         );
                     }
@@ -348,6 +364,13 @@ impl SchedulerEngine {
         self.config_revision.load(Ordering::Relaxed)
     }
 
+    /// Returns the authoritative Extension Plane `SourceId` for this scheduler instance.
+    #[inline]
+    #[must_use]
+    pub(crate) fn own_source_id(&self) -> &SourceId {
+        &self.own_source_id
+    }
+
     /// Returns the last observed real external Foreground activity timestamp in ms, if any.
     #[must_use]
     pub(crate) fn last_external_fg_activity_ms(&self) -> Option<i64> {
@@ -375,7 +398,7 @@ impl SchedulerEngine {
             .awareness
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.render(actor, now, remaining_bytes)
+        guard.render(actor, now, remaining_bytes, &self.own_source_id)
     }
 
     /// Applies a host-managed declarative `[config]` snapshot, reconciling managed Heartbeat and
@@ -539,6 +562,29 @@ impl SchedulerEngine {
         self.reconcile_managed_heartbeat_locked(cfg).await
     }
 
+    fn link_heartbeat_prompt(&self, raw_prompt: &str) -> String {
+        let namespaced_jobs_group =
+            namespace_remote_group(&self.own_source_id, SCHEDULER_JOBS_GROUP);
+        let linked = link_capability_template(
+            raw_prompt,
+            &namespaced_jobs_group,
+            &[
+                TOOL_JOBS_CREATE,
+                TOOL_JOBS_LIST,
+                TOOL_JOBS_UPDATE,
+                TOOL_JOBS_CANCEL,
+            ],
+        );
+        if !linked.unresolved.is_empty() {
+            warn!(
+                source_id = %self.own_source_id,
+                unresolved = ?linked.unresolved,
+                "unresolved capability template symbols in heartbeat prompt"
+            );
+        }
+        linked.text
+    }
+
     async fn reconcile_managed_heartbeat_locked(&self, cfg: &SchedulerRuntimeConfig) -> Result<()> {
         let now = now_ms();
         let existing = self
@@ -565,7 +611,7 @@ impl SchedulerEngine {
             tz: tz_name,
         };
         let desired_target = TargetSpec::Foreground {
-            prompt: cfg.effective_heartbeat_prompt().to_owned(),
+            prompt: self.link_heartbeat_prompt(cfg.effective_heartbeat_prompt()),
         };
 
         if let Some(mut job) = existing {
@@ -597,7 +643,7 @@ impl SchedulerEngine {
         let record = JobRecord {
             id: next_job_id(),
             owner_scope: OWNER_SCOPE_SYSTEM.to_owned(),
-            created_by_actor: "ext:scheduler".to_owned(),
+            created_by_actor: self.own_source_id.as_str().to_owned(),
             key: Some(HEARTBEAT_JOB_KEY.to_owned()),
             title: "Proactive Heartbeat".to_owned(),
             status: JobStatus::Active,
@@ -1416,6 +1462,7 @@ impl SchedulerEngine {
                     fired_at_ms,
                     reason,
                     signal_summary,
+                    &self.own_source_id,
                 );
                 let req = BotTalkRequest {
                     bot_id: bot_id.clone(),
@@ -1449,6 +1496,7 @@ impl SchedulerEngine {
                     fired_at_ms,
                     reason,
                     signal_summary,
+                    &self.own_source_id,
                 );
                 let mut layers = BTreeMap::new();
                 if groups.is_some() || skills.is_some() {
@@ -1666,7 +1714,10 @@ impl SchedulerEngine {
         if cfg.quiet_hours_enabled && quiet_active {
             match job.quiet_policy {
                 Some(QuietPolicy::RunSilent) => {
-                    out.push_str("quiet_hours: active (run_silent: do NOT call send() for non-urgent notifications; perform background prep only)\n");
+                    let _ = writeln!(
+                        out,
+                        "quiet_hours: active (run_silent: do NOT call {KERNEL_CAPABILITY_SEND}() for non-urgent notifications; perform background prep only)"
+                    );
                 }
                 Some(QuietPolicy::Bypass) => {
                     out.push_str("quiet_hours: active (bypass: explicit user alarm overriding quiet hours)\n");
@@ -2669,9 +2720,15 @@ impl SchedulerEngine {
                 )
                 .await
             }
-            TargetSpec::Bot { .. } | TargetSpec::EphemeralBot { .. } => {
-                render_bot_message(&job, &tz, now, now, FiredReason::ManualTrigger, None)
-            }
+            TargetSpec::Bot { .. } | TargetSpec::EphemeralBot { .. } => render_bot_message(
+                &job,
+                &tz,
+                now,
+                now,
+                FiredReason::ManualTrigger,
+                None,
+                &self.own_source_id,
+            ),
             TargetSpec::Signal { slug, data } => {
                 let preview = json!({
                     "signal": format!("{SIGNAL_TICK_PREFIX}{slug}"),
@@ -2988,6 +3045,7 @@ fn render_bot_message(
     fired_at_ms: i64,
     reason: FiredReason,
     signal_summary: Option<&Value>,
+    own_source_id: &SourceId,
 ) -> String {
     let prompt = match &job.target {
         TargetSpec::Bot { prompt, .. } | TargetSpec::EphemeralBot { prompt, .. } => prompt.as_str(),
@@ -3015,7 +3073,10 @@ fn render_bot_message(
         format_rfc3339_in_tz(scheduled_for_ms, tz)
     );
     let _ = writeln!(out, "fired_at: {}", format_rfc3339_in_tz(fired_at_ms, tz));
-    out.push_str("note: [source: ext:scheduler] is a stateless alarm and does NOT read or forward your final reply. Use talk(to: \"foreground\", parts: [...]) whenever you need to report findings or completion.\n");
+    let _ = writeln!(
+        out,
+        "note: [source: {own_source_id}] is a stateless alarm and does NOT read or forward your final reply. Use {KERNEL_CAPABILITY_TALK}(to: \"foreground\", parts: [...]) whenever you need to report findings or completion."
+    );
     if let Some(sig) = signal_summary {
         out.push_str("<trigger_signal_payload>\n");
         out.push_str(&truncate_json_for_prompt(

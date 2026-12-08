@@ -16,7 +16,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use proto::capability::{AgentExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy};
+use proto::capability::{
+    AgentExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy, encode_remote_capability_name,
+};
 use proto::event::{Event, EventKind, EventStream, Part, Source};
 use proto::hook::{
     BeforeInferOutput, BeforeInferPayload, HookFailurePolicy, HookInput, HookMeta, HookOutput,
@@ -71,6 +73,9 @@ const MAX_DRILL_DOWN_EVENTS: usize = 100;
 pub struct MemoryManagerInit {
     /// Path to `memory.db` surfaced in `memory.status`.
     pub db_path: PathBuf,
+    /// Authoritative Extension Plane `SourceId` (e.g. `ext:memory`) when known, used to render
+    /// exact wire capability names in runtime error diagnostics.
+    pub own_source_id: Option<SourceId>,
     /// Persistence and search backend (`SqliteBackend` by default).
     pub backend: Arc<dyn MemoryBackend>,
     /// Dense embedding provider (`LocalOnnxEmbedder` in production, deterministic mocks in tests).
@@ -92,6 +97,7 @@ pub struct MemoryManagerInit {
 /// Top-level cognitive memory extension runtime implementing [`sdk::ExtensionHandler`].
 pub struct MemoryManager {
     db_path: PathBuf,
+    own_source_id: Option<SourceId>,
     backend: Arc<dyn MemoryBackend>,
     embedder: Arc<dyn Embedder>,
     reranker: Arc<dyn Reranker>,
@@ -131,6 +137,7 @@ impl MemoryManager {
         let live_config = init.fallback_config.clone();
         Self {
             db_path: init.db_path,
+            own_source_id: init.own_source_id,
             backend: init.backend,
             embedder: init.embedder,
             reranker: init.reranker,
@@ -177,7 +184,7 @@ impl MemoryManager {
         let slots: Arc<dyn SlotPublisher> = Arc::new(GatewaySlotPublisher::new(omachine.clone()));
         let observer = Arc::new(WarmObserver::spawn(WarmObserverInit {
             omachine: omachine.clone(),
-            own_source_id,
+            own_source_id: own_source_id.clone(),
             backend: Arc::clone(&backend),
             acl: Arc::clone(&acl),
             embedder: Arc::clone(&embedder) as Arc<dyn Embedder>,
@@ -199,6 +206,7 @@ impl MemoryManager {
         }));
         Self::new(MemoryManagerInit {
             db_path,
+            own_source_id: Some(own_source_id),
             backend,
             embedder,
             reranker,
@@ -282,10 +290,9 @@ impl MemoryManager {
                 "Long-term cognitive memory: recall facts/decisions/preferences, drill down into exact tape events, record explicit memories, and (Foreground only) forget stale memories."
                     .to_owned(),
             ),
-            instructions: Some(
-                "Use memory__recall for deeper search beyond automatic recalled_memory snippets, memory__drill_down(memory_id) to inspect exact original transcript events, and memory__remember to persist durable facts into an allowed bank. Note: memory__forget is restricted strictly to Foreground."
-                    .to_owned(),
-            ),
+            instructions: Some(format!(
+                "Use `{{{{tool:{TOOL_RECALL}}}}}` for deeper search beyond automatic `<recalled_memory>` snippets, `{{{{tool:{TOOL_DRILL_DOWN}}}}}` (`memory_id`) to inspect exact original transcript events, and `{{{{tool:{TOOL_REMEMBER}}}}}` to persist durable facts into an allowed bank. Note: `{{{{tool:{TOOL_FORGET}}}}}` is restricted strictly to Foreground."
+            )),
             entries: vec![
                 CapabilitySpec {
                     name: TOOL_RECALL.to_owned(),
@@ -720,9 +727,13 @@ impl MemoryManager {
     ) -> Result<Vec<Part>> {
         let actor = require_actor(ctx)?;
         if !matches!(actor, Actor::Foreground) {
-            return Err(MemoryError::Unauthorized(
-                "memory__forget is restricted strictly to Foreground".to_owned(),
-            ));
+            let cap_name = self.own_source_id.as_ref().map_or_else(
+                || TOOL_FORGET.to_owned(),
+                |src| encode_remote_capability_name(src, MEMORY_CAPABILITY_GROUP, TOOL_FORGET),
+            );
+            return Err(MemoryError::Unauthorized(format!(
+                "{cap_name} is restricted strictly to Foreground"
+            )));
         }
         let req: MemoryForgetRequest = decode_args(TOOL_FORGET, args)?;
         let response = self.execute_forget(req, Some(ctx)).await?;

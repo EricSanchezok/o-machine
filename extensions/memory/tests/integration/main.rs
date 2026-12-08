@@ -422,6 +422,7 @@ fn build_test_manager(
     });
     Arc::new(MemoryManager::new(MemoryManagerInit {
         db_path,
+        own_source_id: Some(ext_source.clone()),
         backend: backend as Arc<dyn om_ext_memory::MemoryBackend>,
         embedder: embedder as Arc<dyn Embedder>,
         reranker,

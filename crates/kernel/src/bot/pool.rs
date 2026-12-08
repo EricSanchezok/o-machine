@@ -30,7 +30,7 @@ use crate::hook::HookRegistry;
 use crate::oracle::{Context, GenerateRequest, InferCaller, InferDelta, ModelSpec, Oracle};
 use crate::runtime::{
     Envelope, LiveConfig, LiveConfigSnapshot, PriorityInbox, TurnDeps, TurnHost, TurnOutcome,
-    format_source_header, prepend_attribution, run_turn, validate_non_empty_parts,
+    TurnSurface, format_source_header, prepend_attribution, run_turn, validate_non_empty_parts,
 };
 use crate::signal::SignalBus;
 use crate::skill::SkillRegistry;
@@ -1028,18 +1028,13 @@ impl BotPool {
             });
         }
         let turn_start_id = initial_events.first().map_or(u64::MAX, |e| e.id);
-        let group_instructions = self
-            .capabilities
-            .bot_group_instructions_for(&host.record.policy);
-        let skills = self.skills.summaries_for_policy(Some(&host.record.policy));
+        let surface =
+            TurnSurface::for_bot(&host.record.policy, &self.capabilities, &self.skills, &cfg);
 
         let (mut ctx, next_media_watermark) = build_bot_context(BotContextBuild {
             record: &host.record,
             model: &model_spec,
-            group_instructions: &group_instructions,
-            skills: &skills,
-            static_slots: &cfg.static_slots,
-            max_static_bytes: cfg.max_static_slot_bytes,
+            surface: &surface,
             hooks: self.hooks.as_ref(),
             max_dynamic_bytes: cfg.max_dynamic_hook_bytes,
             media_pruned_through_id: self.media_watermark(bot_id),
@@ -1058,11 +1053,10 @@ impl BotPool {
         self.record_media_watermark(bot_id, next_media_watermark);
         host.media_pruned_through_id = next_media_watermark;
 
-        let bot_specs = self.capabilities.bot_capabilities_for(&host.record.policy);
         let bot_policy = host.record.policy.clone();
         let deps = TurnDeps {
             model: bot_model,
-            capability_specs: &bot_specs,
+            capability_specs: &surface.capabilities,
             bot_policy: Some(&bot_policy),
             budget: cfg.bot_default_budget.clone(),
             capability_idle_timeout: cfg.capability_idle_timeout,

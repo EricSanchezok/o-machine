@@ -988,3 +988,78 @@ async fn popup_attribution_upload_blob_download_and_handoff_hibernation_protecti
     assert_eq!(report2.stopped_instances.len(), 1);
     Ok(())
 }
+
+#[test]
+fn browser_capability_groups_link_cleanly_across_multi_instance_sources() -> TestResult {
+    use om_ext_browser::BrowserManager;
+    use om_ext_browser::contract::{
+        TOOL_ACT, TOOL_DOWNLOAD, TOOL_HANDOFF, TOOL_INSPECT, TOOL_OPEN, TOOL_SNAPSHOT,
+    };
+    use proto::SourceId;
+    use proto::capability::{
+        KERNEL_CAPABILITY_READ_BLOB, encode_remote_capability_name, link_capability_template,
+        link_schema_descriptions, namespace_remote_group,
+    };
+
+    let tmp = tempdir()?;
+    let layout = BrowserLayout::ensure(tmp.path())?;
+    let master = BrowserMasterKey::load_or_init(&layout.default_master_key_path(), true)?;
+    let vault = Arc::new(BrowserCredentialVault::open_with_key(
+        layout.credentials_vault_path(),
+        master,
+    )?);
+    let backend = MockBackend::new();
+    let cfg = BrowserConfig::new(tmp.path());
+    let manager = BrowserManager::new_with_backend(cfg, layout, vault, backend, None)?;
+
+    for raw_source in ["ext:browser", "ext:browser-mac"] {
+        let source_id = SourceId::new(raw_source)?;
+        for group in manager.capability_groups() {
+            let namespaced = namespace_remote_group(&source_id, &group.name);
+            let raw_names: Vec<&str> = group.entries.iter().map(|e| e.name.as_str()).collect();
+
+            let claim = group.claim.as_deref().ok_or("missing claim")?;
+            let linked_claim = link_capability_template(claim, &namespaced, &raw_names);
+            assert!(linked_claim.unresolved.is_empty());
+            assert!(linked_claim.text.contains(&namespaced));
+
+            let inst = group
+                .instructions
+                .as_deref()
+                .ok_or("missing instructions")?;
+            let linked_inst = link_capability_template(inst, &namespaced, &raw_names);
+            assert!(
+                linked_inst.unresolved.is_empty(),
+                "browser instructions unresolved: {:?}",
+                linked_inst.unresolved
+            );
+            for tool in [
+                TOOL_OPEN,
+                TOOL_SNAPSHOT,
+                TOOL_ACT,
+                TOOL_HANDOFF,
+                TOOL_INSPECT,
+            ] {
+                let expected = encode_remote_capability_name(&source_id, &group.name, tool);
+                assert!(
+                    linked_inst.text.contains(&expected),
+                    "expected '{expected}' in linked instructions: {}",
+                    linked_inst.text
+                );
+            }
+
+            for entry in &group.entries {
+                let desc = link_capability_template(&entry.description, &namespaced, &raw_names);
+                assert!(desc.unresolved.is_empty());
+                if entry.name == TOOL_DOWNLOAD {
+                    assert!(desc.text.contains(KERNEL_CAPABILITY_READ_BLOB));
+                }
+                let mut schema = entry.params_schema.clone();
+                let schema_unresolved =
+                    link_schema_descriptions(&mut schema, &namespaced, &raw_names);
+                assert!(schema_unresolved.is_empty());
+            }
+        }
+    }
+    Ok(())
+}

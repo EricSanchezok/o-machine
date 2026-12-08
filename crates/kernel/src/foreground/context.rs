@@ -6,34 +6,26 @@
 //! `Zone 1` summary, `Zone 2` `Timeline::Foreground` history, and `Zone 3` dynamic/live tail).
 
 use proto::event::{Event, EventKind, Part, Source};
-use proto::skill::SkillSummary;
 use serde_json::json;
 
 use crate::cancel::CancelToken;
-use crate::capability::GroupClaim;
 use crate::clock::Clock;
 use crate::error::Result;
 use crate::foreground::compactor::ForegroundCompaction;
+use crate::foreground::prompt::compose_foreground_system;
 use crate::hook::{Actor, BeforeInferParams, HookRegistry, run_before_infer};
 use crate::oracle::{Context, ModelSpec};
 use crate::runtime::{
-    StaticSlot, advance_cold_media_watermark, align_context_items, append_static_slots,
-    archived_summary_event, prune_event_media,
+    TurnSurface, advance_cold_media_watermark, align_context_items, archived_summary_event,
+    prune_event_media,
 };
 use crate::store::{BotSummary, EventStore, Timeline, load_uncompacted_events};
 use crate::telemetry::Telemetry;
 
-/// Compile-time neutral core protocol anchored in `Foreground Zone 0A`.
-pub(crate) const FOREGROUND_KERNEL_PROTOCOL: &str =
-    include_str!("../../prompts/foreground_kernel_protocol.md").trim_ascii();
-
 /// Input bundle for [`build_foreground_context`].
 pub(crate) struct ForegroundContextBuild<'a> {
     pub(crate) model: &'a ModelSpec,
-    pub(crate) bot_claims: &'a [GroupClaim],
-    pub(crate) skills: &'a [SkillSummary],
-    pub(crate) static_slots: &'a [StaticSlot],
-    pub(crate) max_static_bytes: usize,
+    pub(crate) surface: &'a TurnSurface,
     pub(crate) compaction: Option<&'a ForegroundCompaction>,
     pub(crate) media_pruned_through_id: u64,
     pub(crate) media_cache_ttl_ms: i64,
@@ -51,23 +43,12 @@ pub(crate) struct ForegroundContextBuild<'a> {
     pub(crate) clock: &'a dyn Clock,
 }
 
-/// Projects Foreground's 4-zone, 7-slot [`Context`] and returns the updated monotonic
-/// `media_pruned_through_id` watermark.
+/// Projects Foreground's 4-zone [`Context`] from `params.surface` and returns the updated
+/// monotonic `media_pruned_through_id` watermark.
 pub(crate) async fn build_foreground_context(
     params: ForegroundContextBuild<'_>,
 ) -> Result<(Context, u64)> {
-    let fg_slots: Vec<StaticSlot> = params
-        .static_slots
-        .iter()
-        .filter(|slot| slot.exposure.allows_foreground())
-        .cloned()
-        .collect();
-    let system = build_foreground_system_zone(
-        params.bot_claims,
-        params.skills,
-        &fg_slots,
-        params.max_static_bytes,
-    );
+    let system = compose_foreground_system(params.surface);
 
     let mut items = Vec::new();
 
@@ -163,41 +144,6 @@ pub(crate) async fn rebuild_foreground_items_after_compaction(
     }
     align_context_items(items);
     Ok(())
-}
-
-fn build_foreground_system_zone(
-    bot_claims: &[GroupClaim],
-    skills: &[SkillSummary],
-    static_slots: &[StaticSlot],
-    max_static_bytes: usize,
-) -> Vec<Part> {
-    let mut system = vec![Part::text(FOREGROUND_KERNEL_PROTOCOL)];
-
-    if !bot_claims.is_empty() {
-        let mut claims_block = String::from("# Delegatable Bot Capability Groups");
-        for item in bot_claims {
-            claims_block.push_str("\n- ");
-            claims_block.push_str(&item.group);
-            claims_block.push_str(": ");
-            claims_block.push_str(&item.claim);
-        }
-        system.push(Part::text(claims_block));
-    }
-
-    if !skills.is_empty() {
-        let mut skills_block = String::from("# Delegatable Bot Skills");
-        for item in skills {
-            skills_block.push_str("\n- ");
-            skills_block.push_str(&item.name);
-            skills_block.push_str(": ");
-            skills_block.push_str(&item.description);
-        }
-        system.push(Part::text(skills_block));
-    }
-
-    append_static_slots(&mut system, static_slots, max_static_bytes);
-
-    system
 }
 
 fn project_foreground_event(ev: Event, media_pruned_through_id: u64) -> EventKind {

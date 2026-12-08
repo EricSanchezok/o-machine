@@ -210,3 +210,96 @@ fn pure_validators_and_payload_matcher_enforce_bounds() -> TestResult {
     assert!(payload_matches(&payload, None));
     Ok(())
 }
+
+#[test]
+fn scheduler_capability_groups_and_heartbeat_prompt_link_cleanly_without_cross_ext_hardcodes()
+-> TestResult {
+    use om_ext_scheduler::{
+        DEFAULT_HEARTBEAT_PROMPT, SCHEDULER_JOBS_GROUP, SCHEDULER_WAKE_GROUP, SchedulerManager,
+        TOOL_JOBS_CANCEL, TOOL_JOBS_CREATE, TOOL_JOBS_LIST, TOOL_JOBS_UPDATE, TOOL_WAKE_SET,
+    };
+    use proto::capability::{
+        KERNEL_CAPABILITY_SEND, KERNEL_CAPABILITY_SPAWN, KERNEL_CAPABILITY_TALK,
+        encode_remote_capability_name, link_capability_template, link_schema_descriptions,
+        namespace_remote_group,
+    };
+
+    for raw_source in ["ext:scheduler", "ext:scheduler-work"] {
+        let source_id = SourceId::new(raw_source)?;
+        for group in SchedulerManager::capability_groups() {
+            let namespaced = namespace_remote_group(&source_id, &group.name);
+            let raw_names: Vec<&str> = group.entries.iter().map(|e| e.name.as_str()).collect();
+
+            if let Some(claim) = &group.claim {
+                let linked = link_capability_template(claim, &namespaced, &raw_names);
+                assert!(linked.unresolved.is_empty());
+            }
+            let inst = group
+                .instructions
+                .as_deref()
+                .ok_or("missing instructions")?;
+            let linked_inst = link_capability_template(inst, &namespaced, &raw_names);
+            assert!(
+                linked_inst.unresolved.is_empty(),
+                "group '{}' unresolved: {:?}",
+                group.name,
+                linked_inst.unresolved
+            );
+            if group.name == SCHEDULER_JOBS_GROUP {
+                let create_wire = encode_remote_capability_name(
+                    &source_id,
+                    SCHEDULER_JOBS_GROUP,
+                    TOOL_JOBS_CREATE,
+                );
+                assert!(linked_inst.text.contains(&create_wire));
+                assert!(linked_inst.text.contains(KERNEL_CAPABILITY_SEND));
+            } else if group.name == SCHEDULER_WAKE_GROUP {
+                let set_wire =
+                    encode_remote_capability_name(&source_id, SCHEDULER_WAKE_GROUP, TOOL_WAKE_SET);
+                assert!(linked_inst.text.contains(&set_wire));
+                assert!(linked_inst.text.contains(KERNEL_CAPABILITY_TALK));
+                assert!(!linked_inst.text.contains("[source: ext:scheduler]"));
+            }
+
+            for entry in &group.entries {
+                let desc = link_capability_template(&entry.description, &namespaced, &raw_names);
+                assert!(desc.unresolved.is_empty());
+                let mut schema = entry.params_schema.clone();
+                let schema_unresolved =
+                    link_schema_descriptions(&mut schema, &namespaced, &raw_names);
+                assert!(schema_unresolved.is_empty());
+            }
+        }
+
+        let jobs_ns = namespace_remote_group(&source_id, SCHEDULER_JOBS_GROUP);
+        let linked_hb = link_capability_template(
+            DEFAULT_HEARTBEAT_PROMPT,
+            &jobs_ns,
+            &[
+                TOOL_JOBS_CREATE,
+                TOOL_JOBS_LIST,
+                TOOL_JOBS_UPDATE,
+                TOOL_JOBS_CANCEL,
+            ],
+        );
+        assert!(
+            linked_hb.unresolved.is_empty(),
+            "heartbeat unresolved: {:?}",
+            linked_hb.unresolved
+        );
+        let create_wire =
+            encode_remote_capability_name(&source_id, SCHEDULER_JOBS_GROUP, TOOL_JOBS_CREATE);
+        assert!(linked_hb.text.contains(&create_wire));
+        assert!(linked_hb.text.contains(KERNEL_CAPABILITY_SEND));
+        assert!(linked_hb.text.contains(KERNEL_CAPABILITY_SPAWN));
+        // Zero cross-extension hardcodes!
+        for forbidden in ["self_private", "memory__recall", "`browser`", "`workspace`"] {
+            assert!(
+                !linked_hb.text.contains(forbidden),
+                "heartbeat prompt must not hardcode '{forbidden}': {}",
+                linked_hb.text
+            );
+        }
+    }
+    Ok(())
+}

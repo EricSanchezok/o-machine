@@ -28,7 +28,7 @@ use crate::hook::HookRegistry;
 use crate::oracle::{Context, InferCaller, InferDelta, ModelSpec, Oracle};
 use crate::runtime::{
     Envelope, LiveConfig, LiveConfigSnapshot, PriorityInbox, TurnDeps, TurnHost, TurnOutcome,
-    run_turn,
+    TurnSurface, run_turn,
 };
 use crate::signal::SignalBus;
 use crate::skill::SkillRegistry;
@@ -238,18 +238,14 @@ impl ForegroundDriver {
         let initial_events = host.persist_envelopes(initial_envelopes).await?;
         let turn_start_id = initial_events.first().map_or(u64::MAX, |e| e.id);
         let compaction = self.compactor.load().await?;
-        let bot_claims = self.capabilities.bot_group_claims();
-        let skills = self.skills.list_summaries();
+        let surface = TurnSurface::for_foreground(&self.capabilities, &self.skills, cfg);
         let active_sources = self.gateway.active_sources();
         let bots_roster = self.bots.roster_snapshot();
         let media_cache_ttl_ms = i64::try_from(cfg.media_cache_ttl.as_millis()).unwrap_or(i64::MAX);
 
         let (mut ctx, next_media_watermark) = build_foreground_context(ForegroundContextBuild {
             model: &model_spec,
-            bot_claims: &bot_claims,
-            skills: &skills,
-            static_slots: &cfg.static_slots,
-            max_static_bytes: cfg.max_static_slot_bytes,
+            surface: &surface,
             compaction: compaction.as_ref(),
             media_pruned_through_id: self.media_pruned_through_id.load(Ordering::Acquire),
             media_cache_ttl_ms,
@@ -271,10 +267,9 @@ impl ForegroundDriver {
             .fetch_max(next_media_watermark, Ordering::AcqRel);
         host.media_pruned_through_id = next_media_watermark;
 
-        let foreground_specs = self.capabilities.foreground_capabilities();
         let deps = TurnDeps {
             model: &cfg.default_model,
-            capability_specs: &foreground_specs,
+            capability_specs: &surface.capabilities,
             bot_policy: None,
             budget: RunBudget::default(),
             capability_idle_timeout: cfg.capability_idle_timeout,

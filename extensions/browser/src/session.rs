@@ -1527,7 +1527,7 @@ impl SessionManager {
             .and_then(|a| a.active_tab.clone())
             .ok_or_else(|| {
                 BrowserError::NotFound(
-                    "no active browser tab for this actor; call browser__open first".to_owned(),
+                    "no active browser tab for this actor; open a tab first".to_owned(),
                 )
             })
     }

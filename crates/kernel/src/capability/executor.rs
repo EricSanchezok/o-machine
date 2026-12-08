@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use proto::capability::{CapabilityCall, InterruptPolicy};
+use proto::capability::{CapabilityCall, InterruptPolicy, KERNEL_CAPABILITY_READ_BLOB};
 use proto::event::{EventKind, Part};
 use proto::hook::{AfterCapabilityPayload, BeforeCapabilityPayload};
 use proto::policy::BotPolicy;
@@ -19,7 +19,7 @@ use tokio::task::JoinSet;
 
 use crate::cancel::CancelToken;
 use crate::capability::guard::run_with_idle_timeout;
-use crate::capability::offload::{ReadBlobCapability, offload_oversized_parts};
+use crate::capability::offload::offload_oversized_parts;
 use crate::capability::registry::{
     Caller, Capability, CapabilityRegistry, InvokeContext, ResolvedCapability,
 };
@@ -435,7 +435,7 @@ async fn finalize_call_outcome(
     };
 
     deps.metrics.record_capability_outcome(is_error);
-    let bounded = if encoded_name == ReadBlobCapability::NAME {
+    let bounded = if encoded_name == KERNEL_CAPABILITY_READ_BLOB {
         parts
     } else {
         offload_oversized_parts(

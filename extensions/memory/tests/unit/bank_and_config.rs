@@ -178,3 +178,61 @@ fn vector_codec_normalizes_and_round_trips_f32_le() -> TestResult {
     assert!(decode_f32_le(&[1, 2, 3]).is_none());
     Ok(())
 }
+
+#[test]
+fn memory_capability_groups_link_cleanly_for_default_and_custom_sources() -> TestResult {
+    use om_ext_memory::{
+        MEMORY_CAPABILITY_GROUP, MemoryManager, TOOL_DRILL_DOWN, TOOL_FORGET, TOOL_RECALL,
+        TOOL_REMEMBER,
+    };
+    use proto::SourceId;
+    use proto::capability::{
+        encode_remote_capability_name, link_capability_template, link_schema_descriptions,
+        namespace_remote_group,
+    };
+
+    for raw_source in ["ext:memory", "ext:memory-prod"] {
+        let source_id = SourceId::new(raw_source)?;
+        for group in MemoryManager::capability_groups() {
+            let namespaced = namespace_remote_group(&source_id, &group.name);
+            let raw_names: Vec<&str> = group.entries.iter().map(|e| e.name.as_str()).collect();
+
+            if let Some(claim) = &group.claim {
+                let linked = link_capability_template(claim, &namespaced, &raw_names);
+                assert!(
+                    linked.unresolved.is_empty(),
+                    "claim unresolved: {:?}",
+                    linked.unresolved
+                );
+            }
+            let inst = group
+                .instructions
+                .as_deref()
+                .ok_or("missing memory instructions")?;
+            let linked_inst = link_capability_template(inst, &namespaced, &raw_names);
+            assert!(
+                linked_inst.unresolved.is_empty(),
+                "instructions unresolved: {:?}",
+                linked_inst.unresolved
+            );
+            for tool in [TOOL_RECALL, TOOL_DRILL_DOWN, TOOL_REMEMBER, TOOL_FORGET] {
+                let expected =
+                    encode_remote_capability_name(&source_id, MEMORY_CAPABILITY_GROUP, tool);
+                assert!(
+                    linked_inst.text.contains(&expected),
+                    "expected '{expected}' in linked instructions: {}",
+                    linked_inst.text
+                );
+            }
+            for entry in &group.entries {
+                let desc = link_capability_template(&entry.description, &namespaced, &raw_names);
+                assert!(desc.unresolved.is_empty());
+                let mut schema = entry.params_schema.clone();
+                let schema_unresolved =
+                    link_schema_descriptions(&mut schema, &namespaced, &raw_names);
+                assert!(schema_unresolved.is_empty());
+            }
+        }
+    }
+    Ok(())
+}

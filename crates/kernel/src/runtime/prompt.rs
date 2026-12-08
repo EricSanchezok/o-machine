@@ -1,0 +1,129 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Shared deterministic static-zone prompt renderers (`Zone 0` / `Zone B0`) preserving
+//! byte-identical prefix KV-caching across Foreground and `Bot` turns.
+
+use std::fmt::Write as _;
+
+use proto::capability::{
+    GroupClaim, GroupInstructions, KERNEL_CAPABILITY_PATCH_BOT, KERNEL_CAPABILITY_SPAWN,
+};
+use proto::event::Part;
+use proto::runtime::StaticSlot;
+use proto::skill::SkillSummary;
+
+use crate::runtime::TurnSurface;
+
+/// Maximum per-group capability names listed verbatim in a `# Capability Group Instructions`
+/// subheading before collapsing to a compact `prefix: <group>__*, N capabilities` summary.
+const MAX_INLINE_GROUP_CAPABILITIES: usize = 12;
+
+/// Renders `# Capability Group Instructions` symmetrically for Foreground and `Bot`s.
+#[must_use]
+pub(crate) fn render_capability_group_instructions(
+    group_instructions: &[GroupInstructions],
+) -> Option<Part> {
+    if group_instructions.is_empty() {
+        return None;
+    }
+
+    let mut out = String::from("# Capability Group Instructions");
+    for item in group_instructions {
+        out.push_str("\n\n## Group: ");
+        out.push_str(&item.group);
+        if !item.capabilities.is_empty() {
+            if item.capabilities.len() <= MAX_INLINE_GROUP_CAPABILITIES {
+                let _ = write!(out, " (capabilities: {})", item.capabilities.join(", "));
+            } else {
+                let _ = write!(
+                    out,
+                    " (prefix: {}__*, {} capabilities)",
+                    item.group,
+                    item.capabilities.len()
+                );
+            }
+        }
+        out.push('\n');
+        out.push_str(&item.instructions);
+    }
+    Some(Part::text(out))
+}
+
+/// Renders `# Delegatable Bot Capability Groups` for Foreground, annotating groups that are also
+/// mounted directly on Foreground (`AgentExposure::Both`).
+#[must_use]
+pub(crate) fn render_delegatable_capability_groups(
+    bot_claims: &[GroupClaim],
+    surface: &TurnSurface,
+) -> Option<Part> {
+    if bot_claims.is_empty() {
+        return None;
+    }
+
+    let mut out = format!(
+        "# Delegatable Bot Capability Groups\nPass these exact group names in `{KERNEL_CAPABILITY_SPAWN}` or `{KERNEL_CAPABILITY_PATCH_BOT}` (`groups`) to scope a Bot's capabilities:"
+    );
+    for item in bot_claims {
+        out.push_str("\n- ");
+        out.push_str(&item.group);
+        if surface.has_group(&item.group) {
+            out.push_str(" [also mounted directly]");
+        }
+        out.push_str(": ");
+        out.push_str(&item.claim);
+    }
+    Some(Part::text(out))
+}
+
+/// Renders a static Skills catalog section (`# Delegatable Bot Skills` or `# Available Skills`).
+#[must_use]
+pub(crate) fn render_skills_section(
+    heading: &str,
+    guidance: Option<&str>,
+    skills: &[SkillSummary],
+) -> Option<Part> {
+    if skills.is_empty() {
+        return None;
+    }
+
+    let mut out = String::from(heading);
+    if let Some(line) = guidance.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push('\n');
+        out.push_str(line);
+    }
+    for item in skills {
+        out.push_str("\n- ");
+        out.push_str(&item.name);
+        out.push_str(": ");
+        out.push_str(&item.description);
+    }
+    Some(Part::text(out))
+}
+
+/// Appends non-empty [`StaticSlot`] blocks into `system` within the `max_static_bytes` UTF-8 budget.
+///
+/// Renders in two deterministic lexicographical passes to preserve prefix KV-caching while ensuring
+/// operator-owned slots (`!slot_id.starts_with("ext:")`, e.g. `persona`, `rules`, `style`) are
+/// never starved or evicted by extension-owned `ext:<id>:*` slots.
+pub(crate) fn append_static_slots(
+    system: &mut Vec<Part>,
+    static_slots: &[StaticSlot],
+    max_static_bytes: usize,
+) {
+    let mut used = 0_usize;
+    for pass_ext in [false, true] {
+        for slot in static_slots {
+            if slot.slot_id.starts_with("ext:") != pass_ext {
+                continue;
+            }
+            let text = slot.content.trim();
+            if text.is_empty() || used.saturating_add(text.len()) > max_static_bytes {
+                continue;
+            }
+            used += text.len();
+            system.push(Part::text(text));
+        }
+    }
+}

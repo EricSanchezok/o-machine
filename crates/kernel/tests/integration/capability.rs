@@ -1374,3 +1374,341 @@ async fn context_overflow_triggers_stage0_media_pruning_before_compaction() -> T
     );
     Ok(())
 }
+
+fn register_linked_foreground_test_groups(h: &TestHarness) -> TestResult {
+    h.kernel.capabilities().register_group(
+        CapabilityGroupMeta {
+            name: "sched-jobs".to_owned(),
+            exposure: AgentExposure::Foreground,
+            claim: Some("Foreground-only scheduler".to_owned()),
+            instructions: Some(
+                "Use `{{tool:create}}` in `{{group}}` and call `{{builtin:send}}` when firing."
+                    .to_owned(),
+            ),
+        },
+        vec![Arc::new(StaticCapability {
+            spec: CapabilitySpec {
+                name: "create".to_owned(),
+                description: "Create a job in {{group}} via {{tool:create}}".to_owned(),
+                params_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "title": { "type": "string", "description": "Job title for {{tool:create}}" }
+                    }
+                }),
+                locks: Vec::new(),
+                interrupt_policy: InterruptPolicy::Cancel,
+            },
+            output: "created".to_owned(),
+        })],
+    )?;
+    h.kernel.capabilities().register_group(
+        CapabilityGroupMeta {
+            name: "shared-mem".to_owned(),
+            exposure: AgentExposure::Both,
+            claim: Some("Shared memory for {{group}}".to_owned()),
+            instructions: Some(
+                "Recall with `{{tool:recall}}`; keep foreign `{{user.name}}` intact.".to_owned(),
+            ),
+        },
+        vec![Arc::new(StaticCapability {
+            spec: simple_spec("recall"),
+            output: "recalled".to_owned(),
+        })],
+    )?;
+    h.kernel.capabilities().register_group(
+        CapabilityGroupMeta {
+            name: "empty-pack".to_owned(),
+            exposure: AgentExposure::Both,
+            claim: Some("EMPTY_PACK_CLAIM_SHOULD_NOT_APPEAR".to_owned()),
+            instructions: Some("EMPTY_PACK_INST_SHOULD_NOT_APPEAR".to_owned()),
+        },
+        Vec::new(),
+    )?;
+    let large_entries: Vec<Arc<dyn Capability>> = (0..13)
+        .map(|i| {
+            Arc::new(StaticCapability {
+                spec: simple_spec(&format!("op_{i:02}")),
+                output: "ok".to_owned(),
+            }) as Arc<dyn Capability>
+        })
+        .collect();
+    h.kernel.capabilities().register_group(
+        CapabilityGroupMeta {
+            name: "large-mcp".to_owned(),
+            exposure: AgentExposure::Foreground,
+            claim: None,
+            instructions: Some("Large group manual for `{{group}}`.".to_owned()),
+        },
+        large_entries,
+    )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn foreground_receives_linked_group_instructions_and_empty_groups_are_suppressed()
+-> TestResult {
+    let h = TestHarness::new();
+    register_linked_foreground_test_groups(&h)?;
+
+    let fg_instructions = h.kernel.capabilities().foreground_group_instructions();
+    assert_eq!(fg_instructions.len(), 3);
+    assert_eq!(fg_instructions[0].group, "large-mcp");
+    assert_eq!(fg_instructions[0].capabilities.len(), 13);
+    assert_eq!(fg_instructions[1].group, "sched-jobs");
+    assert_eq!(fg_instructions[1].capabilities, vec!["sched-jobs__create"]);
+    assert_eq!(
+        fg_instructions[1].instructions,
+        "Use `sched-jobs__create` in `sched-jobs` and call `send` when firing."
+    );
+
+    let (session, _rx) = h.connect_channel("cli:fg-inst", "cli", "tok-fg-inst")?;
+    send_text_frame(&h, &session, "fg-1", "check tools").await?;
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("ok 1")));
+    h.kernel.step().await?;
+
+    // Second turn must yield a byte-identical static `ctx.system` prefix (KV-Cache invariant).
+    send_text_frame(&h, &session, "fg-2", "check again").await?;
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("ok 2")));
+    h.kernel.step().await?;
+
+    let reqs = h.oracle.recorded_requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(
+        reqs[0].system, reqs[1].system,
+        "Foreground static system prompt must remain byte-identical across turns"
+    );
+
+    let fg_sys = concat_parts_text(&reqs[0].system);
+    assert!(fg_sys.contains("# Capability Group Instructions"));
+    assert!(fg_sys.contains("## Group: large-mcp (prefix: large-mcp__*, 13 capabilities)"));
+    assert!(fg_sys.contains("Large group manual for `large-mcp`."));
+    assert!(fg_sys.contains("## Group: sched-jobs (capabilities: sched-jobs__create)"));
+    assert!(fg_sys.contains("Use `sched-jobs__create` in `sched-jobs` and call `send`"));
+    assert!(fg_sys.contains("## Group: shared-mem (capabilities: shared-mem__recall)"));
+    assert!(fg_sys.contains("Recall with `shared-mem__recall`; keep foreign `{{user.name}}`"));
+    assert!(fg_sys.contains("- shared-mem [also mounted directly]: Shared memory for shared-mem"));
+    assert!(!fg_sys.contains("EMPTY_PACK_CLAIM_SHOULD_NOT_APPEAR"));
+    assert!(!fg_sys.contains("EMPTY_PACK_INST_SHOULD_NOT_APPEAR"));
+    assert!(!fg_sys.contains("Zone 0B"));
+    assert!(!fg_sys.contains("Timeline::Foreground"));
+
+    // Linked description & params_schema are visible in the registry snapshot as well.
+    let create_spec = h
+        .kernel
+        .capabilities()
+        .foreground_capabilities()
+        .iter()
+        .find(|s| s.name == "sched-jobs__create")
+        .cloned()
+        .ok_or("missing sched-jobs__create")?;
+    assert_eq!(
+        create_spec.description,
+        "Create a job in sched-jobs via sched-jobs__create"
+    );
+    assert_eq!(
+        create_spec.params_schema["properties"]["title"]["description"],
+        "Job title for sched-jobs__create"
+    );
+    Ok(())
+}
+
+fn sample_remote_ws_group() -> CapabilityGroup {
+    CapabilityGroup {
+        name: "ws".to_owned(),
+        exposure: AgentExposure::Bot,
+        claim: Some("Workspace {{group}}".to_owned()),
+        instructions: Some(
+            "Mount `{{group}}`: run `{{tool:exec}}` then follow up with `{{tool:proc}}`."
+                .to_owned(),
+        ),
+        entries: vec![
+            CapabilitySpec {
+                name: "exec".to_owned(),
+                description: "Run command; poll via {{tool:proc}}".to_owned(),
+                params_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "cmd": { "type": "string", "description": "Command for {{group}}" }
+                    }
+                }),
+                locks: Vec::new(),
+                interrupt_policy: InterruptPolicy::Cancel,
+            },
+            simple_spec("proc"),
+        ],
+    }
+}
+
+async fn connect_remote_ws_instance(
+    h: &TestHarness,
+    ext_slug: &str,
+    token: &str,
+) -> std::result::Result<
+    (
+        kernel::gateway::ExtensionSession,
+        tokio::sync::mpsc::Receiver<ExtensionServerFrame>,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    let ext_id = proto::ExtensionId::new(ext_slug)?;
+    let src_id = ext_id.source_id();
+    let mut perms = proto::ExtensionPermissions::minimal(ext_id);
+    perms.upcalls.insert(proto::UpcallKind::Capability);
+    h.kernel
+        .gateway()
+        .set_memory_token(token, kernel::gateway::TokenPolicy::extension(perms))?;
+    let (sess, rx, _) = h
+        .kernel
+        .gateway()
+        .connect_extension(
+            token,
+            ExtensionRegistration::new(Source::new(src_id, "extension"))
+                .with_capability_groups(vec![sample_remote_ws_group()]),
+        )
+        .await?;
+    Ok((sess, rx))
+}
+
+fn spawn_single_reply_remote_worker(
+    gw: Arc<kernel::gateway::Gateway>,
+    sess: kernel::gateway::ExtensionSession,
+    mut rx: tokio::sync::mpsc::Receiver<ExtensionServerFrame>,
+    tag: &'static str,
+) -> tokio::task::JoinHandle<kernel::gateway::ExtensionSession> {
+    tokio::spawn(async move {
+        let _ = rx.recv().await;
+        if let Some(ExtensionServerFrame::CapabilityInvoke {
+            call_id,
+            group,
+            name,
+            ..
+        }) = rx.recv().await
+        {
+            let reply = format!("{tag}:{group}:{name}");
+            let _ = gw
+                .handle_extension_frame(
+                    &sess,
+                    ExtensionClientFrame::CapabilityResult {
+                        call_id,
+                        parts: vec![Part::text(reply)],
+                        is_error: false,
+                    },
+                )
+                .await;
+        }
+        sess
+    })
+}
+
+#[tokio::test]
+async fn bot_prompt_adapts_to_policy_and_multi_instance_remote_linking_preserves_raw_wire_names()
+-> TestResult {
+    use std::collections::BTreeMap;
+
+    use kernel::bot::BotSender;
+    use proto::policy::{BotPolicy, BotPolicyLayer, CapabilitySelector, PolicyRule};
+
+    let h = TestHarness::new();
+    let (cloud_sess, _cloud_rx) =
+        connect_remote_ws_instance(&h, "ws-cloud", "tok-ws-cloud").await?;
+    let (mac_sess, mac_rx) = connect_remote_ws_instance(&h, "ws-mac", "tok-ws-mac").await?;
+    let mac_worker = spawn_single_reply_remote_worker(
+        Arc::clone(h.kernel.gateway()),
+        mac_sess,
+        mac_rx,
+        "from-mac",
+    );
+
+    let mut layers = BTreeMap::new();
+    layers.insert(
+        "restrict".to_owned(),
+        BotPolicyLayer {
+            capabilities: Some(PolicyRule::All {
+                deny: vec![
+                    CapabilitySelector::Tool("query_bots".to_owned()),
+                    CapabilitySelector::Tool("read_skill".to_owned()),
+                    CapabilitySelector::Tool("ext_ws-mac_ws__proc".to_owned()),
+                ],
+            }),
+            ..BotPolicyLayer::default()
+        },
+    );
+    let policy = BotPolicy {
+        layers,
+        ..BotPolicy::default()
+    };
+
+    h.oracle.push_step(
+        "bot",
+        ScriptedStep::turn(call_turn(
+            "c_mac",
+            "ext_ws-mac_ws__exec",
+            json!({ "cmd": "uname" }),
+        )),
+    );
+    h.oracle
+        .push_step("bot", ScriptedStep::turn(text_turn("done")));
+    let _bot = h
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::foreground(),
+            "multi-ws".to_owned(),
+            "Runs commands".to_owned(),
+            None,
+            Some(vec![Part::text("check mac")]),
+            Some(policy),
+        )
+        .await?;
+    h.wait_until_bots_idle().await;
+
+    let reqs = h.oracle.recorded_requests();
+    let bot_req = reqs
+        .iter()
+        .find(|r| r.model == "bot")
+        .ok_or("missing bot request")?;
+    let bot_sys = concat_parts_text(&bot_req.system);
+    assert!(!bot_req.capability_names.iter().any(|n| n == "query_bots"));
+    assert!(!bot_req.capability_names.iter().any(|n| n == "read_skill"));
+    assert!(!bot_sys.contains("query_bots"));
+    assert!(!bot_sys.contains("read_skill"));
+    assert!(!bot_sys.contains("Timeline::Bot"));
+    assert!(bot_sys.contains(
+        "## Group: ext_ws-cloud_ws (capabilities: ext_ws-cloud_ws__exec, ext_ws-cloud_ws__proc)"
+    ));
+    assert!(bot_sys.contains(
+        "Mount `ext_ws-cloud_ws`: run `ext_ws-cloud_ws__exec` then follow up with `ext_ws-cloud_ws__proc`."
+    ));
+    assert!(bot_sys.contains("## Group: ext_ws-mac_ws (capabilities: ext_ws-mac_ws__exec)"));
+    assert!(bot_sys.contains(
+        "Mount `ext_ws-mac_ws`: run `ext_ws-mac_ws__exec` then follow up with `ext_ws-mac_ws__proc`."
+    ));
+
+    let bot_step2 = reqs
+        .iter()
+        .filter(|r| r.model == "bot")
+        .nth(1)
+        .ok_or("missing bot step 2")?;
+    let tool_out = bot_step2
+        .items
+        .iter()
+        .find_map(|item| match item {
+            EventKind::CapabilityResult {
+                call_id,
+                parts,
+                is_error: false,
+            } if call_id == "c_mac" => Some(concat_parts_text(parts)),
+            _ => None,
+        })
+        .ok_or("missing c_mac result")?;
+    assert_eq!(tool_out, "from-mac:ws:exec");
+
+    cloud_sess.disconnect();
+    if let Ok(sess) = mac_worker.await {
+        sess.disconnect();
+    }
+    Ok(())
+}

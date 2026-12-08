@@ -15,7 +15,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use proto::actor::Actor;
-use proto::capability::{AgentExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy};
+use proto::capability::{
+    AgentExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy, KERNEL_CAPABILITY_SEND,
+    KERNEL_CAPABILITY_TALK, encode_remote_capability_name, namespace_remote_group,
+};
 use proto::event::{Priority, Source};
 use proto::hook::{
     BeforeInferOutput, HookFailurePolicy, HookInput, HookMeta, HookOutput, HookPoint,
@@ -156,10 +159,9 @@ impl SchedulerManager {
                     "Persistent time & event scheduler: create, list, update, pause/resume, and cancel durable one-shot reminders, calendar cron jobs, intervals, idle triggers, signal watches, and Bot/ephemeral-Bot schedules."
                         .to_owned(),
                 ),
-                instructions: Some(
-                    "Use ext_scheduler_jobs__create to persist future reminders, recurring check-ins, Bot wakeups, or ephemeral worker runs. Always write a short 1-line `title` (surfaced read-only in <scheduler_context>) and put complete self-contained instructions in `target.prompt` (never omit context needed when the job fires). Use `key` for idempotent replacement/updates (shared with CLI/mobile clients). Do NOT execute schedules merely because they appear in <scheduler_context>; act only when a `[Scheduler Trigger Fired]` event arrives. When a Foreground reminder fires, explicitly call `send()` if the user should be notified (respecting `quiet_hours` guidance)."
-                        .to_owned(),
-                ),
+                instructions: Some(format!(
+                    "Use `{{{{tool:{TOOL_JOBS_CREATE}}}}}` to persist future reminders, recurring check-ins, Bot wakeups, or ephemeral worker runs. Always write a short 1-line `title` (surfaced read-only in <scheduler_context>) and put complete self-contained instructions in `target.prompt` (never omit context needed when the job fires). Use `key` for idempotent replacement/updates (shared with CLI/mobile clients). Do NOT execute schedules merely because they appear in <scheduler_context>; act only when a `[Scheduler Trigger Fired]` event arrives. When a Foreground reminder fires, explicitly call `{{{{builtin:{KERNEL_CAPABILITY_SEND}}}}}` if the user should be notified (respecting `quiet_hours` guidance)."
+                )),
                 entries: vec![
                     CapabilitySpec {
                         name: TOOL_JOBS_CREATE.to_owned(),
@@ -270,10 +272,9 @@ impl SchedulerManager {
                     "Bot self-wakeup scheduler: schedule durable one-shot timer or signal-race wakeups (`after_secs`, `at`, `until_signal`) so long-running Bots can sleep Idle at zero cost and resume automatically."
                         .to_owned(),
                 ),
-                instructions: Some(
-                    "Use ext_scheduler_wake__set whenever waiting on long-running work (builds, training, downloads, external events) instead of blocking or tight polling: set a one-shot wakeup (`after_secs`, `at`, and/or `until_signal` race) and end your turn to sleep Idle at zero token cost. Choose adaptive check intervals based on ETA, phase risk, and prompt-cache reuse (default `key = \"default\"` cleanly replaces your previous pending wake). IMPORTANT: `[source: ext:scheduler]` is a stateless automated alarm and does NOT read or forward your final reply—whenever you have meaningful progress, findings, blockers, or final completion to report, explicitly call `talk(to: \"foreground\", parts: [...])`."
-                        .to_owned(),
-                ),
+                instructions: Some(format!(
+                    "Use `{{{{tool:{TOOL_WAKE_SET}}}}}` whenever waiting on long-running work (builds, training, downloads, external events) instead of blocking or tight polling: set a one-shot wakeup (`after_secs`, `at`, and/or `until_signal` race) and end your turn to sleep Idle at zero token cost. Choose adaptive check intervals based on ETA, phase risk, and prompt-cache reuse (default `key = \"default\"` cleanly replaces your previous pending wake). IMPORTANT: automated scheduler alarms do NOT read or forward your final reply—whenever you have meaningful progress, findings, blockers, or final completion to report, explicitly call `{{{{builtin:{KERNEL_CAPABILITY_TALK}}}}}(to: \"foreground\", parts: [...])`."
+                )),
                 entries: vec![
                     CapabilitySpec {
                         name: TOOL_WAKE_SET.to_owned(),
@@ -519,10 +520,15 @@ impl SchedulerManager {
     }
 
     async fn handle_wake_set(&self, args: Value, actor: &Actor) -> Result<CapabilityOutput> {
+        let wake_set_cap = encode_remote_capability_name(
+            self.engine.own_source_id(),
+            SCHEDULER_WAKE_GROUP,
+            TOOL_WAKE_SET,
+        );
         let Actor::Bot { id: bot_id, .. } = actor else {
-            return Err(SchedulerError::Unauthorized(
-                "ext_scheduler_wake__set is restricted strictly to specialist Bots".to_owned(),
-            ));
+            return Err(SchedulerError::Unauthorized(format!(
+                "{wake_set_cap} is restricted strictly to specialist Bots"
+            )));
         };
         let req: CapWakeSetArgs = decode_args(TOOL_WAKE_SET, args)?;
 
@@ -532,15 +538,14 @@ impl SchedulerManager {
             ));
         }
         if req.after_secs.is_none() && req.at.is_none() && req.until_signal.is_none() {
-            return Err(SchedulerError::InvalidArgument(
-                "wake__set requires at least one of 'after_secs', 'at', or 'until_signal'"
-                    .to_owned(),
-            ));
+            return Err(SchedulerError::InvalidArgument(format!(
+                "{wake_set_cap} requires at least one of 'after_secs', 'at', or 'until_signal'"
+            )));
         }
         if req.priority == Some(Priority::Urgent) {
-            return Err(SchedulerError::InvalidArgument(
-                "wake__set priority must be 'low', 'normal', or 'high' (not 'urgent')".to_owned(),
-            ));
+            return Err(SchedulerError::InvalidArgument(format!(
+                "{wake_set_cap} priority must be 'low', 'normal', or 'high' (not 'urgent')"
+            )));
         }
 
         let trigger = if let Some(sig) = req.until_signal {
@@ -606,9 +611,14 @@ impl SchedulerManager {
     async fn handle_wake_list(&self, args: Value, actor: &Actor) -> Result<CapabilityOutput> {
         let _: EmptyArgs = decode_args(TOOL_WAKE_LIST, args)?;
         let Actor::Bot { id: bot_id, .. } = actor else {
-            return Err(SchedulerError::Unauthorized(
-                "ext_scheduler_wake__list is restricted strictly to specialist Bots".to_owned(),
-            ));
+            let cap = encode_remote_capability_name(
+                self.engine.own_source_id(),
+                SCHEDULER_WAKE_GROUP,
+                TOOL_WAKE_LIST,
+            );
+            return Err(SchedulerError::Unauthorized(format!(
+                "{cap} is restricted strictly to specialist Bots"
+            )));
         };
         let req = JobListRequest {
             status: JobStatusFilter::Active,
@@ -623,9 +633,14 @@ impl SchedulerManager {
 
     async fn handle_wake_cancel(&self, args: Value, actor: &Actor) -> Result<CapabilityOutput> {
         let Actor::Bot { .. } = actor else {
-            return Err(SchedulerError::Unauthorized(
-                "ext_scheduler_wake__cancel is restricted strictly to specialist Bots".to_owned(),
-            ));
+            let cap = encode_remote_capability_name(
+                self.engine.own_source_id(),
+                SCHEDULER_WAKE_GROUP,
+                TOOL_WAKE_CANCEL,
+            );
+            return Err(SchedulerError::Unauthorized(format!(
+                "{cap} is restricted strictly to specialist Bots"
+            )));
         };
         let cap_args: CapWakeCancelArgs = decode_args(TOOL_WAKE_CANCEL, args)?;
         let (job_id, key) = match (cap_args.job_id, cap_args.key) {
@@ -695,10 +710,11 @@ impl ExtensionHandler for SchedulerManager {
         let res = match group {
             SCHEDULER_JOBS_GROUP => {
                 if !matches!(actor, Actor::Foreground) {
-                    return Err(SchedulerError::Unauthorized(
-                        "ext_scheduler_jobs__* tools are restricted strictly to Foreground"
-                            .to_owned(),
-                    )
+                    let ns =
+                        namespace_remote_group(self.engine.own_source_id(), SCHEDULER_JOBS_GROUP);
+                    return Err(SchedulerError::Unauthorized(format!(
+                        "{ns}__* capabilities are restricted strictly to Foreground"
+                    ))
                     .into_handler_error());
                 }
                 match name {
@@ -715,10 +731,11 @@ impl ExtensionHandler for SchedulerManager {
             }
             SCHEDULER_WAKE_GROUP => {
                 if !matches!(actor, Actor::Bot { .. }) {
-                    return Err(SchedulerError::Unauthorized(
-                        "ext_scheduler_wake__* tools are restricted strictly to specialist Bots"
-                            .to_owned(),
-                    )
+                    let ns =
+                        namespace_remote_group(self.engine.own_source_id(), SCHEDULER_WAKE_GROUP);
+                    return Err(SchedulerError::Unauthorized(format!(
+                        "{ns}__* capabilities are restricted strictly to specialist Bots"
+                    ))
                     .into_handler_error());
                 }
                 match name {

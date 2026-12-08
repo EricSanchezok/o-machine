@@ -27,6 +27,7 @@ use tracing::warn;
 
 use crate::blob_bridge::detect_mime;
 use crate::contract::{Result, TOOL_DELETE_SKILL, TOOL_INSTALL_SKILL, WorkspaceError};
+use crate::env::OMACHINE_SKILLS_DIR;
 use crate::path::WorkspaceDir;
 use crate::skill_sync::SkillSyncer;
 
@@ -81,7 +82,9 @@ pub fn skill_write_capability_specs() -> [CapabilitySpec; 2] {
     [
         CapabilitySpec {
             name: TOOL_INSTALL_SKILL.to_owned(),
-            description: "Publish or update an OMS cloud Skill directly from a workspace directory (containing SKILL.md) or a single markdown file; auto-extracts YAML frontmatter name/description, skips unchanged blobs, and immediately syncs $OMACHINE_SKILLS_DIR.".to_owned(),
+            description: format!(
+                "Publish or update an OMS cloud Skill directly from a workspace directory (containing SKILL.md) or a single markdown file; auto-extracts YAML frontmatter name/description, skips unchanged blobs, and immediately syncs ${OMACHINE_SKILLS_DIR}."
+            ),
             params_schema: json!({
                 "type": "object",
                 "required": ["path"],
@@ -97,7 +100,9 @@ pub fn skill_write_capability_specs() -> [CapabilitySpec; 2] {
         },
         CapabilitySpec {
             name: TOOL_DELETE_SKILL.to_owned(),
-            description: "Delete a cloud-authoritative Skill from OMS by exact name and immediately remove it from $OMACHINE_SKILLS_DIR.".to_owned(),
+            description: format!(
+                "Delete a cloud-authoritative Skill from OMS by exact name and immediately remove it from ${OMACHINE_SKILLS_DIR}."
+            ),
             params_schema: json!({
                 "type": "object",
                 "required": ["name"],
