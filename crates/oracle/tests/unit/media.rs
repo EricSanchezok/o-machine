@@ -438,3 +438,61 @@ async fn validates_pdf_pages_encryption_and_enforces_reverse_order_request_budge
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn normalizes_image_jpg_alias_and_isolates_cache_entries_across_media_kinds() -> TestResult {
+    let blobs = InMemoryBlobStore::new();
+    let png_id = store_blob(&blobs, "image/png", "ok.png", make_rgba_png(8, 8, false)?).await?;
+    let jpg_bytes = make_exif_rotated_jpeg(16, 16)?;
+    let jpg_id = store_blob(&blobs, "image/jpg", "alias.jpg", jpg_bytes).await?;
+
+    let cache = CompiledMediaCache::default();
+    // 1. Mislabeled PDF reference on PNG bytes fails PDF pre-flight and caches under Kind::Pdf.
+    let bad_pdf_items = vec![EventKind::User {
+        parts: vec![Part::blob(
+            png_id.clone(),
+            "application/pdf",
+            Some("wrong.pdf".to_owned()),
+        )],
+    }];
+    let bad_plan = compile_request_media(
+        &bad_pdf_items,
+        &blobs,
+        &vision_pdf_spec(),
+        WireProtocol::OpenAiResponses,
+        &MediaPolicy::default(),
+        &cache,
+    )
+    .await?;
+    let EventKind::User { parts: bad_parts } = &bad_pdf_items[0] else {
+        return Err("expected User".into());
+    };
+    assert!(matches!(
+        &bad_plan.resolve_parts(0, bad_parts)[0],
+        ResolvedPart::Text(msg) if msg.contains("invalid PDF")
+    ));
+
+    // 2. Subsequent valid image/png on the SAME BlobId + non-standard image/jpg alias both succeed!
+    let ok_items = vec![EventKind::User {
+        parts: vec![
+            Part::blob(png_id, "image/png", Some("ok.png".to_owned())),
+            Part::blob(jpg_id, "image/jpg", Some("alias.jpg".to_owned())),
+        ],
+    }];
+    let ok_plan = compile_request_media(
+        &ok_items,
+        &blobs,
+        &vision_pdf_spec(),
+        WireProtocol::OpenAiResponses,
+        &MediaPolicy::default(),
+        &cache,
+    )
+    .await?;
+    let EventKind::User { parts: ok_parts } = &ok_items[0] else {
+        return Err("expected User".into());
+    };
+    let resolved = ok_plan.resolve_parts(0, ok_parts);
+    assert!(matches!(&resolved[0], ResolvedPart::Binary { mime, .. } if mime == "image/png"));
+    assert!(matches!(&resolved[1], ResolvedPart::Binary { mime, .. } if mime == "image/jpeg"));
+    Ok(())
+}

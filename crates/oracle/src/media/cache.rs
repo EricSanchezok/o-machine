@@ -19,9 +19,19 @@ pub const DEFAULT_MEDIA_CACHE_MAX_ENTRIES: usize = 64;
 /// Default maximum total compiled media bytes retained in memory (`32 MiB`).
 pub const DEFAULT_MEDIA_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 
+/// Media compilation pipeline variant distinguishing image normalization from PDF validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum CompiledMediaKind {
+    /// Image decode, EXIF orientation, resize, and compression pipeline.
+    Image,
+    /// PDF header, encryption, and page-count pre-flight validation pipeline.
+    Pdf,
+}
+
 /// Deterministic compilation parameters that affect a cached blob's compiled bytes or validation outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct MediaCompileKey {
+    pub(crate) kind: CompiledMediaKind,
     pub(crate) max_edge_px: u32,
     pub(crate) target_image_bytes: usize,
     pub(crate) max_image_bytes: usize,

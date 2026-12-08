@@ -71,7 +71,12 @@ impl ContextHealingState {
         if !self.compacted {
             self.compacted = true;
             match host.emergency_compact(ctx, step_cancel).await {
-                Ok(true) => return Ok(Some((ContextHealingStage::EmergencyCompact, 1))),
+                Ok(true) => {
+                    // Re-strip historical blobs so reloading remaining events from `EventStore`
+                    // after compaction never resurrects media already shed by Stage-0.
+                    let _ = prune_historical_media_for_overflow(ctx);
+                    return Ok(Some((ContextHealingStage::EmergencyCompact, 1)));
+                }
                 Err(KernelError::Cancelled) => return Err(KernelError::Cancelled),
                 Ok(false) | Err(_) => {}
             }

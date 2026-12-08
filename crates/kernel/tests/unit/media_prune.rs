@@ -127,9 +127,10 @@ fn cold_watermark_protects_warm_cache_and_stays_monotonic_without_oscillation() 
         2
     );
 
-    // Disabled (ttl = 0) never advances; keep_recent_turns = 0 prunes entire history on cold cache.
+    // Disabled (ttl = 0) resets even a previously advanced watermark; keep_recent_turns = 0
+    // prunes entire history on cold cache.
     assert_eq!(
-        advance_cold_media_watermark(&history, 0, 999_999, 0, 2, false),
+        advance_cold_media_watermark(&history, cold_watermark, 999_999, 0, 2, false),
         0
     );
     assert_eq!(

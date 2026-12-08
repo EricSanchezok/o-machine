@@ -152,9 +152,14 @@ fn encode_input_parts(parts: &[ResolvedPart]) -> Vec<Value> {
                         "image_url": format!("data:{mime};base64,{b64}")
                     })
                 } else {
+                    let filename = name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("document.pdf");
                     json!({
                         "type": "input_file",
-                        "filename": name.as_deref().unwrap_or("document.pdf"),
+                        "filename": filename,
                         "file_data": format!("data:{mime};base64,{b64}")
                     })
                 }

@@ -27,7 +27,7 @@ pub use cache::{
 };
 
 use crate::config::WireProtocol;
-use crate::media::cache::{CompiledAsset, CompiledBlobKey, MediaCompileKey};
+use crate::media::cache::{CompiledAsset, CompiledBlobKey, CompiledMediaKind, MediaCompileKey};
 use crate::media::image::{MAX_DECODE_SOURCE_IMAGE_BYTES, compile_image};
 use crate::media::pdf::validate_pdf;
 
@@ -102,11 +102,11 @@ pub const fn protocol_default_max_image_edge(protocol: WireProtocol) -> u32 {
     }
 }
 
-/// Returns `true` when `protocol` accepts inline payloads of `mime` (including transcodable `image/bmp`).
+/// Returns `true` when `protocol` accepts inline payloads of `mime` (including transcodable
+/// `image/bmp` and the common `image/jpg` alias).
 #[must_use]
 pub fn protocol_supports_inline_mime(protocol: WireProtocol, mime: &str) -> bool {
-    let essence = mime_essence(mime);
-    let lower = essence.to_ascii_lowercase();
+    let lower = normalize_mime_essence(mime);
     match protocol {
         WireProtocol::OpenAiChat => {
             matches!(
@@ -171,6 +171,7 @@ pub async fn compile_request_media(
         .unwrap_or_else(|| protocol_default_max_image_edge(protocol));
     let allow_jpeg = model_spec.supports_mime("image/jpeg");
     let profile = MediaCompileKey {
+        kind: CompiledMediaKind::Image,
         max_edge_px,
         target_image_bytes: policy.target_image_bytes,
         max_image_bytes: policy.max_image_bytes,
@@ -184,7 +185,7 @@ pub async fn compile_request_media(
     let mut slots = HashMap::with_capacity(blob_refs.len());
 
     for (item_idx, part_idx, id, raw_mime, name) in blob_refs.into_iter().rev() {
-        let essence = mime_essence(raw_mime).to_ascii_lowercase();
+        let essence = normalize_mime_essence(raw_mime);
         let resolved = if remaining_blobs == 0 {
             ResolvedPart::Text(format_blob_placeholder(
                 id,
@@ -377,9 +378,15 @@ async fn load_and_compile_asset(
     let is_pdf = input.essence == "application/pdf";
 
     if is_image || is_pdf {
+        let mut profile = input.profile;
+        profile.kind = if is_pdf {
+            CompiledMediaKind::Pdf
+        } else {
+            CompiledMediaKind::Image
+        };
         let key = CompiledBlobKey {
             blob_id: input.id.clone(),
-            profile: input.profile,
+            profile,
         };
         if let Some(cached) = input.cache.get(&key) {
             return Ok(Some(cached));
@@ -424,6 +431,15 @@ async fn load_and_compile_asset(
 
 fn mime_essence(mime: &str) -> &str {
     mime.split(';').next().unwrap_or(mime).trim()
+}
+
+fn normalize_mime_essence(mime: &str) -> String {
+    let lower = mime_essence(mime).to_ascii_lowercase();
+    if lower == "image/jpg" {
+        "image/jpeg".to_owned()
+    } else {
+        lower
+    }
 }
 
 fn format_blob_placeholder(id: &BlobId, mime: &str, name: Option<&str>, reason: &str) -> String {

@@ -60,7 +60,7 @@ pub fn advance_cold_media_watermark(
     is_bot: bool,
 ) -> u64 {
     if cache_ttl_ms <= 0 {
-        return current_watermark;
+        return 0;
     }
     let Some(last) = history.last() else {
         return current_watermark;

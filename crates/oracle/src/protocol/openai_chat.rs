@@ -199,10 +199,14 @@ fn encode_binary_block(mime: &str, name: Option<&str>, bytes: &[u8]) -> Value {
             "image_url": { "url": format!("data:{mime};base64,{b64}") }
         })
     } else if mime == "application/pdf" {
+        let filename = name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("document.pdf");
         json!({
             "type": "file",
             "file": {
-                "filename": name.unwrap_or("document.pdf"),
+                "filename": filename,
                 "file_data": format!("data:application/pdf;base64,{b64}")
             }
         })
