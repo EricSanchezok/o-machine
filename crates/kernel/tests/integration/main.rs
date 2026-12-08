@@ -17,5 +17,6 @@ pub(crate) mod harness;
 mod inference_guardrails;
 mod observability;
 mod passive_tape_and_auth;
+mod semantic_errors;
 mod skills;
 mod turn_loop;

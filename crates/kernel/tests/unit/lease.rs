@@ -8,10 +8,9 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use kernel::capability::{Capability, CapabilityRegistry, InvokeContext};
+use kernel::capability::{Capability, CapabilityOutput, CapabilityRegistry, InvokeContext};
 use kernel::{CancelToken, KernelError};
 use proto::capability::{CapabilitySpec, InterruptPolicy};
-use proto::event::Part;
 use proto::{SourceId, Value};
 use serde_json::json;
 use tokio::sync::Notify;
@@ -28,8 +27,8 @@ impl Capability for TemplateCap {
         &self.spec
     }
 
-    async fn invoke(&self, _args: Value, _ctx: InvokeContext) -> kernel::Result<Vec<Part>> {
-        Ok(vec![Part::text("ok")])
+    async fn invoke(&self, _args: Value, _ctx: InvokeContext) -> kernel::Result<CapabilityOutput> {
+        Ok(CapabilityOutput::text("ok"))
     }
 }
 

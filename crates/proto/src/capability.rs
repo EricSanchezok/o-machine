@@ -165,6 +165,78 @@ pub struct CapabilityCall {
     pub name: String,
     /// Structured JSON arguments validated against `CapabilitySpec::params_schema`.
     pub args: Value,
+    /// Non-empty syntax diagnostic when the provider emitted malformed or non-object JSON
+    /// tool arguments (`args` remains an empty JSON object for wire-safe history replay).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args_parse_error: Option<String>,
+}
+
+impl CapabilityCall {
+    /// Constructs a [`CapabilityCall`] with valid parsed JSON `args` and no parse error.
+    #[inline]
+    #[must_use]
+    pub fn new(call_id: impl Into<String>, name: impl Into<String>, args: Value) -> Self {
+        Self {
+            call_id: call_id.into(),
+            name: name.into(),
+            args,
+            args_parse_error: None,
+        }
+    }
+}
+
+/// Formats a canonical single-line/multi-line semantic capability error `[<code>] <message>`
+/// shared across `kernel` and `sdk`.
+///
+/// Strips redundant leading `"<code_words>: "` prefixes (for example `"invalid argument: "`
+/// paired with `"invalid_argument"`) so model-facing errors never stutter.
+#[must_use]
+pub fn format_capability_error(code: &str, message: &str) -> String {
+    let clean_code = code.trim();
+    let effective_code = if clean_code.is_empty() {
+        "capability_error"
+    } else {
+        clean_code
+    };
+    let trimmed_msg = message.trim();
+    if trimmed_msg.is_empty() {
+        return format!("[{effective_code}]");
+    }
+
+    let tag = format!("[{effective_code}]");
+    if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed_msg, &tag)
+        && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        return trimmed_msg.to_owned();
+    }
+
+    let clean_msg = strip_redundant_error_prefix(effective_code, trimmed_msg);
+    if clean_msg.is_empty() {
+        tag
+    } else {
+        format!("{tag} {clean_msg}")
+    }
+}
+
+fn strip_redundant_error_prefix<'a>(code: &str, message: &'a str) -> &'a str {
+    let spaced = code.replace('_', " ");
+    let candidates = [
+        format!("{code}:"),
+        format!("{spaced}:"),
+        format!("conflict ({code}):"),
+    ];
+    for prefix in &candidates {
+        if let Some(rest) = strip_ascii_prefix_ignore_case(message, prefix) {
+            return rest.trim_start();
+        }
+    }
+    message
+}
+
+fn strip_ascii_prefix_ignore_case<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = input.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &input[prefix.len()..])
 }
 
 /// Validates an encoded capability name (`<name>` for `"kernel"`, or `<group>__<name>`).

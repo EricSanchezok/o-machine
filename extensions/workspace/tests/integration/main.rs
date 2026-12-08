@@ -766,42 +766,42 @@ async fn extension_plane_e2e_multi_mount_blob_pipeline_bot_ownership_and_close_r
 
     // Bot A runs 4 tool calls then finishes to `Idle`; Bot B runs 1 background sleep then finishes to `Idle`.
     let oracle = Arc::new(ScriptedOracle::new(vec![
-        vec![CapabilityCall {
-            call_id: "c1".to_owned(),
-            name: pull_a,
-            args: json!({
+        vec![CapabilityCall::new(
+            "c1",
+            pull_a,
+            json!({
                 "blob_id": input_blob_id.to_string(),
                 "path": "data/input.csv"
             }),
-        }],
-        vec![CapabilityCall {
-            call_id: "c2".to_owned(),
-            name: exec_a,
-            args: json!({
+        )],
+        vec![CapabilityCall::new(
+            "c2",
+            exec_a,
+            json!({
                 "cmd": "wc -l < data/input.csv > data/count.txt && cp seed.png data/chart.png && cat data/count.txt"
             }),
-        }],
-        vec![CapabilityCall {
-            call_id: "c3".to_owned(),
-            name: push_a.clone(),
-            args: json!({ "path": "data/chart.png" }),
-        }],
-        vec![CapabilityCall {
-            call_id: "c3b".to_owned(),
-            name: push_a,
-            args: json!({ "path": "data/chart.png", "attach": true }),
-        }],
-        vec![CapabilityCall {
-            call_id: "c4".to_owned(),
-            name: exec_b.clone(),
-            args: json!({ "cmd": "sleep 60", "background": true }),
-        }],
+        )],
+        vec![CapabilityCall::new(
+            "c3",
+            push_a.clone(),
+            json!({ "path": "data/chart.png" }),
+        )],
+        vec![CapabilityCall::new(
+            "c3b",
+            push_a,
+            json!({ "path": "data/chart.png", "attach": true }),
+        )],
+        vec![CapabilityCall::new(
+            "c4",
+            exec_b.clone(),
+            json!({ "cmd": "sleep 60", "background": true }),
+        )],
         Vec::new(), // Bot A final turn -> BotStatus::Idle
-        vec![CapabilityCall {
-            call_id: "c5".to_owned(),
-            name: exec_b,
-            args: json!({ "cmd": "sleep 60", "background": true }),
-        }],
+        vec![CapabilityCall::new(
+            "c5",
+            exec_b,
+            json!({ "cmd": "sleep 60", "background": true }),
+        )],
         Vec::new(), // Bot B final turn -> BotStatus::Idle
     ]));
 
@@ -1316,11 +1316,7 @@ impl BotToolDriver {
                 .turns
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            turns.push_back(vec![CapabilityCall {
-                call_id: call_id.clone(),
-                name: cap_name.to_owned(),
-                args,
-            }]);
+            turns.push_back(vec![CapabilityCall::new(call_id.clone(), cap_name, args)]);
             turns.push_back(Vec::new());
         }
         self.kernel
@@ -1834,5 +1830,104 @@ async fn sidecar_binary_authenticates_with_token_file_and_rejects_world_readable
     let _ = child.wait().await;
     server.shutdown();
     let _ = server_task.await;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pull_blob_returns_path_violation_before_network_and_maps_missing_blob_to_not_found()
+-> TestResult {
+    let tmp = tempdir()?;
+    let bundle = StorageBundle::in_memory();
+    let sidecar_source = SourceId::new("ext:workspace")?;
+    let pull_a = encode_remote_capability_name(&sidecar_source, "work_a", "pull_blob");
+    let exec_a = encode_remote_capability_name(&sidecar_source, "work_a", "exec");
+
+    let oracle = Arc::new(ScriptedOracle::new(vec![
+        vec![
+            CapabilityCall::new(
+                "c_escape",
+                pull_a.clone(),
+                json!({
+                    "blob_id": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                    "path": "../escape.txt"
+                }),
+            ),
+            CapabilityCall::new(
+                "c_missing",
+                pull_a,
+                json!({
+                    "blob_id": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                    "path": "missing.bin"
+                }),
+            ),
+            CapabilityCall::new(
+                "c_typo",
+                exec_a,
+                json!({
+                    "cmd": "echo hi",
+                    "cwb": "."
+                }),
+            ),
+        ],
+        Vec::new(),
+    ]));
+
+    let h = SidecarE2eHarness::start(tmp.path(), oracle, bundle).await?;
+    let bot = h
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::Agent(Caller::Foreground),
+            "ws-err-bot".to_owned(),
+            "Verify workspace semantic error codes".to_owned(),
+            None,
+            Some(vec![Part::text("check errors")]),
+            None,
+        )
+        .await?;
+    let _ = h.wait_bot_idle(&bot.id).await?;
+
+    let events = h
+        .bundle
+        .events
+        .list_since(Timeline::Bot(bot.id.as_str()), 0, 32)
+        .await?;
+    let find_text = |cid: &str| {
+        events.iter().find_map(|ev| match &ev.kind {
+            EventKind::CapabilityResult {
+                call_id,
+                parts,
+                is_error: true,
+            } if call_id == cid => Some(
+                parts
+                    .iter()
+                    .filter_map(Part::as_text)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            _ => None,
+        })
+    };
+
+    let escape = find_text("c_escape").ok_or("missing c_escape")?;
+    assert!(
+        escape.starts_with("[path_violation]") && !escape.contains("capability failed:"),
+        "expected [path_violation], got: {escape}"
+    );
+
+    let missing = find_text("c_missing").ok_or("missing c_missing")?;
+    assert!(
+        missing.starts_with("[not_found]") && !missing.contains("capability failed:"),
+        "expected [not_found], got: {missing}"
+    );
+
+    let typo = find_text("c_typo").ok_or("missing c_typo")?;
+    assert!(
+        typo.starts_with("[invalid_arguments]") && typo.contains("'cwb' (did you mean 'cwd'?)"),
+        "expected kernel schema typo suggestion, got: {typo}"
+    );
+
+    h.shutdown().await;
     Ok(())
 }

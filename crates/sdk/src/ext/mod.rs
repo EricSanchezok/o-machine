@@ -21,12 +21,11 @@ use gateway::{
     Result,
 };
 use proto::capability::CapabilityGroup;
-use proto::event::Part;
 use proto::hook::{HookInput, HookOutput};
 use proto::signal::{Signal, SignalChannel, SignalFilter};
 use proto::skill::RemoteSkillSpec;
 use proto::wire::{ExtensionRegistration, ExtensionServerFrame};
-use proto::{ExtensionConfigSnapshot, Value};
+use proto::{CapabilityOutput, ExtensionConfigSnapshot, Value};
 
 use config::ConfigSyncWorker;
 pub use config::LiveExtensionConfig;
@@ -90,9 +89,19 @@ impl ExtensionHandlerError {
         Self::new("cancelled", message)
     }
 
-    /// Creates a general `"control_failed"` / `"capability_failed"` handler error.
+    /// Creates a `"temporarily_unavailable"` handler error (safe for callers to retry shortly).
+    pub fn unavailable(message: impl Into<String>) -> Self {
+        Self::new("temporarily_unavailable", message)
+    }
+
+    /// Creates a `"timeout"` handler error.
+    pub fn timeout(message: impl Into<String>) -> Self {
+        Self::new("timeout", message)
+    }
+
+    /// Creates a general `"internal_error"` handler error.
     pub fn internal(message: impl Into<String>) -> Self {
-        Self::new("control_failed", message)
+        Self::new("internal_error", message)
     }
 }
 
@@ -117,14 +126,15 @@ pub trait ExtensionHandler: Send + Sync + 'static {
     /// configuration is initially loaded or advances to a higher `revision`.
     async fn on_config_changed(&self, _config: Arc<ExtensionConfigSnapshot>) {}
 
-    /// Upcall #1: executes a model-invoked capability within `(group, name)`.
+    /// Upcall #1: executes a model-invoked capability within `(group, name)`, returning
+    /// multimodal [`CapabilityOutput`] (`parts` + domain `is_error` flag) or an [`ExtensionHandlerError`].
     async fn invoke_capability(
         &self,
         group: &str,
         name: &str,
         _args: Value,
         _ctx: ExtensionCallContext,
-    ) -> std::result::Result<Vec<Part>, ExtensionHandlerError> {
+    ) -> std::result::Result<CapabilityOutput, ExtensionHandlerError> {
         Err(ExtensionHandlerError::not_found(format!(
             "unhandled capability '{group}.{name}'"
         )))

@@ -16,9 +16,9 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
-use proto::Value;
-use proto::capability::CapabilitySpec;
+use proto::capability::{CapabilitySpec, format_capability_error};
 use proto::event::{BlobData, Part};
+use proto::{CapabilityOutput, Value};
 use rmcp::handler::client::ClientHandler;
 #[allow(deprecated)]
 use rmcp::model::{
@@ -271,9 +271,9 @@ impl McpToolRuntime {
         args: Value,
         ctx: &ExtensionCallContext,
         host: &GatewayMcpHostPort,
-    ) -> std::result::Result<Vec<Part>, ExtensionHandlerError> {
+    ) -> std::result::Result<CapabilityOutput, ExtensionHandlerError> {
         let Some(peer) = self.live_slot.get() else {
-            return Err(ExtensionHandlerError::internal(format!(
+            return Err(ExtensionHandlerError::unavailable(format!(
                 "MCP server '{}' is reconnecting; retry shortly",
                 self.server_name
             )));
@@ -341,7 +341,7 @@ impl McpToolRuntime {
                 let _ = handle
                     .cancel(Some("request timeout exceeded".to_owned()))
                     .await;
-                Err(ExtensionHandlerError::internal(format!(
+                Err(ExtensionHandlerError::timeout(format!(
                     "MCP tool '{}.{}' timed out after {}s",
                     self.server_name,
                     self.raw_tool_name,
@@ -401,7 +401,7 @@ async fn convert_server_result(
     tool_name: &str,
     result: ServerResult,
     host: &GatewayMcpHostPort,
-) -> std::result::Result<Vec<Part>, ExtensionHandlerError> {
+) -> std::result::Result<CapabilityOutput, ExtensionHandlerError> {
     let call_result = match result {
         ServerResult::CallToolResult(res) => res,
         ServerResult::EmptyResult(_) => CallToolResult::default(),
@@ -412,15 +412,7 @@ async fn convert_server_result(
         }
     };
 
-    if call_result.is_error == Some(true) {
-        let error_text = render_error_text(&call_result);
-        return Err(ExtensionHandlerError::internal(if error_text.is_empty() {
-            format!("MCP tool '{server_name}.{tool_name}' returned an error")
-        } else {
-            error_text
-        }));
-    }
-
+    let is_error = call_result.is_error == Some(true);
     let mut parts = Vec::with_capacity(call_result.content.len() + 1);
     for block in call_result.content {
         parts.push(convert_content_block(block, host).await?);
@@ -437,7 +429,17 @@ async fn convert_server_result(
         }
     }
 
-    Ok(parts)
+    if is_error {
+        if parts.is_empty() {
+            parts.push(Part::text(format_capability_error(
+                "tool_error",
+                &format!("MCP tool '{server_name}.{tool_name}' returned an error"),
+            )));
+        }
+        Ok(CapabilityOutput::error(parts))
+    } else {
+        Ok(CapabilityOutput::ok(parts))
+    }
 }
 
 async fn convert_content_block(
@@ -533,27 +535,6 @@ fn normalize_mime(raw: &str, fallback: &str) -> String {
     }
 }
 
-fn render_error_text(res: &CallToolResult) -> String {
-    let mut lines: Vec<String> = res
-        .content
-        .iter()
-        .filter_map(|block| match block {
-            ContentBlock::Text(t) if !t.text.trim().is_empty() => Some(t.text.clone()),
-            ContentBlock::Resource(e) => {
-                let txt = e.get_text();
-                (!txt.trim().is_empty()).then_some(txt)
-            }
-            _ => None,
-        })
-        .collect();
-    if lines.is_empty()
-        && let Some(structured) = &res.structured_content
-    {
-        lines.push(structured.to_string());
-    }
-    lines.join("\n")
-}
-
 fn map_service_error(
     server_name: &str,
     tool_name: &str,
@@ -563,6 +544,12 @@ fn map_service_error(
         ServiceError::Cancelled { .. } => ExtensionHandlerError::cancelled(format!(
             "MCP tool '{server_name}.{tool_name}' cancelled"
         )),
+        ServiceError::McpError(data) if data.code.0 == -32602 => {
+            ExtensionHandlerError::invalid_argument(format!(
+                "MCP tool '{server_name}.{tool_name}' rejected arguments: {}",
+                data.message
+            ))
+        }
         ServiceError::McpError(data) => ExtensionHandlerError::internal(format!(
             "MCP error from '{server_name}.{tool_name}': {data}"
         )),

@@ -1335,16 +1335,8 @@ async fn bot_policy_enforces_layered_and_capabilities_context_isolation_and_runt
         ScriptedStep::turn(proto::event::AssistantTurn {
             parts: Vec::new(),
             calls: vec![
-                proto::capability::CapabilityCall {
-                    call_id: "c_ok".to_owned(),
-                    name: "cal__free_slots".to_owned(),
-                    args: json!({}),
-                },
-                proto::capability::CapabilityCall {
-                    call_id: "c_denied".to_owned(),
-                    name: "cal__create_event".to_owned(),
-                    args: json!({}),
-                },
+                proto::capability::CapabilityCall::new("c_ok", "cal__free_slots", json!({})),
+                proto::capability::CapabilityCall::new("c_denied", "cal__create_event", json!({})),
             ],
             reasoning: Vec::new(),
         }),
@@ -1535,7 +1527,9 @@ async fn verify_patched_bot_next_run_and_fg_only_gate(
         matches!(
             &ev.kind,
             EventKind::CapabilityResult { call_id, is_error: true, parts }
-                if call_id == "bot_pb" && concat_parts_text(parts).contains("not exposed")
+                if call_id == "bot_pb"
+                    && concat_parts_text(parts).contains("[unauthorized]")
+                    && concat_parts_text(parts).contains("restricted to Foreground")
         )
     }));
     Ok(())

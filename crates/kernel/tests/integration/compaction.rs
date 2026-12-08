@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use kernel::capability::{Capability, CapabilityGroupMeta, InvokeContext};
+use kernel::capability::{Capability, CapabilityGroupMeta, CapabilityOutput, InvokeContext};
 use kernel::foreground::{FOREGROUND_COMPACTION_KEY, ForegroundCompaction};
 use kernel::store::{EventStore, NewEvent, StateStore};
 use kernel::telemetry::Telemetry;
@@ -38,7 +38,7 @@ impl Capability for EphemeralBlobCapability {
         &self.spec
     }
 
-    async fn invoke(&self, _args: Value, ctx: InvokeContext) -> kernel::Result<Vec<Part>> {
+    async fn invoke(&self, _args: Value, ctx: InvokeContext) -> kernel::Result<CapabilityOutput> {
         let id = ctx
             .blobs
             .put(BlobData {
@@ -47,11 +47,11 @@ impl Capability for EphemeralBlobCapability {
                 name: Some("screen.png".to_owned()),
             })
             .await?;
-        Ok(vec![Part::Blob {
+        Ok(CapabilityOutput::ok(vec![Part::Blob {
             id,
             mime: "image/png".to_owned(),
             name: Some("screen.png".to_owned()),
-        }])
+        }]))
     }
 }
 

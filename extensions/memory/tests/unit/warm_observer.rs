@@ -48,11 +48,7 @@ fn assistant_event(id: u64, created_at: i64, turn: AssistantTurn) -> Event {
 }
 
 fn cap_call(call_id: &str, name: impl Into<String>, args: serde_json::Value) -> CapabilityCall {
-    CapabilityCall {
-        call_id: call_id.to_owned(),
-        name: name.into(),
-        args,
-    }
+    CapabilityCall::new(call_id, name, args)
 }
 
 fn cap_result_event(id: u64, created_at: i64, call_id: &str, text: &str, is_error: bool) -> Event {
@@ -238,11 +234,11 @@ fn tape_formatter_skips_trivial_acks_and_splits_large_backlogs_within_budget() -
             AssistantTurn {
                 parts: Vec::new(),
                 reasoning: Vec::new(),
-                calls: vec![CapabilityCall {
-                    call_id: "c_mem".to_owned(),
-                    name: "ext_memory_memory__recall".to_owned(),
-                    args: json!({"query": "ok"}),
-                }],
+                calls: vec![CapabilityCall::new(
+                    "c_mem",
+                    "ext_memory_memory__recall",
+                    json!({"query": "ok"}),
+                )],
             },
         ),
         cap_result_event(
@@ -327,14 +323,14 @@ fn bot_tape_rendering_and_structured_json_parser_handle_fences_and_causal_links(
             kind: EventKind::Assistant(AssistantTurn {
                 parts: vec![Part::text("Completed Alice's thread about O-Machine.")],
                 reasoning: Vec::new(),
-                calls: vec![CapabilityCall {
-                    call_id: "talk_1".to_owned(),
-                    name: "talk".to_owned(),
-                    args: json!({
+                calls: vec![CapabilityCall::new(
+                    "talk_1",
+                    "talk",
+                    json!({
                         "to": "foreground",
                         "parts": [{"type": "text", "text": "Alice prefers concise technical answers."}]
                     }),
-                }],
+                )],
             }),
             interrupted: false,
             created_at: MON_2026_12_07_14_20_MS,

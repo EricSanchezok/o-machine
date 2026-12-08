@@ -118,11 +118,7 @@ async fn openai_responses_streams_encrypted_reasoning_tool_calls_and_usage() -> 
 }
 
 fn sample_multimodal_responses_context(img_id: proto::BlobId, pdf_id: proto::BlobId) -> Context {
-    let call = |id: &str, name: &str| CapabilityCall {
-        call_id: id.to_owned(),
-        name: name.to_owned(),
-        args: json!({}),
-    };
+    let call = |id: &str, name: &str| CapabilityCall::new(id, name, json!({}));
     Context {
         system: Vec::new(),
         items: vec![
@@ -240,5 +236,70 @@ async fn openai_responses_encodes_multimodal_function_call_output_arrays_and_tex
     assert_eq!(input[6]["call_id"], "c_err_img");
     assert_eq!(input[6]["output"][0]["text"], "[tool_error]");
     assert_eq!(input[6]["output"][1]["type"], "input_image");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn openai_responses_records_args_parse_error_for_malformed_and_non_object_args() -> TestResult
+{
+    let server = MockServer::start(vec![MockResponse::sse(&[
+        "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"c_bad\",\"name\":\"search\"}}\n\n",
+        "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"{\\\"q\\\": \"}\n\n",
+        "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fc_2\",\"call_id\":\"c_num\",\"name\":\"search\"}}\n\n",
+        "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fc_2\",\"call_id\":\"c_num\",\"name\":\"search\",\"arguments\":\"42\"}}\n\n",
+        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n\n",
+    ])])
+    .await?;
+
+    let mut cfg = OracleConfig::default();
+    cfg.providers.insert(
+        "openai".to_owned(),
+        ProviderConfig::new(
+            WireProtocol::OpenAiResponses,
+            server.url(),
+            Some("k".to_owned()),
+        ),
+    );
+    let router = OracleRouter::new(cfg)?;
+    let blobs = InMemoryBlobStore::new();
+    let cancel = CancelToken::new();
+    let ctx = Context {
+        system: Vec::new(),
+        items: vec![EventKind::User {
+            parts: vec![Part::text("search")],
+        }],
+    };
+    let out = router
+        .infer(
+            InferRequest {
+                model: "openai/gpt-5.6",
+                context: &ctx,
+                capabilities: &[],
+                temperature: None,
+                max_tokens: None,
+                reasoning_effort: None,
+                extra: None,
+            },
+            &blobs,
+            &cancel,
+            &|_| {},
+        )
+        .await?;
+
+    assert_eq!(out.turn.calls.len(), 2);
+    assert_eq!(out.turn.calls[0].args, json!({}));
+    assert!(
+        out.turn.calls[0]
+            .args_parse_error
+            .as_deref()
+            .is_some_and(|e| e.contains("EOF") && e.contains("raw:"))
+    );
+    assert_eq!(out.turn.calls[1].args, json!({}));
+    assert!(
+        out.turn.calls[1]
+            .args_parse_error
+            .as_deref()
+            .is_some_and(|e| e.contains("expected a JSON object for arguments, got number"))
+    );
     Ok(())
 }

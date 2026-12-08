@@ -10,9 +10,11 @@ mod guard;
 mod lease;
 mod offload;
 mod registry;
+mod validate;
 
 pub use guard::{Heartbeat, RunBudget, StuckDetector, StuckVerdict};
 pub use lease::{Resource, ResourceLease};
+pub use proto::CapabilityOutput;
 pub use registry::{
     Caller, Capability, CapabilityGroupMeta, CapabilityRegistry, GroupClaim, GroupInstructions,
     InvokeContext,

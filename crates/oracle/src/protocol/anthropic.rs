@@ -416,6 +416,7 @@ impl SseAccumulator for AnthropicAccumulator {
                     });
                 }
                 ActiveBlock::ToolUse { id, name, args_buf } if !cancelled && !name.is_empty() => {
+                    let (args, args_parse_error) = parse_tool_args(&args_buf);
                     calls.push(CapabilityCall {
                         call_id: if id.is_empty() {
                             format!("anth_call_{idx}")
@@ -423,7 +424,8 @@ impl SseAccumulator for AnthropicAccumulator {
                             id
                         },
                         name,
-                        args: parse_tool_args(&args_buf),
+                        args,
+                        args_parse_error,
                     });
                 }
                 _ => {}

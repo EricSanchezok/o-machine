@@ -27,7 +27,8 @@ use proto::signal::{Signal, SignalChannel, SignalFilter, SignalSpec, SignalTopic
 use proto::store::BotStatus;
 use proto::wire::{EXTENSION_PROTOCOL_VERSION, ExtensionRegistration};
 use proto::{
-    Actor, ControlActionSpec, ControlServiceSpec, ExtensionConfigSnapshot, SourceId, Value,
+    Actor, CapabilityOutput, ControlActionSpec, ControlServiceSpec, ExtensionConfigSnapshot,
+    SourceId, Value,
 };
 use sdk::{ExtensionCallContext, ExtensionHandler, ExtensionHandlerError, ExtensionSignalContext};
 use serde::Deserialize;
@@ -1170,7 +1171,7 @@ impl ExtensionHandler for MemoryManager {
         name: &str,
         args: Value,
         ctx: ExtensionCallContext,
-    ) -> std::result::Result<Vec<Part>, ExtensionHandlerError> {
+    ) -> std::result::Result<CapabilityOutput, ExtensionHandlerError> {
         if group != MEMORY_CAPABILITY_GROUP {
             return Err(ExtensionHandlerError::not_found(format!(
                 "unknown memory capability group '{group}'"
@@ -1187,7 +1188,8 @@ impl ExtensionHandler for MemoryManager {
                 )));
             }
         };
-        res.map_err(ExtensionHandlerError::from)
+        res.map(CapabilityOutput::ok)
+            .map_err(ExtensionHandlerError::from)
     }
 
     async fn on_signal(&self, signal: Signal, _ctx: ExtensionSignalContext) {

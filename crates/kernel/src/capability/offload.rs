@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use proto::capability::{CapabilitySpec, InterruptPolicy};
 use proto::event::{BlobData, Part};
-use proto::{BlobId, Value};
+use proto::{BlobId, CapabilityOutput, Value};
 use serde_json::json;
 
 use crate::capability::registry::{Capability, InvokeContext};
@@ -44,7 +44,8 @@ impl ReadBlobCapability {
                         "id": { "type": "string", "description": "Target BlobId" },
                         "offset": { "type": "integer", "minimum": 0 },
                         "limit": { "type": "integer", "minimum": 1 }
-                    }
+                    },
+                    "additionalProperties": false
                 }),
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
@@ -60,7 +61,7 @@ impl Capability for ReadBlobCapability {
         &self.spec
     }
 
-    async fn invoke(&self, args: Value, ctx: InvokeContext) -> Result<Vec<Part>> {
+    async fn invoke(&self, args: Value, ctx: InvokeContext) -> Result<CapabilityOutput> {
         let raw_id = args
             .get("id")
             .and_then(Value::as_str)
@@ -84,19 +85,19 @@ impl Capability for ReadBlobCapability {
                 .map(str::trim)
                 .filter(|n| !n.is_empty())
                 .map_or_default(|n| format!(" name={n}"));
-            return Ok(vec![
+            return Ok(CapabilityOutput::ok(vec![
                 Part::text(format!(
                     "[loaded media blob id={id}{name_suffix} mime={} total_bytes={}]",
                     meta.mime, meta.size_bytes
                 )),
                 Part::blob(id, meta.mime, meta.name),
-            ]);
+            ]));
         }
         if is_opaque_binary_mime(&meta.mime) {
-            return Ok(vec![Part::text(format!(
+            return Ok(CapabilityOutput::text(format!(
                 "[binary blob id={id} mime={} total_bytes={}]",
                 meta.mime, meta.size_bytes
-            ))]);
+            )));
         }
 
         read_utf8_blob_slice(
@@ -108,6 +109,7 @@ impl Capability for ReadBlobCapability {
             limit,
         )
         .await
+        .map(CapabilityOutput::ok)
     }
 }
 
