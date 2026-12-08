@@ -2078,3 +2078,280 @@ async fn scenario_9_normal_domain_tool_resumes_s1_action_chunk_rtc_and_forward_w
     harness.shutdown().await;
     Ok(())
 }
+
+/// Scenario 11 (regression for live LIBERO + `SmolVLA` findings):
+/// - `ActionChunk` lock-step execution drops pre-dispatch keepalive perceptions received while the
+///   remote VLA HTTP call is in flight so zero duplicate chunks double-drive the Body.
+/// - `BodyEvent::Alert { halt_cerebellum: true }` soft-pauses `CerebellumActive -> ReadyIdle`
+///   (never `EmergencyHold`), dispatches `SoftPause`, wakes the Bot, AND resets per-code cooldown
+///   on a new `set_directive` so consecutive `subtask_succeeded` alerts never get swallowed.
+/// - Failed remote Cerebellum steps record `HysteresisDecisionKind::StepFailed` (not
+///   `DroppedStaleRevision`) in `session.trace`.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn scenario_11_action_chunk_lockstep_alert_halt_and_step_failed_trace() -> TestResult {
+    let tmp = tempdir()?;
+    let harness = EmbodiedHarness::start(tmp.path(), EmbodiedRuntimeConfig::default()).await?;
+
+    let chunk_cfg = MockCerebellumConfig {
+        delay_ms: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(140)),
+        ..MockCerebellumConfig::default()
+    };
+    let chunk_server = MockCerebellumServer::start(chunk_cfg.clone()).await?;
+
+    harness
+        .admin
+        .embodied_cerebellum_upsert(&CerebellumUpsertRequest {
+            id: "vla_lockstep".to_owned(),
+            display_name: Some("Lockstep VLA".to_owned()),
+            protocol: CerebellumProtocol::ActionChunk,
+            endpoint: chunk_server.base_url.clone(),
+            model: Some("smolvla-test".to_owned()),
+            supported_action_modes: vec![ActionMode::ActionChunk],
+            supports_vision: false,
+            action_space_id: Some("arm_2dof".to_owned()),
+            observation_space_id: None,
+            stateful_session: true,
+            timeout_ms: Some(1_500),
+            max_tokens: None,
+            reasoning_effort: None,
+            fallback_id: None,
+            api_key: None,
+            clear_api_key: false,
+            auth_header_name: None,
+            extra: Map::new(),
+            set_default_for_mode: None,
+        })
+        .await?;
+
+    harness
+        .admin
+        .embodied_body_upsert(&BodyUpsertRequest {
+            body_id: "lockstep_arm".to_owned(),
+            display_name: Some("Lockstep Arm".to_owned()),
+            transport: BodyTransportSpec::ReverseWs,
+            default_cerebellum_id: Some("vla_lockstep".to_owned()),
+            cerebellum_disabled: false,
+            force_require_safety_unlock: false,
+            hysteresis_override: None,
+            max_rate_hz_override: Some(20),
+        })
+        .await?;
+
+    let tok = harness
+        .admin
+        .embodied_body_token_create("lockstep_arm")
+        .await?;
+    let mut hs = make_handshake(
+        "lockstep_arm",
+        false,
+        vec![ActionMode::ActionChunk],
+        Vec::new(),
+    );
+    hs.action_space_spec = Some(ActionSpaceSpec {
+        action_space_id: "arm_2dof".to_owned(),
+        coordinate_frame: Some("base_link".to_owned()),
+        dt_ms: 50,
+        horizon: 4,
+        dimensions: vec![
+            ActionDimensionSpec {
+                name: "j0".to_owned(),
+                unit: "rad".to_owned(),
+                min: -1.0,
+                max: 1.0,
+            },
+            ActionDimensionSpec {
+                name: "j1".to_owned(),
+                unit: "rad".to_owned(),
+                min: -1.0,
+                max: 1.0,
+            },
+        ],
+    });
+    let body = MockWsBody::connect(harness.ws_addr, &tok.bearer_token, hs).await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            harness
+                .admin
+                .embodied_body_get("lockstep_arm")
+                .await
+                .is_ok_and(|b| b.online)
+        })
+        .await
+    );
+
+    let cap_attach =
+        encode_remote_capability_name(&harness.ext_source, DEFAULT_EMBODIED_GROUP, TOOL_ATTACH);
+    let cap_dir = encode_remote_capability_name(
+        &harness.ext_source,
+        DEFAULT_EMBODIED_GROUP,
+        TOOL_SET_DIRECTIVE,
+    );
+
+    // 1. Attach and start directive #1.
+    harness.oracle.push_turn(vec![
+        CapabilityCall::new("a1", cap_attach, json!({ "body_id": "lockstep_arm" })),
+        CapabilityCall::new(
+            "a2",
+            cap_dir.clone(),
+            json!({ "body_id": "lockstep_arm", "intent": "pick up bowl one" }),
+        ),
+    ]);
+    let bot = harness
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::Agent(Caller::Foreground),
+            "lockstep-bot".to_owned(),
+            "Verify lockstep action chunking and consecutive alert halts".to_owned(),
+            None,
+            Some(vec![Part::text("Attach lockstep_arm and run task 1.")]),
+            None,
+        )
+        .await?;
+    let _ = harness.wait_bot_idle(&bot.id).await?;
+
+    // Push perception #1 to enter the 140ms remote VLA step, then push a stale keepalive
+    // perception #2 DURING the in-flight HTTP call. Lock-step pruning must discard #2 before
+    // dispatching chunk #1 so only ONE chunk is executed!
+    body.send_perception(simple_perception(1, "pre_chunk_0", None))
+        .await?;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    body.send_perception(simple_perception(2, "keepalive_same_state", None))
+        .await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            !body.executes.lock().await.is_empty()
+        })
+        .await
+    );
+    tokio::time::sleep(Duration::from_millis(260)).await;
+    assert_eq!(
+        body.executes.lock().await.len(),
+        1,
+        "stale pre-execution keepalive frame must not trigger a duplicate overlapping ActionChunk"
+    );
+
+    // 2. Emit `subtask_succeeded` with `halt_cerebellum = true`: must soft-pause to ReadyIdle
+    //    (NOT EmergencyHold), send SoftPause, and wake the Bot cleanly.
+    body.send_event(BodyEvent::Alert {
+        code: "subtask_succeeded".to_owned(),
+        urgency: om_ext_embodied::EscalationUrgency::High,
+        halt_cerebellum: true,
+        summary: "Task 1 finished".to_owned(),
+        frame_id: None,
+    })
+    .await?;
+
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            harness
+                .admin
+                .embodied_session_inspect("lockstep_arm")
+                .await
+                .is_ok_and(|s| s.state == SessionState::ReadyIdle && s.total_escalations == 1)
+        })
+        .await,
+        "halt_cerebellum Alert must transition CerebellumActive -> ReadyIdle and escalate once"
+    );
+    assert!(
+        body.stops
+            .lock()
+            .await
+            .iter()
+            .any(|s| s.mode == BodyStopMode::SoftPause),
+        "halt_cerebellum Alert must dispatch SoftPause to Body"
+    );
+    let _ = harness.wait_bot_idle(&bot.id).await?;
+
+    // 3. Immediately start directive #2 (well within the 15s default cooldown!) and emit the exact
+    //    same `subtask_succeeded` alert code: cooldown reset on set_directive must deliver it!
+    harness.oracle.push_turn(vec![CapabilityCall::new(
+        "a3",
+        cap_dir,
+        json!({ "body_id": "lockstep_arm", "intent": "pick up bowl two" }),
+    )]);
+    harness
+        .admin
+        .bots()
+        .talk(&proto::control::BotTalkRequest {
+            bot_id: bot.id.clone(),
+            parts: vec![Part::text("Start task 2 now.")],
+            priority: proto::event::Priority::Normal,
+            idempotency_key: None,
+        })
+        .await?;
+    let _ = harness.wait_bot_idle(&bot.id).await?;
+
+    body.send_event(BodyEvent::Alert {
+        code: "subtask_succeeded".to_owned(),
+        urgency: om_ext_embodied::EscalationUrgency::High,
+        halt_cerebellum: true,
+        summary: "Task 2 finished".to_owned(),
+        frame_id: None,
+    })
+    .await?;
+
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            harness
+                .admin
+                .embodied_session_inspect("lockstep_arm")
+                .await
+                .is_ok_and(|s| s.state == SessionState::ReadyIdle && s.total_escalations == 2)
+        })
+        .await,
+        "second directive's subtask_succeeded alert must not be suppressed by task 1's cooldown"
+    );
+
+    // 4. Trigger a remote Cerebellum HTTP 500 failure and verify `session.trace` records
+    //    `HysteresisDecisionKind::StepFailed` (never `DroppedStaleRevision`).
+    chunk_cfg.delay_ms.store(0, Ordering::Relaxed);
+    chunk_cfg.fail_requests.store(true, Ordering::Relaxed);
+    let cap_dir_3 = encode_remote_capability_name(
+        &harness.ext_source,
+        DEFAULT_EMBODIED_GROUP,
+        TOOL_SET_DIRECTIVE,
+    );
+    harness.oracle.push_turn(vec![CapabilityCall::new(
+        "a4",
+        cap_dir_3,
+        json!({ "body_id": "lockstep_arm", "intent": "trigger step failure" }),
+    )]);
+    harness
+        .admin
+        .bots()
+        .talk(&proto::control::BotTalkRequest {
+            bot_id: bot.id.clone(),
+            parts: vec![Part::text("Start task 3.")],
+            priority: proto::event::Priority::Normal,
+            idempotency_key: None,
+        })
+        .await?;
+    let _ = harness.wait_bot_idle(&bot.id).await?;
+    body.send_perception(simple_perception(3, "fail_tick", None))
+        .await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            harness
+                .admin
+                .embodied_session_trace(&om_ext_embodied::SessionTraceRequest {
+                    body_id: "lockstep_arm".to_owned(),
+                    limit: Some(20),
+                })
+                .await
+                .is_ok_and(|t| {
+                    t.entries
+                        .iter()
+                        .any(|e| e.disposition == HysteresisDecisionKind::StepFailed)
+                })
+        })
+        .await,
+        "HTTP 500 step failure must be recorded with disposition StepFailed"
+    );
+
+    body.disconnect().await;
+    chunk_server.shutdown().await;
+    harness.shutdown().await;
+    Ok(())
+}

@@ -1226,6 +1226,11 @@ pub enum BodyEvent {
         /// Alert urgency.
         #[serde(default)]
         urgency: EscalationUrgency,
+        /// Whether this alert should soft-pause the active Cerebellum (`ReadyIdle`) while waking
+        /// the Brain (for example `subtask_succeeded` or `episode_limit`). `Urgent` alerts always
+        /// halt into `EmergencyHold` regardless of this flag.
+        #[serde(default)]
+        halt_cerebellum: bool,
         /// Concise summary.
         summary: String,
         /// Optional `frame_id`.
@@ -1420,6 +1425,8 @@ pub enum HysteresisDecisionKind {
     SuppressedByBrainTool,
     /// Dropped because `response.directive_revision < current_revision`.
     DroppedStaleRevision,
+    /// Remote Cerebellum invocation failed (timeout, transport error, or invalid output).
+    StepFailed,
 }
 
 /// Single bounded black-box tick recorded by `SessionRecorder` (`embodied.session.trace`).

@@ -63,6 +63,12 @@ impl LatestPerceptionSlot {
         self.latest.lock().await.take()
     }
 
+    /// Discards any queued perception frame captured before a newly dispatched `ActionChunk`
+    /// begins executing on the Body, preventing stale double-driven open-loop chunks.
+    pub(crate) async fn clear_stale(&self) {
+        *self.latest.lock().await = None;
+    }
+
     /// Wakes the control loop (for example after `set_directive` or `unlock`).
     pub(crate) fn wake(&self) {
         self.notify.notify_one();
@@ -133,14 +139,14 @@ pub(crate) fn spawn_body_control_loop(
                     // After pacing sleep, check if an even newer perception arrived (Latest-Wins).
                     if let Some(newer) = slot.take().await {
                         last_tick_started = Some(Instant::now());
-                        process_single_tick(&coordinator, &body_id, newer).await;
+                        process_single_tick(&coordinator, &body_id, &slot, newer).await;
                         continue;
                     }
                 }
             }
 
             last_tick_started = Some(Instant::now());
-            process_single_tick(&coordinator, &body_id, frame).await;
+            process_single_tick(&coordinator, &body_id, &slot, frame).await;
         }
 
         debug!(body_id = %body_id, "embodied single-in-flight control loop stopped");
@@ -151,6 +157,7 @@ pub(crate) fn spawn_body_control_loop(
 async fn process_single_tick(
     coordinator: &Arc<SessionCoordinator>,
     body_id: &str,
+    slot: &Arc<LatestPerceptionSlot>,
     frame: BodyPerceptionFrame,
 ) {
     let Some(ctx) = coordinator.prepare_control_tick(body_id, &frame).await else {
@@ -420,7 +427,15 @@ async fn process_single_tick(
                             steps: chunk.steps.clone(),
                         },
                     };
+                    // Discard any pre-execution keepalive/periodic perception captured while the
+                    // remote VLA call was in flight, then wait lock-step for `body.execute_ack`
+                    // so the next VLA chunk observes post-execution state without double-driving.
+                    slot.clear_stale().await;
+                    let ack_rx = coordinator.register_execute_ack(body_id, exec_seq).await;
                     if let Err(err) = ctx.handle.execute(cmd).await {
+                        coordinator
+                            .cancel_pending_execute_ack(body_id, exec_seq)
+                            .await;
                         warn!(body_id = %body_id, error = %err, "body.execute action_chunk failed");
                     } else {
                         coordinator.record_action_chunk_dispatch(
@@ -430,6 +445,20 @@ async fn process_single_tick(
                             response.latency_ms,
                         );
                         execute_sequence = Some(exec_seq);
+                        let chunk_span_ms =
+                            u64::from(chunk.dt_ms).saturating_mul(chunk.steps.len() as u64);
+                        let ack_timeout = Duration::from_millis(
+                            chunk_span_ms.saturating_add(2_000).clamp(500, 15_000),
+                        );
+                        let ack_wait = ctx
+                            .step_cancel
+                            .run_until_cancelled(tokio::time::timeout(ack_timeout, ack_rx))
+                            .await;
+                        if !matches!(ack_wait, Some(Ok(Ok(_)))) {
+                            coordinator
+                                .cancel_pending_execute_ack(body_id, exec_seq)
+                                .await;
+                        }
                     }
                 }
                 HysteresisDecisionKind::Executed

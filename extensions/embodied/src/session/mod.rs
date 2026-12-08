@@ -28,7 +28,7 @@ use proto::event::Part;
 use proto::{BotId, CapabilityOutput, Value};
 use sdk::CancelToken;
 use serde_json::json;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
@@ -36,13 +36,13 @@ use crate::body::{BodyConnectionHandle, BodyRegistry, ToolProgressSender};
 use crate::cerebellum::{CerebellumRegistry, ResolvedCerebellum};
 use crate::config::EmbodiedRuntimeConfig;
 use crate::contract::{
-    BodyEvent, BodyHandshake, BodyPerceptionFrame, BodySpec, BodyStopCommand, BodyStopMode,
-    CerebellumConfidence, CerebellumEscalation, CerebellumMediaFrame, CerebellumStepRequest,
-    CerebellumStepResponse, Directive, EmbodiedError, EscalationUrgency, HysteresisDecisionKind,
-    MAX_BEFORE_INFER_BYTES, MAX_UNTRUSTED_TEXT_BYTES, Result, SIGNAL_SESSION_EMERGENCY,
-    SIGNAL_SESSION_ESCALATED, SIGNAL_SESSION_SAFETY_LOCK_CHANGED, SessionSnapshot, SessionState,
-    SessionTraceEntry, SetDirectiveToolArgs, sanitize_untrusted_text, validate_identifier,
-    wrap_untrusted_body_telemetry,
+    BodyEvent, BodyExecuteAck, BodyHandshake, BodyPerceptionFrame, BodySpec, BodyStopCommand,
+    BodyStopMode, CerebellumConfidence, CerebellumEscalation, CerebellumMediaFrame,
+    CerebellumStepRequest, CerebellumStepResponse, Directive, EmbodiedError, EscalationUrgency,
+    HysteresisDecisionKind, MAX_BEFORE_INFER_BYTES, MAX_UNTRUSTED_TEXT_BYTES, Result,
+    SIGNAL_SESSION_EMERGENCY, SIGNAL_SESSION_ESCALATED, SIGNAL_SESSION_SAFETY_LOCK_CHANGED,
+    SessionSnapshot, SessionState, SessionTraceEntry, SetDirectiveToolArgs,
+    sanitize_untrusted_text, validate_identifier, wrap_untrusted_body_telemetry,
 };
 use crate::host_port::EmbodiedHostPort;
 use crate::session::control_loop::{LatestPerceptionSlot, spawn_body_control_loop};
@@ -214,6 +214,7 @@ pub(crate) struct SessionCoordinator {
     sessions: RwLock<BTreeMap<String, BodySession>>,
     bot_leases: RwLock<BTreeMap<BotId, BTreeSet<String>>>,
     loop_tasks: Mutex<BTreeMap<String, LoopTaskHandle>>,
+    pending_execute_acks: Mutex<BTreeMap<(String, u64), oneshot::Sender<BodyExecuteAck>>>,
 }
 
 impl std::fmt::Debug for SessionCoordinator {
@@ -245,7 +246,49 @@ impl SessionCoordinator {
             sessions: RwLock::new(BTreeMap::new()),
             bot_leases: RwLock::new(BTreeMap::new()),
             loop_tasks: Mutex::new(BTreeMap::new()),
+            pending_execute_acks: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// Registers a waiter for the Body's `body.execute_ack` matching `(body_id, sequence)`.
+    pub(crate) async fn register_execute_ack(
+        &self,
+        body_id: &str,
+        sequence: u64,
+    ) -> oneshot::Receiver<BodyExecuteAck> {
+        let (tx, rx) = oneshot::channel();
+        self.pending_execute_acks
+            .lock()
+            .await
+            .insert((body_id.to_owned(), sequence), tx);
+        rx
+    }
+
+    /// Resolves any pending `body.execute_ack` waiter for `(body_id, ack.sequence)`.
+    pub(crate) async fn complete_execute_ack(&self, body_id: &str, ack: BodyExecuteAck) {
+        if let Some(tx) = self
+            .pending_execute_acks
+            .lock()
+            .await
+            .remove(&(body_id.to_owned(), ack.sequence))
+        {
+            let _ = tx.send(ack);
+        }
+    }
+
+    /// Cleans up a timed-out or cancelled `body.execute_ack` waiter.
+    pub(crate) async fn cancel_pending_execute_ack(&self, body_id: &str, sequence: u64) {
+        self.pending_execute_acks
+            .lock()
+            .await
+            .remove(&(body_id.to_owned(), sequence));
+    }
+
+    async fn clear_execute_acks_for_body(&self, body_id: &str) {
+        self.pending_execute_acks
+            .lock()
+            .await
+            .retain(|(bid, _), _| bid != body_id);
     }
 
     /// Returns current Unix milliseconds from the host clock.
@@ -359,6 +402,7 @@ impl SessionCoordinator {
                 None
             }
         };
+        self.clear_execute_acks_for_body(body_id).await;
         if let Some((cid, sid)) = reset_info {
             self.cerebellums.reset_session(&cid, &sid).await;
         }
@@ -366,6 +410,7 @@ impl SessionCoordinator {
 
     /// Removes session state and stops the per-Body control loop (called on `embodied.body.remove`).
     pub(crate) async fn remove_body_session(&self, body_id: &str) {
+        self.clear_execute_acks_for_body(body_id).await;
         let prev_bot = {
             let mut sessions = self
                 .sessions
@@ -452,7 +497,7 @@ impl SessionCoordinator {
                 session.hold_reason = None;
                 session.directive = None;
                 session.directive_revision = session.directive_revision.saturating_add(1);
-                session.escalation_gate.reset_debounce();
+                session.escalation_gate.reset_for_new_directive();
                 session.remote_session_id = format!("sess_{body_id}_{}", self.now_ms());
             }
         }
@@ -501,7 +546,7 @@ impl SessionCoordinator {
             session.safety_locked = false;
             session.hold_reason = None;
             session.session_cerebellum_override = None;
-            session.escalation_gate.reset_debounce();
+            session.escalation_gate.reset_for_new_directive();
             let prev = session.bound_bot_id.take();
             let reset = session
                 .last_used_cerebellum_id
@@ -641,7 +686,7 @@ impl SessionCoordinator {
             session.directive_revision = next_rev;
             session.directive = Some(directive);
             session.hold_reason = None;
-            session.escalation_gate.reset_debounce();
+            session.escalation_gate.reset_for_new_directive();
             session.last_used_cerebellum_id = new_cid;
             if session.state != SessionState::BrainToolActive {
                 session.state = if resolved.is_some() {
@@ -1218,6 +1263,19 @@ impl SessionCoordinator {
             })
         };
         if let Some(esc) = decision {
+            if esc.halt_cerebellum
+                && esc.urgency != EscalationUrgency::Urgent
+                && let Some(handle) = self.bodies.connection_handle(body_id)
+            {
+                let (rev, _) = self.current_revision_and_state(body_id);
+                let _ = handle
+                    .stop(BodyStopCommand {
+                        mode: BodyStopMode::SoftPause,
+                        directive_revision: rev,
+                        reason: format!("body alert halt: {}", esc.code),
+                    })
+                    .await;
+            }
             self.dispatch_escalation(body_id, esc).await;
         }
     }
@@ -1782,7 +1840,7 @@ impl SessionCoordinator {
                 selected_option_id: None,
                 top1_probability: None,
                 normalized_entropy: None,
-                disposition: HysteresisDecisionKind::DroppedStaleRevision,
+                disposition: HysteresisDecisionKind::StepFailed,
                 execute_sequence: None,
                 escalation_code: None,
                 note: Some(format!("step failed: {error}")),

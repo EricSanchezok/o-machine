@@ -213,6 +213,50 @@ fn untrusted_body_telemetry_truncates_and_neutralizes_breakout_tags() {
     assert!(std::str::from_utf8(truncated.as_bytes()).is_ok());
 }
 
+#[test]
+fn alert_halt_cerebellum_defaults_false_and_step_failed_serializes()
+-> Result<(), Box<dyn std::error::Error>> {
+    use om_ext_embodied::{BodyEvent, EscalationUrgency, HysteresisDecisionKind};
+
+    let minimal: BodyEvent = serde_json::from_value(serde_json::json!({
+        "event_kind": "alert",
+        "code": "subtask_succeeded",
+        "summary": "done"
+    }))?;
+    assert_eq!(
+        minimal,
+        BodyEvent::Alert {
+            code: "subtask_succeeded".to_owned(),
+            urgency: EscalationUrgency::Normal,
+            halt_cerebellum: false,
+            summary: "done".to_owned(),
+            frame_id: None,
+        }
+    );
+
+    let halting: BodyEvent = serde_json::from_value(serde_json::json!({
+        "event_kind": "alert",
+        "code": "subtask_succeeded",
+        "urgency": "high",
+        "halt_cerebellum": true,
+        "summary": "grasp placed"
+    }))?;
+    assert!(matches!(
+        halting,
+        BodyEvent::Alert {
+            halt_cerebellum: true,
+            urgency: EscalationUrgency::High,
+            ..
+        }
+    ));
+
+    assert_eq!(
+        serde_json::to_string(&HysteresisDecisionKind::StepFailed)?,
+        "\"step_failed\""
+    );
+    Ok(())
+}
+
 fn sample_handshake(body_id: &str) -> BodyHandshake {
     BodyHandshake {
         protocol_version: BODY_PROTOCOL_VERSION.to_owned(),

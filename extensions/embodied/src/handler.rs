@@ -541,6 +541,7 @@ impl EmbodiedManager {
                         "body.execute non-accepted ack"
                     );
                 }
+                self.sessions.complete_execute_ack(&body_id, ack).await;
             }
             BodyTransportEvent::ToolProgress { progress, .. } => {
                 self.bodies.handle_tool_progress(progress).await;

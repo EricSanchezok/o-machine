@@ -49,11 +49,20 @@ pub(crate) struct EscalationGate {
 }
 
 impl EscalationGate {
-    /// Clears consecutive confirmation counters (called on `set_directive`, `stop`, `detach`).
+    /// Clears consecutive confirmation counters (called on `stop`).
     pub(crate) fn reset_debounce(&mut self) {
         self.pending_code = None;
         self.pending_code_ticks = 0;
         self.uncertain_ticks = 0;
+    }
+
+    /// Clears debounce counters AND per-code cooldown timestamps when starting a brand-new
+    /// directive or detaching, so rapid back-to-back subtasks (e.g. consecutive `subtask_succeeded`
+    /// alerts across distinct `directive_revision`s) are never suppressed by an older directive's
+    /// cooldown window.
+    pub(crate) fn reset_for_new_directive(&mut self) {
+        self.reset_debounce();
+        self.last_emitted_ms.clear();
     }
 
     /// Evaluates Gate 1 (explicit Cerebellum escalation) and Gate 2 (confidence / entropy / stalled).
@@ -219,6 +228,7 @@ impl EscalationGate {
             BodyEvent::Alert {
                 code,
                 urgency,
+                halt_cerebellum,
                 summary,
                 frame_id,
             } => {
@@ -231,7 +241,7 @@ impl EscalationGate {
                 Some(EscalationDecision {
                     code: code.clone(),
                     urgency: *urgency,
-                    halt_cerebellum: *urgency == EscalationUrgency::Urgent,
+                    halt_cerebellum: *halt_cerebellum || *urgency == EscalationUrgency::Urgent,
                     reason: summary.clone(),
                     frame_id: frame_id.clone(),
                 })
