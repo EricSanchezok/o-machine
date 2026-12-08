@@ -620,3 +620,33 @@ signal_max_emits_per_minute = 240
     }
     Ok(())
 }
+
+#[test]
+fn oracle_retry_section_parses_validates_and_propagates_to_oracle_config() -> TestResult {
+    let parsed = DaemonConfig::parse_toml(
+        r"
+[oracle.retry]
+max_retries_per_target = 4
+initial_delay_ms = 250
+max_delay_ms = 4000
+max_retry_after_ms = 15000
+",
+    )?;
+    parsed.validate()?;
+    let catalog = oracle::ModelCatalog::builtin();
+    let oracle_cfg = parsed.to_oracle_config_with_env(&catalog, |_| None)?;
+    assert_eq!(oracle_cfg.retry_policy.max_retries_per_target, 4);
+    assert_eq!(oracle_cfg.retry_policy.initial_delay_ms, 250);
+    assert_eq!(oracle_cfg.retry_policy.max_delay_ms, 4_000);
+    assert_eq!(oracle_cfg.retry_policy.max_retry_after_ms, 15_000);
+
+    for bad_toml in [
+        "[oracle.retry]\nmax_retries_per_target = 11\n",
+        "[oracle.retry]\ninitial_delay_ms = 5000\nmax_delay_ms = 1000\n",
+        "[oracle.retry]\nmax_retry_after_ms = 999999\n",
+    ] {
+        let cfg = DaemonConfig::parse_toml(bad_toml)?;
+        assert!(matches!(cfg.validate(), Err(ServerError::Validation(_))));
+    }
+    Ok(())
+}

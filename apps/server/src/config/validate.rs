@@ -215,6 +215,10 @@ impl DaemonConfig {
     }
 
     fn validate_oracle(&self) -> Result<()> {
+        self.oracle
+            .retry
+            .validate()
+            .map_err(|msg| ServerError::Validation(format!("oracle.retry: {msg}")))?;
         for (id, entry) in &self.oracle.providers {
             if id.trim().is_empty() {
                 return Err(ServerError::Validation(
@@ -417,7 +421,10 @@ impl DaemonConfig {
         catalog: &ModelCatalog,
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Result<OracleBaseline> {
-        let mut baseline = OracleBaseline::default();
+        let mut baseline = OracleBaseline {
+            retry_policy: self.oracle.retry,
+            ..OracleBaseline::default()
+        };
         if self.oracle.discover_from_env {
             for (id, provider) in discover_providers_from_env(catalog, &lookup) {
                 baseline.providers.insert(

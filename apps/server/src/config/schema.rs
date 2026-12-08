@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 
-use oracle::{ModelOverride, WireProtocol};
+use oracle::{ModelOverride, RetryPolicy, WireProtocol};
 use proto::runtime::ExtensionInferenceGuardrails;
 use serde::{Deserialize, Serialize};
 
@@ -527,6 +527,9 @@ pub struct OracleSection {
     /// Auto-discover configured LLM providers from standard environment variables (`true` default).
     #[serde(default = "default_true")]
     pub discover_from_env: bool,
+    /// Pre-first-delta transient retry and backoff policy (`[oracle.retry]`).
+    #[serde(default, skip_serializing_if = "is_default_retry_policy")]
+    pub retry: RetryPolicy,
     /// Explicit provider entries (`api_key` and `headers` support `"${ENV_VAR}"` expansion).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub providers: BTreeMap<String, ProviderEntry>,
@@ -539,10 +542,16 @@ impl Default for OracleSection {
     fn default() -> Self {
         Self {
             discover_from_env: true,
+            retry: RetryPolicy::default(),
             providers: BTreeMap::new(),
             routes: BTreeMap::new(),
         }
     }
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_default_retry_policy(policy: &RetryPolicy) -> bool {
+    *policy == RetryPolicy::default()
 }
 
 /// Explicit LLM provider declaration inside `[oracle.providers.<id>]`.
