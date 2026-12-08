@@ -7,6 +7,8 @@
 mod acl_resolver;
 mod backfill;
 mod bank_and_config;
+#[cfg(feature = "client")]
+mod cli_ui;
 mod dreamer;
 mod model_hub;
 mod recall_engine;

@@ -4,22 +4,22 @@
 
 //! Companion CLI (`om-memory`) automatically dispatched by `om memory ...`.
 
+pub mod ui;
+
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand};
-use host::theme::{
-    ColorMode, print_json, render_header, render_kv_borderless, render_table, terminal_width,
-};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use host::theme::{ColorMode, print_json, terminal_width};
 use proto::BotId;
 use sdk::cli::ExtensionCliTarget;
 use sdk::{GatewayError, OMachineClient};
 
 use crate::client::MemoryControlClient as _;
 use crate::contract::{
-    BankAclGrantInput, BankPermission, MemoryAclGetRequest, MemoryAclSetRequest,
-    MemoryDreamRequest, MemoryError, MemoryExportRequest, MemoryForgetRequest,
-    MemoryInspectRequest, MemoryKind, MemoryListRequest, MemoryRememberRequest,
-    MemorySearchRequest, ProviderStatus, Result,
+    BankAclGrantInput, BankPermission, EdgeKind, MemoryAclGetRequest, MemoryAclSetRequest,
+    MemoryDreamRequest, MemoryEntityListRequest, MemoryEpisodeListRequest, MemoryError,
+    MemoryExportRequest, MemoryForgetRequest, MemoryGraphRequest, MemoryInspectRequest, MemoryKind,
+    MemoryListRequest, MemoryRememberRequest, MemorySearchRequest, Result,
 };
 use crate::env::{detect_color_mode, is_json_env_set};
 
@@ -28,7 +28,7 @@ use crate::env::{detect_color_mode, is_json_env_set};
 #[command(
     name = "om-memory",
     version,
-    about = "Inspect, search, explain, and govern O-Machine cognitive long-term memory"
+    about = "Inspect, visualize, search, explain, and govern O-Machine cognitive long-term memory"
 )]
 pub struct MemoryCli {
     /// Server connection & output flags injected by `om memory ...`.
@@ -70,6 +70,23 @@ pub enum MemoryCommand {
     Models,
     /// Export standing mental models and memories as Markdown.
     Export(ExportArgs),
+    /// List canonical entities and aliases linked to memories.
+    Entities(EntitiesArgs),
+    /// List tape-anchored L2 episodes across Foreground and Bot timelines.
+    Episodes(EpisodesArgs),
+    /// Visualize the associative memory graph as an adjacency tree, Mermaid flowchart, or Graphviz DOT.
+    Graph(GraphArgs),
+}
+
+/// Output format for `om memory graph`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum GraphFormat {
+    /// Human-readable overview card + bank-grouped Unicode box-drawing adjacency trees.
+    Tree,
+    /// Mermaid `flowchart LR` grouped by bank `subgraph`s.
+    Mermaid,
+    /// Graphviz `digraph memory_graph` ready to pipe into `dot -Tsvg`.
+    Dot,
 }
 
 /// Arguments for `om memory dream`.
@@ -98,6 +115,72 @@ pub struct ExportArgs {
     /// Optional output file path (writes to stdout when omitted).
     #[arg(short = 'o', long)]
     pub output: Option<PathBuf>,
+}
+
+/// Arguments for `om memory entities`.
+#[derive(Debug, Args)]
+pub struct EntitiesArgs {
+    /// Optional bank path or `<prefix>/*` pattern restricting linked memories.
+    #[arg(long)]
+    pub bank: Option<String>,
+    /// Optional entity kind filter (e.g. `person`, `project`, `tool`).
+    #[arg(long)]
+    pub kind: Option<String>,
+    /// Optional case-insensitive substring matching canonical name or alias.
+    #[arg(long)]
+    pub query: Option<String>,
+    /// Include entities linked only to historical (superseded/forgotten) memories.
+    #[arg(long)]
+    pub all: bool,
+    /// Page size (`1..=200`, default `50`).
+    #[arg(long, default_value_t = 50)]
+    pub limit: usize,
+    /// Pagination offset.
+    #[arg(long, default_value_t = 0)]
+    pub offset: usize,
+}
+
+/// Arguments for `om memory episodes`.
+#[derive(Debug, Args)]
+pub struct EpisodesArgs {
+    /// Optional exact stream key filter (`foreground` or `bot:<id>`).
+    #[arg(long)]
+    pub stream: Option<String>,
+    /// Optional specialist Bot ID shorthand (resolves to `bot:<id>`).
+    #[arg(long)]
+    pub bot: Option<String>,
+    /// Optional episode status filter (e.g. `active`, `archived`).
+    #[arg(long)]
+    pub status: Option<String>,
+    /// Page size (`1..=200`, default `50`).
+    #[arg(long, default_value_t = 50)]
+    pub limit: usize,
+    /// Pagination offset.
+    #[arg(long, default_value_t = 0)]
+    pub offset: usize,
+}
+
+/// Arguments for `om memory graph`.
+#[derive(Debug, Args)]
+pub struct GraphArgs {
+    /// Optional bank path or `<prefix>/*` pattern restricting returned nodes.
+    #[arg(long)]
+    pub bank: Option<String>,
+    /// Optional epistemic kind (`world`, `experience`, `observation`).
+    #[arg(long)]
+    pub kind: Option<String>,
+    /// Optional edge family filter (`entity`, `temporal`, `semantic`, `causal`, `derived`, `supersedes`; repeatable).
+    #[arg(long = "edge-kind")]
+    pub edge_kinds: Vec<String>,
+    /// Include superseded/forgotten historical memories and `supersedes` edges.
+    #[arg(long)]
+    pub historical: bool,
+    /// Maximum memory nodes returned (`1..=500`, default `120`).
+    #[arg(long, default_value_t = 120)]
+    pub max_nodes: usize,
+    /// Output rendering format (`tree`, `mermaid`, `dot`).
+    #[arg(long, value_enum, default_value_t = GraphFormat::Tree)]
+    pub format: GraphFormat,
 }
 
 /// Shared search arguments for `om memory search` and `om memory explain`.
@@ -246,87 +329,19 @@ pub async fn dispatch(cli: MemoryCli) -> Result<()> {
         MemoryCommand::Banks => run_banks(&client, json_mode, color).await,
         MemoryCommand::Dream(args) => run_dream(&client, &args, json_mode, color).await,
         MemoryCommand::Models => run_models(&client, json_mode, color).await,
-        MemoryCommand::Export(args) => run_export(&client, &args, json_mode).await,
+        MemoryCommand::Export(args) => run_export(&client, &args, json_mode, color).await,
+        MemoryCommand::Entities(args) => run_entities(&client, &args, json_mode, color).await,
+        MemoryCommand::Episodes(args) => run_episodes(&client, &args, json_mode, color).await,
+        MemoryCommand::Graph(args) => run_graph(&client, &args, json_mode, color).await,
     }
 }
 
 async fn run_status(client: &OMachineClient, json_mode: bool, color: ColorMode) -> Result<()> {
     let report = client.memory_status().await.map_err(map_gateway_err)?;
     if json_mode {
-        print_json(&report).map_err(|err| MemoryError::Transport(err.to_string()))?;
-        return Ok(());
+        return emit_json(&report);
     }
-
-    println!("{}", render_header("Memory Status", color));
-    let rows = vec![
-        (
-            "Backend",
-            format!("{} (schema v{})", report.backend, report.schema_version),
-        ),
-        (
-            "Database",
-            format!("{} ({} bytes)", report.db_path, report.db_bytes),
-        ),
-        (
-            "Memories",
-            format!(
-                "{} active, {} historical ({} banks)",
-                report.active_memories, report.historical_memories, report.banks
-            ),
-        ),
-        (
-            "Graph",
-            format!(
-                "{} entities, {} edges ({} episodes, {} cursors)",
-                report.entities, report.edges, report.episodes, report.cursors_tracked
-            ),
-        ),
-        (
-            "Mental Models",
-            format!(
-                "{} standing ({} dirty; last_dream_ms={})",
-                report.mental_models,
-                report.mental_models_dirty,
-                report
-                    .last_dream_ms
-                    .map_or_else(|| "never".to_owned(), |ts| ts.to_string()),
-            ),
-        ),
-        (
-            "Embeddings",
-            format!(
-                "{} ready, {} pending ({}; model={})",
-                report.embeddings_ready,
-                report.embeddings_pending,
-                fmt_provider_status(&report.embedder_status),
-                report.embedder_model,
-            ),
-        ),
-        (
-            "Reranker",
-            format!(
-                "{} (model={})",
-                fmt_provider_status(&report.reranker_status),
-                report.reranker_model,
-            ),
-        ),
-        (
-            "HF Endpoint",
-            report
-                .hf_endpoint_resolved
-                .clone()
-                .unwrap_or_else(|| "auto".to_owned()),
-        ),
-        ("Mode", report.config.mode.to_string()),
-        (
-            "Config Revision",
-            format!(
-                "rev {} (max_inject={} B, recency_alpha={:.2})",
-                report.config_revision, report.config.max_inject_bytes, report.config.recency_alpha
-            ),
-        ),
-    ];
-    println!("{}", render_kv_borderless(&rows, color, terminal_width()));
+    println!("{}", ui::render_status(&report, color, terminal_width()));
     Ok(())
 }
 
@@ -341,7 +356,7 @@ async fn run_search(
     let as_bot = args
         .as_bot
         .as_deref()
-        .map(|raw| BotId::new(raw).map_err(|err| MemoryError::InvalidArgument(err.to_string())))
+        .map(|raw| parse_bot_id(raw.to_owned()))
         .transpose()?;
 
     let resp = client
@@ -361,66 +376,12 @@ async fn run_search(
         .map_err(map_gateway_err)?;
 
     if json_mode {
-        print_json(&resp).map_err(|err| MemoryError::Transport(err.to_string()))?;
-        return Ok(());
+        return emit_json(&resp);
     }
-
-    let title = if explain {
-        "Memory Recall Explain"
-    } else {
-        "Memory Search"
-    };
-    println!("{}", render_header(title, color));
-    if resp.abstained || resp.hits.is_empty() {
-        println!(
-            "Abstained ({} candidates evaluated, {} ms): {}",
-            resp.candidates_evaluated,
-            resp.elapsed_ms,
-            resp.abstain_reason.as_deref().unwrap_or("no matches")
-        );
-        return Ok(());
-    }
-
-    if explain {
-        let headers = [
-            "ID", "Bank", "Vec", "BM25", "Graph", "RRF", "Rerank", "Final", "Content",
-        ];
-        let rows: Vec<Vec<String>> = resp
-            .hits
-            .iter()
-            .map(|h| {
-                let ex = h.explain.as_ref();
-                vec![
-                    h.memory.id.clone(),
-                    h.memory.bank.clone(),
-                    fmt_opt_f32(ex.and_then(|e| e.vector_sim)),
-                    fmt_opt_f32(ex.and_then(|e| e.bm25_score)),
-                    fmt_opt_f32(ex.and_then(|e| e.graph_activation)),
-                    fmt_opt_f32(ex.map(|e| e.rrf_score)),
-                    fmt_opt_f32(ex.and_then(|e| e.rerank_score)),
-                    format!("{:.4}", h.score),
-                    clip_text(&h.memory.content, 48),
-                ]
-            })
-            .collect();
-        println!("{}", render_table(&headers, &rows, &[0, 1], color));
-    } else {
-        let headers = ["ID", "Bank", "Kind", "Score", "Content"];
-        let rows: Vec<Vec<String>> = resp
-            .hits
-            .iter()
-            .map(|h| {
-                vec![
-                    h.memory.id.clone(),
-                    h.memory.bank.clone(),
-                    h.memory.kind.to_string(),
-                    format!("{:.4}", h.score),
-                    clip_text(&h.memory.content, 72),
-                ]
-            })
-            .collect();
-        println!("{}", render_table(&headers, &rows, &[0, 1, 2, 3], color));
-    }
+    println!(
+        "{}",
+        ui::render_search(&resp, explain, color, terminal_width())
+    );
     Ok(())
 }
 
@@ -444,30 +405,12 @@ async fn run_list(
         .map_err(map_gateway_err)?;
 
     if json_mode {
-        print_json(&resp).map_err(|err| MemoryError::Transport(err.to_string()))?;
-        return Ok(());
+        return emit_json(&resp);
     }
-
     println!(
         "{}",
-        render_header(&format!("Memories ({} total)", resp.total), color)
+        ui::render_list(&resp, args.offset, color, terminal_width())
     );
-    let headers = ["ID", "Bank", "Kind", "Origin", "Active", "Content"];
-    let rows: Vec<Vec<String>> = resp
-        .memories
-        .iter()
-        .map(|m| {
-            vec![
-                m.id.clone(),
-                m.bank.clone(),
-                m.kind.to_string(),
-                m.origin.to_string(),
-                if m.is_active() { "yes" } else { "no" }.to_owned(),
-                clip_text(&m.content, 64),
-            ]
-        })
-        .collect();
-    println!("{}", render_table(&headers, &rows, &[0, 1, 2, 3, 4], color));
     Ok(())
 }
 
@@ -485,25 +428,12 @@ async fn run_inspect(
         .map_err(map_gateway_err)?;
 
     if json_mode {
-        print_json(&resp).map_err(|err| MemoryError::Transport(err.to_string()))?;
-        return Ok(());
+        return emit_json(&resp);
     }
-
-    let m = &resp.detail.memory;
-    println!("{}", render_header(&format!("Memory {}", m.id), color));
-    let rows = vec![
-        ("Bank", m.bank.clone()),
-        ("Kind", m.kind.to_string()),
-        ("Origin", format!("{} ({})", m.origin, m.source_actor)),
-        ("Active", m.is_active().to_string()),
-        ("Tags", m.tags.join(", ")),
-        ("Tape Ref", m.tape_ref().unwrap_or_else(|| "-".to_owned())),
-        ("Entities", resp.detail.entities.len().to_string()),
-        ("Edges", resp.detail.edges.len().to_string()),
-        ("Evidence", resp.detail.evidence.len().to_string()),
-        ("Content", m.content.clone()),
-    ];
-    println!("{}", render_kv_borderless(&rows, color, terminal_width()));
+    println!(
+        "{}",
+        ui::render_inspect(&resp.detail, color, terminal_width())
+    );
     Ok(())
 }
 
@@ -530,16 +460,9 @@ async fn run_add(
         .map_err(map_gateway_err)?;
 
     if json_mode {
-        print_json(&resp).map_err(|err| MemoryError::Transport(err.to_string()))?;
-        return Ok(());
+        return emit_json(&resp);
     }
-
-    let verb = if resp.created { "Stored" } else { "Reinforced" };
-    println!("{}", render_header("Memory Remembered", color));
-    println!(
-        "{verb} {} in [{}] ({} edges woven)",
-        resp.memory.id, resp.memory.bank, resp.edges_created
-    );
+    println!("{}", ui::render_add_result(&resp, color, terminal_width()));
     Ok(())
 }
 
@@ -560,14 +483,11 @@ async fn run_forget(
         .map_err(map_gateway_err)?;
 
     if json_mode {
-        print_json(&resp).map_err(|err| MemoryError::Transport(err.to_string()))?;
-        return Ok(());
+        return emit_json(&resp);
     }
-
-    println!("{}", render_header("Memory Forgotten", color));
     println!(
-        "Invalidated {} in [{}] (valid_to_ms={})",
-        resp.memory_id, resp.bank, resp.valid_to_ms
+        "{}",
+        ui::render_forget_result(&resp, color, terminal_width())
     );
     Ok(())
 }
@@ -579,7 +499,18 @@ async fn run_acl(
     color: ColorMode,
 ) -> Result<()> {
     match action {
-        AclCommand::Get { bot_id } => run_acl_get(client, bot_id, json_mode, color).await,
+        AclCommand::Get { bot_id } => {
+            let bot_id = parse_bot_id(bot_id)?;
+            let resp = client
+                .memory_acl_get(&MemoryAclGetRequest { bot_id })
+                .await
+                .map_err(map_gateway_err)?;
+            if json_mode {
+                return emit_json(&resp);
+            }
+            println!("{}", ui::render_acl_get(&resp, color, terminal_width()));
+            Ok(())
+        }
         AclCommand::Grant {
             bot_id,
             bank_pattern,
@@ -600,7 +531,7 @@ async fn run_acl(
                 })
                 .await
                 .map_err(map_gateway_err)?;
-            print_acl_set_result(&resp, json_mode, color)
+            emit_acl_set(&resp, json_mode, color)
         }
         AclCommand::Revoke {
             bot_id,
@@ -617,7 +548,7 @@ async fn run_acl(
                 })
                 .await
                 .map_err(map_gateway_err)?;
-            print_acl_set_result(&resp, json_mode, color)
+            emit_acl_set(&resp, json_mode, color)
         }
         AclCommand::Set {
             bot_id,
@@ -647,93 +578,17 @@ async fn run_acl(
                 })
                 .await
                 .map_err(map_gateway_err)?;
-            print_acl_set_result(&resp, json_mode, color)
+            emit_acl_set(&resp, json_mode, color)
         }
     }
 }
 
-async fn run_acl_get(
-    client: &OMachineClient,
-    bot_id: String,
-    json_mode: bool,
-    color: ColorMode,
-) -> Result<()> {
-    let bot_id = parse_bot_id(bot_id)?;
-    let resp = client
-        .memory_acl_get(&MemoryAclGetRequest { bot_id })
-        .await
-        .map_err(map_gateway_err)?;
+async fn run_banks(client: &OMachineClient, json_mode: bool, color: ColorMode) -> Result<()> {
+    let resp = client.memory_bank_list().await.map_err(map_gateway_err)?;
     if json_mode {
-        print_json(&resp).map_err(|err| MemoryError::Transport(err.to_string()))?;
-        return Ok(());
+        return emit_json(&resp);
     }
-    println!(
-        "{}",
-        render_header(&format!("Bot Memory ACL: {}", resp.bot_id), color)
-    );
-    let rows = vec![
-        (
-            "Owner",
-            resp.bot_owner
-                .as_ref()
-                .map_or_else(|| "foreground/internal".to_owned(), ToString::to_string),
-        ),
-        ("Default-Deny", resp.default_deny.to_string()),
-        ("Effective Read", resp.effective_read_patterns.join(", ")),
-        ("Effective Write", resp.effective_write_patterns.join(", ")),
-    ];
-    println!("{}", render_kv_borderless(&rows, color, terminal_width()));
-    if !resp.explicit_rules.is_empty() {
-        let headers = ["Bank Pattern", "Permission", "Source"];
-        let rule_rows: Vec<Vec<String>> = resp
-            .explicit_rules
-            .iter()
-            .map(|r| {
-                vec![
-                    r.bank_pattern.clone(),
-                    r.permission.to_string(),
-                    r.source.clone(),
-                ]
-            })
-            .collect();
-        println!(
-            "\n{}",
-            render_table(&headers, &rule_rows, &[0, 1, 2], color)
-        );
-    }
-    Ok(())
-}
-
-fn parse_bot_id(raw: String) -> Result<BotId> {
-    BotId::new(raw).map_err(|err| MemoryError::InvalidArgument(err.to_string()))
-}
-
-fn print_acl_set_result(
-    resp: &crate::contract::MemoryAclSetResponse,
-    json_mode: bool,
-    color: ColorMode,
-) -> Result<()> {
-    if json_mode {
-        print_json(resp).map_err(|err| MemoryError::Transport(err.to_string()))?;
-        return Ok(());
-    }
-    println!(
-        "{}",
-        render_header(&format!("Updated ACL: {}", resp.bot_id), color)
-    );
-    let headers = ["Bank Pattern", "Permission", "Source"];
-    let rows: Vec<Vec<String>> = resp
-        .explicit_rules
-        .iter()
-        .map(|r| {
-            vec![
-                r.bank_pattern.clone(),
-                r.permission.to_string(),
-                r.source.clone(),
-            ]
-        })
-        .collect();
-    println!("{}", render_table(&headers, &rows, &[0, 1, 2], color));
+    println!("{}", ui::render_banks(&resp, color, terminal_width()));
     Ok(())
 }
 
@@ -751,94 +606,30 @@ async fn run_dream(
         .await
         .map_err(map_gateway_err)?;
     if json_mode {
-        print_json(&report).map_err(|err| MemoryError::Transport(err.to_string()))?;
-        return Ok(());
+        return emit_json(&report);
     }
-    println!("{}", render_header("Memory Dream Completed", color));
-    let rows = vec![
-        ("Warm Ingested", report.ingested_warm.to_string()),
-        (
-            "Conflicts",
-            format!(
-                "{} evaluated, {} superseded",
-                report.conflicts_evaluated, report.memories_superseded
-            ),
-        ),
-        (
-            "Consolidation",
-            format!(
-                "{} entities merged, {} observations created",
-                report.entities_consolidated, report.observations_created
-            ),
-        ),
-        (
-            "Mental Models",
-            format!(
-                "{} compiled ({} slots updated, {} deleted)",
-                report.models_recompiled, report.slots_updated, report.slots_deleted
-            ),
-        ),
-        ("Elapsed", format!("{} ms", report.elapsed_ms)),
-    ];
-    println!("{}", render_kv_borderless(&rows, color, terminal_width()));
+    println!(
+        "{}",
+        ui::render_dream_report(&report, color, terminal_width())
+    );
     Ok(())
 }
 
 async fn run_models(client: &OMachineClient, json_mode: bool, color: ColorMode) -> Result<()> {
     let resp = client.memory_models().await.map_err(map_gateway_err)?;
     if json_mode {
-        print_json(&resp).map_err(|err| MemoryError::Transport(err.to_string()))?;
-        return Ok(());
+        return emit_json(&resp);
     }
-    println!(
-        "{}",
-        render_header(
-            &format!(
-                "Mental Models ({} / {} B)",
-                resp.total_slot_bytes, resp.max_slot_bytes
-            ),
-            color
-        )
-    );
-    let headers = [
-        "Slot",
-        "Bank Pattern",
-        "Exposure",
-        "Dirty",
-        "Bytes",
-        "SHA-256",
-    ];
-    let rows: Vec<Vec<String>> = resp
-        .models
-        .iter()
-        .map(|m| {
-            let short_sha = if m.content_sha256.len() >= 12 {
-                m.content_sha256[..12].to_owned()
-            } else if m.content_sha256.is_empty() {
-                "-".to_owned()
-            } else {
-                m.content_sha256.clone()
-            };
-            vec![
-                format!("ext:memory:{}", m.slug),
-                m.bank_pattern.clone(),
-                format!("{:?}", m.exposure).to_ascii_lowercase(),
-                if m.dirty { "yes" } else { "no" }.to_owned(),
-                m.compiled_md.len().to_string(),
-                short_sha,
-            ]
-        })
-        .collect();
-    println!("{}", render_table(&headers, &rows, &[0, 1, 2, 3, 4], color));
-    for model in &resp.models {
-        if !model.compiled_md.is_empty() {
-            println!("\n--- ext:memory:{} ---\n{}", model.slug, model.compiled_md);
-        }
-    }
+    println!("{}", ui::render_models(&resp, color, terminal_width()));
     Ok(())
 }
 
-async fn run_export(client: &OMachineClient, args: &ExportArgs, json_mode: bool) -> Result<()> {
+async fn run_export(
+    client: &OMachineClient,
+    args: &ExportArgs,
+    json_mode: bool,
+    color: ColorMode,
+) -> Result<()> {
     let resp = client
         .memory_export(&MemoryExportRequest {
             bank: args.bank.clone(),
@@ -851,16 +642,12 @@ async fn run_export(client: &OMachineClient, args: &ExportArgs, json_mode: bool)
         std::fs::write(path, &resp.markdown)?;
     }
     if json_mode {
-        print_json(&resp).map_err(|err| MemoryError::Transport(err.to_string()))?;
-        return Ok(());
+        return emit_json(&resp);
     }
     if let Some(ref path) = args.output {
         println!(
-            "Exported {} active, {} historical memories and {} mental models to {}",
-            resp.active_count,
-            resp.historical_count,
-            resp.models_count,
-            path.display()
+            "{}",
+            ui::render_export_saved(&resp, path, color, terminal_width())
         );
     } else {
         print!("{}", resp.markdown);
@@ -868,27 +655,118 @@ async fn run_export(client: &OMachineClient, args: &ExportArgs, json_mode: bool)
     Ok(())
 }
 
-async fn run_banks(client: &OMachineClient, json_mode: bool, color: ColorMode) -> Result<()> {
-    let resp = client.memory_bank_list().await.map_err(map_gateway_err)?;
-    if json_mode {
-        print_json(&resp).map_err(|err| MemoryError::Transport(err.to_string()))?;
-        return Ok(());
-    }
-    println!("{}", render_header("Memory Banks", color));
-    let headers = ["Bank", "Active", "Historical"];
-    let rows: Vec<Vec<String>> = resp
-        .banks
-        .iter()
-        .map(|b| {
-            vec![
-                b.bank.clone(),
-                b.active_count.to_string(),
-                b.historical_count.to_string(),
-            ]
+async fn run_entities(
+    client: &OMachineClient,
+    args: &EntitiesArgs,
+    json_mode: bool,
+    color: ColorMode,
+) -> Result<()> {
+    let resp = client
+        .memory_entity_list(&MemoryEntityListRequest {
+            bank: args.bank.clone(),
+            kind: args.kind.clone(),
+            query: args.query.clone(),
+            active_only: !args.all,
+            limit: Some(args.limit),
+            offset: args.offset,
         })
-        .collect();
-    println!("{}", render_table(&headers, &rows, &[0, 1, 2], color));
+        .await
+        .map_err(map_gateway_err)?;
+    if json_mode {
+        return emit_json(&resp);
+    }
+    println!(
+        "{}",
+        ui::render_entities(&resp, args.offset, color, terminal_width())
+    );
     Ok(())
+}
+
+async fn run_episodes(
+    client: &OMachineClient,
+    args: &EpisodesArgs,
+    json_mode: bool,
+    color: ColorMode,
+) -> Result<()> {
+    let bot_id = args
+        .bot
+        .as_deref()
+        .map(|raw| parse_bot_id(raw.to_owned()))
+        .transpose()?;
+    let resp = client
+        .memory_episode_list(&MemoryEpisodeListRequest {
+            stream_key: args.stream.clone(),
+            bot_id,
+            status: args.status.clone(),
+            since_ms: None,
+            until_ms: None,
+            limit: Some(args.limit),
+            offset: args.offset,
+        })
+        .await
+        .map_err(map_gateway_err)?;
+    if json_mode {
+        return emit_json(&resp);
+    }
+    println!(
+        "{}",
+        ui::render_episodes(&resp, args.offset, color, terminal_width())
+    );
+    Ok(())
+}
+
+async fn run_graph(
+    client: &OMachineClient,
+    args: &GraphArgs,
+    json_mode: bool,
+    color: ColorMode,
+) -> Result<()> {
+    let kind = args.kind.as_deref().map(MemoryKind::parse).transpose()?;
+    let mut edge_kinds = Vec::with_capacity(args.edge_kinds.len());
+    for raw in &args.edge_kinds {
+        edge_kinds.push(EdgeKind::parse(raw)?);
+    }
+    let resp = client
+        .memory_graph(&MemoryGraphRequest {
+            bank: args.bank.clone(),
+            kind,
+            edge_kinds,
+            since_ms: None,
+            until_ms: None,
+            include_historical: args.historical,
+            max_nodes: Some(args.max_nodes),
+        })
+        .await
+        .map_err(map_gateway_err)?;
+    if json_mode {
+        return emit_json(&resp);
+    }
+    match args.format {
+        GraphFormat::Tree => println!("{}", ui::render_graph_tree(&resp, color, terminal_width())),
+        GraphFormat::Mermaid => print!("{}", ui::render_graph_mermaid(&resp)),
+        GraphFormat::Dot => print!("{}", ui::render_graph_dot(&resp)),
+    }
+    Ok(())
+}
+
+fn emit_acl_set(
+    resp: &crate::contract::MemoryAclSetResponse,
+    json_mode: bool,
+    color: ColorMode,
+) -> Result<()> {
+    if json_mode {
+        return emit_json(resp);
+    }
+    println!("{}", ui::render_acl_set(resp, color, terminal_width()));
+    Ok(())
+}
+
+fn emit_json<T: serde::Serialize>(val: &T) -> Result<()> {
+    print_json(val).map_err(|err| MemoryError::Transport(err.to_string()))
+}
+
+fn parse_bot_id(raw: String) -> Result<BotId> {
+    BotId::new(raw).map_err(|err| MemoryError::InvalidArgument(err.to_string()))
 }
 
 fn map_gateway_err(err: GatewayError) -> MemoryError {
@@ -907,27 +785,5 @@ fn map_gateway_err(err: GatewayError) -> MemoryError {
             _ => MemoryError::Transport(format!("{code}: {message}")),
         },
         other => MemoryError::Transport(other.to_string()),
-    }
-}
-
-fn fmt_provider_status(status: &ProviderStatus) -> String {
-    match status {
-        ProviderStatus::Unavailable { reason } => format!("unavailable: {reason}"),
-        other => other.label().to_owned(),
-    }
-}
-
-fn fmt_opt_f32(val: Option<f32>) -> String {
-    val.map_or_else(|| "-".to_owned(), |v| format!("{v:.3}"))
-}
-
-fn clip_text(text: &str, max_chars: usize) -> String {
-    let clean = text.replace('\n', " ");
-    let mut chars = clean.chars();
-    let head: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{head}...")
-    } else {
-        head
     }
 }
