@@ -592,6 +592,7 @@ impl RecallEngine {
             let entry = acc.entry(hit.memory_id.clone()).or_default();
             entry.graph_activation = Some(hit.activation);
             entry.entity_matched |= hit.entity_matched;
+            entry.graph_propagated |= hit.propagated;
             entry.rrf_score += rrf_contribution(rank);
         }
 
@@ -679,7 +680,9 @@ impl RecallEngine {
                 let graph_pass = sig
                     .graph_activation
                     .is_some_and(|a| a >= MIN_GRAPH_ACTIVATION_FLOOR)
-                    && (sig.entity_matched || vector_pass || coverage.is_some_and(|c| c >= 0.20));
+                    && (sig.entity_matched
+                        || (sig.graph_propagated
+                            && (vector_pass || coverage.is_some_and(|c| c >= 0.20))));
                 (
                     vector_pass || bm25_pass || graph_pass,
                     sig.rrf_score * recency_mod,
@@ -841,6 +844,7 @@ struct CandidateSignals {
     bm25_score: Option<f32>,
     graph_activation: Option<f32>,
     entity_matched: bool,
+    graph_propagated: bool,
     rrf_score: f32,
 }
 

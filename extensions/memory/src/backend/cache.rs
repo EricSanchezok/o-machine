@@ -104,6 +104,13 @@ impl VectorCache {
         true
     }
 
+    /// Returns the cached normalized vector for `memory_id`, if present.
+    #[must_use]
+    pub fn get_vector(&self, memory_id: &str) -> Option<&[f32]> {
+        let idx = *self.index_by_id.get(memory_id)?;
+        Some(self.entries[idx].unit_vec.as_slice())
+    }
+
     /// Scans active vectors whose `bank` satisfies `bank_filter`, admitting only cosine similarities
     /// `>= min_sim` and returning up to `top_k` `(memory_id, cosine_sim)` pairs ordered descending.
     #[must_use]

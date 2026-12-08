@@ -44,6 +44,20 @@ pub use mental_model::{
     clamp_markdown_bytes, run_mental_model_compilation, slot_budget_for_slug,
 };
 
+pub(crate) async fn race_cancel<T>(
+    cancel: &CancelToken,
+    fut: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    if cancel.is_cancelled() {
+        return Err(MemoryError::Cancelled);
+    }
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(MemoryError::Cancelled),
+        res = fut => res,
+    }
+}
+
 const DEFAULT_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(60);
 const DAILY_DREAM_INTERVAL_MS: i64 = 24 * 3_600 * 1_000;
 const META_KEY_LAST_DREAM_MS: &str = "dream_last_run_ms";
@@ -206,7 +220,8 @@ impl DreamerWorker {
             return;
         }
         let now_ms = current_unix_ms();
-        let idle_ms = now_ms.saturating_sub(self.last_activity_ms.load(Ordering::Relaxed));
+        let last_activity_ms = self.last_activity_ms.load(Ordering::Relaxed);
+        let idle_ms = now_ms.saturating_sub(last_activity_ms);
         let idle_threshold_ms = i64::try_from(self.config.dream_idle_mins)
             .unwrap_or(20)
             .saturating_mul(60_000);
@@ -226,7 +241,10 @@ impl DreamerWorker {
         if !idle_due && !daily_due {
             return;
         }
-        let has_work = match self.has_pending_work().await {
+        let has_work = match self
+            .has_pending_work(last_activity_ms, last_dream_ms, daily_due)
+            .await
+        {
             Ok(flag) => flag,
             Err(err) => {
                 warn!(error = %err, "dreamer pending work probe failed");
@@ -237,40 +255,56 @@ impl DreamerWorker {
             return;
         }
 
-        if let Err(err) = self.execute_cycle(MemoryDreamRequest::default()).await {
-            warn!(error = %err, "scheduled sleep-time dreamer cycle failed; preserving state for retry");
+        match self.execute_cycle(MemoryDreamRequest::default()).await {
+            Ok(_) => {}
+            Err(MemoryError::Cancelled) => {
+                debug!("scheduled sleep-time dreamer cycle cancelled during shutdown");
+            }
+            Err(err) => {
+                warn!(error = %err, "scheduled sleep-time dreamer cycle failed; preserving state for retry");
+            }
         }
     }
 
-    async fn has_pending_work(&self) -> Result<bool> {
-        if self.config.mode == MemoryMode::SleepOnly {
-            return Ok(true);
-        }
+    async fn has_pending_work(
+        &self,
+        last_activity_ms: i64,
+        last_dream_ms: i64,
+        daily_due: bool,
+    ) -> Result<bool> {
         let stats = self.backend.stats().await?;
         if stats.mental_models_dirty > 0 {
             return Ok(true);
         }
-        let last_conflict_ms = self
+        let raw_cursor = self
             .backend
             .get_meta(conflict::META_KEY_LAST_CONFLICT_MS)
-            .await?
-            .and_then(|v| v.parse::<i64>().ok())
-            .unwrap_or(0);
+            .await?;
+        let (since_ms, since_id) = conflict::parse_conflict_cursor(raw_cursor.as_deref());
         let recent = self
             .backend
-            .list_recent_memories_since(last_conflict_ms, 1)
+            .list_recent_memories_since(since_ms, since_id, 1)
             .await?;
-        Ok(!recent.is_empty())
+        if !recent.is_empty() {
+            return Ok(true);
+        }
+        if self.config.mode == MemoryMode::SleepOnly {
+            return Ok(daily_due || last_activity_ms > last_dream_ms);
+        }
+        Ok(false)
     }
 
     async fn execute_cycle(&self, req: MemoryDreamRequest) -> Result<MemoryDreamReport> {
+        if self.cancel.is_cancelled() {
+            return Err(MemoryError::Cancelled);
+        }
         let started = StdInstant::now();
         let now_ms = current_unix_ms();
         let model_override = self.config.model.as_deref();
 
         // Stage 0: Flush deferred Warm Path tape spans under `auto` / `sleep_only` (or explicit `--ingest`).
         let ingested_warm = if let Some(ref observer) = self.observer {
-            observer.flush_for_dream(req.ingest).await?
+            race_cancel(&self.cancel, observer.flush_for_dream(req.ingest)).await?
         } else {
             false
         };
@@ -281,6 +315,7 @@ impl DreamerWorker {
             self.generator.as_ref(),
             model_override,
             now_ms,
+            &self.cancel,
         )
         .await?;
 
@@ -292,6 +327,7 @@ impl DreamerWorker {
             self.config.cluster_min_items,
             model_override,
             now_ms,
+            &self.cancel,
         )
         .await?;
 
@@ -309,6 +345,7 @@ impl DreamerWorker {
             model_override,
             req.force_compile,
             now_ms,
+            &self.cancel,
         )
         .await?;
 

@@ -5,13 +5,17 @@
 //! Stage 1 of Cold Path `Dreamer`: reasoning-first bi-temporal conflict resolution with
 //! hypothetical/joke rejection and hard `origin = explicit` protection against `extracted` claims.
 
+use std::collections::HashSet;
+
 use proto::event::Part;
 use proto::oracle::InferenceGenerateRequest;
+use sdk::CancelToken;
 use serde::Deserialize;
 use tracing::debug;
 
 use crate::backend::{ForgetMemoryInput, MemoryBackend};
 use crate::contract::{MemoryError, MemoryOrigin, MemoryRecord, Result};
+use crate::dream::race_cancel;
 use crate::observer::TextGenerator;
 use crate::util::{extract_outermost_json_object, format_utc_date};
 
@@ -113,73 +117,104 @@ pub fn parse_conflict_response(raw_text: &str) -> Result<ConflictVerdict> {
     })
 }
 
+/// Parses a composite conflict watermark (`"<ingested_at_ms>:<memory_id>"`, or legacy `"<ms>"`).
+pub(crate) fn parse_conflict_cursor(raw: Option<&str>) -> (i64, &str) {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (0, "");
+    };
+    if let Some((ms_part, id_part)) = trimmed.split_once(':') {
+        (ms_part.parse::<i64>().unwrap_or(0), id_part)
+    } else {
+        (trimmed.parse::<i64>().unwrap_or(0), "")
+    }
+}
+
 /// Executes Stage 1 reasoning-first conflict resolution over newly ingested active memories,
-/// advancing `dream_last_conflict_ms` strictly after successful completion so transient provider
-/// failures retry cleanly without losing candidate checks.
+/// advancing the composite `(ingested_at_ms, id)` watermark strictly after successful completion
+/// so transient provider failures retry cleanly without skipping same-millisecond records.
 pub async fn run_conflict_resolution(
     backend: &dyn MemoryBackend,
     generator: &dyn TextGenerator,
     model_override: Option<&str>,
     now_ms: i64,
+    cancel: &CancelToken,
 ) -> Result<ConflictStageStats> {
-    let since_ms = backend
-        .get_meta(META_KEY_LAST_CONFLICT_MS)
-        .await?
-        .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(0);
+    if cancel.is_cancelled() {
+        return Err(MemoryError::Cancelled);
+    }
+    let raw_cursor = backend.get_meta(META_KEY_LAST_CONFLICT_MS).await?;
+    let (since_ms, since_id) = parse_conflict_cursor(raw_cursor.as_deref());
 
     let new_memories = backend
-        .list_recent_memories_since(since_ms, MAX_NEW_MEMORIES_PER_CYCLE)
+        .list_recent_memories_since(since_ms, since_id, MAX_NEW_MEMORIES_PER_CYCLE)
         .await?;
     if new_memories.is_empty() {
         return Ok(ConflictStageStats::default());
     }
 
     let mut stats = ConflictStageStats::default();
-    let mut watermark = since_ms;
+    let mut watermark_ms = since_ms;
+    let mut watermark_id = since_id.to_owned();
+    let mut superseded_ids: HashSet<String> = HashSet::new();
 
     for newer in &new_memories {
-        let candidates = backend
-            .find_conflict_candidates(newer, MAX_CANDIDATES_PER_MEMORY)
-            .await?;
+        if cancel.is_cancelled() {
+            return Err(MemoryError::Cancelled);
+        }
+        if !superseded_ids.contains(&newer.id) {
+            let candidates = backend
+                .find_conflict_candidates(newer, MAX_CANDIDATES_PER_MEMORY)
+                .await?;
 
-        for older in candidates {
-            // Hard Rust defense-in-depth: extracted claims NEVER supersede explicit truth.
-            if newer.origin == MemoryOrigin::Extracted && older.origin == MemoryOrigin::Explicit {
-                continue;
-            }
-            let req = build_conflict_request(&older, newer, model_override);
-            let raw = generator.generate(req).await?;
-            let verdict = match parse_conflict_response(&raw) {
-                Ok(v) => v,
-                Err(err) => {
-                    debug!(error = %err, older_id = %older.id, newer_id = %newer.id, "skipping malformed conflict verdict");
+            for older in candidates {
+                if superseded_ids.contains(&older.id) {
                     continue;
                 }
-            };
-            stats.evaluated += 1;
+                // Hard Rust defense-in-depth: extracted claims NEVER supersede explicit truth.
+                if newer.origin == MemoryOrigin::Extracted && older.origin == MemoryOrigin::Explicit
+                {
+                    continue;
+                }
+                let req = build_conflict_request(&older, newer, model_override);
+                let raw = race_cancel(cancel, generator.generate(req)).await?;
+                let verdict = match parse_conflict_response(&raw) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        debug!(error = %err, older_id = %older.id, newer_id = %newer.id, "skipping malformed conflict verdict");
+                        continue;
+                    }
+                };
+                stats.evaluated += 1;
 
-            if !verdict.is_hypothetical_or_question
-                && verdict.relation == ConflictRelation::Supersede
-            {
-                let effective_valid_to = newer.valid_from_ms.unwrap_or(now_ms);
-                let outcome = backend
-                    .forget(ForgetMemoryInput {
-                        memory_id: older.id.clone(),
-                        now_ms: effective_valid_to,
-                        superseded_by: Some(newer.id.clone()),
-                    })
-                    .await?;
-                if outcome.invalidated {
-                    stats.superseded += 1;
+                if !verdict.is_hypothetical_or_question
+                    && verdict.relation == ConflictRelation::Supersede
+                {
+                    let effective_valid_to = newer.valid_from_ms.unwrap_or(now_ms);
+                    let outcome = backend
+                        .forget(ForgetMemoryInput {
+                            memory_id: older.id.clone(),
+                            now_ms: effective_valid_to,
+                            superseded_by: Some(newer.id.clone()),
+                        })
+                        .await?;
+                    if outcome.invalidated {
+                        superseded_ids.insert(older.id);
+                        stats.superseded += 1;
+                    }
                 }
             }
         }
-        watermark = watermark.max(newer.ingested_at_ms);
+        if newer.ingested_at_ms > watermark_ms
+            || (newer.ingested_at_ms == watermark_ms && newer.id.as_str() > watermark_id.as_str())
+        {
+            watermark_ms = newer.ingested_at_ms;
+            watermark_id.clone_from(&newer.id);
+        }
     }
 
+    let cursor_value = format!("{watermark_ms}:{watermark_id}");
     backend
-        .set_meta(META_KEY_LAST_CONFLICT_MS, &watermark.to_string())
+        .set_meta(META_KEY_LAST_CONFLICT_MS, &cursor_value)
         .await?;
     Ok(stats)
 }

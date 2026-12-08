@@ -9,20 +9,22 @@
 use std::collections::VecDeque;
 use std::error::Error;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use om_ext_memory::{
     ConflictRelation, Dreamer, DreamerInit, EdgeKind, EmbedderMode, EmbeddingCalibration,
     EpisodeRecord, FallbackEmbedder, MAX_SELF_PREFS_SLOT_BYTES, MAX_SELF_PRIVATE_SLOT_BYTES,
     MemoryBackend as _, MemoryDreamRequest, MemoryError, MemoryExportRequest, MemoryKind,
-    MemoryOrigin, MemoryRuntimeConfig, Result as MemoryResult, SLOT_SELF_PREFS, SLOT_SELF_PRIVATE,
-    SlotPublisher, SqliteBackend, TextGenerator, WriteMemoryInput, clamp_markdown_bytes,
-    export_memory_markdown, parse_conflict_response, run_conflict_resolution,
+    MemoryMode, MemoryOrigin, MemoryRuntimeConfig, Result as MemoryResult, SLOT_SELF_PREFS,
+    SLOT_SELF_PRIVATE, SlotPublisher, SqliteBackend, TextGenerator, WriteMemoryInput,
+    clamp_markdown_bytes, export_memory_markdown, parse_conflict_response, run_conflict_resolution,
     run_entity_and_observation_consolidation, run_mental_model_compilation, slot_budget_for_slug,
 };
 use proto::AgentExposure;
 use proto::oracle::InferenceGenerateRequest;
 use proto::runtime::{MAX_SLOT_BYTES_PER_EXTENSION, StaticSlot};
+use sdk::CancelToken;
 use tempfile::tempdir;
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -242,8 +244,15 @@ async fn conflict_resolution_filters_hypotheticals_protects_explicit_and_superse
         .await?
         .memory;
 
-    let stats =
-        run_conflict_resolution(&backend, &SemanticConflictGenerator, None, t0 + 10_000).await?;
+    let cancel = CancelToken::new();
+    let stats = run_conflict_resolution(
+        &backend,
+        &SemanticConflictGenerator,
+        None,
+        t0 + 10_000,
+        &cancel,
+    )
+    .await?;
     assert_eq!(stats.superseded, 1);
 
     // Explicit fact untouched.
@@ -326,6 +335,7 @@ async fn consolidation_merges_same_kind_aliases_synthesizes_observations_and_is_
         Ok(r#"{"observation":"O-Machine consistently enforces unsafe_code=forbid and clippy -D warnings across all crates.","tags":["rust","hygiene"],"entities":["O-Machine"],"confidence":0.95}"#.to_owned()),
     ]);
 
+    let cancel = CancelToken::new();
     let stats = run_entity_and_observation_consolidation(
         &backend,
         &embedder,
@@ -333,6 +343,7 @@ async fn consolidation_merges_same_kind_aliases_synthesizes_observations_and_is_
         3,
         None,
         t0 + 5_000,
+        &cancel,
     )
     .await?;
     assert_eq!(stats.entities_consolidated, 1);
@@ -348,6 +359,7 @@ async fn consolidation_merges_same_kind_aliases_synthesizes_observations_and_is_
         3,
         None,
         t0 + 6_000,
+        &cancel,
     )
     .await?;
     assert_eq!(second.entities_consolidated, 0);
@@ -407,6 +419,7 @@ async fn mental_model_compiler_enforces_diff_gate_8kib_quota_deletion_and_export
         Ok("## Profile\n- Based in Shanghai, building O-Machine".to_owned()),
     ]));
 
+    let cancel = CancelToken::new();
     let s1 = run_mental_model_compilation(
         backend.as_ref(),
         generator.as_ref(),
@@ -414,6 +427,7 @@ async fn mental_model_compiler_enforces_diff_gate_8kib_quota_deletion_and_export
         None,
         false,
         t0 + 2_000,
+        &cancel,
     )
     .await?;
     assert_eq!(
@@ -445,6 +459,7 @@ async fn mental_model_compiler_enforces_diff_gate_8kib_quota_deletion_and_export
         None,
         true,
         t0 + 3_000,
+        &cancel,
     )
     .await?;
     assert_eq!((s2.models_recompiled, s2.slots_updated), (2, 0));
@@ -528,6 +543,57 @@ async fn verify_export_and_slot_deletion(
         1
     );
     assert_eq!(slots.deletes(), vec![SLOT_SELF_PREFS.to_owned()]);
+    dreamer.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sleep_only_dreamer_does_not_retrigger_repeatedly_while_idle() -> TestResult {
+    let dir = tempdir()?;
+    let backend = Arc::new(SqliteBackend::open(dir.path().join("sleep_idle.db")).await?);
+    let generator = Arc::new(QueueGenerator::new(Vec::new()));
+    let slots = Arc::new(RecordingSlotPublisher::default());
+
+    let dreamer = Dreamer::spawn(DreamerInit {
+        omachine: None,
+        backend: Arc::clone(&backend) as Arc<dyn om_ext_memory::MemoryBackend>,
+        embedder: Arc::new(FallbackEmbedder::new(EmbedderMode::Disabled)),
+        generator: Arc::clone(&generator) as Arc<dyn TextGenerator>,
+        slots: Arc::clone(&slots) as Arc<dyn SlotPublisher>,
+        observer: None,
+        coordinator: None,
+        initial_config: MemoryRuntimeConfig {
+            mode: MemoryMode::SleepOnly,
+            dream_idle_mins: 0,
+            ..MemoryRuntimeConfig::default()
+        },
+        tick_override: Some(Duration::from_millis(25)),
+    });
+
+    // Run one initial cycle to clean seeded mental models and stamp `dream_last_run_ms`.
+    dreamer.dream_now(MemoryDreamRequest::default()).await?;
+    let ts_after_first = backend
+        .get_meta("dream_last_run_ms")
+        .await?
+        .ok_or("missing dream_last_run_ms")?;
+
+    // Multiple idle ticks MUST NOT re-trigger `SleepOnly` dreaming when no new activity occurred.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let ts_while_idle = backend
+        .get_meta("dream_last_run_ms")
+        .await?
+        .ok_or("missing dream_last_run_ms")?;
+    assert_eq!(ts_while_idle, ts_after_first);
+
+    // Recording new activity MUST trigger exactly one new cycle on the next idle tick.
+    dreamer.record_activity();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let ts_after_activity = backend
+        .get_meta("dream_last_run_ms")
+        .await?
+        .ok_or("missing dream_last_run_ms")?;
+    assert_ne!(ts_after_activity, ts_after_first);
+
     dreamer.shutdown().await;
     Ok(())
 }

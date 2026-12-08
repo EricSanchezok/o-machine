@@ -9,13 +9,14 @@ use async_trait::async_trait;
 use proto::event::Part;
 use proto::oracle::InferenceGenerateRequest;
 use proto::runtime::{MAX_SLOT_BYTES_PER_EXTENSION, StaticSlot};
-use sdk::OMachineClient;
+use sdk::{CancelToken, OMachineClient};
 
 use crate::backend::MemoryBackend;
 use crate::contract::{
     MAX_SELF_PREFS_SLOT_BYTES, MAX_SELF_PRIVATE_SLOT_BYTES, MemoryError, MemoryRecord,
     MentalModelRecord, Result, SLOT_SELF_PREFS, SLOT_SELF_PRIVATE,
 };
+use crate::dream::race_cancel;
 use crate::observer::TextGenerator;
 use crate::util::{format_utc_date, sha256_hex, strip_markdown_fence, truncate_utf8_bytes};
 
@@ -168,7 +169,11 @@ pub async fn run_mental_model_compilation(
     model_override: Option<&str>,
     force_compile: bool,
     now_ms: i64,
+    cancel: &CancelToken,
 ) -> Result<MentalModelStageStats> {
+    if cancel.is_cancelled() {
+        return Err(MemoryError::Cancelled);
+    }
     let models = backend.list_mental_models().await?;
     let mut stats = MentalModelStageStats::default();
 
@@ -180,6 +185,9 @@ pub async fn run_mental_model_compilation(
         .sum();
 
     for model in models {
+        if cancel.is_cancelled() {
+            return Err(MemoryError::Cancelled);
+        }
         if !model.dirty && !force_compile {
             continue;
         }
@@ -189,7 +197,7 @@ pub async fn run_mental_model_compilation(
 
         if memories.is_empty() {
             if !model.content_sha256.is_empty() {
-                let _ = slots.delete_slot(&model.slug).await?;
+                let _ = race_cancel(cancel, slots.delete_slot(&model.slug)).await?;
                 stats.slots_deleted += 1;
             }
             let cleared = MentalModelRecord {
@@ -212,7 +220,7 @@ pub async fn run_mental_model_compilation(
         }
 
         let req = build_mental_model_request(&model, &memories, budget, model_override);
-        let raw_md = generator.generate(req).await?;
+        let raw_md = race_cancel(cancel, generator.generate(req)).await?;
         let compiled_md = clamp_markdown_bytes(&raw_md, budget);
         let new_sha = if compiled_md.is_empty() {
             String::new()
@@ -222,12 +230,12 @@ pub async fn run_mental_model_compilation(
 
         if compiled_md.is_empty() {
             if !model.content_sha256.is_empty() {
-                let _ = slots.delete_slot(&model.slug).await?;
+                let _ = race_cancel(cancel, slots.delete_slot(&model.slug)).await?;
                 stats.slots_deleted += 1;
             }
         } else if new_sha != model.content_sha256 {
             let slot = StaticSlot::new(&model.slug, &compiled_md).with_exposure(model.exposure);
-            slots.put_slot(&slot).await?;
+            race_cancel(cancel, slots.put_slot(&slot)).await?;
             stats.slots_updated += 1;
         }
 

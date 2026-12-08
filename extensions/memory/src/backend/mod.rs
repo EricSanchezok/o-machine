@@ -201,6 +201,8 @@ pub struct GraphHit {
     pub activation: f32,
     /// `true` when at least one entity alias matched in the query directly seeded activation.
     pub entity_matched: bool,
+    /// `true` when activation propagated across at least one graph edge (not isolated seed weight).
+    pub propagated: bool,
 }
 
 /// Active memory record currently missing a dense embedding vector (returned by
@@ -402,16 +404,18 @@ pub trait MemoryBackend: Send + Sync {
     /// Persists an updated [`MentalModelRecord`] (compiled Markdown, SHA-256, `source_ids`, `dirty`).
     async fn save_mental_model(&self, model: &MentalModelRecord) -> Result<()>;
 
-    /// Lists active non-`Observation` memories ingested strictly after `since_ingested_ms`,
-    /// ordered chronologically (`ingested_at_ms ASC`) for deterministic conflict checking.
+    /// Lists active non-`Observation` memories strictly after the composite `(since_ingested_ms,
+    /// since_id)` cursor, ordered chronologically (`ingested_at_ms ASC, id ASC`) so same-ms batches
+    /// never skip records across cycle limits.
     async fn list_recent_memories_since(
         &self,
         since_ingested_ms: i64,
+        since_id: &str,
         limit: usize,
     ) -> Result<Vec<MemoryRecord>>;
 
-    /// Finds up to `limit` older active same-bank memories that may conflict with `target` via
-    /// shared entities, high dense vector similarity, or lexical overlap.
+    /// Finds up to `limit` strictly older active same-bank memories that may conflict with `target`
+    /// via shared entities, high dense vector similarity, or lexical overlap.
     ///
     /// Hard-excludes `origin = explicit` candidates whenever `target.origin == Extracted`.
     async fn find_conflict_candidates(
@@ -420,12 +424,16 @@ pub trait MemoryBackend: Send + Sync {
         limit: usize,
     ) -> Result<Vec<MemoryRecord>>;
 
-    /// Finds up to `limit` pairs of distinct entities sharing the same `kind` with strong lexical
-    /// token overlap or `name_embedding` similarity for reversible alias consolidation.
+    /// Finds up to `limit` pairs of distinct active entities sharing the same `kind` with strong
+    /// lexical token overlap or `name_embedding` similarity, excluding previously rejected pairs.
     async fn list_entity_alias_candidates(
         &self,
         limit: usize,
     ) -> Result<Vec<(EntitySummary, EntitySummary)>>;
+
+    /// Persists entity pairs confirmed as distinct (`same_entity == false`) so future Dreamer
+    /// cycles do not re-evaluate them or starve lower-mention duplicates.
+    async fn record_rejected_entity_pairs(&self, pairs: &[(String, String)]) -> Result<()>;
 
     /// Reversibly merges `duplicate_id` into `canonical_id` by rebinding `entity_aliases` and
     /// `memory_entities`, summing `mention_count`, and synchronizing `GraphCache`.
@@ -441,7 +449,7 @@ pub trait MemoryBackend: Send + Sync {
     ) -> Result<Vec<ObservationCluster>>;
 
     /// Propagates backing `episode_id`s from `source_memory_ids` into `memory_evidence(obs_id, ep)`
-    /// and weaves `EdgeKind::Semantic` edges `(obs_id -> src)` in SQLite and `GraphCache`.
+    /// and weaves `EdgeKind::Derived` provenance edges `(obs_id -> src)` in SQLite and `GraphCache`.
     async fn propagate_observation_provenance(
         &self,
         obs_id: &str,

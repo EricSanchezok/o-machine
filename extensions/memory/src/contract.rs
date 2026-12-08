@@ -270,6 +270,8 @@ pub enum EdgeKind {
     Semantic,
     /// Causal or explanatory link (`because` / `caused` / `resolved`).
     Causal,
+    /// Provenance edge linking a synthesized `Observation` to its supporting source memories.
+    Derived,
     /// Bi-temporal invalidation link from newer memory to superseded memory.
     Supersedes,
 }
@@ -284,6 +286,7 @@ impl EdgeKind {
             Self::Temporal => "temporal",
             Self::Semantic => "semantic",
             Self::Causal => "causal",
+            Self::Derived => "derived",
             Self::Supersedes => "supersedes",
         }
     }
@@ -295,6 +298,7 @@ impl EdgeKind {
             "temporal" => Ok(Self::Temporal),
             "semantic" => Ok(Self::Semantic),
             "causal" => Ok(Self::Causal),
+            "derived" => Ok(Self::Derived),
             "supersedes" => Ok(Self::Supersedes),
             other => Err(MemoryError::InvalidArgument(format!(
                 "invalid edge kind '{other}'"

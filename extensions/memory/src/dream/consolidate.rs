@@ -9,6 +9,7 @@ use std::collections::HashSet;
 
 use proto::event::Part;
 use proto::oracle::InferenceGenerateRequest;
+use sdk::CancelToken;
 use serde::Deserialize;
 use tracing::debug;
 
@@ -16,6 +17,7 @@ use crate::backend::{MemoryBackend, ObservationCluster, WriteMemoryInput};
 use crate::contract::{
     EntitySummary, MAX_MEMORY_CONTENT_BYTES, MemoryError, MemoryKind, MemoryOrigin, Result,
 };
+use crate::dream::race_cancel;
 use crate::embed::Embedder;
 use crate::observer::TextGenerator;
 use crate::util::{extract_outermost_json_object, format_utc_date, truncate_utf8_bytes};
@@ -208,15 +210,51 @@ pub async fn run_entity_and_observation_consolidation(
     cluster_min_items: usize,
     model_override: Option<&str>,
     now_ms: i64,
+    cancel: &CancelToken,
 ) -> Result<ConsolidateStageStats> {
-    let mut stats = ConsolidateStageStats::default();
+    if cancel.is_cancelled() {
+        return Err(MemoryError::Cancelled);
+    }
+    let entities_consolidated =
+        consolidate_entities(backend, generator, model_override, cancel).await?;
+    let mut stats = ConsolidateStageStats {
+        entities_consolidated,
+        ..Default::default()
+    };
+    synthesize_observations(
+        backend,
+        embedder,
+        generator,
+        cluster_min_items,
+        model_override,
+        now_ms,
+        cancel,
+        &mut stats,
+    )
+    .await?;
+    Ok(stats)
+}
 
-    // 2a. Reversible same-kind entity alias consolidation.
+async fn consolidate_entities(
+    backend: &dyn MemoryBackend,
+    generator: &dyn TextGenerator,
+    model_override: Option<&str>,
+    cancel: &CancelToken,
+) -> Result<u64> {
     let pairs = backend
         .list_entity_alias_candidates(MAX_ENTITY_PAIRS_PER_CYCLE)
         .await?;
     let mut merged_ids = HashSet::new();
+    let mut rejected_pairs: Vec<(String, String)> = Vec::new();
+    let mut consolidated = 0_u64;
+
     for (a, b) in pairs {
+        if cancel.is_cancelled() {
+            if !rejected_pairs.is_empty() {
+                let _ = backend.record_rejected_entity_pairs(&rejected_pairs).await;
+            }
+            return Err(MemoryError::Cancelled);
+        }
         if merged_ids.contains(&a.id) || merged_ids.contains(&b.id) {
             continue;
         }
@@ -224,7 +262,7 @@ pub async fn run_entity_and_observation_consolidation(
             continue;
         }
         let req = build_entity_merge_request(&a, &b, model_override);
-        let raw = generator.generate(req).await?;
+        let raw = race_cancel(cancel, generator.generate(req)).await?;
         let verdict = match parse_entity_merge_response(&raw) {
             Ok(v) => v,
             Err(err) => {
@@ -233,6 +271,7 @@ pub async fn run_entity_and_observation_consolidation(
             }
         };
         if !verdict.same_entity {
+            rejected_pairs.push((a.id, b.id));
             continue;
         }
         let (keep_id, dup_id) = match verdict.canonical_id.as_deref() {
@@ -243,18 +282,39 @@ pub async fn run_entity_and_observation_consolidation(
         };
         if backend.merge_entity_into(keep_id, dup_id).await? {
             merged_ids.insert(dup_id.clone());
-            stats.entities_consolidated += 1;
+            consolidated += 1;
         }
     }
 
-    // 2b. Observation clustering & evidence propagation.
+    if !rejected_pairs.is_empty() {
+        backend
+            .record_rejected_entity_pairs(&rejected_pairs)
+            .await?;
+    }
+    Ok(consolidated)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn synthesize_observations(
+    backend: &dyn MemoryBackend,
+    embedder: &dyn Embedder,
+    generator: &dyn TextGenerator,
+    cluster_min_items: usize,
+    model_override: Option<&str>,
+    now_ms: i64,
+    cancel: &CancelToken,
+    stats: &mut ConsolidateStageStats,
+) -> Result<()> {
     let clusters = backend
         .find_observation_clusters(cluster_min_items, MAX_CLUSTERS_PER_CYCLE)
         .await?;
     let calibration = embedder.calibration();
     for cluster in clusters {
+        if cancel.is_cancelled() {
+            return Err(MemoryError::Cancelled);
+        }
         let req = build_observation_request(&cluster, model_override);
-        let raw = generator.generate(req).await?;
+        let raw = race_cancel(cancel, generator.generate(req)).await?;
         let synth = match parse_observation_response(&raw) {
             Ok(s) => s,
             Err(err) => {
@@ -276,11 +336,16 @@ pub async fn run_entity_and_observation_consolidation(
             entities.push(cluster.cluster_key.clone());
         }
 
-        let embedding = embedder
-            .embed_passages(std::slice::from_ref(&synth.observation))
-            .await
-            .ok()
-            .and_then(|v| v.into_iter().next().flatten());
+        let embedding = match race_cancel(
+            cancel,
+            embedder.embed_passages(std::slice::from_ref(&synth.observation)),
+        )
+        .await
+        {
+            Ok(vecs) => vecs.into_iter().next().flatten(),
+            Err(MemoryError::Cancelled) => return Err(MemoryError::Cancelled),
+            Err(_) => None,
+        };
 
         let outcome = backend
             .remember(WriteMemoryInput {
@@ -313,8 +378,7 @@ pub async fn run_entity_and_observation_consolidation(
             stats.observations_created += 1;
         }
     }
-
-    Ok(stats)
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]

@@ -28,7 +28,8 @@ use crate::backend::sqlite_cold::{
     find_conflict_candidates_sync, find_observation_clusters_sync,
     list_entity_alias_candidates_sync, list_memories_for_bank_pattern_sync,
     list_mental_models_sync, list_recent_memories_since_sync, merge_entity_into_tx,
-    propagate_observation_provenance_tx, save_mental_model_tx, seed_default_mental_models,
+    propagate_observation_provenance_tx, record_rejected_entity_pairs_tx, save_mental_model_tx,
+    seed_default_mental_models,
 };
 use crate::backend::tokenize::{normalize_alias, normalize_content, tokenize_for_fts};
 use crate::backend::{
@@ -195,7 +196,7 @@ impl MemoryBackend for SqliteBackend {
     }
 
     async fn stats(&self) -> Result<BackendStats> {
-        let db_bytes = db_file_size_bytes(&self.db_path);
+        let db_path = self.db_path.clone();
         let schema_version = self.schema_version;
         let embeddings_ready = u64::try_from(
             self.vector_cache
@@ -206,6 +207,7 @@ impl MemoryBackend for SqliteBackend {
         .unwrap_or(0);
 
         let (
+            db_bytes,
             active_memories,
             historical_memories,
             entities,
@@ -217,7 +219,8 @@ impl MemoryBackend for SqliteBackend {
             mental_models_dirty,
             last_dream_ms,
         ) = self
-            .read_with(|conn| {
+            .read_with(move |conn| {
+                let db_bytes = db_file_size_bytes(&db_path);
                 let active = query_count(
                     conn,
                     "SELECT COUNT(*) FROM memories WHERE valid_to_ms IS NULL",
@@ -244,6 +247,7 @@ impl MemoryBackend for SqliteBackend {
                     .map_err(|err| MemoryError::Storage(format!("query last_dream_ms: {err}")))?
                     .and_then(|s| s.parse::<i64>().ok());
                 Ok((
+                    db_bytes,
                     active,
                     historical,
                     entities,
@@ -295,87 +299,58 @@ impl MemoryBackend for SqliteBackend {
 
         // Normalize embedding if present.
         let normalized_embedding = input.embedding.take().and_then(normalize_optional_vec);
-
-        // Pre-query vector cache for near-duplicate and same-bank semantic neighbors.
-        // Skip semantic near-duplicate reinforcement when the new statement expresses an
-        // explicit state change or reversal so genuine preference updates reach the Cold Path
-        // conflict resolver instead of being silently collapsed onto the superseded record.
         let suppress_semantic_dup = looks_like_state_change(&input.content);
-        let (vec_near_dup, semantic_neighbors) = if let Some(vec) = normalized_embedding.as_deref()
-        {
-            let guard = self
-                .vector_cache
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let near_dup = if suppress_semantic_dup {
-                None
-            } else {
-                guard
-                    .find_near_duplicate(&input.bank, vec, input.calibration.near_dup_sim)
-                    .map(|(id, _)| id)
-            };
-            let neighbors = guard.find_semantic_neighbors(
-                &input.bank,
-                "",
-                vec,
-                input.calibration.semantic_edge_sim,
-                MAX_SEMANTIC_EDGES_PER_WRITE,
-            );
-            (near_dup, neighbors)
-        } else {
-            (None, Vec::new())
-        };
+        let vcache = Arc::clone(&self.vector_cache);
+        let gcache = Arc::clone(&self.graph_cache);
 
-        let emb_for_tx = normalized_embedding.clone();
-        let tx_res = self
-            .writer
-            .call(move |conn| -> Result<WriteTxCommit> {
-                execute_remember_tx(
+        // Execute pre-query, SQLite IMMEDIATE commit, and RAM cache sync strictly serialized on
+        // the dedicated writer thread so concurrent writers can never reorder cache state.
+        self.writer
+            .call(move |conn| -> Result<WriteMemoryOutcome> {
+                let (vec_near_dups, semantic_neighbors) =
+                    if let Some(vec) = normalized_embedding.as_deref() {
+                        let guard = vcache
+                            .read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let near_dups = if suppress_semantic_dup {
+                            Vec::new()
+                        } else {
+                            guard
+                                .search(vec, |b| b == input.bank, input.calibration.near_dup_sim, 8)
+                                .into_iter()
+                                .map(|(id, _)| id)
+                                .collect()
+                        };
+                        let neighbors = guard.find_semantic_neighbors(
+                            &input.bank,
+                            "",
+                            vec,
+                            input.calibration.semantic_edge_sim,
+                            MAX_SEMANTIC_EDGES_PER_WRITE,
+                        );
+                        (near_dups, neighbors)
+                    } else {
+                        (Vec::new(), Vec::new())
+                    };
+
+                let tx_res = execute_remember_tx(
                     conn,
                     &input,
-                    emb_for_tx.as_deref(),
-                    vec_near_dup,
+                    normalized_embedding.as_deref(),
+                    &vec_near_dups,
                     &semantic_neighbors,
-                )
+                )?;
+                apply_remember_caches(&vcache, &gcache, &tx_res, normalized_embedding);
+                Ok(tx_res.outcome)
             })
             .await
-            .map_err(map_writer_err)?;
-
-        // Keep in-memory VectorCache and GraphCache strictly synchronized after commit.
-        if let Some(vec) = normalized_embedding {
-            let mut vcache = self
-                .vector_cache
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            vcache.upsert(
-                tx_res.outcome.memory.id.clone(),
-                tx_res.outcome.memory.bank.clone(),
-                vec,
-            );
-        }
-        {
-            let mut gcache = self
-                .graph_cache
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            gcache.register_memory(
-                tx_res.outcome.memory.id.clone(),
-                tx_res.outcome.memory.bank.clone(),
-            );
-            for (entity_id, aliases) in &tx_res.linked_entities {
-                gcache.link_entity(&tx_res.outcome.memory.id, entity_id, aliases);
-            }
-            for edge in &tx_res.woven_edges {
-                gcache.add_edge(&edge.src_id, &edge.dst_id, edge.edge_kind, edge.weight);
-            }
-        }
-
-        Ok(tx_res.outcome)
+            .map_err(map_writer_err)
     }
 
     async fn forget(&self, input: ForgetMemoryInput) -> Result<ForgetMemoryOutcome> {
-        let outcome = self
-            .writer
+        let vcache = Arc::clone(&self.vector_cache);
+        let gcache = Arc::clone(&self.graph_cache);
+        self.writer
             .call(move |conn| -> Result<ForgetMemoryOutcome> {
                 let tx = conn
                     .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -426,6 +401,15 @@ impl MemoryBackend for SqliteBackend {
                 tx.commit()
                     .map_err(|err| MemoryError::Storage(format!("commit forget tx: {err}")))?;
 
+                vcache
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&input.memory_id);
+                gcache
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .evict_memory(&input.memory_id);
+
                 Ok(ForgetMemoryOutcome {
                     memory_id: input.memory_id,
                     bank,
@@ -434,20 +418,7 @@ impl MemoryBackend for SqliteBackend {
                 })
             })
             .await
-            .map_err(map_writer_err)?;
-
-        if outcome.invalidated {
-            self.vector_cache
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&outcome.memory_id);
-            self.graph_cache
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .evict_memory(&outcome.memory_id);
-        }
-
-        Ok(outcome)
+            .map_err(map_writer_err)
     }
 
     async fn get_memory(&self, memory_id: &str) -> Result<Option<MemoryDetail>> {
@@ -501,6 +472,16 @@ impl MemoryBackend for SqliteBackend {
         if opts.limit == 0 {
             return Ok(Vec::new());
         }
+        let needs_meta_filter = opts.kind.is_some()
+            || !opts.tags.is_empty()
+            || opts.since_ms.is_some()
+            || opts.until_ms.is_some();
+        let scan_limit = if needs_meta_filter {
+            opts.limit.saturating_mul(32).max(1_024)
+        } else {
+            opts.limit
+        };
+
         // Scan active vectors inside VectorCache with ACL bank filter first.
         let raw_hits = {
             let guard = self
@@ -511,22 +492,11 @@ impl MemoryBackend for SqliteBackend {
                 query_vec,
                 |bank| opts.allows_bank(bank),
                 min_sim,
-                opts.limit.saturating_mul(2),
+                scan_limit,
             )
         };
-        if raw_hits.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Apply optional kind / tag / temporal filters from SQLite metadata.
-        let needs_meta_filter = opts.kind.is_some()
-            || !opts.tags.is_empty()
-            || opts.since_ms.is_some()
-            || opts.until_ms.is_some();
-        if !needs_meta_filter {
-            let mut trimmed = raw_hits;
-            trimmed.truncate(opts.limit);
-            return Ok(trimmed);
+        if raw_hits.is_empty() || !needs_meta_filter {
+            return Ok(raw_hits);
         }
 
         let ids: Vec<String> = raw_hits.iter().map(|(id, _)| id.clone()).collect();
@@ -554,6 +524,15 @@ impl MemoryBackend for SqliteBackend {
         if opts.limit == 0 {
             return Ok(Vec::new());
         }
+        let needs_meta_filter = opts.kind.is_some()
+            || !opts.tags.is_empty()
+            || opts.since_ms.is_some()
+            || opts.until_ms.is_some();
+        let spread_limit = if needs_meta_filter {
+            opts.limit.saturating_mul(32).max(1_024)
+        } else {
+            opts.limit
+        };
 
         let (raw_spread, entity_seed_ids) = {
             let guard = self
@@ -578,7 +557,7 @@ impl MemoryBackend for SqliteBackend {
                 &seeds_vec,
                 |bank| opts.allows_bank(bank),
                 DEFAULT_SPREAD_HOPS,
-                opts.limit.saturating_mul(2),
+                spread_limit,
             );
             (spread, entity_seed_set)
         };
@@ -587,12 +566,8 @@ impl MemoryBackend for SqliteBackend {
             return Ok(Vec::new());
         }
 
-        let needs_meta_filter = opts.kind.is_some()
-            || !opts.tags.is_empty()
-            || opts.since_ms.is_some()
-            || opts.until_ms.is_some();
         let allowed_ids: Option<BTreeSet<String>> = if needs_meta_filter {
-            let ids: Vec<String> = raw_spread.iter().map(|(id, _)| id.clone()).collect();
+            let ids: Vec<String> = raw_spread.iter().map(|(id, _, _)| id.clone()).collect();
             let records = self.load_memories_by_ids(&ids).await?;
             Some(
                 records
@@ -607,9 +582,10 @@ impl MemoryBackend for SqliteBackend {
 
         let mut hits: Vec<GraphHit> = raw_spread
             .into_iter()
-            .filter(|(id, _)| allowed_ids.as_ref().is_none_or(|set| set.contains(id)))
-            .map(|(memory_id, activation)| GraphHit {
+            .filter(|(id, _, _)| allowed_ids.as_ref().is_none_or(|set| set.contains(id)))
+            .map(|(memory_id, activation, propagated)| GraphHit {
                 entity_matched: entity_seed_ids.contains(&memory_id),
+                propagated,
                 memory_id,
                 activation,
             })
@@ -882,8 +858,8 @@ impl MemoryBackend for SqliteBackend {
         let src = src_id.to_owned();
         let dst = dst_id.to_owned();
         let clamped = weight.clamp(0.05, 1.0);
-        let inserted = self
-            .writer
+        let gcache = Arc::clone(&self.graph_cache);
+        self.writer
             .call(move |conn| -> Result<bool> {
                 let tx = conn
                     .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -905,18 +881,16 @@ impl MemoryBackend for SqliteBackend {
                 let ok = insert_edge_tx(&tx, &src, &dst, edge_kind, clamped, created_at_ms)?;
                 tx.commit()
                     .map_err(|err| MemoryError::Storage(format!("commit add_memory_edge tx: {err}")))?;
+                if ok {
+                    gcache
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .add_edge(&src, &dst, edge_kind, clamped);
+                }
                 Ok(ok)
             })
             .await
-            .map_err(map_writer_err)?;
-
-        if inserted {
-            self.graph_cache
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .add_edge(src_id, dst_id, edge_kind, clamped);
-        }
-        Ok(inserted)
+            .map_err(map_writer_err)
     }
 
     async fn get_meta(&self, key: &str) -> Result<Option<String>> {
@@ -951,28 +925,29 @@ impl MemoryBackend for SqliteBackend {
         }
         let model_owned = model_trimmed.to_owned();
         let dim_str = dim.to_string();
+        let vcache = Arc::clone(&self.vector_cache);
+        let gcache = Arc::clone(&self.graph_cache);
 
-        let (space_changed, cleared) = self
-            .writer
-            .call(move |conn| -> Result<(bool, u64)> {
-                reconcile_embedding_space_tx(conn, &model_owned, &dim_str)
+        self.writer
+            .call(move |conn| -> Result<u64> {
+                let (space_changed, cleared) =
+                    reconcile_embedding_space_tx(conn, &model_owned, &dim_str)?;
+                if space_changed {
+                    vcache
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clear();
+                    if cleared > 0 {
+                        gcache
+                            .write()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove_edges_of_kind(EdgeKind::Semantic);
+                    }
+                }
+                Ok(cleared)
             })
             .await
-            .map_err(map_writer_err)?;
-
-        if space_changed {
-            self.vector_cache
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clear();
-            if cleared > 0 {
-                self.graph_cache
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove_edges_of_kind(EdgeKind::Semantic);
-            }
-        }
-        Ok(cleared)
+            .map_err(map_writer_err)
     }
 
     async fn list_unembedded_memories(&self, limit: usize) -> Result<Vec<UnembeddedMemory>> {
@@ -989,7 +964,12 @@ impl MemoryBackend for SqliteBackend {
         items: Vec<EmbeddingBackfillItem>,
         calibration: EmbeddingCalibration,
     ) -> Result<EmbeddingBackfillReport> {
-        let staged = self.stage_backfill_items(items, calibration);
+        let vcache_stage = Arc::clone(&self.vector_cache);
+        let staged = tokio::task::spawn_blocking(move || {
+            stage_backfill_items(&vcache_stage, items, calibration)
+        })
+        .await
+        .map_err(|err| MemoryError::Storage(format!("stage backfill task failed: {err}")))?;
         if staged.is_empty() {
             return Ok(EmbeddingBackfillReport {
                 embeddings_stored: 0,
@@ -997,37 +977,34 @@ impl MemoryBackend for SqliteBackend {
             });
         }
 
-        let commit = self
-            .writer
-            .call(move |conn| -> Result<BackfillTxCommit> {
-                execute_backfill_embeddings_tx(conn, staged)
+        let vcache = Arc::clone(&self.vector_cache);
+        let gcache = Arc::clone(&self.graph_cache);
+        self.writer
+            .call(move |conn| -> Result<EmbeddingBackfillReport> {
+                let commit = execute_backfill_embeddings_tx(conn, staged)?;
+                if !commit.stored_vectors.is_empty() {
+                    let mut vc = vcache
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for (memory_id, bank, vec) in commit.stored_vectors {
+                        vc.upsert(memory_id, bank, vec);
+                    }
+                }
+                if !commit.woven_edges.is_empty() {
+                    let mut gc = gcache
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for edge in &commit.woven_edges {
+                        gc.add_edge(&edge.src_id, &edge.dst_id, edge.edge_kind, edge.weight);
+                    }
+                }
+                Ok(EmbeddingBackfillReport {
+                    embeddings_stored: commit.embeddings_stored,
+                    semantic_edges_created: commit.woven_edges.len(),
+                })
             })
             .await
-            .map_err(map_writer_err)?;
-
-        if !commit.stored_vectors.is_empty() {
-            let mut vcache = self
-                .vector_cache
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (memory_id, bank, vec) in commit.stored_vectors {
-                vcache.upsert(memory_id, bank, vec);
-            }
-        }
-        if !commit.woven_edges.is_empty() {
-            let mut gcache = self
-                .graph_cache
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for edge in &commit.woven_edges {
-                gcache.add_edge(&edge.src_id, &edge.dst_id, edge.edge_kind, edge.weight);
-            }
-        }
-
-        Ok(EmbeddingBackfillReport {
-            embeddings_stored: commit.embeddings_stored,
-            semantic_edges_created: commit.woven_edges.len(),
-        })
+            .map_err(map_writer_err)
     }
 
     async fn list_mental_models(&self) -> Result<Vec<MentalModelRecord>> {
@@ -1054,10 +1031,14 @@ impl MemoryBackend for SqliteBackend {
     async fn list_recent_memories_since(
         &self,
         since_ingested_ms: i64,
+        since_id: &str,
         limit: usize,
     ) -> Result<Vec<MemoryRecord>> {
-        self.read_with(move |conn| list_recent_memories_since_sync(conn, since_ingested_ms, limit))
-            .await
+        let since_id_owned = since_id.to_owned();
+        self.read_with(move |conn| {
+            list_recent_memories_since_sync(conn, since_ingested_ms, &since_id_owned, limit)
+        })
+        .await
     }
 
     async fn find_conflict_candidates(
@@ -1066,7 +1047,8 @@ impl MemoryBackend for SqliteBackend {
         limit: usize,
     ) -> Result<Vec<MemoryRecord>> {
         let target = target.clone();
-        self.read_with(move |conn| find_conflict_candidates_sync(conn, &target, limit))
+        let vcache = Arc::clone(&self.vector_cache);
+        self.read_with(move |conn| find_conflict_candidates_sync(conn, &vcache, &target, limit))
             .await
     }
 
@@ -1078,33 +1060,54 @@ impl MemoryBackend for SqliteBackend {
             .await
     }
 
+    async fn record_rejected_entity_pairs(&self, pairs: &[(String, String)]) -> Result<()> {
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        let pairs_owned = pairs.to_vec();
+        self.writer
+            .call(move |conn| -> Result<()> {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|err| {
+                        MemoryError::Storage(format!(
+                            "begin record_rejected_entity_pairs tx: {err}"
+                        ))
+                    })?;
+                record_rejected_entity_pairs_tx(&tx, &pairs_owned)?;
+                tx.commit().map_err(|err| {
+                    MemoryError::Storage(format!("commit record_rejected_entity_pairs tx: {err}"))
+                })
+            })
+            .await
+            .map_err(map_writer_err)
+    }
+
     async fn merge_entity_into(&self, canonical_id: &str, duplicate_id: &str) -> Result<bool> {
         let canonical = canonical_id.to_owned();
         let duplicate = duplicate_id.to_owned();
-        let merged = self
-            .writer
+        let gcache = Arc::clone(&self.graph_cache);
+        self.writer
             .call(move |conn| -> Result<bool> {
                 let tx = conn
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(|err| {
                         MemoryError::Storage(format!("begin merge_entity_into tx: {err}"))
                     })?;
-                let ok = merge_entity_into_tx(&tx, &canonical, &duplicate)?;
+                let merged_aliases = merge_entity_into_tx(&tx, &canonical, &duplicate)?;
                 tx.commit().map_err(|err| {
                     MemoryError::Storage(format!("commit merge_entity_into tx: {err}"))
                 })?;
-                Ok(ok)
+                if let Some(ref aliases) = merged_aliases {
+                    gcache
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .merge_entity(&canonical, &duplicate, aliases);
+                }
+                Ok(merged_aliases.is_some())
             })
             .await
-            .map_err(map_writer_err)?;
-
-        if merged {
-            self.graph_cache
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .merge_entity(canonical_id, duplicate_id);
-        }
-        Ok(merged)
+            .map_err(map_writer_err)
     }
 
     async fn find_observation_clusters(
@@ -1124,9 +1127,9 @@ impl MemoryBackend for SqliteBackend {
     ) -> Result<usize> {
         let obs = obs_id.to_owned();
         let sources = source_memory_ids.to_vec();
-        let linked = self
-            .writer
-            .call(move |conn| -> Result<Vec<(String, String)>> {
+        let gcache = Arc::clone(&self.graph_cache);
+        self.writer
+            .call(move |conn| -> Result<usize> {
                 let tx = conn
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(|err| {
@@ -1136,21 +1139,18 @@ impl MemoryBackend for SqliteBackend {
                 tx.commit().map_err(|err| {
                     MemoryError::Storage(format!("commit observation provenance tx: {err}"))
                 })?;
-                Ok(edges)
+                if !edges.is_empty() {
+                    let mut gc = gcache
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for (src, dst) in &edges {
+                        gc.add_edge(src, dst, EdgeKind::Derived, 0.90);
+                    }
+                }
+                Ok(edges.len())
             })
             .await
-            .map_err(map_writer_err)?;
-
-        if !linked.is_empty() {
-            let mut gcache = self
-                .graph_cache
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (src, dst) in &linked {
-                gcache.add_edge(src, dst, EdgeKind::Semantic, 0.90);
-            }
-        }
-        Ok(linked.len())
+            .map_err(map_writer_err)
     }
 
     async fn list_memories_for_bank_pattern(
@@ -1167,65 +1167,97 @@ impl MemoryBackend for SqliteBackend {
     }
 }
 
-impl SqliteBackend {
-    fn stage_backfill_items(
-        &self,
-        items: Vec<EmbeddingBackfillItem>,
-        calibration: EmbeddingCalibration,
-    ) -> Vec<StagedBackfillItem> {
-        let mut normalized: Vec<(String, String, Vec<f32>, i64)> = Vec::with_capacity(items.len());
-        for item in items {
-            if let Some(unit_vec) = normalize_optional_vec(item.embedding) {
-                normalized.push((item.memory_id, item.bank, unit_vec, item.now_ms));
+fn stage_backfill_items(
+    vector_cache: &RwLock<VectorCache>,
+    items: Vec<EmbeddingBackfillItem>,
+    calibration: EmbeddingCalibration,
+) -> Vec<StagedBackfillItem> {
+    let mut normalized: Vec<(String, String, Vec<f32>, i64)> = Vec::with_capacity(items.len());
+    for item in items {
+        if let Some(unit_vec) = normalize_optional_vec(item.embedding) {
+            normalized.push((item.memory_id, item.bank, unit_vec, item.now_ms));
+        }
+    }
+    if normalized.is_empty() {
+        return Vec::new();
+    }
+
+    let vcache = vector_cache
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut staged: Vec<StagedBackfillItem> = Vec::with_capacity(normalized.len());
+
+    for (idx, (memory_id, bank, unit_vec, now_ms)) in normalized.iter().enumerate() {
+        let mut candidates: HashMap<String, f32> = vcache
+            .find_semantic_neighbors(
+                bank,
+                memory_id,
+                unit_vec,
+                calibration.semantic_edge_sim,
+                MAX_SEMANTIC_EDGES_PER_WRITE,
+            )
+            .into_iter()
+            .collect();
+
+        // Also discover same-bank semantic bridges among earlier items in this backfill batch.
+        for (prev_id, prev_bank, prev_vec, _) in &normalized[..idx] {
+            if prev_bank != bank || prev_id == memory_id {
+                continue;
+            }
+            let sim = dot_product(unit_vec, prev_vec);
+            if sim >= calibration.semantic_edge_sim {
+                let entry = candidates.entry(prev_id.clone()).or_insert(0.0);
+                *entry = entry.max(sim);
             }
         }
-        if normalized.is_empty() {
-            return Vec::new();
-        }
 
-        let vcache = self
-            .vector_cache
-            .read()
+        let mut neighbors: Vec<(String, f32)> = candidates.into_iter().collect();
+        neighbors.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        neighbors.truncate(MAX_SEMANTIC_EDGES_PER_WRITE);
+
+        staged.push(StagedBackfillItem {
+            memory_id: memory_id.clone(),
+            bank: bank.clone(),
+            unit_vec: unit_vec.clone(),
+            now_ms: *now_ms,
+            semantic_neighbors: neighbors,
+        });
+    }
+    staged
+}
+
+fn apply_remember_caches(
+    vector_cache: &RwLock<VectorCache>,
+    graph_cache: &RwLock<GraphCache>,
+    tx_res: &WriteTxCommit,
+    normalized_embedding: Option<Vec<f32>>,
+) {
+    if tx_res.stored_embedding
+        && let Some(vec) = normalized_embedding
+    {
+        vector_cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .upsert(
+                tx_res.outcome.memory.id.clone(),
+                tx_res.outcome.memory.bank.clone(),
+                vec,
+            );
+    }
+    if tx_res.outcome.created {
+        let mut gcache = graph_cache
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut staged: Vec<StagedBackfillItem> = Vec::with_capacity(normalized.len());
-
-        for (idx, (memory_id, bank, unit_vec, now_ms)) in normalized.iter().enumerate() {
-            let mut candidates: HashMap<String, f32> = vcache
-                .find_semantic_neighbors(
-                    bank,
-                    memory_id,
-                    unit_vec,
-                    calibration.semantic_edge_sim,
-                    MAX_SEMANTIC_EDGES_PER_WRITE,
-                )
-                .into_iter()
-                .collect();
-
-            // Also discover same-bank semantic bridges among earlier items in this backfill batch.
-            for (prev_id, prev_bank, prev_vec, _) in &normalized[..idx] {
-                if prev_bank != bank || prev_id == memory_id {
-                    continue;
-                }
-                let sim = dot_product(unit_vec, prev_vec);
-                if sim >= calibration.semantic_edge_sim {
-                    let entry = candidates.entry(prev_id.clone()).or_insert(0.0);
-                    *entry = entry.max(sim);
-                }
-            }
-
-            let mut neighbors: Vec<(String, f32)> = candidates.into_iter().collect();
-            neighbors.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            neighbors.truncate(MAX_SEMANTIC_EDGES_PER_WRITE);
-
-            staged.push(StagedBackfillItem {
-                memory_id: memory_id.clone(),
-                bank: bank.clone(),
-                unit_vec: unit_vec.clone(),
-                now_ms: *now_ms,
-                semantic_neighbors: neighbors,
-            });
+        gcache.register_memory(
+            tx_res.outcome.memory.id.clone(),
+            tx_res.outcome.memory.bank.clone(),
+        );
+        for (entity_id, aliases) in &tx_res.linked_entities {
+            gcache.link_entity(&tx_res.outcome.memory.id, entity_id, aliases);
         }
-        staged
+        for edge in &tx_res.woven_edges {
+            gcache.add_edge(&edge.src_id, &edge.dst_id, edge.edge_kind, edge.weight);
+        }
     }
 }
 
@@ -1384,13 +1416,14 @@ struct WriteTxCommit {
     outcome: WriteMemoryOutcome,
     linked_entities: LinkedEntityAliases,
     woven_edges: Vec<MemoryEdgeRecord>,
+    stored_embedding: bool,
 }
 
 fn execute_remember_tx(
     conn: &mut Connection,
     input: &WriteMemoryInput,
     normalized_embedding: Option<&[f32]>,
-    vec_near_dup: Option<String>,
+    vec_near_dups: &[String],
     semantic_neighbors: &[(String, f32)],
 ) -> Result<WriteTxCommit> {
     let tx = conn
@@ -1398,7 +1431,9 @@ fn execute_remember_tx(
         .map_err(|err| MemoryError::Storage(format!("begin remember tx: {err}")))?;
 
     let content_norm = normalize_content(&input.content);
-    if let Some(dup_id) = find_active_duplicate_tx(&tx, &input.bank, &content_norm, vec_near_dup)? {
+    if let Some(dup_id) =
+        find_active_duplicate_tx(&tx, &input.bank, input.kind, &content_norm, vec_near_dups)?
+    {
         return reinforce_duplicate_tx(tx, &dup_id, input, normalized_embedding);
     }
 
@@ -1432,35 +1467,47 @@ fn execute_remember_tx(
         },
         linked_entities,
         woven_edges,
+        stored_embedding: normalized_embedding.is_some(),
     })
 }
 
 fn find_active_duplicate_tx(
     tx: &rusqlite::Transaction<'_>,
     bank: &str,
+    kind: MemoryKind,
     content_norm: &str,
-    vec_near_dup: Option<String>,
+    vec_near_dups: &[String],
 ) -> Result<Option<String>> {
     let exact_dup: Option<String> = tx
         .query_row(
-            "SELECT id FROM memories WHERE bank = ?1 AND content_norm = ?2 AND valid_to_ms IS NULL LIMIT 1",
-            params![bank, content_norm],
+            "SELECT id FROM memories
+             WHERE bank = ?1 AND kind = ?2 AND content_norm = ?3 AND valid_to_ms IS NULL
+             LIMIT 1",
+            params![bank, kind.as_str(), content_norm],
             |r| r.get(0),
         )
         .optional()
         .map_err(|err| MemoryError::Storage(format!("check exact dedup: {err}")))?;
 
-    match exact_dup.or(vec_near_dup) {
-        Some(candidate_id) => tx
+    if exact_dup.is_some() {
+        return Ok(exact_dup);
+    }
+
+    for candidate_id in vec_near_dups {
+        let verified: Option<String> = tx
             .query_row(
-                "SELECT id FROM memories WHERE id = ?1 AND bank = ?2 AND valid_to_ms IS NULL",
-                params![candidate_id, bank],
+                "SELECT id FROM memories
+                 WHERE id = ?1 AND bank = ?2 AND kind = ?3 AND valid_to_ms IS NULL",
+                params![candidate_id, bank, kind.as_str()],
                 |r| r.get::<_, String>(0),
             )
             .optional()
-            .map_err(|err| MemoryError::Storage(format!("verify dup candidate: {err}"))),
-        None => Ok(None),
+            .map_err(|err| MemoryError::Storage(format!("verify dup candidate: {err}")))?;
+        if verified.is_some() {
+            return Ok(verified);
+        }
     }
+    Ok(None)
 }
 
 fn reinforce_duplicate_tx(
@@ -1469,14 +1516,28 @@ fn reinforce_duplicate_tx(
     input: &WriteMemoryInput,
     normalized_embedding: Option<&[f32]>,
 ) -> Result<WriteTxCommit> {
+    let had_embedding: bool = tx
+        .query_row(
+            "SELECT (embedding IS NOT NULL) FROM memories WHERE id = ?1",
+            params![dup_id],
+            |r| Ok(r.get::<_, i64>(0)? != 0),
+        )
+        .map_err(|err| MemoryError::Storage(format!("check duplicate embedding: {err}")))?;
+
     let emb_blob = normalized_embedding.map(encode_f32_le);
     tx.execute(
         "UPDATE memories
          SET access_count = access_count + 1,
              last_accessed_ms = ?1,
-             embedding = COALESCE(embedding, ?2)
-         WHERE id = ?3",
-        params![input.ingested_at_ms, emb_blob, dup_id],
+             embedding = COALESCE(embedding, ?2),
+             origin = CASE WHEN ?3 = 'explicit' THEN 'explicit' ELSE origin END
+         WHERE id = ?4",
+        params![
+            input.ingested_at_ms,
+            emb_blob,
+            input.origin.as_str(),
+            dup_id,
+        ],
     )
     .map_err(|err| MemoryError::Storage(format!("reinforce duplicate memory: {err}")))?;
 
@@ -1504,6 +1565,7 @@ fn reinforce_duplicate_tx(
         },
         linked_entities: Vec::new(),
         woven_edges: Vec::new(),
+        stored_embedding: !had_embedding && normalized_embedding.is_some(),
     })
 }
 
@@ -1583,37 +1645,8 @@ fn weave_entity_edges_tx(
         if alias_norm.is_empty() {
             continue;
         }
-        let existing_ent: Option<String> = tx
-            .query_row(
-                "SELECT entity_id FROM entity_aliases WHERE alias_norm = ?1",
-                params![alias_norm],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|err| MemoryError::Storage(format!("lookup entity alias: {err}")))?;
-
-        let entity_id = if let Some(ent_id) = existing_ent {
-            tx.execute(
-                "UPDATE entities SET mention_count = mention_count + 1, last_seen_ms = ?1 WHERE id = ?2",
-                params![input.ingested_at_ms, ent_id],
-            )
-            .map_err(|err| MemoryError::Storage(format!("update entity mention_count: {err}")))?;
-            ent_id
-        } else {
-            let ent_id = generate_prefixed_id("ent");
-            tx.execute(
-                "INSERT INTO entities(id, canonical_name, kind, summary, name_embedding, first_seen_ms, last_seen_ms, mention_count)
-                 VALUES (?1, ?2, 'concept', '', NULL, ?3, ?3, 1)",
-                params![ent_id, raw_entity, input.ingested_at_ms],
-            )
-            .map_err(|err| MemoryError::Storage(format!("insert entity: {err}")))?;
-            tx.execute(
-                "INSERT OR IGNORE INTO entity_aliases(alias_norm, entity_id, raw_alias) VALUES (?1, ?2, ?3)",
-                params![alias_norm, ent_id, raw_entity],
-            )
-            .map_err(|err| MemoryError::Storage(format!("insert entity alias: {err}")))?;
-            ent_id
-        };
+        let (entity_id, entity_aliases) =
+            resolve_or_insert_entity_tx(tx, raw_entity, &alias_norm, input.ingested_at_ms)?;
 
         tx.execute(
             "INSERT OR IGNORE INTO memory_entities(memory_id, entity_id) VALUES (?1, ?2)",
@@ -1662,10 +1695,64 @@ fn weave_entity_edges_tx(
                 });
             }
         }
-        linked_entities.push((entity_id, vec![raw_entity]));
+        linked_entities.push((entity_id, entity_aliases));
     }
 
     Ok((linked_entities, woven_edges))
+}
+
+fn resolve_or_insert_entity_tx(
+    tx: &rusqlite::Transaction<'_>,
+    raw_entity: String,
+    alias_norm: &str,
+    ingested_at_ms: i64,
+) -> Result<(String, Vec<String>)> {
+    let existing_ent: Option<String> = tx
+        .query_row(
+            "SELECT entity_id FROM entity_aliases WHERE alias_norm = ?1",
+            params![alias_norm],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|err| MemoryError::Storage(format!("lookup entity alias: {err}")))?;
+
+    if let Some(ent_id) = existing_ent {
+        tx.execute(
+            "UPDATE entities SET mention_count = mention_count + 1, last_seen_ms = ?1 WHERE id = ?2",
+            params![ingested_at_ms, ent_id],
+        )
+        .map_err(|err| MemoryError::Storage(format!("update entity mention_count: {err}")))?;
+        let mut alias_stmt = tx
+            .prepare("SELECT raw_alias FROM entity_aliases WHERE entity_id = ?1")
+            .map_err(|err| {
+                MemoryError::Storage(format!("prepare existing entity aliases: {err}"))
+            })?;
+        let mut all_aliases: Vec<String> = alias_stmt
+            .query_map(params![ent_id], |r| r.get(0))
+            .map_err(|err| MemoryError::Storage(format!("query existing entity aliases: {err}")))?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|err| {
+                MemoryError::Storage(format!("collect existing entity aliases: {err}"))
+            })?;
+        if all_aliases.is_empty() {
+            all_aliases.push(raw_entity);
+        }
+        return Ok((ent_id, all_aliases));
+    }
+
+    let ent_id = generate_prefixed_id("ent");
+    tx.execute(
+        "INSERT INTO entities(id, canonical_name, kind, summary, name_embedding, first_seen_ms, last_seen_ms, mention_count)
+         VALUES (?1, ?2, 'concept', '', NULL, ?3, ?3, 1)",
+        params![ent_id, raw_entity, ingested_at_ms],
+    )
+    .map_err(|err| MemoryError::Storage(format!("insert entity: {err}")))?;
+    tx.execute(
+        "INSERT OR IGNORE INTO entity_aliases(alias_norm, entity_id, raw_alias) VALUES (?1, ?2, ?3)",
+        params![alias_norm, ent_id, raw_entity],
+    )
+    .map_err(|err| MemoryError::Storage(format!("insert entity alias: {err}")))?;
+    Ok((ent_id, vec![raw_entity]))
 }
 
 fn weave_temporal_edge_tx(
@@ -2002,22 +2089,66 @@ fn load_memory_by_id_tx(conn: &Connection, id: &str) -> Result<Option<MemoryReco
         .map_err(|err| MemoryError::Storage(format!("load memory '{id}': {err}")))
 }
 
-fn load_memories_by_ids_sync(conn: &mut Connection, ids: &[String]) -> Result<Vec<MemoryRecord>> {
-    let mut out = Vec::with_capacity(ids.len());
-    let sql = format!("SELECT {MEMORY_SELECT_COLS} FROM memories m WHERE m.id = ?1");
-    let mut stmt = conn
-        .prepare(&sql)
-        .map_err(|err| MemoryError::Storage(format!("prepare load_memories_by_ids: {err}")))?;
-    for id in ids {
-        if let Some(rec) = stmt
-            .query_row(params![id], decode_memory_row)
-            .optional()
-            .map_err(|err| MemoryError::Storage(format!("query memory '{id}': {err}")))?
-        {
-            out.push(rec);
+pub(super) fn load_memories_by_ids_sync(
+    conn: &mut Connection,
+    ids: &[String],
+) -> Result<Vec<MemoryRecord>> {
+    const CHUNK_SIZE: usize = 500;
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut by_id: HashMap<String, MemoryRecord> = HashMap::with_capacity(ids.len());
+    for chunk in ids.chunks(CHUNK_SIZE) {
+        let placeholders = (1..=chunk.len())
+            .map(|idx| format!("?{idx}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql =
+            format!("SELECT {MEMORY_SELECT_COLS} FROM memories m WHERE m.id IN ({placeholders})");
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|err| MemoryError::Storage(format!("prepare load_memories_by_ids: {err}")))?;
+        let bound: Vec<rusqlite::types::Value> = chunk
+            .iter()
+            .map(|id| rusqlite::types::Value::Text(id.clone()))
+            .collect();
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(bound), decode_memory_row)
+            .map_err(|err| MemoryError::Storage(format!("query load_memories_by_ids: {err}")))?;
+        for row in rows {
+            let rec = row.map_err(|err| {
+                MemoryError::Storage(format!("decode load_memories_by_ids: {err}"))
+            })?;
+            by_id.insert(rec.id.clone(), rec);
         }
     }
-    Ok(out)
+    Ok(ids.iter().filter_map(|id| by_id.get(id).cloned()).collect())
+}
+
+pub(super) fn append_bank_pattern_sql(
+    pattern: &str,
+    clauses: &mut Vec<String>,
+    bound: &mut Vec<rusqlite::types::Value>,
+) {
+    if let Some(expr) = bank_pattern_sql_expr(pattern, bound) {
+        clauses.push(expr);
+    }
+}
+
+fn bank_pattern_sql_expr(pattern: &str, bound: &mut Vec<rusqlite::types::Value>) -> Option<String> {
+    if pattern == "*" {
+        return None;
+    }
+    if let Some(prefix) = pattern.strip_suffix("/*") {
+        let lo_idx = bound.len() + 1;
+        bound.push(rusqlite::types::Value::Text(format!("{prefix}/")));
+        let hi_idx = bound.len() + 1;
+        bound.push(rusqlite::types::Value::Text(format!("{prefix}0")));
+        return Some(format!("(m.bank > ?{lo_idx} AND m.bank < ?{hi_idx})"));
+    }
+    let idx = bound.len() + 1;
+    bound.push(rusqlite::types::Value::Text(pattern.to_owned()));
+    Some(format!("m.bank = ?{idx}"))
 }
 
 fn load_memory_detail(conn: &mut Connection, id: &str) -> Result<Option<MemoryDetail>> {
@@ -2272,23 +2403,75 @@ fn bm25_search_sync(
     fts_match_query: &str,
     opts: &CandidateQueryOpts,
 ) -> Result<Vec<Bm25Hit>> {
-    let fetch_cap = i64::try_from(opts.limit.saturating_mul(4).max(32)).unwrap_or(128);
-    let include_hist: i64 = i64::from(opts.include_historical);
+    if opts.allowed_bank_patterns.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut bound: Vec<rusqlite::types::Value> = Vec::new();
+    bound.push(rusqlite::types::Value::Text(fts_match_query.to_owned()));
+    let mut clauses: Vec<String> = vec!["memories_fts MATCH ?1".to_owned()];
+
+    if !opts.include_historical {
+        clauses.push("m.valid_to_ms IS NULL".to_owned());
+    }
+    if !opts.allowed_bank_patterns.iter().any(|p| p == "*") {
+        let mut allowed_exprs = Vec::with_capacity(opts.allowed_bank_patterns.len());
+        for pat in &opts.allowed_bank_patterns {
+            if let Some(expr) = bank_pattern_sql_expr(pat, &mut bound) {
+                allowed_exprs.push(expr);
+            }
+        }
+        if !allowed_exprs.is_empty() {
+            clauses.push(format!("({})", allowed_exprs.join(" OR ")));
+        }
+    }
+    if let Some(ref requested) = opts.requested_bank_pattern {
+        append_bank_pattern_sql(requested, &mut clauses, &mut bound);
+    }
+    if let Some(kind) = opts.kind {
+        let idx = bound.len() + 1;
+        bound.push(rusqlite::types::Value::Text(kind.as_str().to_owned()));
+        clauses.push(format!("m.kind = ?{idx}"));
+    }
+    if let Some(since) = opts.since_ms {
+        let idx = bound.len() + 1;
+        bound.push(rusqlite::types::Value::Integer(since));
+        clauses.push(format!(
+            "COALESCE(m.valid_from_ms, m.ingested_at_ms) >= ?{idx}"
+        ));
+    }
+    if let Some(until) = opts.until_ms {
+        let idx = bound.len() + 1;
+        bound.push(rusqlite::types::Value::Integer(until));
+        clauses.push(format!(
+            "COALESCE(m.valid_from_ms, m.ingested_at_ms) <= ?{idx}"
+        ));
+    }
+
+    let fetch_cap = if opts.tags.is_empty() {
+        opts.limit
+    } else {
+        opts.limit.saturating_mul(32).max(1_024)
+    };
+    let limit_idx = bound.len() + 1;
+    bound.push(rusqlite::types::Value::Integer(
+        i64::try_from(fetch_cap).unwrap_or(i64::MAX),
+    ));
+
     let sql = format!(
         "SELECT {MEMORY_SELECT_COLS}, bm25(memories_fts) AS raw_bm25
          FROM memories_fts
          JOIN memories m ON m.id = memories_fts.memory_id
-         WHERE memories_fts MATCH ?1
-           AND (?2 = 1 OR m.valid_to_ms IS NULL)
+         WHERE {}
          ORDER BY raw_bm25 ASC
-         LIMIT ?3"
+         LIMIT ?{limit_idx}",
+        clauses.join(" AND ")
     );
 
     let mut stmt = conn
         .prepare(&sql)
         .map_err(|err| MemoryError::Storage(format!("prepare bm25_search: {err}")))?;
     let mut rows = stmt
-        .query(params![fts_match_query, include_hist, fetch_cap])
+        .query(rusqlite::params_from_iter(bound))
         .map_err(|err| MemoryError::Storage(format!("execute bm25_search: {err}")))?;
 
     let mut hits = Vec::new();

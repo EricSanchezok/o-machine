@@ -10,7 +10,7 @@
 //! with inverse-square-root hub damping (`act * weight * kind_decay / deg^0.5`) and per-hop bank
 //! boundary pruning so cross-bank graph leakage is structurally impossible.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::backend::tokenize::normalize_alias;
 use crate::contract::EdgeKind;
@@ -110,14 +110,26 @@ impl GraphCache {
     }
 
     /// Rebinds all cached aliases and memory memberships from `duplicate_id` into `canonical_id`
-    /// after reversible entity alias consolidation in SQLite.
-    pub fn merge_entity(&mut self, canonical_id: &str, duplicate_id: &str) {
+    /// after reversible entity alias consolidation in SQLite, also registering `extra_aliases`
+    /// loaded from SQLite (covering aliases belonging to previously historical-only entities).
+    pub fn merge_entity(
+        &mut self,
+        canonical_id: &str,
+        duplicate_id: &str,
+        extra_aliases: &[String],
+    ) {
         if canonical_id == duplicate_id {
             return;
         }
         for target in self.alias_to_entity.values_mut() {
             if target == duplicate_id {
                 canonical_id.clone_into(target);
+            }
+        }
+        for raw in extra_aliases {
+            let norm = normalize_alias(raw);
+            if !norm.is_empty() {
+                self.alias_to_entity.insert(norm, canonical_id.to_owned());
             }
         }
         if let Some(moved_mems) = self.entity_to_memories.remove(duplicate_id) {
@@ -135,21 +147,38 @@ impl GraphCache {
         }
     }
 
-    /// Evicts a forgotten or superseded memory from active traversal and entity indices.
+    /// Evicts a forgotten or superseded memory from active traversal and entity indices, pruning
+    /// orphaned adjacency lists and entities that no longer reference any active memory.
     pub fn evict_memory(&mut self, memory_id: &str) {
         self.active_bank.remove(memory_id);
         if let Some(neighbors) = self.adj.remove(memory_id) {
             for nbr in neighbors {
+                let mut became_empty = false;
                 if let Some(back) = self.adj.get_mut(&nbr.target_id) {
                     back.retain(|e| e.target_id != memory_id);
+                    became_empty = back.is_empty();
+                }
+                if became_empty {
+                    self.adj.remove(&nbr.target_id);
                 }
             }
         }
         if let Some(entities) = self.memory_to_entities.remove(memory_id) {
+            let mut orphaned_entities = HashSet::new();
             for ent in entities {
+                let mut became_empty = false;
                 if let Some(mems) = self.entity_to_memories.get_mut(&ent) {
                     mems.remove(memory_id);
+                    became_empty = mems.is_empty();
                 }
+                if became_empty {
+                    self.entity_to_memories.remove(&ent);
+                    orphaned_entities.insert(ent);
+                }
+            }
+            if !orphaned_entities.is_empty() {
+                self.alias_to_entity
+                    .retain(|_, entity_id| !orphaned_entities.contains(entity_id));
             }
         }
     }
@@ -204,6 +233,10 @@ impl GraphCache {
 
     /// Executes dual-seeded, hub-damped spreading activation over allowed active memories.
     ///
+    /// Returns `(memory_id, activation, propagated)` tuples where `propagated` is `true` iff the
+    /// node received activation across at least one graph edge (distinguishing multi-hop graph
+    /// support from isolated seed self-weight).
+    ///
     /// At each hop, activation transfers along edges via:
     /// `delta = frontier_act * edge.weight * edge_kind_decay(edge.edge_kind) / sqrt(degree)`
     /// while skipping any destination node outside `bank_filter`.
@@ -215,7 +248,7 @@ impl GraphCache {
         bank_filter: F,
         max_hops: usize,
         top_k: usize,
-    ) -> Vec<(String, f32)>
+    ) -> Vec<(String, f32, bool)>
     where
         F: Fn(&str) -> bool,
     {
@@ -224,7 +257,11 @@ impl GraphCache {
         }
 
         let mut scores: HashMap<String, f32> = HashMap::new();
-        let mut frontier: HashMap<String, f32> = HashMap::new();
+        // Track `(activation, single_seed_origin)` per frontier node so a single seed cannot
+        // echo back onto itself over a 2-hop undirected edge (`seed -> neighbor -> seed`), while
+        // genuine cross-seed corroboration (`seed_a -> ... -> seed_b`) still propagates cleanly.
+        let mut frontier: HashMap<String, (f32, Option<String>)> = HashMap::new();
+        let mut propagated: HashSet<String> = HashSet::new();
 
         for (mem_id, weight) in seeds {
             if *weight <= 0.0 {
@@ -237,15 +274,17 @@ impl GraphCache {
             {
                 continue;
             }
-            let cur = frontier.entry(mem_id.clone()).or_insert(0.0);
-            *cur = cur.max(*weight);
+            frontier
+                .entry(mem_id.clone())
+                .and_modify(|(cur, _)| *cur = cur.max(*weight))
+                .or_insert((*weight, Some(mem_id.clone())));
             let total = scores.entry(mem_id.clone()).or_insert(0.0);
             *total = total.max(*weight);
         }
 
         for _hop in 0..max_hops {
-            let mut next_frontier: HashMap<String, f32> = HashMap::new();
-            for (node_id, act) in &frontier {
+            let mut next_frontier: HashMap<String, (f32, Option<String>)> = HashMap::new();
+            for (node_id, (act, origin)) in &frontier {
                 let Some(neighbors) = self.adj.get(node_id) else {
                     continue;
                 };
@@ -262,6 +301,9 @@ impl GraphCache {
                 }
                 let hub_damp = (allowed_degree as f32).sqrt();
                 for nbr in neighbors {
+                    if origin.as_deref() == Some(nbr.target_id.as_str()) {
+                        continue;
+                    }
                     if !self
                         .active_bank
                         .get(&nbr.target_id)
@@ -273,10 +315,18 @@ impl GraphCache {
                     if delta < 0.02 {
                         continue;
                     }
+                    propagated.insert(nbr.target_id.clone());
                     let total = scores.entry(nbr.target_id.clone()).or_insert(0.0);
                     *total += delta;
-                    let nf = next_frontier.entry(nbr.target_id.clone()).or_insert(0.0);
-                    *nf = nf.max(delta);
+                    next_frontier
+                        .entry(nbr.target_id.clone())
+                        .and_modify(|(nf_act, nf_origin)| {
+                            *nf_act = nf_act.max(delta);
+                            if nf_origin != origin {
+                                *nf_origin = None;
+                            }
+                        })
+                        .or_insert_with(|| (delta, origin.clone()));
                 }
             }
             if next_frontier.is_empty() {
@@ -285,7 +335,13 @@ impl GraphCache {
             frontier = next_frontier;
         }
 
-        let mut ranked: Vec<(String, f32)> = scores.into_iter().collect();
+        let mut ranked: Vec<(String, f32, bool)> = scores
+            .into_iter()
+            .map(|(id, score)| {
+                let was_prop = propagated.contains(&id);
+                (id, score, was_prop)
+            })
+            .collect();
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         ranked.truncate(top_k);
         ranked
@@ -295,6 +351,7 @@ impl GraphCache {
 const fn edge_kind_decay(kind: EdgeKind) -> f32 {
     match kind {
         EdgeKind::Causal => 0.85,
+        EdgeKind::Derived => 0.80,
         EdgeKind::Entity => 0.75,
         EdgeKind::Semantic => 0.65,
         EdgeKind::Temporal => 0.50,

@@ -8,11 +8,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use async_trait::async_trait;
 use om_ext_memory::backend::graph::GraphCache;
 use om_ext_memory::{
-    CandidateQueryOpts, EdgeKind, Embedder, EmbeddingCalibration, FallbackReranker,
-    MemoryBackend as _, MemoryHit, MemoryKind, MemoryOrigin, MemoryRecord, ProviderStatus,
-    RecallEngine, RecallQuery, Reranker, Result as MemoryResult, SqliteBackend, TurnEmbedCache,
-    WriteMemoryInput, format_utc_date, is_short_or_anaphoric, is_trivial_ack,
-    pack_recalled_memory_xml, parse_temporal_cue,
+    CandidateQueryOpts, EdgeKind, Embedder, EmbedderMode, EmbeddingCalibration, FallbackEmbedder,
+    FallbackReranker, MemoryBackend as _, MemoryHit, MemoryKind, MemoryOrigin, MemoryRecord,
+    ProviderStatus, RecallEngine, RecallQuery, Reranker, RerankerMode, Result as MemoryResult,
+    SqliteBackend, TurnEmbedCache, WriteMemoryInput, format_utc_date, is_short_or_anaphoric,
+    is_trivial_ack, pack_recalled_memory_xml, parse_temporal_cue,
 };
 use tempfile::tempdir;
 
@@ -295,12 +295,80 @@ fn graph_spreading_activation_is_hub_damped_and_prunes_disallowed_banks() {
         2,
         10,
     );
-    let ids: Vec<&str> = hits.iter().map(|(id, _)| id.as_str()).collect();
+    let ids: Vec<&str> = hits.iter().map(|(id, _, _)| id.as_str()).collect();
     assert!(ids.contains(&"m_seed"));
     assert!(ids.contains(&"m_hop1"));
     assert!(ids.contains(&"m_hop2"));
     assert!(!ids.contains(&"m_secret"));
     assert!(!ids.contains(&"m_via_secret"));
+
+    let seed_hit = hits.iter().find(|(id, _, _)| id == "m_seed");
+    let hop1_hit = hits.iter().find(|(id, _, _)| id == "m_hop1");
+    assert!(seed_hit.is_some_and(|(_, _, prop)| !prop));
+    assert!(hop1_hit.is_some_and(|(_, _, prop)| *prop));
+}
+
+#[tokio::test]
+async fn isolated_bm25_seed_does_not_bypass_fallback_lexical_floor() -> TestResult {
+    let dir = tempdir()?;
+    let backend = Arc::new(SqliteBackend::open(dir.path().join("iso_bm25.db")).await?);
+    let now_ms = 1_796_644_800_000_i64;
+
+    // Single isolated memory with NO entities and NO graph neighbors sharing only 1/4 tokens
+    // (`rust`) with the query (~0.25 lexical overlap, >= 0.20 but < 0.34).
+    backend
+        .remember(WriteMemoryInput {
+            bank: "work/o-machine".to_owned(),
+            kind: MemoryKind::World,
+            content: "Rust compiler toolchain installed on workstation".to_owned(),
+            tags: Vec::new(),
+            entities: Vec::new(),
+            origin: MemoryOrigin::Explicit,
+            source_actor: "foreground".to_owned(),
+            confidence: 1.0,
+            valid_from_ms: Some(now_ms),
+            ingested_at_ms: now_ms,
+            episode_id: None,
+            stream_key: None,
+            start_event_id: None,
+            end_event_id: None,
+            embedding: None,
+            calibration: EmbeddingCalibration::default(),
+        })
+        .await?;
+
+    let engine = RecallEngine::new(
+        backend,
+        Arc::new(FallbackEmbedder::new(EmbedderMode::Disabled)),
+        Arc::new(FallbackReranker::new(RerankerMode::Disabled)),
+    );
+    let resp = engine
+        .search(&RecallQuery {
+            query: "rust aerospace orbital telemetry".to_owned(),
+            actor_key: Some("foreground".to_owned()),
+            opts: CandidateQueryOpts {
+                allowed_bank_patterns: vec!["work/*".to_owned()],
+                requested_bank_pattern: None,
+                kind: None,
+                tags: Vec::new(),
+                since_ms: None,
+                until_ms: None,
+                include_historical: false,
+                limit: 5,
+            },
+            now_ms,
+            recency_alpha: 0.1,
+            allow_fast_skip: false,
+            use_coreference: false,
+            explain: true,
+            limit: 5,
+        })
+        .await?;
+
+    // Isolated BM25 seed self-activation must NOT trigger `graph_pass` to drop the 0.34 floor.
+    assert!(resp.abstained);
+    assert!(resp.hits.is_empty());
+    Ok(())
 }
 
 #[test]

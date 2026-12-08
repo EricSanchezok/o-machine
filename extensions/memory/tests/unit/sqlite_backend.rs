@@ -645,3 +645,203 @@ async fn sqlite_backend_state_change_bypasses_semantic_near_dup_reinforcement() 
     backend.close().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn sqlite_backend_pushdown_avoids_bm25_and_vector_limit_starvation() -> TestResult {
+    let dir = tempdir()?;
+    let backend = SqliteBackend::open(dir.path().join("starvation.db")).await?;
+    let t0 = 1_733_529_600_000_i64;
+
+    // Seed 60 distracting high-scoring memories in `self/private` with distinct wording.
+    for i in 0..60_i64 {
+        let mut w = make_write(
+            "self/private",
+            &format!("Architecture design note #{i} discussing kernel telemetry bus"),
+            t0 + i,
+        );
+        w.embedding = Some(vec![1.0, 0.0, 0.0, 0.0]);
+        backend.remember(w).await?;
+    }
+
+    // Seed 1 target Observation in `work/atlas` with a later timestamp and slightly lower cosine.
+    let mut target = make_write(
+        "work/atlas",
+        "Atlas architecture summary for distributed consensus",
+        t0 + 100_000,
+    );
+    target.kind = MemoryKind::Observation;
+    target.embedding = Some(vec![0.95, 0.3122, 0.0, 0.0]);
+    let target_mem = backend.remember(target).await?.memory;
+
+    // BM25 pushed down by bank + kind + temporal bounds must NEVER starve behind 60 distracting rows.
+    let fts_q = build_fts_match_query("architecture").ok_or("fts query")?;
+    let bm25_hits = backend
+        .bm25_search(
+            &fts_q,
+            &CandidateQueryOpts {
+                allowed_bank_patterns: vec!["work/*".to_owned()],
+                requested_bank_pattern: None,
+                kind: Some(MemoryKind::Observation),
+                tags: Vec::new(),
+                since_ms: Some(t0 + 50_000),
+                until_ms: None,
+                include_historical: false,
+                limit: 3,
+            },
+        )
+        .await?;
+    assert_eq!(bm25_hits.len(), 1);
+    assert_eq!(bm25_hits[0].memory_id, target_mem.id);
+
+    // Vector search across `*` filtered by `kind = Observation` & `since_ms` must also avoid starvation.
+    let vec_hits = backend
+        .vector_search(
+            &[1.0, 0.0, 0.0, 0.0],
+            &CandidateQueryOpts {
+                allowed_bank_patterns: vec!["*".to_owned()],
+                requested_bank_pattern: None,
+                kind: Some(MemoryKind::Observation),
+                tags: Vec::new(),
+                since_ms: Some(t0 + 50_000),
+                until_ms: None,
+                include_historical: false,
+                limit: 2,
+            },
+            0.80,
+        )
+        .await?;
+    assert_eq!(vec_hits.len(), 1);
+    assert_eq!(vec_hits[0].0, target_mem.id);
+
+    backend.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_backend_dedup_kind_origin_upgrade_and_derived_edge_persistence() -> TestResult {
+    let dir = tempdir()?;
+    let backend = SqliteBackend::open(dir.path().join("dedup_derived.db")).await?;
+    let t0 = 1_733_529_600_000_i64;
+    let vec_a = vec![1.0, 0.0, 0.0, 0.0];
+
+    let mut extracted_world = make_write("work/rust", "Workspace forbids unsafe Rust code", t0);
+    extracted_world.origin = MemoryOrigin::Extracted;
+    extracted_world.embedding = Some(vec_a.clone());
+    let world_mem = backend.remember(extracted_world).await?.memory;
+    assert_eq!(world_mem.origin, MemoryOrigin::Extracted);
+
+    // Same bank & identical vector, but `kind = Observation` must NOT collapse onto `World`.
+    let mut obs_write = make_write(
+        "work/rust",
+        "Observation: Workspace consistently enforces unsafe-free Rust hygiene.",
+        t0 + 1_000,
+    );
+    obs_write.kind = MemoryKind::Observation;
+    obs_write.embedding = Some(vec_a);
+    let obs_res = backend.remember(obs_write).await?;
+    assert!(obs_res.created);
+    assert_ne!(obs_res.memory.id, world_mem.id);
+
+    // Explicit write matching an existing Extracted memory reinforces AND upgrades origin to Explicit.
+    let mut explicit_reinforce = make_write(
+        "work/rust",
+        "Workspace forbids unsafe Rust code",
+        t0 + 2_000,
+    );
+    explicit_reinforce.origin = MemoryOrigin::Explicit;
+    let reinforced = backend.remember(explicit_reinforce).await?;
+    assert!(!reinforced.created);
+    assert_eq!(reinforced.memory.id, world_mem.id);
+    assert_eq!(reinforced.memory.origin, MemoryOrigin::Explicit);
+
+    // Provenance edge uses `EdgeKind::Derived` and survives `reconcile_embedding_space`.
+    assert_eq!(
+        backend
+            .propagate_observation_provenance(
+                &obs_res.memory.id,
+                std::slice::from_ref(&world_mem.id),
+                t0 + 3_000,
+            )
+            .await?,
+        1
+    );
+    backend.reconcile_embedding_space("model-v2", 8).await?;
+    let obs_detail = backend
+        .get_memory(&obs_res.memory.id)
+        .await?
+        .ok_or("missing obs detail")?;
+    assert!(
+        obs_detail
+            .edges
+            .iter()
+            .any(|e| e.edge_kind == EdgeKind::Derived)
+    );
+
+    backend.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_backend_conflict_cursor_same_ms_ordering_and_rejected_entity_pairs() -> TestResult {
+    let dir = tempdir()?;
+    let backend = SqliteBackend::open(dir.path().join("cursor_reject.db")).await?;
+    let t0 = 1_733_529_600_000_i64;
+
+    // Three memories ingested at the exact same millisecond sharing entity "Rust".
+    let mut mems = Vec::new();
+    for label in ["alpha", "beta", "gamma"] {
+        let mut w = make_write("work/rust", &format!("Rust note {label}"), t0);
+        w.entities = vec!["Rust".to_owned()];
+        mems.push(backend.remember(w).await?.memory);
+    }
+    mems.sort_by(|a, b| a.id.cmp(&b.id));
+
+    // Composite cursor paginates same-ms rows without skipping any record.
+    let page1 = backend.list_recent_memories_since(0, "", 1).await?;
+    assert_eq!(page1.len(), 1);
+    assert_eq!(page1[0].id, mems[0].id);
+    let page2 = backend
+        .list_recent_memories_since(page1[0].ingested_at_ms, &page1[0].id, 2)
+        .await?;
+    assert_eq!(page2.len(), 2);
+    assert_eq!(page2[0].id, mems[1].id);
+    assert_eq!(page2[1].id, mems[2].id);
+
+    // Strict total-order `<` prevents mutual same-ms conflict cycles.
+    assert!(
+        backend
+            .find_conflict_candidates(&mems[0], 5)
+            .await?
+            .is_empty()
+    );
+    let cands_last = backend.find_conflict_candidates(&mems[2], 5).await?;
+    assert_eq!(cands_last.len(), 2);
+    assert!(cands_last.iter().all(|c| c.id < mems[2].id));
+
+    // Rejected entity-merge pairs persist and are skipped on subsequent candidate scans.
+    let mut e1 = make_write("work/atlas", "Atlas Router handles TCP", t0 + 1_000);
+    e1.entities = vec!["Atlas Router".to_owned()];
+    backend.remember(e1).await?;
+    let mut e2 = make_write("work/atlas", "Atlas Router Core handles QUIC", t0 + 2_000);
+    e2.entities = vec!["Atlas Router Core".to_owned()];
+    backend.remember(e2).await?;
+
+    let pairs_before = backend.list_entity_alias_candidates(10).await?;
+    let pair = pairs_before
+        .iter()
+        .find(|(a, b)| {
+            (a.canonical_name == "Atlas Router" && b.canonical_name == "Atlas Router Core")
+                || (b.canonical_name == "Atlas Router" && a.canonical_name == "Atlas Router Core")
+        })
+        .ok_or("expected Atlas Router pair")?;
+    backend
+        .record_rejected_entity_pairs(&[(pair.0.id.clone(), pair.1.id.clone())])
+        .await?;
+    let pairs_after = backend.list_entity_alias_candidates(10).await?;
+    assert!(pairs_after.iter().all(|(a, b)| {
+        !((a.id == pair.0.id && b.id == pair.1.id) || (a.id == pair.1.id && b.id == pair.0.id))
+    }));
+
+    backend.close().await?;
+    Ok(())
+}

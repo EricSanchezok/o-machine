@@ -5,15 +5,18 @@
 //! Focused SQLite Cold Path (`Dreamer`) & Markdown export query helpers supporting
 //! [`crate::backend::SqliteBackend`].
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::RwLock;
 
 use proto::AgentExposure;
 use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 
 use crate::backend::ObservationCluster;
-use crate::backend::sqlite::{MEMORY_SELECT_COLS, decode_memory_row};
+use crate::backend::cache::VectorCache;
+use crate::backend::sqlite::{
+    MEMORY_SELECT_COLS, append_bank_pattern_sql, decode_memory_row, load_memories_by_ids_sync,
+};
 use crate::backend::tokenize::{build_fts_match_query, extract_tokens};
-use crate::bank::bank_pattern_matches;
 use crate::contract::{
     BANK_SELF_PREFS, BANK_SELF_PRIVATE, EdgeKind, EntitySummary, MemoryError, MemoryOrigin,
     MemoryRecord, MentalModelRecord, Result, SLOT_SELF_PREFS, SLOT_SELF_PRIVATE,
@@ -24,6 +27,8 @@ use crate::util::current_unix_ms;
 const CONFLICT_VECTOR_THRESHOLD: f32 = 0.78;
 const ENTITY_MERGE_VECTOR_THRESHOLD: f32 = 0.85;
 const OBSERVATION_PROVENANCE_WEIGHT: f32 = 0.90;
+const META_KEY_REJECTED_ENTITY_PAIRS: &str = "dream_rejected_entity_pairs";
+const MAX_REJECTED_ENTITY_PAIRS: usize = 4_096;
 
 const SELF_PRIVATE_PROMPT: &str = "Synthesize a concise, factual personal profile and active project/life context for Foreground from private memories. Organize with short Markdown headings and bullet points; keep dates concrete and omit speculative chatter.";
 const SELF_PREFS_PROMPT: &str = "Synthesize concise standing user preferences, communication style, toolchain defaults, and workflow conventions shared across Foreground and specialist Bots. Use short Markdown bullets.";
@@ -108,23 +113,30 @@ pub(super) fn save_mental_model_tx(tx: &Transaction<'_>, model: &MentalModelReco
 pub(super) fn list_recent_memories_since_sync(
     conn: &Connection,
     since_ingested_ms: i64,
+    since_id: &str,
     limit: usize,
 ) -> Result<Vec<MemoryRecord>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
     let sql = format!(
         "SELECT {MEMORY_SELECT_COLS}
          FROM memories m
          WHERE m.valid_to_ms IS NULL
            AND m.kind != 'observation'
-           AND m.ingested_at_ms > ?1
+           AND (m.ingested_at_ms > ?1 OR (m.ingested_at_ms = ?1 AND m.id > ?2))
          ORDER BY m.ingested_at_ms ASC, m.id ASC
-         LIMIT ?2"
+         LIMIT ?3"
     );
     let mut stmt = conn.prepare(&sql).map_err(|err| {
         MemoryError::Storage(format!("prepare list_recent_memories_since: {err}"))
     })?;
     let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
     let rows = stmt
-        .query_map(params![since_ingested_ms, limit_i64], decode_memory_row)
+        .query_map(
+            params![since_ingested_ms, since_id, limit_i64],
+            decode_memory_row,
+        )
         .map_err(|err| MemoryError::Storage(format!("query list_recent_memories_since: {err}")))?
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|err| {
@@ -134,7 +146,8 @@ pub(super) fn list_recent_memories_since_sync(
 }
 
 pub(super) fn find_conflict_candidates_sync(
-    conn: &Connection,
+    conn: &mut Connection,
+    vector_cache: &RwLock<VectorCache>,
     target: &MemoryRecord,
     limit: usize,
 ) -> Result<Vec<MemoryRecord>> {
@@ -143,7 +156,7 @@ pub(super) fn find_conflict_candidates_sync(
     }
     let mut scored: HashMap<String, f32> = HashMap::new();
 
-    // 1. Same-bank active older memories sharing at least one linked entity.
+    // 1. Same-bank strictly older active memories sharing at least one linked entity.
     let mut ent_stmt = conn
         .prepare(
             "SELECT DISTINCT m2.id
@@ -151,11 +164,10 @@ pub(super) fn find_conflict_candidates_sync(
              JOIN memory_entities me2 ON me2.entity_id = me1.entity_id
              JOIN memories m2 ON m2.id = me2.memory_id
              WHERE me1.memory_id = ?1
-               AND m2.id != ?1
                AND m2.bank = ?2
                AND m2.valid_to_ms IS NULL
                AND m2.kind != 'observation'
-               AND m2.ingested_at_ms <= ?3",
+               AND (m2.ingested_at_ms < ?3 OR (m2.ingested_at_ms = ?3 AND m2.id < ?1))",
         )
         .map_err(|err| {
             MemoryError::Storage(format!("prepare entity conflict candidates: {err}"))
@@ -170,39 +182,48 @@ pub(super) fn find_conflict_candidates_sync(
         .map_err(|err| {
             MemoryError::Storage(format!("collect entity conflict candidates: {err}"))
         })?;
+    drop(ent_stmt);
     for id in entity_ids {
         scored.entry(id).and_modify(|s| *s += 1.0).or_insert(1.0);
     }
 
-    // 2. Dense vector similarity over same-bank active older memories when target has embedding.
-    score_vector_conflict_candidates(conn, target, &mut scored)?;
+    // 2. Dense vector similarity scanned in RAM via VectorCache (avoids full-bank BLOB decode).
+    score_vector_conflict_candidates(vector_cache, target, &mut scored);
 
     // 3. FTS5 lexical overlap in the same bank.
     score_fts_conflict_candidates(conn, target, &mut scored)?;
 
     let mut ranked: Vec<(String, f32)> = scored.into_iter().collect();
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ranked.truncate(limit.saturating_mul(4).max(32));
 
-    let sql = format!("SELECT {MEMORY_SELECT_COLS} FROM memories m WHERE m.id = ?1");
-    let mut load_stmt = conn
-        .prepare(&sql)
-        .map_err(|err| MemoryError::Storage(format!("prepare load conflict candidate: {err}")))?;
+    let ranked_ids: Vec<String> = ranked.iter().map(|(id, _)| id.clone()).collect();
+    let by_id: HashMap<String, MemoryRecord> = load_memories_by_ids_sync(conn, &ranked_ids)?
+        .into_iter()
+        .map(|r| (r.id.clone(), r))
+        .collect();
+
     let mut out = Vec::with_capacity(limit);
     for (id, _) in ranked {
-        let Some(rec) = load_stmt
-            .query_row(params![id], decode_memory_row)
-            .optional()
-            .map_err(|err| {
-                MemoryError::Storage(format!("load conflict candidate '{id}': {err}"))
-            })?
-        else {
+        let Some(rec) = by_id.get(&id) else {
             continue;
         };
+        // Enforce strict total-order age bound, active status, bank, and kind invariants
+        // (essential because VectorCache contains all active vectors regardless of age/kind).
+        let strictly_older = rec.ingested_at_ms < target.ingested_at_ms
+            || (rec.ingested_at_ms == target.ingested_at_ms && rec.id < target.id);
+        if !strictly_older
+            || !rec.is_active()
+            || rec.bank != target.bank
+            || rec.kind == crate::contract::MemoryKind::Observation
+        {
+            continue;
+        }
         // Hard invariant: extracted memories NEVER supersede explicit memories.
         if target.origin == MemoryOrigin::Extracted && rec.origin == MemoryOrigin::Explicit {
             continue;
         }
-        out.push(rec);
+        out.push(rec.clone());
         if out.len() >= limit {
             break;
         }
@@ -211,56 +232,30 @@ pub(super) fn find_conflict_candidates_sync(
 }
 
 fn score_vector_conflict_candidates(
-    conn: &Connection,
+    vector_cache: &RwLock<VectorCache>,
     target: &MemoryRecord,
     scored: &mut HashMap<String, f32>,
-) -> Result<()> {
-    let target_emb: Option<Vec<u8>> = conn
-        .query_row(
-            "SELECT embedding FROM memories WHERE id = ?1",
-            params![target.id],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|err| MemoryError::Storage(format!("load target conflict embedding: {err}")))?
-        .flatten();
-    let Some(target_vec) = target_emb.as_deref().and_then(decode_f32_le) else {
-        return Ok(());
+) {
+    let guard = vector_cache
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(target_vec) = guard.get_vector(&target.id).map(<[f32]>::to_vec) else {
+        return;
     };
-    let mut vec_stmt = conn
-        .prepare(
-            "SELECT id, embedding FROM memories
-             WHERE bank = ?1
-               AND id != ?2
-               AND valid_to_ms IS NULL
-               AND kind != 'observation'
-               AND ingested_at_ms <= ?3
-               AND embedding IS NOT NULL",
-        )
-        .map_err(|err| {
-            MemoryError::Storage(format!("prepare vector conflict candidates: {err}"))
-        })?;
-    let vec_rows = vec_stmt
-        .query_map(
-            params![target.bank, target.id, target.ingested_at_ms],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)),
-        )
-        .map_err(|err| MemoryError::Storage(format!("query vector conflict candidates: {err}")))?;
-    for row in vec_rows {
-        let (cand_id, blob) = row.map_err(|err| {
-            MemoryError::Storage(format!("read vector conflict candidate: {err}"))
-        })?;
-        if let Some(cand_vec) = decode_f32_le(&blob) {
-            let sim = dot_product(&target_vec, &cand_vec);
-            if sim >= CONFLICT_VECTOR_THRESHOLD {
-                scored
-                    .entry(cand_id)
-                    .and_modify(|s| *s += sim)
-                    .or_insert(sim);
-            }
+    let hits = guard.search(
+        &target_vec,
+        |bank| bank == target.bank,
+        CONFLICT_VECTOR_THRESHOLD,
+        32,
+    );
+    for (cand_id, sim) in hits {
+        if cand_id != target.id {
+            scored
+                .entry(cand_id)
+                .and_modify(|s| *s += sim)
+                .or_insert(sim);
         }
     }
-    Ok(())
 }
 
 fn score_fts_conflict_candidates(
@@ -278,10 +273,9 @@ fn score_fts_conflict_candidates(
              JOIN memories m ON m.id = f.memory_id
              WHERE memories_fts MATCH ?1
                AND m.bank = ?2
-               AND m.id != ?3
                AND m.valid_to_ms IS NULL
                AND m.kind != 'observation'
-               AND m.ingested_at_ms <= ?4
+               AND (m.ingested_at_ms < ?4 OR (m.ingested_at_ms = ?4 AND m.id < ?3))
              ORDER BY bm25(memories_fts) ASC
              LIMIT 16",
         )
@@ -304,11 +298,18 @@ pub(super) fn list_entity_alias_candidates_sync(
     if limit == 0 {
         return Ok(Vec::new());
     }
+    let rejected = load_rejected_entity_pairs(conn)?;
+
     let mut stmt = conn
         .prepare(
-            "SELECT id, canonical_name, kind, name_embedding, mention_count
-             FROM entities
-             ORDER BY mention_count DESC, id ASC
+            "SELECT e.id, e.canonical_name, e.kind, e.name_embedding, e.mention_count
+             FROM entities e
+             WHERE EXISTS (
+                 SELECT 1 FROM memory_entities me
+                 JOIN memories m ON m.id = me.memory_id
+                 WHERE me.entity_id = e.id AND m.valid_to_ms IS NULL
+             )
+             ORDER BY e.mention_count DESC, e.id ASC
              LIMIT 256",
         )
         .map_err(|err| MemoryError::Storage(format!("prepare entity alias candidates: {err}")))?;
@@ -327,16 +328,10 @@ pub(super) fn list_entity_alias_candidates_sync(
         .map_err(|err| MemoryError::Storage(format!("collect entity alias candidates: {err}")))?;
     drop(stmt);
 
-    let mut alias_stmt = conn
-        .prepare("SELECT raw_alias FROM entity_aliases WHERE entity_id = ?1 ORDER BY raw_alias ASC")
-        .map_err(|err| MemoryError::Storage(format!("prepare entity alias lookup: {err}")))?;
+    let aliases_by_entity = load_all_entity_aliases(conn)?;
     let mut entries = Vec::with_capacity(rows.len());
     for (id, canonical_name, kind, emb_blob, mentions_raw) in rows {
-        let aliases: Vec<String> = alias_stmt
-            .query_map(params![id], |r| r.get(0))
-            .map_err(|err| MemoryError::Storage(format!("query entity aliases: {err}")))?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|err| MemoryError::Storage(format!("collect entity aliases: {err}")))?;
+        let aliases = aliases_by_entity.get(&id).cloned().unwrap_or_default();
         let tokens: BTreeSet<String> = extract_tokens(&canonical_name).into_iter().collect();
         let vec = emb_blob.as_deref().and_then(decode_f32_le);
         let summary = EntitySummary {
@@ -358,6 +353,9 @@ pub(super) fn list_entity_alias_candidates_sync(
             if !a.kind.eq_ignore_ascii_case(&b.kind) {
                 continue;
             }
+            if rejected.contains(&canonical_pair_key(&a.id, &b.id)) {
+                continue;
+            }
             if entities_look_related(a, tok_a, vec_a.as_deref(), b, tok_b, vec_b.as_deref()) {
                 pairs.push((a.clone(), b.clone()));
                 if pairs.len() >= limit {
@@ -369,13 +367,59 @@ pub(super) fn list_entity_alias_candidates_sync(
     Ok(pairs)
 }
 
+pub(super) fn record_rejected_entity_pairs_tx(
+    tx: &Transaction<'_>,
+    pairs: &[(String, String)],
+) -> Result<()> {
+    if pairs.is_empty() {
+        return Ok(());
+    }
+    let mut existing = load_rejected_entity_pairs(tx)?;
+    for (a, b) in pairs {
+        if a != b {
+            existing.insert(canonical_pair_key(a, b));
+        }
+    }
+    // Prune pairs referencing deleted/merged entities and bound persisted cardinality.
+    let mut live_stmt = tx
+        .prepare("SELECT id FROM entities")
+        .map_err(|err| MemoryError::Storage(format!("prepare live entities: {err}")))?;
+    let live_ids: HashSet<String> = live_stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(|err| MemoryError::Storage(format!("query live entities: {err}")))?
+        .collect::<std::result::Result<HashSet<_>, _>>()
+        .map_err(|err| MemoryError::Storage(format!("collect live entities: {err}")))?;
+    drop(live_stmt);
+
+    let mut kept: Vec<String> = existing
+        .into_iter()
+        .filter(|pair| {
+            pair.split_once('|')
+                .is_some_and(|(a, b)| live_ids.contains(a) && live_ids.contains(b))
+        })
+        .collect();
+    kept.sort();
+    if kept.len() > MAX_REJECTED_ENTITY_PAIRS {
+        kept.truncate(MAX_REJECTED_ENTITY_PAIRS);
+    }
+    let encoded = serde_json::to_string(&kept)
+        .map_err(|err| MemoryError::Storage(format!("encode rejected entity pairs: {err}")))?;
+    tx.execute(
+        "INSERT INTO memory_meta(key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![META_KEY_REJECTED_ENTITY_PAIRS, encoded],
+    )
+    .map_err(|err| MemoryError::Storage(format!("save rejected entity pairs: {err}")))?;
+    Ok(())
+}
+
 pub(super) fn merge_entity_into_tx(
     tx: &Transaction<'_>,
     canonical_id: &str,
     duplicate_id: &str,
-) -> Result<bool> {
+) -> Result<Option<Vec<String>>> {
     if canonical_id == duplicate_id {
-        return Ok(false);
+        return Ok(None);
     }
     let keep: Option<(String, i64)> = tx
         .query_row(
@@ -395,10 +439,10 @@ pub(super) fn merge_entity_into_tx(
         .map_err(|err| MemoryError::Storage(format!("lookup duplicate entity: {err}")))?;
 
     let (Some((keep_kind, _)), Some((dup_kind, dup_mentions, dup_last_seen))) = (keep, dup) else {
-        return Ok(false);
+        return Ok(None);
     };
     if !keep_kind.eq_ignore_ascii_case(&dup_kind) {
-        return Ok(false);
+        return Ok(None);
     }
 
     tx.execute(
@@ -432,7 +476,16 @@ pub(super) fn merge_entity_into_tx(
     tx.execute("DELETE FROM entities WHERE id = ?1", params![duplicate_id])
         .map_err(|err| MemoryError::Storage(format!("delete merged duplicate entity: {err}")))?;
 
-    Ok(true)
+    let mut alias_stmt = tx
+        .prepare("SELECT raw_alias FROM entity_aliases WHERE entity_id = ?1")
+        .map_err(|err| MemoryError::Storage(format!("prepare merged entity aliases: {err}")))?;
+    let all_aliases: Vec<String> = alias_stmt
+        .query_map(params![canonical_id], |r| r.get(0))
+        .map_err(|err| MemoryError::Storage(format!("query merged entity aliases: {err}")))?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|err| MemoryError::Storage(format!("collect merged entity aliases: {err}")))?;
+
+    Ok(Some(all_aliases))
 }
 
 pub(super) fn find_observation_clusters_sync(
@@ -453,6 +506,7 @@ pub(super) fn find_observation_clusters_sync(
                FROM memory_edges e
                JOIN memories obs ON obs.id = e.src_id
                WHERE e.dst_id = m.id
+                 AND e.edge_kind = 'derived'
                  AND obs.kind = 'observation'
                  AND obs.valid_to_ms IS NULL
            )
@@ -523,7 +577,10 @@ fn collect_raw_observation_clusters(
         .prepare(
             "SELECT me.memory_id, e.canonical_name
              FROM memory_entities me
-             JOIN entities e ON e.id = me.entity_id",
+             JOIN entities e ON e.id = me.entity_id
+             JOIN memories m ON m.id = me.memory_id
+             WHERE m.valid_to_ms IS NULL
+               AND m.kind != 'observation'",
         )
         .map_err(|err| MemoryError::Storage(format!("prepare cluster entities: {err}")))?;
     let ent_rows = ent_stmt
@@ -593,9 +650,29 @@ pub(super) fn propagate_observation_provenance_tx(
     source_memory_ids: &[String],
     now_ms: i64,
 ) -> Result<Vec<(String, String)>> {
+    let obs_active: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM memories WHERE id = ?1 AND valid_to_ms IS NULL",
+            params![obs_id],
+            |r| r.get(0),
+        )
+        .map_err(|err| MemoryError::Storage(format!("verify observation active: {err}")))?;
+    if obs_active == 0 {
+        return Ok(Vec::new());
+    }
     let mut linked_edges = Vec::new();
     for src_id in source_memory_ids {
         if src_id == obs_id {
+            continue;
+        }
+        let src_active: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM memories WHERE id = ?1 AND valid_to_ms IS NULL",
+                params![src_id],
+                |r| r.get(0),
+            )
+            .map_err(|err| MemoryError::Storage(format!("verify source memory active: {err}")))?;
+        if src_active == 0 {
             continue;
         }
         let inserted = tx
@@ -605,7 +682,7 @@ pub(super) fn propagate_observation_provenance_tx(
                 params![
                     obs_id,
                     src_id,
-                    EdgeKind::Semantic.as_str(),
+                    EdgeKind::Derived.as_str(),
                     f64::from(OBSERVATION_PROVENANCE_WEIGHT),
                     now_ms,
                 ],
@@ -642,40 +719,90 @@ pub(super) fn list_memories_for_bank_pattern_sync(
     include_historical: bool,
     limit: usize,
 ) -> Result<Vec<MemoryRecord>> {
-    let active_clause = if include_historical {
-        ""
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut clauses: Vec<String> = Vec::new();
+    let mut bound: Vec<rusqlite::types::Value> = Vec::new();
+    if !include_historical {
+        clauses.push("m.valid_to_ms IS NULL".to_owned());
+    }
+    append_bank_pattern_sql(bank_pattern, &mut clauses, &mut bound);
+    let where_sql = if clauses.is_empty() {
+        String::new()
     } else {
-        "WHERE m.valid_to_ms IS NULL"
+        format!("WHERE {}", clauses.join(" AND "))
     };
+    let limit_idx = bound.len() + 1;
+    bound.push(rusqlite::types::Value::Integer(
+        i64::try_from(limit).unwrap_or(i64::MAX),
+    ));
+
     let sql = format!(
         "SELECT {MEMORY_SELECT_COLS}
          FROM memories m
-         {active_clause}
+         {where_sql}
          ORDER BY
             CASE m.kind WHEN 'observation' THEN 0 ELSE 1 END ASC,
             CASE m.origin WHEN 'explicit' THEN 0 ELSE 1 END ASC,
             m.confidence DESC,
             m.access_count DESC,
-            m.ingested_at_ms DESC"
+            m.ingested_at_ms DESC
+         LIMIT ?{limit_idx}"
     );
     let mut stmt = conn
         .prepare(&sql)
         .map_err(|err| MemoryError::Storage(format!("prepare bank_pattern memories: {err}")))?;
     let rows = stmt
-        .query_map([], decode_memory_row)
-        .map_err(|err| MemoryError::Storage(format!("query bank_pattern memories: {err}")))?;
-    let mut out = Vec::new();
-    for row in rows {
-        let rec =
-            row.map_err(|err| MemoryError::Storage(format!("read bank_pattern memory: {err}")))?;
-        if bank_pattern_matches(bank_pattern, &rec.bank) {
-            out.push(rec);
-            if out.len() >= limit {
-                break;
-            }
-        }
+        .query_map(rusqlite::params_from_iter(bound), decode_memory_row)
+        .map_err(|err| MemoryError::Storage(format!("query bank_pattern memories: {err}")))?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|err| MemoryError::Storage(format!("read bank_pattern memory: {err}")))?;
+    Ok(rows)
+}
+
+fn canonical_pair_key(a: &str, b: &str) -> String {
+    if a <= b {
+        format!("{a}|{b}")
+    } else {
+        format!("{b}|{a}")
     }
-    Ok(out)
+}
+
+fn load_rejected_entity_pairs(conn: &Connection) -> Result<HashSet<String>> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM memory_meta WHERE key = ?1",
+            params![META_KEY_REJECTED_ENTITY_PAIRS],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|err| MemoryError::Storage(format!("load rejected entity pairs: {err}")))?;
+    let Some(json) = raw else {
+        return Ok(HashSet::new());
+    };
+    Ok(serde_json::from_str::<Vec<String>>(&json)
+        .unwrap_or_default()
+        .into_iter()
+        .collect())
+}
+
+fn load_all_entity_aliases(conn: &Connection) -> Result<HashMap<String, Vec<String>>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT entity_id, raw_alias FROM entity_aliases ORDER BY entity_id ASC, raw_alias ASC",
+        )
+        .map_err(|err| MemoryError::Storage(format!("prepare all entity aliases: {err}")))?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(|err| MemoryError::Storage(format!("query all entity aliases: {err}")))?;
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    for row in rows {
+        let (ent_id, alias) =
+            row.map_err(|err| MemoryError::Storage(format!("read entity alias row: {err}")))?;
+        map.entry(ent_id).or_default().push(alias);
+    }
+    Ok(map)
 }
 
 fn decode_mental_model_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MentalModelRecord> {
