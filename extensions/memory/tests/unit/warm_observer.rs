@@ -463,23 +463,23 @@ fn structured_json_parser_tolerates_explicit_json_null_fields() -> TestResult {
         ]
     }"#;
     let parsed = parse_extraction_response(raw_nulls, MON_2026_12_07_14_20_MS)?;
-    assert!(parsed.episode_summary.is_empty());
-    assert!(parsed.episode_tags.is_empty());
+    assert_eq!(parsed.episode_summary, "");
+    assert_eq!(parsed.episode_tags, Vec::<String>::new());
     assert_eq!(parsed.memories.len(), 1);
     assert_eq!(
         parsed.memories[0].content,
         "User deploys O-Machine via Docker Compose."
     );
     assert_eq!(parsed.memories[0].kind, MemoryKind::Experience);
-    assert!(parsed.memories[0].tags.is_empty());
-    assert!(parsed.memories[0].entities.is_empty());
-    assert!(parsed.memories[0].causal_links.is_empty());
+    assert_eq!(parsed.memories[0].tags, Vec::<String>::new());
+    assert_eq!(parsed.memories[0].entities, Vec::<String>::new());
+    assert_eq!(parsed.memories[0].causal_links, Vec::<usize>::new());
 
     let raw_null_memories =
         r#"{"episode_summary":"Chit-chat","episode_tags":null,"memories":null}"#;
     let empty_parsed = parse_extraction_response(raw_null_memories, MON_2026_12_07_14_20_MS)?;
     assert_eq!(empty_parsed.episode_summary, "Chit-chat");
-    assert!(empty_parsed.memories.is_empty());
+    assert_eq!(empty_parsed.memories, Vec::new());
     Ok(())
 }
 

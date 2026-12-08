@@ -96,9 +96,9 @@ async fn acl_enforces_foreground_internal_bot_and_default_deny_extension_bot() -
         fg.hook_read_patterns(HOOK_RECALL_SELF, &Actor::Foreground, &known),
         vec!["self/*"]
     );
-    assert!(
-        fg.hook_read_patterns(HOOK_RECALL_BOT, &Actor::Foreground, &known)
-            .is_empty()
+    assert_eq!(
+        fg.hook_read_patterns(HOOK_RECALL_BOT, &Actor::Foreground, &known),
+        Vec::<String>::new()
     );
 
     // 2. Internal Bot (owner == None): reads self/prefs + bot/<self> + auto-matched work/o-machine,
@@ -149,15 +149,13 @@ async fn acl_enforces_foreground_internal_bot_and_default_deny_extension_bot() -
     assert!(!ext_access.can_read("self/private"));
     assert!(!ext_access.can_read("work/o-machine"));
     assert!(!ext_access.can_write("work/o-machine"));
-    assert!(
-        ext_access
-            .hook_read_patterns(HOOK_RECALL_SELF, &ext_actor, &known)
-            .is_empty()
+    assert_eq!(
+        ext_access.hook_read_patterns(HOOK_RECALL_SELF, &ext_actor, &known),
+        Vec::<String>::new()
     );
-    assert!(
-        ext_access
-            .hook_read_patterns(HOOK_RECALL_SHARED, &ext_actor, &known)
-            .is_empty()
+    assert_eq!(
+        ext_access.hook_read_patterns(HOOK_RECALL_SHARED, &ext_actor, &known),
+        Vec::<String>::new()
     );
 
     // 4. Granting explicit read-only `share/public` + read_write `peer/alice` unlocks exact banks.

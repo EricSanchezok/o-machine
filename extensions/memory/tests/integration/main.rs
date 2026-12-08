@@ -1500,7 +1500,7 @@ async fn verify_real_onnx_recall_engine(
         })
         .await?;
     assert!(miss_resp.abstained);
-    assert!(miss_resp.hits.is_empty());
+    assert_eq!(miss_resp.hits, Vec::new());
     Ok(())
 }
 

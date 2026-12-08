@@ -417,7 +417,7 @@ async fn extension_plane_e2e_warm_modes_transient_failure_cursor_and_signal_lagg
     .await?;
     let _ = h.wait_foreground_turns(1).await?;
     observer.flush_now().await?;
-    assert!(h.oracle.seen_extraction_prompts().is_empty());
+    assert_eq!(h.oracle.seen_extraction_prompts(), Vec::<String>::new());
     assert!(h.backend.get_stream_cursor("foreground").await?.is_none());
 
     patch_mode(&h, 1, "sleep_only").await;
@@ -430,7 +430,7 @@ async fn extension_plane_e2e_warm_modes_transient_failure_cursor_and_signal_lagg
     .await?;
     let _ = h.wait_foreground_turns(2).await?;
     observer.flush_now().await?;
-    assert!(h.oracle.seen_extraction_prompts().is_empty());
+    assert_eq!(h.oracle.seen_extraction_prompts(), Vec::<String>::new());
 
     // Transient Oracle failure under `auto` MUST preserve `stream_cursors`.
     h.oracle

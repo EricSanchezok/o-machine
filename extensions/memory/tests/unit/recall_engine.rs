@@ -152,7 +152,7 @@ async fn e5_baseline_cosine_abstains_while_paraphrase_admits_and_memoizes() -> T
         })
         .await?;
     assert!(unrelated.abstained);
-    assert!(unrelated.hits.is_empty());
+    assert_eq!(unrelated.hits, Vec::new());
 
     // 2. Cross-lingual paraphrase ("咖啡") has ZERO lexical overlap with "espresso" but cosine 1.0 -> admits!
     let before_calls = embedder.call_count();
@@ -269,7 +269,7 @@ async fn reranker_low_probability_forces_abstention() -> TestResult {
         })
         .await?;
     assert!(resp.abstained);
-    assert!(resp.hits.is_empty());
+    assert_eq!(resp.hits, Vec::new());
     assert!(resp.candidates_evaluated >= 1);
     Ok(())
 }
@@ -367,7 +367,7 @@ async fn isolated_bm25_seed_does_not_bypass_fallback_lexical_floor() -> TestResu
 
     // Isolated BM25 seed self-activation must NOT trigger `graph_pass` to drop the 0.34 floor.
     assert!(resp.abstained);
-    assert!(resp.hits.is_empty());
+    assert_eq!(resp.hits, Vec::new());
     Ok(())
 }
 

@@ -34,7 +34,7 @@ fn extension_manifest_parses_validates_and_starts_without_needs_config() -> Test
 
     // Default evaluation must have zero missing required fields so install starts immediately.
     let default_eval = manifest.config.evaluate(&BTreeMap::new(), &BTreeSet::new());
-    assert!(default_eval.missing_required.is_empty());
+    assert_eq!(default_eval.missing_required, Vec::<String>::new());
     assert!(default_eval.visible_fields.contains("reranker"));
     assert!(default_eval.visible_fields.contains("hf_endpoint"));
     assert!(default_eval.visible_fields.contains("warm_debounce_secs"));
@@ -45,7 +45,7 @@ fn extension_manifest_parses_validates_and_starts_without_needs_config() -> Test
     stored.insert("embedder".to_owned(), json!("disabled"));
     stored.insert("mode".to_owned(), json!("explicit_only"));
     let conditional_eval = manifest.config.evaluate(&stored, &BTreeSet::new());
-    assert!(conditional_eval.missing_required.is_empty());
+    assert_eq!(conditional_eval.missing_required, Vec::<String>::new());
     assert!(!conditional_eval.visible_fields.contains("reranker"));
     assert!(!conditional_eval.visible_fields.contains("hf_endpoint"));
     assert!(
@@ -169,7 +169,7 @@ fn single_track_config_prefers_host_snapshot_over_env_fallback() -> TestResult {
 
 #[test]
 fn env_specs_follow_omachine_prefix_convention() {
-    assert!(!ENV_SPECS.is_empty());
+    assert_ne!(ENV_SPECS, []);
     for spec in ENV_SPECS {
         assert!(
             !spec.name.starts_with("OM_"),

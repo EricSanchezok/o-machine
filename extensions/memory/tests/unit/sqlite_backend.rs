@@ -265,7 +265,7 @@ async fn sqlite_backend_embedding_meta_backfill_and_model_upgrade_reconcile() ->
         .await?;
     assert_eq!(report.embeddings_stored, 2);
     assert_eq!(report.semantic_edges_created, 1);
-    assert!(backend.list_unembedded_memories(10).await?.is_empty());
+    assert_eq!(backend.list_unembedded_memories(10).await?, Vec::new());
 
     let detail2 = backend
         .get_memory(&m2.id)
@@ -808,11 +808,9 @@ async fn sqlite_backend_conflict_cursor_same_ms_ordering_and_rejected_entity_pai
     assert_eq!(page2[1].id, mems[2].id);
 
     // Strict total-order `<` prevents mutual same-ms conflict cycles.
-    assert!(
-        backend
-            .find_conflict_candidates(&mems[0], 5)
-            .await?
-            .is_empty()
+    assert_eq!(
+        backend.find_conflict_candidates(&mems[0], 5).await?,
+        Vec::new()
     );
     let cands_last = backend.find_conflict_candidates(&mems[2], 5).await?;
     assert_eq!(cands_last.len(), 2);

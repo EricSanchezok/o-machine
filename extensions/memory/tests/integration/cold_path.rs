@@ -377,7 +377,7 @@ async fn extension_plane_e2e_sleep_only_defers_ingestion_until_memory_dream() ->
     tokio::time::sleep(Duration::from_millis(80)).await;
 
     // Live chat under `sleep_only` makes ZERO Warm Path extraction calls.
-    assert!(h.oracle.seen_extraction_prompts().is_empty());
+    assert_eq!(h.oracle.seen_extraction_prompts(), Vec::<String>::new());
     assert!(h.backend.get_stream_cursor("foreground").await?.is_none());
 
     // Script extraction response & run `memory.dream` -> flushes Warm backlog + compiles slot!
