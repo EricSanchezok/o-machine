@@ -11,7 +11,9 @@ use std::sync::Arc;
 
 use gateway::{IpNet, is_secure_or_loopback_endpoint, parse_ip_net};
 use kernel::Clock;
-use oracle::{ModelCatalog, OracleConfig, OracleRouter, ProviderConfig, RetryPolicy, RouteConfig};
+use oracle::{
+    MediaPolicy, ModelCatalog, OracleConfig, OracleRouter, ProviderConfig, RetryPolicy, RouteConfig,
+};
 use proto::oracle::ProviderOrigin;
 use storage::{SqliteFsConfig, StorageBundle};
 
@@ -75,6 +77,8 @@ pub struct OracleBaseline {
     pub routes: BTreeMap<String, RouteConfig>,
     /// Bootstrap transient retry policy declared in `[oracle.retry]`.
     pub retry_policy: RetryPolicy,
+    /// Bootstrap multimodal compilation and budget policy declared in `[oracle.media]`.
+    pub media_policy: MediaPolicy,
 }
 
 impl OracleBaseline {
@@ -83,6 +87,7 @@ impl OracleBaseline {
     pub fn to_oracle_config(&self) -> OracleConfig {
         let mut cfg = OracleConfig {
             retry_policy: self.retry_policy,
+            media_policy: self.media_policy,
             ..OracleConfig::default()
         };
         for (id, entry) in &self.providers {

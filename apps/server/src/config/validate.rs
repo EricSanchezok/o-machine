@@ -219,6 +219,10 @@ impl DaemonConfig {
             .retry
             .validate()
             .map_err(|msg| ServerError::Validation(format!("oracle.retry: {msg}")))?;
+        self.oracle
+            .media
+            .validate()
+            .map_err(|msg| ServerError::Validation(format!("oracle.media: {msg}")))?;
         for (id, entry) in &self.oracle.providers {
             if id.trim().is_empty() {
                 return Err(ServerError::Validation(
@@ -404,6 +408,8 @@ impl DaemonConfig {
             bot_model: self.kernel.bot_model.clone(),
             utility_model: self.kernel.utility_model.clone(),
             capability_idle_timeout: Duration::from_secs(self.kernel.capability_idle_timeout_secs),
+            media_cache_ttl: Duration::from_secs(self.kernel.media_cache_ttl_secs),
+            media_keep_recent_turns: self.kernel.media_keep_recent_turns,
             telemetry_retention_days: self.kernel.telemetry_retention_days,
             control_max_hops: self.kernel.control_max_hops,
             signal_max_hops: self.kernel.signal_max_hops,
@@ -423,6 +429,7 @@ impl DaemonConfig {
     ) -> Result<OracleBaseline> {
         let mut baseline = OracleBaseline {
             retry_policy: self.oracle.retry,
+            media_policy: self.oracle.media,
             ..OracleBaseline::default()
         };
         if self.oracle.discover_from_env {
