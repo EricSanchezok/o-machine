@@ -293,13 +293,7 @@ fn tape_formatter_skips_trivial_acks_and_splits_large_backlogs_within_budget() -
     );
     assert!(split_chunks.len() >= 3);
     assert_eq!(split_chunks[0].start_event_id, 100);
-    assert_eq!(
-        split_chunks
-            .last()
-            .map(|c| c.end_event_id)
-            .unwrap_or_default(),
-        111
-    );
+    assert_eq!(split_chunks.last().map_or_default(|c| c.end_event_id), 111);
     for (idx, chunk) in split_chunks.iter().enumerate() {
         assert!(chunk.rendered_text.chars().count() <= 600);
         assert!(chunk.has_substantive_content);

@@ -499,8 +499,7 @@ fn extract_call_parts_text(call: &CapabilityCall) -> String {
             .args
             .get("text")
             .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or_default()
+            .map_or_default(str::trim)
             .to_owned();
     };
     if let Ok(parts) = serde_json::from_value::<Vec<Part>>(parts_val.clone()) {
