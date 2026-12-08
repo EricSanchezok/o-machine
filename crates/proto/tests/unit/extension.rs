@@ -125,6 +125,7 @@ fn signal_filter_and_extension_permissions_enforce_boundaries() -> TestResult {
             created_at: 100,
             interrupted: false,
         },
+        standalone: false,
     };
     let cli_ev = Signal::EventAppended {
         event: Event {
@@ -137,6 +138,7 @@ fn signal_filter_and_extension_permissions_enforce_boundaries() -> TestResult {
             created_at: 101,
             interrupted: false,
         },
+        standalone: false,
     };
     let stream_ev = Signal::Stream {
         actor: Actor::Foreground,
@@ -1239,4 +1241,142 @@ fn extension_config_snapshot_typed_getters_and_redaction() {
     assert_eq!(snap.bool("watermark"), Some(true));
     assert_eq!(snap.string_list("tags"), Some(vec!["hd", "fast"]));
     assert_eq!(snap.secret("api_key"), Some("sk-never-logged"));
+}
+
+#[test]
+fn timeline_append_contracts_roundtrip() -> TestResult {
+    use proto::{EventAppendReceipt, EventAppendRequest, EventAppendRole};
+
+    assert_eq!(SyscallScope::ALL.len(), 10);
+    assert_eq!(SyscallScope::TimelineAppend.as_str(), "timeline_append");
+    assert!(SyscallScope::ALL.contains(&SyscallScope::TimelineAppend));
+    let scope_rt: SyscallScope =
+        serde_json::from_value(serde_json::to_value(SyscallScope::TimelineAppend)?)?;
+    assert_eq!(scope_rt, SyscallScope::TimelineAppend);
+
+    let append_req = EventAppendRequest {
+        timeline: "channel:ext:voice".to_owned(),
+        role: EventAppendRole::Assistant,
+        parts: vec![Part::text("hello")],
+        source_kind: Some("voice".to_owned()),
+        source_id: None,
+        interrupted: true,
+        idempotency_key: Some("turn-1".to_owned()),
+        meta: proto::Map::new(),
+    };
+    let append_json = serde_json::to_value(&append_req)?;
+    assert_eq!(append_json["role"], "assistant");
+    assert_eq!(append_json["interrupted"], true);
+    assert_eq!(
+        serde_json::from_value::<EventAppendRequest>(append_json)?,
+        append_req
+    );
+    assert!(
+        serde_json::from_value::<EventAppendRequest>(json!({
+            "timeline": "foreground",
+            "role": "user",
+            "parts": [{ "type": "text", "text": "hi" }],
+            "mirror_to_foreground": true
+        }))
+        .is_err(),
+        "deny_unknown_fields must reject legacy/unknown keys"
+    );
+
+    let receipt = EventAppendReceipt {
+        event_id: 42,
+        timeline: "foreground".to_owned(),
+        source_id: SourceId::new("ext:voice")?,
+        created: true,
+    };
+    assert_eq!(
+        serde_json::from_value::<EventAppendReceipt>(serde_json::to_value(&receipt)?)?,
+        receipt
+    );
+
+    // Signal::EventAppended omits `standalone` when false and preserves it when true.
+    let normal_ev = Signal::EventAppended {
+        event: Event {
+            id: 7,
+            stream: EventStream::Foreground,
+            source: None,
+            kind: EventKind::User {
+                parts: vec![Part::text("hi")],
+            },
+            interrupted: false,
+            created_at: 100,
+        },
+        standalone: false,
+    };
+    let normal_json = serde_json::to_value(&normal_ev)?;
+    assert!(normal_json.get("standalone").is_none());
+    assert_eq!(serde_json::from_value::<Signal>(normal_json)?, normal_ev);
+
+    let standalone_ev = Signal::EventAppended {
+        event: Event {
+            id: 8,
+            stream: EventStream::Foreground,
+            source: None,
+            kind: EventKind::User {
+                parts: vec![Part::text("recorded")],
+            },
+            interrupted: false,
+            created_at: 101,
+        },
+        standalone: true,
+    };
+    let standalone_json = serde_json::to_value(&standalone_ev)?;
+    assert_eq!(standalone_json["standalone"], true);
+    assert_eq!(
+        serde_json::from_value::<Signal>(standalone_json)?,
+        standalone_ev
+    );
+    Ok(())
+}
+
+#[test]
+fn auth_revocation_signal_contracts_roundtrip() -> TestResult {
+    use proto::{SignalChannel, TokenRevocationReason};
+
+    // SignalTopic::Auth lives on Fact channel, carries no transcript, and needs only UpcallKind::Signal.
+    assert_eq!(SignalTopic::Auth.channel(), SignalChannel::Fact);
+    assert!(!SignalTopic::Auth.supports_bot_filter());
+    let auth_filter = SignalFilter::topics([SignalTopic::Auth]);
+    assert!(auth_filter.validate().is_ok());
+    assert!(auth_filter.wants_facts());
+    assert!(!auth_filter.wants_transcript_content());
+    assert!(
+        SignalFilter::topics([SignalTopic::Auth])
+            .with_bot_ids([proto::BotId::new("bot_1")?])
+            .validate()
+            .is_err()
+    );
+
+    let mut realtime_perms = ExtensionPermissions::minimal(ExtensionId::new("realtime")?);
+    realtime_perms.upcalls.insert(UpcallKind::Signal);
+    assert!(auth_filter.authorize_for_extension(&realtime_perms).is_ok());
+
+    for reason in [
+        TokenRevocationReason::Revoked,
+        TokenRevocationReason::Rotated,
+        TokenRevocationReason::Replaced,
+        TokenRevocationReason::Expired,
+    ] {
+        let sig = Signal::TokenRevoked {
+            token_id: "tok_abc".to_owned(),
+            source_id: SourceId::new("dev:iphone")?,
+            reason,
+            has_other_active_tokens: false,
+        };
+        assert_eq!(sig.topic(), SignalTopic::Auth);
+        assert_eq!(sig.channel(), SignalChannel::Fact);
+        assert_eq!(sig.bot_id(), None);
+        assert!(auth_filter.matches(&sig));
+        assert!(!SignalFilter::topics([SignalTopic::Runtime]).matches(&sig));
+        assert_eq!(
+            serde_json::from_value::<Signal>(serde_json::to_value(&sig)?)?,
+            sig
+        );
+    }
+
+    Ok(())
 }

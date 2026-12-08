@@ -10,7 +10,10 @@ use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
-use proto::event::{Event, EventKind, Part, Priority, Source, StreamFrame};
+use proto::control::{EventAppendRequest, EventAppendRole};
+use proto::event::{
+    AssistantTurn, Event, EventKind, EventStream, Part, Priority, Source, StreamFrame,
+};
 use proto::hook::BeforeInputPayload;
 use proto::signal::Signal;
 use proto::wire::{DataClientFrame, DataServerFrame};
@@ -24,7 +27,8 @@ use crate::error::{KernelError, Result};
 use crate::gateway::Gateway;
 use crate::hook::run_before_input;
 use crate::runtime::{
-    Envelope, format_source_header, prepend_attribution, validate_non_empty_parts,
+    Envelope, format_recorded_source_header, format_source_header, prepend_attribution,
+    validate_non_empty_parts,
 };
 use crate::store::{AppendOutcome, NewEvent, Timeline, pin_event_blobs};
 
@@ -371,10 +375,15 @@ impl Gateway {
 
     /// Delivers a persisted `Timeline::Channel` event point-to-point to all sessions matching its channel `SourceId`.
     pub(crate) fn push_channel_event(&self, event: &Event) -> usize {
+        self.push_channel_event_with_standalone(event, false)
+    }
+
+    fn push_channel_event_with_standalone(&self, event: &Event, standalone: bool) -> usize {
         self.signals.publish_fact_with(|| Signal::EventAppended {
             event: event.clone(),
+            standalone,
         });
-        let proto::event::EventStream::Channel(ref target_id) = event.stream else {
+        let EventStream::Channel(ref target_id) = event.stream else {
             return 0;
         };
         let senders: Vec<mpsc::Sender<DataServerFrame>> = {
@@ -415,6 +424,115 @@ impl Gateway {
     ) -> Result<AppendOutcome> {
         self.submit_channel_input(priority, source, parts, idempotency_key, None)
             .await
+    }
+
+    /// Passively appends one immutable event onto `Timeline::Channel` or `Timeline::Foreground`
+    /// without running `BeforeInput` hooks or waking `ForegroundDriver`.
+    ///
+    /// - `Channel(source_id)`: accepts `User` (`interrupted == false`) and `Assistant` (with
+    ///   optional `interrupted: true`), pins blobs, commits atomically, and pushes live
+    ///   `DataServerFrame::Event` + `Signal::EventAppended { standalone: true }` when newly created.
+    /// - `Foreground`: accepts strictly `User` (`interrupted == false`), stamps an unforgeable
+    ///   `[source: <id> (<kind>, recorded)]` header, namespaces optional `idempotency_key` by
+    ///   `source.id`, serializes behind `foreground_tape_lock` at Turn boundaries (never tearing
+    ///   active `(Assistant(calls), CapabilityResult)` pairs), and emits
+    ///   `Signal::EventAppended { standalone: true }` when newly created.
+    pub async fn append_event(
+        &self,
+        stream: EventStream,
+        req: EventAppendRequest,
+        source: Source,
+        cancel: &CancelToken,
+    ) -> Result<AppendOutcome> {
+        validate_non_empty_parts(&req.parts)?;
+        let idempotency_key = req
+            .idempotency_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        match stream {
+            EventStream::Channel(channel_id) => {
+                let kind = match req.role {
+                    EventAppendRole::User => {
+                        if req.interrupted {
+                            return Err(KernelError::InvalidArgument(
+                                "'interrupted' is only valid for 'assistant' role events"
+                                    .to_owned(),
+                            ));
+                        }
+                        EventKind::User { parts: req.parts }
+                    }
+                    EventAppendRole::Assistant => EventKind::Assistant(AssistantTurn {
+                        parts: req.parts,
+                        reasoning: Vec::new(),
+                        calls: Vec::new(),
+                    }),
+                };
+                pin_event_blobs(self.blobs.as_ref(), &kind).await?;
+
+                let outcome = self
+                    .events
+                    .append(NewEvent {
+                        stream: EventStream::Channel(channel_id),
+                        source: Some(source),
+                        kind,
+                        interrupted: req.interrupted,
+                        idempotency_key,
+                    })
+                    .await?;
+                if let AppendOutcome::Created(event) = &outcome {
+                    let _ = self.push_channel_event_with_standalone(event, true);
+                }
+                Ok(outcome)
+            }
+            EventStream::Foreground => {
+                if req.role != EventAppendRole::User {
+                    return Err(KernelError::InvalidArgument(
+                        "timeline 'foreground' only accepts external 'user' fact entries; record assistant replies on 'channel:<source_id>' or summarize the completed exchange as a 'user' entry".to_owned(),
+                    ));
+                }
+                if req.interrupted {
+                    return Err(KernelError::InvalidArgument(
+                        "'interrupted' is not valid on 'foreground' external fact entries"
+                            .to_owned(),
+                    ));
+                }
+
+                let header = format_recorded_source_header(&source);
+                let kind = EventKind::User {
+                    parts: prepend_attribution(&header, req.parts),
+                };
+                pin_event_blobs(self.blobs.as_ref(), &kind).await?;
+
+                let scoped_key = idempotency_key
+                    .map(|key| format!("{}:{}:{key}", source.id.as_str().len(), source.id));
+                let outcome = {
+                    let _tape_guard = tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return Err(KernelError::Cancelled),
+                        guard = self.foreground_tape_lock.lock() => guard,
+                    };
+                    self.events
+                        .append(
+                            NewEvent::foreground(Some(source), kind, false)
+                                .with_idempotency_key(scoped_key),
+                        )
+                        .await?
+                };
+                if let AppendOutcome::Created(event) = &outcome {
+                    self.signals.publish_fact_with(|| Signal::EventAppended {
+                        event: event.clone(),
+                        standalone: true,
+                    });
+                }
+                Ok(outcome)
+            }
+            EventStream::Bot(bot_id) => Err(KernelError::InvalidArgument(format!(
+                "event.append does not target private bot timeline 'bot:{bot_id}' (use 'bot.talk' to message a Bot)"
+            ))),
+        }
     }
 
     async fn submit_channel_input(

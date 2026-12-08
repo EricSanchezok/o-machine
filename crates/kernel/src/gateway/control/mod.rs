@@ -140,8 +140,8 @@ pub(super) async fn dispatch_control_op(
             secret::dispatch(gw, policy, op, &payload).await
         }
 
-        "timeline.submit" | "timeline.cancel" | "event.list" => {
-            timeline::dispatch(gw, policy, op, &payload).await
+        "timeline.submit" | "timeline.cancel" | "event.list" | "event.append" => {
+            timeline::dispatch(gw, policy, cancel, parent_call_id, op, &payload).await
         }
 
         "inference.generate" => {

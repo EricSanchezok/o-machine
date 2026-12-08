@@ -33,7 +33,8 @@ pub use gateway::{
     ConfigApi, ConfigApplyAction, ConfigCondition, ConfigEvaluation, ConfigFieldSpec,
     ConfigFieldType, ConfigReloadMode, ConfigSuggestionSource, ControlActionSpec, ControlCallMeta,
     ControlServiceSpec, ControlServiceSummary, CreatePairingRequest, CreateTokenRequest,
-    CreatedPairingTicket, CreatedToken, DataConnection, DataEvent, DraftProviderProbe, EventPage,
+    CreatedPairingTicket, CreatedToken, DataConnection, DataEvent, DraftProviderProbe,
+    EventAppendReceipt, EventAppendRequest, EventAppendRole, EventPage,
     ExtensionConfigPatchRequest, ExtensionConfigPatchResult, ExtensionConfigSchema,
     ExtensionConfigSnapshot, ExtensionConfigTestRequest, ExtensionConfigTestResult,
     ExtensionConfigView, ExtensionsApi, GatewayError, HealthStatus, HookSelector,
@@ -50,8 +51,8 @@ pub use gateway::{
     SignalStreamEvent, SignalSummary, SignalsApi, SkillFile, SkillFrontmatter, SkillListResponse,
     SkillPutFile, SkillPutRequest, SkillPutTreeOutcome, SkillRecord, SkillSelector, SkillSummary,
     SkillsApi, SlotSelector, SlotsApi, StateApi, StateEntry, StateScanPage, StatusSnapshot,
-    TelemetryApi, TimelineApi, TimelineSubmitReceipt, TimelineSubmitRequest, TokensApi,
-    WireProtocol, infer_skill_name_from_path, is_secure_or_loopback_endpoint,
+    TelemetryApi, TimelineApi, TimelineSubmitReceipt, TimelineSubmitRequest, TokenRevocationReason,
+    TokensApi, WireProtocol, infer_skill_name_from_path, is_secure_or_loopback_endpoint,
     parse_skill_frontmatter, resolve_skill_metadata,
 };
 

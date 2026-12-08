@@ -1202,7 +1202,7 @@ impl ExtensionHandler for MemoryManager {
             dreamer.record_activity();
         }
         match signal {
-            Signal::EventAppended { event } => {
+            Signal::EventAppended { event, standalone } => {
                 if let EventKind::User { parts } = &event.kind {
                     // Channel user messages are mirrored onto `EventStream::Foreground`; record
                     // only `Foreground` and `Bot` streams so Foreground turns are not double-counted.
@@ -1221,7 +1221,7 @@ impl ExtensionHandler for MemoryManager {
                 if matches!(event.stream, EventStream::Foreground)
                     && let Some(ref observer) = self.observer
                 {
-                    observer.notify_foreground_event(event.id);
+                    observer.notify_foreground_event(event.id, standalone);
                 }
             }
             Signal::TurnFinished {

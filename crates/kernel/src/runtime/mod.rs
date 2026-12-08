@@ -29,6 +29,6 @@ pub(crate) use align::{
 pub(crate) use config::{LiveConfig, LiveConfigSnapshot};
 pub(crate) use slot::append_static_slots;
 pub(crate) use turn::{
-    TurnDeps, TurnHost, TurnOutcome, format_source_header, prepend_attribution, run_turn,
-    validate_non_empty_parts,
+    TurnDeps, TurnHost, TurnOutcome, format_recorded_source_header, format_source_header,
+    prepend_attribution, run_turn, validate_non_empty_parts,
 };

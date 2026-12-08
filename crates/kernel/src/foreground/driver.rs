@@ -56,6 +56,7 @@ pub(crate) struct ForegroundDriverInit {
     pub(crate) hooks: Arc<HookRegistry>,
     pub(crate) signals: Arc<SignalBus>,
     pub(crate) inbox: Arc<PriorityInbox>,
+    pub(crate) tape_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) compactor: Arc<ForegroundCompactor>,
     pub(crate) gateway: Arc<Gateway>,
     pub(crate) bots: Arc<BotPool>,
@@ -78,6 +79,7 @@ pub(crate) struct ForegroundDriver {
     hooks: Arc<HookRegistry>,
     signals: Arc<SignalBus>,
     inbox: Arc<PriorityInbox>,
+    tape_lock: Arc<tokio::sync::Mutex<()>>,
     compactor: Arc<ForegroundCompactor>,
     gateway: Arc<Gateway>,
     bots: Arc<BotPool>,
@@ -103,6 +105,7 @@ impl ForegroundDriver {
             hooks: init.hooks,
             signals: init.signals,
             inbox: init.inbox,
+            tape_lock: init.tape_lock,
             compactor: init.compactor,
             gateway: init.gateway,
             bots: init.bots,
@@ -138,10 +141,18 @@ impl ForegroundDriver {
             .register_foreground_turn(turn_abort.clone(), trigger_sources);
 
         let cfg = self.live_config.snapshot();
-        match self
-            .execute_turn(turn_id, initial_envelopes, &cfg, &turn_abort)
-            .await
-        {
+        let turn_result = {
+            let Some(_tape_guard) = self
+                .shutdown
+                .run_until_cancelled(self.tape_lock.lock())
+                .await
+            else {
+                return Err(KernelError::Cancelled);
+            };
+            self.execute_turn(turn_id, initial_envelopes, &cfg, &turn_abort)
+                .await
+        };
+        match turn_result {
             Ok((TurnOutcome::Completed { final_event }, last_used_tokens, max_context_tokens)) => {
                 self.gateway.broadcast_stream(
                     turn_id,
@@ -319,7 +330,10 @@ impl ForegroundTurnHost<'_> {
             }
             self.driver
                 .signals
-                .publish_fact_with(|| Signal::EventAppended { event: ev.clone() });
+                .publish_fact_with(|| Signal::EventAppended {
+                    event: ev.clone(),
+                    standalone: false,
+                });
             committed.push(ev);
         }
         Ok(committed)
@@ -387,7 +401,10 @@ impl TurnHost for ForegroundTurnHost<'_> {
             .into_event();
         self.driver
             .signals
-            .publish_fact_with(|| Signal::EventAppended { event: ev.clone() });
+            .publish_fact_with(|| Signal::EventAppended {
+                event: ev.clone(),
+                standalone: false,
+            });
         Ok(ev)
     }
 

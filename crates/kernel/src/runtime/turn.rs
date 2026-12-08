@@ -463,3 +463,22 @@ pub(crate) fn format_source_header(source: &Source) -> String {
         _ => format!("[source: {} ({})]", source.id, source.kind),
     }
 }
+
+/// Builds an unforgeable `[source: <id> (<kind>, recorded)]` attribution header for passive
+/// external facts appended directly onto `Timeline::Foreground` via `"event.append"`.
+pub(crate) fn format_recorded_source_header(source: &Source) -> String {
+    match source
+        .meta
+        .get("label")
+        .and_then(proto::Value::as_str)
+        .map(str::trim)
+    {
+        Some(label) if !label.is_empty() => {
+            format!(
+                "[source: {} ({}, \"{label}\", recorded)]",
+                source.id, source.kind
+            )
+        }
+        _ => format!("[source: {} ({}, recorded)]", source.id, source.kind),
+    }
+}

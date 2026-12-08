@@ -237,6 +237,56 @@ pub struct EventPage {
     pub has_more: bool,
 }
 
+/// Message role accepted by Control Plane / Syscall `"event.append"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventAppendRole {
+    /// External human input or completed factual exchange recorded onto `Channel` or `Foreground`.
+    User,
+    /// Completed external assistant reply persisted onto `Timeline::Channel` only.
+    Assistant,
+}
+
+/// Request payload for Control Plane / Syscall `"event.append"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EventAppendRequest {
+    /// Target timeline selector (`"foreground"` or `"channel:<source_id>"`; `"bot:<id>"` rejected).
+    pub timeline: String,
+    /// Event role (`User` on `foreground` or `channel:<id>`; `Assistant` on `channel:<id>` only).
+    pub role: EventAppendRole,
+    /// Non-empty multimodal message parts persisted onto `EventStore`.
+    pub parts: Vec<Part>,
+    /// Optional source category tag (defaults to `"system"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_kind: Option<String>,
+    /// Optional explicit `SourceId` attribution when `timeline == "foreground"` (extensions must own it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<SourceId>,
+    /// `true` when an external assistant utterance was truncated/preempted (`Assistant` on `channel:<id>` only).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interrupted: bool,
+    /// Optional idempotency deduplication key (server-namespaced by `source_id` on `foreground`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    /// Optional non-reserved source metadata (`"label"` is server-enforced from `TokenPolicy`).
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub meta: Map<String, Value>,
+}
+
+/// Receipt returned by Control Plane / Syscall `"event.append"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventAppendReceipt {
+    /// Assigned monotonic event ID on `EventStore`.
+    pub event_id: u64,
+    /// Canonical target timeline (`"foreground"` or `"channel:<source_id>"`).
+    pub timeline: String,
+    /// Authoritative `SourceId` stamped onto the persisted event.
+    pub source_id: SourceId,
+    /// `true` when newly created, `false` when deduplicated via `idempotency_key`.
+    pub created: bool,
+}
+
 /// Request payload for Control Plane `"bot.spawn"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -89,10 +89,46 @@ pub enum SignalTopic {
     Skills,
     /// Coarse-grained runtime topology, config, slot, signal-catalog, or oracle mutations (`RuntimeChanged`).
     Runtime,
+    /// Security-critical authentication lifecycle facts (`TokenRevoked`).
+    Auth,
     /// Custom domain signals emitted via `signal.emit` (`Signal::Custom`).
     Custom,
     /// Ephemeral live agent mind-telemetry stream frames (`Foreground` and specialist `Bot`s).
     Stream,
+}
+
+/// Structured reason why a bearer token was invalidated in [`Signal::TokenRevoked`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenRevocationReason {
+    /// Explicitly revoked via `token.revoke` or `Gateway::revoke_memory_token`.
+    Revoked,
+    /// Immediately superseded by `token.rotate` (`grace_secs == 0`).
+    Rotated,
+    /// Overwritten in-place via `token.put` or `Gateway::set_memory_token`.
+    Replaced,
+    /// Purged after passing its `expires_at` timestamp (including rotation grace expiry).
+    Expired,
+}
+
+impl TokenRevocationReason {
+    /// Stable lowercase label matching serde wire representation.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Revoked => "revoked",
+            Self::Rotated => "rotated",
+            Self::Replaced => "replaced",
+            Self::Expired => "expired",
+        }
+    }
+}
+
+impl std::fmt::Display for TokenRevocationReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// Domain category identifying which runtime view changed in [`Signal::RuntimeChanged`].
@@ -128,7 +164,8 @@ impl SignalTopic {
             | Self::Bots
             | Self::Usage
             | Self::Skills
-            | Self::Runtime => SignalChannel::Fact,
+            | Self::Runtime
+            | Self::Auth => SignalChannel::Fact,
         }
     }
 
@@ -589,7 +626,9 @@ impl SignalFilter {
         }
         if let Some(prefix) = &self.channel_prefix {
             let channel_ok = match signal {
-                Signal::EventAppended { event: tape_event } => matches!(
+                Signal::EventAppended {
+                    event: tape_event, ..
+                } => matches!(
                     &tape_event.stream,
                     EventStream::Channel(src) if src.as_str().starts_with(prefix.as_str())
                 ),
@@ -633,6 +672,9 @@ pub enum Signal {
     EventAppended {
         /// Persisted immutable event record.
         event: Event,
+        /// `true` when committed standalone outside any active agent turn (`event.append`).
+        #[serde(default, skip_serializing_if = "is_false")]
+        standalone: bool,
     },
     /// Foreground or specialist `Bot` turn completed or aborted.
     TurnFinished {
@@ -692,6 +734,21 @@ pub enum Signal {
         /// Domain whose snapshot should be refreshed (`capabilities`, `config`, `control_namespaces`, `signals`, `oracle`, or `slots`).
         kind: RuntimeChangeKind,
     },
+    /// A bearer token became invalid (revoked, rotated out, replaced, or expired).
+    ///
+    /// Carries only non-secret identifiers so downstream extensions (e.g. realtime media routers)
+    /// can evict active external sessions bound to `source_id`/`token_id` in milliseconds without
+    /// requiring operator `token.list` privileges or `SyscallScope::TimelineRead`.
+    TokenRevoked {
+        /// Non-secret server token identifier (never the bearer secret or digest).
+        token_id: String,
+        /// Bound authoritative [`SourceId`] whose credential was invalidated.
+        source_id: SourceId,
+        /// Structured reason distinguishing emergency revocation from graceful rotation/expiry.
+        reason: TokenRevocationReason,
+        /// `true` if `source_id` still holds at least one other active unexpired bearer token.
+        has_other_active_tokens: bool,
+    },
     /// Custom domain signal emitted asynchronously by an extension or operator via `"signal.emit"`.
     Custom(Box<CustomSignal>),
     /// Ephemeral live agent mind-telemetry slice (`Foreground` or specialist `Bot`).
@@ -717,6 +774,7 @@ impl Signal {
             Self::UsageRecorded { .. } => SignalTopic::Usage,
             Self::SkillsChanged { .. } => SignalTopic::Skills,
             Self::RuntimeChanged { .. } => SignalTopic::Runtime,
+            Self::TokenRevoked { .. } => SignalTopic::Auth,
             Self::Custom(_) => SignalTopic::Custom,
             Self::Stream { .. } => SignalTopic::Stream,
         }
@@ -743,7 +801,7 @@ impl Signal {
     #[must_use]
     pub fn bot_id(&self) -> Option<&str> {
         match self {
-            Self::EventAppended { event } => match &event.stream {
+            Self::EventAppended { event, .. } => match &event.stream {
                 EventStream::Bot(id) => Some(id.as_str()),
                 EventStream::Foreground | EventStream::Channel(_) => None,
             },
@@ -753,7 +811,10 @@ impl Signal {
             },
             Self::BotStatusChanged { bot_id, .. } => Some(bot_id.as_str()),
             Self::UsageRecorded { actor, .. } => actor.strip_prefix("bot:"),
-            Self::SkillsChanged { .. } | Self::RuntimeChanged { .. } | Self::Custom(_) => None,
+            Self::SkillsChanged { .. }
+            | Self::RuntimeChanged { .. }
+            | Self::TokenRevoked { .. }
+            | Self::Custom(_) => None,
         }
     }
 }

@@ -4,8 +4,9 @@
 
 //! Symmetric Remote Bridge #1: [`RemoteCapability`] forwarding capability calls over `WS /v1/extension`.
 
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use proto::capability::{CapabilityGroup, CapabilitySpec, InterruptPolicy};
@@ -14,8 +15,8 @@ use proto::wire::ExtensionServerFrame;
 use proto::{SourceId, Value};
 use tokio::sync::{mpsc, oneshot};
 
-use super::REMOTE_CANCEL_SEND_TIMEOUT;
 use super::pending::{PendingCallGuard, PendingCallTable, PendingEntry, PendingExtensionCalls};
+use super::{ActiveSourceGuard, REMOTE_CANCEL_SEND_TIMEOUT};
 use crate::capability::{Capability, InvokeContext, RemoteCapabilityGroup};
 use crate::error::{KernelError, Result};
 
@@ -26,6 +27,7 @@ struct RemoteCapability {
     epoch: u64,
     outbound_tx: mpsc::Sender<ExtensionServerFrame>,
     table: Arc<PendingCallTable<Vec<Part>>>,
+    active_foreground_upcalls: Arc<RwLock<HashMap<SourceId, usize>>>,
     call_seq: Arc<AtomicU64>,
 }
 
@@ -36,6 +38,13 @@ impl Capability for RemoteCapability {
     }
 
     async fn invoke(&self, args: Value, ctx: InvokeContext) -> Result<Vec<Part>> {
+        let _foreground_upcall_guard = matches!(ctx.caller, crate::capability::Caller::Foreground)
+            .then(|| {
+                ActiveSourceGuard::enter(
+                    Arc::clone(&self.active_foreground_upcalls),
+                    self.source_id.clone(),
+                )
+            });
         let seq = self.call_seq.fetch_add(1, Ordering::Relaxed);
         let call_id = format!("cap_{}_{}", self.epoch, seq);
         let policy = self.spec.interrupt_policy;
@@ -135,6 +144,7 @@ pub(super) fn build_remote_capability_groups(
     prepared: Vec<(String, CapabilityGroup)>,
     outbound_tx: &mpsc::Sender<ExtensionServerFrame>,
     pending: &PendingExtensionCalls,
+    active_foreground_upcalls: &Arc<RwLock<HashMap<SourceId, usize>>>,
     call_seq: &Arc<AtomicU64>,
 ) -> Vec<RemoteCapabilityGroup> {
     prepared
@@ -151,6 +161,7 @@ pub(super) fn build_remote_capability_groups(
                         epoch,
                         outbound_tx: outbound_tx.clone(),
                         table: Arc::clone(&pending.capabilities),
+                        active_foreground_upcalls: Arc::clone(active_foreground_upcalls),
                         call_seq: Arc::clone(call_seq),
                     }) as Arc<dyn Capability>
                 })

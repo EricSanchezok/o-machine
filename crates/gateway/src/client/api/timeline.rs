@@ -2,9 +2,11 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! `timeline.{submit,cancel}` and `event.list` domain sub-client.
+//! `timeline.{submit,cancel}` and `event.{list,append}` domain sub-client.
 
-use proto::control::{EventPage, TimelineSubmitReceipt, TimelineSubmitRequest};
+use proto::control::{
+    EventAppendReceipt, EventAppendRequest, EventPage, TimelineSubmitReceipt, TimelineSubmitRequest,
+};
 use proto::{SourceId, Value};
 use serde_json::{Map, json};
 
@@ -31,6 +33,16 @@ impl TimelineApi<'_> {
         let body = source_id.map_or_else(|| json!({}), |src| json!({ "source_id": src }));
         let payload = self.0.control_ok("timeline.cancel", body).await?;
         decode_field("timeline.cancel", payload, "source_id")
+    }
+
+    /// Passively appends one immutable event onto `Timeline::Channel` or `Timeline::Foreground`
+    /// without waking Foreground (`"event.append"`).
+    pub async fn append(&self, req: &EventAppendRequest) -> Result<EventAppendReceipt> {
+        let body = serde_json::to_value(req).map_err(|err| {
+            GatewayError::Codec(format!("serialize EventAppendRequest failed: {err}"))
+        })?;
+        let payload = self.0.control_ok("event.append", body).await?;
+        decode_value("event.append", payload)
     }
 
     /// Lists immutable events strictly after `since_id` in ascending `id` order (`"event.list"`).

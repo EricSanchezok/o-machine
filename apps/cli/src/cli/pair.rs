@@ -110,6 +110,9 @@ pub enum SyscallArg {
     /// Read-only `event.list`, `bot.{roster,get,query}`, and `Events`/`Stream` signal subscriptions.
     #[value(name = "timeline_read")]
     TimelineRead,
+    /// Passive immutable tape append (`event.append`) onto owned channels and attributed Foreground facts.
+    #[value(name = "timeline_append")]
+    TimelineAppend,
     /// Global specialist `Bot` lifecycle & messaging (`bot.*`).
     #[value(name = "bot_control")]
     BotControl,
@@ -136,6 +139,7 @@ impl From<SyscallArg> for SyscallScope {
             SyscallArg::Storage => Self::Storage,
             SyscallArg::TimelineSubmit => Self::TimelineSubmit,
             SyscallArg::TimelineRead => Self::TimelineRead,
+            SyscallArg::TimelineAppend => Self::TimelineAppend,
             SyscallArg::BotControl => Self::BotControl,
             SyscallArg::Prompt => Self::Prompt,
             SyscallArg::Inference => Self::Inference,
@@ -199,7 +203,7 @@ pub struct ExtensionPermissionArgs {
     /// Granted Extension Plane Upcall slot (`capability`, `skill`, `hook`, `signal`, `control`; repeatable).
     #[arg(long = "upcall", value_enum)]
     pub upcalls: Vec<UpcallArg>,
-    /// Granted host Syscall scope (`storage`, `timeline_submit`, `timeline_read`, `bot_control`, `prompt`, `inference`, `secrets`, `identity_sign`, `skills`; repeatable).
+    /// Granted host Syscall scope (`storage`, `timeline_submit`, `timeline_read`, `timeline_append`, `bot_control`, `prompt`, `inference`, `secrets`, `identity_sign`, `skills`; repeatable).
     #[arg(long = "syscall", value_enum)]
     pub syscalls: Vec<SyscallArg>,
     /// Allowed synchronous Hook point (`before_input`, `before_infer`, `before_capability`, `after_capability`; repeatable).

@@ -1324,6 +1324,9 @@ fn append_permission_rows(
     if perms.allows_syscall(SyscallScope::TimelineRead) {
         risks.push("timeline_read (read private transcripts & live stream deltas)");
     }
+    if perms.allows_syscall(SyscallScope::TimelineAppend) {
+        risks.push("timeline_append (append passive events onto own channels and Foreground tape)");
+    }
     if perms.allows_syscall(SyscallScope::IdentitySign) {
         risks.push("identity_sign (sign payloads with MachineId Ed25519 key)");
     }

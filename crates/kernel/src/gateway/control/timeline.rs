@@ -2,14 +2,16 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! `timeline.{submit,cancel}` and `event.list` Control Plane & Syscall handlers with
-//! `BeforeInput` re-entrancy guards and source-scoped (`ext:<id>` / `ext:<id>:*`) cancellation.
+//! `timeline.{submit,cancel}` and `event.{list,append}` Control Plane & Syscall handlers with
+//! `BeforeInput` / Foreground-upcall re-entrancy guards and source-scoped (`ext:<id>` / `ext:<id>:*`) isolation.
 
-use proto::event::{Part, Priority, Source};
+use proto::control::{EventAppendReceipt, EventAppendRequest};
+use proto::event::{EventStream, Part, Priority, Source};
 use proto::{BotId, Map, SourceId, SyscallScope, Value};
 use serde_json::json;
 
 use super::parse_limit;
+use crate::cancel::CancelToken;
 use crate::error::{KernelError, Result};
 use crate::gateway::Gateway;
 use crate::gateway::auth::TokenPolicy;
@@ -19,6 +21,8 @@ use crate::store::{AppendOutcome, Timeline};
 pub(super) async fn dispatch(
     gw: &Gateway,
     policy: &TokenPolicy,
+    cancel: &CancelToken,
+    parent_call_id: Option<&str>,
     op: &str,
     payload: &Value,
 ) -> Result<Value> {
@@ -26,6 +30,7 @@ pub(super) async fn dispatch(
         "timeline.submit" => handle_submit(gw, policy, payload).await,
         "timeline.cancel" => handle_cancel(gw, policy, payload).await,
         "event.list" => handle_event_list(gw, policy, payload).await,
+        "event.append" => handle_event_append(gw, policy, cancel, parent_call_id, payload).await,
         _ => Err(KernelError::InvalidArgument(format!(
             "unknown timeline op '{op}'"
         ))),
@@ -127,23 +132,11 @@ async fn handle_event_list(gw: &Gateway, policy: &TokenPolicy, payload: &Value) 
     let limit = parse_limit(payload, gw.max_sync_batch, gw.max_sync_batch);
     let fetch_limit = limit.saturating_add(1);
 
-    let bot_id;
-    let source_id;
-    let timeline = match kind {
-        "foreground" => Timeline::Foreground,
-        other if let Some(raw_id) = other.strip_prefix("bot:") => {
-            bot_id = BotId::new(raw_id)?;
-            Timeline::Bot(bot_id.as_str())
-        }
-        other if let Some(raw_id) = other.strip_prefix("channel:") => {
-            source_id = SourceId::new(raw_id)?;
-            Timeline::Channel(source_id.as_str())
-        }
-        other => {
-            return Err(KernelError::InvalidArgument(format!(
-                "invalid timeline '{other}' (expected 'foreground', 'bot:<id>', or 'channel:<id>')"
-            )));
-        }
+    let stream = parse_timeline_selector(kind)?;
+    let timeline = match &stream {
+        EventStream::Foreground => Timeline::Foreground,
+        EventStream::Bot(bot_id) => Timeline::Bot(bot_id.as_str()),
+        EventStream::Channel(source_id) => Timeline::Channel(source_id.as_str()),
     };
 
     if let Some(perms) = &policy.extension
@@ -187,6 +180,144 @@ async fn handle_event_list(gw: &Gateway, policy: &TokenPolicy, payload: &Value) 
         (rows, has_more)
     };
     Ok(json!({ "events": events, "has_more": has_more }))
+}
+
+async fn handle_event_append(
+    gw: &Gateway,
+    policy: &TokenPolicy,
+    cancel: &CancelToken,
+    parent_call_id: Option<&str>,
+    payload: &Value,
+) -> Result<Value> {
+    let mut req: EventAppendRequest = serde_json::from_value(payload.clone())
+        .map_err(|e| KernelError::InvalidArgument(format!("invalid event.append payload: {e}")))?;
+
+    let stream = parse_timeline_selector(req.timeline.trim())?;
+    let (canonical_timeline, source_id) = match &stream {
+        EventStream::Channel(channel_id) => {
+            if let Some(explicit) = &req.source_id
+                && explicit != channel_id
+            {
+                return Err(KernelError::InvalidArgument(format!(
+                    "timeline 'channel:{channel_id}' conflicts with source_id '{explicit}'"
+                )));
+            }
+            if let Some(perms) = &policy.extension
+                && !perms.extension_id.owns_source_id(channel_id)
+            {
+                return Err(KernelError::Unauthorized(format!(
+                    "extension '{}' may only append to 'channel:{}' or 'channel:{}:*' (got 'channel:{channel_id}')",
+                    perms.extension_id, policy.source_id, policy.source_id
+                )));
+            }
+            (format!("channel:{channel_id}"), channel_id.clone())
+        }
+        EventStream::Foreground => {
+            check_foreground_append_reentrancy(gw, &policy.source_id, parent_call_id)?;
+            let sid = resolve_authoritative_source_id_opt(policy, req.source_id.as_ref())?;
+            ("foreground".to_owned(), sid)
+        }
+        EventStream::Bot(bot_id) => {
+            return Err(KernelError::InvalidArgument(format!(
+                "event.append does not target private bot timeline 'bot:{bot_id}' (use 'bot.talk' to message a Bot)"
+            )));
+        }
+    };
+
+    let kind = req
+        .source_kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("system")
+        .to_owned();
+    let mut meta = std::mem::take(&mut req.meta);
+    meta.remove(RESERVED_SOURCE_LABEL_KEY);
+    if let Some(label) = &policy.label {
+        meta.insert(
+            RESERVED_SOURCE_LABEL_KEY.to_owned(),
+            Value::String(label.clone()),
+        );
+    }
+    let source = Source {
+        id: source_id.clone(),
+        kind,
+        meta,
+    };
+
+    let outcome = gw.append_event(stream, req, source, cancel).await?;
+    let (created, event) = match outcome {
+        AppendOutcome::Created(ev) => (true, ev),
+        AppendOutcome::Duplicate(ev) => (false, ev),
+    };
+    let receipt = EventAppendReceipt {
+        event_id: event.id,
+        timeline: canonical_timeline,
+        source_id,
+        created,
+    };
+    serde_json::to_value(receipt)
+        .map_err(|e| KernelError::InvalidArgument(format!("serialize EventAppendReceipt: {e}")))
+}
+
+fn parse_timeline_selector(raw: &str) -> Result<EventStream> {
+    match raw {
+        "foreground" => Ok(EventStream::Foreground),
+        other if let Some(raw_id) = other.strip_prefix("bot:") => {
+            Ok(EventStream::Bot(BotId::new(raw_id)?))
+        }
+        other if let Some(raw_id) = other.strip_prefix("channel:") => {
+            Ok(EventStream::Channel(SourceId::new(raw_id)?))
+        }
+        other => Err(KernelError::InvalidArgument(format!(
+            "invalid timeline '{other}' (expected 'foreground', 'bot:<id>', or 'channel:<id>')"
+        ))),
+    }
+}
+
+fn check_foreground_append_reentrancy(
+    gw: &Gateway,
+    caller_source: &SourceId,
+    parent_call_id: Option<&str>,
+) -> Result<()> {
+    if gw.is_source_in_foreground_upcall(caller_source) {
+        return Err(KernelError::InvalidArgument(format!(
+            "re-entrant event.append onto 'foreground' from '{caller_source}' while executing an active Foreground hook or capability is forbidden"
+        )));
+    }
+    if let Some(pid) = parent_call_id.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(frame) = gw.lookup_active_control_frame(pid)
+        && frame
+            .chain
+            .iter()
+            .any(|src| gw.is_source_in_foreground_upcall(src))
+    {
+        return Err(KernelError::InvalidArgument(format!(
+            "re-entrant event.append onto 'foreground' via parent_call_id '{pid}' while an ancestor is executing an active Foreground hook or capability is forbidden"
+        )));
+    }
+    Ok(())
+}
+
+fn resolve_authoritative_source_id_opt(
+    policy: &TokenPolicy,
+    requested: Option<&SourceId>,
+) -> Result<SourceId> {
+    if let Some(perms) = &policy.extension {
+        if let Some(candidate) = requested {
+            if !perms.extension_id.owns_source_id(candidate) {
+                return Err(KernelError::Unauthorized(format!(
+                    "extension '{}' may only address '{}' or '{}:*' sub-channels (got '{candidate}')",
+                    perms.extension_id, policy.source_id, policy.source_id
+                )));
+            }
+            return Ok(candidate.clone());
+        }
+        return Ok(policy.source_id.clone());
+    }
+    Ok(requested
+        .cloned()
+        .unwrap_or_else(|| policy.source_id.clone()))
 }
 
 fn optional_u64(payload: &Value, field: &str) -> Result<Option<u64>> {

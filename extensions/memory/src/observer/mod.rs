@@ -97,7 +97,9 @@ impl std::fmt::Debug for WarmObserver {
 
 enum ObserverCommand {
     ReconcileBacklog,
-    ForegroundEvent(u64),
+    ForegroundEvent {
+        standalone: bool,
+    },
     ForegroundTurnFinished(Option<u64>),
     BotMilestone {
         bot_id: BotId,
@@ -157,9 +159,12 @@ impl WarmObserver {
         let _ = self.tx.send(ObserverCommand::ReconcileBacklog);
     }
 
-    /// Extends an armed Foreground debounce timer when live Foreground events continue arriving.
-    pub fn notify_foreground_event(&self, event_id: u64) {
-        let _ = self.tx.send(ObserverCommand::ForegroundEvent(event_id));
+    /// Extends an armed Foreground debounce timer when live turn events arrive, or arms it
+    /// immediately when `standalone` is `true` (committed via `event.append` with no upcoming `TurnFinished`).
+    pub fn notify_foreground_event(&self, _event_id: u64, standalone: bool) {
+        let _ = self
+            .tx
+            .send(ObserverCommand::ForegroundEvent { standalone });
     }
 
     /// Arms or resets the Foreground debounce timer on non-aborted `TurnFinished(Foreground)`.
@@ -317,8 +322,10 @@ impl ObserverWorker {
                 }
                 self.reconcile_backlog_independent().await;
             }
-            ObserverCommand::ForegroundEvent(_event_id) => {
-                if self.config.mode == MemoryMode::Auto && self.fg_deadline.is_some() {
+            ObserverCommand::ForegroundEvent { standalone } => {
+                if self.config.mode == MemoryMode::Auto
+                    && (standalone || self.fg_deadline.is_some())
+                {
                     self.fg_deadline = Some(Instant::now() + self.debounce_duration());
                 }
             }

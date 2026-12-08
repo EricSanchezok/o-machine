@@ -65,6 +65,12 @@ pub(super) fn authorize_control_op(policy: &TokenPolicy, op: &str) -> Result<()>
             SyscallScope::TimelineRead,
             op,
         ),
+        "event.append" => require_syscall(
+            perms.allows_syscall(SyscallScope::TimelineAppend),
+            ext_id,
+            SyscallScope::TimelineAppend,
+            op,
+        ),
         "bot.roster" | "bot.get" | "bot.query" => require_syscall(
             perms.allows_syscall(SyscallScope::BotControl)
                 || perms.allows_syscall(SyscallScope::TimelineRead),

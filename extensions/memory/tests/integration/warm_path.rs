@@ -554,3 +554,63 @@ async fn extension_plane_e2e_warm_poison_pill_parse_error_caps_retries_and_advan
     h.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn extension_plane_e2e_warm_observer_arms_on_standalone_event_append() -> TestResult {
+    use proto::control::{EventAppendRequest, EventAppendRole};
+
+    let dir = tempdir()?;
+    let h = MemoryE2eHarness::start_with_warm_observer(
+        dir.path(),
+        auto_runtime_config(),
+        Some(Duration::from_millis(40)),
+    )
+    .await?;
+    let mut sig_sub = h
+        .kernel
+        .signals()
+        .subscribe(SignalFilter::custom(["memory.*"]));
+
+    h.oracle.push_extraction_response(Ok(json!({
+        "episode_summary": "Captured voice preference without waking Foreground.",
+        "episode_tags": ["travel"],
+        "memories": [
+            {
+                "content": "User never wants aisle seats on flights.",
+                "kind": "experience",
+                "bank": "self/prefs",
+                "tags": ["travel", "flights"]
+            }
+        ]
+    })
+    .to_string()));
+
+    // Passively append a recorded voice exchange directly onto Timeline::Foreground (0 Foreground turns).
+    let receipt = h
+        .admin
+        .timeline()
+        .append(&EventAppendRequest {
+            timeline: "foreground".to_owned(),
+            role: EventAppendRole::User,
+            parts: vec![Part::text(
+                "User: Never book aisle seats on flights.\nAssistant: Got it, noted.",
+            )],
+            source_kind: Some("voice".to_owned()),
+            source_id: Some(SourceId::new("ext:voice")?),
+            interrupted: false,
+            idempotency_key: Some("voice-standalone-1".to_owned()),
+            meta: proto::Map::new(),
+        })
+        .await?;
+    assert!(receipt.created);
+
+    // Without any Foreground turn running or manual flush, WarmObserver must arm debounce from
+    // `Signal::EventAppended { standalone: true }` and ingest the preference automatically.
+    let sig = next_ingested_signal(&mut sig_sub, "foreground").await?;
+    assert_eq!(sig.payload["created"].as_u64(), Some(1));
+    assert_bank_count(&h, "self/prefs", 1).await?;
+    assert_eq!(h.oracle.seen_extraction_prompts().len(), 1);
+
+    h.shutdown().await;
+    Ok(())
+}

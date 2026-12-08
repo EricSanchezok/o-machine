@@ -15,6 +15,7 @@ use proto::permissions::{
     RotateTokenRequest, RotatedToken,
 };
 pub use proto::permissions::{TokenPolicy, TokenSummary};
+use proto::signal::{Signal, TokenRevocationReason};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -157,6 +158,12 @@ impl std::fmt::Debug for TokenStore {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct RevokedTokenInfo {
+    token_id: String,
+    source_id: SourceId,
+}
+
 impl TokenStore {
     pub(super) fn new() -> Self {
         Self::default()
@@ -167,7 +174,7 @@ impl TokenStore {
         raw_token: &str,
         policy: TokenPolicy,
         now_ms: i64,
-    ) -> Result<()> {
+    ) -> Result<Option<RevokedTokenInfo>> {
         if raw_token.is_empty() {
             return Err(KernelError::InvalidArgument(
                 "bearer 'token' must not be empty".to_owned(),
@@ -189,14 +196,19 @@ impl TokenStore {
                 conflict.id
             )));
         }
-        if let Some(existing) = records
+        let replaced = if let Some(existing) = records
             .iter_mut()
             .find(|rec| !rec.persisted && (ct_eq_32(&rec.digest, &digest) || rec.id == id))
         {
+            let info = RevokedTokenInfo {
+                token_id: existing.id.clone(),
+                source_id: existing.policy.source_id.clone(),
+            };
             existing.revoked.cancel();
             existing.digest = digest;
             existing.policy = policy;
             existing.revoked = CancelToken::new();
+            Some(info)
         } else {
             records.push(TokenRecord {
                 id,
@@ -209,16 +221,17 @@ impl TokenStore {
                 expires_at: None,
                 revoked: CancelToken::new(),
             });
-        }
-        Ok(())
+            None
+        };
+        Ok(replaced)
     }
 
-    pub(super) fn revoke_memory_token(&self, raw_token: &str) -> Option<String> {
+    pub(super) fn revoke_memory_token(&self, raw_token: &str) -> Option<RevokedTokenInfo> {
         if raw_token.is_empty() {
             return None;
         }
         let digest = sha256_digest(raw_token.as_bytes());
-        let removed: Vec<(String, CancelToken)> = {
+        let removed: Vec<(RevokedTokenInfo, CancelToken)> = {
             let mut records = self
                 .records
                 .write()
@@ -226,7 +239,13 @@ impl TokenStore {
             let mut matched = Vec::new();
             records.retain(|rec| {
                 if !rec.persisted && ct_eq_32(&rec.digest, &digest) {
-                    matched.push((rec.id.clone(), rec.revoked.clone()));
+                    matched.push((
+                        RevokedTokenInfo {
+                            token_id: rec.id.clone(),
+                            source_id: rec.policy.source_id.clone(),
+                        },
+                        rec.revoked.clone(),
+                    ));
                     false
                 } else {
                     true
@@ -237,7 +256,7 @@ impl TokenStore {
         for (_, revoked) in &removed {
             revoked.cancel();
         }
-        removed.into_iter().next().map(|(id, _)| id)
+        removed.into_iter().next().map(|(info, _)| info)
     }
 
     pub(super) fn authenticate_with_revocation(
@@ -304,7 +323,7 @@ impl TokenStore {
         policy: TokenPolicy,
         created_at: i64,
         expires_at: Option<i64>,
-    ) -> Result<(TokenSummary, bool)> {
+    ) -> Result<(TokenSummary, Vec<RevokedTokenInfo>)> {
         let _op = self.op_lock.lock().await;
         self.put_persisted_token_locked(state, id, digest, policy, created_at, expires_at)
             .await
@@ -318,7 +337,7 @@ impl TokenStore {
         digest: [u8; 32],
         policy: TokenPolicy,
         created_at: i64,
-    ) -> Result<(TokenSummary, bool)> {
+    ) -> Result<(TokenSummary, Vec<RevokedTokenInfo>)> {
         validate_token_id(id)?;
         validate_token_policy(&policy)?;
         if caller.expires_at.is_some() {
@@ -364,7 +383,7 @@ impl TokenStore {
         policy: TokenPolicy,
         created_at: i64,
         expires_at: Option<i64>,
-    ) -> Result<(TokenSummary, bool)> {
+    ) -> Result<(TokenSummary, Vec<RevokedTokenInfo>)> {
         validate_token_id(id)?;
         validate_token_policy(&policy)?;
         {
@@ -406,33 +425,35 @@ impl TokenStore {
             revoked: CancelToken::new(),
         };
         let summary = new_rec.summary();
-        let (replaced_revocations, replaced_existing_id) = {
+        let replaced_records: Vec<(RevokedTokenInfo, CancelToken)> = {
             let mut records = self
                 .records
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut replaced = Vec::new();
-            let mut had_same_id = false;
             // Replace any previous record for `id` and drop any in-memory shadow sharing `digest`.
             records.retain(|rec| {
-                if rec.id == id {
-                    had_same_id = true;
-                    replaced.push(rec.revoked.clone());
-                    false
-                } else if !rec.persisted && ct_eq_32(&rec.digest, &digest) {
-                    replaced.push(rec.revoked.clone());
+                if rec.id == id || (!rec.persisted && ct_eq_32(&rec.digest, &digest)) {
+                    replaced.push((
+                        RevokedTokenInfo {
+                            token_id: rec.id.clone(),
+                            source_id: rec.policy.source_id.clone(),
+                        },
+                        rec.revoked.clone(),
+                    ));
                     false
                 } else {
                     true
                 }
             });
             records.push(new_rec);
-            (replaced, had_same_id)
+            replaced
         };
-        for revoked in &replaced_revocations {
+        for (_, revoked) in &replaced_records {
             revoked.cancel();
         }
-        Ok((summary, replaced_existing_id))
+        let replaced_infos = replaced_records.into_iter().map(|(info, _)| info).collect();
+        Ok((summary, replaced_infos))
     }
 
     async fn tighten_persisted_expiry_locked(
@@ -492,7 +513,7 @@ impl TokenStore {
         caller_check: Option<&AuthenticatedToken>,
         req: RotateTokenRequest,
         now_ms: i64,
-    ) -> Result<(RotatedToken, bool)> {
+    ) -> Result<(RotatedToken, Vec<RevokedTokenInfo>)> {
         let requested_expires_at = compute_expires_at(now_ms, req.ttl_secs)?;
         let grace_secs = req.grace_secs.unwrap_or(0);
         if grace_secs > MAX_TOKEN_ROTATE_GRACE_SECS {
@@ -562,7 +583,7 @@ impl TokenStore {
             .put_persisted_token_locked(state, &new_id, new_digest, policy, now_ms, new_expires_at)
             .await?;
 
-        let (previous_expires_at, should_evict_previous) = self
+        let (previous_expires_at, revoked_previous) = self
             .finalize_rotation_previous_locked(state, target_id, &new_id, grace_secs, now_ms)
             .await?;
 
@@ -573,7 +594,7 @@ impl TokenStore {
                 previous_id: target_id.to_owned(),
                 previous_expires_at,
             },
-            should_evict_previous,
+            revoked_previous,
         ))
     }
 
@@ -584,17 +605,17 @@ impl TokenStore {
         new_id: &str,
         grace_secs: u64,
         now_ms: i64,
-    ) -> Result<(Option<i64>, bool)> {
+    ) -> Result<(Option<i64>, Vec<RevokedTokenInfo>)> {
         let step_res = if grace_secs == 0 {
             self.revoke_persisted_token_locked(state, target_id)
                 .await
-                .map(|_| (None, true))
+                .map(|revoked| (None, revoked))
         } else {
             let grace_ms = i64::try_from(grace_secs.saturating_mul(1000)).unwrap_or(i64::MAX);
             let grace_deadline = now_ms.saturating_add(grace_ms);
             self.tighten_persisted_expiry_locked(state, target_id, grace_deadline)
                 .await
-                .map(|effective| (effective, false))
+                .map(|effective| (effective, Vec::new()))
         };
         match step_res {
             Ok(outcome) => Ok(outcome),
@@ -666,9 +687,9 @@ impl TokenStore {
         &self,
         state: &dyn StateStore,
         now_ms: i64,
-    ) -> Result<Vec<(String, CancelToken)>> {
+    ) -> Result<Vec<RevokedTokenInfo>> {
         let _op = self.op_lock.lock().await;
-        let expired: Vec<(String, bool, CancelToken)> = {
+        let expired: Vec<(RevokedTokenInfo, bool, CancelToken)> = {
             let mut records = self
                 .records
                 .write()
@@ -676,7 +697,14 @@ impl TokenStore {
             let mut removed = Vec::new();
             records.retain(|rec| {
                 if rec.is_expired(now_ms) {
-                    removed.push((rec.id.clone(), rec.persisted, rec.revoked.clone()));
+                    removed.push((
+                        RevokedTokenInfo {
+                            token_id: rec.id.clone(),
+                            source_id: rec.policy.source_id.clone(),
+                        },
+                        rec.persisted,
+                        rec.revoked.clone(),
+                    ));
                     false
                 } else {
                     true
@@ -686,15 +714,15 @@ impl TokenStore {
         };
 
         let mut out = Vec::with_capacity(expired.len());
-        for (id, persisted, revoked) in expired {
+        for (info, persisted, revoked) in expired {
             if persisted {
-                let key = format!("{TOKEN_STATE_PREFIX}{id}");
+                let key = format!("{TOKEN_STATE_PREFIX}{}", info.token_id);
                 if let Err(err) = state.delete(&key).await {
-                    tracing::warn!(token_id = %id, error = %err, "failed to prune expired token from state store");
+                    tracing::warn!(token_id = %info.token_id, error = %err, "failed to prune expired token from state store");
                 }
             }
             revoked.cancel();
-            out.push((id, revoked));
+            out.push(info);
         }
         Ok(out)
     }
@@ -704,7 +732,7 @@ impl TokenStore {
         state: &dyn StateStore,
         id: &str,
         caller_check: Option<&AuthenticatedToken>,
-    ) -> Result<bool> {
+    ) -> Result<Vec<RevokedTokenInfo>> {
         validate_token_id(id)?;
         let _op = self.op_lock.lock().await;
         if let Some(caller) = caller_check
@@ -736,12 +764,12 @@ impl TokenStore {
         &self,
         state: &dyn StateStore,
         id: &str,
-    ) -> Result<bool> {
+    ) -> Result<Vec<RevokedTokenInfo>> {
         validate_token_id(id)?;
         let key = format!("{TOKEN_STATE_PREFIX}{id}");
         state.delete(&key).await?;
 
-        let removed: Vec<CancelToken> = {
+        let removed: Vec<(RevokedTokenInfo, CancelToken)> = {
             let mut records = self
                 .records
                 .write()
@@ -749,7 +777,13 @@ impl TokenStore {
             let mut matched = Vec::new();
             records.retain(|rec| {
                 if rec.id == id {
-                    matched.push(rec.revoked.clone());
+                    matched.push((
+                        RevokedTokenInfo {
+                            token_id: rec.id.clone(),
+                            source_id: rec.policy.source_id.clone(),
+                        },
+                        rec.revoked.clone(),
+                    ));
                     false
                 } else {
                     true
@@ -757,10 +791,10 @@ impl TokenStore {
             });
             matched
         };
-        for revoked in &removed {
+        for (_, revoked) in &removed {
             revoked.cancel();
         }
-        Ok(!removed.is_empty())
+        Ok(removed.into_iter().map(|(info, _)| info).collect())
     }
 
     pub(super) async fn reload_from_state(
@@ -851,17 +885,26 @@ impl TokenStore {
 impl Gateway {
     /// Installs or updates an in-memory bearer token hashed via SHA-256 (handy for embedders and tests).
     pub fn set_memory_token(&self, token: impl AsRef<str>, policy: TokenPolicy) -> Result<()> {
-        self.tokens
-            .set_memory_token(token.as_ref(), policy, self.clock.now_ms())
+        if let Some(replaced) =
+            self.tokens
+                .set_memory_token(token.as_ref(), policy, self.clock.now_ms())?
+        {
+            for owner in
+                self.finalize_revoked_tokens_sync(&[replaced], TokenRevocationReason::Replaced)
+            {
+                self.spawn_clear_remote_skill_pins(owner);
+            }
+        }
+        Ok(())
     }
 
-    /// Revokes an in-memory bearer token if present (never removes persisted tokens) and
-    /// immediately evicts any live Data/Extension sessions bound to that token.
+    /// Revokes an in-memory bearer token if present (never removes persisted tokens), immediately
+    /// evicts any live Data/Extension sessions bound to it, and broadcasts `Signal::TokenRevoked`.
     pub fn revoke_memory_token(&self, token: &str) -> bool {
-        let Some(token_id) = self.tokens.revoke_memory_token(token) else {
+        let Some(revoked) = self.tokens.revoke_memory_token(token) else {
             return false;
         };
-        for owner in self.evict_sessions_for_token_sync(&token_id) {
+        for owner in self.finalize_revoked_tokens_sync(&[revoked], TokenRevocationReason::Revoked) {
             self.spawn_clear_remote_skill_pins(owner);
         }
         true
@@ -869,8 +912,9 @@ impl Gateway {
 
     /// Persists a SHA-256-hashed bearer token under `id` in [`StateStore`] and activates it immediately.
     ///
-    /// If `id` replaces an existing persisted token, active Data/Extension sessions bound to the
-    /// previous token record are evicted immediately.
+    /// If `id` replaces an existing persisted token (or shadows an in-memory token), active
+    /// Data/Extension sessions bound to the previous token record are evicted immediately and
+    /// `Signal::TokenRevoked` (`Replaced`) is published on `SignalBus`.
     pub async fn put_token(&self, id: &str, token: &str, policy: TokenPolicy) -> Result<()> {
         if token.is_empty() {
             return Err(KernelError::InvalidArgument(
@@ -889,10 +933,8 @@ impl Gateway {
                 None,
             )
             .await?;
-        if replaced {
-            for owner in self.evict_sessions_for_token_sync(id) {
-                self.skills.clear_remote_skill_pins(&owner).await;
-            }
+        for owner in self.finalize_revoked_tokens_sync(&replaced, TokenRevocationReason::Replaced) {
+            self.skills.clear_remote_skill_pins(&owner).await;
         }
         Ok(())
     }
@@ -915,10 +957,8 @@ impl Gateway {
                 self.clock.now_ms(),
             )
             .await?;
-        if replaced {
-            for owner in self.evict_sessions_for_token_sync(id) {
-                self.skills.clear_remote_skill_pins(&owner).await;
-            }
+        for owner in self.finalize_revoked_tokens_sync(&replaced, TokenRevocationReason::Replaced) {
+            self.skills.clear_remote_skill_pins(&owner).await;
         }
         Ok(())
     }
@@ -1023,7 +1063,7 @@ impl Gateway {
     ) -> Result<RotatedToken> {
         let now_ms = self.clock.now_ms();
         let grace_secs = req.grace_secs.unwrap_or(0);
-        let (rotated, evict_prev) = self
+        let (rotated, revoked_prev) = self
             .tokens
             .rotate_persisted_token(
                 self.state.as_ref(),
@@ -1033,10 +1073,10 @@ impl Gateway {
                 now_ms,
             )
             .await?;
-        if evict_prev {
-            for owner in self.evict_sessions_for_token_sync(&rotated.previous_id) {
-                self.skills.clear_remote_skill_pins(&owner).await;
-            }
+        for owner in
+            self.finalize_revoked_tokens_sync(&revoked_prev, TokenRevocationReason::Rotated)
+        {
+            self.skills.clear_remote_skill_pins(&owner).await;
         }
         tracing::info!(
             previous_id = %rotated.previous_id,
@@ -1063,23 +1103,22 @@ impl Gateway {
     }
 
     /// Purges expired bearer tokens from [`StateStore`] and live memory, evicting any lingering
-    /// sessions authenticated by those tokens.
+    /// sessions authenticated by those tokens and publishing `Signal::TokenRevoked` (`Expired`).
     pub async fn purge_expired_tokens(&self) -> Result<usize> {
         let expired = self
             .tokens
             .purge_expired(self.state.as_ref(), self.clock.now_ms())
             .await?;
         let count = expired.len();
-        for (token_id, _) in expired {
-            for owner in self.evict_sessions_for_token_sync(&token_id) {
-                self.skills.clear_remote_skill_pins(&owner).await;
-            }
+        for owner in self.finalize_revoked_tokens_sync(&expired, TokenRevocationReason::Expired) {
+            self.skills.clear_remote_skill_pins(&owner).await;
         }
         Ok(count)
     }
 
-    /// Revokes a persisted bearer token by `id` from [`StateStore`] and live memory, and
-    /// immediately evicts any active Data/Extension sessions authenticated by that token.
+    /// Revokes a persisted bearer token by `id` from [`StateStore`] and live memory, immediately
+    /// evicts any active Data/Extension sessions authenticated by that token, and broadcasts
+    /// `Signal::TokenRevoked` (`Revoked`).
     pub async fn revoke_token(&self, id: &str) -> Result<bool> {
         self.revoke_token_inner(id, None).await
     }
@@ -1101,12 +1140,30 @@ impl Gateway {
             .tokens
             .revoke_persisted_token(self.state.as_ref(), id, caller_check)
             .await?;
-        if revoked {
-            for owner in self.evict_sessions_for_token_sync(id) {
-                self.skills.clear_remote_skill_pins(&owner).await;
-            }
+        for owner in self.finalize_revoked_tokens_sync(&revoked, TokenRevocationReason::Revoked) {
+            self.skills.clear_remote_skill_pins(&owner).await;
         }
-        Ok(revoked)
+        Ok(!revoked.is_empty())
+    }
+
+    fn finalize_revoked_tokens_sync(
+        &self,
+        revoked: &[RevokedTokenInfo],
+        reason: TokenRevocationReason,
+    ) -> Vec<String> {
+        let now_ms = self.clock.now_ms();
+        let mut pin_owners = Vec::new();
+        for info in revoked {
+            pin_owners.extend(self.evict_sessions_for_token_sync(&info.token_id));
+            let has_other_active_tokens = self.tokens.has_source_id(&info.source_id, now_ms);
+            self.signals.publish_fact_with(|| Signal::TokenRevoked {
+                token_id: info.token_id.clone(),
+                source_id: info.source_id.clone(),
+                reason,
+                has_other_active_tokens,
+            });
+        }
+        pin_owners
     }
 
     fn evict_sessions_for_token_sync(&self, token_id: &str) -> Vec<String> {

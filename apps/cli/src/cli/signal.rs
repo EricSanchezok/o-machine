@@ -63,6 +63,8 @@ pub enum SignalTopicArg {
     Skills,
     /// Live runtime configuration / topology invalidations (`runtime`).
     Runtime,
+    /// Security-critical bearer token revocation / expiry facts (`auth`).
+    Auth,
     /// Extension and operator custom broadcast signals (`custom`).
     Custom,
     /// Live ephemeral streaming deltas (`stream`).
@@ -78,6 +80,7 @@ impl From<SignalTopicArg> for SignalTopic {
             SignalTopicArg::Usage => Self::Usage,
             SignalTopicArg::Skills => Self::Skills,
             SignalTopicArg::Runtime => Self::Runtime,
+            SignalTopicArg::Auth => Self::Auth,
             SignalTopicArg::Custom => Self::Custom,
             SignalTopicArg::Stream => Self::Stream,
         }
@@ -326,7 +329,7 @@ fn format_signal_line(signal: &Signal, mode: ColorMode) -> String {
                 sig.source.label()
             )
         }
-        Signal::EventAppended { event } => {
+        Signal::EventAppended { event, standalone } => {
             let kind = match &event.kind {
                 proto::event::EventKind::User { .. } => "user",
                 proto::event::EventKind::Assistant(_) => "assistant",
@@ -337,7 +340,8 @@ fn format_signal_line(signal: &Signal, mode: ColorMode) -> String {
                 proto::event::EventStream::Channel(src) => format!("channel:{src}"),
                 proto::event::EventStream::Bot(bot_id) => format!("bot:{bot_id}"),
             };
-            format!("[events] {stream} #{} ({kind})", event.id)
+            let suffix = if *standalone { " [standalone]" } else { "" };
+            format!("[events] {stream} #{} ({kind}){suffix}", event.id)
         }
         Signal::TurnFinished {
             actor,
@@ -379,28 +383,46 @@ fn format_signal_line(signal: &Signal, mode: ColorMode) -> String {
             format!("[skills] catalog updated ({short})")
         }
         Signal::RuntimeChanged { kind } => format!("[runtime] {kind:?} changed"),
+        Signal::TokenRevoked {
+            token_id,
+            source_id,
+            reason,
+            has_other_active_tokens,
+        } => {
+            let remaining = if *has_other_active_tokens {
+                "other active tokens remain"
+            } else {
+                "no active tokens remain"
+            };
+            format!("[auth] token {token_id} ({source_id}) {reason} · {remaining}")
+        }
         Signal::Stream {
             actor,
             turn_id,
             frame,
-        } => {
-            let desc = match frame {
-                StreamFrame::Text { text } => truncate_single_line(text, 72),
-                StreamFrame::Reasoning { text } => {
-                    format!("reasoning: {}", truncate_single_line(text, 64))
-                }
-                StreamFrame::CapabilityCall { name, .. } => format!("call {name}"),
-                StreamFrame::CapabilityResult { name, is_error, .. } => {
-                    let tag = if *is_error { "error" } else { "ok" };
-                    format!("result {name} ({tag})")
-                }
-                StreamFrame::Error { code, message, .. } => format!("error {code}: {message}"),
-                StreamFrame::End { .. } => "end".to_owned(),
-            };
-            muted(
-                &format!("[stream] {} #{turn_id}: {desc}", actor.label()),
-                mode,
-            )
+        } => muted(
+            &format!(
+                "[stream] {} #{turn_id}: {}",
+                actor.label(),
+                format_stream_frame_desc(frame)
+            ),
+            mode,
+        ),
+    }
+}
+
+fn format_stream_frame_desc(frame: &StreamFrame) -> String {
+    match frame {
+        StreamFrame::Text { text } => truncate_single_line(text, 72),
+        StreamFrame::Reasoning { text } => {
+            format!("reasoning: {}", truncate_single_line(text, 64))
         }
+        StreamFrame::CapabilityCall { name, .. } => format!("call {name}"),
+        StreamFrame::CapabilityResult { name, is_error, .. } => {
+            let tag = if *is_error { "error" } else { "ok" };
+            format!("result {name} ({tag})")
+        }
+        StreamFrame::Error { code, message, .. } => format!("error {code}: {message}"),
+        StreamFrame::End { .. } => "end".to_owned(),
     }
 }

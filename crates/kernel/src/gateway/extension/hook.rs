@@ -15,46 +15,10 @@ use proto::hook::{HookInput, HookMeta, HookOutput, HookPoint};
 use proto::wire::ExtensionServerFrame;
 use tokio::sync::{mpsc, oneshot};
 
-use super::REMOTE_CANCEL_SEND_TIMEOUT;
 use super::pending::{PendingCallGuard, PendingCallTable, PendingEntry, PendingExtensionCalls};
+use super::{ActiveSourceGuard, REMOTE_CANCEL_SEND_TIMEOUT};
 use crate::error::{KernelError, Result};
 use crate::hook::{Hook, HookContext};
-
-struct ActiveBeforeInputGuard {
-    active_sources: Arc<RwLock<HashMap<SourceId, usize>>>,
-    source_id: SourceId,
-}
-
-impl ActiveBeforeInputGuard {
-    fn enter(active_sources: Arc<RwLock<HashMap<SourceId, usize>>>, source_id: SourceId) -> Self {
-        {
-            let mut map = active_sources
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *map.entry(source_id.clone()).or_insert(0) += 1;
-        }
-        Self {
-            active_sources,
-            source_id,
-        }
-    }
-}
-
-impl Drop for ActiveBeforeInputGuard {
-    fn drop(&mut self) {
-        let mut map = self
-            .active_sources
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(count) = map.get_mut(&self.source_id) {
-            if *count <= 1 {
-                map.remove(&self.source_id);
-            } else {
-                *count -= 1;
-            }
-        }
-    }
-}
 
 struct RemoteHook {
     hook_id: String,
@@ -65,6 +29,7 @@ struct RemoteHook {
     outbound_tx: mpsc::Sender<ExtensionServerFrame>,
     table: Arc<PendingCallTable<HookOutput>>,
     active_before_input: Arc<RwLock<HashMap<SourceId, usize>>>,
+    active_foreground_upcalls: Arc<RwLock<HashMap<SourceId, usize>>>,
     call_seq: Arc<AtomicU64>,
 }
 
@@ -72,11 +37,21 @@ struct RemoteHook {
 impl Hook for RemoteHook {
     async fn call(&self, input: HookInput, ctx: HookContext) -> Result<HookOutput> {
         let _reentrancy_guard = (self.point == HookPoint::BeforeInput).then(|| {
-            ActiveBeforeInputGuard::enter(
+            ActiveSourceGuard::enter(
                 Arc::clone(&self.active_before_input),
                 self.source_id.clone(),
             )
         });
+        let _foreground_upcall_guard =
+            input
+                .actor()
+                .is_some_and(proto::Actor::is_foreground)
+                .then(|| {
+                    ActiveSourceGuard::enter(
+                        Arc::clone(&self.active_foreground_upcalls),
+                        self.source_id.clone(),
+                    )
+                });
 
         let seq = self.call_seq.fetch_add(1, Ordering::Relaxed);
         let call_id = format!("hook_{}_{}", self.epoch, seq);
@@ -158,6 +133,7 @@ impl Hook for RemoteHook {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_remote_hooks(
     source_id: &SourceId,
     epoch: u64,
@@ -165,6 +141,7 @@ pub(super) fn build_remote_hooks(
     outbound_tx: &mpsc::Sender<ExtensionServerFrame>,
     pending: &PendingExtensionCalls,
     active_before_input: &Arc<RwLock<HashMap<SourceId, usize>>>,
+    active_foreground_upcalls: &Arc<RwLock<HashMap<SourceId, usize>>>,
     call_seq: &Arc<AtomicU64>,
 ) -> Vec<(HookMeta, Arc<dyn Hook>)> {
     hooks
@@ -179,6 +156,7 @@ pub(super) fn build_remote_hooks(
                 outbound_tx: outbound_tx.clone(),
                 table: Arc::clone(&pending.hooks),
                 active_before_input: Arc::clone(active_before_input),
+                active_foreground_upcalls: Arc::clone(active_foreground_upcalls),
                 call_seq: Arc::clone(call_seq),
             }) as Arc<dyn Hook>;
             (meta, remote)

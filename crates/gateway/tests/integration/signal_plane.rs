@@ -606,3 +606,98 @@ async fn signal_invalid_hotswap_returns_invalid_argument_and_control_error_prese
     assert!(matches!(hop2_err, GatewayError::Control { .. }));
     Ok(())
 }
+
+#[tokio::test]
+async fn live_event_append_and_token_revoked_signal_flow_end_to_end() -> TestResult {
+    use gateway::{EventAppendRequest, EventAppendRole, TokenRevocationReason};
+    use proto::event::Part;
+    use proto::permissions::{CreateTokenRequest, PlaneAccess, SyscallScope, UpcallKind};
+    use proto::wire::{EXTENSION_PROTOCOL_VERSION, ExtensionRegistration, ExtensionServerFrame};
+    use proto::{Map, SourceId};
+
+    let rig = GatewayTestRig::start().await?;
+    let admin = rig.client(TOKEN_FULL)?;
+
+    let mut rt_perms = ExtensionPermissions::minimal(ExtensionId::new("realtime")?);
+    rt_perms.upcalls.insert(UpcallKind::Signal);
+    rig.kernel
+        .gateway()
+        .set_memory_token("tok-realtime", TokenPolicy::extension(rt_perms))?;
+    let mut ext_conn = rig
+        .client("tok-realtime")?
+        .connect_extension(ExtensionRegistration {
+            protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
+            source: proto::event::Source::new(SourceId::new("ext:realtime")?, "extension"),
+            capability_groups: Vec::new(),
+            skills: Vec::new(),
+            hooks: Vec::new(),
+            control_services: Vec::new(),
+            signal_specs: Vec::new(),
+            signal_filter: Some(SignalFilter::topics([SignalTopic::Auth])),
+        })
+        .await?;
+
+    let phone = SourceId::new("dev:iphone")?;
+    let minted = admin
+        .tokens()
+        .create(&CreateTokenRequest {
+            source_id: phone.clone(),
+            planes: PlaneAccess::FULL,
+            label: Some("iPhone".to_owned()),
+            ttl_secs: None,
+            extension: None,
+        })
+        .await?;
+    assert!(admin.tokens().revoke(&minted.summary.id).await?);
+
+    let frame = timeout_op("ext auth signal", ext_conn.recv())
+        .await?
+        .ok_or("expected extension signal frame")??;
+    assert_eq!(
+        frame,
+        ExtensionServerFrame::Signal {
+            signal: Signal::TokenRevoked {
+                token_id: minted.summary.id.clone(),
+                source_id: phone,
+                reason: TokenRevocationReason::Revoked,
+                has_other_active_tokens: false,
+            },
+        }
+    );
+
+    let mut sig_conn = admin
+        .connect_signals(SignalFilter::topics([SignalTopic::Events]))
+        .await?;
+    let mut voice_perms = ExtensionPermissions::minimal(ExtensionId::new("voice")?);
+    voice_perms.syscalls.insert(SyscallScope::TimelineAppend);
+    rig.kernel
+        .gateway()
+        .set_memory_token("tok-voice", TokenPolicy::extension(voice_perms))?;
+    let receipt = rig
+        .client("tok-voice")?
+        .timeline()
+        .append(&EventAppendRequest {
+            timeline: "foreground".to_owned(),
+            role: EventAppendRole::User,
+            parts: vec![Part::text("Voice digest: moved Friday flight to Saturday.")],
+            source_kind: Some("voice".to_owned()),
+            source_id: None,
+            interrupted: false,
+            idempotency_key: Some("voice-digest-1".to_owned()),
+            meta: Map::new(),
+        })
+        .await?;
+    assert!(receipt.created && receipt.timeline == "foreground");
+    assert_eq!(receipt.source_id.as_str(), "ext:voice");
+
+    let ev_frame = timeout_op("standalone event signal", sig_conn.recv())
+        .await?
+        .ok_or("expected signal event")??;
+    assert!(matches!(
+        ev_frame,
+        SignalServerFrame::Signal {
+            signal: Signal::EventAppended { ref event, standalone: true },
+        } if event.id == receipt.event_id
+    ));
+    Ok(())
+}

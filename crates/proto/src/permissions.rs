@@ -403,6 +403,8 @@ pub enum SyscallScope {
     TimelineSubmit,
     /// Read-only `event.list` and `bot.{roster,get,query}`.
     TimelineRead,
+    /// Passive immutable tape append (`event.append`) on owned `channel:<ext_id>[:*]` streams and attributed `foreground` facts (never wakes Foreground).
+    TimelineAppend,
     /// Global specialist Bot lifecycle & messaging (`bot.{roster,get,query,spawn,patch,talk,stop,close}`)
     /// plus reading events on extension-owned Bot timelines (`event.list("bot:<own_id>")`).
     BotControl,
@@ -420,10 +422,11 @@ pub enum SyscallScope {
 
 impl SyscallScope {
     /// All canonical Syscall scopes in deterministic display order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Storage,
         Self::TimelineSubmit,
         Self::TimelineRead,
+        Self::TimelineAppend,
         Self::BotControl,
         Self::Prompt,
         Self::Inference,
@@ -440,6 +443,7 @@ impl SyscallScope {
             Self::Storage => "storage",
             Self::TimelineSubmit => "timeline_submit",
             Self::TimelineRead => "timeline_read",
+            Self::TimelineAppend => "timeline_append",
             Self::BotControl => "bot_control",
             Self::Prompt => "prompt",
             Self::Inference => "inference",

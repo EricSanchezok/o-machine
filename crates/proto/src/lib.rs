@@ -37,7 +37,10 @@ pub use bytes::Bytes;
 pub use cancel::{CancelGuard, CancelToken};
 pub use capability::AgentExposure;
 pub use compat::{Upcast, WIRE_SCHEMA_VERSION};
-pub use control::{BotTalkReceipt, ControlActionSpec, ControlServiceSpec, ControlServiceSummary};
+pub use control::{
+    BotTalkReceipt, ControlActionSpec, ControlServiceSpec, ControlServiceSummary,
+    EventAppendReceipt, EventAppendRequest, EventAppendRole,
+};
 pub use event::{Priority, StreamFrame};
 pub use extension::{
     ConfigApplyAction, ConfigCondition, ConfigEvaluation, ConfigFieldSpec, ConfigFieldType,
@@ -60,7 +63,7 @@ pub use permissions::{
 };
 pub use signal::{
     CustomSignal, DEFAULT_MAX_SIGNAL_PAYLOAD_BYTES, Signal, SignalChannel, SignalEmitReceipt,
-    SignalEmitRequest, SignalFilter, SignalSpec, SignalSummary, SignalTopic,
+    SignalEmitRequest, SignalFilter, SignalSpec, SignalSummary, SignalTopic, TokenRevocationReason,
 };
 
 /// Dynamic JSON value shared across structured payloads and arguments.

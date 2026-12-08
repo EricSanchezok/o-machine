@@ -1535,7 +1535,10 @@ impl BotTurnHost<'_> {
             });
             self.pool
                 .signals
-                .publish_fact_with(|| Signal::EventAppended { event: ev.clone() });
+                .publish_fact_with(|| Signal::EventAppended {
+                    event: ev.clone(),
+                    standalone: false,
+                });
             committed.push(ev);
         }
         if let Some(anchor) = &self.record.anchor {
@@ -1612,7 +1615,10 @@ impl TurnHost for BotTurnHost<'_> {
             .into_event();
         self.pool
             .signals
-            .publish_fact_with(|| Signal::EventAppended { event: ev.clone() });
+            .publish_fact_with(|| Signal::EventAppended {
+                event: ev.clone(),
+                standalone: false,
+            });
         Ok(ev)
     }
 

@@ -672,6 +672,7 @@ struct CoreRegistries {
     signals: Arc<SignalBus>,
     skills: Arc<SkillRegistry>,
     foreground_inbox: Arc<PriorityInbox>,
+    foreground_tape_lock: Arc<tokio::sync::Mutex<()>>,
     infer: InferCaller,
 }
 
@@ -685,6 +686,7 @@ impl CoreRegistries {
             config.foreground_inbox_capacity,
             Arc::clone(&metrics),
         ));
+        let foreground_tape_lock = Arc::new(tokio::sync::Mutex::new(()));
         let skills = Arc::new(SkillRegistry::new(
             Arc::clone(&deps.state),
             Arc::clone(&deps.blobs),
@@ -706,6 +708,7 @@ impl CoreRegistries {
             signals,
             skills,
             foreground_inbox,
+            foreground_tape_lock,
             infer,
         }
     }
@@ -764,6 +767,7 @@ fn assemble_bots_and_gateway(params: BotsGatewayAssembly<'_>) -> (Arc<BotPool>, 
         skills: Arc::clone(&params.core.skills),
         bots: Arc::clone(&bots),
         foreground_inbox: Arc::clone(&params.core.foreground_inbox),
+        foreground_tape_lock: Arc::clone(&params.core.foreground_tape_lock),
         session_stream_capacity: params.session_stream_capacity,
         max_sync_batch: params.max_sync_batch,
         live_config: Arc::clone(params.live_config),
@@ -801,6 +805,7 @@ fn assemble_foreground_driver(params: ForegroundAssembly<'_>) -> ForegroundDrive
         hooks: Arc::clone(&params.core.hooks),
         signals: Arc::clone(&params.core.signals),
         inbox: Arc::clone(&params.core.foreground_inbox),
+        tape_lock: Arc::clone(&params.core.foreground_tape_lock),
         compactor,
         gateway: Arc::clone(params.gateway),
         bots: Arc::clone(params.bots),

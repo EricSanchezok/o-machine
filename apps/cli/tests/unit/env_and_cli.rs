@@ -400,3 +400,38 @@ fn resolve_credentials_strips_plaintext_http_from_mixed_endpoint_lists() -> Test
     assert!(ConnectionTarget::resolve_credentials(&insecure_only).is_err());
     Ok(())
 }
+
+#[test]
+fn cli_parser_supports_timeline_append_and_auth_signal_topic() -> TestResult {
+    let ext_tok = Cli::try_parse_from([
+        "om",
+        "token",
+        "create",
+        "--extension-id",
+        "voice",
+        "--upcall",
+        "signal",
+        "--syscall",
+        "timeline_append",
+    ])?;
+    let Command::Token {
+        command: TokenCommand::Create(ref args),
+    } = ext_tok.command
+    else {
+        return Err("expected TokenCommand::Create".into());
+    };
+    let (_, perms) = args
+        .extension
+        .resolve_preset_and_permissions(args.planes, None)?;
+    let perms = perms.ok_or("expected ExtensionPermissions")?;
+    assert!(perms.allows_syscall(proto::SyscallScope::TimelineAppend));
+
+    let sig_watch = Cli::try_parse_from(["om", "signal", "watch", "--topic", "auth"])?;
+    assert!(matches!(
+        sig_watch.command,
+        Command::Signal {
+            command: o_machine_cli::cli::signal::SignalCommand::Watch(ref w)
+        } if w.topics == vec![o_machine_cli::cli::signal::SignalTopicArg::Auth]
+    ));
+    Ok(())
+}

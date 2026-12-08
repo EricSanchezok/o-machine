@@ -53,6 +53,7 @@ pub(super) struct ExtensionPlaneState {
     sessions: HashMap<SourceId, ActiveExtensionSession>,
     pending: Arc<PendingExtensionCalls>,
     active_before_input: Arc<RwLock<HashMap<SourceId, usize>>>,
+    active_foreground_upcalls: Arc<RwLock<HashMap<SourceId, usize>>>,
     call_seq: Arc<AtomicU64>,
     session_rev_tx: watch::Sender<u64>,
 }
@@ -65,8 +66,49 @@ impl Default for ExtensionPlaneState {
             sessions: HashMap::new(),
             pending: Arc::new(PendingExtensionCalls::default()),
             active_before_input: Arc::new(RwLock::new(HashMap::new())),
+            active_foreground_upcalls: Arc::new(RwLock::new(HashMap::new())),
             call_seq: Arc::new(AtomicU64::new(1)),
             session_rev_tx,
+        }
+    }
+}
+
+/// RAII re-entrancy guard tracking active in-flight extension upcalls by owning [`SourceId`].
+pub(super) struct ActiveSourceGuard {
+    active_sources: Arc<RwLock<HashMap<SourceId, usize>>>,
+    source_id: SourceId,
+}
+
+impl ActiveSourceGuard {
+    pub(super) fn enter(
+        active_sources: Arc<RwLock<HashMap<SourceId, usize>>>,
+        source_id: SourceId,
+    ) -> Self {
+        {
+            let mut map = active_sources
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *map.entry(source_id.clone()).or_insert(0) += 1;
+        }
+        Self {
+            active_sources,
+            source_id,
+        }
+    }
+}
+
+impl Drop for ActiveSourceGuard {
+    fn drop(&mut self) {
+        let mut map = self
+            .active_sources
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(count) = map.get_mut(&self.source_id) {
+            if *count <= 1 {
+                map.remove(&self.source_id);
+            } else {
+                *count -= 1;
+            }
         }
     }
 }
@@ -166,6 +208,7 @@ struct MountUpcallRequest<'a> {
     outbound_tx: &'a mpsc::Sender<ExtensionServerFrame>,
     pending: &'a PendingExtensionCalls,
     active_before_input: &'a Arc<RwLock<HashMap<SourceId, usize>>>,
+    active_foreground_upcalls: &'a Arc<RwLock<HashMap<SourceId, usize>>>,
     call_seq: &'a Arc<AtomicU64>,
 }
 
@@ -179,6 +222,23 @@ impl Gateway {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .active_before_input,
+        );
+        let guard = active
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.contains_key(source_id)
+    }
+
+    /// Returns `true` when `source_id` currently has an in-flight Foreground hook or capability
+    /// upcall (while `ForegroundDriver` holds `foreground_tape_lock`), preventing synchronous
+    /// re-entrant deadlocks on `event.append("foreground")`.
+    pub(super) fn is_source_in_foreground_upcall(&self, source_id: &SourceId) -> bool {
+        let active = Arc::clone(
+            &self
+                .extension_plane
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .active_foreground_upcalls,
         );
         let guard = active
             .read()
@@ -254,8 +314,6 @@ impl Gateway {
             plane.next_epoch += 1;
             let epoch = plane.next_epoch;
             let pending = Arc::clone(&plane.pending);
-            let active_before_input = Arc::clone(&plane.active_before_input);
-            let call_seq = Arc::clone(&plane.call_seq);
 
             self.mount_extension_upcalls(MountUpcallRequest {
                 source_id: &source_id,
@@ -266,8 +324,9 @@ impl Gateway {
                 signal_specs: registration.signal_specs,
                 outbound_tx: &outbound_tx,
                 pending: &pending,
-                active_before_input: &active_before_input,
-                call_seq: &call_seq,
+                active_before_input: &plane.active_before_input,
+                active_foreground_upcalls: &plane.active_foreground_upcalls,
+                call_seq: &plane.call_seq,
             })?;
 
             let prev = plane.sessions.insert(
@@ -381,6 +440,7 @@ impl Gateway {
             req.prepared_groups,
             req.outbound_tx,
             req.pending,
+            req.active_foreground_upcalls,
             req.call_seq,
         );
         let hook_entries = build_remote_hooks(
@@ -390,6 +450,7 @@ impl Gateway {
             req.outbound_tx,
             req.pending,
             req.active_before_input,
+            req.active_foreground_upcalls,
             req.call_seq,
         );
         let control_entries = build_remote_control_services(
@@ -606,7 +667,7 @@ impl Gateway {
         epoch: u64,
         groups: Vec<CapabilityGroup>,
     ) -> Result<()> {
-        let (outbound_tx, pending, call_seq) = {
+        let (outbound_tx, pending, active_foreground_upcalls, call_seq) = {
             let plane = self
                 .extension_plane
                 .read()
@@ -623,6 +684,7 @@ impl Gateway {
             (
                 active.outbound_tx.clone(),
                 Arc::clone(&plane.pending),
+                Arc::clone(&plane.active_foreground_upcalls),
                 Arc::clone(&plane.call_seq),
             )
         };
@@ -636,6 +698,7 @@ impl Gateway {
             prepared,
             &outbound_tx,
             &pending,
+            &active_foreground_upcalls,
             &call_seq,
         );
         let changed = self

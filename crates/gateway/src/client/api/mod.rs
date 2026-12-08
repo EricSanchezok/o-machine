@@ -36,8 +36,9 @@ pub use oracle::OracleApi;
 pub use proto::capability::{AgentExposure, CapabilityGroupSummary};
 pub use proto::control::{
     BlobSweepReport, BotSpawnRequest, BotTalkReceipt, BotTalkRequest, CapabilitySnapshot,
-    ControlActionSpec, ControlServiceSpec, ControlServiceSummary, EventPage, StateEntry,
-    StateScanPage, StatusSnapshot, TimelineSubmitReceipt, TimelineSubmitRequest,
+    ControlActionSpec, ControlServiceSpec, ControlServiceSummary, EventAppendReceipt,
+    EventAppendRequest, EventAppendRole, EventPage, StateEntry, StateScanPage, StatusSnapshot,
+    TimelineSubmitReceipt, TimelineSubmitRequest,
 };
 pub use proto::extension::{
     ConfigApplyAction, ConfigCondition, ConfigEvaluation, ConfigFieldSpec, ConfigFieldType,
@@ -62,6 +63,7 @@ pub use proto::policy::{
 };
 pub use proto::signal::{
     RuntimeChangeKind, SignalEmitReceipt, SignalEmitRequest, SignalSpec, SignalSummary,
+    TokenRevocationReason,
 };
 pub use proto::skill::{
     IGNORED_SKILL_ENTRIES, RemoteSkillSpec, ResolvedSkillMetadata, SkillFile, SkillFrontmatter,
