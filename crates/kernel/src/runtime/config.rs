@@ -34,6 +34,8 @@ pub(crate) struct LiveConfigSnapshot {
     pub(crate) foreground_compaction_watermark_pct: u8,
     pub(crate) foreground_min_recent_groups: usize,
     pub(crate) ephemeral_blob_ttl: Duration,
+    pub(crate) media_cache_ttl: Duration,
+    pub(crate) media_keep_recent_turns: usize,
     pub(crate) bot_roster_size: usize,
     pub(crate) bot_inbox_capacity: usize,
     pub(crate) bot_max_hops: u8,
@@ -78,6 +80,8 @@ impl LiveConfigSnapshot {
             foreground_min_recent_groups: self.foreground_min_recent_groups,
             ephemeral_blob_ttl_ms: u64::try_from(self.ephemeral_blob_ttl.as_millis())
                 .unwrap_or(u64::MAX),
+            media_cache_ttl_ms: u64::try_from(self.media_cache_ttl.as_millis()).unwrap_or(u64::MAX),
+            media_keep_recent_turns: self.media_keep_recent_turns,
             bot_roster_size: self.bot_roster_size,
             bot_inbox_capacity: self.bot_inbox_capacity,
             bot_max_hops: self.bot_max_hops,
@@ -263,6 +267,12 @@ fn apply_guardrail_and_bot_patch(
     }
     if let Some(ms) = patch.ephemeral_blob_ttl_ms {
         next.ephemeral_blob_ttl = Duration::from_millis(ms);
+    }
+    if let Some(ms) = patch.media_cache_ttl_ms {
+        next.media_cache_ttl = Duration::from_millis(ms);
+    }
+    if let Some(v) = patch.media_keep_recent_turns {
+        next.media_keep_recent_turns = v;
     }
     if let Some(v) = patch.bot_roster_size {
         next.bot_roster_size = v;

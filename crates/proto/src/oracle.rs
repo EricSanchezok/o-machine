@@ -186,6 +186,358 @@ impl RouteTarget {
     }
 }
 
+/// Default additional retry attempts per candidate target after its initial attempt (`2` retries = `3` tries).
+pub const DEFAULT_ORACLE_MAX_RETRIES_PER_TARGET: u32 = 2;
+
+/// Default base delay for Full-Jitter exponential backoff in milliseconds (`500ms`).
+pub const DEFAULT_ORACLE_RETRY_INITIAL_DELAY_MS: u64 = 500;
+
+/// Default maximum exponential backoff ceiling in milliseconds (`10s`).
+pub const DEFAULT_ORACLE_RETRY_MAX_DELAY_MS: u64 = 10_000;
+
+/// Default upper bound on honored upstream `Retry-After` hints in milliseconds (`30s`).
+pub const DEFAULT_ORACLE_MAX_RETRY_AFTER_MS: u64 = 30_000;
+
+/// Hard upper bound for [`RetryPolicy::max_retries_per_target`] (`10`).
+pub const MAX_ORACLE_RETRIES_PER_TARGET: u32 = 10;
+
+/// Hard upper bound for [`RetryPolicy::max_delay_ms`] (`120s`).
+pub const MAX_ORACLE_RETRY_DELAY_MS: u64 = 120_000;
+
+/// Hard upper bound for [`RetryPolicy::max_retry_after_ms`] (`300s`).
+pub const MAX_ORACLE_RETRY_AFTER_MS: u64 = 300_000;
+
+/// Bounded pre-first-delta transient retry policy shared by `OracleRouter` and `[oracle.retry]`.
+// Source: AWS Architecture Blog, "Exponential Backoff And Jitter" —
+// https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/
+// Derived: Full Jitter `random_between(0, min(max_delay, initial_delay * 2^attempt))` prevents
+// synchronized multi-Bot retry storms while honoring bounded upstream `Retry-After` floors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetryPolicy {
+    /// Maximum additional attempts per candidate target after its initial attempt (`0` disables same-target retries).
+    #[serde(default = "default_oracle_max_retries_per_target")]
+    pub max_retries_per_target: u32,
+    /// Exponential backoff base delay for retry attempt `0`, in milliseconds.
+    #[serde(default = "default_oracle_retry_initial_delay_ms")]
+    pub initial_delay_ms: u64,
+    /// Upper ceiling for exponential backoff before jitter, in milliseconds.
+    #[serde(default = "default_oracle_retry_max_delay_ms")]
+    pub max_delay_ms: u64,
+    /// Maximum upstream `Retry-After` hint honored in milliseconds; larger hints disqualify that target.
+    #[serde(default = "default_oracle_max_retry_after_ms")]
+    pub max_retry_after_ms: u64,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_retries_per_target: DEFAULT_ORACLE_MAX_RETRIES_PER_TARGET,
+            initial_delay_ms: DEFAULT_ORACLE_RETRY_INITIAL_DELAY_MS,
+            max_delay_ms: DEFAULT_ORACLE_RETRY_MAX_DELAY_MS,
+            max_retry_after_ms: DEFAULT_ORACLE_MAX_RETRY_AFTER_MS,
+        }
+    }
+}
+
+impl RetryPolicy {
+    /// Returns a policy that disables same-target retries while still allowing single-pass failover.
+    #[inline]
+    #[must_use]
+    pub const fn disabled() -> Self {
+        Self {
+            max_retries_per_target: 0,
+            initial_delay_ms: DEFAULT_ORACLE_RETRY_INITIAL_DELAY_MS,
+            max_delay_ms: DEFAULT_ORACLE_RETRY_MAX_DELAY_MS,
+            max_retry_after_ms: DEFAULT_ORACLE_MAX_RETRY_AFTER_MS,
+        }
+    }
+
+    /// Validates all configured retry bounds, returning a descriptive error message on violations.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_retries_per_target > MAX_ORACLE_RETRIES_PER_TARGET {
+            return Err(format!(
+                "max_retries_per_target ({}) exceeds maximum ({MAX_ORACLE_RETRIES_PER_TARGET})",
+                self.max_retries_per_target
+            ));
+        }
+        if self.max_delay_ms > MAX_ORACLE_RETRY_DELAY_MS {
+            return Err(format!(
+                "max_delay_ms ({}) exceeds maximum ({MAX_ORACLE_RETRY_DELAY_MS})",
+                self.max_delay_ms
+            ));
+        }
+        if self.initial_delay_ms > self.max_delay_ms {
+            return Err(format!(
+                "initial_delay_ms ({}) must be <= max_delay_ms ({})",
+                self.initial_delay_ms, self.max_delay_ms
+            ));
+        }
+        if self.max_retry_after_ms > MAX_ORACLE_RETRY_AFTER_MS {
+            return Err(format!(
+                "max_retry_after_ms ({}) exceeds maximum ({MAX_ORACLE_RETRY_AFTER_MS})",
+                self.max_retry_after_ms
+            ));
+        }
+        Ok(())
+    }
+
+    /// Computes the Full-Jitter cooldown delay in milliseconds for 0-based `retry_attempt`
+    /// given `jitter_unit` in `[0.0, 1.0]` and an optional upstream `retry_after_ms` floor.
+    ///
+    /// Returns `None` when `retry_attempt >= max_retries_per_target` or when `retry_after_ms`
+    /// exceeds `max_retry_after_ms` (signaling immediate disqualification of the rate-limited target).
+    #[must_use]
+    pub fn compute_delay_ms(
+        &self,
+        retry_attempt: u32,
+        retry_after_ms: Option<u64>,
+        jitter_unit: f64,
+    ) -> Option<u64> {
+        if retry_attempt >= self.max_retries_per_target {
+            return None;
+        }
+        if let Some(hint_ms) = retry_after_ms
+            && hint_ms > self.max_retry_after_ms
+        {
+            return None;
+        }
+
+        let exp = 1_u64.checked_shl(retry_attempt.min(30)).unwrap_or(u64::MAX);
+        let ceiling = self
+            .initial_delay_ms
+            .saturating_mul(exp)
+            .min(self.max_delay_ms);
+        let scale = quantize_unit_ten_thousandths(jitter_unit);
+        let scaled = u128::from(ceiling)
+            .saturating_mul(u128::from(scale))
+            .saturating_add(5_000)
+            / 10_000;
+        let jittered = u64::try_from(scaled).unwrap_or(ceiling).min(ceiling);
+        Some(jittered.max(retry_after_ms.unwrap_or(0)))
+    }
+}
+
+const fn default_oracle_max_retries_per_target() -> u32 {
+    DEFAULT_ORACLE_MAX_RETRIES_PER_TARGET
+}
+
+const fn default_oracle_retry_initial_delay_ms() -> u64 {
+    DEFAULT_ORACLE_RETRY_INITIAL_DELAY_MS
+}
+
+const fn default_oracle_retry_max_delay_ms() -> u64 {
+    DEFAULT_ORACLE_RETRY_MAX_DELAY_MS
+}
+
+const fn default_oracle_max_retry_after_ms() -> u64 {
+    DEFAULT_ORACLE_MAX_RETRY_AFTER_MS
+}
+
+/// Default target raw byte size when compressing/normalizing images (`1 MiB`).
+pub const DEFAULT_ORACLE_TARGET_IMAGE_BYTES: usize = 1024 * 1024;
+
+/// Default hard raw byte ceiling for a single inlined image (`3 MiB`, <= `4 MiB` Base64).
+///
+/// Matches the weakest-link cross-provider inline image ceiling (Groq `4 MiB` Base64 / AWS Bedrock
+/// `5 MiB` Base64) so compiled images succeed uniformly across every upstream vendor.
+pub const DEFAULT_ORACLE_MAX_IMAGE_BYTES: usize = 3 * 1024 * 1024;
+
+/// Default hard raw byte ceiling for a single inlined PDF (`10 MiB`).
+pub const DEFAULT_ORACLE_MAX_PDF_BYTES: usize = 10 * 1024 * 1024;
+
+/// Default maximum page count for an inlined PDF (`100` pages — matches Anthropic & `OpenAI` ceilings).
+pub const DEFAULT_ORACLE_MAX_PDF_PAGES: usize = 100;
+
+/// Default hard raw byte ceiling for other inlined media such as audio/video (`10 MiB`).
+pub const DEFAULT_ORACLE_MAX_OTHER_MEDIA_BYTES: usize = 10 * 1024 * 1024;
+
+/// Default maximum number of inline binary attachments per single inference request (`10`).
+pub const DEFAULT_ORACLE_MAX_INLINE_BLOBS_PER_REQUEST: usize = 10;
+
+/// Default aggregate raw binary byte budget across all inline attachments in one request (`12 MiB`).
+pub const DEFAULT_ORACLE_MAX_INLINE_TOTAL_BYTES: usize = 12 * 1024 * 1024;
+
+/// Minimum allowed explicit override for [`MediaPolicy::max_image_edge_px`] (`64` px).
+pub const MIN_ORACLE_IMAGE_EDGE_PX: u32 = 64;
+
+/// Maximum allowed explicit override for [`MediaPolicy::max_image_edge_px`] (`8_192` px).
+pub const MAX_ORACLE_IMAGE_EDGE_PX: u32 = 8_192;
+
+/// Hard upper bound for [`MediaPolicy::max_image_bytes`] (`20 MiB`).
+pub const MAX_ORACLE_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+
+/// Hard upper bound for [`MediaPolicy::max_pdf_bytes`] (`50 MiB`).
+pub const MAX_ORACLE_PDF_BYTES: usize = 50 * 1024 * 1024;
+
+/// Hard upper bound for [`MediaPolicy::max_pdf_pages`] (`1_000` pages).
+pub const MAX_ORACLE_PDF_PAGES: usize = 1_000;
+
+/// Hard upper bound for [`MediaPolicy::max_other_media_bytes`] (`50 MiB`).
+pub const MAX_ORACLE_OTHER_MEDIA_BYTES: usize = 50 * 1024 * 1024;
+
+/// Hard upper bound for [`MediaPolicy::max_inline_blobs_per_request`] (`100`).
+pub const MAX_ORACLE_INLINE_BLOBS_PER_REQUEST: usize = 100;
+
+/// Hard upper bound for [`MediaPolicy::max_inline_total_bytes`] (`64 MiB`).
+pub const MAX_ORACLE_INLINE_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+
+/// Cross-provider multimodal compilation, compression, and request-budget policy shared by
+/// `OracleRouter` and `[oracle.media]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaPolicy {
+    /// Target raw byte size when compressing/normalizing images (`1 MiB` default).
+    #[serde(default = "default_oracle_target_image_bytes")]
+    pub target_image_bytes: usize,
+    /// Hard raw byte ceiling for any single inlined image (`3 MiB` default).
+    #[serde(default = "default_oracle_max_image_bytes")]
+    pub max_image_bytes: usize,
+    /// Optional explicit long-edge pixel cap overriding per-protocol sweet spots
+    /// (`None` default: Anthropic `1568px`, `OpenAI` / Gemini `2048px`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_image_edge_px: Option<u32>,
+    /// Hard raw byte ceiling for any single inlined PDF (`10 MiB` default).
+    #[serde(default = "default_oracle_max_pdf_bytes")]
+    pub max_pdf_bytes: usize,
+    /// Maximum page count for an inlined PDF (`100` default).
+    #[serde(default = "default_oracle_max_pdf_pages")]
+    pub max_pdf_pages: usize,
+    /// Hard raw byte ceiling for non-image, non-PDF inline media such as audio/video (`10 MiB` default).
+    #[serde(default = "default_oracle_max_other_media_bytes")]
+    pub max_other_media_bytes: usize,
+    /// Maximum inline binary attachments per single inference request (`10` default; `0` disables inline media).
+    #[serde(default = "default_oracle_max_inline_blobs_per_request")]
+    pub max_inline_blobs_per_request: usize,
+    /// Aggregate raw binary byte budget across all inline attachments in one request (`12 MiB` default).
+    #[serde(default = "default_oracle_max_inline_total_bytes")]
+    pub max_inline_total_bytes: usize,
+}
+
+impl Default for MediaPolicy {
+    fn default() -> Self {
+        Self {
+            target_image_bytes: DEFAULT_ORACLE_TARGET_IMAGE_BYTES,
+            max_image_bytes: DEFAULT_ORACLE_MAX_IMAGE_BYTES,
+            max_image_edge_px: None,
+            max_pdf_bytes: DEFAULT_ORACLE_MAX_PDF_BYTES,
+            max_pdf_pages: DEFAULT_ORACLE_MAX_PDF_PAGES,
+            max_other_media_bytes: DEFAULT_ORACLE_MAX_OTHER_MEDIA_BYTES,
+            max_inline_blobs_per_request: DEFAULT_ORACLE_MAX_INLINE_BLOBS_PER_REQUEST,
+            max_inline_total_bytes: DEFAULT_ORACLE_MAX_INLINE_TOTAL_BYTES,
+        }
+    }
+}
+
+impl MediaPolicy {
+    /// Validates all configured media compression and request-budget bounds.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.target_image_bytes == 0 {
+            return Err("target_image_bytes must be >= 1".to_owned());
+        }
+        if self.max_image_bytes == 0 || self.max_image_bytes > MAX_ORACLE_IMAGE_BYTES {
+            return Err(format!(
+                "max_image_bytes ({}) must be within 1..={MAX_ORACLE_IMAGE_BYTES}",
+                self.max_image_bytes
+            ));
+        }
+        if self.target_image_bytes > self.max_image_bytes {
+            return Err(format!(
+                "target_image_bytes ({}) must be <= max_image_bytes ({})",
+                self.target_image_bytes, self.max_image_bytes
+            ));
+        }
+        if let Some(edge) = self.max_image_edge_px
+            && !(MIN_ORACLE_IMAGE_EDGE_PX..=MAX_ORACLE_IMAGE_EDGE_PX).contains(&edge)
+        {
+            return Err(format!(
+                "max_image_edge_px ({edge}) must be within {MIN_ORACLE_IMAGE_EDGE_PX}..={MAX_ORACLE_IMAGE_EDGE_PX}"
+            ));
+        }
+        if self.max_pdf_bytes == 0 || self.max_pdf_bytes > MAX_ORACLE_PDF_BYTES {
+            return Err(format!(
+                "max_pdf_bytes ({}) must be within 1..={MAX_ORACLE_PDF_BYTES}",
+                self.max_pdf_bytes
+            ));
+        }
+        if self.max_pdf_pages == 0 || self.max_pdf_pages > MAX_ORACLE_PDF_PAGES {
+            return Err(format!(
+                "max_pdf_pages ({}) must be within 1..={MAX_ORACLE_PDF_PAGES}",
+                self.max_pdf_pages
+            ));
+        }
+        if self.max_other_media_bytes == 0
+            || self.max_other_media_bytes > MAX_ORACLE_OTHER_MEDIA_BYTES
+        {
+            return Err(format!(
+                "max_other_media_bytes ({}) must be within 1..={MAX_ORACLE_OTHER_MEDIA_BYTES}",
+                self.max_other_media_bytes
+            ));
+        }
+        if self.max_inline_blobs_per_request > MAX_ORACLE_INLINE_BLOBS_PER_REQUEST {
+            return Err(format!(
+                "max_inline_blobs_per_request ({}) exceeds maximum ({MAX_ORACLE_INLINE_BLOBS_PER_REQUEST})",
+                self.max_inline_blobs_per_request
+            ));
+        }
+        if self.max_inline_total_bytes > MAX_ORACLE_INLINE_TOTAL_BYTES {
+            return Err(format!(
+                "max_inline_total_bytes ({}) exceeds maximum ({MAX_ORACLE_INLINE_TOTAL_BYTES})",
+                self.max_inline_total_bytes
+            ));
+        }
+        Ok(())
+    }
+}
+
+const fn default_oracle_target_image_bytes() -> usize {
+    DEFAULT_ORACLE_TARGET_IMAGE_BYTES
+}
+
+const fn default_oracle_max_image_bytes() -> usize {
+    DEFAULT_ORACLE_MAX_IMAGE_BYTES
+}
+
+const fn default_oracle_max_pdf_bytes() -> usize {
+    DEFAULT_ORACLE_MAX_PDF_BYTES
+}
+
+const fn default_oracle_max_pdf_pages() -> usize {
+    DEFAULT_ORACLE_MAX_PDF_PAGES
+}
+
+const fn default_oracle_max_other_media_bytes() -> usize {
+    DEFAULT_ORACLE_MAX_OTHER_MEDIA_BYTES
+}
+
+const fn default_oracle_max_inline_blobs_per_request() -> usize {
+    DEFAULT_ORACLE_MAX_INLINE_BLOBS_PER_REQUEST
+}
+
+const fn default_oracle_max_inline_total_bytes() -> usize {
+    DEFAULT_ORACLE_MAX_INLINE_TOTAL_BYTES
+}
+
+fn quantize_unit_ten_thousandths(unit: f64) -> u16 {
+    if !unit.is_finite() || unit <= 0.0 {
+        return 0;
+    }
+    if unit >= 1.0 {
+        return 10_000;
+    }
+    let mut lo = 0_u16;
+    let mut hi = 10_000_u16;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if f64::from(mid) / 10_000.0 <= unit {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
+
 /// Structured outcome of a successful live connectivity probe (`oracle.probe`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbeReport {

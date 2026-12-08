@@ -28,6 +28,7 @@ pub(crate) struct BotCompactionDeps<'a> {
     pub(crate) max_context_tokens: usize,
     pub(crate) watermark_pct: u8,
     pub(crate) min_recent_steps: usize,
+    pub(crate) media_pruned_through_id: u64,
     pub(crate) infer: &'a InferCaller,
     pub(crate) events: &'a dyn EventStore,
     pub(crate) bots: &'a dyn BotStore,
@@ -107,8 +108,14 @@ pub(crate) async fn compact_bot_now(
     record.compacted_summary = Some(trimmed.to_owned());
     record.updated_at = record.updated_at.max(now);
 
-    rebuild_bot_items_after_compaction(&mut ctx.items, record, &history[cut_len..], deps.blobs)
-        .await;
+    rebuild_bot_items_after_compaction(
+        &mut ctx.items,
+        record,
+        &history[cut_len..],
+        deps.media_pruned_through_id,
+        deps.blobs,
+    )
+    .await;
 
     deps.telemetry.record(TelemetryEntry::Trace {
         kind: "bot.compacted".to_owned(),

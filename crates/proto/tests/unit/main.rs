@@ -13,6 +13,7 @@ mod event;
 mod extension;
 mod id;
 mod identity;
+mod oracle;
 mod policy;
 mod skill;
 mod wire;

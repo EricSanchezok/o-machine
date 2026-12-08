@@ -4,7 +4,7 @@
 
 //! `KernelError`, `StoreErrorKind`, and `OracleErrorKind` classification, codes, and retryability.
 
-use kernel::{KernelError, OracleErrorKind, StoreErrorKind};
+use kernel::{KernelError, OracleErrorKind, RecoveryClass, StoreErrorKind};
 use proto::{BlobId, BotId, SourceId};
 
 use crate::TestResult;
@@ -18,6 +18,10 @@ fn error_codes_and_retryability_match_failure_semantics() -> TestResult {
         "HTTP 429 quota exceeded",
     );
     assert_eq!(rate_limited.code(), "oracle_rate_limited");
+    assert_eq!(
+        rate_limited.oracle_recovery_class(),
+        Some(RecoveryClass::Transient)
+    );
     assert!(rate_limited.is_retryable());
     assert!(!rate_limited.is_context_overflow());
 
@@ -26,13 +30,47 @@ fn error_codes_and_retryability_match_failure_semantics() -> TestResult {
         "prompt tokens 210000 > 200000",
     );
     assert_eq!(overflow.code(), "oracle_context_overflow");
+    assert_eq!(
+        overflow.oracle_recovery_class(),
+        Some(RecoveryClass::ContextHealing)
+    );
     assert!(!overflow.is_retryable());
     assert!(overflow.is_context_overflow());
 
     let mid_stream =
         KernelError::oracle(OracleErrorKind::StreamInterrupted, "peer reset after delta");
     assert_eq!(mid_stream.code(), "oracle_stream_interrupted");
+    assert_eq!(
+        mid_stream.oracle_recovery_class(),
+        Some(RecoveryClass::Terminal)
+    );
     assert!(!mid_stream.is_retryable());
+
+    let truncated = KernelError::oracle(
+        OracleErrorKind::OutputTruncated,
+        "max_tokens hit during call",
+    );
+    assert_eq!(truncated.code(), "oracle_output_truncated");
+    assert_eq!(
+        truncated.oracle_recovery_class(),
+        Some(RecoveryClass::Terminal)
+    );
+    assert!(!truncated.is_retryable());
+
+    let filtered = KernelError::oracle(
+        OracleErrorKind::ContentFiltered,
+        "blocked by vendor safety filter",
+    );
+    assert_eq!(filtered.code(), "oracle_content_filtered");
+    assert_eq!(
+        filtered.oracle_recovery_class(),
+        Some(RecoveryClass::Terminal)
+    );
+    assert!(!filtered.is_retryable());
+
+    assert_eq!(RecoveryClass::Transient.as_str(), "transient");
+    assert_eq!(RecoveryClass::ContextHealing.as_str(), "context_healing");
+    assert_eq!(RecoveryClass::Terminal.as_str(), "terminal");
 
     let store_transient = KernelError::store(StoreErrorKind::Unavailable, "pg pool timed out");
     assert_eq!(store_transient.code(), "store_unavailable");

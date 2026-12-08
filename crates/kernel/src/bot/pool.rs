@@ -180,6 +180,7 @@ pub struct BotPool {
     shutdown: CancelToken,
     semaphore: Arc<Semaphore>,
     active: Mutex<HashMap<BotId, BotSlot>>,
+    media_watermarks: Mutex<HashMap<BotId, u64>>,
     pending_idempotency: Mutex<HashMap<(BotId, String), IdempotencyState>>,
     roster_cache: RwLock<Arc<[BotSummary]>>,
     tasks: Mutex<JoinSet<()>>,
@@ -217,6 +218,7 @@ impl BotPool {
             shutdown: init.shutdown,
             semaphore: Arc::new(Semaphore::new(permits)),
             active: Mutex::new(HashMap::new()),
+            media_watermarks: Mutex::new(HashMap::new()),
             pending_idempotency: Mutex::new(HashMap::new()),
             roster_cache: RwLock::new(Arc::from([])),
             tasks: Mutex::new(JoinSet::new()),
@@ -761,6 +763,10 @@ impl BotPool {
             cancel.cancel();
         }
         self.release_pending_idempotency_for_bot(bot_id);
+        self.media_watermarks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(bot_id);
 
         let now = self.clock.now_ms();
         self.bots
@@ -1011,6 +1017,7 @@ impl BotPool {
             record,
             current_hop: 0,
             max_context_tokens: model_spec.max_context_tokens,
+            media_pruned_through_id: 0,
             turn_abort: turn_abort.clone(),
         };
 
@@ -1026,7 +1033,7 @@ impl BotPool {
             .bot_group_instructions_for(&host.record.policy);
         let skills = self.skills.summaries_for_policy(Some(&host.record.policy));
 
-        let mut ctx = build_bot_context(BotContextBuild {
+        let (mut ctx, next_media_watermark) = build_bot_context(BotContextBuild {
             record: &host.record,
             model: &model_spec,
             group_instructions: &group_instructions,
@@ -1035,6 +1042,9 @@ impl BotPool {
             max_static_bytes: cfg.max_static_slot_bytes,
             hooks: self.hooks.as_ref(),
             max_dynamic_bytes: cfg.max_dynamic_hook_bytes,
+            media_pruned_through_id: self.media_watermark(bot_id),
+            media_cache_ttl_ms: i64::try_from(cfg.media_cache_ttl.as_millis()).unwrap_or(i64::MAX),
+            media_keep_recent_turns: cfg.media_keep_recent_turns,
             turn_start_id,
             initial_events: &initial_events,
             now_ms: self.clock.now_ms(),
@@ -1045,6 +1055,8 @@ impl BotPool {
             clock: self.clock.as_ref(),
         })
         .await?;
+        self.record_media_watermark(bot_id, next_media_watermark);
+        host.media_pruned_through_id = next_media_watermark;
 
         let bot_specs = self.capabilities.bot_capabilities_for(&host.record.policy);
         let bot_policy = host.record.policy.clone();
@@ -1068,6 +1080,27 @@ impl BotPool {
 
         self.publish_bot_status(&host.record, BotStatus::Running, None);
         run_turn(&deps, &mut host, inbox, &mut ctx, turn_abort).await
+    }
+
+    fn media_watermark(&self, bot_id: &BotId) -> u64 {
+        self.media_watermarks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(bot_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn record_media_watermark(&self, bot_id: &BotId, watermark: u64) {
+        if watermark == 0 {
+            return;
+        }
+        let mut map = self
+            .media_watermarks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = map.entry(bot_id.clone()).or_insert(0);
+        *entry = (*entry).max(watermark);
     }
 
     async fn persist_unexecuted_envelopes(&self, bot_id: &BotId, envelopes: Vec<Envelope>) {
@@ -1459,6 +1492,7 @@ struct BotTurnHost<'a> {
     record: BotRecord,
     current_hop: u8,
     max_context_tokens: usize,
+    media_pruned_through_id: u64,
     turn_abort: CancelToken,
 }
 
@@ -1612,6 +1646,7 @@ impl TurnHost for BotTurnHost<'_> {
                 max_context_tokens: self.max_context_tokens,
                 watermark_pct: self.cfg.bot_compaction_watermark_pct,
                 min_recent_steps: self.cfg.bot_min_recent_steps,
+                media_pruned_through_id: self.media_pruned_through_id,
                 infer: &self.pool.infer,
                 events: self.pool.events.as_ref(),
                 bots: self.pool.bots.as_ref(),
@@ -1642,6 +1677,7 @@ impl TurnHost for BotTurnHost<'_> {
                 max_context_tokens: self.max_context_tokens,
                 watermark_pct: 100,
                 min_recent_steps: 1,
+                media_pruned_through_id: self.media_pruned_through_id,
                 infer: &self.pool.infer,
                 events: self.pool.events.as_ref(),
                 bots: self.pool.bots.as_ref(),

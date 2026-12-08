@@ -411,17 +411,17 @@ async fn context_overflow_heals_via_same_model_emergency_compact_then_falls_back
     assert_eq!(rec2.status_note.as_deref(), Some("healed via trim"));
     let traces = h
         .telemetry
-        .query_traces(0, i64::MAX, Some("runtime.context_overflow_"), 16)
+        .query_traces(0, i64::MAX, Some("runtime.recovery"), 16)
         .await?;
-    assert!(
-        traces
-            .iter()
-            .any(|t| t.kind == "runtime.context_overflow_compacted")
-    );
-    assert!(
-        traces
-            .iter()
-            .any(|t| t.kind == "runtime.context_overflow_trimmed")
-    );
+    assert!(traces.iter().any(|t| {
+        t.kind == "runtime.recovery"
+            && t.payload["class"] == "context_healing"
+            && t.payload["stage"] == "emergency_compact"
+    }));
+    assert!(traces.iter().any(|t| {
+        t.kind == "runtime.recovery"
+            && t.payload["class"] == "context_healing"
+            && t.payload["stage"] == "deterministic_trim"
+    }));
     Ok(())
 }

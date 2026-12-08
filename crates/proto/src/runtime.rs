@@ -18,6 +18,12 @@ pub const DEFAULT_SIGNAL_MAX_HOPS: u8 = 4;
 /// Default sliding 60-second custom `signal.emit` cap per extension (`600` = 10/sec; `0` disables).
 pub const DEFAULT_SIGNAL_MAX_EMITS_PER_MINUTE: u32 = 600;
 
+/// Default prompt-cache TTL horizon in milliseconds before cold-cache historical media pruning activates (`5 mins`; `0` disables).
+pub const DEFAULT_MEDIA_CACHE_TTL_MS: u64 = 300_000;
+
+/// Default number of recent completed turns protected from cold-cache historical media pruning (`2`).
+pub const DEFAULT_MEDIA_KEEP_RECENT_TURNS: usize = 2;
+
 /// Maximum number of `ext:<id>:*` static prompt slots a single extension may maintain.
 pub const MAX_SLOTS_PER_EXTENSION: usize = 16;
 
@@ -34,6 +40,14 @@ const fn default_signal_max_hops() -> u8 {
 
 const fn default_signal_max_emits_per_minute() -> u32 {
     DEFAULT_SIGNAL_MAX_EMITS_PER_MINUTE
+}
+
+const fn default_media_cache_ttl_ms() -> u64 {
+    DEFAULT_MEDIA_CACHE_TTL_MS
+}
+
+const fn default_media_keep_recent_turns() -> usize {
+    DEFAULT_MEDIA_KEEP_RECENT_TURNS
 }
 
 /// Host- or extension-configured static system-prompt block rendered in `Zone 0C` / `Zone B0D`
@@ -177,6 +191,12 @@ pub struct RuntimeConfigView {
     pub foreground_min_recent_groups: usize,
     /// Retention horizon in milliseconds for unpinned ephemeral blobs.
     pub ephemeral_blob_ttl_ms: u64,
+    /// Prompt-cache TTL horizon in milliseconds before cold-cache historical media pruning activates (`0` disables).
+    #[serde(default = "default_media_cache_ttl_ms")]
+    pub media_cache_ttl_ms: u64,
+    /// Number of recent completed turns whose media stay inline during cold-cache pruning.
+    #[serde(default = "default_media_keep_recent_turns")]
+    pub media_keep_recent_turns: usize,
     /// Maximum non-`Closed` `BotSummary` entries cached for Foreground's `Zone 3B`.
     pub bot_roster_size: usize,
     /// Bounded `PriorityInbox` depth for newly awakened `Bot`s.
@@ -239,6 +259,12 @@ pub struct RuntimeConfigPatch {
     pub foreground_min_recent_groups: Option<usize>,
     /// Updates ephemeral blob retention TTL in milliseconds.
     pub ephemeral_blob_ttl_ms: Option<u64>,
+    /// Updates prompt-cache TTL horizon in milliseconds for cold-cache historical media pruning (`0` disables).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_cache_ttl_ms: Option<u64>,
+    /// Updates number of recent completed turns whose media stay inline during cold-cache pruning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_keep_recent_turns: Option<usize>,
     /// Updates cached active `Bot` roster size.
     pub bot_roster_size: Option<usize>,
     /// Updates `PriorityInbox` depth for newly awakened `Bot`s.
@@ -314,6 +340,12 @@ impl RuntimeConfigPatch {
         }
         if let Some(v) = next.ephemeral_blob_ttl_ms {
             self.ephemeral_blob_ttl_ms = Some(v);
+        }
+        if let Some(v) = next.media_cache_ttl_ms {
+            self.media_cache_ttl_ms = Some(v);
+        }
+        if let Some(v) = next.media_keep_recent_turns {
+            self.media_keep_recent_turns = Some(v);
         }
         if let Some(v) = next.bot_roster_size {
             self.bot_roster_size = Some(v);

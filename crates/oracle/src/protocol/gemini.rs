@@ -5,10 +5,10 @@
 //! Google Gemini streaming protocol driver (`:streamGenerateContent?alt=sse`) using header-based
 //! `x-goog-api-key` auth, native `inlineData` multimodal parts, and `thoughtSignature` round-trip.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use kernel::oracle::{FinishReason, InferDelta, InferOutcome, InferRequest};
-use kernel::store::BlobStore;
 use kernel::{KernelError, OracleErrorKind};
 use proto::Value;
 use proto::capability::CapabilityCall;
@@ -19,19 +19,19 @@ use serde_json::json;
 
 use super::{
     DispatchTarget, PreparedHttpRequest, SseAccumulator, TokenCounts, build_call_name_index,
-    build_endpoint_url, classify_sse_stream_error, concat_system_text, deep_merge_extra,
-    insert_header, normalize_finish_reason, push_coalesced_role_parts,
+    build_endpoint_url, concat_system_text, deep_merge_extra, insert_header,
+    normalize_finish_reason, push_coalesced_role_parts,
 };
-use crate::config::WireProtocol;
-use crate::media::{ResolvedPart, encode_base64, materialize_parts};
+use crate::error::{StreamErrorPayload, classify_stream_error};
+use crate::media::{RequestMediaPlan, ResolvedPart, encode_base64};
 use crate::sse::SseEvent;
 
 static GEMINI_CALL_SEQ: AtomicU64 = AtomicU64::new(1);
 
-pub(crate) async fn build_request(
+pub(crate) fn build_request(
     target: &DispatchTarget<'_>,
     req: InferRequest<'_>,
-    blobs: &dyn BlobStore,
+    media: &RequestMediaPlan,
 ) -> kernel::Result<PreparedHttpRequest> {
     let suffix = format!("/models/{}:streamGenerateContent?alt=sse", target.model_id);
     let url = build_endpoint_url(&target.provider.base_url, &suffix)?;
@@ -42,17 +42,10 @@ pub(crate) async fn build_request(
 
     let call_names = build_call_name_index(&req.context.items);
     let mut contents: Vec<(String, Vec<Value>)> = Vec::new();
-    for item in &req.context.items {
+    for (item_idx, item) in req.context.items.iter().enumerate() {
         match item {
             EventKind::User { parts } => {
-                let resolved = materialize_parts(
-                    parts,
-                    blobs,
-                    target.model_spec,
-                    WireProtocol::Gemini,
-                    target.max_inline_blob_bytes,
-                )
-                .await?;
+                let resolved = media.resolve_parts(item_idx, parts);
                 push_coalesced_role_parts(&mut contents, "user", encode_parts(&resolved));
             }
             EventKind::Assistant(turn) => {
@@ -66,17 +59,10 @@ pub(crate) async fn build_request(
                 parts,
                 is_error,
             } => {
-                let resolved = materialize_parts(
-                    parts,
-                    blobs,
-                    target.model_spec,
-                    WireProtocol::Gemini,
-                    target.max_inline_blob_bytes,
-                )
-                .await?;
+                let resolved = media.resolve_parts(item_idx, parts);
                 let fn_name = call_names.get(call_id.as_str()).copied().unwrap_or("tool");
                 let resp_part = encode_function_response(call_id, fn_name, &resolved, *is_error);
-                push_coalesced_role_parts(&mut contents, "user", resp_part);
+                push_coalesced_role_parts(&mut contents, "user", vec![resp_part]);
             }
         }
     }
@@ -203,38 +189,70 @@ fn encode_model_turn(turn: &AssistantTurn) -> Vec<Value> {
     parts
 }
 
+/// Encodes a single Gemini `functionResponse` part using official nested `functionResponse.parts`
+/// + `{"$ref": displayName}` links so parallel tool calls maintain strict 1:1 `functionCall` parity.
+// Source: Google Gemini API Multimodal Function Responses —
+// https://ai.google.dev/gemini-api/docs/function-calling
+// Derived: nesting `inlineData` inside `functionResponse.parts` guarantees 1:1 part count parity
+// across parallel tool calls instead of emitting rejected sibling `inlineData` parts.
 fn encode_function_response(
     call_id: &str,
     fn_name: &str,
     resolved: &[ResolvedPart],
     is_error: bool,
-) -> Vec<Value> {
+) -> Value {
     let mut text_lines = Vec::new();
-    let mut binary_extras = Vec::new();
-    for part in resolved {
+    let mut nested_parts = Vec::new();
+    let mut attachment_refs = Vec::new();
+    let mut used_names = HashSet::new();
+
+    for (idx, part) in resolved.iter().enumerate() {
         match part {
             ResolvedPart::Text(text) => text_lines.push(text.as_str()),
-            ResolvedPart::Binary { mime, bytes, .. } => binary_extras.push(json!({
-                "inlineData": { "mimeType": mime, "data": encode_base64(bytes) }
-            })),
+            ResolvedPart::Binary { mime, name, bytes } => {
+                let display_name = unique_display_name(name.as_deref(), idx, &mut used_names);
+                attachment_refs.push(json!({ "$ref": display_name }));
+                nested_parts.push(json!({
+                    "inlineData": {
+                        "mimeType": mime,
+                        "displayName": display_name,
+                        "data": encode_base64(bytes),
+                    }
+                }));
+            }
         }
     }
-    let output_text = text_lines.join("\n");
-    let response_payload = if is_error {
-        json!({ "error": output_text })
-    } else {
-        json!({ "result": output_text })
-    };
 
-    let mut out = vec![json!({
-        "functionResponse": {
-            "id": call_id,
-            "name": fn_name,
-            "response": response_payload,
-        }
-    })];
-    out.extend(binary_extras);
-    out
+    let output_text = text_lines.join("\n");
+    let mut response_obj = serde_json::Map::new();
+    let payload_key = if is_error { "error" } else { "result" };
+    response_obj.insert(payload_key.to_owned(), Value::String(output_text));
+    if !attachment_refs.is_empty() {
+        response_obj.insert("attachments".to_owned(), Value::Array(attachment_refs));
+    }
+
+    let mut fn_resp = serde_json::Map::new();
+    fn_resp.insert("id".to_owned(), json!(call_id));
+    fn_resp.insert("name".to_owned(), json!(fn_name));
+    fn_resp.insert("response".to_owned(), Value::Object(response_obj));
+    if !nested_parts.is_empty() {
+        fn_resp.insert("parts".to_owned(), Value::Array(nested_parts));
+    }
+
+    json!({ "functionResponse": Value::Object(fn_resp) })
+}
+
+fn unique_display_name(raw: Option<&str>, idx: usize, used: &mut HashSet<String>) -> String {
+    let base = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| format!("attachment_{idx}"), str::to_owned);
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let unique = format!("{idx}_{base}");
+    used.insert(unique.clone());
+    unique
 }
 
 fn effort_to_gemini_budget(effort: &str) -> u32 {
@@ -293,8 +311,16 @@ impl SseAccumulator for GeminiAccumulator {
         })?;
 
         if let Some(err_obj) = chunk.error {
-            let msg = err_obj.message.unwrap_or_else(|| trimmed.to_owned());
-            return Err(classify_sse_stream_error(msg));
+            let msg = err_obj.message.as_deref().unwrap_or(trimmed);
+            return Err(classify_stream_error(
+                &self.vendor,
+                StreamErrorPayload {
+                    status: err_obj.code,
+                    code: None,
+                    kind: err_obj.status.as_deref(),
+                    message: msg,
+                },
+            ));
         }
 
         if let Some(usage) = chunk.usage_metadata {
@@ -410,6 +436,10 @@ struct GeminiChunk {
 
 #[derive(Deserialize)]
 struct GeminiError {
+    #[serde(default)]
+    code: Option<u16>,
+    #[serde(default)]
+    status: Option<String>,
     #[serde(default)]
     message: Option<String>,
 }

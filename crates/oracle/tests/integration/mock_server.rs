@@ -271,3 +271,56 @@ async fn write_http_response(stream: &mut TcpStream, resp: MockResponse) -> std:
         stream.flush().await
     }
 }
+
+pub(crate) fn sample_png_bytes(width: u32, height: u32) -> Vec<u8> {
+    use image::codecs::png::PngEncoder;
+    use image::{ImageEncoder as _, Rgba, RgbaImage};
+
+    let img = RgbaImage::from_fn(width, height, |x, y| {
+        Rgba([
+            u8::try_from((x * 17) % 256).unwrap_or(0),
+            u8::try_from((y * 29) % 256).unwrap_or(0),
+            120,
+            255,
+        ])
+    });
+    let mut out = Vec::new();
+    let _ = PngEncoder::new(&mut out).write_image(
+        img.as_raw(),
+        width,
+        height,
+        image::ExtendedColorType::Rgba8,
+    );
+    out
+}
+
+pub(crate) fn sample_pdf_bytes(page_count: usize) -> Vec<u8> {
+    use lopdf::{Dictionary, Document, Object, Stream};
+
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let mut kids = Vec::with_capacity(page_count);
+    for _ in 0..page_count {
+        let content_id = doc.add_object(Stream::new(Dictionary::new(), b"BT ET".to_vec()));
+        let mut page = Dictionary::new();
+        page.set("Type", "Page");
+        page.set("Parent", pages_id);
+        page.set("Contents", content_id);
+        kids.push(Object::Reference(doc.add_object(page)));
+    }
+    let mut pages = Dictionary::new();
+    pages.set("Type", "Pages");
+    pages.set("Kids", kids);
+    pages.set("Count", i64::try_from(page_count).unwrap_or(0));
+    doc.objects.insert(pages_id, Object::Dictionary(pages));
+
+    let mut catalog = Dictionary::new();
+    catalog.set("Type", "Catalog");
+    catalog.set("Pages", pages_id);
+    let catalog_id = doc.add_object(catalog);
+    doc.trailer.set("Root", catalog_id);
+
+    let mut out = Vec::new();
+    let _ = doc.save_to(&mut out);
+    out
+}
