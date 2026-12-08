@@ -8,12 +8,13 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use kernel::oracle::{Context, FinishReason, InferRequest, Oracle as _};
+use kernel::oracle::{Context, FinishReason, InferRequest};
 use kernel::store::{BlobMeta, BlobStore};
 use kernel::{CancelToken, KernelError, OracleErrorKind, StoreErrorKind};
 use proto::BlobId;
 use proto::event::{BlobData, EventKind, Part};
 pub use proto::oracle::ProbeReport;
+use proto::oracle::RetryPolicy;
 
 use crate::router::OracleRouter;
 
@@ -80,7 +81,16 @@ impl OracleRouter {
                 child_cancel.cancel();
                 return Err(KernelError::Cancelled);
             }
-            timed = tokio::time::timeout(timeout, self.infer(req, &blobs, &child_cancel, &|_| {})) => {
+            timed = tokio::time::timeout(
+                timeout,
+                self.infer_with_retry_policy(
+                    req,
+                    &blobs,
+                    &child_cancel,
+                    &|_| {},
+                    Some(RetryPolicy::disabled()),
+                ),
+            ) => {
                 if let Ok(inner) = timed {
                     inner
                 } else {

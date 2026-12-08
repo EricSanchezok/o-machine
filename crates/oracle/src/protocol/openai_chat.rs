@@ -19,10 +19,11 @@ use serde_json::json;
 
 use super::{
     DispatchTarget, PreparedHttpRequest, SseAccumulator, TokenCounts, build_endpoint_url,
-    classify_sse_stream_error, concat_system_text, deep_merge_extra, format_tool_result_text,
-    insert_header, normalize_finish_reason, parse_tool_args,
+    concat_system_text, deep_merge_extra, format_tool_result_text, insert_header,
+    normalize_finish_reason, parse_tool_args,
 };
 use crate::config::WireProtocol;
+use crate::error::{StreamErrorPayload, classify_stream_error};
 use crate::media::{ResolvedPart, encode_base64, materialize_parts};
 use crate::sse::SseEvent;
 
@@ -267,8 +268,22 @@ impl SseAccumulator for OpenAiChatAccumulator {
         })?;
 
         if let Some(err_obj) = chunk.error {
-            let msg = err_obj.message.unwrap_or_else(|| trimmed.to_owned());
-            return Err(classify_sse_stream_error(msg));
+            let status = err_obj
+                .code
+                .as_ref()
+                .and_then(Value::as_u64)
+                .and_then(|n| u16::try_from(n).ok());
+            let code = err_obj.code.as_ref().and_then(Value::as_str);
+            let msg = err_obj.message.as_deref().unwrap_or(trimmed);
+            return Err(classify_stream_error(
+                &self.vendor,
+                StreamErrorPayload {
+                    status,
+                    code,
+                    kind: err_obj.kind.as_deref(),
+                    message: msg,
+                },
+            ));
         }
 
         if let Some(usage) = chunk.usage {
@@ -408,6 +423,10 @@ struct ChatChunk {
 
 #[derive(Deserialize)]
 struct ChatError {
+    #[serde(default)]
+    code: Option<Value>,
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
     #[serde(default)]
     message: Option<String>,
 }

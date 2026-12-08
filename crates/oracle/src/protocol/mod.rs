@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use kernel::oracle::{FinishReason, InferDelta, InferOutcome, InferRequest, ModelSpec};
 use kernel::store::BlobStore;
 use kernel::telemetry::Usage;
-use kernel::{CancelToken, KernelError, OracleErrorKind};
+use kernel::{CancelToken, KernelError, OracleErrorKind, RecoveryClass};
 use proto::event::{EventKind, Part};
 use proto::{Map, Value};
 use reqwest::Url;
@@ -24,7 +24,7 @@ use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde_json::json;
 
 use crate::config::{ModelPricing, ProviderConfig, WireProtocol};
-use crate::error::{classify_http_error, classify_reqwest_error, is_context_overflow};
+use crate::error::{classify_http_error, classify_reqwest_error};
 use crate::sse::{SseDecoder, SseEvent};
 
 pub(crate) struct DispatchTarget<'a> {
@@ -328,13 +328,15 @@ fn dispatch_event<A: SseAccumulator>(
     };
     if let Err(err) = acc.on_event(event, &mut emit) {
         let adjusted = match err {
-            KernelError::Oracle {
-                kind: OracleErrorKind::Unavailable,
-                message,
-            } if emitted_any_delta.load(Ordering::Acquire) => KernelError::Oracle {
-                kind: OracleErrorKind::StreamInterrupted,
-                message,
-            },
+            KernelError::Oracle { kind, message }
+                if emitted_any_delta.load(Ordering::Acquire)
+                    && kind.recovery_class() == RecoveryClass::Transient =>
+            {
+                KernelError::Oracle {
+                    kind: OracleErrorKind::StreamInterrupted,
+                    message,
+                }
+            }
             other => other,
         };
         *stream_err = Some(adjusted);
@@ -419,17 +421,6 @@ fn deep_merge_map(dst: &mut Map<String, Value>, src: &Map<String, Value>) {
             dst.insert(key.clone(), val.clone());
         }
     }
-}
-
-/// Classifies an in-stream provider error payload symmetrically across all wire protocols.
-pub(crate) fn classify_sse_stream_error(message: impl Into<String>) -> KernelError {
-    let msg = message.into();
-    let kind = if is_context_overflow(&msg) {
-        OracleErrorKind::ContextOverflow
-    } else {
-        OracleErrorKind::Unavailable
-    };
-    KernelError::oracle(kind, msg)
 }
 
 /// Normalizes vendor finish reasons symmetrically across all wire protocols so tool calls returned

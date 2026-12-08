@@ -19,10 +19,11 @@ use serde_json::json;
 
 use super::{
     DispatchTarget, PreparedHttpRequest, SseAccumulator, TokenCounts, build_endpoint_url,
-    classify_sse_stream_error, concat_system_text, deep_merge_extra, format_tool_result_text,
-    insert_header, normalize_finish_reason, parse_tool_args,
+    concat_system_text, deep_merge_extra, format_tool_result_text, insert_header,
+    normalize_finish_reason, parse_tool_args,
 };
 use crate::config::WireProtocol;
+use crate::error::{StreamErrorPayload, classify_stream_error};
 use crate::media::{ResolvedPart, encode_base64, materialize_parts};
 use crate::sse::SseEvent;
 
@@ -363,14 +364,28 @@ impl SseAccumulator for OpenAiResponsesAccumulator {
                 }
             }
             "response.failed" | "error" => {
-                let msg = parsed
+                let err_obj = parsed
                     .response
                     .as_ref()
                     .and_then(|r| r.error.as_ref())
-                    .or(parsed.error.as_ref())
-                    .and_then(|e| e.message.as_deref())
-                    .unwrap_or(trimmed);
-                return Err(classify_sse_stream_error(msg));
+                    .or(parsed.error.as_ref());
+                let (code, kind, msg) = match err_obj {
+                    Some(err) => (
+                        err.code.as_deref(),
+                        err.kind.as_deref(),
+                        err.message.as_deref().unwrap_or(trimmed),
+                    ),
+                    None => (None, None, trimmed),
+                };
+                return Err(classify_stream_error(
+                    &self.vendor,
+                    StreamErrorPayload {
+                        status: None,
+                        code,
+                        kind,
+                        message: msg,
+                    },
+                ));
             }
             _ => {}
         }
@@ -486,6 +501,10 @@ struct IncompleteDetails {
 
 #[derive(Deserialize)]
 struct ResponsesError {
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
     #[serde(default)]
     message: Option<String>,
 }

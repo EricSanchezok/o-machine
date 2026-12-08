@@ -19,10 +19,11 @@ use serde_json::json;
 
 use super::{
     DispatchTarget, PreparedHttpRequest, SseAccumulator, TokenCounts, build_endpoint_url,
-    classify_sse_stream_error, concat_system_text, deep_merge_extra, insert_header,
-    normalize_finish_reason, parse_tool_args, push_coalesced_role_parts,
+    concat_system_text, deep_merge_extra, insert_header, normalize_finish_reason, parse_tool_args,
+    push_coalesced_role_parts,
 };
 use crate::config::WireProtocol;
+use crate::error::{StreamErrorPayload, classify_stream_error};
 use crate::media::{ResolvedPart, encode_base64, materialize_parts};
 use crate::sse::SseEvent;
 
@@ -387,11 +388,22 @@ impl SseAccumulator for AnthropicAccumulator {
                 }
             }
             "error" => {
-                let msg = parsed
-                    .error
-                    .and_then(|e| e.message)
-                    .unwrap_or_else(|| trimmed.to_owned());
-                return Err(classify_sse_stream_error(msg));
+                let (kind, msg) = match parsed.error.as_ref() {
+                    Some(err) => (
+                        err.kind.as_deref(),
+                        err.message.as_deref().unwrap_or(trimmed),
+                    ),
+                    None => (None, trimmed),
+                };
+                return Err(classify_stream_error(
+                    &self.vendor,
+                    StreamErrorPayload {
+                        status: None,
+                        code: None,
+                        kind,
+                        message: msg,
+                    },
+                ));
             }
             _ => {}
         }
@@ -534,6 +546,8 @@ struct AnthropicUsage {
 
 #[derive(Deserialize)]
 struct AnthropicError {
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
     #[serde(default)]
     message: Option<String>,
 }

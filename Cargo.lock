@@ -2091,6 +2091,7 @@ dependencies = [
  "httpdate",
  "kernel",
  "proto",
+ "rand 0.10.4",
  "reqwest",
  "serde",
  "serde_json",

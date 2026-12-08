@@ -13,6 +13,19 @@ use reqwest::header::HeaderMap;
 
 const MAX_ERROR_BODY_CHARS: usize = 512;
 
+/// Structured vendor error frame parsed from an SSE stream across all four wire protocols.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StreamErrorPayload<'a> {
+    /// Optional numeric HTTP/status code embedded in the JSON error object (e.g. Gemini `code: 429`).
+    pub status: Option<u16>,
+    /// Optional machine error code (e.g. `OpenAI` `"rate_limit_exceeded"`, `"context_length_exceeded"`).
+    pub code: Option<&'a str>,
+    /// Optional vendor error type or status token (e.g. Anthropic `"overloaded_error"`, Gemini `"RESOURCE_EXHAUSTED"`).
+    pub kind: Option<&'a str>,
+    /// Human-readable error message (or raw trimmed frame when structured message is absent).
+    pub message: &'a str,
+}
+
 /// Classifies an upstream non-2xx HTTP response into a machine-actionable [`KernelError::Oracle`].
 pub fn classify_http_error(
     provider: &str,
@@ -36,6 +49,88 @@ pub fn classify_http_error(
     KernelError::oracle(
         kind,
         format!("provider '{provider}' HTTP {code}: {summary}"),
+    )
+}
+
+/// Classifies a structured vendor error frame received inside an SSE stream into [`KernelError::Oracle`].
+pub fn classify_stream_error(provider: &str, payload: StreamErrorPayload<'_>) -> KernelError {
+    let summary = summarize_body(payload.message);
+    let code = payload
+        .code
+        .map(|raw| raw.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let vendor_kind = payload
+        .kind
+        .map(|raw| raw.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let matches_any = |candidates: &[&str]| {
+        code.as_deref().is_some_and(|val| candidates.contains(&val))
+            || vendor_kind
+                .as_deref()
+                .is_some_and(|val| candidates.contains(&val))
+    };
+
+    let kind = if is_context_overflow(payload.message)
+        || matches_any(&["context_length_exceeded", "request_too_large"])
+    {
+        OracleErrorKind::ContextOverflow
+    } else if matches!(payload.status, Some(401 | 403))
+        || matches_any(&[
+            "authentication_error",
+            "permission_error",
+            "unauthenticated",
+            "permission_denied",
+            "invalid_api_key",
+        ])
+    {
+        OracleErrorKind::AuthFailed
+    } else if payload.status == Some(429)
+        || matches_any(&[
+            "rate_limit_error",
+            "rate_limit_exceeded",
+            "resource_exhausted",
+            "too_many_requests",
+        ])
+    {
+        OracleErrorKind::RateLimited {
+            retry_after_ms: None,
+        }
+    } else if matches!(payload.status, Some(408 | 504))
+        || matches_any(&["timeout", "request_timeout", "deadline_exceeded"])
+    {
+        OracleErrorKind::Timeout
+    } else if payload.status.is_some_and(|s| (500..=599).contains(&s))
+        || matches_any(&[
+            "overloaded_error",
+            "api_error",
+            "server_error",
+            "unavailable",
+            "internal",
+            "internal_error",
+            "service_unavailable",
+        ])
+    {
+        OracleErrorKind::Unavailable
+    } else if payload.status.is_some_and(|s| (400..=499).contains(&s))
+        || matches_any(&[
+            "invalid_request_error",
+            "invalid_argument",
+            "not_found_error",
+            "not_found",
+            "insufficient_quota",
+            "billing_hard_limit_reached",
+            "bad_request",
+        ])
+    {
+        OracleErrorKind::InvalidRequest
+    } else {
+        OracleErrorKind::Unavailable
+    };
+
+    KernelError::oracle(
+        kind,
+        format!("provider '{provider}' stream error: {summary}"),
     )
 }
 

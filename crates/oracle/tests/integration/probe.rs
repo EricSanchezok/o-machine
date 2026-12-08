@@ -115,3 +115,40 @@ async fn probe_model_verifies_live_stream_classifies_auth_and_enforces_timeout()
     ));
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn probe_model_runs_single_shot_without_masking_transient_503_via_retries() -> TestResult {
+    let server = MockServer::start(vec![
+        MockResponse::json(503, r#"{"error":{"message":"unavailable"}}"#, Vec::new()),
+        MockResponse::sse(&[
+            "data: {\"choices\":[{\"delta\":{\"content\":\"should never be reached\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        ]),
+    ])
+    .await?;
+
+    let mut cfg = OracleConfig::default();
+    cfg.providers.insert(
+        "flaky".to_owned(),
+        ProviderConfig::new(WireProtocol::OpenAiChat, server.url(), None),
+    );
+    let router = OracleRouter::new(cfg)?;
+    let err = router
+        .probe_model("flaky/m1", Duration::from_secs(5))
+        .await
+        .err()
+        .ok_or("expected Unavailable error on single-shot probe")?;
+    assert!(matches!(
+        err,
+        KernelError::Oracle {
+            kind: OracleErrorKind::Unavailable,
+            ..
+        }
+    ));
+    assert_eq!(
+        server.recorded().len(),
+        1,
+        "probe_model must not hide flaky endpoints behind retries"
+    );
+    Ok(())
+}

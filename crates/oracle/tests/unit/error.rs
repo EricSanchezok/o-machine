@@ -7,7 +7,10 @@
 use std::time::{Duration, SystemTime};
 
 use kernel::{KernelError, OracleErrorKind};
-use oracle::error::{classify_http_error, is_context_overflow, parse_retry_after_ms};
+use oracle::error::{
+    StreamErrorPayload, classify_http_error, classify_stream_error, is_context_overflow,
+    parse_retry_after_ms,
+};
 use reqwest::StatusCode;
 use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
 
@@ -84,4 +87,120 @@ fn retry_after_parses_ms_header_seconds_and_http_date() -> TestResult {
     let parsed = parse_retry_after_ms(&date_headers).ok_or("expected http-date retry_after")?;
     assert!((25_000..=35_000).contains(&parsed));
     Ok(())
+}
+
+fn assert_stream_kind(
+    provider: &str,
+    status: Option<u16>,
+    code: Option<&str>,
+    kind: Option<&str>,
+    message: &str,
+    expected: OracleErrorKind,
+) {
+    let payload = StreamErrorPayload {
+        status,
+        code,
+        kind,
+        message,
+    };
+    let err = classify_stream_error(provider, payload);
+    assert!(
+        matches!(err, KernelError::Oracle { kind: actual, .. } if actual == expected),
+        "provider={provider} payload={payload:?} expected={expected:?} got={err:?}"
+    );
+}
+
+#[test]
+fn stream_errors_classify_structured_vendor_codes_across_all_protocols() {
+    let rate_limit = OracleErrorKind::RateLimited {
+        retry_after_ms: None,
+    };
+    assert_stream_kind(
+        "anthropic",
+        None,
+        None,
+        Some("rate_limit_error"),
+        "slow",
+        rate_limit,
+    );
+    assert_stream_kind(
+        "anthropic",
+        None,
+        None,
+        Some("overloaded_error"),
+        "busy",
+        OracleErrorKind::Unavailable,
+    );
+    assert_stream_kind(
+        "anthropic",
+        None,
+        None,
+        Some("invalid_request_error"),
+        "bad",
+        OracleErrorKind::InvalidRequest,
+    );
+    assert_stream_kind(
+        "anthropic",
+        None,
+        None,
+        Some("authentication_error"),
+        "key",
+        OracleErrorKind::AuthFailed,
+    );
+    assert_stream_kind(
+        "openai",
+        None,
+        Some("context_length_exceeded"),
+        Some("invalid_request_error"),
+        "long",
+        OracleErrorKind::ContextOverflow,
+    );
+    assert_stream_kind(
+        "openai",
+        None,
+        Some("rate_limit_exceeded"),
+        None,
+        "slow",
+        rate_limit,
+    );
+    assert_stream_kind(
+        "openai",
+        None,
+        Some("insufficient_quota"),
+        None,
+        "quota",
+        OracleErrorKind::InvalidRequest,
+    );
+    assert_stream_kind(
+        "gemini",
+        Some(429),
+        None,
+        Some("RESOURCE_EXHAUSTED"),
+        "quota",
+        rate_limit,
+    );
+    assert_stream_kind(
+        "gemini",
+        Some(504),
+        None,
+        Some("DEADLINE_EXCEEDED"),
+        "timeout",
+        OracleErrorKind::Timeout,
+    );
+    assert_stream_kind(
+        "gemini",
+        Some(400),
+        None,
+        Some("INVALID_ARGUMENT"),
+        "bad",
+        OracleErrorKind::InvalidRequest,
+    );
+    assert_stream_kind(
+        "custom",
+        None,
+        None,
+        None,
+        "transient backend blip",
+        OracleErrorKind::Unavailable,
+    );
 }

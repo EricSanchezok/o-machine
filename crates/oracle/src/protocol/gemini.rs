@@ -19,10 +19,11 @@ use serde_json::json;
 
 use super::{
     DispatchTarget, PreparedHttpRequest, SseAccumulator, TokenCounts, build_call_name_index,
-    build_endpoint_url, classify_sse_stream_error, concat_system_text, deep_merge_extra,
-    insert_header, normalize_finish_reason, push_coalesced_role_parts,
+    build_endpoint_url, concat_system_text, deep_merge_extra, insert_header,
+    normalize_finish_reason, push_coalesced_role_parts,
 };
 use crate::config::WireProtocol;
+use crate::error::{StreamErrorPayload, classify_stream_error};
 use crate::media::{ResolvedPart, encode_base64, materialize_parts};
 use crate::sse::SseEvent;
 
@@ -293,8 +294,16 @@ impl SseAccumulator for GeminiAccumulator {
         })?;
 
         if let Some(err_obj) = chunk.error {
-            let msg = err_obj.message.unwrap_or_else(|| trimmed.to_owned());
-            return Err(classify_sse_stream_error(msg));
+            let msg = err_obj.message.as_deref().unwrap_or(trimmed);
+            return Err(classify_stream_error(
+                &self.vendor,
+                StreamErrorPayload {
+                    status: err_obj.code,
+                    code: None,
+                    kind: err_obj.status.as_deref(),
+                    message: msg,
+                },
+            ));
         }
 
         if let Some(usage) = chunk.usage_metadata {
@@ -410,6 +419,10 @@ struct GeminiChunk {
 
 #[derive(Deserialize)]
 struct GeminiError {
+    #[serde(default)]
+    code: Option<u16>,
+    #[serde(default)]
+    status: Option<String>,
     #[serde(default)]
     message: Option<String>,
 }
