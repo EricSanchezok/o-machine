@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use om_ext_memory::{
-    E5_SMALL_INT8_BUNDLE, Embedder as _, EmbedderMode, HF_CHINA_MIRROR_ENDPOINT,
+    CachedModelPaths, E5_SMALL_INT8_BUNDLE, Embedder as _, EmbedderMode, HF_CHINA_MIRROR_ENDPOINT,
     HF_GLOBAL_ENDPOINT, LocalOnnxEmbedder, LocalOnnxReranker, MMARCO_MINILM_INT8_BUNDLE,
     MemoryError, MemoryRuntimeConfig, ModelArtifactSpec, ModelBundleSpec, ProviderStatus,
     Reranker as _, RerankerMode, build_artifact_url, dot_product, ensure_model_bundle,
@@ -150,6 +150,22 @@ async fn local_onnx_providers_degrade_gracefully_and_react_to_hot_config() -> Te
     assert_eq!(embedder.status(), ProviderStatus::Disabled);
     assert_eq!(reranker.status(), ProviderStatus::Disabled);
 
+    // Regression: sticky Disabled state must never be overwritten by in-flight background transitions.
+    assert!(!embedder.try_set_pending_download());
+    assert!(!embedder.try_set_loading());
+    assert!(!embedder.try_set_unavailable("stale error"));
+    assert!(!reranker.try_set_pending_download());
+    assert!(!reranker.try_set_loading());
+    assert!(!reranker.try_set_unavailable("stale error"));
+    let bogus_paths = CachedModelPaths {
+        model_path: std::path::PathBuf::from("/nonexistent/model.onnx"),
+        tokenizer_path: std::path::PathBuf::from("/nonexistent/tokenizer.json"),
+    };
+    embedder.load_from_paths(bogus_paths.clone()).await?;
+    reranker.load_from_paths(bogus_paths).await?;
+    assert_eq!(embedder.status(), ProviderStatus::Disabled);
+    assert_eq!(reranker.status(), ProviderStatus::Disabled);
+
     embedder.apply_config(&MemoryRuntimeConfig::default());
     reranker.apply_config(&MemoryRuntimeConfig::default());
     assert_eq!(embedder.status(), ProviderStatus::PendingDownload);
@@ -275,5 +291,19 @@ async fn downloader_verifies_sha256_reuses_cache_and_cleans_up_corrupt_partials(
     let empty_dir = tempdir()?;
     let res = ensure_model_bundle(empty_dir.path(), &bundle, &base_url, &cancelled).await;
     assert!(matches!(res, Err(MemoryError::Cancelled)));
+
+    // 6. Oversized server stream aborts immediately mid-download and removes temporary `.part.*` files.
+    let oversized_body = vec![b'X'; model_bytes.len() + 4_096];
+    let (big_url, _, big_server) =
+        spawn_static_http_server(oversized_body, b"{\"version\":\"1.0\"}".to_vec()).await?;
+    let big_dir = tempdir()?;
+    let err = ensure_model_bundle(big_dir.path(), &bundle, &big_url, &cancel).await;
+    assert!(
+        matches!(&err, Err(MemoryError::Embedder(msg)) if msg.contains("exceeded expected byte length"))
+    );
+    let bundle_dir = big_dir.path().join("test-model-int8");
+    let remaining_entries: Vec<_> = fs::read_dir(&bundle_dir)?.collect();
+    assert!(remaining_entries.is_empty());
+    big_server.abort();
     Ok(())
 }

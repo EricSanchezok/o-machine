@@ -29,8 +29,10 @@ use crate::model::hub::CachedModelPaths;
 use crate::model::{
     E5_SMALL_DIM, E5_SMALL_INT8_BUNDLE, MMARCO_MINILM_INT8_BUNDLE, ModelBundleSpec,
 };
+use crate::util::truncate_utf8_bytes;
 
 const MAX_SEQUENCE_LENGTH: usize = 512;
+const MAX_ONNX_INPUT_BYTES: usize = 4_096;
 const INFERENCE_BATCH_SIZE: usize = 16;
 
 static SHARED_ORT_INIT: OnceLock<()> = OnceLock::new();
@@ -124,33 +126,47 @@ impl LocalOnnxEmbedder {
         self.bundle
     }
 
-    /// Marks this embedder as waiting for background artifact downloads.
-    pub fn set_pending_download(&self) {
+    /// Transitions to [`ProviderStatus::PendingDownload`] unless currently [`ProviderStatus::Disabled`].
+    #[must_use]
+    pub fn try_set_pending_download(&self) -> bool {
         let mut guard = self
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(*guard, OnnxProviderState::Disabled) {
+            return false;
+        }
         *guard = OnnxProviderState::PendingDownload;
+        true
     }
 
-    /// Marks this embedder as initializing its ONNX session from cached disk artifacts.
-    pub fn set_loading(&self) {
+    /// Transitions to [`ProviderStatus::Loading`] unless currently [`ProviderStatus::Disabled`].
+    #[must_use]
+    pub fn try_set_loading(&self) -> bool {
         let mut guard = self
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(*guard, OnnxProviderState::Disabled) {
+            return false;
+        }
         *guard = OnnxProviderState::Loading;
+        true
     }
 
-    /// Records a non-fatal load/download failure while lexical + graph recall keeps serving.
-    pub fn set_unavailable(&self, reason: impl Into<String>) {
+    /// Records a non-fatal load/download failure unless currently [`ProviderStatus::Disabled`].
+    pub fn try_set_unavailable(&self, reason: impl Into<String>) -> bool {
         let mut guard = self
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(*guard, OnnxProviderState::Disabled) {
+            return false;
+        }
         *guard = OnnxProviderState::Unavailable {
             reason: reason.into(),
         };
+        true
     }
 
     /// Disables the embedder and drops any loaded ONNX session to reclaim memory immediately.
@@ -165,7 +181,9 @@ impl LocalOnnxEmbedder {
     /// Loads tokenizer and ONNX session from verified `paths` on a blocking thread and transitions
     /// to [`ProviderStatus::Ready`] (unless concurrently disabled via hot config).
     pub async fn load_from_paths(&self, paths: CachedModelPaths) -> Result<()> {
-        self.set_loading();
+        if !self.try_set_loading() {
+            return Ok(());
+        }
         let expected_dim = self.dim;
         let model_id = self.bundle.model_id;
 
@@ -247,7 +265,8 @@ impl Embedder for LocalOnnxEmbedder {
         let Some(loaded) = self.loaded() else {
             return Ok(None);
         };
-        let prefixed = format!("query: {}", text.trim());
+        let bounded = truncate_utf8_bytes(text.trim(), MAX_ONNX_INPUT_BYTES);
+        let prefixed = format!("query: {bounded}");
         let vectors = tokio::task::spawn_blocking(move || embed_batch_sync(&loaded, &[prefixed]))
             .await
             .map_err(|err| MemoryError::Embedder(format!("embed_query task failed: {err}")))??;
@@ -266,7 +285,12 @@ impl Embedder for LocalOnnxEmbedder {
         for chunk in texts.chunks(INFERENCE_BATCH_SIZE) {
             let prefixed: Vec<String> = chunk
                 .iter()
-                .map(|t| format!("passage: {}", t.trim()))
+                .map(|t| {
+                    format!(
+                        "passage: {}",
+                        truncate_utf8_bytes(t.trim(), MAX_ONNX_INPUT_BYTES)
+                    )
+                })
                 .collect();
             let loaded_chunk = Arc::clone(&loaded);
             let batch_vecs =
@@ -315,33 +339,47 @@ impl LocalOnnxReranker {
         self.bundle
     }
 
-    /// Marks this reranker as waiting for background artifact downloads.
-    pub fn set_pending_download(&self) {
+    /// Transitions to [`ProviderStatus::PendingDownload`] unless currently [`ProviderStatus::Disabled`].
+    #[must_use]
+    pub fn try_set_pending_download(&self) -> bool {
         let mut guard = self
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(*guard, OnnxProviderState::Disabled) {
+            return false;
+        }
         *guard = OnnxProviderState::PendingDownload;
+        true
     }
 
-    /// Marks this reranker as initializing its ONNX session from cached disk artifacts.
-    pub fn set_loading(&self) {
+    /// Transitions to [`ProviderStatus::Loading`] unless currently [`ProviderStatus::Disabled`].
+    #[must_use]
+    pub fn try_set_loading(&self) -> bool {
         let mut guard = self
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(*guard, OnnxProviderState::Disabled) {
+            return false;
+        }
         *guard = OnnxProviderState::Loading;
+        true
     }
 
-    /// Records a non-fatal load/download failure while calibrated multi-signal abstention serves.
-    pub fn set_unavailable(&self, reason: impl Into<String>) {
+    /// Records a non-fatal load/download failure unless currently [`ProviderStatus::Disabled`].
+    pub fn try_set_unavailable(&self, reason: impl Into<String>) -> bool {
         let mut guard = self
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(*guard, OnnxProviderState::Disabled) {
+            return false;
+        }
         *guard = OnnxProviderState::Unavailable {
             reason: reason.into(),
         };
+        true
     }
 
     /// Disables the reranker and drops any loaded ONNX session to reclaim memory immediately.
@@ -356,7 +394,9 @@ impl LocalOnnxReranker {
     /// Loads tokenizer and ONNX session from verified `paths` on a blocking thread and transitions
     /// to [`ProviderStatus::Ready`] (unless concurrently disabled via hot config).
     pub async fn load_from_paths(&self, paths: CachedModelPaths) -> Result<()> {
-        self.set_loading();
+        if !self.try_set_loading() {
+            return Ok(());
+        }
         let model_id = self.bundle.model_id;
 
         let loaded = tokio::task::spawn_blocking(move || {
@@ -429,12 +469,17 @@ impl Reranker for LocalOnnxReranker {
             return Ok(Some(Vec::new()));
         }
 
-        let query_owned = query.trim().to_owned();
+        let query_owned = truncate_utf8_bytes(query.trim(), MAX_ONNX_INPUT_BYTES).to_owned();
         let mut scores = Vec::with_capacity(passages.len());
         for chunk in passages.chunks(INFERENCE_BATCH_SIZE) {
             let pairs: Vec<(String, String)> = chunk
                 .iter()
-                .map(|p| (query_owned.clone(), p.trim().to_owned()))
+                .map(|p| {
+                    (
+                        query_owned.clone(),
+                        truncate_utf8_bytes(p.trim(), MAX_ONNX_INPUT_BYTES).to_owned(),
+                    )
+                })
                 .collect();
             let loaded_chunk = Arc::clone(&loaded);
             let chunk_scores =

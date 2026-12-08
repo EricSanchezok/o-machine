@@ -26,7 +26,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
-use crate::acl::{BankAclResolver, EffectiveBankAccess};
+use crate::acl::{BankAclResolver, BotMeta, EffectiveBankAccess};
 use crate::backend::{MemoryBackend, StreamCursor, WriteMemoryInput};
 use crate::config::MemoryRuntimeConfig;
 use crate::contract::{
@@ -52,6 +52,8 @@ const EVENT_PAGE_LIMIT: usize = 64;
 const BOT_PAGE_LIMIT: usize = 64;
 const MAX_BOTS_PER_RECONCILE: usize = 256;
 const MAX_BACKLOG_EVENTS_PER_PASS: usize = 512;
+const MAX_PARSE_RETRIES_PER_SPAN: u32 = 3;
+const MAX_TRACKED_PARSE_FAILURE_SPANS: usize = 256;
 const PREBLOCK_ENTITY_LIMIT: usize = 30;
 const PREBLOCK_QUERY_BYTES: usize = 2_048;
 const CAUSAL_EDGE_WEIGHT: f32 = 0.85;
@@ -131,8 +133,11 @@ impl WarmObserver {
             fg_deadline: None,
             bot_queue: VecDeque::new(),
             bot_notes: HashMap::new(),
-            consecutive_failures: 0,
-            retry_deadline: None,
+            fg_failures: 0,
+            fg_retry_deadline: None,
+            bot_failures: 0,
+            bot_retry_deadline: None,
+            parse_failures: HashMap::new(),
         };
         let handle = tokio::spawn(worker.run(rx));
         Self {
@@ -236,8 +241,11 @@ struct ObserverWorker {
     fg_deadline: Option<Instant>,
     bot_queue: VecDeque<BotId>,
     bot_notes: HashMap<BotId, Option<String>>,
-    consecutive_failures: u32,
-    retry_deadline: Option<Instant>,
+    fg_failures: u32,
+    fg_retry_deadline: Option<Instant>,
+    bot_failures: u32,
+    bot_retry_deadline: Option<Instant>,
+    parse_failures: HashMap<(String, u64, u64), u32>,
 }
 
 impl ObserverWorker {
@@ -257,21 +265,23 @@ impl ObserverWorker {
             }
 
             if self.config.mode == MemoryMode::Auto
-                && self.retry_deadline.is_none()
+                && self.bot_retry_deadline.is_none()
                 && let Some(bot_id) = self.bot_queue.pop_front()
             {
                 let note = self.bot_notes.remove(&bot_id).flatten();
-                if let Err(err) = self.process_bot_backlog(&bot_id, note.clone()).await {
-                    warn!(bot_id = %bot_id, error = %err, "warm observer bot ingestion failed; preserving cursor");
-                    self.enqueue_bot(bot_id, note);
-                    self.schedule_retry();
-                } else {
-                    self.clear_retry();
+                match self.process_bot_backlog(&bot_id, note.clone()).await {
+                    Ok(()) => self.clear_bot_retry(),
+                    Err(MemoryError::Cancelled) => break,
+                    Err(err) => {
+                        warn!(bot_id = %bot_id, error = %err, "warm observer bot ingestion failed; preserving cursor");
+                        self.enqueue_bot(bot_id, note);
+                        self.schedule_bot_retry();
+                    }
                 }
                 continue;
             }
 
-            let next_wake = earliest_deadline(self.fg_deadline, self.retry_deadline);
+            let next_wake = self.earliest_wake_deadline();
             match next_wake {
                 Some(deadline) => {
                     tokio::select! {
@@ -305,12 +315,7 @@ impl ObserverWorker {
                 if self.config.mode != MemoryMode::Auto {
                     return;
                 }
-                if let Err(err) = self.reconcile_backlog_now().await {
-                    warn!(error = %err, "warm observer backlog reconciliation failed; scheduling retry");
-                    self.schedule_retry();
-                } else {
-                    self.clear_retry();
-                }
+                self.reconcile_backlog_independent().await;
             }
             ObserverCommand::ForegroundEvent(_event_id) => {
                 if self.config.mode == MemoryMode::Auto && self.fg_deadline.is_some() {
@@ -332,111 +337,163 @@ impl ObserverWorker {
                 }
             }
             ObserverCommand::ConfigUpdated(next_cfg) => {
-                let was_auto = self.config.mode == MemoryMode::Auto;
-                self.config = next_cfg;
-                if self.config.mode != MemoryMode::Auto {
-                    self.fg_deadline = None;
-                    self.retry_deadline = None;
-                    self.consecutive_failures = 0;
-                    self.bot_queue.clear();
-                    self.bot_notes.clear();
-                } else if !was_auto {
-                    if let Err(err) = self.reconcile_backlog_now().await {
-                        warn!(error = %err, "warm observer catch-up after switching to auto failed");
-                        self.schedule_retry();
-                    } else {
-                        self.clear_retry();
-                    }
-                }
+                self.apply_config_update(next_cfg).await;
             }
             ObserverCommand::Flush(reply) => {
-                let res = if self.config.mode == MemoryMode::Auto {
-                    self.fg_deadline = None;
-                    self.retry_deadline = None;
-                    self.flush_all_streams_now().await
-                } else {
-                    self.fg_deadline = None;
-                    self.retry_deadline = None;
-                    self.bot_queue.clear();
-                    self.bot_notes.clear();
-                    Ok(())
-                };
-                if res.is_err() {
-                    self.schedule_retry();
-                } else {
-                    self.clear_retry();
-                }
+                let res = self.handle_flush_command().await;
                 let _ = reply.send(res);
             }
             ObserverCommand::FlushForDream {
                 allow_in_explicit,
                 reply,
             } => {
-                let should_ingest =
-                    self.config.mode != MemoryMode::ExplicitOnly || allow_in_explicit;
-                let res = if should_ingest {
-                    self.fg_deadline = None;
-                    self.retry_deadline = None;
-                    self.flush_all_streams_now().await.map(|()| true)
-                } else {
-                    Ok(false)
-                };
-                if res.is_err() {
-                    self.schedule_retry();
-                } else {
-                    self.clear_retry();
-                }
+                let res = self.handle_flush_for_dream(allow_in_explicit).await;
                 let _ = reply.send(res);
             }
         }
     }
 
+    async fn apply_config_update(&mut self, next_cfg: MemoryRuntimeConfig) {
+        let was_auto = self.config.mode == MemoryMode::Auto;
+        self.config = next_cfg;
+        if self.config.mode != MemoryMode::Auto {
+            self.fg_deadline = None;
+            self.clear_fg_retry();
+            self.clear_bot_retry();
+            self.bot_queue.clear();
+            self.bot_notes.clear();
+            self.parse_failures.clear();
+        } else if !was_auto {
+            self.reconcile_backlog_independent().await;
+        } else if let Some(deadline) = self.fg_deadline {
+            // Re-clamp armed Foreground debounce when `warm_debounce_secs` shrinks live.
+            let max_deadline = Instant::now() + self.debounce_duration();
+            if deadline > max_deadline {
+                self.fg_deadline = Some(max_deadline);
+            }
+        }
+    }
+
+    async fn handle_flush_command(&mut self) -> Result<()> {
+        self.fg_deadline = None;
+        self.fg_retry_deadline = None;
+        self.bot_retry_deadline = None;
+        if self.config.mode != MemoryMode::Auto {
+            self.clear_fg_retry();
+            self.clear_bot_retry();
+            self.bot_queue.clear();
+            self.bot_notes.clear();
+            return Ok(());
+        }
+        let res = self.flush_all_streams_now().await;
+        if res.is_ok() {
+            self.clear_fg_retry();
+            self.clear_bot_retry();
+        }
+        res
+    }
+
+    async fn handle_flush_for_dream(&mut self, allow_in_explicit: bool) -> Result<bool> {
+        let should_ingest = self.config.mode != MemoryMode::ExplicitOnly || allow_in_explicit;
+        if !should_ingest {
+            return Ok(false);
+        }
+        self.fg_deadline = None;
+        self.fg_retry_deadline = None;
+        self.bot_retry_deadline = None;
+        let res = self.flush_all_streams_now().await.map(|()| true);
+        if res.is_ok() {
+            self.clear_fg_retry();
+            self.clear_bot_retry();
+        }
+        res
+    }
+
     async fn handle_timer_fired(&mut self) {
         if self.config.mode != MemoryMode::Auto {
             self.fg_deadline = None;
-            self.retry_deadline = None;
+            self.clear_fg_retry();
+            self.clear_bot_retry();
             return;
         }
         let now = Instant::now();
-        let retry_due = self.retry_deadline.is_some_and(|d| d <= now);
+        let fg_retry_due = self.fg_retry_deadline.is_some_and(|d| d <= now);
         let fg_due = self.fg_deadline.is_some_and(|d| d <= now);
+        let bot_retry_due = self.bot_retry_deadline.is_some_and(|d| d <= now);
 
-        if retry_due {
-            self.retry_deadline = None;
-            if let Err(err) = self.reconcile_backlog_now().await {
-                warn!(error = %err, "warm observer retry failed; backing off");
-                self.schedule_retry();
-            } else {
-                self.clear_retry();
+        if bot_retry_due {
+            self.bot_retry_deadline = None;
+            if self.bot_queue.is_empty()
+                && let Err(err) = self.enqueue_idle_bots().await
+                && !matches!(err, MemoryError::Cancelled)
+            {
+                warn!(error = %err, "warm observer bot retry reconciliation failed; backing off");
+                self.schedule_bot_retry();
             }
-        } else if fg_due {
+        }
+        if fg_retry_due || fg_due {
             self.fg_deadline = None;
-            if let Err(err) = self.process_foreground_backlog().await {
-                warn!(error = %err, "warm observer foreground extraction failed; preserving cursor");
-                self.schedule_retry();
-            } else {
-                self.clear_retry();
+            self.fg_retry_deadline = None;
+            match self.process_foreground_backlog().await {
+                Ok(()) => self.clear_fg_retry(),
+                Err(MemoryError::Cancelled) => {}
+                Err(err) => {
+                    warn!(error = %err, "warm observer foreground extraction failed; preserving cursor");
+                    self.schedule_fg_retry();
+                }
             }
         }
     }
 
-    async fn reconcile_backlog_now(&mut self) -> Result<()> {
+    async fn reconcile_backlog_independent(&mut self) {
         self.fg_deadline = None;
-        self.process_foreground_backlog().await?;
-        self.enqueue_idle_bots().await?;
-        Ok(())
+        match self.process_foreground_backlog().await {
+            Ok(()) => self.clear_fg_retry(),
+            Err(MemoryError::Cancelled) => return,
+            Err(err) => {
+                warn!(error = %err, "warm observer foreground backlog reconciliation failed; scheduling retry");
+                self.schedule_fg_retry();
+            }
+        }
+        match self.enqueue_idle_bots().await {
+            Ok(()) => {
+                if self.bot_queue.is_empty() {
+                    self.clear_bot_retry();
+                }
+            }
+            Err(MemoryError::Cancelled) => {}
+            Err(err) => {
+                warn!(error = %err, "warm observer bot backlog reconciliation failed; scheduling retry");
+                self.schedule_bot_retry();
+            }
+        }
     }
 
     async fn flush_all_streams_now(&mut self) -> Result<()> {
-        self.process_foreground_backlog().await?;
-        self.enqueue_idle_bots().await?;
+        if let Err(err) = self.process_foreground_backlog().await {
+            if !matches!(err, MemoryError::Cancelled) {
+                self.schedule_fg_retry();
+            }
+            return Err(err);
+        }
+        self.clear_fg_retry();
+        if let Err(err) = self.enqueue_idle_bots().await {
+            if !matches!(err, MemoryError::Cancelled) {
+                self.schedule_bot_retry();
+            }
+            return Err(err);
+        }
         while let Some(bot_id) = self.bot_queue.pop_front() {
             let note = self.bot_notes.remove(&bot_id).flatten();
             if let Err(err) = self.process_bot_backlog(&bot_id, note.clone()).await {
                 self.enqueue_bot(bot_id, note);
+                if !matches!(err, MemoryError::Cancelled) {
+                    self.schedule_bot_retry();
+                }
                 return Err(err);
             }
         }
+        self.clear_bot_retry();
         Ok(())
     }
 
@@ -444,16 +501,19 @@ impl ObserverWorker {
         let mut cursor = None;
         let mut scanned = 0usize;
         while scanned < MAX_BOTS_PER_RECONCILE {
-            let page = self
-                .omachine
-                .bots()
-                .query(&BotQuery {
-                    cursor: cursor.clone(),
-                    limit: BOT_PAGE_LIMIT,
-                    ..BotQuery::default()
-                })
-                .await
-                .map_err(|err| MemoryError::Transport(format!("bot.query: {err}")))?;
+            let req = BotQuery {
+                cursor: cursor.clone(),
+                limit: BOT_PAGE_LIMIT,
+                ..BotQuery::default()
+            };
+            let page = race_observer_cancel(&self.cancel, async {
+                self.omachine
+                    .bots()
+                    .query(&req)
+                    .await
+                    .map_err(|err| MemoryError::Transport(format!("bot.query: {err}")))
+            })
+            .await?;
             if page.items.is_empty() {
                 break;
             }
@@ -471,7 +531,7 @@ impl ObserverWorker {
         Ok(())
     }
 
-    async fn process_foreground_backlog(&self) -> Result<()> {
+    async fn process_foreground_backlog(&mut self) -> Result<()> {
         let access = self.acl.resolve_actor(&Actor::Foreground).await?;
         self.process_stream_backlog(
             "foreground",
@@ -484,28 +544,37 @@ impl ObserverWorker {
     }
 
     async fn process_bot_backlog(
-        &self,
+        &mut self,
         bot_id: &BotId,
         milestone_note: Option<String>,
     ) -> Result<()> {
-        let bot_record = self
-            .omachine
-            .bots()
-            .get(bot_id)
-            .await
-            .map_err(|err| MemoryError::Transport(format!("bot.get '{bot_id}': {err}")))?;
+        let bot_record = race_observer_cancel(&self.cancel, async {
+            self.omachine
+                .bots()
+                .get(bot_id)
+                .await
+                .map_err(|err| MemoryError::Transport(format!("bot.get '{bot_id}': {err}")))
+        })
+        .await?;
 
-        let (name, role, anchor_text, status_note) = match bot_record {
+        let (name, role, anchor_text, status_note, preloaded_meta) = match bot_record {
             Some(rec) => {
                 let anchor = rec.anchor.as_ref().map(|a| render_anchor_parts(&a.parts));
                 let note = milestone_note.or(rec.status_note);
-                (rec.name, rec.role, anchor, note)
+                let meta = BotMeta {
+                    owner: rec.owner,
+                    name: rec.name.clone(),
+                    role: rec.role.clone(),
+                    instructions: rec.instructions,
+                };
+                (rec.name, rec.role, anchor, note, Some(meta))
             }
             None => (
                 bot_id.as_str().to_owned(),
                 "specialist bot".to_owned(),
                 None,
                 milestone_note,
+                None,
             ),
         };
 
@@ -517,82 +586,109 @@ impl ObserverWorker {
             status_note,
         };
         let target = ExtractionTarget::Bot(bot_id.clone());
-        let access = self.acl.resolve_bot(bot_id).await?;
+        let access = self
+            .acl
+            .resolve_bot_with_meta(bot_id, preloaded_meta.as_ref())
+            .await?;
         let stream_key = format!("bot:{bot_id}");
         self.process_stream_backlog(&stream_key, &mode, &target, &access, Some(bot_id))
             .await
     }
 
     async fn process_stream_backlog(
-        &self,
+        &mut self,
         stream_key: &str,
         mode: &TapeRenderMode,
         target: &ExtractionTarget,
         access: &EffectiveBankAccess,
         bot_id: Option<&BotId>,
     ) -> Result<()> {
-        let last_event_id = self
-            .backend
-            .get_stream_cursor(stream_key)
-            .await?
-            .map_or(0, |c| c.last_event_id);
-
-        let new_events = self.fetch_new_events(stream_key, last_event_id).await?;
-        if new_events.is_empty() {
-            return Ok(());
-        }
-
-        let prior_events = if last_event_id > 0 {
-            self.omachine
-                .timeline()
-                .events_before(
-                    stream_key,
-                    Some(last_event_id.saturating_add(1)),
-                    Some(PRIOR_CONTEXT_EVENTS),
-                )
-                .await
-                .map_err(|err| {
-                    MemoryError::Transport(format!("event.list(before) '{stream_key}': {err}"))
-                })?
-                .events
-        } else {
-            Vec::new()
-        };
-
-        let chunks = chunk_events_for_extraction(
-            &prior_events,
-            &new_events,
-            mode,
-            Some(&self.own_memory_group),
-            DEFAULT_MAX_CHUNK_CHARS,
-        );
-
-        for chunk in chunks {
+        loop {
             if self.cancel.is_cancelled() {
-                break;
+                return Err(MemoryError::Cancelled);
             }
-            self.ingest_chunk(stream_key, mode, target, access, bot_id, &chunk)
-                .await?;
+            let last_event_id = self
+                .backend
+                .get_stream_cursor(stream_key)
+                .await?
+                .map_or(0, |c| c.last_event_id);
+
+            let (new_events, has_more) = self.fetch_new_events(stream_key, last_event_id).await?;
+            if new_events.is_empty() {
+                return Ok(());
+            }
+
+            let prior_events = if last_event_id > 0 {
+                race_observer_cancel(&self.cancel, async {
+                    self.omachine
+                        .timeline()
+                        .events_before(
+                            stream_key,
+                            Some(last_event_id.saturating_add(1)),
+                            Some(PRIOR_CONTEXT_EVENTS),
+                        )
+                        .await
+                        .map_err(|err| {
+                            MemoryError::Transport(format!(
+                                "event.list(before) '{stream_key}': {err}"
+                            ))
+                        })
+                })
+                .await?
+                .events
+            } else {
+                Vec::new()
+            };
+
+            let chunks = chunk_events_for_extraction(
+                &prior_events,
+                &new_events,
+                mode,
+                Some(&self.own_memory_group),
+                DEFAULT_MAX_CHUNK_CHARS,
+            );
+
+            for chunk in chunks {
+                if self.cancel.is_cancelled() {
+                    return Err(MemoryError::Cancelled);
+                }
+                self.ingest_chunk(stream_key, mode, target, access, bot_id, &chunk)
+                    .await?;
+            }
+
+            if !has_more {
+                return Ok(());
+            }
+            let advanced_id = self
+                .backend
+                .get_stream_cursor(stream_key)
+                .await?
+                .map_or(0, |c| c.last_event_id);
+            if advanced_id <= last_event_id {
+                return Ok(());
+            }
         }
-        Ok(())
     }
 
     async fn fetch_new_events(
         &self,
         stream_key: &str,
         last_event_id: u64,
-    ) -> Result<Vec<proto::event::Event>> {
+    ) -> Result<(Vec<proto::event::Event>, bool)> {
         let mut all_new = Vec::new();
         let mut cursor = last_event_id;
+        let mut has_more_remaining = false;
         loop {
-            let page = self
-                .omachine
-                .timeline()
-                .events_since(stream_key, cursor, Some(EVENT_PAGE_LIMIT))
-                .await
-                .map_err(|err| {
-                    MemoryError::Transport(format!("event.list(since) '{stream_key}': {err}"))
-                })?;
+            let page = race_observer_cancel(&self.cancel, async {
+                self.omachine
+                    .timeline()
+                    .events_since(stream_key, cursor, Some(EVENT_PAGE_LIMIT))
+                    .await
+                    .map_err(|err| {
+                        MemoryError::Transport(format!("event.list(since) '{stream_key}': {err}"))
+                    })
+            })
+            .await?;
             if page.events.is_empty() {
                 break;
             }
@@ -600,15 +696,19 @@ impl ObserverWorker {
                 cursor = last.id;
             }
             all_new.extend(page.events);
-            if !page.has_more || all_new.len() >= MAX_BACKLOG_EVENTS_PER_PASS {
+            if !page.has_more {
+                break;
+            }
+            if all_new.len() >= MAX_BACKLOG_EVENTS_PER_PASS {
+                has_more_remaining = true;
                 break;
             }
         }
-        Ok(all_new)
+        Ok((all_new, has_more_remaining))
     }
 
     async fn ingest_chunk(
-        &self,
+        &mut self,
         stream_key: &str,
         mode: &TapeRenderMode,
         target: &ExtractionTarget,
@@ -616,9 +716,8 @@ impl ObserverWorker {
         bot_id: Option<&BotId>,
         chunk: &FormattedTapeChunk,
     ) -> Result<()> {
-        let now_ms = current_unix_ms();
         if !chunk.has_substantive_content {
-            self.advance_cursor(stream_key, chunk.end_event_id, now_ms)
+            self.advance_cursor(stream_key, chunk.end_event_id, current_unix_ms())
                 .await?;
             debug!(
                 stream_key = stream_key,
@@ -629,7 +728,16 @@ impl ObserverWorker {
         }
 
         let query_slice = truncate_utf8_bytes(&chunk.rendered_text, PREBLOCK_QUERY_BYTES);
-        let transcript_vec = self.embedder.embed_query(query_slice).await.unwrap_or(None);
+        let transcript_vec = match race_observer_cancel(
+            &self.cancel,
+            self.embedder.embed_query(query_slice),
+        )
+        .await
+        {
+            Ok(vec) => vec,
+            Err(MemoryError::Cancelled) => return Err(MemoryError::Cancelled),
+            Err(_) => None,
+        };
         let known_entities = self
             .backend
             .find_relevant_entities(
@@ -648,8 +756,29 @@ impl ObserverWorker {
             self.config.model.as_deref(),
         );
         // Transient LLM / guardrail failure returns Err BEFORE advancing `stream_cursors`.
-        let raw_response = self.generator.generate(req).await?;
-        let extracted = parse_extraction_response(&raw_response, chunk.ended_at_ms)?;
+        let raw_response = race_observer_cancel(&self.cancel, self.generator.generate(req)).await?;
+        let ingested_at_ms = current_unix_ms();
+
+        let span_key = (
+            stream_key.to_owned(),
+            chunk.start_event_id,
+            chunk.end_event_id,
+        );
+        let extracted = match parse_extraction_response(&raw_response, chunk.ended_at_ms) {
+            Ok(parsed) => {
+                self.parse_failures.remove(&span_key);
+                parsed
+            }
+            Err(err) => {
+                if self
+                    .handle_parse_failure(span_key, bot_id, chunk, ingested_at_ms, &err)
+                    .await?
+                {
+                    return Ok(());
+                }
+                return Err(err);
+            }
+        };
 
         let persisted_episode_id = self
             .persist_episode_if_present(stream_key, bot_id, chunk, &extracted)
@@ -663,11 +792,11 @@ impl ObserverWorker {
                 chunk,
                 persisted_episode_id.as_deref(),
                 &extracted.memories,
-                now_ms,
+                ingested_at_ms,
             )
             .await?;
 
-        self.advance_cursor(stream_key, chunk.end_event_id, now_ms)
+        self.advance_cursor(stream_key, chunk.end_event_id, ingested_at_ms)
             .await?;
 
         if write_stats.needs_backfill
@@ -686,6 +815,57 @@ impl ObserverWorker {
             .await;
         }
         Ok(())
+    }
+
+    async fn handle_parse_failure(
+        &mut self,
+        span_key: (String, u64, u64),
+        bot_id: Option<&BotId>,
+        chunk: &FormattedTapeChunk,
+        ingested_at_ms: i64,
+        err: &MemoryError,
+    ) -> Result<bool> {
+        if self.parse_failures.len() >= MAX_TRACKED_PARSE_FAILURE_SPANS
+            && !self.parse_failures.contains_key(&span_key)
+        {
+            self.parse_failures.clear();
+        }
+        let attempts = self.parse_failures.entry(span_key.clone()).or_insert(0);
+        *attempts = attempts.saturating_add(1);
+        let count = *attempts;
+        if count < MAX_PARSE_RETRIES_PER_SPAN {
+            return Ok(false);
+        }
+        self.parse_failures.remove(&span_key);
+        let stream_key = &span_key.0;
+        warn!(
+            stream_key = stream_key.as_str(),
+            start_event_id = chunk.start_event_id,
+            end_event_id = chunk.end_event_id,
+            attempts = count,
+            error = %err,
+            "warm observer hit poison-pill parse retry cap; recording skipped episode and advancing cursor"
+        );
+        let skipped = EpisodeRecord {
+            id: deterministic_episode_id(stream_key, chunk.start_event_id, chunk.end_event_id),
+            stream_key: stream_key.clone(),
+            start_event_id: chunk.start_event_id,
+            end_event_id: chunk.end_event_id,
+            bot_id: bot_id.cloned(),
+            channel_id: chunk.channel_id.clone(),
+            summary: format!(
+                "Skipped tape span {stream_key} #{}..#{} after {count} unparseable extraction outputs",
+                chunk.start_event_id, chunk.end_event_id
+            ),
+            tags: vec!["skipped_parse_error".to_owned()],
+            started_at_ms: chunk.started_at_ms,
+            ended_at_ms: chunk.ended_at_ms,
+            status: "skipped".to_owned(),
+        };
+        let _ = self.backend.upsert_episode(&skipped).await?;
+        self.advance_cursor(stream_key, chunk.end_event_id, ingested_at_ms)
+            .await?;
+        Ok(true)
     }
 
     async fn persist_episode_if_present(
@@ -871,17 +1051,57 @@ impl ObserverWorker {
             .unwrap_or_else(|| Duration::from_secs(self.config.warm_debounce_secs))
     }
 
-    fn schedule_retry(&mut self) {
-        let idx = usize::try_from(self.consecutive_failures)
-            .unwrap_or(RETRY_BACKOFF_SECS.len() - 1)
-            .min(RETRY_BACKOFF_SECS.len() - 1);
-        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-        self.retry_deadline = Some(Instant::now() + Duration::from_secs(RETRY_BACKOFF_SECS[idx]));
+    fn earliest_wake_deadline(&self) -> Option<Instant> {
+        [
+            self.fg_deadline,
+            self.fg_retry_deadline,
+            self.bot_retry_deadline,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
-    fn clear_retry(&mut self) {
-        self.consecutive_failures = 0;
-        self.retry_deadline = None;
+    fn schedule_fg_retry(&mut self) {
+        let idx = usize::try_from(self.fg_failures)
+            .unwrap_or(RETRY_BACKOFF_SECS.len() - 1)
+            .min(RETRY_BACKOFF_SECS.len() - 1);
+        self.fg_failures = self.fg_failures.saturating_add(1);
+        self.fg_retry_deadline =
+            Some(Instant::now() + Duration::from_secs(RETRY_BACKOFF_SECS[idx]));
+    }
+
+    fn clear_fg_retry(&mut self) {
+        self.fg_failures = 0;
+        self.fg_retry_deadline = None;
+    }
+
+    fn schedule_bot_retry(&mut self) {
+        let idx = usize::try_from(self.bot_failures)
+            .unwrap_or(RETRY_BACKOFF_SECS.len() - 1)
+            .min(RETRY_BACKOFF_SECS.len() - 1);
+        self.bot_failures = self.bot_failures.saturating_add(1);
+        self.bot_retry_deadline =
+            Some(Instant::now() + Duration::from_secs(RETRY_BACKOFF_SECS[idx]));
+    }
+
+    fn clear_bot_retry(&mut self) {
+        self.bot_failures = 0;
+        self.bot_retry_deadline = None;
+    }
+}
+
+async fn race_observer_cancel<T>(
+    cancel: &CancelToken,
+    fut: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    if cancel.is_cancelled() {
+        return Err(MemoryError::Cancelled);
+    }
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(MemoryError::Cancelled),
+        res = fut => res,
     }
 }
 
@@ -899,14 +1119,6 @@ const fn is_milestone_status(status: BotStatus) -> bool {
         status,
         BotStatus::Idle | BotStatus::Closed | BotStatus::Failed
     )
-}
-
-fn earliest_deadline(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(x.min(y)),
-        (Some(x), None) | (None, Some(x)) => Some(x),
-        (None, None) => None,
-    }
 }
 
 fn deterministic_episode_id(stream_key: &str, start_event_id: u64, end_event_id: u64) -> String {

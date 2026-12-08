@@ -451,6 +451,45 @@ Here is the structured output:
 }
 
 #[test]
+fn structured_json_parser_tolerates_explicit_json_null_fields() -> TestResult {
+    let raw_nulls = r#"{
+        "episode_summary": null,
+        "episode_tags": null,
+        "memories": [
+            {
+                "content": "User deploys O-Machine via Docker Compose.",
+                "kind": null,
+                "bank": null,
+                "tags": null,
+                "entities": null,
+                "confidence": null,
+                "valid_from_iso": null,
+                "causal_links": null
+            }
+        ]
+    }"#;
+    let parsed = parse_extraction_response(raw_nulls, MON_2026_12_07_14_20_MS)?;
+    assert!(parsed.episode_summary.is_empty());
+    assert!(parsed.episode_tags.is_empty());
+    assert_eq!(parsed.memories.len(), 1);
+    assert_eq!(
+        parsed.memories[0].content,
+        "User deploys O-Machine via Docker Compose."
+    );
+    assert_eq!(parsed.memories[0].kind, MemoryKind::Experience);
+    assert!(parsed.memories[0].tags.is_empty());
+    assert!(parsed.memories[0].entities.is_empty());
+    assert!(parsed.memories[0].causal_links.is_empty());
+
+    let raw_null_memories =
+        r#"{"episode_summary":"Chit-chat","episode_tags":null,"memories":null}"#;
+    let empty_parsed = parse_extraction_response(raw_null_memories, MON_2026_12_07_14_20_MS)?;
+    assert_eq!(empty_parsed.episode_summary, "Chit-chat");
+    assert!(empty_parsed.memories.is_empty());
+    Ok(())
+}
+
+#[test]
 fn hard_acl_bank_clamping_isolates_foreground_internal_and_extension_bots() -> TestResult {
     let fg_access = EffectiveBankAccess {
         bot_owner: None,

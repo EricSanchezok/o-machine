@@ -133,6 +133,7 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         Arc::clone(&backend) as Arc<dyn om_ext_memory::MemoryBackend>,
         launch.omachine,
         fallback_config,
+        launch.supervised,
     ));
 
     info!(

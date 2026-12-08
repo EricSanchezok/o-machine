@@ -338,8 +338,14 @@ async fn stream_response_to_part(
         let Some(chunk) = next_chunk else {
             break;
         };
-        hasher.update(&chunk);
         total_bytes = total_bytes.saturating_add(u64::try_from(chunk.len()).unwrap_or(0));
+        if artifact.expected_bytes > 0 && total_bytes > artifact.expected_bytes {
+            return Err(MemoryError::Embedder(format!(
+                "artifact '{}' exceeded expected byte length {} (received {total_bytes} bytes)",
+                artifact.local_filename, artifact.expected_bytes
+            )));
+        }
+        hasher.update(&chunk);
         file.write_all(&chunk).await.map_err(|err| {
             MemoryError::Embedder(format!(
                 "write partial file '{}': {err}",
@@ -399,7 +405,9 @@ fn is_loopback_url(url: &str) -> bool {
 
 fn partial_download_path(dest_path: &Path) -> PathBuf {
     let mut name = dest_path.as_os_str().to_os_string();
-    name.push(".part");
+    let pid = std::process::id();
+    let nonce: u64 = rand::random();
+    name.push(format!(".part.{pid}.{nonce:016x}"));
     PathBuf::from(name)
 }
 

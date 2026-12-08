@@ -28,6 +28,7 @@ pub const DEFAULT_BACKFILL_BATCH_SIZE: usize = 16;
 /// Cooperative yield between backfill batches so live recall and SQLite writes stay low-latency.
 pub const DEFAULT_BACKFILL_YIELD: Duration = Duration::from_millis(25);
 
+const INITIAL_CONFIG_GRACE_WINDOW: Duration = Duration::from_secs(5);
 const INITIAL_RETRY_BACKOFF: Duration = Duration::from_secs(15);
 const SECOND_RETRY_BACKOFF: Duration = Duration::from_secs(60);
 const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(300);
@@ -164,6 +165,11 @@ impl std::fmt::Debug for ModelRuntimeCoordinator {
 
 impl ModelRuntimeCoordinator {
     /// Spawns the non-blocking background coordinator task managing `embedder` and `reranker`.
+    ///
+    /// When `await_initial_config` is `true` (supervised `oms` mode), the worker waits up to 5 s
+    /// or until the first host `on_config_changed` snapshot arrives before firing external
+    /// Hugging Face probes/downloads so hosts configured with `embedder = "disabled"` or a private
+    /// mirror never issue unintended outbound startup requests.
     #[must_use]
     pub fn spawn(
         models_dir: PathBuf,
@@ -171,6 +177,7 @@ impl ModelRuntimeCoordinator {
         embedder: Arc<LocalOnnxEmbedder>,
         reranker: Arc<LocalOnnxReranker>,
         initial_config: MemoryRuntimeConfig,
+        await_initial_config: bool,
     ) -> Self {
         let (config_tx, config_rx) = watch::channel(initial_config);
         let backfill_notify = Arc::new(Notify::new());
@@ -186,6 +193,7 @@ impl ModelRuntimeCoordinator {
             backfill_notify: Arc::clone(&backfill_notify),
             resolved_hf_endpoint: Arc::clone(&resolved_hf_endpoint),
             cancel: cancel.clone(),
+            await_initial_config,
             cached_explicit_endpoint: None,
             cached_resolved_endpoint: None,
             retry_delay: INITIAL_RETRY_BACKOFF,
@@ -241,14 +249,65 @@ struct CoordinatorWorker {
     backfill_notify: Arc<Notify>,
     resolved_hf_endpoint: Arc<RwLock<Option<String>>>,
     cancel: CancelToken,
+    await_initial_config: bool,
     cached_explicit_endpoint: Option<String>,
     cached_resolved_endpoint: Option<String>,
     retry_delay: Duration,
     next_retry_at: Option<Instant>,
 }
 
+struct StepCancelGuard {
+    token: CancelToken,
+    watcher: tokio::task::JoinHandle<()>,
+}
+
+impl StepCancelGuard {
+    fn start(
+        parent_cancel: &CancelToken,
+        config_rx: &watch::Receiver<MemoryRuntimeConfig>,
+    ) -> Self {
+        let token = CancelToken::new();
+        if parent_cancel.is_cancelled() || config_rx.has_changed().unwrap_or(false) {
+            token.cancel();
+        }
+        let child = token.clone();
+        let parent = parent_cancel.clone();
+        let mut rx = config_rx.clone();
+        let watcher = tokio::spawn(async move {
+            tokio::select! {
+                () = parent.cancelled() => child.cancel(),
+                _ = rx.changed() => child.cancel(),
+                () = child.cancelled() => {}
+            }
+        });
+        Self { token, watcher }
+    }
+}
+
+impl Drop for StepCancelGuard {
+    fn drop(&mut self) {
+        self.token.cancel();
+        self.watcher.abort();
+    }
+}
+
 impl CoordinatorWorker {
     async fn run(mut self) {
+        if self.await_initial_config {
+            tokio::select! {
+                () = self.cancel.cancelled() => {
+                    debug!("ModelRuntimeCoordinator worker stopped during initial config grace window");
+                    return;
+                }
+                res = self.config_rx.changed() => {
+                    if res.is_err() {
+                        return;
+                    }
+                }
+                () = tokio::time::sleep(INITIAL_CONFIG_GRACE_WINDOW) => {}
+            }
+        }
+
         let mut last_embedder_mode: Option<EmbedderMode> = None;
         let mut last_reranker_mode: Option<RerankerMode> = None;
 
@@ -269,6 +328,9 @@ impl CoordinatorWorker {
                 break;
             }
 
+            if self.config_rx.has_changed().unwrap_or(false) {
+                continue;
+            }
             if !self.wait_for_next_event().await {
                 break;
             }
@@ -309,13 +371,17 @@ impl CoordinatorWorker {
     }
 
     async fn reconcile_active_providers(&mut self, cfg: &MemoryRuntimeConfig) -> bool {
+        let step = StepCancelGuard::start(&self.cancel, &self.config_rx);
         let retry_ready = self.next_retry_at.is_none_or(|ts| Instant::now() >= ts);
 
         if self.embedder.status() != ProviderStatus::Ready
             && retry_ready
-            && !self.ensure_embedder_loaded(cfg).await
+            && matches!(
+                self.ensure_embedder_loaded(cfg, &step.token).await,
+                Err(MemoryError::Cancelled)
+            )
         {
-            return false;
+            return !self.cancel.is_cancelled();
         }
 
         if self.embedder.status() == ProviderStatus::Ready {
@@ -324,12 +390,12 @@ impl CoordinatorWorker {
                 self.embedder.as_ref(),
                 DEFAULT_BACKFILL_BATCH_SIZE,
                 DEFAULT_BACKFILL_YIELD,
-                &self.cancel,
+                &step.token,
             )
             .await
             {
                 Ok(_) => {}
-                Err(MemoryError::Cancelled) => return false,
+                Err(MemoryError::Cancelled) => return !self.cancel.is_cancelled(),
                 Err(err) => {
                     warn!(error = %err, "background embedding backfill failed; will retry");
                     self.schedule_retry();
@@ -341,25 +407,31 @@ impl CoordinatorWorker {
         if cfg.reranker == RerankerMode::LocalOnnx
             && self.reranker.status() != ProviderStatus::Ready
             && reranker_retry_ready
-            && !self.ensure_reranker_loaded(cfg).await
+            && matches!(
+                self.ensure_reranker_loaded(cfg, &step.token).await,
+                Err(MemoryError::Cancelled)
+            )
         {
-            return false;
+            return !self.cancel.is_cancelled();
         }
 
         true
     }
 
-    async fn ensure_embedder_loaded(&mut self, cfg: &MemoryRuntimeConfig) -> bool {
-        let endpoint = self.resolve_or_reuse_endpoint(cfg).await;
-        if self.cancel.is_cancelled() {
-            return false;
+    async fn ensure_embedder_loaded(
+        &mut self,
+        cfg: &MemoryRuntimeConfig,
+        step_cancel: &CancelToken,
+    ) -> Result<()> {
+        let endpoint = self.resolve_or_reuse_endpoint(cfg, step_cancel).await?;
+        if !self.embedder.try_set_pending_download() {
+            return Ok(());
         }
-        self.embedder.set_pending_download();
         match ensure_model_bundle(
             &self.models_dir,
             self.embedder.bundle(),
             &endpoint,
-            &self.cancel,
+            step_cancel,
         )
         .await
         {
@@ -367,36 +439,40 @@ impl CoordinatorWorker {
                 Ok(()) => {
                     self.retry_delay = INITIAL_RETRY_BACKOFF;
                     self.next_retry_at = None;
-                    true
+                    Ok(())
                 }
                 Err(err) => {
                     warn!(error = %err, "failed to initialize local ONNX embedder session");
-                    self.embedder.set_unavailable(err.to_string());
+                    let _ = self.embedder.try_set_unavailable(err.to_string());
                     self.schedule_retry();
-                    true
+                    Ok(())
                 }
             },
-            Err(MemoryError::Cancelled) => false,
+            Err(MemoryError::Cancelled) => Err(MemoryError::Cancelled),
             Err(err) => {
                 warn!(error = %err, endpoint = %endpoint, "failed to download local ONNX embedder");
-                self.embedder.set_unavailable(err.to_string());
+                self.invalidate_auto_probe_endpoint(cfg);
+                let _ = self.embedder.try_set_unavailable(err.to_string());
                 self.schedule_retry();
-                true
+                Ok(())
             }
         }
     }
 
-    async fn ensure_reranker_loaded(&mut self, cfg: &MemoryRuntimeConfig) -> bool {
-        let endpoint = self.resolve_or_reuse_endpoint(cfg).await;
-        if self.cancel.is_cancelled() {
-            return false;
+    async fn ensure_reranker_loaded(
+        &mut self,
+        cfg: &MemoryRuntimeConfig,
+        step_cancel: &CancelToken,
+    ) -> Result<()> {
+        let endpoint = self.resolve_or_reuse_endpoint(cfg, step_cancel).await?;
+        if !self.reranker.try_set_pending_download() {
+            return Ok(());
         }
-        self.reranker.set_pending_download();
         match ensure_model_bundle(
             &self.models_dir,
             self.reranker.bundle(),
             &endpoint,
-            &self.cancel,
+            step_cancel,
         )
         .await
         {
@@ -404,34 +480,53 @@ impl CoordinatorWorker {
                 Ok(()) => {
                     self.retry_delay = INITIAL_RETRY_BACKOFF;
                     self.next_retry_at = None;
-                    true
+                    Ok(())
                 }
                 Err(err) => {
                     warn!(error = %err, "failed to initialize local ONNX reranker session");
-                    self.reranker.set_unavailable(err.to_string());
+                    let _ = self.reranker.try_set_unavailable(err.to_string());
                     self.schedule_retry();
-                    true
+                    Ok(())
                 }
             },
-            Err(MemoryError::Cancelled) => false,
+            Err(MemoryError::Cancelled) => Err(MemoryError::Cancelled),
             Err(err) => {
                 warn!(error = %err, endpoint = %endpoint, "failed to download local ONNX reranker");
-                self.reranker.set_unavailable(err.to_string());
+                self.invalidate_auto_probe_endpoint(cfg);
+                let _ = self.reranker.try_set_unavailable(err.to_string());
                 self.schedule_retry();
-                true
+                Ok(())
             }
         }
     }
 
-    async fn resolve_or_reuse_endpoint(&mut self, cfg: &MemoryRuntimeConfig) -> String {
-        if let Some(ref endpoint) = self.cached_resolved_endpoint {
-            return endpoint.clone();
+    fn invalidate_auto_probe_endpoint(&mut self, cfg: &MemoryRuntimeConfig) {
+        if cfg.hf_endpoint.is_none() {
+            self.cached_resolved_endpoint = None;
+            self.set_resolved_endpoint(None);
         }
-        let resolved = resolve_hf_endpoint(cfg.hf_endpoint.as_deref()).await;
+    }
+
+    async fn resolve_or_reuse_endpoint(
+        &mut self,
+        cfg: &MemoryRuntimeConfig,
+        step_cancel: &CancelToken,
+    ) -> Result<String> {
+        if step_cancel.is_cancelled() {
+            return Err(MemoryError::Cancelled);
+        }
+        if let Some(ref endpoint) = self.cached_resolved_endpoint {
+            return Ok(endpoint.clone());
+        }
+        let resolved = tokio::select! {
+            biased;
+            () = step_cancel.cancelled() => return Err(MemoryError::Cancelled),
+            url = resolve_hf_endpoint(cfg.hf_endpoint.as_deref()) => url,
+        };
         info!(hf_endpoint = %resolved, "resolved Hugging Face model endpoint");
         self.cached_resolved_endpoint = Some(resolved.clone());
         self.set_resolved_endpoint(Some(&resolved));
-        resolved
+        Ok(resolved)
     }
 
     fn set_resolved_endpoint(&self, value: Option<&str>) {

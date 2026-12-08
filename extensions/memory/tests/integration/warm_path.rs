@@ -483,3 +483,74 @@ async fn extension_plane_e2e_warm_modes_transient_failure_cursor_and_signal_lagg
     h.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn extension_plane_e2e_warm_poison_pill_parse_error_caps_retries_and_advances_cursor()
+-> TestResult {
+    let dir = tempdir()?;
+    let h = MemoryE2eHarness::start_with_warm_observer(
+        dir.path(),
+        auto_runtime_config(),
+        Some(Duration::from_secs(60)),
+    )
+    .await?;
+    let observer = Arc::clone(h.manager.observer().ok_or("missing warm observer")?);
+
+    h.oracle.push_turn(Vec::new());
+    submit_fg_text(
+        &h,
+        "Poison pill test turn: explain distributed Raft log compaction.",
+        "warm_poison_1",
+    )
+    .await?;
+    let _ = h.wait_foreground_turns(1).await?;
+
+    // Three consecutive unparseable extraction outputs: first 2 fail preserving cursor,
+    // 3rd hits MAX_PARSE_RETRIES_PER_SPAN, records a skipped episode, and advances cursor cleanly.
+    h.oracle
+        .push_extraction_response(Ok("definitely not json 1".to_owned()));
+    h.oracle
+        .push_extraction_response(Ok("definitely not json 2".to_owned()));
+    h.oracle
+        .push_extraction_response(Ok("definitely not json 3".to_owned()));
+
+    assert!(observer.flush_now().await.is_err());
+    assert!(h.backend.get_stream_cursor("foreground").await?.is_none());
+    assert!(observer.flush_now().await.is_err());
+    assert!(h.backend.get_stream_cursor("foreground").await?.is_none());
+    observer.flush_now().await?;
+    let cursor_after_skip = h
+        .backend
+        .get_stream_cursor("foreground")
+        .await?
+        .ok_or("expected cursor to advance after poison-pill retry cap")?;
+    assert!(cursor_after_skip.last_event_id >= 1);
+
+    // Subsequent valid turn ingests cleanly without being stuck behind the poison pill.
+    h.oracle.push_turn(Vec::new());
+    h.oracle.push_extraction_response(Ok(json!({
+        "episode_summary": "Captured clean post-poison memory.",
+        "episode_tags": ["raft"],
+        "memories": [
+            {
+                "content": "Team chose Raft snapshots every 10k log entries.",
+                "kind": "world",
+                "bank": "work/consensus",
+                "tags": ["raft"]
+            }
+        ]
+    })
+    .to_string()));
+    submit_fg_text(
+        &h,
+        "We decided to snapshot Raft logs every 10k entries.",
+        "warm_poison_2",
+    )
+    .await?;
+    let _ = h.wait_foreground_turns(2).await?;
+    observer.flush_now().await?;
+    assert_bank_count(&h, "work/consensus", 1).await?;
+
+    h.shutdown().await;
+    Ok(())
+}

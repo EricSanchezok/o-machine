@@ -345,33 +345,41 @@ pub fn prompt_allowed_write_banks(
     }
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Deserialize)]
 struct RawExtractionResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     episode_summary: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     episode_tags: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     memories: Vec<RawExtractedMemory>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawExtractedMemory {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     content: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     kind: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     bank: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     tags: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     entities: Vec<String>,
     #[serde(default)]
     confidence: Option<f32>,
     #[serde(default)]
     valid_from_iso: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     causal_links: Vec<usize>,
 }
 

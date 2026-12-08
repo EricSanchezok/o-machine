@@ -154,6 +154,7 @@ impl MemoryManager {
         backend: Arc<dyn MemoryBackend>,
         omachine: sdk::OMachineClient,
         fallback_config: MemoryRuntimeConfig,
+        await_initial_config: bool,
     ) -> Self {
         let embedder = Arc::new(LocalOnnxEmbedder::new(fallback_config.embedder));
         let reranker = Arc::new(LocalOnnxReranker::new(fallback_config.reranker));
@@ -163,6 +164,7 @@ impl MemoryManager {
             Arc::clone(&embedder),
             Arc::clone(&reranker),
             fallback_config.clone(),
+            await_initial_config,
         ));
         let acl = Arc::new(BankAclResolver::new(
             Arc::clone(&backend),

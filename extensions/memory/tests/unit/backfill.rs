@@ -386,6 +386,7 @@ async fn coordinator_handles_unavailable_mirror_and_disabled_hot_reload_without_
         Arc::clone(&embedder),
         Arc::clone(&reranker),
         cfg,
+        false,
     );
 
     // Wait briefly for the non-blocking worker to hit connection-refused and surface Unavailable.
@@ -421,5 +422,63 @@ async fn coordinator_handles_unavailable_mirror_and_disabled_hot_reload_without_
     assert_eq!(coordinator.resolved_hf_endpoint(), None);
 
     coordinator.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn supervised_coordinator_waits_for_initial_config_before_external_probe() -> TestResult {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempdir()?;
+    let backend = Arc::new(SqliteBackend::open(dir.path().join("supervised.db")).await?);
+    let embedder = Arc::new(LocalOnnxEmbedder::new(EmbedderMode::LocalOnnx));
+    let reranker = Arc::new(LocalOnnxReranker::new(RerankerMode::LocalOnnx));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&hits);
+    let server = tokio::spawn(async move {
+        while let Ok((_stream, _)) = listener.accept().await {
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let cfg = MemoryRuntimeConfig {
+        embedder: EmbedderMode::LocalOnnx,
+        reranker: RerankerMode::LocalOnnx,
+        hf_endpoint: Some(format!("http://{addr}")),
+        ..MemoryRuntimeConfig::default()
+    };
+    let coordinator = ModelRuntimeCoordinator::spawn(
+        dir.path().join("models"),
+        backend,
+        Arc::clone(&embedder),
+        Arc::clone(&reranker),
+        cfg,
+        true,
+    );
+
+    // Host immediately delivers `embedder = disabled` before the startup grace window elapses.
+    coordinator.notify_config_changed(MemoryRuntimeConfig {
+        embedder: EmbedderMode::Disabled,
+        reranker: RerankerMode::Disabled,
+        hf_endpoint: None,
+        ..MemoryRuntimeConfig::default()
+    });
+    for _ in 0..100 {
+        if embedder.status() == ProviderStatus::Disabled {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    assert_eq!(embedder.status(), ProviderStatus::Disabled);
+    assert_eq!(reranker.status(), ProviderStatus::Disabled);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    coordinator.shutdown().await;
+    server.abort();
     Ok(())
 }
