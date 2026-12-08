@@ -149,6 +149,7 @@ fn build_demo_registration(ext_source_id: SourceId) -> ExtensionRegistration {
                 name: "find".to_owned(),
                 description: "Find demo records".to_owned(),
                 params_schema: json!({ "type": "object" }),
+                exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
             }],
@@ -1417,6 +1418,7 @@ async fn extension_capability_errors_preserve_codes_and_multimodal_output_lossle
         name: name.to_owned(),
         description: format!("test {name}"),
         params_schema: json!({ "type": "object", "additionalProperties": false }),
+        exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
     };

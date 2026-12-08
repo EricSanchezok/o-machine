@@ -88,6 +88,7 @@ async fn anthropic_injects_cache_breakpoints_materializes_pdf_and_preserves_thin
         name: "send".to_owned(),
         description: "Send reply".to_owned(),
         params_schema: json!({"type":"object"}),
+        exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
     }];
@@ -483,6 +484,7 @@ async fn anthropic_rolling_cache_skips_thinking_and_empty_text_within_four_break
         name: "send".to_owned(),
         description: "Send reply".to_owned(),
         params_schema: json!({"type":"object"}),
+        exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
     }];

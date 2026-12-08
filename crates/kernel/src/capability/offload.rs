@@ -44,6 +44,7 @@ impl ReadBlobCapability {
                     },
                     "additionalProperties": false
                 }),
+                exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
             },

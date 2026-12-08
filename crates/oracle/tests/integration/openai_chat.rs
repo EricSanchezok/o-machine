@@ -76,6 +76,7 @@ async fn openai_chat_streams_reasoning_tool_calls_and_normalizes_five_bucket_usa
         name: "get_weather".to_owned(),
         description: "Look up weather".to_owned(),
         params_schema: json!({"type":"object","properties":{"city":{"type":"string"}}}),
+        exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
     }];

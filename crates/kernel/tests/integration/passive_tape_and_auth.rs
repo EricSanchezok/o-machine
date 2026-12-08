@@ -392,6 +392,7 @@ fn register_barrier_capability(
                 name: "wait".to_owned(),
                 description: "block until released".to_owned(),
                 params_schema: json!({ "type": "object" }),
+                exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
             },

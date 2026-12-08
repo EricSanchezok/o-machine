@@ -312,6 +312,7 @@ impl MemoryManager {
                         "required": ["query"],
                         "additionalProperties": false
                     }),
+                    exposure: None,
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Cancel,
                 },
@@ -327,6 +328,7 @@ impl MemoryManager {
                         },
                         "additionalProperties": false
                     }),
+                    exposure: None,
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Cancel,
                 },
@@ -346,6 +348,7 @@ impl MemoryManager {
                         "required": ["content"],
                         "additionalProperties": false
                     }),
+                    exposure: None,
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Atomic,
                 },
@@ -362,6 +365,7 @@ impl MemoryManager {
                         },
                         "additionalProperties": false
                     }),
+                    exposure: None,
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Atomic,
                 },

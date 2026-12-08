@@ -209,6 +209,7 @@ impl SchedulerManager {
                             "required": ["title", "trigger", "target"],
                             "additionalProperties": false
                         }),
+                        exposure: None,
                         locks: Vec::new(),
                         interrupt_policy: InterruptPolicy::Atomic,
                     },
@@ -226,6 +227,7 @@ impl SchedulerManager {
                             },
                             "additionalProperties": false
                         }),
+                        exposure: None,
                         locks: Vec::new(),
                         interrupt_policy: InterruptPolicy::Cancel,
                     },
@@ -253,6 +255,7 @@ impl SchedulerManager {
                             },
                             "additionalProperties": false
                         }),
+                        exposure: None,
                         locks: Vec::new(),
                         interrupt_policy: InterruptPolicy::Atomic,
                     },
@@ -267,6 +270,7 @@ impl SchedulerManager {
                             },
                             "additionalProperties": false
                         }),
+                        exposure: None,
                         locks: Vec::new(),
                         interrupt_policy: InterruptPolicy::Atomic,
                     },
@@ -309,6 +313,7 @@ impl SchedulerManager {
                             "required": ["title"],
                             "additionalProperties": false
                         }),
+                        exposure: None,
                         locks: Vec::new(),
                         interrupt_policy: InterruptPolicy::Atomic,
                     },
@@ -320,6 +325,7 @@ impl SchedulerManager {
                             "properties": {},
                             "additionalProperties": false
                         }),
+                        exposure: None,
                         locks: Vec::new(),
                         interrupt_policy: InterruptPolicy::Cancel,
                     },
@@ -334,6 +340,7 @@ impl SchedulerManager {
                             },
                             "additionalProperties": false
                         }),
+                        exposure: None,
                         locks: Vec::new(),
                         interrupt_policy: InterruptPolicy::Atomic,
                     },

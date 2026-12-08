@@ -142,6 +142,7 @@ impl SpawnCapability {
                     },
                     "additionalProperties": false
                 }),
+                exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
             },
@@ -237,6 +238,7 @@ impl PatchBotCapability {
                     },
                     "additionalProperties": false
                 }),
+                exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
             },
@@ -326,6 +328,7 @@ impl StopCapability {
                     "properties": { "bot_id": { "type": "string" } },
                     "additionalProperties": false
                 }),
+                exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
             },
@@ -368,6 +371,7 @@ impl CloseCapability {
                     "properties": { "bot_id": { "type": "string" } },
                     "additionalProperties": false
                 }),
+                exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
             },
@@ -420,6 +424,7 @@ impl SendCapability {
                     },
                     "additionalProperties": false
                 }),
+                exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
             },
@@ -522,6 +527,7 @@ impl TalkCapability {
                     },
                     "additionalProperties": false
                 }),
+                exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
             },
@@ -613,6 +619,7 @@ impl QueryBotsCapability {
                     },
                     "additionalProperties": false
                 }),
+                exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
             },
@@ -710,6 +717,7 @@ impl ReadSkillCapability {
                     },
                     "additionalProperties": false
                 }),
+                exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
             },

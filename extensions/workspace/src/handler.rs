@@ -750,6 +750,7 @@ fn exec_capability_spec(sandbox: &SandboxReport, limits: &WorkspaceLimits) -> Ca
             },
             "additionalProperties": false
         }),
+        exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
     }
@@ -791,6 +792,7 @@ fn proc_capability_spec() -> CapabilitySpec {
             },
             "additionalProperties": false
         }),
+        exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
     }
@@ -823,6 +825,7 @@ fn blob_capability_specs() -> [CapabilitySpec; 2] {
                 },
                 "additionalProperties": false
             }),
+            exposure: None,
             locks: Vec::new(),
             interrupt_policy: InterruptPolicy::Cancel,
         },
@@ -856,6 +859,7 @@ fn blob_capability_specs() -> [CapabilitySpec; 2] {
                 },
                 "additionalProperties": false
             }),
+            exposure: None,
             locks: Vec::new(),
             interrupt_policy: InterruptPolicy::Cancel,
         },

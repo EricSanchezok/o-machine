@@ -34,6 +34,7 @@ fn simple_spec(name: &str) -> CapabilitySpec {
         name: name.to_owned(),
         description: format!("{name} tool"),
         params_schema: json!({"type": "object"}),
+        exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
     }
@@ -1396,6 +1397,7 @@ fn register_linked_foreground_test_groups(h: &TestHarness) -> TestResult {
                         "title": { "type": "string", "description": "Job title for {{tool:create}}" }
                     }
                 }),
+                exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
             },
@@ -1534,6 +1536,7 @@ fn sample_remote_ws_group() -> CapabilityGroup {
                         "cmd": { "type": "string", "description": "Command for {{group}}" }
                     }
                 }),
+                exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
             },
@@ -1710,5 +1713,127 @@ async fn bot_prompt_adapts_to_policy_and_multi_instance_remote_linking_preserves
     if let Ok(sess) = mac_worker.await {
         sess.disconnect();
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn per_entry_exposure_narrowing_hides_foreground_only_tool_from_bots_and_rejects_disjoint()
+-> TestResult {
+    let h = TestHarness::new();
+    let registry = h.kernel.capabilities();
+
+    let shared_tool = Arc::new(StaticCapability {
+        spec: CapabilitySpec::new("recall", "Search memories", json!({ "type": "object" })),
+        output: "ok".to_owned(),
+    });
+    let fg_only_tool = Arc::new(StaticCapability {
+        spec: CapabilitySpec::new("forget", "Invalidate memory", json!({ "type": "object" }))
+            .with_exposure(AgentExposure::Foreground),
+        output: "forgotten".to_owned(),
+    });
+
+    registry.register_group(
+        CapabilityGroupMeta {
+            name: "mem".to_owned(),
+            exposure: AgentExposure::Both,
+            claim: Some("Memory access".to_owned()),
+            instructions: Some("Use {{tool:recall}} to search.".to_owned()),
+        },
+        vec![shared_tool, fg_only_tool],
+    )?;
+
+    let fg_caps = registry.foreground_capabilities();
+    let bot_caps = registry.bot_capabilities();
+    assert!(fg_caps.iter().any(|s| s.name == "mem__recall"));
+    assert!(fg_caps.iter().any(|s| s.name == "mem__forget"));
+    assert!(bot_caps.iter().any(|s| s.name == "mem__recall"));
+    assert!(!bot_caps.iter().any(|s| s.name == "mem__forget"));
+
+    let fg_inst = registry
+        .foreground_group_instructions()
+        .iter()
+        .find(|g| g.group == "mem")
+        .cloned()
+        .ok_or("missing fg mem instructions")?;
+    assert_eq!(fg_inst.capabilities, vec!["mem__forget", "mem__recall"]);
+    let bot_inst = registry
+        .bot_group_instructions()
+        .iter()
+        .find(|g| g.group == "mem")
+        .cloned()
+        .ok_or("missing bot mem instructions")?;
+    assert_eq!(bot_inst.capabilities, vec!["mem__recall"]);
+
+    h.oracle.push_step(
+        "bot",
+        ScriptedStep::turn(call_turn("c_deny", "mem__forget", json!({}))),
+    );
+    h.oracle
+        .push_step("bot", ScriptedStep::turn(text_turn("done")));
+    let _bot = h
+        .kernel
+        .bots()
+        .spawn(
+            &kernel::bot::BotSender::foreground(),
+            "narrow-bot".to_owned(),
+            "Checks memory".to_owned(),
+            None,
+            Some(vec![Part::text("try forget")]),
+            None,
+        )
+        .await?;
+    h.wait_until_bots_idle().await;
+
+    let bot_reqs: Vec<_> = h
+        .oracle
+        .recorded_requests()
+        .into_iter()
+        .filter(|r| r.model == "bot")
+        .collect();
+    assert!(
+        !bot_reqs[0]
+            .capability_names
+            .iter()
+            .any(|n| n == "mem__forget")
+    );
+    let denied = bot_reqs[1]
+        .items
+        .iter()
+        .find_map(|item| match item {
+            EventKind::CapabilityResult {
+                call_id,
+                parts,
+                is_error: true,
+            } if call_id == "c_deny" => Some(concat_parts_text(parts)),
+            _ => None,
+        })
+        .ok_or("expected Stage-1 rejection for mem__forget")?;
+    assert!(denied.contains("not_found") || denied.contains("mem__forget"));
+    Ok(())
+}
+
+#[test]
+fn disjoint_per_entry_exposure_fails_registration() -> TestResult {
+    let h = TestHarness::new();
+    let bad_tool = Arc::new(StaticCapability {
+        spec: CapabilitySpec::new("admin", "Admin action", json!({ "type": "object" }))
+            .with_exposure(AgentExposure::Foreground),
+        output: "never".to_owned(),
+    });
+    let err = h
+        .kernel
+        .capabilities()
+        .register_group(
+            CapabilityGroupMeta {
+                name: "botonly".to_owned(),
+                exposure: AgentExposure::Bot,
+                claim: None,
+                instructions: None,
+            },
+            vec![bad_tool],
+        )
+        .err()
+        .ok_or("disjoint group/entry exposure must fail registration")?;
+    assert!(matches!(err, KernelError::InvalidArgument(_)));
     Ok(())
 }

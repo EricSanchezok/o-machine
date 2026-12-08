@@ -565,7 +565,8 @@ impl CapabilityRegistry {
         }
 
         let mut seen_names = HashSet::with_capacity(entries.len());
-        for capability in &entries {
+        let mut resolved_entries = Vec::with_capacity(entries.len());
+        for capability in entries {
             let raw_spec = capability.spec();
             if !is_valid_capability_name(&raw_spec.name) {
                 return Err(KernelError::InvalidArgument(format!(
@@ -573,12 +574,14 @@ impl CapabilityRegistry {
                     raw_spec.name, meta.name
                 )));
             }
-            if !seen_names.insert(raw_spec.name.as_str()) {
+            if !seen_names.insert(raw_spec.name.clone()) {
                 return Err(KernelError::InvalidArgument(format!(
                     "duplicate capability name '{}' in group '{}'",
                     raw_spec.name, meta.name
                 )));
             }
+            let effective_exposure = resolve_entry_exposure(&meta.name, meta.exposure, raw_spec)?;
+            resolved_entries.push((effective_exposure, capability));
         }
 
         let linked = compile_linked_entries(
@@ -588,10 +591,7 @@ impl CapabilityRegistry {
             None,
             None,
             None,
-            entries
-                .into_iter()
-                .map(|cap| (meta.exposure, cap))
-                .collect(),
+            resolved_entries,
         );
 
         let mut state = self
@@ -667,37 +667,40 @@ impl CapabilityRegistry {
     ) -> Result<bool> {
         // Link templates and precompile JSON Schemas strictly outside the global write lock so
         // concurrent Foreground/Bot read locks never block on CPU-bound compilation.
-        let compiled_groups: Vec<(String, RegisteredGroupRecord)> = groups
-            .into_iter()
-            .map(
-                |RemoteCapabilityGroup {
-                     namespaced_name,
-                     group: raw_group,
-                     handlers,
-                 }| {
-                    let exposure = raw_group.exposure;
-                    let linked = compile_linked_entries(
-                        &namespaced_name,
-                        raw_group.claim,
-                        raw_group.instructions,
-                        Some(source_id),
-                        Some(source_id),
-                        Some(epoch),
-                        handlers.into_iter().map(|cap| (exposure, cap)).collect(),
-                    );
-                    (
-                        namespaced_name,
-                        RegisteredGroupRecord {
-                            exposure,
-                            claim: linked.claim,
-                            instructions: linked.instructions,
-                            owner_node: Some((source_id.clone(), epoch)),
-                            entries: linked.entries,
-                        },
-                    )
+        let mut compiled_groups = Vec::with_capacity(groups.len());
+        for RemoteCapabilityGroup {
+            namespaced_name,
+            group: raw_group,
+            handlers,
+        } in groups
+        {
+            let exposure = raw_group.exposure;
+            let mut resolved_handlers = Vec::with_capacity(handlers.len());
+            for cap in handlers {
+                let effective_exposure =
+                    resolve_entry_exposure(&namespaced_name, exposure, cap.spec())?;
+                resolved_handlers.push((effective_exposure, cap));
+            }
+            let linked = compile_linked_entries(
+                &namespaced_name,
+                raw_group.claim,
+                raw_group.instructions,
+                Some(source_id),
+                Some(source_id),
+                Some(epoch),
+                resolved_handlers,
+            );
+            compiled_groups.push((
+                namespaced_name,
+                RegisteredGroupRecord {
+                    exposure,
+                    claim: linked.claim,
+                    instructions: linked.instructions,
+                    owner_node: Some((source_id.clone(), epoch)),
+                    entries: linked.entries,
                 },
-            )
-            .collect();
+            ));
+        }
 
         let mut state = self
             .state
@@ -830,6 +833,22 @@ struct LinkedGroupEntries {
     entries: Vec<RegisteredCapability>,
 }
 
+fn resolve_entry_exposure(
+    group_name: &str,
+    group_exposure: AgentExposure,
+    spec: &CapabilitySpec,
+) -> Result<AgentExposure> {
+    match spec.exposure {
+        Some(override_exp) => group_exposure.intersect(override_exp).ok_or_else(|| {
+            KernelError::InvalidArgument(format!(
+                "capability '{}' exposure '{}' is disjoint from group '{}' exposure '{}'",
+                spec.name, override_exp, group_name, group_exposure
+            ))
+        }),
+        None => Ok(group_exposure),
+    }
+}
+
 fn compile_linked_entries(
     namespaced_group: &str,
     raw_claim: Option<String>,
@@ -948,6 +967,7 @@ fn prepare_remote_groups(
                     entry.name, group.name
                 )));
             }
+            resolve_entry_exposure(&group.name, group.exposure, entry)?;
         }
         let namespaced = namespace_remote_group(source_id, &group.name);
         if !seen_groups.insert(namespaced.clone()) {

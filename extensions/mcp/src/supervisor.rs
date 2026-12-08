@@ -1399,6 +1399,7 @@ fn build_tool_bundle(
             name: cap_name.clone(),
             description: description.clone(),
             params_schema: params_schema.clone(),
+            exposure: None,
             locks: Vec::new(),
             interrupt_policy: proto::capability::InterruptPolicy::Cancel,
         };

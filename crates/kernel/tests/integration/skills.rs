@@ -40,6 +40,7 @@ fn make_group_cap(name: &str, out: &str) -> Arc<dyn Capability> {
             name: name.to_owned(),
             description: format!("test tool {name}"),
             params_schema: json!({"type": "object"}),
+            exposure: None,
             locks: Vec::new(),
             interrupt_policy: InterruptPolicy::Cancel,
         },

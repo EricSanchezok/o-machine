@@ -104,6 +104,19 @@ impl AgentExposure {
     pub const fn allows_bot(self) -> bool {
         matches!(self, Self::Bot | Self::Both)
     }
+
+    /// Intersects two Stage-1 exposure gates, returning `None` when they are disjoint
+    /// (for example `Foreground` vs `Bot`).
+    #[inline]
+    #[must_use]
+    pub const fn intersect(self, other: Self) -> Option<Self> {
+        match (self, other) {
+            (Self::Both, narrowed) | (narrowed, Self::Both) => Some(narrowed),
+            (Self::Foreground, Self::Foreground) => Some(Self::Foreground),
+            (Self::Bot, Self::Bot) => Some(Self::Bot),
+            (Self::Foreground, Self::Bot) | (Self::Bot, Self::Foreground) => None,
+        }
+    }
 }
 
 impl std::fmt::Display for AgentExposure {
@@ -134,12 +147,58 @@ pub struct CapabilitySpec {
     pub description: String,
     /// JSON Schema describing expected `args`.
     pub params_schema: Value,
+    /// Optional per-entry Stage-1 exposure narrowing within the enclosing [`CapabilityGroup`].
+    ///
+    /// When `None`, the entry inherits [`CapabilityGroup::exposure`]. When `Some`, the kernel
+    /// intersects it with the group exposure and rejects disjoint combinations at registration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure: Option<AgentExposure>,
     /// Local mutual-exclusion lock keys or `{field}` argument templates (`empty` means lock-free).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub locks: Vec<String>,
     /// Cancellation handling policy during active execution.
     #[serde(default)]
     pub interrupt_policy: InterruptPolicy,
+}
+
+impl CapabilitySpec {
+    /// Constructs a lock-free, group-inheriting [`CapabilitySpec`] with default cancel policy.
+    #[must_use]
+    pub fn new(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        params_schema: Value,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            params_schema,
+            exposure: None,
+            locks: Vec::new(),
+            interrupt_policy: InterruptPolicy::Cancel,
+        }
+    }
+
+    /// Narrows Stage-1 exposure for this individual entry within its enclosing [`CapabilityGroup`].
+    #[must_use]
+    pub const fn with_exposure(mut self, exposure: AgentExposure) -> Self {
+        self.exposure = Some(exposure);
+        self
+    }
+
+    /// Attaches local mutual-exclusion lock key templates.
+    #[must_use]
+    pub fn with_locks(mut self, locks: Vec<String>) -> Self {
+        self.locks = locks;
+        self
+    }
+
+    /// Sets the cancellation handling policy for in-flight invocations.
+    #[must_use]
+    pub const fn with_interrupt_policy(mut self, policy: InterruptPolicy) -> Self {
+        self.interrupt_policy = policy;
+        self
+    }
 }
 
 /// Cohesive bundle of capabilities registered by an MCP server, plugin, or remote node.

@@ -95,6 +95,7 @@ pub fn skill_write_capability_specs() -> [CapabilitySpec; 2] {
                 },
                 "additionalProperties": false
             }),
+            exposure: None,
             locks: Vec::new(),
             interrupt_policy: InterruptPolicy::Cancel,
         },
@@ -111,6 +112,7 @@ pub fn skill_write_capability_specs() -> [CapabilitySpec; 2] {
                 },
                 "additionalProperties": false
             }),
+            exposure: None,
             locks: Vec::new(),
             interrupt_policy: InterruptPolicy::Cancel,
         },

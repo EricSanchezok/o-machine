@@ -759,6 +759,7 @@ fn open_capability_spec() -> CapabilitySpec {
             },
             "additionalProperties": false
         }),
+        exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
     }
@@ -804,6 +805,7 @@ fn snapshot_capability_spec() -> CapabilitySpec {
             },
             "additionalProperties": false
         }),
+        exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
     }
@@ -871,6 +873,7 @@ fn act_capability_spec() -> CapabilitySpec {
             },
             "additionalProperties": false
         }),
+        exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
     }
@@ -901,6 +904,7 @@ fn download_capability_spec() -> CapabilitySpec {
             },
             "additionalProperties": false
         }),
+        exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
     }
@@ -939,6 +943,7 @@ fn inspect_capability_spec(allow_eval: bool) -> CapabilitySpec {
             },
             "additionalProperties": false
         }),
+        exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
     }
@@ -977,6 +982,7 @@ fn handoff_capability_spec() -> CapabilitySpec {
             },
             "additionalProperties": false
         }),
+        exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
     }

@@ -141,6 +141,7 @@ fn open_spec(name: &str) -> CapabilitySpec {
             },
             "additionalProperties": false
         }),
+        exposure: None,
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
     }
@@ -510,6 +511,7 @@ async fn schema_validation_reports_rich_diagnostics_before_hooks_and_automatical
             },
             "additionalProperties": false
         }),
+        exposure: None,
         locks: vec!["job:{cmd}".to_owned()],
         interrupt_policy: InterruptPolicy::Cancel,
     };
@@ -687,6 +689,7 @@ async fn uncompilable_third_party_schema_registers_gracefully_and_executes() -> 
                 name: "broken_schema".to_owned(),
                 description: "has invalid json schema".to_owned(),
                 params_schema: json!({ "type": 12345 }),
+                exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
             },
@@ -731,6 +734,7 @@ async fn before_capability_distinguishes_policy_deny_from_fail_closed_hook_crash
                     "properties": { "mode": { "type": "string" } },
                     "additionalProperties": false
                 }),
+                exposure: None,
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
             },

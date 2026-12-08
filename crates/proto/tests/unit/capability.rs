@@ -267,3 +267,53 @@ fn capability_template_linker_resolves_known_symbols_and_preserves_foreign_templ
     assert_eq!(serde_json::from_value::<GroupInstructions>(encoded)?, gi);
     Ok(())
 }
+
+#[test]
+fn agent_exposure_intersect_and_spec_exposure_wire_round_trip() -> TestResult {
+    assert_eq!(
+        AgentExposure::Both.intersect(AgentExposure::Foreground),
+        Some(AgentExposure::Foreground)
+    );
+    assert_eq!(
+        AgentExposure::Both.intersect(AgentExposure::Bot),
+        Some(AgentExposure::Bot)
+    );
+    assert_eq!(
+        AgentExposure::Foreground.intersect(AgentExposure::Both),
+        Some(AgentExposure::Foreground)
+    );
+    assert_eq!(
+        AgentExposure::Foreground.intersect(AgentExposure::Foreground),
+        Some(AgentExposure::Foreground)
+    );
+    assert_eq!(
+        AgentExposure::Bot.intersect(AgentExposure::Bot),
+        Some(AgentExposure::Bot)
+    );
+    assert_eq!(
+        AgentExposure::Foreground.intersect(AgentExposure::Bot),
+        None
+    );
+    assert_eq!(
+        AgentExposure::Bot.intersect(AgentExposure::Foreground),
+        None
+    );
+
+    let inherited = CapabilitySpec::new("recall", "Search memories", json!({"type": "object"}));
+    let inherited_json = serde_json::to_value(&inherited)?;
+    assert!(inherited_json.get("exposure").is_none());
+    assert_eq!(
+        serde_json::from_value::<CapabilitySpec>(inherited_json)?,
+        inherited
+    );
+
+    let narrowed = CapabilitySpec::new("forget", "Invalidate memory", json!({"type": "object"}))
+        .with_exposure(AgentExposure::Foreground);
+    let narrowed_json = serde_json::to_value(&narrowed)?;
+    assert_eq!(narrowed_json["exposure"], "foreground");
+    assert_eq!(
+        serde_json::from_value::<CapabilitySpec>(narrowed_json)?,
+        narrowed
+    );
+    Ok(())
+}
