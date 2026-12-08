@@ -19,15 +19,16 @@ use clap::parser::ValueSource;
 use clap::{Args, CommandFactory as _, FromArgMatches as _, Parser, Subcommand, ValueEnum};
 use om_ext_workspace::env::{
     OMACHINE_ALLOW_INSECURE_HTTP, OMACHINE_WORKSPACE_ALLOW_SKILL_WRITE, OMACHINE_WORKSPACE_CLAIM,
-    OMACHINE_WORKSPACE_DIR, OMACHINE_WORKSPACE_ENDPOINT, OMACHINE_WORKSPACE_GROUP,
-    OMACHINE_WORKSPACE_MIRROR, OMACHINE_WORKSPACE_MOUNTS, OMACHINE_WORKSPACE_PASS_ENV,
-    OMACHINE_WORKSPACE_SANDBOX, OMACHINE_WORKSPACE_SKILLS_DIR, OMACHINE_WORKSPACE_SOURCE_ID,
-    OMACHINE_WORKSPACE_SPOOL_DIR, OMACHINE_WORKSPACE_TOKEN, OMACHINE_WORKSPACE_TOKEN_FILE,
-    capture_sanitized_child_env, current_exe_path, default_skills_dir, default_spool_dir,
-    has_supervised_env, init_daemon_tracing, try_load_supervised_env,
+    OMACHINE_WORKSPACE_CONTROL_NAMESPACE, OMACHINE_WORKSPACE_DIR, OMACHINE_WORKSPACE_ENDPOINT,
+    OMACHINE_WORKSPACE_GROUP, OMACHINE_WORKSPACE_MIRROR, OMACHINE_WORKSPACE_MOUNTS,
+    OMACHINE_WORKSPACE_PASS_ENV, OMACHINE_WORKSPACE_SANDBOX, OMACHINE_WORKSPACE_SKILLS_DIR,
+    OMACHINE_WORKSPACE_SOURCE_ID, OMACHINE_WORKSPACE_SPOOL_DIR, OMACHINE_WORKSPACE_TOKEN,
+    OMACHINE_WORKSPACE_TOKEN_FILE, capture_sanitized_child_env, current_exe_path,
+    default_skills_dir, default_spool_dir, has_supervised_env, init_daemon_tracing,
+    try_load_supervised_env,
 };
 use om_ext_workspace::{
-    DEFAULT_WORKSPACE_GROUP, MirrorMode, Result, SandboxMode, WORKSPACE_CONTROL_NAMESPACE,
+    DEFAULT_WORKSPACE_CONTROL_NAMESPACE, DEFAULT_WORKSPACE_GROUP, MirrorMode, Result, SandboxMode,
     WorkspaceConfig, WorkspaceError, WorkspaceLimits, WorkspaceManager, WorkspaceMount,
     apply_mirror_defaults, resolve_mirror_profile,
 };
@@ -170,10 +171,13 @@ struct ServeArgs {
     /// Additional non-secret env var names forwarded to child commands (repeatable or comma-separated).
     #[arg(long = "pass-env", value_delimiter = ',', env = OMACHINE_WORKSPACE_PASS_ENV)]
     pass_env: Vec<String>,
-    /// Register the `workspace.*` Control Plane namespace (default `true`; disable when running
-    /// multiple sidecars against one `oms` so only one sidecar owns `workspace.*`).
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-    control_namespace: bool,
+    /// Explicit Control Plane namespace override (must equal `<id>` or start with `<id>-` for
+    /// `ext:<id>` tokens; when omitted, derives `<id>` from `ext:<id>` or `"workspace"`).
+    #[arg(long, env = OMACHINE_WORKSPACE_CONTROL_NAMESPACE)]
+    control_namespace: Option<String>,
+    /// Disable Control Plane registration (capability-only sidecar without `UpcallKind::Control`).
+    #[arg(long, default_value_t = false, conflicts_with = "control_namespace")]
+    no_control_namespace: bool,
     /// Automatically reap running processes owned by a `Bot` when it is archived via `close`
     /// (`BotStatus::Closed`; never kills processes when a `Bot` merely finishes and becomes `Idle`).
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
@@ -206,6 +210,7 @@ impl fmt::Debug for ServeArgs {
             .field("sandbox", &self.sandbox)
             .field("mirror_mode", &self.mirror_mode)
             .field("control_namespace", &self.control_namespace)
+            .field("no_control_namespace", &self.no_control_namespace)
             .finish_non_exhaustive()
     }
 }
@@ -284,6 +289,7 @@ async fn run_serve(args: ServeArgs, workdir_explicit_cli: bool) -> Result<()> {
         sandbox_mode: args.sandbox.into(),
         self_exe: current_exe_path(),
         reap_on_bot_close: args.reap_on_bot_close,
+        control_namespace: resolved.control_namespace,
         limits: WorkspaceLimits {
             default_yield_ms: args.default_yield_ms,
             max_concurrent_procs: args.max_concurrent_procs,
@@ -294,28 +300,7 @@ async fn run_serve(args: ServeArgs, workdir_explicit_cli: bool) -> Result<()> {
 
     let manager = Arc::new(WorkspaceManager::new(config)?);
     let sandbox = manager.sandbox_report().clone();
-    let control_services = if resolved.register_control_namespace {
-        vec![
-            proto::ControlServiceSpec::new(WORKSPACE_CONTROL_NAMESPACE)
-                .with_description("Workspace execution sandbox, mounts, and background processes")
-                .with_actions(vec![
-                    proto::ControlActionSpec::new(
-                        "status",
-                        "Inspect mounted workspaces and sandbox status",
-                    ),
-                    proto::ControlActionSpec::new(
-                        "procs",
-                        "List active and recently exited workspace processes",
-                    ),
-                    proto::ControlActionSpec::new(
-                        "kill",
-                        "Terminate one or more background workspace processes",
-                    ),
-                ]),
-        ]
-    } else {
-        Vec::new()
-    };
+    let control_services = manager.control_services();
     let mut signal_topics = vec![SignalTopic::Skills];
     if args.reap_on_bot_close {
         signal_topics.push(SignalTopic::Bots);
@@ -344,6 +329,7 @@ async fn run_serve(args: ServeArgs, workdir_explicit_cli: bool) -> Result<()> {
 
     info!(
         source_id = %resolved.source.id,
+        control_namespace = manager.control_namespace().unwrap_or("<disabled>"),
         skills_dir = %resolved.skills_dir.display(),
         allow_skill_write = resolved.allow_skill_write,
         sandbox_level = ?sandbox.effective_level,
@@ -369,7 +355,20 @@ struct ResolvedDaemonConfig {
     spool_dir: PathBuf,
     skills_dir: PathBuf,
     allow_skill_write: bool,
-    register_control_namespace: bool,
+    control_namespace: Option<String>,
+}
+
+fn resolve_control_namespace(args: &ServeArgs, source_id: &SourceId) -> Result<Option<String>> {
+    if args.no_control_namespace {
+        return Ok(None);
+    }
+    proto::resolve_extension_control_namespace(
+        source_id,
+        args.control_namespace.as_deref(),
+        DEFAULT_WORKSPACE_CONTROL_NAMESPACE,
+    )
+    .map(Some)
+    .map_err(WorkspaceError::InvalidArgument)
 }
 
 fn resolve_connection_and_mounts(
@@ -397,14 +396,16 @@ fn resolve_connection_and_mounts(
             .skills_dir
             .clone()
             .unwrap_or_else(|| supervised.data_dir.join("skills"));
+        let source = supervised.source();
+        let control_namespace = resolve_control_namespace(args, &source.id)?;
         return Ok(ResolvedDaemonConfig {
             omachine,
-            source: supervised.source(),
+            source,
             mounts,
             spool_dir,
             skills_dir,
             allow_skill_write: args.allow_skill_write.unwrap_or(true),
-            register_control_namespace: args.control_namespace,
+            control_namespace,
         });
     }
 
@@ -439,6 +440,7 @@ fn resolve_connection_and_mounts(
     let spool_dir = args.spool_dir.clone().unwrap_or_else(default_spool_dir);
     let skills_dir = args.skills_dir.clone().unwrap_or_else(default_skills_dir);
 
+    let control_namespace = resolve_control_namespace(args, &source_id)?;
     Ok(ResolvedDaemonConfig {
         omachine,
         source: Source::new(source_id, "extension"),
@@ -446,7 +448,7 @@ fn resolve_connection_and_mounts(
         spool_dir,
         skills_dir,
         allow_skill_write: args.allow_skill_write.unwrap_or(true),
-        register_control_namespace: args.control_namespace,
+        control_namespace,
     })
 }
 

@@ -591,6 +591,112 @@ async fn multi_bot_tab_isolation_before_infer_zone3a_and_reaping() -> TestResult
     Ok(())
 }
 
+#[tokio::test]
+async fn non_default_control_namespace_disambiguates_before_infer_errors_and_manager_registration()
+-> TestResult {
+    let tmp = tempdir()?;
+    let layout = BrowserLayout::ensure(tmp.path())?;
+    let vault = Arc::new(BrowserCredentialVault::open_with_key(
+        layout.credentials_vault_path(),
+        BrowserMasterKey::generate(),
+    )?);
+    let backend = MockBackend::new();
+    let mut config = BrowserConfig::new(tmp.path());
+    config.control_namespace = Some("browser-macbook".to_owned());
+
+    let manager = om_ext_browser::BrowserManager::new_with_backend(
+        config,
+        layout.clone(),
+        Arc::clone(&vault),
+        Arc::clone(&backend) as Arc<dyn BrowserBackend>,
+        None,
+    )?;
+    assert_eq!(manager.control_namespace(), Some("browser-macbook"));
+    let specs = manager.control_services();
+    assert_eq!(specs.len(), 1);
+    assert_eq!(specs[0].namespace, "browser-macbook");
+
+    let cancel = CancelToken::new();
+    let bot = bot_actor("b_mac")?;
+    let opened = manager
+        .sessions()
+        .open(
+            &bot,
+            OpenRequest {
+                url: Some("https://example.com/mac".to_owned()),
+                ..Default::default()
+            },
+            &cancel,
+        )
+        .await?;
+    let tab_id = opened.tab_id.ok_or("missing tab_id")?;
+
+    let z3a = manager
+        .sessions()
+        .render_before_infer_tabs(&bot, 2048)
+        .ok_or("expected Zone 3A injection")?;
+    assert!(
+        z3a.starts_with("[Browser Tabs (browser-macbook · 1 open)]\n"),
+        "expected namespaced BeforeInfer header, got: {z3a}"
+    );
+    assert!(z3a.contains(&tab_id));
+
+    let close_err = manager
+        .sessions()
+        .close_tabs(
+            &om_ext_browser::BrowserTabCloseRequest {
+                tab_id: None,
+                owner: None,
+                all: false,
+            },
+            &cancel,
+        )
+        .await
+        .err()
+        .ok_or("empty close_tabs request must fail")?;
+    assert!(close_err.to_string().contains("browser-macbook.tab.close"));
+
+    let input_err = manager
+        .sessions()
+        .operator_input(
+            om_ext_browser::BrowserTabInputRequest {
+                tab_id,
+                steps: Vec::new(),
+            },
+            &cancel,
+        )
+        .await
+        .err()
+        .ok_or("empty operator_input request must fail")?;
+    assert!(input_err.to_string().contains("browser-macbook.tab.input"));
+
+    let mut cap_only_cfg = BrowserConfig::new(tmp.path());
+    cap_only_cfg.control_namespace = None;
+    let cap_only = om_ext_browser::BrowserManager::new_with_backend(
+        cap_only_cfg,
+        layout.clone(),
+        Arc::clone(&vault),
+        Arc::clone(&backend) as Arc<dyn BrowserBackend>,
+        None,
+    )?;
+    assert_eq!(cap_only.control_namespace(), None);
+    assert_eq!(cap_only.control_services(), []);
+
+    let mut bad_cfg = BrowserConfig::new(tmp.path());
+    bad_cfg.control_namespace = Some("status".to_owned());
+    assert!(
+        om_ext_browser::BrowserManager::new_with_backend(
+            bad_cfg,
+            layout,
+            vault,
+            backend as Arc<dyn BrowserBackend>,
+            None,
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines)]
 #[tokio::test]
 async fn fill_secret_rejects_shared_pool_and_partitions_macros_against_phishing_redirect()

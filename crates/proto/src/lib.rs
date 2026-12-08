@@ -59,7 +59,7 @@ pub use oracle::ORACLE_CONTROL_NAMESPACE;
 pub use permissions::{
     CreateTokenRequest, CreatedToken, ExtensionPermissions, MAX_TOKEN_ROTATE_GRACE_SECS,
     MAX_TOKEN_TTL_SECS, PlaneAccess, RotateTokenRequest, RotatedToken, SyscallScope, TokenPolicy,
-    TokenSummary, UpcallKind,
+    TokenSummary, UpcallKind, resolve_extension_control_namespace,
 };
 pub use signal::{
     CustomSignal, DEFAULT_MAX_SIGNAL_PAYLOAD_BYTES, Signal, SignalChannel, SignalEmitReceipt,

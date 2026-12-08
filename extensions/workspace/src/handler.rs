@@ -14,18 +14,19 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use proto::capability::{AgentExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy};
 use proto::event::Part;
+use proto::permissions::is_valid_control_namespace;
 use proto::signal::{Signal, SignalChannel};
 use proto::store::BotStatus;
-use proto::{Actor, BotId, CapabilityOutput, Value};
+use proto::{Actor, BotId, CapabilityOutput, ControlActionSpec, ControlServiceSpec, Value};
 use sdk::{ExtensionCallContext, ExtensionHandler, ExtensionHandlerError, ExtensionSignalContext};
 use serde_json::json;
 use tracing::info;
 
 use crate::blob_bridge::{PullBlobRequest, PushBlobRequest, pull_blob, push_blob};
 use crate::contract::{
-    CONTROL_KILL, CONTROL_PROCS, CONTROL_STATUS, MirrorProfile, Result, SandboxLevel,
-    SandboxReport, TOOL_DELETE_SKILL, TOOL_EXEC, TOOL_INSTALL_SKILL, TOOL_PROC, TOOL_PULL_BLOB,
-    TOOL_PUSH_BLOB, WORKSPACE_CONTROL_NAMESPACE, WorkspaceConfig, WorkspaceError,
+    CONTROL_KILL, CONTROL_PROCS, CONTROL_STATUS, DEFAULT_WORKSPACE_CONTROL_NAMESPACE,
+    MirrorProfile, Result, SandboxLevel, SandboxReport, TOOL_DELETE_SKILL, TOOL_EXEC,
+    TOOL_INSTALL_SKILL, TOOL_PROC, TOOL_PULL_BLOB, TOOL_PUSH_BLOB, WorkspaceConfig, WorkspaceError,
     WorkspaceKillReport, WorkspaceKillRequest, WorkspaceLimits, WorkspaceMountStatus,
     WorkspaceProcsReport, WorkspaceProcsRequest, WorkspaceStatusReport,
 };
@@ -58,6 +59,7 @@ pub struct WorkspaceManager {
     skill_sync: Option<Arc<SkillSyncer>>,
     allow_skill_write: bool,
     reap_on_bot_close: bool,
+    control_namespace: Option<String>,
     limits: WorkspaceLimits,
 }
 
@@ -72,6 +74,7 @@ impl std::fmt::Debug for WorkspaceManager {
             .field("skills_dir", &self.skills_dir)
             .field("allow_skill_write", &self.allow_skill_write)
             .field("reap_on_bot_close", &self.reap_on_bot_close)
+            .field("control_namespace", &self.control_namespace)
             .finish_non_exhaustive()
     }
 }
@@ -86,6 +89,18 @@ impl WorkspaceManager {
                 "WorkspaceConfig requires at least one mounted workspace".to_owned(),
             ));
         }
+        let control_namespace = config
+            .control_namespace
+            .map(|raw| {
+                let trimmed = raw.trim();
+                if !is_valid_control_namespace(trimmed) {
+                    return Err(WorkspaceError::InvalidArgument(format!(
+                        "invalid control namespace '{raw}' (must be valid kebab-case and not reserved by the kernel)"
+                    )));
+                }
+                Ok(trimmed.to_owned())
+            })
+            .transpose()?;
 
         let sandbox = probe_sandbox(config.sandbox_mode, config.self_exe.is_some())?;
         let spool_dir = resolve_canonical_dir(&config.spool_dir, "spool_dir")?;
@@ -143,6 +158,7 @@ impl WorkspaceManager {
             skill_sync,
             allow_skill_write: config.allow_skill_write,
             reap_on_bot_close: config.reap_on_bot_close,
+            control_namespace,
             limits: config.limits,
         })
     }
@@ -152,6 +168,39 @@ impl WorkspaceManager {
     #[must_use]
     pub const fn sandbox_report(&self) -> &SandboxReport {
         &self.sandbox
+    }
+
+    /// Returns the configured Control Plane namespace (`None` for capability-only nodes).
+    #[inline]
+    #[must_use]
+    pub fn control_namespace(&self) -> Option<&str> {
+        self.control_namespace.as_deref()
+    }
+
+    /// Builds the self-described [`ControlServiceSpec`]s registered on `WS /v1/extension`.
+    #[must_use]
+    pub fn control_services(&self) -> Vec<ControlServiceSpec> {
+        let Some(ns) = self.control_namespace.as_deref() else {
+            return Vec::new();
+        };
+        vec![
+            ControlServiceSpec::new(ns)
+                .with_description("Workspace execution sandbox, mounts, and background processes")
+                .with_actions(vec![
+                    ControlActionSpec::new(
+                        CONTROL_STATUS,
+                        "Inspect mounted workspaces and sandbox status",
+                    ),
+                    ControlActionSpec::new(
+                        CONTROL_PROCS,
+                        "List active and recently exited workspace processes",
+                    ),
+                    ControlActionSpec::new(
+                        CONTROL_KILL,
+                        "Terminate one or more background workspace processes",
+                    ),
+                ]),
+        ]
     }
 
     /// Builds the [`CapabilityGroup`] definitions registered on `WS /v1/extension`.
@@ -223,9 +272,13 @@ impl WorkspaceManager {
     /// Kills matching running processes across mounts (backs Control Plane `"workspace.kill"`).
     pub async fn workspace_kill(&self, req: &WorkspaceKillRequest) -> Result<WorkspaceKillReport> {
         if !req.all && req.proc_id.is_none() && req.bot_id.is_none() {
-            return Err(WorkspaceError::InvalidArgument(
-                "workspace.kill requires 'proc_id', 'bot_id', or 'all: true'".to_owned(),
-            ));
+            let ns = self
+                .control_namespace
+                .as_deref()
+                .unwrap_or(DEFAULT_WORKSPACE_CONTROL_NAMESPACE);
+            return Err(WorkspaceError::InvalidArgument(format!(
+                "{ns}.{CONTROL_KILL} requires 'proc_id', 'bot_id', or 'all: true'"
+            )));
         }
 
         let mut killed = Vec::new();
@@ -459,7 +512,7 @@ impl ExtensionHandler for WorkspaceManager {
         payload: Value,
         _ctx: ExtensionCallContext,
     ) -> std::result::Result<Value, ExtensionHandlerError> {
-        if namespace != WORKSPACE_CONTROL_NAMESPACE {
+        if self.control_namespace.as_deref() != Some(namespace) {
             return Err(ExtensionHandlerError::not_found(format!(
                 "unhandled control namespace '{namespace}'"
             )));
@@ -477,7 +530,7 @@ impl ExtensionHandler for WorkspaceManager {
             CONTROL_KILL => {
                 let req: WorkspaceKillRequest = serde_json::from_value(payload).map_err(|err| {
                     ExtensionHandlerError::invalid_argument(format!(
-                        "invalid workspace.kill payload: {err}"
+                        "invalid {namespace}.{CONTROL_KILL} payload: {err}"
                     ))
                 })?;
                 let report = self

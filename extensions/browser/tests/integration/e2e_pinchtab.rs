@@ -18,7 +18,7 @@ use axum::http::header::{CONTENT_TYPE, SET_COOKIE};
 use axum::response::{Html, IntoResponse};
 use axum::routing::get;
 use bytes::Bytes;
-use om_ext_browser::client::BrowserControlClient as _;
+use om_ext_browser::BrowserControlClient;
 use om_ext_browser::contract::{
     ActRequest, ActStep, BrowserConfig, BrowserHandoffControlRequest, BrowserProfileRequest,
     BrowserStateDeleteRequest, BrowserStateRequest, BrowserTabInputRequest, CredentialSetRequest,
@@ -126,18 +126,19 @@ async fn live_pinchtab_e2e_full_lifecycle() -> TestResult {
     let cancel = CancelToken::new();
 
     // 1. Control Plane: status, create profile, store credential with TOTP.
-    let status = gw.admin_client.browser_status().await?;
+    let browser = BrowserControlClient::default_namespace(&gw.admin_client);
+    let status = browser.status().await?;
     assert!(status.backend_healthy);
     assert_eq!(status.backend, "pinchtab");
 
-    gw.admin_client
-        .browser_profile_create(&BrowserProfileRequest {
+    browser
+        .profile_create(&BrowserProfileRequest {
             name: "work".to_owned(),
         })
         .await?;
     let totp_seed = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
-    gw.admin_client
-        .browser_credential_set(&CredentialSetRequest {
+    browser
+        .credential_set(&CredentialSetRequest {
             id: "local_fixture".to_owned(),
             domains: vec!["127.0.0.1".to_owned()],
             username: "eric_test".to_owned(),
@@ -401,8 +402,8 @@ async fn live_pinchtab_e2e_full_lifecycle() -> TestResult {
     assert!(net_res.data.get("entries").is_some());
 
     // 6. Encrypted state save -> verify ciphertext on disk -> load into fresh isolated tab!
-    gw.admin_client
-        .browser_state_save(&BrowserStateRequest {
+    browser
+        .state_save(&BrowserStateRequest {
             name: "work_state".to_owned(),
             tab_id: tab_id.clone(),
         })
@@ -431,8 +432,8 @@ async fn live_pinchtab_e2e_full_lifecycle() -> TestResult {
         .await?
         .tab_id
         .ok_or("missing tab2 id")?;
-    gw.admin_client
-        .browser_state_load(&BrowserStateRequest {
+    browser
+        .state_load(&BrowserStateRequest {
             name: "work_state".to_owned(),
             tab_id: tab2.clone(),
         })
@@ -453,8 +454,8 @@ async fn live_pinchtab_e2e_full_lifecycle() -> TestResult {
         restored_ls.data.get("result").and_then(|v| v.as_str()),
         Some("persisted_ok")
     );
-    gw.admin_client
-        .browser_state_delete(&BrowserStateDeleteRequest {
+    browser
+        .state_delete(&BrowserStateDeleteRequest {
             name: "work_state".to_owned(),
         })
         .await?;
@@ -494,8 +495,8 @@ async fn live_pinchtab_e2e_full_lifecycle() -> TestResult {
     assert!(matches!(blocked, Err(ref e) if e.code() == "tab_paused_handoff"));
 
     // Operator direct input succeeds even while paused!
-    gw.admin_client
-        .browser_tab_input(&BrowserTabInputRequest {
+    browser
+        .tab_input(&BrowserTabInputRequest {
             tab_id: tab_id.clone(),
             steps: vec![ActStep::Press {
                 key: "Escape".to_owned(),
@@ -505,8 +506,8 @@ async fn live_pinchtab_e2e_full_lifecycle() -> TestResult {
         .await?;
 
     // Resume via Control Plane -> Bot action succeeds again.
-    gw.admin_client
-        .browser_handoff_resume(&BrowserHandoffControlRequest {
+    browser
+        .handoff_resume(&BrowserHandoffControlRequest {
             tab_id: tab_id.clone(),
             reason: None,
         })

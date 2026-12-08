@@ -150,6 +150,18 @@ define_id!(
     SourceId
 );
 
+impl SourceId {
+    /// Extracts the canonical [`ExtensionId`] when this `SourceId` has the exact form `"ext:<id>"`.
+    ///
+    /// Returns `None` for non-extension sources (such as `"cli:*"` or `"node:*"`), sub-channels
+    /// (`"ext:<id>:<subchannel>"`), or reserved/malformed extension identifiers.
+    #[must_use]
+    pub fn extension_id(&self) -> Option<ExtensionId> {
+        let rest = self.0.strip_prefix("ext:")?;
+        ExtensionId::new(rest).ok()
+    }
+}
+
 define_id!(
     /// Content-addressed identifier of a binary asset stored in `BlobStore`.
     BlobId

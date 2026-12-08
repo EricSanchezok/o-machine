@@ -20,9 +20,10 @@ use om_ext_workspace::platform::{
     LaunchSpec, active_shell, build_linux_sandbox_plan, parse_cgroup_oom_kill_count,
 };
 use om_ext_workspace::{
-    CrFolder, MirrorProfile, OutputSpool, SandboxMode, SpoolConfig, TOOL_EXEC, TOOL_PROC,
-    WorkspaceConfig, WorkspaceDir, WorkspaceError, WorkspaceLimits, WorkspaceManager,
-    WorkspaceMount, apply_mirror_defaults, detect_mime, probe_workspace, select_mirror_profile,
+    CrFolder, DEFAULT_WORKSPACE_CONTROL_NAMESPACE, MirrorProfile, OutputSpool, SandboxMode,
+    SpoolConfig, TOOL_EXEC, TOOL_PROC, WorkspaceConfig, WorkspaceDir, WorkspaceError,
+    WorkspaceLimits, WorkspaceManager, WorkspaceMount, apply_mirror_defaults, detect_mime,
+    probe_workspace, select_mirror_profile,
 };
 use tokio::io::AsyncWriteExt as _;
 
@@ -730,6 +731,7 @@ fn capability_groups_surface_workspace_probe_and_frontier_contracts() -> TestRes
         sandbox_mode: SandboxMode::None,
         self_exe: None,
         reap_on_bot_close: true,
+        control_namespace: Some(DEFAULT_WORKSPACE_CONTROL_NAMESPACE.to_owned()),
         limits: WorkspaceLimits::default(),
     })?;
 
@@ -791,6 +793,7 @@ fn capability_groups_surface_cn_mirror_profile_in_status_and_instructions() -> T
         sandbox_mode: SandboxMode::None,
         self_exe: None,
         reap_on_bot_close: true,
+        control_namespace: Some(DEFAULT_WORKSPACE_CONTROL_NAMESPACE.to_owned()),
         limits: WorkspaceLimits::default(),
     })?;
 
@@ -999,5 +1002,72 @@ fn workspace_cli_renders_procs_and_kill_across_widths_and_plain_mode() -> TestRe
         ColorMode::Plain,
     );
     assert!(kill_none.contains("No matching") && !kill_none.contains("\x1b["));
+    Ok(())
+}
+
+#[test]
+fn workspace_manager_validates_control_namespace_and_supports_capability_only_mode() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws)?;
+
+    let make_cfg = |ns: Option<&str>| -> Result<WorkspaceConfig, WorkspaceError> {
+        Ok(WorkspaceConfig {
+            mounts: vec![WorkspaceMount::new("ws", &ws, None)?],
+            spool_dir: tmp.path().join("spools"),
+            skills_dir: None,
+            omachine: None,
+            allow_skill_write: false,
+            child_env: BTreeMap::new(),
+            mirror_profile: MirrorProfile::Global,
+            sandbox_mode: SandboxMode::None,
+            self_exe: None,
+            reap_on_bot_close: true,
+            control_namespace: ns.map(str::to_owned),
+            limits: WorkspaceLimits::default(),
+        })
+    };
+
+    let custom = WorkspaceManager::new(make_cfg(Some("workspace-macbook"))?)?;
+    assert_eq!(custom.control_namespace(), Some("workspace-macbook"));
+    let specs = custom.control_services();
+    assert_eq!(specs.len(), 1);
+    assert_eq!(specs[0].namespace, "workspace-macbook");
+
+    let cap_only = WorkspaceManager::new(make_cfg(None)?)?;
+    assert_eq!(cap_only.control_namespace(), None);
+    assert_eq!(cap_only.control_services(), []);
+
+    for bad in ["", "status", "BadNS", "ws_under"] {
+        assert!(
+            WorkspaceManager::new(make_cfg(Some(bad))?).is_err(),
+            "invalid control namespace '{bad}' must be rejected"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "client")]
+#[test]
+fn workspace_control_client_validates_namespace() -> TestResult {
+    use om_ext_workspace::WorkspaceControlClient;
+    use sdk::{ClientConfig, OMachineClient};
+
+    let client = OMachineClient::new(ClientConfig::new("http://127.0.0.1:18789", "tok_test"))?;
+    let default_handle = WorkspaceControlClient::default_namespace(&client);
+    assert_eq!(
+        default_handle.namespace(),
+        DEFAULT_WORKSPACE_CONTROL_NAMESPACE
+    );
+
+    let mac_handle = WorkspaceControlClient::new(&client, "workspace-macbook")?;
+    assert_eq!(mac_handle.namespace(), "workspace-macbook");
+
+    for bad in ["", "control", "Bad_NS"] {
+        assert!(
+            WorkspaceControlClient::new(&client, bad).is_err(),
+            "WorkspaceControlClient must reject invalid namespace '{bad}'"
+        );
+    }
     Ok(())
 }

@@ -17,6 +17,7 @@ use proto::event::Part;
 use proto::hook::{
     BeforeInferOutput, HookFailurePolicy, HookInput, HookMeta, HookOutput, HookPoint,
 };
+use proto::permissions::is_valid_control_namespace;
 use proto::signal::Signal;
 use proto::store::BotStatus;
 use proto::{Actor, CapabilityOutput, ControlActionSpec, ControlServiceSpec, Value};
@@ -32,17 +33,16 @@ use crate::backend::BrowserBackend;
 use crate::backend::pinchtab::PinchTabBackend;
 use crate::blob_bridge::BlobBridge;
 use crate::contract::{
-    ActRequest, BROWSER_CONTROL_NAMESPACE, BrowserConfig, BrowserError,
-    BrowserHandoffControlRequest, BrowserProfileListReport, BrowserProfileRequest,
-    BrowserStateDeleteRequest, BrowserStateRequest, BrowserTabCloseRequest, BrowserTabInputRequest,
-    BrowserTabListRequest, CONTROL_CREDENTIAL_DELETE, CONTROL_CREDENTIAL_LIST,
-    CONTROL_CREDENTIAL_SET, CONTROL_HANDOFF_PAUSE, CONTROL_HANDOFF_RESUME, CONTROL_PROFILE_CREATE,
-    CONTROL_PROFILE_DELETE, CONTROL_PROFILE_LIST, CONTROL_STATE_DELETE, CONTROL_STATE_LIST,
-    CONTROL_STATE_LOAD, CONTROL_STATE_SAVE, CONTROL_STATUS, CONTROL_TAB_CLOSE, CONTROL_TAB_INPUT,
-    CONTROL_TAB_LIST, CredentialDeleteRequest, CredentialSetRequest,
-    DEFAULT_BEFORE_INFER_TIMEOUT_MS, DownloadRequest, HOOK_BEFORE_INFER_TABS, HandoffRequest,
-    InspectRequest, OpenRequest, Result, SnapshotRequest, TOOL_ACT, TOOL_DOWNLOAD, TOOL_HANDOFF,
-    TOOL_INSPECT, TOOL_OPEN, TOOL_SNAPSHOT,
+    ActRequest, BrowserConfig, BrowserError, BrowserHandoffControlRequest,
+    BrowserProfileListReport, BrowserProfileRequest, BrowserStateDeleteRequest,
+    BrowserStateRequest, BrowserTabCloseRequest, BrowserTabInputRequest, BrowserTabListRequest,
+    CONTROL_CREDENTIAL_DELETE, CONTROL_CREDENTIAL_LIST, CONTROL_CREDENTIAL_SET,
+    CONTROL_HANDOFF_PAUSE, CONTROL_HANDOFF_RESUME, CONTROL_PROFILE_CREATE, CONTROL_PROFILE_DELETE,
+    CONTROL_PROFILE_LIST, CONTROL_STATE_DELETE, CONTROL_STATE_LIST, CONTROL_STATE_LOAD,
+    CONTROL_STATE_SAVE, CONTROL_STATUS, CONTROL_TAB_CLOSE, CONTROL_TAB_INPUT, CONTROL_TAB_LIST,
+    CredentialDeleteRequest, CredentialSetRequest, DEFAULT_BEFORE_INFER_TIMEOUT_MS,
+    DownloadRequest, HOOK_BEFORE_INFER_TABS, HandoffRequest, InspectRequest, OpenRequest, Result,
+    SnapshotRequest, TOOL_ACT, TOOL_DOWNLOAD, TOOL_HANDOFF, TOOL_INSPECT, TOOL_OPEN, TOOL_SNAPSHOT,
 };
 use crate::layout::BrowserLayout;
 use crate::session::SessionManager;
@@ -63,6 +63,7 @@ impl std::fmt::Debug for BrowserManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BrowserManager")
             .field("group", &self.config.group)
+            .field("control_namespace", &self.config.control_namespace)
             .field("allow_eval", &self.config.allow_eval)
             .field("allow_screencast", &self.config.allow_screencast)
             .finish_non_exhaustive()
@@ -73,9 +74,10 @@ impl BrowserManager {
     /// Initializes storage layout, root master key, encrypted credential vault, supervised
     /// `PinchTabBackend`, and background idle hibernation sweeper.
     pub async fn start(
-        config: BrowserConfig,
+        mut config: BrowserConfig,
         omachine: Option<OMachineClient>,
     ) -> Result<Arc<Self>> {
+        normalize_control_namespace(&mut config)?;
         let layout = BrowserLayout::ensure(&config.data_dir)?;
         let (key_path, create_if_missing) = match config.master_key_file.as_deref() {
             Some(explicit) => (explicit.to_path_buf(), false),
@@ -108,12 +110,13 @@ impl BrowserManager {
     /// Constructs a [`BrowserManager`] with an injected [`BrowserBackend`] and [`BlobBridge`]
     /// (used by both [`Self::start`] and deterministic unit/integration tests).
     pub fn new_with_backend(
-        config: BrowserConfig,
+        mut config: BrowserConfig,
         layout: BrowserLayout,
         vault: Arc<BrowserCredentialVault>,
         backend: Arc<dyn BrowserBackend>,
         blobs: Option<Arc<dyn BlobBridge>>,
     ) -> Result<Arc<Self>> {
+        normalize_control_namespace(&mut config)?;
         let sessions = Arc::new(SessionManager::new(backend, vault, layout, config.clone())?);
         Ok(Arc::new(Self {
             config,
@@ -122,6 +125,13 @@ impl BrowserManager {
             shutdown_notify: Arc::new(Notify::new()),
             sweeper: tokio::sync::Mutex::new(None),
         }))
+    }
+
+    /// Returns the configured Control Plane namespace (`None` for capability-only nodes).
+    #[inline]
+    #[must_use]
+    pub fn control_namespace(&self) -> Option<&str> {
+        self.config.control_namespace.as_deref()
     }
 
     /// Returns the underlying [`SessionManager`] for direct inspection in tests.
@@ -187,11 +197,14 @@ impl BrowserManager {
         ]
     }
 
-    /// Declares the Control Plane `browser.*` service specification.
+    /// Declares the Control Plane `<namespace>.*` service specification (empty when disabled).
     #[must_use]
     pub fn control_services(&self) -> Vec<ControlServiceSpec> {
+        let Some(ns) = self.config.control_namespace.as_deref() else {
+            return Vec::new();
+        };
         vec![
-            ControlServiceSpec::new(BROWSER_CONTROL_NAMESPACE)
+            ControlServiceSpec::new(ns)
                 .with_description(
                     "Browser automation status, persistent profiles, tabs, handoff, encrypted state, and credentials",
                 )
@@ -478,7 +491,7 @@ impl ExtensionHandler for BrowserManager {
         payload: Value,
         ctx: ExtensionCallContext,
     ) -> std::result::Result<Value, ExtensionHandlerError> {
-        if namespace != BROWSER_CONTROL_NAMESPACE {
+        if self.config.control_namespace.as_deref() != Some(namespace) {
             return Err(ExtensionHandlerError::not_found(format!(
                 "unknown browser control namespace '{namespace}'"
             )));
@@ -672,6 +685,19 @@ impl ExtensionHandler for BrowserManager {
             ))),
         }
     }
+}
+
+fn normalize_control_namespace(config: &mut BrowserConfig) -> Result<()> {
+    if let Some(raw) = config.control_namespace.as_deref() {
+        let trimmed = raw.trim();
+        if !is_valid_control_namespace(trimmed) {
+            return Err(BrowserError::InvalidArgument(format!(
+                "invalid browser control namespace '{raw}' (must be valid kebab-case and not reserved by the kernel)"
+            )));
+        }
+        config.control_namespace = Some(trimmed.to_owned());
+    }
+    Ok(())
 }
 
 fn map_handler_err(err: &BrowserError) -> ExtensionHandlerError {

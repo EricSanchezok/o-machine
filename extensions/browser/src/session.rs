@@ -27,9 +27,10 @@ use crate::contract::{
     BrowserStateListReport, BrowserStateRequest, BrowserStatusReport, BrowserTabCloseReport,
     BrowserTabCloseRequest, BrowserTabInputRequest, BrowserTabListReport, BrowserTabListRequest,
     CredentialDeleteRequest, CredentialListReport, CredentialSetRequest, CredentialSummary,
-    DownloadRequest, DownloadResponse, HandoffAction, HandoffRequest, HandoffResponse, InspectKind,
-    InspectRequest, InspectResponse, MouseButton, OpenRequest, OpenResponse, Result, SnapAfter,
-    SnapshotMode, SnapshotRequest, SnapshotResponse, TabStatus, TabSummary,
+    DEFAULT_BROWSER_CONTROL_NAMESPACE, DownloadRequest, DownloadResponse, HandoffAction,
+    HandoffRequest, HandoffResponse, InspectKind, InspectRequest, InspectResponse, MouseButton,
+    OpenRequest, OpenResponse, Result, SnapAfter, SnapshotMode, SnapshotRequest, SnapshotResponse,
+    TabStatus, TabSummary,
 };
 use crate::layout::{BrowserLayout, validate_identifier};
 use crate::security::{SecurityPolicy, ensure_untrusted_boundary, truncate_utf8_bytes};
@@ -249,7 +250,12 @@ impl SessionManager {
             return None;
         }
 
-        let mut out = format!("[Browser Tabs ({} open)]\n", tabs.len());
+        let mut out = match self.config.control_namespace.as_deref() {
+            Some(ns) if ns != DEFAULT_BROWSER_CONTROL_NAMESPACE => {
+                format!("[Browser Tabs ({ns} · {} open)]\n", tabs.len())
+            }
+            _ => format!("[Browser Tabs ({} open)]\n", tabs.len()),
+        };
         for tab in &tabs {
             let active_tag = if tab.active { " [active]" } else { "" };
             let scope_tag = match (&tab.profile, tab.isolated) {
@@ -1080,16 +1086,24 @@ impl SessionManager {
         BrowserTabListReport { tabs }
     }
 
-    /// Implements Control Plane `browser.tab.close`.
+    fn control_namespace_label(&self) -> &str {
+        self.config
+            .control_namespace
+            .as_deref()
+            .unwrap_or(DEFAULT_BROWSER_CONTROL_NAMESPACE)
+    }
+
+    /// Implements Control Plane `<namespace>.tab.close`.
     pub async fn close_tabs(
         &self,
         req: &BrowserTabCloseRequest,
         cancel: &CancelToken,
     ) -> Result<BrowserTabCloseReport> {
         if !req.all && req.tab_id.is_none() && req.owner.is_none() {
-            return Err(BrowserError::InvalidArgument(
-                "browser.tab.close requires 'tab_id', 'owner', or 'all: true'".to_owned(),
-            ));
+            return Err(BrowserError::InvalidArgument(format!(
+                "{}.tab.close requires 'tab_id', 'owner', or 'all: true'",
+                self.control_namespace_label()
+            )));
         }
         let target_ids: Vec<String> = {
             let table = self.read_table();
@@ -1127,9 +1141,10 @@ impl SessionManager {
         cancel: &CancelToken,
     ) -> Result<Vec<ActStepOutcome>> {
         if req.steps.is_empty() {
-            return Err(BrowserError::InvalidArgument(
-                "browser.tab.input requires at least one step".to_owned(),
-            ));
+            return Err(BrowserError::InvalidArgument(format!(
+                "{}.tab.input requires at least one step",
+                self.control_namespace_label()
+            )));
         }
         let (tab_key, paused_reason) = {
             let table = self.read_table();
@@ -1159,10 +1174,10 @@ impl SessionManager {
             for (index, step) in req.steps.into_iter().enumerate() {
                 match step {
                     ActStep::FillSecret { .. } | ActStep::UploadBlob { .. } => {
-                        return Err(BrowserError::InvalidArgument(
-                            "browser.tab.input supports direct input steps only (not fill_secret/upload_blob)"
-                                .to_owned(),
-                        ));
+                        return Err(BrowserError::InvalidArgument(format!(
+                            "{}.tab.input supports direct input steps only (not fill_secret/upload_blob)",
+                            self.control_namespace_label()
+                        )));
                     }
                     other => {
                         let (op, payload) = encode_standard_step(&other)?;

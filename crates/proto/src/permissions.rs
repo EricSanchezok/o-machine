@@ -159,6 +159,44 @@ pub fn is_valid_control_namespace(namespace: &str) -> bool {
         && !RESERVED_CONTROL_NAMESPACES.contains(&namespace)
 }
 
+/// Resolves the canonical Control Plane namespace for an extension instance from its authenticated
+/// [`SourceId`] (`"ext:<id>"` -> `"<id>"`), applying an optional explicit override.
+///
+/// - When `override_ns` is supplied, validates syntax and non-reservedness via
+///   [`is_valid_control_namespace`], and for `"ext:<id>"` sources enforces single-source ownership
+///   (`ns == <id>` or `ns.starts_with("<id>-")`).
+/// - When `override_ns` is omitted, derives `"<id>"` from `"ext:<id>"` (enabling zero-config
+///   multi-instance deployments such as `ext:workspace-macbook` -> `"workspace-macbook"`), or
+///   validates and returns `default_ns` for non-`"ext:*"` full-peer sources.
+pub fn resolve_extension_control_namespace(
+    source_id: &SourceId,
+    override_ns: Option<&str>,
+    default_ns: &str,
+) -> Result<String, String> {
+    let ext_id = source_id.extension_id();
+    let candidate = match override_ns {
+        Some(explicit) => explicit.trim(),
+        None => match &ext_id {
+            Some(id) => return Ok(id.as_str().to_owned()),
+            None => default_ns.trim(),
+        },
+    };
+    if !is_valid_control_namespace(candidate) {
+        return Err(format!(
+            "invalid or reserved control namespace '{candidate}' (must be 1..=30 lowercase ASCII [a-z0-9-] without '--' or reserved kernel names)"
+        ));
+    }
+    if let Some(id) = ext_id {
+        let prefix = format!("{id}-");
+        if candidate != id.as_str() && !candidate.starts_with(&prefix) {
+            return Err(format!(
+                "control namespace '{candidate}' must equal '{id}' or start with '{prefix}' for source '{source_id}'"
+            ));
+        }
+    }
+    Ok(candidate.to_owned())
+}
+
 /// Returns `true` when `action` is a valid Control Plane action suffix (`1..=64` ASCII
 /// `[a-z0-9._-]`, starting and ending with `[a-z0-9]`, containing no `".."`).
 #[inline]

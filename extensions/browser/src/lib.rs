@@ -33,22 +33,21 @@ pub mod vault;
 
 pub use client::BrowserControlClient;
 pub use contract::{
-    ActRequest, ActResponse, ActStep, ActStepOutcome, BROWSER_CONTROL_NAMESPACE, BrowserConfig,
-    BrowserError, BrowserHandoffControlRequest, BrowserLimits, BrowserProfileListReport,
-    BrowserProfileRequest, BrowserProfileSummary, BrowserStateDeleteRequest,
-    BrowserStateListReport, BrowserStateRequest, BrowserStateSummary, BrowserStatusReport,
-    BrowserTabCloseReport, BrowserTabCloseRequest, BrowserTabInputRequest, BrowserTabListReport,
-    BrowserTabListRequest, CONTROL_CREDENTIAL_DELETE, CONTROL_CREDENTIAL_LIST,
-    CONTROL_CREDENTIAL_SET, CONTROL_HANDOFF_PAUSE, CONTROL_HANDOFF_RESUME, CONTROL_PROFILE_CREATE,
-    CONTROL_PROFILE_DELETE, CONTROL_PROFILE_LIST, CONTROL_STATE_DELETE, CONTROL_STATE_LIST,
-    CONTROL_STATE_LOAD, CONTROL_STATE_SAVE, CONTROL_STATUS, CONTROL_TAB_CLOSE, CONTROL_TAB_INPUT,
-    CONTROL_TAB_LIST, CredentialDeleteRequest, CredentialListReport, CredentialSetRequest,
-    CredentialSummary, DEFAULT_BROWSER_GROUP, DownloadRequest, DownloadResponse,
-    HOOK_BEFORE_INFER_TABS, HandoffAction, HandoffRequest, HandoffResponse, IdpiNotice,
-    InspectKind, InspectRequest, InspectResponse, MouseButton, OpenRequest, OpenResponse, Result,
-    SecretField, SnapAfter, SnapshotMode, SnapshotRequest, SnapshotResponse, StealthLevel,
-    TOOL_ACT, TOOL_DOWNLOAD, TOOL_HANDOFF, TOOL_INSPECT, TOOL_OPEN, TOOL_SNAPSHOT, TabStatus,
-    TabSummary,
+    ActRequest, ActResponse, ActStep, ActStepOutcome, BrowserConfig, BrowserError,
+    BrowserHandoffControlRequest, BrowserLimits, BrowserProfileListReport, BrowserProfileRequest,
+    BrowserProfileSummary, BrowserStateDeleteRequest, BrowserStateListReport, BrowserStateRequest,
+    BrowserStateSummary, BrowserStatusReport, BrowserTabCloseReport, BrowserTabCloseRequest,
+    BrowserTabInputRequest, BrowserTabListReport, BrowserTabListRequest, CONTROL_CREDENTIAL_DELETE,
+    CONTROL_CREDENTIAL_LIST, CONTROL_CREDENTIAL_SET, CONTROL_HANDOFF_PAUSE, CONTROL_HANDOFF_RESUME,
+    CONTROL_PROFILE_CREATE, CONTROL_PROFILE_DELETE, CONTROL_PROFILE_LIST, CONTROL_STATE_DELETE,
+    CONTROL_STATE_LIST, CONTROL_STATE_LOAD, CONTROL_STATE_SAVE, CONTROL_STATUS, CONTROL_TAB_CLOSE,
+    CONTROL_TAB_INPUT, CONTROL_TAB_LIST, CredentialDeleteRequest, CredentialListReport,
+    CredentialSetRequest, CredentialSummary, DEFAULT_BROWSER_CONTROL_NAMESPACE,
+    DEFAULT_BROWSER_GROUP, DownloadRequest, DownloadResponse, HOOK_BEFORE_INFER_TABS,
+    HandoffAction, HandoffRequest, HandoffResponse, IdpiNotice, InspectKind, InspectRequest,
+    InspectResponse, MouseButton, OpenRequest, OpenResponse, Result, SecretField, SnapAfter,
+    SnapshotMode, SnapshotRequest, SnapshotResponse, StealthLevel, TOOL_ACT, TOOL_DOWNLOAD,
+    TOOL_HANDOFF, TOOL_INSPECT, TOOL_OPEN, TOOL_SNAPSHOT, TabStatus, TabSummary,
 };
 #[cfg(feature = "host")]
 pub use handler::BrowserManager;

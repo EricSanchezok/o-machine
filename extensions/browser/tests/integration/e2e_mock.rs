@@ -10,12 +10,12 @@ use std::time::Duration;
 use bytes::Bytes;
 use kernel::bot::BotSender;
 use kernel::capability::Caller;
-use om_ext_browser::client::BrowserControlClient as _;
+use om_ext_browser::BrowserControlClient;
 use om_ext_browser::contract::{
     BrowserHandoffControlRequest, BrowserProfileRequest, BrowserStateDeleteRequest,
     BrowserStateRequest, BrowserTabListRequest, CredentialDeleteRequest, CredentialSetRequest,
-    DEFAULT_BROWSER_GROUP, SnapshotResponse, TOOL_ACT, TOOL_DOWNLOAD, TOOL_HANDOFF, TOOL_OPEN,
-    TOOL_SNAPSHOT,
+    DEFAULT_BROWSER_CONTROL_NAMESPACE, DEFAULT_BROWSER_GROUP, SnapshotResponse, TOOL_ACT,
+    TOOL_DOWNLOAD, TOOL_HANDOFF, TOOL_OPEN, TOOL_SNAPSHOT,
 };
 use proto::BlobId;
 use proto::capability::{CapabilityCall, encode_remote_capability_name};
@@ -26,7 +26,7 @@ use tempfile::tempdir;
 
 use crate::harness::{
     E2eMockBackend, LiveGateway, RecordingOracle, TINY_JPEG, TestResult, build_mock_manager,
-    mount_browser_manager,
+    build_mock_manager_with_namespace, mount_browser_manager, mount_browser_node,
 };
 
 #[allow(clippy::too_many_lines)]
@@ -114,26 +114,22 @@ async fn extension_plane_e2e_capabilities_blobs_before_infer_control_and_reaping
         mount_browser_manager(&gw, std::sync::Arc::clone(&manager)).await?;
 
     // 1. Exercise typed Control Plane RPCs via BrowserControlClient.
-    let status = gw.admin_client.browser_status().await?;
+    let browser = BrowserControlClient::default_namespace(&gw.admin_client);
+    let status = browser.status().await?;
     assert!(status.backend_healthy);
     assert_eq!(status.group, DEFAULT_BROWSER_GROUP);
     assert_eq!(status.open_tabs, 0);
 
-    let prof = gw
-        .admin_client
-        .browser_profile_create(&BrowserProfileRequest {
+    let prof = browser
+        .profile_create(&BrowserProfileRequest {
             name: "work".to_owned(),
         })
         .await?;
     assert_eq!(prof.name, "work");
-    assert_eq!(
-        gw.admin_client.browser_profile_list().await?.profiles.len(),
-        1
-    );
+    assert_eq!(browser.profile_list().await?.profiles.len(), 1);
 
-    let cred = gw
-        .admin_client
-        .browser_credential_set(&CredentialSetRequest {
+    let cred = browser
+        .credential_set(&CredentialSetRequest {
             id: "github_work".to_owned(),
             domains: vec!["github.com".to_owned()],
             username: "octocat".to_owned(),
@@ -142,14 +138,7 @@ async fn extension_plane_e2e_capabilities_blobs_before_infer_control_and_reaping
         })
         .await?;
     assert_eq!(cred.id, "github_work");
-    assert_eq!(
-        gw.admin_client
-            .browser_credential_list()
-            .await?
-            .credentials
-            .len(),
-        1
-    );
+    assert_eq!(browser.credential_list().await?.credentials.len(), 1);
 
     // 2. Spawn real Bot running the 5-step workflow over WS /v1/extension + /v1/blobs.
     let bot = gw
@@ -242,43 +231,41 @@ async fn extension_plane_e2e_capabilities_blobs_before_infer_control_and_reaping
     );
 
     // 6. Control Plane sees the live paused tab & can save/load/delete encrypted state + resume.
-    let tabs = gw
-        .admin_client
-        .browser_tab_list(&BrowserTabListRequest::default())
+    let tabs = browser
+        .tab_list(&BrowserTabListRequest::default())
         .await?
         .tabs;
     assert_eq!(tabs.len(), 1);
     let tab_id = tabs[0].tab_id.clone();
     assert!(tabs[0].status.is_paused());
 
-    gw.admin_client
-        .browser_state_save(&BrowserStateRequest {
+    browser
+        .state_save(&BrowserStateRequest {
             name: "s1".to_owned(),
             tab_id: tab_id.clone(),
         })
         .await?;
-    assert_eq!(gw.admin_client.browser_state_list().await?.states.len(), 1);
-    gw.admin_client
-        .browser_state_load(&BrowserStateRequest {
+    assert_eq!(browser.state_list().await?.states.len(), 1);
+    browser
+        .state_load(&BrowserStateRequest {
             name: "s1".to_owned(),
             tab_id: tab_id.clone(),
         })
         .await?;
-    gw.admin_client
-        .browser_state_delete(&BrowserStateDeleteRequest {
+    browser
+        .state_delete(&BrowserStateDeleteRequest {
             name: "s1".to_owned(),
         })
         .await?;
 
-    gw.admin_client
-        .browser_handoff_resume(&BrowserHandoffControlRequest {
+    browser
+        .handoff_resume(&BrowserHandoffControlRequest {
             tab_id: tab_id.clone(),
             reason: None,
         })
         .await?;
-    let tabs_after_resume = gw
-        .admin_client
-        .browser_tab_list(&BrowserTabListRequest::default())
+    let tabs_after_resume = browser
+        .tab_list(&BrowserTabListRequest::default())
         .await?
         .tabs;
     assert!(!tabs_after_resume[0].status.is_paused());
@@ -287,9 +274,8 @@ async fn extension_plane_e2e_capabilities_blobs_before_infer_control_and_reaping
     gw.kernel.bots().close(&bot.id).await?;
     let mut reaped = false;
     for _ in 0..100 {
-        let rem = gw
-            .admin_client
-            .browser_tab_list(&BrowserTabListRequest::default())
+        let rem = browser
+            .tab_list(&BrowserTabListRequest::default())
             .await?
             .tabs;
         if rem.is_empty() {
@@ -304,13 +290,13 @@ async fn extension_plane_e2e_capabilities_blobs_before_infer_control_and_reaping
     );
 
     // 8. Clean up credential and profile over Control Plane.
-    gw.admin_client
-        .browser_credential_delete(&CredentialDeleteRequest {
+    browser
+        .credential_delete(&CredentialDeleteRequest {
             id: "github_work".to_owned(),
         })
         .await?;
-    gw.admin_client
-        .browser_profile_delete(&BrowserProfileRequest {
+    browser
+        .profile_delete(&BrowserProfileRequest {
             name: "work".to_owned(),
         })
         .await?;
@@ -318,5 +304,231 @@ async fn extension_plane_e2e_capabilities_blobs_before_infer_control_and_reaping
     ext_shutdown.cancel();
     let _ = ext_task.await;
     manager.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn extension_plane_e2e_multi_instance_browser_control_namespaces_and_before_infer()
+-> TestResult {
+    let tmp = tempdir()?;
+    let primary_source = proto::SourceId::new("ext:browser")?;
+    let mac_source = proto::SourceId::new("ext:browser-macbook")?;
+    let primary_open =
+        encode_remote_capability_name(&primary_source, DEFAULT_BROWSER_GROUP, TOOL_OPEN);
+    let mac_open = encode_remote_capability_name(&mac_source, DEFAULT_BROWSER_GROUP, TOOL_OPEN);
+
+    // Turn 1: open one tab on each browser node in parallel, then finish Turn 1 to Idle.
+    // Turn 2 (triggered by a follow-up `bot.talk`): `BeforeInfer` runs across BOTH extensions
+    // and injects both `[Browser Tabs (1 open)]` and `[Browser Tabs (browser-macbook · 1 open)]`.
+    let oracle = RecordingOracle::new(vec![
+        vec![
+            CapabilityCall::new(
+                "open_primary",
+                primary_open,
+                json!({ "url": "https://cloud.example.com" }),
+            ),
+            CapabilityCall::new(
+                "open_mac",
+                mac_open,
+                json!({ "url": "https://laptop.example.com" }),
+            ),
+        ],
+        Vec::new(),
+        Vec::new(),
+    ]);
+    let gw = LiveGateway::start(oracle, StorageBundle::in_memory()).await?;
+    let mac_ns = proto::resolve_extension_control_namespace(
+        &mac_source,
+        None,
+        DEFAULT_BROWSER_CONTROL_NAMESPACE,
+    )?;
+    assert_eq!(mac_ns, "browser-macbook");
+    let registered_mac =
+        gw.register_browser_node_token("browser-macbook", "tok_ext_browser_mac", Some(&mac_ns))?;
+    let registered_cap_only =
+        gw.register_browser_node_token("browser-cap-only", "tok_ext_browser_cap", None)?;
+
+    let primary_mgr = build_mock_manager(&tmp.path().join("primary"), E2eMockBackend::new())?;
+    let mac_mgr = build_mock_manager_with_namespace(
+        &tmp.path().join("mac"),
+        E2eMockBackend::new(),
+        Some(mac_ns.clone()),
+    )?;
+    let cap_only_mgr = build_mock_manager_with_namespace(
+        &tmp.path().join("cap_only"),
+        E2eMockBackend::new(),
+        None,
+    )?;
+
+    let (p_stop, p_task) = mount_browser_manager(&gw, std::sync::Arc::clone(&primary_mgr)).await?;
+    let (m_stop, m_task) = mount_browser_node(
+        &gw,
+        registered_mac,
+        "tok_ext_browser_mac",
+        std::sync::Arc::clone(&mac_mgr),
+    )
+    .await?;
+    let (c_stop, c_task) = mount_browser_node(
+        &gw,
+        registered_cap_only,
+        "tok_ext_browser_cap",
+        std::sync::Arc::clone(&cap_only_mgr),
+    )
+    .await?;
+
+    // Both `browser` and `browser-macbook` coexist in `control.list`; `browser-cap-only` does not.
+    let services = gw.admin_client.runtime().controls().await?;
+    assert!(services.iter().any(|s| s.namespace == "browser"));
+    assert!(services.iter().any(|s| s.namespace == "browser-macbook"));
+    assert!(!services.iter().any(|s| s.namespace == "browser-cap-only"));
+
+    verify_multi_browser_control_and_before_infer(&gw).await?;
+
+    c_stop.cancel();
+    m_stop.cancel();
+    p_stop.cancel();
+    let _ = tokio::join!(c_task, m_task, p_task);
+    cap_only_mgr.shutdown().await;
+    mac_mgr.shutdown().await;
+    primary_mgr.shutdown().await;
+    Ok(())
+}
+
+async fn verify_multi_browser_control_and_before_infer(gw: &LiveGateway) -> TestResult {
+    let primary_ctrl = BrowserControlClient::default_namespace(&gw.admin_client);
+    let mac_ctrl = BrowserControlClient::new(&gw.admin_client, "browser-macbook")?;
+    assert_isolated_profiles(&primary_ctrl, &mac_ctrl).await?;
+
+    let bot = gw
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::Agent(Caller::Foreground),
+            "multi-browser-bot".to_owned(),
+            "Browse across cloud and laptop nodes".to_owned(),
+            None,
+            Some(vec![Part::text("Open tabs on both browser nodes.")]),
+            None,
+        )
+        .await?;
+    for ev in gw.wait_bot_idle(&bot.id).await? {
+        if let EventKind::CapabilityResult {
+            call_id,
+            parts,
+            is_error,
+            ..
+        } = ev.kind
+        {
+            assert!(!is_error, "capability call '{call_id}' failed: {parts:?}");
+        }
+    }
+
+    // Trigger a genuine Turn 2 so `BeforeInfer` runs with live open tabs on both nodes.
+    gw.kernel
+        .bots()
+        .talk(
+            &BotSender::Agent(Caller::Foreground),
+            &bot.id,
+            vec![Part::text("Report status of open tabs.")],
+            proto::event::Priority::Normal,
+            None,
+        )
+        .await?;
+    let mut turn2_ctx = None;
+    for _ in 0..200 {
+        let maybe_ctx = {
+            let ctxs = gw
+                .oracle
+                .contexts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            ctxs.get(2).cloned()
+        };
+        if maybe_ctx.is_some() {
+            turn2_ctx = maybe_ctx;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let turn2 = turn2_ctx.ok_or("expected Turn 2 InferRequest context")?;
+    assert!(
+        turn2.contains("[Browser Tabs (1 open)]") && turn2.contains("https://cloud.example.com"),
+        "Turn 2 BeforeInfer must include primary browser block; got: {turn2}"
+    );
+    assert!(
+        turn2.contains("[Browser Tabs (browser-macbook · 1 open)]")
+            && turn2.contains("https://laptop.example.com"),
+        "Turn 2 BeforeInfer must disambiguate browser-macbook block; got: {turn2}"
+    );
+
+    assert_isolated_handoff(&primary_ctrl, &mac_ctrl).await
+}
+
+async fn assert_isolated_profiles(
+    primary_ctrl: &BrowserControlClient<'_>,
+    mac_ctrl: &BrowserControlClient<'_>,
+) -> TestResult {
+    primary_ctrl
+        .profile_create(&BrowserProfileRequest {
+            name: "cloud-work".to_owned(),
+        })
+        .await?;
+    mac_ctrl
+        .profile_create(&BrowserProfileRequest {
+            name: "mac-personal".to_owned(),
+        })
+        .await?;
+    let primary_profiles: Vec<String> = primary_ctrl
+        .profile_list()
+        .await?
+        .profiles
+        .into_iter()
+        .map(|p| p.name)
+        .collect();
+    let mac_profiles: Vec<String> = mac_ctrl
+        .profile_list()
+        .await?
+        .profiles
+        .into_iter()
+        .map(|p| p.name)
+        .collect();
+    assert_eq!(primary_profiles, vec!["cloud-work"]);
+    assert_eq!(mac_profiles, vec!["mac-personal"]);
+    Ok(())
+}
+
+async fn assert_isolated_handoff(
+    primary_ctrl: &BrowserControlClient<'_>,
+    mac_ctrl: &BrowserControlClient<'_>,
+) -> TestResult {
+    let mac_tabs = mac_ctrl
+        .tab_list(&BrowserTabListRequest::default())
+        .await?
+        .tabs;
+    assert_eq!(mac_tabs.len(), 1);
+    assert_eq!(mac_tabs[0].url, "https://laptop.example.com");
+    mac_ctrl
+        .handoff_pause(&BrowserHandoffControlRequest {
+            tab_id: mac_tabs[0].tab_id.clone(),
+            reason: Some("2fa".to_owned()),
+        })
+        .await?;
+    assert!(
+        mac_ctrl
+            .tab_list(&BrowserTabListRequest::default())
+            .await?
+            .tabs[0]
+            .status
+            .is_paused()
+    );
+    assert!(
+        !primary_ctrl
+            .tab_list(&BrowserTabListRequest::default())
+            .await?
+            .tabs[0]
+            .status
+            .is_paused(),
+        "pausing tab on browser-macbook must not affect primary browser node"
+    );
     Ok(())
 }
