@@ -187,6 +187,26 @@ pub enum SandboxLevel {
     JobObjectOnly,
 }
 
+impl SandboxLevel {
+    /// Stable lowercase wire label matching serde serialization.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LinuxLandlock => "linux_landlock",
+            Self::LinuxProcessGroup => "linux_process_group",
+            Self::ProcessGroupOnly => "process_group_only",
+            Self::JobObjectOnly => "job_object_only",
+        }
+    }
+}
+
+impl std::fmt::Display for SandboxLevel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Startup self-check describing the active OS execution & isolation posture.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxReport {
