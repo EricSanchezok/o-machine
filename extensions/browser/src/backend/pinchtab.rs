@@ -169,8 +169,7 @@ impl PinchTabBackend {
             .config
             .chrome_bin
             .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
+            .map_or_default(|p| p.display().to_string());
 
         let cfg = json!({
             "server": {
@@ -1656,7 +1655,7 @@ struct SealedBrowserState {
 fn extract_storage_entries(val: &Value, key: &str) -> Vec<StorageKv> {
     val.get(key)
         .and_then(Value::as_array)
-        .map(|arr| {
+        .map_or_default(|arr| {
             arr.iter()
                 .filter_map(|item| {
                     let k = item.get("key").and_then(Value::as_str)?;
@@ -1671,7 +1670,6 @@ fn extract_storage_entries(val: &Value, key: &str) -> Vec<StorageKv> {
                 })
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 fn parse_handoff_status(val: &Value, fallback_reason: Option<&str>) -> TabStatus {

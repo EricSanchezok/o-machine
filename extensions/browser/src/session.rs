@@ -801,8 +801,7 @@ impl SessionManager {
             .read_table()
             .tabs
             .get(&tab_id)
-            .map(|t| t.url.clone())
-            .unwrap_or_default();
+            .map_or_default(|t| t.url.clone());
 
         Ok((
             HandoffResponse {
@@ -827,8 +826,7 @@ impl SessionManager {
             table
                 .actors
                 .get(actor_label)
-                .map(|a| a.tab_order.clone())
-                .unwrap_or_default()
+                .map_or_default(|a| a.tab_order.clone())
         };
 
         let mut closed = Vec::new();
@@ -1101,8 +1099,7 @@ impl SessionManager {
                 table
                     .actors
                     .get(owner)
-                    .map(|a| a.tab_order.clone())
-                    .unwrap_or_default()
+                    .map_or_default(|a| a.tab_order.clone())
             } else if let Some(ref tid) = req.tab_id {
                 if table.tabs.contains_key(tid) {
                     vec![tid.clone()]
