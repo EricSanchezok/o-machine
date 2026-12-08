@@ -7,18 +7,19 @@
 //! `talk` (`EventKind::User`), peer `Bot <-> Bot` collaboration without auto-echo loops,
 //! `Running`-first 64-slot roster, `close` archiving, and `Kernel::recover()` crash convergence.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use kernel::bot::BotSender;
 use kernel::capability::{Caller, CapabilityGroupMeta};
 use kernel::store::{
-    BlobStore, BotAnchor, BotQuery, BotRecord, BotStatus, BotStore, EventStore, Timeline,
+    BlobStore, BotAnchor, BotPatch, BotQuery, BotRecord, BotStatus, BotStore, EventStore, Timeline,
 };
 use kernel::telemetry::{Telemetry, Usage, UsageSummary};
 use kernel::{KernelError, OracleErrorKind};
 use proto::capability::{AgentExposure, CapabilitySpec, InterruptPolicy};
 use proto::event::{BlobData, EventKind, Part, Priority};
-use proto::{BlobId, BotId};
+use proto::{BlobId, BotId, SourceId};
 use serde_json::json;
 use tokio::sync::Notify;
 
@@ -296,6 +297,7 @@ async fn soft_closing_bot_evicts_from_live_roster_and_recover_converges_stale_ru
             policy: kernel::store::BotPolicy::default(),
             model: None,
             reasoning_effort: None,
+            labels: BTreeMap::new(),
             status: BotStatus::Running,
             status_note: None,
             compacted_through_id: 0,
@@ -330,11 +332,9 @@ async fn soft_closing_bot_evicts_from_live_roster_and_recover_converges_stale_ru
         .bots()
         .query(&BotQuery {
             status: Some(BotStatus::Closed),
-            owner: None,
-            in_roster: None,
             keyword: Some("archive".to_owned()),
-            cursor: None,
             limit: 10,
+            ..BotQuery::default()
         })
         .await?;
     assert_eq!(archived_page.items.len(), 1);
@@ -1554,6 +1554,7 @@ async fn foreground_spawn_groups_and_patch_bot_preserve_sibling_layers_and_rejec
     h.kernel
         .bots()
         .patch(
+            &BotSender::foreground(),
             &spawned_id,
             BotPatch {
                 policy: Some(BotPolicyPatch {
@@ -2019,6 +2020,7 @@ async fn per_bot_model_and_reasoning_effort_drive_inference_and_compaction() -> 
         .kernel
         .bots()
         .patch(
+            &BotSender::foreground(),
             &plain.id,
             proto::store::BotPatch {
                 model: FieldPatch::Set("bot-smart".to_owned()),
@@ -2076,5 +2078,261 @@ async fn per_bot_model_and_reasoning_effort_drive_inference_and_compaction() -> 
     );
     assert_eq!(compact_smart.len(), 1);
     assert_eq!(compact_smart[0].reasoning_effort, None);
+    Ok(())
+}
+
+struct LabelsRecorderCapability {
+    spec: proto::capability::CapabilitySpec,
+    seen: Arc<std::sync::Mutex<Vec<BTreeMap<String, String>>>>,
+}
+
+#[async_trait::async_trait]
+impl kernel::capability::Capability for LabelsRecorderCapability {
+    fn spec(&self) -> &proto::capability::CapabilitySpec {
+        &self.spec
+    }
+
+    async fn invoke(
+        &self,
+        _args: proto::Value,
+        ctx: kernel::capability::InvokeContext,
+    ) -> kernel::Result<proto::CapabilityOutput> {
+        self.seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((*ctx.bot_labels).clone());
+        Ok(proto::CapabilityOutput::text("ok"))
+    }
+}
+
+struct LabelsRecorderHook {
+    point: proto::hook::HookPoint,
+    seen: Arc<std::sync::Mutex<Vec<BTreeMap<String, String>>>>,
+}
+
+#[async_trait::async_trait]
+impl kernel::hook::Hook for LabelsRecorderHook {
+    async fn call(
+        &self,
+        _input: proto::hook::HookInput,
+        ctx: kernel::hook::HookContext,
+    ) -> kernel::Result<proto::hook::HookOutput> {
+        self.seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((*ctx.bot_labels).clone());
+        Ok(match self.point {
+            proto::hook::HookPoint::BeforeInfer => {
+                proto::hook::HookOutput::BeforeInfer(proto::hook::BeforeInferOutput::default())
+            }
+            proto::hook::HookPoint::BeforeCapability => proto::hook::HookOutput::BeforeCapability(
+                proto::hook::BeforeCapabilityVerdict::Allow,
+            ),
+            proto::hook::HookPoint::AfterCapability => {
+                proto::hook::HookOutput::AfterCapability(proto::hook::AfterCapabilityOutput::Keep)
+            }
+            proto::hook::HookPoint::BeforeInput => {
+                proto::hook::HookOutput::BeforeInput(proto::hook::BeforeInputVerdict::Continue)
+            }
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_labels_write_guards_and_bot_updated_signal() -> TestResult {
+    use proto::signal::{Signal, SignalFilter, SignalTopic};
+
+    let h = TestHarness::new();
+    let mut sub = h
+        .kernel
+        .signals()
+        .subscribe(SignalFilter::topics([SignalTopic::Bots]));
+
+    let ext_ws = BotSender::Extension(proto::event::Source::new(
+        SourceId::new("ext:workspace")?,
+        "extension",
+    ));
+    let bot = h
+        .kernel
+        .bots()
+        .spawn(
+            &ext_ws,
+            proto::control::BotSpawnRequest::new("ws-worker", "Workspace worker")
+                .with_label("project", "helios")
+                .with_label("ext:workspace:root", "/repo"),
+        )
+        .await?;
+    assert_eq!(
+        bot.labels.get("project").map(String::as_str),
+        Some("helios")
+    );
+    let kernel::signal::SignalRecv::Signal(spawned_sig) = sub.recv().await else {
+        return Err("missing BotUpdated on spawn".into());
+    };
+    assert!(matches!(
+        spawned_sig.as_ref(),
+        Signal::BotUpdated { bot } if bot.labels.get("project").map(String::as_str) == Some("helios")
+    ));
+
+    for forbidden in ["ext:memory:bank", "kernel:internal"] {
+        let err = h
+            .kernel
+            .bots()
+            .patch(
+                &ext_ws,
+                &bot.id,
+                BotPatch {
+                    labels: BTreeMap::from([(forbidden.to_owned(), Some("x".to_owned()))]),
+                    ..BotPatch::default()
+                },
+            )
+            .await
+            .err()
+            .ok_or_else(|| format!("expected unauthorized for '{forbidden}'"))?;
+        assert_eq!(err.code(), "unauthorized");
+    }
+
+    let k_err = h
+        .kernel
+        .bots()
+        .patch(
+            &BotSender::foreground(),
+            &bot.id,
+            BotPatch {
+                labels: BTreeMap::from([("kernel:sys".to_owned(), Some("1".to_owned()))]),
+                ..BotPatch::default()
+            },
+        )
+        .await
+        .err()
+        .ok_or("expected kernel:* rejection for Foreground")?;
+    assert_eq!(k_err.code(), "unauthorized");
+
+    let updated = h
+        .kernel
+        .bots()
+        .patch(
+            &BotSender::foreground(),
+            &bot.id,
+            BotPatch {
+                labels: BTreeMap::from([(
+                    "ext:workspace:root".to_owned(),
+                    Some("/repo2".to_owned()),
+                )]),
+                ..BotPatch::default()
+            },
+        )
+        .await?;
+    assert_eq!(
+        updated.labels.get("ext:workspace:root").map(String::as_str),
+        Some("/repo2")
+    );
+    let kernel::signal::SignalRecv::Signal(patched_sig) = sub.recv().await else {
+        return Err("missing BotUpdated on patch".into());
+    };
+    assert!(matches!(
+        patched_sig.as_ref(),
+        Signal::BotUpdated { bot } if bot.labels.get("ext:workspace:root").map(String::as_str) == Some("/repo2")
+    ));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_labels_propagate_to_capability_and_hooks_without_zone_b0_pollution() -> TestResult {
+    use proto::hook::{HookMeta, HookPoint};
+
+    let h = TestHarness::new();
+    let bot = h
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::foreground(),
+            proto::control::BotSpawnRequest::new("ctx-worker", "Context worker")
+                .with_label("project", "helios")
+                .with_label("ext:workspace:root", "/repo2"),
+        )
+        .await?;
+
+    let cap_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let before_infer_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let before_cap_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let after_cap_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    h.kernel.capabilities().register_group(
+        kernel::capability::CapabilityGroupMeta {
+            name: "probe".to_owned(),
+            exposure: proto::AgentExposure::Bot,
+            claim: Some("Probe".to_owned()),
+            instructions: None,
+        },
+        vec![Arc::new(LabelsRecorderCapability {
+            spec: proto::capability::CapabilitySpec {
+                name: "check".to_owned(),
+                description: "Check labels".to_owned(),
+                params_schema: json!({"type": "object"}),
+                locks: Vec::new(),
+                interrupt_policy: proto::capability::InterruptPolicy::Cancel,
+            },
+            seen: Arc::clone(&cap_seen),
+        })],
+    )?;
+    for (id, point, seen) in [
+        ("bi", HookPoint::BeforeInfer, Arc::clone(&before_infer_seen)),
+        (
+            "bc",
+            HookPoint::BeforeCapability,
+            Arc::clone(&before_cap_seen),
+        ),
+        (
+            "ac",
+            HookPoint::AfterCapability,
+            Arc::clone(&after_cap_seen),
+        ),
+    ] {
+        h.kernel.hooks().register(
+            "test:labels",
+            HookMeta::new(id, point),
+            Arc::new(LabelsRecorderHook { point, seen }),
+        )?;
+    }
+
+    h.oracle.push_step(
+        "bot",
+        ScriptedStep::turn(call_turn("p1", "probe__check", json!({}))),
+    );
+    h.oracle
+        .push_step("bot", ScriptedStep::turn(text_turn("checked")));
+    h.kernel
+        .bots()
+        .talk(
+            &BotSender::foreground(),
+            &bot.id,
+            vec![Part::text("verify labels")],
+            Priority::Normal,
+            None,
+        )
+        .await?;
+    h.wait_until_bots_idle().await;
+
+    let want = BTreeMap::from([
+        ("ext:workspace:root".to_owned(), "/repo2".to_owned()),
+        ("project".to_owned(), "helios".to_owned()),
+    ]);
+    for (label, bucket) in [
+        ("capability", &cap_seen),
+        ("before_infer", &before_infer_seen),
+        ("before_capability", &before_cap_seen),
+        ("after_capability", &after_cap_seen),
+    ] {
+        let recorded = bucket
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(recorded, vec![want.clone()], "{label} missed bot_labels");
+    }
+    let bot_sys = concat_parts_text(&h.oracle.recorded_requests()[0].system);
+    assert!(
+        !bot_sys.contains("ext:workspace:root") && !bot_sys.contains("/repo2"),
+        "Zone B0 must not serialize raw Bot.labels into system prompt"
+    );
     Ok(())
 }

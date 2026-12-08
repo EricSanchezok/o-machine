@@ -5,6 +5,8 @@
 //! Pure serializable persistence record & query DTOs (`Bot*` and `BlobMeta`) shared between
 //! `kernel`, `storage`, `gateway`, and `apps/cli`.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::event::Part;
@@ -13,6 +15,106 @@ use crate::identity::FieldPatch;
 use crate::oracle::ReasoningEffort;
 use crate::policy::{BotPolicy, BotPolicyPatch, MAX_POLICY_LAYERS};
 use crate::telemetry::UsageSummary;
+
+/// Maximum number of `labels` entries allowed on a single specialist `Bot`.
+pub const MAX_BOT_LABELS: usize = 32;
+
+/// Maximum ASCII byte length of a `Bot.labels` key.
+pub const MAX_BOT_LABEL_KEY_LEN: usize = 64;
+
+/// Maximum UTF-8 byte length of a trimmed `Bot.labels` value.
+pub const MAX_BOT_LABEL_VALUE_LEN: usize = 128;
+
+/// Returns `true` when `key` is a valid `Bot.labels` key:
+/// `1..=64` lowercase ASCII `[a-z0-9_.:/-]`, starting and ending with `[a-z0-9]`,
+/// with no `".."` or `"//"` sequences.
+#[must_use]
+pub fn is_valid_bot_label_key(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_BOT_LABEL_KEY_LEN {
+        return false;
+    }
+    if !matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9')
+        || !matches!(bytes[bytes.len() - 1], b'a'..=b'z' | b'0'..=b'9')
+    {
+        return false;
+    }
+    if key.contains("..") || key.contains("//") {
+        return false;
+    }
+    bytes.iter().all(|b| {
+        matches!(
+            b,
+            b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b':' | b'/' | b'-'
+        )
+    })
+}
+
+/// Returns `true` when `value` is a valid trimmed `Bot.labels` value
+/// (`1..=128` UTF-8 bytes, no leading/trailing whitespace, no control characters).
+#[must_use]
+pub fn is_valid_bot_label_value(value: &str) -> bool {
+    let trimmed = value.trim();
+    !trimmed.is_empty()
+        && trimmed == value
+        && value.len() <= MAX_BOT_LABEL_VALUE_LEN
+        && !value.chars().any(char::is_control)
+}
+
+/// Validates and normalizes an initial `Bot.labels` map (`<= MAX_BOT_LABELS` entries).
+pub fn normalize_bot_labels(
+    labels: BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, String> {
+    if labels.len() > MAX_BOT_LABELS {
+        return Err(format!(
+            "bot labels exceed maximum of {MAX_BOT_LABELS} entries"
+        ));
+    }
+    let mut out = BTreeMap::new();
+    for (key, raw_val) in labels {
+        if !is_valid_bot_label_key(&key) {
+            return Err(format!(
+                "invalid bot label key '{key}' (expected 1..={MAX_BOT_LABEL_KEY_LEN} lowercase ASCII [a-z0-9_.:/-] with alphanumeric ends and no '..' or '//')"
+            ));
+        }
+        let val = raw_val.trim().to_owned();
+        if !is_valid_bot_label_value(&val) {
+            return Err(format!(
+                "invalid bot label value for '{key}' (expected 1..={MAX_BOT_LABEL_VALUE_LEN} trimmed non-control UTF-8 bytes)"
+            ));
+        }
+        out.insert(key, val);
+    }
+    Ok(out)
+}
+
+/// Validates and normalizes a partial `BotPatch.labels` update (`Some(v)` upserts, `None` deletes).
+pub fn normalize_bot_label_patch(
+    labels: BTreeMap<String, Option<String>>,
+) -> Result<BTreeMap<String, Option<String>>, String> {
+    let mut out = BTreeMap::new();
+    for (key, maybe_val) in labels {
+        if !is_valid_bot_label_key(&key) {
+            return Err(format!(
+                "invalid bot label key '{key}' (expected 1..={MAX_BOT_LABEL_KEY_LEN} lowercase ASCII [a-z0-9_.:/-] with alphanumeric ends and no '..' or '//')"
+            ));
+        }
+        let normalized_val = match maybe_val {
+            Some(raw_val) => {
+                let val = raw_val.trim().to_owned();
+                if !is_valid_bot_label_value(&val) {
+                    return Err(format!(
+                        "invalid bot label value for '{key}' (expected 1..={MAX_BOT_LABEL_VALUE_LEN} trimmed non-control UTF-8 bytes; pass null to delete)"
+                    ));
+                }
+                Some(val)
+            }
+            None => None,
+        };
+        out.insert(key, normalized_val);
+    }
+    Ok(out)
+}
 
 /// Lifecycle state of a specialist `Bot` persisted in `BotStore`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -89,6 +191,9 @@ pub struct BotPatch {
     /// Optional replacement or removal (`null` -> [`FieldPatch::Clear`]) of per-Bot reasoning effort override.
     #[serde(default, skip_serializing_if = "FieldPatch::is_unchanged")]
     pub reasoning_effort: FieldPatch<ReasoningEffort>,
+    /// Optional partial metadata label updates (`Some(v)` upserts, `None` deletes).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, Option<String>>,
 }
 
 impl BotPatch {
@@ -102,6 +207,7 @@ impl BotPatch {
             && self.policy.as_ref().is_none_or(BotPolicyPatch::is_empty)
             && self.model.is_unchanged()
             && self.reasoning_effort.is_unchanged()
+            && self.labels.is_empty()
     }
 }
 
@@ -130,6 +236,10 @@ pub struct BotRecord {
     /// Optional per-Bot reasoning effort override (`None` inherits `bot_reasoning_effort`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// Bounded semantic-free coordinate labels (`<= MAX_BOT_LABELS`) queryable via `BotQuery.labels`
+    /// and propagated read-only to capabilities and hooks on `InvokeContext` / `HookContext`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
     /// Current lifecycle state.
     pub status: BotStatus,
     /// Concise 1-2 sentence status note from the Bot's latest run or error (rendered in the 64-slot roster).
@@ -154,8 +264,9 @@ pub struct BotRecord {
 }
 
 impl BotRecord {
-    /// Applies a validated [`BotPatch`] in-place, enforcing [`MAX_POLICY_LAYERS`] and monotonic
-    /// `updated_at`. Callers must enforce `Closed` archival guards prior to calling.
+    /// Applies a validated [`BotPatch`] in-place, enforcing [`MAX_POLICY_LAYERS`],
+    /// [`MAX_BOT_LABELS`], and monotonic `updated_at`. Callers must enforce `Closed` archival
+    /// guards prior to calling.
     pub fn apply_patch(&mut self, patch: &BotPatch, updated_at: i64) -> Result<(), String> {
         let mut next_policy = self.policy.clone();
         if let Some(policy_patch) = &patch.policy {
@@ -165,6 +276,22 @@ impl BotRecord {
                     "bot policy exceeds maximum of {MAX_POLICY_LAYERS} policy layers"
                 ));
             }
+        }
+        let mut next_labels = self.labels.clone();
+        for (key, maybe_val) in &patch.labels {
+            match maybe_val {
+                Some(val) => {
+                    next_labels.insert(key.clone(), val.clone());
+                }
+                None => {
+                    next_labels.remove(key);
+                }
+            }
+        }
+        if next_labels.len() > MAX_BOT_LABELS {
+            return Err(format!(
+                "bot labels exceed maximum of {MAX_BOT_LABELS} entries"
+            ));
         }
         if let Some(name) = &patch.name {
             self.name.clone_from(name);
@@ -188,6 +315,7 @@ impl BotRecord {
             FieldPatch::Set(val) => self.reasoning_effort = Some(*val),
         }
         self.policy = next_policy;
+        self.labels = next_labels;
         self.updated_at = self.updated_at.max(updated_at);
         Ok(())
     }
@@ -212,6 +340,9 @@ pub struct BotSummary {
     /// Optional per-Bot reasoning effort override (`None` inherits `bot_reasoning_effort`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// Bounded semantic-free coordinate labels (`<= MAX_BOT_LABELS`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
     /// Current lifecycle state.
     pub status: BotStatus,
     /// Concise 1-2 sentence status note from the Bot's latest run or error.
@@ -230,6 +361,7 @@ impl From<&BotRecord> for BotSummary {
             role: rec.role.clone(),
             model: rec.model.clone(),
             reasoning_effort: rec.reasoning_effort,
+            labels: rec.labels.clone(),
             status: rec.status,
             status_note: rec.status_note.clone(),
             updated_at: rec.updated_at,
@@ -261,6 +393,9 @@ pub struct BotQuery {
     /// Optional case-insensitive substring matched against `name`, `role`, and `status_note`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keyword: Option<String>,
+    /// Optional exact-match `AND` label selector (every `(key, value)` pair must match).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
     /// Optional keyset cursor returned by a prior [`BotPage`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<BotCursor>,

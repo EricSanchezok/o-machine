@@ -286,7 +286,7 @@ pub enum ExtensionEvent {
     /// Host-managed declarative config advanced to `revision`; extension should pull `"ext.config.self"`.
     ConfigChanged { revision: u64 },
     /// Server dispatched a `Capability*`, `Hook*`, `Signal*`, or `Control*` frame.
-    Frame(ExtensionServerFrame),
+    Frame(Box<ExtensionServerFrame>),
     /// Connection dropped (with diagnostic reason and whether automatic reconnect will proceed).
     Disconnected { error: String, will_retry: bool },
     /// Client permanently closed.
@@ -588,7 +588,11 @@ async fn drive_extension_session(
                     }
                     Some(Ok(cmd)) => {
                         received_any_cmd = true;
-                        if send_event_cancellable(events_tx, ExtensionEvent::Frame(cmd), shutdown)
+                        if send_event_cancellable(
+                            events_tx,
+                            ExtensionEvent::Frame(Box::new(cmd)),
+                            shutdown,
+                        )
                             .await
                             .is_err()
                         {

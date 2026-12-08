@@ -154,18 +154,30 @@ pub fn render_bots_table_string(bots: &[BotSummary], mode: ColorMode) -> String 
     let rows: Vec<Vec<String>> = bots
         .iter()
         .map(|b| {
+            let labels_str = if b.labels.is_empty() {
+                "-".to_owned()
+            } else {
+                let joined = b
+                    .labels
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                truncate_single_line(&joined, 36)
+            };
             vec![
                 b.id.to_string(),
                 b.name.clone(),
                 format_bot_status(b.status).to_owned(),
-                truncate_single_line(b.status_note.as_deref().unwrap_or(&b.role), 80),
+                labels_str,
+                truncate_single_line(b.status_note.as_deref().unwrap_or(&b.role), 72),
             ]
         })
         .collect();
     render_table(
-        &["Bot ID", "Name", "Status", "Role / Note"],
+        &["Bot ID", "Name", "Status", "Labels", "Role / Note"],
         &rows,
-        &[2, 0, 1],
+        &[2, 0, 1, 3],
         mode,
     )
 }
@@ -220,6 +232,18 @@ pub fn print_bot_inspect(bot: &BotRecord, events: &[Event]) {
             "Reasoning Effort",
             bot.reasoning_effort
                 .map_or_else(|| "<bot_reasoning_effort>".to_owned(), |e| e.to_string()),
+        ),
+        (
+            "Labels",
+            if bot.labels.is_empty() {
+                "<none>".to_owned()
+            } else {
+                bot.labels
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            },
         ),
         ("Policy", policy_summary),
         (

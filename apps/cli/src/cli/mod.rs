@@ -273,25 +273,33 @@ pub async fn dispatch(cli: Cli) -> Result<()> {
     let target_opts = cli.target_options();
     let json_out = cli.json;
     match cli.command {
-        Command::Chat(args) => run_chat(&target_opts, &args).await,
-        Command::Ask(args) => run_ask(&target_opts, &args, json_out).await,
-        Command::Status => run_status(&target_opts, json_out).await,
-        Command::Pair { command } => run_pair(&target_opts, command, json_out).await,
+        Command::Chat(args) => Box::pin(run_chat(&target_opts, &args)).await,
+        Command::Ask(args) => Box::pin(run_ask(&target_opts, &args, json_out)).await,
+        Command::Status => Box::pin(run_status(&target_opts, json_out)).await,
+        Command::Pair { command } => Box::pin(run_pair(&target_opts, command, json_out)).await,
         Command::Machine { command } => run_machine(&target_opts, command, json_out),
-        Command::Bot { command } => run_bot(&target_opts, command, json_out).await,
-        Command::Capability { command } => run_capability(&target_opts, command, json_out).await,
-        Command::Control { command } => run_control(&target_opts, command, json_out).await,
-        Command::Signal { command } => run_signal(&target_opts, command, json_out).await,
-        Command::Slot { command } => run_slot(&target_opts, command, json_out).await,
-        Command::Skill { command } => run_skill(&target_opts, command, json_out).await,
-        Command::Model { command } => run_model(&target_opts, command, json_out).await,
-        Command::Config { command } => run_config(&target_opts, command, json_out).await,
-        Command::Identity { command } => run_identity(&target_opts, command, json_out).await,
-        Command::Token { command } => run_token(&target_opts, command, json_out).await,
-        Command::Usage(args) => run_usage(&target_opts, &args, json_out).await,
-        Command::Events(args) => run_events(&target_opts, &args, json_out).await,
-        Command::Ext { command } => run_ext(&target_opts, command, json_out).await,
-        Command::Blob { command } => run_blob(&target_opts, command, json_out).await,
-        Command::External(args) => run_external_subcommand(&target_opts, json_out, &args).await,
+        Command::Bot { command } => Box::pin(run_bot(&target_opts, command, json_out)).await,
+        Command::Capability { command } => {
+            Box::pin(run_capability(&target_opts, command, json_out)).await
+        }
+        Command::Control { command } => {
+            Box::pin(run_control(&target_opts, command, json_out)).await
+        }
+        Command::Signal { command } => Box::pin(run_signal(&target_opts, command, json_out)).await,
+        Command::Slot { command } => Box::pin(run_slot(&target_opts, command, json_out)).await,
+        Command::Skill { command } => Box::pin(run_skill(&target_opts, command, json_out)).await,
+        Command::Model { command } => Box::pin(run_model(&target_opts, command, json_out)).await,
+        Command::Config { command } => Box::pin(run_config(&target_opts, command, json_out)).await,
+        Command::Identity { command } => {
+            Box::pin(run_identity(&target_opts, command, json_out)).await
+        }
+        Command::Token { command } => Box::pin(run_token(&target_opts, command, json_out)).await,
+        Command::Usage(args) => Box::pin(run_usage(&target_opts, &args, json_out)).await,
+        Command::Events(args) => Box::pin(run_events(&target_opts, &args, json_out)).await,
+        Command::Ext { command } => Box::pin(run_ext(&target_opts, command, json_out)).await,
+        Command::Blob { command } => Box::pin(run_blob(&target_opts, command, json_out)).await,
+        Command::External(args) => {
+            Box::pin(run_external_subcommand(&target_opts, json_out, &args)).await
+        }
     }
 }

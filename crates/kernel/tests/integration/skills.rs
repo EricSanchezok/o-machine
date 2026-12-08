@@ -335,6 +335,7 @@ async fn skill_foreground_zone0b_bot_zoneb0c_and_patch_mount_preservation() -> T
         .kernel
         .bots()
         .patch(
+            &BotSender::foreground(),
             &bot_id,
             BotPatch {
                 policy: Some(BotPolicyPatch {

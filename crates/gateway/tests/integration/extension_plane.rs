@@ -106,11 +106,16 @@ async fn extension_plane_capability_invoke_heartbeat_and_dynamic_sync() -> TestR
         group,
         name,
         args,
+        bot_labels,
     } = inbound?
     else {
         return Err("expected ExtensionServerFrame::CapabilityInvoke".into());
     };
     assert_eq!(actor, proto::Actor::Foreground);
+    assert!(
+        bot_labels.is_empty(),
+        "foreground capability calls must carry empty bot_labels"
+    );
     assert_eq!(group, "mac_tools");
     assert_eq!(name, "run_local");
     assert_eq!(args["cmd"], json!("uname"));

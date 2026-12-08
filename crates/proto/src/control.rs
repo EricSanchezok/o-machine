@@ -4,6 +4,8 @@
 
 //! Shared typed Control Plane & host Syscall request/response DTOs bridging `kernel` and `gateway`.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::capability::{CapabilityGroupSummary, CapabilitySpec, GroupClaim};
@@ -338,6 +340,9 @@ pub struct BotSpawnRequest {
     /// Optional per-Bot reasoning effort override (`None` inherits `bot_reasoning_effort`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// Optional initial semantic-free coordinate labels (`<= MAX_BOT_LABELS`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
 }
 
 impl BotSpawnRequest {
@@ -352,6 +357,7 @@ impl BotSpawnRequest {
             policy: None,
             model: None,
             reasoning_effort: None,
+            labels: BTreeMap::new(),
         }
     }
 
@@ -387,6 +393,20 @@ impl BotSpawnRequest {
     #[must_use]
     pub const fn with_reasoning_effort(mut self, effort: ReasoningEffort) -> Self {
         self.reasoning_effort = Some(effort);
+        self
+    }
+
+    /// Replaces the initial semantic-free coordinate label map.
+    #[must_use]
+    pub fn with_labels(mut self, labels: BTreeMap<String, String>) -> Self {
+        self.labels = labels;
+        self
+    }
+
+    /// Inserts a single initial semantic-free coordinate label.
+    #[must_use]
+    pub fn with_label(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.labels.insert(key.into(), value.into());
         self
     }
 }

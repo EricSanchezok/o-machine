@@ -305,7 +305,7 @@ impl ExtensionClient {
                     dispatcher.cancel_all();
                     break;
                 }
-                ExtensionEvent::Frame(frame) => match frame {
+                ExtensionEvent::Frame(frame) => match *frame {
                     ExtensionServerFrame::Signal { signal } => {
                         signal_dispatcher.enqueue_signal(signal);
                     }

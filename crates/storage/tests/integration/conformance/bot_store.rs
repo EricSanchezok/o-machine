@@ -27,6 +27,7 @@ pub(crate) async fn run(store: Arc<dyn BotStore>) -> TestResult {
     verify_patch_and_roster_policy(&store).await?;
     verify_roster_and_keyset_pagination(&store).await?;
     verify_concurrent_usage_accumulation(&store).await?;
+    verify_labels_crud_limits_and_and_query(&store).await?;
     Ok(())
 }
 
@@ -46,6 +47,7 @@ fn sample_bot(
         policy: BotPolicy::default(),
         model: None,
         reasoning_effort: None,
+        labels: BTreeMap::new(),
         status,
         status_note: None,
         compacted_through_id: 0,
@@ -239,6 +241,7 @@ async fn verify_patch_and_roster_policy(store: &Arc<dyn BotStore>) -> TestResult
                 }),
                 model: FieldPatch::Set("smart".to_owned()),
                 reasoning_effort: FieldPatch::Set(proto::ReasoningEffort::High),
+                labels: BTreeMap::from([("project".to_owned(), Some("alpha".to_owned()))]),
             },
             460,
         )
@@ -400,5 +403,95 @@ async fn verify_concurrent_usage_accumulation(store: &Arc<dyn BotStore>) -> Test
     assert_eq!(final_rec.total_usage.input_tokens, 100);
     assert_eq!(final_rec.total_usage.output_tokens, 50);
     assert!((final_rec.total_usage.cost_usd - 4.5).abs() < 1e-9);
+    Ok(())
+}
+
+async fn verify_labels_crud_limits_and_and_query(store: &Arc<dyn BotStore>) -> TestResult {
+    let mut b1 = sample_bot("b_lbl_1", "lbl-1", "Label bot 1", BotStatus::Idle, 2000)?;
+    b1.labels.insert("project".to_owned(), "helios".to_owned());
+    b1.labels.insert("env".to_owned(), "prod".to_owned());
+    let mut b2 = sample_bot("b_lbl_2", "lbl-2", "Label bot 2", BotStatus::Idle, 2001)?;
+    b2.labels.insert("project".to_owned(), "helios".to_owned());
+    b2.labels.insert("env".to_owned(), "staging".to_owned());
+    store.create(&b1).await?;
+    store.create(&b2).await?;
+
+    // Single-label query matches both in `(updated_at DESC, id DESC)` order.
+    let helios_page = store
+        .query(&BotQuery {
+            labels: BTreeMap::from([("project".to_owned(), "helios".to_owned())]),
+            limit: 10,
+            ..BotQuery::default()
+        })
+        .await?;
+    let helios_ids: Vec<&str> = helios_page.items.iter().map(|b| b.id.as_str()).collect();
+    assert_eq!(helios_ids, vec!["b_lbl_2", "b_lbl_1"]);
+    assert_eq!(
+        helios_page.items[0].labels.get("env").map(String::as_str),
+        Some("staging")
+    );
+
+    // Multi-label AND query narrows strictly to `b_lbl_1`.
+    let helios_prod_page = store
+        .query(&BotQuery {
+            labels: BTreeMap::from([
+                ("project".to_owned(), "helios".to_owned()),
+                ("env".to_owned(), "prod".to_owned()),
+            ]),
+            limit: 10,
+            ..BotQuery::default()
+        })
+        .await?;
+    assert_eq!(helios_prod_page.items.len(), 1);
+    assert_eq!(helios_prod_page.items[0].id.as_str(), "b_lbl_1");
+
+    // Patching upserts one key and removes `"env"` from both JSON and `bot_labels` index.
+    let patched = store
+        .patch(
+            &b1.id,
+            &BotPatch {
+                labels: BTreeMap::from([
+                    ("env".to_owned(), None),
+                    ("tier".to_owned(), Some("gold".to_owned())),
+                ]),
+                ..BotPatch::default()
+            },
+            2010,
+        )
+        .await?;
+    assert!(!patched.labels.contains_key("env"));
+    assert_eq!(patched.labels.get("tier").map(String::as_str), Some("gold"));
+
+    let after_del = store
+        .query(&BotQuery {
+            labels: BTreeMap::from([("env".to_owned(), "prod".to_owned())]),
+            limit: 10,
+            ..BotQuery::default()
+        })
+        .await?;
+    assert!(
+        after_del.items.is_empty(),
+        "deleted label must no longer match bot_labels index"
+    );
+
+    // Exceeding MAX_BOT_LABELS (32) fails cleanly without partially mutating stored labels.
+    let overflow: BTreeMap<String, Option<String>> = (0..proto::store::MAX_BOT_LABELS)
+        .map(|i| (format!("k{i}"), Some("v".to_owned())))
+        .collect();
+    let err = store
+        .patch(
+            &b1.id,
+            &BotPatch {
+                labels: overflow,
+                ..BotPatch::default()
+            },
+            2020,
+        )
+        .await
+        .err()
+        .ok_or("expected MAX_BOT_LABELS overflow rejection")?;
+    assert_eq!(err.code(), "invalid_argument");
+    let intact = store.get(&b1.id).await?.ok_or("missing b1")?;
+    assert_eq!(intact.labels.len(), 2);
     Ok(())
 }

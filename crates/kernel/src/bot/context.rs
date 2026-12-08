@@ -4,6 +4,9 @@
 
 //! Specialist `Bot` 4-zone physical `Context` projection and expired ephemeral `Blob` fallback.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use proto::event::{Event, EventKind, Part};
 use proto::skill::SkillSummary;
 
@@ -27,6 +30,7 @@ pub(crate) const BOT_KERNEL_PROTOCOL: &str =
 /// Dependencies used when projecting a `Bot`'s full [`Context`] at Turn start.
 pub(crate) struct BotContextBuild<'a> {
     pub(crate) record: &'a BotRecord,
+    pub(crate) bot_labels: &'a Arc<BTreeMap<String, String>>,
     pub(crate) actor: Actor,
     pub(crate) model: &'a ModelSpec,
     pub(crate) group_instructions: &'a [GroupInstructions],
@@ -52,6 +56,7 @@ pub(crate) struct BotContextBuild<'a> {
 /// mid-turn post-compaction rebuilds).
 pub(crate) struct BotItemsProjection<'a> {
     pub(crate) record: &'a BotRecord,
+    pub(crate) bot_labels: &'a Arc<BTreeMap<String, String>>,
     pub(crate) actor: Actor,
     pub(crate) model_id: &'a str,
     pub(crate) turn_start_id: u64,
@@ -106,6 +111,7 @@ pub(crate) async fn build_bot_context(params: BotContextBuild<'_>) -> Result<(Co
 
     let items = project_bot_items(BotItemsProjection {
         record: params.record,
+        bot_labels: params.bot_labels,
         actor: params.actor,
         model_id: &params.model.id,
         turn_start_id: params.turn_start_id,
@@ -150,6 +156,7 @@ pub(crate) async fn project_bot_items(params: BotItemsProjection<'_>) -> Vec<Eve
         BeforeInferParams {
             actor: params.actor,
             policy: Some(&params.record.policy),
+            bot_labels: params.bot_labels,
             model_id: params.model_id,
             initial_events: params.trigger_events,
             max_dynamic_bytes: params.max_dynamic_bytes,

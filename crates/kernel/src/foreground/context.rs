@@ -14,7 +14,7 @@ use crate::capability::GroupClaim;
 use crate::clock::Clock;
 use crate::error::Result;
 use crate::foreground::compactor::ForegroundCompaction;
-use crate::hook::{Actor, BeforeInferParams, HookRegistry, run_before_infer};
+use crate::hook::{Actor, BeforeInferParams, HookRegistry, empty_bot_labels, run_before_infer};
 use crate::oracle::{Context, ModelSpec};
 use crate::runtime::{
     StaticSlot, advance_cold_media_watermark, align_context_items, append_static_slots,
@@ -156,6 +156,7 @@ pub(crate) async fn project_foreground_items(
         BeforeInferParams {
             actor: Actor::Foreground,
             policy: None,
+            bot_labels: empty_bot_labels(),
             model_id: params.model_id,
             initial_events: params.trigger_events,
             max_dynamic_bytes: params.max_dynamic_bytes,

@@ -28,7 +28,7 @@ pub(super) async fn dispatch(
         "bot.get" => handle_get(gw, &payload).await,
         "bot.query" => handle_query(gw, payload).await,
         "bot.spawn" => handle_spawn(gw, policy, payload).await,
-        "bot.patch" => handle_patch(gw, payload).await,
+        "bot.patch" => handle_patch(gw, policy, payload).await,
         "bot.talk" => handle_talk(gw, policy, payload).await,
         "bot.stop" => {
             let id = BotPool::parse_bot_id(required_str(&payload, "bot_id")?)?;
@@ -73,14 +73,15 @@ async fn handle_spawn(gw: &Gateway, policy: &TokenPolicy, payload: Value) -> Res
     Ok(json!({ "bot": bot }))
 }
 
-async fn handle_patch(gw: &Gateway, mut payload: Value) -> Result<Value> {
+async fn handle_patch(gw: &Gateway, policy: &TokenPolicy, mut payload: Value) -> Result<Value> {
     let bot_id = BotPool::parse_bot_id(required_str(&payload, "bot_id")?)?;
     if let Some(obj) = payload.as_object_mut() {
         obj.remove("bot_id");
     }
     let patch: BotPatch = serde_json::from_value(payload)
         .map_err(|e| KernelError::InvalidArgument(format!("invalid bot.patch payload: {e}")))?;
-    let bot = gw.bots.patch(&bot_id, patch).await?;
+    let sender = bot_sender_from_policy(policy);
+    let bot = gw.bots.patch(&sender, &bot_id, patch).await?;
     Ok(json!({ "bot": bot }))
 }
 

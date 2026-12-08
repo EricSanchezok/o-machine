@@ -478,16 +478,19 @@ async fn signal_hardening_mid_handshake_non_capability_extension_and_oversized_l
             .await?
             .ok_or("sigonly closed after oversized signal")?;
         match ev {
-            ExtensionEvent::Frame(ExtensionServerFrame::SignalLagged {
-                channel: SignalChannel::Custom,
-                skipped: 1,
-            }) => ext_saw_lagged = true,
-            ExtensionEvent::Frame(ExtensionServerFrame::Signal {
-                signal: Signal::Custom(sig),
-            }) if sig.name == "ops.small" => {
-                ext_saw_small = true;
-                break;
-            }
+            ExtensionEvent::Frame(frame) => match *frame {
+                ExtensionServerFrame::SignalLagged {
+                    channel: SignalChannel::Custom,
+                    skipped: 1,
+                } => ext_saw_lagged = true,
+                ExtensionServerFrame::Signal {
+                    signal: Signal::Custom(sig),
+                } if sig.name == "ops.small" => {
+                    ext_saw_small = true;
+                    break;
+                }
+                _ => {}
+            },
             ExtensionEvent::Disconnected { error, .. } => {
                 return Err(format!("sigonly unexpectedly disconnected: {error}").into());
             }
@@ -495,12 +498,8 @@ async fn signal_hardening_mid_handshake_non_capability_extension_and_oversized_l
         }
     }
     assert!(
-        ext_saw_lagged,
-        "WS /v1/extension must degrade oversized signal to SignalLagged"
-    );
-    assert!(
-        ext_saw_small,
-        "WS /v1/extension must survive mid-handshake update and oversized signal"
+        ext_saw_lagged && ext_saw_small,
+        "WS /v1/extension must degrade oversized signal to SignalLagged and survive"
     );
     ext_conn.close();
     watcher.close().await;

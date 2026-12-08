@@ -209,6 +209,12 @@ impl BotStore for InMemoryBotStore {
                     .is_none_or(|want| rec.policy.in_roster == want)
             })
             .filter(|rec| {
+                query
+                    .labels
+                    .iter()
+                    .all(|(k, v)| rec.labels.get(k) == Some(v))
+            })
+            .filter(|rec| {
                 needle
                     .as_deref()
                     .is_none_or(|kw| Self::matches_keyword(rec, kw))

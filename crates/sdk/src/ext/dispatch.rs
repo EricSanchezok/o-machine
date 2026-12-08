@@ -5,7 +5,7 @@
 //! Bounded concurrent Upcall dispatcher (`Capability`, `Hook`, `Control`) with non-blocking
 //! admission shedding, cooperative cancellation (`*Cancel`), and per-call panic isolation.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
 
 use gateway::{CancelToken, ExtensionSender, OMachineClient, Result};
@@ -65,6 +65,7 @@ impl<H: ExtensionHandler> UpcallDispatcher<H> {
                 group,
                 name,
                 args,
+                bot_labels,
             } => {
                 self.spawn_upcall_job(UpcallJob::Capability {
                     call_id,
@@ -72,17 +73,20 @@ impl<H: ExtensionHandler> UpcallDispatcher<H> {
                     group,
                     name,
                     args,
+                    bot_labels,
                 });
             }
             ExtensionServerFrame::HookInvoke {
                 call_id,
                 hook_id,
                 input,
+                bot_labels,
             } => {
                 self.spawn_upcall_job(UpcallJob::Hook {
                     call_id,
                     hook_id,
                     input,
+                    bot_labels,
                 });
             }
             ExtensionServerFrame::ControlInvoke {
@@ -128,12 +132,14 @@ impl<H: ExtensionHandler> UpcallDispatcher<H> {
         let call_id = job.call_id().to_owned();
         let kind = job.kind();
         let actor = job.actor();
+        let bot_labels = job.bot_labels();
         let parent_signal_id = job.parent_signal_id().map(str::to_owned);
         let cancel = self.inflight.register(&call_id);
         let call_ctx = ExtensionCallContext::new(CallContextInit {
             call_id: call_id.clone(),
             kind,
             actor,
+            bot_labels,
             parent_signal_id,
             cancel: cancel.clone(),
             sender: self.sender.clone(),
@@ -283,11 +289,13 @@ enum UpcallJob {
         group: String,
         name: String,
         args: Value,
+        bot_labels: BTreeMap<String, String>,
     },
     Hook {
         call_id: String,
         hook_id: String,
         input: HookInput,
+        bot_labels: BTreeMap<String, String>,
     },
     Control {
         call_id: String,
@@ -323,6 +331,15 @@ impl UpcallJob {
         }
     }
 
+    fn bot_labels(&self) -> BTreeMap<String, String> {
+        match self {
+            Self::Capability { bot_labels, .. } | Self::Hook { bot_labels, .. } => {
+                bot_labels.clone()
+            }
+            Self::Control { .. } => BTreeMap::new(),
+        }
+    }
+
     fn parent_signal_id(&self) -> Option<&str> {
         match self {
             Self::Control {
@@ -346,11 +363,13 @@ async fn execute_upcall_job<H: ExtensionHandler>(
             group,
             name,
             args,
+            bot_labels: _,
         } => dispatch_capability_job(call_id, group, name, args, handler, call_ctx, sender).await,
         UpcallJob::Hook {
             call_id,
             hook_id,
             input,
+            bot_labels: _,
         } => {
             let res =
                 tokio::spawn(async move { handler.invoke_hook(&hook_id, input, call_ctx).await })

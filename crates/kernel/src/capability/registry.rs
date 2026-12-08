@@ -83,6 +83,9 @@ pub struct InvokeContext {
     pub heartbeat: Heartbeat,
     /// Optional active [`BotPolicy`] when invoked by a specialist `Bot` (`None` for Foreground).
     pub bot_policy: Option<Arc<BotPolicy>>,
+    /// Authoritative read-only `Bot.labels` snapshot when invoked by a specialist `Bot`
+    /// (empty map for Foreground).
+    pub bot_labels: Arc<BTreeMap<String, String>>,
 }
 
 impl InvokeContext {
@@ -95,6 +98,7 @@ impl InvokeContext {
             cancel,
             heartbeat: Heartbeat::new(),
             bot_policy: None,
+            bot_labels: Arc::clone(crate::hook::empty_bot_labels()),
         }
     }
 
@@ -102,6 +106,13 @@ impl InvokeContext {
     #[must_use]
     pub fn with_bot_policy(mut self, policy: Option<Arc<BotPolicy>>) -> Self {
         self.bot_policy = policy;
+        self
+    }
+
+    /// Attaches the calling specialist `Bot`'s authoritative read-only coordinate labels.
+    #[must_use]
+    pub fn with_bot_labels(mut self, labels: Arc<BTreeMap<String, String>>) -> Self {
+        self.bot_labels = labels;
         self
     }
 }

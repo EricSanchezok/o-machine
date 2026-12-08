@@ -5,7 +5,7 @@
 //! Stateful `BotPool` orchestrating `spawn`, `talk`, `stop`, `close`, `query`, `recover`,
 //! 64-slot `Running`-first roster caching, semaphore queuing, and `BotTurnHost`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -16,6 +16,7 @@ use proto::control::BotSpawnRequest;
 use proto::event::{Event, EventKind, Part, Priority, Source, StreamFrame};
 use proto::identity::FieldPatch;
 use proto::signal::Signal;
+use proto::store::{normalize_bot_label_patch, normalize_bot_labels};
 use proto::{BotId, SourceId};
 use serde_json::json;
 use tokio::sync::{Semaphore, watch};
@@ -310,6 +311,8 @@ impl BotPool {
             }
             None => None,
         };
+        let labels = normalize_bot_labels(req.labels).map_err(KernelError::InvalidArgument)?;
+        validate_bot_label_write_access(sender, labels.keys().map(String::as_str))?;
         let reasoning_effort = req.reasoning_effort;
         if model.is_some() || reasoning_effort.is_some() {
             let cfg = self.live_config.snapshot();
@@ -335,6 +338,7 @@ impl BotPool {
             policy,
             model,
             reasoning_effort,
+            labels,
             status: BotStatus::Idle,
             status_note: None,
             compacted_through_id: 0,
@@ -346,12 +350,14 @@ impl BotPool {
         };
         self.bots.create(&record).await?;
         self.refresh_roster().await?;
+        self.publish_bot_updated(&record);
         tracing::info!(
             bot_id = %id,
             name = %record.name,
             in_roster = record.policy.in_roster,
             model = ?record.model,
             reasoning_effort = ?record.reasoning_effort,
+            labels_count = record.labels.len(),
             "bot spawned"
         );
 
@@ -369,13 +375,20 @@ impl BotPool {
     }
 
     /// Partially updates a non-`Closed` Bot's profile (`name`, `role`, `instructions`, `model`,
-    /// `reasoning_effort`) and/or [`BotPolicy`] (persists and refreshes the live roster immediately;
-    /// changes to prompt/model/policy apply cleanly on the Bot's next run).
-    pub async fn patch(&self, bot_id: &BotId, patch: BotPatch) -> Result<BotRecord> {
+    /// `reasoning_effort`, `labels`) and/or [`BotPolicy`] attributed to `sender` (persists,
+    /// refreshes the live roster, and emits [`Signal::BotUpdated`] immediately; changes to
+    /// prompt/model/policy/labels apply cleanly on the Bot's next run).
+    pub async fn patch(
+        &self,
+        sender: &BotSender,
+        bot_id: &BotId,
+        patch: BotPatch,
+    ) -> Result<BotRecord> {
         if self.shutdown.is_cancelled() {
             return Err(KernelError::ShuttingDown);
         }
         let normalized = normalize_bot_patch(patch)?;
+        validate_bot_label_write_access(sender, normalized.labels.keys().map(String::as_str))?;
         if !normalized.model.is_unchanged() || !normalized.reasoning_effort.is_unchanged() {
             let existing = self
                 .bots
@@ -404,12 +417,14 @@ impl BotPool {
         let now = self.clock.now_ms();
         let updated = self.bots.patch(bot_id, &normalized, now).await?;
         self.refresh_roster().await?;
+        self.publish_bot_updated(&updated);
         tracing::info!(
             bot_id = %bot_id,
             name = %updated.name,
             in_roster = updated.policy.in_roster,
             model = ?updated.model,
             reasoning_effort = ?updated.reasoning_effort,
+            labels_count = updated.labels.len(),
             "bot patched"
         );
         Ok(updated)
@@ -796,11 +811,9 @@ impl BotPool {
                 .bots
                 .query(&BotQuery {
                     status: Some(BotStatus::Running),
-                    owner: None,
-                    in_roster: None,
-                    keyword: None,
                     cursor,
                     limit: 512,
+                    ..BotQuery::default()
                 })
                 .await?;
             for summary in stale_page.items {
@@ -1038,11 +1051,13 @@ impl BotPool {
 
         let bot_specs = self.capabilities.bot_capabilities_for(&host.record.policy);
         let bot_policy = host.record.policy.clone();
+        let bot_labels = Arc::clone(&host.bot_labels);
         let deps = TurnDeps {
             model: &effective_model,
             reasoning_effort: effective_effort,
             capability_specs: &bot_specs,
             bot_policy: Some(&bot_policy),
+            bot_labels: Some(&bot_labels),
             budget: cfg.bot_default_budget.clone(),
             capability_idle_timeout: cfg.capability_idle_timeout,
             stuck_warn_threshold: cfg.stuck_warn_threshold,
@@ -1075,6 +1090,7 @@ impl BotPool {
         let skills = self.skills.summaries_for_policy(Some(&host.record.policy));
         let (ctx, next_media_watermark) = build_bot_context(BotContextBuild {
             record: &host.record,
+            bot_labels: &host.bot_labels,
             actor: host.actor(),
             model: model_spec,
             group_instructions: &group_instructions,
@@ -1223,6 +1239,12 @@ impl BotPool {
                 "message": message,
             }),
             created_at: self.clock.now_ms(),
+        });
+    }
+
+    fn publish_bot_updated(&self, record: &BotRecord) {
+        self.signals.publish_fact_with(|| Signal::BotUpdated {
+            bot: Box::new(BotSummary::from(record)),
         });
     }
 
@@ -1509,6 +1531,7 @@ struct BotTurnHost<'a> {
     actor_id: String,
     turn_id: u64,
     record: BotRecord,
+    bot_labels: Arc<BTreeMap<String, String>>,
     effective_model: String,
     current_hop: u8,
     max_context_tokens: usize,
@@ -1529,12 +1552,14 @@ impl<'a> BotTurnHost<'a> {
         turn_abort: CancelToken,
     ) -> Self {
         let actor_id = format!("bot:{}", record.id);
+        let bot_labels = Arc::new(record.labels.clone());
         Self {
             pool,
             cfg,
             actor_id,
             turn_id,
             record,
+            bot_labels,
             effective_model,
             current_hop: 0,
             max_context_tokens,
@@ -1581,6 +1606,7 @@ impl<'a> BotTurnHost<'a> {
     ) -> Vec<EventKind> {
         project_bot_items(BotItemsProjection {
             record: &self.record,
+            bot_labels: &self.bot_labels,
             actor: self.actor(),
             model_id: &self.effective_model,
             turn_start_id: self.turn_start_id,
@@ -2001,6 +2027,7 @@ fn normalize_bot_patch(patch: BotPatch) -> Result<BotPatch> {
             FieldPatch::Set(trimmed)
         }
     };
+    let labels = normalize_bot_label_patch(patch.labels).map_err(KernelError::InvalidArgument)?;
     Ok(BotPatch {
         name,
         role,
@@ -2008,5 +2035,34 @@ fn normalize_bot_patch(patch: BotPatch) -> Result<BotPatch> {
         policy,
         model,
         reasoning_effort: patch.reasoning_effort,
+        labels,
     })
+}
+
+fn validate_bot_label_write_access<'a>(
+    sender: &BotSender,
+    keys: impl IntoIterator<Item = &'a str>,
+) -> Result<()> {
+    for key in keys {
+        if key.starts_with("kernel:") {
+            return Err(KernelError::Unauthorized(format!(
+                "bot label key '{key}' uses reserved 'kernel:' namespace"
+            )));
+        }
+        if let BotSender::Extension(source) = sender
+            && key.starts_with("ext:")
+        {
+            let allowed = source
+                .id
+                .extension_id()
+                .is_some_and(|ext_id| key.starts_with(&ext_id.label_prefix()));
+            if !allowed {
+                return Err(KernelError::Unauthorized(format!(
+                    "extension '{}' may not modify foreign extension label '{key}'",
+                    source.id
+                )));
+            }
+        }
+    }
+    Ok(())
 }

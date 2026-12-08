@@ -118,6 +118,9 @@ pub struct BotListArgs {
     /// Case-insensitive keyword matching name, role, or status note.
     #[arg(long)]
     pub keyword: Option<String>,
+    /// Filter bots matching exact coordinate label `KEY=VAL` (repeatable, AND semantics).
+    #[arg(long = "label")]
+    pub labels: Vec<String>,
     /// Maximum number of bots to return (`1..=200`).
     #[arg(long, default_value_t = 50)]
     pub limit: usize,
@@ -168,6 +171,9 @@ pub struct BotSpawnArgs {
     /// Optional per-Bot reasoning effort override (`off`, `low`, `medium`, `high`, `max`).
     #[arg(long, value_enum)]
     pub reasoning_effort: Option<ReasoningEffortArg>,
+    /// Initial coordinate label `KEY=VAL` (repeatable; `<= 32` entries).
+    #[arg(long = "label")]
+    pub labels: Vec<String>,
 }
 
 /// CLI arguments for `om bot patch`.
@@ -221,6 +227,12 @@ pub struct BotPatchArgs {
     /// Clear per-Bot `reasoning_effort` override so the Bot inherits global `bot_reasoning_effort`.
     #[arg(long, conflicts_with = "reasoning_effort")]
     pub clear_reasoning_effort: bool,
+    /// Upsert coordinate label `KEY=VAL` (repeatable).
+    #[arg(long = "label")]
+    pub labels: Vec<String>,
+    /// Remove coordinate label `KEY` (repeatable).
+    #[arg(long = "clear-label")]
+    pub clear_labels: Vec<String>,
 }
 
 /// CLI arguments for `om bot talk`.
@@ -275,6 +287,7 @@ pub async fn run_bot(target_opts: &TargetOptions, cmd: BotCommand, json_out: boo
 
 async fn handle_bot_list(client: &OMachineClient, args: BotListArgs, json_out: bool) -> Result<()> {
     let owner = args.owner.map(SourceId::new).transpose()?;
+    let labels = parse_label_kv_list(&args.labels)?;
     let page = client
         .bots()
         .query(&BotQuery {
@@ -282,6 +295,7 @@ async fn handle_bot_list(client: &OMachineClient, args: BotListArgs, json_out: b
             owner,
             in_roster: args.in_roster,
             keyword: args.keyword,
+            labels,
             cursor: None,
             limit: args.limit.clamp(1, 200),
         })
@@ -352,6 +366,7 @@ async fn handle_bot_spawn(
         layers,
         in_roster: !args.no_roster,
     });
+    let labels = parse_label_kv_list(&args.labels)?;
     let req = BotSpawnRequest {
         name: args.name,
         role: args.role,
@@ -360,6 +375,7 @@ async fn handle_bot_spawn(
         policy,
         model: args.model,
         reasoning_effort: args.reasoning_effort.map(ReasoningEffort::from),
+        labels,
     };
     let bot = client.bots().spawn(&req).await?;
     if json_out {
@@ -397,6 +413,7 @@ async fn handle_bot_patch(
         args.clear_skills,
     )
     .await?;
+    let labels = parse_label_patch_list(&args.labels, &args.clear_labels)?;
     let policy_patch = BotPolicyPatch {
         layers,
         in_roster: args.in_roster,
@@ -408,10 +425,11 @@ async fn handle_bot_patch(
         policy: (!policy_patch.is_empty()).then_some(policy_patch),
         model,
         reasoning_effort,
+        labels,
     };
     if patch.is_empty() {
         return Err(CliError::InvalidArgument(
-            "bot patch requires at least one field flag (--name, --role, --instructions, --model, --reasoning-effort, --group, --layer, etc.)"
+            "bot patch requires at least one field flag (--name, --role, --instructions, --model, --reasoning-effort, --label, --group, --layer, etc.)"
                 .to_owned(),
         ));
     }
@@ -526,6 +544,55 @@ fn parse_policy_layers(raw_specs: &[String]) -> Result<BTreeMap<String, BotPolic
                 "duplicate --layer '{name}'"
             )));
         }
+    }
+    Ok(out)
+}
+
+fn parse_label_kv_list(raw_specs: &[String]) -> Result<BTreeMap<String, String>> {
+    let mut out = BTreeMap::new();
+    for raw in raw_specs {
+        let Some((raw_key, raw_val)) = raw.split_once('=') else {
+            return Err(CliError::InvalidArgument(format!(
+                "invalid --label '{raw}': expected <key>=<value>"
+            )));
+        };
+        let key = raw_key.trim();
+        let val = raw_val.trim();
+        if key.is_empty() || val.is_empty() {
+            return Err(CliError::InvalidArgument(format!(
+                "invalid --label '{raw}': key and value must not be empty"
+            )));
+        }
+        if out.insert(key.to_owned(), val.to_owned()).is_some() {
+            return Err(CliError::InvalidArgument(format!(
+                "duplicate --label '{key}'"
+            )));
+        }
+    }
+    Ok(out)
+}
+
+fn parse_label_patch_list(
+    set_specs: &[String],
+    clear_keys: &[String],
+) -> Result<BTreeMap<String, Option<String>>> {
+    let mut out: BTreeMap<String, Option<String>> = parse_label_kv_list(set_specs)?
+        .into_iter()
+        .map(|(k, v)| (k, Some(v)))
+        .collect();
+    for raw_key in clear_keys {
+        let key = raw_key.trim();
+        if key.is_empty() {
+            return Err(CliError::InvalidArgument(
+                "--clear-label key must not be empty".to_owned(),
+            ));
+        }
+        if out.contains_key(key) {
+            return Err(CliError::InvalidArgument(format!(
+                "cannot specify both --label {key}=... and --clear-label {key}"
+            )));
+        }
+        out.insert(key.to_owned(), None);
     }
     Ok(out)
 }

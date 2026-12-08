@@ -291,6 +291,7 @@ impl ForegroundDriver {
             reasoning_effort: cfg.default_reasoning_effort,
             capability_specs: &foreground_specs,
             bot_policy: None,
+            bot_labels: None,
             budget: RunBudget::default(),
             capability_idle_timeout: cfg.capability_idle_timeout,
             stuck_warn_threshold: cfg.stuck_warn_threshold,

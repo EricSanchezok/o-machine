@@ -4,6 +4,8 @@
 
 //! Orthogonal wire frames for the Data, Control, and Extension planes.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::actor::Actor;
@@ -294,6 +296,10 @@ pub enum ExtensionServerFrame {
         group: String,
         name: String,
         args: Value,
+        /// Authoritative read-only `Bot.labels` snapshot when invoked by a specialist `Bot`
+        /// (always empty for `Actor::Foreground`).
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        bot_labels: BTreeMap<String, String>,
     },
     /// Upcall #1: cancels an in-flight capability `call_id` according to its `InterruptPolicy`.
     CapabilityCancel { call_id: String },
@@ -303,6 +309,10 @@ pub enum ExtensionServerFrame {
         call_id: String,
         hook_id: String,
         input: HookInput,
+        /// Authoritative read-only `Bot.labels` snapshot when triggered inside a specialist `Bot`
+        /// turn (always empty for `Actor::Foreground`).
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        bot_labels: BTreeMap<String, String>,
     },
     /// Upcall #3: cancels an in-flight hook `call_id` on turn abort, preemption, or timeout.
     HookCancel { call_id: String },

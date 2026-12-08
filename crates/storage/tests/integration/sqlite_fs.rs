@@ -125,6 +125,9 @@ async fn seed_durable_fixture(
             skills: Some(proto::policy::PolicyRule::allow_skills(["durable-skill"])),
         },
     );
+    let labels = [("project", "helios"), ("env", "prod")]
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .into();
     bundle
         .bots
         .create(&BotRecord {
@@ -136,6 +139,7 @@ async fn seed_durable_fixture(
             policy: durable_policy,
             model: Some("fast".to_owned()),
             reasoning_effort: Some(proto::ReasoningEffort::Low),
+            labels,
             status: BotStatus::Idle,
             status_note: Some("ready".to_owned()),
             compacted_through_id: 0,
@@ -160,14 +164,12 @@ async fn seed_durable_fixture(
             b"durable-blob-payload".as_slice(),
         ))
         .await?;
-    bundle
-        .blobs
-        .pin("kernel:skill:alpha", std::slice::from_ref(&bid))
-        .await?;
-    bundle
-        .blobs
-        .pin("kernel:skill:beta", std::slice::from_ref(&bid))
-        .await?;
+    for pin_owner in ["kernel:skill:alpha", "kernel:skill:beta"] {
+        bundle
+            .blobs
+            .pin(pin_owner, std::slice::from_ref(&bid))
+            .await?;
+    }
 
     bundle.telemetry.record(TelemetryEntry::Usage {
         caller: "foreground".to_owned(),
@@ -262,6 +264,19 @@ async fn sqlite_fs_persists_all_stores_across_close_reopen_and_hot_backup() -> T
     assert!(reloaded_bot.policy.allows_skill("durable-skill", None));
     assert!(!reloaded_bot.policy.allows_skill("other-skill", None));
     assert!(reloaded_bot.policy.in_roster);
+    assert_eq!(reloaded_bot.model.as_deref(), Some("fast"));
+    assert_eq!(
+        reloaded_bot.reasoning_effort,
+        Some(proto::ReasoningEffort::Low)
+    );
+    assert_eq!(
+        reloaded_bot.labels.get("project").map(String::as_str),
+        Some("helios")
+    );
+    assert_eq!(
+        reloaded_bot.labels.get("env").map(String::as_str),
+        Some("prod")
+    );
 
     // JSON structural CAS ignores object key ordering (`{"b":2,"a":1}` == `{"a":1,"b":2}`).
     let reordered: serde_json::Value = serde_json::from_str(r#"{"b":2,"a":1}"#)?;

@@ -1353,13 +1353,14 @@ async fn verify_hot_reload_and_provider_toggle(
         tokio::spawn(async move { admin.extensions().config_test("img").await })
     };
     let invoke = tokio::time::timeout(Duration::from_secs(3), ext_conn.recv()).await?;
-    let Some(gateway::ExtensionEvent::Frame(proto::wire::ExtensionServerFrame::ControlInvoke {
-        call_id,
-        action,
-        ..
-    })) = invoke
-    else {
+    let Some(gateway::ExtensionEvent::Frame(frame)) = invoke else {
         return Err(format!("expected ControlInvoke for test_config, got {invoke:?}").into());
+    };
+    let proto::wire::ExtensionServerFrame::ControlInvoke {
+        call_id, action, ..
+    } = *frame
+    else {
+        return Err(format!("expected ControlInvoke for test_config, got {frame:?}").into());
     };
     assert_eq!(action, "test_config");
     ext_conn
