@@ -1,0 +1,61 @@
+# O-Machine Self-Hosted LiveKit SFU Configuration Template (Single-Node)
+#
+# Copy to `deploy/livekit.yaml` (never commit real secrets!) and replace the `keys:` entry:
+#   KEY="omlk_$(openssl rand -hex 8)"
+#   SECRET="$(openssl rand -hex 24)"
+#   echo "$KEY: $SECRET"
+#
+# Single-node deployments intentionally omit Redis (`redis:` unset) to keep operational footprint
+# minimal and avoid cluster split-brain failure modes.
+
+port: 7880
+
+rtc:
+  tcp_port: 7881
+  port_range_start: 50000
+  port_range_end: 60000
+  # Production cloud VPS / bare-metal Linux: discover public IP via STUN.
+  # Local Docker Desktop (macOS/Windows) development: set `use_external_ip: false` and `node_ip: 127.0.0.1`.
+  use_external_ip: true
+  # Uncomment to explicitly pin the advertised public IPv4 address:
+  # node_ip: 203.0.113.10
+
+room:
+  # REQUIRED SECURITY INVARIANT:
+  # Prevent arbitrary JWT holders from auto-creating untracked rooms on the SFU.
+  # `oms-ext-realtime` always creates rooms explicitly via `CreateRoom` on `realtime.session.open`.
+  auto_create: false
+  empty_timeout: 60
+  departure_timeout: 15
+
+# Replace with freshly generated credentials (`om ext config realtime set api_key=... api_secret=...`).
+keys:
+  REPLACE_WITH_API_KEY: REPLACE_WITH_AT_LEAST_32_CHAR_RANDOM_SECRET
+
+logging:
+  level: info
+  pion_level: warn
+
+# Optional embedded TURN server (enable for strict corporate NAT / symmetric firewall traversal).
+#
+# CRITICAL TURN SSRF HARDENING (CVE-class defense):
+# Before enabling TURN on any cloud VM or internal network, block relayed egress to private/metadata
+# ranges via host firewall (`nftables`/`iptables`) on the LiveKit host so authenticated peers cannot
+# abuse TURN relays to reach cloud IMDS or localhost services:
+#   - 127.0.0.0/8, ::1/128          (loopback / oms localhost)
+#   - 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, fc00::/7 (RFC1918 / ULA)
+#   - 169.254.0.0/16, fe80::/10     (link-local & cloud metadata 169.254.169.254)
+#
+# turn:
+#   enabled: true
+#   domain: turn.example.com
+#   udp_port: 3478
+#   tls_port: 5349
+#   cert_file: /etc/letsencrypt/live/turn.example.com/fullchain.pem
+#   key_file: /etc/letsencrypt/live/turn.example.com/privkey.pem
+#   external_tls: false
+#
+# Optional HTTPS/WSS reverse proxy note:
+#   Terminate TLS for `wss://rtc.example.com` -> `http://127.0.0.1:7880` in Caddy or Nginx.
+#   If sharing TCP :443 between `oms`, `wss://rtc.example.com`, and TURN/TLS (`turn.example.com`),
+#   use Caddy L4 SNI routing (`caddy-l4`) to route `turn.example.com` directly to `:5349`.
