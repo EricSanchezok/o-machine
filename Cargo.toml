@@ -10,6 +10,7 @@ members = [
     "crates/sdk",
     "extensions/mcp",
     "extensions/memory",
+    "extensions/scheduler",
     "extensions/workspace",
     "extensions/browser",
     "apps/server",
@@ -53,6 +54,7 @@ httpdate = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 indicatif = "0.18"
 infer = "0.22"
+jiff = { version = "1.1", features = ["tzdb-bundle-always"] }
 landlock = "0.4"
 libc = "0.2"
 lopdf = { version = "0.48", default-features = false }

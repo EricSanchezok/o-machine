@@ -1,0 +1,126 @@
+schema_version = 1
+
+[extension]
+id = "scheduler"
+version = "0.1.0"
+name = "Persistent Scheduler & Proactive Wake"
+description = "Durable event-driven cron, reminder, idle, signal-watch, adaptive Bot self-wakeup, and default-ON proactive Heartbeat engine with client-ready calendar and preview APIs"
+protocol = "om-ext/0-alpha"
+
+[runtime]
+command = "bin/oms-ext-scheduler"
+args = []
+cli_command = "bin/om-scheduler"
+pass_env = []
+
+[permissions]
+upcalls = ["capability", "hook", "signal", "control"]
+hook_points = ["before_infer"]
+control_provide = ["scheduler"]
+signal_emit = ["scheduler"]
+syscalls = ["timeline_submit", "bot_control"]
+
+[config]
+schema_version = 1
+reload = "hot"
+test_action = "scheduler.test_config"
+
+[[config.fields]]
+key = "default_timezone"
+type = "string"
+title = "Default IANA Timezone"
+description = "Default IANA timezone for calendar cron schedules and local time awareness; leave empty to auto-detect the host OS timezone (fallback UTC)"
+suggestions = ["Asia/Shanghai", "America/New_York", "America/Los_Angeles", "Europe/London", "Asia/Tokyo", "UTC"]
+default = ""
+max_len = 128
+
+[[config.fields]]
+key = "quiet_hours_enabled"
+type = "boolean"
+title = "Enable Quiet Hours"
+description = "Enable nighttime quiet-hours governance for Foreground scheduled notifications (Bot and Signal jobs always run 24/7)"
+default = true
+
+[[config.fields]]
+key = "quiet_hours_start"
+type = "string"
+title = "Quiet Hours Start (HH:MM)"
+description = "Local wall-clock time when quiet hours begin in HH:MM 24-hour format"
+default = "23:00"
+min_len = 5
+max_len = 5
+visible_when = { field = "quiet_hours_enabled", equals = true }
+
+[[config.fields]]
+key = "quiet_hours_end"
+type = "string"
+title = "Quiet Hours End (HH:MM)"
+description = "Local wall-clock time when quiet hours end in HH:MM 24-hour format (supports cross-midnight windows)"
+default = "08:00"
+min_len = 5
+max_len = 5
+visible_when = { field = "quiet_hours_enabled", equals = true }
+
+[[config.fields]]
+key = "heartbeat_enabled"
+type = "boolean"
+title = "Enable Proactive Heartbeat"
+description = "Automatically wake Foreground on a low-priority cadence to review open loops, active Bots, and sustained interests without spamming"
+default = true
+
+[[config.fields]]
+key = "heartbeat_cron"
+type = "string"
+title = "Heartbeat Schedule (5-Field Cron)"
+description = "Standard 5-field cron expression in default_timezone governing the managed proactive Heartbeat"
+suggestions = ["0 9,14,20 * * *", "0 9,20 * * *", "0 9 * * *"]
+default = "0 9,14,20 * * *"
+min_len = 9
+max_len = 128
+visible_when = { field = "heartbeat_enabled", equals = true }
+
+[[config.fields]]
+key = "heartbeat_skip_if_idle_days"
+type = "integer"
+title = "Heartbeat Idle Inactivity Cutoff (Days)"
+description = "Skip Heartbeat automatically (0 LLM tokens) after N days without external user interaction when no Bot is Running and no other job is due within 48h (0 disables)"
+min = 0
+max = 365
+default = 7
+visible_when = { field = "heartbeat_enabled", equals = true }
+
+[[config.fields]]
+key = "heartbeat_prompt"
+type = "string"
+title = "Heartbeat Triage Prompt"
+description = "Instructions delivered to Foreground on each managed Heartbeat tick (leave default for the curated five-step proactive triage protocol)"
+default = ""
+max_len = 4096
+visible_when = { field = "heartbeat_enabled", equals = true }
+
+[[config.fields]]
+key = "min_interval_secs"
+type = "integer"
+title = "Minimum Interval Floor (Seconds)"
+description = "Hard minimum interval enforced for recurring every/idle triggers and Bot wake_set delays to prevent runaway cron loops"
+min = 10
+max = 3600
+default = 60
+
+[[config.fields]]
+key = "default_misfire_grace_secs"
+type = "integer"
+title = "Misfire Grace Window (Seconds)"
+description = "Maximum age in seconds for skip_stale misfire recovery after downtime before advancing directly to the next future occurrence"
+min = 0
+max = 86400
+default = 300
+
+[[config.fields]]
+key = "circuit_breaker_threshold"
+type = "integer"
+title = "Circuit Breaker Threshold"
+description = "Consecutive dispatch failures before a job is automatically paused (circuit_open) and surfaced as an alert"
+min = 1
+max = 50
+default = 5
