@@ -500,7 +500,7 @@ async fn fifo_and_cancelled_blob_ops_return_immediately() -> TestResult {
             path: "out.bin".to_owned(),
             mime: None,
             name: None,
-            attach: None,
+            attach: false,
         },
         0,
         &cancelled,
@@ -784,8 +784,13 @@ async fn extension_plane_e2e_multi_mount_blob_pipeline_bot_ownership_and_close_r
         }],
         vec![CapabilityCall {
             call_id: "c3".to_owned(),
-            name: push_a,
+            name: push_a.clone(),
             args: json!({ "path": "data/chart.png" }),
+        }],
+        vec![CapabilityCall {
+            call_id: "c3b".to_owned(),
+            name: push_a,
+            args: json!({ "path": "data/chart.png", "attach": true }),
         }],
         vec![CapabilityCall {
             call_id: "c4".to_owned(),
@@ -820,10 +825,15 @@ async fn extension_plane_e2e_multi_mount_blob_pipeline_bot_ownership_and_close_r
         )
         .await?;
     let events_a = h.wait_bot_idle(&bot_a.id).await?;
-    let (uploaded_id, saw_attached_png) = assert_pipeline_results(&events_a)?;
+    let (uploaded_id, saw_default_attached_png, saw_explicit_attached_png) =
+        assert_pipeline_results(&events_a)?;
     assert!(
-        saw_attached_png,
-        "push_blob should attach multimodal Part::Blob for PNG"
+        !saw_default_attached_png,
+        "push_blob must default to attach=false even for PNG"
+    );
+    assert!(
+        saw_explicit_attached_png,
+        "push_blob with attach=true should attach multimodal Part::Blob for PNG"
     );
     assert_eq!(
         h.bundle.blobs.get(&uploaded_id).await?.bytes.as_ref(),
@@ -926,9 +936,10 @@ async fn verify_bot_close_reaping(h: &SidecarE2eHarness, primary_bot_id: &BotId)
 #[cfg(unix)]
 fn assert_pipeline_results(
     events: &[proto::event::Event],
-) -> Result<(BlobId, bool), Box<dyn Error>> {
+) -> Result<(BlobId, bool, bool), Box<dyn Error>> {
     let mut uploaded_blob: Option<BlobId> = None;
-    let mut saw_attached_png = false;
+    let mut saw_default_attached_png = false;
+    let mut saw_explicit_attached_png = false;
     for ev in events {
         if let EventKind::CapabilityResult {
             call_id,
@@ -946,10 +957,25 @@ fn assert_pipeline_results(
                                 uploaded_blob = Some(BlobId::new(id_str)?);
                             }
                             assert_eq!(val.get("mime").and_then(Value::as_str), Some("image/png"));
+                            assert_eq!(val.get("attached").and_then(Value::as_bool), Some(false));
+                        }
+                        Part::Blob { .. } => {
+                            saw_default_attached_png = true;
+                        }
+                        Part::Data { .. } => {}
+                    }
+                }
+            } else if call_id == "c3b" {
+                for p in parts {
+                    match p {
+                        Part::Text { text } => {
+                            let val: Value = serde_json::from_str(text)?;
+                            assert_eq!(val.get("mime").and_then(Value::as_str), Some("image/png"));
+                            assert_eq!(val.get("attached").and_then(Value::as_bool), Some(true));
                         }
                         Part::Blob { id, mime, .. } => {
                             assert_eq!(mime, "image/png");
-                            saw_attached_png = true;
+                            saw_explicit_attached_png = true;
                             uploaded_blob = Some(id.clone());
                         }
                         Part::Data { .. } => {}
@@ -960,7 +986,8 @@ fn assert_pipeline_results(
     }
     Ok((
         uploaded_blob.ok_or("expected uploaded blob_id")?,
-        saw_attached_png,
+        saw_default_attached_png,
+        saw_explicit_attached_png,
     ))
 }
 

@@ -845,7 +845,7 @@ fn act_capability_spec() -> CapabilitySpec {
 fn download_capability_spec() -> CapabilitySpec {
     CapabilitySpec {
         name: TOOL_DOWNLOAD.to_owned(),
-        description: "Fetch a file URL using the tab's authenticated browser cookies and stream it directly into O-Machine BlobStore, returning its blob_id, MIME type, and byte size.".to_owned(),
+        description: "Fetch a file URL using the tab's authenticated browser cookies and stream it directly into O-Machine BlobStore, returning its blob_id, MIME type, and byte size. Call `read_blob` with the returned `blob_id` to inspect downloaded images, PDFs, or text directly.".to_owned(),
         params_schema: json!({
             "type": "object",
             "required": ["url"],

@@ -26,7 +26,7 @@ pub async fn upload_attachment(
         ))
     })?;
     let name = path.file_name().and_then(|s| s.to_str()).map(str::to_owned);
-    let mime = infer_mime_type(path).to_owned();
+    let mime = detect_attachment_mime(path, &raw).to_owned();
     let receipt = client
         .blobs()
         .upload(BlobData::new(mime.clone(), name.clone(), Bytes::from(raw)))
@@ -37,6 +37,16 @@ pub async fn upload_attachment(
         receipt.name.clone(),
     );
     Ok((part, receipt))
+}
+
+/// Detects a standard IANA MIME type using magic-byte inspection first, falling back to
+/// extension matching via [`infer_mime_type`].
+#[must_use]
+pub fn detect_attachment_mime(path: &Path, bytes: &[u8]) -> &'static str {
+    if let Some(kind) = infer::get(bytes) {
+        return kind.mime_type();
+    }
+    infer_mime_type(path)
 }
 
 /// Infers a clean standard IANA MIME type from a file's extension, defaulting to
@@ -52,6 +62,7 @@ pub fn infer_mime_type(path: &Path) -> &'static str {
         Some("jpg" | "jpeg") => "image/jpeg",
         Some("gif") => "image/gif",
         Some("webp") => "image/webp",
+        Some("bmp") => "image/bmp",
         Some("svg") => "image/svg+xml",
         Some("pdf") => "application/pdf",
         Some("mp3") => "audio/mpeg",

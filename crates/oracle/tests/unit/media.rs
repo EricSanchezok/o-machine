@@ -496,3 +496,43 @@ async fn normalizes_image_jpg_alias_and_isolates_cache_entries_across_media_kind
     assert!(matches!(&resolved[1], ResolvedPart::Binary { mime, .. } if mime == "image/jpeg"));
     Ok(())
 }
+
+#[tokio::test]
+async fn text_only_fallback_model_surfaces_supported_mimes_override_hint() -> TestResult {
+    let blobs = InMemoryBlobStore::new();
+    let png_id = blobs
+        .put(BlobData::new(
+            "image/png",
+            Some("screen.png".to_owned()),
+            make_rgba_png(8, 8, false)?,
+        ))
+        .await?;
+    let items = vec![EventKind::User {
+        parts: vec![Part::blob(
+            png_id,
+            "image/png",
+            Some("screen.png".to_owned()),
+        )],
+    }];
+    let fallback_model = ModelSpec::fallback("custom-vision-v1");
+    let cache = CompiledMediaCache::default();
+    let plan = compile_request_media(
+        &items,
+        &blobs,
+        &fallback_model,
+        WireProtocol::OpenAiChat,
+        &MediaPolicy::default(),
+        &cache,
+    )
+    .await?;
+    let EventKind::User { parts } = &items[0] else {
+        return Err("expected User".into());
+    };
+    let resolved = plan.resolve_parts(0, parts);
+    assert!(matches!(
+        &resolved[0],
+        ResolvedPart::Text(msg)
+            if msg.contains("custom-vision-v1") && msg.contains("supported_mimes")
+    ));
+    Ok(())
+}

@@ -631,7 +631,7 @@ fn render_mount_instructions(
 
     let _ = write!(
         out,
-        "\n- Workflow: `{TOOL_EXEC}` spawns a fresh shell per call (`cwd` does not persist); fast commands return immediately, while long commands hand off to background returning `proc_id` (follow up via `{TOOL_PROC}`, never re-run). Use `{TOOL_PULL_BLOB}` / `{TOOL_PUSH_BLOB}` to transfer binary files between `BlobStore` and the workspace."
+        "\n- Workflow: `{TOOL_EXEC}` spawns a fresh shell per call (`cwd` does not persist); fast commands return immediately, while long commands hand off to background returning `proc_id` (follow up via `{TOOL_PROC}`, never re-run). Use `{TOOL_PULL_BLOB}` / `{TOOL_PUSH_BLOB}` to transfer files between `BlobStore` and the workspace (pass `attach: true` on `{TOOL_PUSH_BLOB}` to also inspect a workspace image, PDF, audio, or video directly in context)."
     );
 
     if allow_skill_write {
@@ -771,7 +771,8 @@ fn blob_capability_specs() -> [CapabilitySpec; 2] {
             name: TOOL_PUSH_BLOB.to_owned(),
             description: "Upload a regular file from a workspace-relative path into BlobStore \
                           (rejects absolute paths, `..`, symlink escapes, FIFOs, and device nodes). \
-                          Auto-detects MIME type and attaches images as multimodal Part::Blob by default."
+                          Auto-detects MIME type and returns only the `blob_id` receipt by default; \
+                          pass `attach: true` to also inspect a workspace image, PDF, audio, or video directly in context."
                 .to_owned(),
             params_schema: json!({
                 "type": "object",
@@ -791,7 +792,7 @@ fn blob_capability_specs() -> [CapabilitySpec; 2] {
                     },
                     "attach": {
                         "type": "boolean",
-                        "description": "Attach multimodal Part::Blob in the tool result (default true for image/*)."
+                        "description": "Attach multimodal Part::Blob in the tool result for direct model inspection (default false)."
                     }
                 }
             }),

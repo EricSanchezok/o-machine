@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use clap::{CommandFactory as _, Parser as _};
-use o_machine_cli::cli::attach::infer_mime_type;
+use o_machine_cli::cli::attach::{detect_attachment_mime, infer_mime_type};
 use o_machine_cli::cli::bot::BotCommand;
 use o_machine_cli::cli::capability::CapabilityCommand;
 use o_machine_cli::cli::machine::MachineCommand;
@@ -43,11 +43,19 @@ fn env_registry_redacts_omachine_token_and_mime_detector_maps_common_types() {
     ));
 
     assert_eq!(infer_mime_type(Path::new("photo.PNG")), "image/png");
+    assert_eq!(infer_mime_type(Path::new("scan.bmp")), "image/bmp");
     assert_eq!(infer_mime_type(Path::new("report.pdf")), "application/pdf");
     assert_eq!(infer_mime_type(Path::new("main.rs")), "text/plain");
     assert_eq!(
         infer_mime_type(Path::new("data.bin")),
         "application/octet-stream"
+    );
+    assert_eq!(
+        detect_attachment_mime(
+            Path::new("screenshot_no_ext"),
+            b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"
+        ),
+        "image/png"
     );
 }
 

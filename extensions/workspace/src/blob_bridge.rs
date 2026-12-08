@@ -54,10 +54,11 @@ pub struct PushBlobRequest {
     /// Optional filename metadata recorded on the uploaded blob (defaults to path basename).
     #[serde(default)]
     pub name: Option<String>,
-    /// When `true`, appends a multimodal [`Part::Blob`] alongside the JSON receipt (defaults to
-    /// `true` for `image/*` MIME types so vision-capable models inspect generated images directly).
+    /// When `true`, appends a multimodal [`Part::Blob`] alongside the JSON receipt so the model
+    /// can inspect a workspace image, PDF, audio, or video directly in context (defaults to
+    /// `false` for all file types so pure artifact uploads never incur unintended media tokens).
     #[serde(default)]
-    pub attach: Option<bool>,
+    pub attach: bool,
 }
 
 /// Structured receipt returned by `push_blob`.
@@ -202,7 +203,7 @@ pub async fn push_blob(
         .ok_or(WorkspaceError::Cancelled)?
         .map_err(|err| WorkspaceError::Transport(format!("blob upload failed: {err}")))?;
 
-    let attach = req.attach.unwrap_or_else(|| mime.starts_with("image/"));
+    let attach = req.attach;
     let normalized_path = req.path.replace('\\', "/");
     let response = PushBlobResponse {
         blob_id: receipt.id.to_string(),

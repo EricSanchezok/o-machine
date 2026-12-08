@@ -237,12 +237,23 @@ async fn compile_single_blob(
     remaining_blobs: &mut usize,
     remaining_bytes: &mut usize,
 ) -> kernel::Result<ResolvedPart> {
-    if !supports_blob_mime(input.model_spec, input.protocol, input.essence) {
+    if !protocol_supports_inline_mime(input.protocol, input.essence) {
         return Ok(ResolvedPart::Text(format_blob_placeholder(
             input.id,
             input.essence,
             input.name,
-            "not natively supported by active model/protocol; use read_blob or a specialist tool",
+            "not natively supported by active wire protocol; use read_blob or a specialist tool",
+        )));
+    }
+    if !model_supports_blob_mime(input.model_spec, input.essence) {
+        return Ok(ResolvedPart::Text(format_blob_placeholder(
+            input.id,
+            input.essence,
+            input.name,
+            &format!(
+                "not natively supported by active model '{}' (configure `supported_mimes` in model overrides if this custom model accepts it); use read_blob or a specialist tool",
+                input.model_spec.id
+            ),
         )));
     }
 
@@ -325,10 +336,7 @@ async fn compile_single_blob(
     }
 }
 
-fn supports_blob_mime(model_spec: &ModelSpec, protocol: WireProtocol, essence: &str) -> bool {
-    if !protocol_supports_inline_mime(protocol, essence) {
-        return false;
-    }
+fn model_supports_blob_mime(model_spec: &ModelSpec, essence: &str) -> bool {
     if essence == "image/bmp" {
         return model_spec.supports_mime("image/jpeg") || model_spec.supports_mime("image/png");
     }
