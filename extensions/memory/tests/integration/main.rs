@@ -837,6 +837,7 @@ async fn verify_before_infer_memoization_and_drill_down(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 async fn verify_bot_forget_denied_and_operator_forget(
     h: &MemoryE2eHarness,
     mem_id: &str,
@@ -885,8 +886,73 @@ async fn verify_bot_forget_denied_and_operator_forget(
         "Bot must not be allowed to call memory__forget"
     );
     assert!(
-        forget_msg.contains("not_found") || forget_msg.contains("Foreground"),
-        "expected Stage-1 rejection for Bot forget call, got: {forget_msg}"
+        forget_msg.contains("[unauthorized]") && forget_msg.contains("Foreground"),
+        "expected Stage-1 [unauthorized] rejection for Bot forget call, got: {forget_msg}"
+    );
+
+    // Invalid and inverted ISO date filters on `memory__recall` fail fast with [invalid_argument],
+    // while Foreground `memory__forget` succeeds with a compact JSON receipt.
+    let temp_mem = h
+        .admin
+        .memory_remember(&MemoryRememberRequest {
+            content: "Temporary tea preference for foreground forget check".to_owned(),
+            bank: Some("self/prefs".to_owned()),
+            kind: MemoryKind::Experience,
+            tags: Vec::new(),
+            entities: Vec::new(),
+            valid_from_ms: None,
+            stream_key: None,
+            start_event_id: None,
+            end_event_id: None,
+        })
+        .await?;
+    h.oracle.push_turn(vec![
+        CapabilityCall::new(
+            "fg_recall_bad_date",
+            h.tool_name(TOOL_RECALL),
+            json!({ "query": "espresso", "since": "not-a-date" }),
+        ),
+        CapabilityCall::new(
+            "fg_recall_inverted",
+            h.tool_name(TOOL_RECALL),
+            json!({ "query": "espresso", "since": "2026-06-10", "until": "2026-06-01" }),
+        ),
+        CapabilityCall::new(
+            "fg_forget_ok",
+            h.tool_name(TOOL_FORGET),
+            json!({ "memory_id": temp_mem.memory.id.as_str(), "reason": "no longer needed" }),
+        ),
+    ]);
+    h.oracle.push_turn(Vec::new());
+    h.admin
+        .timeline()
+        .submit(&TimelineSubmitRequest {
+            parts: vec![Part::text("validate dates and forget temp preference")],
+            priority: Priority::High,
+            source_kind: Some("cli".to_owned()),
+            source_id: None,
+            idempotency_key: Some("mem_e2e_fg_forget_4".to_owned()),
+            meta: serde_json::Map::new(),
+        })
+        .await?;
+    let fg_events = h.wait_foreground_turns(4).await?;
+    let (bad_err, bad_msg) =
+        find_cap_result(&fg_events, "fg_recall_bad_date").ok_or("missing fg_recall_bad_date")?;
+    assert!(bad_err && bad_msg.contains("[invalid_argument]"));
+    let (inv_err, inv_msg) =
+        find_cap_result(&fg_events, "fg_recall_inverted").ok_or("missing fg_recall_inverted")?;
+    assert!(inv_err && inv_msg.contains("[invalid_argument]") && inv_msg.contains("since"));
+    let (fg_forget_err, fg_forget_text) =
+        find_cap_result(&fg_events, "fg_forget_ok").ok_or("missing fg_forget_ok")?;
+    assert!(!fg_forget_err, "Foreground forget failed: {fg_forget_text}");
+    let fg_forget_json: serde_json::Value = serde_json::from_str(&fg_forget_text)?;
+    assert_eq!(fg_forget_json["memory_id"], temp_mem.memory.id);
+    assert_eq!(fg_forget_json["invalidated"], true);
+    assert!(
+        fg_forget_json["valid_to_utc"]
+            .as_str()
+            .is_some_and(|s| s.ends_with('Z')),
+        "expected valid_to_utc receipt field: {fg_forget_json}"
     );
 
     let forgot = h
@@ -915,7 +981,7 @@ async fn verify_bot_forget_denied_and_operator_forget(
             })
             .await?
             .total,
-        1
+        2
     );
     Ok(())
 }

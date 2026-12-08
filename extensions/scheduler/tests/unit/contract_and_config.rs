@@ -233,6 +233,7 @@ fn scheduler_capability_groups_and_heartbeat_prompt_link_cleanly_without_cross_e
             if let Some(claim) = &group.claim {
                 let linked = link_capability_template(claim, &namespaced, &raw_names);
                 assert!(linked.unresolved.is_empty());
+                assert!(!linked.text.contains("sleep Idle"));
             }
             let inst = group
                 .instructions
@@ -245,6 +246,7 @@ fn scheduler_capability_groups_and_heartbeat_prompt_link_cleanly_without_cross_e
                 group.name,
                 linked_inst.unresolved
             );
+            assert!(!linked_inst.text.contains("sleep Idle"));
             if group.name == SCHEDULER_JOBS_GROUP {
                 let create_wire = encode_remote_capability_name(
                     &source_id,
@@ -268,6 +270,8 @@ fn scheduler_capability_groups_and_heartbeat_prompt_link_cleanly_without_cross_e
                 let schema_unresolved =
                     link_schema_descriptions(&mut schema, &namespaced, &raw_names);
                 assert!(schema_unresolved.is_empty());
+                assert_all_schema_properties_described(&schema, &entry.name)?;
+                assert!(!schema.to_string().contains("config.min_interval_secs"));
             }
         }
 
@@ -300,6 +304,27 @@ fn scheduler_capability_groups_and_heartbeat_prompt_link_cleanly_without_cross_e
                 linked_hb.text
             );
         }
+    }
+    Ok(())
+}
+
+fn assert_all_schema_properties_described(schema: &serde_json::Value, path: &str) -> TestResult {
+    let Some(props) = schema
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return Ok(());
+    };
+    for (name, prop) in props {
+        let field_path = format!("{path}.{name}");
+        let desc = prop
+            .get("description")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        if desc.trim().is_empty() {
+            return Err(format!("schema property '{field_path}' is missing a description").into());
+        }
+        assert_all_schema_properties_described(prop, &field_path)?;
     }
     Ok(())
 }

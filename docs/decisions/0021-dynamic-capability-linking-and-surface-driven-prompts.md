@@ -9,11 +9,11 @@ Class: architecture
 
 O-Machine's capability registry (`CapabilityRegistry`) applies a strictly injective `<source>_<group>` remote group namespacing (`namespace_remote_group`) and `<group>__<tool>` wire encoding (`encode_capability_name`) so multiple concurrent instances of node-bound extensions (`workspace`, `browser`) and arbitrary third-party MCP servers can coexist without name collisions.
 
-Previously, three architectural mismatches caused systemic drift between the wire capabilities sent to the LLM and the operational guidance in `Context.system`:
+Without link-time symbol resolution and surface-driven composition, three architectural mismatches cause systemic drift between the wire capabilities sent to the LLM and the operational guidance in `Context.system`:
 
-1. **Inverted turn assembly**: `ForegroundDriver` and `BotPool` assembled `Context.system` from static Markdown files (`foreground_kernel_protocol.md`, `bot_kernel_protocol.md`) *before* querying `CapabilityRegistry` for the actor's mounted capabilities. As a result, system prompts could not adapt to `BotPolicy` denials (for example continuing to advertise `query_bots` or `read_skill` when denied) and leaked internal kernel jargon (`Zone 0B`, `Timeline::Foreground`, `Timeline::Bot`).
-2. **Asymmetric Foreground instruction drop**: `CapabilityRegistry::rebuild_snapshots` collected `GroupInstructions` only under `if group.exposure.allows_bot()`, silently discarding `AgentExposure::Foreground` instructions (such as `ext_scheduler_jobs`) and hiding `AgentExposure::Both` instructions (such as `ext_memory_memory`) from Foreground.
-3. **Hardcoded and bare tool references across extensions and kernel**: First-party extensions embedded raw or wrong tool names (`memory__recall`, `ext_scheduler_jobs__list`, bare `exec`/`proc`/`open`/`snapshot`, cross-extension `browser`/`workspace` in Heartbeat) inside `claim`, `instructions`, `description`, `params_schema`, and runtime hooks, while kernel files duplicated built-in capability literals and `"$OMACHINE_SKILLS_DIR"` across crates.
+1. **Inverted turn assembly**: Assembling `Context.system` from static Markdown files before querying `CapabilityRegistry` prevents system prompts from adapting to `BotPolicy` denials (for example advertising `query_bots` or `read_skill` when denied) and couples prose to unverified internal identifiers.
+2. **Asymmetric Foreground instruction coverage**: Collecting `GroupInstructions` strictly for Bot-exposed groups drops `AgentExposure::Foreground` instructions (such as `ext_scheduler_jobs`) and hides `AgentExposure::Both` instructions (such as `ext_memory_memory`) from Foreground.
+3. **Hardcoded and bare tool references across extensions and kernel**: Embedding hand-written wire names or bare tool names inside `claim`, `instructions`, `description`, `params_schema`, and runtime hooks breaks multi-instance disambiguation (`ext:workspace` vs `ext:workspace-macbook`) and risks cross-extension coupling.
 
 ## Decision Drivers
 
@@ -48,7 +48,7 @@ Chosen option: **Option 1 — Link-time symbol resolution in `CapabilityRegistry
 - Good, because multi-language extensions and remote nodes inherit exact namespaced wire names automatically without duplicating formatting boilerplate.
 - Good, because unknown `{{...}}` tokens (Jinja/Mustache/GitHub Actions) pass through untouched and `link_schema_descriptions` never modifies `enum`, `const`, `default`, `examples`, or `pattern`.
 - Good, because `foreground/prompt.rs` and `bot/prompt.rs` omit capabilities denied by `BotPolicy` and eliminate duplicate or stale rules.
-- Bad, because editing core Foreground/Bot protocol prose now happens in Rust modules rather than standalone `.md` files (offset by compile-time checked `KERNEL_CAPABILITY_*` and `OMACHINE_SKILLS_DIR` references).
+- Bad, because core Foreground/Bot protocol prose lives in Rust modules rather than standalone `.md` files (offset by compile-time checked `KERNEL_CAPABILITY_*` and `OMACHINE_SKILLS_DIR` references).
 
 ### Option 2: Per-turn runtime template rendering over static `.md` files
 

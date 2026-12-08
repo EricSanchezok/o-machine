@@ -270,17 +270,23 @@ impl SessionManager {
             };
             let status_tag = match &tab.status {
                 TabStatus::Active => "status=active".to_owned(),
-                TabStatus::PausedHandoff { reason } => format!("status=paused_handoff({reason})"),
+                TabStatus::PausedHandoff { reason } => {
+                    format!(
+                        "status=paused_handoff({})",
+                        sanitize_inline_web_metadata(reason)
+                    )
+                }
             };
             let title = if tab.title.is_empty() {
-                "(untitled)"
+                "(untitled)".to_owned()
             } else {
-                tab.title.as_str()
+                sanitize_inline_web_metadata(&tab.title)
             };
+            let url = sanitize_inline_web_metadata(&tab.url);
             let _ = writeln!(
                 out,
-                "- {}{active_tag} {scope_tag} {status_tag} \"{title}\" {}",
-                tab.tab_id, tab.url
+                "- {}{active_tag} {scope_tag} {status_tag} \"{title}\" {url}",
+                tab.tab_id
             );
         }
         out.push_str("</browser_tabs>");
@@ -526,11 +532,18 @@ impl SessionManager {
                         cancel,
                     )
                     .await?;
+                    let field_label = match field {
+                        crate::contract::SecretField::Username => "username",
+                        crate::contract::SecretField::Password => "password",
+                        crate::contract::SecretField::Totp => "totp",
+                    };
                     results.push(ActStepOutcome {
                         index,
                         op: "fill_secret".to_owned(),
                         ok: true,
-                        detail: Some(format!("injected {field:?} for credential '{credential}'")),
+                        detail: Some(format!(
+                            "injected {field_label} for credential '{credential}'"
+                        )),
                     });
                 }
                 ActStep::UploadBlob {
@@ -706,8 +719,7 @@ impl SessionManager {
         }
         if req.kind == InspectKind::Eval && !self.config.allow_eval {
             return Err(BrowserError::Forbidden(
-                "inspect(kind='eval') is disabled (start oms-ext-browser with --allow-eval to enable)"
-                    .to_owned(),
+                "inspect(kind='eval') is disabled on this browser node".to_owned(),
             ));
         }
         if req.kind == InspectKind::Eval
@@ -1563,7 +1575,15 @@ impl SessionManager {
             .instances
             .get(key)
             .map(|e| Arc::clone(&e.op_lock))
-            .ok_or_else(|| BrowserError::Backend(format!("instance {key:?} is no longer running")))
+            .ok_or_else(|| {
+                let label = match key {
+                    InstanceKey::EphemeralPool => "ephemeral pool".to_owned(),
+                    InstanceKey::Isolated(actor) => format!("isolated browser ({actor})"),
+                    InstanceKey::Profile(name) => format!("profile '{name}'"),
+                    InstanceKey::Attached => "attached browser".to_owned(),
+                };
+                BrowserError::Backend(format!("browser instance {label} is no longer running"))
+            })
     }
 
     fn is_tab_tracked(&self, tab_id: &str) -> bool {
@@ -1959,6 +1979,34 @@ fn insert_target(
 }
 
 const BROWSER_TABS_TRUNCATED_CLOSE: &str = "\n...</browser_tabs>";
+
+/// Sanitizes untrusted inline webpage metadata (`title`, `url`, `reason`, IDPI notice fields)
+/// before rendering inside `<browser_tabs>` or plain-text `snapshot` headers so embedded newlines,
+/// control characters, quotes, or XML tags cannot break out of runtime envelopes.
+pub(crate) fn sanitize_inline_web_metadata(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = false;
+    for ch in raw.trim().chars() {
+        if ch.is_control() || ch == '\r' || ch == '\n' || ch == '\t' {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        prev_space = ch == ' ';
+        match ch {
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            other => out.push(other),
+        }
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
 
 fn clamp_browser_tabs_xml(mut text: String, header_len: usize, max_bytes: usize) -> String {
     if text.len() <= max_bytes {

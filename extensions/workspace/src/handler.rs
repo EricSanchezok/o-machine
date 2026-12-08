@@ -336,7 +336,7 @@ impl WorkspaceManager {
     ) -> std::result::Result<CapabilityOutput, ExtensionHandlerError> {
         if !self.allow_skill_write {
             return Err(ExtensionHandlerError::unauthorized(format!(
-                "{name} is disabled on this workspace node (allow_skill_write = false)"
+                "{name} is disabled on this workspace node"
             )));
         }
         match name {
@@ -709,7 +709,7 @@ fn exec_capability_spec(sandbox: &SandboxReport, limits: &WorkspaceLimits) -> Ca
          Stdout and stderr are merged; output exceeding {inline_budget} is head+tail truncated with the full log saved to `spool_path` \
          (readable via `rg`, `sed`, or `tail`). Stdin defaults to `/dev/null` with non-interactive defaults (`CI=true`, `PAGER=cat`, `GIT_TERMINAL_PROMPT=0`); \
          pass `interactive: true` only when sending stdin via `{{{{tool:{TOOL_PROC}}}}}`. Fast commands return immediately on exit; \
-         commands still running past `yield_ms` (default {default_yield_ms} ms) or with `background: true` return `state: \"running\"` and `proc_id` — \
+         commands still running past `yield_ms` (default {default_yield_ms} ms) or with `background: true` return `state=running` and `proc_id` — \
          follow up via `{{{{tool:{TOOL_PROC}}}}}` instead of re-running."
     );
     if sandbox.os == "windows" {

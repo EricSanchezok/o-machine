@@ -585,6 +585,13 @@ impl MemoryManager {
                     .map_err(|msg| MemoryError::InvalidArgument(format!("invalid 'until': {msg}")))
             })
             .transpose()?;
+        if let (Some(s), Some(u)) = (since_ms, until_ms)
+            && s > u
+        {
+            return Err(MemoryError::InvalidArgument(
+                "invalid time range: 'since' must be on or before 'until'".to_owned(),
+            ));
+        }
 
         let access = self.acl.resolve_actor(actor).await?;
         let cfg = self.current_config();
@@ -1455,8 +1462,9 @@ struct CapRememberArgs {
 fn format_cap_recall_output(resp: &crate::contract::MemorySearchResponse) -> String {
     if resp.hits.is_empty() {
         return match resp.abstain_reason.as_deref() {
-            Some(reason) if !reason.trim().is_empty() => {
-                format!("No matching memories found ({reason}).")
+            Some("empty query") => "No matching memories found (empty query).".to_owned(),
+            Some("no permitted banks") => {
+                "No matching memories found (no permitted memory banks for this scope).".to_owned()
             }
             _ => "No matching memories found.".to_owned(),
         };

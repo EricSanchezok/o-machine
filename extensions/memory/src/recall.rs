@@ -934,6 +934,7 @@ fn parse_iso_date_cue(query: &str) -> Option<TemporalWindow> {
                 query[i + 5..i + 7].parse::<u32>(),
                 query[i + 8..i + 10].parse::<u32>(),
             )
+            && (1970..=2100).contains(&y)
             && is_valid_civil_date(y, m, d)
         {
             let start = days_from_civil(y, m, d) * MS_PER_DAY;

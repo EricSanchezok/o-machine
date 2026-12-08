@@ -1471,7 +1471,8 @@ fn resolve_group_claim(
             MAX_CLAIM_BYTES,
         );
     }
-    let mut out = format!("MCP server '{}' ({} tools): ", spec.name, tools.len());
+    let tool_noun = if tools.len() == 1 { "tool" } else { "tools" };
+    let mut out = format!("MCP server '{}' ({} {tool_noun}): ", spec.name, tools.len());
     for (listed, tool) in tools.iter().enumerate() {
         let sep = if listed == 0 { "" } else { ", " };
         let remaining_after = tools.len().saturating_sub(listed + 1);

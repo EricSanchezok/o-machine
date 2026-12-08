@@ -139,12 +139,12 @@ impl SchedulerManager {
             "type": "object",
             "description": "Trigger definition. Set kind to 'at', 'cron', 'every', 'idle', or 'signal'.",
             "properties": {
-                "kind": { "type": "string", "enum": ["at", "cron", "every", "idle", "signal"] },
+                "kind": { "type": "string", "enum": ["at", "cron", "every", "idle", "signal"], "description": "Trigger type: 'at' (one-shot), 'cron' (calendar), 'every' (interval), 'idle' (inactivity), or 'signal' (custom event)." },
                 "at": { "type": "string", "description": "For kind='at': RFC 3339 timestamp (e.g. '2026-12-16T09:00:00+08:00'). Mutually exclusive with after_secs." },
                 "after_secs": { "type": "integer", "minimum": 1, "description": "For kind='at': relative delay in seconds from now. Mutually exclusive with at." },
                 "expr": { "type": "string", "description": "For kind='cron': standard 5-field cron ('min hour dom month dow') or @hourly/@daily/@weekly/@monthly." },
                 "tz": { "type": "string", "description": "For kind='cron': optional IANA timezone override (defaults to local timezone)." },
-                "interval_secs": { "type": "integer", "minimum": 10, "description": "For kind='every': interval in seconds (>= config.min_interval_secs)." },
+                "interval_secs": { "type": "integer", "minimum": 10, "description": "For kind='every': interval in seconds (must meet the configured minimum interval)." },
                 "jitter_secs": { "type": "integer", "minimum": 0, "description": "For kind='every': optional random jitter upper bound (<= interval_secs / 2)." },
                 "idle_secs": { "type": "integer", "minimum": 10, "description": "For kind='idle': continuous idle duration after real user activity." },
                 "cooldown_secs": { "type": "integer", "minimum": 0, "description": "Minimum cooldown seconds between fires (for kind='idle' or recurring kind='signal' with one_shot=false)." },
@@ -182,9 +182,9 @@ impl SchedulerManager {
                                     "type": "object",
                                     "description": "Dispatch target (`kind` defaults to 'foreground' when omitted alongside `prompt`).",
                                     "properties": {
-                                        "kind": { "type": "string", "enum": ["foreground", "bot", "ephemeral_bot", "signal"], "default": "foreground" },
+                                        "kind": { "type": "string", "enum": ["foreground", "bot", "ephemeral_bot", "signal"], "default": "foreground", "description": "Dispatch target: 'foreground', 'bot' (persistent Bot), 'ephemeral_bot' (one-shot isolated Bot), or 'signal' (custom event)." },
                                         "prompt": { "type": "string", "description": "Full self-contained instructions delivered inside <scheduled_task> when triggered." },
-                                        "bot_id": { "type": "string", "description": "For kind='bot': target persistent BotId." },
+                                        "bot_id": { "type": "string", "description": "For kind='bot': target persistent Bot ID." },
                                         "on_bot_close": { "type": "string", "enum": ["cancel", "pause"], "default": "cancel", "description": "For kind='bot': whether closing the target Bot cancels or pauses this schedule (default 'cancel')." },
                                         "name": { "type": "string", "description": "For kind='ephemeral_bot': short handle prefix." },
                                         "role": { "type": "string", "description": "For kind='ephemeral_bot': one-sentence responsibility summary." },
@@ -280,11 +280,11 @@ impl SchedulerManager {
                 name: SCHEDULER_WAKE_GROUP.to_owned(),
                 exposure: AgentExposure::Bot,
                 claim: Some(
-                    "Bot self-wakeup scheduler: schedule durable one-shot timer or signal-race wakeups (`after_secs`, `at`, `until_signal`) so long-running Bots can sleep Idle at zero cost and resume automatically."
+                    "Bot self-wakeup scheduler: schedule durable one-shot timer or signal-race wakeups (`after_secs`, `at`, `until_signal`) so long-running Bots can pause at zero cost and resume automatically."
                         .to_owned(),
                 ),
                 instructions: Some(format!(
-                    "Use `{{{{tool:{TOOL_WAKE_SET}}}}}` whenever waiting on long-running work (builds, training, downloads, external events) instead of blocking or tight polling: set a one-shot wakeup (`after_secs`, `at`, and/or `until_signal` race) and end your turn to sleep Idle at zero token cost. Choose adaptive check intervals based on ETA, phase risk, and prompt-cache reuse (default `key = \"default\"` cleanly replaces your previous pending wake). IMPORTANT: automated scheduler alarms do NOT read or forward your final reply—whenever you have meaningful progress, findings, blockers, or final completion to report, explicitly call `{{{{builtin:{KERNEL_CAPABILITY_TALK}}}}}(to: \"foreground\", parts: [...])`."
+                    "Use `{{{{tool:{TOOL_WAKE_SET}}}}}` whenever waiting on long-running work (builds, training, downloads, external events) instead of blocking or tight polling: set a one-shot wakeup (`after_secs`, `at`, and/or `until_signal` race) and end your turn to pause at zero token cost. Choose adaptive check intervals based on ETA, phase risk, and prompt-cache reuse (default `key = \"default\"` cleanly replaces your previous pending wake). IMPORTANT: automated scheduler alarms do NOT read or forward your final reply—whenever you have meaningful progress, findings, blockers, or final completion to report, explicitly call `{{{{builtin:{KERNEL_CAPABILITY_TALK}}}}}(to: \"foreground\", parts: [...])`."
                 )),
                 entries: vec![
                     CapabilitySpec {
@@ -624,6 +624,7 @@ impl SchedulerManager {
             "action": resp.action,
             "status": resp.job.status,
             "title": resp.job.title,
+            "trigger": summarize_trigger(&resp.job.trigger),
             "next_fire_at": resp.job.next_fire_at,
             "next_fire_in_secs": resp.job.next_fire_in_secs,
         });
@@ -1048,6 +1049,9 @@ fn project_job_summary(job: &JobRecord) -> Value {
     if let Some(ref reason) = job.pause_reason {
         obj.insert("pause_reason".to_owned(), json!(reason));
     }
+    if let Some(ref managed_by) = job.managed_by {
+        obj.insert("managed_by".to_owned(), json!(managed_by));
+    }
     obj.insert("trigger".to_owned(), json!(summarize_trigger(&job.trigger)));
     obj.insert("target_kind".to_owned(), json!(job.target.kind_str()));
     if let TargetSpec::Bot { ref bot_id, .. } = job.target {
@@ -1077,7 +1081,9 @@ fn project_job_summary(job: &JobRecord) -> Value {
 
 fn summarize_trigger(trigger: &TriggerSpec) -> String {
     match trigger {
-        TriggerSpec::At { .. } => "at".to_owned(),
+        TriggerSpec::At { at_ms } => {
+            format!("at: {}", sdk::proto::time::format_utc_rfc3339(*at_ms))
+        }
         TriggerSpec::Cron { expr, tz } => format!("cron: {expr} ({tz})"),
         TriggerSpec::Every { interval_secs, .. } => format!("every: {interval_secs}s"),
         TriggerSpec::Idle { idle_secs, .. } => format!("idle: {idle_secs}s"),

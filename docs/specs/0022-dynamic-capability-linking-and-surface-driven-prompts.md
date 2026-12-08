@@ -15,7 +15,7 @@ Scope:
 
 Non-goals:
 - Altering `namespace_remote_group` `<source>_<group>` encoding symmetry.
-- Changing compactor transcript formatting, `StuckDetector` fingerprinting, `<runtime_snapshot>` timestamp formatting, `StaticSlot` XML wrapping, or tool response DTO shapes (tracked separately).
+- Changing compactor transcript formatting, `StuckDetector` fingerprinting, `<runtime_snapshot>` timestamp formatting, `StaticSlot` XML wrapping, or tool response projections (covered under [ADR 0022](../decisions/0022-agent-native-tool-surface-and-output-projections.md) and owning crate/extension specs).
 
 ## Contract
 
