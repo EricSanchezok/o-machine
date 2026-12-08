@@ -500,3 +500,57 @@ async fn resilient_extension_receives_config_changed_lifecycle_event() -> TestRe
     conn.close();
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn extension_registered_handshake_always_precedes_concurrent_signal_storm() -> TestResult {
+    let rig = GatewayTestRig::start().await?;
+    let ext_id = ExtensionId::new("stormext")?;
+    let src_id = ext_id.source_id();
+    let mut perms = ExtensionPermissions::minimal(ext_id);
+    perms.upcalls.insert(UpcallKind::Signal);
+    perms.upcalls.insert(UpcallKind::Capability);
+    rig.kernel
+        .gateway()
+        .set_memory_token("tok-stormext", TokenPolicy::extension(perms))?;
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let signals = Arc::clone(rig.kernel.signals());
+    let storm_source = proto::Actor::Extension {
+        id: ExtensionId::new("emitter")?,
+    };
+    let storm_task = tokio::spawn(async move {
+        let mut seq = 0_u64;
+        while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+            seq += 1;
+            signals.publish(proto::signal::Signal::Custom(Box::new(
+                proto::signal::CustomSignal {
+                    id: format!("storm-{seq}"),
+                    name: "storm.tick".to_owned(),
+                    source: storm_source.clone(),
+                    ts_ms: 0,
+                    payload: json!({ "seq": seq }),
+                    hop: 0,
+                    parent_signal_id: None,
+                    correlation_id: None,
+                },
+            )));
+            tokio::task::yield_now().await;
+        }
+    });
+
+    let client = rig.client("tok-stormext")?;
+    for attempt in 0..20 {
+        let reg = ExtensionRegistration::new(Source::new(src_id.clone(), "extension"))
+            .with_signal_filter(SignalFilter::topics([proto::signal::SignalTopic::Custom]));
+        let conn = client.connect_extension(reg).await.map_err(|err| {
+            format!("attempt {attempt}: Registered handshake raced with signal storm: {err}")
+        })?;
+        assert!(conn.epoch() >= 1);
+        conn.close().await;
+    }
+
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = storm_task.await;
+    Ok(())
+}

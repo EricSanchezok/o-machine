@@ -19,7 +19,7 @@ use tokio::sync::mpsc;
 use super::auth::{error_response, extract_ws_upgrade_auth, map_kernel_error};
 use super::ws::{
     OutboundWs, WsLoopConfig, close_ws_with_reason, encode_and_send_frame,
-    encode_and_send_signal_frame, run_full_duplex_ws, ws_message_to_payload,
+    encode_and_send_signal_frame, run_full_duplex_ws, send_initial_frame, ws_message_to_payload,
 };
 use super::{MaybePeerIp, ServerState};
 use crate::codec::CodecKind;
@@ -344,20 +344,7 @@ async fn await_initial_register(
         };
 
         if let ExtensionClientFrame::Register(reg) = frame {
-            match state.kernel.gateway().connect_extension(token, reg).await {
-                Ok(triple) => return Some(triple),
-                Err(err) => {
-                    close_ws_with_reason(
-                        &state.shutdown,
-                        state.config.write_timeout,
-                        socket,
-                        1008,
-                        &err.to_string(),
-                    )
-                    .await;
-                    return None;
-                }
-            }
+            return complete_initial_register(state, socket, token, reg, codec, max_frame).await;
         }
         close_ws_with_reason(
             &state.shutdown,
@@ -368,5 +355,51 @@ async fn await_initial_register(
         )
         .await;
         return None;
+    }
+}
+
+async fn complete_initial_register(
+    state: &ServerState,
+    socket: &mut WebSocket,
+    token: &str,
+    reg: proto::wire::ExtensionRegistration,
+    codec: CodecKind,
+    max_frame: usize,
+) -> Option<(
+    ExtensionSession,
+    mpsc::Receiver<ExtensionServerFrame>,
+    Option<SignalSubscription>,
+)> {
+    match state.kernel.gateway().connect_extension(token, reg).await {
+        Ok((session, mut server_rx, initial_signal)) => {
+            // Flush the guaranteed initial `Registered` handshake ack onto the WebSocket
+            // before returning so no concurrent signal or upcall lane can overtake it.
+            if let Ok(initial_frame) = server_rx.try_recv()
+                && !send_initial_frame(
+                    &state.shutdown,
+                    state.config.write_timeout,
+                    socket,
+                    &initial_frame,
+                    codec,
+                    max_frame,
+                )
+                .await
+            {
+                session.disconnect();
+                return None;
+            }
+            Some((session, server_rx, initial_signal))
+        }
+        Err(err) => {
+            close_ws_with_reason(
+                &state.shutdown,
+                state.config.write_timeout,
+                socket,
+                1008,
+                &err.to_string(),
+            )
+            .await;
+            None
+        }
     }
 }

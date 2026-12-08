@@ -78,6 +78,38 @@ pub(super) async fn close_ws_with_reason(
         .await;
 }
 
+/// Encodes and writes a mandatory handshake frame directly to `socket` before full-duplex
+/// forwarding tasks start, guaranteeing wire order ahead of any concurrent signal or upcall lane.
+pub(super) async fn send_initial_frame<T: serde::Serialize>(
+    shutdown: &CancelToken,
+    write_timeout: Duration,
+    socket: &mut WebSocket,
+    frame: &T,
+    codec: CodecKind,
+    max_frame: usize,
+) -> bool {
+    let payload = match codec.encode_frame(frame, max_frame) {
+        Ok(payload) => payload,
+        Err(err) => {
+            let code = match err {
+                GatewayError::FrameTooLarge { .. } => 1009,
+                _ => 1007,
+            };
+            close_ws_with_reason(shutdown, write_timeout, socket, code, &err.to_string()).await;
+            return false;
+        }
+    };
+    matches!(
+        shutdown
+            .run_until_cancelled(tokio::time::timeout(
+                write_timeout,
+                socket.send(payload_to_ws_message(payload)),
+            ))
+            .await,
+        Some(Ok(Ok(())))
+    )
+}
+
 /// Encodes `frame` and enqueues it onto `out_tx`, sending `Close(1009)` if encoding fails.
 pub(super) async fn encode_and_send_frame<T: serde::Serialize>(
     frame: &T,

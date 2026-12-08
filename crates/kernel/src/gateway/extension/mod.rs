@@ -315,6 +315,13 @@ impl Gateway {
             let epoch = plane.next_epoch;
             let pending = Arc::clone(&plane.pending);
 
+            // Enqueue the handshake ack as frame #0 BEFORE mounting upcalls or publishing the
+            // session so no concurrent Capability/Hook/Control invocation can overtake `Registered`.
+            let _ = outbound_tx.try_send(ExtensionServerFrame::Registered {
+                protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
+                epoch,
+            });
+
             self.mount_extension_upcalls(MountUpcallRequest {
                 source_id: &source_id,
                 epoch,
@@ -367,10 +374,6 @@ impl Gateway {
         let signal_sub = registration
             .signal_filter
             .map(|f| self.signals.subscribe_for(f, Some(subscriber_actor)));
-        let _ = outbound_tx.try_send(ExtensionServerFrame::Registered {
-            protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
-            epoch,
-        });
 
         let session = ExtensionSession {
             gateway: Arc::clone(self),
