@@ -6,6 +6,7 @@ This directory contains production-ready container images, Docker Compose preset
 
 - **Minimal Core Image (`deploy/Dockerfile.oms`)**: ships only `oms` (`debian:bookworm-slim`, non-root UID `10001`, zero pre-bundled extensions). Persistent state lives strictly inside `/var/lib/o-machine` (SQLite WAL + content-addressed blob CAS + `0600` identity keystore + encrypted secret vault).
 - **Isolated Workspace Sidecar (`deploy/Dockerfile.workspace`)**: ships `oms-ext-workspace` in its own unprivileged container (`cap_drop: [ALL]`, `no-new-privileges: true`) sharing a single file-mounted least-privilege secret (`/run/secrets/workspace_token`) with `oms`. Published in two tags: default `:latest` (standard dev & personal-agent environment with `git`, `rg`, `fd`, `jq`, `sqlite3`, `tmux`, `procps`, `python3` + `uv`/`uvx`, `node` 22 + `npm`/`npx`) and `:slim` (minimal shell + search base). Includes zero-config startup mirror detection (`OMACHINE_WORKSPACE_MIRROR=auto`) that automatically switches `uv`/`pip`/`npm`/`go`/`rustup`/`hf` to Mainland China mirrors when global registries are blocked or severely degraded.
+- **Isolated Browser Sidecar (`deploy/Dockerfile.browser`)**: ships `oms-ext-browser` alongside SHA-256-verified pinned `PinchTab` (`v0.15.2`), Debian `chromium`, and `fonts-noto-cjk` in its own unprivileged container (`UID 10001`, `init: true`, `shm_size: "1gb"`, `cap_drop: [ALL]`, `no-new-privileges: true`). Connects strictly with `PlaneAccess::EXTENSION_ONLY` (`/run/secrets/browser_token`) and derives its AEAD credential vault & state-snapshot keys from `/run/secrets/browser_master_key`.
 - **Dynamic Extension Distribution**: install or hot-upgrade extensions at runtime from any paired device with `om ext search` and `om ext install <id>` — `oms` downloads and SHA-256-verifies bundles directly over HTTPS (anti-SSRF hardened) and performs transactional stop-before-swap upgrades with automatic rollback.
 
 ---
@@ -56,6 +57,29 @@ Security invariants enforced automatically:
 - `oms` binds `node:workspace` strictly to `PlaneAccess::EXTENSION_ONLY` **after** evaluating first-boot `AutoIfNoTokens`, so your initial peer pairing QR is never suppressed and the sidecar can never call privileged Control Plane or Data Plane endpoints.
 - Package caches and isolated mount `$HOME` persist across container upgrades via `oms_workspace_spool` (`/var/tmp/om-spool`) while keeping `/workspace` free of dotfiles and host `/home` unreachable under Linux Landlock.
 - In Mainland China or degraded networks, `oms-workspace` auto-detects mirror reachability on startup (`OMACHINE_WORKSPACE_MIRROR=auto`; override with `global` or `cn`, or pass `--build-arg APT_MIRROR=mirrors.aliyun.com` when building locally). To use the minimal image instead of the standard dev image, set `OMS_WORKSPACE_IMAGE=ghcr.io/ericsanchezok/o-machine-workspace:slim`.
+
+---
+
+## Quickstart 2b: Docker Compose (`Browser` = Core + Isolated Chromium Sidecar)
+
+Adds the isolated `oms-browser` container (`deploy/docker-compose.browser.yml`) with dedicated `1 GiB` `/dev/shm`, persistent profiles & encrypted credential vault (`/var/lib/om-browser`), and read-only Docker Secrets (`browser_token`, `browser_master_key`):
+
+```bash
+# 1. Generate 256-bit secrets readable by container UID/GID 10001 (never commit deploy/secrets/)
+mkdir -p deploy/secrets && chmod 700 deploy/secrets
+openssl rand -hex 32 > deploy/secrets/browser_token
+openssl rand -hex 32 > deploy/secrets/browser_master_key
+sudo chown 10001:10001 deploy/secrets/browser_token deploy/secrets/browser_master_key
+sudo chmod 0400 deploy/secrets/browser_token deploy/secrets/browser_master_key
+
+# 2. Start oms + oms-browser sidecar
+docker compose \
+  -f deploy/docker-compose.yml \
+  -f deploy/docker-compose.browser.yml \
+  up -d
+```
+
+To run **both** `oms-workspace` and `oms-browser` together, supply a small local override listing both `--extension-token-file` flags on `oms` (so neither Compose override replaces the other's `oms.command` array).
 
 ---
 

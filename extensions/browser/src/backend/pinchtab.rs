@@ -1172,6 +1172,32 @@ impl BrowserBackend for PinchTabBackend {
             _ => {}
         }
 
+        if let Some((focus_step, insert_step)) = split_targeted_insert_text(&action_json) {
+            let path = format!("/tabs/{}/action", url_segment(tab_id));
+            let focus_val = self
+                .request_json(Method::POST, &path, Some(focus_step), cancel)
+                .await?;
+            if !focus_val
+                .get("success")
+                .and_then(Value::as_bool)
+                .unwrap_or(true)
+            {
+                return Ok(BackendActionResult {
+                    ok: false,
+                    detail: focus_val
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                });
+            }
+            let val = self
+                .request_json(Method::POST, &path, Some(insert_step), cancel)
+                .await?;
+            let ok = val.get("success").and_then(Value::as_bool).unwrap_or(true);
+            let detail = val.get("error").and_then(Value::as_str).map(str::to_owned);
+            return Ok(BackendActionResult { ok, detail });
+        }
+
         let path = format!("/tabs/{}/action", url_segment(tab_id));
         let val = self
             .request_json(Method::POST, &path, Some(action_json), cancel)
@@ -1536,11 +1562,23 @@ impl PinchTabBackend {
                 .ok_or_else(|| BrowserError::Backend("empty single-step macro batch".to_owned()))?;
             return Ok(vec![self.action(tab_id, step, cancel).await?]);
         }
+        let mut expanded = Vec::with_capacity(steps.len());
+        let mut group_sizes = Vec::with_capacity(steps.len());
+        for step in steps {
+            if let Some((focus_step, insert_step)) = split_targeted_insert_text(&step) {
+                expanded.push(focus_step);
+                expanded.push(insert_step);
+                group_sizes.push(2_usize);
+            } else {
+                expanded.push(step);
+                group_sizes.push(1_usize);
+            }
+        }
         let val = self
             .request_json(
                 Method::POST,
                 "/macro",
-                Some(json!({ "tabId": tab_id, "steps": steps })),
+                Some(json!({ "tabId": tab_id, "steps": expanded })),
                 cancel,
             )
             .await?;
@@ -1550,17 +1588,53 @@ impl PinchTabBackend {
                     ok: true,
                     detail: None,
                 };
-                steps.len()
+                group_sizes.len()
             ]);
         };
-        let mut out = Vec::with_capacity(arr.len());
-        for item in arr {
-            let ok = item.get("success").and_then(Value::as_bool).unwrap_or(true);
-            let detail = item.get("error").and_then(Value::as_str).map(str::to_owned);
+        let mut out = Vec::with_capacity(group_sizes.len());
+        let mut cursor = 0_usize;
+        for span in group_sizes {
+            let mut ok = true;
+            let mut detail = None;
+            for item in arr.iter().skip(cursor).take(span) {
+                let item_ok = item.get("success").and_then(Value::as_bool).unwrap_or(true);
+                if !item_ok {
+                    ok = false;
+                    if detail.is_none() {
+                        detail = item.get("error").and_then(Value::as_str).map(str::to_owned);
+                    }
+                }
+            }
+            cursor += span;
             out.push(BackendActionResult { ok, detail });
         }
         Ok(out)
     }
+}
+
+fn split_targeted_insert_text(step: &Value) -> Option<(Value, Value)> {
+    if step.get("kind").and_then(Value::as_str) != Some("keyboard-inserttext") {
+        return None;
+    }
+    let target_ref = step.get("ref").cloned();
+    let target_selector = step.get("selector").cloned();
+    if target_ref.is_none() && target_selector.is_none() {
+        return None;
+    }
+    let mut focus = Map::new();
+    focus.insert("kind".to_owned(), json!("focus"));
+    if let Some(r) = target_ref {
+        focus.insert("ref".to_owned(), r);
+    }
+    if let Some(s) = target_selector {
+        focus.insert("selector".to_owned(), s);
+    }
+    let mut insert = Map::new();
+    insert.insert("kind".to_owned(), json!("keyboard-inserttext"));
+    if let Some(text) = step.get("text").cloned() {
+        insert.insert("text".to_owned(), text);
+    }
+    Some((Value::Object(focus), Value::Object(insert)))
 }
 
 #[derive(Serialize, Deserialize)]

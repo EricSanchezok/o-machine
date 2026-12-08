@@ -15,5 +15,6 @@ pass_env = ["DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"]
 
 [permissions]
 upcalls = ["capability", "hook", "control", "signal"]
+hook_points = ["before_infer"]
 control_provide = ["browser"]
 syscalls = ["storage"]

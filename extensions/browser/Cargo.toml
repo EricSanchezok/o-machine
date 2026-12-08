@@ -99,6 +99,7 @@ libc = { workspace = true, optional = true }
 [dev-dependencies]
 axum.workspace = true
 gateway = { workspace = true, features = ["server"] }
+host = { workspace = true, features = ["bundle"] }
 kernel.workspace = true
 storage = { workspace = true, features = ["in-memory"] }
 tempfile.workspace = true

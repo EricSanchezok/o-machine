@@ -155,3 +155,29 @@ fn domain_pattern_validation_and_untrusted_boundary_and_utf8_truncation() {
     assert!(truncated.len() <= 7 || truncated.contains("truncated"));
     assert!(std::str::from_utf8(truncated.as_bytes()).is_ok());
 }
+
+#[test]
+fn extension_manifest_declares_valid_minimal_permissions() -> TestResult {
+    let manifest = host::extension::parse_extension_manifest(include_str!("../../extension.toml"))?;
+    assert_eq!(manifest.extension.id.as_str(), "browser");
+    assert_eq!(
+        manifest.runtime.command.as_deref(),
+        Some("bin/oms-ext-browser")
+    );
+    assert_eq!(
+        manifest.runtime.cli_command.as_deref(),
+        Some("bin/om-browser")
+    );
+    let perms = manifest
+        .permissions
+        .to_permissions(manifest.extension.id.clone());
+    perms.validate()?;
+    assert!(perms.allows_upcall(proto::UpcallKind::Capability));
+    assert!(perms.allows_upcall(proto::UpcallKind::Hook));
+    assert!(perms.allows_upcall(proto::UpcallKind::Control));
+    assert!(perms.allows_upcall(proto::UpcallKind::Signal));
+    assert!(perms.allows_hook_point(proto::hook::HookPoint::BeforeInfer));
+    assert!(perms.allows_control_provide("browser"));
+    assert!(perms.allows_syscall(proto::SyscallScope::Storage));
+    Ok(())
+}

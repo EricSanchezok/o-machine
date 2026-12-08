@@ -294,13 +294,9 @@ async fn live_pinchtab_e2e_full_lifecycle() -> TestResult {
                         credential: "local_fixture".to_owned(),
                         field: SecretField::Totp,
                     },
-                    ActStep::Focus {
-                        r#ref: None,
-                        selector: Some("#note".to_owned()),
-                    },
                     ActStep::InsertText {
                         r#ref: None,
-                        selector: None,
+                        selector: Some("#note".to_owned()),
                         text: "你好世界".to_owned(),
                     },
                     ActStep::UploadBlob {
