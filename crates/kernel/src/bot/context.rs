@@ -24,9 +24,10 @@ use crate::telemetry::Telemetry;
 pub(crate) const BOT_KERNEL_PROTOCOL: &str =
     include_str!("../../prompts/bot_kernel_protocol.md").trim_ascii();
 
-/// Dependencies used when projecting or refreshing a `Bot`'s [`Context`].
+/// Dependencies used when projecting a `Bot`'s full [`Context`] at Turn start.
 pub(crate) struct BotContextBuild<'a> {
     pub(crate) record: &'a BotRecord,
+    pub(crate) actor: Actor,
     pub(crate) model: &'a ModelSpec,
     pub(crate) group_instructions: &'a [GroupInstructions],
     pub(crate) skills: &'a [SkillSummary],
@@ -42,6 +43,25 @@ pub(crate) struct BotContextBuild<'a> {
     pub(crate) now_ms: i64,
     pub(crate) cancel: &'a CancelToken,
     pub(crate) events: &'a dyn EventStore,
+    pub(crate) blobs: &'a dyn BlobStore,
+    pub(crate) telemetry: &'a dyn Telemetry,
+    pub(crate) clock: &'a dyn Clock,
+}
+
+/// Dependencies for single-track `Bot` `ctx.items` projection (shared by Turn start and
+/// mid-turn post-compaction rebuilds).
+pub(crate) struct BotItemsProjection<'a> {
+    pub(crate) record: &'a BotRecord,
+    pub(crate) actor: Actor,
+    pub(crate) model_id: &'a str,
+    pub(crate) turn_start_id: u64,
+    pub(crate) trigger_events: &'a [Event],
+    pub(crate) uncompacted_events: &'a [Event],
+    pub(crate) media_pruned_through_id: u64,
+    pub(crate) max_dynamic_bytes: usize,
+    pub(crate) now_ms: i64,
+    pub(crate) cancel: &'a CancelToken,
+    pub(crate) hooks: &'a HookRegistry,
     pub(crate) blobs: &'a dyn BlobStore,
     pub(crate) telemetry: &'a dyn Telemetry,
     pub(crate) clock: &'a dyn Clock,
@@ -68,47 +88,70 @@ pub(crate) async fn build_bot_context(params: BotContextBuild<'_>) -> Result<(Co
         params.max_static_bytes,
     );
 
-    let mut items = Vec::new();
-    push_bot_zone_b1(&mut items, params.record);
-
-    let raw_history: Vec<Event> = load_uncompacted_events(
+    let uncompacted = load_uncompacted_events(
         params.events,
         Timeline::Bot(params.record.id.as_str()),
         params.record.compacted_through_id,
     )
-    .await?
-    .into_iter()
-    .take_while(|ev| ev.id < params.turn_start_id)
-    .collect();
-
+    .await?;
+    let split = uncompacted.partition_point(|ev| ev.id < params.turn_start_id);
     let next_watermark = advance_cold_media_watermark(
-        &raw_history,
+        &uncompacted[..split],
         params.media_pruned_through_id,
         params.now_ms,
         params.media_cache_ttl_ms,
         params.media_keep_recent_turns,
         true,
     );
+
+    let items = project_bot_items(BotItemsProjection {
+        record: params.record,
+        actor: params.actor,
+        model_id: &params.model.id,
+        turn_start_id: params.turn_start_id,
+        trigger_events: params.initial_events,
+        uncompacted_events: &uncompacted,
+        media_pruned_through_id: next_watermark,
+        max_dynamic_bytes: params.max_dynamic_bytes,
+        now_ms: params.now_ms,
+        cancel: params.cancel,
+        hooks: params.hooks,
+        blobs: params.blobs,
+        telemetry: params.telemetry,
+        clock: params.clock,
+    })
+    .await;
+
+    Ok((Context { system, items }, next_watermark))
+}
+
+/// Single-track projector assembling `Bot` `ctx.items` (`Zone B1` → pre-turn history → live
+/// `BeforeInfer` `Zone 3A` → current-turn events → structural alignment) for both Turn start and
+/// mid-turn post-compaction rebuilds.
+pub(crate) async fn project_bot_items(params: BotItemsProjection<'_>) -> Vec<EventKind> {
+    let mut items = Vec::new();
+    push_bot_zone_b1(&mut items, params.record);
+
+    let split = params
+        .uncompacted_events
+        .partition_point(|ev| ev.id < params.turn_start_id);
+    let (before_turn, from_turn) = params.uncompacted_events.split_at(split);
     let protected_anchor_id = params.record.anchor.as_ref().map(|a| a.event_id);
 
-    for ev in raw_history {
-        let prune =
-            next_watermark > 0 && ev.id <= next_watermark && protected_anchor_id != Some(ev.id);
-        items.push(project_bot_event(ev, prune, params.blobs).await);
+    for ev in before_turn {
+        let prune = params.media_pruned_through_id > 0
+            && ev.id <= params.media_pruned_through_id
+            && protected_anchor_id != Some(ev.id);
+        items.push(project_bot_event(ev.clone(), prune, params.blobs).await);
     }
 
     let dynamic_parts = run_before_infer(
         params.hooks,
         BeforeInferParams {
-            actor: Actor::Bot {
-                id: params.record.id.clone(),
-                name: params.record.name.clone(),
-                role: Some(params.record.role.clone()),
-                hop: 0,
-            },
+            actor: params.actor,
             policy: Some(&params.record.policy),
-            model_id: &params.model.id,
-            initial_events: params.initial_events,
+            model_id: params.model_id,
+            initial_events: params.trigger_events,
             max_dynamic_bytes: params.max_dynamic_bytes,
             now_ms: params.now_ms,
             cancel: params.cancel,
@@ -123,32 +166,15 @@ pub(crate) async fn build_bot_context(params: BotContextBuild<'_>) -> Result<(Co
         });
     }
 
-    for ev in params.initial_events {
-        items.push(project_bot_event(ev.clone(), false, params.blobs).await);
+    for ev in from_turn {
+        let prune = params.media_pruned_through_id > 0
+            && ev.id <= params.media_pruned_through_id
+            && protected_anchor_id != Some(ev.id);
+        items.push(project_bot_event(ev.clone(), prune, params.blobs).await);
     }
 
     align_context_items(&mut items);
-    Ok((Context { system, items }, next_watermark))
-}
-
-/// Rebuilds `ctx.items` in-place after step-synchronous compaction updates `record`.
-pub(crate) async fn rebuild_bot_items_after_compaction(
-    items: &mut Vec<EventKind>,
-    record: &BotRecord,
-    remaining_events: &[Event],
-    media_pruned_through_id: u64,
-    blobs: &dyn BlobStore,
-) {
-    items.clear();
-    push_bot_zone_b1(items, record);
-    let protected_anchor_id = record.anchor.as_ref().map(|a| a.event_id);
-    for ev in remaining_events {
-        let prune = media_pruned_through_id > 0
-            && ev.id <= media_pruned_through_id
-            && protected_anchor_id != Some(ev.id);
-        items.push(project_bot_event(ev.clone(), prune, blobs).await);
-    }
-    align_context_items(items);
+    items
 }
 
 fn push_bot_zone_b1(items: &mut Vec<EventKind>, record: &BotRecord) {

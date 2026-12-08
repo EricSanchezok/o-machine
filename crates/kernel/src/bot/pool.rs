@@ -21,7 +21,9 @@ use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 
 use crate::bot::compactor::{BotCompactionDeps, compact_bot_now, maybe_compact_bot};
-use crate::bot::context::{BotContextBuild, build_bot_context};
+use crate::bot::context::{
+    BotContextBuild, BotItemsProjection, build_bot_context, project_bot_items,
+};
 use crate::cancel::CancelToken;
 use crate::capability::{Caller, CapabilityRegistry, RunBudget};
 use crate::clock::Clock;
@@ -1009,17 +1011,14 @@ impl BotPool {
             .oracle
             .model(bot_model)
             .unwrap_or_else(|| ModelSpec::fallback(bot_model));
-        let mut host = BotTurnHost {
-            pool: self,
-            cfg: Arc::clone(&cfg),
-            actor_id: format!("bot:{bot_id}"),
+        let mut host = BotTurnHost::new(
+            self,
+            Arc::clone(&cfg),
             turn_id,
             record,
-            current_hop: 0,
-            max_context_tokens: model_spec.max_context_tokens,
-            media_pruned_through_id: 0,
-            turn_abort: turn_abort.clone(),
-        };
+            model_spec.max_context_tokens,
+            turn_abort.clone(),
+        );
 
         let initial_events = host.persist_envelopes(initial_envelopes).await?;
         if initial_events.is_empty() {
@@ -1027,7 +1026,8 @@ impl BotPool {
                 partial_event: None,
             });
         }
-        let turn_start_id = initial_events.first().map_or(u64::MAX, |e| e.id);
+        host.turn_start_id = initial_events.first().map_or(u64::MAX, |e| e.id);
+        host.turn_user_events = initial_events;
         let group_instructions = self
             .capabilities
             .bot_group_instructions_for(&host.record.policy);
@@ -1035,6 +1035,7 @@ impl BotPool {
 
         let (mut ctx, next_media_watermark) = build_bot_context(BotContextBuild {
             record: &host.record,
+            actor: host.actor(),
             model: &model_spec,
             group_instructions: &group_instructions,
             skills: &skills,
@@ -1045,8 +1046,8 @@ impl BotPool {
             media_pruned_through_id: self.media_watermark(bot_id),
             media_cache_ttl_ms: i64::try_from(cfg.media_cache_ttl.as_millis()).unwrap_or(i64::MAX),
             media_keep_recent_turns: cfg.media_keep_recent_turns,
-            turn_start_id,
-            initial_events: &initial_events,
+            turn_start_id: host.turn_start_id,
+            initial_events: &host.turn_user_events,
             now_ms: self.clock.now_ms(),
             cancel: turn_abort,
             events: self.events.as_ref(),
@@ -1493,10 +1494,36 @@ struct BotTurnHost<'a> {
     current_hop: u8,
     max_context_tokens: usize,
     media_pruned_through_id: u64,
+    turn_start_id: u64,
+    turn_user_events: Vec<Event>,
     turn_abort: CancelToken,
 }
 
-impl BotTurnHost<'_> {
+impl<'a> BotTurnHost<'a> {
+    fn new(
+        pool: &'a BotPool,
+        cfg: Arc<LiveConfigSnapshot>,
+        turn_id: u64,
+        record: BotRecord,
+        max_context_tokens: usize,
+        turn_abort: CancelToken,
+    ) -> Self {
+        let actor_id = format!("bot:{}", record.id);
+        Self {
+            pool,
+            cfg,
+            actor_id,
+            turn_id,
+            record,
+            current_hop: 0,
+            max_context_tokens,
+            media_pruned_through_id: 0,
+            turn_start_id: u64::MAX,
+            turn_user_events: Vec::new(),
+            turn_abort,
+        }
+    }
+
     fn actor(&self) -> Actor {
         Actor::Bot {
             id: self.record.id.clone(),
@@ -1504,6 +1531,50 @@ impl BotTurnHost<'_> {
             role: Some(self.record.role.clone()),
             hop: self.current_hop,
         }
+    }
+
+    fn build_compaction_deps<'b>(
+        pool: &'b BotPool,
+        cfg: &'b LiveConfigSnapshot,
+        max_context_tokens: usize,
+        watermark_pct: u8,
+        min_recent_steps: usize,
+    ) -> BotCompactionDeps<'b> {
+        BotCompactionDeps {
+            model: cfg.resolved_bot_model(),
+            max_context_tokens,
+            watermark_pct,
+            min_recent_steps,
+            infer: &pool.infer,
+            events: pool.events.as_ref(),
+            bots: pool.bots.as_ref(),
+            telemetry: pool.telemetry.as_ref(),
+            clock: pool.clock.as_ref(),
+        }
+    }
+
+    async fn project_items(
+        &self,
+        uncompacted_events: &[Event],
+        cancel: &CancelToken,
+    ) -> Vec<EventKind> {
+        project_bot_items(BotItemsProjection {
+            record: &self.record,
+            actor: self.actor(),
+            model_id: self.cfg.resolved_bot_model(),
+            turn_start_id: self.turn_start_id,
+            trigger_events: &self.turn_user_events,
+            uncompacted_events,
+            media_pruned_through_id: self.media_pruned_through_id,
+            max_dynamic_bytes: self.cfg.max_dynamic_hook_bytes,
+            now_ms: self.pool.clock.now_ms(),
+            cancel,
+            hooks: self.pool.hooks.as_ref(),
+            blobs: self.pool.blobs.as_ref(),
+            telemetry: self.pool.telemetry.as_ref(),
+            clock: self.pool.clock.as_ref(),
+        })
+        .await
     }
 
     fn publish_stream(&self, build: impl FnOnce() -> StreamFrame) {
@@ -1629,7 +1700,8 @@ impl TurnHost for BotTurnHost<'_> {
     ) -> Result<()> {
         let events = self.persist_envelopes(envelopes).await?;
         for ev in events {
-            ctx.items.push(ev.kind);
+            ctx.items.push(ev.kind.clone());
+            self.turn_user_events.push(ev);
         }
         Ok(())
     }
@@ -1645,59 +1717,45 @@ impl TurnHost for BotTurnHost<'_> {
         Ok(())
     }
 
-    async fn maybe_compact_after_step(&mut self, usage: &Usage, ctx: &mut Context) -> Result<()> {
-        if let Err(err) = maybe_compact_bot(
-            BotCompactionDeps {
-                model: self.cfg.resolved_bot_model(),
-                max_context_tokens: self.max_context_tokens,
-                watermark_pct: self.cfg.bot_compaction_watermark_pct,
-                min_recent_steps: self.cfg.bot_min_recent_steps,
-                media_pruned_through_id: self.media_pruned_through_id,
-                infer: &self.pool.infer,
-                events: self.pool.events.as_ref(),
-                bots: self.pool.bots.as_ref(),
-                blobs: self.pool.blobs.as_ref(),
-                telemetry: self.pool.telemetry.as_ref(),
-                clock: self.pool.clock.as_ref(),
-            },
-            &mut self.record,
-            usage,
-            ctx,
-            &self.turn_abort,
-        )
-        .await
-        {
-            tracing::warn!(
-                bot_id = %self.record.id,
-                error = %err,
-                "post-step bot compaction failed; keeping committed turn intact"
-            );
+    async fn maybe_compact_after_step(
+        &mut self,
+        usage: &Usage,
+        ctx: Option<&mut Context>,
+    ) -> Result<()> {
+        let deps = Self::build_compaction_deps(
+            self.pool,
+            &self.cfg,
+            self.max_context_tokens,
+            self.cfg.bot_compaction_watermark_pct,
+            self.cfg.bot_min_recent_steps,
+        );
+        match maybe_compact_bot(deps, &mut self.record, usage, &self.turn_abort).await {
+            Ok(Some(remaining)) => {
+                if let Some(ctx) = ctx {
+                    ctx.items = self.project_items(&remaining, &self.turn_abort).await;
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    bot_id = %self.record.id,
+                    error = %err,
+                    "post-step bot compaction failed; keeping committed turn intact"
+                );
+            }
         }
         Ok(())
     }
 
     async fn emergency_compact(&mut self, ctx: &mut Context, cancel: &CancelToken) -> Result<bool> {
-        match compact_bot_now(
-            BotCompactionDeps {
-                model: self.cfg.resolved_bot_model(),
-                max_context_tokens: self.max_context_tokens,
-                watermark_pct: 100,
-                min_recent_steps: 1,
-                media_pruned_through_id: self.media_pruned_through_id,
-                infer: &self.pool.infer,
-                events: self.pool.events.as_ref(),
-                bots: self.pool.bots.as_ref(),
-                blobs: self.pool.blobs.as_ref(),
-                telemetry: self.pool.telemetry.as_ref(),
-                clock: self.pool.clock.as_ref(),
-            },
-            &mut self.record,
-            ctx,
-            cancel,
-        )
-        .await
-        {
-            Ok(applied) => Ok(applied),
+        let deps =
+            Self::build_compaction_deps(self.pool, &self.cfg, self.max_context_tokens, 100, 1);
+        match compact_bot_now(deps, &mut self.record, cancel).await {
+            Ok(Some(remaining)) => {
+                ctx.items = self.project_items(&remaining, cancel).await;
+                Ok(true)
+            }
+            Ok(None) => Ok(false),
             Err(KernelError::Cancelled) => Err(KernelError::Cancelled),
             Err(err) => {
                 self.pool.telemetry.record(TelemetryEntry::Trace {

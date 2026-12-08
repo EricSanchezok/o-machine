@@ -66,7 +66,15 @@ pub(crate) trait TurnHost: Send + Sync {
 
     /// Optional proactive step-boundary compaction check (e.g. `Bot` checks 75% watermark after
     /// healthy steps; Foreground compacts asynchronously after turn completion).
-    async fn maybe_compact_after_step(&mut self, _usage: &Usage, _ctx: &mut Context) -> Result<()> {
+    ///
+    /// `ctx` is `Some` when another step in the current Turn will follow (so `ctx.items` must be
+    /// re-projected with fresh `BeforeInfer` context), and `None` when the Turn has already
+    /// completed and `ctx` is about to be dropped.
+    async fn maybe_compact_after_step(
+        &mut self,
+        _usage: &Usage,
+        _ctx: Option<&mut Context>,
+    ) -> Result<()> {
         Ok(())
     }
 
@@ -236,7 +244,8 @@ pub(crate) async fn run_turn<H: TurnHost>(
         }
 
         drain_and_commit_envelopes(host, ctx, inbox).await?;
-        host.maybe_compact_after_step(&outcome.usage, ctx).await?;
+        host.maybe_compact_after_step(&outcome.usage, Some(ctx))
+            .await?;
     }
 }
 
@@ -255,10 +264,10 @@ async fn finish_no_call_step<H: TurnHost>(
                 reason,
             });
         }
-        host.maybe_compact_after_step(usage, ctx).await?;
+        host.maybe_compact_after_step(usage, Some(ctx)).await?;
         return Ok(None);
     }
-    host.maybe_compact_after_step(usage, ctx).await?;
+    host.maybe_compact_after_step(usage, None).await?;
     Ok(Some(TurnOutcome::Completed {
         final_event: assistant_event,
     }))

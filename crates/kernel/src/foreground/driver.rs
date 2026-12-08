@@ -21,7 +21,8 @@ use crate::clock::Clock;
 use crate::error::{KernelError, Result};
 use crate::foreground::compactor::ForegroundCompactor;
 use crate::foreground::context::{
-    ForegroundContextBuild, build_foreground_context, rebuild_foreground_items_after_compaction,
+    ForegroundContextBuild, ForegroundItemsProjection, build_foreground_context,
+    project_foreground_items,
 };
 use crate::gateway::{Gateway, pending_channel_key};
 use crate::hook::HookRegistry;
@@ -233,10 +234,13 @@ impl ForegroundDriver {
             max_context_tokens: model_spec.max_context_tokens,
             last_used_tokens: 0,
             media_pruned_through_id: 0,
+            turn_start_id: u64::MAX,
+            turn_user_events: Vec::new(),
         };
 
         let initial_events = host.persist_envelopes(initial_envelopes).await?;
-        let turn_start_id = initial_events.first().map_or(u64::MAX, |e| e.id);
+        host.turn_start_id = initial_events.first().map_or(u64::MAX, |e| e.id);
+        host.turn_user_events = initial_events;
         let compaction = self.compactor.load().await?;
         let bot_claims = self.capabilities.bot_group_claims();
         let skills = self.skills.list_summaries();
@@ -254,8 +258,8 @@ impl ForegroundDriver {
             media_pruned_through_id: self.media_pruned_through_id.load(Ordering::Acquire),
             media_cache_ttl_ms,
             media_keep_recent_turns: cfg.media_keep_recent_turns,
-            turn_start_id,
-            initial_events: &initial_events,
+            turn_start_id: host.turn_start_id,
+            initial_events: &host.turn_user_events,
             hooks: self.hooks.as_ref(),
             max_dynamic_bytes: cfg.max_dynamic_hook_bytes,
             active_sources: &active_sources,
@@ -311,6 +315,8 @@ struct ForegroundTurnHost<'a> {
     max_context_tokens: usize,
     last_used_tokens: u64,
     media_pruned_through_id: u64,
+    turn_start_id: u64,
+    turn_user_events: Vec<Event>,
 }
 
 impl ForegroundTurnHost<'_> {
@@ -415,7 +421,8 @@ impl TurnHost for ForegroundTurnHost<'_> {
     ) -> Result<()> {
         let events = self.persist_envelopes(envelopes).await?;
         for ev in events {
-            ctx.items.push(ev.kind);
+            ctx.items.push(ev.kind.clone());
+            self.turn_user_events.push(ev);
         }
         Ok(())
     }
@@ -436,14 +443,26 @@ impl TurnHost for ForegroundTurnHost<'_> {
             .compact_now(&self.cfg.default_model, self.max_context_tokens, cancel)
             .await
         {
-            Ok(Some(compaction)) => {
-                rebuild_foreground_items_after_compaction(
-                    &mut ctx.items,
-                    &compaction,
-                    self.media_pruned_through_id,
-                    self.driver.events.as_ref(),
-                )
-                .await?;
+            Ok(Some((compaction, remaining))) => {
+                let active_sources = self.driver.gateway.active_sources();
+                let bots_roster = self.driver.bots.roster_snapshot();
+                ctx.items = project_foreground_items(ForegroundItemsProjection {
+                    compaction: Some(&compaction),
+                    model_id: &self.cfg.default_model,
+                    turn_start_id: self.turn_start_id,
+                    trigger_events: &self.turn_user_events,
+                    uncompacted_events: &remaining,
+                    media_pruned_through_id: self.media_pruned_through_id,
+                    max_dynamic_bytes: self.cfg.max_dynamic_hook_bytes,
+                    active_sources: &active_sources,
+                    bots_roster: &bots_roster,
+                    now_ms: self.driver.clock.now_ms(),
+                    cancel,
+                    hooks: self.driver.hooks.as_ref(),
+                    telemetry: self.driver.telemetry.as_ref(),
+                    clock: self.driver.clock.as_ref(),
+                })
+                .await;
                 Ok(true)
             }
             Ok(None) => Ok(false),

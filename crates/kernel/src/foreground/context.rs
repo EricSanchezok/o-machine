@@ -51,6 +51,25 @@ pub(crate) struct ForegroundContextBuild<'a> {
     pub(crate) clock: &'a dyn Clock,
 }
 
+/// Input bundle for single-track Foreground `ctx.items` projection (shared by Turn start and
+/// Stage-1 `emergency_compact` rebuilds).
+pub(crate) struct ForegroundItemsProjection<'a> {
+    pub(crate) compaction: Option<&'a ForegroundCompaction>,
+    pub(crate) model_id: &'a str,
+    pub(crate) turn_start_id: u64,
+    pub(crate) trigger_events: &'a [Event],
+    pub(crate) uncompacted_events: &'a [Event],
+    pub(crate) media_pruned_through_id: u64,
+    pub(crate) max_dynamic_bytes: usize,
+    pub(crate) active_sources: &'a [Source],
+    pub(crate) bots_roster: &'a [BotSummary],
+    pub(crate) now_ms: i64,
+    pub(crate) cancel: &'a CancelToken,
+    pub(crate) hooks: &'a HookRegistry,
+    pub(crate) telemetry: &'a dyn Telemetry,
+    pub(crate) clock: &'a dyn Clock,
+}
+
 /// Projects Foreground's 4-zone, 7-slot [`Context`] and returns the updated monotonic
 /// `media_pruned_through_id` watermark.
 pub(crate) async fn build_foreground_context(
@@ -69,6 +88,46 @@ pub(crate) async fn build_foreground_context(
         params.max_static_bytes,
     );
 
+    let since_id = params.compaction.map_or(0, |c| c.compacted_through_id);
+    let uncompacted =
+        load_uncompacted_events(params.events, Timeline::Foreground, since_id).await?;
+    let split = uncompacted.partition_point(|ev| ev.id < params.turn_start_id);
+    let next_watermark = advance_cold_media_watermark(
+        &uncompacted[..split],
+        params.media_pruned_through_id,
+        params.now_ms,
+        params.media_cache_ttl_ms,
+        params.media_keep_recent_turns,
+        false,
+    );
+
+    let items = project_foreground_items(ForegroundItemsProjection {
+        compaction: params.compaction,
+        model_id: &params.model.id,
+        turn_start_id: params.turn_start_id,
+        trigger_events: params.initial_events,
+        uncompacted_events: &uncompacted,
+        media_pruned_through_id: next_watermark,
+        max_dynamic_bytes: params.max_dynamic_bytes,
+        active_sources: params.active_sources,
+        bots_roster: params.bots_roster,
+        now_ms: params.now_ms,
+        cancel: params.cancel,
+        hooks: params.hooks,
+        telemetry: params.telemetry,
+        clock: params.clock,
+    })
+    .await;
+
+    Ok((Context { system, items }, next_watermark))
+}
+
+/// Single-track projector assembling Foreground `ctx.items` (`Zone 1` → pre-turn history → live
+/// `BeforeInfer` `Zone 3A` → `<runtime_snapshot>` → current-turn events → structural alignment)
+/// for both Turn start and Stage-1 `emergency_compact` rebuilds.
+pub(crate) async fn project_foreground_items(
+    params: ForegroundItemsProjection<'_>,
+) -> Vec<EventKind> {
     let mut items = Vec::new();
 
     if let Some(comp) = params.compaction
@@ -78,25 +137,16 @@ pub(crate) async fn build_foreground_context(
         items.push(summary_item);
     }
 
-    let since_id = params.compaction.map_or(0, |c| c.compacted_through_id);
-    let history: Vec<Event> =
-        load_uncompacted_events(params.events, Timeline::Foreground, since_id)
-            .await?
-            .into_iter()
-            .take_while(|ev| ev.id < params.turn_start_id)
-            .collect();
+    let split = params
+        .uncompacted_events
+        .partition_point(|ev| ev.id < params.turn_start_id);
+    let (before_turn, from_turn) = params.uncompacted_events.split_at(split);
 
-    let next_watermark = advance_cold_media_watermark(
-        &history,
-        params.media_pruned_through_id,
-        params.now_ms,
-        params.media_cache_ttl_ms,
-        params.media_keep_recent_turns,
-        false,
-    );
-
-    for ev in history {
-        items.push(project_foreground_event(ev, next_watermark));
+    for ev in before_turn {
+        items.push(project_foreground_event(
+            ev.clone(),
+            params.media_pruned_through_id,
+        ));
     }
 
     let dynamic_parts = run_before_infer(
@@ -104,8 +154,8 @@ pub(crate) async fn build_foreground_context(
         BeforeInferParams {
             actor: Actor::Foreground,
             policy: None,
-            model_id: &params.model.id,
-            initial_events: params.initial_events,
+            model_id: params.model_id,
+            initial_events: params.trigger_events,
             max_dynamic_bytes: params.max_dynamic_bytes,
             now_ms: params.now_ms,
             cancel: params.cancel,
@@ -131,38 +181,15 @@ pub(crate) async fn build_foreground_context(
         ))],
     });
 
-    for ev in params.initial_events {
-        items.push(project_foreground_event(ev.clone(), 0));
+    for ev in from_turn {
+        items.push(project_foreground_event(
+            ev.clone(),
+            params.media_pruned_through_id,
+        ));
     }
 
     align_context_items(&mut items);
-    Ok((Context { system, items }, next_watermark))
-}
-
-/// Rebuilds Foreground `ctx.items` in-place after synchronous emergency compaction updates `compaction`.
-pub(crate) async fn rebuild_foreground_items_after_compaction(
-    items: &mut Vec<EventKind>,
-    compaction: &ForegroundCompaction,
-    media_pruned_through_id: u64,
-    events: &dyn EventStore,
-) -> Result<()> {
-    let remaining = load_uncompacted_events(
-        events,
-        Timeline::Foreground,
-        compaction.compacted_through_id,
-    )
-    .await?;
-    items.clear();
-    if compaction.compacted_through_id > 0
-        && let Some(summary_item) = archived_summary_event(&compaction.summary)
-    {
-        items.push(summary_item);
-    }
-    for ev in remaining {
-        items.push(project_foreground_event(ev, media_pruned_through_id));
-    }
-    align_context_items(items);
-    Ok(())
+    items
 }
 
 fn build_foreground_system_zone(

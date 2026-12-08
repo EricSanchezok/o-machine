@@ -8,6 +8,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use proto::event::Event;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::task::JoinSet;
@@ -138,13 +139,14 @@ impl ForegroundCompactor {
     }
 
     /// Runs a synchronous emergency compaction (retaining at least 1 recent `User` group) for
-    /// Stage-1 `ContextOverflow` self-healing after draining any in-flight background compaction.
+    /// Stage-1 `ContextOverflow` self-healing after draining any in-flight background compaction,
+    /// returning the updated compaction checkpoint alongside the surviving uncompacted events.
     pub(crate) async fn compact_now(
         &self,
         model: &str,
         max_context_tokens: usize,
         cancel: &CancelToken,
-    ) -> Result<Option<ForegroundCompaction>> {
+    ) -> Result<Option<(ForegroundCompaction, Vec<Event>)>> {
         self.drain().await;
         self.run_once(model, 1, max_context_tokens, cancel).await
     }
@@ -167,7 +169,7 @@ impl ForegroundCompactor {
         min_recent_groups: usize,
         max_context_tokens: usize,
         cancel: &CancelToken,
-    ) -> Result<Option<ForegroundCompaction>> {
+    ) -> Result<Option<(ForegroundCompaction, Vec<Event>)>> {
         let current = self.load().await?;
         let prev_cursor = current.as_ref().map_or(0, |c| c.compacted_through_id);
         let prev_summary = current.as_ref().map(|c| c.summary.as_str());
@@ -223,7 +225,7 @@ impl ForegroundCompactor {
                 }),
                 created_at: self.clock.now_ms(),
             });
-            Ok(Some(next))
+            Ok(Some((next, events[cut_len..].to_vec())))
         } else {
             Ok(None)
         }
