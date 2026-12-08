@@ -575,7 +575,7 @@ async fn live_http_scoped_extension_pairing_enforces_exact_permissions() -> Test
             proto::Bytes::from_static(b"ok"),
         ))
         .await?;
-    assert!(!receipt.id.as_str().is_empty());
+    assert_ne!(receipt.id.as_str(), "");
     assert!(matches!(
         node_client.connect_data("cli").await,
         Err(GatewayError::Forbidden(_))
