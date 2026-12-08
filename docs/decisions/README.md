@@ -88,3 +88,4 @@ A decision starts `Proposed`. Once implemented, its status becomes `Accepted` an
 - [0018 — Orthogonal `event.append` with Turn-boundary locking and first-class `Signal::TokenRevoked`](0018-passive-event-append-and-token-revocation-signals.md)
 - [0019 — Unified semantic capability error architecture](0019-semantic-capability-error-architecture.md)
 - [0020 — Standalone `extensions/scheduler` architecture: event-driven SQLite engine, exposure-split tools, default-ON proactive Heartbeat, and full-client Control API](0020-scheduler-extension-architecture.md)
+- [0021 — Standalone `extensions/realtime` control broker over official pure-Rust `livekit-api`, dual-sync Floor Control, and zero-media microkernel boundary](0021-realtime-extension-architecture.md)
