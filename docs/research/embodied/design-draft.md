@@ -50,7 +50,7 @@ flowchart TB
 
     subgraph EXT["om-ext-embodied（通用大小脑运行时 · 100% 领域无关）"]
         REG["Cerebellum Registry\n多远程小脑注册表 · 隔离 Vault · 路由与降级"]
-        COORD["Session Coordinator\n单写者租约 · Arm 锁 · directive_rev · S1/S2 仲裁"]
+        COORD["Session Coordinator\n单写者租约 · 安全锁 · directive_rev · S1/S2 仲裁"]
         LOOP["Cerebellum Loop (1–20 Hz)\n单飞背压 · 滞回防抖 · 异步决策流水线"]
         GATE["Escalation Gate\n联合上报 · 置信度/熵门控 · 冷却去抖"]
         REC["Flight Recorder\n轻量环形黑匣子轨迹（排错与回放）"]
@@ -90,35 +90,35 @@ flowchart TB
 | **L3 `Foreground`** | 唯一人类对话入口与主线记忆；指派/回收 Embodied Bot；显式 `send` 对人发声。 | 不高频介入实时控制；不被细碎 tick 刷屏。 |
 | **L2 慢大脑（`Bot`）** | 1. 编写与更新 `Directive` 指令卡；<br />2. 调用 Body 注册的**低频精确事务工具**（`domain_tools`，如合成配方、存取容器、发环境消息、设备回充/标定等需要复杂推理/精确参数的动作）；<br />3. 处理小脑上报的异常/阶段完成；<br />4. 按任务决定是否覆盖切换小脑。 | 严禁把高频物理微动作（如单步移动、逐帧转向、单次攻击、关节微调）暴露成大脑工具；严禁靠大脑轮询 `observe` 驱动实时循环。 |
 | **L1 快小脑（扩展 + 远程 API）** | 1. 在 `Directive` 约束下，将 Body 推送的实时原子感知帧持续映射为当拍动作；<br />2. 消化常规局部权衡与临场环境线索；<br />3. 联合判定何时停止/上报大脑；<br />4. 维护执行滞回防止动作震荡。 | 严禁擅改长期目标；严禁持有跨天记忆；严禁代替 `Foreground` 与主人对话。 |
-| **L0 脊髓与本体（`Body Adapter`）** | 1. 20–1000 Hz 连续运动控制（寻路/伺服/插值）；<br />2. **本地物理安全底线与断连 Watchdog**（不依赖云端或扩展存活）；<br />3. 原子化感知投影与物理合法候选生成；<br />4. 声明自身安全锁要求（`require_arm`）、动作/观测 Schema 与领域工具。 | 严禁在 Body 中写死高阶开放任务逻辑；严禁假设网络永不断连。 |
+| **L0 脊髓与本体（`Body Adapter`）** | 1. 20–1000 Hz 连续运动控制（寻路/伺服/插值）；<br />2. **本地物理安全底线与断连 Watchdog**（不依赖云端或扩展存活）；<br />3. 原子化感知投影与物理合法候选生成；<br />4. 声明自身安全锁要求（`require_safety_unlock`）、动作/观测 Schema 与领域工具。 | 严禁在 Body 中写死高阶开放任务逻辑；严禁假设网络永不断连。 |
 
-### 2.3 Body 会话状态机（含显式 Arm 锁机制）
+### 2.3 Body 会话状态机（含显式安全锁机制）
 
-底座提供统一的 **Arm（使能锁）机制**，但不替下游决定是否启用：Body 在 `body.handshake` 声明 `require_arm: bool`（Operator 亦可在配置中强制覆写为 `true`）。当 `require_arm == false` 时，`attach` 后直接进入 `ArmedIdle`；当 `require_arm == true` 时，必须经过人工/控制面显式 `embodied.body.arm` 解锁后才允许启动小脑或运动类指令。
+底座提供统一的 **安全锁（Safety Lock）机制**，但不替下游决定是否启用：Body 在 `body.handshake` 声明 `require_safety_unlock: bool`（Operator 亦可在配置中强制覆写为 `true`）。当 `require_safety_unlock == false` 时，`attach` 后直接进入 `ReadyIdle`；当 `require_safety_unlock == true` 时，必须经过人工/控制面显式 `embodied.body.unlock` 解锁后才允许启动小脑或运动类指令。
 
 ```mermaid
 stateDiagram-v2
     [*] --> Detached: Body 握手上线
-    Detached --> UnarmedIdle: Bot attach (require_arm == true)
-    Detached --> ArmedIdle: Bot attach (require_arm == false)
-    UnarmedIdle --> ArmedIdle: 人工/控制面显式 arm 解锁
-    ArmedIdle --> UnarmedIdle: 人工/控制面 disarm 上锁
-    ArmedIdle --> CerebellumActive: Bot set_directive (且已绑定小脑)
-    ArmedIdle --> BrainToolActive: Bot 调用 Body 领域工具
+    Detached --> SafetyLocked: Bot attach (require_safety_unlock == true)
+    Detached --> ReadyIdle: Bot attach (require_safety_unlock == false)
+    SafetyLocked --> ReadyIdle: 人工/控制面显式 unlock 解锁
+    ReadyIdle --> SafetyLocked: 人工/控制面 lock 上锁
+    ReadyIdle --> CerebellumActive: Bot set_directive (且已绑定小脑)
+    ReadyIdle --> BrainToolActive: Bot 调用 Body 领域工具
     CerebellumActive --> BrainToolActive: Bot 调用 Body 领域工具\n(暂挂 S1 普通输出，保留危险监测)
     BrainToolActive --> CerebellumActive: 工具完成且 Directive 仍有效
-    BrainToolActive --> ArmedIdle: 工具完成且无有效 Directive
-    CerebellumActive --> ArmedIdle: Bot stop / Directive 终止
+    BrainToolActive --> ReadyIdle: 工具完成且无有效 Directive
+    CerebellumActive --> ReadyIdle: Bot stop / Directive 终止
     CerebellumActive --> EmergencyHold: Body 紧急事件或小脑 Urgent 停机
     BrainToolActive --> EmergencyHold: Body 紧急事件(取消在途工具 CancelToken)
-    EmergencyHold --> UnarmedIdle: 解除险情 (require_arm == true)
-    EmergencyHold --> ArmedIdle: 解除险情 (require_arm == false)
+    EmergencyHold --> SafetyLocked: 解除险情 (require_safety_unlock == true)
+    EmergencyHold --> ReadyIdle: 解除险情 (require_safety_unlock == false)
     CerebellumActive --> PausedByHuman: 人工急停或 realtime Floor Control 接管
     BrainToolActive --> PausedByHuman: 人工接管
-    PausedByHuman --> UnarmedIdle: 人工交还 (require_arm == true)
-    PausedByHuman --> ArmedIdle: 人工交还 (require_arm == false)
-    UnarmedIdle --> Detached: Bot detach / Bot Closed
-    ArmedIdle --> Detached: Bot detach / Bot Closed
+    PausedByHuman --> SafetyLocked: 人工交还 (require_safety_unlock == true)
+    PausedByHuman --> ReadyIdle: 人工交还 (require_safety_unlock == false)
+    SafetyLocked --> Detached: Bot detach / Bot Closed
+    ReadyIdle --> Detached: Bot detach / Bot Closed
     Detached --> [*]: Body 离线并超出宽限期
 ```
 
@@ -316,12 +316,12 @@ stateDiagram-v2
 
 | 原语 | 方向 | 语义与关键字段 |
 | --- | --- | --- |
-| **1. `body.handshake`** | Body ⇄ Ext | Body 声明自描述清单：`protocol_version: "om-body/0-alpha"`、`body_id`、`display_name`、`kind_label`（仅展示用，核心逻辑不分支）、`supported_action_modes`、`observation_schema?`、`action_space_spec?`（连续模式必填：各维名称/单位/范围/坐标系）、`directive_params_schema?`、`cameras[]`、`decision_axes[]`、`escalation_codes[]`、`domain_tools: Vec<CapabilitySpec>`（遵循 `additionalProperties: false`）、`skills[]`、**`require_arm: bool`**、**`watchdog_ms: Option<u64>`**、`hysteresis_hint?`、`max_hz`。Ext 回传协商结果：`negotiated_vision: bool`、`negotiated_max_hz`、`heartbeat_ms`。 |
+| **1. `body.handshake`** | Body ⇄ Ext | Body 声明自描述清单：`protocol_version: "om-body/0-alpha"`、`body_id`、`display_name`、`kind_label`（仅展示用，核心逻辑不分支）、`supported_action_modes`、`observation_schema?`、`action_space_spec?`（连续模式必填：各维名称/单位/范围/坐标系）、`directive_params_schema?`、`cameras[]`、`decision_axes[]`、`escalation_codes[]`、`domain_tools: Vec<CapabilitySpec>`（遵循 `additionalProperties: false`）、`skills[]`、**`require_safety_unlock: bool`**、**`watchdog_ms: Option<u64>`**、`hysteresis_hint?`、`max_hz`。Ext 回传协商结果：`negotiated_vision: bool`、`negotiated_max_hz`、`heartbeat_ms`。 |
 | **2. `body.perception`（推流）/ `body.sense`（原子拉取）** | Body → Ext（推）<br />Ext → Body（按需拉） | **同 tick 原子快照**：`seq`、`ts_ms`、`summary_text`、`state`、`tensors[]`、`frames[]`（仅在 `negotiated_vision == true` 或 `sense(include_vision=true)` 时携带）、`cues[]`（只读环境感官线索）、`active_execution`、以及离散模式下的 **`options[]`（与 state 严格同 tick，彻底消除 TOCTOU 与双重 RTT！）**。高频推流严格 Latest-Wins，接收端丢弃 `seq <= last_seq`。 |
 | **3. `body.execute`** | Ext → Body | 下发小脑决策：`directive_rev`、`seq`、`valid_until_ms`，负载为 `Discrete { option_id, axis_choices?, params? }` 或 `ActionChunk { chunk_id, dt_ms, action_space_id, steps }`。Body 校验 `seq` 单调、未超 `valid_until_ms` 且处于安全限幅后交本地 S0 执行，返回 `accepted \| stale_dropped \| safety_rejected`。 |
 | **4. `body.stop`** | Ext → Body | `mode: SoftPause \| EmergencyHold`、`directive_rev`、`reason`。清空在途队列并令本体进入安全停机态。 |
 | **5. `body.invoke_tool`** | Ext → Body | 透传大脑调用的 System-2 精确领域工具：`call_id`、`tool_name`、`args`、`timeout_ms`。支持双向 `body.tool_progress`（映射 O-Machine `CapabilityProgress`）与 `body.tool_cancel`（联动 `CancelToken`），返回无损 `CapabilityOutput { parts, is_error }`（支持引用 Binary 帧转存 `/v1/blobs`）。 |
-| **6. `body.event`** | Body → Ext | 异步硬事件流：`Emergency { code, summary, frame_id? }`、`Alert { code, urgency, summary, frame_id? }`、`HumanTakeover { active, holder? }`、`ArmStateChanged { armed, reason }`、`ExecutionStuck { action_id, elapsed_ms }`。 |
+| **6. `body.event`** | Body → Ext | 异步硬事件流：`Emergency { code, summary, frame_id? }`、`Alert { code, urgency, summary, frame_id? }`、`HumanTakeover { active, holder? }`、`SafetyLockChanged { locked, reason }`、`ExecutionStuck { action_id, elapsed_ms }`。 |
 
 ### 4.3 方案 A 领域工具挂载与防缓存抖动机制
 
@@ -377,9 +377,9 @@ syscalls = ["storage", "secrets", "bot_control"]
 ### 5.3 Control Plane (`embodied.*`) 与伴生 CLI (`om-embodied`)
 
 - **小脑注册表**：`embodied.cerebellum.{list, upsert, remove, test}`（`om-embodied cerebellum add/list/test/remove`）
-- **Body 管理与安全控制**：`embodied.body.{list, register, remove, bind_cerebellum, token_create, token_revoke, arm, disarm, detach}`（`om-embodied body list/bind/token/arm/disarm`）
+- **Body 管理与安全控制**：`embodied.body.{list, register, remove, bind_cerebellum, token_create, token_revoke, unlock, lock, detach}`（`om-embodied body list/bind/token/unlock/lock`）
 - **运维、急停与黑匣子**：`embodied.status`、`embodied.session.inspect`、`embodied.session.trace`（读取环形黑匣子轨迹）、`embodied.session.emergency_stop`（人类最高优先级 Kill-Switch）
-- **自定义信号（`signal_emit = ["embodied"]`）**：`embodied.body.online`、`embodied.body.offline`、`embodied.session.escalated`、`embodied.session.emergency`、`embodied.session.arm_changed`
+- **自定义信号（`signal_emit = ["embodied"]`）**：`embodied.body.online`、`embodied.body.offline`、`embodied.session.escalated`、`embodied.session.emergency`、`embodied.session.safety_lock_changed`
 
 ---
 
@@ -399,7 +399,7 @@ syscalls = ["storage", "secrets", "bot_control"]
    - `directive_rev` 迟到响应丢弃（模拟慢网络回包晚于 `stop` / 新 `set_directive`）；
    - 单飞背压 + Latest-Wins（Body 20Hz 推流、小脑 200ms RTT 时不堆积队列、永远处理最新帧）；
    - 切换滞回防震荡与 `preempt_hysteresis` 瞬时抢占；
-   - `require_arm = true/false` 状态锁、人工急停 `PausedByHuman` 与恢复行为；
+   - `require_safety_unlock = true/false` 安全锁、人工急停 `PausedByHuman` 与恢复行为；
    - 方案 A 动态 `CapabilityGroup` 注册、断连宽限期内保缓存返回 `[temporarily_unavailable]`、超时摘除与内核 `jsonschema` 校验；
    - S1/S2 仲裁：大脑调用 Body 领域工具期间 S1 挂起，Body 突发 `Emergency` 时立刻取消工具 `CancelToken` 并以 `Priority::Urgent` 唤醒 Bot；
    - 第三方 Body 恶意文本截断与 `<untrusted_body_telemetry>` 边界隔离；
