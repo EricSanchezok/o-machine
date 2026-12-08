@@ -93,6 +93,7 @@ pub(crate) struct ForegroundDriver {
     clock: Arc<dyn Clock>,
     shutdown: CancelToken,
     turn_seq: AtomicU64,
+    media_pruned_through_id: AtomicU64,
 }
 
 impl ForegroundDriver {
@@ -117,6 +118,7 @@ impl ForegroundDriver {
             clock: init.clock,
             shutdown: init.shutdown,
             turn_seq: AtomicU64::new(1),
+            media_pruned_through_id: AtomicU64::new(0),
         }
     }
 
@@ -219,6 +221,7 @@ impl ForegroundDriver {
             turn_id,
             max_context_tokens: model_spec.max_context_tokens,
             last_used_tokens: 0,
+            media_pruned_through_id: 0,
         };
 
         let initial_events = host.persist_envelopes(initial_envelopes).await?;
@@ -228,14 +231,18 @@ impl ForegroundDriver {
         let skills = self.skills.list_summaries();
         let active_sources = self.gateway.active_sources();
         let bots_roster = self.bots.roster_snapshot();
+        let media_cache_ttl_ms = i64::try_from(cfg.media_cache_ttl.as_millis()).unwrap_or(i64::MAX);
 
-        let mut ctx = build_foreground_context(ForegroundContextBuild {
+        let (mut ctx, next_media_watermark) = build_foreground_context(ForegroundContextBuild {
             model: &model_spec,
             bot_claims: &bot_claims,
             skills: &skills,
             static_slots: &cfg.static_slots,
             max_static_bytes: cfg.max_static_slot_bytes,
             compaction: compaction.as_ref(),
+            media_pruned_through_id: self.media_pruned_through_id.load(Ordering::Acquire),
+            media_cache_ttl_ms,
+            media_keep_recent_turns: cfg.media_keep_recent_turns,
             turn_start_id,
             initial_events: &initial_events,
             hooks: self.hooks.as_ref(),
@@ -249,6 +256,9 @@ impl ForegroundDriver {
             clock: self.clock.as_ref(),
         })
         .await?;
+        self.media_pruned_through_id
+            .fetch_max(next_media_watermark, Ordering::AcqRel);
+        host.media_pruned_through_id = next_media_watermark;
 
         let foreground_specs = self.capabilities.foreground_capabilities();
         let deps = TurnDeps {
@@ -289,6 +299,7 @@ struct ForegroundTurnHost<'a> {
     turn_id: u64,
     max_context_tokens: usize,
     last_used_tokens: u64,
+    media_pruned_through_id: u64,
 }
 
 impl ForegroundTurnHost<'_> {
@@ -412,6 +423,7 @@ impl TurnHost for ForegroundTurnHost<'_> {
                 rebuild_foreground_items_after_compaction(
                     &mut ctx.items,
                     &compaction,
+                    self.media_pruned_through_id,
                     self.driver.events.as_ref(),
                 )
                 .await?;

@@ -44,26 +44,61 @@ impl StoreErrorKind {
     }
 }
 
+/// Authoritative recovery disposition for an [`OracleErrorKind`].
+///
+/// Enforces strict layer ownership across the microkernel via an exhaustive `match` on
+/// [`OracleErrorKind::recovery_class`]:
+/// - `Transient` is handled exclusively inside `crates/oracle` (backoff retry + route failover).
+/// - `ContextHealing` is handled exclusively inside `crates/kernel::runtime::recovery`.
+/// - `Terminal` aborts immediately without retry or context mutation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryClass {
+    /// Unmodified request may succeed after jittered backoff or route failover (`crates/oracle`).
+    Transient,
+    /// Request requires mutating `Context` (compaction/trimming) before retrying (`kernel::runtime::recovery`).
+    ContextHealing,
+    /// Unrecoverable without external intervention or unsafe to repeat; abort immediately.
+    Terminal,
+}
+
+impl RecoveryClass {
+    /// Stable lowercase identifier matching serde and telemetry payloads.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Transient => "transient",
+            Self::ContextHealing => "context_healing",
+            Self::Terminal => "terminal",
+        }
+    }
+}
+
 /// Machine-actionable classification for inference provider failures (`Oracle`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum OracleErrorKind {
-    /// Provider returned HTTP 429 rate-limit / quota exhaustion (eligible for pre-delta failover or backoff).
+    /// Provider returned HTTP 429 or stream rate-limit / quota exhaustion (eligible for pre-delta backoff or failover).
     RateLimited {
         /// Optional provider-supplied `Retry-After` hint in milliseconds.
         retry_after_ms: Option<u64>,
     },
-    /// Connection or pre-completion request timed out (eligible for pre-delta failover).
+    /// Connection, header, or pre-first-delta stream idle timed out (eligible for pre-delta backoff or failover).
     Timeout,
-    /// Provider returned HTTP 5xx or transient network transport error (eligible for pre-delta failover).
+    /// Provider returned HTTP 5xx/529 overloaded, pre-delta transient stream error, or network transport error.
     Unavailable,
-    /// Input prompt + media exceeded the model's context window (triggers emergency trim, never blind retry).
+    /// Input prompt + media exceeded the model's context window (triggers `ContextHealing`, never blind retry).
     ContextOverflow,
-    /// Upstream API credential rejected (HTTP 401/403; non-retryable until reconfigured).
+    /// Upstream API credential rejected (HTTP 401/403 or vendor auth error; non-retryable until reconfigured).
     AuthFailed,
-    /// Malformed request parameters, schema, or policy rejection (HTTP 400; non-retryable).
+    /// Model hit `max_tokens` while emitting capability calls (incomplete tool arguments refused).
+    OutputTruncated,
+    /// Upstream safety/content filter blocked generation (`FinishReason::ContentFilter`).
+    ContentFiltered,
+    /// Malformed request parameters, schema, or unrecoverable 4xx policy rejection.
     InvalidRequest,
-    /// Stream broke after emitting at least one `InferDelta` (must never silently splice across fallback models).
+    /// Stream broke after emitting at least one `InferDelta` (must never retry or splice across targets).
     StreamInterrupted,
 }
 
@@ -77,18 +112,34 @@ impl OracleErrorKind {
             Self::Unavailable => "oracle_unavailable",
             Self::ContextOverflow => "oracle_context_overflow",
             Self::AuthFailed => "oracle_auth_failed",
+            Self::OutputTruncated => "oracle_output_truncated",
+            Self::ContentFiltered => "oracle_content_filtered",
             Self::InvalidRequest => "oracle_invalid_request",
             Self::StreamInterrupted => "oracle_stream_interrupted",
         }
     }
 
-    /// Returns `true` when pre-first-delta failover or backoff retry is safe.
+    /// Authoritative [`RecoveryClass`] governing which architectural layer owns recovery.
+    #[inline]
+    #[must_use]
+    pub const fn recovery_class(self) -> RecoveryClass {
+        match self {
+            Self::RateLimited { .. } | Self::Timeout | Self::Unavailable => {
+                RecoveryClass::Transient
+            }
+            Self::ContextOverflow => RecoveryClass::ContextHealing,
+            Self::AuthFailed
+            | Self::OutputTruncated
+            | Self::ContentFiltered
+            | Self::InvalidRequest
+            | Self::StreamInterrupted => RecoveryClass::Terminal,
+        }
+    }
+
+    /// Returns `true` when pre-first-delta backoff retry or route failover is safe.
     #[inline]
     pub const fn is_retryable(self) -> bool {
-        matches!(
-            self,
-            Self::RateLimited { .. } | Self::Timeout | Self::Unavailable
-        )
+        matches!(self.recovery_class(), RecoveryClass::Transient)
     }
 }
 
@@ -367,6 +418,16 @@ impl KernelError {
             | Self::GuardrailExceeded { .. }
             | Self::Cancelled
             | Self::ShuttingDown => false,
+        }
+    }
+
+    /// Returns the authoritative [`RecoveryClass`] when this error is a [`KernelError::Oracle`].
+    #[inline]
+    #[must_use]
+    pub const fn oracle_recovery_class(&self) -> Option<RecoveryClass> {
+        match self {
+            Self::Oracle { kind, .. } => Some(kind.recovery_class()),
+            _ => None,
         }
     }
 

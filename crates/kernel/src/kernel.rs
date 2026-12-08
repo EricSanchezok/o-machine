@@ -81,6 +81,10 @@ pub struct KernelConfig {
     pub auth_maintenance_interval: Duration,
     /// Retention horizon for unpinned ephemeral blobs (`72 hours` default).
     pub ephemeral_blob_ttl: Duration,
+    /// Prompt-cache TTL horizon before cold-cache historical media pruning activates (`5 mins` default; `Duration::ZERO` disables).
+    pub media_cache_ttl: Duration,
+    /// Number of recent completed turns whose media stay inline during cold-cache pruning (`2` default).
+    pub media_keep_recent_turns: usize,
     /// Retention horizon in days for persisted telemetry (`metrics`, `usage`, `traces`);
     /// defaults to `90` days (`0` disables automatic pruning).
     pub telemetry_retention_days: u32,
@@ -118,6 +122,8 @@ impl Default for KernelConfig {
             blob_sweep_interval: Duration::from_hours(1),
             auth_maintenance_interval: Duration::from_secs(15),
             ephemeral_blob_ttl: Duration::from_hours(72),
+            media_cache_ttl: Duration::from_millis(proto::runtime::DEFAULT_MEDIA_CACHE_TTL_MS),
+            media_keep_recent_turns: proto::runtime::DEFAULT_MEDIA_KEEP_RECENT_TURNS,
             telemetry_retention_days: 90,
             bot: BotConfig::default(),
             control_max_hops: proto::runtime::DEFAULT_CONTROL_MAX_HOPS,
@@ -156,6 +162,8 @@ impl KernelConfig {
             foreground_compaction_watermark_pct: self.foreground_compaction_watermark_pct,
             foreground_min_recent_groups: self.foreground_min_recent_groups,
             ephemeral_blob_ttl: self.ephemeral_blob_ttl,
+            media_cache_ttl: self.media_cache_ttl,
+            media_keep_recent_turns: self.media_keep_recent_turns,
             bot_roster_size: self.bot.roster_size,
             bot_inbox_capacity: self.bot.inbox_capacity,
             bot_max_hops: self.bot.max_bot_hops,

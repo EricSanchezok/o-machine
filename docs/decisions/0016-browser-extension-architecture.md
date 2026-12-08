@@ -1,4 +1,4 @@
-# 0014 — Standalone `extensions/browser` Sidecar, `PinchTab` HTTP Backend Behind `BrowserBackend`, Zero-Plaintext Credential Injection, and Deferred Media Plane
+# 0016 — Standalone `extensions/browser` Sidecar, `PinchTab` HTTP Backend Behind `BrowserBackend`, Zero-Plaintext Credential Injection, and Deferred Media Plane
 
 ## Status
 

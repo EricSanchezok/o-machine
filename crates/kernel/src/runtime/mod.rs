@@ -7,6 +7,8 @@
 mod align;
 mod config;
 mod inbox;
+mod media_prune;
+mod recovery;
 mod slot;
 mod turn;
 
@@ -14,6 +16,9 @@ pub use align::{
     align_context_items, select_bot_cut, select_foreground_cut, trim_context_for_overflow,
 };
 pub use inbox::{Envelope, PriorityInbox};
+pub use media_prune::{
+    advance_cold_media_watermark, prune_event_media, prune_historical_media_for_overflow,
+};
 pub use proto::identity::FieldPatch;
 pub use proto::runtime::{RuntimeConfigPatch, RuntimeConfigView, StaticSlot};
 

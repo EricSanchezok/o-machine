@@ -16,5 +16,6 @@ mod hook;
 mod identity;
 mod inbox;
 mod lease;
+mod media_prune;
 mod oracle;
 mod telemetry;

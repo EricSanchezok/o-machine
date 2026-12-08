@@ -9,23 +9,29 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use kernel::oracle::{InferDelta, InferOutcome, InferRequest, ModelSpec, Oracle};
 use kernel::store::BlobStore;
-use kernel::{CancelToken, KernelError, OracleErrorKind};
+use kernel::{CancelToken, KernelError, OracleErrorKind, RecoveryClass};
 
 use crate::catalog::{CatalogModel, ModelCatalog};
-use crate::config::{ModelOverride, ModelPricing, OracleConfig, ProviderConfig, RouteConfig};
+use crate::config::{
+    MediaPolicy, ModelOverride, ModelPricing, OracleConfig, ProviderConfig, RetryPolicy,
+    RouteConfig,
+};
+use crate::media::CompiledMediaCache;
 use crate::protocol::{DispatchTarget, execute_protocol_stream};
+use crate::retry::{CandidateSchedule, NextDispatch};
 
 struct RouterState {
     providers: BTreeMap<String, ProviderConfig>,
     routes: BTreeMap<String, RouteConfig>,
     catalog: ModelCatalog,
     request_timeout: Duration,
-    max_inline_blob_bytes: usize,
+    media_policy: MediaPolicy,
+    retry_policy: RetryPolicy,
 }
 
 #[derive(Clone)]
@@ -45,6 +51,7 @@ struct ResolvedCandidate {
 pub struct OracleRouter {
     client: reqwest::Client,
     state: RwLock<RouterState>,
+    media_cache: CompiledMediaCache,
 }
 
 impl OracleRouter {
@@ -55,6 +62,14 @@ impl OracleRouter {
 
     /// Constructs an [`OracleRouter`] with an explicit [`ModelCatalog`].
     pub fn with_catalog(config: OracleConfig, catalog: ModelCatalog) -> kernel::Result<Self> {
+        config
+            .retry_policy
+            .validate()
+            .map_err(KernelError::InvalidArgument)?;
+        config
+            .media_policy
+            .validate()
+            .map_err(KernelError::InvalidArgument)?;
         let client = reqwest::Client::builder()
             .connect_timeout(config.connect_timeout)
             .read_timeout(config.request_timeout)
@@ -82,8 +97,10 @@ impl OracleRouter {
                 routes: config.routes,
                 catalog,
                 request_timeout: config.request_timeout,
-                max_inline_blob_bytes: config.max_inline_blob_bytes,
+                media_policy: config.media_policy,
+                retry_policy: config.retry_policy,
             }),
+            media_cache: CompiledMediaCache::default(),
         }
     }
 
@@ -144,10 +161,34 @@ impl OracleRouter {
         read_lock(&self.state).routes.keys().cloned().collect()
     }
 
+    /// Returns the active transient [`RetryPolicy`].
+    pub fn retry_policy(&self) -> RetryPolicy {
+        read_lock(&self.state).retry_policy
+    }
+
+    /// Updates the active transient [`RetryPolicy`] live after validating its bounds.
+    pub fn set_retry_policy(&self, policy: RetryPolicy) -> kernel::Result<()> {
+        policy.validate().map_err(KernelError::InvalidArgument)?;
+        write_lock(&self.state).retry_policy = policy;
+        Ok(())
+    }
+
+    /// Returns the active cross-provider [`MediaPolicy`].
+    pub fn media_policy(&self) -> MediaPolicy {
+        read_lock(&self.state).media_policy
+    }
+
+    /// Updates the active cross-provider [`MediaPolicy`] live after validating its bounds.
+    pub fn set_media_policy(&self, policy: MediaPolicy) -> kernel::Result<()> {
+        policy.validate().map_err(KernelError::InvalidArgument)?;
+        write_lock(&self.state).media_policy = policy;
+        Ok(())
+    }
+
     fn resolve_for_infer(
         &self,
         requested: &str,
-    ) -> kernel::Result<(Vec<ResolvedCandidate>, usize, Duration)> {
+    ) -> kernel::Result<(Vec<ResolvedCandidate>, MediaPolicy, Duration, RetryPolicy)> {
         let state = read_lock(&self.state);
         let candidates = resolve_candidates(&state, requested);
         if candidates.is_empty() {
@@ -155,9 +196,163 @@ impl OracleRouter {
         }
         Ok((
             candidates,
-            state.max_inline_blob_bytes,
+            state.media_policy,
             state.request_timeout,
+            state.retry_policy,
         ))
+    }
+
+    pub(crate) async fn infer_with_retry_policy(
+        &self,
+        req: InferRequest<'_>,
+        blobs: &dyn BlobStore,
+        cancel: &CancelToken,
+        on_delta: &(dyn for<'d> Fn(InferDelta<'d>) + Send + Sync),
+        policy_override: Option<RetryPolicy>,
+    ) -> kernel::Result<InferOutcome> {
+        let (candidates, media_policy, request_timeout, configured_policy) =
+            self.resolve_for_infer(req.model)?;
+        let retry_policy = policy_override.unwrap_or(configured_policy);
+
+        let mut schedule = CandidateSchedule::new(candidates.len(), retry_policy, Instant::now());
+        let mut last_err: Option<KernelError> = None;
+
+        loop {
+            if cancel.is_cancelled() {
+                return Err(KernelError::Cancelled);
+            }
+            let now = Instant::now();
+            let idx = match schedule.next_dispatch(now) {
+                NextDispatch::Ready(idx) => idx,
+                NextDispatch::SleepUntil { idx, wake_at } => {
+                    let delay = wake_at.saturating_duration_since(now);
+                    let delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+                    let target = &candidates[idx];
+                    tracing::warn!(
+                        route = %req.model,
+                        provider = %target.provider_id,
+                        model = %target.model_id,
+                        attempt = schedule.attempts_for(idx) + 1,
+                        delay_ms,
+                        "oracle backing off before retrying candidate"
+                    );
+                    if cancel
+                        .run_until_cancelled(tokio::time::sleep_until(wake_at.into()))
+                        .await
+                        .is_none()
+                    {
+                        return Err(KernelError::Cancelled);
+                    }
+                    idx
+                }
+                NextDispatch::Exhausted => {
+                    return Err(last_err
+                        .unwrap_or_else(|| KernelError::ModelNotFound(req.model.to_owned())));
+                }
+            };
+
+            let candidate = &candidates[idx];
+            let emitted_any_delta = AtomicBool::new(false);
+            let dispatch = DispatchTarget {
+                provider_id: &candidate.provider_id,
+                provider: &candidate.provider,
+                model_id: &candidate.model_id,
+                model_spec: &candidate.model_spec,
+                pricing: candidate.pricing,
+                interleaved_reasoning_field: candidate.interleaved_reasoning_field.as_deref(),
+                media_policy,
+                media_cache: &self.media_cache,
+                request_timeout,
+            };
+
+            match execute_protocol_stream(
+                &self.client,
+                &dispatch,
+                req,
+                blobs,
+                cancel,
+                on_delta,
+                &emitted_any_delta,
+            )
+            .await
+            {
+                Ok(outcome) => return Ok(outcome),
+                Err(KernelError::Cancelled) => return Err(KernelError::Cancelled),
+                Err(err) => {
+                    let is_transient_pre_delta = !emitted_any_delta.load(Ordering::Acquire)
+                        && err.oracle_recovery_class() == Some(RecoveryClass::Transient)
+                        && !cancel.is_cancelled();
+                    if !is_transient_pre_delta {
+                        tracing::warn!(
+                            route = %req.model,
+                            provider = %candidate.provider_id,
+                            model = %candidate.model_id,
+                            error = %err,
+                            "oracle inference failed"
+                        );
+                        return Err(err);
+                    }
+
+                    let fail_now = Instant::now();
+                    let jitter: f64 = rand::random();
+                    let cooldown = schedule.record_transient_failure(idx, &err, fail_now, jitter);
+                    log_transient_failure(
+                        req.model,
+                        &candidates,
+                        idx,
+                        &schedule,
+                        fail_now,
+                        cooldown,
+                        &err,
+                    );
+                    last_err = Some(err);
+                }
+            }
+        }
+    }
+}
+
+fn log_transient_failure(
+    route: &str,
+    candidates: &[ResolvedCandidate],
+    idx: usize,
+    schedule: &CandidateSchedule,
+    now: Instant,
+    cooldown: Option<Duration>,
+    err: &KernelError,
+) {
+    let candidate = &candidates[idx];
+    if let NextDispatch::Ready(next_idx) = schedule.next_dispatch(now) {
+        let next = &candidates[next_idx];
+        tracing::warn!(
+            route = %route,
+            provider = %candidate.provider_id,
+            model = %candidate.model_id,
+            next_provider = %next.provider_id,
+            next_model = %next.model_id,
+            error = %err,
+            "oracle inference failed transiently before first delta; failing over"
+        );
+    } else if let Some(wait) = cooldown {
+        let delay_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+        tracing::warn!(
+            route = %route,
+            provider = %candidate.provider_id,
+            model = %candidate.model_id,
+            attempt = schedule.attempts_for(idx),
+            delay_ms,
+            error = %err,
+            "oracle inference failed transiently before first delta; scheduling retry"
+        );
+    } else {
+        tracing::warn!(
+            route = %route,
+            provider = %candidate.provider_id,
+            model = %candidate.model_id,
+            attempt = schedule.attempts_for(idx),
+            error = %err,
+            "oracle inference exhausted transient retries"
+        );
     }
 }
 
@@ -212,67 +407,8 @@ impl Oracle for OracleRouter {
         cancel: &CancelToken,
         on_delta: &(dyn for<'d> Fn(InferDelta<'d>) + Send + Sync),
     ) -> kernel::Result<InferOutcome> {
-        let (candidates, max_inline_blob_bytes, request_timeout) =
-            self.resolve_for_infer(req.model)?;
-
-        let last_idx = candidates.len().saturating_sub(1);
-        for (idx, candidate) in candidates.iter().enumerate() {
-            let emitted_any_delta = AtomicBool::new(false);
-            let dispatch = DispatchTarget {
-                provider_id: &candidate.provider_id,
-                provider: &candidate.provider,
-                model_id: &candidate.model_id,
-                model_spec: &candidate.model_spec,
-                pricing: candidate.pricing,
-                interleaved_reasoning_field: candidate.interleaved_reasoning_field.as_deref(),
-                max_inline_blob_bytes,
-                request_timeout,
-            };
-
-            match execute_protocol_stream(
-                &self.client,
-                &dispatch,
-                req,
-                blobs,
-                cancel,
-                on_delta,
-                &emitted_any_delta,
-            )
+        self.infer_with_retry_policy(req, blobs, cancel, on_delta, None)
             .await
-            {
-                Ok(outcome) => return Ok(outcome),
-                Err(KernelError::Cancelled) => return Err(KernelError::Cancelled),
-                Err(err) => {
-                    let can_failover = idx < last_idx
-                        && !emitted_any_delta.load(Ordering::Acquire)
-                        && err.is_retryable()
-                        && !cancel.is_cancelled();
-                    if can_failover {
-                        let next = &candidates[idx + 1];
-                        tracing::warn!(
-                            route = %req.model,
-                            provider = %candidate.provider_id,
-                            model = %candidate.model_id,
-                            next_provider = %next.provider_id,
-                            next_model = %next.model_id,
-                            error = %err,
-                            "oracle inference failed before first delta; failing over"
-                        );
-                        continue;
-                    }
-                    tracing::warn!(
-                        route = %req.model,
-                        provider = %candidate.provider_id,
-                        model = %candidate.model_id,
-                        error = %err,
-                        "oracle inference failed"
-                    );
-                    return Err(err);
-                }
-            }
-        }
-
-        Err(KernelError::ModelNotFound(req.model.to_owned()))
     }
 }
 

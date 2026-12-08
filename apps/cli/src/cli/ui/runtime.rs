@@ -878,6 +878,17 @@ pub fn print_runtime_config_card(cfg: &RuntimeConfigView) {
             format!("{} ms", cfg.ephemeral_blob_ttl_ms),
         ),
         (
+            "Media Cold Prune",
+            if cfg.media_cache_ttl_ms == 0 {
+                "disabled".to_owned()
+            } else {
+                format!(
+                    "ttl={} ms · keep_turns={}",
+                    cfg.media_cache_ttl_ms, cfg.media_keep_recent_turns
+                )
+            },
+        ),
+        (
             "Extension Inference",
             format_ext_inference_guardrails(&cfg.extension_inference),
         ),

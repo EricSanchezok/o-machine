@@ -80,4 +80,7 @@ A decision starts `Proposed`. Once implemented, its status becomes `Accepted` an
 - [0010 — Per-device channel isolation, dedicated read-only `WS /v1/observe`, and host `OracleHost` overlays](0010-remote-oracle-readonly-observe-and-channel-isolation.md)
 - [0011 — Unified `Signal` bus (`Observe` → `Signal`), tri-channel blast-radius isolation, and asynchronous inter-extension Pub/Sub](0011-unified-signal-bus-and-inter-extension-pubsub.md)
 - [0012 — Declarative extension configuration (`[config]` / `[[config.fields]]`), isolated `ext.vault` storage, and `NeedsConfig` lifecycle](0012-declarative-extension-configuration-and-lifecycle.md)
-- [0014 — Standalone `extensions/browser` sidecar, `PinchTab` HTTP backend behind `BrowserBackend`, zero-plaintext credential injection, and deferred media plane](0014-browser-extension-architecture.md)
+- [0013 — Inference error taxonomy (`RecoveryClass`), unified Oracle retry+failover scheduling, and decoupled kernel recovery](0013-inference-error-taxonomy-and-recovery-architecture.md)
+- [0014 — Multimodal media compilation pipeline, 4-protocol tool-result parity, and cache-aware context media lifecycle](0014-multimodal-media-pipeline-and-context-lifecycle.md)
+- [0015 — Tape-native, sleep-time consolidated, dual-tier `extensions/memory` architecture](0015-memory-extension-architecture.md)
+- [0016 — Standalone `extensions/browser` sidecar, `PinchTab` HTTP backend behind `BrowserBackend`, zero-plaintext credential injection, and deferred media plane](0016-browser-extension-architecture.md)

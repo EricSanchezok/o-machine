@@ -565,3 +565,65 @@ async fn late_arrivals_over_token_budget_preserve_mail_before_guardrail_halt() -
     }));
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn truncated_tool_call_and_exhausted_transient_abort_cleanly_without_double_retry()
+-> TestResult {
+    let h = TestHarness::new();
+    let (session, _rx) = h.connect_channel("cli:recovery", "cli", "tok-recovery")?;
+
+    // 1. MaxTokens while emitting a capability call must surface OutputTruncated (Terminal)
+    //    without executing the tool or retrying.
+    send_text_frame(&h, &session, "r1", "emit truncated call").await?;
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::WithFinishReason {
+            turn: call_turn("trunc1", "fs__read", json!({"partial": true})),
+            finish_reason: kernel::oracle::FinishReason::MaxTokens,
+        },
+    );
+    let err = h
+        .kernel
+        .step()
+        .await
+        .err()
+        .ok_or("expected OutputTruncated error")?;
+    assert!(matches!(
+        err,
+        KernelError::Oracle {
+            kind: OracleErrorKind::OutputTruncated,
+            ..
+        }
+    ));
+    assert_eq!(h.oracle.recorded_requests().len(), 1);
+
+    // 2. Transient Oracle error already exhausted by OracleRouter must NOT be double-retried by
+    //    kernel::runtime::recovery (strict layer ownership).
+    send_text_frame(&h, &session, "r2", "exhausted transient").await?;
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::Fail(KernelError::oracle(
+            OracleErrorKind::RateLimited {
+                retry_after_ms: Some(1_000),
+            },
+            "HTTP 429 exhausted",
+        )),
+    );
+    let err2 = h
+        .kernel
+        .step()
+        .await
+        .err()
+        .ok_or("expected RateLimited error")?;
+    assert!(matches!(
+        err2,
+        KernelError::Oracle {
+            kind: OracleErrorKind::RateLimited {
+                retry_after_ms: Some(1_000),
+            },
+            ..
+        }
+    ));
+    assert_eq!(h.oracle.recorded_requests().len(), 2);
+    Ok(())
+}

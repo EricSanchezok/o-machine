@@ -824,3 +824,218 @@ fn capability_groups_surface_cn_mirror_profile_in_status_and_instructions() -> T
     );
     Ok(())
 }
+
+#[cfg(feature = "client")]
+#[test]
+fn workspace_cli_formatters_cover_durations_oom_signals_and_owners() -> TestResult {
+    use om_ext_workspace::cli::ui::{
+        format_actor_owner, format_duration_ms, format_process_exit, format_process_state,
+    };
+    use om_ext_workspace::{ProcessState, SandboxLevel};
+    use proto::{Actor, BotId, ExtensionId, SourceId};
+
+    assert_eq!(SandboxLevel::LinuxLandlock.as_str(), "linux_landlock");
+    assert_eq!(SandboxLevel::JobObjectOnly.to_string(), "job_object_only");
+
+    assert_eq!(format_duration_ms(0), "0ms");
+    assert_eq!(format_duration_ms(45), "45ms");
+    assert_eq!(format_duration_ms(2_025), "2.0s");
+    assert_eq!(format_duration_ms(41_141), "41.1s");
+    assert_eq!(format_duration_ms(120_000), "2m");
+    assert_eq!(format_duration_ms(125_000), "2m 5s");
+    assert_eq!(format_duration_ms(3_600_000), "1h");
+    assert_eq!(format_duration_ms(4_320_000), "1h 12m");
+
+    assert_eq!(
+        format_process_state(ProcessState::Running, false),
+        "running"
+    );
+    assert_eq!(format_process_state(ProcessState::Exited, false), "exited");
+    assert_eq!(format_process_state(ProcessState::Killed, false), "killed");
+    assert_eq!(
+        format_process_state(ProcessState::Killed, true),
+        "killed (oom)"
+    );
+
+    assert_eq!(format_process_exit(Some(0), None, false), "0");
+    assert_eq!(format_process_exit(Some(1), None, false), "1");
+    assert_eq!(format_process_exit(None, Some(15), false), "sig 15");
+    assert_eq!(format_process_exit(None, Some(9), true), "OOM");
+    assert_eq!(format_process_exit(None, None, false), "-");
+
+    assert_eq!(format_actor_owner(&Actor::Foreground), "foreground");
+    let named_bot = Actor::Bot {
+        id: BotId::new("bot_1796638952679_1")?,
+        name: "ws-verifier".to_owned(),
+        role: None,
+        hop: 0,
+    };
+    assert_eq!(
+        format_actor_owner(&named_bot),
+        "ws-verifier (bot_1796638952679_1)"
+    );
+    let unnamed_bot = Actor::Bot {
+        id: BotId::new("bot_anon_1")?,
+        name: "   ".to_owned(),
+        role: None,
+        hop: 0,
+    };
+    assert_eq!(format_actor_owner(&unnamed_bot), "bot:bot_anon_1");
+    let ext = Actor::Extension {
+        id: ExtensionId::new("workspace")?,
+    };
+    assert_eq!(format_actor_owner(&ext), "ext:workspace");
+    let ctrl = Actor::Control {
+        source_id: SourceId::new("cli:admin")?,
+    };
+    assert_eq!(format_actor_owner(&ctrl), "control:cli:admin");
+    Ok(())
+}
+
+#[cfg(feature = "client")]
+#[test]
+fn workspace_cli_renders_status_card_mounts_and_sync_warnings() {
+    use host::theme::ColorMode;
+    use om_ext_workspace::cli::ui::render_workspace_status;
+    use om_ext_workspace::{
+        SandboxLevel, SandboxReport, WorkspaceMountStatus, WorkspaceStatusReport,
+    };
+
+    let report = WorkspaceStatusReport {
+        sandbox: SandboxReport {
+            os: "linux".to_owned(),
+            arch: "aarch64".to_owned(),
+            requested_mode: SandboxMode::Auto,
+            effective_level: SandboxLevel::LinuxLandlock,
+            landlock_active: true,
+            oom_score_adj_active: true,
+            note: "Linux Landlock LSM active".to_owned(),
+        },
+        mirror_profile: MirrorProfile::Global,
+        spool_dir: "/var/tmp/om-spool".to_owned(),
+        skills_dir: Some("/var/lib/om-workspace/skills".to_owned()),
+        synced_root_sha256: Some("sha256:5be7d7e5d71aeb0095ed9ba1bc59".to_owned()),
+        synced_skills: 1,
+        allow_skill_write: false,
+        last_skill_sync_error: Some("transient timeout".to_owned()),
+        mounts: vec![WorkspaceMountStatus {
+            group: "ws".to_owned(),
+            root: "/workspace".to_owned(),
+            running_procs: 1,
+            exited_procs: 3,
+        }],
+        running_procs: 1,
+        exited_procs: 3,
+    };
+
+    let styled = render_workspace_status(&report, ColorMode::Enabled, Some(120));
+    assert!(styled.contains("Workspace Status"));
+    assert!(styled.contains('╭') && styled.contains('╰'));
+    assert!(styled.contains("linux_landlock (landlock: on · oom_score_adj: +1000)"));
+    assert!(styled.contains("1 synced (sha256:5be7d7e5d71a) · write: off"));
+    assert!(styled.contains("1 running · 3 exited retained"));
+    assert!(styled.contains("Skill sync error: transient timeout"));
+    assert!(styled.contains("Mounted Workspaces (1)"));
+
+    let plain = render_workspace_status(&report, ColorMode::Plain, Some(120));
+    assert!(!plain.contains('╭'));
+    assert!(plain.contains("O-MACHINE"));
+    assert!(plain.contains("warning: Skill sync error: transient timeout"));
+    assert!(plain.contains("Mounted Workspaces (1)"));
+}
+
+#[cfg(feature = "client")]
+#[test]
+fn workspace_cli_renders_procs_and_kill_across_widths_and_plain_mode() -> TestResult {
+    use host::theme::ColorMode;
+    use om_ext_workspace::cli::ui::{render_workspace_kill, render_workspace_procs};
+    use om_ext_workspace::{ProcessState, ProcessSummary, WorkspaceKillReport};
+    use proto::{Actor, BotId};
+
+    let empty = render_workspace_procs(&[], ColorMode::Plain, Some(100));
+    assert!(empty.contains("Workspace Processes"));
+    assert!(empty.contains("No active or retained workspace processes."));
+
+    let long_cmd = "echo step1\npython3 -c 'print(1234567890)' && uv run --with tabulate python script.py --verbose";
+    let procs = vec![
+        ProcessSummary {
+            group: "ws".to_owned(),
+            proc_id: "p5".to_owned(),
+            owner: Actor::Bot {
+                id: BotId::new("bot_1796638952679_1")?,
+                name: "ws-verifier".to_owned(),
+                role: None,
+                hop: 0,
+            },
+            pid: Some(190),
+            command: long_cmd.to_owned(),
+            cwd: ".".to_owned(),
+            state: ProcessState::Killed,
+            exit_code: None,
+            signal: Some(15),
+            oom_killed: false,
+            elapsed_ms: 41_141,
+            silent_for_ms: 0,
+            total_output_bytes: 0,
+            dropped_bytes: 0,
+            stdin_open: false,
+            spool_path: None,
+        },
+        ProcessSummary {
+            group: "ws".to_owned(),
+            proc_id: "p2".to_owned(),
+            owner: Actor::Foreground,
+            pid: None,
+            command: "python3 heavy.py".to_owned(),
+            cwd: ".".to_owned(),
+            state: ProcessState::Killed,
+            exit_code: None,
+            signal: Some(9),
+            oom_killed: true,
+            elapsed_ms: 2_025,
+            silent_for_ms: 0,
+            total_output_bytes: 0,
+            dropped_bytes: 0,
+            stdin_open: false,
+            spool_path: None,
+        },
+    ];
+
+    let wide = render_workspace_procs(&procs, ColorMode::Enabled, Some(160));
+    assert!(wide.contains("Workspace Processes (2)"));
+    assert!(wide.contains("ws-verifier (bot_1796638952679_1)"));
+    assert!(wide.contains("sig 15"));
+    assert!(wide.contains("41.1s"));
+    assert!(wide.contains("killed (oom)"));
+    assert!(wide.contains("OOM"));
+    assert!(wide.contains("2.0s"));
+    assert!(
+        wide.contains('…'),
+        "long command should be truncated with ellipsis"
+    );
+    assert!(
+        !wide.contains("--verbose"),
+        "truncated tail should be omitted"
+    );
+
+    // Narrow split pane switches cleanly to stacked rounded KV cards without breaking borders.
+    let narrow = render_workspace_procs(&procs, ColorMode::Enabled, Some(64));
+    assert!(narrow.contains("Workspace Processes (2)"));
+    assert!(narrow.contains("ws-verifier (bot_1796638952679_1)"));
+    assert!(narrow.contains('╭') && narrow.contains('╰'));
+
+    let kill_ok = render_workspace_kill(
+        &WorkspaceKillReport {
+            killed: vec!["p5".to_owned()],
+        },
+        ColorMode::Plain,
+    );
+    assert_eq!(kill_ok, "[ok] Terminated 1 process(es): p5");
+
+    let kill_none = render_workspace_kill(
+        &WorkspaceKillReport { killed: Vec::new() },
+        ColorMode::Plain,
+    );
+    assert_eq!(kill_none, "warning: No matching running processes found.");
+    Ok(())
+}

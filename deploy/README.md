@@ -141,6 +141,8 @@ om ext search
 # client downloads only the local companion CLI binary if available)
 om ext install mcp
 om ext install workspace
+om ext install memory
+om ext install browser
 
 # Hot-upgrade in place (transactional stop-before-swap with automatic rollback on failure)
 om ext install mcp --replace

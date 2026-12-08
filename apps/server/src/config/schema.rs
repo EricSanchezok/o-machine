@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 
-use oracle::{ModelOverride, WireProtocol};
+use oracle::{MediaPolicy, ModelOverride, RetryPolicy, WireProtocol};
 use proto::runtime::ExtensionInferenceGuardrails;
 use serde::{Deserialize, Serialize};
 
@@ -392,6 +392,18 @@ pub struct KernelSection {
     /// Sliding capability liveness timeout in seconds (`180` default; `0` disables).
     #[serde(default = "default_cap_idle_secs")]
     pub capability_idle_timeout_secs: u64,
+    /// Prompt-cache TTL horizon in seconds before cold-cache historical media pruning activates (`300` default; `0` disables).
+    #[serde(
+        default = "default_media_cache_ttl_secs",
+        skip_serializing_if = "is_default_media_cache_ttl_secs"
+    )]
+    pub media_cache_ttl_secs: u64,
+    /// Number of recent completed turns whose media stay inline during cold-cache pruning (`2` default).
+    #[serde(
+        default = "default_media_keep_recent_turns",
+        skip_serializing_if = "is_default_media_keep_recent_turns"
+    )]
+    pub media_keep_recent_turns: usize,
     /// Retention horizon in days for persisted telemetry (`metrics`, `usage`, `traces`);
     /// defaults to `90` days (`0` disables automatic pruning).
     #[serde(default = "default_telemetry_retention_days")]
@@ -426,6 +438,8 @@ impl Default for KernelSection {
             bot_model: None,
             utility_model: None,
             capability_idle_timeout_secs: default_cap_idle_secs(),
+            media_cache_ttl_secs: default_media_cache_ttl_secs(),
+            media_keep_recent_turns: default_media_keep_recent_turns(),
             telemetry_retention_days: default_telemetry_retention_days(),
             control_max_hops: default_control_max_hops(),
             signal_max_hops: default_signal_max_hops(),
@@ -464,6 +478,24 @@ const fn default_signal_max_emits_per_minute() -> u32 {
 #[allow(clippy::trivially_copy_pass_by_ref)]
 const fn is_default_signal_max_emits_per_minute(v: &u32) -> bool {
     *v == proto::runtime::DEFAULT_SIGNAL_MAX_EMITS_PER_MINUTE
+}
+
+const fn default_media_cache_ttl_secs() -> u64 {
+    proto::runtime::DEFAULT_MEDIA_CACHE_TTL_MS / 1_000
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_default_media_cache_ttl_secs(v: &u64) -> bool {
+    *v == default_media_cache_ttl_secs()
+}
+
+const fn default_media_keep_recent_turns() -> usize {
+    proto::runtime::DEFAULT_MEDIA_KEEP_RECENT_TURNS
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_default_media_keep_recent_turns(v: &usize) -> bool {
+    *v == proto::runtime::DEFAULT_MEDIA_KEEP_RECENT_TURNS
 }
 
 /// External sidecar extension bearer token loaded from a non-world-readable secret file
@@ -527,6 +559,12 @@ pub struct OracleSection {
     /// Auto-discover configured LLM providers from standard environment variables (`true` default).
     #[serde(default = "default_true")]
     pub discover_from_env: bool,
+    /// Pre-first-delta transient retry and backoff policy (`[oracle.retry]`).
+    #[serde(default, skip_serializing_if = "is_default_retry_policy")]
+    pub retry: RetryPolicy,
+    /// Cross-provider multimodal compression, pre-flight validation, and request-budget policy (`[oracle.media]`).
+    #[serde(default, skip_serializing_if = "is_default_media_policy")]
+    pub media: MediaPolicy,
     /// Explicit provider entries (`api_key` and `headers` support `"${ENV_VAR}"` expansion).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub providers: BTreeMap<String, ProviderEntry>,
@@ -539,10 +577,22 @@ impl Default for OracleSection {
     fn default() -> Self {
         Self {
             discover_from_env: true,
+            retry: RetryPolicy::default(),
+            media: MediaPolicy::default(),
             providers: BTreeMap::new(),
             routes: BTreeMap::new(),
         }
     }
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_default_retry_policy(policy: &RetryPolicy) -> bool {
+    *policy == RetryPolicy::default()
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_default_media_policy(policy: &MediaPolicy) -> bool {
+    *policy == MediaPolicy::default()
 }
 
 /// Explicit LLM provider declaration inside `[oracle.providers.<id>]`.

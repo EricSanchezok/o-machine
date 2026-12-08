@@ -8,7 +8,6 @@
 use std::collections::BTreeMap;
 
 use kernel::oracle::{FinishReason, InferDelta, InferOutcome, InferRequest};
-use kernel::store::BlobStore;
 use kernel::{KernelError, OracleErrorKind};
 use proto::Value;
 use proto::capability::CapabilityCall;
@@ -19,17 +18,16 @@ use serde_json::json;
 
 use super::{
     DispatchTarget, PreparedHttpRequest, SseAccumulator, TokenCounts, build_endpoint_url,
-    classify_sse_stream_error, concat_system_text, deep_merge_extra, format_tool_result_text,
-    insert_header, normalize_finish_reason, parse_tool_args,
+    concat_system_text, deep_merge_extra, insert_header, normalize_finish_reason, parse_tool_args,
 };
-use crate::config::WireProtocol;
-use crate::media::{ResolvedPart, encode_base64, materialize_parts};
+use crate::error::{StreamErrorPayload, classify_stream_error};
+use crate::media::{RequestMediaPlan, ResolvedPart, encode_base64};
 use crate::sse::SseEvent;
 
-pub(crate) async fn build_request(
+pub(crate) fn build_request(
     target: &DispatchTarget<'_>,
     req: InferRequest<'_>,
-    blobs: &dyn BlobStore,
+    media: &RequestMediaPlan,
 ) -> kernel::Result<PreparedHttpRequest> {
     let url = build_endpoint_url(&target.provider.base_url, "/responses")?;
     let mut headers = HeaderMap::new();
@@ -38,20 +36,13 @@ pub(crate) async fn build_request(
     }
 
     let mut input_items = Vec::new();
-    for item in &req.context.items {
+    for (item_idx, item) in req.context.items.iter().enumerate() {
         match item {
             EventKind::User { parts } => {
-                let resolved = materialize_parts(
-                    parts,
-                    blobs,
-                    target.model_spec,
-                    WireProtocol::OpenAiResponses,
-                    target.max_inline_blob_bytes,
-                )
-                .await?;
+                let resolved = media.resolve_parts(item_idx, parts);
                 input_items.push(json!({
                     "role": "user",
-                    "content": encode_user_parts(&resolved),
+                    "content": encode_input_parts(&resolved),
                 }));
             }
             EventKind::Assistant(turn) => push_assistant_items(&mut input_items, turn),
@@ -60,10 +51,11 @@ pub(crate) async fn build_request(
                 parts,
                 is_error,
             } => {
+                let resolved = media.resolve_parts(item_idx, parts);
                 input_items.push(json!({
                     "type": "function_call_output",
                     "call_id": call_id,
-                    "output": format_tool_result_text(parts, *is_error),
+                    "output": encode_tool_output(&resolved, *is_error),
                 }));
             }
         }
@@ -114,7 +106,40 @@ pub(crate) async fn build_request(
     Ok(PreparedHttpRequest { url, headers, body })
 }
 
-fn encode_user_parts(parts: &[ResolvedPart]) -> Vec<Value> {
+fn encode_tool_output(parts: &[ResolvedPart], is_error: bool) -> Value {
+    let has_binary = parts
+        .iter()
+        .any(|part| matches!(part, ResolvedPart::Binary { .. }));
+    if !has_binary {
+        let joined = parts
+            .iter()
+            .filter_map(|part| match part {
+                ResolvedPart::Text(text) => Some(text.as_str()),
+                ResolvedPart::Binary { .. } => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let text = if is_error {
+            if joined.is_empty() {
+                "[tool_error]".to_owned()
+            } else {
+                format!("[tool_error]\n{joined}")
+            }
+        } else {
+            joined
+        };
+        return Value::String(text);
+    }
+
+    let mut blocks = Vec::with_capacity(parts.len() + usize::from(is_error));
+    if is_error {
+        blocks.push(json!({ "type": "input_text", "text": "[tool_error]" }));
+    }
+    blocks.extend(encode_input_parts(parts));
+    Value::Array(blocks)
+}
+
+fn encode_input_parts(parts: &[ResolvedPart]) -> Vec<Value> {
     parts
         .iter()
         .map(|part| match part {
@@ -127,9 +152,14 @@ fn encode_user_parts(parts: &[ResolvedPart]) -> Vec<Value> {
                         "image_url": format!("data:{mime};base64,{b64}")
                     })
                 } else {
+                    let filename = name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("document.pdf");
                     json!({
                         "type": "input_file",
-                        "filename": name.as_deref().unwrap_or("document.pdf"),
+                        "filename": filename,
                         "file_data": format!("data:{mime};base64,{b64}")
                     })
                 }
@@ -363,14 +393,28 @@ impl SseAccumulator for OpenAiResponsesAccumulator {
                 }
             }
             "response.failed" | "error" => {
-                let msg = parsed
+                let err_obj = parsed
                     .response
                     .as_ref()
                     .and_then(|r| r.error.as_ref())
-                    .or(parsed.error.as_ref())
-                    .and_then(|e| e.message.as_deref())
-                    .unwrap_or(trimmed);
-                return Err(classify_sse_stream_error(msg));
+                    .or(parsed.error.as_ref());
+                let (code, kind, msg) = match err_obj {
+                    Some(err) => (
+                        err.code.as_deref(),
+                        err.kind.as_deref(),
+                        err.message.as_deref().unwrap_or(trimmed),
+                    ),
+                    None => (None, None, trimmed),
+                };
+                return Err(classify_stream_error(
+                    &self.vendor,
+                    StreamErrorPayload {
+                        status: None,
+                        code,
+                        kind,
+                        message: msg,
+                    },
+                ));
             }
             _ => {}
         }
@@ -486,6 +530,10 @@ struct IncompleteDetails {
 
 #[derive(Deserialize)]
 struct ResponsesError {
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
     #[serde(default)]
     message: Option<String>,
 }

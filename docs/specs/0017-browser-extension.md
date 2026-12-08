@@ -5,7 +5,7 @@ Status: Implemented
 
 ## Intent
 
-Deliver O-Machine's first-party browser automation extension (`extensions/browser`, Cargo package `om-ext-browser`: `oms-ext-browser` + `om-browser` + `extension.toml`) over the existing ADR 0008 `ExtensionPlane` (`WS /v1/extension`) and `crates/sdk`, packaged primarily as an isolated unprivileged **Cloud Linux Sidecar** (`deploy/Dockerfile.browser` + `deploy/docker-compose.browser.yml`) while remaining runnable locally on macOS/Linux/Windows. See [ADR 0014](../decisions/0014-browser-extension-architecture.md) for the architectural rationale behind wrapping pinned `PinchTab` (MIT) behind an internal `BrowserBackend` trait.
+Deliver O-Machine's first-party browser automation extension (`extensions/browser`, Cargo package `om-ext-browser`: `oms-ext-browser` + `om-browser` + `extension.toml`) over the existing ADR 0008 `ExtensionPlane` (`WS /v1/extension`) and `crates/sdk`, packaged primarily as an isolated unprivileged **Cloud Linux Sidecar** (`deploy/Dockerfile.browser` + `deploy/docker-compose.browser.yml`) while remaining runnable locally on macOS/Linux/Windows. See [ADR 0016](../decisions/0016-browser-extension-architecture.md) for the architectural rationale behind wrapping pinned `PinchTab` (MIT) behind an internal `BrowserBackend` trait.
 
 Phase 1 introduces **zero changes** to `crates/proto`, `crates/kernel`, `crates/oracle`, `crates/gateway`, `apps/server`, or `apps/cli`.
 
@@ -58,10 +58,10 @@ All tools use `InterruptPolicy::Cancel` and wire `ctx.cancel()` into `tokio::sel
 
 ## Plan
 
-1. Promote this spec to `Approved` (`0017-browser-extension.md`) and commit the ADR 0014 + Spec 0017 baseline.
+1. Promote this spec to `Approved` (`0017-browser-extension.md`) and commit the ADR 0016 + Spec 0017 baseline.
 2. Scaffold `extensions/browser` (`om-ext-browser`) pure-Rust domain core (`contract.rs`, `env.rs`, `layout.rs`, `security.rs`, `vault.rs`, `backend/mod.rs`, `session.rs`) and verify all safety/concurrency invariants via `tests/unit/` with a mock `BrowserBackend`.
 3. Implement `backend/pinchtab.rs`, `blob_bridge.rs`, `handler.rs`, `client.rs`, `cli/mod.rs`, `bin/{oms_ext_browser.rs, om_browser.rs}`, and `extension.toml`, verified by `tests/integration/` against real loopback `GatewayServer` and live `pinchtab`.
-4. Add `deploy/Dockerfile.browser` and `deploy/docker-compose.browser.yml`, synchronize `docs/architecture.md`, `docs/roadmap.md`, and `docs/development.md`, run full workspace/Docker/live DeepSeek verification & profiling, and mark ADR 0014 `Accepted` and Spec 0017 `Implemented`.
+4. Add `deploy/Dockerfile.browser` and `deploy/docker-compose.browser.yml`, synchronize `docs/architecture.md`, `docs/roadmap.md`, and `docs/development.md`, run full workspace/Docker/live DeepSeek verification & profiling, and mark ADR 0016 `Accepted` and Spec 0017 `Implemented`.
 
 ## Verification
 
@@ -82,4 +82,4 @@ Verified by:
 - Modular unit suite ([`extensions/browser/tests/unit/`](../../extensions/browser/tests/unit/main.rs)) covering SSRF/IMDS/private-IP/oms-endpoint blocking, HTTPS + iframe `fill_secret` origin enforcement, `extension.toml` permission manifest validation, HKDF domain separation + `XChaCha20-Poly1305` vault & state encryption + RFC 6238 TOTP vectors, multi-Bot tab isolation, `BeforeInfer` `Zone 3A` zero-overhead rendering, macro partitioning around `fill_secret`/`upload_blob`, popup attribution, `paused_handoff` hibernation protection, and `om-browser` CLI rendering (`ui.rs`) & `cliclack` wizard validators (`wizard.rs`).
 - Loopback `GatewayServer` integration suite ([`extensions/browser/tests/integration/`](../../extensions/browser/tests/integration/main.rs)) covering `WS /v1/extension` Upcalls, `/v1/blobs` binary offload, live `BeforeInfer` `Zone 3A` injection, `Signal::BotStatusChanged { status: Closed }` automatic tab reaping, typed `BrowserControlClient` RPCs, and live `PinchTab v0.15.2` + headless Chrome end-to-end verification (`OMACHINE_BROWSER_LIVE_TEST=1`).
 - Multi-stage Linux `aarch64` Docker Compose verification (`o-machine-server` 202 MB + `o-machine-browser` 1.36 GB with SHA-256-verified `pinchtab v0.15.2`, Debian Chromium, and `fonts-noto-cjk`): verified cold idle (12.1 MiB cgroup MemUsage / 0 Chromium procs), 6 concurrent tabs across 2 Bots on 2 Chromium instances (720.7 MiB peak, ~11 MiB/extra tab), `BotStatus::Closed` immediate tab reaping, full idle auto-hibernation back to 0 Chromium procs (4 procs, 49.1 MB ps RSS), container restart durability of named profiles and AEAD credentials, `0600` ciphertext state snapshots, fail-closed `oms:8080` SSRF and disabled `eval` blocks, and live `deepseek-flash` multi-tab research + `Zone 3A` continuity + CJK form submission (which also surfaced and resolved an auto-focus gap in targeted `insert_text`).
-- Reference baselines: [ADR 0008](../decisions/0008-extension-plane-and-hot-plug-architecture.md), [ADR 0009](../decisions/0009-workspace-extension-architecture.md), [ADR 0014](../decisions/0014-browser-extension-architecture.md), and [Spec 0010](0010-workspace-extension.md).
+- Reference baselines: [ADR 0008](../decisions/0008-extension-plane-and-hot-plug-architecture.md), [ADR 0009](../decisions/0009-workspace-extension-architecture.md), [ADR 0016](../decisions/0016-browser-extension-architecture.md), and [Spec 0010](0010-workspace-extension.md).
