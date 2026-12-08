@@ -232,7 +232,7 @@ fn scheduler_capability_groups_and_heartbeat_prompt_link_cleanly_without_cross_e
 
             if let Some(claim) = &group.claim {
                 let linked = link_capability_template(claim, &namespaced, &raw_names);
-                assert!(linked.unresolved.is_empty());
+                assert_eq!(linked.unresolved, Vec::<String>::new());
                 assert!(!linked.text.contains("sleep Idle"));
             }
             let inst = group
@@ -265,11 +265,11 @@ fn scheduler_capability_groups_and_heartbeat_prompt_link_cleanly_without_cross_e
 
             for entry in &group.entries {
                 let desc = link_capability_template(&entry.description, &namespaced, &raw_names);
-                assert!(desc.unresolved.is_empty());
+                assert_eq!(desc.unresolved, Vec::<String>::new());
                 let mut schema = entry.params_schema.clone();
                 let schema_unresolved =
                     link_schema_descriptions(&mut schema, &namespaced, &raw_names);
-                assert!(schema_unresolved.is_empty());
+                assert_eq!(schema_unresolved, Vec::<String>::new());
                 assert_all_schema_properties_described(&schema, &entry.name)?;
                 assert!(!schema.to_string().contains("config.min_interval_secs"));
             }

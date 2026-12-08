@@ -1028,7 +1028,7 @@ fn browser_capability_groups_link_cleanly_across_multi_instance_sources() -> Tes
 
             let claim = group.claim.as_deref().ok_or("missing claim")?;
             let linked_claim = link_capability_template(claim, &namespaced, &raw_names);
-            assert!(linked_claim.unresolved.is_empty());
+            assert_eq!(linked_claim.unresolved, Vec::<String>::new());
             assert!(linked_claim.text.contains(&namespaced));
 
             let inst = group
@@ -1058,7 +1058,7 @@ fn browser_capability_groups_link_cleanly_across_multi_instance_sources() -> Tes
 
             for entry in &group.entries {
                 let desc = link_capability_template(&entry.description, &namespaced, &raw_names);
-                assert!(desc.unresolved.is_empty());
+                assert_eq!(desc.unresolved, Vec::<String>::new());
                 if entry.name == TOOL_DOWNLOAD {
                     assert!(desc.text.contains(KERNEL_CAPABILITY_READ_BLOB));
                 }
@@ -1075,7 +1075,7 @@ fn browser_capability_groups_link_cleanly_across_multi_instance_sources() -> Tes
                 let mut schema = entry.params_schema.clone();
                 let schema_unresolved =
                     link_schema_descriptions(&mut schema, &namespaced, &raw_names);
-                assert!(schema_unresolved.is_empty());
+                assert_eq!(schema_unresolved, Vec::<String>::new());
             }
         }
     }

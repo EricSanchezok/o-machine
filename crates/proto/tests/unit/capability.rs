@@ -175,7 +175,7 @@ fn capability_template_linker_resolves_known_symbols_and_preserves_foreign_templ
         "node_macbook_ws",
         &["exec", "proc"],
     );
-    assert!(linked.unresolved.is_empty());
+    assert_eq!(linked.unresolved, Vec::<String>::new());
     assert_eq!(
         linked.text,
         format!(
@@ -189,7 +189,7 @@ fn capability_template_linker_resolves_known_symbols_and_preserves_foreign_templ
         KERNEL_GROUP_NAME,
         &["send"],
     );
-    assert!(kernel_link.unresolved.is_empty());
+    assert_eq!(kernel_link.unresolved, Vec::<String>::new());
     assert_eq!(kernel_link.text, "Use send in kernel");
 
     // Unknown tool / builtin targets are flagged in `unresolved` and preserved verbatim;
@@ -239,7 +239,7 @@ fn capability_template_linker_resolves_known_symbols_and_preserves_foreign_templ
         }
     });
     let unresolved = link_schema_descriptions(&mut schema, "ext_workspace_ws", &["exec", "proc"]);
-    assert!(unresolved.is_empty());
+    assert_eq!(unresolved, Vec::<String>::new());
     assert_eq!(schema["description"], "Root for ext_workspace_ws");
     assert_eq!(
         schema["properties"]["mode"]["description"],

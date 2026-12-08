@@ -236,7 +236,7 @@ fn memory_capability_groups_link_cleanly_for_default_and_custom_sources() -> Tes
             );
             for entry in &group.entries {
                 let desc = link_capability_template(&entry.description, &namespaced, &raw_names);
-                assert!(desc.unresolved.is_empty());
+                assert_eq!(desc.unresolved, Vec::<String>::new());
                 if entry.name == TOOL_FORGET {
                     let expected_recall = encode_remote_capability_name(
                         &source_id,
@@ -248,7 +248,7 @@ fn memory_capability_groups_link_cleanly_for_default_and_custom_sources() -> Tes
                 let mut schema = entry.params_schema.clone();
                 let schema_unresolved =
                     link_schema_descriptions(&mut schema, &namespaced, &raw_names);
-                assert!(schema_unresolved.is_empty());
+                assert_eq!(schema_unresolved, Vec::<String>::new());
             }
         }
     }
