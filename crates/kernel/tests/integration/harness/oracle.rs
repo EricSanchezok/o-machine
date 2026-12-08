@@ -48,6 +48,10 @@ pub(crate) enum ScriptedStep {
         release: Arc<Notify>,
         turn: AssistantTurn,
     },
+    WithFinishReason {
+        turn: AssistantTurn,
+        finish_reason: FinishReason,
+    },
     Fail(KernelError),
 }
 
@@ -162,6 +166,14 @@ impl ScriptedStep {
                     finish_reason,
                 })
             }
+            Self::WithFinishReason {
+                turn,
+                finish_reason,
+            } => Ok(InferOutcome {
+                turn,
+                usage: sample_usage(model, 120, 64),
+                finish_reason,
+            }),
             Self::Fail(err) => Err(err),
         }
     }

@@ -265,7 +265,7 @@ impl InferCaller {
                 if outcome.is_truncated() && !outcome.turn.calls.is_empty() {
                     self.metrics.inc_infer_errors();
                     let err = KernelError::oracle(
-                        OracleErrorKind::InvalidRequest,
+                        OracleErrorKind::OutputTruncated,
                         format!(
                             "model '{}' hit max_tokens while emitting {} capability call(s); refusing truncated arguments",
                             outcome.usage.model,
@@ -341,7 +341,7 @@ impl InferCaller {
         }
         if outcome.finish_reason == FinishReason::ContentFilter {
             return Err(KernelError::oracle(
-                OracleErrorKind::InvalidRequest,
+                OracleErrorKind::ContentFiltered,
                 "generation blocked by upstream content filter",
             ));
         }

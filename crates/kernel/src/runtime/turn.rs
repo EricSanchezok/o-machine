@@ -5,8 +5,9 @@
 //! Unified `run_turn` execution loop shared 100% identically by Foreground and every `Bot`.
 //!
 //! Coordinates `PriorityInbox` step-level `Urgent` preemption (`PreemptStep`), non-preemptive
-//! `High > Normal > Low` step-boundary message draining, whole-turn `AbortTurn`, `ContextOverflow`
-//! self-healing, `StuckDetector` doom-loop guardrails, and `final_response && inbox.is_empty()` exit.
+//! `High > Normal > Low` step-boundary message draining, whole-turn `AbortTurn`, delegated
+//! [`super::recovery::infer_with_recovery`] healing, `StuckDetector` doom-loop guardrails, and
+//! `final_response && inbox.is_empty()` exit.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,13 +27,11 @@ use crate::capability::{
 use crate::clock::Clock;
 use crate::error::{KernelError, Result};
 use crate::hook::HookRegistry;
-use crate::oracle::{Context, InferCaller, InferDelta, InferOutcome, InferRequest};
-use crate::runtime::align::trim_context_for_overflow;
+use crate::oracle::{Context, InferCaller, InferDelta};
 use crate::runtime::inbox::{Envelope, PriorityInbox};
+use crate::runtime::recovery::infer_with_recovery;
 use crate::store::BlobStore;
 use crate::telemetry::{RuntimeMetrics, Telemetry, TelemetryEntry, Usage};
-
-const MAX_OVERFLOW_RETRIES: usize = 2;
 
 /// Thin adapter trait isolating peripheral policy hooks between Foreground and `Bot`
 /// without polluting the unified [`run_turn`] state machine.
@@ -160,8 +159,7 @@ pub(crate) async fn run_turn<H: TurnHost>(
         }
 
         let outcome =
-            match infer_with_overflow_healing(deps, host, ctx, &budget_tracker, &step_cancel).await
-            {
+            match infer_with_recovery(deps, host, ctx, &budget_tracker, &step_cancel).await {
                 Ok(out) => out,
                 Err(KernelError::Cancelled) => {
                     drop(step_guard);
@@ -277,107 +275,6 @@ async fn drain_and_commit_envelopes<H: TurnHost>(
     }
     host.commit_envelopes(ctx, batch).await?;
     Ok(true)
-}
-
-async fn infer_with_overflow_healing<H: TurnHost>(
-    deps: &TurnDeps<'_>,
-    host: &mut H,
-    ctx: &mut Context,
-    budget_tracker: &BudgetTracker,
-    step_cancel: &CancelToken,
-) -> Result<InferOutcome> {
-    let mut tried_emergency_compact = false;
-    let mut trim_attempts = 0_usize;
-
-    loop {
-        let emitted_delta = AtomicBool::new(false);
-        let res =
-            run_single_infer_attempt(deps, host, ctx, budget_tracker, step_cancel, &emitted_delta)
-                .await;
-
-        let Err(err) = res else {
-            return res;
-        };
-        if !err.is_context_overflow() || emitted_delta.load(Ordering::Relaxed) {
-            return Err(err);
-        }
-
-        if !tried_emergency_compact {
-            tried_emergency_compact = true;
-            match host.emergency_compact(ctx, step_cancel).await {
-                Ok(true) => {
-                    deps.telemetry.record(TelemetryEntry::Trace {
-                        kind: "runtime.context_overflow_compacted".to_owned(),
-                        payload: json!({
-                            "actor": host.actor_id(),
-                            "remaining_items": ctx.items.len(),
-                        }),
-                        created_at: deps.clock.now_ms(),
-                    });
-                    continue;
-                }
-                Err(KernelError::Cancelled) => return Err(KernelError::Cancelled),
-                Ok(false) | Err(_) => {}
-            }
-        }
-
-        if trim_attempts < MAX_OVERFLOW_RETRIES && trim_context_for_overflow(ctx) {
-            trim_attempts += 1;
-            deps.telemetry.record(TelemetryEntry::Trace {
-                kind: "runtime.context_overflow_trimmed".to_owned(),
-                payload: json!({
-                    "actor": host.actor_id(),
-                    "attempt": trim_attempts,
-                    "remaining_items": ctx.items.len(),
-                }),
-                created_at: deps.clock.now_ms(),
-            });
-            continue;
-        }
-
-        return Err(err);
-    }
-}
-
-async fn run_single_infer_attempt<H: TurnHost>(
-    deps: &TurnDeps<'_>,
-    host: &H,
-    ctx: &Context,
-    budget_tracker: &BudgetTracker,
-    step_cancel: &CancelToken,
-    emitted_delta: &AtomicBool,
-) -> Result<InferOutcome> {
-    let on_delta = |delta: InferDelta<'_>| {
-        emitted_delta.store(true, Ordering::Relaxed);
-        host.on_delta(delta);
-    };
-    let req = InferRequest {
-        model: deps.model,
-        context: ctx,
-        capabilities: deps.capability_specs,
-        temperature: None,
-        max_tokens: None,
-        reasoning_effort: None,
-        extra: None,
-    };
-
-    let fut = deps
-        .infer
-        .infer_step(host.actor_id(), req, step_cancel, &on_delta);
-    if let Some(remaining) = budget_tracker.remaining_duration() {
-        if let Ok(inner) = tokio::time::timeout(remaining, fut).await {
-            inner
-        } else {
-            step_cancel.cancel();
-            let max_ms = deps.budget.max_duration_ms.unwrap_or(0);
-            Err(KernelError::GuardrailExceeded {
-                actor: host.actor_id().to_owned(),
-                reason: format!("exceeded max_duration_ms ({max_ms}ms)"),
-            })
-        }
-    } else {
-        fut.await
-    }
 }
 
 async fn run_and_commit_calls<H: TurnHost>(

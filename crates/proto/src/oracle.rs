@@ -186,6 +186,174 @@ impl RouteTarget {
     }
 }
 
+/// Default additional retry attempts per candidate target after its initial attempt (`2` retries = `3` tries).
+pub const DEFAULT_ORACLE_MAX_RETRIES_PER_TARGET: u32 = 2;
+
+/// Default base delay for Full-Jitter exponential backoff in milliseconds (`500ms`).
+pub const DEFAULT_ORACLE_RETRY_INITIAL_DELAY_MS: u64 = 500;
+
+/// Default maximum exponential backoff ceiling in milliseconds (`10s`).
+pub const DEFAULT_ORACLE_RETRY_MAX_DELAY_MS: u64 = 10_000;
+
+/// Default upper bound on honored upstream `Retry-After` hints in milliseconds (`30s`).
+pub const DEFAULT_ORACLE_MAX_RETRY_AFTER_MS: u64 = 30_000;
+
+/// Hard upper bound for [`RetryPolicy::max_retries_per_target`] (`10`).
+pub const MAX_ORACLE_RETRIES_PER_TARGET: u32 = 10;
+
+/// Hard upper bound for [`RetryPolicy::max_delay_ms`] (`120s`).
+pub const MAX_ORACLE_RETRY_DELAY_MS: u64 = 120_000;
+
+/// Hard upper bound for [`RetryPolicy::max_retry_after_ms`] (`300s`).
+pub const MAX_ORACLE_RETRY_AFTER_MS: u64 = 300_000;
+
+/// Bounded pre-first-delta transient retry policy shared by `OracleRouter` and `[oracle.retry]`.
+// Source: AWS Architecture Blog, "Exponential Backoff And Jitter" —
+// https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/
+// Derived: Full Jitter `random_between(0, min(max_delay, initial_delay * 2^attempt))` prevents
+// synchronized multi-Bot retry storms while honoring bounded upstream `Retry-After` floors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetryPolicy {
+    /// Maximum additional attempts per candidate target after its initial attempt (`0` disables same-target retries).
+    #[serde(default = "default_oracle_max_retries_per_target")]
+    pub max_retries_per_target: u32,
+    /// Exponential backoff base delay for retry attempt `0`, in milliseconds.
+    #[serde(default = "default_oracle_retry_initial_delay_ms")]
+    pub initial_delay_ms: u64,
+    /// Upper ceiling for exponential backoff before jitter, in milliseconds.
+    #[serde(default = "default_oracle_retry_max_delay_ms")]
+    pub max_delay_ms: u64,
+    /// Maximum upstream `Retry-After` hint honored in milliseconds; larger hints disqualify that target.
+    #[serde(default = "default_oracle_max_retry_after_ms")]
+    pub max_retry_after_ms: u64,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_retries_per_target: DEFAULT_ORACLE_MAX_RETRIES_PER_TARGET,
+            initial_delay_ms: DEFAULT_ORACLE_RETRY_INITIAL_DELAY_MS,
+            max_delay_ms: DEFAULT_ORACLE_RETRY_MAX_DELAY_MS,
+            max_retry_after_ms: DEFAULT_ORACLE_MAX_RETRY_AFTER_MS,
+        }
+    }
+}
+
+impl RetryPolicy {
+    /// Returns a policy that disables same-target retries while still allowing single-pass failover.
+    #[inline]
+    #[must_use]
+    pub const fn disabled() -> Self {
+        Self {
+            max_retries_per_target: 0,
+            initial_delay_ms: DEFAULT_ORACLE_RETRY_INITIAL_DELAY_MS,
+            max_delay_ms: DEFAULT_ORACLE_RETRY_MAX_DELAY_MS,
+            max_retry_after_ms: DEFAULT_ORACLE_MAX_RETRY_AFTER_MS,
+        }
+    }
+
+    /// Validates all configured retry bounds, returning a descriptive error message on violations.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_retries_per_target > MAX_ORACLE_RETRIES_PER_TARGET {
+            return Err(format!(
+                "max_retries_per_target ({}) exceeds maximum ({MAX_ORACLE_RETRIES_PER_TARGET})",
+                self.max_retries_per_target
+            ));
+        }
+        if self.max_delay_ms > MAX_ORACLE_RETRY_DELAY_MS {
+            return Err(format!(
+                "max_delay_ms ({}) exceeds maximum ({MAX_ORACLE_RETRY_DELAY_MS})",
+                self.max_delay_ms
+            ));
+        }
+        if self.initial_delay_ms > self.max_delay_ms {
+            return Err(format!(
+                "initial_delay_ms ({}) must be <= max_delay_ms ({})",
+                self.initial_delay_ms, self.max_delay_ms
+            ));
+        }
+        if self.max_retry_after_ms > MAX_ORACLE_RETRY_AFTER_MS {
+            return Err(format!(
+                "max_retry_after_ms ({}) exceeds maximum ({MAX_ORACLE_RETRY_AFTER_MS})",
+                self.max_retry_after_ms
+            ));
+        }
+        Ok(())
+    }
+
+    /// Computes the Full-Jitter cooldown delay in milliseconds for 0-based `retry_attempt`
+    /// given `jitter_unit` in `[0.0, 1.0]` and an optional upstream `retry_after_ms` floor.
+    ///
+    /// Returns `None` when `retry_attempt >= max_retries_per_target` or when `retry_after_ms`
+    /// exceeds `max_retry_after_ms` (signaling immediate disqualification of the rate-limited target).
+    #[must_use]
+    pub fn compute_delay_ms(
+        &self,
+        retry_attempt: u32,
+        retry_after_ms: Option<u64>,
+        jitter_unit: f64,
+    ) -> Option<u64> {
+        if retry_attempt >= self.max_retries_per_target {
+            return None;
+        }
+        if let Some(hint_ms) = retry_after_ms
+            && hint_ms > self.max_retry_after_ms
+        {
+            return None;
+        }
+
+        let exp = 1_u64.checked_shl(retry_attempt.min(30)).unwrap_or(u64::MAX);
+        let ceiling = self
+            .initial_delay_ms
+            .saturating_mul(exp)
+            .min(self.max_delay_ms);
+        let scale = quantize_unit_ten_thousandths(jitter_unit);
+        let scaled = u128::from(ceiling)
+            .saturating_mul(u128::from(scale))
+            .saturating_add(5_000)
+            / 10_000;
+        let jittered = u64::try_from(scaled).unwrap_or(ceiling).min(ceiling);
+        Some(jittered.max(retry_after_ms.unwrap_or(0)))
+    }
+}
+
+const fn default_oracle_max_retries_per_target() -> u32 {
+    DEFAULT_ORACLE_MAX_RETRIES_PER_TARGET
+}
+
+const fn default_oracle_retry_initial_delay_ms() -> u64 {
+    DEFAULT_ORACLE_RETRY_INITIAL_DELAY_MS
+}
+
+const fn default_oracle_retry_max_delay_ms() -> u64 {
+    DEFAULT_ORACLE_RETRY_MAX_DELAY_MS
+}
+
+const fn default_oracle_max_retry_after_ms() -> u64 {
+    DEFAULT_ORACLE_MAX_RETRY_AFTER_MS
+}
+
+fn quantize_unit_ten_thousandths(unit: f64) -> u16 {
+    if !unit.is_finite() || unit <= 0.0 {
+        return 0;
+    }
+    if unit >= 1.0 {
+        return 10_000;
+    }
+    let mut lo = 0_u16;
+    let mut hi = 10_000_u16;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if f64::from(mid) / 10_000.0 <= unit {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
+
 /// Structured outcome of a successful live connectivity probe (`oracle.probe`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbeReport {

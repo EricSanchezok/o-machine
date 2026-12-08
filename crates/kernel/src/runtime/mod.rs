@@ -7,6 +7,7 @@
 mod align;
 mod config;
 mod inbox;
+mod recovery;
 mod slot;
 mod turn;
 

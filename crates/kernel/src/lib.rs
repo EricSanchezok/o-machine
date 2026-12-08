@@ -29,5 +29,5 @@ pub mod telemetry;
 
 pub use cancel::{CancelGuard, CancelToken, Heartbeat};
 pub use clock::{Clock, ManualClock, SystemClock};
-pub use error::{KernelError, OracleErrorKind, Result, StoreErrorKind};
+pub use error::{KernelError, OracleErrorKind, RecoveryClass, Result, StoreErrorKind};
 pub use kernel::{Kernel, KernelConfig, KernelDeps};
