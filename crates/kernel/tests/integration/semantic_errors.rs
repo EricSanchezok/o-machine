@@ -330,11 +330,9 @@ async fn not_found_fuzzy_suggestions_respect_prefix_priority_and_caller_visibili
         .bots()
         .spawn(
             &BotSender::foreground(),
-            "scoped-bot".to_owned(),
-            "Test policy visibility".to_owned(),
-            None,
-            Some(vec![Part::text("try tools")]),
-            Some(policy),
+            proto::control::BotSpawnRequest::new("scoped-bot", "Test policy visibility")
+                .with_parts(vec![Part::text("try tools")])
+                .with_policy(policy),
         )
         .await?;
     h.wait_until_bots_idle().await;
@@ -445,11 +443,9 @@ async fn exposure_and_policy_denials_provide_actionable_remediation_hints() -> T
         .bots()
         .spawn(
             &BotSender::foreground(),
-            "policy-bot".to_owned(),
-            "Check hints".to_owned(),
-            None,
-            Some(vec![Part::text("go")]),
-            Some(policy),
+            proto::control::BotSpawnRequest::new("policy-bot", "Check hints")
+                .with_parts(vec![Part::text("go")])
+                .with_policy(policy),
         )
         .await?;
     h.wait_until_bots_idle().await;

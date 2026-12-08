@@ -847,11 +847,7 @@ async fn verify_bot_forget_denied_and_operator_forget(
         .bots()
         .spawn(
             &BotSender::Agent(Caller::Foreground),
-            "helper-bot".to_owned(),
-            "Tests forget guard".to_owned(),
-            None,
-            None,
-            None,
+            proto::control::BotSpawnRequest::new("helper-bot", "Tests forget guard"),
         )
         .await?;
     h.oracle.push_turn(vec![CapabilityCall::new(
@@ -1040,11 +1036,7 @@ async fn verify_internal_bot_acl(h: &MemoryE2eHarness) -> TestResult {
         .bots()
         .spawn(
             &BotSender::Agent(Caller::Foreground),
-            "helios-engineer".to_owned(),
-            "Maintains Helios roadmap".to_owned(),
-            None,
-            None,
-            None,
+            proto::control::BotSpawnRequest::new("helios-engineer", "Maintains Helios roadmap"),
         )
         .await?;
     let int_acl = h
@@ -1084,11 +1076,10 @@ async fn verify_extension_bot_default_deny(h: &MemoryE2eHarness) -> Result<BotId
         .bots()
         .spawn(
             &BotSender::Extension(social_source),
-            "peer-alice-host".to_owned(),
-            "Hosts peer Alice chat about Helios".to_owned(),
-            None,
-            None,
-            None,
+            proto::control::BotSpawnRequest::new(
+                "peer-alice-host",
+                "Hosts peer Alice chat about Helios",
+            ),
         )
         .await?;
     let peer_acl0 = h

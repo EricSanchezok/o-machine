@@ -5,6 +5,7 @@
 //! Symmetric handler execution contexts ([`ExtensionCallContext`] and [`ExtensionSignalContext`])
 //! supplied to [`super::ExtensionHandler`] callbacks.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use gateway::{
@@ -26,6 +27,7 @@ pub(super) struct CallContextInit {
     pub(super) call_id: String,
     pub(super) kind: CallKind,
     pub(super) actor: Option<Actor>,
+    pub(super) bot_labels: BTreeMap<String, String>,
     pub(super) parent_signal_id: Option<String>,
     pub(super) cancel: CancelToken,
     pub(super) sender: ExtensionSender,
@@ -39,6 +41,7 @@ pub struct ExtensionCallContext {
     call_id: String,
     kind: CallKind,
     actor: Option<Actor>,
+    bot_labels: BTreeMap<String, String>,
     parent_signal_id: Option<String>,
     cancel: CancelToken,
     sender: ExtensionSender,
@@ -52,6 +55,7 @@ impl ExtensionCallContext {
             call_id: init.call_id,
             kind: init.kind,
             actor: init.actor,
+            bot_labels: init.bot_labels,
             parent_signal_id: init.parent_signal_id,
             cancel: init.cancel,
             sender: init.sender,
@@ -85,6 +89,15 @@ impl ExtensionCallContext {
             Some(actor) => actor.bot_id(),
             None => None,
         }
+    }
+
+    /// Returns the authoritative read-only `Bot.labels` snapshot propagated by the kernel for
+    /// specialist `Bot` capability and hook invocations (always empty for `Foreground`,
+    /// `BeforeInput`, and `Control` upcalls).
+    #[inline]
+    #[must_use]
+    pub const fn bot_labels(&self) -> &BTreeMap<String, String> {
+        &self.bot_labels
     }
 
     /// Returns the propagated causal custom signal ID when this Control RPC was invoked inside

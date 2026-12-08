@@ -26,7 +26,7 @@ use proto::hook::{
 use proto::signal::{
     RuntimeChangeKind, Signal, SignalChannel, SignalFilter, SignalSpec, SignalTopic,
 };
-use proto::wire::{EXTENSION_PROTOCOL_VERSION, ExtensionRegistration};
+use proto::wire::ExtensionRegistration;
 use proto::{
     CapabilityOutput, ControlActionSpec, ControlServiceSpec, ExtensionConfigSnapshot, Map,
     SourceId, Value,
@@ -109,13 +109,13 @@ impl SchedulerManager {
     /// Builds the complete [`ExtensionRegistration`] handshake for `WS /v1/extension`.
     #[must_use]
     pub fn registration(source: Source) -> ExtensionRegistration {
-        ExtensionRegistration {
-            protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
-            source,
-            capability_groups: Self::capability_groups(),
-            skills: Vec::new(),
-            hooks: Self::hooks(),
-            signal_filter: Some(
+        ExtensionRegistration::new(source)
+            .with_name("Persistent Scheduler")
+            .with_version(env!("CARGO_PKG_VERSION"))
+            .with_platform(proto::current_platform_target())
+            .with_capability_groups(Self::capability_groups())
+            .with_hooks(Self::hooks())
+            .with_signal_filter(
                 SignalFilter::topics([
                     SignalTopic::Bots,
                     SignalTopic::Turns,
@@ -123,10 +123,9 @@ impl SchedulerManager {
                     SignalTopic::Custom,
                 ])
                 .with_exclude_self(true),
-            ),
-            signal_specs: Self::signal_specs(),
-            control_services: Self::control_services(),
-        }
+            )
+            .with_signal_specs(Self::signal_specs())
+            .with_control_services(Self::control_services())
     }
 
     /// Declares the two exposure-split, stutter-free capability groups:
@@ -384,6 +383,7 @@ impl SchedulerManager {
     pub fn control_services() -> Vec<ControlServiceSpec> {
         vec![
             ControlServiceSpec::new(SCHEDULER_CONTROL_NAMESPACE)
+                .with_interface(SCHEDULER_CONTROL_NAMESPACE)
                 .with_description(
                     "Persistent time & event scheduling, calendar projection, dry-run preview, proactive Heartbeat management, and execution audit logs",
                 )

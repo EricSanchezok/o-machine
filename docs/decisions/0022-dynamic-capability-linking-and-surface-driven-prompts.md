@@ -36,7 +36,7 @@ Chosen option: **Option 1 — Link-time symbol resolution in `CapabilityRegistry
 
 - `crates/proto/src/capability.rs` owns the 9 `KERNEL_CAPABILITY_*` constants, `KERNEL_BUILTIN_CAPABILITIES`, `GroupInstructions` (alongside `GroupClaim`), `CapabilityTemplateLink`, `link_capability_template`, and `link_schema_descriptions`. `crates/proto/src/skill.rs` owns `OMACHINE_SKILLS_DIR`.
 - `CapabilityRegistry` runs link-time expansion across all three registration paths (`register_kernel_builtins`, `register_group`, `replace_remote_groups`) prior to `CompiledSchema::compile` while leaving `RemoteCapability`'s wire `raw_group` and raw `spec.name` untouched, logs a structured `tracing::warn!` on unresolved explicit `{{tool:...}}`/`{{builtin:...}}` tokens without rejecting third-party MCP registrations, guards empty groups, exposes symmetric `foreground_group_instructions()`, and serves single-lock `foreground_surface()` / `bot_surface_for(&policy)` snapshots.
-- `kernel::runtime::surface::TurnSurface` resolves capabilities, group instructions, bot claims, skills, and filtered static slots once at turn start before calling `build_foreground_context` / `build_bot_context` and populating `TurnDeps.capability_specs`.
+- `kernel::runtime::surface::TurnSurface` resolves capabilities, group instructions, bot claims, skills, configured logical Bot model routes (`Oracle::route_aliases()`), and filtered static slots once at turn start before calling `build_foreground_context` / `build_bot_context` and populating `TurnDeps.capability_specs`.
 - `kernel::runtime::prompt`, `kernel::foreground::prompt`, and `kernel::bot::prompt` replace `foreground_kernel_protocol.md`, `bot_kernel_protocol.md`, and `runtime/slot.rs`, composing clean, policy-adaptive static system prompts with symmetric `# Capability Group Instructions` headers listing each group's actually mounted capabilities (collapsing large groups > 12 tools to `prefix: <group>__*, N capabilities`).
 - First-party extensions (`memory`, `scheduler`, `workspace`, `browser`) use link-time tokens in declarative capability specs, `encode_remote_capability_name` / `link_capability_template` in runtime hooks and Heartbeat reconciliation, and remove all cross-extension hardcodes.
 
@@ -68,7 +68,7 @@ Chosen option: **Option 1 — Link-time symbol resolution in `CapabilityRegistry
 
 ## Links
 
-- Implemented contract: [Spec 0022](../specs/0022-dynamic-capability-linking-and-surface-driven-prompts.md)
-- Related decisions: [0005](0005-unified-runtime-and-bot-architecture.md), [0008](0008-extension-plane-and-hot-plug-architecture.md), [0019](0019-semantic-capability-error-architecture.md), [0020](0020-scheduler-extension-architecture.md)
+- Implemented contract: [Spec 0023](../specs/0023-dynamic-capability-linking-and-surface-driven-prompts.md)
+- Related decisions: [0005](0005-unified-runtime-and-bot-architecture.md), [0008](0008-extension-plane-and-hot-plug-architecture.md), [0019](0019-semantic-capability-error-architecture.md), [0020](0020-scheduler-extension-architecture.md), [0021](0021-core-primitives-labels-ext-directory-and-reasoning.md)
 - External context-engineering reference: Anthropic, "Effective context engineering for AI agents" — https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents
 - External tool-design reference: Anthropic, "Writing effective tools for agents" — https://www.anthropic.com/engineering/writing-tools-for-agents

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::capability::AgentExposure;
 use crate::identity::FieldPatch;
+use crate::oracle::ReasoningEffort;
 
 /// Default maximum cross-extension Control Plane RPC relay hops (`4`).
 pub const DEFAULT_CONTROL_MAX_HOPS: u8 = 4;
@@ -167,8 +168,16 @@ const fn default_ext_infer_max_tpm() -> u64 {
 pub struct RuntimeConfigView {
     /// Primary model route/ID used by Foreground inference and Foreground compaction.
     pub default_model: String,
+    /// Optional default reasoning effort for Foreground inference (`None` = provider default;
+    /// never inherited by Bots or background compaction).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_reasoning_effort: Option<ReasoningEffort>,
     /// Optional dedicated model route/ID for specialist Bot execution and Bot compaction (`None` = `default_model`).
     pub bot_model: Option<String>,
+    /// Optional default reasoning effort for specialist Bot inference (`None` = provider default;
+    /// never applied to Bot compaction or `status_note` distillation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_reasoning_effort: Option<ReasoningEffort>,
     /// Optional low-cost auxiliary model route/ID for Bot `status_note` distillation (`None` = `default_model`).
     pub utility_model: Option<String>,
     /// Deterministically sorted `Zone 0C` / `Zone B0D` static prompt slots.
@@ -233,9 +242,15 @@ pub struct RuntimeConfigView {
 pub struct RuntimeConfigPatch {
     /// Replaces primary Foreground model route/ID.
     pub default_model: Option<String>,
+    /// Sets (`Set(...)`) or clears (`Clear` / JSON `null`) the Foreground reasoning effort default.
+    #[serde(default, skip_serializing_if = "FieldPatch::is_unchanged")]
+    pub default_reasoning_effort: FieldPatch<ReasoningEffort>,
     /// Sets (`Set(...)`) or clears (`Clear` / JSON `null`) the specialist `Bot` model override.
     #[serde(default, skip_serializing_if = "FieldPatch::is_unchanged")]
     pub bot_model: FieldPatch<String>,
+    /// Sets (`Set(...)`) or clears (`Clear` / JSON `null`) the specialist `Bot` reasoning effort default.
+    #[serde(default, skip_serializing_if = "FieldPatch::is_unchanged")]
+    pub bot_reasoning_effort: FieldPatch<ReasoningEffort>,
     /// Sets (`Set(...)`) or clears (`Clear` / JSON `null`) the auxiliary utility model override.
     #[serde(default, skip_serializing_if = "FieldPatch::is_unchanged")]
     pub utility_model: FieldPatch<String>,
@@ -299,11 +314,17 @@ impl RuntimeConfigPatch {
         if let Some(v) = &next.default_model {
             self.default_model = Some(v.trim().to_owned());
         }
+        if !next.default_reasoning_effort.is_unchanged() {
+            self.default_reasoning_effort = next.default_reasoning_effort.clone();
+        }
         if !next.bot_model.is_unchanged() {
             self.bot_model = match &next.bot_model {
                 FieldPatch::Set(v) => FieldPatch::Set(v.trim().to_owned()),
                 other => other.clone(),
             };
+        }
+        if !next.bot_reasoning_effort.is_unchanged() {
+            self.bot_reasoning_effort = next.bot_reasoning_effort.clone();
         }
         if !next.utility_model.is_unchanged() {
             self.utility_model = match &next.utility_model {

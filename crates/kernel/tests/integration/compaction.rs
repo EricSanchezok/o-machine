@@ -8,11 +8,15 @@
 //!    and expired ephemeral `Blob` placeholder fallback.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use kernel::capability::{Capability, CapabilityGroupMeta, CapabilityOutput, InvokeContext};
 use kernel::foreground::{FOREGROUND_COMPACTION_KEY, ForegroundCompaction};
+use kernel::hook::{BeforeInferOutput, Hook, HookContext, HookMeta, HookPoint};
+use kernel::oracle::Context;
+use kernel::runtime::trim_context_for_overflow;
 use kernel::store::{BlobStore, EventStore, NewEvent, StateStore};
 use kernel::telemetry::Telemetry;
 use kernel::{KernelError, OracleErrorKind};
@@ -20,6 +24,7 @@ use proto::Bytes;
 use proto::Value;
 use proto::capability::{AgentExposure, CapabilitySpec, InterruptPolicy};
 use proto::event::{BlobData, EventKind, Part, Priority};
+use proto::hook::{HookInput, HookOutput};
 use serde_json::json;
 
 use crate::TestResult;
@@ -217,11 +222,8 @@ async fn bot_step_compaction_reinserts_latest_user_anchor_and_handles_expired_bl
         .bots()
         .spawn(
             &kernel::bot::BotSender::foreground(),
-            "migrator".to_owned(),
-            "Schema migrator".to_owned(),
-            None,
-            Some(vec![Part::text("Execute migration v2 end-to-end")]),
-            None,
+            proto::control::BotSpawnRequest::new("migrator", "Schema migrator")
+                .with_parts(vec![Part::text("Execute migration v2 end-to-end")]),
         )
         .await?;
     h.wait_until_bots_idle().await;
@@ -357,11 +359,8 @@ async fn context_overflow_heals_via_same_model_emergency_compact_then_falls_back
         .bots()
         .spawn(
             &kernel::bot::BotSender::foreground(),
-            "emerg-compact".to_owned(),
-            "Recovery worker".to_owned(),
-            None,
-            Some(vec![Part::text("Run emergency compact task")]),
-            None,
+            proto::control::BotSpawnRequest::new("emerg-compact", "Recovery worker")
+                .with_parts(vec![Part::text("Run emergency compact task")]),
         )
         .await?;
     h.wait_until_bots_idle().await;
@@ -403,11 +402,8 @@ async fn context_overflow_heals_via_same_model_emergency_compact_then_falls_back
         .bots()
         .spawn(
             &kernel::bot::BotSender::foreground(),
-            "emerg-trim".to_owned(),
-            "Fallback trim worker".to_owned(),
-            None,
-            Some(vec![Part::text("Run single-group trim task")]),
-            None,
+            proto::control::BotSpawnRequest::new("emerg-trim", "Fallback trim worker")
+                .with_parts(vec![Part::text("Run single-group trim task")]),
         )
         .await?;
     h.wait_until_bots_idle().await;
@@ -554,6 +550,310 @@ async fn archive_transcript_preserves_call_args_blob_names_and_data_previews() -
     assert!(
         comp_prompt.contains("interrupted] partial voice reply"),
         "compactor transcript must preserve interrupted markers: {comp_prompt}"
+    );
+    Ok(())
+}
+
+struct DynamicBeforeInferHook {
+    label: &'static str,
+    phase: Arc<AtomicUsize>,
+    calls: Arc<AtomicUsize>,
+    seen_triggers: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl Hook for DynamicBeforeInferHook {
+    async fn call(&self, input: HookInput, _ctx: HookContext) -> kernel::Result<HookOutput> {
+        let HookInput::BeforeInfer(payload) = input else {
+            return Err(KernelError::InvalidArgument("expected BeforeInfer".into()));
+        };
+        let n = self.calls.fetch_add(1, Ordering::AcqRel) + 1;
+        let phase = self.phase.load(Ordering::Acquire);
+        let trigger = concat_parts_text(&payload.trigger_parts);
+        self.seen_triggers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(trigger);
+        Ok(HookOutput::BeforeInfer(BeforeInferOutput {
+            inject_texts: vec![format!("[{}=v{phase} call={n}]", self.label)],
+        }))
+    }
+}
+
+struct MutatePhaseCapability {
+    spec: CapabilitySpec,
+    phase: Arc<AtomicUsize>,
+    clock_advance_ms: i64,
+    clock: Arc<kernel::ManualClock>,
+}
+
+#[async_trait]
+impl Capability for MutatePhaseCapability {
+    fn spec(&self) -> &CapabilitySpec {
+        &self.spec
+    }
+
+    async fn invoke(&self, _args: Value, _ctx: InvokeContext) -> kernel::Result<CapabilityOutput> {
+        self.phase.fetch_add(1, Ordering::AcqRel);
+        if self.clock_advance_ms > 0 {
+            self.clock.advance_ms(self.clock_advance_ms);
+        }
+        Ok(CapabilityOutput::text("mutated"))
+    }
+}
+
+struct PhaseHookFixture {
+    hook_calls: Arc<AtomicUsize>,
+    seen_triggers: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+fn register_phase_hook_and_tool(
+    h: &TestHarness,
+    hook_label: &'static str,
+    initial_phase: usize,
+    exposure: AgentExposure,
+    group_name: &str,
+    tool_name: &str,
+    clock_advance_ms: i64,
+) -> kernel::Result<PhaseHookFixture> {
+    let phase = Arc::new(AtomicUsize::new(initial_phase));
+    let hook_calls = Arc::new(AtomicUsize::new(0));
+    let seen_triggers = Arc::new(std::sync::Mutex::new(Vec::new()));
+    h.kernel.hooks().register(
+        "test-phase-ext",
+        HookMeta::new("live_state", HookPoint::BeforeInfer),
+        Arc::new(DynamicBeforeInferHook {
+            label: hook_label,
+            phase: Arc::clone(&phase),
+            calls: Arc::clone(&hook_calls),
+            seen_triggers: Arc::clone(&seen_triggers),
+        }),
+    )?;
+    h.kernel.capabilities().register_group(
+        CapabilityGroupMeta {
+            name: group_name.to_owned(),
+            exposure,
+            claim: Some("Stateful phase tool".to_owned()),
+            instructions: None,
+        },
+        vec![Arc::new(MutatePhaseCapability {
+            spec: CapabilitySpec {
+                name: tool_name.to_owned(),
+                description: "mutate hook phase".to_owned(),
+                params_schema: json!({"type": "object"}),
+                exposure: None,
+                locks: Vec::new(),
+                interrupt_policy: InterruptPolicy::Cancel,
+            },
+            phase,
+            clock_advance_ms,
+            clock: Arc::clone(&h.clock),
+        })],
+    )?;
+    Ok(PhaseHookFixture {
+        hook_calls,
+        seen_triggers,
+    })
+}
+
+fn user_item_text(item: &EventKind) -> String {
+    match item {
+        EventKind::User { parts } => concat_parts_text(parts),
+        _ => String::new(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_mid_turn_compaction_reruns_before_infer_and_skips_wasted_exit_call() -> TestResult {
+    let mut cfg = TestHarness::default_config();
+    cfg.bot.compaction_watermark_pct = 75;
+    cfg.bot.min_recent_steps = 1;
+    let h = TestHarness::with_config(cfg);
+    h.oracle.set_max_context_tokens(1_000);
+    let fixture =
+        register_phase_hook_and_tool(&h, "live-tabs", 0, AgentExposure::Bot, "work", "step", 0)?;
+
+    // Step 1 sees live-tabs=v0 (hook #1) and mutates phase -> 1.
+    // Step 2 crosses watermark (820/1000) and mutates phase -> 2 -> compacts mid-turn & reruns hook #2!
+    // Step 3 (final no-call turn) also crosses watermark -> compacts on exit with ctx=None (NO hook #3!).
+    h.oracle.push_step(
+        "bot",
+        ScriptedStep::turn(call_turn("s1", "work__step", json!({}))),
+    );
+    h.oracle.push_step(
+        "bot",
+        ScriptedStep::with_input_tokens(call_turn("s2", "work__step", json!({})), 820),
+    );
+    h.oracle.push_step(
+        "generate:bot",
+        ScriptedStep::turn(text_turn("Archived step s1.")),
+    );
+    h.oracle.push_step(
+        "bot",
+        ScriptedStep::with_input_tokens(text_turn("All steps complete."), 820),
+    );
+    h.oracle.push_step(
+        "generate:bot",
+        ScriptedStep::turn(text_turn("Archived steps s1 and s2.")),
+    );
+
+    let _bot = h
+        .kernel
+        .bots()
+        .spawn(
+            &kernel::bot::BotSender::foreground(),
+            proto::control::BotSpawnRequest::new("researcher", "Long-running researcher")
+                .with_parts(vec![Part::text("Research competitors end-to-end")]),
+        )
+        .await?;
+    h.wait_until_bots_idle().await;
+
+    assert_eq!(
+        fixture.hook_calls.load(Ordering::Acquire),
+        2,
+        "BeforeInfer must fire at Turn start and after mid-turn compaction, never on dead Turn exit"
+    );
+    let triggers = fixture
+        .seen_triggers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert_eq!(triggers.len(), 2);
+    assert!(triggers[1].contains("Research competitors end-to-end"));
+
+    let bot_reqs: Vec<_> = h
+        .oracle
+        .recorded_requests()
+        .into_iter()
+        .filter(|r| r.model == "bot" && !r.is_generate)
+        .collect();
+    assert_eq!(bot_reqs.len(), 3);
+    assert_eq!(bot_reqs[0].system, bot_reqs[2].system);
+    assert!(user_item_text(&bot_reqs[2].items[0]).contains("Archived step s1."));
+    assert!(
+        user_item_text(&bot_reqs[2].items[1]).contains("<task_anchor>")
+            && user_item_text(&bot_reqs[2].items[1]).contains("Research competitors end-to-end")
+    );
+    assert!(
+        user_item_text(&bot_reqs[2].items[2]).contains("[live-tabs=v2 call=2]"),
+        "post-compaction Step 3 must receive refreshed Zone 3A after summary+anchor, got: {:?}",
+        bot_reqs[2].items
+    );
+    assert!(
+        user_item_text(&bot_reqs[2].items[3]).contains("<runtime_snapshot>")
+            && user_item_text(&bot_reqs[2].items[3]).contains("\"now_utc\":"),
+        "post-compaction Step 3 must retain UTC <runtime_snapshot> in Zone B3, got: {:?}",
+        bot_reqs[2].items
+    );
+
+    // Stage-2 deterministic overflow trim must preserve the contiguous leading User prefix
+    // [summary, anchor, Zone 3A, runtime_snapshot] intact while shedding older trailing tool steps.
+    let mut trim_ctx = Context {
+        system: bot_reqs[2].system.clone(),
+        items: bot_reqs[2].items.clone(),
+    };
+    trim_ctx.items.push(EventKind::Assistant(call_turn(
+        "s3",
+        "work__step",
+        json!({}),
+    )));
+    trim_ctx.items.push(EventKind::CapabilityResult {
+        call_id: "s3".to_owned(),
+        parts: vec![Part::text("mutated")],
+        is_error: false,
+    });
+    assert!(trim_context_for_overflow(&mut trim_ctx));
+    assert!(user_item_text(&trim_ctx.items[0]).contains("Archived step s1."));
+    assert!(user_item_text(&trim_ctx.items[1]).contains("Research competitors end-to-end"));
+    assert!(user_item_text(&trim_ctx.items[2]).contains("[live-tabs=v2 call=2]"));
+    assert!(user_item_text(&trim_ctx.items[3]).contains("<runtime_snapshot>"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn foreground_emergency_compaction_reruns_before_infer_and_refreshes_runtime_snapshot()
+-> TestResult {
+    let mut cfg = TestHarness::default_config();
+    cfg.foreground_compaction_watermark_pct = 0; // Disable post-turn async compaction.
+    let h = TestHarness::with_config(cfg);
+    let _fixture = register_phase_hook_and_tool(
+        &h,
+        "fg-phase",
+        1,
+        AgentExposure::Foreground,
+        "fgtools",
+        "bump",
+        5_000,
+    )?;
+
+    let (session, _rx) = h.connect_channel("cli:fg", "cli", "tok-fg")?;
+
+    // Turn 1: establishes an older User group eligible for emergency archiving.
+    send_text_frame(&h, &session, "fg-1", "remember alpha").await?;
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("noted alpha")));
+    h.kernel.step().await?;
+
+    // Turn 2: Step 1 bumps phase 1 -> 2 & advances clock +5000ms; Step 2 hits ContextOverflow ->
+    // Stage-1 emergency_compact archives Turn 1 and re-projects Zone 3A + fresh <runtime_snapshot>.
+    let before_bump_ms = h.clock.now_ms();
+    send_text_frame(&h, &session, "fg-2", "finish beta").await?;
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(call_turn("b1", "fgtools__bump", json!({}))),
+    );
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::Fail(KernelError::oracle(
+            OracleErrorKind::ContextOverflow,
+            "sudden foreground overflow",
+        )),
+    );
+    h.oracle.push_step(
+        "generate:foreground",
+        ScriptedStep::turn(text_turn("Turn 1 summary: alpha noted.")),
+    );
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("beta done")));
+    h.kernel.step().await?;
+
+    let fg_reqs: Vec<_> = h
+        .oracle
+        .recorded_requests()
+        .into_iter()
+        .filter(|r| r.model == "foreground" && !r.is_generate)
+        .collect();
+    let healed = fg_reqs.last().ok_or("missing healed foreground request")?;
+    let user_texts: Vec<String> = healed
+        .items
+        .iter()
+        .filter(|item| matches!(item, EventKind::User { .. }))
+        .map(user_item_text)
+        .collect();
+
+    assert!(
+        user_texts
+            .first()
+            .is_some_and(|t| t.contains("Turn 1 summary: alpha noted.")),
+        "expected archived Zone 1 summary first, got: {user_texts:?}"
+    );
+    assert!(
+        user_texts
+            .iter()
+            .any(|t| t.contains("[fg-phase=v2 call=3]")),
+        "expected refreshed Zone 3A BeforeInfer output after emergency compaction, got: {user_texts:?}"
+    );
+    let expected_now_utc = proto::time::format_utc_rfc3339_with_weekday(before_bump_ms + 5_000);
+    let expected_now = format!("\"now_utc\":\"{expected_now_utc}\"");
+    assert!(
+        user_texts.iter().any(|t| t.contains("<runtime_snapshot>")
+            && t.contains(&expected_now)
+            && !t.contains("now_ms")),
+        "expected refreshed <runtime_snapshot> with advanced now_utc ({expected_now}) and no now_ms, got: {user_texts:?}"
+    );
+    assert!(
+        user_texts.iter().any(|t| t.contains("finish beta")),
+        "expected current turn user message retained, got: {user_texts:?}"
     );
     Ok(())
 }

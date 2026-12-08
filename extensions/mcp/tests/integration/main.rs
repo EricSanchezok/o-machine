@@ -37,7 +37,7 @@ use om_ext_mcp::{
 };
 use proto::capability::{AgentExposure, CapabilityCall};
 use proto::event::{AssistantTurn, EventKind, Part, Source};
-use proto::wire::{EXTENSION_PROTOCOL_VERSION, ExtensionRegistration};
+use proto::wire::ExtensionRegistration;
 use proto::{ExtensionId, ExtensionPermissions, SourceId, SyscallScope, UpcallKind};
 use rmcp::ServerHandler;
 use rmcp::model::{
@@ -342,16 +342,9 @@ impl ExtensionHarness {
 
         let admin = OMachineClient::new(ClientConfig::new(&endpoint, admin_token))?;
         let ext_om = OMachineClient::new(ClientConfig::new(&endpoint, ext_token))?;
-        let registration = ExtensionRegistration {
-            protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
-            source: Source::new(mcp_source.clone(), "extension"),
-            capability_groups: Vec::new(),
-            skills: Vec::new(),
-            hooks: Vec::new(),
-            signal_filter: None,
-            signal_specs: Vec::new(),
-            control_services: vec![proto::ControlServiceSpec::new(MCP_CONTROL_NAMESPACE)],
-        };
+        let registration = ExtensionRegistration::new(Source::new(mcp_source.clone(), "extension"))
+            .with_control_services([proto::ControlServiceSpec::new(MCP_CONTROL_NAMESPACE)
+                .with_interface(MCP_CONTROL_NAMESPACE)]);
         let ext_client = ExtensionClient::connect(ext_om.clone(), registration);
         let host_port = Arc::new(GatewayMcpHostPort::new(
             mcp_source.clone(),

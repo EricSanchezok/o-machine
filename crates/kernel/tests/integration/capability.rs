@@ -1038,11 +1038,8 @@ async fn remote_reconnect_disconnect_of_old_epoch_never_releases_new_epoch_lease
         .bots()
         .spawn(
             &kernel::bot::BotSender::foreground(),
-            "lease-contender".to_owned(),
-            "Checks lock integrity".to_owned(),
-            None,
-            Some(vec![Part::text("try build")]),
-            None,
+            proto::control::BotSpawnRequest::new("lease-contender", "Checks lock integrity")
+                .with_parts(vec![Part::text("try build")]),
         )
         .await?;
 
@@ -1659,11 +1656,9 @@ async fn bot_prompt_adapts_to_policy_and_multi_instance_remote_linking_preserves
         .bots()
         .spawn(
             &BotSender::foreground(),
-            "multi-ws".to_owned(),
-            "Runs commands".to_owned(),
-            None,
-            Some(vec![Part::text("check mac")]),
-            Some(policy),
+            proto::control::BotSpawnRequest::new("multi-ws", "Runs commands")
+                .with_parts(vec![Part::text("check mac")])
+                .with_policy(policy),
         )
         .await?;
     h.wait_until_bots_idle().await;
@@ -1776,11 +1771,8 @@ async fn per_entry_exposure_narrowing_hides_foreground_only_tool_from_bots_and_r
         .bots()
         .spawn(
             &kernel::bot::BotSender::foreground(),
-            "narrow-bot".to_owned(),
-            "Checks memory".to_owned(),
-            None,
-            Some(vec![Part::text("try forget")]),
-            None,
+            proto::control::BotSpawnRequest::new("narrow-bot", "Checks memory")
+                .with_parts(vec![Part::text("try forget")]),
         )
         .await?;
     h.wait_until_bots_idle().await;

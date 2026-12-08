@@ -33,6 +33,7 @@ impl RecordedRequest {
     }
 }
 
+#[derive(Clone)]
 pub(crate) enum StreamPiece {
     Bytes(Vec<u8>),
     Wait {
@@ -42,6 +43,7 @@ pub(crate) enum StreamPiece {
     DropConnection,
 }
 
+#[derive(Clone)]
 pub(crate) struct MockResponse {
     pub status: u16,
     pub headers: Vec<(String, String)>,

@@ -19,7 +19,7 @@ use super::config::LiveExtensionConfig;
 use super::{ExtensionHandler, ExtensionSignalContext};
 
 enum SignalItem {
-    Signal(Signal),
+    Signal(Box<Signal>),
     Lagged {
         channel: SignalChannel,
         skipped: u64,
@@ -54,7 +54,7 @@ impl ChannelPipe {
             }
         }
         if matches!(
-            tx.try_send(SignalItem::Signal(signal)),
+            tx.try_send(SignalItem::Signal(Box::new(signal))),
             Err(TrySendError::Full(_))
         ) {
             self.dropped.fetch_add(1, Ordering::AcqRel);
@@ -272,7 +272,7 @@ async fn run_channel_worker<H: ExtensionHandler>(
                     let parent_id = sig.custom_id().map(str::to_owned);
                     let ctx =
                         ExtensionSignalContext::new(client, item_cancel, parent_id, item_config);
-                    h.on_signal(sig, ctx).await;
+                    h.on_signal(*sig, ctx).await;
                 }
                 SignalItem::Lagged { channel, skipped } => {
                     h.on_signal_lagged(channel, skipped).await;

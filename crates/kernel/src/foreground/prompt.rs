@@ -16,7 +16,7 @@ use proto::event::Part;
 use crate::runtime::{
     TurnSurface, append_static_slots, has_rendered_static_slots,
     render_capability_group_instructions, render_delegatable_capability_groups,
-    render_skills_section,
+    render_model_routes_section, render_skills_section,
 };
 
 /// Composes Foreground's deterministic static system prompt (`Zone 0`) strictly from `surface`.
@@ -47,6 +47,10 @@ pub(crate) fn compose_foreground_system(surface: &TurnSurface) -> Vec<Part> {
         &surface.skills,
     ) {
         system.push(skills_part);
+    }
+
+    if let Some(routes_part) = render_model_routes_section(&surface.model_routes, surface) {
+        system.push(routes_part);
     }
 
     append_static_slots(&mut system, &surface.static_slots, surface.max_static_bytes);
@@ -133,8 +137,13 @@ fn render_bot_orchestration_rule(surface: &TurnSurface) -> Option<String> {
 
     let mut clauses = Vec::new();
     if has_spawn {
+        let model_note = if surface.model_routes.is_empty() {
+            "`model`, `reasoning_effort`, `labels`"
+        } else {
+            "`model` from `# Available Bot Model Routes`, `reasoning_effort`, `labels`"
+        };
         clauses.push(format!(
-            "call `{KERNEL_CAPABILITY_SPAWN}` (optionally scoping `groups` from `# Delegatable Bot Capability Groups` and `skills` from `# Delegatable Bot Skills`, with initial `parts`) when no suitable Bot exists in the live `bots` roster—new Bots run in isolated contexts and cannot see your conversation history, so include self-contained goals, essential context, and needed blobs"
+            "call `{KERNEL_CAPABILITY_SPAWN}` (optionally scoping `groups` from `# Delegatable Bot Capability Groups`, `skills` from `# Delegatable Bot Skills`, {model_note}, and initial `parts`) when no suitable Bot exists in the live `bots` roster—new Bots run in isolated contexts and cannot see your conversation history, so include self-contained goals, essential context, and needed blobs"
         ));
     }
     if has_talk {
@@ -144,7 +153,7 @@ fn render_bot_orchestration_rule(surface: &TurnSurface) -> Option<String> {
     }
     if has_patch {
         clauses.push(format!(
-            "call `{KERNEL_CAPABILITY_PATCH_BOT}` to update a Bot's `name`, `role`, `instructions`, `groups`, or `skills`"
+            "call `{KERNEL_CAPABILITY_PATCH_BOT}` to update a Bot's `name`, `role`, `instructions`, `model`, `reasoning_effort`, `labels`, `groups`, or `skills`"
         ));
     }
     if has_stop {
@@ -159,7 +168,7 @@ fn render_bot_orchestration_rule(surface: &TurnSurface) -> Option<String> {
     }
     if has_query {
         clauses.push(format!(
-            "call `{KERNEL_CAPABILITY_QUERY_BOTS}` to inspect or search Bots beyond the live roster"
+            "call `{KERNEL_CAPABILITY_QUERY_BOTS}` (optionally filtered by `status`, `in_roster`, `labels`, or `keyword`) to inspect or search Bots beyond the live roster"
         ));
     }
 

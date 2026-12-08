@@ -269,9 +269,8 @@ async fn resilient_extension_client_re_registers_after_server_restart() -> TestR
         let Some(evt) = timeout_op("edge invoke", node.recv()).await? else {
             return Err("node closed before invoke".into());
         };
-        if let ExtensionEvent::Frame(ExtensionServerFrame::CapabilityInvoke {
-            call_id, name, ..
-        }) = evt
+        if let ExtensionEvent::Frame(frame) = evt
+            && let ExtensionServerFrame::CapabilityInvoke { call_id, name, .. } = *frame
         {
             assert_eq!(name, "ping_edge");
             break call_id;

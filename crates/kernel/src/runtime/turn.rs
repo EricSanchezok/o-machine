@@ -9,11 +9,13 @@
 //! [`super::recovery::infer_with_recovery`] healing, `StuckDetector` doom-loop guardrails, and
 //! `final_response && inbox.is_empty()` exit.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use proto::ReasoningEffort;
 use proto::capability::{CapabilityCall, CapabilitySpec};
 use proto::event::{AssistantTurn, Event, EventKind, Part, Source};
 use proto::policy::BotPolicy;
@@ -66,7 +68,15 @@ pub(crate) trait TurnHost: Send + Sync {
 
     /// Optional proactive step-boundary compaction check (e.g. `Bot` checks 75% watermark after
     /// healthy steps; Foreground compacts asynchronously after turn completion).
-    async fn maybe_compact_after_step(&mut self, _usage: &Usage, _ctx: &mut Context) -> Result<()> {
+    ///
+    /// `ctx` is `Some` when another step in the current Turn will follow (so `ctx.items` must be
+    /// re-projected with fresh `BeforeInfer` context), and `None` when the Turn has already
+    /// completed and `ctx` is about to be dropped.
+    async fn maybe_compact_after_step(
+        &mut self,
+        _usage: &Usage,
+        _ctx: Option<&mut Context>,
+    ) -> Result<()> {
         Ok(())
     }
 
@@ -104,8 +114,10 @@ pub(crate) enum TurnOutcome {
 /// Shared execution dependencies for [`run_turn`].
 pub(crate) struct TurnDeps<'a> {
     pub(crate) model: &'a str,
+    pub(crate) reasoning_effort: Option<ReasoningEffort>,
     pub(crate) capability_specs: &'a [CapabilitySpec],
     pub(crate) bot_policy: Option<&'a BotPolicy>,
+    pub(crate) bot_labels: Option<&'a Arc<BTreeMap<String, String>>>,
     pub(crate) budget: RunBudget,
     pub(crate) capability_idle_timeout: Duration,
     pub(crate) stuck_warn_threshold: usize,
@@ -149,12 +161,9 @@ pub(crate) async fn run_turn<H: TurnHost>(
         let (step_cancel, step_guard) = inbox.begin_step(turn_abort);
         if step_cancel.is_cancelled() {
             drop(step_guard);
-            if turn_abort.is_cancelled() {
-                return Ok(TurnOutcome::Aborted {
-                    partial_event: None,
-                });
+            if let Some(aborted) = abort_or_drain(host, ctx, inbox, turn_abort).await? {
+                return Ok(aborted);
             }
-            drain_and_commit_envelopes(host, ctx, inbox).await?;
             continue;
         }
 
@@ -163,12 +172,9 @@ pub(crate) async fn run_turn<H: TurnHost>(
                 Ok(out) => out,
                 Err(KernelError::Cancelled) => {
                     drop(step_guard);
-                    if turn_abort.is_cancelled() {
-                        return Ok(TurnOutcome::Aborted {
-                            partial_event: None,
-                        });
+                    if let Some(aborted) = abort_or_drain(host, ctx, inbox, turn_abort).await? {
+                        return Ok(aborted);
                     }
-                    drain_and_commit_envelopes(host, ctx, inbox).await?;
                     continue;
                 }
                 Err(err) => return Err(err),
@@ -236,8 +242,24 @@ pub(crate) async fn run_turn<H: TurnHost>(
         }
 
         drain_and_commit_envelopes(host, ctx, inbox).await?;
-        host.maybe_compact_after_step(&outcome.usage, ctx).await?;
+        host.maybe_compact_after_step(&outcome.usage, Some(ctx))
+            .await?;
     }
+}
+
+async fn abort_or_drain<H: TurnHost>(
+    host: &mut H,
+    ctx: &mut Context,
+    inbox: &PriorityInbox,
+    turn_abort: &CancelToken,
+) -> Result<Option<TurnOutcome>> {
+    if turn_abort.is_cancelled() {
+        return Ok(Some(TurnOutcome::Aborted {
+            partial_event: None,
+        }));
+    }
+    drain_and_commit_envelopes(host, ctx, inbox).await?;
+    Ok(None)
 }
 
 async fn finish_no_call_step<H: TurnHost>(
@@ -255,10 +277,10 @@ async fn finish_no_call_step<H: TurnHost>(
                 reason,
             });
         }
-        host.maybe_compact_after_step(usage, ctx).await?;
+        host.maybe_compact_after_step(usage, Some(ctx)).await?;
         return Ok(None);
     }
-    host.maybe_compact_after_step(usage, ctx).await?;
+    host.maybe_compact_after_step(usage, None).await?;
     Ok(Some(TurnOutcome::Completed {
         final_event: assistant_event,
     }))
@@ -308,6 +330,7 @@ async fn run_and_commit_calls<H: TurnHost>(
             clock: deps.clock,
             metrics: deps.metrics,
             bot_policy: deps.bot_policy,
+            bot_labels: deps.bot_labels,
             idle_timeout: deps.capability_idle_timeout,
             max_inline_bytes: deps.max_inline_bytes,
         },

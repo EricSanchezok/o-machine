@@ -113,8 +113,13 @@ pub(crate) fn build_request(
         if let Some(max_tokens) = req.max_tokens {
             obj.insert("max_tokens".to_owned(), json!(max_tokens));
         }
-        if let Some(effort) = req.reasoning_effort {
-            obj.insert("reasoning_effort".to_owned(), json!(effort));
+        if let Some(wire_effort) = match req.reasoning_effort {
+            None | Some(proto::ReasoningEffort::Off) => None,
+            Some(proto::ReasoningEffort::Low) => Some("low"),
+            Some(proto::ReasoningEffort::Medium) => Some("medium"),
+            Some(proto::ReasoningEffort::High | proto::ReasoningEffort::Max) => Some("high"),
+        } {
+            obj.insert("reasoning_effort".to_owned(), json!(wire_effort));
         }
     }
     deep_merge_extra(&mut body, req.extra);

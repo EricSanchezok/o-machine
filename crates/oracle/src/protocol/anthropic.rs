@@ -129,7 +129,13 @@ pub(crate) fn build_request(
         u32::try_from(target.model_spec.max_output_tokens.max(1024)).unwrap_or(u32::MAX);
     let default_max = model_max_output.min(16_384);
     let mut max_tokens = req.max_tokens.unwrap_or(default_max).min(model_max_output);
-    let mut thinking_budget = req.reasoning_effort.map(effort_to_thinking_budget);
+    let mut thinking_budget = match req.reasoning_effort {
+        None | Some(proto::ReasoningEffort::Off) => None,
+        Some(proto::ReasoningEffort::Low) => Some(2_048_u32),
+        Some(proto::ReasoningEffort::Medium) => Some(8_192_u32),
+        Some(proto::ReasoningEffort::High) => Some(16_384_u32),
+        Some(proto::ReasoningEffort::Max) => Some(32_768_u32),
+    };
     if let Some(budget) = thinking_budget {
         // Keep `budget < max_tokens <= model_max_output` so Anthropic never rejects the request.
         let clamped_budget = budget.min(model_max_output.saturating_sub(1024).max(1024));
@@ -257,14 +263,6 @@ fn encode_assistant_blocks(turn: &AssistantTurn) -> Vec<Value> {
         }));
     }
     blocks
-}
-
-fn effort_to_thinking_budget(effort: &str) -> u32 {
-    match effort.trim().to_ascii_lowercase().as_str() {
-        "low" | "minimal" => 2_048,
-        "high" | "xhigh" | "max" => 16_384,
-        _ => 8_192,
-    }
 }
 
 enum ActiveBlock {

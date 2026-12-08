@@ -5,7 +5,7 @@ Status: Implemented
 
 ## Intent
 
-Eliminate drift between wire capability names and LLM system/tool prompts across O-Machine's microkernel and first-party extensions while preserving strictly injective `<source>_<group>` remote namespacing and byte-identical `Zone 0` / `Zone B0` prefix KV-caching ([ADR 0021](../decisions/0021-dynamic-capability-linking-and-surface-driven-prompts.md)).
+Eliminate drift between wire capability names and LLM system/tool prompts across O-Machine's microkernel and first-party extensions while preserving strictly injective `<source>_<group>` remote namespacing and byte-identical `Zone 0` / `Zone B0` prefix KV-caching ([ADR 0022](../decisions/0022-dynamic-capability-linking-and-surface-driven-prompts.md)).
 
 Scope:
 - Centralize all 9 kernel built-in capability constants (`KERNEL_CAPABILITY_*`), `GroupInstructions`, `OMACHINE_SKILLS_DIR`, and pure link-time template expanders (`link_capability_template`, `link_schema_descriptions`) in `crates/proto`.
@@ -15,7 +15,7 @@ Scope:
 
 Non-goals:
 - Altering `namespace_remote_group` `<source>_<group>` encoding symmetry.
-- Changing compactor transcript formatting, `StuckDetector` fingerprinting, `<runtime_snapshot>` timestamp formatting, `StaticSlot` XML wrapping, or tool response projections (covered under [ADR 0022](../decisions/0022-agent-native-tool-surface-and-output-projections.md) and owning crate/extension specs).
+- Changing compactor transcript formatting, `StuckDetector` fingerprinting, `<runtime_snapshot>` timestamp formatting, `StaticSlot` XML wrapping, or tool response projections (covered under [ADR 0023](../decisions/0023-agent-native-tool-surface-and-output-projections.md) and owning crate/extension specs).
 
 ## Contract
 
@@ -32,7 +32,7 @@ Non-goals:
    - `CapabilityRegistry` exports `foreground_group_instructions()` symmetrically with `bot_group_instructions()` / `bot_group_instructions_for(&policy)`, and provides single-lock `foreground_surface()` / `bot_surface_for(&policy)`.
 
 3. **Surface-Driven Static System Prompts (`kernel::runtime`, `foreground`, `bot`)**:
-   - `TurnSurface::for_foreground` and `TurnSurface::for_bot` snapshot capabilities, group instructions, bot claims, skills, and exposure/policy-filtered static slots once per turn, feeding both `Context.system` and `TurnDeps.capability_specs`.
+   - `TurnSurface::for_foreground` and `TurnSurface::for_bot` snapshot capabilities, group instructions, bot claims, skills, configured `# Available Bot Model Routes` (`Oracle::route_aliases()`), and exposure/policy-filtered static slots once per turn, feeding both `Context.system` and `TurnDeps.capability_specs`.
    - `foreground/prompt.rs` and `bot/prompt.rs` reference `KERNEL_CAPABILITY_*` and `OMACHINE_SKILLS_DIR`, omit instructions for capabilities absent from `surface`, eliminate internal architecture jargon (`Zone 0B`, `Timeline::*`, `64-slot`), include `[from: kernel]` and non-blocking isolated Bot delegation guidance for Foreground, and clarify explicit `talk` reporting on stateless automated triggers for Bots.
    - `# Capability Group Instructions` renders symmetrically for Foreground and Bots with mounted capability listings (`## Group: <group> (capabilities: ...)` for `<= 12` capabilities, collapsing to `prefix: <group>__*, N capabilities` above 12).
    - `# Delegatable Bot Capability Groups` marks groups also mounted on Foreground with `[also mounted directly]`.

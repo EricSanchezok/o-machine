@@ -81,6 +81,7 @@ fn vision_pdf_spec() -> ModelSpec {
         ],
         max_context_tokens: 200_000,
         max_output_tokens: 8_192,
+        supports_reasoning: Some(true),
     }
 }
 

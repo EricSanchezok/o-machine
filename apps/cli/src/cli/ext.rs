@@ -21,8 +21,8 @@ use proto::extension::{
     RegistryExtensionEntry, is_valid_sha256_hex,
 };
 use proto::{
-    ExtensionId, ExtensionInstallResult, ExtensionManifest, ExtensionRuntimeState, MachineId,
-    current_platform_target,
+    ExtensionId, ExtensionInstallResult, ExtensionManagement, ExtensionManifest,
+    ExtensionRuntimeState, ExtensionSummary, MachineId, current_platform_target,
 };
 use sdk::{DEFAULT_REGISTRY_URL, RegistryClient};
 use serde_json::{Value, json};
@@ -82,8 +82,15 @@ pub struct ExtInstallArgs {
 /// Subcommands under `om ext`.
 #[derive(Debug, Subcommand)]
 pub enum ExtCommand {
-    /// List installed host-supervised extensions and their live runtime status.
-    List,
+    /// List all supervised and external/remote extensions with live connectivity and interfaces.
+    List {
+        /// Optional declared Control Plane interface family filter (e.g. `workspace`, `browser`).
+        #[arg(long)]
+        interface: Option<String>,
+        /// Filter to only currently connected (`--connected true`) or offline (`--connected false`) extensions.
+        #[arg(long)]
+        connected: Option<bool>,
+    },
     /// Search published extensions in a static `registry.json` catalog.
     Search(ExtSearchArgs),
     /// Inspect an extension's manifest, permission boundary, PID, and recent `stderr` tail.
@@ -134,7 +141,10 @@ pub async fn run_ext(
     json_out: bool,
 ) -> Result<()> {
     match command {
-        ExtCommand::List => run_list(target_opts, json_out).await,
+        ExtCommand::List {
+            interface,
+            connected,
+        } => run_list(target_opts, interface.as_deref(), connected, json_out).await,
         ExtCommand::Search(args) => run_search(target_opts, &args, json_out).await,
         ExtCommand::Inspect { id } => run_inspect(target_opts, &id, json_out).await,
         ExtCommand::Install(args) => run_install(target_opts, &args, json_out).await,
@@ -186,9 +196,18 @@ fn classify_install_target(raw: &str) -> InstallTargetKind {
     }
 }
 
-async fn run_list(target_opts: &TargetOptions, json_out: bool) -> Result<()> {
+async fn run_list(
+    target_opts: &TargetOptions,
+    interface: Option<&str>,
+    connected: Option<bool>,
+    json_out: bool,
+) -> Result<()> {
     let target = ConnectionTarget::resolve(target_opts)?;
-    let extensions = target.client.extensions().list().await?;
+    let extensions = target
+        .client
+        .extensions()
+        .list_filtered(interface, connected)
+        .await?;
     if json_out {
         print_json(&json!({ "extensions": extensions }))
     } else {
@@ -527,6 +546,24 @@ fn parse_optional_sha256(raw: Option<&str>, flag: &str) -> Result<Option<String>
     Ok(Some(val.to_ascii_lowercase()))
 }
 
+fn supervised_lifecycle(
+    summary: &ExtensionSummary,
+) -> (Option<ExtensionRuntimeState>, &[String], Option<&str>) {
+    match &summary.management {
+        ExtensionManagement::Supervised {
+            state,
+            missing_config,
+            last_error,
+            ..
+        } => (
+            Some(*state),
+            missing_config.as_slice(),
+            last_error.as_deref(),
+        ),
+        ExtensionManagement::External { .. } => (None, &[], None),
+    }
+}
+
 async fn finalize_install_outcome(
     target: &ConnectionTarget,
     args: &ExtInstallArgs,
@@ -534,7 +571,8 @@ async fn finalize_install_outcome(
     cli_installed_path: Option<&Path>,
     json_out: bool,
 ) -> Result<()> {
-    if outcome.extension.state == ExtensionRuntimeState::NeedsConfig
+    let (state, _, _) = supervised_lifecycle(&outcome.extension);
+    if state == Some(ExtensionRuntimeState::NeedsConfig)
         && !json_out
         && !args.yes
         && !args.disabled
@@ -546,12 +584,13 @@ async fn finalize_install_outcome(
         } else {
             "Installed"
         };
+        let version = outcome.extension.version.as_deref().unwrap_or("unknown");
         println!(
             "{}",
             success_badge(
                 &format!(
-                    "{verb} extension '{}' v{} — configuration required before startup.",
-                    outcome.extension.id, outcome.extension.version
+                    "{verb} extension '{}' v{version} — configuration required before startup.",
+                    outcome.extension.id
                 ),
                 mode
             )
@@ -607,15 +646,15 @@ fn render_install_outcome(
     } else {
         "Installed"
     };
+    let (state, missing_config, last_error) = supervised_lifecycle(&outcome.extension);
+    let version = outcome.extension.version.as_deref().unwrap_or("unknown");
+    let state_str = state.map_or("external", ExtensionRuntimeState::as_str);
     println!(
         "{}",
         success_badge(
             &format!(
-                "{verb} extension '{}' v{} (state: {}, connected: {})",
-                outcome.extension.id,
-                outcome.extension.version,
-                outcome.extension.state.as_str(),
-                outcome.extension.connected
+                "{verb} extension '{}' v{version} (state: {state_str}, connected: {})",
+                outcome.extension.id, outcome.extension.connected
             ),
             mode
         )
@@ -633,11 +672,11 @@ fn render_install_outcome(
             )
         );
     }
-    if outcome.extension.state == ExtensionRuntimeState::NeedsConfig {
-        let missing = if outcome.extension.missing_config.is_empty() {
+    if state == Some(ExtensionRuntimeState::NeedsConfig) {
+        let missing = if missing_config.is_empty() {
             "required fields".to_owned()
         } else {
-            outcome.extension.missing_config.join(", ")
+            missing_config.join(", ")
         };
         println!(
             "{}",
@@ -650,7 +689,7 @@ fn render_install_outcome(
             )
         );
     }
-    if let Some(err) = &outcome.extension.last_error {
+    if let Some(err) = last_error {
         println!("{}", warning_badge(err, mode));
     }
     Ok(())
@@ -729,23 +768,23 @@ async fn run_toggle(
         print_json(&json!({ "extension": summary }))
     } else {
         let mode = detect_color_mode();
+        let (state, missing_config, last_error) = supervised_lifecycle(&summary);
+        let state_str = state.map_or("external", ExtensionRuntimeState::as_str);
         println!(
             "{}",
             success_badge(
                 &format!(
-                    "{verb} extension '{}' (state: {}, connected: {})",
-                    summary.id,
-                    summary.state.as_str(),
-                    summary.connected
+                    "{verb} extension '{}' (state: {state_str}, connected: {})",
+                    summary.id, summary.connected
                 ),
                 mode
             )
         );
-        if summary.state == ExtensionRuntimeState::NeedsConfig {
-            let missing = if summary.missing_config.is_empty() {
+        if state == Some(ExtensionRuntimeState::NeedsConfig) {
+            let missing = if missing_config.is_empty() {
                 "required fields".to_owned()
             } else {
-                summary.missing_config.join(", ")
+                missing_config.join(", ")
             };
             println!(
                 "{}",
@@ -758,7 +797,7 @@ async fn run_toggle(
                 )
             );
         }
-        if let Some(err) = &summary.last_error {
+        if let Some(err) = last_error {
             println!("{}", warning_badge(err, mode));
         }
         Ok(())

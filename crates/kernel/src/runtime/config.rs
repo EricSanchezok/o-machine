@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use proto::ReasoningEffort;
 use proto::identity::FieldPatch;
 use proto::runtime::{ExtensionInferenceGuardrails, RuntimeConfigPatch, RuntimeConfigView};
 
@@ -22,7 +23,9 @@ use crate::runtime::StaticSlot;
 #[derive(Debug, Clone)]
 pub(crate) struct LiveConfigSnapshot {
     pub(crate) default_model: String,
+    pub(crate) default_reasoning_effort: Option<ReasoningEffort>,
     pub(crate) bot_model: Option<String>,
+    pub(crate) bot_reasoning_effort: Option<ReasoningEffort>,
     pub(crate) utility_model: Option<String>,
     pub(crate) static_slots: Arc<[StaticSlot]>,
     pub(crate) max_static_slot_bytes: usize,
@@ -66,7 +69,9 @@ impl LiveConfigSnapshot {
     pub(crate) fn to_view(&self) -> RuntimeConfigView {
         RuntimeConfigView {
             default_model: self.default_model.clone(),
+            default_reasoning_effort: self.default_reasoning_effort,
             bot_model: self.bot_model.clone(),
+            bot_reasoning_effort: self.bot_reasoning_effort,
             utility_model: self.utility_model.clone(),
             static_slots: self.static_slots.to_vec(),
             max_static_slot_bytes: self.max_static_slot_bytes,
@@ -152,12 +157,13 @@ impl LiveConfig {
         Ok(())
     }
 
-    /// Validates `patch` against the active snapshot without mutating live state.
-    pub(crate) fn validate_patch(&self, patch: &RuntimeConfigPatch) -> Result<()> {
+    /// Validates `patch` against the active snapshot without mutating live state, returning the
+    /// resulting preview snapshot for downstream cross-subsystem checks (such as Oracle validation).
+    pub(crate) fn validate_patch(&self, patch: &RuntimeConfigPatch) -> Result<LiveConfigSnapshot> {
         let mut preview = (*self.snapshot()).clone();
         apply_model_and_slot_patch(&mut preview, patch)?;
         apply_guardrail_and_bot_patch(&mut preview, patch)?;
-        Ok(())
+        Ok(preview)
     }
 
     /// Validates and atomically applies a [`RuntimeConfigPatch`], returning the updated view.
@@ -192,6 +198,11 @@ fn apply_model_and_slot_patch(
         }
         trimmed.clone_into(&mut next.default_model);
     }
+    match patch.default_reasoning_effort {
+        FieldPatch::Unchanged => {}
+        FieldPatch::Clear => next.default_reasoning_effort = None,
+        FieldPatch::Set(effort) => next.default_reasoning_effort = Some(effort),
+    }
     match &patch.bot_model {
         FieldPatch::Unchanged => {}
         FieldPatch::Clear => next.bot_model = None,
@@ -204,6 +215,11 @@ fn apply_model_and_slot_patch(
             }
             next.bot_model = Some(trimmed.to_owned());
         }
+    }
+    match patch.bot_reasoning_effort {
+        FieldPatch::Unchanged => {}
+        FieldPatch::Clear => next.bot_reasoning_effort = None,
+        FieldPatch::Set(effort) => next.bot_reasoning_effort = Some(effort),
     }
     match &patch.utility_model {
         FieldPatch::Unchanged => {}

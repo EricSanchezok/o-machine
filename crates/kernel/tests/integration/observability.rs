@@ -217,11 +217,8 @@ async fn hot_reload_static_slots_and_runtime_config_apply_on_next_turn_without_r
         .bots()
         .spawn(
             &kernel::bot::BotSender::foreground(),
-            "hot-bot".to_owned(),
-            "Hot reload checker".to_owned(),
-            None,
-            Some(vec![Part::text("check live config")]),
-            None,
+            proto::control::BotSpawnRequest::new("hot-bot", "Hot reload checker")
+                .with_parts(vec![Part::text("check live config")]),
         )
         .await?;
     h.wait_until_bots_idle().await;
@@ -416,11 +413,8 @@ async fn static_slot_exposure_isolates_foreground_bot_and_both_with_bot_policy()
         .bots()
         .spawn(
             &kernel::bot::BotSender::foreground(),
-            "slot-default-bot".to_owned(),
-            "tester".to_owned(),
-            None,
-            Some(vec![proto::event::Part::text("run")]),
-            None,
+            proto::control::BotSpawnRequest::new("slot-default-bot", "tester")
+                .with_parts(vec![proto::event::Part::text("run")]),
         )
         .await?;
     h.wait_until_bots_idle().await;
@@ -447,11 +441,9 @@ async fn static_slot_exposure_isolates_foreground_bot_and_both_with_bot_policy()
         .bots()
         .spawn(
             &kernel::bot::BotSender::foreground(),
-            "slot-scoped-bot".to_owned(),
-            "tester".to_owned(),
-            None,
-            Some(vec![proto::event::Part::text("run")]),
-            Some(restricted_policy),
+            proto::control::BotSpawnRequest::new("slot-scoped-bot", "tester")
+                .with_parts(vec![proto::event::Part::text("run")])
+                .with_policy(restricted_policy),
         )
         .await?;
     h.wait_until_bots_idle().await;

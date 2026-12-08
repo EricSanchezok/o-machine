@@ -155,7 +155,10 @@ async fn remote_url_install_enforces_anti_ssrf_redirects_sha256_and_succeeds_end
         .await?;
     assert_eq!(installed.extension.id.as_str(), "remote-demo");
     assert!(!installed.replaced);
-    assert!(installed.extension.pid.is_some());
+    assert!(matches!(
+        installed.extension.management,
+        proto::ExtensionManagement::Supervised { pid: Some(_), .. }
+    ));
 
     daemon.shutdown().await?;
     mock_task.abort();

@@ -13,6 +13,7 @@ use proto::runtime::StaticSlot;
 use proto::skill::SkillSummary;
 
 use crate::capability::CapabilityRegistry;
+use crate::oracle::{ModelSpec, Oracle};
 use crate::runtime::LiveConfigSnapshot;
 use crate::skill::SkillRegistry;
 
@@ -31,6 +32,8 @@ pub(crate) struct TurnSurface {
     pub(crate) bot_claims: Arc<[GroupClaim]>,
     /// Sorted skill summaries visible to this actor.
     pub(crate) skills: Vec<SkillSummary>,
+    /// Foreground-only: configured failover model route aliases and primary specs (empty for Bots).
+    pub(crate) model_routes: Vec<(String, Option<ModelSpec>)>,
     /// Exposure- and policy-filtered static prompt slots for this actor.
     pub(crate) static_slots: Vec<StaticSlot>,
     /// Maximum aggregate UTF-8 byte budget for static prompt slots.
@@ -43,9 +46,18 @@ impl TurnSurface {
     pub(crate) fn for_foreground(
         capabilities: &CapabilityRegistry,
         skills: &SkillRegistry,
+        oracle: &dyn Oracle,
         cfg: &LiveConfigSnapshot,
     ) -> Self {
         let cap_surface = capabilities.foreground_surface();
+        let model_routes = oracle
+            .route_aliases()
+            .into_iter()
+            .map(|alias| {
+                let spec = oracle.model(&alias);
+                (alias, spec)
+            })
+            .collect();
         let static_slots = cfg
             .static_slots
             .iter()
@@ -57,6 +69,7 @@ impl TurnSurface {
             group_instructions: cap_surface.group_instructions,
             bot_claims: cap_surface.bot_claims,
             skills: skills.list_summaries().to_vec(),
+            model_routes,
             static_slots,
             max_static_bytes: cfg.max_static_slot_bytes,
         }
@@ -86,6 +99,7 @@ impl TurnSurface {
             group_instructions: cap_surface.group_instructions,
             bot_claims: cap_surface.bot_claims,
             skills: skills.summaries_for_policy(Some(policy)),
+            model_routes: Vec::new(),
             static_slots,
             max_static_bytes: cfg.max_static_slot_bytes,
         }

@@ -10,8 +10,8 @@ Every string that enters an LLM context window — system protocols, `StaticSlot
 ## Sources of truth
 
 - [ADR 0019](../../../docs/decisions/0019-semantic-capability-error-architecture.md): semantic capability error diagnostics and schema validation.
-- [ADR 0021](../../../docs/decisions/0021-dynamic-capability-linking-and-surface-driven-prompts.md): link-time capability symbol resolution and `TurnSurface`-driven prompt assembly.
-- [ADR 0022](../../../docs/decisions/0022-agent-native-tool-surface-and-output-projections.md): per-entry capability exposure narrowing, hybrid tool output projections, and ISO/RFC 3339 time inputs.
+- [ADR 0022](../../../docs/decisions/0022-dynamic-capability-linking-and-surface-driven-prompts.md): link-time capability symbol resolution and `TurnSurface`-driven prompt assembly.
+- [ADR 0023](../../../docs/decisions/0023-agent-native-tool-surface-and-output-projections.md): per-entry capability exposure narrowing, hybrid tool output projections, and ISO/RFC 3339 time inputs.
 - [proto::capability](../../../crates/proto/src/capability.rs) & [proto::time](../../../crates/proto/src/time.rs): single-source linking, exposure, and UTC time helpers.
 - [repo-review](../repo-review/SKILL.md): blocking review gate #9 enforces this skill on every model-facing diff.
 

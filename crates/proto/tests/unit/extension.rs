@@ -111,6 +111,7 @@ fn signal_filter_and_extension_permissions_enforce_boundaries() -> TestResult {
             },
             created_at: 100,
             interrupted: false,
+            idempotency_key: None,
         },
         standalone: false,
     };
@@ -124,6 +125,7 @@ fn signal_filter_and_extension_permissions_enforce_boundaries() -> TestResult {
             },
             created_at: 101,
             interrupted: false,
+            idempotency_key: None,
         },
         standalone: false,
     };
@@ -1292,6 +1294,7 @@ fn timeline_append_contracts_validate_tags_and_skip_default_standalone() -> Test
                 parts: vec![Part::text("hi")],
             },
             interrupted: false,
+            idempotency_key: None,
             created_at: 100,
         },
         standalone: false,
@@ -1309,6 +1312,7 @@ fn timeline_append_contracts_validate_tags_and_skip_default_standalone() -> Test
                 parts: vec![Part::text("recorded")],
             },
             interrupted: false,
+            idempotency_key: None,
             created_at: 101,
         },
         standalone: true,

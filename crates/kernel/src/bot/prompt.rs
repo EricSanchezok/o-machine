@@ -92,7 +92,7 @@ fn render_bot_protocol(surface: &TurnSurface) -> String {
 
     if surface.has_capability(KERNEL_CAPABILITY_QUERY_BOTS) {
         rules.push(format!(
-            "Use `{KERNEL_CAPABILITY_QUERY_BOTS}` to inspect active or historical peer Bots when cross-bot collaboration is needed."
+            "Use `{KERNEL_CAPABILITY_QUERY_BOTS}` (optionally filtered by `status`, `labels`, or `keyword`) to inspect active or historical peer Bots when cross-bot collaboration is needed."
         ));
     }
 

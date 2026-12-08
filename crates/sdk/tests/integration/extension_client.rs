@@ -1212,26 +1212,72 @@ struct MockConfigHost {
 }
 
 #[async_trait]
-impl kernel::gateway::ControlNamespace for MockConfigHost {
-    async fn handle(
+impl kernel::gateway::ExtensionSupervisor for MockConfigHost {
+    fn list_supervised(&self) -> Vec<proto::ExtensionSummary> {
+        Vec::new()
+    }
+
+    fn get_supervised(&self, _: &ExtensionId) -> Option<proto::ExtensionDetail> {
+        None
+    }
+
+    fn is_supervised(&self, _: &ExtensionId) -> bool {
+        true
+    }
+
+    async fn install(
         &self,
-        action: &str,
-        _payload: Value,
-        ctx: kernel::gateway::ControlContext,
-    ) -> kernel::Result<Value> {
-        if action != "config.self" {
-            return Err(kernel::KernelError::InvalidArgument(action.to_owned()));
-        }
-        let proto::Actor::Extension { id } = ctx.actor else {
-            return Err(kernel::KernelError::Unauthorized("ext only".to_owned()));
-        };
+        _: proto::ExtensionInstallRequest,
+    ) -> kernel::Result<proto::ExtensionInstallResult> {
+        Err(kernel::KernelError::InvalidArgument("mock".to_owned()))
+    }
+
+    async fn remove(&self, _: &ExtensionId) -> kernel::Result<proto::ExtensionRemoveResult> {
+        Err(kernel::KernelError::InvalidArgument("mock".to_owned()))
+    }
+
+    async fn set_enabled(
+        &self,
+        _: &ExtensionId,
+        _: bool,
+    ) -> kernel::Result<proto::ExtensionSummary> {
+        Err(kernel::KernelError::InvalidArgument("mock".to_owned()))
+    }
+
+    async fn reload(&self, _: &ExtensionId) -> kernel::Result<proto::ExtensionSummary> {
+        Err(kernel::KernelError::InvalidArgument("mock".to_owned()))
+    }
+
+    async fn config_get(&self, _: &ExtensionId) -> kernel::Result<proto::ExtensionConfigView> {
+        Err(kernel::KernelError::InvalidArgument("mock".to_owned()))
+    }
+
+    async fn config_patch(
+        &self,
+        _: proto::ExtensionConfigPatchRequest,
+    ) -> kernel::Result<proto::ExtensionConfigPatchResult> {
+        Err(kernel::KernelError::InvalidArgument("mock".to_owned()))
+    }
+
+    async fn config_self(
+        &self,
+        id: &ExtensionId,
+    ) -> kernel::Result<proto::ExtensionConfigSnapshot> {
         let mut snap = self
             .snap
             .lock()
             .map_err(|_| kernel::KernelError::InvalidArgument("lock".to_owned()))?
             .clone();
         snap.extension_id = id.to_string();
-        serde_json::to_value(snap).map_err(|e| kernel::KernelError::InvalidArgument(e.to_string()))
+        Ok(snap)
+    }
+
+    async fn config_test(
+        &self,
+        _: &ExtensionId,
+        _: kernel::gateway::ControlContext,
+    ) -> kernel::Result<proto::ExtensionConfigTestResult> {
+        Err(kernel::KernelError::InvalidArgument("mock".to_owned()))
     }
 }
 
@@ -1279,12 +1325,12 @@ async fn sdk_live_config_sync_coalesces_revisions_and_isolates_panics() -> TestR
         values: BTreeMap::from([("model".to_owned(), json!("flux-1"))]),
         secrets: BTreeMap::from([("api_key".to_owned(), "sk-v1".to_owned())]),
     }));
-    rig.kernel.gateway().register_host_control_service(
-        proto::EXT_CONTROL_NAMESPACE,
-        Arc::new(MockConfigHost {
-            snap: Arc::clone(&host_snap),
-        }),
-    )?;
+    let mock_host: Arc<dyn kernel::gateway::ExtensionSupervisor> = Arc::new(MockConfigHost {
+        snap: Arc::clone(&host_snap),
+    });
+    rig.kernel
+        .gateway()
+        .attach_extension_supervisor(Arc::downgrade(&mock_host));
 
     let ext_id = ExtensionId::new("img")?;
     let mut perms = ExtensionPermissions::minimal(ext_id.clone());
@@ -1558,6 +1604,165 @@ async fn extension_capability_errors_preserve_codes_and_multimodal_output_lossle
     assert_eq!(
         int_parts[0].as_text(),
         Some("[internal_error] unexpected failure")
+    );
+
+    shutdown.cancel();
+    sdk_task.await?;
+    Ok(())
+}
+
+type LabelMap = std::collections::BTreeMap<String, String>;
+
+struct BotLabelsSdkHandler {
+    cap_labels: Arc<Mutex<Vec<LabelMap>>>,
+    hook_labels: Arc<Mutex<Vec<(String, LabelMap)>>>,
+}
+
+#[async_trait]
+impl ExtensionHandler for BotLabelsSdkHandler {
+    async fn invoke_capability(
+        &self,
+        _group: &str,
+        _name: &str,
+        _args: Value,
+        ctx: ExtensionCallContext,
+    ) -> std::result::Result<CapabilityOutput, ExtensionHandlerError> {
+        self.cap_labels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(ctx.bot_labels().clone());
+        Ok(CapabilityOutput::text("seen"))
+    }
+
+    async fn invoke_hook(
+        &self,
+        hook_id: &str,
+        input: HookInput,
+        ctx: ExtensionCallContext,
+    ) -> std::result::Result<HookOutput, ExtensionHandlerError> {
+        self.hook_labels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((hook_id.to_owned(), ctx.bot_labels().clone()));
+        Ok(match input {
+            HookInput::BeforeInfer(_) => {
+                HookOutput::BeforeInfer(proto::hook::BeforeInferOutput::default())
+            }
+            HookInput::BeforeCapability(_) => {
+                HookOutput::BeforeCapability(BeforeCapabilityVerdict::Allow)
+            }
+            HookInput::AfterCapability(_) => {
+                HookOutput::AfterCapability(AfterCapabilityOutput::Keep)
+            }
+            HookInput::BeforeInput(_) => {
+                HookOutput::BeforeInput(proto::hook::BeforeInputVerdict::Continue)
+            }
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sdk_extension_call_context_exposes_bot_labels_across_capability_and_hook() -> TestResult {
+    let rig = SdkTestRig::start().await?;
+    let admin = rig.client(TOKEN_CONTROL)?;
+
+    let ext_id = ExtensionId::new("lblprobe")?;
+    let mut perms = ExtensionPermissions::minimal(ext_id.clone());
+    perms.upcalls.insert(UpcallKind::Capability);
+    perms.upcalls.insert(UpcallKind::Hook);
+    perms.hook_points.insert(HookPoint::BeforeInfer);
+    perms.hook_points.insert(HookPoint::BeforeCapability);
+    let ext_token = "tok-sdk-bot-labels";
+    rig.kernel
+        .gateway()
+        .set_memory_token(ext_token, TokenPolicy::extension(perms))?;
+
+    let cap_labels = Arc::new(Mutex::new(Vec::new()));
+    let hook_labels = Arc::new(Mutex::new(Vec::new()));
+    let handler = Arc::new(BotLabelsSdkHandler {
+        cap_labels: Arc::clone(&cap_labels),
+        hook_labels: Arc::clone(&hook_labels),
+    });
+    let reg = ExtensionRegistration::new(Source::new(ext_id.source_id(), "extension"))
+        .with_capability_groups(vec![CapabilityGroup {
+            name: "ops".to_owned(),
+            exposure: AgentExposure::Bot,
+            claim: Some("Label probe".to_owned()),
+            instructions: None,
+            entries: vec![CapabilitySpec {
+                name: "ping".to_owned(),
+                description: "Ping".to_owned(),
+                params_schema: json!({"type": "object"}),
+                exposure: None,
+                locks: Vec::new(),
+                interrupt_policy: InterruptPolicy::Cancel,
+            }],
+        }])
+        .with_hooks(vec![
+            HookMeta::new("bi", HookPoint::BeforeInfer),
+            HookMeta::new("bc", HookPoint::BeforeCapability),
+        ]);
+
+    let shutdown = CancelToken::new();
+    let sdk_task = tokio::spawn(
+        ExtensionClient::connect(rig.client(ext_token)?, reg).run(handler, shutdown.clone()),
+    );
+    wait_for_condition("lblprobe registered", || async {
+        let hooks = admin.runtime().hooks().await?;
+        let caps = admin.runtime().capabilities().await?;
+        Ok(hooks.len() == 2
+            && caps
+                .capabilities
+                .iter()
+                .any(|c| c.name == "ext_lblprobe_ops__ping"))
+    })
+    .await?;
+
+    rig.oracle.push(ScriptedStep::turn(call_turn(
+        "c_lbl",
+        "ext_lblprobe_ops__ping",
+        json!({}),
+    )));
+    rig.oracle.push(ScriptedStep::turn(text_turn("done")));
+
+    let bot = admin
+        .bots()
+        .spawn(
+            &proto::control::BotSpawnRequest::new("lbl-bot", "Label test")
+                .with_label("project", "helios")
+                .with_label("ext:lblprobe:slot", "v1")
+                .with_parts(vec![Part::text("run ping")]),
+        )
+        .await?;
+    wait_for_condition("lbl-bot idle", || async {
+        Ok(admin
+            .bots()
+            .get(&bot.id)
+            .await?
+            .is_some_and(|b| b.status == proto::store::BotStatus::Idle))
+    })
+    .await?;
+
+    let expected = std::collections::BTreeMap::from([
+        ("ext:lblprobe:slot".to_owned(), "v1".to_owned()),
+        ("project".to_owned(), "helios".to_owned()),
+    ]);
+    assert_eq!(
+        cap_labels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone(),
+        vec![expected.clone()]
+    );
+    assert_eq!(
+        hook_labels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone(),
+        vec![
+            ("bi".to_owned(), expected.clone()),
+            ("bc".to_owned(), expected),
+        ]
     );
 
     shutdown.cancel();

@@ -32,6 +32,7 @@ fn user_event(id: u64, created_at: i64, source: Option<Source>, text: &str) -> E
             parts: vec![Part::text(text)],
         },
         interrupted: false,
+        idempotency_key: None,
         created_at,
     }
 }
@@ -43,6 +44,7 @@ fn assistant_event(id: u64, created_at: i64, turn: AssistantTurn) -> Event {
         source: None,
         kind: EventKind::Assistant(turn),
         interrupted: false,
+        idempotency_key: None,
         created_at,
     }
 }
@@ -62,6 +64,7 @@ fn cap_result_event(id: u64, created_at: i64, call_id: &str, text: &str, is_erro
             is_error,
         },
         interrupted: false,
+        idempotency_key: None,
         created_at,
     }
 }
@@ -333,6 +336,7 @@ fn bot_tape_rendering_and_structured_json_parser_handle_fences_and_causal_links(
                 )],
             }),
             interrupted: false,
+            idempotency_key: None,
             created_at: MON_2026_12_07_14_20_MS,
         },
         cap_result_event(

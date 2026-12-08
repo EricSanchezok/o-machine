@@ -14,6 +14,7 @@ use proto::event::Part;
 use proto::runtime::StaticSlot;
 use proto::skill::SkillSummary;
 
+use crate::oracle::ModelSpec;
 use crate::runtime::TurnSurface;
 
 /// Maximum per-group capability names listed verbatim in a `# Capability Group Instructions`
@@ -111,6 +112,47 @@ pub(crate) fn render_skills_section(
         out.push_str(&item.name);
         out.push_str(": ");
         out.push_str(&item.description);
+    }
+    Some(Part::text(out))
+}
+
+/// Renders `# Available Bot Model Routes` for Foreground when logical route aliases are configured
+/// and `spawn` or `patch_bot` is mounted.
+#[must_use]
+pub(crate) fn render_model_routes_section(
+    model_routes: &[(String, Option<ModelSpec>)],
+    surface: &TurnSurface,
+) -> Option<Part> {
+    if model_routes.is_empty() {
+        return None;
+    }
+    let guidance = match (
+        surface.has_capability(KERNEL_CAPABILITY_SPAWN),
+        surface.has_capability(KERNEL_CAPABILITY_PATCH_BOT),
+    ) {
+        (true, true) => format!(
+            "\nPass these exact route aliases in `{KERNEL_CAPABILITY_SPAWN}` or `{KERNEL_CAPABILITY_PATCH_BOT}` (`model`) to choose a Bot's model:"
+        ),
+        (true, false) => format!(
+            "\nPass these exact route aliases in `{KERNEL_CAPABILITY_SPAWN}` (`model`) to choose a Bot's model:"
+        ),
+        (false, true) => format!(
+            "\nPass these exact route aliases in `{KERNEL_CAPABILITY_PATCH_BOT}` (`model`) to choose a Bot's model:"
+        ),
+        (false, false) => return None,
+    };
+    let mut out = format!("# Available Bot Model Routes{guidance}");
+    for (alias, spec) in model_routes {
+        out.push_str("\n- ");
+        out.push_str(alias);
+        if let Some(s) = spec {
+            let _ = write!(out, ": {}/{}", s.vendor, s.id);
+            match s.supports_reasoning {
+                Some(true) => out.push_str(" (reasoning: yes)"),
+                Some(false) => out.push_str(" (reasoning: no)"),
+                None => {}
+            }
+        }
     }
     Some(Part::text(out))
 }

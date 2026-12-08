@@ -446,6 +446,12 @@ impl ExtensionId {
         format!("ext:{}:", self.0)
     }
 
+    /// Derives the `Bot.labels` ownership key prefix (`"ext:<id>:"`).
+    #[must_use]
+    pub fn label_prefix(&self) -> String {
+        format!("ext:{}:", self.0)
+    }
+
     /// Returns the host `SecretStore` namespace (`"<id>"`).
     #[inline]
     #[must_use]

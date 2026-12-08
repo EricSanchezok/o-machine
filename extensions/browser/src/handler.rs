@@ -205,6 +205,7 @@ impl BrowserManager {
         };
         vec![
             ControlServiceSpec::new(ns)
+                .with_interface("browser")
                 .with_description(
                     "Browser automation status, persistent profiles, tabs, handoff, encrypted state, and credentials",
                 )
