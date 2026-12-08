@@ -187,12 +187,11 @@ impl CompiledSchema {
             .pointer(parent_ptr)
             .and_then(|node| node.get("properties"))
             .and_then(Value::as_object)
-            .map(|props| {
+            .map_or_default(|props| {
                 let mut keys: Vec<&str> = props.keys().map(String::as_str).collect();
                 keys.sort_unstable();
                 keys
-            })
-            .unwrap_or_default();
+            });
 
         let mut parts = Vec::with_capacity(unexpected.len());
         for bad in unexpected {
@@ -692,8 +691,7 @@ fn summarize_compact_schema(node: &Value) -> Option<String> {
             let required: BTreeSet<&str> = obj
                 .get("required")
                 .and_then(Value::as_array)
-                .map(|arr| arr.iter().filter_map(Value::as_str).collect())
-                .unwrap_or_default();
+                .map_or_default(|arr| arr.iter().filter_map(Value::as_str).collect());
             let mut fields: Vec<String> = Vec::with_capacity(props.len());
             let mut keys: Vec<&str> = props.keys().map(String::as_str).collect();
             keys.sort_by_key(|k| (!required.contains(k), *k));
