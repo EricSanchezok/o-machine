@@ -795,9 +795,7 @@ async fn scenario_4_and_5_dynamic_tools_grace_window_emergency_preemption_and_be
     // - Zone 0..2 system prompt stays KV-cache-clean (no dynamic per-body tag)
     // - Zone 3A items receive `<untrusted_body_telemetry>` with neutralized inner closing tag!
     let seen = harness.oracle.take_seen();
-    assert!(!seen.is_empty());
-    let turn2_sys = &seen[0].0;
-    let turn2_items = &seen[0].1;
+    let (turn2_sys, turn2_items, _) = seen.first().ok_or("expected Turn 2 BeforeInfer capture")?;
     assert!(
         !turn2_sys.contains("<untrusted_body_telemetry body="),
         "volatile Body telemetry must stay out of Zone 0..2 system prompt"
