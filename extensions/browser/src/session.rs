@@ -226,7 +226,7 @@ impl SessionManager {
         }
     }
 
-    /// Renders compact live `[Browser Tabs]` context for `BeforeInfer` (`Zone 3A`) in `< 1 ms`.
+    /// Renders compact live `<browser_tabs>` context for `BeforeInfer` (`Zone 3A`) in `< 1 ms`.
     ///
     /// Returns `None` for `Actor::Foreground` or any `Bot` with zero open tabs so non-browsing
     /// turns suffer zero token overhead.
@@ -240,7 +240,7 @@ impl SessionManager {
             return None;
         }
         let budget = remaining_bytes.min(self.config.limits.max_before_infer_bytes);
-        if budget < 32 {
+        if budget < 64 {
             return None;
         }
 
@@ -252,9 +252,9 @@ impl SessionManager {
 
         let mut out = match self.config.control_namespace.as_deref() {
             Some(ns) if ns != DEFAULT_BROWSER_CONTROL_NAMESPACE => {
-                format!("[Browser Tabs ({ns} · {} open)]\n", tabs.len())
+                format!("<browser_tabs instance=\"{ns}\" open=\"{}\">\n", tabs.len())
             }
-            _ => format!("[Browser Tabs ({} open)]\n", tabs.len()),
+            _ => format!("<browser_tabs open=\"{}\">\n", tabs.len()),
         };
         for tab in &tabs {
             let active_tag = if tab.active { " [active]" } else { "" };
@@ -278,9 +278,8 @@ impl SessionManager {
                 tab.tab_id, tab.url
             );
         }
-        let trimmed = out.trim_end();
-        let (bounded, _) = truncate_utf8_bytes(trimmed, budget);
-        Some(bounded)
+        out.push_str("</browser_tabs>");
+        Some(clamp_browser_tabs_xml(out, budget))
     }
 
     // ── Bot Tool Operations ──────────────────────────────────────────────────────────────────
@@ -1952,6 +1951,26 @@ fn insert_target(
         obj.insert("selector".to_owned(), json!(s));
     }
     Ok(())
+}
+
+fn clamp_browser_tabs_xml(mut text: String, max_bytes: usize) -> String {
+    const CLOSE: &str = "\n...</browser_tabs>";
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let keep = max_bytes.saturating_sub(CLOSE.len());
+    let mut end = keep.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    if let Some(pos) = text.rfind('\n')
+        && pos > 24
+    {
+        text.truncate(pos);
+    }
+    text.push_str(CLOSE);
+    text
 }
 
 fn unix_now_secs() -> u64 {

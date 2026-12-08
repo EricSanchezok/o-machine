@@ -23,7 +23,9 @@ use proto::event::{Priority, Source};
 use proto::hook::{
     BeforeInferOutput, HookFailurePolicy, HookInput, HookMeta, HookOutput, HookPoint,
 };
-use proto::signal::{Signal, SignalChannel, SignalFilter, SignalSpec, SignalTopic};
+use proto::signal::{
+    RuntimeChangeKind, Signal, SignalChannel, SignalFilter, SignalSpec, SignalTopic,
+};
 use proto::wire::{EXTENSION_PROTOCOL_VERSION, ExtensionRegistration};
 use proto::{
     CapabilityOutput, ControlActionSpec, ControlServiceSpec, ExtensionConfigSnapshot, Map,
@@ -114,8 +116,13 @@ impl SchedulerManager {
             skills: Vec::new(),
             hooks: Self::hooks(),
             signal_filter: Some(
-                SignalFilter::topics([SignalTopic::Bots, SignalTopic::Turns, SignalTopic::Custom])
-                    .with_exclude_self(true),
+                SignalFilter::topics([
+                    SignalTopic::Bots,
+                    SignalTopic::Turns,
+                    SignalTopic::Runtime,
+                    SignalTopic::Custom,
+                ])
+                .with_exclude_self(true),
             ),
             signal_specs: Self::signal_specs(),
             control_services: Self::control_services(),
@@ -141,7 +148,7 @@ impl SchedulerManager {
                 "jitter_secs": { "type": "integer", "minimum": 0, "description": "For kind='every': optional random jitter upper bound (<= interval_secs / 2)." },
                 "idle_secs": { "type": "integer", "minimum": 10, "description": "For kind='idle': continuous idle duration after real user activity." },
                 "cooldown_secs": { "type": "integer", "minimum": 0, "description": "Minimum cooldown seconds between fires (for kind='idle' or recurring kind='signal' with one_shot=false)." },
-                "pattern": { "type": "string", "description": "For kind='signal': custom signal pattern ('<ns>.*' or '<ns>.<event>'; forbids 'scheduler.*')." },
+                "pattern": { "type": "string", "description": "For kind='signal': custom signal pattern ('<ns>.*' or '<ns>.<event>'; forbids 'scheduler.*'). Check 'Watchable custom signals' in <scheduler_context> for live registered signals." },
                 "payload_match": { "type": "object", "description": "For kind='signal': optional shallow dot-path JSON equality filter." },
                 "one_shot": { "type": "boolean", "default": true, "description": "For kind='signal': true completes on first match/timeout; false keeps listening with cooldown_secs." },
                 "timeout_secs": { "type": "integer", "minimum": 1, "description": "For one-shot kind='signal': optional fallback timeout in seconds." },
@@ -289,7 +296,7 @@ impl SchedulerManager {
                                     "type": "object",
                                     "description": "Optional custom signal race watch; when combined with `after_secs`/`at`, whichever arrives first wakes you and cancels the other.",
                                     "properties": {
-                                        "pattern": { "type": "string", "description": "Signal pattern (e.g. 'workspace.proc.exited'; forbids 'scheduler.*')." },
+                                        "pattern": { "type": "string", "description": "Custom signal pattern ('<ns>.*' or '<ns>.<event>'; forbids 'scheduler.*'). Check 'Watchable custom signals' in <scheduler_context>; if none match, use 'after_secs' or 'at' instead." },
                                         "payload_match": { "type": "object", "description": "Optional shallow dot-path JSON equality filter." }
                                     },
                                     "required": ["pattern"],
@@ -766,6 +773,11 @@ impl ExtensionHandler for SchedulerManager {
             Signal::BotStatusChanged { bot_id, status, .. } => {
                 self.engine.on_bot_status_changed(&bot_id, status).await;
             }
+            Signal::RuntimeChanged {
+                kind: RuntimeChangeKind::Signals,
+            } => {
+                self.engine.refresh_watchable_signals().await;
+            }
             Signal::Custom(custom) => {
                 self.engine
                     .on_custom_signal(&custom, ctx.parent_signal_id())
@@ -779,9 +791,10 @@ impl ExtensionHandler for SchedulerManager {
         if channel == SignalChannel::Fact {
             warn!(
                 skipped,
-                "Fact SignalChannel lagged; reconciling Bot statuses and ephemeral locks"
+                "Fact SignalChannel lagged; reconciling Bot statuses, signal catalog, and ephemeral locks"
             );
             self.engine.reconcile_bots_after_lag().await;
+            self.engine.refresh_watchable_signals().await;
         }
     }
 

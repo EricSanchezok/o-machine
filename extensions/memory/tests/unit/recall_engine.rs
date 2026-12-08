@@ -431,9 +431,9 @@ fn temporal_cues_coreference_helpers_and_utf8_xml_budget_behave_accurately() -> 
         score: 0.9,
         explain: None,
     };
-    let packed = pack_recalled_memory_xml(&[hit], 180).ok_or("expected packed xml")?;
+    let packed = pack_recalled_memory_xml(&[hit], "self", 180).ok_or("expected packed xml")?;
     assert!(packed.len() <= 180);
-    assert!(packed.starts_with("<recalled_memory>\n"));
+    assert!(packed.starts_with("<recalled_memory scope=\"self\">\n"));
     assert!(packed.ends_with("</recalled_memory>"));
     Ok(())
 }

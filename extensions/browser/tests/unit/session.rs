@@ -636,10 +636,16 @@ async fn non_default_control_namespace_disambiguates_before_infer_errors_and_man
         .render_before_infer_tabs(&bot, 2048)
         .ok_or("expected Zone 3A injection")?;
     assert!(
-        z3a.starts_with("[Browser Tabs (browser-macbook · 1 open)]\n"),
-        "expected namespaced BeforeInfer header, got: {z3a}"
+        z3a.starts_with("<browser_tabs instance=\"browser-macbook\" open=\"1\">\n")
+            && z3a.ends_with("</browser_tabs>")
+            && z3a.contains(&tab_id),
+        "expected namespaced BeforeInfer XML block, got: {z3a}"
     );
-    assert!(z3a.contains(&tab_id));
+    let tight = manager
+        .sessions()
+        .render_before_infer_tabs(&bot, 96)
+        .ok_or("expected clamped Zone 3A injection")?;
+    assert!(tight.len() <= 96 && tight.ends_with("</browser_tabs>"));
 
     let close_err = manager
         .sessions()

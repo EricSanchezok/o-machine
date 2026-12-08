@@ -535,10 +535,16 @@ impl MemoryManager {
             })
             .await?;
 
+        let scope = match hook_id {
+            HOOK_RECALL_SELF => "self",
+            HOOK_RECALL_SHARED => "shared",
+            HOOK_RECALL_BOT => "bot",
+            _ => "memory",
+        };
         let inject_texts = if resp.abstained || resp.hits.is_empty() {
             Vec::new()
         } else {
-            pack_recalled_memory_xml(&resp.hits, budget)
+            pack_recalled_memory_xml(&resp.hits, scope, budget)
                 .into_iter()
                 .collect()
         };

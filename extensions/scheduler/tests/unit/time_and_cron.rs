@@ -233,7 +233,7 @@ fn signal_trigger_normalization_enforces_invariants() -> TestResult {
     assert!(
         normalize_trigger(
             &TriggerInput::Signal {
-                pattern: "workspace.proc.exited".to_owned(),
+                pattern: "ci.build.finished".to_owned(),
                 payload_match: None,
                 one_shot: true,
                 timeout_secs: Some(60),
@@ -248,7 +248,7 @@ fn signal_trigger_normalization_enforces_invariants() -> TestResult {
     assert!(
         normalize_trigger(
             &TriggerInput::Signal {
-                pattern: "workspace.proc.exited".to_owned(),
+                pattern: "ci.build.finished".to_owned(),
                 payload_match: None,
                 one_shot: false,
                 timeout_secs: Some(60),

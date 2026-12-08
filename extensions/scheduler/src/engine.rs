@@ -49,7 +49,8 @@ use crate::contract::{
     SchedulerStatsReport, SchedulerStatsRequest, SchedulerStatusReport, TOOL_JOBS_CANCEL,
     TOOL_JOBS_CREATE, TOOL_JOBS_LIST, TOOL_JOBS_UPDATE, TargetSpec, TriggerSpec, actor_owner_scope,
     format_duration_compact, format_relative_secs, is_admin_actor, payload_matches, validate_key,
-    validate_metadata, validate_prompt, validate_tags, validate_title,
+    validate_metadata, validate_prompt, validate_signal_trigger_pattern, validate_tags,
+    validate_title,
 };
 use crate::store::{BatchCancelFilter, SchedulerStore};
 use crate::time::{
@@ -68,6 +69,7 @@ const DEFAULT_CALENDAR_LIMIT: usize = 200;
 const MAX_CALENDAR_LIMIT: usize = 500;
 const MAX_AWARENESS_JOBS: usize = 5;
 const MAX_AWARENESS_ALERTS: usize = 2;
+const MAX_AWARENESS_SIGNALS: usize = 12;
 const FORTY_EIGHT_HOURS_MS: i64 = 48 * 60 * 60 * 1_000;
 
 /// In-memory snapshot powering sub-millisecond `Zone 3A` `BeforeInfer` context injection with zero
@@ -76,6 +78,7 @@ const FORTY_EIGHT_HOURS_MS: i64 = 48 * 60 * 60 * 1_000;
 pub(crate) struct AwarenessSnapshot {
     pub(crate) active_jobs: Vec<JobRecord>,
     pub(crate) circuit_open_jobs: Vec<JobRecord>,
+    pub(crate) watchable_signals: Vec<String>,
     pub(crate) config: SchedulerRuntimeConfig,
 }
 
@@ -84,6 +87,7 @@ impl AwarenessSnapshot {
         Self {
             active_jobs: Vec::new(),
             circuit_open_jobs: Vec::new(),
+            watchable_signals: Vec::new(),
             config,
         }
     }
@@ -215,6 +219,28 @@ impl AwarenessSnapshot {
                 }
             }
             Actor::Control { .. } | Actor::Extension { .. } => return None,
+        }
+
+        if !self.watchable_signals.is_empty() {
+            let shown: Vec<&str> = self
+                .watchable_signals
+                .iter()
+                .take(MAX_AWARENESS_SIGNALS)
+                .map(String::as_str)
+                .collect();
+            let extra = self
+                .watchable_signals
+                .len()
+                .saturating_sub(MAX_AWARENESS_SIGNALS);
+            if extra > 0 {
+                let _ = writeln!(
+                    out,
+                    "Watchable custom signals: {} (+{extra} more)",
+                    shown.join(", ")
+                );
+            } else {
+                let _ = writeln!(out, "Watchable custom signals: {}", shown.join(", "));
+            }
         }
 
         out.push_str("</scheduler_context>");
@@ -452,6 +478,7 @@ impl SchedulerEngine {
 
         self.run_misfire_recovery().await;
         self.refresh_awareness_cache().await;
+        self.refresh_watchable_signals().await;
         self.wake_notify.notify_one();
     }
 
@@ -1799,6 +1826,30 @@ impl SchedulerEngine {
         guard.active_jobs = active_jobs;
         guard.circuit_open_jobs = circuit_open_jobs;
         guard.config = config;
+    }
+
+    /// Queries public read-only `signal.list` and updates the in-memory watchable custom signal
+    /// catalog (filtering strictly through `validate_signal_trigger_pattern` so `scheduler.*` is
+    /// excluded) for `<1 ms` `<scheduler_context>` rendering.
+    pub(crate) async fn refresh_watchable_signals(&self) {
+        match self.omachine.signals().list().await {
+            Ok(specs) => {
+                let mut names: Vec<String> = specs
+                    .into_iter()
+                    .map(|spec| spec.name)
+                    .filter(|name| validate_signal_trigger_pattern(name).is_ok())
+                    .collect();
+                names.sort();
+                names.dedup();
+                self.awareness
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .watchable_signals = names;
+            }
+            Err(err) => {
+                debug!(error = %err, "non-fatal: signal.list unavailable during signal catalog refresh");
+            }
+        }
     }
 
     fn set_bot_status(&self, bot_id: BotId, status: BotStatus) {

@@ -818,8 +818,9 @@ async fn verify_before_infer_memoization_and_drill_down(
     let seen = h.oracle.take_seen_contexts();
 
     assert!(
-        seen.iter()
-            .any(|ctx| ctx.contains("<recalled_memory>") && ctx.contains("double shot espresso")),
+        seen.iter().any(|ctx| {
+            ctx.contains("<recalled_memory scope=\"self\">") && ctx.contains("double shot espresso")
+        }),
         "expected BeforeInfer to inject recalled espresso memory into Zone 3A; saw: {seen:?}"
     );
     assert_eq!(h.embedder.query_calls(), calls_before + 1);

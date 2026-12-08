@@ -173,7 +173,7 @@ fn pure_validators_and_payload_matcher_enforce_bounds() -> TestResult {
     assert!(validate_tick_slug("a.b").is_err());
     assert!(validate_tick_slug("").is_err());
 
-    assert!(validate_signal_trigger_pattern("workspace.proc.exited").is_ok());
+    assert!(validate_signal_trigger_pattern("ci.build.finished").is_ok());
     assert!(validate_signal_trigger_pattern("scheduler.run.fired").is_err());
     assert!(validate_signal_trigger_pattern("scheduler.*").is_err());
 

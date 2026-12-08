@@ -319,7 +319,7 @@ async fn extension_plane_e2e_multi_instance_browser_control_namespaces_and_befor
 
     // Turn 1: open one tab on each browser node in parallel, then finish Turn 1 to Idle.
     // Turn 2 (triggered by a follow-up `bot.talk`): `BeforeInfer` runs across BOTH extensions
-    // and injects both `[Browser Tabs (1 open)]` and `[Browser Tabs (browser-macbook · 1 open)]`.
+    // and injects both `<browser_tabs open="1">` and `<browser_tabs instance="browser-macbook" open="1">`.
     let oracle = RecordingOracle::new(vec![
         vec![
             CapabilityCall::new(
@@ -452,13 +452,15 @@ async fn verify_multi_browser_control_and_before_infer(gw: &LiveGateway) -> Test
     }
     let turn2 = turn2_ctx.ok_or("expected Turn 2 InferRequest context")?;
     assert!(
-        turn2.contains("[Browser Tabs (1 open)]") && turn2.contains("https://cloud.example.com"),
-        "Turn 2 BeforeInfer must include primary browser block; got: {turn2}"
+        turn2.contains(r#"<browser_tabs open=\"1\">"#)
+            && turn2.contains("https://cloud.example.com")
+            && turn2.contains("</browser_tabs>"),
+        "Turn 2 BeforeInfer must include primary browser XML block; got: {turn2}"
     );
     assert!(
-        turn2.contains("[Browser Tabs (browser-macbook · 1 open)]")
+        turn2.contains(r#"<browser_tabs instance=\"browser-macbook\" open=\"1\">"#)
             && turn2.contains("https://laptop.example.com"),
-        "Turn 2 BeforeInfer must disambiguate browser-macbook block; got: {turn2}"
+        "Turn 2 BeforeInfer must disambiguate browser-macbook XML block; got: {turn2}"
     );
 
     assert_isolated_handoff(&primary_ctrl, &mac_ctrl).await

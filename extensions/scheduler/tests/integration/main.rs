@@ -1947,3 +1947,96 @@ async fn scenario_9_custom_source_id_links_awareness_heartbeat_and_bot_wakeup_cl
     h.shutdown().await;
     Ok(())
 }
+
+async fn poll_fg_scheduler_context(
+    h: &SchedulerHarness,
+    turns_seen: &mut usize,
+    label: &str,
+    predicate: impl Fn(&str) -> bool,
+) -> Result<Option<String>, Box<dyn Error>> {
+    for attempt in 0..20 {
+        h.oracle.push_turn(Vec::new());
+        let marker = format!("{label} #{attempt}");
+        h.admin
+            .timeline()
+            .submit(&TimelineSubmitRequest {
+                parts: vec![Part::text(marker.clone())],
+                priority: Priority::Normal,
+                source_kind: Some("cli".to_owned()),
+                source_id: None,
+                idempotency_key: None,
+                meta: Map::new(),
+            })
+            .await?;
+        *turns_seen += 1;
+        let _ = h.wait_fg_turns(*turns_seen).await?;
+        let seen = h.oracle.take_seen();
+        if let Some((_, user, _)) = seen.into_iter().find(|(_, u, _)| u.contains(&marker))
+            && predicate(&user)
+        {
+            return Ok(Some(user));
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    Ok(None)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_10_live_custom_signal_discovery_surfaces_in_scheduler_context() -> TestResult {
+    let tmp = tempdir()?;
+    let cfg = SchedulerRuntimeConfig {
+        default_timezone: Some("UTC".to_owned()),
+        quiet_hours_enabled: false,
+        heartbeat_enabled: false,
+        ..SchedulerRuntimeConfig::default()
+    };
+    let h = SchedulerHarness::start(tmp.path(), cfg, vec![], vec![]).await?;
+
+    // Connect a peer extension declaring two watchable custom signals; Kernel emits
+    // `Signal::RuntimeChanged { kind: Signals }` and scheduler refreshes via `signal.list`.
+    let peer_id = ExtensionId::new("ci")?;
+    let mut peer_perms = ExtensionPermissions::minimal(peer_id.clone());
+    peer_perms.signal_emit.insert("ci".to_owned());
+    h.kernel
+        .gateway()
+        .set_memory_token("tok_peer_ci", TokenPolicy::extension(peer_perms))?;
+    let peer_reg =
+        proto::wire::ExtensionRegistration::new(Source::new(peer_id.source_id(), "extension"))
+            .with_signal_specs(vec![
+                proto::signal::SignalSpec::new("ci.build.finished")
+                    .with_description("Emitted when a CI pipeline completes"),
+                proto::signal::SignalSpec::new("ci.deploy.completed")
+                    .with_description("Emitted when a deployment finishes"),
+            ]);
+    let (peer_session, _peer_rx, _) = h
+        .kernel
+        .gateway()
+        .connect_extension("tok_peer_ci", peer_reg)
+        .await?;
+
+    let mut turns_seen = 0;
+    let user_ctx = poll_fg_scheduler_context(&h, &mut turns_seen, "live-signals", |u| {
+        u.contains("Watchable custom signals:")
+    })
+    .await?
+    .ok_or("expected Watchable custom signals in <scheduler_context>")?;
+    assert!(
+        user_ctx.contains("Watchable custom signals: ci.build.finished, ci.deploy.completed")
+            && !user_ctx.contains("scheduler.run.fired"),
+        "scheduler must list external watchable signals and exclude scheduler.*: {user_ctx}"
+    );
+
+    // Dropping the peer extension removes its signal specs and clears the line cleanly.
+    drop(peer_session);
+    let cleared = poll_fg_scheduler_context(&h, &mut turns_seen, "cleared-signals", |u| {
+        !u.contains("Watchable custom signals:")
+    })
+    .await?;
+    assert!(
+        cleared.is_some(),
+        "disconnecting signal provider must remove stale signals from <scheduler_context>"
+    );
+
+    h.shutdown().await;
+    Ok(())
+}
