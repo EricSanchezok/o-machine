@@ -847,7 +847,7 @@ async fn popup_attribution_upload_blob_download_and_handoff_hibernation_protecti
 
     let future = Instant::now() + Duration::from_secs(3600);
     let report = mgr.sweep_idle(future).await;
-    assert!(report.stopped_instances.is_empty());
+    assert_eq!(report.stopped_instances, Vec::<String>::new());
 
     let op_res = mgr
         .operator_input(

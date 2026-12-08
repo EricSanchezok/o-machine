@@ -239,7 +239,7 @@ fn wizard_validators_and_clap_dual_mode_parsing_work() -> Result<(), Box<dyn std
             action: CredentialCommand::Set(args),
         } => {
             assert!(args.id.is_none());
-            assert!(args.domains.is_empty());
+            assert_eq!(args.domains, Vec::<String>::new());
             assert!(args.username.is_none());
             assert!(!args.password_stdin);
         }
