@@ -30,7 +30,7 @@ pub(crate) use align::{
 };
 pub(crate) use config::{LiveConfig, LiveConfigSnapshot};
 pub(crate) use prompt::{
-    append_static_slots, render_capability_group_instructions,
+    append_static_slots, has_rendered_static_slots, render_capability_group_instructions,
     render_delegatable_capability_groups, render_skills_section,
 };
 pub(crate) use surface::TurnSurface;

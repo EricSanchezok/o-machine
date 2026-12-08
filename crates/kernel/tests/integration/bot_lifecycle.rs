@@ -1953,3 +1953,121 @@ async fn bot_talk_concurrent_same_key_failure_does_not_return_false_dedup() -> T
     assert_eq!(h.oracle.recorded_requests().len(), 1);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn patch_bot_and_stop_emit_compact_receipts_and_bot_receives_utc_runtime_snapshot()
+-> TestResult {
+    let h = TestHarness::new();
+    let bot = h
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::foreground(),
+            "receipt-bot".to_owned(),
+            "Checks receipts".to_owned(),
+            None,
+            None,
+            None,
+        )
+        .await?;
+
+    let (session, _rx) = h.connect_channel("cli:rcpt", "cli", "tok-rcpt")?;
+    send_text_frame(&h, &session, "rcpt-1", "patch and stop idle bot").await?;
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(proto::event::AssistantTurn {
+            parts: Vec::new(),
+            reasoning: Vec::new(),
+            calls: vec![
+                proto::capability::CapabilityCall::new(
+                    "pb_compact",
+                    "patch_bot",
+                    json!({
+                        "bot_id": bot.id.as_str(),
+                        "name": "receipt-bot-v2",
+                        "instructions": "Super verbose private prompt that should not echo back"
+                    }),
+                ),
+                proto::capability::CapabilityCall::new(
+                    "stop_idle",
+                    "stop",
+                    json!({ "bot_id": bot.id.as_str() }),
+                ),
+            ],
+        }),
+    );
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("done")));
+    h.kernel.step().await?;
+
+    let fg_req = h
+        .oracle
+        .recorded_requests()
+        .into_iter()
+        .last()
+        .ok_or("missing final fg req")?;
+    let find_result = |cid: &str| {
+        fg_req.items.iter().find_map(|item| match item {
+            EventKind::CapabilityResult {
+                call_id,
+                parts,
+                is_error: false,
+            } if call_id == cid => Some(concat_parts_text(parts)),
+            _ => None,
+        })
+    };
+    let pb_json: serde_json::Value =
+        serde_json::from_str(&find_result("pb_compact").ok_or("missing pb")?)?;
+    assert_eq!(pb_json["applies_on"], "next_run");
+    assert_eq!(pb_json["updated_fields"], json!(["name", "instructions"]));
+    assert!(pb_json.get("instructions").is_none());
+    assert!(pb_json.get("policy").is_none());
+
+    let stop_json: serde_json::Value =
+        serde_json::from_str(&find_result("stop_idle").ok_or("missing stop")?)?;
+    assert_eq!(stop_json["stopped"], false);
+    assert_eq!(stop_json["note"], "bot was already idle");
+
+    // Wake Bot and confirm it receives a minimal UTC `<runtime_snapshot>` in Zone B3 (zero `now_ms`).
+    h.oracle
+        .push_step("bot", ScriptedStep::turn(text_turn("awake")));
+    h.kernel
+        .bots()
+        .talk(
+            &BotSender::foreground(),
+            &bot.id,
+            vec![Part::text("check clock")],
+            Priority::Normal,
+            None,
+        )
+        .await?;
+    h.wait_until_bots_idle().await;
+
+    let bot_req = h
+        .oracle
+        .recorded_requests()
+        .into_iter()
+        .find(|r| r.model == "bot")
+        .ok_or("missing bot req")?;
+    let snapshot_text = bot_req
+        .items
+        .iter()
+        .find_map(|item| match item {
+            EventKind::User { parts } => {
+                let text = concat_parts_text(parts);
+                text.contains("<runtime_snapshot>").then_some(text)
+            }
+            _ => None,
+        })
+        .ok_or("expected <runtime_snapshot> in Bot Zone B3")?;
+    assert!(
+        snapshot_text.contains("\"now_utc\":") && snapshot_text.contains("Z ("),
+        "expected weekday-annotated now_utc in Bot runtime_snapshot: {snapshot_text}"
+    );
+    assert!(
+        !snapshot_text.contains("now_ms"),
+        "Bot runtime_snapshot must not leak raw now_ms: {snapshot_text}"
+    );
+    Ok(())
+}

@@ -224,7 +224,7 @@ impl PatchBotCapability {
                     "type": "object",
                     "required": ["bot_id"],
                     "properties": {
-                        "bot_id": { "type": "string", "description": "Target persistent BotId" },
+                        "bot_id": { "type": "string", "description": "Target persistent Bot ID" },
                         "name": { "type": "string", "description": "Replacement short handle" },
                         "role": { "type": "string", "description": "Replacement one-sentence responsibility summary" },
                         "instructions": {
@@ -234,7 +234,7 @@ impl PatchBotCapability {
                         "groups": {
                             "type": ["array", "null"],
                             "items": { "type": "string" },
-                            "description": "Replacement exact capability group names from `# Delegatable Bot Capability Groups` (built-in capabilities are included automatically), or null to clear the capability mount restriction"
+                            "description": "Replacement exact capability group names from `# Delegatable Bot Capability Groups` (built-in tools are included automatically), or null to clear the capability mount restriction"
                         },
                         "skills": {
                             "type": ["array", "null"],
@@ -245,7 +245,7 @@ impl PatchBotCapability {
                     "additionalProperties": false
                 }),
                 exposure: None,
-                locks: Vec::new(),
+                locks: vec!["bot:{bot_id}".to_owned()],
                 interrupt_policy: InterruptPolicy::Cancel,
             },
             bots,
@@ -812,16 +812,32 @@ impl Capability for ReadSkillCapability {
         ensure_bot_skill_allowed(&ctx, &skills, clean_name)?;
 
         let max_inline = self.max_inline_bytes.load(Ordering::Acquire).max(256);
-        let read_budget = max_inline.saturating_sub(2048).max(max_inline / 2).max(256);
+        let requested_path = path.map(str::trim).filter(|p| !p.is_empty());
+        let target_is_entry = requested_path.is_none() || requested_path == Some("SKILL.md");
+        // Reserve exact overhead for the `[skill ...]` header, optional bounded `files:` manifest,
+        // and worst-case truncation footer so output stays bounded without double-offloading.
+        let files_budget = (max_inline / 4).min(2048);
+        let files_line = if target_is_entry {
+            skills
+                .get(clean_name)
+                .and_then(|rec| format_bounded_skill_files(&rec.files, files_budget))
+        } else {
+            None
+        };
+        let files_overhead = files_line.as_ref().map_or(0, |line| line.len() + 1);
+        let header_and_footer_reserve = 360_usize.saturating_add(files_overhead);
+        let read_budget = max_inline.saturating_sub(header_and_footer_reserve).max(1);
         let loaded = skills.read_file(clean_name, path, read_budget).await?;
 
         let mut out = format!(
             "[skill name={} path={} blob_id={} size_bytes={} truncated={}]",
             loaded.skill, loaded.path, loaded.blob_id, loaded.size_bytes, loaded.truncated
         );
-        if loaded.path == "SKILL.md" && !loaded.files.is_empty() {
-            let file_list: Vec<&str> = loaded.files.iter().map(|f| f.path.as_str()).collect();
-            let _ = write!(out, "\nfiles: {}", file_list.join(", "));
+        if loaded.path == "SKILL.md"
+            && let Some(line) = files_line
+        {
+            out.push('\n');
+            out.push_str(&line);
         }
         out.push_str("\n\n");
         out.push_str(&loaded.content);
@@ -837,6 +853,34 @@ impl Capability for ReadSkillCapability {
         }
         Ok(CapabilityOutput::text(out))
     }
+}
+
+fn format_bounded_skill_files(
+    files: &[proto::skill::SkillFile],
+    max_bytes: usize,
+) -> Option<String> {
+    if files.is_empty() || max_bytes < 16 {
+        return None;
+    }
+    let mut line = String::from("files: ");
+    for (idx, file) in files.iter().enumerate() {
+        let remaining_after = files.len().saturating_sub(idx + 1);
+        let suffix_reserve = if remaining_after > 0 {
+            format!(", ... (+{remaining_after} more)").len()
+        } else {
+            0
+        };
+        let sep = if idx == 0 { "" } else { ", " };
+        let needed = line.len() + sep.len() + file.path.len() + suffix_reserve;
+        if needed > max_bytes && idx > 0 {
+            let omitted = files.len().saturating_sub(idx);
+            let _ = write!(line, ", ... (+{omitted} more)");
+            return Some(line);
+        }
+        line.push_str(sep);
+        line.push_str(&file.path);
+    }
+    Some(line)
 }
 
 fn validate_builtin_skill_name(raw: &str) -> Result<&str> {

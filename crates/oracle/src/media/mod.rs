@@ -264,7 +264,7 @@ async fn compile_single_blob(
                 input.id,
                 input.essence,
                 input.name,
-                "expired or missing from BlobStore",
+                "expired or no longer stored",
             )));
         }
         Err(err) => return Err(err),
@@ -290,7 +290,7 @@ async fn compile_single_blob(
             input.id,
             input.essence,
             effective_name,
-            "expired or missing from BlobStore",
+            "expired or no longer stored",
         )));
     };
 
@@ -366,7 +366,7 @@ fn preflight_size_gate(
     let limit_u64 = u64::try_from(limit).unwrap_or(u64::MAX);
     if size_bytes > limit_u64 {
         return Some(format!(
-            "size {size_bytes} bytes exceeds inline limit ({limit} bytes); use read_blob or a specialist tool"
+            "size {size_bytes} bytes exceeds inline limit ({limit} bytes); inspect with a specialist tool or transfer to a mounted workspace (do not retry read_blob)"
         ));
     }
     let remaining_u64 = u64::try_from(remaining_bytes).unwrap_or(u64::MAX);

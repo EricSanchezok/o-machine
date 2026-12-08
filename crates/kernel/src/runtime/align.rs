@@ -379,42 +379,46 @@ fn bound_transcript_body(body: &str, max_bytes: usize) -> String {
 }
 
 fn summarize_parts_preview(parts: &[Part]) -> String {
-    let mut out = String::new();
+    let mut text_body = String::new();
+    let mut meta_parts = Vec::new();
     for part in parts {
         match part {
             Part::Text { text } => {
                 if !text.is_empty() {
-                    push_spaced(&mut out, text);
+                    push_spaced(&mut text_body, text);
                 }
             }
             Part::Blob { id, mime, name } => {
-                if !out.is_empty() {
-                    out.push(' ');
-                }
-                match name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
-                    Some(name) => {
-                        let _ = write!(out, "[blob {id} {mime} name={name}]");
-                    }
-                    None => {
-                        let _ = write!(out, "[blob {id} {mime}]");
-                    }
-                }
+                let descriptor = match name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+                    Some(name) => format!("[blob {id} {mime} name={name}]"),
+                    None => format!("[blob {id} {mime}]"),
+                };
+                meta_parts.push(descriptor);
             }
             Part::Data { kind, payload } => {
-                if !out.is_empty() {
-                    out.push(' ');
-                }
                 let raw = serde_json::to_string(payload).unwrap_or_default();
                 let preview = crate::text::truncate_utf8(
                     &raw,
                     MAX_ARCHIVE_DATA_PREVIEW_BYTES,
                     "...[truncated]",
                 );
-                let _ = write!(out, "[data {kind}: {preview}]");
+                meta_parts.push(format!("[data {kind}: {preview}]"));
             }
         }
     }
-    crate::text::truncate_utf8(&out, MAX_ARCHIVE_PART_PREVIEW_BYTES, "...[truncated]")
+    let meta_joined = meta_parts.join(" ");
+    let text_budget = if meta_joined.is_empty() {
+        MAX_ARCHIVE_PART_PREVIEW_BYTES
+    } else {
+        MAX_ARCHIVE_PART_PREVIEW_BYTES
+            .saturating_sub(meta_joined.len().saturating_add(1))
+            .max(512)
+    };
+    let mut out = crate::text::truncate_utf8(&text_body, text_budget, "...[truncated]");
+    if !meta_joined.is_empty() {
+        push_spaced(&mut out, &meta_joined);
+    }
+    out
 }
 
 fn push_spaced(out: &mut String, segment: &str) {

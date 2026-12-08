@@ -1717,6 +1717,7 @@ async fn bot_prompt_adapts_to_policy_and_multi_instance_remote_linking_preserves
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
 async fn per_entry_exposure_narrowing_hides_foreground_only_tool_from_bots_and_rejects_disjoint()
 -> TestResult {
     let h = TestHarness::new();
@@ -1808,7 +1809,126 @@ async fn per_entry_exposure_narrowing_hides_foreground_only_tool_from_bots_and_r
             _ => None,
         })
         .ok_or("expected Stage-1 rejection for mem__forget")?;
-    assert!(denied.contains("not_found") || denied.contains("mem__forget"));
+    assert!(denied.contains("[unauthorized]") && denied.contains("mem__forget"));
+
+    // Verify `online_groups()` reflects exact narrowed per-entry exposure for both kernel
+    // built-ins and custom groups rather than falsely reporting inherited `Both`.
+    let groups = h.kernel.capabilities().online_groups();
+    let kernel_group = groups
+        .iter()
+        .find(|g| g.name == "kernel")
+        .ok_or("missing kernel group in online_groups")?;
+    let find_exp = |group: &proto::capability::CapabilityGroupSummary, name: &str| {
+        group
+            .entries
+            .iter()
+            .find(|c| c.name == name)
+            .map(|c| c.exposure)
+    };
+    assert_eq!(
+        find_exp(kernel_group, "spawn"),
+        Some(Some(AgentExposure::Foreground))
+    );
+    assert_eq!(
+        find_exp(kernel_group, "send"),
+        Some(Some(AgentExposure::Foreground))
+    );
+    assert_eq!(
+        find_exp(kernel_group, "read_skill"),
+        Some(Some(AgentExposure::Bot))
+    );
+    assert_eq!(find_exp(kernel_group, "talk"), Some(None));
+
+    let mem_group = groups
+        .iter()
+        .find(|g| g.name == "mem")
+        .ok_or("missing mem group in online_groups")?;
+    assert_eq!(
+        find_exp(mem_group, "mem__forget"),
+        Some(Some(AgentExposure::Foreground))
+    );
+    assert_eq!(find_exp(mem_group, "mem__recall"), Some(None));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_blob_multibyte_small_limit_makes_strict_forward_progress() -> TestResult {
+    use kernel::store::BlobStore as _;
+    use proto::event::BlobData;
+
+    let h = TestHarness::new();
+    let payload = "😀中文".as_bytes(); // 4 + 3 + 3 = 10 bytes
+    let blob_id = h
+        .blobs
+        .put(BlobData::new(
+            "text/plain",
+            Some("mb.txt".to_owned()),
+            payload,
+        ))
+        .await?;
+
+    let (session, _rx) = h.connect_channel("cli:mb", "cli", "tok-mb")?;
+    send_text_frame(&h, &session, "mb-1", "read multibyte with small limits").await?;
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(AssistantTurn {
+            parts: Vec::new(),
+            reasoning: Vec::new(),
+            calls: vec![
+                CapabilityCall::new(
+                    "lim1",
+                    "read_blob",
+                    json!({ "id": blob_id.as_ref(), "offset": 0, "limit": 1 }),
+                ),
+                CapabilityCall::new(
+                    "mid3",
+                    "read_blob",
+                    json!({ "id": blob_id.as_ref(), "offset": 3, "limit": 2 }),
+                ),
+                CapabilityCall::new(
+                    "cjk2",
+                    "read_blob",
+                    json!({ "id": blob_id.as_ref(), "offset": 4, "limit": 2 }),
+                ),
+            ],
+        }),
+    );
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("done")));
+    h.kernel.step().await?;
+
+    let req = h
+        .oracle
+        .recorded_requests()
+        .into_iter()
+        .last()
+        .ok_or("missing final request")?;
+    let get_result = |cid: &str| {
+        req.items.iter().find_map(|item| match item {
+            EventKind::CapabilityResult {
+                call_id,
+                parts,
+                is_error: false,
+            } if call_id == cid => Some(concat_parts_text(parts)),
+            _ => None,
+        })
+    };
+
+    let r_lim1 = get_result("lim1").ok_or("missing lim1")?;
+    assert!(
+        r_lim1.contains("bytes=0..4/10 eof=false next_offset=4]\n😀"),
+        "expected full 4-byte emoji forward progress: {r_lim1}"
+    );
+    let r_mid3 = get_result("mid3").ok_or("missing mid3")?;
+    assert!(
+        r_mid3.contains("bytes=0..4/10 eof=false next_offset=4]\n😀"),
+        "mid-char offset=3 must advance past 3 to next_offset=4, never go backwards: {r_mid3}"
+    );
+    let r_cjk2 = get_result("cjk2").ok_or("missing cjk2")?;
+    assert!(
+        r_cjk2.contains("bytes=4..7/10 eof=false next_offset=7]\n中"),
+        "expected full 3-byte CJK forward progress: {r_cjk2}"
+    );
     Ok(())
 }
 

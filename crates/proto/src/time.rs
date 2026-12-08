@@ -94,7 +94,7 @@ pub const fn is_valid_civil_date(year: i32, month: u32, day: u32) -> bool {
     day <= max_day
 }
 
-/// Parses an ISO-8601 date (`YYYY-MM-DD`) or RFC 3339 timestamp (`YYYY-MM-DDTHH:MM[:SS][.fff](Z|±HH:MM)`)
+/// Parses an ISO-8601 date (`YYYY-MM-DD`) or RFC 3339 timestamp (`YYYY-MM-DDTHH:MM[:SS[.fff]](Z|±HH:MM)`)
 /// into Unix epoch milliseconds.
 ///
 /// For date-only inputs (`YYYY-MM-DD`), `date_end_of_day = false` resolves to `00:00:00.000Z`
@@ -188,22 +188,22 @@ fn parse_time_and_offset(rest: &str, raw: &str) -> Result<(i64, i64), String> {
             return Err(format!("seconds out of range in '{raw}'"));
         }
         idx += 3;
-    }
 
-    if b.get(idx) == Some(&b'.') {
-        idx += 1;
-        let frac_start = idx;
-        while idx < b.len() && b[idx].is_ascii_digit() {
+        if b.get(idx) == Some(&b'.') {
             idx += 1;
-        }
-        let frac_len = idx - frac_start;
-        if frac_len == 0 {
-            return Err(format!("empty fractional seconds in '{raw}'"));
-        }
-        let mut scale = 100_i64;
-        for &digit in &b[frac_start..frac_start + frac_len.min(3)] {
-            millis += i64::from(digit - b'0') * scale;
-            scale /= 10;
+            let frac_start = idx;
+            while idx < b.len() && b[idx].is_ascii_digit() {
+                idx += 1;
+            }
+            let frac_len = idx - frac_start;
+            if frac_len == 0 {
+                return Err(format!("empty fractional seconds in '{raw}'"));
+            }
+            let mut scale = 100_i64;
+            for &digit in &b[frac_start..frac_start + frac_len.min(3)] {
+                millis += i64::from(digit - b'0') * scale;
+                scale /= 10;
+            }
         }
     }
 

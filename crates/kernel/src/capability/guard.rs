@@ -292,7 +292,7 @@ fn hash_result_part(hasher: &mut FnvHasher, part: &Part) {
                 hash_json_value(hasher, &parsed, true);
             } else {
                 hasher.write_byte(0x10);
-                hasher.write_len_prefixed(trimmed.as_bytes());
+                hash_plain_text_result(hasher, trimmed);
             }
         }
         Part::Blob { id, mime, name } => {
@@ -306,6 +306,38 @@ fn hash_result_part(hasher: &mut FnvHasher, part: &Part) {
             hasher.write_len_prefixed(kind.as_bytes());
             hash_json_value(hasher, payload, true);
         }
+    }
+}
+
+/// Hashes plain-text tool output while stripping volatile numeric `key=<digits>` timing fields
+/// (`VOLATILE_RESULT_KEYS`) from the leading metadata header line so repeated silent polls of a
+/// hung background process (e.g. `workspace` `proc(id)` with ticking `elapsed_ms`/`silent_for_ms`)
+/// still hash identically while any new body output produces a distinct fingerprint.
+fn hash_plain_text_result(hasher: &mut FnvHasher, trimmed: &str) {
+    let (header, body) = match trimmed.split_once('\n') {
+        Some((first, rest)) => (first, Some(rest)),
+        None => (trimmed, None),
+    };
+    let mut kept_tokens = 0_u64;
+    for token in header.split_ascii_whitespace() {
+        let stripped = token.trim_matches(|c| c == '[' || c == ']');
+        if let Some((key, val)) = stripped.split_once('=')
+            && VOLATILE_RESULT_KEYS.contains(&key)
+            && !val.is_empty()
+            && val.bytes().all(|b| b.is_ascii_digit())
+        {
+            continue;
+        }
+        hasher.write_len_prefixed(token.as_bytes());
+        kept_tokens += 1;
+    }
+    hasher.write_u64(kept_tokens);
+    match body {
+        Some(rest) => {
+            hasher.write_byte(0x01);
+            hasher.write_len_prefixed(rest.as_bytes());
+        }
+        None => hasher.write_byte(0x00),
     }
 }
 

@@ -462,6 +462,7 @@ fn count_cache_control_blocks(value: &serde_json::Value) -> usize {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
 async fn anthropic_rolling_cache_skips_thinking_and_empty_text_within_four_breakpoints()
 -> TestResult {
     let ok_sse = [
@@ -469,8 +470,12 @@ async fn anthropic_rolling_cache_skips_thinking_and_empty_text_within_four_break
         "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"ok\"}}\n\n",
         "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
     ];
-    let server =
-        MockServer::start(vec![MockResponse::sse(&ok_sse), MockResponse::sse(&ok_sse)]).await?;
+    let server = MockServer::start(vec![
+        MockResponse::sse(&ok_sse),
+        MockResponse::sse(&ok_sse),
+        MockResponse::sse(&ok_sse),
+    ])
+    .await?;
 
     let mut cfg = OracleConfig::default();
     cfg.providers.insert(
@@ -570,5 +575,61 @@ async fn anthropic_rolling_cache_skips_thinking_and_empty_text_within_four_break
         body2["messages"][0]["content"][0]["cache_control"]["type"],
         "ephemeral"
     );
+
+    // Case 3: Whitespace-only system/text and empty tool_result blocks never receive cache_control.
+    let ctx_blank = Context {
+        system: vec![Part::text("   \n\t  ")],
+        items: vec![
+            EventKind::User {
+                parts: vec![Part::text("real turn"), Part::text("   \n")],
+            },
+            EventKind::Assistant(AssistantTurn {
+                parts: Vec::new(),
+                reasoning: Vec::new(),
+                calls: vec![proto::capability::CapabilityCall::new(
+                    "c_empty",
+                    "send",
+                    json!({}),
+                )],
+            }),
+            EventKind::CapabilityResult {
+                call_id: "c_empty".to_owned(),
+                parts: Vec::new(),
+                is_error: false,
+            },
+        ],
+    };
+    let _ = router
+        .infer(
+            InferRequest {
+                model: "anthropic/claude-sonnet-4-6",
+                context: &ctx_blank,
+                capabilities: &caps,
+                temperature: None,
+                max_tokens: None,
+                reasoning_effort: None,
+                extra: None,
+            },
+            &blobs,
+            &cancel,
+            &|_| {},
+        )
+        .await?;
+
+    let body3 = server.recorded()[2].json_body()?;
+    assert!(body3["system"].is_null());
+    // Trailing empty tool_result gets no breakpoint; breakpoints land on assistant tool_use,
+    // user message's non-whitespace text block (not trailing whitespace text), and tools (3 total).
+    assert!(body3["messages"][2]["content"][0]["cache_control"].is_null());
+    assert_eq!(
+        body3["messages"][1]["content"][0]["cache_control"]["type"],
+        "ephemeral"
+    );
+    assert_eq!(
+        body3["messages"][0]["content"][0]["cache_control"]["type"],
+        "ephemeral"
+    );
+    assert!(body3["messages"][0]["content"][1]["cache_control"].is_null());
+    assert_eq!(count_cache_control_blocks(&body3), 3);
     Ok(())
 }

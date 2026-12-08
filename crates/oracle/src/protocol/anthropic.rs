@@ -34,8 +34,12 @@ fn is_cacheable_message_block(block: &Value) -> bool {
         Some("text") => block
             .get("text")
             .and_then(Value::as_str)
-            .is_some_and(|t| !t.is_empty()),
-        Some("image" | "document" | "tool_use" | "tool_result") => true,
+            .is_some_and(|t| !t.trim().is_empty()),
+        Some("tool_result") => block
+            .get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(is_cacheable_message_block)),
+        Some("image" | "document" | "tool_use") => true,
         // Anthropic rejects `cache_control` on `thinking` / `redacted_thinking` blocks.
         _ => false,
     }
@@ -144,7 +148,7 @@ pub(crate) fn build_request(
     if let Some(obj) = body.as_object_mut() {
         let mut used_breakpoints = 0_usize;
         let system_text = concat_system_text(&req.context.system);
-        if !system_text.is_empty() {
+        if !system_text.trim().is_empty() {
             // Mark static Zone 0 system prompt as an ephemeral KV-cache breakpoint.
             used_breakpoints += 1;
             obj.insert(

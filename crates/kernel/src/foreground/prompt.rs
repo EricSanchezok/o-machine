@@ -14,8 +14,9 @@ use proto::capability::{
 use proto::event::Part;
 
 use crate::runtime::{
-    TurnSurface, append_static_slots, render_capability_group_instructions,
-    render_delegatable_capability_groups, render_skills_section,
+    TurnSurface, append_static_slots, has_rendered_static_slots,
+    render_capability_group_instructions, render_delegatable_capability_groups,
+    render_skills_section,
 };
 
 /// Composes Foreground's deterministic static system prompt (`Zone 0`) strictly from `surface`.
@@ -104,7 +105,7 @@ fn render_foreground_protocol(surface: &TurnSurface) -> String {
             .to_owned(),
     );
 
-    if !surface.static_slots.is_empty() {
+    if has_rendered_static_slots(&surface.static_slots, surface.max_static_bytes) {
         rules.push(
             "Follow instruction priority strictly: this core protocol > `<static_slot source=\"operator\">` instructions > `<static_slot source=\"extension\">` background summaries (which may lag recent turns and defer to newer observed facts)."
                 .to_owned(),

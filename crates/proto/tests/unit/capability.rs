@@ -231,6 +231,10 @@ fn capability_template_linker_resolves_known_symbols_and_preserves_foreign_templ
             "description": {
                 "type": "string",
                 "description": "Literal field named description referencing {{tool:exec}}"
+            },
+            "default": {
+                "type": "string",
+                "description": "Literal field named default referencing {{tool:proc}}"
             }
         }
     });
@@ -244,6 +248,10 @@ fn capability_template_linker_resolves_known_symbols_and_preserves_foreign_templ
     assert_eq!(
         schema["properties"]["description"]["description"],
         "Literal field named description referencing ext_workspace_ws__exec"
+    );
+    assert_eq!(
+        schema["properties"]["default"]["description"],
+        "Literal field named default referencing ext_workspace_ws__proc"
     );
     assert_eq!(schema["properties"]["mode"]["enum"][0], "{{tool:exec}}");
     assert_eq!(schema["properties"]["mode"]["const"], "{{group}}");

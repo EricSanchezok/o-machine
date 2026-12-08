@@ -591,6 +591,7 @@ pub fn link_schema_descriptions(
         schema,
         namespaced_group,
         raw_capability_names,
+        false,
         &mut unresolved,
     );
     unresolved
@@ -600,15 +601,19 @@ fn link_schema_node(
     node: &mut Value,
     namespaced_group: &str,
     raw_capability_names: &[&str],
+    in_properties_map: bool,
     unresolved: &mut Vec<String>,
 ) {
     match node {
         Value::Object(map) => {
             for (key, value) in map.iter_mut() {
-                if matches!(key.as_str(), "default" | "examples" | "const" | "enum") {
+                if !in_properties_map
+                    && matches!(key.as_str(), "default" | "examples" | "const" | "enum")
+                {
                     continue;
                 }
-                if key == "description"
+                if !in_properties_map
+                    && key == "description"
                     && let Value::String(text) = value
                 {
                     let linked =
@@ -616,13 +621,26 @@ fn link_schema_node(
                     *text = linked.text;
                     unresolved.extend(linked.unresolved);
                 } else {
-                    link_schema_node(value, namespaced_group, raw_capability_names, unresolved);
+                    let child_is_properties = !in_properties_map && key == "properties";
+                    link_schema_node(
+                        value,
+                        namespaced_group,
+                        raw_capability_names,
+                        child_is_properties,
+                        unresolved,
+                    );
                 }
             }
         }
         Value::Array(items) => {
             for item in items.iter_mut() {
-                link_schema_node(item, namespaced_group, raw_capability_names, unresolved);
+                link_schema_node(
+                    item,
+                    namespaced_group,
+                    raw_capability_names,
+                    false,
+                    unresolved,
+                );
             }
         }
         Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}

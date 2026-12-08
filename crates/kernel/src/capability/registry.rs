@@ -531,8 +531,16 @@ impl CapabilityRegistry {
         &self,
         builtins: Vec<(AgentExposure, Arc<dyn Capability>)>,
     ) {
-        let linked =
-            compile_linked_entries(KERNEL_GROUP_NAME, None, None, None, None, None, builtins);
+        let linked = compile_linked_entries(
+            KERNEL_GROUP_NAME,
+            AgentExposure::Both,
+            None,
+            None,
+            None,
+            None,
+            None,
+            builtins,
+        );
 
         let mut state = self
             .state
@@ -586,6 +594,7 @@ impl CapabilityRegistry {
 
         let linked = compile_linked_entries(
             &meta.name,
+            meta.exposure,
             meta.claim,
             meta.instructions,
             None,
@@ -683,6 +692,7 @@ impl CapabilityRegistry {
             }
             let linked = compile_linked_entries(
                 &namespaced_name,
+                exposure,
                 raw_group.claim,
                 raw_group.instructions,
                 Some(source_id),
@@ -849,8 +859,10 @@ fn resolve_entry_exposure(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_linked_entries(
     namespaced_group: &str,
+    group_exposure: AgentExposure,
     raw_claim: Option<String>,
     raw_instructions: Option<String>,
     source_for_log: Option<&SourceId>,
@@ -876,6 +888,8 @@ fn compile_linked_entries(
     for (exposure, capability) in capabilities {
         let encoded_spec = link_capability_spec(
             capability.spec(),
+            group_exposure,
+            exposure,
             namespaced_group,
             &raw_name_refs,
             &mut unresolved,
@@ -921,12 +935,15 @@ fn link_optional_text(
 
 fn link_capability_spec(
     raw_spec: &CapabilitySpec,
+    group_exposure: AgentExposure,
+    effective_exposure: AgentExposure,
     namespaced_group: &str,
     raw_capability_names: &[&str],
     unresolved: &mut Vec<String>,
 ) -> CapabilitySpec {
     let mut encoded = raw_spec.clone();
     encoded.name = encode_capability_name(namespaced_group, &raw_spec.name);
+    encoded.exposure = (effective_exposure != group_exposure).then_some(effective_exposure);
     let desc_link =
         link_capability_template(&encoded.description, namespaced_group, raw_capability_names);
     encoded.description = desc_link.text;

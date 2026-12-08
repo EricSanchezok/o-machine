@@ -446,7 +446,11 @@ async fn seed_foreground_send_turn(h: &TestHarness) -> TestResult {
         (
             EventKind::User {
                 parts: vec![
-                    Part::text("Please summarize attached doc"),
+                    // >2 KiB leading text must not truncate away trailing Blob/Data descriptors.
+                    Part::text(format!(
+                        "Please summarize attached doc {}",
+                        "x".repeat(3_000)
+                    )),
                     Part::blob(
                         blob_id,
                         "application/pdf",

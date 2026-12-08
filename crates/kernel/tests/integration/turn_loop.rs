@@ -681,26 +681,20 @@ async fn stuck_detector_allows_incremental_polling_and_aborts_hung_volatile_poll
 
     let streaming_outputs = (1..=5)
         .map(|i| {
-            json!({
-                "proc_id": "p_1",
-                "state": if i < 5 { "running" } else { "exited" },
-                "elapsed_ms": i * 1_000,
-                "silent_for_ms": 50,
-                "output": format!("step-{i}-log\n"),
-            })
-            .to_string()
+            let state = if i < 5 { "running" } else { "exited" };
+            format!(
+                "proc_id=p_1 state={state} owner=foreground elapsed_ms={} silent_for_ms=50 stdin_open=false\n--- output ---\nstep-{i}-log",
+                i * 1_000
+            )
         })
         .collect();
     let hung_outputs = (1..=3)
         .map(|i| {
-            json!({
-                "proc_id": "p_2",
-                "state": "running",
-                "elapsed_ms": i * 5_000,
-                "silent_for_ms": i * 5_000,
-                "output": "",
-            })
-            .to_string()
+            format!(
+                "proc_id=p_2 state=running owner=foreground elapsed_ms={} silent_for_ms={} stdin_open=false",
+                i * 5_000,
+                i * 5_000
+            )
         })
         .collect();
     h.kernel.capabilities().register_group(

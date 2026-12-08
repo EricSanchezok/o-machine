@@ -274,7 +274,10 @@ async fn fast_paths_valid_png_and_degrades_missing_unsupported_or_corrupt_assets
     ));
     assert!(matches!(
         &resolved[3],
-        ResolvedPart::Text(msg) if msg.contains("gone.png") && msg.contains("expired or missing")
+        ResolvedPart::Text(msg)
+            if msg.contains("gone.png")
+                && msg.contains("expired or no longer stored")
+                && !msg.contains("BlobStore")
     ));
     assert!(matches!(
         &resolved[4],
@@ -587,6 +590,45 @@ async fn text_only_fallback_model_surfaces_actionable_non_looping_media_placehol
                 && msg.contains("specialist tool")
                 && !msg.contains("supported_mimes")
                 && !msg.contains("read_blob")
+    ));
+
+    // Oversized PDF exceeds `max_pdf_bytes` and must not recommend calling `read_blob` in a loop.
+    let pdf_id = blobs
+        .put(BlobData::new(
+            "application/pdf",
+            Some("huge.pdf".to_owned()),
+            make_valid_pdf(1)?,
+        ))
+        .await?;
+    let pdf_items = vec![EventKind::User {
+        parts: vec![Part::blob(
+            pdf_id,
+            "application/pdf",
+            Some("huge.pdf".to_owned()),
+        )],
+    }];
+    let tiny_pdf_policy = MediaPolicy {
+        max_pdf_bytes: 32,
+        ..MediaPolicy::default()
+    };
+    let pdf_plan = compile_request_media(
+        &pdf_items,
+        &blobs,
+        &vision_pdf_spec(),
+        WireProtocol::Anthropic,
+        &tiny_pdf_policy,
+        &CompiledMediaCache::default(),
+    )
+    .await?;
+    let EventKind::User { parts: pdf_parts } = &pdf_items[0] else {
+        return Err("expected User".into());
+    };
+    assert!(matches!(
+        &pdf_plan.resolve_parts(0, pdf_parts)[0],
+        ResolvedPart::Text(msg)
+            if msg.contains("huge.pdf")
+                && msg.contains("do not retry read_blob")
+                && !msg.contains("use read_blob")
     ));
     Ok(())
 }

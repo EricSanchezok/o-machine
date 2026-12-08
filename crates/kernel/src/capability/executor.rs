@@ -426,7 +426,10 @@ async fn finalize_call_outcome(
     };
 
     deps.metrics.record_capability_outcome(is_error);
-    let bounded = if encoded_name == KERNEL_CAPABILITY_READ_BLOB {
+    let bounded = if matches!(
+        encoded_name,
+        KERNEL_CAPABILITY_READ_BLOB | proto::capability::KERNEL_CAPABILITY_READ_SKILL
+    ) {
         parts
     } else {
         offload_oversized_parts(

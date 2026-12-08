@@ -76,6 +76,7 @@ fn parse_utc_date_or_rfc3339_handles_bounds_offsets_fractions_and_invalid_inputs
         "2026-12-08T10:00:00+25:00",
         "2026-12-08T10:00:00UTC",
         "2026-12-08T10:00:00.",
+        "2026-12-08T10:30.5Z",
         "not-a-date",
     ] {
         assert!(

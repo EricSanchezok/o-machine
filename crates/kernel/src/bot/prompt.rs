@@ -14,7 +14,8 @@ use proto::event::Part;
 use proto::skill::OMACHINE_SKILLS_DIR;
 
 use crate::runtime::{
-    TurnSurface, append_static_slots, render_capability_group_instructions, render_skills_section,
+    TurnSurface, append_static_slots, has_rendered_static_slots,
+    render_capability_group_instructions, render_skills_section,
 };
 use crate::store::BotRecord;
 
@@ -112,7 +113,7 @@ fn render_bot_protocol(surface: &TurnSurface) -> String {
             .to_owned(),
     );
 
-    if !surface.static_slots.is_empty() {
+    if has_rendered_static_slots(&surface.static_slots, surface.max_static_bytes) {
         rules.push(
             "Follow instruction priority strictly: this core protocol > `<static_slot source=\"operator\">` instructions > `<static_slot source=\"extension\">` background summaries (which may lag recent turns and defer to newer observed facts)."
                 .to_owned(),

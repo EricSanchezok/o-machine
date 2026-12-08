@@ -62,9 +62,22 @@ pub(crate) fn render_delegatable_capability_groups(
         return None;
     }
 
-    let mut out = format!(
-        "# Delegatable Bot Capability Groups\nPass these exact group names in `{KERNEL_CAPABILITY_SPAWN}` or `{KERNEL_CAPABILITY_PATCH_BOT}` (`groups`) to scope a Bot's capabilities:"
-    );
+    let guidance = match (
+        surface.has_capability(KERNEL_CAPABILITY_SPAWN),
+        surface.has_capability(KERNEL_CAPABILITY_PATCH_BOT),
+    ) {
+        (true, true) => format!(
+            "\nPass these exact group names in `{KERNEL_CAPABILITY_SPAWN}` or `{KERNEL_CAPABILITY_PATCH_BOT}` (`groups`) to scope a Bot's capabilities:"
+        ),
+        (true, false) => format!(
+            "\nPass these exact group names in `{KERNEL_CAPABILITY_SPAWN}` (`groups`) to scope a Bot's capabilities:"
+        ),
+        (false, true) => format!(
+            "\nPass these exact group names in `{KERNEL_CAPABILITY_PATCH_BOT}` (`groups`) to scope a Bot's capabilities:"
+        ),
+        (false, false) => String::new(),
+    };
+    let mut out = format!("# Delegatable Bot Capability Groups{guidance}");
     for item in bot_claims {
         out.push_str("\n- ");
         out.push_str(&item.group);
@@ -100,6 +113,18 @@ pub(crate) fn render_skills_section(
         out.push_str(&item.description);
     }
     Some(Part::text(out))
+}
+
+/// Returns whether at least one non-empty [`StaticSlot`] fits within `max_static_bytes`.
+#[must_use]
+pub(crate) fn has_rendered_static_slots(
+    static_slots: &[StaticSlot],
+    max_static_bytes: usize,
+) -> bool {
+    static_slots.iter().any(|slot| {
+        let len = slot.content.trim().len();
+        len > 0 && len <= max_static_bytes
+    })
 }
 
 /// Appends non-empty [`StaticSlot`] blocks into `system` within the `max_static_bytes` UTF-8 budget.

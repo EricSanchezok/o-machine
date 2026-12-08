@@ -38,7 +38,7 @@ impl ReadBlobCapability {
                     "type": "object",
                     "required": ["id"],
                     "properties": {
-                        "id": { "type": "string", "description": "Target BlobId" },
+                        "id": { "type": "string", "description": "Target blob ID" },
                         "offset": { "type": "integer", "minimum": 0, "description": "UTF-8 byte offset to start reading from (ignored for multimodal media assets)" },
                         "limit": { "type": "integer", "minimum": 1, "description": "Maximum UTF-8 bytes to return in this slice (ignored for multimodal media assets)" }
                     },
@@ -93,7 +93,7 @@ impl Capability for ReadBlobCapability {
         }
         if is_opaque_binary_mime(&meta.mime) {
             return Ok(CapabilityOutput::text(format!(
-                "[binary blob id={id} mime={} total_bytes={}; transfer to a workspace via pull_blob or inspect with a specialist tool]",
+                "[binary blob id={id} mime={} total_bytes={}; transfer to a mounted workspace (e.g. its pull_blob tool) or inspect with a specialist tool]",
                 meta.mime, meta.size_bytes
             )));
         }
@@ -182,19 +182,34 @@ async fn read_utf8_blob_slice(
                 Ok(prefix) => prefix,
                 Err(_) => {
                     return Ok(vec![Part::text(format!(
-                        "[binary blob id={id} mime={mime} total_bytes={total_bytes}; transfer to a workspace via pull_blob or inspect with a specialist tool]"
+                        "[binary blob id={id} mime={mime} total_bytes={total_bytes}; transfer to a mounted workspace (e.g. its pull_blob tool) or inspect with a specialist tool]"
                     ))]);
                 }
             }
         }
         Err(_) => {
             return Ok(vec![Part::text(format!(
-                "[binary blob id={id} mime={mime} total_bytes={total_bytes}; transfer to a workspace via pull_blob or inspect with a specialist tool]"
+                "[binary blob id={id} mime={mime} total_bytes={total_bytes}; transfer to a mounted workspace (e.g. its pull_blob tool) or inspect with a specialist tool]"
             ))]);
         }
     };
 
-    let slice_len = valid_str.floor_char_boundary(limit.min(valid_str.len()));
+    if valid_str.is_empty() {
+        return Ok(vec![Part::text(format!(
+            "[binary blob id={id} mime={mime} total_bytes={total_bytes}; transfer to a mounted workspace (e.g. its pull_blob tool) or inspect with a specialist tool]"
+        ))]);
+    }
+
+    // Guarantee strict forward progress past `clamped_offset` even when `limit` is smaller than a
+    // single multibyte UTF-8 scalar (1..=3 bytes) or `clamped_offset` landed mid-character.
+    let min_needed = backtrack
+        .saturating_sub(rel_start)
+        .saturating_add(1)
+        .min(valid_str.len());
+    let mut slice_len = valid_str.floor_char_boundary(limit.min(valid_str.len()));
+    if slice_len < min_needed {
+        slice_len = valid_str.ceil_char_boundary(min_needed);
+    }
     let slice = &valid_str[..slice_len];
     let abs_start = fetch_start.saturating_add(u64::try_from(rel_start).unwrap_or(0));
     let abs_end = abs_start.saturating_add(u64::try_from(slice_len).unwrap_or(0));

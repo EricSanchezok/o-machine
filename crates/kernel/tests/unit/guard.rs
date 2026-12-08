@@ -141,3 +141,54 @@ fn stuck_detector_scales_history_window_for_high_ping_pong_thresholds() {
         }
     }
 }
+
+#[test]
+fn stuck_detector_handles_plain_text_workspace_kv_headers() {
+    let poll_call = make_call("ws__proc", json!({ "id": "p_1", "wait_ms": 5000 }));
+
+    // 1. Productive incremental plain-text polling stays Healthy.
+    let mut active = StuckDetector::new(3, 4);
+    for step in 1..=6 {
+        let out = format!(
+            "proc_id=p_1 state=running owner=bot:b_1 elapsed_ms={} silent_for_ms=50 stdin_open=false\n--- output ---\nCompiling crate #{step}",
+            step * 5_000
+        );
+        assert_eq!(
+            observe_single(&mut active, &poll_call, &out, false),
+            StuckVerdict::Healthy
+        );
+    }
+
+    // 2. Hung process emitting ticking `elapsed_ms=` / `silent_for_ms=` with no output triggers Warn -> Abort.
+    let mut hung = StuckDetector::new(3, 4);
+    for step in 1..=4 {
+        let out = format!(
+            "proc_id=p_1 state=running owner=bot:b_1 elapsed_ms={} silent_for_ms={} stdin_open=false",
+            step * 5_000,
+            step * 5_000
+        );
+        let verdict = observe_single(&mut hung, &poll_call, &out, false);
+        match step {
+            1 | 2 => assert_eq!(verdict, StuckVerdict::Healthy),
+            3 => assert!(matches!(verdict, StuckVerdict::Warn(_))),
+            4 => assert!(matches!(verdict, StuckVerdict::Abort(_))),
+            _ => unreachable!(),
+        }
+    }
+
+    // 3. Repeated identical failing `exec` with jittering `elapsed_ms=` triggers Warn -> Abort.
+    let exec_call = make_call("ws__exec", json!({ "cmd": "cargo test" }));
+    let mut failing = StuckDetector::new(2, 3);
+    for (step, ms) in [(1, 41), (2, 58), (3, 49)] {
+        let out = format!(
+            "state=exited exit_code=1 cwd=. elapsed_ms={ms}\n--- output ---\nerror: failed"
+        );
+        let verdict = observe_single(&mut failing, &exec_call, &out, false);
+        match step {
+            1 => assert_eq!(verdict, StuckVerdict::Healthy),
+            2 => assert!(matches!(verdict, StuckVerdict::Warn(_))),
+            3 => assert!(matches!(verdict, StuckVerdict::Abort(_))),
+            _ => unreachable!(),
+        }
+    }
+}
