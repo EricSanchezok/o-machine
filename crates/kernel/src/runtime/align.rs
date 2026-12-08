@@ -315,11 +315,20 @@ pub(crate) fn format_archive_transcript(
                 );
             }
             EventKind::Assistant(turn) => {
+                let interrupted_tag = if event.interrupted {
+                    " interrupted"
+                } else {
+                    ""
+                };
                 let text_preview = summarize_parts_preview(&turn.parts);
                 if text_preview.is_empty() {
-                    let _ = writeln!(body, "[Assistant #{}]", event.id);
+                    let _ = writeln!(body, "[Assistant #{}{interrupted_tag}]", event.id);
                 } else {
-                    let _ = writeln!(body, "[Assistant #{}] {text_preview}", event.id);
+                    let _ = writeln!(
+                        body,
+                        "[Assistant #{}{interrupted_tag}] {text_preview}",
+                        event.id
+                    );
                 }
                 for call in &turn.calls {
                     let raw_args = serde_json::to_string(&call.args).unwrap_or_default();
@@ -340,9 +349,14 @@ pub(crate) fn format_archive_transcript(
                 parts,
                 is_error,
             } => {
+                let interrupted_tag = if event.interrupted {
+                    " interrupted"
+                } else {
+                    ""
+                };
                 let _ = writeln!(
                     body,
-                    "[Result #{} call={call_id} err={is_error}] {}",
+                    "[Result #{} call={call_id} err={is_error}{interrupted_tag}] {}",
                     event.id,
                     summarize_parts_preview(parts)
                 );

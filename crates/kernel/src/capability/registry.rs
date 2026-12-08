@@ -531,41 +531,8 @@ impl CapabilityRegistry {
         &self,
         builtins: Vec<(AgentExposure, Arc<dyn Capability>)>,
     ) {
-        let raw_names: Vec<String> = builtins
-            .iter()
-            .map(|(_, capability)| capability.spec().name.clone())
-            .collect();
-        let raw_name_refs: Vec<&str> = raw_names.iter().map(String::as_str).collect();
-        let mut unresolved = Vec::new();
-        let entries = builtins
-            .into_iter()
-            .map(|(exposure, capability)| {
-                let encoded_spec = link_capability_spec(
-                    capability.spec(),
-                    KERNEL_GROUP_NAME,
-                    &raw_name_refs,
-                    &mut unresolved,
-                );
-                let schema =
-                    CompiledSchema::compile(&encoded_spec.name, &encoded_spec.params_schema)
-                        .map(Arc::new);
-                RegisteredCapability {
-                    encoded_spec,
-                    exposure,
-                    scope: None,
-                    epoch: None,
-                    schema,
-                    capability,
-                }
-            })
-            .collect();
-        if !unresolved.is_empty() {
-            warn!(
-                group = KERNEL_GROUP_NAME,
-                unresolved = ?unresolved,
-                "unresolved capability template symbols during registration"
-            );
-        }
+        let linked =
+            compile_linked_entries(KERNEL_GROUP_NAME, None, None, None, None, None, builtins);
 
         let mut state = self
             .state
@@ -578,7 +545,7 @@ impl CapabilityRegistry {
                 claim: None,
                 instructions: None,
                 owner_node: None,
-                entries,
+                entries: linked.entries,
             },
         );
         state.rebuild_snapshots();
@@ -598,7 +565,6 @@ impl CapabilityRegistry {
         }
 
         let mut seen_names = HashSet::with_capacity(entries.len());
-        let mut raw_names = Vec::with_capacity(entries.len());
         for capability in &entries {
             let raw_spec = capability.spec();
             if !is_valid_capability_name(&raw_spec.name) {
@@ -607,51 +573,26 @@ impl CapabilityRegistry {
                     raw_spec.name, meta.name
                 )));
             }
-            if !seen_names.insert(raw_spec.name.clone()) {
+            if !seen_names.insert(raw_spec.name.as_str()) {
                 return Err(KernelError::InvalidArgument(format!(
                     "duplicate capability name '{}' in group '{}'",
                     raw_spec.name, meta.name
                 )));
             }
-            raw_names.push(raw_spec.name.clone());
         }
 
-        let raw_name_refs: Vec<&str> = raw_names.iter().map(String::as_str).collect();
-        let mut unresolved = Vec::new();
-        let linked_claim =
-            link_optional_text(meta.claim, &meta.name, &raw_name_refs, &mut unresolved);
-        let linked_instructions = link_optional_text(
-            meta.instructions,
+        let linked = compile_linked_entries(
             &meta.name,
-            &raw_name_refs,
-            &mut unresolved,
+            meta.claim,
+            meta.instructions,
+            None,
+            None,
+            None,
+            entries
+                .into_iter()
+                .map(|cap| (meta.exposure, cap))
+                .collect(),
         );
-        let mut registered = Vec::with_capacity(entries.len());
-        for capability in entries {
-            let encoded_spec = link_capability_spec(
-                capability.spec(),
-                &meta.name,
-                &raw_name_refs,
-                &mut unresolved,
-            );
-            let schema = CompiledSchema::compile(&encoded_spec.name, &encoded_spec.params_schema)
-                .map(Arc::new);
-            registered.push(RegisteredCapability {
-                encoded_spec,
-                exposure: meta.exposure,
-                scope: None,
-                epoch: None,
-                schema,
-                capability,
-            });
-        }
-        if !unresolved.is_empty() {
-            warn!(
-                group = %meta.name,
-                unresolved = ?unresolved,
-                "unresolved capability template symbols during registration"
-            );
-        }
 
         let mut state = self
             .state
@@ -669,10 +610,10 @@ impl CapabilityRegistry {
             meta.name,
             RegisteredGroupRecord {
                 exposure: meta.exposure,
-                claim: linked_claim,
-                instructions: linked_instructions,
+                claim: linked.claim,
+                instructions: linked.instructions,
                 owner_node: None,
-                entries: registered,
+                entries: linked.entries,
             },
         );
         state.rebuild_snapshots();
@@ -724,18 +665,51 @@ impl CapabilityRegistry {
         epoch: u64,
         groups: Vec<RemoteCapabilityGroup>,
     ) -> Result<bool> {
+        // Link templates and precompile JSON Schemas strictly outside the global write lock so
+        // concurrent Foreground/Bot read locks never block on CPU-bound compilation.
+        let compiled_groups: Vec<(String, RegisteredGroupRecord)> = groups
+            .into_iter()
+            .map(
+                |RemoteCapabilityGroup {
+                     namespaced_name,
+                     group: raw_group,
+                     handlers,
+                 }| {
+                    let exposure = raw_group.exposure;
+                    let linked = compile_linked_entries(
+                        &namespaced_name,
+                        raw_group.claim,
+                        raw_group.instructions,
+                        Some(source_id),
+                        Some(source_id),
+                        Some(epoch),
+                        handlers.into_iter().map(|cap| (exposure, cap)).collect(),
+                    );
+                    (
+                        namespaced_name,
+                        RegisteredGroupRecord {
+                            exposure,
+                            claim: linked.claim,
+                            instructions: linked.instructions,
+                            owner_node: Some((source_id.clone(), epoch)),
+                            entries: linked.entries,
+                        },
+                    )
+                },
+            )
+            .collect();
+
         let mut state = self
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for item in &groups {
-            if let Some(existing) = state.groups.get(&item.namespaced_name) {
+        for (namespaced_name, _) in &compiled_groups {
+            if let Some(existing) = state.groups.get(namespaced_name) {
                 let owned_by_same =
                     matches!(&existing.owner_node, Some((owner, _)) if owner == source_id);
                 if !owned_by_same {
                     return Err(KernelError::InvalidArgument(format!(
-                        "remote capability group '{}' conflicts with an existing group owned by another provider",
-                        item.namespaced_name
+                        "remote capability group '{namespaced_name}' conflicts with an existing group owned by another provider"
                     )));
                 }
             }
@@ -745,73 +719,12 @@ impl CapabilityRegistry {
             .groups
             .values()
             .any(|g| matches!(&g.owner_node, Some((owner, _)) if owner == source_id));
-        let has_new = !groups.is_empty();
+        let has_new = !compiled_groups.is_empty();
         state
             .groups
             .retain(|_, g| !matches!(&g.owner_node, Some((owner, _)) if owner == source_id));
-
-        for RemoteCapabilityGroup {
-            namespaced_name,
-            group: raw_group,
-            handlers,
-        } in groups
-        {
-            let raw_names: Vec<String> = handlers
-                .iter()
-                .map(|capability| capability.spec().name.clone())
-                .collect();
-            let raw_name_refs: Vec<&str> = raw_names.iter().map(String::as_str).collect();
-            let mut unresolved = Vec::new();
-            let linked_claim = link_optional_text(
-                raw_group.claim,
-                &namespaced_name,
-                &raw_name_refs,
-                &mut unresolved,
-            );
-            let linked_instructions = link_optional_text(
-                raw_group.instructions,
-                &namespaced_name,
-                &raw_name_refs,
-                &mut unresolved,
-            );
-            let mut entries = Vec::with_capacity(handlers.len());
-            for capability in handlers {
-                let encoded_spec = link_capability_spec(
-                    capability.spec(),
-                    &namespaced_name,
-                    &raw_name_refs,
-                    &mut unresolved,
-                );
-                let schema =
-                    CompiledSchema::compile(&encoded_spec.name, &encoded_spec.params_schema)
-                        .map(Arc::new);
-                entries.push(RegisteredCapability {
-                    encoded_spec,
-                    exposure: raw_group.exposure,
-                    scope: Some(source_id.clone()),
-                    epoch: Some(epoch),
-                    schema,
-                    capability,
-                });
-            }
-            if !unresolved.is_empty() {
-                warn!(
-                    source_id = %source_id,
-                    group = %namespaced_name,
-                    unresolved = ?unresolved,
-                    "unresolved capability template symbols during remote registration"
-                );
-            }
-            state.groups.insert(
-                namespaced_name,
-                RegisteredGroupRecord {
-                    exposure: raw_group.exposure,
-                    claim: linked_claim,
-                    instructions: linked_instructions,
-                    owner_node: Some((source_id.clone(), epoch)),
-                    entries,
-                },
-            );
+        for (namespaced_name, record) in compiled_groups {
+            state.groups.insert(namespaced_name, record);
         }
 
         state.rebuild_snapshots();
@@ -908,6 +821,69 @@ impl CapabilityRegistry {
         cancel: &CancelToken,
     ) -> Result<ResourceLease> {
         self.leases.acquire(scope, epoch, locks, cancel).await
+    }
+}
+
+struct LinkedGroupEntries {
+    claim: Option<String>,
+    instructions: Option<String>,
+    entries: Vec<RegisteredCapability>,
+}
+
+fn compile_linked_entries(
+    namespaced_group: &str,
+    raw_claim: Option<String>,
+    raw_instructions: Option<String>,
+    source_for_log: Option<&SourceId>,
+    scope: Option<&SourceId>,
+    epoch: Option<u64>,
+    capabilities: Vec<(AgentExposure, Arc<dyn Capability>)>,
+) -> LinkedGroupEntries {
+    let raw_names: Vec<String> = capabilities
+        .iter()
+        .map(|(_, capability)| capability.spec().name.clone())
+        .collect();
+    let raw_name_refs: Vec<&str> = raw_names.iter().map(String::as_str).collect();
+    let mut unresolved = Vec::new();
+
+    let claim = link_optional_text(raw_claim, namespaced_group, &raw_name_refs, &mut unresolved);
+    let instructions = link_optional_text(
+        raw_instructions,
+        namespaced_group,
+        &raw_name_refs,
+        &mut unresolved,
+    );
+    let mut entries = Vec::with_capacity(capabilities.len());
+    for (exposure, capability) in capabilities {
+        let encoded_spec = link_capability_spec(
+            capability.spec(),
+            namespaced_group,
+            &raw_name_refs,
+            &mut unresolved,
+        );
+        let schema =
+            CompiledSchema::compile(&encoded_spec.name, &encoded_spec.params_schema).map(Arc::new);
+        entries.push(RegisteredCapability {
+            encoded_spec,
+            exposure,
+            scope: scope.cloned(),
+            epoch,
+            schema,
+            capability,
+        });
+    }
+    if !unresolved.is_empty() {
+        warn!(
+            source_id = source_for_log.map(SourceId::as_str),
+            group = namespaced_group,
+            unresolved = ?unresolved,
+            "unresolved capability template symbols during registration"
+        );
+    }
+    LinkedGroupEntries {
+        claim,
+        instructions,
+        entries,
     }
 }
 

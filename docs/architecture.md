@@ -20,7 +20,7 @@ The repository is organized into four orthogonal top-level zones (`crates/`, `ex
 ```text
 o-machine/
 ├── crates/                 # Pure Rust core libraries and feature-gated backend adapters
-│   ├── proto/              # Zero-dependency serializable contracts (id, permissions, identity[/verify], pairing, actor, cancel, capability, policy, skill, event, hook, signal, extension, telemetry, oracle, store, runtime, control, wire, compat)
+│   ├── proto/              # Zero-dependency serializable contracts (id, permissions, time, identity[/verify], pairing, actor, cancel, capability, policy, skill, event, hook, signal, extension, telemetry, oracle, store, runtime, control, wire, compat)
 │   ├── kernel/             # Pure microkernel (store/telemetry/oracle <- hook/signal/skill <- capability <- runtime <- bot <- gateway <- foreground)
 │   ├── storage/            # Persistence backends gated by Cargo features (in_memory/, sqlite/, fs/, postgres/, s3/)
 │   ├── oracle/             # Multi-vendor LLM routing, multimodal media compilation, SSE streaming assembly, structured error classification, and unified backoff+failover scheduling

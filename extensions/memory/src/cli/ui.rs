@@ -46,15 +46,17 @@ pub fn format_bytes(bytes: u64) -> String {
 /// Formats a Unix epoch millisecond timestamp as `"YYYY-MM-DD"` in UTC.
 #[must_use]
 pub fn format_utc_date(unix_ms: i64) -> String {
-    let (year, month, day, _, _) = split_unix_ms_utc(unix_ms);
-    format!("{year:04}-{month:02}-{day:02}")
+    proto::time::format_utc_date(unix_ms)
 }
 
 /// Formats a Unix epoch millisecond timestamp as `"YYYY-MM-DD HH:MM UTC"`.
 #[must_use]
 pub fn format_utc_datetime(unix_ms: i64) -> String {
-    let (year, month, day, hour, minute) = split_unix_ms_utc(unix_ms);
-    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
+    let dt = proto::time::UtcDateTime::from_unix_ms(unix_ms);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02} UTC",
+        dt.year, dt.month, dt.day, dt.hour, dt.minute
+    )
 }
 
 /// Renders a table-safe (ANSI-free) Unicode/ASCII progress meter (`██████░░░░ 60%` in color mode,
@@ -1355,27 +1357,4 @@ fn escape_mermaid_label(raw: &str) -> String {
 
 fn escape_dot_label(raw: &str) -> String {
     raw.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
-/// Converts Unix epoch milliseconds into `(year, month, day, hour, minute)` in UTC using Howard
-/// Hinnant's civil-from-days algorithm (zero external date crates required).
-fn split_unix_ms_utc(unix_ms: i64) -> (i64, u32, u32, u32, u32) {
-    let secs = unix_ms.div_euclid(1_000);
-    let days = secs.div_euclid(86_400);
-    let sod = secs.rem_euclid(86_400);
-    let hour = u32::try_from(sod / 3_600).unwrap_or(0);
-    let minute = u32::try_from((sod % 3_600) / 60).unwrap_or(0);
-
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = u64::try_from(z - era * 146_097).unwrap_or(0);
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = i64::try_from(yoe).unwrap_or(0) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = u32::try_from(doy - (153 * mp + 2) / 5 + 1).unwrap_or(1);
-    let month_u64 = if mp < 10 { mp + 3 } else { mp - 9 };
-    let month = u32::try_from(month_u64).unwrap_or(1);
-    let year = y + i64::from(month <= 2);
-    (year, month, day, hour, minute)
 }

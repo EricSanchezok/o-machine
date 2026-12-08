@@ -250,12 +250,17 @@ impl SessionManager {
             return None;
         }
 
-        let mut out = match self.config.control_namespace.as_deref() {
+        let header = match self.config.control_namespace.as_deref() {
             Some(ns) if ns != DEFAULT_BROWSER_CONTROL_NAMESPACE => {
                 format!("<browser_tabs instance=\"{ns}\" open=\"{}\">\n", tabs.len())
             }
             _ => format!("<browser_tabs open=\"{}\">\n", tabs.len()),
         };
+        if header.len() + BROWSER_TABS_TRUNCATED_CLOSE.len() > budget {
+            return None;
+        }
+        let header_len = header.len();
+        let mut out = header;
         for tab in &tabs {
             let active_tag = if tab.active { " [active]" } else { "" };
             let scope_tag = match (&tab.profile, tab.isolated) {
@@ -279,7 +284,7 @@ impl SessionManager {
             );
         }
         out.push_str("</browser_tabs>");
-        Some(clamp_browser_tabs_xml(out, budget))
+        Some(clamp_browser_tabs_xml(out, header_len, budget))
     }
 
     // ── Bot Tool Operations ──────────────────────────────────────────────────────────────────
@@ -1953,23 +1958,24 @@ fn insert_target(
     Ok(())
 }
 
-fn clamp_browser_tabs_xml(mut text: String, max_bytes: usize) -> String {
-    const CLOSE: &str = "\n...</browser_tabs>";
+const BROWSER_TABS_TRUNCATED_CLOSE: &str = "\n...</browser_tabs>";
+
+fn clamp_browser_tabs_xml(mut text: String, header_len: usize, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text;
     }
-    let keep = max_bytes.saturating_sub(CLOSE.len());
+    let keep = max_bytes.saturating_sub(BROWSER_TABS_TRUNCATED_CLOSE.len());
     let mut end = keep.min(text.len());
     while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
     }
     text.truncate(end);
     if let Some(pos) = text.rfind('\n')
-        && pos > 24
+        && pos >= header_len.saturating_sub(1)
     {
         text.truncate(pos);
     }
-    text.push_str(CLOSE);
+    text.push_str(BROWSER_TABS_TRUNCATED_CLOSE);
     text
 }
 

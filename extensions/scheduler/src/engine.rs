@@ -1829,15 +1829,18 @@ impl SchedulerEngine {
     }
 
     /// Queries public read-only `signal.list` and updates the in-memory watchable custom signal
-    /// catalog (filtering strictly through `validate_signal_trigger_pattern` so `scheduler.*` is
-    /// excluded) for `<1 ms` `<scheduler_context>` rendering.
+    /// catalog (excluding this extension's own signals suppressed by `exclude_self` and filtering
+    /// strictly through `validate_signal_trigger_pattern`) for `<1 ms` `<scheduler_context>` rendering.
     pub(crate) async fn refresh_watchable_signals(&self) {
         match self.omachine.signals().list().await {
             Ok(specs) => {
                 let mut names: Vec<String> = specs
                     .into_iter()
+                    .filter(|spec| {
+                        spec.owner.as_ref() != Some(&self.own_source_id)
+                            && validate_signal_trigger_pattern(&spec.name).is_ok()
+                    })
                     .map(|spec| spec.name)
-                    .filter(|name| validate_signal_trigger_pattern(name).is_ok())
                     .collect();
                 names.sort();
                 names.dedup();

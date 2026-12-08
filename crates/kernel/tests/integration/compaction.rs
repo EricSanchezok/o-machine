@@ -441,41 +441,51 @@ async fn seed_foreground_send_turn(h: &TestHarness) -> TestResult {
         .pin("kernel:events", std::slice::from_ref(&blob_id))
         .await?;
     let events = [
-        EventKind::User {
-            parts: vec![
-                Part::text("Please summarize attached doc"),
-                Part::blob(
-                    blob_id,
-                    "application/pdf",
-                    Some("architecture.pdf".to_owned()),
-                ),
-                Part::Data {
-                    kind: "ticket".to_owned(),
-                    payload: json!({ "ticket_id": "OPS-409", "priority": "p1" }),
-                },
-            ],
-        },
-        EventKind::Assistant(proto::event::AssistantTurn {
-            parts: Vec::new(),
-            reasoning: Vec::new(),
-            calls: vec![proto::capability::CapabilityCall::new(
-                "call_send_1",
-                "send",
-                json!({
-                    "target": "cli:args",
-                    "parts": [{ "type": "text", "text": "Confirmed deployment window 03:00 UTC" }]
-                }),
-            )],
-        }),
-        EventKind::CapabilityResult {
-            call_id: "call_send_1".to_owned(),
-            parts: vec![Part::text("delivered")],
-            is_error: false,
-        },
+        (
+            EventKind::User {
+                parts: vec![
+                    Part::text("Please summarize attached doc"),
+                    Part::blob(
+                        blob_id,
+                        "application/pdf",
+                        Some("architecture.pdf".to_owned()),
+                    ),
+                    Part::Data {
+                        kind: "ticket".to_owned(),
+                        payload: json!({ "ticket_id": "OPS-409", "priority": "p1" }),
+                    },
+                ],
+            },
+            false,
+        ),
+        (
+            EventKind::Assistant(proto::event::AssistantTurn {
+                parts: Vec::new(),
+                reasoning: Vec::new(),
+                calls: vec![proto::capability::CapabilityCall::new(
+                    "call_send_1",
+                    "send",
+                    json!({
+                        "target": "cli:args",
+                        "parts": [{ "type": "text", "text": "Confirmed deployment window 03:00 UTC" }]
+                    }),
+                )],
+            }),
+            false,
+        ),
+        (
+            EventKind::CapabilityResult {
+                call_id: "call_send_1".to_owned(),
+                parts: vec![Part::text("delivered")],
+                is_error: false,
+            },
+            false,
+        ),
+        (EventKind::Assistant(text_turn("partial voice reply")), true),
     ];
-    for kind in events {
+    for (kind, interrupted) in events {
         h.events
-            .append(NewEvent::foreground(None, kind, false))
+            .append(NewEvent::foreground(None, kind, interrupted))
             .await?;
     }
     Ok(())
@@ -534,6 +544,10 @@ async fn archive_transcript_preserves_call_args_blob_names_and_data_previews() -
     assert!(
         comp_prompt.contains("[data ticket:") && comp_prompt.contains("OPS-409"),
         "compactor transcript must preserve Part::Data JSON previews: {comp_prompt}"
+    );
+    assert!(
+        comp_prompt.contains("interrupted] partial voice reply"),
+        "compactor transcript must preserve interrupted markers: {comp_prompt}"
     );
     Ok(())
 }

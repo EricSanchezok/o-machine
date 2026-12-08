@@ -103,7 +103,7 @@ pub(crate) async fn build_foreground_context(
 
     let snapshot_json = json!({
         "now_ms": params.now_ms,
-        "now_utc": crate::clock::format_utc_rfc3339(params.now_ms),
+        "now_utc": proto::time::format_utc_rfc3339(params.now_ms),
         "active_sources": params.active_sources,
         "bots": params.bots_roster,
     });

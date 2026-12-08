@@ -641,11 +641,6 @@ async fn non_default_control_namespace_disambiguates_before_infer_errors_and_man
             && z3a.contains(&tab_id),
         "expected namespaced BeforeInfer XML block, got: {z3a}"
     );
-    let tight = manager
-        .sessions()
-        .render_before_infer_tabs(&bot, 96)
-        .ok_or("expected clamped Zone 3A injection")?;
-    assert!(tight.len() <= 96 && tight.ends_with("</browser_tabs>"));
 
     let close_err = manager
         .sessions()
@@ -1067,5 +1062,58 @@ fn browser_capability_groups_link_cleanly_across_multi_instance_sources() -> Tes
             }
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn before_infer_tabs_xml_clamps_cleanly_and_omits_below_envelope() -> TestResult {
+    let tmp = tempdir()?;
+    let layout = BrowserLayout::ensure(tmp.path())?;
+    let vault = Arc::new(BrowserCredentialVault::open_with_key(
+        layout.credentials_vault_path(),
+        BrowserMasterKey::generate(),
+    )?);
+    let backend = MockBackend::new();
+    let mut config = BrowserConfig::new(tmp.path());
+    config.control_namespace = Some("browser-macbook".to_owned());
+
+    let manager = om_ext_browser::BrowserManager::new_with_backend(
+        config,
+        layout,
+        vault,
+        Arc::clone(&backend) as Arc<dyn BrowserBackend>,
+        None,
+    )?;
+    let cancel = CancelToken::new();
+    let bot = bot_actor("b_tight")?;
+    manager
+        .sessions()
+        .open(
+            &bot,
+            OpenRequest {
+                url: Some("https://example.com/long-path-for-clamping-regression".to_owned()),
+                ..Default::default()
+            },
+            &cancel,
+        )
+        .await?;
+
+    let tight = manager
+        .sessions()
+        .render_before_infer_tabs(&bot, 96)
+        .ok_or("expected clamped Zone 3A injection")?;
+    assert!(
+        tight.len() <= 96
+            && tight.starts_with("<browser_tabs instance=\"browser-macbook\" open=\"1\">\n")
+            && tight.ends_with("</browser_tabs>"),
+        "expected intact XML envelope within budget, got: {tight}"
+    );
+    assert!(
+        manager
+            .sessions()
+            .render_before_infer_tabs(&bot, 64)
+            .is_none(),
+        "tiny budget smaller than opening+closing XML envelope must omit rather than emit malformed tag"
+    );
     Ok(())
 }
