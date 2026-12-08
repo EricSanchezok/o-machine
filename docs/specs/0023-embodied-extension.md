@@ -1,7 +1,7 @@
 # Universal Real-Time Embodied Dual-Brain Extension (`extensions/embodied`)
 
 Artifact-Version: 1
-Status: Approved
+Status: Implemented
 
 ## Intent
 
@@ -44,7 +44,7 @@ Non-goals:
    - Six atomic primitives using full domain field names (`sequence`, `timestamp_ms`, `directive_revision`, `media_streams`, `stream_id`): `body.handshake`, atomic same-tick `body.perception` (push) / `body.sense` (pull) unifying `summary_text`, `state`, named `tensors`, Binary `frames`, read-only `cues`, `active_execution`, and discrete `options`, `body.execute` (monotonic `sequence` + `valid_until_ms`), `body.stop`, `body.invoke_tool`, and `body.event`.
    - Symmetrical Control Plane RPCs: `embodied.body.{list, get, upsert, remove, bind_cerebellum, token_create, token_revoke, unlock, lock}`, `embodied.session.{list, inspect, trace, detach, emergency_stop}`, `embodied.status`, and `embodied.test_config`.
 5. **Minimal Bot Capability Surface & Dynamic Per-Body Tool Groups ([Spec 0020](0020-semantic-capability-error-architecture.md))**:
-   - Base `embodied` group (`AgentExposure::Bot`, `"additionalProperties": false`): `list_bodies`, `attach`, `detach`, `set_directive`, `stop`, `observe`.
+   - Base `body` group (`ext_embodied_body__*`, `AgentExposure::Bot`, `"additionalProperties": false`): `list_bodies`, `attach`, `detach`, `set_directive`, `stop`, `observe`.
    - Body `domain_tools` register dynamically via `BodyRegistry` as isolated per-Body `CapabilityGroup`s (`ext_embodied_b_<slug>__*`) gaining kernel `jsonschema` validation and `BotPolicy` scoping, protected by a configurable disconnect grace window (`300s` default) returning `[temporarily_unavailable]` instead of thrashing Prompt KV-Caches.
 
 ## Plan
@@ -63,7 +63,7 @@ Non-goals:
 - `cargo clippy -p om-ext-embodied --no-default-features --features host --all-targets -- -D warnings`
 - `cargo clippy -p om-ext-embodied --no-default-features --features client --all-targets -- -D warnings`
 - `cargo test --workspace --all-features`
-- `cargo tree -p om-ext-embodied --edges normal | grep -E "kernel|axum|gateway"` (empty)
+- `cargo tree -p om-ext-embodied --edges normal | grep -E "kernel|axum"` (empty; `gateway` appears only transitively as client-only transport inside `sdk`)
 - `cargo tree -p o-machine-server --edges normal | grep "embodied"` (empty)
 - Integration & acceptance scenarios covering:
   1. `directive_revision` staleness drop (late remote Cerebellum response dropped after `stop` / new `set_directive`).
@@ -79,4 +79,8 @@ Non-goals:
 
 ## Evidence
 
-Pending implementation and verification. Design blueprint: [docs/research/embodied/design-draft.md](../research/embodied/design-draft.md).
+- Implementation crate & manifest: [extensions/embodied/Cargo.toml](../../extensions/embodied/Cargo.toml), [extensions/embodied/extension.toml](../../extensions/embodied/extension.toml), [extensions/embodied/src/lib.rs](../../extensions/embodied/src/lib.rs), [extensions/embodied/src/handler.rs](../../extensions/embodied/src/handler.rs), [extensions/embodied/src/client.rs](../../extensions/embodied/src/client.rs), [extensions/embodied/src/vault.rs](../../extensions/embodied/src/vault.rs), [extensions/embodied/src/cerebellum/registry.rs](../../extensions/embodied/src/cerebellum/registry.rs), [extensions/embodied/src/body/registry.rs](../../extensions/embodied/src/body/registry.rs), [extensions/embodied/src/session/mod.rs](../../extensions/embodied/src/session/mod.rs), [extensions/embodied/src/session/control_loop.rs](../../extensions/embodied/src/session/control_loop.rs), and release packaging in [.github/workflows/release.yml](../../.github/workflows/release.yml).
+- Modular unit suite (9 tests): [extensions/embodied/tests/unit/main.rs](../../extensions/embodied/tests/unit/main.rs) covering manifest least-privilege & zero-required config, identifier/group-slug collision safety, runtime config hot-reload, `<untrusted_body_telemetry>` sanitization, `EmbodiedVault` AEAD & salted SHA-256 token verification, `OMBF` binary frame codec round-trips, CLI UI rendering, and `clap::Command::debug_assert()` conflict checking.
+- Real loopback `GatewayServer` integration suite (7 multi-step scenarios): [extensions/embodied/tests/integration/scenarios.rs](../../extensions/embodied/tests/integration/scenarios.rs) covering stale `directive_revision` drop, Latest-Wins single-in-flight backpressure, hysteresis + `preempt_hysteresis`, `require_safety_unlock` & human kill-switch + `realtime.floor.*`, Option-A dynamic per-Body `CapabilityGroup`s + disconnect grace window + `Emergency` tool `CancelToken` preemption + `< 1 ms` `BeforeInfer`, multi-Cerebellum routing/failover/stateful `/reset`/`cerebellum = none`, `OMBF` `/v1/blobs` bridging + `BotStatus::Closed` + `StdioTransport` subprocess, `directive_params_schema` + `Foreground` isolation + `Signal::TokenRevoked` + `om-embodied` CLI dispatch, normal domain tool `ToolLeaseGuard` S1 resumption + live `ActionChunk` RTC `rtc_frozen_prefix` handoff + `ForwardWsTransport` outbound connector.
+- Live end-to-end real-machine acceptance (`oms` + `om` + packed `om-ext-embodied` bundle via [scripts/build-extension-bundle.mjs](../../scripts/build-extension-bundle.mjs) + official DeepSeek API): hot-installed & `--replace` hot-upgraded `embodied` with durable `StateStore` & `EmbodiedVault`, verified live `ws_listen_addr` hot-rebind, verified live `deepseek-chat` `openai_structured` Cerebellum probe (`589 ms`) and real dual-brain mission (`deepseek/deepseek-flash` specialist Bot calling Body-synced `rover-ops` skill, dynamic `ext_embodied_b_rover_alpha__analyze_sample`, `set_directive`, 7 live remote DeepSeek Cerebellum ticks at `447–1125 ms` selecting `move_to_crater` + dynamic `speed=slow` driving `distance_m: 0 -> 14m`, two `observe(include_media=true)` binary `OMBF` PNG `/v1/blobs` round-trips, `stop`, `detach`, and operator `emergency_hold` kill-switch), plus `oms doctor` (`10/10` pass) and `oms backup` inclusion of `extensions/embodied/data/{embodied.vault,master.key}`.
+- Zero modifications to `crates/*`, `apps/server`, or `apps/cli`; verified `cargo tree` isolation (`om-ext-embodied` has zero `kernel`/`axum` normal deps and zero direct `gateway` dep, and `o-machine-server` has zero `embodied` deps). Design blueprint: [docs/research/embodied/design-draft.md](../research/embodied/design-draft.md).

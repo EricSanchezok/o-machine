@@ -1,6 +1,6 @@
 # O-Machine 通用实时具身扩展（`extensions/embodied`）架构与双接口设计稿（v3）
 
-> 状态：Approved Design Baseline（v3 对称化与安装生命周期定型稿）｜对应 ADR：[ADR 0022](../../decisions/0022-embodied-extension-architecture.md)｜对应 Spec：[Spec 0023](../../specs/0023-embodied-extension.md)
+> 状态：Implemented Baseline（v3 对称化与安装生命周期实现定型稿）｜对应 ADR：[ADR 0022](../../decisions/0022-embodied-extension-architecture.md)｜对应 Spec：[Spec 0023](../../specs/0023-embodied-extension.md)
 
 本文档定义 O-Machine 第一方通用实时具身大小脑扩展（包名 `om-ext-embodied`，守护进程 `oms-ext-embodied`，伴生 CLI `om-embodied`）的底座架构、对称模块分层、安装与持久化模型，以及两大核心通用接口：**小脑推理接口（Cerebellum Policy Interface）** 与 **本体接入协议（Body Protocol `om-body/0-alpha`）**。
 
@@ -424,7 +424,7 @@ extensions/embodied/
 
 全部声明 `"additionalProperties": false`，配合各 Body 动态注册的 `ext_embodied_b_<slug>__*`（方案 A）构成完整大脑操作面：
 
-| 工具（`ext_embodied__*`） | 作用 | `InterruptPolicy` | 参数摘要 |
+| 工具（`ext_embodied_body__*`） | 作用 | `InterruptPolicy` | 参数摘要 |
 | --- | --- | --- | --- |
 | `list_bodies` | 列出已注册/在线 Body、租约归属、安全锁状态与绑定小脑 | `Cancel` | `(include_offline?: bool)` |
 | `attach` | 为当前 `ctx.bot_id()` 申请目标 Body 的独占控制租约 | `Cancel` | `(body_id, cerebellum_id?)` |
@@ -435,10 +435,10 @@ extensions/embodied/
 
 ### 5.4 对称 Control Plane (`embodied.*`) 与伴生 CLI (`om embodied`)
 
-- **小脑注册表**：`embodied.cerebellum.{list, get, upsert, remove, test}`（`om embodied cerebellum list/get/add/remove/test`）
-- **Body 注册与安全管理**：`embodied.body.{list, get, upsert, remove, bind_cerebellum, token_create, token_revoke, unlock, lock}`（`om embodied body list/get/add/remove/bind/token/unlock/lock`）
+- **小脑注册表**：`embodied.cerebellum.{list, get, upsert, remove, test}`（`om embodied cerebellum list/get/add --url <URL> [--api-key-env <VAR>]/remove/test`）
+- **Body 注册与安全管理**：`embodied.body.{list, get, upsert, remove, bind_cerebellum, token_create, token_revoke, unlock, lock}`（`om embodied body list/get/add/remove/bind/token-create/token-revoke/unlock/lock`）
 - **会话观测与人工急停**：`embodied.session.{list, inspect, trace, detach, emergency_stop}`（`om embodied session list/inspect/trace/detach/stop`）
-- **总览**：`embodied.status`（`om embodied status`）
+- **总览与配置探活**：`embodied.status`、`embodied.test_config`（`om embodied status`、`om ext config embodied test`，共 21 个对称 Control RPC）
 - **自定义信号（`signal_emit = ["embodied"]`）**：`embodied.body.online`、`embodied.body.offline`、`embodied.session.escalated`、`embodied.session.emergency`、`embodied.session.safety_lock_changed`
 
 ---

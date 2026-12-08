@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed
+Accepted
 Class: architecture
 
 ## Context and Problem Statement
@@ -56,7 +56,7 @@ Chosen option: **Option 1** — implement `extensions/embodied` (`om-ext-embodie
    - **S1/S2 arbitration, three-gate `EscalationGate`, & `SessionRecorder`**: Brain domain-tool calls suspend normal S1 actions while retaining emergency monitoring (`Emergency` cancels active tool `CancelToken`s immediately); human kill-switch or `realtime` Floor Control signals enter `PausedByHuman`; `EscalationGate` wakes the bound Bot via idempotent `bot.talk` using open `{ code, urgency, halt_cerebellum }`; `SessionRecorder` retains a bounded in-memory ring buffer (`embodied.session.trace`).
    - **KV-cache-safe `BeforeInfer` & prompt-injection boundary**: `embodied_state` runs in `< 1 ms`, returns empty for `Foreground` and unbound Bots, and wraps all untrusted external Body text in bounded `<untrusted_body_telemetry body="...">` tags inside `Zone 3A`.
 5. **Base Bot Capability Surface + Option A Dynamic Per-Body `CapabilityGroup`s**:
-   - Base `embodied` group (`AgentExposure::Bot`, `"additionalProperties": false`): `list_bodies`, `attach`, `detach`, `set_directive`, `stop`, `observe`.
+   - Base `body` group (`ext_embodied_body__*`, `AgentExposure::Bot`, `"additionalProperties": false`): `list_bodies`, `attach`, `detach`, `set_directive`, `stop`, `observe`.
    - Each Body's `domain_tools` register dynamically via `BodyRegistry` as an isolated `CapabilityGroup` (`ext_embodied_b_<slug>__*`, normalized to kernel length and collision limits), inheriting kernel `jsonschema` pre-validation ([0019](0019-semantic-capability-error-architecture.md)) and `BotPolicy` scoping, protected by a configurable disconnect grace window (`300s` default) returning `[temporarily_unavailable]` instead of thrashing Prompt KV-Caches on transient disconnects.
 
 ### Positive Consequences
