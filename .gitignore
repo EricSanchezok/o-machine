@@ -14,6 +14,7 @@ deploy/secrets/
 # Local runtime data & scratch
 /data/
 /dist/
+/paper/
 *.db
 *.db-shm
 *.db-wal
