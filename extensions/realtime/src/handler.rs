@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use proto::event::Source;
@@ -58,7 +59,7 @@ use crate::contract::{
     SIGNAL_PARTICIPANT_EVICTED, SIGNAL_SESSION_CLOSED, SIGNAL_SESSION_OPENED, control_service_spec,
     default_permissions_for_role, signal_specs, validate_custom_attributes, validate_resource_key,
 };
-use crate::floor::{CallerIdentity, FloorAcquireInput, FloorController};
+use crate::floor::{CallerIdentity, FloorAcquireInput, FloorController, is_lease_expired};
 use crate::provider::{
     CreateRoomSpec, MintTokenSpec, ProviderFactory, RealtimeProvider, default_provider_factory,
 };
@@ -73,6 +74,8 @@ pub use crate::state::{
 use crate::state::{ResourceClaim, SessionStore, build_room_metadata_json};
 
 const MAX_DATA_TOPIC_BYTES: usize = 128;
+const MAX_IN_FLIGHT_RESOURCE_WAITS: usize = 60;
+const IN_FLIGHT_RESOURCE_WAIT_STEP: Duration = Duration::from_millis(25);
 
 struct NoopSignalSink;
 
@@ -703,26 +706,21 @@ impl RealtimeManager {
         let room = format!("{ROOM_NAME_PREFIX}{session_id}");
 
         // Atomically claim caller-scoped `resource_key` BEFORE creating any SFU room so concurrent
-        // opens never race and leak duplicate rooms.
-        if let Some(ref rk) = validated.resource_key {
-            match self
-                .store
-                .claim_resource_key(&caller.source_id, rk, &session_id, now_ms)
+        // opens never race and leak duplicate rooms, waiting briefly if a peer open is in flight.
+        if let Some(ref rk) = validated.resource_key
+            && let Some(existing_id) = self
+                .claim_or_await_resource_key(&caller.source_id, rk, &session_id, cancel)
                 .await?
-            {
-                ResourceClaim::Claimed => {}
-                ResourceClaim::ExistingActive(existing_id) => {
-                    return self
-                        .handle_existing_resource_session(
-                            &existing_id,
-                            rk,
-                            req,
-                            validated.join_role,
-                            caller,
-                        )
-                        .await;
-                }
-            }
+        {
+            return self
+                .handle_existing_resource_session(
+                    &existing_id,
+                    rk,
+                    req,
+                    validated.join_role,
+                    caller,
+                )
+                .await;
         }
 
         let (record, initial_join) = build_new_session_record(
@@ -757,28 +755,31 @@ impl RealtimeManager {
         )
         .await?;
 
-        let join_offer = if let Some(ref tracked) = initial_join {
-            self.store
-                .index_add_join(
-                    &caller.source_id,
-                    &session_id,
-                    &tracked.participant_identity,
-                )
-                .await?;
-            Some(mint_join_offer(
+        let post_create = self
+            .finalize_opened_session(
                 provider.as_ref(),
                 &record,
-                tracked,
+                initial_join.as_ref(),
+                &req.agents,
                 cfg.token_ttl_secs,
                 now_ms,
-            )?)
-        } else {
-            None
+                cancel,
+            )
+            .await;
+        let (join_offer, dispatches) = match post_create {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.rollback_failed_open(
+                    provider.as_ref(),
+                    &record,
+                    validated.resource_key.as_deref(),
+                    now_ms,
+                    cancel,
+                )
+                .await;
+                return Err(err);
+            }
         };
-
-        let dispatches = self
-            .dispatch_initial_agents(provider.as_ref(), &room, &req.agents, cancel)
-            .await?;
 
         let signal_payload = serde_json::to_value(&RealtimeSessionOpenedSignal {
             session_id: record.session_id.clone(),
@@ -799,6 +800,107 @@ impl RealtimeManager {
             join_offer,
             dispatches,
         })
+    }
+
+    async fn claim_or_await_resource_key(
+        &self,
+        owner: &SourceId,
+        resource_key: &str,
+        session_id: &str,
+        cancel: &CancelToken,
+    ) -> Result<Option<String>> {
+        for _ in 0..MAX_IN_FLIGHT_RESOURCE_WAITS {
+            let now_ms = self.clock.now_ms();
+            match self
+                .store
+                .claim_resource_key(owner, resource_key, session_id, now_ms)
+                .await?
+            {
+                ResourceClaim::Claimed => return Ok(None),
+                ResourceClaim::ExistingActive(existing_id) => return Ok(Some(existing_id)),
+                ResourceClaim::InFlight(_) => {
+                    if cancel
+                        .run_until_cancelled(tokio::time::sleep(IN_FLIGHT_RESOURCE_WAIT_STEP))
+                        .await
+                        .is_none()
+                    {
+                        return Err(RealtimeError::Cancelled(
+                            "cancelled while awaiting concurrent resource_key open".to_owned(),
+                        ));
+                    }
+                }
+            }
+        }
+        Err(RealtimeError::Conflict(format!(
+            "timed out awaiting concurrent session.open for resource_key '{resource_key}'"
+        )))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finalize_opened_session(
+        &self,
+        provider: &dyn RealtimeProvider,
+        record: &RealtimeSessionRecord,
+        initial_join: Option<&RealtimeTrackedJoin>,
+        agents: &[crate::contract::RealtimeAgentDispatchSpec],
+        token_ttl_secs: u64,
+        now_ms: i64,
+        cancel: &CancelToken,
+    ) -> Result<(
+        Option<RealtimeJoinOffer>,
+        Vec<crate::contract::RealtimeDispatchSummary>,
+    )> {
+        let join_offer = if let Some(tracked) = initial_join {
+            self.store
+                .index_add_join(
+                    &record.owner_source_id,
+                    &record.session_id,
+                    &tracked.participant_identity,
+                )
+                .await?;
+            Some(mint_join_offer(
+                provider,
+                record,
+                tracked,
+                token_ttl_secs,
+                now_ms,
+            )?)
+        } else {
+            None
+        };
+
+        let dispatches = self
+            .dispatch_initial_agents(provider, &record.room, agents, cancel)
+            .await?;
+        Ok((join_offer, dispatches))
+    }
+
+    async fn rollback_failed_open(
+        &self,
+        provider: &dyn RealtimeProvider,
+        record: &RealtimeSessionRecord,
+        resource_key: Option<&str>,
+        now_ms: i64,
+        cancel: &CancelToken,
+    ) {
+        let _ = provider.delete_room(&record.room, cancel).await;
+        let _ = self
+            .store
+            .update_session_cas(&record.session_id, |rec| {
+                rec.status = RealtimeSessionStatus::Closed;
+                rec.closed_at_ms = Some(now_ms);
+                rec.close_reason = Some(RealtimeCloseReason::ClosedByOwner);
+                rec.updated_at_ms = now_ms;
+                Ok(())
+            })
+            .await;
+        if let Some(rk) = resource_key {
+            let _ = self
+                .store
+                .release_resource_key(&record.owner_source_id, rk, &record.session_id)
+                .await;
+        }
+        let _ = self.store.index_remove_session(record).await;
     }
 
     async fn dispatch_initial_agents(
@@ -1022,7 +1124,23 @@ impl RealtimeManager {
         }
         let provider = self.require_session_provider(&session)?;
         let now_ms = self.clock.now_ms();
-        mint_join_offer(provider.as_ref(), &session, join, ttl_secs, now_ms)
+        let mut effective_join = join.clone();
+        // Prevent a Controller whose floor lease already expired (prior to the next reconciler
+        // sweep) from smuggling stale `can_publish_data = true` into a refreshed JWT.
+        if effective_join.role == RealtimeJoinRole::Controller
+            && (is_lease_expired(&session.floor, now_ms)
+                || session.floor.holder_participant_identity.as_deref()
+                    != Some(effective_join.participant_identity.as_str()))
+        {
+            effective_join.permissions.can_publish_data = false;
+        }
+        mint_join_offer(
+            provider.as_ref(),
+            &session,
+            &effective_join,
+            ttl_secs,
+            now_ms,
+        )
     }
 
     async fn handle_session_list(
@@ -1198,6 +1316,14 @@ impl RealtimeManager {
             .await?;
 
         if closed_now {
+            info!(
+                session_id = %closed_session.session_id,
+                room = %closed_session.room,
+                actor = %caller.source_id,
+                close_reason = ?close_reason,
+                note = req.reason.as_deref().unwrap_or(""),
+                "realtime session closed"
+            );
             if let Some(ref rk) = closed_session.resource_key {
                 let _ = self
                     .store
@@ -1408,32 +1534,15 @@ impl RealtimeManager {
             self.emit_signal(SIGNAL_FLOOR_CHANGED, payload, ctx).await;
         }
 
-        // 2. Remove tracked joins atomically and prune source index.
-        let ids_for_cas = target_ids.clone();
-        let (updated_session, ()) = self
-            .store
-            .update_session_cas(&session.session_id, |rec| {
-                for id in &ids_for_cas {
-                    rec.joins.remove(id);
-                }
-                rec.updated_at_ms = revoke_token_ts_ms;
-                Ok(())
-            })
+        // 2. Remove tracked joins atomically, record revocation tombstones, and prune source index.
+        let updated_session = self
+            .prune_kicked_joins(
+                &session.session_id,
+                &target_ids,
+                &target_owners,
+                revoke_token_ts_ms,
+            )
             .await?;
-
-        let mut by_source: BTreeMap<SourceId, Vec<String>> = BTreeMap::new();
-        for (pid, owner) in &target_owners {
-            by_source
-                .entry(owner.clone())
-                .or_default()
-                .push(pid.clone());
-        }
-        for (owner, ids) in by_source {
-            let _ = self
-                .store
-                .index_remove_identities(&owner, &session.session_id, &ids)
-                .await;
-        }
 
         // 3. Evict on SFU with `revoke_token_ts` and emit `SIGNAL_PARTICIPANT_EVICTED`.
         for identity in &target_ids {
@@ -1456,12 +1565,62 @@ impl RealtimeManager {
                 .await;
         }
 
+        if !target_ids.is_empty() {
+            info!(
+                session_id = %session.session_id,
+                room = %session.room,
+                actor = %caller.source_id,
+                evicted = target_ids.len(),
+                note = req.reason.as_deref().unwrap_or(""),
+                "evicted realtime participants via participant.kick"
+            );
+            self.reconciler.activate_revocation_guard();
+        }
         Ok(RealtimeParticipantKickResponse {
             session_id: session.session_id,
             evicted_identities: target_ids,
             revoke_token_ts_ms,
             floor: updated_session.floor,
         })
+    }
+
+    async fn prune_kicked_joins(
+        &self,
+        session_id: &str,
+        target_ids: &[String],
+        target_owners: &BTreeMap<String, SourceId>,
+        revoke_token_ts_ms: i64,
+    ) -> Result<RealtimeSessionRecord> {
+        let guard_until_ms = revoke_token_ts_ms.saturating_add(
+            i64::try_from(MAX_TOKEN_TTL_SECS.saturating_mul(1_000)).unwrap_or(i64::MAX),
+        );
+        let (updated_session, ()) = self
+            .store
+            .update_session_cas(session_id, |rec| {
+                rec.revoked_joins.retain(|_, exp| *exp > revoke_token_ts_ms);
+                for id in target_ids {
+                    rec.joins.remove(id);
+                    rec.revoked_joins.insert(id.clone(), guard_until_ms);
+                }
+                rec.updated_at_ms = revoke_token_ts_ms;
+                Ok(())
+            })
+            .await?;
+
+        let mut by_source: BTreeMap<SourceId, Vec<String>> = BTreeMap::new();
+        for (pid, owner) in target_owners {
+            by_source
+                .entry(owner.clone())
+                .or_default()
+                .push(pid.clone());
+        }
+        for (owner, ids) in by_source {
+            let _ = self
+                .store
+                .index_remove_identities(&owner, session_id, &ids)
+                .await;
+        }
+        Ok(updated_session)
     }
 
     async fn handle_floor_acquire(
@@ -1497,6 +1656,9 @@ impl RealtimeManager {
             )
             .await?;
 
+        if let Some(exp) = transition.floor.expires_at_ms {
+            self.reconciler.schedule_floor_expiry(exp);
+        }
         if transition.changed {
             let payload = serde_json::to_value(&RealtimeFloorChangedSignal {
                 session_id: transition.session_id.clone(),
@@ -1542,6 +1704,9 @@ impl RealtimeManager {
             )
             .await?;
 
+        if let Some(exp) = transition.floor.expires_at_ms {
+            self.reconciler.schedule_floor_expiry(exp);
+        }
         Ok(RealtimeFloorResponse {
             session_id: transition.session_id,
             floor: transition.floor,
@@ -1575,6 +1740,9 @@ impl RealtimeManager {
             )
             .await?;
 
+        if let Some(exp) = transition.floor.expires_at_ms {
+            self.reconciler.schedule_floor_expiry(exp);
+        }
         if transition.changed {
             let payload = serde_json::to_value(&RealtimeFloorChangedSignal {
                 session_id: transition.session_id.clone(),
@@ -1732,7 +1900,7 @@ impl ExtensionHandler for RealtimeManager {
             has_other_active_tokens,
         } = signal
         {
-            if let Err(err) = self
+            match self
                 .revocation
                 .handle_token_revoked(
                     &token_id,
@@ -1743,12 +1911,19 @@ impl ExtensionHandler for RealtimeManager {
                 )
                 .await
             {
-                warn!(
-                    token_id = %token_id,
-                    source_id = %source_id,
-                    error = %err,
-                    "failed to process TokenRevoked eviction"
-                );
+                Ok(outcome) => {
+                    if !outcome.evicted_identities.is_empty() {
+                        self.reconciler.activate_revocation_guard();
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        token_id = %token_id,
+                        source_id = %source_id,
+                        error = %err,
+                        "failed to process TokenRevoked eviction"
+                    );
+                }
             }
         } else {
             debug!(topic = ?signal.topic(), "ignoring non-Auth signal in realtime extension");
@@ -1911,7 +2086,10 @@ fn build_new_session_record(
             permissions,
             attributes: req.attributes.clone(),
             joined_at_ms: now_ms,
-            is_owner_producer: true,
+            is_owner_producer: matches!(
+                validated.join_role,
+                RealtimeJoinRole::Publisher | RealtimeJoinRole::Participant
+            ),
             owner_observed_online: false,
         };
         joins.insert(identity, tracked.clone());
@@ -1938,6 +2116,7 @@ fn build_new_session_record(
         max_duration_secs: validated.max_duration_secs,
         close_when_owner_leaves: req.close_when_owner_leaves,
         joins,
+        revoked_joins: BTreeMap::new(),
         created_at_ms: now_ms,
         updated_at_ms: now_ms,
         closed_at_ms: None,

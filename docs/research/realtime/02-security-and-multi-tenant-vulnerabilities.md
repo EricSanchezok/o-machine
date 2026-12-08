@@ -103,10 +103,15 @@
 - **现象**：
   1. 管理员执行 `om token revoke` 后，`oms` 毫秒级切断了该设备的 WS 连接，但设备浏览器里已建立的 LiveKit WebRTC 视频流还在继续观看摄像头/浏览器画面。
   2. `om-ext-realtime` 调用 `RemoveParticipant` 踢人后，如果业务层未同步拒绝该设备签发新票据，或客户端 SDK 配置了激进的“断线立即向后端重新 `join`”逻辑，会出现反复重连尝试。
-- **根因**：SFU 不会感知 O-Machine 的令牌库变更；且 LiveKit 虽会在 `RemoveParticipant` 时作废当前刷新 Token，但无法阻止未做封禁校验的后端签发新 JWT。
-- **规避护栏**（与 O-Machine [ADR 0018](../../decisions/0018-passive-event-append-and-token-revocation-signals.md) 完美咬合）：
+- **根因**：SFU 不会感知 O-Machine 的令牌库变更；此外，对开源 `livekit/livekit-server v1.13.11` 的真机二进制与实时 E2E 实测证实：
+  - `RemoveParticipant` 的 `revoke_token_ts` 字段单位为 **Unix 秒**（非毫秒），在 **LiveKit Cloud** 上可于握手层 0ms 拦截该时间戳之前签发的未过期 JWT；
+  - 但在 **开源自托管 `livekit-server v1.13.11`** 上，服务端仅解析该 protobuf 字段，并未内置持久化 JWT 黑名单，因此未过期的缓存 JWT 在被踢后仍可能于短 TTL 窗口内重新握手入房。
+- **规避护栏**（与 O-Machine [ADR 0018](../../decisions/0018-passive-event-append-and-token-revocation-signals.md) 完美咬合的四层纵深防御）：
   1. `om-ext-realtime` 在 `extension.toml` 声明 `upcalls = ["control", "signal"]`，启动后立即订阅 `SignalTopic::Auth`（仅需 `UpcallKind::Signal`，零隐私越权）。
   2. 收到 `Signal::TokenRevoked { source_id, reason, has_other_active_tokens, .. }` 时：
-     - 若 `reason == TokenRevocationReason::Rotated && has_other_active_tokens`：**跳过踢人**，实现零中断密钥轮换；
-     - 其余情况（`Revoked` / `Replaced` / `Expired` 或已无其他活跃 Token）：立刻回收该 `source_id` 持有的所有 Floor Control 租约，遍历索引中 `<source_id>#*` 全部参与者并发调用 `RoomService.RemoveParticipant`（对瞬态网络错误做有限退避重试，防 SFU 短抖漏踢）。
-  3. 后续任何已吊销 Token 的 `realtime.session.join` 请求会被 `oms` 网关直接 `401` 拦截，彻底封死重连获取新 JWT 的路径；同时所有 O-Machine 客户端监听 LiveKit `DisconnectReason::PARTICIPANT_REMOVED` 后必须**立刻终止自动重连循环**。
+     - 若 `reason in (Rotated, Expired)` 且 `has_other_active_tokens == true`：**跳过踢人**，实现零中断密钥轮换；
+     - 其余情况（`Revoked` / `Replaced` 或已无其他活跃 Token）：立刻回收该 `source_id` 持有的所有 Floor Control 租约，遍历索引中 `<source_id>#*` 全部参与者并发调用 `RemoveParticipant`（携带 `revoke_token_ts = floor(now_ms / 1000) + 1` Unix 秒，并对瞬态网络错误做有限指数退避重试，防 SFU 短抖漏踢）。
+  3. **自托管 OSS 缓存 JWT 快速复踢护栏（`revoked_joins` Fast-Guard）**：踢出参与者时同步在会话状态中写入 `revoked_joins` 墓碑（覆盖至 `MAX_TOKEN_TTL_SECS = 600s`），立刻拒绝该 `participant_identity` 的 `session.refresh_token`，并将 `SessionReconciler` 自动加速至 `2s` 巡检窗口——一旦检测到已吊销身份持缓存 JWT 重新出现在自托管 OSS `livekit-server` 房间中，立刻再次调用 `RemoveParticipant` 强踢并自动清退（实测首次踢出 ~35ms，缓存 JWT 恶意重连 ~1.7s 自动复踢），同时关闭房间（`DeleteRoom`）叠加 `room.auto_create: false` 彻底阻断所有历史 JWT。
+  4. 后续任何已吊销 Token 的 `realtime.session.join` 请求会被 `oms` 网关直接 `401` 拦截，彻底封死重连获取新 JWT 的路径；同时所有 O-Machine 客户端监听 LiveKit `DisconnectReason::PARTICIPANT_REMOVED` 后必须**立刻终止自动重连循环**。
+- **附：开源 `livekit-server` 隐私默认项实测（`room.enable_remote_unmute: false`）**：
+  - 实测证实 `livekit-server v1.13.11` 默认关闭服务端远程取消静音（`MutePublishedTrack(muted = false)` 返回 `FAILED_PRECONDITION: remote unmute not enabled`），而 `muted = true`（服务端强制静音/闭麦）开箱即用。该默认策略保护用户隐私，只有明确需要中控远程开麦/开画的受控场景（如无人值守机房/机器人）才应在 `livekit.yaml` 显式设置 `room.enable_remote_unmute: true`。

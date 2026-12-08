@@ -175,6 +175,31 @@ async fn token_revoked_matrix_protects_graceful_rotation_and_evicts_emergency_re
             .count(),
         2
     );
+
+    // 3. Defense-in-depth for self-hosted OSS `livekit-server`: if an evicted identity reconnects
+    //    using a cached unexpired JWT, `reconcile_once()` catches and re-evicts it automatically!
+    h.provider.set_live_participants(
+        &open.session.room,
+        vec![RealtimeLiveParticipant {
+            sid: "PA_rogue_reconnect".to_owned(),
+            identity: join1.participant_identity.clone(),
+            name: "Rogue Reconnect".to_owned(),
+            state: "active".to_owned(),
+            kind: "standard".to_owned(),
+            joined_at: 1_760_000_005,
+            attributes: BTreeMap::new(),
+            tracks: Vec::new(),
+        }],
+    );
+    let rep = h.manager.reconcile_once(&cancel).await?;
+    assert_eq!(rep.revoked_reconnects_re_evicted, 1);
+    let total_removals = h
+        .provider
+        .removals
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .len();
+    assert_eq!(total_removals, 3);
     Ok(())
 }
 

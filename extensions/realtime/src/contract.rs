@@ -631,6 +631,11 @@ pub struct RealtimeSessionRecord {
     /// Active tracked participant joins indexed by `participant_identity`.
     #[serde(default)]
     pub joins: BTreeMap<String, RealtimeTrackedJoin>,
+    /// Recently evicted composite participant identities (`participant_identity -> guard_until_ms`)
+    /// retained through max JWT TTL so `SessionReconciler` can re-evict cached-JWT reconnects on
+    /// self-hosted OSS `livekit-server` deployments where `revoke_token_ts` is not enforced.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub revoked_joins: BTreeMap<String, i64>,
     /// Unix epoch milliseconds when the session was opened.
     pub created_at_ms: i64,
     /// Unix epoch milliseconds of the most recent mutation.
@@ -1201,7 +1206,7 @@ pub struct RealtimeParticipantKickResponse {
     pub session_id: String,
     /// Composite participant identities evicted via `remove_participant(revoke_token_ts)`.
     pub evicted_identities: Vec<String>,
-    /// Unix epoch milliseconds passed as `revoke_token_ts`.
+    /// Unix epoch milliseconds recorded at eviction (converted to Unix seconds + 1s for `LiveKit` `revoke_token_ts`).
     pub revoke_token_ts_ms: i64,
     /// Updated Floor Control snapshot (in case the evicted participant held the floor).
     pub floor: RealtimeFloorLease,
@@ -1476,7 +1481,7 @@ pub fn control_service_spec() -> ControlServiceSpec {
             action_spec(CONTROL_SESSION_GET, "Inspect one session record with optional live SFU participant and track snapshot (include_live)", json!({"type": "object", "required": ["session_id"], "properties": {"session_id": {"type": "string"}, "include_live": {"type": "boolean"}}})),
             action_spec(CONTROL_SESSION_UPDATE, "Update low-frequency title, track declarations, or app metadata and mirror to Room Metadata", json!({"type": "object", "required": ["session_id"]})),
             action_spec(CONTROL_SESSION_CLOSE, "Close a session and delete its SFU room idempotently", json!({"type": "object", "required": ["session_id"]})),
-            action_spec(CONTROL_SESSION_SEND_DATA, "Inject a server-authoritative DataChannel message (<=15 KiB reliable / <=1300 B lossy) without a WebRTC client", json!({"type": "object", "required": ["session_id", "topic", "payload"]})),
+            action_spec(CONTROL_SESSION_SEND_DATA, "Inject a server-authoritative DataChannel message (<=15 KiB reliable / <=1300 B lossy) without a WebRTC client", json!({"type": "object", "required": ["session_id", "topic", "payload"], "properties": {"session_id": {"type": "string"}, "delivery": {"type": "string", "enum": ["reliable", "lossy"]}, "topic": {"type": "string"}, "payload": {}, "destination_identities": {"type": "array", "items": {"type": "string"}}}})),
             action_spec(CONTROL_TRACK_MUTE, "Mute or unmute a participant's published track without kicking the participant", json!({"type": "object", "required": ["session_id", "participant_identity", "track_sid", "muted"]})),
             action_spec(CONTROL_PARTICIPANT_KICK, "Evict a participant or all joins of a SourceId using revoke_token_ts to invalidate prior JWTs", json!({"type": "object", "required": ["session_id"]})),
             action_spec(CONTROL_FLOOR_ACQUIRE, "Atomically acquire exclusive Floor Control via CAS, updating SFU permissions and Room Metadata", json!({"type": "object", "required": ["session_id", "participant_identity"]})),

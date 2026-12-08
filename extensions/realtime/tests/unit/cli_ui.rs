@@ -67,6 +67,7 @@ fn demo_and_join_offer_hide_raw_jwt_unless_show_token_enabled() -> TestResult {
             max_duration_secs: 300,
             close_when_owner_leaves: false,
             joins: std::collections::BTreeMap::new(),
+            revoked_joins: std::collections::BTreeMap::new(),
             created_at_ms: 1_760_000_000_000,
             updated_at_ms: 1_760_000_000_000,
             closed_at_ms: None,

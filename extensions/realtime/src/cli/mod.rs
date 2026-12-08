@@ -388,7 +388,7 @@ pub enum TrackCommand {
         participant_identity: String,
         /// SFU track SID (from `om realtime inspect <session_id> --live`).
         track_sid: String,
-        /// Unmute instead of muting.
+        /// Unmute instead of muting (requires `room.enable_remote_unmute: true` on the SFU).
         #[arg(long, default_value_t = false)]
         unmute: bool,
     },

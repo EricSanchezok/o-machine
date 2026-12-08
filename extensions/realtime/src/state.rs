@@ -10,7 +10,7 @@
 //! `ext:<extension_id>:` and strips that prefix on `state.scan`, so logical keys here are stored
 //! unprefixed (`session:<id>`, `resource:<owner_encoded>:<key>`, `source:<source_id>`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -30,6 +30,10 @@ const SESSION_KEY_PREFIX: &str = "session:";
 const RESOURCE_KEY_PREFIX: &str = "resource:";
 const SOURCE_INDEX_PREFIX: &str = "source:";
 const MAX_CAS_RETRIES: usize = 16;
+/// Grace window during which a freshly claimed `resource_key` whose `session:<id>` record has not
+/// yet been written (while `CreateRoom` is in flight over the network) cannot be reclaimed by a
+/// concurrent `session.open` caller.
+const IN_FLIGHT_RESOURCE_CLAIM_TTL_MS: i64 = 15_000;
 
 /// Monotonic/wall-clock timestamp provider (injectable in tests for deterministic TTL & expiry).
 pub trait RealtimeClock: Send + Sync {
@@ -180,6 +184,9 @@ pub(crate) enum ResourceClaim {
     Claimed,
     /// Another active session already owns `resource_key`.
     ExistingActive(String),
+    /// Another concurrent `session.open` recently claimed `resource_key` and is still creating
+    /// its SFU room; caller should wait briefly and retry instead of creating a duplicate room.
+    InFlight(String),
 }
 
 /// High-level CAS-backed session repository built atop [`RealtimeStateBackend`].
@@ -302,13 +309,22 @@ impl SessionStore {
                 Some(existing_val) => {
                     if let Ok(binding) =
                         serde_json::from_value::<ResourceBinding>(existing_val.clone())
-                        && let Some(existing_session) =
-                            self.get_session(&binding.session_id).await?
-                        && existing_session.status == RealtimeSessionStatus::Active
                     {
-                        return Ok(ResourceClaim::ExistingActive(binding.session_id));
+                        match self.get_session(&binding.session_id).await? {
+                            Some(existing_session)
+                                if existing_session.status == RealtimeSessionStatus::Active =>
+                            {
+                                return Ok(ResourceClaim::ExistingActive(binding.session_id));
+                            }
+                            None if now_ms.saturating_sub(binding.created_at_ms)
+                                < IN_FLIGHT_RESOURCE_CLAIM_TTL_MS =>
+                            {
+                                return Ok(ResourceClaim::InFlight(binding.session_id));
+                            }
+                            _ => {}
+                        }
                     }
-                    // Referenced session is closed, draining, or missing -> atomically reclaim.
+                    // Referenced session is closed, draining, or stale crash residue -> reclaim.
                     if self
                         .backend
                         .cas(&key, Some(existing_val), desired.clone())
@@ -464,17 +480,6 @@ impl SessionStore {
         };
         let index: SourceJoinIndex = serde_json::from_value(val).unwrap_or_default();
         Ok(index.sessions)
-    }
-
-    /// Collects all distinct `SourceId`s whose join indexes reference `session_id` (helper for
-    /// defensive cleanup).
-    #[allow(dead_code)]
-    pub(crate) fn join_sources(session: &RealtimeSessionRecord) -> BTreeSet<SourceId> {
-        session
-            .joins
-            .values()
-            .map(|j| j.owner_source_id.clone())
-            .collect()
     }
 }
 

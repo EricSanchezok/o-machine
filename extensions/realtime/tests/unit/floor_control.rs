@@ -9,10 +9,11 @@ use std::collections::BTreeMap;
 
 use om_ext_realtime::{
     CONTROL_FLOOR_ACQUIRE, CONTROL_FLOOR_RELEASE, CONTROL_FLOOR_RENEW, CONTROL_SESSION_JOIN,
-    CONTROL_SESSION_OPEN, RealtimeFloorAcquireRequest, RealtimeFloorReleaseRequest,
-    RealtimeFloorRenewRequest, RealtimeFloorResponse, RealtimeFloorState, RealtimeJoinOffer,
-    RealtimeJoinRole, RealtimeRoomMetadataEnvelope, RealtimeSessionKind,
-    RealtimeSessionOpenRequest, RealtimeSessionOpenResponse, SIGNAL_FLOOR_CHANGED,
+    CONTROL_SESSION_OPEN, CONTROL_SESSION_REFRESH_TOKEN, RealtimeFloorAcquireRequest,
+    RealtimeFloorReleaseRequest, RealtimeFloorRenewRequest, RealtimeFloorResponse,
+    RealtimeFloorState, RealtimeJoinOffer, RealtimeJoinRole, RealtimeRoomMetadataEnvelope,
+    RealtimeSessionKind, RealtimeSessionOpenRequest, RealtimeSessionOpenResponse,
+    RealtimeSessionRefreshTokenRequest, SIGNAL_FLOOR_CHANGED,
 };
 use proto::{Actor, ExtensionId, SourceId};
 use sdk::CancelToken;
@@ -291,6 +292,120 @@ async fn floor_lease_ttl_expiry_is_reaped_deterministically_by_reconciler() -> T
             .iter()
             .any(|(name, _)| name == SIGNAL_FLOOR_CHANGED)
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_floor_blocks_stale_refresh_data_grant_and_supports_agent_floor() -> TestResult {
+    let h = UnitHarness::new();
+    let voice_ext = Actor::Extension {
+        id: ExtensionId::new("voice")?,
+    };
+    let op = Actor::Control {
+        source_id: SourceId::new("cli:human")?,
+    };
+    let cancel = CancelToken::new();
+
+    let open: RealtimeSessionOpenResponse = serde_json::from_value(
+        h.manager
+            .handle_control(
+                CONTROL_SESSION_OPEN,
+                serde_json::to_value(RealtimeSessionOpenRequest {
+                    kind: RealtimeSessionKind::Voice,
+                    initial_floor: Some(RealtimeFloorState::Released),
+                    ..Default::default()
+                })?,
+                &voice_ext,
+                &cancel,
+            )
+            .await?,
+    )?;
+    let sid = open.session.session_id.clone();
+
+    // 1. Agent acquires floor on Released room -> AgentOwned, renewable, and expires cleanly.
+    let agent = join(&h, &sid, RealtimeJoinRole::Agent, &voice_ext, &cancel).await?;
+    let agent_floor: RealtimeFloorResponse = serde_json::from_value(
+        h.manager
+            .handle_control(
+                CONTROL_FLOOR_ACQUIRE,
+                serde_json::to_value(RealtimeFloorAcquireRequest {
+                    session_id: sid.clone(),
+                    participant_identity: agent.participant_identity.clone(),
+                    lease_secs: Some(30),
+                    force: false,
+                })?,
+                &voice_ext,
+                &cancel,
+            )
+            .await?,
+    )?;
+    assert_eq!(agent_floor.floor.state, RealtimeFloorState::AgentOwned);
+    assert_eq!(agent_floor.floor.lease_epoch, 2);
+
+    let agent_renewed: RealtimeFloorResponse = serde_json::from_value(
+        h.manager
+            .handle_control(
+                CONTROL_FLOOR_RENEW,
+                serde_json::to_value(RealtimeFloorRenewRequest {
+                    session_id: sid.clone(),
+                    lease_epoch: 2,
+                    lease_secs: Some(45),
+                })?,
+                &voice_ext,
+                &cancel,
+            )
+            .await?,
+    )?;
+    assert_eq!(agent_renewed.floor.state, RealtimeFloorState::AgentOwned);
+    assert_eq!(agent_renewed.floor.lease_epoch, 2);
+
+    h.clock.advance_secs(46);
+    let reaped = h.manager.reconcile_once(&cancel).await?;
+    assert_eq!(reaped.expired_floors_reaped, 1);
+
+    // 2. Controller acquires floor, lease expires BEFORE reconciler runs, refresh_token clamps
+    //    `can_publish_data` back to `false` instead of smuggling stale write permission.
+    let ctrl = join(&h, &sid, RealtimeJoinRole::Controller, &op, &cancel).await?;
+    let _ = h
+        .manager
+        .handle_control(
+            CONTROL_FLOOR_ACQUIRE,
+            serde_json::to_value(RealtimeFloorAcquireRequest {
+                session_id: sid.clone(),
+                participant_identity: ctrl.participant_identity.clone(),
+                lease_secs: Some(20),
+                force: false,
+            })?,
+            &op,
+            &cancel,
+        )
+        .await?;
+
+    h.clock.advance_secs(21);
+    let _refreshed: RealtimeJoinOffer = serde_json::from_value(
+        h.manager
+            .handle_control(
+                CONTROL_SESSION_REFRESH_TOKEN,
+                serde_json::to_value(RealtimeSessionRefreshTokenRequest {
+                    session_id: sid,
+                    participant_identity: ctrl.participant_identity.clone(),
+                    ttl_secs: Some(60),
+                })?,
+                &op,
+                &cancel,
+            )
+            .await?,
+    )?;
+    let last_mint = h
+        .provider
+        .minted_specs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .last()
+        .cloned()
+        .ok_or("expected minted token spec")?;
+    assert_eq!(last_mint.participant_identity, ctrl.participant_identity);
+    assert!(!last_mint.permissions.can_publish_data);
     Ok(())
 }
 

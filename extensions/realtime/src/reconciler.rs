@@ -7,6 +7,7 @@
 //! Control lease reaping, and prior-cluster draining after `ConfigChanged`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -197,6 +198,8 @@ pub struct ReconcileReport {
     pub draining_sessions_closed: usize,
     /// Untracked zombie SFU rooms belonging to this `machine_id` deleted.
     pub zombie_rooms_reaped: usize,
+    /// Previously evicted identities caught reconnecting on OSS SFU and re-evicted.
+    pub revoked_reconnects_re_evicted: usize,
 }
 
 /// Startup & periodic `ListRooms` reconciler.
@@ -207,9 +210,15 @@ pub(crate) struct SessionReconciler {
     clock: Arc<dyn RealtimeClock>,
     signals: Arc<dyn RealtimeSignalSink>,
     wake: Arc<Notify>,
+    fast_guard_active: AtomicBool,
+    /// Earliest known active Floor Control lease expiration (`0` = none scheduled).
+    next_floor_expiry_ms: AtomicI64,
     shutdown: CancelToken,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
+
+const REVOCATION_FAST_GUARD_INTERVAL: Duration = Duration::from_secs(2);
+const MIN_FLOOR_EXPIRY_WAKE_DELAY: Duration = Duration::from_millis(50);
 
 impl SessionReconciler {
     #[must_use]
@@ -227,6 +236,8 @@ impl SessionReconciler {
             clock,
             signals,
             wake: Arc::new(Notify::new()),
+            fast_guard_active: AtomicBool::new(false),
+            next_floor_expiry_ms: AtomicI64::new(0),
             shutdown: CancelToken::new(),
             worker: Mutex::new(None),
         })
@@ -250,6 +261,39 @@ impl SessionReconciler {
         self.wake.notify_one();
     }
 
+    /// Activates the short (`2s`) post-eviction guard cadence to re-evict cached-JWT reconnects
+    /// on self-hosted OSS `livekit-server` deployments until revoked join windows expire.
+    pub(crate) fn activate_revocation_guard(&self) {
+        self.fast_guard_active.store(true, Ordering::Release);
+        self.wake.notify_one();
+    }
+
+    /// Registers an upcoming Floor Control lease expiration so the background reconciler wakes
+    /// promptly when the lease expires even when `reconcile_interval_secs` is large.
+    pub(crate) fn schedule_floor_expiry(&self, expires_at_ms: i64) {
+        if expires_at_ms <= 0 {
+            return;
+        }
+        let mut current = self.next_floor_expiry_ms.load(Ordering::Acquire);
+        loop {
+            if current > 0 && current <= expires_at_ms {
+                return;
+            }
+            match self.next_floor_expiry_ms.compare_exchange_weak(
+                current,
+                expires_at_ms,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.wake.notify_one();
+                    return;
+                }
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
     /// Cancels and awaits the background reconciliation loop.
     pub(crate) async fn shutdown(&self) {
         self.shutdown.cancel();
@@ -262,7 +306,20 @@ impl SessionReconciler {
 
     async fn run_loop(&self) {
         loop {
-            let interval = self.registry.reconcile_interval();
+            let base = self.registry.reconcile_interval();
+            let mut interval = if self.fast_guard_active.load(Ordering::Acquire) {
+                base.min(REVOCATION_FAST_GUARD_INTERVAL)
+            } else {
+                base
+            };
+            let next_floor = self.next_floor_expiry_ms.load(Ordering::Acquire);
+            if next_floor > 0 {
+                let remaining_ms = next_floor.saturating_sub(self.clock.now_ms());
+                let floor_wait = u64::try_from(remaining_ms.max(0))
+                    .map_or(Duration::ZERO, Duration::from_millis)
+                    .max(MIN_FLOOR_EXPIRY_WAKE_DELAY);
+                interval = interval.min(floor_wait);
+            }
             let slept = self
                 .shutdown
                 .run_until_cancelled(async {
@@ -289,37 +346,9 @@ impl SessionReconciler {
         let now_ms = self.clock.now_ms();
         let mut report = ReconcileReport::default();
 
-        let sessions = self.store.list_sessions().await?;
-        let mut active_by_cluster: BTreeMap<String, Vec<RealtimeSessionRecord>> = BTreeMap::new();
-        let mut closed_room_names: HashSet<String> = HashSet::new();
-
-        for session in sessions {
-            if session.status == RealtimeSessionStatus::Closed {
-                closed_room_names.insert(session.room);
-                continue;
-            }
-            // 1. Reap expired Floor Control leases before room reconciliation.
-            if let Some(provider) = self
-                .registry
-                .provider_for_cluster(&session.cluster_fingerprint)
-                && let Ok(Some(transition)) = self
-                    .floor
-                    .reap_expired_lease(provider.as_ref(), &session.session_id, cancel)
-                    .await
-            {
-                report.expired_floors_reaped += 1;
-                self.emit_floor_changed(
-                    &transition.session_id,
-                    &transition.room,
-                    &transition.floor,
-                )
-                .await;
-            }
-            active_by_cluster
-                .entry(session.cluster_fingerprint.clone())
-                .or_default()
-                .push(session);
-        }
+        let (mut active_by_cluster, has_active_revocation_guards, earliest_floor_expiry) = self
+            .reap_expired_floors_and_group(now_ms, cancel, &mut report)
+            .await?;
 
         let mut last_error: Option<String> = None;
 
@@ -327,22 +356,18 @@ impl SessionReconciler {
         if let Some(active_provider) = self.registry.active_provider() {
             let active_fp = active_provider.cluster_fingerprint().to_owned();
             let tracked = active_by_cluster.remove(&active_fp).unwrap_or_default();
-            match self
+            if let Err(err) = self
                 .reconcile_active_cluster(
                     active_provider.as_ref(),
                     tracked,
-                    &closed_room_names,
                     now_ms,
                     cancel,
                     &mut report,
                 )
                 .await
             {
-                Ok(()) => {}
-                Err(err) => {
-                    last_error = Some(err.to_string());
-                    warn!(error = %err, "active cluster reconciliation failed");
-                }
+                last_error = Some(err.to_string());
+                warn!(error = %err, "active cluster reconciliation failed");
             }
         }
 
@@ -383,16 +408,79 @@ impl SessionReconciler {
             }
         }
 
+        self.fast_guard_active
+            .store(has_active_revocation_guards, Ordering::Release);
+        self.next_floor_expiry_ms
+            .store(earliest_floor_expiry.unwrap_or(0), Ordering::Release);
         self.registry
             .record_reconcile_outcome(now_ms, last_error.clone());
         Ok(report)
+    }
+
+    async fn reap_expired_floors_and_group(
+        &self,
+        now_ms: i64,
+        cancel: &CancelToken,
+        report: &mut ReconcileReport,
+    ) -> Result<(
+        BTreeMap<String, Vec<RealtimeSessionRecord>>,
+        bool,
+        Option<i64>,
+    )> {
+        let sessions = self.store.list_sessions().await?;
+        let mut active_by_cluster: BTreeMap<String, Vec<RealtimeSessionRecord>> = BTreeMap::new();
+        let mut has_active_revocation_guards = false;
+        let mut earliest_floor_expiry: Option<i64> = None;
+
+        for session in sessions {
+            if session.status == RealtimeSessionStatus::Closed {
+                continue;
+            }
+            if session.revoked_joins.values().any(|exp| *exp > now_ms) {
+                has_active_revocation_guards = true;
+            }
+            let mut reaped_floor = false;
+            if let Some(provider) = self
+                .registry
+                .provider_for_cluster(&session.cluster_fingerprint)
+                && let Ok(Some(transition)) = self
+                    .floor
+                    .reap_expired_lease(provider.as_ref(), &session.session_id, cancel)
+                    .await
+            {
+                reaped_floor = true;
+                report.expired_floors_reaped += 1;
+                self.emit_floor_changed(
+                    &transition.session_id,
+                    &transition.room,
+                    &transition.floor,
+                )
+                .await;
+            }
+            if !reaped_floor
+                && session.floor.holder_participant_identity.is_some()
+                && let Some(exp) = session.floor.expires_at_ms
+                && exp > now_ms
+            {
+                earliest_floor_expiry = Some(earliest_floor_expiry.map_or(exp, |cur| cur.min(exp)));
+            }
+            active_by_cluster
+                .entry(session.cluster_fingerprint.clone())
+                .or_default()
+                .push(session);
+        }
+
+        Ok((
+            active_by_cluster,
+            has_active_revocation_guards,
+            earliest_floor_expiry,
+        ))
     }
 
     async fn reconcile_active_cluster(
         &self,
         provider: &dyn RealtimeProvider,
         tracked: Vec<RealtimeSessionRecord>,
-        _closed_room_names: &HashSet<String>,
         now_ms: i64,
         cancel: &CancelToken,
         report: &mut ReconcileReport,
@@ -429,6 +517,13 @@ impl SessionReconciler {
                     report.sfu_gone_sessions_closed += 1;
                 }
                 continue;
+            }
+
+            if !session.revoked_joins.is_empty() {
+                let re_evicted = self
+                    .enforce_revoked_joins(provider, &session, now_ms, cancel)
+                    .await?;
+                report.revoked_reconnects_re_evicted += re_evicted;
             }
 
             if session.close_when_owner_leaves {
@@ -534,10 +629,71 @@ impl SessionReconciler {
                     report.draining_sessions_closed += 1;
                 }
             } else {
+                if !session.revoked_joins.is_empty() {
+                    let re_evicted = self
+                        .enforce_revoked_joins(provider, &session, now_ms, cancel)
+                        .await?;
+                    report.revoked_reconnects_re_evicted += re_evicted;
+                }
                 remaining += 1;
             }
         }
         Ok(remaining)
+    }
+
+    async fn enforce_revoked_joins(
+        &self,
+        provider: &dyn RealtimeProvider,
+        session: &RealtimeSessionRecord,
+        now_ms: i64,
+        cancel: &CancelToken,
+    ) -> Result<usize> {
+        let active_revoked: HashSet<&str> = session
+            .revoked_joins
+            .iter()
+            .filter(|(_, exp)| **exp > now_ms)
+            .map(|(id, _)| id.as_str())
+            .collect();
+        let has_expired_entries = session.revoked_joins.values().any(|exp| *exp <= now_ms);
+
+        let mut re_evicted = 0usize;
+        if !active_revoked.is_empty() {
+            let live_participants = provider.list_participants(&session.room, cancel).await?;
+            for participant in live_participants {
+                if active_revoked.contains(participant.identity.as_str()) {
+                    warn!(
+                        session_id = %session.session_id,
+                        room = %session.room,
+                        participant = %participant.identity,
+                        "re-evicting previously revoked participant that reconnected with cached JWT"
+                    );
+                    if let Err(err) = provider
+                        .remove_participant(&session.room, &participant.identity, now_ms, cancel)
+                        .await
+                    {
+                        warn!(
+                            session_id = %session.session_id,
+                            participant = %participant.identity,
+                            error = %err,
+                            "failed to re-evict revoked participant"
+                        );
+                    } else {
+                        re_evicted += 1;
+                    }
+                }
+            }
+        }
+
+        if has_expired_entries {
+            let _ = self
+                .store
+                .update_session_cas(&session.session_id, |rec| {
+                    rec.revoked_joins.retain(|_, exp| *exp > now_ms);
+                    Ok(())
+                })
+                .await;
+        }
+        Ok(re_evicted)
     }
 
     async fn check_owner_presence(

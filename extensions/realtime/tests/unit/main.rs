@@ -19,7 +19,7 @@ mod revocation_and_reconcile;
 mod session_and_grants;
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -212,6 +212,7 @@ pub(crate) struct MockRealtimeProvider {
     pub(crate) minted_specs: Mutex<Vec<MintTokenSpec>>,
     pub(crate) clock_skew_ms: RwLock<Option<i64>>,
     pub(crate) fail_remove_attempts: AtomicUsize,
+    pub(crate) create_room_delay_ms: AtomicU64,
 }
 
 impl MockRealtimeProvider {
@@ -236,6 +237,7 @@ impl MockRealtimeProvider {
             minted_specs: Mutex::new(Vec::new()),
             clock_skew_ms: RwLock::new(Some(12)),
             fail_remove_attempts: AtomicUsize::new(0),
+            create_room_delay_ms: AtomicU64::new(0),
         }
     }
 
@@ -321,6 +323,10 @@ impl RealtimeProvider for MockRealtimeProvider {
         _cancel: &CancelToken,
     ) -> Result<ProviderRoomInfo> {
         self.create_room_calls.fetch_add(1, Ordering::SeqCst);
+        let delay_ms = self.create_room_delay_ms.load(Ordering::Acquire);
+        if delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
         let info = ProviderRoomInfo {
             sid: format!("RM_{}", spec.name),
             name: spec.name.clone(),

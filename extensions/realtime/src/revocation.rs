@@ -23,6 +23,7 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
+use crate::config::MAX_TOKEN_TTL_SECS;
 use crate::contract::{
     RealtimeError, RealtimeEvictionReason, RealtimeFloorChangedSignal,
     RealtimeParticipantEvictedSignal, RealtimeSessionStatus, Result, SIGNAL_FLOOR_CHANGED,
@@ -226,14 +227,20 @@ impl RevocationCoordinator {
             }
         }
 
-        // 2. Remove joins from session record and source index atomically.
+        // 2. Remove joins from session record, record `revoked_joins` guard window (for OSS
+        //    livekit-server cached-JWT re-eviction), and prune source index atomically.
         let ids_clone = identities.clone();
         let now_ms = self.clock.now_ms();
+        let guard_until_ms = now_ms.saturating_add(
+            i64::try_from(MAX_TOKEN_TTL_SECS.saturating_mul(1_000)).unwrap_or(i64::MAX),
+        );
         let _ = self
             .store
             .update_session_cas(session_id, |rec| {
+                rec.revoked_joins.retain(|_, exp| *exp > now_ms);
                 for id in &ids_clone {
                     rec.joins.remove(id);
+                    rec.revoked_joins.insert(id.clone(), guard_until_ms);
                 }
                 rec.updated_at_ms = now_ms;
                 Ok(())

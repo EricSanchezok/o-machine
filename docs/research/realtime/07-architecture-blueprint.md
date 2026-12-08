@@ -129,7 +129,7 @@ sequenceDiagram
     participant Worker as 开源 livekit-agents Worker (Python / Node / Rust)
 
     Note over Ext,LK: 能力 1: 无需 WebRTC 客户端，直接往实时房间发 HUD 卡片 / 告警 / 指令
-    Ext->>OMS: control_call realtime.session.send_data { session_id, kind: "reliable", topic: "om.hud.card", payload(<=15KiB), destination_identities? }
+    Ext->>OMS: control_call realtime.session.send_data { session_id, delivery: "reliable", topic: "om.hud.card", payload(<=15KiB), destination_identities? }
     OMS->>RT: Upcall Control
     RT->>LK: RoomClient::send_data (服务端权威下发至房间内目标参与者)
 
@@ -160,8 +160,8 @@ sequenceDiagram
     else reason == Revoked 或 has_other_active_tokens == false
         RT->>OMS: state.cas 立刻回收该 source_id 持有的全部 Floor Control 租约 + 同步 Room Metadata
         loop 遍历 source_id 下全部多窗口 join (<source_id>#<join_id>)
-            RT->>LK: remove_participant_with_options(room, identity, revoke_token_ts = now_ms)
-            Note over LK: 原子踢出并作废此时间戳之前签发的所有未过期 JWT 与刷新票据
+            RT->>LK: remove_participant_with_options(room, identity, revoke_token_ts = now_secs + 1)
+            Note over LK: LiveKit Cloud 0ms 握手废票; 自托管 OSS 写入 revoked_joins 启用 2s Fast-Guard 自动复踢
         end
         LK-->>Dev: DisconnectReason::PARTICIPANT_REMOVED (客户端终止自动重连)
         RT->>OMS: signal.emit "realtime.participant.evicted"
@@ -211,7 +211,7 @@ stateDiagram-v2
 - `control_provide = ["realtime"]`
 - `signal_emit = ["realtime"]`
 - `syscalls = ["storage"]`（隔离在 `ext:realtime:*`；零 `timeline_read`、零 `bot_control`）
-- `[config]`：`reload = "hot"`、`test_action = "realtime.test_config"`，含 `provider`、`server_url`、可选 `api_url`（本机回环 Twirp 地址）、`api_key`、`api_secret (type = "secret" -> ext.vault)` 与超时/对账参数。
+- `[config]`：`reload = "hot"`、`test_action = "realtime.test_config"`，含 `provider`、`server_url`、可选 `api_url`（本机回环 Twirp 地址）、`api_key`、`api_secret (type = "string", secret = true -> ext.vault)` 与超时/对账参数。
 
 ### 4.2 5 组 18 个 `realtime.*` Control RPC
 
@@ -242,17 +242,21 @@ extensions/realtime/
 └── src/
     ├── lib.rs              # 公共契约导出 (`unsafe_code = "forbid"`)
     ├── contract.rs         # Session / JoinOffer / FloorLease / Envelope / 18 RPC & 4 Signal DTO + JSON Schema
+    ├── config.rs           # RealtimeRuntimeConfig 声明式热配置快照与脱敏 Debug
     ├── env.rs              # OMACHINE_REALTIME_* 环境变量唯一归属
     ├── provider/
     │   ├── mod.rs          # 厂商中立 RealtimeProvider async trait
     │   └── livekit.rs      # 基于官方 livekit-api 0.12.1 的 LiveKitProvider (全显式 Grant + ring TLS + not_found 幂等)
-    ├── state.rs            # StateStore CAS 会话库、resource_key 唯一索引与 source_id 倒排索引
+    ├── state.rs            # StateStore CAS 会话库、resource_key 唯一索引、source_id 倒排索引与 revoked_joins 墓碑
     ├── floor.rs            # Floor Control CAS 状态机 + 租约过期回收器 + Room Metadata 同步
-    ├── reconciler.rs       # 启动 + 周期 ListRooms 对账 + session_max_secs 硬顶强关 + 属主离房收敛
+    ├── reconciler.rs       # 启动 + 周期 ListRooms 对账 + 2s revoked_joins Fast-Guard + session_max_secs 硬顶强关 + 属主离房收敛
     ├── revocation.rs       # SignalTopic::Auth (TokenRevoked) 区分轮换/急踢 + revoke_token_ts 退避重试队列
     ├── handler.rs          # ExtensionHandler 装配 + LiveExtensionConfig 原子热切与旧集群排水
     ├── client.rs           # 轻量类型化 RealtimeControlClient (feature = "client", 零 livekit-api)
-    └── cli/
-        ├── mod.rs          # om-realtime: doctor (时钟偏移体检) · demo (30s 验通) · watch · inspect · session · floor · kick · mute · dispatch
-        └── ui.rs           # 终端表格/状态渲染
+    ├── cli/
+    │   ├── mod.rs          # om-realtime: doctor (时钟偏移体检) · demo (30s 验通) · watch · inspect · session · floor · kick · mute · dispatch
+    │   └── ui.rs           # 终端表格/状态渲染
+    └── bin/
+        ├── oms_ext_realtime.rs # 守护进程入口 (feature = "host")
+        └── om_realtime.rs      # 伴生 CLI 入口 (feature = "client")
 ```

@@ -27,6 +27,9 @@ room:
   auto_create: false
   empty_timeout: 60
   departure_timeout: 15
+  # Keep `enable_remote_unmute: false` (LiveKit default) for user privacy unless you explicitly
+  # need server-initiated `om realtime track mute --unmute` on controlled headless producers.
+  enable_remote_unmute: false
 
 # Replace with freshly generated credentials (`om ext config realtime set api_key=... api_secret=...`).
 keys:

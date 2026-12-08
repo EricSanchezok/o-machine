@@ -552,3 +552,41 @@ async fn send_data_caps_track_mute_session_update_and_dispatches() -> TestResult
         .await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn concurrent_resource_key_open_under_network_latency_creates_single_sfu_room() -> TestResult
+{
+    let h = UnitHarness::new();
+    // Simulate real SFU network latency during `CreateRoom` so the second concurrent caller hits
+    // `ResourceClaim::InFlight` before `session:<id>` is persisted.
+    h.provider.create_room_delay_ms.store(60, Ordering::Release);
+
+    let owner = Actor::Extension {
+        id: ExtensionId::new("browser")?,
+    };
+    let cancel = CancelToken::new();
+    let req = RealtimeSessionOpenRequest {
+        kind: RealtimeSessionKind::Browser,
+        title: Some("Delayed Tab 99".to_owned()),
+        resource_key: Some("tab:99".to_owned()),
+        if_exists: RealtimeIfExistsPolicy::Reuse,
+        ..Default::default()
+    };
+
+    let mgr_a = std::sync::Arc::clone(&h.manager);
+    let mgr_b = std::sync::Arc::clone(&h.manager);
+    let p1 = serde_json::to_value(&req)?;
+    let p2 = serde_json::to_value(&req)?;
+
+    let (r1, r2) = tokio::join!(
+        mgr_a.handle_control(CONTROL_SESSION_OPEN, p1, &owner, &cancel),
+        mgr_b.handle_control(CONTROL_SESSION_OPEN, p2, &owner, &cancel),
+    );
+    let resp1: RealtimeSessionOpenResponse = serde_json::from_value(r1?)?;
+    let resp2: RealtimeSessionOpenResponse = serde_json::from_value(r2?)?;
+
+    assert_eq!(resp1.session.session_id, resp2.session.session_id);
+    assert_ne!(resp1.reused, resp2.reused);
+    assert_eq!(h.provider.create_room_calls.load(Ordering::SeqCst), 1);
+    Ok(())
+}

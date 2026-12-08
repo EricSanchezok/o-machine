@@ -124,7 +124,7 @@ impl FloorController {
         })
     }
 
-    /// Extends the active `HumanOwned` lease matching `lease_epoch` without bumping `lease_epoch`.
+    /// Extends the active floor lease matching `lease_epoch` without bumping `lease_epoch`.
     pub(crate) async fn renew(
         &self,
         provider: &dyn RealtimeProvider,
@@ -148,9 +148,9 @@ impl FloorController {
                         session.session_id
                     )));
                 }
-                if session.floor.state != RealtimeFloorState::HumanOwned {
+                if session.floor.holder_participant_identity.is_none() {
                     return Err(RealtimeError::Conflict(
-                        "floor is not currently human_owned".to_owned(),
+                        "floor does not currently have an active renewable lease".to_owned(),
                     ));
                 }
                 if is_lease_expired(&session.floor, now_ms) {
@@ -360,12 +360,18 @@ fn apply_floor_acquire(
     }
 
     let target_owner = target.owner_source_id.clone();
-    let current_expired = is_lease_expired(&session.floor, now_ms);
-    let currently_human = session.floor.state == RealtimeFloorState::HumanOwned && !current_expired;
-    let same_holder = currently_human
-        && session.floor.holder_participant_identity.as_deref() == Some(input.participant_identity);
+    let target_state = if target.role == RealtimeJoinRole::Agent || target.actor_kind == "extension"
+    {
+        RealtimeFloorState::AgentOwned
+    } else {
+        RealtimeFloorState::HumanOwned
+    };
+    let active_lease = has_active_lease(&session.floor, now_ms);
+    let same_holder = active_lease
+        && session.floor.holder_participant_identity.as_deref() == Some(input.participant_identity)
+        && session.floor.state == target_state;
 
-    if currently_human && !same_holder {
+    if active_lease && !same_holder {
         if !input.force {
             let holder = session
                 .floor
@@ -413,7 +419,7 @@ fn apply_floor_acquire(
     if changed {
         session.floor.lease_epoch = session.floor.lease_epoch.saturating_add(1);
     }
-    session.floor.state = RealtimeFloorState::HumanOwned;
+    session.floor.state = target_state;
     session.floor.holder_source_id = Some(target_owner);
     session.floor.holder_participant_identity = Some(input.participant_identity.to_owned());
     session.floor.expires_at_ms = Some(new_expires_at_ms);
@@ -508,8 +514,13 @@ async fn sync_floor_to_sfu(
 
 #[must_use]
 pub(crate) fn is_lease_expired(floor: &RealtimeFloorLease, now_ms: i64) -> bool {
-    floor.state == RealtimeFloorState::HumanOwned
+    floor.holder_participant_identity.is_some()
         && floor.expires_at_ms.is_some_and(|exp| exp <= now_ms)
+}
+
+#[must_use]
+pub(crate) fn has_active_lease(floor: &RealtimeFloorLease, now_ms: i64) -> bool {
+    floor.holder_participant_identity.is_some() && !is_lease_expired(floor, now_ms)
 }
 
 fn validate_lease_secs(lease_secs: u64) -> Result<u64> {
