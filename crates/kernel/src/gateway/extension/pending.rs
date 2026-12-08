@@ -9,10 +9,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-use proto::event::Part;
 use proto::hook::HookOutput;
 use proto::wire::ExtensionServerFrame;
-use proto::{SourceId, Value};
+use proto::{CapabilityOutput, SourceId, Value};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
@@ -179,7 +178,7 @@ pub(crate) struct ActiveControlFrame {
 /// for `ExtensionPlane`.
 #[derive(Default)]
 pub(super) struct PendingExtensionCalls {
-    pub(super) capabilities: Arc<PendingCallTable<Vec<Part>>>,
+    pub(super) capabilities: Arc<PendingCallTable<CapabilityOutput>>,
     pub(super) hooks: Arc<PendingCallTable<HookOutput>>,
     pub(super) controls: Arc<PendingCallTable<(bool, Value)>>,
     pub(super) control_frames: Arc<RwLock<HashMap<String, ActiveControlFrame>>>,

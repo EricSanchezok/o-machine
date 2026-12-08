@@ -149,17 +149,17 @@ async fn kernel_with_in_memory_storage_end_to_end_smoke() -> TestResult {
             AssistantTurn {
                 parts: Vec::new(),
                 reasoning: Vec::new(),
-                calls: vec![CapabilityCall {
-                    call_id: "c_send".to_owned(),
-                    name: "send".to_owned(),
-                    args: json!({
+                calls: vec![CapabilityCall::new(
+                    "c_send",
+                    "send",
+                    json!({
                         "target": "cli:smoke",
                         "parts": [
                             { "type": "text", "text": "Here is your report" },
                             { "type": "blob", "id": report_id, "mime": "application/pdf", "name": "report.pdf" }
                         ]
                     }),
-                }],
+                )],
             },
             FinishReason::ToolCalls,
         ),

@@ -1767,12 +1767,14 @@ impl SchedulerEngine {
     // -----------------------------------------------------------------------
 
     /// `scheduler.status`
-    pub(crate) async fn status(&self) -> Result<SchedulerStatusReport> {
+    pub(crate) async fn status(&self, actor: &Actor) -> Result<SchedulerStatusReport> {
         let now = now_ms();
         let cfg = self.current_config();
         let (tz, tz_name) = resolve_effective_timezone(cfg.default_timezone.as_deref())?;
         let diag = self.store.diagnostics().await?;
         let active_jobs = self.store.list_active_jobs().await?;
+        let admin = is_admin_actor(actor);
+        let scope_restrict = (!admin).then(|| actor_owner_scope(actor));
 
         let (quiet_active, quiet_next_change) = if cfg.quiet_hours_enabled {
             let window = QuietWindow::from_hh_mm(&cfg.quiet_hours_start, &cfg.quiet_hours_end)?;
@@ -1786,6 +1788,11 @@ impl SchedulerEngine {
 
         let next_job = active_jobs
             .iter()
+            .filter(|j| {
+                scope_restrict
+                    .as_ref()
+                    .is_none_or(|scope| &j.owner_scope == scope)
+            })
             .filter_map(|j| j.next_fire_at_ms.map(|ms| (ms, j)))
             .min_by_key(|(ms, _)| *ms)
             .map(|(ms, j)| NextJobBrief {
@@ -1834,7 +1841,9 @@ impl SchedulerEngine {
             heartbeat,
             counts: diag.counts,
             next_job,
-            last_external_fg_activity_ms: self.last_external_fg_activity_ms(),
+            last_external_fg_activity_ms: admin
+                .then(|| self.last_external_fg_activity_ms())
+                .flatten(),
             schema_version: diag.schema_version,
             db_size_bytes: diag.db_size_bytes,
             config_revision: self.config_revision(),

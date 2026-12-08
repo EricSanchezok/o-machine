@@ -62,48 +62,48 @@ async fn extension_plane_e2e_capabilities_blobs_before_infer_control_and_reaping
     // Turn 5: handoff(pause) -> attaches preview screenshot Part::Blob
     // Turn 6: final text response -> Bot transitions to Idle (tab MUST remain open!)
     let oracle = RecordingOracle::new(vec![
-        vec![CapabilityCall {
-            call_id: "c1".to_owned(),
-            name: cap_open,
-            args: json!({
+        vec![CapabilityCall::new(
+            "c1",
+            cap_open,
+            json!({
                 "url": "https://github.com/login",
                 "profile": "work"
             }),
-        }],
-        vec![CapabilityCall {
-            call_id: "c2".to_owned(),
-            name: cap_snap,
-            args: json!({
+        )],
+        vec![CapabilityCall::new(
+            "c2",
+            cap_snap,
+            json!({
                 "mode": "capture"
             }),
-        }],
-        vec![CapabilityCall {
-            call_id: "c3".to_owned(),
-            name: cap_act,
-            args: json!({
+        )],
+        vec![CapabilityCall::new(
+            "c3",
+            cap_act,
+            json!({
                 "steps": [
                     { "op": "fill_secret", "ref": "e0", "credential": "github_work", "field": "username" },
                     { "op": "fill_secret", "ref": "e1", "credential": "github_work", "field": "password" },
                     { "op": "upload_blob", "blob_id": seed_blob_id.to_string(), "selector": "#file" }
                 ]
             }),
-        }],
-        vec![CapabilityCall {
-            call_id: "c4".to_owned(),
-            name: cap_dl,
-            args: json!({
+        )],
+        vec![CapabilityCall::new(
+            "c4",
+            cap_dl,
+            json!({
                 "url": "https://github.com/export.csv"
             }),
-        }],
-        vec![CapabilityCall {
-            call_id: "c5".to_owned(),
-            name: cap_handoff,
-            args: json!({
+        )],
+        vec![CapabilityCall::new(
+            "c5",
+            cap_handoff,
+            json!({
                 "action": "pause",
                 "reason": "2fa",
                 "message": "Complete GitHub 2FA"
             }),
-        }],
+        )],
         Vec::new(),
     ]);
 

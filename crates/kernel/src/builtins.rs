@@ -19,7 +19,7 @@ use proto::event::{AssistantTurn, EventKind, Part, Priority, Source};
 use proto::identity::FieldPatch;
 use proto::policy::{BotPolicyLayer, MOUNT_POLICY_LAYER, PolicyRule};
 use proto::skill::is_valid_skill_name;
-use proto::{SourceId, Value};
+use proto::{CapabilityOutput, SourceId, Value};
 use serde_json::json;
 
 use crate::bot::{BotPool, BotSender};
@@ -138,7 +138,8 @@ impl SpawnCapability {
                             "description": "Optional Zone 0B skill names to mount in the 'mount' policy layer (omit to inherit all Skills)"
                         },
                         "parts": multimodal_parts_schema("Optional initial multimodal task parts delivered immediately")
-                    }
+                    },
+                    "additionalProperties": false
                 }),
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
@@ -154,7 +155,7 @@ impl Capability for SpawnCapability {
         &self.spec
     }
 
-    async fn invoke(&self, args: Value, ctx: InvokeContext) -> Result<Vec<Part>> {
+    async fn invoke(&self, args: Value, ctx: InvokeContext) -> Result<CapabilityOutput> {
         let name = required_str(&args, "name")?.to_owned();
         let role = required_str(&args, "role")?.to_owned();
         let instructions = args
@@ -187,7 +188,7 @@ impl Capability for SpawnCapability {
         let record = bots
             .spawn(&sender, name, role, instructions, initial_parts, policy)
             .await?;
-        Ok(vec![Part::text(
+        Ok(CapabilityOutput::text(
             json!({
                 "bot_id": record.id,
                 "name": record.name,
@@ -196,7 +197,7 @@ impl Capability for SpawnCapability {
                 "policy": record.policy,
             })
             .to_string(),
-        )])
+        ))
     }
 }
 
@@ -234,7 +235,8 @@ impl PatchBotCapability {
                             "items": { "type": "string" },
                             "description": "Replacement Zone 0B skill names for the 'mount' policy layer, or null to clear the skill mount restriction"
                         }
-                    }
+                    },
+                    "additionalProperties": false
                 }),
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
@@ -250,7 +252,7 @@ impl Capability for PatchBotCapability {
         &self.spec
     }
 
-    async fn invoke(&self, args: Value, _ctx: InvokeContext) -> Result<Vec<Part>> {
+    async fn invoke(&self, args: Value, _ctx: InvokeContext) -> Result<CapabilityOutput> {
         let bot_id = BotPool::parse_bot_id(required_str(&args, "bot_id")?)?;
         let name = match args.get("name") {
             None => None,
@@ -292,7 +294,7 @@ impl Capability for PatchBotCapability {
             policy,
         };
         let updated = bots.patch(&bot_id, patch).await?;
-        Ok(vec![Part::text(
+        Ok(CapabilityOutput::text(
             json!({
                 "bot_id": updated.id,
                 "name": updated.name,
@@ -302,7 +304,7 @@ impl Capability for PatchBotCapability {
                 "policy": updated.policy,
             })
             .to_string(),
-        )])
+        ))
     }
 }
 
@@ -324,7 +326,8 @@ impl StopCapability {
                 params_schema: json!({
                     "type": "object",
                     "required": ["bot_id"],
-                    "properties": { "bot_id": { "type": "string" } }
+                    "properties": { "bot_id": { "type": "string" } },
+                    "additionalProperties": false
                 }),
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
@@ -340,12 +343,12 @@ impl Capability for StopCapability {
         &self.spec
     }
 
-    async fn invoke(&self, args: Value, _ctx: InvokeContext) -> Result<Vec<Part>> {
+    async fn invoke(&self, args: Value, _ctx: InvokeContext) -> Result<CapabilityOutput> {
         let bot_id = BotPool::parse_bot_id(required_str(&args, "bot_id")?)?;
         let stopped = upgrade_bots(&self.bots)?.stop(&bot_id).await?;
-        Ok(vec![Part::text(
+        Ok(CapabilityOutput::text(
             json!({ "bot_id": bot_id, "stopped": stopped }).to_string(),
-        )])
+        ))
     }
 }
 
@@ -367,7 +370,8 @@ impl CloseCapability {
                 params_schema: json!({
                     "type": "object",
                     "required": ["bot_id"],
-                    "properties": { "bot_id": { "type": "string" } }
+                    "properties": { "bot_id": { "type": "string" } },
+                    "additionalProperties": false
                 }),
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
@@ -383,12 +387,12 @@ impl Capability for CloseCapability {
         &self.spec
     }
 
-    async fn invoke(&self, args: Value, _ctx: InvokeContext) -> Result<Vec<Part>> {
+    async fn invoke(&self, args: Value, _ctx: InvokeContext) -> Result<CapabilityOutput> {
         let bot_id = BotPool::parse_bot_id(required_str(&args, "bot_id")?)?;
         let closed = upgrade_bots(&self.bots)?.close(&bot_id).await?;
-        Ok(vec![Part::text(
+        Ok(CapabilityOutput::text(
             json!({ "bot_id": closed.id, "status": closed.status }).to_string(),
-        )])
+        ))
     }
 }
 
@@ -420,7 +424,8 @@ impl SendCapability {
                             ]
                         },
                         "parts": multimodal_parts_schema("Non-empty array of multimodal message Part objects")
-                    }
+                    },
+                    "additionalProperties": false
                 }),
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
@@ -456,7 +461,7 @@ impl Capability for SendCapability {
         &self.spec
     }
 
-    async fn invoke(&self, args: Value, ctx: InvokeContext) -> Result<Vec<Part>> {
+    async fn invoke(&self, args: Value, ctx: InvokeContext) -> Result<CapabilityOutput> {
         let gateway = upgrade_gateway(&self.gateway)?;
         let target_val = args
             .get("target")
@@ -485,14 +490,14 @@ impl Capability for SendCapability {
             .into_event();
         let delivered_sessions = gateway.push_channel_event(&event);
 
-        Ok(vec![Part::text(
+        Ok(CapabilityOutput::text(
             json!({
                 "event_id": event.id,
                 "delivered_to": target.id,
                 "delivered_sessions": delivered_sessions,
             })
             .to_string(),
-        )])
+        ))
     }
 }
 
@@ -519,7 +524,8 @@ impl TalkCapability {
                         "to": { "type": "string", "description": "'foreground' or target '<bot_id>'" },
                         "parts": multimodal_parts_schema("Non-empty array of multimodal message Part objects"),
                         "priority": { "type": "string", "enum": ["low", "normal", "high", "urgent"] }
-                    }
+                    },
+                    "additionalProperties": false
                 }),
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
@@ -536,7 +542,7 @@ impl Capability for TalkCapability {
         &self.spec
     }
 
-    async fn invoke(&self, args: Value, ctx: InvokeContext) -> Result<Vec<Part>> {
+    async fn invoke(&self, args: Value, ctx: InvokeContext) -> Result<CapabilityOutput> {
         let to = required_str(&args, "to")?;
         let parts = parse_required_parts(&args)?;
         let priority = match args.get("priority") {
@@ -562,10 +568,10 @@ impl Capability for TalkCapability {
                 idempotency_key: None,
                 hop: 0,
             })?;
-            return Ok(vec![Part::text(
+            return Ok(CapabilityOutput::text(
                 json!({ "to": "foreground", "status": "delivered", "priority": priority })
                     .to_string(),
-            )]);
+            ));
         }
 
         let bot_id = BotPool::parse_bot_id(to)?;
@@ -573,9 +579,9 @@ impl Capability for TalkCapability {
         let _ = upgrade_bots(&self.bots)?
             .talk(&sender, &bot_id, parts, priority, None)
             .await?;
-        Ok(vec![Part::text(
+        Ok(CapabilityOutput::text(
             json!({ "to": bot_id, "status": "delivered", "priority": priority }).to_string(),
-        )])
+        ))
     }
 }
 
@@ -603,13 +609,16 @@ impl QueryBotsCapability {
                         "keyword": { "type": "string" },
                         "cursor": {
                             "type": "object",
+                            "required": ["updated_at", "id"],
                             "properties": {
                                 "updated_at": { "type": "integer" },
                                 "id": { "type": "string" }
-                            }
+                            },
+                            "additionalProperties": false
                         },
                         "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
-                    }
+                    },
+                    "additionalProperties": false
                 }),
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
@@ -625,16 +634,16 @@ impl Capability for QueryBotsCapability {
         &self.spec
     }
 
-    async fn invoke(&self, args: Value, _ctx: InvokeContext) -> Result<Vec<Part>> {
+    async fn invoke(&self, args: Value, _ctx: InvokeContext) -> Result<CapabilityOutput> {
         let bots = upgrade_bots(&self.bots)?;
         if let Some(raw_id) = args.get("bot_id").and_then(Value::as_str)
             && !raw_id.trim().is_empty()
         {
             let id = BotPool::parse_bot_id(raw_id)?;
             let record = bots.get(&id).await?.ok_or(KernelError::BotNotFound(id))?;
-            return Ok(vec![Part::text(
+            return Ok(CapabilityOutput::text(
                 serde_json::to_string(&record).unwrap_or_else(|_| "{}".to_owned()),
-            )]);
+            ));
         }
 
         let status = match args.get("status") {
@@ -681,9 +690,9 @@ impl Capability for QueryBotsCapability {
                 limit,
             })
             .await?;
-        Ok(vec![Part::text(
+        Ok(CapabilityOutput::text(
             serde_json::to_string(&page).unwrap_or_else(|_| "{}".to_owned()),
-        )])
+        ))
     }
 }
 
@@ -707,7 +716,8 @@ impl ReadSkillCapability {
                     "properties": {
                         "name": { "type": "string", "description": "Skill name from Available Skills" },
                         "path": { "type": "string", "description": "Optional POSIX relative file path inside the skill (defaults to 'SKILL.md')" }
-                    }
+                    },
+                    "additionalProperties": false
                 }),
                 locks: Vec::new(),
                 interrupt_policy: InterruptPolicy::Cancel,
@@ -724,7 +734,7 @@ impl Capability for ReadSkillCapability {
         &self.spec
     }
 
-    async fn invoke(&self, args: Value, ctx: InvokeContext) -> Result<Vec<Part>> {
+    async fn invoke(&self, args: Value, ctx: InvokeContext) -> Result<CapabilityOutput> {
         let raw_name = required_str(&args, "name")?;
         let clean_name = validate_builtin_skill_name(raw_name)?;
         let path = match args.get("path") {
@@ -744,7 +754,7 @@ impl Capability for ReadSkillCapability {
         let read_budget = max_inline.saturating_sub(2048).max(max_inline / 2).max(256);
         let loaded = skills.read_file(clean_name, path, read_budget).await?;
 
-        Ok(vec![Part::text(
+        Ok(CapabilityOutput::text(
             json!({
                 "skill": loaded.skill,
                 "path": loaded.path,
@@ -755,7 +765,7 @@ impl Capability for ReadSkillCapability {
                 "files": loaded.files,
             })
             .to_string(),
-        )])
+        ))
     }
 }
 
@@ -800,7 +810,8 @@ fn multimodal_parts_schema(description: &str) -> Value {
                     "properties": {
                         "type": { "const": "text" },
                         "text": { "type": "string" }
-                    }
+                    },
+                    "additionalProperties": false
                 },
                 {
                     "type": "object",
@@ -810,7 +821,8 @@ fn multimodal_parts_schema(description: &str) -> Value {
                         "id": { "type": "string" },
                         "mime": { "type": "string" },
                         "name": { "type": "string" }
-                    }
+                    },
+                    "additionalProperties": false
                 },
                 {
                     "type": "object",
@@ -819,7 +831,8 @@ fn multimodal_parts_schema(description: &str) -> Value {
                         "type": { "const": "data" },
                         "kind": { "type": "string" },
                         "payload": {}
-                    }
+                    },
+                    "additionalProperties": false
                 }
             ]
         }

@@ -38,7 +38,11 @@ impl Capability for GatedCapability {
         &self.spec
     }
 
-    async fn invoke(&self, _args: Value, ctx: InvokeContext) -> kernel::Result<Vec<Part>> {
+    async fn invoke(
+        &self,
+        _args: Value,
+        ctx: InvokeContext,
+    ) -> kernel::Result<kernel::capability::CapabilityOutput> {
         self.started.notify_one();
         if ctx
             .cancel
@@ -48,7 +52,7 @@ impl Capability for GatedCapability {
         {
             return Err(KernelError::Cancelled);
         }
-        Ok(vec![Part::text("tool-finished")])
+        Ok(kernel::capability::CapabilityOutput::text("tool-finished"))
     }
 }
 
@@ -62,7 +66,11 @@ impl Capability for FailingCapability {
         &self.spec
     }
 
-    async fn invoke(&self, _args: Value, _ctx: InvokeContext) -> kernel::Result<Vec<Part>> {
+    async fn invoke(
+        &self,
+        _args: Value,
+        _ctx: InvokeContext,
+    ) -> kernel::Result<kernel::capability::CapabilityOutput> {
         Err(KernelError::InvalidArgument("missing file".to_owned()))
     }
 }
@@ -166,11 +174,11 @@ async fn urgent_barge_in_preempts_mid_tool_and_mid_stream_with_clean_pairing() -
             started: Arc::clone(&stream_started),
             reasoning_prefix: Some("thinking...".to_owned()),
             text_prefix: Some("Starting alternate".to_owned()),
-            uncommitted_calls: vec![CapabilityCall {
-                call_id: "uncommitted_1".to_owned(),
-                name: "slow__scan".to_owned(),
-                args: json!({}),
-            }],
+            uncommitted_calls: vec![CapabilityCall::new(
+                "uncommitted_1",
+                "slow__scan",
+                json!({}),
+            )],
             output_tokens: 15,
         },
     );
@@ -316,7 +324,11 @@ impl Capability for HeartbeatingTool {
         &self.spec
     }
 
-    async fn invoke(&self, _args: Value, ctx: InvokeContext) -> kernel::Result<Vec<Part>> {
+    async fn invoke(
+        &self,
+        _args: Value,
+        ctx: InvokeContext,
+    ) -> kernel::Result<kernel::capability::CapabilityOutput> {
         loop {
             ctx.heartbeat.touch();
             if ctx

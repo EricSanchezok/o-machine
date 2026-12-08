@@ -25,7 +25,7 @@ use proto::skill::RemoteSkillSpec;
 use proto::wire::{
     EXTENSION_PROTOCOL_VERSION, ExtensionClientFrame, ExtensionRegistration, ExtensionServerFrame,
 };
-use proto::{ExtensionPermissions, SourceId, UpcallKind, Value};
+use proto::{CapabilityOutput, ExtensionPermissions, SourceId, UpcallKind, Value};
 use tokio::sync::{mpsc, watch};
 
 use self::capability::build_remote_capability_groups;
@@ -751,24 +751,15 @@ impl Gateway {
         else {
             return false;
         };
-        let outcome = if is_error {
-            let text_segments: Vec<&str> = parts
-                .iter()
-                .filter_map(|p| match p {
-                    Part::Text { text } if !text.is_empty() => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect();
-            let msg = if text_segments.is_empty() {
-                format!("remote capability error on '{call_id}'")
-            } else {
-                text_segments.join("\n")
-            };
-            Err(KernelError::CapabilityFailed(msg))
+        let parts = if is_error && parts.is_empty() {
+            vec![Part::text(proto::capability::format_capability_error(
+                "capability_error",
+                "remote capability returned an empty error",
+            ))]
         } else {
-            Ok(parts)
+            parts
         };
-        let _ = entry.tx.send(outcome);
+        let _ = entry.tx.send(Ok(CapabilityOutput { parts, is_error }));
         true
     }
 

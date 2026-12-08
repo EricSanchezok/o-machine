@@ -42,7 +42,7 @@ fn extension_manifest_is_valid_and_strictly_least_privilege() -> TestResult {
     assert!(perms.allows_syscall(SyscallScope::TimelineSubmit));
     assert!(perms.allows_syscall(SyscallScope::BotControl));
 
-    // Strictly forbidden scopes per ADR 0019 & Spec 0020.
+    // Strictly forbidden scopes per ADR 0020 & Spec 0021.
     assert!(!perms.allows_syscall(SyscallScope::TimelineRead));
     assert!(!perms.allows_syscall(SyscallScope::TimelineAppend));
     assert!(!perms.allows_syscall(SyscallScope::Inference));
@@ -114,7 +114,7 @@ fn runtime_config_resolves_snapshots_and_rejects_invalid_values() -> TestResult 
 
 #[test]
 fn env_fallback_loader_parses_all_override_vars() -> TestResult {
-    assert!(!ENV_SPECS.is_empty());
+    assert_ne!(ENV_SPECS, []);
     let cfg = load_fallback_config_from(|k| match k {
         OMACHINE_SCHEDULER_DEFAULT_TIMEZONE => Some("UTC".to_owned()),
         OMACHINE_SCHEDULER_QUIET_HOURS_ENABLED | OMACHINE_SCHEDULER_HEARTBEAT_ENABLED => {

@@ -35,7 +35,7 @@ pub const MAX_HEARTBEAT_PROMPT_BYTES: usize = 4_096;
 
 /// Curated five-step proactive triage protocol delivered on default managed Heartbeat ticks.
 ///
-/// Source: ADR 0019 (`docs/decisions/0019-scheduler-extension-architecture.md`) — synthesizes
+/// Source: ADR 0020 (`docs/decisions/0020-scheduler-extension-architecture.md`) — synthesizes
 /// open-loop follow-ups (Dot / `OpenAI` Dots), Chief-of-Staff specialist Bot delegation (Grok Bot),
 /// proactive preparation (Meta Muse), hard-stop anti-spam briefings (`ChatGPT` Pulse), and
 /// mixed-initiative interruption economics (Horvitz CHI 1999) on top of O-Machine's explicit

@@ -213,10 +213,6 @@ pub enum KernelError {
         timeout_ms: u64,
     },
 
-    /// Capability invocation returned an execution failure.
-    #[error("capability failed: {0}")]
-    CapabilityFailed(String),
-
     /// Synchronous boundary hook returned a failure (or breached a `FailClosed` contract).
     #[error("hook '{hook_id}' failed: {message}")]
     HookFailed {
@@ -368,7 +364,6 @@ impl KernelError {
             Self::CapabilityNotFound { .. } => "capability_not_found",
             Self::ExtensionDisconnected { .. } => "extension_disconnected",
             Self::CapabilityTimeout { .. } => "capability_timeout",
-            Self::CapabilityFailed(_) => "capability_failed",
             Self::HookFailed { .. } => "hook_failed",
             Self::ControlFailed { .. } => "control_failed",
             Self::ControlOverloaded { .. } => "overloaded",
@@ -406,7 +401,6 @@ impl KernelError {
             | Self::BlobNotFound(_)
             | Self::ModelNotFound(_)
             | Self::CapabilityNotFound { .. }
-            | Self::CapabilityFailed(_)
             | Self::HookFailed { .. }
             | Self::ControlFailed { .. }
             | Self::ControlHopLimitExceeded { .. }

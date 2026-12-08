@@ -270,7 +270,8 @@ pub(crate) async fn run_before_infer(
 pub(crate) enum BeforeCapabilityOutcome {
     Proceed(Value),
     ShortCircuit { parts: Vec<Part>, is_error: bool },
-    Denied(String),
+    Denied { hook_id: String, reason: String },
+    Failed { hook_id: String, reason: String },
     Cancelled,
 }
 
@@ -303,19 +304,19 @@ pub(crate) async fn run_before_capability(
             SingleHookOutcome::Output(HookOutput::BeforeCapability(
                 BeforeCapabilityVerdict::Deny { reason },
             )) => {
-                return BeforeCapabilityOutcome::Denied(format!(
-                    "capability '{}' denied by hook '{}': {reason}",
-                    payload.name, entry.meta.hook_id
-                ));
+                return BeforeCapabilityOutcome::Denied {
+                    hook_id: entry.meta.hook_id.clone(),
+                    reason,
+                };
             }
             SingleHookOutcome::Cancelled => return BeforeCapabilityOutcome::Cancelled,
             SingleHookOutcome::Failed(reason) => {
                 record_hook_failure(entry, &reason, telemetry, clock);
                 if entry.meta.on_error == HookFailurePolicy::FailClosed {
-                    return BeforeCapabilityOutcome::Denied(format!(
-                        "fail_closed before_capability hook '{}' failed: {reason}",
-                        entry.meta.hook_id
-                    ));
+                    return BeforeCapabilityOutcome::Failed {
+                        hook_id: entry.meta.hook_id.clone(),
+                        reason,
+                    };
                 }
             }
             SingleHookOutcome::Output(_) => {}
@@ -328,7 +329,7 @@ pub(crate) async fn run_before_capability(
 /// Converged result of [`run_after_capability`].
 pub(crate) enum AfterCapabilityOutcome {
     Resolved { parts: Vec<Part>, is_error: bool },
-    Failed(String),
+    Failed { hook_id: String, reason: String },
     Cancelled,
 }
 
@@ -362,10 +363,10 @@ pub(crate) async fn run_after_capability(
             SingleHookOutcome::Failed(reason) => {
                 record_hook_failure(entry, &reason, telemetry, clock);
                 if entry.meta.on_error == HookFailurePolicy::FailClosed {
-                    return AfterCapabilityOutcome::Failed(format!(
-                        "fail_closed after_capability hook '{}' failed: {reason}",
-                        entry.meta.hook_id
-                    ));
+                    return AfterCapabilityOutcome::Failed {
+                        hook_id: entry.meta.hook_id.clone(),
+                        reason,
+                    };
                 }
             }
             SingleHookOutcome::Output(_) => {}

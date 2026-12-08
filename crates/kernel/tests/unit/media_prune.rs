@@ -71,11 +71,7 @@ fn assistant_call(cid: &str) -> EventKind {
     EventKind::Assistant(AssistantTurn {
         parts: Vec::new(),
         reasoning: Vec::new(),
-        calls: vec![CapabilityCall {
-            call_id: cid.to_owned(),
-            name: "screenshot".to_owned(),
-            args: json!({}),
-        }],
+        calls: vec![CapabilityCall::new(cid, "screenshot", json!({}))],
     })
 }
 

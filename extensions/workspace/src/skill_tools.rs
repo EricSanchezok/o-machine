@@ -89,7 +89,8 @@ pub fn skill_write_capability_specs() -> [CapabilitySpec; 2] {
                     "path": { "type": "string", "description": "Workspace-relative skill directory (containing SKILL.md) or single markdown file" },
                     "name": { "type": "string", "description": "Optional skill name override (defaults to SKILL.md frontmatter name, then path basename)" },
                     "description": { "type": "string", "description": "Optional one-line description override (defaults to SKILL.md frontmatter description)" }
-                }
+                },
+                "additionalProperties": false
             }),
             locks: Vec::new(),
             interrupt_policy: InterruptPolicy::Cancel,
@@ -102,7 +103,8 @@ pub fn skill_write_capability_specs() -> [CapabilitySpec; 2] {
                 "required": ["name"],
                 "properties": {
                     "name": { "type": "string", "description": "Exact skill name to delete" }
-                }
+                },
+                "additionalProperties": false
             }),
             locks: Vec::new(),
             interrupt_policy: InterruptPolicy::Cancel,

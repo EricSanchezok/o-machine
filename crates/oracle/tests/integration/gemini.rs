@@ -61,11 +61,7 @@ async fn gemini_uses_header_auth_resolves_function_names_and_separates_cached_an
                     text: Some("prev gem thought".to_owned()),
                     signature: Some("prev_gem_sig".to_owned()),
                 }],
-                calls: vec![CapabilityCall {
-                    call_id: "call_prev_1".to_owned(),
-                    name: "query_bots".to_owned(),
-                    args: json!({}),
-                }],
+                calls: vec![CapabilityCall::new("call_prev_1", "query_bots", json!({}))],
             }),
             EventKind::CapabilityResult {
                 call_id: "call_prev_1".to_owned(),
@@ -275,16 +271,8 @@ async fn gemini_nests_multimodal_function_response_parts_with_unique_refs_and_1t
                 parts: Vec::new(),
                 reasoning: Vec::new(),
                 calls: vec![
-                    CapabilityCall {
-                        call_id: "g1".to_owned(),
-                        name: "capture".to_owned(),
-                        args: json!({}),
-                    },
-                    CapabilityCall {
-                        call_id: "g2".to_owned(),
-                        name: "ping".to_owned(),
-                        args: json!({}),
-                    },
+                    CapabilityCall::new("g1", "capture", json!({})),
+                    CapabilityCall::new("g2", "ping", json!({})),
                 ],
             }),
             EventKind::CapabilityResult {
@@ -343,5 +331,59 @@ async fn gemini_nests_multimodal_function_response_parts_with_unique_refs_and_1t
     assert_eq!(fn2["response"]["result"], "pong");
     assert!(fn2.get("parts").is_none());
     assert!(fn2["response"].get("attachments").is_none());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gemini_normalizes_non_object_and_omitted_function_call_args() -> TestResult {
+    let server = MockServer::start(vec![MockResponse::sse(&[
+        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"ping\"}},{\"functionCall\":{\"name\":\"exec\",\"args\":[\"ls\"]}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":4}}\n\n",
+    ])])
+    .await?;
+
+    let mut cfg = OracleConfig::default();
+    cfg.providers.insert(
+        "google".to_owned(),
+        ProviderConfig::new(WireProtocol::Gemini, server.url(), Some("k".to_owned())),
+    );
+    let router = OracleRouter::new(cfg)?;
+    let blobs = InMemoryBlobStore::new();
+    let cancel = CancelToken::new();
+    let ctx = Context {
+        system: Vec::new(),
+        items: vec![EventKind::User {
+            parts: vec![Part::text("call tools")],
+        }],
+    };
+    let out = router
+        .infer(
+            InferRequest {
+                model: "google/gemini-4-argon",
+                context: &ctx,
+                capabilities: &[],
+                temperature: None,
+                max_tokens: None,
+                reasoning_effort: None,
+                extra: None,
+            },
+            &blobs,
+            &cancel,
+            &|_| {},
+        )
+        .await?;
+
+    assert_eq!(out.turn.calls.len(), 2);
+    // Omitted `args` defaults cleanly to `{}` with NO parse error.
+    assert_eq!(out.turn.calls[0].args, json!({}));
+    assert!(out.turn.calls[0].args_parse_error.is_none());
+
+    // Non-object `args` normalizes to `{}` WITH `args_parse_error`.
+    assert_eq!(out.turn.calls[1].args, json!({}));
+    assert!(
+        out.turn.calls[1]
+            .args_parse_error
+            .as_deref()
+            .is_some_and(|e| e.contains("expected a JSON object for arguments, got array"))
+    );
     Ok(())
 }

@@ -62,11 +62,11 @@ fn three_timeline_events_match_golden_schema() -> TestResult {
                 text: Some("Spawning mc-companion.".to_owned()),
                 signature: Some("sig_v1_abc".to_owned()),
             }],
-            calls: vec![CapabilityCall {
-                call_id: "call_01".to_owned(),
-                name: "spawn".to_owned(),
-                args: json!({ "name": "mc-companion", "role": "Play Minecraft" }),
-            }],
+            calls: vec![CapabilityCall::new(
+                "call_01",
+                "spawn",
+                json!({ "name": "mc-companion", "role": "Play Minecraft" }),
+            )],
         }),
         interrupted: false,
         created_at: 1_764_590_000_000,

@@ -20,7 +20,7 @@ use serde_json::json;
 use super::{
     DispatchTarget, PreparedHttpRequest, SseAccumulator, TokenCounts, build_call_name_index,
     build_endpoint_url, concat_system_text, deep_merge_extra, insert_header,
-    normalize_finish_reason, push_coalesced_role_parts,
+    normalize_finish_reason, normalize_tool_args, push_coalesced_role_parts,
 };
 use crate::error::{StreamErrorPayload, classify_stream_error};
 use crate::media::{RequestMediaPlan, ResolvedPart, encode_base64};
@@ -355,10 +355,12 @@ impl SseAccumulator for GeminiAccumulator {
                     }
                     if let Some(fc) = part.function_call {
                         let seq = GEMINI_CALL_SEQ.fetch_add(1, Ordering::Relaxed);
+                        let (args, args_parse_error) = normalize_tool_args(fc.args);
                         self.calls.push(CapabilityCall {
                             call_id: fc.id.unwrap_or_else(|| format!("gemini_call_{seq}")),
                             name: fc.name,
-                            args: fc.args.unwrap_or_else(|| json!({})),
+                            args,
+                            args_parse_error,
                         });
                     }
                     if let Some(text) = part.text

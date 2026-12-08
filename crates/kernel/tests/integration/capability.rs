@@ -321,7 +321,11 @@ impl Capability for GatedLocalCap {
         &self.spec
     }
 
-    async fn invoke(&self, _args: Value, ctx: InvokeContext) -> kernel::Result<Vec<Part>> {
+    async fn invoke(
+        &self,
+        _args: Value,
+        ctx: InvokeContext,
+    ) -> kernel::Result<kernel::capability::CapabilityOutput> {
         self.started.notify_one();
         if ctx
             .cancel
@@ -332,7 +336,9 @@ impl Capability for GatedLocalCap {
             return Err(KernelError::Cancelled);
         }
         self.finished.store(true, Ordering::Release);
-        Ok(vec![Part::text(self.output.clone())])
+        Ok(kernel::capability::CapabilityOutput::text(
+            self.output.clone(),
+        ))
     }
 }
 
@@ -350,8 +356,12 @@ impl Capability for PanicInLocksCap {
         panic!("simulated lock interpolation panic");
     }
 
-    async fn invoke(&self, _args: Value, _ctx: InvokeContext) -> kernel::Result<Vec<Part>> {
-        Ok(vec![Part::text("unreachable")])
+    async fn invoke(
+        &self,
+        _args: Value,
+        _ctx: InvokeContext,
+    ) -> kernel::Result<kernel::capability::CapabilityOutput> {
+        Ok(kernel::capability::CapabilityOutput::text("unreachable"))
     }
 }
 
@@ -366,11 +376,15 @@ impl Capability for DataPayloadCap {
         &self.spec
     }
 
-    async fn invoke(&self, _args: Value, _ctx: InvokeContext) -> kernel::Result<Vec<Part>> {
-        Ok(vec![Part::Data {
+    async fn invoke(
+        &self,
+        _args: Value,
+        _ctx: InvokeContext,
+    ) -> kernel::Result<kernel::capability::CapabilityOutput> {
+        Ok(kernel::capability::CapabilityOutput::ok(vec![Part::Data {
             kind: "json_rows".to_owned(),
             payload: self.value.clone(),
-        }])
+        }]))
     }
 }
 
@@ -475,7 +489,7 @@ async fn remote_detach_waits_normally_and_skips_cancel_on_preempt() -> TestResul
     assert!(final_req.items.iter().any(|item| matches!(
         item,
         EventKind::CapabilityResult { call_id, parts, is_error: true }
-            if call_id == "r2" && concat_parts_text(parts) == "[detached]"
+            if call_id == "r2" && concat_parts_text(parts).starts_with("[detached]")
     )));
     drop(cap_sess);
     Ok(())
@@ -530,16 +544,8 @@ async fn local_atomic_completes_and_detach_preserves_lease_on_preempt() -> TestR
             parts: Vec::new(),
             reasoning: Vec::new(),
             calls: vec![
-                CapabilityCall {
-                    call_id: "c_atomic".to_owned(),
-                    name: "ops__commit".to_owned(),
-                    args: json!({}),
-                },
-                CapabilityCall {
-                    call_id: "c_detach".to_owned(),
-                    name: "ops__bg_job".to_owned(),
-                    args: json!({}),
-                },
+                CapabilityCall::new("c_atomic", "ops__commit", json!({})),
+                CapabilityCall::new("c_detach", "ops__bg_job", json!({})),
             ],
         }),
     );
@@ -577,7 +583,7 @@ async fn local_atomic_completes_and_detach_preserves_lease_on_preempt() -> TestR
     assert!(last_req.items.iter().any(|item| matches!(
         item,
         EventKind::CapabilityResult { call_id, parts, is_error: true }
-            if call_id == "c_detach" && concat_parts_text(parts) == "[detached]"
+            if call_id == "c_detach" && concat_parts_text(parts).starts_with("[detached]")
     )));
 
     // Once the detached background task completes, it releases its exclusive lease cleanly.
@@ -624,16 +630,8 @@ async fn execute_batch_maps_panicking_task_to_exact_call_id_slot() -> TestResult
             parts: Vec::new(),
             reasoning: Vec::new(),
             calls: vec![
-                CapabilityCall {
-                    call_id: "c_slow".to_owned(),
-                    name: "batch__slow_ok".to_owned(),
-                    args: json!({}),
-                },
-                CapabilityCall {
-                    call_id: "c_panic".to_owned(),
-                    name: "batch__panic_locks".to_owned(),
-                    args: json!({}),
-                },
+                CapabilityCall::new("c_slow", "batch__slow_ok", json!({})),
+                CapabilityCall::new("c_panic", "batch__panic_locks", json!({})),
             ],
         }),
     );
@@ -661,7 +659,9 @@ async fn execute_batch_maps_panicking_task_to_exact_call_id_slot() -> TestResult
     assert!(last_req.items.iter().any(|item| matches!(
         item,
         EventKind::CapabilityResult { call_id, parts, is_error: true }
-            if call_id == "c_panic" && concat_parts_text(parts).contains("panicked")
+            if call_id == "c_panic"
+                && concat_parts_text(parts).contains("[internal_error]")
+                && concat_parts_text(parts).contains("crashed unexpectedly")
     )));
     Ok(())
 }
@@ -926,16 +926,16 @@ async fn read_blob_at_or_past_eof_returns_clean_eof_without_panicking() -> TestR
             parts: Vec::new(),
             reasoning: Vec::new(),
             calls: vec![
-                CapabilityCall {
-                    call_id: "at_eof".to_owned(),
-                    name: "read_blob".to_owned(),
-                    args: json!({ "id": blob_id.as_ref(), "offset": total_bytes, "limit": 64 }),
-                },
-                CapabilityCall {
-                    call_id: "past_eof".to_owned(),
-                    name: "read_blob".to_owned(),
-                    args: json!({ "id": blob_id.as_ref(), "offset": total_bytes + 500, "limit": 64 }),
-                },
+                CapabilityCall::new(
+                    "at_eof",
+                    "read_blob",
+                    json!({ "id": blob_id.as_ref(), "offset": total_bytes, "limit": 64 }),
+                ),
+                CapabilityCall::new(
+                    "past_eof",
+                    "read_blob",
+                    json!({ "id": blob_id.as_ref(), "offset": total_bytes + 500, "limit": 64 }),
+                ),
             ],
         }),
     );
@@ -1142,16 +1142,8 @@ async fn read_blob_reloads_multimodal_media_and_keeps_opaque_binary_as_text() ->
             parts: Vec::new(),
             reasoning: Vec::new(),
             calls: vec![
-                CapabilityCall {
-                    call_id: "img_call".to_owned(),
-                    name: "read_blob".to_owned(),
-                    args: json!({ "id": img_id.as_ref() }),
-                },
-                CapabilityCall {
-                    call_id: "zip_call".to_owned(),
-                    name: "read_blob".to_owned(),
-                    args: json!({ "id": zip_id.as_ref() }),
-                },
+                CapabilityCall::new("img_call", "read_blob", json!({ "id": img_id.as_ref() })),
+                CapabilityCall::new("zip_call", "read_blob", json!({ "id": zip_id.as_ref() })),
             ],
         }),
     );

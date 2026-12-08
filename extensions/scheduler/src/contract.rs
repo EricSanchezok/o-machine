@@ -167,13 +167,13 @@ pub enum SchedulerError {
     #[error("quota exceeded: {0}")]
     QuotaExceeded(String),
     /// SQLite persistence or migration failure.
-    #[error("storage error: {0}")]
+    #[error("storage failed: {0}")]
     Storage(String),
     /// Network, SDK, or Control Plane transport failure.
-    #[error("transport error: {0}")]
+    #[error("transport failed: {0}")]
     Transport(String),
     /// Local filesystem I/O failure.
-    #[error("io error: {0}")]
+    #[error("io failed: {0}")]
     Io(#[from] std::io::Error),
     /// Operation was cooperatively cancelled.
     #[error("cancelled")]
@@ -190,9 +190,9 @@ impl SchedulerError {
             Self::NotFound(_) => "not_found",
             Self::Unauthorized(_) => "unauthorized",
             Self::QuotaExceeded(_) => "quota_exceeded",
-            Self::Storage(_) => "storage_error",
-            Self::Transport(_) => "transport_error",
-            Self::Io(_) => "io_error",
+            Self::Storage(_) => "storage_failed",
+            Self::Transport(_) => "transport_failed",
+            Self::Io(_) => "io_failed",
             Self::Cancelled => "cancelled",
         }
     }

@@ -4,7 +4,8 @@
 
 //! End-to-end integration tests over loopback `GatewayServer`, `WS /v1/extension`
 //! (`TokenPolicy::extension(manifest.to_permissions())`), and WAL `SqliteSchedulerStore`,
-//! covering all 7 acceptance scenarios in Spec 0020 (`docs/specs/0020-scheduler-extension.md`).
+//! covering all acceptance scenarios in Spec 0021 (`docs/specs/0021-scheduler-extension.md`)
+//! plus ADR 0019 semantic capability error & nested JSON Schema enforcement.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::error::Error;
@@ -203,7 +204,7 @@ impl SchedulerHarness {
             .set_memory_token(admin_token, TokenPolicy::full(SourceId::new("cli:admin")?))?;
 
         let ext_token = "tok_ext_scheduler_e2e";
-        // Strictly least-privilege `TokenPolicy::extension(manifest.to_permissions())` per Spec 0018/0020!
+        // Strictly least-privilege `TokenPolicy::extension(manifest.to_permissions())` per Spec 0018/0021!
         kernel
             .gateway()
             .set_memory_token(ext_token, TokenPolicy::extension(ext_perms))?;
@@ -382,26 +383,26 @@ async fn scenario_1_foreground_at_cron_zone3a_title_only_and_idempotency() -> Te
 
     // Turn 1: Foreground calls `ext_scheduler_jobs__create` for both an `at` (1s) and `cron` job.
     h.oracle.push_turn(vec![
-        CapabilityCall {
-            call_id: "c1".to_owned(),
-            name: h.fg_tool(TOOL_JOBS_CREATE),
-            args: json!({
+        CapabilityCall::new(
+            "c1",
+            h.fg_tool(TOOL_JOBS_CREATE),
+            json!({
                 "title": "Hydrate reminder",
                 "key": "hydrate",
                 "trigger": { "kind": "at", "after_secs": 1 },
                 "target": { "prompt": "SECRET_PROMPT_DO_NOT_LEAK_IN_ZONE3A: drink water" }
             }),
-        },
-        CapabilityCall {
-            call_id: "c2".to_owned(),
-            name: h.fg_tool(TOOL_JOBS_CREATE),
-            args: json!({
+        ),
+        CapabilityCall::new(
+            "c2",
+            h.fg_tool(TOOL_JOBS_CREATE),
+            json!({
                 "title": "Weekday morning brief",
                 "key": "morning-brief",
                 "trigger": { "kind": "cron", "expr": "0 9 * * 1-5" },
                 "target": { "kind": "foreground", "prompt": "ANOTHER_SECRET_CRON_PROMPT" }
             }),
-        },
+        ),
     ]);
     h.oracle.push_turn(Vec::new()); // Turn 1 final text response
 
@@ -542,20 +543,16 @@ async fn scenario_2_bot_self_wake_direct_talk_replacement_acl_and_close_reaping(
 
     // Turn 1 on Bot: tries forbidden `ext_scheduler_jobs__list` (rejected!) + valid `ext_scheduler_wake__set(1s)`.
     h.oracle.push_turn(vec![
-        CapabilityCall {
-            call_id: "b0".to_owned(),
-            name: h.fg_tool(TOOL_JOBS_LIST),
-            args: json!({}),
-        },
-        CapabilityCall {
-            call_id: "b1".to_owned(),
-            name: h.bot_tool(TOOL_WAKE_SET),
-            args: json!({
+        CapabilityCall::new("b0", h.fg_tool(TOOL_JOBS_LIST), json!({})),
+        CapabilityCall::new(
+            "b1",
+            h.bot_tool(TOOL_WAKE_SET),
+            json!({
                 "title": "Check GPU loss curve",
                 "after_secs": 1,
                 "prompt": "Inspect epoch 3 loss and report to foreground."
             }),
-        },
+        ),
     ]);
     h.oracle.push_turn(Vec::new()); // End Bot turn 1 -> sleeps Idle
 
@@ -571,8 +568,11 @@ async fn scenario_2_bot_self_wake_direct_talk_replacement_acl_and_close_reaping(
         .await?;
 
     let evs1 = h.wait_bot_idle(&bot.id, 2).await?;
-    let (err0, _) = find_cap_result(&evs1, "b0").ok_or("missing b0 result")?;
-    assert!(err0, "Bot must not invoke ext_scheduler_jobs__list");
+    let (err0, out0) = find_cap_result(&evs1, "b0").ok_or("missing b0 result")?;
+    assert!(
+        err0 && out0.starts_with("[unauthorized]"),
+        "Bot must receive [unauthorized] on ext_scheduler_jobs__list: {out0}"
+    );
     let (err1, out1) = find_cap_result(&evs1, "b1").ok_or("missing b1 result")?;
     assert!(!err1, "wake__set failed: {out1}");
 
@@ -583,21 +583,21 @@ async fn scenario_2_bot_self_wake_direct_talk_replacement_acl_and_close_reaping(
 
     // Wait for direct `bot.talk` wakeup (zero Foreground turns!) and sequentially reschedule
     // `Wake A` -> replace with `Wake B replacement` -> `wake__list`.
-    h.oracle.push_turn(vec![CapabilityCall {
-        call_id: "b2".to_owned(),
-        name: h.bot_tool(TOOL_WAKE_SET),
-        args: json!({ "title": "Wake A", "after_secs": 300 }),
-    }]);
-    h.oracle.push_turn(vec![CapabilityCall {
-        call_id: "b3".to_owned(),
-        name: h.bot_tool(TOOL_WAKE_SET),
-        args: json!({ "title": "Wake B replacement", "after_secs": 600 }),
-    }]);
-    h.oracle.push_turn(vec![CapabilityCall {
-        call_id: "b4".to_owned(),
-        name: h.bot_tool(TOOL_WAKE_LIST),
-        args: json!({}),
-    }]);
+    h.oracle.push_turn(vec![CapabilityCall::new(
+        "b2",
+        h.bot_tool(TOOL_WAKE_SET),
+        json!({ "title": "Wake A", "after_secs": 300 }),
+    )]);
+    h.oracle.push_turn(vec![CapabilityCall::new(
+        "b3",
+        h.bot_tool(TOOL_WAKE_SET),
+        json!({ "title": "Wake B replacement", "after_secs": 600 }),
+    )]);
+    h.oracle.push_turn(vec![CapabilityCall::new(
+        "b4",
+        h.bot_tool(TOOL_WAKE_LIST),
+        json!({}),
+    )]);
     h.oracle.push_turn(Vec::new());
 
     let evs2 = h.wait_bot_idle(&bot.id, 6).await?;
@@ -683,10 +683,10 @@ async fn scenario_3_signal_or_timeout_race_watch_and_payload_filter() -> TestRes
         })
         .await?;
 
-    h.oracle.push_turn(vec![CapabilityCall {
-        call_id: "s1".to_owned(),
-        name: h.bot_tool(TOOL_WAKE_SET),
-        args: json!({
+    h.oracle.push_turn(vec![CapabilityCall::new(
+        "s1",
+        h.bot_tool(TOOL_WAKE_SET),
+        json!({
             "title": "Wait for build p1",
             "after_secs": 3600,
             "until_signal": {
@@ -695,7 +695,7 @@ async fn scenario_3_signal_or_timeout_race_watch_and_payload_filter() -> TestRes
             },
             "prompt": "Build finished; inspect exit_code."
         }),
-    }]);
+    )]);
     h.oracle.push_turn(Vec::new());
     h.kernel
         .bots()
@@ -1424,14 +1424,14 @@ async fn scenario_7_client_api_cross_device_keys_and_sibling_extension_isolation
         .await?;
     assert_eq!(created.job.owner_scope, OWNER_SCOPE_USER);
 
-    h.oracle.push_turn(vec![CapabilityCall {
-        call_id: "u1".to_owned(),
-        name: h.fg_tool(TOOL_JOBS_UPDATE),
-        args: json!({
+    h.oracle.push_turn(vec![CapabilityCall::new(
+        "u1",
+        h.fg_tool(TOOL_JOBS_UPDATE),
+        json!({
             "key": "shared-key",
             "title": "Updated from Foreground"
         }),
-    }]);
+    )]);
     h.oracle.push_turn(Vec::new());
     h.admin
         .timeline()
@@ -1623,6 +1623,14 @@ async fn scenario_7_client_api_cross_device_keys_and_sibling_extension_isolation
     assert_eq!(peer_list.jobs.len(), 1);
     assert_eq!(peer_list.jobs[0].owner_scope, "ext:peer");
 
+    // Sibling extension `scheduler.status` scopes `next_job` strictly to `ext:peer` and omits user activity.
+    let peer_status = peer.scheduler_status().await?;
+    assert_eq!(
+        peer_status.next_job.as_ref().map(|j| j.title.as_str()),
+        Some("Peer hourly tick")
+    );
+    assert!(peer_status.last_external_fg_activity_ms.is_none());
+
     let trig = peer
         .scheduler_job_trigger(&JobTriggerRequest {
             job_id: Some(peer_sig.job.id.clone()),
@@ -1638,11 +1646,11 @@ async fn scenario_7_client_api_cross_device_keys_and_sibling_extension_isolation
     assert_eq!(got_run.run.run_id, run_id);
 
     // Foreground cancels `shared-key`!
-    h.oracle.push_turn(vec![CapabilityCall {
-        call_id: "c9".to_owned(),
-        name: h.fg_tool(TOOL_JOBS_CANCEL),
-        args: json!({ "key": "shared-key" }),
-    }]);
+    h.oracle.push_turn(vec![CapabilityCall::new(
+        "c9",
+        h.fg_tool(TOOL_JOBS_CANCEL),
+        json!({ "key": "shared-key" }),
+    )]);
     h.oracle.push_turn(Vec::new());
     h.admin
         .timeline()
@@ -1667,6 +1675,86 @@ async fn scenario_7_client_api_cross_device_keys_and_sibling_extension_isolation
         })
         .await?;
     assert_eq!(batch.cancelled, 1);
+
+    h.shutdown().await;
+    Ok(())
+}
+
+/// Scenario 8 (ADR 0019 alignment): kernel precompiled JSON Schema validation rejects nested
+/// `trigger` and `target` field typos with self-correcting `"did you mean"` hints before calling
+/// `oms-ext-scheduler`, and surfaces semantic `[not_found]` errors without legacy wrapping.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_8_semantic_capability_errors_and_strict_nested_schemas() -> TestResult {
+    let tmp = tempdir()?;
+    let cfg = SchedulerRuntimeConfig {
+        default_timezone: Some("UTC".to_owned()),
+        quiet_hours_enabled: false,
+        heartbeat_enabled: false,
+        ..SchedulerRuntimeConfig::default()
+    };
+    let h = SchedulerHarness::start(tmp.path(), cfg, vec![], vec![]).await?;
+
+    h.oracle.push_turn(vec![
+        CapabilityCall::new(
+            "bad_trigger_typo",
+            h.fg_tool(TOOL_JOBS_CREATE),
+            json!({
+                "title": "Typo in trigger",
+                "trigger": { "kind": "at", "after_sec": 30 },
+                "target": { "prompt": "check" }
+            }),
+        ),
+        CapabilityCall::new(
+            "bad_target_typo",
+            h.fg_tool(TOOL_JOBS_CREATE),
+            json!({
+                "title": "Typo in target",
+                "trigger": { "kind": "at", "after_secs": 30 },
+                "target": { "promtp": "check" }
+            }),
+        ),
+        CapabilityCall::new(
+            "missing_cancel",
+            h.fg_tool(TOOL_JOBS_CANCEL),
+            json!({ "key": "does-not-exist" }),
+        ),
+    ]);
+    h.oracle.push_turn(Vec::new());
+
+    h.admin
+        .timeline()
+        .submit(&TimelineSubmitRequest {
+            parts: vec![Part::text("verify semantic scheduler errors")],
+            priority: Priority::Normal,
+            source_kind: Some("cli".to_owned()),
+            source_id: None,
+            idempotency_key: None,
+            meta: Map::new(),
+        })
+        .await?;
+    let evs = h.wait_fg_turns(2).await?;
+
+    let (e1, out1) = find_cap_result(&evs, "bad_trigger_typo").ok_or("missing bad_trigger_typo")?;
+    assert!(
+        e1 && out1.starts_with("[invalid_arguments]") && out1.contains("did you mean 'after_secs'"),
+        "expected nested trigger typo suggestion, got: {out1}"
+    );
+    let (e2, out2) = find_cap_result(&evs, "bad_target_typo").ok_or("missing bad_target_typo")?;
+    assert!(
+        e2 && out2.starts_with("[invalid_arguments]") && out2.contains("did you mean 'prompt'"),
+        "expected nested target typo suggestion, got: {out2}"
+    );
+    let (e3, out3) = find_cap_result(&evs, "missing_cancel").ok_or("missing missing_cancel")?;
+    assert!(
+        e3 && out3.starts_with("[not_found]") && !out3.contains("capability failed:"),
+        "expected clean [not_found] error pass-through, got: {out3}"
+    );
+
+    let listed = h
+        .admin
+        .scheduler_job_list(&JobListRequest::default())
+        .await?;
+    assert_eq!(listed.jobs, Vec::new());
 
     h.shutdown().await;
     Ok(())

@@ -32,11 +32,7 @@ fn sample_chat_context() -> Context {
                     text: Some("prior thought".to_owned()),
                     signature: None,
                 }],
-                calls: vec![CapabilityCall {
-                    call_id: "c_prev".to_owned(),
-                    name: "ping".to_owned(),
-                    args: json!({}),
-                }],
+                calls: vec![CapabilityCall::new("c_prev", "ping", json!({}))],
             }),
             EventKind::CapabilityResult {
                 call_id: "c_prev".to_owned(),
@@ -176,11 +172,7 @@ async fn openai_chat_preserves_tool_error_flag_and_dedups_repeated_function_name
             EventKind::Assistant(AssistantTurn {
                 parts: Vec::new(),
                 reasoning: Vec::new(),
-                calls: vec![CapabilityCall {
-                    call_id: "c_prev".to_owned(),
-                    name: "get_weather".to_owned(),
-                    args: json!({}),
-                }],
+                calls: vec![CapabilityCall::new("c_prev", "get_weather", json!({}))],
             }),
             EventKind::CapabilityResult {
                 call_id: "c_prev".to_owned(),
@@ -223,11 +215,7 @@ async fn openai_chat_preserves_tool_error_flag_and_dedups_repeated_function_name
 }
 
 fn sample_tool_media_chat_context(img_id: proto::BlobId, pdf_id: proto::BlobId) -> Context {
-    let call = |id: &str, name: &str| CapabilityCall {
-        call_id: id.to_owned(),
-        name: name.to_owned(),
-        args: json!({}),
-    };
+    let call = |id: &str, name: &str| CapabilityCall::new(id, name, json!({}));
     Context {
         system: Vec::new(),
         items: vec![
@@ -362,5 +350,118 @@ async fn openai_chat_bridges_parallel_tool_media_and_coalesces_following_user_tu
     assert_eq!(coalesced[3]["type"], "file");
     assert_eq!(coalesced[4]["text"], "also check footer");
     assert_eq!(msgs[7]["content"][1]["type"], "image_url");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn openai_chat_records_args_parse_error_without_raw_sentinel_and_replays_empty_object()
+-> TestResult {
+    let server = MockServer::start(vec![
+        MockResponse::sse(&[
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_bad\",\"type\":\"function\",\"function\":{\"name\":\"exec\",\"arguments\":\"{\\\"cmd\\\": \\\"ls\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"c_arr\",\"type\":\"function\",\"function\":{\"name\":\"exec\",\"arguments\":\"[\\\"ls\\\"]\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        ]),
+        MockResponse::sse(&[
+            "data: {\"choices\":[{\"delta\":{\"content\":\"fixed\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        ]),
+    ])
+    .await?;
+
+    let mut cfg = OracleConfig::default();
+    cfg.providers.insert(
+        "openai".to_owned(),
+        ProviderConfig::new(WireProtocol::OpenAiChat, server.url(), Some("k".to_owned())),
+    );
+    let router = OracleRouter::new(cfg)?;
+    let blobs = InMemoryBlobStore::new();
+    let cancel = CancelToken::new();
+
+    let ctx1 = Context {
+        system: Vec::new(),
+        items: vec![EventKind::User {
+            parts: vec![Part::text("run ls")],
+        }],
+    };
+    let out1 = router
+        .infer(
+            InferRequest {
+                model: "openai/gpt-5.6",
+                context: &ctx1,
+                capabilities: &[],
+                temperature: None,
+                max_tokens: None,
+                reasoning_effort: None,
+                extra: None,
+            },
+            &blobs,
+            &cancel,
+            &|_| {},
+        )
+        .await?;
+
+    assert_eq!(out1.turn.calls.len(), 2);
+    let bad = &out1.turn.calls[0];
+    assert_eq!(bad.args, json!({}));
+    assert!(bad.args.get("_raw").is_none());
+    assert!(
+        bad.args_parse_error
+            .as_deref()
+            .is_some_and(|e| e.contains("EOF") && e.contains("raw:"))
+    );
+
+    let arr = &out1.turn.calls[1];
+    assert_eq!(arr.args, json!({}));
+    assert!(
+        arr.args_parse_error
+            .as_deref()
+            .is_some_and(|e| e.contains("expected a JSON object for arguments, got array"))
+    );
+
+    // Replaying the failed assistant turn + tool error MUST serialize valid `{}` arguments.
+    let ctx2 = Context {
+        system: Vec::new(),
+        items: vec![
+            EventKind::User {
+                parts: vec![Part::text("run ls")],
+            },
+            EventKind::Assistant(out1.turn),
+            EventKind::CapabilityResult {
+                call_id: "c_bad".to_owned(),
+                parts: vec![Part::text("[invalid_json_arguments] bad json")],
+                is_error: true,
+            },
+            EventKind::CapabilityResult {
+                call_id: "c_arr".to_owned(),
+                parts: vec![Part::text("[invalid_json_arguments] array")],
+                is_error: true,
+            },
+        ],
+    };
+    let _ = router
+        .infer(
+            InferRequest {
+                model: "openai/gpt-5.6",
+                context: &ctx2,
+                capabilities: &[],
+                temperature: None,
+                max_tokens: None,
+                reasoning_effort: None,
+                extra: None,
+            },
+            &blobs,
+            &cancel,
+            &|_| {},
+        )
+        .await?;
+
+    let replay_body = server.recorded()[1].json_body()?;
+    let replay_calls = replay_body["messages"][1]["tool_calls"]
+        .as_array()
+        .ok_or("missing replayed tool_calls")?;
+    assert_eq!(replay_calls[0]["function"]["arguments"], "{}");
+    assert_eq!(replay_calls[1]["function"]["arguments"], "{}");
     Ok(())
 }

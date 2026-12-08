@@ -8,7 +8,7 @@
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
-use crate::capability::CapabilityCall;
+use crate::capability::{CapabilityCall, format_capability_error};
 use crate::id::{BlobId, BotId, SourceId};
 use crate::{Map, Value};
 
@@ -100,6 +100,58 @@ impl Part {
             Self::Text { text } => Some(text.as_str()),
             Self::Blob { .. } | Self::Data { .. } => None,
         }
+    }
+}
+
+/// Structured execution result returned by a capability invocation, preserving multimodal
+/// [`Part`]s and explicit domain-error status end-to-end across local and remote seams.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityOutput {
+    /// Output content parts (text, binary blob references, or structured data).
+    #[serde(default)]
+    pub parts: Vec<Part>,
+    /// `true` when the capability returned a semantic/domain error for the calling agent.
+    #[serde(default)]
+    pub is_error: bool,
+}
+
+impl CapabilityOutput {
+    /// Constructs a successful [`CapabilityOutput`] carrying `parts`.
+    #[inline]
+    #[must_use]
+    pub const fn ok(parts: Vec<Part>) -> Self {
+        Self {
+            parts,
+            is_error: false,
+        }
+    }
+
+    /// Constructs a single-text successful [`CapabilityOutput`].
+    #[inline]
+    #[must_use]
+    pub fn text(text: impl Into<String>) -> Self {
+        Self::ok(vec![Part::text(text)])
+    }
+
+    /// Constructs a semantic error [`CapabilityOutput`] carrying `parts` (`is_error = true`).
+    #[inline]
+    #[must_use]
+    pub const fn error(parts: Vec<Part>) -> Self {
+        Self {
+            parts,
+            is_error: true,
+        }
+    }
+
+    /// Constructs a single-text semantic error [`CapabilityOutput`] tagged via
+    /// [`format_capability_error`].
+    #[inline]
+    #[must_use]
+    pub fn error_text(code: &str, message: impl AsRef<str>) -> Self {
+        Self::error(vec![Part::text(format_capability_error(
+            code,
+            message.as_ref(),
+        ))])
     }
 }
 

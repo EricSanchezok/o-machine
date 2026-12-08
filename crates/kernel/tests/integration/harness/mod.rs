@@ -128,8 +128,14 @@ impl Capability for StaticCapability {
         &self.spec
     }
 
-    async fn invoke(&self, _args: Value, _ctx: InvokeContext) -> kernel::Result<Vec<Part>> {
-        Ok(vec![Part::text(self.output.clone())])
+    async fn invoke(
+        &self,
+        _args: Value,
+        _ctx: InvokeContext,
+    ) -> kernel::Result<kernel::capability::CapabilityOutput> {
+        Ok(kernel::capability::CapabilityOutput::text(
+            self.output.clone(),
+        ))
     }
 }
 
@@ -153,11 +159,7 @@ pub(crate) fn call_turn(call_id: &str, name: &str, args: Value) -> AssistantTurn
     AssistantTurn {
         parts: Vec::new(),
         reasoning: Vec::new(),
-        calls: vec![CapabilityCall {
-            call_id: call_id.to_owned(),
-            name: name.to_owned(),
-            args,
-        }],
+        calls: vec![CapabilityCall::new(call_id, name, args)],
     }
 }
 

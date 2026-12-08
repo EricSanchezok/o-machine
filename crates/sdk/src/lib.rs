@@ -21,6 +21,7 @@
 //!   `CLI_ENV_SPECS`, `print_cli_error`) for `om-<id>` external subcommands.
 
 pub use proto;
+pub use proto::CapabilityOutput;
 
 #[cfg(feature = "client")]
 pub use gateway::protocol::normalize_endpoint_url;

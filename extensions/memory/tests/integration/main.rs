@@ -777,11 +777,11 @@ async fn verify_before_infer_memoization_and_drill_down(
     mem_id: &str,
 ) -> TestResult {
     let calls_before = h.embedder.query_calls();
-    h.oracle.push_turn(vec![CapabilityCall {
-        call_id: "fg_drill_1".to_owned(),
-        name: h.tool_name(TOOL_DRILL_DOWN),
-        args: json!({ "memory_id": mem_id }),
-    }]);
+    h.oracle.push_turn(vec![CapabilityCall::new(
+        "fg_drill_1",
+        h.tool_name(TOOL_DRILL_DOWN),
+        json!({ "memory_id": mem_id }),
+    )]);
     h.oracle.push_turn(Vec::new());
 
     h.admin
@@ -830,11 +830,11 @@ async fn verify_bot_forget_denied_and_operator_forget(
             None,
         )
         .await?;
-    h.oracle.push_turn(vec![CapabilityCall {
-        call_id: "bot_forget_denied".to_owned(),
-        name: h.tool_name(TOOL_FORGET),
-        args: json!({ "memory_id": mem_id }),
-    }]);
+    h.oracle.push_turn(vec![CapabilityCall::new(
+        "bot_forget_denied",
+        h.tool_name(TOOL_FORGET),
+        json!({ "memory_id": mem_id }),
+    )]);
     h.oracle.push_turn(Vec::new());
     h.kernel
         .bots()
@@ -1005,16 +1005,16 @@ async fn verify_extension_bot_default_deny(h: &MemoryE2eHarness) -> Result<BotId
     );
 
     h.oracle.push_turn(vec![
-        CapabilityCall {
-            call_id: "peer_recall_blocked".to_owned(),
-            name: h.tool_name(TOOL_RECALL),
-            args: json!({ "query": "Alice garden tea", "bank": "share/public" }),
-        },
-        CapabilityCall {
-            call_id: "peer_write_blocked".to_owned(),
-            name: h.tool_name(TOOL_REMEMBER),
-            args: json!({ "content": "Alice prefers jasmine tea", "bank": "peer/alice" }),
-        },
+        CapabilityCall::new(
+            "peer_recall_blocked",
+            h.tool_name(TOOL_RECALL),
+            json!({ "query": "Alice garden tea", "bank": "share/public" }),
+        ),
+        CapabilityCall::new(
+            "peer_write_blocked",
+            h.tool_name(TOOL_REMEMBER),
+            json!({ "content": "Alice prefers jasmine tea", "bank": "peer/alice" }),
+        ),
     ]);
     h.oracle.push_turn(Vec::new());
     h.kernel
@@ -1084,37 +1084,37 @@ async fn verify_extension_bot_after_acl_grant(
         .await?;
 
     h.oracle.push_turn(vec![
-        CapabilityCall {
-            call_id: "peer_recall_public_ok".to_owned(),
-            name: h.tool_name(TOOL_RECALL),
-            args: json!({ "query": "Alice garden tea", "bank": "share/public" }),
-        },
-        CapabilityCall {
-            call_id: "peer_write_public_denied".to_owned(),
-            name: h.tool_name(TOOL_REMEMBER),
-            args: json!({ "content": "Attempted poisoning", "bank": "share/public" }),
-        },
-        CapabilityCall {
-            call_id: "peer_forged_stream_denied".to_owned(),
-            name: h.tool_name(TOOL_REMEMBER),
-            args: json!({
+        CapabilityCall::new(
+            "peer_recall_public_ok",
+            h.tool_name(TOOL_RECALL),
+            json!({ "query": "Alice garden tea", "bank": "share/public" }),
+        ),
+        CapabilityCall::new(
+            "peer_write_public_denied",
+            h.tool_name(TOOL_REMEMBER),
+            json!({ "content": "Attempted poisoning", "bank": "share/public" }),
+        ),
+        CapabilityCall::new(
+            "peer_forged_stream_denied",
+            h.tool_name(TOOL_REMEMBER),
+            json!({
                 "content": "Forged foreground pointer",
                 "bank": "peer/alice",
                 "stream_key": "foreground",
                 "start_event_id": 1,
                 "end_event_id": 5
             }),
-        },
-        CapabilityCall {
-            call_id: "peer_drill_down_fg_denied".to_owned(),
-            name: h.tool_name(TOOL_DRILL_DOWN),
-            args: json!({ "memory_id": public_fg_mem.memory.id }),
-        },
-        CapabilityCall {
-            call_id: "peer_write_alice_ok".to_owned(),
-            name: h.tool_name(TOOL_REMEMBER),
-            args: json!({ "content": "Alice likes jasmine tea in summer", "bank": "peer/alice" }),
-        },
+        ),
+        CapabilityCall::new(
+            "peer_drill_down_fg_denied",
+            h.tool_name(TOOL_DRILL_DOWN),
+            json!({ "memory_id": public_fg_mem.memory.id }),
+        ),
+        CapabilityCall::new(
+            "peer_write_alice_ok",
+            h.tool_name(TOOL_REMEMBER),
+            json!({ "content": "Alice likes jasmine tea in summer", "bank": "peer/alice" }),
+        ),
     ]);
     h.oracle.push_turn(Vec::new());
     h.kernel

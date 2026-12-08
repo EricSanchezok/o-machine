@@ -19,7 +19,7 @@ use proto::hook::{
 };
 use proto::signal::Signal;
 use proto::store::BotStatus;
-use proto::{Actor, ControlActionSpec, ControlServiceSpec, Value};
+use proto::{Actor, CapabilityOutput, ControlActionSpec, ControlServiceSpec, Value};
 use sdk::{
     ExtensionCallContext, ExtensionHandler, ExtensionHandlerError, ExtensionSignalContext,
     OMachineClient,
@@ -331,7 +331,7 @@ impl ExtensionHandler for BrowserManager {
         name: &str,
         args: Value,
         ctx: ExtensionCallContext,
-    ) -> std::result::Result<Vec<Part>, ExtensionHandlerError> {
+    ) -> std::result::Result<CapabilityOutput, ExtensionHandlerError> {
         if group != self.config.group {
             return Err(ExtensionHandlerError::not_found(format!(
                 "unknown browser capability group '{group}'"
@@ -350,7 +350,7 @@ impl ExtensionHandler for BrowserManager {
                     .open(&actor, req, cancel)
                     .await
                     .map_err(|err| map_handler_err(&err))?;
-                Ok(vec![Part::text(serialize_json(&res)?)])
+                Ok(CapabilityOutput::text(serialize_json(&res)?))
             }
             TOOL_SNAPSHOT => {
                 let req: SnapshotRequest = serde_json::from_value(args).map_err(|err| {
@@ -366,7 +366,7 @@ impl ExtensionHandler for BrowserManager {
                 if let Some(part) = attachment {
                     parts.push(part);
                 }
-                Ok(parts)
+                Ok(CapabilityOutput::ok(parts))
             }
             TOOL_ACT => {
                 let req: ActRequest = serde_json::from_value(args).map_err(|err| {
@@ -378,7 +378,7 @@ impl ExtensionHandler for BrowserManager {
                     .act(&actor, req, blobs, cancel)
                     .await
                     .map_err(|err| map_handler_err(&err))?;
-                Ok(vec![Part::text(serialize_json(&res)?)])
+                Ok(CapabilityOutput::text(serialize_json(&res)?))
             }
             TOOL_DOWNLOAD => {
                 let req: DownloadRequest = serde_json::from_value(args).map_err(|err| {
@@ -390,7 +390,7 @@ impl ExtensionHandler for BrowserManager {
                     .download(&actor, req, blobs, cancel)
                     .await
                     .map_err(|err| map_handler_err(&err))?;
-                Ok(vec![Part::text(serialize_json(&res)?)])
+                Ok(CapabilityOutput::text(serialize_json(&res)?))
             }
             TOOL_INSPECT => {
                 let req: InspectRequest = serde_json::from_value(args).map_err(|err| {
@@ -401,7 +401,7 @@ impl ExtensionHandler for BrowserManager {
                     .inspect(&actor, req, cancel)
                     .await
                     .map_err(|err| map_handler_err(&err))?;
-                Ok(vec![Part::text(serialize_json(&res)?)])
+                Ok(CapabilityOutput::text(serialize_json(&res)?))
             }
             TOOL_HANDOFF => {
                 let req: HandoffRequest = serde_json::from_value(args).map_err(|err| {
@@ -417,7 +417,7 @@ impl ExtensionHandler for BrowserManager {
                 if let Some(part) = attachment {
                     parts.push(part);
                 }
-                Ok(parts)
+                Ok(CapabilityOutput::ok(parts))
             }
             other => Err(ExtensionHandlerError::not_found(format!(
                 "unknown browser capability '{group}.{other}'"
@@ -726,7 +726,8 @@ fn open_capability_spec() -> CapabilitySpec {
                     "default": false,
                     "description": "Close `tab` (or the caller's active tab when omitted)"
                 }
-            }
+            },
+            "additionalProperties": false
         }),
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
@@ -770,7 +771,8 @@ fn snapshot_capability_spec() -> CapabilitySpec {
                     "maximum": 100,
                     "description": "JPEG compression quality (default 75)"
                 }
-            }
+            },
+            "additionalProperties": false
         }),
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
@@ -811,8 +813,8 @@ fn act_capability_spec() -> CapabilitySpec {
                             "text": { "type": "string", "description": "Text for fill/type/insert_text/wait" },
                             "key": { "type": "string", "description": "Key name for press (e.g. 'Enter')" },
                             "value": { "type": "string", "description": "Option value for select" },
-                            "delta_x": { "type": "integer" },
-                            "delta_y": { "type": "integer" },
+                            "delta_x": { "type": "number" },
+                            "delta_y": { "type": "number" },
                             "ms": { "type": "integer", "description": "Duration or condition timeout ms for wait" },
                             "url": { "type": "string", "description": "URL substring to match for wait" },
                             "accept": { "type": "boolean", "description": "Accept or dismiss dialog" },
@@ -826,7 +828,8 @@ fn act_capability_spec() -> CapabilitySpec {
                             "preserve_name": { "type": "boolean" },
                             "credential": { "type": "string", "description": "Vault credential handle for fill_secret" },
                             "field": { "type": "string", "enum": ["username", "password", "totp"] }
-                        }
+                        },
+                        "additionalProperties": false
                     }
                 },
                 "snap_after": {
@@ -835,7 +838,8 @@ fn act_capability_spec() -> CapabilitySpec {
                     "default": "none",
                     "description": "Optionally capture an immediate post-action ARIA snapshot"
                 }
-            }
+            },
+            "additionalProperties": false
         }),
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
@@ -862,7 +866,8 @@ fn download_capability_spec() -> CapabilitySpec {
                     "type": "string",
                     "description": "Optional filename hint stored on the BlobStore object"
                 }
-            }
+            },
+            "additionalProperties": false
         }),
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
@@ -899,7 +904,8 @@ fn inspect_capability_spec(allow_eval: bool) -> CapabilitySpec {
                     "type": "string",
                     "description": "Optional substring filter for network/console logs"
                 }
-            }
+            },
+            "additionalProperties": false
         }),
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,
@@ -936,7 +942,8 @@ fn handoff_capability_spec() -> CapabilitySpec {
                     "default": true,
                     "description": "Attach a preview screenshot blob on pause"
                 }
-            }
+            },
+            "additionalProperties": false
         }),
         locks: Vec::new(),
         interrupt_policy: InterruptPolicy::Cancel,

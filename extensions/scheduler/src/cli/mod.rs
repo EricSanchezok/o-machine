@@ -1237,7 +1237,7 @@ fn map_gateway_err(err: GatewayError) -> SchedulerError {
             "invalid_argument" => SchedulerError::InvalidArgument(message),
             "unauthorized" | "forbidden" => SchedulerError::Unauthorized(message),
             "quota_exceeded" => SchedulerError::QuotaExceeded(message),
-            "storage_error" => SchedulerError::Storage(message),
+            "storage_failed" => SchedulerError::Storage(message),
             _ => SchedulerError::Transport(format!("{code}: {message}")),
         },
         other => SchedulerError::Transport(other.to_string()),

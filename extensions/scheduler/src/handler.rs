@@ -16,13 +16,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use async_trait::async_trait;
 use proto::actor::Actor;
 use proto::capability::{AgentExposure, CapabilityGroup, CapabilitySpec, InterruptPolicy};
-use proto::event::{Part, Priority, Source};
+use proto::event::{Priority, Source};
 use proto::hook::{
     BeforeInferOutput, HookFailurePolicy, HookInput, HookMeta, HookOutput, HookPoint,
 };
 use proto::signal::{Signal, SignalChannel, SignalFilter, SignalSpec, SignalTopic};
 use proto::wire::{EXTENSION_PROTOCOL_VERSION, ExtensionRegistration};
-use proto::{ControlActionSpec, ControlServiceSpec, ExtensionConfigSnapshot, Map, SourceId, Value};
+use proto::{
+    CapabilityOutput, ControlActionSpec, ControlServiceSpec, ExtensionConfigSnapshot, Map,
+    SourceId, Value,
+};
 use sdk::{
     ExtensionCallContext, ExtensionHandler, ExtensionHandlerError, ExtensionSignalContext,
     OMachineClient,
@@ -154,7 +157,8 @@ impl SchedulerManager {
                 "timeout_secs": { "type": "integer", "minimum": 1, "description": "For one-shot kind='signal': optional fallback timeout in seconds." },
                 "timeout_at": { "type": "string", "description": "For one-shot kind='signal': optional absolute RFC 3339 fallback timeout." }
             },
-            "required": ["kind"]
+            "required": ["kind"],
+            "additionalProperties": false
         });
 
         vec![
@@ -193,7 +197,8 @@ impl SchedulerManager {
                                         "skills": { "type": "array", "items": { "type": "string" }, "description": "For kind='ephemeral_bot': optional mounted cloud skill names." },
                                         "slug": { "type": "string", "description": "For kind='signal': single-segment suffix emitting 'scheduler.tick.<slug>'." },
                                         "data": { "description": "For kind='signal': arbitrary JSON payload embedded in the tick signal." }
-                                    }
+                                    },
+                                    "additionalProperties": false
                                 },
                                 "key": { "type": "string", "description": "Optional caller-scoped upsert key (1..=128 chars [a-zA-Z0-9:._-]; 'system:' reserved)." },
                                 "priority": { "type": "string", "enum": ["low", "normal", "high", "urgent"], "default": "normal" },
@@ -476,7 +481,7 @@ impl SchedulerManager {
     // Capability Handlers (`ext_scheduler_jobs__*` & `ext_scheduler_wake__*`)
     // -----------------------------------------------------------------------
 
-    async fn handle_jobs_create(&self, args: Value, actor: &Actor) -> Result<Vec<Part>> {
+    async fn handle_jobs_create(&self, args: Value, actor: &Actor) -> Result<CapabilityOutput> {
         let mut normalized = if args.is_null() { json!({}) } else { args };
         // Ergonomic default: if `target` is an object omitting `kind`, default to `"foreground"`.
         if let Some(target_obj) = normalized.get_mut("target").and_then(Value::as_object_mut)
@@ -497,10 +502,10 @@ impl SchedulerManager {
             "next_fire_at": resp.job.next_fire_at,
             "next_fire_in_secs": resp.job.next_fire_in_secs,
         });
-        Ok(vec![Part::text(pretty_json(&summary)?)])
+        Ok(CapabilityOutput::text(pretty_json(&summary)?))
     }
 
-    async fn handle_jobs_list(&self, args: Value, actor: &Actor) -> Result<Vec<Part>> {
+    async fn handle_jobs_list(&self, args: Value, actor: &Actor) -> Result<CapabilityOutput> {
         let cap_args: CapJobsListArgs = decode_args(TOOL_JOBS_LIST, args)?;
         let req = JobListRequest {
             status: cap_args.status,
@@ -511,22 +516,22 @@ impl SchedulerManager {
             ..JobListRequest::default()
         };
         let resp = self.engine.list_jobs(actor, req).await?;
-        Ok(vec![Part::text(pretty_json(&resp)?)])
+        Ok(CapabilityOutput::text(pretty_json(&resp)?))
     }
 
-    async fn handle_jobs_update(&self, args: Value, actor: &Actor) -> Result<Vec<Part>> {
+    async fn handle_jobs_update(&self, args: Value, actor: &Actor) -> Result<CapabilityOutput> {
         let req: JobUpdateRequest = decode_args(TOOL_JOBS_UPDATE, args)?;
         let resp = self.engine.update_job(actor, req).await?;
-        Ok(vec![Part::text(pretty_json(&resp)?)])
+        Ok(CapabilityOutput::text(pretty_json(&resp)?))
     }
 
-    async fn handle_jobs_cancel(&self, args: Value, actor: &Actor) -> Result<Vec<Part>> {
+    async fn handle_jobs_cancel(&self, args: Value, actor: &Actor) -> Result<CapabilityOutput> {
         let req: JobCancelRequest = decode_args(TOOL_JOBS_CANCEL, args)?;
         let resp = self.engine.cancel_job(actor, &req).await?;
-        Ok(vec![Part::text(pretty_json(&resp)?)])
+        Ok(CapabilityOutput::text(pretty_json(&resp)?))
     }
 
-    async fn handle_wake_set(&self, args: Value, actor: &Actor) -> Result<Vec<Part>> {
+    async fn handle_wake_set(&self, args: Value, actor: &Actor) -> Result<CapabilityOutput> {
         let Actor::Bot { id: bot_id, .. } = actor else {
             return Err(SchedulerError::Unauthorized(
                 "ext_scheduler_wake__set is restricted strictly to specialist Bots".to_owned(),
@@ -608,10 +613,10 @@ impl SchedulerManager {
             "next_fire_at": resp.job.next_fire_at,
             "next_fire_in_secs": resp.job.next_fire_in_secs,
         });
-        Ok(vec![Part::text(pretty_json(&summary)?)])
+        Ok(CapabilityOutput::text(pretty_json(&summary)?))
     }
 
-    async fn handle_wake_list(&self, args: Value, actor: &Actor) -> Result<Vec<Part>> {
+    async fn handle_wake_list(&self, args: Value, actor: &Actor) -> Result<CapabilityOutput> {
         let _: EmptyArgs = decode_args(TOOL_WAKE_LIST, args)?;
         let Actor::Bot { id: bot_id, .. } = actor else {
             return Err(SchedulerError::Unauthorized(
@@ -626,10 +631,10 @@ impl SchedulerManager {
             ..JobListRequest::default()
         };
         let resp = self.engine.list_jobs(actor, req).await?;
-        Ok(vec![Part::text(pretty_json(&resp)?)])
+        Ok(CapabilityOutput::text(pretty_json(&resp)?))
     }
 
-    async fn handle_wake_cancel(&self, args: Value, actor: &Actor) -> Result<Vec<Part>> {
+    async fn handle_wake_cancel(&self, args: Value, actor: &Actor) -> Result<CapabilityOutput> {
         let Actor::Bot { .. } = actor else {
             return Err(SchedulerError::Unauthorized(
                 "ext_scheduler_wake__cancel is restricted strictly to specialist Bots".to_owned(),
@@ -647,7 +652,7 @@ impl SchedulerManager {
             owner_scope: None,
         };
         let resp = self.engine.cancel_job(actor, &req).await?;
-        Ok(vec![Part::text(pretty_json(&resp)?)])
+        Ok(CapabilityOutput::text(pretty_json(&resp)?))
     }
 }
 
@@ -698,7 +703,7 @@ impl ExtensionHandler for SchedulerManager {
         name: &str,
         args: Value,
         ctx: ExtensionCallContext,
-    ) -> std::result::Result<Vec<Part>, ExtensionHandlerError> {
+    ) -> std::result::Result<CapabilityOutput, ExtensionHandlerError> {
         let actor = require_actor(&ctx).map_err(SchedulerError::into_handler_error)?;
         let res = match group {
             SCHEDULER_JOBS_GROUP => {
@@ -789,15 +794,14 @@ impl ExtensionHandler for SchedulerManager {
                 "unknown control namespace '{namespace}'"
             )));
         }
-        let default_control_actor = Actor::Control {
-            source_id: SourceId::new("control:operator").map_err(|err| {
-                SchedulerError::InvalidArgument(err.to_string()).into_handler_error()
-            })?,
-        };
-        let actor = ctx.actor().unwrap_or(&default_control_actor);
+        let actor = require_actor(&ctx).map_err(SchedulerError::into_handler_error)?;
 
         let res = match action {
-            CONTROL_STATUS => self.engine.status().await.and_then(|r| encode_json(&r)),
+            CONTROL_STATUS => self
+                .engine
+                .status(actor)
+                .await
+                .and_then(|r| encode_json(&r)),
             CONTROL_STATS => {
                 let req: SchedulerStatsRequest = decode_args(CONTROL_STATS, payload)
                     .map_err(SchedulerError::into_handler_error)?;

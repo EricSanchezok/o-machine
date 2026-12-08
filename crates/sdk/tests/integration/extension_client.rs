@@ -26,9 +26,9 @@ use proto::{
     Actor, ExtensionId, ExtensionPermissions, Map, SourceId, SyscallScope, UpcallKind, Value,
 };
 use sdk::{
-    CancelToken, DataConnection, ExtensionCallContext, ExtensionClient, ExtensionClientConfig,
-    ExtensionHandler, ExtensionHandlerError, ExtensionSignalContext, GatewayError,
-    InferenceGenerateRequest, OMachineClient, TimelineSubmitRequest,
+    CancelToken, CapabilityOutput, DataConnection, ExtensionCallContext, ExtensionClient,
+    ExtensionClientConfig, ExtensionHandler, ExtensionHandlerError, ExtensionSignalContext,
+    GatewayError, InferenceGenerateRequest, OMachineClient, TimelineSubmitRequest,
 };
 use serde_json::json;
 
@@ -61,14 +61,14 @@ impl ExtensionHandler for FullDemoExtension {
         name: &str,
         args: Value,
         ctx: ExtensionCallContext,
-    ) -> std::result::Result<Vec<Part>, ExtensionHandlerError> {
+    ) -> std::result::Result<CapabilityOutput, ExtensionHandlerError> {
         let _ = ctx.progress(Some("working".to_owned())).await;
         assert_eq!(ctx.actor(), Some(&proto::Actor::Foreground));
         assert!(ctx.bot_id().is_none());
         let query = args["query"].as_str().unwrap_or("");
-        Ok(vec![Part::text(format!(
+        Ok(CapabilityOutput::text(format!(
             "{group}.{name}:{query}:SECRET_TOKEN_XYZ"
-        ))])
+        )))
     }
 
     async fn invoke_hook(
@@ -1454,6 +1454,196 @@ async fn sdk_live_config_sync_coalesces_revisions_and_isolates_panics() -> TestR
     assert_eq!(
         peek,
         json!({ "rev": 4, "model": "gpt-image-2", "has_key": true })
+    );
+
+    shutdown.cancel();
+    sdk_task.await?;
+    Ok(())
+}
+
+struct ErrorContractExtension;
+
+#[async_trait]
+impl ExtensionHandler for ErrorContractExtension {
+    async fn invoke_capability(
+        &self,
+        _group: &str,
+        name: &str,
+        _args: Value,
+        _ctx: ExtensionCallContext,
+    ) -> std::result::Result<CapabilityOutput, ExtensionHandlerError> {
+        match name {
+            "rich_error" => Ok(CapabilityOutput::error(vec![
+                Part::text("[not_found] widget missing"),
+                Part::Data {
+                    kind: "diag".to_owned(),
+                    payload: json!({ "widget": "chart_1" }),
+                },
+            ])),
+            "invalid_arg" => Err(ExtensionHandlerError::invalid_argument("bad range 99")),
+            "unavail" => Err(ExtensionHandlerError::unavailable("upstream restarting")),
+            "timed_out" => Err(ExtensionHandlerError::timeout("backend exceeded 5s")),
+            _ => Err(ExtensionHandlerError::internal("unexpected failure")),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn extension_capability_errors_preserve_codes_and_multimodal_output_losslessly() -> TestResult
+{
+    let rig = SdkTestRig::start().await?;
+    let ext_id = ExtensionId::new("errdemo")?;
+    let source_id = ext_id.source_id();
+    let mut perms = ExtensionPermissions::minimal(ext_id);
+    perms.upcalls.insert(UpcallKind::Capability);
+    rig.kernel
+        .gateway()
+        .set_memory_token("tok-errdemo", TokenPolicy::extension(perms))?;
+
+    let empty_spec = |name: &str| CapabilitySpec {
+        name: name.to_owned(),
+        description: format!("test {name}"),
+        params_schema: json!({ "type": "object", "additionalProperties": false }),
+        locks: Vec::new(),
+        interrupt_policy: InterruptPolicy::Cancel,
+    };
+    let group = CapabilityGroup {
+        name: "diag".to_owned(),
+        exposure: AgentExposure::Foreground,
+        claim: None,
+        instructions: None,
+        entries: vec![
+            empty_spec("rich_error"),
+            empty_spec("invalid_arg"),
+            empty_spec("unavail"),
+            empty_spec("timed_out"),
+            empty_spec("boom"),
+        ],
+    };
+
+    let shutdown = CancelToken::new();
+    let ext_client = ExtensionClient::connect(
+        rig.client("tok-errdemo")?,
+        ExtensionRegistration::new(Source::new(source_id, "extension"))
+            .with_capability_groups(vec![group]),
+    );
+    let sdk_task = tokio::spawn(ext_client.run(Arc::new(ErrorContractExtension), shutdown.clone()));
+
+    let admin = rig.client(TOKEN_CONTROL)?;
+    wait_for_condition("errdemo capabilities mounted", || async {
+        let caps = admin.runtime().capabilities().await?;
+        Ok(caps
+            .capabilities
+            .iter()
+            .any(|c| c.name == "ext_errdemo_diag__rich_error"))
+    })
+    .await?;
+
+    rig.oracle
+        .push(ScriptedStep::turn(proto::event::AssistantTurn {
+            parts: Vec::new(),
+            reasoning: Vec::new(),
+            calls: vec![
+                proto::capability::CapabilityCall::new(
+                    "e_rich",
+                    "ext_errdemo_diag__rich_error",
+                    json!({}),
+                ),
+                proto::capability::CapabilityCall::new(
+                    "e_arg",
+                    "ext_errdemo_diag__invalid_arg",
+                    json!({}),
+                ),
+                proto::capability::CapabilityCall::new(
+                    "e_unavail",
+                    "ext_errdemo_diag__unavail",
+                    json!({}),
+                ),
+                proto::capability::CapabilityCall::new(
+                    "e_to",
+                    "ext_errdemo_diag__timed_out",
+                    json!({}),
+                ),
+                proto::capability::CapabilityCall::new(
+                    "e_int",
+                    "ext_errdemo_diag__boom",
+                    json!({}),
+                ),
+            ],
+        }));
+    rig.oracle
+        .push(ScriptedStep::turn(text_turn("all checked")));
+
+    let mut data_conn = rig.client(TOKEN_DATA)?.connect_data("cli").await?;
+    data_conn
+        .send(
+            "err-1",
+            vec![Part::text("test extension errors")],
+            Priority::High,
+        )
+        .await?;
+    loop {
+        let Some(frame) = timeout_op("data frame", data_conn.recv()).await? else {
+            return Err("data_conn closed before StreamFrame::End".into());
+        };
+        if matches!(
+            frame?,
+            DataServerFrame::Stream {
+                frame: StreamFrame::End { .. },
+                ..
+            }
+        ) {
+            break;
+        }
+    }
+    data_conn.close().await;
+
+    let fg_events = admin
+        .timeline()
+        .events_since("foreground", 0, Some(32))
+        .await?
+        .events;
+    let lookup = |cid: &str| {
+        fg_events.iter().find_map(|ev| match &ev.kind {
+            EventKind::CapabilityResult {
+                call_id,
+                parts,
+                is_error,
+            } if call_id == cid => Some((*is_error, parts.clone())),
+            _ => None,
+        })
+    };
+
+    let (rich_err, rich_parts) = lookup("e_rich").ok_or("missing e_rich")?;
+    assert!(rich_err);
+    assert_eq!(rich_parts.len(), 2);
+    assert_eq!(rich_parts[0].as_text(), Some("[not_found] widget missing"));
+    assert!(matches!(&rich_parts[1], Part::Data { kind, .. } if kind == "diag"));
+
+    let (arg_err, arg_parts) = lookup("e_arg").ok_or("missing e_arg")?;
+    assert!(arg_err);
+    assert_eq!(
+        arg_parts[0].as_text(),
+        Some("[invalid_argument] bad range 99")
+    );
+
+    let (unavail_err, unavail_parts) = lookup("e_unavail").ok_or("missing e_unavail")?;
+    assert!(unavail_err);
+    assert_eq!(
+        unavail_parts[0].as_text(),
+        Some("[temporarily_unavailable] upstream restarting")
+    );
+
+    let (to_err, to_parts) = lookup("e_to").ok_or("missing e_to")?;
+    assert!(to_err);
+    assert_eq!(to_parts[0].as_text(), Some("[timeout] backend exceeded 5s"));
+
+    let (int_err, int_parts) = lookup("e_int").ok_or("missing e_int")?;
+    assert!(int_err);
+    assert_eq!(
+        int_parts[0].as_text(),
+        Some("[internal_error] unexpected failure")
     );
 
     shutdown.cancel();
