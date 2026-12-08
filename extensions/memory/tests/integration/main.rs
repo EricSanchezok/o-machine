@@ -34,10 +34,11 @@ use kernel::telemetry::Usage;
 use kernel::{Kernel, KernelConfig, KernelError, OracleErrorKind, SystemClock};
 use om_ext_memory::{
     BankAclGrantInput, BankAclResolver, BankPermission, CandidateQueryOpts, Dreamer, DreamerInit,
-    E5_SMALL_INT8_BUNDLE, Embedder, EmbedderMode, EmbeddingCalibration, FallbackReranker,
-    GatewayBotMetaProvider, GatewaySlotPublisher, GatewayTextGenerator, LocalOnnxEmbedder,
-    LocalOnnxReranker, MEMORY_CAPABILITY_GROUP, MMARCO_MINILM_INT8_BUNDLE, MemoryAclGetRequest,
-    MemoryAclSetRequest, MemoryBackend as _, MemoryControlClient as _, MemoryForgetRequest,
+    E5_SMALL_INT8_BUNDLE, EdgeKind, Embedder, EmbedderMode, EmbeddingCalibration, EpisodeRecord,
+    FallbackReranker, GatewayBotMetaProvider, GatewaySlotPublisher, GatewayTextGenerator,
+    LocalOnnxEmbedder, LocalOnnxReranker, MEMORY_CAPABILITY_GROUP, MMARCO_MINILM_INT8_BUNDLE,
+    MemoryAclGetRequest, MemoryAclSetRequest, MemoryBackend as _, MemoryControlClient as _,
+    MemoryEntityListRequest, MemoryEpisodeListRequest, MemoryForgetRequest, MemoryGraphRequest,
     MemoryInspectRequest, MemoryKind, MemoryListRequest, MemoryManager, MemoryManagerInit,
     MemoryOrigin, MemoryRememberRequest, MemoryRuntimeConfig, MemorySearchRequest, ProviderStatus,
     RecallEngine, RecallQuery, Reranker as _, RerankerMode, Result as MemoryResult, SlotPublisher,
@@ -1501,6 +1502,116 @@ async fn verify_real_onnx_recall_engine(
         .await?;
     assert!(miss_resp.abstained);
     assert_eq!(miss_resp.hits, Vec::new());
+    Ok(())
+}
+
+#[tokio::test]
+async fn extension_plane_e2e_visualization_rpcs_and_control_introspection() -> TestResult {
+    let dir = tempdir()?;
+    let h = MemoryE2eHarness::start(dir.path()).await?;
+
+    // 1. Live `control.list` exposes all 16 self-described `memory.*` actions.
+    let services = h.admin.runtime().controls().await?;
+    let mem_svc = services
+        .iter()
+        .find(|svc| svc.namespace == "memory")
+        .ok_or("missing memory control service in control.list")?;
+    assert_eq!(mem_svc.actions.len(), 16);
+    for expected in ["graph", "entity.list", "episode.list"] {
+        assert!(
+            mem_svc.actions.iter().any(|a| a.name == expected),
+            "expected action '{expected}' in memory control service"
+        );
+    }
+
+    // 2. Seed two linked memories + causal edge + episode, then call the 3 visualization RPCs.
+    let m1 = h
+        .admin
+        .memory_remember(&MemoryRememberRequest {
+            content: "O-Machine uses SQLite WAL mode for concurrent reads".to_owned(),
+            bank: Some("work/o-machine".to_owned()),
+            kind: MemoryKind::World,
+            tags: vec!["architecture".to_owned()],
+            entities: vec!["O-Machine".to_owned(), "SQLite".to_owned()],
+            valid_from_ms: None,
+            stream_key: Some("foreground".to_owned()),
+            start_event_id: Some(1),
+            end_event_id: Some(2),
+        })
+        .await?
+        .memory;
+    let m2 = h
+        .admin
+        .memory_remember(&MemoryRememberRequest {
+            content: "WAL mode eliminated read-write stalls in O-Machine".to_owned(),
+            bank: Some("work/o-machine".to_owned()),
+            kind: MemoryKind::Experience,
+            tags: vec!["performance".to_owned()],
+            entities: vec!["O-Machine".to_owned()],
+            valid_from_ms: None,
+            stream_key: Some("foreground".to_owned()),
+            start_event_id: Some(3),
+            end_event_id: Some(4),
+        })
+        .await?
+        .memory;
+    assert!(
+        h.backend
+            .add_memory_edge(&m2.id, &m1.id, EdgeKind::Causal, 0.85, 1_733_529_700_000)
+            .await?
+    );
+    h.backend
+        .upsert_episode(&EpisodeRecord {
+            id: "ep_e2e_viz_1".to_owned(),
+            stream_key: "foreground".to_owned(),
+            bot_id: None,
+            channel_id: None,
+            start_event_id: 1,
+            end_event_id: 4,
+            started_at_ms: 1_733_529_600_000,
+            ended_at_ms: 1_733_529_650_000,
+            summary: "Discussed SQLite WAL concurrency architecture".to_owned(),
+            tags: vec!["sqlite".to_owned()],
+            status: "active".to_owned(),
+        })
+        .await?;
+
+    let graph = h
+        .admin
+        .memory_graph(&MemoryGraphRequest {
+            bank: Some("work/*".to_owned()),
+            ..MemoryGraphRequest::default()
+        })
+        .await?;
+    assert_eq!(graph.total_nodes, 2);
+    assert!(!graph.truncated);
+    assert_eq!(graph.nodes.len(), 2);
+    assert!(graph.edges.iter().any(|e| e.edge_kind == EdgeKind::Causal));
+    assert_eq!(graph.entities.len(), 2);
+    assert_ne!(graph.memory_entities, Vec::new());
+
+    let entities = h
+        .admin
+        .memory_entity_list(&MemoryEntityListRequest {
+            bank: Some("work/*".to_owned()),
+            query: Some("sqlite".to_owned()),
+            ..MemoryEntityListRequest::default()
+        })
+        .await?;
+    assert_eq!(entities.total, 1);
+    assert_eq!(entities.entities[0].canonical_name, "SQLite");
+
+    let episodes = h
+        .admin
+        .memory_episode_list(&MemoryEpisodeListRequest {
+            stream_key: Some("foreground".to_owned()),
+            ..MemoryEpisodeListRequest::default()
+        })
+        .await?;
+    assert_eq!(episodes.total, 1);
+    assert_eq!(episodes.episodes[0].id, "ep_e2e_viz_1");
+
+    h.shutdown().await;
     Ok(())
 }
 

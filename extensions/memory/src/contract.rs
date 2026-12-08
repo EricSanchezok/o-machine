@@ -61,6 +61,12 @@ pub const CONTROL_DREAM: &str = "dream";
 pub const CONTROL_MODELS: &str = "models";
 /// Control Plane action exporting memories and mental models to Markdown (`memory.export`).
 pub const CONTROL_EXPORT: &str = "export";
+/// Control Plane action returning an associative memory graph snapshot (`memory.graph`).
+pub const CONTROL_GRAPH: &str = "graph";
+/// Control Plane action listing canonical entities with aliases (`memory.entity.list`).
+pub const CONTROL_ENTITY_LIST: &str = "entity.list";
+/// Control Plane action listing tape-anchored L2 episodes (`memory.episode.list`).
+pub const CONTROL_EPISODE_LIST: &str = "episode.list";
 
 /// Custom signal emitted when background Warm Path extraction ingests a tape chunk.
 pub const SIGNAL_INGESTED: &str = "memory.ingested";
@@ -1172,6 +1178,145 @@ pub struct MemoryExportResponse {
     pub historical_count: u64,
     /// Count of compiled mental models included in `markdown`.
     pub models_count: u64,
+}
+
+/// Memory-to-entity association edge included in [`MemoryGraphResponse`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryEntityLink {
+    /// Memory node identifier (`"mem_<hex>"`).
+    pub memory_id: String,
+    /// Canonical entity identifier (`"ent_<hex>"`).
+    pub entity_id: String,
+}
+
+/// Request payload for Control Plane `"memory.graph"` and `om memory graph`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryGraphRequest {
+    /// Optional exact bank path or `<prefix>/*` pattern restricting returned memory nodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bank: Option<String>,
+    /// Optional epistemic kind filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<MemoryKind>,
+    /// Optional edge family filter (empty = all edge kinds).
+    #[serde(default)]
+    pub edge_kinds: Vec<EdgeKind>,
+    /// Optional inclusive lower temporal bound (`COALESCE(valid_from_ms, ingested_at_ms)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_ms: Option<i64>,
+    /// Optional inclusive upper temporal bound (`COALESCE(valid_from_ms, ingested_at_ms)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_ms: Option<i64>,
+    /// Include superseded/forgotten historical memories when `true`.
+    #[serde(default)]
+    pub include_historical: bool,
+    /// Maximum memory nodes returned (`1..=500`, default `120`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_nodes: Option<usize>,
+}
+
+/// Self-contained graph snapshot returned by Control Plane `"memory.graph"`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryGraphResponse {
+    /// Selected memory nodes ordered newest-first (`ingested_at_ms DESC, id DESC`).
+    pub nodes: Vec<MemoryRecord>,
+    /// Directed edges whose `src_id` and `dst_id` are BOTH present in `nodes` (zero dangling edges).
+    pub edges: Vec<MemoryEdgeRecord>,
+    /// Distinct canonical entities linked to `nodes` (hydrated with full `aliases`).
+    pub entities: Vec<EntitySummary>,
+    /// Association edges linking `nodes` to `entities`.
+    pub memory_entities: Vec<MemoryEntityLink>,
+    /// `true` when matching nodes exceeded `max_nodes`.
+    pub truncated: bool,
+    /// Total matching memory nodes prior to `max_nodes` truncation.
+    pub total_nodes: u64,
+}
+
+/// Request payload for Control Plane `"memory.entity.list"` and `om memory entities`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryEntityListRequest {
+    /// Optional exact bank path or `<prefix>/*` pattern restricting entities to matching memories.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bank: Option<String>,
+    /// Optional case-insensitive entity kind filter (e.g. `"person"`, `"project"`, `"tool"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Optional case-insensitive substring filter matching `canonical_name` or any alias.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    /// When `true` (default), includes only entities linked to at least one active memory.
+    #[serde(default = "default_true")]
+    pub active_only: bool,
+    /// Page size (`1..=200`, default `50`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    /// Pagination offset (`0` default).
+    #[serde(default)]
+    pub offset: usize,
+}
+
+impl Default for MemoryEntityListRequest {
+    fn default() -> Self {
+        Self {
+            bank: None,
+            kind: None,
+            query: None,
+            active_only: true,
+            limit: None,
+            offset: 0,
+        }
+    }
+}
+
+/// Response payload for Control Plane `"memory.entity.list"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryEntityListResponse {
+    /// Matching canonical entities ordered by mention count descending, then recency.
+    pub entities: Vec<EntitySummary>,
+    /// `true` when additional entities exist past `offset + entities.len()`.
+    pub has_more: bool,
+    /// Total matching entities across all pages.
+    pub total: u64,
+}
+
+/// Request payload for Control Plane `"memory.episode.list"` and `om memory episodes`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryEpisodeListRequest {
+    /// Optional exact stream key filter (`"foreground"` or `"bot:<id>"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_key: Option<String>,
+    /// Optional specialist Bot ID shorthand (resolves to `stream_key = "bot:<id>"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<BotId>,
+    /// Optional case-insensitive episode status filter (e.g. `"active"`, `"archived"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// Optional inclusive lower temporal bound matched against `ended_at_ms >= since_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_ms: Option<i64>,
+    /// Optional inclusive upper temporal bound matched against `started_at_ms <= until_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_ms: Option<i64>,
+    /// Page size (`1..=200`, default `50`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    /// Pagination offset (`0` default).
+    #[serde(default)]
+    pub offset: usize,
+}
+
+/// Response payload for Control Plane `"memory.episode.list"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryEpisodeListResponse {
+    /// Matching tape-anchored L2 episodes ordered newest-first.
+    pub episodes: Vec<EpisodeRecord>,
+    /// `true` when additional episodes exist past `offset + episodes.len()`.
+    pub has_more: bool,
+    /// Total matching episodes across all pages.
+    pub total: u64,
 }
 
 const fn default_true() -> bool {

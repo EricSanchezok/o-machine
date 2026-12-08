@@ -10,6 +10,7 @@ pub mod graph;
 pub mod migrations;
 pub mod sqlite;
 mod sqlite_cold;
+mod sqlite_viz;
 pub mod tokenize;
 
 use async_trait::async_trait;
@@ -18,8 +19,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::contract::{
     BankAclRule, BankSummary, EdgeKind, EntitySummary, EpisodeRecord, MemoryAclSetRequest,
-    MemoryDetail, MemoryKind, MemoryListRequest, MemoryListResponse, MemoryOrigin, MemoryRecord,
-    MentalModelRecord, Result,
+    MemoryDetail, MemoryEntityListRequest, MemoryEntityListResponse, MemoryEpisodeListRequest,
+    MemoryEpisodeListResponse, MemoryGraphRequest, MemoryGraphResponse, MemoryKind,
+    MemoryListRequest, MemoryListResponse, MemoryOrigin, MemoryRecord, MentalModelRecord, Result,
 };
 use crate::embed::EmbeddingCalibration;
 
@@ -464,4 +466,19 @@ pub trait MemoryBackend: Send + Sync {
         include_historical: bool,
         limit: usize,
     ) -> Result<Vec<MemoryRecord>>;
+
+    /// Queries a self-contained associative graph snapshot (`memory.graph`) with zero dangling edges.
+    async fn query_graph(&self, req: &MemoryGraphRequest) -> Result<MemoryGraphResponse>;
+
+    /// Lists canonical entities with aliases (`memory.entity.list`).
+    async fn list_entities(
+        &self,
+        req: &MemoryEntityListRequest,
+    ) -> Result<MemoryEntityListResponse>;
+
+    /// Lists tape-anchored L2 episodes ordered newest-first (`memory.episode.list`).
+    async fn list_episodes(
+        &self,
+        req: &MemoryEpisodeListRequest,
+    ) -> Result<MemoryEpisodeListResponse>;
 }

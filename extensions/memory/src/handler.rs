@@ -7,7 +7,7 @@
 //! - Upcall #3 (`Hook`): `BeforeInfer` named hooks `recall_self`, `recall_shared`, `recall_bot`
 //! - Upcall #4 (`Signal`): `Events` (coreference + debounce extension), `Turns` (Foreground Warm
 //!   Path debounce), & `Bots` (`BotMetaCache` invalidation + milestone ingestion)
-//! - Upcall #5 (`Control`): 13 live `memory.*` RPCs including `test_config`, `search(explain)`, `acl.*`, `dream`, `models`, and `export`
+//! - Upcall #5 (`Control`): 16 live `memory.*` RPCs including `test_config`, `search(explain)`, `acl.*`, `dream`, `models`, `export`, `graph`, `entity.list`, and `episode.list`
 //! - Live hot configuration reconciliation via `on_config_changed`.
 
 use std::fmt::Write as _;
@@ -41,13 +41,14 @@ use crate::bank::{bot_private_bank, validate_bank_pattern};
 use crate::config::MemoryRuntimeConfig;
 use crate::contract::{
     BANK_SELF_PRIVATE, CONTROL_ACL_GET, CONTROL_ACL_SET, CONTROL_BANK_LIST, CONTROL_DREAM,
-    CONTROL_EXPORT, CONTROL_FORGET, CONTROL_INSPECT, CONTROL_LIST, CONTROL_MODELS,
-    CONTROL_REMEMBER, CONTROL_SEARCH, CONTROL_STATUS, CONTROL_TEST_CONFIG, EmbedderMode,
-    HOOK_RECALL_BOT, HOOK_RECALL_SELF, HOOK_RECALL_SHARED, MEMORY_CAPABILITY_GROUP,
-    MEMORY_CONTROL_NAMESPACE, MemoryAclGetRequest, MemoryAclGetResponse, MemoryAclSetRequest,
-    MemoryAclSetResponse, MemoryBankListResponse, MemoryConfigTestReport, MemoryDreamRequest,
+    CONTROL_ENTITY_LIST, CONTROL_EPISODE_LIST, CONTROL_EXPORT, CONTROL_FORGET, CONTROL_GRAPH,
+    CONTROL_INSPECT, CONTROL_LIST, CONTROL_MODELS, CONTROL_REMEMBER, CONTROL_SEARCH,
+    CONTROL_STATUS, CONTROL_TEST_CONFIG, EmbedderMode, HOOK_RECALL_BOT, HOOK_RECALL_SELF,
+    HOOK_RECALL_SHARED, MEMORY_CAPABILITY_GROUP, MEMORY_CONTROL_NAMESPACE, MemoryAclGetRequest,
+    MemoryAclGetResponse, MemoryAclSetRequest, MemoryAclSetResponse, MemoryBankListResponse,
+    MemoryConfigTestReport, MemoryDreamRequest, MemoryEntityListRequest, MemoryEpisodeListRequest,
     MemoryError, MemoryExportRequest, MemoryForgetRequest, MemoryForgetResponse,
-    MemoryInspectRequest, MemoryInspectResponse, MemoryKind, MemoryListRequest,
+    MemoryGraphRequest, MemoryInspectRequest, MemoryInspectResponse, MemoryKind, MemoryListRequest,
     MemoryModelsResponse, MemoryOrigin, MemoryRememberRequest, MemoryRememberResponse,
     MemorySearchRequest, MemoryStatusReport, ProviderStatus, RerankerMode, Result,
     SIGNAL_DREAM_COMPLETED, SIGNAL_FORGOTTEN, SIGNAL_INGESTED, SIGNAL_UPDATED, TOOL_DRILL_DOWN,
@@ -403,13 +404,13 @@ impl MemoryManager {
         ]
     }
 
-    /// Declares the self-described `memory.*` Control Plane service (`13` live actions).
+    /// Declares the self-described `memory.*` Control Plane service (`16` live actions).
     #[must_use]
     pub fn control_services() -> Vec<ControlServiceSpec> {
         vec![
             ControlServiceSpec::new(MEMORY_CONTROL_NAMESPACE)
                 .with_description(
-                    "Cognitive long-term memory inspection, search/explain diagnostics, explicit writes, and semantic-free Bot bank ACL management",
+                    "Cognitive long-term memory inspection, graph/entity/episode visualization, search/explain diagnostics, explicit writes, and semantic-free Bot bank ACL management",
                 )
                 .with_actions(vec![
                     ControlActionSpec::new(
@@ -463,6 +464,18 @@ impl MemoryManager {
                     ControlActionSpec::new(
                         CONTROL_EXPORT,
                         "Export standing mental models and memories into deterministic Markdown",
+                    ),
+                    ControlActionSpec::new(
+                        CONTROL_GRAPH,
+                        "Query a self-contained associative memory graph snapshot with nodes, edges, and linked entities",
+                    ),
+                    ControlActionSpec::new(
+                        CONTROL_ENTITY_LIST,
+                        "List canonical entities with aliases filtered by bank, kind, query, and active status",
+                    ),
+                    ControlActionSpec::new(
+                        CONTROL_EPISODE_LIST,
+                        "List tape-anchored L2 episodes filtered by stream, Bot, status, and time window",
                     ),
                 ]),
         ]
@@ -1312,6 +1325,21 @@ impl ExtensionHandler for MemoryManager {
             CONTROL_DREAM => self.handle_control_dream(payload).await,
             CONTROL_MODELS => self.handle_control_models().await,
             CONTROL_EXPORT => self.handle_control_export(payload).await,
+            CONTROL_GRAPH => {
+                let req: MemoryGraphRequest = decode_args(CONTROL_GRAPH, payload)?;
+                let resp = self.backend.query_graph(&req).await?;
+                encode_json(&resp)
+            }
+            CONTROL_ENTITY_LIST => {
+                let req: MemoryEntityListRequest = decode_args(CONTROL_ENTITY_LIST, payload)?;
+                let resp = self.backend.list_entities(&req).await?;
+                encode_json(&resp)
+            }
+            CONTROL_EPISODE_LIST => {
+                let req: MemoryEpisodeListRequest = decode_args(CONTROL_EPISODE_LIST, payload)?;
+                let resp = self.backend.list_episodes(&req).await?;
+                encode_json(&resp)
+            }
             _ => {
                 return Err(ExtensionHandlerError::not_found(format!(
                     "unhandled control action '{namespace}.{action}'"

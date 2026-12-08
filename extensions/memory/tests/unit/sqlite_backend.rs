@@ -6,7 +6,8 @@ use om_ext_memory::backend::tokenize::build_fts_match_query;
 use om_ext_memory::{
     BankAclGrantInput, BankPermission, CandidateQueryOpts, EdgeKind, EmbeddingBackfillItem,
     EmbeddingCalibration, EpisodeRecord, ForgetMemoryInput, MemoryAclSetRequest,
-    MemoryBackend as _, MemoryKind, MemoryListRequest, MemoryOrigin, SqliteBackend, StreamCursor,
+    MemoryBackend as _, MemoryEntityListRequest, MemoryEpisodeListRequest, MemoryError,
+    MemoryGraphRequest, MemoryKind, MemoryListRequest, MemoryOrigin, SqliteBackend, StreamCursor,
     WriteMemoryInput,
 };
 use proto::BotId;
@@ -841,5 +842,330 @@ async fn sqlite_backend_conflict_cursor_same_ms_ordering_and_rejected_entity_pai
     }));
 
     backend.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_backend_visualization_queries_graph_entities_and_episodes() -> TestResult {
+    let dir = tempdir()?;
+    let backend = SqliteBackend::open(dir.path().join("viz.db")).await?;
+    let t0 = 1_733_529_600_000_i64;
+
+    // 1. Seed active + historical memories across banks with entities, alias merge, and edges.
+    let mut w1 = make_write("work/o-machine", "SQLite WAL eliminates read stalls", t0);
+    w1.entities = vec!["O-Machine".to_owned(), "SQLite".to_owned()];
+    let m1 = backend.remember(w1).await?.memory;
+
+    let mut w2 = make_write(
+        "work/o-machine",
+        "Switched storage pool to deadpool readers",
+        t0 + 1_000,
+    );
+    w2.entities = vec!["O-Machine core".to_owned(), "SQLite".to_owned()];
+    let m2 = backend.remember(w2).await?.memory;
+
+    let mut w3 = make_write("self/prefs", "Prefers dark terminal themes", t0 + 2_000);
+    w3.entities = vec!["Terminal".to_owned()];
+    let m3 = backend.remember(w3).await?.memory;
+
+    let mut w_hist = make_write(
+        "work/o-machine",
+        "Legacy single connection lock note",
+        t0 - 1_000,
+    );
+    w_hist.entities = vec!["LegacyLock".to_owned()];
+    let m_hist = backend.remember(w_hist).await?.memory;
+
+    // Cross-bank edge (m2 -> m3) and causal edge (m2 -> m1); forget m_hist with supersedes edge.
+    assert!(
+        backend
+            .add_memory_edge(&m2.id, &m1.id, EdgeKind::Causal, 0.88, t0 + 3_000)
+            .await?
+    );
+    assert!(
+        backend
+            .add_memory_edge(&m2.id, &m3.id, EdgeKind::Causal, 0.70, t0 + 3_100)
+            .await?
+    );
+    backend
+        .forget(ForgetMemoryInput {
+            memory_id: m_hist.id.clone(),
+            now_ms: t0 + 3_500,
+            superseded_by: Some(m1.id.clone()),
+        })
+        .await?;
+
+    // Merge "O-Machine core" into "O-Machine" so alias search is exercised.
+    let pairs = backend.list_entity_alias_candidates(10).await?;
+    let pair = pairs
+        .iter()
+        .find(|(a, b)| {
+            (a.canonical_name == "O-Machine" && b.canonical_name == "O-Machine core")
+                || (b.canonical_name == "O-Machine" && a.canonical_name == "O-Machine core")
+        })
+        .ok_or("expected O-Machine alias candidate pair")?;
+    assert!(backend.merge_entity_into(&pair.0.id, &pair.1.id).await?);
+
+    // 2. Verify memory.graph scoping, zero dangling edges, edge_kinds, truncation, and history.
+    verify_graph_queries(&backend, &m1.id, &m2.id, &m_hist.id).await?;
+
+    // 3. Verify memory.entity.list active_only, bank filter, alias query, literal `%`, pagination.
+    verify_entity_list_queries(&backend).await?;
+
+    // 4. Verify memory.episode.list stream/bot resolution, conflict error, temporal bounds, paging.
+    verify_episode_list_queries(&backend, t0).await?;
+
+    backend.close().await?;
+    Ok(())
+}
+
+async fn verify_graph_queries(
+    backend: &SqliteBackend,
+    m1_id: &str,
+    m2_id: &str,
+    m_hist_id: &str,
+) -> TestResult {
+    // Bank-scoped graph excludes m3 (`self/prefs`) and m_hist (historical) with ZERO dangling edges.
+    let work_graph = backend
+        .query_graph(&MemoryGraphRequest {
+            bank: Some("work/*".to_owned()),
+            edge_kinds: vec![EdgeKind::Causal],
+            ..MemoryGraphRequest::default()
+        })
+        .await?;
+    assert_eq!(work_graph.total_nodes, 2);
+    assert!(!work_graph.truncated);
+    assert_eq!(work_graph.nodes.len(), 2);
+    assert_eq!(work_graph.edges.len(), 1);
+    assert_eq!(work_graph.edges[0].src_id, m2_id);
+    assert_eq!(work_graph.edges[0].dst_id, m1_id);
+    assert_eq!(work_graph.edges[0].edge_kind, EdgeKind::Causal);
+    let node_ids: Vec<&str> = work_graph.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert!(
+        work_graph
+            .edges
+            .iter()
+            .all(|e| node_ids.contains(&e.src_id.as_str()) && node_ids.contains(&e.dst_id.as_str()))
+    );
+    assert!(
+        work_graph
+            .entities
+            .iter()
+            .any(|e| e.canonical_name == "SQLite")
+    );
+    assert_ne!(work_graph.memory_entities, Vec::new());
+
+    // Truncated graph (`max_nodes = 1`) reports `truncated = true`, `total_nodes = 3`, and 0 dangling edges.
+    let capped = backend
+        .query_graph(&MemoryGraphRequest {
+            max_nodes: Some(1),
+            ..MemoryGraphRequest::default()
+        })
+        .await?;
+    assert_eq!(capped.nodes.len(), 1);
+    assert_eq!(capped.total_nodes, 3);
+    assert!(capped.truncated);
+    assert_eq!(capped.edges, Vec::new());
+
+    // Including historical nodes surfaces the `supersedes` edge pointing to m_hist.
+    let hist_graph = backend
+        .query_graph(&MemoryGraphRequest {
+            bank: Some("work/*".to_owned()),
+            include_historical: true,
+            edge_kinds: vec![EdgeKind::Supersedes],
+            ..MemoryGraphRequest::default()
+        })
+        .await?;
+    assert_eq!(hist_graph.total_nodes, 3);
+    assert_eq!(hist_graph.edges.len(), 1);
+    assert_eq!(hist_graph.edges[0].src_id, m1_id);
+    assert_eq!(hist_graph.edges[0].dst_id, m_hist_id);
+    Ok(())
+}
+
+async fn verify_entity_list_queries(backend: &SqliteBackend) -> TestResult {
+    // Active-only excludes "LegacyLock" (only linked to forgotten m_hist).
+    let active = backend
+        .list_entities(&MemoryEntityListRequest::default())
+        .await?;
+    assert!(
+        active
+            .entities
+            .iter()
+            .all(|e| e.canonical_name != "LegacyLock")
+    );
+    assert_eq!(active.total, 3);
+
+    // `active_only = false` surfaces "LegacyLock".
+    let all = backend
+        .list_entities(&MemoryEntityListRequest {
+            active_only: false,
+            ..MemoryEntityListRequest::default()
+        })
+        .await?;
+    assert!(
+        all.entities
+            .iter()
+            .any(|e| e.canonical_name == "LegacyLock")
+    );
+    assert_eq!(all.total, 4);
+
+    // Bank scoping narrows to `work/*` entities only.
+    let work_ents = backend
+        .list_entities(&MemoryEntityListRequest {
+            bank: Some("work/*".to_owned()),
+            ..MemoryEntityListRequest::default()
+        })
+        .await?;
+    assert_eq!(work_ents.total, 2);
+    assert!(
+        work_ents
+            .entities
+            .iter()
+            .all(|e| e.canonical_name != "Terminal")
+    );
+
+    // Case-insensitive alias query finds merged "O-Machine" via its alias "O-Machine core".
+    let alias_hit = backend
+        .list_entities(&MemoryEntityListRequest {
+            query: Some("MACHINE CORE".to_owned()),
+            ..MemoryEntityListRequest::default()
+        })
+        .await?;
+    assert_eq!(alias_hit.total, 1);
+    assert!(
+        alias_hit.entities[0]
+            .aliases
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case("o-machine core"))
+    );
+
+    // Literal SQL wildcard `%` must NOT match unrelated entities.
+    let wildcard = backend
+        .list_entities(&MemoryEntityListRequest {
+            query: Some("%".to_owned()),
+            ..MemoryEntityListRequest::default()
+        })
+        .await?;
+    assert_eq!(wildcard.entities, Vec::new());
+
+    // Pagination over active entities (`limit = 2`, `offset = 0` -> `has_more = true`).
+    let page1 = backend
+        .list_entities(&MemoryEntityListRequest {
+            limit: Some(2),
+            offset: 0,
+            ..MemoryEntityListRequest::default()
+        })
+        .await?;
+    assert_eq!(page1.entities.len(), 2);
+    assert!(page1.has_more);
+    assert_eq!(page1.total, 3);
+    let page2 = backend
+        .list_entities(&MemoryEntityListRequest {
+            limit: Some(2),
+            offset: 2,
+            ..MemoryEntityListRequest::default()
+        })
+        .await?;
+    assert_eq!(page2.entities.len(), 1);
+    assert!(!page2.has_more);
+    Ok(())
+}
+
+async fn verify_episode_list_queries(backend: &SqliteBackend, t0: i64) -> TestResult {
+    let bot_id = BotId::new("b_viz_bot")?;
+    for (id, stream, bot, start_ev, end_ev, started, ended, status) in [
+        (
+            "ep_fg_1",
+            "foreground",
+            None,
+            1_u64,
+            4_u64,
+            t0,
+            t0 + 500,
+            "active",
+        ),
+        (
+            "ep_fg_2",
+            "foreground",
+            None,
+            5_u64,
+            9_u64,
+            t0 + 2_000,
+            t0 + 2_500,
+            "archived",
+        ),
+        (
+            "ep_bot_1",
+            "bot:b_viz_bot",
+            Some(bot_id.clone()),
+            1_u64,
+            3_u64,
+            t0 + 4_000,
+            t0 + 4_500,
+            "active",
+        ),
+    ] {
+        backend
+            .upsert_episode(&EpisodeRecord {
+                id: id.to_owned(),
+                stream_key: stream.to_owned(),
+                bot_id: bot,
+                channel_id: None,
+                start_event_id: start_ev,
+                end_event_id: end_ev,
+                started_at_ms: started,
+                ended_at_ms: ended,
+                summary: format!("Summary for {id}"),
+                tags: vec!["viz".to_owned()],
+                status: status.to_owned(),
+            })
+            .await?;
+    }
+
+    // Newest-first ordering & pagination across all streams.
+    let page1 = backend
+        .list_episodes(&MemoryEpisodeListRequest {
+            limit: Some(2),
+            offset: 0,
+            ..MemoryEpisodeListRequest::default()
+        })
+        .await?;
+    assert_eq!(page1.total, 3);
+    assert!(page1.has_more);
+    assert_eq!(page1.episodes[0].id, "ep_bot_1");
+    assert_eq!(page1.episodes[1].id, "ep_fg_2");
+
+    // `bot_id` shorthand resolves `bot:b_viz_bot`.
+    let by_bot = backend
+        .list_episodes(&MemoryEpisodeListRequest {
+            bot_id: Some(bot_id.clone()),
+            ..MemoryEpisodeListRequest::default()
+        })
+        .await?;
+    assert_eq!(by_bot.total, 1);
+    assert_eq!(by_bot.episodes[0].id, "ep_bot_1");
+
+    // Conflicting `stream_key` + `bot_id` returns `InvalidArgument`.
+    let conflict_err = backend
+        .list_episodes(&MemoryEpisodeListRequest {
+            stream_key: Some("foreground".to_owned()),
+            bot_id: Some(bot_id),
+            ..MemoryEpisodeListRequest::default()
+        })
+        .await;
+    assert!(matches!(conflict_err, Err(MemoryError::InvalidArgument(_))));
+
+    // Status + temporal bounds filter accurately.
+    let archived = backend
+        .list_episodes(&MemoryEpisodeListRequest {
+            status: Some("ARCHIVED".to_owned()),
+            since_ms: Some(t0 + 1_000),
+            until_ms: Some(t0 + 3_000),
+            ..MemoryEpisodeListRequest::default()
+        })
+        .await?;
+    assert_eq!(archived.total, 1);
+    assert_eq!(archived.episodes[0].id, "ep_fg_2");
     Ok(())
 }

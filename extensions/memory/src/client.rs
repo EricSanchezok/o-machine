@@ -12,12 +12,14 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 
 use crate::contract::{
-    CONTROL_ACL_GET, CONTROL_ACL_SET, CONTROL_BANK_LIST, CONTROL_DREAM, CONTROL_EXPORT,
-    CONTROL_FORGET, CONTROL_INSPECT, CONTROL_LIST, CONTROL_MODELS, CONTROL_REMEMBER,
-    CONTROL_SEARCH, CONTROL_STATUS, CONTROL_TEST_CONFIG, MEMORY_CONTROL_NAMESPACE,
-    MemoryAclGetRequest, MemoryAclGetResponse, MemoryAclSetRequest, MemoryAclSetResponse,
-    MemoryBankListResponse, MemoryConfigTestReport, MemoryDreamReport, MemoryDreamRequest,
-    MemoryExportRequest, MemoryExportResponse, MemoryForgetRequest, MemoryForgetResponse,
+    CONTROL_ACL_GET, CONTROL_ACL_SET, CONTROL_BANK_LIST, CONTROL_DREAM, CONTROL_ENTITY_LIST,
+    CONTROL_EPISODE_LIST, CONTROL_EXPORT, CONTROL_FORGET, CONTROL_GRAPH, CONTROL_INSPECT,
+    CONTROL_LIST, CONTROL_MODELS, CONTROL_REMEMBER, CONTROL_SEARCH, CONTROL_STATUS,
+    CONTROL_TEST_CONFIG, MEMORY_CONTROL_NAMESPACE, MemoryAclGetRequest, MemoryAclGetResponse,
+    MemoryAclSetRequest, MemoryAclSetResponse, MemoryBankListResponse, MemoryConfigTestReport,
+    MemoryDreamReport, MemoryDreamRequest, MemoryEntityListRequest, MemoryEntityListResponse,
+    MemoryEpisodeListRequest, MemoryEpisodeListResponse, MemoryExportRequest, MemoryExportResponse,
+    MemoryForgetRequest, MemoryForgetResponse, MemoryGraphRequest, MemoryGraphResponse,
     MemoryInspectRequest, MemoryInspectResponse, MemoryListRequest, MemoryListResponse,
     MemoryModelsResponse, MemoryRememberRequest, MemoryRememberResponse, MemorySearchRequest,
     MemorySearchResponse, MemoryStatusReport,
@@ -70,6 +72,21 @@ pub trait MemoryControlClient {
 
     /// Exports mental models and matching memories as Markdown (`"memory.export"`).
     async fn memory_export(&self, req: &MemoryExportRequest) -> sdk::Result<MemoryExportResponse>;
+
+    /// Queries a self-contained associative memory graph snapshot (`"memory.graph"`).
+    async fn memory_graph(&self, req: &MemoryGraphRequest) -> sdk::Result<MemoryGraphResponse>;
+
+    /// Lists canonical entities with aliases (`"memory.entity.list"`).
+    async fn memory_entity_list(
+        &self,
+        req: &MemoryEntityListRequest,
+    ) -> sdk::Result<MemoryEntityListResponse>;
+
+    /// Lists tape-anchored L2 episodes ordered newest-first (`"memory.episode.list"`).
+    async fn memory_episode_list(
+        &self,
+        req: &MemoryEpisodeListRequest,
+    ) -> sdk::Result<MemoryEpisodeListResponse>;
 }
 
 impl MemoryControlClient for OMachineClient {
@@ -129,6 +146,24 @@ impl MemoryControlClient for OMachineClient {
 
     async fn memory_export(&self, req: &MemoryExportRequest) -> sdk::Result<MemoryExportResponse> {
         call_typed(self, CONTROL_EXPORT, req).await
+    }
+
+    async fn memory_graph(&self, req: &MemoryGraphRequest) -> sdk::Result<MemoryGraphResponse> {
+        call_typed(self, CONTROL_GRAPH, req).await
+    }
+
+    async fn memory_entity_list(
+        &self,
+        req: &MemoryEntityListRequest,
+    ) -> sdk::Result<MemoryEntityListResponse> {
+        call_typed(self, CONTROL_ENTITY_LIST, req).await
+    }
+
+    async fn memory_episode_list(
+        &self,
+        req: &MemoryEpisodeListRequest,
+    ) -> sdk::Result<MemoryEpisodeListResponse> {
+        call_typed(self, CONTROL_EPISODE_LIST, req).await
     }
 }
 

@@ -31,6 +31,7 @@ use crate::backend::sqlite_cold::{
     propagate_observation_provenance_tx, record_rejected_entity_pairs_tx, save_mental_model_tx,
     seed_default_mental_models,
 };
+use crate::backend::sqlite_viz::{list_entities_sync, list_episodes_sync, query_graph_sync};
 use crate::backend::tokenize::{normalize_alias, normalize_content, tokenize_for_fts};
 use crate::backend::{
     BackendHealth, BackendStats, Bm25Hit, CandidateQueryOpts, EmbeddingBackfillItem,
@@ -40,9 +41,10 @@ use crate::backend::{
 use crate::bank::{bank_pattern_matches, validate_bank_path, validate_bank_pattern};
 use crate::contract::{
     BankAclRule, BankPermission, BankSummary, EdgeKind, EntitySummary, EpisodeRecord,
-    MAX_MEMORY_CONTENT_BYTES, MemoryAclSetRequest, MemoryDetail, MemoryEdgeRecord, MemoryError,
-    MemoryKind, MemoryListRequest, MemoryListResponse, MemoryOrigin, MemoryRecord,
-    MentalModelRecord, Result,
+    MAX_MEMORY_CONTENT_BYTES, MemoryAclSetRequest, MemoryDetail, MemoryEdgeRecord,
+    MemoryEntityListRequest, MemoryEntityListResponse, MemoryEpisodeListRequest,
+    MemoryEpisodeListResponse, MemoryError, MemoryGraphRequest, MemoryGraphResponse, MemoryKind,
+    MemoryListRequest, MemoryListResponse, MemoryOrigin, MemoryRecord, MentalModelRecord, Result,
 };
 use crate::embed::{EmbeddingCalibration, decode_f32_le, dot_product, encode_f32_le, l2_normalize};
 use crate::util::{enforce_file_0600, ensure_dir_0700};
@@ -1164,6 +1166,36 @@ impl MemoryBackend for SqliteBackend {
             list_memories_for_bank_pattern_sync(conn, &pattern, include_historical, limit)
         })
         .await
+    }
+
+    async fn query_graph(&self, req: &MemoryGraphRequest) -> Result<MemoryGraphResponse> {
+        if let Some(ref bank) = req.bank {
+            validate_bank_pattern(bank)?;
+        }
+        let req_owned = req.clone();
+        self.read_with(move |conn| query_graph_sync(conn, &req_owned))
+            .await
+    }
+
+    async fn list_entities(
+        &self,
+        req: &MemoryEntityListRequest,
+    ) -> Result<MemoryEntityListResponse> {
+        if let Some(ref bank) = req.bank {
+            validate_bank_pattern(bank)?;
+        }
+        let req_owned = req.clone();
+        self.read_with(move |conn| list_entities_sync(conn, &req_owned))
+            .await
+    }
+
+    async fn list_episodes(
+        &self,
+        req: &MemoryEpisodeListRequest,
+    ) -> Result<MemoryEpisodeListResponse> {
+        let req_owned = req.clone();
+        self.read_with(move |conn| list_episodes_sync(conn, &req_owned))
+            .await
     }
 }
 
@@ -2293,7 +2325,7 @@ fn load_episode_by_id_sync(conn: &mut Connection, id: &str) -> Result<Option<Epi
     .map_err(|err| MemoryError::Storage(format!("load episode '{id}': {err}")))
 }
 
-fn decode_episode_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EpisodeRecord> {
+pub(super) fn decode_episode_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EpisodeRecord> {
     let bot_raw: Option<String> = row.get(2)?;
     let chan_raw: Option<String> = row.get(3)?;
     let start_id: i64 = row.get(4)?;
