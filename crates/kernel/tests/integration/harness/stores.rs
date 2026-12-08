@@ -439,12 +439,18 @@ impl EventStore for TestEventStore {
                 return Ok(AppendOutcome::Duplicate(existing.clone()));
             }
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let idempotency_key = proto::event::expose_event_idempotency_key(
+                &draft.stream,
+                draft.source.as_ref(),
+                Some(idem_key.as_str()),
+            );
             let created = Event {
                 id,
                 stream: draft.stream,
                 source: draft.source,
                 kind: draft.kind,
                 interrupted: draft.interrupted,
+                idempotency_key,
                 created_at: self.clock.now_ms(),
             };
             state.idempotency.insert(dedup_key, created.clone());
@@ -459,6 +465,7 @@ impl EventStore for TestEventStore {
             source: draft.source,
             kind: draft.kind,
             interrupted: draft.interrupted,
+            idempotency_key: None,
             created_at: self.clock.now_ms(),
         };
         state.events.push(created.clone());

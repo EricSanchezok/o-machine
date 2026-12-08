@@ -383,11 +383,8 @@ async fn max_duration_enforces_during_heartbeating_tool_and_aborted_step_records
         .bots()
         .spawn(
             &kernel::bot::BotSender::foreground(),
-            "budget-bot".to_owned(),
-            "Duration test".to_owned(),
-            None,
-            Some(vec![Part::text("Run until budget expires")]),
-            None,
+            proto::control::BotSpawnRequest::new("budget-bot", "Duration test")
+                .with_parts(vec![Part::text("Run until budget expires")]),
         )
         .await?;
     h.wait_until_bots_idle().await;
@@ -430,11 +427,8 @@ async fn max_duration_enforces_during_heartbeating_tool_and_aborted_step_records
         .bots()
         .spawn(
             &kernel::bot::BotSender::foreground(),
-            "stop-usage".to_owned(),
-            "Stop usage test".to_owned(),
-            None,
-            Some(vec![Part::text("Start slow inference")]),
-            None,
+            proto::control::BotSpawnRequest::new("stop-usage", "Stop usage test")
+                .with_parts(vec![Part::text("Start slow inference")]),
         )
         .await?;
     started.notified().await;
@@ -481,11 +475,8 @@ async fn late_arrivals_preserve_messages_and_enforce_token_budget() -> TestResul
         .bots()
         .spawn(
             &kernel::bot::BotSender::foreground(),
-            "late-ok".to_owned(),
-            "Late arrival ok".to_owned(),
-            None,
-            Some(vec![Part::text("First task")]),
-            None,
+            proto::control::BotSpawnRequest::new("late-ok", "Late arrival ok")
+                .with_parts(vec![Part::text("First task")]),
         )
         .await?;
     started.notified().await;
@@ -533,11 +524,8 @@ async fn late_arrivals_over_token_budget_preserve_mail_before_guardrail_halt() -
         .bots()
         .spawn(
             &kernel::bot::BotSender::foreground(),
-            "late-breach".to_owned(),
-            "Late arrival breach".to_owned(),
-            None,
-            Some(vec![Part::text("Initial task")]),
-            None,
+            proto::control::BotSpawnRequest::new("late-breach", "Late arrival breach")
+                .with_parts(vec![Part::text("Initial task")]),
         )
         .await?;
     started2.notified().await;

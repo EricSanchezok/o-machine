@@ -27,6 +27,7 @@ use host::extension::{OMACHINE_ENV_PREFIX, SAFE_CHILD_BASELINE_ENV_KEYS};
 use host::fs::verify_secret_file_permissions;
 use host::theme::{ColorMode, detect_color_mode_from};
 use oracle::ModelCatalog;
+use proto::ReasoningEffort;
 use proto::extension::is_forbidden_pass_env_key;
 use zeroize::Zeroize as _;
 
@@ -78,6 +79,10 @@ pub const OMACHINE_DEFAULT_MODEL: &str = "OMACHINE_DEFAULT_MODEL";
 pub const OMACHINE_BOT_MODEL: &str = "OMACHINE_BOT_MODEL";
 /// Overrides `[kernel].utility_model` (empty string clears override).
 pub const OMACHINE_UTILITY_MODEL: &str = "OMACHINE_UTILITY_MODEL";
+/// Overrides `[kernel].default_reasoning_effort` (`off|low|medium|high|max`; empty clears override).
+pub const OMACHINE_DEFAULT_REASONING_EFFORT: &str = "OMACHINE_DEFAULT_REASONING_EFFORT";
+/// Overrides `[kernel].bot_reasoning_effort` (`off|low|medium|high|max`; empty clears override).
+pub const OMACHINE_BOT_REASONING_EFFORT: &str = "OMACHINE_BOT_REASONING_EFFORT";
 /// Overrides `[kernel].telemetry_retention_days` (`90` default; `0` disables pruning).
 pub const OMACHINE_TELEMETRY_RETENTION_DAYS: &str = "OMACHINE_TELEMETRY_RETENTION_DAYS";
 /// Overrides `[oracle].discover_from_env` (`true`/`false`/`1`/`0`).
@@ -220,6 +225,20 @@ pub const ENV_SPECS: &[EnvVarSpec] = &[
         default_hint: "<default_model>",
         sensitive: false,
         description: "Lightweight utility model route/ID (empty clears override)",
+    },
+    EnvVarSpec {
+        name: OMACHINE_DEFAULT_REASONING_EFFORT,
+        scope: "[kernel]",
+        default_hint: "<provider default>",
+        sensitive: false,
+        description: "Default reasoning effort for Foreground turns (off | low | medium | high | max; empty clears)",
+    },
+    EnvVarSpec {
+        name: OMACHINE_BOT_REASONING_EFFORT,
+        scope: "[kernel]",
+        default_hint: "<provider default>",
+        sensitive: false,
+        description: "Default reasoning effort for specialist Bot turns (off | low | medium | high | max; empty clears)",
     },
     EnvVarSpec {
         name: OMACHINE_TELEMETRY_RETENTION_DAYS,
@@ -404,6 +423,14 @@ pub fn apply_env_overrides_from(
         let trimmed = utility_model.trim();
         cfg.kernel.utility_model = (!trimmed.is_empty()).then(|| trimmed.to_owned());
     }
+    if let Some(raw_effort) = lookup(OMACHINE_DEFAULT_REASONING_EFFORT) {
+        cfg.kernel.default_reasoning_effort =
+            parse_env_reasoning_effort(OMACHINE_DEFAULT_REASONING_EFFORT, &raw_effort)?;
+    }
+    if let Some(raw_effort) = lookup(OMACHINE_BOT_REASONING_EFFORT) {
+        cfg.kernel.bot_reasoning_effort =
+            parse_env_reasoning_effort(OMACHINE_BOT_REASONING_EFFORT, &raw_effort)?;
+    }
     if let Some(raw_days) = lookup(OMACHINE_TELEMETRY_RETENTION_DAYS) {
         cfg.kernel.telemetry_retention_days =
             parse_env_u32(OMACHINE_TELEMETRY_RETENTION_DAYS, &raw_days)?;
@@ -461,6 +488,17 @@ fn parse_env_u32(key: &str, raw: &str) -> Result<u32> {
     raw.trim().parse::<u32>().map_err(|err| {
         ServerError::Config(format!("invalid integer '{}' for {key}: {err}", raw.trim()))
     })
+}
+
+fn parse_env_reasoning_effort(key: &str, raw: &str) -> Result<Option<ReasoningEffort>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    trimmed
+        .parse::<ReasoningEffort>()
+        .map(Some)
+        .map_err(|msg| ServerError::Config(format!("invalid {key}: {msg}")))
 }
 
 /// Redacted live status of one detected LLM provider credential.

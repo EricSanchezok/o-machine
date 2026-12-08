@@ -1025,11 +1025,16 @@ async fn verify_ext_config_cli_flow(
     // 1. Install enters NeedsConfig cleanly with `--yes`.
     run_ext_cli(cli_dir_str, &["ext", "install", bundle_str, "--yes"]).await?;
     let detail = target.client.extensions().get("cfgdemo").await?;
-    assert_eq!(
-        detail.summary.state,
-        proto::ExtensionRuntimeState::NeedsConfig
-    );
-    assert_eq!(detail.summary.missing_config, vec!["api_key".to_owned()]);
+    let proto::ExtensionManagement::Supervised {
+        state,
+        missing_config,
+        ..
+    } = &detail.summary.management
+    else {
+        return Err("expected Supervised management for cfgdemo".into());
+    };
+    assert_eq!(*state, proto::ExtensionRuntimeState::NeedsConfig);
+    assert_eq!(*missing_config, vec!["api_key".to_owned()]);
 
     // 2. Inspect, list, and config show (bare `om --json ext config cfgdemo` falls back to show).
     for sub in [
@@ -1080,14 +1085,16 @@ async fn verify_ext_config_cli_flow(
     )
     .await?;
     let after_unset = target.client.extensions().get("cfgdemo").await?;
-    assert_eq!(
-        after_unset.summary.state,
-        proto::ExtensionRuntimeState::NeedsConfig
-    );
-    assert_eq!(
-        after_unset.summary.missing_config,
-        vec!["api_key".to_owned()]
-    );
+    let proto::ExtensionManagement::Supervised {
+        state: unset_state,
+        missing_config: unset_missing,
+        ..
+    } = &after_unset.summary.management
+    else {
+        return Err("expected Supervised management for cfgdemo after unset".into());
+    };
+    assert_eq!(*unset_state, proto::ExtensionRuntimeState::NeedsConfig);
+    assert_eq!(*unset_missing, vec!["api_key".to_owned()]);
 
     // 6. Remove wipes bundle + config + vault.
     run_ext_cli(cli_dir_str, &["ext", "remove", "cfgdemo"]).await

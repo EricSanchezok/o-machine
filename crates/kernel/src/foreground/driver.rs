@@ -244,6 +244,15 @@ impl ForegroundDriver {
         let compaction = self.compactor.load().await?;
         let bot_claims = self.capabilities.bot_group_claims();
         let skills = self.skills.list_summaries();
+        let model_routes: Vec<(String, Option<ModelSpec>)> = self
+            .oracle
+            .route_aliases()
+            .into_iter()
+            .map(|alias| {
+                let spec = self.oracle.model(&alias);
+                (alias, spec)
+            })
+            .collect();
         let active_sources = self.gateway.active_sources();
         let bots_roster = self.bots.roster_snapshot();
         let media_cache_ttl_ms = i64::try_from(cfg.media_cache_ttl.as_millis()).unwrap_or(i64::MAX);
@@ -252,6 +261,7 @@ impl ForegroundDriver {
             model: &model_spec,
             bot_claims: &bot_claims,
             skills: &skills,
+            model_routes: &model_routes,
             static_slots: &cfg.static_slots,
             max_static_bytes: cfg.max_static_slot_bytes,
             compaction: compaction.as_ref(),
@@ -278,8 +288,10 @@ impl ForegroundDriver {
         let foreground_specs = self.capabilities.foreground_capabilities();
         let deps = TurnDeps {
             model: &cfg.default_model,
+            reasoning_effort: cfg.default_reasoning_effort,
             capability_specs: &foreground_specs,
             bot_policy: None,
+            bot_labels: None,
             budget: RunBudget::default(),
             capability_idle_timeout: cfg.capability_idle_timeout,
             stuck_warn_threshold: cfg.stuck_warn_threshold,

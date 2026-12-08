@@ -15,15 +15,18 @@ use om_ext_embodied::{
     BodyBindCerebellumRequest, BodyEvent, BodyExecutePayload, BodyPerceptionFrame,
     BodySafetyLockRequest, BodySkillSpec, BodyStopMode, BodyTransportSpec, BodyUpsertRequest,
     CerebellumProtocol, CerebellumUpsertRequest, DEFAULT_EMBODIED_GROUP, DiscreteOption,
-    EmbodiedControlClient as _, EmbodiedRuntimeConfig, HysteresisDecisionKind, MediaFrameHeader,
-    SessionEmergencyStopRequest, SessionState, SessionTraceRequest, TOOL_ATTACH, TOOL_DETACH,
-    TOOL_LIST_BODIES, TOOL_OBSERVE, TOOL_SET_DIRECTIVE, TOOL_STOP, body_dynamic_group_name,
+    EmbodiedControlClient as _, EmbodiedRuntimeConfig, HysteresisDecisionKind, LABEL_EMBODIED_BODY,
+    MediaFrameHeader, SessionEmergencyStopRequest, SessionState, SessionTraceRequest, TOOL_ATTACH,
+    TOOL_DETACH, TOOL_LIST_BODIES, TOOL_OBSERVE, TOOL_SET_DIRECTIVE, TOOL_STOP,
+    body_dynamic_group_name,
 };
 use proto::capability::{
     CapabilityCall, CapabilitySpec, InterruptPolicy, encode_remote_capability_name,
 };
+use proto::control::BotSpawnRequest;
 use proto::event::{EventKind, Part};
 use proto::signal::SignalEmitRequest;
+use proto::store::BotQuery;
 use serde_json::{Map, json};
 use tempfile::tempdir;
 
@@ -197,11 +200,8 @@ async fn scenario_1_and_2_stale_revision_backpressure_and_hysteresis() -> TestRe
         .bots()
         .spawn(
             &BotSender::Agent(Caller::Foreground),
-            "embodied-pilot".to_owned(),
-            "Drive body_hyst".to_owned(),
-            None,
-            Some(vec![Part::text("Attach and start moving.")]),
-            None,
+            BotSpawnRequest::new("embodied-pilot", "Drive body_hyst")
+                .with_parts(vec![Part::text("Attach and start moving.")]),
         )
         .await?;
     let _ = harness.wait_bot_idle(&bot.id).await?;
@@ -496,11 +496,8 @@ async fn scenario_3_safety_unlock_kill_switch_and_realtime_floor_control() -> Te
         .bots()
         .spawn(
             &BotSender::Agent(Caller::Foreground),
-            "arm-operator".to_owned(),
-            "Control arm_safe".to_owned(),
-            None,
-            Some(vec![Part::text("Attach and try moving.")]),
-            None,
+            BotSpawnRequest::new("arm-operator", "Control arm_safe")
+                .with_parts(vec![Part::text("Attach and try moving.")]),
         )
         .await?;
     let events = harness.wait_bot_idle(&bot.id).await?;
@@ -740,11 +737,8 @@ async fn scenario_4_and_5_dynamic_tools_grace_window_emergency_preemption_and_be
         .bots()
         .spawn(
             &BotSender::Agent(Caller::Foreground),
-            "crafter-bot".to_owned(),
-            "Run crafting workflow".to_owned(),
-            None,
-            Some(vec![Part::text("Attach to craftbot.")]),
-            None,
+            BotSpawnRequest::new("crafter-bot", "Run crafting workflow")
+                .with_parts(vec![Part::text("Attach to craftbot.")]),
         )
         .await?;
     let _ = harness.wait_bot_idle(&bot.id).await?;
@@ -1190,11 +1184,8 @@ async fn scenario_6_multi_cerebellum_failover_stateful_reset_and_none_mode() -> 
         .bots()
         .spawn(
             &BotSender::Agent(Caller::Foreground),
-            "failover-bot".to_owned(),
-            "Verify multi-cerebellum failover".to_owned(),
-            None,
-            Some(vec![Part::text("Attach and run failover test.")]),
-            None,
+            BotSpawnRequest::new("failover-bot", "Verify multi-cerebellum failover")
+                .with_parts(vec![Part::text("Attach and run failover test.")]),
         )
         .await?;
     let _ = harness.wait_bot_idle(&bot.id).await?;
@@ -1368,11 +1359,8 @@ async fn scenario_7_ombf_blobs_bot_close_token_revoke_and_stdio_transport() -> T
         .bots()
         .spawn(
             &BotSender::Agent(Caller::Foreground),
-            "vision-bot".to_owned(),
-            "Observe camera body".to_owned(),
-            None,
-            Some(vec![Part::text("List, attach, and observe with media.")]),
-            None,
+            BotSpawnRequest::new("vision-bot", "Observe camera body")
+                .with_parts(vec![Part::text("List, attach, and observe with media.")]),
         )
         .await?;
     let events = harness.wait_bot_idle(&bot.id).await?;
@@ -1588,11 +1576,8 @@ async fn scenario_8_directive_schema_foreground_isolation_token_revoked_and_cli(
         .bots()
         .spawn(
             &BotSender::Agent(Caller::Foreground),
-            "schema-bot".to_owned(),
-            "Test directive schema".to_owned(),
-            None,
-            Some(vec![Part::text("Attach and set directive.")]),
-            None,
+            BotSpawnRequest::new("schema-bot", "Test directive schema")
+                .with_parts(vec![Part::text("Attach and set directive.")]),
         )
         .await?;
     let events = harness.wait_bot_idle(&bot.id).await?;
@@ -1874,11 +1859,8 @@ async fn scenario_9_normal_domain_tool_resumes_s1_action_chunk_rtc_and_forward_w
         .bots()
         .spawn(
             &BotSender::Agent(Caller::Foreground),
-            "tool-resume-bot".to_owned(),
-            "Run domain tool then directive".to_owned(),
-            None,
-            Some(vec![Part::text("Run ping_sensor then set_directive.")]),
-            None,
+            BotSpawnRequest::new("tool-resume-bot", "Run domain tool then directive")
+                .with_parts(vec![Part::text("Run ping_sensor then set_directive.")]),
         )
         .await?;
     let _ = harness.wait_bot_idle(&bot_a.id).await?;
@@ -1966,11 +1948,8 @@ async fn scenario_9_normal_domain_tool_resumes_s1_action_chunk_rtc_and_forward_w
         .bots()
         .spawn(
             &BotSender::Agent(Caller::Foreground),
-            "rtc-bot".to_owned(),
-            "Run RTC ActionChunk".to_owned(),
-            None,
-            Some(vec![Part::text("Attach rtc_arm and start reach.")]),
-            None,
+            BotSpawnRequest::new("rtc-bot", "Run RTC ActionChunk")
+                .with_parts(vec![Part::text("Attach rtc_arm and start reach.")]),
         )
         .await?;
     let _ = harness.wait_bot_idle(&bot_b.id).await?;
@@ -2202,11 +2181,11 @@ async fn scenario_11_action_chunk_lockstep_alert_halt_and_step_failed_trace() ->
         .bots()
         .spawn(
             &BotSender::Agent(Caller::Foreground),
-            "lockstep-bot".to_owned(),
-            "Verify lockstep action chunking and consecutive alert halts".to_owned(),
-            None,
-            Some(vec![Part::text("Attach lockstep_arm and run task 1.")]),
-            None,
+            BotSpawnRequest::new(
+                "lockstep-bot",
+                "Verify lockstep action chunking and consecutive alert halts",
+            )
+            .with_parts(vec![Part::text("Attach lockstep_arm and run task 1.")]),
         )
         .await?;
     let _ = harness.wait_bot_idle(&bot.id).await?;
@@ -2352,6 +2331,190 @@ async fn scenario_11_action_chunk_lockstep_alert_halt_and_step_failed_trace() ->
 
     body.disconnect().await;
     chunk_server.shutdown().await;
+    harness.shutdown().await;
+    Ok(())
+}
+
+/// Scenario 10:
+/// - `K2` Control Plane `interface == Some("embodied")` reflection over live `control.list`
+/// - `K1` `Bot.labels` (`ext:embodied:body`):
+///   1. Pre-labeled Bot runs `attach{}`, `observe{}`, and `detach{}` with zero `body_id` args
+///   2. Unlabeled Bot `attach(body_id)` projects `ext:embodied:body` queryable via `bot.query`,
+///      and operator detach clears it cleanly
+///   3. Pre-labeled Bot still cannot call `set_directive` before acquiring an exclusive lease
+#[allow(clippy::too_many_lines)]
+#[tokio::test]
+async fn scenario_10_bot_labels_zero_rtt_and_k2_interface_reflection() -> TestResult {
+    let tmp = tempdir()?;
+    let harness = EmbodiedHarness::start(tmp.path(), EmbodiedRuntimeConfig::default()).await?;
+
+    // 1. Live `control.list` must expose `embodied` with `interface == Some("embodied")`.
+    let services = harness.admin.runtime().controls().await?;
+    let embodied_svc = services
+        .iter()
+        .find(|s| s.namespace == "embodied")
+        .ok_or("embodied control service missing from control.list")?;
+    assert_eq!(embodied_svc.interface.as_deref(), Some("embodied"));
+
+    // Register and connect one Body (`label_arm`).
+    harness
+        .admin
+        .embodied_body_upsert(&BodyUpsertRequest {
+            body_id: "label_arm".to_owned(),
+            display_name: Some("Label Test Arm".to_owned()),
+            transport: BodyTransportSpec::ReverseWs,
+            default_cerebellum_id: None,
+            cerebellum_disabled: true,
+            force_require_safety_unlock: false,
+            hysteresis_override: None,
+            max_rate_hz_override: Some(10),
+        })
+        .await?;
+    let tok = harness
+        .admin
+        .embodied_body_token_create("label_arm")
+        .await?;
+    let body = MockWsBody::connect(
+        harness.ws_addr,
+        &tok.bearer_token,
+        make_handshake(
+            "label_arm",
+            false,
+            vec![ActionMode::DiscreteChoice],
+            Vec::new(),
+        ),
+    )
+    .await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            harness
+                .admin
+                .embodied_body_get("label_arm")
+                .await
+                .is_ok_and(|b| b.online)
+        })
+        .await
+    );
+
+    let cap_attach =
+        encode_remote_capability_name(&harness.ext_source, DEFAULT_EMBODIED_GROUP, TOOL_ATTACH);
+    let cap_observe =
+        encode_remote_capability_name(&harness.ext_source, DEFAULT_EMBODIED_GROUP, TOOL_OBSERVE);
+    let cap_detach =
+        encode_remote_capability_name(&harness.ext_source, DEFAULT_EMBODIED_GROUP, TOOL_DETACH);
+    let cap_dir = encode_remote_capability_name(
+        &harness.ext_source,
+        DEFAULT_EMBODIED_GROUP,
+        TOOL_SET_DIRECTIVE,
+    );
+
+    // 2. Pre-labeled Bot invokes `attach{}`, `observe{}`, `detach{}` across sequential turns with zero `body_id` args!
+    harness.oracle.push_turn(vec![CapabilityCall::new(
+        "l1_attach",
+        cap_attach.clone(),
+        json!({}),
+    )]);
+    harness.oracle.push_turn(vec![CapabilityCall::new(
+        "l2_observe",
+        cap_observe,
+        json!({}),
+    )]);
+    harness.oracle.push_turn(vec![CapabilityCall::new(
+        "l3_detach",
+        cap_detach,
+        json!({}),
+    )]);
+    let prelabeled = harness
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::Agent(Caller::Foreground),
+            BotSpawnRequest::new("prelabeled-pilot", "Operate label_arm via Bot.labels")
+                .with_label(LABEL_EMBODIED_BODY, "label_arm")
+                .with_parts(vec![Part::text("Attach, observe, then detach.")]),
+        )
+        .await?;
+    let pre_events = harness.wait_bot_idle(&prelabeled.id).await?;
+    for cid in ["l1_attach", "l2_observe", "l3_detach"] {
+        assert!(
+            pre_events.iter().any(|e| matches!(
+                &e.kind,
+                EventKind::CapabilityResult { call_id, is_error: false, .. } if call_id == cid
+            )),
+            "pre-labeled zero-arg tool '{cid}' must succeed"
+        );
+    }
+    let post_detach_bot = harness
+        .admin
+        .bots()
+        .get(&prelabeled.id)
+        .await?
+        .ok_or("prelabeled bot missing")?;
+    assert!(
+        !post_detach_bot.labels.contains_key(LABEL_EMBODIED_BODY),
+        "detach must clear ext:embodied:body label"
+    );
+
+    // 3. Unlabeled Bot attaches explicitly -> `ext:embodied:body` projected & queryable via `bot.query`,
+    //    then cleared cleanly on operator force-detach.
+    harness.oracle.push_turn(vec![CapabilityCall::new(
+        "u1_attach",
+        cap_attach,
+        json!({ "body_id": "label_arm" }),
+    )]);
+    let unlabeled = harness
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::Agent(Caller::Foreground),
+            BotSpawnRequest::new("dynamic-pilot", "Attach dynamically")
+                .with_parts(vec![Part::text("Attach label_arm.")]),
+        )
+        .await?;
+    let _ = harness.wait_bot_idle(&unlabeled.id).await?;
+
+    let query = BotQuery {
+        labels: BTreeMap::from([(LABEL_EMBODIED_BODY.to_owned(), "label_arm".to_owned())]),
+        ..Default::default()
+    };
+    let found = harness.admin.bots().query(&query).await?;
+    assert_eq!(found.items.len(), 1);
+    assert_eq!(found.items[0].id, unlabeled.id);
+
+    let detached = harness.admin.embodied_session_detach("label_arm").await?;
+    assert_eq!(detached.state, SessionState::Detached);
+    let after_op_detach = harness.admin.bots().query(&query).await?;
+    assert!(
+        after_op_detach.items.is_empty(),
+        "operator detach must clear projected ext:embodied:body label"
+    );
+
+    // 4. Exclusive safety boundary: a pre-labeled Bot CANNOT execute `set_directive` without `attach`.
+    harness.oracle.push_turn(vec![CapabilityCall::new(
+        "s1_no_lease",
+        cap_dir,
+        json!({ "intent": "move without attaching" }),
+    )]);
+    let spoof = harness
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::Agent(Caller::Foreground),
+            BotSpawnRequest::new("unattached-labeled", "Verify lease boundary")
+                .with_label(LABEL_EMBODIED_BODY, "label_arm")
+                .with_parts(vec![Part::text("Try set_directive without attach.")]),
+        )
+        .await?;
+    let spoof_events = harness.wait_bot_idle(&spoof.id).await?;
+    assert!(
+        spoof_events.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::CapabilityResult { call_id, is_error: true, .. } if call_id == "s1_no_lease"
+        )),
+        "Bot.labels alone must never bypass exclusive SessionCoordinator lease"
+    );
+
+    body.disconnect().await;
     harness.shutdown().await;
     Ok(())
 }

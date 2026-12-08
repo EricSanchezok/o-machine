@@ -5,9 +5,8 @@
 //! Hot configuration (`config.*`) and runtime inventory (`model.*`, `capability.*`, `hook.*`)
 //! domain sub-clients.
 
-use proto::control::{CapabilitySnapshot, ControlServiceSummary};
+use proto::control::{CapabilitySnapshot, ControlServiceSummary, ModelSnapshot};
 use proto::hook::HookSummary;
-use proto::oracle::ModelSpec;
 use proto::runtime::{RuntimeConfigPatch, RuntimeConfigView};
 use serde_json::json;
 
@@ -41,10 +40,10 @@ impl ConfigApi<'_> {
 pub struct RuntimeApi<'a>(pub(super) &'a OMachineClient);
 
 impl RuntimeApi<'_> {
-    /// Lists configured models exposed by the server's `Oracle` (`"model.list"`).
-    pub async fn models(&self) -> Result<Vec<ModelSpec>> {
+    /// Lists configured models and logical route aliases exposed by the server's `Oracle` (`"model.list"`).
+    pub async fn models(&self) -> Result<ModelSnapshot> {
         let payload = self.0.control_ok("model.list", json!({})).await?;
-        decode_field("model.list", payload, "models")
+        decode_value("model.list", payload)
     }
 
     /// Lists online capabilities and Stage-1 Foreground group claims (`"capability.list"`).

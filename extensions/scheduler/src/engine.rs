@@ -1469,13 +1469,12 @@ impl SchedulerEngine {
                     in_roster: false,
                 };
                 let instance_name = format!("{name}-{}", job.run_count + 1);
-                let req = BotSpawnRequest {
-                    name: instance_name,
-                    role: role.clone(),
-                    instructions: instructions.clone(),
-                    parts: Some(vec![Part::text(text)]),
-                    policy: Some(policy),
-                };
+                let mut req = BotSpawnRequest::new(instance_name, role.clone())
+                    .with_parts(vec![Part::text(text)])
+                    .with_policy(policy);
+                if let Some(inst) = instructions.clone() {
+                    req = req.with_instructions(inst);
+                }
                 let bot = self
                     .omachine
                     .bots()

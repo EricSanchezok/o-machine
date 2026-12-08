@@ -11,7 +11,7 @@ use std::fmt;
 
 use proto::capability::{CapabilitySpec, is_valid_group_name, sanitize_group_segment};
 use proto::event::Priority;
-use proto::{BotId, Map, Value};
+use proto::{BotId, Map, ReasoningEffort, Value};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -25,6 +25,9 @@ pub const DEFAULT_EMBODIED_GROUP: &str = "body";
 pub const BODY_PROTOCOL_VERSION: &str = "om-body/0-alpha";
 /// `BeforeInfer` hook identifier injecting compact bound-body telemetry into `Zone 3A`.
 pub const HOOK_EMBODIED_STATE: &str = "embodied_state";
+/// Extension-namespaced `Bot.labels` coordinate key (`ext:embodied:body`) binding a specialist
+/// `Bot` to a default/active `Body` ID for zero-RTT tool resolution and `BotStore::query` discovery.
+pub const LABEL_EMBODIED_BODY: &str = "ext:embodied:body";
 /// Default `BeforeInfer` hook timeout in milliseconds.
 pub const DEFAULT_BEFORE_INFER_TIMEOUT_MS: u64 = 100;
 /// Hard UTF-8 byte ceiling on `BeforeInfer` `Zone 3A` injection (`2 KiB`).
@@ -367,9 +370,9 @@ pub struct CerebellumSpec {
     /// Optional `max_tokens` cap for `openai_structured` (default `96`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
-    /// Optional `reasoning_effort` hint for `openai_structured` (e.g. `"none"` or `"minimal"`).
+    /// Optional normalized `reasoning_effort` hint for `openai_structured`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning_effort: Option<String>,
+    pub reasoning_effort: Option<ReasoningEffort>,
     /// Optional fallback Cerebellum ID used when this endpoint trips the circuit breaker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_id: Option<String>,
@@ -445,9 +448,9 @@ pub struct CerebellumUpsertRequest {
     /// Optional `max_tokens` for `openai_structured`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
-    /// Optional `reasoning_effort` for `openai_structured`.
+    /// Optional normalized `reasoning_effort` for `openai_structured`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning_effort: Option<String>,
+    pub reasoning_effort: Option<ReasoningEffort>,
     /// Optional fallback Cerebellum ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_id: Option<String>,
@@ -1759,11 +1762,12 @@ pub struct ListBodiesToolArgs {
 }
 
 /// Arguments for `attach`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AttachToolArgs {
-    /// Target Body identifier.
-    pub body_id: String,
+    /// Target Body identifier (optional when the Bot carries `ext:embodied:body`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_id: Option<String>,
     /// Optional explicit Cerebellum binding for this session (`"none"` forces Brain-only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cerebellum_id: Option<String>,

@@ -11,6 +11,7 @@ use std::fmt;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use host::theme::{ColorMode, print_json};
+use proto::ReasoningEffort;
 use sdk::OMachineClient;
 use sdk::cli::ExtensionCliTarget;
 
@@ -221,6 +222,33 @@ impl From<CliActionMode> for ActionMode {
     }
 }
 
+/// Normalized reasoning effort choice for `om embodied cerebellum add --reasoning-effort`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliReasoningEffort {
+    /// Disable extended reasoning / thinking.
+    Off,
+    /// Light reasoning effort.
+    Low,
+    /// Balanced reasoning effort.
+    Medium,
+    /// Deep reasoning effort.
+    High,
+    /// Maximum reasoning budget supported by the target model.
+    Max,
+}
+
+impl From<CliReasoningEffort> for ReasoningEffort {
+    fn from(value: CliReasoningEffort) -> Self {
+        match value {
+            CliReasoningEffort::Off => Self::Off,
+            CliReasoningEffort::Low => Self::Low,
+            CliReasoningEffort::Medium => Self::Medium,
+            CliReasoningEffort::High => Self::High,
+            CliReasoningEffort::Max => Self::Max,
+        }
+    }
+}
+
 /// Arguments for `om embodied cerebellum add` (manual redacted `Debug`).
 #[derive(Args)]
 pub struct CerebellumAddArgs {
@@ -259,9 +287,9 @@ pub struct CerebellumAddArgs {
     /// Optional `max_tokens` for `openai-structured`.
     #[arg(long)]
     pub max_tokens: Option<u32>,
-    /// Optional `reasoning_effort` hint.
-    #[arg(long)]
-    pub reasoning_effort: Option<String>,
+    /// Optional normalized `reasoning_effort` hint (`off`, `low`, `medium`, `high`, `max`).
+    #[arg(long, value_enum)]
+    pub reasoning_effort: Option<CliReasoningEffort>,
     /// Optional fallback Cerebellum ID.
     #[arg(long)]
     pub fallback: Option<String>,
@@ -404,7 +432,7 @@ async fn dispatch_cerebellum(
                 stateful_session: args.stateful,
                 timeout_ms: args.timeout_ms,
                 max_tokens: args.max_tokens,
-                reasoning_effort: args.reasoning_effort,
+                reasoning_effort: args.reasoning_effort.map(Into::into),
                 fallback_id: args.fallback,
                 api_key: resolved_api_key,
                 clear_api_key: false,

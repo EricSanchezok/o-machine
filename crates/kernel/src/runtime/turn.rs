@@ -9,11 +9,13 @@
 //! [`super::recovery::infer_with_recovery`] healing, `StuckDetector` doom-loop guardrails, and
 //! `final_response && inbox.is_empty()` exit.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use proto::ReasoningEffort;
 use proto::capability::{CapabilityCall, CapabilitySpec};
 use proto::event::{AssistantTurn, Event, EventKind, Part, Source};
 use proto::policy::BotPolicy;
@@ -112,8 +114,10 @@ pub(crate) enum TurnOutcome {
 /// Shared execution dependencies for [`run_turn`].
 pub(crate) struct TurnDeps<'a> {
     pub(crate) model: &'a str,
+    pub(crate) reasoning_effort: Option<ReasoningEffort>,
     pub(crate) capability_specs: &'a [CapabilitySpec],
     pub(crate) bot_policy: Option<&'a BotPolicy>,
+    pub(crate) bot_labels: Option<&'a Arc<BTreeMap<String, String>>>,
     pub(crate) budget: RunBudget,
     pub(crate) capability_idle_timeout: Duration,
     pub(crate) stuck_warn_threshold: usize,
@@ -317,6 +321,7 @@ async fn run_and_commit_calls<H: TurnHost>(
             clock: deps.clock,
             metrics: deps.metrics,
             bot_policy: deps.bot_policy,
+            bot_labels: deps.bot_labels,
             idle_timeout: deps.capability_idle_timeout,
             max_inline_bytes: deps.max_inline_bytes,
         },

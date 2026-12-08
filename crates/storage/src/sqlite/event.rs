@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use kernel::Clock;
 use kernel::Result;
 use kernel::store::{AppendOutcome, EventStore, NewEvent, Timeline};
-use proto::event::{Event, EventKind, Source};
+use proto::event::{Event, EventKind, Source, expose_event_idempotency_key};
 use rusqlite::{OptionalExtension as _, Row, params};
 
 use crate::sqlite::codec::{
@@ -62,7 +62,7 @@ impl EventStore for SqliteEventStore {
                 if let Some(idem_key) = event.idempotency_key.as_deref() {
                     let existing = tx
                         .query_row(
-                            "SELECT id, stream_kind, stream_key, source_json, kind_json, interrupted, created_at
+                            "SELECT id, stream_kind, stream_key, source_json, kind_json, interrupted, idempotency_key, created_at
                              FROM events
                              WHERE stream_kind = ?1 AND stream_key = ?2 AND idempotency_key = ?3",
                             params![stream_kind, stream_key, idem_key],
@@ -86,19 +86,25 @@ impl EventStore for SqliteEventStore {
                         source_json,
                         kind_json,
                         i64::from(event.interrupted),
-                        event.idempotency_key,
+                        event.idempotency_key.as_deref(),
                         created_at,
                     ],
                 )
                 .map_err(|err| map_sqlite_err("insert event", &err))?;
 
                 let id = i64_to_u64_sat(tx.last_insert_rowid());
+                let idempotency_key = expose_event_idempotency_key(
+                    &event.stream,
+                    event.source.as_ref(),
+                    event.idempotency_key.as_deref(),
+                );
                 Ok(AppendOutcome::Created(Event {
                     id,
                     stream: event.stream,
                     source: event.source,
                     kind: event.kind,
                     interrupted: event.interrupted,
+                    idempotency_key,
                     created_at,
                 }))
             })
@@ -148,7 +154,7 @@ impl EventStore for SqliteEventStore {
             .read(move |conn| {
                 let mut stmt = conn
                     .prepare_cached(
-                        "SELECT id, stream_kind, stream_key, source_json, kind_json, interrupted, created_at
+                        "SELECT id, stream_kind, stream_key, source_json, kind_json, interrupted, idempotency_key, created_at
                          FROM events
                          WHERE stream_kind = ?1 AND stream_key = ?2 AND id > ?3
                          ORDER BY id ASC
@@ -180,7 +186,7 @@ impl EventStore for SqliteEventStore {
                     let before = u64_to_i64_sat(bound);
                     let mut stmt = conn
                         .prepare_cached(
-                            "SELECT id, stream_kind, stream_key, source_json, kind_json, interrupted, created_at
+                            "SELECT id, stream_kind, stream_key, source_json, kind_json, interrupted, idempotency_key, created_at
                              FROM events
                              WHERE stream_kind = ?1 AND stream_key = ?2 AND id < ?3
                              ORDER BY id DESC
@@ -191,7 +197,7 @@ impl EventStore for SqliteEventStore {
                 } else {
                     let mut stmt = conn
                         .prepare_cached(
-                            "SELECT id, stream_kind, stream_key, source_json, kind_json, interrupted, created_at
+                            "SELECT id, stream_kind, stream_key, source_json, kind_json, interrupted, idempotency_key, created_at
                              FROM events
                              WHERE stream_kind = ?1 AND stream_key = ?2
                              ORDER BY id DESC
@@ -226,7 +232,7 @@ impl EventStore for SqliteEventStore {
             .read(move |conn| {
                 let mut stmt = conn
                     .prepare_cached(
-                        "SELECT id, stream_kind, stream_key, source_json, kind_json, interrupted, created_at
+                        "SELECT id, stream_kind, stream_key, source_json, kind_json, interrupted, idempotency_key, created_at
                          FROM events
                          WHERE stream_kind = ?1 AND stream_key = ?2 AND id >= ?3 AND id <= ?4
                          ORDER BY id ASC
@@ -246,6 +252,7 @@ struct RawEventRow {
     source_json: Option<String>,
     kind_json: String,
     interrupted: i64,
+    idempotency_key: Option<String>,
     created_at: i64,
 }
 
@@ -260,12 +267,15 @@ impl RawEventRow {
             .map_err(|err| map_json_err("deserialize event source", &err))?;
         let kind: EventKind = serde_json::from_str(&self.kind_json)
             .map_err(|err| map_json_err("deserialize event kind", &err))?;
+        let idempotency_key =
+            expose_event_idempotency_key(&stream, source.as_ref(), self.idempotency_key.as_deref());
         Ok(Event {
             id: i64_to_u64_sat(self.id),
             stream,
             source,
             kind,
             interrupted: self.interrupted != 0,
+            idempotency_key,
             created_at: self.created_at,
         })
     }
@@ -279,7 +289,8 @@ fn read_event_row(row: &Row<'_>) -> rusqlite::Result<RawEventRow> {
         source_json: row.get(3)?,
         kind_json: row.get(4)?,
         interrupted: row.get(5)?,
-        created_at: row.get(6)?,
+        idempotency_key: row.get(6)?,
+        created_at: row.get(7)?,
     })
 }
 

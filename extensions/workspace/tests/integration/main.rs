@@ -43,7 +43,7 @@ use proto::capability::{CapabilityCall, encode_remote_capability_name};
 use proto::event::{AssistantTurn, BlobData, EventKind, Part, Priority, Source};
 use proto::signal::{SignalFilter, SignalTopic};
 use proto::skill::{SkillPutFile, SkillPutRequest};
-use proto::wire::{EXTENSION_PROTOCOL_VERSION, ExtensionRegistration};
+use proto::wire::ExtensionRegistration;
 use proto::{
     Actor, BlobId, BotId, ExtensionId, ExtensionPermissions, SourceId, SyscallScope, UpcallKind,
 };
@@ -663,16 +663,11 @@ impl SidecarE2eHarness {
             limits: test_limits(),
         })?);
 
-        let registration = ExtensionRegistration {
-            protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
-            source: Source::new(sidecar_source.clone(), "extension"),
-            capability_groups: manager.capability_groups(),
-            skills: Vec::new(),
-            hooks: Vec::new(),
-            signal_filter: Some(SignalFilter::topics([SignalTopic::Bots])),
-            signal_specs: Vec::new(),
-            control_services: manager.control_services(),
-        };
+        let registration =
+            ExtensionRegistration::new(Source::new(sidecar_source.clone(), "extension"))
+                .with_capability_groups(manager.capability_groups())
+                .with_signal_filter(SignalFilter::topics([SignalTopic::Bots]))
+                .with_control_services(manager.control_services());
         let ext_client = ExtensionClient::connect(sidecar_client, registration);
         let ext_shutdown = CancelToken::new();
         let ext_shutdown_bg = ext_shutdown.clone();
@@ -818,11 +813,11 @@ async fn extension_plane_e2e_multi_mount_blob_pipeline_bot_ownership_and_close_r
         .bots()
         .spawn(
             &BotSender::Agent(Caller::Foreground),
-            "ws-bot-a".to_owned(),
-            "Process CSV and start background server A".to_owned(),
-            None,
-            Some(vec![Part::text("Run the workspace pipeline now.")]),
-            None,
+            proto::control::BotSpawnRequest::new(
+                "ws-bot-a",
+                "Process CSV and start background server A",
+            )
+            .with_parts(vec![Part::text("Run the workspace pipeline now.")]),
         )
         .await?;
     let events_a = h.wait_bot_idle(&bot_a.id).await?;
@@ -868,11 +863,8 @@ async fn verify_bot_close_reaping(h: &SidecarE2eHarness, primary_bot_id: &BotId)
         .bots()
         .spawn(
             &BotSender::Agent(Caller::Foreground),
-            "ws-bot-b".to_owned(),
-            "Start background server B".to_owned(),
-            None,
-            Some(vec![Part::text("Start server B.")]),
-            None,
+            proto::control::BotSpawnRequest::new("ws-bot-b", "Start background server B")
+                .with_parts(vec![Part::text("Start server B.")]),
         )
         .await?;
     let ws_ctrl = WorkspaceControlClient::default_namespace(&h.admin);
@@ -1193,19 +1185,14 @@ impl SkillWorkspaceNode {
             control_namespace: spec.control_namespace,
             limits: test_limits(),
         })?);
-        let registration = ExtensionRegistration {
-            protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
-            source: Source::new(spec.source_id.clone(), "extension"),
-            capability_groups: manager.capability_groups(),
-            skills: Vec::new(),
-            hooks: Vec::new(),
-            signal_filter: Some(SignalFilter::topics([
-                SignalTopic::Skills,
-                SignalTopic::Bots,
-            ])),
-            signal_specs: Vec::new(),
-            control_services: manager.control_services(),
-        };
+        let registration =
+            ExtensionRegistration::new(Source::new(spec.source_id.clone(), "extension"))
+                .with_capability_groups(manager.capability_groups())
+                .with_signal_filter(SignalFilter::topics([
+                    SignalTopic::Skills,
+                    SignalTopic::Bots,
+                ]))
+                .with_control_services(manager.control_services());
         let ext_client = ExtensionClient::connect(client, registration);
         let shutdown = CancelToken::new();
         let shutdown_bg = shutdown.clone();
@@ -1284,11 +1271,7 @@ impl BotToolDriver {
             .bots()
             .spawn(
                 &BotSender::Agent(Caller::Foreground),
-                "skill-e2e-bot".to_owned(),
-                "Workspace skill E2E runner".to_owned(),
-                None,
-                None,
-                None,
+                proto::control::BotSpawnRequest::new("skill-e2e-bot", "Workspace skill E2E runner"),
             )
             .await?;
         Ok(Self {
@@ -2021,11 +2004,11 @@ async fn pull_blob_returns_path_violation_before_network_and_maps_missing_blob_t
         .bots()
         .spawn(
             &BotSender::Agent(Caller::Foreground),
-            "ws-err-bot".to_owned(),
-            "Verify workspace semantic error codes".to_owned(),
-            None,
-            Some(vec![Part::text("check errors")]),
-            None,
+            proto::control::BotSpawnRequest::new(
+                "ws-err-bot",
+                "Verify workspace semantic error codes",
+            )
+            .with_parts(vec![Part::text("check errors")]),
         )
         .await?;
     let _ = h.wait_bot_idle(&bot.id).await?;

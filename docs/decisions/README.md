@@ -88,4 +88,5 @@ A decision starts `Proposed`. Once implemented, its status becomes `Accepted` an
 - [0018 — Orthogonal `event.append` with Turn-boundary locking and first-class `Signal::TokenRevoked`](0018-passive-event-append-and-token-revocation-signals.md)
 - [0019 — Unified semantic capability error architecture](0019-semantic-capability-error-architecture.md)
 - [0020 — Standalone `extensions/scheduler` architecture: event-driven SQLite engine, exposure-split tools, default-ON proactive Heartbeat, and full-client Control API](0020-scheduler-extension-architecture.md)
+- [0021 — Pure-kernel primitives: `Bot.labels`, kernel-owned single-track `ext.*` with `ExtensionSupervisor`, exhaustive `ReasoningEffort` & `route_aliases`, and normalized `Event.idempotency_key`](0021-core-primitives-labels-ext-directory-and-reasoning.md)
 - [0022 — Standalone `extensions/embodied` architecture: remote API-first Cerebellum registry, domain-agnostic Body Protocol (`om-body/0-alpha`), dynamic per-Body capability groups, and zero-prior dual-brain coordination](0022-embodied-extension-architecture.md)

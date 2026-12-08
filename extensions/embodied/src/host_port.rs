@@ -5,6 +5,7 @@
 //! Internal host-boundary port (`EmbodiedHostPort`) decoupling `CerebellumRegistry`,
 //! `BodyRegistry`, and `SessionCoordinator` cleanly from `oms` transport internals.
 
+use std::collections::BTreeMap;
 use std::sync::RwLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -15,11 +16,12 @@ use proto::control::{BotTalkReceipt, BotTalkRequest};
 use proto::event::{BlobData, Part, Priority};
 use proto::signal::SignalEmitRequest;
 use proto::skill::RemoteSkillSpec;
+use proto::store::BotPatch;
 use proto::{BlobId, BotId, SourceId, Value};
 use sdk::{CancelToken, ExtensionSender, OMachineClient};
 
 use crate::blob_bridge::{BlobBridge, UploadedBlob};
-use crate::contract::{EmbodiedError, Result};
+use crate::contract::{EmbodiedError, LABEL_EMBODIED_BODY, Result};
 
 /// Async host-boundary port used by all `om-ext-embodied` subsystems.
 #[async_trait]
@@ -49,6 +51,9 @@ pub(crate) trait EmbodiedHostPort: Send + Sync + 'static {
         priority: Priority,
         idempotency_key: Option<String>,
     ) -> Result<BotTalkReceipt>;
+
+    /// Projects or clears `ext:embodied:body` on a specialist `Bot` (`bot.patch`, best-effort).
+    async fn patch_bot_body_label(&self, bot_id: &BotId, body_id: Option<&str>) -> Result<()>;
 
     /// Emits a custom `embodied.*` signal on `SignalBus` (`signal.emit`).
     async fn emit_signal(&self, name: &str, payload: Value) -> Result<()>;
@@ -173,6 +178,19 @@ impl EmbodiedHostPort for GatewayEmbodiedHostPort {
             })
             .await
             .map_err(|err| EmbodiedError::Transport(format!("bot.talk '{bot_id}' failed: {err}")))
+    }
+
+    async fn patch_bot_body_label(&self, bot_id: &BotId, body_id: Option<&str>) -> Result<()> {
+        let patch = BotPatch {
+            labels: BTreeMap::from([(LABEL_EMBODIED_BODY.to_owned(), body_id.map(str::to_owned))]),
+            ..Default::default()
+        };
+        self.omachine
+            .bots()
+            .patch(bot_id, &patch)
+            .await
+            .map(|_| ())
+            .map_err(|err| EmbodiedError::Transport(format!("bot.patch '{bot_id}' failed: {err}")))
     }
 
     async fn emit_signal(&self, name: &str, payload: Value) -> Result<()> {

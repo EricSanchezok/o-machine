@@ -6,19 +6,78 @@
 mod client_ui_tests {
     use std::collections::BTreeMap;
 
-    use clap::CommandFactory as _;
+    use clap::{CommandFactory as _, Parser as _};
     use host::theme::ColorMode;
-    use om_ext_embodied::cli::{EmbodiedCli, ui};
+    use om_ext_embodied::cli::{
+        CerebellumCommand, CliReasoningEffort, EmbodiedCli, EmbodiedCommand, ui,
+    };
     use om_ext_embodied::{
         ActionMode, BodyListResponse, BodyTokenCreateResponse, CerebellumListResponse,
         CerebellumProtocol, CerebellumTestReport, EmbodiedStatusReport, HysteresisDecisionKind,
         SessionListResponse, SessionSnapshot, SessionState, SessionTraceEntry,
         SessionTraceResponse,
     };
+    use proto::ReasoningEffort;
 
     #[test]
     fn clap_cli_command_tree_has_no_flag_conflicts() {
         EmbodiedCli::command().debug_assert();
+    }
+
+    #[test]
+    fn cli_cerebellum_add_parses_canonical_reasoning_effort()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for (raw, expected) in [
+            ("off", ReasoningEffort::Off),
+            ("low", ReasoningEffort::Low),
+            ("medium", ReasoningEffort::Medium),
+            ("high", ReasoningEffort::High),
+            ("max", ReasoningEffort::Max),
+        ] {
+            let parsed = EmbodiedCli::try_parse_from([
+                "om-embodied",
+                "cerebellum",
+                "add",
+                "fast_llm",
+                "--protocol",
+                "openai-structured",
+                "--url",
+                "http://127.0.0.1:8000",
+                "--model",
+                "deepseek-chat",
+                "--reasoning-effort",
+                raw,
+            ])?;
+            match parsed.command {
+                EmbodiedCommand::Cerebellum {
+                    action: CerebellumCommand::Add(args),
+                } => {
+                    let mapped: Option<ReasoningEffort> = args.reasoning_effort.map(Into::into);
+                    assert_eq!(mapped, Some(expected));
+                    let _ = CliReasoningEffort::Off;
+                }
+                other => return Err(format!("unexpected parsed command: {other:?}").into()),
+            }
+        }
+
+        assert!(
+            EmbodiedCli::try_parse_from([
+                "om-embodied",
+                "cerebellum",
+                "add",
+                "fast_llm",
+                "--protocol",
+                "openai-structured",
+                "--url",
+                "http://127.0.0.1:8000",
+                "--model",
+                "deepseek-chat",
+                "--reasoning-effort",
+                "invalid",
+            ])
+            .is_err()
+        );
+        Ok(())
     }
 
     #[test]

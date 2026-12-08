@@ -15,7 +15,7 @@ use crate::id::{BotId, SourceId};
 use crate::permissions::{
     ExtensionPermissions, UpcallKind, is_valid_signal_pattern, signal_pattern_matches,
 };
-use crate::store::BotStatus;
+use crate::store::{BotStatus, BotSummary};
 
 /// Default maximum serialized JSON byte length for a single [`Signal::Custom`] payload (`64 KiB`).
 ///
@@ -700,6 +700,11 @@ pub enum Signal {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         status_note: Option<String>,
     },
+    /// Specialist `Bot` metadata was created (`bot.spawn`) or updated (`bot.patch`).
+    BotUpdated {
+        /// Latest persisted `Bot` summary (including `name`, `role`, `model`, `reasoning_effort`, and `labels`).
+        bot: Box<BotSummary>,
+    },
     /// Metered LLM inference attempt recorded.
     UsageRecorded {
         /// Attribution actor tag (`"foreground"`, `"bot:<id>"`, `"ext:<id>"`, etc.).
@@ -770,7 +775,7 @@ impl Signal {
         match self {
             Self::EventAppended { .. } => SignalTopic::Events,
             Self::TurnFinished { .. } => SignalTopic::Turns,
-            Self::BotStatusChanged { .. } => SignalTopic::Bots,
+            Self::BotStatusChanged { .. } | Self::BotUpdated { .. } => SignalTopic::Bots,
             Self::UsageRecorded { .. } => SignalTopic::Usage,
             Self::SkillsChanged { .. } => SignalTopic::Skills,
             Self::RuntimeChanged { .. } => SignalTopic::Runtime,
@@ -810,6 +815,7 @@ impl Signal {
                 Actor::Foreground | Actor::Extension { .. } | Actor::Control { .. } => None,
             },
             Self::BotStatusChanged { bot_id, .. } => Some(bot_id.as_str()),
+            Self::BotUpdated { bot } => Some(bot.id.as_str()),
             Self::UsageRecorded { actor, .. } => actor.strip_prefix("bot:"),
             Self::SkillsChanged { .. }
             | Self::RuntimeChanged { .. }

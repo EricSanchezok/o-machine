@@ -30,7 +30,7 @@ use sdk::CancelToken;
 use serde_json::json;
 use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinHandle;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::body::{BodyConnectionHandle, BodyRegistry, ToolProgressSender};
 use crate::cerebellum::{CerebellumRegistry, ResolvedCerebellum};
@@ -156,6 +156,51 @@ impl BodySession {
             tok.cancel();
         }
     }
+
+    const fn idle_or_locked_state(&self) -> SessionState {
+        if self.safety_locked {
+            SessionState::SafetyLocked
+        } else {
+            SessionState::ReadyIdle
+        }
+    }
+
+    /// Cancels in-flight actuation (and optionally domain tools + active directive), bumps
+    /// `directive_revision`, transitions to `next_state`, and optionally records `hold_reason`.
+    fn halt_actuation(
+        &mut self,
+        next_state: SessionState,
+        cancel_tools: bool,
+        clear_directive: bool,
+        hold_reason: Option<String>,
+    ) -> u64 {
+        self.cancel_in_flight_step();
+        if cancel_tools {
+            self.cancel_all_tools();
+        }
+        if clear_directive {
+            self.directive = None;
+        }
+        self.directive_revision = self.directive_revision.saturating_add(1);
+        self.state = next_state;
+        if hold_reason.is_some() {
+            self.hold_reason = hold_reason;
+        }
+        self.directive_revision
+    }
+}
+
+enum KnownLabel<'a> {
+    Unknown,
+    Observed(Option<&'a str>),
+}
+
+fn bodies_bound_to_bot(sessions: &BTreeMap<String, BodySession>, bot_id: &BotId) -> Vec<String> {
+    sessions
+        .iter()
+        .filter(|(_, s)| s.bound_bot_id.as_ref() == Some(bot_id))
+        .map(|(id, _)| id.clone())
+        .collect()
 }
 
 struct LoopTaskHandle {
@@ -191,10 +236,8 @@ impl Drop for ToolLeaseGuard<'_> {
                         || session.last_used_cerebellum_id.is_some());
                 session.state = if resume_cerebellum {
                     SessionState::CerebellumActive
-                } else if session.safety_locked {
-                    SessionState::SafetyLocked
                 } else {
-                    SessionState::ReadyIdle
+                    session.idle_or_locked_state()
                 };
                 if session.state == SessionState::CerebellumActive {
                     session.perception_slot.wake();
@@ -212,7 +255,6 @@ pub(crate) struct SessionCoordinator {
     cerebellums: Arc<CerebellumRegistry>,
     runtime_config: Arc<RwLock<EmbodiedRuntimeConfig>>,
     sessions: RwLock<BTreeMap<String, BodySession>>,
-    bot_leases: RwLock<BTreeMap<BotId, BTreeSet<String>>>,
     loop_tasks: Mutex<BTreeMap<String, LoopTaskHandle>>,
     pending_execute_acks: Mutex<BTreeMap<(String, u64), oneshot::Sender<BodyExecuteAck>>>,
 }
@@ -244,7 +286,6 @@ impl SessionCoordinator {
             cerebellums,
             runtime_config,
             sessions: RwLock::new(BTreeMap::new()),
-            bot_leases: RwLock::new(BTreeMap::new()),
             loop_tasks: Mutex::new(BTreeMap::new()),
             pending_execute_acks: Mutex::new(BTreeMap::new()),
         }
@@ -388,11 +429,7 @@ impl SessionCoordinator {
                     session.state,
                     SessionState::CerebellumActive | SessionState::BrainToolActive
                 ) {
-                    session.state = if session.safety_locked {
-                        SessionState::SafetyLocked
-                    } else {
-                        SessionState::ReadyIdle
-                    };
+                    session.state = session.idle_or_locked_state();
                 }
                 session
                     .last_used_cerebellum_id
@@ -403,9 +440,7 @@ impl SessionCoordinator {
             }
         };
         self.clear_execute_acks_for_body(body_id).await;
-        if let Some((cid, sid)) = reset_info {
-            self.cerebellums.reset_session(&cid, &sid).await;
-        }
+        self.finalize_halt(body_id, None, reset_info).await;
     }
 
     /// Removes session state and stops the per-Body control loop (called on `embodied.body.remove`).
@@ -423,7 +458,7 @@ impl SessionCoordinator {
             })
         };
         if let Some(bot_id) = prev_bot {
-            self.remove_bot_lease_index(&bot_id, body_id);
+            self.sync_bot_body_label(&bot_id, KnownLabel::Unknown).await;
         }
         if let Some(task) = self.loop_tasks.lock().await.remove(body_id) {
             task.cancel.cancel();
@@ -431,13 +466,27 @@ impl SessionCoordinator {
         }
     }
 
-    /// Attaches specialist `bot_id` as the exclusive write lease holder for `body_id`.
+    /// Attaches specialist `bot_id` as the exclusive write lease holder for `body_id` (falling
+    /// back to Bot label `ext:embodied:body` when `explicit_body_id` is omitted).
     pub(crate) async fn attach(
         self: &Arc<Self>,
         bot_id: &BotId,
-        body_id: &str,
+        explicit_body_id: Option<&str>,
+        label_body_id: Option<&str>,
         cerebellum_id: Option<String>,
     ) -> Result<SessionSnapshot> {
+        let body_id_owned = explicit_body_id
+            .or(label_body_id)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                EmbodiedError::InvalidArgument(
+                    "body_id is required (pass body_id or set Bot label 'ext:embodied:body')"
+                        .to_owned(),
+                )
+            })?
+            .to_owned();
+        let body_id = body_id_owned.as_str();
         validate_identifier(body_id, "body")?;
         let body_spec = self
             .bodies
@@ -489,11 +538,7 @@ impl SessionCoordinator {
             session.session_cerebellum_override = normalized_override;
             if is_new_lease {
                 session.safety_locked = require_unlock;
-                session.state = if require_unlock {
-                    SessionState::SafetyLocked
-                } else {
-                    SessionState::ReadyIdle
-                };
+                session.state = session.idle_or_locked_state();
                 session.hold_reason = None;
                 session.directive = None;
                 session.directive_revision = session.directive_revision.saturating_add(1);
@@ -502,25 +547,34 @@ impl SessionCoordinator {
             }
         }
 
-        self.bot_leases
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(bot_id.clone())
-            .or_default()
-            .insert(body_id.to_owned());
+        self.sync_bot_body_label(bot_id, KnownLabel::Observed(label_body_id))
+            .await;
 
         info!(bot_id = %bot_id, body_id = %body_id, require_safety_unlock = require_unlock, "Bot attached to Body");
         Ok(self.snapshot_for_body(body_id))
     }
 
-    /// Detaches `bot_id` (or operator force-detach when `bot_id == None`) from `body_id`.
+    /// Detaches `caller_bot` (or operator force-detach when `caller_bot == None`) from a Body.
     pub(crate) async fn detach(
         &self,
         caller_bot: Option<&BotId>,
         explicit_body_id: Option<&str>,
+        label_body_id: Option<&str>,
         reason: &str,
     ) -> Result<SessionSnapshot> {
-        let body_id = self.resolve_target_body(caller_bot, explicit_body_id)?;
+        self.detach_inner(caller_bot, explicit_body_id, label_body_id, reason, true)
+            .await
+    }
+
+    async fn detach_inner(
+        &self,
+        caller_bot: Option<&BotId>,
+        explicit_body_id: Option<&str>,
+        label_body_id: Option<&str>,
+        reason: &str,
+        sync_label: bool,
+    ) -> Result<SessionSnapshot> {
+        let body_id = self.resolve_target_body(caller_bot, explicit_body_id, label_body_id)?;
         let (prev_bot, rev, reset_pair) = {
             let mut sessions = self
                 .sessions
@@ -538,11 +592,7 @@ impl SessionCoordinator {
                     "bot '{bot}' does not own the lease for body '{body_id}'"
                 )));
             }
-            session.cancel_in_flight_step();
-            session.cancel_all_tools();
-            session.directive = None;
-            session.directive_revision = session.directive_revision.saturating_add(1);
-            session.state = SessionState::Detached;
+            let rev = session.halt_actuation(SessionState::Detached, true, true, None);
             session.safety_locked = false;
             session.hold_reason = None;
             session.session_cerebellum_override = None;
@@ -552,24 +602,27 @@ impl SessionCoordinator {
                 .last_used_cerebellum_id
                 .take()
                 .map(|cid| (cid, session.remote_session_id.clone()));
-            (prev, session.directive_revision, reset)
+            (prev, rev, reset)
         };
 
-        if let Some(bot_id) = prev_bot {
-            self.remove_bot_lease_index(&bot_id, &body_id);
+        if sync_label && let Some(bot_id) = prev_bot {
+            let known_label = if caller_bot == Some(&bot_id) {
+                KnownLabel::Observed(label_body_id)
+            } else {
+                KnownLabel::Unknown
+            };
+            self.sync_bot_body_label(&bot_id, known_label).await;
         }
-        if let Some(handle) = self.bodies.connection_handle(&body_id) {
-            let _ = handle
-                .stop(BodyStopCommand {
-                    mode: BodyStopMode::SoftPause,
-                    directive_revision: rev,
-                    reason: reason.to_owned(),
-                })
-                .await;
-        }
-        if let Some((cid, sid)) = reset_pair {
-            self.cerebellums.reset_session(&cid, &sid).await;
-        }
+        self.finalize_halt(
+            &body_id,
+            Some(BodyStopCommand {
+                mode: BodyStopMode::SoftPause,
+                directive_revision: rev,
+                reason: reason.to_owned(),
+            }),
+            reset_pair,
+        )
+        .await;
 
         info!(body_id = %body_id, reason = %reason, "Body session detached");
         Ok(self.snapshot_for_body(&body_id))
@@ -582,13 +635,15 @@ impl SessionCoordinator {
         &self,
         bot_id: &BotId,
         args: SetDirectiveToolArgs,
+        label_body_id: Option<&str>,
     ) -> Result<SessionSnapshot> {
         if args.intent.trim().is_empty() {
             return Err(EmbodiedError::InvalidArgument(
                 "set_directive requires non-empty 'intent'".to_owned(),
             ));
         }
-        let body_id = self.resolve_target_body(Some(bot_id), args.body_id.as_deref())?;
+        let body_id =
+            self.resolve_target_body(Some(bot_id), args.body_id.as_deref(), label_body_id)?;
         let body_spec = self
             .bodies
             .get_spec(&body_id)
@@ -710,10 +765,11 @@ impl SessionCoordinator {
         &self,
         bot_id: &BotId,
         explicit_body_id: Option<&str>,
+        label_body_id: Option<&str>,
         emergency: bool,
         reason: Option<String>,
     ) -> Result<SessionSnapshot> {
-        let body_id = self.resolve_target_body(Some(bot_id), explicit_body_id)?;
+        let body_id = self.resolve_target_body(Some(bot_id), explicit_body_id, label_body_id)?;
         let reason_str = reason.unwrap_or_else(|| {
             if emergency {
                 "brain emergency stop".to_owned()
@@ -734,44 +790,39 @@ impl SessionCoordinator {
                     "bot '{bot_id}' does not own lease on body '{body_id}'"
                 )));
             }
-            session.cancel_in_flight_step();
-            if emergency {
-                session.cancel_all_tools();
-            }
-            session.directive = None;
-            session.directive_revision = session.directive_revision.saturating_add(1);
-            session.escalation_gate.reset_debounce();
-            session.state = if emergency {
-                session.hold_reason = Some(reason_str.clone());
+            let next_state = if emergency {
                 SessionState::EmergencyHold
-            } else if session.safety_locked {
-                SessionState::SafetyLocked
             } else {
-                SessionState::ReadyIdle
+                session.idle_or_locked_state()
             };
+            let rev = session.halt_actuation(
+                next_state,
+                emergency,
+                true,
+                emergency.then(|| reason_str.clone()),
+            );
+            session.escalation_gate.reset_debounce();
             let reset = session
                 .last_used_cerebellum_id
                 .clone()
                 .map(|cid| (cid, session.remote_session_id.clone()));
-            (session.directive_revision, reset)
+            (rev, reset)
         };
 
-        if let Some(handle) = self.bodies.connection_handle(&body_id) {
-            let _ = handle
-                .stop(BodyStopCommand {
-                    mode: if emergency {
-                        BodyStopMode::EmergencyHold
-                    } else {
-                        BodyStopMode::SoftPause
-                    },
-                    directive_revision: rev,
-                    reason: reason_str.clone(),
-                })
-                .await;
-        }
-        if let Some((cid, sid)) = reset_pair {
-            self.cerebellums.reset_session(&cid, &sid).await;
-        }
+        self.finalize_halt(
+            &body_id,
+            Some(BodyStopCommand {
+                mode: if emergency {
+                    BodyStopMode::EmergencyHold
+                } else {
+                    BodyStopMode::SoftPause
+                },
+                directive_revision: rev,
+                reason: reason_str,
+            }),
+            reset_pair,
+        )
+        .await;
         Ok(self.snapshot_for_body(&body_id))
     }
 
@@ -854,26 +905,24 @@ impl SessionCoordinator {
             let session = sessions
                 .entry(body_id.to_owned())
                 .or_insert_with(|| BodySession::new(body_id, cap, now_ms));
-            session.cancel_in_flight_step();
-            session.cancel_all_tools();
-            session.directive = None;
-            session.directive_revision = session.directive_revision.saturating_add(1);
             session.safety_locked = true;
-            session.hold_reason = Some(reason_str.clone());
-            if session.bound_bot_id.is_some() {
-                session.state = SessionState::SafetyLocked;
-            }
-            session.directive_revision
+            let next_state = if session.bound_bot_id.is_some() {
+                SessionState::SafetyLocked
+            } else {
+                session.state
+            };
+            session.halt_actuation(next_state, true, true, Some(reason_str.clone()))
         };
-        if let Some(handle) = self.bodies.connection_handle(body_id) {
-            let _ = handle
-                .stop(BodyStopCommand {
-                    mode: BodyStopMode::SoftPause,
-                    directive_revision: rev,
-                    reason: reason_str.clone(),
-                })
-                .await;
-        }
+        self.finalize_halt(
+            body_id,
+            Some(BodyStopCommand {
+                mode: BodyStopMode::SoftPause,
+                directive_revision: rev,
+                reason: reason_str.clone(),
+            }),
+            None,
+        )
+        .await;
         let _ = self
             .host
             .emit_signal(
@@ -921,12 +970,12 @@ impl SessionCoordinator {
                 let session = sessions
                     .entry(body_id.clone())
                     .or_insert_with(|| BodySession::new(&body_id, cap, now_ms));
-                session.cancel_in_flight_step();
-                session.cancel_all_tools();
-                session.directive = None;
-                session.directive_revision = session.directive_revision.saturating_add(1);
-                session.state = SessionState::PausedByHuman;
-                session.hold_reason = Some(reason_str.clone());
+                let rev = session.halt_actuation(
+                    SessionState::PausedByHuman,
+                    true,
+                    true,
+                    Some(reason_str.clone()),
+                );
                 if let (Some(spec), Some(hs)) = (
                     self.bodies.get_spec(&body_id),
                     self.bodies.handshake(&body_id),
@@ -934,18 +983,19 @@ impl SessionCoordinator {
                 {
                     session.safety_locked = true;
                 }
-                (session.directive_revision, session.bound_bot_id.clone())
+                (rev, session.bound_bot_id.clone())
             };
 
-            if let Some(handle) = self.bodies.connection_handle(&body_id) {
-                let _ = handle
-                    .stop(BodyStopCommand {
-                        mode: BodyStopMode::EmergencyHold,
-                        directive_revision: rev,
-                        reason: reason_str.clone(),
-                    })
-                    .await;
-            }
+            self.finalize_halt(
+                &body_id,
+                Some(BodyStopCommand {
+                    mode: BodyStopMode::EmergencyHold,
+                    directive_revision: rev,
+                    reason: reason_str.clone(),
+                }),
+                None,
+            )
+            .await;
             let _ = self
                 .host
                 .emit_signal(
@@ -982,11 +1032,12 @@ impl SessionCoordinator {
         &self,
         bot_id: &BotId,
         explicit_body_id: Option<&str>,
+        label_body_id: Option<&str>,
         include_media: bool,
         stream_ids: Vec<String>,
         cancel: &CancelToken,
     ) -> Result<CapabilityOutput> {
-        let body_id = self.resolve_target_body(Some(bot_id), explicit_body_id)?;
+        let body_id = self.resolve_target_body(Some(bot_id), explicit_body_id, label_body_id)?;
         let perception = self
             .bodies
             .sense(&body_id, include_media, stream_ids, cancel)
@@ -1119,12 +1170,12 @@ impl SessionCoordinator {
                         .write()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if let Some(session) = sessions.get_mut(body_id) {
-                        session.cancel_in_flight_step();
-                        session.cancel_all_tools();
-                        session.directive = None;
-                        session.directive_revision = session.directive_revision.saturating_add(1);
-                        session.state = SessionState::EmergencyHold;
-                        session.hold_reason = Some(format!("{code}: {summary}"));
+                        let rev = session.halt_actuation(
+                            SessionState::EmergencyHold,
+                            true,
+                            true,
+                            Some(format!("{code}: {summary}")),
+                        );
                         if let (Some(spec), Some(hs)) = (
                             self.bodies.get_spec(body_id),
                             self.bodies.handshake(body_id),
@@ -1132,20 +1183,21 @@ impl SessionCoordinator {
                         {
                             session.safety_locked = true;
                         }
-                        session.directive_revision
+                        rev
                     } else {
                         0
                     }
                 };
-                if let Some(handle) = self.bodies.connection_handle(body_id) {
-                    let _ = handle
-                        .stop(BodyStopCommand {
-                            mode: BodyStopMode::EmergencyHold,
-                            directive_revision: rev,
-                            reason: format!("body emergency: {code}"),
-                        })
-                        .await;
-                }
+                self.finalize_halt(
+                    body_id,
+                    Some(BodyStopCommand {
+                        mode: BodyStopMode::EmergencyHold,
+                        directive_revision: rev,
+                        reason: format!("body emergency: {code}"),
+                    }),
+                    None,
+                )
+                .await;
             }
             BodyEvent::HumanTakeover { active, holder } => {
                 let (bound_bot, new_state) = {
@@ -1155,15 +1207,15 @@ impl SessionCoordinator {
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if let Some(session) = sessions.get_mut(body_id) {
                         if *active {
-                            session.cancel_in_flight_step();
-                            session.cancel_all_tools();
-                            session.directive_revision =
-                                session.directive_revision.saturating_add(1);
-                            session.state = SessionState::PausedByHuman;
-                            session.hold_reason = Some(format!(
-                                "human takeover by {}",
-                                holder.as_deref().unwrap_or("operator")
-                            ));
+                            session.halt_actuation(
+                                SessionState::PausedByHuman,
+                                true,
+                                false,
+                                Some(format!(
+                                    "human takeover by {}",
+                                    holder.as_deref().unwrap_or("operator")
+                                )),
+                            );
                         } else if session.state == SessionState::PausedByHuman {
                             let req_unlock = self
                                 .bodies
@@ -1174,10 +1226,8 @@ impl SessionCoordinator {
                             session.hold_reason = None;
                             session.state = if session.bound_bot_id.is_none() {
                                 SessionState::Detached
-                            } else if req_unlock {
-                                SessionState::SafetyLocked
                             } else {
-                                SessionState::ReadyIdle
+                                session.idle_or_locked_state()
                             };
                         }
                         (session.bound_bot_id.clone(), session.state)
@@ -1214,15 +1264,12 @@ impl SessionCoordinator {
                     if let Some(session) = sessions.get_mut(body_id) {
                         session.safety_locked = *locked;
                         if *locked {
-                            session.cancel_in_flight_step();
-                            session.cancel_all_tools();
-                            session.directive = None;
-                            session.directive_revision =
-                                session.directive_revision.saturating_add(1);
-                            if session.bound_bot_id.is_some() {
-                                session.state = SessionState::SafetyLocked;
-                            }
-                            session.hold_reason = Some(reason.clone());
+                            let next_state = if session.bound_bot_id.is_some() {
+                                SessionState::SafetyLocked
+                            } else {
+                                session.state
+                            };
+                            session.halt_actuation(next_state, true, true, Some(reason.clone()));
                         } else if session.state == SessionState::SafetyLocked {
                             session.state = SessionState::ReadyIdle;
                             session.hold_reason = None;
@@ -1321,20 +1368,22 @@ impl SessionCoordinator {
 
     /// Deterministically stops and detaches every Body leased to a `Closed` specialist Bot.
     pub(crate) async fn on_bot_closed(&self, bot_id: &BotId) {
-        let body_ids: Vec<String> = self
-            .bot_leases
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(bot_id)
-            .map(|set| set.iter().cloned().collect())
-            .unwrap_or_default();
+        let body_ids = {
+            let sessions = self
+                .sessions
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            bodies_bound_to_bot(&sessions, bot_id)
+        };
 
         for body_id in body_ids {
             let _ = self
-                .detach(
+                .detach_inner(
                     None,
                     Some(&body_id),
+                    None,
                     &format!("bound bot '{bot_id}' closed"),
+                    false,
                 )
                 .await;
         }
@@ -1354,6 +1403,7 @@ impl SessionCoordinator {
                 .detach(
                     None,
                     Some(&body_id),
+                    None,
                     &format!("auth token revoked ({label})"),
                 )
                 .await;
@@ -1369,26 +1419,17 @@ impl SessionCoordinator {
             return Vec::new();
         };
 
-        let body_ids: Vec<String> = {
-            let leases = self
-                .bot_leases
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(set) = leases.get(bot_id) else {
-                return Vec::new();
-            };
-            set.iter().cloned().collect()
-        };
+        let sessions = self
+            .sessions
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let body_ids = bodies_bound_to_bot(&sessions, bot_id);
         if body_ids.is_empty() {
             return Vec::new();
         }
 
         let per_body_budget = (MAX_BEFORE_INFER_BYTES / body_ids.len()).max(256);
         let mut out = Vec::with_capacity(body_ids.len());
-        let sessions = self
-            .sessions
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let source_id = self.host.source_id();
 
         for body_id in body_ids {
@@ -1893,7 +1934,7 @@ impl SessionCoordinator {
     }
 
     pub(crate) async fn handle_directive_expired(&self, body_id: &str, revision: u64) {
-        let should_notify = {
+        let new_rev = {
             let mut sessions = self
                 .sessions
                 .write()
@@ -1901,30 +1942,25 @@ impl SessionCoordinator {
             if let Some(s) = sessions.get_mut(body_id)
                 && s.directive_revision == revision
             {
-                s.directive = None;
-                s.directive_revision = s.directive_revision.saturating_add(1);
-                s.state = if s.safety_locked {
-                    SessionState::SafetyLocked
-                } else {
-                    SessionState::ReadyIdle
-                };
-                true
+                let next_state = s.idle_or_locked_state();
+                Some(s.halt_actuation(next_state, false, true, None))
             } else {
-                false
+                None
             }
         };
-        if !should_notify {
+        let Some(rev) = new_rev else {
             return;
-        }
-        if let Some(handle) = self.bodies.connection_handle(body_id) {
-            let _ = handle
-                .stop(BodyStopCommand {
-                    mode: BodyStopMode::SoftPause,
-                    directive_revision: revision.saturating_add(1),
-                    reason: "directive ttl expired".to_owned(),
-                })
-                .await;
-        }
+        };
+        self.finalize_halt(
+            body_id,
+            Some(BodyStopCommand {
+                mode: BodyStopMode::SoftPause,
+                directive_revision: rev,
+                reason: "directive ttl expired".to_owned(),
+            }),
+            None,
+        )
+        .await;
         self.dispatch_escalation(
             body_id,
             EscalationDecision {
@@ -1949,21 +1985,18 @@ impl SessionCoordinator {
             };
             s.total_escalations = s.total_escalations.saturating_add(1);
             if decision.halt_cerebellum {
-                s.cancel_in_flight_step();
                 if decision.urgency == EscalationUrgency::Urgent {
-                    s.cancel_all_tools();
-                    s.directive = None;
-                    s.directive_revision = s.directive_revision.saturating_add(1);
-                    s.state = SessionState::EmergencyHold;
-                    s.hold_reason = Some(format!("{}: {}", decision.code, decision.reason));
+                    s.halt_actuation(
+                        SessionState::EmergencyHold,
+                        true,
+                        true,
+                        Some(format!("{}: {}", decision.code, decision.reason)),
+                    );
                 } else if s.state == SessionState::CerebellumActive {
-                    s.directive = None;
-                    s.directive_revision = s.directive_revision.saturating_add(1);
-                    s.state = if s.safety_locked {
-                        SessionState::SafetyLocked
-                    } else {
-                        SessionState::ReadyIdle
-                    };
+                    let next_state = s.idle_or_locked_state();
+                    s.halt_actuation(next_state, false, true, None);
+                } else {
+                    s.cancel_in_flight_step();
                 }
             }
             (
@@ -2049,27 +2082,22 @@ impl SessionCoordinator {
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(s) = sessions.get_mut(body_id) {
-                s.directive = None;
-                s.directive_revision = s.directive_revision.saturating_add(1);
-                s.state = if s.safety_locked {
-                    SessionState::SafetyLocked
-                } else {
-                    SessionState::ReadyIdle
-                };
-                s.directive_revision
+                let next_state = s.idle_or_locked_state();
+                s.halt_actuation(next_state, false, true, None)
             } else {
                 0
             }
         };
-        if let Some(handle) = self.bodies.connection_handle(body_id) {
-            let _ = handle
-                .stop(BodyStopCommand {
-                    mode: BodyStopMode::SoftPause,
-                    directive_revision: rev,
-                    reason: "cerebellum unavailable".to_owned(),
-                })
-                .await;
-        }
+        self.finalize_halt(
+            body_id,
+            Some(BodyStopCommand {
+                mode: BodyStopMode::SoftPause,
+                directive_revision: rev,
+                reason: "cerebellum unavailable".to_owned(),
+            }),
+            None,
+        )
+        .await;
         self.dispatch_escalation(
             body_id,
             EscalationDecision {
@@ -2081,6 +2109,49 @@ impl SessionCoordinator {
             },
         )
         .await;
+    }
+
+    async fn finalize_halt(
+        &self,
+        body_id: &str,
+        stop_cmd: Option<BodyStopCommand>,
+        reset_pair: Option<(String, String)>,
+    ) {
+        if let Some(cmd) = stop_cmd
+            && let Some(handle) = self.bodies.connection_handle(body_id)
+        {
+            let _ = handle.stop(cmd).await;
+        }
+        if let Some((cid, sid)) = reset_pair {
+            self.cerebellums.reset_session(&cid, &sid).await;
+        }
+    }
+
+    /// Best-effort projects `ext:embodied:body` on `bot_id` to its first active leased Body (or
+    /// clears it when no Bodies remain bound). Skips RPC when `known_label` already matches.
+    async fn sync_bot_body_label(&self, bot_id: &BotId, known_label: KnownLabel<'_>) {
+        let desired = {
+            let sessions = self
+                .sessions
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            bodies_bound_to_bot(&sessions, bot_id).into_iter().next()
+        };
+        if matches!(known_label, KnownLabel::Observed(current) if current == desired.as_deref()) {
+            return;
+        }
+        if let Err(err) = self
+            .host
+            .patch_bot_body_label(bot_id, desired.as_deref())
+            .await
+        {
+            debug!(
+                bot_id = %bot_id,
+                desired_body = ?desired,
+                error = %err,
+                "best-effort ext:embodied:body label sync skipped"
+            );
+        }
     }
 
     fn effective_require_safety_unlock(
@@ -2100,6 +2171,7 @@ impl SessionCoordinator {
         &self,
         bot_id: Option<&BotId>,
         explicit_body_id: Option<&str>,
+        label_body_id: Option<&str>,
     ) -> Result<String> {
         if let Some(raw) = explicit_body_id.map(str::trim).filter(|s| !s.is_empty()) {
             validate_identifier(raw, "body")?;
@@ -2110,37 +2182,28 @@ impl SessionCoordinator {
                 "body_id is required".to_owned(),
             ));
         };
-        let leases = self
-            .bot_leases
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(set) = leases.get(bot) else {
-            return Err(EmbodiedError::Conflict(format!(
-                "bot '{bot}' is not attached to any Body; call ext_embodied_body__attach first"
-            )));
+        let bound = {
+            let sessions = self
+                .sessions
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            bodies_bound_to_bot(&sessions, bot)
         };
-        match set.len() {
-            0 => Err(EmbodiedError::Conflict(format!(
-                "bot '{bot}' is not attached to any Body"
-            ))),
-            1 => Ok(set.iter().next().cloned().unwrap_or_default()),
-            n => Err(EmbodiedError::InvalidArgument(format!(
-                "bot '{bot}' is attached to {n} Bodies ({:?}); specify body_id explicitly",
-                set.iter().collect::<Vec<_>>()
-            ))),
-        }
-    }
-
-    fn remove_bot_lease_index(&self, bot_id: &BotId, body_id: &str) {
-        let mut leases = self
-            .bot_leases
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(set) = leases.get_mut(bot_id) {
-            set.remove(body_id);
-            if set.is_empty() {
-                leases.remove(bot_id);
+        match bound.as_slice() {
+            [only] => Ok(only.clone()),
+            [] => {
+                if let Some(raw) = label_body_id.map(str::trim).filter(|s| !s.is_empty()) {
+                    validate_identifier(raw, "body")?;
+                    return Ok(raw.to_owned());
+                }
+                Err(EmbodiedError::Conflict(format!(
+                    "bot '{bot}' is not attached to any Body; call ext_embodied_body__attach first"
+                )))
             }
+            many => Err(EmbodiedError::InvalidArgument(format!(
+                "bot '{bot}' is attached to {} Bodies ({many:?}); specify body_id explicitly",
+                many.len()
+            ))),
         }
     }
 }

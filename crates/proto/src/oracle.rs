@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize as _;
@@ -90,6 +91,63 @@ impl fmt::Display for WireProtocol {
     }
 }
 
+/// Normalized reasoning/thinking effort level shared across `Kernel`, `Oracle`, `Bot`, and Control Plane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningEffort {
+    /// Explicitly disable extended reasoning / thinking.
+    Off,
+    /// Light reasoning budget (`"low"` / ~2K tokens).
+    Low,
+    /// Balanced reasoning budget (`"medium"` / ~8K tokens).
+    Medium,
+    /// Deep reasoning budget (`"high"` / ~16K tokens).
+    High,
+    /// Maximum reasoning budget (`"max"` / ~32K tokens or highest supported tier).
+    Max,
+}
+
+impl ReasoningEffort {
+    /// All canonical reasoning effort variants ordered from lowest to highest.
+    pub const ALL: &'static [Self] = &[Self::Off, Self::Low, Self::Medium, Self::High, Self::Max];
+
+    /// Canonical `snake_case` wire string (`"off" | "low" | "medium" | "high" | "max"`).
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Max => "max",
+        }
+    }
+}
+
+impl fmt::Display for ReasoningEffort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ReasoningEffort {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" => Ok(Self::Off),
+            "low" => Ok(Self::Low),
+            "medium" => Ok(Self::Medium),
+            "high" => Ok(Self::High),
+            "max" => Ok(Self::Max),
+            other => Err(format!(
+                "invalid reasoning_effort '{other}' (expected one of: off, low, medium, high, max)"
+            )),
+        }
+    }
+}
+
 /// Token pricing expressed in USD per 1,000,000 tokens matching `models.dev` cost conventions.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ModelPricing {
@@ -163,6 +221,9 @@ pub struct ModelOverride {
     /// Optional interleaved reasoning replay field for OpenAI-compatible vendors (e.g. `"reasoning_content"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interleaved_reasoning_field: Option<String>,
+    /// Optional explicit override for whether this model supports extended reasoning/thinking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_reasoning: Option<bool>,
 }
 
 /// Single `(provider, model)` hop inside a logical failover route chain.
@@ -932,6 +993,10 @@ pub struct ModelSpec {
     pub max_context_tokens: usize,
     /// Maximum output tokens the model can emit in a single turn.
     pub max_output_tokens: usize,
+    /// Tri-state reasoning capability metadata: `Some(true)` = supports extended reasoning,
+    /// `Some(false)` = non-reasoning model (rejects non-`Off` effort), `None` = unknown/custom passthrough.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_reasoning: Option<bool>,
 }
 
 impl ModelSpec {
@@ -945,6 +1010,7 @@ impl ModelSpec {
             supported_mimes: vec!["text/*".to_owned()],
             max_context_tokens: 128_000,
             max_output_tokens: 8_192,
+            supports_reasoning: None,
         }
     }
 
@@ -1013,9 +1079,9 @@ pub struct InferenceGenerateRequest {
     /// Optional completion token cap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
-    /// Optional reasoning effort hint.
+    /// Optional normalized reasoning effort level (`off`, `low`, `medium`, `high`, `max`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning_effort: Option<String>,
+    pub reasoning_effort: Option<ReasoningEffort>,
     /// Optional provider-specific extra parameters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra: Option<Map<String, Value>>,

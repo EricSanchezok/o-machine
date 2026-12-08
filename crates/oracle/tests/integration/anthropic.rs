@@ -101,7 +101,7 @@ async fn anthropic_injects_cache_breakpoints_materializes_pdf_and_preserves_thin
                 capabilities: &caps,
                 temperature: Some(0.5),
                 max_tokens: Some(4096),
-                reasoning_effort: Some("low"),
+                reasoning_effort: Some(proto::ReasoningEffort::Low),
                 extra: None,
             },
             &blobs,
@@ -432,5 +432,90 @@ async fn anthropic_records_args_parse_error_and_replays_valid_empty_object_input
     let replay = server.recorded()[1].json_body()?;
     assert_eq!(replay["messages"][1]["content"][0]["input"], json!({}));
     assert_eq!(replay["messages"][1]["content"][1]["input"], json!({}));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn anthropic_reasoning_effort_off_preserves_temperature_and_max_clamps_budget() -> TestResult
+{
+    let sse = MockResponse::sse(&[
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+    ]);
+    let server = MockServer::start(vec![sse.clone(), sse]).await?;
+
+    let mut cfg = OracleConfig::default();
+    let mut provider = ProviderConfig::new(
+        WireProtocol::Anthropic,
+        server.url(),
+        Some("sk-ant-test".to_owned()),
+    );
+    provider.models.insert(
+        "claude-sonnet-4-6".to_owned(),
+        oracle::ModelOverride {
+            max_output_tokens: Some(12_000),
+            ..oracle::ModelOverride::default()
+        },
+    );
+    cfg.providers.insert("anthropic".to_owned(), provider);
+    let router = OracleRouter::new(cfg)?;
+    let blobs = InMemoryBlobStore::new();
+    let cancel = CancelToken::new();
+    let ctx = Context {
+        system: Vec::new(),
+        items: vec![EventKind::User {
+            parts: vec![Part::text("hello")],
+        }],
+    };
+
+    // 1. `ReasoningEffort::Off` omits `thinking` and preserves `temperature`.
+    let _ = router
+        .infer(
+            InferRequest {
+                model: "anthropic/claude-sonnet-4-6",
+                context: &ctx,
+                capabilities: &[],
+                temperature: Some(0.3),
+                max_tokens: Some(4096),
+                reasoning_effort: Some(proto::ReasoningEffort::Off),
+                extra: None,
+            },
+            &blobs,
+            &cancel,
+            &|_| {},
+        )
+        .await?;
+
+    // 2. `ReasoningEffort::Max` enables thinking clamped to `model_max_output - 1024`, omits `temperature`.
+    let _ = router
+        .infer(
+            InferRequest {
+                model: "anthropic/claude-sonnet-4-6",
+                context: &ctx,
+                capabilities: &[],
+                temperature: Some(0.3),
+                max_tokens: Some(4096),
+                reasoning_effort: Some(proto::ReasoningEffort::Max),
+                extra: None,
+            },
+            &blobs,
+            &cancel,
+            &|_| {},
+        )
+        .await?;
+
+    let recorded = server.recorded();
+    let off_body = recorded[0].json_body()?;
+    assert!(off_body.get("thinking").is_none());
+    assert!(off_body.get("temperature").is_some());
+
+    let max_body = recorded[1].json_body()?;
+    assert_eq!(max_body["thinking"]["type"], "enabled");
+    assert_eq!(max_body["thinking"]["budget_tokens"], 10_976);
+    assert!(max_body.get("temperature").is_none());
+    assert!(max_body["max_tokens"].as_u64().unwrap_or(0) > 10_976);
     Ok(())
 }

@@ -23,11 +23,15 @@ pub(super) async fn dispatch(gw: &Gateway, op: &str, payload: Value) -> Result<V
             "capabilities": gw.capabilities.online_capabilities().as_ref(),
             "bot_claims": gw.capabilities.bot_group_claims().as_ref(),
             "models": gw.oracle.models(),
+            "route_aliases": gw.oracle.route_aliases(),
             "control_services": gw.list_control_services(),
         })),
         "config.get" => Ok(json!({ "config": gw.live_config.view() })),
         "config.patch" => handle_config_patch(gw, payload).await,
-        "model.list" => Ok(json!({ "models": gw.oracle.models() })),
+        "model.list" => Ok(json!({
+            "models": gw.oracle.models(),
+            "route_aliases": gw.oracle.route_aliases(),
+        })),
         "capability.list" => Ok(json!({
             "capabilities": gw.capabilities.online_capabilities().as_ref(),
             "bot_claims": gw.capabilities.bot_group_claims().as_ref(),

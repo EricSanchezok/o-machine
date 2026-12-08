@@ -185,6 +185,7 @@ impl WorkspaceManager {
         };
         vec![
             ControlServiceSpec::new(ns)
+                .with_interface("workspace")
                 .with_description("Workspace execution sandbox, mounts, and background processes")
                 .with_actions(vec![
                     ControlActionSpec::new(

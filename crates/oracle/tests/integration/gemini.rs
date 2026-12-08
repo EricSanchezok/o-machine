@@ -80,7 +80,7 @@ async fn gemini_uses_header_auth_resolves_function_names_and_separates_cached_an
                 capabilities: &[],
                 temperature: Some(0.1),
                 max_tokens: Some(1024),
-                reasoning_effort: Some("high"),
+                reasoning_effort: Some(proto::ReasoningEffort::High),
                 extra: None,
             },
             &blobs,
@@ -162,7 +162,7 @@ async fn gemini_preserves_multi_call_signatures_unique_ids_and_deep_merges_extra
                 capabilities: &[],
                 temperature: Some(0.2),
                 max_tokens: Some(512),
-                reasoning_effort: Some("low"),
+                reasoning_effort: Some(proto::ReasoningEffort::Low),
                 extra: extra.as_object(),
             },
             &blobs,
@@ -385,5 +385,57 @@ async fn gemini_normalizes_non_object_and_omitted_function_call_args() -> TestRe
             .as_deref()
             .is_some_and(|e| e.contains("expected a JSON object for arguments, got array"))
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gemini_reasoning_effort_off_sets_zero_budget_and_max_sets_32768() -> TestResult {
+    let sse = MockResponse::sse(&[
+        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+    ]);
+    let server = MockServer::start(vec![sse.clone(), sse]).await?;
+
+    let mut cfg = OracleConfig::default();
+    cfg.providers.insert(
+        "google".to_owned(),
+        ProviderConfig::new(WireProtocol::Gemini, server.url(), Some("k".to_owned())),
+    );
+    let router = OracleRouter::new(cfg)?;
+    let blobs = InMemoryBlobStore::new();
+    let cancel = CancelToken::new();
+    let ctx = Context {
+        system: Vec::new(),
+        items: vec![EventKind::User {
+            parts: vec![Part::text("ping")],
+        }],
+    };
+
+    for effort in [proto::ReasoningEffort::Off, proto::ReasoningEffort::Max] {
+        let _ = router
+            .infer(
+                InferRequest {
+                    model: "google/gemini-4-argon",
+                    context: &ctx,
+                    capabilities: &[],
+                    temperature: None,
+                    max_tokens: None,
+                    reasoning_effort: Some(effort),
+                    extra: None,
+                },
+                &blobs,
+                &cancel,
+                &|_| {},
+            )
+            .await?;
+    }
+
+    let recorded = server.recorded();
+    let off_cfg = &recorded[0].json_body()?["generationConfig"]["thinkingConfig"];
+    assert_eq!(off_cfg["thinkingBudget"], 0);
+    assert!(off_cfg.get("includeThoughts").is_none());
+
+    let max_cfg = &recorded[1].json_body()?["generationConfig"]["thinkingConfig"];
+    assert_eq!(max_cfg["includeThoughts"], true);
+    assert_eq!(max_cfg["thinkingBudget"], 32_768);
     Ok(())
 }

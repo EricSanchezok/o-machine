@@ -263,8 +263,36 @@ pub struct Event {
     /// `true` if generation or tool execution was preempted mid-step before natural completion.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub interrupted: bool,
+    /// Optional caller-supplied idempotency correlation key persisted on this event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
     /// Creation timestamp in Unix epoch milliseconds.
     pub created_at: i64,
+}
+
+/// Projects a raw stored `idempotency_key` onto the public wire [`Event::idempotency_key`].
+///
+/// On [`EventStream::Foreground`], passive `event.append` namespaces stored keys internally as
+/// `"{source_id.len()}:{source_id}:{raw_key}"` to prevent cross-source deduplication collisions;
+/// this helper deterministically strips that internal prefix so callers always observe their
+/// original key across all three timelines.
+#[must_use]
+pub fn expose_event_idempotency_key(
+    stream: &EventStream,
+    source: Option<&Source>,
+    stored_key: Option<&str>,
+) -> Option<String> {
+    let raw = stored_key?;
+    if matches!(stream, EventStream::Foreground)
+        && let Some(src) = source
+    {
+        let src_id = src.id.as_str();
+        let prefix = format!("{}:{src_id}:", src_id.len());
+        if let Some(stripped) = raw.strip_prefix(&prefix) {
+            return Some(stripped.to_owned());
+        }
+    }
+    Some(raw.to_owned())
 }
 
 /// Transient incremental mind-telemetry frame emitted during live Foreground or Bot turns.

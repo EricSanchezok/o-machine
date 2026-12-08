@@ -276,11 +276,10 @@ async fn verify_live_static_slots_and_exposure(h: &MemoryE2eHarness) -> TestResu
         .bots()
         .spawn(
             &BotSender::Agent(Caller::Foreground),
-            "slot_check_bot".to_owned(),
-            "Checks StaticSlot exposure boundary".to_owned(),
-            None,
-            None,
-            None,
+            proto::control::BotSpawnRequest::new(
+                "slot_check_bot",
+                "Checks StaticSlot exposure boundary",
+            ),
         )
         .await?;
     h.oracle.push_turn(Vec::new());

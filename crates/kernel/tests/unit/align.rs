@@ -85,6 +85,7 @@ fn cut_point_selectors_preserve_atomic_tool_pairs_for_foreground_and_bot() -> Te
             source: None,
             kind: user_item("u1"),
             interrupted: false,
+            idempotency_key: None,
             created_at: 0,
         },
         Event {
@@ -93,6 +94,7 @@ fn cut_point_selectors_preserve_atomic_tool_pairs_for_foreground_and_bot() -> Te
             source: None,
             kind: assistant_text("a1"),
             interrupted: false,
+            idempotency_key: None,
             created_at: 0,
         },
         Event {
@@ -101,6 +103,7 @@ fn cut_point_selectors_preserve_atomic_tool_pairs_for_foreground_and_bot() -> Te
             source: None,
             kind: user_item("u2"),
             interrupted: false,
+            idempotency_key: None,
             created_at: 0,
         },
         Event {
@@ -109,6 +112,7 @@ fn cut_point_selectors_preserve_atomic_tool_pairs_for_foreground_and_bot() -> Te
             source: None,
             kind: assistant_text("a2"),
             interrupted: false,
+            idempotency_key: None,
             created_at: 0,
         },
         Event {
@@ -117,6 +121,7 @@ fn cut_point_selectors_preserve_atomic_tool_pairs_for_foreground_and_bot() -> Te
             source: None,
             kind: user_item("u3"),
             interrupted: false,
+            idempotency_key: None,
             created_at: 0,
         },
     ];
@@ -133,6 +138,7 @@ fn cut_point_selectors_preserve_atomic_tool_pairs_for_foreground_and_bot() -> Te
             source: None,
             kind: user_item("[from: foreground]\nbuild index"),
             interrupted: false,
+            idempotency_key: None,
             created_at: 0,
         },
         Event {
@@ -141,6 +147,7 @@ fn cut_point_selectors_preserve_atomic_tool_pairs_for_foreground_and_bot() -> Te
             source: None,
             kind: assistant_calls(&["s1"]),
             interrupted: false,
+            idempotency_key: None,
             created_at: 0,
         },
         Event {
@@ -149,6 +156,7 @@ fn cut_point_selectors_preserve_atomic_tool_pairs_for_foreground_and_bot() -> Te
             source: None,
             kind: cap_result("s1", "ok1"),
             interrupted: false,
+            idempotency_key: None,
             created_at: 0,
         },
         Event {
@@ -157,6 +165,7 @@ fn cut_point_selectors_preserve_atomic_tool_pairs_for_foreground_and_bot() -> Te
             source: None,
             kind: assistant_calls(&["s2"]),
             interrupted: false,
+            idempotency_key: None,
             created_at: 0,
         },
         Event {
@@ -165,6 +174,7 @@ fn cut_point_selectors_preserve_atomic_tool_pairs_for_foreground_and_bot() -> Te
             source: None,
             kind: cap_result("s2", "ok2"),
             interrupted: false,
+            idempotency_key: None,
             created_at: 0,
         },
     ];

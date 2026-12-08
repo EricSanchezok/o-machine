@@ -178,10 +178,13 @@ Rules:\n\
             ]
         });
 
-        if let Some(ref effort) = spec.reasoning_effort
-            && !effort.trim().is_empty()
-        {
-            body["reasoning_effort"] = Value::String(effort.clone());
+        if let Some(wire_effort) = match spec.reasoning_effort {
+            None | Some(proto::ReasoningEffort::Off) => None,
+            Some(proto::ReasoningEffort::Low) => Some("low"),
+            Some(proto::ReasoningEffort::Medium) => Some("medium"),
+            Some(proto::ReasoningEffort::High | proto::ReasoningEffort::Max) => Some("high"),
+        } {
+            body["reasoning_effort"] = Value::String(wire_effort.to_owned());
         }
 
         let builder = apply_auth_header(self.http.post(&url).json(&body), spec, api_key);

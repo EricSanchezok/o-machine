@@ -257,6 +257,58 @@ fn alert_halt_cerebellum_defaults_false_and_step_failed_serializes()
     Ok(())
 }
 
+#[test]
+fn attach_args_allow_omitted_body_id_and_reasoning_effort_roundtrips()
+-> Result<(), Box<dyn std::error::Error>> {
+    use om_ext_embodied::{AttachToolArgs, CerebellumUpsertRequest, LABEL_EMBODIED_BODY};
+    use proto::ReasoningEffort;
+
+    assert_eq!(LABEL_EMBODIED_BODY, "ext:embodied:body");
+
+    let empty_attach: AttachToolArgs = serde_json::from_value(serde_json::json!({}))?;
+    assert_eq!(empty_attach, AttachToolArgs::default());
+
+    let upsert: CerebellumUpsertRequest = serde_json::from_value(serde_json::json!({
+        "id": "fast_s1",
+        "protocol": "open_ai_structured",
+        "endpoint": "http://127.0.0.1:8000",
+        "model": "deepseek-chat",
+        "reasoning_effort": "low"
+    }))?;
+    assert_eq!(upsert.reasoning_effort, Some(ReasoningEffort::Low));
+    assert!(
+        serde_json::from_value::<CerebellumUpsertRequest>(serde_json::json!({
+            "id": "fast_s1",
+            "protocol": "open_ai_structured",
+            "endpoint": "http://127.0.0.1:8000",
+            "model": "deepseek-chat",
+            "reasoning_effort": "turbo"
+        }))
+        .is_err()
+    );
+    Ok(())
+}
+
+#[cfg(feature = "host")]
+#[test]
+fn embodied_registration_declares_metadata_and_control_interface()
+-> Result<(), Box<dyn std::error::Error>> {
+    use om_ext_embodied::{EMBODIED_CONTROL_NAMESPACE, EmbodiedManager};
+    use proto::SourceId;
+    use proto::event::Source;
+
+    let reg = EmbodiedManager::registration(Source::new(SourceId::new("ext:embodied")?, "ext"));
+    assert_eq!(reg.name.as_deref(), Some("Embodied Dual-Brain"));
+    assert_eq!(reg.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+    assert_eq!(reg.platform, Some(proto::current_platform_target()));
+    assert_eq!(reg.control_services.len(), 1);
+    assert_eq!(
+        reg.control_services[0].interface.as_deref(),
+        Some(EMBODIED_CONTROL_NAMESPACE)
+    );
+    Ok(())
+}
+
 fn sample_handshake(body_id: &str) -> BodyHandshake {
     BodyHandshake {
         protocol_version: BODY_PROTOCOL_VERSION.to_owned(),

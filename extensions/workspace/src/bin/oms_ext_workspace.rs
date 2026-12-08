@@ -35,7 +35,7 @@ use om_ext_workspace::{
 use proto::SourceId;
 use proto::event::Source;
 use proto::signal::{SignalFilter, SignalTopic};
-use proto::wire::{EXTENSION_PROTOCOL_VERSION, ExtensionRegistration};
+use proto::wire::ExtensionRegistration;
 use sdk::daemon::run_extension_daemon;
 use sdk::{ClientConfig, ExtensionClient, ExtensionClientConfig, OMachineClient};
 use tracing::{error, info};
@@ -307,15 +307,16 @@ async fn run_serve(args: ServeArgs, workdir_explicit_cli: bool) -> Result<()> {
     }
     let signal_filter = Some(SignalFilter::topics(signal_topics));
 
-    let registration = ExtensionRegistration {
-        protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
-        source: resolved.source.clone(),
-        capability_groups: manager.capability_groups(),
-        skills: Vec::new(),
-        hooks: Vec::new(),
-        signal_filter,
-        signal_specs: Vec::new(),
-        control_services,
+    let registration = ExtensionRegistration::new(resolved.source.clone())
+        .with_name("Workspace Sandbox")
+        .with_version(env!("CARGO_PKG_VERSION"))
+        .with_platform(proto::current_platform_target())
+        .with_capability_groups(manager.capability_groups())
+        .with_control_services(control_services);
+    let registration = if let Some(filter) = signal_filter {
+        registration.with_signal_filter(filter)
+    } else {
+        registration
     };
 
     let ext_client = ExtensionClient::connect_with_config(

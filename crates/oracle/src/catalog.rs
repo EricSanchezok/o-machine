@@ -361,6 +361,7 @@ fn normalize_model(provider_id: &str, model_id: &str, raw: RawModel) -> CatalogM
         Some(RawInterleaved::Other(_) | RawInterleaved::Object { .. }) | None => None,
     };
 
+    let supports_reasoning = raw.reasoning.unwrap_or(false);
     CatalogModel {
         spec: ModelSpec {
             id: model_id.to_owned(),
@@ -368,9 +369,10 @@ fn normalize_model(provider_id: &str, model_id: &str, raw: RawModel) -> CatalogM
             supported_mimes,
             max_context_tokens,
             max_output_tokens,
+            supports_reasoning: Some(supports_reasoning),
         },
         pricing,
-        supports_reasoning: raw.reasoning.unwrap_or(false),
+        supports_reasoning,
         supports_tool_call: raw.tool_call.unwrap_or(true),
         deprecated: raw
             .status

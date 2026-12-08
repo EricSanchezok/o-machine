@@ -77,6 +77,7 @@ impl Hook for RemoteHook {
             call_id: call_id.clone(),
             hook_id: self.hook_id.clone(),
             input,
+            bot_labels: (*ctx.bot_labels).clone(),
         };
         match ctx
             .cancel

@@ -64,14 +64,14 @@ pub use contract::{
     CerebellumTestReport, CerebellumUpsertRequest, DEFAULT_EMBODIED_GROUP, DecisionAxisSpec,
     DetachToolArgs, Directive, DiscreteOption, EMBODIED_CONTROL_NAMESPACE, EMBODIED_EXTENSION_ID,
     EmbodiedConfigTestReport, EmbodiedError, EmbodiedStatusReport, EscalationUrgency,
-    HOOK_EMBODIED_STATE, HysteresisDecisionKind, HysteresisHint, ListBodiesToolArgs, MediaFrameRef,
-    MediaStreamSpec, NamedTensor, ObserveToolArgs, RemoveResponse, Result, SensoryCue,
-    SessionEmergencyStopRequest, SessionEmergencyStopResponse, SessionListResponse,
-    SessionSnapshot, SessionState, SessionTraceEntry, SessionTraceRequest, SessionTraceResponse,
-    SetDirectiveToolArgs, StopToolArgs, TOOL_ATTACH, TOOL_DETACH, TOOL_LIST_BODIES, TOOL_OBSERVE,
-    TOOL_SET_DIRECTIVE, TOOL_STOP, body_dynamic_group_name, sanitize_untrusted_text,
-    validate_body_handshake, validate_cerebellum_spec, validate_identifier,
-    wrap_untrusted_body_telemetry,
+    HOOK_EMBODIED_STATE, HysteresisDecisionKind, HysteresisHint, LABEL_EMBODIED_BODY,
+    ListBodiesToolArgs, MediaFrameRef, MediaStreamSpec, NamedTensor, ObserveToolArgs,
+    RemoveResponse, Result, SensoryCue, SessionEmergencyStopRequest, SessionEmergencyStopResponse,
+    SessionListResponse, SessionSnapshot, SessionState, SessionTraceEntry, SessionTraceRequest,
+    SessionTraceResponse, SetDirectiveToolArgs, StopToolArgs, TOOL_ATTACH, TOOL_DETACH,
+    TOOL_LIST_BODIES, TOOL_OBSERVE, TOOL_SET_DIRECTIVE, TOOL_STOP, body_dynamic_group_name,
+    sanitize_untrusted_text, validate_body_handshake, validate_cerebellum_spec,
+    validate_identifier, wrap_untrusted_body_telemetry,
 };
 #[cfg(feature = "host")]
 pub use handler::EmbodiedManager;

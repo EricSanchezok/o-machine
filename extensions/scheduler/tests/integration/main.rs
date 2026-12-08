@@ -533,11 +533,7 @@ async fn scenario_2_bot_self_wake_direct_talk_replacement_acl_and_close_reaping(
         .bots()
         .spawn(
             &BotSender::Agent(Caller::Foreground),
-            "trainer".to_owned(),
-            "Long-running training monitor".to_owned(),
-            None,
-            None,
-            None,
+            BotSpawnRequest::new("trainer", "Long-running training monitor"),
         )
         .await?;
 
@@ -674,13 +670,7 @@ async fn scenario_3_signal_or_timeout_race_watch_and_payload_filter() -> TestRes
     let bot = h
         .admin
         .bots()
-        .spawn(&BotSpawnRequest {
-            name: "builder".to_owned(),
-            role: "CI watcher".to_owned(),
-            instructions: None,
-            parts: None,
-            policy: None,
-        })
+        .spawn(&BotSpawnRequest::new("builder", "CI watcher"))
         .await?;
 
     h.oracle.push_turn(vec![CapabilityCall::new(

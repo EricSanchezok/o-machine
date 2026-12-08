@@ -6,6 +6,8 @@
 //! anchor & compaction cursors, `Running`-first roster ordering, Unicode case-insensitive search
 //! (`om_contains_ci`), and `(updated_at DESC, id DESC)` keyset pagination.
 
+use std::collections::BTreeMap;
+
 use async_trait::async_trait;
 use kernel::store::{
     BotAnchor, BotCursor, BotPage, BotPatch, BotPolicy, BotQuery, BotRecord, BotStatus, BotStore,
@@ -13,7 +15,7 @@ use kernel::store::{
 };
 use kernel::telemetry::{Usage, UsageSummary};
 use kernel::{KernelError, Result, StoreErrorKind};
-use proto::{BotId, SourceId};
+use proto::{BotId, ReasoningEffort, SourceId};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{OptionalExtension as _, Row, params, params_from_iter};
 
@@ -45,7 +47,8 @@ impl BotStore for SqliteBotStore {
             .read(move |conn| {
                 let mut stmt = conn
                     .prepare_cached(
-                        "SELECT id, owner, name, role, instructions, policy_json, status, status_note,
+                        "SELECT id, owner, name, role, instructions, policy_json, model, reasoning_effort,
+                                labels_json, status, status_note,
                                 compacted_through_id, compacted_summary, anchor_json,
                                 usage_calls, usage_input_tokens, usage_cached_read,
                                 usage_cached_write, usage_output_tokens, usage_reasoning_tokens,
@@ -74,6 +77,8 @@ impl BotStore for SqliteBotStore {
             .map_err(|err| map_json_err("serialize bot anchor", &err))?;
         let policy_json = serde_json::to_string(&rec.policy)
             .map_err(|err| map_json_err("serialize bot policy", &err))?;
+        let labels_json = serde_json::to_string(&rec.labels)
+            .map_err(|err| map_json_err("serialize bot labels", &err))?;
         let in_roster = i64::from(rec.policy.in_roster);
         let cost = if rec.total_usage.cost_usd.is_finite() && rec.total_usage.cost_usd >= 0.0 {
             rec.total_usage.cost_usd
@@ -85,17 +90,19 @@ impl BotStore for SqliteBotStore {
             .write_tx(move |tx| {
                 tx.execute(
                     "INSERT INTO bots (
-                        id, owner, name, role, instructions, policy_json, in_roster, status, status_note,
+                        id, owner, name, role, instructions, policy_json, in_roster,
+                        model, reasoning_effort, labels_json, status, status_note,
                         compacted_through_id, compacted_summary, anchor_event_id, anchor_json,
                         usage_calls, usage_input_tokens, usage_cached_read, usage_cached_write,
                         usage_output_tokens, usage_reasoning_tokens, usage_cost_usd,
                         created_at, updated_at
                      ) VALUES (
-                        ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
-                        ?10, ?11, ?12, ?13,
-                        ?14, ?15, ?16, ?17,
-                        ?18, ?19, ?20,
-                        ?21, ?22
+                        ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                        ?8, ?9, ?10, ?11, ?12,
+                        ?13, ?14, ?15, ?16,
+                        ?17, ?18, ?19, ?20,
+                        ?21, ?22, ?23,
+                        ?24, ?25
                      )",
                     params![
                         rec.id.as_str(),
@@ -105,6 +112,9 @@ impl BotStore for SqliteBotStore {
                         rec.instructions,
                         policy_json,
                         in_roster,
+                        rec.model,
+                        rec.reasoning_effort.map(ReasoningEffort::as_str),
+                        labels_json,
                         encode_bot_status(rec.status),
                         rec.status_note,
                         u64_to_i64_sat(rec.compacted_through_id),
@@ -123,6 +133,17 @@ impl BotStore for SqliteBotStore {
                     ],
                 )
                 .map_err(|err| map_sqlite_err("insert bot", &err))?;
+                if !rec.labels.is_empty() {
+                    let mut stmt = tx
+                        .prepare_cached(
+                            "INSERT INTO bot_labels (bot_id, key, value) VALUES (?1, ?2, ?3)",
+                        )
+                        .map_err(|err| map_sqlite_err("prepare insert bot_labels", &err))?;
+                    for (key, value) in &rec.labels {
+                        stmt.execute(params![rec.id.as_str(), key, value])
+                            .map_err(|err| map_sqlite_err("insert bot_label", &err))?;
+                    }
+                }
                 Ok(())
             })
             .await
@@ -179,7 +200,8 @@ impl BotStore for SqliteBotStore {
             .write_tx(move |tx| {
                 let raw: Option<RawBotRecord> = tx
                     .query_row(
-                        "SELECT id, owner, name, role, instructions, policy_json, status, status_note,
+                        "SELECT id, owner, name, role, instructions, policy_json, model, reasoning_effort,
+                                labels_json, status, status_note,
                                 compacted_through_id, compacted_summary, anchor_json,
                                 usage_calls, usage_input_tokens, usage_cached_read,
                                 usage_cached_write, usage_output_tokens, usage_reasoning_tokens,
@@ -203,6 +225,8 @@ impl BotStore for SqliteBotStore {
                     .map_err(KernelError::InvalidArgument)?;
                 let policy_json = serde_json::to_string(&record.policy)
                     .map_err(|err| map_json_err("serialize patched bot policy", &err))?;
+                let labels_json = serde_json::to_string(&record.labels)
+                    .map_err(|err| map_json_err("serialize patched bot labels", &err))?;
                 let in_roster = i64::from(record.policy.in_roster);
 
                 tx.execute(
@@ -212,19 +236,44 @@ impl BotStore for SqliteBotStore {
                          instructions = ?3,
                          policy_json = ?4,
                          in_roster = ?5,
-                         updated_at = ?6
-                     WHERE id = ?7",
+                         model = ?6,
+                         reasoning_effort = ?7,
+                         labels_json = ?8,
+                         updated_at = ?9
+                     WHERE id = ?10",
                     params![
                         record.name,
                         record.role,
                         record.instructions,
                         policy_json,
                         in_roster,
+                        record.model,
+                        record.reasoning_effort.map(ReasoningEffort::as_str),
+                        labels_json,
                         record.updated_at,
                         bot_id.as_str(),
                     ],
                 )
                 .map_err(|err| map_sqlite_err("patch bot", &err))?;
+                for (key, maybe_val) in &patch.labels {
+                    match maybe_val {
+                        Some(val) => {
+                            tx.execute(
+                                "INSERT INTO bot_labels (bot_id, key, value) VALUES (?1, ?2, ?3)
+                                 ON CONFLICT(bot_id, key) DO UPDATE SET value = excluded.value",
+                                params![bot_id.as_str(), key, val],
+                            )
+                            .map_err(|err| map_sqlite_err("upsert bot_label", &err))?;
+                        }
+                        None => {
+                            tx.execute(
+                                "DELETE FROM bot_labels WHERE bot_id = ?1 AND key = ?2",
+                                params![bot_id.as_str(), key],
+                            )
+                            .map_err(|err| map_sqlite_err("delete bot_label", &err))?;
+                        }
+                    }
+                }
                 Ok(record)
             })
             .await
@@ -357,7 +406,7 @@ impl BotStore for SqliteBotStore {
             .read(move |conn| {
                 let mut stmt = conn
                     .prepare_cached(
-                        "SELECT id, owner, name, role, status, status_note, updated_at
+                        "SELECT id, owner, name, role, model, reasoning_effort, labels_json, status, status_note, updated_at
                          FROM bots
                          WHERE status != 'closed' AND in_roster = 1
                          ORDER BY CASE WHEN status = 'running' THEN 0 ELSE 1 END ASC,
@@ -390,7 +439,7 @@ impl BotStore for SqliteBotStore {
         self.db
             .read(move |conn| {
                 let mut sql = String::from(
-                    "SELECT id, owner, name, role, status, status_note, updated_at FROM bots WHERE 1=1",
+                    "SELECT id, owner, name, role, model, reasoning_effort, labels_json, status, status_note, updated_at FROM bots WHERE 1=1",
                 );
                 let mut bind_vals: Vec<SqlValue> = Vec::new();
 
@@ -405,6 +454,13 @@ impl BotStore for SqliteBotStore {
                 if let Some(in_roster) = q.in_roster {
                     sql.push_str(" AND in_roster = ?");
                     bind_vals.push(SqlValue::Integer(i64::from(in_roster)));
+                }
+                for (key, value) in &q.labels {
+                    sql.push_str(
+                        " AND EXISTS (SELECT 1 FROM bot_labels bl WHERE bl.bot_id = bots.id AND bl.key = ? AND bl.value = ?)",
+                    );
+                    bind_vals.push(SqlValue::Text(key.clone()));
+                    bind_vals.push(SqlValue::Text(value.clone()));
                 }
                 if let Some(kw) = q
                     .keyword
@@ -469,6 +525,9 @@ struct RawBotRecord {
     role: String,
     instructions: Option<String>,
     policy_json: String,
+    model: Option<String>,
+    reasoning_effort: Option<String>,
+    labels_json: String,
     status: String,
     status_note: Option<String>,
     compacted_through_id: i64,
@@ -499,6 +558,9 @@ impl RawBotRecord {
                 format!("corrupt bot owner: {err}"),
             )
         })?;
+        let reasoning_effort = decode_opt_reasoning_effort(self.reasoning_effort.as_deref())?;
+        let labels: BTreeMap<String, String> = serde_json::from_str(&self.labels_json)
+            .map_err(|err| map_json_err("deserialize bot labels", &err))?;
         let status = decode_bot_status(&self.status)?;
         let policy: BotPolicy = serde_json::from_str(&self.policy_json)
             .map_err(|err| map_json_err("deserialize bot policy", &err))?;
@@ -515,6 +577,9 @@ impl RawBotRecord {
             role: self.role,
             instructions: self.instructions,
             policy,
+            model: self.model,
+            reasoning_effort,
+            labels,
             status,
             status_note: self.status_note,
             compacted_through_id: i64_to_u64_sat(self.compacted_through_id),
@@ -543,20 +608,23 @@ fn read_bot_record_row(row: &Row<'_>) -> rusqlite::Result<RawBotRecord> {
         role: row.get(3)?,
         instructions: row.get(4)?,
         policy_json: row.get(5)?,
-        status: row.get(6)?,
-        status_note: row.get(7)?,
-        compacted_through_id: row.get(8)?,
-        compacted_summary: row.get(9)?,
-        anchor_json: row.get(10)?,
-        usage_calls: row.get(11)?,
-        usage_input_tokens: row.get(12)?,
-        usage_cached_read: row.get(13)?,
-        usage_cached_write: row.get(14)?,
-        usage_output_tokens: row.get(15)?,
-        usage_reasoning_tokens: row.get(16)?,
-        usage_cost_usd: row.get(17)?,
-        created_at: row.get(18)?,
-        updated_at: row.get(19)?,
+        model: row.get(6)?,
+        reasoning_effort: row.get(7)?,
+        labels_json: row.get(8)?,
+        status: row.get(9)?,
+        status_note: row.get(10)?,
+        compacted_through_id: row.get(11)?,
+        compacted_summary: row.get(12)?,
+        anchor_json: row.get(13)?,
+        usage_calls: row.get(14)?,
+        usage_input_tokens: row.get(15)?,
+        usage_cached_read: row.get(16)?,
+        usage_cached_write: row.get(17)?,
+        usage_output_tokens: row.get(18)?,
+        usage_reasoning_tokens: row.get(19)?,
+        usage_cost_usd: row.get(20)?,
+        created_at: row.get(21)?,
+        updated_at: row.get(22)?,
     })
 }
 
@@ -565,6 +633,9 @@ struct RawBotSummary {
     owner: Option<String>,
     name: String,
     role: String,
+    model: Option<String>,
+    reasoning_effort: Option<String>,
+    labels_json: String,
     status: String,
     status_note: Option<String>,
     updated_at: i64,
@@ -584,11 +655,16 @@ impl RawBotSummary {
                 format!("corrupt bot owner: {err}"),
             )
         })?;
+        let labels: BTreeMap<String, String> = serde_json::from_str(&self.labels_json)
+            .map_err(|err| map_json_err("deserialize bot summary labels", &err))?;
         Ok(BotSummary {
             id,
             owner,
             name: self.name,
             role: self.role,
+            model: self.model,
+            reasoning_effort: decode_opt_reasoning_effort(self.reasoning_effort.as_deref())?,
+            labels,
             status: decode_bot_status(&self.status)?,
             status_note: self.status_note,
             updated_at: self.updated_at,
@@ -602,8 +678,23 @@ fn read_bot_summary_row(row: &Row<'_>) -> rusqlite::Result<RawBotSummary> {
         owner: row.get(1)?,
         name: row.get(2)?,
         role: row.get(3)?,
-        status: row.get(4)?,
-        status_note: row.get(5)?,
-        updated_at: row.get(6)?,
+        model: row.get(4)?,
+        reasoning_effort: row.get(5)?,
+        labels_json: row.get(6)?,
+        status: row.get(7)?,
+        status_note: row.get(8)?,
+        updated_at: row.get(9)?,
     })
+}
+
+fn decode_opt_reasoning_effort(raw: Option<&str>) -> Result<Option<ReasoningEffort>> {
+    raw.map(|s| {
+        s.parse::<ReasoningEffort>().map_err(|err| {
+            KernelError::store(
+                StoreErrorKind::Serialization,
+                format!("corrupt bot reasoning_effort: {err}"),
+            )
+        })
+    })
+    .transpose()
 }

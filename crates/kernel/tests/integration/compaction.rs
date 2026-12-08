@@ -218,11 +218,8 @@ async fn bot_step_compaction_reinserts_latest_user_anchor_and_handles_expired_bl
         .bots()
         .spawn(
             &kernel::bot::BotSender::foreground(),
-            "migrator".to_owned(),
-            "Schema migrator".to_owned(),
-            None,
-            Some(vec![Part::text("Execute migration v2 end-to-end")]),
-            None,
+            proto::control::BotSpawnRequest::new("migrator", "Schema migrator")
+                .with_parts(vec![Part::text("Execute migration v2 end-to-end")]),
         )
         .await?;
     h.wait_until_bots_idle().await;
@@ -358,11 +355,8 @@ async fn context_overflow_heals_via_same_model_emergency_compact_then_falls_back
         .bots()
         .spawn(
             &kernel::bot::BotSender::foreground(),
-            "emerg-compact".to_owned(),
-            "Recovery worker".to_owned(),
-            None,
-            Some(vec![Part::text("Run emergency compact task")]),
-            None,
+            proto::control::BotSpawnRequest::new("emerg-compact", "Recovery worker")
+                .with_parts(vec![Part::text("Run emergency compact task")]),
         )
         .await?;
     h.wait_until_bots_idle().await;
@@ -404,11 +398,8 @@ async fn context_overflow_heals_via_same_model_emergency_compact_then_falls_back
         .bots()
         .spawn(
             &kernel::bot::BotSender::foreground(),
-            "emerg-trim".to_owned(),
-            "Fallback trim worker".to_owned(),
-            None,
-            Some(vec![Part::text("Run single-group trim task")]),
-            None,
+            proto::control::BotSpawnRequest::new("emerg-trim", "Fallback trim worker")
+                .with_parts(vec![Part::text("Run single-group trim task")]),
         )
         .await?;
     h.wait_until_bots_idle().await;
@@ -578,11 +569,8 @@ async fn bot_mid_turn_compaction_reruns_before_infer_and_skips_wasted_exit_call(
         .bots()
         .spawn(
             &kernel::bot::BotSender::foreground(),
-            "researcher".to_owned(),
-            "Long-running researcher".to_owned(),
-            None,
-            Some(vec![Part::text("Research competitors end-to-end")]),
-            None,
+            proto::control::BotSpawnRequest::new("researcher", "Long-running researcher")
+                .with_parts(vec![Part::text("Research competitors end-to-end")]),
         )
         .await?;
     h.wait_until_bots_idle().await;

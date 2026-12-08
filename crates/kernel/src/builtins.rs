@@ -15,11 +15,12 @@ use async_trait::async_trait;
 use proto::capability::{
     AgentExposure, CapabilitySpec, InterruptPolicy, KERNEL_GROUP_NAME, is_valid_group_name,
 };
+use proto::control::BotSpawnRequest;
 use proto::event::{AssistantTurn, EventKind, Part, Priority, Source};
 use proto::identity::FieldPatch;
 use proto::policy::{BotPolicyLayer, MOUNT_POLICY_LAYER, PolicyRule};
 use proto::skill::is_valid_skill_name;
-use proto::{CapabilityOutput, SourceId, Value};
+use proto::{CapabilityOutput, ReasoningEffort, SourceId, Value};
 use serde_json::json;
 
 use crate::bot::{BotPool, BotSender};
@@ -119,7 +120,7 @@ impl SpawnCapability {
         Self {
             spec: CapabilitySpec {
                 name: Self::NAME.to_owned(),
-                description: "Create a persistent specialist Bot with role and optional instructions, mounted capability groups, mounted skills, or initial multimodal parts".to_owned(),
+                description: "Create a persistent specialist Bot with role and optional instructions, mounted capability groups, mounted skills, model route, reasoning_effort, coordinate labels, or initial multimodal parts".to_owned(),
                 params_schema: json!({
                     "type": "object",
                     "required": ["name", "role"],
@@ -136,6 +137,20 @@ impl SpawnCapability {
                             "type": "array",
                             "items": { "type": "string" },
                             "description": "Optional Zone 0B skill names to mount in the 'mount' policy layer (omit to inherit all Skills)"
+                        },
+                        "model": {
+                            "type": "string",
+                            "description": "Optional per-Bot model route alias or provider/model override (omit to inherit default Bot model)"
+                        },
+                        "reasoning_effort": {
+                            "type": "string",
+                            "enum": ["off", "low", "medium", "high", "max"],
+                            "description": "Optional per-Bot reasoning effort override (omit to inherit default)"
+                        },
+                        "labels": {
+                            "type": "object",
+                            "additionalProperties": { "type": "string" },
+                            "description": "Optional semantic-free key-value coordinate labels (<=32 entries; lowercase ASCII keys)"
                         },
                         "parts": multimodal_parts_schema("Optional initial multimodal task parts delivered immediately")
                     },
@@ -162,7 +177,25 @@ impl Capability for SpawnCapability {
             .get("instructions")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        let model = match args.get("model") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(_) => {
+                return Err(KernelError::InvalidArgument(
+                    "invalid 'model': expected non-empty string".to_owned(),
+                ));
+            }
+        };
+        let reasoning_effort = match args.get("reasoning_effort") {
+            None | Some(Value::Null) => None,
+            Some(val) => Some(
+                serde_json::from_value::<ReasoningEffort>(val.clone()).map_err(|e| {
+                    KernelError::InvalidArgument(format!("invalid 'reasoning_effort': {e}"))
+                })?,
+            ),
+        };
         let initial_parts = parse_optional_parts(&args)?;
+        let labels = parse_optional_labels_map(&args)?;
         let mount_groups = parse_optional_mount_groups(&args)?;
         let mount_skills = parse_optional_mount_skills(&args)?;
         let policy = if mount_groups.is_some() || mount_skills.is_some() {
@@ -186,13 +219,28 @@ impl Capability for SpawnCapability {
         let bots = upgrade_bots(&self.bots)?;
         let sender = BotSender::Agent(ctx.caller);
         let record = bots
-            .spawn(&sender, name, role, instructions, initial_parts, policy)
+            .spawn(
+                &sender,
+                BotSpawnRequest {
+                    name,
+                    role,
+                    instructions,
+                    parts: initial_parts,
+                    policy,
+                    model,
+                    reasoning_effort,
+                    labels,
+                },
+            )
             .await?;
         Ok(CapabilityOutput::text(
             json!({
                 "bot_id": record.id,
                 "name": record.name,
                 "role": record.role,
+                "model": record.model,
+                "reasoning_effort": record.reasoning_effort,
+                "labels": record.labels,
                 "status": record.status,
                 "policy": record.policy,
             })
@@ -213,7 +261,7 @@ impl PatchBotCapability {
         Self {
             spec: CapabilitySpec {
                 name: Self::NAME.to_owned(),
-                description: "Partially update an existing Bot's name, role, instructions, mounted capability groups, or mounted skills (changes persist immediately and apply on its next run)".to_owned(),
+                description: "Partially update an existing Bot's name, role, instructions, model, reasoning_effort, labels, mounted capability groups, or mounted skills (changes persist immediately and apply on its next run)".to_owned(),
                 params_schema: json!({
                     "type": "object",
                     "required": ["bot_id"],
@@ -234,6 +282,20 @@ impl PatchBotCapability {
                             "type": ["array", "null"],
                             "items": { "type": "string" },
                             "description": "Replacement Zone 0B skill names for the 'mount' policy layer, or null to clear the skill mount restriction"
+                        },
+                        "model": {
+                            "type": ["string", "null"],
+                            "description": "Replacement per-Bot model route alias or provider/model override, or null to clear back to default"
+                        },
+                        "reasoning_effort": {
+                            "type": ["string", "null"],
+                            "enum": ["off", "low", "medium", "high", "max", null],
+                            "description": "Replacement per-Bot reasoning effort override, or null to clear back to default"
+                        },
+                        "labels": {
+                            "type": "object",
+                            "additionalProperties": { "type": ["string", "null"] },
+                            "description": "Partial label updates: string upserts key, null deletes key"
                         }
                     },
                     "additionalProperties": false
@@ -252,36 +314,22 @@ impl Capability for PatchBotCapability {
         &self.spec
     }
 
-    async fn invoke(&self, args: Value, _ctx: InvokeContext) -> Result<CapabilityOutput> {
+    async fn invoke(&self, args: Value, ctx: InvokeContext) -> Result<CapabilityOutput> {
         let bot_id = BotPool::parse_bot_id(required_str(&args, "bot_id")?)?;
-        let name = match args.get("name") {
-            None => None,
-            Some(Value::String(s)) => Some(s.clone()),
-            Some(_) => {
-                return Err(KernelError::InvalidArgument(
-                    "invalid 'name': expected non-empty string".to_owned(),
-                ));
-            }
-        };
-        let role = match args.get("role") {
-            None => None,
-            Some(Value::String(s)) => Some(s.clone()),
-            Some(_) => {
-                return Err(KernelError::InvalidArgument(
-                    "invalid 'role': expected non-empty string".to_owned(),
-                ));
-            }
-        };
-        let instructions = match args.get("instructions") {
+        let name = parse_optional_string(&args, "name")?;
+        let role = parse_optional_string(&args, "role")?;
+        let instructions = parse_string_field_patch(&args, "instructions")?;
+        let model = parse_string_field_patch(&args, "model")?;
+        let reasoning_effort = match args.get("reasoning_effort") {
             None => FieldPatch::Unchanged,
             Some(Value::Null) => FieldPatch::Clear,
-            Some(Value::String(s)) => FieldPatch::Set(s.clone()),
-            Some(_) => {
-                return Err(KernelError::InvalidArgument(
-                    "invalid 'instructions': expected string or null".to_owned(),
-                ));
-            }
+            Some(val) => FieldPatch::Set(
+                serde_json::from_value::<ReasoningEffort>(val.clone()).map_err(|e| {
+                    KernelError::InvalidArgument(format!("invalid 'reasoning_effort': {e}"))
+                })?,
+            ),
         };
+        let labels = parse_optional_label_patch_map(&args)?;
         let groups_patch = parse_mount_field_patch(args.get("groups"), parse_group_name_list)?;
         let skills_patch = parse_mount_field_patch(args.get("skills"), parse_skill_name_list)?;
         let bots = upgrade_bots(&self.bots)?;
@@ -292,14 +340,21 @@ impl Capability for PatchBotCapability {
             role,
             instructions,
             policy,
+            model,
+            reasoning_effort,
+            labels,
         };
-        let updated = bots.patch(&bot_id, patch).await?;
+        let sender = BotSender::Agent(ctx.caller);
+        let updated = bots.patch(&sender, &bot_id, patch).await?;
         Ok(CapabilityOutput::text(
             json!({
                 "bot_id": updated.id,
                 "name": updated.name,
                 "role": updated.role,
                 "instructions": updated.instructions,
+                "model": updated.model,
+                "reasoning_effort": updated.reasoning_effort,
+                "labels": updated.labels,
                 "status": updated.status,
                 "policy": updated.policy,
             })
@@ -598,7 +653,7 @@ impl QueryBotsCapability {
             spec: CapabilitySpec {
                 name: Self::NAME.to_owned(),
                 description:
-                    "Inspect a specific Bot by bot_id or search/paginate Bots by status and keyword"
+                    "Inspect a specific Bot by bot_id or search/paginate Bots by status, in_roster, labels, and keyword"
                         .to_owned(),
                 params_schema: json!({
                     "type": "object",
@@ -607,6 +662,11 @@ impl QueryBotsCapability {
                         "status": { "type": "string", "enum": ["idle", "running", "failed", "cancelled", "closed"] },
                         "in_roster": { "type": "boolean", "description": "Optional filter on Foreground roster visibility" },
                         "keyword": { "type": "string" },
+                        "labels": {
+                            "type": "object",
+                            "additionalProperties": { "type": "string" },
+                            "description": "Optional exact-match AND label selector"
+                        },
                         "cursor": {
                             "type": "object",
                             "required": ["updated_at", "id"],
@@ -666,6 +726,7 @@ impl Capability for QueryBotsCapability {
             .get("keyword")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        let labels = parse_optional_labels_map(&args)?;
         let cursor = match args.get("cursor") {
             Some(Value::Null) | None => None,
             Some(v) => Some(
@@ -686,6 +747,7 @@ impl Capability for QueryBotsCapability {
                 owner: None,
                 in_roster,
                 keyword,
+                labels,
                 cursor,
                 limit,
             })
@@ -977,6 +1039,50 @@ fn parse_skill_name_list(val: &Value) -> Result<Vec<String>> {
         }
     }
     Ok(out)
+}
+
+fn parse_optional_string(args: &Value, field: &str) -> Result<Option<String>> {
+    match args.get(field) {
+        None => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(KernelError::InvalidArgument(format!(
+            "invalid '{field}': expected non-empty string"
+        ))),
+    }
+}
+
+fn parse_string_field_patch(args: &Value, field: &str) -> Result<FieldPatch<String>> {
+    match args.get(field) {
+        None => Ok(FieldPatch::Unchanged),
+        Some(Value::Null) => Ok(FieldPatch::Clear),
+        Some(Value::String(s)) => Ok(FieldPatch::Set(s.clone())),
+        Some(_) => Err(KernelError::InvalidArgument(format!(
+            "invalid '{field}': expected string or null"
+        ))),
+    }
+}
+
+fn parse_optional_labels_map(args: &Value) -> Result<BTreeMap<String, String>> {
+    match args.get("labels") {
+        None | Some(Value::Null) => Ok(BTreeMap::new()),
+        Some(val) => serde_json::from_value::<BTreeMap<String, String>>(val.clone()).map_err(|e| {
+            KernelError::InvalidArgument(format!(
+                "invalid 'labels': expected string-to-string object ({e})"
+            ))
+        }),
+    }
+}
+
+fn parse_optional_label_patch_map(args: &Value) -> Result<BTreeMap<String, Option<String>>> {
+    match args.get("labels") {
+        None | Some(Value::Null) => Ok(BTreeMap::new()),
+        Some(val) => serde_json::from_value::<BTreeMap<String, Option<String>>>(val.clone())
+            .map_err(|e| {
+                KernelError::InvalidArgument(format!(
+                    "invalid 'labels': expected object mapping string keys to string or null ({e})"
+                ))
+            }),
+    }
 }
 
 fn required_str<'a>(args: &'a Value, field: &str) -> Result<&'a str> {

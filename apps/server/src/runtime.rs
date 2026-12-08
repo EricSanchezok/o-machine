@@ -21,7 +21,7 @@ use kernel::oracle::Oracle;
 use kernel::{Clock, Kernel, KernelError, StoreErrorKind, SystemClock};
 use proto::identity::{IdentityLog, SignedIdentityProfile};
 use proto::pairing::{PairingTicket, PairingTicketSummary};
-use proto::{EXT_CONTROL_NAMESPACE, MachineId, ORACLE_CONTROL_NAMESPACE};
+use proto::{MachineId, ORACLE_CONTROL_NAMESPACE};
 use storage::{FsSecretStore, SecretMasterKey, StorageBundle};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -286,10 +286,7 @@ impl ServerDaemon {
             .kernel
             .gateway()
             .unregister_control_service(ORACLE_CONTROL_NAMESPACE);
-        let _ = self
-            .kernel
-            .gateway()
-            .unregister_control_service(EXT_CONTROL_NAMESPACE);
+        self.kernel.gateway().detach_extension_supervisor();
         self.extensions.shutdown().await;
 
         self.gateway_server.shutdown();
@@ -403,10 +400,7 @@ impl Drop for ServerDaemon {
             .kernel
             .gateway()
             .unregister_control_service(ORACLE_CONTROL_NAMESPACE);
-        let _ = self
-            .kernel
-            .gateway()
-            .unregister_control_service(EXT_CONTROL_NAMESPACE);
+        self.kernel.gateway().detach_extension_supervisor();
         self.extensions.abort_all();
 
         self.gateway_server.shutdown();
@@ -534,10 +528,11 @@ fn mount_extension_host(
         },
     )?);
     extensions.attach_signals(Arc::downgrade(kernel.signals()));
-    let ext_ctrl: Arc<dyn ControlNamespace> = Arc::clone(&extensions) as Arc<dyn ControlNamespace>;
+    let supervisor: Arc<dyn kernel::gateway::ExtensionSupervisor> =
+        Arc::clone(&extensions) as Arc<dyn kernel::gateway::ExtensionSupervisor>;
     kernel
         .gateway()
-        .register_host_control_service(ExtensionHost::control_service_spec(), ext_ctrl)?;
+        .attach_extension_supervisor(Arc::downgrade(&supervisor));
     Ok(extensions)
 }
 

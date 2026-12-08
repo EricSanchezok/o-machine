@@ -335,6 +335,7 @@ async fn skill_foreground_zone0b_bot_zoneb0c_and_patch_mount_preservation() -> T
         .kernel
         .bots()
         .patch(
+            &BotSender::foreground(),
             &bot_id,
             BotPatch {
                 policy: Some(BotPolicyPatch {
@@ -477,14 +478,12 @@ async fn skill_bot_read_skill_enforces_policy_hard_gates() -> TestResult {
         .bots()
         .spawn(
             &BotSender::foreground(),
-            "restricted".to_owned(),
-            "Limited reader".to_owned(),
-            None,
-            None,
-            Some(BotPolicy {
-                layers,
-                in_roster: true,
-            }),
+            proto::control::BotSpawnRequest::new("restricted", "Limited reader").with_policy(
+                BotPolicy {
+                    layers,
+                    in_roster: true,
+                },
+            ),
         )
         .await?;
 
@@ -588,11 +587,7 @@ async fn skill_syscall_scope_grants_supervised_extension_write_without_opening_r
         .bots()
         .spawn(
             &BotSender::foreground(),
-            "reader".to_owned(),
-            "Skill reader".to_owned(),
-            None,
-            None,
-            None,
+            proto::control::BotSpawnRequest::new("reader", "Skill reader"),
         )
         .await?;
     h.oracle.push_step(

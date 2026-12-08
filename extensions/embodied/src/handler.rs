@@ -27,7 +27,7 @@ use proto::hook::{
 };
 use proto::signal::{Signal, SignalFilter, SignalSpec, SignalTopic};
 use proto::store::BotStatus;
-use proto::wire::{EXTENSION_PROTOCOL_VERSION, ExtensionRegistration};
+use proto::wire::ExtensionRegistration;
 use proto::{
     CapabilityOutput, ControlActionSpec, ControlServiceSpec, ExtensionConfigSnapshot, SourceId,
     Value,
@@ -57,12 +57,13 @@ use crate::contract::{
     CONTROL_SESSION_LIST, CONTROL_SESSION_TRACE, CONTROL_STATUS, CONTROL_TEST_CONFIG,
     CerebellumIdRequest, CerebellumUpsertRequest, DEFAULT_BEFORE_INFER_TIMEOUT_MS,
     DEFAULT_EMBODIED_GROUP, DetachToolArgs, EMBODIED_CONTROL_NAMESPACE, EmbodiedConfigTestReport,
-    EmbodiedError, EmbodiedStatusReport, HOOK_EMBODIED_STATE, ListBodiesToolArgs, ObserveToolArgs,
-    RemoveResponse, Result, SIGNAL_BODY_OFFLINE, SIGNAL_BODY_ONLINE, SIGNAL_SESSION_EMERGENCY,
-    SIGNAL_SESSION_ESCALATED, SIGNAL_SESSION_SAFETY_LOCK_CHANGED, SessionEmergencyStopRequest,
-    SessionEmergencyStopResponse, SessionListResponse, SessionTraceRequest, SessionTraceResponse,
-    SetDirectiveToolArgs, StopToolArgs, TOOL_ATTACH, TOOL_DETACH, TOOL_LIST_BODIES, TOOL_OBSERVE,
-    TOOL_SET_DIRECTIVE, TOOL_STOP,
+    EmbodiedError, EmbodiedStatusReport, HOOK_EMBODIED_STATE, LABEL_EMBODIED_BODY,
+    ListBodiesToolArgs, ObserveToolArgs, RemoveResponse, Result, SIGNAL_BODY_OFFLINE,
+    SIGNAL_BODY_ONLINE, SIGNAL_SESSION_EMERGENCY, SIGNAL_SESSION_ESCALATED,
+    SIGNAL_SESSION_SAFETY_LOCK_CHANGED, SessionEmergencyStopRequest, SessionEmergencyStopResponse,
+    SessionListResponse, SessionTraceRequest, SessionTraceResponse, SetDirectiveToolArgs,
+    StopToolArgs, TOOL_ATTACH, TOOL_DETACH, TOOL_LIST_BODIES, TOOL_OBSERVE, TOOL_SET_DIRECTIVE,
+    TOOL_STOP,
 };
 use crate::host_port::{EmbodiedHostPort, GatewayEmbodiedHostPort};
 use crate::layout::EmbodiedLayout;
@@ -266,19 +267,18 @@ impl EmbodiedManager {
     /// Builds the complete [`ExtensionRegistration`] handshake for `WS /v1/extension`.
     #[must_use]
     pub fn registration(source: Source) -> ExtensionRegistration {
-        ExtensionRegistration {
-            protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
-            source,
-            capability_groups: vec![Self::base_capability_group()],
-            skills: Vec::new(),
-            hooks: Self::hooks(),
-            signal_filter: Some(
+        ExtensionRegistration::new(source)
+            .with_name("Embodied Dual-Brain")
+            .with_version(env!("CARGO_PKG_VERSION"))
+            .with_platform(proto::current_platform_target())
+            .with_capability_groups(vec![Self::base_capability_group()])
+            .with_hooks(Self::hooks())
+            .with_signal_filter(
                 SignalFilter::topics([SignalTopic::Bots, SignalTopic::Auth, SignalTopic::Custom])
                     .with_exclude_self(true),
-            ),
-            signal_specs: Self::signal_specs(),
-            control_services: Self::control_services(),
-        }
+            )
+            .with_signal_specs(Self::signal_specs())
+            .with_control_services(Self::control_services())
     }
 
     /// Builds the base `AgentExposure::Bot` capability group (`ext_embodied_body__*`).
@@ -294,7 +294,7 @@ impl EmbodiedManager {
             ),
             instructions: Some(
                 "You are the System-2 Brain operating external virtual or physical Bodies via `ext_embodied_body__*` and Body-specific `ext_embodied_b_<slug>__*` domain tools.\n\
-                 1. Call `list_bodies` then `attach(body_id)` to claim an exclusive write lease before acting.\n\
+                 1. Call `list_bodies` then `attach(body_id?)` (omit `body_id` when this Bot carries label `ext:embodied:body`) to claim an exclusive write lease before acting.\n\
                  2. If a Body is `SafetyLocked`, do NOT attempt motion; ask the user/Foreground to unlock it via `om embodied body unlock <body_id>`.\n\
                  3. Delegate continuous/real-time control to the remote System-1 Cerebellum via `set_directive(intent, rules, params?)` instead of polling `observe` in a loop.\n\
                  4. Use dynamic `ext_embodied_b_<slug>__*` tools for low-frequency, precise System-2 transactions; normal S1 output pauses automatically while the tool runs.\n\
@@ -322,10 +322,9 @@ impl EmbodiedManager {
                     params_schema: json!({
                         "type": "object",
                         "properties": {
-                            "body_id": { "type": "string", "minLength": 1, "maxLength": 64, "description": "Target Body identifier." },
+                            "body_id": { "type": "string", "minLength": 1, "maxLength": 64, "description": "Target Body identifier (optional when this Bot carries label 'ext:embodied:body')." },
                             "cerebellum_id": { "type": "string", "description": "Optional remote Cerebellum ID override for this session (pass 'none' for Brain-only mode)." }
                         },
-                        "required": ["body_id"],
                         "additionalProperties": false
                     }),
                     locks: Vec::new(),
@@ -337,7 +336,7 @@ impl EmbodiedManager {
                     params_schema: json!({
                         "type": "object",
                         "properties": {
-                            "body_id": { "type": "string", "minLength": 1, "maxLength": 64, "description": "Target Body identifier (optional when attached to exactly one Body)." }
+                            "body_id": { "type": "string", "minLength": 1, "maxLength": 64, "description": "Target Body identifier (optional when attached to one Body or labeled with 'ext:embodied:body')." }
                         },
                         "additionalProperties": false
                     }),
@@ -350,7 +349,7 @@ impl EmbodiedManager {
                     params_schema: json!({
                         "type": "object",
                         "properties": {
-                            "body_id": { "type": "string", "minLength": 1, "maxLength": 64, "description": "Target Body identifier (optional when attached to exactly one Body)." },
+                            "body_id": { "type": "string", "minLength": 1, "maxLength": 64, "description": "Target Body identifier (optional when attached to one Body or labeled with 'ext:embodied:body')." },
                             "intent": { "type": "string", "minLength": 1, "description": "Core natural-language objective for the Cerebellum." },
                             "rules": { "type": "array", "items": { "type": "string" }, "description": "Behavioral constraints and escalation criteria." },
                             "params": { "type": "object", "description": "Optional Body-specific structured parameters validated against the Body's directive_params_schema." },
@@ -369,7 +368,7 @@ impl EmbodiedManager {
                     params_schema: json!({
                         "type": "object",
                         "properties": {
-                            "body_id": { "type": "string", "minLength": 1, "maxLength": 64, "description": "Target Body identifier (optional when attached to exactly one Body)." },
+                            "body_id": { "type": "string", "minLength": 1, "maxLength": 64, "description": "Target Body identifier (optional when attached to one Body or labeled with 'ext:embodied:body')." },
                             "emergency": { "type": "boolean", "default": false, "description": "Send EmergencyHold instead of SoftPause and cancel in-flight domain tools." },
                             "reason": { "type": "string", "description": "Optional human-readable stop reason." }
                         },
@@ -384,7 +383,7 @@ impl EmbodiedManager {
                     params_schema: json!({
                         "type": "object",
                         "properties": {
-                            "body_id": { "type": "string", "minLength": 1, "maxLength": 64, "description": "Target Body identifier (optional when attached to exactly one Body)." },
+                            "body_id": { "type": "string", "minLength": 1, "maxLength": 64, "description": "Target Body identifier (optional when attached to one Body or labeled with 'ext:embodied:body')." },
                             "include_media": { "type": "boolean", "default": false, "description": "Capture fresh media frames and attach them as Part::Blob." },
                             "stream_ids": { "type": "array", "items": { "type": "string" }, "description": "Optional subset of Body media stream_ids to capture." }
                         },
@@ -429,6 +428,7 @@ impl EmbodiedManager {
     pub fn control_services() -> Vec<ControlServiceSpec> {
         vec![
             ControlServiceSpec::new(EMBODIED_CONTROL_NAMESPACE)
+                .with_interface(EMBODIED_CONTROL_NAMESPACE)
                 .with_description(
                     "Universal real-time embodied dual-brain runtime: remote Cerebellum registry, external Body lifecycle & safety lock, and live session telemetry/emergency stop",
                 )
@@ -618,6 +618,33 @@ impl EmbodiedManager {
         })
     }
 
+    fn list_bodies_output(&self, include_offline: bool) -> CapabilityOutput {
+        let mut rows = Vec::new();
+        for spec in self.bodies.list_specs() {
+            let online = self.bodies.is_online(&spec.id);
+            if !include_offline && !online {
+                continue;
+            }
+            let snap = self.sessions.snapshot_for_body(&spec.id);
+            let hs = self.bodies.handshake(&spec.id);
+            rows.push(json!({
+                "body_id": spec.id,
+                "display_name": snap.display_name,
+                "kind_label": snap.kind_label,
+                "description": hs.as_ref().and_then(|h| h.description.as_deref()),
+                "online": snap.online,
+                "state": snap.state,
+                "bound_bot_id": snap.bound_bot_id,
+                "require_safety_unlock": snap.require_safety_unlock,
+                "safety_locked": snap.safety_locked,
+                "active_cerebellum_id": snap.active_cerebellum_id,
+                "domain_tool_group": snap.namespaced_group_name,
+                "supported_action_modes": hs.as_ref().map(|h| &h.supported_action_modes),
+            }));
+        }
+        json_output(&json!({ "bodies": rows }))
+    }
+
     async fn handle_base_tool(
         &self,
         name: &str,
@@ -629,69 +656,63 @@ impl EmbodiedManager {
                 "embodied tools are restricted to specialist Bots (never Foreground)".to_owned(),
             )
         })?;
+        let label_body = ctx
+            .bot_labels()
+            .get(LABEL_EMBODIED_BODY)
+            .map(String::as_str);
 
         match name {
             TOOL_LIST_BODIES => {
                 let req: ListBodiesToolArgs = decode_args(args)?;
-                let mut rows = Vec::new();
-                for spec in self.bodies.list_specs() {
-                    let online = self.bodies.is_online(&spec.id);
-                    if !req.include_offline && !online {
-                        continue;
-                    }
-                    let snap = self.sessions.snapshot_for_body(&spec.id);
-                    let hs = self.bodies.handshake(&spec.id);
-                    rows.push(json!({
-                        "body_id": spec.id,
-                        "display_name": snap.display_name,
-                        "kind_label": snap.kind_label,
-                        "description": hs.as_ref().and_then(|h| h.description.as_deref()),
-                        "online": snap.online,
-                        "state": snap.state,
-                        "bound_bot_id": snap.bound_bot_id,
-                        "require_safety_unlock": snap.require_safety_unlock,
-                        "safety_locked": snap.safety_locked,
-                        "active_cerebellum_id": snap.active_cerebellum_id,
-                        "domain_tool_group": snap.namespaced_group_name,
-                        "supported_action_modes": hs.as_ref().map(|h| &h.supported_action_modes),
-                    }));
-                }
-                let text = serde_json::to_string_pretty(&json!({ "bodies": rows }))
-                    .unwrap_or_else(|_| "{}".to_owned());
-                Ok(CapabilityOutput::ok(vec![Part::text(text)]))
+                Ok(self.list_bodies_output(req.include_offline))
             }
             TOOL_ATTACH => {
                 let req: AttachToolArgs = decode_args(args)?;
                 let snap = self
                     .sessions
-                    .attach(&bot_id, &req.body_id, req.cerebellum_id)
+                    .attach(
+                        &bot_id,
+                        req.body_id.as_deref(),
+                        label_body,
+                        req.cerebellum_id,
+                    )
                     .await?;
-                let text = serde_json::to_string_pretty(&snap).unwrap_or_else(|_| "{}".to_owned());
-                Ok(CapabilityOutput::ok(vec![Part::text(text)]))
+                Ok(json_output(&snap))
             }
             TOOL_DETACH => {
                 let req: DetachToolArgs = decode_args(args)?;
                 let snap = self
                     .sessions
-                    .detach(Some(&bot_id), req.body_id.as_deref(), "brain detach")
+                    .detach(
+                        Some(&bot_id),
+                        req.body_id.as_deref(),
+                        label_body,
+                        "brain detach",
+                    )
                     .await?;
-                let text = serde_json::to_string_pretty(&snap).unwrap_or_else(|_| "{}".to_owned());
-                Ok(CapabilityOutput::ok(vec![Part::text(text)]))
+                Ok(json_output(&snap))
             }
             TOOL_SET_DIRECTIVE => {
                 let req: SetDirectiveToolArgs = decode_args(args)?;
-                let snap = self.sessions.set_directive(&bot_id, req).await?;
-                let text = serde_json::to_string_pretty(&snap).unwrap_or_else(|_| "{}".to_owned());
-                Ok(CapabilityOutput::ok(vec![Part::text(text)]))
+                let snap = self
+                    .sessions
+                    .set_directive(&bot_id, req, label_body)
+                    .await?;
+                Ok(json_output(&snap))
             }
             TOOL_STOP => {
                 let req: StopToolArgs = decode_args(args)?;
                 let snap = self
                     .sessions
-                    .stop_session(&bot_id, req.body_id.as_deref(), req.emergency, req.reason)
+                    .stop_session(
+                        &bot_id,
+                        req.body_id.as_deref(),
+                        label_body,
+                        req.emergency,
+                        req.reason,
+                    )
                     .await?;
-                let text = serde_json::to_string_pretty(&snap).unwrap_or_else(|_| "{}".to_owned());
-                Ok(CapabilityOutput::ok(vec![Part::text(text)]))
+                Ok(json_output(&snap))
             }
             TOOL_OBSERVE => {
                 let req: ObserveToolArgs = decode_args(args)?;
@@ -699,6 +720,7 @@ impl EmbodiedManager {
                     .observe(
                         &bot_id,
                         req.body_id.as_deref(),
+                        label_body,
                         req.include_media,
                         req.stream_ids,
                         ctx.cancel(),
@@ -917,7 +939,7 @@ impl EmbodiedManager {
                 let req: BodyIdRequest = decode_args(payload)?;
                 let snap = self
                     .sessions
-                    .detach(None, Some(&req.body_id), "operator detach")
+                    .detach(None, Some(&req.body_id), None, "operator detach")
                     .await?;
                 encode_value(snap)
             }
@@ -1101,4 +1123,9 @@ fn decode_args<T: DeserializeOwned>(value: Value) -> Result<T> {
 fn encode_value<T: serde::Serialize>(val: T) -> Result<Value> {
     serde_json::to_value(val)
         .map_err(|err| EmbodiedError::Internal(format!("serialize response failed: {err}")))
+}
+
+fn json_output<T: serde::Serialize>(val: &T) -> CapabilityOutput {
+    let text = serde_json::to_string_pretty(val).unwrap_or_else(|_| "{}".to_owned());
+    CapabilityOutput::ok(vec![Part::text(text)])
 }

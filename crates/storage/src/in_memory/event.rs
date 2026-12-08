@@ -12,7 +12,7 @@ use std::sync::{Arc, RwLock};
 use async_trait::async_trait;
 use kernel::store::{AppendOutcome, EventStore, NewEvent, Timeline};
 use kernel::{Clock, KernelError, StoreErrorKind, SystemClock};
-use proto::event::{Event, EventStream};
+use proto::event::{Event, EventStream, expose_event_idempotency_key};
 
 use super::{read_lock, write_lock};
 
@@ -105,6 +105,11 @@ impl fmt::Debug for InMemoryEventStore {
 impl EventStore for InMemoryEventStore {
     async fn append(&self, draft: NewEvent) -> kernel::Result<AppendOutcome> {
         let mut state = write_lock(&self.state);
+        let exposed_key = expose_event_idempotency_key(
+            &draft.stream,
+            draft.source.as_ref(),
+            draft.idempotency_key.as_deref(),
+        );
         let dedup_key = draft.idempotency_key.map(|key| (draft.stream.clone(), key));
 
         if let Some(ref key) = dedup_key
@@ -125,6 +130,7 @@ impl EventStore for InMemoryEventStore {
             source: draft.source,
             kind: draft.kind,
             interrupted: draft.interrupted,
+            idempotency_key: exposed_key,
             created_at: self.clock.now_ms(),
         };
         if let Some(key) = dedup_key {
