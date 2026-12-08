@@ -41,6 +41,10 @@ Every crate, test, specification, and architecture document in this repository s
 4. **Minimal public API surface (`pub(crate)` by default)**: Export `pub` only for canonical domain contracts, configuration structs, and active session handles. Keep internal mechanisms — loop parameter structs, lock managers, RAII guards, handoff state machines, init bundles, and built-in capability implementations — private or `pub(crate)`.
 5. **Atomic upstream-downstream co-evolution**: Whenever an upstream type, field, method signature, wire tag, or module name changes, update every downstream crate, test, `docs/specs/` record, `docs/` reference, and external architecture baseline in the **same atomic commit**. Partial renames and drift between design baselines and code are treated as blocking defects.
 
+## Agent-Native model-facing surface
+
+Every prompt, context injection, capability specification, JSON Schema description, tool output, and model-facing diagnostic follows the seven design laws in [`.agents/skills/agent-native-surface/SKILL.md`](../.agents/skills/agent-native-surface/SKILL.md) (enforced in code review by `repo-review` blocking requirement #9). Durable rationale lives in [ADR 0019](decisions/0019-semantic-capability-error-architecture.md), [ADR 0021](decisions/0021-dynamic-capability-linking-and-surface-driven-prompts.md), and [ADR 0022](decisions/0022-agent-native-tool-surface-and-output-projections.md): keep `Control Plane DTO`s lossless for UI/CLI consumers while projecting compact receipts or raw unescaped text bodies for LLM tools, narrow individual tools inside shared groups with `CapabilitySpec.exposure`, dynamically prune disabled schema variants, reference tools strictly through link-time tokens (`{{group}}`/`{{tool:<raw>}}`/`{{builtin:<name>}}`), and use `proto::time` ISO/RFC 3339 strings rather than raw epoch milliseconds across all model-facing boundaries.
+
 ## Dependency selection
 
 Adopt a pragmatic, engineering-driven dependency policy across all workspace crates:

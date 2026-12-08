@@ -89,3 +89,4 @@ A decision starts `Proposed`. Once implemented, its status becomes `Accepted` an
 - [0019 — Unified semantic capability error architecture](0019-semantic-capability-error-architecture.md)
 - [0020 — Standalone `extensions/scheduler` architecture: event-driven SQLite engine, exposure-split tools, default-ON proactive Heartbeat, and full-client Control API](0020-scheduler-extension-architecture.md)
 - [0021 — Link-time capability symbol resolution and surface-driven system prompt assembly](0021-dynamic-capability-linking-and-surface-driven-prompts.md)
+- [0022 — Agent-Native tool surface, per-entry exposure narrowing, and hybrid output projections](0022-agent-native-tool-surface-and-output-projections.md)

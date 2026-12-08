@@ -406,8 +406,14 @@ async fn convert_server_result(
         ServerResult::CallToolResult(res) => res,
         ServerResult::EmptyResult(_) => CallToolResult::default(),
         other => {
+            tracing::debug!(
+                server = %server_name,
+                tool = %tool_name,
+                response = ?other,
+                "MCP tool returned unexpected response variant"
+            );
             return Err(ExtensionHandlerError::internal(format!(
-                "MCP tool '{server_name}.{tool_name}' returned unexpected response variant: {other:?}"
+                "MCP tool '{server_name}.{tool_name}' returned an unexpected response type"
             )));
         }
     };
