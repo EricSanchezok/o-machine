@@ -1393,11 +1393,21 @@ impl SessionCoordinator {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(session) = sessions.get(body_id) {
-            let active_cerebellum_id = session.last_used_cerebellum_id.clone().or_else(|| {
-                spec.as_ref()
-                    .filter(|s| !s.cerebellum_disabled)
-                    .and_then(|s| s.default_cerebellum_id.clone())
-            });
+            let explicit_none = session
+                .directive
+                .as_ref()
+                .and_then(|d| d.cerebellum_override.as_deref())
+                .or(session.session_cerebellum_override.as_deref())
+                .is_some_and(|raw| raw.trim().eq_ignore_ascii_case("none"));
+            let active_cerebellum_id = if explicit_none {
+                None
+            } else {
+                session.last_used_cerebellum_id.clone().or_else(|| {
+                    spec.as_ref()
+                        .filter(|s| !s.cerebellum_disabled)
+                        .and_then(|s| s.default_cerebellum_id.clone())
+                })
+            };
             SessionSnapshot {
                 body_id: body_id.to_owned(),
                 display_name,
@@ -1622,6 +1632,14 @@ impl SessionCoordinator {
             .map_or((0, SessionState::Detached), |s| {
                 (s.directive_revision, s.state)
             })
+    }
+
+    pub(crate) fn is_cerebellum_active(&self, body_id: &str) -> bool {
+        self.sessions
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(body_id)
+            .is_some_and(|s| s.state == SessionState::CerebellumActive && !s.safety_locked)
     }
 
     pub(crate) fn next_execute_sequence(&self, body_id: &str) -> u64 {

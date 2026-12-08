@@ -1,0 +1,897 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Reusable loopback `GatewayServer` + `EmbodiedManager` + `MockCerebellumServer` + `MockWsBody`
+//! integration test harness.
+
+#![allow(dead_code)]
+
+use std::collections::{BTreeMap, VecDeque};
+use std::error::Error;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use bytes::Bytes;
+use futures_util::{SinkExt as _, StreamExt as _};
+use gateway::{GatewayServer, ServerConfig};
+use http::Request;
+use kernel::gateway::TokenPolicy;
+use kernel::oracle::{FinishReason, InferDelta, InferOutcome, InferRequest, ModelSpec, Oracle};
+use kernel::store::{BlobStore, BotStatus, Timeline};
+use kernel::telemetry::Usage;
+use kernel::{Kernel, KernelConfig, SystemClock};
+use om_ext_embodied::{
+    ActionMode, BODY_PROTOCOL_VERSION, BodyEvent, BodyExecuteAck, BodyExecuteCommand,
+    BodyExecuteStatus, BodyHandshake, BodyHandshakeAck, BodyInboundEnvelope, BodyInvokeToolCommand,
+    BodyOutboundEnvelope, BodyPerceptionFrame, BodySenseRequest, BodyStopCommand,
+    BodyToolCancelCommand, BodyToolPart, BodyToolProgress, BodyToolResult, EmbodiedLayout,
+    EmbodiedManager, EmbodiedRuntimeConfig, MediaFrameCodec, MediaFrameHeader, MediaKindByte,
+};
+use proto::capability::CapabilityCall;
+use proto::event::{AssistantTurn, Event, EventKind, Part, Source};
+use proto::{BotId, ExtensionManifest, SourceId};
+use sdk::{CancelToken, ClientConfig, ExtensionClient, OMachineClient};
+use serde_json::{Value, json};
+use storage::StorageBundle;
+use tokio::net::TcpListener;
+use tokio::sync::{Mutex, mpsc};
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+
+pub(crate) type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
+
+pub(crate) const TINY_JPEG: &[u8] = b"\xff\xd8\xff\xe0\x00\x10JFIF_MOCK_FRAME\xff\xd9";
+
+/// Deterministic scripted `Oracle` recording `Zone 3A` `BeforeInfer` injections and user prompts.
+pub(crate) struct RecordingOracle {
+    turns: RwLock<VecDeque<Vec<CapabilityCall>>>,
+    seen_contexts: RwLock<Vec<(String, String, Vec<String>)>>,
+}
+
+impl RecordingOracle {
+    pub(crate) fn new() -> Self {
+        Self {
+            turns: RwLock::new(VecDeque::new()),
+            seen_contexts: RwLock::new(Vec::new()),
+        }
+    }
+
+    pub(crate) fn push_turn(&self, calls: Vec<CapabilityCall>) {
+        self.turns
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back(calls);
+    }
+
+    pub(crate) fn take_seen(&self) -> Vec<(String, String, Vec<String>)> {
+        std::mem::take(
+            &mut *self
+                .seen_contexts
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+}
+
+#[async_trait]
+impl Oracle for RecordingOracle {
+    fn model(&self, name: &str) -> Option<ModelSpec> {
+        Some(ModelSpec::fallback(name))
+    }
+
+    fn models(&self) -> Vec<ModelSpec> {
+        vec![ModelSpec::fallback("mock/default")]
+    }
+
+    async fn infer(
+        &self,
+        req: InferRequest<'_>,
+        _blobs: &dyn BlobStore,
+        _cancel: &CancelToken,
+        _on_delta: &(dyn for<'d> Fn(InferDelta<'d>) + Send + Sync),
+    ) -> kernel::Result<InferOutcome> {
+        let mut sys = String::new();
+        for p in &req.context.system {
+            if let Part::Text { text } = p {
+                sys.push_str(text);
+                sys.push('\n');
+            }
+        }
+        let mut user = String::new();
+        for item in &req.context.items {
+            if let EventKind::User { parts } = item {
+                for p in parts {
+                    if let Part::Text { text } = p {
+                        user.push_str(text);
+                        user.push('\n');
+                    }
+                }
+            }
+        }
+        let caps: Vec<String> = req.capabilities.iter().map(|c| c.name.clone()).collect();
+        self.seen_contexts
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((sys, user, caps));
+
+        let next = self
+            .turns
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop_front()
+            .unwrap_or_default();
+        let finish_reason = if next.is_empty() {
+            FinishReason::Stop
+        } else {
+            FinishReason::ToolCalls
+        };
+        Ok(InferOutcome {
+            turn: AssistantTurn {
+                parts: if next.is_empty() {
+                    vec![Part::text("ok")]
+                } else {
+                    Vec::new()
+                },
+                calls: next,
+                reasoning: Vec::new(),
+            },
+            usage: Usage {
+                model: "mock/default".to_owned(),
+                vendor: "mock".to_owned(),
+                input_tokens: 10,
+                cached_read_tokens: 0,
+                cached_write_tokens: 0,
+                output_tokens: 5,
+                reasoning_tokens: 0,
+                cost_usd: None,
+                ttft_ms: None,
+                latency_ms: 1,
+            },
+            finish_reason,
+        })
+    }
+}
+
+/// Complete loopback harness hosting real `Kernel`, `GatewayServer`, and `EmbodiedManager`.
+pub(crate) struct EmbodiedHarness {
+    pub(crate) kernel: Arc<Kernel>,
+    kernel_task: tokio::task::JoinHandle<()>,
+    pub(crate) bundle: StorageBundle,
+    pub(crate) oracle: Arc<RecordingOracle>,
+    pub(crate) admin: OMachineClient,
+    pub(crate) endpoint: String,
+    pub(crate) ext_source: SourceId,
+    pub(crate) ext_token: String,
+    pub(crate) manager: Arc<EmbodiedManager>,
+    pub(crate) ws_addr: SocketAddr,
+    ext_shutdown: CancelToken,
+    ext_task: tokio::task::JoinHandle<()>,
+    server: GatewayServer,
+    server_task: tokio::task::JoinHandle<gateway::Result<()>>,
+}
+
+impl EmbodiedHarness {
+    pub(crate) async fn start(
+        data_dir: &std::path::Path,
+        mut fallback_config: EmbodiedRuntimeConfig,
+    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        let manifest: ExtensionManifest = toml::from_str(include_str!("../../extension.toml"))?;
+        manifest.validate()?;
+        let ext_perms = manifest.to_permissions();
+        let ext_source = manifest.extension.id.source_id();
+
+        let bundle = StorageBundle::in_memory();
+        let oracle = Arc::new(RecordingOracle::new());
+        let kernel = Arc::new(Kernel::with_clock(
+            KernelConfig::default(),
+            SystemClock::shared(),
+            bundle
+                .clone()
+                .into_kernel_deps(Arc::clone(&oracle) as Arc<dyn Oracle>),
+        ));
+
+        let admin_token = "tok_admin_embodied_e2e";
+        kernel
+            .gateway()
+            .set_memory_token(admin_token, TokenPolicy::full(SourceId::new("cli:admin")?))?;
+
+        let ext_token = "tok_ext_embodied_e2e".to_owned();
+        // Strictly least-privilege `TokenPolicy::extension(manifest.to_permissions())`!
+        kernel
+            .gateway()
+            .set_memory_token(&ext_token, TokenPolicy::extension(ext_perms))?;
+
+        let kernel_runner = Arc::clone(&kernel);
+        let kernel_task = tokio::spawn(async move {
+            let _ = kernel_runner.run().await;
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = format!("http://{}", listener.local_addr()?);
+        let server = GatewayServer::new(Arc::clone(&kernel), ServerConfig::default());
+        let server_handle = server.clone();
+        let server_task = tokio::spawn(async move { server_handle.serve_listener(listener).await });
+
+        let admin = OMachineClient::new(ClientConfig::new(&endpoint, admin_token))?;
+        let ext_omachine = OMachineClient::new(ClientConfig::new(&endpoint, &ext_token))?;
+
+        fallback_config.ws_listen_addr = Some("127.0.0.1:0".to_owned());
+        let layout = EmbodiedLayout::ensure(data_dir)?;
+        let registration =
+            EmbodiedManager::registration(Source::new(ext_source.clone(), "extension"));
+        let ext_client = ExtensionClient::connect(ext_omachine.clone(), registration);
+        let sender = ext_client.sender();
+
+        let manager = EmbodiedManager::start(
+            ext_omachine,
+            ext_source.clone(),
+            layout,
+            None,
+            fallback_config,
+            Some(sender),
+        )
+        .await?;
+        let ws_addr = manager
+            .ws_bound_addr()
+            .await
+            .ok_or("ReverseWsTransport did not bind")?;
+
+        let ext_shutdown = CancelToken::new();
+        let shutdown_bg = ext_shutdown.clone();
+        let mgr_bg = Arc::clone(&manager);
+        let ext_task = tokio::spawn(async move {
+            ext_client.run(mgr_bg, shutdown_bg).await;
+        });
+
+        for _ in 0..400 {
+            if manager.registered_epoch() > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            manager.registered_epoch() > 0,
+            "embodied extension failed to register on ExtensionPlane"
+        );
+
+        Ok(Self {
+            kernel,
+            kernel_task,
+            bundle,
+            oracle,
+            admin,
+            endpoint,
+            ext_source,
+            ext_token,
+            manager,
+            ws_addr,
+            ext_shutdown,
+            ext_task,
+            server,
+            server_task,
+        })
+    }
+
+    pub(crate) async fn wait_bot_idle(
+        &self,
+        bot_id: &BotId,
+    ) -> Result<Vec<Event>, Box<dyn Error + Send + Sync>> {
+        for _ in 0..400 {
+            if let Some(rec) = self.admin.bots().get(bot_id).await?
+                && matches!(
+                    rec.status,
+                    BotStatus::Idle | BotStatus::Failed | BotStatus::Closed
+                )
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let events = self
+            .bundle
+            .events
+            .list_since(Timeline::Bot(bot_id.as_str()), 0, 200)
+            .await?;
+        Ok(events)
+    }
+
+    pub(crate) async fn shutdown(self) {
+        self.ext_shutdown.cancel();
+        let _ = self.ext_task.await;
+        self.manager.shutdown().await;
+        self.server.shutdown();
+        let _ = self.server_task.await;
+        self.kernel.shutdown();
+        let _ = self.kernel_task.await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Real Loopback HTTP Mock Cerebellum Server (all 4 protocols!)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub(crate) struct MockCerebellumConfig {
+    pub(crate) delay_ms: Arc<AtomicU64>,
+    pub(crate) fail_requests: Arc<AtomicBool>,
+    pub(crate) selected_option: Arc<RwLock<String>>,
+    pub(crate) probabilities: Arc<RwLock<BTreeMap<String, f32>>>,
+    pub(crate) escalation_code: Arc<RwLock<Option<String>>>,
+    pub(crate) stop_probability: Arc<RwLock<Option<f32>>>,
+    pub(crate) step_requests: Arc<Mutex<Vec<Value>>>,
+    pub(crate) reset_calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl Default for MockCerebellumConfig {
+    fn default() -> Self {
+        Self {
+            delay_ms: Arc::new(AtomicU64::new(0)),
+            fail_requests: Arc::new(AtomicBool::new(false)),
+            selected_option: Arc::new(RwLock::new("opt_a".to_owned())),
+            probabilities: Arc::new(RwLock::new(BTreeMap::from([
+                ("opt_a".to_owned(), 0.90),
+                ("opt_b".to_owned(), 0.10),
+            ]))),
+            escalation_code: Arc::new(RwLock::new(None)),
+            stop_probability: Arc::new(RwLock::new(None)),
+            step_requests: Arc::new(Mutex::new(Vec::new())),
+            reset_calls: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+pub(crate) struct MockCerebellumServer {
+    pub(crate) base_url: String,
+    pub(crate) cfg: MockCerebellumConfig,
+    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl MockCerebellumServer {
+    pub(crate) async fn start(
+        cfg: MockCerebellumConfig,
+    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        let app = Router::new()
+            .route(
+                "/health",
+                get(|| async { (StatusCode::OK, Json(json!({ "ok": true }))) }),
+            )
+            .route("/api/evaluate", post(handle_djev))
+            .route("/v1/chat/completions", post(handle_openai))
+            .route("/step", post(handle_action_chunk))
+            .route("/reset", post(handle_reset))
+            .route("/custom", post(handle_custom))
+            .route(
+                "/custom/health",
+                get(|| async { (StatusCode::OK, Json(json!({ "ok": true }))) }),
+            )
+            .route("/custom/reset", post(handle_reset))
+            .with_state(cfg.clone());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+
+        Ok(Self {
+            base_url: format!("http://{addr}"),
+            cfg,
+            shutdown_tx: Some(tx),
+            task,
+        })
+    }
+
+    pub(crate) async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        let _ = self.task.await;
+    }
+}
+
+async fn maybe_delay_and_fail(cfg: &MockCerebellumConfig) -> Option<(StatusCode, Json<Value>)> {
+    let delay = cfg.delay_ms.load(Ordering::Relaxed);
+    if delay > 0 {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
+    if cfg.fail_requests.load(Ordering::Relaxed) {
+        return Some((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "injected mock cerebellum failure" })),
+        ));
+    }
+    None
+}
+
+async fn handle_djev(
+    State(cfg): State<MockCerebellumConfig>,
+    Json(payload): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    cfg.step_requests.lock().await.push(payload.clone());
+    if let Some(err) = maybe_delay_and_fail(&cfg).await {
+        return err;
+    }
+    let configured_choice = cfg
+        .selected_option
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let probs = cfg
+        .probabilities
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let esc = cfg
+        .escalation_code
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+
+    // Respect the request's valid action choices (just like a real DJev server).
+    let (choice, effective_probs) = if let Some(choices) = payload
+        .get("questions")
+        .and_then(Value::as_array)
+        .and_then(|qs| {
+            qs.iter()
+                .find(|q| q.get("name").and_then(Value::as_str) == Some("action"))
+        })
+        .and_then(|q| q.get("choices"))
+        .and_then(Value::as_object)
+        && !choices.contains_key(&configured_choice)
+    {
+        let first = choices.keys().next().cloned().unwrap_or(configured_choice);
+        let mut p = BTreeMap::new();
+        p.insert(first.clone(), 0.95_f32);
+        (first, p)
+    } else {
+        (configured_choice, probs)
+    };
+
+    let mut answers = serde_json::Map::new();
+    answers.insert(
+        "action".to_owned(),
+        json!({
+            "choice": choice,
+            "probabilities": effective_probs,
+            "candidate_mass": 1.0,
+        }),
+    );
+    // Echo first choice for every dynamic Body-declared `axis:*` question!
+    if let Some(questions) = payload.get("questions").and_then(Value::as_array) {
+        for q in questions {
+            if let Some(name) = q.get("name").and_then(Value::as_str)
+                && name.starts_with("axis:")
+                && let Some(choices) = q.get("choices").and_then(Value::as_object)
+                && let Some((first_key, _)) = choices.iter().next()
+            {
+                answers.insert(
+                    name.to_owned(),
+                    json!({ "choice": first_key, "confidence": 0.95 }),
+                );
+            }
+        }
+    }
+    answers.insert(
+        "escalation".to_owned(),
+        json!({ "choice": esc.unwrap_or_else(|| "none".to_owned()), "confidence": 0.95 }),
+    );
+    (StatusCode::OK, Json(json!({ "answers": answers })))
+}
+
+async fn handle_openai(
+    State(cfg): State<MockCerebellumConfig>,
+    Json(payload): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    cfg.step_requests.lock().await.push(payload);
+    if let Some(err) = maybe_delay_and_fail(&cfg).await {
+        return err;
+    }
+    let choice = cfg
+        .selected_option
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let esc = cfg
+        .escalation_code
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let content = serde_json::to_string(&json!({
+        "selected_option_id": choice,
+        "axis_choices": {},
+        "params": { "source": "mock_openai" },
+        "confidence": 0.93,
+        "escalation": {
+            "code": esc,
+            "urgency": "normal",
+            "halt_cerebellum": false,
+            "reason": null
+        }
+    }))
+    .unwrap_or_default();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "choices": [{ "message": { "role": "assistant", "content": content } }]
+        })),
+    )
+}
+
+async fn handle_action_chunk(
+    State(cfg): State<MockCerebellumConfig>,
+    Json(payload): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    cfg.step_requests.lock().await.push(payload.clone());
+    if let Some(err) = maybe_delay_and_fail(&cfg).await {
+        return err;
+    }
+    let space_id = payload
+        .pointer("/chunk_spec/action_space_id")
+        .and_then(Value::as_str)
+        .unwrap_or("arm_7dof_v1");
+    let stop_p = *cfg
+        .stop_probability
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "chunk_id": "chk_1",
+            "dt_ms": 50,
+            "action_space_id": space_id,
+            "steps": [[0.1, 0.2], [0.15, 0.25]],
+            "stop_probability": stop_p,
+        })),
+    )
+}
+
+async fn handle_custom(
+    State(cfg): State<MockCerebellumConfig>,
+    Json(payload): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    cfg.step_requests.lock().await.push(payload.clone());
+    if let Some(err) = maybe_delay_and_fail(&cfg).await {
+        return err;
+    }
+    let choice = cfg
+        .selected_option
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "request_id": payload.get("request_id").and_then(Value::as_str).unwrap_or("r1"),
+            "cerebellum_id": "custom_mock",
+            "directive_revision": payload.get("directive_revision").and_then(Value::as_u64).unwrap_or(1),
+            "step_sequence": payload.get("step_sequence").and_then(Value::as_u64).unwrap_or(1),
+            "latency_ms": 5,
+            "decision": {
+                "mode": "discrete_choice",
+                "selected_option_id": choice,
+                "axis_choices": {},
+                "params": {}
+            },
+            "confidence": { "top1_probability": 0.95 },
+            "escalation": {}
+        })),
+    )
+}
+
+async fn handle_reset(
+    State(cfg): State<MockCerebellumConfig>,
+    Json(payload): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    let sid = payload
+        .get("session_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    cfg.reset_calls.lock().await.push(sid);
+    (StatusCode::OK, Json(json!({ "ok": true })))
+}
+
+// ---------------------------------------------------------------------------
+// Real Loopback WebSocket Mock Body Client (`om-body/0-alpha` + `OMBF`)
+// ---------------------------------------------------------------------------
+
+pub(crate) struct MockWsBody {
+    pub(crate) ack: BodyHandshakeAck,
+    out_tx: mpsc::Sender<Message>,
+    pub(crate) executes: Arc<Mutex<Vec<BodyExecuteCommand>>>,
+    pub(crate) stops: Arc<Mutex<Vec<BodyStopCommand>>>,
+    pub(crate) tool_calls: Arc<Mutex<Vec<BodyInvokeToolCommand>>>,
+    pub(crate) tool_cancels: Arc<Mutex<Vec<BodyToolCancelCommand>>>,
+    pub(crate) tool_delay_ms: Arc<AtomicU64>,
+    pub(crate) sense_with_media: Arc<AtomicBool>,
+    cancel: CancelToken,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl MockWsBody {
+    #[allow(clippy::too_many_lines)]
+    pub(crate) async fn connect(
+        ws_addr: SocketAddr,
+        bearer_token: &str,
+        handshake: BodyHandshake,
+    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        let url = format!("ws://{ws_addr}/v1/body");
+        let mut req: Request<()> = url.into_client_request()?;
+        req.headers_mut().insert(
+            http::header::AUTHORIZATION,
+            format!("Bearer {bearer_token}").parse()?,
+        );
+        let (ws_stream, _) = connect_async(req).await?;
+        let (mut sink, mut stream) = ws_stream.split();
+
+        let hs_text =
+            serde_json::to_string(&BodyInboundEnvelope::Handshake(Box::new(handshake.clone())))?;
+        sink.send(Message::Text(hs_text.into())).await?;
+
+        let ack = match tokio::time::timeout(Duration::from_secs(5), stream.next()).await? {
+            Some(Ok(Message::Text(txt))) => {
+                match serde_json::from_str::<BodyOutboundEnvelope>(&txt)? {
+                    BodyOutboundEnvelope::HandshakeAck(ack) => ack,
+                    other => return Err(format!("expected handshake_ack, got {other:?}").into()),
+                }
+            }
+            other => return Err(format!("unexpected handshake response: {other:?}").into()),
+        };
+
+        let (out_tx, mut out_rx) = mpsc::channel::<Message>(128);
+        let executes = Arc::new(Mutex::new(Vec::new()));
+        let stops = Arc::new(Mutex::new(Vec::new()));
+        let tool_calls = Arc::new(Mutex::new(Vec::new()));
+        let tool_cancels = Arc::new(Mutex::new(Vec::new()));
+        let tool_delay_ms = Arc::new(AtomicU64::new(0));
+        let sense_with_media = Arc::new(AtomicBool::new(false));
+        let cancel = CancelToken::new();
+
+        let executes_bg = Arc::clone(&executes);
+        let stops_bg = Arc::clone(&stops);
+        let tool_calls_bg = Arc::clone(&tool_calls);
+        let tool_cancels_bg = Arc::clone(&tool_cancels);
+        let delay_bg = Arc::clone(&tool_delay_ms);
+        let sense_media_bg = Arc::clone(&sense_with_media);
+        let tx_bg = out_tx.clone();
+        let cancel_bg = cancel.clone();
+
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = cancel_bg.cancelled() => {
+                        let _ = sink.send(Message::Close(None)).await;
+                        break;
+                    }
+                    maybe_msg = out_rx.recv() => {
+                        let Some(msg) = maybe_msg else { break; };
+                        if sink.send(msg).await.is_err() { break; }
+                    }
+                    maybe_in = stream.next() => {
+                        let Some(Ok(msg)) = maybe_in else { break; };
+                        if let Message::Text(txt) = msg
+                            && let Ok(env) = serde_json::from_str::<BodyOutboundEnvelope>(&txt)
+                        {
+                            match env {
+                                BodyOutboundEnvelope::Execute(cmd) => {
+                                    let seq = cmd.sequence;
+                                    executes_bg.lock().await.push(cmd);
+                                    let ack_env = BodyInboundEnvelope::ExecuteAck(BodyExecuteAck {
+                                        sequence: seq,
+                                        status: BodyExecuteStatus::Accepted,
+                                        reason: None,
+                                    });
+                                    if let Ok(s) = serde_json::to_string(&ack_env) {
+                                        let _ = tx_bg.send(Message::Text(s.into())).await;
+                                    }
+                                }
+                                BodyOutboundEnvelope::Stop(cmd) => {
+                                    stops_bg.lock().await.push(cmd);
+                                }
+                                BodyOutboundEnvelope::Sense(BodySenseRequest { request_id, include_media, .. }) => {
+                                    let mut frames = Vec::new();
+                                    if include_media || sense_media_bg.load(Ordering::Relaxed) {
+                                        let frame_id = format!("frm_{request_id}");
+                                        let header = MediaFrameHeader {
+                                            frame_id: frame_id.clone(),
+                                            stream_id: "primary_rgb".to_owned(),
+                                            sequence: 900,
+                                            timestamp_ms: 1_796_738_000_000,
+                                            mime: "image/jpeg".to_owned(),
+                                            width: Some(64),
+                                            height: Some(64),
+                                        };
+                                        if let Ok(bin) = MediaFrameCodec::encode(&header, MediaKindByte::Image, TINY_JPEG) {
+                                            let _ = tx_bg.send(Message::Binary(bin)).await;
+                                        }
+                                        frames.push(om_ext_embodied::MediaFrameRef {
+                                            frame_id,
+                                            stream_id: "primary_rgb".to_owned(),
+                                            mime: "image/jpeg".to_owned(),
+                                            width: Some(64),
+                                            height: Some(64),
+                                            data_base64: None,
+                                        });
+                                    }
+                                    let res = BodyInboundEnvelope::SenseResult {
+                                        request_id,
+                                        perception: Box::new(BodyPerceptionFrame {
+                                            sequence: 900,
+                                            timestamp_ms: 1_796_738_000_000,
+                                            summary_text: "fresh sense snapshot".to_owned(),
+                                            state: json!({ "observed": true }),
+                                            tensors: Vec::new(),
+                                            frames,
+                                            cues: Vec::new(),
+                                            active_execution: None,
+                                            options: Vec::new(),
+                                        }),
+                                    };
+                                    if let Ok(s) = serde_json::to_string(&res) {
+                                        let _ = tx_bg.send(Message::Text(s.into())).await;
+                                    }
+                                }
+                                BodyOutboundEnvelope::InvokeTool(cmd) => {
+                                    let call_id = cmd.call_id.clone();
+                                    let tool_name = cmd.tool_name.clone();
+                                    let args = cmd.args.clone();
+                                    tool_calls_bg.lock().await.push(cmd);
+                                    let tx_tool = tx_bg.clone();
+                                    let d_ms = delay_bg.load(Ordering::Relaxed);
+                                    tokio::spawn(async move {
+                                        if let Ok(s) = serde_json::to_string(&BodyInboundEnvelope::ToolProgress(BodyToolProgress {
+                                            call_id: call_id.clone(),
+                                            message: Some(format!("running {tool_name}")),
+                                        })) {
+                                            let _ = tx_tool.send(Message::Text(s.into())).await;
+                                        }
+                                        if d_ms > 0 {
+                                            tokio::time::sleep(Duration::from_millis(d_ms)).await;
+                                        }
+                                        let res = BodyInboundEnvelope::ToolResult(BodyToolResult {
+                                            call_id,
+                                            parts: vec![BodyToolPart::Text {
+                                                text: format!("tool {tool_name} completed with args {args}"),
+                                            }],
+                                            is_error: false,
+                                        });
+                                        if let Ok(s) = serde_json::to_string(&res) {
+                                            let _ = tx_tool.send(Message::Text(s.into())).await;
+                                        }
+                                    });
+                                }
+                                BodyOutboundEnvelope::ToolCancel(cmd) => {
+                                    tool_cancels_bg.lock().await.push(cmd);
+                                }
+                                BodyOutboundEnvelope::Ping { timestamp_ms } => {
+                                    if let Ok(s) = serde_json::to_string(&BodyInboundEnvelope::Pong { timestamp_ms }) {
+                                        let _ = tx_bg.send(Message::Text(s.into())).await;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            ack,
+            out_tx,
+            executes,
+            stops,
+            tool_calls,
+            tool_cancels,
+            tool_delay_ms,
+            sense_with_media,
+            cancel,
+            task,
+        })
+    }
+
+    pub(crate) async fn send_perception(&self, frame: BodyPerceptionFrame) -> TestResult {
+        let txt = serde_json::to_string(&BodyInboundEnvelope::Perception(Box::new(frame)))?;
+        self.out_tx.send(Message::Text(txt.into())).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn send_media_frame(
+        &self,
+        header: &MediaFrameHeader,
+        bytes: &[u8],
+    ) -> TestResult {
+        let bin = MediaFrameCodec::encode(header, MediaKindByte::Image, bytes)?;
+        self.out_tx.send(Message::Binary(bin)).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn send_event(&self, event: BodyEvent) -> TestResult {
+        let txt = serde_json::to_string(&BodyInboundEnvelope::Event(event))?;
+        self.out_tx.send(Message::Text(txt.into())).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn disconnect(self) {
+        self.cancel.cancel();
+        let _ = self.task.await;
+    }
+}
+
+/// Helper to build a generic zero-prior Body handshake.
+pub(crate) fn make_handshake(
+    body_id: &str,
+    require_safety_unlock: bool,
+    modes: Vec<ActionMode>,
+    domain_tools: Vec<proto::capability::CapabilitySpec>,
+) -> BodyHandshake {
+    BodyHandshake {
+        protocol_version: BODY_PROTOCOL_VERSION.to_owned(),
+        body_id: body_id.to_owned(),
+        display_name: format!("Mock Body {body_id}"),
+        kind_label: Some("synthetic".to_owned()),
+        description: Some("Synthetic test body".to_owned()),
+        supported_action_modes: modes,
+        observation_schema: None,
+        action_space_spec: None,
+        directive_params_schema: None,
+        media_streams: vec![om_ext_embodied::MediaStreamSpec {
+            stream_id: "primary_rgb".to_owned(),
+            media_kind: "image".to_owned(),
+            mime: "image/jpeg".to_owned(),
+            width: Some(64),
+            height: Some(64),
+            max_rate_hz: 10,
+        }],
+        decision_axes: vec![om_ext_embodied::DecisionAxisSpec {
+            name: "speed_mode".to_owned(),
+            instructions: "Select speed".to_owned(),
+            choices: BTreeMap::from([
+                ("careful".to_owned(), "Careful".to_owned()),
+                ("fast".to_owned(), "Fast".to_owned()),
+            ]),
+        }],
+        escalation_codes: vec!["goal_done".to_owned(), "blocked".to_owned()],
+        domain_tools,
+        skills: Vec::new(),
+        require_safety_unlock,
+        watchdog_ms: Some(3_000),
+        hysteresis_hint: None,
+        max_rate_hz: 20,
+    }
+}
+
+/// Polls `pred` up to `timeout` returning `true` if satisfied.
+pub(crate) async fn wait_until<F, Fut>(timeout: Duration, mut pred: F) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    while tokio::time::Instant::now() < deadline {
+        if pred().await {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    pred().await
+}
+
+pub(crate) fn dummy_bytes_eq(a: &Bytes, b: &[u8]) -> bool {
+    a.as_ref() == b
+}

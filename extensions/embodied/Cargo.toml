@@ -108,6 +108,7 @@ storage = { workspace = true, features = ["in-memory"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["full"] }
 tokio-tungstenite.workspace = true
+toml.workspace = true
 
 [lints]
 workspace = true

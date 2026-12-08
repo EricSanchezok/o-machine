@@ -91,6 +91,19 @@ pub(crate) fn spawn_body_control_loop(
                 break;
             }
 
+            // Do not discard cached perceptions while idle/paused; keep the newest frame ready
+            // so `set_directive` reacts immediately upon waking the loop.
+            if !coordinator.is_cerebellum_active(&body_id) {
+                if shutdown
+                    .run_until_cancelled(slot.notified())
+                    .await
+                    .is_none()
+                {
+                    break;
+                }
+                continue;
+            }
+
             let maybe_frame = slot.take().await;
             let Some(frame) = maybe_frame else {
                 if shutdown
