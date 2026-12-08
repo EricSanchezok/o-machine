@@ -293,37 +293,7 @@ fn check_single_secret_url(
     Ok(())
 }
 
-/// Validates a domain pattern stored on a credential (`example.com`, `*.example.com`, or
-/// loopback `localhost`/`127.0.0.1` for local development/testing).
-pub fn validate_domain_pattern(raw: &str) -> Result<String> {
-    let trimmed = raw.trim().to_ascii_lowercase();
-    if trimmed.is_empty()
-        || trimmed.contains('/')
-        || trimmed.contains(':')
-        || trimmed.chars().any(char::is_whitespace)
-    {
-        return Err(BrowserError::InvalidArgument(format!(
-            "invalid domain pattern '{raw}'"
-        )));
-    }
-    if trimmed == "*" || trimmed == "*." {
-        return Err(BrowserError::InvalidArgument(
-            "wildcard '*' alone is forbidden on credentials".to_owned(),
-        ));
-    }
-    if let Some(suffix) = trimmed.strip_prefix("*.") {
-        if suffix.is_empty() || !suffix.contains('.') || suffix.contains('*') {
-            return Err(BrowserError::InvalidArgument(format!(
-                "invalid wildcard domain pattern '{raw}' (expected '*.example.com')"
-            )));
-        }
-    } else if trimmed.contains('*') {
-        return Err(BrowserError::InvalidArgument(format!(
-            "invalid wildcard placement in domain pattern '{raw}'"
-        )));
-    }
-    Ok(trimmed)
-}
+pub use crate::contract::validate_domain_pattern;
 
 /// Returns `true` when `host` matches `pattern` (`example.com` exact or `*.example.com` subdomain).
 ///

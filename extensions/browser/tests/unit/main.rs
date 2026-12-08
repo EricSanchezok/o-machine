@@ -6,6 +6,8 @@
 //! RFC 6238 TOTP, multi-tab scheduling, macro partitioning, `BeforeInfer` `Zone 3A` hook,
 //! and idle hibernation invariants).
 
+#[cfg(feature = "client")]
+mod cli;
 mod security;
 mod session;
 mod vault;

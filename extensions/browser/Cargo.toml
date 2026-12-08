@@ -37,6 +37,8 @@ required-features = ["host", "client"]
 default = ["host", "client"]
 client = [
     "dep:clap",
+    "dep:cliclack",
+    "dep:zeroize",
     "sdk/ext-cli",
     "host/tui",
     "dep:tokio",
@@ -74,6 +76,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 
 clap = { workspace = true, optional = true }
+cliclack = { workspace = true, optional = true }
 
 async-trait = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }

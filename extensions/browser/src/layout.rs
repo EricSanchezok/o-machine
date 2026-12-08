@@ -17,9 +17,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::contract::{BrowserError, Result};
-
-/// Maximum length of a canonical named profile or state snapshot identifier.
-pub const MAX_IDENTIFIER_LEN: usize = 48;
+pub use crate::contract::{MAX_IDENTIFIER_LEN, validate_identifier};
 
 /// Single authoritative directory and file-path layout for `oms-ext-browser`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,31 +106,6 @@ impl BrowserLayout {
     pub fn uploads_dir(&self) -> PathBuf {
         self.pinchtab_dir().join("uploads")
     }
-}
-
-/// Validates a safe lowercase slug (`[a-z0-9][a-z0-9_-]{0,47}`, no path traversal).
-pub fn validate_identifier(raw: &str, kind: &str) -> Result<()> {
-    let trimmed = raw.trim();
-    if trimmed != raw || trimmed.is_empty() || trimmed.len() > MAX_IDENTIFIER_LEN {
-        return Err(BrowserError::InvalidArgument(format!(
-            "invalid {kind} name '{raw}': expected 1..={MAX_IDENTIFIER_LEN} lowercase ASCII [a-z0-9_-]"
-        )));
-    }
-    let bytes = trimmed.as_bytes();
-    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
-        return Err(BrowserError::InvalidArgument(format!(
-            "invalid {kind} name '{raw}': must start with lowercase letter or digit"
-        )));
-    }
-    if !bytes
-        .iter()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_')
-    {
-        return Err(BrowserError::InvalidArgument(format!(
-            "invalid {kind} name '{raw}': only lowercase ASCII letters, digits, '-' and '_' are allowed"
-        )));
-    }
-    Ok(())
 }
 
 /// Sanitizes an optional upload filename into a single safe basename (no slashes or `..`).

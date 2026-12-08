@@ -4,21 +4,28 @@
 
 //! Thin companion CLI (`om-browser`) automatically dispatched by `om browser ...`.
 
-use std::io::{self, BufRead as _, Write as _};
+pub mod ui;
+pub mod wizard;
 
 use clap::{Args, Parser, Subcommand};
-use host::theme::{
-    ColorMode, print_json, render_header, render_kv_borderless, render_table, success_badge,
-    terminal_width, warning_badge,
-};
+use host::theme::{ColorMode, print_json, success_badge};
 use sdk::OMachineClient;
 use sdk::cli::ExtensionCliTarget;
+use zeroize::Zeroize as _;
 
+use crate::cli::ui::{
+    print_credentials_view, print_profiles_view, print_states_view, print_status_view,
+    print_tabs_view, render_credential_saved_line, render_handoff_paused,
+};
+use crate::cli::wizard::{
+    CredentialCollectOutcome, collect_credential_request, fail_credential_wizard,
+    finish_credential_wizard,
+};
 use crate::client::BrowserControlClient as _;
 use crate::contract::{
     ActStep, BrowserError, BrowserHandoffControlRequest, BrowserProfileRequest,
     BrowserStateDeleteRequest, BrowserStateRequest, BrowserTabCloseRequest, BrowserTabInputRequest,
-    BrowserTabListRequest, CredentialDeleteRequest, CredentialSetRequest, Result, TabStatus,
+    BrowserTabListRequest, CredentialDeleteRequest, Result,
 };
 use crate::env::{detect_cli_color_mode, is_json_env_set};
 
@@ -119,7 +126,7 @@ pub enum StateCommand {
 pub enum CredentialCommand {
     /// List redacted credential summaries (`id`, `domains`, `has_totp`).
     List,
-    /// Upsert a domain-locked credential (reads password/TOTP safely via stdin).
+    /// Upsert a domain-locked credential (launches an interactive masked wizard on TTY when fields are omitted, or reads safely via `--password-stdin`).
     Set(CredentialSetArgs),
     /// Delete a credential from the encrypted vault.
     Delete(CredentialIdArg),
@@ -203,18 +210,18 @@ pub struct StateTabArgs {
 /// Arguments for `om browser credential set`.
 #[derive(Debug, Args)]
 pub struct CredentialSetArgs {
-    /// Stable credential handle (e.g. `github_work`).
-    pub id: String,
+    /// Stable credential handle (e.g. `github_work`). Prompted interactively on TTY if omitted.
+    pub id: Option<String>,
     /// Allowed HTTPS domain pattern(s), repeatable or comma-separated (e.g. `github.com,*.github.com`).
-    #[arg(long = "domain", required = true, value_delimiter = ',')]
+    #[arg(long = "domain", value_delimiter = ',')]
     pub domains: Vec<String>,
-    /// Login username / email.
+    /// Login username / email. Prompted interactively on TTY if omitted.
     #[arg(long)]
-    pub username: String,
-    /// Read password from the first line of stdin (and optional TOTP Base32 secret from line 2).
+    pub username: Option<String>,
+    /// Read password non-interactively from line 1 of stdin (and optional Base32 TOTP from line 2).
     #[arg(long)]
     pub password_stdin: bool,
-    /// Prompt or expect a second line on stdin for an RFC 6238 Base32 TOTP secret.
+    /// Prompt or expect a second stdin line for an RFC 6238 Base32 TOTP secret.
     #[arg(long)]
     pub with_totp: bool,
 }
@@ -246,66 +253,7 @@ async fn run_status(client: &OMachineClient, json_mode: bool, color: ColorMode) 
         print_json(&report).map_err(|err| BrowserError::Transport(err.to_string()))?;
         return Ok(());
     }
-
-    println!("{}", render_header("Browser Status", color));
-    let health_badge = if report.backend_healthy {
-        success_badge("healthy", color)
-    } else {
-        warning_badge("unhealthy", color)
-    };
-    let rows = vec![
-        ("Group", report.group.clone()),
-        ("Backend", format!("{} ({health_badge})", report.backend)),
-        (
-            "Version",
-            report
-                .backend_version
-                .clone()
-                .unwrap_or_else(|| "-".to_owned()),
-        ),
-        ("Stealth", report.stealth_level.as_str().to_owned()),
-        (
-            "Eval / Screencast",
-            format!("{} / {}", report.allow_eval, report.allow_screencast),
-        ),
-        (
-            "Instances",
-            format!(
-                "pool={}, isolated={}, profiles={}",
-                if report.ephemeral_pool_running {
-                    "running"
-                } else {
-                    "idle"
-                },
-                report.isolated_instances_running,
-                report.profile_instances_running
-            ),
-        ),
-        (
-            "Tabs",
-            format!(
-                "{} open ({} paused_handoff)",
-                report.open_tabs, report.paused_handoff_tabs
-            ),
-        ),
-        ("Credentials", report.credentials_count.to_string()),
-    ];
-    println!("{}", render_kv_borderless(&rows, color, terminal_width()));
-    if !report.profiles.is_empty() {
-        let headers = ["Profile", "Running", "Open Tabs"];
-        let table_rows: Vec<Vec<String>> = report
-            .profiles
-            .iter()
-            .map(|p| {
-                vec![
-                    p.name.clone(),
-                    if p.running { "yes" } else { "no" }.to_owned(),
-                    p.open_tabs.to_string(),
-                ]
-            })
-            .collect();
-        println!("\n{}", render_table(&headers, &table_rows, &[0, 2], color));
-    }
+    print_status_view(&report, color);
     Ok(())
 }
 
@@ -325,20 +273,7 @@ async fn run_profile(
                 print_json(&report).map_err(|err| BrowserError::Transport(err.to_string()))?;
                 return Ok(());
             }
-            let headers = ["Name", "Backend ID", "Running", "Tabs"];
-            let rows: Vec<Vec<String>> = report
-                .profiles
-                .iter()
-                .map(|p| {
-                    vec![
-                        p.name.clone(),
-                        p.backend_id.clone().unwrap_or_else(|| "-".to_owned()),
-                        if p.running { "yes" } else { "no" }.to_owned(),
-                        p.open_tabs.to_string(),
-                    ]
-                })
-                .collect();
-            println!("{}", render_table(&headers, &rows, &[0, 3], color));
+            print_profiles_view(&report, color);
         }
         ProfileCommand::Create(arg) => {
             let created = client
@@ -350,9 +285,8 @@ async fn run_profile(
                 return Ok(());
             }
             println!(
-                "{} created profile '{}'",
-                success_badge("ok", color),
-                created.name
+                "{}",
+                success_badge(&format!("Created profile '{}'.", created.name), color)
             );
         }
         ProfileCommand::Delete(arg) => {
@@ -367,9 +301,8 @@ async fn run_profile(
                 return Ok(());
             }
             println!(
-                "{} deleted profile '{}'",
-                success_badge("ok", color),
-                arg.name
+                "{}",
+                success_badge(&format!("Deleted profile '{}'.", arg.name), color)
             );
         }
     }
@@ -395,29 +328,7 @@ async fn run_tab(
                 print_json(&report).map_err(|err| BrowserError::Transport(err.to_string()))?;
                 return Ok(());
             }
-            let headers = ["Tab ID", "Owner", "Profile", "Status", "URL"];
-            let rows: Vec<Vec<String>> = report
-                .tabs
-                .iter()
-                .map(|t| {
-                    let st = match &t.status {
-                        TabStatus::Active => if t.active { "active*" } else { "active" }.to_owned(),
-                        TabStatus::PausedHandoff { reason, .. } => {
-                            format!("paused_handoff:{reason}")
-                        }
-                    };
-                    vec![
-                        t.tab_id.clone(),
-                        t.owner.clone(),
-                        t.profile.clone().unwrap_or_else(|| {
-                            if t.isolated { "isolated" } else { "pool" }.to_owned()
-                        }),
-                        st,
-                        t.url.clone(),
-                    ]
-                })
-                .collect();
-            println!("{}", render_table(&headers, &rows, &[0, 1, 2], color));
+            print_tabs_view(&report, color);
         }
         TabCommand::Close(args) => {
             let report = client
@@ -432,19 +343,21 @@ async fn run_tab(
                 print_json(&report).map_err(|err| BrowserError::Transport(err.to_string()))?;
                 return Ok(());
             }
+            let count = report.closed.len();
+            let noun = if count == 1 { "tab" } else { "tabs" };
             println!(
-                "{} closed {} tab(s)",
-                success_badge("ok", color),
-                report.closed.len()
+                "{}",
+                success_badge(&format!("Closed {count} {noun}."), color)
             );
         }
         TabCommand::Input(args) => {
             let steps: Vec<ActStep> = serde_json::from_str(&args.steps_json).map_err(|err| {
                 BrowserError::InvalidArgument(format!("invalid --steps-json: {err}"))
             })?;
+            let step_count = steps.len();
             let res = client
                 .browser_tab_input(&BrowserTabInputRequest {
-                    tab_id: args.tab_id,
+                    tab_id: args.tab_id.clone(),
                     steps,
                 })
                 .await
@@ -453,7 +366,17 @@ async fn run_tab(
                 print_json(&res).map_err(|err| BrowserError::Transport(err.to_string()))?;
                 return Ok(());
             }
-            println!("{} input delivered", success_badge("ok", color));
+            let noun = if step_count == 1 { "step" } else { "steps" };
+            println!(
+                "{}",
+                success_badge(
+                    &format!(
+                        "Delivered {step_count} input {noun} to tab '{}'.",
+                        args.tab_id
+                    ),
+                    color,
+                )
+            );
         }
     }
     Ok(())
@@ -470,7 +393,7 @@ async fn run_handoff(
             let res = client
                 .browser_handoff_pause(&BrowserHandoffControlRequest {
                     tab_id: args.tab_id.clone(),
-                    reason: args.reason,
+                    reason: args.reason.clone(),
                 })
                 .await
                 .map_err(|err| BrowserError::Transport(err.to_string()))?;
@@ -479,9 +402,8 @@ async fn run_handoff(
                 return Ok(());
             }
             println!(
-                "{} paused tab '{}' for manual takeover",
-                warning_badge("paused", color),
-                args.tab_id
+                "{}",
+                render_handoff_paused(&args.tab_id, args.reason.as_deref(), color)
             );
         }
         HandoffCommand::Resume(arg) => {
@@ -497,9 +419,11 @@ async fn run_handoff(
                 return Ok(());
             }
             println!(
-                "{} resumed tab '{}'",
-                success_badge("active", color),
-                arg.tab_id
+                "{}",
+                success_badge(
+                    &format!("Resumed agent automation on tab '{}'.", arg.tab_id),
+                    color,
+                )
             );
         }
     }
@@ -522,20 +446,7 @@ async fn run_state(
                 print_json(&report).map_err(|err| BrowserError::Transport(err.to_string()))?;
                 return Ok(());
             }
-            let headers = ["Name", "Encrypted", "Bytes"];
-            let rows: Vec<Vec<String>> = report
-                .states
-                .iter()
-                .map(|s| {
-                    vec![
-                        s.name.clone(),
-                        if s.encrypted { "yes" } else { "no" }.to_owned(),
-                        s.size_bytes
-                            .map_or_else(|| "-".to_owned(), |b| b.to_string()),
-                    ]
-                })
-                .collect();
-            println!("{}", render_table(&headers, &rows, &[0, 2], color));
+            print_states_view(&report, color);
         }
         StateCommand::Save(args) => {
             let res = client
@@ -550,9 +461,8 @@ async fn run_state(
                 return Ok(());
             }
             println!(
-                "{} saved encrypted state '{}'",
-                success_badge("ok", color),
-                args.name
+                "{}",
+                success_badge(&format!("Saved encrypted state '{}'.", args.name), color)
             );
         }
         StateCommand::Load(args) => {
@@ -568,9 +478,8 @@ async fn run_state(
                 return Ok(());
             }
             println!(
-                "{} restored encrypted state '{}'",
-                success_badge("ok", color),
-                args.name
+                "{}",
+                success_badge(&format!("Restored encrypted state '{}'.", args.name), color,)
             );
         }
         StateCommand::Delete(arg) => {
@@ -585,9 +494,8 @@ async fn run_state(
                 return Ok(());
             }
             println!(
-                "{} deleted saved state '{}'",
-                success_badge("ok", color),
-                arg.name
+                "{}",
+                success_badge(&format!("Deleted saved state '{}'.", arg.name), color)
             );
         }
     }
@@ -610,44 +518,42 @@ async fn run_credential(
                 print_json(&report).map_err(|err| BrowserError::Transport(err.to_string()))?;
                 return Ok(());
             }
-            let headers = ["ID", "Domains", "TOTP"];
-            let rows: Vec<Vec<String>> = report
-                .credentials
-                .iter()
-                .map(|c| {
-                    vec![
-                        c.id.clone(),
-                        c.domains.join(", "),
-                        if c.has_totp { "yes" } else { "no" }.to_owned(),
-                    ]
-                })
-                .collect();
-            println!("{}", render_table(&headers, &rows, &[0], color));
+            print_credentials_view(&report, color);
         }
         CredentialCommand::Set(args) => {
-            let (password, totp_secret) =
-                read_credential_secrets(args.password_stdin, args.with_totp)?;
-            let summary = client
-                .browser_credential_set(&CredentialSetRequest {
-                    id: args.id,
-                    domains: args.domains,
-                    username: args.username,
-                    password,
-                    totp_secret,
-                })
+            let (mut req, used_wizard) = match collect_credential_request(args, color)? {
+                CredentialCollectOutcome::Ready {
+                    request,
+                    used_wizard,
+                } => (request, used_wizard),
+                CredentialCollectOutcome::Cancelled => return Ok(()),
+            };
+            let result = client
+                .browser_credential_set(&req)
                 .await
-                .map_err(|err| BrowserError::Transport(err.to_string()))?;
+                .map_err(|err| BrowserError::Transport(err.to_string()));
+            req.password.zeroize();
+            if let Some(totp) = req.totp_secret.as_mut() {
+                totp.zeroize();
+            }
+            let summary = match result {
+                Ok(summary) => summary,
+                Err(err) => {
+                    if used_wizard {
+                        fail_credential_wizard(&err);
+                    }
+                    return Err(err);
+                }
+            };
             if json_mode {
                 print_json(&summary).map_err(|err| BrowserError::Transport(err.to_string()))?;
                 return Ok(());
             }
-            println!(
-                "{} stored credential '{}' (domains: {}, totp: {})",
-                success_badge("ok", color),
-                summary.id,
-                summary.domains.join(", "),
-                if summary.has_totp { "yes" } else { "no" }
-            );
+            if used_wizard {
+                finish_credential_wizard(&summary);
+            } else {
+                println!("{}", render_credential_saved_line(&summary, color));
+            }
         }
         CredentialCommand::Delete(arg) => {
             let res = client
@@ -659,50 +565,10 @@ async fn run_credential(
                 return Ok(());
             }
             println!(
-                "{} deleted credential '{}'",
-                success_badge("ok", color),
-                arg.id
+                "{}",
+                success_badge(&format!("Deleted credential '{}'.", arg.id), color)
             );
         }
     }
     Ok(())
-}
-
-fn read_credential_secrets(
-    password_stdin: bool,
-    with_totp: bool,
-) -> Result<(String, Option<String>)> {
-    let stdin = io::stdin();
-    let mut reader = stdin.lock();
-    if !password_stdin {
-        eprint!("Password: ");
-        let _ = io::stderr().flush();
-    }
-    let mut password = String::new();
-    reader.read_line(&mut password)?;
-    let password = password.trim_end_matches(['\r', '\n']).to_owned();
-    if password.is_empty() {
-        return Err(BrowserError::InvalidArgument(
-            "password read from stdin must not be empty".to_owned(),
-        ));
-    }
-
-    let totp_secret = if with_totp {
-        if !password_stdin {
-            eprint!("TOTP Base32 secret (optional, blank to skip): ");
-            let _ = io::stderr().flush();
-        }
-        let mut line = String::new();
-        reader.read_line(&mut line)?;
-        let trimmed = line.trim().to_owned();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed)
-        }
-    } else {
-        None
-    };
-
-    Ok((password, totp_secret))
 }

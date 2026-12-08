@@ -1041,3 +1041,95 @@ pub struct BrowserStatusReport {
     /// Known persistent profiles.
     pub profiles: Vec<BrowserProfileSummary>,
 }
+
+/// Maximum length of a canonical named profile, credential handle, or state snapshot identifier.
+pub const MAX_IDENTIFIER_LEN: usize = 48;
+
+/// Validates a safe lowercase slug (`[a-z0-9][a-z0-9_-]{0,47}`, no path traversal).
+pub fn validate_identifier(raw: &str, kind: &str) -> Result<()> {
+    let trimmed = raw.trim();
+    if trimmed != raw || trimmed.is_empty() || trimmed.len() > MAX_IDENTIFIER_LEN {
+        return Err(BrowserError::InvalidArgument(format!(
+            "invalid {kind} name '{raw}': expected 1..={MAX_IDENTIFIER_LEN} lowercase ASCII [a-z0-9_-]"
+        )));
+    }
+    let bytes = trimmed.as_bytes();
+    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
+        return Err(BrowserError::InvalidArgument(format!(
+            "invalid {kind} name '{raw}': must start with lowercase letter or digit"
+        )));
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_')
+    {
+        return Err(BrowserError::InvalidArgument(format!(
+            "invalid {kind} name '{raw}': only lowercase ASCII letters, digits, '-' and '_' are allowed"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates a domain pattern stored on a credential (`example.com`, `*.example.com`, or
+/// loopback `localhost`/`127.0.0.1` for local development/testing).
+pub fn validate_domain_pattern(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains(':')
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return Err(BrowserError::InvalidArgument(format!(
+            "invalid domain pattern '{raw}'"
+        )));
+    }
+    if trimmed == "*" || trimmed == "*." {
+        return Err(BrowserError::InvalidArgument(
+            "wildcard '*' alone is forbidden on credentials".to_owned(),
+        ));
+    }
+    if let Some(suffix) = trimmed.strip_prefix("*.") {
+        if suffix.is_empty() || !suffix.contains('.') || suffix.contains('*') {
+            return Err(BrowserError::InvalidArgument(format!(
+                "invalid wildcard domain pattern '{raw}' (expected '*.example.com')"
+            )));
+        }
+    } else if trimmed.contains('*') {
+        return Err(BrowserError::InvalidArgument(format!(
+            "invalid wildcard placement in domain pattern '{raw}'"
+        )));
+    }
+    Ok(trimmed)
+}
+
+/// Validates the syntax of an RFC 4648 Base32 TOTP secret (ignoring whitespace, `-`, and `=`).
+///
+/// Matches `vault::generate_totp_sha1_base32` decoding rules so client-side interactive prompts
+/// fail fast with exact feedback before sending RPCs to `oms-ext-browser`.
+pub fn validate_totp_base32(raw: &str) -> Result<()> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && *c != '-' && *c != '=')
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if cleaned.is_empty() {
+        return Err(BrowserError::InvalidArgument(
+            "TOTP secret must not be empty".to_owned(),
+        ));
+    }
+    if !cleaned
+        .bytes()
+        .all(|b| b.is_ascii_uppercase() || (b'2'..=b'7').contains(&b))
+    {
+        return Err(BrowserError::InvalidArgument(
+            "invalid Base32 TOTP secret: expected letters A-Z and digits 2-7".to_owned(),
+        ));
+    }
+    // RFC 4648 unpadded Base32 length mod 8 cannot be 1, 3, or 6, and must yield at least 1 byte.
+    if cleaned.len() < 2 || matches!(cleaned.len() % 8, 1 | 3 | 6) {
+        return Err(BrowserError::InvalidArgument(
+            "invalid Base32 TOTP secret length".to_owned(),
+        ));
+    }
+    Ok(())
+}

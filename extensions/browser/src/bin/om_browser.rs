@@ -18,7 +18,7 @@ async fn main() -> ExitCode {
     if let Err(err) = dispatch(cli).await {
         print_cli_error(
             json_mode,
-            "browser_error",
+            err.code(),
             &err.to_string(),
             detect_cli_color_mode(),
         );
