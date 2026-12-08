@@ -590,3 +590,176 @@ async fn concurrent_resource_key_open_under_network_latency_creates_single_sfu_r
     assert_eq!(h.provider.create_room_calls.load(Ordering::SeqCst), 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn high_concurrency_same_room_joins_succeed_without_cas_starvation() -> TestResult {
+    let h = UnitHarness::new();
+    let owner = Actor::Control {
+        source_id: SourceId::new("cli:hot_owner")?,
+    };
+    let cancel = CancelToken::new();
+
+    let open: RealtimeSessionOpenResponse = serde_json::from_value(
+        h.manager
+            .handle_control(
+                CONTROL_SESSION_OPEN,
+                serde_json::to_value(RealtimeSessionOpenRequest {
+                    kind: RealtimeSessionKind::Custom,
+                    join: false,
+                    ..Default::default()
+                })?,
+                &owner,
+                &cancel,
+            )
+            .await?,
+    )?;
+    let sid = open.session.session_id;
+
+    let mut handles = Vec::with_capacity(40);
+    for _ in 0..40 {
+        let mgr = std::sync::Arc::clone(&h.manager);
+        let sid_clone = sid.clone();
+        let owner_clone = owner.clone();
+        let cancel_clone = cancel.clone();
+        handles.push(tokio::spawn(async move {
+            let payload = serde_json::to_value(RealtimeSessionJoinRequest {
+                session_id: sid_clone,
+                role: RealtimeJoinRole::Controller,
+                display_name: None,
+                allowed_sources: Vec::new(),
+                ttl_secs: None,
+                attributes: BTreeMap::new(),
+                hidden: false,
+            });
+            match payload {
+                Ok(val) => mgr
+                    .handle_control(CONTROL_SESSION_JOIN, val, &owner_clone, &cancel_clone)
+                    .await
+                    .is_ok(),
+                Err(_) => false,
+            }
+        }));
+    }
+
+    let mut ok_count = 0usize;
+    for handle in handles {
+        if handle.await? {
+            ok_count += 1;
+        }
+    }
+    assert_eq!(
+        ok_count, 40,
+        "all 40 concurrent same-room joins must succeed"
+    );
+
+    let got: om_ext_realtime::RealtimeSessionGetResponse = serde_json::from_value(
+        h.manager
+            .handle_control(
+                om_ext_realtime::CONTROL_SESSION_GET,
+                serde_json::to_value(om_ext_realtime::RealtimeSessionGetRequest {
+                    session_id: sid,
+                    include_live: false,
+                })?,
+                &owner,
+                &cancel,
+            )
+            .await?,
+    )?;
+    assert_eq!(got.session.joins.len(), 40);
+    Ok(())
+}
+
+#[tokio::test]
+async fn closed_sessions_archive_out_of_hot_prefix_and_prune_history_bound() -> TestResult {
+    let h = UnitHarness::new();
+    let owner = Actor::Control {
+        source_id: SourceId::new("cli:hist_owner")?,
+    };
+    let cancel = CancelToken::new();
+
+    let mut last_sid = String::new();
+    for i in 0..205 {
+        h.clock.advance_secs(1);
+        let open: RealtimeSessionOpenResponse = serde_json::from_value(
+            h.manager
+                .handle_control(
+                    CONTROL_SESSION_OPEN,
+                    serde_json::to_value(RealtimeSessionOpenRequest {
+                        kind: RealtimeSessionKind::Custom,
+                        title: Some(format!("hist-{i}")),
+                        join: false,
+                        ..Default::default()
+                    })?,
+                    &owner,
+                    &cancel,
+                )
+                .await?,
+        )?;
+        last_sid = open.session.session_id.clone();
+        let _ = h
+            .manager
+            .handle_control(
+                om_ext_realtime::CONTROL_SESSION_CLOSE,
+                serde_json::to_value(om_ext_realtime::RealtimeSessionCloseRequest {
+                    session_id: last_sid.clone(),
+                    reason: None,
+                })?,
+                &owner,
+                &cancel,
+            )
+            .await?;
+    }
+
+    // Active listing returns 0 without scanning closed history.
+    let active_list: om_ext_realtime::RealtimeSessionListResponse = serde_json::from_value(
+        h.manager
+            .handle_control(
+                om_ext_realtime::CONTROL_SESSION_LIST,
+                serde_json::to_value(om_ext_realtime::RealtimeSessionListRequest {
+                    include_closed: false,
+                    ..Default::default()
+                })?,
+                &owner,
+                &cancel,
+            )
+            .await?,
+    )?;
+    assert!(active_list.sessions.is_empty());
+
+    // Recent closed session remains readable via `session.get`.
+    let got: om_ext_realtime::RealtimeSessionGetResponse = serde_json::from_value(
+        h.manager
+            .handle_control(
+                om_ext_realtime::CONTROL_SESSION_GET,
+                serde_json::to_value(om_ext_realtime::RealtimeSessionGetRequest {
+                    session_id: last_sid,
+                    include_live: false,
+                })?,
+                &owner,
+                &cancel,
+            )
+            .await?,
+    )?;
+    assert_eq!(
+        got.session.status,
+        om_ext_realtime::RealtimeSessionStatus::Closed
+    );
+
+    // Reconciliation prunes `history:` down to the bounded cap (200).
+    let _ = h.manager.reconcile_once(&cancel).await?;
+    let closed_list: om_ext_realtime::RealtimeSessionListResponse = serde_json::from_value(
+        h.manager
+            .handle_control(
+                om_ext_realtime::CONTROL_SESSION_LIST,
+                serde_json::to_value(om_ext_realtime::RealtimeSessionListRequest {
+                    include_closed: true,
+                    ..Default::default()
+                })?,
+                &owner,
+                &cancel,
+            )
+            .await?,
+    )?;
+    assert_eq!(closed_list.sessions.len(), 200);
+    Ok(())
+}

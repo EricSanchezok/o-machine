@@ -365,7 +365,7 @@ impl RealtimeManager {
     }
 
     async fn mark_cluster_sessions_draining(&self, old_cluster_fp: &str) {
-        let Ok(sessions) = self.store.list_sessions().await else {
+        let Ok(sessions) = self.store.list_active_sessions().await else {
             return;
         };
         let now_ms = self.clock.now_ms();
@@ -588,7 +588,7 @@ impl RealtimeManager {
 
     async fn handle_status(&self) -> Result<RealtimeStatusReport> {
         let cfg = self.current_config();
-        let sessions = self.store.list_sessions().await?;
+        let sessions = self.store.list_active_sessions().await?;
         let mut active_sessions = 0usize;
         let mut draining_sessions = 0usize;
         let mut tracked_joins = 0usize;
@@ -1147,7 +1147,11 @@ impl RealtimeManager {
         &self,
         req: RealtimeSessionListRequest,
     ) -> Result<RealtimeSessionListResponse> {
-        let all = self.store.list_sessions().await?;
+        let all = match req.status {
+            Some(RealtimeSessionStatus::Closed) => self.store.list_closed_sessions().await?,
+            Some(_) => self.store.list_active_sessions().await?,
+            None => self.store.list_sessions(req.include_closed).await?,
+        };
         let sessions = all
             .into_iter()
             .filter(|s| {

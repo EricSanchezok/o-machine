@@ -8,10 +8,12 @@
 //!
 //! Server-side namespace isolation: `oms` transparently scopes every extension `state.*` call to
 //! `ext:<extension_id>:` and strips that prefix on `state.scan`, so logical keys here are stored
-//! unprefixed (`session:<id>`, `resource:<owner_encoded>:<key>`, `source:<source_id>`).
+//! unprefixed (`session:<id>` for hot active/draining sessions, `history:<id>` for bounded closed
+//! session history, `resource:<owner_encoded>:<key>`, and `source:<source_id>`).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -19,6 +21,7 @@ use proto::control::StateEntry;
 use proto::{SourceId, Value};
 use sdk::{OMachineClient, SignalEmitRequest};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
 use tracing::warn;
 
 use crate::contract::{
@@ -27,9 +30,16 @@ use crate::contract::{
 };
 
 const SESSION_KEY_PREFIX: &str = "session:";
+const HISTORY_KEY_PREFIX: &str = "history:";
 const RESOURCE_KEY_PREFIX: &str = "resource:";
 const SOURCE_INDEX_PREFIX: &str = "source:";
-const MAX_CAS_RETRIES: usize = 16;
+const MAX_CAS_RETRIES: usize = 32;
+/// Fixed-size striped in-process mutex array serializing concurrent intra-process CAS mutations
+/// per logical storage key (zero unbounded map growth, eliminates hot-room CAS thundering herds
+/// while preserving durable `StateStore` CAS semantics).
+const LOCK_STRIPES: usize = 64;
+/// Maximum closed session records retained under `history:` before oldest entries are pruned.
+pub(crate) const MAX_CLOSED_SESSION_HISTORY: usize = 200;
 /// Grace window during which a freshly claimed `resource_key` whose `session:<id>` record has not
 /// yet been written (while `CreateRoom` is in flight over the network) cannot be reclaimed by a
 /// concurrent `session.open` caller.
@@ -192,12 +202,28 @@ pub(crate) enum ResourceClaim {
 /// High-level CAS-backed session repository built atop [`RealtimeStateBackend`].
 pub(crate) struct SessionStore {
     backend: Arc<dyn RealtimeStateBackend>,
+    stripes: [Mutex<()>; LOCK_STRIPES],
+    history_dirty: AtomicBool,
 }
 
 impl SessionStore {
     #[must_use]
     pub(crate) fn new(backend: Arc<dyn RealtimeStateBackend>) -> Self {
-        Self { backend }
+        Self {
+            backend,
+            stripes: std::array::from_fn(|_| Mutex::new(())),
+            history_dirty: AtomicBool::new(false),
+        }
+    }
+
+    fn stripe_for(&self, key: &str) -> &Mutex<()> {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in key.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        let idx = usize::try_from(hash % (LOCK_STRIPES as u64)).unwrap_or(0);
+        &self.stripes[idx]
     }
 
     pub(crate) async fn get_session(
@@ -205,8 +231,14 @@ impl SessionStore {
         session_id: &str,
     ) -> Result<Option<RealtimeSessionRecord>> {
         let key = session_storage_key(session_id);
-        let Some(raw) = self.backend.get(&key).await? else {
-            return Ok(None);
+        let raw = if let Some(v) = self.backend.get(&key).await? {
+            v
+        } else {
+            let hist_key = history_storage_key(session_id);
+            let Some(v) = self.backend.get(&hist_key).await? else {
+                return Ok(None);
+            };
+            v
         };
         let record = serde_json::from_value(raw).map_err(|err| {
             RealtimeError::Transport(format!("decode session record '{session_id}': {err}"))
@@ -214,8 +246,32 @@ impl SessionStore {
         Ok(Some(record))
     }
 
-    pub(crate) async fn list_sessions(&self) -> Result<Vec<RealtimeSessionRecord>> {
-        let entries = self.backend.scan_all(SESSION_KEY_PREFIX).await?;
+    /// Scans only hot active/draining sessions under `session:` (`O(N_active)`).
+    pub(crate) async fn list_active_sessions(&self) -> Result<Vec<RealtimeSessionRecord>> {
+        self.scan_sessions_with_prefix(SESSION_KEY_PREFIX).await
+    }
+
+    /// Scans only archived closed sessions under `history:`.
+    pub(crate) async fn list_closed_sessions(&self) -> Result<Vec<RealtimeSessionRecord>> {
+        self.scan_sessions_with_prefix(HISTORY_KEY_PREFIX).await
+    }
+
+    /// Lists active/draining sessions and, when `include_closed` is `true`, merges `history:`.
+    pub(crate) async fn list_sessions(
+        &self,
+        include_closed: bool,
+    ) -> Result<Vec<RealtimeSessionRecord>> {
+        let mut sessions = self.list_active_sessions().await?;
+        if include_closed {
+            let mut closed = self.list_closed_sessions().await?;
+            sessions.append(&mut closed);
+            sort_sessions_newest_first(&mut sessions);
+        }
+        Ok(sessions)
+    }
+
+    async fn scan_sessions_with_prefix(&self, prefix: &str) -> Result<Vec<RealtimeSessionRecord>> {
+        let entries = self.backend.scan_all(prefix).await?;
         let mut sessions = Vec::with_capacity(entries.len());
         for entry in entries {
             match serde_json::from_value::<RealtimeSessionRecord>(entry.value) {
@@ -225,12 +281,41 @@ impl SessionStore {
                 }
             }
         }
-        sessions.sort_by(|a, b| {
-            b.created_at_ms
-                .cmp(&a.created_at_ms)
+        sort_sessions_newest_first(&mut sessions);
+        Ok(sessions)
+    }
+
+    /// Prunes closed records under `history:` beyond `max_keep` newest entries whenever new closed
+    /// records have been archived since the last prune sweep.
+    pub(crate) async fn prune_closed_history_if_dirty(&self, max_keep: usize) -> Result<usize> {
+        if !self.history_dirty.swap(false, Ordering::AcqRel) {
+            return Ok(0);
+        }
+        let mut closed = self.list_closed_sessions().await?;
+        if closed.len() <= max_keep {
+            return Ok(0);
+        }
+        closed.sort_by(|a, b| {
+            b.closed_at_ms
+                .unwrap_or(b.updated_at_ms)
+                .cmp(&a.closed_at_ms.unwrap_or(a.updated_at_ms))
                 .then_with(|| a.session_id.cmp(&b.session_id))
         });
-        Ok(sessions)
+        let mut pruned = 0usize;
+        for stale in closed.into_iter().skip(max_keep) {
+            let key = history_storage_key(&stale.session_id);
+            if let Err(err) = self.backend.delete(&key).await {
+                warn!(
+                    session_id = %stale.session_id,
+                    error = %err,
+                    "failed to prune stale closed realtime session history"
+                );
+                self.history_dirty.store(true, Ordering::Release);
+            } else {
+                pruned += 1;
+            }
+        }
+        Ok(pruned)
     }
 
     pub(crate) async fn put_session_if_absent(
@@ -238,14 +323,18 @@ impl SessionStore {
         record: &RealtimeSessionRecord,
     ) -> Result<bool> {
         let key = session_storage_key(&record.session_id);
+        let _guard = self.stripe_for(&key).lock().await;
         let value = serde_json::to_value(record)
             .map_err(|err| RealtimeError::Transport(format!("encode session record: {err}")))?;
         self.backend.cas(&key, None, value).await
     }
 
-    /// Executes an atomic read-modify-CAS loop on `session:<session_id>`.
+    /// Executes an atomic read-modify-CAS loop on `session:<session_id>`, serialized per key
+    /// inside this process to eliminate CAS thundering herds under high concurrency.
     ///
-    /// Domain errors returned by `mutator` short-circuit immediately without retrying.
+    /// When `mutator` transitions an active/draining session to [`RealtimeSessionStatus::Closed`],
+    /// the closed record is atomically archived under `history:<session_id>` and removed from
+    /// `session:<session_id>` so hot scans stay `O(N_active)`.
     pub(crate) async fn update_session_cas<T, F>(
         &self,
         session_id: &str,
@@ -255,11 +344,18 @@ impl SessionStore {
         F: FnMut(&mut RealtimeSessionRecord) -> Result<T>,
     {
         let key = session_storage_key(session_id);
+        let _guard = self.stripe_for(&key).lock().await;
         for _ in 0..MAX_CAS_RETRIES {
-            let Some(current_val) = self.backend.get(&key).await? else {
-                return Err(RealtimeError::NotFound(format!(
-                    "realtime session '{session_id}' not found"
-                )));
+            let (current_val, from_history) = if let Some(v) = self.backend.get(&key).await? {
+                (v, false)
+            } else {
+                let hist_key = history_storage_key(session_id);
+                let Some(v) = self.backend.get(&hist_key).await? else {
+                    return Err(RealtimeError::NotFound(format!(
+                        "realtime session '{session_id}' not found"
+                    )));
+                };
+                (v, true)
             };
             let current: RealtimeSessionRecord = serde_json::from_value(current_val.clone())
                 .map_err(|err| {
@@ -273,7 +369,33 @@ impl SessionStore {
             let next_val = serde_json::to_value(&next).map_err(|err| {
                 RealtimeError::Transport(format!("encode session record '{session_id}': {err}"))
             })?;
-            if self.backend.cas(&key, Some(current_val), next_val).await? {
+            if from_history {
+                let hist_key = history_storage_key(session_id);
+                if self
+                    .backend
+                    .cas(&hist_key, Some(current_val), next_val)
+                    .await?
+                {
+                    return Ok((next, output));
+                }
+            } else if self
+                .backend
+                .cas(&key, Some(current_val), next_val.clone())
+                .await?
+            {
+                if next.status == RealtimeSessionStatus::Closed {
+                    let hist_key = history_storage_key(session_id);
+                    if let Err(err) = self.backend.set(&hist_key, next_val).await {
+                        warn!(
+                            session_id = %session_id,
+                            error = %err,
+                            "failed to write closed session archive; retaining hot record"
+                        );
+                    } else {
+                        let _ = self.backend.delete(&key).await;
+                        self.history_dirty.store(true, Ordering::Release);
+                    }
+                }
                 return Ok((next, output));
             }
         }
@@ -283,7 +405,7 @@ impl SessionStore {
     }
 
     /// Atomically claims `(owner_source_id, resource_key)` for `session_id`, reclaiming bindings
-    /// whose referenced session is already `Closed`, `Draining`, or missing.
+    /// whose referenced session is already `Closed`, `Draining`, or stale crash residue.
     pub(crate) async fn claim_resource_key(
         &self,
         owner: &SourceId,
@@ -292,6 +414,7 @@ impl SessionStore {
         now_ms: i64,
     ) -> Result<ResourceClaim> {
         let key = resource_storage_key(owner, resource_key);
+        let _guard = self.stripe_for(&key).lock().await;
         let desired = serde_json::to_value(&ResourceBinding {
             session_id: session_id.to_owned(),
             created_at_ms: now_ms,
@@ -348,6 +471,7 @@ impl SessionStore {
         expected_session_id: &str,
     ) -> Result<()> {
         let key = resource_storage_key(owner, resource_key);
+        let _guard = self.stripe_for(&key).lock().await;
         let Some(val) = self.backend.get(&key).await? else {
             return Ok(());
         };
@@ -367,6 +491,7 @@ impl SessionStore {
         participant_identity: &str,
     ) -> Result<()> {
         let key = source_index_key(source_id);
+        let _guard = self.stripe_for(&key).lock().await;
         for _ in 0..MAX_CAS_RETRIES {
             let current_val = self.backend.get(&key).await?;
             let mut index: SourceJoinIndex = match &current_val {
@@ -402,6 +527,7 @@ impl SessionStore {
             return Ok(());
         }
         let key = source_index_key(source_id);
+        let _guard = self.stripe_for(&key).lock().await;
         for _ in 0..MAX_CAS_RETRIES {
             let Some(current_val) = self.backend.get(&key).await? else {
                 return Ok(());
@@ -500,9 +626,22 @@ pub(crate) fn build_room_metadata_json(session: &RealtimeSessionRecord) -> Resul
         .map_err(|err| RealtimeError::Transport(format!("serialize room metadata failed: {err}")))
 }
 
+fn sort_sessions_newest_first(sessions: &mut [RealtimeSessionRecord]) {
+    sessions.sort_by(|a, b| {
+        b.created_at_ms
+            .cmp(&a.created_at_ms)
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
+}
+
 #[must_use]
 pub(crate) fn session_storage_key(session_id: &str) -> String {
     format!("{SESSION_KEY_PREFIX}{session_id}")
+}
+
+#[must_use]
+pub(crate) fn history_storage_key(session_id: &str) -> String {
+    format!("{HISTORY_KEY_PREFIX}{session_id}")
 }
 
 #[must_use]

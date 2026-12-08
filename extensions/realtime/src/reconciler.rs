@@ -23,7 +23,7 @@ use crate::contract::{
 };
 use crate::floor::FloorController;
 use crate::provider::{ProviderRoomInfo, RealtimeProvider};
-use crate::state::{RealtimeClock, RealtimeSignalSink, SessionStore};
+use crate::state::{MAX_CLOSED_SESSION_HISTORY, RealtimeClock, RealtimeSignalSink, SessionStore};
 
 /// Shared runtime registry holding the active SFU provider, retained draining providers from prior
 /// `ConfigChanged` clusters, owning `machine_id`, and latest reconciliation health metrics.
@@ -408,6 +408,14 @@ impl SessionReconciler {
             }
         }
 
+        if let Err(err) = self
+            .store
+            .prune_closed_history_if_dirty(MAX_CLOSED_SESSION_HISTORY)
+            .await
+        {
+            warn!(error = %err, "failed to prune closed realtime session history");
+        }
+
         self.fast_guard_active
             .store(has_active_revocation_guards, Ordering::Release);
         self.next_floor_expiry_ms
@@ -427,7 +435,7 @@ impl SessionReconciler {
         bool,
         Option<i64>,
     )> {
-        let sessions = self.store.list_sessions().await?;
+        let sessions = self.store.list_active_sessions().await?;
         let mut active_by_cluster: BTreeMap<String, Vec<RealtimeSessionRecord>> = BTreeMap::new();
         let mut has_active_revocation_guards = false;
         let mut earliest_floor_expiry: Option<i64> = None;
