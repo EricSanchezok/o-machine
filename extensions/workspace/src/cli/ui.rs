@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Pure terminal cards, responsive tables, and status formatters for `om-workspace`, aligned 1:1
-//! with core `om` and `om-mcp` via [`host::theme`].
+//! with core `om` and first-party companion CLIs via [`host::theme`].
 
 use std::fmt::Write as _;
 
@@ -13,9 +13,33 @@ use host::theme::{
 };
 use proto::Actor;
 
-use crate::contract::{ProcessState, ProcessSummary, WorkspaceKillReport, WorkspaceStatusReport};
+use crate::contract::{
+    ProcessState, ProcessSummary, WorkspaceFsEntryKind, WorkspaceFsExportBlobResponse,
+    WorkspaceFsListResponse, WorkspaceFsReadResponse, WorkspaceKillReport, WorkspaceMountProbe,
+    WorkspaceProcDetail, WorkspaceProcInputResponse, WorkspaceStatusReport,
+};
 
 const MAX_COMMAND_PREVIEW_CHARS: usize = 60;
+const MAX_TOOLS_PREVIEW_COUNT: usize = 10;
+
+/// Formats a byte count into concise IEC units (`0 B`, `512 B`, `14.2 KiB`, `1.25 MiB`).
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let val = bytes as f64;
+    if val >= GIB {
+        format!("{:.2} GiB", val / GIB)
+    } else if val >= MIB {
+        format!("{:.2} MiB", val / MIB)
+    } else if val >= KIB {
+        format!("{:.1} KiB", val / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
 
 /// Formats an elapsed duration in milliseconds into a compact human-readable label
 /// (`45ms`, `2.0s`, `41.1s`, `2m 5s`, `1h 12m`).
@@ -64,6 +88,23 @@ pub const fn format_process_state(state: ProcessState, oom_killed: bool) -> &'st
     }
 }
 
+/// Formats a tracked process state with clean Unicode glyphs when color output is enabled.
+#[must_use]
+pub const fn format_process_state_badge(
+    state: ProcessState,
+    oom_killed: bool,
+    mode: ColorMode,
+) -> &'static str {
+    match (state, oom_killed, mode) {
+        (ProcessState::Running, _, ColorMode::Enabled) => "● running",
+        (ProcessState::Exited, true, ColorMode::Enabled) => "▲ exited (oom)",
+        (ProcessState::Exited, false, ColorMode::Enabled) => "○ exited",
+        (ProcessState::Killed, true, ColorMode::Enabled) => "▲ killed (oom)",
+        (ProcessState::Killed, false, ColorMode::Enabled) => "✗ killed",
+        _ => format_process_state(state, oom_killed),
+    }
+}
+
 /// Formats normalized process termination metadata (`0`, `1`, `OOM`, `sig 15`, or `-`).
 #[must_use]
 pub fn format_process_exit(
@@ -94,13 +135,39 @@ pub fn format_actor_owner(owner: &Actor) -> String {
     }
 }
 
-/// Renders the `om workspace status` summary card and mounted workspaces table.
-#[must_use]
-pub fn render_workspace_status(
-    report: &WorkspaceStatusReport,
-    mode: ColorMode,
-    max_width: Option<u16>,
-) -> String {
+fn format_mount_probe_summary(probe: Option<&WorkspaceMountProbe>) -> String {
+    let Some(p) = probe else {
+        return "-".to_owned();
+    };
+    let mut parts = Vec::new();
+    if !p.shell.is_empty() {
+        parts.push(p.shell.clone());
+    }
+    if !p.project_tags.is_empty() {
+        parts.push(format!("[{}]", p.project_tags.join(",")));
+    }
+    if !p.available_tools.is_empty() {
+        let shown: Vec<&str> = p
+            .available_tools
+            .iter()
+            .take(MAX_TOOLS_PREVIEW_COUNT)
+            .map(String::as_str)
+            .collect();
+        let extra = p.available_tools.len().saturating_sub(shown.len());
+        if extra > 0 {
+            parts.push(format!("{} (+{extra})", shown.join(" ")));
+        } else {
+            parts.push(shown.join(" "));
+        }
+    }
+    if parts.is_empty() {
+        "-".to_owned()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+fn build_workspace_status_rows(report: &WorkspaceStatusReport) -> Vec<(&'static str, String)> {
     let landlock_flag = if report.sandbox.landlock_active {
         "on"
     } else {
@@ -116,6 +183,25 @@ pub fn render_workspace_status(
         report.sandbox.effective_level
     );
 
+    let max_procs_label = if report.limits.max_concurrent_procs == 0 {
+        "unlimited".to_owned()
+    } else {
+        report.limits.max_concurrent_procs.to_string()
+    };
+    let lifetime_label = report
+        .limits
+        .max_proc_lifetime_secs
+        .map_or_else(|| "unlimited".to_owned(), |s| format!("{s}s"));
+    let limits_summary = format!(
+        "yield {} · concurrency {max_procs_label} · lifetime {lifetime_label} · reap_on_close {}",
+        format_duration_ms(report.limits.default_yield_ms),
+        if report.reap_on_bot_close {
+            "on"
+        } else {
+            "off"
+        }
+    );
+
     let mut rows = vec![
         (
             "Host",
@@ -124,6 +210,8 @@ pub fn render_workspace_status(
         ("Sandbox", sandbox_summary),
         ("Sandbox Note", report.sandbox.note.clone()),
         ("Mirror Profile", report.mirror_profile.to_string()),
+        ("Limits", limits_summary),
+        ("Config Rev", report.config_revision.to_string()),
         ("Spool Dir", report.spool_dir.clone()),
     ];
 
@@ -156,7 +244,17 @@ pub fn render_workspace_status(
             report.running_procs, report.exited_procs
         ),
     ));
+    rows
+}
 
+/// Renders the `om workspace status` summary card and mounted workspaces table.
+#[must_use]
+pub fn render_workspace_status(
+    report: &WorkspaceStatusReport,
+    mode: ColorMode,
+    max_width: Option<u16>,
+) -> String {
+    let rows = build_workspace_status_rows(report);
     let mut out = format!(
         "{}\n{}",
         render_header("Workspace Status", mode),
@@ -179,8 +277,8 @@ pub fn render_workspace_status(
                 vec![
                     m.group.clone(),
                     m.root.clone(),
-                    m.running_procs.to_string(),
-                    m.exited_procs.to_string(),
+                    format!("{} / {}", m.running_procs, m.exited_procs),
+                    format_mount_probe_summary(m.probe.as_ref()),
                 ]
             })
             .collect();
@@ -192,9 +290,9 @@ pub fn render_workspace_status(
                 mode
             ),
             render_table_for_width(
-                &["Group", "Root", "Running", "Exited"],
+                &["Group", "Root", "Run/Exit", "Environment"],
                 &mount_rows,
-                &[0, 2, 3],
+                &[0, 2],
                 mode,
                 max_width,
             )
@@ -226,7 +324,7 @@ pub fn render_workspace_procs(
                 p.group.clone(),
                 p.proc_id.clone(),
                 format_actor_owner(&p.owner),
-                format_process_state(p.state, p.oom_killed).to_owned(),
+                format_process_state_badge(p.state, p.oom_killed, mode).to_owned(),
                 format_process_exit(p.exit_code, p.signal, p.oom_killed),
                 format_duration_ms(p.elapsed_ms),
                 truncate_single_line(&p.command, MAX_COMMAND_PREVIEW_CHARS),
@@ -249,11 +347,256 @@ pub fn render_workspace_procs(
     )
 }
 
-/// Renders the `om workspace kill` outcome line using canonical `host::theme` status badges.
+/// Renders the `om workspace proc <proc_id>` detail card and inline tail preview.
+#[must_use]
+pub fn render_workspace_proc_detail(
+    detail: &WorkspaceProcDetail,
+    mode: ColorMode,
+    max_width: Option<u16>,
+) -> String {
+    let p = &detail.summary;
+    let mut rows = vec![
+        ("Process", format!("{} (group: {})", p.proc_id, p.group)),
+        (
+            "State",
+            format_process_state_badge(p.state, p.oom_killed, mode).to_owned(),
+        ),
+        ("Owner", format_actor_owner(&p.owner)),
+        ("Cwd", p.cwd.clone()),
+        (
+            "Exit",
+            format_process_exit(p.exit_code, p.signal, p.oom_killed),
+        ),
+        (
+            "Elapsed",
+            format!(
+                "{} · silent {}",
+                format_duration_ms(p.elapsed_ms),
+                format_duration_ms(p.silent_for_ms)
+            ),
+        ),
+        (
+            "Output",
+            if p.dropped_bytes > 0 {
+                format!(
+                    "{} captured ({} dropped from spool)",
+                    format_bytes(p.total_output_bytes),
+                    format_bytes(p.dropped_bytes)
+                )
+            } else {
+                format!("{} captured", format_bytes(p.total_output_bytes))
+            },
+        ),
+        (
+            "Stdin",
+            if p.stdin_open {
+                "open".to_owned()
+            } else {
+                "closed".to_owned()
+            },
+        ),
+        ("Command", detail.full_command.clone()),
+    ];
+    if let Some(pid) = p.pid {
+        rows.insert(3, ("PID", pid.to_string()));
+    }
+    if let Some(spool) = &p.spool_path {
+        rows.push(("Spool Path", spool.clone()));
+    }
+
+    let mut out = format!(
+        "{}\n{}",
+        render_header(&format!("Workspace Process · {}", p.proc_id), mode),
+        render_kv_table_for_width(&rows, mode, max_width)
+    );
+
+    if !detail.tail_preview.is_empty() {
+        let heading = if detail.tail_truncated_before > 0 {
+            format!(
+                "Recent Output (offset {} · {} earlier)",
+                detail.tail_start_offset,
+                format_bytes(detail.tail_truncated_before)
+            )
+        } else {
+            "Recent Output".to_owned()
+        };
+        let _ = write!(
+            out,
+            "\n\n{}\n{}",
+            render_header(&heading, mode),
+            detail.tail_preview.trim_end_matches('\n')
+        );
+    } else if p.total_output_bytes == 0 {
+        let _ = write!(out, "\n\n{}", muted("No output captured yet.", mode));
+    }
+
+    out
+}
+
+/// Renders the `om workspace input` receipt badge.
+#[must_use]
+pub fn render_workspace_proc_input(
+    receipt: &WorkspaceProcInputResponse,
+    mode: ColorMode,
+) -> String {
+    let eof_note = if receipt.stdin_closed {
+        " · stdin closed"
+    } else {
+        ""
+    };
+    success_badge(
+        &format!(
+            "Wrote {} to '{}' ({}){eof_note}",
+            format_bytes(u64::try_from(receipt.bytes_written).unwrap_or(u64::MAX)),
+            receipt.proc.proc_id,
+            receipt.proc.group
+        ),
+        mode,
+    )
+}
+
+/// Renders the `om workspace ls` directory table.
+#[must_use]
+pub fn render_workspace_fs_list(
+    report: &WorkspaceFsListResponse,
+    mode: ColorMode,
+    max_width: Option<u16>,
+) -> String {
+    let title = format!("Workspace Files · {}:{}", report.group, report.path);
+    if report.entries.is_empty() {
+        return format!(
+            "{}\n{}",
+            render_header(&title, mode),
+            muted("Directory is empty.", mode)
+        );
+    }
+
+    let rows: Vec<Vec<String>> = report
+        .entries
+        .iter()
+        .map(|entry| {
+            let kind_label = match entry.kind {
+                WorkspaceFsEntryKind::Dir => "dir",
+                WorkspaceFsEntryKind::File if entry.executable => "file*",
+                WorkspaceFsEntryKind::File => "file",
+                WorkspaceFsEntryKind::Symlink => "symlink",
+                WorkspaceFsEntryKind::Other => "other",
+            };
+            let size_label = match entry.kind {
+                WorkspaceFsEntryKind::File => format_bytes(entry.size_bytes),
+                _ => "-".to_owned(),
+            };
+            let path_label = match entry.kind {
+                WorkspaceFsEntryKind::Dir => format!("{}/", entry.path),
+                _ => entry.path.clone(),
+            };
+            vec![kind_label.to_owned(), size_label, path_label]
+        })
+        .collect();
+
+    let mut out = format!(
+        "{}\n{}",
+        render_header(&format!("{title} ({})", report.entries.len()), mode),
+        render_table_for_width(&["Kind", "Size", "Path"], &rows, &[0, 1], mode, max_width)
+    );
+    if report.truncated {
+        let _ = write!(
+            out,
+            "\n{}",
+            warning_badge(
+                "Listing truncated at limit; pass --limit or narrow the path.",
+                mode
+            )
+        );
+    }
+    out
+}
+
+/// Renders the `om workspace read` bounded preview view.
+#[must_use]
+pub fn render_workspace_fs_read(report: &WorkspaceFsReadResponse, mode: ColorMode) -> String {
+    let title = format!("Workspace File · {}:{}", report.group, report.path);
+    let meta_line = format!(
+        "{} · {} total · offset {} · read {}",
+        report.mime,
+        format_bytes(report.size_bytes),
+        report.offset_bytes,
+        format_bytes(u64::try_from(report.bytes_read).unwrap_or(u64::MAX)),
+    );
+    let mut out = format!(
+        "{}\n{}",
+        render_header(&title, mode),
+        muted(&meta_line, mode)
+    );
+
+    if report.is_binary {
+        let _ = write!(
+            out,
+            "\n{}",
+            warning_badge(
+                &format!(
+                    "Binary file detected ({}). Export via: om workspace export {}",
+                    report.mime, report.path
+                ),
+                mode
+            )
+        );
+        return out;
+    }
+
+    if let Some(content) = &report.content {
+        if content.is_empty() {
+            let _ = write!(out, "\n{}", muted("(empty)", mode));
+        } else {
+            let _ = write!(out, "\n\n{}", content.trim_end_matches('\n'));
+        }
+    }
+
+    if report.truncated {
+        let next_offset = report
+            .offset_bytes
+            .saturating_add(u64::try_from(report.bytes_read).unwrap_or(0));
+        let _ = write!(
+            out,
+            "\n\n{}",
+            muted(
+                &format!(
+                    "Truncated at {} bytes — continue with: om workspace read {} --offset {next_offset}",
+                    report.bytes_read, report.path
+                ),
+                mode
+            )
+        );
+    }
+    out
+}
+
+/// Renders the `om workspace export` receipt badge.
+#[must_use]
+pub fn render_workspace_fs_export(
+    receipt: &WorkspaceFsExportBlobResponse,
+    saved_to: Option<&str>,
+    mode: ColorMode,
+) -> String {
+    let base = format!(
+        "Exported {}:{} -> {} ({}, {})",
+        receipt.group,
+        receipt.path,
+        receipt.blob_id,
+        receipt.mime,
+        format_bytes(receipt.size_bytes)
+    );
+    match saved_to {
+        Some(dest) => success_badge(&format!("{base} · saved to {dest}"), mode),
+        None => success_badge(&base, mode),
+    }
+}
+
+/// Renders the `om workspace kill` status badge.
 #[must_use]
 pub fn render_workspace_kill(report: &WorkspaceKillReport, mode: ColorMode) -> String {
     if report.killed.is_empty() {
-        warning_badge("No matching running processes found.", mode)
+        warning_badge("No matching running processes to terminate.", mode)
     } else {
         success_badge(
             &format!(

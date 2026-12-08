@@ -33,12 +33,69 @@ pub const TOOL_INSTALL_SKILL: &str = "install_skill";
 /// Capability name for deleting a cloud Skill from OMS by name.
 pub const TOOL_DELETE_SKILL: &str = "delete_skill";
 
-/// Control Plane action returning live workspace mounts, sandbox status, and process totals.
+/// Control Plane action returning live workspace mounts, sandbox status, environment probe, and process totals.
 pub const CONTROL_STATUS: &str = "status";
+/// Control Plane action running configuration, mount, and sandbox health checks (`ext.config.test`).
+pub const CONTROL_TEST_CONFIG: &str = "test_config";
 /// Control Plane action listing active and recently exited processes across mounts.
 pub const CONTROL_PROCS: &str = "procs";
+/// Control Plane action returning full details and an inline tail preview for one workspace process.
+pub const CONTROL_PROC_GET: &str = "proc.get";
+/// Control Plane action reading bounded process output logs non-destructively (by tail or byte offset).
+pub const CONTROL_PROC_LOGS: &str = "proc.logs";
+/// Control Plane action writing operator stdin bytes and/or EOF into a running interactive process.
+pub const CONTROL_PROC_INPUT: &str = "proc.input";
 /// Control Plane action terminating a specific process or all active processes.
 pub const CONTROL_KILL: &str = "kill";
+/// Control Plane action listing directory entries inside a confined workspace mount.
+pub const CONTROL_FS_LIST: &str = "fs.list";
+/// Control Plane action reading a bounded UTF-8 text preview of a confined workspace file.
+pub const CONTROL_FS_READ: &str = "fs.read";
+/// Control Plane action exporting a confined workspace file into `BlobStore` for multi-client download.
+pub const CONTROL_FS_EXPORT_BLOB: &str = "fs.export_blob";
+
+/// Custom Signal Bus event emitted when a workspace process spawns.
+pub const SIGNAL_PROC_STARTED: &str = "workspace.proc.started";
+/// Custom Signal Bus event emitted when a workspace process exits or is killed.
+pub const SIGNAL_PROC_EXITED: &str = "workspace.proc.exited";
+/// Custom Signal Bus event emitted when `$OMACHINE_SKILLS_DIR` completes a catalog change or error transition.
+pub const SIGNAL_SKILLS_SYNCED: &str = "workspace.skills.synced";
+
+/// Declarative `[config]` key selecting package-registry mirror policy (`auto`, `global`, `cn`).
+pub const CONFIG_KEY_MIRROR_MODE: &str = "mirror_mode";
+/// Declarative `[config]` key selecting OS sandbox posture (`auto`, `strict`, `none`).
+pub const CONFIG_KEY_SANDBOX_MODE: &str = "sandbox_mode";
+/// Declarative `[config]` key toggling `install_skill` / `delete_skill` tools.
+pub const CONFIG_KEY_ALLOW_SKILL_WRITE: &str = "allow_skill_write";
+/// Declarative `[config]` key toggling automatic Bot-close process reaping.
+pub const CONFIG_KEY_REAP_ON_BOT_CLOSE: &str = "reap_on_bot_close";
+/// Declarative `[config]` key setting default synchronous `exec` wait window (`ms`).
+pub const CONFIG_KEY_DEFAULT_YIELD_MS: &str = "default_yield_ms";
+/// Declarative `[config]` key capping concurrent running processes per mount (`0` = unlimited).
+pub const CONFIG_KEY_MAX_CONCURRENT_PROCS: &str = "max_concurrent_procs";
+/// Declarative `[config]` key capping background process lifetime in seconds (`0` = unlimited).
+pub const CONFIG_KEY_MAX_PROC_LIFETIME_SECS: &str = "max_proc_lifetime_secs";
+/// Declarative `[config]` key capping retained exited process summaries per mount (`0` = unlimited).
+pub const CONFIG_KEY_MAX_EXITED_RETAINED: &str = "max_exited_retained";
+/// Declarative `[config]` key setting exited process retention TTL in seconds (`0` = until shutdown).
+pub const CONFIG_KEY_EXITED_TTL_SECS: &str = "exited_ttl_secs";
+
+/// Default tail preview window (`4 KiB`) included in `workspace.proc.get`.
+pub const DEFAULT_PROC_DETAIL_TAIL_BYTES: usize = 4 * 1024;
+/// Default tail window (`16 KiB`) returned by `workspace.proc.logs` when neither `offset` nor `tail_bytes` is set.
+pub const DEFAULT_PROC_LOGS_TAIL_BYTES: usize = 16 * 1024;
+/// Default byte budget (`64 KiB`) returned per `workspace.proc.logs` / `workspace.fs.read` response.
+pub const DEFAULT_CLIENT_READ_MAX_BYTES: usize = 64 * 1024;
+/// Hard ceiling (`256 KiB`) for a single `workspace.proc.logs` or `workspace.fs.read` response.
+pub const MAX_CLIENT_READ_BYTES: usize = 256 * 1024;
+/// Hard ceiling (`30` seconds) for a single `workspace.proc.logs` long-poll `wait_ms`.
+pub const MAX_PROC_LOGS_WAIT_MS: u64 = 30_000;
+/// Default entry limit for `workspace.fs.list`.
+pub const DEFAULT_FS_LIST_LIMIT: usize = 200;
+/// Hard ceiling on entries returned by a single `workspace.fs.list` call.
+pub const MAX_FS_LIST_LIMIT: usize = 1_000;
+/// Hard ceiling on recursive directory traversal depth for `workspace.fs.list`.
+pub const MAX_FS_LIST_DEPTH: usize = 8;
 
 /// Default synchronous wait window (`20` seconds) when `exec` omits `yield_ms`.
 pub const DEFAULT_YIELD_MS: u64 = 20_000;
@@ -128,6 +185,25 @@ pub enum MirrorMode {
     Cn,
 }
 
+impl MirrorMode {
+    /// Stable lowercase wire label matching serde serialization.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Global => "global",
+            Self::Cn => "cn",
+        }
+    }
+}
+
+impl std::fmt::Display for MirrorMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Resolved effective package-registry mirror profile applied to child workspace commands.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -171,6 +247,25 @@ pub enum SandboxMode {
     /// Disable OS-native filesystem sandboxing (retains `process-wrap` process-group/JobObject
     /// cleanup and `cap-std` blob path confinement; typical when outer container isolation suffices).
     None,
+}
+
+impl SandboxMode {
+    /// Stable lowercase wire label matching serde serialization.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Strict => "strict",
+            Self::None => "none",
+        }
+    }
+}
+
+impl std::fmt::Display for SandboxMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// Effective OS-native isolation level detected at startup and reported via `workspace.status`.
@@ -477,6 +572,15 @@ pub struct WorkspaceStatusReport {
     /// Effective package-registry mirror profile (`global` or `cn`).
     #[serde(default)]
     pub mirror_profile: MirrorProfile,
+    /// Active host-managed declarative configuration revision (`0` when running standalone/unmanaged).
+    #[serde(default)]
+    pub config_revision: u64,
+    /// Whether processes owned by a `Bot` are reaped automatically upon `BotStatus::Closed`.
+    #[serde(default = "default_true")]
+    pub reap_on_bot_close: bool,
+    /// Active operational limits enforced by this workspace node.
+    #[serde(default)]
+    pub limits: WorkspaceLimits,
     /// Private spool root directory.
     pub spool_dir: String,
     /// Optional read-only `$OMACHINE_SKILLS_DIR` sync root.
@@ -494,12 +598,38 @@ pub struct WorkspaceStatusReport {
     /// Most recent background skill sync error, if any (cleared on next successful sync).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_skill_sync_error: Option<String>,
-    /// Active mounts and per-mount process counts.
+    /// Active mounts, environment probes, and per-mount process counts.
     pub mounts: Vec<WorkspaceMountStatus>,
     /// Total currently running processes across all mounts.
     pub running_procs: usize,
     /// Total retained exited processes across all mounts.
     pub exited_procs: usize,
+}
+
+/// Serializable read-only environment probe summary attached to each [`WorkspaceMountStatus`].
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceMountProbe {
+    /// Basename of the mounted workspace root.
+    #[serde(default)]
+    pub root_name: String,
+    /// Active shell executable invoked by `exec` (e.g. `"/bin/bash"`).
+    #[serde(default)]
+    pub shell: String,
+    /// Whether `.git` exists at the workspace root.
+    #[serde(default)]
+    pub is_git_repo: bool,
+    /// Compact project tags derived from root metadata (`["git", "rust", ...]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub project_tags: Vec<String>,
+    /// Root instruction/documentation files detected (`AGENTS.md`, `CLAUDE.md`, `README.md`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guidance_files: Vec<String>,
+    /// Recognized build/package manifests detected at root (`Cargo.toml`, `package.json`, ...).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub manifests: Vec<String>,
+    /// Curated CLI tools detected on the child `PATH` (`rg`, `fd`, `git`, `python3`, `uv`, ...).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_tools: Vec<String>,
 }
 
 /// Per-mount summary included in [`WorkspaceStatusReport`].
@@ -513,6 +643,40 @@ pub struct WorkspaceMountStatus {
     pub running_procs: usize,
     /// Exited retained process count in this mount.
     pub exited_procs: usize,
+    /// Startup environment and CLI toolchain probe for this mount.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe: Option<WorkspaceMountProbe>,
+}
+
+/// Single diagnostic check item returned by Control Plane `"workspace.test_config"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceHealthCheck {
+    /// Short identifier of the probed subsystem (e.g. `"sandbox"`, `"spool_dir"`, `"mount:ws"`).
+    pub name: String,
+    /// `true` when this check passed.
+    pub ok: bool,
+    /// Concise diagnostic detail.
+    pub detail: String,
+}
+
+/// Structured probe response for Control Plane `"workspace.test_config"` (`ext.config.test`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceConfigTestReport {
+    /// Overall health result (`true` when every critical check passed).
+    pub ok: bool,
+    /// Active declarative configuration revision (`0` when unmanaged/standalone).
+    pub config_revision: u64,
+    /// Effective OS sandbox isolation level.
+    pub sandbox_level: SandboxLevel,
+    /// Effective package-registry mirror profile.
+    pub mirror_profile: MirrorProfile,
+    /// Number of mounted workspaces verified.
+    pub mounts_checked: usize,
+    /// Individual health check diagnostics.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<WorkspaceHealthCheck>,
+    /// Concise one-line summary for `om ext config workspace test`.
+    pub message: String,
 }
 
 /// Structured filter payload for Control Plane `"workspace.procs"`.
@@ -524,6 +688,9 @@ pub struct WorkspaceProcsRequest {
     /// Optional owning [`BotId`] filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot_id: Option<BotId>,
+    /// Optional lifecycle state filter (`running`, `exited`, `killed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<ProcessState>,
 }
 
 /// Structured process list response for Control Plane `"workspace.procs"`.
@@ -531,6 +698,282 @@ pub struct WorkspaceProcsRequest {
 pub struct WorkspaceProcsReport {
     /// Active and retained processes sorted newest-first.
     pub procs: Vec<ProcessSummary>,
+}
+
+/// Structured detail request for Control Plane `"workspace.proc.get"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceProcGetRequest {
+    /// Optional workspace mount group (auto-resolved when the node has exactly one mount).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// Target process identifier (e.g. `"p1"`).
+    pub proc_id: String,
+    /// Optional inline tail preview budget in bytes (`None` defaults to `4 KiB`, `0` skips preview).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail_bytes: Option<usize>,
+}
+
+/// Full inspection record returned by Control Plane `"workspace.proc.get"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceProcDetail {
+    /// Standard summary counters and status metadata.
+    pub summary: ProcessSummary,
+    /// Full (bounded up to `4 KiB`) shell command string launched for this process.
+    pub full_command: String,
+    /// Unix epoch millisecond timestamp when the process started.
+    pub started_at_ms: i64,
+    /// Unix epoch millisecond timestamp when the process finished, if terminated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at_ms: Option<i64>,
+    /// Non-destructive recent UTF-8 tail preview (empty when `tail_bytes == 0`).
+    #[serde(default)]
+    pub tail_preview: String,
+    /// Logical byte offset of the first byte in `tail_preview`.
+    #[serde(default)]
+    pub tail_start_offset: u64,
+    /// Bytes preceding `tail_start_offset` not shown in `tail_preview`.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub tail_truncated_before: u64,
+}
+
+/// Non-destructive log read request for Control Plane `"workspace.proc.logs"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceProcLogsRequest {
+    /// Optional workspace mount group (auto-resolved when the node has exactly one mount).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// Target process identifier (e.g. `"p1"`).
+    pub proc_id: String,
+    /// Optional starting logical byte offset; when `None`, returns the trailing `tail_bytes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
+    /// Trailing byte window used when `offset` is `None` (default `16 KiB`, capped at `256 KiB`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail_bytes: Option<usize>,
+    /// Maximum bytes returned in a single cursor-mode response (default `64 KiB`, capped at `256 KiB`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<usize>,
+    /// Optional zero-busy-poll long-poll duration in ms when `offset >= total_bytes` and running (max `30_000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_ms: Option<u64>,
+}
+
+/// Non-destructive log chunk returned by Control Plane `"workspace.proc.logs"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceProcLogsResponse {
+    /// Owning workspace mount group.
+    pub group: String,
+    /// Target process identifier.
+    pub proc_id: String,
+    /// Current lifecycle state at snapshot time.
+    pub state: ProcessState,
+    /// UTF-8 log slice (never mutates the owning Bot's incremental `proc` cursor).
+    pub output: String,
+    /// Logical byte offset of the first byte in `output`.
+    pub start_offset: u64,
+    /// Logical byte offset immediately after `output` (pass back as `offset` for `--follow` streaming).
+    pub next_offset: u64,
+    /// Total logical bytes captured by the spool so far.
+    pub total_bytes: u64,
+    /// Bytes dropped from on-disk spooling after hitting `max_spool_file_bytes`.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub dropped_bytes: u64,
+    /// Bytes skipped because the requested `offset` fell behind both disk spool and RAM ring.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub skipped_bytes: u64,
+    /// `true` when additional buffered bytes already exist past `next_offset`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_more: bool,
+    /// `true` when the process has terminated and `next_offset >= total_bytes`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub eof: bool,
+}
+
+/// Operator stdin input request for Control Plane `"workspace.proc.input"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceProcInputRequest {
+    /// Optional workspace mount group (auto-resolved when the node has exactly one mount).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// Target process identifier (e.g. `"p1"`).
+    pub proc_id: String,
+    /// Optional UTF-8 text written to the process's `stdin` pipe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
+    /// When `true`, closes `stdin` after writing `input` (or immediately if `input` is omitted).
+    #[serde(default)]
+    pub eof: bool,
+}
+
+/// Operator stdin write receipt returned by Control Plane `"workspace.proc.input"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceProcInputResponse {
+    /// Updated process summary snapshot.
+    pub proc: ProcessSummary,
+    /// Exact number of bytes written to `stdin`.
+    pub bytes_written: usize,
+    /// `true` when `stdin` is closed after this operation.
+    pub stdin_closed: bool,
+}
+
+/// Entry kind returned by Control Plane `"workspace.fs.list"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceFsEntryKind {
+    /// Regular file.
+    File,
+    /// Subdirectory.
+    Dir,
+    /// Symbolic link (never followed outside the workspace boundary).
+    Symlink,
+    /// Any other special entry (FIFO, socket, device).
+    Other,
+}
+
+impl WorkspaceFsEntryKind {
+    /// Stable lowercase wire label matching serde serialization.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Dir => "dir",
+            Self::Symlink => "symlink",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// One filesystem entry inside a mounted workspace returned by `"workspace.fs.list"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceFsEntry {
+    /// Normalized POSIX relative path from workspace root (e.g. `"src/lib.rs"`).
+    pub path: String,
+    /// Entry basename (e.g. `"lib.rs"`).
+    pub name: String,
+    /// Entry type (`file`, `dir`, `symlink`, `other`).
+    pub kind: WorkspaceFsEntryKind,
+    /// File byte size (`0` for directories, symlinks, and non-regular entries).
+    pub size_bytes: u64,
+    /// Optional modification timestamp in Unix epoch milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_ms: Option<i64>,
+    /// `true` when Unix executable bits (`0o111`) are set on a regular file.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub executable: bool,
+}
+
+/// Directory listing request for Control Plane `"workspace.fs.list"`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceFsListRequest {
+    /// Optional workspace mount group (auto-resolved when the node has exactly one mount).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// Optional workspace-relative directory path (defaults to `"."`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// When `true`, recursively traverses subdirectories up to `max_depth`.
+    #[serde(default)]
+    pub recursive: bool,
+    /// Maximum traversal depth (default `1` when non-recursive, `3` when recursive; hard cap `8`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_depth: Option<usize>,
+    /// When `true`, includes dot-prefixed hidden files and directories (default `false`).
+    #[serde(default)]
+    pub include_hidden: bool,
+    /// Maximum number of entries returned (default `200`, hard cap `1_000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+/// Directory listing response for Control Plane `"workspace.fs.list"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceFsListResponse {
+    /// Owning workspace mount group.
+    pub group: String,
+    /// Normalized listed directory path (`"."` for root).
+    pub path: String,
+    /// Deterministic entries sorted directories-first then lexicographically by path.
+    pub entries: Vec<WorkspaceFsEntry>,
+    /// `true` when additional entries existed beyond `limit`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+}
+
+/// Bounded file preview request for Control Plane `"workspace.fs.read"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceFsReadRequest {
+    /// Optional workspace mount group (auto-resolved when the node has exactly one mount).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// Workspace-relative path to a regular file.
+    pub path: String,
+    /// Byte offset to start reading from (default `0`).
+    #[serde(default)]
+    pub offset_bytes: u64,
+    /// Maximum UTF-8 bytes returned (default `64 KiB`, hard cap `256 KiB`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<usize>,
+}
+
+/// Bounded file preview response for Control Plane `"workspace.fs.read"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceFsReadResponse {
+    /// Owning workspace mount group.
+    pub group: String,
+    /// Normalized workspace-relative file path.
+    pub path: String,
+    /// Detected MIME type (`infer` magic bytes + text-extension fallback).
+    pub mime: String,
+    /// Total file size in bytes.
+    pub size_bytes: u64,
+    /// Starting byte offset of this slice.
+    pub offset_bytes: u64,
+    /// Exact number of source bytes covered by `content` (0 when `is_binary == true`).
+    pub bytes_read: usize,
+    /// `true` when binary data was detected (`content` is omitted; use `workspace.fs.export_blob`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_binary: bool,
+    /// `true` when additional bytes remain past `offset_bytes + bytes_read`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+    /// UTF-8 file text slice (`None` when `is_binary == true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+}
+
+/// File export request for Control Plane `"workspace.fs.export_blob"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceFsExportBlobRequest {
+    /// Optional workspace mount group (auto-resolved when the node has exactly one mount).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// Workspace-relative path to a regular file to upload into `oms` `BlobStore`.
+    pub path: String,
+    /// Optional explicit MIME type override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+    /// Optional filename metadata recorded on the blob.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// File export receipt returned by Control Plane `"workspace.fs.export_blob"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceFsExportBlobResponse {
+    /// Owning workspace mount group.
+    pub group: String,
+    /// Content-addressed `BlobId` downloadable via `/v1/blobs/{blob_id}`.
+    pub blob_id: String,
+    /// Normalized workspace-relative source path.
+    pub path: String,
+    /// Resolved MIME type uploaded to `BlobStore`.
+    pub mime: String,
+    /// Optional filename metadata stored with the blob.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Exact uploaded byte size.
+    pub size_bytes: u64,
 }
 
 /// Structured kill request payload for Control Plane `"workspace.kill"`.
@@ -555,6 +998,10 @@ pub struct WorkspaceKillRequest {
 pub struct WorkspaceKillReport {
     /// Process IDs actively running and terminated by this request.
     pub killed: Vec<String>,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]

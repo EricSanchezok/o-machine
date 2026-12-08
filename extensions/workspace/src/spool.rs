@@ -8,6 +8,7 @@
 //! spilling outside user workdirs.
 
 use std::collections::VecDeque;
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -15,6 +16,8 @@ use std::time::{Duration, Instant};
 use tokio::fs::File;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::Notify;
+
+use crate::contract::MAX_CLIENT_READ_BYTES;
 
 /// Maximum pending bytes buffered inside [`CrFolder`] before forcing emission on pathological
 /// CR-only / newline-free streams (`8 KiB`).
@@ -134,6 +137,27 @@ pub struct IncrementalOutputSlice {
     pub total_bytes: u64,
     /// Number of bytes omitted from the on-disk spool file.
     pub dropped_bytes: u64,
+}
+
+/// Non-destructive log slice returned by [`OutputSpool::read_tail_readonly`] and
+/// [`OutputSpool::read_from_offset_readonly`] for Control Plane client/CLI inspection without
+/// touching the owning Bot's incremental `read_cursor`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadonlyLogSlice {
+    /// UTF-8 log slice aligned to clean codepoint boundaries.
+    pub text: String,
+    /// Logical byte offset of the first byte in `text`.
+    pub start_offset: u64,
+    /// Logical byte offset immediately after `text`.
+    pub next_offset: u64,
+    /// Total logical bytes captured by this spool so far.
+    pub total_bytes: u64,
+    /// Number of bytes omitted from the on-disk spool file after hitting `max_spool_file_bytes`.
+    pub dropped_bytes: u64,
+    /// Bytes skipped because the requested offset fell behind both disk spool and RAM ring.
+    pub skipped_bytes: u64,
+    /// `true` when additional buffered bytes exist beyond `next_offset`.
+    pub has_more: bool,
 }
 
 struct SpoolInner {
@@ -356,6 +380,184 @@ impl OutputSpool {
             has_more,
             total_bytes: guard.total_bytes,
             dropped_bytes: guard.dropped_bytes,
+        }
+    }
+
+    /// Reads the trailing `tail_bytes` of captured output without touching `read_cursor`.
+    ///
+    /// Serves directly from the in-memory ring whenever it covers the requested window, and falls
+    /// back to the private on-disk spool file (when present and uncapped) for larger windows.
+    #[must_use]
+    pub fn read_tail_readonly(&self, tail_bytes: usize) -> ReadonlyLogSlice {
+        let budget = tail_bytes.min(MAX_CLIENT_READ_BYTES);
+        let (total_bytes, tail_start_offset, dropped_bytes, ram_snapshot) = {
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if budget == 0 || guard.total_bytes == 0 {
+                return ReadonlyLogSlice {
+                    text: String::new(),
+                    start_offset: guard.total_bytes,
+                    next_offset: guard.total_bytes,
+                    total_bytes: guard.total_bytes,
+                    dropped_bytes: guard.dropped_bytes,
+                    skipped_bytes: 0,
+                    has_more: false,
+                };
+            }
+            let desired_start = guard
+                .total_bytes
+                .saturating_sub(u64::try_from(budget).unwrap_or(u64::MAX));
+            if desired_start >= guard.tail_start_offset {
+                let rel_start =
+                    usize::try_from(desired_start.saturating_sub(guard.tail_start_offset))
+                        .unwrap_or(0)
+                        .min(guard.tail.len());
+                let raw = copy_deque_range(&guard.tail, rel_start, guard.tail.len());
+                let (text, leading_skip) = decode_utf8_tail(&raw, desired_start > 0);
+                let start_offset =
+                    desired_start.saturating_add(u64::try_from(leading_skip).unwrap_or(0));
+                return ReadonlyLogSlice {
+                    text,
+                    start_offset,
+                    next_offset: guard.total_bytes,
+                    total_bytes: guard.total_bytes,
+                    dropped_bytes: guard.dropped_bytes,
+                    skipped_bytes: 0,
+                    has_more: false,
+                };
+            }
+            let ram = copy_deque_range(&guard.tail, 0, guard.tail.len());
+            (
+                guard.total_bytes,
+                guard.tail_start_offset,
+                guard.dropped_bytes,
+                ram,
+            )
+        };
+
+        let desired_start = total_bytes.saturating_sub(u64::try_from(budget).unwrap_or(u64::MAX));
+        if dropped_bytes == 0
+            && let Some(path) = self.spool_path.as_deref()
+            && let Ok(prefix) = read_disk_range(path, desired_start, tail_start_offset)
+            && !prefix.is_empty()
+        {
+            let mut combined = prefix;
+            combined.extend_from_slice(&ram_snapshot);
+            let actual_window_start =
+                total_bytes.saturating_sub(u64::try_from(combined.len()).unwrap_or(u64::MAX));
+            let (text, leading_skip) = decode_utf8_tail(&combined, actual_window_start > 0);
+            let start_offset =
+                actual_window_start.saturating_add(u64::try_from(leading_skip).unwrap_or(0));
+            return ReadonlyLogSlice {
+                text,
+                start_offset,
+                next_offset: total_bytes,
+                total_bytes,
+                dropped_bytes,
+                skipped_bytes: 0,
+                has_more: false,
+            };
+        }
+
+        let (text, leading_skip) = decode_utf8_tail(&ram_snapshot, tail_start_offset > 0);
+        let start_offset =
+            tail_start_offset.saturating_add(u64::try_from(leading_skip).unwrap_or(0));
+        ReadonlyLogSlice {
+            text,
+            start_offset,
+            next_offset: total_bytes,
+            total_bytes,
+            dropped_bytes,
+            skipped_bytes: 0,
+            has_more: false,
+        }
+    }
+
+    /// Reads up to `max_bytes` starting at logical `offset` without mutating `read_cursor`.
+    ///
+    /// Serves directly from RAM when `offset >= tail_start_offset`, falls back to the private
+    /// on-disk spool file for older offsets, and reports `skipped_bytes` if bytes prior to the
+    /// RAM ring were unavailable on disk.
+    #[must_use]
+    pub fn read_from_offset_readonly(&self, offset: u64, max_bytes: usize) -> ReadonlyLogSlice {
+        let budget = max_bytes.clamp(128, MAX_CLIENT_READ_BYTES);
+        let (total_bytes, dropped_bytes) = {
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if offset >= guard.total_bytes {
+                return ReadonlyLogSlice {
+                    text: String::new(),
+                    start_offset: guard.total_bytes,
+                    next_offset: guard.total_bytes,
+                    total_bytes: guard.total_bytes,
+                    dropped_bytes: guard.dropped_bytes,
+                    skipped_bytes: 0,
+                    has_more: false,
+                };
+            }
+            if offset >= guard.tail_start_offset {
+                let rel_start = usize::try_from(offset.saturating_sub(guard.tail_start_offset))
+                    .unwrap_or(guard.tail.len())
+                    .min(guard.tail.len());
+                let available = guard.tail.len() - rel_start;
+                let take_raw = available.min(budget.saturating_add(4));
+                let raw = copy_deque_range(&guard.tail, rel_start, rel_start + take_raw);
+                let (text, consumed) = decode_utf8_bounded(&raw, budget.min(available));
+                let next_offset = offset.saturating_add(u64::try_from(consumed).unwrap_or(0));
+                return ReadonlyLogSlice {
+                    text,
+                    start_offset: offset,
+                    next_offset,
+                    total_bytes: guard.total_bytes,
+                    dropped_bytes: guard.dropped_bytes,
+                    skipped_bytes: 0,
+                    has_more: next_offset < guard.total_bytes,
+                };
+            }
+            (guard.total_bytes, guard.dropped_bytes)
+        };
+
+        if let Some(path) = self.spool_path.as_deref()
+            && let Ok(raw) = read_disk_chunk(path, offset, budget.saturating_add(4))
+            && !raw.is_empty()
+        {
+            let (text, consumed) = decode_utf8_bounded(&raw, budget.min(raw.len()));
+            let next_offset = offset.saturating_add(u64::try_from(consumed).unwrap_or(0));
+            return ReadonlyLogSlice {
+                text,
+                start_offset: offset,
+                next_offset,
+                total_bytes,
+                dropped_bytes,
+                skipped_bytes: 0,
+                has_more: next_offset < total_bytes,
+            };
+        }
+
+        // Disk spool missing or capped prior to `offset`: clamp cleanly to the live RAM ring.
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let effective_start = guard.tail_start_offset;
+        let skipped_bytes = effective_start.saturating_sub(offset);
+        let available = guard.tail.len();
+        let take_raw = available.min(budget.saturating_add(4));
+        let raw = copy_deque_range(&guard.tail, 0, take_raw);
+        let (text, consumed) = decode_utf8_bounded(&raw, budget.min(available));
+        let next_offset = effective_start.saturating_add(u64::try_from(consumed).unwrap_or(0));
+        ReadonlyLogSlice {
+            text,
+            start_offset: effective_start,
+            next_offset,
+            total_bytes: guard.total_bytes,
+            dropped_bytes: guard.dropped_bytes,
+            skipped_bytes,
+            has_more: next_offset < guard.total_bytes,
         }
     }
 
@@ -605,6 +807,61 @@ fn lossy_utf8_suffix(bytes: &[u8], max_bytes: usize) -> String {
         }
     }
     String::from_utf8_lossy(slice).into_owned()
+}
+
+fn decode_utf8_tail(bytes: &[u8], may_split_leading: bool) -> (String, usize) {
+    if bytes.is_empty() {
+        return (String::new(), 0);
+    }
+    let mut skip = 0_usize;
+    if may_split_leading {
+        while skip < bytes.len() && (bytes[skip] & 0b1100_0000) == 0b1000_0000 {
+            skip += 1;
+        }
+    }
+    let slice = &bytes[skip..];
+    (String::from_utf8_lossy(slice).into_owned(), skip)
+}
+
+fn read_disk_range(
+    path: &std::path::Path,
+    start: u64,
+    end_exclusive: u64,
+) -> std::io::Result<Vec<u8>> {
+    if end_exclusive <= start {
+        return Ok(Vec::new());
+    }
+    let want = usize::try_from(end_exclusive - start)
+        .unwrap_or(MAX_CLIENT_READ_BYTES)
+        .min(MAX_CLIENT_READ_BYTES);
+    read_disk_chunk(path, start, want)
+}
+
+fn read_disk_chunk(
+    path: &std::path::Path,
+    offset: u64,
+    max_bytes: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut file = std::fs::File::open(path)?;
+    let file_len = file.metadata()?.len();
+    if offset >= file_len {
+        return Ok(Vec::new());
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    let to_read = usize::try_from(file_len.saturating_sub(offset))
+        .unwrap_or(max_bytes)
+        .min(max_bytes);
+    let mut buf = vec![0_u8; to_read];
+    let mut filled = 0_usize;
+    while filled < to_read {
+        let n = file.read(&mut buf[filled..])?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    buf.truncate(filled);
+    Ok(buf)
 }
 
 fn decode_utf8_bounded(bytes: &[u8], max_bytes: usize) -> (String, usize) {

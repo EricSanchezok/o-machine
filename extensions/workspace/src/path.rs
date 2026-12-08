@@ -7,15 +7,40 @@
 //! Defeats path traversal (`..`), absolute paths, Windows drive/UNC/reserved device names,
 //! TOCTOU symlink escapes, and FIFO/device-file open deadlocks (`fstatat` before `open`).
 
-use std::io::Read as _;
-use std::io::Write as _;
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Component, Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use cap_std::fs::{Dir, Metadata, OpenOptions};
 use proto::skill::{IGNORED_SKILL_ENTRIES, SKILL_ENTRY_FILE, is_valid_skill_file_path};
 use rand::RngExt as _;
 
-use crate::contract::{Result, WorkspaceError};
+use crate::blob_bridge::detect_mime;
+use crate::contract::{
+    DEFAULT_FS_LIST_LIMIT, MAX_CLIENT_READ_BYTES, MAX_FS_LIST_DEPTH, MAX_FS_LIST_LIMIT, Result,
+    WorkspaceError, WorkspaceFsEntry, WorkspaceFsEntryKind,
+};
+
+/// Bounded file preview result returned by [`WorkspaceDir::read_file_slice`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceFileSlice {
+    /// Normalized workspace-relative POSIX path.
+    pub path: String,
+    /// Detected MIME type.
+    pub mime: String,
+    /// Total file size in bytes.
+    pub size_bytes: u64,
+    /// Starting byte offset.
+    pub offset_bytes: u64,
+    /// Exact source bytes covered by `content` (`0` when `is_binary == true`).
+    pub bytes_read: usize,
+    /// `true` when binary data was detected.
+    pub is_binary: bool,
+    /// `true` when additional bytes remain past `offset_bytes + bytes_read`.
+    pub truncated: bool,
+    /// UTF-8 content slice (`None` when `is_binary == true`).
+    pub content: Option<String>,
+}
 
 /// One regular file collected securely through `cap-std` for skill installation.
 #[derive(Debug, Clone)]
@@ -318,6 +343,326 @@ impl WorkspaceDir {
         )?;
         out.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(out)
+    }
+
+    /// Lists entries inside a confined workspace directory strictly through `cap-std` handles.
+    ///
+    /// Never follows symlinks outside the workspace (symlinks are reported with `kind = Symlink`
+    /// and never descended into), sorts directories before files at every level, and enforces
+    /// bounded depth (`<= 8`) and entry counts (`<= 1_000`).
+    pub fn list_entries(
+        &self,
+        raw_path: Option<&str>,
+        recursive: bool,
+        max_depth: Option<usize>,
+        include_hidden: bool,
+        limit: Option<usize>,
+    ) -> Result<(String, Vec<WorkspaceFsEntry>, bool)> {
+        let raw = raw_path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(".");
+        let clean = sanitize_relative_path(raw, true)?;
+        let display_path = if clean.as_os_str().is_empty() {
+            ".".to_owned()
+        } else {
+            clean.to_string_lossy().replace('\\', "/")
+        };
+
+        let start_dir = if clean.as_os_str().is_empty() {
+            self.dir.try_clone()?
+        } else {
+            let meta = self
+                .dir
+                .symlink_metadata(&clean)
+                .map_err(|err| map_cap_err(&err, raw, "cannot access workspace directory"))?;
+            if meta.file_type().is_symlink() {
+                return Err(WorkspaceError::PathViolation(format!(
+                    "workspace directory '{raw}' must not be a symlink"
+                )));
+            }
+            if !meta.is_dir() {
+                return Err(WorkspaceError::InvalidArgument(format!(
+                    "workspace path '{raw}' is not a directory"
+                )));
+            }
+            self.dir
+                .open_dir(&clean)
+                .map_err(|err| map_cap_err(&err, raw, "cannot open workspace directory"))?
+        };
+
+        let depth_cap = if recursive {
+            max_depth.unwrap_or(3).clamp(1, MAX_FS_LIST_DEPTH)
+        } else {
+            1
+        };
+        let entry_limit = limit
+            .unwrap_or(DEFAULT_FS_LIST_LIMIT)
+            .clamp(1, MAX_FS_LIST_LIMIT);
+        let prefix = if display_path == "." {
+            ""
+        } else {
+            display_path.as_str()
+        };
+
+        let mut entries = Vec::new();
+        let mut truncated = false;
+        walk_list_dir(
+            &start_dir,
+            prefix,
+            1,
+            depth_cap,
+            include_hidden,
+            entry_limit,
+            &mut entries,
+            &mut truncated,
+        )?;
+        Ok((display_path, entries, truncated))
+    }
+
+    /// Reads a bounded preview slice of a confined regular file (`offset_bytes`, `max_bytes`),
+    /// enforcing `fstatat` FIFO/device protection before `open` and detecting binary content safely.
+    pub fn read_file_slice(
+        &self,
+        raw_path: &str,
+        offset_bytes: u64,
+        max_bytes: usize,
+    ) -> Result<WorkspaceFileSlice> {
+        let clean = sanitize_relative_path(raw_path, false)?;
+        let normalized_path = clean.to_string_lossy().replace('\\', "/");
+
+        let pre_meta = self
+            .dir
+            .metadata(&clean)
+            .map_err(|err| map_cap_err(&err, raw_path, "cannot access workspace file"))?;
+        if !pre_meta.is_file() {
+            return Err(WorkspaceError::PathViolation(format!(
+                "workspace path '{raw_path}' is not a regular file (directories, FIFOs, sockets, and devices are rejected)"
+            )));
+        }
+        let size_bytes = pre_meta.len();
+        let budget = max_bytes.clamp(1, MAX_CLIENT_READ_BYTES);
+
+        let mut file = self
+            .dir
+            .open(&clean)
+            .map_err(|err| map_cap_err(&err, raw_path, "cannot open workspace file"))?;
+        let post_meta = file.metadata()?;
+        if !post_meta.is_file() {
+            return Err(WorkspaceError::PathViolation(format!(
+                "workspace path '{raw_path}' changed to a non-regular file"
+            )));
+        }
+
+        if offset_bytes >= size_bytes {
+            let mime = detect_mime(Path::new(&normalized_path), &[]);
+            return Ok(WorkspaceFileSlice {
+                path: normalized_path,
+                mime,
+                size_bytes,
+                offset_bytes,
+                bytes_read: 0,
+                is_binary: false,
+                truncated: false,
+                content: Some(String::new()),
+            });
+        }
+
+        // Sniff file head once when reading past offset 0 so magic-byte MIME detection stays accurate.
+        let mut head_probe = [0_u8; 512];
+        let head_len = if offset_bytes > 0 {
+            file.read(&mut head_probe)?
+        } else {
+            0
+        };
+
+        file.seek(SeekFrom::Start(offset_bytes))?;
+        let mut raw = Vec::new();
+        let cap = u64::try_from(budget.saturating_add(4)).unwrap_or(u64::MAX);
+        std::io::Read::by_ref(&mut file)
+            .take(cap)
+            .read_to_end(&mut raw)?;
+
+        let mime_sample = if offset_bytes == 0 {
+            raw.as_slice()
+        } else {
+            &head_probe[..head_len]
+        };
+        let mime = detect_mime(Path::new(&normalized_path), mime_sample);
+
+        let check_window = &raw[..raw.len().min(budget)];
+        let is_binary = is_binary_preview(&mime, mime_sample, check_window);
+        if is_binary {
+            return Ok(WorkspaceFileSlice {
+                path: normalized_path,
+                mime,
+                size_bytes,
+                offset_bytes,
+                bytes_read: 0,
+                is_binary: true,
+                truncated: false,
+                content: None,
+            });
+        }
+
+        let (text, consumed) = decode_preview_utf8(&raw, budget.min(raw.len()));
+        let truncated =
+            offset_bytes.saturating_add(u64::try_from(consumed).unwrap_or(0)) < size_bytes;
+        Ok(WorkspaceFileSlice {
+            path: normalized_path,
+            mime,
+            size_bytes,
+            offset_bytes,
+            bytes_read: consumed,
+            is_binary: false,
+            truncated,
+            content: Some(text),
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_list_dir(
+    dir: &Dir,
+    prefix: &str,
+    depth: usize,
+    max_depth: usize,
+    include_hidden: bool,
+    limit: usize,
+    out: &mut Vec<WorkspaceFsEntry>,
+    truncated: &mut bool,
+) -> Result<()> {
+    let mut children: Vec<(std::ffi::OsString, String, WorkspaceFsEntry)> = Vec::new();
+    for entry in dir.entries()? {
+        let entry = entry?;
+        let os_name = entry.file_name();
+        let Some(name_str) = os_name.to_str() else {
+            continue;
+        };
+        if !include_hidden && name_str.starts_with('.') {
+            continue;
+        }
+        let Ok(meta) = dir.symlink_metadata(&os_name) else {
+            continue;
+        };
+        let ft = meta.file_type();
+        let (kind, size_bytes, executable) = if ft.is_symlink() {
+            (WorkspaceFsEntryKind::Symlink, 0, false)
+        } else if ft.is_dir() {
+            (WorkspaceFsEntryKind::Dir, 0, false)
+        } else if ft.is_file() {
+            (
+                WorkspaceFsEntryKind::File,
+                meta.len(),
+                is_cap_executable(&meta),
+            )
+        } else {
+            (WorkspaceFsEntryKind::Other, 0, false)
+        };
+        let name_owned = name_str.to_owned();
+        let rel = if prefix.is_empty() {
+            name_owned.clone()
+        } else {
+            format!("{prefix}/{name_owned}")
+        };
+        let modified_ms = cap_modified_ms(&meta);
+        children.push((
+            os_name,
+            rel.clone(),
+            WorkspaceFsEntry {
+                path: rel,
+                name: name_owned,
+                kind,
+                size_bytes,
+                modified_ms,
+                executable,
+            },
+        ));
+    }
+
+    children.sort_by(|a, b| {
+        let a_dir = a.2.kind == WorkspaceFsEntryKind::Dir;
+        let b_dir = b.2.kind == WorkspaceFsEntryKind::Dir;
+        b_dir.cmp(&a_dir).then_with(|| a.2.name.cmp(&b.2.name))
+    });
+
+    for (os_name, rel, item) in children {
+        if out.len() >= limit {
+            *truncated = true;
+            return Ok(());
+        }
+        let is_dir = item.kind == WorkspaceFsEntryKind::Dir;
+        out.push(item);
+        if is_dir
+            && depth < max_depth
+            && let Ok(sub) = dir.open_dir(&os_name)
+        {
+            walk_list_dir(
+                &sub,
+                &rel,
+                depth + 1,
+                max_depth,
+                include_hidden,
+                limit,
+                out,
+                truncated,
+            )?;
+            if *truncated {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cap_modified_ms(meta: &Metadata) -> Option<i64> {
+    let ts = meta.modified().ok()?;
+    let dur = ts.into_std().duration_since(UNIX_EPOCH).ok()?;
+    i64::try_from(dur.as_millis()).ok()
+}
+
+fn is_binary_preview(mime: &str, head_sample: &[u8], slice: &[u8]) -> bool {
+    if slice.contains(&0) {
+        return true;
+    }
+    if let Some(kind) = infer::get(head_sample) {
+        let m = kind.mime_type();
+        if !m.starts_with("text/")
+            && !matches!(
+                m,
+                "application/json"
+                    | "application/xml"
+                    | "application/toml"
+                    | "application/yaml"
+                    | "application/javascript"
+                    | "image/svg+xml"
+            )
+        {
+            return true;
+        }
+    }
+    mime == "application/octet-stream"
+}
+
+fn decode_preview_utf8(bytes: &[u8], max_bytes: usize) -> (String, usize) {
+    if bytes.is_empty() || max_bytes == 0 {
+        return (String::new(), 0);
+    }
+    let limit = bytes.len().min(max_bytes);
+    let candidate = &bytes[..limit];
+    match std::str::from_utf8(candidate) {
+        Ok(valid) => (valid.to_owned(), valid.len()),
+        Err(err) => {
+            if err.error_len().is_none() && err.valid_up_to() > 0 {
+                let valid = &candidate[..err.valid_up_to()];
+                (
+                    String::from_utf8_lossy(valid).into_owned(),
+                    err.valid_up_to(),
+                )
+            } else {
+                (String::from_utf8_lossy(candidate).into_owned(), limit)
+            }
+        }
     }
 }
 

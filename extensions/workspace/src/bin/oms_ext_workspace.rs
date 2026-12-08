@@ -27,9 +27,8 @@ use om_ext_workspace::env::{
     has_supervised_env, init_daemon_tracing, try_load_supervised_env,
 };
 use om_ext_workspace::{
-    DEFAULT_WORKSPACE_GROUP, MirrorMode, Result, SandboxMode, WORKSPACE_CONTROL_NAMESPACE,
-    WorkspaceConfig, WorkspaceError, WorkspaceLimits, WorkspaceManager, WorkspaceMount,
-    apply_mirror_defaults, resolve_mirror_profile,
+    DEFAULT_WORKSPACE_GROUP, MirrorMode, Result, SandboxMode, WorkspaceConfig, WorkspaceError,
+    WorkspaceLimits, WorkspaceManager, WorkspaceMount, resolve_mirror_profile,
 };
 use proto::SourceId;
 use proto::event::Source;
@@ -270,8 +269,7 @@ async fn run_serve(args: ServeArgs, workdir_explicit_cli: bool) -> Result<()> {
 
     let mirror_mode: MirrorMode = args.mirror_mode.into();
     let mirror_profile = resolve_mirror_profile(mirror_mode).await;
-    let mut child_env = capture_sanitized_child_env(&args.pass_env);
-    apply_mirror_defaults(&mut child_env, mirror_profile);
+    let child_env = capture_sanitized_child_env(&args.pass_env);
 
     let config = WorkspaceConfig {
         mounts: resolved.mounts,
@@ -293,34 +291,19 @@ async fn run_serve(args: ServeArgs, workdir_explicit_cli: bool) -> Result<()> {
     };
 
     let manager = Arc::new(WorkspaceManager::new(config)?);
-    let sandbox = manager.sandbox_report().clone();
-    let control_services = if resolved.register_control_namespace {
-        vec![
-            proto::ControlServiceSpec::new(WORKSPACE_CONTROL_NAMESPACE)
-                .with_description("Workspace execution sandbox, mounts, and background processes")
-                .with_actions(vec![
-                    proto::ControlActionSpec::new(
-                        "status",
-                        "Inspect mounted workspaces and sandbox status",
-                    ),
-                    proto::ControlActionSpec::new(
-                        "procs",
-                        "List active and recently exited workspace processes",
-                    ),
-                    proto::ControlActionSpec::new(
-                        "kill",
-                        "Terminate one or more background workspace processes",
-                    ),
-                ]),
-        ]
+    let sandbox = manager.sandbox_report();
+    let (control_services, signal_specs) = if resolved.register_control_namespace {
+        (
+            WorkspaceManager::control_services(),
+            WorkspaceManager::signal_specs(),
+        )
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
-    let mut signal_topics = vec![SignalTopic::Skills];
-    if args.reap_on_bot_close {
-        signal_topics.push(SignalTopic::Bots);
-    }
-    let signal_filter = Some(SignalFilter::topics(signal_topics));
+    let signal_filter = Some(SignalFilter::topics(vec![
+        SignalTopic::Skills,
+        SignalTopic::Bots,
+    ]));
 
     let registration = ExtensionRegistration {
         protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
@@ -329,7 +312,7 @@ async fn run_serve(args: ServeArgs, workdir_explicit_cli: bool) -> Result<()> {
         skills: Vec::new(),
         hooks: Vec::new(),
         signal_filter,
-        signal_specs: Vec::new(),
+        signal_specs,
         control_services,
     };
 
@@ -341,6 +324,7 @@ async fn run_serve(args: ServeArgs, workdir_explicit_cli: bool) -> Result<()> {
             ..ExtensionClientConfig::default()
         },
     );
+    manager.set_extension_sender(ext_client.sender());
 
     info!(
         source_id = %resolved.source.id,
