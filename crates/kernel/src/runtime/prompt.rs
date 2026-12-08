@@ -123,8 +123,9 @@ pub(crate) fn append_static_slots(
                 continue;
             }
             used += text.len();
+            let source_kind = if pass_ext { "extension" } else { "operator" };
             system.push(Part::text(format!(
-                "<static_slot id=\"{}\">\n{text}\n</static_slot>",
+                "<static_slot id=\"{}\" source=\"{source_kind}\">\n{text}\n</static_slot>",
                 slot.slot_id
             )));
         }

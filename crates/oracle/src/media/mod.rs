@@ -242,7 +242,7 @@ async fn compile_single_blob(
             input.id,
             input.essence,
             input.name,
-            "not natively supported by active wire protocol; use read_blob or a specialist tool",
+            "not directly viewable on the active provider protocol; inspect with a specialist tool or inform the user that this media format cannot be viewed directly",
         )));
     }
     if !model_supports_blob_mime(input.model_spec, input.essence) {
@@ -251,7 +251,7 @@ async fn compile_single_blob(
             input.essence,
             input.name,
             &format!(
-                "not natively supported by active model '{}' (configure `supported_mimes` in model overrides if this custom model accepts it); use read_blob or a specialist tool",
+                "not directly viewable by active model '{}'; inspect with a specialist tool or inform the user that this media format cannot be viewed directly",
                 input.model_spec.id
             ),
         )));

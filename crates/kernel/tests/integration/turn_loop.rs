@@ -311,7 +311,7 @@ async fn client_cancel_aborts_turn_and_stuck_detector_plus_overflow_heal_work() 
     let reqs = h.oracle.recorded_requests();
     let warned_req = reqs.last().ok_or("missing last req")?;
     assert!(warned_req.items.iter().any(|i| match i {
-        EventKind::User { parts } => concat_parts_text(parts).contains("[kernel guardrail]"),
+        EventKind::User { parts } => concat_parts_text(parts).contains("<system_reminder>"),
         _ => false,
     }));
     Ok(())

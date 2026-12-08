@@ -101,11 +101,32 @@ pub(crate) async fn build_foreground_context(
         });
     }
 
+    let bots_view: Vec<serde_json::Value> = params
+        .bots_roster
+        .iter()
+        .map(|bot| {
+            let mut obj = serde_json::Map::new();
+            obj.insert("id".to_owned(), json!(bot.id));
+            if let Some(owner) = &bot.owner {
+                obj.insert("owner".to_owned(), json!(owner));
+            }
+            obj.insert("name".to_owned(), json!(bot.name));
+            obj.insert("role".to_owned(), json!(bot.role));
+            obj.insert("status".to_owned(), json!(bot.status));
+            if let Some(note) = &bot.status_note {
+                obj.insert("status_note".to_owned(), json!(note));
+            }
+            obj.insert(
+                "updated_at_utc".to_owned(),
+                json!(proto::time::format_utc_rfc3339(bot.updated_at)),
+            );
+            serde_json::Value::Object(obj)
+        })
+        .collect();
     let snapshot_json = json!({
-        "now_ms": params.now_ms,
-        "now_utc": proto::time::format_utc_rfc3339(params.now_ms),
+        "now_utc": proto::time::format_utc_rfc3339_with_weekday(params.now_ms),
         "active_sources": params.active_sources,
-        "bots": params.bots_roster,
+        "bots": bots_view,
     });
     items.push(EventKind::User {
         parts: vec![Part::text(format!(

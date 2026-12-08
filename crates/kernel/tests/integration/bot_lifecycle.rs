@@ -1684,24 +1684,56 @@ async fn query_bots_builtin_filters_in_roster_cleanly() -> TestResult {
             json!({ "in_roster": false }),
         )),
     );
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(call_turn(
+            "qb_single",
+            "query_bots",
+            json!({ "bot_id": hidden_bot.id }),
+        )),
+    );
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(call_turn(
+            "send_ack",
+            "send",
+            json!({ "target": "cli:fg-q", "parts": [{ "type": "text", "text": "done" }] }),
+        )),
+    );
     h.oracle
         .push_step("foreground", ScriptedStep::turn(text_turn("found")));
     h.kernel.step().await?;
 
     let fg_events = h.events.list_since(Timeline::Foreground, 0, 20).await?;
-    let result_text = fg_events
-        .iter()
-        .find_map(|ev| match &ev.kind {
+    let cap_ok = |cid: &str| {
+        fg_events.iter().find_map(|ev| match &ev.kind {
             EventKind::CapabilityResult {
                 call_id,
                 parts,
                 is_error: false,
-            } if call_id == "qb_hidden" => Some(concat_parts_text(parts)),
+            } if call_id == cid => Some(concat_parts_text(parts)),
             _ => None,
         })
-        .ok_or("missing query_bots result")?;
-    assert!(result_text.contains(hidden_bot.id.as_str()));
-    assert!(!result_text.contains(roster_bot.id.as_str()));
+    };
+    let result_text = cap_ok("qb_hidden").ok_or("missing query_bots result")?;
+    assert!(
+        result_text.contains(hidden_bot.id.as_str())
+            && result_text.contains("updated_at_utc")
+            && !result_text.contains(roster_bot.id.as_str())
+    );
+    let single_text = cap_ok("qb_single").ok_or("missing single query_bots result")?;
+    assert!(
+        single_text.contains("\"mounted_groups\":\"all\"")
+            && single_text.contains("\"updated_at_utc\":\"")
+            && !single_text.contains("compacted_through_id")
+            && !single_text.contains("total_usage")
+    );
+    let send_text = cap_ok("send_ack").ok_or("missing send result")?;
+    assert!(
+        send_text.contains("\"status\":\"sent\"")
+            && send_text.contains("\"online_sessions\":")
+            && !send_text.contains("delivered_sessions")
+    );
     Ok(())
 }
 

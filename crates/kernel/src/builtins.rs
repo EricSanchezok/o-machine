@@ -8,20 +8,24 @@
 //! - `Both` (Foreground + Bots): `talk`, `query_bots`, `read_blob`.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
 use proto::capability::{
     AgentExposure, CapabilitySpec, InterruptPolicy, KERNEL_CAPABILITY_CLOSE,
-    KERNEL_CAPABILITY_PATCH_BOT, KERNEL_CAPABILITY_QUERY_BOTS, KERNEL_CAPABILITY_READ_SKILL,
-    KERNEL_CAPABILITY_SEND, KERNEL_CAPABILITY_SPAWN, KERNEL_CAPABILITY_STOP,
-    KERNEL_CAPABILITY_TALK, KERNEL_GROUP_NAME, is_valid_group_name,
+    KERNEL_CAPABILITY_PATCH_BOT, KERNEL_CAPABILITY_QUERY_BOTS, KERNEL_CAPABILITY_READ_BLOB,
+    KERNEL_CAPABILITY_READ_SKILL, KERNEL_CAPABILITY_SEND, KERNEL_CAPABILITY_SPAWN,
+    KERNEL_CAPABILITY_STOP, KERNEL_CAPABILITY_TALK, KERNEL_GROUP_NAME, is_valid_group_name,
 };
 use proto::event::{AssistantTurn, EventKind, Part, Priority, Source};
 use proto::identity::FieldPatch;
-use proto::policy::{BotPolicyLayer, MOUNT_POLICY_LAYER, PolicyRule};
+use proto::policy::{
+    BotPolicyLayer, CapabilitySelector, MOUNT_POLICY_LAYER, PolicyRule, SkillSelector,
+};
 use proto::skill::is_valid_skill_name;
+use proto::time::format_utc_rfc3339;
 use proto::{CapabilityOutput, SourceId, Value};
 use serde_json::json;
 
@@ -120,25 +124,25 @@ impl SpawnCapability {
         Self {
             spec: CapabilitySpec {
                 name: KERNEL_CAPABILITY_SPAWN.to_owned(),
-                description: "Create a persistent specialist Bot with role and optional instructions, mounted capability groups, mounted skills, or initial multimodal parts".to_owned(),
+                description: "Create a persistent specialist Bot and asynchronously enqueue optional initial task parts (returns immediately without waiting for completion). New Bots run in isolated contexts and cannot see your conversation history—include self-contained goals, facts, and needed blobs, and pass minimal `groups`/`skills`.".to_owned(),
                 params_schema: json!({
                     "type": "object",
                     "required": ["name", "role"],
                     "properties": {
-                        "name": { "type": "string", "description": "Short handle (e.g. 'mc-companion')" },
+                        "name": { "type": "string", "description": "Short handle (e.g. 'code-reviewer')" },
                         "role": { "type": "string", "description": "One-sentence responsibility summary" },
-                        "instructions": { "type": "string", "description": "Detailed behavioral/domain system prompt" },
+                        "instructions": { "type": "string", "description": "Detailed domain or workflow system prompt for this Bot" },
                         "groups": {
                             "type": "array",
                             "items": { "type": "string" },
-                            "description": "Optional exact capability group names from `# Delegatable Bot Capability Groups` to mount on the Bot (built-in capabilities are included automatically; omit to allow all Bot capabilities)"
+                            "description": "Optional exact group names from `# Delegatable Bot Capability Groups` to mount (built-in tools are included automatically; omit to allow all Bot groups, or scope tightly to avoid tool clutter)"
                         },
                         "skills": {
                             "type": "array",
                             "items": { "type": "string" },
-                            "description": "Optional exact skill names from `# Delegatable Bot Skills` to mount on the Bot (omit to allow all Skills)"
+                            "description": "Optional exact skill names from `# Delegatable Bot Skills` to mount (omit to allow all Skills)"
                         },
-                        "parts": multimodal_parts_schema("Optional initial multimodal task parts delivered immediately")
+                        "parts": multimodal_parts_schema("Optional self-contained initial task parts delivered immediately")
                     },
                     "additionalProperties": false
                 }),
@@ -190,13 +194,15 @@ impl Capability for SpawnCapability {
         let record = bots
             .spawn(&sender, name, role, instructions, initial_parts, policy)
             .await?;
+        let (mounted_groups, mounted_skills) = summarize_mounted_policy(&record.policy);
         Ok(CapabilityOutput::text(
             json!({
                 "bot_id": record.id,
                 "name": record.name,
                 "role": record.role,
                 "status": record.status,
-                "policy": record.policy,
+                "mounted_groups": mounted_groups,
+                "mounted_skills": mounted_skills,
             })
             .to_string(),
         ))
@@ -285,6 +291,22 @@ impl Capability for PatchBotCapability {
         };
         let groups_patch = parse_mount_field_patch(args.get("groups"), parse_group_name_list)?;
         let skills_patch = parse_mount_field_patch(args.get("skills"), parse_skill_name_list)?;
+        let mut updated_fields = Vec::new();
+        if name.is_some() {
+            updated_fields.push("name");
+        }
+        if role.is_some() {
+            updated_fields.push("role");
+        }
+        if !instructions.is_unchanged() {
+            updated_fields.push("instructions");
+        }
+        if !matches!(groups_patch, MountFieldPatch::Keep) {
+            updated_fields.push("groups");
+        }
+        if !matches!(skills_patch, MountFieldPatch::Keep) {
+            updated_fields.push("skills");
+        }
         let bots = upgrade_bots(&self.bots)?;
         let policy = build_mount_policy_patch(&bots, &bot_id, groups_patch, skills_patch).await?;
 
@@ -298,11 +320,9 @@ impl Capability for PatchBotCapability {
         Ok(CapabilityOutput::text(
             json!({
                 "bot_id": updated.id,
-                "name": updated.name,
-                "role": updated.role,
-                "instructions": updated.instructions,
+                "updated_fields": updated_fields,
                 "status": updated.status,
-                "policy": updated.policy,
+                "applies_on": "next_run",
             })
             .to_string(),
         ))
@@ -320,12 +340,14 @@ impl StopCapability {
             spec: CapabilitySpec {
                 name: KERNEL_CAPABILITY_STOP.to_owned(),
                 description:
-                    "Interrupt a Bot's currently active run while preserving its identity and memory"
+                    "Interrupt a Bot's currently active run while preserving its identity and conversation history (use `close` to permanently retire a Bot instead)"
                         .to_owned(),
                 params_schema: json!({
                     "type": "object",
                     "required": ["bot_id"],
-                    "properties": { "bot_id": { "type": "string" } },
+                    "properties": {
+                        "bot_id": { "type": "string", "description": "Target Bot ID to interrupt" }
+                    },
                     "additionalProperties": false
                 }),
                 exposure: None,
@@ -346,9 +368,12 @@ impl Capability for StopCapability {
     async fn invoke(&self, args: Value, _ctx: InvokeContext) -> Result<CapabilityOutput> {
         let bot_id = BotPool::parse_bot_id(required_str(&args, "bot_id")?)?;
         let stopped = upgrade_bots(&self.bots)?.stop(&bot_id).await?;
-        Ok(CapabilityOutput::text(
-            json!({ "bot_id": bot_id, "stopped": stopped }).to_string(),
-        ))
+        let receipt = if stopped {
+            json!({ "bot_id": bot_id, "stopped": true })
+        } else {
+            json!({ "bot_id": bot_id, "stopped": false, "note": "bot was already idle" })
+        };
+        Ok(CapabilityOutput::text(receipt.to_string()))
     }
 }
 
@@ -363,12 +388,14 @@ impl CloseCapability {
             spec: CapabilitySpec {
                 name: KERNEL_CAPABILITY_CLOSE.to_owned(),
                 description:
-                    "Retire a Bot, stopping any active run and soft-archiving it out of the live roster"
+                    "Irreversibly retire a finished Bot: stops any active run, removes it from the live roster, blocks future `talk` calls, and triggers cleanup of its background processes, wakeups, and browser tabs"
                         .to_owned(),
                 params_schema: json!({
                     "type": "object",
                     "required": ["bot_id"],
-                    "properties": { "bot_id": { "type": "string" } },
+                    "properties": {
+                        "bot_id": { "type": "string", "description": "Target Bot ID to retire permanently" }
+                    },
                     "additionalProperties": false
                 }),
                 exposure: None,
@@ -407,20 +434,17 @@ impl SendCapability {
             spec: CapabilitySpec {
                 name: KERNEL_CAPABILITY_SEND.to_owned(),
                 description:
-                    "Deliver an authoritative outbound message to an external human channel Source"
+                    "Send a message to an external user channel (persisted durably even when no client session is currently online)"
                         .to_owned(),
                 params_schema: json!({
                     "type": "object",
                     "required": ["target", "parts"],
                     "properties": {
                         "target": {
-                            "description": "Destination channel SourceId string (e.g. 'tg:chat1') or Source object",
-                            "oneOf": [
-                                { "type": "string" },
-                                { "type": "object" }
-                            ]
+                            "type": "string",
+                            "description": "Destination channel ID from `active_sources` (e.g. 'tg:chat1', 'cli:local')"
                         },
-                        "parts": multimodal_parts_schema("Non-empty array of multimodal message Part objects")
+                        "parts": multimodal_parts_schema("Non-empty array of message parts to deliver")
                     },
                     "additionalProperties": false
                 }),
@@ -433,23 +457,19 @@ impl SendCapability {
         }
     }
 
-    fn resolve_target(gateway: &Gateway, raw: Value) -> Result<Source> {
-        if let Some(id_str) = raw.as_str() {
-            let sid = SourceId::new(id_str.trim())?;
-            if let Some(found) = gateway.active_sources().iter().find(|s| s.id == sid) {
-                return Ok(found.clone());
-            }
-            let inferred_kind = sid
-                .as_str()
-                .split(':')
-                .next()
-                .filter(|k| !k.is_empty())
-                .unwrap_or("channel")
-                .to_owned();
-            return Ok(Source::new(sid, inferred_kind));
+    fn resolve_target(gateway: &Gateway, id_str: &str) -> Result<Source> {
+        let sid = SourceId::new(id_str.trim())?;
+        if let Some(found) = gateway.active_sources().iter().find(|s| s.id == sid) {
+            return Ok(found.clone());
         }
-        serde_json::from_value(raw)
-            .map_err(|e| KernelError::InvalidArgument(format!("invalid 'target': {e}")))
+        let inferred_kind = sid
+            .as_str()
+            .split(':')
+            .next()
+            .filter(|k| !k.is_empty())
+            .unwrap_or("channel")
+            .to_owned();
+        Ok(Source::new(sid, inferred_kind))
     }
 }
 
@@ -461,11 +481,8 @@ impl Capability for SendCapability {
 
     async fn invoke(&self, args: Value, ctx: InvokeContext) -> Result<CapabilityOutput> {
         let gateway = upgrade_gateway(&self.gateway)?;
-        let target_val = args
-            .get("target")
-            .cloned()
-            .ok_or_else(|| KernelError::InvalidArgument("missing field 'target'".to_owned()))?;
-        let target = Self::resolve_target(&gateway, target_val)?;
+        let target_str = required_str(&args, "target")?;
+        let target = Self::resolve_target(&gateway, target_str)?;
 
         let parts = parse_required_parts(&args)?;
 
@@ -486,13 +503,14 @@ impl Capability for SendCapability {
             ))
             .await?
             .into_event();
-        let delivered_sessions = gateway.push_channel_event(&event);
+        let online_sessions = gateway.push_channel_event(&event);
 
         Ok(CapabilityOutput::text(
             json!({
+                "status": "sent",
                 "event_id": event.id,
-                "delivered_to": target.id,
-                "delivered_sessions": delivered_sessions,
+                "target": target.id,
+                "online_sessions": online_sessions,
             })
             .to_string(),
         ))
@@ -511,14 +529,14 @@ impl TalkCapability {
             spec: CapabilitySpec {
                 name: KERNEL_CAPABILITY_TALK.to_owned(),
                 description:
-                    "Send an asynchronous multimodal message to a Bot ('<bot_id>' or 'bot:<bot_id>') or, when called by a Bot, to 'foreground'"
+                    "Enqueue an asynchronous non-blocking message to a Bot ('<bot_id>') or, when called by a Bot, to 'foreground' (returns immediately without waiting for a reply)"
                         .to_owned(),
                 params_schema: json!({
                     "type": "object",
                     "required": ["to", "parts"],
                     "properties": {
-                        "to": { "type": "string", "description": "Target '<bot_id>' (or 'foreground' when called by a Bot)" },
-                        "parts": multimodal_parts_schema("Non-empty array of multimodal message Part objects"),
+                        "to": { "type": "string", "description": "Target '<bot_id>' (or 'foreground' when called by a Bot to report back to the coordinator)" },
+                        "parts": multimodal_parts_schema("Non-empty array of message parts to deliver"),
                         "priority": {
                             "type": "string",
                             "enum": ["low", "normal", "high", "urgent"],
@@ -597,25 +615,26 @@ impl QueryBotsCapability {
             spec: CapabilitySpec {
                 name: KERNEL_CAPABILITY_QUERY_BOTS.to_owned(),
                 description:
-                    "Inspect a specific Bot by bot_id or search/paginate Bots by status and keyword"
+                    "Inspect one Bot's summary and mounted groups/skills by `bot_id`, or search/paginate Bots by status and keyword (do not poll in a loop waiting for a running Bot; Bots report back via `talk`)"
                         .to_owned(),
                 params_schema: json!({
                     "type": "object",
                     "properties": {
-                        "bot_id": { "type": "string" },
-                        "status": { "type": "string", "enum": ["idle", "running", "failed", "cancelled", "closed"] },
-                        "in_roster": { "type": "boolean", "description": "Optional filter on Foreground roster visibility" },
-                        "keyword": { "type": "string" },
+                        "bot_id": { "type": "string", "description": "Exact Bot ID to inspect directly (ignores filter/pagination fields when set)" },
+                        "status": { "type": "string", "enum": ["idle", "running", "failed", "cancelled", "closed"], "description": "Optional lifecycle status filter" },
+                        "in_roster": { "type": "boolean", "description": "Optional filter on live Foreground roster visibility" },
+                        "keyword": { "type": "string", "description": "Optional case-insensitive substring matched against name, role, and status note" },
                         "cursor": {
                             "type": "object",
+                            "description": "Pagination cursor copied verbatim from a previous `next_cursor`",
                             "required": ["updated_at", "id"],
                             "properties": {
-                                "updated_at": { "type": "integer" },
-                                "id": { "type": "string" }
+                                "updated_at": { "type": "integer", "description": "Cursor timestamp from prior `next_cursor`" },
+                                "id": { "type": "string", "description": "Cursor Bot ID from prior `next_cursor`" }
                             },
                             "additionalProperties": false
                         },
-                        "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Maximum Bots to return per page (default 20, max 100)" }
                     },
                     "additionalProperties": false
                 }),
@@ -641,9 +660,25 @@ impl Capability for QueryBotsCapability {
         {
             let id = BotPool::parse_bot_id(raw_id)?;
             let record = bots.get(&id).await?.ok_or(KernelError::BotNotFound(id))?;
-            return Ok(CapabilityOutput::text(
-                serde_json::to_string(&record).unwrap_or_else(|_| "{}".to_owned()),
-            ));
+            let (mounted_groups, mounted_skills) = summarize_mounted_policy(&record.policy);
+            let mut obj = serde_json::Map::new();
+            obj.insert("id".to_owned(), json!(record.id));
+            if let Some(owner) = record.owner {
+                obj.insert("owner".to_owned(), json!(owner));
+            }
+            obj.insert("name".to_owned(), json!(record.name));
+            obj.insert("role".to_owned(), json!(record.role));
+            obj.insert("status".to_owned(), json!(record.status));
+            if let Some(note) = record.status_note {
+                obj.insert("status_note".to_owned(), json!(note));
+            }
+            obj.insert("mounted_groups".to_owned(), mounted_groups);
+            obj.insert("mounted_skills".to_owned(), mounted_skills);
+            obj.insert(
+                "updated_at_utc".to_owned(),
+                json!(format_utc_rfc3339(record.updated_at)),
+            );
+            return Ok(CapabilityOutput::text(Value::Object(obj).to_string()));
         }
 
         let status = match args.get("status") {
@@ -690,9 +725,34 @@ impl Capability for QueryBotsCapability {
                 limit,
             })
             .await?;
-        Ok(CapabilityOutput::text(
-            serde_json::to_string(&page).unwrap_or_else(|_| "{}".to_owned()),
-        ))
+        let items: Vec<Value> = page
+            .items
+            .into_iter()
+            .map(|item| {
+                let mut obj = serde_json::Map::new();
+                obj.insert("id".to_owned(), json!(item.id));
+                if let Some(owner) = item.owner {
+                    obj.insert("owner".to_owned(), json!(owner));
+                }
+                obj.insert("name".to_owned(), json!(item.name));
+                obj.insert("role".to_owned(), json!(item.role));
+                obj.insert("status".to_owned(), json!(item.status));
+                if let Some(note) = item.status_note {
+                    obj.insert("status_note".to_owned(), json!(note));
+                }
+                obj.insert(
+                    "updated_at_utc".to_owned(),
+                    json!(format_utc_rfc3339(item.updated_at)),
+                );
+                Value::Object(obj)
+            })
+            .collect();
+        let mut resp = serde_json::Map::new();
+        resp.insert("items".to_owned(), Value::Array(items));
+        if let Some(next_cursor) = page.next_cursor {
+            resp.insert("next_cursor".to_owned(), json!(next_cursor));
+        }
+        Ok(CapabilityOutput::text(Value::Object(resp).to_string()))
     }
 }
 
@@ -707,12 +767,14 @@ impl ReadSkillCapability {
         Self {
             spec: CapabilitySpec {
                 name: KERNEL_CAPABILITY_READ_SKILL.to_owned(),
-                description: "Read SKILL.md (default) or a relative UTF-8 file from an allowed Skill along with its file manifest".to_owned(),
+                description: format!(
+                    "Read SKILL.md (default, including its file manifest) or a nested relative UTF-8 file from a mounted Skill. If output is truncated, call `{KERNEL_CAPABILITY_READ_BLOB}` with the returned `blob_id` and `offset` to read the rest."
+                ),
                 params_schema: json!({
                     "type": "object",
                     "required": ["name"],
                     "properties": {
-                        "name": { "type": "string", "description": "Skill name from Available Skills" },
+                        "name": { "type": "string", "description": "Exact skill name from `# Available Skills`" },
                         "path": { "type": "string", "description": "Optional POSIX relative file path inside the skill (defaults to 'SKILL.md')" }
                     },
                     "additionalProperties": false
@@ -753,18 +815,27 @@ impl Capability for ReadSkillCapability {
         let read_budget = max_inline.saturating_sub(2048).max(max_inline / 2).max(256);
         let loaded = skills.read_file(clean_name, path, read_budget).await?;
 
-        Ok(CapabilityOutput::text(
-            json!({
-                "skill": loaded.skill,
-                "path": loaded.path,
-                "blob_id": loaded.blob_id,
-                "size_bytes": loaded.size_bytes,
-                "truncated": loaded.truncated,
-                "content": loaded.content,
-                "files": loaded.files,
-            })
-            .to_string(),
-        ))
+        let mut out = format!(
+            "[skill name={} path={} blob_id={} size_bytes={} truncated={}]",
+            loaded.skill, loaded.path, loaded.blob_id, loaded.size_bytes, loaded.truncated
+        );
+        if loaded.path == "SKILL.md" && !loaded.files.is_empty() {
+            let file_list: Vec<&str> = loaded.files.iter().map(|f| f.path.as_str()).collect();
+            let _ = write!(out, "\nfiles: {}", file_list.join(", "));
+        }
+        out.push_str("\n\n");
+        out.push_str(&loaded.content);
+        if loaded.truncated {
+            let _ = write!(
+                out,
+                "\n[truncated at {} of {} bytes; call {KERNEL_CAPABILITY_READ_BLOB}(id=\"{}\", offset={}) to inspect the remainder]",
+                loaded.content.len(),
+                loaded.size_bytes,
+                loaded.blob_id,
+                loaded.content.len()
+            );
+        }
+        Ok(CapabilityOutput::text(out))
     }
 }
 
@@ -796,6 +867,54 @@ fn ensure_bot_skill_allowed(
     }
 }
 
+fn summarize_mounted_policy(policy: &BotPolicy) -> (Value, Value) {
+    let groups = if policy.is_unrestricted_capabilities() {
+        json!("all")
+    } else if policy.layers.len() == 1
+        && let Some(layer) = policy.layers.get(MOUNT_POLICY_LAYER)
+        && let Some(PolicyRule::AllowOnly { allow, deny }) = &layer.capabilities
+        && deny.is_empty()
+        && allow
+            .iter()
+            .all(|sel| matches!(sel, CapabilitySelector::Group(_)))
+    {
+        let names: Vec<&str> = allow
+            .iter()
+            .filter_map(|sel| match sel {
+                CapabilitySelector::Group(g) if g != KERNEL_GROUP_NAME => Some(g.as_str()),
+                _ => None,
+            })
+            .collect();
+        json!(names)
+    } else {
+        json!("custom_policy")
+    };
+
+    let skills = if policy.is_unrestricted_skills() {
+        json!("all")
+    } else if policy.layers.len() == 1
+        && let Some(layer) = policy.layers.get(MOUNT_POLICY_LAYER)
+        && let Some(PolicyRule::AllowOnly { allow, deny }) = &layer.skills
+        && deny.is_empty()
+        && allow
+            .iter()
+            .all(|sel| matches!(sel, SkillSelector::Skill(_)))
+    {
+        let names: Vec<&str> = allow
+            .iter()
+            .filter_map(|sel| match sel {
+                SkillSelector::Skill(s) => Some(s.as_str()),
+                SkillSelector::Source(_) => None,
+            })
+            .collect();
+        json!(names)
+    } else {
+        json!("custom_policy")
+    };
+
+    (groups, skills)
+}
+
 fn multimodal_parts_schema(description: &str) -> Value {
     json!({
         "type": "array",
@@ -805,31 +924,34 @@ fn multimodal_parts_schema(description: &str) -> Value {
             "oneOf": [
                 {
                     "type": "object",
+                    "description": "Plain text or Markdown content (use for normal messages)",
                     "required": ["type", "text"],
                     "properties": {
                         "type": { "const": "text" },
-                        "text": { "type": "string" }
+                        "text": { "type": "string", "description": "UTF-8 message text" }
                     },
                     "additionalProperties": false
                 },
                 {
                     "type": "object",
+                    "description": "Reference to an existing stored file or media blob",
                     "required": ["type", "id", "mime"],
                     "properties": {
                         "type": { "const": "blob" },
-                        "id": { "type": "string" },
-                        "mime": { "type": "string" },
-                        "name": { "type": "string" }
+                        "id": { "type": "string", "description": "Existing blob ID" },
+                        "mime": { "type": "string", "description": "MIME type (e.g. 'image/png', 'application/pdf')" },
+                        "name": { "type": "string", "description": "Optional display filename" }
                     },
                     "additionalProperties": false
                 },
                 {
                     "type": "object",
+                    "description": "Structured JSON payload for specialized channel/extension data (prefer 'text' for normal messages)",
                     "required": ["type", "kind", "payload"],
                     "properties": {
                         "type": { "const": "data" },
-                        "kind": { "type": "string" },
-                        "payload": {}
+                        "kind": { "type": "string", "description": "Semantic data type tag" },
+                        "payload": { "description": "Arbitrary JSON payload" }
                     },
                     "additionalProperties": false
                 }

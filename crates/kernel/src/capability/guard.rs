@@ -168,7 +168,7 @@ impl StuckDetector {
         if !self.warned_in_current_loop {
             self.warned_in_current_loop = true;
             return StuckVerdict::Warn(format!(
-                "[kernel guardrail] Detected {effective_repeats} consecutive identical or oscillating capability calls without progress. Do not repeat the exact same call again; change strategy, inspect intermediate state, or report the blocker."
+                "<system_reminder>\nDetected {effective_repeats} consecutive identical or oscillating tool calls without progress. Do not repeat the exact same call again; change strategy, inspect intermediate state, or report the blocker.\n</system_reminder>"
             ));
         }
 

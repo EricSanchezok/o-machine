@@ -5,6 +5,7 @@
 //! Specialist `Bot` 4-zone physical `Context` projection and expired ephemeral `Blob` fallback.
 
 use proto::event::{Event, EventKind, Part};
+use serde_json::json;
 
 use crate::bot::prompt::compose_bot_system;
 use crate::cancel::CancelToken;
@@ -98,6 +99,15 @@ pub(crate) async fn build_bot_context(params: BotContextBuild<'_>) -> Result<(Co
             parts: dynamic_parts,
         });
     }
+
+    let snapshot_json = json!({
+        "now_utc": proto::time::format_utc_rfc3339_with_weekday(params.now_ms),
+    });
+    items.push(EventKind::User {
+        parts: vec![Part::text(format!(
+            "<runtime_snapshot>\n{snapshot_json}\n</runtime_snapshot>"
+        ))],
+    });
 
     for ev in params.initial_events {
         items.push(project_bot_event(ev.clone(), false, params.blobs).await);

@@ -32,7 +32,7 @@ impl ReadBlobCapability {
         Self {
             spec: CapabilitySpec {
                 name: KERNEL_CAPABILITY_READ_BLOB.to_owned(),
-                description: "Read a byte-bounded UTF-8 slice or reload a multimodal media asset (image/PDF/audio/video) from BlobStore"
+                description: "Read a byte-bounded UTF-8 slice or reload a stored media asset (image/PDF/audio/video) by blob ID"
                     .to_owned(),
                 params_schema: json!({
                     "type": "object",
@@ -93,7 +93,7 @@ impl Capability for ReadBlobCapability {
         }
         if is_opaque_binary_mime(&meta.mime) {
             return Ok(CapabilityOutput::text(format!(
-                "[binary blob id={id} mime={} total_bytes={}]",
+                "[binary blob id={id} mime={} total_bytes={}; transfer to a workspace via pull_blob or inspect with a specialist tool]",
                 meta.mime, meta.size_bytes
             )));
         }
@@ -182,14 +182,14 @@ async fn read_utf8_blob_slice(
                 Ok(prefix) => prefix,
                 Err(_) => {
                     return Ok(vec![Part::text(format!(
-                        "[binary blob id={id} mime={mime} total_bytes={total_bytes}]"
+                        "[binary blob id={id} mime={mime} total_bytes={total_bytes}; transfer to a workspace via pull_blob or inspect with a specialist tool]"
                     ))]);
                 }
             }
         }
         Err(_) => {
             return Ok(vec![Part::text(format!(
-                "[binary blob id={id} mime={mime} total_bytes={total_bytes}]"
+                "[binary blob id={id} mime={mime} total_bytes={total_bytes}; transfer to a workspace via pull_blob or inspect with a specialist tool]"
             ))]);
         }
     };
@@ -198,10 +198,16 @@ async fn read_utf8_blob_slice(
     let slice = &valid_str[..slice_len];
     let abs_start = fetch_start.saturating_add(u64::try_from(rel_start).unwrap_or(0));
     let abs_end = abs_start.saturating_add(u64::try_from(slice_len).unwrap_or(0));
+    let eof = abs_end >= total_bytes;
+    let header = if eof {
+        format!("[blob id={id} mime={mime} bytes={abs_start}..{abs_end}/{total_bytes} eof=true]")
+    } else {
+        format!(
+            "[blob id={id} mime={mime} bytes={abs_start}..{abs_end}/{total_bytes} eof=false next_offset={abs_end}]"
+        )
+    };
 
-    Ok(vec![Part::text(format!(
-        "[blob {id} utf8 bytes {abs_start}..{abs_end} of {total_bytes}]\n{slice}"
-    ))])
+    Ok(vec![Part::text(format!("{header}\n{slice}"))])
 }
 
 /// Offloads any `Part::Text` or serialized `Part::Data` exceeding `max_inline_bytes` into ephemeral

@@ -518,13 +518,20 @@ async fn skill_bot_read_skill_enforces_policy_hard_gates() -> TestResult {
 
     let results = collect_bot_cap_results(&h, &restricted.id).await?;
     assert_eq!(results.len(), 3);
+    let (ok0, ok1, ok2) = (!results[0].1, !results[1].1, results[2].1);
     assert!(
-        !results[0].1
-            && results[0].2.contains("Main guide")
-            && results[0].2.contains("references/api.md")
+        ok0 && results[0]
+            .2
+            .starts_with("[skill name=public-doc path=SKILL.md ")
     );
-    assert!(!results[1].1 && results[1].2.contains("GET /health"));
-    assert!(results[2].1 && results[2].2.contains("not permitted"));
+    assert!(results[0].2.contains("\nfiles: ") && results[0].2.contains("Main guide"));
+    assert!(
+        ok1 && results[1]
+            .2
+            .starts_with("[skill name=public-doc path=references/api.md ")
+    );
+    assert!(!results[1].2.contains("\nfiles: ") && results[1].2.contains("GET /health"));
+    assert!(ok2 && results[2].2.contains("not permitted"));
     assert!(h.kernel.skills().get("secret-ops").is_some());
     Ok(())
 }
