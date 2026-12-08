@@ -118,6 +118,20 @@ async fn anthropic_injects_cache_breakpoints_materializes_pdf_and_preserves_thin
     let req_json = recorded[0].json_body()?;
     assert_eq!(req_json["system"][0]["cache_control"]["type"], "ephemeral");
     assert_eq!(req_json["tools"][0]["cache_control"]["type"], "ephemeral");
+    // Rolling messages cache breakpoints: stable penultimate assistant text (skipping thinking)
+    // plus final user tool_result block, totaling <= 4 breakpoints overall.
+    assert!(req_json["messages"][1]["content"][0]["cache_control"].is_null());
+    assert_eq!(
+        req_json["messages"][1]["content"][1]["cache_control"]["type"],
+        "ephemeral"
+    );
+    assert!(req_json["messages"][2]["content"][0]["cache_control"].is_null());
+    assert_eq!(
+        req_json["messages"][2]["content"][1]["cache_control"]["type"],
+        "ephemeral"
+    );
+    assert!(req_json["messages"][0]["content"][0]["cache_control"].is_null());
+    assert!(req_json["messages"][0]["content"][1]["cache_control"].is_null());
     assert_eq!(req_json["messages"][0]["content"][1]["type"], "document");
     assert_eq!(
         req_json["messages"][0]["content"][1]["source"]["media_type"],
@@ -432,5 +446,127 @@ async fn anthropic_records_args_parse_error_and_replays_valid_empty_object_input
     let replay = server.recorded()[1].json_body()?;
     assert_eq!(replay["messages"][1]["content"][0]["input"], json!({}));
     assert_eq!(replay["messages"][1]["content"][1]["input"], json!({}));
+    Ok(())
+}
+
+fn count_cache_control_blocks(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::Array(items) => items.iter().map(count_cache_control_blocks).sum(),
+        serde_json::Value::Object(map) => {
+            let own = usize::from(map.contains_key("cache_control"));
+            own + map.values().map(count_cache_control_blocks).sum::<usize>()
+        }
+        _ => 0,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn anthropic_rolling_cache_skips_thinking_and_empty_text_within_four_breakpoints()
+-> TestResult {
+    let ok_sse = [
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"ok\"}}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+    ];
+    let server =
+        MockServer::start(vec![MockResponse::sse(&ok_sse), MockResponse::sse(&ok_sse)]).await?;
+
+    let mut cfg = OracleConfig::default();
+    cfg.providers.insert(
+        "anthropic".to_owned(),
+        ProviderConfig::new(WireProtocol::Anthropic, server.url(), Some("k".to_owned())),
+    );
+    let router = OracleRouter::new(cfg)?;
+    let blobs = InMemoryBlobStore::new();
+    let cancel = CancelToken::new();
+    let caps = vec![CapabilitySpec {
+        name: "send".to_owned(),
+        description: "Send reply".to_owned(),
+        params_schema: json!({"type":"object"}),
+        locks: Vec::new(),
+        interrupt_policy: InterruptPolicy::Cancel,
+    }];
+
+    // Case 1: Penultimate assistant contains ONLY thinking (not cacheable); rolling breakpoint
+    // falls back to earlier user message while trailing user skips empty trailing text part.
+    let ctx_thinking_only = Context {
+        system: vec![Part::text("Static system")],
+        items: vec![
+            EventKind::User {
+                parts: vec![Part::text("earlier turn")],
+            },
+            EventKind::Assistant(AssistantTurn {
+                parts: Vec::new(),
+                reasoning: vec![ReasoningBlock {
+                    text: Some("only thought".to_owned()),
+                    signature: Some("sig_only".to_owned()),
+                }],
+                calls: Vec::new(),
+            }),
+            EventKind::User {
+                parts: vec![Part::text("current turn"), Part::text("")],
+            },
+        ],
+    };
+    let _ = router
+        .infer(
+            InferRequest {
+                model: "anthropic/claude-sonnet-4-6",
+                context: &ctx_thinking_only,
+                capabilities: &caps,
+                temperature: None,
+                max_tokens: None,
+                reasoning_effort: None,
+                extra: None,
+            },
+            &blobs,
+            &cancel,
+            &|_| {},
+        )
+        .await?;
+
+    let body1 = server.recorded()[0].json_body()?;
+    assert_eq!(count_cache_control_blocks(&body1), 4);
+    assert!(body1["messages"][1]["content"][0]["cache_control"].is_null());
+    assert_eq!(
+        body1["messages"][0]["content"][0]["cache_control"]["type"],
+        "ephemeral"
+    );
+    assert_eq!(
+        body1["messages"][2]["content"][0]["cache_control"]["type"],
+        "ephemeral"
+    );
+    assert!(body1["messages"][2]["content"][1]["cache_control"].is_null());
+
+    // Case 2: Single-message context places exactly 1 message breakpoint (3 total with system+tools).
+    let ctx_single = Context {
+        system: vec![Part::text("Static system")],
+        items: vec![EventKind::User {
+            parts: vec![Part::text("hello")],
+        }],
+    };
+    let _ = router
+        .infer(
+            InferRequest {
+                model: "anthropic/claude-sonnet-4-6",
+                context: &ctx_single,
+                capabilities: &caps,
+                temperature: None,
+                max_tokens: None,
+                reasoning_effort: None,
+                extra: None,
+            },
+            &blobs,
+            &cancel,
+            &|_| {},
+        )
+        .await?;
+
+    let body2 = server.recorded()[1].json_body()?;
+    assert_eq!(count_cache_control_blocks(&body2), 3);
+    assert_eq!(
+        body2["messages"][0]["content"][0]["cache_control"]["type"],
+        "ephemeral"
+    );
     Ok(())
 }

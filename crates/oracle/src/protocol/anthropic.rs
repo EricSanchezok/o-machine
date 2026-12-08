@@ -3,7 +3,8 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Anthropic Messages API (`/messages`) streaming protocol driver featuring explicit `Zone 0`
-//! prompt-cache breakpoints, extended-thinking signature replay, and native image/PDF blocks.
+//! and rolling `messages` prompt-cache breakpoints (`<= 4` total), extended-thinking signature
+//! replay, and native image/PDF blocks.
 
 use std::collections::BTreeMap;
 
@@ -26,6 +27,49 @@ use crate::media::{RequestMediaPlan, ResolvedPart, encode_base64};
 use crate::sse::SseEvent;
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
+const MAX_ANTHROPIC_CACHE_BREAKPOINTS: usize = 4;
+
+fn is_cacheable_message_block(block: &Value) -> bool {
+    match block.get("type").and_then(Value::as_str) {
+        Some("text") => block
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|t| !t.is_empty()),
+        Some("image" | "document" | "tool_use" | "tool_result") => true,
+        // Anthropic rejects `cache_control` on `thinking` / `redacted_thinking` blocks.
+        _ => false,
+    }
+}
+
+fn attach_message_cache_breakpoint(message: &mut Value) -> bool {
+    let Some(blocks) = message.get_mut("content").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    for block in blocks.iter_mut().rev() {
+        if is_cacheable_message_block(block)
+            && let Some(map) = block.as_object_mut()
+        {
+            map.insert("cache_control".to_owned(), json!({ "type": "ephemeral" }));
+            return true;
+        }
+    }
+    false
+}
+
+/// Applies up to 2 rolling `ephemeral` cache breakpoints onto `messages` within `budget`:
+/// 1. The trailing cacheable message (intra-turn multi-step tool loop caching), and
+/// 2. The preceding cacheable message (stable cross-turn `Zone 2` prefix before ephemeral `Zone 3`).
+fn apply_rolling_message_cache_breakpoints(messages: &mut [Value], budget: usize) {
+    let mut remaining = budget.min(2);
+    for msg in messages.iter_mut().rev() {
+        if remaining == 0 {
+            break;
+        }
+        if attach_message_cache_breakpoint(msg) {
+            remaining -= 1;
+        }
+    }
+}
 
 fn build_anthropic_messages(items: &[EventKind], media: &RequestMediaPlan) -> Vec<Value> {
     let mut messages: Vec<(String, Vec<Value>)> = Vec::new();
@@ -75,7 +119,7 @@ pub(crate) fn build_request(
     }
     insert_header(&mut headers, "anthropic-version", ANTHROPIC_VERSION)?;
 
-    let wire_messages = build_anthropic_messages(&req.context.items, media);
+    let mut wire_messages = build_anthropic_messages(&req.context.items, media);
 
     let model_max_output =
         u32::try_from(target.model_spec.max_output_tokens.max(1024)).unwrap_or(u32::MAX);
@@ -94,14 +138,15 @@ pub(crate) fn build_request(
     let mut body = json!({
         "model": target.model_id,
         "max_tokens": max_tokens,
-        "messages": wire_messages,
         "stream": true,
     });
 
     if let Some(obj) = body.as_object_mut() {
+        let mut used_breakpoints = 0_usize;
         let system_text = concat_system_text(&req.context.system);
         if !system_text.is_empty() {
             // Mark static Zone 0 system prompt as an ephemeral KV-cache breakpoint.
+            used_breakpoints += 1;
             obj.insert(
                 "system".to_owned(),
                 json!([{
@@ -112,6 +157,7 @@ pub(crate) fn build_request(
             );
         }
         if !req.capabilities.is_empty() {
+            used_breakpoints += 1;
             let last_idx = req.capabilities.len() - 1;
             let tools: Vec<Value> = req
                 .capabilities
@@ -133,6 +179,9 @@ pub(crate) fn build_request(
                 .collect();
             obj.insert("tools".to_owned(), Value::Array(tools));
         }
+        let message_budget = MAX_ANTHROPIC_CACHE_BREAKPOINTS.saturating_sub(used_breakpoints);
+        apply_rolling_message_cache_breakpoints(&mut wire_messages, message_budget);
+        obj.insert("messages".to_owned(), Value::Array(wire_messages));
         if let Some(budget) = thinking_budget {
             obj.insert(
                 "thinking".to_owned(),
