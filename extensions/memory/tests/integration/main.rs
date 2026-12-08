@@ -931,7 +931,7 @@ async fn verify_bot_forget_denied_and_operator_forget(
             meta: serde_json::Map::new(),
         })
         .await?;
-    let fg_events = h.wait_foreground_turns(4).await?;
+    let fg_events = h.wait_foreground_turns(5).await?;
     let (bad_err, bad_msg) =
         find_cap_result(&fg_events, "fg_recall_bad_date").ok_or("missing fg_recall_bad_date")?;
     assert!(bad_err && bad_msg.contains("[invalid_argument]"));
