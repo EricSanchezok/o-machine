@@ -1,0 +1,828 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Pure safe-Rust ONNX Runtime (`ort`) + Hugging Face `tokenizers` implementations of [`Embedder`]
+//! and [`Reranker`]:
+//! - [`LocalOnnxEmbedder`]: `Xenova/multilingual-e5-small` INT8 (`384`-dim, strict `"query: "` /
+//!   `"passage: "` prefixes, attention-masked mean pooling, L2 unit normalization).
+//! - [`LocalOnnxReranker`]: `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1` INT8 (pair tokenization,
+//!   logit extraction, numerically stable logistic sigmoid `[0.0, 1.0]`).
+
+use std::num::NonZeroUsize;
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+
+use async_trait::async_trait;
+use ort::session::Session;
+use ort::session::builder::GraphOptimizationLevel;
+use ort::value::Tensor;
+use tokenizers::{
+    EncodeInput, PaddingDirection, PaddingParams, PaddingStrategy, Tokenizer, TruncationParams,
+};
+use tracing::info;
+
+use crate::config::MemoryRuntimeConfig;
+use crate::contract::{EmbedderMode, MemoryError, ProviderStatus, RerankerMode, Result};
+use crate::embed::{Embedder, Reranker, l2_normalize};
+use crate::model::hub::CachedModelPaths;
+use crate::model::{
+    E5_SMALL_DIM, E5_SMALL_INT8_BUNDLE, MMARCO_MINILM_INT8_BUNDLE, ModelBundleSpec,
+};
+use crate::util::truncate_utf8_bytes;
+
+const MAX_SEQUENCE_LENGTH: usize = 512;
+const MAX_ONNX_INPUT_BYTES: usize = 4_096;
+const INFERENCE_BATCH_SIZE: usize = 16;
+
+static SHARED_ORT_INIT: OnceLock<()> = OnceLock::new();
+
+#[derive(Debug)]
+enum OnnxProviderState<T> {
+    Disabled,
+    PendingDownload,
+    Loading,
+    Ready(Arc<T>),
+    Unavailable { reason: String },
+}
+
+impl<T> OnnxProviderState<T> {
+    fn to_provider_status(&self) -> ProviderStatus {
+        match self {
+            Self::Disabled => ProviderStatus::Disabled,
+            Self::PendingDownload => ProviderStatus::PendingDownload,
+            Self::Loading => ProviderStatus::Loading,
+            Self::Ready(_) => ProviderStatus::Ready,
+            Self::Unavailable { reason } => ProviderStatus::Unavailable {
+                reason: reason.clone(),
+            },
+        }
+    }
+}
+
+struct LoadedEmbedder {
+    session: Mutex<Session>,
+    tokenizer: Tokenizer,
+    has_token_type_ids: bool,
+    dim: usize,
+}
+
+impl std::fmt::Debug for LoadedEmbedder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoadedEmbedder")
+            .field("dim", &self.dim)
+            .field("has_token_type_ids", &self.has_token_type_ids)
+            .finish_non_exhaustive()
+    }
+}
+
+struct LoadedReranker {
+    session: Mutex<Session>,
+    tokenizer: Tokenizer,
+    has_token_type_ids: bool,
+}
+
+impl std::fmt::Debug for LoadedReranker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoadedReranker")
+            .field("has_token_type_ids", &self.has_token_type_ids)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Local CPU INT8 ONNX dense text embedder (`intfloat/multilingual-e5-small`).
+#[derive(Debug)]
+pub struct LocalOnnxEmbedder {
+    bundle: &'static ModelBundleSpec,
+    dim: usize,
+    state: Arc<RwLock<OnnxProviderState<LoadedEmbedder>>>,
+}
+
+impl LocalOnnxEmbedder {
+    /// Constructs a [`LocalOnnxEmbedder`] bound to [`E5_SMALL_INT8_BUNDLE`] (`384`-dim).
+    #[must_use]
+    pub fn new(mode: EmbedderMode) -> Self {
+        Self::with_bundle(&E5_SMALL_INT8_BUNDLE, E5_SMALL_DIM, mode)
+    }
+
+    /// Constructs a [`LocalOnnxEmbedder`] bound to an explicit [`ModelBundleSpec`] and `dim`.
+    #[must_use]
+    pub fn with_bundle(bundle: &'static ModelBundleSpec, dim: usize, mode: EmbedderMode) -> Self {
+        let initial = match mode {
+            EmbedderMode::Disabled => OnnxProviderState::Disabled,
+            EmbedderMode::LocalOnnx => OnnxProviderState::PendingDownload,
+        };
+        Self {
+            bundle,
+            dim,
+            state: Arc::new(RwLock::new(initial)),
+        }
+    }
+
+    /// Returns the pinned [`ModelBundleSpec`] backing this embedder.
+    #[inline]
+    #[must_use]
+    pub const fn bundle(&self) -> &'static ModelBundleSpec {
+        self.bundle
+    }
+
+    /// Transitions to [`ProviderStatus::PendingDownload`] unless currently [`ProviderStatus::Disabled`].
+    #[must_use]
+    pub fn try_set_pending_download(&self) -> bool {
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(*guard, OnnxProviderState::Disabled) {
+            return false;
+        }
+        *guard = OnnxProviderState::PendingDownload;
+        true
+    }
+
+    /// Transitions to [`ProviderStatus::Loading`] unless currently [`ProviderStatus::Disabled`].
+    #[must_use]
+    pub fn try_set_loading(&self) -> bool {
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(*guard, OnnxProviderState::Disabled) {
+            return false;
+        }
+        *guard = OnnxProviderState::Loading;
+        true
+    }
+
+    /// Records a non-fatal load/download failure unless currently [`ProviderStatus::Disabled`].
+    pub fn try_set_unavailable(&self, reason: impl Into<String>) -> bool {
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(*guard, OnnxProviderState::Disabled) {
+            return false;
+        }
+        *guard = OnnxProviderState::Unavailable {
+            reason: reason.into(),
+        };
+        true
+    }
+
+    /// Disables the embedder and drops any loaded ONNX session to reclaim memory immediately.
+    pub fn unload_disabled(&self) {
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = OnnxProviderState::Disabled;
+    }
+
+    /// Loads tokenizer and ONNX session from verified `paths` on a blocking thread and transitions
+    /// to [`ProviderStatus::Ready`] (unless concurrently disabled via hot config).
+    pub async fn load_from_paths(&self, paths: CachedModelPaths) -> Result<()> {
+        if !self.try_set_loading() {
+            return Ok(());
+        }
+        let expected_dim = self.dim;
+        let model_id = self.bundle.model_id;
+
+        let loaded = tokio::task::spawn_blocking(move || {
+            let tokenizer = load_configured_tokenizer(&paths.tokenizer_path, MAX_SEQUENCE_LENGTH)?;
+            let session = build_cpu_session(&paths.model_path)?;
+            let has_token_type_ids = session.inputs.iter().any(|o| o.name == "token_type_ids");
+            Ok::<LoadedEmbedder, MemoryError>(LoadedEmbedder {
+                session: Mutex::new(session),
+                tokenizer,
+                has_token_type_ids,
+                dim: expected_dim,
+            })
+        })
+        .await
+        .map_err(|err| MemoryError::Embedder(format!("embedder load task panicked: {err}")))??;
+
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(*guard, OnnxProviderState::Disabled) {
+            return Ok(());
+        }
+        *guard = OnnxProviderState::Ready(Arc::new(loaded));
+        info!(
+            model = model_id,
+            dim = expected_dim,
+            "local ONNX embedder ready"
+        );
+        Ok(())
+    }
+
+    fn loaded(&self) -> Option<Arc<LoadedEmbedder>> {
+        let guard = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &*guard {
+            OnnxProviderState::Ready(inner) => Some(Arc::clone(inner)),
+            _ => None,
+        }
+    }
+}
+
+#[async_trait]
+impl Embedder for LocalOnnxEmbedder {
+    fn model_id(&self) -> &str {
+        self.bundle.model_id
+    }
+
+    fn dim(&self) -> usize {
+        self.dim
+    }
+
+    fn status(&self) -> ProviderStatus {
+        self.state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .to_provider_status()
+    }
+
+    fn apply_config(&self, config: &MemoryRuntimeConfig) {
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match config.embedder {
+            EmbedderMode::Disabled => *guard = OnnxProviderState::Disabled,
+            EmbedderMode::LocalOnnx => {
+                if matches!(*guard, OnnxProviderState::Disabled) {
+                    *guard = OnnxProviderState::PendingDownload;
+                }
+            }
+        }
+    }
+
+    async fn embed_query(&self, text: &str) -> Result<Option<Vec<f32>>> {
+        let Some(loaded) = self.loaded() else {
+            return Ok(None);
+        };
+        let bounded = truncate_utf8_bytes(text.trim(), MAX_ONNX_INPUT_BYTES);
+        let prefixed = format!("query: {bounded}");
+        let vectors = tokio::task::spawn_blocking(move || embed_batch_sync(&loaded, &[prefixed]))
+            .await
+            .map_err(|err| MemoryError::Embedder(format!("embed_query task failed: {err}")))??;
+        Ok(vectors.into_iter().next())
+    }
+
+    async fn embed_passages(&self, texts: &[String]) -> Result<Vec<Option<Vec<f32>>>> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(loaded) = self.loaded() else {
+            return Ok(vec![None; texts.len()]);
+        };
+
+        let mut results: Vec<Option<Vec<f32>>> = Vec::with_capacity(texts.len());
+        for chunk in texts.chunks(INFERENCE_BATCH_SIZE) {
+            let prefixed: Vec<String> = chunk
+                .iter()
+                .map(|t| {
+                    format!(
+                        "passage: {}",
+                        truncate_utf8_bytes(t.trim(), MAX_ONNX_INPUT_BYTES)
+                    )
+                })
+                .collect();
+            let loaded_chunk = Arc::clone(&loaded);
+            let batch_vecs =
+                tokio::task::spawn_blocking(move || embed_batch_sync(&loaded_chunk, &prefixed))
+                    .await
+                    .map_err(|err| {
+                        MemoryError::Embedder(format!("embed_passages task failed: {err}"))
+                    })??;
+            results.extend(batch_vecs.into_iter().map(Some));
+        }
+        Ok(results)
+    }
+}
+
+/// Local CPU INT8 ONNX multilingual cross-encoder reranker (`mmarco-mMiniLMv2-L12-H384-v1`).
+#[derive(Debug)]
+pub struct LocalOnnxReranker {
+    bundle: &'static ModelBundleSpec,
+    state: Arc<RwLock<OnnxProviderState<LoadedReranker>>>,
+}
+
+impl LocalOnnxReranker {
+    /// Constructs a [`LocalOnnxReranker`] bound to [`MMARCO_MINILM_INT8_BUNDLE`].
+    #[must_use]
+    pub fn new(mode: RerankerMode) -> Self {
+        Self::with_bundle(&MMARCO_MINILM_INT8_BUNDLE, mode)
+    }
+
+    /// Constructs a [`LocalOnnxReranker`] bound to an explicit [`ModelBundleSpec`].
+    #[must_use]
+    pub fn with_bundle(bundle: &'static ModelBundleSpec, mode: RerankerMode) -> Self {
+        let initial = match mode {
+            RerankerMode::Disabled => OnnxProviderState::Disabled,
+            RerankerMode::LocalOnnx => OnnxProviderState::PendingDownload,
+        };
+        Self {
+            bundle,
+            state: Arc::new(RwLock::new(initial)),
+        }
+    }
+
+    /// Returns the pinned [`ModelBundleSpec`] backing this reranker.
+    #[inline]
+    #[must_use]
+    pub const fn bundle(&self) -> &'static ModelBundleSpec {
+        self.bundle
+    }
+
+    /// Transitions to [`ProviderStatus::PendingDownload`] unless currently [`ProviderStatus::Disabled`].
+    #[must_use]
+    pub fn try_set_pending_download(&self) -> bool {
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(*guard, OnnxProviderState::Disabled) {
+            return false;
+        }
+        *guard = OnnxProviderState::PendingDownload;
+        true
+    }
+
+    /// Transitions to [`ProviderStatus::Loading`] unless currently [`ProviderStatus::Disabled`].
+    #[must_use]
+    pub fn try_set_loading(&self) -> bool {
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(*guard, OnnxProviderState::Disabled) {
+            return false;
+        }
+        *guard = OnnxProviderState::Loading;
+        true
+    }
+
+    /// Records a non-fatal load/download failure unless currently [`ProviderStatus::Disabled`].
+    pub fn try_set_unavailable(&self, reason: impl Into<String>) -> bool {
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(*guard, OnnxProviderState::Disabled) {
+            return false;
+        }
+        *guard = OnnxProviderState::Unavailable {
+            reason: reason.into(),
+        };
+        true
+    }
+
+    /// Disables the reranker and drops any loaded ONNX session to reclaim memory immediately.
+    pub fn unload_disabled(&self) {
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = OnnxProviderState::Disabled;
+    }
+
+    /// Loads tokenizer and ONNX session from verified `paths` on a blocking thread and transitions
+    /// to [`ProviderStatus::Ready`] (unless concurrently disabled via hot config).
+    pub async fn load_from_paths(&self, paths: CachedModelPaths) -> Result<()> {
+        if !self.try_set_loading() {
+            return Ok(());
+        }
+        let model_id = self.bundle.model_id;
+
+        let loaded = tokio::task::spawn_blocking(move || {
+            let tokenizer = load_configured_tokenizer(&paths.tokenizer_path, MAX_SEQUENCE_LENGTH)?;
+            let session = build_cpu_session(&paths.model_path)?;
+            let has_token_type_ids = session.inputs.iter().any(|o| o.name == "token_type_ids");
+            Ok::<LoadedReranker, MemoryError>(LoadedReranker {
+                session: Mutex::new(session),
+                tokenizer,
+                has_token_type_ids,
+            })
+        })
+        .await
+        .map_err(|err| MemoryError::Embedder(format!("reranker load task panicked: {err}")))??;
+
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(*guard, OnnxProviderState::Disabled) {
+            return Ok(());
+        }
+        *guard = OnnxProviderState::Ready(Arc::new(loaded));
+        info!(model = model_id, "local ONNX reranker ready");
+        Ok(())
+    }
+
+    fn loaded(&self) -> Option<Arc<LoadedReranker>> {
+        let guard = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &*guard {
+            OnnxProviderState::Ready(inner) => Some(Arc::clone(inner)),
+            _ => None,
+        }
+    }
+}
+
+#[async_trait]
+impl Reranker for LocalOnnxReranker {
+    fn model_id(&self) -> &str {
+        self.bundle.model_id
+    }
+
+    fn status(&self) -> ProviderStatus {
+        self.state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .to_provider_status()
+    }
+
+    fn apply_config(&self, config: &MemoryRuntimeConfig) {
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if config.embedder == EmbedderMode::Disabled || config.reranker == RerankerMode::Disabled {
+            *guard = OnnxProviderState::Disabled;
+        } else if matches!(*guard, OnnxProviderState::Disabled) {
+            *guard = OnnxProviderState::PendingDownload;
+        }
+    }
+
+    async fn score_pairs(&self, query: &str, passages: &[&str]) -> Result<Option<Vec<f32>>> {
+        let Some(loaded) = self.loaded() else {
+            return Ok(None);
+        };
+        if passages.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+
+        let query_owned = truncate_utf8_bytes(query.trim(), MAX_ONNX_INPUT_BYTES).to_owned();
+        let mut scores = Vec::with_capacity(passages.len());
+        for chunk in passages.chunks(INFERENCE_BATCH_SIZE) {
+            let pairs: Vec<(String, String)> = chunk
+                .iter()
+                .map(|p| {
+                    (
+                        query_owned.clone(),
+                        truncate_utf8_bytes(p.trim(), MAX_ONNX_INPUT_BYTES).to_owned(),
+                    )
+                })
+                .collect();
+            let loaded_chunk = Arc::clone(&loaded);
+            let chunk_scores =
+                tokio::task::spawn_blocking(move || score_pairs_batch_sync(&loaded_chunk, &pairs))
+                    .await
+                    .map_err(|err| {
+                        MemoryError::Embedder(format!("score_pairs task failed: {err}"))
+                    })??;
+            scores.extend(chunk_scores);
+        }
+        Ok(Some(scores))
+    }
+}
+
+/// Applies attention-masked mean pooling followed by L2 unit normalization over a flattened
+/// `[batch, seq_len, dim]` transformer `last_hidden_state` buffer.
+#[allow(clippy::cast_precision_loss)]
+pub fn mean_pool_and_normalize(
+    hidden: &[f32],
+    attention_mask: &[i64],
+    batch: usize,
+    seq_len: usize,
+    dim: usize,
+) -> Result<Vec<Vec<f32>>> {
+    if batch == 0 || seq_len == 0 || dim == 0 {
+        return Err(MemoryError::Embedder(
+            "mean_pool_and_normalize requires non-zero batch, seq_len, and dim".to_owned(),
+        ));
+    }
+    let expected_hidden = batch
+        .checked_mul(seq_len)
+        .and_then(|v| v.checked_mul(dim))
+        .ok_or_else(|| MemoryError::Embedder("hidden tensor shape overflow".to_owned()))?;
+    let expected_mask = batch
+        .checked_mul(seq_len)
+        .ok_or_else(|| MemoryError::Embedder("attention mask shape overflow".to_owned()))?;
+    if hidden.len() != expected_hidden || attention_mask.len() != expected_mask {
+        return Err(MemoryError::Embedder(format!(
+            "tensor length mismatch: hidden={} (expected {expected_hidden}), mask={} (expected {expected_mask})",
+            hidden.len(),
+            attention_mask.len()
+        )));
+    }
+
+    let mut out = Vec::with_capacity(batch);
+    for b in 0..batch {
+        let mut pooled = vec![0.0_f32; dim];
+        let mut mask_sum: f32 = 0.0;
+        let mask_row = b * seq_len;
+        for t in 0..seq_len {
+            if attention_mask[mask_row + t] <= 0 {
+                continue;
+            }
+            mask_sum += 1.0;
+            let base = (mask_row + t) * dim;
+            for d in 0..dim {
+                pooled[d] += hidden[base + d];
+            }
+        }
+        let denom = mask_sum.max(1.0);
+        for v in &mut pooled {
+            *v /= denom;
+        }
+        if !l2_normalize(&mut pooled) {
+            return Err(MemoryError::Embedder(
+                "pooled embedding vector collapsed to zero norm".to_owned(),
+            ));
+        }
+        out.push(pooled);
+    }
+    Ok(out)
+}
+
+/// Converts a raw cross-encoder logit into a calibrated `[0.0, 1.0]` relevance probability using a
+/// numerically stable logistic sigmoid.
+#[inline]
+#[must_use]
+pub fn sigmoid_score(logit: f32) -> f32 {
+    if !logit.is_finite() {
+        return 0.0;
+    }
+    let prob = if logit >= 0.0 {
+        1.0 / (1.0 + (-logit).exp())
+    } else {
+        let exp = logit.exp();
+        exp / (1.0 + exp)
+    };
+    prob.clamp(0.0, 1.0)
+}
+
+/// Extracts one scalar relevance logit per pair from a cross-encoder output tensor of shape
+/// `[batch]`, `[batch, 1]`, or `[batch, 2]` (positive class index `1`).
+pub fn extract_reranker_logits(shape: &[i64], data: &[f32], batch: usize) -> Result<Vec<f32>> {
+    if batch == 0 {
+        return Ok(Vec::new());
+    }
+    match shape {
+        [b] if usize::try_from(*b).ok() == Some(batch) && data.len() == batch => Ok(data.to_vec()),
+        [b, cols] if usize::try_from(*b).ok() == Some(batch) => {
+            let num_cols = usize::try_from(*cols).unwrap_or(0);
+            if num_cols == 0 || data.len() != batch.saturating_mul(num_cols) {
+                return Err(MemoryError::Embedder(format!(
+                    "unexpected reranker output shape {shape:?} for batch {batch}"
+                )));
+            }
+            let col_idx = usize::from(num_cols != 1);
+            Ok((0..batch).map(|i| data[i * num_cols + col_idx]).collect())
+        }
+        _ => Err(MemoryError::Embedder(format!(
+            "unsupported reranker output shape {shape:?} (expected [{batch}] or [{batch}, 1|2])"
+        ))),
+    }
+}
+
+fn ensure_ort_initialized() {
+    SHARED_ORT_INIT.get_or_init(|| {
+        let _ = ort::init()
+            .with_name("om-ext-memory")
+            .with_telemetry(false)
+            .commit();
+    });
+}
+
+fn build_cpu_session(model_path: &Path) -> Result<Session> {
+    ensure_ort_initialized();
+    let intra_threads = default_intra_threads();
+    let builder = Session::builder()
+        .map_err(|err| MemoryError::Embedder(format!("create ORT session builder: {err}")))?
+        .with_optimization_level(GraphOptimizationLevel::Level3)
+        .map_err(|err| MemoryError::Embedder(format!("set ORT optimization level: {err}")))?
+        .with_intra_threads(intra_threads)
+        .map_err(|err| MemoryError::Embedder(format!("set ORT intra threads: {err}")))?
+        .with_inter_threads(1)
+        .map_err(|err| MemoryError::Embedder(format!("set ORT inter threads: {err}")))?;
+    builder.commit_from_file(model_path).map_err(|err| {
+        MemoryError::Embedder(format!("load ONNX model '{}': {err}", model_path.display()))
+    })
+}
+
+fn load_configured_tokenizer(path: &Path, max_length: usize) -> Result<Tokenizer> {
+    let mut tokenizer = Tokenizer::from_file(path).map_err(|err| {
+        MemoryError::Embedder(format!("load tokenizer '{}': {err}", path.display()))
+    })?;
+    tokenizer
+        .with_truncation(Some(TruncationParams {
+            max_length,
+            ..TruncationParams::default()
+        }))
+        .map_err(|err| MemoryError::Embedder(format!("configure tokenizer truncation: {err}")))?;
+
+    let (pad_id, pad_token) = if let Some(id) = tokenizer.token_to_id("<pad>") {
+        (id, "<pad>".to_owned())
+    } else if let Some(id) = tokenizer.token_to_id("[PAD]") {
+        (id, "[PAD]".to_owned())
+    } else {
+        (1, "<pad>".to_owned())
+    };
+    tokenizer.with_padding(Some(PaddingParams {
+        strategy: PaddingStrategy::BatchLongest,
+        direction: PaddingDirection::Right,
+        pad_to_multiple_of: None,
+        pad_id,
+        pad_type_id: 0,
+        pad_token,
+    }));
+    Ok(tokenizer)
+}
+
+fn default_intra_threads() -> usize {
+    std::thread::available_parallelism()
+        .map_or(2, NonZeroUsize::get)
+        .clamp(1, 4)
+}
+
+struct EncodedBatchTensors {
+    batch: usize,
+    seq_len: usize,
+    input_ids: Vec<i64>,
+    attention_mask: Vec<i64>,
+    token_type_ids: Option<Vec<i64>>,
+}
+
+fn encode_tensors_from_encodings(
+    encodings: &[tokenizers::Encoding],
+    include_token_type_ids: bool,
+) -> Result<EncodedBatchTensors> {
+    let batch = encodings.len();
+    let seq_len = encodings.first().map_or(0, |e| e.get_ids().len());
+    if batch == 0 || seq_len == 0 {
+        return Err(MemoryError::Embedder(
+            "tokenizer produced empty token sequence".to_owned(),
+        ));
+    }
+
+    let total = batch * seq_len;
+    let mut input_ids = Vec::with_capacity(total);
+    let mut attention_mask = Vec::with_capacity(total);
+    let mut token_type_ids = include_token_type_ids.then(|| Vec::with_capacity(total));
+
+    for enc in encodings {
+        if enc.get_ids().len() != seq_len {
+            return Err(MemoryError::Embedder(
+                "padded tokenizer batch produced mismatched sequence lengths".to_owned(),
+            ));
+        }
+        input_ids.extend(enc.get_ids().iter().map(|&id| i64::from(id)));
+        attention_mask.extend(enc.get_attention_mask().iter().map(|&m| i64::from(m)));
+        if let Some(ref mut tt) = token_type_ids {
+            tt.extend(enc.get_type_ids().iter().map(|&t| i64::from(t)));
+        }
+    }
+
+    Ok(EncodedBatchTensors {
+        batch,
+        seq_len,
+        input_ids,
+        attention_mask,
+        token_type_ids,
+    })
+}
+
+fn embed_batch_sync(loaded: &LoadedEmbedder, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+    let inputs: Vec<EncodeInput<'_>> = texts
+        .iter()
+        .map(|t| EncodeInput::from(t.as_str()))
+        .collect();
+    let encodings = loaded
+        .tokenizer
+        .encode_batch(inputs, true)
+        .map_err(|err| MemoryError::Embedder(format!("tokenize embed batch: {err}")))?;
+
+    let EncodedBatchTensors {
+        batch,
+        seq_len,
+        input_ids,
+        attention_mask,
+        token_type_ids,
+    } = encode_tensors_from_encodings(&encodings, loaded.has_token_type_ids)?;
+
+    let ids_tensor = Tensor::from_array(([batch, seq_len], input_ids))
+        .map_err(|err| MemoryError::Embedder(format!("create input_ids tensor: {err}")))?;
+    let mask_tensor = Tensor::from_array(([batch, seq_len], attention_mask.clone()))
+        .map_err(|err| MemoryError::Embedder(format!("create attention_mask tensor: {err}")))?;
+
+    let mut ort_inputs = ort::inputs![
+        "input_ids" => ids_tensor,
+        "attention_mask" => mask_tensor,
+    ];
+    if let Some(tt_vec) = token_type_ids {
+        let tt_tensor = Tensor::from_array(([batch, seq_len], tt_vec))
+            .map_err(|err| MemoryError::Embedder(format!("create token_type_ids tensor: {err}")))?;
+        ort_inputs.push(("token_type_ids".into(), tt_tensor.into()));
+    }
+
+    let mut session = loaded
+        .session
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let outputs = session
+        .run(ort_inputs)
+        .map_err(|err| MemoryError::Embedder(format!("run ONNX embedder session: {err}")))?;
+
+    let primary = outputs
+        .get("last_hidden_state")
+        .or_else(|| (outputs.len() > 0).then(|| &outputs[0]))
+        .ok_or_else(|| {
+            MemoryError::Embedder("ONNX embedder produced no output tensor".to_owned())
+        })?;
+    let (shape, data) = primary
+        .try_extract_tensor::<f32>()
+        .map_err(|err| MemoryError::Embedder(format!("extract embedder output tensor: {err}")))?;
+
+    let shape_slice: &[i64] = shape;
+    if shape_slice.len() != 3 {
+        return Err(MemoryError::Embedder(format!(
+            "unexpected embedder output rank {} (expected 3D [batch, seq, dim])",
+            shape_slice.len()
+        )));
+    }
+    let out_dim = usize::try_from(shape_slice[2]).unwrap_or(0);
+    if out_dim != loaded.dim {
+        return Err(MemoryError::Embedder(format!(
+            "embedder output dim {out_dim} does not match expected {}",
+            loaded.dim
+        )));
+    }
+
+    mean_pool_and_normalize(data, &attention_mask, batch, seq_len, out_dim)
+}
+
+fn score_pairs_batch_sync(loaded: &LoadedReranker, pairs: &[(String, String)]) -> Result<Vec<f32>> {
+    let inputs: Vec<EncodeInput<'_>> = pairs
+        .iter()
+        .map(|(q, p)| EncodeInput::from((q.as_str(), p.as_str())))
+        .collect();
+    let encodings = loaded
+        .tokenizer
+        .encode_batch(inputs, true)
+        .map_err(|err| MemoryError::Embedder(format!("tokenize reranker batch: {err}")))?;
+
+    let EncodedBatchTensors {
+        batch,
+        seq_len,
+        input_ids,
+        attention_mask,
+        token_type_ids,
+    } = encode_tensors_from_encodings(&encodings, loaded.has_token_type_ids)?;
+
+    let ids_tensor = Tensor::from_array(([batch, seq_len], input_ids))
+        .map_err(|err| MemoryError::Embedder(format!("create reranker input_ids tensor: {err}")))?;
+    let mask_tensor = Tensor::from_array(([batch, seq_len], attention_mask)).map_err(|err| {
+        MemoryError::Embedder(format!("create reranker attention_mask tensor: {err}"))
+    })?;
+
+    let mut ort_inputs = ort::inputs![
+        "input_ids" => ids_tensor,
+        "attention_mask" => mask_tensor,
+    ];
+    if let Some(tt_vec) = token_type_ids {
+        let tt_tensor = Tensor::from_array(([batch, seq_len], tt_vec)).map_err(|err| {
+            MemoryError::Embedder(format!("create reranker token_type_ids tensor: {err}"))
+        })?;
+        ort_inputs.push(("token_type_ids".into(), tt_tensor.into()));
+    }
+
+    let mut session = loaded
+        .session
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let outputs = session
+        .run(ort_inputs)
+        .map_err(|err| MemoryError::Embedder(format!("run ONNX reranker session: {err}")))?;
+
+    let primary = outputs
+        .get("logits")
+        .or_else(|| (outputs.len() > 0).then(|| &outputs[0]))
+        .ok_or_else(|| {
+            MemoryError::Embedder("ONNX reranker produced no output tensor".to_owned())
+        })?;
+    let (shape, data) = primary
+        .try_extract_tensor::<f32>()
+        .map_err(|err| MemoryError::Embedder(format!("extract reranker output tensor: {err}")))?;
+
+    let logits = extract_reranker_logits(shape, data, batch)?;
+    Ok(logits.into_iter().map(sigmoid_score).collect())
+}

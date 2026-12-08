@@ -1,0 +1,420 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Live loopback `GatewayServer` end-to-end tests for the Phase 3 Cold Path `Dreamer`:
+//! 1. Reasoning-first conflict supersession (hypothetical rejected, explicit protected, real
+//!    update superseded & queryable via `include_historical = true`), reversible entity alias
+//!    consolidation, observation clustering, diff-gated `StaticSlot` projection (`Foreground` vs
+//!    `Bot` exposure isolation, `<= 8 KiB`), `memory.dream.completed` `SignalBus` broadcast,
+//!    `memory.models`, and `memory.export`.
+//! 2. `mode = sleep_only` deferred tape extraction executed cleanly on `memory.dream`.
+
+use std::error::Error;
+use std::sync::Arc;
+use std::time::Duration;
+
+use kernel::bot::BotSender;
+use kernel::capability::Caller;
+use kernel::signal::{SignalRecv, SignalSubscription};
+use om_ext_memory::{
+    EmbeddingCalibration, MemoryBackend as _, MemoryControlClient as _, MemoryDreamRequest,
+    MemoryExportRequest, MemoryKind, MemoryListRequest, MemoryMode, MemoryOrigin,
+    MemoryRuntimeConfig, RerankerMode, SIGNAL_DREAM_COMPLETED, WriteMemoryInput,
+};
+use proto::AgentExposure;
+use proto::control::TimelineSubmitRequest;
+use proto::event::{Part, Priority};
+use proto::runtime::MAX_SLOT_BYTES_PER_EXTENSION;
+use proto::signal::{CustomSignal, Signal, SignalFilter};
+use serde_json::json;
+use tempfile::tempdir;
+
+use crate::{ColdPromptRouter, MemoryE2eHarness};
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+async fn next_dream_signal(sub: &mut SignalSubscription) -> Result<CustomSignal, Box<dyn Error>> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err("timed out waiting for memory.dream.completed".into());
+        }
+        match tokio::time::timeout(remaining, sub.recv()).await? {
+            SignalRecv::Signal(sig) => {
+                if let Signal::Custom(custom) = sig.as_ref()
+                    && custom.name == SIGNAL_DREAM_COMPLETED
+                {
+                    return Ok((**custom).clone());
+                }
+            }
+            SignalRecv::Lagged { .. } => {}
+            SignalRecv::Closed => return Err("signal bus closed unexpectedly".into()),
+        }
+    }
+}
+
+fn cold_router() -> ColdPromptRouter {
+    Arc::new(|system: &str, user: &str| {
+        if system.contains("evaluating bi-temporal memory conflicts") {
+            if user.contains("Joked:") {
+                Ok(r#"{"reasoning":"Joke statement","is_hypothetical_or_question":true,"relation":"supersede"}"#.to_owned())
+            } else if user.contains("espresso every morning") && user.contains("pour-over") {
+                Ok(r#"{"reasoning":"Switched beverage preference","is_hypothetical_or_question":false,"relation":"supersede"}"#.to_owned())
+            } else {
+                Ok(r#"{"reasoning":"Compatible facts","is_hypothetical_or_question":false,"relation":"unrelated"}"#.to_owned())
+            }
+        } else if system.contains("consolidating canonical memory entities") {
+            Ok(
+                r#"{"reasoning":"Same project entity","same_entity":true,"canonical_id":""}"#
+                    .to_owned(),
+            )
+        } else if system.contains("synthesizing higher-order memory observations") {
+            Ok(r#"{"observation":"O-Machine prioritizes strict zero-unsafe Rust hygiene and deterministic gates.","tags":["rust","hygiene"],"entities":["O-Machine"],"confidence":0.95}"#.to_owned())
+        } else if system.contains("compiling a standing mental model") {
+            if user.contains("MODEL_SLUG: self_private") {
+                Ok("## Private Profile\n- Lives in Shanghai and leads O-Machine architecture.\n- Emergency contact is Mom.".to_owned())
+            } else {
+                Ok("## Standing Preferences\n- Drinks pour-over coffee every morning.\n- Prefers concise Rust engineering explanations.".to_owned())
+            }
+        } else {
+            Ok("{}".to_owned())
+        }
+    })
+}
+
+fn seed_write(
+    bank: &str,
+    content: &str,
+    origin: MemoryOrigin,
+    ts_ms: i64,
+    entities: &[&str],
+    tags: &[&str],
+) -> WriteMemoryInput {
+    WriteMemoryInput {
+        bank: bank.to_owned(),
+        kind: MemoryKind::Experience,
+        content: content.to_owned(),
+        tags: tags.iter().map(|s| (*s).to_owned()).collect(),
+        entities: entities.iter().map(|s| (*s).to_owned()).collect(),
+        origin,
+        source_actor: "foreground".to_owned(),
+        confidence: 0.9,
+        valid_from_ms: Some(ts_ms),
+        ingested_at_ms: ts_ms,
+        episode_id: None,
+        stream_key: None,
+        start_event_id: None,
+        end_event_id: None,
+        embedding: None,
+        calibration: EmbeddingCalibration::default(),
+    }
+}
+
+async fn seed_cold_path_memories(h: &MemoryE2eHarness, t0: i64) -> TestResult {
+    h.backend
+        .remember(seed_write(
+            "self/private",
+            "User lives in Shanghai and leads O-Machine architecture.",
+            MemoryOrigin::Explicit,
+            t0,
+            &["Shanghai"],
+            &["bio"],
+        ))
+        .await?;
+    h.backend
+        .remember(seed_write(
+            "self/private",
+            "Emergency contact is Mom.",
+            MemoryOrigin::Explicit,
+            t0 + 1_000,
+            &["Emergency Contact"],
+            &["family"],
+        ))
+        .await?;
+    h.backend
+        .remember(seed_write(
+            "self/private",
+            "Casual rumor about listing a coworker as emergency contact.",
+            MemoryOrigin::Extracted,
+            t0 + 2_000,
+            &["Emergency Contact"],
+            &["family"],
+        ))
+        .await?;
+    h.backend
+        .remember(seed_write(
+            "self/prefs",
+            "User drinks espresso every morning.",
+            MemoryOrigin::Extracted,
+            t0 + 3_000,
+            &["Coffee"],
+            &["preference"],
+        ))
+        .await?;
+    h.backend
+        .remember(seed_write(
+            "self/prefs",
+            "Joked: what if I only drank iced coffee in Antarctica?",
+            MemoryOrigin::Extracted,
+            t0 + 4_000,
+            &["Coffee"],
+            &["preference"],
+        ))
+        .await?;
+    h.backend
+        .remember(seed_write(
+            "self/prefs",
+            "User permanently switched from espresso to pour-over coffee.",
+            MemoryOrigin::Extracted,
+            t0 + 5_000,
+            &["Coffee"],
+            &["preference"],
+        ))
+        .await?;
+
+    for i in 0..3_i64 {
+        h.backend
+            .remember(seed_write(
+                "work/o-machine",
+                &format!("O-Machine engineering rule #{i}: zero unsafe and clippy -D warnings."),
+                MemoryOrigin::Extracted,
+                t0 + 6_000 + i * 1_000,
+                if i == 0 {
+                    &["O-Machine"]
+                } else {
+                    &["O-Machine core"]
+                },
+                &["rust"],
+            ))
+            .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn extension_plane_e2e_cold_dreamer_conflicts_slots_exposure_diff_gate_and_export()
+-> TestResult {
+    let dir = tempdir()?;
+    let cfg = MemoryRuntimeConfig {
+        mode: MemoryMode::Auto,
+        reranker: RerankerMode::Disabled,
+        cluster_min_items: 3,
+        ..MemoryRuntimeConfig::default()
+    };
+    let h = MemoryE2eHarness::start_with_full_pipeline(
+        dir.path(),
+        cfg,
+        Some(Duration::from_millis(60)),
+    )
+    .await?;
+    h.oracle.set_cold_router(cold_router());
+
+    let signals = h.admin.signals().list().await?;
+    assert!(signals.iter().any(|s| s.name == SIGNAL_DREAM_COMPLETED));
+    let mut sig_sub = h
+        .kernel
+        .signals()
+        .subscribe(SignalFilter::custom(["memory.*"]));
+
+    seed_cold_path_memories(&h, 1_796_600_000_000).await?;
+
+    let report = h.admin.memory_dream(&MemoryDreamRequest::default()).await?;
+    assert_eq!(report.memories_superseded, 1);
+    assert_eq!(report.entities_consolidated, 1);
+    assert_eq!(report.observations_created, 1);
+    assert_eq!(report.slots_updated, 2);
+
+    let sig = next_dream_signal(&mut sig_sub).await?;
+    assert_eq!(sig.payload["memories_superseded"].as_u64(), Some(1));
+    assert_eq!(sig.payload["slots_updated"].as_u64(), Some(2));
+
+    verify_live_static_slots_and_exposure(&h).await?;
+
+    // Second forced dream with unchanged Markdown -> 0 redundant `slot.put` writes!
+    let second = h
+        .admin
+        .memory_dream(&MemoryDreamRequest {
+            ingest: false,
+            force_compile: true,
+        })
+        .await?;
+    assert_eq!(second.models_recompiled, 2);
+    assert_eq!(second.slots_updated, 0);
+
+    // Export with historical shows superseded memory and both compiled mental models.
+    let exported = h
+        .admin
+        .memory_export(&MemoryExportRequest {
+            bank: None,
+            include_historical: true,
+            include_models: true,
+        })
+        .await?;
+    assert_eq!(exported.historical_count, 1);
+    assert_eq!(exported.models_count, 2);
+    assert!(exported.markdown.contains("## Historical Memories"));
+    assert!(exported.markdown.contains("superseded_by="));
+    assert!(exported.markdown.contains("### `ext:memory:self_private`"));
+
+    h.shutdown().await;
+    Ok(())
+}
+
+async fn verify_live_static_slots_and_exposure(h: &MemoryE2eHarness) -> TestResult {
+    let kernel_slots = h.admin.slots().list().await?;
+    let priv_slot = kernel_slots
+        .iter()
+        .find(|s| s.slot_id == "ext:memory:self_private")
+        .ok_or("missing kernel slot ext:memory:self_private")?;
+    let prefs_slot = kernel_slots
+        .iter()
+        .find(|s| s.slot_id == "ext:memory:self_prefs")
+        .ok_or("missing kernel slot ext:memory:self_prefs")?;
+    assert_eq!(priv_slot.exposure, AgentExposure::Foreground);
+    assert_eq!(prefs_slot.exposure, AgentExposure::Both);
+
+    let models = h.admin.memory_models().await?;
+    assert_eq!(models.models.len(), 2);
+    assert!(models.total_slot_bytes > 0);
+    assert!(models.total_slot_bytes <= MAX_SLOT_BYTES_PER_EXTENSION);
+
+    // Foreground turn sees BOTH `self_private` and `self_prefs` in static `Zone 0`.
+    h.oracle.push_turn(Vec::new());
+    h.admin
+        .timeline()
+        .submit(&TimelineSubmitRequest {
+            parts: vec![Part::text("Hello")],
+            priority: Priority::High,
+            source_kind: Some("cli".to_owned()),
+            source_id: None,
+            idempotency_key: Some("cold_slot_fg_1".to_owned()),
+            meta: serde_json::Map::new(),
+        })
+        .await?;
+    let _ = h.wait_foreground_turns(1).await?;
+    let fg_contexts = h.oracle.take_seen_contexts();
+    assert!(
+        fg_contexts
+            .iter()
+            .any(|c| c.contains("Lives in Shanghai") && c.contains("Drinks pour-over coffee")),
+        "Foreground must mount both self_private and self_prefs StaticSlots"
+    );
+
+    // Specialist Bot turn sees `self_prefs` ONLY and NEVER `self_private`!
+    let bot = h
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::Agent(Caller::Foreground),
+            "slot_check_bot".to_owned(),
+            "Checks StaticSlot exposure boundary".to_owned(),
+            None,
+            None,
+            None,
+        )
+        .await?;
+    h.oracle.push_turn(Vec::new());
+    h.kernel
+        .bots()
+        .talk(
+            &BotSender::Agent(Caller::Foreground),
+            &bot.id,
+            vec![Part::text("Check preferences")],
+            Priority::Normal,
+            None,
+        )
+        .await?;
+    let _ = h.wait_bot_idle(&bot.id, 1).await?;
+    let bot_contexts = h.oracle.take_seen_contexts();
+    assert!(
+        bot_contexts
+            .iter()
+            .any(|c| c.contains("Drinks pour-over coffee")),
+        "Bot should mount ext:memory:self_prefs (AgentExposure::Both)"
+    );
+    assert!(
+        bot_contexts
+            .iter()
+            .all(|c| !c.contains("Lives in Shanghai")),
+        "Bot must NEVER receive ext:memory:self_private (AgentExposure::Foreground)"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn extension_plane_e2e_sleep_only_defers_ingestion_until_memory_dream() -> TestResult {
+    let dir = tempdir()?;
+    let cfg = MemoryRuntimeConfig {
+        mode: MemoryMode::SleepOnly,
+        reranker: RerankerMode::Disabled,
+        ..MemoryRuntimeConfig::default()
+    };
+    let h = MemoryE2eHarness::start_with_full_pipeline(
+        dir.path(),
+        cfg,
+        Some(Duration::from_millis(40)),
+    )
+    .await?;
+    h.oracle.set_cold_router(cold_router());
+
+    h.oracle.push_turn(Vec::new());
+    h.admin
+        .timeline()
+        .submit(&TimelineSubmitRequest {
+            parts: vec![Part::text(
+                "In sleep_only mode, remember that I prefer Rust over Python for daemons.",
+            )],
+            priority: Priority::High,
+            source_kind: Some("cli".to_owned()),
+            source_id: None,
+            idempotency_key: Some("sleep_only_turn_1".to_owned()),
+            meta: serde_json::Map::new(),
+        })
+        .await?;
+    let _ = h.wait_foreground_turns(1).await?;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Live chat under `sleep_only` makes ZERO Warm Path extraction calls.
+    assert_eq!(h.oracle.seen_extraction_prompts(), Vec::<String>::new());
+    assert!(h.backend.get_stream_cursor("foreground").await?.is_none());
+
+    // Script extraction response & run `memory.dream` -> flushes Warm backlog + compiles slot!
+    h.oracle.push_extraction_response(Ok(json!({
+        "episode_summary": "User prefers Rust over Python for daemons.",
+        "episode_tags": ["rust"],
+        "memories": [
+            {
+                "content": "User prefers Rust over Python for long-running daemons.",
+                "kind": "experience",
+                "bank": "self/prefs",
+                "tags": ["rust"]
+            }
+        ]
+    })
+    .to_string()));
+
+    let report = h.admin.memory_dream(&MemoryDreamRequest::default()).await?;
+    assert!(report.ingested_warm);
+    assert_eq!(report.slots_updated, 1);
+    assert!(h.backend.get_stream_cursor("foreground").await?.is_some());
+    assert_eq!(
+        h.admin
+            .memory_list(&MemoryListRequest {
+                bank: Some("self/prefs".to_owned()),
+                ..MemoryListRequest::default()
+            })
+            .await?
+            .total,
+        1
+    );
+
+    let status = h.admin.memory_status().await?;
+    assert!(status.last_dream_ms.is_some());
+    assert_eq!(status.mental_models, 2);
+    assert_eq!(status.mental_models_dirty, 0);
+
+    h.shutdown().await;
+    Ok(())
+}

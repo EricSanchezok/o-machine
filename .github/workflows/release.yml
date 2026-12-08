@@ -57,7 +57,10 @@ jobs:
           node-version: 22
 
       - name: Build release binaries
-        run: cargo build --release --locked --workspace --bins
+        run: |
+          cargo build --release --locked --workspace --bins
+          # Rebuild the companion `om-memory` CLI client-only (zero ONNX Runtime / SQLite bloat).
+          cargo build --release --locked --package om-ext-memory --no-default-features --features client --bin om-memory
 
       - name: Package core binaries and official extensions
         shell: bash
@@ -82,7 +85,7 @@ jobs:
           rm -rf "${CORE_STAGE}"
 
           # 2. Official extension bundles + standalone companion CLIs + registry metadata
-          for ext in mcp workspace; do
+          for ext in mcp workspace memory; do
             node scripts/build-extension-bundle.mjs pack \
               --ext-dir "extensions/${ext}" \
               --platform "${PLATFORM}" \
