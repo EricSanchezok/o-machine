@@ -50,7 +50,7 @@ use proto::control::TimelineSubmitRequest;
 use proto::event::{AssistantTurn, Event, EventKind, Part, Priority, Source};
 use proto::{BotId, ExtensionConfigSnapshot, ExtensionManifest, PlaneAccess, SourceId};
 use sdk::{CancelToken, ClientConfig, ExtensionClient, ExtensionHandler as _, OMachineClient};
-use serde_json::{Value, json};
+use serde_json::json;
 use storage::StorageBundle;
 use tempfile::tempdir;
 use tokio::net::TcpListener;
@@ -828,9 +828,12 @@ async fn verify_before_infer_memoization_and_drill_down(
     let (drill_err, drill_text) =
         find_cap_result(&fg_after, "fg_drill_1").ok_or("missing fg_drill_1 result")?;
     assert!(!drill_err, "drill_down failed: {drill_text}");
-    let drill_json: Value = serde_json::from_str(&drill_text)?;
-    assert_eq!(drill_json["count"].as_u64(), Some(1));
-    assert!(drill_text.contains("Morning coffee note: I always drink double shot espresso."));
+    assert!(
+        drill_text.starts_with("[transcript stream=foreground ")
+            && drill_text.contains("count=1]")
+            && drill_text.contains("Morning coffee note: I always drink double shot espresso."),
+        "unexpected drill_down transcript format: {drill_text}"
+    );
     Ok(())
 }
 
@@ -867,13 +870,24 @@ async fn verify_bot_forget_denied_and_operator_forget(
         )
         .await?;
     let bot_events = h.wait_bot_idle(&bot.id, 2).await?;
+    assert!(
+        !h.kernel
+            .capabilities()
+            .bot_capabilities()
+            .iter()
+            .any(|c| c.name == h.tool_name(TOOL_FORGET)),
+        "memory__forget must be hidden from Bot schemas at Stage-1"
+    );
     let (forget_is_err, forget_msg) =
         find_cap_result(&bot_events, "bot_forget_denied").ok_or("missing bot_forget_denied")?;
     assert!(
         forget_is_err,
         "Bot must not be allowed to call memory__forget"
     );
-    assert!(forget_msg.contains("Foreground"));
+    assert!(
+        forget_msg.contains("not_found") || forget_msg.contains("Foreground"),
+        "expected Stage-1 rejection for Bot forget call, got: {forget_msg}"
+    );
 
     let forgot = h
         .admin
@@ -1051,8 +1065,10 @@ async fn verify_extension_bot_default_deny(h: &MemoryE2eHarness) -> Result<BotId
     let (recall_err, recall_body) =
         find_cap_result(&ev_before, "peer_recall_blocked").ok_or("missing peer_recall_blocked")?;
     assert!(!recall_err);
-    let recall_json: Value = serde_json::from_str(&recall_body)?;
-    assert_eq!(recall_json["hits"].as_array().map(Vec::len), Some(0));
+    assert!(
+        recall_body.starts_with("No matching memories found"),
+        "expected compact empty recall text, got: {recall_body}"
+    );
 
     let (write_err, _) =
         find_cap_result(&ev_before, "peer_write_blocked").ok_or("missing peer_write_blocked")?;
@@ -1107,7 +1123,12 @@ async fn verify_extension_bot_after_acl_grant(
         CapabilityCall::new(
             "peer_recall_public_ok",
             h.tool_name(TOOL_RECALL),
-            json!({ "query": "Alice garden tea", "bank": "share/public" }),
+            json!({
+                "query": "Alice garden tea",
+                "bank": "share/public",
+                "since": "2020-01-01",
+                "until": "2099-12-31"
+            }),
         ),
         CapabilityCall::new(
             "peer_write_public_denied",
@@ -1133,7 +1154,11 @@ async fn verify_extension_bot_after_acl_grant(
         CapabilityCall::new(
             "peer_write_alice_ok",
             h.tool_name(TOOL_REMEMBER),
-            json!({ "content": "Alice likes jasmine tea in summer", "bank": "peer/alice" }),
+            json!({
+                "content": "Alice likes jasmine tea in summer",
+                "bank": "peer/alice",
+                "valid_from": "2026-06-15"
+            }),
         ),
     ]);
     h.oracle.push_turn(Vec::new());
@@ -1155,7 +1180,13 @@ fn assert_peer_bot_granted_results(ev_after: &[Event]) -> TestResult {
     let (pub_ok_err, pub_ok_body) = find_cap_result(ev_after, "peer_recall_public_ok")
         .ok_or("missing peer_recall_public_ok")?;
     assert!(!pub_ok_err);
-    assert!(pub_ok_body.contains("botanical garden tea"));
+    assert!(
+        pub_ok_body.starts_with("Found ")
+            && pub_ok_body.contains("botanical garden tea")
+            && !pub_ok_body.contains("has_embedding")
+            && !pub_ok_body.contains("candidates_evaluated"),
+        "expected compact markdown recall output without DTO noise: {pub_ok_body}"
+    );
 
     let (pub_write_err, _) = find_cap_result(ev_after, "peer_write_public_denied")
         .ok_or("missing peer_write_public_denied")?;
@@ -1181,8 +1212,11 @@ fn assert_peer_bot_granted_results(ev_after: &[Event]) -> TestResult {
     let (alice_write_err, alice_write_body) =
         find_cap_result(ev_after, "peer_write_alice_ok").ok_or("missing peer_write_alice_ok")?;
     assert!(
-        !alice_write_err,
-        "read_write grant on peer/alice should succeed: {alice_write_body}"
+        !alice_write_err
+            && (alice_write_body.contains("\"action\":\"created\"")
+                || alice_write_body.contains("\"action\":\"reinforced\""))
+            && !alice_write_body.contains("has_embedding"),
+        "read_write grant on peer/alice should succeed with compact receipt: {alice_write_body}"
     );
     Ok(())
 }

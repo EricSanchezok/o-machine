@@ -20,7 +20,9 @@ use crate::contract::{
     BANK_SELF_PRIVATE, EntitySummary, MAX_MEMORY_CONTENT_BYTES, MemoryError, MemoryKind, Result,
 };
 use crate::observer::tape::{FormattedTapeChunk, TapeRenderMode};
-use crate::util::{extract_outermost_json_object, parse_iso_date_to_ms, truncate_utf8_bytes};
+use crate::util::{
+    extract_outermost_json_object, parse_utc_date_or_rfc3339_ms, truncate_utf8_bytes,
+};
 
 const MAX_PREBLOCKED_ENTITIES: usize = 30;
 const MAX_TAGS_PER_ITEM: usize = 12;
@@ -140,7 +142,7 @@ pub fn build_extraction_request(
          2. Every `content` MUST be self-contained narrative prose: resolve pronouns to canonical names and resolve relative dates (e.g. yesterday, next Friday) using the `[YYYY-MM-DD Day HH:MM]` UTC timestamps.\n\
          3. Skip greetings, acknowledgements, or transient one-off tool chatter; return `\"memories\": []` if nothing durable happened.\n\
          4. Reuse exact canonical names from `[KNOWN ENTITIES]` when referring to existing people, projects, or tools.\n\
-         5. Set `bank` strictly within `[ALLOWED WRITE BANKS]` using lowercase `[a-z0-9_.-]` `/`-separated paths (prefer canonical hierarchy: `self/private`, `self/prefs`, `self/projects/<name>`, `work/<team>`, `shared/<topic>`).\n\
+         5. Set `bank` strictly within `[ALLOWED WRITE BANKS]` using lowercase `[a-z0-9_.-]` `/`-separated paths (prefer canonical hierarchy: `self/private`, `self/prefs`, `self/projects/<name>`, `work/<team>`, `share/<topic>`).\n\
          6. Optionally set `valid_from_iso` (`YYYY-MM-DD`) when a fact anchors to a specific date, and `causal_links` (array of 0-based indices into `memories`) when one item caused or explains another.\n\
          7. Reply with ONLY a single JSON object (no surrounding prose):\n\
          {{\"episode_summary\":\"...\",\"episode_tags\":[\"...\"],\"memories\":[{{\"content\":\"...\",\"kind\":\"world|experience\",\"bank\":\"...\",\"tags\":[\"...\"],\"entities\":[\"...\"],\"confidence\":0.9,\"valid_from_iso\":\"YYYY-MM-DD\",\"causal_links\":[0]}}]}}"
@@ -235,7 +237,7 @@ pub fn parse_extraction_response(
         let valid_from_ms = item
             .valid_from_iso
             .as_deref()
-            .and_then(parse_iso_date_to_ms)
+            .and_then(|s| parse_utc_date_or_rfc3339_ms(s, false).ok())
             .or(Some(default_valid_from_ms));
 
         let new_idx = memories.len();

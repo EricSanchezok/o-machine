@@ -651,8 +651,12 @@ async fn scenario_2_bot_self_wake_direct_talk_replacement_acl_and_close_reaping(
     );
     let (err4, out4) = find_cap_result(&evs2, "b4").ok_or("missing b4 result")?;
     assert!(
-        !err4 && out4.contains("Wake B replacement"),
-        "wake list: {out4}"
+        !err4
+            && out4.contains("Wake B replacement")
+            && !out4.contains("owner_scope")
+            && !out4.contains("created_by_actor")
+            && !out4.contains("\"prompt\""),
+        "wake list should return compact job summary without DTO noise: {out4}"
     );
 
     // Closing the Bot automatically cancels its pending wakes!

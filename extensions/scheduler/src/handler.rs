@@ -47,13 +47,13 @@ use crate::contract::{
     CONTROL_JOB_TRIGGER, CONTROL_JOB_UPDATE, CONTROL_RUN_GET, CONTROL_RUN_LIST, CONTROL_STATS,
     CONTROL_STATUS, CONTROL_TEST_CONFIG, CalendarRequest, DEFAULT_WAKE_KEY,
     HOOK_SCHEDULER_AWARENESS, JobCancelBatchRequest, JobCancelRequest, JobCreateRequest,
-    JobGetRequest, JobListRequest, JobPreviewRequest, JobStatusFilter, JobTriggerRequest,
-    JobUpdateRequest, MisfirePolicy, OnBotClose, OverlapPolicy, Result, RunGetRequest,
-    RunListRequest, SCHEDULER_CONTROL_NAMESPACE, SCHEDULER_JOBS_GROUP, SCHEDULER_WAKE_GROUP,
-    SIGNAL_JOB_CHANGED, SIGNAL_RUN_FAILED, SIGNAL_RUN_FIRED, SIGNAL_RUN_SKIPPED, SchedulerError,
-    SchedulerExportRequest, SchedulerStatsRequest, TOOL_JOBS_CANCEL, TOOL_JOBS_CREATE,
-    TOOL_JOBS_LIST, TOOL_JOBS_UPDATE, TOOL_WAKE_CANCEL, TOOL_WAKE_LIST, TOOL_WAKE_SET, TargetSpec,
-    TriggerInput,
+    JobGetRequest, JobListRequest, JobPreviewRequest, JobRecord, JobStatusFilter,
+    JobTriggerRequest, JobUpdateRequest, MisfirePolicy, OnBotClose, OverlapPolicy, Result,
+    RunGetRequest, RunListRequest, SCHEDULER_CONTROL_NAMESPACE, SCHEDULER_JOBS_GROUP,
+    SCHEDULER_WAKE_GROUP, SIGNAL_JOB_CHANGED, SIGNAL_RUN_FAILED, SIGNAL_RUN_FIRED,
+    SIGNAL_RUN_SKIPPED, SchedulerError, SchedulerExportRequest, SchedulerStatsRequest,
+    TOOL_JOBS_CANCEL, TOOL_JOBS_CREATE, TOOL_JOBS_LIST, TOOL_JOBS_UPDATE, TOOL_WAKE_CANCEL,
+    TOOL_WAKE_LIST, TOOL_WAKE_SET, TargetSpec, TriggerInput, TriggerSpec,
 };
 use crate::engine::SchedulerEngine;
 use crate::store::SchedulerStore;
@@ -185,7 +185,7 @@ impl SchedulerManager {
                                         "kind": { "type": "string", "enum": ["foreground", "bot", "ephemeral_bot", "signal"], "default": "foreground" },
                                         "prompt": { "type": "string", "description": "Full self-contained instructions delivered inside <scheduled_task> when triggered." },
                                         "bot_id": { "type": "string", "description": "For kind='bot': target persistent BotId." },
-                                        "on_bot_close": { "type": "string", "enum": ["cancel", "pause"], "default": "cancel" },
+                                        "on_bot_close": { "type": "string", "enum": ["cancel", "pause"], "default": "cancel", "description": "For kind='bot': whether closing the target Bot cancels or pauses this schedule (default 'cancel')." },
                                         "name": { "type": "string", "description": "For kind='ephemeral_bot': short handle prefix." },
                                         "role": { "type": "string", "description": "For kind='ephemeral_bot': one-sentence responsibility summary." },
                                         "instructions": { "type": "string", "description": "For kind='ephemeral_bot': optional domain system prompt." },
@@ -197,13 +197,13 @@ impl SchedulerManager {
                                     "additionalProperties": false
                                 },
                                 "key": { "type": "string", "description": "Optional caller-scoped upsert key (1..=128 chars [a-zA-Z0-9:._-]; 'system:' reserved)." },
-                                "priority": { "type": "string", "enum": ["low", "normal", "high", "urgent"], "default": "normal" },
+                                "priority": { "type": "string", "enum": ["low", "normal", "high", "urgent"], "default": "normal", "description": "Inbox priority when triggered ('urgent' preempts an active step—reserve for true alarms)." },
                                 "quiet_policy": { "type": "string", "enum": ["defer", "run_silent", "bypass"], "description": "Quiet-hours disposition (valid strictly for target.kind='foreground'; default 'defer')." },
-                                "overlap_policy": { "type": "string", "enum": ["skip", "coalesce", "queue"] },
-                                "misfire_policy": { "type": "string", "enum": ["skip_stale", "run_once", "skip_all"] },
-                                "tags": { "type": "array", "items": { "type": "string" }, "maxItems": 8 },
-                                "metadata": { "type": "object" },
-                                "max_runs": { "type": "integer", "minimum": 1 },
+                                "overlap_policy": { "type": "string", "enum": ["skip", "coalesce", "queue"], "description": "Behavior if previous run is still active: 'skip' drops overlap, 'coalesce' runs once when idle, 'queue' delivers anyway." },
+                                "misfire_policy": { "type": "string", "enum": ["skip_stale", "run_once", "skip_all"], "description": "Downtime recovery: 'skip_stale' skips past grace window, 'run_once' fires one catch-up, 'skip_all' drops missed runs." },
+                                "tags": { "type": "array", "items": { "type": "string" }, "maxItems": 8, "description": "Optional short lowercase labels for filtering (up to 8)." },
+                                "metadata": { "type": "object", "description": "Optional pass-through JSON metadata attached to the schedule." },
+                                "max_runs": { "type": "integer", "minimum": 1, "description": "Optional maximum successful fires before auto-completing." },
                                 "expires_at": { "type": "string", "description": "Optional RFC 3339 absolute expiration timestamp." }
                             },
                             "required": ["title", "trigger", "target"],
@@ -215,15 +215,15 @@ impl SchedulerManager {
                     },
                     CapabilitySpec {
                         name: TOOL_JOBS_LIST.to_owned(),
-                        description: "List scheduled jobs with local-timezone next_fire_at timestamps and optional status/target/bot/tag filters.".to_owned(),
+                        description: "List scheduled jobs as compact summaries with local-timezone next_fire_at timestamps and optional status/target/bot/tag filters.".to_owned(),
                         params_schema: json!({
                             "type": "object",
                             "properties": {
-                                "status": { "type": "string", "enum": ["active", "paused", "active_or_paused", "completed", "cancelled", "all"], "default": "active_or_paused" },
-                                "target_kind": { "type": "string", "enum": ["foreground", "bot", "ephemeral_bot", "signal"] },
-                                "bot_id": { "type": "string" },
-                                "tag": { "type": "string" },
-                                "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 }
+                                "status": { "type": "string", "enum": ["active", "paused", "active_or_paused", "completed", "cancelled", "all"], "default": "active_or_paused", "description": "Lifecycle status filter (default 'active_or_paused')." },
+                                "target_kind": { "type": "string", "enum": ["foreground", "bot", "ephemeral_bot", "signal"], "description": "Optional filter by dispatch target kind." },
+                                "bot_id": { "type": "string", "description": "Optional filter by target persistent Bot ID." },
+                                "tag": { "type": "string", "description": "Optional exact tag filter." },
+                                "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20, "description": "Maximum jobs to return (default 20, max 100)." }
                             },
                             "additionalProperties": false
                         }),
@@ -233,25 +233,25 @@ impl SchedulerManager {
                     },
                     CapabilitySpec {
                         name: TOOL_JOBS_UPDATE.to_owned(),
-                        description: "Partially update a live scheduled job's title, trigger, prompt/data, policies, tags, metadata, or pause/resume state (unpausing resets circuit-breaker failures).".to_owned(),
+                        description: "Partially update a live scheduled job's title, trigger, prompt/data, policies, tags, metadata, or pause/resume state (setting paused=false also resets circuit-breaker failures).".to_owned(),
                         params_schema: json!({
                             "type": "object",
                             "properties": {
-                                "job_id": { "type": "string" },
-                                "key": { "type": "string" },
-                                "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+                                "job_id": { "type": "string", "description": "Exact job ID to update (specify either job_id or key)." },
+                                "key": { "type": "string", "description": "Caller-scoped live job key to update (specify either job_id or key)." },
+                                "title": { "type": "string", "minLength": 1, "maxLength": 120, "description": "Replacement 1-line human label." },
                                 "trigger": trigger_schema,
-                                "prompt": { "type": "string" },
-                                "data": {},
-                                "priority": { "type": "string", "enum": ["low", "normal", "high", "urgent"] },
-                                "quiet_policy": { "type": "string", "enum": ["defer", "run_silent", "bypass"] },
-                                "overlap_policy": { "type": "string", "enum": ["skip", "coalesce", "queue"] },
-                                "misfire_policy": { "type": "string", "enum": ["skip_stale", "run_once", "skip_all"] },
-                                "tags": { "type": "array", "items": { "type": "string" }, "maxItems": 8 },
-                                "metadata": { "type": "object" },
-                                "paused": { "type": "boolean" },
-                                "max_runs": { "type": ["integer", "null"], "minimum": 1 },
-                                "expires_at": { "type": ["string", "null"] }
+                                "prompt": { "type": "string", "description": "Replacement self-contained task prompt (for foreground/bot/ephemeral_bot targets)." },
+                                "data": { "description": "Replacement JSON payload (for signal targets only)." },
+                                "priority": { "type": "string", "enum": ["low", "normal", "high", "urgent"], "description": "Replacement inbox dispatch priority." },
+                                "quiet_policy": { "type": "string", "enum": ["defer", "run_silent", "bypass"], "description": "Replacement quiet-hours policy (Foreground targets only)." },
+                                "overlap_policy": { "type": "string", "enum": ["skip", "coalesce", "queue"], "description": "Replacement overlap disposition ('skip', 'coalesce', or 'queue')." },
+                                "misfire_policy": { "type": "string", "enum": ["skip_stale", "run_once", "skip_all"], "description": "Replacement downtime misfire policy." },
+                                "tags": { "type": "array", "items": { "type": "string" }, "maxItems": 8, "description": "Replacement tag list (up to 8)." },
+                                "metadata": { "type": "object", "description": "Replacement pass-through metadata object." },
+                                "paused": { "type": "boolean", "description": "Set true to pause firing, or false to resume and clear circuit-breaker failures." },
+                                "max_runs": { "type": ["integer", "null"], "minimum": 1, "description": "Replacement max fire count, or null to remove cap." },
+                                "expires_at": { "type": ["string", "null"], "description": "Replacement RFC 3339 expiry timestamp, or null to remove expiry." }
                             },
                             "additionalProperties": false
                         }),
@@ -265,8 +265,8 @@ impl SchedulerManager {
                         params_schema: json!({
                             "type": "object",
                             "properties": {
-                                "job_id": { "type": "string" },
-                                "key": { "type": "string" }
+                                "job_id": { "type": "string", "description": "Exact job ID to cancel (specify either job_id or key)." },
+                                "key": { "type": "string", "description": "Caller-scoped live job key to cancel (specify either job_id or key)." }
                             },
                             "additionalProperties": false
                         }),
@@ -308,7 +308,7 @@ impl SchedulerManager {
                                 },
                                 "prompt": { "type": "string", "description": "Detailed self-reminder instructions delivered on wakeup (defaults to `title`)." },
                                 "key": { "type": "string", "default": "default", "description": "Upsert key within your Bot scope (default 'default' replaces any existing default wake)." },
-                                "priority": { "type": "string", "enum": ["low", "normal", "high"], "default": "normal" }
+                                "priority": { "type": "string", "enum": ["low", "normal", "high"], "default": "normal", "description": "Wakeup priority when triggered ('urgent' is disallowed for self-wakeups)." }
                             },
                             "required": ["title"],
                             "additionalProperties": false
@@ -518,13 +518,21 @@ impl SchedulerManager {
             ..JobListRequest::default()
         };
         let resp = self.engine.list_jobs(actor, req).await?;
-        Ok(CapabilityOutput::text(pretty_json(&resp)?))
+        let jobs: Vec<Value> = resp.jobs.iter().map(project_job_summary).collect();
+        let summary = json!({
+            "timezone": resp.timezone,
+            "jobs": jobs,
+            "has_more": resp.has_more,
+        });
+        Ok(CapabilityOutput::text(pretty_json(&summary)?))
     }
 
     async fn handle_jobs_update(&self, args: Value, actor: &Actor) -> Result<CapabilityOutput> {
         let req: JobUpdateRequest = decode_args(TOOL_JOBS_UPDATE, args)?;
         let resp = self.engine.update_job(actor, req).await?;
-        Ok(CapabilityOutput::text(pretty_json(&resp)?))
+        Ok(CapabilityOutput::text(pretty_json(&project_job_summary(
+            &resp.job,
+        ))?))
     }
 
     async fn handle_jobs_cancel(&self, args: Value, actor: &Actor) -> Result<CapabilityOutput> {
@@ -642,7 +650,13 @@ impl SchedulerManager {
             ..JobListRequest::default()
         };
         let resp = self.engine.list_jobs(actor, req).await?;
-        Ok(CapabilityOutput::text(pretty_json(&resp)?))
+        let jobs: Vec<Value> = resp.jobs.iter().map(project_job_summary).collect();
+        let summary = json!({
+            "timezone": resp.timezone,
+            "jobs": jobs,
+            "has_more": resp.has_more,
+        });
+        Ok(CapabilityOutput::text(pretty_json(&summary)?))
     }
 
     async fn handle_wake_cancel(&self, args: Value, actor: &Actor) -> Result<CapabilityOutput> {
@@ -1021,4 +1035,60 @@ fn require_actor(ctx: &ExtensionCallContext) -> Result<&Actor> {
     ctx.actor().ok_or_else(|| {
         SchedulerError::Unauthorized("missing kernel-injected actor identity".to_owned())
     })
+}
+
+fn project_job_summary(job: &JobRecord) -> Value {
+    let mut obj = Map::new();
+    obj.insert("job_id".to_owned(), json!(job.id));
+    if let Some(ref key) = job.key {
+        obj.insert("key".to_owned(), json!(key));
+    }
+    obj.insert("title".to_owned(), json!(job.title));
+    obj.insert("status".to_owned(), json!(job.status));
+    if let Some(ref reason) = job.pause_reason {
+        obj.insert("pause_reason".to_owned(), json!(reason));
+    }
+    obj.insert("trigger".to_owned(), json!(summarize_trigger(&job.trigger)));
+    obj.insert("target_kind".to_owned(), json!(job.target.kind_str()));
+    if let TargetSpec::Bot { ref bot_id, .. } = job.target {
+        obj.insert("target_bot_id".to_owned(), json!(bot_id));
+    }
+    if let Some(ref next_at) = job.next_fire_at {
+        obj.insert("next_fire_at".to_owned(), json!(next_at));
+    }
+    if let Some(in_secs) = job.next_fire_in_secs {
+        obj.insert("next_fire_in_secs".to_owned(), json!(in_secs));
+    }
+    obj.insert("priority".to_owned(), json!(job.priority));
+    if !job.tags.is_empty() {
+        obj.insert("tags".to_owned(), json!(job.tags));
+    }
+    if job.run_count > 0 {
+        obj.insert("run_count".to_owned(), json!(job.run_count));
+    }
+    if job.consecutive_failures > 0 {
+        obj.insert(
+            "consecutive_failures".to_owned(),
+            json!(job.consecutive_failures),
+        );
+    }
+    Value::Object(obj)
+}
+
+fn summarize_trigger(trigger: &TriggerSpec) -> String {
+    match trigger {
+        TriggerSpec::At { .. } => "at".to_owned(),
+        TriggerSpec::Cron { expr, tz } => format!("cron: {expr} ({tz})"),
+        TriggerSpec::Every { interval_secs, .. } => format!("every: {interval_secs}s"),
+        TriggerSpec::Idle { idle_secs, .. } => format!("idle: {idle_secs}s"),
+        TriggerSpec::Signal {
+            pattern, one_shot, ..
+        } => {
+            if *one_shot {
+                format!("signal(once): {pattern}")
+            } else {
+                format!("signal: {pattern}")
+            }
+        }
+    }
 }

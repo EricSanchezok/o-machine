@@ -215,7 +215,7 @@ fn memory_capability_groups_link_cleanly_for_default_and_custom_sources() -> Tes
                 "instructions unresolved: {:?}",
                 linked_inst.unresolved
             );
-            for tool in [TOOL_RECALL, TOOL_DRILL_DOWN, TOOL_REMEMBER, TOOL_FORGET] {
+            for tool in [TOOL_RECALL, TOOL_DRILL_DOWN, TOOL_REMEMBER] {
                 let expected =
                     encode_remote_capability_name(&source_id, MEMORY_CAPABILITY_GROUP, tool);
                 assert!(
@@ -224,9 +224,27 @@ fn memory_capability_groups_link_cleanly_for_default_and_custom_sources() -> Tes
                     linked_inst.text
                 );
             }
+            let forget_entry = group
+                .entries
+                .iter()
+                .find(|e| e.name == TOOL_FORGET)
+                .ok_or("missing forget entry")?;
+            assert_eq!(
+                forget_entry.exposure,
+                Some(proto::capability::AgentExposure::Foreground),
+                "memory__forget must be narrowed to Foreground at Stage-1"
+            );
             for entry in &group.entries {
                 let desc = link_capability_template(&entry.description, &namespaced, &raw_names);
                 assert!(desc.unresolved.is_empty());
+                if entry.name == TOOL_FORGET {
+                    let expected_recall = encode_remote_capability_name(
+                        &source_id,
+                        MEMORY_CAPABILITY_GROUP,
+                        TOOL_RECALL,
+                    );
+                    assert!(desc.text.contains(&expected_recall));
+                }
                 let mut schema = entry.params_schema.clone();
                 let schema_unresolved =
                     link_schema_descriptions(&mut schema, &namespaced, &raw_names);

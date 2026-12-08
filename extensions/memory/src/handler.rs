@@ -27,6 +27,7 @@ use proto::hook::{
 use proto::runtime::MAX_SLOT_BYTES_PER_EXTENSION;
 use proto::signal::{Signal, SignalChannel, SignalFilter, SignalSpec, SignalTopic};
 use proto::store::BotStatus;
+use proto::time::{format_utc_date, format_utc_rfc3339, parse_utc_date_or_rfc3339_ms};
 use proto::wire::{EXTENSION_PROTOCOL_VERSION, ExtensionRegistration};
 use proto::{
     Actor, CapabilityOutput, ControlActionSpec, ControlServiceSpec, ExtensionConfigSnapshot,
@@ -63,7 +64,7 @@ use crate::export::export_memory_markdown;
 use crate::model::{LocalOnnxEmbedder, LocalOnnxReranker, ModelRuntimeCoordinator};
 use crate::observer::{GatewayTextGenerator, TextGenerator, WarmObserver, WarmObserverInit};
 use crate::recall::{RecallEngine, RecallQuery, pack_recalled_memory_xml};
-use crate::util::current_unix_ms;
+use crate::util::{current_unix_ms, format_utc_datetime};
 
 const BEFORE_INFER_HOOK_TIMEOUT_MS: u64 = 2_000;
 const DEFAULT_DRILL_DOWN_MAX_EVENTS: usize = 20;
@@ -280,34 +281,35 @@ impl MemoryManager {
     }
 
     /// Declares the single symmetric `memory` capability group (`AgentExposure::Both`, with
-    /// `memory__forget` hard-guarded to `Actor::Foreground` via `ctx.actor()`).
+    /// `forget` narrowed to `AgentExposure::Foreground` at Stage-1 via `CapabilitySpec::exposure`
+    /// and additionally defense-in-depth guarded in `handle_cap_forget`).
     #[must_use]
     pub fn capability_groups() -> Vec<CapabilityGroup> {
         vec![CapabilityGroup {
             name: MEMORY_CAPABILITY_GROUP.to_owned(),
             exposure: AgentExposure::Both,
             claim: Some(
-                "Long-term cognitive memory: recall facts/decisions/preferences, drill down into exact tape events, record explicit memories, and (Foreground only) forget stale memories."
+                "Long-term cognitive memory: recall facts/decisions/preferences, drill down into original conversation transcripts, and record durable memories."
                     .to_owned(),
             ),
             instructions: Some(format!(
-                "Use `{{{{tool:{TOOL_RECALL}}}}}` for deeper search beyond automatic `<recalled_memory>` snippets, `{{{{tool:{TOOL_DRILL_DOWN}}}}}` (`memory_id`) to inspect exact original transcript events, and `{{{{tool:{TOOL_REMEMBER}}}}}` to persist durable facts into an allowed bank. Note: `{{{{tool:{TOOL_FORGET}}}}}` is restricted strictly to Foreground."
+                "Use `{{{{tool:{TOOL_RECALL}}}}}` for deeper search beyond automatic `<recalled_memory>` snippets, `{{{{tool:{TOOL_DRILL_DOWN}}}}}` (`memory_id` or `episode_id`) to read the original conversation messages backing a memory, and `{{{{tool:{TOOL_REMEMBER}}}}}` to save durable facts, preferences, or decisions into a permitted bank."
             )),
             entries: vec![
                 CapabilitySpec {
                     name: TOOL_RECALL.to_owned(),
-                    description: "Search long-term memory across your permitted banks using hybrid semantic, lexical, graph, and temporal recall.".to_owned(),
+                    description: "Search long-term memory across your permitted banks using hybrid semantic, keyword, graph, and temporal recall. Returns compact dated bullets with memory IDs for optional drill-down.".to_owned(),
                     params_schema: json!({
                         "type": "object",
                         "properties": {
                             "query": { "type": "string", "description": "Natural-language search query" },
-                            "bank": { "type": "string", "description": "Optional bank path or '<prefix>/*' pattern" },
-                            "kind": { "type": "string", "enum": ["world", "experience", "observation"] },
-                            "tags": { "type": "array", "items": { "type": "string" } },
-                            "since_ms": { "type": "integer", "description": "Optional inclusive lower Unix epoch ms bound" },
-                            "until_ms": { "type": "integer", "description": "Optional inclusive upper Unix epoch ms bound" },
-                            "include_historical": { "type": "boolean", "default": false },
-                            "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 8 }
+                            "bank": { "type": "string", "description": "Optional exact bank path or '<prefix>/*' pattern (e.g. 'self/*', 'work/backend', 'share/*')" },
+                            "kind": { "type": "string", "enum": ["world", "experience", "observation"], "description": "Optional memory kind filter: 'world' (objective facts/state), 'experience' (preferences/decisions/outcomes), or 'observation' (consolidated patterns)" },
+                            "tags": { "type": "array", "items": { "type": "string" }, "description": "Optional tag filter (matches memories containing any listed tag)" },
+                            "since": { "type": "string", "description": "Optional inclusive lower UTC date ('YYYY-MM-DD') or RFC 3339 timestamp" },
+                            "until": { "type": "string", "description": "Optional inclusive upper UTC date ('YYYY-MM-DD') or RFC 3339 timestamp" },
+                            "include_historical": { "type": "boolean", "default": false, "description": "Set true to include superseded or forgotten historical memories (default false)" },
+                            "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 8, "description": "Maximum memories to return (default 8, max 50)" }
                         },
                         "required": ["query"],
                         "additionalProperties": false
@@ -318,13 +320,13 @@ impl MemoryManager {
                 },
                 CapabilitySpec {
                     name: TOOL_DRILL_DOWN.to_owned(),
-                    description: "Fetch the exact lossless EventStore transcript slice backing a recalled memory_id or episode_id.".to_owned(),
+                    description: "Read the original conversation messages backing a recalled `memory_id` or `episode_id` (specialist Bots may only drill down into their own session history).".to_owned(),
                     params_schema: json!({
                         "type": "object",
                         "properties": {
-                            "memory_id": { "type": "string", "description": "Target memory ID (e.g. mem_...)" },
-                            "episode_id": { "type": "string", "description": "Target episode ID (e.g. ep_...)" },
-                            "max_events": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 }
+                            "memory_id": { "type": "string", "description": "Target memory ID from recall results (e.g. 'mem_...')" },
+                            "episode_id": { "type": "string", "description": "Target episode ID (e.g. 'ep_...')" },
+                            "max_events": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20, "description": "Maximum transcript events to return (default 20, max 100)" }
                         },
                         "additionalProperties": false
                     }),
@@ -334,16 +336,16 @@ impl MemoryManager {
                 },
                 CapabilitySpec {
                     name: TOOL_REMEMBER.to_owned(),
-                    description: "Explicitly store a durable self-contained fact, preference, or finding into an ACL-permitted memory bank (Foreground defaults to 'self/private'; specialist Bots default to 'bot/<self>').".to_owned(),
+                    description: "Explicitly save a durable, self-contained fact, preference, or decision into a permitted memory bank (Foreground defaults to 'self/private'; specialist Bots default to 'bot/<self>').".to_owned(),
                     params_schema: json!({
                         "type": "object",
                         "properties": {
-                            "content": { "type": "string", "description": "Self-contained narrative statement to remember" },
-                            "bank": { "type": "string", "description": "Optional target hierarchical bank path (e.g. 'self/private', 'self/prefs', 'self/projects/<name>', 'work/<team>', 'shared/<topic>')" },
-                            "kind": { "type": "string", "enum": ["world", "experience", "observation"], "default": "world" },
-                            "tags": { "type": "array", "items": { "type": "string" } },
-                            "entities": { "type": "array", "items": { "type": "string" } },
-                            "valid_from_ms": { "type": "integer", "description": "Optional Unix epoch ms when this fact became valid" }
+                            "content": { "type": "string", "description": "Self-contained narrative statement with resolved names and dates" },
+                            "bank": { "type": "string", "description": "Optional target hierarchical bank path (e.g. 'self/private', 'self/prefs', 'self/projects/<name>', 'work/<team>', 'share/<topic>')" },
+                            "kind": { "type": "string", "enum": ["world", "experience", "observation"], "default": "world", "description": "'world' for objective facts/state, 'experience' for preferences/decisions/outcomes, 'observation' for synthesized patterns" },
+                            "tags": { "type": "array", "items": { "type": "string" }, "description": "Optional concise lowercase tags for filtering" },
+                            "entities": { "type": "array", "items": { "type": "string" }, "description": "Optional canonical entity names (people, projects, services) linked in memory" },
+                            "valid_from": { "type": "string", "description": "Optional UTC date ('YYYY-MM-DD') or RFC 3339 timestamp when this fact became true" }
                         },
                         "required": ["content"],
                         "additionalProperties": false
@@ -354,18 +356,18 @@ impl MemoryManager {
                 },
                 CapabilitySpec {
                     name: TOOL_FORGET.to_owned(),
-                    description: "Foreground only: soft-invalidate an active memory by memory_id or search query (rejected for specialist Bots).".to_owned(),
+                    description: "Soft-invalidate a stale or corrected memory by exact `memory_id` (preferred) or search `query` (invalidates the single highest-ranked match—run `{{tool:recall}}` first when unsure).".to_owned(),
                     params_schema: json!({
                         "type": "object",
                         "properties": {
-                            "memory_id": { "type": "string", "description": "Exact memory ID to invalidate" },
-                            "query": { "type": "string", "description": "Search query identifying the memory to invalidate when memory_id is omitted" },
+                            "memory_id": { "type": "string", "description": "Exact memory ID to invalidate (preferred to avoid deleting the wrong match)" },
+                            "query": { "type": "string", "description": "Search query identifying the single top-ranked active memory to invalidate when memory_id is omitted" },
                             "bank": { "type": "string", "description": "Optional bank scope when locating by query" },
-                            "reason": { "type": "string", "description": "Optional note explaining why this memory is forgotten" }
+                            "reason": { "type": "string", "description": "Optional short note explaining why this memory was invalidated" }
                         },
                         "additionalProperties": false
                     }),
-                    exposure: None,
+                    exposure: Some(AgentExposure::Foreground),
                     locks: Vec::new(),
                     interrupt_policy: InterruptPolicy::Atomic,
                 },
@@ -567,6 +569,23 @@ impl MemoryManager {
             validate_bank_pattern(bank_pat)?;
         }
 
+        let since_ms = req
+            .since
+            .as_deref()
+            .map(|raw| {
+                parse_utc_date_or_rfc3339_ms(raw, false)
+                    .map_err(|msg| MemoryError::InvalidArgument(format!("invalid 'since': {msg}")))
+            })
+            .transpose()?;
+        let until_ms = req
+            .until
+            .as_deref()
+            .map(|raw| {
+                parse_utc_date_or_rfc3339_ms(raw, true)
+                    .map_err(|msg| MemoryError::InvalidArgument(format!("invalid 'until': {msg}")))
+            })
+            .transpose()?;
+
         let access = self.acl.resolve_actor(actor).await?;
         let cfg = self.current_config();
         let now_ms = current_unix_ms();
@@ -582,8 +601,8 @@ impl MemoryManager {
                     requested_bank_pattern: req.bank,
                     kind: req.kind,
                     tags: req.tags,
-                    since_ms: req.since_ms,
-                    until_ms: req.until_ms,
+                    since_ms,
+                    until_ms,
                     include_historical: req.include_historical,
                     limit,
                 },
@@ -601,9 +620,7 @@ impl MemoryManager {
             let _ = self.backend.touch_accessed(&hit_ids, now_ms).await;
         }
 
-        let encoded = serde_json::to_string_pretty(&resp)
-            .map_err(|err| MemoryError::Storage(format!("serialize recall response: {err}")))?;
-        Ok(vec![Part::text(encoded)])
+        Ok(vec![Part::text(format_cap_recall_output(&resp))])
     }
 
     async fn handle_cap_drill_down(
@@ -683,16 +700,12 @@ impl MemoryManager {
             .filter(|ev| ev.id >= start_event_id && ev.id <= end_event_id)
             .collect();
 
-        let payload = json!({
-            "stream_key": stream_key,
-            "start_event_id": start_event_id,
-            "end_event_id": end_event_id,
-            "count": slice.len(),
-            "events": slice,
-        });
-        let text = serde_json::to_string_pretty(&payload)
-            .map_err(|err| MemoryError::Storage(format!("serialize drill_down response: {err}")))?;
-        Ok(vec![Part::text(text)])
+        Ok(vec![Part::text(render_drill_down_transcript(
+            &stream_key,
+            start_event_id,
+            end_event_id,
+            &slice,
+        ))])
     }
 
     async fn handle_cap_remember(
@@ -702,6 +715,15 @@ impl MemoryManager {
     ) -> Result<Vec<Part>> {
         let cap_req: CapRememberArgs = decode_args(TOOL_REMEMBER, args)?;
         let actor = require_actor(ctx)?;
+        let valid_from_ms = cap_req
+            .valid_from
+            .as_deref()
+            .map(|raw| {
+                parse_utc_date_or_rfc3339_ms(raw, false).map_err(|msg| {
+                    MemoryError::InvalidArgument(format!("invalid 'valid_from': {msg}"))
+                })
+            })
+            .transpose()?;
         let target_bank = cap_req.bank.clone().unwrap_or_else(|| match actor {
             Actor::Bot { id, .. } => bot_private_bank(id),
             Actor::Foreground | Actor::Control { .. } | Actor::Extension { .. } => {
@@ -716,7 +738,7 @@ impl MemoryManager {
             kind: cap_req.kind,
             tags: cap_req.tags,
             entities: cap_req.entities,
-            valid_from_ms: cap_req.valid_from_ms,
+            valid_from_ms,
             // Capability callers may never forge tape stream pointers.
             stream_key: None,
             start_event_id: None,
@@ -725,9 +747,18 @@ impl MemoryManager {
         let response = self
             .write_explicit_memory(req, target_bank, actor_key(actor), Some(ctx))
             .await?;
-        let text = serde_json::to_string_pretty(&response)
-            .map_err(|err| MemoryError::Storage(format!("serialize remember response: {err}")))?;
-        Ok(vec![Part::text(text)])
+        let action = if response.created {
+            "created"
+        } else {
+            "reinforced"
+        };
+        let receipt = json!({
+            "memory_id": response.memory.id,
+            "bank": response.memory.bank,
+            "kind": response.memory.kind,
+            "action": action,
+        });
+        Ok(vec![Part::text(receipt.to_string())])
     }
 
     async fn handle_cap_forget(
@@ -747,9 +778,13 @@ impl MemoryManager {
         }
         let req: MemoryForgetRequest = decode_args(TOOL_FORGET, args)?;
         let response = self.execute_forget(req, Some(ctx)).await?;
-        let text = serde_json::to_string_pretty(&response)
-            .map_err(|err| MemoryError::Storage(format!("serialize forget response: {err}")))?;
-        Ok(vec![Part::text(text)])
+        let receipt = json!({
+            "memory_id": response.memory_id,
+            "bank": response.bank,
+            "invalidated": response.invalidated,
+            "valid_to_utc": format_utc_rfc3339(response.valid_to_ms),
+        });
+        Ok(vec![Part::text(receipt.to_string())])
     }
 
     async fn write_explicit_memory(
@@ -1381,9 +1416,9 @@ struct CapRecallArgs {
     #[serde(default)]
     tags: Vec<String>,
     #[serde(default)]
-    since_ms: Option<i64>,
+    since: Option<String>,
     #[serde(default)]
-    until_ms: Option<i64>,
+    until: Option<String>,
     #[serde(default)]
     include_historical: bool,
     #[serde(default)]
@@ -1414,7 +1449,132 @@ struct CapRememberArgs {
     #[serde(default)]
     entities: Vec<String>,
     #[serde(default)]
-    valid_from_ms: Option<i64>,
+    valid_from: Option<String>,
+}
+
+fn format_cap_recall_output(resp: &crate::contract::MemorySearchResponse) -> String {
+    if resp.hits.is_empty() {
+        return match resp.abstain_reason.as_deref() {
+            Some(reason) if !reason.trim().is_empty() => {
+                format!("No matching memories found ({reason}).")
+            }
+            _ => "No matching memories found.".to_owned(),
+        };
+    }
+
+    let mut out = format!("Found {} memory hit(s):", resp.hits.len());
+    for hit in &resp.hits {
+        let rec = &hit.memory;
+        let date = format_utc_date(rec.valid_from_ms.unwrap_or(rec.ingested_at_ms));
+        let historical_tag = if rec.valid_to_ms.is_some() {
+            " (historical)"
+        } else {
+            ""
+        };
+        let ref_suffix = rec
+            .tape_ref()
+            .map_or_else(String::new, |r| format!(" ref={r}"));
+        let _ = write!(
+            out,
+            "\n- [{date}] [{}] ({}){historical_tag} {} [id={}{ref_suffix}]",
+            rec.bank,
+            rec.kind,
+            rec.content.trim(),
+            rec.id
+        );
+    }
+    out
+}
+
+fn render_drill_down_transcript(
+    stream_key: &str,
+    start_event_id: u64,
+    end_event_id: u64,
+    events: &[&Event],
+) -> String {
+    let mut out = format!(
+        "[transcript stream={stream_key} events={start_event_id}..{end_event_id} count={}]",
+        events.len()
+    );
+    for ev in events {
+        let ts = format_utc_datetime(ev.created_at);
+        let interrupted_tag = if ev.interrupted { " interrupted" } else { "" };
+        match &ev.kind {
+            EventKind::User { parts } => {
+                let src = ev
+                    .source
+                    .as_ref()
+                    .map_or_else(String::new, |s| format!(" [{}]", s.id));
+                let _ = write!(
+                    out,
+                    "\n#{} [{ts}] User{src}: {}",
+                    ev.id,
+                    summarize_transcript_parts(parts)
+                );
+            }
+            EventKind::Assistant(turn) => {
+                let text = summarize_transcript_parts(&turn.parts);
+                if text.is_empty() {
+                    let _ = write!(out, "\n#{} [{ts}] Assistant{interrupted_tag}:", ev.id);
+                } else {
+                    let _ = write!(
+                        out,
+                        "\n#{} [{ts}] Assistant{interrupted_tag}: {text}",
+                        ev.id
+                    );
+                }
+                for call in &turn.calls {
+                    let args_str = serde_json::to_string(&call.args).unwrap_or_default();
+                    let _ = write!(
+                        out,
+                        "\n  -> call({}) {}({args_str})",
+                        call.call_id, call.name
+                    );
+                }
+            }
+            EventKind::CapabilityResult {
+                call_id,
+                parts,
+                is_error,
+            } => {
+                let err_tag = if *is_error { " error" } else { "" };
+                let _ = write!(
+                    out,
+                    "\n#{} [{ts}] Result(call={call_id}{err_tag}{interrupted_tag}): {}",
+                    ev.id,
+                    summarize_transcript_parts(parts)
+                );
+            }
+        }
+    }
+    out
+}
+
+fn summarize_transcript_parts(parts: &[Part]) -> String {
+    let mut chunks = Vec::with_capacity(parts.len());
+    for part in parts {
+        match part {
+            Part::Text { text } => {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    chunks.push(trimmed.to_owned());
+                }
+            }
+            Part::Blob { id, mime, name } => {
+                let label = name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())
+                    .map_or_else(String::new, |n| format!(" name={n}"));
+                chunks.push(format!("[blob id={id} mime={mime}{label}]"));
+            }
+            Part::Data { kind, payload } => {
+                let body = serde_json::to_string(payload).unwrap_or_default();
+                chunks.push(format!("[data {kind}: {body}]"));
+            }
+        }
+    }
+    chunks.join(" | ")
 }
 
 fn decode_args<T: DeserializeOwned>(op: &str, value: Value) -> Result<T> {
