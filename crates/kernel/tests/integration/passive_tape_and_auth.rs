@@ -184,11 +184,9 @@ async fn event_append_channel_persists_pins_and_broadcasts_without_waking_foregr
     assert!(!dup_receipt.created && dup_receipt.event_id == a_receipt.event_id);
     assert_eq!(h.kernel.foreground_inbox().len(), 0);
     assert_eq!(h.oracle.recorded_requests().len(), 0);
-    assert!(
-        h.events
-            .list_since(Timeline::Foreground, 0, 10)
-            .await?
-            .is_empty()
+    assert_eq!(
+        h.events.list_since(Timeline::Foreground, 0, 10).await?,
+        Vec::new()
     );
 
     match (data_rx.try_recv()?, data_rx.try_recv()?) {
