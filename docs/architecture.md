@@ -23,7 +23,7 @@ o-machine/
 │   ├── proto/              # Zero-dependency serializable contracts (id, permissions, identity[/verify], pairing, actor, cancel, capability, policy, skill, event, hook, signal, extension, telemetry, oracle, store, runtime, control, wire, compat)
 │   ├── kernel/             # Pure microkernel (store/telemetry/oracle <- hook/signal/skill <- capability <- runtime <- bot <- gateway <- foreground)
 │   ├── storage/            # Persistence backends gated by Cargo features (in_memory/, sqlite/, fs/, postgres/, s3/)
-│   ├── oracle/             # Multi-vendor LLM routing, SSE streaming assembly, structured error classification, and unified backoff+failover scheduling
+│   ├── oracle/             # Multi-vendor LLM routing, multimodal media compilation, SSE streaming assembly, structured error classification, and unified backoff+failover scheduling
 │   ├── gateway/            # Pure symmetric HTTP/WS transport layer (`server` feature + low-level `client` transport + extensible WireCodec)
 │   ├── host/               # Feature-split leaf host-OS primitives (default: fs/env/ext constants; optional `tui`, `migrate`, `bundle`, `process`)
 │   └── sdk/                # Unified official zero-kernel SDK (`client` default with `RegistryClient` for apps/scripts, `ext` for bidirectional extensions/nodes, `ext-daemon` for `oms-ext-*`, `ext-cli` for `om-*`)

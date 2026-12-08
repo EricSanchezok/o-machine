@@ -39,9 +39,10 @@ pub(crate) fn format_pruned_media_placeholder(
 /// Computes the next monotonic `media_pruned_through_id` watermark for a timeline's uncompacted
 /// historical events (strictly before the incoming turn's `turn_start_id`).
 ///
-/// - When `cache_ttl_ms <= 0` (disabled), `history` is empty, or `now_ms - last.created_at < cache_ttl_ms`
-///   (provider Prompt Cache is still warm), returns `current_watermark` unchanged so warm prefixes
-///   are never invalidated.
+/// - When `cache_ttl_ms <= 0` (disabled), returns `0` immediately so runtime hot-reload deactivation
+///   clears any prior watermark.
+/// - When `history` is empty or `now_ms - last.created_at < cache_ttl_ms` (provider Prompt Cache is
+///   still warm), returns `current_watermark` unchanged so warm prefixes are never invalidated.
 /// - Once the cache is cold (`idle >= cache_ttl_ms`), advances monotonically to protect the most
 ///   recent `keep_recent_turns` completed turns (`0` prunes all completed history while still
 ///   leaving the current turn intact). Never retreats below `current_watermark` so subsequent warm
