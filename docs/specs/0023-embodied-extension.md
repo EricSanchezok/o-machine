@@ -1,11 +1,11 @@
 # Universal Real-Time Embodied Dual-Brain Extension (`extensions/embodied`)
 
 Artifact-Version: 1
-Status: Draft
+Status: Approved
 
 ## Intent
 
-Provide a domain-neutral, first-party hot-pluggable real-time embodiment runtime extension (`extensions/embodied`, package `om-ext-embodied`: `extension.toml` + `oms-ext-embodied` + `om-embodied`) over O-Machine's existing `om-ext/0-alpha` `ExtensionPlane` (`WS /v1/extension`) with **zero modifications to `crates/*`, `apps/server`, or `apps/cli`**.
+Provide a domain-neutral, first-party hot-pluggable real-time embodiment runtime extension (`extensions/embodied`, package `om-ext-embodied`: `extension.toml` + `oms-ext-embodied` + `om-embodied`) over O-Machine's existing `om-ext/0-alpha` `ExtensionPlane` (`WS /v1/extension`, [ADR 0022](../decisions/0022-embodied-extension-architecture.md)) with **zero modifications to `crates/*`, `apps/server`, or `apps/cli`**.
 
 Core design principles ("mechanism, not policy"):
 
@@ -26,8 +26,9 @@ Non-goals:
 
 1. **Manifest, Storage, Least-Privilege Permissions & Deployment Symmetry ([Spec 0015](0015-declarative-extension-configuration.md), [Spec 0018](0018-symmetric-extension-authorization.md))**:
    - `extensions/embodied/extension.toml` declares `id = "embodied"`, `protocol = "om-ext/0-alpha"`, `upcalls = ["capability", "hook", "control", "signal", "skill"]`, `hook_points = ["before_infer"]`, `control_provide = ["embodied"]`, `signal_emit = ["embodied"]`, and strictly minimal `syscalls = ["storage", "secrets", "bot_control"]` (no `timeline_submit`, `timeline_read`, `inference`, or `prompt`).
-   - Persists lightweight Body/Cerebellum registry metadata in O-Machine's scoped `StateStore` (`ext:embodied:*` via `state.*`, requiring zero kernel DB migrations and automatically covered by `oms backup / restore`) and stores Cerebellum API keys and Body token hashes in an isolated `0600` HKDF+AEAD `EmbodiedVault`.
-   - Runs identically under `oms ExtensionHost` or standalone/sidecar `PlaneAccess::EXTENSION` (`[[extensions.external]]`), with `host` (`oms-ext-embodied`) / `client` (`om-embodied`) feature split, `[lib] test = false`, `unsafe_code = "forbid"`, centralized `OMACHINE_EMBODIED_*` env registry, and `pub(crate)` internal traits (`CerebellumDriver`, `BodyTransport`, `SessionCoordinator`).
+   - Declares a host-managed `[config]` section (`schema_version = 1`, `reload = "hot"`, `test_action = "embodied.test_config"`) with zero unsatisfied required fields (immediate start on `om ext install embodied`, hot-reloaded via `on_config_changed`), covering reverse WebSocket bind address, disconnect grace window, default hysteresis/escalation/circuit-breaker/trace knobs, and per-Body tool quota caps.
+   - Persists lightweight Body/Cerebellum registry metadata in O-Machine's scoped `StateStore` (`ext:embodied:*` via `state.*`, requiring zero kernel DB migrations and automatically covered by `oms backup / restore`) and stores Cerebellum API keys and salted SHA-256 Body token hashes in an isolated `0600` HKDF+AEAD `EmbodiedVault`.
+   - Runs identically under `oms ExtensionHost` or standalone/sidecar `PlaneAccess::EXTENSION` (`[[extensions.external]]`), with `host` (`oms-ext-embodied`) / `client` (`om-embodied`) feature split, `[lib] test = false`, `unsafe_code = "forbid"`, zero `kernel`/`gateway`/`axum` production dependencies, centralized `OMACHINE_EMBODIED_*` env registry, and `pub(crate)` internal traits (`CerebellumDriver`, `BodyTransport`, `SessionCoordinator`).
 2. **Brain-Cerebellum Coordination Mechanisms (`session/`)**:
    - **Exclusive Body Lease & Explicit Safety Lock**: `1 Body -> at most 1 Bot` write lease (`1 Bot -> N Bodies`, optional `body_id` when 1 Body bound). Safety lock (`SafetyLocked <-> ReadyIdle`) is enforced whenever the Body declares `require_safety_unlock = true` in `body.handshake` or the operator overrides it; `Signal::BotStatusChanged { status: Closed }` and `Signal::TokenRevoked` deterministically stop and release affected sessions.
    - **Monotonic `directive_revision` & Domain-Neutral `Directive`**: Each `set_directive` / `stop` increments `directive_revision: u64`; stale remote Cerebellum responses (`response.directive_revision < current_revision`) are dropped unconditionally. `Directive` carries strictly `{ intent, rules[], params, cerebellum_override?, ttl_secs? }` (optional `params` validated against Body-declared `directive_params_schema`).
@@ -41,27 +42,41 @@ Non-goals:
 4. **Domain-Agnostic Body Protocol (`om-body/0-alpha`) & `body/transport/`**:
    - Transports: `ReverseWsTransport` (primary for NAT-behind robots/clients, Text JSON + zero-Base64 Binary media frames `OMBF` via `MediaFrameCodec`), `StdioTransport` (local managed subprocesses), and optional `ForwardWsTransport`.
    - Six atomic primitives using full domain field names (`sequence`, `timestamp_ms`, `directive_revision`, `media_streams`, `stream_id`): `body.handshake`, atomic same-tick `body.perception` (push) / `body.sense` (pull) unifying `summary_text`, `state`, named `tensors`, Binary `frames`, read-only `cues`, `active_execution`, and discrete `options`, `body.execute` (monotonic `sequence` + `valid_until_ms`), `body.stop`, `body.invoke_tool`, and `body.event`.
-   - Symmetrical Control Plane RPCs: `embodied.body.{list, get, upsert, remove, bind_cerebellum, token_create, token_revoke, unlock, lock}`, `embodied.session.{list, inspect, trace, detach, emergency_stop}`, and `embodied.status`.
+   - Symmetrical Control Plane RPCs: `embodied.body.{list, get, upsert, remove, bind_cerebellum, token_create, token_revoke, unlock, lock}`, `embodied.session.{list, inspect, trace, detach, emergency_stop}`, `embodied.status`, and `embodied.test_config`.
 5. **Minimal Bot Capability Surface & Dynamic Per-Body Tool Groups ([Spec 0020](0020-semantic-capability-error-architecture.md))**:
    - Base `embodied` group (`AgentExposure::Bot`, `"additionalProperties": false`): `list_bodies`, `attach`, `detach`, `set_directive`, `stop`, `observe`.
    - Body `domain_tools` register dynamically via `BodyRegistry` as isolated per-Body `CapabilityGroup`s (`ext_embodied_b_<slug>__*`) gaining kernel `jsonschema` validation and `BotPolicy` scoping, protected by a configurable disconnect grace window (`300s` default) returning `[temporarily_unavailable]` instead of thrashing Prompt KV-Caches.
 
 ## Plan
 
-1. Review [docs/research/embodied/design-draft.md](../research/embodied/design-draft.md) (v3) to confirm final sign-off on the symmetrical layout and wire contracts.
-2. Record the MADR decision in `docs/decisions/` and promote this draft to a numbered Approved spec.
-3. Implement `extensions/embodied` (`om-ext-embodied`) core runtime (`cerebellum/`, `body/`, `session/`, `vault.rs`, `blob_bridge.rs`, `handler.rs`, `client.rs`, `cli/`, `bin/`) inside this isolated worktree.
-4. Verify all coordination, safety, backpressure, fault-injection, binary framing, and dynamic-tool invariants with deterministic Mock Body and Mock Cerebellum integration suites before building any external Body Adapter.
+1. Record [ADR 0022](../decisions/0022-embodied-extension-architecture.md) and promote this spec to `0023-embodied-extension.md` (`Status: Approved`).
+2. Implement `extensions/embodied` (`om-ext-embodied`) core contracts, config, env, layout, `EmbodiedVault`, `BlobBridge`, and `HostPort`.
+3. Implement `cerebellum/` (`CerebellumRegistry` + `DjevDriver`, `OpenAiStructuredDriver`, `ActionChunkDriver`, `CustomHttpDriver`), `body/` (`BodyRegistry` + `ReverseWsTransport`, `ForwardWsTransport`, `StdioTransport`, `MediaFrameCodec`), and `session/` (`SessionCoordinator`, `control_loop`, `HysteresisEvaluator`, `EscalationGate`, `SessionRecorder`).
+4. Wire `EmbodiedManager`, `ExtensionHandler`, `EmbodiedControlClient`, `om-embodied` CLI, and `oms-ext-embodied` / `om-embodied` binaries.
+5. Verify with modular unit tests, real loopback `GatewayServer` + Mock Body + Mock Cerebellum integration tests, live end-to-end DeepSeek API validation, bundle packaging, and full workspace lint/test/governance gates before promoting ADR 0022 to `Accepted` and this spec to `Implemented`.
 
 ## Verification
 
-- Governance & doc gates on draft stage: `node scripts/run-gates.mjs`
-- Post-implementation (planned):
-  - `cargo fmt --all -- --check`
-  - `cargo clippy --workspace --all-targets --all-features -- -D warnings`
-  - Feature-isolated clippy for `om-ext-embodied` (`host` and `client`)
-  - `cargo test --workspace --all-features` covering `directive_revision` staleness drop, single in-flight Latest-Wins backpressure, hysteresis & `preempt_hysteresis`, `require_safety_unlock` safety lock & `PausedByHuman`, dynamic `CapabilityGroup` grace-window & `jsonschema` enforcement, S1/S2 emergency preemption, untrusted telemetry wrapping, multi-Cerebellum routing/fallback/`none` mode, `OMBF` binary media framing, and `BotStatus::Closed` / `TokenRevoked` teardown.
+- `node scripts/run-gates.mjs`
+- `cargo fmt --all -- --check`
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings`
+- `cargo clippy -p om-ext-embodied --no-default-features --features host --all-targets -- -D warnings`
+- `cargo clippy -p om-ext-embodied --no-default-features --features client --all-targets -- -D warnings`
+- `cargo test --workspace --all-features`
+- `cargo tree -p om-ext-embodied --edges normal | grep -E "kernel|axum|gateway"` (empty)
+- `cargo tree -p o-machine-server --edges normal | grep "embodied"` (empty)
+- Integration & acceptance scenarios covering:
+  1. `directive_revision` staleness drop (late remote Cerebellum response dropped after `stop` / new `set_directive`).
+  2. Single in-flight backpressure + Latest-Wins (high-rate Body perception with slow Cerebellum RTT, zero queue lag).
+  3. Hysteresis (`switch_margin`, `min_commit_ms`, `active_execution.interruptible`) and Body-declared `preempt_hysteresis`.
+  4. `require_safety_unlock = true/false` safety lock lifecycle (`SafetyLocked <-> ReadyIdle`), human kill-switch `PausedByHuman`, and recovery.
+  5. Option A dynamic per-Body `CapabilityGroup` registration, disconnect grace window (`[temporarily_unavailable]` without unregistering), expiry cleanup, and kernel `jsonschema` pre-validation.
+  6. S1/S2 arbitration: normal S1 pauses during Brain domain tool execution while `Emergency` cancels the tool `CancelToken` and wakes Bot with `Priority::Urgent`.
+  7. Untrusted external Body text truncation and `<untrusted_body_telemetry body="...">` boundary wrapping in `BeforeInfer` (`< 1 ms`, empty for `Foreground`/unbound Bots).
+  8. Multi-Cerebellum routing (`Directive.cerebellum_override -> Body binding -> mode default -> fallback_id`), compatibility validation, circuit-breaker failover, stateful `session_id` reset, and `cerebellum = none` Brain-only mode.
+  9. `OMBF` Binary media frames correlated with `body.perception` and uploaded via `blob_bridge.rs` to `/v1/blobs` as `Part::Blob`.
+  10. `Signal::BotStatusChanged { status: Closed }` and `Signal::TokenRevoked` deterministic teardown, plus `StdioTransport` managed subprocess lifecycle and `om-embodied` CLI round-trips.
 
 ## Evidence
 
-Pending approval and implementation. Design discussion baseline (v3): [docs/research/embodied/design-draft.md](../research/embodied/design-draft.md).
+Pending implementation and verification. Design blueprint: [docs/research/embodied/design-draft.md](../research/embodied/design-draft.md).
