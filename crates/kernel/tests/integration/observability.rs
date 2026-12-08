@@ -80,6 +80,8 @@ async fn static_slots_sort_deterministically_hooks_target_zone_3a_and_kernel_shu
     // while `ContextHook` injected strictly into Zone 3 (`items` tail), never into `system`!
     let reqs = h.oracle.recorded_requests();
     let sys_txt = concat_parts_text(&reqs[0].system);
+    assert!(sys_txt.contains("<static_slot id=\"10-persona\">\nYou are Emily.\n</static_slot>"));
+    assert!(sys_txt.contains("<static_slot id=\"20-style\">\nBe concise.\n</static_slot>"));
     let pos_10 = sys_txt.find("You are Emily.").ok_or("missing 10-persona")?;
     let pos_20 = sys_txt.find("Be concise.").ok_or("missing 20-style")?;
     assert!(pos_10 < pos_20);
@@ -96,6 +98,7 @@ async fn static_slots_sort_deterministically_hooks_target_zone_3a_and_kernel_shu
         .join("\n");
     assert!(all_items_txt.contains("fg-memory: user likes Rust"));
     assert!(all_items_txt.contains("<runtime_snapshot>"));
+    assert!(all_items_txt.contains("\"now_utc\":\""));
 
     // 2. Telemetry captured Usage (time-series + summary), periodic Metrics samples, and flushed on shutdown.
     let usage_records = h

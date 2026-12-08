@@ -140,9 +140,20 @@ fn push_bot_zone_b1(items: &mut Vec<EventKind>, record: &BotRecord) {
         && !anchor.parts.is_empty()
     {
         items.push(EventKind::User {
-            parts: anchor.parts.clone(),
+            parts: wrap_task_anchor_parts(&anchor.parts),
         });
     }
+}
+
+fn wrap_task_anchor_parts(parts: &[Part]) -> Vec<Part> {
+    if let [Part::Text { text }] = parts {
+        return vec![Part::text(format!("<task_anchor>\n{text}\n</task_anchor>"))];
+    }
+    let mut wrapped = Vec::with_capacity(parts.len() + 2);
+    wrapped.push(Part::text("<task_anchor>"));
+    wrapped.extend(parts.iter().cloned());
+    wrapped.push(Part::text("</task_anchor>"));
+    wrapped
 }
 
 async fn project_bot_event(ev: Event, prune_media: bool, blobs: &dyn BlobStore) -> EventKind {

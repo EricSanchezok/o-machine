@@ -639,3 +639,136 @@ async fn truncated_tool_call_and_exhausted_transient_abort_cleanly_without_doubl
     assert_eq!(h.oracle.recorded_requests().len(), 2);
     Ok(())
 }
+
+struct SequenceCapability {
+    spec: CapabilitySpec,
+    outputs: std::sync::Mutex<std::collections::VecDeque<String>>,
+}
+
+#[async_trait]
+impl Capability for SequenceCapability {
+    fn spec(&self) -> &CapabilitySpec {
+        &self.spec
+    }
+
+    async fn invoke(
+        &self,
+        _args: Value,
+        _ctx: InvokeContext,
+    ) -> kernel::Result<kernel::capability::CapabilityOutput> {
+        let next = self
+            .outputs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop_front()
+            .unwrap_or_default();
+        Ok(kernel::capability::CapabilityOutput::ok(vec![Part::text(
+            next,
+        )]))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stuck_detector_allows_incremental_polling_and_aborts_hung_volatile_polls() -> TestResult {
+    let mut cfg = TestHarness::default_config();
+    cfg.stuck_warn_threshold = 2;
+    cfg.stuck_abort_threshold = 3;
+    let h = TestHarness::with_config(cfg);
+
+    let streaming_outputs = (1..=5)
+        .map(|i| {
+            json!({
+                "proc_id": "p_1",
+                "state": if i < 5 { "running" } else { "exited" },
+                "elapsed_ms": i * 1_000,
+                "silent_for_ms": 50,
+                "output": format!("step-{i}-log\n"),
+            })
+            .to_string()
+        })
+        .collect();
+    let hung_outputs = (1..=3)
+        .map(|i| {
+            json!({
+                "proc_id": "p_2",
+                "state": "running",
+                "elapsed_ms": i * 5_000,
+                "silent_for_ms": i * 5_000,
+                "output": "",
+            })
+            .to_string()
+        })
+        .collect();
+    h.kernel.capabilities().register_group(
+        CapabilityGroupMeta {
+            name: "poll".to_owned(),
+            exposure: AgentExposure::Foreground,
+            claim: None,
+            instructions: None,
+        },
+        vec![
+            Arc::new(SequenceCapability {
+                spec: CapabilitySpec {
+                    name: "stream".to_owned(),
+                    description: "returns incremental build logs".to_owned(),
+                    params_schema: json!({"type": "object"}),
+                    locks: Vec::new(),
+                    interrupt_policy: InterruptPolicy::Cancel,
+                },
+                outputs: std::sync::Mutex::new(streaming_outputs),
+            }),
+            Arc::new(SequenceCapability {
+                spec: CapabilitySpec {
+                    name: "hung".to_owned(),
+                    description: "returns silent running status with ticking elapsed_ms".to_owned(),
+                    params_schema: json!({"type": "object"}),
+                    locks: Vec::new(),
+                    interrupt_policy: InterruptPolicy::Cancel,
+                },
+                outputs: std::sync::Mutex::new(hung_outputs),
+            }),
+        ],
+    )?;
+
+    let (session, _rx) = h.connect_channel("cli:poll", "cli", "tok-poll")?;
+
+    // 1. Five identical calls returning fresh incremental output complete cleanly without warning.
+    send_text_frame(&h, &session, "p1", "wait for build").await?;
+    for i in 1..=5 {
+        h.oracle.push_step(
+            "foreground",
+            ScriptedStep::turn(call_turn(
+                &format!("s{i}"),
+                "poll__stream",
+                json!({"id": "p_1", "wait_ms": 1000}),
+            )),
+        );
+    }
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(text_turn("build finished")),
+    );
+    let done = h.kernel.step().await?;
+    assert!(done.is_some());
+
+    // 2. Three identical calls to a hung process with only ticking elapsed_ms/silent_for_ms abort.
+    send_text_frame(&h, &session, "p2", "wait for hung proc").await?;
+    for i in 1..=3 {
+        h.oracle.push_step(
+            "foreground",
+            ScriptedStep::turn(call_turn(
+                &format!("h{i}"),
+                "poll__hung",
+                json!({"id": "p_2", "wait_ms": 5000}),
+            )),
+        );
+    }
+    let err = h
+        .kernel
+        .step()
+        .await
+        .err()
+        .ok_or("expected stuck guardrail abort on hung process")?;
+    assert_eq!(err.code(), "guardrail_exceeded");
+    Ok(())
+}

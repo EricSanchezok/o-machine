@@ -21,8 +21,8 @@ use serde_json::json;
 
 use crate::cancel::CancelToken;
 use crate::capability::{
-    BatchDeps, BudgetTracker, Caller, CapabilityRegistry, RunBudget, StuckDetector, StuckVerdict,
-    execute_batch,
+    BatchDeps, BudgetTracker, Caller, CapabilityRegistry, ObservedCall, RunBudget, StuckDetector,
+    StuckVerdict, execute_batch,
 };
 use crate::clock::Clock;
 use crate::error::{KernelError, Result};
@@ -220,19 +220,19 @@ pub(crate) async fn run_turn<H: TurnHost>(
             });
         }
 
-        let (last_result_event, all_errored) =
+        let committed =
             run_and_commit_calls(deps, host, ctx, &calls, &budget_tracker, &step_cancel).await?;
         let step_was_preempted = step_cancel.is_cancelled();
         drop(step_guard);
 
         if turn_abort.is_cancelled() {
             return Ok(TurnOutcome::Aborted {
-                partial_event: last_result_event,
+                partial_event: committed.into_iter().last(),
             });
         }
-
         if !step_was_preempted {
-            check_stuck_detector(deps, host, ctx, &mut stuck_detector, &calls, all_errored).await?;
+            let obs = pair_observations(&calls, &committed);
+            check_stuck_detector(deps, host, ctx, &mut stuck_detector, &obs).await?;
         }
 
         drain_and_commit_envelopes(host, ctx, inbox).await?;
@@ -284,7 +284,7 @@ async fn run_and_commit_calls<H: TurnHost>(
     calls: &[CapabilityCall],
     budget_tracker: &BudgetTracker,
     step_cancel: &CancelToken,
-) -> Result<(Option<Event>, bool)> {
+) -> Result<Vec<Event>> {
     host.on_capability_calls(calls);
     let caller = host.caller();
     let call_cancel = step_cancel.child();
@@ -318,7 +318,7 @@ async fn run_and_commit_calls<H: TurnHost>(
     .await;
     drop(budget_timer);
 
-    let mut last_event = None;
+    let mut committed = Vec::with_capacity(calls.len());
     for (call, (result_kind, interrupted)) in calls.iter().zip(batch.results) {
         let event = commit_and_append_item(host, ctx, result_kind, interrupted).await?;
         if let EventKind::CapabilityResult {
@@ -329,7 +329,7 @@ async fn run_and_commit_calls<H: TurnHost>(
         {
             host.on_capability_result(call_id, &call.name, parts, *is_error);
         }
-        last_event = Some(event);
+        committed.push(event);
     }
 
     if budget_expired.load(Ordering::Acquire) {
@@ -340,7 +340,27 @@ async fn run_and_commit_calls<H: TurnHost>(
         });
     }
 
-    Ok((last_event, batch.all_errored))
+    Ok(committed)
+}
+
+fn pair_observations<'a>(
+    calls: &'a [CapabilityCall],
+    committed_results: &'a [Event],
+) -> Vec<ObservedCall<'a>> {
+    calls
+        .iter()
+        .zip(committed_results.iter())
+        .filter_map(|(call, event)| match &event.kind {
+            EventKind::CapabilityResult {
+                parts, is_error, ..
+            } => Some(ObservedCall {
+                call,
+                result_parts: parts,
+                is_error: *is_error,
+            }),
+            _ => None,
+        })
+        .collect()
 }
 
 async fn check_stuck_detector<H: TurnHost>(
@@ -348,10 +368,9 @@ async fn check_stuck_detector<H: TurnHost>(
     host: &mut H,
     ctx: &mut Context,
     detector: &mut StuckDetector,
-    calls: &[CapabilityCall],
-    all_errored: bool,
+    observations: &[ObservedCall<'_>],
 ) -> Result<()> {
-    match detector.observe(calls, all_errored) {
+    match detector.observe(observations) {
         StuckVerdict::Healthy => Ok(()),
         StuckVerdict::Warn(warning) => {
             let warn_kind = EventKind::User {

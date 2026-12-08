@@ -13,7 +13,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use kernel::capability::{Capability, CapabilityGroupMeta, CapabilityOutput, InvokeContext};
 use kernel::foreground::{FOREGROUND_COMPACTION_KEY, ForegroundCompaction};
-use kernel::store::{EventStore, NewEvent, StateStore};
+use kernel::store::{BlobStore, EventStore, NewEvent, StateStore};
 use kernel::telemetry::Telemetry;
 use kernel::{KernelError, OracleErrorKind};
 use proto::Bytes;
@@ -176,7 +176,9 @@ fn assert_post_compaction_anchor_preserved(h: &TestHarness) {
         _ => String::new(),
     };
     assert!(item0.contains("Captured initial UI snapshot s1."));
+    assert!(item1.contains("<task_anchor>"));
     assert!(item1.contains("Execute migration v2 end-to-end"));
+    assert!(item1.contains("</task_anchor>"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -423,5 +425,115 @@ async fn context_overflow_heals_via_same_model_emergency_compact_then_falls_back
             && t.payload["class"] == "context_healing"
             && t.payload["stage"] == "deterministic_trim"
     }));
+    Ok(())
+}
+
+async fn seed_foreground_send_turn(h: &TestHarness) -> TestResult {
+    let blob_id = h
+        .blobs
+        .put(BlobData::new(
+            "application/pdf",
+            Some("architecture.pdf".to_owned()),
+            Bytes::from_static(b"%PDF-1.4"),
+        ))
+        .await?;
+    h.blobs
+        .pin("kernel:events", std::slice::from_ref(&blob_id))
+        .await?;
+    let events = [
+        EventKind::User {
+            parts: vec![
+                Part::text("Please summarize attached doc"),
+                Part::blob(
+                    blob_id,
+                    "application/pdf",
+                    Some("architecture.pdf".to_owned()),
+                ),
+                Part::Data {
+                    kind: "ticket".to_owned(),
+                    payload: json!({ "ticket_id": "OPS-409", "priority": "p1" }),
+                },
+            ],
+        },
+        EventKind::Assistant(proto::event::AssistantTurn {
+            parts: Vec::new(),
+            reasoning: Vec::new(),
+            calls: vec![proto::capability::CapabilityCall::new(
+                "call_send_1",
+                "send",
+                json!({
+                    "target": "cli:args",
+                    "parts": [{ "type": "text", "text": "Confirmed deployment window 03:00 UTC" }]
+                }),
+            )],
+        }),
+        EventKind::CapabilityResult {
+            call_id: "call_send_1".to_owned(),
+            parts: vec![Part::text("delivered")],
+            is_error: false,
+        },
+    ];
+    for kind in events {
+        h.events
+            .append(NewEvent::foreground(None, kind, false))
+            .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn archive_transcript_preserves_call_args_blob_names_and_data_previews() -> TestResult {
+    let mut cfg = TestHarness::default_config();
+    cfg.foreground_compaction_watermark_pct = 75;
+    cfg.foreground_min_recent_groups = 1;
+    let h = TestHarness::with_config(cfg);
+    h.oracle.set_max_context_tokens(1_000);
+
+    let (session, _rx) = h.connect_channel("cli:args", "cli", "tok-args")?;
+    seed_foreground_send_turn(&h).await?;
+
+    // Turn 2: Crosses compaction watermark, feeding Turn 1 into `generate:foreground`.
+    send_text_frame(&h, &session, "t2", "proceed").await?;
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::with_input_tokens(text_turn("ok"), 850),
+    );
+    h.oracle.push_step(
+        "generate:foreground",
+        ScriptedStep::turn(text_turn(
+            "## Active Threads & Channels\n- cli:args confirmed 03:00 UTC",
+        )),
+    );
+    h.kernel.step().await?;
+    h.kernel.flush_compactor().await;
+
+    let comp_req = h
+        .oracle
+        .recorded_requests()
+        .into_iter()
+        .find(|r| r.is_generate && r.model == "foreground")
+        .ok_or("expected foreground compactor generate request")?;
+    let comp_prompt = comp_req
+        .items
+        .iter()
+        .map(|i| match i {
+            EventKind::User { parts } => concat_parts_text(parts),
+            _ => String::new(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        comp_prompt.contains("-> call(call_send_1) send(")
+            && comp_prompt.contains("Confirmed deployment window 03:00 UTC"),
+        "compactor transcript must preserve call.args payloads: {comp_prompt}"
+    );
+    assert!(
+        comp_prompt.contains("name=architecture.pdf"),
+        "compactor transcript must preserve Blob filenames: {comp_prompt}"
+    );
+    assert!(
+        comp_prompt.contains("[data ticket:") && comp_prompt.contains("OPS-409"),
+        "compactor transcript must preserve Part::Data JSON previews: {comp_prompt}"
+    );
     Ok(())
 }

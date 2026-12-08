@@ -134,3 +134,32 @@ impl Clock for ManualClock {
         Self::now_ms(self)
     }
 }
+
+const MS_PER_DAY: i64 = 86_400_000;
+
+/// Formats a Unix epoch timestamp in milliseconds as an RFC 3339 UTC timestamp
+/// (`YYYY-MM-DDTHH:MM:SSZ`, zero external dependencies).
+// Source: Howard Hinnant's public-domain Gregorian calendar conversion (`civil_from_days`).
+#[must_use]
+pub(crate) fn format_utc_rfc3339(epoch_ms: i64) -> String {
+    let days = epoch_ms.div_euclid(MS_PER_DAY);
+    let rem_ms = epoch_ms.rem_euclid(MS_PER_DAY);
+    let hour = rem_ms / 3_600_000;
+    let minute = (rem_ms % 3_600_000) / 60_000;
+    let second = (rem_ms % 60_000) / 1_000;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn civil_from_days(days_since_epoch: i64) -> (i64, i64, i64) {
+    let z = days_since_epoch + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    (y + i64::from(m <= 2), m, d)
+}

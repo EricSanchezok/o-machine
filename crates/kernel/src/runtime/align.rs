@@ -287,6 +287,10 @@ pub(crate) fn archive_transcript_budget(max_context_tokens: usize) -> usize {
     max_context_tokens.saturating_mul(2).max(16 * 1024)
 }
 
+const MAX_ARCHIVE_PART_PREVIEW_BYTES: usize = 2048;
+const MAX_ARCHIVE_CALL_ARGS_BYTES: usize = 2048;
+const MAX_ARCHIVE_DATA_PREVIEW_BYTES: usize = 512;
+
 /// Renders an archived slice of [`Event`]s (plus an optional `previous_summary`) into a bounded
 /// Markdown transcript shared by both Foreground and `Bot` compactors.
 pub(crate) fn format_archive_transcript(
@@ -311,14 +315,25 @@ pub(crate) fn format_archive_transcript(
                 );
             }
             EventKind::Assistant(turn) => {
-                let calls: Vec<&str> = turn.calls.iter().map(|c| c.name.as_str()).collect();
-                let _ = writeln!(
-                    body,
-                    "[Assistant #{} calls={:?}] {}",
-                    event.id,
-                    calls,
-                    summarize_parts_preview(&turn.parts)
-                );
+                let text_preview = summarize_parts_preview(&turn.parts);
+                if text_preview.is_empty() {
+                    let _ = writeln!(body, "[Assistant #{}]", event.id);
+                } else {
+                    let _ = writeln!(body, "[Assistant #{}] {text_preview}", event.id);
+                }
+                for call in &turn.calls {
+                    let raw_args = serde_json::to_string(&call.args).unwrap_or_default();
+                    let bounded_args = crate::text::truncate_utf8(
+                        &raw_args,
+                        MAX_ARCHIVE_CALL_ARGS_BYTES,
+                        "...[truncated]",
+                    );
+                    let _ = writeln!(
+                        body,
+                        "  -> call({}) {}({bounded_args})",
+                        call.call_id, call.name
+                    );
+                }
             }
             EventKind::CapabilityResult {
                 call_id,
@@ -358,21 +373,34 @@ fn summarize_parts_preview(parts: &[Part]) -> String {
                     push_spaced(&mut out, text);
                 }
             }
-            Part::Blob { id, mime, .. } => {
+            Part::Blob { id, mime, name } => {
                 if !out.is_empty() {
                     out.push(' ');
                 }
-                let _ = write!(out, "[blob {id} {mime}]");
+                match name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+                    Some(name) => {
+                        let _ = write!(out, "[blob {id} {mime} name={name}]");
+                    }
+                    None => {
+                        let _ = write!(out, "[blob {id} {mime}]");
+                    }
+                }
             }
-            Part::Data { kind, .. } => {
+            Part::Data { kind, payload } => {
                 if !out.is_empty() {
                     out.push(' ');
                 }
-                let _ = write!(out, "[data {kind}]");
+                let raw = serde_json::to_string(payload).unwrap_or_default();
+                let preview = crate::text::truncate_utf8(
+                    &raw,
+                    MAX_ARCHIVE_DATA_PREVIEW_BYTES,
+                    "...[truncated]",
+                );
+                let _ = write!(out, "[data {kind}: {preview}]");
             }
         }
     }
-    crate::text::truncate_utf8(&out, 2048, "...[truncated]")
+    crate::text::truncate_utf8(&out, MAX_ARCHIVE_PART_PREVIEW_BYTES, "...[truncated]")
 }
 
 fn push_spaced(out: &mut String, segment: &str) {

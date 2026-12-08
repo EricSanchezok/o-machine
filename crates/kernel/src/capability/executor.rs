@@ -63,8 +63,6 @@ pub(crate) struct BatchDeps<'a> {
 pub(crate) struct BatchOutcome {
     /// `(EventKind::CapabilityResult, interrupted)` pairs aligned 1:1 with input `calls`.
     pub(crate) results: Vec<(EventKind, bool)>,
-    /// `true` when every call in the batch returned an error or cancellation.
-    pub(crate) all_errored: bool,
 }
 
 /// Executes all `calls` concurrently while guaranteeing every `call_id` receives a paired
@@ -150,16 +148,12 @@ pub(crate) async fn execute_batch(
     }
 
     let step_cancelled = cancel.is_cancelled();
-    let mut all_errored = true;
     let mut results = Vec::with_capacity(calls.len());
 
     for (idx, call) in calls.iter().enumerate() {
         let single = outcomes[idx]
             .take()
             .unwrap_or_else(|| cancelled_outcome(&call.name));
-        if !single.is_error {
-            all_errored = false;
-        }
         let interrupted = single.was_cancelled && step_cancelled;
         results.push((
             EventKind::CapabilityResult {
@@ -171,10 +165,7 @@ pub(crate) async fn execute_batch(
         ));
     }
 
-    BatchOutcome {
-        results,
-        all_errored,
-    }
+    BatchOutcome { results }
 }
 
 /// Runs the single pre-execution choke point: caller resolution (exposure + `BotPolicy`),
@@ -481,10 +472,7 @@ fn cancelled_batch(calls: &[CapabilityCall]) -> BatchOutcome {
             )
         })
         .collect();
-    BatchOutcome {
-        results,
-        all_errored: true,
-    }
+    BatchOutcome { results }
 }
 
 fn detached_outcome(encoded_name: &str) -> CallOutcome {

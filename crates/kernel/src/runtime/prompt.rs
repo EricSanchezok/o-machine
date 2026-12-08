@@ -123,7 +123,10 @@ pub(crate) fn append_static_slots(
                 continue;
             }
             used += text.len();
-            system.push(Part::text(text));
+            system.push(Part::text(format!(
+                "<static_slot id=\"{}\">\n{text}\n</static_slot>",
+                slot.slot_id
+            )));
         }
     }
 }

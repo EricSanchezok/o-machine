@@ -7,7 +7,9 @@
 
 use std::time::Duration;
 
+use proto::Value;
 use proto::capability::CapabilityCall;
+use proto::event::Part;
 pub use proto::runtime::RunBudget;
 use tokio::time::Instant;
 
@@ -79,6 +81,17 @@ impl BudgetTracker {
     }
 }
 
+/// Paired capability invocation and its committed outcome observed by [`StuckDetector`].
+#[derive(Debug, Clone, Copy)]
+pub struct ObservedCall<'a> {
+    /// Capability invocation issued by the model.
+    pub call: &'a CapabilityCall,
+    /// Result parts committed for `call`.
+    pub result_parts: &'a [Part],
+    /// Whether `call` resolved as an error.
+    pub is_error: bool,
+}
+
 /// Behavioral decision emitted by [`StuckDetector`] after inspecting a tool-call step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StuckVerdict {
@@ -90,11 +103,12 @@ pub enum StuckVerdict {
     Abort(String),
 }
 
-/// Stateful doom-loop detector catching consecutive identical calls (`A -> A -> A`) and
-/// 2-cycle ping-pong oscillations (`A -> B -> A -> B`).
+/// Stateful output-aware doom-loop detector catching consecutive no-progress repeats (`A -> A -> A`)
+/// and 2-cycle ping-pong oscillations (`A -> B -> A -> B`) while permitting healthy incremental
+/// polling whose normalized tool output changes across steps.
 // Source: OpenHands `StuckDetector` — https://github.com/All-Hands-AI/OpenHands/blob/main/openhands/controller/stuck.py
-// Derived: pattern-matching trailing action fingerprints to distinguish productive long-horizon runs
-// from repetitive loops, paired with warn-before-abort intervention.
+// Derived: pattern-matching trailing `(action, normalized_result)` fingerprints to distinguish
+// productive long-horizon runs from repetitive loops, paired with warn-before-abort intervention.
 #[derive(Debug)]
 pub struct StuckDetector {
     warn_threshold: usize,
@@ -120,13 +134,14 @@ impl StuckDetector {
         }
     }
 
-    /// Observes a completed step's `calls` and returns the behavioral verdict.
-    pub fn observe(&mut self, calls: &[CapabilityCall], all_errored: bool) -> StuckVerdict {
-        if self.warn_threshold == 0 || calls.is_empty() {
+    /// Observes a completed step's paired `(call, result_parts, is_error)` outcomes and returns
+    /// the behavioral verdict.
+    pub fn observe(&mut self, observations: &[ObservedCall<'_>]) -> StuckVerdict {
+        if self.warn_threshold == 0 || observations.is_empty() {
             return StuckVerdict::Healthy;
         }
 
-        let fp = fingerprint_calls(calls, all_errored);
+        let fp = fingerprint_step(observations);
         self.history.push(fp);
         let max_history = self.abort_threshold.saturating_mul(2).max(32);
         if self.history.len() > max_history {
@@ -194,26 +209,142 @@ impl StuckDetector {
     }
 }
 
-fn fingerprint_calls(calls: &[CapabilityCall], all_errored: bool) -> u64 {
-    let mut signatures: Vec<String> = calls
-        .iter()
-        .map(|c| {
-            let args_json = serde_json::to_string(&c.args).unwrap_or_default();
-            format!("{}:{args_json}", c.name)
-        })
-        .collect();
-    signatures.sort();
+/// Monotonic wall-clock / elapsed telemetry keys ignored when normalizing structured JSON tool
+/// outputs so a hung process polling with ticking `elapsed_ms`/`silent_for_ms` still hashes
+/// identically across no-progress steps.
+const VOLATILE_RESULT_KEYS: &[&str] = &[
+    "duration_ms",
+    "elapsed_ms",
+    "latency_ms",
+    "now_ms",
+    "silent_for_ms",
+    "ts_ms",
+];
 
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    hash ^= u64::from(all_errored);
-    hash = hash.wrapping_mul(0x0100_0000_01b3);
-    for sig in signatures {
-        for byte in sig.as_bytes() {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-        }
-        hash ^= 0xff;
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
+struct FnvHasher(u64);
+
+impl FnvHasher {
+    const fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
     }
-    hash
+
+    #[inline]
+    fn write_byte(&mut self, byte: u8) {
+        self.0 ^= u64::from(byte);
+        self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+    }
+
+    #[inline]
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_byte(byte);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.write_bytes(&value.to_le_bytes());
+    }
+
+    #[inline]
+    fn write_len_prefixed(&mut self, bytes: &[u8]) {
+        self.write_u64(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+        self.write_bytes(bytes);
+    }
+
+    const fn finish(self) -> u64 {
+        self.0
+    }
+}
+
+fn fingerprint_step(observations: &[ObservedCall<'_>]) -> u64 {
+    let mut call_hashes: Vec<u64> = observations.iter().map(fingerprint_observation).collect();
+    call_hashes.sort_unstable();
+
+    let mut hasher = FnvHasher::new();
+    hasher.write_u64(u64::try_from(call_hashes.len()).unwrap_or(u64::MAX));
+    for call_hash in call_hashes {
+        hasher.write_u64(call_hash);
+    }
+    hasher.finish()
+}
+
+fn fingerprint_observation(obs: &ObservedCall<'_>) -> u64 {
+    let mut hasher = FnvHasher::new();
+    hasher.write_len_prefixed(obs.call.name.as_bytes());
+    hash_json_value(&mut hasher, &obs.call.args, false);
+    hasher.write_byte(u8::from(obs.is_error));
+    hasher.write_u64(u64::try_from(obs.result_parts.len()).unwrap_or(u64::MAX));
+    for part in obs.result_parts {
+        hash_result_part(&mut hasher, part);
+    }
+    hasher.finish()
+}
+
+fn hash_result_part(hasher: &mut FnvHasher, part: &Part) {
+    match part {
+        Part::Text { text } => {
+            let trimmed = text.trim();
+            if (trimmed.starts_with('{') || trimmed.starts_with('['))
+                && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+            {
+                hasher.write_byte(0x13);
+                hash_json_value(hasher, &parsed, true);
+            } else {
+                hasher.write_byte(0x10);
+                hasher.write_len_prefixed(trimmed.as_bytes());
+            }
+        }
+        Part::Blob { id, mime, name } => {
+            hasher.write_byte(0x11);
+            hasher.write_len_prefixed(id.as_str().as_bytes());
+            hasher.write_len_prefixed(mime.as_bytes());
+            hasher.write_len_prefixed(name.as_deref().unwrap_or("").as_bytes());
+        }
+        Part::Data { kind, payload } => {
+            hasher.write_byte(0x12);
+            hasher.write_len_prefixed(kind.as_bytes());
+            hash_json_value(hasher, payload, true);
+        }
+    }
+}
+
+fn hash_json_value(hasher: &mut FnvHasher, value: &Value, strip_volatile: bool) {
+    match value {
+        Value::Null => hasher.write_byte(0x01),
+        Value::Bool(b) => {
+            hasher.write_byte(0x02);
+            hasher.write_byte(u8::from(*b));
+        }
+        Value::Number(num) => {
+            hasher.write_byte(0x03);
+            let repr = num.to_string();
+            hasher.write_len_prefixed(repr.as_bytes());
+        }
+        Value::String(s) => {
+            hasher.write_byte(0x04);
+            hasher.write_len_prefixed(s.as_bytes());
+        }
+        Value::Array(items) => {
+            hasher.write_byte(0x05);
+            hasher.write_u64(u64::try_from(items.len()).unwrap_or(u64::MAX));
+            for item in items {
+                hash_json_value(hasher, item, strip_volatile);
+            }
+        }
+        Value::Object(map) => {
+            hasher.write_byte(0x06);
+            let mut entries: Vec<(&str, &Value)> = map
+                .iter()
+                .filter(|(k, _)| !(strip_volatile && VOLATILE_RESULT_KEYS.contains(&k.as_str())))
+                .map(|(k, v)| (k.as_str(), v))
+                .collect();
+            entries.sort_unstable_by_key(|(k, _)| *k);
+            hasher.write_u64(u64::try_from(entries.len()).unwrap_or(u64::MAX));
+            for (k, v) in entries {
+                hasher.write_len_prefixed(k.as_bytes());
+                hash_json_value(hasher, v, strip_volatile);
+            }
+        }
+    }
 }
