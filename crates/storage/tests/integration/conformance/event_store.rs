@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use kernel::ManualClock;
 use kernel::store::{AppendOutcome, EventStore, NewEvent, Timeline};
-use proto::event::{EventKind, Part};
+use proto::event::{EventKind, Part, Source};
 use proto::{BotId, SourceId};
 use tokio::task::JoinSet;
 
@@ -17,6 +17,7 @@ use crate::TestResult;
 pub(crate) async fn run(store: Arc<dyn EventStore>, clock: Arc<ManualClock>) -> TestResult {
     verify_isolation_and_queries(&store, &clock).await?;
     verify_idempotency_and_concurrency(&store).await?;
+    verify_exposed_idempotency_keys(&store).await?;
     Ok(())
 }
 
@@ -241,6 +242,8 @@ async fn verify_idempotency_and_concurrency(store: &Arc<dyn EventStore>) -> Test
     assert!(matches!(first, AppendOutcome::Created(_)));
     assert!(matches!(dup, AppendOutcome::Duplicate(_)));
     assert_eq!(first.event().id, dup.event().id);
+    assert_eq!(first.event().idempotency_key.as_deref(), Some("k-1"));
+    assert_eq!(dup.event().idempotency_key.as_deref(), Some("k-1"));
     assert!(matches!(other_stream, AppendOutcome::Created(_)));
     assert_ne!(first.event().id, other_stream.event().id);
 
@@ -301,5 +304,38 @@ async fn verify_idempotency_and_concurrency(store: &Arc<dyn EventStore>) -> Test
         }
     }
     assert_eq!(created_count, 1);
+    Ok(())
+}
+
+async fn verify_exposed_idempotency_keys(store: &Arc<dyn EventStore>) -> TestResult {
+    let bot_id = BotId::new("bot_idem_expose")?;
+    let bot_ev = store
+        .append(
+            NewEvent::bot(bot_id.clone(), None, user_text("wake"), false)
+                .with_idempotency_key(Some("bot-key-1".to_owned())),
+        )
+        .await?;
+    assert_eq!(bot_ev.event().idempotency_key.as_deref(), Some("bot-key-1"));
+    let bot_listed = store
+        .list_since(Timeline::Bot(bot_id.as_str()), 0, 10)
+        .await?;
+    assert_eq!(bot_listed.len(), 1);
+    assert_eq!(bot_listed[0].idempotency_key.as_deref(), Some("bot-key-1"));
+
+    // Foreground internal "{len}:{source_id}:{raw_key}" prefix unwraps cleanly across append & reads.
+    let fg_src = Source::new(SourceId::new("ext:bridge")?, "im");
+    let fg_scoped = format!("{}:{}:msg-77", fg_src.id.as_str().len(), fg_src.id);
+    let fg_ev = store
+        .append(
+            NewEvent::foreground(Some(fg_src), user_text("recorded"), false)
+                .with_idempotency_key(Some(fg_scoped)),
+        )
+        .await?;
+    assert_eq!(fg_ev.event().idempotency_key.as_deref(), Some("msg-77"));
+    let fg_listed = store
+        .range(Timeline::Foreground, fg_ev.event().id, fg_ev.event().id, 1)
+        .await?;
+    assert_eq!(fg_listed.len(), 1);
+    assert_eq!(fg_listed[0].idempotency_key.as_deref(), Some("msg-77"));
     Ok(())
 }

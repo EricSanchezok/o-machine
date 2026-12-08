@@ -311,6 +311,11 @@ async fn event_append_foreground_records_attributed_context_and_isolates_idempot
 
     let fg_events = h.events.list_since(Timeline::Foreground, 0, 10).await?;
     assert_eq!(fg_events.len(), 2);
+    assert!(
+        fg_events
+            .iter()
+            .all(|e| e.idempotency_key.as_deref() == Some("shared-key-1"))
+    );
     let src = fg_events[0].source.as_ref().ok_or("missing source")?;
     assert_eq!(
         src.meta.get("label").and_then(Value::as_str),
