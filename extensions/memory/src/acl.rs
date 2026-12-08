@@ -22,6 +22,8 @@ use crate::contract::{
     HOOK_RECALL_SHARED, MemoryError, Result,
 };
 
+const MAX_BOT_META_CACHE: usize = 256;
+
 /// Minimal immutable/semi-static metadata about a specialist Bot needed for ACL resolution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BotMeta {
@@ -222,15 +224,19 @@ impl BankAclResolver {
 
     /// Resolves effective read/write bank access for specialist `bot_id`.
     pub async fn resolve_bot(&self, bot_id: &BotId) -> Result<EffectiveBankAccess> {
-        let explicit_rules = self.backend.get_bot_acl(bot_id).await?;
         let meta = self.get_or_fetch_bot_meta(bot_id).await?;
-        let known_banks: Vec<String> = self
-            .backend
-            .list_banks()
-            .await?
-            .into_iter()
-            .map(|b| b.bank)
-            .collect();
+        self.resolve_bot_with_meta(bot_id, meta.as_ref()).await
+    }
+
+    /// Resolves effective read/write bank access for specialist `bot_id` using pre-fetched
+    /// [`BotMeta`] without issuing a duplicate `bot.get` RPC or retaining terminal Bot entries
+    /// in `meta_cache`.
+    pub async fn resolve_bot_with_meta(
+        &self,
+        bot_id: &BotId,
+        meta: Option<&BotMeta>,
+    ) -> Result<EffectiveBankAccess> {
+        let explicit_rules = self.backend.get_bot_acl(bot_id).await?;
 
         let own_bank = bot_private_bank(bot_id);
         let mut read_set = BTreeSet::new();
@@ -242,19 +248,26 @@ impl BankAclResolver {
 
         // Fail-safe Default-Deny whenever `owner.is_some()` OR bot metadata cannot be confirmed.
         let (bot_owner, default_deny) = match meta {
-            Some(ref info) if info.owner.is_none() => {
+            Some(info) if info.owner.is_none() => {
                 // Foreground/operator-owned internal Bot:
                 // - Reads `self/prefs` + auto-matched `work/*` (NEVER `self/private` by default).
                 // - Writes `work/*` alongside `bot/<self>`.
                 read_set.insert(BANK_SELF_PREFS.to_owned());
                 write_set.insert(format!("{BANK_WORK_PREFIX}*"));
 
+                let known_banks: Vec<String> = self
+                    .backend
+                    .list_banks()
+                    .await?
+                    .into_iter()
+                    .map(|b| b.bank)
+                    .collect();
                 for matched_bank in auto_match_work_banks(info, &known_banks) {
                     read_set.insert(matched_bank);
                 }
                 (None, false)
             }
-            Some(ref info) => {
+            Some(info) => {
                 // Extension-owned Bot (`owner.is_some()`): strict Default-Deny outside `bot/<self>`.
                 (info.owner.clone(), true)
             }
@@ -315,10 +328,17 @@ impl BankAclResolver {
         }
         let fetched = self.meta_provider.fetch_bot_meta(bot_id).await?;
         if let Some(ref meta) = fetched {
-            self.meta_cache
+            let mut cache = self
+                .meta_cache
                 .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(bot_id.clone(), meta.clone());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cache.len() >= MAX_BOT_META_CACHE
+                && !cache.contains_key(bot_id)
+                && let Some(evict_key) = cache.keys().next().cloned()
+            {
+                cache.remove(&evict_key);
+            }
+            cache.insert(bot_id.clone(), meta.clone());
         }
         Ok(fetched)
     }

@@ -327,6 +327,13 @@ fn temporal_cues_coreference_helpers_and_utf8_xml_budget_behave_accurately() -> 
     let recent = parse_temporal_cue("最近3天的进展", now_ms).ok_or("recent days missing")?;
     assert_eq!(format_utc_date(recent.since_ms), "2026-12-04");
 
+    // Regression: CJK queries containing ASCII hyphens must NEVER panic on char boundaries.
+    assert!(parse_temporal_cue("请帮我看看 O-Machine", now_ms).is_none());
+    assert!(parse_temporal_cue("我的-项目 进展如何", now_ms).is_none());
+    let cjk_iso =
+        parse_temporal_cue("请看下 2026-12-08 的计划", now_ms).ok_or("cjk iso missing")?;
+    assert_eq!(format_utc_date(cjk_iso.since_ms), "2026-12-08");
+
     // Pack multi-byte CJK hits strictly within tight byte budget without panicking.
     let hit = MemoryHit {
         memory: MemoryRecord {

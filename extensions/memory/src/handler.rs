@@ -7,7 +7,7 @@
 //! - Upcall #3 (`Hook`): `BeforeInfer` named hooks `recall_self`, `recall_shared`, `recall_bot`
 //! - Upcall #4 (`Signal`): `Events` (coreference + debounce extension), `Turns` (Foreground Warm
 //!   Path debounce), & `Bots` (`BotMetaCache` invalidation + milestone ingestion)
-//! - Upcall #5 (`Control`): 10 live `memory.*` RPCs including `test_config`, `search(explain)`, and `acl.*`
+//! - Upcall #5 (`Control`): 13 live `memory.*` RPCs including `test_config`, `search(explain)`, `acl.*`, `dream`, `models`, and `export`
 //! - Live hot configuration reconciliation via `on_config_changed`.
 
 use std::fmt::Write as _;
@@ -477,13 +477,16 @@ impl MemoryManager {
         }
 
         let access = self.acl.resolve_actor(&payload.actor).await?;
-        let known_banks: Vec<String> = self
-            .backend
-            .list_banks()
-            .await?
-            .into_iter()
-            .map(|b| b.bank)
-            .collect();
+        let known_banks: Vec<String> = if hook_id == HOOK_RECALL_SHARED {
+            self.backend
+                .list_banks()
+                .await?
+                .into_iter()
+                .map(|b| b.bank)
+                .collect()
+        } else {
+            Vec::new()
+        };
         let allowed_patterns = access.hook_read_patterns(hook_id, &payload.actor, &known_banks);
         if allowed_patterns.is_empty() {
             return Ok(HookOutput::BeforeInfer(BeforeInferOutput::default()));
@@ -627,6 +630,17 @@ impl MemoryManager {
         if let Some(ref bank) = bank_for_acl {
             self.acl.require_read(actor, bank).await?;
         }
+        // Hard Confused-Deputy defense: specialist Bots may NEVER read raw EventStore transcripts
+        // from `foreground`, `channel:*`, or another Bot's timeline, even when reading a shared
+        // memory bank whose summary originated in Foreground.
+        if let Actor::Bot { id, .. } = actor {
+            let own_stream = format!("bot:{id}");
+            if stream_key != own_stream {
+                return Err(MemoryError::Unauthorized(format!(
+                    "bot '{id}' is not permitted to drill down into timeline '{stream_key}'"
+                )));
+            }
+        }
 
         let since_id = start_event_id.saturating_sub(1);
         let page = ctx
@@ -659,9 +673,9 @@ impl MemoryManager {
         args: Value,
         ctx: &ExtensionCallContext,
     ) -> Result<Vec<Part>> {
-        let req: MemoryRememberRequest = decode_args(TOOL_REMEMBER, args)?;
+        let cap_req: CapRememberArgs = decode_args(TOOL_REMEMBER, args)?;
         let actor = require_actor(ctx)?;
-        let target_bank = req.bank.clone().unwrap_or_else(|| match actor {
+        let target_bank = cap_req.bank.clone().unwrap_or_else(|| match actor {
             Actor::Bot { id, .. } => bot_private_bank(id),
             Actor::Foreground | Actor::Control { .. } | Actor::Extension { .. } => {
                 BANK_SELF_PRIVATE.to_owned()
@@ -669,6 +683,18 @@ impl MemoryManager {
         });
         self.acl.require_write(actor, &target_bank).await?;
 
+        let req = MemoryRememberRequest {
+            content: cap_req.content,
+            bank: cap_req.bank,
+            kind: cap_req.kind,
+            tags: cap_req.tags,
+            entities: cap_req.entities,
+            valid_from_ms: cap_req.valid_from_ms,
+            // Capability callers may never forge tape stream pointers.
+            stream_key: None,
+            start_event_id: None,
+            end_event_id: None,
+        };
         let response = self
             .write_explicit_memory(req, target_bank, actor_key(actor), Some(ctx))
             .await?;
@@ -1163,15 +1189,18 @@ impl ExtensionHandler for MemoryManager {
         match signal {
             Signal::EventAppended { event } => {
                 if let EventKind::User { parts } = &event.kind {
+                    // Channel user messages are mirrored onto `EventStream::Foreground`; record
+                    // only `Foreground` and `Bot` streams so Foreground turns are not double-counted.
                     let key = match &event.stream {
-                        EventStream::Foreground | EventStream::Channel(_) => {
-                            "foreground".to_owned()
-                        }
-                        EventStream::Bot(bot_id) => format!("bot:{bot_id}"),
+                        EventStream::Foreground => Some("foreground".to_owned()),
+                        EventStream::Bot(bot_id) => Some(format!("bot:{bot_id}")),
+                        EventStream::Channel(_) => None,
                     };
-                    let text = extract_parts_text(parts);
-                    if !text.is_empty() {
-                        self.recall.coreference_window().record_turn(&key, &text);
+                    if let Some(key) = key {
+                        let text = extract_parts_text(parts);
+                        if !text.is_empty() {
+                            self.recall.coreference_window().record_turn(&key, &text);
+                        }
                     }
                 }
                 if matches!(event.stream, EventStream::Foreground)
@@ -1323,6 +1352,22 @@ struct CapDrillDownArgs {
     episode_id: Option<String>,
     #[serde(default)]
     max_events: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CapRememberArgs {
+    content: String,
+    #[serde(default)]
+    bank: Option<String>,
+    #[serde(default)]
+    kind: MemoryKind,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    entities: Vec<String>,
+    #[serde(default)]
+    valid_from_ms: Option<i64>,
 }
 
 fn decode_args<T: DeserializeOwned>(op: &str, value: Value) -> Result<T> {

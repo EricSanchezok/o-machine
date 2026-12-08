@@ -192,14 +192,29 @@ pub const MEMORY_ENV_SPECS: &[EnvVarSpec] = &[
 
 #[cfg(all(feature = "host", feature = "client"))]
 const COMBINED_ENV_SPECS: [EnvVarSpec;
-    DAEMON_ENV_SPECS.len() + MEMORY_ENV_SPECS.len() + CLI_ENV_SPECS.len()] = {
+    DAEMON_ENV_SPECS.len() + MEMORY_ENV_SPECS.len() + CLI_ENV_SPECS.len() - 1] = {
+    const fn str_eq(a: &str, b: &str) -> bool {
+        let ab = a.as_bytes();
+        let bb = b.as_bytes();
+        if ab.len() != bb.len() {
+            return false;
+        }
+        let mut i = 0;
+        while i < ab.len() {
+            if ab[i] != bb[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
     let mut out = [EnvVarSpec {
         name: "",
         scope: "",
         default_hint: "",
         sensitive: false,
         description: "",
-    }; DAEMON_ENV_SPECS.len() + MEMORY_ENV_SPECS.len() + CLI_ENV_SPECS.len()];
+    }; DAEMON_ENV_SPECS.len() + MEMORY_ENV_SPECS.len() + CLI_ENV_SPECS.len() - 1];
     let mut idx = 0;
     let mut i = 0;
     while i < DAEMON_ENV_SPECS.len() {
@@ -215,8 +230,11 @@ const COMBINED_ENV_SPECS: [EnvVarSpec;
     }
     let mut k = 0;
     while k < CLI_ENV_SPECS.len() {
-        out[idx] = CLI_ENV_SPECS[k];
-        idx += 1;
+        // `OMACHINE_ALLOW_INSECURE_HTTP` is already declared in `MEMORY_ENV_SPECS`.
+        if !str_eq(CLI_ENV_SPECS[k].name, OMACHINE_ALLOW_INSECURE_HTTP) {
+            out[idx] = CLI_ENV_SPECS[k];
+            idx += 1;
+        }
         k += 1;
     }
     out

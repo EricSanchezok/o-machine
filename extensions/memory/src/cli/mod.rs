@@ -11,8 +11,8 @@ use host::theme::{
     ColorMode, print_json, render_header, render_kv_borderless, render_table, terminal_width,
 };
 use proto::BotId;
-use sdk::OMachineClient;
 use sdk::cli::ExtensionCliTarget;
+use sdk::{GatewayError, OMachineClient};
 
 use crate::client::MemoryControlClient as _;
 use crate::contract::{
@@ -251,10 +251,7 @@ pub async fn dispatch(cli: MemoryCli) -> Result<()> {
 }
 
 async fn run_status(client: &OMachineClient, json_mode: bool, color: ColorMode) -> Result<()> {
-    let report = client
-        .memory_status()
-        .await
-        .map_err(|err| MemoryError::Transport(err.to_string()))?;
+    let report = client.memory_status().await.map_err(map_gateway_err)?;
     if json_mode {
         print_json(&report).map_err(|err| MemoryError::Transport(err.to_string()))?;
         return Ok(());
@@ -361,7 +358,7 @@ async fn run_search(
             as_bot,
         })
         .await
-        .map_err(|err| MemoryError::Transport(err.to_string()))?;
+        .map_err(map_gateway_err)?;
 
     if json_mode {
         print_json(&resp).map_err(|err| MemoryError::Transport(err.to_string()))?;
@@ -444,7 +441,7 @@ async fn run_list(
             offset: args.offset,
         })
         .await
-        .map_err(|err| MemoryError::Transport(err.to_string()))?;
+        .map_err(map_gateway_err)?;
 
     if json_mode {
         print_json(&resp).map_err(|err| MemoryError::Transport(err.to_string()))?;
@@ -485,7 +482,7 @@ async fn run_inspect(
             memory_id: args.memory_id.clone(),
         })
         .await
-        .map_err(|err| MemoryError::Transport(err.to_string()))?;
+        .map_err(map_gateway_err)?;
 
     if json_mode {
         print_json(&resp).map_err(|err| MemoryError::Transport(err.to_string()))?;
@@ -530,7 +527,7 @@ async fn run_add(
             end_event_id: None,
         })
         .await
-        .map_err(|err| MemoryError::Transport(err.to_string()))?;
+        .map_err(map_gateway_err)?;
 
     if json_mode {
         print_json(&resp).map_err(|err| MemoryError::Transport(err.to_string()))?;
@@ -560,7 +557,7 @@ async fn run_forget(
             reason: args.reason.clone(),
         })
         .await
-        .map_err(|err| MemoryError::Transport(err.to_string()))?;
+        .map_err(map_gateway_err)?;
 
     if json_mode {
         print_json(&resp).map_err(|err| MemoryError::Transport(err.to_string()))?;
@@ -602,7 +599,7 @@ async fn run_acl(
                     source: Some("cli".to_owned()),
                 })
                 .await
-                .map_err(|err| MemoryError::Transport(err.to_string()))?;
+                .map_err(map_gateway_err)?;
             print_acl_set_result(&resp, json_mode, color)
         }
         AclCommand::Revoke {
@@ -619,7 +616,7 @@ async fn run_acl(
                     source: Some("cli".to_owned()),
                 })
                 .await
-                .map_err(|err| MemoryError::Transport(err.to_string()))?;
+                .map_err(map_gateway_err)?;
             print_acl_set_result(&resp, json_mode, color)
         }
         AclCommand::Set {
@@ -649,7 +646,7 @@ async fn run_acl(
                     source: Some("cli".to_owned()),
                 })
                 .await
-                .map_err(|err| MemoryError::Transport(err.to_string()))?;
+                .map_err(map_gateway_err)?;
             print_acl_set_result(&resp, json_mode, color)
         }
     }
@@ -665,7 +662,7 @@ async fn run_acl_get(
     let resp = client
         .memory_acl_get(&MemoryAclGetRequest { bot_id })
         .await
-        .map_err(|err| MemoryError::Transport(err.to_string()))?;
+        .map_err(map_gateway_err)?;
     if json_mode {
         print_json(&resp).map_err(|err| MemoryError::Transport(err.to_string()))?;
         return Ok(());
@@ -686,6 +683,24 @@ async fn run_acl_get(
         ("Effective Write", resp.effective_write_patterns.join(", ")),
     ];
     println!("{}", render_kv_borderless(&rows, color, terminal_width()));
+    if !resp.explicit_rules.is_empty() {
+        let headers = ["Bank Pattern", "Permission", "Source"];
+        let rule_rows: Vec<Vec<String>> = resp
+            .explicit_rules
+            .iter()
+            .map(|r| {
+                vec![
+                    r.bank_pattern.clone(),
+                    r.permission.to_string(),
+                    r.source.clone(),
+                ]
+            })
+            .collect();
+        println!(
+            "\n{}",
+            render_table(&headers, &rule_rows, &[0, 1, 2], color)
+        );
+    }
     Ok(())
 }
 
@@ -734,7 +749,7 @@ async fn run_dream(
             force_compile: args.force_compile,
         })
         .await
-        .map_err(|err| MemoryError::Transport(err.to_string()))?;
+        .map_err(map_gateway_err)?;
     if json_mode {
         print_json(&report).map_err(|err| MemoryError::Transport(err.to_string()))?;
         return Ok(());
@@ -770,10 +785,7 @@ async fn run_dream(
 }
 
 async fn run_models(client: &OMachineClient, json_mode: bool, color: ColorMode) -> Result<()> {
-    let resp = client
-        .memory_models()
-        .await
-        .map_err(|err| MemoryError::Transport(err.to_string()))?;
+    let resp = client.memory_models().await.map_err(map_gateway_err)?;
     if json_mode {
         print_json(&resp).map_err(|err| MemoryError::Transport(err.to_string()))?;
         return Ok(());
@@ -834,13 +846,15 @@ async fn run_export(client: &OMachineClient, args: &ExportArgs, json_mode: bool)
             include_models: !args.no_models,
         })
         .await
-        .map_err(|err| MemoryError::Transport(err.to_string()))?;
+        .map_err(map_gateway_err)?;
+    if let Some(ref path) = args.output {
+        std::fs::write(path, &resp.markdown)?;
+    }
     if json_mode {
         print_json(&resp).map_err(|err| MemoryError::Transport(err.to_string()))?;
         return Ok(());
     }
     if let Some(ref path) = args.output {
-        std::fs::write(path, &resp.markdown)?;
         println!(
             "Exported {} active, {} historical memories and {} mental models to {}",
             resp.active_count,
@@ -855,10 +869,7 @@ async fn run_export(client: &OMachineClient, args: &ExportArgs, json_mode: bool)
 }
 
 async fn run_banks(client: &OMachineClient, json_mode: bool, color: ColorMode) -> Result<()> {
-    let resp = client
-        .memory_bank_list()
-        .await
-        .map_err(|err| MemoryError::Transport(err.to_string()))?;
+    let resp = client.memory_bank_list().await.map_err(map_gateway_err)?;
     if json_mode {
         print_json(&resp).map_err(|err| MemoryError::Transport(err.to_string()))?;
         return Ok(());
@@ -878,6 +889,25 @@ async fn run_banks(client: &OMachineClient, json_mode: bool, color: ColorMode) -
         .collect();
     println!("{}", render_table(&headers, &rows, &[0, 1, 2], color));
     Ok(())
+}
+
+fn map_gateway_err(err: GatewayError) -> MemoryError {
+    match err {
+        GatewayError::Unauthorized(msg) | GatewayError::Forbidden(msg) => {
+            MemoryError::Unauthorized(msg)
+        }
+        GatewayError::InvalidArgument(msg) => MemoryError::InvalidArgument(msg),
+        GatewayError::NotFound(msg) => MemoryError::NotFound(msg),
+        GatewayError::Control { code, message, .. } => match code.as_str() {
+            "not_found" => MemoryError::NotFound(message),
+            "invalid_argument" => MemoryError::InvalidArgument(message),
+            "unauthorized" | "forbidden" => MemoryError::Unauthorized(message),
+            "storage_error" => MemoryError::Storage(message),
+            "embedder_error" => MemoryError::Embedder(message),
+            _ => MemoryError::Transport(format!("{code}: {message}")),
+        },
+        other => MemoryError::Transport(other.to_string()),
+    }
 }
 
 fn fmt_provider_status(status: &ProviderStatus) -> String {

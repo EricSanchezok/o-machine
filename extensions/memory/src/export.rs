@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use crate::backend::MemoryBackend;
-use crate::bank::validate_bank_pattern;
+use crate::bank::{bank_patterns_overlap, validate_bank_pattern};
 use crate::contract::{
     MemoryExportRequest, MemoryExportResponse, MemoryRecord, MentalModelRecord, Result,
 };
@@ -34,7 +34,9 @@ pub async fn export_memory_markdown(
             .list_mental_models()
             .await?
             .into_iter()
-            .filter(|m| !m.compiled_md.is_empty())
+            .filter(|m| {
+                !m.compiled_md.is_empty() && bank_patterns_overlap(bank_pattern, &m.bank_pattern)
+            })
             .collect::<Vec<_>>()
     } else {
         Vec::new()

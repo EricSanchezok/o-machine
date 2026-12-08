@@ -62,6 +62,22 @@ pub fn bank_pattern_matches(pattern: &str, bank: &str) -> bool {
     pattern == bank
 }
 
+/// Returns `true` when two validated bank patterns can match at least one common concrete bank.
+#[must_use]
+pub fn bank_patterns_overlap(a: &str, b: &str) -> bool {
+    if a == "*" || b == "*" {
+        return !a.is_empty() && !b.is_empty();
+    }
+    match (a.strip_suffix("/*"), b.strip_suffix("/*")) {
+        (Some(pa), Some(pb)) => {
+            pa == pb || bank_pattern_matches(a, pb) || bank_pattern_matches(b, pa)
+        }
+        (Some(_), None) => bank_pattern_matches(a, b),
+        (None, Some(_)) => bank_pattern_matches(b, a),
+        (None, None) => a == b,
+    }
+}
+
 /// Returns the canonical private bank path for `bot_id` (`"bot/<bot_id>"`).
 #[must_use]
 pub fn bot_private_bank(bot_id: &BotId) -> String {

@@ -472,6 +472,36 @@ async fn verify_export_and_slot_deletion(
     assert_eq!((exported.active_count, exported.models_count), (2, 2));
     assert!(exported.markdown.contains("### `ext:memory:self_private`"));
 
+    // Privacy regression: filtered export must NEVER leak unrelated mental models (e.g. self_private).
+    let work_export = export_memory_markdown(
+        backend.as_ref(),
+        &MemoryExportRequest {
+            bank: Some("work/atlas".to_owned()),
+            include_historical: false,
+            include_models: true,
+        },
+    )
+    .await?;
+    assert_eq!((work_export.active_count, work_export.models_count), (0, 0));
+    assert!(!work_export.markdown.contains("self_private"));
+    assert!(!work_export.markdown.contains("self_prefs"));
+
+    let prefs_export = export_memory_markdown(
+        backend.as_ref(),
+        &MemoryExportRequest {
+            bank: Some("self/prefs".to_owned()),
+            include_historical: false,
+            include_models: true,
+        },
+    )
+    .await?;
+    assert_eq!(
+        (prefs_export.active_count, prefs_export.models_count),
+        (1, 1)
+    );
+    assert!(prefs_export.markdown.contains("self_prefs"));
+    assert!(!prefs_export.markdown.contains("self_private"));
+
     backend
         .forget(om_ext_memory::ForgetMemoryInput {
             memory_id: pref_mem_id,

@@ -1067,6 +1067,21 @@ async fn verify_extension_bot_after_acl_grant(
         .await?;
     assert_eq!(set_resp.explicit_rules.len(), 2);
 
+    let public_fg_mem = h
+        .admin
+        .memory_remember(&MemoryRememberRequest {
+            content: "Public shared summary derived from Foreground tea chat".to_owned(),
+            bank: Some("share/public".to_owned()),
+            kind: MemoryKind::World,
+            tags: Vec::new(),
+            entities: Vec::new(),
+            valid_from_ms: None,
+            stream_key: Some("foreground".to_owned()),
+            start_event_id: Some(1),
+            end_event_id: Some(1),
+        })
+        .await?;
+
     h.oracle.push_turn(vec![
         CapabilityCall {
             call_id: "peer_recall_public_ok".to_owned(),
@@ -1077,6 +1092,22 @@ async fn verify_extension_bot_after_acl_grant(
             call_id: "peer_write_public_denied".to_owned(),
             name: h.tool_name(TOOL_REMEMBER),
             args: json!({ "content": "Attempted poisoning", "bank": "share/public" }),
+        },
+        CapabilityCall {
+            call_id: "peer_forged_stream_denied".to_owned(),
+            name: h.tool_name(TOOL_REMEMBER),
+            args: json!({
+                "content": "Forged foreground pointer",
+                "bank": "peer/alice",
+                "stream_key": "foreground",
+                "start_event_id": 1,
+                "end_event_id": 5
+            }),
+        },
+        CapabilityCall {
+            call_id: "peer_drill_down_fg_denied".to_owned(),
+            name: h.tool_name(TOOL_DRILL_DOWN),
+            args: json!({ "memory_id": public_fg_mem.memory.id }),
         },
         CapabilityCall {
             call_id: "peer_write_alice_ok".to_owned(),
@@ -1096,21 +1127,38 @@ async fn verify_extension_bot_after_acl_grant(
         )
         .await?;
     let ev_after = h.wait_bot_idle(peer_bot_id, 4).await?;
+    assert_peer_bot_granted_results(&ev_after)
+}
 
-    let (pub_ok_err, pub_ok_body) = find_cap_result(&ev_after, "peer_recall_public_ok")
+fn assert_peer_bot_granted_results(ev_after: &[Event]) -> TestResult {
+    let (pub_ok_err, pub_ok_body) = find_cap_result(ev_after, "peer_recall_public_ok")
         .ok_or("missing peer_recall_public_ok")?;
     assert!(!pub_ok_err);
     assert!(pub_ok_body.contains("botanical garden tea"));
 
-    let (pub_write_err, _) = find_cap_result(&ev_after, "peer_write_public_denied")
+    let (pub_write_err, _) = find_cap_result(ev_after, "peer_write_public_denied")
         .ok_or("missing peer_write_public_denied")?;
     assert!(
         pub_write_err,
         "read-only grant on share/public must still block writes"
     );
 
+    let (forged_err, forged_body) = find_cap_result(ev_after, "peer_forged_stream_denied")
+        .ok_or("missing peer_forged_stream_denied")?;
+    assert!(
+        forged_err,
+        "capability memory__remember must reject forged stream_key/event_id fields: {forged_body}"
+    );
+
+    let (drill_fg_err, drill_fg_body) = find_cap_result(ev_after, "peer_drill_down_fg_denied")
+        .ok_or("missing peer_drill_down_fg_denied")?;
+    assert!(
+        drill_fg_err,
+        "bot must never drill down into foreground timeline even via a readable shared bank: {drill_fg_body}"
+    );
+
     let (alice_write_err, alice_write_body) =
-        find_cap_result(&ev_after, "peer_write_alice_ok").ok_or("missing peer_write_alice_ok")?;
+        find_cap_result(ev_after, "peer_write_alice_ok").ok_or("missing peer_write_alice_ok")?;
     assert!(
         !alice_write_err,
         "read_write grant on peer/alice should succeed: {alice_write_body}"

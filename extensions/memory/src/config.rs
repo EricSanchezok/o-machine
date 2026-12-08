@@ -50,6 +50,10 @@ pub const DEFAULT_CLUSTER_MIN_ITEMS: usize = 5;
 pub const MIN_CLUSTER_MIN_ITEMS: usize = 2;
 /// Maximum permitted observation clustering threshold (`50`).
 pub const MAX_CLUSTER_MIN_ITEMS: usize = 50;
+/// Maximum UTF-8 byte length of `model` override declared in `extension.toml`.
+pub const MAX_MODEL_NAME_BYTES: usize = 256;
+/// Maximum UTF-8 byte length of `hf_endpoint` override declared in `extension.toml`.
+pub const MAX_HF_ENDPOINT_BYTES: usize = 512;
 
 /// Active validated configuration governing `oms-ext-memory` runtime behavior.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -67,7 +71,7 @@ pub struct MemoryRuntimeConfig {
     /// Optional explicit Hugging Face mirror base URL (`None` = automatic reachability probe).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hf_endpoint: Option<String>,
-    /// Maximum UTF-8 bytes injected per `BeforeInfer` hook into `Zone 3A` (`512..=16_384`).
+    /// Maximum UTF-8 bytes injected per `BeforeInfer` hook into `Zone 3A` (`512..=32_768`).
     pub max_inject_bytes: usize,
     /// Gentle recency tie-break weight applied strictly to admitted candidates (`0.0..=1.0`).
     pub recency_alpha: f64,
@@ -99,6 +103,22 @@ impl Default for MemoryRuntimeConfig {
 impl MemoryRuntimeConfig {
     /// Validates every field against the declarative bounds declared in `extension.toml`.
     pub fn validate(&self) -> Result<()> {
+        if let Some(ref model) = self.model
+            && model.len() > MAX_MODEL_NAME_BYTES
+        {
+            return Err(MemoryError::InvalidArgument(format!(
+                "{CONFIG_KEY_MODEL} length {} exceeds max {MAX_MODEL_NAME_BYTES} bytes",
+                model.len()
+            )));
+        }
+        if let Some(ref endpoint) = self.hf_endpoint
+            && endpoint.len() > MAX_HF_ENDPOINT_BYTES
+        {
+            return Err(MemoryError::InvalidArgument(format!(
+                "{CONFIG_KEY_HF_ENDPOINT} length {} exceeds max {MAX_HF_ENDPOINT_BYTES} bytes",
+                endpoint.len()
+            )));
+        }
         if !(MIN_MAX_INJECT_BYTES..=MAX_MAX_INJECT_BYTES).contains(&self.max_inject_bytes) {
             return Err(MemoryError::InvalidArgument(format!(
                 "{CONFIG_KEY_MAX_INJECT_BYTES} {} out of bounds ({MIN_MAX_INJECT_BYTES}..={MAX_MAX_INJECT_BYTES})",

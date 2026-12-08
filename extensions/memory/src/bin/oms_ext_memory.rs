@@ -26,8 +26,10 @@ use proto::SourceId;
 use proto::event::Source;
 use sdk::daemon::run_extension_daemon;
 use sdk::{ClientConfig, ExtensionClient, ExtensionClientConfig, OMachineClient};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use zeroize::Zeroizing;
+
+const MAX_STANDALONE_TOKEN_FILE_BYTES: u64 = 8_192;
 
 #[derive(Parser)]
 #[command(
@@ -212,15 +214,20 @@ fn resolve_launch(args: &ServeArgs) -> Result<ResolvedLaunch> {
 
 fn load_token(args: &ServeArgs) -> Result<Zeroizing<String>> {
     if let Some(ref path) = args.token_file {
-        let content = std::fs::read_to_string(path)?;
-        let trimmed = content.trim().to_owned();
-        if trimmed.is_empty() {
-            return Err(MemoryError::InvalidArgument(format!(
-                "token file '{}' is empty",
-                path.display()
-            )));
+        let (token, group_or_world_readable) = host::fs::read_secret_token_file(
+            path,
+            MAX_STANDALONE_TOKEN_FILE_BYTES,
+        )
+        .map_err(|err| {
+            MemoryError::InvalidArgument(format!("read token file '{}': {err}", path.display()))
+        })?;
+        if group_or_world_readable {
+            warn!(
+                path = %path.display(),
+                "token file has permissive group/world permissions (expected 0600 or 0400)"
+            );
         }
-        return Ok(Zeroizing::new(trimmed));
+        return Ok(token);
     }
     if let Some(ref tok) = args.token {
         let trimmed = tok.trim().to_owned();

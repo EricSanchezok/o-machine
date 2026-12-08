@@ -497,7 +497,11 @@ impl RecallEngine {
         }
 
         let hydrated_pool = self
-            .hydrate_top_pool(acc, RERANK_POOL_SIZE.max(limit))
+            .hydrate_top_pool(
+                acc,
+                RERANK_POOL_SIZE.max(limit),
+                req.opts.include_historical,
+            )
             .await?;
         if hydrated_pool.is_empty() {
             return Ok(empty_response(
@@ -598,6 +602,7 @@ impl RecallEngine {
         &self,
         acc: HashMap<String, CandidateSignals>,
         pool_cap: usize,
+        include_historical: bool,
     ) -> Result<Vec<(MemoryRecord, CandidateSignals)>> {
         let mut pool: Vec<(String, CandidateSignals)> = acc.into_iter().collect();
         pool.sort_by(|a, b| {
@@ -613,6 +618,7 @@ impl RecallEngine {
             .load_memories_by_ids(&pool_ids)
             .await?
             .into_iter()
+            .filter(|r| include_historical || r.is_active())
             .map(|r| (r.id.clone(), r))
             .collect();
 
@@ -911,10 +917,13 @@ fn parse_recent_days(raw: &str, lower: &str) -> Option<u32> {
 fn parse_iso_date_cue(query: &str) -> Option<TemporalWindow> {
     let bytes = query.as_bytes();
     for i in 0..bytes.len() {
-        // Check YYYY-MM-DD (10 bytes)
+        // Check YYYY-MM-DD (10 ASCII bytes; checking ASCII digits guarantees UTF-8 char boundaries).
         if i + 10 <= bytes.len()
             && bytes[i + 4] == b'-'
             && bytes[i + 7] == b'-'
+            && bytes[i..i + 4].iter().all(u8::is_ascii_digit)
+            && bytes[i + 5..i + 7].iter().all(u8::is_ascii_digit)
+            && bytes[i + 8..i + 10].iter().all(u8::is_ascii_digit)
             && let (Ok(y), Ok(m), Ok(d)) = (
                 query[i..i + 4].parse::<i32>(),
                 query[i + 5..i + 7].parse::<u32>(),
@@ -928,10 +937,12 @@ fn parse_iso_date_cue(query: &str) -> Option<TemporalWindow> {
                 until_ms: start + MS_PER_DAY - 1,
             });
         }
-        // Check YYYY-MM (7 bytes)
+        // Check YYYY-MM (7 ASCII bytes; checking ASCII digits guarantees UTF-8 char boundaries).
         if i + 7 <= bytes.len()
             && bytes[i + 4] == b'-'
             && !bytes.get(i + 7).is_some_and(u8::is_ascii_digit)
+            && bytes[i..i + 4].iter().all(u8::is_ascii_digit)
+            && bytes[i + 5..i + 7].iter().all(u8::is_ascii_digit)
             && let (Ok(y), Ok(m)) = (
                 query[i..i + 4].parse::<i32>(),
                 query[i + 5..i + 7].parse::<u32>(),
